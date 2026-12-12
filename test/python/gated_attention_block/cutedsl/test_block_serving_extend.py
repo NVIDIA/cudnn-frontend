@@ -3249,3 +3249,362 @@ def test_fp8_proj_bf16_attention_extend_the_27b_geometry_executes_within_the_bud
     rec = hz.step([100, 156], prefix_lens=[60, 100], prefill="reference")
     hz.check(rec, label="mode 27B 24/4 d_model 5120 p16")
     assert rec["kv_lens"] == [160, 256] and rec["t_live"] == 256 == hz.t_max
+
+
+# ---------------------------------------------------------------------------
+# The mode on the EXTEND form at the dense model's shape: d_model 5120, page 64, a LIVE physical page 0
+# ---------------------------------------------------------------------------
+#
+# A prompt pass of the dense model hands the block FRESH sequences (an empty prefix) at the 24 / 4 geometry at its real width, on the model's own
+# page table: every sequence owns a full allotment of consecutive pages of ONE unified pool (sequence i the pages i * max_pages .. (i + 1) *
+# max_pages - 1, max_pages = ceil(context / page): 33 pages of 64 for a 2051-position context), the table rows are full, the slots int64, and
+# there is NO null page -- slot 0, row 0 of physical page 0, is position 0 of sequence 0.  `_ExtendHarness` keeps page 0 as the NULL page, so
+# these cells drive `_ModelShapeHarness`: the same declaration, state and step, with the page table, the token histories (handed in, so a
+# shorter call and another page size run the SAME tokens), the layer and the checks replaced.  Every step owes:
+#   EXACT  the new tokens' pool rows bitwise the slab rows attention consumed (K and V), physical page 0 live among them; every pool row nobody
+#          addressed -- the rest of page 0 included -- still stale; the e4m3 O slot bitwise the cast of the block's own gated O; a second launch
+#          over re-staled pools and POISONED outputs bitwise the first (out, the gated O, the pools, the e4m3 O).  Across calls: a sequence's
+#          rows bitwise the same when the call holds only its first tokens, and bitwise the same at every page size.
+#   BAND   the suite's bars, unchanged: out cos > 0.999 and gated-O cos > 0.999 against the mode's oracle -- per sequence, as `check` reads
+#          them, and per TOKEN ROW as well (one dead row among 512 moves a sequence's cosine by less than the bar's width).
+#   ATOL   the suite's 2e-2 on the gated O, unchanged, on every element whose ORACLE magnitude is below 2.  The scope follows the oracle: a
+#          block value at magnitude 2 or more stays in scope and fails, with ONE exception -- the oracle sits within the bar below 2.0 and the
+#          block is its bf16 neighbour across 2.0: on the same side of zero and at most 3 * 2^-7 away (`_beyond_o_atol_scope`; 1.9921875 against
+#          2.015625).  Any other block value there fails.  From magnitude 2 on the bar is not asserted: attention rounds the softmax weights to bf16 before
+#          the product with V, so on a row of few keys a correct block sits up to two bf16 places from the oracle, and one place there is
+#          2^-6 (2^-5 from magnitude 4 on) -- two places, or one place across 2.0, already exceed 2e-2.  Those elements are REPORTED instead
+#          (their count, their worst distance and how many are beyond 2e-2): in the failure message of a step and in the run's "measured"
+#          summary.  The scope is where these cells' draws hold the bar, not a bound of the block: an element in [1, 2) whose pre-gate value
+#          sits at magnitude 2 or more carries the same places through the gate and can land three of its own places (0.0234) from the
+#          oracle -- a step that trips there names the element.
+#   DATA   every operand is drawn on the HOST, the token histories and the layer alike.  torch's CUDA generator lays its draws out by the
+#          GPU's SM count, so a device draw hands every part another dataset -- and the scoped absolute bar is known for the draws that ran.
+
+_MODEL_SHAPE_CONTEXT = 2051  # the positions a sequence's page allotment holds
+_MODEL_SHAPE_DRAWS = (0, 1, 2)  # the token draws every cell runs on its ONE compiled block
+_O_ATOL_SCOPE = 2.0  # the gated O's absolute bar is asserted where the ORACLE's magnitude is below this and reported from it on
+# The furthest a block value at magnitude 2 or more may sit from an oracle below 2.0 and still be read as rounding.  bf16 keeps 8 significant
+# bits: its values are 2^-7 apart in [1, 2) and 2^-6 apart in [2, 4).  The rounding of the header leaves a correct block up to two bf16
+# places from the oracle, and two places that take an oracle below 2.0 to magnitude 2 or more are either both of [1, 2), ending on 2.0
+# itself (2 * 2^-7 = 0.015625: inside the 2e-2 bar anyway), or one of [1, 2) up to 2.0 and one of [2, 4) past it: 2^-7 + 2^-6 = 3 * 2^-7 =
+# 0.0234375 -- the one pair across 2.0 that rounding makes and the bar would refuse (1.9921875 against 2.015625, on either side of zero).
+# The next pairs are three places apart -- 2.015625 over 1.984375 (4 * 2^-7), 2.03125 over 1.9921875 (5 * 2^-7) -- and stay in scope.
+_O_ACROSS_SCOPE_MAX = 2.0**-7 + 2.0**-6
+_MODEL_SHAPE_LAYER = {}  # harness seed -> its host-drawn layer; ONE entry (the length-cut and page-size cells build several harnesses on one)
+
+
+def _model_shape_histories(draw, n_seq, tokens):
+    """``n_seq`` token histories ``[tokens, d_model]`` (standard normal, bf16) of token draw ``draw``, drawn on the HOST per (draw, tokens,
+    sequence): a sequence holds the same tokens whatever the cell's sequence count, and a draw does not depend on the draws before it."""
+    hist = []
+    for seq in range(n_seq):
+        gen = torch.Generator().manual_seed(1_000_003 * (1000 * draw + tokens) + 97 * seq + 5)
+        hist.append(torch.randn(tokens, _Q38_27B_EXTEND_GEOM["d_model"], generator=gen).to(torch.bfloat16).to(_DEV))
+    return hist
+
+
+def _model_shape_layer(seed):
+    """The layer of harness seed ``seed`` at the 24 / 4 geometry -- ``(w_qkvg, w_o)`` in ``make_inputs``' shapes and scale (normal, std 0.02,
+    bf16) -- drawn on the HOST (the section's header, DATA): a layer follows from its seed alone, whatever the GPU, the harness's capacity
+    or its page size."""
+    if seed not in _MODEL_SHAPE_LAYER:
+        g = GatedAttentionBlockGeometry(**_Q38_27B_EXTEND_GEOM)
+        gen = torch.Generator().manual_seed(seed)
+        _MODEL_SHAPE_LAYER.clear()
+        shapes = ((g.n_qkvg, g.d_model), (g.d_model, g.h_q * g.d_head))
+        _MODEL_SHAPE_LAYER[seed] = [(torch.randn(*shape, generator=gen) * 0.02).to(torch.bfloat16) for shape in shapes]
+    return _MODEL_SHAPE_LAYER[seed]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _release_the_model_shape_layer():
+    """The layer ``_model_shape_layer`` holds (two bf16 host tensors, 200 MiB at this geometry) lives as long as this module's tests run: ONE
+    draw serves a cell's token draws and every harness of its seed.  It is dropped at module teardown, before the worker's next module."""
+    yield
+    _MODEL_SHAPE_LAYER.clear()
+
+
+def _beyond_o_atol_scope(got, want):
+    """The gated-O elements the absolute bar does NOT assert (they are reported): the ORACLE's magnitude is ``_O_ATOL_SCOPE`` or more -- or the
+    block's is, while the oracle sits within the bar below it AND the block is no further than ``_O_ACROSS_SCOPE_MAX`` from it: the oracle's
+    bf16 neighbour across 2.0 (the distance is the signed one, so the pair is on one side of zero).  Every other block value at magnitude 2
+    or more over an oracle below 2.0 -- further away, across zero, or over an oracle further below 2.0 -- stays in scope and fails."""
+    across = (got.abs() >= _O_ATOL_SCOPE) & (want.abs() > _O_ATOL_SCOPE - 2e-2) & ((got - want).abs() <= _O_ACROSS_SCOPE_MAX)
+    return (want.abs() >= _O_ATOL_SCOPE) | across
+
+
+def _row_cos(a, b):
+    """The cosine of every token row of ``a`` against its row of ``b``: ``[rows]``."""
+    return torch.nn.functional.cosine_similarity(a.float().flatten(1), b.float().flatten(1), dim=1)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "oracle, block, exempt",
+    [
+        pytest.param(1.9921875, 2.015625, True, id="neighbour"),  # one place of [1, 2) up to 2.0 and one place of [2, 4) past it
+        pytest.param(1.9921875, 3.0, False, id="wrong-value"),
+        pytest.param(-1.9921875, -2.015625, True, id="neighbour-below-zero"),
+        pytest.param(-1.9921875, -3.0, False, id="wrong-value-below-zero"),
+        pytest.param(1.9921875, -2.015625, False, id="sign-flip-down"),  # the neighbour's magnitude on the other side of zero
+        pytest.param(-1.9921875, 2.015625, False, id="sign-flip-up"),
+        pytest.param(1.9921875, 2.03125, False, id="three-places-one-below-two-past"),
+        pytest.param(1.984375, 2.015625, False, id="three-places-two-below-one-past"),
+        pytest.param(1.984375, 2.0, True, id="two-places-up-to-2"),  # exempt, and inside the bar by itself
+        pytest.param(1.9765625, 2.0, False, id="three-places-up-to-2"),  # 3 * 2^-7 apart, but the oracle is further than the bar below 2.0
+    ],
+)
+def test_model_shape_gated_o_scope_exempts_only_the_bf16_neighbour_across_magnitude_2(oracle, block, exempt):
+    """The scope of the absolute bar over an oracle below magnitude 2 and a block at 2 or more (``_beyond_o_atol_scope``): only the oracle's
+    bf16 neighbour across 2.0, on the same side of zero, is exempt.  A wrong value, a sign flip and a pair three places apart stay in scope,
+    and there the bar refuses each of them."""
+    got, want = torch.tensor([block]), torch.tensor([oracle])
+    assert torch.equal(got.to(torch.bfloat16).float(), got) and torch.equal(want.to(torch.bfloat16).float(), want)  # bf16 values, as the cells hold
+    assert bool(_beyond_o_atol_scope(got, want)) is exempt
+    assert exempt or float((got - want).abs()) > 2e-2
+
+
+@pytest.mark.L0
+def test_model_shape_gated_o_bar_sees_the_wrong_channel_a_token_row_cosine_does_not():
+    """A token row of 24 heads x 256 at 0.5 with ONE channel whose oracle is 1.9921875.  A block reading 3.0 there leaves the row's cosine
+    above its bar (0.99967), so the absolute bar is the check that sees it: the element is in scope, 1.0078 from the oracle.  Over the
+    oracle's bf16 neighbour across 2.0 (2.015625) that element is the one reported and nothing in scope is off."""
+    want = torch.full((1, 24, 256), 0.5)
+    want[0, 7, 100] = 1.9921875
+    for block, reported, worst_in_scope in ((3.0, 0, 3.0 - 1.9921875), (2.015625, 1, 0.0)):
+        got = want.clone()
+        got[0, 7, 100] = block
+        beyond = _beyond_o_atol_scope(got, want)
+        assert float(_row_cos(got, want)) > 0.999 and int(beyond.sum()) == reported
+        assert float((got - want).abs()[~beyond].max()) == worst_in_scope
+
+
+class _ModelShapeHarness(_ExtendHarness):
+    """`_ExtendHarness` on the dense model's page table: the mode's block at the 24 / 4 geometry at its real width over ONE unified pool with
+    int64 slots, for ``n_seq`` fresh sequences of ``tokens`` new tokens each (an exact declaration: ``T_max = n_seq * tokens``, no pad row).
+    Every sequence owns ``max_pages`` consecutive pages and its table row names all of them; physical page 0 is sequence 0's first page.  The
+    token histories are handed in (:meth:`load`), the layer is the host-drawn one of ``seed`` (:func:`_model_shape_layer`); the tally of
+    every step's distances to the oracle is kept for :meth:`o_report`."""
+
+    def __init__(self, n_seq, tokens, *, page=64, seed=43):
+        max_pages = -(-_MODEL_SHAPE_CONTEXT // page)
+        super().__init__(
+            n_seq,
+            n_seq * tokens,
+            max_kv_len=_MODEL_SHAPE_CONTEXT,
+            page=page,
+            layout="unified",
+            slot_dtype=torch.int64,
+            seed=seed,
+            quant=True,
+            geom_kw=_Q38_27B_EXTEND_GEOM,
+            n_pages=n_seq * max_pages,
+        )
+        self.tokens = tokens
+        self.tally = dict(steps=0, out_cos=1.0, o_cos=1.0, out_row_cos=1.0, o_row_cos=1.0, below=0, worst_below=0.0, large=0, worst_large=0.0, large_over=0)
+        assert (self.max_pages, self.n_pages) == (max_pages, n_seq * max_pages) and self.geom.d_model == 5120 and self.slot.dtype == torch.int64
+        _assert_one_packed_tensor(self, f"model shape {n_seq}x{tokens} p{page}")
+        self.hold_layer(*_model_shape_layer(seed))
+        self.refill_pools()
+
+    def hold_layer(self, w_qkvg, w_o):
+        """Replace the layer the declaration drew on the device by ``(w_qkvg, w_o)`` (bf16 values): their e4m3 codes at their amax scales, as
+        the declaration quantizes its own, and the compiled block's per-tensor scales re-pointed at them."""
+        w_qkvg, w_o = w_qkvg.to(_DEV), w_o.to(_DEV)
+        sc = dict(self.scales, s_wq=amax_scale(w_qkvg), s_wo=amax_scale(w_o))
+        self.inp["w_qkvg"].copy_(quant_e4m3(w_qkvg, sc["s_wq"]))
+        self.inp["w_o"].copy_(quant_e4m3(w_o, sc["s_wo"]))
+        self.scales, self.spec = sc, QuantSpec.bf16_attention(1.0 / sc["s_h"], 1.0 / sc["s_wq"], 1.0 / sc["s_wo"], sc["scale_o"])
+        self.spec.validate()
+        self.blk.update_quant_scales(self.spec)
+
+    def refill_pools(self):
+        """Every pool row back to the stale value -- page 0 included: this table has no NULL page."""
+        for pool in (self.k_cache, self.v_cache):
+            pool.fill_(_STALE)
+
+    def reset(self):
+        """Forget the histories; the pools stale end to end (the allotments are the table's own and stay)."""
+        self.hist = [None] * self.b_max
+        self.refill_pools()
+
+    def load(self, histories):
+        """Fresh sequences holding ``histories`` on re-staled pools, sequence ``b`` on the pages ``[b * max_pages, (b + 1) * max_pages)``."""
+        assert len(histories) == self.b_max and all(tuple(h.shape) == (self.tokens, self.geom.d_model) for h in histories)
+        self.hist = [h.clone() for h in histories]
+        self.pages = [list(range(b * self.max_pages, (b + 1) * self.max_pages)) for b in range(self.b_max)]
+        self.refill_pools()
+
+    def _extend_history(self, b, kv_len):
+        assert self.hist[b] is not None and int(self.hist[b].shape[0]) == kv_len and len(self.pages[b]) == self.max_pages, "load() the histories first"
+
+    def prepare(self, q_lens, **kw):
+        """The harness's step state, then the table rows FULL (a sequence's whole allotment, as the model's state hands them)."""
+        rec = super().prepare(q_lens, **kw)
+        self.table.copy_(torch.tensor(self.pages, dtype=torch.int32, device="cuda"))
+        torch.cuda.synchronize()
+        return rec
+
+    def o_report(self):
+        """What the steps so far measured against the oracle, the part the absolute bar does not assert included."""
+        t = self.tally
+        return (
+            f"{t['steps']} step(s): out cos >= {t['out_cos']:.6f} (a token row >= {t['out_row_cos']:.6f}), gated-O cos >= {t['o_cos']:.6f} (a token row >= "
+            f"{t['o_row_cos']:.6f}); gated O against the oracle: {t['below']} elements below magnitude {_O_ATOL_SCOPE:g} with max|err| "
+            f"{t['worst_below']:.6f} (asserted <= 2e-2); {t['large']} elements at magnitude {_O_ATOL_SCOPE:g} or more with max|err| "
+            f"{t['worst_large']:.6f}, {t['large_over']} of them beyond 2e-2 (reported, not asserted)"
+        )
+
+    def fresh_prompt(self, histories, *, label):
+        """ONE fresh prompt step over ``histories`` and every pin it owes (the section's header); the problems are collected by name and
+        asserted together, with the report of what the absolute bar does not assert.  Returns the step's rows per sequence as bit patterns --
+        ``out``, the gated O, the e4m3 O and the K / V pool rows read back through the table, each ``[n_seq, tokens, ...]`` -- for the cells
+        that compare calls."""
+        self.load(histories)
+        n, tokens, page, g, t = self.b_max, self.tokens, self.page, self.geom, self.tally
+        rec = self.step([tokens] * n, prefix_lens=[0] * n, prefill="none")
+        out, og, o8, slot = rec["out"], self.o_gated(), self.o8(), self.slot
+        assert rec["t_live"] == self.t_max and rec["kv_lens"] == [tokens] * n and bool((slot >= 0).all())
+        assert torch.isfinite(out.float()).all() and torch.isfinite(og.float()).all(), f"{label}: non-finite rows in out or the gated O"
+        problems = []
+        t["steps"] += 1
+        for b, ((lo, hi), ref) in enumerate(zip(rec["rows"], rec["refs"])):
+            c, co = _cos(out[lo:hi], ref.out[0]), _cos(og[lo:hi], ref.o_gated[0])
+            row_c, row_co = _row_cos(out[lo:hi], ref.out[0]), _row_cos(og[lo:hi], ref.o_gated[0])
+            got, want = og[lo:hi].float(), ref.o_gated[0].float()
+            err = (got - want).abs()
+            large = _beyond_o_atol_scope(got, want)
+            err_below = err[~large].max().item()
+            n_large = int(large.sum())
+            t.update(out_cos=min(t["out_cos"], c), o_cos=min(t["o_cos"], co), below=t["below"] + err.numel() - n_large, large=t["large"] + n_large)
+            t.update(out_row_cos=min(t["out_row_cos"], row_c.min().item()), o_row_cos=min(t["o_row_cos"], row_co.min().item()))
+            t["worst_below"] = max(t["worst_below"], err_below)
+            if n_large:
+                t["worst_large"] = max(t["worst_large"], err[large].max().item())
+                t["large_over"] += int((err[large] > 2e-2).sum())
+            if not c > 0.999:
+                problems.append(f"out cos: seq {b} {c:.6f}")
+            if not co > 0.999:
+                problems.append(f"gated-O cos: seq {b} {co:.6f}")
+            for name, row in (("out", row_c), ("gated-O", row_co)):
+                if not bool((row > 0.999).all()):
+                    problems.append(f"{name} cos of a token row: seq {b} token {int(row.argmin())} {row.min().item():.6f}")
+            if not err_below <= 2e-2:
+                tok, head, dim = torch.nonzero(~large & (err > 2e-2))[0].tolist()
+                problems.append(
+                    f"gated-O atol below magnitude {_O_ATOL_SCOPE:g}: seq {b} max|err| {err_below:.3e} (token {tok} head {head} dim {dim}: "
+                    f"{got[tok, head, dim].item():.7g} against the oracle's {want[tok, head, dim].item():.7g})"
+                )
+        # the write-through on this table: the pool rows are the slab rows, physical page 0 is live, nothing else was written
+        k_rows, v_rows = self.slab_rows()
+        k_pool, v_pool = _rows_at(self.k_cache, slot, page), _rows_at(self.v_cache, slot, page)
+        if not torch.equal(_bits(k_pool), _bits(k_rows)):
+            problems.append("K pool: not the K attention consumed")
+        if not torch.equal(_bits(v_pool), _bits(v_rows)):
+            problems.append("V pool: not the V attention consumed")
+        on_page_0 = min(tokens, page)
+        slots_as_allotted = slot.tolist() == [b * self.max_pages * page + j for b in range(n) for j in range(tokens)]
+        if not (slots_as_allotted and all(bool((pool[0, :, :on_page_0] != _STALE).all()) for pool in (self.k_cache, self.v_cache))):
+            problems.append(f"physical page 0: not sequence 0's first {on_page_0} positions as written")
+        unaddressed = torch.ones(self.n_pages * page, dtype=torch.bool, device="cuda")
+        unaddressed[slot] = False
+        for name, pool in (("K", self.k_cache), ("V", self.v_cache)):
+            flat = pool.permute(0, 2, 1, 3).reshape(self.n_pages * page, g.h_kv, g.d_head)
+            written = int((flat[unaddressed] != _STALE).any(-1).any(-1).sum())
+            if written:
+                problems.append(f"unaddressed pool rows: {written} {name} row(s) nobody addressed were written")
+        if not torch.equal(o8.view(torch.uint8), quant_e4m3(og, self.spec.scale_o).view(torch.uint8)):
+            problems.append("e4m3 O: not the cast of the block's own gated O")
+        rows = dict(out=_bits(out), o_gated=_bits(og).clone(), o8=o8.view(torch.uint8).clone(), k=_bits(k_pool), v=_bits(v_pool))
+        rows = {name: bits.view(n, tokens, -1) for name, bits in rows.items()}
+        # the same call again over re-staled pools and poisoned outputs (a launch that left one of them unwritten would otherwise pass on the
+        # first launch's bytes): the same bytes
+        pools_first = _bits(self.k_cache._base).clone()
+        self.refill_pools()
+        self.out.fill_(_OUT_SENTINEL[self.dtype])
+        self.o_gated().fill_(_OUT_SENTINEL[self.dtype])
+        self.o8().view(torch.uint8).fill_(0x7F)  # the e4m3 NaN code: no saturating cast writes it
+        self.execute()
+        torch.cuda.synchronize()
+        second = dict(out=_bits(self.out), o_gated=_bits(self.o_gated()), pools=_bits(self.k_cache._base), o8=self.o8().view(torch.uint8))
+        first = dict(out=rows["out"], o_gated=rows["o_gated"], pools=pools_first, o8=rows["o8"])
+        differ = [name for name in first if not torch.equal(first[name].flatten(), second[name].flatten())]
+        if differ:
+            problems.append(f"second launch: {', '.join(differ)} differ")
+        print(f"{label}: {self.o_report()}")
+        assert not problems, f"{label}: " + "; ".join(problems) + f" -- {self.o_report()}"
+        return rows
+
+
+def _measured_o_report(hz):
+    """One line per harness in the run's "measured" summary (``frost_routing.measured``): a PASSING run shows the gated-O elements its
+    absolute bar did not assert -- how many, how far from the oracle."""
+    import frost_routing
+
+    path, _, test = os.environ.get("PYTEST_CURRENT_TEST", "").rsplit(" ", 1)[0].partition("::")
+    frost_routing.measured(f"gated O against the oracle {os.path.basename(path)}::{test} at {hz.b_max}x{hz.tokens} p{hz.page}", hz.o_report())
+
+
+_MODEL_SHAPE_CELLS = [(n_seq, tokens) for n_seq in (1, 4) for tokens in (2, 57, 58, 59, 64, 65, 128, 512)]
+
+
+@pytest.mark.L1
+@requires_dense_part
+@requires_fp8_proj_bf16_attention_part
+@pytest.mark.parametrize("n_seq, tokens", _MODEL_SHAPE_CELLS, ids=[f"{n_seq}x{tokens}" for n_seq, tokens in _MODEL_SHAPE_CELLS])
+def test_fp8_proj_bf16_attention_extend_model_shape_fresh_prompt_cell(n_seq, tokens):
+    """A fresh prompt of ``n_seq`` sequences of ``tokens`` tokens at the dense model's shape on the model's page table (page 64, physical page 0
+    live), three token draws on one compiled block whose weights are the cell's own draw: rows of one and two keys (2 tokens), the last rows
+    of the first page (57 / 58 / 59), exactly one page (64), the first row of the second page (65), two pages (128) and eight (512) -- every
+    pin of ``fresh_prompt`` on every draw."""
+    hz = _ModelShapeHarness(n_seq, tokens, seed=1000 * n_seq + tokens)
+    _mode_pin_extend(hz)
+    for draw in _MODEL_SHAPE_DRAWS:
+        hz.fresh_prompt(_model_shape_histories(draw, n_seq, tokens), label=f"model shape {n_seq}x{tokens} p64, draw {draw}")
+    _measured_o_report(hz)
+
+
+@pytest.mark.L1
+@requires_dense_part
+@requires_fp8_proj_bf16_attention_part
+def test_fp8_proj_bf16_attention_extend_model_shape_rows_do_not_depend_on_the_length_of_the_call():
+    """Length independence at the model's shape: the first 3 / 57 / 64 / 65 tokens of every sequence of a four-sequence 128-token prompt, run
+    as their own call (an exact declaration of that length on the same layer: a harness's layer follows from its seed alone), give BITWISE
+    the same rows of ``out``, the gated O, the e4m3 O and the K / V pools as the 128-token call -- a token's rows follow from the tokens
+    before it, never from how many come after or from the capacity."""
+    n_seq, tokens = 4, 128
+    hist = {draw: _model_shape_histories(draw, n_seq, tokens) for draw in _MODEL_SHAPE_DRAWS}
+    full = _ModelShapeHarness(n_seq, tokens)
+    _mode_pin_extend(full)
+    want = {draw: full.fresh_prompt(hist[draw], label=f"model shape {n_seq}x{tokens} p64, draw {draw}") for draw in _MODEL_SHAPE_DRAWS}
+    _measured_o_report(full)
+    for cut in (3, 57, 64, 65):
+        hz = _ModelShapeHarness(n_seq, cut)
+        for draw in _MODEL_SHAPE_DRAWS:
+            got = hz.fresh_prompt([h[:cut] for h in hist[draw]], label=f"model shape {n_seq}x{cut} p64 (the first {cut} of {tokens} tokens), draw {draw}")
+            for name, rows in got.items():
+                assert torch.equal(rows, want[draw][name][:, :cut]), f"draw {draw}: the {name} rows of the {cut}-token call are not the {tokens}-token call's"
+        _measured_o_report(hz)
+
+
+@pytest.mark.L1
+@requires_dense_part
+@requires_fp8_proj_bf16_attention_part
+@pytest.mark.parametrize("n_seq, tokens", [(4, 128), (4, 2)], ids=["4x128", "4x2"])
+def test_fp8_proj_bf16_attention_extend_model_shape_rows_do_not_depend_on_the_page_size(n_seq, tokens):
+    """Page-size independence at the model's shape: the same prompt over pools of 16 / 32 / 128-position pages (129 / 65 / 17 pages a sequence,
+    the same table rule, physical page 0 live) gives BITWISE the page-64 rows of ``out``, the gated O, the e4m3 O and -- read back through
+    each table -- the K / V pools; every pin of ``fresh_prompt`` at every page size."""
+    hist = {draw: _model_shape_histories(draw, n_seq, tokens) for draw in _MODEL_SHAPE_DRAWS}
+    want = None
+    for page in (64, 16, 32, 128):
+        hz = _ModelShapeHarness(n_seq, tokens, page=page)
+        _mode_pin_extend(hz)
+        got = {draw: hz.fresh_prompt(hist[draw], label=f"model shape {n_seq}x{tokens} p{page}, draw {draw}") for draw in _MODEL_SHAPE_DRAWS}
+        _measured_o_report(hz)
+        if want is None:
+            want = got
+            continue
+        for draw in _MODEL_SHAPE_DRAWS:
+            for name, rows in got[draw].items():
+                assert torch.equal(rows, want[draw][name]), f"draw {draw}: the {name} rows at page {page} are not the page-64 rows"
