@@ -466,6 +466,19 @@ def test_bi_class_admits_the_same_graphs_on_every_blackwell_arch(device_cc):
 
 
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("thd", [False, True])
+@pytest.mark.parametrize("s_q, s_kv", [(512, 32768), (4096, 4096)])
+def test_bi_d128_prefill_2q_leads_only_in_the_prefill_class(device_cc, thd, s_q, s_kv):
+    """A D128 prefill leads with the 2-Q placement in the prefill-optimized class only; the decode-optimized class leads
+    with the single-Q placement and still offers the 2-Q one."""
+    shape = dict(device_cc=device_cc, b=8, h_q=32, h_kv=8, d_qk=128, d_v=128, page_size=64, s_q=s_q, s_kv=s_kv, thd=thd)
+    decode = _bi_plans(**shape)
+    prefill = _bi_plans(**shape, bi_class="prefill_optimized")
+    assert decode[0][0] == "sdpa_fwd_sm100_bi" and any(n == "sdpa_fwd_sm100_bi_multi_q" for n, _ in decode), decode[:3]
+    assert prefill[0][0] == "sdpa_fwd_sm100_bi_multi_q", prefill[:2]
+
+
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
 @pytest.mark.parametrize("group", [4, 6, 8])
 @pytest.mark.parametrize("batch", [1, 4, 16, 100])
 @pytest.mark.parametrize("d", [128, 256])
@@ -714,14 +727,13 @@ def test_bi_packed_plans_follow_the_launched_group(h_q, s_q, b):
 
 
 def test_sm90_whole_group_band():
-    """The SM90 three-WG body packs a non-dividing group whole on MTP graphs (S_q 2-16) at equal head dims, left-windowed or not;
-    single-row graphs, a widened right band, unequal head dims, longer graphs and dividing groups keep the divisor pack."""
+    """The SM90 three-WG body packs a non-dividing group whole on decode / MTP graphs (S_q 1-16) at equal head dims, left-windowed
+    or not; a widened right band, unequal head dims, longer graphs and dividing groups keep the divisor pack."""
     from cudnn.sdpa.fwd.config_sm90 import pack_group, packs_whole_group
 
     for d in (64, 128, 192, 256, 512):
-        for s_q in (2, 4, 16):
+        for s_q in (1, 4, 16):
             assert packs_whole_group(6, s_q, d, d, False)
-    assert not packs_whole_group(6, 1, 128, 128, False)
     assert not packs_whole_group(6, 17, 128, 128, False)
     assert not packs_whole_group(6, 4, 192, 128, False)
     assert not packs_whole_group(6, 4, 128, 128, True)
