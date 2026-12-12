@@ -47,15 +47,16 @@ def _validate_block_scaled(graph) -> bool:
 
 def _validate_batch_invariant_rmsnorm(graph) -> bool:
     """An RMSNorm forward that requests the ``BATCH_INVARIANT`` note, with a scale over trailing normalized axes and a
-    phase the C++ node accepts. Extended affine graphs follow their own rule alone; a quantized graph the block-scale
-    rule declines still qualifies here, since the batch-invariant engine serves its quantizers."""
+    phase the C++ node accepts. Extended affine graphs follow their own rule alone; quantizations of Y the block-scale
+    rule declines still qualify here, since the batch-invariant engine serves them, but a quantization of another
+    tensor does not."""
     if not graph._requires_batch_invariant:
         return False
     from .norm.config_sm100 import NormVariant
-    from .norm.graph_analyzer import _norm_node, analyze, rowwise_axes_mismatch
+    from .norm.graph_analyzer import _norm_node, analyze, quantize_coverage_mismatch, rowwise_axes_mismatch
 
     facts = analyze(graph)
-    if facts is None or facts.invalid or facts.extended_affine:
+    if facts is None or facts.invalid or facts.extended_affine or quantize_coverage_mismatch(facts) is not None:
         return False
     if facts.variant != NormVariant.RMS_NORM or facts.phase != "fprop" or facts.scale_t is None or rowwise_axes_mismatch(facts) is not None:
         return False
