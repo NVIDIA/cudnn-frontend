@@ -102,8 +102,8 @@ _BLOCK_SCALED_JAX_ERROR = (
 class GroupedGemmWgradSm100(APIBase):
     """Stable public facade that selects the WGrad backend during support checking.
 
-    ``pdl_mode`` and ``sample_scheduler_counter`` (with ``scheduler_counter_tensor`` in ``execute``) run one MXFP8 wgrad
-    as several launches that share a caller-owned claim counter; they are block-scaled only. See
+    ``pdl_mode`` and ``sample_scheduler_counter`` (with ``scheduler_counter_tensor`` in ``execute``) run one wgrad as
+    several launches that share a caller-owned claim counter, on both backends. See
     ``GroupedGemmWgradBlockScaledAPI`` for their contract, in short: a non-default ``pdl_mode`` requires ``use_pdl`` and
     excludes ``launch_pdl_dependents_at_entry``, and with ``pdl_mode="trigger_then_wait_at_exit"`` the caller guarantees
     that no input of this GEMM is written by the grid right before it on the stream.
@@ -162,6 +162,7 @@ class GroupedGemmWgradSm100(APIBase):
         pdl_mode: str = "wait_at_start",
         sample_scheduler_counter: Optional[torch.Tensor] = None,
         streaming_signal_rows: int = 0,
+        producer_is_pdl_primary: bool = False,
     ) -> None:
         super().__init__()
         check_pdl_mode(pdl_mode, use_pdl, launch_pdl_dependents_at_entry)
@@ -193,16 +194,15 @@ class GroupedGemmWgradSm100(APIBase):
             )
             self.backend = backend
             if backend is GroupedGemmBackend.BF16:
-                kwargs = dict(kwargs)
-                if kwargs.pop("pdl_mode") != "wait_at_start" or kwargs.pop("sample_scheduler_counter") is not None:
-                    raise ValueError("pdl_mode and sample_scheduler_counter require the block-scaled WGrad backend")
                 self._implementation = GroupedGemmWgradBf16API(**kwargs)
             else:
                 if detect_framework(kwargs["sample_a"]) == "jax":
                     raise ValueError(_BLOCK_SCALED_JAX_ERROR)
-                if kwargs.pop("streaming_signal_rows"):
-                    raise ValueError("streaming_signal_rows requires the BF16 WGrad backend")
-                self._implementation = GroupedGemmWgradBlockScaledAPI(**kwargs)
+                bf16_only = ("streaming_signal_rows", "producer_is_pdl_primary")
+                for name in bf16_only:
+                    if kwargs[name]:
+                        raise ValueError(f"{name} requires the BF16 WGrad backend")
+                self._implementation = GroupedGemmWgradBlockScaledAPI(**{k: v for k, v in kwargs.items() if k not in bf16_only})
             self._kernel = self._implementation._kernel
             self.weight_mode = self._implementation.weight_mode
         supported = self._implementation.check_support()
@@ -236,6 +236,7 @@ class GroupedGemmWgradSm100(APIBase):
         global_scale_b: None = None,
         current_stream: Optional[cuda.CUstream] = None,
         descriptor_workspace: None = None,
+        scheduler_counter_tensor: Optional[torch.Tensor] = None,
         streaming_signal: Optional[torch.Tensor] = None,
     ) -> None: ...
 
@@ -278,8 +279,6 @@ class GroupedGemmWgradSm100(APIBase):
     ) -> None:
         if self._implementation is None:
             raise RuntimeError("Kernel not compiled; call compile() first")
-        if scheduler_counter_tensor is not None and not isinstance(self._implementation, GroupedGemmWgradBlockScaledAPI):
-            raise ValueError("scheduler_counter_tensor requires the block-scaled WGrad backend")
         if descriptor_workspace is not None and not isinstance(
             self._implementation,
             GroupedGemmWgradBlockScaledAPI,
@@ -372,8 +371,8 @@ def grouped_gemm_wgrad_wrapper_sm100(
 ) -> TupleDict:
     """Compile and execute grouped GEMM wgrad through the selected backend API.
 
-    ``scheduler_counter_tensor`` (torch block-scaled, with ``atomic_counter_claim``): a caller-owned contiguous 1-D CUDA
-    int32 claim counter in place of the per-call one. No launch resets it; the caller zeroes it on the stream before the
+    ``scheduler_counter_tensor`` (torch, with ``atomic_counter_claim``): a caller-owned contiguous 1-D CUDA
+    int32 claim counter (one element for BF16) in place of the per-call one. No launch resets it; the caller zeroes it on the stream before the
     first of the calls that share it, and those calls split one tile list.
     """
     if sfa_tensor is not None and detect_framework(a_tensor) == "jax":
@@ -500,8 +499,8 @@ def grouped_gemm_wgrad_wrapper_sm100(
         raise ValueError(_BLOCK_SCALED_JAX_ERROR)
     if descriptor_workspace is not None and (backend is not GroupedGemmBackend.BLOCK_SCALED or framework != "torch"):
         raise ValueError("descriptor_workspace is supported only for torch block-scaled WGrad")
-    if scheduler_counter_tensor is not None and (backend is not GroupedGemmBackend.BLOCK_SCALED or framework != "torch"):
-        raise ValueError("scheduler_counter_tensor is supported only for torch block-scaled WGrad")
+    if scheduler_counter_tensor is not None and framework != "torch":
+        raise ValueError("scheduler_counter_tensor is supported only for torch WGrad")
     wgrad_shape = (expert_cnt, hidden, intermediate)
     if wgrad_tensor is None and wgrad_ptrs is None:
         wgrad_tensor = wgrad_allocate_output(framework, wgrad_shape, wgrad_dtype, accumulate_on_output, a_tensor, current_stream)

@@ -204,6 +204,7 @@ class MoEStreamingInputBlockSignalTileScheduler:
         rows_alignment: int,
         device_layout: bool,
         release_zero: ReleaseZero,
+        release_after_last_claim: bool = False,
     ):
         self.params = params
         self.expert_freq_offsets = expert_freq_offsets
@@ -216,6 +217,7 @@ class MoEStreamingInputBlockSignalTileScheduler:
         self.device_layout = device_layout
         # The kernel's release-zero (consume-then-arrive slot release), wrapped once at kernel entry; never serialized.
         self.release_zero = release_zero
+        self.release_after_last_claim = release_after_last_claim
         # Rows per signal[] slot, derived from the expert row alignment and the tile (never serialized).  Experts are
         # padded to whole M tiles here (there is no tail tile under the cluster tile M), so a slot is one M tile.
         assert isinstance(rows_alignment, int), f"rows_alignment must be a build-time int, not {rows_alignment}"
@@ -260,6 +262,7 @@ class MoEStreamingInputBlockSignalTileScheduler:
             rows_alignment=self.rows_alignment,
             device_layout=const_expr(self.device_layout),
             release_zero=self.release_zero,
+            release_after_last_claim=const_expr(self.release_after_last_claim),
         )
 
     @staticmethod
@@ -273,13 +276,16 @@ class MoEStreamingInputBlockSignalTileScheduler:
         rows_alignment: int,
         release_zero: ReleaseZero,
         device_layout: bool = False,
+        release_after_last_claim: bool = False,
     ) -> "MoEStreamingInputBlockSignalTileScheduler":
         """Create the scheduler from the claim counter ``counter_ptr``; ``signal[]`` and the scheduler state follow it.
         ``rows_alignment``: the kernel's expert row alignment (every ``padded_offsets`` entry is a multiple of it); the
         scheduler derives the rows per signal slot from it and the cluster tile M.
         ``device_layout``: wait for the dispatch-written layout before the first claim (see the module docstring).
         ``release_zero``: ``release_zero(<the kernel's release-zero argument>)``, which orders each slot release after the
-        read of the slot (consume-then-arrive slot release)."""
+        read of the slot (consume-then-arrive slot release).
+        ``release_after_last_claim``: ``griddepcontrol.launch_dependents`` once the CTA receives END. Not at entry: the claims
+        wait on a producer that may still need SMs, which an early-launched dependent grid could take."""
         # %cluster_ctarank, hinted warp-uniform so it lands in a uniform register; CTAs are x-fastest in the cluster.
         cta_rank_in_cluster = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
         cta_id_in_cluster = (
@@ -309,6 +315,7 @@ class MoEStreamingInputBlockSignalTileScheduler:
             rows_alignment=rows_alignment,
             device_layout=device_layout,
             release_zero=release_zero,
+            release_after_last_claim=release_after_last_claim,
         )
 
     @cute.jit
@@ -325,6 +332,9 @@ class MoEStreamingInputBlockSignalTileScheduler:
             self.release_zero,
         )
         self._dynamic_state.consumer_state.advance()
+        if const_expr(self.release_after_last_claim):
+            if not work_tile_info.is_valid_tile:
+                cute.arch.griddepcontrol_launch_dependents()
         return work_tile_info
 
     @cute.jit
@@ -673,6 +683,21 @@ class MoEStreamingInputBlockSignalTileScheduler:
         return Int32(ceil_div(self.params.hidden, const_expr(self.params.cta_tile_shape_mnk[2])))
 
 
+def pdl_release_placement(use_streaming_signal_sched: bool, launch_pdl_dependents_at_entry: bool, producer_is_pdl_primary: bool) -> Tuple[bool, bool]:
+    """Where ``launch_pdl_dependents_at_entry`` lets the kernel's dependent launch: ``(at entry, after the CTA's last claim)``.
+
+    A kernel that lets its dependents launch must not then wait on a grid that may still need SMs: the dependent grid can
+    take every free SM.  The signal scheduler waits on its producer until its last claim, so it releases there.  With
+    ``producer_is_pdl_primary`` the producer is this GEMM's programmatic primary on the same stream, so every producer CTA
+    is resident or done before the GEMM launches, and the release stays at entry (a dependent GEMM on the same claim
+    counter then shares the tiles).  ``producer_is_pdl_primary`` needs ``streaming_signal_capacity`` and
+    ``launch_pdl_dependents_at_entry``."""
+    if producer_is_pdl_primary and not (use_streaming_signal_sched and launch_pdl_dependents_at_entry):
+        raise ValueError("producer_is_pdl_primary requires streaming_signal_capacity and launch_pdl_dependents_at_entry")
+    after_last_claim = use_streaming_signal_sched and launch_pdl_dependents_at_entry and not producer_is_pdl_primary
+    return launch_pdl_dependents_at_entry and not after_last_claim, after_last_claim
+
+
 class StreamingInputSignalMixin:
     """The streaming input signal wiring of a MoE grouped GEMM kernel whose A (and SFA) a producer fills while it runs: the
     options, the workspace, the scheduler, entry and exit.  Contract and options:
@@ -693,10 +718,11 @@ class StreamingInputSignalMixin:
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
         launches_helper: bool = False,
+        producer_is_pdl_primary: bool = False,
     ) -> None:
         """Check and keep the options.  ``unmet_requirement``: what this kernel configuration lacks for a producer (for
         example "dense weights"), or None.  ``launches_helper``: the host launch puts the kernel's helper_kernel right
-        before it (``reject_pdl_behind_helper``)."""
+        before it (``reject_pdl_behind_helper``).  ``producer_is_pdl_primary``: see ``pdl_release_placement``."""
         self.streaming_signal_capacity = streaming_signal_capacity
         self.use_streaming_signal_sched = streaming_signal_capacity is not None
         if self.use_streaming_signal_sched and not use_dynamic_sched:
@@ -711,6 +737,10 @@ class StreamingInputSignalMixin:
         self.device_layout = device_layout
         self.use_pdl = use_pdl
         self.launch_pdl_dependents_at_entry = launch_pdl_dependents_at_entry
+        self.producer_is_pdl_primary = producer_is_pdl_primary
+        self.pdl_release_at_entry, self.pdl_release_after_last_claim = pdl_release_placement(
+            self.use_streaming_signal_sched, launch_pdl_dependents_at_entry, producer_is_pdl_primary
+        )
 
     def streaming_input_workspace_bytes(self) -> int:
         """Workspace bytes after the claim counter: ``signal[]`` and the scheduler state (0 without a producer)."""
@@ -749,6 +779,7 @@ class StreamingInputSignalMixin:
                 rows_alignment=self.FIX_PAD_SIZE,
                 release_zero=zero,
                 device_layout=self.device_layout,
+                release_after_last_claim=self.pdl_release_after_last_claim,
             )
         return MoEPersistentTileScheduler.create(
             sched_params,
@@ -761,8 +792,9 @@ class StreamingInputSignalMixin:
 
     @cute.jit
     def streaming_input_entry(self) -> None:
-        """At kernel entry: ``launch_pdl_dependents_at_entry`` lets this kernel's own dependent launch."""
-        if const_expr(self.launch_pdl_dependents_at_entry):
+        """At kernel entry: ``launch_pdl_dependents_at_entry`` lets this kernel's own dependent launch (with the signal
+        scheduler, after the last claim instead, unless ``producer_is_pdl_primary``)."""
+        if const_expr(self.pdl_release_at_entry):
             cute.arch.griddepcontrol_launch_dependents()
 
     @cute.jit

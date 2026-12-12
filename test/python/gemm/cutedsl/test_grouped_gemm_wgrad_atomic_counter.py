@@ -795,10 +795,10 @@ def test_atomic_counter_claim_api_surface():
     # signal follow it.
     names = [p.name for p in init]
     at = names.index("atomic_counter_claim")
-    after = ["use_pdl", "launch_pdl_dependents_at_entry", "pdl_mode", "sample_scheduler_counter", "streaming_signal_rows"]
+    after = ["use_pdl", "launch_pdl_dependents_at_entry", "pdl_mode", "sample_scheduler_counter", "streaming_signal_rows", "producer_is_pdl_primary"]
     assert names[at - 1] == "input_order" and names[at + 1 :] == after
     assert all(p.default is False for p in init[at : at + 3])
-    assert init[at + 3].default == "wait_at_start" and init[at + 4].default is None and init[at + 5].default == 0
+    assert init[at + 3].default == "wait_at_start" and init[at + 4].default is None and init[at + 5].default == 0 and init[at + 6].default is False
     counter = inspect.signature(cudnn.grouped_gemm_wgrad_wrapper_sm100).parameters["scheduler_counter_tensor"]
     assert counter.kind is inspect.Parameter.KEYWORD_ONLY and counter.default is None
     size = inspect.signature(cudnn.get_grouped_gemm_wgrad_workspace_size_sm100).parameters["atomic_counter_claim"]
@@ -1108,13 +1108,13 @@ def _counter_op(problem, counter, output_mode="dense", **options):
     kwargs = dict(
         sample_a=problem["a"],
         sample_b=problem["b"],
-        sample_sfa=problem["sfa"],
-        sample_sfb=problem["sfb"],
+        sample_sfa=problem.get("sfa"),
+        sample_sfb=problem.get("sfb"),
         sample_offsets=problem["offsets"],
         acc_dtype=torch.float32,
         mma_tiler_mn=SPLIT_TILE,
         cluster_shape_mn=SPLIT_CLUSTER,
-        sf_vec_size=32,
+        sf_vec_size=32 if "sfa" in problem else 16,
         atomic_counter_claim=True,
         sample_scheduler_counter=counter,
         **options,
@@ -1130,21 +1130,54 @@ def _counter_op(problem, counter, output_mode="dense", **options):
     return op
 
 
+COUNTER_API_CASES = [("mxfp8", "dense"), ("mxfp8", "discrete"), ("bf16", "dense"), ("bf16", "discrete"), ("bf16_wide", "dense")]
+
+
 @pytest.mark.L0
-@pytest.mark.parametrize("output_mode", ["dense", "discrete"])
-def test_scheduler_counter_class_api_and_wrapper(output_mode):
-    """The class API and the wrapper take the caller's counter. Two class-API objects (in the wait_then_trigger /
-    trigger_then_wait_at_exit pair for dense output) split one tile list, eager and from a CUDA graph; a second call on
-    the same counter without zeroing it runs no tile, so no launch resets it. The presence of the counter must match
-    construction."""
-    problem = split_problem()
+@pytest.mark.parametrize("precision,output_mode", COUNTER_API_CASES, ids=[f"{p}-{o}" for p, o in COUNTER_API_CASES])
+def test_scheduler_counter_class_api_and_wrapper(monkeypatch, precision, output_mode):
+    """The class API and the wrapper take the caller's counter, MXFP8 and BF16 (the stock kernel, and the wide one forced
+    on this shape). Two class-API objects (in the wait_then_trigger / trigger_then_wait_at_exit pair for dense output)
+    split one tile list, eager and from a CUDA graph; a second call on the same counter without zeroing it runs no tile,
+    so no launch resets it. The presence of the counter must match construction."""
+    from cudnn.gemm.cutedsl.grouped.wgrad import _bf16_api
+
+    kernels = []
+    if precision == "mxfp8":
+        problem = split_problem()
+    else:
+        from cudnn.gemm.cutedsl.grouped.wgrad.moe_grouped_gemm_wgrad import MoEGroupedGemmWgradBF16Kernel
+        from cudnn.gemm.cutedsl.grouped.wgrad.moe_grouped_gemm_wgrad_wide import MoEGroupedGemmWgradWideBF16Kernel
+
+        if precision == "bf16_wide":
+            if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+                pytest.skip("The wide BF16 wgrad is SM100/SM103/SM107 only")
+            monkeypatch.setattr(_bf16_api.GroupedGemmWgradBf16API, "_WIDE_MIN_TILES_PER_CLUSTER", 0)
+        else:
+            monkeypatch.setattr(_bf16_api.GroupedGemmWgradBf16API, "_use_wide_tiles", False)
+        monkeypatch.setattr(wgrad_api, "_wgrad_wrapper_memo", {})
+        monkeypatch.setattr(wgrad_api, "_cache_of_GroupedGemmWgradSm100Objects", {})
+        compile_kernel = _bf16_api.cute.compile
+
+        def record(kernel, *args, **kwargs):
+            owner = getattr(kernel, "__self__", kernel)  # the DSL also compiles bound methods
+            if isinstance(owner, (MoEGroupedGemmWgradBF16Kernel, MoEGroupedGemmWgradWideBF16Kernel)) and all(owner is not k for k in kernels):
+                kernels.append(owner)
+            return compile_kernel(kernel, *args, **kwargs)
+
+        monkeypatch.setattr(_bf16_api.cute, "compile", record)
+        problem = make_grouped_gemm_wgrad_bf16_problem(group_k_list=SPLIT_GROUPS, m=SPLIT_M, n=SPLIT_N)
+    sf = dict(sf_vec_size=32) if precision == "mxfp8" else {}
     discrete = output_mode == "discrete"
     expected = torch.full_like(problem["output"], float("nan"))
     plain = _counter_op(problem, None, output_mode)
     _class_execute_out = dict(wgrad_ptrs=_expert_ptrs(expected)) if discrete else dict(wgrad_tensor=expected)
-    plain.execute(problem["a"], problem["b"], problem["sfa"], problem["sfb"], problem["offsets"], **_class_execute_out)
+    plain.execute(problem["a"], problem["b"], problem.get("sfa"), problem.get("sfb"), problem["offsets"], **_class_execute_out)
     torch.cuda.synchronize()
-    check_ref_grouped_gemm_wgrad(expected, problem["reference"])
+    if precision == "mxfp8":
+        check_ref_grouped_gemm_wgrad(expected, problem["reference"])
+    else:
+        assert_grouped_gemm_wgrad_close(expected, grouped_gemm_wgrad_bf16_reference(problem))
 
     counter = torch.zeros(1, dtype=torch.int32, device="cuda")
     pdl = {} if discrete else dict(use_pdl=True)
@@ -1154,7 +1187,7 @@ def test_scheduler_counter_class_api_and_wrapper(output_mode):
     target = dict(wgrad_ptrs=_expert_ptrs(out)) if discrete else dict(wgrad_tensor=out)
 
     def run(op):
-        op.execute(problem["a"], problem["b"], problem["sfa"], problem["sfb"], problem["offsets"], **target, scheduler_counter_tensor=counter)
+        op.execute(problem["a"], problem["b"], problem.get("sfa"), problem.get("sfb"), problem["offsets"], **target, scheduler_counter_tensor=counter)
 
     def chain():
         counter.zero_()
@@ -1185,20 +1218,20 @@ def test_scheduler_counter_class_api_and_wrapper(output_mode):
     assert bool(out.isnan().all()), "a launch reset the caller's counter"
 
     with pytest.raises(ValueError, match="presence must match"):
-        first.execute(problem["a"], problem["b"], problem["sfa"], problem["sfb"], problem["offsets"], **target)
+        first.execute(problem["a"], problem["b"], problem.get("sfa"), problem.get("sfb"), problem["offsets"], **target)
     with pytest.raises(ValueError, match="presence must match"):
-        plain.execute(problem["a"], problem["b"], problem["sfa"], problem["sfb"], problem["offsets"], **target, scheduler_counter_tensor=counter)
+        plain.execute(problem["a"], problem["b"], problem.get("sfa"), problem.get("sfb"), problem["offsets"], **target, scheduler_counter_tensor=counter)
     with pytest.raises(ValueError, match="CUDA int32"):
         run_bad = counter.to(torch.int64)
-        first.execute(problem["a"], problem["b"], problem["sfa"], problem["sfb"], problem["offsets"], **target, scheduler_counter_tensor=run_bad)
+        first.execute(problem["a"], problem["b"], problem.get("sfa"), problem.get("sfb"), problem["offsets"], **target, scheduler_counter_tensor=run_bad)
 
     # The wrapper: the counter goes into its cache key; it is used, not reset.
     def wrapper(c):
         cudnn.grouped_gemm_wgrad_wrapper_sm100(
             a_tensor=problem["a"],
             b_tensor=problem["b"],
-            sfa_tensor=problem["sfa"],
-            sfb_tensor=problem["sfb"],
+            sfa_tensor=problem.get("sfa"),
+            sfb_tensor=problem.get("sfb"),
             offsets_tensor=problem["offsets"],
             output_mode=output_mode,
             wgrad_tensor=None if discrete else out,
@@ -1207,7 +1240,7 @@ def test_scheduler_counter_class_api_and_wrapper(output_mode):
             wgrad_dtype=out.dtype,
             mma_tiler_mn=SPLIT_TILE,
             cluster_shape_mn=SPLIT_CLUSTER,
-            sf_vec_size=32,
+            **sf,
             atomic_counter_claim=True,
             scheduler_counter_tensor=c,
         )
@@ -1223,5 +1256,11 @@ def test_scheduler_counter_class_api_and_wrapper(output_mode):
     assert bool(out.isnan().all()), "the wrapper reset the caller's counter"
     with pytest.raises(ValueError, match="requires atomic_counter_claim"):
         cudnn.grouped_gemm_wgrad_wrapper_sm100(
-            problem["a"], problem["b"], problem["sfa"], problem["sfb"], problem["offsets"], wgrad_tensor=out, sf_vec_size=32, scheduler_counter_tensor=counter
+            problem["a"], problem["b"], problem.get("sfa"), problem.get("sfb"), problem["offsets"], wgrad_tensor=out, **sf, scheduler_counter_tensor=counter
         )
+    if precision != "mxfp8":
+        # Every BF16 object above compiled the kernel the precision names, in the mode it was built with.
+        kernel_class = MoEGroupedGemmWgradWideBF16Kernel if precision == "bf16_wide" else MoEGroupedGemmWgradBF16Kernel
+        assert [type(k) for k in kernels] == [kernel_class] * 4
+        modes = ["wait_at_start"] * 4 if discrete else ["wait_at_start", "wait_then_trigger", "trigger_then_wait_at_exit", "wait_at_start"]
+        assert [k.pdl_mode for k in kernels] == modes

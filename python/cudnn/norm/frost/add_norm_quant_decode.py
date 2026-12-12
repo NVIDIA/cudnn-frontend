@@ -88,6 +88,7 @@ from typing import Any, Dict, Optional, Tuple
 from cudnn._torch_stream import device_context  # imports no framework at module level
 from cudnn.frost import init_order  # imports no framework at module level
 from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error, cutedsl_state
+from cudnn.frost.pdl import cleared
 from cudnn.frost.launch_facts import LaunchShape, kernel_symbols, plain_form
 
 from .kernel.add_norm_quant_decode_config import (
@@ -210,16 +211,18 @@ def make_cfg(hidden, eps, *, add, bf16, quant, store_residual=False, pdl=None, p
     add, bf16, store_residual = _knob("add", add), _knob("bf16", bf16), _knob("store_residual", store_residual)
     pdl, pdl_release = _knob("pdl", pdl, optional=True), _knob("pdl_release", pdl_release, optional=True)
     wait = bool(pdl)
-    return validate_cfg(
-        Cfg(
-            HIDDEN=hidden,
-            EPS=eps,
-            ADD=add,
-            STORE_RESIDUAL=store_residual,
-            BF16_OUT=bf16,
-            QUANT=quant,
-            PDL=wait,
-            PDL_RELEASE=wait if pdl_release is None else pdl_release,
+    return cleared(
+        validate_cfg(
+            Cfg(
+                HIDDEN=hidden,
+                EPS=eps,
+                ADD=add,
+                STORE_RESIDUAL=store_residual,
+                BF16_OUT=bf16,
+                QUANT=quant,
+                PDL=wait,
+                PDL_RELEASE=wait if pdl_release is None else pdl_release,
+            )
         )
     )
 
