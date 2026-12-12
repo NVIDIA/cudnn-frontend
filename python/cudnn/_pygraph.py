@@ -4288,6 +4288,8 @@ _STRUCTURED_OPS = {
             "state_indices",
             "preceding_state_update",
             "preceding_transition",
+            "open_chunk",
+            "positions",
         ),
         attrs=(
             "num_householder",
@@ -4305,6 +4307,7 @@ _STRUCTURED_OPS = {
             "input_context",
             "output_context",
             "qk_l2norm_eps",
+            "call_invariant",
         ),
         outputs=("O", "final_state", "state_checkpoints", "composed_initial_state"),
         maybe={
@@ -4354,6 +4357,7 @@ _STRUCTURED_OPS = {
             "input_context",
             "context_from_forward",
             "qk_l2norm_eps",
+            "call_invariant",
         ),
         outputs=("dQ", "dK", "dV", "dG", "dBeta", "d_initial_state", "d_a_log", "d_dt_bias"),
         maybe={
