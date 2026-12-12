@@ -42,6 +42,9 @@ navigation:
           - page: Attention Gate + Quantize Decode Step (SM100-class)
             path: ../../operations/attention/gate_quant_decode.md
             slug: gate_quant_decode
+          - page: Attention Gate + Row Quantize Decode Step (SM100-class)
+            path: ../../operations/attention/gate_row_quant_decode.md
+            slug: gate_row_quant_decode
           - page: Attention Preparation Decode Step (SM100-class)
             path: ../../operations/attention/attention_prepare_decode.md
             slug: attention_prepare_decode
@@ -273,6 +276,9 @@ navigation:
           - page: Add + RMSNorm + Quantize Decode Step (SM100-class)
             path: ../../operations/normalizations/add_norm_quant_decode.md
             slug: add_norm_quant_decode
+          - page: Norm Pair + Quantize Decode Step (SM100-class)
+            path: ../../operations/normalizations/norm_pair_quant_decode.md
+            slug: norm_pair_quant_decode
       - section: Pointwise and Reduction
         path: ../../operations/Pointwise.md
         slug: operations/Pointwise

@@ -7,27 +7,30 @@ holds); a fresh entry on fresh identical operands; a launch on a side stream; ba
 against the same row inside the first 2 .. 1024 rows of ONE operand set, inside the reversed batch, after an insertion, a removal and
 a permutation of its neighbours (each moves rows across the edge of a 128-row scale tile), duplicated inside one call, and with every
 other row redrawn; the inputs unmodified by a launch and the residual equal to its documented update; the row ceiling and the empty
-call as typed declines; and the goldens (six small cases, recorded with ``CUDNN_DETERMINISM_RECORD=<new dir>`` only after the replay
-and the reference pass).  Run for one form per numerical path and per residual mode (``DETERMINISM_FORMS``): the add with bf16 and
-static E4M3 codes, with bf16 and NVFP4 codes, with bf16 alone; the residual store with E4M3 codes; no residual with E4M3 codes and
-with bf16 and NVFP4 codes.
+call as typed declines; and the goldens (eight small cases, recorded with ``CUDNN_DETERMINISM_RECORD=<new dir>`` only after the
+replay and the reference pass).  Run for one form per numerical path and per residual mode (``DETERMINISM_FORMS``): the add with bf16
+and static E4M3 codes, with bf16 and NVFP4 codes, with bf16 alone; the residual store with E4M3 codes; no residual with E4M3 codes
+and with bf16 and NVFP4 codes; the row form (E4M3 codes and one fp32 scale per row, formed from the row) under the add and without
+a residual.
 
 DIRECTIONS.  The step is an INFERENCE step: forward only.  It has no backward entry, no gradient and no state, so this module has no
 backward cell -- that direction does not exist by contract; it is not a coverage gap of an existing path.  The results are every
-buffer a launch writes: the residual (in / out under ``add``, out under ``store_residual``), ``out``, ``codes`` and the NVFP4
-``scales``.  The entry owns no scratch.  An empty call (zero rows) is not served: it is a typed decline, pinned below, so there is no
-empty-sequence cell.
+buffer a launch writes: the residual (in / out under ``add``, out under ``store_residual``), ``out``, ``codes`` and ``scales``
+(the NVFP4 block scales; the row form's row scales).  The entry owns no scratch.  An empty call (zero rows) is not served: it is a
+typed decline, pinned below, so there is no empty-sequence cell.
 
 WHAT IS HELD FIXED.  The row's sum of squares is ONE fixed tree whose shape depends on ``hidden`` alone -- no split, no pick and no
-knob selects another association -- so there is nothing to pin across batch layouts besides the operands.  The cells build the
+knob selects another association -- so there is nothing to pin across batch layouts besides the operands (the row form's row
+maximum is exact in any order).  The cells build the
 operands ONCE and slice / permute them (the row under test is never redrawn) and keep the one weight and the one scale tensor.  The
 residual is in / out: every execution runs on a fresh copy of the residual's values before the call.  Every output is a fresh
 caller-owned buffer filled with a sentinel (a NaN pattern where the dtype has one), never the entry-owned one, so a reused buffer
 cannot make a comparison pass.  An NVFP4 block scale's POSITION in the 128 x 4 scale layout moves with its row index while its value
 does not: batch layouts are compared on the scale bytes in logical (row, block) order, read through the layout rule
 (``kernel.add_norm_quant_decode_config.scale_byte_offset``), never by offset; the replay and golden cells compare the whole scale
-buffer.  The independent references (``add_norm_quant_utils.assert_reference``: the fp64 bracket of the normalized value, the
-residual, the E4M3 codes, the NVFP4 block scales and code bracket) are a separate check and gate the goldens."""
+buffer.  A row scale of the row form sits at its row's index and is compared as it is.  The independent references
+(``add_norm_quant_utils.assert_reference``: the fp64 bracket of the normalized value, the residual, the E4M3 codes, the NVFP4 block
+scales and code bracket, the row form's scales and codes) are a separate check and gate the goldens."""
 
 import pytest
 
@@ -74,24 +77,27 @@ _INDEX = {}
 
 
 def _scale(k, value=None):
-    """The scale tensor of an entry's form on its device (``None`` for a form without codes)."""
-    quant = k.cfg.QUANT
-    return None if quant is None else scale_tensor(SCALE_VALUES[quant] if value is None else value, k.device)
+    """The scale tensor of an entry's form on its device (``None`` for a form that takes none: no codes, or the row form)."""
+    if not k.cfg.TAKES_SCALE:
+        return None
+    return scale_tensor(SCALE_VALUES[k.cfg.QUANT] if value is None else value, k.device)
 
 
 def run(k, x, res0, weight, scale):
     """One launch into FRESH buffers: a fresh copy of the residual (it is in / out) and fresh caller-owned outputs filled with a
-    sentinel -- the bf16 and E4M3 NaN patterns, ``0xA5`` for NVFP4 code bytes -- except the scale buffer, which its owner zero-fills
-    by contract (the kernel writes the live rows' bytes only).  Returns ``{name: tensor}``: the residual after the call (where the
-    form has one) and every output the form produces."""
+    sentinel -- the bf16, E4M3 and fp32 NaN patterns, ``0xA5`` for NVFP4 code bytes -- except the NVFP4 scale buffer, which its
+    owner zero-fills by contract (the kernel writes the live rows' bytes only).  Returns ``{name: tensor}``: the residual after the
+    call (where the form has one) and every output the form produces."""
     cfg, dev, rows = k.cfg, x.device, x.shape[0]
     uses_residual = cfg.ADD or cfg.STORE_RESIDUAL
     residual = res0.clone() if uses_residual else None
     outs = {}
     if cfg.BF16_OUT:
         outs["out"] = torch.full((rows, cfg.HIDDEN), 0x7FC0, dtype=torch.int16, device=dev).view(BF16)
-    if cfg.QUANT == "e4m3_static":
+    if cfg.QUANT == "e4m3_static" or cfg.ROW_SCALE:
         outs["codes"] = torch.full((rows, cfg.HIDDEN), 0x7F, dtype=U8, device=dev).view(E4M3)
+    if cfg.ROW_SCALE:
+        outs["scales"] = torch.full((rows, 1), 0x7FC00000, dtype=torch.int32, device=dev).view(torch.float32)
     if cfg.QUANT == "nvfp4":
         outs["codes"] = torch.full((rows, cfg.HIDDEN // 2), 0xA5, dtype=U8, device=dev)
         outs["scales"] = torch.zeros(kcfg.scale_rows(rows), cfg.HIDDEN // kcfg.SF_BLOCK, dtype=E4M3, device=dev)
@@ -100,9 +106,10 @@ def run(k, x, res0, weight, scale):
 
 
 def logical(got):
-    """A launch's results with the scale buffer replaced by the live rows' bytes in LOGICAL (row, block) order (device uint8
-    ``[rows, hidden / 16]``): two batch layouts are compared on the bytes a row owns, wherever the layout rule puts them."""
-    if "scales" not in got:
+    """A launch's results with the NVFP4 scale buffer replaced by the live rows' bytes in LOGICAL (row, block) order (device uint8
+    ``[rows, hidden / 16]``): two batch layouts are compared on the bytes a row owns, wherever the layout rule puts them.  The row
+    form's row scales are per row already (fp32 ``[rows, 1]``) and stay as they are."""
+    if "scales" not in got or got["scales"].dtype != E4M3:
         return got
     rows, dev = got["codes"].shape[0], got["codes"].device
     if dev not in _INDEX:
@@ -188,7 +195,7 @@ def test_launch_on_a_side_stream_writes_the_same_bytes(arm, arm_id):
 def test_batch_invariance(form):
     """ONE operand set of 1024 rows.  Every row alone (a one-row call) writes the bytes it writes inside the 1024-row call, inside
     every shorter call that holds it (the first 2 .. 160 rows, on both sides of the 128-row scale-tile edge) and inside the reversed
-    batch: the residual, ``out``, ``codes`` and the row's block scales.  The sum tree is a function of the width alone, so there is
+    batch: the residual, ``out``, ``codes`` and the row's block scales or row scale.  The sum tree is a function of the width alone, so there is
     no split or association to hold fixed across the calls; what changes between "alone" and "inside" is the grid, the row's thread
     block, the scheduling wave it runs in and the position of its scale bytes."""
     dev = _device_or_skip()
@@ -279,7 +286,7 @@ def test_inputs_are_unmodified():
     assert_bitwise(snapshot(dict(x=x, weight=w, **scales)), before, f"the inputs after {launches} launches")
 
 
-@pytest.mark.parametrize("form", ("add-bf16-e4m3", "add-bf16-nvfp4"))
+@pytest.mark.parametrize("form", ("add-bf16-e4m3", "add-bf16-nvfp4", "add-e4m3_row"))
 def test_crosses_a_scheduling_wave(form):
     """The row ceiling is more thread blocks than one scheduling wave holds on this part (``CTAS_PER_SM`` blocks of ``hidden / 8``
     threads per SM): asserted first, because a part on which it did not hold would not run this cell's premise.  Then eight
@@ -332,11 +339,14 @@ def _golden_operands(case, rows, dev):
         pytest.param("add-nvfp4", "add-nvfp4", 3, "random", 37.0, id="add-nvfp4-rows3"),
         pytest.param("add-nvfp4", "add-nvfp4", 130, "structured", 0.25, id="add-nvfp4-rows130"),
         pytest.param("add-bf16-nvfp4", "add-bf16-nvfp4-ties", 2, "ties", 1.0, id="add-bf16-nvfp4-ties-rows2"),
+        pytest.param("add-e4m3_row", "add-e4m3_row", 3, "random", None, id="add-e4m3_row-rows3"),
+        pytest.param("none-e4m3_row", "none-e4m3_row", 3, "random", None, id="none-e4m3_row-rows3"),
     ],
 )
 def test_golden(form, tag, rows, case, scale_value):
-    """Six small cases -- the three residual modes with static E4M3 codes, the NVFP4 codes in one and in two scale tiles, and the
-    exact-tie construction under block scales that are not powers of two: three executions, the independent references, the launch
+    """Eight small cases -- the three residual modes with static E4M3 codes, the NVFP4 codes in one and in two scale tiles, the
+    exact-tie construction under block scales that are not powers of two, and the row form (codes and row scales) under the add
+    and without a residual: three executions, the independent references, the launch
     arms on the same operands (each writes the default's bytes, so the one golden holds for every arm), then the saved hashes of the
     residual and of every output (the scale buffer whole, in its layout).  Recorded into a NEW directory with
     ``CUDNN_DETERMINISM_RECORD`` only after the replay and reference cells pass; a change of these hashes on one runtime is a change

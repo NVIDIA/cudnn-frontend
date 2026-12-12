@@ -736,9 +736,12 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
                 compute_capability not in (100, 103, 107) or not (is_mxfp8 or is_nvfp4),
                 "gate_then_up GLU requires MXFP8 E4M3/E8M0 or NVFP4 E2M1/E4M3 on SM100/103/107",
             )
+            self._not_implemented_error_if(
+                compute_capability == 107 and self.act_func != "swiglu",
+                "gate_then_up GLU on SM107 currently supports swiglu only",
+            )
             self._not_implemented_error_if(n % 256 != 0 or self.mma_tiler_mn[1] != 256, "gate_then_up GLU requires N divisible by 256 and tile_N=256")
             self._not_implemented_error_if(self.b_major != "k", "gate_then_up GLU requires K-major weights")
-            self._not_implemented_error_if(self.act_func != "swiglu", "gate_then_up GLU currently supports swiglu only")
             self._not_implemented_error_if(
                 self.c_dtype not in (None, torch.bfloat16) or self.d_dtype != (torch.float8_e4m3fn if is_mxfp8 else torch.bfloat16),
                 "gate_then_up GLU requires BF16 saved C, E4M3 D for MXFP8, and BF16 D for NVFP4",
@@ -1398,7 +1401,7 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
         geglu_alpha: float = 1.702,
         glu_clamp_max: float = 7.0,
         glu_clamp_min: float = -7.0,
-        situ_beta1: float = 4.0,
+        situ_beta1: Optional[float] = None,
         situ_beta2: float = 25.0,
         current_stream: Optional[cuda.CUstream] = None,
         *,
@@ -1447,7 +1450,8 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
         :param glu_clamp_min: Lower clamp limit applied only to ``up`` (the
             kernel never lower-clamps ``gate``). Default ``-7.0``. Ignored
             when ``act_func == "swiglu"``.
-        :param situ_beta1: Gate tanh scale for SiTU-GLU. Default ``4.0``.
+        :param situ_beta1: Gate tanh scale for SiTU-GLU. Defaults to the
+            compile-time ``self.situ_beta1`` when ``None``.
         :param situ_beta2: Up-branch tanh scale for SiTU-GLU. Default ``25.0``.
         :param current_stream: CUDA stream
         :param scheduler_counter_tensor: Caller-owned contiguous CUDA int32 counter,
@@ -1484,6 +1488,8 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
         # that pre-date the explicit linear_offset kwarg.
         if linear_offset is None:
             linear_offset = 1.0 if self.act_func == "geglu" else 0.0
+        if situ_beta1 is None:
+            situ_beta1 = self.situ_beta1
         if self.act_func == "situglu":
             self._value_error_if(
                 not math.isfinite(situ_beta1) or situ_beta1 <= 0.0,

@@ -18,8 +18,6 @@ from gemm.cutedsl.test_grouped_gemm_canonical_layouts import SF_PHYSICAL_PERMUTE
 from gemm.cutedsl.test_grouped_gemm_swiglu_utils import allocate_grouped_gemm_input_tensors
 from gemm.cutedsl.test_grouped_gemm_dswiglu_utils import allocate_grouped_gemm_dswiglu_tensors, check_ref_grouped_gemm_dswiglu, run_grouped_gemm_dswiglu_ref
 
-pytestmark = pytest.mark.L0
-
 
 @pytest.fixture(autouse=True)
 def require_blackwell():
@@ -117,6 +115,7 @@ def run(
     generate_d_col=True,
     use_dynamic_sched=True,
     generate_h=False,
+    **activation,
 ):
     from cudnn import grouped_gemm_dglu_wrapper_sm100
 
@@ -158,12 +157,14 @@ def run(
         glu_layout="gate_then_up" if canonical else "interleaved_32",
         sf_fp8_dtype_override=cfg.get("sf_fp8_dtype_override"),
         **weight_args,
+        **activation,
     )
     if discrete:
         torch.cuda.synchronize()
     return result
 
 
+@pytest.mark.L0
 @torch_fork_set_rng(seed=0)
 @pytest.mark.parametrize("discrete", [False, True], ids=["dense", "discrete"])
 @pytest.mark.parametrize("discrete_col_sfd", [False, True], ids=["global_col_scales", "expert_col_scales"])
@@ -205,6 +206,7 @@ def test_gate_then_up_dglu_outputs(discrete, discrete_col_sfd, b_major):
             run({**cfg, "n": 192}, invalid, canonical=True)
 
 
+@pytest.mark.L0
 @torch_fork_set_rng(seed=0)
 def test_gate_then_up_dglu_h():
     """h and its column scales do not depend on the GLU layout, and the other outputs keep their canonical bytes."""
@@ -225,6 +227,7 @@ def test_gate_then_up_dglu_h():
     )
 
 
+@pytest.mark.L0
 @torch_fork_set_rng(seed=1)
 @pytest.mark.parametrize("n", [128, 256], ids=["tail_n128", "full_n256"])
 def test_gate_then_up_dglu_dbias(n):
@@ -254,6 +257,7 @@ def test_gate_then_up_dglu_dbias(n):
         assert_bytes(canonical[name], unpair(legacy[name]))
 
 
+@pytest.mark.L0
 @torch_fork_set_rng(seed=2)
 @pytest.mark.parametrize("precision", ["mxfp8", "nvfp4"])
 def test_gate_then_up_dglu_changed_input_graph_replay(precision):
@@ -281,6 +285,7 @@ def test_gate_then_up_dglu_changed_input_graph_replay(precision):
             assert_bytes(output_tensor, expected[name])
 
 
+@pytest.mark.L0
 @torch_fork_set_rng(seed=3)
 @pytest.mark.parametrize("precision", ["mxfp8", "nvfp4"])
 def test_gate_then_up_dglu_expert_batch_invariance(precision):
@@ -350,6 +355,7 @@ def test_gate_then_up_dglu_expert_batch_invariance(precision):
         assert_bytes(inputs[name], snapshot)
 
 
+@pytest.mark.L0
 @torch_fork_set_rng(seed=4)
 @pytest.mark.parametrize("discrete", [False, True], ids=["dense", "discrete"])
 @pytest.mark.parametrize("n", [128, 256], ids=["tail_n128", "full_n256"])
@@ -369,6 +375,7 @@ def test_gate_then_up_nvfp4_dglu(discrete, n):
         assert_bytes(replay[name], tensor)
 
 
+@pytest.mark.L0
 @torch_fork_set_rng(seed=5)
 @pytest.mark.parametrize("discrete", [False, True], ids=["dense", "discrete"])
 @pytest.mark.parametrize("b_major", ["k", "n"])
@@ -416,6 +423,7 @@ def test_gate_then_up_bf16_dglu(discrete, b_major, dbias):
     assert_bytes(replay["d_row_tensor"], saved)
 
 
+@pytest.mark.L0
 @torch_fork_set_rng(seed=6)
 def test_gate_then_up_bf16_dglu_changed_input_graph_replay():
     from cudnn import grouped_gemm_dglu_wrapper_sm100
@@ -455,6 +463,7 @@ def test_gate_then_up_bf16_dglu_changed_input_graph_replay():
             assert_bytes(tensor, expected[name])
 
 
+@pytest.mark.L0
 @torch_fork_set_rng(seed=8)
 @pytest.mark.parametrize("precision", ["mxfp8", "nvfp4"])
 @pytest.mark.parametrize("discrete", [False, True], ids=["dense_alias", "discrete_alias"])
@@ -556,6 +565,7 @@ def test_gate_then_up_legacy_dswiglu_output_buffers(precision, discrete):
     torch.cuda.synchronize()  # Retain discrete weight owners until both launches complete.
 
 
+@pytest.mark.L0
 @torch_fork_set_rng(seed=9)
 def test_gate_then_up_bf16_dglu_expert_batch_invariance():
     from cudnn import grouped_gemm_dglu_wrapper_sm100
@@ -606,6 +616,7 @@ def test_gate_then_up_bf16_dglu_expert_batch_invariance():
         assert_bytes(p[name], tensor)
 
 
+@pytest.mark.L0
 @torch_fork_set_rng(seed=10)
 @pytest.mark.parametrize("precision", ["bf16", "nvfp4", "mxfp8"])
 def test_gate_then_up_dglu_reference_and_replay(precision):
@@ -668,3 +679,157 @@ def test_gate_then_up_dglu_reference_and_replay(precision):
         else:
             assert_bytes(actual["amax_tensor"], legacy["amax_tensor"])
     assert_replays(invoke, repeats=4)
+
+
+ACTIVATION_OPTIONS = {
+    "geglu": dict(act_func="dgeglu", geglu_alpha=1.702, linear_offset=1.0, glu_clamp_min=-7.0, glu_clamp_max=7.0),
+    "clamped_swiglu": dict(act_func="dgeglu", geglu_alpha=1.0, linear_offset=0.0, glu_clamp_min=-1.5, glu_clamp_max=2.0),
+    "situ_default": dict(act_func="dsituglu", situ_beta1=4.0, situ_beta2=25.0),
+    "situ_custom": dict(act_func="dsituglu", situ_beta1=2.0, situ_beta2=8.0),
+}
+
+
+def add_clamp_probes(c, activation):
+    """Gate above max; up below min and above max; inclusive edges and negative gate."""
+    lo, hi = activation["glu_clamp_min"], activation["glu_clamp_max"]
+    c[:, :5, 0] = torch.tensor([hi + 1, 1, 1, hi, lo - 1], device=c.device)
+    c[:, 32:37, 0] = torch.tensor([1, lo - 1, hi + 1, hi, lo], device=c.device)
+
+
+@torch_fork_set_rng(seed=13)
+@pytest.mark.parametrize("precision", ["mxfp8", "nvfp4"])
+@pytest.mark.parametrize(
+    "activation,discrete,discrete_col_sfd",
+    [
+        pytest.param("geglu", False, False, id="geglu-dense", marks=pytest.mark.L1),
+        pytest.param("clamped_swiglu", True, False, id="clamped_swiglu-discrete", marks=pytest.mark.L0),
+        pytest.param("situ_default", False, False, id="situ_default-dense", marks=pytest.mark.L0),
+        pytest.param("situ_custom", True, True, id="situ_custom-discrete-expert_col_scales", marks=pytest.mark.L0),
+    ],
+)
+def test_gate_then_up_blockscaled_activations(precision, activation, discrete, discrete_col_sfd):
+    options = ACTIVATION_OPTIONS[activation]
+    cfg, inputs = problem(n=256, group_m=(256,), precision=precision)
+    if options["act_func"] == "dgeglu":
+        add_clamp_probes(inputs["c_tensor"], options)
+    launch = dict(discrete=discrete, discrete_col_sfd=discrete_col_sfd, dbias=True)
+    legacy = run(cfg, inputs, canonical=False, **launch, **options)
+    check_ref_grouped_gemm_dswiglu(inputs, legacy, {**cfg, **launch, **options})
+    natural = {**inputs, "c_tensor": unpair(inputs["c_tensor"]).squeeze(-1).contiguous()}
+
+    def invoke():
+        result = run(cfg, natural, canonical=True, **launch, **options)
+        # NVFP4 BF16 output has no live column plane; its extra output is amax.
+        keys = ("d_row_tensor", "dbias_tensor", "dprob_tensor")
+        keys += ("d_col_tensor", "sfd_row_tensor", "sfd_col_tensor") if precision == "mxfp8" else ("amax_tensor",)
+        return {key: result[key] for key in keys}
+
+    actual = invoke()
+    assert_bytes(actual["d_row_tensor"], unpair(legacy["d_row_tensor"]))
+    assert_bytes(actual["dprob_tensor"], legacy["dprob_tensor"])
+    torch.testing.assert_close(actual["dbias_tensor"], unpair(legacy["dbias_tensor"]), atol=0.1, rtol=0.02)
+    if precision == "mxfp8":
+        n_out = 2 * cfg["n"]
+        assert_bytes(actual["d_col_tensor"], unpair(legacy["d_col_tensor"]))
+        assert_bytes(logical_scales(actual["sfd_row_tensor"], 256, n_out), unpair(logical_scales(legacy["sfd_row_tensor"], 256, n_out), block=1))
+        col = lambda t: column_scales(t, n_out, (256,), launch["discrete_col_sfd"])
+        assert_bytes(col(actual["sfd_col_tensor"]), unpair(col(legacy["sfd_col_tensor"]), axis=0))
+    else:
+        assert_bytes(actual["amax_tensor"], legacy["amax_tensor"])
+    # dbias is a BF16 atomic reduction; do not promise raw-byte replay for it.
+    assert_replays(lambda: {key: value for key, value in invoke().items() if key != "dbias_tensor"}, repeats=4)
+
+
+def bf16_activation_inputs(discrete=False, b_major="k", n=384):
+    from gemm.cutedsl.test_grouped_gemm_dglu_bf16_utils import make_grouped_gemm_dglu_bf16_problem
+
+    p = make_grouped_gemm_dglu_bf16_problem(n=n, discrete=discrete, b_major=b_major)
+    weights = dict(b_ptrs=p["b_ptrs"], n=n, b_dtype=torch.bfloat16) if discrete else dict(b_tensor=p["b_storage"])
+    return p, dict(
+        a_tensor=p["a"],
+        sfa_tensor=None,
+        padded_offsets=p["offsets"],
+        alpha_tensor=p["alpha"],
+        beta_tensor=p["beta"],
+        prob_tensor=p["prob"],
+        b_major=b_major,
+        **weights,
+    )
+
+
+@pytest.mark.parametrize(
+    "activation,discrete,b_major,dbias,rounded",
+    [
+        pytest.param("situ_default", False, "k", False, False, marks=pytest.mark.L0),
+        pytest.param("situ_default", True, "n", True, True, marks=pytest.mark.L0),
+        pytest.param("situ_custom", False, "n", True, False, marks=pytest.mark.L0),
+        pytest.param("situ_custom", True, "k", False, True, marks=pytest.mark.L0),
+        pytest.param("geglu", False, "k", False, False, marks=pytest.mark.L1),
+        pytest.param("clamped_swiglu", True, "k", True, False, marks=pytest.mark.L0),
+    ],
+)
+def test_gate_then_up_bf16_activations(activation, discrete, b_major, dbias, rounded):
+    from cudnn import grouped_gemm_dglu_wrapper_sm100
+    from gemm.cutedsl.test_grouped_gemm_dglu_bf16_utils import grouped_gemm_dglu_bf16_reference
+
+    p, kwargs = bf16_activation_inputs(discrete, b_major, n=384 if not dbias else 128)
+    options = ACTIVATION_OPTIONS[activation]
+    if rounded:
+        # With dyadic fixed-point inputs the dot products fit in FP32 exactly.
+        # Otherwise accumulation order alone can move a value across a BF16
+        # midpoint, obscuring whether rounding happened at the right stage.
+        for operand in (p["a"], p["b_storage"], p["b_reference"]):
+            operand.mul_(128).round_().mul_(1 / 128)
+    if options["act_func"] == "dgeglu":
+        add_clamp_probes(p["c"], options)
+        # The BF16 epilogue applies beta to saved C. Use identity so the
+        # explicit clamp boundary probes remain exact.
+        p["beta"].fill_(1)
+    natural_c = unpair(p["c"]).squeeze(-1).contiguous()
+    ref_d, ref_dp, ref_db = grouped_gemm_dglu_bf16_reference(p, generate_dbias=dbias, round_dgrad_to_input_dtype=rounded, **{"linear_offset": 1.0, **options})
+
+    def invoke(canonical, d_dtype=torch.bfloat16, activation_tensor=None):
+        return grouped_gemm_dglu_wrapper_sm100(
+            **kwargs,
+            c_tensor=natural_c if canonical else p["c"],
+            dprob_tensor=torch.zeros_like(p["dprob"]),
+            generate_dbias=dbias,
+            deterministic=not dbias,
+            round_dgrad_to_input_dtype=rounded,
+            vector_f32=discrete,
+            d_dtype=d_dtype,
+            glu_layout="gate_then_up" if canonical else "interleaved_32",
+            activation_tensor=activation_tensor,
+            **options,
+        )
+
+    legacy = invoke(False)
+    actual = invoke(True)
+    assert_bytes(actual["d_row_tensor"], unpair(legacy["d_row_tensor"]))
+    assert_bytes(actual["dprob_tensor"], legacy["dprob_tensor"])
+    torch.testing.assert_close(actual["d_row_tensor"], unpair(ref_d).bfloat16(), atol=2e-3, rtol=8e-3)
+    torch.testing.assert_close(actual["dprob_tensor"], ref_dp, atol=2e-5, rtol=2e-5)
+    if dbias:
+        torch.testing.assert_close(actual["dbias_tensor"].float(), unpair(ref_db).float(), atol=2e-2, rtol=1.5e-2)
+
+    if options["act_func"] == "dsituglu":
+        fp32 = invoke(False, d_dtype=torch.float32)
+        # The packed K3 expression differentiates the approximate tanh and
+        # reciprocal, while the oracle differentiates the exact sigmoid.
+        rtol = 6e-5 if options["situ_beta1"] == 4.0 else 2e-5
+        torch.testing.assert_close(fp32["d_row_tensor"], ref_d, atol=3e-6, rtol=rtol)
+        if not dbias:
+            token_counts = p["offsets"].diff(prepend=p["offsets"].new_zeros(1))
+            token_beta = p["beta"].repeat_interleave(token_counts, output_size=natural_c.shape[0])
+            gate, up = (natural_c.float() * token_beta[:, None]).chunk(2, dim=1)
+            b1, b2 = options["situ_beta1"], options["situ_beta2"]
+            primal = (b1 * (gate / b1).tanh() * gate.sigmoid()) * (b2 * (up / b2).tanh()) * p["prob"].reshape(-1, 1)
+            activation_tensor = torch.full_like(primal, torch.nan, dtype=torch.bfloat16)
+            recomputed = invoke(True, activation_tensor=activation_tensor)
+            assert recomputed["activation_tensor"] is activation_tensor
+            torch.testing.assert_close(activation_tensor, primal.bfloat16(), atol=2e-3, rtol=8e-3)
+            assert_bytes(recomputed["d_row_tensor"], actual["d_row_tensor"])
+            assert_bytes(recomputed["dprob_tensor"], actual["dprob_tensor"])
+
+    replay_keys = ("d_row_tensor", "dprob_tensor")
+    assert_replays(lambda: {key: value for key, value in invoke(True).items() if key in replay_keys}, repeats=4)

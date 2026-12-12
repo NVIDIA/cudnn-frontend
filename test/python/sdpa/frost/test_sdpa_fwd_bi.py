@@ -44,13 +44,14 @@ QUAD = "sdpa_fwd_sm100_bi_quad"
 # Its D128 prefill placement on the 2-Q body.
 MULTI_Q = "sdpa_fwd_sm100_bi_multi_q"
 # Head dims whose class takes FP8 K/V (widened exactly into the half KV ring; the caller folds the scales).
-FP8_KV_DIMS = {90: (64, 128), 100: (64, 128), 103: (64, 128), 107: (64, 128)}.get(_SM, ())
+# SM100 / SM103 also take per-tensor FP8 K/V at D256 (the lookahead placement).
+FP8_KV_DIMS = {90: (64, 128), 100: (64, 128, 256), 103: (64, 128, 256), 107: (64, 128)}.get(_SM, ())
 # NVFP4 K/V and per-(token, KV head) FP8 scales: the SM100 / SM103 class only (the Rubin row takes per-tensor FP8).
-LOW_BIT_EXT_DIMS = FP8_KV_DIMS if _SM in (100, 103) else ()
+LOW_BIT_EXT_DIMS = (64, 128) if _SM in (100, 103) else ()
 # Per-(token, KV head) FP8 scales in the class: SM90 / SM100 / SM103.
-TH_KV_DIMS = FP8_KV_DIMS if _SM in (90, 100, 103) else ()
+TH_KV_DIMS = (64, 128) if _SM in (90, 100, 103) else ()
 # NVFP4 K/V in the class: SM90 / SM100 / SM103.
-NVFP4_KV_DIMS = FP8_KV_DIMS if _SM in (90, 100, 103) else ()
+NVFP4_KV_DIMS = (64, 128) if _SM in (90, 100, 103) else ()
 # Low-bit K/V without the note runs on the SM100 / SM103 single-Q row; SM107 has no non-invariant low-bit provider here.
 NON_BI_LOW_BIT = _SM in (100, 103)
 H_Q, H_KV = 8, 2
@@ -762,7 +763,7 @@ def test_small_pages_keep_the_page16_rows(d, page):
     """Pools of 1, 2 and 4 keys per page (SM100 / SM103: the swap-AB placement's gather stage; SM90: the producer
     warpgroup's cp.async gather through D256 and at D512 page 1, one TMA box per page otherwise) store the bytes the same
     rows store at page 16, under every offered plan and CUDA graph replay, for decode and multi-token decode; on SM100 /
-    SM103 at D128 also verify-width steps and chunked prefill (the single-Q body's TMA-LDG warp gather)."""
+    SM103 at D64 and D128 also verify-width steps and chunked prefill (the single-Q body's TMA-LDG warp gather)."""
     if d == 512 and _SM != 90:
         pytest.skip("D512 is in the SM90 class only")
     dtype = torch.bfloat16
@@ -772,7 +773,7 @@ def test_small_pages_keep_the_page16_rows(d, page):
         "decode": [(0, p, p + 1) for p in (0, 511, 512, n - 1)] + [(1, 516, 517), (3, 0, 1)],
         "multi-token decode": [(0, n - 4, n), (1, 513, 517), (2, 60, 64)],
     }
-    if d == 128 and _SM != 90:
+    if d in (64, 128) and _SM != 90:
         steps["verify"] = [(0, n - 32, n), (1, 517 - 64, 517), (2, 48, 64)]
         steps["chunked prefill"] = [(0, 300, 700), (1, 0, 517), (3, 0, 1)]
     for phase, segments in steps.items():
@@ -1008,11 +1009,12 @@ def test_d64_quadrant_placement_stores_the_single_q_rows(page):
 
 
 def _check_multi_q_rows(runs):
-    """Each run leads with the 2-Q placement and offers it at both CTA pairings (THD queries over unpaged K/V: the pair
-    only); every 2-Q plan stores the rows of the single-Q plan of the same run. ``runs``: label -> (run, unpaged THD)."""
+    """Each run leads with the single-Q placement (the decode-optimized class) and offers the 2-Q placement at both CTA
+    pairings (THD queries over unpaged K/V: the pair only); every 2-Q plan stores the rows of the single-Q plan of the same
+    run. ``runs``: label -> (run, unpaged THD)."""
     for label, (run, unpaged_thd) in runs.items():
         names = {plan: run.g.get_plan_name_at_index(plan) for plan in run.plans}
-        assert names[run.plans[0]].startswith(MULTI_Q), (label, names)
+        assert names[run.plans[0]].startswith(BI + "["), (label, names)
         single = [plan for plan, name in names.items() if name.startswith(BI + "[")]
         multi = [plan for plan, name in names.items() if name.startswith(MULTI_Q)]
         cgas = {run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.TILE_CGA_M, 0) for plan in multi}
@@ -1026,8 +1028,8 @@ def _check_multi_q_rows(runs):
 @pytest.mark.skipif(_SM not in (100, 103), reason="the SM100 / SM103 2-Q placement")
 @pytest.mark.parametrize("causal", [True, False], ids=["causal", "bidir"])
 def test_d128_multi_q_placement_stores_the_single_q_rows(causal):
-    """The 2-Q placement leads D128 prefill and stores the single-Q placement's rows bit for bit, at either CTA pairing:
-    dense Q over 16-key pages and THD Q over ragged K/V."""
+    """In the decode-optimized class the 2-Q placement is offered for D128 prefill after the single-Q plans and stores the
+    single-Q placement's rows bit for bit, at either CTA pairing: dense Q over 16-key pages and THD Q over ragged K/V."""
     dtype, d = torch.bfloat16, 128
     reqs = _problem(dtype, d)
     _check_multi_q_rows(
@@ -1302,9 +1304,11 @@ def test_unserved_request_raises_instead_of_falling_back(when):
 @pytest.mark.skipif(_SM not in (100, 103, 107), reason="the SM100 class's admission, on SM100 / SM103 and the Rubin row")
 @pytest.mark.parametrize("case", ["d96", "fp8_kv_d256", "runtime_scale_d256", "bias"])
 def test_note_declines_what_the_class_does_not_serve(case):
-    """The class serves exact head dims with a positive build-time scale and no bias, and FP8 K/V only on the single-Q
-    body's D64 / D128: a D96 graph, BF16 Q over FP8 K/V at D256, a runtime (pass-by-value) attn_scale, whose sign is
-    unknown at build, and an additive bias get no plan from the note."""
+    """The class serves exact head dims with a positive build-time scale and no bias, and on the Rubin row FP8 K/V only
+    at D64 / D128: a D96 graph, BF16 Q over FP8 K/V at D256 (Rubin), a runtime (pass-by-value) attn_scale, whose sign
+    is unknown at build, and an additive bias get no plan from the note."""
+    if case == "fp8_kv_d256" and 256 in FP8_KV_DIMS:
+        pytest.skip("SM100 / SM103 serve FP8 K/V at D256")
     d = {"d96": 96, "bias": 128}.get(case, 256)
     io, kv = cudnn.data_type.BFLOAT16, cudnn.data_type.FP8_E4M3 if case.startswith("fp8_kv") else cudnn.data_type.BFLOAT16
     g = _graph(torch.bfloat16)
@@ -1874,6 +1878,36 @@ def test_fp8_kv_descales_phases_plans_and_rebind(kv_dtype):
         buf.fill_(value)
     for plan in run.plans:
         _assert_rows_equal(fresh, run.launch(plan), f"rebound, plan {run.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(256 not in FP8_KV_DIMS, reason="the class takes FP8 K/V at D256 on SM100 / SM103")
+@pytest.mark.parametrize("dtype, kv_dtype", [(torch.bfloat16, torch.float8_e4m3fn), (torch.float16, torch.float8_e5m2)], ids=["bf16-e4m3", "fp16-e5m2"])
+def test_fp8_kv_d256_phases_plans_and_descales(dtype, kv_dtype):
+    """FP8 K/V at D256 (the lookahead placement): every phase stores the reference layout's rows and stays within
+    tolerance of FP64; every offered plan, a repeat and every plan with descales store the descaled reference rows."""
+    d = 256
+    _check_phases(dtype, d, kv_dtype=kv_dtype)
+    reqs = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=kv_dtype)
+    base = _layout()(reqs, _full(reqs), d, dtype)
+    reference = base.launch()
+    for plan in base.plans:
+        _assert_rows_equal(reference, base.launch(plan), f"plan {base.g.get_plan_name_at_index(plan)}")
+    _assert_rows_equal(reference, base.launch(), "repeat")
+    dk, dv = _DESCALE
+    scaled = _layout()(reqs, _full(reqs), d, dtype, descale=_DESCALE).launch()
+    exact = _reference(_scaled(reqs, dk, dv), d)
+    worst_o = _worst((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in scaled.items()) / dv
+    worst_lse = _worst((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in scaled.items())
+    assert worst_o < (2e-2 if dtype == torch.bfloat16 else 4e-3) and worst_lse < 1e-4, (worst_o, worst_lse)
+    n = reqs[0][0].shape[0]
+    decode = [(0, p, p + 1) for p in (511, 512, n - 1)] + [(1, 516, 517)]
+    for label, run in (
+        ("dense prefill over paged K/V", _dense(reqs, _full(reqs)[::-1], d, dtype, page=16, descale=_DESCALE)),
+        ("decode over paged K/V", _dense(reqs, decode, d, dtype, page=64, descale=_DESCALE)),
+    ):
+        for plan in run.plans:
+            _assert_rows_equal(scaled, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
 
 
 @pytest.mark.L0
@@ -2916,3 +2950,102 @@ def test_fixup_pdl_waits_behind_an_early_releasing_split(ascending):
 
     runs(chain, same)
     runs(replayed(chain), same)
+
+
+_SWAP_PDL_PROBE = """
+import os
+os.environ["CUDNN_FRONTEND_ENABLE_FROST_ENGINES"] = "1"
+import sys
+import torch
+import cudnn
+import test_sdpa_fwd_bi as t
+
+
+def one_split_swap_plan(g, bi=True):
+    # Build one split swap-AB plan (attention + ordered fixup), so the child compiles and dumps only that plan's kernels.
+    g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A])
+    g.check_support()
+    names = [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
+    plan = next(i for i, name in enumerate(names) if name.startswith("sdpa_fwd_sm100_bi_swap") and "KV_CHUNK_SPLIT=1" in name)
+    g.select_plan(plan)
+    g.build_plans()
+    return [plan]
+
+
+t._plans = one_split_swap_plan
+dtype, d = torch.bfloat16, 128
+segments = [(r, n - 1, n) for r, n in enumerate(t.LENGTHS)]
+run = t._dense(t._problem(dtype, d), segments, d, dtype, page=int(sys.argv[1]))
+for plan in run.plans:
+    run.launch(plan)
+torch.cuda.synchronize()
+"""
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("opt_out", [False, True], ids=["pdl", "opt-out"])
+def test_swap_ab_decode_launches_with_pdl(tmp_path, monkeypatch, opt_out):
+    """The public swap-AB decode placement (page 16, and page 1 through its gather stage) launches its attention and ordered
+    fixup with PDL, every PDL kernel waiting before its global reads; ``CUDNN_FRONTEND_DISABLE_PDL`` launches them plain."""
+    if _SM not in (100, 103):
+        pytest.skip("the swap-AB decode placement is SM100 / SM103")
+    import pathlib
+    import re
+
+    from pdl_hazards import _bodies, dump_ptx, s1_violations, s3_violations
+
+    entry = re.compile(r"\.entry\s+([A-Za-z_$][\w$]*)")
+
+    if opt_out:
+        monkeypatch.setenv("CUDNN_FRONTEND_DISABLE_PDL", "1")
+    else:
+        monkeypatch.delenv("CUDNN_FRONTEND_DISABLE_PDL", raising=False)
+    here = pathlib.Path(__file__).resolve().parent
+    # One probe per page size, each building one split swap-AB plan: the dump holds exactly that plan's kernels.
+    for page in (16, 1):
+        work = tmp_path / f"page{page}"
+        work.mkdir()
+        dump = dump_ptx(work, _SWAP_PDL_PROBE, page, paths=[here, here.parent.parent])
+        if opt_out:
+            assert not any(dump.launches.values()), (page, dump.launches)
+            continue
+        # The attention kernel and its ordered fixup, every launch with PDL.
+        assert len(dump.launches) >= 2 and all(dump.launches.values()), (page, dump.launches)
+        # The launch hook names the swap-AB attention by its TMA arguments, not by its PTX symbol, so the waits are checked
+        # over the plan's compiled kernels: each waits, none reads global memory in front of its first wait (S1) or spins
+        # after releasing its dependents (S3).
+        kernels = {name: lines for text in dump.ptx.values() for name, lines in _bodies(text) if name in set(entry.findall(text))}
+        assert len(kernels) >= 2, (page, sorted(kernels))
+        unwaited = sorted(name for name, lines in kernels.items() if not any("griddepcontrol.wait" in ln for ln in lines))
+        assert not unwaited, (page, unwaited)
+        findings = [f"{fn}: {line}" for text in dump.ptx.values() for fn, line in s1_violations(text)]
+        findings += [f"{fn}: spins at {label}" for text in dump.ptx.values() for fn, label in s3_violations(text)]
+        assert not findings, f"page {page}:\n" + "\n".join(findings)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "case, split, early",
+    [
+        ({}, 4, True),
+        ({"shape_overrides": True}, 4, True),  # the binder caps a split launch at the declared B and S_q
+        ({"shape_overrides": True}, 1, False),  # an unsplit plan may rebind B past the build-time grid
+        ({"b": 64}, 4, False),  # 128 x 4 CTAs: more than one wave
+        ({"has_sink": True}, 4, False),  # a split sink launches plain
+    ],
+    ids=["one-wave", "override-split", "override-unsplit", "two-waves", "sink"],
+)
+def test_swap_ab_pdl_release_point(case, split, early, monkeypatch):
+    """The swap-AB placement releases its fixup after the prologue only when every launch the plan admits fits one wave."""
+    from types import SimpleNamespace
+
+    from cudnn.frost import pdl
+    from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab import batch_invariant as swap
+
+    monkeypatch.setattr(pdl, "_SEEN", set())
+    monkeypatch.delenv(pdl.ENV_DISABLE, raising=False)
+    facts = SimpleNamespace(**{**dict(b=4, h_q=8, h_kv=2, has_sink=False, shape_overrides=False, device_sm_count=148), **case})
+    assert swap.pdl_early_release(facts, SimpleNamespace(split_kv=split, pack_gqa=True)) is early
