@@ -2176,7 +2176,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             if capabilities.implementation == owner.NAME and owner.split_domain(facts):
                 knobs = replace(knobs, split_kv=owner.chunk_count(facts))
     if knobs is not None and knobs.cluster_reduce and True not in capabilities.cluster_reduces:
-        return "CLUSTER_K_REDUCE=1 (the split-KV partials reduced inside the launch) is a form of the SM100 D256 swap-AB split decode tile; this engine has no such form"
+        return "CLUSTER_K_REDUCE=1 (the split-KV partials reduced inside the launch) is a form of the SM100 split decode tiles (D256 swap-AB, D128 single-Q); this engine has no such form"
     delegated = (facts.d_qk, facts.d_v)
     if capabilities.delegated_envelope and (facts.device_cc, delegated) not in capabilities.delegated_exact:
         delegated = _selected_d_shape(capabilities, facts, knobs) or delegated
@@ -3075,9 +3075,14 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         if (
             capabilities.sm_lo in (100, 107)
             and (facts.d_qk, facts.d_v) == (256, 256)
-            and (facts.thd or facts.has_epilogue_gate or (knobs is not None and (knobs.cga not in (None, 2) or knobs.pack_gqa)))
+            and (
+                facts.has_epilogue_gate
+                or (knobs is not None and knobs.cga not in (None, 2))
+                # The batch-invariant lookahead placement takes THD and packed queries over FP8 K/V.
+                or (not capabilities.batch_invariant and (facts.thd or (knobs is not None and knobs.pack_gqa)))
+            )
         ):
-            return "native mixed D256 requires dense Q, two CTAs, no gate and no packing"
+            return "native mixed D256 requires two CTAs and no gate, and outside the batch-invariant class dense Q without packing"
         if facts.device_cc == (10, 7) and (facts.d_qk, facts.d_v) == (64, 64) and facts.thd and knobs is not None and (knobs.split_kv or 1) > 1:
             return "native D64 mixed FP8 KV keeps THD execution unsplit"
         binder = cudnn._pybind_module._SdpaThdBinder if facts.thd else cudnn._pybind_module._SdpaDenseBinder
@@ -3742,6 +3747,8 @@ def _sm100_d192_half_specs():
         # FP8 K/V descales: the epilogue's O scale and the host constant of the scores (the batch-invariant row inherits).
         kv_descales=frozenset({"tensor", "token_head"}),
         nvfp4_kv_d_shapes=frozenset({(128, 128)}),
+        # CLUSTER_K_REDUCE: the D128 flavor's in-launch split reduction (contract.cluster_reduce_decline is its domain).
+        cluster_reduces=frozenset({False, True}),
     )
     specs = tuple(
         EngineSpec(
@@ -3771,8 +3778,9 @@ def _sm100_d192_half_specs():
         batch_invariant=True,
         key_mask=True,
         key_mask_thd=True,
-        # D128 only (_sm100_bi_owner.mismatch): the TMA-LDG warp gathers pages below one TMA box with cp.async.
+        # D64 / D128 only (_sm100_bi_owner.mismatch): the TMA-LDG warp gathers pages below one TMA box with cp.async.
         small_pages=frozenset({1, 2, 4}),
+        cluster_reduces=frozenset({False}),  # the ordered fixup reduces the class's chunks
         bi_classes=frozenset({"decode_optimized", "prefill_optimized"}),
     )
     bi_spec = EngineSpec(
@@ -3849,13 +3857,12 @@ def _sm100_small_half_specs():
         cgas_by_d_shape=(),
         tile_ns_by_d_shape=(),
     )
-    # The batch-invariant class's D128 prefill placement on this body: dense, padded, THD or paged queries over half K/V,
-    # fused only; _sm100_bi_multi_q_owner.mismatch holds the rest.
-    d128 = frozenset({(128, 128)})
+    # The batch-invariant class's prefill placement on this body (D128; D64 in the prefill-optimized class): dense, padded,
+    # THD or paged queries over half K/V, fused only; _sm100_bi_multi_q_owner.mismatch holds the rest.
     bi_multi_q = replace(
         multi_q,
         implementation=_sm100_bi_multi_q_owner.NAME,
-        d_shapes=d128,
+        d_shapes=frozenset({(128, 128), (64, 64)}),
         d_pad_multiple=0,
         dynamic_scale=frozenset(),  # the class needs a positive scale, known at build
         zero_scale=False,
@@ -4033,6 +4040,9 @@ def _sm100_d256_specs():
         bias=False,  # the class's fold carries neither the bias nor the per-key kv_mask
         kv_mask=False,
         batch_invariant=True,
+        # FP8 K/V widened exactly in the load warp, with per-tensor descales (descale_v multiplies O before its rounding).
+        mixed_fp8_kv_d_shapes=frozenset({(256, 256)}),
+        kv_descales=frozenset({"tensor"}),
     )
     return (
         EngineSpec(

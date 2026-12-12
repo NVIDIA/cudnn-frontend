@@ -466,6 +466,19 @@ def test_bi_class_admits_the_same_graphs_on_every_blackwell_arch(device_cc):
 
 
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("thd", [False, True])
+@pytest.mark.parametrize("s_q, s_kv", [(512, 32768), (4096, 4096)])
+def test_bi_d128_prefill_2q_leads_only_in_the_prefill_class(device_cc, thd, s_q, s_kv):
+    """A D128 prefill leads with the 2-Q placement in the prefill-optimized class only; the decode-optimized class leads
+    with the single-Q placement and still offers the 2-Q one."""
+    shape = dict(device_cc=device_cc, b=8, h_q=32, h_kv=8, d_qk=128, d_v=128, page_size=64, s_q=s_q, s_kv=s_kv, thd=thd)
+    decode = _bi_plans(**shape)
+    prefill = _bi_plans(**shape, bi_class="prefill_optimized")
+    assert decode[0][0] == "sdpa_fwd_sm100_bi" and any(n == "sdpa_fwd_sm100_bi_multi_q" for n, _ in decode), decode[:3]
+    assert prefill[0][0] == "sdpa_fwd_sm100_bi_multi_q", prefill[:2]
+
+
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
 @pytest.mark.parametrize("group", [4, 6, 8])
 @pytest.mark.parametrize("batch", [1, 4, 16, 100])
 @pytest.mark.parametrize("d", [128, 256])
@@ -652,14 +665,13 @@ def test_bi_packed_plans_follow_the_launched_group(h_q, s_q, b):
 
 
 def test_sm90_whole_group_band():
-    """The SM90 three-WG body packs a non-dividing group whole on MTP graphs (S_q 2-16) at equal head dims, left-windowed or not;
-    single-row graphs, a widened right band, unequal head dims, longer graphs and dividing groups keep the divisor pack."""
+    """The SM90 three-WG body packs a non-dividing group whole on decode / MTP graphs (S_q 1-16) at equal head dims, left-windowed
+    or not; a widened right band, unequal head dims, longer graphs and dividing groups keep the divisor pack."""
     from cudnn.sdpa.fwd.config_sm90 import pack_group, packs_whole_group
 
     for d in (64, 128, 192, 256, 512):
-        for s_q in (2, 4, 16):
+        for s_q in (1, 4, 16):
             assert packs_whole_group(6, s_q, d, d, False)
-    assert not packs_whole_group(6, 1, 128, 128, False)
     assert not packs_whole_group(6, 17, 128, 128, False)
     assert not packs_whole_group(6, 4, 192, 128, False)
     assert not packs_whole_group(6, 4, 128, 128, True)
@@ -1605,6 +1617,106 @@ def test_sm100_fp8_paged_d64_swap_split_is_near_best_on_recorded_ladders():
         assert geomean <= _SWAP_SPLIT_GEOMEAN_BOUND, (cc, geomean)
 
 
+def _fp8_paged_decode(c):
+    """Facts of FlashInfer's paged per-tensor FP8 decode graph (page 16 unless recorded, bf16 O; bottom-right causal past S_q 1) for a
+    recorded cell."""
+    import cudnn
+    from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
+
+    banded = c["s_q"] > 1
+    return SdpaGraphFacts(
+        b=c["b"], h_q=c["h_q"], h_kv=c["h_kv"], s_q=c["s_q"], s_kv=c["s_kv"], d_qk=c["d"], d_v=c["d"], dtype=cudnn.data_type.FP8_E4M3,
+        is_fp8=True, dtype_o=cudnn.data_type.BFLOAT16, causal=banded, bottom_right=banded, has_paged_kv=True, page_size=c.get("page", 16),
+        padded=True, device_cc=tuple(c["cc"]), device_sm_count=B200_SMS,
+    )  # fmt: skip
+
+
+def _first_fp8_decode_key(facts):
+    """(body, pack_gqa, split_kv, cga, sched_policy) of the first FROST plan recommend() proposes, as the ladders key it."""
+    from cudnn.engines.heuristics import is_backend_block
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.fwd import heuristics as H
+
+    offered = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()
+    k = next(p for p in H.recommend("A", facts, offered) if not is_backend_block(p)).knobs
+    body = type(H.select_sm100_small_fp8_geometry(facts, k)).__module__.split(".")[-2].split("fp8_")[-1]
+    return f"{body}/{int(bool(k.pack_gqa))}/{k.split_kv or 1}/{k.cga or 1}/{0 if body == 'swap_ab' else k.sched_policy or 0}"
+
+
+# Recorded dual-KV / multi-Q decode ladders (study f5k_sm100_fp8_decode_split, train + holdout, B200 and B300): every cell's CUDA-graph
+# replay time in us for each (body, pack_gqa, split_kv, cga, sched_policy) the forced ladder admitted. Bounds sit above the fitted
+# regret (geomean 1.045 / 1.015 on cc 10.0 / 10.3, worst 1.29).
+_FP8_DECODE_LADDERS = "split_ladders_sm100_fp8_decode.json"
+_FP8_DECODE_GEOMEAN_BOUND = 1.06
+_FP8_DECODE_CELL_BOUND = 1.35
+
+
+@pytest.mark.host_only(80)
+def test_sm100_fp8_paged_decode_split_is_near_best_on_recorded_ladders():
+    import json
+    import math
+    from pathlib import Path
+
+    by_cc, over = {}, []
+    for c in json.loads((Path(__file__).parent / _FP8_DECODE_LADDERS).read_text()):
+        key = _first_fp8_decode_key(_fp8_paged_decode(c))
+        assert key in c["us"], (c["cc"], c["b"], c["h_q"], c["s_q"], c["s_kv"], key)
+        regret = c["us"][key] / min(c["us"].values())
+        by_cc.setdefault(tuple(c["cc"]), []).append(regret)
+        if regret > _FP8_DECODE_CELL_BOUND:
+            over.append((round(regret, 3), key, c["cc"], c["b"], c["h_q"], c["h_kv"], c["s_q"], c["s_kv"]))
+    assert not over, over
+    for cc, regrets in by_cc.items():
+        geomean = math.exp(sum(map(math.log, regrets)) / len(regrets))
+        assert geomean <= _FP8_DECODE_GEOMEAN_BOUND, (cc, geomean)
+
+
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
+def test_sm100_fp8_paged_decode_split_model_covers_dual_kv_and_multi_q_only(device_cc):
+    """The FP8 decode split constants price dual-KV / multi-Q candidates only: never a swap-AB tile (its own models), a window or a sink."""
+    from dataclasses import replace
+
+    from cudnn.sdpa.fwd import heuristics as H
+
+    caps = _row_caps("sdpa_fwd_prefill_sm100_fp8")
+    d128 = _fp8_paged_decode(dict(cc=device_cc, b=8, h_q=32, h_kv=8, s_q=1, s_kv=1024, d=128))
+    on_swap_ab = H._sm100_fp8_swap_ab_split(caps, d128, 1, 4)
+    assert H._sm100_fp8_paged_decode_split(caps, d128, 4, 1) is (not on_swap_ab)
+    assert H._sm100_fp8_paged_decode_split(caps, d128, 1, 2)
+    assert not H._sm100_fp8_paged_decode_split(caps, replace(d128, window_left=256, causal=True, bottom_right=True), 1, 2)
+    assert not H._sm100_fp8_paged_decode_split(caps, replace(d128, has_sink=True), 1, 2)
+    d64 = _fp8_paged_decode(dict(cc=device_cc, b=8, h_q=32, h_kv=4, s_q=1, s_kv=1024, d=64))
+    assert H._sm100_fp8_paged_d64_swap_split(caps, d64, 8, 1) and not H._sm100_fp8_paged_decode_split(caps, d64, 8, 1)
+    assert H._split_model_overrides(caps, d128, 128, 1, 2) == H._SM100_FP8_DECODE_SPLIT
+
+
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("s_q", [1, 4])
+def test_sm100_fp8_decode_split_keeps_clipped_top_left_prefixes_on_the_previous_model(device_cc, s_q, monkeypatch):
+    """A top-left band that stops short of the cache walks s_q + right keys, not the s_kv the FP8 decode fit charged: it keeps the
+    previous split choice. Bands that reach the last key, and bottom-right causal, stay in the fitted domain."""
+    from dataclasses import replace
+
+    from cudnn.sdpa.fwd import heuristics as H
+
+    caps = _row_caps("sdpa_fwd_prefill_sm100_fp8")
+    full = replace(_fp8_paged_decode(dict(cc=device_cc, b=1, h_q=8, h_kv=1, s_q=s_q, s_kv=8192, d=128)), causal=False, bottom_right=False)
+    top_left = replace(full, causal=True, right_bound=0)
+    right_1 = replace(full, right_bound=1, right_band_widening=True)
+    for clipped in (top_left, right_1):
+        assert not H._sm100_fp8_paged_decode_split(caps, clipped, 1, 2)
+    chosen = {name: _first_fp8_decode_key(f) for name, f in (("top_left", top_left), ("right_1", right_1))}
+    monkeypatch.setattr(H, "_sm100_fp8_paged_decode_split", lambda *a: False)
+    assert chosen == {name: _first_fp8_decode_key(f) for name, f in (("top_left", top_left), ("right_1", right_1))}
+    monkeypatch.undo()
+    for reaching in (
+        replace(full, causal=True, bottom_right=True, right_bound=0),
+        replace(top_left, s_kv=s_q),
+        replace(right_1, s_kv=s_q + 1),
+    ):
+        assert H._sm100_fp8_paged_decode_split(caps, reaching, 1, 2)
+
+
 def test_mxfp8_sink_keeps_the_unsplit_plan():
     from dataclasses import replace
 
@@ -1811,16 +1923,19 @@ def test_planned_split_is_deterministic(_chains, monkeypatch):
             assert (again.engine_id, again.knobs) == (engine, knobs)
 
 
-# B300 (cc 10.3, 148 SMs, cuDNN 9.30) CUDA-graph replay medians in us of the per-tensor FP8 d128 paged decode plans at KV
-# 131072, page 16, bottom-right causal, bf16 O: (group, h_kv, b, s_q) -> one time per _SM103_FP8_DECODE_PLANS entry.
-_SM103_FP8_DECODE_PLANS = ((0, 1, 1), (0, 4, 1), (0, 16, 1), (0, 64, 1), (1, 1, 1), (1, 1, 2), (1, 4, 1), (1, 16, 1), (1, 64, 1))  # (pack_gqa, split_kv, cga)
+# B300 (cc 10.3, 148 SMs) CUDA-graph replay medians in us of the per-tensor FP8 d128 paged decode plans at KV 131072, page 16,
+# bf16 O, cold L2 (re-timed with the split 8 / 32 columns in study f5k_sm100_fp8_decode_split): (group, h_kv, b, s_q) -> one time per
+# _SM103_FP8_DECODE_PLANS entry.
+_SM103_FP8_DECODE_PLANS = (
+    (0, 1, 1), (0, 4, 1), (0, 16, 1), (0, 64, 1), (1, 1, 1), (1, 1, 2), (1, 4, 1), (1, 8, 1), (1, 16, 1), (1, 32, 1), (1, 64, 1),
+)  # (pack_gqa, split_kv, cga)  # fmt: skip
 _SM103_FP8_DECODE_TIMES = {
-    (5, 8, 1, 1): (569.18, 298.63, 198.49, 205.09, 570.23, 932.13, 155.0, 58.72, 65.92),
-    (6, 1, 1, 4): (569.63, 147.68, 47.29, 48.0, 567.01, 926.24, 151.69, 46.93, 24.74),
-    (10, 8, 32, 4): (10764.33, 10545.02, 10802.43, 11750.63, 1499.06, 4070.51, 1510.4, 1546.95, 1701.0),
-    (3, 1, 128, 1): (1831.57, 1756.72, 1763.33, 1864.54, 700.63, 2010.6, 732.8, 704.53, 743.56),
-    (8, 8, 32, 4): (8520.05, 8530.6, 8735.8, 9425.86, 1496.47, 4057.8, 1527.0, 1522.06, 1653.21),
-    (4, 1, 1, 13): (569.66, 147.75, 47.23, 37.01, 568.17, 929.09, 149.7, 47.2, 25.0),
+    (5, 8, 1, 1): (610.89, 298.88, 200.42, 206.88, 624.48, 980.45, 155.3, 85.89, 67.52, 67.74, 71.87),
+    (6, 1, 1, 4): (570.4, 152.9, 50.88, 52.48, 577.06, 936.52, 164.51, 87.87, 54.31, 36.26, 30.11),
+    (10, 8, 32, 4): (10701.09, 10590.6, 10793.83, 12121.33, 1303.15, 3746.2, 1252.07, 1284.04, 1323.78, 1376.39, 1501.39),
+    (3, 1, 128, 1): (1914.38, 1567.82, 1554.73, 1757.7, 705.67, 1963.08, 694.85, 661.25, 656.8, 663.91, 687.14),
+    (8, 8, 32, 4): (8418.64, 8555.54, 8782.65, 9797.31, 1306.09, 3753.21, 1265.38, 1270.18, 1306.57, 1349.99, 1452.61),
+    (4, 1, 1, 13): (570.05, 153.79, 50.98, 42.43, 576.8, 942.73, 160.45, 92.16, 55.74, 36.74, 30.85),
 }
 
 

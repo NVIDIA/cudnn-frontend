@@ -785,3 +785,234 @@ def test_swiglu_mlp_forward_is_single_kernel(save_preacts):
         torch.cuda.synchronize()
     launches = sum(ev.count for ev in prof.key_averages() if ev.self_device_time_total > 0)
     assert launches == 1, f"expected 1 fused kernel, saw {launches}"
+
+
+class _FakeAutotuneGraph:
+    """Plan 0 did not build, plan 1 builds but fails to execute, plan 2 runs."""
+
+    def __init__(self, failures):
+        self.failures = failures
+        self.executed = []
+
+    def check_support(self):
+        pass
+
+    def build_plans(self, policy):
+        pass
+
+    def get_execution_plan_count(self):
+        return 3
+
+    def get_workspace_size_plan_at_index(self, index):
+        if self.failures.get(index) == "build":
+            raise RuntimeError(f"Plan index {index} did not build.")
+        return 64 * (index + 1)
+
+    def execute_plan_at_index(self, buffers, workspace, *, index, handle, tensor_uids):
+        if self.failures.get(index) == "execute":
+            raise RuntimeError("execution failed")
+        assert workspace.numel() >= 64 * (index + 1)
+        self.executed.append(index)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="autotune times candidates with CUDA events")
+def test_autotune_skips_candidates_that_fail_to_build_or_execute(caplog):
+    import importlib
+
+    mod = importlib.import_module("cudnn.gemm.ops.swiglu_mlp")
+    buffers = [torch.empty(1, device="cuda")]
+    graph = _FakeAutotuneGraph({0: "build", 1: "execute"})
+    with caplog.at_level("INFO", logger=mod.__name__):
+        best, workspace_size = mod._autotune(graph, None, buffers, ())
+    assert (best, workspace_size) == (2, 192)
+    assert set(graph.executed) == {2}
+    skipped = " ".join(r.getMessage() for r in caplog.records)
+    assert "plan 0" in skipped and "plan 1" in skipped
+
+    with pytest.raises(RuntimeError, match="autotune"):
+        mod._autotune(_FakeAutotuneGraph({0: "build", 1: "execute", 2: "build"}), None, buffers, ())
+
+
+def _mlp_operands(M, H, inter, requires_grad):
+    x = torch.randn(M, H, device="cuda", dtype=torch.bfloat16, requires_grad=requires_grad)
+    Wg, Wu = (torch.nn.Parameter(torch.randn(inter, H, device="cuda", dtype=torch.bfloat16) * H**-0.5, requires_grad) for _ in range(2))
+    Wd = torch.nn.Parameter(torch.randn(H, inter, device="cuda", dtype=torch.bfloat16) * inter**-0.5, requires_grad)
+    return x, Wg, Wu, Wd
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and _cc() >= 100),
+    reason="cuDNN SwiGLU-MLP fusion requires SM100 (Blackwell)",
+)
+def test_swiglu_mlp_cuda_graph_capture_after_side_stream_warmup():
+    """torch's warm-up-on-a-side-stream recipe: capture runs on another stream
+    and must reuse the warmed plans and this thread's handle."""
+    torch.manual_seed(23)
+    params = _mlp_operands(256, 512, 768, requires_grad=True)
+    dout = torch.randn(256, 512, device="cuda", dtype=torch.bfloat16)
+
+    def step():
+        for t in params:
+            t.grad = None
+        out = swiglu_mlp(*params)
+        out.backward(dout)
+        return out.detach()
+
+    warmup = torch.cuda.Stream()
+    warmup.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(warmup):
+        step()
+    torch.cuda.current_stream().wait_stream(warmup)
+    expected = [step().clone()] + [t.grad.clone() for t in params]
+
+    for t in params:
+        t.grad = None
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = swiglu_mlp(*params)
+        out.backward(dout)
+    out.detach().zero_()  # capture ran the body once; only a real replay may restore the values
+    for t in params:
+        t.grad.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    for name, got, want in zip(("out", "dx", "dWg", "dWu", "dWd"), [out] + [t.grad for t in params], expected):
+        assert torch.equal(got, want), name
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and _cc() >= 100),
+    reason="cuDNN SwiGLU-MLP fusion requires SM100 (Blackwell)",
+)
+def test_swiglu_mlp_cold_capture_raises_before_invalidating_capture():
+    torch.manual_seed(29)
+    params = _mlp_operands(128, 384, 640, requires_grad=False)
+    graph = torch.cuda.CUDAGraph()
+    with pytest.raises(RuntimeError, match="eagerly"):
+        with torch.cuda.graph(graph):
+            swiglu_mlp(*params)
+    out = swiglu_mlp(*params)  # the process stays usable and the eager call tunes normally
+    assert torch.isfinite(out.float()).all()
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and _cc() >= 100),
+    reason="cuDNN SwiGLU-MLP fusion requires SM100 (Blackwell)",
+)
+def test_swiglu_mlp_capture_reuses_warmed_fallback_after_frost_declines(monkeypatch):
+    """A FROST JIT decline seen during the eager warm-up must not turn into a
+    cold-capture refusal: capture has to take the same warmed fallback."""
+    import importlib
+
+    import cudnn.gemm.frost.compiler as frost_compiler
+
+    mod = importlib.import_module("cudnn.gemm.ops.swiglu_mlp")
+    monkeypatch.setattr(mod, "_FROST_BWD", True)
+    monkeypatch.setattr(mod, "_FROST_DSWIGLU_CACHE", {})
+
+    def decline(*args, **kwargs):
+        raise NotImplementedError("injected FROST decline")
+
+    monkeypatch.setattr(frost_compiler, "jit_from_cudnn_graph", decline)
+    torch.manual_seed(31)
+    params = _mlp_operands(256, 384, 512, requires_grad=True)
+    dout = torch.randn(256, 384, device="cuda", dtype=torch.bfloat16)
+
+    def step():
+        for t in params:
+            t.grad = None
+        out = swiglu_mlp(*params)
+        out.backward(dout)
+        return out.detach()
+
+    warmup = torch.cuda.Stream()
+    warmup.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(warmup):
+        step()
+    torch.cuda.current_stream().wait_stream(warmup)
+    expected = [step().clone()] + [t.grad.clone() for t in params]
+
+    for t in params:
+        t.grad = None
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = swiglu_mlp(*params)
+        out.backward(dout)
+    out.detach().zero_()
+    for t in params:
+        t.grad.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    for name, got, want in zip(("out", "dx", "dWg", "dWu", "dWd"), [out] + [t.grad for t in params], expected):
+        assert torch.equal(got, want), name
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="ambient-vs-operand device test needs two CUDA devices")
+def test_capture_guard_queries_the_operand_device(monkeypatch):
+    """Capture on the operand's device must be refused even when the ambient
+    device is another, idle one."""
+    import importlib
+
+    from cudnn._handle import ThreadHandlePool
+
+    mod = importlib.import_module("cudnn.gemm.ops.swiglu_mlp")
+    target = torch.device("cuda", 1)
+    mod._handle(target)  # a warmed handle, so the plan-selection guard is reached below
+    real_query = torch.cuda.is_current_stream_capturing
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: torch.cuda.current_device() == target.index or real_query())
+
+    a = torch.randn(64, 96, device=target, dtype=torch.bfloat16)
+    b = torch.randn(96, 160, device=target, dtype=torch.bfloat16)
+    with torch.cuda.device(0):
+        with pytest.raises(RuntimeError, match="eagerly"):
+            mod._mm(a, b)  # cold plan on the target device
+        monkeypatch.setattr(mod, "_HANDLES", ThreadHandlePool())
+        with pytest.raises(RuntimeError, match="eagerly"):
+            mod._handle(target)  # cold handle on the target device
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and _cc() >= 100),
+    reason="cuDNN SwiGLU-MLP fusion requires SM100 (Blackwell)",
+)
+def test_cached_frost_decline_allocates_nothing(monkeypatch):
+    """A remembered decline must raise before allocating FROST's outputs, which
+    would otherwise stay live in the exception while the fallback runs."""
+    import importlib
+
+    import cudnn.gemm.frost.compiler as frost_compiler
+
+    mod = importlib.import_module("cudnn.gemm.ops.swiglu_mlp")
+    monkeypatch.setattr(mod, "_FROST_DSWIGLU_CACHE", {})
+
+    def decline(*args, **kwargs):
+        raise NotImplementedError("injected FROST decline")
+
+    monkeypatch.setattr(frost_compiler, "jit_from_cudnn_graph", decline)
+    M, H, inter = 256, 384, 512
+    inputs = (
+        torch.randn(M, H, device="cuda", dtype=torch.bfloat16),
+        torch.randn(H, inter, device="cuda", dtype=torch.bfloat16),
+        torch.randn(M, inter, device="cuda", dtype=torch.bfloat16),
+        torch.randn(M, inter, device="cuda", dtype=torch.bfloat16),
+    )
+    with pytest.raises(NotImplementedError):
+        mod._frost_dswiglu(*inputs)
+
+    allocations = []
+    real_empty = torch.empty
+
+    def counting_empty(*args, **kwargs):
+        allocations.append(args)
+        return real_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", counting_empty)
+    with pytest.raises(NotImplementedError, match="declined"):
+        mod._frost_dswiglu(*inputs)
+    assert allocations == []

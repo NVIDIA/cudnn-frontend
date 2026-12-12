@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The D128 prefill placement of the SM100 / SM103 batch-invariant class on the 2-Q body.
+"""The prefill placement of the SM100 / SM103 batch-invariant class on the 2-Q body: D128, and D64 in the
+prefill-optimized class.
 
 The class of ``d128_f16_single_q/batch_invariant.py``: the same per-row steps, so the same O and Stats bits as the
 single-Q placement -- a row's tiles beyond its own band are fully masked and change no bit, and a ``cta_group::2`` MMA
@@ -32,8 +33,14 @@ def chunk_count(facts) -> int:
 
 
 def leads(facts) -> bool:
-    """Whether this placement leads the class's plans: a D128 prefill, more than one 128-row tile of (packed) rows."""
-    return facts.d_qk == 128 and facts.s_q * (facts.h_q // facts.h_kv) > QUERY_TILE
+    """Whether this placement leads the class's plans: a D128 prefill (D64 too in the prefill-optimized class), more than
+    one 128-row tile of (packed) rows."""
+    return facts.d_qk in _d_flavors(facts) and facts.s_q * (facts.h_q // facts.h_kv) > QUERY_TILE
+
+
+def _d_flavors(facts) -> tuple:
+    # The decode-optimized class's merged-O slot is laid out for D128; the prefill-optimized class has no slot.
+    return (128, 64) if _class.template_class(facts) == _class.BI_PREFILL_OPTIMIZED else (128,)
 
 
 def mismatch(facts, knobs):
@@ -41,8 +48,8 @@ def mismatch(facts, knobs):
         return "serves only graphs that request the BATCH_INVARIANT numerical note"
     if not _class.in_domain(facts):
         return "requires an SM100 / SM103 FP16/BF16 forward graph"
-    if (facts.d_qk, facts.d_v) != (128, 128):
-        return "the batch-invariant 2-Q placement serves exact D128"
+    if facts.d_qk != facts.d_v or facts.d_qk not in _d_flavors(facts):
+        return "the batch-invariant 2-Q placement serves exact D128 (and D64 in the prefill-optimized class)"
     if facts.kv_dtype not in (None, data_type.HALF, data_type.BFLOAT16) or facts.kv_block_descale_k_t is not None:
         return "the batch-invariant 2-Q placement takes half K/V"
     if facts.has_key_mask:
@@ -91,5 +98,5 @@ def lower(spec, facts, knobs, *, lower_impl, knob_type):
     bi_class = _class.template_class(facts)
     # The prefill-optimized class keeps O in TMEM: no merged-O scratch.
     om_slots = 0 if bi_class == _class.BI_PREFILL_OPTIMIZED else device_info(current_device()).sm_count
-    geometry = Geometry(d_flavor=128, cga=knobs.cga or 2, tile_n=128, om_slots=om_slots, bi_class=bi_class)
+    geometry = Geometry(d_flavor=facts.d_qk, cga=knobs.cga or 2, tile_n=128, om_slots=om_slots, bi_class=bi_class)
     return lower_impl(spec, facts, geometry.canonical_knobs(knobs), selected_kernel=geometry)
