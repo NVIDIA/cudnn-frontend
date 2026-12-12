@@ -274,6 +274,13 @@ except Exception:
     HAS_CUTLASS = False
 
 
+def _reuse_workspace(workspace, size):
+    """The warm rebuild keeps the cold build's workspace: a second allocation would hold two copies at once."""
+    if workspace is not None and workspace.numel() >= size:
+        return workspace
+    return torch.empty(size, device="cuda", dtype=torch.uint8)
+
+
 def ceil_div(a: int, b: int) -> int:
     return (a + b - 1) // b
 
@@ -948,6 +955,7 @@ else:
 
         # cuDNN graph forward
         # Build twice; the second build, in a warm process, is the host build time the META line reports.
+        workspace = None
         for _build_pass in range(2):
             _t_build = time.perf_counter()
             graph_fwd = cudnn.pygraph(
@@ -1493,11 +1501,7 @@ else:
                         amax_dP_bwd: amax_dP_gpu,
                     }
 
-                    workspace = torch.empty(
-                        max(graph_fwd.get_workspace_size(), graph_bwd.get_workspace_size()),
-                        device="cuda",
-                        dtype=torch.uint8,
-                    )
+                    workspace = _reuse_workspace(workspace, max(graph_fwd.get_workspace_size(), graph_bwd.get_workspace_size()))
                 elif args.data_type == "mxfp8":
                     # Create additional tensors needed for MXFP8 backward
                     # Output and dOutput in output_dtype format for backward
@@ -1541,11 +1545,7 @@ else:
                         dK_bwd: dKey,
                         dV_bwd: dValue,
                     }
-                    workspace = torch.empty(
-                        max(graph_fwd.get_workspace_size(), graph_bwd.get_workspace_size()),
-                        device="cuda",
-                        dtype=torch.uint8,
-                    )
+                    workspace = _reuse_workspace(workspace, max(graph_fwd.get_workspace_size(), graph_bwd.get_workspace_size()))
                 else:
                     variant_pack_fwd = {
                         q_fwd: query,
@@ -1565,11 +1565,7 @@ else:
                         dK_bwd: dKey,
                         dV_bwd: dValue,
                     }
-                    workspace = torch.empty(
-                        max(graph_fwd.get_workspace_size(), graph_bwd.get_workspace_size()),
-                        device="cuda",
-                        dtype=torch.uint8,
-                    )
+                    workspace = _reuse_workspace(workspace, max(graph_fwd.get_workspace_size(), graph_bwd.get_workspace_size()))
             else:
                 if args.data_type == "fp8":
                     variant_pack_fwd = {
@@ -1588,7 +1584,7 @@ else:
                     }
                     if o_block_scale:
                         variant_pack_fwd[sf_o_fwd] = sf_o_gpu
-                    workspace = torch.empty(graph_fwd.get_workspace_size(), device="cuda", dtype=torch.uint8)
+                    workspace = _reuse_workspace(workspace, graph_fwd.get_workspace_size())
                 elif args.data_type == "mxfp8":
                     variant_pack_fwd = {
                         q_fwd: query,
@@ -1605,7 +1601,7 @@ else:
                         variant_pack_fwd[sf_o_fwd] = sf_o_gpu
                         if scale_o_fwd is not None:
                             variant_pack_fwd[scale_o_fwd] = scale_o_gpu
-                    workspace = torch.empty(graph_fwd.get_workspace_size(), device="cuda", dtype=torch.uint8)
+                    workspace = _reuse_workspace(workspace, graph_fwd.get_workspace_size())
                 else:
                     variant_pack_fwd = {
                         q_fwd: query,
@@ -1615,7 +1611,7 @@ else:
                     }
                     if not is_infer:
                         variant_pack_fwd[stats_fwd] = stats
-                    workspace = torch.empty(graph_fwd.get_workspace_size(), device="cuda", dtype=torch.uint8)
+                    workspace = _reuse_workspace(workspace, graph_fwd.get_workspace_size())
             if thd:
                 variant_pack_fwd.update({thd_fwd[name]: t for name, t in thd_buffers.items()})
                 if run_bwd:
