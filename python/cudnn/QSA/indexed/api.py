@@ -88,20 +88,21 @@ class _QsaIndexedPlan(APIBase):
                 cutedsl_requirement_error("Indexed QSA") or f"Indexed QSA requires nvidia-cutlass-dsl >= {'.'.join(str(x) for x in CUTEDSL_MIN_VERSION)}"
             )
         cc = torch.cuda.get_device_capability(self.device)
-        if cc not in ((10, 0), (10, 3), (10, 7)):
-            raise NotImplementedError(f"Indexed QSA requires SM100, SM103 or SM107, got SM{cc[0]}{cc[1]}")
+        if cc not in ((9, 0), (10, 0), (10, 3), (10, 7)):
+            raise NotImplementedError(f"Indexed QSA requires SM90, SM100, SM103 or SM107, got SM{cc[0]}{cc[1]}")
         reason = cutedsl_arch_requirement_error(cc)
         if reason:
             raise NotImplementedError(reason)
         if self.keys != self.total and cc == (10, 7):
-            raise NotImplementedError("Indexed QSA with more K/V rows than queries requires SM100 or SM103")
+            raise NotImplementedError("Indexed QSA with more K/V rows than queries requires SM90, SM100 or SM103")
         self.arch = cc[0] * 10 + cc[1]
         self.sms = torch.cuda.get_device_properties(self.device).multi_processor_count
         if self.direction == "bprop":
             from cudnn.QSA import _backward as engine
 
-            if engine.dsl_cuda_major() < 13:
-                # the 12Q/1KV key-major kernel crashes the CUDA 12 DSL compiler
+            if self.arch != 90 and engine.dsl_cuda_major() < 13:
+                # The CUDA 12 CuTe DSL compiler crashes on the SM100+ 12Q/1KV key-major kernel.
+                # SM90 uses a separate WGMMA implementation.
                 raise NotImplementedError(
                     "Indexed QSA backward requires the CUDA 13 build of CuTe DSL: install 'nvidia-cutlass-dsl[cu13]>=4.8.0' with a CUDA 13 compatible driver"
                 )
@@ -132,9 +133,12 @@ class _QsaIndexedPlan(APIBase):
         with torch.cuda.device(self.device):
             self._metadata = _metadata.compile_metadata(self.arch, self.width // 4)
             if self.direction == "fprop":
-                module = "fprop_sm100"
-                if self.arch == 107 and self.total >= 32768 and self.hq == 12 * self.hkv:
+                if self.arch == 90:
+                    module = "fprop_sm90"
+                elif self.arch == 107 and self.total >= 32768 and self.hq == 12 * self.hkv:
                     module = "fprop_n64_sm107"  # specialised for 12 heads per KV head
+                else:
+                    module = "fprop_sm100"
                 self.impl = importlib.import_module(f"cudnn.QSA.kernels.{module}")
                 self._compiled_kernel = self.impl.compile_kernel(dtype, self.hq, self.hkv, self.arch)
             else:

@@ -31,7 +31,7 @@ for every SDPA-forward graph, twice.
 
 from __future__ import annotations
 
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 # First backend version shown NOT to crash at any stage, or None while every known build crashes.  Measured:
 # 9.26.0.51 and 9.27.0.28 crash in the heuristics on 18 of the 21 contracts of the detector's trigger matrix (every
@@ -170,10 +170,23 @@ PAGED_THD_SQ1_WRONG_O_ENGINES = {(10, 0): (10,), (10, 3): (10,), (10, 7): (18, 1
 # First backend version shown to return the right O, or None while every measured build is wrong. A measurement, re-taken
 # by test_sdpa_backend_guard.py::test_paged_thd_decode_engine_guard_is_current on a cc 10.x device.
 PAGED_THD_SQ1_WRONG_O_FIXED_IN: Optional[int] = None
+# Device-specific cutoffs let verified architectures lift the guard independently; unlisted devices use the shared cutoff.
+# Cutoffs use only runtime-version boundaries that distinguish the fixed and unfixed backend builds.
+PAGED_THD_SQ1_WRONG_O_FIXED_IN_BY_DEVICE: Dict[Tuple[int, int], int] = {(10, 0): 93100, (10, 3): 93100}
 PAGED_THD_SQ1_WRONG_O_DEVICES = frozenset(PAGED_THD_SQ1_WRONG_O_ENGINES)
 PAGED_THD_SQ1_WRONG_O_HEAD_DIMS = (128,)
 PAGED_DENSE_DECODE_WRONG_O_MIN_GQA = 17
 PAGED_DENSE_DECODE_WRONG_O_MIN_KV = 256  # more than two 128-row KV tiles
+# A second defect in the same engines: dense-Q paged decode (S_q = 1) with page size 1 returns a wrong O at
+# every GQA ratio measured (4, 16). Max |O - ref| / rms(ref) 2.8-6.9 on cc 10.7 (engines 10 and 18; cuDNN 9.26.0.51,
+# 9.28.1.4, 9.30.0.26) and 4.1-5.4 on cc 10.0 (engine 10; 9.26.0.51, 9.30.0.26 and a 9.31 development build), d64 and d128,
+# KV 1024-4096; page size 2 / 4 / 16 and engine 8 are right on the same tensors. cc 10.3 was not run. It has its own
+# cutoff: the THD / GQA >= 17 fix above does not cover it.
+PAGED_PAGE1_SQ1_WRONG_O_FIXED_IN: Optional[int] = None
+
+
+def _paged_thd_sq1_fixed_in(device_cc: Tuple[int, int]) -> Optional[int]:
+    return PAGED_THD_SQ1_WRONG_O_FIXED_IN_BY_DEVICE.get(device_cc, PAGED_THD_SQ1_WRONG_O_FIXED_IN)
 
 
 def _paged_thd_sq1_engine_guard(graph, facts) -> Dict[int, str]:
@@ -185,6 +198,14 @@ def _paged_thd_sq1_engine_guard(graph, facts) -> Dict[int, str]:
         return {}
     if facts.dtype not in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16):
         return {}
+    cc = "{}.{}".format(*facts.device_cc)
+    page1_fixed = PAGED_PAGE1_SQ1_WRONG_O_FIXED_IN is not None and cudnn.backend_version() >= PAGED_PAGE1_SQ1_WRONG_O_FIXED_IN
+    if not facts.thd and facts.page_size == 1 and not page1_fixed:
+        return {
+            engine: f"cuDNN {cudnn.backend_version_string()} engine {engine} returns a wrong O for dense-Q paged SDPA forward "
+            f"decode with page size 1 on cc {cc}; the backend's other engines serve this graph"
+            for engine in PAGED_THD_SQ1_WRONG_O_ENGINES[facts.device_cc]
+        }
     if facts.thd:
         if facts.d_qk not in PAGED_THD_SQ1_WRONG_O_HEAD_DIMS:
             return {}
@@ -195,9 +216,9 @@ def _paged_thd_sq1_engine_guard(graph, facts) -> Dict[int, str]:
         and facts.s_kv > PAGED_DENSE_DECODE_WRONG_O_MIN_KV
     ):
         return {}
-    if PAGED_THD_SQ1_WRONG_O_FIXED_IN is not None and cudnn.backend_version() >= PAGED_THD_SQ1_WRONG_O_FIXED_IN:
+    fixed_in = _paged_thd_sq1_fixed_in(facts.device_cc)
+    if fixed_in is not None and cudnn.backend_version() >= fixed_in:
         return {}
-    cc = "{}.{}".format(*facts.device_cc)
     return {
         engine: f"cuDNN {cudnn.backend_version_string()} engine {engine} returns a wrong O for paged SDPA forward decode with one "
         f"token per sequence (THD d128, or dense GQA ratio >= {PAGED_DENSE_DECODE_WRONG_O_MIN_GQA} at d 65..128 over more than "

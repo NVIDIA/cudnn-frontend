@@ -1231,11 +1231,12 @@ def _tmaldg_warp_group(
         if origins_single_map:
             # One map per load port, acquired once like the compact-prefix path.
             tma_tensormap_acquire(origin_map_ptr(o_desc_words, 1, n_batch, cutlass.Int32(COMPACT_MAP_SEQUENCE)))
-            tma_tensormap_acquire(origin_map_ptr(o_desc_words, 2, n_batch, cutlass.Int32(COMPACT_MAP_SEQUENCE)))
-            tma_tensormap_acquire(origin_map_ptr(o_desc_words, 3, n_batch, cutlass.Int32(COMPACT_MAP_SEQUENCE)))
+            if cutlass.const_expr(not PAGED_KV):
+                tma_tensormap_acquire(origin_map_ptr(o_desc_words, 2, n_batch, cutlass.Int32(COMPACT_MAP_SEQUENCE)))
+                tma_tensormap_acquire(origin_map_ptr(o_desc_words, 3, n_batch, cutlass.Int32(COMPACT_MAP_SEQUENCE)))
     else:
         tma_q = GmemTileTma(tma_q_desc)
-    if cutlass.const_expr(thd_origins is not None):
+    if cutlass.const_expr(thd_origins is not None and not PAGED_KV):
         tma_k = lambda d, h, r, b: origin_tma_slice(o_desc_words, 2, n_batch, b, d, h, r)
         tma_v = lambda d, h, r, b: origin_tma_slice(o_desc_words, 3, n_batch, b, d, h, r)
     elif cutlass.const_expr(CFG.THD_VARLEN and not PAGED_KV):
@@ -1319,10 +1320,11 @@ def _tmaldg_warp_group(
                 base = o_desc_words.iterator.raw_ptr() + batch_idx * cutlass.Int32(TENSOR_MAP_QWORDS)
                 q_map = (base + stride).tospace(cutlass.AddressSpace.generic)
                 tma_tensormap_acquire(q_map)
-                k_map = (base + 2 * stride).tospace(cutlass.AddressSpace.generic)
-                v_map = (base + 3 * stride).tospace(cutlass.AddressSpace.generic)
-                tma_tensormap_acquire(k_map)
-                tma_tensormap_acquire(v_map)
+                if cutlass.const_expr(not PAGED_KV):
+                    k_map = (base + 2 * stride).tospace(cutlass.AddressSpace.generic)
+                    v_map = (base + 3 * stride).tospace(cutlass.AddressSpace.generic)
+                    tma_tensormap_acquire(k_map)
+                    tma_tensormap_acquire(v_map)
             # Single maps keep the compact prefix offsets at batch coordinate 0;
             # sequence-local maps carry the origin in their base and are
             # selected by the batch coordinate.
@@ -3467,6 +3469,7 @@ def _host_chain(
                 cutlass.Int32(QH // HEADS_PER_TILE),
                 cutlass.Int32(CGA_TILE_M // HEADS_PER_TILE),
                 n_thd_units,
+                paged=PAGED_KV,
                 single_maps=True,
             ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
         else:
@@ -3741,8 +3744,8 @@ def compile(  # noqa: A001
     if paged_hnd and not PAGED_KV:
         raise ValueError("paged_hnd is a paged-KV specialization")
     if thd_origin_specs is not None:
-        if not CFG.THD_VARLEN or SPLIT_KV != 1 or IS_TF32 or PAGED_KV:
-            raise ValueError("physical origins require nonpaged unsplit half THD")
+        if not CFG.THD_VARLEN or SPLIT_KV != 1 or IS_TF32:
+            raise ValueError("physical origins require unsplit half THD")
         if len(thd_origin_specs) != 5:
             raise ValueError("physical origins require five Q/K/V/O/Stats specifications")
     if has_bias != _BIAS_GMEM or has_kv_mask != _KV_MASK_ARM:

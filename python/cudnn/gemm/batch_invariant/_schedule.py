@@ -13,7 +13,7 @@ from functools import lru_cache
 from cudnn._device import device_info, execution_context
 
 from ._formats import FP8_BLOCKSCALE_FMTS, MX_MIXED_FMTS, chunk_unit
-from ._heuristic import PART_TABLE, TOKEN_BOX_ROWS, decode_sane, estimate_cycles
+from ._heuristic import DECODE_M, PART_TABLE, TOKEN_BOX_ROWS, decode_sane, estimate_cycles
 from ._knobs import CLUSTER_K_DENSE, CLUSTERS, Knobs, can_implement, knob_product
 
 logger = logging.getLogger(__name__)
@@ -83,6 +83,7 @@ class Geometry:
     knobs: Knobs
     total_clusters: int
     resident_clusters: int
+    b_prefetch_tiles: int = 0  # the bf16 kernel's early release and weight L2 prefetch (BlockGemm.b_prefetch_tiles)
 
 
 @lru_cache(maxsize=None)
@@ -131,6 +132,10 @@ def _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity):
     swapped = any(knobs.swap_ab for knobs in candidates)
     blockscale = fmt in FP8_BLOCKSCALE_FMTS
     guarded = [knobs for knobs in candidates if decode_sane(knobs, m, swapped, blockscale)]
+    if fmt == "bf16" and m <= DECODE_M and part.cta_stream_bytes_per_clk:
+        # at decode the weight is the only HBM stream and cluster_m == 1 never multicasts it; an N cluster multicasts only
+        # the token rows, which the L2 serves anyway, and constrains co-scheduling, so its (1, 1) twin dominates it
+        guarded = [knobs for knobs in guarded if knobs.cluster_n == 1] or guarded
     if blockscale and m <= TOKEN_BOX_ROWS // 4:
         wide = [knobs for knobs in guarded if knobs.cluster_n == 4 and -(-n // (4 * knobs.tile_n)) <= capacity[4]]
         guarded = wide or guarded
@@ -172,4 +177,6 @@ def _schedule_for_profile(m, n, k, b_major, in_fmt, batch, part, sm_count, l2, c
     slow_axis = clusters_m if knobs.raster_along == "m" else clusters_n
     if max(total * size, total - 1 + advance, slow_axis * knobs.swizzle_size) >= 2**31:
         raise NotImplementedError("batch_invariant_gemm matrix geometry exceeds the persistent scheduler's int32 counters")
-    return Geometry(fmt, chunks, knobs, total, resident)
+    workspace_split = chunks > 1 and not knobs.cta_chunks and knobs.cluster_k == 1
+    b_prefetch = part.decode_b_prefetch_tiles if fmt == "bf16" and m <= DECODE_M and not workspace_split else 0
+    return Geometry(fmt, chunks, knobs, total, resident, b_prefetch)

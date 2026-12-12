@@ -983,6 +983,10 @@ def bprop_d192_dq_fp8_kernel(
     if warp == 0:
         nvvm.tcgen05_fence(nvvm.Tcgen05Fence.AFTER_THREAD_SYNC)
         nvvm.tcgen05_dealloc(nvvm.make_tmem_ptr(tmem_slot.load(), cutlass.Int8), cutlass.Int32(CFG.TMEM_COLS), group=nvvm.CTAGroup.CTA_1)
+    # dQ reads nothing dK/dV writes, so the wait sits at exit: the chain must not complete before its PDL primary (dK/dV).
+    if cutlass.const_expr(PDL):
+        if cute.arch.thread_idx()[0] == 0:
+            cute.arch.griddepcontrol_wait()
 
 
 bprop_d192_dq_fp8_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)

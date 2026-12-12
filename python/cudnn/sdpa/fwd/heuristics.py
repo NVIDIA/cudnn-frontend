@@ -124,6 +124,7 @@ from cudnn.sdpa.fwd.engines import (
     packed_thd_split,
     thd_split_domain,
     sm90_paged_thd_domain,
+    sm120_thd_split_domain,
     _selected_d_shape,
     _synth_kv_padding,
     _thd_decode_leg,
@@ -285,6 +286,16 @@ _SPLIT_KV_COMBINE_FLOOR = 0.35
 # regret 5.3% -> 0.5%, worst 43% -> 21%; any floor in [0.02, 0.1] makes the same choices.
 _SM120_SPLIT_KV_MIN_TILES = 1
 _SM120_SPLIT_KV_COMBINE_FLOOR = 0.1
+# SM120 paged THD prefill on the general tile (_sm120_paged_thd_split): a CTA costs about one KV tile beyond its loop and a partial
+# about 0.02, so the launch splits until one wave is full. 3 and 6 fill it where 4 and 8 spill a tail wave. The forced ladder
+# (study sm120_paged_thd_split_20261210) ran splits up to 16 on launches up to 1.4 waves deep; deeper launches keep the constants above.
+_SM120_PAGED_THD_SPLIT_MAX_WAVES = 1.5
+_SM120_PAGED_THD_SPLIT = dict(min_tiles=1, cta_cost=1.0, combine_cost=0.02, combine_floor=0.02, candidates=[1, 2, 3, 4, 6, 8, 16])
+# SM120 THD prefill packs GQA by default up to this many query tokens (packing shares each K/V tile across the group) ...
+_SM120_THD_PACK_MAX_SQ = 64
+# ... once the packed launch has this many 128-row units. A smaller launch packs only over paged K/V, where the KV split
+# refills the machine; unsplit, it idles either way.
+_SM120_THD_PACK_MIN_UNITS = 64
 # SM80 (A100, 108 SMs), half d128 dense causal graphs on the adapter's 128-row query tile: the model sees that
 # tile and the 64-key KV tile (_sm80_chunk_split), with these two constants. Fitted on a forced split ladder
 # (study sm80_d128_gqa_split_cal_20261117): regret 1.050 -> 1.005 on 99 train cells, 1.025 -> 1.002 on 37
@@ -325,6 +336,14 @@ SM90_PAGED_THD_DECODE_UNSPLIT_WAVES = 2
 # cells and 1.048 -> 1.014 on 47 holdout cells; no changed cell past 1.040 / 1.037 of the previous choice.
 _SM100_DECODE_SPLIT = dict(cta_cost=12.0, combine_floor=0.2, combine_launch=3.0)
 _SM100_DECODE_SPLIT_MAX_S_Q = 8
+# SM100 / SM103 paged per-tensor FP8 D64 / D128 decode on the dual-KV / multi-Q bodies (_sm100_fp8_paged_decode_split): a CTA
+# re-pays eight KV tiles, a partial costs no floor, and the second (combine) launch costs six tiles whatever the split. Under the shared
+# constants a short cache split where one kernel is faster (b 8 32/8 S_q 1 over 1024 keys on B300, dual-KV: 16.4 us at split 2, 11.7
+# unsplit). Fitted on a forced pack x split x CGA ladder (study f5k_sm100_fp8_decode_split, B200 + B300, FlashInfer's paged decode
+# graph, pages 16 / 32 / 64): regret 1.057 -> 1.026 on 73 train cells (KV 1k-128k) and 1.025 -> 1.014 on 55 holdout cells; no
+# changed cell past 1.10 of the previous choice (split_ladders_sm100_fp8_decode.json).
+_SM100_FP8_DECODE_SPLIT = dict(cta_cost=8.0, combine_floor=0.0, combine_launch=6.0)
+_SM100_FP8_DECODE_SPLIT_MAX_S_Q = 8
 # The SM count of the part the calibration timed (B200). Grace-Blackwell boards (152 SMs) keep the shared constants until timed there.
 _SM100_DECODE_SPLIT_SM_COUNT = 148
 # SM80 half d256 decode on the short-d256 tile (64-row Q tile, 32-key KV tiles), paged at S_q <= 16 and dense single-row: the wave
@@ -2671,6 +2690,14 @@ def _sm90_paged_thd_split(caps: Capabilities, facts) -> bool:
     return (facts.causal and facts.h_q // facts.h_kv in (4, 8, 16)) or facts.s_q <= SM90_PAGED_THD_DECODE_MAX_S_Q
 
 
+def _sm120_paged_thd_split(caps: Capabilities, facts, tile_m: Optional[int]) -> bool:
+    """SM120 paged THD graphs whose general-tile launch takes the split model: plain or causal masks without a sink, window, bias
+    or kv_mask (the timed domain)."""
+    if not (facts.has_paged_kv and sm120_thd_split_domain(caps, facts) and not sm120_decode_tile(caps, tile_m)):
+        return False
+    return not (facts.window_left is not None or facts.right_band_widening or facts.has_sink or facts.has_bias or facts.has_kv_mask)
+
+
 def _sm90_paged_thd_packed(caps: Capabilities, facts) -> bool:
     """The SM90 paged THD split domain packs every group the 64-row Q tile divides (packed 0.22-0.99 of unpacked on F1K's rows), and
     on the three-WG body's whole-group band (config_sm90.packs_whole_group) a group it does not divide."""
@@ -2678,10 +2705,27 @@ def _sm90_paged_thd_packed(caps: Capabilities, facts) -> bool:
     return _sm90_paged_thd_split(caps, facts) and group > 1 and (64 % group == 0 or sm90_packs_whole_group(facts))
 
 
+def _sm120_thd_packed(caps: Capabilities, facts) -> bool:
+    """SM120 THD queries pack a short, plain (unwindowed, sink-free) GQA graph whose packed launch fills the machine or splits KV."""
+    group = facts.h_q // facts.h_kv if facts.h_kv > 0 else 1
+    units = facts.b * facts.h_kv * _ceil_div(facts.s_q * group, 128)
+    return (
+        (facts.d_qk, facts.d_v) in caps.thd_pack_gqa_d_shapes
+        and group > 1
+        and pack_gqa_supported(facts.h_q, facts.h_kv, 128, requires_divisible=False)
+        and facts.s_q <= _SM120_THD_PACK_MAX_SQ
+        and facts.window_left is None
+        and not facts.has_sink
+        and (units >= _SM120_THD_PACK_MIN_UNITS or _sm120_paged_thd_split(caps, facts, None))
+    )
+
+
 def _prefer_thd_pack_gqa(caps: Capabilities, facts) -> bool:
     """The measured native-half THD causal family, separate from decode."""
     if caps.sm_lo == 90:
         return _sm90_paged_thd_packed(caps, facts)
+    if caps.sm_lo == 120:
+        return _sm120_thd_packed(caps, facts)
     native_half = _sm100_f16(caps, facts) or _sm107_paged_half(caps, facts)
     return (
         native_half
@@ -2696,6 +2740,28 @@ def _prefer_thd_pack_gqa(caps: Capabilities, facts) -> bool:
         # paged THD with GQA16 (216 SMs, cuDNN 9.26 / 9.27, CUDA-graph replay, with or without a sink): unpacked
         # cga2 2.8 ms against the packed set's 0.22 ms at b128 64/4 q 1 / 4 / 8 KV 2k (page 16 and 128), 184 vs 43 us at b24 mixed.
         and facts.h_q // facts.h_kv in ((2, 4, 8, 16) if _sm100_f16(caps, facts) and not facts.has_paged_kv else (4, 8, 16))
+    )
+
+
+SM100_MASK_FREE_THD_PACK_MAX_S_Q = 512
+
+
+def _sm100_short_mask_free_thd_pack(caps: Capabilities, facts) -> bool:
+    """Nonpaged mask-free THD d128 bf16 GQA prefill on the SM100 half row whose longest sequence is at most
+    SM100_MASK_FREE_THD_PACK_MAX_S_Q tokens: packing leads. Longer sequences keep unpacked first (no measured gain), and a graph the
+    native split serves keeps its own order."""
+    return (
+        _sm100_f16(caps, facts)
+        and facts.dtype == cudnn.data_type.BFLOAT16
+        and (facts.d_qk, facts.d_v) == (128, 128)
+        and facts.thd
+        and not facts.has_paged_kv
+        and not facts.causal
+        and facts.window_left is None
+        and not facts.has_epilogue_gate
+        and not _thd_decode_leg(caps, facts)
+        and facts.s_q <= SM100_MASK_FREE_THD_PACK_MAX_S_Q
+        and nonpaged_thd_split_choice(caps, facts)[0] <= 1
     )
 
 
@@ -2756,7 +2822,7 @@ def _pack_gqa_points(caps: Capabilities, facts, tile_m: int, cga: Optional[int] 
         # Other envelope widths, exact D256 included, keep their order (unmeasured as a default).
         packed_shape = _selected_d_shape(caps, facts, SdpaFwdKnobs(pack_gqa=True, split_kv=split_kv, cga=cga))
         measured = (facts.d_qk, facts.d_v) in ((192, 192), (512, 512)) and _rubin_paged_thd_pack(facts, packed_shape, split_kv, cga)
-        prefer = _prefer_thd_pack_gqa(caps, facts) or measured
+        prefer = _prefer_thd_pack_gqa(caps, facts) or measured or _sm100_short_mask_free_thd_pack(caps, facts)
         return (True, False) if prefer else (False, True)
     tile_q = _pack_gqa_tile_q(caps, facts, tile_m, cga)
     if caps.sm_lo == 90 and caps.sm_hi == 90:
@@ -3089,6 +3155,9 @@ def _sm100_fp8_window_split_pack(caps: Capabilities, facts, cga: Optional[int]) 
 def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int], pack_g: int = 1, cga: Optional[int] = None) -> dict:
     """The constants choose_split_kv takes in place of the shared (SM100-fitted) ones, for the machines fitted on their own."""
     if caps.sm_lo == 120 and not (caps.is_fp8 or caps.is_mxfp8):
+        units = facts.b * (facts.h_q // pack_g) * _ceil_div(facts.s_q * pack_g, tile_m or 128)
+        if _sm120_paged_thd_split(caps, facts, tile_m) and units <= _SM120_PAGED_THD_SPLIT_MAX_WAVES * (facts.device_sm_count or 0):
+            return dict(_SM120_PAGED_THD_SPLIT)
         return dict(min_tiles=_SM120_SPLIT_KV_MIN_TILES, combine_floor=_SM120_SPLIT_KV_COMBINE_FLOOR)
     if _sm80_chunk_split(caps, facts, tile_m):
         return dict(cta_cost=_SM80_SPLIT_KV_CTA_COST, combine_cost=_SM80_SPLIT_KV_COMBINE_COST)
@@ -3096,6 +3165,8 @@ def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int], pac
         return dict(_SM80_PAGED_DECODE_SPLIT)
     if _sm100_fp8_paged_d64_swap_split(caps, facts, pack_g, cga):
         return dict(_SM100_FP8_D64_PAGED_SWAP_SPLIT)
+    if _sm100_fp8_paged_decode_split(caps, facts, pack_g, cga):
+        return dict(_SM100_FP8_DECODE_SPLIT)
     if _sm90_decode_split(caps, facts) or _sm90_paged_thd_split(caps, facts):
         return dict(
             cta_cost=_SM90_SPLIT_KV_CTA_COST,
@@ -3106,6 +3177,27 @@ def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int], pac
     if _sm100_half_decode_split(caps, facts, cga):
         return dict(_SM100_DECODE_SPLIT)
     return {}
+
+
+def _sm100_fp8_paged_decode_split(caps: Capabilities, facts, pack_g: int, cga: Optional[int]) -> bool:
+    """A paged per-tensor FP8 D64 / D128 decode candidate (S_q <= 8, no window or sink, not THD) on the timed parts' SM count that
+    resolves to the dual-KV or multi-Q body, not a swap-AB tile: the domain of _SM100_FP8_DECODE_SPLIT. Grace-Blackwell boards keep
+    the shared constants until timed there, and so does a top-left band that stops short of the cache: its walk is s_q + right keys,
+    not the s_kv the fit charged."""
+    top_left = (facts.causal or facts.right_band_widening) and not facts.bottom_right
+    right = facts.right_bound if facts.right_band_widening else 0
+    return (
+        _sm100_small_fp8(caps, facts)
+        and facts.device_sm_count == _SM100_DECODE_SPLIT_SM_COUNT
+        and facts.has_paged_kv
+        and not facts.thd
+        and facts.window_left is None
+        and not facts.has_sink
+        and facts.s_q <= _SM100_FP8_DECODE_SPLIT_MAX_S_Q
+        and not (top_left and facts.s_q + right < facts.s_kv)
+        and not _sm100_fp8_swap_ab_split(caps, facts, cga, pack_g)
+        and not _sm100_fp8_paged_d64_swap_split(caps, facts, pack_g, cga)
+    )
 
 
 def _sm100_half_decode_split(caps: Capabilities, facts, cga: Optional[int]) -> bool:
@@ -3317,7 +3409,7 @@ def _split_points(
     # A windowed FP8 sink graph keeps the unsplit plan (its splits are unmeasured), except on the paged D64 swap-AB tile,
     # whose split was fitted under a window; MXFP8 keeps it too, and a gated graph's split (the gate rides its combine) carries no sink.
     if (
-        (facts.thd and not ragged_decode and not _sm90_paged_thd_split(caps, facts))
+        (facts.thd and not ragged_decode and not _sm90_paged_thd_split(caps, facts) and not _sm120_paged_thd_split(caps, facts, tile_m))
         or (
             facts.has_sink
             and (
@@ -4066,19 +4158,70 @@ def _sm90_d128_knob_sets(spec: EngineSpec, facts) -> List[SdpaFwdKnobs]:
     order the template's route proposes (_sched_points with ``d128``): its other orders measured slower on causal
     graphs on H100 SXM, so the remaining slots go to the D512 body's sets, split and packed runners among them. Empty on
     every other row and graph, and below config_sm90.D128_LEAD_MIN_SQ query rows, where the D512 body's 64-row and
-    packed decode tiles keep the row's order (the template stays reachable by pinning its tile)."""
-    from cudnn.sdpa.fwd.config_sm90 import D128_LEAD_MIN_SQ, D192_128_FLAVOR, FLAVOR_TILES
+    packed decode tiles keep the row's order (the template stays reachable by pinning its tile). At exact (256, 256) the
+    set is the multi-Q body's 128 x 64 tile, and only inside config_sm90.multi_q_d256_lead, where placement leads."""
+    from cudnn.sdpa.fwd.config_sm90 import D128_LEAD_MIN_SQ, D192_128_FLAVOR, D256_FLAVOR, FLAVOR_TILES, multi_q_d256_lead
 
     caps = spec.capabilities
-    tile_m, tile_n = FLAVOR_TILES[D192_128_FLAVOR if (facts.d_qk, facts.d_v) == D192_128_FLAVOR else (128, 128)]
+    shape = (facts.d_qk, facts.d_v)
+    if shape == D256_FLAVOR and not multi_q_d256_lead(facts):
+        return []
+    tile_m, tile_n = FLAVOR_TILES[shape if shape in (D192_128_FLAVOR, D256_FLAVOR) else (128, 128)]
     lead = SdpaFwdKnobs(tile_m=tile_m, tile_n=tile_n, cga=1, pack_gqa=False, split_kv=1)
     if caps.sm_lo != 90 or 128 not in effective_tile_ms(caps, facts, lead) or mismatch(caps, facts, lead) is not None:
         return []
-    if facts.s_q < D128_LEAD_MIN_SQ:
+    # THD runs on the 128 tile when pinned (config_sm90.D128_PINNED_ONLY); no timing yet places it ahead of the D512 body.
+    if facts.s_q < D128_LEAD_MIN_SQ or facts.thd:
         return []
-    scheds = _sched_points(caps, facts, d128=True)
+    # D256 runs one tile per CTA on causal plans (no walk), in the order the generic oracle proposes.
+    scheds = _sched_points(caps, facts, d128=shape != D256_FLAVOR)
     first, _ = _auto_sched_cga(spec, facts, split_kv=1, sched_policy=scheds[0], pack_gqa=False)
-    return [replace(lead, sched_policy=first)]
+    unsplit = replace(lead, sched_policy=first)
+    split = _sm90_d192_128_split(caps, facts, tile_m, tile_n) if (facts.d_qk, facts.d_v) == D192_128_FLAVOR else 1
+    if split == 1:
+        return [unsplit]
+    sched, _ = _auto_sched_cga(spec, facts, split_kv=split, sched_policy=scheds[0], pack_gqa=False)
+    return [replace(lead, sched_policy=sched, split_kv=split), unsplit]
+
+
+def _sm90_fp8_knob_sets(spec: EngineSpec, facts) -> List[SdpaFwdKnobs]:
+    """The SM90 per-tensor FP8 row's lead set: the contract's default KV tile, a causal band in LPT order and a full
+    band in natural order (the fastest of each on H100 SXM; FP8 has no persistent walk). Empty on every other row."""
+    from .kernels.sm90.d128_f16_multi_q import contract_fp8
+
+    caps = spec.capabilities
+    if caps.implementation != contract_fp8.NAME or not contract_fp8.in_domain(facts):
+        return []
+    tile_n = contract_fp8.default_kv_tile(facts)
+    sched = SCHED_LPT if facts.causal else SCHED_NATURAL
+    lead = SdpaFwdKnobs(tile_m=128, tile_n=tile_n, cga=1, pack_gqa=False, split_kv=1, sched_policy=sched)
+    return [lead] if mismatch(caps, facts, lead) is None else []
+
+
+def _sm90_d192_128_split(caps: Capabilities, facts, tile_m: int, tile_n: int) -> int:
+    """The D192/V128 template's KV split: the shared wave model under the SM90 split constants. It splits a launch at or below
+    half a wave of CTAs; a full-wave launch measured slower at every split."""
+    sm_count = facts.device_sm_count or 0
+    walk = min(facts.s_kv, facts.s_q) if facts.causal and not facts.bottom_right else facts.s_kv
+    q_tiles = -(-facts.s_q // tile_m)
+    if sm_count <= 0 or 2 * q_tiles * facts.h_q * facts.b > sm_count:
+        return 1
+    kv_tiles = -(-walk // tile_n)
+    split = choose_split_kv(
+        q_tiles=q_tiles,
+        heads_q=facts.h_q,
+        batch=facts.b,
+        kv_tiles=kv_tiles,
+        sm_count=sm_count,
+        combine_rows=facts.s_q * facts.h_q * facts.b,
+        candidates=split_kv_candidates(sm_count=sm_count, kv_tiles=kv_tiles),
+        cta_cost=_SM90_SPLIT_KV_CTA_COST,
+        combine_cost=_SM90_SPLIT_KV_COMBINE_COST,
+        combine_floor=_SM90_SPLIT_KV_COMBINE_FLOOR,
+    )
+    while split > 1 and facts.b * facts.h_q * facts.s_q * split * facts.d_v >= _SM90_SPLIT_PARTIAL_ELEMENTS_LIMIT:
+        split //= 2
+    return split
 
 
 def _knob_sets(spec: EngineSpec, facts, device_split: Optional[bool] = None) -> List[SdpaFwdKnobs]:
@@ -4282,7 +4425,7 @@ def _knob_sets(spec: EngineSpec, facts, device_split: Optional[bool] = None) -> 
             unique.append(plain)
     # SM90 at exact (128, 128): the dedicated D128 template's 128 x 128 set first, where it serves the graph, then the
     # D512 body's 64 x 64 sets above.
-    lead = _sm90_d128_knob_sets(spec, facts)
+    lead = _sm90_fp8_knob_sets(spec, facts) or _sm90_d128_knob_sets(spec, facts)
     return (lead + [knobs for knobs in unique if knobs not in lead])[:_MAX_SETS_PER_ENGINE]
 
 
@@ -4305,6 +4448,11 @@ def _fallback_knobs(spec: EngineSpec, facts) -> SdpaFwdKnobs:
         # The SM120 templates take only their kernel table's (tile_m, tile_n) pairs; the smallest prefill pair builds
         # for every graph the row admits (the decode tile is dense-only and sized to fill the SM).
         tile_m, tile_n = min((m, n) for m, n in tile_domain(facts.d_qk, facts.d_v, facts.is_fp8 or facts.is_mxfp8) if not _sm120_is_decode_tile(m))
+    from .kernels.sm90.d128_f16_multi_q import contract_fp8
+
+    if caps.implementation == contract_fp8.NAME and contract_fp8.in_domain(facts):
+        # The SM90 FP8 row's tiles depend on the head pair and the O dtype; the row-wide minimum is not always one of them.
+        tile_n = min(contract_fp8.kv_tiles(facts))
     return SdpaFwdKnobs(
         sched_policy=sched_policy,
         tile_m=tile_m,
@@ -4381,15 +4529,35 @@ def _sm100_fp8_swap_ab_semantics(facts) -> bool:
     )
 
 
+# A sixteen-live-column swap-AB launch of more than half and at most one wave of KV units over at most this many keys keeps the
+# dual-KV body, whose single unsplit wave streams faster than any swap-AB split there.
+SM100_FP8_SWAP_AB_LIVE16_ONE_WAVE_MAX_KV = 6144
+SM100_FP8_SWAP_AB_LIVE16_MAX_KV = 32768  # widest measured cache; past it few KV heads lose to dual-KV
+
+
+def _sm100_fp8_live16_one_wave(facts, rows: int) -> bool:
+    """More than eight rows of ``s_q`` tokens whose launch of KV units fills more than half and at most one wave, over a short cache."""
+    units, sms = facts.b * facts.h_q // (rows // facts.s_q), facts.device_sm_count or 0
+    return rows > 8 and sms < 2 * units <= 2 * sms and facts.s_kv <= SM100_FP8_SWAP_AB_LIVE16_ONE_WAVE_MAX_KV
+
+
 def _sm100_fp8_d128_swap_ab_route(facts, shape, cga: int, rows: int) -> bool:
-    """The automatic cc 10.0 paged D128 swap-AB decode route: at most eight packed query rows on a CGA1 candidate."""
+    """The automatic cc 10.0 paged D128 swap-AB decode route: the packed query rows fit the live columns on a CGA1 candidate (eight, or
+    sixteen without a window, over at most ``SM100_FP8_SWAP_AB_LIVE16_MAX_KV`` keys, outside the one-wave band)."""
+    from .kernels.sm100.d256_f16_swap_ab.contract import d128_live_columns
+
     return (
         facts.device_cc == (10, 0)
         and shape == (128, 128)
         and cga == 1
         and facts.has_paged_kv
         and not facts.thd
-        and 0 < rows <= 8
+        and 0 < facts.s_q <= rows
+        and rows % facts.s_q == 0
+        and d128_live_columns(facts.s_q, rows // facts.s_q, facts.device_cc) > 0
+        # sixteen live columns were measured on full caches; a windowed graph past eight rows keeps its unpacked or dual-KV plan
+        and (rows <= 8 or (facts.window_left is None and facts.s_kv <= SM100_FP8_SWAP_AB_LIVE16_MAX_KV))
+        and not _sm100_fp8_live16_one_wave(facts, rows)
         and facts.b <= 65535
         and _sm100_fp8_swap_ab_semantics(facts)
     )
@@ -4449,7 +4617,9 @@ def select_sm100_small_fp8_geometry(facts, knobs):
         )
     )
     if decode_semantics and (explicit_decode or automatic_decode):
-        return SwapAB(d_flavor=shape[0])
+        from .kernels.sm100.d128_fp8_swap_ab.contract import live_columns
+
+        return SwapAB(d_flavor=shape[0], live_columns=live_columns(facts, knobs))
     if fp8_dual_kv_stream_routed() and shape == (128, 128) and knobs.cga == 1 and not facts.thd and rows <= FP8_DUAL_KV_STREAM_MAX_ROWS:
         return DualKV()
     return MultiQ(d_flavor=shape[0], cga=cga)
@@ -4644,8 +4814,57 @@ def fused_cluster_bound(sm_count: int, split: int) -> int:
     return FUSED_CLUSTER_BOUND.get((int(sm_count), int(split)), 0)
 
 
-def fused_selected(facts, knobs: SdpaFwdKnobs) -> bool:
+# The D128 single-Q tile's form, keyed (SM count, split): the most grid units (one cluster of `split` CTAs each) up to which
+# the part has a measured cell with the form ahead of the two launches. Same reading as FUSED_CLUSTER_BOUND. Past one wave of
+# CTAs the form trails: a chunk that ended holds its SM until its cluster's slowest chunk ends. Clusters of 8 stop fitting
+# together before the wave fills, so that row stops short of it.
+FUSED_SINGLE_Q_UNIT_BOUND: Dict[Tuple[int, int], int] = {
+    (148, 2): 64,
+    (148, 4): 32,
+    (148, 8): 12,
+}
+
+
+def _fused_single_q_selected(facts, knobs: SdpaFwdKnobs) -> bool:
+    """:func:`fused_selected` for a listed set of the SM100 D128 single-Q tile: its contract's ``cluster_reduce_decline``, and
+    at most :data:`FUSED_SINGLE_Q_UNIT_BOUND` units for the part and the set's split."""
+    from .kernels.sm100.d128_f16_single_q.contract import cluster_reduce_decline
+
+    split = int(knobs.split_kv or 1)
+    sm_count = int(facts.device_sm_count or 0)
+    if split < 2 or sm_count <= 0 or not facts.h_kv:
+        return False
+    declined = cluster_reduce_decline(
+        device_cc=facts.device_cc,
+        d_flavor=64 if max(facts.d_qk, facts.d_v) <= 64 else 128,
+        split_kv=split,
+        sched_policy=knobs.sched_policy,
+        thd=facts.thd,
+        has_sink=facts.has_sink,
+        stats_log2=facts.has_stats_log2,
+        gated=facts.has_epilogue_gate,
+        o_matches_qkv=facts.dtype_o in (None, facts.dtype),
+        uniform_kv=facts.uniform_dtype,
+    )
+    if declined is not None or max(facts.d_qk, facts.d_v) > 128:
+        return False
+    from .config_common import decode_tile_packs_whole, pack_gqa_group_size
+
+    group = facts.h_q // facts.h_kv if knobs.pack_gqa else 1
+    # The heads the lowering packs per tile: the divisor form (api_dsl._decode_tile_pack_g_divisor) packs gcd(G, 128).
+    divisor = (
+        128 % group != 0 and int(knobs.cga or 1) == 1 and not decode_tile_packs_whole(int(facts.b), int(facts.h_kv), facts.window_left is not None, sm_count)
+    )
+    pack = pack_gqa_group_size(group, 128, partial=True, requires_divisible=divisor) or 1
+    units = int(facts.b) * (int(facts.h_q) // pack) * _ceil_div(int(facts.s_q), max(128 // pack, 1))
+    if units <= 0 or units > FUSED_SINGLE_Q_UNIT_BOUND.get((sm_count, split), 0):
+        return False
+    return bool(getattr(cudnn._pybind_module._SdpaDenseBinder, "supports_fused_split_paged", False))
+
+
+def fused_selected(facts, knobs: SdpaFwdKnobs, implementation: Optional[str] = None) -> bool:
     """Whether a LISTED knob set of the SM100 D256 swap-AB engine reduces its split inside the launch (``CLUSTER_K_REDUCE``).
+    ``implementation`` (the set's resolved geometry) routes the D128 single-Q tile's sets to :func:`_fused_single_q_selected`.
 
     A pure function of the facts, the set and the installed extension: the form's own domain (the swap-AB contract's
     ``cluster_reduce_decline``: the part, the 16-column tile, 2 .. 8 chunks, one token unit, a head width of whole warps, no fold
@@ -4657,7 +4876,10 @@ def fused_selected(facts, knobs: SdpaFwdKnobs) -> bool:
     own, so the summation order of a default plan is what it was."""
     from .kernels.sm100.d256_f16_swap_ab.contract import cluster_reduce_decline
     from .kernels.sm100.half_flavor_contract import padded_shape
+    from .kernels.sm100.d128_f16_single_q.contract import NAME as SINGLE_Q
 
+    if implementation == SINGLE_Q:
+        return _fused_single_q_selected(facts, knobs)
     split = int(knobs.split_kv or 1)
     sm_count = int(facts.device_sm_count or 0)
     if split < 2 or sm_count <= 0 or knobs.tile_m is None or not (knobs.pack_gqa and facts.h_kv):
@@ -4726,6 +4948,7 @@ def _recommend_batch_invariant(kind, facts, offered):
     from .kernels.sm100.d128_f16_single_q import batch_invariant_quad as _sm100_bi_quad
     from .kernels.sm100.d256_f16_swap_ab import batch_invariant as _sm100_bi_swap
     from .kernels.sm100.d256_f16_lookahead import batch_invariant as _sm100_bi_lookahead
+    from .kernels.sm100.d128_f16_multi_q import batch_invariant as _sm100_bi_multi_q
     from .kernels.sm107.shared_f16_single_q import batch_invariant as _sm107_bi
     from .kernels.sm120.f16_general import batch_invariant as _sm120_bi
 
@@ -4736,6 +4959,7 @@ def _recommend_batch_invariant(kind, facts, offered):
         _sm100_bi_quad.NAME: (_sm100_bi_quad, 128, 128, _sm100_bi_quad.split_domain),
         _sm100_bi_swap.NAME: (_sm100_bi_swap, _sm100_bi_swap.QUERY_TILE, 128, _sm100_bi_swap.split_domain),
         _sm100_bi_lookahead.NAME: (_sm100_bi_lookahead, _sm100_bi_lookahead.QUERY_TILE, 128, _sm100_bi_lookahead.split_domain),
+        _sm100_bi_multi_q.NAME: (_sm100_bi_multi_q, _sm100_bi_multi_q.QUERY_TILE, 128, _sm100_bi_multi_q.split_domain),
         _sm107_bi.NAME: (_sm107_bi, 128, 128, _sm107_bi.split_domain),
         _sm120_bi.NAME: (_sm120_bi, 128, _sm120_bi.TILE_KEYS, _sm120_bi.split_domain),
     }
@@ -4745,20 +4969,24 @@ def _recommend_batch_invariant(kind, facts, offered):
         if engine_id is None or not spec.capabilities.batch_invariant or mismatch(spec.capabilities, facts) is not None:
             continue
         owner, tile_m, tile_n, split_domain = owners[spec.name]
+        # The prefill-optimized class on the 2-Q body leads a causal prefill packed (unpaged THD included) and with the L2
+        # fit, as the non-BI 2-Q plan does; a bidirectional unpaged THD prefill measured faster unpacked.
+        prefill_2q = owner is _sm100_bi_multi_q and facts.bi_class == "prefill_optimized"
         packs = [False]
-        if facts.h_q > facts.h_kv and not (facts.thd and not facts.has_paged_kv):
+        if facts.h_q > facts.h_kv and ((prefill_2q and facts.causal) or not (facts.thd and not facts.has_paged_kv)):
             # SM100 prefill leads packed too: the packed tile fills more rows per CTA.
             packs = [True, False] if facts.s_q < 64 or owner is not _sm90_bi else [False, True]
         scheds = [SCHED_NATURAL]
         # A causal prefill leads with its load-balancing order; a decode-shaped query (one tile of rows) has no imbalance
         # to balance and keeps the natural order. The SM90 body walks THD units with the natural decoder only.
         if (facts.causal or facts.right_band_widening) and facts.s_q * (facts.h_q // facts.h_kv) > tile_m and not (facts.thd and owner is _sm90_bi):
-            fit = dict(kv_heads=facts.b * facts.h_kv, l2_bytes=facts.device_l2_bytes) if owner is _sm100_bi else {}
+            fit = dict(kv_heads=facts.b * facts.h_kv, l2_bytes=facts.device_l2_bytes) if owner is _sm100_bi or prefill_2q else {}
             scheds = list(dict.fromkeys([_causal_sched_policy(facts.s_kv, facts.d_qk, facts.d_v, 2, **fit), SCHED_NATURAL]))
         # The split placement (one absolute chunk per CTA, then the ordered fixup) leads when the fused grid fills at most
         # half the SMs. Past that it stays an alternative only while its FP32 partials fit BI_SPLIT_ALTERNATIVE_BYTES
         # (explicit knobs still reach it).
-        chunks = owner.chunk_count(facts) if split_domain(facts) else 1
+        # The prefill-optimized class has no KV split.
+        chunks = owner.chunk_count(facts) if split_domain(facts) and facts.bi_class != "prefill_optimized" else 1
         splits = [False]
         if chunks > 1:
             g = facts.h_q // facts.h_kv
@@ -4816,21 +5044,24 @@ def _recommend_batch_invariant(kind, facts, offered):
         if owner is _sm120_bi:
             # The query tile does not reach the SM120 class's bits; it leads with the general prefill row's choice.
             tile_ms = [64, 128] if _sm120_prefers_tile_m_64(facts) else [128, 64]
+        # The 2-Q placement leads with the CTA pair, as its non-BI body does at D128.
+        cgas = [2, 1] if spec.name == _sm100_bi_multi_q.NAME else [2] if spec.name == _sm100_bi_lookahead.NAME else [1]
         for split in splits:
             for pack in packs:
                 for sched in scheds:
                     for tm in tile_ms:
-                        knobs = SdpaFwdKnobs(
-                            sched_policy=sched,
-                            tile_m=tm,
-                            tile_n=tile_n,
-                            cga=2 if spec.name == _sm100_bi_lookahead.NAME else 1,
-                            pack_gqa=pack,
-                            split_kv=chunks if split else 1,
-                            kv_chunk_split=split or None,
-                        )
-                        if mismatch(spec.capabilities, facts, knobs) is None:
-                            out.append(PlanConfig(engine_id, knobs))
+                        for cga in cgas:
+                            knobs = SdpaFwdKnobs(
+                                sched_policy=sched,
+                                tile_m=tm,
+                                tile_n=tile_n,
+                                cga=cga,
+                                pack_gqa=pack,
+                                split_kv=chunks if split else 1,
+                                kv_chunk_split=split or None,
+                            )
+                            if mismatch(spec.capabilities, facts, knobs) is None:
+                                out.append(PlanConfig(engine_id, knobs))
     # A D64 decode-shaped unit leads with the quadrant placement: the single-Q body has one warp exponentiate every live
     # row, and the quadrant placement spreads those exponentials over the four softmax warps. Elsewhere the swap-AB
     # placement, which exponentiates and merges only the live rows, leads when a KV head's packed rows fit one unit and
@@ -4866,11 +5097,18 @@ def _recommend_batch_invariant(kind, facts, offered):
         and (bool(lead.knobs.kv_chunk_split) or (facts.d_qk == 128 and not d128_long_partial_wave) or facts.d_qk == 256)
     )
 
+    # The 2-Q placement, offered only for a D128 prefill (more than one 128-row tile of packed rows), leads it in the
+    # prefill-optimized class, where O stays in TMEM. In the decode-optimized class it merges every 512-key chunk through
+    # global memory and measured slower than the single-Q plans on every prefill shape, so it follows them there.
+    multi_q_id = offered.get(_sm100_bi_multi_q.NAME)
+
     def rank(plan):
         if plan.engine_id == quad_id:
             return 0 if quad_grouped(plan) else 3
         if plan.engine_id == swap_id:
             return 1 if swap_leads else 3
+        if plan.engine_id == multi_q_id:
+            return 1.5 if facts.bi_class == "prefill_optimized" else 2.5
         return 2
 
     out.sort(key=rank)
@@ -4929,7 +5167,7 @@ def _recommend_sm100_implementation(kind, facts, offered, select_geometry, *, po
         resolved = geometry.canonical_knobs(knobs)
         if mismatch(by_name[geometry.implementation].capabilities, facts, resolved) is not None:
             continue
-        if True in by_name[geometry.implementation].capabilities.cluster_reduces and fused_selected(facts, resolved):
+        if True in by_name[geometry.implementation].capabilities.cluster_reduces and fused_selected(facts, resolved, geometry.implementation):
             # Same set, same split; only the launch count differs. Honoured or never listed: the row re-checks the marked set.
             fused = replace(resolved, cluster_reduce=True)
             if mismatch(by_name[geometry.implementation].capabilities, facts, fused) is None:

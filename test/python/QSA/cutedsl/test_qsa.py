@@ -19,8 +19,8 @@ def supported_gpu():
     from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error, cutedsl_state, cutedsl_too_old
 
     cc = torch.cuda.get_device_capability()
-    if cc not in ((10, 0), (10, 3), (10, 7)):
-        pytest.skip("QSA requires SM100, SM103 or SM107")
+    if cc not in ((9, 0), (10, 0), (10, 3), (10, 7)):
+        pytest.skip("QSA requires SM90, SM100, SM103 or SM107")
     installed, version = cutedsl_state()
     if not installed or cutedsl_too_old(version):
         pytest.skip(cutedsl_requirement_error("QSA") or "QSA requires nvidia-cutlass-dsl")
@@ -30,10 +30,10 @@ def supported_gpu():
 
 
 def skip_without_cuda13_for_12q1kv(hkv):
-    # the 12Q/1KV backward declines the CUDA 12 build of the DSL compiler, which its key-major kernel crashes
+    # the 12Q/1KV backward declines the CUDA 12 build of the DSL compiler on SM100+, which its key-major kernel crashes
     from cudnn.QSA._backward import dsl_cuda_major
 
-    if hkv == 1 and dsl_cuda_major() < 13:
+    if torch.cuda.get_device_capability() != (9, 0) and hkv == 1 and dsl_cuda_major() < 13:
         pytest.skip("12Q/1KV QSA backward requires the CUDA 13 build of CuTe DSL")
 
 

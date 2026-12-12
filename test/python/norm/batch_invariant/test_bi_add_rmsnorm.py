@@ -4,10 +4,11 @@
 """Residual add + RMSNorm under the BATCH_INVARIANT note, beyond the shared determinism harness.
 
 The graph is ``h = x + residual`` (written out) then ``rmsnorm(h)``. Its sum is ``add.rn`` rounded to the input dtype,
-and its Y and inverse RMS are those of the RMSNorm class over the written sum. ``test_bi_rmsnorm_determinism.py`` runs
-the model, replay, batch-invariance, override and golden checks for both graphs; this file covers what only the add
-has: equality with the unfused graphs, outputs written in place, the placements that stage two rows, strided and
-per-head operands, and the graphs the engine declines.
+and its Y and inverse RMS are those of the RMSNorm class over the written sum. With the sum virtual in FP32 and stored by
+a pointwise identity, the norm reads the FP32 sum instead (``residual="fp32"`` in the helpers).
+``test_bi_rmsnorm_determinism.py`` runs the model, replay, batch-invariance, override and golden checks for every
+graph; this file covers what only the add has: equality with the unfused graphs, outputs written in place, the
+placements that stage two rows, strided and per-head operands, and the graphs the engine declines.
 """
 
 import pytest
@@ -18,6 +19,7 @@ from bi_rmsnorm_utils import (
     CLUSTER_CLASSES,
     EPS,
     adversarial,
+    add_fp32,
     add_rounded,
     assert_placements,
     build,
@@ -63,19 +65,33 @@ def test_matches_add_then_rmsnorm(bi_device, in_dtype, w_dtype, hidden):
     assert_bitwise(fused, {"sum": total, **unfused}, "fused vs add then RMSNorm")
 
 
+def test_the_two_sums_are_two_classes(bi_device):
+    """Over BF16 rows the graph that keeps the sum virtual in FP32 (stored by an identity) normalizes the FP32 sum: its
+    Y and inverse RMS are the exact model's over that sum and its stored sum is ``torch.add``'s, while its inverse RMS
+    differs from that of the graph whose sum is an output, which normalizes the rounded sum."""
+    x, r, w = _inputs(ROWS, 4096, torch.bfloat16, torch.bfloat16, 22, bi_device)
+    fp32 = build_add(x, r, w, training=True, fp32_sum=True)[1]()
+    y, rstd = exact(add_fp32(x, r), w, in_dtype=x.dtype)
+    assert_bitwise(fp32, {"sum": x + r, "y": y, "rstd": rstd}, "FP32 sum vs the exact model")
+    rounded = build_add(x, r, w, training=True)[1]()
+    assert not torch.equal(fp32["rstd"], rounded["rstd"]), "the FP32 and the rounded sum give one inverse RMS"
+
+
 @pytest.mark.parametrize(
-    "in_dtype,hidden",
+    "in_dtype,hidden,fp32_sum",
     [
-        pytest.param(torch.bfloat16, 4096, id="bf16-h4096"),
-        pytest.param(torch.float16, 4097, id="fp16-h4097-2byte-granules"),
-        pytest.param(torch.float32, 2048, id="fp32-h2048"),
-        pytest.param(torch.bfloat16, 131072, id="bf16-h131072-cluster"),
+        pytest.param(torch.bfloat16, 4096, False, id="bf16-h4096"),
+        pytest.param(torch.float16, 4097, False, id="fp16-h4097-2byte-granules"),
+        pytest.param(torch.float32, 2048, False, id="fp32-h2048"),
+        pytest.param(torch.bfloat16, 131072, False, id="bf16-h131072-cluster"),
+        pytest.param(torch.bfloat16, 4096, True, id="fp32-sum-bf16-h4096"),
+        pytest.param(torch.bfloat16, 131072, True, id="fp32-sum-bf16-h131072-cluster"),
     ],
 )
-def test_in_place(bi_device, in_dtype, hidden):
+def test_in_place(bi_device, in_dtype, hidden, fp32_sum):
     """The sum written over the residual and Y over X give the bytes of fresh outputs."""
     x, r, w = _inputs(ROWS, hidden, in_dtype, in_dtype, 51, bi_device)
-    run = build_add(x, r, w, training=True)[1]
+    run = build_add(x, r, w, training=True, fp32_sum=fp32_sum)[1]
     assert_bitwise(run(in_place=True), run(), "in place vs out of place")
 
 
@@ -147,32 +163,37 @@ def test_rejected_overlaps(bi_device, case):
 
 
 @pytest.mark.parametrize(
-    "hidden, dtype",
+    "hidden, dtype, residual",
     [
-        pytest.param(4096, torch.bfloat16, id="bf16-h4096"),
-        pytest.param(128, torch.bfloat16, id="bf16-h128-subwarp"),
-        pytest.param(100, torch.bfloat16, id="bf16-h100-8byte-granules"),
-        pytest.param(1002, torch.bfloat16, id="bf16-h1002-4byte-granules"),
-        pytest.param(4097, torch.bfloat16, id="bf16-h4097-2byte-granules"),
-        pytest.param(2049, torch.float32, id="fp32-h2049"),
+        pytest.param(4096, torch.bfloat16, True, id="bf16-h4096"),
+        pytest.param(128, torch.bfloat16, True, id="bf16-h128-subwarp"),
+        pytest.param(100, torch.bfloat16, True, id="bf16-h100-8byte-granules"),
+        pytest.param(1002, torch.bfloat16, True, id="bf16-h1002-4byte-granules"),
+        pytest.param(4097, torch.bfloat16, True, id="bf16-h4097-2byte-granules"),
+        pytest.param(2049, torch.float32, True, id="fp32-h2049"),
+        pytest.param(4096, torch.bfloat16, "fp32", id="fp32-sum-bf16-h4096"),
+        pytest.param(1002, torch.float16, "fp32", id="fp32-sum-fp16-h1002-4byte-granules"),
+        pytest.param(4097, torch.bfloat16, "fp32", id="fp32-sum-bf16-h4097-2byte-granules"),
     ],
 )
-def test_staging_placements_compute_the_class(bi_device, hidden, dtype):
-    """Direct and staged loads of both rows, rows held in registers or read back from shared memory, and CTAs of
-    several rows."""
+def test_staging_placements_compute_the_class(bi_device, hidden, dtype, residual):
+    """Direct and staged loads of both rows, rows held in registers or read back from shared memory (an FP32 sum added
+    again from both staged rows), and CTAs of several rows."""
     assert_placements(bi_device, ROWS, hidden, dtype, staging_placements, residual=True)
 
 
+@pytest.mark.parametrize("residual", [True, "fp32"], ids=["rounded-sum", "fp32-sum"])
 @pytest.mark.parametrize("hidden, dtype", [p for p in CLUSTER_CLASSES if p.id in ("bf16-h65536", "bf16-h131072-two-blocks")])
-def test_cluster_placements_compute_the_class(bi_device, hidden, dtype):
-    assert_placements(bi_device, ROWS, hidden, dtype, cluster_placements, residual=True)
+def test_cluster_placements_compute_the_class(bi_device, hidden, dtype, residual):
+    assert_placements(bi_device, ROWS, hidden, dtype, cluster_placements, residual=residual)
 
 
-def test_placements_with_token_and_head_strides(bi_device):
+@pytest.mark.parametrize("residual", [True, "fp32"], ids=["rounded-sum", "fp32-sum"])
+def test_placements_with_token_and_head_strides(bi_device, residual):
     """X, the residual, the sum and Y as heads of projections of their own, under CTAs that hold rows of several tokens
     and heads, staged and direct loads."""
     heads = 8
-    assert_placements(bi_device, 17 * heads, 128, torch.bfloat16, row_group_placements, heads=heads, residual=True)
+    assert_placements(bi_device, 17 * heads, 128, torch.bfloat16, row_group_placements, heads=heads, residual=residual)
 
 
 def test_strided_rows(bi_device):
@@ -203,8 +224,12 @@ def test_head_views(bi_device):
     assert_bitwise(run(in_place=True), expected, "head views, in place")
 
 
-@pytest.mark.parametrize("case", ["virtual-sum", "broadcast-residual", "fp32-residual"])
+@pytest.mark.parametrize(
+    "case", ["virtual-sum", "broadcast-residual", "fp32-residual", "stored-bf16-sum", "stored-sum-of-another-dtype", "stored-output-sum", "stored-in-half"]
+)
 def test_unsupported_residual_add_raises(bi_device, case):
+    """Declined: a virtual sum nothing stores, a broadcast or FP32 residual of a BF16 X, and a sum an identity stores
+    that is not a virtual FP32 sum, that the identity stores in another dtype than X's, or that it computes in FP16."""
     hidden, rows = 1024, 8
     x = adversarial(rows, hidden, torch.bfloat16, 101, bi_device)
     r = (
@@ -219,6 +244,14 @@ def test_unsupported_residual_add_raises(bi_device, case):
     total = graph.add(a=graph.tensor_like(x), b=graph.tensor_like(r))
     if case == "virtual-sum":
         total.set_data_type(cudnn.data_type.FLOAT)
+    elif case in ("stored-bf16-sum", "stored-sum-of-another-dtype", "stored-output-sum", "stored-in-half"):
+        if case == "stored-bf16-sum":
+            total.set_data_type(x.dtype)
+        elif case == "stored-output-sum":
+            total.set_output(True).set_data_type(cudnn.data_type.FLOAT)
+        compute = cudnn.data_type.HALF if case == "stored-in-half" else cudnn.data_type.FLOAT
+        stored = graph.identity(input=total, compute_data_type=compute)
+        stored.set_output(True).set_data_type(cudnn.data_type.HALF if case == "stored-sum-of-another-dtype" else x.dtype)
     else:
         total.set_output(True).set_data_type(x.dtype)
     eps = graph.tensor_like(torch.full((1, 1), EPS), name="epsilon")
@@ -229,12 +262,33 @@ def test_unsupported_residual_add_raises(bi_device, case):
         graph.build([cudnn.heur_mode.A])
 
 
-def test_without_the_note_no_frontend_engine_serves_the_add(bi_device):
+def test_the_stored_sum_as_the_scale_raises(bi_device):
+    """The stored sum is an output; bound as the norm's scale too (a one-row sum has the scale's shape) it overlaps the
+    scale at every execute, so the graph is declined when it is built."""
+    hidden = 1024
+    graph = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    x = graph.tensor(dim=[1, hidden], stride=[hidden, 1], data_type=torch.bfloat16)
+    r = graph.tensor(dim=[1, hidden], stride=[hidden, 1], data_type=torch.bfloat16)
+    total = graph.add(a=x, b=r)
+    stored = graph.identity(input=total)
+    stored.set_output(True).set_data_type(torch.bfloat16)
+    eps = graph.tensor_like(torch.full((1, 1), EPS), name="epsilon")
+    y, _ = graph.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.INFERENCE, input=total, scale=stored, bias=None, epsilon=eps)
+    y.set_output(True).set_data_type(torch.bfloat16)
+    graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="scale"):
+        graph.build([cudnn.heur_mode.A])
+
+
+@pytest.mark.parametrize("fp32_sum", [False, True], ids=["rounded-sum", "fp32-sum"])
+def test_without_the_note_no_frontend_engine_serves_the_add(bi_device, fp32_sum):
     """Without the note, no frontend norm engine takes the add + RMSNorm graph as a plain RMSNorm: the backend runs it."""
     x, r, w = _inputs(8, 1024, torch.bfloat16, torch.bfloat16, 111, bi_device)
     try:
-        graph, run = build_add(x, r, w, note=False)
-    except cudnn.cudnnGraphNotSupportedError as exc:
+        graph, run = build_add(x, r, w, note=False, fp32_sum=fp32_sum)
+    except (cudnn.cudnnGraphNotSupportedError, RuntimeError) as exc:
+        if isinstance(exc, RuntimeError) and "NOT_SUPPORTED" not in str(exc):
+            raise
         pytest.skip(f"the backend does not build the add + RMSNorm graph: {exc}")
         return
     assert graph.selected_engine is None or graph.selected_engine.name not in ("batch_invariant_rmsnorm", "norm_fprop_sm100", "norm_fprop_sm90")

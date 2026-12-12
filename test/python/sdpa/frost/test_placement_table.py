@@ -6,6 +6,8 @@ answers (thresholds, second conditions, transfers, the verify fallback) and the 
 graphs. Entries are exercised synthetically; whether the measured entries pick near-best plans is
 ``test_placement_near_best.py``'s job, on recorded timings."""
 
+import math
+
 import pytest
 
 import cudnn
@@ -165,6 +167,17 @@ def test_cost_proxy_is_byte_bound_for_decode_and_flop_bound_for_prefill():
     assert pt.log2_work(_facts(h_q=4, **dec)) == pytest.approx(pt.log2_work(_facts(h_q=16, **dec)), abs=0.01)
     pre = dict(d_qk=256, d_v=256, s_kv=4096, h_kv=2, b=1, h_q=32)
     assert pt.log2_work(_facts(s_q=4096, **pre)) == pytest.approx(pt.log2_work(_facts(s_q=2048, **pre)) + 1)
+
+
+@pytest.mark.L0
+def test_kv_tiles_counts_logical_key_tiles():
+    """``kv_tiles`` counts logical key tiles, b * h_kv * ceil(S_kv / 128): unchanged by the query heads sharing a KV head, and one
+    more tile per partial 128-key tile."""
+    f = lambda **o: _facts(**dict(dict(has_paged_kv=False, s_q=4096, s_kv=4096, d_qk=128, d_v=128, b=1, h_q=32, h_kv=2), **o))  # noqa: E731
+    assert pt.log2_kv_tiles(f()) == pytest.approx(6.0)
+    assert pt.log2_kv_tiles(f(h_q=16)) == pt.log2_kv_tiles(f())
+    assert pt.log2_kv_tiles(f(b=2)) == pytest.approx(7.0) and pt.log2_kv_tiles(f(h_kv=4, h_q=32)) == pytest.approx(7.0)
+    assert pt.log2_kv_tiles(f(s_kv=4097)) == pytest.approx(math.log2(66))
 
 
 @pytest.mark.L0

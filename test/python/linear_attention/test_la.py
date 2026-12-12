@@ -1169,6 +1169,16 @@ def test_bwd_under_nonreentrant_activation_checkpoint(backend, variant):
     assert all(value.grad is not None for value in leaves)
 
 
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("variant", ["kda", "gdn2"])
+@pytest.mark.parametrize("key_dim", [64, 128])
+def test_fp32_gate_prep_exchange(backend, variant, key_dim):
+    """Exercise both lane mappings of the in-place FP32 gate scan under Compute Sanitizer Racecheck.
+    At 160 tokens with four heads on SM103, both families dispatch the separate preparation kernel."""
+    case = make_case(variant, torch.bfloat16, seq_lens=[160], H=4, K=key_dim, V=128)
+    assert_fwd_parity(backend, case)
+
+
 @pytest.mark.parametrize("l2norm", [False, True], ids=["plain", "l2norm"])
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize("variant", VARIANTS)
@@ -4434,6 +4444,785 @@ def test_gdp_qk_l2norm_eps_change_compiles_nothing(backend):
     assert not torch.equal(o_other, o) and not torch.equal(grads_other["q"], grads["q"])
 
 
+# ---------------------------------------------------------------------------
+# GDP call_invariant (the gdp_step_frost engine)
+# ---------------------------------------------------------------------------
+
+STEP_PLAN = "gdp_step_frost"
+FROST_DECLINES_STEP = "GdpFrostEngine: call_invariant is served by gdp_step_frost"
+# name: (make_case layout, op options, the decline of gdp_step_frost)
+STEP_DECLINES = {
+    "no-batch-invariant": ({}, dict(batch_invariant=False), "call_invariant requires batch_invariant"),
+    "k64": (dict(K=64), {}, "call_invariant requires q/k head dim"),
+    "v128": (dict(V=128), {}, "call_invariant requires v head dim"),
+    "two-steps": (dict(n=2), {}, "call_invariant requires num_householder"),
+    "checkpoints": ({}, dict(checkpoint_every_n_tokens=64), "call_invariant cannot combine with checkpoint_every_n_tokens"),
+    "output-context": ({}, dict(output_context=True), "call_invariant cannot combine with context-parallel"),
+    "preceding-summaries": ({}, dict(preceding=True), "call_invariant cannot combine with context-parallel"),
+}
+
+
+def step_case(**layout):
+    """A GDP case in the ``call_invariant`` domain: three steps, K = 128, V = 64."""
+    return make_case("gdp", torch.bfloat16, **{"K": 128, "V": 64, **layout})
+
+
+def step_fwd(case, initial_state=None, window=None, **kw):
+    """``(o, final_state)`` of the GDP forward under ``batch_invariant``, over the tokens of ``window`` as one sequence
+    when given; ``kw`` adds ``call_invariant`` and a plan."""
+    kw = {"batch_invariant": True, "output_final_state": True, **kw}
+    return op("gdp")(*op_args(case, window=window), initial_state=initial_state, **kw)[:2]
+
+
+def gdp_forward_engines():
+    """The engines of the forward plans the GDP op holds."""
+    from cudnn.linear_attention.ops import gdp
+
+    return sorted(graph.selected_engine.name for graph, _ in gdp.fprop_cache.values())
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_call_invariant_selects_the_step_engine(backend):
+    """``call_invariant`` routes the forward to ``gdp_step_frost``, pinned or not, and without it ``gdp_frost`` serves the
+    graph and ``gdp_step_frost`` is not offered.  Both forms run in one process: their bytes differ, both match the
+    reference, and the default's bytes after a ``call_invariant`` run are the ones before it."""
+    case = step_case(seq_lens=[17, 400])
+    state = random_state(case)
+    default = step_fwd(case, state)
+    assert gdp_forward_engines() == ["gdp_frost"]
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="no gdp_step_frost plan"):
+        step_fwd(case, state, plan_name=STEP_PLAN)
+    clear_caches()
+    flagged = step_fwd(case, state, call_invariant=True)
+    assert gdp_forward_engines() == [STEP_PLAN]
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="no gdp_frost plan"):
+        step_fwd(case, state, call_invariant=True, plan_name="gdp_frost")
+    clear_caches()
+    pinned = step_fwd(case, state, call_invariant=True, plan_name=STEP_PLAN)
+    again = step_fwd(case, state)
+    want = reference(case, initial_state=state)
+    for i, (name, tol) in enumerate((("o", FWD_TOL), ("final_state", STATE_TOL))):
+        assert_bitwise(f"pinned call_invariant {name}", pinned[i], flagged[i])
+        assert_bitwise(f"default {name} after a call_invariant run", again[i], default[i])
+        assert not torch.equal(bits(flagged[i]), bits(default[i])), f"call_invariant {name} equals the default's"
+        assert_rms_close(f"call_invariant {name}", flagged[i], want[i], tol[case.dtype])
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("name", STEP_DECLINES)
+def test_gdp_call_invariant_declines_by_name(backend, name):
+    """A ``call_invariant`` graph outside what ``gdp_step_frost`` computes is declined by both GDP engines, each by name,
+    instead of running the default arithmetic."""
+    layout, options, reason = STEP_DECLINES[name]
+    case = step_case(**{"T": 128, **layout})
+    options = dict(options)
+    if options.pop("preceding", False):
+        options["preceding_state_update"] = torch.zeros(1, case.HO, case.V, case.K, device="cuda")
+        options["preceding_transition"] = torch.zeros(1, case.HO, case.K, case.K, device="cuda")
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError) as declined:
+        step_fwd(case, call_invariant=True, **options)
+    assert f"GdpStepFrostEngine: {reason}" in str(declined.value)
+    assert FROST_DECLINES_STEP in str(declined.value)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_step_engine_declines_a_graph_without_the_keyword(backend):
+    """``gdp_step_frost`` serves ``call_invariant`` only: a graph without it that ``gdp_frost`` declines has no plan."""
+    case = step_case(T=128, K=32)
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="GdpStepFrostEngine: serves call_invariant=True only"):
+        step_fwd(case)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_call_invariant_backward_is_declined(backend):
+    """No engine serves the backward of a ``call_invariant`` forward: autograd raises their declines instead of running
+    the default backward on other bytes."""
+    case = step_case(T=128)
+    leaves = [t.requires_grad_(True) for t in thd_tensors(case)]
+    out = op("gdp")(*leaves, *op_tail(case), batch_invariant=True, call_invariant=True)
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="GdpStepFrostEngine: forward only") as declined:
+        torch.autograd.grad(out[0], leaves, torch.randn_like(out[0]))
+    assert FROST_DECLINES_STEP in str(declined.value)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_call_invariant_state_pool_matches_functional(backend):
+    """The in-place form over a ``state_indices`` pool returns the functional form's bytes under ``call_invariant``."""
+    case = step_case(seq_lens=[17, 192, 65])
+    state = random_state(case)
+    o, final_state = step_fwd(case, state, call_invariant=True)
+    indices = torch.tensor([3, 0, 4], dtype=torch.int32, device="cuda")
+    pool = torch.zeros(5, case.HO, case.V, case.K, device="cuda")
+    pool[indices.long()] = state
+    o_pool, _ = step_fwd(case, pool, call_invariant=True, state_indices=indices)
+    assert gdp_forward_engines() == [STEP_PLAN, STEP_PLAN]
+    assert_bitwise("pool o", o_pool, o)
+    assert_bitwise("pool rows", pool[indices.long()], final_state)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("seq_lens", [[400] * 24, [8256, 17, 192]], ids=["packed", "long-sequence"])
+def test_gdp_call_invariant_call_above_one_piece(backend, seq_lens):
+    """A ``call_invariant`` call of more than ``LENGTH_RULE_PIECE_TOKENS`` tokens runs on ``gdp_step_frost`` as one
+    call: every sequence returns the bytes it returns alone, and a sequence longer than the piece the bytes of two
+    calls cut at a block boundary."""
+    from cudnn.linear_attention.frost.common.piece_chain import LENGTH_RULE_PIECE_TOKENS
+
+    case = step_case(seq_lens=seq_lens, H=2)
+    assert sum(seq_lens) > LENGTH_RULE_PIECE_TOKENS
+    state = random_state(case)
+    o, final_state = step_fwd(case, state, call_invariant=True)
+    assert gdp_forward_engines() == [STEP_PLAN]
+    starts = [sum(seq_lens[:b]) for b in range(len(seq_lens))]
+    for b, (lo, length) in enumerate(zip(starts, seq_lens)):
+        row = state[b : b + 1]
+        cuts = sorted({0, min(length, LENGTH_RULE_PIECE_TOKENS), length})
+        for a, e in zip(cuts, cuts[1:]):
+            o_alone, row = step_fwd(case, row, call_invariant=True, window=(lo + a, lo + e))
+            assert_bitwise(f"sequence {b} tokens {a}..{e}", o_alone, o[lo + a : lo + e])
+        assert_bitwise(f"sequence {b} final state", row, final_state[b : b + 1])
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_call_invariant_is_a_compile_key(backend, monkeypatch):
+    """``call_invariant`` is a plan fact in the forward's compile key: the two forms compile under two cache keys, and a
+    second plan of either form compiles nothing."""
+    from cudnn.frost import compiled_cache
+    from cudnn.linear_attention.frost.kernel import gdn_warmup_forward_f16 as warmup
+
+    keys = []
+    compile_cached = warmup.compile_cached
+
+    def recording_compile(*args, **kwargs):
+        keys.append(kwargs["cache_key"])
+        return compile_cached(*args, **kwargs)
+
+    monkeypatch.setattr(warmup, "compile_cached", recording_compile)
+    monkeypatch.setattr(warmup, "warmup_forward_cache", {})
+    case = step_case(T=128)
+    state = random_state(case)
+    step_fwd(case, state)
+    default_keys = list(keys)
+    del keys[:]
+    step_fwd(case, state, call_invariant=True)
+    assert default_keys and keys and set(keys).isdisjoint(default_keys)
+    clear_caches()
+    with compiled_cache.refuse_compiles():
+        step_fwd(case, state)
+        step_fwd(case, state, call_invariant=True)
+
+
+# ---------------------------------------------------------------------------
+# GDP open_chunk (slots of the call_invariant forward)
+# ---------------------------------------------------------------------------
+
+SLOT_FILL = 0xA5
+
+
+def new_slots(case, rows):
+    """A state pool of ``rows`` random rows and its ``open_chunk`` buffer, every byte ``SLOT_FILL``."""
+    set_seed(SEED + 7)
+    pool = torch.randn(rows, case.HO, case.V, case.K, device="cuda")
+    size = la_ops.gated_delta_product_open_chunk_size(case.H, case.HV, case.HK)
+    return pool, torch.full((rows, size), SLOT_FILL, dtype=torch.uint8, device="cuda")
+
+
+def live_rows(case, rows, positions, step=None):
+    """``open_chunk`` rows with every byte zeroed that is not live at the sequences' ``positions`` (the slot's layout
+    leaves what lies behind the open tokens unspecified); ``step``: the one-token step's regions too (by default when
+    the case has one head count, as the step's plan does)."""
+    from cudnn.linear_attention.frost.common.gdp_slot import live_bytes
+
+    g, beta = thd_tensors(case)[3:5]
+    step = (case.H == case.HK == case.HV) if step is None else step
+    out = torch.zeros_like(rows)
+    for i, position in enumerate(positions):
+        for offset, length in live_bytes(position, case.HK, case.HV, case.HO, step, g.element_size(), beta.element_size()):
+            out[i, offset : offset + length] = rows[i, offset : offset + length]
+    return out
+
+
+def slot_run(case, state, schedule, *, indices=None, slots=None, keep_empty=True, positions=None, start=None, on_device=False, **kw):
+    """Feed the packed case through ``open_chunk`` slots: call ``c`` brings sequence ``i`` to ``schedule[c][i]`` tokens
+    (a sequence a call brings nothing is passed empty, or left out without ``keep_empty``) from ``start[i]`` tokens (0).
+    ``positions`` replaces the token counts a call passes (``{call: counts}``); ``on_device`` passes them as a CUDA
+    tensor.  Returns ``O`` in the case's packed order, the sequences' pool rows, the live bytes of their ``open_chunk``
+    rows (``live_rows``) and the pool and buffer themselves."""
+    q, k, v, g, beta = thd_tensors(case)
+    n, bounds = case.n, case.cu.tolist()
+    indices = torch.arange(case.N, dtype=torch.int32, device="cuda") if indices is None else indices
+    pool, chunk = new_slots(case, case.N) if slots is None else slots
+    if state is not None:
+        pool[indices.long()] = state
+    done, outs = list(start or [0] * case.N), [[] for _ in range(case.N)]
+    for call, upto in enumerate(schedule):
+        live = [i for i in range(case.N) if keep_empty or upto[i] > done[i]]
+        spans = [(bounds[i] + done[i], bounds[i] + upto[i]) for i in live]
+        cu = torch.tensor([0] + [b - a for a, b in spans], dtype=torch.int32, device="cuda").cumsum(0, dtype=torch.int32)
+        counts = (positions or {}).get(call, [done[i] for i in live])
+        if on_device:
+            counts = torch.tensor(counts, dtype=torch.int64, device="cuda")
+        o, _ = op("gdp")(
+            *(torch.cat([t[a * rows : b * rows] for a, b in spans]) for t, rows in ((q, 1), (k, n), (v, n), (g, 1), (beta, n))),
+            cu,
+            n,
+            initial_state=pool,
+            state_indices=indices[live],
+            open_chunk=chunk,
+            positions=counts,
+            **{"batch_invariant": True, "call_invariant": True, **kw},
+        )
+        for i, piece in zip(live, o.split([b - a for a, b in spans])):
+            outs[i].append(piece)
+        done = list(upto)
+    rows = indices.long()
+    return torch.cat([piece for pieces in outs for piece in pieces]), pool[rows].clone(), live_rows(case, chunk[rows], done), pool, chunk
+
+
+def assert_slot_bitwise(name, got, want):
+    for part, a, b in zip(("o", "pool rows", "open_chunk rows"), got[:3], want[:3]):
+        assert_bitwise(f"{name} {part}", a, b)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("length", [1, 63, 64, 65, 187, 400])
+def test_gdp_open_chunk_cuts_match_one_call(backend, length):
+    """A sequence fed through an ``open_chunk`` slot returns the bytes of the one ``call_invariant`` call over it, and
+    leaves the slot of that call, wherever it is cut: in two calls at tokens below, at and above a 64-row chunk and a
+    64-token block, in many calls, and one token per call.  The slot's pool row is the state at the last 64-token
+    boundary, the other pool and buffer rows are not written, and the buffer's first contents do not matter (the slot's
+    live bytes are compared: what lies behind the open tokens is not specified)."""
+    case = step_case(seq_lens=[length])
+    state = random_state(case)
+    plain = step_fwd(case, state, call_invariant=True)
+    index = torch.tensor([1], dtype=torch.int32, device="cuda")
+
+    def fed(cuts, fill=SLOT_FILL):
+        pool, chunk = new_slots(case, 3)
+        chunk.fill_(fill)
+        spare_pool, spare_chunk = pool.clone(), chunk.clone()
+        out = slot_run(case, state, [[cut] for cut in cuts] + [[length]], indices=index, slots=(pool, chunk))
+        for row in (0, 2):
+            assert_bitwise(f"spare pool row {row}", pool[row], spare_pool[row])
+            assert_bitwise(f"spare open_chunk row {row}", chunk[row], spare_chunk[row])
+        return out
+
+    whole = fed([])
+    assert_bitwise("one call through a slot vs without one", whole[0], plain[0])
+    boundary = length // 64 * 64
+    want_row = step_fwd(window(case, 0, boundary), state, call_invariant=True)[1] if boundary else state
+    assert_bitwise("pool row vs the state at the last 64-token boundary", whole[1], want_row)
+    assert_bitwise("open_chunk row over other first contents", fed([], fill=0)[2], whole[2])
+    schedules = [[cut] for cut in (21, 22, 63, 64, 65, 128) if cut < length]
+    schedules.append([cut for cut in (5, 21, 22, 60, 64, 70, 127, 128, 129, 191, 192, 193, 300) if cut < length])
+    if length <= 65:
+        schedules.append(list(range(1, length)))
+    for cuts in schedules:
+        if cuts:
+            assert_slot_bitwise(f"cuts {cuts[:4]}{'...' if len(cuts) > 4 else ''}", fed(cuts), whole)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_state_only_resume_differs_inside_a_block(backend):
+    """The control of the slot tests: a resume from the state alone returns the one call's bytes when it starts at a
+    64-token boundary and other bytes when it starts inside a block, where only the slot's open tokens restore them."""
+    case = step_case(seq_lens=[187])
+    state = random_state(case)
+    whole = step_fwd(case, state, call_invariant=True)[0]
+    for cut, equal in ((64, True), (128, True), (21, False), (100, False)):
+        carried = step_fwd(window(case, 0, cut), state, call_invariant=True)[1]
+        resumed = step_fwd(window(case, cut, 187), carried, call_invariant=True)[0]
+        assert torch.equal(bits(resumed), bits(whole[cut:])) == equal, f"state-only resume at token {cut}"
+        assert_bitwise(f"slot resume at token {cut}", slot_run(case, state, [[cut], [187]])[0], whole)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("keep_empty", [True, False], ids=["empty-sequences", "live-sequences"])
+def test_gdp_open_chunk_packed_matches_solo(backend, keep_empty):
+    """A packed batch whose sequences stand at different positions, over permuted slots of a larger pool: every
+    sequence's rows and slot are those of its own one call, whether a sequence a call brings nothing is passed empty or
+    left out.  The default's and the slotless ``call_invariant`` bytes are the same before and after."""
+    lengths = [187, 65, 1, 400, 64]
+    case = step_case(seq_lens=lengths)
+    state = random_state(case)
+    default, plain = step_fwd(case, state), step_fwd(case, state, call_invariant=True)
+    indices = torch.tensor([5, 0, 7, 2, 3], dtype=torch.int32, device="cuda")
+    schedule = [[21, 64, 1, 130, 0], [150, 64, 1, 131, 64], lengths]
+    pool, chunk = new_slots(case, 8)
+    spare_pool, spare_chunk = pool.clone(), chunk.clone()
+    packed = slot_run(case, state, schedule, indices=indices, slots=(pool, chunk), keep_empty=keep_empty)
+    assert_bitwise("packed o vs the slotless call", packed[0], plain[0])
+    for row in (1, 4, 6):
+        assert_bitwise(f"spare pool row {row}", pool[row], spare_pool[row])
+        assert_bitwise(f"spare open_chunk row {row}", chunk[row], spare_chunk[row])
+    for i in range(len(lengths)):
+        alone = sequence_window(case, i, i + 1)
+        solo = slot_run(alone, state[i : i + 1], [[lengths[i]]])
+        a, b = int(case.cu[i]), int(case.cu[i + 1])
+        assert_slot_bitwise(f"sequence {i}", (packed[0][a:b], packed[1][i : i + 1], packed[2][i : i + 1]), solo)
+    again = step_fwd(case, state), step_fwd(case, state, call_invariant=True)
+    for i, name in enumerate(("o", "final_state")):
+        assert_bitwise(f"default {name} after the slot runs", again[0][i], default[i])
+        assert_bitwise(f"call_invariant {name} after the slot runs", again[1][i], plain[i])
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_open_chunk_slot_reuse_and_head_counts(backend):
+    """A slot whose sequence ended takes the next sequence at position 0, whatever it holds, and returns the bytes of a
+    fresh slot; the buffer is sized by the call's head count."""
+    first, second = step_case(seq_lens=[100], H=6), step_case(seq_lens=[150], H=6, seed=SEED + 3)
+    state = random_state(second)
+    slots = new_slots(first, 1)
+    slot_run(first, random_state(first), [[37], [100]], slots=slots)
+    reused = slot_run(second, state, [[70], [150]], slots=slots)
+    fresh = slot_run(second, state, [[150]])
+    assert_slot_bitwise("reused slot", reused, fresh)
+    assert_bitwise("reused slot vs the slotless call", reused[0], step_fwd(second, state, call_invariant=True)[0])
+    size = la_ops.gated_delta_product_open_chunk_size
+    assert size(12) - size(6) == size(18) - size(12) > 0 and size(6, 12) > size(6) and size(6, 6, 6) == size(6)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_open_chunk_position_mismatch_returns_nan(backend):
+    """A position that is not the count the slot holds returns NaN rows for that sequence alone, never rows of another
+    block alignment; the slot stays invalid until a call at position 0 restarts it."""
+    lengths = [100, 100]
+    case = step_case(seq_lens=lengths)
+    state = random_state(case)
+    whole = slot_run(case, state, [lengths])
+    for wrong in (29, 31, 94, 64):
+        slots = new_slots(case, 2)
+        o = slot_run(case, state, [[30, 30], [60, 60], [100, 100]], slots=slots, positions={1: [30, wrong]})[0]
+        assert_bitwise("the other sequence", o[:100], whole[0][:100])
+        assert_bitwise("rows ahead of the mismatch", o[100:130], whole[0][100:130])
+        assert torch.isnan(o[130:].float()).all(), f"position {wrong} for a slot holding 30 tokens"
+        restarted = slot_run(case, state, [lengths], slots=slots)
+        assert_slot_bitwise("restarted slot", restarted, whole)
+    slots = new_slots(case, 2)
+    swapped = torch.tensor([1, 0], dtype=torch.int32, device="cuda")
+    slot_run(case, state, [[30, 50]], slots=slots)
+    o = slot_run(sequence_window(case, 0, 1), None, [[100]], indices=swapped[:1], slots=slots, start=[30])[0]
+    assert o.shape[0] == 70 and torch.isnan(o.float()).all(), "another sequence's slot"
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_open_chunk_device_positions_and_refusals(backend):
+    """Positions passed as a CUDA tensor are checked on the device alone: the bytes are those of host positions, and a
+    position past the slot's limit or a pool row outside the pool returns NaN rows for that sequence without a write
+    to another slot."""
+    lengths = [100, 70]
+    case = step_case(seq_lens=lengths)
+    state = random_state(case)
+    whole = slot_run(case, state, [lengths])
+    assert_slot_bitwise("device positions", slot_run(case, state, [[30, 1], [64, 2], [65, 70], lengths], on_device=True), whole)
+    slots = new_slots(case, 3)
+    spare = slots[0][2].clone(), slots[1][2].clone()
+    far = torch.tensor([0, 8192], dtype=torch.int64, device="cuda")
+    o = slot_run(case, state, [lengths], slots=slots, positions={0: far})[0]
+    assert_bitwise("the sequence beside a position past the limit", o[:100], whole[0][:100])
+    assert torch.isnan(o[100:].float()).all(), "a position past the limit"
+    outside = torch.tensor([0, 3], dtype=torch.int32, device="cuda")
+    slots[0][0] = state[0]
+    o = op("gdp")(
+        *thd_tensors(case),
+        case.cu,
+        case.n,
+        initial_state=slots[0],
+        state_indices=outside,
+        open_chunk=slots[1],
+        positions=[0, 0],
+        batch_invariant=True,
+        call_invariant=True,
+    )[0]
+    assert_bitwise("the sequence beside a row outside the pool", o[:100], whole[0][:100])
+    assert torch.isnan(o[100:].float()).all(), "a row outside the pool"
+    assert_bitwise("spare pool row", slots[0][2], spare[0])
+    assert_bitwise("spare open_chunk row", slots[1][2], spare[1])
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_open_chunk_positions_compile_nothing(backend):
+    """The launches of a slot call follow from its shapes: one-token calls at every position of two blocks, block
+    closes included, run on what the first of them compiled and return the one call's bytes."""
+    from cudnn.frost import compiled_cache
+
+    start, steps = [1, 31, 64], 66
+    lengths = [at + steps for at in start]
+    case = step_case(seq_lens=lengths, H=2)
+    state = random_state(case)
+    whole = slot_run(case, state, [lengths])
+    slot_run(case, state, [[1, 1, 1], [2, 2, 2]], on_device=True)
+    slots = new_slots(case, 3)
+    slot_run(case, state, [start], slots=slots, on_device=True)
+    with compiled_cache.refuse_compiles():
+        got = slot_run(case, None, [[at + step for at in start] for step in range(1, steps + 1)], slots=slots, start=start, on_device=True)
+    rest = torch.cat([whole[0][int(case.cu[i]) + start[i] : int(case.cu[i + 1])] for i in range(3)])
+    assert_slot_bitwise("one token per call", got, (rest, whole[1], whole[2]))
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_open_chunk_graph_replay_follows_the_positions(backend):
+    """A captured one-token call replays at every later position: the graph holds no value of ``positions``, and no
+    synchronization or host read-back happens while it is captured."""
+    lengths = [140, 140]
+    case = step_case(seq_lens=lengths, H=2)
+    state = random_state(case)
+    whole = slot_run(case, state, [lengths])
+    q, k, v, g, beta = thd_tensors(case)
+    n, bounds = case.n, case.cu.tolist()
+    pool, chunk = new_slots(case, 2)
+    pool[:] = state
+    indices = torch.arange(2, dtype=torch.int32, device="cuda")
+    cu = torch.arange(3, dtype=torch.int32, device="cuda")
+    positions = torch.zeros(2, dtype=torch.int64, device="cuda")
+    tokens = lambda t, rows, at: torch.cat([t[(b + at) * rows : (b + at + 1) * rows] for b in bounds[:2]])  # noqa: E731
+    inputs = [tokens(t, rows, 0) for t, rows in ((q, 1), (k, n), (v, n), (g, 1), (beta, n))]
+
+    def launch():
+        return op("gdp")(
+            *inputs, cu, n, initial_state=pool, state_indices=indices, open_chunk=chunk, positions=positions, batch_invariant=True, call_invariant=True
+        )[0]
+
+    outs = []
+    for at in range(3):
+        outs.append(launch().clone())
+        positions += 1
+        for held, (t, rows) in zip(inputs, ((q, 1), (k, n), (v, n), (g, 1), (beta, n))):
+            held.copy_(tokens(t, rows, at + 1))
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        debug = torch.cuda.get_sync_debug_mode()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            captured = launch()
+        finally:
+            torch.cuda.set_sync_debug_mode(debug)
+    for at in range(3, 140):
+        graph.replay()
+        outs.append(captured.clone())
+        positions += 1
+        if at + 1 < 140:
+            for held, (t, rows) in zip(inputs, ((q, 1), (k, n), (v, n), (g, 1), (beta, n))):
+                held.copy_(tokens(t, rows, at + 1))
+    torch.cuda.synchronize()
+    o = torch.stack(outs, dim=1).flatten(0, 1)
+    assert_bitwise("replayed o", o, whole[0])
+    assert_bitwise("pool rows", pool, whole[1])
+    assert_bitwise("open_chunk rows", live_rows(case, chunk, lengths), whole[2])
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("H", [2, 6])
+def test_gdp_open_chunk_one_token_calls_match_one_call(backend, H):
+    """One token per call (the step of ``gdp_step_f16.py``) from token 0 through three blocks, and behind a call that
+    ends inside a chunk or a block (the fill brings the step's regions there): the one call's bytes and its slot."""
+    length = 200
+    case = step_case(seq_lens=[length], H=H)
+    state = random_state(case)
+    whole = slot_run(case, state, [[length]])
+    assert_bitwise("the slot call vs the slotless call", whole[0], step_fwd(case, state, call_invariant=True)[0])
+    assert_slot_bitwise("one token per call", slot_run(case, state, [[t] for t in range(1, length + 1)]), whole)
+    for cut in (1, 21, 22, 43, 63, 64, 100, 187):
+        fed = slot_run(case, state, [[cut]] + [[t] for t in range(cut + 1, length + 1)], on_device=True)
+        assert_slot_bitwise(f"a call of {cut} tokens, then one token per call", fed, whole)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_open_chunk_every_split_of_a_block(backend):
+    """Every split point of a block's 192 rows: a call up to the split (the fill), three one-token calls (the step) and
+    the rest in one call (the replay) return the one call's bytes and leave its slot."""
+    length = 200
+    case = step_case(seq_lens=[length], H=2)
+    state = random_state(case)
+    whole = slot_run(case, state, [[length]])
+    for cut in range(192):
+        schedule = ([[cut]] if cut else []) + [[cut + 1], [cut + 2], [cut + 3], [length]]
+        assert_slot_bitwise(f"split at token {cut}", slot_run(case, state, schedule), whole)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("H", [2, 6])
+def test_gdp_open_chunk_fill_leaves_the_slot_of_the_steps(backend, H):
+    """A call of several tokens leaves the slot that as many one-token calls leave, compared right behind the call: the
+    fill works one 64-row chunk per pass, so the lengths sit around the chunk boundaries of a block (tokens 21 and 42
+    straddle two chunks), on its last token, on a block boundary and in the chunks of a second and a third block."""
+    lengths = [1, 20, 21, 22, 42, 43, 63, 64, 65, 85, 86, 106, 107, 127, 128, 150, 191]
+    case = step_case(seq_lens=[max(lengths)], H=H)
+    state = random_state(case)
+    for length in lengths:
+        stepped = slot_run(case, state, [[t] for t in range(1, length + 1)])
+        assert_slot_bitwise(f"a call of {length} tokens", slot_run(case, state, [[length]]), stepped)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_open_chunk_step_mixed_positions_match_solo(backend):
+    """One-token calls over a batch whose sequences stand at different positions (in front of a chunk's last row, on the
+    tokens that straddle two chunks, on a block's last token, at position 0, behind a boundary): every sequence's rows
+    and slot are those of its own run and of the one call, whichever sequences share the batch."""
+    start = [20, 21, 41, 42, 62, 63, 0, 64, 127, 5]
+    steps = 4
+    lengths = [at + steps for at in start]
+    case = step_case(seq_lens=lengths, H=2)
+    state = random_state(case)
+    plain = step_fwd(case, state, call_invariant=True)[0]
+    indices = torch.tensor([3, 9, 0, 7, 5, 1, 8, 2, 6, 4], dtype=torch.int32, device="cuda")
+    schedule = [start] + [[at + step for at in start] for step in range(1, steps + 1)]
+    packed = slot_run(case, state, schedule, indices=indices, on_device=True)
+    assert_bitwise("packed o vs the slotless call", packed[0], plain)
+    for i in range(len(lengths)):
+        alone = sequence_window(case, i, i + 1)
+        solo = slot_run(alone, state[i : i + 1], ([[start[i]]] if start[i] else []) + [[start[i] + step] for step in range(1, steps + 1)])
+        a, b = int(case.cu[i]), int(case.cu[i + 1])
+        assert_slot_bitwise(f"sequence {i} vs its own run", (packed[0][a:b], packed[1][i : i + 1], packed[2][i : i + 1]), solo)
+    subset = [1, 4, 6]
+    part = slot_run(case, state, [[start[i] if i in subset else 0 for i in range(len(start))]], keep_empty=False)
+    fed = [list(start)]
+    outs = {i: [] for i in subset}
+    q, k, v, g, beta = thd_tensors(case)
+    bounds = case.cu.tolist()
+    for step in range(steps):
+        tokens = [bounds[i] + start[i] + step for i in subset]
+        o, _ = op("gdp")(
+            *(torch.cat([t[a * rows : (a + 1) * rows] for a in tokens]) for t, rows in ((q, 1), (k, case.n), (v, case.n), (g, 1), (beta, case.n))),
+            torch.arange(len(subset) + 1, dtype=torch.int32, device="cuda"),
+            case.n,
+            initial_state=part[3],
+            state_indices=torch.tensor(subset, dtype=torch.int32, device="cuda"),
+            open_chunk=part[4],
+            positions=torch.tensor([start[i] + step for i in subset], dtype=torch.int64, device="cuda"),
+            batch_invariant=True,
+            call_invariant=True,
+        )
+        for i, row in zip(subset, o.split(1)):
+            outs[i].append(row)
+    for i in subset:
+        a = bounds[i] + start[i]
+        assert_bitwise(f"sequence {i} in a batch of three", torch.cat(outs[i]), plain[a : a + steps])
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_open_chunk_step_call_of_uneven_sequences(backend):
+    """A call of N tokens over N sequences is the step's by its shape whatever ``cu_seqlens`` holds: a sequence with two
+    tokens beside an empty one runs its tokens in order, across a chunk's and a block's last row, and returns the one
+    call's bytes."""
+    lengths = [70, 70]
+    case = step_case(seq_lens=lengths, H=2)
+    state = random_state(case)
+    whole = slot_run(case, state, [lengths])
+    schedule = [[20, 21], [22, 21], [22, 23], [63, 63], [65, 63], [65, 65], lengths]
+    assert_slot_bitwise("two tokens beside none", slot_run(case, state, schedule, on_device=True), whole)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("H", [6, 10, 12, 20, 24, 40, 80, 128])
+def test_gdp_open_chunk_step_head_counts(backend, H):
+    """The step at every head count of the three model sizes and their tensor-parallel ranks, and at 128 heads (where
+    the format word's low half has its top bit set): one token per call across a chunk close and a block close."""
+    length = 70
+    case = step_case(seq_lens=[length], H=H)
+    state = random_state(case)
+    whole = slot_run(case, state, [[length]])
+    assert_slot_bitwise("one token per call", slot_run(case, state, [[18]] + [[t] for t in range(19, length + 1)], on_device=True), whole)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_open_chunk_step_refusals(backend):
+    """A one-token call at a position the slot does not hold, or over a slot of another layout version, returns NaN
+    rows for that sequence alone and leaves the slot invalid until a call at position 0; the sequence beside it is
+    untouched."""
+    from cudnn.linear_attention.frost.common import gdp_slot
+
+    lengths = [40, 40]
+    case = step_case(seq_lens=lengths, H=2)
+    state = random_state(case)
+    whole = slot_run(case, state, [lengths])
+    for wrong in (29, 31, 0x7FFFFFFF):
+        slots = new_slots(case, 2)
+        o = slot_run(case, state, [[30, 30], [31, 31], [32, 32], lengths], slots=slots, positions={1: [30, wrong]}, on_device=True)[0]
+        assert_bitwise("the other sequence", o[:40], whole[0][:40])
+        assert_bitwise("rows ahead of the mismatch", o[40:70], whole[0][40:70])
+        assert torch.isnan(o[70:].float()).all(), f"position {wrong} for a slot holding 30 tokens"
+        assert_slot_bitwise("restarted slot", slot_run(case, state, [lengths], slots=slots), whole)
+    slots = new_slots(case, 2)
+    slot_run(case, state, [[30, 30]], slots=slots)
+    header = slots[1][1, :16].view(torch.int64)
+    assert (int(header[1]) >> 48) & 0xF == gdp_slot.FORMAT_VERSION
+    header[1] = int(header[1]) & ~(0xF << 48)
+    o = slot_run(case, state, [[31, 31]], slots=slots, start=[30, 30], on_device=True)[0]
+    assert_bitwise("the sequence beside the old layout", o[:1], whole[0][30:31])
+    assert torch.isnan(o[1:].float()).all(), "a slot of another layout version"
+    assert int(header[0]) == gdp_slot.INVALID_POSITION
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_open_chunk_step_largest_call(backend):
+    """4096 sequences, the most a slot call takes, one token per call across a chunk's last row."""
+    count, start, steps = 4096, 20, 3
+    case = step_case(seq_lens=[start + steps] * count, H=1)
+    state = random_state(case)
+    plain = step_fwd(case, state, call_invariant=True)[0]
+    schedule = [[start] * count] + [[start + step] * count for step in range(1, steps + 1)]
+    assert_bitwise("4096 sequences", slot_run(case, state, schedule, on_device=True)[0], plain)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("tokens, count", [(1, 3), (1, 12), (1, 300), (5, 3), (5, 300)], ids=["step-3", "step-12", "step-300", "replay-3", "replay-300"])
+def test_gdp_open_chunk_slot_named_twice_is_refused(backend, tokens, count):
+    """Two sequences of one call that name one slot are both refused, in the one-token step (which finds them in three
+    ways, by the call's size) and in a call of several tokens: their rows are NaN and the slot stays invalid until a
+    call at position 0.  The sequences beside them and the slot the call did not name are untouched."""
+    from cudnn.linear_attention.frost.common import gdp_slot
+
+    length, start = 36, 30
+    case = step_case(seq_lens=[length] * count, H=2)
+    state = random_state(case)
+    whole = slot_run(case, state, [[length] * count])
+    want = whole[0].view(count, length, -1)[:, start : start + tokens]
+    slots = new_slots(case, count)
+    slot_run(case, state, [[start] * count], slots=slots)
+    upto = [start + tokens] * count
+    twice = torch.arange(count, dtype=torch.int32, device="cuda")
+    twice[2] = 1
+    o = slot_run(case, None, [upto], slots=slots, start=[start] * count, indices=twice, on_device=True)[0].view(count, tokens, -1)
+    beside = [0, *range(3, count)]
+    assert_bitwise("the sequences beside them", o[beside], want[beside])
+    assert torch.isnan(o[1:3].float()).all(), "two sequences on one slot"
+    assert int(slots[1][1, :8].view(torch.int64)[0]) == gdp_slot.INVALID_POSITION
+    again = slot_run(case, None, [upto], slots=slots, start=[start] * count, on_device=True)[0].view(count, tokens, -1)
+    assert torch.isnan(again[1].float()).all(), "the slot named twice stays invalid"
+    assert_bitwise("the slot the call did not name", again[2], want[2])
+    assert_slot_bitwise("restarted slots", slot_run(case, state, [[length] * count], slots=slots), whole)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_open_chunk_replay_beside_a_busy_stream(backend):
+    """Calls of several tokens at positions inside a block return the one call's bytes while another stream keeps the
+    device busy.  The thread blocks that share a sequence's rows then start far apart, and the last kernel must go by
+    the verdict of the first one, not by a header that one of its own thread blocks has already rewritten."""
+    lengths = [45, 45, 45]
+    case = step_case(seq_lens=lengths, H=2)
+    state = random_state(case)
+    schedule = [[upto] * 3 for upto in range(5, 46, 4)]
+    whole = slot_run(case, state, [lengths])
+    assert_slot_bitwise("an idle device", slot_run(case, state, schedule, on_device=True), whole)
+    side = torch.cuda.Stream()
+    with torch.cuda.stream(side):
+        a = torch.randn(6000, 6000, device="cuda")
+        product = torch.empty_like(a)
+    for round_ in range(6):
+        with torch.cuda.stream(side):
+            for _ in range(48):
+                torch.mm(a, a, out=product)
+        assert_slot_bitwise(f"busy device, round {round_}", slot_run(case, state, schedule, on_device=True), whole)
+        side.synchronize()
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_open_chunk_buffers_apart_from_the_operands(backend):
+    """The kernels write the slot buffer and the pool while they read the call's operands, so an operand that lies in
+    either buffer, wholly or in part, is refused before anything is written; so are positions that are not integers."""
+    case = step_case(seq_lens=[4, 4], H=2)
+    q, k, v, g, beta, cu, n = op_args(case)
+    rows, size = 3, la_ops.gated_delta_product_open_chunk_size(case.H)
+    store = torch.zeros(rows * size + 64, dtype=torch.uint8, device="cuda")
+    chunk = store[: rows * size].view(rows, size)
+    pool = torch.randn(rows, case.HO, case.V, case.K, device="cuda")
+    held = pool.clone(), store.clone()
+    indices = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+    positions = torch.zeros(2, dtype=torch.int64, device="cuda")
+    kw = dict(initial_state=pool, state_indices=indices, open_chunk=chunk, positions=positions, batch_invariant=True, call_invariant=True)
+
+    def inside(t, row=2, at=4096):
+        return chunk[row, at : at + t.numel() * t.element_size()].view(t.dtype).view(t.shape)
+
+    operands = dict(q=q, k=k, v=v, g=g, beta=beta, cu_seqlens=cu)
+    for name, t in operands.items():
+        args = {**operands, name: inside(t)}
+        with pytest.raises(ValueError, match=f"open_chunk must not alias {name}"):
+            op("gdp")(*args.values(), n, **kw)
+    for name, t in (("state_indices", indices), ("positions", positions)):
+        with pytest.raises(ValueError, match=f"open_chunk must not alias {name}"):
+            op("gdp")(q, k, v, g, beta, cu, n, **{**kw, name: inside(t)})
+    across = store[rows * size - 4 : rows * size + 4].view(torch.int32)
+    with pytest.raises(ValueError, match="open_chunk must not alias positions"):
+        op("gdp")(q, k, v, g, beta, cu, n, **{**kw, "positions": across})
+    in_pool = pool[2, 0, 0, : g.numel()].view(g.shape)
+    with pytest.raises(ValueError, match="initial_state must not alias g"):
+        op("gdp")(q, k, v, in_pool, beta, cu, n, **kw)
+    with pytest.raises(ValueError, match="open_chunk must not alias initial_state"):
+        op("gdp")(q, k, v, g, beta, cu, n, **{**kw, "initial_state": inside(pool)})
+    with pytest.raises(TypeError, match="positions must be integers"):
+        op("gdp")(q, k, v, g, beta, cu, n, **{**kw, "positions": [0.5, 0.0]})
+    assert_bitwise("pool after the refusals", pool, held[0])
+    assert_bitwise("open_chunk after the refusals", store, held[1])
+    behind = store[rows * size : rows * size + 16].view(torch.int64)
+    o = op("gdp")(q, k, v, g, beta, cu, n, **{**kw, "positions": behind})[0]
+    assert torch.isfinite(o.float()).all(), "positions that end where the buffer starts are accepted"
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_open_chunk_declines_by_name(backend):
+    """``open_chunk`` outside what ``gdp_step_frost`` serves is declined by name and the slot is not written: without
+    ``call_invariant`` (both engines), over a state pool that is not fp32, with operands that are not a slot's, and for
+    a sequence longer than the 8192 tokens the engine runs without a chain of pieces."""
+    case = step_case(seq_lens=[70])
+    state = random_state(case)
+    pool, chunk = new_slots(case, 1)
+    pool[:] = state
+    held = pool.clone(), chunk.clone()
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError) as declined:
+        slot_run(case, None, [[70]], slots=(pool, chunk), call_invariant=False)
+    assert "GdpFrostEngine: open_chunk is served by gdp_step_frost" in str(declined.value)
+    assert "GdpStepFrostEngine: serves call_invariant=True only" in str(declined.value)
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="GdpStepFrostEngine: open_chunk requires an fp32 state pool"):
+        slot_run(case, None, [[70]], slots=(pool.bfloat16(), chunk))
+    assert_bitwise("open_chunk after the declines", chunk, held[1])
+    args, kw = op_args(case), dict(batch_invariant=True, call_invariant=True)
+    indices = torch.zeros(1, dtype=torch.int32, device="cuda")
+    with pytest.raises(ValueError, match="open_chunk requires the state pool"):
+        op("gdp")(*args, initial_state=pool, open_chunk=chunk, positions=[0], **kw)
+    with pytest.raises(ValueError, match="open_chunk requires positions"):
+        op("gdp")(*args, initial_state=pool, state_indices=indices, open_chunk=chunk, **kw)
+    with pytest.raises(ValueError, match="positions are the token counts of open_chunk"):
+        op("gdp")(*args, initial_state=pool, state_indices=indices, positions=[0], **kw)
+    with pytest.raises(ValueError, match="open_chunk must be uint8"):
+        op("gdp")(*args, initial_state=pool, state_indices=indices, open_chunk=chunk[:, :-16], positions=[0], **kw)
+    with pytest.raises(ValueError, match="positions must be"):
+        op("gdp")(*args, initial_state=pool, state_indices=indices, open_chunk=chunk, positions=[0, 0], **kw)
+    with pytest.raises(ValueError, match="open_chunk serves sequences of at most"):
+        op("gdp")(*args, initial_state=pool, state_indices=indices, open_chunk=chunk, positions=[8192], **kw)
+    assert_bitwise("pool after the declines", pool, held[0])
+    assert_bitwise("open_chunk after the refusals", chunk, held[1])
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_open_chunk_state_output_is_the_pool(backend):
+    """A graph whose ``final_state`` is not the state pool does not run over ``open_chunk`` slots: without
+    ``overwrite_initial_state`` (no ``final_state``, or a fresh one) ``gdp_step_frost`` declines it by name, and a
+    ``final_state`` bound to another buffer is refused when the call runs, in a call of several forwards and in the
+    one-token step.  The pool, the slot buffer and the other buffer are not written."""
+    from cudnn.linear_attention.ops.gdp import run_gdp_fwd
+
+    case = step_case(seq_lens=[129])
+    pool, chunk = new_slots(case, 2)
+    other = torch.zeros_like(pool)
+    held = pool.clone(), chunk.clone()
+    index = torch.ones(1, dtype=torch.int32, device="cuda")
+    start = torch.zeros(1, dtype=torch.int64, device="cuda")
+    kw = dict(scale=case.K**-0.5, batch_invariant=True, call_invariant=True, initial_state=pool, state_indices=index, open_chunk=chunk, positions=start)
+    for tokens in (129, 1):
+        args = op_args(case, window=(0, tokens))
+        for fresh in (False, True):
+            with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="GdpStepFrostEngine: open_chunk requires overwrite_initial_state"):
+                run_gdp_fwd(*args, output_final_state=fresh, **kw)
+        with pytest.raises(ValueError, match="final_state must be bound to the initial_state buffer"):
+            run_gdp_fwd(*args, output_final_state=True, final_state_out=other, **kw)
+    assert_bitwise("pool after the refusals", pool, held[0])
+    assert_bitwise("open_chunk after the refusals", chunk, held[1])
+    assert not other.any(), "the other state buffer after the refusals"
+
+
 def token_major_views(case, pad=24):
     """The case's expanded k / v / beta as the per-token column slices of a joint projection buffer: ``[T, pad | n*HV*V |
     n*HK*K | H*K | pad]`` viewed ``[T, n, HV, V]`` / ``[T, n, HK, K]`` with the joint token stride, beta from a ``[T, pad |
@@ -6899,6 +7688,91 @@ def test_bwd_graph_declines_do_dtype_other_than_io(backend, variant, node):
     if plan_name not in plans(torch.bfloat16):
         pytest.skip(f"no {plan_name} plan for this graph")
     assert plan_name not in plans(torch.float16), f"{plan_name} serves a bf16 graph whose dO is fp16"
+
+
+# ---------------------------------------------------------------------------
+# The dense model's prefill call: 16 key / 48 value heads, a fresh prompt written in place into a decode-layout state pool
+# ---------------------------------------------------------------------------
+SERVING_HEADS = (16, 48)  # key heads, value heads; both of width 128
+SERVING_EDGE_LENS = [2, 58, 64, 65, 257]  # two tokens, inside one chunk, one chunk, one token past it, one token past four
+SERVING_A_LOG_SHIFTS = {"decay_as_drawn": 0.0, "slow_decay": -4.0}  # added to the drawn a_log: about one half and 0.99 per token
+SERVING_SENTINEL = 3.25  # what every pool row outside the table holds
+
+
+def serving_case(seq_lens, a_log_shift, seed=SEED + 11):
+    """``(case, op kwargs, oracle kwargs)`` of the dense model's prefill call on packed sequences: bf16 inputs at
+    ``SERVING_HEADS``, q and k off the unit sphere, raw gate and beta logits in the io dtype, a per-head ``a_log`` (fp32,
+    ``a_log_shift`` added to the draw) and ``dt_bias`` (io dtype) -- so the q / k normalization, the beta sigmoid and the safe
+    gate all run in the kernel.  The oracle kwargs name the same transforms in the references' vocabulary."""
+    H, HV = SERVING_HEADS
+    case = make_case("gdn", torch.bfloat16, seq_lens=list(seq_lens), H=H, HV=HV, seed=seed)
+    g = torch.randn_like(case.gates["g"]).to(case.dtype)
+    beta = torch.randn_like(case.gates["beta"]).to(case.dtype)
+    a_log = torch.randn(case.HO, device="cuda") * 0.5 + a_log_shift
+    dt_bias = (torch.randn(case.HO, device="cuda") * 0.5).to(case.dtype)
+    gate = dict(safe_gate=True, a_log=a_log, dt_bias=dt_bias)
+    case = case.clone(q=(case.q.float() * 3.0).to(case.dtype), k=(case.k.float() * 3.0).to(case.dtype), gates=dict(case.gates, g=g, beta=beta))
+    return case, dict(gate, use_qk_l2norm_in_kernel=True, use_beta_sigmoid_in_kernel=True), dict(gate, l2norm=True, use_beta_sigmoid=True)
+
+
+def serving_call(backend, case, op_kw, table, **kw):
+    """The call on a fresh pool in the decode step's layout, ``[len(table) + 2, 48, 128, 128]`` fp32: sequence ``n`` starts
+    from zeros at row ``table[n]`` and every other row -- row 0, the decode step's null row, among them -- holds
+    ``SERVING_SENTINEL``.  Returns ``(o, pool)`` after checking that the op handed the pool back and left the rows outside
+    the table as they were.  A decline is a failure here: the ``backend`` fixture already skipped where no engine serves."""
+    indices = torch.tensor(table, dtype=torch.int32, device="cuda")
+    pool = torch.full((len(table) + 2, case.HO, case.V, case.K), SERVING_SENTINEL, device="cuda")
+    pool[indices.long()] = 0.0
+    o, fs = pinned_op(backend, case.variant)(*op_args(case), initial_state=pool, state_indices=indices, output_final_state=True, **op_kw, **kw)
+    assert fs is pool, "the op did not hand back the caller's pool"
+    outside = [row for row in range(pool.shape[0]) if row not in table]
+    assert (pool[outside] == SERVING_SENTINEL).all(), "a pool row outside state_indices changed"
+    return o, pool
+
+
+@pytest.mark.parametrize("decay", list(SERVING_A_LOG_SHIFTS))
+@pytest.mark.parametrize("T", SERVING_EDGE_LENS)
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdn_serving_call_at_16_key_48_value_heads(backend, T, decay):
+    """Two prompts of ``T`` tokens at a non-monotone table: the pool is written in place, the same call again and its
+    ``batch_invariant`` twin return the same bytes (o and pool), and o and the pool rows are within the fp64 reference's
+    tolerance."""
+    case, op_kw, oracle_kw = serving_case([T, T], SERVING_A_LOG_SHIFTS[decay])
+    table = [2, 1]
+    o, pool = serving_call(backend, case, op_kw, table)
+    o_again, pool_again = serving_call(backend, case, op_kw, table)
+    assert_bitwise("o of the same call again", o_again, o)
+    assert_bitwise("pool of the same call again", pool_again, pool)
+    o_invariant, pool_invariant = serving_call(backend, case, op_kw, table, batch_invariant=True)
+    assert_bitwise("o under batch_invariant", o_invariant, o)
+    assert_bitwise("pool under batch_invariant", pool_invariant, pool)
+    o_ref, fs_ref = reference(case, **oracle_kw)
+    assert_rms_close("o", o, o_ref, FWD_TOL[case.dtype])
+    assert_rms_close("final_state", pool[table], fs_ref, STATE_TOL[case.dtype])
+
+
+@pytest.mark.parametrize("form", ["default", "batch_invariant"])
+@pytest.mark.parametrize("decay", list(SERVING_A_LOG_SHIFTS))
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdn_serving_call_ragged_matches_each_sequence_alone(backend, decay, form):
+    """The edge lengths as five prompts of one packed call: o and the pool rows are within the fp64 reference's tolerance,
+    and each sequence's rows of o and its pool row are bitwise those of the sequence's own call.  Nothing chains at these
+    lengths.  The packed call runs the uncut plan; a one-sequence call takes the value-width split where its thread blocks
+    fit in one wave of SMs, and the split writes the uncut plan's bytes (``test_gdn_value_width_split.py``).  So the default
+    form holds this as ``batch_invariant`` does."""
+    case, op_kw, oracle_kw = serving_case(SERVING_EDGE_LENS, SERVING_A_LOG_SHIFTS[decay])
+    kw = {"batch_invariant": True} if form == "batch_invariant" else {}
+    table = [3, 5, 1, 4, 2]
+    o, pool = serving_call(backend, case, op_kw, table, **kw)
+    o_ref, fs_ref = reference(case, **oracle_kw)
+    assert_rms_close("o", o, o_ref, FWD_TOL[case.dtype])
+    assert_rms_close("final_state", pool[table], fs_ref, STATE_TOL[case.dtype])
+    bounds = case.cu.tolist()
+    for n, row in enumerate(table):
+        o_own, pool_own = serving_call(backend, sequence_window(case, n, n + 1), op_kw, [1], **kw)
+        tokens = bounds[n + 1] - bounds[n]
+        assert_bitwise(f"o of sequence {n} ({tokens} tokens)", o[bounds[n] : bounds[n + 1]], o_own)
+        assert_bitwise(f"pool row of sequence {n} ({tokens} tokens)", pool[row], pool_own[1])
 
 
 # ---------------------------------------------------------------------------

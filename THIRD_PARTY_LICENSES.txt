@@ -404,6 +404,13 @@ The BF16 input generator in test/python/gemm/batch_invariant/test_flashinfer_int
 adapts adv_bf16 from tests/gemm/test_batch_invariant_mm_bf16.py at the same
 revision. The fixture selects the device to which the generated inputs are copied.
 
+The BF16, per-tensor FP8 and FP4 routed expert FFNs in python/cudnn/moe/batch_invariant/
+adapt Apache-2.0 sources from FlashInfer at commit b3ebfaa02b87d09064aadbd7327ad9ce665dcf94.
+The routing, permutation, grouped GEMMs, schedules, quantized epilogues and numerical
+specifications come from flashinfer/fused_moe/batch_invariant/ and flashinfer/gemm/batch_invariant/.
+The cuDNN Frontend port uses its own kernel compilation and quantization APIs. The
+models and cases in test/python/moe/cutedsl/lean/ come from flashinfer/batch_invariant/lean/.
+
 The FP8 split-K projection kernel for decode rows in
 python/cudnn/gemm/frost/projection_decode/kernel/fp8_projection_decode_e4m3.py
 is derived from FlashInfer's cluster split-K dense GEMM kernel

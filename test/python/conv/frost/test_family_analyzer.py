@@ -246,6 +246,9 @@ def test_family_facts_resolve_target_without_a_graph_handle(monkeypatch):
     from cudnn.frost import device
 
     monkeypatch.setattr(device, "current_device", lambda: 7)
+    # The mock device has no CUDA stream or execution partition.
+    monkeypatch.setattr("cudnn._pygraph._current_stream", lambda ordinal: 0)
+    monkeypatch.setattr("cudnn._device.execution_partition", lambda stream, ordinal: None)
     monkeypatch.setattr(device, "compute_capability", lambda ordinal: (10, 7) if ordinal == 7 else pytest.fail("wrong target device"))
     assert facts(make_graph()).require_2d().device_cc == (10, 7)
 

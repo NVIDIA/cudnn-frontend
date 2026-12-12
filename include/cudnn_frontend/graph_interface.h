@@ -2236,8 +2236,9 @@ class Graph : public ICudnn, public INode {
             error_code_t::GRAPH_EXECUTION_PLAN_CREATION_FAILED,
             "Graph::serialize: no built execution plan (candidate = " + std::to_string(candidate) + ")");
 
-        j["cudnn_backend_data"] = plans.execution_plans[candidate]->getJsonRepresentation();
-        j["variant_pack_uids"]  = variant_pack_uids;
+        j["cudnn_backend_data"] = plan_serialization_detail::normalize_backend_plan_json(
+            plans.execution_plans[candidate]->getJsonRepresentation());
+        j["variant_pack_uids"] = variant_pack_uids;
 
         std::vector<BehaviorNote_t> selected_behavior_notes;
         CHECK_CUDNN_FRONTEND_ERROR(plans.get_behavior_notes_at_index(candidate, selected_behavior_notes));

@@ -18,6 +18,7 @@ from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from cutlass.cute.typing import Float32, Int32, Int64
 from cutlass.cutlass_dsl import dsl_user_op
 
+from ._dkv_writeback_sm100 import launch_convert_dkv
 from ._rank_common_sm100 import (
     RANK_M64_FRESH_FLAG,
     _rank_flag_acquire,
@@ -437,12 +438,7 @@ class FlashAttentionDSABackwardSm100:
         stream: cuda.CUstream,
     ):
         """Convert the ordinary FP32 accumulator to the output dtype."""
-        convert_grid_x = (seqlen + self.block_seq - 1) // self.block_seq
-        self.convert(mdKV_acc, mdKV, seqlen).launch(
-            grid=[convert_grid_x, 1, 1],
-            block=[self.num_threads_D_convert, self.num_threads_seq, 1],
-            stream=stream,
-        )
+        launch_convert_dkv(mdKV_acc, mdKV, seqlen, not self.same_hdim_kv, stream)
 
     @cute.jit
     def finalize_dSink(self, sum_OdO, scaled_LSE, mAttnSink, mdSink, problem_shape, stream):
@@ -901,45 +897,6 @@ class FlashAttentionDSABackwardSm100:
 
         if cutlass.const_expr(self.run_dsink):
             self.finalize_dSink(sum_OdO, scaled_LSE, mAttnSink, mdSink, problem_shape, stream)
-
-    @cute.kernel
-    def convert(
-        self,
-        mdKV_acc: cute.Tensor,
-        mdKV: cute.Tensor,  # (D, N, (1, B))
-        seqlen: Int32,
-    ):
-        tidx, tidy, _ = cute.arch.thread_idx()
-        (
-            seq_block_idx,
-            _,
-            batch_idx,
-        ) = cute.arch.block_idx()
-
-        seq_id = self.block_seq * seq_block_idx + tidy
-
-        if seq_id < seqlen:
-            cur_mdKV_acc_row = mdKV_acc[None, seq_id, (0, batch_idx)]
-            cur_mdKV_row = mdKV[None, seq_id, (0, batch_idx)]
-            tile_mdKV_acc_row = cute.flat_divide(cur_mdKV_acc_row, (64,))  # (64, D/64)
-            tile_mdKV_acc_row = cute.flat_divide(tile_mdKV_acc_row, (32,))  # (32, 2, D/64)
-            # Tiles from 128-wide store_dKV: layout = groups of 4 per lane
-            num_128_tiles = self.head_dim_main // 64
-            for i in cutlass.range(num_128_tiles, unroll_full=True):
-                for j in cutlass.range(2, unroll_full=True):
-                    cur_tile_mdKV_acc = tile_mdKV_acc_row[tidx, j, i]
-                    dim_idx = tidx // 4 + tidx % 4 * 8 + j * 32 + i * 64
-                    cur_mdKV_row[dim_idx] = self.element_dtype(cur_tile_mdKV_acc)
-            # Last tile from 64-wide store_dKV_64: layout = groups of 2 per lane
-            # Layout F (M=64, 16dp): dp_idx//4=k → warp=k//8, lane=k%8
-            # pos 2k holds M=warp*16+lane, pos 2k+1 holds M=warp*16+lane+8
-            # Unscramble: p=tidx+j*32, k=p//2 → dim = base + (k//8)*16 + k%8 + (p%2)*8
-            if cutlass.const_expr(not self.same_hdim_kv):
-                for j in cutlass.range(2, unroll_full=True):
-                    cur_tile_mdKV_acc = tile_mdKV_acc_row[tidx, j, num_128_tiles]
-                    k = tidx // 2 + j * 16
-                    dim_idx = self.head_dim_main + (k // 8) * 16 + k % 8 + (tidx % 2) * 8
-                    cur_mdKV_row[dim_idx] = self.element_dtype(cur_tile_mdKV_acc)
 
     @cute.kernel
     def sum_OdO(

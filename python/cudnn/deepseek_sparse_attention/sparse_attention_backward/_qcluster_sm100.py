@@ -89,7 +89,7 @@ def _compile_stage(kernel, problem_shape, tensors, stream):
 class QClusterPlanSm100:
     """Compiled q-pair transform and four-stage backward launch sequence."""
 
-    def __init__(self, total_q: int, total_kv: int, heads: int, dim: int, max_topk: int, has_topk_length: bool, plans):
+    def __init__(self, total_q: int, total_kv: int, heads: int, dim: int, max_topk: int, has_topk_length: bool, plans, dkv_dtype=torch.bfloat16):
         """Store the fixed graph contract and its compiled stages."""
         self.total_q = total_q
         self.total_kv = total_kv
@@ -97,6 +97,7 @@ class QClusterPlanSm100:
         self.dim = dim
         self.max_topk = max_topk
         self.has_topk_length = has_topk_length
+        self.dkv_dtype = dkv_dtype
         _, self.shared_capacity, self.packed_stride, _ = _layout(max_topk, heads)
         self.transform, self.prelude, self.unique, self.shared, self.epilogue = plans
 
@@ -202,7 +203,7 @@ def _validate_execute(plan, q, kv, out, dout, lse, sink, indices, lengths, dq, d
         ("attn_sink", sink, (plan.heads,), torch.float32, 16),
         ("topk_idxs", indices, (plan.total_q, plan.max_topk), torch.int32, 16),
         ("dq", dq, (plan.total_q, plan.heads, plan.dim), torch.bfloat16, 16),
-        ("dkv", dkv, (plan.total_kv, plan.dim), torch.bfloat16, 16),
+        ("dkv", dkv, (plan.total_kv, plan.dim), plan.dkv_dtype, plan.dkv_dtype.itemsize),
         ("d_sink", d_sink, (plan.heads,), torch.float32, 16),
     )
     if plan.has_topk_length:
@@ -239,7 +240,7 @@ def _validate_execute(plan, q, kv, out, dout, lse, sink, indices, lengths, dq, d
 
 
 @lru_cache(maxsize=None)
-def _compile_artifacts(device_capability, heads: int, dim: int, max_topk: int, has_topk_length: bool):
+def _compile_artifacts(device_capability, heads: int, dim: int, max_topk: int, has_topk_length: bool, dkv_dtype=torch.bfloat16):
     """Compile shape-dynamic stages from the immutable tensor contract."""
     if device_capability not in ((10, 0), (10, 3)) or heads not in (16, 32) or dim != 576:
         raise ValueError("adaptive q-cluster requires SM100/SM103 BF16 H16/H32 Dqk576")
@@ -249,6 +250,7 @@ def _compile_artifacts(device_capability, heads: int, dim: int, max_topk: int, h
     sq, skv, pair_count = cute.sym_int(), cute.sym_int(), cute.sym_int()
     q = _fake(dtype, (sq, heads, dim))
     kv = _fake(dtype, (skv, dim))
+    dkv = _fake(cutlass.Float32 if dkv_dtype == torch.float32 else dtype, (skv, dim), alignment=dkv_dtype.itemsize)
     out = _fake(dtype, (sq, heads, 512))
     lse = _fake(cutlass.Float32, (sq, heads), alignment=8)
     sink = _fake(cutlass.Float32, (heads,))
@@ -277,12 +279,12 @@ def _compile_artifacts(device_capability, heads: int, dim: int, max_topk: int, h
     base_cls = FlashAttentionDSABackwardSm100H16 if heads == 16 else FlashAttentionDSABackwardSm100H32
     base_block = 128 if heads == 16 else 64
     problem = (cutlass.Int32(1), cutlass.Int32(1), cutlass.Int32(dim), (cutlass.Int32(heads), cutlass.Int32(1)))
-    base_tensors = (q, kv, out, out, lse, sink, indices, input_lengths, q, kv, sink, workspace_lse, workspace_dkv)
+    base_tensors = (q, kv, out, out, lse, sink, indices, input_lengths, q, dkv, sink, workspace_lse, workspace_dkv)
     prelude = _compile_stage(
         _set_policy(base_cls(dtype, dim, 512, base_block, max_topk), initialize=True, sum_odo=True, dsink=True), problem, base_tensors, stream
     )
     unique_indices = _fake(cutlass.Int32, (sq, max_topk), (packed_stride, 1))
-    unique_tensors = (q, kv, out, out, lse, sink, unique_indices, unique_lengths, q, kv, sink, workspace_lse, workspace_dkv)
+    unique_tensors = (q, kv, out, out, lse, sink, unique_indices, unique_lengths, q, dkv, sink, workspace_lse, workspace_dkv)
     unique = _compile_stage(_set_policy(base_cls(dtype, dim, 512, base_block, max_topk), bwd=True), problem, unique_tensors, stream)
 
     merged_heads = 2 * heads
@@ -302,7 +304,7 @@ def _compile_artifacts(device_capability, heads: int, dim: int, max_topk: int, h
         shared_indices,
         _fake(cutlass.Int32, (pair_count,), alignment=4),
         pair_q,
-        kv,
+        dkv,
         pair_sink,
         workspace_lse,
         workspace_dkv,
@@ -323,12 +325,14 @@ def _compile_artifacts(device_capability, heads: int, dim: int, max_topk: int, h
     return transform, prelude, unique, shared, epilogue
 
 
-def compile_plan(device_capability, total_q: int, total_kv: int, heads: int, dim: int, max_topk: int, has_topk_length: bool):
+def compile_plan(device_capability, total_q: int, total_kv: int, heads: int, dim: int, max_topk: int, has_topk_length: bool, dkv_dtype=torch.bfloat16):
     """Bind dynamic compiled stages to one caller-owned workspace geometry."""
     if device_capability not in ((10, 0), (10, 3)) or heads not in (16, 32) or dim != 576:
         raise ValueError("adaptive q-cluster requires SM100/SM103 BF16 H16/H32 Dqk576")
+    if dkv_dtype not in (torch.bfloat16, torch.float32):
+        raise ValueError("adaptive q-cluster dkv must be BF16 or FP32")
     _, shared_capacity, _, _ = _layout(max_topk, heads)
     if total_q < 2 or not shared_capacity:
         return None
-    plans = _compile_artifacts(device_capability, heads, dim, max_topk, has_topk_length)
-    return QClusterPlanSm100(total_q, total_kv, heads, dim, max_topk, has_topk_length, plans)
+    plans = _compile_artifacts(device_capability, heads, dim, max_topk, has_topk_length, dkv_dtype)
+    return QClusterPlanSm100(total_q, total_kv, heads, dim, max_topk, has_topk_length, plans, dkv_dtype)

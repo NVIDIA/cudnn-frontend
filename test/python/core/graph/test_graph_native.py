@@ -300,13 +300,13 @@ class Testpygraph:
         """Every op in _STRUCTURED_OPS builds a first-class node: named ports
         (== C++ kwargs), attrs stored verbatim, declared outputs — via both
         keyword and positional-tensor call styles."""
-        from cudnn._pygraph import _STRUCTURED_OPS
+        from cudnn._pygraph import _PYTHON_ONLY_BOOL_ATTRS, _STRUCTURED_OPS
 
         for op, spec in _STRUCTURED_OPS.items():
             for style in ("keyword", "positional"):
                 g = pygraph()
                 tensors = {port: g.tensor(dim=[4, 8], name=f"{port}_in") for port in spec["inputs"]}
-                attrs = {ak: False if ak == "adaptive" else "ATTR_SENTINEL" for ak in spec.get("attrs", ())}
+                attrs = {ak: False if ak in _PYTHON_ONLY_BOOL_ATTRS else "ATTR_SENTINEL" for ak in spec.get("attrs", ())}
                 lists = {lp: [g.tensor(dim=[4, 8], name=f"{lp}{i}_in") for i in range(2)] for lp in spec.get("list_inputs", ())}
                 if style == "keyword":
                     outs = getattr(g, op)(**tensors, **attrs, **lists)

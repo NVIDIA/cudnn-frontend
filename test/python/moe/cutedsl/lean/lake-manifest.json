@@ -1,0 +1,12 @@
+{"version": "1.1.0",
+ "packagesDir": ".lake/packages",
+ "packages":
+ [{"type": "path",
+   "scope": "",
+   "name": "bikernels",
+   "manifestFile": "lake-manifest.json",
+   "inherited": false,
+   "dir": "./../../../quantize/batch_invariant/lean",
+   "configFile": "lakefile.lean"}],
+ "name": "«routed-moe»",
+ "lakeDir": ".lake"}

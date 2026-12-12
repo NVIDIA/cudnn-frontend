@@ -194,14 +194,21 @@ class TmaSetup:
     """TMA atoms and coordinate tensors for A, B (loads, zero-fill out of bounds) and C (store,
     clipped), plus the transaction byte count of one A+B stage."""
 
-    def __init__(self, st: StaticPlan, a: cute.Tensor, b: cute.Tensor, c: cute.Tensor = None):
-        """``c=None``: no TMA store atom (kernels that store from registers)."""
+    def __init__(self, st: StaticPlan, a: cute.Tensor, b: cute.Tensor, c: cute.Tensor = None, a_rows: int = 0):
+        """``c=None``: no TMA store atom (kernels that store from registers). ``a_rows``: an A box of the first ``a_rows`` rows
+        of the tile, unicast (the caller loads it into the head of each A stage)."""
         a_op = utils.sm100.cluster_shape_to_tma_atom_A(st.cluster_shape_mn, st.tiled_mma.thr_id)
         a_one = cute.select(
             st.a_smem_layout_staged,
             mode=list(range(cute.rank(st.a_smem_layout_staged) - 1)),
         )
-        self.atom_a, self.tensor_a = cute.nvgpu.make_tiled_tma_atom_A(a_op, a, a_one, st.mma_tiler, st.tiled_mma, st.cluster_layout_vmnk.shape)
+        if a_rows:
+            atom = tcgen05.make_smem_layout_atom(tcgen05.SmemLayoutAtomKind.K_SW128, st.a_dtype)
+            assert cute.size(atom, mode=[1]) == st.mma_tiler[2], (st.mma_tiler, "one stage must be one swizzle atom wide")
+            a_one = cute.tile_to_shape(atom, (a_rows, st.mma_tiler[2]), (0, 1))
+            self.atom_a, self.tensor_a = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), a, a_one, (a_rows, st.mma_tiler[2]))
+        else:
+            self.atom_a, self.tensor_a = cute.nvgpu.make_tiled_tma_atom_A(a_op, a, a_one, st.mma_tiler, st.tiled_mma, st.cluster_layout_vmnk.shape)
         b_op = utils.sm100.cluster_shape_to_tma_atom_B(st.cluster_shape_mn, st.tiled_mma.thr_id)
         b_one = cute.select(
             st.b_smem_layout_staged,

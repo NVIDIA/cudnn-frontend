@@ -33,7 +33,7 @@ def _two_flavor_row(**over):
     shipped row (test_two_flavor_policy_retains_the_historical_geometry); ``over`` varies one field."""
     row = dataclasses.replace(
         _caps(),
-        tile_ms_by_d_shape=((_D128, frozenset({64, 128})), ((192, 128), frozenset({64, 128}))),
+        tile_ms_by_d_shape=((_D128, frozenset({64, 128})), ((192, 128), frozenset({64, 128})), ((256, 256), frozenset({64, 128}))),
         tile_ns_by_d_shape=((_D128, frozenset({64, 128})), ((192, 128), frozenset({64, 96}))),
     )
     return dataclasses.replace(row, **over)
@@ -70,6 +70,31 @@ def test_sm90_d128_set_leads_only_from_its_query_row_floor():
             for s_q in (floor, max(floor, 512)):
                 sets = heuristics._sm90_d128_knob_sets(spec, _facts(h_q=h_q, h_kv=h_kv, s_q=s_q, s_kv=4096, **mask))
                 assert len(sets) == 1 and (sets[0].tile_m, sets[0].tile_n) == (128, 128), (h_q, h_kv, mask, s_q, sets)
+
+
+def test_sm90_d192x128_split_lead_fills_at_most_one_wave():
+    """The D192/V128 lead splits KV only on a launch of at most half a wave of CTAs: the split set leads, is a power of two
+    whose launch fits one wave, is admitted by the row, and is followed by the unsplit set. A launch past half a wave leads
+    unsplit alone, and the split does not grow with the head count."""
+    import cudnn
+    from cudnn.sdpa.fwd import engines, heuristics
+
+    spec = engines.sm100_legacy_policy_spec(_ROW)
+    bf16 = dict(dtype=cudnn.data_type.BFLOAT16, dtype_o=cudnn.data_type.BFLOAT16, causal=True, bottom_right=True)
+    for s_kv in (2048, 8192, 32768):
+        last = None
+        for h_q in (8, 16, 32, 64, 66, 67, 96, 128):
+            facts = _facts((192, 128), b=1, h_q=h_q, h_kv=h_q // 2 if h_q % 2 == 0 else h_q, s_q=128, s_kv=s_kv, **bf16)
+            sets = heuristics._sm90_d128_knob_sets(spec, facts)
+            split = sets[0].split_kv
+            if 2 * h_q > facts.device_sm_count:
+                assert [s.split_kv for s in sets] == [1], (s_kv, h_q, sets)
+            elif split > 1:
+                assert split & (split - 1) == 0 and split * h_q <= facts.device_sm_count, (s_kv, h_q, split)
+                assert len(sets) == 2 and sets[1] == dataclasses.replace(sets[0], split_kv=1, sched_policy=sets[1].sched_policy), sets
+            assert heuristics.mismatch(spec.capabilities, facts, sets[0]) is None, (s_kv, h_q, sets[0])
+            assert last is None or split <= last, (s_kv, h_q, split, last)
+            last = split
 
 
 def test_sm90_d128_sched_proposals_stay_in_the_legal_domain():
@@ -195,7 +220,6 @@ class _Fp32Bias:
 
 
 _NOT_SERVED_GRAPHS = {
-    "thd": (dict(thd=True, padded=True), {}),
     "paged": (dict(has_paged_kv=True, page_size=64, padded=True), {}),
     "split_kv": ({}, dict(split_kv=2)),
     "sink": (dict(has_sink=True), {}),
@@ -223,6 +247,10 @@ def test_the_row_mirrors_config_sm90_feature_by_feature():
         reason = engines.mismatch(row, facts, engines.SdpaFwdKnobs(tile_m=128, tile_n=128, **asked))
         assert reason == f"SM90's 128 x 128 tile (the D128 template) does not serve {c.D128_NOT_SERVED[key]}", (key, reason)
     assert "decode" not in c.D128_NOT_SERVED
+    # Dense-K/V THD is served on the pinned 128 x 128 tile (D128_PINNED_ONLY).
+    thd = _facts(128, thd=True, padded=True)
+    for tile in (64, 128):
+        assert engines.mismatch(row, thd, engines.SdpaFwdKnobs(tile_m=tile, tile_n=tile)) is None, tile
     decode = _facts(128, s_q=1)
     assert engines.mismatch(row, decode, engines.SdpaFwdKnobs(tile_m=64, tile_n=64)) is None
     assert (engines.mismatch(row, decode, engines.SdpaFwdKnobs(tile_m=128, tile_n=128)) or "").startswith("s_q == 1 (decode) is outside")
@@ -316,9 +344,12 @@ def test_effective_tiles_read_the_selected_flavor():
     bare = dataclasses.replace(shipped, tile_ms_by_d_shape=(), tile_ns_by_d_shape=())
     for read in (engines.effective_tile_ms, engines.effective_tile_ns):
         assert read(row, _facts(128)) == read(row, _facts((120, 72))) == frozenset({64, 128})
-        assert read(row, _facts(512)) == read(row, _facts((264, 504))) == read(row, _facts(256)) == read(row, _facts(64)) == frozenset({64})
+        assert read(row, _facts(512)) == read(row, _facts((264, 504))) == read(row, _facts(64)) == frozenset({64})
         assert read(shipped, _facts(128)) == frozenset({64, 128}), "the shipped row offers 128 at (128, 128)"
         assert read(bare, _facts(512)) == read(bare, _facts(128)) == frozenset({64}), "() reads the row-wide domain"
+    # (256, 256): the multi-Q geometry's 128-row tile beside the D512 body's 64, both at 64 keys.
+    assert engines.effective_tile_ms(row, _facts(256)) == frozenset({64, 128})
+    assert engines.effective_tile_ns(row, _facts(256)) == frozenset({64})
 
 
 @pytest.mark.parametrize(
@@ -330,10 +361,11 @@ def test_effective_tiles_read_the_selected_flavor():
         ((120, 72), (128, 128), "SM90's 128 x 128 tile (the D128 template) serves exact (128, 128) head dims; graph has D_QK=120/D_V=72"),
         (512, (64, 64), None),
         (512, (128, 128), "requested tile_m=128 is outside this engine's domain [64]"),
-        (256, (128, 128), "requested tile_m=128 is outside this engine's domain [64]"),
+        (256, (128, 64), None),
+        (256, (128, 128), "SM90's D256 multi-Q template runs a 128 x 64 tile; requested tile_m=128/tile_n=128"),
         ((264, 504), (128, 128), "requested tile_m=128 is outside this engine's domain [64]"),
     ],
-    ids=["d128-128", "d128-64", "d128-mixed", "d120x72-128", "d512-own", "d512-pins-128", "d256-pins-128", "envelope-pins-128"],
+    ids=["d128-128", "d128-64", "d128-mixed", "d120x72-128", "d512-own", "d512-pins-128", "d256-multi-q", "d256-pins-128", "envelope-pins-128"],
 )
 def test_tile_knobs_are_judged_per_flavor(d, tile, why):
     """mismatch() judges a pinned tile against the SELECTED d-shape's domain: (128, 128) admits both
@@ -473,12 +505,12 @@ def test_pick_flavor_without_features_takes_d128_at_exactly_128():
     assert {c.pick_flavor(*pair) for pair in pairs} == {c.D512_FLAVOR}
     assert {pair for pair in pairs if c.pick_flavor(*pair, c.FLAVORS) == c.D128_FLAVOR} == {(128, 128)}
     assert c.pick_flavor(520, 512, c.FLAVORS) == c.D512_FLAVOR, "total: head_dims_mismatch, not the picker, declines it"
-    for flavor in c.FLAVOR_EXACT:
-        assert {pair for pair in pairs if c.pick_flavor(*pair, c.FLAVORS) == flavor} == {flavor}
+    for flavor in (c.D192_128_FLAVOR, c.D192_FLAVOR, c.D256_FLAVOR):
+        assert {pair for pair in pairs if c.pick_flavor(*pair, c.FLAVORS) == flavor} == {flavor}, flavor
     assert set(c.FLAVOR_TILES) == set(c.FLAVORS) and c.FLAVORS[-1] == c.D512_FLAVOR
 
 
-@pytest.mark.parametrize("feature", ["thd", "paged", "split_kv", "sink", "window_left", "window_right", "pack_gqa", "bias_fp32", "bias"])
+@pytest.mark.parametrize("feature", ["thd", "paged", "sink", "window_left", "window_right", "pack_gqa", "bias_fp32", "bias"])
 def test_pick_flavor_keeps_each_not_served_feature_on_d512_at_d192(feature):
     """The D192/V128 template's table: a (192, 128) declaration naming a feature it does not serve (any additive bias
     included) selects D512, and validate_params refuses the same declaration for flavor D192/V128."""
@@ -489,7 +521,16 @@ def test_pick_flavor_keeps_each_not_served_feature_on_d512_at_d192(feature):
     assert c.pick_flavor(192, 128, c.FLAVORS, frozenset({"lengths"})) == c.D192_128_FLAVOR
 
 
-@pytest.mark.parametrize("feature", ["thd", "paged", "split_kv", "sink", "window_left", "window_right", "pack_gqa", "bias_fp32"])
+def test_pick_flavor_keeps_dense_split_on_d192():
+    """The D192/V128 template serves a dense KV split; the wider multi-Q geometries still send it to D512."""
+    from cudnn.sdpa.fwd import config_sm90 as c
+
+    assert "split_kv" not in c.D192_128_NOT_SERVED
+    assert c.pick_flavor(192, 128, c.FLAVORS, frozenset({"split_kv", "lengths"})) == c.D192_128_FLAVOR
+    assert all("split_kv" in c.NOT_SERVED[flavor] for flavor in (c.D128_FLAVOR, c.D192_FLAVOR, c.D256_FLAVOR))
+
+
+@pytest.mark.parametrize("feature", ["paged", "split_kv", "sink", "window_left", "window_right", "pack_gqa", "bias_fp32"])
 def test_pick_flavor_keeps_each_not_served_feature_on_d512(feature):
     """Decided once, up front: a (128, 128) declaration naming a feature D128 does not serve selects
     D512 directly, with or without other features; one D128 serves selects D128."""
@@ -501,6 +542,17 @@ def test_pick_flavor_keeps_each_not_served_feature_on_d512(feature):
     assert c.pick_flavor(128, 128, c.FLAVORS, frozenset({"a_feature_d128_serves"})) == c.D128_FLAVOR
 
 
+def test_pick_flavor_takes_pinned_only_features_on_a_pinned_pool():
+    """THD selects D128 only from a pool without the D512 body (a pinned 128 tile); otherwise the D512 body keeps it."""
+    from cudnn.sdpa.fwd import config_sm90 as c
+
+    for feature in c.D128_PINNED_ONLY:
+        assert feature not in c.D128_NOT_SERVED
+        assert c.pick_flavor(128, 128, c.FLAVORS, frozenset({feature, "lengths"})) == c.D512_FLAVOR
+        assert c.pick_flavor(128, 128, (c.D128_FLAVOR,), frozenset({feature, "lengths"})) == c.D128_FLAVOR
+        assert c.pick_flavor(128, 128, (c.D128_FLAVOR,), frozenset({feature, "paged"})) == c.D512_FLAVOR
+
+
 def test_declared_features_spells_each_flag_once():
     """Absent bounds and plain causal (a right bound of 0) name nothing; each other flag names itself."""
     from cudnn.sdpa.fwd import config_sm90 as c
@@ -509,7 +561,7 @@ def test_declared_features_spells_each_flag_once():
     assert c.declared_features(window_left=0) == {"window_left"}
     assert c.declared_features(window_right=1) == {"window_right"}
     named = c.declared_features(thd=True, sink=True, window_left=4, window_right=2, lengths=True, pack_gqa=True, paged=True, split_kv=2, bias_fp32=True)
-    assert named == set(c.D128_NOT_SERVED) | {"lengths"}
+    assert named == set(c.D128_NOT_SERVED) | c.D128_PINNED_ONLY | {"lengths"}
 
 
 def test_d128_refusal_and_the_picker_read_one_table():
@@ -550,7 +602,8 @@ def test_d128_refusal_and_the_picker_read_one_table():
             refused = False
         except ValueError as exc:
             refused = str(exc).startswith("SM90 D128 does not serve ")
-        assert refused == (c.pick_flavor(128, 128, c.FLAVORS, declared) == c.D512_FLAVOR), (values, declared)
+        # Against the pinned 128 tile's pool, which also takes the D128_PINNED_ONLY features.
+        assert refused == (c.pick_flavor(128, 128, (c.D128_FLAVOR,), declared) == c.D512_FLAVOR), (values, declared)
 
 
 def test_d128_template_refuses_at_load_what_the_picker_keeps_away():
@@ -586,7 +639,6 @@ def test_d512_template_params_messages_are_unchanged():
 @pytest.mark.parametrize(
     ("over", "feature"),
     [
-        (dict(thd_varlen=True, seq_kv_lens_present=True), "THD"),
         (dict(has_sink=True), "attention sinks"),
         (dict(window_left=16), "a sliding window"),
         (dict(window_right=4), "a widened right band"),
@@ -595,7 +647,7 @@ def test_d512_template_params_messages_are_unchanged():
         (dict(split_kv=2), "split-KV"),
         (dict(has_bias=True, bias_fp32=True, head_tile=128), "an FP32 additive bias"),
     ],
-    ids=["thd", "sink", "swa", "right-band", "pack-gqa", "paged", "split", "fp32-bias"],
+    ids=["sink", "swa", "right-band", "pack-gqa", "paged", "split", "fp32-bias"],
 )
 def test_d128_template_params_refuse_what_d512_keeps(over, feature):
     """validate_params(flavor=D128), one case per refusal; each is a specialization D512 accepts."""
@@ -619,6 +671,8 @@ def test_d128_template_params_accept_the_dense_subset_under_their_own_name():
         dict(scale_mode=c.SCALE_NEGATIVE),
         dict(has_bias=True),
         dict(has_bias=True, causal=True, intra_wg_overlap=True, persistent=True, causal_walk=1),
+        dict(thd_varlen=True, seq_kv_lens_present=True, causal=True, intra_wg_overlap=True),
+        dict(thd_varlen=True, seq_kv_lens_present=True, head_tile=128, batch_invariant=True),
     ):
         c.validate_params(dataclasses.replace(c.TemplateParams(), **over), flavor=c.D128_FLAVOR)
     c.validate_params(dataclasses.replace(c.TemplateParams(), qh_per_kh=8, sched_policy=SCHED_LPT_L2), flavor=c.D128_FLAVOR)
@@ -691,10 +745,16 @@ def test_d128_template_fits_the_shared_sm90_prepared_host():
     assert {("host", "_host"), ("host_bias", "_host_bias")} <= set(host_imports(d512)), host_imports(d512)
     # D512 alone serves score outputs, so it additionally imports the score host; every other entry is shared.
     assert ("host_scores", "_host_scores") in host_imports(d512) and ("host_scores", "_host_scores") not in host_imports(d128)
-    assert [i for i in host_imports(d512) if i[0] != "host_scores"] == host_imports(d128), (host_imports(d128), host_imports(d512))
+    # D128 alone also imports the per-tensor FP8 entry (its FP8 mode's prepared host).
+    assert [i for i in host_imports(d512) if i[0] != "host_scores"] == [i for i in host_imports(d128) if i[0] != "host_fp8"], (
+        host_imports(d128),
+        host_imports(d512),
+    )
     assert exports(d512) and exports(d128) == exports(d512), (exports(d128), exports(d512))
     scores = ["score_max", "score_sum_exp"]
-    assert call_args(d512)[-2:] == scores and call_args(d128) == call_args(d512)[:-2] and call_args(d128)[-1] == "bias", (call_args(d128), call_args(d512))
+    # D128 alone appends its per-tensor FP8 scales after bias.
+    d128_args = call_args(d128)[:-1] if call_args(d128)[-1] == "fp8_scales" else call_args(d128)
+    assert call_args(d512)[-2:] == scores and d128_args == call_args(d512)[:-2] and d128_args[-1] == "bias", (call_args(d128), call_args(d512))
     head, extra = compile_args(d128)[: len(compile_args(d512))], compile_args(d128)[len(compile_args(d512)) :]
     assert head == compile_args(d512) and set(extra) <= {"persistent_ctas"}, (compile_args(d128), compile_args(d512))
     reads = {n.attr for n in ast.walk(host) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "kernel"}
@@ -1087,7 +1147,8 @@ def _function(tree, name):
 def test_q_release_follows_the_one_release_rule():
     """Q EMPTY is arrived at exactly the sites the one-release rule names: the one-tile-per-CTA epilogue, and under
     release_q the first tile (one KV tile) and the steady step at its last kv_step, each right after the wait that retires
-    the item's last QK. A missing site hangs the producer, an extra one releases Q twice."""
+    the item's last QK; with O staged in Q (``o_in_q``) the persistent epilogue instead, once its O store has read Q. A
+    missing site hangs the producer, an extra one releases Q twice."""
     import ast
 
     sites = {}
@@ -1100,7 +1161,7 @@ def test_q_release_follows_the_one_release_rule():
             )
             if n:
                 sites[fn.name] = n
-    assert sites == {"epilogue": 1, "overlap_first_tile": 1, "overlap_kv_step": 1}, sites
+    assert sites == {"epilogue": 2, "overlap_first_tile": 1, "overlap_kv_step": 1}, sites
 
 
 @pytest.mark.host_only(80)
@@ -1134,7 +1195,8 @@ def test_deferred_store_wait_sits_outside_the_row_guard():
     item's store may still read it. compute_persistent repeats the wait before the CTA exits. The epilogue's order is
     pinned too: the wait, then the persistent-only named barrier that holds warps 1 to 3 until it returns, then
     stmatrix; without that barrier, or with the wait below stmatrix, warps overwrite the half the previous store still
-    reads."""
+    reads. With O staged in Q the persistent epilogue waits once more, after its store and before it releases Q.
+    """
     import ast
 
     tree = _kernel_ast()
@@ -1148,7 +1210,7 @@ def test_deferred_store_wait_sits_outside_the_row_guard():
                 out.append(ast.unparse(node.test))
         return out
 
-    for name, deferred_count in (("epilogue", 1), ("compute_persistent", 1)):
+    for name, deferred_count in (("epilogue", 2), ("compute_persistent", 1)):
         fn = _function(tree, name)
         waits = [n for n in ast.walk(fn) if isinstance(n, ast.Call) and ast.unparse(n.func) == "tma_store_wait"]
         deferred = [w for w in waits if not any("elect_sync" in g for g in guards(w))]
@@ -1157,11 +1219,16 @@ def test_deferred_store_wait_sits_outside_the_row_guard():
             assert not any("row_base" in g or "q_output_limit" in g for g in guards(w)), (name, guards(w))
             assert any("local_tid < cute.arch.WARP_SIZE" in g for g in guards(w)), (name, guards(w))
     calls = [n for n in ast.walk(_function(tree, "epilogue")) if isinstance(n, ast.Call)]
-    waits = [c for c in calls if ast.unparse(c.func) == "tma_store_wait" and not any("elect_sync" in g for g in guards(c))]
+    waits = [c for c in calls if ast.unparse(c.func) == "tma_store_wait" and "cutlass.const_expr(persistent)" in guards(c)]
     held = [c for c in calls if ast.unparse(c.func) == "warpgroup_barrier_sync" and "cutlass.const_expr(persistent)" in guards(c)]
     stmatrix = [c for c in calls if ast.unparse(c.func) == "store_fragment"]
     assert len(waits) == 1 and len(held) == 2 and len(stmatrix) == 1, ([w.lineno for w in waits], [b.lineno for b in held], [s.lineno for s in stmatrix])
     assert all(waits[0].lineno < b.lineno < stmatrix[0].lineno for b in held), "the deferred wait, then the barrier that holds warps 1 to 3, then stmatrix"
+    in_q = [c for c in calls if any("o_in_q" in g for g in guards(c))]
+    in_q_wait = [c for c in in_q if ast.unparse(c.func) == "tma_store_wait"]
+    in_q_release = [c for c in in_q if ast.unparse(c.func).startswith("bars.mb_tma_q_empty")]
+    assert len(in_q_wait) == 1 and len(in_q_release) == 1, [c.lineno for c in in_q]
+    assert stmatrix[0].lineno < in_q_wait[0].lineno < in_q_release[0].lineno, "with O in Q: stmatrix, the store's wait, then Q's release"
 
 
 def test_persistent_record_requires_every_item_to_have_kv_work():

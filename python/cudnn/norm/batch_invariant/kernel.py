@@ -28,7 +28,8 @@ is loaded (or staged, into twin buffers), summed and rounded to the input dtype
 as the class defines, and written out as the sum while the reduction folds it,
 so that the store of the sum overlaps the reduction; the store pass writes Y. A
 staged row the store pass reads back gets the sum written over its staged X
-granule, so the store pass reads one buffer and does not add again; a row read
+granule, so the store pass reads one buffer and does not add again (a class
+that keeps the FP32 sum adds the two staged granules again instead); a row read
 straight from global memory is loaded whole before the first granule of the
 sum is stored, since a load after a store that may alias it waits for it. Every
 thread reads a granule of an input row before it writes the same granule of an
@@ -39,15 +40,22 @@ whose values it discards; in place, that row may be rewritten meanwhile.
 
 With a quantized output the store pass also encodes each granule of Y as the
 class defines (``_spec.QuantEpilogue``) and writes the codes to Q; Y itself is
-then written only when the graph outputs it. The FP8 (or NVFP4 global) scale is
+then written only when the graph outputs it or a copy of it, in its declared
+dtype or converted from it. The FP8 (or NVFP4 global) scale is
 read from device memory once per thread. Under a block-scaled recipe the lanes
 holding a block share its amax by xor shuffles, so every thread runs the store
 pass of every row group and only the stores are predicated; the first lane of a
-block writes its scale byte, and after the walk the grid zeroes the padding rows
+block writes its scale byte (in each of the two layouts when the kernel writes
+both), and after the walk the grid zeroes the padding rows
 of the 128x4 scale layout. A block's encode scale is a function of its scale
 byte (and of the NVFP4 global scale), so each CTA's first row group fills a
 shared-memory table of the recipe's encode scale for every byte value, and the
-blocks look theirs up instead of dividing.
+blocks look theirs up instead of dividing. The 1x128 FP8 recipe stores an FP32
+scale per block instead, by row or by column, with no table: every lane of the
+block forms the encode scale from the amax with a ``div.rn``, and the block's
+first lane the FP32 scale with another as it stores it. In the column layout
+each column is padded to ``SCALE_COLUMN_ALIGN`` rows, and the first lanes of the
+launch's last row also zero the padding entries below it.
 
 Every row of X, the residual, the sum, Y and Q starts on a granule boundary, and
 the scale is aligned to its granules (the engine checks both), so each granule
@@ -77,7 +85,20 @@ from cudnn.quantize.batch_invariant.layout import SF_COL_TILE, SF_ROW_TILE, padd
 
 from ._knobs import Knobs
 from ._schedule import select_schedule
-from ._spec import ELEMENT_BYTES, GROUPS_PER_BLOCK, SCALE_TABLE_ENTRIES, VECTOR_BYTES, QuantEpilogue, RmsNormClass
+from ._spec import (
+    ELEMENT_BYTES,
+    FP8_1X128,
+    GROUPS_PER_BLOCK,
+    SCALE_COLUMN_ALIGN,
+    SCALE_TABLE_ENTRIES,
+    VECTOR_BYTES,
+    QuantEpilogue,
+    RmsNormClass,
+    fp8_1x128_floor,
+    fp8_1x128_inv,
+    fp8_1x128_quant_pre,
+    fp8_1x128_scale,
+)
 
 RN = RoundingMode.NEAREST_EVEN
 _ELEMENT = {"bf16": cutlass.BFloat16, "fp16": cutlass.Float16, "fp32": cutlass.Float32}
@@ -115,13 +136,34 @@ class KernelConfig:
     quant: Optional[QuantEpilogue] = None
     #: Y is written; without it the kernel writes only Q (and the sum and inverse RMS).
     store_y: bool = True
-    #: Layout of the scale bytes of a block-scaled Q: ``"linear"`` (rows of ``hidden / block`` bytes) or ``"128x4"``.
+    #: Layout of the scales of a block-scaled Q: ``"linear"`` (rows of ``hidden / block`` scales) or, for scale bytes,
+    #: ``"128x4"``; for FP32 scales, ``"column"``: block ``b`` of row ``r`` at ``b * round_up(rows, SCALE_COLUMN_ALIGN) + r``.
     sf_layout: str = ""
+    #: Programmatic dependent launch: the kernel waits for the preceding grid before its first global access and
+    #: releases the next grid once its row groups are written.
+    pdl: bool = False
+    #: The residual add's row is the FP32 sum, written out rounded to the input dtype (``_spec``).
+    fp32_sum: bool = False
+    #: The dtype of the identity copy of a quantized Y the kernel stores in place of Y (``store_y``): Y converted from
+    #: ``out_dtype`` with ``cvt.rn``. A block-scaled kernel stores a copy as it encodes each granule, Y itself after.
+    copy_dtype: str = ""
+    #: The scale bytes of a 128x4 ``sf_layout`` are also written in the linear layout, at a second address.
+    sf_linear: bool = False
 
     @property
     def block(self) -> int:
         """Elements per scale byte of Q; 0 without a block-scaled quantization."""
         return self.quant.block if self.quant is not None else 0
+
+    @property
+    def y_dtype(self) -> str:
+        """The dtype the kernel stores Y in."""
+        return self.copy_dtype or self.out_dtype
+
+    @property
+    def scale_table(self) -> bool:
+        """The kernel keeps a table of the encode scale of every scale byte: a recipe with byte scales."""
+        return self.block > 0 and self.quant.byte_scales
 
     @property
     def cta_threads(self) -> int:
@@ -155,7 +197,7 @@ class KernelConfig:
     @property
     def y_align(self) -> int:
         """Bytes of one Y store: a granule of Y, up to 16 bytes."""
-        return min(VECTOR_BYTES, self.vector * ELEMENT_BYTES[self.out_dtype])
+        return min(VECTOR_BYTES, self.vector * ELEMENT_BYTES[self.y_dtype])
 
     @property
     def q_align(self) -> int:
@@ -164,11 +206,19 @@ class KernelConfig:
 
     @property
     def sf_align(self) -> int:
-        """Bytes the scale bytes start at a multiple of: 16 for the 128x4 layout, whose padding rows take 16-byte
-        stores; 4 for linear rows the kernel writes a word (four blocks) at a time; else 1."""
+        """Bytes the scales start at a multiple of: 16 for the 128x4 layout, whose padding rows take 16-byte stores; 4
+        for FP32 scales, and for linear rows of scale bytes the kernel writes a word (four blocks) at a time; else 1."""
         if self.sf_layout == "128x4":
             return 16
-        return 4 if self.sf_layout and (self.hidden // self.quant.block) % SF_COL_TILE == 0 else 1
+        if self.block and self.quant.float_scales:
+            return 4
+        return self.sf_linear_align if self.sf_layout else 1
+
+    @property
+    def sf_linear_align(self) -> int:
+        """Bytes the linear scale bytes start at a multiple of: 4 for rows the kernel writes a word (four blocks) at a
+        time, else 1."""
+        return 4 if (self.hidden // self.quant.block) % SF_COL_TILE == 0 else 1
 
     @property
     def w_align(self) -> int:
@@ -190,15 +240,24 @@ def make_config(
     heads: int = 1,
     store_y: bool = True,
     sf_layout: str = "",
+    pdl: bool = False,
+    copy_dtype: str = "",
+    sf_linear: bool = False,
 ) -> KernelConfig:
     quant = cls.quant
     if quant is None and not store_y:
         raise ValueError("batch_invariant_rmsnorm: a kernel writes Y, a quantized Y, or both")
     if quant is not None and quant.leaf_dtype != out_dtype:
         raise ValueError(f"batch_invariant_rmsnorm: Y is declared {out_dtype}, but its quantization reads {quant.leaf_dtype}")
+    if copy_dtype and (quant is None or not store_y or copy_dtype not in ELEMENT_BYTES):
+        raise ValueError(f"batch_invariant_rmsnorm: a {copy_dtype} copy of Y is stored beside a quantization of a {out_dtype} Y only")
     block = quant.block if quant is not None else 0
-    if (sf_layout in ("linear", "128x4")) != (block > 0) or (block and cls.hidden % block):
+    layouts = ("linear", "column") if block and quant.float_scales else ("linear", "128x4")
+    if (sf_layout in layouts) != (block > 0) or (block and cls.hidden % block) or (sf_linear and sf_layout != "128x4"):
         raise ValueError(f"batch_invariant_rmsnorm: {quant} with scale layout {sf_layout!r} does not fit rows of {cls.hidden}")
+    if block and block // cls.vector > 32:
+        # A block's maximum is a shuffle among the lanes that hold it, which must lie in one warp.
+        raise ValueError(f"batch_invariant_rmsnorm: blocks of {block} elements span more than a warp of {cls.vector}-element granules")
     return KernelConfig(
         hidden=cls.hidden,
         vector=cls.vector,
@@ -222,6 +281,10 @@ def make_config(
         quant=quant,
         store_y=store_y,
         sf_layout=sf_layout,
+        pdl=pdl,
+        fp32_sum=cls.fp32_sum,
+        copy_dtype=copy_dtype,
+        sf_linear=sf_linear,
     )
 
 
@@ -331,17 +394,19 @@ def _load_granule(cfg: cutlass.Constexpr, x_src, x_base, r_src, r_base, g, xs, s
 
 @cute.jit
 def _add_granule(cfg: cutlass.Constexpr, xs, slot: cutlass.Constexpr, rs, rslot: cutlass.Constexpr):
-    """Replace ``xs[slot:]`` by its sum with ``rs[rslot:]``, rounded to the input dtype."""
+    """Replace ``xs[slot:]`` by its sum with ``rs[rslot:]``, rounded to the input dtype unless the class keeps the FP32
+    sum."""
     for e in cutlass.range_constexpr(cfg.vector):
         total = cute.math.add(xs[slot + e], rs[rslot + e], rounding=RN)
-        if cutlass.const_expr(cfg.in_dtype != "fp32"):
+        if cutlass.const_expr(cfg.in_dtype != "fp32" and not cfg.fp32_sum):
             total = total.to(_ELEMENT[cfg.in_dtype]).to(Float32)
         xs[slot + e] = total
 
 
 @cute.jit
 def _store_granule(cfg: cutlass.Constexpr, xs, slot: cutlass.Constexpr, ptr, base, g):
-    """Store ``xs[slot:]``, values of the input dtype, as granule ``g`` of the row at ``ptr + base``."""
+    """Store ``xs[slot:]``, rounded to the input dtype (values of it, or an FP32 sum), as granule ``g`` of the row at
+    ``ptr + base``."""
     V: cutlass.Constexpr = cfg.vector
     et: cutlass.Constexpr = _ELEMENT[cfg.in_dtype]
     if cutlass.const_expr(V == 1):
@@ -370,8 +435,9 @@ def _fold_granule(
     if cutlass.const_expr(cfg.residual):
         if store:
             _store_granule(cfg, xs, slot, h_out[0], h_base, g)
-        if cutlass.const_expr(not cfg.x_regs):
-            # The store pass reads the sum back from X's staged granule, which only this thread reads and refills.
+        if cutlass.const_expr(not cfg.x_regs and not cfg.fp32_sum):
+            # The store pass reads the sum back from X's staged granule, which only this thread reads and refills. An
+            # FP32 sum does not fit the staged granule; the store pass adds the two staged granules again instead.
             _store_granule(cfg, xs, slot, x_src, x_base, gx)
     for e in cutlass.range_constexpr(cfg.vector):
         acc[i] = cute.math.fma(xs[slot + e], xs[slot + e], acc[i], rounding=RN)
@@ -508,7 +574,7 @@ def _row_group(
             else:
                 _fold_granule(cfg, x_src, x_base, r_src, r_base, gx, xs, slot, acc, i, h_out, h_base, g, row < rows, rs)
 
-    if cutlass.const_expr(cfg.block > 0):
+    if cutlass.const_expr(cfg.scale_table):
         # After the fold, so that the global scale the table depends on has landed. The reduction's barrier below orders
         # the fill before the first lookup; a row group that reduces within its warp has none and takes one here.
         if first:
@@ -557,7 +623,8 @@ def _row_group(
     mean = cute.math.div(total, hidden, rounding=RN)
     rstd = cute.math.div(Float32(1.0), cute.math.sqrt(cute.math.add(mean, eps, rounding=RN), rounding=RN), rounding=RN)
     if cutlass.const_expr(cfg.quant is not None):
-        q_out = (*q_out, _quant_terms(cfg, q_out[3]))
+        # The terms take slot 6; the linear scale bytes of a kernel that writes both layouts move to slot 7.
+        q_out = (*q_out[:6], _quant_terms(cfg, q_out[3]), *q_out[6:])
 
     if cutlass.const_expr(cfg.block == 0):
         if row < rows:
@@ -577,9 +644,9 @@ def _row_group(
                     wslot: cutlass.Constexpr = (i * J + j) * WPG
                     if cutlass.const_expr(cfg.ragged and j == J - 1):
                         if g < cfg.granules:
-                            _store_granules(cfg, x_src, x_base, gx, xs, ww, slot, wslot, y_ptr, y_base, q_out, q_base, g, rstd)
+                            _store_granules(cfg, (x_src, r_src, x_base), gx, xs, ww, slot, wslot, y_ptr, y_base, q_out, q_base, g, rstd)
                     else:
-                        _store_granules(cfg, x_src, x_base, gx, xs, ww, slot, wslot, y_ptr, y_base, q_out, q_base, g, rstd)
+                        _store_granules(cfg, (x_src, r_src, x_base), gx, xs, ww, slot, wslot, y_ptr, y_base, q_out, q_base, g, rstd)
     else:
         # A block's amax is a shuffle across the lanes that hold the block, so every thread encodes every granule of its
         # row group: a row past the end encodes the clamped row it read, and a lane past the row's granules encodes
@@ -592,16 +659,17 @@ def _row_group(
         q_at = _row_offset(cfg, kept, q_out[1], q_out[2])
         if cutlass.const_expr(cfg.quant.element_bits == 4):
             q_at = q_at >> 1
-        sf_row = _sf_row(cfg, row)
-        at = (x_src, x_base, y_ptr, y_base, q_at, sf_row)
+        sf_row = _sf_row(cfg, row, cfg.sf_layout) if cutlass.const_expr(cfg.scale_table) else _scale_row(cfg, row, rows)
+        at = ((x_src, r_src, x_base), y_ptr, y_base, q_at, sf_row)
         _block_row_group(cfg, at, row, rows, t, lo, xs, ww, q_out, rstd_out, rstd)
 
 
 @cute.jit
 def _block_row_group(cfg: cutlass.Constexpr, at, row, rows, t, lo, xs, ww, q_out, rstd_out, rstd):
     """Encode every granule of a thread's row (see :func:`_encode_block_granule`), then, for a row of the launch, store
-    them and the inverse RMS. ``at`` holds the row's X source and offset, Y pointer and offset, Q byte offset and scale
-    byte offset."""
+    them and the inverse RMS. ``at`` holds the row's staged sources (see :func:`_read_back`), Y pointer and offset, Q
+    byte offset and scale byte offset. A copy of Y is stored as each granule is encoded, so that no granule's values
+    stay live until the stores after the row group's encoding."""
     T: cutlass.Constexpr = cfg.threads_per_row
     K: cutlass.Constexpr = cfg.lanes_per_thread
     J: cutlass.Constexpr = cfg.granules_per_lane
@@ -609,7 +677,11 @@ def _block_row_group(cfg: cutlass.Constexpr, at, row, rows, t, lo, xs, ww, q_out
     CL: cutlass.Constexpr = cfg.cta_lanes
     XR: cutlass.Constexpr = cfg.x_regs
     WPG: cutlass.Constexpr = V * ELEMENT_BYTES[cfg.w_dtype] // cfg.w_word
-    x_src, x_base, y_ptr, y_base, q_at, sf_row = at
+    staged, y_ptr, y_base, q_at, sf_row = at
+    # The 1x128 FP8 encoding divides once per granule (twice in a block's first lane), and a division's slow path is a
+    # call: encodings held across the calls until the row's stores spill on wide rows, so each granule is stored as soon
+    # as it is encoded.
+    at_once: cutlass.Constexpr = not cfg.scale_table
     encoded = []
     for i in cutlass.range_constexpr(K):
         for j in cutlass.range_constexpr(J):
@@ -621,16 +693,32 @@ def _block_row_group(cfg: cutlass.Constexpr, at, row, rows, t, lo, xs, ww, q_out
             slot: cutlass.Constexpr = (i * J + j) * V if XR else 0
             wslot: cutlass.Constexpr = (i * J + j) * WPG
             ragged: cutlass.Constexpr = cfg.ragged and j == J - 1
-            encoded.append((g, ragged, _encode_block_granule(cfg, x_src, x_base, gx, xs, ww, slot, wslot, q_out, g, rstd, ragged)))
+            granule = _encode_block_granule(cfg, staged, gx, xs, ww, slot, wslot, q_out, g, rstd, ragged)
+            if cutlass.const_expr(cfg.copy_dtype != ""):
+                if row < rows:
+                    if cutlass.const_expr(ragged):
+                        if g < cfg.granules:
+                            _store_y(cfg, granule[0], y_ptr, y_base, g)
+                    else:
+                        _store_y(cfg, granule[0], y_ptr, y_base, g)
+            if cutlass.const_expr(at_once):
+                if row < rows:
+                    if cutlass.const_expr(ragged):
+                        if g < cfg.granules:
+                            _store_block_granule(cfg, granule, y_ptr, y_base, q_out, q_at, sf_row, g, row)
+                    else:
+                        _store_block_granule(cfg, granule, y_ptr, y_base, q_out, q_at, sf_row, g, row)
+            else:
+                encoded.append((g, ragged, granule))
     if row < rows:
         _store_rstd(cfg, rstd_out, row, t, lo, rstd)
         for k in cutlass.range_constexpr(len(encoded)):
             g, ragged, granule = encoded[k]
             if cutlass.const_expr(ragged):
                 if g < cfg.granules:
-                    _store_block_granule(cfg, granule, y_ptr, y_base, q_out, q_at, sf_row, g)
+                    _store_block_granule(cfg, granule, y_ptr, y_base, q_out, q_at, sf_row, g, row)
             else:
-                _store_block_granule(cfg, granule, y_ptr, y_base, q_out, q_at, sf_row, g)
+                _store_block_granule(cfg, granule, y_ptr, y_base, q_out, q_at, sf_row, g, row)
 
 
 @cute.jit
@@ -646,21 +734,32 @@ def _store_rstd(cfg: cutlass.Constexpr, rstd_out, row, t, lo, rstd):
 
 
 @cute.jit
-def _store_granules(
-    cfg: cutlass.Constexpr, x_src, x_base, gx, xs, ww, slot: cutlass.Constexpr, wslot: cutlass.Constexpr, y_ptr, y_base, q_out, q_base, g, rstd
-):
-    """Store granule ``g`` of Y (and of Q) from ``xs[slot:]``, or from granule ``gx`` of the staged row (with a residual
-    add, the sum the fold pass wrote over it) when the row is not held in registers."""
+def _read_back(cfg: cutlass.Constexpr, staged, gx, xs):
+    """Read granule ``gx`` of a staged row into ``xs[0:]`` for the store pass: ``staged`` holds the staged X and
+    residual and the row's offset in both. With a residual add it is the sum the fold pass wrote over X's granule; an
+    FP32 sum is added again from both staged granules, as the fold pass added it."""
+    x_src, r_src, base = staged
+    V: cutlass.Constexpr = cfg.vector
+    _load_floats(x_src, base + gx * V, V, cfg.in_dtype, xs, 0)
+    if cutlass.const_expr(cfg.fp32_sum):
+        rs = cute.make_rmem_tensor((V,), Float32)
+        _load_floats(r_src, base + gx * V, V, cfg.in_dtype, rs, 0)
+        _add_granule(cfg, xs, 0, rs, 0)
+
+
+@cute.jit
+def _store_granules(cfg: cutlass.Constexpr, staged, gx, xs, ww, slot: cutlass.Constexpr, wslot: cutlass.Constexpr, y_ptr, y_base, q_out, q_base, g, rstd):
+    """Store granule ``g`` of Y (and of Q) from ``xs[slot:]``, or from granule ``gx`` of the staged row (see
+    :func:`_read_back`) when the row is not held in registers."""
     if cutlass.const_expr(not cfg.x_regs):
-        _load_floats(x_src, x_base + gx * cfg.vector, cfg.vector, cfg.in_dtype, xs, 0)
+        _read_back(cfg, staged, gx, xs)
     _store_row_granule(cfg, xs, ww, slot, wslot, y_ptr, y_base, q_out, q_base, g, rstd)
 
 
 @cute.jit
 def _encode_block_granule(
     cfg: cutlass.Constexpr,
-    x_src,
-    x_base,
+    staged,
     gx,
     xs,
     ww,
@@ -672,16 +771,15 @@ def _encode_block_granule(
     ragged: cutlass.Constexpr,
 ):
     """Y and its block-scaled encoding (see :func:`_encode_block`) for granule ``g`` of the row held at ``xs[slot:]``, or
-    read back from granule ``gx`` of the staged row (with a residual add, the sum the fold pass wrote over it) when the
-    row is not held in registers. Every lane encodes; a lane reads its granule back only when the row has it
-    (``ragged`` marks the slot where it may not). Returns ``(leaves, codes, scale byte, scale word)``."""
-    V: cutlass.Constexpr = cfg.vector
+    read back from granule ``gx`` of the staged row (see :func:`_read_back`) when the row is not held in registers.
+    Every lane encodes; a lane reads its granule back only when the row has it (``ragged`` marks the slot where it may
+    not). Returns ``(leaves, codes, scale byte, scale word)``."""
     if cutlass.const_expr(not cfg.x_regs):
         if cutlass.const_expr(ragged):
             if g < cfg.granules:
-                _load_floats(x_src, x_base + gx * V, V, cfg.in_dtype, xs, 0)
+                _read_back(cfg, staged, gx, xs)
         else:
-            _load_floats(x_src, x_base + gx * V, V, cfg.in_dtype, xs, 0)
+            _read_back(cfg, staged, gx, xs)
     leaves = _y_values(cfg, xs, ww, slot, wslot, rstd)
     return (leaves, *_encode_block(cfg, leaves, q_out, g, ragged))
 
@@ -711,6 +809,7 @@ def _rmsnorm_kernel(
     q_hs: Int64,
     s_addr: Int64,
     sf_addr: Int64,
+    sf_linear_addr,
 ):
     T: cutlass.Constexpr = cfg.threads_per_row
     K: cutlass.Constexpr = cfg.lanes_per_thread
@@ -728,9 +827,9 @@ def _rmsnorm_kernel(
     lane = tid % 32
 
     in_word: cutlass.Constexpr = _WORD[ELEMENT_BYTES[cfg.in_dtype]]
-    out_word: cutlass.Constexpr = _WORD[ELEMENT_BYTES[cfg.out_dtype]]
+    y_word: cutlass.Constexpr = _WORD[ELEMENT_BYTES[cfg.y_dtype]]
     x_ptr = cute.make_ptr(in_word, x_addr, cute.AddressSpace.gmem, assumed_align=cfg.x_align)
-    y_ptr = cute.make_ptr(out_word, y_addr, cute.AddressSpace.gmem, assumed_align=cfg.y_align)
+    y_ptr = cute.make_ptr(y_word, y_addr, cute.AddressSpace.gmem, assumed_align=cfg.y_align)
     # The residual and the sum are rows of the input dtype, aligned like X.
     r_ptr = cute.make_ptr(in_word, r_addr, cute.AddressSpace.gmem, assumed_align=cfg.x_align)
     h_ptr = cute.make_ptr(in_word, h_addr, cute.AddressSpace.gmem, assumed_align=cfg.x_align)
@@ -754,7 +853,7 @@ def _rmsnorm_kernel(
     if cutlass.const_expr(STG > 0 and cfg.residual):
         resbuf = smem.allocate_tensor(in_word, cute.make_layout(STG * R * cfg.staged_elements), byte_alignment=16)
     table = None
-    if cutlass.const_expr(cfg.block > 0):
+    if cutlass.const_expr(cfg.scale_table):
         # The encode scale of every scale byte, filled by the CTA's first row group (_fill_scale_table).
         table = smem.allocate_tensor(Float32, cute.make_layout(SCALE_TABLE_ENTRIES), byte_alignment=16)
 
@@ -780,6 +879,10 @@ def _rmsnorm_kernel(
     # reads each granule back from the staged buffer, which keeps the row out of the register file.
     xs = cute.make_rmem_tensor((S if cfg.x_regs else V,), Float32)
     acc = cute.make_rmem_tensor((K,), Float32)
+
+    if cutlass.const_expr(cfg.pdl):
+        # Everything above touches no global memory; the operands may be the preceding grid's outputs.
+        cute.arch.griddepcontrol_wait()
 
     # The scale of every granule this thread owns, as raw words, loaded once for all row groups.
     w_word: cutlass.Constexpr = _WORD[cfg.w_word]
@@ -822,9 +925,13 @@ def _rmsnorm_kernel(
         factor = Float32(1.0)
         if cutlass.const_expr(cfg.quant.factor_op != ""):
             factor = cute.make_tensor(cute.make_ptr(Float32, s_addr, cute.AddressSpace.gmem, assumed_align=4), cute.make_layout(1))[0]
-        # Scale bytes of a block-scaled Q: one byte per block, and 16-byte zero chunks in the padding rows.
-        sf_ptr = cute.make_ptr(cutlass.Uint8, sf_addr, cute.AddressSpace.gmem, assumed_align=cfg.sf_align)
+        # Scale bytes of a block-scaled Q: one byte per block, and 16-byte zero chunks in the padding rows; with both
+        # layouts, the linear bytes too; or one FP32 scale per block.
+        sf_type: cutlass.Constexpr = Float32 if cfg.block and cfg.quant.float_scales else cutlass.Uint8
+        sf_ptr = cute.make_ptr(sf_type, sf_addr, cute.AddressSpace.gmem, assumed_align=cfg.sf_align)
         q_out = (q_ptr, cute.assume(q_ld, divby=V), q_head_stride, factor, sf_ptr, table)
+        if cutlass.const_expr(cfg.sf_linear):
+            q_out = (*q_out, cute.make_ptr(cutlass.Uint8, sf_linear_addr, cute.AddressSpace.gmem, assumed_align=cfg.sf_linear_align))
 
     _walk_row_groups(
         cfg,
@@ -854,6 +961,9 @@ def _rmsnorm_kernel(
         lo,
         mb,
     )
+    if cutlass.const_expr(cfg.pdl):
+        # The next grid may start; its griddepcontrol.wait still waits for every write of this one.
+        cute.arch.griddepcontrol_launch_dependents()
     if cutlass.const_expr(cfg.sf_layout == "128x4"):
         _zero_sf_padding(cfg, q_out[4], rows, bid, tid, grid * C)
     if cutlass.const_expr(C > 1):
@@ -980,16 +1090,19 @@ def _y_values(cfg: cutlass.Constexpr, xs, ww, slot: cutlass.Constexpr, wslot: cu
 
 @cute.jit
 def _store_y(cfg: cutlass.Constexpr, leaves, y_ptr, y_base, g):
-    """Store granule ``g`` of Y, its values ``leaves`` in Y's dtype, in accesses of up to ``y_align`` bytes."""
+    """Store granule ``g`` of Y, its values ``leaves`` in Y's dtype, in accesses of up to ``y_align`` bytes; a copy in
+    another dtype converts each value, widened exactly, with ``cvt.rn``."""
     V: cutlass.Constexpr = cfg.vector
-    out_et: cutlass.Constexpr = _ELEMENT[cfg.out_dtype]
-    chunk: cutlass.Constexpr = cfg.y_align // ELEMENT_BYTES[cfg.out_dtype]
+    out_et: cutlass.Constexpr = _ELEMENT[cfg.y_dtype]
+    chunk: cutlass.Constexpr = cfg.y_align // ELEMENT_BYTES[cfg.y_dtype]
+    if cutlass.const_expr(cfg.y_dtype != cfg.out_dtype):
+        leaves = [leaf.to(Float32).to(out_et) for leaf in leaves]
     for c in cutlass.range_constexpr(V // chunk):
         if cutlass.const_expr(chunk == 1):
             one = cute.make_tensor(cute.recast_ptr(y_ptr + (y_base + Int64(g * V + c)), dtype=out_et), cute.make_layout(1))
             one[0] = leaves[c]
         else:
-            words = cutlass.Vector.from_elements(tuple(leaves[c * chunk : (c + 1) * chunk]), out_et).bitcast(_WORD[ELEMENT_BYTES[cfg.out_dtype]])
+            words = cutlass.Vector.from_elements(tuple(leaves[c * chunk : (c + 1) * chunk]), out_et).bitcast(_WORD[ELEMENT_BYTES[cfg.y_dtype]])
             nvvm.store_ext(words, y_ptr + (y_base + Int64(g * V + c * chunk)))
 
 
@@ -1013,7 +1126,10 @@ def _encode_block(cfg: cutlass.Constexpr, leaves, q_out, g, ragged: cutlass.Cons
     lanes) by xor shuffles; every lane of the warp takes part. The scale and element chains are the quantizer classes'
     own functions (``nvfp4_spec``, ``mx_spec``) on ``CuteF32``, so the bytes are those the standalone quantizers write;
     the encode scale is the spec's of the block's scale byte, looked up in the CTA's table (:func:`_fill_scale_table`).
-    Where the scale bytes go out a column tile (four blocks) per word, the tile's first lane gathers the word.
+    Where the scale bytes go out a column tile (four blocks) per word, the tile's first lane gathers the word. Under the
+    1x128 FP8 recipe every lane forms the block's floored maximum ``a`` and encode scale from the amax
+    (``_spec.fp8_1x128_floor``, ``fp8_1x128_inv``), and ``a`` takes the place of the scale byte: the block's first lane
+    forms the FP32 scale from it as it stores it (:func:`_store_f32_scale`).
     """
     V: cutlass.Constexpr = cfg.vector
     quant: cutlass.Constexpr = cfg.quant
@@ -1027,11 +1143,15 @@ def _encode_block(cfg: cutlass.Constexpr, leaves, q_out, g, ragged: cutlass.Cons
         amax = CuteF32.fmaxc(amax, nvvm.shfl_sync(_FULL, amax, offset, 0x1F, nvvm.Shfl.BFLY))
         offset = offset * 2
     table = q_out[5]
-    if cutlass.const_expr(quant.recipe == "nvfp4"):
+    if cutlass.const_expr(quant.nvfp4_chain):
         # The spec's chain, with its terms of the global scale formed once per row group (_quant_terms).
         sf_byte, _ = cvt_f32_to_e4m3(nvfp4_spec.sf_value(CuteF32, amax, None, q_out[6]))
         inv = table[sf_byte.to(Int32)]
         ys = [nvfp4_spec.quant_pre(CuteF32, v, inv) for v in vals]
+    elif cutlass.const_expr(quant.recipe == FP8_1X128):
+        sf_byte = fp8_1x128_floor(CuteF32, amax)
+        inv = fp8_1x128_inv(CuteF32, sf_byte)
+        ys = [fp8_1x128_quant_pre(CuteF32, v, inv) for v in vals]
     else:
         fmt: cutlass.Constexpr = mx_spec.FORMATS["mxfp8" if quant.fmt == "e4m3" else "mxfp4"]
         rule: cutlass.Constexpr = mx_spec.DEFAULT_RULE
@@ -1049,9 +1169,9 @@ def _encode_block(cfg: cutlass.Constexpr, leaves, q_out, g, ragged: cutlass.Cons
         codes = pack_block_codes(CuteF32, ys, "e4m3")
     # Where a row's lanes cover whole column tiles (four blocks, ``TILE`` lanes) and the tile's four bytes form one word
     # of the layout, the tile's first lane gathers them (two shuffles down). A lane past the row's last block gives a
-    # zero byte: the 128x4 layout's padding columns.
+    # zero byte: the 128x4 layout's padding columns. Linear bytes form whole words only where the 128x4 ones do.
     sf_word = Int32(0)
-    if cutlass.const_expr(_gathers_scales(cfg)):
+    if cutlass.const_expr(_gathers_scales(cfg, cfg.sf_layout)):
         byte = sf_byte.to(Int32)
         if cutlass.const_expr(ragged):
             if g >= cfg.granules:
@@ -1061,29 +1181,29 @@ def _encode_block(cfg: cutlass.Constexpr, leaves, q_out, g, ragged: cutlass.Cons
     return codes, sf_byte, sf_word
 
 
-def _gathers_scales(cfg: KernelConfig) -> bool:
-    """Whether a column tile's first lane stores the tile's four scale bytes as one word: the row's lanes cover whole
-    tiles and the tile's bytes are one word of the layout."""
+def _gathers_scales(cfg: KernelConfig, layout: str) -> bool:
+    """Whether a column tile's first lane stores the tile's four scale bytes as one word of ``layout``: the row's lanes
+    cover whole tiles and the tile's bytes are one word of the layout (scale bytes only)."""
     TILE = SF_COL_TILE * (cfg.quant.block // cfg.vector)
-    return cfg.threads_per_row >= TILE and (cfg.sf_layout == "128x4" or (cfg.hidden // cfg.quant.block) % SF_COL_TILE == 0)
+    if not cfg.scale_table:
+        return False
+    return cfg.threads_per_row >= TILE and (layout == "128x4" or (cfg.hidden // cfg.quant.block) % SF_COL_TILE == 0)
 
 
 @cute.jit
-def _store_block_granule(cfg: cutlass.Constexpr, granule, y_ptr, y_base, q_out, q_at, sf_row, g):
-    """Store granule ``g`` of a row, ``(leaves, codes, scale byte, scale word)`` from :func:`_encode_block_granule`: Y
-    when the kernel writes it, the codes at byte ``q_at`` of Q, and the block's scale byte among the row's at
-    ``sf_row``, a column tile per word where the lanes gather it, else a byte per block from its first lane; in the
-    128x4 layout the first lane of the row's last block also zeroes the row's padding columns. Granule and column
-    indices are non-negative and their divisors powers of two, so they take shifts and masks."""
+def _store_block_granule(cfg: cutlass.Constexpr, granule, y_ptr, y_base, q_out, q_at, sf_row, g, row):
+    """Store granule ``g`` of row ``row``, ``(leaves, codes, scale byte, scale word)`` from
+    :func:`_encode_block_granule`: Y when the kernel writes it (a copy went out with the encoding), the codes at byte
+    ``q_at`` of Q, and the block's scale byte among the row's at ``sf_row`` (see :func:`_store_scale`), and with
+    ``sf_linear`` also in the linear layout; an FP32 scale from the block's first lane at the place :func:`_scale_row`
+    gives. Granule and column indices are non-negative and their divisors powers of two, so they take shifts and
+    masks."""
     V: cutlass.Constexpr = cfg.vector
     quant: cutlass.Constexpr = cfg.quant
     LPB: cutlass.Constexpr = quant.block // V
-    NB: cutlass.Constexpr = cfg.hidden // quant.block
-    TILE: cutlass.Constexpr = SF_COL_TILE * LPB
-    PC: cutlass.Constexpr = padded_sf_cols(cfg.hidden, quant.block, cfg.sf_layout)
     SHIFT: cutlass.Constexpr = LPB.bit_length() - 1
     leaves, codes, sf_byte, sf_word = granule
-    if cutlass.const_expr(cfg.store_y):
+    if cutlass.const_expr(cfg.store_y and cfg.copy_dtype == ""):
         _store_y(cfg, leaves, y_ptr, y_base, g)
     q_ptr = q_out[0]
     if cutlass.const_expr(quant.fmt == "e2m1"):
@@ -1096,37 +1216,93 @@ def _store_block_granule(cfg: cutlass.Constexpr, granule, y_ptr, y_base, q_out, 
             nvvm.store_ext(codes[0], addr)
         else:
             nvvm.store_ext(cutlass.Vector.from_elements(tuple(codes), cutlass.Uint32), addr)
-    sf = q_out[4]
     col = g >> SHIFT
-    if cutlass.const_expr(_gathers_scales(cfg)):
-        if (g & (TILE - 1)) == 0:
-            tile = cute.make_tensor(cute.recast_ptr(sf + (sf_row + _sf_col(cfg, col)), dtype=cutlass.Uint32), cute.make_layout(1))
-            tile[0] = sf_word.to(cutlass.Uint32)
-    elif (g & (LPB - 1)) == 0:
-        _store_byte(sf, sf_row + _sf_col(cfg, col), sf_byte.to(cutlass.Uint8))
-        if cutlass.const_expr(PC > NB):
-            if col == NB - 1:
-                for c in cutlass.range_constexpr(NB, PC):
-                    _store_byte(sf, sf_row + _sf_col(cfg, c), cutlass.Uint8(0))
+    if cutlass.const_expr(not cfg.scale_table):
+        if (g & (LPB - 1)) == 0:
+            _store_f32_scale(cfg, q_out[4], sf_row, col, sf_byte)
+    else:
+        _store_scale(cfg, cfg.sf_layout, q_out[4], sf_row, col, g, sf_byte, sf_word)
+        if cutlass.const_expr(cfg.sf_linear):
+            # The linear row's address is formed at each store from the row, not held across the row group's encoding
+            # beside the 128x4 offset: placements that hold a row in registers have no register to spare for it.
+            _store_scale(cfg, "linear", q_out[7] + _sf_row(cfg, row, "linear"), Int64(0), col, g, sf_byte, sf_word)
 
 
 @cute.jit
-def _sf_row(cfg: cutlass.Constexpr, row):
-    """Byte offset of the scale of block 0 of row ``row`` (non-negative): ``row * blocks`` in the linear layout; in the
-    128x4 layout ``layout.sf_offset_128x4(row, 0, padded columns)``, the row's tile and its place in each column tile."""
-    PC: cutlass.Constexpr = padded_sf_cols(cfg.hidden, cfg.quant.block, cfg.sf_layout)
+def _store_scale(cfg: cutlass.Constexpr, layout: cutlass.Constexpr, sf, sf_row, col, g, sf_byte, sf_word):
+    """Store the scale byte of block ``col`` of a row, from granule ``g``, among the row's bytes at ``sf + sf_row`` in
+    ``layout``: a column tile per word where the lanes gather it (:func:`_gathers_scales`), else a byte per block from
+    its first lane; in the 128x4 layout the first lane of the row's last block also zeroes the row's padding columns."""
+    V: cutlass.Constexpr = cfg.vector
+    quant: cutlass.Constexpr = cfg.quant
+    LPB: cutlass.Constexpr = quant.block // V
+    NB: cutlass.Constexpr = cfg.hidden // quant.block
+    TILE: cutlass.Constexpr = SF_COL_TILE * LPB
+    PC: cutlass.Constexpr = padded_sf_cols(cfg.hidden, quant.block, layout)
+    if cutlass.const_expr(_gathers_scales(cfg, layout)):
+        if (g & (TILE - 1)) == 0:
+            tile = cute.make_tensor(cute.recast_ptr(sf + (sf_row + _sf_col(layout, col)), dtype=cutlass.Uint32), cute.make_layout(1))
+            tile[0] = sf_word.to(cutlass.Uint32)
+    elif (g & (LPB - 1)) == 0:
+        _store_byte(sf, sf_row + _sf_col(layout, col), sf_byte.to(cutlass.Uint8))
+        if cutlass.const_expr(PC > NB):
+            if col == NB - 1:
+                for c in cutlass.range_constexpr(NB, PC):
+                    _store_byte(sf, sf_row + _sf_col(layout, c), cutlass.Uint8(0))
+
+
+@cute.jit
+def _scale_row(cfg: cutlass.Constexpr, row, rows):
+    """Where the FP32 scales of row ``row`` (non-negative) go, as ``(element of block 0, elements per block, padding)``:
+    ``(row * blocks, 1, 0)`` in the linear layout; in the column layout ``(row, pitch, pad)`` with ``pitch =
+    round_up(rows, SCALE_COLUMN_ALIGN)``, the stride the engine checks, and ``pad`` the padding entries below the row
+    that its scales' stores zero: ``pitch - rows`` for the launch's last row, else 0."""
+    NB: cutlass.Constexpr = cfg.hidden // cfg.quant.block
+    A: cutlass.Constexpr = SCALE_COLUMN_ALIGN
+    at = (Int64(row) * NB, 1, 0)
+    if cutlass.const_expr(cfg.sf_layout == "column"):
+        pitch = (rows + (A - 1)) & ~(A - 1)
+        pad = Int32(0)
+        if row == rows - 1:
+            pad = pitch - rows
+        at = (Int64(row), Int64(pitch), pad)
+    return at
+
+
+@cute.jit
+def _store_f32_scale(cfg: cutlass.Constexpr, sf, sf_row, col, a):
+    """Store the FP32 scale of block ``col``, of floored maximum ``a``, of the row whose scales go at ``sf_row`` (see
+    :func:`_scale_row`), and in the column layout zero the padding entries below it that ``sf_row`` names. The block's
+    first lane alone stores, so it alone divides for the scale."""
+    at, step, pad = sf_row
+    where = sf + (at + Int64(col) * step)
+    one = cute.make_tensor(where, cute.make_layout(1))
+    one[0] = fp8_1x128_scale(CuteF32, a)
+    if cutlass.const_expr(cfg.sf_layout == "column"):
+        for k in cutlass.range_constexpr(1, SCALE_COLUMN_ALIGN):
+            if k <= pad:
+                below = cute.make_tensor(where + k, cute.make_layout(1))
+                below[0] = Float32(0.0)
+
+
+@cute.jit
+def _sf_row(cfg: cutlass.Constexpr, row, layout: cutlass.Constexpr):
+    """Byte offset of the scale of block 0 of row ``row`` (non-negative) in ``layout``: ``row * blocks`` in the linear
+    layout; in the 128x4 layout ``layout.sf_offset_128x4(row, 0, padded columns)``, the row's tile and its place in each
+    column tile."""
+    PC: cutlass.Constexpr = padded_sf_cols(cfg.hidden, cfg.quant.block, layout)
     at = Int64(row) * PC
-    if cutlass.const_expr(cfg.sf_layout == "128x4"):
+    if cutlass.const_expr(layout == "128x4"):
         at = Int64(row >> 7) * (SF_ROW_TILE * PC) + Int64(((row & 31) << 4) + (((row >> 5) & 3) << 2))
     return at
 
 
 @cute.jit
-def _sf_col(cfg: cutlass.Constexpr, col):
-    """What block ``col`` (non-negative) adds to :func:`_sf_row`: ``col`` in the linear layout; in the 128x4 layout its
-    place in its column tile and the tile's 512 bytes."""
+def _sf_col(layout: cutlass.Constexpr, col):
+    """What block ``col`` (non-negative) adds to :func:`_sf_row` in ``layout``: ``col`` in the linear layout; in the
+    128x4 layout its place in its column tile and the tile's 512 bytes."""
     at = Int64(col)
-    if cutlass.const_expr(cfg.sf_layout == "128x4"):
+    if cutlass.const_expr(layout == "128x4"):
         at = Int64(((col >> 2) << 9) + (col & 3))
     return at
 
@@ -1243,13 +1419,13 @@ def _fill_scale_table(cfg: cutlass.Constexpr, table, factor, tid):
     N: cutlass.Constexpr = cfg.cta_threads
     quant: cutlass.Constexpr = cfg.quant
     terms = None
-    if cutlass.const_expr(quant.recipe == "nvfp4"):
+    if cutlass.const_expr(quant.nvfp4_chain):
         terms = nvfp4_spec.tensor_terms(CuteF32, factor)
     for k in cutlass.range_constexpr(-(-SCALE_TABLE_ENTRIES // N)):
         b = tid + k * N
         if b < SCALE_TABLE_ENTRIES:
             byte = cutlass.Vector.from_elements((cutlass.Uint8(b),), cutlass.Uint8)
-            if cutlass.const_expr(quant.recipe == "nvfp4"):
+            if cutlass.const_expr(quant.nvfp4_chain):
                 sf_d = byte.bitcast(cutlass.Float8E4M3FN)[0].to(Float32)
                 table[b] = nvfp4_spec.inv_scale(CuteF32, sf_d, None, terms)
             else:
@@ -1263,7 +1439,7 @@ def _quant_terms(cfg: cutlass.Constexpr, factor):
     ``div(1, gs)`` (``nvfp4_spec.tensor_terms``), the reciprocal ``div.rn(1, s)`` a ``mul_rcp`` applies, or for a division
     the reciprocal and whether the scale lies where :func:`_divided` may use it; otherwise None."""
     terms = None
-    if cutlass.const_expr(cfg.quant.recipe == "nvfp4"):
+    if cutlass.const_expr(cfg.quant.nvfp4_chain):
         terms = nvfp4_spec.tensor_terms(CuteF32, factor)
     elif cutlass.const_expr(cfg.quant.factor_op == "mul_rcp"):
         terms = CuteF32.div(Float32(1.0), factor)
@@ -1335,8 +1511,10 @@ def _launch(
     q_hs: Int64,
     s_addr: Int64,
     sf_addr: Int64,
+    sf_linear_addr: Optional[Int64],
     stream: cuda.CUstream,
 ):
+    # ``sf_linear_addr`` is None unless the kernel writes both scale layouts, which compiles the parameter out.
     kernel = _rmsnorm_kernel(
         cfg,
         x_addr,
@@ -1361,12 +1539,13 @@ def _launch(
         q_hs,
         s_addr,
         sf_addr,
+        sf_linear_addr,
     )
     if cutlass.const_expr(cfg.cluster > 1):
         # ``grid`` counts clusters.
-        kernel.launch(grid=(grid * cfg.cluster, 1, 1), block=(cfg.cta_threads, 1, 1), cluster=(cfg.cluster, 1, 1), stream=stream)
+        kernel.launch(grid=(grid * cfg.cluster, 1, 1), block=(cfg.cta_threads, 1, 1), cluster=(cfg.cluster, 1, 1), stream=stream, use_pdl=cfg.pdl)
     else:
-        kernel.launch(grid=(grid, 1, 1), block=(cfg.cta_threads, 1, 1), stream=stream)
+        kernel.launch(grid=(grid, 1, 1), block=(cfg.cta_threads, 1, 1), stream=stream, use_pdl=cfg.pdl)
 
 
 @dataclass(frozen=True)
@@ -1378,7 +1557,7 @@ class Compiled:
     ``residual`` and writes the sum ``h``, at token strides ``r_ld`` / ``h_ld`` and head strides ``r_hs`` / ``h_hs``. A
     config with a quantized output writes Q at ``q``, token stride ``q_ld`` and head stride ``q_hs`` (in elements), and
     reads its FP8 scale (or NVFP4 global scale) at ``scale``; one that writes only Q takes no Y. A block-scaled Q writes
-    its scale bytes at ``sf``, in the config's scale layout.
+    its scale bytes at ``sf``, in the config's scale layout, and with ``sf_linear`` also linear at ``sf_linear``.
     """
 
     launch: object
@@ -1409,6 +1588,7 @@ class Compiled:
         q_hs: Optional[int] = None,
         scale: int = 0,
         sf: int = 0,
+        sf_linear: int = 0,
     ) -> None:
         """Launch on ``rows`` rows at token strides ``x_ld`` / ``y_ld``; a kernel compiled for several heads per token
         also takes their head strides ``x_hs`` / ``y_hs``, one compiled with a residual add the residual and sum
@@ -1433,6 +1613,8 @@ class Compiled:
             raise ValueError("batch_invariant_rmsnorm: Y is passed exactly when the kernel writes it")
         if bool(sf) != (cfg.block > 0):
             raise ValueError("batch_invariant_rmsnorm: the scale bytes are passed exactly when the kernel writes a block-scaled Q")
+        if bool(sf_linear) != cfg.sf_linear:
+            raise ValueError("batch_invariant_rmsnorm: the linear scale bytes are passed exactly when the kernel writes both scale layouts")
         self.launch(
             x,
             w,
@@ -1456,6 +1638,7 @@ class Compiled:
             q_hs or 0,
             scale,
             sf,
+            sf_linear if cfg.sf_linear else None,
             cuda.CUstream(stream),
         )
 
@@ -1478,6 +1661,7 @@ def compile_config(cfg: KernelConfig, device: int) -> Compiled:
             Int64(0),
             *([Int64(cfg.hidden)] * 2),
             *([Int64(0)] * 2),
+            Int64(0) if cfg.sf_linear else None,
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
             cache_key=f"batch_invariant_rmsnorm_v3_{cfg}",
             symbol="batch_invariant_rmsnorm",
@@ -1500,10 +1684,14 @@ def build(
     quant: Optional[QuantEpilogue] = None,
     store_y: bool = True,
     sf_layout: str = "",
+    fp32_sum: bool = False,
+    copy_dtype: str = "",
+    sf_linear: bool = False,
 ):
     """The schedule and compiled launch for ``rows`` rows of ``hidden`` elements, ``heads`` rows per token, each the sum of
-    a row of X and a row of the residual with ``residual``, and with ``quant`` a quantized output (Y too with ``store_y``;
-    the scale bytes of a block-scaled one in ``sf_layout``)."""
-    schedule = select_schedule(rows, hidden, in_dtype, device, knobs, residual, quant)
-    cfg = make_config(schedule.cls, schedule.knobs, w_dtype, out_dtype, with_rstd, heads, store_y, sf_layout)
+    a row of X and a row of the residual with ``residual`` (kept in FP32 with ``fp32_sum``), and with ``quant`` a quantized
+    output (Y too with ``store_y``, in ``copy_dtype`` when set; the scale bytes of a block-scaled one in ``sf_layout``,
+    and with ``sf_linear`` also linear)."""
+    schedule = select_schedule(rows, hidden, in_dtype, device, knobs, residual, quant, fp32_sum)
+    cfg = make_config(schedule.cls, schedule.knobs, w_dtype, out_dtype, with_rstd, heads, store_y, sf_layout, copy_dtype=copy_dtype, sf_linear=sf_linear)
     return schedule, compile_config(cfg, device)

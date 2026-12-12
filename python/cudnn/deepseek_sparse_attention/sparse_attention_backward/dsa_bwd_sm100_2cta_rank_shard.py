@@ -100,6 +100,7 @@ from typing import Optional
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
+from ._dkv_writeback_sm100 import store_folded_dkv
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.cute.typing import Float32, Int32, Int64, Uint32, Uint64
@@ -1482,13 +1483,7 @@ class RankShardReduction:
                 plane += Int32(1)
             out_row = mdKV[None, seq_id, (0, 0)]
             out_column = Int32(tidx * Int32(16))
-            chunk = out_column // Int32(32) * Int32(32)
-            a0 = out_column % Int32(32) // Int32(4)
-            for b in cutlass.range_constexpr(4):
-                output_base = chunk + a0 + b * Int32(8)
-                packed01 = rank_pack_bf16x2(final_values[b], final_values[b + 4])
-                packed23 = rank_pack_bf16x2(final_values[b + 8], final_values[b + 12])
-                rank_store_bf16x4(out_row.iterator + output_base, packed01, packed23)
+            store_folded_dkv(out_row, out_column, final_values)
             seq_id += fold_grid * Int32(RANK_FOLD_ROWS)
         # dSink: warp 0 of fold CTA b folds heads b, b + grid, ... (one warp per head; CTA 0's serial
         # per-head loops outlasted the plane fold of every other CTA).
@@ -1662,34 +1657,3 @@ class RankShardReduction:
         self.fold_rank_convert_dkv(mRows, mdKV, seqlen, sum_odo, d_sink, problem_shape, chunk_size).launch(
             grid=[min(cute.ceil_div(seqlen, RANK_FOLD_ROWS), Int32(RANK_FOLD_MAX_CTAS)), 1, 1], block=[32, RANK_FOLD_ROWS, 1], stream=stream, use_pdl=True
         )
-
-
-@dsl_user_op
-def rank_pack_bf16x2(lo: Float32, hi: Float32, *, loc=None, ip=None) -> Uint32:
-    """Round two FP32 values into one BF16x2 word, low logical value first."""
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [Float32(lo).ir_value(loc=loc, ip=ip), Float32(hi).ir_value(loc=loc, ip=ip)],
-            "cvt.rn.bf16x2.f32 $0, $2, $1;",
-            "=r,f,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-        )
-    )
-
-
-@dsl_user_op
-def rank_store_bf16x4(destination: cute.Pointer, packed01: Uint32, packed23: Uint32, *, loc=None, ip=None) -> None:
-    """Store four adjacent BF16 outputs with one ordinary 64-bit store."""
-    destination_i64 = destination.toint(loc=loc, ip=ip).ir_value()
-    llvm.inline_asm(
-        None,
-        [destination_i64, Uint32(packed01).ir_value(loc=loc, ip=ip), Uint32(packed23).ir_value(loc=loc, ip=ip)],
-        "st.global.v2.b32 [$0], {$1, $2};",
-        "l,r,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-    )

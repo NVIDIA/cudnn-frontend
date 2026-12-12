@@ -1625,6 +1625,22 @@ performance number is claimed for the mode: the FP8 forced-tile GEMM at decode r
 "FP8-projection + bf16-attention mode" paragraph holds the run record) and on the SM100 development part (cc 10.0, 148 SMs, shared,
 functional only: the same cells with the gate as its own launch).
 
+**The gated O's absolute bar at the dense model's shape.** The EXTEND cells at `d_model` 5120 on the 24 / 4 geometry, page 64, with a page
+table whose physical page 0 is live (`test_fp8_proj_bf16_attention_extend_model_shape_*` in `test_block_serving_extend.py`) assert the
+suite's `atol 2e-2` on the gated O only on the elements whose oracle magnitude is below 2; from magnitude 2 on they report the count and
+the worst distance and gate nothing.  The scope follows the oracle: a block value at magnitude 2 or more over an oracle further than the
+bar below 2.0 stays in the scope and fails.  Where the oracle sits within the bar below 2.0, a block value at magnitude 2 or more is
+exempt, and reported, only as the oracle's bf16 neighbour across 2.0: on the same side of zero and at most `3 * 2^-7` away (one place of
+`[1, 2)` up to 2.0 and one place of `[2, 4)` past it: 1.9921875 against 2.015625).  Any other value there stays in the scope and fails
+(the host cells `test_model_shape_gated_o_*` pin both).  Attention rounds the softmax weights to bf16 before the product with V, so on a
+row of few keys a correct block sits up to two bf16 places from the oracle, and one place is `2^-6` in `[2, 4)` and `2^-5` from 4 on:
+two places, or a pair one place off on either side of 2.0 (`3 * 2^-7` apart), already exceed `2e-2`.  The scope is where those cells'
+draws hold the bar, not a bound of the block: an element in `[1, 2)` whose value before the gate is at magnitude 2 or more carries the
+same places through the gate and can sit `3 * 2^-7` from the oracle.  The cells draw every operand on the host, so their dataset does not
+follow the GPU's SM count.  Measured on the SM100 development part (cc 10.0, 148 SMs, shared, functional only): the cells' worst distance
+is `2^-6` in the scope and `2^-5` beyond it; their exact pins -- the pool rows, the e4m3 O, a second launch, a shorter call and the pages
+16 / 32 / 64 / 128 -- are bitwise.
+
 **Served** (each an accept cell): `kv_source="paged"` on the dense DECODE form (every route the bf16 form takes) and the packed EXTEND
 form; pages 16 / 32 / 64 / 128, every pool layout, `inplace_qkv` None / True, `fuse_norm_rope=False`, `fuse_gate` as the bf16 form
 reads it, `fuse_cache_write_small_m` None / True / False on the DECODE form, `decode_route_policy` / `decode_q_tile_max` / `max_kv_len`
@@ -1643,6 +1659,50 @@ further part lifts in the same way: the tuple gains it together with the mode's 
 **Follow-ups** (not in this change): the fused gated e4m3 store in the dense decode tile's split combine (the sparse adapter carries it;
 the dense adapter has no `out_scale` yet), the FP8 small-M GEMM arm at decode row counts, the mode over the block's own K / V (the dense
 and packed prefill forms), an e4m3 KV cache under the mode, `use_pdl=True`, `num_tokens_live`.
+
+### Serving: the stage outputs of a call (`stage_views`)
+
+`GatedAttentionBlockFwd.stage_views(workspace) -> Dict[str, torch.Tensor]` hands out the stage outputs an `execute` leaves in the
+caller's workspace, as NAMED strided views of that buffer -- what a caller needs to judge a call stage by stage (the gate, the
+quantize, the rows written through to the pools) instead of at `out` alone, without reading the block's private workspace offsets.
+Nothing is copied, allocated, launched or synchronised; a write through a view is a write into the workspace.  The layout is a fact of
+the declaration (the method answers on a declared block); the CONTENTS are those of the last `execute` of this declaration on that
+workspace, until the next one overwrites them -- one set of views stays valid across executes and shows each call's values.  A reader
+orders itself behind the execute's stream, as for `out`.
+
+Served on the paged serving forms (`kv_source="paged"` on a dense geometry, the norm in place) declared without a fusion of the
+projection or the gate (`fuse_norm_rope=False` and `fuse_gate=False`, the defaults): the EXTEND form and the DECODE form, bf16 / f16
+and the FP8-projection + bf16-attention mode.  Every view has one leading row per token of the declaration, `T = batch x seq_len`
+rows in the call's token order (EXTEND: the token capacity, packed order; DECODE: `B x S_q`, row `b x S_q + i`):
+
+| key | shape, dtype | holds | EXTEND / DECODE, bf16 / f16 | EXTEND / DECODE, the mode |
+|---|---|---|---|---|
+| `"q"` | `[T, H_q, D]` act | the Q the attention stage reads: behind the norm and the rotation the geometry declares | yes | yes |
+| `"gate"` | `[T, H_q, D]` act | the GATE band of the projection | yes | yes |
+| `"k"` | `[T, H_kv, D]` act | the K of the call's tokens behind the same norm and rotation: the rows written through to the pool | yes | yes |
+| `"v"` | `[T, H_kv, D]` act | the V of the call's tokens: the rows written through to the pool | yes | yes |
+| `"gated"` | `[T, H_q, D]` act | the gated attention output: the out projection's input where the form has no 8-bit cast | yes | yes |
+| `"gated_quantized"` | `[T, H_q, D]` e4m3 | the e4m3 cast of `"gated"` at `scale_o`: the FP8 out projection's input | absent | yes |
+
+`act` is the activation dtype.  `"q"` / `"gate"` / `"k"` / `"v"` are column bands of the projection slab (token stride `n_qkvg`, not
+contiguous); `"gated"` and `"gated_quantized"` are contiguous.  A stage a form does not keep as a readable buffer has NO key -- never
+`None`, never a stale buffer: no served form keeps the raw projection of Q / K (normed in place in the slab) or the attention output in
+front of the gate (gated in place).
+
+What the method does not promise: the values of rows the call did not serve (the pad rows of a packed call, a padded entry's rows, the
+rows past `num_tokens_live`); a view's validity for another declaration or another workspace; the kernels a call launches (the block
+states no kernel names).  `ValueError` for a workspace that is not a 1-D contiguous uint8 tensor on the block's device, starts at a
+byte of its storage or at an address the activation dtype cannot be viewed at, or is too small to hold the views (the buffer handed to
+`execute`, or a slice of it at an even byte, is served; a byte buffer borrowed at an odd address is at storage offset 0 and is
+refused by its address).  **Declined by name** (`NotImplementedError`, each naming its knob and its lift): the
+self-attention forms (`kv_source="self"`, dense or packed, with or without the write-through -- their stages live in other buffers on
+several pipelines: compact Q / K / V out of place, the caller's record under `save_for_backward`, e4m3 operands on the quantized
+pipelines), a `QsaSpec` geometry over the pools (further stages these keys do not name), `inplace_qkv=False` (the attention stage
+then reads compact copies while the slab keeps the projection in front of the norm), and the chains that fold a stage into another
+stage's kernel -- `fuse_norm_rope=True` (the projection's fork norms and rotates in its epilogue and can write the pools from there)
+and `fuse_gate=True` (the gate inside the attention stage or its split's combine).  The two fusion rows read the declaration, not
+what a part or a row count resolves it to, so a declaration is served or declined alike on every part.  Cells:
+`test_block_stage_views.py`.
 
 ### Backward
 

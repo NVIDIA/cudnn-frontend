@@ -3234,10 +3234,10 @@ def test_shared_d256_body_gate_is_wired_through_every_layer():
     assert inspect.getsource(mod._tmaldg_warp_group).count("issue_gate_load(sGate, tma_gate, bars.mb_gate_full") == 2, "both arms of the tile loop"
     kparams = inspect.signature(mod._kernel).parameters
     # the gate descriptor and the origins, then the bias / kv_mask operands appended after them
-    assert list(kparams)[-5:] == ["tma_gate_desc", "thd_origins", "kv_mask_tensor", "inv_scale_softmax", "bias_tensor"]
+    assert list(kparams)[-6:] == ["tma_gate_desc", "thd_origins", "kv_mask_tensor", "inv_scale_softmax", "bias_tensor", "o_scale"]
     assert kparams["tma_gate_desc"].default is None
     hparams = list(inspect.signature(mod._host).parameters)
-    assert hparams[-5:] == ["gate_ptr", "gate_strides", "thd_origin_ptrs", "thd_origin_specs", "stream"]
+    assert hparams[-6:] == ["gate_ptr", "gate_strides", "thd_origin_ptrs", "thd_origin_specs", "o_scale", "stream"]
     # Both slots are REQUIRED (the sm107 d256 body's convention): gate_strides is a runtime tuple slot on every rendering (the binders
     # fill zeros), and a Python default cannot stand in -- None reaches the compiled tuple slot as a type mismatch, a non-None default
     # is one the compiled-plan cache cannot carry (the cc 10.0 direct launches saw both).
@@ -8062,10 +8062,11 @@ def test_packed_sink_combine_counts_virtual_key_once(dtype_name, stats):
                 torch.cuda.current_stream().cuda_stream,
                 sinks.data_ptr(),
                 # The packed host's physical-origin slots (paged THD): compact partials carry none, so the compiled frame's two
-                # None operands, then n_batch -- the one batch the packed entry serves, as the prepared split host passes B.
+                # None operands, n_batch, then a None split_count_ptr for this fixed split count.
                 None,
                 None,
                 b,
+                None,
             )
 
         run()

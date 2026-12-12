@@ -160,7 +160,7 @@ def _runner(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2, body="swap
             source = "sm100" if body == "swap_ab" else arch
             assert api._k_mod.__file__.endswith("sm100/d256_fp8_single_q/kernel.py" if body == "d256" else f"{source}/d128_fp8_{body}/kernel.py")
             if body == "swap_ab":
-                assert api._k_mod.STAGES == 5 and api._k_mod.COLS == 8
+                assert api._k_mod.STAGES == 5 and api._k_mod.COLS == (16 if arch == "sm100" and max(d, dv) == 128 and sq * h > 8 else 8)
             assert api._amax_folded_out == (not amax)
             plans[b] = api
         api = plans[b]
@@ -266,6 +266,30 @@ def test_whole_group_swap_ab_replay_batch(h):
     actual = snapshot(run([1, 0, 2, 0]))
     for row in (1, 3):
         assert_bitwise({name: actual[name][row : row + 1] for name in names}, {name: target[name] for name in names}, f"batch row {row}")
+
+
+@pytest.mark.parametrize(
+    "dtype,out_dtype,sq,h,split",
+    [
+        (torch.float8_e4m3fn, torch.float8_e4m3fn, 2, 8, 1),
+        (torch.float8_e5m2, torch.bfloat16, 4, 4, 4),
+        (torch.float8_e4m3fn, torch.float16, 1, 16, 4),
+    ],
+    ids=["e4-e4-q2-g8", "e5-bf16-q4-g4-split4", "e4-f16-q1-g16-split4"],
+)
+def test_sixteen_live_swap_ab_replay_batch(dtype, out_dtype, sq, h, split):
+    """Nine to sixteen packed rows fill all sixteen live columns of the cc 10.0 paged D128 swap-AB body."""
+    if torch.cuda.get_device_capability() != (10, 0):
+        pytest.skip("sixteen live D128 swap-AB columns are cc 10.0 only")
+    run, _, _, _, _ = _runner(dtype, out_dtype, sq, h, 128, 128, split, True, True, False)
+    target = assert_replays(lambda: run([0]), repeats=4)
+    names = [name for name in target if name != "amax"]
+    for order in ([1, 0, 2], [0, 1, 0, 2, 3], [1] * 256 + [0] + [2] * 256):
+        actual = snapshot(run(order))
+        for row, sequence in enumerate(order):
+            if sequence == 0:
+                assert_bitwise({name: actual[name][row : row + 1] for name in names}, {name: target[name] for name in names}, f"batch row {row}")
+    run([0, 1, 2, 3, 4], capture=True)
 
 
 @pytest.mark.parametrize("dtype,out_dtype,sq,h,d,dv,split,amax,stats,log2", CASES, ids=IDS)

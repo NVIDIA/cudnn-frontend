@@ -42,9 +42,15 @@ navigation:
           - page: Attention Gate + Quantize Decode Step (SM100-class)
             path: ../../operations/attention/gate_quant_decode.md
             slug: gate_quant_decode
+          - page: Attention Gate + Row Quantize Decode Step (SM100-class)
+            path: ../../operations/attention/gate_row_quant_decode.md
+            slug: gate_row_quant_decode
           - page: Attention Preparation Decode Step (SM100-class)
             path: ../../operations/attention/attention_prepare_decode.md
             slug: attention_prepare_decode
+          - page: DeCo Attention (SM100 / SM103, experimental)
+            path: ../../operations/attention/deco_attention.md
+            slug: deco_attention
           - page: Compact GQA backward (SM107)
             path: ../../operations/attention/compact_gqa_backward.md
             slug: compact_gqa_backward
@@ -242,6 +248,9 @@ navigation:
         path: ../../operations/MoeGroupedMatmul.md
         slug: operations/MoeGroupedMatmul
         contents:
+          - page: Batch-invariant routed MoE forward
+            path: ../../operations/moe/batch_invariant_moe.md
+            slug: batch_invariant_moe
           - page: Shared-Expert Decode Pair (SM100-class)
             path: ../../operations/moe/shared_expert_decode.md
             slug: shared_expert_decode
@@ -267,6 +276,9 @@ navigation:
           - page: Add + RMSNorm + Quantize Decode Step (SM100-class)
             path: ../../operations/normalizations/add_norm_quant_decode.md
             slug: add_norm_quant_decode
+          - page: Norm Pair + Quantize Decode Step (SM100-class)
+            path: ../../operations/normalizations/norm_pair_quant_decode.md
+            slug: norm_pair_quant_decode
       - section: Pointwise and Reduction
         path: ../../operations/Pointwise.md
         slug: operations/Pointwise

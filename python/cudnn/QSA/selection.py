@@ -64,7 +64,7 @@ from typing import Optional, Sequence, Union
 
 import torch
 
-from cudnn._torch_stream import _raw_current_stream, stream_context
+from cudnn._torch_stream import _raw_current_stream, device_context, stream_context
 from cudnn._tupledict import TupleDict  # the DSL-free home of the result type (Rule 7: this module's import must not execute the DSL)
 from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error
 
@@ -258,11 +258,11 @@ def qsa_select_forward(
     """Select the ``top_k`` compressed blocks per query token (see the module docstring for the contract).
 
     Args:
-        qi: ``[T, n_heads, head_dim]`` bf16 indexer queries, THD-packed; ``n_heads`` in (4, 8, 16, 32, 64)
+        qi: ``[T, n_heads, head_dim]`` bf16 (or fp16 on SM90) indexer queries, THD-packed; ``n_heads`` in (4, 8, 16, 32, 64)
             (the groups the DSA unified scorer packs), ``head_dim == 128``. Any strides with a unit last
             stride are read in place (a column slice of a wider slab needs no copy). ``float8_e4m3fn``
             together with an e4m3 ``kbar`` selects the fp8 indexer cache arm (the module docstring).
-        kbar: ``[B, n_blocks_max, head_dim]`` bf16 (or e4m3 with an e4m3 ``qi``) compressed keys, contiguous.
+        kbar: ``[B, n_blocks_max, head_dim]`` bf16 (or fp16 on SM90, or e4m3 with an e4m3 ``qi``) compressed keys, contiguous.
         cu_seqlens_q: ``[B + 1]`` int32 CUDA prefix of the query lengths (``T == cu_seqlens_q[-1]``).
         top_k: blocks kept per token (1..2048).
         block_size: tokens per compressed block (the compression ratio), 4 for QSA.
@@ -291,7 +291,7 @@ def qsa_select_forward(
         ``TupleDict(block_ids=[T, top_k] int32, scores=[T, top_k] fp32)``.
 
     Raises:
-        NotImplementedError: a head count outside the packed groups, a device below the SM100 family, or a
+        NotImplementedError: a head count outside the packed groups, a device outside SM90 / SM100-family, or a
             CuTe DSL below the floor / without the target (the message names the version or the set).
         ValueError: a malformed input (shape, dtype, device, prefix, geometry).
     """
@@ -340,7 +340,7 @@ def qsa_select_forward(
 
     if cu_seqlens_q_scale_padded is not None:
         if not fp8:
-            raise ValueError("cu_seqlens_q_scale_padded is the e4m3 arm's padded Q scale prefix; the bf16 scorer takes none (a bf16 pair was given)")
+            raise ValueError(f"cu_seqlens_q_scale_padded is the e4m3 arm's padded Q scale prefix; the {qi.dtype} scorer takes none")
         p = cu_seqlens_q_scale_padded
         if not isinstance(p, torch.Tensor) or p.ndim != 1 or p.dtype != torch.int32 or not p.is_cuda or p.device != qi.device or p.numel() != batch + 1:
             raise ValueError(f"cu_seqlens_q_scale_padded must be a [B + 1 = {batch + 1}] int32 CUDA tensor on qi's device")
@@ -375,8 +375,30 @@ def qsa_select_forward(
     arch_problem = cutedsl_arch_requirement_error(device_cc)
     if arch_problem is not None:
         raise NotImplementedError(arch_problem)
+    if device_cc == (9, 0):
+        from ._selection_sm90 import select
+
+        return select(
+            qi,
+            kbar,
+            cu_seqlens_q,
+            topk=top_k,
+            ratio=block_size,
+            pos=q_pos0,
+            max_q=max_seqlen_q,
+            scale=head_dim**-0.5 if scale is None else scale,
+            weights=w,
+            deterministic=deterministic,
+            ids=block_ids_out,
+            scores=scores_out,
+            cand=cand_buffer,
+            offsets=cand_batch_offsets,
+            stream=stream,
+        )
     if device_cc[0] != 10:
-        raise NotImplementedError(f"qsa_select_forward runs the SM100-family indexer scorer (cc 10.x); found cc {device_cc[0]}.{device_cc[1]}")
+        raise NotImplementedError(f"qsa_select_forward requires SM90 or SM100-family (cc 10.x); found cc {device_cc[0]}.{device_cc[1]}")
+    if qi.dtype == torch.float16:
+        raise NotImplementedError("qsa_select_forward FP16 inputs are currently supported on SM90; SM100-family supports bfloat16 and float8_e4m3fn")
 
     from cudnn.deepseek_sparse_attention.indexer_forward import indexer_forward_top_k_wrapper
 
@@ -385,7 +407,7 @@ def qsa_select_forward(
     # Rule 5: the LAUNCH stream first.  Every torch operation below -- the cached constants' creation and their cross-stream ordering
     # (_cached_constant), the e4m3 arm's per-call prefix, the scorer wrapper's own work -- runs on it; stream=None is torch's current
     # stream, where the context is a no-op (recipe R1: the one stream helper, never a hand-rolled ExternalStream).
-    with stream_context(stream, qi.device):
+    with device_context(qi.device), stream_context(stream, qi.device):
         weights = w if w is not None else _constant_weights(total_q * n_heads, qi.device).view(total_q, n_heads)
         cu_seqlens_k = _padded_cu_seqlens_k(batch, n_blocks_max, qi.device)
         fp8_kwargs = {}
@@ -434,12 +456,60 @@ def qsa_select_forward(
 
 
 def _fp8_cache_arm(qi: torch.Tensor, kbar: torch.Tensor) -> bool:
-    """True for the e4m3 pair (the fp8 indexer cache), False for the bf16 pair; anything else is refused."""
-    if qi.dtype == torch.bfloat16 and kbar.dtype == torch.bfloat16:
+    """True for the e4m3 pair (the fp8 indexer cache), False for the bf16 or fp16 pair; anything else is refused."""
+    if qi.dtype == kbar.dtype and qi.dtype in (torch.bfloat16, torch.float16):
         return False
     if qi.dtype == _E4M3 and kbar.dtype == _E4M3:
         return True
-    raise ValueError(f"qi and kbar must both be bfloat16, or both float8_e4m3fn for the fp8 indexer cache; got {qi.dtype} and {kbar.dtype}")
+    raise ValueError(f"qi and kbar must both be bfloat16, both float16, or both float8_e4m3fn for the fp8 indexer cache; got {qi.dtype} and {kbar.dtype}")
+
+
+def _decode_sm90(qi, kbar, kv_lens, top_k, block_size, list_per_sequence, scale, tie_break, stream):
+    from ._selection_sm90 import select
+
+    batch, rows_per_seq, n_heads, head_dim = (int(x) for x in qi.shape)
+    n_blocks_max = int(kbar.shape[1])
+    rows = 1 if list_per_sequence else rows_per_seq
+    with torch.cuda.device(qi.device), stream_context(stream, qi.device):
+        positions, n_vis = decode_row_positions_and_counts(kv_lens, rows_per_seq, block_size, n_blocks_max, list_per_sequence=list_per_sequence)
+        positions = positions.view(batch, rows).t().clone(memory_format=torch.contiguous_format)
+        counts = n_vis.view(batch, rows).t().clone(memory_format=torch.contiguous_format)
+        cu = torch.arange(batch + 1, dtype=torch.int32, device=qi.device)
+        offsets = _padded_cu_seqlens_k(batch, n_blocks_max, qi.device).long()
+        cand = torch.empty(batch * n_blocks_max, dtype=torch.float32, device=qi.device)
+        ids = torch.empty((batch, rows, top_k), dtype=torch.int32, device=qi.device)
+        values = torch.empty((batch, rows, top_k), dtype=torch.float32, device=qi.device)
+        columns = torch.arange(n_blocks_max, device=qi.device)
+        for row in range(rows):
+            select(
+                qi[:, row],
+                kbar,
+                cu,
+                topk=top_k,
+                ratio=block_size,
+                pos=positions[row],
+                max_q=1,
+                scale=head_dim**-0.5 if scale is None else scale,
+                weights=None,
+                deterministic=tie_break == 1,
+                ids=ids[:, row],
+                scores=values[:, row],
+                cand=cand,
+                offsets=offsets,
+                stream=stream,
+                scores_only=tie_break == 2,
+            )
+            if tie_break == 2:
+                from cudnn.deepseek_sparse_attention.indexer_top_k import indexer_top_k_wrapper
+
+                live = columns[None, :] < counts[row][:, None]
+                dense = torch.where(live, cand.view(batch, n_blocks_max), float("-inf"))
+                selected = indexer_top_k_wrapper(dense, counts[row], top_k, next_n=1, return_val=True, stream=stream, tie_break=2)
+                ids[:, row].copy_(selected["indices"])
+                values[:, row].copy_(selected["values"])
+        block_lens = torch.minimum(n_vis, torch.full_like(n_vis, int(top_k)))
+    out_shape = (batch, top_k) if list_per_sequence else (batch, rows_per_seq, top_k)
+    return TupleDict(block_ids=ids.view(out_shape), block_lens=block_lens, scores=values.view(out_shape))
 
 
 # --------------------------------------------------------------------------------------------- the decode form
@@ -499,11 +569,11 @@ def qsa_select_decode_forward(
 
     Contract:
 
-    * ``qi``: ``[B, rows_per_seq, n_heads, head_dim]`` bf16, the indexer queries of this step's tokens, row ``j`` of
+    * ``qi``: ``[B, rows_per_seq, n_heads, head_dim]`` bf16 (or fp16 on SM90), the indexer queries of this step's tokens, row ``j`` of
       sequence ``b`` at position ``pos0[b] + j`` with ``pos0 = kv_lens - rows_per_seq``; ``n_heads`` in
       (4, 8, 16, 32, 64), ``head_dim == 128``. ``float8_e4m3fn`` together with an e4m3 ``kbar`` = the fp8 indexer
       cache arm (the module docstring): the dense MXFP8 scorer at its 128-row tile with all-ones scales.
-    * ``kbar``: ``[B, n_blocks_max, head_dim]`` bf16 (or e4m3 with an e4m3 ``qi``), contiguous, the compressed keys of
+    * ``kbar``: ``[B, n_blocks_max, head_dim]`` bf16 (or fp16 on SM90, or e4m3 with an e4m3 ``qi``), contiguous, the compressed keys of
       every sequence (one row per complete block; rows at or past a row's visible count are never read);
       ``n_blocks_max`` a multiple of 8 (the fp32 score rows are vector-read; size the compressed-key cache to a
       multiple-of-8 row capacity).
@@ -527,7 +597,7 @@ def qsa_select_decode_forward(
     back to the host unless ``n_blocks_per_seq`` is given (a host consistency check that reads ``kv_lens``).
 
     Raises:
-        NotImplementedError: a CuTe DSL below the floor / without the target, a device outside the SM100 family
+        NotImplementedError: a CuTe DSL below the floor / without the target, a device outside SM90 or the SM100 family
             (cc 10.x), or a head count outside the packed groups -- the message names the version or the set.
         ValueError: a malformed input (shape, dtype, device, alignment, geometry, ``top_k`` past 2048).
     """
@@ -599,13 +669,18 @@ def qsa_select_decode_forward(
     arch_problem = cutedsl_arch_requirement_error(device_cc)
     if arch_problem is not None:
         raise NotImplementedError(arch_problem)
-    if device_cc[0] != 10:
-        raise NotImplementedError(f"qsa_select_decode_forward runs the SM100-family indexer scorer (cc 10.x); found cc {device_cc[0]}.{device_cc[1]}")
-
     from cudnn.deepseek_sparse_attention.indexer_forward._support import SUPPORTED_QHEAD_PER_KV_HEAD_BF16
 
     if n_heads not in SUPPORTED_QHEAD_PER_KV_HEAD_BF16:
         raise NotImplementedError(f"qsa_select_decode_forward packs n_heads in {SUPPORTED_QHEAD_PER_KV_HEAD_BF16} indexer heads per token, got {n_heads}")
+    if device_cc == (9, 0):
+        # The batched BSHD scorer supports SM90 BF16 with >= 16 heads; FP16, 4/8 heads, and plain e4m3 use _decode_sm90.
+        if qi.dtype != torch.bfloat16 or n_heads < 16:
+            return _decode_sm90(qi, kbar, kv_lens, top_k, block_size, list_per_sequence, scale, tie_break, stream)
+    elif device_cc[0] != 10:
+        raise NotImplementedError(f"qsa_select_decode_forward requires SM90 or SM100-family (cc 10.x); found cc {device_cc[0]}.{device_cc[1]}")
+    elif qi.dtype == torch.float16:
+        raise NotImplementedError("qsa_select_decode_forward FP16 inputs are currently supported on SM90; SM100-family supports bfloat16 and float8_e4m3fn")
 
     from cudnn.deepseek_sparse_attention.indexer_forward import indexer_forward_wrapper
     from cudnn.deepseek_sparse_attention.indexer_top_k import indexer_top_k_wrapper
@@ -614,8 +689,8 @@ def qsa_select_decode_forward(
     if scale is None:
         scale = head_dim**-0.5
     rows = 1 if list_per_sequence else rows_per_seq
-    # Rule 5: every torch operation on the launch stream (the operands' device named: the context's default is the current device)
-    with torch_stream_context(stream, qi.device):
+    # Switch both device and launch stream so downstream wrappers reading current_device() see qi.device.
+    with device_context(qi.device), torch_stream_context(stream, qi.device):
         positions, n_vis = decode_row_positions_and_counts(kv_lens, rows_per_seq, block_size, n_blocks_max, list_per_sequence=list_per_sequence)
         pos0 = positions if list_per_sequence else positions[:, 0].contiguous()
         q_rows = qi if not list_per_sequence else qi[:, :1]
