@@ -22,6 +22,7 @@ _LAZY_EXPORTS = {
     "Gdn2SummaryFrostEngine": (".gdn2_engine", "Gdn2SummaryFrostEngine"),
     "KdaSummaryFrostEngine": (".kda_engine", "KdaSummaryFrostEngine"),
     "GdpSummaryFrostEngine": (".gdp_engine", "GdpSummaryFrostEngine"),
+    "GdpStepFrostEngine": (".gdp_engine", "GdpStepFrostEngine"),
     "Mamba2FrostEngine": (".mamba2_engine", "Mamba2FrostEngine"),
     "Mamba2SummaryFrostEngine": (".mamba2_engine", "Mamba2SummaryFrostEngine"),
     "GdnDecodeFused": (".gdn_decode_fused", "GdnDecodeFused"),

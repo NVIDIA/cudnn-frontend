@@ -18,9 +18,11 @@ fp32 `[rows, 1]`, one scale per row. A consumer reads `code * scale`. Compute ca
 
 It is a decode-step entry. Its neighbours quantize differently and are not the same operation:
 
-- [`cudnn.AttentionGateQuantDecode`](/operations/Attention/gate_quant_decode) and the FP8 form of
-  [`cudnn.AddNormQuantDecode`](/operations/Normalizations/add_norm_quant_decode) quantize under ONE static scale the caller
-  passes; this entry computes a scale per row from the row itself and returns it.
+- [`cudnn.AttentionGateQuantDecode`](/operations/Attention/gate_quant_decode) and the static FP8 form of
+  [`cudnn.AddNormQuantDecode`](/operations/Normalizations/add_norm_quant_decode) (`quant="e4m3_static"`) quantize under ONE
+  static scale the caller passes; this entry computes a scale per row from the row itself and returns it. The per-row FP8
+  form of that entry (`quant="e4m3_row"`) does follow the rule above, with one fp32 scale per row, but on its own
+  normalized bf16 values and in the launch that forms them, not on a slab it is given.
 - [`cudnn.RowQuantizeFp4Decode`](/operations/BlockScaling/row_quantize_fp4_decode) writes 4-bit codes with one block scale per
   sixteen elements under a global scale.
 
