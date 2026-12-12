@@ -583,7 +583,7 @@ class SparseAttentionBackward(APIBase):
         128-bit selection bitmaps per KV row and query wave. An explicit
         logical cluster size 4, 8, 16, 32, or 64 instead uses 32, 16, 8, 4, or
         2 FP32 planes respectively, followed by packed relay-mask rows. The
-        ordinary two-CTA plan with direct FP32 deposits needs only
+        ordinary SM90 and two-CTA plans with direct FP32 deposits need only
         the LSE/OdO statistics workspace. The returned size is authoritative
         for this plan. ``execute()`` accepts a larger contiguous uint8 buffer on
         the plan device but never allocates one.
@@ -608,6 +608,8 @@ class SparseAttentionBackward(APIBase):
                 deterministic=self.deterministic,
                 deterministic_relay_cluster_size=self._sm90_deterministic_relay_cluster_size,
                 deterministic_dkv_mode=self._dkv_mode,
+                max_topk=self.topk_idxs_desc.shape[1],
+                dkv_dtype=self._dkv_dtype,
             )
         launch_pairs = None
         if self.deterministic and self._backend in _iface_d576.BACKENDS:

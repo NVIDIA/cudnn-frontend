@@ -7767,8 +7767,8 @@ CUDA 13 framework.
 
 | Extension | `CUDA_VERSION` | Passed | Failed | Skipped |
 | --- | --- | ---: | ---: | ---: |
-| `_cutlass_ir.cu12.cpython-312-x86_64-linux-gnu.so` | 12.9 | 39 | 0 | 12 |
-| `_cutlass_ir.cu13.cpython-312-x86_64-linux-gnu.so` | 13.4 | 47 | 0 | 4 |
+| `_cutlass_ir.cu12.cpython-312-x86_64-linux-gnu.so` | 12.9 | 43 | 0 | 12 |
+| `_cutlass_ir.cu13.cpython-312-x86_64-linux-gnu.so` | 13.4 | 51 | 0 | 4 |
 
 From `test/python`, run in each compiler environment with fresh caches.
 For strict comparison on the recorded CUDA 13.4 runtime, first set
@@ -7782,13 +7782,22 @@ bwd="$d/test_DSA_sparse_attention_backward.py"
 det="$d/test_DSA_determinism.py"
 cases="fp32_dkv_writeback or fp32_dkv_full_tiles or fp32_dkv_captured_plan or TestSM90FP32DKV"
 cases="$cases or sm90_deterministic_compile_cache_reuses_runtime_extents or sm90_execute_allocates_nothing"
-python -m pytest "$bwd" "$det" -k "$cases" -rs -m L0 -q --tb=short --disable-warnings --maxfail=2
+cases="$cases or sm90_direct_fp32_dkv or sm90_fp32_dkv_dispatch"
+python -m pytest "$bwd" "$det" -k "$cases" -rs -m L0 -q --tb=short --disable-warnings --maxfail=3
 ```
 
 Both runs passed 36 writeback, full-tile and graph cases and three cache
 and allocation checks. Four cases require SM100/SM103 adaptive pairing or
 chain relay. SM90 plans warm up once before capture. The writeback cases
 sum two head contributions to an exact midpoint lost on a narrow store.
+
+The direct FP32 path adds four passes per compiler to the results on
+`51eb9e7dc`. Two tests check exact collisions at the last unpadded KV row
+and capture the warmed plan with an offset destination. Two switch between
+scratch and direct output by changing only the KV length, check all three
+gradients against autograd, and reject a short workspace before clearing
+the output. Ordinary backward uses atomics and has no replay guarantee.
+Deterministic plans keep their existing reduction and goldens.
 
 All eight `TestSM90FP32DKV` cases require the SM90 forward kernel, which
 declines the CUDA 12 compiler before JIT. On CUDA 13.4, both `records` and

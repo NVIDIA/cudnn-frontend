@@ -4782,9 +4782,20 @@ def test_DSA_sparse_attention_backward_fp32_dkv_writeback(dim, heads, topk, poli
 def test_DSA_sparse_attention_backward_direct_fp32_dkv(sq, dim, heads, topk):
     """Check every permuted column, colliding queries and cold graph replay with stats-only scratch."""
     _require_h128_two_cta()
+    _check_direct_fp32_dkv(sq, max(topk, 64 * sq) + 1, dim, heads, topk)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("dim,heads", [(512, 64), (576, 128)])
+def test_DSA_sparse_attention_backward_sm90_direct_fp32_dkv(dim, heads):
+    """Exercise both head tiles, the last unpadded row and a scalar-aligned graph binding."""
+    _require_sm90()
+    _check_direct_fp32_dkv(3, 32769, dim, heads, 128, sm90=True)
+
+
+def _check_direct_fp32_dkv(sq, skv, dim, heads, topk, *, sm90=False):
     from cudnn import DSA
 
-    skv = max(topk, 64 * sq) + 1
     dtype = torch.bfloat16
     q = torch.zeros((sq, heads, dim), device="cuda", dtype=dtype)
     q[:, :, -1] = 1
@@ -4803,6 +4814,8 @@ def test_DSA_sparse_attention_backward_direct_fp32_dkv(sq, dim, heads, topk):
     indices[:, 0] = 0
     indices[1:3, 0] = -1
     indices[1, topk // 2 - 1] = indices[2, -1] = skv - 1
+    if sm90:
+        indices[2, 0] = skv  # Out-of-range active slot before the valid last row.
     lengths = torch.ones(sq, device="cuda", dtype=torch.int32)
     lengths[1] = topk // 2
     lengths[2] = topk
@@ -4821,6 +4834,12 @@ def test_DSA_sparse_attention_backward_direct_fp32_dkv(sq, dim, heads, topk):
     expected[0, :512] = (pattern + 1 / 256) / 2
     expected[0, -1] += (1 + 1 / 256) / 4
     expected[-1] = 2 * expected[0]
+    if sm90:
+        # Warm on an aligned destination, then rebind the same plan at a scalar offset.
+        plan.execute(*inputs, dq, dkv, d_sink=dsink, workspace=scratch, topk_length=lengths)
+        torch.testing.assert_close(dkv, expected, rtol=0, atol=0)
+        storage = torch.full((dkv.numel() + 2,), -99, dtype=torch.float32, device="cuda")
+        dkv = storage[1:-1].view_as(dkv)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         plan.execute(*inputs, dq, dkv, d_sink=dsink, workspace=scratch, topk_length=lengths, softmax_scale=1.0)
@@ -4834,6 +4853,26 @@ def test_DSA_sparse_attention_backward_direct_fp32_dkv(sq, dim, heads, topk):
         expected_sink[0] = -sign * 0.75
         expected_sink[-1] = -sign * 0.75 / 256
         torch.testing.assert_close(dsink, expected_sink, rtol=0, atol=0)
+    if sm90:
+        assert storage[0].item() == storage[-1].item() == -99
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=576)
+@pytest.mark.parametrize("dim,dtype", [(512, torch.float16), (576, torch.bfloat16)])
+def test_DSA_sparse_attention_backward_sm90_fp32_dkv_dispatch(dim, dtype):
+    """Changing just the KV extent can switch the main kernel's output column order."""
+    _require_sm90()
+    for skv, direct in ((256, False), (32769, True)):
+        plan, inputs, outputs, lengths, scale, workspace = _plan_case(64, dim, 128, s_kv=skv, dtype=dtype, has_topk_length=True, dkv_dtype=torch.float32)
+        dq, dkv, ds = outputs
+        assert (workspace.numel() < dkv.nbytes) == direct
+        if direct:
+            dkv.fill_(float("nan"))
+            with pytest.raises(ValueError, match="workspace"):
+                plan.execute(*inputs, dq, dkv, topk_length=lengths, workspace=workspace[:-1], d_sink=ds)
+            assert torch.isnan(dkv).all()
+        _assert_execute_allocates_nothing_and_never_synchronizes(plan, inputs, outputs, lengths, scale, workspace)
 
 
 @pytest.mark.L0

@@ -1034,6 +1034,8 @@ for replay, batch-invariance, and stress-test results.
   at H64 with BF16 D512 or FP16 D576. The output dtype preserves the selected
   accumulation order. Moving a sequence can change which planes receive its
   dKV contributions and which lanes reduce its shared dSink.
+  Only ordinary backward can accumulate directly into the FP32 output.
+  Its atomic updates have no guaranteed order.
 - On SM100/SM103, `deterministic_dkv_mode` selects the sparse attention
   backward dKV storage: `'records'` (default; conflict-rank storage where it
   fits the shard, relay or private-plane layout, that layout elsewhere),

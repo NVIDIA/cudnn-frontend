@@ -653,6 +653,7 @@ class FlashAttentionDSABackwardSm90:
         emit_cli_target: bool = False,
         physical_relay_cluster_size: Optional[int] = None,
         conflict_rank_phases: int = 2,
+        direct_dkv: bool = False,
     ):
         """Specialize the Hopper backward kernel and optional deterministic relay."""
         self.dtype = dtype
@@ -680,6 +681,7 @@ class FlashAttentionDSABackwardSm90:
         self.have_topk_length = have_topk_length
         self.max_topk = max_topk
         self.emit_cli_target = emit_cli_target
+        self.direct_dkv = direct_dkv
         self.deterministic = deterministic
         self.conflict_rank = conflict_rank
         self.num_dkv_shards = num_dkv_shards
@@ -1956,10 +1958,9 @@ class FlashAttentionDSABackwardSm90:
         return Float32(arith.select(is_valid.ir_value(), probability.ir_value(), zero.ir_value()))
 
     # Scatter AtomicAdd — write dKV accumulator fragment to
-    # per-row interleaved fake-col layout in gmem indexed by topK_idx,
-    # using float4 atomics that cover full 128-byte lines.
+    # interleaved scratch or directly to the caller's FP32 output.
     #
-    # Interleaved layout per row (hdim_chunk=64):
+    # Interleaved scratch layout per row (hdim_chunk=64):
     #   Per N-tile group (4 ranks × 4 values = 16 f32):
     #     [rank0: 4 vals][rank1: 4 vals][rank2: 4 vals][rank3: 4 vals]
     #   Repeated for 4 N-tiles → 64 values per row.
@@ -1985,7 +1986,7 @@ class FlashAttentionDSABackwardSm90:
         thr_mma: cute.TiledMma,  # thread's MMA slice
         tidx: Int32,
     ):
-        """Scatter acc to dKVAccum rows via topK_idx with full-line float4 atomics.
+        """Scatter to interleaved scratch or logical FP32 columns via topK_idx.
 
         Interleaved fake-col addressing:
           fake_pos = (c4 * 4_ranks + rank) * 4 + (c % 4)
@@ -2006,9 +2007,13 @@ class FlashAttentionDSABackwardSm90:
         rank = tidx % 4
         row_parity = tScDKV_mn[0, 0][0] % 2
         is_even_row = row_parity == 0
-        # Lane offset of the N-tile half (row_parity ^ i): i = 1 flips bit 4 of row_parity * 16 + rank * 4, which ptxas
-        # can rematerialize from the i = 0 offset instead of keeping a second lane constant live.
-        lane_off = row_parity * 16 + rank * 4
+        # Flipping bit 4 selects the partner's N-tile half for either column order.
+        if const_expr(self.direct_dkv):
+            # Adjacent ranks own [0,1,8,9] and [2,3,10,11]. Exchange their middle
+            # pairs to deposit contiguous quads at columns 0 and 8 (4 and 12 for ranks 2 and 3).
+            lane_off = row_parity * 16 + (rank // 2) * 4 + (rank % 2) * 8
+        else:
+            lane_off = row_parity * 16 + rank * 4
 
         for r in cutlass.range_constexpr(nrow):
             # Pair (2p, 2p + 1) holding fragment row r: for row 2p + i this lane
@@ -2045,8 +2050,23 @@ class FlashAttentionDSABackwardSm90:
                     pair_vals[0].append(lo if is_even_row else other)
                     pair_vals[1].append(other if is_even_row else lo)
                 for i in cutlass.range_constexpr(2):
-                    # Keep FP32 accumulator lines at evict_last relative to the gathered KV and Q/dO lines.
-                    red_add_fp32x4(*pair_vals[i], pair_ptr[i] + line * 32, pair_is_valid[i], l2_cache_hint="evict_last")
+                    ptr = pair_ptr[i] + line * 32
+                    if const_expr(self.direct_dkv):
+                        # All lanes must exchange values before testing the destination row.
+                        v = pair_vals[i]
+                        even = rank % 2 == 0
+                        a = cute.arch.shuffle_sync_bfly(v[2] if even else v[0], offset=1)
+                        b = cute.arch.shuffle_sync_bfly(v[3] if even else v[1], offset=1)
+                        quad = (v[0] if even else a, v[1] if even else b, a if even else v[2], b if even else v[3])
+                        # A contiguous output can be rebound at a one-element storage offset.
+                        if (mdKVaccum_cur.iterator.toint() & 15) == 0:
+                            red_add_fp32x4(*quad, ptr, pair_is_valid[i], l2_cache_hint="evict_last")
+                        elif pair_is_valid[i]:
+                            for j in cutlass.range_constexpr(4):
+                                atomic_add_fp32(quad[j], ptr + j)
+                    else:
+                        # Keep FP32 accumulator lines at evict_last relative to the gathered KV and Q/dO lines.
+                        red_add_fp32x4(*pair_vals[i], ptr, pair_is_valid[i], l2_cache_hint="evict_last")
 
     @cute.jit
     def _gather_kv_block(
