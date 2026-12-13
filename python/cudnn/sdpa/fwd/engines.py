@@ -3857,13 +3857,12 @@ def _sm100_small_half_specs():
         cgas_by_d_shape=(),
         tile_ns_by_d_shape=(),
     )
-    # The batch-invariant class's D128 prefill placement on this body: dense, padded, THD or paged queries over half K/V,
-    # fused only; _sm100_bi_multi_q_owner.mismatch holds the rest.
-    d128 = frozenset({(128, 128)})
+    # The batch-invariant class's prefill placement on this body (D128; D64 in the prefill-optimized class): dense, padded,
+    # THD or paged queries over half K/V, fused only; _sm100_bi_multi_q_owner.mismatch holds the rest.
     bi_multi_q = replace(
         multi_q,
         implementation=_sm100_bi_multi_q_owner.NAME,
-        d_shapes=d128,
+        d_shapes=frozenset({(128, 128), (64, 64)}),
         d_pad_multiple=0,
         dynamic_scale=frozenset(),  # the class needs a positive scale, known at build
         zero_scale=False,
@@ -6976,20 +6975,21 @@ def _sm90_specs():
     specs.append(
         EngineSpec(_sm90_bi_owner.NAME, bi, partial(_sm90_bi_owner.lower, lower_impl=partial(lower_dsl_prefill, api_type=_SM90), knob_type=SdpaFwdKnobs))
     )
-    # Per-tensor FP8 on the D128 multi-Q body: dense uniform lengths, FP8 or half O, Stats optional, Amax_O.
+    from cudnn.sdpa.fwd.config_sm90 import FP8_KV_TILES
+
+    # Per-tensor FP8 on the multi-Q body at D64, D128 and D256 (THD and per-sequence lengths at D128 only; fp8_graph_decline):
+    # FP8 or half O, Stats optional, Amax_O.
     d128 = next(spec.capabilities for spec in specs if spec.name == _sm90_d128_owner.NAME)
     fp8 = replace(
         d128,
         implementation=_sm90_d128_fp8_owner.NAME,
-        d_shapes=frozenset({(128, 128)}),
+        d_shapes=frozenset(FP8_KV_TILES),
         dtypes=frozenset({cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2}),
         out_dtypes=frozenset({cudnn.data_type.HALF, cudnn.data_type.BFLOAT16, cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2}),
         is_fp8=True,
         tile_ns=frozenset(_sm90_d128_fp8_owner.KV_TILES),
-        tile_ns_by_d_shape=(),
-        thd=False,
-        cu_seq_len=False,
-        padded=False,
+        tile_ns_by_d_shape=tuple((shape, frozenset(tiles)) for shape, tiles in FP8_KV_TILES.items()),
+        paged_kv=True,
         bias=False,
         bias_io_dtype_only=False,
         zero_scale=False,
