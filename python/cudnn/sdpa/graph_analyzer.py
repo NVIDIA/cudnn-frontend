@@ -491,6 +491,9 @@ class SdpaGraphFacts:
     paged_pool_counts: tuple[int, int] = (0, 0)  # independent K/V physical page capacities
     # The graph requests the BATCH_INVARIANT numerical note: only a batch-invariant row may serve it.
     batch_invariant: bool = False
+    # Which batch-invariant class (BI_CLASSES), set with batch_invariant: the sdpa op attribute ``batch_invariant``, or
+    # "decode_optimized" when only the note is requested. The classes compute different bits.
+    bi_class: Optional[str] = None
     # The per-row key mask (the python-only ``key_mask`` input of ``sdpa``): int32 keep words ``(B, 1, S_q, W)``, row ``(b, s)``
     # sees key ``k`` iff bit ``k % 32`` of word ``k // 32`` is set, ANDed with padding, window and causal; ``W`` covers the KV
     # walk in whole 128-key tiles.  Judged by the rows that fold it (``Capabilities.key_mask``).
@@ -498,6 +501,11 @@ class SdpaGraphFacts:
     key_mask_t: Any = None
     key_mask_dim: tuple = ()
     key_mask_stride: tuple = ()
+
+    def __post_init__(self):
+        # Facts built directly with batch_invariant=True (not by the analyzer) name the default class.
+        if self.batch_invariant and self.bi_class is None:
+            object.__setattr__(self, "bi_class", "decode_optimized")
 
     @property
     def band(self) -> "band.BandFacts":
@@ -1176,6 +1184,14 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
     )
 
 
+# The batch-invariant classes. A deployment uses one: their bits differ. decode_optimized folds each row in absolute
+# 512-key chunks, so a decode step can split its cache over CTAs; prefill_optimized folds every key tile of a row in one
+# pass (no KV split), which keeps O on chip in the prefill bodies.
+BI_DECODE_OPTIMIZED = "decode_optimized"
+BI_PREFILL_OPTIMIZED = "prefill_optimized"
+BI_CLASSES = (BI_DECODE_OPTIMIZED, BI_PREFILL_OPTIMIZED)
+
+
 def _as_bool_flag(value):
     """A bool-valued op attribute as Python bool: bool, numpy bool (``numpy.bool_`` -- named ``bool`` on numpy 2),
     or the 0 / 1 a config file carries.  None for None and for anything else (the caller reports the latter)."""
@@ -1236,9 +1252,18 @@ def analyze(graph: "cudnn.pygraph") -> Optional[SdpaGraphFacts]:
     if getattr(graph, "is_cuda_graph_replay_expected", False):
         facts = replace(facts, cuda_graph_replay=True)
     if getattr(graph, "_requires_batch_invariant", False):
-        facts = replace(facts, batch_invariant=True)
+        facts = replace(facts, batch_invariant=True, bi_class=BI_DECODE_OPTIMIZED)
     if facts.invalid is not None:
         return facts
+    # sdpa(..., batch_invariant=...): the class, a python-only op attribute; the builder also requests the note.
+    bi_requested = node.params.get("batch_invariant")
+    if bi_requested is not None and bi_requested is not False:
+        bi_class = BI_DECODE_OPTIMIZED if bi_requested is True else bi_requested
+        if bi_class not in BI_CLASSES:
+            return replace(facts, invalid=f"cudnn.sdpa: batch_invariant must be True, False or one of {BI_CLASSES}; got {bi_requested!r}")
+        if facts.is_backward and bi_class != BI_DECODE_OPTIMIZED:
+            return replace(facts, invalid=f"cudnn.sdpa_backward: batch_invariant={bi_class!r} is a forward class")
+        facts = replace(facts, batch_invariant=True, bi_class=bi_class)
     facts = _own_block_fact(node, facts)
     if facts.invalid is not None:
         return facts

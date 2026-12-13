@@ -83,6 +83,7 @@ class Geometry:
     knobs: Knobs
     total_clusters: int
     resident_clusters: int
+    b_prefetch_tiles: int = 0  # the bf16 kernel's early release and weight L2 prefetch (BlockGemm.b_prefetch_tiles)
 
 
 @lru_cache(maxsize=None)
@@ -176,4 +177,6 @@ def _schedule_for_profile(m, n, k, b_major, in_fmt, batch, part, sm_count, l2, c
     slow_axis = clusters_m if knobs.raster_along == "m" else clusters_n
     if max(total * size, total - 1 + advance, slow_axis * knobs.swizzle_size) >= 2**31:
         raise NotImplementedError("batch_invariant_gemm matrix geometry exceeds the persistent scheduler's int32 counters")
-    return Geometry(fmt, chunks, knobs, total, resident)
+    workspace_split = chunks > 1 and not knobs.cta_chunks and knobs.cluster_k == 1
+    b_prefetch = part.decode_b_prefetch_tiles if fmt == "bf16" and m <= DECODE_M and not workspace_split else 0
+    return Geometry(fmt, chunks, knobs, total, resident, b_prefetch)

@@ -12,6 +12,8 @@ thread (so a cell sees every lane).
 * ``frost_rowwise_sum_probe``: ``block_reduce(x, lane, warp, slots, warps, kind="sum", order=...)``.  Under ``swapped`` the probe
   hands the primitive ``(warp, lane)`` in place of ``(lane, warp)`` -- the negative control of the sum cell; it then allocates 32
   slot words, because the swapped call indexes the slots by lane.
+* ``frost_rowwise_sum_pair_probe``: ``block_reduce((first, second), ..., kind="sum_pair", order="ascending")`` -- two values per
+  thread, both totals stored by every thread.
 * ``frost_rowwise_max_probe``: ``block_reduce(|x|, ..., kind="max", order=None)``; with ``magnitude`` off the value is ``x``
   itself, sign and all (the maximum of signed values, where the lanes past the warp count must hold the identity ``-inf``).
 * ``frost_rowwise_max_index_probe``: ``block_reduce((x, index), ..., kind="max_index", order=None, index_limit=...)`` with the
@@ -99,6 +101,22 @@ frost_rowwise_sum_probe.set_name_prefix("cudnn")
 
 
 @cute.kernel
+def frost_rowwise_sum_pair_probe(first: cute.Tensor, second: cute.Tensor, first_total: cute.Tensor, second_total: cute.Tensor, warps: cutlass.Constexpr[int]):
+    tid, _, _ = cute.arch.thread_idx()
+    row, _, _ = cute.arch.block_idx()
+    lane = tid % WARP
+    warp = tid // WARP
+    slots = cutlass.memory.SmemAllocator().allocate_tensor(F32, cute.make_layout(slot_words("sum_pair", warps)), byte_alignment=16)
+    i = row * (WARP * warps) + tid
+    total_first, total_second = block_reduce((first[i], second[i]), lane, warp, slots, warps, kind="sum_pair", order="ascending")
+    first_total[i] = total_first
+    second_total[i] = total_second
+
+
+frost_rowwise_sum_pair_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+
+
+@cute.kernel
 def frost_rowwise_max_probe(x: cute.Tensor, y: cute.Tensor, warps: cutlass.Constexpr[int], arm: cutlass.Constexpr[str], magnitude: cutlass.Constexpr[bool]):
     tid, _, _ = cute.arch.thread_idx()
     row, _, _ = cute.arch.block_idx()
@@ -148,6 +166,19 @@ def _launch_sum(
     stream: cuda.CUstream,
 ):
     frost_rowwise_sum_probe(x, y, warps, order, swapped).launch(grid=(rows, 1, 1), block=(WARP * warps, 1, 1), stream=stream)
+
+
+@cute.jit
+def _launch_sum_pair(
+    first: cute.Tensor,
+    second: cute.Tensor,
+    first_total: cute.Tensor,
+    second_total: cute.Tensor,
+    warps: cutlass.Constexpr[int],
+    rows: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    frost_rowwise_sum_pair_probe(first, second, first_total, second_total, warps).launch(grid=(rows, 1, 1), block=(WARP * warps, 1, 1), stream=stream)
 
 
 @cute.jit
@@ -261,6 +292,13 @@ def run_sum(x, warps, order, *, swapped=False):
     y = torch.full_like(x, float("nan"))
     _run("sum", _launch_sum, (x.view(-1), y.view(-1)), (warps, order, swapped), x.shape[0])
     return y
+
+
+def run_sum_pair(first, second, warps):
+    """The two block totals as EVERY thread holds them: two ``[rows, 32 * warps]`` fp32 for ``first`` and ``second`` of that shape."""
+    first_total, second_total = torch.full_like(first, float("nan")), torch.full_like(second, float("nan"))
+    _run("sum_pair", _launch_sum_pair, (first.view(-1), second.view(-1), first_total.view(-1), second_total.view(-1)), (warps,), first.shape[0])
+    return first_total, second_total
 
 
 def run_max(x, warps, *, shuffle=False, signed=False):
@@ -470,6 +508,7 @@ RENDERS += [
     ("sum_descending_w4", "sum", (4, "descending", False), False),
     ("sum_descending_w32", "sum", (32, "descending", False), False),
 ]
+RENDERS += [("sum_pair_ascending_w20", "sum_pair", (20,), False)]
 
 # PTX statements the rendering cell counts: exact opcode tokens, and the two families counted by prefix.
 PTX_EXACT = (
@@ -540,6 +579,8 @@ if __name__ == "__main__":
     def args_of(kind, const):
         if kind == "sum":
             return _launch_sum, [fake(), fake(), *const, cutlass.Int32(1)]
+        if kind == "sum_pair":
+            return _launch_sum_pair, [fake(), fake(), fake(), fake(), *const, cutlass.Int32(1)]
         if kind == "max":
             return _launch_max, [fake(), fake(), *const, cutlass.Int32(1)]
         if kind == "max_index":

@@ -331,6 +331,55 @@ def test_the_report_of_a_run_whose_steps_are_replays():
     assert perf.REPLAYED_TRACED == 16 and "gpu_busy_replayed" in perf.DEFINITIONS
 
 
+def test_the_report_of_a_replayed_run_names_what_only_a_recording_holds():
+    """A recorded step may hold launches that the traced step -- launched from Python, the per-kernel table's -- does not:
+    what a row of the plan states that only a recording holds (``protocol.recorded_step.recording_only`` of the file),
+    and the step's own tail.  The screen says so in a line under the table's note, with the counts and the names, so
+    that the table's launches and that line are the launches of the ``step`` line -- the recorded sequence's.  Where
+    the installation does not state the sequence (no ``held``) the line names the stated launches alone.  A run whose
+    rows state none, a file without the field and a run launched from Python print the table as they did."""
+    from model_samples import perf
+
+    what = "the fill of the reader tickets of cudnn.GdnDecodeFused"
+    held = {"launches": 27, "held": 19, "lookup": 1, "recording_only": 1, "token_choice": 2, "copies": 1, "updates": 3}
+    data = _checkpoint_form(
+        record={"class": "controlled", "reasons": []},
+        protocol={**_data()["protocol"], "launch_path": "captured", "launch_path_reason": None},
+        checks={**_data()["checks"], "recorded_step": "PASS", "recomputed_steps": 314},
+    )
+    data["traced"]["replayed"] = {"steps": 16, "first_position": 58, "last_position": 73, "launches": 27, "gpu_busy_ms": 4.25, "reason": None, "per_step": {}}
+    data["statistics"]["launch_overhead"].update(value=None, reason="not formed: a replayed step has no launch path from Python between its blocks")
+    data["statistics"]["gpu_busy_replayed"].update(value=4.25, reason=None)
+    plain = perf.screen(data)
+    data["protocol"]["recorded_step"] = {"launches": 27, "held": held, "block_launches_planned": 20, "recording_only": [{"what": what, "launches": 1}]}
+    lines = perf.screen(data)
+    assert all(len(line) <= perf.WIDTH for line in lines), [line for line in lines if len(line) > perf.WIDTH]
+    note = lines.index("  " + perf.FROM_PYTHON)
+    assert _line(lines, "step   ").endswith("ms: one replay of 27 launches and one host read")
+    assert lines[note + 1 : note + 3] == [
+        "  a replayed step also holds 5 launches that no row here has: 1 that only a recording holds (the fill of the",
+        "  reader tickets of cudnn.GdnDecodeFused), 1 copy of the chosen ids and 3 position updates",
+    ] and lines[note + 3].startswith("  us/launch ")
+    assert held["launches"] - 5 == held["held"] + held["lookup"] + held["token_choice"], "the line and the step launched from Python are the 27"
+    assert [line for line in lines if line not in lines[note + 1 : note + 3]] == plain, "nothing else of the screen moves"
+    table = data["per_kernel"]
+    several = [{"what": what, "launches": 1}, {"what": "the fill of a second scratch", "launches": 2}, {"what": what, "launches": 1}]
+    assert perf._kernel_lines(table, "", {"recording_only": several, "held": {**held, "recording_only": 4}})[2:5] == [
+        "  a replayed step also holds 8 launches that no row here has: 4 that only a recording holds (the fill of the",
+        "  reader tickets of cudnn.GdnDecodeFused, the fill of a second scratch), 1 copy of the chosen ids and 3",
+        "  position updates",
+    ]
+    assert perf._kernel_lines(table, "", {"recording_only": several, "held": None})[2:4] == [  # an installation that does not state the sequence
+        "  a replayed step also holds 4 launches that only a recording holds: the fill of the reader tickets of",
+        "  cudnn.GdnDecodeFused, the fill of a second scratch",
+    ]
+    assert perf._kernel_lines(table, "") == perf._kernel_lines(table, "", {}) and not any("only a recording" in line for line in perf._kernel_lines(table, ""))
+    for none in ({**data["protocol"]["recorded_step"], "recording_only": []}, {"launches": 27, "held": held, "block_launches_planned": 20}, None):
+        data["protocol"]["recorded_step"] = none  # no row states one; a file written before the field; a run that names no recorded step
+        assert perf.screen(data) == plain
+    assert not any("only a recording" in line for line in perf.screen(_checkpoint_form())), "a run launched from Python has no recorded step"
+
+
 # ---------------------------------------------------------------------------------------------- a session on the CPU, stand-in providers
 def _tiny_model():
     from model_samples.qwen_dense import Geometry, QwenDense

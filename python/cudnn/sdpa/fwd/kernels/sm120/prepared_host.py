@@ -12,6 +12,7 @@ from cudnn.frost.compiled_cache import compile_cached
 from cudnn.sdpa.fwd.kernels._common_blackwell import _bshd
 from cudnn.sdpa.fwd.kernels._quantized import _reset_amax_kernel, _unscale_amax_kernel
 from cudnn.frost.tile_dsl.thd import THD_WORK_META_WORDS
+from cudnn.sdpa.fwd.kernels.sm100.split_combine import _launch_packed
 
 
 @cute.jit
@@ -43,8 +44,12 @@ def _operands(
     persistent_ctas: cutlass.Constexpr[int],
     thd_max_sq: cutlass.Constexpr[int],
     thd_origin_caps=None,
+    split_partials: cutlass.Constexpr[bool] = False,
 ):
-    """The binder validates runtime geometry; head counts and dimensions are plan constants."""
+    """The binder validates runtime geometry; head counts and dimensions are plan constants.
+
+    ``split_partials`` (THD split only): O and Stats are the compact ``[split, token, head]`` partial
+    slabs at the packed prefix, ``problem_size``'s token capacity long."""
     b, _, _, sq, skv, _ = problem_size
     q_extent = sq
     k_extent = skv
@@ -60,10 +65,15 @@ def _operands(
     kv_packed = kernel.thd_varlen and not getattr(kernel, "page_size", 0)
     k = _bshd(k_ptr, b, k_extent, kh, d_qk, k_strides, kv_packed)
     v = _bshd(v_ptr, b, v_extent, kh, d_v, v_strides, kv_packed)
-    o = _bshd(o_ptr, b * kernel.split_kv, o_extent, qh, d_v // (2 if getattr(kernel, "o_block_scale", 0) == 16 else 1), o_strides, kernel.thd_varlen)
+    if cutlass.const_expr(split_partials):
+        o = _bshd(o_ptr, kernel.split_kv, sq, qh, d_v, o_strides, False)
+    else:
+        o = _bshd(o_ptr, b * kernel.split_kv, o_extent, qh, d_v // (2 if getattr(kernel, "o_block_scale", 0) == 16 else 1), o_strides, kernel.thd_varlen)
     lse = None
     if cutlass.const_expr(lse_ptr is not None):
-        if cutlass.const_expr(kernel.thd_varlen):
+        if cutlass.const_expr(split_partials):
+            lse = cute.make_tensor(lse_ptr, cute.make_layout((kernel.split_kv, qh, sq), stride=lse_strides))
+        elif cutlass.const_expr(kernel.thd_varlen):
             if cutlass.const_expr(kernel.thd_lse_padded):
                 lse = cute.make_tensor(lse_ptr, cute.make_layout((b, qh, thd_max_sq), stride=lse_strides))
             elif cutlass.const_expr(kernel.thd_lse_head_major):
@@ -124,6 +134,7 @@ def host(
     thd_origin_caps,
     thd_origin_specs: cutlass.Constexpr,
     stream: cuda_driver.CUstream,
+    split_partials: cutlass.Constexpr[bool] = False,
 ):
     q, k, v, o, lse, sinks, q_lens, kv_lens, thd_q_lens, thd_kv_lens, n_ctas = _operands(
         q_ptr,
@@ -153,6 +164,7 @@ def host(
         persistent_ctas,
         thd_max_sq,
         thd_origin_caps,
+        split_partials,
     )
     origins = None
     if cutlass.const_expr(thd_origin_ptrs is not None):
@@ -217,6 +229,7 @@ def paged_host(
     thd_origin_caps,
     thd_origin_specs: cutlass.Constexpr,
     stream: cuda_driver.CUstream,
+    split_partials: cutlass.Constexpr[bool] = False,
 ):
     q, k, v, o, lse, sinks, q_lens, kv_lens, thd_q_lens, thd_kv_lens, n_ctas = _operands(
         q_ptr,
@@ -246,6 +259,7 @@ def paged_host(
         persistent_ctas,
         thd_max_sq,
         thd_origin_caps,
+        split_partials,
     )
     b, _, _, _, skv, _ = problem_size
     n_blocks = skv // kernel.page_size
@@ -282,6 +296,259 @@ def paged_host(
         block_table=table,
         block_table_v=table_v,
         **pools,
+    )
+
+
+def _combine_thd_split(
+    o_partial_ptr,
+    lse_partial_ptr,
+    o_ptr,
+    lse_ptr,
+    sinks_ptr,
+    meta_ptr,
+    problem_size,
+    o_strides,
+    lse_ext,
+    thd_origin_ptrs,
+    thd_origin_caps,
+    thd_origin_specs,
+    kernel,
+    qh,
+    d_v,
+    stream,
+):
+    """Fold the compact partials into the caller's O / Stats rows (sinks and the Stats base included)."""
+    b, _, _, tq, _, _ = problem_size
+    heads = cutlass.Int64(qh)
+    head_major = kernel.thd_lse_head_major
+    final_stats_strides = (
+        (cutlass.Int64(0), cutlass.Int64(lse_ext), cutlass.Int64(1)) if cutlass.const_expr(head_major) else (cutlass.Int64(0), cutlass.Int64(1), heads)
+    )
+    origin_caps = None
+    if cutlass.const_expr(thd_origin_specs is not None):
+        origin_caps = (cutlass.Int32(thd_origin_caps[3]), cutlass.Int32(thd_origin_caps[4]))
+    splits = kernel.split_kv
+    _launch_packed(
+        o_partial_ptr,
+        lse_partial_ptr,
+        o_ptr,
+        lse_ptr,
+        (1, qh, tq, d_v),
+        cutlass.Int32(splits),
+        (cutlass.Int64(0), o_strides[1], o_strides[2], cutlass.Int64(1)),
+        final_stats_strides,
+        meta_ptr + cutlass.Int64(2) * cutlass.Int64(b),
+        kernel.stats_log2,
+        stream,
+        sinks_ptr=sinks_ptr if cutlass.const_expr(kernel.has_sink) else None,
+        prefetch_group=(2 if splits <= 2 else 4 if splits <= 4 else 8 if splits <= 8 else 16 if splits <= 16 else 0),
+        # Without origins the final rows are the packed prefix itself; origins place them through cu_q.
+        cu_q_ptr=meta_ptr + cutlass.Int64(b) if cutlass.const_expr(thd_origin_specs is not None) else None,
+        origin_ptrs=thd_origin_ptrs,
+        origin_specs=thd_origin_specs,
+        n_batch=cutlass.Int32(b),
+        origin_caps=origin_caps,
+    )
+
+
+@cute.jit
+def thd_split_host(
+    q_ptr: cute.Pointer,
+    k_ptr: cute.Pointer,
+    v_ptr: cute.Pointer,
+    o_ptr: cute.Pointer,
+    lse_ptr: Optional[cute.Pointer],
+    sinks_ptr: cute.Pointer,
+    meta_ptr: cute.Pointer,
+    o_desc_ptr: cute.Pointer,
+    problem_size: Tuple[int, int, int, int, int, int],
+    q_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    k_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    v_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    o_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    lse_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    lse_ext: cutlass.Int64,
+    scale_softmax_log2: cutlass.Float32,
+    seq_q_lens_addr: cutlass.Int64,
+    thd_q_lens_ptr: Optional[cute.Pointer],
+    thd_kv_lens_ptr: Optional[cute.Pointer],
+    thd_lens_form: Optional[cutlass.Int32],
+    n_thd_units: cutlass.Int32,
+    o_partial_ptr: cute.Pointer,
+    lse_partial_ptr: cute.Pointer,
+    partial_o_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    kernel: cutlass.Constexpr,
+    qh: cutlass.Constexpr[int],
+    kh: cutlass.Constexpr[int],
+    d_qk: cutlass.Constexpr[int],
+    d_v: cutlass.Constexpr[int],
+    persistent_ctas: cutlass.Constexpr[int],
+    thd_max_sq: cutlass.Constexpr[int],
+    thd_origin_ptrs,
+    thd_origin_caps,
+    thd_origin_specs: cutlass.Constexpr,
+    stream: cuda_driver.CUstream,
+):
+    """THD split: the tile writes compact ``[split, token, head, D]`` partials (O dtype, natural-log
+    FP32 Stats) in the binder's partial regions, then the shared packed combine writes the final rows."""
+    tokens = cutlass.Int64(problem_size[3])
+    host(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        o_partial_ptr,
+        lse_partial_ptr,
+        sinks_ptr,
+        meta_ptr,
+        o_desc_ptr,
+        problem_size,
+        q_strides,
+        k_strides,
+        v_strides,
+        partial_o_strides,
+        (cutlass.Int64(qh) * tokens, tokens, cutlass.Int64(1)),
+        lse_ext,
+        scale_softmax_log2,
+        seq_q_lens_addr,
+        thd_q_lens_ptr,
+        thd_kv_lens_ptr,
+        thd_lens_form,
+        n_thd_units,
+        kernel,
+        qh,
+        kh,
+        d_qk,
+        d_v,
+        persistent_ctas,
+        thd_max_sq,
+        thd_origin_ptrs,
+        thd_origin_caps,
+        thd_origin_specs,
+        stream,
+        split_partials=True,
+    )
+    _combine_thd_split(
+        o_partial_ptr,
+        lse_partial_ptr,
+        o_ptr,
+        lse_ptr,
+        sinks_ptr,
+        meta_ptr,
+        problem_size,
+        o_strides,
+        lse_ext,
+        thd_origin_ptrs,
+        thd_origin_caps,
+        thd_origin_specs,
+        kernel,
+        qh,
+        d_v,
+        stream,
+    )
+
+
+@cute.jit
+def thd_split_paged_host(
+    q_ptr: cute.Pointer,
+    k_ptr: cute.Pointer,
+    v_ptr: cute.Pointer,
+    o_ptr: cute.Pointer,
+    lse_ptr: Optional[cute.Pointer],
+    sinks_ptr: cute.Pointer,
+    meta_ptr: cute.Pointer,
+    o_desc_ptr: cute.Pointer,
+    problem_size: Tuple[int, int, int, int, int, int],
+    q_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    k_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    v_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    o_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    lse_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    lse_ext: cutlass.Int64,
+    scale_softmax_log2: cutlass.Float32,
+    seq_q_lens_addr: cutlass.Int64,
+    thd_q_lens_ptr: Optional[cute.Pointer],
+    thd_kv_lens_ptr: Optional[cute.Pointer],
+    thd_lens_form: Optional[cutlass.Int32],
+    n_thd_units: cutlass.Int32,
+    block_table_ptr: cute.Pointer,
+    block_table_v_ptr: cute.Pointer,
+    table_strides: Tuple[cutlass.Int64, cutlass.Int64],
+    table_v_strides: Tuple[cutlass.Int64, cutlass.Int64],
+    n_pages: cutlass.Int32,
+    o_partial_ptr: cute.Pointer,
+    lse_partial_ptr: cute.Pointer,
+    partial_o_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    kernel: cutlass.Constexpr,
+    qh: cutlass.Constexpr[int],
+    kh: cutlass.Constexpr[int],
+    d_qk: cutlass.Constexpr[int],
+    d_v: cutlass.Constexpr[int],
+    persistent_ctas: cutlass.Constexpr[int],
+    thd_max_sq: cutlass.Constexpr[int],
+    thd_origin_ptrs,
+    thd_origin_caps,
+    thd_origin_specs: cutlass.Constexpr,
+    stream: cuda_driver.CUstream,
+):
+    """:func:`thd_split_host` over paged K/V."""
+    tokens = cutlass.Int64(problem_size[3])
+    paged_host(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        o_partial_ptr,
+        lse_partial_ptr,
+        sinks_ptr,
+        meta_ptr,
+        o_desc_ptr,
+        problem_size,
+        q_strides,
+        k_strides,
+        v_strides,
+        partial_o_strides,
+        (cutlass.Int64(qh) * tokens, tokens, cutlass.Int64(1)),
+        lse_ext,
+        scale_softmax_log2,
+        seq_q_lens_addr,
+        thd_q_lens_ptr,
+        thd_kv_lens_ptr,
+        thd_lens_form,
+        n_thd_units,
+        block_table_ptr,
+        block_table_v_ptr,
+        table_strides,
+        table_v_strides,
+        n_pages,
+        kernel,
+        qh,
+        kh,
+        d_qk,
+        d_v,
+        persistent_ctas,
+        thd_max_sq,
+        thd_origin_ptrs,
+        thd_origin_caps,
+        thd_origin_specs,
+        stream,
+        split_partials=True,
+    )
+    _combine_thd_split(
+        o_partial_ptr,
+        lse_partial_ptr,
+        o_ptr,
+        lse_ptr,
+        sinks_ptr,
+        meta_ptr,
+        problem_size,
+        o_strides,
+        lse_ext,
+        thd_origin_ptrs,
+        thd_origin_caps,
+        thd_origin_specs,
+        kernel,
+        qh,
+        d_v,
+        stream,
     )
 
 
@@ -722,9 +989,11 @@ def compile_host(
     bias_dtype=None,
 ):
     """Compile one pointer entry with Int64 stride leaves and a fixed head geometry."""
-    if kernel.thd_varlen and kernel.split_kv != 1:
-        raise NotImplementedError("SM120 THD does not support split-KV")
-    if kernel.split_kv > 1 and not has_lse:
+    thd_split = kernel.thd_varlen and kernel.split_kv > 1
+    if thd_split and (output_dtype is not None or bias_dtype is not None):
+        raise NotImplementedError("SM120 THD split serves the FP16/BF16 general tile")
+    # A THD split always writes partial Stats; there has_lse names the final (declared) output.
+    if kernel.split_kv > 1 and not has_lse and not thd_split:
         raise ValueError("SM120 split-KV requires partial LSE")
 
     def ptr(t, align=16):
@@ -738,7 +1007,11 @@ def compile_host(
         (
             (fp8_paged_host if getattr(kernel, "page_size", 0) else fp8_host)
             if fp8
-            else (bias_host if bias_dtype is not None else (paged_host if getattr(kernel, "page_size", 0) else host))
+            else (
+                (thd_split_paged_host if getattr(kernel, "page_size", 0) else thd_split_host)
+                if thd_split
+                else (bias_host if bias_dtype is not None else (paged_host if getattr(kernel, "page_size", 0) else host))
+            )
         ),
         ptr(dtype),
         ptr(dtype if kv_dtype is None else kv_dtype),
@@ -766,6 +1039,8 @@ def compile_host(
             if getattr(kernel, "page_size", 0)
             else ()
         ),
+        # The THD split's partial slots follow n_thd_units / n_pages.
+        *((ptr(dtype), ptr(cutlass.Float32, 4), strides) if thd_split else ()),
         *(
             (ptr(cutlass.Float32, 4),) * 3
             + (

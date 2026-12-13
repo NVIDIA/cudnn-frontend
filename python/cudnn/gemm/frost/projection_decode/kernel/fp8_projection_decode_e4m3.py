@@ -15,6 +15,12 @@
 accumulation on the tcgen05 FP8 MMA.  Config and knobs in ``fp8_projection_decode_config.py``, the host entry in
 ``projection_decode/fp8_projection_decode.py``.
 
+TWO SCALE FORMS (``Cfg.SCALE_FORM``, a numerics attribute; one rendering holds one of them).  ``per_tensor``: ``scale`` is ONE fp32
+element.  ``per_channel_row``: ``scale[t, n] = fp32(weight_scale[n] * activation_scale[t])`` from two fp32 vectors, ``weight_scale``
+``[N]`` and ``activation_scale`` ``[rows]``, read by rank 0's epilogue threads from global memory.  A rendering has the operands of its
+form only: the scale slots of the other form are ``None`` at compile and at launch and are dropped from the kernel's signature, so a
+per-tensor rendering is the kernel it was before the second form existed.
+
 DERIVED from FlashInfer's cluster split-K dense GEMM (the file header names the source and its licence).  Changes: (1) E4M3 operands,
 carried across the launch as bytes and recast in the host function, on the FP8 MMA (the source: bf16 / fp16); (2) the epilogue multiplies
 the fp32 sum by one fp32 scalar and casts to bf16 once (the source: an optional bias add and the cast); the bias operand, its barrier and
@@ -43,6 +49,9 @@ THE FIXED ACCUMULATION ORDER (what the bytes are a function of).  Per output ele
   instructions (``MMAS_PER_K_TILE``): another instruction K would be another chain.
 * ``s = ((acc_0 + acc_1) + acc_2) + acc_3`` on rank 0, fp32 adds in rank order (nothing at ``SPLIT_K`` 1).
 * ``out = bf16(s * scale)``: one fp32 multiply, one round-to-nearest-even cast; no saturation (a value past the bf16 range is inf).
+  In the per-channel-row form ``scale = fp32(weight_scale[n] * activation_scale[t])`` is formed FIRST, one fp32 multiply of the two
+  scales, and then multiplies ``s``: the association ``s * (ws * xs)`` is fixed (``(s * ws) * xs`` is another fp32 value on some
+  elements), and no multiply feeds an add, so nothing can be contracted.
 
 ``SPLIT_K`` sets the number of slice sums and adds: a numerics attribute.  ``MMA_M``, ``STAGES``, ``TMEM_COLS``, the token tile,
 ``PREWAIT_WEIGHTS``, ``PDL`` and ``PDL_RELEASE`` move no addition.  Why a row's bytes do not depend on the other rows: a token occupies
@@ -82,6 +91,14 @@ BARRIER TABLE (all ``cta_group::1``; ``SUM(issuing lanes) == init`` on every pat
   init                      warp 0, ONE elected lane, every barrier; ``fence.mbarrier_init`` by all; then the cluster arrive / wait by
                             every thread (the CTA barrier at SPLIT_K 1) BEFORE any cross-CTA store.
 
+  PER FORM.  What decides which barrier lines are traced: the split (``bar_reduce`` and the mailbox exist at SPLIT_K > 1 only) and the
+  release order (``bar_tmem_alloc`` phase 1 has exactly ONE epilogue site per rendering: right behind the accumulator read, or last).
+  The scale form decides none: a per-channel-row rendering traces the barrier lines of the per-tensor late-release rendering of its
+  split -- 1 + 1 on ``bar_full``, 1 on ``bar_empty``, 1 on ``bar_mma_epilog``, 32 + 128 on each phase of ``bar_tmem_alloc``, 1 on
+  ``bar_reduce`` -- and adds no arrive, no wait on a barrier and no init.  Its scale step sits inside the rank-0 block between the
+  ``bar_reduce`` wait and the release arrive, which is outside every rank branch, so no path of the form skips an arrive.  Its one new
+  synchronisation site is a ``griddepcontrol.wait`` (PDL SITES), which has no count and is issued by every epilogue thread of every rank.
+
 SMEM BUFFER TABLE (allocation order = ``smem_bytes`` of the config, which the launch reserves):
 
   sA         MMA_M x 128 x STAGES B, align 1024.  Written by the weight tensor-map load, read by the MMA descriptor: the tensor map and
@@ -99,13 +116,29 @@ SMEM BUFFER TABLE (allocation order = ``smem_bytes`` of the config, which the la
              correctness fact).
   bar_reduce 8 B; SPLIT_K > 1 only.
 
+  The ring stages are the only buffers refilled inside a launch: a stage is released by warp 2's elected ``tcgen05.commit`` behind the
+  stage's four MMAs, and the tensor core reads it through the descriptor, so no register holds bytes of a stage across that release.
+  The mailbox is written once per CTA and nothing releases it.  The per-channel-row form adds NO buffer: its two scale vectors are
+  global loads of rank 0's epilogue threads, each consumed by the multiply right behind it.
+
 TENSOR MEMORY.  Warp 2 allocates ``TMEM_COLS`` columns at entry (the accumulator is one column per token row; 32 is the allocation
 granule and the default at every token tile) and deallocates the same constant after the rendezvous.  An SM has 512 columns; the config
 declines a form whose shared-memory co-residency times ``TMEM_COLS`` exceeds them.  With ``HOLD_TMEM`` off (a form's default and the
 pick of the one-wave classes) the epilogue releases the columns right after ``tcgen05.ld`` + ``tcgen05.wait``, so the deallocation
 overlaps rank 0's wait for its peers while the loaded registers are still unread; ``HOLD_TMEM`` (the pick of every other class, whose
 grids can take more than one wave, so that the freed columns can go to another CTA of the same launch) releases them only after the
-last use of those registers, at the price of a deallocation that starts after the output store.
+last use of those registers, at the price of a deallocation that starts after the output store.  The per-channel-row form ships that
+late order ONLY (the config declines ``HOLD_TMEM`` off there, by name): released by each epilogue thread's phase-1 arrive, the last
+instruction of the role; the last consumption of the loaded registers is in front of it on every rank -- the remote stores on ranks
+>= 1; the mailbox adds, the two scale loads and multiplies, the cast and the output store on rank 0 -- so the anchor is a store of a
+result computed from the loaded values in front of the release.  (``tcgen05.wait::ld`` behind the read is an ordering point for the
+compiler, not a guarantee for every loaded register: the order of the release against the last use is what the form rests on.)
+At ``SPLIT_K`` > 1 that form takes the 64-row weight tile ONLY (the config declines ``MMA_M`` 128 there, by name).  An epilogue thread
+reads a 64-row tile in ONE ``tcgen05.ld`` and a 128-row tile in two; with two, a thread of a rank >= 1 issues its first remote store --
+which completes bytes on rank 0's ``bar_reduce`` -- while the registers of its second load are still unread.  That store frees nothing
+of the sending CTA (its columns go back through its own release arrives only), but the form ships one order alone: every accumulator
+load of a thread has been read from before the thread's first store that completes bytes on a barrier.  The split-1 class has no remote
+store and takes both tiles.
 
 PDL SITES.  ``PDL``: the launch carries the programmatic-stream-serialization attribute; warp 1 issues ``griddepcontrol.wait`` as its
 first instruction, i.e. BEFORE every read of ``activation``.  Above that wait run the barrier inits, the cluster sync, warp 2's
@@ -120,14 +153,24 @@ precede this CTA's own ``tcgen05.alloc``: a consumer that allocates tensor memor
 (at most ``SMEM_RESIDENT x TMEM_COLS`` per SM, 96 at the default forms) -- with the default 32 columns two instances of this kernel
 chain by construction.
 
+The per-channel-row form reads ``activation_scale``, which CAN be a predecessor's output (the row scales a quantiser wrote).  Under
+``PDL`` the 128 epilogue threads of every CTA therefore issue a ``griddepcontrol.wait`` of their own directly above their
+``bar_mma_epilog`` wait, i.e. above the role's first read of a scale vector (a wait behind a satisfied one returns at once).  CALLER
+OBLIGATION in that form: no kernel that can still be in flight when this launch starts may write ``weight`` or ``weight_scale``;
+``activation`` and ``activation_scale`` may be a predecessor's outputs.  ``weight_scale`` is held to the weight's rule on purpose: it
+is a layer constant, and that this kernel reads it below the epilogue's wait is not part of the contract.
+
 THE SYMBOL.  ``cudnn_kernel_cutlass_frost_fp8_projection_decode_<text>_...``: the DSL appends the text of the kernel object and of the operand
 types to the kernel's name and cuts the result.  ``<text>`` is the rendering's ``Cfg.SYMBOL_TEXT`` (geometry, split, rows, weight
 tile, stages, token tile, tensor-memory columns and the four switches) for every class but those of ``SHAPE_SYMBOL_CLASSES``, whose
 symbol names the weight's shape only -- there every rendering of one geometry shares a symbol, and the form is what the host entry's
-``form_for`` states.
+``form_for`` states.  A rendering of the per-channel-row form carries the form token ``v1`` behind the four switches: two classes of
+that form share geometry and split with a per-tensor class, and the token keeps their symbols apart.
 """
 
 from __future__ import annotations
+
+from typing import Optional
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -156,10 +199,13 @@ from .fp8_projection_decode_config import (
     OPERAND_RING_ALIGN_BYTES,
     REDUCE_BAR_ARRIVERS,
     REMOTE_STORE_VALUES,
+    SCALE_ALIGN_BYTES,
+    SCALE_PER_CHANNEL_ROW,
     THREADS_PER_CTA,
     TMEM_BAR_ARRIVERS,
     TMEM_POINTER_BYTES,
     Cfg,
+    validate_cfg,
 )
 
 #: the cluster rank (K slice) that gathers the partial sums and stores the output
@@ -206,9 +252,13 @@ def _store_shared_remote_v4(
 
 
 class Fp8ProjectionDecodeKernel:
-    """One rendering of the kernel for a ``Cfg`` (its geometry, split, row count and form are trace-time constants)."""
+    """One rendering of the kernel for a ``Cfg`` (its geometry, split, row count and form are trace-time constants).  A ``Cfg`` the
+    config's validator declines is declined here by the same name, before anything is traced: no caller of :func:`compile_kernel`
+    renders a form the host entry does not serve (the early tensor-memory release or the 128-row weight tile at a split above one in
+    the per-channel-row scale form among them)."""
 
     def __init__(self, cfg: Cfg) -> None:
+        validate_cfg(cfg)
         self.cfg = cfg
         self.acc_dtype = cutlass.Float32
         self.cta_m = cfg.MMA_M
@@ -221,6 +271,7 @@ class Fp8ProjectionDecodeKernel:
         self.prewait_weights = cfg.PREWAIT_WEIGHTS
         self.tmem_cols = cfg.TMEM_COLS
         self.hold_tmem = cfg.HOLD_TMEM
+        self.per_channel_row = cfg.SCALE_FORM == SCALE_PER_CHANNEL_ROW
         self.shared_bytes = cfg.SMEM_BYTES
 
         self.threads_per_cta = THREADS_PER_CTA
@@ -255,9 +306,25 @@ class Fp8ProjectionDecodeKernel:
         return mma_inst_tile_k
 
     @cute.experimental.jit
-    def __call__(self, a: cute.Tensor, b: cute.Tensor, c: cute.Tensor, alpha: cute.Tensor, stream: cuda.CUstream):
+    def __call__(
+        self,
+        a: cute.Tensor,
+        b: cute.Tensor,
+        c: cute.Tensor,
+        alpha: Optional[cute.Tensor],  # the per-tensor scale; None in the per-channel-row form
+        ws: Optional[cute.Tensor],  # the per-channel-row weight scales; None in the per-tensor form
+        xs: Optional[cute.Tensor],  # the per-channel-row activation scales; None in the per-tensor form
+        stream: cuda.CUstream,
+    ):
+        # The three scale slots carry NO default here: a form's dead slots are an explicit None at compile and at launch alike.  The
+        # per-tensor call passes its four operands only (the two vector slots take the kernel's own None).
+        kernel = (
+            self.frost_fp8_projection_decode(a, b, c, None, ws, xs)
+            if cutlass.const_expr(self.per_channel_row)
+            else self.frost_fp8_projection_decode(a, b, c, alpha)
+        )
         # Grid y is the K slice (the cluster rank) of the one token tile.
-        self.frost_fp8_projection_decode(a, b, c, alpha).launch(
+        kernel.launch(
             grid=(
                 cute.ceil_div(c.layout.shape[0], self.cta_m),
                 cute.ceil_div(c.layout.shape[1], self.cta_n) * self.split_k,
@@ -276,7 +343,9 @@ class Fp8ProjectionDecodeKernel:
         mA: cute.Tensor,  # the weight: (N, K, 1), K-major
         mB: cute.Tensor,  # the activation: (rows, K, 1), K-major
         mC: cute.Tensor,  # the output viewed (N, rows, 1), N-major
-        mAlpha: cute.Tensor,  # the scale: one fp32
+        mAlpha: Optional[cute.Tensor],  # per-tensor: the scale, one fp32; None in the per-channel-row form
+        mWS: Optional[cute.Tensor] = None,  # per-channel-row: one fp32 per weight row, [N]; None in the per-tensor form
+        mXS: Optional[cute.Tensor] = None,  # per-channel-row: one fp32 per activation row, [rows]; None in the per-tensor form
     ):
         """Allocate the shared memory, initialise the barriers, synchronise the cluster and dispatch the warp roles."""
         stages = self.num_ab_stage
@@ -407,6 +476,10 @@ class Fp8ProjectionDecodeKernel:
                 mailbox,
                 bar_reduce,
                 split_rank,
+                # Per-channel-row: the (weight row, token row) coordinates of this CTA's output tile, and the two scale vectors.
+                cute.local_tile(cute.make_identity_tensor(mC.shape), c_tiler_mn, (bidx, n_idx, l_idx)) if cutlass.const_expr(self.per_channel_row) else None,
+                mWS,
+                mXS,
             )
 
     frost_fp8_projection_decode.set_name_prefix("cudnn")
@@ -521,13 +594,16 @@ class Fp8ProjectionDecodeKernel:
         tmem_base_ptr,
         acc_layout: cutlass.Constexpr,
         gD_tile: cute.Tensor,
-        mAlpha: cute.Tensor,
+        mAlpha: Optional[cute.Tensor],
         epi_tid: cutlass.Int32,
         c_dtype: cutlass.Constexpr,
         d_layout: cutlass.Constexpr,
         mailbox,
         bar_reduce,
         split_rank: cutlass.Int32,
+        cD_tile: Optional[cute.Tensor],
+        mWS: Optional[cute.Tensor],
+        mXS: Optional[cute.Tensor],
     ):
         if cutlass.const_expr(self.split_k > 1):
             # Rank 0 arms the reduction barrier with the peers' byte count as the FIRST instruction of the role: above every
@@ -556,6 +632,10 @@ class Fp8ProjectionDecodeKernel:
         rD = cute_ext.allocate(c_dtype, AddressSpace.rmem, rmem_layout, alignment=32)
         thr_t2r = tiled_copy_t2r.get_slice(epi_tid)
 
+        if cutlass.const_expr(self.use_pdl and self.per_channel_row):
+            # The activation scales can be a predecessor's output: this role reads them, so this role waits (every epilogue thread of
+            # every rank, above the role's first read of a scale vector).  Not a barrier: no count, and no arrive depends on it.
+            cute.arch.griddepcontrol_wait()
         cute.arch.mbarrier_wait(bar_mma_epilog, 0)
         cute_ext.partition_and_copy(thr_t2r, acc_view, rAcc)
         # tcgen05.wait: the tensor-memory read is complete before the columns are released and before the registers are used.
@@ -587,7 +667,18 @@ class Fp8ProjectionDecodeKernel:
                         rAcc[value_idx] = rAcc[value_idx] + mailbox[peer * values_per_peer + epi_tid * values_per_thread + value_idx]
 
         if split_rank == OWNER_RANK:
-            rD.store((rAcc.load() * mAlpha[0]).to(c_dtype))
+            if cutlass.const_expr(self.per_channel_row):
+                # The coordinates of this thread's values, partitioned like the values themselves.
+                tTR_cD = thr_t2r.partition_D(cute.flat_divide(cD_tile, epi_tile))[(None, None, None, 0, 0)]
+                for value_idx in cutlass.range_constexpr(cute.size(rmem_layout)):
+                    weight_row, token_row, _ = tTR_cD[value_idx]
+                    # A column of the token tile past the served rows reads the last valid scale; its value is never stored.
+                    scale_row = cutlass.min(token_row, cute.size(mXS) - 1)
+                    # The scale product FIRST (one fp32 multiply), then the sum times it: s * (ws * xs).
+                    rAcc[value_idx] = rAcc[value_idx] * (mWS[weight_row] * mXS[scale_row])
+                rD.store(rAcc.load().to(c_dtype))
+            else:
+                rD.store((rAcc.load() * mAlpha[0]).to(c_dtype))
             # The copy keeps the accumulator's coordinates and predicates the rows past the output's bounds.
             cute_ext.partition_and_copy(thr_t2r, rD, gD_epi[None, None, 0, 0])
 
@@ -604,7 +695,9 @@ def launch(
     weight: cute.Tensor,
     activation: cute.Tensor,
     out: cute.Tensor,
-    alpha: cute.Tensor,
+    alpha: Optional[cute.Tensor],
+    weight_scale: Optional[cute.Tensor],
+    activation_scale: Optional[cute.Tensor],
     stream: cuda.CUstream,
 ):
     # The E4M3 operands cross the launch as bytes and are recast here: their bytes reach the kernel untouched.
@@ -617,13 +710,16 @@ def launch(
         cute.make_layout((activation.shape[0], activation.shape[1], 1), stride=(activation.stride[0], activation.stride[1], 0)),
     )
     y = cute.make_tensor(out.iterator, cute.make_layout((out.shape[1], out.shape[0], 1), stride=(out.stride[1], out.stride[0], 0)))
-    gemm(w, x, y, alpha, stream)
+    gemm(w, x, y, alpha, weight_scale, activation_scale, stream)
 
 
 def compile_kernel(cfg: Cfg):
-    """Trace-compile one rendering (no operands: storage-free declarations).  The caller pins the CUDA device and ran the DSL gate."""
+    """Trace-compile one rendering (no operands: storage-free declarations).  The caller pins the CUDA device and ran the DSL gate.
+    The three scale slots are declared per the rendering's scale form -- the one fp32 element, or the ``[N]`` and ``[rows]`` vectors
+    -- and are ``None`` where the form has no such operand (:func:`launch_args` hands the same slots at launch)."""
     fake = cute.runtime.make_fake_compact_tensor
     kernel = Fp8ProjectionDecodeKernel(cfg)
+    per_channel_row = kernel.per_channel_row
     # Keep the singleton row axis in the activation tensor map: a static one-row
     # activation folds into a 1-D tensor map although the shared-memory box is 2-D.
     return cute_ext.compile(
@@ -632,17 +728,22 @@ def compile_kernel(cfg: Cfg):
         fake(cutlass.Uint8, (cfg.N, cfg.K), stride_order=(1, 0), assumed_align=OPERAND_ALIGN_BYTES),
         fake(cutlass.Uint8, (cute.sym_int32(), cfg.K), stride_order=(1, 0), assumed_align=OPERAND_ALIGN_BYTES),
         fake(cutlass.BFloat16, (cfg.ROWS, cfg.N), stride_order=(1, 0), assumed_align=OPERAND_ALIGN_BYTES),
-        fake(cutlass.Float32, (1,), assumed_align=4),
+        None if per_channel_row else fake(cutlass.Float32, (1,), assumed_align=SCALE_ALIGN_BYTES),
+        fake(cutlass.Float32, (cfg.N,), assumed_align=SCALE_ALIGN_BYTES) if per_channel_row else None,
+        fake(cutlass.Float32, (cfg.ROWS,), assumed_align=SCALE_ALIGN_BYTES) if per_channel_row else None,
         make_fake_stream(),
     )
 
 
-def launch_args(weight_u8, activation_u8, out, scale):
-    """The DSL views of one launch's operands (byte views of the two E4M3 tensors, ``out``, the one-element ``scale``): host objects
-    only, no device work.  The activation's row extent is the compiled entry's one symbolic dimension."""
+def launch_args(weight_u8, activation_u8, out, scale, weight_scale, activation_scale):
+    """The DSL views of one launch's operands (byte views of the two E4M3 tensors, ``out``, then the three scale slots: the one-element
+    ``scale`` of the per-tensor form, the ``[N]`` ``weight_scale`` and the ``[rows]`` ``activation_scale`` of the per-channel-row form):
+    host objects only, no device work.  A slot the rendering's form does not have is passed as ``None`` and stays ``None``.  The
+    activation's row extent is the compiled entry's one symbolic dimension."""
+    scales = (scale, weight_scale, activation_scale)
     return (
         from_dlpack(weight_u8.detach(), assumed_align=OPERAND_ALIGN_BYTES),
         from_dlpack(activation_u8.detach(), assumed_align=OPERAND_ALIGN_BYTES).mark_compact_shape_dynamic(mode=0, stride_order=(0, 1)),
         from_dlpack(out.detach(), assumed_align=OPERAND_ALIGN_BYTES),
-        from_dlpack(scale.detach(), assumed_align=4),
+        *(None if t is None else from_dlpack(t.detach(), assumed_align=SCALE_ALIGN_BYTES) for t in scales),
     )

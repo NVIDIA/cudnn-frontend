@@ -35,11 +35,13 @@ See ``cudnn/norm/fprop/BN_FWD_NOTES.md``.
 
 from __future__ import annotations
 
+from cudnn.frost.device import current_device
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.experimental.primitives as nvvm
-from cutlass.memory import SmemAllocator
+from cudnn._cutlass_compat import SmemAllocator
 
 from cudnn.norm.utils import sm_count, cur_stream, dyn, fake_stream, dsl_compile_lock
 from cudnn.norm.dtypes import DTYPE_BYTES, DTYPE_TO_CUTLASS
@@ -525,7 +527,7 @@ def forward(spec, x3d, gamma, beta, *, eps, momentum, training, running_mean, ru
     # eps is baked in as a constexpr, so it MUST be part of the key: a caller may
     # change epsilon without rebuilding the graph (it is a pass-by-value operand),
     # and a key without it silently replays the kernel compiled for the old value.
-    key = (params.io_dtype,) + ce
+    key = (params.io_dtype,) + ce + (current_device(),)
 
     pbuf = torch.empty(pparts * mparts * 2 * CPB, dtype=torch.float32, device=x3d.device)
     ret = torch.zeros(2, dtype=torch.int32, device=x3d.device)

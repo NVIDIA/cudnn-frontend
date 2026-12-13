@@ -6,6 +6,9 @@ The template is ``sm90/d128_f16_multi_q/kernel.py``, the SM90 row's 128 x 128 ti
 ``tile_m = tile_n = 128``, so a declaration the template does not serve fails at ``check_support`` instead of running
 the D512 body, and asserts the template that compiled before it trusts a byte.
 
+Per-tensor FP8 Q/K/V (``_FP8_CELLS``) runs the same template one tile per CTA with device descales; its cells add
+Amax_O to the replay bytes. Amax_O reduces over the whole batch, so it is not part of batch invariance.
+
 Direction: forward only (O and Stats). The template has no backward; SM90 D128 backward is not this template's and has
 no case here. This suite covers uniform lengths; device lengths have a separate replay suite.
 The template declines THD, paged KV, split-KV, PackGQA, sinks, windows,
@@ -51,6 +54,17 @@ _CELLS = [
 ]
 
 
+# FP8 cells: (h_q, h_kv, s_q, s_kv), mask, the larger batch, O dtype. Lengths off both KV tiles (128 and 256).
+_FP8_CELLS = [
+    pytest.param((8, 2, 500, 700), "nomask", 24, torch.bfloat16, id="fwd-nomask-gqa-e4m3-bf16o-h8x2-q500-kv700-b24"),
+    pytest.param((8, 8, 640, 900), "causal_br", 16, torch.float8_e4m3fn, id="fwd-causal_br-mha-e4m3-e4m3o-h8x8-q640-kv900-b16"),
+    pytest.param((16, 4, 1000, 1000), "causal_tl", 12, torch.float16, id="fwd-causal_tl-gqa-e4m3-f16o-h16x4-q1000-kv1000-b12"),
+]
+_FP8 = torch.float8_e4m3fn
+# descale_q, descale_k, descale_v, scale_o: off 1 so a dropped or swapped scale changes the bytes and fails the reference.
+_FP8_SCALES = (0.75, 1.25, 0.5, 2.0)
+
+
 def _mask_kwargs(mask):
     return {"nomask": {}, "causal_tl": {"is_causal": True}, "causal_br": {"is_causal": True, "causal_bottom_right": True}}[mask]
 
@@ -66,17 +80,25 @@ def _storage(b, s, h, dtype, fill=None):
 class _Plan:
     """One compiled plan of the D128 template for a batch of ``b`` sequences of one head layout and mask."""
 
-    def __init__(self, b, heads, mask, dtype):
+    def __init__(self, b, heads, mask, dtype, o_dtype=None, tile_n=128):
+        """``o_dtype`` set: per-tensor FP8 Q/K/V of ``dtype`` with O in ``o_dtype``, Amax_O and device scales."""
         from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
 
         h_q, h_kv, s_q, s_kv = heads
         self.b, self.heads, self.dtype = b, heads, dtype
+        self.fp8 = o_dtype is not None
         self.q_store, self.q = _storage(b, s_q, h_q, dtype)
         self.k_store, self.k = _storage(b, s_kv, h_kv, dtype)
         self.v_store, self.v = _storage(b, s_kv, h_kv, dtype)
-        self.o_store, self.o = _storage(b, s_q, h_q, dtype, float("nan"))
+        self.o_store, self.o = _storage(b, s_q, h_q, o_dtype or dtype, 0 if self.fp8 else float("nan"))
         self.lse = torch.full((b, h_q, s_q), float("nan"), dtype=torch.float32, device="cuda")
-        api = SdpaFwdDslSm90(self.q, self.k, self.v, self.o, sample_lse=self.lse, tile_m=128, tile_n=128, **_mask_kwargs(mask))
+        self.scales = {}
+        if self.fp8:
+            names = ("descale_q", "descale_k", "descale_v", "scale_o")
+            self.scales = {name: torch.full((1,), value, device="cuda") for name, value in zip(names, _FP8_SCALES)}
+            self.scales["amax_o"] = torch.full((1,), float("nan"), device="cuda")
+        extra = dict(pertensor_fp8=True) if self.fp8 else {}
+        api = SdpaFwdDslSm90(self.q, self.k, self.v, self.o, sample_lse=self.lse, tile_m=128, tile_n=tile_n, **_mask_kwargs(mask), **extra)
         assert api.check_support() and api.flavor == (128, 128), api.flavor
         api.compile()
         assert api.kernel_template == _TEMPLATE, api.kernel_template
@@ -90,7 +112,10 @@ class _Plan:
         self.record = f"b={b} items={items} SMs={ctas} persistent={p.persistent} causal_walk={p.causal_walk} causal_claim={getattr(p, 'causal_claim', 0)}"
         self.items, self.ctas = items, ctas
 
-    def launch(self, o=None, lse=None, workspace=None):
+    def launch(self, o=None, lse=None, workspace=None, amax=None):
+        scales = dict(self.scales)
+        if amax is not None:
+            scales["amax_o"] = amax
         self.api.execute(
             q_tensor=self.q,
             k_tensor=self.k,
@@ -98,6 +123,7 @@ class _Plan:
             o_tensor=self.o if o is None else o,
             lse_tensor=self.lse if lse is None else lse,
             workspace=self.workspace if workspace is None else workspace,
+            **scales,
         )
 
     def put(self, slot, record):
@@ -110,12 +136,14 @@ def _records(heads, dtype, count, seed):
     h_q, h_kv, s_q, s_kv = heads
     rng = torch.Generator(device="cuda").manual_seed(seed)
     shapes = ((s_q, h_q, _D), (s_kv, h_kv, _D), (s_kv, h_kv, _D))
-    return [tuple((torch.randn(shape, generator=rng, device="cuda") * 0.25).to(dtype) for shape in shapes) for _ in range(count)]
+    gain = 1.0 if dtype == _FP8 else 0.25
+    return [tuple((torch.randn(shape, generator=rng, device="cuda") * gain).to(dtype) for shape in shapes) for _ in range(count)]
 
 
-def _reference(record, mask):
-    """FP64 O and natural-log Stats of one sequence: an independent check, separate from the byte comparisons."""
-    q, k, v = (x.double().cpu().transpose(0, 1) for x in record)  # (h, s, d)
+def _reference(record, mask, scales=(1.0, 1.0, 1.0)):
+    """FP64 O and natural-log Stats of one sequence: an independent check, separate from the byte comparisons. ``scales``
+    dequantizes FP8 Q, K and V."""
+    q, k, v = (x.double().cpu().transpose(0, 1) * scale for x, scale in zip(record, scales))  # (h, s, d)
     h_q, s_q, _ = q.shape
     h_kv, s_kv, _ = k.shape
     k = k.repeat_interleave(h_q // h_kv, 0)
@@ -133,25 +161,39 @@ def _note(cell, text):
     frost_routing.measured(f"d128 determinism {cell}", text)
 
 
-def _replayed_alone(heads, mask, dtype, target, repeats):
+def _replayed_alone(heads, mask, dtype, target, repeats, o_dtype=None):
     """The sequence alone: replayed with fresh output buffers and a fresh poisoned workspace each launch, under concurrent
-    GPU work; inputs unchanged; O and Stats checked against the FP64 reference. Returns the plan and its bytes."""
-    alone = _Plan(1, heads, mask, dtype)
+    GPU work; inputs unchanged; O and Stats checked against the FP64 reference. Returns the plan and its bytes (without
+    Amax_O, which is not per sequence)."""
+    alone = _Plan(1, heads, mask, dtype, o_dtype)
     alone.put(0, target)
 
     def fresh():
-        o_store, o = _storage(1, heads[2], heads[0], dtype, float("nan"))
+        o_store, o = _storage(1, heads[2], heads[0], o_dtype or dtype, 0 if alone.fp8 else float("nan"))
         lse = torch.full_like(alone.lse, float("nan"))
         workspace = None if alone.workspace is None else torch.full_like(alone.workspace, 0x7F)
-        alone.launch(o, lse, workspace)
-        return {"o": o[0], "lse": lse[0]}
+        amax = torch.full((1,), float("nan"), device="cuda") if alone.fp8 else None
+        alone.launch(o, lse, workspace, amax)
+        return {"o": o[0], "lse": lse[0], **({"amax_o": amax} if alone.fp8 else {})}
 
     expected = assert_replays(fresh, repeats=repeats)
     for got, want in zip((alone.q_store[0], alone.k_store[0], alone.v_store[0]), target):
         assert_bitwise({"x": got}, {"x": want}, "input mutated")
-    o_ref, lse_ref = _reference(target, mask)
-    torch.testing.assert_close(expected["o"].double().cpu(), o_ref, atol=3e-3, rtol=1e-2)
-    torch.testing.assert_close(expected["lse"].double().cpu(), lse_ref, atol=2e-3, rtol=1e-3)
+    if alone.fp8:
+        o_ref, lse_ref = _reference(target, mask, _FP8_SCALES[:3])
+        amax_ref = o_ref.abs().max()
+        o_ref = o_ref * _FP8_SCALES[3]
+        # P is cast to E4M3 inside the kernel (one E4M3 ulp, 2**-4, of O's largest magnitude); an FP8 O adds its own
+        # rounding (3 ulps at O's largest magnitude).
+        top = o_ref.abs().max().item()
+        atol = 0.375 * top if o_dtype in (torch.float8_e4m3fn, torch.float8_e5m2) else 0.0625 * top
+        torch.testing.assert_close(expected["o"].double().cpu(), o_ref, atol=atol, rtol=0.03)
+        torch.testing.assert_close(expected["lse"].double().cpu(), lse_ref, atol=0.01, rtol=1e-3)
+        torch.testing.assert_close(expected.pop("amax_o")[0].double().cpu(), amax_ref, atol=0.03, rtol=0.03)
+    else:
+        o_ref, lse_ref = _reference(target, mask)
+        torch.testing.assert_close(expected["o"].double().cpu(), o_ref, atol=3e-3, rtol=1e-2)
+        torch.testing.assert_close(expected["lse"].double().cpu(), lse_ref, atol=2e-3, rtol=1e-3)
     return alone, expected
 
 
@@ -237,4 +279,67 @@ def test_d128_kv_stages_warm_stress():
         torch.float16,
         lambda plan: plan.items * 16 - 2 * min(plan.items, plan.ctas),
     )
+    assert_warm_stress(case, warm=1000, poisoned=1000)
+
+
+@pytest.mark.parametrize("heads,mask,batch,o_dtype", _FP8_CELLS)
+def test_d128_fp8_forward_replay_and_batch_invariance(heads, mask, batch, o_dtype, request):
+    """Per-tensor FP8: the sequence alone replays byte for byte (O, Stats, Amax_O) and keeps its O and Stats bytes first,
+    last and duplicated in a larger batch, and when its neighbours change."""
+    target, *neighbours = _records(heads, _FP8, 3, seed=9090)
+    alone, expected = _replayed_alone(heads, mask, _FP8, target, repeats=4, o_dtype=o_dtype)
+    packed = _Plan(batch, heads, mask, _FP8, o_dtype)
+    _note(request.node.callspec.id, f"alone: {alone.record}; packed: {packed.record}")
+    for name, targets in (("first", [0]), ("reordered", [batch - 1]), ("duplicated", [1, batch // 2])):
+        for slot in range(batch):
+            packed.put(slot, target if slot in targets else neighbours[slot % 2])
+        packed.o_store.zero_()
+        packed.lse.fill_(float("nan"))
+        packed.launch()
+        for slot in targets:
+            assert_bitwise(snapshot({"o": packed.o[slot], "lse": packed.lse[slot]}), expected, f"{name}, batch slot {slot}")
+    for slot in range(batch):
+        packed.put(slot, target if slot == batch - 1 else neighbours[slot % 2])
+    packed.k_store[: batch - 1].copy_(packed.k_store[: batch - 1].float().mul(-0.5).to(_FP8))
+    packed.v_store[: batch - 1].copy_(packed.v_store[: batch - 1].float().add(0.75).to(_FP8))
+    packed.o_store.zero_()
+    packed.lse.fill_(float("nan"))
+    packed.launch()
+    assert_bitwise(snapshot({"o": packed.o[batch - 1], "lse": packed.lse[batch - 1]}), expected, "changed neighbours")
+
+
+@pytest.mark.parametrize("heads,mask,batch,o_dtype", _FP8_CELLS)
+def test_d128_fp8_forward_golden(heads, mask, batch, o_dtype):
+    target = _records(heads, _FP8, 3, seed=9090)[0]
+    _, expected = _replayed_alone(heads, mask, _FP8, target, repeats=3, o_dtype=o_dtype)
+    golden_mask = {"nomask": "nomask", "causal_tl": "causal-tl", "causal_br": "causal-br"}[mask]
+    layout = "mha" if heads[0] == heads[1] else "gqa"
+    assert_golden(
+        f"sdpa-sm90-dense-d128-fp8-{golden_mask}-{layout}-{str(o_dtype).split('.')[-1]}",
+        {"q": target[0].view(torch.uint8).cpu(), "k": target[1].view(torch.uint8).cpu(), "v": target[2].view(torch.uint8).cpu()},
+        expected,
+    )
+
+
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
+@pytest.mark.parametrize("tile_n", [128, 256])
+def test_d128_fp8_stages_warm_stress(tile_n):
+    """The FP8 rings: raw K/V stages the transposer warps read and hand back, and the transposed V stages the consumers
+    release, refilled every KV tile of a long KV."""
+    from warm_stress import StressCase, assert_warm_stress
+
+    heads, batch = (8, 8, 256, 4096), 8
+    plan = _Plan(batch, heads, "nomask", _FP8, torch.bfloat16, tile_n=tile_n)
+    for slot, record in enumerate(_records(heads, _FP8, batch, seed=2090)):
+        plan.put(slot, record)
+    tiles = 4096 // tile_n
+    case = StressCase(
+        f"SM90 D128 FP8 stages (tile_n {tile_n})",
+        plan.launch,
+        {"o": plan.o_store, "lse": plan.lse, "amax_o": plan.scales["amax_o"]},
+        thread_blocks=min(plan.items, plan.ctas),
+        refills_per_launch=plan.items * (tiles - 2),
+    )
+    _note(case.name, plan.record)
     assert_warm_stress(case, warm=1000, poisoned=1000)
