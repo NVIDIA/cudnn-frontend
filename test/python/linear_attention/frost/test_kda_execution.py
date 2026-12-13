@@ -236,3 +236,17 @@ def test_kda_backward_only_changed_input_replay(dim, dtype, optional, length):
     finally:
         torch.cuda.synchronize()
         graph.reset()
+
+
+@pytest.mark.parametrize("dim", [64, 128])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("regime", ["normal", "big_key", "steep_gate"])
+def test_kda_steep_decay_fast_scan_parity(dim, dtype, regime):
+    """Unnormalized KDA forward/backward matches FP64 across normal, large-key, and steep-gate chunks."""
+    case = make_case("kda", dtype, T=65, H=2, K=dim, V=dim, seed=421)
+    if regime == "big_key":
+        # Push a single key channel past the warp-wide exponent threshold to trigger the exact fallback.
+        case.k[0, 3, 0, dim - 1] = 2048.0 if dtype == torch.float16 else 1e4
+    elif regime == "steep_gate":
+        case.gates["g"][0, :, 1, 0] = -12.0 if dtype == torch.bfloat16 else -2.5
+    assert_bwd_parity(Backend("frost"), case, l2norm=False)
