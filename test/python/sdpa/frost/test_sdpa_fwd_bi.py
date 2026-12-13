@@ -2698,7 +2698,7 @@ def test_fp8_kv_token_head_scales_phases_agree(d, kv_dtype):
             phases.update(
                 {
                     "THD prefill over ragged K/V": _thd(reqs, _full(reqs), d, dtype),
-                    "THD prefill over ragged K/V at independent origins": _thd(reqs, _full(reqs)[::-1], d, dtype, gaps=(3, 5, 2, 1, 4)),
+                    "THD prefill over ragged K/V at independent origins": _thd(reqs, _full(reqs)[::-1], d, dtype, gaps=(3, 2, 5, 1, 4)),
                     "chunked THD prefill over ragged K/V": _thd(reqs, [(0, 0, 300), (1, 0, 200), (0, 300, n), (2, 0, 64)], d, dtype),
                     "THD decode over ragged K/V": _thd(reqs, _paged_decode(reqs), d, dtype),
                 }
@@ -2733,6 +2733,22 @@ def test_fp8_kv_token_head_scales_ragged_kv_need_kv_offsets(case, monkeypatch):
     reqs = _th_problem(128)
     with pytest.raises(Exception, match="ragged offset"):
         _thd(reqs, _full(reqs), 128, torch.bfloat16)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM != 90, reason="the SM90 stand-alone adapter")
+@pytest.mark.parametrize("thd", [False, True], ids=["dense", "ragged"])
+def test_fp8_kv_token_head_scales_sm90_standalone_declined(thd):
+    """The SM90 stand-alone execute() binds no per-key K / V scales, so its support check declines them before compiling:
+    only the graph, which binds them, admits the plan."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
+
+    q, o = (torch.empty(1, 8, 64, 128, dtype=torch.bfloat16, device="cuda") for _ in range(2))
+    k, v = (torch.empty(1, 2, 64, 128, device="cuda").to(torch.float8_e4m3fn) for _ in range(2))
+    kw = dict(thd=True, cu_seq_q_lens=True, cu_seq_kv_lens=True) if thd else {}
+    api = SdpaFwdDslSm90(q, k, v, o, batch_invariant=True, kv_scale_th=True, **kw)
+    with pytest.raises(NotImplementedError, match="graph API"):
+        api.check_support()
 
 
 @pytest.mark.L0

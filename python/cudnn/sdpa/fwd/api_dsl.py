@@ -6534,6 +6534,10 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                 self.kv_scale_th and (not self._mixed_fp8_kv or self.o_scale or (self.thd and not self.paged and not ragged_th)),
                 "per-key K / V scales outside FP8 K/V over dense, paged or ragged K/V (no per-tensor descale_v)",
             ),
+            (
+                self.kv_scale_th and not getattr(self, "_graph_binds_kv_scale_th", False),
+                "per-key K / V scales outside the graph API (execute() binds no per-key scales)",
+            ),
             (self.kv_mask_desc is not None, "a per-key kv_mask"),
             (
                 (self.score_max_desc is not None or self.score_sum_exp_desc is not None) and not self.thd,
