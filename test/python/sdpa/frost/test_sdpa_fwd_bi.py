@@ -2694,7 +2694,7 @@ def test_fp8_kv_token_head_scales_phases_agree(d, kv_dtype):
         "multi-token decode over paged K/V": _dense(reqs, [(0, 1020, 1025), (1, 513, 517), (2, 60, 64)], d, dtype, page=8),
     }
     if THD_Q:
-        if _SM in (100, 103):
+        if _SM in (90, 100, 103):
             phases.update(
                 {
                     "THD prefill over ragged K/V": _thd(reqs, _full(reqs), d, dtype),
@@ -2717,16 +2717,7 @@ def test_fp8_kv_token_head_scales_phases_agree(d, kv_dtype):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(_SM != 90 or not THD_Q, reason="SM90's class takes FP8 K/V and THD queries; SM100 / SM103 serve ragged K/V scales")
-def test_fp8_kv_token_head_scales_ragged_kv_refused():
-    """SM90 addresses per-key scales through the page table or the dense (batch, row) view: ragged K / V are refused."""
-    reqs = _th_problem(128)
-    with pytest.raises(Exception, match="descale_k / descale_v"):
-        _thd(reqs, _full(reqs), 128, torch.bfloat16)
-
-
-@pytest.mark.L0
-@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM100 / SM103")
+@pytest.mark.skipif(128 not in TH_KV_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM90 / SM100 / SM103")
 @pytest.mark.parametrize("case", ["own_offsets", "no_offsets"])
 def test_fp8_kv_token_head_scales_ragged_kv_need_kv_offsets(case, monkeypatch):
     """Over ragged K / V the scales sit at K's / V's token rows, so each must carry its port's ragged offset tensor: a scale
@@ -2745,7 +2736,7 @@ def test_fp8_kv_token_head_scales_ragged_kv_need_kv_offsets(case, monkeypatch):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM100 / SM103")
+@pytest.mark.skipif(128 not in TH_KV_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM90 / SM100 / SM103")
 @pytest.mark.parametrize("port", [0, 1], ids=["descale_k", "descale_v"])
 def test_fp8_kv_token_head_scales_ragged_kv_undersized_refused(port):
     """A ragged scale buffer holding fewer tokens than its K / V buffer is refused at execute: the kernel reads scales at
@@ -2760,7 +2751,7 @@ def test_fp8_kv_token_head_scales_ragged_kv_undersized_refused(port):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM100 / SM103")
+@pytest.mark.skipif(128 not in TH_KV_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM90 / SM100 / SM103")
 def test_fp8_kv_token_head_scales_ragged_kv_bound_stride_refused():
     """K / V declared with twice their row as token stride but bound compact are refused at execute: the scale rows follow
     the declared token units, which the bound buffer no longer has, and its scales would be counted on the wrong rows."""
@@ -2771,7 +2762,7 @@ def test_fp8_kv_token_head_scales_ragged_kv_bound_stride_refused():
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM100 / SM103")
+@pytest.mark.skipif(128 not in TH_KV_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM90 / SM100 / SM103")
 def test_fp8_kv_token_head_scales_ragged_kv_singleton_axis_pitch_refused():
     """A (B, H, 1, D) K view whose token stride is twice the declared one is refused at execute: its sequence axis is
     one, but the binder still addresses several rows of the buffer by that stride, and the scales by the declared one."""
