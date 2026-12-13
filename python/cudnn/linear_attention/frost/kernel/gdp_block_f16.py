@@ -9,7 +9,9 @@ convolution inputs of v (3 x 64 per head), k (3 x 128) and q (128), the beta inp
 * ``prep`` turns a call's rows into the recurrence's operands: the width-4 causal convolution with SiLU over v, k and
   q (the taps in front of a sequence's first row come from its slot's convolution state, or are zero at position 0),
   the L2 norm of every k and q row, ``beta = sigmoid(b)`` and the linear gate ``exp(-exp(A_log) softplus(a + dt_bias))``.
-* ``conv_state`` then leaves each sequence's last three convolution inputs in its slot.
+* ``restart`` zeroes the state pool row of every sequence at position 0, in front of the recurrence: a sequence starts
+  from a zero state whatever its slot held.
+* ``conv_state`` leaves each sequence's last three convolution inputs in its slot; it runs behind ``prep`` and the recurrence.
 * ``norm`` is the output stage: ``o * silu(z)``, RMS norm over a head's 64 channels, times the weight.
 
 A token's bytes depend on its own rows, the three rows in front of it and the parameters only: every product, sum and
@@ -40,6 +42,7 @@ TOKENS = 16  # tokens of a thread block
 PREP_THREADS = TOKENS * 16  # 16 threads of 8 channels per token: a half warp reduces a 128-channel row
 NORM_THREADS = TOKENS * 8  # 8 threads of 8 channels per token: a quarter warp reduces a head's 64 channels
 STATE_THREADS = 16
+RESTART_THREADS = VALUE_DIM  # one thread per row of a head's state
 FULL = 0xFFFFFFFF
 
 block_cache = {}
@@ -249,7 +252,7 @@ def frost_gdp_block_prep(
         acc = [F32(0.0)] * 8
         for tap in cutlass.range_constexpr(TAPS):
             back = local - I32(TAPS - 1 - tap)  # the row of the tap in the call's rows of the sequence
-            in_call = back >= I32(0)
+            in_call = (back >= I32(0)) and (token >= I32(TAPS - 1 - tap))  # offsets that do not partition the rows read no row in front of the call
             a_held = a_state + I64(local + I32(tap)) * I64(mConvState.stride[1]) * I64(2)
             a_tap = (a_x - I64(TAPS - 1 - tap) * row_bytes) if in_call else (a_held if held else a_x)
             rows = load8(a_tap)
@@ -298,6 +301,7 @@ def frost_gdp_block_conv_state(
     mPos: cute.Tensor,
     mIdx: cute.Tensor,
     mConvState: cute.Tensor,
+    total: I32,
     n_pool: I32,
 ) -> None:
     if cutlass.const_expr(USE_PDL):
@@ -308,7 +312,8 @@ def frost_gdp_block_conv_state(
     first = I32(mCu[seq])
     length = I32(mCu[I32(seq) + I32(1)]) - first
     slot = I64(mIdx[seq])
-    if (length > I32(0)) and (slot >= I64(0)) and (slot < I64(n_pool)):
+    in_rows = (first >= I32(0)) and (length > I32(0)) and (first + length <= total)
+    if in_rows and (slot >= I64(0)) and (slot < I64(n_pool)):
         c0 = I32(cb) * I32(KEY_DIM) + tidx * I32(8)
         held = I64(mPos[seq]) > I64(0)
         row_bytes = I64(mX.stride[0]) * I64(2)
@@ -327,6 +332,26 @@ def frost_gdp_block_conv_state(
             kept.append(words)
         for row in cutlass.range_constexpr(TAPS - 1):
             st_global_v4(a_state + I64(row) * state_bytes, kept[row], I32)
+
+
+@cute.kernel
+def frost_gdp_block_restart(
+    heads: cutlass.Constexpr[int],
+    mPos: cute.Tensor,
+    mIdx: cute.Tensor,
+    mState: cute.Tensor,
+    n_pool: I32,
+) -> None:
+    if cutlass.const_expr(USE_PDL):
+        wait_on_dependent_grids()
+    tidx = I32(cute.arch.thread_idx()[0])
+    seq, head, _ = cute.arch.block_idx()
+    slot = I64(mIdx[seq])
+    if (I64(mPos[seq]) == I64(0)) and (slot >= I64(0)) and (slot < I64(n_pool)):
+        a_row = mState.iterator.toint() + (slot * I64(mState.stride[0]) + I64(head) * I64(mState.stride[1]) + I64(tidx) * I64(mState.stride[2])) * I64(4)
+        zero = [I32(0)] * 4
+        for piece in cutlass.range_constexpr(KEY_DIM // 4):
+            st_global_v4(a_row + I64(16 * piece), zero, I32)
 
 
 @cute.kernel
@@ -392,13 +417,27 @@ def conv_state_host(
     mPos: cute.Tensor,
     mIdx: cute.Tensor,
     mConvState: cute.Tensor,
+    total: I32,
     n_seqs: I32,
     n_pool: I32,
     stream: cuda.CUstream,
 ) -> None:
-    frost_gdp_block_conv_state(heads, mX, mCu, mPos, mIdx, mConvState, n_pool).launch(
+    frost_gdp_block_conv_state(heads, mX, mCu, mPos, mIdx, mConvState, total, n_pool).launch(
         grid=(n_seqs, conv_channels(heads) // KEY_DIM, 1), block=(STATE_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL
     )
+
+
+@cute.jit
+def restart_host(
+    heads: cutlass.Constexpr[int],
+    mPos: cute.Tensor,
+    mIdx: cute.Tensor,
+    mState: cute.Tensor,
+    n_seqs: I32,
+    n_pool: I32,
+    stream: cuda.CUstream,
+) -> None:
+    frost_gdp_block_restart(heads, mPos, mIdx, mState, n_pool).launch(grid=(n_seqs, heads, 1), block=(RESTART_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL)
 
 
 @cute.jit
@@ -419,7 +458,8 @@ def norm_host(
 PREP_BUFFERS = ("x", "cu_seqlens", "positions", "state_indices", "conv_weight", "conv_state", "a_log", "dt_bias", "q", "k", "v", "gate", "beta")
 STATE_BUFFERS = ("x", "cu_seqlens", "positions", "state_indices", "conv_state")
 NORM_BUFFERS = ("o", "x", "norm_weight", "out")
-ALIGNED = ("x", "conv_weight", "conv_state", "q", "k", "v", "o", "norm_weight", "out")
+RESTART_BUFFERS = ("positions", "state_indices", "state")
+ALIGNED = ("x", "conv_weight", "conv_state", "q", "k", "v", "o", "norm_weight", "out", "state")
 FLAT = ("q", "k", "v", "gate", "beta", "o", "out", "conv_weight", "norm_weight")  # addressed by element: one compact run
 
 
@@ -432,9 +472,9 @@ def views(buffers, names):
 
 
 def build_block(buffers, *, heads, device, stream):
-    """Compile (cached per head count, dtypes, ranks and device) the ``prep``, ``conv_state`` and ``norm`` launches over
-    ``buffers`` (``PREP_BUFFERS`` and ``NORM_BUFFERS``)."""
-    names = tuple(dict.fromkeys(PREP_BUFFERS + NORM_BUFFERS))
+    """Compile (cached per head count, dtypes, ranks and device) the ``prep``, ``conv_state``, ``norm`` and ``restart``
+    launches over ``buffers`` (``PREP_BUFFERS``, ``NORM_BUFFERS`` and ``state``)."""
+    names = tuple(dict.fromkeys(PREP_BUFFERS + NORM_BUFFERS + RESTART_BUFFERS))
     disk_key = (int(heads), tuple((name, str(buffers[name].dtype), len(buffers[name].shape)) for name in names))
     key = (*disk_key, int(device))
     if key not in block_cache:
@@ -445,14 +485,18 @@ def build_block(buffers, *, heads, device, stream):
             cache_key=repr((__name__, "prep", disk_key)), symbol="frost_la_gdp_block_prep_f16", options=options,
         )  # fmt: skip
         state = compile_cached(
-            conv_state_host, int(heads), *views(buffers, STATE_BUFFERS), I32(1), I32(1), a_stream,
+            conv_state_host, int(heads), *views(buffers, STATE_BUFFERS), I32(1), I32(1), I32(1), a_stream,
             cache_key=repr((__name__, "conv_state", disk_key)), symbol="frost_la_gdp_block_conv_state_f16", options=options,
         )  # fmt: skip
         norm = compile_cached(
             norm_host, int(heads), *views(buffers, NORM_BUFFERS), I32(1), a_stream,
             cache_key=repr((__name__, "norm", disk_key)), symbol="frost_la_gdp_block_norm_f16", options=options,
         )  # fmt: skip
-        block_cache[key] = (prep, state, norm)
+        restart = compile_cached(
+            restart_host, int(heads), *views(buffers, RESTART_BUFFERS), I32(1), I32(1), a_stream,
+            cache_key=repr((__name__, "restart", disk_key)), symbol="frost_la_gdp_block_restart_f16", options=options,
+        )  # fmt: skip
+        block_cache[key] = (prep, state, norm, restart)
     return block_cache[key]
 
 
@@ -461,11 +505,21 @@ def placed(buffers, names):
 
 
 def run_prep(compiled, buffers, *, stream) -> None:
-    """The recurrence's operands of the call's rows, then each sequence's convolution state."""
-    prep, state, _ = compiled
+    """The recurrence's operands of the call's rows; reads the slots, writes none."""
     total, n_seqs, n_pool = int(buffers["x"].shape[0]), int(buffers["state_indices"].shape[0]), int(buffers["conv_state"].shape[0])
-    cpp_launcher.launch(prep, *placed(buffers, PREP_BUFFERS), total, n_seqs, n_pool, cuda.CUstream(int(stream)))
-    cpp_launcher.launch(state, *placed(buffers, STATE_BUFFERS), n_seqs, n_pool, cuda.CUstream(int(stream)))
+    cpp_launcher.launch(compiled[0], *placed(buffers, PREP_BUFFERS), total, n_seqs, n_pool, cuda.CUstream(int(stream)))
+
+
+def run_conv_state(compiled, buffers, *, stream) -> None:
+    """Each sequence's last three convolution inputs into its slot."""
+    total, n_seqs, n_pool = int(buffers["x"].shape[0]), int(buffers["state_indices"].shape[0]), int(buffers["conv_state"].shape[0])
+    cpp_launcher.launch(compiled[1], *placed(buffers, STATE_BUFFERS), total, n_seqs, n_pool, cuda.CUstream(int(stream)))
+
+
+def run_restart(compiled, buffers, *, stream) -> None:
+    """A zero state for every sequence at position 0."""
+    n_seqs, n_pool = int(buffers["state_indices"].shape[0]), int(buffers["state"].shape[0])
+    cpp_launcher.launch(compiled[3], *placed(buffers, RESTART_BUFFERS), n_seqs, n_pool, cuda.CUstream(int(stream)))
 
 
 def run_norm(compiled, buffers, *, stream) -> None:

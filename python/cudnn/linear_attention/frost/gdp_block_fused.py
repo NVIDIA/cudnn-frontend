@@ -1,0 +1,315 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Host entry of the fused GDP block (``kernel/gdp_block_f16.py`` around the ``call_invariant`` recurrence).
+
+The block is batch invariant and call invariant: a token's output bytes depend on its sequence's rows up to that token
+and on the parameters only, not on the other sequences of the call and not on how the sequence is cut into calls.  A
+prefill, a chunked prefill and one-token decode calls of the same sequence return the same bytes.  It has no other
+mode: the constructor's ``batch_invariant`` / ``call_invariant`` keywords name the promise and accept ``True`` only.
+
+One call serves every shape.  Per token, with ``H = heads``::
+
+    x[T, 772 H] bf16 = [ z: 64 H | v in: 3 x 64 H | k in: 3 x 128 H | q in: 128 H | b: 3 H | a: H ]
+
+    v, k, q  = silu(causal_conv4(v in, k in, q in))          k, q rows L2-normalized (epsilon 1e-6)
+    beta     = sigmoid(b)                                     gate = exp(-exp(A_log) softplus(a + dt_bias))
+    o        = gated_delta_product(q, k, v, gate, beta, ...)  three Householder rows per token, K 128, V 64
+    out[T, 64 H] bf16 = rms_norm(o silu(z), epsilon 1e-5) norm_weight
+
+A slot is one row of three caller-owned buffers: the fp32 ``state`` pool and the ``open_chunk`` buffer of
+:func:`cudnn.linear_attention.gated_delta_product` (interchangeable with that op's), and ``conv_state``
+``[n_slots, 3, 704 H]`` bf16, the sequence's last three convolution inputs.  ``positions[i]`` is the number of tokens
+sequence ``i`` has consumed; at 0 the sequence starts from a zero state and whatever its slot held is ignored (the
+block zeroes the slot's ``state`` row, where the op would take it as the caller's initial state).  The recurrence's guards apply: a position that
+does not match the slot, a slot outside the pool or one that two sequences of a call name gives NaN rows for that
+sequence and leaves the slot refused until a call at position 0.
+
+A call launches the prep kernel, the restart kernel, the recurrence (the op, which allocates its output and workspace
+through torch as it always does), the convolution-state kernel and the norm kernel, on torch's current stream of the
+entry's device.  The five operand tensors between them are allocated per call through torch as well.  No slot is
+written before the host checks of the block and of the recurrence's slot operands pass.  Nothing reads a device value on the host.
+
+No DSL import at module level: the kernels are imported inside :meth:`GdpBlockFused.compile`, behind the version and
+architecture gates.  The binding checks (:func:`check_binding`) run before every compile and every launch.
+
+Not served (typed declines): an odd head count or one outside 2 .. 80, a part outside compute capability 10.x, the
+speculative window, the output mask, a quantized output, a call without slots, the backward pass.
+"""
+
+from typing import Optional, Tuple
+
+from cudnn._torch_stream import device_context  # imports no framework at module level
+from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error, cutedsl_state
+
+NAME = "the fused GDP block"
+KEY_DIM, VALUE_DIM, STEPS, TAPS = 128, 64, 3, 4
+MIN_HEADS, MAX_HEADS = 2, 80
+SUPPORTED_CC_RANGES = ((100, 109),)
+SUPPORTED_CC_TEXT = "10.x (SM100-class)"
+DSL_FLOOR = (4, 8, 0)
+DSL_FLOOR_TEXT = ".".join(str(x) for x in DSL_FLOOR)
+ALIGN_BYTES = 16
+
+
+def conv_channels(heads: int) -> int:
+    """Columns of ``x`` the convolution reads, and the row width of ``conv_state``."""
+    return heads * (STEPS * VALUE_DIM + (STEPS + 1) * KEY_DIM)
+
+
+def row_channels(heads: int) -> int:
+    """Columns of ``x``."""
+    return heads * VALUE_DIM + conv_channels(heads) + (STEPS + 1) * heads
+
+
+def out_channels(heads: int) -> int:
+    """Columns of ``out``."""
+    return heads * VALUE_DIM
+
+
+def validate_heads(heads) -> int:
+    if isinstance(heads, bool) or not isinstance(heads, int):
+        raise ValueError(f"{NAME}: heads must be an int, got {heads!r}")
+    if heads < MIN_HEADS or heads > MAX_HEADS or heads % 2:
+        raise NotImplementedError(f"{NAME} serves an even head count from {MIN_HEADS} to {MAX_HEADS} (a row is addressed in 16-byte pieces), got {heads}")
+    return heads
+
+
+def cc_supported(cc) -> bool:
+    if cc is None:
+        return False
+    code = 10 * int(cc[0]) + int(cc[1])
+    return any(lo <= code <= hi for lo, hi in SUPPORTED_CC_RANGES)
+
+
+def _dsl_error(device_cc) -> Optional[str]:
+    """The DSL gates in order (installed, version floor, the part's target); None when the installed DSL serves the part."""
+    installed, _ = cutedsl_state()
+    if not installed:
+        return f"{NAME} requires nvidia-cutlass-dsl >= {DSL_FLOOR_TEXT}; the CuTe DSL is not installed"
+    msg = cutedsl_requirement_error(NAME, floor=DSL_FLOOR)
+    if msg is None:
+        arch = cutedsl_arch_requirement_error(tuple(device_cc))
+        msg = None if arch is None else f"{NAME}: {arch}"
+    return msg
+
+
+def resolve_device(device):
+    """``device`` as a concrete ``torch.device``: a CUDA device without an index is the current one."""
+    import torch
+
+    dev = torch.device(device)
+    if dev.type == "cuda" and dev.index is None:
+        dev = torch.device("cuda", torch.cuda.current_device())
+    return dev
+
+
+def _rows_ok(t, width: int) -> bool:
+    """Unit-stride rows of ``width`` elements that start 16 bytes apart or a multiple, and do not overlap."""
+    step = ALIGN_BYTES // t.element_size()
+    return t.stride(-1) == 1 and all(stride % step == 0 and stride >= width for stride in t.stride()[:-1])
+
+
+def check_binding(
+    heads, x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out, device=None
+) -> Tuple[int, int]:
+    """The binding checks, run before every compile and every launch: ``TypeError`` for a non-tensor or a dtype,
+    ``ValueError`` for a device, shape, stride, alignment or an overlap of a written buffer.  Returns ``(tokens,
+    sequences)``.  The slot operands of the recurrence (``state``, ``open_chunk``, ``positions``) are checked again, in
+    full, by the op.  Host-only metadata arithmetic: no value of a device tensor is read."""
+    import torch
+
+    from cudnn._buffer_utils import check_buffers_disjoint
+
+    tensors = dict(
+        x=x, cu_seqlens=cu_seqlens, conv_weight=conv_weight, A_log=a_log, dt_bias=dt_bias, norm_weight=norm_weight,
+        state=state, open_chunk=open_chunk, conv_state=conv_state, state_indices=state_indices, positions=positions, out=out,
+    )  # fmt: skip
+    for name, t in tensors.items():
+        if not isinstance(t, torch.Tensor):
+            raise TypeError(f"{NAME}: {name} must be a torch.Tensor, got {type(t).__name__}")
+    want = resolve_device(device) if device is not None else x.device
+    for name, t in tensors.items():
+        if t.device != want:
+            raise ValueError(f"{NAME}: every operand must live on one device ({want}); {name} is on {t.device}")
+    bf16, fp32, ints = (torch.bfloat16,), (torch.float32,), (torch.int32, torch.int64)
+    dtypes = dict(
+        x=bf16, conv_weight=bf16, norm_weight=bf16, conv_state=bf16, out=bf16, A_log=fp32, dt_bias=fp32, state=fp32,
+        open_chunk=(torch.uint8,), cu_seqlens=ints, state_indices=ints, positions=ints,
+    )  # fmt: skip
+    for name, allowed in dtypes.items():
+        if tensors[name].dtype not in allowed:
+            raise TypeError(f"{NAME}: {name} must be {' or '.join(str(d) for d in allowed)}, got {tensors[name].dtype}")
+    conv, row, width = conv_channels(heads), row_channels(heads), out_channels(heads)
+    if x.dim() != 2 or x.shape[0] < 1 or x.shape[1] != row:
+        raise ValueError(f"{NAME}: x must be [tokens, {row}] with at least one token ({heads} heads); got {tuple(x.shape)}")
+    tokens = int(x.shape[0])
+    if cu_seqlens.dim() != 1 or cu_seqlens.shape[0] < 2:
+        raise ValueError(f"{NAME}: cu_seqlens must be [sequences + 1] with at least one sequence; got {tuple(cu_seqlens.shape)}")
+    seqs = int(cu_seqlens.shape[0]) - 1
+    for name in ("state_indices", "positions"):
+        if tuple(tensors[name].shape) != (seqs,):
+            raise ValueError(f"{NAME}: {name} must be [sequences] = [{seqs}]; got {tuple(tensors[name].shape)}")
+    if conv_weight.numel() != conv * TAPS or conv_weight.shape[0] != conv or conv_weight.shape[-1] != TAPS:
+        raise ValueError(f"{NAME}: conv_weight must be [{conv}, {TAPS}] or [{conv}, 1, {TAPS}]; got {tuple(conv_weight.shape)}")
+    for name, n in (("A_log", heads), ("dt_bias", heads), ("norm_weight", width)):
+        if tuple(tensors[name].shape) != (n,):
+            raise ValueError(f"{NAME}: {name} must be [{n}]; got {tuple(tensors[name].shape)}")
+    if state.dim() != 4 or tuple(state.shape[1:]) != (heads, VALUE_DIM, KEY_DIM):
+        raise ValueError(f"{NAME}: state must be [n_slots, {heads}, {VALUE_DIM}, {KEY_DIM}]; got {tuple(state.shape)}")
+    slots = int(state.shape[0])
+    if conv_state.dim() != 3 or tuple(conv_state.shape) != (slots, TAPS - 1, conv):
+        raise ValueError(
+            f"{NAME}: conv_state must be [n_slots, {TAPS - 1}, {conv}] = [{slots}, {TAPS - 1}, {conv}] (one row per state pool row); got {tuple(conv_state.shape)}"
+        )
+    if open_chunk.dim() != 2 or open_chunk.shape[0] != slots:
+        raise ValueError(f"{NAME}: open_chunk must be [n_slots, open_chunk_size] with n_slots = {slots}; got {tuple(open_chunk.shape)}")
+    if tuple(out.shape) != (tokens, width):
+        raise ValueError(f"{NAME}: out must be [tokens, {width}] = [{tokens}, {width}]; got {tuple(out.shape)}")
+    for name in ("conv_weight", "A_log", "dt_bias", "norm_weight", "out", "cu_seqlens", "state_indices", "positions"):
+        if not tensors[name].is_contiguous():
+            raise ValueError(f"{NAME}: {name} must be contiguous; got strides {tuple(tensors[name].stride())}")
+    if not _rows_ok(x, row):
+        raise ValueError(f"{NAME}: x needs unit-stride rows that start a multiple of 16 bytes apart and do not overlap; got strides {tuple(x.stride())}")
+    if not _rows_ok(conv_state, conv):
+        raise ValueError(
+            f"{NAME}: conv_state needs unit-stride rows that start a multiple of 16 bytes apart and do not overlap; got strides {tuple(conv_state.stride())}"
+        )
+    for name in ("x", "conv_weight", "norm_weight", "conv_state", "out"):
+        if tensors[name].data_ptr() % ALIGN_BYTES:
+            raise ValueError(
+                f"{NAME}: {name} must start at a {ALIGN_BYTES}-byte aligned address, got data_ptr % {ALIGN_BYTES} = {tensors[name].data_ptr() % ALIGN_BYTES}"
+            )
+    step = ALIGN_BYTES // state.element_size()
+    strides = state.stride()
+    if (
+        strides[3] != 1
+        or any(s % step for s in strides[:3])
+        or strides[2] < KEY_DIM
+        or strides[1] < VALUE_DIM * strides[2]
+        or strides[0] < heads * strides[1]
+        or state.data_ptr() % ALIGN_BYTES
+    ):
+        raise ValueError(
+            f"{NAME}: state needs [{heads}, {VALUE_DIM}, {KEY_DIM}] rows with unit K stride and 16-byte aligned, non-overlapping row, head and slot strides; got {tuple(strides)}"
+        )
+    written = [("out", out), ("conv_state", conv_state), ("state", state), ("open_chunk", open_chunk)]
+    read = [(name, t) for name, t in tensors.items() if name not in ("out", "conv_state", "state", "open_chunk")]
+    check_buffers_disjoint(written, read, what=f"the kernels of {NAME}")
+    return tokens, seqs
+
+
+def check_support(heads, *operands, device=None, device_cc=None) -> Tuple[int, int]:
+    """:func:`check_binding` plus the architecture gate (``NotImplementedError`` for operands off a CUDA device or a
+    part the block does not serve).  ``device_cc`` overrides the compute-capability probe (tests)."""
+    import torch
+
+    shape = check_binding(heads, *operands, device=device)
+    dev = operands[0].device
+    if device_cc is None and dev.type != "cuda":
+        raise NotImplementedError(f"{NAME} serves CUDA tensors only; the operands are on {dev}")
+    cc = tuple(torch.cuda.get_device_capability(dev)) if device_cc is None else tuple(device_cc)
+    if not cc_supported(cc):
+        raise NotImplementedError(f"{NAME} serves compute capability {SUPPORTED_CC_TEXT}; this device is {cc[0]}.{cc[1]}")
+    return shape
+
+
+class GdpBlockFused:
+    """The fused GDP block of one rank's ``heads`` heads: built once, called for every prefill and decode of every
+    layer (all tensors are call arguments).  ``batch_invariant`` and ``call_invariant`` state what every call
+    guarantees and accept ``True`` only; they are also readable as attributes.  The device is resolved to a concrete
+    CUDA ordinal at construction and every operand of every call must live on it.  An entry built for a non-CUDA
+    device (host tests) runs every decline."""
+
+    def __init__(self, device, heads: int, *, batch_invariant: bool = True, call_invariant: bool = True):
+        for name, value in (("batch_invariant", batch_invariant), ("call_invariant", call_invariant)):
+            if value is not True:
+                raise NotImplementedError(f"{NAME} has no other mode: {name} must be True, got {value!r}")
+        self.device = resolve_device(device)
+        self.heads: int = validate_heads(heads)
+        self.batch_invariant = True
+        self.call_invariant = True
+        self.conv_channels = conv_channels(self.heads)
+        self.row_channels = row_channels(self.heads)
+        self.out_channels = out_channels(self.heads)
+        self.compiled = {}  # by the dtypes of the three index operands: a compiled kernel reads them as compiled
+
+    def _buffers(self, operands, tokens):
+        """The kernels' operand table of a call, with the five operands of the recurrence allocated for it."""
+        import torch
+
+        x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, state, _, conv_state, state_indices, positions, out = operands
+
+        h, dev = self.heads, self.device
+        return dict(
+            x=x, cu_seqlens=cu_seqlens, positions=positions, state_indices=state_indices, conv_weight=conv_weight, conv_state=conv_state,
+            a_log=a_log, dt_bias=dt_bias, norm_weight=norm_weight, out=out, state=state,
+            q=torch.empty(tokens, h, KEY_DIM, dtype=torch.bfloat16, device=dev),
+            k=torch.empty(tokens * STEPS, h, KEY_DIM, dtype=torch.bfloat16, device=dev),
+            v=torch.empty(tokens * STEPS, h, VALUE_DIM, dtype=torch.bfloat16, device=dev),
+            gate=torch.empty(tokens, h, dtype=torch.float32, device=dev),
+            beta=torch.empty(tokens * STEPS, h, dtype=torch.float32, device=dev),
+        )  # fmt: skip
+
+    @staticmethod
+    def _key(buffers):
+        return tuple(str(buffers[name].dtype) for name in ("cu_seqlens", "state_indices", "positions"))
+
+    def _compile(self, buffers) -> None:
+        import torch
+
+        msg = _dsl_error(torch.cuda.get_device_capability(self.device))
+        if msg is not None:
+            raise NotImplementedError(msg)
+        from .kernel import gdp_block_f16 as kernels
+
+        with device_context(self.device):
+            stream = torch.cuda.current_stream(self.device).cuda_stream
+            self.compiled[self._key(buffers)] = kernels.build_block({**buffers, "o": buffers["out"]}, heads=self.heads, device=self.device.index, stream=stream)
+
+    def compile(self, x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, *, state, open_chunk, conv_state, state_indices, positions, out) -> None:
+        """Validate (typed declines, on every call), gate the DSL and compile the block's three kernels (once per dtype of the
+        index operands).  Launches nothing and writes no operand; the recurrence compiles on the first call of a shape, as the op
+        does."""
+        operands = (x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out)
+        tokens, _ = check_support(self.heads, *operands, device=self.device)
+        buffers = self._buffers(operands, tokens)
+        if self._key(buffers) not in self.compiled:
+            self._compile(buffers)
+
+    def __call__(self, x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, *, state, open_chunk, conv_state, state_indices, positions, out):
+        """Run the block over the call's rows and return ``out``.  A call in which every sequence holds one token is a
+        decode step, any other a prefill; both give a token the same bytes.  ``state``, ``open_chunk`` and
+        ``conv_state`` rows of the named slots are updated in place."""
+        import torch
+
+        from cudnn.linear_attention.ops import gated_delta_product
+        from cudnn.linear_attention.ops.gdp_open_chunk import check_open_chunk
+
+        from .kernel import gdp_block_f16 as kernels
+
+        operands = (x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out)
+        tokens, _ = check_binding(self.heads, *operands, device=self.device)
+        buffers = self._buffers(operands, tokens)
+        key = self._key(buffers)
+        if key not in self.compiled:
+            check_support(self.heads, *operands, device=self.device)
+            self._compile(buffers)
+        # the op's own checks of its slot operands, in front of the first launch: a call it would decline writes no slot
+        others = (("cu_seqlens", cu_seqlens),)
+        rows = (buffers["q"], buffers["k"], buffers["v"], buffers["gate"], buffers["beta"])
+        check_open_chunk(open_chunk, positions, *rows, state, state_indices, STEPS, False, others)
+        with device_context(self.device):
+            stream = torch.cuda.current_stream(self.device).cuda_stream
+            compiled = self.compiled[key]
+            kernels.run_prep(compiled, buffers, stream=stream)
+            kernels.run_restart(compiled, buffers, stream=stream)
+            core = gated_delta_product(
+                buffers["q"], buffers["k"], buffers["v"], buffers["gate"], buffers["beta"], cu_seqlens, STEPS,
+                scale=KEY_DIM**-0.5, batch_invariant=True, call_invariant=True, gate_domain="linear",
+                initial_state=state, state_indices=state_indices, open_chunk=open_chunk, positions=positions,
+            )  # fmt: skip
+            buffers["o"] = core[0] if isinstance(core, tuple) else core
+            kernels.run_conv_state(compiled, buffers, stream=stream)
+            kernels.run_norm(compiled, buffers, stream=stream)
+        return out

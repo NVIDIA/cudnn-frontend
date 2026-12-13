@@ -1,0 +1,433 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The fused GDP block (``cudnn.linear_attention.frost.gdp_block_fused``): the typed declines of its host entry (host-only,
+CPU tensors) and, on a cc 10.x device, what it promises: a prefill, a chunked prefill and one-token decode calls return
+the same bytes, a packed call returns each sequence's solo bytes, the entry equals its stages run apart, the
+recurrence's slot guards reach the block's output, a declined call writes no slot, no call reads a device value on the
+host, and a captured call replays."""
+
+import pytest
+
+torch = pytest.importorskip("torch")
+cudnn = pytest.importorskip("cudnn")
+
+from cudnn.linear_attention.frost import gdp_block_fused as entry  # noqa: E402
+
+pytestmark = [pytest.mark.L0]
+
+K, V, N = entry.KEY_DIM, entry.VALUE_DIM, entry.STEPS
+NAMES = ("x", "cu_seqlens", "conv_weight", "A_log", "dt_bias", "norm_weight")
+SLOT_NAMES = ("state", "open_chunk", "conv_state", "state_indices", "positions", "out")
+
+
+def test_widths_per_head_count():
+    assert (entry.row_channels(24), entry.conv_channels(24), entry.out_channels(24)) == (18528, 16896, 1536)
+    assert (entry.row_channels(6), entry.conv_channels(6), entry.out_channels(6)) == (4632, 4224, 384)
+    block = entry.GdpBlockFused("cpu", 80)
+    assert (block.row_channels, block.conv_channels, block.out_channels) == (61760, 56320, 5120)
+
+
+def test_the_promise_is_stated_and_has_no_other_mode():
+    block = entry.GdpBlockFused("cpu", 6)
+    assert block.batch_invariant is True and block.call_invariant is True
+    for name in ("batch_invariant", "call_invariant"):
+        with pytest.raises(NotImplementedError, match=name):
+            entry.GdpBlockFused("cpu", 6, **{name: False})
+        with pytest.raises(NotImplementedError, match=name):
+            entry.GdpBlockFused("cpu", 6, **{name: 1})
+
+
+@pytest.mark.parametrize("heads", (0, 1, 7, 82, 128, -6))
+def test_declines_an_unserved_head_count_by_name(heads):
+    with pytest.raises(NotImplementedError, match="even head count"):
+        entry.GdpBlockFused("cpu", heads)
+
+
+@pytest.mark.parametrize("heads", (6.0, "6", None, True))
+def test_declines_a_head_count_that_is_not_an_int(heads):
+    with pytest.raises(ValueError, match="heads must be an int"):
+        entry.GdpBlockFused("cpu", heads)
+
+
+def operands(heads=6, lens=(5,), slots=3, device="cpu", seed=0, open_chunk_size=64):
+    """One call's operands: ``(positional, keyword)`` of :class:`GdpBlockFused`, every sequence at position 0."""
+    g = torch.Generator().manual_seed(seed)
+    tokens, conv = sum(lens), entry.conv_channels(heads)
+    cu = [0]
+    for n in lens:
+        cu.append(cu[-1] + n)
+    positional = dict(
+        x=(torch.randn(tokens, entry.row_channels(heads), generator=g) * 0.5).to(torch.bfloat16),
+        cu_seqlens=torch.tensor(cu, dtype=torch.int32),
+        conv_weight=(torch.randn(conv, 1, entry.TAPS, generator=g) * 0.5).to(torch.bfloat16),
+        A_log=torch.empty(heads).uniform_(0.02, 0.1, generator=g).log(),
+        dt_bias=torch.full((heads,), -4.0),
+        norm_weight=(1 + 0.1 * torch.randn(heads * V, generator=g)).to(torch.bfloat16),
+    )
+    keyword = dict(
+        state=torch.zeros(slots, heads, V, K),
+        open_chunk=torch.zeros(slots, open_chunk_size, dtype=torch.uint8),
+        conv_state=torch.zeros(slots, entry.TAPS - 1, conv, dtype=torch.bfloat16),
+        state_indices=torch.arange(len(lens), dtype=torch.int32),
+        positions=torch.zeros(len(lens), dtype=torch.int64),
+        out=torch.empty(tokens, heads * V, dtype=torch.bfloat16),
+    )
+    return {n: t.to(device) for n, t in positional.items()}, {n: t.to(device) for n, t in keyword.items()}
+
+
+def host_check(positional, keyword, heads=6, **kw):
+    return entry.check_binding(heads, *(positional[n] for n in NAMES), *(keyword[n] for n in SLOT_NAMES), **kw)
+
+
+def test_served_operands_pass_the_host_checks():
+    positional, keyword = operands(lens=(5, 1, 9))
+    assert host_check(positional, keyword, device="cpu") == (15, 3)
+    positional["conv_weight"] = positional["conv_weight"].reshape(-1, entry.TAPS)
+    keyword["state_indices"] = keyword["state_indices"].long()
+    keyword["positions"] = keyword["positions"].int()
+    assert host_check(positional, keyword) == (15, 3)
+
+
+def misaligned(t):
+    """``t``'s values in a buffer that starts two bytes off a 16-byte boundary."""
+    raw = torch.empty(t.numel() * t.element_size() + 32, dtype=torch.uint8)
+    offset = (-raw.data_ptr()) % 16 + 2
+    view = raw[offset : offset + t.numel() * t.element_size()].view(t.dtype).reshape(t.shape)
+    view.copy_(t)
+    return view
+
+
+def mutations():
+    conv, row = entry.conv_channels(6), entry.row_channels(6)
+    return {
+        "x is not a tensor": ("x", lambda p, k: [[0.0]], TypeError),
+        "x fp32": ("x", lambda p, k: p["x"].float(), TypeError),
+        "x of another head count": ("x", lambda p, k: p["x"][:, : row - 2], ValueError),
+        "x with rows 8 bytes apart": ("x", lambda p, k: torch.zeros(5, row + 4, dtype=torch.bfloat16)[:, :row], ValueError),
+        "x misaligned": ("x", lambda p, k: misaligned(p["x"]), ValueError),
+        "cu_seqlens fp32": ("cu_seqlens", lambda p, k: p["cu_seqlens"].float(), TypeError),
+        "cu_seqlens without a sequence": ("cu_seqlens", lambda p, k: p["cu_seqlens"][:1], ValueError),
+        "conv_weight of another width": ("conv_weight", lambda p, k: p["conv_weight"][: conv - 8], ValueError),
+        "A_log bf16": ("A_log", lambda p, k: p["A_log"].to(torch.bfloat16), TypeError),
+        "dt_bias of another head count": ("dt_bias", lambda p, k: p["dt_bias"][:4], ValueError),
+        "norm_weight of another width": ("norm_weight", lambda p, k: p["norm_weight"][:-1], ValueError),
+        "state of another head count": ("state", lambda p, k: torch.zeros(3, 8, V, K), ValueError),
+        "state bf16": ("state", lambda p, k: k["state"].to(torch.bfloat16), TypeError),
+        "open_chunk of another pool": ("open_chunk", lambda p, k: k["open_chunk"][:2], ValueError),
+        "conv_state of another pool": ("conv_state", lambda p, k: k["conv_state"][:2], ValueError),
+        "conv_state fp32": ("conv_state", lambda p, k: k["conv_state"].float(), TypeError),
+        "conv_state with strided channels": ("conv_state", lambda p, k: torch.zeros(3, 3, 2 * conv, dtype=torch.bfloat16)[:, :, ::2], ValueError),
+        "state_indices of another length": ("state_indices", lambda p, k: torch.zeros(2, dtype=torch.int32), ValueError),
+        "positions fp32": ("positions", lambda p, k: k["positions"].float(), TypeError),
+        "positions of another length": ("positions", lambda p, k: torch.zeros(2, dtype=torch.int64), ValueError),
+        "out of another length": ("out", lambda p, k: k["out"][:4], ValueError),
+        "out fp32": ("out", lambda p, k: k["out"].float(), TypeError),
+        "out strided": ("out", lambda p, k: torch.zeros(5, 2 * 6 * V, dtype=torch.bfloat16)[:, ::2], ValueError),
+    }
+
+
+@pytest.mark.parametrize("case", sorted(mutations()))
+def test_typed_declines_name_the_operand(case):
+    name, change, error = mutations()[case]
+    positional, keyword = operands()
+    target = positional if name in positional else keyword
+    target[name] = change(positional, keyword)
+    with pytest.raises(error, match=name):
+        host_check(positional, keyword)
+
+
+def test_a_written_buffer_must_not_overlap_another_operand():
+    positional, keyword = operands()
+    row, width = entry.row_channels(6), 6 * V
+    shared = torch.zeros(5, row, dtype=torch.bfloat16)
+    positional["x"] = shared
+    keyword["out"] = shared.reshape(-1)[: 5 * width].reshape(5, width)
+    with pytest.raises(ValueError, match="out must not alias x"):
+        host_check(positional, keyword)
+    positional, keyword = operands()
+    conv = entry.conv_channels(6)
+    pool = torch.zeros(3 * 3 * conv + conv, dtype=torch.bfloat16)
+    keyword["conv_state"] = pool[: 3 * 3 * conv].reshape(3, 3, conv)
+    positional["norm_weight"] = pool[3 * 3 * conv - 8 : 3 * 3 * conv - 8 + 6 * V]
+    with pytest.raises(ValueError, match="conv_state must not alias norm_weight"):
+        host_check(positional, keyword)
+
+
+def test_every_operand_lives_on_the_entry_device_and_a_cpu_call_is_declined():
+    positional, keyword = operands()
+    block = entry.GdpBlockFused("cpu", 6)
+    with pytest.raises(NotImplementedError, match="CUDA tensors only"):
+        block(*(positional[n] for n in NAMES), **keyword)
+    with pytest.raises(NotImplementedError, match="compute capability"):
+        entry.check_support(6, *(positional[n] for n in NAMES), *(keyword[n] for n in SLOT_NAMES), device_cc=(9, 0))
+    if torch.cuda.is_available():
+        with pytest.raises(ValueError, match="one device"):
+            host_check(positional, keyword, device="cuda")
+
+
+# ---- device ----
+
+
+def served_device():
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA device")
+    cc = torch.cuda.get_device_capability(0)
+    if not entry.cc_supported(cc):
+        pytest.skip(f"{entry.NAME} serves compute capability {entry.SUPPORTED_CC_TEXT}; this device is {cc[0]}.{cc[1]}")
+    msg = entry._dsl_error(cc)
+    if msg is not None:
+        pytest.skip(msg)
+    return torch.device("cuda", 0)
+
+
+def bits_equal(a, b):
+    return a.shape == b.shape and a.dtype == b.dtype and bool((a.contiguous().view(-1).view(torch.uint8) == b.contiguous().view(-1).view(torch.uint8)).all())
+
+
+class Model:
+    """One layer's parameters and a slot pool whose buffers start with arbitrary bytes."""
+
+    def __init__(self, heads, slots, device, seed=0):
+        from cudnn.linear_attention import gated_delta_product_open_chunk_size
+
+        self.heads, self.device = heads, device
+        positional, _ = operands(heads, (1,), slots, device, seed)
+        self.weights = [positional[n] for n in NAMES[2:]]
+        self.block = entry.GdpBlockFused(device, heads)
+        g = torch.Generator(device=device).manual_seed(seed + 1)
+        self.state = torch.randn(slots, heads, V, K, generator=g, device=device)
+        self.open_chunk = torch.randint(0, 255, (slots, gated_delta_product_open_chunk_size(heads)), generator=g, device=device, dtype=torch.uint8)
+        self.conv_state = torch.randn(slots, entry.TAPS - 1, entry.conv_channels(heads), generator=g, device=device).to(torch.bfloat16)
+
+    def rows(self, tokens, seed):
+        g = torch.Generator().manual_seed(seed)
+        return (torch.randn(tokens, entry.row_channels(self.heads), generator=g) * 0.5).to(torch.bfloat16).to(self.device)
+
+    def call(self, x, lens, slots, positions, index_dtype=torch.int32):
+        cu = [0]
+        for n in lens:
+            cu.append(cu[-1] + n)
+        out = torch.empty(x.shape[0], self.heads * V, dtype=torch.bfloat16, device=self.device)
+        self.block(
+            x, torch.tensor(cu, dtype=index_dtype, device=self.device), *self.weights,
+            state=self.state, open_chunk=self.open_chunk, conv_state=self.conv_state,
+            state_indices=torch.tensor(slots, dtype=index_dtype, device=self.device), positions=torch.tensor(positions, dtype=torch.int64, device=self.device), out=out,
+        )  # fmt: skip
+        return out
+
+    def cuts(self, x, cuts, slot):
+        return torch.cat([self.call(x[a:b], [b - a], [slot], [a]) for a, b in cuts])
+
+
+@pytest.mark.parametrize("heads", (6, 24))
+def test_prefill_equals_chunked_prefill_equals_decode(heads):
+    device = served_device()
+    model = Model(heads, 4, device)
+    tokens = 150
+    x = model.rows(tokens, 3)
+    one = model.cuts(x, [(0, tokens)], 0)
+    assert bool(torch.isfinite(one.float()).all())
+    for label, cuts, slot in (
+        ("chunked", [(0, 70), (70, 139), (139, tokens)], 1),
+        ("cuts on block boundaries", [(0, 64), (64, 128), (128, tokens)], 2),
+        ("prefill then one token per call", [(0, 101)] + [(t, t + 1) for t in range(101, tokens)], 3),
+        ("one token per call from the first", [(t, t + 1) for t in range(70)], 1),
+    ):
+        got = model.cuts(x, cuts, slot)
+        assert bits_equal(got, one[: cuts[-1][1]]), label
+
+
+def test_a_packed_call_returns_each_sequence_solo_bytes_and_continues_from_its_slots():
+    device = served_device()
+    model = Model(6, 5, device)
+    x = model.rows(200, 5)
+    one = model.cuts(x, [(0, 200)], 4)
+    lens = [80, 200, 37]
+    packed = model.call(torch.cat([x[:n] for n in lens]), lens, [3, 0, 2], [0, 0, 0])
+    at = 0
+    for n in lens:
+        assert bits_equal(packed[at : at + n], one[:n])
+        at += n
+    again = model.call(torch.cat([x[80:200], x[37:100]]), [120, 63], [3, 2], [80, 37])
+    assert bits_equal(again[:120], one[80:200]) and bits_equal(again[120:], one[37:100])
+    one_each = model.call(torch.cat([x[100:101], x[200 - 1 : 200]]), [1, 1], [2, 1], [100, 0])
+    assert bits_equal(one_each[:1], one[100:101])
+
+
+def test_int64_index_operands_give_the_same_bytes():
+    device = served_device()
+    model = Model(6, 3, device)
+    x = model.rows(90, 7)
+    a = model.call(x, [50, 40], [0, 1], [0, 0], index_dtype=torch.int32)
+    b = model.call(x, [50, 40], [2, 1], [0, 0], index_dtype=torch.int64)
+    assert bits_equal(a, b)
+
+
+def stages(model, x, lens, slots, positions):
+    """The block's stages run apart on the same slots: its prep and restart kernels, the op, its conv-state and norm kernels."""
+    from cudnn.linear_attention import gated_delta_product
+    from cudnn.linear_attention.frost.kernel import gdp_block_f16 as kernels
+
+    h, dev, t = model.heads, model.device, x.shape[0]
+    cu = [0]
+    for n in lens:
+        cu.append(cu[-1] + n)
+    conv_weight, a_log, dt_bias, norm_weight = model.weights
+    buffers = dict(
+        x=x, cu_seqlens=torch.tensor(cu, dtype=torch.int32, device=dev), positions=torch.tensor(positions, dtype=torch.int64, device=dev),
+        state_indices=torch.tensor(slots, dtype=torch.int32, device=dev), conv_weight=conv_weight, conv_state=model.conv_state, a_log=a_log, dt_bias=dt_bias,
+        norm_weight=norm_weight, out=torch.empty(t, h * V, dtype=torch.bfloat16, device=dev),
+        q=torch.empty(t, h, K, dtype=torch.bfloat16, device=dev), k=torch.empty(t * N, h, K, dtype=torch.bfloat16, device=dev),
+        v=torch.empty(t * N, h, V, dtype=torch.bfloat16, device=dev), gate=torch.empty(t, h, device=dev), beta=torch.empty(t * N, h, device=dev),
+        state=model.state,
+    )  # fmt: skip
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    compiled = kernels.build_block({**buffers, "o": buffers["out"]}, heads=h, device=dev.index, stream=stream)
+    kernels.run_prep(compiled, buffers, stream=stream)
+    kernels.run_restart(compiled, buffers, stream=stream)
+    core = gated_delta_product(
+        buffers["q"], buffers["k"], buffers["v"], buffers["gate"], buffers["beta"], buffers["cu_seqlens"], N,
+        scale=K**-0.5, batch_invariant=True, call_invariant=True, gate_domain="linear",
+        initial_state=model.state, state_indices=buffers["state_indices"], open_chunk=model.open_chunk, positions=buffers["positions"],
+    )  # fmt: skip
+    buffers["o"] = core[0] if isinstance(core, tuple) else core
+    kernels.run_conv_state(compiled, buffers, stream=stream)
+    kernels.run_norm(compiled, buffers, stream=stream)
+    return buffers
+
+
+def test_the_entry_equals_its_stages_run_apart_and_its_slots_serve_the_op():
+    device = served_device()
+    a, b = Model(6, 2, device), Model(6, 2, device)
+    x = a.rows(100, 9)
+    first = a.call(x[:77], [77], [1], [0])
+    apart = stages(b, x[:77], [77], [1], [0])
+    assert bits_equal(first, apart["out"])
+    for name in ("state", "open_chunk", "conv_state"):
+        assert bits_equal(getattr(a, name)[1], getattr(b, name)[1]), name
+    # the stages continue from the entry's slot and the entry from the stages' slot
+    assert bits_equal(stages(a, x[77:], [23], [1], [77])["out"], b.call(x[77:], [23], [1], [77]))
+
+
+def reference(model, x):
+    """The block of one sequence from position 0 in fp32 torch around the op's recurrence."""
+    import torch.nn.functional as F
+
+    from cudnn.linear_attention import gated_delta_product
+
+    h, t = model.heads, x.shape[0]
+    conv = entry.conv_channels(h)
+    conv_weight, a_log, dt_bias, norm_weight = model.weights
+    z, mixed, b, a = x.float().split([h * V, conv, N * h, h], dim=-1)
+    y = F.conv1d(mixed.t().unsqueeze(0), conv_weight.float().reshape(conv, 1, entry.TAPS), padding=entry.TAPS - 1, groups=conv)[0, :, :t].t()
+    y = F.silu(y.to(torch.bfloat16).float()).to(torch.bfloat16).float()
+    v, k, q = y.split([N * h * V, N * h * K, h * K], dim=-1)
+    k, q = k.reshape(t * N, h, K), q.reshape(t, h, K)
+    k = k * torch.rsqrt(k.square().sum(-1, keepdim=True) + 1e-6)
+    q = q * torch.rsqrt(q.square().sum(-1, keepdim=True) + 1e-6)
+    gate = (-a_log.exp() * F.softplus(a + dt_bias)).exp()
+    beta = b.sigmoid().to(torch.bfloat16).float().reshape(t * N, h)
+    core = gated_delta_product(
+        q.to(torch.bfloat16).contiguous(), k.to(torch.bfloat16).contiguous(), v.reshape(t * N, h, V).to(torch.bfloat16).contiguous(), gate.contiguous(), beta.contiguous(),
+        torch.tensor([0, t], dtype=torch.int32, device=x.device), N,
+        scale=K**-0.5, batch_invariant=True, call_invariant=True, gate_domain="linear", initial_state=torch.zeros(1, h, V, K, device=x.device),
+    )  # fmt: skip
+    core = (core[0] if isinstance(core, tuple) else core).float().reshape(t, h, V)
+    hs = core * F.silu(z).reshape(t, h, V)
+    hs = hs * torch.rsqrt(hs.square().mean(-1, keepdim=True) + 1e-5)
+    return hs.reshape(t, h * V) * norm_weight.float()
+
+
+def test_the_block_matches_a_torch_model_of_its_stages():
+    device = served_device()
+    model = Model(6, 1, device)
+    x = model.rows(96, 11)
+    got = model.call(x, [96], [0], [0]).float()
+    want = reference(model, x)
+    assert (got - want).abs().max().item() < 0.1
+    assert ((got - want).abs().mean() / want.abs().mean()).item() < 0.01
+
+
+def test_the_slot_guards_reach_the_output():
+    device = served_device()
+    model = Model(6, 4, device)
+    x = model.rows(120, 13)
+    one = model.cuts(x, [(0, 120)], 3)
+    model.call(torch.cat([x[:50], x[:50]]), [50, 50], [0, 1], [0, 0])
+    # sequence 0 resumes at the wrong position, sequence 1 at the right one
+    out = model.call(torch.cat([x[60:70], x[50:60]]), [10, 10], [0, 1], [60, 50])
+    assert bool(torch.isnan(out[:10].float()).all())
+    assert bits_equal(out[10:], one[50:60])
+    # the refused slot stays refused until a call at position 0
+    assert bool(torch.isnan(model.call(x[50:60], [10], [0], [50]).float()).all())
+    assert bits_equal(model.call(x[:30], [30], [0], [0]), one[:30])
+    # a slot outside the pool, and one slot named by two sequences
+    assert bool(torch.isnan(model.call(x[:5], [5], [9], [0]).float()).all())
+    twice = model.call(torch.cat([x[:8], x[:8], x[:8]]), [8, 8, 8], [2, 2, 1], [0, 0, 0])
+    assert bool(torch.isnan(twice[:16].float()).all()) and bits_equal(twice[16:], one[:8])
+
+
+def test_a_declined_call_writes_no_slot():
+    device = served_device()
+    model = Model(6, 2, device)
+    x = model.rows(40, 15)
+    model.call(x[:20], [20], [1], [0])
+    kept = {name: getattr(model, name).clone() for name in ("state", "open_chunk", "conv_state")}
+    with pytest.raises(ValueError, match="open_chunk"):  # the op's own check of the buffer's size
+        out = torch.empty(20, 6 * V, dtype=torch.bfloat16, device=device)
+        model.block(
+            x[20:], torch.tensor([0, 20], dtype=torch.int32, device=device), *model.weights, state=model.state, open_chunk=model.open_chunk[:, :-16],
+            conv_state=model.conv_state, state_indices=torch.tensor([1], dtype=torch.int32, device=device), positions=torch.tensor([20], dtype=torch.int64, device=device), out=out,
+        )  # fmt: skip
+    torch.cuda.synchronize()
+    for name, before in kept.items():
+        assert bits_equal(getattr(model, name), before), name
+
+
+def test_a_warm_call_reads_no_device_value_on_the_host():
+    device = served_device()
+    model = Model(6, 2, device)
+    x = model.rows(70, 17)
+    model.call(x[:69], [69], [0], [0])
+    lens, slots, positions = [1], [0], [69]
+    cu = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    index = torch.tensor(slots, dtype=torch.int32, device=device)
+    position = torch.tensor(positions, dtype=torch.int64, device=device)
+    out = torch.empty(1, 6 * V, dtype=torch.bfloat16, device=device)
+    row = x[69:70].clone()
+    kw = dict(state=model.state, open_chunk=model.open_chunk, conv_state=model.conv_state, state_indices=index, positions=position, out=out)
+    previous = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        model.block(row, cu, *model.weights, **kw)
+    finally:
+        torch.cuda.set_sync_debug_mode(previous)
+    assert bool(torch.isfinite(out.float()).all())
+
+
+def test_a_captured_decode_call_replays():
+    device = served_device()
+    eager, graphed = Model(6, 2, device), Model(6, 2, device)
+    x = eager.rows(80, 19)
+    want = eager.cuts(x, [(0, 60)] + [(t, t + 1) for t in range(60, 80)], 1)
+    graphed.call(x[:60], [60], [1], [0])
+    graphed.call(x[60:61], [1], [1], [60])  # warm: the shape's first call compiles
+    row = torch.empty(1, x.shape[1], dtype=torch.bfloat16, device=device)
+    cu = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    index = torch.tensor([1], dtype=torch.int32, device=device)
+    position = torch.zeros(1, dtype=torch.int64, device=device)
+    out = torch.empty(1, 6 * V, dtype=torch.bfloat16, device=device)
+    kw = dict(state=graphed.state, open_chunk=graphed.open_chunk, conv_state=graphed.conv_state, state_indices=index, positions=position, out=out)
+    row.copy_(x[61:62])
+    position.fill_(61)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        graphed.block(row, cu, *graphed.weights, **kw)
+    got = []
+    for t in range(61, 80):
+        row.copy_(x[t : t + 1])
+        position.fill_(t)
+        graph.replay()
+        got.append(out.clone())
+    assert bits_equal(torch.cat(got), want[61:])
