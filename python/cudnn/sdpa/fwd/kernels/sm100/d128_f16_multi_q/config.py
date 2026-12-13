@@ -286,6 +286,9 @@ def make_cfg_d128(params: TemplateParams, *, cga1_kv_stages: int = 2) -> Tuple[C
         raise ValueError("parameters select a different half main implementation")
     if params.thd_varlen and params.split_kv > 1:
         raise ValueError("THD split-KV requires the single-Q implementation")
+    if params.paged_kv and 0 < params.page_size < 8:
+        # K / V load as page-sized TMA boxes; pages of 1 / 2 / 4 keys need a gather stage (single-Q or swap-AB).
+        raise ValueError("multi-Q: page_size below 8 needs a gather stage; got %d" % params.page_size)
     _validate_params("d128", params)
     # The per-key kv_mask and the bias read from GMEM (the -inf softmax body) on the 128-wide tile: no SMEM block, so the geometry is
     # the plain record's.
@@ -807,6 +810,8 @@ def _make_cfg_small_d_sm100(params: TemplateParams, *, tile_k: int) -> Tuple[Cfg
     a Capabilities / check_support decline."""
     flavor = f"d{tile_k}"
     tag = f"sm100 {flavor}"
+    if params.paged_kv and 0 < params.page_size < 8:
+        raise ValueError(f"{tag}: page_size below 8 needs a gather stage; got {params.page_size}")
     _validate_params(flavor, params)
     if params.dtype_qkv <= 1:
         raise ValueError(

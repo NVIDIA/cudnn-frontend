@@ -903,8 +903,133 @@ def test_paged_adapter_small_pages_single_q_needs_the_d128_row(page):
     assert _api(128).check_support()
     with pytest.raises(NotImplementedError, match="D128/V128"):
         _api(96).check_support()
-    with pytest.raises(NotImplementedError, match="TILE_CGA_M"):
+    with pytest.raises(NotImplementedError, match="gather stage"):
         _api(128, cga=2).check_support()
+
+
+def _small_page_api(layout, d, s_q, page, *, d_v=None, cga=None, split_kv=None, B=3, H=8, KH=2, pages=24):
+    """A standalone BF16 plan over ``page``-key pools, bottom-right causal, dense or compact-THD Q."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+
+    d_v = d if d_v is None else d_v
+    thd = layout == "thd"
+    q_buf = torch.randn(B, s_q, H, d, device="cuda", dtype=torch.bfloat16)
+    o_buf = torch.empty(B, s_q, H, d_v, device="cuda", dtype=torch.bfloat16)
+    k_pool = torch.randn(B * pages, page, KH, d, device="cuda", dtype=torch.bfloat16)
+    v_pool = torch.randn(B * pages, page, KH, d_v, device="cuda", dtype=torch.bfloat16)
+    api = SdpaFwdDslSm100(
+        sample_q=q_buf.transpose(1, 2),
+        sample_k=k_pool.permute(0, 2, 1, 3),
+        sample_v=v_pool.permute(0, 2, 1, 3),
+        sample_o=o_buf.transpose(1, 2),
+        is_causal=True,
+        causal_bottom_right=True,
+        seq_kv_lens_present=True,
+        seq_q_lens_present=not thd,
+        thd=thd,
+        max_total_seq_len_q=B * s_q if thd else None,
+        paged_page_size=page,
+        paged_max_seq_len_kv=pages * page,
+        cga=cga,
+        split_kv=split_kv,
+    )
+    return api, q_buf, o_buf, k_pool, v_pool
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("page", [1, 2, 4, 16])
+def test_paged_adapter_small_pages_decline_the_unsplit_thd_multi_q(page):
+    """Unsplit THD D128 at one CTA lowers onto the multi-Q body, whose K / V loads are page-sized TMA boxes: pages of 1 / 2 / 4
+    keys decline, page 16 is the control."""
+    api = _small_page_api("thd", 128, 64, page, cga=1, split_kv=1)[0]
+    if page == 16:
+        assert api.check_support()
+        return
+    with pytest.raises(NotImplementedError, match="gather stage"):
+        api.check_support()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("page", [1, 2, 4])
+def test_paged_adapter_small_pages_keep_the_d128_envelope_swap_ab(page):
+    """Dense D96 with one query row lowers onto the swap-AB decode body, whose gather predicates each column: accepted."""
+    api = _small_page_api("dense", 96, 1, page)[0]
+    assert api.check_support()
+    from cudnn.sdpa.fwd.api_dsl import _SM100_DECODE_KERNEL_FILES, _sm100_kernel_choice
+
+    assert _sm100_kernel_choice(api.flavor, api.template_params())[0] == _SM100_DECODE_KERNEL_FILES[(256, 256)]
+
+
+SMALL_PAGE_MATRIX_D = {"d64": (64, 64), "d96": (96, 96), "d128": (128, 128), "d192": (192, 128), "d256": (256, 256)}
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("s_q", [1, 4, 64])
+@pytest.mark.parametrize("dims", list(SMALL_PAGE_MATRIX_D))
+@pytest.mark.parametrize("layout", ["dense", "thd"])
+def test_paged_adapter_small_pages_admission_matrix(layout, dims, s_q):
+    """Every standalone plan accepted at pages of 1 / 2 / 4 keys (any CGA / split request) runs and matches the reference with
+    K and V on independent page orders and NaN in every page no table slot reaches; every decline is a support error."""
+    from cudnn.sdpa.fwd.api_dsl import _sm100_kernel_choice
+
+    d, d_v = SMALL_PAGE_MATRIX_D[dims]
+    B, H, KH, pages = 3, 8, 2, 160
+    accepted = []
+    for page in (1, 2, 4):
+        lens = [s_q + 5, s_q + 77, s_q]
+        for cga in (None, 1, 2):
+            for split_kv in (None, 2):
+                api, q_buf, o_buf, k_pool, v_pool = _small_page_api(layout, d, s_q, page, d_v=d_v, cga=cga, split_kv=split_kv, B=B, H=H, KH=KH, pages=pages)
+                try:
+                    api.check_support()
+                except (NotImplementedError, ValueError):
+                    continue
+                body = _sm100_kernel_choice(api.flavor, api.template_params())[0]
+                torch.manual_seed(page)
+                n_live = [-(-n // page) for n in lens]
+                tables = []
+                for pool in (k_pool, v_pool):
+                    perm = torch.randperm(B * pages, device="cuda")
+                    table = torch.empty(B, pages, dtype=torch.int32, device="cuda")
+                    live = torch.zeros(B * pages, dtype=torch.bool, device="cuda")
+                    cur = 0
+                    for b, n in enumerate(n_live):
+                        table[b, :n] = perm[cur : cur + n].to(torch.int32)
+                        live[perm[cur : cur + n]] = True
+                        cur += n
+                    table[:, :] = torch.where(
+                        torch.arange(pages, device="cuda").view(1, -1) < torch.tensor(n_live, device="cuda").view(-1, 1), table, perm[cur].to(torch.int32)
+                    )
+                    pool[~live] = float("nan")
+                    tables.append(table)
+                api.compile()
+                ws = torch.empty(max(api.scratch_workspace_bytes(), 1), device="cuda", dtype=torch.uint8)
+                o_buf.fill_(float("nan"))
+                seq_kv = torch.tensor(lens, dtype=torch.int32, device="cuda")
+                seq_q = torch.full((B,), s_q, dtype=torch.int32, device="cuda")
+                thd = layout == "thd"
+                api.execute(
+                    q_buf.view(-1, H, d) if thd else q_buf.transpose(1, 2),
+                    k_pool.permute(0, 2, 1, 3),
+                    v_pool.permute(0, 2, 1, 3),
+                    o_buf.view(-1, H, d_v) if thd else o_buf.transpose(1, 2),
+                    seq_kv_lens=seq_kv,
+                    seq_q_lens=seq_q,
+                    block_table=tables[0],
+                    block_table_v=tables[1],
+                    workspace=ws,
+                )
+                torch.cuda.synchronize()
+                v_aligned = torch.zeros_like(v_pool)
+                for b, n in enumerate(n_live):
+                    v_aligned[tables[0][b, :n].long()] = v_pool[tables[1][b, :n].long()]
+                ref, _ = _ref_rows(q_buf.transpose(1, 2), k_pool, v_aligned, tables[0], seq_kv, False, 1.0 / math.sqrt(d), causal_br=True)
+                got = o_buf.transpose(1, 2).float()
+                tag = f"{layout} {dims} s_q {s_q} page {page} cga {cga} split {split_kv}: {body}"
+                assert not torch.isnan(got).any(), tag
+                torch.testing.assert_close(got, ref, atol=2e-2, rtol=0, msg=lambda m: f"{tag}\n{m}")
+                accepted.append(tag)
+    print("\n".join(["accepted:"] + accepted))
 
 
 @pytest.mark.L0
