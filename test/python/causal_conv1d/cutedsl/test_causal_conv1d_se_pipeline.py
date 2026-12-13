@@ -16,6 +16,11 @@ pytestmark = [pytest.mark.L0, pytest.mark.gpu_exclusive, pytest.mark.xdist_group
 
 def _check(case):
     """Run a boundary case, retain optional diagnostics, and require its acceptance contract."""
+    import cudnn
+
+    # The backend reference these cases match bitwise changed in cuDNN 9.27.
+    if cudnn.backend_version() < 92700:
+        pytest.skip("bitwise backend reference requires cuDNN >= 9.27")
     result = run_case(case)
     if root := os.environ.get("CUDNN_SE_BITWISE_RESULTS"):
         path = Path(root)
