@@ -172,6 +172,11 @@ placed default led 258 cells, worst 0.99. Up to 64 query rows D_v < D_qk instead
 and head (heuristics._sm120_prefers_tile_m_64: 0.75 of the 128-row tile's time unsplit, 57 of 59 cells faster; past 64 rows 1.12;
 study sm120_paged_thd_wide_m64_20261211, 168 seeded cells, s_q 2-128, b 1-32, KV 512-32k, groups 1-16, bf16 / f16; bottom-right
 causal only). Plain launches within one wave of b * h_q tiles lead with the KV split; fuller launches ran 0.78-1.32 and trail.
+A sink, or a left band of at least SM120_PAGED_THD_WIDE_MIN_WINDOW keys, leads the same one wave unsplit (the THD split
+heuristic excludes them) over caches of SM120_PAGED_THD_WIDE_M64_MASKED_MIN_KV to _MAX_KV keys, pages of 16-64 keys and at least
+SM120_PAGED_THD_WIDE_M64_MASKED_MIN_UNITS tiles (study sm120_paged_thd_wide_m64_masked_20261213, h 32/4, page 32, KV 8k / 32k, b 1-8,
+s_q 16 / 64): within one wave a sink ran 0.62-0.74 and bands of 511-2047 keys 0.74-0.98 of the backend (worse of 9.24 / 9.30);
+bands of 127 / 255 keys ran 1.00-1.21, and every mask past one wave (b * h_q tiles 192-256) 1.03-1.75.
 Top-left causal, mask-free and widened right bands were not measured there and trail, as do other D_v < D_qk widths (D256/V248
 pads to the all-compute body), and padded Stats, which have no THD split. A 124-cell ABBA ledger
 (s_q <= 64, 88 fit and 36 holdout cells) placed 0.655 / 0.654 of the backend's
@@ -865,6 +870,10 @@ SM120_PAGED_THD_WIDE_V_MIN_WAVES = 2  # ... as do fewer than this many waves of 
 SM120_PAGED_THD_WIDE_PARTIAL_MAX_TILES = 8  # D_v < D_qk: up to this many query tiles with the last at most half full trail
 SM120_PAGED_THD_WIDE_M64_SQ = 64  # D_v < D_qk: up to this many query rows run on one 64-row tile (heuristics._SM120_THD_WIDE_SHORT_TILE_M)
 SM120_PAGED_THD_WIDE_M64_WIDTHS = ((192, 128), (256, 128))  # (D_qk, D_v) the study timed (heuristics._SM120_THD_WIDE_SHORT_WIDTHS)
+SM120_PAGED_THD_WIDE_M64_MASKED_MIN_KV = 8192  # ... a sink or a band of SM120_PAGED_THD_WIDE_MIN_WINDOW keys leads over this many keys
+SM120_PAGED_THD_WIDE_M64_MASKED_MAX_KV = 65536  # ... up to this many (the longest cache timed)
+SM120_PAGED_THD_WIDE_M64_MASKED_PAGES = (16, 32, 64)  # ... on these page sizes
+SM120_PAGED_THD_WIDE_M64_MASKED_MIN_UNITS = 16  # ... with at least this many 64-row tiles (fewer, down to one unsplit CTA, were not timed)
 SM120_PAGED_THD_SHORT_MIN_KV = 512  # narrow unpacked short queries: shorter caches trail (1.04-1.13 at 256 keys)
 SM120_PAGED_THD_PACK_MAX_SQ = 64  # GQA D64: up to this many query tokens lead packed (heuristics._SM120_THD_PACK_MAX_SQ) ...
 SM120_PAGED_THD_PACK_MIN_UNITS = 64  # ... once b * h_kv * ceil(s_q * G / 128) packed units fill this many (heuristics._SM120_THD_PACK_MIN_UNITS)
@@ -913,9 +922,20 @@ def _sm120_paged_thd_wide_lead(facts) -> bool:
     short_plain = facts.window_left is None and not facts.has_sink and facts.s_kv >= SM120_PAGED_THD_WIDE_SHORT_MIN_KV
     if (facts.d_qk, facts.d_v) in SM120_PAGED_THD_WIDE_M64_WIDTHS and facts.s_q <= SM120_PAGED_THD_WIDE_M64_SQ:
         # One 64-row tile per sequence and head: plain launches lead within one wave of them on the KV split, which padded Stats lack.
-        # Only bottom-right causal was measured.
+        # A sink or a wide band runs unsplit (the THD split heuristic excludes them) and leads only on the measured caches, pages
+        # and tile counts. Only bottom-right causal was measured.
         split = thd_stats_ragged(facts)
-        return short_plain and split and facts.causal and facts.bottom_right and 0 < units <= (facts.device_sm_count or 0)
+        masked = facts.window_left is not None or facts.has_sink
+        wide_band = facts.window_left is None or facts.window_left + 1 >= SM120_PAGED_THD_WIDE_MIN_WINDOW
+        if masked:
+            cache = (
+                SM120_PAGED_THD_WIDE_M64_MASKED_MIN_KV <= facts.s_kv <= SM120_PAGED_THD_WIDE_M64_MASKED_MAX_KV
+                and facts.page_size in SM120_PAGED_THD_WIDE_M64_MASKED_PAGES
+                and units >= SM120_PAGED_THD_WIDE_M64_MASKED_MIN_UNITS
+            )
+        else:
+            cache = facts.s_kv >= SM120_PAGED_THD_WIDE_SHORT_MIN_KV
+        return wide_band and cache and split and facts.causal and facts.bottom_right and 0 < units <= (facts.device_sm_count or 0)
     if not facts.device_sm_count or facts.s_q < SM120_PAGED_THD_WIDE_MIN_SQ or units < facts.device_sm_count // 2:
         return False
     if facts.d_v > facts.d_qk > SM120_PAGED_THD_NARROW_HEAD:

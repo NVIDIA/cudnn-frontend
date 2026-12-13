@@ -1014,8 +1014,8 @@ def test_sm120_paged_thd_wide_placement_properties():
     """SM120 THD queries over paged K/V past D128. Decode and 16-row queries trail, and short queries trail a band, a sink and a
     short cache; more batch or a longer band never turns a lead into a trail, nor does a smaller GPU; D_v < D_qk under a short band
     or with a half-empty last tile of two to eight trails; V wider than a QK past D64 trails short queries; dense queries over the
-    same pages trail; and every width leads somewhere. D_v < D_qk queries one 64-row tile holds lead plain launches within one
-    wave of units under the bottom-right diagonal instead (other masks, unmeasured padded widths and padded Stats trail), so there more batch or a smaller GPU only turns a lead into
+    same pages trail; and every width leads somewhere. D_v < D_qk queries one 64-row tile holds lead plain, sink and wide-band launches within one
+    wave of units under the bottom-right diagonal instead (masked ones only over the measured caches, pages and tile counts) (other masks, unmeasured padded widths and padded Stats trail), so there more batch or a smaller GPU only turns a lead into
     a trail."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
@@ -1049,9 +1049,26 @@ def test_sm120_paged_thd_wide_placement_properties():
                 assert [row[-1] for row in grid] == [w and s_kv >= placement.SM120_PAGED_THD_WIDE_SHORT_MIN_KV for w in one_wave], f"{where}: plain lead"
                 for mask in unmeasured:
                     assert not any(at(s_q=q, b=b, s_kv=s_kv, d_qk=d_qk, d_v=d_v, **mask) for b in batches), f"{where}: leads under {mask}"
+                # A sink or a band at least SM120_PAGED_THD_WIDE_MIN_WINDOW wide leads the same one wave over a long cache; narrower bands trail.
+                long_cache = placement.SM120_PAGED_THD_WIDE_M64_MASKED_MIN_KV <= s_kv <= placement.SM120_PAGED_THD_WIDE_M64_MASKED_MAX_KV
+                for i, w in enumerate(bands[:-1]):
+                    wide = w + 1 >= placement.SM120_PAGED_THD_WIDE_MIN_WINDOW
+                    assert [row[i] for row in grid] == [o and wide and long_cache for o in one_wave], f"{where}: band {w}"
+                sinks = [at(s_q=q, b=b, s_kv=s_kv, d_qk=d_qk, d_v=d_v, has_sink=True) for b in batches]
+                assert sinks == [o and long_cache for o in one_wave], f"{where}: sink"
+                if long_cache:
+                    # Unmeasured pages and launches below the measured tile count trail under a mask; plain launches keep leading.
+                    masks = (dict(has_sink=True), dict(window_left=1023))
+                    for page in (8, 128):
+                        assert not any(at(s_q=q, b=1, s_kv=s_kv, d_qk=d_qk, d_v=d_v, page_size=page, **m) for m in masks), f"{where}: page {page}"
+                    few = placement.SM120_PAGED_THD_WIDE_M64_MASKED_MIN_UNITS - 1
+                    edge = dict(s_q=q, b=1, s_kv=s_kv, d_qk=d_qk, d_v=d_v, h_kv=1)
+                    assert not any(at(h_q=few, **edge, **m) for m in masks), f"{where}: {few} tiles lead masked"
+                    assert all(at(h_q=few + 1, **edge, **m) for m in masks), f"{where}: {few + 1} tiles trail masked"
+                    assert at(h_q=few, **edge), f"{where}: {few} tiles trail plain"
             elif q < placement.SM120_PAGED_THD_WIDE_MIN_SQ:
                 assert not any(map(any, grid)), f"{where}: a decode-shaped query leads"
-            if q <= placement.SM120_PAGED_THD_SHORT_Q:
+            if q <= placement.SM120_PAGED_THD_SHORT_Q and not m64:
                 assert not any(any(row[:-1]) for row in grid), f"{where}: a short query leads under a band"
                 assert not at(s_q=q, b=batches[-1], s_kv=s_kv, d_qk=d_qk, d_v=d_v, has_sink=True), f"{where}: a short query leads with a sink"
                 assert s_kv >= placement.SM120_PAGED_THD_WIDE_SHORT_MIN_KV or not any(map(any, grid)), f"{where}: a short query leads a short cache"
