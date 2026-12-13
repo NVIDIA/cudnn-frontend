@@ -266,8 +266,9 @@ does not hold is printed as not known and ignored, so a new name for one of them
       states the sequence, and is then held against the plan; a report sets no GPU-busy figure against a period and
       asserts nothing about what bounds a step.
     - A sampling rule with state on the host is not recorded until that state is device memory. The compile, the first
-      launches and the warm-up step come before the recording: a buffer first made inside the recorded pass is
-      never initialised.
+      launches and the warm-up step come before the recording: a buffer the sample first makes inside the recorded
+      pass is never initialised. Scratch an entry keeps per recording is the entry's own: a launch the recording
+      holds initialises it, and the entry's adapter states that launch (`recording_only`).
     - A test that keeps a session with a recorded step releases it (`Session.close`): a sequence the collector
       destroys inside a later recording invalidates that recording.
 
@@ -339,6 +340,11 @@ Each item below once let a wrong provider or a wrong text pass every test; the h
   launch after it must wait for.
 - Family attribution cannot see a stray launch next to a fallback row; while such rows remain, "the adapter launches nothing but its
   entry" is held on the adapter itself (a host test finds the entry's written tensors in what the adapter returns).
+- A recording can hold a launch the step launched from Python does not: an entry that keeps scratch per recording
+  initialises it inside the capture (the fused step's reader tickets: one fill). The entry's adapter states it
+  (`recording_only`: the kernel's name, the count, what is initialised) and the census holds it by name, count and
+  place. Never widen the token choice's remainder or the step's tail to take such a launch in. Detector: the host
+  tests `test_what_only_a_recording_holds_*` fail a recording with such a launch missing, twice or at another place.
 - Headings of a per-class table name that class.
 - What a report says follows the session's own plan (bytes per step count stored-format reads). Test an adapter's
   decline through the session that hands the option over.

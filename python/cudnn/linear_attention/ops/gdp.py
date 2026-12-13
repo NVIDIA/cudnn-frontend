@@ -6,7 +6,8 @@ PyTorch custom operator for Gated DeltaProduct (GDP) linear attention: ``num_hou
 per token with one scalar decay per token, run as the GDN recurrence on an expanded sub-token timeline (gate on sub-token
 0, readout on sub-token ``n - 1``).  k/v/beta arrive expanded at ``total_tokens * n`` rows or token-major
 (``[total_tokens, n, ...]`` with any token stride, a joint projection's column slices as they are); q/g and O/dQ/dG live at
-real tokens.  A thin adapter over cached single-node ``GDP`` / ``GDP_BWD`` pygraphs served by ``GdpFrostEngine``.
+real tokens.  A thin adapter over cached single-node ``GDP`` / ``GDP_BWD`` pygraphs served by ``GdpFrostEngine``
+(``GdpStepFrostEngine`` under ``call_invariant``).
 """
 
 import math
@@ -32,6 +33,7 @@ from .common import (
     summary_setup_context,
     torch_dtype_to_cudnn,
 )
+from .gdp_open_chunk import check_open_chunk, device_positions, open_chunk_size
 
 # ---------------------------------------------------------------------------
 # Module-level state
@@ -99,6 +101,9 @@ def make_fprop_cache_key(
     checkpoint_after_block=False,
     state_indices_dtype=None,
     qk_l2norm_eps=DEFAULT_QK_L2NORM_EPS,
+    call_invariant=False,
+    open_chunk_shape=None,
+    positions_dtype=None,
 ):
     return (
         "gdp_fprop",
@@ -138,6 +143,9 @@ def make_fprop_cache_key(
         bool(checkpoint_after_block),
         state_indices_dtype,
         float(qk_l2norm_eps),
+        bool(call_invariant),
+        open_chunk_shape,
+        positions_dtype,
     )
 
 
@@ -177,6 +185,7 @@ def make_bprop_cache_key(
     composed_rows=None,
     checkpoint_after_block=False,
     qk_l2norm_eps=DEFAULT_QK_L2NORM_EPS,
+    call_invariant=False,
 ):
     return (
         "gdp_bprop",
@@ -215,6 +224,7 @@ def make_bprop_cache_key(
         composed_rows,
         bool(checkpoint_after_block),
         float(qk_l2norm_eps),
+        bool(call_invariant),
     )
 
 
@@ -292,6 +302,9 @@ def build_fprop_graph(
     checkpoint_after_block=False,
     output_context=False,
     qk_l2norm_eps=DEFAULT_QK_L2NORM_EPS,
+    call_invariant=False,
+    open_chunk_shape=None,
+    positions_dtype=None,
 ):
     graph = cudnn.pygraph()
     HO = max(H, HV)
@@ -310,6 +323,9 @@ def build_fprop_graph(
     if state_indices_dtype is not None:
         state_indices_t = graph.tensor([N], data_type=state_indices_dtype, name="state_indices")
     pool_ports = {"state_indices": state_indices_t} if state_indices_t is not None else {}
+    if open_chunk_shape is not None:
+        pool_ports["open_chunk"] = graph.tensor(list(open_chunk_shape), data_type=cudnn.data_type.UINT8, name="open_chunk")
+        pool_ports["positions"] = graph.tensor([N], data_type=positions_dtype, name="positions")
     composed_ports = {}
     if composed_rows is not None:
         composed_ports = dict(
@@ -348,6 +364,7 @@ def build_fprop_graph(
         checkpoint_after_block=checkpoint_after_block or None,
         output_context=output_context or None,
         qk_l2norm_eps=None if qk_l2norm_eps == DEFAULT_QK_L2NORM_EPS else float(qk_l2norm_eps),
+        call_invariant=call_invariant or None,
         name="gdp",
     )
     if state_checkpoints_t is not None:
@@ -363,6 +380,8 @@ def build_fprop_graph(
         cu=cu_t,
         state0=state0_t,
         state_indices=state_indices_t,
+        open_chunk=pool_ports.get("open_chunk"),
+        positions=pool_ports.get("positions"),
         a_log=a_log_t,
         dt_bias=dt_bias_t,
         O=O_t,
@@ -409,6 +428,9 @@ def run_gdp_fwd(
     checkpoint_after_block: bool = False,
     output_context: bool = False,
     qk_l2norm_eps: Optional[float] = None,
+    call_invariant: bool = False,
+    open_chunk: Optional[torch.Tensor] = None,
+    positions: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Internal GDP forward over a cached single-node GDP pygraph in THD layout.
 
@@ -427,6 +449,9 @@ def run_gdp_fwd(
     uint8 context this forward leaves for the backward of the same tokens (zero-size without it, or when the plan keeps
     nothing).  ``qk_l2norm_eps`` is the additive epsilon of the q/k normalization (``None``: the default ``1e-6``); the
     rows a ``context`` already holds were normalized by the summary that wrote it, at the summary's epsilon.
+    ``call_invariant`` selects the ``gdp_step_frost`` forward (:func:`gated_delta_product`); ``open_chunk`` and
+    ``positions`` (a CUDA int32 or int64 ``[N]`` tensor) are the slot operands of that forward over the state pool,
+    which the engine reads and writes on the device; ``final_state_out`` is then that pool (``initial_state``).
     """
     total, H, K = q.shape
     n = int(num_householder)
@@ -504,9 +529,14 @@ def run_gdp_fwd(
         ("state_indices", state_indices),
         ("a_log", a_log),
         ("dt_bias", dt_bias),
+        ("open_chunk", open_chunk),
+        ("positions", positions),
     ):
         if tensor is not None and tensor.device != device:
             raise ValueError(f"gated_delta_product: {tensor_name} must be on q's device ({device}); got {tensor.device}")
+    if open_chunk is not None:
+        others = (("cu_seqlens", cu_seqlens), ("a_log", a_log), ("dt_bias", dt_bias))
+        check_open_chunk(open_chunk, positions, q, k, v, g, beta, initial_state, state_indices, n, use_qk_l2norm_in_kernel, others)
     state0 = initial_state if initial_state is not None else None
     state_out_dtype = state0.dtype if state0 is not None else torch.float32
     composed_rows = check_composed_summaries(
@@ -572,6 +602,9 @@ def run_gdp_fwd(
         checkpoint_after_block=bool(checkpoint_after_block),
         state_indices_dtype=state_indices.dtype if state_indices is not None else None,
         qk_l2norm_eps=eps,
+        call_invariant=bool(call_invariant),
+        open_chunk_shape=tuple(open_chunk.shape) if open_chunk is not None else None,
+        positions_dtype=positions.dtype if open_chunk is not None else None,
     ) + (family_slots(k, n, 3), family_slots(v, n, 3), family_slots(beta, n, 2), has_context, bool(output_context))
     if cache_key not in fprop_cache:
         fprop_cache[cache_key] = build_fprop_graph(
@@ -611,6 +644,9 @@ def run_gdp_fwd(
             checkpoint_after_block=bool(checkpoint_after_block),
             output_context=bool(output_context),
             qk_l2norm_eps=eps,
+            call_invariant=bool(call_invariant),
+            open_chunk_shape=tuple(open_chunk.shape) if open_chunk is not None else None,
+            positions_dtype=torch_dtype_to_cudnn(positions.dtype) if open_chunk is not None else None,
         )
         select_plan(fprop_cache[cache_key][0], plan_name)
 
@@ -631,6 +667,9 @@ def run_gdp_fwd(
         variant_pack[t["state0"]] = state0
     if state_indices is not None:
         variant_pack[t["state_indices"]] = state_indices
+    if open_chunk is not None:
+        variant_pack[t["open_chunk"]] = open_chunk
+        variant_pack[t["positions"]] = positions
     if composed_rows:
         variant_pack[t["preceding_state_update"]] = preceding_state_update
         variant_pack[t["preceding_transition"]] = preceding_transition
@@ -687,6 +726,7 @@ def gdp_fwd(
     checkpoint_after_block: bool = False,
     output_context: bool = False,
     qk_l2norm_eps: Optional[float] = None,
+    call_invariant: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Functional GDP forward: :func:`run_gdp_fwd` with fresh outputs; the autograd formula registers below."""
     return run_gdp_fwd(
@@ -717,10 +757,11 @@ def gdp_fwd(
         checkpoint_after_block=checkpoint_after_block,
         output_context=output_context,
         qk_l2norm_eps=qk_l2norm_eps,
+        call_invariant=call_invariant,
     )
 
 
-@torch.library.custom_op("cudnn::gated_delta_product_fwd_overwrite_state", mutates_args=("initial_state",))
+@torch.library.custom_op("cudnn::gated_delta_product_fwd_overwrite_state", mutates_args=("initial_state", "open_chunk"))
 def gdp_fwd_overwrite_state(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -747,11 +788,15 @@ def gdp_fwd_overwrite_state(
     context: Optional[torch.Tensor] = None,
     checkpoint_after_block: bool = False,
     qk_l2norm_eps: Optional[float] = None,
+    call_invariant: bool = False,
+    open_chunk: Optional[torch.Tensor] = None,
+    positions: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """GDP forward whose final state overwrites ``initial_state``, the rows ``state_indices`` names when that int32 or int64 ``[N]``
     table addresses a state pool.  The engine runs the chain or the uncut schedule and
-    never the split-K cut, so the state a sequence reads at its first chunk is the one it writes at its last.  Inference
-    only: a mutating op registers no autograd formula.  Returns ``(o, state_checkpoints)``."""
+    never the split-K cut, so the state a sequence reads at its first chunk is the one it writes at its last.  With
+    ``open_chunk`` and ``positions`` the pool rows are slots (:func:`gated_delta_product`) and the buffer is written too.
+    Inference only: a mutating op registers no autograd formula.  Returns ``(o, state_checkpoints)``."""
     o, _, state_checkpoints, _, _ = run_gdp_fwd(
         q=q,
         k=k,
@@ -779,6 +824,9 @@ def gdp_fwd_overwrite_state(
         context=context,
         checkpoint_after_block=checkpoint_after_block,
         qk_l2norm_eps=qk_l2norm_eps,
+        call_invariant=call_invariant,
+        open_chunk=open_chunk,
+        positions=positions,
     )
     return o, state_checkpoints
 
@@ -812,6 +860,7 @@ def gdp_fwd_fake(
     checkpoint_after_block=False,
     output_context=False,
     qk_l2norm_eps=None,
+    call_invariant=False,
 ):
     total, H, K = q.shape
     HK = k.shape[-2]
@@ -882,6 +931,9 @@ def gdp_fwd_overwrite_state_fake(
     context=None,
     checkpoint_after_block=False,
     qk_l2norm_eps=None,
+    call_invariant=False,
+    open_chunk=None,
+    positions=None,
 ):
     o, _, state_checkpoints, _, _ = gdp_fwd_fake(
         q=q,
@@ -953,6 +1005,7 @@ def build_bprop_graph(
     checkpoint_after_block=False,
     context_from_forward=False,
     qk_l2norm_eps=DEFAULT_QK_L2NORM_EPS,
+    call_invariant=False,
 ):
     graph = cudnn.pygraph()
     HO = max(H, HV)
@@ -1013,6 +1066,7 @@ def build_bprop_graph(
         input_context=input_context or None,
         context_from_forward=context_from_forward or None,
         qk_l2norm_eps=None if qk_l2norm_eps == DEFAULT_QK_L2NORM_EPS else float(qk_l2norm_eps),
+        call_invariant=call_invariant or None,
         name="gdp_bwd",
     )
     return graph, dict(
@@ -1077,6 +1131,7 @@ def run_gdp_bwd(
     checkpoint_after_block: bool = False,
     context_from_forward: bool = False,
     qk_l2norm_eps: Optional[float] = None,
+    call_invariant: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Internal GDP backward over a cached single-node GDP_BWD pygraph in THD layout.
 
@@ -1095,7 +1150,8 @@ def run_gdp_bwd(
     ``output_context``, prepared at the forward's ``checkpoint_every_n_tokens`` and ``batch_invariant``, which this call
     must be given); a zero-size tensor is none.  ``qk_l2norm_eps`` is the forward's (``None``: the default ``1e-6``): the
     backward normalizes q/k again at this epsilon unless a ``context`` hands it the normalized rows and their inverse
-    norms, which then carry the epsilon of the call that wrote them.
+    norms, which then carry the epsilon of the call that wrote them.  ``call_invariant`` is the forward's: no engine
+    serves the backward of a ``call_invariant`` forward, and the graph is declined.
     """
     total, H, K = q.shape
     n = int(num_householder)
@@ -1219,6 +1275,7 @@ def run_gdp_bwd(
             composed_rows=composed_rows or None,
             checkpoint_after_block=bool(checkpoint_after_block),
             qk_l2norm_eps=eps,
+            call_invariant=bool(call_invariant),
         )
         + (family_slots(k, n, 3), family_slots(v, n, 3), family_slots(beta, n, 2), composed_state is not None)
         + (has_context, has_context and bool(context_from_forward))
@@ -1260,6 +1317,7 @@ def run_gdp_bwd(
             checkpoint_after_block=bool(checkpoint_after_block),
             context_from_forward=has_context and bool(context_from_forward),
             qk_l2norm_eps=eps,
+            call_invariant=bool(call_invariant),
         )
         select_plan(bprop_cache[cache_key][0], plan_name)
 
@@ -1353,6 +1411,7 @@ def gdp_bwd_fake(
     checkpoint_after_block=False,
     context_from_forward=False,
     qk_l2norm_eps=None,
+    call_invariant=False,
 ):
     check_qk_l2norm_eps("gated_delta_product", qk_l2norm_eps, use_qk_l2norm_in_kernel)
     dstate_dtype = initial_state.dtype if initial_state is not None else torch.float32
@@ -1407,6 +1466,7 @@ def gdp_setup_context(ctx, inputs, output):
         checkpoint_after_block,
         output_context,
         qk_l2norm_eps,
+        call_invariant,
     ) = inputs
     saved = [q, k, v, g, beta, cu_seqlens]
     ctx.checkpoint_reuse = (
@@ -1440,6 +1500,7 @@ def gdp_setup_context(ctx, inputs, output):
     ctx.scale = scale
     ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel
     ctx.qk_l2norm_eps = qk_l2norm_eps
+    ctx.call_invariant = bool(call_invariant)
     ctx.batch_invariant = batch_invariant
     ctx.plan_name = plan_name
     ctx.use_beta_sigmoid_in_kernel = bool(use_beta_sigmoid_in_kernel)
@@ -1493,6 +1554,7 @@ def gdp_backward(ctx, dO, dFinal, dstate_checkpoints, d_composed_initial_state, 
         context=context,
         context_from_forward=ctx.context_from_forward,
         qk_l2norm_eps=ctx.qk_l2norm_eps,
+        call_invariant=ctx.call_invariant,
     )
     return (
         dq,
@@ -1513,6 +1575,7 @@ def gdp_backward(ctx, dO, dFinal, dstate_checkpoints, d_composed_initial_state, 
         None,
         d_a_log if ctx.has_a_log else None,
         d_dt_bias if ctx.has_dt_bias else None,
+        None,
         None,
         None,
         None,
@@ -1564,6 +1627,7 @@ FWD_ARGS = (
     "checkpoint_after_block",
     "output_context",
     "qk_l2norm_eps",
+    "call_invariant",
 )
 
 
@@ -1588,6 +1652,14 @@ class EagerGdp(torch.autograd.Function):
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
+
+
+def gated_delta_product_open_chunk_size(num_heads: int, num_v_heads: Optional[int] = None, num_k_heads: Optional[int] = None) -> int:
+    """Bytes of one row of the ``open_chunk`` buffer of :func:`gated_delta_product` for ``num_heads`` query heads
+    (``num_v_heads`` value heads and ``num_k_heads`` key heads, each ``num_heads`` when ``None``).  Allocate the buffer
+    as ``torch.uint8`` ``[N_pool, size]`` on the device, one row per row of the state pool; its first contents do not
+    matter.  The head counts are the call's (the heads of one rank under tensor parallelism)."""
+    return open_chunk_size(num_heads, num_v_heads, num_k_heads)
 
 
 def gated_delta_product(
@@ -1620,6 +1692,9 @@ def gated_delta_product(
     checkpoint_after_block: bool = False,
     output_context: bool = False,
     qk_l2norm_eps: Optional[float] = None,
+    call_invariant: bool = False,
+    open_chunk: Optional[torch.Tensor] = None,
+    positions=None,
 ):
     """Gated DeltaProduct (GDP) linear attention.
 
@@ -1715,6 +1790,36 @@ def gated_delta_product(
             runs at the forward's epsilon.  Under context parallelism give
             the summary ops and the raw backward op the same value: a
             context carries the rows its writer normalized.
+        call_invariant: if ``True``, a token's output and the state behind it are computed by one rule whatever
+            the call around the token is: a prefix of a sequence returns the bytes the whole sequence returns for
+            those tokens.  The bytes differ from the default's.  Served by the ``gdp_step_frost`` plan: forward only,
+            ``batch_invariant=True``, ``num_householder = 3``, ``K = 128``, ``V = 64``,
+            no checkpoints, no context-parallel summaries and no context; anything else is declined.
+        open_chunk: with ``call_invariant``, the caller-owned uint8 buffer ``[N_pool, size]``
+            (:func:`gated_delta_product_open_chunk_size`) that makes a sequence resumable at any token.  Row
+            ``state_indices[i]`` of it and of the fp32 ``initial_state`` pool are sequence ``i``'s slot: the pool row is
+            the state at the sequence's last 64-token boundary and the buffer row holds the inputs (k, v, beta and g
+            rows as given) of the tokens behind that boundary and the open 64-row chunk of the one-token step.  A call
+            of several tokens replays the open tokens with its own from the boundary state; a call of one token per
+            sequence continues the open chunk.  Either returns ``O`` for its own tokens only and leaves the slot at
+            the new position.  The outputs, the pool row and the slot's live bytes are those one call over the whole
+            sequence gives, however the sequence is cut into calls.  The kernels read and write the slots on the device: the call's
+            launches follow from its shapes alone, so it can be captured in a CUDA graph and replayed at other
+            positions.  Requires ``state_indices`` and ``positions``; the pool is always written, and neither it nor
+            the buffer may share bytes with another operand of the call (``ValueError``).  A call holds 1 to
+            4096 sequences and a sequence over a slot at most 8192 tokens; q and k are normalized by the caller
+            (``use_qk_l2norm_in_kernel=False``).
+        positions: with ``open_chunk``, the tokens each sequence has consumed before this call: ``[N]`` integers.  A
+            CUDA int32 or int64 tensor is used as it is and checked on the device, with no host work; a CPU tensor or
+            a sequence is checked on the host against ``cu_seqlens``, which is read back (one synchronization), and
+            copied to the device.  At ``0`` the sequence starts: the pool row
+            is its initial state and the buffer row's contents are ignored.  Elsewhere the position is checked
+            against the count the slot holds; on a mismatch (another sequence's slot, a skipped or repeated call,
+            other head counts or dtypes) the sequence's rows of ``O`` are NaN and the slot stays invalid, every later
+            call on it returning NaN, until a call at position ``0`` restarts it.  A position on the device that is
+            negative or would take the sequence past 8192 tokens, a ``state_indices`` entry outside the pool, and two
+            sequences of one call that name one slot (both of them) are refused the same way.  The state row of an
+            invalid slot is unspecified.
 
     ``preceding_state_update`` / ``preceding_transition`` (context parallelism) and the fourth output
     ``composed_initial_state`` they add follow :func:`gated_delta_net` as well, and so do ``context`` (the forward
@@ -1729,6 +1834,10 @@ def gated_delta_product(
         qk_l2norm_eps = check_qk_l2norm_eps("gated_delta_product", qk_l2norm_eps, use_qk_l2norm_in_kernel)
     if state_indices is not None and initial_state is None:
         raise ValueError("gated_delta_product: state_indices selects rows of the initial_state pool, so initial_state is required")
+    if positions is not None and open_chunk is None:
+        raise ValueError("gated_delta_product: positions are the token counts of open_chunk slots, so open_chunk is required")
+    if open_chunk is not None and state_indices is None:
+        raise ValueError("gated_delta_product: open_chunk requires the state pool (initial_state with state_indices)")
     if overwrite_initial_state or state_indices is not None:
         if initial_state is None:
             raise ValueError("gated_delta_product: overwrite_initial_state requires initial_state")
@@ -1736,6 +1845,10 @@ def gated_delta_product(
             raise ValueError("gated_delta_product: preceding summaries cannot combine with overwrite_initial_state or state_indices")
         if output_context:
             raise ValueError("gated_delta_product: output_context cannot combine with overwrite_initial_state or state_indices (inference only)")
+        if open_chunk is not None:
+            positions = device_positions(positions, state_indices, cu_seqlens, q.shape[0], q.device)
+            if q.shape[0] == 0:
+                return q.new_empty(0, max(q.shape[1], v.shape[-2]), v.shape[-1]), initial_state
         o, state_checkpoints = torch.ops.cudnn.gated_delta_product_fwd_overwrite_state(
             q,
             k,
@@ -1758,11 +1871,16 @@ def gated_delta_product(
             checkpoint_dtype=checkpoint_dtype,
             plan_name=plan_name,
             state_indices=state_indices,
-            output_final_state=bool(output_final_state) or bool(overwrite_initial_state),
+            output_final_state=bool(output_final_state) or bool(overwrite_initial_state) or open_chunk is not None,
             context=context,
             checkpoint_after_block=bool(checkpoint_after_block),
             qk_l2norm_eps=qk_l2norm_eps,
+            call_invariant=bool(call_invariant),
+            open_chunk=open_chunk,
+            positions=positions if open_chunk is not None else None,
         )
+        if open_chunk is not None:
+            return o, initial_state
         final_state = initial_state if (output_final_state or overwrite_initial_state) else initial_state.new_empty(0)
     else:
         args = (
@@ -1793,6 +1911,7 @@ def gated_delta_product(
             bool(checkpoint_after_block),
             bool(output_context),
             qk_l2norm_eps,
+            bool(call_invariant),
         )
         if not eager_dispatch(args):
             outputs = torch.ops.cudnn.gated_delta_product_fwd(*args)

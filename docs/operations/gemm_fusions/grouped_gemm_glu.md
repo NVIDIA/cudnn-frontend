@@ -18,9 +18,8 @@ For jitted BF16 JAX programs use the same entry point `grouped_gemm_glu_jax_sm10
 
 **Unified Grouped GEMM + GLU fusion**: one public class and wrapper select a
 plain BF16 or legacy block-scaled grouped GEMM fused with a GLU epilogue
-(SwiGLU, GeGLU, or block-scaled SiTU-GLU) on NVIDIA Blackwell GPUs (SM100/SM103),
-with a block-scaled forward path on Rubin (SM107). The operation is
-implemented with CUTLASS/CuTe DSL.
+(SwiGLU, GeGLU, or SM100/SM103 SiTU-GLU) on NVIDIA Blackwell GPUs (SM100/SM103)
+and Rubin (SM107). The operation is implemented with CUTLASS/CuTe DSL.
 
 This is a **unified API** that supports both weight layout modes:
 - **Dense mode**: All expert weights packed into a single contiguous `(N, K, L)` tensor
@@ -29,7 +28,7 @@ This is a **unified API** that supports both weight layout modes:
 Supported activation functions:
 - **SwiGLU**: `act_func="swiglu"` (default)
 - **GeGLU**: `act_func="geglu"`
-- **SiTU-GLU**: `act_func="situglu"` (block-scaled SM100/SM103 only)
+- **SiTU-GLU**: `act_func="situglu"` (SM100/SM103 only)
 
 Groups are contiguous in the M dimension and described by `padded_offsets` (cumulative aligned end offsets).
 
@@ -42,9 +41,10 @@ Groups are contiguous in the M dimension and described by `padded_offsets` (cumu
 
 Mixed families and unsupported pairs are rejected before allocation or
 compilation. Each backend's argument contract is described below.
-SiTU-GLU is not available on the BF16 or Rubin backends.
-The block-scaled GeGLU forward path supports runtime activation alpha, clamp
-limits, and linear offset on both Blackwell and Rubin. The corresponding
+SiTU-GLU is supported on SM100/SM103 for both BF16 and block-scaled Torch
+forward paths, and is not available on Rubin.
+Both the BF16 and block-scaled GeGLU forward paths support runtime activation
+alpha, clamp limits, and linear offset. The corresponding
 [dGeGLU backward path](/operations/Matmul/gemm_fusions/grouped_gemm_dglu) supports the same activation
 configuration, with the parameter values included in the backward compiled-kernel
 cache key.
@@ -101,13 +101,20 @@ D_g = \mathrm{prob}_g \cdot \mathrm{up}(C_g) \cdot
       \mathrm{silu}(\mathrm{gate}(C_g)).
 $$
 
-For GeGLU, let `gate = min(gate(C), 7)`,
-`up = clamp(up(C), -7, 7)`, `geglu_alpha=1.702`, and the default
-`linear_offset=1`:
+For GeGLU, let `gate = min(gate(C), glu_clamp_max)`,
+`up = clamp(up(C), glu_clamp_min, glu_clamp_max)` (defaults: `glu_clamp_max=7.0`,
+`glu_clamp_min=-7.0`, `geglu_alpha=1.702`, `linear_offset=1.0`):
 
 $$
 D_g = \mathrm{prob}_g \cdot (\mathrm{up}+\mathrm{linear\_offset})
-      \cdot \mathrm{gate} \cdot \sigma(1.702\,\mathrm{gate}).
+      \cdot \mathrm{gate} \cdot \sigma(\mathrm{geglu\_alpha}\,\mathrm{gate}).
+$$
+
+For SiTU-GLU on SM100/SM103 (defaults: `situ_beta1=4.0`, `situ_beta2=25.0`):
+
+$$
+D_g = \mathrm{prob}_g \cdot \left(\beta_1 \tanh\!\left(\frac{\mathrm{gate}(C_g)}{\beta_1}\right)\sigma(\mathrm{gate}(C_g))\right)
+      \cdot \left(\beta_2 \tanh\!\left(\frac{\mathrm{up}(C_g)}{\beta_2}\right)\right).
 $$
 
 `C`/`D` may be BF16, FP16, or FP32. `N` is divisible by 64. The pointer-array
@@ -130,9 +137,13 @@ scale buffers keep the ordinary activated-channel order in either mode.
 `supports_glu_layouts` on the public wrapper/class advertises this option;
 `supports_canonical_layouts` only describes tensor ranks and strides.
 
-`gate_then_up` requires Torch tensors, SwiGLU, K-major FC1 weights, and
-`N/2` divisible by 128. Both packed expert weights and discrete expert
-pointers are supported. The supported precision contracts are:
+`gate_then_up` requires Torch tensors, K-major FC1 weights, and `N/2` divisible
+by 128. Both packed expert weights and discrete expert pointers are supported.
+On SM100 and SM103, it supports SwiGLU (`swiglu`), GeGLU (`geglu`, including
+parameterized clamped SwiGLU), and SiTU-GLU (`situglu`) with BF16, NVFP4, or
+MXFP8. On SM107, `gate_then_up` currently supports `swiglu` only. Saved C
+contains the unclamped preactivation in either layout. The supported precision
+contracts are:
 
 | A/B | Input scales | Saved C | D | GPUs |
 | --- | --- | --- | --- | --- |
@@ -142,8 +153,7 @@ pointers are supported. The supported precision contracts are:
 | MXFP8 E4M3 | E8M0, `sf_vec_size=32` | BF16 | E4M3 with row/column scales | SM100, SM103, SM107 |
 
 `supports_gate_then_up_precisions` advertises these precision names
-(`"bf16"`, `"nvfp4"`, `"mxfp8"`). JAX and other precision/activation
-combinations do not acquire canonical branch support from this option.
+(`"bf16"`, `"nvfp4"`, `"mxfp8"`). This layout is not supported with JAX.
 On SM107, block-scaled canonical GLU requires tile N=256 and does not support
 M512/B-reuse. UE5M3 is advertised separately by
 `supports_gate_then_up_sf_fp8_dtype_overrides=("e5m3",)`. Its SFA/SFB tensors
@@ -182,9 +192,11 @@ qualified by the default `(256,256)/(2,1)` validation.
 
 BF16 keeps its existing operand/output views. Bias loads and saved-C stores
 retain their canonical address mapping; no persistent weight permutation or
-additional global repacking kernel is required. Pair this forward option with
-`glu_layout="gate_then_up"` in [dGLU](grouped_gemm_dglu.md), which consumes C
-and writes FC1 gradients in the same canonical order.
+additional global repacking kernel is required. Canonical
+[dGLU (`grouped_gemm_dglu`)](grouped_gemm_dglu.md) consumes C and writes FC1
+gradients in the same canonical order for `dswiglu`, `dgeglu` (including
+clamped SwiGLU), and `dsituglu` across Torch BF16, MXFP8, and NVFP4 on
+SM100/SM103. On SM107, `gate_then_up` currently supports `dswiglu` only.
 
 The remaining block-scaled examples use the default interleaved layout unless
 they explicitly select `gate_then_up`.
@@ -355,10 +367,10 @@ select `act_func="geglu"` with `geglu_alpha=1.0`, `linear_offset=0.0`,
 `glu_clamp_max=L`, and `glu_clamp_min=-L`, where `L` is the model's clamp
 limit. `act_func="swiglu"` does not apply these clamp parameters.
 
-For block-scaled dense and discrete calls, these four activation parameters
-are runtime FP32 scalars: changing their values reuses the same compiled
-kernel. `geglu_alpha` scales the sigmoid input and is independent of the
-per-expert GEMM scaling tensor `alpha_tensor`.
+For BF16 and block-scaled dense and discrete calls, these four activation
+parameters are runtime FP32 scalars: changing their values reuses the same
+compiled kernel. `geglu_alpha` scales the sigmoid input and is independent of
+the per-expert GEMM scaling tensor `alpha_tensor`.
 
 **Step 3: Optional output quantization** (when SFD outputs are generated):
 
@@ -691,12 +703,12 @@ Providing both or neither raises `ValueError`.
 - `vector_f32`: Enable packed f32x2 operations in the epilogue. Default: `None`, which selects `True` on the block-scaled backend and `False` on BF16
 - `m_aligned`: Must be `256` (FIX_PAD_SIZE). Default: `256`
 - `discrete_col_sfd`: Generate discrete col-major scale factors. Default: `False`
-- `act_func`: Activation function. `"swiglu"` (default), `"geglu"`, or block-scaled `"situglu"`
+- `act_func`: Activation function. `"swiglu"` (default), `"geglu"`, or `"situglu"` (SM100/SM103)
 - `linear_offset`: Offset added to the clamped GeGLU up branch. Default: `1.0` for GeGLU
 - `geglu_alpha`: GeGLU sigmoid input scale. Default: `1.702`
 - `glu_clamp_max`: GeGLU upper bound for gate and up. Default: `7.0`
 - `glu_clamp_min`: GeGLU lower bound for up only. Default: `-7.0`
-- The activation alpha and clamp controls above are supported by the block-scaled forward backend on Blackwell and Rubin; the BF16 contract retains its fixed values
+- The activation alpha and clamp controls above are supported as runtime FP32 scalars by both the BF16 and block-scaled Torch forward backends
 - `situ_beta1`: Positive finite gate tanh scale for SiTU-GLU. Default: `4.0`
 - `situ_beta2`: Positive finite up-branch tanh scale for SiTU-GLU. Default: `25.0`
 - `b_major` (discrete only): B tensor major dimension. `"k"` (default) or `"n"`. Must be `"k"` for FP4.

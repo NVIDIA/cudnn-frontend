@@ -48,7 +48,7 @@ def _probe(mSrc: cute.Tensor, mDst: cute.Tensor, n: cutlass.Int32):
         st_global_v2(mDst.iterator.toint() + lane64 * cutlass.Int64(8), (u0, u1), cutlass.Int32)
 
 
-_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_probe.set_name_prefix("cudnn")
 
 
 @cute.jit

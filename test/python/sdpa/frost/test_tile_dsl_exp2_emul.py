@@ -65,7 +65,7 @@ if _dsl_installed():
             lo, hi = exp2_emul_pair(vals[2 * p], vals[2 * p + 1])
             st_global_v2(dst + cutlass.Int64(p * 8), [lo, hi], cutlass.Float32)
 
-    _probe_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    _probe_kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def _probe_host(src: cute.Tensor, dst: cute.Tensor, n_blocks: cutlass.Int32, stream: _cuda_driver.CUstream):

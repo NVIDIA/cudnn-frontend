@@ -281,13 +281,17 @@ from whatever GPU you have.**
   (`gqa_split`); keep older entries for the unchanged regime.
 - With explicit implementation rows, look up their entries before legacy-name fallback, keeping inherited pack/split
   classification (`test_sdpa_fwd_d256_implementation_contract.py`).
+- `backend_lead_engine` is the backend heuristic's first entry, taken before support checks, not the plan that runs. An
+  older backend can rank a fast engine first and then run a slower one. A rule keyed on it also needs the first backend
+  version that runs that engine for the class (`SM100_PAGED_D192X128_FAST_BACKEND_SINCE`). Detector: the `cudnn` leg's
+  `plan=engN` on the oldest supported backend and on the latest.
 
 **Rule S13 — Register redistribution must converge at warpgroup scope.**
 
 - All four warps of a warpgroup execute the same `setmaxnreg`. Put the shared service-role release before branching
   into role warps; keep the original register budget reachable by every releasing warp.
 - Detector: in PTX/SASS, one common `setmaxnreg.dec` / `USETMAXREG.DEALLOC` site before role dispatch; trace the release
-  guard to `tid.x` (counts alone are insufficient). Identify entries by the `cudnn_kernel__kernel_` symbol. Tests:
+  guard to `tid.x` (counts alone are insufficient). Identify entries by the `cudnn_kernel_cutlass__kernel_` symbol. Tests:
   `test_sdpa_fp8_sm107.py::TestNativeHalfRegisterRelease`, `TestServiceRegisterRelease` (SM100/SM107 entries, both D512
   MXFP8 V-half entries with negative controls). Also run replay and sanitizer checks.
 

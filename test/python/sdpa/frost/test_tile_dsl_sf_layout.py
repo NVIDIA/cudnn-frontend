@@ -51,7 +51,7 @@ if _dsl_installed():
         base.store(sf_atom_offset(r, c), alignment=4)
         (base + cutlass.Int32(1)).store(sf_atom_byte(r % cutlass.Int32(SF_ATOM_LINE_ROWS * 4), c % cutlass.Int32(SF_ATOM_COLS)), alignment=4)
 
-    _probe_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    _probe_kernel.set_name_prefix("cudnn")
 
     @cute.kernel
     def _band_probe_kernel(out_t: cute.Tensor, n_cols: cutlass.Constexpr[int]):
@@ -63,7 +63,7 @@ if _dsl_installed():
         base = Pointer(out_t.iterator.raw_ptr(), dtype=cutlass.Int32) + (row * cutlass.Int32(n_cols) + column)
         base.store(sf_band_offset(row, column, (n_cols + SF_ATOM_COLS - 1) // SF_ATOM_COLS), alignment=4)
 
-    _band_probe_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    _band_probe_kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def _band_probe_host(out_t, n_cols: cutlass.Constexpr[int], rows: cutlass.Int32, stream):

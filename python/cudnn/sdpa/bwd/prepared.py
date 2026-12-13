@@ -19,6 +19,13 @@ ROLES = ("q", "k", "v", "o", "do", "stats", "dq", "dk", "dv", "seq_q", "seq_kv",
 ATTRIBUTES = ("q", "k", "v", "o", "do", "stats", "dq", "dk", "dv", "seq_len_q", "seq_len_kv", "sink_token", "dsink", "bias", "dbias")
 
 
+def native_frames_runtime_ints() -> bool:
+    """The loaded extension's ``_SdpaBwdBinder`` frames ``BwdLaunchSpec.runtime_ints``; an older build omits them."""
+    from cudnn import _pybind_module
+
+    return bool(getattr(getattr(_pybind_module, "_SdpaBwdBinder", None), "supports_runtime_ints", False))
+
+
 @dataclass(frozen=True)
 class Operand:
     dtype: str
@@ -80,6 +87,10 @@ class BwdLaunchSpec:
     # the q side (``sf_q``, ``sf_q_T``, ``sf_do``, ``sf_do_T``) and the kv side (``sf_k``, ``sf_k_T``, ``sf_v``); a count of 0 (no live
     # tile on that side) is framed as 1 -- a tensor map needs a positive extent, and the kernels' clamped maps never read it.
     packed_tile_groups: tuple = ()
+    # Plan integers the artifact takes at run time rather than baking in (appended; empty on most plans): framed in this
+    # order after every other scalar, right before the stream.  The dense half d256 plan frames its sequence extents here
+    # (``prepared_sm107.RUNTIME_S_DIMS``), so plans that differ only in S share one artifact.
+    runtime_ints: tuple = ()
     native_binding: bool = field(kw_only=True)
     native: object = field(init=False, default=None, repr=False, compare=False)
     native_roles: tuple = field(init=False, default=(), repr=False, compare=False)
@@ -89,6 +100,8 @@ class BwdLaunchSpec:
         if self.native_binding:
             from cudnn import _pybind_module
 
+            if self.runtime_ints and not native_frames_runtime_ints():
+                raise RuntimeError(f"{self.name}: the loaded frontend extension does not frame runtime_ints; rebuild it")
             object.__setattr__(self, "native_roles", self.roles[: len(self.operands)])
             object.__setattr__(self, "native_indices", tuple(range(len(self.operands))))
             object.__setattr__(self, "native", _pybind_module._SdpaBwdBinder(self, (None,) * len(self.operands)))
@@ -269,6 +282,7 @@ def _bind_python(spec, facts, workspace_ptr, stream_int, *, scale=None, geometry
         if len(set(counts.values())) > 1:
             raise ValueError(f"{spec.name}: {' / '.join(group)} must share one packed SF tile count; got {counts}")
         frame.append(max(1, next(iter(counts.values()), 0)))
+    frame.extend(spec.runtime_ints)
     frame.append(stream_int)
     return frame
 
