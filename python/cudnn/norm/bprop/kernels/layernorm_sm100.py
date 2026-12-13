@@ -545,7 +545,7 @@ def _ln_bwd_finalize_kernel(
     nparts: cutlass.Int32,
     C: cutlass.Constexpr,
     FB: cutlass.Constexpr,
-    CHUNK: cutlass.Constexpr,
+    CHUNK: cutlass.Int32,
     has_beta: cutlass.Constexpr,
 ) -> None:
     # 2D grid: x = column tile (coalesced, thread-per-column), y = partition chunk.
@@ -606,8 +606,8 @@ def _ln_bwd_pipe_host(
     has_beta: cutlass.Constexpr,
     FB: cutlass.Constexpr,
     fgrid: cutlass.Constexpr,
-    nchunk: cutlass.Constexpr,
-    CHUNK: cutlass.Constexpr,
+    nchunk: cutlass.Int32,  # runtime like ctas: both follow the row count, which the compile key leaves out
+    CHUNK: cutlass.Int32,
     smem_bytes: cutlass.Constexpr,
     stream: cuda.CUstream,
 ) -> None:
@@ -959,17 +959,18 @@ def _backward_pipe(spec, dy2d, x2d, gamma, mean, rstd, *, has_beta, params, wcfg
         nchunk = ctas
     CHUNK = (ctas + nchunk - 1) // nchunk
 
-    ce = (C, V, tpr, wn, ldgs, block_threads, et, it_ty, eb, STAGES, cache_xd, spec.has_mean, has_beta, FB, fgrid, nchunk, CHUNK, smem_bytes)
-    key = ("pipe", params.io_dtype) + ce + (current_device(),)
+    ce = (C, V, tpr, wn, ldgs, block_threads, et, it_ty, eb, STAGES, cache_xd, spec.has_mean, has_beta, FB, fgrid)
+    key = ("pipe", params.io_dtype) + ce + (smem_bytes, current_device())
     fn = _KPIPE.get(key)
     if fn is None:
         with dsl_compile_lock():
             fn = _KPIPE.get(key)
             if fn is None:
                 fakes = _fakes(et, C, ("io", "io", "io", "g", "stat", "stat", "part", "part", "dg", "dg"))
-                fn = cute.compile(_ln_bwd_pipe_host, *fakes, cutlass.Int32(0), cutlass.Int32(0), *ce, fake_stream(), options="--enable-tvm-ffi")
+                i32 = cutlass.Int32(0)
+                fn = cute.compile(_ln_bwd_pipe_host, *fakes, i32, i32, *ce, i32, i32, smem_bytes, fake_stream(), options="--enable-tvm-ffi")
                 _KPIPE[key] = fn
-    fn(ffi(dy2d), ffi(x2d), ffi(dx), ffi(gamma), ffi(mean), ffi(rstd), dgp, dbp, ffi(dgamma), ffi(dbeta), R, ctas, cur_stream())
+    fn(ffi(dy2d), ffi(x2d), ffi(dx), ffi(gamma), ffi(mean), ffi(rstd), dgp, dbp, ffi(dgamma), ffi(dbeta), R, ctas, nchunk, CHUNK, cur_stream())
     return dx, dgamma, (dbeta if has_beta else None)
 
 
