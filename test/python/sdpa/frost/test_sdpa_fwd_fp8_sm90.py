@@ -417,7 +417,7 @@ def test_sm90_fp8_adapter_compiles_on_the_multi_q_body(d):
     api = _adapter(d=d)
     assert api.check_support()
     api.compile()
-    assert api._k_mod.__file__.endswith("/sm90/d128_f16_multi_q/kernel.py"), api._k_mod.__file__
+    assert api.kernel_template == "prefill_d128_f16", api.kernel_template
 
 
 @pytest.mark.L0
