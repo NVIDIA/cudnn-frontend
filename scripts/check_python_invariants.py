@@ -10,8 +10,8 @@ python files). Exit status 1 when any file violates a rule:
 * kernel-name-prefix (python/cudnn/AGENTS.md Rule 6): under ``KERNEL_PREFIX_ROOTS``,
   every ``@cute.kernel`` / ``@cute.experimental.kernel`` definition is followed
   immediately by ``<name>.set_name_prefix("cudnn", ...)``.
-* cutlass-symbol (Rule 6): no ``remove_cutlass_symbol=True`` in python/cudnn; ptxas
-  generates different code once "cutlass" leaves the symbol.
+* cutlass-symbol (Rule 6): no call in python/cudnn passes ``remove_cutlass_symbol``
+  other than a literal False; ptxas generates different code once "cutlass" leaves the symbol.
 * device-0: no ``get_device_properties(0)`` / ``get_device_capability(0)`` in
   python/cudnn; the graph API builds for the device in scope. A line that must
   name device 0 carries ``# allow-device-0`` with the reason next to it.
@@ -85,7 +85,6 @@ KERNEL_PREFIX_ROOTS = (
     "python/cudnn/linear_attention/frost/common/head_wave.py",
 )
 
-_REMOVE_CUTLASS_SYMBOL = re.compile(r"remove_cutlass_symbol\s*=\s*True")
 
 DEVICE0_ROOT = "python/cudnn/"
 DEVICE0_PRAGMA = "# allow-device-0"
@@ -164,6 +163,23 @@ def _is_cudnn_name_prefix(statement, kernel_name: str) -> bool:
     if _dotted_name(call.func) != f"{kernel_name}.set_name_prefix":
         return False
     return len(call.args) == 1 and isinstance(call.args[0], ast.Constant) and call.args[0].value == "cudnn"
+
+
+def cutlass_symbol_removals(tree: ast.AST) -> list:
+    """Lines of calls passing ``remove_cutlass_symbol`` as anything but a literal False, by keyword or ``**{...}``."""
+    lines = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        for kw in node.keywords:
+            if kw.arg == "remove_cutlass_symbol":
+                values = [kw.value]
+            elif kw.arg is None and isinstance(kw.value, ast.Dict):
+                values = [v for k, v in zip(kw.value.keys, kw.value.values) if isinstance(k, ast.Constant) and k.value == "remove_cutlass_symbol"]
+            else:
+                continue
+            lines += [v.lineno for v in values if not (isinstance(v, ast.Constant) and v.value is False)]
+    return sorted(lines)
 
 
 def missing_name_prefixes(tree: ast.AST, scope: tuple = ()) -> list:
@@ -291,15 +307,11 @@ def check_file(path: str, text: str) -> list:
     in_device0_root = rel.startswith(DEVICE0_ROOT)
     if not (in_prefix_root or in_device0_root):
         return []
-    symbol_errors = []
-    for match in _REMOVE_CUTLASS_SYMBOL.finditer(text):
-        line = text.count("\n", 0, match.start()) + 1
-        symbol_errors.append(f'{rel}:{line}: keep "cutlass" in the kernel symbol: drop remove_cutlass_symbol=True (Rule 6)')
     try:
         tree = ast.parse(text, filename=rel)
     except SyntaxError as exc:
-        return [*symbol_errors, f"{rel}:{exc.lineno}: cannot parse: {exc.msg}"]
-    errors = symbol_errors
+        return [f"{rel}:{exc.lineno}: cannot parse: {exc.msg}"]
+    errors = [f'{rel}:{line}: keep "cutlass" in the kernel symbol: drop remove_cutlass_symbol=True (Rule 6)' for line in cutlass_symbol_removals(tree)]
     if in_prefix_root:
         for offender in missing_name_prefixes(tree):
             line, name = offender.split(":", 1)
