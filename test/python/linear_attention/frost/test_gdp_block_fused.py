@@ -154,6 +154,15 @@ def test_a_written_buffer_must_not_overlap_another_operand():
         host_check(positional, keyword)
 
 
+def test_an_operand_that_requires_grad_is_declined():
+    positional, keyword = operands()
+    positional["norm_weight"].requires_grad_()
+    with pytest.raises(NotImplementedError, match="forward only: norm_weight"):
+        host_check(positional, keyword)
+    with torch.no_grad():
+        assert host_check(positional, keyword) == (5, 1)
+
+
 def test_every_operand_lives_on_the_entry_device_and_a_cpu_call_is_declined():
     positional, keyword = operands()
     block = entry.GdpBlockFused("cpu", 6)
@@ -386,6 +395,10 @@ def test_a_declined_call_writes_no_slot():
 
 
 def test_a_warm_call_reads_no_device_value_on_the_host():
+    from cudnn import cpp_launcher
+
+    if cpp_launcher.VERIFY:
+        pytest.skip("the launcher's verify mode compares each call's results on the host")
     device = served_device()
     model = Model(6, 2, device)
     x = model.rows(70, 17)
