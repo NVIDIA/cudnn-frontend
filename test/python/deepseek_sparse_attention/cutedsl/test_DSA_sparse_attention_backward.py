@@ -7286,7 +7286,8 @@ def test_DSA_sparse_attention_backward_sm90_scratch_workspace_bytes_formula():
         deterministic_relay_cluster_size=4,
     )
     assert cluster4_plan.check_support()
-    assert cluster4_plan.scratch_workspace_bytes() == expected_cluster4
+    # Deterministic plans add each query's sorted top-k rows.
+    assert cluster4_plan.scratch_workspace_bytes() == expected_cluster4 + ws_align(s_q * 64 * 4)
 
 
 @pytest.mark.L0
@@ -7584,21 +7585,27 @@ def test_DSA_sparse_attention_backward_sm90_deterministic_relay(has_topk_length,
 @torch_fork_set_rng(seed=20261117)
 @pytest.mark.parametrize("head_dim", [512, 576], ids=["d512", "d576"])
 def test_DSA_sparse_attention_backward_sm90_conflict_rank_high_overlap(head_dim):
-    """SM90 column-phase tickets keep high-conflict overflow ranks bitwise stable."""
+    """SM90 column-phase tickets keep high-conflict overflow ranks bitwise stable.
+
+    Every query selects the same unsorted rows, each at least twice; after sorting, one row's four copies straddle
+    the boundary of the two 64-row blocks.
+    """
     cuda = _import_or_skip("cuda.bindings.driver", reason="Environment not supported: cuda-python not installed")
 
     _require_sm90_deterministic_relay()
     plan, inputs, outputs, topk_length, softmax_scale, workspace = _plan_case(
         64,
         head_dim,
-        64,
+        128,
         s_q=65,
         s_kv=256,
         deterministic=True,
     )
     assert plan._deterministic_dkv_route() == "records"
     q, kv, out, dout, lse, attn_sink, topk_idxs = inputs
-    topk_idxs.copy_(topk_idxs[0].clone().expand_as(topk_idxs))
+    distinct = topk_idxs[0, :63]
+    rows = torch.cat([distinct, distinct, distinct.sort().values[31:32].repeat(2)])
+    topk_idxs.copy_(rows[torch.randperm(rows.numel(), device=rows.device)].expand_as(topk_idxs))
     shared_out, shared_lse = ref_sparse_attention_forward_chunked(
         q,
         kv,

@@ -134,6 +134,7 @@ validate_params(
     allowed_o_dtypes=(DTYPE_E4M3, DTYPE_E5M2, DTYPE_BF16, DTYPE_FP16, DTYPE_O_NVFP4, DTYPE_O_MXFP8),
     allow_right_band=True,
     allow_paged=True,
+    allow_paged_thd=True,
     allow_paged_split=True,
 )
 
@@ -1071,11 +1072,16 @@ class SM120FusedMultiHeadAttentionForward:
         o_row_base = q_row_base
         stats_row_base = q_row_base
         v_row_base = kv_row_base
+        if cutlass.const_expr(self.page_size > 0):
+            # Paged K/V rows are sequence-local: the block table addresses them.
+            kv_row_base = cutlass.Int32(0)
+            v_row_base = cutlass.Int32(0)
         if cutlass.const_expr(thd_origin_specs is not None):
             # Length prefixes schedule logical work; each port owns its physical origin.
             q_row_base = thd_row_origin(thd_origins, thd_origin_specs, 0, batch_idx, q.stride[1], q_row_base)
-            kv_row_base = cutlass.Int32(thd_row_origin(thd_origins, thd_origin_specs, 1, batch_idx, k.stride[1], kv_row_base))
-            v_row_base = cutlass.Int32(thd_row_origin(thd_origins, thd_origin_specs, 2, batch_idx, v.stride[1], v_row_base))
+            if cutlass.const_expr(self.page_size == 0):
+                kv_row_base = cutlass.Int32(thd_row_origin(thd_origins, thd_origin_specs, 1, batch_idx, k.stride[1], kv_row_base))
+                v_row_base = cutlass.Int32(thd_row_origin(thd_origins, thd_origin_specs, 2, batch_idx, v.stride[1], v_row_base))
             o_row_base = thd_row_origin(thd_origins, thd_origin_specs, 3, batch_idx, o.stride[1], o_row_base)
             if cutlass.const_expr(lse is not None and not self.thd_lse_padded):
                 stats_stride = lse.stride[1] if cutlass.const_expr(self.thd_lse_head_major) else lse.stride[0]
@@ -1163,7 +1169,7 @@ class SM120FusedMultiHeadAttentionForward:
             # K/V load (including the first) must apply both, or batch >= 1
             # reads the wrong packed rows.
             tma_batch_idx = batch_idx
-            if cutlass.const_expr(self.thd_varlen):
+            if cutlass.const_expr(self.thd_varlen and self.page_size == 0):
                 tma_batch_idx = cutlass.Int32(0)
             n_pages_b = None
             if cutlass.const_expr(self.page_size > 0):
@@ -1912,6 +1918,8 @@ class SM120FusedMultiHeadAttentionForward:
                     sfo_cols,
                     thd_origins=thd_origins,
                     thd_origin_specs=thd_origin_specs,
+                    block_table=block_table,
+                    block_table_v=block_table_v,
                 )
                 _uid = thd_claim_next(seq_kv_lens, cutlass.Int32(4 * _nb + 3), _slot, cutlass.Int32(tidx))
         else:
@@ -2004,7 +2012,7 @@ class SM120FusedMultiHeadAttentionForward:
                 block_table_v=block_table_v,
             )
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def __call__(
@@ -2284,7 +2292,7 @@ class SM120FusedMultiHeadAttentionForward:
 
 
 # Profilers and nsys report the owning engine's name; a symbol change, not a program change.
-SM120FusedMultiHeadAttentionForward.kernel.set_name_prefix(f"cudnn_{_implementation_contract.NAME}", remove_cutlass_symbol=True)
+SM120FusedMultiHeadAttentionForward.kernel.set_name_prefix(f"cudnn_{_implementation_contract.NAME}")
 
 
 @lru_cache(maxsize=None)

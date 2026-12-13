@@ -311,13 +311,14 @@ def fp8_p_word_slots(k_steps: int):
 
 
 @cute.jit
-def fp8_transpose_lane(d0, lane):
+def fp8_transpose_lane(d0, lane, src_slab_bytes: cutlass.Constexpr[int] = 0):
     """Per-lane, tile-invariant part of :func:`transpose_fp8_unit_at` for the 32-column block at ``d0`` (a multiple of
     32, warp-uniform): ``(src_offset, dst_row_offset, dst_row_mod8, sel_even, sel_odd)``. Hoist it out of the tile loop;
-    each unit then costs one add for its source and one xor for its destination chunk."""
+    each unit then costs one add for its source and one xor for its destination chunk. The source V tile holds 128
+    head columns per SW128 slab, ``src_slab_bytes`` apart (a head past 128 columns)."""
     m, i = lane // 8, lane % 8
     # Source key key0 + i + 8 (m % 2): key0 is a multiple of 16, so the key's SW128 phase is i.
-    src_offset = (i + 8 * (m % 2)) * 128 + ((((d0 // 16) + (m // 2)) ^ i) * 16)
+    src_offset = (d0 // 128) * src_slab_bytes + (i + 8 * (m % 2)) * 128 + (((((d0 % 128) // 16) + (m // 2)) ^ i) * 16)
     row = d0 + 16 * (m // 2) + 2 * i + ((m % 2) ^ (i // 4))
     # The data a lane stores goes to row lane // 4 of each matrix (the address rows above are lane % 8).
     swap = lane // 16

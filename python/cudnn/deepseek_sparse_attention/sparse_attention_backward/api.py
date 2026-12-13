@@ -586,11 +586,12 @@ class SparseAttentionBackward(APIBase):
         SM90, conflict-rank storage uses four FP32 planes followed by two
         128-bit selection bitmaps per KV row and query wave. An explicit
         logical cluster size 4, 8, 16, 32, or 64 instead uses 32, 16, 8, 4, or
-        2 FP32 planes respectively, followed by packed relay-mask rows. The
-        ordinary two-CTA plan with direct FP32 deposits needs only
-        the LSE/OdO statistics workspace. The returned size is authoritative
-        for this plan. ``execute()`` accepts a larger contiguous uint8 buffer on
-        the plan device but never allocates one.
+        2 FP32 planes respectively, followed by packed relay-mask rows. Both
+        SM90 deterministic layouts add one int32 per top-k slot for each
+        query's rows in ascending order. The ordinary two-CTA plan with direct
+        FP32 deposits needs only the LSE/OdO statistics workspace. The returned
+        size is authoritative for this plan. ``execute()`` accepts a larger
+        contiguous uint8 buffer on the plan device but never allocates one.
         """
         self._ensure_support_checked()
         major, _ = device_capability(self.q_desc.device)
@@ -612,6 +613,7 @@ class SparseAttentionBackward(APIBase):
                 deterministic=self.deterministic,
                 deterministic_relay_cluster_size=self._sm90_deterministic_relay_cluster_size,
                 deterministic_dkv_mode=self._dkv_mode,
+                max_topk=self.topk_idxs_desc.shape[1],
             )
         launch_pairs = None
         if self.deterministic and self._backend in _iface_d576.BACKENDS:

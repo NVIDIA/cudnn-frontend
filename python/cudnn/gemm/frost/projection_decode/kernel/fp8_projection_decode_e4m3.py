@@ -160,7 +160,7 @@ OBLIGATION in that form: no kernel that can still be in flight when this launch 
 ``activation`` and ``activation_scale`` may be a predecessor's outputs.  ``weight_scale`` is held to the weight's rule on purpose: it
 is a layer constant, and that this kernel reads it below the epilogue's wait is not part of the contract.
 
-THE SYMBOL.  ``cudnn_kernel_frost_fp8_projection_decode_<text>_...``: the DSL appends the text of the kernel object and of the operand
+THE SYMBOL.  ``cudnn_kernel_cutlass_frost_fp8_projection_decode_<text>_...``: the DSL appends the text of the kernel object and of the operand
 types to the kernel's name and cuts the result.  ``<text>`` is the rendering's ``Cfg.SYMBOL_TEXT`` (geometry, split, rows, weight
 tile, stages, token tile, tensor-memory columns and the four switches) for every class but those of ``SHAPE_SYMBOL_CLASSES``, whose
 symbol names the weight's shape only -- there every rendering of one geometry shares a symbol, and the form is what the host entry's
@@ -482,7 +482,7 @@ class Fp8ProjectionDecodeKernel:
                 mXS,
             )
 
-    frost_fp8_projection_decode.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    frost_fp8_projection_decode.set_name_prefix("cudnn")
 
     @cute.experimental.jit
     def dma_warp(

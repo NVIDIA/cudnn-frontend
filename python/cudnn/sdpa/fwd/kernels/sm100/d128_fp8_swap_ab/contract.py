@@ -18,6 +18,40 @@ LEGACY_ROW = "sdpa_fwd_prefill_sm100_fp8"
 # PackGQA packs the whole group when it fits the Q tile; the rows past (tile // G) * G stay dead.
 PACK_GQA_REQUIRES_DIVISIBLE = False
 
+# The in-launch reduction of the split partials (the engine's CLUSTER_K_REDUCE knob; kernel.py compile(cluster_combine=True)):
+# one unit's chunks form one thread-block cluster and reduce with the separate pass's lean group, which holds 8 splits.
+CLUSTER_REDUCE_SPLITS = (2, 8)
+# The compute capabilities the form has run on. Another part of the line stays declined until a device run exists for it.
+CLUSTER_REDUCE_VERIFIED_CCS = ((10, 0),)
+# The form's head widths: whole warps of the epilogue (its range guard sits in front of a warp-collective load).
+CLUSTER_REDUCE_WIDTH_STEP = 32
+
+
+def cluster_reduce_decline(
+    *, device_cc, d_shape, split_kv, q_rows, live_columns, d_v=None, thd=False, has_sink=False, stats_log2=False, half_o=True, has_amax=False, use_pdl=False
+):
+    """Why ``CLUSTER_K_REDUCE=1`` is not served for this FP8 swap-AB plan, or None.
+
+    The one statement of the form's domain, read by the engine row (:func:`mismatch`) and the standalone adapter's support
+    check. ``q_rows`` is the plan's tokens times the heads one tile packs, ``live_columns`` the tile's live Q columns and
+    ``half_o`` whether O is stored in a half type. A graph outside it keeps its two-launch and unsplit plans."""
+    lo, hi = CLUSTER_REDUCE_SPLITS
+    if tuple(device_cc) not in CLUSTER_REDUCE_VERIFIED_CCS:
+        return "CLUSTER_K_REDUCE=1 on the FP8 swap-AB tile is verified on compute capability 10.0 only; it is unverified on this device"
+    if tuple(d_shape) != (128, 128):
+        return "CLUSTER_K_REDUCE=1 is implemented on the D128 FP8 swap-AB rendering"
+    if not lo <= split_kv <= hi:
+        return f"CLUSTER_K_REDUCE=1 needs {lo} to {hi} KV chunks (SPLIT_KV) in one thread-block cluster"
+    if q_rows > live_columns:
+        return "CLUSTER_K_REDUCE=1 is implemented for one token unit per head group (tokens x packed heads within the live Q columns)"
+    if d_v is not None and d_v % CLUSTER_REDUCE_WIDTH_STEP:
+        return f"CLUSTER_K_REDUCE=1 is implemented for head widths that are multiples of {CLUSTER_REDUCE_WIDTH_STEP}"
+    if thd or has_sink or stats_log2 or not half_o or has_amax:
+        return "CLUSTER_K_REDUCE=1 does not carry a sink, base-2 Stats, ragged queries, an FP8 output or Amax; " "the separate reduction pass folds those"
+    if use_pdl:
+        return "CLUSTER_K_REDUCE=1 has no programmatic-dependent-launch form"
+    return None
+
 
 @dataclass(frozen=True)
 class Geometry:
@@ -89,4 +123,18 @@ def mismatch(facts, knobs):
         0 < facts.s_q * group <= 8 or (facts.has_paged_kv and padded_shape(facts) == (128, 128) and d128_live_columns(facts.s_q, group, facts.device_cc))
     ):
         return "swap-AB requires every live query row in eight columns (sixteen for paged D128 on SM100)"
+    if knobs is not None and knobs.cluster_reduce:
+        return cluster_reduce_decline(
+            device_cc=facts.device_cc,
+            d_shape=padded_shape(facts),
+            split_kv=knobs.split_kv or 1,
+            q_rows=facts.s_q * group,
+            live_columns=live_columns(facts, knobs),
+            d_v=facts.d_v,
+            thd=facts.thd,
+            has_sink=facts.has_sink,
+            stats_log2=facts.has_stats_log2,
+            half_o=facts.dtype_o in (data_type.HALF, data_type.BFLOAT16),
+            has_amax=facts.amax_o_t is not None,
+        )
     return None

@@ -214,11 +214,13 @@ arbitrary user callbacks.
 | FROST SM100 D128 single-Q paged decode packing a whole GQA group that does not divide the 128-row tile (fixed split count and packing; a windowed launch below one wave compiles the divisor form) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | Unsupported for this lowering | Supported (SM100, tested configurations, including batches across the one-wave boundary); SM103 unverified | Unverified for this lowering |
 | FROST SM100 D256 swap-AB paged decode with 2 to 8 KV chunks, reduced by the separate pass or inside the launch (`CLUSTER_K_REDUCE=1`; fixed packing and split count) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | Unsupported for this engine | Supported (SM100, tested configurations); SM103 unverified, and `CLUSTER_K_REDUCE=1` is declined there | Unsupported for this engine |
 | FROST SM100 D128 single-Q paged decode with 2 to 8 KV chunks reduced inside the launch (`CLUSTER_K_REDUCE=1`, graph API; fixed packing and split count) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | Unsupported for this engine | Supported (SM100 148 SMs, tested configurations); other SM counts unverified; SM103 declined | Unsupported for this engine |
+| FROST SM100 D128 per-tensor FP8 swap-AB paged decode with 2 to 8 KV chunks reduced inside the launch (`CLUSTER_K_REDUCE=1`, explicit knob record only; fixed packing and split count) | fprop | E4M3 or E5M2 Q/K/V; FP16/BF16 O; FP32 Stats; no Amax | Unsupported for this engine | Supported (SM100 68 SMs, tested configurations); other SM counts unverified; SM103 declined | Unsupported for this engine |
+| `pygraph.sdpa_fp8`, FROST SM90 forward (`sdpa_fwd_sm90_d128_fp8`, D64, D128 and D256; KV tile 64 or 128 at D256; THD, per-sequence lengths and dense-Q paged K/V at D128) | fprop | E4M3/E5M2 Q/K/V, FP32 tensor scales; FP16/BF16 or FP8 O | Supported (tested configurations: replay of O, Stats and Amax_O bytes, including D64 and D256 replays over 4173 keys at every D256 KV tile, paged replays at pages of 8 to 512 tokens, and batch invariance at D256) | Unsupported for this engine | Unsupported for this engine |
 | `pygraph.sdpa_fp8`, FROST D512 paged KV with dense Q | fprop | E4M3/E5M2 Q/K/V, FP32 tensor scales; FP16/BF16 or FP8 O | Unsupported | Supported (SM100, tested configurations); SM103 unverified | Supported (tested configurations) |
 | `pygraph.sdpa_fp8`, FROST D128 paged decode with at most eight live query rows per packed unit, or sixteen on SM100 (cc 10.0) when G divides 16 (fixed packing and split count) | fprop | E4M3/E5M2 Q/K/V, FP32 tensor scales; FP16/BF16 or FP8 O | Unsupported for this lowering | SM100: Supported (tested configurations; sixteen-column units: [report](../../test/python/determinism_goldens/README.md#sm100-paged-d128-fp8-swap-ab-with-sixteen-live-columns-2026-12-09-pt)); SM103: Supported (tested D128 paged configurations, existing lowering) | Unsupported for this lowering |
 | `pygraph.sdpa_fp8`, FROST D64 paged swap-AB decode (default when S_Q * G <= 8 on SM100 and SM103; at most four eight-column token units when requested explicitly; fixed packing and split count) | fprop | E4M3/E5M2 Q/K/V, FP32 tensor scales; FP16/BF16 or FP8 O | Unsupported for this lowering | Supported (tested configurations, SM100 and SM103; no golden for the B200 / B300 runtimes, see the [report](../../test/python/determinism_goldens/README.md#sm100--sm103-paged-d64-fp8-swap-ab-decode-route-2026-12-01)) | Unsupported for this lowering |
 | `pygraph.sdpa_fp8`, FROST D64/D128 paged KV with dense Q (fixed CTA width, packing and split count) | fprop | E4M3/E5M2 Q/K/V, FP32 tensor scales; FP16/BF16 or matching FP8 O | Unsupported | Supported (tested configurations) | Unverified by this suite |
-| `pygraph.sdpa_fp8`, FROST D64/D128/D256 paged KV with dense Q on SM107 (engines 20563/20562) and SM120 (FP8 general tile, 20542); fixed packing and split count | fprop | E4M3/E5M2 Q/K/V, FP32 tensor scales; FP16/BF16 or matching FP8 O | Unsupported | Supported (SM100, the same portable cases) | Supported (tested configurations); SM120: Supported (tested configurations, RTX PRO 6000) |
+| `pygraph.sdpa_fp8`, FROST D64/D128/D256 paged KV with dense Q on SM107 (engines 20563/20562) and SM120 (FP8 general tile, 20542; THD Q too, unsplit and unpacked); fixed packing and split count | fprop | E4M3/E5M2 Q/K/V, FP32 tensor scales; FP16/BF16 or matching FP8 O | Unsupported | Supported (SM100, the same portable cases) | Supported (tested configurations); SM120: Supported (tested configurations, RTX PRO 6000) |
 | `pygraph.sdpa_fp8_backward`, packed THD on the FROST FP8 pair (`sdpa_bwd_sm100_d128_fp8_pair`; D64/D128, MHA/GQA, causal, unmasked or D64 causal window) | bprop | E4M3 Q/K/V/O/dO, FP32 tensor scales and Stats; BF16/FP16 dQ/dK/dV, E4M3 at D128; FP32 amax | Unsupported | SM100 and SM103: Supported with `use_deterministic_algorithm` (tested configurations, [packed FP8 pair backward](../../test/python/determinism_goldens/README.md#sm100-packed-thd-fp8-pair-backward-2026-12-02-pt)) | Supported for unwindowed D128 (tested configurations; D64 / windowed THD not served) |
 | `pygraph.sdpa_fp8`, FROST D128 nonpaged THD with independent physical origins (CGA2, split1, unpacked) | fprop | E4M3/E5M2 Q/K/V, FP32 tensor scales; BF16 O | Unsupported | Supported (SM100, tested configurations); SM103 execution unverified | Supported (tested configurations) |
 | `pygraph.sdpa_fp8`, FROST native D128 dense single-CTA splits (fixed split count and packing) | fprop | E4M3 to BF16; E5M2 to FP16; FP32 tensor scales | Unsupported | Unverified by this suite | Supported (tested configurations) |
@@ -324,6 +326,16 @@ a 148-SM compute capability 10.0 device. Other compute capabilities decline
 the form; on other compute capability 10.0 parts the heuristics do not apply
 it and an explicit record is unverified. See the
 [coverage record](../../test/python/determinism_goldens/README.md#sm100-d128-single-q-in-launch-reduction-2026-12-11-pt).
+
+The SM100 D128 per-tensor FP8 swap-AB decode tile has the same in-launch form,
+for FP16/BF16 O without Amax, through an explicit knob record only: the
+heuristics never add it. In the tested configurations (2, 4 and 8 chunks;
+head ratios 8/1, 8/8, 16/2 and 32/4; pages of 16 and 64 and a dense cache;
+live lengths including 0 and 1) both forms store identical O and Stats bytes,
+and at a fixed split count a sequence keeps its bytes alone, among 8 and among
+66, reordered and duplicated. Verified on a 68-SM compute capability 10.0
+device; other compute capabilities decline the form. See the
+[coverage record](../../test/python/determinism_goldens/README.md#sm100-d128-fp8-swap-ab-in-launch-reduction-2026-12-11-pt).
 
 The D64/D128 per-tensor FP8 paging checks preserve quantized payloads and
 scales across reordered, duplicated and changed-neighbor batches. O and Stats
@@ -1009,10 +1021,10 @@ for replay, batch-invariance, and stress-test results.
   holds no state between thread blocks. No backward entry point exists.
 - DSA sparse attention backward and sparse indexer backward: set
   `deterministic=True`. Sparse attention backward requires unique active
-  indices per query, except in SM100/SM103 plans that store dKV in
-  conflict-rank storage, which accept duplicate indices: BF16 H128 two-CTA
-  plans and generic plans for which `deterministic_dkv_mode` selects records
-  or the chain relay.
+  indices per query, except in SM90 plans without `cli_target` and in
+  SM100/SM103 plans that store dKV in conflict-rank storage, which accept
+  duplicate indices: BF16 H128 two-CTA plans and generic plans for which
+  `deterministic_dkv_mode` selects records or the chain relay.
   With 32 heads on SM90, sparse indexer backward reproduces BF16 and FP32 dK
   for a fixed batch layout. Reordering query rows can change which dK plane
   accumulates each row. See the [Hopper replay tests](https://github.com/NVIDIA/cudnn-frontend/blob/develop/test/python/determinism_goldens/README.md#hopper-compact-h32-sparse-indexer-backward).
@@ -1027,8 +1039,8 @@ for replay, batch-invariance, and stress-test results.
   cooperative launch with at most one CTA per SM; smaller SM90 devices use
   additional ordered power-of-two phases. Cross-wave dKV remains batch
   dependent, so the SM90 BF16 status stays **Replay only**.
-  Duplicate active indices within one query remain outside the SM90
-  deterministic contract. FP16 and other SM90 head-count/dimension combinations
+  Duplicate active indices within one query are supported except with
+  `cli_target`. FP16 and other SM90 head-count/dimension combinations
   are unverified for this new records path.
 - On SM100/SM103, `deterministic_dkv_mode` selects the sparse attention
   backward dKV storage: `'records'` (default; conflict-rank storage where it
@@ -1258,8 +1270,8 @@ padded Q, and FP8 or FP4_E2M1 K/V runs at D64 and D128 only; THD queries run the
 
 `batch_invariant="prefill_optimized"` on `pygraph.sdpa` selects a second class for prefill-only deployments (diffusion
 LMs, scoring): each row folds its absolute 128-key tiles in ascending order in one CTA, with no 512-key chunk boundary
-and no KV split. Engine 20583 (`sdpa_fwd_sm100_bi_multi_q`, the 2-Q prefill body) serves it at D128 and engine 20572 at
-D64 and D128; the swap-AB, quadrant and D256 lookahead placements decline it, as do `key_mask` and FP8 or FP4_E2M1 K/V. Within the class, O keeps its bytes across
+and no KV split. Engine 20583 (`sdpa_fwd_sm100_bi_multi_q`, the 2-Q prefill body) serves it at D64 and D128, and engine 20572
+at D64 and D128; the swap-AB, quadrant and D256 lookahead placements decline it, as do `key_mask` and FP8 or FP4_E2M1 K/V. Within the class, O keeps its bytes across
 dense and THD queries, paged and unpaged K/V, every plan, batch order, isolation, duplication and CUDA Graph replay.
 The two classes are not bitwise compatible: rows of at most 512 keys store the same bytes in both, longer rows differ.
 Pick one class per deployment. `batch_invariant=True` or the note alone is `"decode_optimized"`, the class above.

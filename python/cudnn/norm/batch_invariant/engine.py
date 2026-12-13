@@ -215,7 +215,7 @@ def _match(graph) -> _RmsNorm:
     # A graph constant (``tensor_scalar``) has no buffer in the variant pack to read the value from.
     if eps is None or not eps.is_pass_by_value or eps.pass_by_value is not None or _DTYPES.get(eps.get_data_type()) != "fp32":
         raise NotImplementedError(f"{NAME} requires a pass-by-value FP32 epsilon bound at execute")
-    reason = ga.rowwise_axes_mismatch(facts)
+    reason = ga.rowwise_axes_mismatch(facts) or ga.quantize_coverage_mismatch(facts)
     if reason:
         raise NotImplementedError(f"{NAME}: {reason}")
     operands = {"X": facts.x_t, "Y": facts.y_t}

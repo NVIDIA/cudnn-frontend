@@ -4,6 +4,30 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM100 D128 FP8 swap-AB in-launch reduction (2026-12-11 PT)
+
+`sdpa/frost/sdpa_decode_cluster_reduce_sm100.py` (collected through `test_sdpa_fwd_fp8_sm100.py::TestFp8ClusterReduce`, L0,
+and `::TestFp8ClusterReduceSweep`, L1) covers the SM100 per-tensor FP8 swap-AB decode tile
+(`sdpa_fwd_sm100_d128_fp8_swap_ab`) with `CLUSTER_K_REDUCE=1`. Forward only, through `pygraph.sdpa_fp8` with E4M3
+Q/K/V, unit scales, a FP16/BF16 O and a pinned engine and knob record. Each cell runs the two-launch and the in-launch
+form of one split count on the same inputs, checks each against the float64 reference of the E4M3-rounded inputs,
+then compares O and FP32 Stats byte for byte.
+
+| Group | Cells | What varies |
+| --- | --- | --- |
+| Numerics and two-form bytes | 8 | splits 2, 4 and 8; head ratios 8/1, 8/8 (unpacked), 16/2 and 32/4; pages 16 and 64 and a dense cache without length operands; BF16 and FP16 O; with and without Stats; a 512-key declaration; live lengths 0, 1, 64, 127, 128, 129, 1,000, 1,010 and 2,048 |
+| Element budget | 1 | 96 users x 32/4 heads, full 2,048-key caches, at 2, 4 and 8 chunks (1,179,648 BF16 O elements) |
+| Batch invariance and replay | 2 | at 2 and 8 chunks, one sequence alone, among 8, among 66, reversed and duplicated keeps its bytes; eight fresh-workspace launches of one batch store the same bytes |
+
+The CPU cells in `test_sdpa_fwd_decode_cluster_reduce.py` cover the contract predicate (each decline token), the engine
+row's declines (split 1 and 16, Amax, FP8 O, base-2 Stats, sink; each with the same set served without the knob) and
+that the heuristics never set the knob on this row.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| NVIDIA DRIVE P2021 (SM100, 68 SMs) | cuDNN 9.30.0 dev, CUDA 13.2, CuTe DSL 4.8.0, Python 3.12 | `pytest -m "L0 or L1" -n 4 "sdpa/frost/test_sdpa_fwd_fp8_sm100.py::TestFp8ClusterReduce" "sdpa/frost/test_sdpa_fwd_fp8_sm100.py::TestFp8ClusterReduceSweep" sdpa/frost/test_sdpa_fwd_decode_cluster_reduce.py` | 12 device cells and 166 CPU cells passed |
+| B200 (SM100, 148 SMs, 1000 W) | same | graph-replay benchmark, 8/1 heads, 1 query token, page 16, 512 to 4,096 keys, batches 1, 8 and 32, splits 2, 4 and 8 | raw O bytes of the two forms equal in all 18 cells (not a pytest run) |
+
 ### GDP `open_chunk` slots (2026-12-11)
 
 `linear_attention/frost/test_gdp_determinism.py` has `test_call_invariant_open_chunk` (fprop, BF16, two heads, K=128,
@@ -94,6 +118,24 @@ ordered fixup and carry no such form.
 
 Not covered: SM103 (declined), other SM100 SM counts (the heuristics do not apply the form there), the concurrent-load replay of the D256 suite, golden records for
 the D128 form, and equality across split counts or with the unsplit plan (not expected).
+
+### SM120 THD-Q paged-KV per-tensor FP8 forward (2026-12-12 PT)
+
+`sdpa/frost/test_sdpa_fwd_fp8_sm120.py::test_fp8_sm120_thd_paged_determinism` runs `pygraph.sdpa_fp8` with E4M3 Q/K/V/O,
+fixed per-tensor scales, Stats and Amax_O, bottom-right causal, GQA 8/2, on the pinned FP8 general tile (engine 20542, unsplit,
+unpacked) at D64 page 16, D128 page 64 and D256 page 32. Six sequences (one empty, one single row, KV 33-3000) are built
+once as E4M3. O, Stats and Amax_O bytes replay over fresh pools; each sequence's O and Stats bytes are unchanged alone,
+packed with neighbours, reordered, duplicated, and with its pages moved to other pool slots. Pool rows no sequence owns and
+the Q capacity hold FP8 NaN, and K and V take independent page tables. O and Stats past the packed tokens must stay untouched;
+the bound Q, pools, page tables, offsets, lengths and scales are checked for mutation after every launch. The
+float reference lives in `test_fp8_sm120_thd_paged` and its L1 sweep.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, CuTe DSL 4.8.0 | `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 pytest -m L0 sdpa/frost/test_sdpa_fwd_fp8_sm120.py -k thd_paged` | 4 passed (three determinism cases and the L0 reference case) |
+
+Not covered: SM121, goldens (no golden record for this path yet), Amax_O across batch changes (a batch-wide max by
+definition), and concurrent-load replay.
 
 ### SM120 THD-Q paged-KV half forward, split KV (2026-12-10 PT)
 
@@ -597,6 +639,14 @@ AC (driver 620.70.10, cuDNN 9.24.0): **149 passed, 75 skipped**, including the F
 prefill bytes at D256. `test_d256_multi_chunk_decode_golden` stores O and Stats of four D256 paged decode rows (up to
 4500 keys, nine chunks; FP16 and BF16). Recorded on a B300 (`98a778ce33bb9402`) and a B200 (`4454e0954b1dcfc7`), then
 re-checked in a new process: 2 passed each, and both GPUs stored the same output bytes.
+
+With unsplit THD storing O directly from the correction warps and ragged D128 THD packing the GQA group (engine 20572,
+SM100 / SM103), O and Stats bytes matched the previous kernel on 15 cells (ragged and paged mixed batches, chunked
+prefill, uniform, single sequence, decode, multi-token decode, mixed decode + prefill) on a B200 and a B300; ragged vs
+paged, packed vs unpacked and both schedulers stored the same bytes. `test_thd_offers_packed_and_unpacked_plans` covers
+ragged and paged K/V. On 2026-12-11 (PyTorch 2.14.1+cu130, cuDNN 9.24.0, CuTe DSL 4.8.0), `pytest -m L0
+sdpa/frost/test_sdpa_fwd_bi.py` passed on a B200 (cc 10.0, 148 SMs): **155 passed, 23 skipped**; with
+`test_split_kv_heuristic.py` on a B300 SXM6 AC (cc 10.3): **578 passed, 26 skipped**. Rubin unchanged and unverified.
 
 ```bash
 pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi.py

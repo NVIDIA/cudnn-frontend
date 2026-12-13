@@ -16,3 +16,5 @@ class TemplateParamsDecode(TemplateParams):
     decode_live_columns: int = 0
     # The batch-invariant tile's PDL release: 1 = after the prologue, 0 = at grid exit (batch_invariant.lower decides).
     decode_pdl_early_release: int = 0
+    # The batch-invariant split's persistent walk (KV_CHUNK_SPLIT=2): its fixed CTA count; 0 = one CTA per absolute chunk.
+    decode_bi_persist_ctas: int = 0

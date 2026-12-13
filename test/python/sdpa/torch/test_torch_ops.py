@@ -798,3 +798,12 @@ class TestSdpaVarlen:
         _, _, rdq, rdk, rdv = self._ref(q, k, v, cu, is_causal=True, grad=grad)
         for got, ref in ((dq, rdq), (dk, rdk), (dv, rdv)):
             assert (got.float() - ref).abs().max().item() < TOL
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("bad", ["", "training_optimized"])
+def test_batch_invariant_rejects_an_unknown_class(bad):
+    """A batch_invariant string names a class; an empty or unknown one is refused, never run without batch invariance."""
+    q = torch.randn(1, 2, 8, 64, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="batch_invariant"):
+        torch_op.sdpa(q, q, q, batch_invariant=bad)

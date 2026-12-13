@@ -404,8 +404,10 @@ On SM90, `deterministic=True` and the default
 `deterministic_dkv_mode='records'` use conflict-rank dKV storage for
 H16/H32/H64/H96/H128. A setup kernel builds an immutable 128-bit
 query-selection bitmap and four zero-initialized ticket words for every
-referenced `(query wave, M64 head tile, KV row)`. Each query computes its stable
-conflict rank by popcounting lower query ordinals. Ranks zero through three
+referenced `(query wave, M64 head tile, KV row)`, and writes each query's valid
+rows in ascending order to the workspace. Every CTA walks its rows in that order,
+so a writer reaches a shared row close to when its lower-ranked writers do. Each
+query computes its stable conflict rank by popcounting lower query ordinals. Ranks zero through three
 accumulate into four separate dense FP32 planes. Higher ranks reuse plane zero
 after all lower plane-zero writers for that row publish monotonically increasing
 release tickets. On a resident 128-CTA wave, D512 uses four independent column groups
@@ -421,8 +423,9 @@ into the plan and is not queried during execution or CUDA Graph replay.
 Head tiles and later waves remain stream ordered, and
 the postprocess kernel combines the four planes in fixed order. One warp per
 head computes `d_sink` with a fixed strided-lane/tree reduction order.
-Duplicate valid top-k indices within one query row remain outside this
-deterministic contract.
+A duplicate valid top-k index publishes its row only after the query's last
+copy. With `cli_target`, rows keep slot order and duplicate valid top-k indices
+within one query row remain outside this deterministic contract.
 
 The conflict-rank dKV allocation is
 `4 * (K64 + mask_rows) * D32 * sizeof(float)`, where
@@ -443,7 +446,8 @@ same row, and the postprocess combines `128 / C` planes. Its allocation is
 `(128 / C) * (K64 + mask_rows) * D32 * sizeof(float)`, with
 `mask_rows = ceil(ceil(total_S_q / 128) * ceil(H / 64) *
 (K64 / (mask_bits / C)) * (mask_bits / 32) / D32)` and `mask_bits` equal to
-64 for C64 and 32 otherwise.
+64 for C64 and 32 otherwise. Both deterministic layouts also hold the sorted
+rows, `total_S_q * topk_max * sizeof(int32)` bytes after the dKV allocation.
 The caller-owned workspace is cleared and the masks are rebuilt on every
 execution, so changing `topk_idxs` or `topk_length` between launches is safe.
 After one eager execution populates the SM90 concrete-tensor compile caches,
