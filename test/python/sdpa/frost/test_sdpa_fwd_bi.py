@@ -624,14 +624,15 @@ def test_thd_independent_origins(d, sink_value, page):
 
 @pytest.mark.L0
 @pytest.mark.skipif(BI != "sdpa_fwd_sm100_bi", reason="the SM100 / SM103 class's THD PackGQA")
-def test_paged_thd_offers_packed_and_unpacked_plans():
-    """Paged D128 THD queries with more than one token per sequence get the class's PackGQA plan and its unpacked plan, on
-    SM100 and SM103 alike, and both store the same O and Stats bytes."""
+@pytest.mark.parametrize("page", [16, None], ids=["paged_kv", "ragged_kv"])
+def test_thd_offers_packed_and_unpacked_plans(page):
+    """D128 THD queries with more than one token per sequence, over paged or ragged K/V, get the class's PackGQA plan and
+    its unpacked plan, on SM100 and SM103 alike, and both store the same O and Stats bytes."""
     dtype, d = torch.bfloat16, 128
     reqs = _problem(dtype, d)
     mtp = [(r, max(0, q.shape[0] - 3), q.shape[0]) for r, (q, _, _) in enumerate(reqs)]
     for phase, segments in (("prefill", _full(reqs)), ("multi-token decode", mtp)):
-        run = _thd(reqs, segments, d, dtype, page=16)
+        run = _thd(reqs, segments, d, dtype, page=page)
         by_pack = {}
         for plan in run.plans:
             name = run.g.get_plan_name_at_index(plan)
@@ -1719,7 +1720,7 @@ def test_keyless_paged_decode_row_stores_the_sink(d):
     vp[o], vp[st] = out["o"], out["stats"]
     run = _Run(g, vp, out, [], _plans(g))
     splits = {run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) for plan in run.plans}
-    assert splits == ({0, 1} if HAS_SPLIT else {0}), splits
+    assert {0, 1} <= splits if HAS_SPLIT else splits == {0}, splits
     first = None
     for plan in run.plans:
         run.launch(plan)

@@ -47,6 +47,7 @@ from cudnn.sdpa.fwd.config_sm90 import (
     D256_FLAVOR as _SM90_D256_FLAVOR,
     FLAVOR_PINNED_ONLY as _SM90_FLAVOR_PINNED_ONLY,
     FP8_KV_TILES as _SM90_FP8_KV_TILES,
+    D64_FP8 as _SM90_D64_FP8,
     MULTI_Q_GEOMETRY as _SM90_MULTI_Q_GEOMETRY,
     D128_CLAIM_NATURAL as _SM90_D128_CLAIM_NATURAL,
     D128_CLAIM_OFF as _SM90_D128_CLAIM_OFF,
@@ -55,6 +56,7 @@ from cudnn.sdpa.fwd.config_sm90 import (
     D512_FLAVOR as _SM90_D512_FLAVOR,
     FLAVORS as _SM90_FLAVORS,
     FLAVOR_TILES as _SM90_FLAVOR_TILES,
+    flavor_tiles as _sm90_flavor_tiles,
     SCALE_NEGATIVE as _SM90_SCALE_NEGATIVE,
     SCALE_POSITIVE as _SM90_SCALE_POSITIVE,
     SCALE_ZERO as _SM90_SCALE_ZERO,
@@ -146,6 +148,7 @@ from cudnn.sdpa.fwd.config_sm100 import (
     supports_quantized_split_sink,
     supports_thd_split_sink,
     supports_paged_prefill_cga1,
+    supports_bi_ragged_d128_thd_pack_gqa,
     supports_paged_d256_pack_gqa,
     supports_nonpaged_d128_thd_prefill,
     supports_sm100_nonpaged_d128_thd_single_cta,
@@ -515,6 +518,7 @@ _SM90_KERNEL_FILES = {
     _SM90_D192_128_FLAVOR: "sm90/d192x128_f16_multi_q/kernel.py",
     _SM90_D192_FLAVOR: "sm90/d128_f16_multi_q/kernel.py",
     _SM90_D256_FLAVOR: "sm90/d128_f16_multi_q/kernel.py",
+    _SM90_D64_FP8: "sm90/d128_f16_multi_q/kernel.py",
 }
 
 
@@ -3239,6 +3243,18 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                         or (self._device_cc in ((10, 0), (10, 3)) and self.flavor == (64, 64))
                         or paged_prefill_cga1
                         or self._rubin_native_thd_prefill_leg()
+                        or (
+                            self.batch_invariant
+                            and supports_bi_ragged_d128_thd_pack_gqa(
+                                (int(d_qk), int(d_v)),
+                                device_cc=self._device_cc,
+                                fp8=self._fp8,
+                                thd=self.thd,
+                                paged=self.paged,
+                                split_kv=self.split_kv,
+                                max_q=int(s_qo),
+                            )
+                        )
                     )
                     and self.split_kv == 1
                 ),
@@ -6360,7 +6376,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             window_right=right,
             lengths=self.seq_q_lens_present or self.seq_kv_lens_present,
             pack_gqa=self.pack_gqa,
-            paged=self.paged,
+            paged=self.paged and not self._fp8,  # the FP8 multi-Q body pages its own K/V boxes
             split_kv=self.split_kv,
             bias_fp32=self.bias_desc is not None and self.bias_desc.dtype == torch.float32,
             bias=self.bias_desc is not None,
@@ -6378,11 +6394,14 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         )
         selected_kernel = getattr(self, "_selected_kernel", None)
         self.flavor = selected_kernel.flavor if selected_kernel is not None else _sm90_pick_flavor(d_qk, d_v, pool, declared)
+        if self._fp8 and (d_qk, d_v) == _SM90_D64_FP8 and self.tile_m in (None, 128):
+            # Per-tensor FP8 D64 runs the multi-Q body on 128-byte padded rows, never the half D64 / D512 bodies.
+            self.flavor = _SM90_D64_FP8
         if _SM90_D128_FLAVOR in pool and _SM90_D512_FLAVOR not in pool and self.flavor == _SM90_D512_FLAVOR and _sm90_d128_decline(d_qk, d_v) is None:
             # At (128, 128) the pinned tile names the D128 template, refused with the feature it does not serve. Other
             # head dims keep the D512 body and meet its tile refusal below ("tiles other than 64/64").
             self._not_implemented_error_if(True, f"SM90 SDPA: {_sm90_d128_decline(d_qk, d_v, declared)}")
-        tile_m, tile_n = _SM90_FLAVOR_TILES[self.flavor]
+        tile_m, tile_n = _sm90_flavor_tiles(self.flavor)
 
         nvfp4_binder = False
         if self._nvfp4_kv:
@@ -6398,10 +6417,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                 and (
                     self.flavor not in _SM90_FP8_KV_TILES
                     or (d_qk, d_v) != self.flavor
-                    or self.thd
-                    or self.paged
-                    or self.seq_q_lens_present
-                    or self.seq_kv_lens_present
+                    or ((self.thd or self.seq_q_lens_present or self.seq_kv_lens_present) and self.flavor != _SM90_D128_FLAVOR)
+                    or (self.paged and (self.thd or self.flavor != _SM90_D128_FLAVOR))
                     or self.split_kv > 1
                     or self.has_sink
                     or self.pack_gqa
@@ -6410,8 +6427,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                     or left is not None
                     or right not in (None, 0)
                 ),
-                "per-tensor FP8 outside D128 / D256 dense uniform-length graphs (no THD, paging, lengths, split-KV, sink, PackGQA, bias, "
-                "sliding window or batch invariance)",
+                "per-tensor FP8 outside exact D64 / D128 / D256 graphs (THD, per-sequence lengths and dense-Q paged K/V at D128 "
+                "only; no split-KV, sink, PackGQA, bias, sliding window or batch invariance)",
             ),
             (bool(self.causal_exclude_own_block), "causal_exclude_own_block (served by the SM100 MXFP8 D128 kernel only)"),
             # has_amax_o is a quantized-path flag; inert here, so only the declared output is refused.
@@ -6631,6 +6648,10 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         if sched is None:
             # The shared heuristic's first candidate and the sibling adapters' rule.
             sched = SCHED_NATURAL if self.thd or not self.is_causal else _causal_sched_policy(s_kv, d_qk, d_v, elem_bytes=1 if self._fp8 else 2)
+            if self._fp8:
+                from cudnn.sdpa.fwd.kernels.sm90.d128_f16_multi_q import contract_fp8
+
+                sched = contract_fp8.lead_sched(self.is_causal, self.thd, d_qk, s_kv, h_q, h_kv)
         self._not_implemented_error_if(
             sched not in (SCHED_NATURAL, SCHED_LPT, SCHED_LPT_L2), "SM90 SDPA supports only NATURAL/LPT/LPT_L2 single-tile scheduling"
         )
@@ -6638,7 +6659,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             self.thd and sched != SCHED_NATURAL,
             "SM90 SDPA: THD walks its live units with the natural single-tile work decoder; SCHED_LPT and SCHED_LPT_L2 are dense-only",
         )
-        right_widened = band.get("window_right") is not None
+        # The declared bound, as the planner's right_band_widening fact reads it; the canonical band drops one past Q + KV.
+        right_widened = bool(self.window_right)
         pack_whole = (
             self.pack_gqa and tile_m == _SM90_TILE_M and h_kv > 0 and h_q % h_kv == 0 and _sm90_packs_whole_group(h_q // h_kv, s_q, d_qk, d_v, right_widened)
         )
@@ -6704,12 +6726,21 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             v_sf_swizzled=self.nvfp4_v_sf_swizzled,
         )
         if self._fp8:
-            # D128: 256-key tiles without the intra-warpgroup overlap lead a full band; a causal band keeps 128-key
-            # overlapped tiles, whose diagonal wastes less. D256: 128-key tiles where an FP8 O stages in Q's rows; a half
-            # O leaves room for 64. D256 runs without the overlap. A pinned TILE_N picks any tile of the domain.
+            # D128: contract_fp8.d128_kv_tile (128-key overlapped tiles for a causal band short of a long walk, 256-key
+            # tiles without the overlap otherwise). D64: 256-key tiles for either band. D256: 128-key tiles where an
+            # FP8 O stages in Q's rows; a half O leaves room for 64. D64 and D256 run without the overlap. A pinned TILE_N
+            # picks any tile of the domain.
             fp8_o = self.o_desc.dtype in _SM100_FP8_DTYPES
-            if self.flavor == _SM90_D128_FLAVOR:
-                fp8_kv_tile = self.tile_n or (128 if self.is_causal else 256)
+            if self.flavor == _SM90_D64_FP8:
+                fp8_kv_tile = self.tile_n or 256
+            elif self.flavor == _SM90_D128_FLAVOR:
+                from cudnn.sdpa.fwd.kernels.sm90.d128_f16_multi_q import contract_fp8
+
+                page = self.paged_page_size if self.paged else 0
+                fp8_kv_tile = self.tile_n or contract_fp8.d128_kv_tile(self.is_causal, self.thd, s_kv, page)
+                self._not_implemented_error_if(
+                    not contract_fp8.page_fits(fp8_kv_tile, page), f"paged FP8 K/V with page_size {page} across {fp8_kv_tile}-key tiles"
+                )
             else:
                 fp8_kv_tile = self.tile_n or (128 if fp8_o else 64)
             self._not_implemented_error_if(
@@ -6842,8 +6873,9 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         return self._thd_workspace_layout()[1]
 
     def _prepared_quant_offset(self):
-        # Dense unsplit FP8 plans carve nothing else from the workspace.
-        return 0
+        # THD's setup writes its metadata and tensor maps from byte 0; the quant words follow them. Dense unsplit FP8
+        # plans carve nothing else.
+        return ws_align(self._thd_workspace_layout()[1]) if self.thd else 0
 
     def _prepared_softmax_scale(self, scale):
         # SM90 hosts take the scale in natural units.
@@ -6958,7 +6990,20 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                 )
         if self._prepared_fp8:
             self._execute_fp8_prepared(
-                q_tensor, k_tensor, v_tensor, o_tensor, lse_tensor, sinks, seq_q_lens, seq_kv_lens, quant, scale, workspace, current_stream
+                q_tensor,
+                k_tensor,
+                v_tensor,
+                o_tensor,
+                lse_tensor,
+                sinks,
+                seq_q_lens,
+                seq_kv_lens,
+                quant,
+                scale,
+                workspace,
+                current_stream,
+                block_table=block_table,
+                block_table_v=block_table_v,
             )
             self._logger.debug("execute (FP8 per-tensor) completed")
             return
@@ -7949,6 +7994,8 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
                 scale_val,
                 workspace,
                 current_stream,
+                block_table=block_table,
+                block_table_v=block_table_v,
                 origins=origins,
             )
             self._logger.debug("execute (SM120 MXFP8) completed" if mxfp8 else "execute (SM120 FP8 per-tensor) completed")

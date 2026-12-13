@@ -9391,25 +9391,35 @@ def test_graph_api_context_matches_op(backend, variant):
         assert_bitwise(f"d{name}[{variant}, graph api context]", got[name], ref)
 
 
-FORWARD_CONTEXT_VARIANTS = ("gdn", "gdp", "kda", "gdn2")
+FORWARD_CONTEXT_VARIANTS = ("gdn", "gdp", "kda", "gdn2", "mamba2")
 FORWARD_CONTEXT_MODES = {"no_checkpoints": (False, False), "checkpoints": (False, True), "l2norm": (True, False), "l2norm_checkpoints": (True, True)}
 
 
 def forward_context_case(variant, layout):
-    """One long sequence, a ragged batch of long sequences, or a batch above the SM count in (sequence, head) pairs with
-    grouped q / k heads; GDP at d_v = 64, where the backward normalizes the forward's rows."""
-    V = 64 if variant == "gdp" else 128
+    """One long sequence, a ragged batch of long sequences, one long sequence among short ones, or a batch above the SM
+    count in (sequence, head) pairs with grouped q / k heads; GDP at d_v = 64, where the backward normalizes the forward's
+    rows."""
+    V = 64 if variant == "gdp" else DEFAULT_V.get(variant, 128)
     if layout == "over_sm":
         heads, B, _, _ = over_sm_shape()
         return make_case(variant, torch.bfloat16, seq_lens=[2048] * B, H=heads // 4, HV=heads, K=128, V=V, lo=0.9)
+    if layout == "long_among_short":
+        return make_case(variant, torch.bfloat16, seq_lens=[16400] + [16] * 8, H=8, K=128, V=V, lo=0.9)
     seq_lens = [8192] if layout == "one_sequence" else [6144, 8192, 4096]
     return make_case(variant, torch.bfloat16, seq_lens=seq_lens, H=2, K=128, V=V, lo=0.9)
 
 
+FORWARD_CONTEXT_CASES = [
+    (variant, layout, mode)
+    for mode in FORWARD_CONTEXT_MODES
+    for layout in ("one_sequence", "ragged", "long_among_short", "over_sm")
+    for variant in FORWARD_CONTEXT_VARIANTS
+    if not (variant in NO_BETA_VARIANTS and FORWARD_CONTEXT_MODES[mode][0])
+]
+
+
 @pytest.mark.L0
-@pytest.mark.parametrize("mode", FORWARD_CONTEXT_MODES)
-@pytest.mark.parametrize("layout", ["one_sequence", "ragged", "over_sm"])
-@pytest.mark.parametrize("variant", FORWARD_CONTEXT_VARIANTS)
+@pytest.mark.parametrize("variant,layout,mode", FORWARD_CONTEXT_CASES)
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 def test_forward_context(backend, variant, layout, mode):
     """The forward's context (``output_context``): the op returns it as the last value with ``o`` BITWISE the plain
@@ -9420,21 +9430,23 @@ def test_forward_context(backend, variant, layout, mode):
     cadence = CP_CADENCE[variant] if checkpoint else 0
     case = forward_context_case(variant, layout)
     leaves = [t.requires_grad_(True) for t in thd_tensors(case)]
+    params = [case.gates[name].detach().clone().requires_grad_(True) for name in PARAM_NAMES.get(variant, ())]
+    names = LEAF_NAMES[variant] + PARAM_NAMES.get(variant, ())
     set_seed(SEED + 67)
     dO = to_thd(torch.randn(case.B, case.T, case.HO, case.V, device="cuda") * 0.1).to(case.v.dtype)
     op_kw = dict(use_qk_l2norm_in_kernel=True) if l2norm else {}
-    args, kw = cp_main_call(case, leaves, case.cu)
+    args, kw = cp_main_call(case.clone(gates={**case.gates, **dict(zip(PARAM_NAMES.get(variant, ()), params))}), leaves, case.cu)
     op = getattr(la_ops, CP_PREFIX[variant])
     with waive_unsupported(backend, variant):
         plain = op(*args, checkpoint_every_n_tokens=cadence, **kw, **op_kw)
-    want = torch.autograd.grad([plain[0]], leaves, [dO])
+    want = torch.autograd.grad([plain[0]], leaves + params, [dO])
     handed = op(*args, checkpoint_every_n_tokens=cadence, output_context=True, **kw, **op_kw)
     context = handed[-1]
     assert len(handed) == len(plain) + 1 and context.dtype == torch.uint8
     assert context.numel() > 0 or not l2norm or variant in ("kda", "gdn2")
     assert_bitwise(f"o[{variant}, {layout}, {mode}, output_context]", handed[0], plain[0])
-    got = torch.autograd.grad([handed[0]], leaves, [dO])
-    for name, a, b in zip(LEAF_NAMES[variant], got, want):
+    got = torch.autograd.grad([handed[0]], leaves + params, [dO])
+    for name, a, b in zip(names, got, want):
         assert_bitwise(f"d{name}[{variant}, {layout}, {mode}, autograd with the context]", a, b)
     raw = cp_backward_apply(
         case,
@@ -9450,8 +9462,10 @@ def test_forward_context(backend, variant, layout, mode):
         context_from_forward=True,
         **op_kw,
     )
-    for name, a, b in zip(cp_grad_leaves(variant), raw, want):
-        assert_bitwise(f"d{name}[{variant}, {layout}, {mode}, raw backward with the context]", a, b)
+    want = dict(zip(names, want))
+    for name, a in zip(cp_grad_leaves(variant), raw):
+        if name is not None:
+            assert_bitwise(f"d{name}[{variant}, {layout}, {mode}, raw backward with the context]", a, want[name])
 
 
 @pytest.mark.L0
@@ -9463,20 +9477,24 @@ def test_graph_api_forward_context_matches_op(backend, variant):
     wrong-size buffer is refused."""
     case = forward_context_case(variant, "one_sequence")
     leaves = thd_tensors(case)
-    names = LEAF_NAMES[variant]
+    names = LEAF_NAMES[variant] + PARAM_NAMES.get(variant, ())
     set_seed(SEED + 71)
     dO = to_thd(torch.randn(case.B, case.T, case.HO, case.V, device="cuda") * 0.1).to(case.v.dtype)
-    args, kw = cp_main_call(case, [t.detach().clone().requires_grad_(True) for t in leaves], case.cu)
+    grad_leaves = [t.detach().clone().requires_grad_(True) for t in leaves]
+    params = [case.gates[name].detach().clone().requires_grad_(True) for name in PARAM_NAMES.get(variant, ())]
+    args, kw = cp_main_call(case.clone(gates={**case.gates, **dict(zip(PARAM_NAMES.get(variant, ()), params))}), grad_leaves, case.cu)
+    op_kw = {} if variant in NO_BETA_VARIANTS else dict(use_qk_l2norm_in_kernel=True)
     with waive_unsupported(backend, variant):
-        o_op, _, context_op = getattr(la_ops, CP_PREFIX[variant])(*args, use_qk_l2norm_in_kernel=True, output_context=True, **kw)
-    want = torch.autograd.grad([o_op], args[: len(names)], [dO])
+        o_op, _, context_op = getattr(la_ops, CP_PREFIX[variant])(*args, output_context=True, **kw, **op_kw)
+    want = torch.autograd.grad([o_op], grad_leaves + params, [dO])
     n = {"num_householder": case.n} if variant in HOUSEHOLDER_VARIANTS else {}
-    scale = 1.0 / math.sqrt(case.K)
+    n.update({} if variant in NO_BETA_VARIANTS else dict(scale=1.0 / math.sqrt(case.K), use_qk_l2norm=True))
     inputs = dict(zip(names, leaves))
+    inputs.update({name.lower(): case.gates[name] for name in PARAM_NAMES.get(variant, ())})
     inputs.update(cu_seqlens=case.cu)
     graph = cudnn.pygraph()
     ports = {name: graph.tensor(list(t.shape), data_type=CUDNN_DTYPE[t.dtype], name=name) for name, t in inputs.items()}
-    o_t = getattr(graph, variant)(**ports, **n, scale=scale, use_qk_l2norm=True, output_context=True, name="fwd")[0]
+    o_t = getattr(graph, variant)(**ports, **n, output_context=True, name="fwd")[0]
     o_t.set_output(True).set_data_type(CUDNN_DTYPE[o_op.dtype])
     build_and_pin(graph, f"{variant}_frost")
     assert graph.get_context_size() == context_op.numel() > 0
@@ -9493,7 +9511,8 @@ def test_graph_api_forward_context_matches_op(backend, variant):
     inputs.update(dO=dO)
     graph = cudnn.pygraph()
     ports = {name: graph.tensor(list(t.shape), data_type=CUDNN_DTYPE[t.dtype], name=name) for name, t in inputs.items()}
-    outs = getattr(graph, f"{variant}_bwd")(**ports, **n, scale=scale, use_qk_l2norm=True, input_context=True, context_from_forward=True, name="bwd")
+    outs = getattr(graph, f"{variant}_bwd")(**ports, **n, input_context=True, context_from_forward=True, name="bwd")
+    outs = [port for port in outs if port is not None]
     got = {}
     for name, port, ref in zip(names, outs, want):
         port.set_output(True).set_data_type(CUDNN_DTYPE[ref.dtype])
@@ -9527,6 +9546,15 @@ def test_forward_context_arguments(backend):
             getattr(la_ops, CP_PREFIX[variant])(
                 *thd_tensors(case), case.cu, initial_state=random_state(case), overwrite_initial_state=True, output_context=True
             )
+    case = cp_case("mamba2", [512, 512], 0.9)
+    args, kw = cp_main_call(case, thd_tensors(case), case.cu)
+    with pytest.raises(ValueError, match="output_context cannot combine with overwrite_initial_state"):
+        la_ops.mamba2(*args, initial_state=random_state(case), overwrite_initial_state=True, output_context=True, **kw)
+    dO = torch.zeros_like(to_thd(case.v))
+    with pytest.raises(ValueError, match="requires context_from_forward"):
+        cp_backward_apply(
+            case, thd_tensors(case), case.cu, dO, torch.empty(0, device="cuda"), None, None, context=torch.zeros(8, dtype=torch.uint8, device="cuda")
+        )
 
 
 @pytest.mark.L0
