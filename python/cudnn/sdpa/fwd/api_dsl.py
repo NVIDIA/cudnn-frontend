@@ -6774,8 +6774,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             )
             # The standalone adapter already serves these richer declarations
             # on the D512 envelope; only select D64 inside its native subset. The batch-invariant class keeps the
-            # three-warpgroup body.
-            self._native_d64 = why is None and not self.batch_invariant
+            # three-warpgroup body, and per-tensor FP8 the multi-Q body.
+            self._native_d64 = why is None and not self.batch_invariant and not self._fp8
         if causal_walk and D128_CAUSAL_WALK_ROUTE:
             # A plan of at most one item per CTA, or of L at least _D128_ROUTE_MAX_L, takes the one-tile record
             # (D128_CAUSAL_WALK_ROUTE) under the alignment the template reads and the CTA count compile() gives the
@@ -7266,13 +7266,12 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
             self._not_implemented_error_if(
                 self.thd
                 and (
-                    fp8_paged
-                    or self.tile_m in _SM120_DECODE_Q_TILES
+                    self.tile_m in _SM120_DECODE_Q_TILES
                     or self.q_desc.ndim != 4
                     or self.v_desc.ndim != 4
                     or not _sm120_paged_head_dims_supported(self.q_desc.shape[3], self.v_desc.shape[3])
                 ),
-                "SM120 THD queries over paged KV are served by the FP16/BF16 prefill tiles with head dims through 256, divisible by 8",
+                "SM120 THD queries over paged KV are served by the FP16/BF16 and per-tensor FP8 prefill tiles with head dims through 256, divisible by 8",
             )
             self._not_implemented_error_if(
                 self.q_desc.ndim != 4
@@ -8167,7 +8166,14 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
         # SM120 has metadata (the work prefix included) but no per-sequence TMA O descriptor array.
         from cudnn.frost.tile_dsl.thd import THD_WORK_META_WORDS
 
-        return ws_align(THD_WORK_META_WORDS(self.batch_size) * 4) if self.thd else 0
+        if not self.thd:
+            return 0
+        meta = ws_align(THD_WORK_META_WORDS(self.batch_size) * 4)
+        if self.paged:
+            # The native THD binder keeps quantized scratch past the physical-origin reservation of paged plans.
+            b = self.batch_size
+            meta = max(meta, ws_align((b + 1) * 512 + (b * 40 + 127) // 128 * 128))
+        return meta
 
     def scratch_workspace_bytes(self) -> int:
         self._ensure_support_checked()
