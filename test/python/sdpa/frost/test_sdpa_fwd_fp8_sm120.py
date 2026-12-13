@@ -1157,6 +1157,8 @@ def _run_template_tail(D, D_v, *, mask, S=256):
         one.data_ptr(),
         one.data_ptr(),
         amax_o.data_ptr(),
+        one.data_ptr(),
+        one.data_ptr(),
         None,
         None,
         None,
