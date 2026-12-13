@@ -60,10 +60,12 @@ def _ref(
     seq_lens_q=None,
     seq_lens_kv=None,
     return_stats=False,
-    exact_p=False,
+    sink_max=False,
 ):
     """sdpa.fp8_ref.compute_ref on this file's bhsd fp8 tensors (fp32 O, natural-log LSE [b, h, s]).
-    ``exact_p`` keeps P in fp64 instead of casting it to the input fp8 type."""
+
+    ``sink_max`` is the D192 FP8 kernel's sink convention for rows whose keys fit one 128-key tile: P is cast relative to
+    max(sink, row max) and only the P@V numerator is rounded; the sink joins the fp32 row sum."""
     from sdpa.fp8_ref import compute_ref
 
     b, h_q, s_q, d_qk = q8.shape
@@ -75,7 +77,7 @@ def _ref(
             torch.as_tensor(seq_lens_q if seq_lens_q is not None else [s_q] * b, dtype=torch.int32, device=dev),
             torch.as_tensor(seq_lens_kv if seq_lens_kv is not None else [s_kv] * b, dtype=torch.int32, device=dev),
         )
-    threshold = _p_rescale_threshold_log2(in_key)
+    threshold = 0.0 if sink_max else _p_rescale_threshold_log2(in_key)
     s_scale = 2.0 ** (_p_cast_log2_scale(d_qk, in_key) + threshold)
     o, stats, _ = compute_ref(
         q8.transpose(1, 2),
@@ -87,7 +89,7 @@ def _ref(
         v_descale=dv,
         s_scale=s_scale,
         s_descale=1.0 / s_scale,
-        torch_itype=torch.float64 if exact_p else _FP8[in_key],
+        torch_itype=_FP8[in_key],
         torch_otype=torch.float16,
         padding=padding,
         left_bound=(swa_window + 1) if swa_window is not None else None,
@@ -97,7 +99,7 @@ def _ref(
         rescale_threshold=threshold,
         dtype=torch.float64,
         quantize_o=False,
-        sink_in_max=False,
+        sink_in_max=sink_max,
     )
     o = o.transpose(1, 2)
     return _ReferenceWithStats(o, stats.squeeze(-1)) if return_stats else o
@@ -126,10 +128,8 @@ def _ref_kwargs(sdpa_kwargs):
 def _half_atol(in_key, d_v=None):
     # _ref casts P the way the kernels do, so this is the residual of what the
     # reference does NOT mirror. d128/d192/d512 cells: exp2 is MUFU, the cast
-    # reference matches to <= 0.006 (fp64, offline) except on d192 sink rows:
-    # that kernel seeds its running max with the sink and widens the E5M2
-    # threshold by log2(e), so it rounds P on another grid than this reference
-    # (see test_fp8_d192_d128_thd_features). The
+    # reference matches to <= 0.006 (fp64, offline) except on d192 sink rows,
+    # whose kernel casts P relative to a sink-seeded max (``sink_max``). The
     # d256 cell computes exp2 with ex2_emulation_2 (degree-1/2 polynomial) on
     # part of every tile and, under a plain causal mask, for the rescale factor
     # too: ~40% of its P values sit one fp8 step off an exact-exp2 cast, up to

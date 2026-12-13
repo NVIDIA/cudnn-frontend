@@ -46,8 +46,6 @@ from frost_test_utils import select_engine as _select_engine  # noqa: F401
 # Preserve the shared reference names used by this suite and its consumers.
 _FP8 = fp8_reference._FP8
 _E5M2_EDGE_MAX = fp8_reference._E5M2_EDGE_MAX
-# E5M2 keeps 2 mantissa bits: casting P alone moves the d192 THD cell's O up to 0.071 from exact P over 96 seeded datasets.
-_E5M2_EXACT_P_ATOL = 7.5e-2
 _check = fp8_reference._check
 _half_atol = fp8_reference._half_atol
 _ref = fp8_reference._ref
@@ -1291,7 +1289,7 @@ def _run_thd(
     d=128,
     d_qk=None,
     d_v=None,
-    exact_p=False,
+    sink_max=False,
 ):
     """THD/varlen: packed [T,H,D] Q/K/V/O + per-operand ragged_offset + per-batch
     lengths (or their cu prefix-sum form).
@@ -1471,7 +1469,7 @@ def _run_thd(
             ref_kw["swa_window"] = swa_window
         if sink is not None:
             ref_kw["sinks"] = sink.flatten()
-        ob, lse_b = _ref(qb, kb, vb, dq, dk, dv, in_key, scale=scale, return_stats=True, exact_p=exact_p, **ref_kw)
+        ob, lse_b = _ref(qb, kb, vb, dq, dk, dv, in_key, scale=scale, return_stats=True, sink_max=sink_max, **ref_kw)
         o_ref[cu_q[b] : cu_q[b + 1]] = ob.squeeze(0).permute(1, 0, 2)
         if stats:
             lse_ref[cu_q[b] : cu_q[b + 1]] = lse_b.squeeze(0).T
@@ -1572,8 +1570,8 @@ def test_fp8_d192_d128_wide_swa_boundary_thd():
 def test_fp8_d192_d128_thd_features():
     """D192 THD composition: cu lengths, zero KV, sink, Stats, and poisoned tail.
 
-    Checked against exact P: the kernel rounds P to E5M2 relative to a sink-seeded running max that the cast reference
-    does not reproduce, so the two land one E5M2 step apart on many P values while each is equally far from exact P."""
+    Every sequence's keys fit one KV tile, so the reference casts P the way this kernel does under a sink
+    (``sink_max``); the default sink-after-loop reference rounds P on another grid, up to one E5M2 step per value."""
     scale = 1.0 / math.sqrt(192)
     sink = torch.randn(1, 8, 1, 1, dtype=torch.float32, device="cuda")
     out, o_ref, a_o, a_o_ref, lse, lse_ref = _run_thd(
@@ -1591,9 +1589,9 @@ def test_fp8_d192_d128_thd_features():
         declare_totals=True,
         d_qk=192,
         d_v=128,
-        exact_p=True,
+        sink_max=True,
     )
-    _check(out, o_ref, torch.float16, "e5m2", a_o, a_o_ref, atol=_E5M2_EXACT_P_ATOL)
+    _check(out, o_ref, torch.float16, "e5m2", a_o, a_o_ref)
     torch.testing.assert_close(lse, lse_ref, atol=5e-2, rtol=3e-2, equal_nan=False)
 
 
