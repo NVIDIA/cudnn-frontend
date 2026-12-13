@@ -1457,7 +1457,7 @@ class FlashAttentionDSABackwardSm90:
                     if kv_row >= 0 and kv_row < max_seqlen_kv:
                         if cutlass.const_expr(ticket_phase == 0):
                             rank = self._conflict_rank(mdKVaccum, m_block, head_idx, batch_idx, kv_row, num_waves, padded_seqlen_kv)
-                            if self._row_continues(mTopkIdxs_cur, n_block, kv_row):
+                            if self._row_continues(mTopkIdxs_cur, slot, kv_row):
                                 rank = rank | Int32(self.RANK_HELD)
                         if rank & Int32(self.RANK_HELD - 1) >= Int32(4):
                             # Each auxiliary word is an independent column-phase
@@ -1498,17 +1498,17 @@ class FlashAttentionDSABackwardSm90:
             _partial_cta_sync(int(NamedBarrierBwd.DKVRelay), self.num_threads_per_warp_group)
 
     @cute.jit
-    def _row_continues(self, mTopkIdxs_cur: cute.Tensor, n_block: Int32, kv_row: Int32):
-        """Return whether ``kv_row`` also ends the next block this CTA processes.
+    def _row_continues(self, mTopkIdxs_cur: cute.Tensor, slot: Int32, kv_row: Int32):
+        """Return whether the slot before ``slot`` also holds ``kv_row``.
 
-        Blocks run from last to first, so a duplicate run of sorted rows that straddles a block boundary is
-        released only in the lower block. Releasing it earlier lets a successor add before this query's last
-        contribution, and a repeated ticket store would move the ticket back. A query's copies of a row add
-        identical values, so their order among themselves does not change the sum.
+        Blocks run from last to first, so only the first copy of a duplicate run of sorted rows releases it, after
+        the query's last contribution. Releasing earlier lets a successor add before that contribution, and a second
+        ticket store can land after a successor's and move the ticket back. A query's copies of a row add identical
+        values, so their order among themselves does not change the sum.
         """
         continues = cutlass.Boolean(False)
-        if n_block > 0:
-            continues = mTopkIdxs_cur[n_block * self.tile_n - 1] == kv_row
+        if slot > 0:
+            continues = mTopkIdxs_cur[slot - 1] == kv_row
         return continues
 
     @cute.jit
@@ -1561,7 +1561,7 @@ class FlashAttentionDSABackwardSm90:
         # Read the indices before the barrier so their latency overlaps it.
         if wg_tidx < self.tile_n and rank < self.relay_cluster_size - 1 and slot < topk:
             kv_row = mTopkIdxs_cur[slot]
-            if self._row_continues(mTopkIdxs_cur, n_block, kv_row):
+            if self._row_continues(mTopkIdxs_cur, slot, kv_row):
                 kv_row = Int32(-1)
         if rank < self.relay_cluster_size - 1:
             _partial_cta_sync(int(NamedBarrierBwd.DKVRelay), self.num_threads_per_warp_group)
