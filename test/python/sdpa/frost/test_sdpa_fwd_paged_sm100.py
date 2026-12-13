@@ -1008,6 +1008,11 @@ def test_paged_adapter_small_pages_admission_matrix(layout, dims, s_q):
                 seq_kv = torch.tensor(lens, dtype=torch.int32, device="cuda")
                 seq_q = torch.full((B,), s_q, dtype=torch.int32, device="cuda")
                 thd = layout == "thd"
+                ragged = {}
+                if api.thd_decode_leg:
+                    # The decode tile's ragged-Q leg takes each sequence's first token row.
+                    starts = torch.arange(B + 1, dtype=torch.int32, device="cuda").view(B + 1, 1, 1, 1) * s_q
+                    ragged = dict(ragged_q=starts, ragged_o=starts)
                 api.execute(
                     q_buf.view(-1, H, d) if thd else q_buf.transpose(1, 2),
                     k_pool.permute(0, 2, 1, 3),
@@ -1018,6 +1023,7 @@ def test_paged_adapter_small_pages_admission_matrix(layout, dims, s_q):
                     block_table=tables[0],
                     block_table_v=tables[1],
                     workspace=ws,
+                    **ragged,
                 )
                 torch.cuda.synchronize()
                 v_aligned = torch.zeros_like(v_pool)
