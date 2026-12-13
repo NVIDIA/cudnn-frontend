@@ -192,7 +192,7 @@ def frost_norm_pair_quant(
         st_global(scales + row64 * INT64(SCALE_BYTES), scale, FP32)
 
 
-frost_norm_pair_quant.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_norm_pair_quant.set_name_prefix("cudnn")
 
 #: the kernel's operand addresses, in launch order (the host entry builds a launch's arguments by these names)
 OPERANDS = ("a", "a_row", "b", "b_row", "weight_a", "weight_b", "codes", "scales")

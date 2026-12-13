@@ -245,7 +245,7 @@ def frost_add_rms_norm_quant(
             st_global((sf.iterator + row * ROW_SCALE_BYTES).toint(), row_scale, FP32)  # one 32-bit word per row, by address
 
 
-frost_add_rms_norm_quant.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_add_rms_norm_quant.set_name_prefix("cudnn")
 
 
 @cute.jit

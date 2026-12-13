@@ -183,7 +183,7 @@ def _in_bwd_warp_kernel(
             mDBp[gw] = db
 
 
-_in_bwd_warp_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_in_bwd_warp_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -214,7 +214,7 @@ def _in_bwd_finalize_kernel(
             mDBeta[c] = sb
 
 
-_in_bwd_finalize_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_in_bwd_finalize_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

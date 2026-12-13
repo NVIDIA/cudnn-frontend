@@ -322,7 +322,7 @@ class MXQuantKernel:
         if enable_pdl:
             cute.arch.griddepcontrol_launch_dependents()
 
-    kernel_tile.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel_tile.set_name_prefix("cudnn")
 
     @cute.kernel
     def kernel(
@@ -412,7 +412,7 @@ class MXQuantKernel:
         if enable_pdl:
             cute.arch.griddepcontrol_launch_dependents()
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 def _quantize_block(k, fp, frag, kk: int, amax, fy_words):
