@@ -897,21 +897,25 @@ def _load_sm100_kernel_module(flavor: tuple[int, int], params: Sm100TemplatePara
     and, on dense (128, 128) half graphs, the shared d128 decode tile at cga1
     and native D128 prefill under PackGQA."""
 
-    def load_body(filename, params, tag, part=None):
-        # Standalone records encode the chosen pipeline already. Resolve the
-        # former combined files on every return, including shared-target legs.
-        # Explicit engine lowering bypasses this compatibility loader.
-        if filename == _SM100_DECODE_KERNEL_FILE and params.decode_quad:
-            filename = "sm100/d64_f16_quadrant/kernel.py"
-        elif filename == "sm100/d128_fp8_multi_q/kernel.py" and params.dual_kv_stream:
-            filename = "sm100/d128_fp8_dual_kv/kernel.py"
-        elif filename == "sm107/d128_f16_multi_q/kernel.py" and params.n_chunk > 0:
-            filename = "sm107/small_f16_batch_pair/kernel.py"
-        return _load_kernel_template(filename, params, tag, part=part)
+    filename, params, tag = _sm100_kernel_choice(flavor, params, fp8, pertensor, rubin)
+    # Standalone records encode the chosen pipeline already. Resolve the
+    # former combined files on every return, including shared-target legs.
+    # Explicit engine lowering bypasses this compatibility loader.
+    if filename == _SM100_DECODE_KERNEL_FILE and params.decode_quad:
+        filename = "sm100/d64_f16_quadrant/kernel.py"
+    elif filename == "sm100/d128_fp8_multi_q/kernel.py" and params.dual_kv_stream:
+        filename = "sm100/d128_fp8_dual_kv/kernel.py"
+    elif filename == "sm107/d128_f16_multi_q/kernel.py" and params.n_chunk > 0:
+        filename = "sm107/small_f16_batch_pair/kernel.py"
+    return _load_kernel_template(filename, params, tag, part=None if rubin else part)
+
+
+def _sm100_kernel_choice(flavor: tuple[int, int], params: Sm100TemplateParams, fp8: bool = False, pertensor: bool = False, rubin: bool = False):
+    """The SM100-family kernel file, record and tag that :func:`_load_sm100_kernel_module` loads, without loading it."""
 
     tag = _flavor_tag(flavor)
     if rubin and not fp8 and flavor == (128, 128) and params.softmax_wgs == 1:
-        return load_body("sm107/d256_f16_lookahead/kernel.py", params, "sdpa_fwd_sm107_d128_single_q")
+        return "sm107/d256_f16_lookahead/kernel.py", params, "sdpa_fwd_sm107_d128_single_q"
     mixed_kv_flavors = ((64, 64), (128, 128), (256, 256), (512, 512)) if rubin else ((128, 128), (256, 256)) if params.batch_invariant else ((128, 128),)
     if params.dtype_kv != -1 and (fp8 or flavor not in mixed_kv_flavors):
         raise ValueError(
@@ -919,7 +923,7 @@ def _load_sm100_kernel_module(flavor: tuple[int, int], params: Sm100TemplatePara
         )
     if rubin and not fp8 and flavor == (192, 128) and (params.paged_kv or params.cta_mma == 2):
         params = replace(params, d_flavor=192)
-        return load_body("sm107/d192_f16_multi_q/kernel.py", params, f"sdpa_fwd_sm107_{tag}_multi_q")
+        return "sm107/d192_f16_multi_q/kernel.py", params, f"sdpa_fwd_sm107_{tag}_multi_q"
     if (
         rubin
         and not fp8
@@ -935,16 +939,16 @@ def _load_sm100_kernel_module(flavor: tuple[int, int], params: Sm100TemplatePara
         # wastes an MMA/softmax chain on decode; retain the native prefill body
         # for two CTAs and N64. The shared body is compiled for the actual part.
         params = replace(params, d_flavor=64, decode_tile=True)
-        return load_body(_SM100_DECODE_KERNEL_FILE, params, f"sdpa_fwd_sm107_{tag}_single_q")
+        return _SM100_DECODE_KERNEL_FILE, params, f"sdpa_fwd_sm107_{tag}_single_q"
     if rubin and not fp8 and flavor == _SM100_DECODE_FLAVOR and params.ragged_q:
         # The single-query paged split ABI uses the shared decode tile, as
         # on SM100/SM103, compiled for the actual SM107 target.
-        return load_body(_SM100_DECODE_KERNEL_FILE, params, f"sdpa_fwd_sm107_{tag}_ragged_decode")
+        return _SM100_DECODE_KERNEL_FILE, params, f"sdpa_fwd_sm107_{tag}_ragged_decode"
     if rubin and not fp8 and getattr(params, "decode_q_tile", 0):
         # Decode-shaped d256 f16/bf16 graphs on cc 10.7: the Rubin twin of the swap-AB
         # tile (the record field routes, exactly as on the SM100 arm below).  It serves
         # the paged contract natively, so it precedes the shared paged-prefill arm.
-        return load_body(_SM107_DECODE_KERNEL_FILES[flavor], params, f"sdpa_fwd_sm107_decode_{tag}")
+        return _SM107_DECODE_KERNEL_FILES[flavor], params, f"sdpa_fwd_sm107_decode_{tag}"
     if (
         rubin
         and not fp8
@@ -955,20 +959,20 @@ def _load_sm100_kernel_module(flavor: tuple[int, int], params: Sm100TemplatePara
         # The single-CTA half pipeline stays below the version-0 descriptor
         # window and can compile natively for Rubin without another kernel body.
         params = replace(params, single_q_head_dim=flavor[0])
-        return load_body(_SM100_DECODE_KERNEL_FILE, params, f"sdpa_fwd_sm107_{tag}_single_q")
+        return _SM100_DECODE_KERNEL_FILE, params, f"sdpa_fwd_sm107_{tag}_single_q"
     if rubin and not fp8 and flavor == (256, 256) and params.thd_varlen and not params.paged_kv and params.split_kv > 1:
-        return load_body(_SM100_KERNEL_FILES[flavor], params, f"sdpa_fwd_sm107_{tag}_packed_split")
+        return _SM100_KERNEL_FILES[flavor], params, f"sdpa_fwd_sm107_{tag}_packed_split"
     if rubin and not fp8 and params.paged_kv and flavor == (256, 256) and params.dtype_kv == -1:
-        return load_body(_SM100_KERNEL_FILES[flavor], params, f"sdpa_fwd_sm107_{tag}_paged")
+        return _SM100_KERNEL_FILES[flavor], params, f"sdpa_fwd_sm107_{tag}_paged"
     if rubin and not fp8 and flavor == _SM100_DECODE_FLAVOR and params.cta_mma == 1 and not params.thd_varlen and not params.paged_kv and not params.ragged_q:
         # Dense d128 half at TILE_CGA_M=1 on cc 10.7: the shared 128-row DECODE tile (CfgD128Decode, 224 KiB, inside the
         # version-0 descriptor window) -- the dense twin of the single-CTA THD leg above (issue #1472).  THD_VARLEN at cga1
         # is the two-slab paged prefill (above) or the single-Q split (above); never this body.
-        return load_body(_SM100_DECODE_KERNEL_FILE, params, f"sdpa_fwd_sm107_{tag}_decode")
+        return _SM100_DECODE_KERNEL_FILE, params, f"sdpa_fwd_sm107_{tag}_decode"
     if rubin and fp8 and pertensor and flavor in ((64, 64), (128, 128)) and getattr(params, "decode_q_tile", 0):
         # This shared body has a dense TMA loader and fits the version-0 SMEM
         # descriptor window. Compile it for the actual Rubin target.
-        return load_body("sm100/d128_fp8_swap_ab/kernel.py", params, f"sdpa_fwd_sm107_fp8_decode_{tag}")
+        return "sm100/d128_fp8_swap_ab/kernel.py", params, f"sdpa_fwd_sm107_fp8_decode_{tag}"
     if rubin:
         # Tag spelling is load-bearing: it keys the template-module cache, and
         # "sdpa_fwd_sm107_fp8_<flavor>" is what the shipped d128 FP8 row has
@@ -1036,7 +1040,7 @@ def _load_sm100_kernel_module(flavor: tuple[int, int], params: Sm100TemplatePara
     else:
         filename = _SM100_KERNEL_FILES[flavor]
         tag = f"sdpa_fwd_sm100_{tag}"
-    return load_body(filename, params, tag, part=None if rubin else part)
+    return filename, params, tag
 
 
 def _load_sm120_kernel_module(
@@ -2171,6 +2175,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         heuristics' default (``select_d128_auto_cga``). check_support admits at this width too."""
         if self.cga is not None or self.flavor != _SM100_DECODE_FLAVOR or self._fp8 or self._device_cc == (10, 7):
             return self.cga
+        if self.paged and self.paged_page_size in (1, 2, 4) and not self.batch_invariant:
+            # The two-CTA body has no gather stage: pages below one TMA box run on the one-CTA tile.
+            return 1
         from cudnn.sdpa.fwd.heuristics import select_d128_auto_cga
 
         g = int(self.q_desc.shape[1]) // int(self.k_desc.shape[1])
@@ -3867,9 +3874,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             # has_sink composes with paged KV (epilogue fold vs. loader); the
             # split x sink exclusion below is the only sink gate on this path.
             p = self.paged_page_size
-            # Pages of 1 / 2 / 4 keys: the batch-invariant swap-AB decode body's gather stage (engines.Capabilities.small_pages
-            # admits it; the other bodies' config factories still refuse them).
-            small_page = self.batch_invariant and p in (1, 2, 4)
+            # Pages of 1 / 2 / 4 keys: the bodies with a gather stage (engines.Capabilities.small_pages admits them; the other
+            # bodies' config factories still refuse them).
+            small_page = p in (1, 2, 4)
             self._value_error_if(
                 not small_page and (p % 8 != 0 or (p < _SM100_TILE_N and _SM100_TILE_N % p != 0) or (p > _SM100_TILE_N and p % _SM100_TILE_N != 0)),
                 f"page_size {p} must be a multiple of 8 that divides {_SM100_TILE_N} or is a multiple of it",
@@ -4253,8 +4260,36 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             self._not_implemented_error_if(reason is not None, reason or "")
         self._check_native_dense_layouts()
         self._is_supported = True
+        if self.paged and self.paged_page_size in (1, 2, 4) and not self.batch_invariant:
+            # Decided on the body template_params() resolves to, which needs the checks above to have passed.
+            try:
+                reason = self._small_page_decline()
+            except BaseException:
+                self._is_supported = False
+                raise
+            self._is_supported = reason is None
+            self._not_implemented_error_if(reason is not None, reason or "")
         self._logger.debug("check_support completed successfully")
         return True
+
+    def _small_page_decline(self) -> Optional[str]:
+        """Why the body this plan loads cannot gather pages of 1 / 2 / 4 keys outside the batch-invariant class, or None.
+
+        Two bodies have a gather stage: the swap-AB decode tile, which predicates its gather per column, and the half
+        single-Q tile, whose gather copies whole 128-element rows and so needs the exact D128/V128 FP16 / BF16 row (the
+        single-Q contract's own check on the graph path). Every other body loads page-sized TMA boxes."""
+        if self._device_cc not in ((10, 0), (10, 3)):
+            return "pages of 1 / 2 / 4 keys outside the batch-invariant class are served on SM100 / SM103 only"
+        if self._fp8 or self._low_bit_kv:
+            return "pages of 1 / 2 / 4 keys outside the batch-invariant class need FP16 / BF16 K/V"
+        filename, params, _ = _sm100_kernel_choice(self.flavor, self.template_params(), fp8=False, pertensor=False, rubin=False)
+        if filename == _SM100_DECODE_KERNEL_FILES[(256, 256)]:
+            return None
+        if filename == _SM100_DECODE_KERNEL_FILE and not params.decode_quad and self.flavor == (128, 128):
+            if (self.head_dim_qk, self.head_dim_v) != (128, 128):
+                return "pages of 1 / 2 / 4 keys: the half single-Q gather serves exact D128/V128 FP16 / BF16 K/V only"
+            return None
+        return f"pages of 1 / 2 / 4 keys: the selected body ({filename}) loads page-sized TMA boxes and has no gather stage"
 
     def _cluster_reduce_decline(self) -> Optional[str]:
         """Why this plan cannot reduce its split partials inside the launch (``cluster_reduce``), or None.
