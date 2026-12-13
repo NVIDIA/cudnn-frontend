@@ -957,6 +957,49 @@ def test_sm100_paged_d192x128_short_prefill_trails_only_a_fast_backend_engine(mo
 
 
 @pytest.mark.L0
+def test_sm120_paged_dense_q_placement_properties():
+    """SM120 dense (padded, non-THD) queries over paged half K/V past the decode tile. Every measured head dim leads somewhere, D128
+    short queries never lead, masks, pages, caches and widths outside the measured domain trail, and more batch or a smaller GPU
+    never turns a trail into a lead."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == _SM120)
+    paged = dict(has_paged_kv=True, padded=True, page_size=64, device_cc=(12, 0), device_sm_count=188, dtype=cudnn.data_type.BFLOAT16)
+
+    def at(**over):
+        return placement.place(spec, _facts(**{**paged, **over})) == placement.LEAD
+
+    shapes = [
+        dict(b=b, h_q=hq, h_kv=hk, s_q=q, s_kv=kv)
+        for b, (hq, hk), q, kv in itertools.product((1, 8), ((32, 8), (64, 8), (32, 32), (8, 1)), (64, 256, 1024, 4096), (4096, 32768))
+        if kv >= q
+    ]
+    for d in placement.SM120_PAGED_DENSE_Q_HEAD_DIMS:
+        assert any(at(d_qk=d, d_v=d, **s) for s in shapes), f"d{d} never leads"
+    short = placement.SM120_PAGED_DENSE_Q_D128_MIN_S_Q - 1
+    assert not any(at(**{**s, "s_q": min(s["s_q"], short)}) for s in shapes), "a short d128 query leads"
+    led = [s for s in shapes if at(d_qk=64, d_v=64, **s)]
+    outside = (
+        dict(bottom_right=False),
+        dict(causal=False, bottom_right=False),
+        dict(window_left=127),
+        dict(has_sink=True),
+        dict(page_size=128),
+        dict(s_kv=placement.SM120_PAGED_DENSE_Q_MAX_KV + 1),
+        dict(d_qk=96, d_v=96),
+        dict(d_qk=128, d_v=64),
+    )
+    for s, over in itertools.product(led, outside):
+        if over == dict(bottom_right=False) and s["s_q"] == s["s_kv"]:
+            continue  # a square causal mask is the same at either corner
+        assert not at(**{"d_qk": 64, "d_v": 64, **s, **over}), (s, over)
+    for d, s in itertools.product(placement.SM120_PAGED_DENSE_Q_HEAD_DIMS, shapes):
+        if not at(d_qk=d, d_v=d, **s):
+            assert not at(d_qk=d, d_v=d, **{**s, "b": 2 * s["b"]}), f"d{d} {s}: more batch leads"
+            assert not at(d_qk=d, d_v=d, device_sm_count=94, **s), f"d{d} {s}: a smaller GPU leads"
+
+
+@pytest.mark.L0
 def test_sm120_paged_thd_wide_placement_properties():
     """SM120 THD queries over paged K/V past D128. Decode and 16-row queries trail, and short queries trail a band, a sink and a
     short cache; more batch or a longer band never turns a lead into a trail, nor does a smaller GPU; D_v < D_qk under a short band
