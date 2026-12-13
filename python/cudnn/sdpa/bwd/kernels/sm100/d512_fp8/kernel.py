@@ -257,7 +257,7 @@ def kernel(
         nvvm.tcgen05_dealloc(nvvm.make_tmem_ptr(tmem, cutlass.Float32), cutlass.Int32(TMEM_COLS), group=nvvm.CTAGroup.CTA_1)
 
 
-kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

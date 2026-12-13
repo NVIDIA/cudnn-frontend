@@ -289,7 +289,7 @@ def _gn_bwd_nhwc_kernel(
             mS1[slot] = ab
 
 
-_gn_bwd_nhwc_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_gn_bwd_nhwc_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -340,7 +340,7 @@ def _gn_bwd_nhwc_finalize(
             mDBeta[c] = sb
 
 
-_gn_bwd_nhwc_finalize.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_gn_bwd_nhwc_finalize.set_name_prefix("cudnn")
 
 
 @cute.jit

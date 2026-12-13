@@ -410,6 +410,7 @@ _OPTIONAL_DEPENDENCY_INSTALL_HINTS = {
     "AttentionGateRowQuantDecode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
     "Fp8ProjectionDecode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
     "AddNormQuantDecode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
+    "NormPairQuantDecode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
     "SwigluFp4Decode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
     "AttentionPrepareDecode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
     "RowQuantizeFp4Decode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
@@ -447,6 +448,10 @@ _LAZY_OPTIONAL_IMPORTS = {
     # bf16, FP8 E4M3 or NVFP4 -- in one launch, SM100-class parts): a direct-call entry like the steps above (also
     # `cudnn.norm.frost.AddNormQuantDecode`)
     "AddNormQuantDecode": (".norm.frost.add_norm_quant_decode", "AddNormQuantDecode"),
+    # the norm pair + quantize decode step (two RMSNorms and the dynamic FP8 quantization of their outputs side by side under ONE scale
+    # per row -- E4M3 codes of both halves, one fp32 scale per row -- in one launch, SM100-class parts): a direct-call entry like the
+    # steps above (also `cudnn.norm.frost.NormPairQuantDecode`)
+    "NormPairQuantDecode": (".norm.frost.norm_pair_quant_decode", "NormPairQuantDecode"),
     # the gate / up product of an FP4 MLP for decode rows with SiLU(gate) x up and the FP4 re-quantisation in one launch (block-scaled FP4
     # in and out, 1 .. 64 rows, SM100-class parts): a direct-call entry like the steps above (also `cudnn.gemm.SwigluFp4Decode`, with
     # its `SwigluGeometry`)

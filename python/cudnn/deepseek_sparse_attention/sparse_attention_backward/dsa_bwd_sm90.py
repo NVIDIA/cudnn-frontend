@@ -34,6 +34,7 @@ from cudnn.deepseek_sparse_attention.utils.sm90.mma import (
 )
 from cudnn.deepseek_sparse_attention.utils.sm90.bwd_barriers import NamedBarrierBwd
 from cudnn.deepseek_sparse_attention.utils.seqlen import SeqlenInfoQK
+from cudnn.deepseek_sparse_attention.utils.sort import sort_cap, sort_query_rows, sort_smem_bytes
 from cudnn.deepseek_sparse_attention.utils.sm90.bwd_tile_scheduler import (
     ParamsBase,
     SingleTileHeadFastScheduler,
@@ -516,7 +517,9 @@ class _FlashAttentionDSABackwardDSinkSm90:
 
 
 class _FlashAttentionDSABackwardRelayMasksSm90:
-    """Build packed per-wave row ownership masks for the SM90 dKV relay."""
+    """Build packed per-wave row ownership masks for the SM90 dKV relay and sort each query's rows."""
+
+    num_threads = 256
 
     def __init__(
         self,
@@ -526,9 +529,14 @@ class _FlashAttentionDSABackwardRelayMasksSm90:
         num_head_tiles: int,
         padded_head_dim: int,
         conflict_rank: bool = False,
+        sorted_topk: int = 0,
     ):
-        """Record the logical relay geometry and packed ownership-word layout."""
+        """Record the logical relay geometry and packed ownership-word layout.
+
+        A positive ``sorted_topk`` (the top-k width) also writes each query's valid rows ascending, -1 after.
+        """
         self.relay_cluster_size = relay_cluster_size
+        self.sorted_topk = sorted_topk
         self.q_wave_ctas = q_wave_ctas
         self.num_head_tiles = num_head_tiles
         self.padded_head_dim = padded_head_dim
@@ -545,15 +553,17 @@ class _FlashAttentionDSABackwardRelayMasksSm90:
         mdKVaccum: cute.Tensor,
         mTopkIdxs: cute.Tensor,
         mTopkLength: Optional[cute.Tensor],
+        mSortedIdxs: Optional[cute.Tensor],
         num_waves: Int32,
         seqlen_kv: Int32,
         padded_seqlen_kv: Int32,
         stream: cuda.CUstream,
     ):
         """Launch one mask-builder CTA per query and batch item."""
-        self.kernel(mdKVaccum, mTopkIdxs, mTopkLength, num_waves, seqlen_kv, padded_seqlen_kv).launch(
+        self.kernel(mdKVaccum, mTopkIdxs, mTopkLength, mSortedIdxs, num_waves, seqlen_kv, padded_seqlen_kv).launch(
             grid=[mTopkIdxs.shape[1], 1, mTopkIdxs.shape[0]],
-            block=[256, 1, 1],
+            block=[self.num_threads, 1, 1],
+            smem=sort_smem_bytes(self.sorted_topk, self.num_threads) if self.sorted_topk else 0,
             stream=stream,
         )
 
@@ -593,6 +603,7 @@ class _FlashAttentionDSABackwardRelayMasksSm90:
         mdKVaccum: cute.Tensor,
         mTopkIdxs: cute.Tensor,
         mTopkLength: Optional[cute.Tensor],
+        mSortedIdxs: Optional[cute.Tensor],
         num_waves: Int32,
         seqlen_kv: Int32,
         padded_seqlen_kv: Int32,
@@ -604,10 +615,20 @@ class _FlashAttentionDSABackwardRelayMasksSm90:
         if cutlass.const_expr(mTopkLength is not None):
             topk = mTopkLength[batch_idx, query_idx]
         topk = min(max(topk, Int32(0)), mTopkIdxs.shape[2])
+        if cutlass.const_expr(mSortedIdxs is not None):
+            sort_query_rows(
+                mTopkIdxs[batch_idx, query_idx, None],
+                topk,
+                seqlen_kv,
+                mSortedIdxs[batch_idx, query_idx, None],
+                tidx,
+                sort_cap(self.sorted_topk),
+                self.num_threads,
+            )
         rank = query_idx % self.relay_cluster_size
         mask_dtype = Uint32 if cutlass.const_expr(self.conflict_rank) else self.mask_dtype
         rank_bit = mask_dtype(1) << mask_dtype(query_idx % 32 if cutlass.const_expr(self.conflict_rank) else rank)
-        for slot in cutlass.range(tidx, topk, 256):
+        for slot in cutlass.range(tidx, topk, self.num_threads):
             kv_row = mTopkIdxs[batch_idx, query_idx, slot]
             if kv_row >= 0 and kv_row < seqlen_kv:
                 row_shift = mask_dtype(0 if cutlass.const_expr(self.conflict_rank) else (kv_row % self.mask_rows_per_word) * self.relay_cluster_size)
@@ -625,6 +646,8 @@ class _FlashAttentionDSABackwardRelayMasksSm90:
 
 class FlashAttentionDSABackwardSm90:
     arch = 90
+    # sRank flag: this block's copy of the row is not its last, so its release is held for the lower block.
+    RANK_HELD = 128
     # TMA L2 cache hint (CUTLASS CacheHintSm90::EVICT_FIRST).
     L2_EVICT_FIRST = 0x12F0000000000000
 
@@ -1434,7 +1457,9 @@ class FlashAttentionDSABackwardSm90:
                     if kv_row >= 0 and kv_row < max_seqlen_kv:
                         if cutlass.const_expr(ticket_phase == 0):
                             rank = self._conflict_rank(mdKVaccum, m_block, head_idx, batch_idx, kv_row, num_waves, padded_seqlen_kv)
-                        if rank >= Int32(4):
+                            if self._row_continues(mTopkIdxs_cur, slot, kv_row):
+                                rank = rank | Int32(self.RANK_HELD)
+                        if rank & Int32(self.RANK_HELD - 1) >= Int32(4):
                             # Each auxiliary word is an independent column-phase
                             # ticket. Overflow CTAs can therefore pipeline disjoint
                             # dKV column groups instead of serializing the full row.
@@ -1449,7 +1474,7 @@ class FlashAttentionDSABackwardSm90:
                                 padded_seqlen_kv,
                                 True,
                             )
-                            _wait_relay_ticket(counter_ptr, Uint32(rank - Int32(3)))
+                            _wait_relay_ticket(counter_ptr, Uint32((rank & Int32(self.RANK_HELD - 1)) - Int32(3)))
                 if cutlass.const_expr(ticket_phase == 0):
                     sRank[wg_tidx] = cutlass.Uint8(rank)
             _partial_cta_sync(int(NamedBarrierBwd.DKVRelay), self.num_threads_per_warp_group)
@@ -1473,6 +1498,20 @@ class FlashAttentionDSABackwardSm90:
             _partial_cta_sync(int(NamedBarrierBwd.DKVRelay), self.num_threads_per_warp_group)
 
     @cute.jit
+    def _row_continues(self, mTopkIdxs_cur: cute.Tensor, slot: Int32, kv_row: Int32):
+        """Return whether the slot before ``slot`` also holds ``kv_row``.
+
+        Blocks run from last to first, so only the first copy of a duplicate run of sorted rows releases it, after
+        the query's last contribution. Releasing earlier lets a successor add before that contribution, and a second
+        ticket store can land after a successor's and move the ticket back. A query's copies of a row add identical
+        values, so their order among themselves does not change the sum.
+        """
+        continues = cutlass.Boolean(False)
+        if slot > 0:
+            continues = mTopkIdxs_cur[slot - 1] == kv_row
+        return continues
+
+    @cute.jit
     def release_dkv_relay(
         self,
         mdKVaccum: cute.Tensor,
@@ -1494,7 +1533,7 @@ class FlashAttentionDSABackwardSm90:
             _partial_cta_sync(int(NamedBarrierBwd.DKVRelay), self.num_threads_per_warp_group)
             if wg_tidx < self.tile_n:
                 rank = Int32(sRank[wg_tidx])
-                if rank == Int32(0) or rank >= Int32(4):
+                if rank == Int32(0) or (rank >= Int32(4) and rank < Int32(self.RANK_HELD)):
                     slot = n_block * self.tile_n + wg_tidx
                     if slot < topk:
                         kv_row = mTopkIdxs_cur[slot]
@@ -1517,12 +1556,17 @@ class FlashAttentionDSABackwardSm90:
             return
         rank = m_block % self.relay_cluster_size
         mask_dtype = self.mask_dtype
+        slot = n_block * self.tile_n + wg_tidx
+        kv_row = Int32(-1)
+        # Read the indices before the barrier so their latency overlaps it.
+        if wg_tidx < self.tile_n and rank < self.relay_cluster_size - 1 and slot < topk:
+            kv_row = mTopkIdxs_cur[slot]
+            if self._row_continues(mTopkIdxs_cur, slot, kv_row):
+                kv_row = Int32(-1)
         if rank < self.relay_cluster_size - 1:
             _partial_cta_sync(int(NamedBarrierBwd.DKVRelay), self.num_threads_per_warp_group)
         if wg_tidx < self.tile_n and rank < self.relay_cluster_size - 1:
-            slot = n_block * self.tile_n + wg_tidx
             if slot < topk:
-                kv_row = mTopkIdxs_cur[slot]
                 if kv_row >= 0 and kv_row < max_seqlen_kv:
                     row_shift = mask_dtype((kv_row % self.mask_rows_per_word) * self.relay_cluster_size)
                     bit_shift = row_shift + mask_dtype(rank)
@@ -2025,7 +2069,7 @@ class FlashAttentionDSABackwardSm90:
                 row_base = global_kv_row * self.tile_hdim + chunk_idx * self.hdim_chunk
                 row_pointer = mdKVaccum_cur.iterator
                 if cutlass.const_expr(self.conflict_rank):
-                    conflict_rank = Int32(sRank[local_row])
+                    conflict_rank = Int32(sRank[local_row]) & Int32(self.RANK_HELD - 1)
                     destination_plane = conflict_rank
                     if conflict_rank >= Int32(4):
                         destination_plane = Int32(0)

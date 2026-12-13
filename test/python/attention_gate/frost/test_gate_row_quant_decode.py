@@ -91,7 +91,7 @@ WIDTH = ROW_WIDTH
 VEC = kcfg.VEC
 MAX_ROWS = kcfg.MAX_ROWS
 LAUNCH_ARMS, LAUNCH_ARM_IDS = ROW_LAUNCH_ARMS, ROW_LAUNCH_ARM_IDS
-SYMBOL = "cudnn_kernel_frost_attention_gate_row_quant_"
+SYMBOL = "cudnn_kernel_cutlass_frost_attention_gate_row_quant_"
 MEASURED = "attention gate + row quantize decode step"
 #: fp32(448), the largest E4M3 magnitude: the divisor of a row's scale and the limit of the clamp
 CLAMP_BITS = 0x43E00000

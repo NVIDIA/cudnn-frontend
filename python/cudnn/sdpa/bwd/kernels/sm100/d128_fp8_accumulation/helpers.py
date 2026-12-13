@@ -96,7 +96,7 @@ def dot_do_o_fp8_kernel(
         (delta.iterator.raw_ptr() + delta_offset).store(dot)
 
 
-dot_do_o_fp8_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+dot_do_o_fp8_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -194,7 +194,7 @@ def cast_dq_fp8_kernel(
             nvvm.atomicrmw(nvvm.AtomicOp.MAX, Pointer(amax_dq.iterator.raw_ptr(), dtype=cutlass.Int32), folded.bitcast(cutlass.Int32))
 
 
-cast_dq_fp8_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+cast_dq_fp8_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
