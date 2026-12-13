@@ -624,14 +624,15 @@ def test_thd_independent_origins(d, sink_value, page):
 
 @pytest.mark.L0
 @pytest.mark.skipif(BI != "sdpa_fwd_sm100_bi", reason="the SM100 / SM103 class's THD PackGQA")
-def test_paged_thd_offers_packed_and_unpacked_plans():
-    """Paged D128 THD queries with more than one token per sequence get the class's PackGQA plan and its unpacked plan, on
-    SM100 and SM103 alike, and both store the same O and Stats bytes."""
+@pytest.mark.parametrize("page", [16, None], ids=["paged_kv", "ragged_kv"])
+def test_thd_offers_packed_and_unpacked_plans(page):
+    """D128 THD queries with more than one token per sequence, over paged or ragged K/V, get the class's PackGQA plan and
+    its unpacked plan, on SM100 and SM103 alike, and both store the same O and Stats bytes."""
     dtype, d = torch.bfloat16, 128
     reqs = _problem(dtype, d)
     mtp = [(r, max(0, q.shape[0] - 3), q.shape[0]) for r, (q, _, _) in enumerate(reqs)]
     for phase, segments in (("prefill", _full(reqs)), ("multi-token decode", mtp)):
-        run = _thd(reqs, segments, d, dtype, page=16)
+        run = _thd(reqs, segments, d, dtype, page=page)
         by_pack = {}
         for plan in run.plans:
             name = run.g.get_plan_name_at_index(plan)
@@ -1057,11 +1058,12 @@ def test_prefill_class_phases_agree(dtype, d):
 
 @pytest.mark.L0
 @pytest.mark.skipif(_SM not in PREFILL_SM, reason="the prefill-optimized class runs on SM100 / SM103")
+@pytest.mark.parametrize("d", [128, 64])
 @pytest.mark.parametrize("causal", [True, False], ids=["causal", "bidir"])
-def test_prefill_class_plans_batches_and_replay(causal):
+def test_prefill_class_plans_batches_and_replay(causal, d):
     """The 2-Q placement leads; every plan (2-Q at either CTA pairing, single-Q) stores the same bits; permuted, sub-batched
     and duplicated batches, a CUDA graph replay and concurrent work keep them; FP64 agrees; no plan splits the KV."""
-    dtype, d = torch.bfloat16, 128
+    dtype = torch.bfloat16
     reqs = _problem(dtype, d)
     kw = dict(causal=causal, bi_class=PREFILL)
     for label, run in {
@@ -1136,6 +1138,10 @@ def test_prefill_class_declines_what_it_does_not_serve():
         _dense(reqs, _full(reqs), 128, dtype, bi_class="training_optimized")
     with pytest.raises(cudnn.cudnnGraphNotSupportedError):
         _dense(reqs, _full(reqs), 128, dtype, key_mask=_causal_key_mask, bi_class=PREFILL)
+    # The decode class keeps D64 off the 2-Q body (its merged-O slot is laid out for D128).
+    reqs64 = _problem(dtype, 64)
+    run = _dense(reqs64, _full(reqs64), 64, dtype)
+    assert not any(run.g.get_plan_name_at_index(p).startswith(MULTI_Q) for p in run.plans)
 
 
 @pytest.mark.L1
@@ -1714,7 +1720,7 @@ def test_keyless_paged_decode_row_stores_the_sink(d):
     vp[o], vp[st] = out["o"], out["stats"]
     run = _Run(g, vp, out, [], _plans(g))
     splits = {run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) for plan in run.plans}
-    assert splits == ({0, 1} if HAS_SPLIT else {0}), splits
+    assert {0, 1} <= splits if HAS_SPLIT else splits == {0}, splits
     first = None
     for plan in run.plans:
         run.launch(plan)

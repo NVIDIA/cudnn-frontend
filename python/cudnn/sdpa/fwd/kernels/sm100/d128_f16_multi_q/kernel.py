@@ -543,8 +543,19 @@ V_BOXES = CFG.TILE_N // V_BOX_ROWS
 # Rows past a row's KV length inside its last tile hold stale pool or padding data: P = +0 there, but 0 * NaN would reach
 # O, so the load warps zero them in their V half before the tile's PV.
 BI_ZERO_V_TAIL = BI and CFG.MASK_FLAGS != MASK_NONE and bool(PAGED_KV or CFG.SEQ_KV_LENS_PRESENT)
-if BI and (SPLIT_KV != 1 or MIXED_FP8_KV or CFG.TILE_N != 128 or CFG.N_BMM2_CHUNKS != 2 or CFG.BIAS_MODE or CFG.KV_MASK_FORM or PARAMS.d_flavor != 128):
-    raise ValueError("prefill_d128_f16: the batch-invariant 2-Q placement is the unsplit D128 128 x 128 fold over half K/V, no bias or kv_mask")
+# D64 runs the prefill-optimized class only: the decode class's merged-O slot is laid out for D128.
+if BI and (
+    SPLIT_KV != 1
+    or MIXED_FP8_KV
+    or CFG.TILE_N != 128
+    or CFG.N_BMM2_CHUNKS != 2
+    or CFG.BIAS_MODE
+    or CFG.KV_MASK_FORM
+    or PARAMS.d_flavor not in ((128, 64) if not BI_OM else (128,))
+):
+    raise ValueError(
+        "prefill_d128_f16: the batch-invariant 2-Q placement is the unsplit 128 x 128 fold over half K/V (D128; D64 in the prefill-optimized class), no bias or kv_mask"
+    )
 
 
 # P (BMM2 operand) aliases the TAIL of each 128-col S_acc slot since BMM1

@@ -119,6 +119,23 @@ ordered fixup and carry no such form.
 Not covered: SM103 (declined), other SM100 SM counts (the heuristics do not apply the form there), the concurrent-load replay of the D256 suite, golden records for
 the D128 form, and equality across split counts or with the unsplit plan (not expected).
 
+### SM120 THD-Q paged-KV per-tensor FP8 forward (2026-12-12 PT)
+
+`sdpa/frost/test_sdpa_fwd_fp8_sm120.py::test_fp8_sm120_thd_paged_determinism` runs `pygraph.sdpa_fp8` with E4M3 Q/K/V/O,
+fixed per-tensor scales, Stats and Amax_O, bottom-right causal, GQA 8/2, on the pinned FP8 general tile (engine 20542, unsplit,
+unpacked) at D64 page 16, D128 page 64 and D256 page 32. Six sequences (one empty, one single row, KV 33-3000) are built
+once as E4M3. O, Stats and Amax_O bytes replay over fresh pools; each sequence's O and Stats bytes are unchanged alone,
+packed with neighbours, reordered, duplicated, and with its pages moved to other pool slots. Pool rows no sequence owns and
+the Q capacity hold FP8 NaN; O and Stats past the packed tokens must stay untouched; inputs are checked for mutation. The
+float reference lives in `test_fp8_sm120_thd_paged` and its L1 sweep.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, CuTe DSL 4.8.0 | `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 pytest -m L0 sdpa/frost/test_sdpa_fwd_fp8_sm120.py -k thd_paged` | 4 passed (three determinism cases and the L0 reference case) |
+
+Not covered: SM121, goldens (no golden record for this path yet), Amax_O across batch changes (a batch-wide max by
+definition), and concurrent-load replay.
+
 ### SM120 THD-Q paged-KV half forward, split KV (2026-12-10 PT)
 
 `sdpa/frost/test_sdpa_fwd_paged_sm120.py::test_sm120_frost_paged_thd_split_determinism` runs the same harness with the KV
@@ -621,6 +638,14 @@ AC (driver 620.70.10, cuDNN 9.24.0): **149 passed, 75 skipped**, including the F
 prefill bytes at D256. `test_d256_multi_chunk_decode_golden` stores O and Stats of four D256 paged decode rows (up to
 4500 keys, nine chunks; FP16 and BF16). Recorded on a B300 (`98a778ce33bb9402`) and a B200 (`4454e0954b1dcfc7`), then
 re-checked in a new process: 2 passed each, and both GPUs stored the same output bytes.
+
+With unsplit THD storing O directly from the correction warps and ragged D128 THD packing the GQA group (engine 20572,
+SM100 / SM103), O and Stats bytes matched the previous kernel on 15 cells (ragged and paged mixed batches, chunked
+prefill, uniform, single sequence, decode, multi-token decode, mixed decode + prefill) on a B200 and a B300; ragged vs
+paged, packed vs unpacked and both schedulers stored the same bytes. `test_thd_offers_packed_and_unpacked_plans` covers
+ragged and paged K/V. On 2026-12-11 (PyTorch 2.14.1+cu130, cuDNN 9.24.0, CuTe DSL 4.8.0), `pytest -m L0
+sdpa/frost/test_sdpa_fwd_bi.py` passed on a B200 (cc 10.0, 148 SMs): **155 passed, 23 skipped**; with
+`test_split_kv_heuristic.py` on a B300 SXM6 AC (cc 10.3): **578 passed, 26 skipped**. Rubin unchanged and unverified.
 
 ```bash
 pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi.py

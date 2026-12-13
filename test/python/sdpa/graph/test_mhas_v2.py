@@ -4322,7 +4322,8 @@ def test_sdpa_fwd_paged_thd_sink_cc107_half_L0(env_info, test_no, request, cudnn
     test.showConfig(test_no, request)
     with _must_run(request):
         _exec_cc107(test, request, cudnn_handle, "half")
-    if cfg.with_sink_token and cfg.left_bound is not None and not request.config.option.dryrun:
+    # A random-plan draw (cfg.plan_pin) serves its own knobs; only the heuristic walk owes an unsplit plan here.
+    if cfg.with_sink_token and cfg.left_bound is not None and not cfg.plan_pin and not request.config.option.dryrun:
         assert frost_routing.LAST_PLAN[1].split_kv in (None, 1), frost_routing.LAST_PLAN
 
 
