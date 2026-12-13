@@ -1074,7 +1074,7 @@ class SM90FusedMultiHeadAttentionForward:
         wg = cute.arch.make_warp_uniform(cute.arch.warp_idx()) // cute.arch.WARPS_PER_WARPGROUP
         self._run_unit(tma_q_desc, tma_k_desc, tma_v_desc, tma_o_desc, lse, scale, seq_q_lens, seq_kv_lens, sQ, sK, sV, sO, bars, wg, tile, head, batch)
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def __call__(
@@ -1248,4 +1248,4 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
     return compile_host(kernel, STORAGE_DTYPE, d_qk, d_v, PARAMS.has_lse, False, _cache_key, target)
 
 
-SM90FusedMultiHeadAttentionForward.kernel.set_name_prefix("cudnn_sdpa_fwd_sm90_d192x128_multi_q", remove_cutlass_symbol=True)
+SM90FusedMultiHeadAttentionForward.kernel.set_name_prefix("cudnn_sdpa_fwd_sm90_d192x128_multi_q")

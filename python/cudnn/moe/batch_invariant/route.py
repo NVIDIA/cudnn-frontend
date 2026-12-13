@@ -138,7 +138,7 @@ class RouteKernel:
                 mW[t, r] = out_w[r]
         pdl.trigger_one_wave()
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

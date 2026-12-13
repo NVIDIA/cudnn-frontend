@@ -940,7 +940,7 @@ class SM120DecodeForward:
         else:
             prims.setmaxregister(self.load_regs, prims.SetMaxRegisterAction.DECREASE)
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def __call__(
@@ -1048,7 +1048,7 @@ class SM120DecodeForward:
 
 
 # Profilers and nsys report the owning engine's name; a symbol change, not a program change.
-SM120DecodeForward.kernel.set_name_prefix(f"cudnn_{_implementation_contract.NAME}", remove_cutlass_symbol=True)
+SM120DecodeForward.kernel.set_name_prefix(f"cudnn_{_implementation_contract.NAME}")
 
 
 @lru_cache(maxsize=None)

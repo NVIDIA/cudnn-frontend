@@ -90,7 +90,7 @@ def _mxfp8_kernel(x, row, row_sf, col, col_sf, tile_n: cutlass.Constexpr, e5m2: 
                 col[batch, r0 + i, j] = code
 
 
-_mxfp8_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_mxfp8_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -139,7 +139,7 @@ def _nvfp4_kernel(x, row, row_sf, tile_n: cutlass.Constexpr):
                 row_sf[batch, r0 + i, j // 16] = _fp8_byte(raw, False)
 
 
-_nvfp4_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_nvfp4_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

@@ -2383,7 +2383,7 @@ def _bprop_matmul_bh_sm100_kernel(
         nvvm.setmaxregister(prod_reg_count, nvvm.SetMaxRegisterAction.DECREASE)
 
 
-_bprop_matmul_bh_sm100_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_bprop_matmul_bh_sm100_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -2486,7 +2486,7 @@ def _thd_patch_descs_kernel(
         )
 
 
-_thd_patch_descs_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_thd_patch_descs_kernel.set_name_prefix("cudnn")
 
 
 def _require_epi_operands(d0, d1, s_out, sfa=None, sfb=None, sf_meta=None) -> None:

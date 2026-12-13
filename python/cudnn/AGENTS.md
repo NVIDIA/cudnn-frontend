@@ -92,9 +92,10 @@ The kernel runs on `ExecutionContext.stream`; torch enqueues H2D uploads, `zero_
 - Right after every `@cute.kernel` definition, including auxiliary and generated-template kernels:
 
   ```python
-  kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+  kernel.set_name_prefix("cudnn")
   ```
 
+- Keep "cutlass" in the symbol (`cudnn_kernel_cutlass_<name>`); never pass `remove_cutlass_symbol=True`. Without "cutlass" in the symbol ptxas generates different, slower SASS from identical PTX. A prefix such as `f"cudnn_{NAME}"` is fine.
 - Use the function's real name and keep default `keep_mangled_name=True`; no compiler flags or symbol rewriting.
 - Verify: `pre-commit run python-source-invariants --all-files` (`scripts/check_python_invariants.py`).
 - The call runs at import and may need a DSL newer than the `pyproject.toml` floor; it is legal only because Rule 7's gate runs before the kernel module is imported.

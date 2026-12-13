@@ -1159,7 +1159,7 @@ def _kernel(
         )
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 
 # === Compute warps: softmax + dsoftmax per q iteration, dV epilogue per kv tile ========================================
@@ -2211,7 +2211,7 @@ def _thd_setup_kernel(
     )
 
 
-_thd_setup_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_thd_setup_kernel.set_name_prefix("cudnn")
 assert THD_SETUP_THREADS // 32 > THD_INPUT_SLOTS, "the physical-origin setup gives each input port its own warp"
 
 
