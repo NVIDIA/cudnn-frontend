@@ -846,8 +846,17 @@ def test_sm120_dense_mha_prices_tile_and_split_together(device_cc, sm_count):
             **heur._sm120_split_model(lead.tile_m, lead.tile_n),
         )
         assert lead.split_kv == split, (b, h, s_q, s_kv, d, causal)
-    for unpriced in (dict(h_kv=4), dict(thd=True), dict(has_paged_kv=True, page_size=16), dict(window_left=127), dict(has_sink=True)):
+    for unpriced in (
+        dict(h_kv=4),
+        dict(thd=True),
+        dict(has_paged_kv=True, page_size=16),
+        dict(window_left=127),
+        dict(has_sink=True),
+        dict(d_qk=256, d_v=256),
+        dict(causal=True),
+    ):
         assert not heur._sm120_priced_tiles(caps, facts(b=1, h_q=32, s_q=33, s_kv=4096, **unpriced)), unpriced
+    assert heur._sm120_priced_tiles(caps, facts(b=1, h_q=32, s_q=33, s_kv=4096, causal=True, bottom_right=True))
 
 
 @requires_dsl

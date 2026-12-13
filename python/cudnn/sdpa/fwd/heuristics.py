@@ -1429,19 +1429,22 @@ def _sm120_prefers_tile_m_64(facts) -> bool:
 
 
 def _sm120_priced_tiles(caps: Capabilities, facts) -> bool:
-    """A dense MHA half prefill: the graphs the tile prices were fitted on."""
+    """A dense MHA half prefill at D64 / D128, unmasked or bottom-right causal: the graphs the tile prices were fitted on."""
     return (
         caps.sm_lo == 120
         and not (facts.is_fp8 or facts.is_mxfp8 or facts.thd or facts.has_paged_kv or facts.padded)
         and not (facts.has_sink or facts.has_bias or facts.window_left is not None or facts.right_band_widening)
         and facts.h_q == facts.h_kv
         and facts.d_qk == facts.d_v
+        and facts.d_qk in (64, 128)
+        and (not facts.causal or facts.bottom_right)
         and bool(facts.device_sm_count)
     )
 
 
 def _sm120_split_model(tile_m: int, tile_n: int) -> dict:
-    """choose_split_kv's constants for one general tile, in KV tiles of that tile."""
+    """choose_split_kv's constants for one general tile, in KV tiles of that tile. The serial combine stays in KV tiles of
+    the tile: it was measured to scale with the tile."""
     price = _SM120_KV_TILE_PRICE[tile_m, tile_n]
     return dict(
         min_tiles=_SM120_SPLIT_KV_MIN_TILES,
