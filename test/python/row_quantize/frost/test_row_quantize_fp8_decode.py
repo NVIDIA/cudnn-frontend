@@ -92,7 +92,7 @@ from init_order_schedules import (  # noqa: E402, F401  (settled_records is a fi
 from launch_records import assert_facts_equal_the_launch  # noqa: E402
 
 MAX_ROWS = kcfg.MAX_ROWS
-SYMBOL = "cudnn_kernel_frost_row_quantize_fp8_"
+SYMBOL = "cudnn_kernel_cutlass_frost_row_quantize_fp8_"
 #: the thread plan of every served width, stated here and not computed: threads, passes, the threads that own a vector in the
 #: last pass, shared-memory bytes, thread blocks per SM at most
 SERVED_PLANS = {5120: (640, 1, 640, 80, 3), 10240: (1024, 2, 256, 128, 2), 17408: (1024, 3, 128, 128, 2)}

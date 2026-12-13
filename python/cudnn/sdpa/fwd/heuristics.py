@@ -5114,14 +5114,18 @@ def _recommend_batch_invariant(kind, facts, offered):
     # either the grid is small (its split leads), or the head dim is 128 or 256 (the single-Q body and the lookahead pair
     # leave most of their 128-row tiles empty on a decode step). An unsplit D128 grid of fewer units than SMs over a long
     # cache is the exception: each unit streams its whole cache alone, and the single-Q body streams it faster -- by TMA;
-    # over pages its warps gather one at a time it streams slower than the swap-AB placement, which keeps the lead.
+    # over pages its warps gather one at a time it streams slower than the swap-AB placement, which keeps the lead. Where the
+    # persistent walk leads the swap-AB plans it spreads every unit's live chunks over the SMs, so the exception lapses: the
+    # placement cannot see the request lengths, and on a skewed batch the unsplit single-Q grid waits on its longest one.
     swap_id = offered.get(_sm100_bi_swap.NAME)
     quad_id = offered.get(_sm100_bi_quad.NAME)
     # The engines' order is decided on the fused / one-chunk-per-CTA plans; the walk leads only within the swap-AB plans.
     lead = next((plan for plan in out if plan.engine_id == swap_id and plan.knobs.kv_chunk_split != 2), None)
     swap_units = facts.b * (facts.h_kv if lead is not None and lead.knobs.pack_gqa else facts.h_q)
+    walk_leads = next((plan.knobs.kv_chunk_split == 2 for plan in out if plan.engine_id == swap_id), False)
     d128_long_partial_wave = (
         facts.d_qk == 128
+        and not walk_leads
         and swap_units < (facts.device_sm_count or 132)
         and facts.s_kv > BI_SWAP_D128_PARTIAL_WAVE_MAX_KV
         and not _sm100_bi.warp_gathered(facts)
@@ -5196,6 +5200,11 @@ def _recommend_sm100_implementation(kind, facts, offered, select_geometry, *, po
         policy_facts = replace(
             policy_facts, kv_block_descale_k_t=None, kv_block_descale_v_t=None, kv_block_descale_v_swizzled=False, kv_dtype=data_type.FP8_E4M3
         )
+    small_pages = facts.has_paged_kv and 0 < facts.page_size < 8
+    if small_pages:
+        # Pages below one TMA box: the policy generates the knob sets of 8-key pages; only implementations with a gather stage
+        # (Capabilities.small_pages) admit the real facts below.
+        policy_facts = replace(policy_facts, page_size=8)
     if mismatch(policy.capabilities, policy_facts) is not None:
         return []
     sets = (
@@ -5204,11 +5213,11 @@ def _recommend_sm100_implementation(kind, facts, offered, select_geometry, *, po
         else [_fallback_knobs(policy, policy_facts)]
     )
     by_name = {s.name: s for s in ENGINE_SPECS}
-    out = []
-    for knobs in sets:
+
+    def resolve(knobs):
         if mismatch(policy.capabilities, policy_facts, knobs) is not None:
             if knobs.split_kv != 1 or launch_grid_mismatch(policy.capabilities, policy_facts, knobs) is None:
-                continue
+                return None
             knobs = next(
                 (
                     lpt
@@ -5218,21 +5227,28 @@ def _recommend_sm100_implementation(kind, facts, offered, select_geometry, *, po
                 None,
             )
             if knobs is None:
-                continue
+                return None
         geometry = select_geometry(facts, knobs)
         engine_id = offered.get(geometry.implementation)
         if engine_id is None:
-            continue
+            return None
         resolved = geometry.canonical_knobs(knobs)
         if mismatch(by_name[geometry.implementation].capabilities, facts, resolved) is not None:
-            continue
+            return None
         if True in by_name[geometry.implementation].capabilities.cluster_reduces and fused_selected(facts, resolved, geometry.implementation):
             # Same set, same split; only the launch count differs. Honoured or never listed: the row re-checks the marked set.
             fused = replace(resolved, cluster_reduce=True)
             if mismatch(by_name[geometry.implementation].capabilities, facts, fused) is None:
                 resolved = fused
-        plan = PlanConfig(engine_id, resolved)
-        if plan not in out:
+        return PlanConfig(engine_id, resolved)
+
+    out = []
+    for knobs in sets:
+        plan = resolve(knobs)
+        if plan is None and small_pages and knobs.cga not in (None, 1):
+            # Only one-CTA bodies gather small pages: a cluster's knob set falls back to its one-CTA twin.
+            plan = resolve(replace(knobs, cga=1))
+        if plan is not None and plan not in out:
             out.append(plan)
     return out
 

@@ -796,6 +796,34 @@ def test_sm120_fp8_paged_decode_placement_structure():
 
 
 @pytest.mark.L0
+def test_sm120_fp8_paged_thd_placement_structure():
+    """cc 12.0 per-tensor FP8 THD queries over E4M3 page pools lead under the bottom-right diagonal at every measured head dim;
+    every mask, feature or dtype the ledger did not cover keeps the backend first."""
+    thd = dict(b=8, h_q=32, h_kv=8, s_q=1024, s_kv=2048, causal=True, bottom_right=True, has_paged_kv=True, thd=True, page_size=16)
+    thd["dtype_o"] = cudnn.data_type.FP8_E4M3
+    for d in placement.SM120_FP8_PAGED_THD_HEAD_DIMS:
+        for h_q, h_kv in ((32, 8), (32, 32), (64, 8)):
+            assert _place_sm120(_SM120_FP8, **{**thd, "d_qk": d, "d_v": d, "h_q": h_q, "h_kv": h_kv}) == placement.LEAD, (d, h_q)
+    for over in (
+        dict(causal=False, bottom_right=False),
+        dict(bottom_right=False),
+        dict(window_left=511),
+        dict(has_sink=True),
+        dict(right_band_widening=True, right_bound=16),
+        dict(d_qk=192, d_v=128),
+        dict(d_qk=96, d_v=96),
+        dict(dtype_o=cudnn.data_type.BFLOAT16),
+        dict(dtype=cudnn.data_type.FP8_E5M2),
+        dict(has_epilogue_gate=True),
+        dict(has_paged_kv=False),
+        dict(s_q=placement.SM120_FP8_PAGED_THD_MIN_S_Q - 1),
+        dict(s_kv=placement.SM120_FP8_PAGED_THD_MIN_KV - 1),
+        dict(page_size=128),
+    ):
+        assert _place_sm120(_SM120_FP8, **{**thd, **over}) == placement.TRAIL, over
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("over", [dict(), dict(d_qk=64, d_v=64, s_q=512, s_kv=512, causal=False), dict(s_q=1, causal=False), dict(device_cc=(12, 1))])
 def test_sm120_mxfp8_placement_leads_everywhere(over):
     """The backend has no MXFP8 SDPA on cc 12.x, so the row leads every graph it admits."""

@@ -525,16 +525,20 @@ def test_bi_d128_d256_decode_leads_with_the_swap_placement(device_cc, group, bat
 
 
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
-@pytest.mark.parametrize("s_kv", [2048, 32768])
+@pytest.mark.parametrize("s_kv", [2048, 6144, 32768])
 def test_bi_d128_unsplit_partial_wave_leads_by_cache_length(device_cc, s_kv):
     """An unsplit D128 decode grid smaller than the SM count leads with the single-Q body over a long cache and with the
-    swap-AB placement over a short one; a full grid keeps the swap-AB lead."""
-    from cudnn.sdpa.fwd.heuristics import BI_SWAP_D128_PARTIAL_WAVE_MAX_KV
+    swap-AB placement over a short one; where the persistent walk leads the swap-AB plans (a cache of at least
+    BI_PERSIST_LEAD_MIN_CHUNKS chunks), the walk leads instead. A full grid keeps the swap-AB lead."""
+    from cudnn.sdpa.fwd.heuristics import BI_PERSIST_LEAD_MIN_CHUNKS, BI_SWAP_D128_PARTIAL_WAVE_MAX_KV
 
     partial = _bi_plans(b=32, h_q=16, s_kv=s_kv, d_qk=128, d_v=128, device_cc=device_cc)
-    assert not partial[0][1].kv_chunk_split, partial[:2]
-    long_cache = s_kv > BI_SWAP_D128_PARTIAL_WAVE_MAX_KV
-    assert (partial[0][0] == "sdpa_fwd_sm100_bi") == long_cache, partial[:2]
+    walk = -(-s_kv // 512) >= BI_PERSIST_LEAD_MIN_CHUNKS
+    assert (partial[0][1].kv_chunk_split == 2) == walk, partial[:2]
+    single_q = s_kv > BI_SWAP_D128_PARTIAL_WAVE_MAX_KV and not walk
+    assert (partial[0][0] == "sdpa_fwd_sm100_bi") == single_q, partial[:2]
+    if not walk:
+        assert not partial[0][1].kv_chunk_split, partial[:2]
     full = _bi_plans(b=64, h_q=16, s_kv=s_kv, d_qk=128, d_v=128, device_cc=device_cc)
     assert full[0][0] == "sdpa_fwd_sm100_bi_swap", full[:2]
 

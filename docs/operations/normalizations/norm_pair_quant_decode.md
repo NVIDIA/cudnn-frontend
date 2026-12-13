@@ -166,7 +166,7 @@ The entry states what a row count launches without launching it: three read-only
 
 | fact | answer |
 | --- | --- |
-| `kernel_symbols_for(rows)` | the symbol of the entry's compiled kernel as a one-element tuple; empty until the entry is compiled. One compiled kernel serves every row count. The symbol carries the form directly behind the kernel's name -- `cudnn_kernel_frost_norm_pair_quant_h5120_release_wait_eps358637bd_...`: the width of a half, the launch arm (`plain`, `wait`, `release_wait`) and the fp32 bits of `eps` -- so two forms whose kernels differ never share a symbol |
+| `kernel_symbols_for(rows)` | the symbol of the entry's compiled kernel as a one-element tuple; empty until the entry is compiled. One compiled kernel serves every row count. The symbol carries the form directly behind the kernel's name -- `cudnn_kernel_cutlass_frost_norm_pair_quant_h5120_release_wait_eps358637bd_...`: the width of a half, the launch arm (`plain`, `wait`, `release_wait`) and the fp32 bits of `eps` -- so two forms whose kernels differ never share a symbol |
 | `form_for(rows)` | the form as plain data: the four fields of the entry's config (`HIDDEN`, `EPS`, `PDL`, `PDL_RELEASE`). The compile key is the config alone. A fresh `dict` on every call |
 | `launch_shape_for(rows)` | `(grid, block, shared_memory)`: one thread block per row, `hidden / 8` threads, three fp32 slots per warp in two arrays (two slots for the pair of row sums, one for the row maximum) -- `((3, 1, 1), (640, 1, 1), 240)` for three rows |
 
