@@ -5094,14 +5094,18 @@ def _recommend_batch_invariant(kind, facts, offered):
     # either the grid is small (its split leads), or the head dim is 128 or 256 (the single-Q body and the lookahead pair
     # leave most of their 128-row tiles empty on a decode step). An unsplit D128 grid of fewer units than SMs over a long
     # cache is the exception: each unit streams its whole cache alone, and the single-Q body streams it faster -- by TMA;
-    # over pages its warps gather one at a time it streams slower than the swap-AB placement, which keeps the lead.
+    # over pages its warps gather one at a time it streams slower than the swap-AB placement, which keeps the lead. Where the
+    # persistent walk leads the swap-AB plans it spreads every unit's live chunks over the SMs, so the exception lapses: the
+    # placement cannot see the request lengths, and on a skewed batch the unsplit single-Q grid waits on its longest one.
     swap_id = offered.get(_sm100_bi_swap.NAME)
     quad_id = offered.get(_sm100_bi_quad.NAME)
     # The engines' order is decided on the fused / one-chunk-per-CTA plans; the walk leads only within the swap-AB plans.
     lead = next((plan for plan in out if plan.engine_id == swap_id and plan.knobs.kv_chunk_split != 2), None)
     swap_units = facts.b * (facts.h_kv if lead is not None and lead.knobs.pack_gqa else facts.h_q)
+    walk_leads = next((plan.knobs.kv_chunk_split == 2 for plan in out if plan.engine_id == swap_id), False)
     d128_long_partial_wave = (
         facts.d_qk == 128
+        and not walk_leads
         and swap_units < (facts.device_sm_count or 132)
         and facts.s_kv > BI_SWAP_D128_PARTIAL_WAVE_MAX_KV
         and not _sm100_bi.warp_gathered(facts)
