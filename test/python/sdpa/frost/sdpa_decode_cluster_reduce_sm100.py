@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The SM100 D256 swap-AB split decode tile reducing its partials inside the launch (``CLUSTER_K_REDUCE``).
+"""The SM100 split decode tiles (D256 swap-AB; D128 single-Q through the graph API) reducing their partials inside the launch
+(``CLUSTER_K_REDUCE``).
 
 Forward only; a paged cache with per-batch lengths unless a cell says otherwise. Every cell runs the two-launch form and the
 in-launch form of the same split on the same inputs and compares raw bytes, beside an independent float64 reference. The
@@ -522,9 +523,9 @@ def test_every_launch_reduces_its_own_partials():
         assert_bitwise(snapshot(outputs), reference, f"launch {launch} of {launches} on a refilled workspace")
 
 
-def _graph(runner, order, *, knobs=None):
-    """A paged cuDNN graph of the runner's declaration. ``knobs`` = a public record for the swap-AB engine; None = the
-    default ranked list with the FROST engines enabled. Returns (graph, variant pack, batch tensors, workspace)."""
+def _graph(runner, order, *, knobs=None, engine=None):
+    """A paged cuDNN graph of the runner's declaration. ``knobs`` = a public record for ``engine`` (default the swap-AB
+    engine); None = the default ranked list with the FROST engines enabled. Returns (graph, variant pack, batch tensors)."""
     import cudnn
     import cudnn.sdpa  # noqa: F401
     from cudnn.engines.manifest import MANIFEST
@@ -562,7 +563,7 @@ def _graph(runner, order, *, knobs=None):
     if knobs is None:
         g.create_execution_plans([cudnn.heur_mode.A])
     else:
-        g.create_execution_plan(next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()[SWAP_AB], knobs)
+        g.create_execution_plan(next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()[engine or SWAP_AB], knobs)
     pack = {q: t["q"], k: t["k"], v: t["v"], tk: table, tv: table, sq: ql, sk: kl, o: t["o"], st: stats}
     return g, pack, t
 
@@ -723,3 +724,88 @@ def test_python_frame_refuses_an_unaligned_workspace():
     runner.launch(t, api, store[4:])  # 16-byte aligned again
     torch.cuda.synchronize()
     runner.check(t, "python frame")
+
+
+# --- the D128 single-Q tile (graph API) ----------------------------------------------------------------------------------
+
+D128_SINGLE_Q = "sdpa_fwd_sm100_d128_single_q"
+
+
+def _d128_record(split, reduce=None):
+    import cudnn
+
+    kt = cudnn.knob_type
+    record = {kt.TILE_M: 128, kt.TILE_N: 128, kt.TILE_CGA_M: 1, kt.SCHED_POLICY: 0, kt.PACK_GQA: 1, kt.SPLIT_KV: split}
+    if reduce is not None:
+        record[kt.CLUSTER_K_REDUCE] = int(reduce)
+    return record
+
+
+def _d128_run(runner, order, split, reduce):
+    """One pinned single-Q plan of ``split`` chunks over a fresh poisoned workspace; returns (checked outputs, plan name)."""
+    g, pack, t = _graph(runner, order, knobs=_d128_record(split, reduce), engine=D128_SINGLE_Q)
+    _execute_graph(g, pack, t, 0)
+    name = g.get_plan_name_at_index(0)
+    assert D128_SINGLE_Q in name and ("CLUSTER_K_REDUCE=1" in name) == bool(reduce), name
+    return snapshot(runner.check(t, f"split {split}, in-launch={reduce}")), name
+
+
+# name -> Runner keyword arguments; every cell is paged and packed (the graph path's whole-group packing).
+D128_CELLS = {
+    "bf16-h32x2-q2-s2-causal": dict(heads=(32, 2), s_q=2, split=2, causal=True, declared=4096, lens=(4096, 1027, 0, 1), q_lens=(2, 1, 2, 2)),
+    "f16-h32x2-q2-s4-causal": dict(dtype=torch.float16, heads=(32, 2), s_q=2, split=4, causal=True, lens=(2048, 513, 129)),
+    "bf16-h64x4-q2-s8-short-live": dict(heads=(64, 4), s_q=2, split=8, causal=True, lens=(0, 1, 127, 128, 129, 1000, 2048)),
+    "bf16-h32x4-q4-s3-page32": dict(heads=(32, 4), s_q=4, split=3, page=32, causal=True, declared=1536, lens=(1536, 700)),
+    "bf16-h32x2-q1-s2": dict(heads=(32, 2), s_q=1, split=2, lens=(2048, 2048, 77)),
+    "f16-h128x8-q2-s2-causal": dict(dtype=torch.float16, heads=(128, 8), s_q=2, split=2, causal=True, lens=(2048, 700)),
+}
+
+
+@pytest.mark.parametrize("name", sorted(D128_CELLS))
+def test_d128_reduction_matches_reference_and_two_launch_bytes(name):
+    """Both forms of a pinned D128 single-Q split: each against the float64 reference, and the same O and Stats bytes."""
+    _device()
+    kw = dict(D128_CELLS[name])
+    split = kw.pop("split")
+    runner = Runner(d=128, page=kw.pop("page", 16), seed=sorted(D128_CELLS).index(name) + 201, **kw)
+    order = list(range(len(runner.lens)))
+    two, _ = _d128_run(runner, order, split, None)
+    one, _ = _d128_run(runner, order, split, True)
+    assert_bitwise(one, two, f"D128 in-launch reduction against the two-launch form ({name})")
+
+
+def test_d128_byte_identity_element_budget():
+    """Byte identity over enough elements to see a one-ulp difference of the fold order (full caches, random scores, 2, 4
+    and 8 chunks)."""
+    _device()
+    compared = 0
+    for i, split in enumerate((2, 4, 8)):
+        runner = Runner(d=128, heads=(32, 2), page=16, s_q=2, causal=True, lens=[2048] * 48, seed=300 + i)
+        order = list(range(48))
+        two, _ = _d128_run(runner, order, split, None)
+        one, _ = _d128_run(runner, order, split, True)
+        assert_bitwise(one, two, f"D128 in-launch reduction, split {split}")
+        compared += one["o"].numel()
+    print(f"D128 byte identity of the in-launch reduction: {compared} bfloat16 O elements compared and equal")
+    assert compared >= 1_000_000
+
+
+@pytest.mark.parametrize("split", [2, 4])
+def test_d128_batch_invariance_and_replay(split):
+    """In the in-launch form, a sequence alone, among 8 and among 64, reordered and duplicated keeps its O and Stats bytes,
+    and eight fresh-workspace launches of one batch store the same bytes."""
+    _device()
+    lens = [2048, 1000, 0, 129, 1536, 64, 2047, 1]
+    runner = Runner(d=128, heads=(32, 2), page=16, s_q=2, causal=True, lens=lens, seed=353)
+    target, _ = _d128_run(runner, [0], split, True)
+    orders = ([0, 1, 2, 3, 4, 5, 6, 7], [7, 6, 5, 4, 3, 2, 1, 0], [3, 0, 0, 5], [1, 4] * 16 + [0] + [6, 2] * 15 + [0])
+    for order in orders:
+        actual, _ = _d128_run(runner, order, split, True)
+        for row, sequence in enumerate(order):
+            if sequence == 0:
+                assert_bitwise({k: v[row : row + 1] for k, v in actual.items()}, target, f"sequence 0 at row {row} of {len(order)}")
+    order = list(range(len(lens)))
+    first, _ = _d128_run(runner, order, split, True)
+    for i in range(7):
+        again, _ = _d128_run(runner, order, split, True)
+        assert_bitwise(again, first, f"launch {i + 1} of a fixed batch")

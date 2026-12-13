@@ -307,15 +307,18 @@ class SdpaFwdKnobs:
     # partials there, in the separate reduction pass's own order, instead of a second launch. None and False are the
     # two-launch form. Meaningful with split_kv > 1 only; a row that cannot run it for the plan declines the request.
     cluster_reduce: Optional[bool] = None
-    # Batch-invariant rows only: run each absolute KV chunk in its own CTA and fold them with the ordered fixup (True), or
-    # fold every chunk in the row's CTA (None / False). The same bits either way; split_kv then is the chunk count.
-    kv_chunk_split: Optional[bool] = None
+    # Batch-invariant rows only: fold every chunk in the row's CTA (None / 0), run each absolute KV chunk in its own CTA
+    # (1), or walk the live chunks on a fixed SM-sized grid (2); the ordered fixup folds the split forms. The same bits
+    # every way; split_kv then is the chunk count.
+    kv_chunk_split: Optional[int] = None
     # The engine chooses the split count at execute from the live sizes (True); split_kv then only marks the split path.
     # None / False: split_kv is the count, as recorded.
     split_kv_runtime: Optional[bool] = None
 
     # The 0/1 knobs: a public record carries them as ints, the native field is a bool.
-    _BOOL_KNOBS = ("pack_gqa", "cluster_reduce", "kv_chunk_split", "split_kv_runtime")
+    _BOOL_KNOBS = ("pack_gqa", "cluster_reduce", "split_kv_runtime")
+    # Enumerated int knobs: field -> admitted values.
+    _ENUM_KNOBS = {"kv_chunk_split": (0, 1, 2)}
 
     # field name -> cudnn.knob_type member name (resolved lazily: the compiled
     # module is not importable at class-definition time in every build).
@@ -355,7 +358,7 @@ class SdpaFwdKnobs:
             if field is None:
                 raise ValueError(f"knob {knob.name} is not a tuning axis of the SDPA-forward engines")
             if isinstance(value, bool):
-                if field not in cls._BOOL_KNOBS:
+                if field not in cls._BOOL_KNOBS and field not in cls._ENUM_KNOBS:
                     raise ValueError(f"knob {knob.name} value must be an int, got {value!r}")
                 value = int(value)
             if not isinstance(value, int):
@@ -364,6 +367,8 @@ class SdpaFwdKnobs:
                 raise ValueError(f"knob {knob.name} value must be an int, got {value!r}")
             if field in cls._BOOL_KNOBS and value not in (0, 1):
                 raise ValueError(f"knob {knob.name} must be 0 or 1, got {value}")
+            if field in cls._ENUM_KNOBS and value not in cls._ENUM_KNOBS[field]:
+                raise ValueError(f"knob {knob.name} must be one of {cls._ENUM_KNOBS[field]}, got {value}")
             kwargs[field] = bool(value) if field in cls._BOOL_KNOBS else value
         return cls(**kwargs)
 
@@ -2169,14 +2174,14 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             "with SPLIT_KV > 1 marking the split path"
         )
     if knobs is not None and knobs.kv_chunk_split and not capabilities.batch_invariant:
-        return "KV_CHUNK_SPLIT=1 (one absolute KV chunk per CTA) is a placement of the batch-invariant rows; this engine has no such form"
+        return "KV_CHUNK_SPLIT (an absolute KV chunk split) is a placement of the batch-invariant rows; this engine has no such form"
     if knobs is not None and knobs.kv_chunk_split and knobs.split_kv is None:
         # The launch checks below must see the split count lower() launches: the graph's absolute chunk count.
         for owner in (_sm90_bi_owner, _sm100_bi_owner, _sm100_bi_swap_owner):
             if capabilities.implementation == owner.NAME and owner.split_domain(facts):
                 knobs = replace(knobs, split_kv=owner.chunk_count(facts))
     if knobs is not None and knobs.cluster_reduce and True not in capabilities.cluster_reduces:
-        return "CLUSTER_K_REDUCE=1 (the split-KV partials reduced inside the launch) is a form of the SM100 D256 swap-AB split decode tile; this engine has no such form"
+        return "CLUSTER_K_REDUCE=1 (the split-KV partials reduced inside the launch) is a form of the SM100 split decode tiles (D256 swap-AB, D128 single-Q); this engine has no such form"
     delegated = (facts.d_qk, facts.d_v)
     if capabilities.delegated_envelope and (facts.device_cc, delegated) not in capabilities.delegated_exact:
         delegated = _selected_d_shape(capabilities, facts, knobs) or delegated
@@ -3075,9 +3080,14 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         if (
             capabilities.sm_lo in (100, 107)
             and (facts.d_qk, facts.d_v) == (256, 256)
-            and (facts.thd or facts.has_epilogue_gate or (knobs is not None and (knobs.cga not in (None, 2) or knobs.pack_gqa)))
+            and (
+                facts.has_epilogue_gate
+                or (knobs is not None and knobs.cga not in (None, 2))
+                # The batch-invariant lookahead placement takes THD and packed queries over FP8 K/V.
+                or (not capabilities.batch_invariant and (facts.thd or (knobs is not None and knobs.pack_gqa)))
+            )
         ):
-            return "native mixed D256 requires dense Q, two CTAs, no gate and no packing"
+            return "native mixed D256 requires two CTAs and no gate, and outside the batch-invariant class dense Q without packing"
         if facts.device_cc == (10, 7) and (facts.d_qk, facts.d_v) == (64, 64) and facts.thd and knobs is not None and (knobs.split_kv or 1) > 1:
             return "native D64 mixed FP8 KV keeps THD execution unsplit"
         binder = cudnn._pybind_module._SdpaThdBinder if facts.thd else cudnn._pybind_module._SdpaDenseBinder
@@ -3742,6 +3752,8 @@ def _sm100_d192_half_specs():
         # FP8 K/V descales: the epilogue's O scale and the host constant of the scores (the batch-invariant row inherits).
         kv_descales=frozenset({"tensor", "token_head"}),
         nvfp4_kv_d_shapes=frozenset({(128, 128)}),
+        # CLUSTER_K_REDUCE: the D128 flavor's in-launch split reduction (contract.cluster_reduce_decline is its domain).
+        cluster_reduces=frozenset({False, True}),
     )
     specs = tuple(
         EngineSpec(
@@ -3771,8 +3783,9 @@ def _sm100_d192_half_specs():
         batch_invariant=True,
         key_mask=True,
         key_mask_thd=True,
-        # D128 only (_sm100_bi_owner.mismatch): the TMA-LDG warp gathers pages below one TMA box with cp.async.
+        # D64 / D128 only (_sm100_bi_owner.mismatch): the TMA-LDG warp gathers pages below one TMA box with cp.async.
         small_pages=frozenset({1, 2, 4}),
+        cluster_reduces=frozenset({False}),  # the ordered fixup reduces the class's chunks
         bi_classes=frozenset({"decode_optimized", "prefill_optimized"}),
     )
     bi_spec = EngineSpec(
@@ -3849,13 +3862,12 @@ def _sm100_small_half_specs():
         cgas_by_d_shape=(),
         tile_ns_by_d_shape=(),
     )
-    # The batch-invariant class's D128 prefill placement on this body: dense, padded, THD or paged queries over half K/V,
-    # fused only; _sm100_bi_multi_q_owner.mismatch holds the rest.
-    d128 = frozenset({(128, 128)})
+    # The batch-invariant class's prefill placement on this body (D128; D64 in the prefill-optimized class): dense, padded,
+    # THD or paged queries over half K/V, fused only; _sm100_bi_multi_q_owner.mismatch holds the rest.
     bi_multi_q = replace(
         multi_q,
         implementation=_sm100_bi_multi_q_owner.NAME,
-        d_shapes=d128,
+        d_shapes=frozenset({(128, 128), (64, 64)}),
         d_pad_multiple=0,
         dynamic_scale=frozenset(),  # the class needs a positive scale, known at build
         zero_scale=False,
@@ -4033,6 +4045,9 @@ def _sm100_d256_specs():
         bias=False,  # the class's fold carries neither the bias nor the per-key kv_mask
         kv_mask=False,
         batch_invariant=True,
+        # FP8 K/V widened exactly in the load warp, with per-tensor descales (descale_v multiplies O before its rounding).
+        mixed_fp8_kv_d_shapes=frozenset({(256, 256)}),
+        kv_descales=frozenset({"tensor"}),
     )
     return (
         EngineSpec(
@@ -6965,20 +6980,21 @@ def _sm90_specs():
     specs.append(
         EngineSpec(_sm90_bi_owner.NAME, bi, partial(_sm90_bi_owner.lower, lower_impl=partial(lower_dsl_prefill, api_type=_SM90), knob_type=SdpaFwdKnobs))
     )
-    # Per-tensor FP8 on the D128 multi-Q body: dense uniform lengths, FP8 or half O, Stats optional, Amax_O.
+    from cudnn.sdpa.fwd.config_sm90 import FP8_KV_TILES
+
+    # Per-tensor FP8 on the multi-Q body at D64, D128 and D256 (THD and per-sequence lengths at D128 only; fp8_graph_decline):
+    # FP8 or half O, Stats optional, Amax_O.
     d128 = next(spec.capabilities for spec in specs if spec.name == _sm90_d128_owner.NAME)
     fp8 = replace(
         d128,
         implementation=_sm90_d128_fp8_owner.NAME,
-        d_shapes=frozenset({(128, 128)}),
+        d_shapes=frozenset(FP8_KV_TILES),
         dtypes=frozenset({cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2}),
         out_dtypes=frozenset({cudnn.data_type.HALF, cudnn.data_type.BFLOAT16, cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2}),
         is_fp8=True,
         tile_ns=frozenset(_sm90_d128_fp8_owner.KV_TILES),
-        tile_ns_by_d_shape=(),
-        thd=False,
-        cu_seq_len=False,
-        padded=False,
+        tile_ns_by_d_shape=tuple((shape, frozenset(tiles)) for shape, tiles in FP8_KV_TILES.items()),
+        paged_kv=True,
         bias=False,
         bias_io_dtype_only=False,
         zero_scale=False,

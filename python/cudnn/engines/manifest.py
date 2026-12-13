@@ -295,7 +295,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         "gdp",
         "cudnn.linear_attention",
         "GdpEngines",
-        slots={"gdp_frost": EngineSlot(0), "gdp_summary_frost": EngineSlot(1)},
+        slots={"gdp_frost": EngineSlot(0), "gdp_summary_frost": EngineSlot(1), "gdp_step_frost": EngineSlot(2)},
         analyzer=("cudnn.linear_attention.graph_analyzer", "analyze"),
     ),
     EngineFamily(

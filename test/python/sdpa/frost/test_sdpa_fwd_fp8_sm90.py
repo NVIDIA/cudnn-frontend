@@ -5,7 +5,7 @@
 
 The graph cases come from the shared prepared-FP8 harness (``test_sdpa_prepared_fp8``) pinned to the SM90 row: E4M3 /
 E5M2 Q/K/V with device descales, O in FP8 or a half type, Stats and Amax_O optional. The row serves exact D128 on dense
-uniform-length graphs, unmasked or causal from either corner."""
+uniform-length graphs at exact D64, D128 or D256, unmasked or causal from either corner."""
 
 import math
 
@@ -37,7 +37,7 @@ def _reference(bufs, mask):
         rows = torch.arange(sq, device="cuda").view(-1, 1)
         cols = torch.arange(skv, device="cuda").view(1, -1)
         scores = scores.masked_fill(cols > rows + shift, float("-inf"))
-    out = scores.softmax(-1) @ v
+    out = (scores.softmax(-1) @ v) * bufs["descale_s"] * bufs["scale_s"]
     return out * bufs["scale_o"], scores.logsumexp(-1), out.abs().amax()
 
 
@@ -66,8 +66,9 @@ def _run(*, mask="none", **kw):
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
 @pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float16, torch.float8_e4m3fn, torch.float8_e5m2])
 @pytest.mark.parametrize("mask", ["none", "top_left"])
-def test_sm90_fp8_matches_reference(dtype, output_dtype, mask):
-    _, _, _, bufs, _ = _run(dtype=dtype, output_dtype=output_dtype, mask=mask)
+@pytest.mark.parametrize("d", [64, 128, 256])
+def test_sm90_fp8_matches_reference(d, dtype, output_dtype, mask):
+    _, _, _, bufs, _ = _run(d=d, dtype=dtype, output_dtype=output_dtype, mask=mask)
     _check(bufs, mask)
 
 
@@ -85,19 +86,31 @@ def test_sm90_fp8_matches_reference(dtype, output_dtype, mask):
 )
 @pytest.mark.parametrize("stats,amax", [(True, True), (False, False)])
 @pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float8_e4m3fn])
-def test_sm90_fp8_shapes(b, heads, sq, skv, mask, stats, amax, output_dtype):
-    _, _, _, bufs, _ = _run(b=b, heads=heads, sq=sq, skv=skv, mask=mask, stats=stats, amax=amax, output_dtype=output_dtype)
+@pytest.mark.parametrize("d", [64, 128, 256])
+def test_sm90_fp8_shapes(d, b, heads, sq, skv, mask, stats, amax, output_dtype):
+    _, _, _, bufs, _ = _run(d=d, b=b, heads=heads, sq=sq, skv=skv, mask=mask, stats=stats, amax=amax, output_dtype=output_dtype)
     _check(bufs, mask)
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("tile_n", [128, 256])
+@pytest.mark.parametrize(
+    "d,tile_n,output_dtype",
+    [
+        (64, 128, torch.bfloat16),
+        (64, 256, torch.float8_e4m3fn),
+        (128, 128, torch.bfloat16),
+        (128, 256, torch.bfloat16),
+        (256, 64, torch.bfloat16),
+        (256, 64, torch.float8_e4m3fn),
+        (256, 128, torch.float8_e4m3fn),
+    ],
+)
 @pytest.mark.parametrize("mask", ["none", "top_left"])
-def test_sm90_fp8_kv_tiles(tile_n, mask):
-    """Both KV tiles compute the same function: the knob is performance-only."""
+def test_sm90_fp8_kv_tiles(d, tile_n, output_dtype, mask):
+    """Every KV tile computes the same function: the knob is performance-only."""
     from dataclasses import replace
 
-    g, vp, ws, bufs, _ = harness._case(arch="sm90", sdpa_kwargs=_CAUSAL[mask], b=1, heads=(4, 2), sq=520, skv=777)
+    g, vp, ws, bufs, _ = harness._case(arch="sm90", sdpa_kwargs=_CAUSAL[mask], b=1, heads=(4, 2), sq=520, skv=777, d=d, output_dtype=output_dtype)
     chosen = select_engine(g, _ROW)
     g.create_execution_plan(chosen.engine_id, replace(chosen.knobs, tile_n=tile_n))
     g.select_plan(len(g.plans) - 1)
@@ -125,9 +138,26 @@ def test_sm90_fp8_rebinds_scales_and_buffers():
 
 @pytest.mark.L0
 @pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float8_e4m3fn])
-def test_sm90_fp8_is_repeatable(output_dtype):
+@pytest.mark.parametrize("name,value", [("scale_s", 2.0), ("descale_s", 0.5)])
+def test_sm90_fp8_rebinds_probability_scales(name, value, output_dtype):
+    """Each S scale multiplies O and the pre-scale_o Amax_O by its value and leaves Stats alone."""
+    g, vp, ws, bufs, tensors = _run(output_dtype=output_dtype)
+    before = {key: bufs[key].clone() for key in ("lse", "amax_o")}
+    bufs[name] = torch.full((1,), value, device="cuda", dtype=torch.float32)
+    vp[tensors[name]] = bufs[name]
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    _check(bufs, "none")
+    torch.testing.assert_close(bufs["amax_o"], before["amax_o"] * value, atol=0.0, rtol=0.02)
+    assert torch.equal(bufs["lse"], before["lse"])
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("d", [64, 128, 256])
+def test_sm90_fp8_is_repeatable(d, output_dtype):
     """Two executes over fresh outputs write the same bytes (forward determinism)."""
-    g, vp, ws, bufs, tensors = _run(output_dtype=output_dtype, mask="top_left")
+    g, vp, ws, bufs, tensors = _run(d=d, output_dtype=output_dtype, mask="top_left")
     first = {name: bufs[name].clone() for name in ("o", "lse", "amax_o")}
     for name in first:
         bufs[name] = torch.full_like(bufs[name], float("nan")) if bufs[name].dtype == torch.float32 else torch.zeros_like(bufs[name])
@@ -139,41 +169,260 @@ def test_sm90_fp8_is_repeatable(output_dtype):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("d,mask,output_dtype", [(64, "top_left", torch.float16), (256, "none", torch.bfloat16), (256, "bottom_right", torch.float8_e4m3fn)])
+def test_sm90_fp8_batch_invariance(d, mask, output_dtype):
+    """A sequence's O and Stats bytes are the same planned alone and placed first, last and twice in a larger batch."""
+    shape = dict(heads=(8, 2), sq=520, skv=777, d=d, mask=mask, output_dtype=output_dtype)
+    g, vp, ws, alone, _ = _run(b=1, **shape)
+    want = {name: alone[name][0].contiguous().clone() for name in ("o", "lse")}
+    g, vp, ws, bufs, _ = _run(b=5, **shape)
+    for slot in (0, 2, 4):
+        for name in ("q", "k", "v"):
+            bufs[name][slot].copy_(alone[name][0])
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    for slot in (0, 2, 4):
+        for name, value in want.items():
+            assert torch.equal(value.view(torch.uint8), bufs[name][slot].contiguous().view(torch.uint8)), (name, slot)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("d,tile_n,output_dtype", [(64, 256, torch.float8_e4m3fn), (256, 64, torch.bfloat16), (256, 128, torch.float8_e4m3fn)])
+def test_sm90_fp8_replays_across_ring_refills(d, tile_n, output_dtype):
+    """Enough keys to refill the K/V ring many times over: two executes write the same O, Stats and Amax_O bytes."""
+    from dataclasses import replace
+
+    g, vp, ws, bufs, tensors = harness._case(arch="sm90", b=2, heads=(4, 2), sq=384, skv=4096 + 77, d=d, output_dtype=output_dtype)
+    chosen = select_engine(g, _ROW)
+    g.create_execution_plan(chosen.engine_id, replace(chosen.knobs, tile_n=tile_n))
+    g.select_plan(len(g.plans) - 1)
+    g.check_support()
+    g.build_plans()
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    _check(bufs, "none")
+    first = {name: bufs[name].clone() for name in ("o", "lse", "amax_o")}
+    for name in first:
+        bufs[name] = torch.full_like(bufs[name], float("nan")) if bufs[name].dtype == torch.float32 else torch.zeros_like(bufs[name])
+        vp[tensors[name]] = bufs[name]
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    for name, value in first.items():
+        assert torch.equal(value.view(torch.uint8), bufs[name].view(torch.uint8)), name
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("d,output_dtype", [(64, torch.bfloat16), (128, torch.bfloat16), (256, torch.bfloat16), (256, torch.float8_e4m3fn)])
+def test_sm90_fp8_fallback_plan_builds(d, output_dtype):
+    """A FALLBACK-only caller gets the row with a KV tile its head pair and O dtype admit, and the plan builds and computes."""
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd import engines, heuristics
+
+    g, vp, ws, bufs, _ = harness._case(arch="sm90", d=d, output_dtype=output_dtype)
+    facts = g._facts_for(ga.analyze)
+    offered = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()
+    plans = [p for p in heuristics.recommend("FALLBACK", facts, offered) if p.engine_id == offered[_ROW]]
+    assert plans, "FALLBACK offers no SM90 FP8 plan"
+    spec = next(s for s in engines.ENGINE_SPECS if s.name == _ROW)
+    assert engines.mismatch(spec.capabilities, facts, plans[0].knobs) is None
+    g.create_execution_plan(plans[0].engine_id, plans[0].knobs)
+    g.select_plan(len(g.plans) - 1)
+    g.check_support()
+    g.build_plans()
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    _check(bufs, "none")
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("mask", ["none", "top_left", "bottom_right"])
+def test_sm90_fp8_thd_matches_dense(mask, output_dtype):
+    """Packed (THD) Q/K/V/O at D128 write the dense run's O bytes, sequence by sequence."""
+    shape = dict(b=3, heads=(4, 2), sq=200, skv=333, mask=mask, output_dtype=output_dtype)
+    _, _, _, dense, _ = _run(**shape)
+    _, _, _, packed, _ = _run(thd=True, **shape)
+    got = packed["o"].view(3, 200, 4, 128).transpose(1, 2)
+    assert torch.equal(dense["o"].contiguous().view(torch.uint8), got.contiguous().view(torch.uint8))
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("mask", ["none", "top_left", "bottom_right"])
+def test_sm90_fp8_lengths_match_reference(mask, output_dtype):
+    """Dense Q/K/V with per-sequence lengths at D128: each sequence's live rows match the reference on that sequence alone,
+    with NaN in the K/V padding past each length."""
+    lens_q, lens_kv = [200, 77, 1], [333, 100, 150]
+    g, vp, ws, bufs, _ = harness._case(
+        arch="sm90", sdpa_kwargs=_CAUSAL[mask], b=3, heads=(4, 2), sq=200, skv=333, output_dtype=output_dtype, seq_lens=(lens_q, lens_kv)
+    )
+    assert g.get_plan_name_at_index(g._plan_index).startswith(_ROW)
+    for i, skv in enumerate(lens_kv):
+        for name in ("k", "v"):
+            bufs[name][i, :, skv:].view(torch.uint8).fill_(0x7F)
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    for i, (sq, skv) in enumerate(zip(lens_q, lens_kv)):
+        one = {name: bufs[name][i : i + 1, :, : (sq if name in ("q", "o", "lse") else skv)] for name in ("q", "k", "v", "o", "lse")}
+        one.update({name: bufs[name] for name in ("descale_q", "descale_k", "descale_v", "descale_s", "scale_s", "scale_o")})
+        ref, stats, _ = _reference(one, mask)
+        atol = 0.03
+        if output_dtype == torch.float8_e4m3fn:
+            atol = max(atol, 3.0 * (ref - ref.to(output_dtype).float()).abs().max().item())
+        torch.testing.assert_close(one["o"].float(), ref, atol=atol, rtol=0.03)
+        torch.testing.assert_close(one["lse"], stats, atol=0.01, rtol=0.01)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("page_size", [8, 64, 128, 512])
+@pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("mask", ["none", "top_left", "bottom_right"])
+def test_sm90_fp8_paged_matches_reference(page_size, output_dtype, mask):
+    """Dense Q over D128 paged K/V scattered through a NaN-filled pool: each sequence's rows match the reference on its
+    own gathered K/V, including a ragged last page, and a replay writes the same O / Stats / Amax_O bytes."""
+    lens_q, lens_kv = [200, 77, 1], [333, 100, 150]
+    g, vp, ws, bufs, _ = harness._case(
+        arch="sm90", sdpa_kwargs=_CAUSAL[mask], b=3, heads=(4, 2), sq=200, skv=333, output_dtype=output_dtype, seq_lens=(lens_q, lens_kv), page_size=page_size
+    )
+    assert g.get_plan_name_at_index(g._plan_index).startswith(_ROW)
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    first = {name: bufs[name].clone() for name in ("o", "lse", "amax_o")}
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    for name, value in first.items():
+        assert torch.equal(value.view(torch.uint8), bufs[name].view(torch.uint8)), f"{name} bytes differ on replay"
+    for i, (sq, skv) in enumerate(zip(lens_q, lens_kv)):
+        one = {name: bufs[name][i : i + 1, :, : (sq if name in ("q", "o", "lse") else skv)] for name in ("q", "k", "v", "o", "lse")}
+        one.update({name: bufs[name] for name in ("descale_q", "descale_k", "descale_v", "descale_s", "scale_s", "scale_o")})
+        ref, stats, _ = _reference(one, mask)
+        atol = 0.03
+        if output_dtype == torch.float8_e4m3fn:
+            atol = max(atol, 3.0 * (ref - ref.to(output_dtype).float()).abs().max().item())
+        torch.testing.assert_close(one["o"].float(), ref, atol=atol, rtol=0.03)
+        torch.testing.assert_close(one["lse"], stats, atol=0.01, rtol=0.01)
+
+
+@pytest.mark.L0
+def test_sm90_fp8_paged_declines_a_page_no_tile_fits():
+    """A 192-token page neither divides nor is a multiple of the 128- or 256-key tile, so the row has no plan for it."""
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="fit no KV tile"):
+        harness._case(arch="sm90", b=2, heads=(4, 2), sq=128, skv=384, page_size=192)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("origins", [False, True])
+def test_sm90_fp8_thd_workspace_reserves_metadata_before_scales(origins):
+    """The THD setup writes its metadata and tensor maps from byte 0, so the unused-amax / identity-scale words start
+    after them and the reported workspace covers both regions (compact maps, and the per-port origin form)."""
+    from cudnn.api_base import ws_align
+    from cudnn.sdpa.fwd.config_sm90 import thd_meta_words
+
+    api = _adapter(b=3, thd=True, tile_m=128)
+    assert api.check_support()
+    api._thd_origin_specs = (None,) * 5 if origins else None
+    meta = thd_meta_words(3, origins) * 4
+    quant = api._prepared_quant_offset()
+    assert quant >= ws_align(meta), f"quant words at {quant} overlap {meta} metadata bytes"
+    assert api.scratch_workspace_bytes() >= quant + 8
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_sm90_fp8_thd_stays_inside_its_workspace(output_dtype):
+    """A THD graph run on a workspace of exactly get_workspace_size() bytes leaves the bytes after it untouched and
+    writes the dense run's O."""
+    shape = dict(b=3, heads=(4, 2), sq=200, skv=333, output_dtype=output_dtype)
+    _, _, _, dense, _ = _run(**shape)
+    g, vp, _, packed, _ = harness._case(arch="sm90", thd=True, **shape)
+    size = g.get_workspace_size()
+    arena = torch.full((size + 4096,), 0xA5, dtype=torch.uint8, device="cuda")
+    g.execute(vp, arena[:size])
+    torch.cuda.synchronize()
+    assert torch.all(arena[size:] == 0xA5), f"THD plan wrote past its {size}-byte workspace"
+    got = packed["o"].view(3, 200, 4, 128).transpose(1, 2)
+    assert torch.equal(dense["o"].contiguous().view(torch.uint8), got.contiguous().view(torch.uint8))
+
+
+@pytest.mark.L0
+def test_sm90_fp8_standalone_paged_reads_both_tables():
+    """The standalone adapter forwards distinct K and V page tables: V reads its own pages, not K's."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
+
+    torch.manual_seed(0)
+    b, h, hk, sq, page, blocks, d = 2, 4, 2, 128, 64, 4, 128
+    skv = page * blocks
+    pool = b * blocks
+    q = (torch.randn(b, sq, h, d, device="cuda") * 0.5).to(torch.float8_e4m3fn).transpose(1, 2)
+    k = (torch.randn(pool, hk, page, d, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    v = (torch.randn(pool, hk, page, d, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    perm = torch.randperm(pool, device="cuda").to(torch.int32)
+    kt = perm.view(b, 1, blocks, 1).contiguous()
+    vt = perm.flip(0).view(b, 1, blocks, 1).contiguous()
+    o = torch.empty(b, sq, h, d, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+    api = SdpaFwdDslSm90(q, k, v, o, pertensor_fp8=True, tile_m=128, seq_kv_lens_present=True, paged_page_size=page, paged_max_seq_len_kv=skv)
+    assert api.check_support()
+    api.compile()
+    kl = torch.full((b,), skv, dtype=torch.int32, device="cuda")
+    ws = torch.empty(max(1, api.scratch_workspace_bytes()), dtype=torch.uint8, device="cuda")
+    one = torch.ones(1, dtype=torch.float32, device="cuda")
+    scales = {name: one for name in ("descale_q", "descale_k", "descale_v", "descale_s", "scale_s", "scale_o")}
+    api.execute(q, k, v, o, seq_kv_lens=kl, block_table=kt, block_table_v=vt, workspace=ws, **scales)
+    torch.cuda.synchronize()
+
+    def gather(pool_t, table):
+        return pool_t[table.view(b, blocks).long()].transpose(1, 2).reshape(b, hk, skv, d).float().repeat_interleave(h // hk, 1)
+
+    scores = q.float() @ gather(k, kt).transpose(-1, -2) / math.sqrt(d)
+    ref = scores.softmax(-1) @ gather(v, vt)
+    torch.testing.assert_close(o.float(), ref, atol=0.03, rtol=0.03)
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("output_dtype,first", [(torch.bfloat16, True), (torch.float8_e4m3fn, False)])
-def test_sm90_fp8_placement(output_dtype, first):
+@pytest.mark.parametrize("d", [64, 128, 256])
+def test_sm90_fp8_placement(d, output_dtype, first):
     """A half O has no backend plan on SM90, so the row leads it; an FP8 O stays behind the backend."""
     from cudnn.sdpa.fwd import engines, placement
     from cudnn.sdpa import graph_analyzer as ga
 
-    g, _, _, _, _ = harness._case(arch="sm90", output_dtype=output_dtype)
+    g, _, _, _, _ = harness._case(arch="sm90", output_dtype=output_dtype, d=d)
     spec = next(s for s in engines.ENGINE_SPECS if s.name == _ROW)
     verdict = placement.place(spec, g._facts_for(ga.analyze), None)
     assert verdict == (placement.LEAD if first else placement.TRAIL)
 
 
-def _adapter(d=128, **kw):
+def _adapter(d=128, b=2, **kw):
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
 
-    b, h, s = 2, 4, 256
+    h, s = 4, 256
     q, k, v = (torch.empty(b, s, h, d, device="cuda", dtype=torch.float8_e4m3fn).transpose(1, 2) for _ in range(3))
     o = torch.empty(b, s, h, d, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
     return SdpaFwdDslSm90(q, k, v, o, pertensor_fp8=True, **kw)
 
 
 @pytest.mark.L0
-def test_sm90_fp8_adapter_admits_d128():
-    api = _adapter()
+@pytest.mark.parametrize("d,kv_tile", [(64, 256), (128, 256), (256, 64)])
+def test_sm90_fp8_adapter_admits(d, kv_tile):
+    api = _adapter(d=d)
     assert api.check_support()
-    assert api._prepared_fp8 and api.params.kv_tile == 256 and not api.params.intra_wg_overlap
+    assert api._prepared_fp8 and api.params.kv_tile == kv_tile and not api.params.intra_wg_overlap
+
+
+@pytest.mark.L0
+def test_sm90_fp8_adapter_declines_wide_d256_tile_with_half_o():
+    with pytest.raises(NotImplementedError, match="D256"):
+        _adapter(d=256, tile_n=128).check_support()
 
 
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "kw",
     [
-        dict(seq_q_lens_present=True, seq_kv_lens_present=True),
+        dict(d=256, seq_q_lens_present=True, seq_kv_lens_present=True),
         dict(has_sink=True),
-        dict(d=64),
+        dict(d=192),
         dict(is_causal=True, window_size_left=64),
     ],
 )
