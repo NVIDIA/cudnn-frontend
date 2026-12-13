@@ -67,7 +67,7 @@ def _widen_kernel(a: cute.Tensor, out: cute.Tensor, rows: Int32, pdl: cutlass.Co
             cute.autovec_copy(wide, dst)
 
 
-_widen_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_widen_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
