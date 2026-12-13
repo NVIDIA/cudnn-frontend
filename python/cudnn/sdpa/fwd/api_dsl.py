@@ -2171,6 +2171,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         heuristics' default (``select_d128_auto_cga``). check_support admits at this width too."""
         if self.cga is not None or self.flavor != _SM100_DECODE_FLAVOR or self._fp8 or self._device_cc == (10, 7):
             return self.cga
+        if self.paged and self.paged_page_size in (1, 2, 4) and not self.batch_invariant:
+            # The two-CTA body has no gather stage: pages below one TMA box run on the one-CTA tile.
+            return 1
         from cudnn.sdpa.fwd.heuristics import select_d128_auto_cga
 
         g = int(self.q_desc.shape[1]) // int(self.k_desc.shape[1])
@@ -4248,6 +4251,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 not self._fp8_swap_ab_leg(),
                 "SWAP_AB requires per-tensor FP8 SM100 D64 paged, SM107 D128 paged (group packed) or SM100/SM103/SM107 D128 dense decode, CGA1 and supported query geometry, without extra epilogues",
             )
+        if self.paged and self.paged_page_size in (1, 2, 4) and not self.batch_invariant:
+            reason = self._small_page_decline()
+            self._not_implemented_error_if(reason is not None, reason or "")
         if self.cluster_reduce:
             reason = self._cluster_reduce_decline()
             self._not_implemented_error_if(reason is not None, reason or "")
@@ -4255,6 +4261,22 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         self._is_supported = True
         self._logger.debug("check_support completed successfully")
         return True
+
+    def _small_page_decline(self) -> Optional[str]:
+        """Why this plan's resolved body cannot gather pages of 1 / 2 / 4 keys outside the batch-invariant class, or None.
+
+        The swap-AB decode tile predicates its gather per column. The half single-Q gather copies whole 128-element rows,
+        so it needs the exact D128/V128 FP16 / BF16 row at one CTA (the single-Q contract's own check on the graph path)."""
+        if self._device_cc not in ((10, 0), (10, 3)):
+            return "pages of 1 / 2 / 4 keys outside the batch-invariant class are served on SM100 / SM103 only"
+        quantized = self._fp8 or self._low_bit_kv
+        if not quantized and self._decode_q_tile() > 0:
+            return None
+        if quantized or (self.head_dim_qk, self.head_dim_v) != (128, 128):
+            return "pages of 1 / 2 / 4 keys: the half single-Q gather serves exact D128/V128 FP16 / BF16 K/V only"
+        if self._standalone_cga(self.s_q_max) not in (None, 1):
+            return "pages of 1 / 2 / 4 keys: the half single-Q gather runs at TILE_CGA_M=1 only"
+        return None
 
     def _cluster_reduce_decline(self) -> Optional[str]:
         """Why this plan cannot reduce its split partials inside the launch (``cluster_reduce``), or None.

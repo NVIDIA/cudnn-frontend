@@ -767,8 +767,10 @@ def test_paged_graph_small_pages_sweep(page, case):
     _check_small_pages(page, case)
 
 
-def _small_page_graph(q_gpu, k_pool, v_pool, bt, lens, page, s_q):
-    """The bottom-right causal graph over NHD pools of ``page``-key pages laid out by ``bt``; returns (graph, variant pack, O)."""
+def _small_page_graph(q_gpu, k_pool, v_pool, bt, lens, page, s_q, bt_v=None):
+    """The bottom-right causal graph over NHD pools of ``page``-key pages laid out by ``bt`` (V by ``bt_v`` when given); returns
+    (graph, variant pack, O)."""
+    bt_v = bt if bt_v is None else bt_v
     import cudnn
     import cudnn.sdpa  # noqa: F401
 
@@ -778,7 +780,7 @@ def _small_page_graph(q_gpu, k_pool, v_pool, bt, lens, page, s_q):
     slq = torch.full((B, 1, 1, 1), s_q, dtype=torch.int32, device="cuda")
     slk = torch.tensor(lens, dtype=torch.int32, device="cuda").view(B, 1, 1, 1)
     g = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
-    q, k, v, tk, tv = g.tensor_like(q_gpu), g.tensor_like(k_c), g.tensor_like(v_c), g.tensor_like(bt), g.tensor_like(bt)
+    q, k, v, tk, tv = g.tensor_like(q_gpu), g.tensor_like(k_c), g.tensor_like(v_c), g.tensor_like(bt), g.tensor_like(bt_v)
     sq_t, sk_t = g.tensor_like(slq), g.tensor_like(slk)
     o, _ = g.sdpa(
         name="sdpa",
@@ -800,7 +802,7 @@ def _small_page_graph(q_gpu, k_pool, v_pool, bt, lens, page, s_q):
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
-    return g, {q: q_gpu, k: k_c, v: v_c, tk: bt, tv: bt, sq_t: slq, sk_t: slk, o: o_gpu}, o_gpu
+    return g, {q: q_gpu, k: k_c, v: v_c, tk: bt, tv: bt_v, sq_t: slq, sk_t: slk, o: o_gpu}, o_gpu
 
 
 def _execute(g, vp, o, index):
@@ -815,7 +817,8 @@ def _execute(g, vp, o, index):
 
 def _small_page_pair(d, page, s_q, lens, H=32, KH=8):
     """The same requests over page-16 pools and over ``page``-key pools holding the same K / V rows in shuffled pages; the
-    table slots past each request's pages point at NaN pages. Returns the page-16 and small-page (graph, pack, O)."""
+    table slots past each request's pages point at NaN pages. K and V pages are shuffled independently and bound through
+    their own tables. Returns the page-16 and small-page (graph, pack, O)."""
     torch.manual_seed(0)
     B, big = len(lens), 16
     pages16 = -(-max(lens) // big)
@@ -825,15 +828,18 @@ def _small_page_pair(d, page, s_q, lens, H=32, KH=8):
     bt16 = torch.arange(B * pages16, device="cuda", dtype=torch.int32).view(B, 1, pages16, 1)
     per, spare = big // page, 7
     n_small = B * pages16 * per
-    perm = torch.randperm(n_small + spare, device="cuda")
     k_small = torch.full((n_small + spare, page, KH, d), float("nan"), device="cuda", dtype=torch.bfloat16)
     v_small = torch.full_like(k_small, float("nan"))
-    k_small[perm[:n_small]] = k16.reshape(-1, page, KH, d)
-    v_small[perm[:n_small]] = v16.reshape(-1, page, KH, d)
-    bt_small = perm[:n_small].to(torch.int32).view(B, 1, pages16 * per, 1).contiguous()
-    for b, n in enumerate(lens):
-        bt_small[b, 0, -(-n // page) :, 0] = perm[n_small + b % spare].to(torch.int32)
-    return _small_page_graph(q_gpu, k16, v16, bt16, lens, big, s_q), _small_page_graph(q_gpu, k_small, v_small, bt_small, lens, page, s_q)
+    tables = []
+    for small, big_pool in ((k_small, k16), (v_small, v16)):
+        perm = torch.randperm(n_small + spare, device="cuda")
+        small[perm[:n_small]] = big_pool.reshape(-1, page, KH, d)
+        table = perm[:n_small].to(torch.int32).view(B, 1, pages16 * per, 1).contiguous()
+        for b, n in enumerate(lens):
+            table[b, 0, -(-n // page) :, 0] = perm[n_small + b % spare].to(torch.int32)
+        tables.append(table)
+    small = _small_page_graph(q_gpu, k_small, v_small, tables[0], lens, page, s_q, bt_v=tables[1])
+    return _small_page_graph(q_gpu, k16, v16, bt16, lens, big, s_q), small
 
 
 def _check_small_page_bytes(d, page, s_q):
@@ -868,6 +874,37 @@ def test_paged_graph_small_pages_keep_the_page16_bytes(d):
 def test_paged_graph_small_pages_keep_the_page16_bytes_sweep(d, page, s_q):
     """Pages of 2 and 4 keys, and prefill-shaped rows on the single-Q body."""
     _check_small_page_bytes(d, page, s_q)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("page", [1, 2, 4])
+def test_paged_adapter_small_pages_single_q_needs_the_d128_row(page):
+    """Standalone planning outside the batch-invariant class: the half single-Q gather copies whole 128-element rows at one
+    CTA, so a narrower head and an explicit two-CTA width decline at pages of 1 / 2 / 4 keys; exact D128 is the control."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+
+    B, H, KH, s_q, pages = 2, 8, 8, 64, 16
+
+    def _api(d, **kw):
+        q = torch.empty(B, s_q, H, d, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+        pool = torch.empty(B * pages, page, KH, d, device="cuda", dtype=torch.bfloat16).permute(0, 2, 1, 3)
+        return SdpaFwdDslSm100(
+            sample_q=q,
+            sample_k=pool,
+            sample_v=pool,
+            sample_o=torch.empty_like(q),
+            seq_kv_lens_present=True,
+            seq_q_lens_present=True,
+            paged_page_size=page,
+            paged_max_seq_len_kv=pages * page,
+            **kw,
+        )
+
+    assert _api(128).check_support()
+    with pytest.raises(NotImplementedError, match="D128/V128"):
+        _api(96).check_support()
+    with pytest.raises(NotImplementedError, match="TILE_CGA_M"):
+        _api(128, cga=2).check_support()
 
 
 @pytest.mark.L0
