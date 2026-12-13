@@ -12,7 +12,7 @@ import torch
 import cudnn
 
 from determinism_utils import assert_bitwise, assert_replays, snapshot
-from test_frost_conv_wgrad import DTYPES, prepare, reference, requires_dense_cutedsl, requires_wgrad_gpu
+from test_frost_conv_wgrad import DTYPES, prepare, reference, requires_dense_cutedsl, requires_wgrad_gpu, torch_on_handle_stream  # noqa: F401 (fixture)
 
 pytestmark = [pytest.mark.L0, requires_dense_cutedsl, requires_wgrad_gpu]
 
@@ -20,6 +20,7 @@ pytestmark = [pytest.mark.L0, requires_dense_cutedsl, requires_wgrad_gpu]
 @pytest.mark.parametrize("dtype", DTYPES, ids=lambda dt: "in-" + str(dt).removeprefix("torch."))
 @pytest.mark.parametrize("output_dtype", DTYPES, ids=lambda dt: "out-" + str(dt).removeprefix("torch."))
 @pytest.mark.parametrize("group", (1, 2))
+@pytest.mark.usefixtures("torch_on_handle_stream")
 def test_frost_wgrad_replay(monkeypatch, cudnn_handle, dtype, output_dtype, group):
     # Multiple reduction-ring wraps, partial K/C tiles, and multiple persistent
     # work items. Preserve quantized input payloads across fresh allocations.
