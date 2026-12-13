@@ -42,16 +42,16 @@ Algorithm overview (per chunk c, iterated c = compute_end-1 .. write_start):
 
 SMEM layout (stage counts live in gdn2_bprop_config.py and the kernel cfg; sizes at DK = DV = 128, bf16 io, fp32 Gate):
   Buffer                       Size (B)  Stages
-  Q / K / Beta (raw)           3 x 4096       2
-  dO (raw)                         4096       2
-  Gate (raw)                       8192       2
-  K decay / K inv / Q decay    3 x 4096       2
-  decay scale                       512       2
+  Q / K / Beta (raw)           3 x 4096       4
+  dO (raw)                         4096       4
+  Gate (raw)                       8192       4
+  K decay / K inv / Q decay    3 x 4096       4
+  decay scale                       512       4
   T_inv / A (intermediate)         2560       2    <-- five BT x BT tiles per stage, as the bprop
-  sub-bank fill                   17408       1    <-- 1024 B plus two operand rings keeps the high group at 128 KB; holds the
-                                                      steep scratch (STEEP_FAST / STEEP_EXACT): KK / A corrections 2 x 2048,
-                                                      last-token decay factors 2 x 512, ballot words 2 x 16 + 2 x 16, k inverse
-                                                      norms 64
+  sub-bank fill                   33792       1    <-- 1024 B plus two operand rings keeps the high group at 128 KB; holds the
+                                                      steep scratch (STEEP_FAST / STEEP_EXACT): KK / A corrections 4 x 2048,
+                                                      last-token decay factors 4 x 512, ballot words 4 x 16 + 4 x 16, k inverse
+                                                      norms 2 x 64
   scheduler ticket ring               4       8    <-- next-tile publish ring
 
 TMEM layout (512 columns allocated):
@@ -64,9 +64,9 @@ TMEM layout (512 columns allocated):
   -dY input                 8
 
 Warp assignments (16 warps = 512 threads):
-  warps 0-3     : compute group 0 - Gate prefix scan, decay operands, Beta guard
+  warps 0-3     : compute group 0 - Gate prefix scan, decay operands, Beta guard, for the chunks of even serial
   warps 4-7     : compute group 1 - dstate seed, dU / -dY stagings, dstate capture, d_initial_state store
-  warps 8-11    : exit after init
+  warps 8-11    : compute group 0, second copy - the same work for the chunks of odd serial
   warp  12      : register-MMA warp - KK and T_inv
   warp  13      : MMA warp       - every tcgen05 GEMM; TMEM lifecycle
   warp  14      : TMA load warp  - loads Q, K, Gate, Beta, dO
@@ -208,9 +208,9 @@ def make_bars(cfg) -> Gdn2BpropSummaryBars:
         mb_dstate0_acc_stored=MBarrier(alloc(1), try_wait=True, stages=1, init_count=CG1, producer=Producer.THREAD),
         mb_tmem_done=MBarrier(alloc(1), try_wait=True, stages=1, init_count=CG1, producer=Producer.THREAD),
         mb_scheduler_ready=MBarrier(alloc(cfg.scheduler_stages), try_wait=True, stages=cfg.scheduler_stages, init_count=1, producer=Producer.THREAD),
-        # scheduler consumers: CG0 x4 + CG1 x4 + register MMA + tcgen05 + epilogue
+        # scheduler consumers: CG0 x8 + CG1 x4 + register MMA + tcgen05 + epilogue
         mb_scheduler_done=MBarrier(
-            alloc(cfg.scheduler_stages), try_wait=True, stages=cfg.scheduler_stages, init_count=11 * cfg.threads_per_warp, producer=Producer.THREAD
+            alloc(cfg.scheduler_stages), try_wait=True, stages=cfg.scheduler_stages, init_count=15 * cfg.threads_per_warp, producer=Producer.THREAD
         ),
     )
 
@@ -907,6 +907,7 @@ def tmaldg_warp(
 @cute.jit
 def compute0_warp_group(
     cfg,
+    cg0_group: cutlass.Constexpr[int],
     total_tiles,
     bidx,
     num_ctas,
@@ -937,13 +938,16 @@ def compute0_warp_group(
     bars,
     rz,
 ) -> None:
-    """WG0 warp role (warps 0-3): the gate prefix scan and the decay / restore operands in tcgen05 SMEM for every chunk."""
+    """WG0 warp role (warps 0-3 as group 0, warps 8-11 as group 1): the gate prefix scan and the decay / restore operands in tcgen05
+    SMEM for the chunks whose serial has the group's parity."""
     nvvm.setmaxregister(
         cfg.num_regs_compute_group_0,
         nvvm.SetMaxRegisterAction.INCREASE if cfg.num_regs_compute_group_0 >= 65536 // cfg.threads_per_cta else nvvm.SetMaxRegisterAction.DECREASE,
     )
     elect_one = nvvm.elect_sync()
-    cg0_warp = warp_idx - cfg.compute_group_0_warp_ids[0]
+    cg0_warp = warp_idx - (cfg.compute_group_0_warp_ids[0] if cutlass.const_expr(cg0_group == 0) else cfg.compute_group_0b_warp_ids[0])
+    cg0_sync_id = cfg.cg0_sync_barrier_id if cutlass.const_expr(cg0_group == 0) else cfg.cg0_sync_barrier_id_b
+    steep_norm_base = sSteepNorm_ptr + cg0_group * cfg.b_t
     dk_halves = cutlass.const_expr(cfg.d_k // 64)
     channel_rows = cutlass.const_expr(cfg.d_k // len(cfg.compute_group_0_warp_ids))
     channel_active = cutlass.Boolean(True)
@@ -969,7 +973,8 @@ def compute0_warp_group(
                     cg0_a_log_exp = cute.math.exp2(mA_log[head_idx].to(cutlass.Float32) * LOG2_E, fastmath=True)
                 if cutlass.const_expr(mDt_bias is not None):
                     cg0_dt_bias_value = mDt_bias[head_idx, cg0_channel_dim].to(cutlass.Float32)
-        for rev_idx in cutlass.range(sk_nt, unroll=1):
+        first_rev = (cutlass.Int32(cg0_group) - gbase) & cutlass.Int32(1)
+        for rev_idx in cutlass.range(first_rev, sk_nt, 2, unroll=1):
             chunk_idx = compute_end - cutlass.Int32(1) - rev_idx
             gc = gbase + rev_idx
             chunk_idx * cfg.b_t
@@ -1011,7 +1016,7 @@ def compute0_warp_group(
                 gate_row = (sGate_ptr + raw_idx).load().to(cutlass.Float32)
                 gate_raw[row] = gate_row
             # The raw input and exchange share storage; all reads precede writes.
-            nvvm.barrier_cta_sync(cfg.cg0_sync_barrier_id, thread_count=cfg.cg0_threads)
+            nvvm.barrier_cta_sync(cg0_sync_id, thread_count=cfg.cg0_threads)
             prefix_acc, g_prefix_regs = scan_gate_prefixes(cfg, gate_raw, chunk_idx * cutlass.Int32(cfg.b_t), batch_seqlen, cg0_a_log_exp, cg0_dt_bias_value)
 
             # ---- steep channels: an in-tile log2 prefix below the steep threshold (a gate in (0, 1] never raises the
@@ -1053,7 +1058,7 @@ def compute0_warp_group(
                     (sSteepTile_ptr + decay_stage * len(cfg.compute_group_0_warp_ids) + cg0_warp).store(steep_word)
             bars.mb_decay_scale_ready[decay_stage].arrive()
 
-            nvvm.barrier_cta_sync(cfg.cg0_sync_barrier_id, thread_count=cfg.cg0_threads)
+            nvvm.barrier_cta_sync(cg0_sync_id, thread_count=cfg.cg0_threads)
             steep_any = steep_tile_mask(cfg, steep_scan_ptr)
             steep_bits = cutlass.Int32(0)
             if steep_any != 0:
@@ -1066,7 +1071,7 @@ def compute0_warp_group(
             if cutlass.const_expr(cfg.l2norm):
                 if steep_any != 0:
                     if lane_in_row_group == 0:
-                        (sSteepNorm_ptr + decay_row).store(k_inv_norm)
+                        (steep_norm_base + decay_row).store(k_inv_norm)
             q_stage_norm = q_inv_norm * scale
 
             # ---- Beta guard ----------------------------------------------------------
@@ -1146,10 +1151,10 @@ def compute0_warp_group(
             # ---- steep key channels (common/steep_decay.py): compute exact KK / A corrections;
             # a steep tile publishes its K operands here instead of above ----
             if steep_any != 0:
-                nvvm.barrier_cta_sync(cfg.cg0_sync_barrier_id, thread_count=cfg.cg0_threads)
+                nvvm.barrier_cta_sync(cg0_sync_id, thread_count=cfg.cg0_threads)
                 steep_norm_ptr = None
                 if cutlass.const_expr(cfg.l2norm):
-                    steep_norm_ptr = sSteepNorm_ptr
+                    steep_norm_ptr = steep_norm_base
                 steep_row_corrections(
                     cfg,
                     steep_bits,
@@ -1171,7 +1176,7 @@ def compute0_warp_group(
                 nvvm.fence_proxy("async.shared", space="cta")
                 bars.mb_k_decay_inv_ready[decay_stage].arrive()
                 # the next chunk rewrites the single-copy k inverse norms: no warp leaves before all have read them
-                nvvm.barrier_cta_sync(cfg.cg0_sync_barrier_id, thread_count=cfg.cg0_threads)
+                nvvm.barrier_cta_sync(cg0_sync_id, thread_count=cfg.cg0_threads)
             nvvm.fence_proxy("async.shared", space="cta")
             bars.mb_q_decay_ready[decay_stage].arrive()
             if cutlass.const_expr(cfg.beta_guard):
@@ -1730,7 +1735,7 @@ def frost_gdn2_bprop_summary(
     scale: cutlass.Float32,
     rz_arg: cutlass.Int32,
 ) -> None:
-    """BT=16 GDN-2 backward state-summary persistent kernel body (16 warps; warps 8-11 idle past the entry sync)."""
+    """BT=16 GDN-2 backward state-summary persistent kernel body (16 warps; warps 0-3 and 8-11 alternate chunks as two compute-group-0 copies)."""
     rz = release_zero(rz_arg)
     if cutlass.const_expr(USE_PDL):
         wait_on_dependent_grids()
@@ -1769,7 +1774,7 @@ def frost_gdn2_bprop_summary(
     sBank_fill = cutlass.Array(cfg.io_dtype, cfg.bank_fill_cosize, space=SMEM, alignment=cfg.buffer_align_bytes)
     # steep key channels (common/steep_decay.py) borrow the fill, which only places the buffers after it: per decay
     # stage the KK / A corrections and the tile's ballot words, per raw stage the scan's ballot words and last-row
-    # log2 gates, and the chunk's k inverse norms
+    # log2 gates, and per compute-group-0 copy its chunk's k inverse norms
     steep_fill = sBank_fill.data_ptr().toint()
     sSteepCorr_ptr = cute.make_ptr(cutlass.Float32, steep_fill + cfg.steep_corr_offset, mem_space=SMEM, assumed_align=16)
     sSteepLast_ptr = cute.make_ptr(cutlass.Float32, steep_fill + cfg.steep_last_offset, mem_space=SMEM, assumed_align=16)
@@ -1960,6 +1965,41 @@ def frost_gdn2_bprop_summary(
     elif warp_idx >= cfg.compute_group_0_warp_ids[0] and warp_idx <= cfg.compute_group_0_warp_ids[-1]:
         compute0_warp_group(
             cfg,
+            0,
+            total_tiles,
+            bidx,
+            num_ctas,
+            cu_seqlens,
+            mWorkItems,
+            sScheduler,
+            lane_idx,
+            warp_idx,
+            scale,
+            mA_log,
+            mDt_bias,
+            sK_inv_raw,
+            sGate_raw,
+            sGate_load_ptr,
+            sK_raw,
+            sQ_raw,
+            sBeta_raw,
+            sK_decay_raw,
+            sQ_decay_raw,
+            sDecay_scale_raw,
+            sSteepScan_ptr,
+            sSteepLast_ptr,
+            sSteepTile_ptr,
+            sSteepCorr_ptr,
+            mScheduler,
+            mDstateScratch,
+            sSteepNorm_ptr,
+            bars,
+            rz,
+        )
+    elif warp_idx >= cfg.compute_group_0b_warp_ids[0] and warp_idx <= cfg.compute_group_0b_warp_ids[-1]:
+        compute0_warp_group(
+            cfg,
+            1,
             total_tiles,
             bidx,
             num_ctas,
@@ -2038,6 +2078,7 @@ class Gdn2BpropSummaryCfg:
 
     # ---- fixed constants stamped from CFG at build time ------------------------------
     compute_group_0_warp_ids: tuple = CFG.COMPUTE_GROUP_0_WARP_IDS
+    compute_group_0b_warp_ids: tuple = CFG.COMPUTE_GROUP_2_WARP_IDS
     compute_group_1_warp_ids: tuple = CFG.COMPUTE_GROUP_1_WARP_IDS
     register_mma_warp_id: int = CFG.REGISTER_MMA_WARP_ID
     tcgen05_mma_warp_id: int = CFG.TCGEN05_MMA_WARP_ID
@@ -2052,13 +2093,14 @@ class Gdn2BpropSummaryCfg:
 
     # ---- named barrier slots (ids 1-4; 0 is the CTA-wide sync) -----------------------
     cg0_sync_barrier_id: int = 1
+    cg0_sync_barrier_id_b: int = 2
     cg0_threads: int = 0
     tmem_lifecycle_barrier_id: int = 3
     tmem_user_threads: int = 0
 
     # ---- SMEM / TMEM stage counts + TMEM column offsets ------------------------------
-    smem_raw_stages: int = CFG.SMEM_RAW_STAGES
-    smem_decay_stages: int = CFG.SMEM_DECAY_STAGES
+    smem_raw_stages: int = 4
+    smem_decay_stages: int = 4
     smem_intermediate_stages: int = CFG.SMEM_INTERMEDIATE_STAGES
     intermediate_tiles: int = 5
     tmem_dstate_acc_offset: int = 0
@@ -2125,8 +2167,11 @@ def build_cfg(
         d_v=d_v,
     )
     cfg.threads_per_cta = 16 * cfg.threads_per_warp
+    assert cfg.smem_raw_stages % 2 == 0 and cfg.smem_decay_stages % 2 == 0, "each compute-group-0 copy owns the stages of its parity"
     cfg.cg0_threads = len(cfg.compute_group_0_warp_ids) * cfg.threads_per_warp
-    cfg.tmem_user_threads = (1 + len(cfg.compute_group_1_warp_ids) + len(cfg.compute_group_0_warp_ids)) * cfg.threads_per_warp
+    cfg.tmem_user_threads = (
+        1 + len(cfg.compute_group_1_warp_ids) + len(cfg.compute_group_0_warp_ids) + len(cfg.compute_group_0b_warp_ids)
+    ) * cfg.threads_per_warp
 
     cfg.tmem_dstate_acc_offset = 0
     cfg.tmem_dstate_input_offset = cfg.d_k
@@ -2153,7 +2198,7 @@ def build_cfg(
     cfg.steep_scan_offset = (cfg.steep_last_offset + (cfg.smem_raw_stages * cfg.d_k if steep else 1) * 4 + 15) // 16 * 16
     cfg.steep_tile_offset = (cfg.steep_scan_offset + (cfg.smem_raw_stages * scan_warps if steep else 1) * 4 + 15) // 16 * 16
     cfg.steep_norm_offset = (cfg.steep_tile_offset + (cfg.smem_decay_stages * scan_warps if steep else 1) * 4 + 15) // 16 * 16
-    steep_bytes = (cfg.steep_norm_offset + (cfg.b_t if steep else 1) * 4 + 15) // 16 * 16
+    steep_bytes = (cfg.steep_norm_offset + (2 * cfg.b_t if steep else 1) * 4 + 15) // 16 * 16
     assert steep_bytes <= cfg.bank_fill_cosize * (io_dtype.width // 8), f"steep scratch of {steep_bytes} B exceeds the bank fill"
     cfg.decay_scale_cosize = cfg.smem_decay_stages * cfg.d_k
     cfg.intermediate_cosize = cfg.smem_intermediate_stages * cfg.intermediate_tiles * cfg.b_t * cfg.b_t

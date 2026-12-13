@@ -138,12 +138,14 @@ def _code_lines(src):
 
 
 _BI_BRANCH = re.compile(r"^(\s*)(?:el)?if cutlass\.const_expr\((?:BI(?:\)| and )|KEY_MASK\)|GATHER\)|GATHER_FENCE\))")
+# ``not BI or ...`` holds whenever BI is false: its body is the arm both arches compile.
+_NOT_BI_BRANCH = re.compile(r"^(\s*)if cutlass\.const_expr\(not BI or ")
 
 
 def _without_bi_branches(src):
     """The SM100 body with the batch-invariant class's branches taken false: every ``if cutlass.const_expr(BI...)`` body
     (and its ``key_mask`` input's ``KEY_MASK`` branches and its small-page gather stage's ``GATHER`` / ``GATHER_FENCE``
-    branches) dropped and its ``else:`` body kept, dedented. ``BI``, ``KEY_MASK`` and ``GATHER`` are compile-time constants
+    branches) dropped and its ``else:`` body kept, dedented; an ``if cutlass.const_expr(not BI or ...)`` body is kept, dedented. ``BI``, ``KEY_MASK`` and ``GATHER`` are compile-time constants
     that are false whenever the config has no ``BI`` / ``KEY_MASK`` / ``GATHER_WARPS`` field (every SM107 config), so the
     kept text is what both arches compile and stays compared line for line."""
     lines, out, i = src.splitlines(), [], 0
@@ -152,6 +154,16 @@ def _without_bi_branches(src):
         return len(ln) - len(ln.lstrip())
 
     while i < len(lines):
+        m = _NOT_BI_BRANCH.match(lines[i])
+        if m:
+            k = len(m.group(1))
+            while not lines[i].rstrip().endswith(":"):
+                i += 1
+            i += 1
+            while i < len(lines) and (not lines[i].strip() or depth(lines[i]) > k):
+                out.append(lines[i][4:])
+                i += 1
+            continue
         m = _BI_BRANCH.match(lines[i])
         if not m:
             out.append(lines[i])
@@ -260,7 +272,7 @@ def test_sm107_decode_body_matches_the_sm100_body():
                 omitted.update(range(start, node.end_lineno + 1))
             if isinstance(node, ast.FunctionDef) and node.name == "_kernel":
                 for arg in node.args.args:
-                    if arg.arg in ("final_o_tensor", "final_lse_tensor"):
+                    if arg.arg in ("final_o_tensor", "final_lse_tensor", "n_head_groups"):
                         omitted.update(range(arg.lineno, arg.end_lineno + 1))
                 tail = node.body[-1]
                 if isinstance(tail, ast.If) and ast.unparse(tail.test) == "cutlass.const_expr(final_o_tensor is not None)":
@@ -321,6 +333,15 @@ def test_sm107_decode_body_matches_the_sm100_body():
                 'BI_CT = int(getattr(CFG, "BI_CHUNK_TILES", 0))',
                 "if BI and (N_Q != 16 or TILE_O not in (128, 256)):",
                 '    raise ValueError("swap-AB batch-invariant: the 16-row tile at the D128 envelope or D256")',
+            )
+        ): "",
+        # The class's split walk (multi-chunk and persistent split CTAs), whose code is its _bi_* functions.
+        "\n".join(
+            (
+                'BI_CPC = int(getattr(CFG, "BI_CPC", 1))',
+                'BI_PERSIST = bool(getattr(CFG, "BI_PERSIST", 0))',
+                "BI_MULTI = BI and SPLIT_KV > 1 and (BI_CPC > 1 or BI_PERSIST)",
+                'BI_PERSIST_CTAS = int(getattr(CFG, "BI_PERSIST_CTAS", 0))',
             )
         ): "",
         "\n".join(

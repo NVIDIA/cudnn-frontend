@@ -141,6 +141,23 @@ def test_paged_admission_and_optional_stats():
     paging._check(bufs, 16)
 
 
+@pytest.mark.parametrize("right", [None, 512, 513])
+def test_whole_group_pack_reads_the_declared_right_bound(right):
+    """A declared right bound keeps the divisor pack in the adapter as it does in the planner, also past Q + KV, where the
+    canonical band drops it."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
+    from cudnn.sdpa.fwd.config_sm90 import packs_whole_group
+
+    b, hq, hk, sq, skv, d = 1, 12, 2, 1, 512, 256
+    q = torch.zeros(b, hq, sq, d, device="cuda", dtype=torch.bfloat16)
+    k = torch.zeros(b, hk, skv, d, device="cuda", dtype=torch.bfloat16)
+    v = torch.zeros_like(k)
+    o = torch.empty_like(q)
+    api = SdpaFwdDslSm90(q, k, v, o, pack_gqa=True, is_causal=right is not None, window_size_right=right)
+    api.check_support()
+    assert api.params.pack_whole == packs_whole_group(hq // hk, sq, d, d, bool(right))
+
+
 @pytest.mark.parametrize("dims", [(8, 8), (8, 512), (512, 8)])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
 def test_standalone_page_head_boundaries(dims, dtype):
