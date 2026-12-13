@@ -6659,7 +6659,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             self.thd and sched != SCHED_NATURAL,
             "SM90 SDPA: THD walks its live units with the natural single-tile work decoder; SCHED_LPT and SCHED_LPT_L2 are dense-only",
         )
-        right_widened = band.get("window_right") is not None
+        # The declared bound, as the planner's right_band_widening fact reads it; the canonical band drops one past Q + KV.
+        right_widened = bool(self.window_right)
         pack_whole = (
             self.pack_gqa and tile_m == _SM90_TILE_M and h_kv > 0 and h_q % h_kv == 0 and _sm90_packs_whole_group(h_q // h_kv, s_q, d_qk, d_v, right_widened)
         )
@@ -6773,8 +6774,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             )
             # The standalone adapter already serves these richer declarations
             # on the D512 envelope; only select D64 inside its native subset. The batch-invariant class keeps the
-            # three-warpgroup body.
-            self._native_d64 = why is None and not self.batch_invariant
+            # three-warpgroup body, and per-tensor FP8 the multi-Q body.
+            self._native_d64 = why is None and not self.batch_invariant and not self._fp8
         if causal_walk and D128_CAUSAL_WALK_ROUTE:
             # A plan of at most one item per CTA, or of L at least _D128_ROUTE_MAX_L, takes the one-tile record
             # (D128_CAUSAL_WALK_ROUTE) under the alignment the template reads and the CTA count compile() gives the

@@ -381,6 +381,27 @@ def test_small_part_trails_only_below_its_sm_bound(dtype):
 
 
 @pytest.mark.L0
+def test_non_bshd_trails_only_off_the_bshd_layout():
+    """Study sm90_bwd_xfer_20261212: a class in NON_BSHD_TRAILS trails on a graph whose tensors are not all BSHD-physical, and answers from
+    its entry as before on a BSHD graph."""
+    for (row, cc), classes in pt.NON_BSHD_TRAILS.items():
+        seen, led = set(), False
+        for key, entry in pt.TABLE.items():
+            if key[0] != row or key[1] != cc or key[2] != "bf16" or key[3:9] not in classes:
+                continue
+            (dims, phase, layout, mask, sink, group), s = key[3:9], 2048 + (1 if key[9] else 0)
+            assert phase.startswith("prefill") and layout == "dense" and mask in ("none", "causal_br") and not sink, key  # built below
+            f = dict(b=2, h_q=16, h_kv=16 if group == "mha" else 4, s_q=s, s_kv=s, d_qk=dims[0], d_v=dims[1], has_paged_kv=False)
+            f.update(causal=mask == "causal_br", deterministic=phase.endswith("_det"), device_cc=cc, device_sm_count=132)
+            assert pt.class_key(row, _facts(**f))[3:10] == key[3:10], key
+            assert pt.lookup(row, _facts(**f, bshd_layout=False)) is False, key
+            assert pt.lookup(row, _facts(**f)) == pt._answer(entry, _facts(**f)), key
+            seen.add(key[3:9])
+            led |= pt._answer(entry, _facts(**f))
+        assert seen == classes and led  # every gated class has an entry, and the gate flips at least one lead
+
+
+@pytest.mark.L0
 def test_lookup_builds_the_class_key_once(monkeypatch):
     """The SMALL_PART_TRAILS check and the entry match share one class key (it dominates a lookup's host cost)."""
     calls = []
