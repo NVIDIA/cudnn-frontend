@@ -976,10 +976,11 @@ class FlashAttentionDSABackwardSm90:
         class SharedStorage:
             # mbar_QdO for TMA Q/dO sync (replaces pipeline_KV piggyback)
             mbar_QdO: cute.struct.MemRange[cutlass.Int64, 2]
+            if conflict_rank:
+                sClaim: cute.struct.Align[cute.struct.MemRange[Int32, 4], 16]
             sLSE: sLSE_struct
             sdPsum: sdPsum_struct
             sValid: sValid_struct
-            sRank: sRank_struct
             sQ: sQ_struct
             sKV: sKV_struct
             sdO: sdO_struct
@@ -987,8 +988,8 @@ class FlashAttentionDSABackwardSm90:
             sdS: sdS_struct
             if emit_cli_target:
                 sCliTarget: sCliTarget_struct
-            if conflict_rank:
-                sClaim: cute.struct.Align[cute.struct.MemRange[Int32, 4], 16]
+            # After the 1024-aligned tiles, so a CLI-target D576 kernel still fits in 227 KiB.
+            sRank: sRank_struct
 
         return SharedStorage
 
@@ -1467,7 +1468,9 @@ class FlashAttentionDSABackwardSm90:
             if wg_tidx < num_valid_rows or all_rows_active:
                 kv_row = mTopkIdxs_cur[n_block * self.tile_n + wg_tidx]
             row_is_valid = kv_row >= 0 and kv_row < seqlen_kv
-            row = max(kv_row, Int32(0))
+            row = Int32(0)
+            if row_is_valid:
+                row = kv_row
             tail = _rank_tail_ptr(mdKVaccum[None, row % _RANK_BITMAP_WORDS, batch_idx], padded_seqlen_kv, self.padded_head_dim)
             wave_idx = m_block // self.q_wave_ctas
             bitmap_ptr = _rank_bitmap_ptr(tail, wave_idx, row, padded_seqlen_kv)
@@ -1565,6 +1568,8 @@ class FlashAttentionDSABackwardSm90:
         """Publish one dKV column phase of this block, then wait until lower ranks have published the next one.
 
         Rank r adds to plane r % planes after rank r - planes, so each plane chains its share of the row's selectors.
+        CLI-target rows keep slot order, so a query's copies of a row can each publish; a max keeps a late copy from
+        moving the ticket back.
         """
         if cutlass.const_expr(release_phase is not None):
             _partial_cta_sync(int(NamedBarrierBwd.DKVRelay), self.num_threads_per_warp_group)
@@ -1584,13 +1589,13 @@ class FlashAttentionDSABackwardSm90:
                 cute.arch.fence_acq_rel_gpu()
                 if (code & Int32(1)) != Int32(0):
                     ticket_ptr = _rank_ticket_ptr(tail, kv_row, release_phase, num_waves, padded_seqlen_kv)
-                    cute.arch.store(ticket_ptr, Uint32(chain_position + Int32(1)), sem="relaxed", scope="gpu")
+                    cute.arch.atomic_max(ticket_ptr, Uint32(chain_position + Int32(1)), sem="relaxed", scope="gpu")
                 if published < Uint32(chain_position):
                     _wait_relay_ticket(acquire_ptr, Uint32(chain_position))
             elif cutlass.const_expr(release_phase is not None):
                 if (code & Int32(1)) != Int32(0):
                     ticket_ptr = _rank_ticket_ptr(tail, kv_row, release_phase, num_waves, padded_seqlen_kv)
-                    cute.arch.store(ticket_ptr, Uint32(chain_position + Int32(1)), sem="release", scope="gpu")
+                    cute.arch.atomic_max(ticket_ptr, Uint32(chain_position + Int32(1)), sem="release", scope="gpu")
             else:
                 if chain_position > Int32(0):
                     ticket_ptr = _rank_ticket_ptr(tail, kv_row, acquire_phase, num_waves, padded_seqlen_kv)
