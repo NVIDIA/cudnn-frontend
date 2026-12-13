@@ -411,6 +411,16 @@ def test_sm90_fp8_adapter_admits(d, kv_tile):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("d", [64, 128, 256])
+def test_sm90_fp8_adapter_compiles_on_the_multi_q_body(d):
+    """A plain standalone FP8 plan compiles the multi-Q body at every head dim, never a half-only body."""
+    api = _adapter(d=d)
+    assert api.check_support()
+    api.compile()
+    assert api.kernel_template == "prefill_d128_f16", api.kernel_template
+
+
+@pytest.mark.L0
 def test_sm90_fp8_adapter_declines_wide_d256_tile_with_half_o():
     with pytest.raises(NotImplementedError, match="D256"):
         _adapter(d=256, tile_n=128).check_support()
