@@ -123,8 +123,8 @@ ran 1.27-1.30x (split 4-8 there; split 1 at KV 20k ran 0.79).
 
 Dense (padded, non-THD) half queries over paged K/V on the SM120 prefill body (past the 16 / 32-row decode tile) are placed by
 ``_sm120_paged_dense_q_lead`` (study sm120_paged_dense_q_20261213, RTX PRO 6000 Server, CUDA-graph replay, FROST against cuDNN
-9.24.0.43 / 9.30.0.22, eng8 / eng11 leading): bottom-right causal, equal D64 / D128 heads, pages of 16 / 32 / 64 tokens, caches
-up to 64k, and b * h_q 64-row query tiles within one wave of SMs; D128 also needs 256 query rows (shorter ran up to 1.65x).
+9.24.0.43 / 9.30.0.22, eng8 / eng11 leading): half K/V matching Q, bottom-right causal, equal D64 / D128 heads, pages of
+16 / 32 / 64 tokens, caches of 1k-64k, and b * h_q 64-row query tiles within one wave of SMs; D128 also needs 256 query rows (shorter ran up to 1.65x).
 Past one wave FROST still won most cells, but by the tile and packing the plan picks, which placement cannot see: the same
 launch-size rule read on the first proposed plan led a group-5 cell that ran unpacked on the 64-row tile at 1.15 / 1.24x.
 168-cell lattice (b 1 / 8, heads 32/8, 64/8, 32/32, 8/1, s_q 16-4096, KV 1k-32k): 36 led at geomean 0.58, worst 0.67 / 0.71;
@@ -932,10 +932,11 @@ def _sm120_paged_thd_wide_lead(facts) -> bool:
 def _sm120_paged_dense_q_lead(facts) -> bool:
     """Whether FROST leads a dense-query (padded, non-THD) paged-KV half graph on the SM120 prefill body (module docstring)."""
     if not (
-        facts.d_qk == facts.d_v
+        facts.kv_dtype == facts.dtype
+        and facts.d_qk == facts.d_v
         and facts.d_qk in SM120_PAGED_DENSE_Q_HEAD_DIMS
         and facts.page_size in SM120_PAGED_DENSE_Q_PAGES
-        and facts.s_kv <= SM120_PAGED_DENSE_Q_MAX_KV
+        and SM120_PAGED_DENSE_Q_MIN_KV <= facts.s_kv <= SM120_PAGED_DENSE_Q_MAX_KV
         and facts.causal
         and facts.bottom_right
         and facts.window_left is None
@@ -1113,7 +1114,8 @@ SM120_FP8_PAGED_THD_MIN_KV = 1024  # ... over at least this longest cache ...
 SM120_FP8_PAGED_THD_PAGES = (16, 32, 64)  # ... on these page sizes
 SM120_PAGED_DENSE_Q_HEAD_DIMS = (64, 128)  # cc 12.x half dense-query paged prefill head dims the study led ...
 SM120_PAGED_DENSE_Q_PAGES = (16, 32, 64)  # ... on these page sizes ...
-SM120_PAGED_DENSE_Q_MAX_KV = 65536  # ... up to this declared cache
+SM120_PAGED_DENSE_Q_MIN_KV = 1024  # ... over declared caches from this ...
+SM120_PAGED_DENSE_Q_MAX_KV = 65536  # ... up to this
 SM120_PAGED_DENSE_Q_D128_MIN_S_Q = 256  # d128 leads from this query length (shorter ran up to 1.65x)
 SM120_PAGED_DENSE_Q_TILE = 64  # leads while b * h_q query tiles of this many rows fit one wave of SMs
 SM120_FP8_SINK_SHORT_WINDOW = 383  # cc 12.x FP8 d64 with a sink: a left window of at most this many keys (cuDNN length) ...

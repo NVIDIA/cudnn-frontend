@@ -959,12 +959,13 @@ def test_sm100_paged_d192x128_short_prefill_trails_only_a_fast_backend_engine(mo
 @pytest.mark.L0
 def test_sm120_paged_dense_q_placement_properties():
     """SM120 dense (padded, non-THD) queries over paged half K/V past the decode tile. Every measured head dim leads somewhere, D128
-    short queries never lead, masks, pages, caches and widths outside the measured domain trail, and more batch or a smaller GPU
-    never turns a trail into a lead."""
+    short queries never lead, inputs, masks, pages, caches and widths outside the measured domain trail, more batch or a smaller GPU
+    never turns a trail into a lead, and the lead ends where the 64-row query tiles outgrow one wave."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
     spec = next(s for s in ENGINE_SPECS if s.name == _SM120)
-    paged = dict(has_paged_kv=True, padded=True, page_size=64, device_cc=(12, 0), device_sm_count=188, dtype=cudnn.data_type.BFLOAT16)
+    bf16 = cudnn.data_type.BFLOAT16
+    paged = dict(has_paged_kv=True, padded=True, page_size=64, device_cc=(12, 0), device_sm_count=188, dtype=bf16, kv_dtype=bf16)
 
     def at(**over):
         return placement.place(spec, _facts(**{**paged, **over})) == placement.LEAD
@@ -980,11 +981,15 @@ def test_sm120_paged_dense_q_placement_properties():
     assert not any(at(**{**s, "s_q": min(s["s_q"], short)}) for s in shapes), "a short d128 query leads"
     led = [s for s in shapes if at(d_qk=64, d_v=64, **s)]
     outside = (
+        dict(kv_dtype=cudnn.data_type.FP8_E4M3),
+        dict(kv_dtype=cudnn.data_type.FP8_E5M2),
+        dict(kv_dtype=None),
         dict(bottom_right=False),
         dict(causal=False, bottom_right=False),
         dict(window_left=127),
         dict(has_sink=True),
         dict(page_size=128),
+        dict(s_kv=placement.SM120_PAGED_DENSE_Q_MIN_KV - 1),
         dict(s_kv=placement.SM120_PAGED_DENSE_Q_MAX_KV + 1),
         dict(d_qk=96, d_v=96),
         dict(d_qk=128, d_v=64),
@@ -992,11 +997,16 @@ def test_sm120_paged_dense_q_placement_properties():
     for s, over in itertools.product(led, outside):
         if over == dict(bottom_right=False) and s["s_q"] == s["s_kv"]:
             continue  # a square causal mask is the same at either corner
+        if "s_kv" in over and over["s_kv"] < s["s_q"]:
+            continue
         assert not at(**{"d_qk": 64, "d_v": 64, **s, **over}), (s, over)
     for d, s in itertools.product(placement.SM120_PAGED_DENSE_Q_HEAD_DIMS, shapes):
         if not at(d_qk=d, d_v=d, **s):
             assert not at(d_qk=d, d_v=d, **{**s, "b": 2 * s["b"]}), f"d{d} {s}: more batch leads"
             assert not at(d_qk=d, d_v=d, device_sm_count=94, **s), f"d{d} {s}: a smaller GPU leads"
+    # 2 * 32 query heads * two 64-row tiles = 128 tiles: one wave on 128 SMs, two on 127.
+    edge = dict(d_qk=64, d_v=64, b=2, h_q=32, h_kv=8, s_q=128, s_kv=4096, page_size=32)
+    assert at(device_sm_count=128, **edge) and not at(device_sm_count=127, **edge)
 
 
 @pytest.mark.L0
