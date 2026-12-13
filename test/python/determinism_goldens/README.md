@@ -102,7 +102,8 @@ fixed per-tensor scales, Stats and Amax_O, bottom-right causal, GQA 8/2, on the 
 unpacked) at D64 page 16, D128 page 64 and D256 page 32. Six sequences (one empty, one single row, KV 33-3000) are built
 once as E4M3. O, Stats and Amax_O bytes replay over fresh pools; each sequence's O and Stats bytes are unchanged alone,
 packed with neighbours, reordered, duplicated, and with its pages moved to other pool slots. Pool rows no sequence owns and
-the Q capacity hold FP8 NaN; O and Stats past the packed tokens must stay untouched; inputs are checked for mutation. The
+the Q capacity hold FP8 NaN, and K and V take independent page tables. O and Stats past the packed tokens must stay untouched;
+the bound Q, pools, page tables, offsets, lengths and scales are checked for mutation after every launch. The
 float reference lives in `test_fp8_sm120_thd_paged` and its L1 sweep.
 
 | GPU | Runtime | Command (from `test/python`) | Result |

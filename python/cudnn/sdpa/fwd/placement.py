@@ -644,6 +644,7 @@ s_q 2-16 under the bottom-right diagonal, a left window allowed, no sink): LEAD 
 f5h_paged_fp8kv_place_20261130, numbers in the PR). The backend plans no s_q == 1 or d > 128 graph here.
 
 SM120 per-tensor FP8 row, THD queries over E4M3 pages (``_sm120_fp8_paged_thd``: E4M3 Q/K/V/O, longest query >= 16 rows,
+longest cache >= 1024 keys, pages of 16 / 32 / 64 tokens,
 bottom-right causal, equal head dims 64 / 128 / 256, no window, sink, right band or gate): LEAD. Measured 2026-12-12 on an RTX PRO 6000 Server Edition,
 cuDNN 9.24.0.43 and 9.30.0.22, benchmark/attention_inference/benchmark_single_attention.py (``--kv_cache_dtype fp8_e4m3
 --cudnn_total_q exact``, ``cudnn`` against ``cudnn_oss``, graph replay x10). A 72-case grid (d64 / d128 / d256, pages 16 /
@@ -1084,6 +1085,8 @@ SM120_FP8_SHORT_KV = 512  # cc 12.x per-tensor FP8 d128 prefill at or below this
 SM120_FP8_MASKFREE_SHORT_KV = 1024  # ... mask-free at or below this cache: 0.93-1.16
 SM120_FP8_PAGED_THD_HEAD_DIMS = (64, 128, 256)  # paged THD per-tensor FP8 head dims the ledger led ...
 SM120_FP8_PAGED_THD_MIN_S_Q = 16  # ... from this longest query; shorter THD batches were not measured
+SM120_FP8_PAGED_THD_MIN_KV = 1024  # ... over at least this longest cache ...
+SM120_FP8_PAGED_THD_PAGES = (16, 32, 64)  # ... on these page sizes
 SM120_FP8_SINK_SHORT_WINDOW = 383  # cc 12.x FP8 d64 with a sink: a left window of at most this many keys (cuDNN length) ...
 SM120_FP8_SINK_SHORT_WINDOW_MAX_S_Q = 4  # ... past the MTP rows trails: 96-128 ran up to 1.33x, 384 is the first measured win
 
@@ -2074,12 +2077,15 @@ def _sm120_fp8_sink_leads(facts) -> bool:
 
 
 def _sm120_fp8_paged_thd(facts) -> bool:
-    """A THD per-tensor E4M3 query (E4M3 O, longest query at least 16 rows) over E4M3 page pools under the bottom-right diagonal,
+    """A THD per-tensor E4M3 query (E4M3 O, longest query at least 16 rows, longest cache at least 1024 keys) over E4M3 pools of
+    16 / 32 / 64-token pages under the bottom-right diagonal,
     equal head dims 64 / 128 / 256, no window, sink, right band, block-scaled O or gate: the module docstring's paged THD ledger."""
     return (
         facts.thd
         and facts.has_paged_kv
         and facts.s_q >= SM120_FP8_PAGED_THD_MIN_S_Q
+        and facts.s_kv >= SM120_FP8_PAGED_THD_MIN_KV
+        and facts.page_size in SM120_FP8_PAGED_THD_PAGES
         and facts.causal
         and facts.bottom_right
         and facts.d_qk == facts.d_v
