@@ -817,6 +817,8 @@ def test_sm120_fp8_paged_thd_placement_structure():
         dict(has_epilogue_gate=True),
         dict(has_paged_kv=False),
         dict(s_q=placement.SM120_FP8_PAGED_THD_MIN_S_Q - 1),
+        dict(s_kv=placement.SM120_FP8_PAGED_THD_MIN_KV - 1),
+        dict(page_size=128),
     ):
         assert _place_sm120(_SM120_FP8, **{**thd, **over}) == placement.TRAIL, over
 

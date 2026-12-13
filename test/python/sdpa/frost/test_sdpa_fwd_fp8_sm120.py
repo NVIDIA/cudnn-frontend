@@ -1157,6 +1157,8 @@ def _run_template_tail(D, D_v, *, mask, S=256):
         one.data_ptr(),
         one.data_ptr(),
         amax_o.data_ptr(),
+        one.data_ptr(),
+        one.data_ptr(),
         None,
         None,
         None,
@@ -1350,17 +1352,18 @@ def _run_thd_fp8(
         assert not (interleaved or raw_bind or poison_pad), "paged K/V pools take the declared-rank path"
         max_pages = -(-s_kv_max // page_size)
         n_pages = batch * max_pages + 1
-        table = torch.randperm(n_pages, device=dev)[: batch * max_pages].view(batch, max_pages)
+        # K and V take independent page permutations, so a V load through the K table reads the wrong rows.
+        tables = [torch.randperm(n_pages, device=dev)[: batch * max_pages].view(batch, max_pages) for _ in range(2)]
         pools = []
-        for seqs in (k_8, v_8):
+        for seqs, table in zip((k_8, v_8), tables):
             pool = torch.full((n_pages, h_kv, page_size, D), 0x7F, dtype=torch.uint8, device=dev).view(torch.float8_e4m3fn)
             for i, s in enumerate(seqs):
                 for j in range(-(-s.shape[2] // page_size)):
                     rows = s[0, :, j * page_size : (j + 1) * page_size]
                     pool[table[i, j], :, : rows.shape[1]] = rows
             pools.append(pool)
-        table = table.to(torch.int32).view(batch, 1, max_pages, 1)
-        paged = (pools[0], pools[1], table, table.clone(), max_pages * page_size)
+        k_table, v_table = (t.to(torch.int32).view(batch, 1, max_pages, 1) for t in tables)
+        paged = (pools[0], pools[1], k_table, v_table, max_pages * page_size)
     if poison_pad:
         # Model uninitialized capacity: fp8 NaN bit patterns past the packed
         # KV tokens (real binders hand rounded-up allocations). The kernel
@@ -1608,7 +1611,8 @@ def _paged_thd_fp8_once(seqs, order, *, h_q, h_kv, D, page_size, table_seed):
     total, max_pages = sum(q_lens), max(-(-n // page_size) for n in kv_lens)
     n_pages = batch * max_pages + 3
     gen = torch.Generator(device="cpu").manual_seed(table_seed)
-    table = torch.randperm(n_pages, generator=gen)[: batch * max_pages].view(batch, max_pages).to(dev)
+    # Independent K and V page permutations: a V load through the K table reads the wrong rows.
+    tables = [torch.randperm(n_pages, generator=gen)[: batch * max_pages].view(batch, max_pages).to(dev) for _ in range(2)]
     pools = [torch.full((n_pages, h_kv, page_size, D), 0x7F, dtype=torch.uint8, device=dev).view(torch.float8_e4m3fn) for _ in range(2)]
     q_cap = max(total + 64, batch * max(max(q_lens), 1))  # the declared (B, H, S_max, D) views must fit the storage
     q_flat = torch.full((q_cap, h_q, D), 0x7F, dtype=torch.uint8, device=dev).view(torch.float8_e4m3fn)
@@ -1619,7 +1623,7 @@ def _paged_thd_fp8_once(seqs, order, *, h_q, h_kv, D, page_size, table_seed):
         q, k, v = seqs[i]
         q_flat[cu[-1] : cu[-1] + q.shape[0]] = q
         cu.append(cu[-1] + q.shape[0])
-        for pool, x in zip(pools, (k, v)):
+        for pool, table, x in zip(pools, tables, (k, v)):
             for j in range(-(-x.shape[0] // page_size)):
                 rows = x[j * page_size : (j + 1) * page_size]
                 pool[table[slot, j], :, : rows.shape[0]] = rows.transpose(0, 1)
@@ -1630,7 +1634,7 @@ def _paged_thd_fp8_once(seqs, order, *, h_q, h_kv, D, page_size, table_seed):
     q_ro, stats_ro = cu_t * h_q * D, cu_t * h_q
     sq_t = torch.tensor(q_lens, dtype=torch.int32, device=dev).view(batch, 1, 1, 1)
     skv_t = torch.tensor(kv_lens, dtype=torch.int32, device=dev).view(batch, 1, 1, 1)
-    table = table.to(torch.int32).view(batch, 1, max_pages, 1)
+    k_table, v_table = (t.to(torch.int32).view(batch, 1, max_pages, 1) for t in tables)
     amax_o = torch.zeros(1, 1, 1, 1, device=dev, dtype=torch.float32)
     scales = [torch.full((1, 1, 1, 1), x, dtype=torch.float32, device=dev) for x in (1 / 16, 1 / 16, 1 / 16, 1 / _E4M3_MAX, _E4M3_MAX, 16.0)]
 
@@ -1638,7 +1642,7 @@ def _paged_thd_fp8_once(seqs, order, *, h_q, h_kv, D, page_size, table_seed):
     tq, tk, tv = g.tensor_like(q_view), g.tensor_like(pools[0]), g.tensor_like(pools[1])
     rq, rs = g.tensor_like(q_ro), g.tensor_like(stats_ro)
     tq.set_ragged_offset(rq)
-    sq_h, skv_h, ktab, vtab = g.tensor_like(sq_t), g.tensor_like(skv_t), g.tensor_like(table), g.tensor_like(table.clone())
+    sq_h, skv_h, ktab, vtab = g.tensor_like(sq_t), g.tensor_like(skv_t), g.tensor_like(k_table), g.tensor_like(v_table)
     sc = [g.tensor_like(x) for x in scales]
     o, st, _, amx = g.sdpa_fp8(
         q=tq,
@@ -1681,15 +1685,19 @@ def _paged_thd_fp8_once(seqs, order, *, h_q, h_kv, D, page_size, table_seed):
         rs: stats_ro,
         sq_h: sq_t,
         skv_h: skv_t,
-        ktab: table,
-        vtab: table,
+        ktab: k_table,
+        vtab: v_table,
         o: o_view,
         st: stats,
         amx: amax_o,
     }
     vp.update(zip(sc, scales))
+    read_only = [q_flat, *pools, k_table, v_table, q_ro, stats_ro, sq_t, skv_t, *scales]
+    before = [x.clone() for x in read_only]
     g.execute(vp, torch.empty(max(g.get_workspace_size(), 1), device=dev, dtype=torch.uint8))
     torch.cuda.synchronize()
+    for i, (x, b) in enumerate(zip(read_only, before)):
+        assert torch.equal(x.view(torch.uint8), b.view(torch.uint8)), f"bound input {i} mutated"
     assert (o_flat[total:].view(torch.uint8) == 0x7E).all() and (stats[total:] == _THD_SENTINEL).all(), "wrote past the packed tokens"
     rows = [(o_flat[a:b].clone(), stats[a:b].clone()) for a, b in zip(cu, cu[1:])]
     assert not any(r[0].float().isnan().any() or r[1].isnan().any() for r in rows), "NaN in O or Stats"
@@ -1711,7 +1719,6 @@ def test_fp8_sm120_thd_paged_determinism(D, page_size):
 
     shapes = [(97, 1500), (1, 33), (0, 70), (256, 256), (40, 520), (129, 3000)]
     seqs = [(fp8(nq, h_q, D), fp8(nk, h_kv, D), fp8(nk, h_kv, D)) for nq, nk in shapes]
-    sources = [tuple(x.clone() for x in s) for s in seqs]
     kw = dict(h_q=h_q, h_kv=h_kv, D=D, page_size=page_size)
 
     def flat(rows, amax):
@@ -1726,8 +1733,6 @@ def test_fp8_sm120_thd_paged_determinism(D, page_size):
         rows, _ = _paged_thd_fp8_once(seqs, order, table_seed=table_seed, **kw)
         for slot, i in enumerate(order):
             assert_bitwise({"o": rows[slot][0], "s": rows[slot][1]}, {"o": base_rows[i][0], "s": base_rows[i][1]}, f"seq {i} at slot {slot} of {order}")
-    for s, src in zip(seqs, sources):
-        assert all(torch.equal(a.view(torch.uint8), b.view(torch.uint8)) for a, b in zip(s, src)), "inputs mutated"
 
 
 @pytest.mark.L0
