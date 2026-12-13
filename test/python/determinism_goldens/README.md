@@ -95,6 +95,24 @@ ordered fixup and carry no such form.
 Not covered: SM103 (declined), other SM100 SM counts (the heuristics do not apply the form there), the concurrent-load replay of the D256 suite, golden records for
 the D128 form, and equality across split counts or with the unsplit plan (not expected).
 
+### SM120 THD-Q paged-KV per-tensor FP8 forward (2026-12-12 PT)
+
+`sdpa/frost/test_sdpa_fwd_fp8_sm120.py::test_fp8_sm120_thd_paged_determinism` runs `pygraph.sdpa_fp8` with E4M3 Q/K/V/O,
+fixed per-tensor scales, Stats and Amax_O, bottom-right causal, GQA 8/2, on the pinned FP8 general tile (engine 20542, unsplit,
+unpacked) at D64 page 16, D128 page 64 and D256 page 32. Six sequences (one empty, one single row, KV 33-3000) are built
+once as E4M3. O, Stats and Amax_O bytes replay over fresh pools; each sequence's O and Stats bytes are unchanged alone,
+packed with neighbours, reordered, duplicated, and with its pages moved to other pool slots. Pool rows no sequence owns and
+the Q capacity hold FP8 NaN, and K and V take independent page tables. O and Stats past the packed tokens must stay untouched;
+the bound Q, pools, page tables, offsets, lengths and scales are checked for mutation after every launch. The
+float reference lives in `test_fp8_sm120_thd_paged` and its L1 sweep.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, CuTe DSL 4.8.0 | `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 pytest -m L0 sdpa/frost/test_sdpa_fwd_fp8_sm120.py -k thd_paged` | 4 passed (three determinism cases and the L0 reference case) |
+
+Not covered: SM121, goldens (no golden record for this path yet), Amax_O across batch changes (a batch-wide max by
+definition), and concurrent-load replay.
+
 ### SM120 THD-Q paged-KV half forward, split KV (2026-12-10 PT)
 
 `sdpa/frost/test_sdpa_fwd_paged_sm120.py::test_sm120_frost_paged_thd_split_determinism` runs the same harness with the KV
