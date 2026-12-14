@@ -9,6 +9,7 @@ convolution inputs of v (3 x 64 per head), k (3 x 128) and q (128), the beta inp
 * ``prep`` turns a call's rows into the recurrence's operands: the width-4 causal convolution with SiLU over v, k and
   q (the taps in front of a sequence's first row come from its slot's convolution state, or are zero at position 0),
   the L2 norm of every k and q row, ``beta = sigmoid(b)`` and the linear gate ``exp(-exp(A_log) softplus(a + dt_bias))``.
+  A thread of a long call walks several rows (``prep_run``), the three rows in front of each sliding along in registers.
 * ``restart`` zeroes the state pool row of every sequence at position 0, in front of the recurrence: a sequence starts
   from a zero state whatever its slot held.
 * ``conv_state`` leaves each sequence's last three convolution inputs in its slot; it runs behind ``prep`` and the recurrence.
@@ -38,8 +39,10 @@ USE_PDL = graph_pdl_default()
 
 I32, I64, F32, BF16 = cutlass.Int32, cutlass.Int64, cutlass.Float32, cutlass.BFloat16
 KEY_DIM, VALUE_DIM, STEPS, TAPS = 128, 64, 3, 4
-TOKENS = 16  # tokens of a thread block
-PREP_THREADS = TOKENS * 16  # 16 threads of 8 channels per token: a half warp reduces a 128-channel row
+TOKENS = 16  # tokens of a thread block of ``norm``
+PREP_RUNS = 4  # token runs of a thread block of ``prep``
+PREP_THREADS = PREP_RUNS * 16  # 16 threads of 8 channels per run: a half warp reduces a 128-channel row
+MAX_RUN = 8  # the most rows a thread walks in ``prep``
 NORM_THREADS = TOKENS * 8  # 8 threads of 8 channels per token: a quarter warp reduces a head's 64 channels
 STATE_THREADS = 16
 RESTART_THREADS = VALUE_DIM  # one thread per row of a head's state
@@ -224,6 +227,7 @@ def frost_gdp_block_prep(
     total: I32,
     n_seqs: I32,
     n_pool: I32,
+    run: I32,
 ) -> None:
     if cutlass.const_expr(USE_PDL):
         wait_on_dependent_grids()
@@ -233,64 +237,89 @@ def frost_gdp_block_prep(
     tidx = I32(cute.arch.thread_idx()[0])
     tile, cb, _ = cute.arch.block_idx()
     lane = tidx & I32(15)
-    at = I32(tile) * I32(TOKENS) + (tidx >> I32(4))
-    live = at < total
-    token = at if live else total - I32(1)
-    seq = sequence_of(token, mCu, n_seqs)
-    local = token - I32(mCu[seq])
-    slot = I64(mIdx[seq])
-    held = (I64(mPos[seq]) > I64(0)) and (slot >= I64(0)) and (slot < I64(n_pool))
+    first = (I32(tile) * I32(PREP_RUNS) + (tidx >> I32(4))) * run
     row_bytes = I64(mX.stride[0]) * I64(2)
-    a_row = mX.iterator.toint() + I64(token) * row_bytes
     if I32(cb) < I32(conv_dim // KEY_DIM):
         c0 = I32(cb) * I32(KEY_DIM) + lane * I32(8)
-        a_x = a_row + I64(gate_dim + c0) * I64(2)
-        a_state = mConvState.iterator.toint() + ((slot if held else I64(0)) * I64(mConvState.stride[0]) + I64(c0)) * I64(2)
-        weights = []
+        a_column = mX.iterator.toint() + I64(gate_dim + c0) * I64(2)
+        a_pool = mConvState.iterator.toint() + I64(c0) * I64(2)
+        state_bytes = I64(mConvState.stride[1]) * I64(2)
+        packed = []  # the weights stay packed between rows: fewer registers, more thread blocks at once
         for piece in cutlass.range_constexpr(4):
-            weights += load8(mConvW.iterator.toint() + (I64(c0) * I64(TAPS) + I64(8 * piece)) * I64(2))
-        acc = [F32(0.0)] * 8
-        for tap in cutlass.range_constexpr(TAPS):
-            back = local - I32(TAPS - 1 - tap)  # the row of the tap in the call's rows of the sequence
-            in_call = (back >= I32(0)) and (token >= I32(TAPS - 1 - tap))  # offsets that do not partition the rows read no row in front of the call
-            a_held = a_state + I64(local + I32(tap)) * I64(mConvState.stride[1]) * I64(2)
-            a_tap = (a_x - I64(TAPS - 1 - tap) * row_bytes) if in_call else (a_held if held else a_x)
-            rows = load8(a_tap)
+            packed += ld_global_v4(mConvW.iterator.toint() + (I64(c0) * I64(TAPS) + I64(8 * piece)) * I64(2), I32)
+        start = I32(0)
+        bound = I32(0)
+        e0, e1, e2, e3 = I32(0), I32(0), I32(0), I32(0)
+        m0, m1, m2, m3 = I32(0), I32(0), I32(0), I32(0)
+        l0, l1, l2, l3 = I32(0), I32(0), I32(0), I32(0)
+        last = total - I32(1)
+        for j in cutlass.range(run, unroll=1):
+            at = first + j
+            live = at < total
+            token = at if live else last
+            a_x = a_column + I64(token) * row_bytes
+            n0, n1, n2, n3 = ld_global_v4(a_x, I32)
+            # the three rows in front slide along a thread's run; its first row and a sequence's first three fetch them
+            if (j == I32(0)) or (token >= bound) or (token - start < I32(TAPS - 1)):
+                seq = sequence_of(token, mCu, n_seqs)
+                start = I32(mCu[seq])
+                bound = I32(mCu[seq + I32(1)])
+                local = token - start
+                slot = I64(mIdx[seq])
+                held = (I64(mPos[seq]) > I64(0)) and (slot >= I64(0)) and (slot < I64(n_pool))
+                a_state = a_pool + (slot if held else I64(0)) * I64(mConvState.stride[0]) * I64(2)
+                front = []
+                for tap in cutlass.range_constexpr(TAPS - 1):
+                    back = local - I32(TAPS - 1 - tap)  # the row of the tap in the call's rows of the sequence
+                    in_call = (back >= I32(0)) and (token >= I32(TAPS - 1 - tap))  # offsets that do not partition the rows read no row in front of the call
+                    a_held = a_state + I64(local + I32(tap)) * state_bytes
+                    a_tap = (a_x - I64(TAPS - 1 - tap) * row_bytes) if in_call else (a_held if held else a_x)
+                    for word in ld_global_v4(a_tap, I32):
+                        front.append(word if (in_call or held) else I32(0))
+                e0, e1, e2, e3 = front[0], front[1], front[2], front[3]
+                m0, m1, m2, m3 = front[4], front[5], front[6], front[7]
+                l0, l1, l2, l3 = front[8], front[9], front[10], front[11]
+            rows = (widened8([e0, e1, e2, e3]), widened8([m0, m1, m2, m3]), widened8([l0, l1, l2, l3]), widened8([n0, n1, n2, n3]))
+            weights = widened8(packed[0:4]) + widened8(packed[4:8]) + widened8(packed[8:12]) + widened8(packed[12:16])
+            acc = []
             for i in cutlass.range_constexpr(8):
-                value = rows[i] if (in_call or held) else F32(0.0)
-                product = mul_rn(value, weights[i * TAPS + tap])
-                if cutlass.const_expr(tap == 0):
-                    acc[i] = product
-                else:
-                    acc[i] = add_rn(acc[i], product)
-        y = widened8(rounded8(acc))
-        words = rounded8([sigmoid_times(v) for v in y])
-        if I32(cb) < I32(v_dim // KEY_DIM):
-            if live:
-                st_global_v4(mV.iterator.toint() + (I64(token) * I64(v_dim) + I64(c0)) * I64(2), words, I32)
-        else:
-            y = widened8(words)
-            norm = across(square_sum8(y), 16)
-            r = div_full(bits(ONE), sqrt_rn(add_rn(norm, bits(0x358637BD))))
-            scaled = rounded8([mul_rn(r, v) for v in y])
-            if live:
-                if I32(cb) < I32((v_dim + k_dim) // KEY_DIM):
-                    st_global_v4(mK.iterator.toint() + (I64(token) * I64(k_dim) + I64(c0 - I32(v_dim))) * I64(2), scaled, I32)
-                else:
-                    st_global_v4(mQ.iterator.toint() + (I64(token) * I64(q_dim) + I64(c0 - I32(v_dim + k_dim))) * I64(2), scaled, I32)
+                value = mul_rn(rows[0][i], weights[i * TAPS])
+                for tap in cutlass.range_constexpr(1, TAPS):
+                    value = add_rn(value, mul_rn(rows[tap][i], weights[i * TAPS + tap]))
+                acc.append(value)
+            y = widened8(rounded8(acc))
+            words = rounded8([sigmoid_times(v) for v in y])
+            if I32(cb) < I32(v_dim // KEY_DIM):
+                if live:
+                    st_global_v4(mV.iterator.toint() + (I64(token) * I64(v_dim) + I64(c0)) * I64(2), words, I32)
+            else:
+                y = widened8(words)
+                norm = across(square_sum8(y), 16)
+                r = div_full(bits(ONE), sqrt_rn(add_rn(norm, bits(0x358637BD))))
+                scaled = rounded8([mul_rn(r, v) for v in y])
+                if live:
+                    if I32(cb) < I32((v_dim + k_dim) // KEY_DIM):
+                        st_global_v4(mK.iterator.toint() + (I64(token) * I64(k_dim) + I64(c0 - I32(v_dim))) * I64(2), scaled, I32)
+                    else:
+                        st_global_v4(mQ.iterator.toint() + (I64(token) * I64(q_dim) + I64(c0 - I32(v_dim + k_dim))) * I64(2), scaled, I32)
+            e0, e1, e2, e3 = m0, m1, m2, m3
+            m0, m1, m2, m3 = l0, l1, l2, l3
+            l0, l1, l2, l3 = n0, n1, n2, n3
     else:
-        if live:
-            for i in cutlass.range(lane, I32(STEPS * heads), 16, unroll=1):
-                b = mX[token, I32(gate_dim + conv_dim) + i].to(F32)
-                s = div_full(bits(ONE), add_rn(ex2_approx(mul_rn(b, bits(NEG_LOG2_E))), bits(ONE)))
-                lo, _ = f16x2_to_f32(fp32_to_fp16(s, s, dtype=BF16), dtype=BF16)
-                mBeta[token * I32(STEPS * heads) + i] = lo
-            for h in cutlass.range(lane, I32(heads), 16, unroll=1):
-                a = mX[token, I32(gate_dim + conv_dim + STEPS * heads) + h].to(F32)
-                xa = add_rn(a, F32(mDtBias[h]))
-                softplus = xa if xa > F32(20.0) else log_f32(add_rn(ex2_approx(mul_rn(xa, bits(LOG2_E))), bits(ONE)))
-                rate = negated(ex2_approx(mul_rn(F32(mALog[h]), bits(LOG2_E))))
-                mG[token * I32(heads) + h] = exp_f32(mul_rn(softplus, rate))
+        for j in cutlass.range(run, unroll=1):
+            token = first + j
+            if token < total:
+                for i in cutlass.range(lane, I32(STEPS * heads), 16, unroll=1):
+                    b = mX[token, I32(gate_dim + conv_dim) + i].to(F32)
+                    s = div_full(bits(ONE), add_rn(ex2_approx(mul_rn(b, bits(NEG_LOG2_E))), bits(ONE)))
+                    lo, _ = f16x2_to_f32(fp32_to_fp16(s, s, dtype=BF16), dtype=BF16)
+                    mBeta[token * I32(STEPS * heads) + i] = lo
+                for h in cutlass.range(lane, I32(heads), 16, unroll=1):
+                    a = mX[token, I32(gate_dim + conv_dim + STEPS * heads) + h].to(F32)
+                    xa = add_rn(a, F32(mDtBias[h]))
+                    softplus = xa if xa > F32(20.0) else log_f32(add_rn(ex2_approx(mul_rn(xa, bits(LOG2_E))), bits(ONE)))
+                    rate = negated(ex2_approx(mul_rn(F32(mALog[h]), bits(LOG2_E))))
+                    mG[token * I32(heads) + h] = exp_f32(mul_rn(softplus, rate))
 
 
 @cute.kernel
@@ -402,10 +431,12 @@ def prep_host(
     total: I32,
     n_seqs: I32,
     n_pool: I32,
+    run: I32,
+    tiles: I32,
     stream: cuda.CUstream,
 ) -> None:
-    frost_gdp_block_prep(heads, mX, mCu, mPos, mIdx, mConvW, mConvState, mALog, mDtBias, mQ, mK, mV, mG, mBeta, total, n_seqs, n_pool).launch(
-        grid=(cute.ceil_div(total, TOKENS), conv_channels(heads) // KEY_DIM + 1, 1), block=(PREP_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL
+    frost_gdp_block_prep(heads, mX, mCu, mPos, mIdx, mConvW, mConvState, mALog, mDtBias, mQ, mK, mV, mG, mBeta, total, n_seqs, n_pool, run).launch(
+        grid=(tiles, conv_channels(heads) // KEY_DIM + 1, 1), block=(PREP_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL
     )
 
 
@@ -481,7 +512,7 @@ def build_block(buffers, *, heads, device, stream):
         options = "--enable-tvm-ffi --opt-level 2"
         a_stream = cuda.CUstream(int(stream))
         prep = compile_cached(
-            prep_host, int(heads), *views(buffers, PREP_BUFFERS), I32(1), I32(1), I32(1), a_stream,
+            prep_host, int(heads), *views(buffers, PREP_BUFFERS), I32(1), I32(1), I32(1), I32(1), I32(1), a_stream,
             cache_key=repr((__name__, "prep", disk_key)), symbol="frost_la_gdp_block_prep_f16", options=options,
         )  # fmt: skip
         state = compile_cached(
@@ -504,10 +535,17 @@ def placed(buffers, names):
     return (buffers[name].reshape(-1) if name in FLAT else buffers[name] for name in names)
 
 
+def prep_run(total: int) -> int:
+    """The rows a thread walks in ``prep``: a long call spends fewer thread blocks on its rows."""
+    return max(1, min(MAX_RUN, total // 512))
+
+
 def run_prep(compiled, buffers, *, stream) -> None:
     """The recurrence's operands of the call's rows; reads the slots, writes none."""
     total, n_seqs, n_pool = int(buffers["x"].shape[0]), int(buffers["state_indices"].shape[0]), int(buffers["conv_state"].shape[0])
-    cpp_launcher.launch(compiled[0], *placed(buffers, PREP_BUFFERS), total, n_seqs, n_pool, cuda.CUstream(int(stream)))
+    run = prep_run(total)
+    tiles = -(-total // (PREP_RUNS * run))
+    cpp_launcher.launch(compiled[0], *placed(buffers, PREP_BUFFERS), total, n_seqs, n_pool, run, tiles, cuda.CUstream(int(stream)))
 
 
 def run_conv_state(compiled, buffers, *, stream) -> None:

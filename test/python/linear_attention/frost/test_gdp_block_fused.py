@@ -273,9 +273,8 @@ def test_int64_index_operands_give_the_same_bytes():
     assert bits_equal(a, b)
 
 
-def stages(model, x, lens, slots, positions):
-    """The block's stages run apart on the same slots: its prep and restart kernels, the op, its conv-state and norm kernels."""
-    from cudnn.linear_attention import gated_delta_product
+def stage_buffers(model, x, lens, slots, positions):
+    """The buffers of the block's kernels over the model's slots, and the compiled kernels."""
     from cudnn.linear_attention.frost.kernel import gdp_block_f16 as kernels
 
     h, dev, t = model.heads, model.device, x.shape[0]
@@ -292,7 +291,15 @@ def stages(model, x, lens, slots, positions):
         state=model.state,
     )  # fmt: skip
     stream = torch.cuda.current_stream(dev).cuda_stream
-    compiled = kernels.build_block({**buffers, "o": buffers["out"]}, heads=h, device=dev.index, stream=stream)
+    return buffers, kernels.build_block({**buffers, "o": buffers["out"]}, heads=h, device=dev.index, stream=stream), stream
+
+
+def stages(model, x, lens, slots, positions):
+    """The block's stages run apart on the same slots: its prep and restart kernels, the op, its conv-state and norm kernels."""
+    from cudnn.linear_attention import gated_delta_product
+    from cudnn.linear_attention.frost.kernel import gdp_block_f16 as kernels
+
+    buffers, compiled, stream = stage_buffers(model, x, lens, slots, positions)
     kernels.run_prep(compiled, buffers, stream=stream)
     kernels.run_restart(compiled, buffers, stream=stream)
     core = gated_delta_product(
@@ -304,6 +311,29 @@ def stages(model, x, lens, slots, positions):
     kernels.run_conv_state(compiled, buffers, stream=stream)
     kernels.run_norm(compiled, buffers, stream=stream)
     return buffers
+
+
+@pytest.mark.parametrize("heads", (6, 24))
+def test_the_rows_a_prep_thread_walks_change_no_byte(heads, monkeypatch):
+    """A long call's prep threads walk several rows each; the operands are the same bytes for any run length."""
+    from cudnn.linear_attention.frost.kernel import gdp_block_f16 as kernels
+
+    device = served_device()
+    model = Model(heads, 6, device)
+    lens, slots, positions = [1, 2, 3, 4, 150, 61, 9, 600, 300], [5, 0, 3, 1, 2, 4, 9, 1, 0], [0, 7, 0, 2, 0, 5, 3, 0, 40]
+    buffers, compiled, stream = stage_buffers(model, model.rows(sum(lens), 11), lens, slots, positions)
+    names = ("q", "k", "v", "gate", "beta")
+    assert kernels.prep_run(sum(lens)) > 1
+    kernels.run_prep(compiled, buffers, stream=stream)
+    want = [buffers[name].clone() for name in names]
+    assert all(bool(torch.isfinite(rows.float()).all()) for rows in want)
+    for run in (1, 2, 3, 5, kernels.MAX_RUN, 4 * kernels.MAX_RUN):
+        monkeypatch.setattr(kernels, "prep_run", lambda total, run=run: run)
+        for name in names:
+            buffers[name].fill_(7)
+        kernels.run_prep(compiled, buffers, stream=stream)
+        for name, rows in zip(names, want):
+            assert bits_equal(buffers[name], rows), (run, name)
 
 
 def test_the_entry_equals_its_stages_run_apart_and_its_slots_serve_the_op():
