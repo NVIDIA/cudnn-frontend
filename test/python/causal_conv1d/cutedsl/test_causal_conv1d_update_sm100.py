@@ -583,27 +583,33 @@ cudnn.__path__.insert(0, source_cudnn)
 from cudnn.ops import causal_conv1d_update
 
 torch.manual_seed(17)
-rows, channels, slots = 2, 257, 3
+rows, channels, slots = 3, 257, 3
 x = torch.randn(rows, channels, device="cuda", dtype=torch.bfloat16)
 weight = torch.randn(channels, 4, device="cuda", dtype=torch.bfloat16)
 state = torch.randn(slots, channels, 4, device="cuda", dtype=torch.bfloat16)
-valid_indices = torch.tensor([0, 1], device="cuda", dtype=torch.int32)
-causal_conv1d_update(x, state, weight, conv_state_indices=valid_indices)
+null_slot_index = 0 if case == "duplicate_beside_null_slot" else None
+
+# Warm the same shape and sentinel so the invalid call reuses a compiled plan.
+valid_indices = [2, 0, 1] if null_slot_index is not None else [0, 1, 2]
+valid_indices = torch.tensor(valid_indices, device="cuda", dtype=torch.int32)
+causal_conv1d_update(x, state, weight, conv_state_indices=valid_indices, null_slot_index=null_slot_index)
 torch.cuda.synchronize()
 
 invalid_indices = {
-    "below_padding": [-2, 1],
-    "out_of_range": [0, slots],
-    "duplicate": [1, 1],
-    "duplicate_beside_null_slot": [2, 2],
+    "below_padding": [-2, 1, 2],
+    "out_of_range": [0, slots, 1],
+    "duplicate": [1, 1, 2],
+    "duplicate_beside_null_slot": [2, 0, 2],
 }[case]
 invalid_indices = torch.tensor(invalid_indices, device="cuda", dtype=torch.int32)
-null_slot_index = 0 if case == "duplicate_beside_null_slot" else None
 
 try:
     causal_conv1d_update(x, state, weight, conv_state_indices=invalid_indices, null_slot_index=null_slot_index)
     torch.cuda.synchronize()
-except Exception as error:
+except (ValueError, TypeError, NotImplementedError) as error:
+    print(f"UNEXPECTED_HOST_REJECTION:{case}:{type(error).__name__}:{error}", flush=True)
+    os._exit(8)
+except RuntimeError as error:
     print(f"EXPECTED_DEVICE_FAILURE:{case}:{type(error).__name__}:{error}", flush=True)
     os._exit(0)
 

@@ -20,12 +20,13 @@ def _require_native_route():
         from cudnn.frost.buffers import cutedsl_state, cutedsl_too_old
     except (ImportError, OSError) as error:
         pytest.skip(f"CuTe DSL dependencies unavailable: {error}")
-    installed, version = cutedsl_state()
-    if not installed or cutedsl_too_old(version):
-        pytest.skip("causal_conv1d requires nvidia-cutlass-dsl>=4.8.0")
-    capability = torch.cuda.get_device_capability()
-    if not is_functional_arch(capability):
-        pytest.skip(f"unsupported compute capability {capability}")
+    else:
+        installed, version = cutedsl_state()
+        if not installed or cutedsl_too_old(version):
+            pytest.skip("causal_conv1d requires nvidia-cutlass-dsl>=4.8.0")
+        capability = torch.cuda.get_device_capability()
+        if not is_functional_arch(capability):
+            pytest.skip(f"unsupported compute capability {capability}")
 
 
 pytestmark = [
@@ -71,6 +72,7 @@ def _run(operands, lengths, *, backward):
     weight = operands["weight"].clone().requires_grad_(backward)
     initial = operands["initial"].transpose(1, 2).contiguous().transpose(1, 2).requires_grad_(backward)
     previous = torch.are_deterministic_algorithms_enabled()
+    previous_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
     torch.use_deterministic_algorithms(True)
     try:
         with torch.set_grad_enabled(backward):
@@ -89,7 +91,7 @@ def _run(operands, lengths, *, backward):
                 torch.autograd.backward((output, final), (operands["dy"].transpose(1, 2), operands["d_final"]))
                 result.update(dx=x_btd.grad, dweight=weight.grad, dinitial=initial.grad)
     finally:
-        torch.use_deterministic_algorithms(previous)
+        torch.use_deterministic_algorithms(previous, warn_only=previous_warn_only)
     return {name: tensor.detach() for name, tensor in result.items()}
 
 

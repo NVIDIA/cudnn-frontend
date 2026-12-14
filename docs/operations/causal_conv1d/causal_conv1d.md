@@ -60,6 +60,8 @@ Zero-length sequences (repeated offsets) are accepted, including more
 sequences than tokens: such a sequence produces no output tokens, its final
 state equals its initial state (zeros when `initial_states` is omitted), and in
 backward its final-state gradient passes to its initial-state gradient.
+The pack as a whole still needs at least one token: an all-empty pack
+(`total_T == 0`) raises `NotImplementedError`.
 Malformed metadata—a first offset other than zero, a final offset other than
 the runtime token total, or decreasing offsets—executes a device trap. The resulting sticky CUDA failure is not a
 recoverable Python exception; the process must discard that CUDA context before
