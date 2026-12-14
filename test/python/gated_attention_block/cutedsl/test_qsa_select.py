@@ -567,6 +567,30 @@ def test_qsa_select_constant_weight_matches_explicit_w_and_reads_a_strided_slab(
 
 
 @needs_dsl_floor
+@pytest.mark.skipif(_cc() != (9, 0), reason="the SM90 scorer reads kbar without TMA, so any element alignment is admitted")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, _E4M3])
+def test_qsa_select_sm90_kbar_off_a_16_byte_boundary_is_bitwise_the_aligned_selection(dtype):
+    """A contiguous kbar that does not start on a 16-byte boundary selects bitwise what the aligned copy selects."""
+    device = torch.device("cuda")
+    lengths, n_blocks = [900, 333], 240
+    qi, kbar, cu = _inputs(lengths, n_blocks, device, seed=17)
+    qi, kbar = qi.to(dtype), kbar.to(dtype)
+    pad = 4 // kbar.element_size()
+    storage = torch.empty(kbar.numel() + pad, dtype=dtype, device=device)
+    shifted = storage[pad:].view(kbar.shape)
+    shifted.copy_(kbar)
+    assert shifted.is_contiguous() and shifted.data_ptr() % 16 != 0
+
+    aligned = qsa_select_forward(qi, kbar, cu, top_k=64)
+    unaligned = qsa_select_forward(qi, shifted, cu, top_k=64)
+    torch.cuda.synchronize()
+    assert torch.equal(torch.sort(aligned["block_ids"]).values, torch.sort(unaligned["block_ids"]).values)
+    assert torch.equal(torch.sort(aligned["scores"]).values, torch.sort(unaligned["scores"]).values)
+    ref = _qsa_reference(qi, kbar, cu, None, QSA_BLOCK_SIZE, _D**-0.5)
+    _assert_selection(aligned["block_ids"], aligned["scores"], ref, 64, tie_tol=1e-3)
+
+
+@needs_dsl_floor
 @needs_sm100_family
 def test_qsa_select_preallocated_outputs_and_scratch():
     """Caller-owned outputs and the compact-logits scratch (the CUDA-graph form) are written in place."""
