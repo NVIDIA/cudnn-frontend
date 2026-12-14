@@ -48,7 +48,9 @@ def _launch(
 ):
     total, blocks = Int64(q.shape[0]), Int64(sel.shape[1])
     ids_offset = Int64(0)
-    if cutlass.const_expr(gated):
+    if cutlass.const_expr(scratch is None):
+        fprop_sm100._fprop_host(q, k, v, out, out32, lse, None, None, lo, hi, first, last, None, scale, stream, arch, selection=sel)
+    elif cutlass.const_expr(gated):
         tiles = cute.ceil_div(total, 128)
         words = cute.math.min(cute.ceil_div(total, 256) * 8, Int64(fprop_prepare.MASK_WORDS))
         pieces = Int64(fprop_prepare.MAX_SCAN_BLOCKS)
@@ -99,7 +101,7 @@ def _launch(
 
 
 @lru_cache(maxsize=None)
-def _compile_args(dtype, hq, hkv, gated):
+def _compile_args(dtype, hq, hkv, gated, fused_compact=False):
     total, blocks, scratch_elements = (cute.sym_int64() for _ in range(3))
 
     def tensor(dtype, shape, alignment=4):
@@ -122,14 +124,14 @@ def _compile_args(dtype, hq, hkv, gated):
         q,
         tensor(Float32, (total, hq, 256), 16),
         tensor(Float32, (hq, total)),
-        tensor(Int32, (scratch_elements,), 16),
+        None if fused_compact else tensor(Int32, (scratch_elements,), 16),
         Float32(1),
         make_fake_stream(use_tvm_ffi_env_stream=False),
     )
 
 
 @lru_cache(maxsize=None)
-def _compile_key(dtype, hq, hkv, arch, gated, n64=False):
+def _compile_key(dtype, hq, hkv, arch, gated, n64=False, fused_compact=False):
     return template_key(
         globals(),
         {
@@ -142,11 +144,11 @@ def _compile_key(dtype, hq, hkv, arch, gated, n64=False):
     )
 
 
-def compile_kernel(dtype, hq, hkv, arch, gated, n64=False):
-    key = _compile_key(dtype, hq, hkv, arch, gated, n64)
+def compile_kernel(dtype, hq, hkv, arch, gated, n64=False, fused_compact=False):
+    key = _compile_key(dtype, hq, hkv, arch, gated, n64, fused_compact)
     return compile_cached(
         _launch,
-        *_compile_args(dtype, hq, hkv, gated),
+        *_compile_args(dtype, hq, hkv, gated, fused_compact),
         arch,
         gated,
         n64,
@@ -163,12 +165,13 @@ def launch(impl, arch, q, k, v, sel_blocks, lo, hi, blk_base, tok_base, block_fi
     # Each query tile takes the dense or the gathered kernel on the device. The 64-key forward reads no tile modes.
     gated = total > 512 and not n64
     dtype = {torch.bfloat16: cutlass.BFloat16, torch.float16: cutlass.Float16}[q.dtype]
-    compiled = compile_kernel(dtype, hq, k.shape[1], arch, gated, n64)
+    fused_compact = arch in (100, 103) and not gated and sel_blocks.shape[1] <= fprop_sm100.SHARED_BLOCK_CAPACITY
+    compiled = compile_kernel(dtype, hq, k.shape[1], arch, gated, n64, fused_compact)
     align4 = lambda value: (value + 3) // 4 * 4
     scratch_elements = align4(total * sel_blocks.shape[1]) + total
     if gated:
         tiles, words = (total + 127) // 128, min(((total + 255) // 256) * 8, fprop_prepare.MASK_WORDS)
         pieces = fprop_prepare.MAX_SCAN_BLOCKS
         scratch_elements += pieces + 2 * align4(tiles) + align4(2 * tiles) + total * words
-    scratch = torch.empty(scratch_elements, dtype=torch.int32, device=q.device)
+    scratch = None if fused_compact else torch.empty(scratch_elements, dtype=torch.int32, device=q.device)
     compiled(q, k, v, sel_blocks, lo, hi, blk_base, tok_base, block_first, block_last, out, out_fp32, lse, scratch, Float32(scale), stream)
