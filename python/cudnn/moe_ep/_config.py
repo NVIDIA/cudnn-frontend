@@ -98,8 +98,31 @@ class MoeEpDataPathConfig:
     apply_topk_in_fc1: bool = True
     fc1_weight_layout: MoeEpFc1WeightLayout = MoeEpFc1WeightLayout.GATE_THEN_UP
     gate_up_clamp: float | None = None
+    compute_format: MoeFormat = MoeFormat.MXFP8
+    nvfp4_fused_forward: bool = False
+    fc1_ring_slots: int = 0
+    fc1_ring_overlap: bool = True
+    recompute_fc1: bool = False
 
     def __post_init__(self) -> None:
+        if self.compute_format not in (MoeFormat.MXFP8, MoeFormat.NVFP4) or not isinstance(self.compute_format, MoeFormat):
+            raise ValueError("compute_format must be MoeFormat.MXFP8 or MoeFormat.NVFP4")
+        if type(self.nvfp4_fused_forward) is not bool:
+            raise ValueError("nvfp4_fused_forward must be a bool")
+        if self.nvfp4_fused_forward and self.compute_format is not MoeFormat.NVFP4:
+            raise ValueError("nvfp4_fused_forward requires compute_format=MoeFormat.NVFP4")
+        if type(self.fc1_ring_slots) is not int or self.fc1_ring_slots < 0:
+            raise ValueError("fc1_ring_slots must be a non-negative integer")
+        if type(self.fc1_ring_overlap) is not bool:
+            raise TypeError("fc1_ring_overlap must be a bool")
+        if self.nvfp4_fused_forward and self.fc1_ring_slots and not self.fc1_ring_overlap:
+            raise ValueError("the native FC1 ring executes inside the overlapped MegaMoE kernel")
+        if self.fc1_ring_slots and self.compute_format is not MoeFormat.NVFP4:
+            raise ValueError("fc1_ring_slots requires compute_format=MoeFormat.NVFP4")
+        if type(self.recompute_fc1) is not bool:
+            raise TypeError("recompute_fc1 must be a bool")
+        if self.recompute_fc1 and not self.nvfp4_fused_forward:
+            raise ValueError("recompute_fc1 requires nvfp4_fused_forward=True")
         for name in ("output_format", "combine_format"):
             value = getattr(self, name)
             if not isinstance(value, MoeFormat):

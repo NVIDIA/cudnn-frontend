@@ -1,0 +1,1156 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Prepared TRT-derived single-domain Blackwell fused training forward."""
+
+import math
+import os
+
+import torch
+import torch.nn.functional as F
+import torch.distributed as dist
+import torch.distributed._symmetric_memory as symm
+import cutlass
+import cutlass.cute as cute
+from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream, make_fake_tensor
+import cutlass.torch as ct
+import cutlass.utils
+from cutlass.cute.nvgpu import OperandMajorMode
+from cuda.bindings import driver as cuda
+
+from ._trt_blackwell.api import ProblemDesc, ImplDesc
+from ._trt_blackwell.quant_def import CombineFormat
+from ._trt_blackwell.communication.nvlink_domain.symmetric_buffer import SymmetricBufferHost
+from ._trt_blackwell.helpers.ptx_helpers import cp_async_bulk_s2g_evict_first, match_any_sync_all, tma_load_1d
+from ._trt_blackwell.helpers.utils import ceil_div, round_up
+from ._trt_blackwell.kernel_src.schedulers.fc12_scheduler import (
+    minimum_phase_interleave_hint,
+    minimum_phase_interleave_ring_token_blocks,
+)
+from ._trt_blackwell.kernel_src.blackwell.inference.mega.block_scaled_swap_ab_mega_moe_kernel import BlockScaledSwapAbMegaMoeKernel
+
+
+def make_native_banks(experts, hidden, intermediate, device):
+    if min(experts, hidden, intermediate) < 1 or hidden % 128 or intermediate % 128:
+        raise ValueError("native weight banks require positive dimensions and H and I divisible by 128")
+    return [
+        (torch.empty((experts, n, k // 2), device=device, dtype=torch.uint8), torch.empty((experts, n, k // 16), device=device, dtype=torch.float8_e4m3fn))
+        for n, k in ((2 * intermediate, hidden), (hidden, intermediate))
+    ]
+
+
+def pack_weights(weights, banks):
+    for index, (weight, (dst, sf)) in enumerate(zip((weights.fc1, weights.fc2), banks)):
+        e, n, b = weight.data.shape
+        data = weight.data
+        scales = weight.scale.view(torch.uint8)
+        if index == 0:
+            dst.view(e, -1, 2, 16, b).copy_(data.reshape(e, 2, -1, 16, b).transpose(1, 2))
+            scales = scales.reshape(e, 2, -1, 16, scales.shape[-1]).transpose(1, 2).reshape_as(scales)
+        else:
+            dst.copy_(data)
+        cols = scales.shape[-1]
+        sf.view(torch.uint8).view(e, n // 128, cols // 4, 32, 4, 4).copy_(scales.reshape(e, n // 128, 4, 32, cols // 4, 4).permute(0, 1, 4, 3, 2, 5))
+
+
+TILE = 256
+_FORWARD_SCALES = ("input_norm", "fc1_norm_const", "fc31_alpha", "fc2_alpha")
+
+
+def route_table(ids, first, experts, rows):
+    """Map padded expert-local rows to original rank/token/slot, or -1 for padding."""
+    keys, order = torch.sort(ids.flatten(), stable=True)
+    boundaries = torch.searchsorted(keys, torch.arange(first, first + experts + 1, device=ids.device, dtype=ids.dtype))
+    counts = boundaries.diff()
+    ends = (((counts + TILE - 1) // TILE) * TILE).cumsum(0)
+    row = torch.arange(rows, device=ids.device)
+    expert = torch.searchsorted(ends, row, right=True).clamp_max(experts - 1)
+    local = row - F.pad(ends, (1, 0))[expert]
+    slot = order[(boundaries[expert] + local).clamp_max(order.numel() - 1)]
+    return torch.where(local < counts[expert], slot, -1), counts, ends
+
+
+def _flat_fake(dtype, length, align=16):
+    return make_fake_compact_tensor(dtype, (length,), stride_order=(0,), assumed_align=align)
+
+
+class FastForwardPackX:
+    """Single-launch vectorized BF16 -> NVFP4 activation packer with exact TRT-LLM rounding."""
+
+    def __init__(self, max_tokens, h, sf_pitch):
+        self.t = max_tokens
+        self.h = h
+        self.groups = h // 16
+        self.sf_pitch = sf_pitch
+        self.separate_sf = sf_pitch != self.groups
+        self.total_groups = max_tokens * self.groups
+        self.grid = min(1024, (self.total_groups + 127) // 128)
+        self.launch = cute.compile(
+            self,
+            _flat_fake(cutlass.BFloat16, cute.sym_int64(), align=16),
+            _flat_fake(cutlass.Float32, 1, align=4),
+            _flat_fake(cutlass.Int64, self.total_groups, align=16),
+            _flat_fake(cutlass.Float8E4M3FN, max_tokens * sf_pitch, align=16),
+            _flat_fake(cutlass.Float8E4M3FN, self.total_groups, align=16) if self.separate_sf else None,
+            cutlass.Int32(0),
+            make_fake_stream(use_tvm_ffi_env_stream=False),
+            options="--enable-tvm-ffi",
+        )
+
+    @cute.kernel
+    def kernel(self, x, norm, data, wire_sf, compact_sf, n_tokens: cutlass.Int32):
+        job = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+        encode = norm[0]
+        rcp6 = cute.arch.rcp_approx(cutlass.Float32(6.0))
+        rcp_encode = cute.arch.rcp_approx(encode)
+        while job < self.total_groups:
+            row = job // self.groups
+            block = job % self.groups
+            word = cutlass.Int64(0)
+            rounded = cutlass.Float8E4M3FN(0.0)
+            if row < n_tokens:
+                raw = cute.make_rmem_tensor((16,), cutlass.BFloat16)
+                src = (x.iterator + cutlass.Int64(job) * 16).align(16)
+                cute.autovec_copy(cute.make_tensor(src, cute.make_layout(16)), raw)
+                vals = cute.make_rmem_tensor((16,), cutlass.Float32)
+                vals.store(raw.load().to(cutlass.Float32))
+                amax = cute.math.abs(vals.load()).reduce(cute.ReductionOp.MAX, cutlass.Float32(0), 0)
+                scaled_max = encode * (amax * rcp6)
+                rounded = cute.math.min(scaled_max, cutlass.Float32(448)).to(cutlass.Float8E4M3FN)
+                scale = rounded.to(cutlass.Float32)
+                inv = cutlass.Float32(0)
+                if amax != 0:
+                    inv = cute.arch.rcp_approx(scale * rcp_encode)
+                packed = cute.make_rmem_tensor((16,), cutlass.Float4E2M1FN)
+                packed.store((vals.load() * inv).to(cutlass.Float4E2M1FN))
+                word = cute.recast_tensor(packed, cutlass.Int64)[0]
+            data[job] = word
+            wire_sf[cutlass.Int64(row) * self.sf_pitch + block] = rounded
+            if cutlass.const_expr(self.separate_sf):
+                compact_sf[job] = rounded
+            job += cute.arch.grid_dim()[0] * 128
+
+    kernel.set_name_prefix("cudnn")
+
+    @cute.jit
+    def __call__(self, x, norm, data, wire_sf, compact_sf, n_tokens: cutlass.Int32, stream: cuda.CUstream):
+        self.kernel(x, norm, data, wire_sf, compact_sf, n_tokens).launch(grid=(self.grid, 1, 1), block=(128, 1, 1), stream=stream)
+
+    def run(self, x, norm, data, wire_sf, compact_sf, n_tokens, stream):
+        csf = compact_sf.view(-1) if self.separate_sf else None
+        self.launch(x.view(-1), norm.reshape(1), data.view(torch.int64).view(-1), wire_sf.view(-1), csf, n_tokens, stream)
+
+
+class FastPeerGatherX:
+    """Single-launch 4-stage 1D TMA P2P NVLink pull of packed activation payload & scales (zero NCCL / zero gang-sync)."""
+
+    STAGES = 8
+    PREFETCH = 7
+    CHUNK_BYTES = 28160  # 27.5 KiB per stage -> 8 * 27.5 KiB = 220 KiB SMEM/CTA, 192.5 KiB NVLink reads in flight per CTA
+
+    def __init__(self, ep, ep_rank, max_tokens, h, sf_pitch, data_off, sf_off, grid_ctas):
+        self.ep = ep
+        self.ep_rank = ep_rank
+        self.t = max_tokens
+        self.h = h
+        self.sf_pitch = sf_pitch
+        self.groups = h // 16
+        self.data_off = data_off
+        self.sf_off = sf_off
+        # h % 128 == 0 => h // 2 is a multiple of 64 B (always 16B aligned for TMA).
+        self.data_bytes_per_rank = max_tokens * (h // 2)
+        self.sf_bytes_per_rank = max_tokens * self.groups
+        self.sf_tma = (sf_pitch == self.groups) and (self.sf_bytes_per_rank % 16 == 0)
+        self.data_chunks_per_rank = (self.data_bytes_per_rank + self.CHUNK_BYTES - 1) // self.CHUNK_BYTES
+        self.sf_chunks_per_rank = (self.sf_bytes_per_rank + self.CHUNK_BYTES - 1) // self.CHUNK_BYTES if self.sf_tma else 0
+        self.total_data_chunks = ep * self.data_chunks_per_rank
+        self.total_tma_chunks = self.total_data_chunks + ep * self.sf_chunks_per_rank
+        self.sf_words_per_row = self.groups // 8
+        self.sf_words_per_rank = max_tokens * self.sf_words_per_row
+        self.grid = max(1, grid_ctas)
+        self.launch = cute.compile(
+            self,
+            _flat_fake(cutlass.Int64, ep, align=8),
+            cutlass.Int64(0),
+            cutlass.Int64(0),
+            _flat_fake(cutlass.Int64, ep * self.sf_words_per_rank, align=8) if not self.sf_tma else None,
+            make_fake_stream(use_tvm_ffi_env_stream=False),
+            options="--enable-tvm-ffi",
+        )
+
+    @cute.jit
+    def _tma_task_desc(self, task: cutlass.Int32, peer_bases, dst_data_addr: cutlass.Int64, dst_sf_addr: cutlass.Int64):
+        src_addr = cutlass.Int64(0)
+        dst_addr = cutlass.Int64(0)
+        nbytes = cutlass.Int32(0)
+        if cutlass.const_expr(self.sf_tma):
+            if task < cutlass.Int32(self.total_data_chunks):
+                r = task // cutlass.Int32(self.data_chunks_per_rank)
+                c = task - r * cutlass.Int32(self.data_chunks_per_rank)
+                peer = (cutlass.Int32(self.ep_rank) + r) % cutlass.Int32(self.ep)
+                off = cutlass.Int64(c) * cutlass.Int64(self.CHUNK_BYTES)
+                rem = cutlass.Int64(self.data_bytes_per_rank) - off
+                nbytes = cutlass.Int32(self.CHUNK_BYTES) if rem > cutlass.Int64(self.CHUNK_BYTES) else rem.to(cutlass.Int32)
+                src_addr = peer_bases[peer] + cutlass.Int64(self.data_off) + off
+                dst_addr = dst_data_addr + cutlass.Int64(peer) * cutlass.Int64(self.data_bytes_per_rank) + off
+            else:
+                sf_task = task - cutlass.Int32(self.total_data_chunks)
+                r = sf_task // cutlass.Int32(self.sf_chunks_per_rank)
+                c = sf_task - r * cutlass.Int32(self.sf_chunks_per_rank)
+                peer = (cutlass.Int32(self.ep_rank) + r) % cutlass.Int32(self.ep)
+                off = cutlass.Int64(c) * cutlass.Int64(self.CHUNK_BYTES)
+                rem = cutlass.Int64(self.sf_bytes_per_rank) - off
+                nbytes = cutlass.Int32(self.CHUNK_BYTES) if rem > cutlass.Int64(self.CHUNK_BYTES) else rem.to(cutlass.Int32)
+                src_addr = peer_bases[peer] + cutlass.Int64(self.sf_off) + off
+                dst_addr = dst_sf_addr + cutlass.Int64(peer) * cutlass.Int64(self.sf_bytes_per_rank) + off
+        else:
+            r = task // cutlass.Int32(self.data_chunks_per_rank)
+            c = task - r * cutlass.Int32(self.data_chunks_per_rank)
+            peer = (cutlass.Int32(self.ep_rank) + r) % cutlass.Int32(self.ep)
+            off = cutlass.Int64(c) * cutlass.Int64(self.CHUNK_BYTES)
+            rem = cutlass.Int64(self.data_bytes_per_rank) - off
+            nbytes = cutlass.Int32(self.CHUNK_BYTES) if rem > cutlass.Int64(self.CHUNK_BYTES) else rem.to(cutlass.Int32)
+            src_addr = peer_bases[peer] + cutlass.Int64(self.data_off) + off
+            dst_addr = dst_data_addr + cutlass.Int64(peer) * cutlass.Int64(self.data_bytes_per_rank) + off
+        return src_addr, dst_addr, nbytes
+
+    @cute.kernel
+    def kernel(self, peer_bases, dst_data_addr: cutlass.Int64, dst_sf_addr: cutlass.Int64, dst_sf_i64):
+        bid = cute.arch.block_idx()[0]
+        tid = cute.arch.thread_idx()[0]
+        gdim = cute.arch.grid_dim()[0]
+        smem = cutlass.memory.SmemAllocator()
+        bufs = smem.allocate_tensor(cutlass.Uint8, cute.make_layout(self.STAGES * self.CHUNK_BYTES), byte_alignment=128)
+        mbars = smem.allocate_tensor(cutlass.Int64, cute.make_layout(self.STAGES), byte_alignment=8)
+
+        if tid == cutlass.Int32(0):
+            for s in cutlass.range_constexpr(self.STAGES):
+                cute.arch.mbarrier_init(mbars.iterator + s, 1)
+            cute.arch.mbarrier_init_fence()
+            cute.arch.fence_proxy("async.global")
+
+            my_steps = (cutlass.Int32(self.total_tma_chunks) - bid + gdim - cutlass.Int32(1)) // gdim
+            if my_steps < cutlass.Int32(0):
+                my_steps = cutlass.Int32(0)
+            prologue = cutlass.Int32(self.PREFETCH) if my_steps > cutlass.Int32(self.PREFETCH) else my_steps
+            k = cutlass.Int32(0)
+            while k < prologue:
+                task = bid + k * gdim
+                src_addr, _, nbytes = self._tma_task_desc(task, peer_bases, dst_data_addr, dst_sf_addr)
+                mbar = mbars.iterator + k
+                cute.arch.mbarrier_arrive_and_expect_tx(mbar, nbytes)
+                tma_load_1d(bufs.iterator + k * cutlass.Int32(self.CHUNK_BYTES), src_addr, mbar, nbytes)
+                k += 1
+
+            consume = cutlass.Int32(0)
+            while consume < my_steps:
+                s = consume & cutlass.Int32(self.STAGES - 1)
+                phase = (consume >> cutlass.Int32(3)) & cutlass.Int32(1)
+                cute.arch.mbarrier_wait(mbars.iterator + s, phase)
+                c_task = bid + consume * gdim
+                _, dst_addr, c_bytes = self._tma_task_desc(c_task, peer_bases, dst_data_addr, dst_sf_addr)
+                dst_ptr = cute.make_ptr(cutlass.Uint8, dst_addr, cute.AddressSpace.gmem, assumed_align=16)
+                cp_async_bulk_s2g_evict_first(dst_ptr, bufs.iterator + s * cutlass.Int32(self.CHUNK_BYTES), c_bytes)
+                cute.arch.cp_async_bulk_commit_group()
+
+                nxt = consume + cutlass.Int32(self.PREFETCH)
+                if nxt < my_steps:
+                    cute.arch.cp_async_bulk_wait_group(1, read=True)
+                    ns = nxt & cutlass.Int32(self.STAGES - 1)
+                    n_task = bid + nxt * gdim
+                    n_src, _, n_bytes = self._tma_task_desc(n_task, peer_bases, dst_data_addr, dst_sf_addr)
+                    n_mbar = mbars.iterator + ns
+                    cute.arch.mbarrier_arrive_and_expect_tx(n_mbar, n_bytes)
+                    tma_load_1d(bufs.iterator + ns * cutlass.Int32(self.CHUNK_BYTES), n_src, n_mbar, n_bytes)
+                consume += 1
+
+            if my_steps > cutlass.Int32(0):
+                cute.arch.cp_async_bulk_wait_group(0)
+
+        if cutlass.const_expr(not self.sf_tma):
+            step = gdim * cutlass.Int32(32)
+            for r in cutlass.range_constexpr(self.ep):
+                peer = (self.ep_rank + r) % self.ep
+                src_sf_u8 = peer_bases[peer] + self.sf_off
+                dst_sf_base = cutlass.Int64(peer) * self.sf_words_per_rank
+                w = bid * cutlass.Int32(32) + tid
+                while w < self.sf_words_per_rank:
+                    row = w // self.sf_words_per_row
+                    col_w = w - row * self.sf_words_per_row
+                    src_w_ptr = cute.make_ptr(
+                        cutlass.Int64,
+                        src_sf_u8 + cutlass.Int64(row) * self.sf_pitch + cutlass.Int64(col_w) * 8,
+                        cute.AddressSpace.gmem,
+                        assumed_align=8,
+                    )
+                    dst_sf_i64[dst_sf_base + w] = cute.arch.load(src_w_ptr, cutlass.Int64)
+                    w += step
+
+    kernel.set_name_prefix("cudnn")
+
+    @cute.jit
+    def __call__(self, peer_bases, dst_data_addr: cutlass.Int64, dst_sf_addr: cutlass.Int64, dst_sf_i64, stream: cuda.CUstream):
+        self.kernel(peer_bases, dst_data_addr, dst_sf_addr, dst_sf_i64).launch(grid=(self.grid, 1, 1), block=(32, 1, 1), stream=stream)
+
+    def run(self, peer_bases, fc1_a, fc1_sfa, stream):
+        sf_fallback = None if self.sf_tma else fc1_sfa.view(torch.int64).view(-1)
+        self.launch(peer_bases, fc1_a.data_ptr(), fc1_sfa.data_ptr(), sf_fallback, stream)
+
+
+class StageRoutesAndMeta:
+    """Stage ids (int64 + int32 peer view), probs, alpha/norms, and tape pointers in one launch."""
+
+    def __init__(self, max_tokens, k, local, ids_is_int64):
+        self.total = max_tokens * k
+        self.local = local
+        self.ids_is_int64 = ids_is_int64
+        self.grid = min(512, max(1, (self.total + 255) // 256))
+        ids_dtype = cutlass.Int64 if ids_is_int64 else cutlass.Int32
+        self.launch = cute.compile(
+            self,
+            _flat_fake(ids_dtype, cute.sym_int64(), align=8 if ids_is_int64 else 4),
+            _flat_fake(cutlass.Float32, cute.sym_int64(), align=4),
+            _flat_fake(cutlass.Int64, self.total, align=8),
+            _flat_fake(cutlass.Int32, self.total, align=4),
+            _flat_fake(cutlass.Float32, self.total, align=4),
+            _flat_fake(cutlass.Float32, local, align=4),
+            _flat_fake(cutlass.Float32, local, align=4),
+            _flat_fake(cutlass.Float32, local, align=4),
+            _flat_fake(cutlass.Float32, 1, align=4),
+            _flat_fake(cutlass.Float32, 3 * local, align=4),
+            _flat_fake(cutlass.Float32, 2 * local, align=4),
+            _flat_fake(cutlass.Int64, 4, align=8),
+            cutlass.Int64(0),
+            cutlass.Int64(0),
+            cutlass.Int64(0),
+            cutlass.Int32(0),
+            make_fake_stream(use_tvm_ffi_env_stream=False),
+            options="--enable-tvm-ffi",
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        src_ids,
+        src_prob,
+        dst_i64,
+        dst_i32,
+        dst_prob,
+        fc31_alpha,
+        fc2_alpha,
+        fc1_norm,
+        in_norm,
+        alpha_buf,
+        act_norms,
+        tape,
+        p1: cutlass.Int64,
+        p2: cutlass.Int64,
+        p3: cutlass.Int64,
+        n_routes: cutlass.Int32,
+    ):
+        idx = cute.arch.block_idx()[0] * 256 + cute.arch.thread_idx()[0]
+        if idx == 0:
+            tape[1] = p1
+            tape[2] = p2
+            tape[3] = p3
+        if idx < self.local:
+            a1 = fc31_alpha[idx]
+            a2 = fc2_alpha[idx]
+            nc = fc1_norm[idx]
+            alpha_buf[idx] = a1
+            alpha_buf[self.local + idx] = a2
+            alpha_buf[2 * self.local + idx] = nc
+            act_norms[idx * 2] = in_norm[0]
+            act_norms[idx * 2 + 1] = nc
+        while idx < self.total:
+            if idx < n_routes:
+                val = src_ids[idx]
+                dst_i64[idx] = val.to(cutlass.Int64)
+                dst_i32[idx] = val.to(cutlass.Int32)
+                dst_prob[idx] = src_prob[idx]
+            else:
+                dst_i64[idx] = cutlass.Int64(-1)
+                dst_i32[idx] = cutlass.Int32(-1)
+                dst_prob[idx] = cutlass.Float32(0.0)
+            idx += cute.arch.grid_dim()[0] * 256
+
+    kernel.set_name_prefix("cudnn")
+
+    @cute.jit
+    def __call__(
+        self,
+        src_ids,
+        src_prob,
+        dst_i64,
+        dst_i32,
+        dst_prob,
+        fc31_alpha,
+        fc2_alpha,
+        fc1_norm,
+        in_norm,
+        alpha_buf,
+        act_norms,
+        tape,
+        p1: cutlass.Int64,
+        p2: cutlass.Int64,
+        p3: cutlass.Int64,
+        n_routes: cutlass.Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(
+            src_ids, src_prob, dst_i64, dst_i32, dst_prob, fc31_alpha, fc2_alpha, fc1_norm, in_norm, alpha_buf, act_norms, tape, p1, p2, p3, n_routes
+        ).launch(grid=(self.grid, 1, 1), block=(256, 1, 1), stream=stream)
+
+
+class FastRouteTable:
+    """Zero-allocation deterministic counting-sort route table + inverse map using warp-parallel match.any.sync."""
+
+    def __init__(self, ep, ep_rank, max_tokens, k, first, local, rows, ids_off, inter_i, device, *, zero_saved: bool = True):
+        self.ep = ep
+        self.ep_rank = ep_rank
+        self.rank_slots = max_tokens * k
+        self.total_slots = ep * self.rank_slots
+        self.first = first
+        self.local = local
+        self.rows = rows
+        self.ids_off = ids_off
+        self.zero_saved = zero_saved
+        self.saved_a_words = inter_i // 16  # i // 2 bytes -> i // 16 int64 words per row
+        self.saved_sf_words = inter_i // 128  # i // 16 bytes -> i // 128 int64 words per row
+        # Power-of-two n_chunks <= 256 enables a single-pass parallel scan CTA per expert.
+        self.warps_per_cta = 4
+        if self.total_slots >= 262144:
+            self.n_chunks = 256
+        elif self.total_slots >= 32768:
+            self.n_chunks = 128
+        else:
+            self.n_chunks = 32
+        self.n_ctas = self.n_chunks // self.warps_per_cta
+        # Round chunk_size up to a multiple of 32 so every warp step is coalesced.
+        raw_chunk = (self.total_slots + self.n_chunks - 1) // self.n_chunks
+        self.chunk_size = ((raw_chunk + 31) // 32) * 32
+        self.all_ids = torch.empty(self.total_slots, dtype=torch.int32, device=device)
+        # Contiguous [local, n_chunks] layout so each expert's chunk counts are coalesced in scan_chunks.
+        self.block_hist = torch.empty((local, self.n_chunks), dtype=torch.int32, device=device)
+        self.block_off = torch.empty((local, self.n_chunks), dtype=torch.int32, device=device)
+        self.expert_starts = torch.empty(local, dtype=torch.int32, device=device)
+        self.gather_hist_launch = cute.compile(
+            self.run_gather_hist,
+            _flat_fake(cutlass.Int64, ep, align=8),
+            _flat_fake(cutlass.Int32, self.total_slots, align=16),
+            _flat_fake(cutlass.Int32, local * self.n_chunks, align=4),
+            make_fake_stream(use_tvm_ffi_env_stream=False),
+            options="--enable-tvm-ffi",
+        )
+        self.scan_chunks_launch = cute.compile(
+            self.run_scan_chunks,
+            _flat_fake(cutlass.Int32, local * self.n_chunks, align=4),
+            _flat_fake(cutlass.Int32, local * self.n_chunks, align=4),
+            _flat_fake(cutlass.Int64, local, align=8),
+            make_fake_stream(use_tvm_ffi_env_stream=False),
+            options="--enable-tvm-ffi",
+        )
+        self.scan_experts_launch = cute.compile(
+            self.run_scan_experts,
+            _flat_fake(cutlass.Int64, local, align=8),
+            _flat_fake(cutlass.Int32, local, align=4),
+            _flat_fake(cutlass.Int64, local, align=8),
+            make_fake_stream(use_tvm_ffi_env_stream=False),
+            options="--enable-tvm-ffi",
+        )
+        self.scatter_launch = cute.compile(
+            self.run_scatter,
+            _flat_fake(cutlass.Int32, self.total_slots, align=16),
+            _flat_fake(cutlass.Int32, local * self.n_chunks, align=4),
+            _flat_fake(cutlass.Int32, local, align=4),
+            _flat_fake(cutlass.Int64, local, align=8),
+            _flat_fake(cutlass.Int64, local, align=8),
+            _flat_fake(cutlass.Int64, rows, align=8),
+            _flat_fake(cutlass.Int32, self.total_slots + 1, align=4),
+            _flat_fake(cutlass.Int64, rows * self.saved_a_words, align=8) if zero_saved else None,
+            _flat_fake(cutlass.Int64, rows * self.saved_sf_words, align=8) if zero_saved else None,
+            make_fake_stream(use_tvm_ffi_env_stream=False),
+            options="--enable-tvm-ffi",
+        )
+
+    @cute.kernel
+    def gather_hist_kernel(self, peer_bases, all_ids, block_hist):
+        tid = cute.arch.thread_idx()[0]
+        warp = tid // 32
+        lane = tid % 32
+        lane_mask = (cutlass.Int32(1) << lane) - cutlass.Int32(1)
+        chunk = cute.arch.block_idx()[0] * self.warps_per_cta + warp
+        smem = cutlass.memory.SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_layout(self.warps_per_cta * self.local), byte_alignment=16)
+        wbase = warp * self.local
+        i = lane
+        while i < self.local:
+            smem[wbase + i] = cutlass.Int32(0)
+            i += 32
+        cute.arch.sync_warp()
+        start = chunk * self.chunk_size
+        end = min(start + self.chunk_size, self.total_slots)
+        base = start
+        while base < end:
+            slot = base + lane
+            e_key = cutlass.Int32(-1)
+            valid = cutlass.Boolean(False)
+            if slot < end:
+                peer = slot // self.rank_slots
+                off = slot - peer * self.rank_slots
+                src_ptr = cute.make_ptr(cutlass.Int32, peer_bases[peer] + self.ids_off, cute.AddressSpace.gmem)
+                raw_id = cute.arch.load(src_ptr + off, cutlass.Int32)
+                all_ids[slot] = raw_id
+                e = raw_id - self.first
+                valid = (e >= 0) and (e < self.local)
+                if valid:
+                    e_key = e
+            peer_mask = match_any_sync_all(e_key)
+            intra_rank = cute.arch.popc(peer_mask & lane_mask)
+            if valid and intra_rank == cutlass.Int32(0):
+                smem[wbase + e_key] = smem[wbase + e_key] + cute.arch.popc(peer_mask)
+            base += 32
+        cute.arch.sync_warp()
+        i = lane
+        while i < self.local:
+            block_hist[i * self.n_chunks + chunk] = smem[wbase + i]
+            i += 32
+
+    gather_hist_kernel.set_name_prefix("cudnn")
+
+    @cute.jit
+    def run_gather_hist(self, peer_bases, all_ids, block_hist, stream: cuda.CUstream):
+        self.gather_hist_kernel(peer_bases, all_ids, block_hist).launch(grid=(self.n_ctas, 1, 1), block=(self.warps_per_cta * 32, 1, 1), stream=stream)
+
+    @cute.kernel
+    def scan_chunks_kernel(self, block_hist, block_off, counts):
+        # One CTA per local expert performs a parallel Hillis-Steele exclusive scan over n_chunks (<= 256).
+        e = cute.arch.block_idx()[0]
+        tid = cute.arch.thread_idx()[0]
+        smem = cutlass.memory.SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_layout(self.n_chunks), byte_alignment=16)
+        val = block_hist[e * self.n_chunks + tid]
+        smem[tid] = val
+        cute.arch.sync_threads()
+        step = cutlass.Int32(1)
+        while step < self.n_chunks:
+            add = cutlass.Int32(0)
+            if tid >= step:
+                add = smem[tid - step]
+            cute.arch.sync_threads()
+            smem[tid] = smem[tid] + add
+            cute.arch.sync_threads()
+            step = step * 2
+        inclusive = smem[tid]
+        block_off[e * self.n_chunks + tid] = inclusive - val
+        if tid == self.n_chunks - 1:
+            counts[e] = inclusive.to(cutlass.Int64)
+
+    scan_chunks_kernel.set_name_prefix("cudnn")
+
+    @cute.jit
+    def run_scan_chunks(self, block_hist, block_off, counts, stream: cuda.CUstream):
+        self.scan_chunks_kernel(block_hist, block_off, counts).launch(grid=(self.local, 1, 1), block=(self.n_chunks, 1, 1), stream=stream)
+
+    @cute.kernel
+    def scan_experts_kernel(self, counts, expert_starts, ends):
+        if cute.arch.thread_idx()[0] == 0:
+            cur = cutlass.Int32(0)
+            ex = cutlass.Int32(0)
+            while ex < self.local:
+                expert_starts[ex] = cur
+                c = counts[ex].to(cutlass.Int32)
+                cur = cur + ((c + cutlass.Int32(255)) // cutlass.Int32(256)) * cutlass.Int32(256)
+                ends[ex] = cur.to(cutlass.Int64)
+                ex += 1
+
+    scan_experts_kernel.set_name_prefix("cudnn")
+
+    @cute.jit
+    def run_scan_experts(self, counts, expert_starts, ends, stream: cuda.CUstream):
+        self.scan_experts_kernel(counts, expert_starts, ends).launch(grid=(1, 1, 1), block=(32, 1, 1), stream=stream)
+
+    @cute.kernel
+    def scatter_kernel(self, all_ids, block_off, expert_starts, counts, ends, route_slots, inverse, saved_a_i64, saved_sfa_i64):
+        bid = cute.arch.block_idx()[0]
+        tid = cute.arch.thread_idx()[0]
+        warp = tid // 32
+        lane = tid % 32
+        lane_mask = (cutlass.Int32(1) << lane) - cutlass.Int32(1)
+        chunk = bid * self.warps_per_cta + warp
+        smem = cutlass.memory.SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_layout(self.warps_per_cta * self.local), byte_alignment=16)
+        wbase = warp * self.local
+        i = lane
+        while i < self.local:
+            smem[wbase + i] = expert_starts[i] + block_off[i * self.n_chunks + chunk]
+            i += 32
+        cute.arch.sync_warp()
+        start = chunk * self.chunk_size
+        end = min(start + self.chunk_size, self.total_slots)
+        base = start
+        while base < end:
+            slot = base + lane
+            e_key = cutlass.Int32(-1)
+            valid = cutlass.Boolean(False)
+            if slot < end:
+                e = all_ids[slot] - self.first
+                valid = (e >= 0) and (e < self.local)
+                if valid:
+                    e_key = e
+            peer_mask = match_any_sync_all(e_key)
+            intra_rank = cute.arch.popc(peer_mask & lane_mask)
+            base_pos = cutlass.Int32(0)
+            if valid and intra_rank == cutlass.Int32(0):
+                base_pos = smem[wbase + e_key]
+                smem[wbase + e_key] = base_pos + cute.arch.popc(peer_mask)
+            lowest_bit = peer_mask & (cutlass.Int32(0) - peer_mask)
+            leader = cute.arch.popc(lowest_bit - cutlass.Int32(1))
+            pos = cute.arch.shuffle_sync(base_pos, leader) + intra_rank
+            if valid:
+                route_slots[pos] = slot.to(cutlass.Int64)
+                inverse[slot] = pos
+            base += 32
+
+        # Fill disjoint per-expert padding tails (route_slots=-1, saved_a/sfa=0) and trailing rows.
+        block_threads = self.warps_per_cta * 32
+        ex = bid
+        while ex < self.local:
+            pad_start = expert_starts[ex] + counts[ex].to(cutlass.Int32)
+            pad_end = ends[ex].to(cutlass.Int32)
+            p = pad_start + tid
+            while p < pad_end:
+                route_slots[p] = cutlass.Int64(-1)
+                p += block_threads
+            pad_rows = pad_end - pad_start
+            if cutlass.const_expr(self.zero_saved):
+                if pad_rows > cutlass.Int32(0):
+                    a_total = cutlass.Int64(pad_rows) * cutlass.Int64(self.saved_a_words)
+                    a_base = cutlass.Int64(pad_start) * cutlass.Int64(self.saved_a_words)
+                    wi = cutlass.Int64(tid)
+                    while wi < a_total:
+                        saved_a_i64[a_base + wi] = cutlass.Int64(0)
+                        wi += cutlass.Int64(block_threads)
+                    sf_total = cutlass.Int64(pad_rows) * cutlass.Int64(self.saved_sf_words)
+                    sf_base = cutlass.Int64(pad_start) * cutlass.Int64(self.saved_sf_words)
+                    si = cutlass.Int64(tid)
+                    while si < sf_total:
+                        saved_sfa_i64[sf_base + si] = cutlass.Int64(0)
+                        si += cutlass.Int64(block_threads)
+            ex += self.n_ctas
+        tail_start = ends[self.local - 1].to(cutlass.Int32)
+        g_idx = tail_start + bid * block_threads + tid
+        g_step = self.n_ctas * block_threads
+        while g_idx < self.rows:
+            route_slots[g_idx] = cutlass.Int64(-1)
+            g_idx += g_step
+
+    scatter_kernel.set_name_prefix("cudnn")
+
+    @cute.jit
+    def run_scatter(self, all_ids, block_off, expert_starts, counts, ends, route_slots, inverse, saved_a_i64, saved_sfa_i64, stream: cuda.CUstream):
+        self.scatter_kernel(all_ids, block_off, expert_starts, counts, ends, route_slots, inverse, saved_a_i64, saved_sfa_i64).launch(
+            grid=(self.n_ctas, 1, 1), block=(self.warps_per_cta * 32, 1, 1), stream=stream
+        )
+
+    def run(self, peer_bases, record, inverse, stream):
+        self.gather_hist_launch(peer_bases, self.all_ids, self.block_hist.view(-1), stream)
+        self.scan_chunks_launch(self.block_hist.view(-1), self.block_off.view(-1), record.valid_route_counts, stream)
+        self.scan_experts_launch(record.valid_route_counts, self.expert_starts, record.expert_offsets, stream)
+        self.scatter_launch(
+            self.all_ids,
+            self.block_off.view(-1),
+            self.expert_starts,
+            record.valid_route_counts,
+            record.expert_offsets,
+            record.route_slots,
+            inverse,
+            record.saved_a.view(torch.int64).view(-1) if self.zero_saved else None,
+            record.saved_sfa.view(torch.int64).view(-1) if self.zero_saved else None,
+            stream,
+        )
+
+
+class FusedForward:
+    def __init__(self, state):
+        dev, self.group = state.device, state.group
+        self.t, self.h, self.i, self.k = t, h, i, k = state.max_tokens, state.h, state.i, state.k
+        topo = state.topology
+        self.ep = topo.ep_size
+        self.strict = state.resolved.public_config.validation_mode == "strict"
+        self.local_experts = local = topo.experts_per_rank
+        if h % 128 or i % 128 or k > 16:
+            raise ValueError("fused NVFP4 forward requires H and I divisible by 128 and top_k <= 16")
+        with torch.cuda.device(dev):
+            max_clusters = int(cutlass.utils.HardwareInfo().get_max_active_clusters(2))
+        gather_bytes = self.ep * t * (h // 2 + h // 16)
+        if self.ep > 1 and max_clusters >= 16:
+            high_gather = gather_bytes >= 256 * 1024 * 1024 or (gather_bytes >= 120 * 1024 * 1024 and k * i <= 16384)
+            default_gather_clusters = 3 if high_gather else 2
+        else:
+            default_gather_clusters = 0
+        self.gather_clusters = int(os.environ.get("CUDNN_NVFP4_FUSED_GATHER_CLUSTERS", default_gather_clusters))
+        self.gather_clusters = max(0, min(self.gather_clusters, max_clusters - 1))
+        launch_clusters = max_clusters - self.gather_clusters
+        mma_n = 128 if t <= 1024 else 256
+        mma_tiler_mnk = (256, mma_n, 256)
+        dedup_env = os.environ.get("CUDNN_NVFP4_FUSED_COMBINE_DEDUP", "0").strip().lower()
+        self.combine_dedup = dedup_env in ("1", "true", "on") and self.ep > 1 and mma_n == 256
+        self.out_align = 32 if self.combine_dedup else 16
+
+        blocks_fc1 = ceil_div(2 * i, 256)
+        blocks_fc2 = ceil_div(h, 256)
+        min_hint = minimum_phase_interleave_hint(
+            blocks_fc1=blocks_fc1,
+            blocks_fc2=blocks_fc2,
+            launch_cluster_cnt_merge_as_preferred=launch_clusters,
+        )
+        self.recompute_fc1 = bool(state.path.recompute_fc1)
+        hint_env = os.environ.get("CUDNN_NVFP4_FUSED_HINT")
+        if hint_env is None:
+            phase_hint = None if self.recompute_fc1 else max(2, min_hint)
+        elif hint_env.strip() == "":
+            phase_hint = None
+        else:
+            phase_hint = max(int(hint_env), min_hint)
+
+        requested_ring = int(os.environ.get("CUDNN_NVFP4_FUSED_RING_BLOCKS", state.path.fc1_ring_slots))
+        ring_token_blocks = None
+        if requested_ring > 0:
+            eff_hint = min_hint if phase_hint is None else phase_hint
+            min_ring = minimum_phase_interleave_ring_token_blocks(
+                blocks_fc1=blocks_fc1,
+                blocks_fc2=blocks_fc2,
+                launch_cluster_cnt_merge_as_preferred=launch_clusters,
+                hint=eff_hint,
+            )
+            ring_token_blocks = max(requested_ring, min_ring)
+
+        if self.combine_dedup:
+            token_back_mode = "standalone_warps" if ring_token_blocks else "reuse_dispatch_warps"
+            token_in_flag_batch = 1
+        else:
+            token_back_mode = "epi_warps"
+            token_in_flag_batch = 1 if t <= 1024 else 4
+
+        problem = ProblemDesc(
+            dict(
+                expert_count=local * self.ep,
+                intermediate_gateup_size=2 * i,
+                hidden_size=h,
+                quant_kind="nvfp4",
+                a_major_mode=OperandMajorMode.K,
+                b_major_mode=OperandMajorMode.K,
+                combine_format=CombineFormat.parse("bf16"),
+                gate_up_clamp=state.path.gate_up_clamp,
+                world_size=self.ep,
+                topk=k,
+                topk_index_dtype=cutlass.Int64,
+                max_tokens_per_rank=t,
+                apply_topk_at_fc1=True,
+            )
+        )
+        impl_dict = dict(
+            save_training=not self.recompute_fc1,
+            mma_tiler_mnk=mma_tiler_mnk,
+            cluster_shape_mn=(2, 1),
+            use_2cta_instrs=True,
+            schedule_policy=("phase_interleave", phase_hint),
+            token_padding_block=64,
+            sf_padding_block=128,
+            work_id_mode="atomic_counter",
+            fc2_use_bulk=True,
+            epi_async_release=True,
+            epi_flag_batches=(1, 1),
+            launch_cluster_count=launch_clusters,
+            token_in_flag_batch=token_in_flag_batch,
+            token_back_mode=token_back_mode,
+            reduce_topk_in_kernel=False,
+            nvlink_barrier_mode="lockfree_double_buffered",
+            sm_arch="sm_100",
+        )
+        if ring_token_blocks is not None:
+            impl_dict["ring_token_blocks"] = ring_token_blocks
+        if self.combine_dedup:
+            impl_dict["combine_dedup"] = True
+        impl = ImplDesc(impl_dict)
+        self.kernel = BlockScaledSwapAbMegaMoeKernel(problem, impl)
+        lbytes, sbytes = self.kernel.get_workspace_sizes()
+        tbytes = self.kernel.get_tmp_buffer_bytes()
+        sf_pitch = self.kernel.token_comm.activation_sf_hidden_padded
+        # Keep only peer-accessed tensors inside the symmetric arena; output_activation is local-only.
+        sizes = (t * h // 2, t * sf_pitch, t * k * 4, t * k * 4, sbytes)
+        chunk_offsets = []
+        offset = 0
+        for nbytes in sizes:
+            chunk_offsets.append(offset)
+            offset += (nbytes + 255) // 256 * 256
+        arena_size = offset
+        self.handle = None
+        if self.ep > 1:
+            self.arena = symm.empty(arena_size, dtype=torch.uint8, device=dev)
+            self.handle = symm.rendezvous(self.arena, self.group)
+            peer_addrs = [self.handle.get_buffer(r, (arena_size,), torch.uint8).data_ptr() for r in range(self.ep)]
+            offsets = tuple(addr - self.arena.data_ptr() for addr in peer_addrs)
+        else:
+            self.arena = torch.empty(arena_size, dtype=torch.uint8, device=dev)
+            peer_addrs = [self.arena.data_ptr()]
+            offsets = (0,)
+        self.arena.zero_()
+        self.peer_bases = torch.tensor(peer_addrs, dtype=torch.int64, device=dev)
+        self.local = torch.zeros(lbytes, dtype=torch.uint8, device=dev)
+        self.tmp = torch.empty(max(tbytes, 128), dtype=torch.uint8, device=dev)
+        chunks = [self.arena[off : off + nbytes] for off, nbytes in zip(chunk_offsets, sizes)]
+        data, scale, prob, ids_i32, shared = chunks
+        self.data = data.view(t, h // 2)
+        self.wire_sf = scale.view(torch.float8_e4m3fn).view(t, sf_pitch)
+        self.scale = self.wire_sf if sf_pitch == h // 16 else torch.empty((t, h // 16), device=dev, dtype=torch.float8_e4m3fn)
+        self.prob = prob.view(torch.float32).view(t, k)
+        self.ids_i32 = ids_i32.view(torch.int32).view(t, k)
+        self.indices = torch.empty((t, k), dtype=torch.int64, device=dev)
+        self.inverse = torch.empty(t * self.ep * k + 1, device=dev, dtype=torch.int32)
+        self.norms = torch.empty(self.ep, device=dev, dtype=torch.float32)
+        self.alpha = torch.empty((3, local), device=dev, dtype=torch.float32)
+        # Lazy buffers: allocated only if caller uses logical weights, non-direct output, or fallback route table.
+        self.native_weights = None
+        self.output = None
+        self.row_ids = None
+        self._bound_cache_key = None
+        self._bound_cache_args = None
+        self.device = dev
+        fp4 = torch.float4_e2m1fn_x2
+        base_args = dict(
+            activation=self.data.view(fp4),
+            activation_sf=self.wire_sf,
+            fc1_alpha=self.alpha[0],
+            fc2_alpha=self.alpha[1],
+            fc1_norm_const=self.alpha[2],
+            topk_indices=self.indices,
+            topk_scores=self.prob,
+        )
+        self.args = {
+            n: ct.from_dlpack(v, assumed_align=4 if n in ("fc1_alpha", "fc2_alpha", "fc1_norm_const") else 16).mark_layout_dynamic(
+                leading_dim=ct.get_leading_dim(v)
+            )
+            for n, v in base_args.items()
+        }
+
+        def ptr(v):
+            return cute.runtime.make_ptr(cutlass.Uint8, v.data_ptr(), cute.AddressSpace.gmem, assumed_align=128)
+
+        self.args.update(
+            local_workspace=ptr(self.local),
+            shared_workspace=ptr(shared),
+            tmp_buffer=ptr(self.tmp),
+            peer_rank_ptr_mapper_host=SymmetricBufferHost(base_address=self.arena.data_ptr(), offsets=offsets, rank=topo.ep_rank, max_ranks=self.ep),
+        )
+        if self.recompute_fc1:
+            self.tape = torch.zeros(4, dtype=torch.int64, device=dev)
+        else:
+            self.tape = self.local.narrow(0, self.kernel._device_workspace.offset("fe.training_ptrs"), 32).view(torch.int64)
+            self.tape[0].fill_(self.inverse.data_ptr())
+
+        # Compile with zero-byte FakeTensors matching runtime ct.from_dlpack(...).mark_layout_dynamic(...) ABI.
+        def fake_dlpack_2d(dtype, align):
+            return make_fake_tensor(dtype, (cute.sym_int32(), cute.sym_int32()), (cute.sym_int64(), 1), assumed_align=align)
+
+        def fake_dlpack_3d_w(dtype, align):
+            return make_fake_tensor(
+                dtype,
+                (cute.sym_int32(), cute.sym_int32(), cute.sym_int32()),
+                (cute.sym_int64(), 1, cute.sym_int64()),
+                assumed_align=align,
+            )
+
+        compile_args = dict(
+            self.args,
+            fc1_weight=fake_dlpack_3d_w(cutlass.Float4E2M1FN, 16),
+            fc1_weight_sf=fake_dlpack_2d(cutlass.Float8E4M3FN, 16),
+            fc2_weight=fake_dlpack_3d_w(cutlass.Float4E2M1FN, 16),
+            fc2_weight_sf=fake_dlpack_2d(cutlass.Float8E4M3FN, 16),
+            output_activation=fake_dlpack_2d(cutlass.BFloat16, self.out_align),
+        )
+        self.compiled = cute.compile(self.kernel, **compile_args, stream=cuda.CUstream(torch.cuda.current_stream(dev).cuda_stream))
+
+        # Prepared fast helper kernels.
+        self.pack_x = FastForwardPackX(t, h, sf_pitch)
+        self.stage_i32 = StageRoutesAndMeta(t, k, local, ids_is_int64=False)
+        self.stage_i64 = None
+        self.gather_stream = torch.cuda.Stream(device=dev) if (self.ep > 1 and self.gather_clusters > 0) else None
+        self.peer_gather = (
+            FastPeerGatherX(
+                self.ep,
+                topo.ep_rank,
+                t,
+                h,
+                sf_pitch,
+                chunk_offsets[0],
+                chunk_offsets[1],
+                2 * self.gather_clusters if self.gather_clusters > 0 else 32,
+            )
+            if self.ep > 1
+            else None
+        )
+        self.fast_route = (
+            FastRouteTable(self.ep, topo.ep_rank, t, k, topo.ep_rank * local, local, state.rows, chunk_offsets[3], i, dev, zero_saved=not self.recompute_fc1)
+            if local <= 256
+            else None
+        )
+
+    def gather(self, dest, source):
+        if self.ep == 1:
+            dest.copy_(source)
+        else:
+            dist.all_gather_into_tensor(dest, source.contiguous(), group=self.group)
+
+    def bind_weights(self, weights, output_tensor):
+        from ._types import MoeEpNvfp4FusedForwardWeights
+
+        fp4 = torch.float4_e2m1fn_x2
+        if isinstance(weights, MoeEpNvfp4FusedForwardWeights):
+            key = (
+                weights.fc1_weight.data_ptr(),
+                weights.fc1_weight_sf.data_ptr(),
+                weights.fc2_weight.data_ptr(),
+                weights.fc2_weight_sf.data_ptr(),
+                output_tensor.data_ptr(),
+                output_tensor.shape,
+            )
+            if self._bound_cache_key == key:
+                return self._bound_cache_args
+            args = dict(self.args)
+            for name in ("fc1_weight", "fc1_weight_sf", "fc2_weight", "fc2_weight_sf"):
+                value = getattr(weights, name)
+                v = value.view(torch.float8_e4m3fn) if name.endswith("_sf") else value.view(fp4).transpose(1, 2)
+                args[name] = ct.from_dlpack(v, assumed_align=16).mark_layout_dynamic(leading_dim=ct.get_leading_dim(v))
+            args["output_activation"] = ct.from_dlpack(output_tensor, assumed_align=self.out_align).mark_layout_dynamic(
+                leading_dim=ct.get_leading_dim(output_tensor)
+            )
+            self._bound_cache_key = key
+            self._bound_cache_args = args
+            return args
+        args = dict(self.args)
+        if self.native_weights is None:
+            self.native_weights = make_native_banks(self.local_experts, self.h, self.i, self.device)
+        pack_weights(weights, self.native_weights)
+        (w1, s1), (w2, s2) = self.native_weights
+        for name, v in (
+            ("fc1_weight", w1.view(fp4).transpose(1, 2)),
+            ("fc1_weight_sf", s1.view(self.local_experts, -1)),
+            ("fc2_weight", w2.view(fp4).transpose(1, 2)),
+            ("fc2_weight_sf", s2.view(self.local_experts, -1)),
+        ):
+            args[name] = ct.from_dlpack(v, assumed_align=16).mark_layout_dynamic(leading_dim=ct.get_leading_dim(v))
+        args["output_activation"] = ct.from_dlpack(output_tensor, assumed_align=self.out_align).mark_layout_dynamic(
+            leading_dim=ct.get_leading_dim(output_tensor)
+        )
+        return args
+
+    def forward(self, state, x, ids, prob, weights, record):
+        main = torch.cuda.current_stream(self.device)
+        stream = cuda.CUstream(main.cuda_stream)
+        n = x.shape[0]
+        x_in = x if (x.is_contiguous() and x.data_ptr() % 16 == 0) else x.contiguous()
+        ids_in = ids if ids.is_contiguous() else ids.contiguous()
+        prob_in = prob if prob.is_contiguous() else prob.contiguous()
+
+        if ids_in.dtype == torch.int32:
+            stager = self.stage_i32
+        else:
+            if self.stage_i64 is None:
+                self.stage_i64 = StageRoutesAndMeta(self.t, self.k, state.topology.experts_per_rank, ids_is_int64=True)
+            stager = self.stage_i64
+
+        stager.launch(
+            ids_in.view(-1),
+            prob_in.view(-1),
+            self.indices.view(-1),
+            self.ids_i32.view(-1),
+            self.prob.view(-1),
+            weights.fc31_alpha.contiguous().view(-1),
+            weights.fc2_alpha.contiguous().view(-1),
+            weights.fc1_norm_const.contiguous().view(-1),
+            weights.input_norm.reshape(1),
+            self.alpha.view(-1),
+            record.activation_norms.view(-1),
+            self.tape,
+            0 if self.recompute_fc1 else record.fc1_preact.data_ptr(),
+            0 if self.recompute_fc1 else record.saved_a.data_ptr(),
+            0 if self.recompute_fc1 else record.saved_sfa.data_ptr(),
+            n * self.k,
+            stream,
+        )
+
+        self.pack_x.run(x_in, weights.input_norm, self.data, self.wire_sf, self.scale, n, stream)
+
+        if self.strict and self.ep > 1:
+            self.gather(self.norms, weights.input_norm.reshape(1))
+            torch._assert_async((self.norms == self.norms[:1]).all(), "TRT NVFP4 forward requires one checkpoint input scale across EP")
+
+        # One NVLink barrier publishes ids_i32, data, and wire_sf across all peers in self.arena.
+        if self.handle is not None:
+            self.handle.barrier()
+
+        # Launch non-blocking P2P NVLink pull of saved input payload & scales on reserved SMs (zero NCCL / zero gang-sync).
+        gstream = self.gather_stream if self.gather_stream is not None else main
+        if self.peer_gather is not None:
+            if gstream is not main:
+                gstream.wait_stream(main)
+            with torch.cuda.stream(gstream):
+                self.peer_gather.run(self.peer_bases, record.fc1_a, record.fc1_sfa, cuda.CUstream(gstream.cuda_stream))
+        else:
+            record.fc1_a.copy_(self.data)
+            record.fc1_sfa.view(torch.uint8).copy_(self.scale.view(torch.uint8))
+
+        if self.fast_route is not None:
+            self.fast_route.run(self.peer_bases, record, self.inverse, stream)
+        else:
+            all_ids = state.gather(self.indices, -1)
+            slots, counts, ends = route_table(all_ids, state.topology.ep_rank * state.topology.experts_per_rank, state.topology.experts_per_rank, state.rows)
+            record.route_slots.copy_(slots)
+            record.valid_route_counts.copy_(counts)
+            record.expert_offsets.copy_(ends)
+            if self.row_ids is None:
+                self.row_ids = torch.arange(state.rows, device=self.device, dtype=torch.int32)
+            self.inverse.scatter_(0, torch.where(slots >= 0, slots, self.inverse.numel() - 1), self.row_ids)
+
+        direct_out = record.output.shape == (self.t, self.h) and record.output.is_contiguous() and record.output.data_ptr() % self.out_align == 0
+        if direct_out:
+            out_target = record.output
+        else:
+            if self.output is None:
+                self.output = torch.empty((self.t, self.h), dtype=torch.bfloat16, device=self.device)
+            out_target = self.output
+        args = self.bind_weights(weights, out_target)
+        self.compiled(**args, stream=stream)
+
+        if self.peer_gather is not None and gstream is not main:
+            main.wait_stream(gstream)
+            if self.handle is not None:
+                # Ensure all peers finished reading our self.data/wire_sf before a back-to-back next forward overwrites them.
+                self.handle.barrier()
+
+        if not direct_out:
+            record.output[:n].copy_(self.output[:n])
+        return record.output[:n]
+
+    def close(self):
+        self.handle = None
+        self.arena = None
+        self.local = None
+        self.tmp = None
+        self.compiled = None
+
+
+class Nvfp4ForwardState:
+    """Self-contained SM100+ NVFP4 MegaMoE forward runtime."""
+
+    weight_storage_mode = "contiguous"
+
+    def __init__(self, resolved, device):
+        from cudnn.frost.buffers import cutedsl_requirement_error
+        from ._config import MoeEpFc1WeightLayout, _required_padded_rows
+        from ._types import MoeEpNativeWeightStorageMode, MoeFormat
+
+        error = cutedsl_requirement_error("Blackwell NVFP4 MoE forward")
+        if error:
+            raise RuntimeError(error)
+        config = resolved.public_config
+        self.path = config.data_path
+        self.topology = resolved.topology
+        self.group = config.parallel.ep_group
+        self.resolved = resolved
+        self.device = device
+        model = config.model
+        self.h, self.i, self.k = h, i, k = model.hidden_size, model.intermediate_size, model.top_k
+        self.max_tokens = t = config.parallel.max_tokens_per_rank
+        if t is None or t <= 0:
+            raise ValueError("NVFP4 preparation requires a positive max_tokens_per_rank")
+        e = self.topology.experts_per_rank
+        if self.topology.ep_size not in (1, 8):
+            raise ValueError("NVFP4 MegaMoE supports EP1 or one EP8 NVLink domain")
+        if h % 128 or i % 128 or k > 16:
+            raise ValueError("NVFP4 MegaMoE forward requires H and I divisible by 128 and top_k <= 16")
+        if self.path.fc1_weight_layout is not MoeEpFc1WeightLayout.GATE_THEN_UP:
+            raise ValueError("NVFP4 MegaMoE expects logical gate-then-up weights")
+        if self.path.output_format is not MoeFormat.BF16 or self.path.combine_format is not MoeFormat.BF16 or not self.path.apply_topk_in_fc1:
+            raise ValueError("NVFP4 MegaMoE requires BF16 output/combine and pre-FC2 routing")
+        if config.training_weight_storage_mode is not MoeEpNativeWeightStorageMode.CONTIGUOUS or config.parallel.drop_on_overflow:
+            raise ValueError("NVFP4 MegaMoE requires contiguous experts and dense routing")
+
+        raw = t * k * self.topology.ep_size
+        needed = _required_padded_rows(raw, experts_per_rank=e, padding_block=TILE)
+        self.rows = p = resolved.receive_capacity.physical_recv_pool_rows
+        if p < needed or p % TILE:
+            raise ValueError(f"NVFP4 physical_recv_pool_rows must cover {needed} rows in multiples of {TILE}")
+
+        u8, sf, f32 = torch.uint8, torch.float8_e4m3fn, torch.float32
+        self.requirements = {}
+
+        def spec(name, shape, dtype):
+            stride = torch.empty(shape, device="meta").stride()
+            self.requirements[name] = (shape, stride, dtype, 16)
+
+        self.compact_fc1_a = True
+        self.recompute_fc1 = bool(self.path.recompute_fc1)
+        fc1_a_rows = t * self.topology.ep_size
+        spec("output", (t, h), torch.bfloat16)
+        spec("fc1_a", (fc1_a_rows, h // 2), u8)
+        spec("fc1_sfa", (fc1_a_rows, h // 16), sf)
+        if not self.recompute_fc1:
+            spec("fc1_preact", (p, 2 * i), f32)
+            spec("saved_a", (p, i // 2), u8)
+            spec("saved_sfa", (p, i // 16), sf)
+        spec("route_slots", (p,), torch.int64)
+        spec("valid_route_counts", (e,), torch.int64)
+        spec("expert_offsets", (e,), torch.int64)
+        spec("activation_norms", (e, 2), f32)
+
+        self.buffers = {
+            "output": torch.empty((t, h), dtype=torch.bfloat16, device=device),
+        }
+        self.fused = FusedForward(self)
+
+    def public_requirements(self):
+        return dict(self.requirements)
+
+    def public_symmetric_buffers(self):
+        return {"output": self.buffers["output"]}
+
+    def gather(self, tensor, pad=0):
+        if self.topology.ep_size == 1:
+            return tensor.unsqueeze(0)
+        parts = [torch.empty_like(tensor) for _ in range(self.topology.ep_size)]
+        dist.all_gather(parts, tensor, group=self.group)
+        return torch.stack(parts, dim=0)
+
+    def forward(self, x, ids, prob, weights, out):
+        from ._types import MoeEpNvfp4ForwardWeights, MoeEpNvfp4FusedForwardWeights, MoeEpTrainingForwardOutputs
+        from ._validation import _validate_named_buffers, validate_readonly_against_outputs, validate_training_input
+
+        if not isinstance(weights, (MoeEpNvfp4ForwardWeights, MoeEpNvfp4FusedForwardWeights)):
+            raise TypeError(f"expected MoeEpNvfp4ForwardWeights or MoeEpNvfp4FusedForwardWeights, got {type(weights).__name__}")
+        if not isinstance(out, MoeEpTrainingForwardOutputs):
+            raise TypeError(f"expected MoeEpTrainingForwardOutputs, got {type(out).__name__}")
+        validate_training_input(
+            self.resolved,
+            "activation",
+            x,
+            ids,
+            prob,
+            device=self.device,
+            validate_expert_ids=self.resolved.public_config.validation_mode == "strict",
+        )
+        req_keys = ("output", "fc1_a", "fc1_sfa", "route_slots", "valid_route_counts", "expert_offsets", "activation_norms")
+        if not self.recompute_fc1:
+            req_keys = (*req_keys, "fc1_preact", "saved_a", "saved_sfa")
+        req_sub = {k: self.requirements[k] for k in req_keys}
+        _validate_named_buffers({k: getattr(out, k) for k in req_keys}, req_sub, device=self.device)
+        readonly = {"activation": x, "topk_idx": ids, "topk_weights": prob}
+        for name in _FORWARD_SCALES:
+            readonly[f"weights.{name}"] = getattr(weights, name)
+        validate_readonly_against_outputs(readonly, {k: getattr(out, k) for k in req_keys})
+        return self.fused.forward(self, x, ids, prob, weights, out)
+
+    def close(self):
+        with torch.cuda.device(self.device):
+            if self.fused is not None:
+                self.fused.close()
+                self.fused = None
