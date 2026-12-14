@@ -75,5 +75,14 @@ Requires CuTeDSL (`nvidia-cutlass-dsl >= 4.8.0`) and an SM100+ GPU.
 > computes a single shared pre-RHT global amax across the input tensor (shared by both
 > rowwise and colwise outputs when `return_colwise=True`), and
 > `nvfp4_weight_2d_quantize_forward` computes a single global amax across the entire 2D
-> or 3D weight tensor. Callers needing a separate post-RHT amax or per-expert global scale
-> can supply an explicit 1-element `encode_scale`.
+> or 3D weight tensor. For nonzero inputs, `encode_scale = 2688.0 / amax` is preserved
+> down to FP32 representability (`amax >= 8e-36`, avoiding `Inf`); all-zero inputs emit
+> `encode_scale = decode_scale = 1.0`. Callers needing a separate post-RHT amax or
+> per-expert global scale can supply an explicit 1-element `encode_scale`.
+>
+> **Stochastic rounding RNG semantics**: When `stochastic_rounding=True`, Philox4x32-7
+> draws are deterministic functions of `(group_index, rng_offset, rng_seed)` (with
+> distinct substreams for rowwise and colwise outputs). Keeping `(rng_seed, rng_offset)`
+> fixed guarantees bitwise-reproducible draws across repeated calls and CUDA Graph
+> replays. To obtain fresh independent draws across training steps or microbatches,
+> increment `rng_offset` (or vary `rng_seed`) on each call.

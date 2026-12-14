@@ -248,10 +248,15 @@ def test_nvfp4_training_quantizers_no_d2h_sync_and_plan_time_compile_cache():
         cudnn.ops.nvfp4_training_quantize_forward(x_other, return_colwise=True)
         cudnn.ops.nvfp4_weight_2d_quantize_forward(w_other, return_transpose=True)
         cudnn.ops.nvfp4_weight_2d_quantize_forward(w_other, enc, return_transpose=True)
+        # Varying rht_sign_mask while RHT is disabled must not trigger recompilation.
+        for mask in (1, 2, 3):
+            cudnn.ops.nvfp4_training_quantize_forward(x_other, rht=False, rht_sign_mask=mask)
+            cudnn.ops.nvfp4_training_quantize_forward(x_other, enc, rht=False, rht_sign_mask=mask)
+            cudnn.ops.nvfp4_training_quantize_forward(x_other, return_colwise=True, rht=False, rht_sign_mask=mask)
     finally:
         torch.cuda.set_sync_debug_mode("default")
     torch.cuda.synchronize()
-    assert len(kernels._COMPILE_CACHE) == cache_size_before, "Runtime shape change triggered unexpected recompile"
+    assert len(kernels._COMPILE_CACHE) == cache_size_before, "Runtime shape or inactive RHT mask triggered unexpected recompile"
 
 
 def test_nvfp4_training_quantizer_input_validation():
@@ -301,3 +306,30 @@ def test_nvfp4_zero_input_and_concurrent_streams_auto_amax():
     s2.synchronize()
     assert abs(ra["encode_scale"].item() - exp_a) / exp_a < 1e-4
     assert abs(rb["encode_scale"].item() - exp_b) / exp_b < 1e-4
+
+
+def test_nvfp4_small_finite_fp32_auto_vs_explicit_scale():
+    _require_sm100()
+    val = 1e-20
+    x = torch.full((128, 128), val, dtype=torch.float32, device="cuda")
+    exp_enc = torch.tensor([2688.0 / val], dtype=torch.float32, device="cuda")
+
+    # Activation rowwise + colwise
+    act_auto = cudnn.ops.nvfp4_training_quantize_forward(x, return_colwise=True)
+    act_expl = cudnn.ops.nvfp4_training_quantize_forward(x, exp_enc, return_colwise=True)
+    torch.testing.assert_close(act_auto["encode_scale"], exp_enc, rtol=1e-5, atol=0.0)
+    assert (act_auto["scale_tensor"].view(torch.uint8) != 0).all()
+    assert (act_auto["colwise_scale_tensor"].view(torch.uint8) != 0).all()
+    torch.testing.assert_close(act_auto["scale_tensor"].view(torch.uint8), act_expl["scale_tensor"].view(torch.uint8))
+    dq_act = _dequant_nvfp4(act_auto["packed_tensor"], act_auto["scale_tensor"], act_auto["decode_scale"], swizzled=True)
+    torch.testing.assert_close(dq_act, x, rtol=1e-3, atol=0.0)
+
+    # 2D weight W + W^T
+    w_auto = cudnn.ops.nvfp4_weight_2d_quantize_forward(x, return_transpose=True)
+    w_expl = cudnn.ops.nvfp4_weight_2d_quantize_forward(x, exp_enc, return_transpose=True)
+    torch.testing.assert_close(w_auto["encode_scale"], exp_enc, rtol=1e-5, atol=0.0)
+    assert (w_auto["scale_tensor"].view(torch.uint8) != 0).all()
+    assert (w_auto["transposed_scale_tensor"].view(torch.uint8) != 0).all()
+    torch.testing.assert_close(w_auto["scale_tensor"].view(torch.uint8), w_expl["scale_tensor"].view(torch.uint8))
+    dq_w = _dequant_nvfp4(w_auto["packed_tensor"], w_auto["scale_tensor"], w_auto["decode_scale"], swizzled=True)
+    torch.testing.assert_close(dq_w, x, rtol=1e-3, atol=0.0)

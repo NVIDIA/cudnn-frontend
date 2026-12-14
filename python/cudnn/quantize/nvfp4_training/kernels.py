@@ -227,9 +227,15 @@ class _FastAmaxScaleKernel:
                 prior = atomic_add_u32_acq_rel_addr(scratch_addr + Int64(4), Uint32(1))
                 if prior == Uint32(cute.arch.grid_dim()[0] - 1):
                     final_u32 = ld_u32_relaxed_gpu_addr(scratch_addr)
-                    final_amax = cute.math.max(final_u32.bitcast(Float32), Float32(1e-12))
-                    scales_out[0] = Float32(2688.0) / final_amax
-                    scales_out[1] = final_amax / Float32(2688.0)
+                    raw_amax = final_u32.bitcast(Float32)
+                    if raw_amax == Float32(0.0):
+                        scales_out[0] = Float32(1.0)
+                        scales_out[1] = Float32(1.0)
+                    else:
+                        # Preserve exact 2688 / amax down to FP32 representability (2688 / 8e-36 = 3.36e38 < FLT_MAX).
+                        safe_amax = cute.math.max(raw_amax, Float32(8.0e-36))
+                        scales_out[0] = Float32(2688.0) / safe_amax
+                        scales_out[1] = safe_amax / Float32(2688.0)
                     st_u32_relaxed_gpu_addr(scratch_addr, Uint32(0))
                     st_u32_relaxed_gpu_addr(scratch_addr + Int64(4), Uint32(0))
 
@@ -1048,7 +1054,8 @@ def compile_rowwise_quant(
     use_env_stream: bool = False,
     arch: tuple[int, int] | None = None,
 ):
-    key = ("rowwise", arch, torch_dtype, stochastic_rounding, rht, rht_sign_mask, swizzle_scales, use_env_stream)
+    eff_mask = (int(rht_sign_mask) & 0xFFFF) if rht else 0
+    key = ("rowwise", arch, torch_dtype, stochastic_rounding, rht, eff_mask, swizzle_scales, use_env_stream)
     fn = _COMPILE_CACHE.get(key)
     if fn is None:
         in_dt = _cutlass_in_dtype(torch_dtype)
@@ -1056,7 +1063,7 @@ def compile_rowwise_quant(
             in_dtype=in_dt,
             stochastic_rounding=stochastic_rounding,
             rht=rht,
-            rht_sign_mask=rht_sign_mask,
+            rht_sign_mask=eff_mask,
             swizzle_scales=swizzle_scales,
         )
         fn = cute.compile(
@@ -1088,7 +1095,8 @@ def compile_auto_rowwise_quant(
     use_env_stream: bool = False,
     arch: tuple[int, int] | None = None,
 ):
-    key = ("auto_rowwise", arch, torch_dtype, stochastic_rounding, rht, rht_sign_mask, swizzle_scales, use_env_stream)
+    eff_mask = (int(rht_sign_mask) & 0xFFFF) if rht else 0
+    key = ("auto_rowwise", arch, torch_dtype, stochastic_rounding, rht, eff_mask, swizzle_scales, use_env_stream)
     fn = _COMPILE_CACHE.get(key)
     if fn is None:
         in_dt = _cutlass_in_dtype(torch_dtype)
@@ -1096,7 +1104,7 @@ def compile_auto_rowwise_quant(
             in_dtype=in_dt,
             stochastic_rounding=stochastic_rounding,
             rht=rht,
-            rht_sign_mask=rht_sign_mask,
+            rht_sign_mask=eff_mask,
             swizzle_scales=swizzle_scales,
         )
         fn = cute.compile(
@@ -1132,7 +1140,8 @@ def compile_dual_quant(
     use_env_stream: bool = False,
     arch: tuple[int, int] | None = None,
 ):
-    key = ("dual", arch, torch_dtype, stochastic_rounding, rht_row, rht_col, rht_sign_mask, swizzle_scales, use_env_stream)
+    eff_mask = (int(rht_sign_mask) & 0xFFFF) if (rht_row or rht_col) else 0
+    key = ("dual", arch, torch_dtype, stochastic_rounding, rht_row, rht_col, eff_mask, swizzle_scales, use_env_stream)
     fn = _COMPILE_CACHE.get(key)
     if fn is None:
         in_dt = _cutlass_in_dtype(torch_dtype)
@@ -1141,7 +1150,7 @@ def compile_dual_quant(
             stochastic_rounding=stochastic_rounding,
             rht_row=rht_row,
             rht_col=rht_col,
-            rht_sign_mask=rht_sign_mask,
+            rht_sign_mask=eff_mask,
             swizzle_scales=swizzle_scales,
         )
         fn = cute.compile(
@@ -1178,7 +1187,8 @@ def compile_auto_dual_quant(
     use_env_stream: bool = False,
     arch: tuple[int, int] | None = None,
 ):
-    key = ("auto_dual", arch, torch_dtype, stochastic_rounding, rht_row, rht_col, rht_sign_mask, swizzle_scales, use_env_stream)
+    eff_mask = (int(rht_sign_mask) & 0xFFFF) if (rht_row or rht_col) else 0
+    key = ("auto_dual", arch, torch_dtype, stochastic_rounding, rht_row, rht_col, eff_mask, swizzle_scales, use_env_stream)
     fn = _COMPILE_CACHE.get(key)
     if fn is None:
         in_dt = _cutlass_in_dtype(torch_dtype)
@@ -1187,7 +1197,7 @@ def compile_auto_dual_quant(
             stochastic_rounding=stochastic_rounding,
             rht_row=rht_row,
             rht_col=rht_col,
-            rht_sign_mask=rht_sign_mask,
+            rht_sign_mask=eff_mask,
             swizzle_scales=swizzle_scales,
         )
         fn = cute.compile(

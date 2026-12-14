@@ -153,6 +153,13 @@ def nvfp4_training_quantize_forward(
     ``return_colwise=True`` (2D only), executes a single-pass 128x128
     XOR-swizzled SMEM kernel emitting both rowwise ``[M, K/2]`` and colwise
     transposed ``[K, ceil(M/16)*8]`` NVFP4 tensors.
+
+    When ``stochastic_rounding=True``, random bits are generated deterministically
+    from counter-based Philox4x32-7 keyed by ``(group_index, rng_offset, rng_seed)``.
+    Repeated calls (including repeated CUDA Graph replays) with unchanged tensor
+    coordinates and ``(rng_seed, rng_offset)`` produce bitwise-identical rounding
+    draws; advance ``rng_offset`` (or ``rng_seed``) per step or microbatch to
+    obtain independent stochastic draws.
     """
     torch = _torch()
 
