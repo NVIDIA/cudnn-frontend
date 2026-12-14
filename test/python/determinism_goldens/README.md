@@ -14065,6 +14065,23 @@ cd test/python
 python -m pytest -q -m L0 linear_attention/test_la.py::test_short_prefill_value_split
 ```
 
+## FROST KDA seedless BF16 piece-chain replay — 2026-12-14
+
+The private forward chain passes the independent FP64 reference and reproduces
+all BF16 output bytes when one CUDA Graph replays strong gates, mixed strong
+and weak heads, then strong gates again. The test uses 2,047 tokens, 12 heads
+and 128 key and value channels. It covers the partial last tile and checks the
+output after poisoning the captured buffer before each replay.
+
+One new L0 case passed on B200 SM100 with cuDNN 9.28, Frontend 1.36.0,
+PyTorch 2.15.0a0 with CUDA 13.5, and CuTe DSL 4.8.0, on the patch based on
+`af006618`. SM103 and SM107 replay for this path is unverified.
+
+```bash
+cd test/python
+python -m pytest -q -m L0 linear_attention/frost/test_kda_determinism.py::test_seedless_prefill_gate_rebind
+```
+
 ## FROST GDN and GDP summary workspace — 2026-12-14
 
 On B200 SM100 with cuDNN 9.28, Frontend 1.36.0, PyTorch 2.15.0a0 with

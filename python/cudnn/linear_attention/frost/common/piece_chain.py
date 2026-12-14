@@ -1,4 +1,3 @@
-# ADAPT provenance https://gitlab-master.nvidia.com/gkwasniewski/adapt
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
@@ -515,6 +514,73 @@ def load_walk_summary(h_addr, x_addr, state_values, columns: cutlass.Constexpr[i
     return values
 
 
+@cute.jit
+def check_published_entries(mM, heads, head, count, tidx, slice_id):
+    """Certify that each entry rounds to the preceding stored FP32 H.
+
+    The summary omits the last live piece. The final allocated M slot
+    holds its warp extrema, one flag per head, and a shared zero row.
+    Each CTA reads the same bounds before deciding whether to walk its
+    rows. One slice writes the flag and the prefill reads it after the
+    whole chain grid finishes.
+    """
+    pieces = cutlass.Int64(mM.shape[0])
+    heads64 = cutlass.Int64(heads)
+    tail = mM.iterator.raw_ptr() + (pieces - 1) * heads64 * 16384
+    flags = tail + pieces * heads64 * 4 * 3
+    shared_flag = cutlass.Array(cutlass.Int32, 1, space=cutlass.AddressSpace.smem)
+    if tidx < 32:
+        max_h = cutlass.Uint32(0)
+        min_h = cutlass.Uint32(0x7F800000)
+        max_m = cutlass.Uint32(0)
+        for i in cutlass.range(tidx, (count - 1) * 4, 32, unroll=1):
+            piece = i // cutlass.Int32(4)
+            warp = i % cutlass.Int32(4)
+            record = tail + ((cutlass.Int64(piece) * heads64 + head) * 4 + warp) * 3
+            max_h = cutlass.max(max_h, record.load().bitcast(cutlass.Uint32))
+            min_h = cutlass.min(min_h, (record + 1).load().bitcast(cutlass.Uint32))
+            if piece > 0:
+                max_m = cutlass.max(max_m, (record + 2).load().bitcast(cutlass.Uint32))
+        max_h = nvvm.inline_ptx(
+            "redux.sync.max.u32 $0, $1, 0xffffffff;",
+            write_only_types=[cutlass.Uint32],
+            read_only_args=[max_h],
+        )
+        min_h = nvvm.inline_ptx(
+            "redux.sync.min.u32 $0, $1, 0xffffffff;",
+            write_only_types=[cutlass.Uint32],
+            read_only_args=[min_h],
+        )
+        max_m = nvvm.inline_ptx(
+            "redux.sync.max.u32 $0, $1, 0xffffffff;",
+            write_only_types=[cutlass.Uint32],
+            read_only_args=[max_m],
+        )
+        if tidx == 0:
+            maximum_h = max_h.bitcast(cutlass.Float32)
+            minimum_h = min_h.bitcast(cutlass.Float32)
+            maximum_column = cutlass.max(max_m, cutlass.Uint32(0x00800000)).bitcast(cutlass.Float32) * cutlass.Float32(128)
+            # A column sum is at most 128 * max(abs(M)). Bound FP32
+            # multiply-accumulate roundoff and subnormal products with a
+            # factor of four and a minimum normal M magnitude. The limit
+            # lies below half the smaller adjacent FP32 spacing of every H.
+            # Each of the four rounded slice additions therefore leaves H
+            # unchanged. Induction gives the same inputs to the next piece.
+            accepted = (
+                minimum_h >= cutlass.Float32(2.0**-96)
+                and maximum_h <= cutlass.Float32(2.0**24)
+                and maximum_column <= cutlass.Float32(0.25)
+                and cutlass.Float32(4) * maximum_h * maximum_column < minimum_h * cutlass.Float32(2.0**-26)
+            )
+            shared_flag[0] = cutlass.Int32(accepted)
+            if slice_id == 0:
+                (flags + head).store(cutlass.Float32(1.0) if accepted else cutlass.Float32(0.0))
+    if head == 0 and slice_id == 0 and tidx < 128:
+        (flags + ((heads64 + 3) // 4) * 4 + tidx).store(cutlass.Float32(0.0))
+    nvvm.barrier_cta_sync()
+    return shared_flag[0] != cutlass.Int32(0)
+
+
 @cute.kernel
 def frost_state_chain(
     heads_out: cutlass.Int32,
@@ -544,6 +610,7 @@ def frost_state_chain(
     head_divisor: cutlass.Constexpr[int] = 1,
     head_phase: cutlass.Int32 = 0,
     skip_zero_transition: cutlass.Constexpr[bool] = False,
+    published_guard: cutlass.Constexpr[bool] = False,
 ):
     """CTA ``(seq, h, c)`` chains rows ``[c * rows, (c + 1) * rows)`` of the state and, under ``emit_summary``, the matching
     rows of the running M product.  Eight warps (two row groups times four k slices, lane ``l`` owning ``K / 32`` columns);
@@ -614,6 +681,10 @@ def frost_state_chain(
         seq_base = row_base // cutlass.Int32(HO)
         filled = (cutlass.Int32(mMainRows[seq + 1]) - row_base) // cutlass.Int32(HO)
         count = filled if filled > cutlass.Int32(0) else cutlass.Int32(1)
+
+    if cutlass.const_expr(published_guard):
+        if check_published_entries(mM, HO, h, count, tidx, cutlass.Int32(bid[2])):
+            nvvm.exit()
 
     sWalk = cutlass.Array(cutlass.Float32, rows * K, space=cutlass.AddressSpace.smem, alignment=16)
     if cutlass.const_expr(emit_summary):
@@ -1147,6 +1218,7 @@ def launch_state_chain(
     head_divisor: cutlass.Constexpr[int] = 1,
     head_phase: cutlass.Int32 = 0,
     skip_zero_transition: cutlass.Constexpr[bool] = False,
+    published_guard: cutlass.Constexpr[bool] = False,
 ) -> None:
     slices = cutlass.const_expr(dim_v // rows)
     grid = (num_seqs, heads_out // head_divisor, slices)
@@ -1180,6 +1252,7 @@ def launch_state_chain(
         head_divisor,
         head_phase,
         skip_zero_transition,
+        published_guard,
     ).launch(grid=grid, block=(CHAIN_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL)
 
 

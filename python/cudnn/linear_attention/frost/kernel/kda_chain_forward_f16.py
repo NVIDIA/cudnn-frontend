@@ -42,7 +42,7 @@ from cudnn.frost.buffers import DeviceView
 
 from cudnn.frost.compiled_cache import compile_cached
 
-from ..common.host import get_dtype
+from ..common.host import TENSOR_MAP_QWORDS, get_dtype
 from ..common.head_wave import state_wave_items
 from ..common.piece_chain import chain_rows_per_cta, dtype_name, launch_state_chain
 from . import kda_chain_prologue_f16, kda_prefill_f16, kda_summary_f16
@@ -150,6 +150,7 @@ def chain_forward_host(
     fold_composed: Optional[cute.Tensor] = None,
     state_head_divisor: cutlass.Constexpr[int] = 1,
     state_wave_counts: Optional[cute.Tensor] = None,
+    guarded_entries: cutlass.Constexpr[bool] = False,
 ) -> None:
     if cutlass.const_expr(fold_update is not None):
         launch_state_chain(
@@ -193,6 +194,13 @@ def chain_forward_host(
             )
         if cutlass.const_expr(final_indices is not None):
             final_indices = cute.make_tensor(final_indices.iterator + batch_base, cute.make_layout((num_seqs,), stride=(1,)))
+    summary_prologue_words = summary_words
+    summary_kernel_words = summary_words
+    if cutlass.const_expr(guarded_entries):
+        # Q is first in prefill's descriptor array, followed by K, V and gate.
+        stride = (cu_pieces_main.shape[0] - 1) * TENSOR_MAP_QWORDS
+        summary_prologue_words = None
+        summary_kernel_words = cute.make_tensor(prefill_words.iterator + stride, cute.make_layout((3 * stride,), stride=(1,)))
     kda_chain_prologue_f16.chain_prologue(
         pieces,
         unit_chunks,
@@ -213,7 +221,7 @@ def chain_forward_host(
         scheduler_all,
         None,
         None,
-        summary_words,
+        summary_prologue_words,
         None,
         None,
         None,
@@ -240,6 +248,7 @@ def chain_forward_host(
         batch_base=batch_base,
         tail_enable=tail_enable,
         summary_skip=1,
+        single_wave=guarded_entries,
     )
     for state_phase in cutlass.range(state_head_divisor):
         active_main_count = main_count
@@ -277,8 +286,9 @@ def chain_forward_host(
             work_items_summary,
             active_summary_count,
             scheduler_summary,
-            summary_words,
+            summary_kernel_words,
             stream,
+            publish_entry_extrema=guarded_entries,
         )
         launch_state_chain(
             heads_out,
@@ -307,6 +317,7 @@ def chain_forward_host(
             first_head_lo=first_head_lo,
             head_divisor=state_head_divisor,
             head_phase=state_phase,
+            published_guard=guarded_entries,
         )
         kda_prefill_f16.host(
             prefill_cfg,
@@ -331,6 +342,8 @@ def chain_forward_host(
             checkpoint_every_n,
             scale,
             stream,
+            guarded_h=state_h_summary if cutlass.const_expr(guarded_entries) else None,
+            guard_words=state_m_summary if cutlass.const_expr(guarded_entries) else None,
         )
 
 
@@ -407,6 +420,7 @@ def build_chain_forward(
     state_head_divisor=1,
     state_wave_counts=None,
     compile_host=None,
+    private_piece_states=False,
 ):
     """Compile a forward chain for static dtypes, dimensions, gates, output presence and head divisor.
 
@@ -429,6 +443,25 @@ def build_chain_forward(
     seed_name = dtype_name(seed.dtype) if has_seed else "float32"
     gate_scale_log2 = float(gate_lower_bound) * kda_summary_f16.LOG2_E
     fold_rows = chain_rows_per_cta(DV, DK, 1, gate.shape[1], num_sm) if fold_buffers[0] is not None else 0
+    # The last M slot is unused by this private, seedless forward chain.
+    # The synopsis and its common zero row fit there for at most 32 pieces.
+    guarded_entries = (
+        private_piece_states
+        and num_seqs == 1
+        and state_head_divisor == 1
+        and not (tail or length_rule or has_seed or tail_enable is not None)
+        and composed is None
+        and fold_buffers[0] is None
+        and checkpoints is None
+        and final_state is None
+        and 2 <= pieces <= 32
+        and pieces * heads_out <= min(num_sm, kda_chain_prologue_f16.SINGLE_WAVE_THREADS)
+        and DK == DV == 128
+        and dtype_name(q.dtype) == "bfloat16"
+        and dtype_name(state_x.dtype) == dtype_name(state_m.dtype) == "float32"
+        and safe_gate
+        and use_qk_l2norm
+    )
     disk_key = (
         str(q.dtype),
         str(state_x.dtype),
@@ -464,6 +497,7 @@ def build_chain_forward(
         tail_enable is not None,
         (int(fold_rows), tuple(str(buffer.dtype) if buffer is not None else None for buffer in fold_buffers)),
         int(state_head_divisor),
+        guarded_entries,
     )
     key = (*disk_key, int(device))
     if compile_host is not None or key not in chain_forward_cache:
@@ -573,6 +607,7 @@ def build_chain_forward(
             *fold_placeholders,
             int(state_head_divisor),
             from_dlpack(state_wave_counts, assumed_align=4).mark_layout_dynamic() if state_wave_counts is not None else None,
+            guarded_entries,
             cache_key=repr((__name__, disk_key)),
             symbol="frost_la_kda_chain_forward_f16",
             options="--enable-tvm-ffi --opt-level 2",

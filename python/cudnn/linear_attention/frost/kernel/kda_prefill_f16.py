@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
 #
 # This kernel is derived from cuDNN, NVIDIA Corporation.
 #
@@ -1731,6 +1732,8 @@ def compute1_warp_group(
     scale,
     bars,
     rz,
+    mGuardedH,
+    mGuardWords,
 ) -> None:
     """CG1 warp role (warps 8-11): persistent scheduler loop for the
     value-side TMEM staging, output drain, and state stores.
@@ -1828,6 +1831,16 @@ def compute1_warp_group(
                     if cutlass.const_expr(cfg.state_table):
                         seed_vw = 16 // (mState_init.element_type.width // 8)
                         seed_src = (mState_init.iterator + mState_init.layout((seed_row, head_o // cfg.state_head_divisor, value_dim + v_offset, 0))).raw_ptr()
+                        if cutlass.const_expr(mGuardedH is not None):
+                            heads = cutlass.Int64(mGuardWords.shape[1])
+                            pieces = cutlass.Int64(mGuardWords.shape[0])
+                            guard = mGuardWords.iterator.raw_ptr() + (pieces - 1) * heads * 16384 + pieces * heads * 4 * 3
+                            if (guard + head_o).load() == cutlass.Float32(1.0):
+                                if batch_idx > 0:
+                                    previous = batch_idx - cutlass.Int32(1)
+                                    seed_src = (mGuardedH.iterator + mGuardedH.layout((previous, head_o, value_dim + v_offset, 0))).raw_ptr()
+                                else:
+                                    seed_src = guard + ((heads + 3) // 4) * 4
                     if cutlass.const_expr(cfg.has_composed):
                         is_boundary = batch_idx == cutlass.Int32(0)
                         composed_src = (mComposed.iterator + mComposed.layout((cutlass.Int32(0), head_o, value_dim + v_offset, 0))).raw_ptr()
@@ -2813,6 +2826,8 @@ def host(
     checkpoint_every_n_tokens: cutlass.Int32,
     scale: cutlass.Float32,
     stream,
+    guarded_h: cute.Tensor | None = None,
+    guard_words: cute.Tensor | None = None,
 ) -> None:
     heads_out = cutlass.Int32(raw_gate.shape[1])
     if cutlass.const_expr(cfg.tiles_per_head > 1):
@@ -2852,6 +2867,8 @@ def host(
             scale,
             checkpoint_every_n_tokens,
             cutlass.Int32(0),
+            guarded_h,
+            guard_words,
         ).launch(
             grid=grid_shape,
             block=(cfg.threads_per_cta, 1, 1),
@@ -2889,6 +2906,8 @@ def frost_kda_prefill(
     scale: cutlass.Float32,
     checkpoint_every_n_tokens: cutlass.Int32,
     rz_arg: cutlass.Int32,
+    mGuardedH: cute.Tensor | None = None,
+    mGuardWords: cute.Tensor | None = None,
 ) -> None:
     """BT=16 KDA forward kernel (persistent, tile-scheduled)."""
     rz = release_zero(rz_arg)
@@ -3188,6 +3207,8 @@ def frost_kda_prefill(
             scale,
             bars,
             rz,
+            mGuardedH,
+            mGuardWords,
         )
 
 

@@ -669,6 +669,9 @@ for replay, batch-invariance, and stress-test results.
   BF16 sequence. On SM100 it replays bitwise when changing the gates and
   returns the complete sequence when an operand fails admission. This
   private cutoff is unverified on SM103 and SM107.
+  The BF16 KDA private seedless forward chain on SM100 also replays
+  bitwise across changing per-head gate strengths, including when the
+  last tile is partial. SM103 and SM107 replay are unverified for this path.
   KDA's packed workspace uses a shape-only bound on the number of piece slots;
   it preserves the per-sequence split rule and arithmetic. Compact-workspace
   output, gradient and CP-summary byte parity is additionally checked on SM103

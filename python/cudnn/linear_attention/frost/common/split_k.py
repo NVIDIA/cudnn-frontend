@@ -1037,6 +1037,20 @@ def piece_item_bounds(
 
 
 @cute.jit
+def write_piece_item(mWorkItems, dst, slot, head_idx, row_start, row_end, num_chunks, final_dst, dstate_dst):
+    mWorkItems[dst, 0] = slot
+    mWorkItems[dst, 1] = head_idx
+    mWorkItems[dst, 2] = cutlass.Int32(0)
+    mWorkItems[dst, 3] = num_chunks
+    mWorkItems[dst, 4] = cutlass.Int32(0)
+    mWorkItems[dst, 5] = num_chunks
+    mWorkItems[dst, 6] = row_start
+    mWorkItems[dst, 7] = row_end
+    mWorkItems[dst, WORK_ITEM_FINAL_DST] = final_dst
+    mWorkItems[dst, WORK_ITEM_DSTATE_DST] = dstate_dst
+
+
+@cute.jit
 def write_item(
     gen: cutlass.Constexpr[bool],
     b_t: cutlass.Constexpr[int],
@@ -1063,16 +1077,7 @@ def write_item(
         slot, head_idx, row_start, row_end, num_chunks, final_dst, dstate_dst = piece_item_bounds(
             b_t, n_heads_out, mCuSeqlens, mRowBase, mSlotRows, src, expand_num, first_head_lo, first_slot
         )
-        mWorkItems[dst, 0] = slot
-        mWorkItems[dst, 1] = head_idx
-        mWorkItems[dst, 2] = cutlass.Int32(0)
-        mWorkItems[dst, 3] = num_chunks
-        mWorkItems[dst, 4] = cutlass.Int32(0)
-        mWorkItems[dst, 5] = num_chunks
-        mWorkItems[dst, 6] = row_start
-        mWorkItems[dst, 7] = row_end
-        mWorkItems[dst, WORK_ITEM_FINAL_DST] = final_dst
-        mWorkItems[dst, WORK_ITEM_DSTATE_DST] = dstate_dst
+        write_piece_item(mWorkItems, dst, slot, head_idx, row_start, row_end, num_chunks, final_dst, dstate_dst)
     elif cutlass.const_expr(gen):
         item = src
         if cutlass.const_expr(item_base is not None):

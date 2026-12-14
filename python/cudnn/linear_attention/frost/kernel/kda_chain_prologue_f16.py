@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
 
 """
 Chunked Kimi Delta Attention (KDA) piece-chain prologue for SM100 / SM103 / SM107 (Cutlass primitives): the one launch that
@@ -30,12 +31,62 @@ import cutlass.experimental.primitives as nvvm
 
 from cudnn.frost.tile_dsl.barrier import wait_on_dependent_grids
 
-from ..common.piece_chain import CHAIN_MIN_PIECES, piece_table_body
-from ..common.split_k import ORDER_CAPACITY, ORDER_ELEMENTS, ORDER_THREADS, expanded_cu_seqlen, gen_interval_items, order_body
+from ..common.piece_chain import CHAIN_MIN_PIECES, chunks_per_slot, piece_span, piece_table_body
+from ..common.split_k import ORDER_CAPACITY, ORDER_ELEMENTS, ORDER_THREADS, expanded_cu_seqlen, gen_interval_items, order_body, write_piece_item
 from . import kda_bprop_f16, kda_bprop_summary_f16, kda_prefill_f16, kda_recompute_f16, kda_summary_f16
 from cudnn.frost.pdl import graph_pdl_default
 
 USE_PDL = graph_pdl_default()
+SINGLE_WAVE_THREADS = 160
+
+
+@cute.jit
+def single_wave_tables(
+    pieces,
+    unit_chunks: cutlass.Constexpr[int],
+    b_t: cutlass.Constexpr[int],
+    heads,
+    tidx,
+    offsets,
+    cuts,
+    main_rows,
+    summary_rows,
+    main_count,
+    summary_count,
+    work_items,
+    work_items_summary,
+    scheduler,
+):
+    """Write a single sequence's two one-wave tables without sorting."""
+    start = cutlass.Int32(offsets[0])
+    length = cutlass.Int32(offsets[1]) - start
+    chunks = cute.ceil_div(length, b_t)
+    span_chunks = chunks_per_slot(unit_chunks, chunks, pieces)
+    span_tokens, last = piece_span(pieces, unit_chunks, b_t, 1, False, length, span_chunks)
+    if tidx < cuts.shape[0]:
+        cuts[tidx] = start + cutlass.min(cutlass.Int64(tidx) * span_tokens, cutlass.Int64(length)).to(cutlass.Int32)
+    if tidx == 0:
+        main_rows[0] = cutlass.Int32(0)
+        main_rows[1] = (last + 1) * heads
+        summary_rows[0] = cutlass.Int32(0)
+        summary_rows[1] = last * heads
+        main_count[0] = (last + 1) * heads
+        summary_count[0] = last * heads
+    for i in cutlass.range(tidx, scheduler.shape[0], SINGLE_WAVE_THREADS, unroll=1):
+        scheduler[i] = cutlass.Int32(0)
+    if tidx < (last + 1) * heads:
+        slot = tidx // heads
+        head = tidx % heads
+        row_start = start + cutlass.min(cutlass.Int64(slot) * span_tokens, cutlass.Int64(length)).to(cutlass.Int32)
+        row_end = start + cutlass.min(cutlass.Int64(slot + 1) * span_tokens, cutlass.Int64(length)).to(cutlass.Int32)
+        row_chunks = cute.ceil_div(row_end - row_start, b_t)
+        first = cutlass.Int32(0) if slot == 0 else cutlass.Int32(-1)
+        final = cutlass.Int32(0) if slot == last else cutlass.Int32(-1)
+        write_piece_item(work_items, tidx, slot, head, row_start, row_end, row_chunks, final, first)
+        if slot < last:
+            final = cutlass.Int32(0) if slot == last - 1 else cutlass.Int32(-1)
+            write_piece_item(work_items_summary, tidx, slot, head, row_start, row_end, row_chunks, final, first)
+    nvvm.barrier_cta_sync()
 
 
 @cute.kernel
@@ -99,6 +150,7 @@ def frost_kda_chain_prologue(
     tail_enable: Optional[cute.Tensor] = None,
     m_count: Optional[cute.Tensor] = None,
     summary_skip: cutlass.Constexpr[int] = 0,
+    single_wave: cutlass.Constexpr[bool] = False,
 ) -> None:
     if cutlass.const_expr(USE_PDL):
         wait_on_dependent_grids()
@@ -112,7 +164,44 @@ def frost_kda_chain_prologue(
     enabled = True
     if cutlass.const_expr(tail_enable is not None):
         enabled = cutlass.Int32(tail_enable[0]) != cutlass.Int32(0)
-    if enabled:
+    if cutlass.const_expr(single_wave):
+        single_wave_tables(
+            pieces,
+            unit_chunks,
+            b_t,
+            n_heads_out,
+            tidx,
+            cu_seqlens,
+            cu_pieces,
+            main_rows,
+            summary_rows,
+            main_count,
+            summary_count,
+            work_items,
+            work_items_summary,
+            scheduler,
+        )
+        # The summary shares K, V and gate maps from the prefill array.
+        kda_prefill_f16.build_descs_body(
+            widx,
+            base_q,
+            base_k,
+            base_v,
+            base_gate,
+            base_o,
+            base_checkpoint,
+            prefill_words,
+            cu_pieces,
+            q,
+            k,
+            v,
+            gate,
+            o,
+            None,
+            cutlass.Int32(cu_pieces.shape[0]) - 1,
+            checkpoint_every_n,
+        )
+    elif enabled:
         # ---- piece table -----------------------------------------------------------------
         piece_table_body(
             ORDER_THREADS,
@@ -386,6 +475,7 @@ def chain_prologue(
     tail_enable=None,
     m_count=None,
     summary_skip: cutlass.Constexpr[int] = 0,
+    single_wave: cutlass.Constexpr[bool] = False,
 ) -> None:
     swizzle_128b = tma.TensorMapSwizzle.s128b
     head_floor = cutlass.Int32(0)
@@ -537,7 +627,13 @@ def chain_prologue(
         tail_enable,
         m_count,
         summary_skip,
-    ).launch(grid=(1, 1, 1), block=(ORDER_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL)
+        single_wave,
+    ).launch(
+        grid=(1, 1, 1),
+        block=(SINGLE_WAVE_THREADS if cutlass.const_expr(single_wave) else ORDER_THREADS, 1, 1),
+        stream=stream,
+        use_pdl=USE_PDL,
+    )
 
 
 frost_kda_chain_prologue.set_name_prefix("cudnn", remove_cutlass_symbol=False)

@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
 #
 # This kernel is derived from cuDNN, NVIDIA Corporation.
 #
@@ -127,6 +128,7 @@ from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_tensormap_acquire
 from cudnn.frost.tile_dsl.pointwise import (
     opaque_i32,
     sigmoid,
+    sigmoid2,
     opaque_f32_zero,
     opaque_i32_zero,
     fadd2,
@@ -443,7 +445,7 @@ def tcgen05_mma_warp(
     nvvm.tcgen05_alloc(sTmem_base, cutlass.Int32(512), group=nvvm.CTAGroup.CTA_1)
     nvvm.barrier_cta_sync(cfg.tmem_lifecycle_barrier_id, thread_count=cfg.tmem_user_threads)
     tmem_base = sTmem_base.load()
-    state_update_n = cutlass.const_expr(cfg.d_k // 2 if cfg.d_k // 2 >= 64 else cfg.d_k)
+    state_update_n = cutlass.const_expr(cfg.d_k // 2 if cfg.d_k // 2 >= 64 and not cfg.publish_entry_extrema else cfg.d_k)
     state_update_split = cutlass.const_expr(state_update_n < cfg.d_k)
     k_restore_right_bytes = cutlass.const_expr(cfg.b_t * 128)
     state_input_ptr_h = nvvm.make_tmem_ptr(tmem_base + cfg.tmem_state_input_h_offset, cutlass.Int8)
@@ -928,7 +930,23 @@ def compute0_warp_group(
                 for row in cutlass.range_constexpr(cfg.b_t):
                     gate_raw[row] = (sGate_ptr + (gate_row_offsets[row % 8] + row * 64)).load().to(cutlass.Float32)
             g_prefix_regs = cutlass.Array(cutlass.Float32, cfg.b_t, alignment=16)
-            if cutlass.const_expr(cfg.safe_gate):
+            if cutlass.const_expr(cfg.safe_gate and cfg.publish_entry_extrema):
+                for pair in cutlass.range_constexpr(cfg.b_t // 2):
+                    first, second = fadd2(
+                        gate_raw[2 * pair],
+                        gate_raw[2 * pair + 1],
+                        cg0_dt_bias_value,
+                        cg0_dt_bias_value,
+                    )
+                    first, second = fmul2(cg0_a_log_exp, cg0_a_log_exp, first, second)
+                    first, second = sigmoid2(first, second)
+                    g_prefix_regs[2 * pair], g_prefix_regs[2 * pair + 1] = fmul2(
+                        first,
+                        second,
+                        cutlass.Float32(cfg.gate_scale_log2),
+                        cutlass.Float32(cfg.gate_scale_log2),
+                    )
+            elif cutlass.const_expr(cfg.safe_gate):
                 for row in cutlass.range_constexpr(cfg.b_t):
                     g_prefix_regs[row] = gate_scale(cfg, cg0_a_log_exp * (gate_raw[row] + cg0_dt_bias_value))
             else:
@@ -1955,6 +1973,10 @@ def compute1_warp_group(
 
         owns_final = write_end == batch_num_chunks
 
+        if cutlass.const_expr(cfg.publish_entry_extrema):
+            largest_h = cutlass.Uint32(0)
+            smallest_h = cutlass.Uint32(0x7F800000)
+            largest_m = cutlass.Uint32(0)
         # ---- final state stores; empty items pass the seeds through ------------------
         if batch_seqlen > 0:
             if owns_final:
@@ -1967,6 +1989,11 @@ def compute1_warp_group(
                         nvvm.make_tmem_ptr(row_lo_addr + state_col_id_h + key_block_start, cutlass.Float32),
                         num=32,
                     )
+                    if cutlass.const_expr(cfg.publish_entry_extrema):
+                        for j in cutlass.range_constexpr(32):
+                            bits = loaded[j].bitcast(cutlass.Uint32) & cutlass.Uint32(0x7FFFFFFF)
+                            largest_h = cutlass.max(largest_h, bits)
+                            smallest_h = cutlass.min(smallest_h, bits)
                     for g in cutlass.range_constexpr(32 // state_vw):
                         if row_valid_h:
                             (state_dst + key_block_start + g * state_vw).store(
@@ -1986,6 +2013,10 @@ def compute1_warp_group(
                         nvvm.make_tmem_ptr(row_lo_addr + state_col_id_m + key_block_start, cutlass.Float32),
                         num=32,
                     )
+                    if cutlass.const_expr(cfg.publish_entry_extrema):
+                        for j in cutlass.range_constexpr(32):
+                            bits = loaded[j].bitcast(cutlass.Uint32) & cutlass.Uint32(0x7FFFFFFF)
+                            largest_m = cutlass.max(largest_m, bits)
                     for g in cutlass.range_constexpr(32 // state_vw):
                         if row_store_m:
                             (state_dst + key_block_start + g * state_vw).store(
@@ -2038,6 +2069,38 @@ def compute1_warp_group(
                 mTransition[batch_idx, head_o // cfg.state_head_divisor, key_dim + m_offset, key_dim + m_offset] = cutlass.Float32(1.0).to(
                     mTransition.element_type
                 )
+        if cutlass.const_expr(cfg.publish_entry_extrema):
+            if owns_final or batch_seqlen == 0:
+                heads = cutlass.Int64(mTransition.shape[1])
+                pieces = cutlass.Int64(mTransition.shape[0])
+                tail = mTransition.iterator.raw_ptr() + (pieces - 1) * heads * 16384
+                record = tail + ((cutlass.Int64(batch_idx) * heads + head_o) * 4 + value_dim // 32) * 3
+                if batch_seqlen == 0:
+                    largest_h = cutlass.Uint32(0x7F800000)
+                    smallest_h = cutlass.Uint32(0)
+                    largest_m = cutlass.Uint32(0x7F800000)
+                largest_h = nvvm.inline_ptx(
+                    "redux.sync.max.u32 $0, $1, 0xffffffff;",
+                    write_only_types=[cutlass.Uint32],
+                    read_only_args=[largest_h],
+                )
+                smallest_h = nvvm.inline_ptx(
+                    "redux.sync.min.u32 $0, $1, 0xffffffff;",
+                    write_only_types=[cutlass.Uint32],
+                    read_only_args=[smallest_h],
+                )
+                largest_m = nvvm.inline_ptx(
+                    "redux.sync.max.u32 $0, $1, 0xffffffff;",
+                    write_only_types=[cutlass.Uint32],
+                    read_only_args=[largest_m],
+                )
+                # Classify nonfinite magnitudes as infinity for the guard.
+                h_max = cutlass.min(largest_h, cutlass.Uint32(0x7F800000)).bitcast(cutlass.Float32)
+                m_max = cutlass.min(largest_m, cutlass.Uint32(0x7F800000)).bitcast(cutlass.Float32)
+                if lane_idx == 0:
+                    record.store(h_max)
+                    (record + 1).store(smallest_h.bitcast(cutlass.Float32))
+                    (record + 2).store(m_max)
         cum_chunk_base += num_chunks_tile
         tile_idx, scheduler_state = scheduler_next_tile(cfg, bars, sScheduler, scheduler_state, elect_one, rz)
 
@@ -2228,7 +2291,10 @@ def host(
     scheduler_counter: cute.Tensor,
     tensormap_workspace: cute.Tensor,
     stream,
+    publish_entry_extrema: cutlass.Constexpr[bool] = False,
 ) -> None:
+    if cutlass.const_expr(publish_entry_extrema):
+        cfg = dataclasses.replace(cfg, publish_entry_extrema=True)
     heads_out = cutlass.Int32(raw_gate.shape[1])
     if cutlass.const_expr(cfg.tiles_per_head > 1):
         heads_out = heads_out * cutlass.Int32(cfg.tiles_per_head)
@@ -2566,6 +2632,7 @@ class KdaSummaryCfg:
     d_k: int
     d_v: int
     state_head_divisor: int = 1
+    publish_entry_extrema: bool = False
     state_table: bool = True
     has_composed: bool = False
     tiles_per_head: int = 1
