@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
 #
 # This kernel is derived from cuDNN, NVIDIA Corporation.
 #
@@ -1017,17 +1018,36 @@ def chain_warp_group(
             if write_end == batch_num_chunks:
                 gState_out = mState_out[None, None, head_o, batch_idx]
                 state_vw = 16 // (mState_out.element_type.width // 8)
-                state_dst = (gState_out.iterator + gState_out.layout((gmem_row, 0))).raw_ptr()
+                state_ptr = gState_out.iterator + gState_out.layout((gmem_row, 0))
+                if cutlass.const_expr(cfg.packed_transition and not is_h):
+                    packed_dst = cute.recast_ptr(state_ptr, dtype=cutlass.BFloat16).raw_ptr()
+                    state_vw = 8
+                else:
+                    state_dst = state_ptr.raw_ptr()
                 for i in cutlass.range_constexpr(num_ldtms):
                     state_vec = nvvm.tcgen05_ld("32x32b", nvvm.make_tmem_ptr(row_lo_addr + tmem_state_col + i * ldtm_width, cutlass.Float32), num=32)
                     if row_store:
                         for g in cutlass.range_constexpr(ldtm_width // state_vw):
-                            (state_dst + i * ldtm_width + g * state_vw).store(
-                                cutlass.Vector.from_elements(
-                                    tuple(state_vec[g * state_vw + t].to(mState_out.element_type) for t in range(state_vw)), mState_out.element_type
-                                ),
-                                alignment=16,
-                            )
+                            if cutlass.const_expr(cfg.packed_transition and not is_h):
+                                offset = i * ldtm_width + g * state_vw
+                                values = [state_vec[g * state_vw + t] for t in range(state_vw)]
+                                high = [x.to(cutlass.BFloat16) for x in values]
+                                low = [(x - y.to(cutlass.Float32)).to(cutlass.BFloat16) for x, y in zip(values, high)]
+                                (packed_dst + offset).store(
+                                    cutlass.Vector.from_elements(tuple(high), cutlass.BFloat16),
+                                    alignment=16,
+                                )
+                                (packed_dst + cfg.d_k + offset).store(
+                                    cutlass.Vector.from_elements(tuple(low), cutlass.BFloat16),
+                                    alignment=16,
+                                )
+                            else:
+                                (state_dst + i * ldtm_width + g * state_vw).store(
+                                    cutlass.Vector.from_elements(
+                                        tuple(state_vec[g * state_vw + t].to(mState_out.element_type) for t in range(state_vw)), mState_out.element_type
+                                    ),
+                                    alignment=16,
+                                )
         else:
             if write_end == batch_num_chunks and not skip_m:
                 gState_out = mState_out[None, None, head_o, batch_idx]
@@ -1054,7 +1074,14 @@ def chain_warp_group(
                                 gState_out[gmem_row, i * ldtm_width + k] = cutlass.Float32(0.0).to(mState_out.element_type)
                     if cutlass.const_expr(not is_h):
                         if row_store:
-                            gState_out[gmem_row, gmem_row] = cutlass.Float32(1.0).to(mState_out.element_type)
+                            if cutlass.const_expr(cfg.packed_transition):
+                                packed = cute.make_tensor(
+                                    cute.recast_ptr(gState_out.iterator, dtype=cutlass.BFloat16),
+                                    cute.make_layout((cfg.d_k, 2 * cfg.d_k), stride=(2 * cfg.d_k, 1)),
+                                )
+                                packed[gmem_row, gmem_row] = cutlass.BFloat16(1.0)
+                            else:
+                                gState_out[gmem_row, gmem_row] = cutlass.Float32(1.0).to(mState_out.element_type)
 
         tile_idx, scheduler_state = scheduler_next_tile(cfg, bars, sScheduler, scheduler_state, elect_one, rz)
 
@@ -1638,6 +1665,7 @@ class GdnSummaryCfg:
     state_table: bool = True
     has_composed: bool = False
     skip_first_m: bool = False
+    packed_transition: bool = False
     scheduler_stages: int = CFG.SMEM_SCHEDULER_STAGES
 
     # ---- fixed constants stamped from CFG at build time ------------------------------
@@ -1702,6 +1730,7 @@ def build_cfg(
     state_table: Optional[bool] = None,
     has_composed: bool = False,
     skip_first_m: bool = False,
+    packed_transition: bool = False,
 ) -> GdnSummaryCfg:
     """Build the per-compile ``GdnSummaryCfg`` (io_dtype in {Float16, BFloat16}; acc is always Float32).  ``tiles_per_head`` > 1
     runs every gate head as ``tiles_per_head`` tiles of ``d_v`` value columns of H each; with a square state every tile also
@@ -1717,6 +1746,7 @@ def build_cfg(
         state_table=use_initial_state if state_table is None else bool(state_table),
         has_composed=bool(has_composed),
         skip_first_m=bool(skip_first_m),
+        packed_transition=bool(packed_transition),
         log_gate=log_gate,
         safe_gate=safe_gate,
         d_k=d_k,

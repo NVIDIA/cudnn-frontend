@@ -164,3 +164,124 @@ def test_chunk_inverse_dense_shared_key(dtype):
     eye = torch.eye(block, dtype=torch.float64).expand_as(lower)
     reference = torch.linalg.solve_triangular(eye + lower, eye, upper=False, unitriangular=True) * beta.T[:, None, :]
     torch.testing.assert_close(dense["tinv"][0].cpu().double(), reference, atol=0.002, rtol=0.02)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=("bf16", "fp16"))
+def test_prepared_summary_packed_transition_replay(dtype):
+    from cudnn.frost.device import current_device, multiprocessor_count
+    from cudnn.linear_attention.frost.common.host import tensormap_workspace_bytes
+    from cudnn.linear_attention.frost.common.piece_chain import chain_rows_per_cta, piece_table_layout
+    from cudnn.linear_attention.frost.common.split_k import WORK_ITEM_FIELDS
+    from cudnn.linear_attention.frost.kernel import gdn_chain_forward_f16, gdn_summary_f16
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("FROST prepared summary requires SM100, SM103, or SM107")
+    device = current_device()
+    b_t = gdn_summary_f16.CFG.B_T
+    length, heads, width, pieces = 8 * b_t, 4, 128, 4
+    rng = torch.Generator().manual_seed(670887)
+    k = (torch.randn(length, heads // 2, width, generator=rng) * 0.09).to(dtype)
+    v = (torch.randn(length, heads, width, generator=rng) * 0.2).to(dtype)
+    gate = -0.001 - 0.002 * torch.rand(length, heads, generator=rng)
+    # The tail transitions stay nonzero so the fold must consume each piece.
+    inverse = torch.full((length // b_t + 1, heads, b_t, b_t), float("nan"), dtype=dtype)
+    inverse[:-1] = torch.eye(b_t, dtype=dtype) * 0.125
+
+    keys = k.double().repeat_interleave(2, dim=1)
+    values = v.double()
+    carry = torch.zeros((heads, width, width), dtype=torch.float64)
+    for chunk, start in enumerate(range(0, length, b_t)):
+        sample = slice(start, start + b_t)
+        kc = keys[sample].transpose(0, 1)
+        vc = values[sample].transpose(0, 1)
+        prefix = gate[sample].T.double().cumsum(-1)
+        residual = vc - (kc @ carry.transpose(-1, -2)) * prefix.exp().unsqueeze(-1)
+        update = inverse[chunk].double() @ residual
+        tail = (prefix[:, -1:] - prefix).exp().unsqueeze(-1)
+        carry = carry * prefix[:, -1:].exp().unsqueeze(-1) + update.transpose(-1, -2) @ (tail * kc)
+
+    operands = {"k": k.to(device), "v": v.to(device), "gate": gate.to(device), "tinv": inverse.to(device)}
+    before = {name: value.clone() for name, value in operands.items()}
+    sms = multiprocessor_count(device)
+    layout = piece_table_layout(1, pieces, heads)
+
+    def frame():
+        def empty(shape, dtype=torch.int32):
+            return torch.empty(shape, dtype=dtype, device=device)
+
+        scheduler = empty((6,))
+        return dict(
+            **operands,
+            beta=operands["gate"],
+            a_log=None,
+            dt_bias=None,
+            cu_seqlens=torch.tensor([0, length], dtype=torch.int32, device=device),
+            cu_pieces=empty((pieces + 1,)),
+            main_rows=empty((2,)),
+            summary_rows=empty((2,)),
+            main_count=empty((1,)),
+            summary_count=empty((1,)),
+            work_items=empty((layout.item_rows, WORK_ITEM_FIELDS)),
+            scheduler_all=scheduler,
+            scheduler_summary=scheduler[:2],
+            tinv_words=None,
+            tinv_rows=None,
+            tinv_row_count=None,
+            summary_words=empty((tensormap_workspace_bytes(gdn_summary_f16, pieces) // 8,), torch.int64),
+            state_h=empty((pieces, heads, width, width), torch.float32),
+            state_m=empty((pieces, heads, width, width), torch.float32),
+            seed=None,
+            final_state=empty((1, heads, width, width), torch.float32),
+            transition=None,
+            pieces=pieces,
+            heads_out=heads,
+            num_seqs=1,
+        )
+
+    frames = [frame(), frame()]
+    current = torch.cuda.current_stream(device)
+    compiled = gdn_chain_forward_f16.build_chain_summary(
+        **frames[0],
+        unit_chunks=1,
+        b_t=b_t,
+        expand_num=1,
+        length_rule=False,
+        log_gate=True,
+        safe_gate=False,
+        use_beta_sigmoid=False,
+        allow_neg_eigval=False,
+        chain_rows=chain_rows_per_cta(width, width, 1, heads, sms),
+        device=device,
+        num_sm=sms,
+        stream=current.cuda_stream,
+        tail=True,
+        prepared_tensor_fold=True,
+    )
+    streams = [torch.cuda.Stream(device=device) for _ in frames]
+    graphs = []
+    for buffers, stream in zip(frames, streams):
+        stream.wait_stream(current)
+        with torch.cuda.stream(stream):
+            gdn_chain_forward_f16.run_chain_summary(compiled, **buffers, stream=stream.cuda_stream)
+        stream.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            buffers["final_state"].fill_(float("nan"))
+            buffers["state_m"].fill_(float("nan"))
+            gdn_chain_forward_f16.run_chain_summary(compiled, **buffers, stream=stream.cuda_stream)
+        graphs.append(graph)
+
+    reference = None
+    for _ in range(4):
+        for graph, stream in zip(graphs, streams):
+            with torch.cuda.stream(stream):
+                graph.replay()
+        torch.cuda.synchronize(device)
+        for buffers in frames:
+            output = {"state": buffers["final_state"]}
+            if reference is None:
+                torch.testing.assert_close(output["state"][0].cpu().double(), carry, atol=0.003, rtol=0.02)
+                reference = snapshot(output)
+            assert_bitwise(output, reference, "prepared summary replay")
+    assert_bitwise(operands, before, "prepared input bytes")

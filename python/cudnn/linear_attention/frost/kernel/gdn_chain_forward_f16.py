@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
+# Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
 #
 # This kernel is derived from cuDNN, NVIDIA Corporation.
 #
@@ -32,13 +33,13 @@ import cutlass.cute as cute
 from cutlass.cute.runtime import from_dlpack
 
 from cudnn import cpp_launcher
-from cudnn.frost.buffers import DeviceView
+from cudnn.frost.buffers import DeviceView, data_ptr
 from cudnn.frost.compiled_cache import compile_cached
 
 from ..common import l2norm
 from ..common.host import get_dtype, family_slots
 from ..common.piece_chain import chain_rows_per_cta, dtype_name, launch_state_chain
-from . import gdn_chain_prologue_f16, gdn_prefill_f16, gdn_summary_f16, gdn_tinv_f16
+from . import gdn_chain_prologue_f16, gdn_prefill_f16, gdn_summary_f16, gdn_tinv_f16, manual_cute_fold
 
 CHAIN_FORWARD_BUFFERS = (
     "q",
@@ -846,6 +847,7 @@ def chain_summary_host(
     l2norm_k_expand_num: cutlass.Constexpr[int] = 1,
     l2norm_k: Optional[cute.Tensor] = None,
     l2norm_eps: cutlass.Float32 = l2norm.L2_NORM_EPS,
+    prepared_tensor_fold: cutlass.Constexpr[bool] = False,
 ) -> None:
     """The chain of the summary node: the chain forward without its main pass."""
     if cutlass.const_expr(l2norm_k is not None):
@@ -964,35 +966,38 @@ def chain_summary_host(
         summary_words,
         stream,
     )
-    head_floor = None
-    if cutlass.const_expr(tail):
-        head_floor = first_head_lo
-    launch_state_chain(
-        heads_out,
-        dim_v,
-        dim_k,
-        chain_rows,
-        pieces,
-        False,
-        False,
-        has_seed,
-        True,
-        emit_summary,
-        False,
-        num_seqs,
-        state_h_chain,
-        state_m_chain,
-        None,
-        seed,
-        final_state,
-        transition,
-        main_rows,
-        None,
-        None,
-        stream,
-        mTailEnable=tail_enable,
-        first_head_lo=head_floor,
-    )
+    if cutlass.const_expr(prepared_tensor_fold):
+        manual_cute_fold.launch_fold(state_h_chain, state_m_chain, main_rows, final_state, num_seqs, heads_out, num_seqs * pieces, first_head_lo, stream)
+    else:
+        head_floor = None
+        if cutlass.const_expr(tail):
+            head_floor = first_head_lo
+        launch_state_chain(
+            heads_out,
+            dim_v,
+            dim_k,
+            chain_rows,
+            pieces,
+            False,
+            False,
+            has_seed,
+            True,
+            emit_summary,
+            False,
+            num_seqs,
+            state_h_chain,
+            state_m_chain,
+            None,
+            seed,
+            final_state,
+            transition,
+            main_rows,
+            None,
+            None,
+            stream,
+            mTailEnable=tail_enable,
+            first_head_lo=head_floor,
+        )
 
 
 def build_chain_summary(
@@ -1042,12 +1047,28 @@ def build_chain_summary(
     l2norm_k=None,
     l2norm_eps=l2norm.L2_NORM_EPS,
     compile_host=None,
+    prepared_tensor_fold=False,
 ):
     """Compile (cached per static config) the summary chain launch over the buffers of one plan; ``pieces``, ``heads_out``,
     ``num_seqs`` and ``l2norm_eps`` (the k normalize's additive epsilon) are launch arguments."""
     DK = k.shape[-1]
     DV = v.shape[-1]
     HO = gate.shape[1]
+    if prepared_tensor_fold and (
+        not tail
+        or tail_enable is not None
+        or seed is not None
+        or transition is not None
+        or tinv_rows is not None
+        or l2norm_k is not None
+        or DK != manual_cute_fold.WIDTH
+        or DV != manual_cute_fold.WIDTH
+        or any(dtype_name(x.dtype) != "float32" for x in (state_h, state_m, final_state))
+        or tuple(state_m.shape) != (num_seqs * pieces, heads_out, DK, DK)
+        or tuple(state_m.stride()) != (heads_out * DK * DK, DK * DK, DK, 1)
+        or data_ptr(state_m) % 16
+    ):
+        raise ValueError("prepared_tensor_fold requires the zero-seeded prepared GDN state-only chain")
     if not safe_gate:
         a_log = None
         dt_bias = None
@@ -1098,6 +1119,7 @@ def build_chain_summary(
         len(l2norm_k.shape) if l2norm_k is not None else 0,
         l2norm_k_slots,
         l2norm_k_expand_num,
+        bool(prepared_tensor_fold),
     )
     key = (*disk_key, int(device))
     if compile_host is not None or key not in chain_summary_cache:
@@ -1122,6 +1144,7 @@ def build_chain_summary(
             safe_gate=safe_gate,
             d_k=DK,
             d_v=DV,
+            packed_transition=prepared_tensor_fold,
             expand_num=expand_num,
             k_slots=k_slots,
             v_slots=v_slots,
@@ -1190,6 +1213,7 @@ def build_chain_summary(
             l2norm_k_expand_num,
             from_dlpack(l2norm_k, assumed_align=16).mark_layout_dynamic(leading_dim=len(l2norm_k.shape) - 1) if l2norm_k is not None else None,
             float(l2norm_eps),
+            bool(prepared_tensor_fold),
             cache_key=repr((__name__, disk_key)),
             symbol="frost_la_gdn_chain_summary_f16",
             options="--enable-tvm-ffi --opt-level 2",
