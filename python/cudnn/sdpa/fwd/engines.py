@@ -727,8 +727,6 @@ class Capabilities:
     band: Optional["band.BandSupport"] = None
     # Independent physical pool capacities are separate from shared H/page geometry.
     independent_paged_pool_counts: bool = False
-    # A THD specialization may support a different mask set from the dense body.
-    thd_band: Optional["band.BandSupport"] = None
 
     def band_for(self, facts: "ga.SdpaGraphFacts") -> "band.BandSupport":
         return self.thd_band if facts.thd and self.thd_band is not None else self.band
@@ -834,6 +832,8 @@ class Capabilities:
     # The batch-invariant classes (SdpaGraphFacts.bi_class) a batch-invariant row computes. APPENDED after
     # key_mask_thd (append-only contract above).
     bi_classes: frozenset[str] = frozenset({"decode_optimized"})
+    # A THD specialization may support a different mask set from the dense body.
+    thd_band: Optional["band.BandSupport"] = None
 
 
 # The block sizes the own-block-excluded causal bound is wired for: the MXFP8 V
