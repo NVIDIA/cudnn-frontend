@@ -407,6 +407,47 @@ def test_the_slot_guards_reach_the_output():
     assert bool(torch.isnan(twice[:16].float()).all()) and bits_equal(twice[16:], one[:8])
 
 
+def test_rows_outside_every_sequence_are_nan_and_far_offsets_read_no_slot():
+    device = served_device()
+    model = Model(6, 3, device)
+    x = model.rows(60, 21)
+    one = model.cuts(x, [(0, 60)], 2)
+    model.call(torch.cat([x[:20], x[:20]]), [20, 20], [0, 1], [0, 0])
+    rows = torch.cat([x[20:25], x[20:25]])
+
+    def call(cu):
+        out = torch.empty(10, 6 * V, dtype=torch.bfloat16, device=device)
+        model.block(
+            rows, torch.tensor(cu, dtype=torch.int32, device=device), *model.weights, state=model.state, open_chunk=model.open_chunk, conv_state=model.conv_state,
+            state_indices=torch.tensor([0, 1], dtype=torch.int32, device=device), positions=torch.tensor([20, 20], dtype=torch.int64, device=device), out=out,
+        )  # fmt: skip
+        torch.cuda.synchronize()
+        return out
+
+    short = call([0, 5, 8])  # the offsets leave the last two rows to no sequence
+    assert bits_equal(short[:5], one[20:25]) and bits_equal(short[5:8], one[20:23])
+    assert bool(torch.isnan(short[8:].float()).all())
+    for cu in ([1 << 30, 5, 10], [-(1 << 30), 5, 10], [-(1 << 31)] * 3):  # offsets far outside the call's rows
+        assert bool(torch.isnan(call(cu)[:5].float()).all())
+    assert bits_equal(model.call(x[:30], [30], [2], [0]), one[:30])
+
+
+def test_an_operand_that_requires_grad_is_declined_on_a_replayed_signature():
+    device = served_device()
+    model = Model(6, 1, device)
+    x = model.rows(40, 23)
+    for t in range(30):
+        model.call(x[t : t + 1], [1], [0], [t])
+    weights = list(model.weights)
+    weights[1] = weights[1].clone().requires_grad_(True)
+    out = torch.empty(1, 6 * V, dtype=torch.bfloat16, device=device)
+    with pytest.raises(NotImplementedError, match="requires grad"):
+        model.block(
+            x[30:31], torch.tensor([0, 1], dtype=torch.int32, device=device), *weights, state=model.state, open_chunk=model.open_chunk, conv_state=model.conv_state,
+            state_indices=torch.tensor([0], dtype=torch.int32, device=device), positions=torch.tensor([30], dtype=torch.int64, device=device), out=out,
+        )  # fmt: skip
+
+
 def test_a_declined_call_writes_no_slot():
     device = served_device()
     model = Model(6, 2, device)

@@ -224,6 +224,19 @@ def check_support(heads, *operands, device=None, device_cc=None) -> Tuple[int, i
     return shape
 
 
+OPERAND_NAMES = ("x", "cu_seqlens", "conv_weight", "A_log", "dt_bias", "norm_weight", "state", "open_chunk", "conv_state", "state_indices", "positions", "out")
+
+
+def _refuse_grad(operands) -> None:
+    """``NotImplementedError`` for an operand that requires grad while grad is enabled; one flag read when it is not."""
+    import torch
+
+    if torch.is_grad_enabled():
+        for name, t in zip(OPERAND_NAMES, operands):
+            if isinstance(t, torch.Tensor) and t.requires_grad:
+                raise NotImplementedError(f"{NAME} is forward only: {name} requires grad; call it under torch.no_grad() or detach the operand")
+
+
 _served = set()  # (device index, head count) whose part and DSL passed the gates
 
 
@@ -326,6 +339,7 @@ class GdpBlockFused:
         decode step, any other a prefill; both give a token the same bytes.  ``state``, ``open_chunk`` and
         ``conv_state`` rows of the named slots are updated in place."""
         operands = (x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out)
+        _refuse_grad(operands)  # here as well: a signature's later calls skip the checks of block_call
         if self.device_index < 0:
             return block_call(*operands, self.heads, self.device_index)
         with device_context(self.device_index):

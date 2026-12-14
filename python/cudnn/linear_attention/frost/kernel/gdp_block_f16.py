@@ -13,7 +13,8 @@ convolution inputs of v (3 x 64 per head), k (3 x 128) and q (128), the beta inp
 * ``restart`` zeroes the state pool row of every sequence at position 0, in front of the recurrence: a sequence starts
   from a zero state whatever its slot held.
 * ``conv_state`` leaves each sequence's last three convolution inputs in its slot; it runs behind ``prep`` and the recurrence.
-* ``norm`` is the output stage: ``o * silu(z)``, RMS norm over a head's 64 channels, times the weight.
+* ``norm`` is the output stage: ``o * silu(z)``, RMS norm over a head's 64 channels, times the weight.  A row outside
+  every sequence of ``cu_seqlens`` that lies inside the call's rows is NaN: the recurrence did not compute it.
 
 A token's bytes depend on its own rows, the three rows in front of it and the parameters only: every product, sum and
 reduction is a pinned instruction in a fixed order, so a row is the same in any batch and under any cut of its
@@ -114,6 +115,7 @@ def i32_to_f32(a):
 NEG_LOG2_E = 0xBFB8AA3B
 LOG2_E = 0x3FB8AA3B
 ONE = 0x3F800000
+BF16_NAN_PAIR = 0x7FC07FC0  # two bf16 NaN
 
 
 def exp_f32(x):
@@ -208,6 +210,14 @@ def sequence_of(token, mCu, n_seqs):
     return lo
 
 
+@cute.jit
+def covers(mCu, seq, token, total):
+    """``token`` is a row of sequence ``seq`` and the sequence lies inside the call's rows: the recurrence computes it."""
+    first = I32(mCu[seq])
+    bound = I32(mCu[seq + I32(1)])
+    return (first >= I32(0)) and (bound <= total) and (first <= token) and (token < bound)
+
+
 @cute.kernel
 def frost_gdp_block_prep(
     heads: cutlass.Constexpr[int],
@@ -272,10 +282,11 @@ def frost_gdp_block_prep(
                 for tap in cutlass.range_constexpr(TAPS - 1):
                     back = local - I32(TAPS - 1 - tap)  # the row of the tap in the call's rows of the sequence
                     in_call = (back >= I32(0)) and (token >= I32(TAPS - 1 - tap))  # offsets that do not partition the rows read no row in front of the call
+                    kept = held and (local >= I32(0)) and (local + I32(tap) < I32(TAPS - 1))  # nor a row outside the slot
                     a_held = a_state + I64(local + I32(tap)) * state_bytes
-                    a_tap = (a_x - I64(TAPS - 1 - tap) * row_bytes) if in_call else (a_held if held else a_x)
+                    a_tap = (a_x - I64(TAPS - 1 - tap) * row_bytes) if in_call else (a_held if kept else a_x)
                     for word in ld_global_v4(a_tap, I32):
-                        front.append(word if (in_call or held) else I32(0))
+                        front.append(word if (in_call or kept) else I32(0))
                 e0, e1, e2, e3 = front[0], front[1], front[2], front[3]
                 m0, m1, m2, m3 = front[4], front[5], front[6], front[7]
                 l0, l1, l2, l3 = front[8], front[9], front[10], front[11]
@@ -390,7 +401,9 @@ def frost_gdp_block_norm(
     mX: cute.Tensor,
     mWeight: cute.Tensor,
     mOut: cute.Tensor,
+    mCu: cute.Tensor,
     total: I32,
+    n_seqs: I32,
 ) -> None:
     if cutlass.const_expr(USE_PDL):
         wait_on_dependent_grids()
@@ -408,6 +421,11 @@ def frost_gdp_block_norm(
     mean = add_rn(div_full(across(square_sum8(y), 8), bits(0x42800000)), bits(0x3727C5AC))
     r = div_full(bits(ONE), sqrt_rn(mean))
     words = rounded8([mul_rn(mul_rn(y[i], r), weight[i]) for i in range(8)])
+    seq = token if n_seqs == total else I32(0)  # where every sequence holds one row, or one holds all, no search
+    if not covers(mCu, seq, token, total):
+        seq = sequence_of(token, mCu, n_seqs)
+    covered = covers(mCu, seq, token, total)
+    words = [word if covered else I32(BF16_NAN_PAIR) for word in words]  # a row no sequence covers was not computed
     if live:
         st_global_v4(mOut.iterator.toint() + (I64(token) * I64(width) + I64(c0)) * I64(2), words, I32)
 
@@ -478,17 +496,19 @@ def norm_host(
     mX: cute.Tensor,
     mWeight: cute.Tensor,
     mOut: cute.Tensor,
+    mCu: cute.Tensor,
     total: I32,
+    n_seqs: I32,
     stream: cuda.CUstream,
 ) -> None:
-    frost_gdp_block_norm(heads, mO, mX, mWeight, mOut, total).launch(
+    frost_gdp_block_norm(heads, mO, mX, mWeight, mOut, mCu, total, n_seqs).launch(
         grid=(cute.ceil_div(total, TOKENS), heads, 1), block=(NORM_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL
     )
 
 
 PREP_BUFFERS = ("x", "cu_seqlens", "positions", "state_indices", "conv_weight", "conv_state", "a_log", "dt_bias", "q", "k", "v", "gate", "beta")
 STATE_BUFFERS = ("x", "cu_seqlens", "positions", "state_indices", "conv_state")
-NORM_BUFFERS = ("o", "x", "norm_weight", "out")
+NORM_BUFFERS = ("o", "x", "norm_weight", "out", "cu_seqlens")
 RESTART_BUFFERS = ("positions", "state_indices", "state")
 ALIGNED = ("x", "conv_weight", "conv_state", "q", "k", "v", "o", "norm_weight", "out", "state")
 FLAT = ("q", "k", "v", "gate", "beta", "o", "out", "conv_weight", "norm_weight")  # addressed by element: one compact run
@@ -520,7 +540,7 @@ def build_block(buffers, *, heads, device, stream):
             cache_key=repr((__name__, "conv_state", disk_key)), symbol="frost_la_gdp_block_conv_state_f16", options=options,
         )  # fmt: skip
         norm = compile_cached(
-            norm_host, int(heads), *views(buffers, NORM_BUFFERS), I32(1), a_stream,
+            norm_host, int(heads), *views(buffers, NORM_BUFFERS), I32(1), I32(1), a_stream,
             cache_key=repr((__name__, "norm", disk_key)), symbol="frost_la_gdp_block_norm_f16", options=options,
         )  # fmt: skip
         restart = compile_cached(
@@ -561,4 +581,5 @@ def run_restart(compiled, buffers, *, stream) -> None:
 
 
 def run_norm(compiled, buffers, *, stream) -> None:
-    cpp_launcher.launch(compiled[2], *placed(buffers, NORM_BUFFERS), int(buffers["x"].shape[0]), cuda.CUstream(int(stream)))
+    total, n_seqs = int(buffers["x"].shape[0]), int(buffers["state_indices"].shape[0])
+    cpp_launcher.launch(compiled[2], *placed(buffers, NORM_BUFFERS), total, n_seqs, cuda.CUstream(int(stream)))
