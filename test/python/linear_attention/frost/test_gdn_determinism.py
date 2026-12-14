@@ -14,6 +14,84 @@ class TestGDN(LinearAttentionDeterminism):
 
 
 @pytest.mark.L0
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
+def test_state_chain_mixes_zero_and_live_transitions():
+    import cuda.bindings.driver as cuda
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import from_dlpack
+    from cudnn.linear_attention.frost.common.piece_chain import CHAIN_M_BUFFERS, launch_state_chain
+    from linear_attention.test_la import frost_la_unavailable
+    from warm_stress import StressCase, assert_warm_stress
+
+    reason = frost_la_unavailable()
+    if reason:
+        pytest.skip(reason)
+
+    batch, pieces, heads, width, rows = 8, 6, 8, 64, 8
+    shape = (batch, pieces, heads, width, width)
+    updates = (torch.arange(torch.Size(shape).numel(), device="cuda", dtype=torch.int32).reshape(shape) % 17 - 8).float() / 16
+    updates[..., 0, 0] = -0.0
+    scales = torch.tensor([0.0, 0.0, 0.5, 0.0, 0.25, 0.0], device="cuda")
+    diagonal = scales[None, :, None, None].expand(batch, pieces, heads, width).clone()
+    diagonal[:, 4, :, 0] = 0.0
+    transitions = torch.diag_embed(diagonal)
+    transitions[:, 1].fill_(-0.0)
+    transitions[:, 0].fill_(float("nan"))
+    transitions[:, -1].fill_(float("nan"))
+    entries = torch.empty_like(updates)
+    reference = torch.empty_like(entries)
+    state = torch.zeros_like(updates[:, 0])
+    for piece in range(pieces):
+        reference[:, piece].copy_(state)
+        state = updates[:, piece] + (state * diagonal[:, piece, :, None, :] + 0.0)
+    starts = torch.arange(batch + 1, dtype=torch.int32, device="cuda") * (pieces * heads)
+
+    @cute.jit
+    def host(h: cute.Tensor, m: cute.Tensor, x: cute.Tensor, main_rows: cute.Tensor, stream: cuda.CUstream):
+        launch_state_chain(
+            cutlass.Int32(heads),
+            width,
+            width,
+            rows,
+            cutlass.Int32(pieces),
+            False,
+            False,
+            False,
+            False,
+            False,
+            True,
+            cutlass.Int32(batch),
+            h,
+            m,
+            x,
+            None,
+            None,
+            None,
+            main_rows,
+            None,
+            None,
+            stream,
+            skip_zero_transition=True,
+        )
+
+    buffers = (updates.flatten(0, 1), transitions.flatten(0, 1), entries.flatten(0, 1), starts)
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    launch = cute.compile(host, *(from_dlpack(tensor, assumed_align=16) for tensor in buffers), stream, options="--enable-tvm-ffi --opt-level 2")
+    assert_warm_stress(
+        StressCase(
+            name="GDN state chain with zero and live transitions",
+            launch=lambda: launch(*buffers, stream),
+            outputs={"entries": entries},
+            reference={"entries": reference},
+            thread_blocks=batch * heads * (width // rows),
+            refills_per_launch=pieces - 2 - CHAIN_M_BUFFERS,
+        )
+    )
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=("bf16", "fp16"))
 def test_chunk_inverse_dense_shared_key(dtype):
     from cudnn.frost.device import current_device

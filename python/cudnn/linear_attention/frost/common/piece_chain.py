@@ -1,3 +1,4 @@
+# ADAPT provenance https://gitlab-master.nvidia.com/gkwasniewski/adapt
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
@@ -47,6 +48,7 @@ from cudnn.frost.tile_dsl.tma import (
     ld_global,
     ld_global_v2,
     ld_global_v4,
+    ld_shared,
     ld_shared_v2,
     ld_shared_v4,
     st_global,
@@ -541,6 +543,7 @@ def frost_state_chain(
     first_head_lo=None,
     head_divisor: cutlass.Constexpr[int] = 1,
     head_phase: cutlass.Int32 = 0,
+    skip_zero_transition: cutlass.Constexpr[bool] = False,
 ):
     """CTA ``(seq, h, c)`` chains rows ``[c * rows, (c + 1) * rows)`` of the state and, under ``emit_summary``, the matching
     rows of the running M product.  Eight warps (two row groups times four k slices, lane ``l`` owning ``K / 32`` columns);
@@ -867,132 +870,154 @@ def frost_state_chain(
                 nvvm.barrier_cta_sync()
                 buf_words = (i % cutlass.Int32(CHAIN_M_BUFFERS)) * cutlass.Int32(m_words)
 
-                # ---- one sweep over the k tiles feeds both accumulations -------------------------
-                if cutlass.const_expr(walk_state):
-                    for j in cutlass.range_constexpr(walk_group_rows * cols_per_lane):
-                        acc[j] = cutlass.Float32(0.0)
-                if cutlass.const_expr(emit_summary):
-                    for j in cutlass.range_constexpr(product_group_rows * cols_per_lane):
-                        acc_product[j] = cutlass.Float32(0.0)
-                for tile in cutlass.range_constexpr(tiles):
-                    k0 = k_warp * cutlass.Int32(k_slice) + cutlass.Int32(tile * CHAIN_K_TILE)
-                    if cutlass.const_expr(transpose):
-                        for c in cutlass.range_constexpr(cols_per_lane):
-                            m_row = col0 + cutlass.Int32(c)
-                            m_vals = []
-                            for v in cutlass.range_constexpr(CHAIN_K_TILE // 4):
-                                m_col = k0 + cutlass.Int32(4 * v)
-                                m_chunk = m_col // cutlass.Int32(4)
-                                m_ptr = sM.data_ptr(
-                                    buf_words
-                                    + (m_row * K + (m_chunk ^ ((m_row // cutlass.Int32(4)) % cutlass.Int32(8))) * cutlass.Int32(4))
-                                    + m_col % cutlass.Int32(4)
-                                )
-                                m_vals += list(ld_shared_v4(m_ptr, cutlass.Float32))
-                            for kk in cutlass.range_constexpr(CHAIN_K_TILE):
-                                m_tile[kk * cols_per_lane + c] = m_vals[kk]
-                    else:
-                        for kk in cutlass.range_constexpr(CHAIN_K_TILE):
-                            m_row = k0 + cutlass.Int32(kk)
-                            m_vals = []
-                            for v in cutlass.range_constexpr(cols_per_lane // min(4, cols_per_lane)):
-                                m_col = col0 + cutlass.Int32(min(4, cols_per_lane) * v)
-                                m_chunk = m_col // cutlass.Int32(4)
-                                m_ptr = sM.data_ptr(
-                                    buf_words
-                                    + (m_row * K + (m_chunk ^ ((m_row // cutlass.Int32(4)) % cutlass.Int32(8))) * cutlass.Int32(4))
-                                    + m_col % cutlass.Int32(4)
-                                )
-                                if cutlass.const_expr(cols_per_lane >= 4):
-                                    m_vals += list(ld_shared_v4(m_ptr, cutlass.Float32))
-                                else:
-                                    m_vals += list(ld_shared_v2(m_ptr, cutlass.Float32))
+                do_product = cutlass.Boolean(True)
+                if cutlass.const_expr(skip_zero_transition):
+                    # A nonzero entry keeps the ordinary product. Every
+                    # thread reads the same address after the staging barrier.
+                    do_product = ld_shared(sM.data_ptr(buf_words), cutlass.Float32) != cutlass.Float32(0.0)
+                    if not do_product:
+                        # Each thread reads the matrix words it staged. A zero
+                        # matrix and finite carry give the original +0 products.
+                        needs_product = cutlass.Boolean(False)
+                        for fragment in cutlass.range_constexpr(K * K // 4 // CHAIN_THREADS):
+                            values = ld_shared_v4(sM.data_ptr(buf_words + m_dst_words[fragment]), cutlass.Float32)
+                            for value in values:
+                                needs_product = needs_product or value != cutlass.Float32(0.0)
+                        for value_index in cutlass.range_constexpr(walk_own_rows * cols_per_lane):
+                            needs_product = needs_product or not cute.math.isfinite(cur[value_index])
+                        do_product = nvvm.barrier_cta_red_aligned(needs_product, barrier_id=0, kind="or")
+                if do_product:
+                    # ---- one sweep over the k tiles feeds both accumulations -------------------------
+                    if cutlass.const_expr(walk_state):
+                        for j in cutlass.range_constexpr(walk_group_rows * cols_per_lane):
+                            acc[j] = cutlass.Float32(0.0)
+                    if cutlass.const_expr(emit_summary):
+                        for j in cutlass.range_constexpr(product_group_rows * cols_per_lane):
+                            acc_product[j] = cutlass.Float32(0.0)
+                    for tile in cutlass.range_constexpr(tiles):
+                        k0 = k_warp * cutlass.Int32(k_slice) + cutlass.Int32(tile * CHAIN_K_TILE)
+                        if cutlass.const_expr(transpose):
                             for c in cutlass.range_constexpr(cols_per_lane):
-                                m_tile[kk * cols_per_lane + c] = m_vals[c]
-                    # packed fma pairs (c, c + 1) where the pair sits in one 16-byte M load (the row-major read); the
-                    # transposed read gathers c and c + 1 from different loads, so it keeps the scalar fma
+                                m_row = col0 + cutlass.Int32(c)
+                                m_vals = []
+                                for v in cutlass.range_constexpr(CHAIN_K_TILE // 4):
+                                    m_col = k0 + cutlass.Int32(4 * v)
+                                    m_chunk = m_col // cutlass.Int32(4)
+                                    m_ptr = sM.data_ptr(
+                                        buf_words
+                                        + (m_row * K + (m_chunk ^ ((m_row // cutlass.Int32(4)) % cutlass.Int32(8))) * cutlass.Int32(4))
+                                        + m_col % cutlass.Int32(4)
+                                    )
+                                    m_vals += list(ld_shared_v4(m_ptr, cutlass.Float32))
+                                for kk in cutlass.range_constexpr(CHAIN_K_TILE):
+                                    m_tile[kk * cols_per_lane + c] = m_vals[kk]
+                        else:
+                            for kk in cutlass.range_constexpr(CHAIN_K_TILE):
+                                m_row = k0 + cutlass.Int32(kk)
+                                m_vals = []
+                                for v in cutlass.range_constexpr(cols_per_lane // min(4, cols_per_lane)):
+                                    m_col = col0 + cutlass.Int32(min(4, cols_per_lane) * v)
+                                    m_chunk = m_col // cutlass.Int32(4)
+                                    m_ptr = sM.data_ptr(
+                                        buf_words
+                                        + (m_row * K + (m_chunk ^ ((m_row // cutlass.Int32(4)) % cutlass.Int32(8))) * cutlass.Int32(4))
+                                        + m_col % cutlass.Int32(4)
+                                    )
+                                    if cutlass.const_expr(cols_per_lane >= 4):
+                                        m_vals += list(ld_shared_v4(m_ptr, cutlass.Float32))
+                                    else:
+                                        m_vals += list(ld_shared_v2(m_ptr, cutlass.Float32))
+                                for c in cutlass.range_constexpr(cols_per_lane):
+                                    m_tile[kk * cols_per_lane + c] = m_vals[c]
+                        # packed fma pairs (c, c + 1) where the pair sits in one 16-byte M load (the row-major read); the
+                        # transposed read gathers c and c + 1 from different loads, so it keeps the scalar fma
+                        if cutlass.const_expr(walk_state):
+                            for r in cutlass.range_constexpr(walk_group_rows):
+                                op_row = row_group * cutlass.Int32(walk_group_rows) + cutlass.Int32(r)
+                                for kq in cutlass.range_constexpr(CHAIN_K_TILE // 4):
+                                    x4 = ld_shared_v4(sWalk.data_ptr(op_row * K + k0 + cutlass.Int32(4 * kq)), cutlass.Float32)
+                                    for e in cutlass.range_constexpr(4):
+                                        if cutlass.const_expr(transpose):
+                                            for c in cutlass.range_constexpr(cols_per_lane):
+                                                acc[r * cols_per_lane + c] = cute.math.fma(
+                                                    x4[e], m_tile[(4 * kq + e) * cols_per_lane + c], acc[r * cols_per_lane + c]
+                                                )
+                                        else:
+                                            for c in cutlass.range_constexpr(0, cols_per_lane, 2):
+                                                acc[r * cols_per_lane + c], acc[r * cols_per_lane + c + 1] = ffma2(
+                                                    x4[e],
+                                                    x4[e],
+                                                    m_tile[(4 * kq + e) * cols_per_lane + c],
+                                                    m_tile[(4 * kq + e) * cols_per_lane + c + 1],
+                                                    acc[r * cols_per_lane + c],
+                                                    acc[r * cols_per_lane + c + 1],
+                                                )
+                        if cutlass.const_expr(emit_summary):
+                            for r in cutlass.range_constexpr(product_group_rows):
+                                op_row = row_group * cutlass.Int32(product_group_rows) + cutlass.Int32(r)
+                                for kq in cutlass.range_constexpr(CHAIN_K_TILE // 4):
+                                    x4 = ld_shared_v4(sProduct.data_ptr(op_row * K + k0 + cutlass.Int32(4 * kq)), cutlass.Float32)
+                                    for e in cutlass.range_constexpr(4):
+                                        if cutlass.const_expr(transpose):
+                                            for c in cutlass.range_constexpr(cols_per_lane):
+                                                acc_product[r * cols_per_lane + c] = cute.math.fma(
+                                                    x4[e], m_tile[(4 * kq + e) * cols_per_lane + c], acc_product[r * cols_per_lane + c]
+                                                )
+                                        else:
+                                            for c in cutlass.range_constexpr(0, cols_per_lane, 2):
+                                                acc_product[r * cols_per_lane + c], acc_product[r * cols_per_lane + c + 1] = ffma2(
+                                                    x4[e],
+                                                    x4[e],
+                                                    m_tile[(4 * kq + e) * cols_per_lane + c],
+                                                    m_tile[(4 * kq + e) * cols_per_lane + c + 1],
+                                                    acc_product[r * cols_per_lane + c],
+                                                    acc_product[r * cols_per_lane + c + 1],
+                                                )
+
+                    # ---- slice partials ------------------------------------------------------------------
                     if cutlass.const_expr(walk_state):
                         for r in cutlass.range_constexpr(walk_group_rows):
                             op_row = row_group * cutlass.Int32(walk_group_rows) + cutlass.Int32(r)
-                            for kq in cutlass.range_constexpr(CHAIN_K_TILE // 4):
-                                x4 = ld_shared_v4(sWalk.data_ptr(op_row * K + k0 + cutlass.Int32(4 * kq)), cutlass.Float32)
-                                for e in cutlass.range_constexpr(4):
-                                    if cutlass.const_expr(transpose):
-                                        for c in cutlass.range_constexpr(cols_per_lane):
-                                            acc[r * cols_per_lane + c] = cute.math.fma(
-                                                x4[e], m_tile[(4 * kq + e) * cols_per_lane + c], acc[r * cols_per_lane + c]
-                                            )
-                                    else:
-                                        for c in cutlass.range_constexpr(0, cols_per_lane, 2):
-                                            acc[r * cols_per_lane + c], acc[r * cols_per_lane + c + 1] = ffma2(
-                                                x4[e],
-                                                x4[e],
-                                                m_tile[(4 * kq + e) * cols_per_lane + c],
-                                                m_tile[(4 * kq + e) * cols_per_lane + c + 1],
-                                                acc[r * cols_per_lane + c],
-                                                acc[r * cols_per_lane + c + 1],
-                                            )
+                            part_ptr = sPart.data_ptr((k_warp * cutlass.Int32(part_rows) + op_row) * K + col0)
+                            part_vals = [acc[r * cols_per_lane + c] for c in range(cols_per_lane)]
+                            if cutlass.const_expr(cols_per_lane == 2):
+                                st_shared_v2(part_ptr, part_vals, cutlass.Float32)
+                            else:
+                                for q in cutlass.range_constexpr(cols_per_lane // 4):
+                                    st_shared_v4(part_ptr + 4 * q, part_vals[4 * q : 4 * q + 4], cutlass.Float32)
                     if cutlass.const_expr(emit_summary):
                         for r in cutlass.range_constexpr(product_group_rows):
                             op_row = row_group * cutlass.Int32(product_group_rows) + cutlass.Int32(r)
-                            for kq in cutlass.range_constexpr(CHAIN_K_TILE // 4):
-                                x4 = ld_shared_v4(sProduct.data_ptr(op_row * K + k0 + cutlass.Int32(4 * kq)), cutlass.Float32)
-                                for e in cutlass.range_constexpr(4):
-                                    if cutlass.const_expr(transpose):
-                                        for c in cutlass.range_constexpr(cols_per_lane):
-                                            acc_product[r * cols_per_lane + c] = cute.math.fma(
-                                                x4[e], m_tile[(4 * kq + e) * cols_per_lane + c], acc_product[r * cols_per_lane + c]
-                                            )
-                                    else:
-                                        for c in cutlass.range_constexpr(0, cols_per_lane, 2):
-                                            acc_product[r * cols_per_lane + c], acc_product[r * cols_per_lane + c + 1] = ffma2(
-                                                x4[e],
-                                                x4[e],
-                                                m_tile[(4 * kq + e) * cols_per_lane + c],
-                                                m_tile[(4 * kq + e) * cols_per_lane + c + 1],
-                                                acc_product[r * cols_per_lane + c],
-                                                acc_product[r * cols_per_lane + c + 1],
-                                            )
-
-                # ---- slice partials ------------------------------------------------------------------
-                if cutlass.const_expr(walk_state):
-                    for r in cutlass.range_constexpr(walk_group_rows):
-                        op_row = row_group * cutlass.Int32(walk_group_rows) + cutlass.Int32(r)
-                        part_ptr = sPart.data_ptr((k_warp * cutlass.Int32(part_rows) + op_row) * K + col0)
-                        part_vals = [acc[r * cols_per_lane + c] for c in range(cols_per_lane)]
-                        if cutlass.const_expr(cols_per_lane == 2):
-                            st_shared_v2(part_ptr, part_vals, cutlass.Float32)
-                        else:
-                            for q in cutlass.range_constexpr(cols_per_lane // 4):
-                                st_shared_v4(part_ptr + 4 * q, part_vals[4 * q : 4 * q + 4], cutlass.Float32)
-                if cutlass.const_expr(emit_summary):
-                    for r in cutlass.range_constexpr(product_group_rows):
-                        op_row = row_group * cutlass.Int32(product_group_rows) + cutlass.Int32(r)
-                        part_ptr = sPart.data_ptr((k_warp * cutlass.Int32(part_rows) + cutlass.Int32(rows) + op_row) * K + col0)
-                        part_vals = [acc_product[r * cols_per_lane + c] for c in range(cols_per_lane)]
-                        if cutlass.const_expr(cols_per_lane == 2):
-                            st_shared_v2(part_ptr, part_vals, cutlass.Float32)
-                        else:
-                            for q in cutlass.range_constexpr(cols_per_lane // 4):
-                                st_shared_v4(part_ptr + 4 * q, part_vals[4 * q : 4 * q + 4], cutlass.Float32)
-                nvvm.barrier_cta_sync()
+                            part_ptr = sPart.data_ptr((k_warp * cutlass.Int32(part_rows) + cutlass.Int32(rows) + op_row) * K + col0)
+                            part_vals = [acc_product[r * cols_per_lane + c] for c in range(cols_per_lane)]
+                            if cutlass.const_expr(cols_per_lane == 2):
+                                st_shared_v2(part_ptr, part_vals, cutlass.Float32)
+                            else:
+                                for q in cutlass.range_constexpr(cols_per_lane // 4):
+                                    st_shared_v4(part_ptr + 4 * q, part_vals[4 * q : 4 * q + 4], cutlass.Float32)
+                    nvvm.barrier_cta_sync()
 
                 # ---- owned rows: H_j plus the four slice partials in slice order ---------------------
                 if cutlass.const_expr(walk_state):
                     for rr in cutlass.range_constexpr(walk_own_rows):
                         op_row = row_group * cutlass.Int32(walk_group_rows) + k_warp * cutlass.Int32(walk_own_rows) + cutlass.Int32(rr)
                         total = [piece_h[rr * cols_per_lane + c] for c in range(cols_per_lane)]
-                        for w2 in cutlass.range_constexpr(CHAIN_K_WARPS):
-                            part_ptr = sPart.data_ptr((cutlass.Int32(w2 * part_rows) + op_row) * K + col0)
-                            if cutlass.const_expr(cols_per_lane == 2):
-                                part = list(ld_shared_v2(part_ptr, cutlass.Float32))
-                            else:
-                                part = [x for q in range(cols_per_lane // 4) for x in ld_shared_v4(part_ptr + 4 * q, cutlass.Float32)]
-                            if cutlass.const_expr(zero_entry and emit_summary):
-                                for c in cutlass.range_constexpr(cols_per_lane):
-                                    part[c] = part[c] if i > cutlass.Int32(0) else cutlass.Float32(0.0)
+                        if do_product:
+                            for w2 in cutlass.range_constexpr(CHAIN_K_WARPS):
+                                part_ptr = sPart.data_ptr((cutlass.Int32(w2 * part_rows) + op_row) * K + col0)
+                                if cutlass.const_expr(cols_per_lane == 2):
+                                    part = list(ld_shared_v2(part_ptr, cutlass.Float32))
+                                else:
+                                    part = [x for q in range(cols_per_lane // 4) for x in ld_shared_v4(part_ptr + 4 * q, cutlass.Float32)]
+                                if cutlass.const_expr(zero_entry and emit_summary):
+                                    for c in cutlass.range_constexpr(cols_per_lane):
+                                        part[c] = part[c] if i > cutlass.Int32(0) else cutlass.Float32(0.0)
+                                for c in cutlass.range_constexpr(0, cols_per_lane, 2):
+                                    total[c], total[c + 1] = fadd2(total[c], total[c + 1], part[c], part[c + 1])
+                        else:
+                            zero = cutlass.Float32(0.0)
                             for c in cutlass.range_constexpr(0, cols_per_lane, 2):
-                                total[c], total[c + 1] = fadd2(total[c], total[c + 1], part[c], part[c + 1])
+                                total[c], total[c + 1] = fadd2(total[c], total[c + 1], zero, zero)
                         for c in cutlass.range_constexpr(cols_per_lane):
                             cur[rr * cols_per_lane + c] = total[c]
                         walk_ptr = sWalk.data_ptr(op_row * K + col0)
@@ -1121,6 +1146,7 @@ def launch_state_chain(
     first_head_lo=None,
     head_divisor: cutlass.Constexpr[int] = 1,
     head_phase: cutlass.Int32 = 0,
+    skip_zero_transition: cutlass.Constexpr[bool] = False,
 ) -> None:
     slices = cutlass.const_expr(dim_v // rows)
     grid = (num_seqs, heads_out // head_divisor, slices)
@@ -1153,6 +1179,7 @@ def launch_state_chain(
         first_head_lo,
         head_divisor,
         head_phase,
+        skip_zero_transition,
     ).launch(grid=grid, block=(CHAIN_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL)
 
 

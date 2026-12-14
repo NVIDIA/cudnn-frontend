@@ -14121,3 +14121,27 @@ python -m pytest -v -x --tb=short -m L0 linear_attention/test_la.py \
 ```
 
 SM103 and SM107 coverage for this workspace change is unverified.
+
+## FROST GDN zero-transition state chain — 2026-12-14
+
+On B200 SM100 with 148 SMs, cuDNN 9.28, Frontend 1.36.0, PyTorch 2.15.0a0
+with CUDA 13.5, and CuTe DSL 4.8.0, 55 focused L0 cases passed. Seven cases
+were deselected by tier or name and no selected cases failed or skipped.
+The suite includes the existing FP16 and BF16 public forward and backward
+references, replay, packed batch tests, and the GDN chain rules.
+
+The new FP32 state-chain regression walks zero and live transitions in one
+launch, including a live matrix whose first entry is zero. It tests 512
+thread blocks and two shared-stage refills against an independent reference
+for every piece-entry state. The mixed transition shape passed 3,000 warm
+and 3,000 poisoned launches with no mismatches. The unsafe control failed
+all 200 launches on the same GPU.
+
+```bash
+cd test/python
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -q -s -rs -m L0 -k 'not golden' \
+  linear_attention/frost/test_gdn_determinism.py \
+  linear_attention/frost/test_gdn_chain_rule.py
+```
+
+SM103 and SM107 replay coverage for the exact-zero path is unverified.

@@ -1,3 +1,4 @@
+# ADAPT provenance https://gitlab-master.nvidia.com/gkwasniewski/adapt
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
@@ -327,6 +328,7 @@ def chain_forward_host(
         stream,
         mTailEnable=tail_enable,
         first_head_lo=first_head_lo,
+        skip_zero_transition=not has_seed and composed is None and expand_num == 1,
     )
     gdn_prefill_f16.host(
         prefill_cfg,
@@ -508,6 +510,7 @@ def build_chain_forward(
     l2norm_k_slots = family_slots(l2norm_k, expand_num, 3) if l2norm_k is not None else 1
     l2norm_k_expand_num = int(l2norm_k.shape[1]) if l2norm_k is not None and len(l2norm_k.shape) == 4 else 1
     disk_key = (
+        "gdn-chain-zero-transition-first-element",
         str(q.dtype),
         str(state_x.dtype),
         str(final_state.dtype) if final_state is not None else "none",

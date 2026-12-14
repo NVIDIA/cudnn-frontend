@@ -656,6 +656,10 @@ for replay, batch-invariance, and stress-test results.
   FP16 and BF16 factors replay bitwise and match the same sequence packed
   with partial neighbors. This standalone path is unverified on SM103 and
   SM107.
+  The zero-seeded GDN forward chain checks exact-zero transitions before
+  multiplying the FP32 state. On SM100, the mixed zero and nonzero case
+  reproduces every FP32 piece-entry state against an independent reference.
+  This path is unverified on SM103 and SM107.
   KDA's packed workspace uses a shape-only bound on the number of piece slots;
   it preserves the per-sequence split rule and arithmetic. Compact-workspace
   output, gradient and CP-summary byte parity is additionally checked on SM103
