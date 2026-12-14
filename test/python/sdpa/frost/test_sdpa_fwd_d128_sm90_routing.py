@@ -745,10 +745,16 @@ def test_d128_template_fits_the_shared_sm90_prepared_host():
     assert {("host", "_host"), ("host_bias", "_host_bias")} <= set(host_imports(d512)), host_imports(d512)
     # D512 alone serves score outputs, so it additionally imports the score host; every other entry is shared.
     assert ("host_scores", "_host_scores") in host_imports(d512) and ("host_scores", "_host_scores") not in host_imports(d128)
-    assert [i for i in host_imports(d512) if i[0] != "host_scores"] == host_imports(d128), (host_imports(d128), host_imports(d512))
+    # D128 alone also imports the per-tensor FP8 entry (its FP8 mode's prepared host).
+    assert [i for i in host_imports(d512) if i[0] != "host_scores"] == [i for i in host_imports(d128) if i[0] != "host_fp8"], (
+        host_imports(d128),
+        host_imports(d512),
+    )
     assert exports(d512) and exports(d128) == exports(d512), (exports(d128), exports(d512))
     scores = ["score_max", "score_sum_exp"]
-    assert call_args(d512)[-2:] == scores and call_args(d128) == call_args(d512)[:-2] and call_args(d128)[-1] == "bias", (call_args(d128), call_args(d512))
+    # D128 alone appends its per-tensor FP8 scales after bias.
+    d128_args = call_args(d128)[:-1] if call_args(d128)[-1] == "fp8_scales" else call_args(d128)
+    assert call_args(d512)[-2:] == scores and d128_args == call_args(d512)[:-2] and d128_args[-1] == "bias", (call_args(d128), call_args(d512))
     head, extra = compile_args(d128)[: len(compile_args(d512))], compile_args(d128)[len(compile_args(d512)) :]
     assert head == compile_args(d512) and set(extra) <= {"persistent_ctas"}, (compile_args(d128), compile_args(d512))
     reads = {n.attr for n in ast.walk(host) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "kernel"}

@@ -1190,8 +1190,10 @@ def compute_and_compare_reference(cfg, allocs, tensors, diffs):
             # The forward's own output, snapshotted before the natural-log restore that fed the backward.
             err_count += approx_equal(allocs["stats_log2"], stats_ref * math.log2(math.e), atol=2e-2, rtol=2e-2, tag="stats_log2", disp_elems=diffs)
     if cfg.is_train:
+        # bf16 dQ bound: one bf16 step of a dS term below 2 (2^-7) times the largest |K| of the test data (4).
+        dq_atol = 2e-2 if cfg.data_type == torch.float16 else 3.2e-2
         dkv_atol = 2e-2 if cfg.data_type == torch.float16 else 7e-2
-        err_count += approx_equal(allocs[TensorUid.dQ], dQ_ref, atol=2e-2, rtol=2e-2, tag="dQ", disp_elems=diffs)
+        err_count += approx_equal(allocs[TensorUid.dQ], dQ_ref, atol=dq_atol, rtol=2e-2, tag="dQ", disp_elems=diffs)
         err_count += approx_equal(allocs[TensorUid.dK], dK_ref, atol=dkv_atol, rtol=2e-2, tag="dK", disp_elems=diffs)
         err_count += approx_equal(allocs[TensorUid.dV], dV_ref, atol=dkv_atol, rtol=2e-2, tag="dV", disp_elems=diffs)
     if cfg.is_train and cfg.is_bias and not(cfg.d_qk == 256 and cfg.d_v == 256):

@@ -41,11 +41,11 @@ pytestmark = [pytest.mark.L0]
 
 MODELS = Path(__file__).resolve().parents[3] / "samples" / "models"
 VERIFY_SYMBOL = (
-    "cudnn_kernel_frost_gdn_verify_fused_CfgTPR4K_RESIDENTTrueNBUF3STATE_STREAMFalseMIN_CTAS_PER_SM1CTAS_PER_SM0BA_PREFETCH_CHUNKS3"
+    "cudnn_kernel_cutlass_frost_gdn_verify_fused_CfgTPR4K_RESIDENTTrueNBUF3STATE_STREAMFalseMIN_CTAS_PER_SM1CTAS_PER_SM0BA_PREFETCH_CHUNKS3"
     "NORM_FORMctas2STATE_LOAD_PATHbulkSTATE_STORE_PATHbulkBULK_I_0"
 )
 DECODE_SYMBOL = (
-    "cudnn_kernel_frost_gdn_decode_fused_CfgTHREADS256STATE_BOX_ROWS8CONV_FUSEDTrueBA_PREFETCH_CHUNKS4CTAS_PER_SM0TWO_CTAS_PER_HEADTrue"
+    "cudnn_kernel_cutlass_frost_gdn_decode_fused_CfgTHREADS256STATE_BOX_ROWS8CONV_FUSEDTrueBA_PREFETCH_CHUNKS4CTAS_PER_SM0TWO_CTAS_PER_HEADTrue"
     "MIN_CTAS_PER_SM1PDLTruePDL_RELEASETruePIN_ENTRY_LOA_0"
 )
 VERIFY_SHAPE = ((96, 1, 1), (256, 1, 1), 126512)  # one sequence x six tokens on compute capability 10.0: the pair of thread blocks per value head
@@ -1318,7 +1318,7 @@ class _Projection:
         return self.host.launch_shape_for(rows)
 
     def kernel_symbols_for(self, rows):
-        return tuple([f"cudnn_kernel_frost_fp8_projection_decode_{self.host.cfg_for(rows).SYMBOL_TEXT}_0"] if rows in self.compiled else [])
+        return tuple([f"cudnn_kernel_cutlass_frost_fp8_projection_decode_{self.host.cfg_for(rows).SYMBOL_TEXT}_0"] if rows in self.compiled else [])
 
     def compile(self, rows=None):
         self.compiled.append(rows)
@@ -1373,7 +1373,7 @@ def test_the_out_projection_rows_adapter_over_a_stand_in_entry(monkeypatch):
     assert (
         entry.compiled == [6] and len(entry.calls) == 1 and tuple(entry.calls[0][0].shape) == (5120, 6144)
     ), "one form, compiled and launched once before the first step"
-    assert block.launch_facts(6, "linear_attention.out").symbols == ("cudnn_kernel_frost_fp8_projection_decode_n5120k6144s2r6_m64g11t8c32_w1h1p1q1_0",)
+    assert block.launch_facts(6, "linear_attention.out").symbols == ("cudnn_kernel_cutlass_frost_fp8_projection_decode_n5120k6144s2r6_m64g11t8c32_w1h1p1q1_0",)
 
     # a call: the stored codes of both operands, the fp32 product of the two scales, an output of the call's own
     codes = torch.zeros((5120, 6144), dtype=torch.uint8)

@@ -2304,7 +2304,7 @@ class BlackwellFmhaBackwardDQ256:
             tmem._num_allocated_columns = self.tmem_alloc_cols
             tmem.free(tmem_ptr)
 
-    bwd.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    bwd.set_name_prefix("cudnn")
 
     @cute.jit
     def load(

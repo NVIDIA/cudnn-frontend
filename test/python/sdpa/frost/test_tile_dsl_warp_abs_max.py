@@ -47,7 +47,7 @@ _PROBE_SRC = textwrap.dedent('''
         st_global(mShfl.iterator.toint() + lane64, warp_abs_max_f32_shfl(x), cutlass.Float32)
 
 
-    probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    probe.set_name_prefix("cudnn")
 
 
     @cute.jit

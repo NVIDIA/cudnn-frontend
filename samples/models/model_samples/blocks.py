@@ -204,6 +204,11 @@ class Block(Protocol):
         entry is called in several forms (``ProviderRow.sites``): each form is an entry instance of its own.  ``ValueError`` /
         ``NotImplementedError`` when the entry declines to state them for a row count the row claims."""
 
+    def recording_only(self, rows: int, site: str = "") -> tuple:
+        """The launches a recording of a step at ``rows`` holds for this block beside its kernels, which the same step launched
+        from Python does not have (``census.RecordingOnly``): what the block's entry initialises per recording.  The
+        recorded step is held to exactly these (``census.recorded_launches``, ``census.recorded_step``)."""
+
     def __call__(self, *operands):
         """Launch the block on the current stream."""
 

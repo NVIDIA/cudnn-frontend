@@ -111,4 +111,4 @@ def prep_kernel(
                 st_global(ndelta + row, Float32(nd), Float32)
 
 
-prep_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+prep_kernel.set_name_prefix("cudnn")

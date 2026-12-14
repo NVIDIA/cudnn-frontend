@@ -196,17 +196,22 @@ class Recorded:
     again where the pass allocated them.  ``calls``: the block calls of the step; ``launches``: what the sequence holds,
     as the CUDA runtime states it and held against the plan (``census.recorded_launches``), or ``None`` where the
     installation does not state it; ``seconds`` and ``pool_bytes``: what recording took, and what PyTorch reserved
-    for the sequence's own pool, in which the working memory of one step stays for as long as the sequence lives.
+    for the sequence's own pool, in which the working memory of one step stays for as long as the sequence lives;
+    ``only``: what the plan's rows state that the sequence holds and the step launched from Python does not
+    (``census.recording_only``), as ``(what, launches)``.
 
     The ids buffer is also what a replayed step hands back to its caller (``Session.step``): the sequence's own last
     copy has written the chosen ids into it, and handed back it is read as it then is.  The chosen ids as the token
     choice left them (``next_ids``) stay the sequence's own: the state and the record read those."""
 
-    def __init__(self, graph, state: DecodeState, cursor: Cursor, next_ids, logits, hidden, calls: int, launches=None, seconds=0.0, pool_bytes=0, planned=0):
+    def __init__(
+        self, graph, state: DecodeState, cursor: Cursor, next_ids, logits, hidden, calls: int, launches=None, seconds=0.0, pool_bytes=0, planned=0, only=()
+    ):
         self.graph, self.state, self.cursor = graph, state, cursor
         self.next_ids, self.logits, self.hidden = next_ids, logits, hidden
         self.calls, self.launches, self.seconds, self.pool_bytes = calls, launches, seconds, pool_bytes
         self.planned = planned  # the launches of the step's blocks on exact rows, as the plan has them
+        self.only = tuple(only)  # (what, launches) of what only a recording holds, as the plan's rows state it
         self.replays = 0
         #: whether a replay was the last to write the ids buffer for this session -- the step's own copy of the ids it
         #: chose -- and nothing has been fed since: what the tail of a request is read on (``Session.read_tail``)
@@ -239,18 +244,22 @@ class Recorded:
     def text(self) -> str:
         """What the recorded step holds, for the line a run prints behind its load.  Where the installation states the
         sequence (``launches``) the count is the CUDA runtime's, with what of it was held to the plan kernel by kernel;
-        where it does not, the count is worded as the plan's: ``planned`` launches of its blocks."""
+        where it does not, the count is worded as the plan's: ``planned`` launches of its blocks.  What the plan's rows
+        state that only a recording holds (``only``) is named with its count in either form: launches of the recorded
+        step that the same step launched from Python does not have."""
         tail = f"{self.cursor.launches()} position updates"
+        only = sum(launches for _, launches in self.only)
+        named = f"{only} that only a recording holds ({', '.join(dict.fromkeys(what for what, _ in self.only))})" if only else ""
         if self.launches is None:
             return (
-                f"step recorded: by the plan {self.planned} launches of its blocks, then the token choice, 1 copy of the chosen ids and {tail} "
-                "(this installation does not state what the recorded sequence holds); replayed once per token"
+                f"step recorded: by the plan {self.planned} launches of its blocks{' and ' + named if named else ''}, then the token choice, "
+                f"1 copy of the chosen ids and {tail} (this installation does not state what the recorded sequence holds); replayed once per token"
             )
         held = self.launches
         return (
             f"step recorded: {held['launches']} launches, as the CUDA runtime states the recorded sequence -- {held['held']} of the plan's block "
-            f"launches held kernel by kernel, the lookup, {held['token_choice']} of the token choice, {held['copies']} copy of the chosen ids "
-            f"and {tail} -- replayed once per token"
+            f"launches held kernel by kernel, the lookup, {named + ', ' if named else ''}{held['token_choice']} of the token choice, "
+            f"{held['copies']} copy of the chosen ids and {tail} -- replayed once per token"
         )
 
     def release(self) -> None:
@@ -990,7 +999,8 @@ class Session:
             graph.reset()
             raise ValueError("the recorded step does not hold the launches of the plan: " + "; ".join(differs))
         planned = sum(kernel.launches for site in sites for kernel in site.kernels if kernel.relation == "exact")
-        self.recorded = Recorded(graph, state, cursor, next_ids, logits, normed, made, launches, seconds, pool, planned)
+        only = [(launch.what, launch.launches) for _, launch in census.recording_only(sites)]
+        self.recorded = Recorded(graph, state, cursor, next_ids, logits, normed, made, launches, seconds, pool, planned, only)
         self.pool_bytes.append(pool)
         return ""
 
