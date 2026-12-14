@@ -3,58 +3,72 @@
 
 import pytest
 import torch
-from small_dense_test_utils import DTYPES, MODULE_VARIANTS, bindings, build_small_dense, check, reference, require_variant, small_dense_runtime, workspace
+from conv_family_test_utils import assert_numerical_patterns
+from small_dense_test_utils import FAMILY, knobs_for, DTYPES, bindings, build_small_dense, check, reference, require_config, small_dense_runtime, workspace
+from small_dense_test_utils import (
+    ADMITTED_CONFIGS,
+    MODULE_CONFIGS,
+    config_id,
+    TREE_ROWS16_LOAD4,
+    DIRECT_ROWS16_BLOCK64,
+    DIRECT_ROWS32_BLOCK128,
+    DIRECT_ROWS32_BLOCK32,
+    VECTORIZED_ROWS32_LOAD8,
+    SPLIT16_LOAD1,
+    SPLIT8_LOAD2,
+)
 
 
-def run_case(monkeypatch, handle, variant, dtype, **geometry):
-    require_variant(variant)
-    graph = build_small_dense(monkeypatch, handle=handle, variant=variant, dtype=dtype, **geometry)
-    scratch = workspace(graph)
-    for pattern in ("random", "border", "zeros"):
-        pack, expected = bindings(graph, pattern=pattern)
-        graph.execute(pack, scratch, handle=handle)
-        check(list(pack.values())[-1], expected)
+def run_case(monkeypatch, handle, config, dtype, **geometry):
+    require_config(config)
+    assert_numerical_patterns(
+        FAMILY,
+        monkeypatch,
+        handle,
+        build_kwargs=dict(knobs=knobs_for(config), dtype=dtype, **geometry),
+        patterns=[(2088003, 0.2, pattern) for pattern in ("random", "border", "zeros")],
+    )
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("variant", MODULE_VARIANTS)
+@pytest.mark.parametrize("config", MODULE_CONFIGS, ids=config_id)
 @pytest.mark.parametrize("dtype", DTYPES)
-def test_each_native_module(monkeypatch, cudnn_handle, small_dense_runtime, variant, dtype):
-    run_case(monkeypatch, cudnn_handle, variant, dtype, suffix=("bias", "residual", "relu"))
+def test_each_native_module(monkeypatch, cudnn_handle, small_dense_runtime, config, dtype):
+    run_case(monkeypatch, cudnn_handle, config, dtype, suffix=("bias", "residual", "relu"))
 
 
 @pytest.mark.L1
-@pytest.mark.parametrize("variant", range(11))
+@pytest.mark.parametrize("config", ADMITTED_CONFIGS, ids=config_id)
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize(
     "suffix", [(), ("bias",), ("residual",), ("relu",), ("bias", "residual"), ("bias", "relu"), ("residual", "relu"), ("bias", "residual", "relu")]
 )
-def test_every_config_and_suffix(monkeypatch, cudnn_handle, small_dense_runtime, variant, dtype, suffix):
-    run_case(monkeypatch, cudnn_handle, variant, dtype, suffix=suffix)
+def test_every_config_and_suffix(monkeypatch, cudnn_handle, small_dense_runtime, config, dtype, suffix):
+    run_case(monkeypatch, cudnn_handle, config, dtype, suffix=suffix)
 
 
 @pytest.mark.L1
-@pytest.mark.parametrize("variant", [0, 3, 6, 7, 8])
+@pytest.mark.parametrize("config", [TREE_ROWS16_LOAD4, DIRECT_ROWS16_BLOCK64, VECTORIZED_ROWS32_LOAD8, SPLIT16_LOAD1, SPLIT8_LOAD2], ids=config_id)
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("geometry", [dict(r=3, stride=1, pad=1, h=4, w=16), dict(r=3, stride=2, pad=0, ci=128, co=32)])
-def test_spatial_filter_and_stride(monkeypatch, cudnn_handle, small_dense_runtime, variant, dtype, geometry):
-    run_case(monkeypatch, cudnn_handle, variant, dtype, **geometry)
+def test_spatial_filter_and_stride(monkeypatch, cudnn_handle, small_dense_runtime, config, dtype, geometry):
+    run_case(monkeypatch, cudnn_handle, config, dtype, **geometry)
 
 
 @pytest.mark.L1
-@pytest.mark.parametrize("variant", [3, 4, 5])
+@pytest.mark.parametrize("config", [DIRECT_ROWS16_BLOCK64, DIRECT_ROWS32_BLOCK128, DIRECT_ROWS32_BLOCK32], ids=config_id)
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("geometry", [dict(ci=65, co=25), dict(ci=511, co=159, r=3, stride=2, pad=1, n=1)])
-def test_scalar_channel_tails(monkeypatch, cudnn_handle, small_dense_runtime, variant, dtype, geometry):
-    run_case(monkeypatch, cudnn_handle, variant, dtype, **geometry)
+def test_scalar_channel_tails(monkeypatch, cudnn_handle, small_dense_runtime, config, dtype, geometry):
+    run_case(monkeypatch, cudnn_handle, config, dtype, **geometry)
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("variant", MODULE_VARIANTS)
+@pytest.mark.parametrize("config", MODULE_CONFIGS, ids=config_id)
 @pytest.mark.parametrize("dtype", DTYPES)
-def test_bias_precedes_residual_cancellation(monkeypatch, cudnn_handle, small_dense_runtime, variant, dtype):
-    require_variant(variant)
-    graph = build_small_dense(monkeypatch, handle=cudnn_handle, variant=variant, dtype=dtype, suffix=("bias", "residual", "relu"))
+def test_bias_precedes_residual_cancellation(monkeypatch, cudnn_handle, small_dense_runtime, config, dtype):
+    require_config(config)
+    graph = build_small_dense(monkeypatch, handle=cudnn_handle, config=config, dtype=dtype, suffix=("bias", "residual", "relu"))
     pack, _ = bindings(graph)
     for tensor, value in pack.items():
         if tensor.name == "image":
@@ -78,6 +92,6 @@ def test_bias_precedes_residual_cancellation(monkeypatch, cudnn_handle, small_de
 
 
 @pytest.mark.L1
-@pytest.mark.parametrize("variant", [3, 7], ids=["direct", "split"])
-def test_unequal_spatial_padding(monkeypatch, cudnn_handle, small_dense_runtime, variant):
-    run_case(monkeypatch, cudnn_handle, variant, DTYPES[0], r=3, pad=(0, 1))
+@pytest.mark.parametrize("config", [DIRECT_ROWS16_BLOCK64, SPLIT16_LOAD1], ids=config_id)
+def test_unequal_spatial_padding(monkeypatch, cudnn_handle, small_dense_runtime, config):
+    run_case(monkeypatch, cudnn_handle, config, DTYPES[0], r=3, pad=(0, 1))

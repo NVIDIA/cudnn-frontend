@@ -6,6 +6,8 @@ from itertools import product
 import pytest
 import cudnn
 from small_dense_test_utils import facts_for, knobs_for
+from conv_family_test_utils import assert_config_roundtrip
+from small_dense_test_utils import ADMITTED_CONFIGS, config_id
 
 pytestmark = pytest.mark.L0
 
@@ -58,11 +60,12 @@ def test_same_module_alternate_knobs_trail():
 
 
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3), (10, 7)])
-def test_unmeasured_channel_alignment_keeps_supported_plans_trailing(cc):
+@pytest.mark.parametrize("geometry", [dict(ci=68), dict(r=3, pad=(0, 1))], ids=["unaligned-channels", "unequal-padding"])
+def test_unmeasured_geometry_keeps_supported_plans_trailing(cc, geometry):
     from cudnn.conv.frost import placement
     from cudnn.conv.frost.small_dense_configs import SELECTOR
 
-    facts = replace(facts_for(ci=68), device_cc=cc)
+    facts = replace(facts_for(**geometry), device_cc=cc)
     candidates = SELECTOR.candidates(facts)
     assert candidates
     for config in candidates:
@@ -70,14 +73,12 @@ def test_unmeasured_channel_alignment_keeps_supported_plans_trailing(cc):
         assert placement.position("conv_small_dense", facts, config) == placement.TRAIL
 
 
-@pytest.mark.parametrize("variant", range(11))
-def test_explicit_config_roundtrip(variant):
+@pytest.mark.parametrize("config", ADMITTED_CONFIGS, ids=config_id)
+def test_explicit_config_roundtrip(config):
     from cudnn.conv.frost.small_dense_configs import SELECTOR
 
-    knobs = knobs_for(variant)
-    config = SELECTOR.schema.from_knobs(knobs)
-    assert SELECTOR.schema.to_knobs(config) == knobs
-    assert SELECTOR.schema.from_knobs({int(k): v for k, v in knobs.items()}) == config
+    knobs = knobs_for(config)
+    assert assert_config_roundtrip(SELECTOR.schema, knobs) == config
     SELECTOR.validate(replace(facts_for(), device_cc=(10, 0)), config)
 
 
@@ -114,12 +115,12 @@ def test_automatic_proposals_are_distinct_legal_and_bounded(cc, geometry):
         SELECTOR.validate(facts, config)
 
 
-def test_hopper_only_admits_mma_configs():
-    from cudnn.conv.frost.small_dense_configs import SELECTOR, legal
+def test_hopper_only_admits_split_k_configs():
+    from cudnn.conv.frost.small_dense_configs import kernel_spec, legal
 
     facts = replace(facts_for(), device_cc=(9, 0))
-    admitted = [i for i in range(11) if legal(facts, SELECTOR.schema.from_knobs(knobs_for(i)))]
-    assert admitted == [7, 8]
+    admitted = {config for config in ADMITTED_CONFIGS if legal(facts, config)}
+    assert admitted == {config for config in ADMITTED_CONFIGS if kernel_spec(config)[0] == "implicit_gemm_split_k"}
 
 
 @pytest.mark.parametrize("cc", [(9, 0), (10, 0), (10, 3), (10, 7)])
@@ -144,8 +145,9 @@ def test_unmeasured_scalar_fallback_trails():
 
 
 @pytest.mark.parametrize("kind", ["A", "FALLBACK", "OPENSOURCE"])
+@pytest.mark.parametrize("cc", [(9, 0), (10, 3)], ids=["sm90", "sm103"])
 @pytest.mark.parametrize("geometry", [dict(r=3, pad=1), dict(stride=2), dict(n=4, co=128)])
-def test_hopper_keeps_all_candidates_after_backend(monkeypatch, kind, geometry):
+def test_unqualified_arch_keeps_all_candidates_after_backend(monkeypatch, kind, cc, geometry):
     from cudnn.conv.frost.fprop_heuristics import analyze_facts, propose
     from cudnn.engines import manifest
     from cudnn.engines.base import PlanConfig
@@ -155,9 +157,45 @@ def test_hopper_keeps_all_candidates_after_backend(monkeypatch, kind, geometry):
 
     monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
     analysis = analyze_facts(graph_for(**geometry))
-    analysis = replace(analysis, conv2d=replace(analysis.require_2d(), device_cc=(9, 0)))
+    analysis = replace(analysis, conv2d=replace(analysis.require_2d(), device_cc=cc))
     engine = manifest.engine_for_id(FROST_CONV_FPROP_ID_BASE + 2)
     candidates = engine.selector.candidates(analysis.conv2d)
     assert candidates
     expected = [PlanConfig(engine.engine_id, config) for config in candidates]
     assert propose(kind, analysis, {engine.name: engine.engine_id}) == [BACKEND, *expected]
+
+
+@pytest.mark.parametrize("cc", [(9, 0), (10, 0), (10, 3), (10, 7)])
+@pytest.mark.parametrize("geometry", [dict(co=64, h=8, w=8), dict(co=24, r=3, pad=1), dict(co=128)])
+def test_automatic_selection_and_placement_do_not_depend_on_batch(cc, geometry):
+    from cudnn.conv.frost import placement
+    from cudnn.conv.frost.small_dense_configs import SELECTOR, measured_placement, preferred_config
+
+    results = []
+    for n in (1, 2, 4, 8):
+        facts = replace(facts_for(n=n, **geometry), device_cc=cc)
+        candidates = SELECTOR.candidates(facts)
+        results.append(
+            (
+                preferred_config(facts),
+                candidates,
+                [(measured_placement(facts, config), placement.position("conv_small_dense", facts, config)) for config in candidates],
+            )
+        )
+    assert all(result == results[0] for result in results[1:])
+
+
+@pytest.mark.parametrize("cc", [(10, 0), (10, 7)])
+def test_each_preferred_schedule_has_reachable_leading_geometry(cc):
+    from cudnn.conv.frost import placement
+    from cudnn.conv.frost.small_dense_configs import SELECTOR, preferred_config
+
+    preferred, leading = set(), set()
+    for co, side, r in product((8, 24, 64, 128), (4, 8, 16), (1, 3)):
+        facts = replace(facts_for(n=1, co=co, h=side, w=side, r=r, pad=r // 2), device_cc=cc)
+        config = preferred_config(facts)
+        assert SELECTOR.validate(facts, config) == config
+        preferred.add(config)
+        if placement.position("conv_small_dense", facts, config) == placement.LEAD:
+            leading.add(config)
+    assert preferred and preferred == leading

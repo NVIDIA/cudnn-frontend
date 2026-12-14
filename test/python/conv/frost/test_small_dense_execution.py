@@ -6,66 +6,47 @@ import warnings
 import pytest
 import torch
 import cudnn
-from small_dense_test_utils import bindings, build_small_dense, check, require_variant, small_dense_runtime, workspace
+from small_dense_test_utils import FAMILY, knobs_for, kernel_spec, bindings, build_small_dense, check, require_config, small_dense_runtime, workspace
+from small_dense_test_utils import config_id, TREE_ROWS16_LOAD4, SPLIT16_LOAD1, SPLIT8_LOAD2
 from test_shared_engine import resource_detector
+from conv_family_test_utils import assert_resource_contract, assert_capture_replay, assert_aligned_binding, assert_persistent_reload
+from conv_family_test_utils import assert_context_rejected, assert_handleless_replay, assert_resolved_stream
 
 pytestmark = pytest.mark.L0
 
 
-@pytest.mark.parametrize("variant", [0, 7, 8])
-def test_caller_storage_and_resource_contract(monkeypatch, cudnn_handle, small_dense_runtime, variant):
-    require_variant(variant)
-    import cutlass.cute
-
-    with resource_detector(monkeypatch, phase="build"):
-        graph = build_small_dense(monkeypatch, handle=cudnn_handle, variant=variant, suffix=("bias", "residual", "relu"))
-    assert (graph.get_workspace_size() > 0) == (variant in (7, 8))
-    for poison in (0, 255):
-        pack, expected = bindings(graph, seed=2088003 + poison)
-        scratch = workspace(graph, poison)
-        graph.execute(pack, scratch, handle=cudnn_handle)
-        with resource_detector(monkeypatch):
-            graph.execute(pack, scratch, handle=cudnn_handle)
-        check(list(pack.values())[-1], expected)
+@pytest.mark.parametrize("config", [TREE_ROWS16_LOAD4, SPLIT16_LOAD1, SPLIT8_LOAD2], ids=config_id)
+def test_caller_storage_and_resource_contract(monkeypatch, cudnn_handle, small_dense_runtime, config):
+    require_config(config)
+    graph = assert_resource_contract(
+        FAMILY, monkeypatch, cudnn_handle, build_kwargs=dict(knobs=knobs_for(config), suffix=("bias", "residual", "relu")), poisons=(0, 255), seed=2088003
+    )
+    assert (graph.get_workspace_size() > 0) == (kernel_spec(config)[0] == "implicit_gemm_split_k")
 
 
 @pytest.mark.parametrize("raw_default", [False, True])
 def test_split_capture_rebind_and_stream(monkeypatch, cudnn_handle, small_dense_runtime, raw_default):
-    graph = build_small_dense(monkeypatch, handle=cudnn_handle, suffix=("bias", "residual", "relu"))
-    pack, expected = bindings(graph)
-    scratch = workspace(graph)
-    current, stream = torch.cuda.current_stream(), torch.cuda.Stream()
-    selected = torch.cuda.default_stream() if raw_default else stream
-    selected.wait_stream(current)
-    cudnn.set_stream(cudnn_handle, 0 if raw_default else stream.cuda_stream)
-    graph.execute(pack, scratch, handle=cudnn_handle)
-    current.wait_stream(selected)
-    check(list(pack.values())[-1], expected)
+    assert_capture_replay(
+        FAMILY,
+        monkeypatch,
+        cudnn_handle,
+        raw_default,
+        build_kwargs=dict(handle=cudnn_handle, knobs=knobs_for(SPLIT16_LOAD1), suffix=("bias", "residual", "relu")),
+        seeds=(2088009, 2088011, 2088017),
+    )
 
-    cudnn.set_stream(cudnn_handle, stream.cuda_stream)
-    captured = torch.cuda.CUDAGraph()
-    stream.wait_stream(current)
-    try:
-        with warnings.catch_warnings():
-            warnings.filterwarnings("error", message=".*CUDA Graph is empty.*")
-            with torch.cuda.graph(captured, stream=stream):
-                with resource_detector(monkeypatch):
-                    graph.execute(pack, scratch, handle=cudnn_handle)
-        for seed in (2088009, 2088011):
-            fresh, expected = bindings(graph, seed=seed)
-            for old, new in zip(pack.values(), fresh.values()):
-                old.copy_(new)
-            scratch.fill_(0 if seed % 2 else 255)
-            captured.replay()
-            check(list(pack.values())[-1], expected)
-        fresh, expected = bindings(graph, seed=2088017)
-        fresh_scratch = workspace(graph, 0)
-        stream.wait_stream(current)
-        graph.execute(fresh, fresh_scratch, handle=cudnn_handle)
-        current.wait_stream(stream)
-        check(list(fresh.values())[-1], expected)
-    finally:
-        captured.reset()
+
+@pytest.mark.parametrize("stream", [None, 0, 17])
+def test_plan_requires_a_resolved_stream(stream):
+    assert_resolved_stream(FAMILY, stream)
+
+
+def test_graph_rejects_unused_context_before_launch(monkeypatch, small_dense_runtime):
+    assert_context_rejected(FAMILY, monkeypatch, build_kwargs=dict(knobs=knobs_for(SPLIT16_LOAD1)))
+
+
+def test_handleless_graph_uses_current_stream_and_replays_new_inputs(monkeypatch, small_dense_runtime):
+    assert_handleless_replay(FAMILY, monkeypatch, build_kwargs=dict(knobs=knobs_for(SPLIT16_LOAD1)), seeds=(2088009, 2088011))
 
 
 @pytest.mark.parametrize("invalid", ["missing", "short", "unaligned", "overlap"])
@@ -98,39 +79,13 @@ def test_invalid_scratch_rejects_before_any_write(monkeypatch, cudnn_handle, sma
 
 @pytest.mark.parametrize("slot", range(5))
 def test_all_operands_validate_before_launch(monkeypatch, cudnn_handle, small_dense_runtime, slot):
-    graph = build_small_dense(monkeypatch, handle=cudnn_handle, suffix=("bias", "residual"))
-    pack, _ = bindings(graph)
-    tensor = list(pack)[slot]
-    dtype = pack[tensor].dtype
-    storage = torch.empty(prod(tensor.dim) + 8, dtype=dtype, device="cuda")
-    pack[tensor] = storage.as_strided(tensor.dim, tensor.stride, storage_offset=1)
-    before = {tensor: value.clone() for tensor, value in pack.items()}
-    scratch = workspace(graph)
-    before_scratch = scratch.clone()
-    with pytest.raises(ValueError, match="16-byte"):
-        graph.execute(pack, scratch, handle=cudnn_handle)
-    assert torch.equal(scratch, before_scratch)
-    for tensor, value in pack.items():
-        assert torch.equal(value.view(torch.int16), before[tensor].view(torch.int16))
+    assert_aligned_binding(
+        FAMILY, monkeypatch, cudnn_handle, slot, build_kwargs=dict(handle=cudnn_handle, knobs=knobs_for(SPLIT16_LOAD1), suffix=("bias", "residual"))
+    )
 
 
 def test_persistent_split_artifact_reloads(monkeypatch, cudnn_handle, small_dense_runtime, tmp_path):
-    from cudnn.frost import compiled_cache
-    import cutlass.cute as cute
-
-    monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "0")
-    monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE", str(tmp_path))
-    compiled_cache.reset_stats()
-    build_small_dense(monkeypatch, handle=cudnn_handle, variant=8, h=11, w=13, suffix=("bias", "relu"))
-    assert compiled_cache.stats()["misses"] > 0
-    assert compiled_cache.stats()["export_failed"] == 0
-    assert list(tmp_path.rglob("kernel.o"))
-    monkeypatch.setattr(cute, "compile", lambda *a, **k: pytest.fail("persistent artifact was not reused"))
-    graph = build_small_dense(monkeypatch, handle=cudnn_handle, variant=8, h=11, w=13, suffix=("bias", "relu"))
-    assert compiled_cache.stats()["hits"] > 0
-    pack, expected = bindings(graph)
-    graph.execute(pack, workspace(graph), handle=cudnn_handle)
-    check(list(pack.values())[-1], expected)
+    assert_persistent_reload(FAMILY, monkeypatch, cudnn_handle, tmp_path, build_kwargs=dict(knobs=knobs_for(SPLIT8_LOAD2), h=11, w=13, suffix=("bias", "relu")))
 
 
 @pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
@@ -141,10 +96,10 @@ def test_cache_separates_config_geometry_suffix_and_pipeline(monkeypatch, cudnn_
     monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "0")
     monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE", str(tmp_path))
     compiled_cache.reset_stats()
-    base = dict(variant=7, ci=64, r=3, pad=1, h=7, w=9, suffix=("bias", "residual"))
-    cases = [base, dict(base, variant=8), dict(base, h=9, w=7), dict(base, suffix=("bias", "residual", "relu"))]
+    base = dict(config=SPLIT16_LOAD1, ci=64, r=3, pad=1, h=7, w=9, suffix=("bias", "residual"))
+    cases = [base, dict(base, config=SPLIT8_LOAD2), dict(base, h=9, w=7), dict(base, suffix=("bias", "residual", "relu"))]
     if torch.cuda.get_device_capability() != (9, 0):
-        cases.append(dict(base, variant=0))
+        cases.append(dict(base, config=TREE_ROWS16_LOAD4))
     if reverse:
         cases.reverse()
 
@@ -166,12 +121,12 @@ def test_cache_separates_config_geometry_suffix_and_pipeline(monkeypatch, cudnn_
         assert compiled_cache.stats()["hits"] > hits
 
 
-@pytest.mark.parametrize("variant", [0, 7], ids=["direct", "split"])
-def test_cold_build_and_first_execute_inside_capture(monkeypatch, cudnn_handle, small_dense_runtime, tmp_path, variant):
+@pytest.mark.parametrize("config", [TREE_ROWS16_LOAD4, SPLIT16_LOAD1], ids=config_id)
+def test_cold_build_and_first_execute_inside_capture(monkeypatch, cudnn_handle, small_dense_runtime, tmp_path, config):
     from cudnn.conv.frost.small_dense_engine import ConvSmallDenseEngine
     from small_dense_test_utils import declarations, graph_for, knobs_for
 
-    require_variant(variant)
+    require_config(config)
     monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
     monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "0")
     monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE", str(tmp_path))
@@ -185,13 +140,12 @@ def test_cold_build_and_first_execute_inside_capture(monkeypatch, cudnn_handle, 
     monkeypatch.setattr(ConvSmallDenseEngine, "compile", captured_compile)
     graph = graph_for(suffix=("bias", "residual", "relu"))
     graph._handle = cudnn_handle
-    graph.create_execution_plan(20802, knobs_for(variant))
+    graph.create_execution_plan(20802, knobs_for(config))
     graph.select_plan(0)
     graph.check_support()
     pack, expected = bindings(graph)
-    # Allocate the caller's capacity before a plan exists. Variant 7 has sixteen
-    # FP32 partials per output element; both capacities are exact for this shape.
-    size = 4 * 16 * prod(declarations(graph)[-1].dim) if variant == 7 else 0
+    # Allocate the exact split-K FP32 partial capacity before a plan exists.
+    size = 4 * config.get("split") * prod(declarations(graph)[-1].dim) if kernel_spec(config)[0] == "implicit_gemm_split_k" else 0
     size = ((size + 127) // 128) * 128
     scratch = torch.full((size,), 255, device="cuda", dtype=torch.uint8) if size else None
     current, side = torch.cuda.current_stream(), torch.cuda.Stream()

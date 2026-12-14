@@ -4,7 +4,21 @@
 from dataclasses import replace
 import pytest
 import cudnn
-from small_dense_test_utils import facts_for, graph_for, knobs_for
+from small_dense_test_utils import (
+    FAMILY,
+    facts_for,
+    graph_for,
+    ADMITTED_CONFIGS,
+    TREE_ROWS16_LOAD4,
+    TREE_ROWS16_LOAD8,
+    TREE_ROWS8_LOAD8,
+    DIRECT_ROWS16_BLOCK64,
+    DIRECT_ROWS32_BLOCK128,
+    DIRECT_ROWS32_BLOCK32,
+    VECTORIZED_ROWS32_LOAD8,
+)
+from conv_family_test_utils import assert_channels_last_required
+from small_dense_test_utils import config_id, SPLIT16_LOAD1, SPLIT8_LOAD2, POINTWISE_ROWS16_LOAD4, POINTWISE_ROWS4_LOAD8
 
 pytestmark = pytest.mark.L0
 
@@ -34,33 +48,26 @@ def test_semantic_refusals(change):
         require_supported(replace(facts_for(), **change))
 
 
-@pytest.mark.parametrize("variant", [9, 10])
+@pytest.mark.parametrize("config", [POINTWISE_ROWS16_LOAD4, POINTWISE_ROWS4_LOAD8], ids=config_id)
 @pytest.mark.parametrize("geometry", [dict(r=3, pad=1), dict(stride=2), dict(pad=1)])
-def test_tiny_pin_declines_non_pointwise_geometry(variant, geometry):
+def test_pointwise_prefetch_pin_declines_non_pointwise_geometry(config, geometry):
     from cudnn.conv.frost.small_dense_configs import SELECTOR
 
     with pytest.raises(ValueError):
-        SELECTOR.validate(replace(facts_for(**geometry), device_cc=(10, 0)), SELECTOR.schema.from_knobs(knobs_for(variant)))
+        SELECTOR.validate(replace(facts_for(**geometry), device_cc=(10, 0)), config)
 
 
-@pytest.mark.parametrize("variant", [7, 8])
-def test_mma_declines_odd_output_channels(variant):
+@pytest.mark.parametrize("config", [SPLIT16_LOAD1, SPLIT8_LOAD2], ids=config_id)
+def test_split_k_declines_odd_output_channels(config):
     from cudnn.conv.frost.small_dense_configs import SELECTOR
 
     with pytest.raises(ValueError):
-        SELECTOR.validate(facts_for(co=25), SELECTOR.schema.from_knobs(knobs_for(variant)))
+        SELECTOR.validate(facts_for(co=25), config)
 
 
 @pytest.mark.parametrize("name", ["image", "weight", "output"])
 def test_noncompact_layout_declines(name):
-    from cudnn.conv.frost.fprop_heuristics import analyze_facts
-
-    graph = graph_for()
-    desc = graph.nodes[0].outputs["Y"] if name == "output" else graph.nodes[0].inputs[name]
-    n, c, h, w = desc.dim
-    desc.set_stride((c * h * w + 1, h * w, w, 1))
-    with pytest.raises(NotImplementedError, match="channels-last"):
-        analyze_facts(graph).require_2d()
+    assert_channels_last_required(FAMILY, name)
 
 
 @pytest.mark.parametrize("suffix", [("bias",), ("residual",), ("relu",), ("bias", "residual", "relu")])
@@ -82,33 +89,33 @@ def test_half_intermediate_declines():
 
 @pytest.mark.parametrize("ci", [64, 65, 68, 72, 256])
 def test_vector_divisibility_and_split_count(ci):
-    from cudnn.conv.frost.small_dense_configs import SELECTOR, legal
+    from cudnn.conv.frost.small_dense_configs import legal
 
     facts = replace(facts_for(ci=ci), device_cc=(10, 0))
     # Scalar reductions cover channel tails. Vector paths and split-K have
     # independent constraints; a legal scalar path cannot admit an unsafe pin.
     expected = {
-        0: ci % 4 == 0,
-        1: ci % 8 == 0,
-        2: ci % 8 == 0,
-        3: True,
-        4: True,
-        5: True,
-        6: ci % 8 == 0,
-        7: (ci + 15) // 16 >= 16,
-        8: (ci + 15) // 16 >= 8,
-        9: ci % 4 == 0,
-        10: ci % 8 == 0,
+        TREE_ROWS16_LOAD4: ci % 4 == 0,
+        TREE_ROWS16_LOAD8: ci % 8 == 0,
+        TREE_ROWS8_LOAD8: ci % 8 == 0,
+        DIRECT_ROWS16_BLOCK64: True,
+        DIRECT_ROWS32_BLOCK128: True,
+        DIRECT_ROWS32_BLOCK32: True,
+        VECTORIZED_ROWS32_LOAD8: ci % 8 == 0,
+        SPLIT16_LOAD1: (ci + 15) // 16 >= 16,
+        SPLIT8_LOAD2: (ci + 15) // 16 >= 8,
+        POINTWISE_ROWS16_LOAD4: ci % 4 == 0,
+        POINTWISE_ROWS4_LOAD8: ci % 8 == 0,
     }
-    for variant, admitted in expected.items():
-        assert legal(facts, SELECTOR.schema.from_knobs(knobs_for(variant))) == admitted
+    for config, admitted in expected.items():
+        assert legal(facts, config) == admitted
 
 
 def test_single_legal_hopper_config_can_be_pinned():
     from cudnn.conv.frost.small_dense_configs import SELECTOR
 
     facts = replace(facts_for(ci=128), device_cc=(9, 0))
-    only = SELECTOR.schema.from_knobs(knobs_for(8))
+    only = SPLIT8_LOAD2
     assert SELECTOR.validate(facts, only) == only
     assert SELECTOR.default(facts) == only
     with pytest.raises(ValueError):
@@ -117,10 +124,10 @@ def test_single_legal_hopper_config_can_be_pinned():
 
 @pytest.mark.parametrize("field", ["image", "weight", "output"])
 def test_signed_index_overflow_declines_without_allocations(field):
-    from cudnn.conv.frost.small_dense_configs import SELECTOR, indices_safe
+    from cudnn.conv.frost.small_dense_configs import indices_safe
 
     facts = facts_for()
     tensor = replace(getattr(facts, field), dim=(2**30, *getattr(facts, field).dim[1:]))
     huge = replace(facts, **{field: tensor})
-    for variant in range(11):
-        assert not indices_safe(huge, SELECTOR.schema.from_knobs(knobs_for(variant)))
+    for config in ADMITTED_CONFIGS:
+        assert not indices_safe(huge, config)

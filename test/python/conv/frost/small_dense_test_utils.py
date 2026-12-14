@@ -8,9 +8,39 @@ import torch
 import cudnn
 
 from shared_engine_utils import make_graph
+from conv_family_test_utils import ConvFamilyHarness
+from cudnn.conv.frost.small_dense_configs import ADMITTED_CONFIGS, MODULES, SCHEMA, kernel_spec
 
 DTYPES = (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16)
-MODULE_VARIANTS = (0, 3, 6, 7, 9)
+
+
+def config_for(module, **knobs):
+    """Name a native module and its public tuning values, independent of enumeration."""
+    public = {cudnn.knob_type.KERNEL_CFG: MODULES.index(module)}
+    public.update({getattr(cudnn.knob_type, key): value for key, value in knobs.items()})
+    return SCHEMA.from_knobs(public)
+
+
+TREE_ROWS16_LOAD4 = config_for("tree_reduction", TILE_ROWS=16, BLOCK_SIZE=32, LOAD_SIZE=4, ARRAY_SIZE_PER_THREAD=4)
+TREE_ROWS16_LOAD8 = config_for("tree_reduction", TILE_ROWS=16, BLOCK_SIZE=32, LOAD_SIZE=8, ARRAY_SIZE_PER_THREAD=4)
+TREE_ROWS8_LOAD8 = config_for("tree_reduction", TILE_ROWS=8, BLOCK_SIZE=32, LOAD_SIZE=8, ARRAY_SIZE_PER_THREAD=4)
+DIRECT_ROWS16_BLOCK64 = config_for("direct_reduction", TILE_ROWS=16, BLOCK_SIZE=64)
+DIRECT_ROWS32_BLOCK128 = config_for("direct_reduction", TILE_ROWS=32, BLOCK_SIZE=128)
+DIRECT_ROWS32_BLOCK32 = config_for("direct_reduction", TILE_ROWS=32, BLOCK_SIZE=32)
+VECTORIZED_ROWS32_LOAD8 = config_for("vectorized_direct_reduction", TILE_ROWS=32, BLOCK_SIZE=32, LOAD_SIZE=8)
+SPLIT16_LOAD1 = config_for("implicit_gemm_split_k", WARPS_M=1, WARPS_N=1, TILE_ROWS=16, TILE_COLS=32, SPLIT_K=16, LOAD_SIZE=1, BLOCK_SIZE=128)
+SPLIT8_LOAD2 = config_for("implicit_gemm_split_k", WARPS_M=1, WARPS_N=2, TILE_ROWS=16, TILE_COLS=16, SPLIT_K=8, LOAD_SIZE=2, BLOCK_SIZE=128)
+POINTWISE_ROWS16_LOAD4 = config_for("pointwise_prefetch", TILE_ROWS=16, BLOCK_SIZE=128, LOAD_SIZE=4)
+POINTWISE_ROWS4_LOAD8 = config_for("pointwise_prefetch", TILE_ROWS=4, BLOCK_SIZE=128, LOAD_SIZE=8)
+MODULE_CONFIGS = (TREE_ROWS16_LOAD4, DIRECT_ROWS16_BLOCK64, VECTORIZED_ROWS32_LOAD8, SPLIT16_LOAD1, POINTWISE_ROWS16_LOAD4)
+
+
+def config_id(config):
+    if config is None:
+        return "auto"
+    knobs = SCHEMA.to_knobs(config)
+    values = "-".join(f"{key.name.lower()}{value}" for key, value in sorted(knobs.items(), key=lambda pair: pair[0].name))
+    return f"{kernel_spec(config)[0]}-{values}"
 
 
 def graph_for(*, n=2, ci=256, co=24, h=7, w=9, r=1, stride=1, pad=0, dtype=cudnn.data_type.HALF, suffix=()):
@@ -24,14 +54,12 @@ def facts_for(**kwargs):
     return analyze_facts(graph_for(**kwargs)).require_2d()
 
 
-def knobs_for(variant):
-    from cudnn.conv.frost.small_dense_configs import ADMITTED_CONFIGS, SCHEMA
-
-    return SCHEMA.to_knobs(ADMITTED_CONFIGS[variant])
+def knobs_for(config):
+    return SCHEMA.to_knobs(config)
 
 
-def require_variant(variant):
-    if torch.cuda.get_device_capability() == (9, 0) and variant not in (7, 8):
+def require_config(config):
+    if torch.cuda.get_device_capability() == (9, 0) and kernel_spec(config)[0] != "implicit_gemm_split_k":
         pytest.skip("this native module requires SM100/103/107")
 
 
@@ -58,25 +86,9 @@ def small_dense_runtime(cudnn_handle):
         cudnn.set_stream(cudnn_handle, previous)
 
 
-def build_small_dense(monkeypatch, *, variant=7, handle=None, **kwargs):
-    from cudnn.engines import manifest
-    from cudnn.engines.engine_ids import FROST_CONV_FPROP_ID_BASE
-
-    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
-    graph = graph_for(**kwargs)
-    if handle is not None:
-        graph._handle = handle
-    engine_id = FROST_CONV_FPROP_ID_BASE + 2
-    assert manifest.engine_for_id(engine_id).name == "conv_small_dense"
-    knobs = None if variant is None else knobs_for(variant)
-    graph.create_execution_plan(engine_id, knobs)
-    graph.select_plan(0)
-    graph.check_support()
-    graph.build_plans()
-    assert graph.selected_engine.name == "conv_small_dense"
-    if knobs is not None:
-        assert graph.get_engine_and_knobs_at_index(0)[1] == knobs
-    return graph
+def build_small_dense(monkeypatch, *, config=SPLIT16_LOAD1, handle=None, **kwargs):
+    knobs = None if config is None else knobs_for(config)
+    return FAMILY.build(monkeypatch, knobs=knobs, handle=handle, **kwargs)
 
 
 def declarations(graph):
@@ -123,8 +135,7 @@ def bindings(graph, *, seed=2088003, pattern="random", magnitude=0.2):
 
 
 def workspace(graph, poison=0xFF):
-    size = graph.get_workspace_size()
-    return torch.full((size,), poison, dtype=torch.uint8, device="cuda") if size else None
+    return FAMILY.workspace(graph, poison)
 
 
 def check(actual, expected):
@@ -132,3 +143,6 @@ def check(actual, expected):
     # Independent accumulation orders can differ near the output rounding boundary.
     tolerance = 2e-3 if actual.dtype == torch.float16 else 2e-2
     torch.testing.assert_close(actual.cpu().float(), expected.float(), atol=tolerance, rtol=tolerance)
+
+
+FAMILY = ConvFamilyHarness("conv_small_dense", 20802, graph_for, bindings, check, "cudnn.conv.frost.small_dense_engine", "ConvSmallDenseEngine", SCHEMA)
