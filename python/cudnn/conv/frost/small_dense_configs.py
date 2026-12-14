@@ -198,16 +198,16 @@ def legal(facts, config):
 
 
 def preferred_config(facts):
-    """Choose a measured schedule from broad output-size regions.
+    """Choose a measured schedule from broad per-sample output-size regions.
 
     Training evidence and the measured envelope are recorded in placement.py.
     """
     if facts.device_cc == (9, 0):
         return _split(1, 32, 16, 1)
-    output_elements = prod(facts.output.dim)
+    output_elements = prod(facts.output.dim[1:])
     if facts.weight.dim[2:] == (1, 1) and facts.stride == (1, 1) and facts.pre_padding == (0, 0):
-        return _reduction(4, 4, 128, 8) if output_elements >= 32768 else _reduction(4, 16, 128, 4)
-    if facts.weight.dim[2:] == (3, 3) and output_elements <= 4096:
+        return _reduction(4, 4, 128, 8) if output_elements >= 4096 else _reduction(4, 16, 128, 4)
+    if facts.weight.dim[2:] == (3, 3) and output_elements <= 512:
         return _reduction(0, 16, 32, 8, 4)
     return _reduction(0, 8, 32, 8, 4)
 
@@ -236,11 +236,11 @@ def measured_placement(facts, config):
 
     Interpolate within measured dimension ranges, with the training alignment
     and equal spatial padding. Membership never widens native support.
-    SM103 uses the SM100 envelope without native timing measurements.
+    SM103 remains unmeasured until native qualification.
     """
     n, ci, h, w = facts.image.dim
     co = facts.output.dim[1]
-    if facts.device_cc not in ((10, 0), (10, 3), (10, 7)) or ci % 8 or len(set(facts.pre_padding)) != 1:
+    if facts.device_cc not in ((10, 0), (10, 7)) or ci % 8 or len(set(facts.pre_padding)) != 1:
         return False
     if not (1 <= n <= 8 and 64 <= ci <= 512 and 4 <= co <= 160 and 4 <= h <= 16 and 4 <= w <= 16):
         return False
