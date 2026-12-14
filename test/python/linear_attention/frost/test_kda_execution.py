@@ -347,9 +347,12 @@ def test_kda_safe_gate_bwd_avoids_lowp_dg_roundtrip(dim, gate_dtype):
 
 
 @pytest.mark.parametrize("schedule", ["uncut", "chain", "tail_split", "tail_fallback", "ragged_chain", "steep_exact"])
-def test_kda_safe_gate_bwd_fused_schedules(schedule):
+def test_kda_safe_gate_bwd_fused_schedules(schedule, monkeypatch):
     """Fused safe_gate backward matches ``g.float()`` bitwise across uncut, chain,
     wave-split tail, tail ragged fallback, device-chosen ragged chain, and STEEP_EXACT."""
+    from cudnn.linear_attention.frost.common.steep_decay import STEEP_FLAG_SLOT
+    from cudnn.linear_attention.frost.kda_engine import CompiledKdaBwd
+
     generator = torch.Generator().manual_seed(424)
     dim = 64
     l2norm = True
@@ -382,7 +385,23 @@ def test_kda_safe_gate_bwd_fused_schedules(schedule):
     cu = torch.tensor([0, *lengths], dtype=torch.int32, device="cuda").cumsum(0, dtype=torch.int32)
 
     if schedule == "steep_exact":
-        k[3, 0, dim - 1] = 1e4
+        # Saturate safe_gate near lower_bound=-5 across the first chunk (~-115.4 log2 prefix)
+        # with a large unnormalized key so prefix < log2(|k|) - 127 trips STEEP_EXACT.
+        g_bf16[:16, 0, dim - 1] = 20.0
+        k[15, 0, dim - 1] = 16384.0
+
+    witnesses = []
+    orig_run = CompiledKdaBwd.run
+
+    def traced_run(plan, views, workspace, stream, context=None):
+        orig_run(plan, views, workspace, stream, context)
+        torch.cuda.synchronize()
+        region = dict(zip(plan.carve_names, workspace.carve(plan.carve)))
+        gate = torch.from_dlpack(region["gate"]).cpu().tolist() if "gate" in region else None
+        sched_bwd = torch.from_dlpack(region["scheduler_bwd"]).cpu().tolist() if "scheduler_bwd" in region else None
+        witnesses.append((plan.chain, plan.tail, plan.ragged_pieces, gate, sched_bwd))
+
+    monkeypatch.setattr(CompiledKdaBwd, "run", traced_run)
 
     def run_bwd(g_tensor, *, force_batch_invariant=None):
         q_in = q.clone().requires_grad_(True)
@@ -411,6 +430,28 @@ def test_kda_safe_gate_bwd_fused_schedules(schedule):
 
     dg_bf16, da_bf16, ddt_bf16 = run_bwd(g_bf16)
     dg_fp32, da_fp32, ddt_fp32 = run_bwd(g_bf16.float())
+
+    assert len(witnesses) == 2
+    for chain, tail, ragged_pieces, gate, sched_bwd in witnesses:
+        if schedule == "uncut":
+            assert not chain and tail is None and ragged_pieces == 0 and gate is None
+        elif schedule == "chain":
+            assert chain
+        elif schedule == "tail_split":
+            assert not chain and tail is not None and gate is not None
+            assert gate[0] == 1 and gate[1] == tail.prefix_tiles
+            if ragged_pieces > 0:
+                assert gate[2] == 0
+        elif schedule == "tail_fallback":
+            assert not chain and tail is not None and gate is not None
+            assert gate[0] == 0 and gate[1] == len(lengths) * heads
+            if ragged_pieces > 0:
+                assert gate[2] == 0
+        elif schedule == "ragged_chain":
+            assert not chain and ragged_pieces > 0 and gate is not None
+            assert gate[0] == 0 and gate[1] == 0 and gate[2] == 1
+        else:  # steep_exact
+            assert not chain and sched_bwd is not None and sched_bwd[STEEP_FLAG_SLOT] != 0
 
     assert torch.isfinite(dg_bf16).all() and torch.isfinite(da_bf16).all() and torch.isfinite(ddt_bf16).all()
     torch.testing.assert_close(da_bf16, da_fp32, rtol=0, atol=0)
