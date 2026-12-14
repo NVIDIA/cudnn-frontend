@@ -246,7 +246,16 @@ def test_importing_norm_op_packages_pulls_no_framework(module):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("module", ["cudnn.quantize.batch_invariant", "cudnn.norm.batch_invariant.engine"])
+@pytest.mark.parametrize(
+    "module",
+    [
+        "cudnn.quantize.batch_invariant",
+        "cudnn.norm.batch_invariant.engine",
+        "cudnn.linear_attention.batch_invariant",
+        "cudnn.linear_attention.batch_invariant.gdn",
+        "cudnn.linear_attention.batch_invariant.gdn.spec",
+    ],
+)
 def test_importing_batch_invariant_quantization_pulls_no_framework(module):
     """The batch-invariant quantizers export their torch functions lazily, so the batch-invariant RMSNorm engine, which
     reads the quantizers' layout module, imports without a tensor framework or the DSL."""

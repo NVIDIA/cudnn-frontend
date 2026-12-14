@@ -19,6 +19,7 @@ _LAZY_EXPORTS = {
     "batch_invariant_moe_bf16_forward": ("cudnn.moe.batch_invariant.api", "batch_invariant_moe_bf16_forward"),
     "batch_invariant_moe_fp8_per_tensor_forward": ("cudnn.moe.batch_invariant.api", "batch_invariant_moe_fp8_per_tensor_forward"),
     "batch_invariant_moe_fp4_forward": ("cudnn.moe.batch_invariant.api", "batch_invariant_moe_fp4_forward"),
+    "batch_invariant_gated_delta_net_forward": ("cudnn.linear_attention.batch_invariant.gdn.api", "batch_invariant_gated_delta_net_forward"),
     "sdpa_forward_jax": ("cudnn.sdpa.jax_api", "sdpa_forward_jax"),
     "sdpa_backward_jax": ("cudnn.sdpa.jax_api", "sdpa_backward_jax"),
     "dense_indexer_kl_forward": ("cudnn.simplified_sparse_attention.api", "dense_indexer_kl_forward"),

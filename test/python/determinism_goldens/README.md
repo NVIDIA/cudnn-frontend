@@ -4,6 +4,28 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### Batch-invariant Gated Delta Net forward (`gdn.bf16.c64`, 2026-12-14)
+
+`linear_attention/batch_invariant/gdn/test_batch_invariant_gdn_determinism.py` (L0) and `test_batch_invariant_gdn_contract.py` (L0 + L1) cover `cudnn.ops.batch_invariant_gated_delta_net_forward` (forward only; backward is unsupported on this entry, with `train_states` exporting the 64-token chunk-start FP32 states for `gated_delta_net` backward).
+
+- **Replay, batch/slot invariance, and cross-placement equivalence (71 L0 device cells):** heads `(16, 32)`, `(16, 48)`, `(4, 8)`, and MHA `(8, 8)`, mild and steep log-domain decay gates, default and custom `scale`, 4-byte-offset contiguous FP32 `g` and `beta`, lengths `1, 63, 64, 65, 77, 130, 200, 330` across prefill + single-token decode, multi-piece prefill (`[64, 128, 9]`, `[192, 64]`, `[37, 100, 64, 70]`, `[5, 3, 9, 300]`), multi-token spans (`T = 2, 8, 16, 32, 63`) vs single-step decode, a 1,152-CTA crossing-span launch (`24 x 48`), 8-way fresh-pool replay under concurrent GPU stream load, live pooled batch insertion / removal / reordering with open tails and a 63-to-64 commit, default slots vs explicit `arange`, NaN-poisoned neighbor isolation, independent FP64 token-by-token recurrence comparison (including every `train_states` checkpoint), real `run_gdn_bwd` consumer integration on `train_states`, bitwise parity against FlashInfer `chunk_gated_delta_rule(batch_invariant=True)` (`2cc98cb7b792`), zero-allocation / no-sync CUDA Graph capture and replay (`set_sync_debug_mode("error")` across decode, 5-token span, decode-warmed no-`prefix_lens` default-slot span, and `int64` metadata with dynamic slot swap), and `warm_stress.assert_warm_stress` (3,000 warm + 3,000 SMEM-poisoned launches on `gdn_bi_decode_step` at 2.16 blocks/SM, `gdn_bi_span_commit` at 2.16 blocks/SM checking all 11 written output/pool/side buffers, and `gdn_bi_prefill_bt64`).
+- **Goldens:** `linear_attention/batch_invariant/gdn/goldens/{e6ffdff7277b692c,7a2f74b324cc8da1}/bi_gdn_bf16_c64_{pool_prefill_decode,stateless_train_states}.json` (dyadic inputs, verified against the FP64 reference on outputs and checkpoints, and 4-way replay; runtime key `e6ffdff7277b692c` for CuTe DSL 4.8.0 and `7a2f74b324cc8da1` for CuTe DSL 4.8.1, with identical input and output SHA-256 hashes across all four compiler lanes).
+- **Rule 7 multi-compiler qualification:** Qualified cold compilation and L0 + L1 execution across **CuTe DSL 4.8.0 and 4.8.1** paired with both **CUDA 12.9 and CUDA 13.4** compilers in isolated processes with separate empty `CUTE_DSL_CACHE_DIR` and `CUDNN_FRONTEND_COMPILED_CACHE` directories; all four lanes produced byte-identical SHA-256 hashes across both golden baselines (on the CUDA 12.9 compiler lanes, only the upstream FlashInfer comparison cell skips because upstream FlashInfer allocates static shared memory above the CUDA 12.9 `0xc000` limit):
+
+| CuTe DSL | CUDA 12.9 compiler | CUDA 13.4 compiler |
+| --- | --- | --- |
+| 4.8.0 | 83 passed, 1 skipped; 2/2 goldens byte-identical | 84 passed, 0 skipped; 2/2 goldens byte-identical |
+| 4.8.1 | 83 passed, 1 skipped; 2/2 goldens byte-identical | 84 passed, 0 skipped; 2/2 goldens byte-identical |
+
+- **Contract, PTX pins, cache reload, sanitizers, and Lean 4 model (10 L0 + 3 L1 cells):** `TupleDict` unpacking, fresh-subprocess pre-import DSL/compiler/target/arch declines (including unknown SM107 compiler metadata), pooled `cu_seqlens` vs `cu_seqlens_cpu` conflict checks, duplicate-slot enforcement (`S >= N`), pooled output/input/pool memory-overlap refusals, PyTorch saved-tensor version-counter tracking (`initial_state._version`, `output._version`, `train_states._version`), pending-tail / wrong-`prefix_lens` / full-width `int64` `prefix_lens` (`2**31`, `-2**32`) / captured out-of-view whole-chunk replay guards, multi-owner DLPack wrapper GC survival, concurrent two-thread `get_pool` initialization, `inference_mode` to normal-mode pool transitions, cross-stream `cudnn.frost.init_order` + `record_stream` lifetime under delayed consumer and allocator reuse, host-only PTX pins (`barrier.sync 1, 320` unaligned subset barrier, 15 SMEM/TMEM `consume_then_arrive` sites across all 7 empty-barrier offsets, and register-dependent `barrier.sync.aligned` in prefill/step/span), fresh-process `compiled_cache` reload under `refuse_compiles()` with `INPROCESS_MEMO=0`, `compute-sanitizer` (`memcheck`, `synccheck`, `racecheck`: 0 errors / 0 warnings), 1,023-step L1 decode sweeps, and Lean 4 formal proofs + conformance (`test_gdn_lean.py`).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| NVIDIA Graphics Device (SM100, 148 SMs) | cuDNN 9.26.0 (92600), PyTorch 2.15.0+cu132, CUDA driver 13030, CuTe DSL 4.8.1 (CUDA 13.4 compiler), TVM-FFI 0.1.16, Lean 4.15.0 | `CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS=$PWD/linear_attention/batch_invariant/gdn/goldens pytest linear_attention/batch_invariant/gdn -m L0 -q -rs` | 81 passed |
+| NVIDIA Graphics Device (SM100, 148 SMs) | same | `CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS=$PWD/linear_attention/batch_invariant/gdn/goldens pytest linear_attention/batch_invariant/gdn -m L1 -q -rs` | 3 passed |
+
+Unverified at runtime in this environment: physical SM103 and SM107 GPU execution.
+
 ### SM100 D128 FP8 swap-AB in-launch reduction (2026-12-11 PT)
 
 `sdpa/frost/sdpa_decode_cluster_reduce_sm100.py` (collected through `test_sdpa_fwd_fp8_sm100.py::TestFp8ClusterReduce`, L0,

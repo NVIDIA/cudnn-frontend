@@ -446,6 +446,23 @@ with the register-resident QDQ implementation from radixark/miles
 and https://github.com/radixark/miles/pull/5206, Apache-2.0). The file retains
 its upstream Apache-2.0 notice.
 
+The batch-invariant Gated Delta Net forward operator (class gdn.bf16.c64) in
+python/cudnn/linear_attention/batch_invariant/gdn/ and its Lean model and tests in
+test/python/linear_attention/batch_invariant/gdn/ adapt sources from FlashInfer at
+commit 2cc98cb7b7922e545b55287be5601da4491cea88 (plus flashinfer-ai/flashinfer#10659):
+the Apache-2.0 specification, step/span/stash kernels, inline-PTX and scalar arithmetic
+primitives, Q/K L2 normalization, pool orchestration and train-state export from
+flashinfer/batch_invariant/gdn/ and flashinfer/gdn_kernels/qk_l2norm.py, the Lean 4
+model and conformance runner from flashinfer/batch_invariant/lean/, and the BSD-3-Clause
+chunk-64 GDN prefill kernel and tile scheduler from
+flashinfer/gdn_kernels/blackwell/gated_delta_net_chunked.py,
+gated_delta_net_chunked_sm107.py and gated_delta_net_tile_scheduler.py (whose BSD-3-Clause
+terms match entry 3). Each derived file retains its upstream copyright and license notice.
+The cuDNN Frontend port compiles and caches all kernels via cudnn.frost.compiled_cache
+with symbolic fake tensors, orders cross-stream pool initialization via
+cudnn.frost.init_order, fixes the divergent TMEM subset barrier and pipeline tail wait,
+and adds Rule 11 consume_then_arrive stage-release ordering.
+
 FlashInfer's NOTICE:
 
     FlashInfer

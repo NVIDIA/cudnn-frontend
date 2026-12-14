@@ -74,6 +74,7 @@ KERNEL_PREFIX_ROOTS = (
     "python/cudnn/conv/",
     "python/cudnn/gemm/",
     "python/cudnn/moe/batch_invariant/",
+    "python/cudnn/linear_attention/batch_invariant/",
     "python/cudnn/norm/",
     "python/cudnn/sdpa/",
     "python/cudnn/engram/",
@@ -620,6 +621,21 @@ def gemm_template_errors(root: Path) -> list:
     return errors + moe_swap_ab_errors(texts)
 
 
+def lean_shortcut_errors(root: Path) -> list:
+    lean_dirs = sorted(root.glob("test/python/**/lean"))
+    errors = []
+    for lean_dir in lean_dirs:
+        for path in sorted(p for p in lean_dir.rglob("*.lean") if ".lake" not in p.parts):
+            if path.name == "Axioms.lean":
+                continue
+            text = path.read_text(encoding="utf-8")
+            text = re.sub(r"/-.*?-/", " ", text, flags=re.DOTALL)
+            text = re.sub(r"--[^\n]*", " ", text)
+            for m in re.finditer(r"\b(sorry|admit|native_decide)\b", text):
+                errors.append(f"{path.as_posix()}: forbidden Lean proof shortcut {m.group(1)!r}")
+    return errors
+
+
 def main(argv: list) -> int:
     errors = []
     for path in argv:
@@ -627,6 +643,8 @@ def main(argv: list) -> int:
             errors.extend(check_file(path, Path(path).read_text(encoding="utf-8")))
     if any(Path(p).as_posix().removeprefix("./").startswith(GEMM_ROOT) for p in argv):
         errors.extend(gemm_template_errors(Path(".")))
+    if any("batch_invariant" in Path(p).as_posix() for p in argv):
+        errors.extend(lean_shortcut_errors(Path(".")))
     for error in errors:
         print(error)
     return 1 if errors else 0

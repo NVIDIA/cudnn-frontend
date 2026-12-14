@@ -171,6 +171,9 @@ navigation:
           - page: Fused GDN Decode / Verify Steps (FlashInfer Backend)
             path: ../../operations/linear_attention/gdn_decode_flashinfer_backend.md
             slug: gdn_decode_flashinfer_backend
+          - page: Batch-invariant Gated Delta Net forward
+            path: ../../operations/linear_attention/batch_invariant_gated_delta_net.md
+            slug: batch_invariant_gated_delta_net
       - section: Matmul
         path: ../../operations/Matmul.md
         slug: operations/Matmul
