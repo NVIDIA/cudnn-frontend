@@ -13,7 +13,7 @@ convolution inputs of v (3 x 64 per head), k (3 x 128) and q (128), the beta inp
 * ``restart`` runs first.  It zeroes the state pool row of every sequence at position 0: a sequence starts from a zero
   state whatever its slot held.  It also writes ``cu_safe``, the offsets every other kernel and the recurrence read:
   ``cu_seqlens`` when its offsets partition the call's rows (they start at 0, are sorted and end at the row count),
-  and zeros otherwise, so that such a call has no sequence, writes no slot and returns NaN rows.
+  and zeros otherwise, so that such a call has only empty sequences, consumes no row and returns NaN rows.
 * ``conv_state`` leaves each sequence's last three convolution inputs in its slot; it runs behind ``prep`` and the recurrence.
 * ``norm`` is the output stage: ``o * silu(z)``, RMS norm over a head's 64 channels, times the weight.  Every row
   of a call whose offsets do not partition its rows is NaN: the recurrence computed none.

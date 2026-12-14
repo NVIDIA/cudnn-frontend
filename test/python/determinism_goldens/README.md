@@ -6,7 +6,7 @@ This report holds test coverage, measured results, and failure diagnostics.
 
 ### Fused GDP block (2026-12-14)
 
-`linear_attention/frost/test_gdp_block_fused.py` has 80 cases on `GdpBlockFused` (fprop, BF16 rows, FP32 gate parameters
+`linear_attention/frost/test_gdp_block_fused.py` has 81 cases on `GdpBlockFused` (fprop, BF16 rows, FP32 gate parameters
 and state pool, K=128, V=64, three Householder steps). Every device case starts from slot buffers filled with arbitrary
 bytes. `test_prefill_equals_chunked_prefill_equals_decode` (6 and 24 heads): a 150-token sequence in one call against
 the same rows cut at 70 and 139, cut on the 64-token block boundaries, as a 101-token call followed by one token per
@@ -23,7 +23,8 @@ a slot outside the pool, a slot named twice: NaN rows for that sequence alone).
 `test_offsets_that_do_not_partition_the_rows_refuse_the_call_and_write_no_slot` (13 `cu_seqlens` on slots in use, as a
 prefill and as a one-token call: rows left to no sequence, offsets far outside the rows, offsets whose difference wraps,
 ranges that are disjoint but not sorted, ranges that overlap, int64 offsets sorted only as 32-bit values; every row
-NaN, no byte of the three slot buffers changed, both sequences continued exactly by the next call).
+NaN, no byte of the three slot buffers changed, both sequences continued exactly by the next call) and `test_one_unsorted_offset_among_many_refuses_the_call` (100
+sequences).
 `test_a_declined_call_writes_no_slot` (at a later position and at position 0 on a state row that is not zero),
 `test_an_operand_that_requires_grad_is_declined_on_a_replayed_signature`,
 `test_a_warm_call_reads_no_device_value_on_the_host` (synchronization made an error) and
@@ -32,12 +33,12 @@ cases are host checks of the typed declines. No golden is recorded for this entr
 
 | GPU | Runtime | Command (from `test/python`) | Result |
 | --- | --- | --- | --- |
-| B300 (SM103) | cuDNN 9.26.0, Torch 2.15.0+cu134, CuTe DSL 4.8.0 (CUDA 13.4) | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 80 passed |
-| B300 (SM103) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 79 passed, 1 skipped |
-| B200 (SM100) | same | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 80 passed |
-| B200 (SM100) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 79 passed, 1 skipped |
-| R100 (SM107, 208 SMs) | same | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 80 passed |
-| R100 (SM107, 208 SMs) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 79 passed, 1 skipped |
+| B300 (SM103) | cuDNN 9.26.0, Torch 2.15.0+cu134, CuTe DSL 4.8.0 (CUDA 13.4) | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 81 passed |
+| B300 (SM103) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 80 passed, 1 skipped |
+| B200 (SM100) | same | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 81 passed |
+| B200 (SM100) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 80 passed, 1 skipped |
+| R100 (SM107, 208 SMs) | same | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 81 passed |
+| R100 (SM107, 208 SMs) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 80 passed, 1 skipped |
 
 The runs loaded this change's Python sources over the compiled 1.35.0 package. Not covered: the backward
 (unsupported), a sequence past 8192 tokens.

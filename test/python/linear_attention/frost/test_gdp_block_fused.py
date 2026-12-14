@@ -466,6 +466,35 @@ def test_offsets_that_do_not_partition_the_rows_refuse_the_call_and_write_no_slo
     assert bits_equal(model.call(torch.cat([x[20:40], x[20:40]]), [20, 20], [0, 1], [20, 20]), torch.cat([one[20:40], one[20:40]]))
 
 
+def test_one_unsorted_offset_among_many_refuses_the_call():
+    device = served_device()
+    n = 100
+    model, alone = Model(6, n, device), Model(6, 1, device)
+    x = model.rows(3, 27)
+    want = alone.cuts(x, [(0, 1), (1, 2), (2, 3)], 0)
+    everyone, lens = list(range(n)), [1] * n
+    assert bits_equal(model.call(x[:1].repeat(n, 1), lens, everyone, [0] * n), want[:1].repeat(n, 1))
+    kept = {name: getattr(model, name).clone() for name in ("state", "open_chunk", "conv_state")}
+    for at in (77, 3, n - 1):  # offsets that different threads of the check read
+        cu = list(range(n + 1))
+        cu[at], cu[at + 1] = cu[at + 1], cu[at]
+        out = torch.empty(n, 6 * V, dtype=torch.bfloat16, device=device)
+        model.block(
+            x[1:2].repeat(n, 1), torch.tensor(cu, dtype=torch.int32, device=device), *model.weights, state=model.state, open_chunk=model.open_chunk,
+            conv_state=model.conv_state, state_indices=torch.tensor(everyone, dtype=torch.int32, device=device), positions=torch.ones(n, dtype=torch.int64, device=device), out=out,
+        )  # fmt: skip
+        torch.cuda.synchronize()
+        assert bool(torch.isnan(out.float()).all()), at
+        for name, before in kept.items():
+            assert bits_equal(getattr(model, name), before), (name, at)
+    assert bits_equal(model.call(x[1:2].repeat(n, 1), lens, everyone, [1] * n), want[1:2].repeat(n, 1))
+    # a ragged partition of the same size, empty sequences included
+    lens = [2 if i % 7 == 0 else 0 if i % 5 == 0 else 1 for i in range(n)]
+    rows = torch.cat([x[2:3]] * sum(lens))
+    out = model.call(rows, lens, everyone, [2] * n)
+    assert bits_equal(out[0], want[2])
+
+
 def test_two_token_calls_and_an_empty_sequence_keep_the_bytes():
     device = served_device()
     model = Model(6, 4, device)
