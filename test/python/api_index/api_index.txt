@@ -466,6 +466,7 @@ cudnn.engines.BaseEngine.check_support
 cudnn.engines.BaseEngine.engine_id
 cudnn.engines.BaseEngine.execute
 cudnn.engines.BaseEngine.get_behavior_notes
+cudnn.engines.BaseEngine.get_numerical_notes
 cudnn.engines.BaseEngine.get_workspace_size
 cudnn.engines.BaseEngine.honors_sm_count
 cudnn.engines.BaseEngine.knobs_from_public
@@ -1652,10 +1653,14 @@ cudnn.ops.LmHeadLogprobPlan.get_workspace_size
 cudnn.ops.SimplifiedSparseAttentionMetadata
 cudnn.ops.SimplifiedSparseAttentionMetadata.all_query_rows_valid
 cudnn.ops.SimplifiedSparseAttentionMetadata.fuse_boundary_ops
+cudnn.ops.accept_batch_invariant_recurrent_kda_tokens
 cudnn.ops.b2b_causal_conv1d
 cudnn.ops.batch_invariant_moe_bf16_forward
 cudnn.ops.batch_invariant_moe_fp4_forward
 cudnn.ops.batch_invariant_moe_fp8_per_tensor_forward
+cudnn.ops.batch_invariant_recurrent_kda_extend_forward
+cudnn.ops.batch_invariant_recurrent_kda_forward
+cudnn.ops.batch_invariant_recurrent_kda_verify_forward
 cudnn.ops.block_sparse_attention_backward
 cudnn.ops.block_sparse_attention_backward_jax
 cudnn.ops.block_sparse_attention_backward_metadata
@@ -1793,6 +1798,7 @@ cudnn.ops.qsa_select_forward
 cudnn.ops.quantize_mok_weights
 cudnn.ops.ragged_grouped_gemm_backward
 cudnn.ops.ragged_grouped_gemm_forward
+cudnn.ops.reset_batch_invariant_recurrent_kda_state
 cudnn.ops.rms_norm_forward_jax
 cudnn.ops.sdpa_backward_jax
 cudnn.ops.sdpa_forward_jax

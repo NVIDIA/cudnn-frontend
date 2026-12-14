@@ -81,6 +81,7 @@ KERNEL_PREFIX_ROOTS = (
     "python/cudnn/quantize/",
     "python/cudnn/row_quantize/",
     "python/cudnn/row_argmax/",
+    "python/cudnn/linear_attention/batch_invariant/",
     "python/cudnn/linear_attention/frost/common/state_snapshot.py",
     "python/cudnn/linear_attention/frost/common/head_wave.py",
 )

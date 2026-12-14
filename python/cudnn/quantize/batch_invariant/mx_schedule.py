@@ -35,6 +35,7 @@ BLOCK = 32
 LANES = 32
 MAX_BLOCKS_PER_THREAD = 32  # bound on the unrolled per-thread block loop (code size), a validity rule
 MAX_FRAG_BYTES = 256  # a thread's whole row span is one register fragment: <= 64 registers
+MAX_TILE_GRID_Y = 65535  # CUDA's 2-D grid.y limit for the 128-row tile placement (ceil(padded_M / 128) <= 65535)
 DEFAULT_SM_COUNT = 204  # sm_107 as shipped here; the dispatcher takes the real count from the caller
 
 
@@ -374,8 +375,8 @@ def default_config(M: int, K: int, elem_bytes: int = 2, sm_count: int = DEFAULT_
     layouts have no tile tier."""
     nb = num_blocks(K)
     swizzled = layout_name(swizzled)
-    if swizzled == "128x4" and TILE_MIN_CTAS_PER_SM is not None:
-        row_tiles = -(-M // SF_ROW_TILE)
+    row_tiles = -(-M // SF_ROW_TILE)
+    if swizzled == "128x4" and TILE_MIN_CTAS_PER_SM is not None and row_tiles <= MAX_TILE_GRID_Y:
         for V, bpt in TILE_TIERS:
             tb = V * bpt
             if (

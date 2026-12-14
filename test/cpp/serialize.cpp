@@ -1036,6 +1036,15 @@ TEST_CASE("Context serialization", "[context][serialize]") {
     REQUIRE(status.get_message().find("enforce_precompiled") != std::string::npos);
 
     REQUIRE(graph.validate().is_good());
+
+    // disable_cooperative is written only when set, so other graphs keep their JSON and key().
+    REQUIRE_FALSE(j["context"].contains("disable_cooperative"));
+    graph.set_disable_cooperative(true);
+    json j_disable_cooperative = graph;
+    REQUIRE(j_disable_cooperative["context"]["disable_cooperative"] == true);
+    fe::graph::Graph disable_cooperative_deserialized;
+    REQUIRE(disable_cooperative_deserialized.deserialize(j_disable_cooperative).is_good());
+    REQUIRE(json(disable_cooperative_deserialized) == j_disable_cooperative);
 }
 
 TEST_CASE("Conv fprop attributes", "[conv_fprop][serialize]") {
