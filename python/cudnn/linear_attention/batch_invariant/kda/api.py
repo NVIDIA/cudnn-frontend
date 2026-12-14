@@ -65,8 +65,11 @@ def _check_params(A_log, dt_bias, lower_bound, HV: int) -> None:
         raise TypeError("A_log and dt_bias must be torch.Tensor")
     if A_log.dtype != torch.float32 or tuple(A_log.shape) != (HV,):
         raise _unsupported(f"A_log {tuple(A_log.shape)} {A_log.dtype}", f"fp32 [{HV}]")
-    if dt_bias.dtype != torch.float32 or dt_bias.numel() != HV * HEAD_DIM:
-        raise _unsupported(f"dt_bias {tuple(dt_bias.shape)} {dt_bias.dtype}", f"fp32 [{HV}, {HEAD_DIM}]")
+    if dt_bias.dtype != torch.float32 or tuple(dt_bias.shape) not in ((HV, HEAD_DIM), (HV * HEAD_DIM,)):
+        raise _unsupported(
+            f"dt_bias {tuple(dt_bias.shape)} {dt_bias.dtype}",
+            f"fp32 [{HV}, {HEAD_DIM}] or [{HV * HEAD_DIM}]",
+        )
     if (
         lower_bound is None
         or isinstance(lower_bound, bool)
@@ -126,6 +129,9 @@ def _check_pool(pool: torch.Tensor, HV: int, device: torch.device) -> None:
         )
     if pool.shape[0] == 0:
         raise _unsupported("a state pool with no slot", "at least one slot")
+    if pool.requires_grad:
+        raise _unsupported("a state pool that requires grad", "a plain fp32 buffer")
+    _refuse_inference(pool, "initial_state")
     if not pool.is_contiguous():
         raise _unsupported("a non-contiguous state pool", "a contiguous pool")
     if pool.device != device:
@@ -206,6 +212,11 @@ def _refuse_inference(buffer: torch.Tensor, name: str) -> None:
             f"an inference tensor as {name} outside inference mode",
             "a plain buffer, or the call inside torch.inference_mode()",
         )
+
+
+def _bump_version(buffer: torch.Tensor) -> None:
+    if not buffer.is_inference():
+        torch.autograd.graph.increment_version(buffer)
 
 
 def _fixed_layout(B: int, T: int, dev: torch.device) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -375,10 +386,10 @@ def _stateless(
     )
     if output is not None and out is not output:
         output.copy_(out)
-    elif output is not None and not output.is_inference():
-        torch.autograd.graph.increment_version(output)
-    if state_checkpoints is not None and not ck.is_inference():
-        torch.autograd.graph.increment_version(ck)
+    elif output is not None:
+        _bump_version(output)
+    if state_checkpoints is not None:
+        _bump_version(ck)
     return (out if output is None else output), ck
 
 
@@ -416,6 +427,7 @@ def _pinned(
         state_indices=indices,
         seq_order=None,
     )
+    _bump_version(init)
     return out[0], init
 
 
@@ -603,6 +615,9 @@ def _verify(
                 "an output of another size, dtype, layout or device than v",
                 "a contiguous bf16 output of v's size on the inputs' device",
             )
+        if output.requires_grad:
+            raise _unsupported("an output that requires grad", "a plain buffer")
+        _refuse_inference(output, "output")
         lo, hi = output.data_ptr(), initial_state.data_ptr()
         if lo < hi + initial_state.numel() * 4 and hi < lo + output.numel() * 2:
             raise _unsupported(
@@ -626,8 +641,8 @@ def _verify(
             T,
             caller_output=output is not None,
         )
-    if output is not None and not output.is_inference():
-        torch.autograd.graph.increment_version(output)
+    if output is not None:
+        _bump_version(output)
     return rows
 
 
@@ -778,6 +793,9 @@ def batch_invariant_recurrent_kda_forward(
         slot_ids = _slot_ids(ssm_state_indices, N, dev, int(initial_state.shape[0]))
         if output is not None:
             _check_output(output, v)
+            if output.requires_grad:
+                raise _unsupported("an output that requires grad", "a plain buffer")
+            _refuse_inference(output, "output")
             lo, hi = output.data_ptr(), initial_state.data_ptr()
             if lo < hi + initial_state.numel() * 4 and hi < lo + output.numel() * 2:
                 raise _unsupported(
@@ -814,8 +832,8 @@ def batch_invariant_recurrent_kda_forward(
                     "a decode input that does not start at a 16-byte boundary (4 bytes for v)",
                     "aligned q / k / v rows (the step loads them 16 and 4 bytes at a time, without a copy)",
                 ) from e
-            if output is not None and not output.is_inference():
-                torch.autograd.graph.increment_version(output)
+            if output is not None:
+                _bump_version(output)
             return TupleDict(output=out, final_state=initial_state if output_final_state else None)
 
         if cu_seqlens is not None:

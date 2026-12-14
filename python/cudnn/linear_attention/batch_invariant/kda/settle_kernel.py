@@ -238,7 +238,7 @@ def _settle_kernel(
     )
 
 
-_settle_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_settle_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

@@ -4275,7 +4275,7 @@ def packed_metadata_kernel(
         cute.arch.sync_threads()
 
 
-packed_metadata_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+packed_metadata_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -5633,7 +5633,7 @@ def kernel(
         final_state_stored_arrive(final_state_stored_mbar)
 
 
-kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

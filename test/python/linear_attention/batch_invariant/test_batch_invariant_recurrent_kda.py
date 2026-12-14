@@ -43,10 +43,10 @@ GOLDENS_DIR = Path(__file__).with_name("goldens")
 def _skip_if_unsupported_device() -> None:
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in set(bi_spec.KDA_ARCHS):
         pytest.skip("requires SM100, SM103, or SM107")
-    from cudnn.quantize.batch_invariant.api import _require_cutedsl
+    qapi = importlib.import_module("cudnn.quantize.batch_invariant.api")
 
     try:
-        _require_cutedsl("batch-invariant recurrent KDA", torch.cuda.current_device())
+        qapi._require_cutedsl("batch-invariant recurrent KDA", torch.cuda.current_device())
     except ImportError as exc:
         pytest.skip(str(exc))
 
@@ -200,7 +200,7 @@ def test_supported_head_counts_and_cpu_rejection():
 def test_rule7_dsl_floor_and_sm107_compiler_decline(monkeypatch):
     if not torch.cuda.is_available():
         pytest.skip("requires a CUDA device")
-    import cudnn.quantize.batch_invariant.api as qapi
+    qapi = importlib.import_module("cudnn.quantize.batch_invariant.api")
 
     h = 16
     dev = torch.device("cuda")
@@ -283,7 +283,7 @@ def test_prefill_ptx_pins_consume_then_arrive_and_unaligned_subset_barriers(tmp_
     subprocess.run([sys.executable, "-c", probe, str(tmp_path), str(out_ptx)], env=env, check=True, timeout=300)
     ptx_text = out_ptx.read_text()
     entries = ptx_text.split(".visible .entry ")
-    kernel_ptx = next(e for e in entries[1:] if e.startswith("cudnn_kernel_kernel_"))
+    kernel_ptx = next(e for e in entries[1:] if e.startswith("cudnn_kernel_cutlass_kernel_"))
 
     # 5 ld.shared release sites (super_mma raw_beta, CG0 main+tail raw_q/k/gate, CG1 chunk0+steady raw_beta+raw_v)
     sites = warm_stress.assert_release_dependence(kernel_ptx, sites=5, words=2)
@@ -886,12 +886,26 @@ def test_slot_stamp_replacement_explicit_reset_and_validation_errors():
         dict(num_spec_tokens=True),
         dict(num_spec_tokens=-1),
         dict(num_accepted_tokens=torch.ones(1, dtype=torch.int32, device="cuda")),
+        dict(dt_bias=p["dt_bias"].t().contiguous()),
     ):
         call_kw = dict(initial_state=sub_pool, cu_seqlens=cu, **p)
         call_kw.update(bad_kw)
         with pytest.raises((ValueError, TypeError)):
             cudnn.ops.batch_invariant_recurrent_kda_forward(*args, **call_kw)
     assert_bitwise({"pool": sub_pool}, {"pool": before}, "validation preserves pool")
+
+    # Swapped-axis dt_bias [128, H] with H != 128 rejected on extend and verify as well
+    bad_dt = p["dt_bias"].t().contiguous()
+    assert tuple(bad_dt.shape) == (D, h) and bad_dt.numel() == h * D
+    bad_p = dict(A_log=p["A_log"], dt_bias=bad_dt, lower_bound=LB)
+    with pytest.raises(ValueError, match="dt_bias"):
+        cudnn.ops.batch_invariant_recurrent_kda_extend_forward(*args, initial_state=sub_pool, **bad_p)
+    with pytest.raises(ValueError, match="dt_bias"):
+        cudnn.ops.batch_invariant_recurrent_kda_verify_forward(*args, initial_state=sub_pool, **bad_p)
+    flat_p = dict(A_log=p["A_log"], dt_bias=p["dt_bias"].reshape(h * D).contiguous(), lower_bound=LB)
+    p_flat = new_pool([new], [0])
+    out_flat, _ = cudnn.ops.batch_invariant_recurrent_kda_forward(*args, initial_state=p_flat, **flat_p)
+    assert_bitwise({"output": out_flat[0, 0]}, {"output": ref_new[0]}, "1D dt_bias [H * 128] matches [H, 128]")
 
     # Pool cleanup on GC
     tmp_pool = torch.zeros(2, h, D, D, dtype=torch.float32, device="cuda")
@@ -901,6 +915,96 @@ def test_slot_stamp_replacement_explicit_reset_and_validation_errors():
     del tmp_pool
     gc.collect()
     assert not any(k[0] == key[0] for k in (*bi_pool._POOLS, *bi_pool._RETIRED))
+
+
+@pytest.mark.L0
+def test_state_pool_version_tracking_and_inference_mode():
+    """External kernel writes bump initial_state._version for PyTorch autograd and handle inference tensors cleanly."""
+    _skip_if_unsupported_device()
+    h = 8
+    p = make_params(h, seed=905)
+    seq = make_seq(32, h, seed=906, gate_offset=-1.0)
+    args16 = tuple(seq[k][None, :16].contiguous() for k in KEYS)
+    args1 = tuple(seq[k][None, :1].contiguous() for k in KEYS)
+    cu16 = torch.tensor([0, 16], dtype=torch.int64, device="cuda")
+
+    def assert_saved_pool_raises(mutate_fn, label: str) -> None:
+        pool = torch.zeros(1, h, D, D, dtype=torch.float32, device="cuda")
+        x = torch.ones_like(pool, requires_grad=True)
+        loss = (x * pool).sum()
+        v0 = pool._version
+        mutate_fn(pool)
+        assert pool._version > v0, f"{label}: pool._version stayed at {v0}"
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            loss.backward()
+
+    # 1. Extend (span path, T=16 < 32)
+    assert_saved_pool_raises(
+        lambda pool: cudnn.ops.batch_invariant_recurrent_kda_extend_forward(*args16, initial_state=pool, **p),
+        "extend_span",
+    )
+    # 2. Extend (_append path, T=32 >= 2 * CHUNK)
+    args32 = tuple(seq[k][None, :32].contiguous() for k in KEYS)
+    assert_saved_pool_raises(
+        lambda pool: cudnn.ops.batch_invariant_recurrent_kda_extend_forward(*args32, initial_state=pool, **p),
+        "extend_append",
+    )
+    # 3. Prefill (batch_invariant_recurrent_kda_forward with initial_state)
+    assert_saved_pool_raises(
+        lambda pool: cudnn.ops.batch_invariant_recurrent_kda_forward(*args16, initial_state=pool, cu_seqlens=cu16, **p),
+        "prefill",
+    )
+    # 4. Decode step (single-token step_kernel)
+    assert_saved_pool_raises(
+        lambda pool: cudnn.ops.batch_invariant_recurrent_kda_forward(*args1, initial_state=pool, **p),
+        "decode_step",
+    )
+    # 5. Speculative verify + accept/settle rollback
+    assert_saved_pool_raises(
+        lambda pool: cudnn.ops.batch_invariant_recurrent_kda_verify_forward(*args16, initial_state=pool, **p),
+        "verify",
+    )
+
+    def verify_then_settle(pool: torch.Tensor) -> None:
+        cudnn.ops.batch_invariant_recurrent_kda_verify_forward(*args16, initial_state=pool, **p)
+
+    pool_settle = torch.zeros(1, h, D, D, dtype=torch.float32, device="cuda")
+    verify_then_settle(pool_settle)
+    x_s = torch.ones_like(pool_settle, requires_grad=True)
+    loss_s = (x_s * pool_settle).sum()
+    v_before_settle = pool_settle._version
+    cudnn.ops.accept_batch_invariant_recurrent_kda_tokens(
+        pool_settle,
+        torch.zeros(1, dtype=torch.int32, device="cuda"),
+    )
+    assert pool_settle._version > v_before_settle
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        loss_s.backward()
+
+    # 6. Pool requiring grad is rejected upfront; inference tensor outside inference_mode is rejected,
+    #    and inside torch.inference_mode() all stateful paths succeed cleanly without version-counter errors.
+    grad_pool = torch.zeros(1, h, D, D, dtype=torch.float32, device="cuda", requires_grad=True)
+    with pytest.raises(ValueError, match="requires grad"):
+        cudnn.ops.batch_invariant_recurrent_kda_extend_forward(*args16, initial_state=grad_pool, **p)
+
+    with torch.inference_mode():
+        inf_pool = torch.zeros(1, h, D, D, dtype=torch.float32, device="cuda")
+        inf_out = torch.empty(1, 16, h, D, dtype=torch.bfloat16, device="cuda")
+    assert inf_pool.is_inference()
+    with pytest.raises(ValueError, match="inference tensor"):
+        cudnn.ops.batch_invariant_recurrent_kda_extend_forward(*args16, initial_state=inf_pool, **p)
+    with pytest.raises(ValueError, match="inference tensor"):
+        cudnn.ops.batch_invariant_recurrent_kda_forward(*args1, initial_state=inf_pool, **p)
+
+    with torch.inference_mode():
+        cudnn.ops.batch_invariant_recurrent_kda_forward(*args16, initial_state=inf_pool, cu_seqlens=cu16, output=inf_out, **p)
+        cudnn.ops.batch_invariant_recurrent_kda_forward(*args1, initial_state=inf_pool, **p)
+        cudnn.ops.batch_invariant_recurrent_kda_extend_forward(*args16, initial_state=inf_pool, **p)
+        cudnn.ops.batch_invariant_recurrent_kda_verify_forward(*args16, initial_state=inf_pool, output=inf_out, **p)
+        cudnn.ops.accept_batch_invariant_recurrent_kda_tokens(
+            inf_pool,
+            torch.tensor([4], dtype=torch.int32, device="cuda"),
+        )
 
 
 @pytest.mark.L0

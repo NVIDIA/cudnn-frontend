@@ -332,7 +332,6 @@ def _stage_half_state(c, hf):
 
 def _commit(c, a, then=None):
     """Chunk completion: ``S' = S * exp2(g_prefix[15]) + bf16(update) @ k_restore``."""
-    tid, lane, g, t4, warp = c.tid, c.lane, c.g, c.t4, c.warp
     cute.arch.barrier()
     tid, warp, lane, g, t4 = _coords(c)
     n = CH * (D // 2) // NTHR
@@ -357,9 +356,6 @@ def _commit(c, a, then=None):
         )
     ptx.cp_async_wait_all()
     cute.arch.barrier()
-    tid, warp, lane, g, t4 = _coords(c)
-    blk = c.sm + S_SM + warp * (16 * FS * 4)
-    brow = (lane & 7) + 8 * ((lane >> 3) & 1)
     for hf in range(2):
         tid, warp, lane, g, t4 = _coords(c)
         blk = c.sm + S_SM + warp * (16 * FS * 4)
@@ -465,7 +461,6 @@ def _row(
     tid, warp, lane, g, t4, sm = c.tid, c.warp, c.lane, c.g, c.t4, c.sm
     lt_d, lt_h = _p(tid < D), _p(tid < D // 2)
     HALF = Float32(0.5)
-    t40 = _p(t4 == 0)
 
     inc = F.fma(F.tanh(gx), half_scale, half_scale)
     pv = F.add(_self(p != 0, pprev, 0.0), inc)
@@ -796,7 +791,7 @@ def _step_kernel(
     )
 
 
-_step_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_step_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -931,7 +926,7 @@ def _span_kernel(
     )
 
 
-_span_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_span_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -1040,7 +1035,7 @@ def _begin_kernel(
     cutlass.if_generate((slot >= 0) & (slot < S), body)
 
 
-_begin_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_begin_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

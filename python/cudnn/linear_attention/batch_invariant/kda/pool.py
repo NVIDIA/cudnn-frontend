@@ -63,6 +63,19 @@ def _own_tensors():
     return torch.inference_mode(False)
 
 
+def _refuse_inference(buffer: torch.Tensor, name: str) -> None:
+    if buffer.is_inference() and not torch.is_inference_mode_enabled():
+        raise _unsupported(
+            f"an inference tensor as {name} outside inference mode",
+            "a plain buffer, or the call inside torch.inference_mode()",
+        )
+
+
+def _bump_version(buffer: torch.Tensor) -> None:
+    if not buffer.is_inference():
+        torch.autograd.graph.increment_version(buffer)
+
+
 def _open(cnt: torch.Tensor) -> torch.Tensor:
     """Mask of ``(slot, head)`` cells holding open rows."""
     return (cnt >= 0) & ((cnt & (CHUNK - 1)) > 0)
@@ -208,6 +221,9 @@ class ExactPool:
             or pool.data_ptr() % 16
         ):
             raise _refuse("a pool of another extent, layout or device than the one this state was made for")
+        if pool.requires_grad:
+            raise _unsupported("a state pool that requires grad", "a plain fp32 buffer")
+        _refuse_inference(pool, "initial_state")
 
     def _check_ints(self, pool: torch.Tensor, *ids: torch.Tensor) -> None:
         for t in ids:
@@ -251,6 +267,8 @@ class ExactPool:
         if checked:
             self._check_ints(pool, slot_ids)
             self._check(pool, slot_ids.shape[0], (q_t, k_t, v_t, g_t), beta_t, out, A_log, dt_bias)
+        else:
+            _refuse_inference(pool, "initial_state")
         if (q_t.data_ptr() | k_t.data_ptr()) % 16 or v_t.data_ptr() % 4:
             raise RuntimeError(MISALIGNED_MSG)
         if slot_ids.numel() == 0:
@@ -281,6 +299,7 @@ class ExactPool:
                 float(scale),
                 float(lower_bound) * GATE_LOG2_E * 0.5,
             )
+        _bump_version(pool)
         return out
 
     def begin(self, pool: torch.Tensor, slots: torch.Tensor) -> None:
@@ -370,6 +389,8 @@ class ExactPool:
                 or not prefix_rows.is_contiguous()
             ):
                 raise _refuse("prefix_rows that is not contiguous fp32 [slots, heads, cap, 128] on the pool's device")
+        else:
+            _refuse_inference(pool, "initial_state")
         if (q.data_ptr() | k.data_ptr() | v.data_ptr() | g.data_ptr()) % 16:
             raise RuntimeError(MISALIGNED_MSG)
         if slot_ids.numel() == 0:
@@ -405,6 +426,7 @@ class ExactPool:
                 int(stride),
                 0 if prefix_rows is None else int(prefix_rows.shape[2]),
             )
+        _bump_version(pool)
 
     def verify_record(self) -> "VerifyRecord":
         """Allocate (once, outside graph capture) the pool's speculative verify record."""
@@ -466,6 +488,8 @@ class ExactPool:
                 int(accepted is not None),
                 int(tokens),
             )
+        if accepted is not None:
+            _bump_version(pool)
 
     def verify(
         self,
