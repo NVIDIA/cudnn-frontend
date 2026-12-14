@@ -1186,7 +1186,7 @@ CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
 - **Batch and placement invariance**: Packed ragged prefill and mixed-phase decode across scattered state-pool slots (`[9, 2, 5, 0, 7, 3]`), reordered batches with mutated neighbor sequences, chunked prefill cut at multiples of 16, open-chunk extend, speculative verify/accept rollback, stateless 16-token checkpoints, PyTorch autograd version-counter tracking (`initial_state._version`) and inference-mode handling across prefill / decode / extend / verify / settle, CUDA Graph capture/replay of decode, open-chunk extend (`T < 32`), and speculative verify under `torch.cuda.set_sync_debug_mode("error")` with zero allocations, side-stream pool initialization ordered via `cudnn.frost.init_order`, FlashInfer `recurrent_kda(batch_invariant=True)` byte-for-byte parity (`2cc98cb7b`), and L1 4096-token / `H in {6, 12, 32, 96}` head-independence sweeps.
 - **Rule 7 multi-compiler qualification**: Qualified cold compilation and L0 + L1 execution (`-k "not flashinfer"`) across **CuTe DSL 4.8.0 and 4.8.1** paired with both **CUDA 12.9 (`cu12`) and CUDA 13.4 (`cu13`)** DSL compilers in isolated processes with separate empty `CUTE_DSL_CACHE_DIR` and `CUDNN_FRONTEND_COMPILED_CACHE` directories; all four lanes passed **26/26 cases** and produced byte-identical SHA-256 hashes across all three golden baselines:
 
-| CuTe DSL | CUDA 12.9 compiler (`_cutlass_ir.cu12`) | CUDA 13.4 compiler (`_cutlass_ir.cu13`) |
+| CuTe DSL | CUDA 12.9 compiler | CUDA 13.4 compiler |
 | --- | --- | --- |
 | 4.8.0 | 26 passed, 3/3 goldens byte-identical | 26 passed, 3/3 goldens byte-identical |
 | 4.8.1 | 26 passed, 3/3 goldens byte-identical | 26 passed, 3/3 goldens byte-identical |
