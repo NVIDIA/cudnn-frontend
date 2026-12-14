@@ -10,11 +10,13 @@ convolution inputs of v (3 x 64 per head), k (3 x 128) and q (128), the beta inp
   q (the taps in front of a sequence's first row come from its slot's convolution state, or are zero at position 0),
   the L2 norm of every k and q row, ``beta = sigmoid(b)`` and the linear gate ``exp(-exp(A_log) softplus(a + dt_bias))``.
   A thread of a long call walks several rows (``prep_run``), the three rows in front of each sliding along in registers.
-* ``restart`` zeroes the state pool row of every sequence at position 0, in front of the recurrence: a sequence starts
-  from a zero state whatever its slot held.
+* ``restart`` runs first.  It zeroes the state pool row of every sequence at position 0: a sequence starts from a zero
+  state whatever its slot held.  It also writes ``cu_safe``, the offsets every other kernel and the recurrence read:
+  ``cu_seqlens`` when its offsets partition the call's rows (they start at 0, are sorted and end at the row count),
+  and zeros otherwise, so that such a call has no sequence, writes no slot and returns NaN rows.
 * ``conv_state`` leaves each sequence's last three convolution inputs in its slot; it runs behind ``prep`` and the recurrence.
-* ``norm`` is the output stage: ``o * silu(z)``, RMS norm over a head's 64 channels, times the weight.  A row outside
-  every sequence of ``cu_seqlens`` that lies inside the call's rows is NaN: the recurrence did not compute it.
+* ``norm`` is the output stage: ``o * silu(z)``, RMS norm over a head's 64 channels, times the weight.  Every row
+  of a call whose offsets do not partition its rows is NaN: the recurrence computed none.
 
 A token's bytes depend on its own rows, the three rows in front of it and the parameters only: every product, sum and
 reduction is a pinned instruction in a fixed order, so a row is the same in any batch and under any cut of its
@@ -210,14 +212,6 @@ def sequence_of(token, mCu, n_seqs):
     return lo
 
 
-@cute.jit
-def covers(mCu, seq, token, total):
-    """``token`` is a row of sequence ``seq`` and the sequence lies inside the call's rows: the recurrence computes it."""
-    first = I32(mCu[seq])
-    bound = I32(mCu[seq + I32(1)])
-    return (first >= I32(0)) and (bound <= total) and (first <= token) and (token < bound)
-
-
 @cute.kernel
 def frost_gdp_block_prep(
     heads: cutlass.Constexpr[int],
@@ -282,7 +276,7 @@ def frost_gdp_block_prep(
                 for tap in cutlass.range_constexpr(TAPS - 1):
                     back = local - I32(TAPS - 1 - tap)  # the row of the tap in the call's rows of the sequence
                     in_call = (back >= I32(0)) and (token >= I32(TAPS - 1 - tap))  # offsets that do not partition the rows read no row in front of the call
-                    kept = held and (local >= I32(0)) and (local + I32(tap) < I32(TAPS - 1))  # nor a row outside the slot
+                    kept = held and (local >= I32(0)) and (local < I32(TAPS - 1 - tap))  # nor a row outside the slot
                     a_held = a_state + I64(local + I32(tap)) * state_bytes
                     a_tap = (a_x - I64(TAPS - 1 - tap) * row_bytes) if in_call else (a_held if kept else a_x)
                     for word in ld_global_v4(a_tap, I32):
@@ -381,12 +375,37 @@ def frost_gdp_block_restart(
     mPos: cute.Tensor,
     mIdx: cute.Tensor,
     mState: cute.Tensor,
+    mCu: cute.Tensor,
+    mSafe: cute.Tensor,
+    total: I32,
+    n_seqs: I32,
     n_pool: I32,
 ) -> None:
     if cutlass.const_expr(USE_PDL):
         wait_on_dependent_grids()
     tidx = I32(cute.arch.thread_idx()[0])
     seq, head, _ = cute.arch.block_idx()
+    if (I32(seq) == I32(0)) and (I32(head) == I32(0)) and (tidx < I32(32)):
+        # one warp reads every offset: they partition the call's rows, or the call has no sequence at all
+        bad = I32(0)
+        count = n_seqs + I32(1)
+        share = (count + I32(31)) >> I32(5)  # neighbouring offsets per thread: one cache line each, not one per offset
+        first = tidx * share
+        for step in cutlass.range(share, unroll=1):
+            i = first + step
+            if i < count:
+                at = I64(mCu[i])
+                before = (i - I32(1)) if i > I32(0) else I32(0)
+                front = I64(mCu[before]) if i > I32(0) else I64(0)
+                ends = (at == I64(total)) if i == n_seqs else (at <= I64(total))
+                starts = (at == I64(0)) if i == I32(0) else (at >= front)
+                bad = bad | (I32(0) if (starts and ends) else I32(1))
+        for offset in cutlass.range_constexpr(5):
+            bad = bad | I32(nvvm.shfl_sync(FULL, bad, 16 >> offset, 31, kind=nvvm.Shfl.BFLY))
+        for step in cutlass.range(share, unroll=1):
+            i = first + step
+            if i < count:
+                mSafe[i] = I32(0) if bad != I32(0) else I32(mCu[i])
     slot = I64(mIdx[seq])
     if (I64(mPos[seq]) == I64(0)) and (slot >= I64(0)) and (slot < I64(n_pool)):
         a_row = mState.iterator.toint() + (slot * I64(mState.stride[0]) + I64(head) * I64(mState.stride[1]) + I64(tidx) * I64(mState.stride[2])) * I64(4)
@@ -422,11 +441,8 @@ def frost_gdp_block_norm(
     mean = add_rn(div_full(across(square_sum8(y), 8), bits(0x42800000)), bits(0x3727C5AC))
     r = div_full(bits(ONE), sqrt_rn(mean))
     words = rounded8([mul_rn(mul_rn(y[i], r), weight[i]) for i in range(8)])
-    seq = token if n_seqs == total else I32(0)  # where every sequence holds one row, or one holds all, no search
-    if not covers(mCu, seq, token, total):
-        seq = sequence_of(token, mCu, n_seqs)
-    covered = covers(mCu, seq, token, total)
-    words = [word if covered else I32(BF16_NAN_PAIR) for word in words]  # a row no sequence covers was not computed
+    refused = I32(mCu[n_seqs]) != total  # the offsets did not partition the rows: the recurrence computed none
+    words = [I32(BF16_NAN_PAIR) if refused else word for word in words]
     if live:
         st_global_v4(mOut.iterator.toint() + (I64(token) * I64(width) + I64(c0)) * I64(2), words, I32)
 
@@ -483,11 +499,14 @@ def restart_host(
     mPos: cute.Tensor,
     mIdx: cute.Tensor,
     mState: cute.Tensor,
+    mCu: cute.Tensor,
+    mSafe: cute.Tensor,
+    total: I32,
     n_seqs: I32,
     n_pool: I32,
     stream: cuda.CUstream,
 ) -> None:
-    frost_gdp_block_restart(heads, mPos, mIdx, mState, n_pool).launch(grid=(n_seqs, heads, 1), block=(RESTART_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL)
+    frost_gdp_block_restart(heads, mPos, mIdx, mState, mCu, mSafe, total, n_seqs, n_pool).launch(grid=(n_seqs, heads, 1), block=(RESTART_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL)
 
 
 @cute.jit
@@ -507,10 +526,10 @@ def norm_host(
     )
 
 
-PREP_BUFFERS = ("x", "cu_seqlens", "positions", "state_indices", "conv_weight", "conv_state", "a_log", "dt_bias", "q", "k", "v", "gate", "beta")
-STATE_BUFFERS = ("x", "cu_seqlens", "positions", "state_indices", "conv_state")
-NORM_BUFFERS = ("o", "x", "norm_weight", "out", "cu_seqlens")
-RESTART_BUFFERS = ("positions", "state_indices", "state")
+PREP_BUFFERS = ("x", "cu_safe", "positions", "state_indices", "conv_weight", "conv_state", "a_log", "dt_bias", "q", "k", "v", "gate", "beta")
+STATE_BUFFERS = ("x", "cu_safe", "positions", "state_indices", "conv_state")
+NORM_BUFFERS = ("o", "x", "norm_weight", "out", "cu_safe")
+RESTART_BUFFERS = ("positions", "state_indices", "state", "cu_seqlens", "cu_safe")
 ALIGNED = ("x", "conv_weight", "conv_state", "q", "k", "v", "o", "norm_weight", "out", "state")
 FLAT = ("q", "k", "v", "gate", "beta", "o", "out", "conv_weight", "norm_weight")  # addressed by element: one compact run
 
@@ -545,7 +564,7 @@ def build_block(buffers, *, heads, device, stream):
             cache_key=repr((__name__, "norm", disk_key)), symbol="frost_la_gdp_block_norm_f16", options=options,
         )  # fmt: skip
         restart = compile_cached(
-            restart_host, int(heads), *views(buffers, RESTART_BUFFERS), I32(1), I32(1), a_stream,
+            restart_host, int(heads), *views(buffers, RESTART_BUFFERS), I32(1), I32(1), I32(1), a_stream,
             cache_key=repr((__name__, "restart", disk_key)), symbol="frost_la_gdp_block_restart_f16", options=options,
         )  # fmt: skip
         block_cache[key] = (prep, state, norm, restart)
@@ -576,9 +595,10 @@ def run_conv_state(compiled, buffers, *, stream) -> None:
 
 
 def run_restart(compiled, buffers, *, stream) -> None:
-    """A zero state for every sequence at position 0."""
-    n_seqs, n_pool = int(buffers["state_indices"].shape[0]), int(buffers["state"].shape[0])
-    cpp_launcher.launch(compiled[3], *placed(buffers, RESTART_BUFFERS), n_seqs, n_pool, cuda.CUstream(int(stream)))
+    """A zero state for every sequence at position 0, and ``cu_safe``: the offsets the other kernels and the recurrence
+    read.  It runs first."""
+    total, n_seqs, n_pool = int(buffers["x"].shape[0]), int(buffers["state_indices"].shape[0]), int(buffers["state"].shape[0])
+    cpp_launcher.launch(compiled[3], *placed(buffers, RESTART_BUFFERS), total, n_seqs, n_pool, cuda.CUstream(int(stream)))
 
 
 def run_norm(compiled, buffers, *, stream) -> None:

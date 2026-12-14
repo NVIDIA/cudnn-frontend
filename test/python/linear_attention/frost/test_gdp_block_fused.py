@@ -294,6 +294,7 @@ def stage_buffers(model, x, lens, slots, positions):
     conv_weight, a_log, dt_bias, norm_weight = model.weights
     buffers = dict(
         x=x, cu_seqlens=torch.tensor(cu, dtype=torch.int32, device=dev), positions=torch.tensor(positions, dtype=torch.int64, device=dev),
+        cu_safe=torch.empty(len(cu), dtype=torch.int32, device=dev),
         state_indices=torch.tensor(slots, dtype=torch.int32, device=dev), conv_weight=conv_weight, conv_state=model.conv_state, a_log=a_log, dt_bias=dt_bias,
         norm_weight=norm_weight, out=torch.empty(t, h * V, dtype=torch.bfloat16, device=dev),
         q=torch.empty(t, h, K, dtype=torch.bfloat16, device=dev), k=torch.empty(t * N, h, K, dtype=torch.bfloat16, device=dev),
@@ -305,15 +306,15 @@ def stage_buffers(model, x, lens, slots, positions):
 
 
 def stages(model, x, lens, slots, positions):
-    """The block's stages run apart on the same slots: its prep and restart kernels, the op, its conv-state and norm kernels."""
+    """The block's stages run apart on the same slots: its restart and prep kernels, the op, its conv-state and norm kernels."""
     from cudnn.linear_attention import gated_delta_product
     from cudnn.linear_attention.frost.kernel import gdp_block_f16 as kernels
 
     buffers, compiled, stream = stage_buffers(model, x, lens, slots, positions)
-    kernels.run_prep(compiled, buffers, stream=stream)
     kernels.run_restart(compiled, buffers, stream=stream)
+    kernels.run_prep(compiled, buffers, stream=stream)
     core = gated_delta_product(
-        buffers["q"], buffers["k"], buffers["v"], buffers["gate"], buffers["beta"], buffers["cu_seqlens"], N,
+        buffers["q"], buffers["k"], buffers["v"], buffers["gate"], buffers["beta"], buffers["cu_safe"], N,
         scale=K**-0.5, batch_invariant=True, call_invariant=True, gate_domain="linear",
         initial_state=model.state, state_indices=buffers["state_indices"], open_chunk=model.open_chunk, positions=buffers["positions"],
     )  # fmt: skip
@@ -334,6 +335,7 @@ def test_the_rows_a_prep_thread_walks_change_no_byte(heads, monkeypatch):
     buffers, compiled, stream = stage_buffers(model, model.rows(sum(lens), 11), lens, slots, positions)
     names = ("q", "k", "v", "gate", "beta")
     assert kernels.prep_run(sum(lens)) > 1
+    kernels.run_restart(compiled, buffers, stream=stream)  # the offsets prep reads
     kernels.run_prep(compiled, buffers, stream=stream)
     want = [buffers[name].clone() for name in names]
     assert all(bool(torch.isfinite(rows.float()).all()) for rows in want)
@@ -417,40 +419,51 @@ def test_the_slot_guards_reach_the_output():
     assert bool(torch.isnan(twice[:16].float()).all()) and bits_equal(twice[16:], one[:8])
 
 
-@pytest.mark.parametrize(
-    "cu, exact, nan",
-    (
-        ([0, 5, 8], (0, 1), (8, 10)),  # the last two rows belong to no sequence
-        ([1 << 30, 5, 10], (1,), (0, 5)),  # the first sequence starts far behind the rows
-        ([-(1 << 30), 5, 10], (1,), (0, 5)),  # and far in front of them
-        ([-(1 << 31)] * 3, (), (0, 10)),
-        ([0, 5, -(1 << 31)], (0,), (5, 10)),  # a length that wraps
-        ([0, 5, (1 << 31) - 1], (0,), (5, 10)),
-    ),
-)
-def test_offsets_that_do_not_partition_the_rows_give_nan_rows_and_touch_nothing_else(cu, exact, nan):
+def offsets_call(model, x, cu, positions, dtype=torch.int32):
+    """Two sequences of ``x``'s rows on slots 0 and 1 under the offsets ``cu``."""
+    device = model.device
+    out = torch.empty(x.shape[0], 6 * V, dtype=torch.bfloat16, device=device)
+    model.block(
+        x, torch.tensor(cu, dtype=dtype, device=device), *model.weights, state=model.state, open_chunk=model.open_chunk, conv_state=model.conv_state,
+        state_indices=torch.tensor([0, 1], dtype=torch.int32, device=device), positions=torch.tensor(positions, dtype=torch.int64, device=device), out=out,
+    )  # fmt: skip
+    torch.cuda.synchronize()
+    return out
+
+
+def unsorted_offsets(a, b):
+    """Offsets of two sequences of ``a`` rows each (``b = 2 a`` rows) that do not partition the call's rows."""
+    return [
+        ([0, a, b - 1], torch.int32),  # the last row belongs to no sequence
+        ([1, a, b], torch.int32),  # nor the first
+        ([1 << 30, a, b], torch.int32),  # a first offset far behind the rows
+        ([-(1 << 30), a, b], torch.int32),  # and far in front of them
+        ([-(1 << 31)] * 3, torch.int32),
+        ([0, a, -(1 << 31)], torch.int32),  # differences that wrap
+        ([0, a, (1 << 31) - 1], torch.int32),
+        ([-(1 << 31) + 1, a, b], torch.int32),
+        ([(1 << 31) - 1, -(1 << 31), b], torch.int32),
+        ([a, b, 0], torch.int32),  # disjoint ranges that are not sorted
+        ([0, b, a], torch.int32),  # ranges that overlap
+        ([0, a, (1 << 32) + b], torch.int64),  # sorted only as 32-bit values
+        ([0, a, b + 1], torch.int32),  # one row past the call
+    ]
+
+
+@pytest.mark.parametrize("tokens, cu, dtype", [(n, cu, dtype) for n in (5, 1) for cu, dtype in unsorted_offsets(n, 2 * n)])
+def test_offsets_that_do_not_partition_the_rows_refuse_the_call_and_write_no_slot(tokens, cu, dtype):
     device = served_device()
     model = Model(6, 4, device)
     x = model.rows(60, 21)
     one = model.cuts(x, [(0, 60)], 3)
     model.call(torch.cat([x[:20], x[:20]]), [20, 20], [0, 1], [0, 0])  # the slots are in use: the taps come from them
-    untouched = {name: getattr(model, name)[2].clone() for name in ("state", "open_chunk", "conv_state")}
-    out = torch.empty(10, 6 * V, dtype=torch.bfloat16, device=device)
-    model.block(
-        torch.cat([x[20:25], x[20:25]]), torch.tensor(cu, dtype=torch.int32, device=device), *model.weights, state=model.state, open_chunk=model.open_chunk,
-        conv_state=model.conv_state, state_indices=torch.tensor([0, 1], dtype=torch.int32, device=device), positions=torch.tensor([20, 20], dtype=torch.int64, device=device), out=out,
-    )  # fmt: skip
-    torch.cuda.synchronize()
-    assert bool(torch.isnan(out[nan[0] : nan[1]].float()).all())
-    for i in exact:
-        n = cu[i + 1] - cu[i]
-        assert bits_equal(out[cu[i] : cu[i + 1]], one[20 : 20 + n]), i
-        # the sequence goes on from its slot
-        assert bits_equal(model.call(x[20 + n : 40], [20 - n], [i], [20 + n]), one[20 + n : 40]), i
-    for name, before in untouched.items():
-        assert bits_equal(getattr(model, name)[2], before), name
-    # a slot whose sequence was refused starts again from position 0
-    assert bits_equal(model.call(torch.cat([x[:30], x[:30]]), [30, 30], [0, 1], [0, 0]), torch.cat([one[:30], one[:30]]))
+    kept = {name: getattr(model, name).clone() for name in ("state", "open_chunk", "conv_state")}
+    out = offsets_call(model, torch.cat([x[20 : 20 + tokens], x[20 : 20 + tokens]]), cu, [20, 20], dtype)
+    assert bool(torch.isnan(out.float()).all())
+    for name, before in kept.items():
+        assert bits_equal(getattr(model, name), before), name
+    # both sequences go on from their slots as if the call had not been made
+    assert bits_equal(model.call(torch.cat([x[20:40], x[20:40]]), [20, 20], [0, 1], [20, 20]), torch.cat([one[20:40], one[20:40]]))
 
 
 def test_two_token_calls_and_an_empty_sequence_keep_the_bytes():

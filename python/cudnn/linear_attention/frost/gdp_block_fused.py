@@ -25,9 +25,9 @@ block zeroes the slot's ``state`` row, where the op would take it as the caller'
 does not match the slot, a slot outside the pool or one that two sequences of a call name gives NaN rows for that
 sequence and leaves the slot refused until a call at position 0.
 
-A call launches the prep kernel, the restart kernel, the recurrence (the op's slot forward, which allocates its output
+A call launches the restart kernel, the prep kernel, the recurrence (the op's slot forward, which allocates its output
 and workspace through torch as it always does), the convolution-state kernel and the norm kernel, on torch's current
-stream of the entry's device.  The five operand tensors between them are allocated per call through torch as well.  No
+stream of the entry's device.  The six operand tensors between them are allocated per call through torch as well.  No
 slot is written before the host checks of the block and of the recurrence's slot operands pass (a failure behind
 them, such as an allocation, can leave a position-0 sequence's ``state`` row zeroed).
 
@@ -270,6 +270,7 @@ def block_call(
     buffers = dict(
         x=x, cu_seqlens=cu_seqlens, positions=positions, state_indices=state_indices, conv_weight=conv_weight, conv_state=conv_state,
         a_log=a_log, dt_bias=dt_bias, norm_weight=norm_weight, out=out, state=state, o=out,
+        cu_safe=torch.empty(cu_seqlens.shape[0], dtype=torch.int32, device=device),
         q=torch.empty(tokens, heads, KEY_DIM, dtype=torch.bfloat16, device=device),
         k=torch.empty(tokens * STEPS, heads, KEY_DIM, dtype=torch.bfloat16, device=device),
         v=torch.empty(tokens * STEPS, heads, VALUE_DIM, dtype=torch.bfloat16, device=device),
@@ -281,11 +282,11 @@ def block_call(
     check_open_chunk(open_chunk, positions, *rows, state, state_indices, STEPS, False, (("cu_seqlens", cu_seqlens),))
     stream = torch.cuda.current_stream(device).cuda_stream
     compiled = kernels.build_block(buffers, heads=heads, device=device_index, stream=stream)
+    kernels.run_restart(compiled, buffers, stream=stream)  # also the offsets everything behind it reads
     kernels.run_prep(compiled, buffers, stream=stream)
-    kernels.run_restart(compiled, buffers, stream=stream)
     # what gated_delta_product(..., call_invariant=True, state_indices=, open_chunk=, positions=) runs under its custom op
     buffers["o"] = run_gdp_fwd(
-        q=rows[0], k=rows[1], v=rows[2], g=rows[3], beta=rows[4], cu_seqlens=cu_seqlens, num_householder=STEPS, scale=KEY_DIM**-0.5,
+        q=rows[0], k=rows[1], v=rows[2], g=rows[3], beta=rows[4], cu_seqlens=buffers["cu_safe"], num_householder=STEPS, scale=KEY_DIM**-0.5,
         initial_state=state, batch_invariant=True, gate_domain="linear", output_final_state=True, final_state_out=state,
         state_indices=state_indices, call_invariant=True, open_chunk=open_chunk, positions=positions,
     )[0]  # fmt: skip
@@ -331,6 +332,7 @@ class GdpBlockFused:
         rows = dict(
             q=torch.empty(1, h, KEY_DIM, dtype=torch.bfloat16, device=self.device), k=torch.empty(STEPS, h, KEY_DIM, dtype=torch.bfloat16, device=self.device),
             v=torch.empty(STEPS, h, VALUE_DIM, dtype=torch.bfloat16, device=self.device), gate=torch.empty(1, h, device=self.device), beta=torch.empty(STEPS, h, device=self.device),
+            cu_safe=torch.empty(cu_seqlens.shape[0], dtype=torch.int32, device=self.device),
         )  # fmt: skip
         buffers = dict(
             x=x, cu_seqlens=cu_seqlens, positions=positions, state_indices=state_indices, conv_weight=conv_weight, conv_state=conv_state,

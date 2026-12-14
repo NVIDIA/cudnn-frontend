@@ -84,7 +84,7 @@ A slot is one row of the three caller-owned buffers `state`, `open_chunk` and `c
 
 The recurrence's guards apply to the block's output. A position that does not match the one the slot holds, a slot outside the pool, and a slot that two sequences of one call name give NaN rows of `out` for that sequence and leave the slot refused until a call at position 0. The other sequences of the call are not affected.
 
-`cu_seqlens` is read on the device, as 32-bit offsets, so the host does not check that it partitions the call's rows. Offsets that do not are safe and visible: nothing is read or written outside the operands, a sequence whose range leaves the call's rows is refused like a wrong position, and a row of `out` outside every sequence that lies inside the call's rows is NaN. Ranges that overlap each other are not detected.
+`cu_seqlens` is read on the device, so the host does not check it. The block's first kernel does: when the offsets do not partition the call's rows (they must start at 0, be sorted and end at the row count), the call is refused on the device. Every row of `out` is NaN, no slot is advanced and nothing is read or written outside the operands; the sequences can go on from their slots with a later call. Only the `state` row of a sequence at position 0 is zeroed, as for any call at position 0.
 
 No slot is written before the host checks of the block and of the recurrence's slot operands pass, so a call that one of these checks refuses leaves `state`, `open_chunk` and `conv_state` as they were.
 
@@ -92,13 +92,13 @@ No slot is written before the host checks of the block and of the recurrence's s
 
 A call launches five stages on torch's current stream of the entry's device:
 
-1. the prep kernel (`python/cudnn/linear_attention/frost/kernel/gdp_block_f16.py`): convolution, SiLU, the L2 norm of q and k, gate and beta, written as the recurrence's operands;
-2. the restart kernel, which zeroes the `state` row of every sequence at position 0;
+1. the restart kernel (`python/cudnn/linear_attention/frost/kernel/gdp_block_f16.py`), which zeroes the `state` row of every sequence at position 0 and checks the offsets;
+2. the prep kernel: convolution, SiLU, the L2 norm of q and k, gate and beta, written as the recurrence's operands;
 3. the recurrence, the slot forward of `gated_delta_product` served by `gdp_step_frost`;
 4. the convolution-state kernel, which stores each sequence's last three convolution input rows in its slot;
 5. the norm kernel, which writes `out`.
 
-The five operand tensors between the stages and the recurrence's own output and workspace are allocated per call through torch.
+The six operand tensors between the stages and the recurrence's own output and workspace are allocated per call through torch.
 
 On a long call a prep thread walks a run of up to eight consecutive rows and keeps the three rows in front in registers. The run length is a function of the call's token count alone, and the output bytes are the same for every run length.
 

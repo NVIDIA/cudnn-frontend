@@ -6,7 +6,7 @@ This report holds test coverage, measured results, and failure diagnostics.
 
 ### Fused GDP block (2026-12-14)
 
-`linear_attention/frost/test_gdp_block_fused.py` has 60 cases on `GdpBlockFused` (fprop, BF16 rows, FP32 gate parameters
+`linear_attention/frost/test_gdp_block_fused.py` has 80 cases on `GdpBlockFused` (fprop, BF16 rows, FP32 gate parameters
 and state pool, K=128, V=64, three Householder steps). Every device case starts from slot buffers filled with arbitrary
 bytes. `test_prefill_equals_chunked_prefill_equals_decode` (6 and 24 heads): a 150-token sequence in one call against
 the same rows cut at 70 and 139, cut on the 64-token block boundaries, as a 101-token call followed by one token per
@@ -20,9 +20,10 @@ the entry against its kernels and `gated_delta_product(..., call_invariant=True,
 the same slots. `test_the_block_matches_a_torch_model_of_its_stages`: against an FP32 torch model of the convolution,
 gates and norm around the op's recurrence, within tolerance. `test_the_slot_guards_reach_the_output` (a wrong position,
 a slot outside the pool, a slot named twice: NaN rows for that sequence alone).
-`test_offsets_that_do_not_partition_the_rows_give_nan_rows_and_touch_nothing_else` (six `cu_seqlens` on slots in use:
-rows left to no sequence, first offsets far behind and in front of the rows, offsets whose difference wraps; the rows of
-a sequence inside the call exact, the others NaN, an unnamed slot untouched, a restart exact).
+`test_offsets_that_do_not_partition_the_rows_refuse_the_call_and_write_no_slot` (13 `cu_seqlens` on slots in use, as a
+prefill and as a one-token call: rows left to no sequence, offsets far outside the rows, offsets whose difference wraps,
+ranges that are disjoint but not sorted, ranges that overlap, int64 offsets sorted only as 32-bit values; every row
+NaN, no byte of the three slot buffers changed, both sequences continued exactly by the next call).
 `test_a_declined_call_writes_no_slot` (at a later position and at position 0 on a state row that is not zero),
 `test_an_operand_that_requires_grad_is_declined_on_a_replayed_signature`,
 `test_a_warm_call_reads_no_device_value_on_the_host` (synchronization made an error) and
@@ -31,15 +32,15 @@ cases are host checks of the typed declines. No golden is recorded for this entr
 
 | GPU | Runtime | Command (from `test/python`) | Result |
 | --- | --- | --- | --- |
-| B300 (SM103) | cuDNN 9.26.0, Torch 2.15.0+cu134, CuTe DSL 4.8.0 (CUDA 13.4) | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 60 passed |
-| B300 (SM103) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 59 passed, 1 skipped |
-| B200 (SM100) | same | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 60 passed |
-| B200 (SM100) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 59 passed, 1 skipped |
-| R100 (SM107, 208 SMs) | same | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 60 passed |
-| R100 (SM107, 208 SMs) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 59 passed, 1 skipped |
+| B300 (SM103) | cuDNN 9.26.0, Torch 2.15.0+cu134, CuTe DSL 4.8.0 (CUDA 13.4) | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 80 passed |
+| B300 (SM103) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 79 passed, 1 skipped |
+| B200 (SM100) | same | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 80 passed |
+| B200 (SM100) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 79 passed, 1 skipped |
+| R100 (SM107, 208 SMs) | same | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 80 passed |
+| R100 (SM107, 208 SMs) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 79 passed, 1 skipped |
 
 The runs loaded this change's Python sources over the compiled 1.35.0 package. Not covered: the backward
-(unsupported), a sequence past 8192 tokens, `cu_seqlens` whose ranges overlap each other (not detected, as in the op).
+(unsupported), a sequence past 8192 tokens.
 
 ### GDP `open_chunk` slots (2026-12-11)
 
