@@ -506,7 +506,9 @@ def restart_host(
     n_pool: I32,
     stream: cuda.CUstream,
 ) -> None:
-    frost_gdp_block_restart(heads, mPos, mIdx, mState, mCu, mSafe, total, n_seqs, n_pool).launch(grid=(n_seqs, heads, 1), block=(RESTART_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL)
+    frost_gdp_block_restart(heads, mPos, mIdx, mState, mCu, mSafe, total, n_seqs, n_pool).launch(
+        grid=(n_seqs, heads, 1), block=(RESTART_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL
+    )
 
 
 @cute.jit
