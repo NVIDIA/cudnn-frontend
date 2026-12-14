@@ -4272,6 +4272,29 @@ performance exceptions above remain open; the CP4 incremental comparison
 against `a1de8974` does not resolve them. Old upstream CI on `a19c476` does
 not validate the refreshed head.
 
+### FROST zero-entry state chain — B200, 2026-12-14
+
+The state-only piece chain skips the first transition when the entry state is
+zero. The alias suite checks forward and reverse traversal, one and three
+pieces, all four 64/128 K/V combinations, and seeded and zero-entry calls.
+It compares changed-input CUDA Graph replay bytes with separate output storage
+and checks the state-only outputs against an independent FP64 recurrence. The
+zero-entry one-piece case also checks the sign of zero in the final state.
+
+From `test/python`, with the matching Frontend 1.35.1 binding, cuDNN 9.24,
+PyTorch 2.14.0+cu132 and CuTe DSL 4.8.0 (CUDA 13.4 compiler):
+
+```bash
+CUDNN_TEST_NO_ISOLATION=1 CUBLAS_WORKSPACE_CONFIG=:4096:8 \
+  python -m pytest -q -x -rs linear_attention/frost/test_kda_state_reuse.py
+```
+
+B200 (SM100, 148 SMs) passed **66 tests in 49.82 s**. The five-piece stress
+case launches 384 CTAs and refills two shared-memory stages per launch. Its
+independent reference matched all 3,000 warm and 3,000 poisoned launches. The
+stress control failed on all 200 launches. SM103 and SM107 coverage of this
+specialization is unverified.
+
 ### SM90 GDN engine (`gdn_hopper_cuda`) — beta in fp32, 2026-11-13 (UTC)
 
 The scalar-gate forward no longer rounds beta into a bf16 operand. The Gram

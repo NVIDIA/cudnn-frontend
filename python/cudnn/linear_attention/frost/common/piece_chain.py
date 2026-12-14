@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
 
 """Exact piece chain for the chunked linear-attention kernels: the piece rule (``choose_pieces``), the piece table
 (piece-wise ``cu_pieces`` and the piece work-item tables, built by ``kernel/*_chain_prologue_f16.py``) and the fp32 state
@@ -491,6 +492,21 @@ def load_summary_store_state(h_addr, x_addr, state_values, width: cutlass.Conste
         )
 
 
+@cute.jit
+def load_walk_summary(h_addr, x_addr, state_values, columns: cutlass.Constexpr[int]):
+    values = []
+    for q in cutlass.range_constexpr(columns // min(4, columns)):
+        width = cutlass.const_expr(min(4, columns))
+        offset = cutlass.Int64(q * width * 4)
+        if cutlass.const_expr(x_addr is not None):
+            values += list(load_summary_store_state(h_addr + offset, x_addr + offset, state_values[q * width : (q + 1) * width], width))
+        elif cutlass.const_expr(width == 2):
+            values += list(ld_global_v2(h_addr + offset, cutlass.Float32))
+        else:
+            values += list(ld_global_v4(h_addr + offset, cutlass.Float32))
+    return values
+
+
 @cute.kernel
 def frost_state_chain(
     heads_out: cutlass.Int32,
@@ -542,6 +558,7 @@ def frost_state_chain(
     product_rows = cutlass.const_expr(K * rows // V if emit_summary else 0)
     walk_state = cutlass.const_expr(has_seed or has_tail or not emit_summary)
     zero_entry = cutlass.const_expr(not has_seed and mComposed is None)
+    skip_first_transition = cutlass.const_expr(zero_entry and not emit_summary)
     walk_last = cutlass.const_expr(has_tail or emit_summary)
     cols_per_lane = cutlass.const_expr(K // CHAIN_LANES)
     k_slice = cutlass.const_expr(K // CHAIN_K_WARPS)
@@ -721,13 +738,14 @@ def frost_state_chain(
                             composed_vals = composed_vals + list(ld_global_v4(composed_addr + cutlass.Int64(16 * q), cutlass.Float32))
                     for c in cutlass.range_constexpr(cols_per_lane):
                         cur[rr * cols_per_lane + c] = composed_vals[c] if is_boundary else cur[rr * cols_per_lane + c]
-                seed_walk_ptr = sWalk.data_ptr(seed_row * K + col0)
-                seed_walk_vals = [cur[rr * cols_per_lane + c] for c in range(cols_per_lane)]
-                if cutlass.const_expr(cols_per_lane == 2):
-                    st_shared_v2(seed_walk_ptr, seed_walk_vals, cutlass.Float32)
-                else:
-                    for q in cutlass.range_constexpr(cols_per_lane // 4):
-                        st_shared_v4(seed_walk_ptr + 4 * q, seed_walk_vals[4 * q : 4 * q + 4], cutlass.Float32)
+                if cutlass.const_expr(not skip_first_transition):
+                    seed_walk_ptr = sWalk.data_ptr(seed_row * K + col0)
+                    seed_walk_vals = [cur[rr * cols_per_lane + c] for c in range(cols_per_lane)]
+                    if cutlass.const_expr(cols_per_lane == 2):
+                        st_shared_v2(seed_walk_ptr, seed_walk_vals, cutlass.Float32)
+                    else:
+                        for q in cutlass.range_constexpr(cols_per_lane // 4):
+                            st_shared_v4(seed_walk_ptr + 4 * q, seed_walk_vals[4 * q : 4 * q + 4], cutlass.Float32)
             if cutlass.const_expr(emit_summary):
                 for rr in cutlass.range_constexpr(product_own_rows):
                     seed_row = row_group * cutlass.Int32(product_group_rows) + k_warp * cutlass.Int32(product_own_rows) + cutlass.Int32(rr)
@@ -774,18 +792,44 @@ def frost_state_chain(
                             + (cutlass.Int64(state_h) * cutlass.Int64(mX.stride[1]) + cutlass.Int64(row) * cutlass.Int64(mX.stride[2]) + cutlass.Int64(col0))
                             * cutlass.Int64(mX.element_type.width // 8)
                         )
-            first_step = cutlass.Int32(0) if cutlass.const_expr(not reverse) else count - cutlass.Int32(1)
             steps = count if cutlass.const_expr(walk_last) else count - cutlass.Int32(1)
-            first_buf_words = cutlass.Int32(0)
-            first_slot_elems = cutlass.Int64(seq_base + first_step) * m_slot_elems + m_head_elems
-            for q in cutlass.range_constexpr(K * K // 4 // CHAIN_THREADS):
-                nvvm.cp_async_shared_global(
-                    sM.data_ptr(first_buf_words + m_dst_words[q]), mM.iterator + first_slot_elems + m_src_elems[q], 16, nvvm.LoadCacheModifier.CG
-                )
-            cp_async_commit()
+            i = cutlass.Int32(0)
+            if cutlass.const_expr(skip_first_transition):
+                i = cutlass.Int32(1) if steps > cutlass.Int32(0) else cutlass.Int32(0)
+            if i < steps:
+                first_step = i if cutlass.const_expr(not reverse) else count - cutlass.Int32(1) - i
+                first_buf_words = (i % cutlass.Int32(CHAIN_M_BUFFERS)) * cutlass.Int32(m_words)
+                first_slot_elems = cutlass.Int64(seq_base + first_step) * m_slot_elems + m_head_elems
+                for q in cutlass.range_constexpr(K * K // 4 // CHAIN_THREADS):
+                    nvvm.cp_async_shared_global(
+                        sM.data_ptr(first_buf_words + m_dst_words[q]), mM.iterator + first_slot_elems + m_src_elems[q], 16, nvvm.LoadCacheModifier.CG
+                    )
+                cp_async_commit()
+            if cutlass.const_expr(skip_first_transition):
+                # A zero entry contributes no transition product. Start with H and the zero state output for its slot.
+                if steps > cutlass.Int32(0):
+                    slot = seq_base if cutlass.const_expr(not reverse) else seq_base + count - cutlass.Int32(1)
+                    for rr in cutlass.range_constexpr(walk_own_rows):
+                        h_addr = h_row_addrs[rr] + cutlass.Int64(slot) * h_slot_bytes
+                        x_addr = None
+                        if cutlass.const_expr(emit_states):
+                            x_addr = x_row_addrs[rr] + cutlass.Int64(slot) * x_slot_bytes
+                        zeros = [cutlass.Float32(0.0)] * cols_per_lane
+                        total = load_walk_summary(h_addr, x_addr, zeros, cols_per_lane)
+                        # The ordinary walk adds positive zeros to H, canonicalizing a negative zero.
+                        for c in cutlass.range_constexpr(0, cols_per_lane, 2):
+                            total[c], total[c + 1] = fadd2(total[c], total[c + 1], zeros[c], zeros[c + 1])
+                        for c in cutlass.range_constexpr(cols_per_lane):
+                            cur[rr * cols_per_lane + c] = total[c]
+                        op_row = row_group * cutlass.Int32(walk_group_rows) + k_warp * cutlass.Int32(walk_own_rows) + cutlass.Int32(rr)
+                        walk_ptr = sWalk.data_ptr(op_row * K + col0)
+                        if cutlass.const_expr(cols_per_lane == 2):
+                            st_shared_v2(walk_ptr, total, cutlass.Float32)
+                        else:
+                            for q in cutlass.range_constexpr(cols_per_lane // 4):
+                                st_shared_v4(walk_ptr + 4 * q, total[4 * q : 4 * q + 4], cutlass.Float32)
 
             # ---- walk ---------------------------------------------------------------------------------
-            i = cutlass.Int32(0)
             while i < steps:
                 step = i if cutlass.const_expr(not reverse) else count - cutlass.Int32(1) - i
                 slot = seq_base + step
@@ -794,21 +838,12 @@ def frost_state_chain(
                     h_slot_off = cutlass.Int64(slot) * h_slot_bytes
                     for rr in cutlass.range_constexpr(walk_own_rows):
                         h_addr = h_row_addrs[rr] + h_slot_off
+                        x_addr = None
+                        x_vals = []
                         if cutlass.const_expr(emit_states):
                             x_addr = x_row_addrs[rr] + x_slot_off
                             x_vals = [cur[rr * cols_per_lane + c] for c in range(cols_per_lane)]
-                            if cutlass.const_expr(cols_per_lane == 2):
-                                h_vals = list(load_summary_store_state(h_addr, x_addr, x_vals, 2))
-                            else:
-                                h_vals = []
-                                for q in cutlass.range_constexpr(cols_per_lane // 4):
-                                    h_vals += list(
-                                        load_summary_store_state(h_addr + cutlass.Int64(16 * q), x_addr + cutlass.Int64(16 * q), x_vals[4 * q : 4 * q + 4], 4)
-                                    )
-                        elif cutlass.const_expr(cols_per_lane == 2):
-                            h_vals = list(ld_global_v2(h_addr, cutlass.Float32))
-                        else:
-                            h_vals = [x for q in range(cols_per_lane // 4) for x in ld_global_v4(h_addr + cutlass.Int64(16 * q), cutlass.Float32)]
+                        h_vals = load_walk_summary(h_addr, x_addr, x_vals, cols_per_lane)
                         for c in cutlass.range_constexpr(cols_per_lane):
                             piece_h[rr * cols_per_lane + c] = h_vals[c]
                 if i + cutlass.Int32(1) < steps:
@@ -947,7 +982,7 @@ def frost_state_chain(
                                 part = list(ld_shared_v2(part_ptr, cutlass.Float32))
                             else:
                                 part = [x for q in range(cols_per_lane // 4) for x in ld_shared_v4(part_ptr + 4 * q, cutlass.Float32)]
-                            if cutlass.const_expr(zero_entry):
+                            if cutlass.const_expr(zero_entry and emit_summary):
                                 for c in cutlass.range_constexpr(cols_per_lane):
                                     part[c] = part[c] if i > cutlass.Int32(0) else cutlass.Float32(0.0)
                             for c in cutlass.range_constexpr(0, cols_per_lane, 2):

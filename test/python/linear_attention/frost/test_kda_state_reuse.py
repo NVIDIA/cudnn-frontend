@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
 
 """Exact summary/state aliasing preserves the FP32 piece-chain recurrence."""
 
@@ -30,7 +31,8 @@ def test_forward_state_arena_policy():
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("pieces", [1, 3])
 @pytest.mark.parametrize("has_seed", [False, True], ids=["zero-seed", "seeded"])
-def test_state_chain_summary_alias_capture(key_dim, value_dim, reverse, pieces, has_seed):
+@pytest.mark.parametrize("emit_summary", [True, False], ids=["with-transition-product", "state-only"])
+def test_state_chain_summary_alias_capture(key_dim, value_dim, reverse, pieces, has_seed, emit_summary):
     reason = frost_la_unavailable()
     if reason:
         pytest.skip(reason)
@@ -52,7 +54,7 @@ def test_state_chain_summary_alias_capture(key_dim, value_dim, reverse, pieces, 
             alias = storage[: h.numel()].view_as(h)
             separate = torch.empty_like(h)
             tails = [torch.empty_like(seed) for _ in range(2)]
-            products = [torch.empty(batch, heads, key_dim, key_dim, device="cuda") for _ in range(2)]
+            products = [torch.empty(batch, heads, key_dim, key_dim, device="cuda") if emit_summary else None for _ in range(2)]
             compiled = build_state_chain(
                 heads_out=heads,
                 dim_v=value_dim,
@@ -62,7 +64,7 @@ def test_state_chain_summary_alias_capture(key_dim, value_dim, reverse, pieces, 
                 transpose=reverse,
                 has_seed=has_seed,
                 has_tail=True,
-                emit_summary=True,
+                emit_summary=emit_summary,
                 device=torch.cuda.current_device(),
                 opt_level=3,
             )
@@ -71,23 +73,106 @@ def test_state_chain_summary_alias_capture(key_dim, value_dim, reverse, pieces, 
                 alias.copy_(h)
                 run_state_chain(compiled, batch, alias, m, alias, seed_arg, tails[1], products[1], stream.cuda_stream)
 
+            def read_outputs(state, index):
+                outputs = dict(state=state, tail=tails[index])
+                if emit_summary:
+                    outputs["product"] = products[index]
+                return snapshot(outputs)
+
             run_inplace()
             with torch.cuda.graph(graph, stream=stream):
                 run_inplace()
             for _ in range(3):
                 h.mul_(-0.8)
                 seed.add_(0.001)
+                if not has_seed and pieces == 1:
+                    h[:, :, 0, 0] = -0.0
                 run_state_chain(compiled, batch, h, m, separate, seed_arg, tails[0], products[0], stream.cuda_stream)
-                expected = snapshot(dict(state=separate, tail=tails[0], product=products[0]))
+                expected = read_outputs(separate, 0)
                 alias.fill_(float("nan"))
                 tails[1].fill_(float("nan"))
-                products[1].fill_(float("nan"))
+                if emit_summary:
+                    products[1].fill_(float("nan"))
                 graph.replay()
-                actual = snapshot(dict(state=alias, tail=tails[1], product=products[1]))
+                actual = read_outputs(alias, 1)
                 assert_bitwise(actual, expected, "in-place FP32 state chain")
                 assert all(torch.isfinite(value).all() for value in actual.values())
                 assert (storage[h.numel() :] == 17).all()
+                if not emit_summary:
+                    # Round only on output in the reference, independently of the kernel's four partial sums.
+                    state = seed.double() if has_seed else torch.zeros_like(seed, dtype=torch.float64)
+                    order = range(pieces - 1, -1, -1) if reverse else range(pieces)
+                    for slot in order:
+                        torch.testing.assert_close(actual["state"][slot::pieces], state.float(), rtol=3e-6, atol=1e-7)
+                        transition = m[slot::pieces].double()
+                        if reverse:
+                            transition = transition.transpose(-2, -1)
+                        state = state @ transition + h[slot::pieces].double()
+                    torch.testing.assert_close(actual["tail"], state.float(), rtol=3e-6, atol=1e-7)
+                    if not has_seed and pieces == 1:
+                        assert not torch.signbit(actual["tail"][:, :, 0, 0]).any()
     finally:
         stream.synchronize()
         graph.reset()
         torch.cuda.current_stream().wait_stream(stream)
+
+
+def test_zero_entry_state_chain_warm_stress():
+    reason = frost_la_unavailable()
+    if reason:
+        pytest.skip(reason)
+    from cudnn.linear_attention.frost.common.piece_chain import CHAIN_M_BUFFERS, build_state_chain, run_state_chain
+    from warm_stress import StressCase, assert_warm_stress
+
+    batch, heads, pieces, width, rows = 4, 12, 5, 64, 8
+    device = torch.cuda.current_device()
+    stream = torch.cuda.current_stream()
+    shape = (batch, pieces, heads, width, width)
+    h = (torch.arange(batch * pieces * heads * width * width, device=device, dtype=torch.int32).reshape(shape) % 17).float() / 16
+    m = (torch.eye(width, device=device) * 0.5).expand(shape).contiguous()
+    m[:, 0].fill_(float("nan"))
+    x = torch.empty_like(h)
+    tail = torch.empty_like(h[:, 0], memory_format=torch.contiguous_format)
+    reference = torch.empty_like(h)
+    state = torch.zeros_like(tail)
+    for slot in range(pieces):
+        reference[:, slot].copy_(state)
+        state = state * 0.5 + h[:, slot]
+    compiled = build_state_chain(
+        heads_out=heads,
+        dim_v=width,
+        dim_k=width,
+        pieces=pieces,
+        rows_per_cta=rows,
+        reverse=False,
+        transpose=False,
+        has_seed=False,
+        has_tail=True,
+        emit_summary=False,
+        device=device,
+        opt_level=3,
+    )
+
+    def run():
+        run_state_chain(
+            compiled,
+            batch,
+            h.flatten(0, 1),
+            m.flatten(0, 1),
+            x.flatten(0, 1),
+            None,
+            tail,
+            None,
+            stream.cuda_stream,
+        )
+
+    assert_warm_stress(
+        StressCase(
+            name="state chain with a zero entry",
+            launch=run,
+            outputs=dict(state=x, tail=tail),
+            thread_blocks=batch * heads * (width // rows),
+            refills_per_launch=pieces - 1 - CHAIN_M_BUFFERS,
+            reference=dict(state=reference, tail=state),
+        )
+    )

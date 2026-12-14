@@ -658,6 +658,9 @@ for replay, batch-invariance, and stress-test results.
   changed-prefix graph replay. Exact FP32 forward H/X storage reuse has
   additional SM100 byte-parity coverage, including rectangular states,
   forward/reverse chains, changed-input graph replay and public checkpoints.
+  The zero-entry state-only chain has SM100 replay and independent reference
+  coverage for forward and reverse traversal, square and rectangular 64/128
+  states, and stage refills under warm and poisoned execution.
   Four/eight-wave forward and sixteen-wave backward also have SM100 coverage
   for grouped heads, log/safe gates and runtime-head reuse through H96.
   Their automatic policy may retain more storage to protect parallelism;
