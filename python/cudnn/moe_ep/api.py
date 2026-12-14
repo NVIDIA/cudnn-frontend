@@ -526,6 +526,8 @@ class MoeEp:
                 raise RuntimeError("MoeEp is closed")
             if self._poisoned:
                 raise RuntimeError("MoeEp is unusable after an autotune runtime failure")
+            if self.config.data_path.compute_format is MoeFormat.NVFP4:
+                raise NotImplementedError("NVFP4 MoeEp is supported via prepare_training() / training_forward(); inference forward is not supported for NVFP4")
             strict_validation = self.validation_mode == "strict"
             topk_version = self._tensor_version(topk_idx) if strict_validation else None
             validate_expert_ids = strict_validation and not (
@@ -588,6 +590,8 @@ class MoeEp:
                 raise RuntimeError("MoeEp is unusable after an autotune runtime failure")
             if self._training_state is not None:
                 raise RuntimeError("autotune_inference must be called before " "prepare_training()")
+            if self.config.data_path.compute_format is MoeFormat.NVFP4:
+                raise NotImplementedError("NVFP4 MoeEp is supported via prepare_training() / training_forward(); autotune_inference is not supported for NVFP4")
 
             state = self._execution_state
             # Keep the active backend alive until a winner passes final

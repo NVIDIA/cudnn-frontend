@@ -28,9 +28,9 @@ pytestmark = pytest.mark.L0
 def _require_sm100() -> None:
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
-    major, _ = torch.cuda.get_device_capability()
-    if major < 10:
-        pytest.skip(f"SM100+ required; found SM{major}")
+    major, minor = torch.cuda.get_device_capability()
+    if major != 10:
+        pytest.skip(f"SM100-family (10.x) required for 2CTA MegaMoE; found SM{major}{minor}")
 
 
 def _alloc_forward_out(reqs, device):
@@ -174,6 +174,27 @@ def test_nvfp4_megamoe_forward_default_pool_repeated_experts_and_weight_validati
         fw_wrong_e = MoeEpNvfp4FusedForwardWeights.from_master_2d(w1[:2], w2[:2])
         with pytest.raises(ValueError, match="do not match prepared plan"):
             op.training_forward(x, topk_idx, topk_weights, weights=fw_wrong_e, out=out)
+
+        # Misaligned contiguous BF16 slice (data_ptr % 16 == 2) must be safely realigned before 16B vector load
+        buf = torch.empty(t * h + 1, dtype=torch.bfloat16, device="cuda")
+        x_misaligned = buf[1:].view(t, h)
+        x_misaligned.copy_(x)
+        assert x_misaligned.is_contiguous() and x_misaligned.data_ptr() % 16 != 0
+        y_aligned = y.clone()
+        y_mis = op.training_forward(x_misaligned, topk_idx, topk_weights, weights=fw, out=out)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(y_mis, y_aligned, atol=0, rtol=0)
+
+        # Unsupported FP32 activation must be rejected at entry
+        with pytest.raises(TypeError, match="BF16"):
+            op.training_forward(x.float(), topk_idx, topk_weights, weights=fw, out=out)
+
+    # Inference entry point must reject compute_format=NVFP4 rather than silently running MXFP8
+    with MoeEp(cfg) as op_inf:
+        with pytest.raises(NotImplementedError, match="NVFP4"):
+            op_inf(x, w1, w2, topk_idx, topk_weights)
+        with pytest.raises(NotImplementedError, match="NVFP4"):
+            op_inf.autotune_inference(x, w1, w2, topk_idx, topk_weights, candidates=[])
 
 
 def test_nvfp4_megamoe_stage_meta_many_experts_small_batch():

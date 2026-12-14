@@ -691,6 +691,11 @@ class FusedForward:
             default_gather_clusters = 0
         self.gather_clusters = int(os.environ.get("CUDNN_NVFP4_FUSED_GATHER_CLUSTERS", default_gather_clusters))
         self.gather_clusters = max(0, min(self.gather_clusters, max_clusters - 1))
+        if self.ep > 1:
+            peer_gc = [None] * self.ep
+            dist.all_gather_object(peer_gc, self.gather_clusters, group=self.group)
+            if len(set(peer_gc)) != 1:
+                raise ValueError(f"CUDNN_NVFP4_FUSED_GATHER_CLUSTERS must match across all EP ranks to keep collective barriers symmetric; got {peer_gc}")
         launch_clusters = max_clusters - self.gather_clusters
         mma_n = 128 if t <= 1024 else 256
         mma_tiler_mnk = (256, mma_n, 256)
@@ -950,9 +955,9 @@ class FusedForward:
         main = torch.cuda.current_stream(self.device)
         stream = cuda.CUstream(main.cuda_stream)
         n = x.shape[0]
-        x_in = x if (x.is_contiguous() and x.data_ptr() % 16 == 0) else x.contiguous()
-        ids_in = ids if ids.is_contiguous() else ids.contiguous()
-        prob_in = prob if prob.is_contiguous() else prob.contiguous()
+        x_in = x if (x.is_contiguous() and x.data_ptr() % 16 == 0) else x.clone(memory_format=torch.contiguous_format)
+        ids_in = ids if (ids.is_contiguous() and ids.data_ptr() % ids.element_size() == 0) else ids.clone(memory_format=torch.contiguous_format)
+        prob_in = prob if (prob.is_contiguous() and prob.data_ptr() % 4 == 0) else prob.clone(memory_format=torch.contiguous_format)
 
         if ids_in.dtype == torch.int32:
             stager = self.stage_i32
@@ -1055,6 +1060,9 @@ class Nvfp4ForwardState:
         error = cutedsl_requirement_error("Blackwell NVFP4 MoE forward")
         if error:
             raise RuntimeError(error)
+        major, minor = torch.cuda.get_device_capability(device)
+        if major != 10:
+            raise NotImplementedError(f"NVFP4 MegaMoE 2CTA kernel requires SM100-family (compute capability 10.x); found SM{major}{minor}")
         config = resolved.public_config
         self.path = config.data_path
         self.topology = resolved.topology
@@ -1128,6 +1136,8 @@ class Nvfp4ForwardState:
         from ._types import MoeEpNvfp4ForwardWeights, MoeEpNvfp4FusedForwardWeights, MoeEpTrainingForwardOutputs
         from ._validation import _validate_named_buffers, validate_readonly_against_outputs, validate_training_input
 
+        if not isinstance(x, torch.Tensor) or x.dtype != torch.bfloat16:
+            raise TypeError(f"NVFP4 MegaMoE forward expects a BF16 torch.Tensor activation; got {type(x).__name__} ({getattr(x, 'dtype', None)})")
         if not isinstance(weights, (MoeEpNvfp4ForwardWeights, MoeEpNvfp4FusedForwardWeights)):
             raise TypeError(f"expected MoeEpNvfp4ForwardWeights or MoeEpNvfp4FusedForwardWeights, got {type(weights).__name__}")
         if not isinstance(out, MoeEpTrainingForwardOutputs):
