@@ -151,6 +151,22 @@ def test_frost_conv_beta_adds_previous_output_before_epilogue(dtype_name: str, t
         _assert_matches(output, _reference(image, weight, source, beta, "relu"))
 
 
+@pytest.mark.parametrize("dtype_name", sorted(_DTYPES))
+def test_frost_conv_beta_stmatrix_source_ring_spans_tiles(dtype_name: str) -> None:
+    """One CTA runs all eight tiles, so the source ring carries its stages across tiles.
+
+    A 64-channel 16-bit tile has four subtiles, one per ring stage, so every
+    stage's barrier phase flips once per tile. K = 72 gives two N tiles, the
+    second with eight valid channels, over four M tiles.
+    """
+    torch_dtype, dtype = _DTYPES[dtype_name]
+    launch, _ = _compile(dtype, ConvTileConfig(64, 64, 128, 1), "relu", beta=True)
+    image, weight, source = _inputs(torch_dtype)
+    for beta in (1.0, -0.5):
+        output = _run((launch, 1), image, weight, source.clone(), cutlass.Float32(_ALPHA), cutlass.Float32(beta))
+        _assert_matches(output, _reference(image, weight, source, beta, "relu"))
+
+
 @pytest.mark.parametrize("tile_name", ["m128-1cta", "m64-1cta-stmatrix"])
 def test_frost_conv_beta_reads_separate_source(tile_name: str) -> None:
     """A separate source tensor leaves the output's previous contents unread."""

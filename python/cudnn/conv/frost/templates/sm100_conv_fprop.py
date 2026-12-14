@@ -44,6 +44,37 @@ from ..tile_config import ConvTileConfig, _fprop_compute_stages, _get_config
 
 __all__ = ["compile"]
 
+# Source subtiles the stmatrix epilogue keeps in flight for beta. A subtile is
+# 2 KiB (64 rows of 32 bytes), so the ring takes at most 8 KiB of SMEM.
+_SRC_RING_STAGES = 4
+
+
+def _src_tile_origin(tile_idx, mma_tiler, zpq_divisors):
+    """The im2col origin the C store uses for a 1-CTA work tile: first output
+    channel, then the first pixel as (q, p, z, n)."""
+    z_divisor, p_divisor, q_divisor = zpq_divisors
+    pix_div, pix_q = divmod(tile_idx[0] * mma_tiler[0], q_divisor)
+    pix_div, pix_p = divmod(pix_div, p_divisor)
+    pix_n, pix_z = divmod(pix_div, z_divisor)
+    return tile_idx[1] * mma_tiler[1], pix_q, pix_p, pix_z, pix_n
+
+
+def _src_load(src_ring, tma_src_desc, seq, origin, subtile):
+    """Read `subtile` of the tile at `origin` into the ring stage of global subtile `seq`."""
+    full_mbar, s_src, num_stage, stage_elems, stage_bytes, subtile_n, cta_group = src_ring
+    stage = seq % num_stage
+    mbar = full_mbar.subview(stage)
+    prims.mbarrier_arrive_expect_tx(mbar, stage_bytes)
+    prims.cp_async_bulk_tensor_shared_cluster_global(
+        s_src.subview(stage * stage_elems),
+        tma_src_desc.get_ptr(),
+        (origin[0] + subtile * subtile_n, origin[1], origin[2], origin[3], origin[4]),
+        mbar,
+        [0, 0, 0],
+        mode=prims.TMALoadMode.IM2COL,
+        group=cta_group,
+    )
+
 
 @cute.kernel
 def _scan_padded_filter_planes(weight: cute.Tensor, flags: cute.Tensor):
@@ -79,6 +110,8 @@ def _kernel(
     num_ab_stage: cutlass.Constexpr[int],
     num_acc_stage: cutlass.Constexpr[int],
     num_c_stage: cutlass.Constexpr[int],
+    # Depth of the beta source ring on the stmatrix epilogue (0: no ring).
+    num_src_stage: cutlass.Constexpr[int],
     use_2cta_instrs: cutlass.Constexpr[bool],
     ab_dtype: cutlass.Constexpr[Type[Numeric]],
     c_dtype: cutlass.Constexpr[Type[Numeric]],
@@ -97,6 +130,9 @@ def _kernel(
     tma_a_desc: cutlass.GridConstant[cuda.TensorMap],
     tma_b_desc: cutlass.GridConstant[cuda.TensorMap],
     tma_c_desc: cutlass.GridConstant[cuda.TensorMap],
+    # The beta source with the C store's box and swizzle. Read only when
+    # num_src_stage > 0; otherwise the host passes tma_c_desc.
+    tma_src_desc: cutlass.GridConstant[cuda.TensorMap],
     epilogue_op: cutlass.Constexpr,
     padded_plane_flags,
     # Optional FP32 scale on the accumulator (cuDNN's alpha); None compiles no scaling.
@@ -154,6 +190,8 @@ def _kernel(
         prims.prefetch_tensormap(tma_a_desc.get_ptr())
         prims.prefetch_tensormap(tma_b_desc.get_ptr())
         prims.prefetch_tensormap(tma_c_desc.get_ptr())
+        if cutlass.const_expr(num_src_stage > 0):
+            prims.prefetch_tensormap(tma_src_desc.get_ptr())
 
     # ===== Shared memory: data tiles + mbarriers + cluster init =====
     #
@@ -177,6 +215,10 @@ def _kernel(
     acc_empty_mbar_ptr = cutlass.Array(cutlass.Int64, num_acc_stage, space=cutlass.AddressSpace.smem)
     tmem_dealloc_mbar_ptr = cutlass.Array(cutlass.Int64, 1, space=cutlass.AddressSpace.smem)
     tmem_ptr_i32 = cutlass.Array(cutlass.Int32, 1, space=cutlass.AddressSpace.smem)
+    # Beta source ring (stmatrix epilogue only): one full barrier per stage.
+    src_full_mbar_ptr = None
+    if cutlass.const_expr(num_src_stage > 0):
+        src_full_mbar_ptr = cutlass.Array(cutlass.Int64, num_src_stage, space=cutlass.AddressSpace.smem)
 
     # Per-CTA per-stage SMEM byte sizes (integer; same formulas as the host
     # _setup_attributes, which must agree byte-for-byte).
@@ -217,6 +259,16 @@ def _kernel(
             space=cutlass.AddressSpace.smem,
             alignment=1024,
         )
+    # Beta source ring: num_src_stage subtiles with the C stage's layout and
+    # swizzle, filled by TMA and read back by ldmatrix.
+    sSrc = None
+    if cutlass.const_expr(num_src_stage > 0):
+        sSrc = cutlass.Array(
+            c_dtype,
+            (_c_stage_bytes // (c_dtype.width // 8)) * num_src_stage,
+            space=cutlass.AddressSpace.smem,
+            alignment=1024,
+        )
 
     # mbarrier_init: one warp / one lane initializes every barrier.
     # arrive_count for acc_empty is (4 epilogue warps) × (2 CTAs if 2cta else 1).
@@ -230,6 +282,8 @@ def _kernel(
             for i in cutlass.range_constexpr(num_ab_stage):
                 prims.mbarrier_init(ab_full_mbar_ptr.subview(i), 1)
                 prims.mbarrier_init(ab_empty_mbar_ptr.subview(i), 1)
+            for i in cutlass.range_constexpr(num_src_stage):
+                prims.mbarrier_init(src_full_mbar_ptr.subview(i), 1)
 
     # Cluster sync sandwich: fence_mbarrier_init publishes the mbarrier_init
     # writes to the cluster; barrier_cluster_arrive_relaxed signals this CTA is
@@ -691,34 +745,58 @@ def _kernel(
             # beta == 0 must not read the source: cuDNN allows it to hold anything.
             c_src_active = beta != cutlass.Float32(0.0)
             if cutlass.const_expr(use_stmatrix_epi):
-                # Each thread blends the fragment it stores (see the stmatrix store
-                # below). Register j of the fragment holds output row
-                # c_row_in_band + 8 * (j % 2) of the warp's 16-row band, at channels
-                # (j // 2) * (subtile_n // 2) + c_lane_k: c_pair channels (two b16 or
-                # one f32) in 32 bits.
-                c_pair = 32 // c_dtype.width
-                c_row_in_band = (tidx // 32) * 16 + (tidx % 32) // 4
-                c_lane_k = (tidx % 4) * c_pair
-                # Per work tile: the batch index (to drop rows past N*Z*P*Q) and the
-                # element offset of each of the two rows.
-                c_row_n = cute.make_rmem_tensor(cute.make_layout(2), cutlass.Int32)
-                c_row_off = cute.make_rmem_tensor(cute.make_layout(2), cutlass.Int64)
+                # TMA reads the source subtile into a ring stage with the C stage's
+                # layout and swizzle, and each warp reads it back with ldmatrix at
+                # the address its stmatrix stores to, so every thread gets the
+                # source in its accumulator fragment's layout. TMA fills rows past
+                # N*Z*P*Q and channels past K with zero. The reads run
+                # num_src_stage subtiles ahead of the blend across tile
+                # boundaries: the MMA is usually a tile ahead of the epilogue, so
+                # reads issued when a tile's epilogue starts would wait a full
+                # load latency. The persistent loop advances the scheduler before
+                # the epilogue, so work_tile names the next tile. src_seq counts the
+                # subtiles of earlier tiles and drives the stage index and the
+                # barrier parity.
+                _src_stage_elems = _c_stage_bytes // (c_dtype.width // 8)
+                _src_prefetch = min(num_src_stage, subtile_cnt)
+                src_seq = cutlass.Int32(0)
+                src_no_origin = (cutlass.Int32(0),) * 5
+                src_ring = (src_full_mbar_ptr, sSrc, num_src_stage, _src_stage_elems, _c_stage_bytes, subtile_n, _cta_group)
+
+                # Read the first tile's first subtiles while its MMA runs.
+                if c_src_active:
+                    if work_tile.is_valid_tile:
+                        if warp_idx == epilogue_warp_ids[0]:
+                            if prims.elect_sync():
+                                first_origin = _src_tile_origin(work_tile.tile_idx, mma_tiler, zpq_divisors)
+                                for s in cutlass.range_constexpr(_src_prefetch):
+                                    _src_load(src_ring, tma_src_desc, cutlass.Int32(s), first_origin, s)
             else:
                 # Each thread blends the 32 channels of its own output row (the
                 # 32x32b LDTM row, also its row in the C SMEM band). The host refuses
                 # beta on the FP8 SIMT datapath.
                 c_row_in_band = tidx - warp_n_idx * mma_tiler_per_cta_m
-            c_band_k = warp_n_idx * (mma_tiler[1] // warp_n_count)
-            # c_vals holds the subtile being blended; c_next is read one subtile
-            # ahead so the global-load latency overlaps the previous store.
-            c_vals = cute.make_rmem_tensor(cute.make_layout(t2r_elems), c_dtype)
-            c_next = cute.make_rmem_tensor(cute.make_layout(t2r_elems), c_dtype)
+                c_band_k = warp_n_idx * (mma_tiler[1] // warp_n_count)
+                # c_vals holds the subtile being blended; c_next is read one subtile
+                # ahead so the global-load latency overlaps the previous store.
+                c_vals = cute.make_rmem_tensor(cute.make_layout(t2r_elems), c_dtype)
+                c_next = cute.make_rmem_tensor(cute.make_layout(t2r_elems), c_dtype)
 
         # Persistent loop: outer over work-tiles (one per acc stage), inner over
         # epilogue subtiles within each tile.
         acc_stage_idx = 0
         epi_stage_idx = 0
         while work_tile.is_valid_tile:
+            cur_work = work_tile
+            if cutlass.const_expr(num_src_stage > 0):
+                # Move on first so the source ring can read the next tile during
+                # this one: its first subtiles and its im2col origin.
+                tile_sched.advance_to_next_work()
+                work_tile = tile_sched.get_current_work()
+                src_next_origin = src_no_origin
+                if c_src_active:
+                    if work_tile.is_valid_tile:
+                        src_next_origin = _src_tile_origin(work_tile.tile_idx, mma_tiler, zpq_divisors)
             for output_tile in cutlass.range_constexpr(m_tiles_per_work):
                 current_acc_stage = acc_stage_idx
                 acc_full_mbar_ptr_stage = acc_full_mbar_ptr.subview(current_acc_stage)
@@ -730,7 +808,7 @@ def _kernel(
                     acc_stage_idx = 0
                     acc_full_phase_bit = acc_full_phase_bit ^ 1
 
-                cur_tile_coord = work_tile.tile_idx
+                cur_tile_coord = cur_work.tile_idx
                 mma_tile_coord_mnl = (
                     cur_tile_coord[0] // (2 if use_2cta_instrs else 1),
                     cur_tile_coord[1],
@@ -757,34 +835,9 @@ def _kernel(
                 n_out, z_out = divmod(div, z_divisor)
                 # K-out channel base for this N-tile (no cta_rank, see above).
                 k_off_base = mma_tile_coord_mnl[1] * mma_tiler[1]
-                if cutlass.const_expr(beta is not None and use_stmatrix_epi):
-                    # This thread's two output pixels. Rows past N*Z*P*Q are dropped
-                    # by the TMA store, so they skip the source read.
-                    for r in cutlass.range_constexpr(2):
-                        c_div, c_q = divmod(m_off_cta + c_row_in_band + r * 8, q_divisor)
-                        c_div, c_p = divmod(c_div, p_divisor)
-                        c_n, c_z = divmod(c_div, z_divisor)
-                        c_row_n[r] = c_n
-                        c_row_off[r] = (
-                            cutlass.Int64(c_n) * cutlass.Int64(c_src.stride[0])
-                            + cutlass.Int64(c_z) * cutlass.Int64(c_src.stride[1])
-                            + cutlass.Int64(c_p) * cutlass.Int64(c_src.stride[2])
-                            + cutlass.Int64(c_q) * cutlass.Int64(c_src.stride[3])
-                        )
-                    # Read the first subtile's source while the MMA finishes.
-                    if c_src_active:
-                        c_next.fill(0.0)
-                        for j in cutlass.range_constexpr(4):
-                            c_k = k_off_base + (j // 2) * (subtile_n // 2) + c_lane_k
-                            # K is a multiple of 16 bytes and c_k of c_pair, so a
-                            # 32-bit run is wholly in range or wholly past K.
-                            if c_row_n[j % 2] < c_src.shape[0]:
-                                if c_k < c_src.shape[4]:
-                                    cute.autovec_copy(
-                                        cute.make_tensor((c_src.iterator + (c_row_off[j % 2] + c_k)).align(4), cute.make_layout(c_pair)),
-                                        cute.make_tensor((c_next.iterator + j * c_pair).align(4), cute.make_layout(c_pair)),
-                                    )
-                elif cutlass.const_expr(beta is not None):
+                # The stmatrix source ring was filled for this tile by the previous
+                # tile's last subtiles (or, for the first tile, before the loop).
+                if cutlass.const_expr(beta is not None and not use_stmatrix_epi):
                     # This thread's output pixel. Rows past N*Z*P*Q are dropped
                     # by the TMA store, so they skip the source read.
                     c_div, c_q = divmod(m_off_cta + c_row_in_band, q_divisor)
@@ -823,21 +876,7 @@ def _kernel(
                     # drain in parallel with the next t2r/r2s.
                     epi_stage_idx = (epi_stage_idx + 1) % num_c_stage
 
-                    if cutlass.const_expr(beta is not None and use_stmatrix_epi):
-                        if c_src_active:
-                            # Take this subtile's source, then read the next one.
-                            c_vals.store(c_next.load())
-                            if subtile_idx + 1 < subtile_cnt:
-                                c_next.fill(0.0)
-                                for j in cutlass.range_constexpr(4):
-                                    c_k = k_off_base + (subtile_idx + 1) * subtile_n + (j // 2) * (subtile_n // 2) + c_lane_k
-                                    if c_row_n[j % 2] < c_src.shape[0]:
-                                        if c_k < c_src.shape[4]:
-                                            cute.autovec_copy(
-                                                cute.make_tensor((c_src.iterator + (c_row_off[j % 2] + c_k)).align(4), cute.make_layout(c_pair)),
-                                                cute.make_tensor((c_next.iterator + j * c_pair).align(4), cute.make_layout(c_pair)),
-                                            )
-                    elif cutlass.const_expr(beta is not None):
+                    if cutlass.const_expr(beta is not None and not use_stmatrix_epi):
                         if c_src_active:
                             if c_row_valid:
                                 # Take this subtile's source, then read the next one.
@@ -917,9 +956,29 @@ def _kernel(
                         blended[0:t2r_elems] = t2r_rmem
                         if c_src_active:
                             if cutlass.const_expr(use_stmatrix_epi):
-                                # Rows past N*Z*P*Q and channels past K read as zero.
+                                # Wait for this subtile's stage, then ldmatrix it at the
+                                # swizzled address this thread's stmatrix stores to
+                                # (same arithmetic as the store below). The four 32-bit
+                                # words come back in the fragment's register order.
+                                src_g = src_seq + subtile_idx
+                                src_stage = src_g % num_src_stage
+                                while not prims.mbarrier_try_wait_parity(
+                                    src_full_mbar_ptr.subview(src_stage),
+                                    (src_g // num_src_stage) % 2,
+                                    time_limit=10000000,
+                                ):
+                                    pass
+                                src_thr_ptr = sSrc.subview(src_stage * _src_stage_elems + cutlass.Int32(final_offset))
+                                src_addr = cutlass.Int64(llvm.ptrtoint(cutlass.Int64.mlir_type, src_thr_ptr.data_ptr()))
+                                src_swz = src_addr ^ ((src_addr & _swz_mask) >> _swz_shift)
+                                src_words = prims.ldmatrix(
+                                    llvm.inttoptr(llvm.PointerType.get(3), src_swz.ir_value()),
+                                    4,
+                                    stmatrix_layout,
+                                )
+                                src_frag = src_words.bitcast(c_dtype)
                                 for element in cutlass.range_constexpr(t2r_elems):
-                                    blended[element] = blended[element] + beta * c_vals[element].to(cutlass.Float32)
+                                    blended[element] = blended[element] + beta * src_frag[element].to(cutlass.Float32)
                             else:
                                 if c_row_valid:
                                     for element in cutlass.range_constexpr(32):
@@ -1027,12 +1086,26 @@ def _kernel(
                                 (k_off, q_out, p_out, z_out, n_out),
                                 mode=prims.TMAStoreMode.IM2COL,
                             )
+                            if cutlass.const_expr(num_src_stage > 0):
+                                # Every warp has read this subtile's source stage (the
+                                # barrier above), so refill it with the subtile
+                                # num_src_stage ahead, in this tile or the next one.
+                                if c_src_active:
+                                    src_ahead = subtile_idx + num_src_stage
+                                    if src_ahead < subtile_cnt:
+                                        _src_load(src_ring, tma_src_desc, src_seq + src_ahead, (k_off_base, q_out, p_out, z_out, n_out), src_ahead)
+                                    else:
+                                        if work_tile.is_valid_tile:
+                                            _src_load(src_ring, tma_src_desc, src_seq + src_ahead, src_next_origin, src_ahead - subtile_cnt)
                         prims.cp_async_bulk_commit_group()
                         # Keep at most num_c_stage-1 inflight so the next iteration
                         # can reuse a drained SMEM stage.
                         prims.cp_async_bulk_wait_group(num_c_stage - 1, read=True)
 
                     prims.barrier_cta_sync(epilog_sync_bar_id, thread_count=threads_in_epilogue)
+
+                if cutlass.const_expr(num_src_stage > 0):
+                    src_seq += subtile_cnt
 
                 # Signal acc_empty back to the group leader's mbarrier. In 2cta the
                 # mbar lives in the even-rank leader's SMEM and arrive_count was set
@@ -1049,8 +1122,9 @@ def _kernel(
                         scope=prims.MemScope.CLUSTER,
                     )
 
-            tile_sched.advance_to_next_work()
-            work_tile = tile_sched.get_current_work()
+            if cutlass.const_expr(num_src_stage == 0):
+                tile_sched.advance_to_next_work()
+                work_tile = tile_sched.get_current_work()
 
         # Drain any inflight TMA stores before exiting the kernel.
         if warp_idx == epilogue_warp_ids[0]:
@@ -1669,6 +1743,33 @@ class _FpropKernel:
             swizzle=c_swizzle,
         )
 
+        # Beta on the stmatrix epilogue reads its source through a TMA ring of
+        # C-sized stages (see the kernel). The ring takes stages the C store does
+        # not need, so the A/B pipeline and the SMEM total stay as computed; only
+        # when fewer than two spare C stages remain does it shrink the pipeline.
+        num_src_stage = 0
+        tma_src_desc = tma_c_desc
+        if cutlass.const_expr(beta is not None and epi_store_kind == "stmatrix"):
+            src_subtiles = p.mma_tiler[1] // subtile_n
+            num_src_stage = max(1, min(_SRC_RING_STAGES, src_subtiles, p.num_c_stage - 2))
+            if cutlass.const_expr(num_src_stage <= p.num_c_stage - 2):
+                p.num_c_stage = p.num_c_stage - num_src_stage
+            else:
+                c_stage_bytes = mma_tiler_per_cta_m * subtile_n * (p.c_dtype.width // 8)
+                p.num_acc_stage, p.num_ab_stage, p.num_c_stage = p._stage_counts(
+                    p.a_dtype, p.c_dtype, p.smem_capacity - p.occupancy * num_src_stage * c_stage_bytes
+                )
+            if cutlass.const_expr(c_input is not None):
+                tma_src_desc = cuda.create_tensor_map_im2col_from_view(
+                    c_src,
+                    lower_corner=[0, 0, 0],
+                    upper_corner=[0, 0, 0],
+                    channels_per_pixel=subtile_n,
+                    pixels_per_column=mma_tiler_per_cta_m,
+                    stride_order=(4, 3, 2, 1, 0),
+                    swizzle=c_swizzle,
+                )
+
         # Persistent tile scheduler params — integer tile counts. Implicit-GEMM
         # mapping: M = N*Z*P*Q (rows of C), N(gemm) = K (channels of C).
         # c.shape = (N, Z, P, Q, K). cta tile = cta_tile_shape_mnk[:2].
@@ -1732,6 +1833,7 @@ class _FpropKernel:
             p.num_ab_stage,
             p.num_acc_stage,
             p.num_c_stage,
+            num_src_stage,
             p.use_2cta_instrs,
             p.a_dtype,
             p.c_dtype,
@@ -1744,6 +1846,7 @@ class _FpropKernel:
             tma_a_desc,
             tma_b_desc,
             tma_c_desc,
+            tma_src_desc,
             epilogue_op,
             padded_plane_flags,
             alpha,
