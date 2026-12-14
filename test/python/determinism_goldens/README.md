@@ -13976,3 +13976,25 @@ independent reference checks, and the updated-input replay checks. The run
 used the same shape, CUDA 13 and public CuTe DSL 4.8.1. Each rank passed
 the four configuration cases and the public tuning contract test, with zero
 failures or skips. The case IDs are `default`, `back2`, `back4` and `back8`.
+
+Slurm job `3599076` at revision `5dc065551` passed the public `[ep32]` case
+on all 32 Rubin SM107 ranks across eight four-GPU nodes with direct NVLink
+peer access and the default 8 token-back warps. It used public
+`nvidia-cutlass-dsl[cu13]==4.8.1`, driver `620.70.10`, and PyTorch
+`2.12.0a0+5aff3928d8.nv26.05` built with CUDA 13.2. The test uses hidden size
+1024, intermediate size 512, top-k 2, two routed experts per rank, token counts
+of 0, 1 and 129, and 640 physical routed rows. The zero-token rank still serves
+remote routes. All ranks passed without skips.
+
+The test compares raw bytes over 20 replays with fixed operands. It separately
+checks numerical agreement with the independent reference as activation values,
+native FC2 payloads and route indices change in place at stable addresses. The
+reference also covers one-destination routing overflow.
+
+With rendezvous variables set on each EP32 node, run from `test/python`:
+
+```bash
+CUDNN_TEST_NO_ISOLATION=1 torchrun --nnodes=8 --nproc-per-node=4 \
+  --node-rank="$NODE_RANK" --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
+  -m pytest 'moe_ep/test_moe_ep_shared_expert_abi.py::test_shared_expert_bf16_public_forward[ep32]'
+```

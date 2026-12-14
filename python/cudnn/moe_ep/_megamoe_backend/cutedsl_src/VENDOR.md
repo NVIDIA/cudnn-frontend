@@ -15,7 +15,11 @@ documented in the parent backend `README.md`.
   dependencies selected from `7b22acc9e36060eb6bc25ad170fbaf8a5b577dda`.
 - **Discrete-weight implementation ancestor**:
   `7cc8d2eb2fb2fc9643ccd6244d6c810ed9f4341b`.
-- **Last synced**: 2026-12-09. Runtime qualification is pending.
+- **Last synced**: 2026-12-09.
+- **Runtime qualification**: Rubin SM107 BF16-combine shared forward passed
+  the private and public EP4 ABI cases and the direct-NVLink EP32 public case
+  with `nvidia-cutlass-dsl[cu13]==4.8.1`. The EP32 case used the default eight
+  token-back warps. See `test/python/moe_ep/test_moe_ep_shared_expert_abi.py`.
 - **Vendored subset**: the exact export closure produced for
   `RubinTrainingFwdGluMegaMoE`, `RubinTrainingBwdDgluMegaMoE`,
   `RubinTrainingWgrad`, `RubinTrainingCombineWgrad`, `BlackwellTrainingFwdGluMegaMoE`, and
@@ -47,8 +51,8 @@ The WGrad closure adds `helpers/cute_py_helpers.py`,
 modules.
 
 The six Combine–WGrad modules remain byte-identical to the parent snapshot.
-The shared-forward entry and its CTA-Sp dependencies are exported for the BF16
-product ABI probe. Ordinary Rubin forward continues to select the baseline
+The shared-forward entry and its CTA-Sp dependencies serve the opt-in BF16
+shared-forward path. Ordinary Rubin forward continues to select the baseline
 deterministic communication implementation.
 
 The forward closure also includes `helpers/training_fwd_batch_invariant.py`.

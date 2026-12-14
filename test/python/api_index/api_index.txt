@@ -1466,6 +1466,7 @@ cudnn.moe_ep.MoeEpTuningConfig.group_hint
 cudnn.moe_ep.MoeEpTuningConfig.input_dedup_mode
 cudnn.moe_ep.MoeEpTuningConfig.mixed_cga
 cudnn.moe_ep.MoeEpTuningConfig.scheduling
+cudnn.moe_ep.MoeEpTuningConfig.shared_expert_token_back_warps
 cudnn.moe_ep.MoeEpTuningConfig.token_back_mode
 cudnn.moe_ep.MoeEpTuningConfig.token_in_flag_batch
 cudnn.moe_ep.MoeEpWgradLayout

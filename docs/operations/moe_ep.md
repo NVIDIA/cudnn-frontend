@@ -840,13 +840,15 @@ consumed.
 
 ### Shared-expert forward
 
-On a single-node Rubin SM107 EP4 group, all ranks can request
-`prepare_training(enable_shared_expert=True)` with public CuTe DSL 4.8.1
-for CUDA 13. This mode uses BF16 combine and contiguous native weights.
-The hidden size must be divisible by 256. Each rank
-provides one shared expert with the same hidden and intermediate dimensions as
-its routed experts. Shared forward can be prepared independently of training
-backward. Backward and WGrad are unavailable on a shared-forward instance.
+All ranks in a Rubin SM107 group call `prepare_training(enable_shared_expert=True)`
+with the same configuration. The validated configurations use public CuTe DSL
+4.8.1 for CUDA 13 on single-node EP4 and on EP32 across eight four-GPU nodes
+with direct NVLink peer access between all ranks. Shared forward uses MXFP8
+compute, BF16 combine and contiguous native weights. The hidden size must be
+divisible by 256. Each rank provides one shared expert with the same hidden
+and intermediate dimensions as its routed experts. Shared forward can be
+prepared independently of training backward. Backward and WGrad are
+unavailable on a shared-forward instance.
 
 The default uses eight token-back warps per communication CTA.
 Set `training_forward_tuning=MoeEpTuningConfig(shared_expert_token_back_warps=2)`
