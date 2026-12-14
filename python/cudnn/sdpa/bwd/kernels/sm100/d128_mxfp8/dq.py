@@ -594,4 +594,4 @@ def dq_kernel(
         cute.arch.griddepcontrol_wait()
 
 
-dq_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+dq_kernel.set_name_prefix("cudnn")

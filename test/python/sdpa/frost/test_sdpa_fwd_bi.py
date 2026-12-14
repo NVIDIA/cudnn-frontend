@@ -147,11 +147,15 @@ def _plans(g, bi=True):
     return range(len(g.plans))
 
 
-def _ragged(g, x, rows_per_token, starts, vp):
-    ro = torch.tensor(starts, dtype=torch.int64, device="cuda").view(-1, 1, 1, 1)
-    node = g.tensor_like(ro)
+def _ragged(g, x, rows_per_token, starts, vp, share=None):
+    """Bind ``starts`` (token units) as ``x``'s ragged offset; ``share``: another port's offset node, reused as is."""
+    node = share
+    if node is None:
+        ro = torch.tensor(starts, dtype=torch.int64, device="cuda").view(-1, 1, 1, 1)
+        node = g.tensor_like(ro)
+        vp[node] = ro
     x.set_ragged_offset(node).set_ragged_offset_multiplier(rows_per_token)
-    vp[node] = ro
+    return node
 
 
 def _lengths(g, values, vp):
@@ -217,9 +221,25 @@ def _store(parts, starts, gap):
     return out
 
 
-def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0, 0, 0, 0), descale=None, bi=True, causal=True, key_mask=None, bi_class=None):
+def _thd(
+    reqs,
+    segments,
+    d,
+    dtype,
+    sink=None,
+    window=None,
+    page=None,
+    gaps=(0, 0, 0, 0, 0),
+    descale=None,
+    bi=True,
+    causal=True,
+    key_mask=None,
+    bi_class=None,
+    kv_pitch=1,
+):
     """THD (ragged) queries; K/V ragged too, or paged with permuted tables and NaN-filled spare pages. ``gaps`` puts the
     Q, K, V, O and Stats sequences at independent, noncompact origins: that many spare tokens before each sequence.
+    ``kv_pitch``: ragged K / V are declared with that many times their row as token stride, but bound compact.
     ``key_mask(n, r)``: the request's [n, n] visibility matrix, bound as the graph's key_mask in its padded per-request form."""
     g, vp = _graph(dtype), {}
     dq, dv = _dims(d)
@@ -234,12 +254,15 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
     vp[q] = q_store
     paging = {}
     if page is None:
-        kv = {}
+        kv, offsets = {}, {}
+        # Per-key scales (ks / vs) sit at K's / V's token rows and carry K's / V's ragged offset tensor.
         for idx, name, w in ((1, "k", dq), (2, "v", dv)) + (((3, "ks", 1), (4, "vs", 1)) if len(reqs[0]) == 5 else ()):
-            starts_kv = _starts(kv_lens, gaps[min(idx, 2)])
-            store = _store([reqs[r][idx][:n] for r, _, n in segments], starts_kv, gaps[idx])
-            node = g.tensor(dim=[b, H_KV, s_kv, w], stride=[s_kv * H_KV * w, w, H_KV * w, 1], data_type=_io(store.dtype))
-            _ragged(g, node, H_KV * w, starts_kv, vp)
+            port = idx if idx < 3 else idx - 2
+            starts_kv = _starts(kv_lens, gaps[port])
+            store = _store([reqs[r][idx][:n] for r, _, n in segments], starts_kv, gaps[port])
+            ts = H_KV * w * (kv_pitch if idx < 3 else 1)
+            node = g.tensor(dim=[b, H_KV, s_kv, w], stride=[s_kv * ts, w, ts, 1], data_type=_io(store.dtype))
+            offsets[port] = _ragged(g, node, ts, starts_kv, vp, share=offsets.get(port))
             vp[node] = store
             kv[name] = node
     else:
@@ -1481,31 +1504,59 @@ def test_whole_group_pack_matches_the_fused_rows(h_q, monkeypatch):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("d", [128, 64])
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
+@pytest.mark.parametrize("d", [128, 64, 256])
 def test_fp8_kv_raw_slots_under_warm_stress(d):
     """FP8 K/V: the converter warps hand each raw slot back to the load warp's TMA right after widening it (AGENTS.md
     Rule 11). A paged prefill that refills the slots many times per CTA stores the same O and Stats bytes across warm
-    launches and launches behind a shared-memory poison. D64 runs a ring of two raw slots per side."""
+    launches and launches behind a shared-memory poison. D64 runs a ring of two raw slots per side. D256 runs one K slab
+    and one V slab per CTA of the pair, which its load and store warps widen and its load warp refills; its control runs in clusters of two,
+    and its reference is the half rows over the widened K/V."""
     import warm_stress
 
     if d not in FP8_KV_DIMS:
         pytest.skip(f"the class takes FP8 K/V at D{d} on SM100 / SM103 / SM107")
     dtype = torch.bfloat16
-    reqs = _problem(dtype, d, kv_dtype=torch.float8_e4m3fn)
+    reqs = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=torch.float8_e4m3fn)
     run = _dense(reqs, _full(reqs), d, dtype, page=64)
     run.g.select_plan(0)
     run.g.build_plans()
     run.ws = torch.empty(max(run.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
-    # Causal prefill: query tile t of a request reads K/V tiles [0, t]; each read refills the K slot and the V slot once.
-    refills = sum(t + 1 for q, _, _ in reqs for t in range(-(-q.shape[0] // 128)))
+    extra, validation = {}, None
+    if d == 256:
+        # The lookahead pair: 256-row tiles of packed rows (token x packed head; PackGQA packs the whole group here) over
+        # 128-key tiles, a grid of (row tiles x 2 CTAs, heads / packed, batch). Row tile t reads the K/V tiles up to its
+        # last token's; each read refills a K slab and a V slab per CTA.
+        packed = H_Q // H_KV if run.g.get_engine_and_knobs_at_index(0)[1].get(cudnn.knob_type.PACK_GQA, 0) else 1
+        rows = max(q.shape[0] for q, _, _ in reqs) * packed
+        thread_blocks = -(-rows // 256) * 2 * (H_Q // packed) * len(reqs)
+        refills = sum(min(-(-((256 * t + 255) // packed + 1) // 128), -(-q.shape[0] // 128)) for q, _, _ in reqs for t in range(-(-q.shape[0] * packed // 256)))
+        # The half plan of the FP8 plan's knobs, launched behind the helper's sentinel fill, also writes its padding rows.
+        half = _dense([(q, k.to(dtype), v.to(dtype)) for q, k, v in reqs], _full(reqs), d, dtype, page=64)
+        name = run.g.get_plan_name_at_index(0)
+        half.g.select_plan(next(i for i in half.plans if half.g.get_plan_name_at_index(i) == name))
+        half.g.build_plans()
+        half.ws = torch.empty(max(half.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+        for name in ("o", "stats"):
+            half.out[name].view(torch.uint8).fill_(warm_stress.SENTINEL_BYTE)
+        half.g.execute(half.vp, half.ws)
+        torch.cuda.synchronize()
+        extra["reference"] = {name: half.out[name].clone() for name in ("o", "stats")}
+        validation = warm_stress.stress_validation(cluster=2)
+    else:
+        # Causal prefill: query tile t of a request reads K/V tiles [0, t]; each read refills the K slot and the V slot once.
+        thread_blocks = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+        refills = sum(t + 1 for q, _, _ in reqs for t in range(-(-q.shape[0] // 128)))
     case = warm_stress.StressCase(
         name=f"BI FP8 K/V raw slots (D{d} paged prefill, page 64)",
         launch=lambda: run.g.execute(run.vp, run.ws),
         outputs={"o": run.out["o"], "stats": run.out["stats"]},
-        thread_blocks=torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count,
+        thread_blocks=thread_blocks,
         refills_per_launch=refills,
+        **extra,
     )
-    warm_stress.assert_warm_stress(case)
+    warm_stress.assert_warm_stress(case, validation=validation)
 
 
 @pytest.mark.L0
@@ -1731,6 +1782,49 @@ def test_keyless_paged_decode_row_stores_the_sink(d):
         assert torch.equal(bits[0], first[0]) and torch.equal(bits[1], first[1]), run.g.get_plan_name_at_index(plan)
 
 
+@pytest.mark.L0
+@pytest.mark.skipif(256 not in FP8_KV_DIMS, reason="the SM100 / SM103 class takes FP8 K/V at D256")
+def test_fp8_kv_d256_keyless_row_between_live_rows():
+    """FP8 K/V at D256 decode: a keyless request between live requests of an odd (9) and an even (12) count of 128-key
+    tiles. Under every plan the keyless row stores O = +0 and the sink logit as Stats, and each live row stores the bytes
+    it stores alone. The empty work item must leave the raw slabs' barrier phase where the next live item expects it."""
+    dtype, d = torch.bfloat16, 256
+    reqs = _problem(dtype, d, lengths=(1100, 1500), kv_dtype=torch.float8_e4m3fn)
+    segs = [(0, 0, 1100), (0, 0, 0), (1, 0, 1500)]
+    q_rows = torch.randn(len(segs), H_Q, 1, d, generator=torch.Generator(device="cuda").manual_seed(5), device="cuda").to(dtype)
+    sink = torch.tensor([float("-inf"), 0.9375] * (H_Q // 2), device="cuda").view(1, H_Q, 1, 1)
+
+    def build(picks):
+        g, vp = _graph(dtype), {}
+        q = q_rows[list(picks)].contiguous()
+        qi, si = g.tensor_like(q), g.tensor_like(sink)
+        vp.update({qi: q, si: sink})
+        kv, paging = _paged_kv(g, reqs, [segs[i] for i in picks], d, dtype, 64, vp)
+        ql, kl = _lengths(g, [1] * len(picks), vp), _lengths(g, [segs[i][2] for i in picks], vp)
+        o, st = _sdpa(g, qi, kv["k"], kv["v"], ql, kl, d, sink=si, descales=_descales(g, vp, _DESCALE), causal=False, **paging)
+        out = {"o": torch.empty_like(q), "stats": torch.empty(len(picks), H_Q, 1, 1, dtype=torch.float32, device="cuda")}
+        o.set_output(True).set_dim(list(out["o"].shape)).set_stride(list(out["o"].stride()))
+        st.set_output(True).set_dim(list(out["stats"].shape)).set_stride(list(out["stats"].stride())).set_data_type(cudnn.data_type.FLOAT)
+        vp[o], vp[st] = out["o"], out["stats"]
+        return _Run(g, vp, out, [], _plans(g))
+
+    alone = {}
+    for i in (0, 2):
+        run = build((i,))
+        run.launch(run.plans[0])
+        alone[i] = (_bits(run.out["o"][0]).clone(), _bits(run.out["stats"][0]).clone())
+    run = build((0, 1, 2))
+    assert run.plans
+    for plan in run.plans:
+        name = run.g.get_plan_name_at_index(plan)
+        run.launch(plan)
+        o, st = _bits(run.out["o"]), _bits(run.out["stats"])
+        assert torch.equal(o[1], _bits(torch.zeros_like(run.out["o"][1]))), f"{name}: a keyless row's O is +0"
+        assert torch.equal(st[1, :, 0, 0], _bits(sink.view(H_Q).contiguous())), f"{name}: a keyless row's Stats is its sink logit"
+        for i in (0, 2):
+            assert torch.equal(o[i], alone[i][0]) and torch.equal(st[i], alone[i][1]), f"{name}: request {i} differs from its rows alone"
+
+
 _SERDES_CHILD = r"""
 import hashlib, json, sys, torch, cudnn
 from cudnn.frost import compiled_cache
@@ -1886,12 +1980,15 @@ def test_fp8_kv_descales_phases_plans_and_rebind(kv_dtype):
 @pytest.mark.parametrize("dtype, kv_dtype", [(torch.bfloat16, torch.float8_e4m3fn), (torch.float16, torch.float8_e5m2)], ids=["bf16-e4m3", "fp16-e5m2"])
 def test_fp8_kv_d256_phases_plans_and_descales(dtype, kv_dtype):
     """FP8 K/V at D256 (the lookahead placement): every phase stores the reference layout's rows and stays within
-    tolerance of FP64; every offered plan, a repeat and every plan with descales store the descaled reference rows."""
+    tolerance of FP64, and the rows are those of half K/V holding the widened values (the widening is exact); every
+    offered plan, a repeat and every plan with descales store the descaled reference rows."""
     d = 256
     _check_phases(dtype, d, kv_dtype=kv_dtype)
     reqs = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=kv_dtype)
     base = _layout()(reqs, _full(reqs), d, dtype)
     reference = base.launch()
+    widened = [(q, k.to(dtype), v.to(dtype)) for q, k, v in reqs]
+    _assert_rows_equal(reference, _layout()(widened, _full(reqs), d, dtype).launch(), "half K/V holding the widened values")
     for plan in base.plans:
         _assert_rows_equal(reference, base.launch(plan), f"plan {base.g.get_plan_name_at_index(plan)}")
     _assert_rows_equal(reference, base.launch(), "repeat")
@@ -2671,6 +2768,15 @@ def test_fp8_kv_token_head_scales_phases_agree(d, kv_dtype):
         "multi-token decode over paged K/V": _dense(reqs, [(0, 1020, 1025), (1, 513, 517), (2, 60, 64)], d, dtype, page=8),
     }
     if THD_Q:
+        if _SM in (100, 103):
+            phases.update(
+                {
+                    "THD prefill over ragged K/V": _thd(reqs, _full(reqs), d, dtype),
+                    "THD prefill over ragged K/V at independent origins": _thd(reqs, _full(reqs)[::-1], d, dtype, gaps=(3, 5, 2, 1, 4)),
+                    "chunked THD prefill over ragged K/V": _thd(reqs, [(0, 0, 300), (1, 0, 200), (0, 300, n), (2, 0, 64)], d, dtype),
+                    "THD decode over ragged K/V": _thd(reqs, _paged_decode(reqs), d, dtype),
+                }
+            )
         phases.update(
             {
                 "THD prefill over paged K/V": _thd(reqs, _full(reqs), d, dtype, page=16),
@@ -2685,12 +2791,73 @@ def test_fp8_kv_token_head_scales_phases_agree(d, kv_dtype):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in TH_KV_DIMS or not THD_Q, reason="the class takes FP8 K/V and THD queries on SM90 / SM100 / SM103")
+@pytest.mark.skipif(_SM != 90 or not THD_Q, reason="SM90's class takes FP8 K/V and THD queries; SM100 / SM103 serve ragged K/V scales")
 def test_fp8_kv_token_head_scales_ragged_kv_refused():
-    """Per-key scales address keys through the page table or the dense (batch, row) view: ragged K / V are refused."""
+    """SM90 addresses per-key scales through the page table or the dense (batch, row) view: ragged K / V are refused."""
     reqs = _th_problem(128)
     with pytest.raises(Exception, match="descale_k / descale_v"):
         _thd(reqs, _full(reqs), 128, torch.bfloat16)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM100 / SM103")
+@pytest.mark.parametrize("case", ["own_offsets", "no_offsets"])
+def test_fp8_kv_token_head_scales_ragged_kv_need_kv_offsets(case, monkeypatch):
+    """Over ragged K / V the scales sit at K's / V's token rows, so each must carry its port's ragged offset tensor: a scale
+    tensor with its own offset tensor, or with none, is refused."""
+    real = _ragged
+
+    def ragged(g, x, rows, starts, vp, share=None):
+        if share is None or case == "own_offsets":
+            return real(g, x, rows, starts, vp)
+        return share
+
+    monkeypatch.setattr(sys.modules[__name__], "_ragged", ragged)
+    reqs = _th_problem(128)
+    with pytest.raises(Exception, match="ragged offset"):
+        _thd(reqs, _full(reqs), 128, torch.bfloat16)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM100 / SM103")
+@pytest.mark.parametrize("port", [0, 1], ids=["descale_k", "descale_v"])
+def test_fp8_kv_token_head_scales_ragged_kv_undersized_refused(port):
+    """A ragged scale buffer holding fewer tokens than its K / V buffer is refused at execute: the kernel reads scales at
+    K's / V's token rows."""
+    reqs = _th_problem(128)
+    run = _thd(reqs, _full(reqs), 128, torch.bfloat16)
+    scales = [n for n, t in run.vp.items() if t.dtype == torch.float32 and t.dim() == 3 and t.shape[-1] == 1]
+    assert len(scales) == 2
+    run.vp[scales[port]] = run.vp[scales[port]][:-64].clone()
+    with pytest.raises(ValueError, match="holds"):
+        run.launch()
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM100 / SM103")
+def test_fp8_kv_token_head_scales_ragged_kv_bound_stride_refused():
+    """K / V declared with twice their row as token stride but bound compact are refused at execute: the scale rows follow
+    the declared token units, which the bound buffer no longer has, and its scales would be counted on the wrong rows."""
+    reqs = _th_problem(128)
+    run = _thd(reqs, _full(reqs), 128, torch.bfloat16, kv_pitch=2)
+    with pytest.raises(ValueError, match="token stride"):
+        run.launch()
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM100 / SM103")
+def test_fp8_kv_token_head_scales_ragged_kv_singleton_axis_pitch_refused():
+    """A (B, H, 1, D) K view whose token stride is twice the declared one is refused at execute: its sequence axis is
+    one, but the binder still addresses several rows of the buffer by that stride, and the scales by the declared one."""
+    reqs = _th_problem(128)
+    run = _thd(reqs, _full(reqs), 128, torch.bfloat16)
+    k = next(n for n, t in run.vp.items() if t.dtype == torch.float8_e4m3fn)
+    store, b = run.vp[k], len(reqs)
+    assert b >= 3 and store.shape[0] >= b
+    t = store.shape[1] * store.shape[2]
+    run.vp[k] = store.as_strided((b, store.shape[1], 1, store.shape[2]), (t, store.shape[2], 2 * t, 1))
+    with pytest.raises(ValueError, match="token stride"):
+        run.launch()
 
 
 @pytest.mark.L0

@@ -309,7 +309,7 @@ def dot_do_o_kernel(
             (dq_sem_ptr + (batch * H + head) * num_q_tiles + q_block).store(cutlass.Int32(0))
 
 
-dot_do_o_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+dot_do_o_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -725,7 +725,7 @@ def dkv_reduce_kernel(
                 )
 
 
-dkv_reduce_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+dkv_reduce_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -1021,7 +1021,7 @@ def fold_quant_kernel(
     _fold_quant_set(ws, out, descale, scale, amax, D, group, out_dtype, row_limit, bidx, n_ctas, n_items, out_meta, out_origins, out_origin_row)
 
 
-fold_quant_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+fold_quant_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -1080,7 +1080,7 @@ def fold_quant_pair_kernel(
         )
 
 
-fold_quant_pair_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+fold_quant_pair_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -1234,7 +1234,7 @@ def dsink_kernel(
         (dsink.iterator.raw_ptr() + head).store(-acc)
 
 
-dsink_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+dsink_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

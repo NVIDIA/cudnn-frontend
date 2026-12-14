@@ -119,7 +119,7 @@ _PROBE_SRC = textwrap.dedent('''
             st_global(mSfOut.iterator.toint() + lane64 * cutlass.Int64(4), sf, cutlass.Int32)  # the byte each lane used, for the oracle
 
 
-    probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    probe.set_name_prefix("cudnn")
 
 
     @cute.jit

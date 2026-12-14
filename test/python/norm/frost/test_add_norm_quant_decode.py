@@ -112,7 +112,7 @@ pytestmark = [pytest.mark.L0]
 
 I16, I32, F32 = torch.int16, torch.int32, torch.float32
 ROWS = (1, 2, 3, 4, 8, 16, 17, 24, 32, 64, 128, 129, 160, 1024)
-SYMBOL = "cudnn_kernel_frost_add_rms_norm_quant_"
+SYMBOL = "cudnn_kernel_cutlass_frost_add_rms_norm_quant_"
 
 
 def _cfg(form="add-bf16-e4m3", arm=(None, None), hidden=HIDDEN, eps=EPS):

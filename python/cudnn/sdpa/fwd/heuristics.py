@@ -298,6 +298,11 @@ _SM120_THD_PACK_MAX_SQ = 64
 _SM120_THD_PACK_MIN_UNITS = 64
 # SM120 THD over paged KV, wide D_v < D_qk heads: the query length up to which the 64-row tile holds every query (_sm120_prefers_tile_m_64).
 _SM120_THD_WIDE_SHORT_TILE_M = 64
+# SM120 half dense MHA prefill (_sm120_priced_tiles): choose_split_kv prices every (tile, split) of the general tile and the
+# cheapest leads. Prices are in the time of one 128 x 128 KV tile; a CTA costs nothing beyond its KV loop.
+_SM120_KV_TILE_PRICE = {(64, 64): 0.31, (64, 128): 0.57, (128, 64): 0.52, (128, 128): 1.0}
+_SM120_COMBINE_LAUNCH = 0.2
+_SM120_COMBINE_PER_PARTIAL = 0.02
 # (D_qk, D_v) widths that take it: the general tile's D_v < D_qk pairs the study timed; padded widths run other bodies.
 _SM120_THD_WIDE_SHORT_WIDTHS = ((192, 128), (256, 128))
 # SM80 (A100, 108 SMs), half d128 dense causal graphs on the adapter's 128-row query tile: the model sees that
@@ -428,7 +433,7 @@ def split_kv_candidates(*, sm_count: int, kv_tiles: int, min_tiles: Optional[int
     return out
 
 
-def choose_split_kv(
+def split_kv_choice(
     *,
     q_tiles: int,
     heads_q: int,
@@ -447,8 +452,8 @@ def choose_split_kv(
     combine_cost: Optional[float] = None,
     ctas_per_sm: int = 1,
     combine_launch: float = 0.0,
-) -> int:
-    """How many KV chunks to cut each Q tile into; 1 = do not split.
+) -> Tuple[int, float]:
+    """How many KV chunks to cut each Q tile into (1 = do not split), and what the model prices that launch at, in KV tiles.
 
     A prefill launch is ``q_tiles * heads_q * batch`` independent tiles, each
     walking the whole KV loop.  When that product is below the SM count the chip
@@ -528,7 +533,7 @@ def choose_split_kv(
     ``combine_launch`` is what any split pays once for its combine being a second
     kernel, in KV tiles (_SM100_DECODE_SPLIT); 0 leaves the fitted machines as they were.
 
-    Returns 1 when there is nothing to split or nothing beats not splitting.
+    The split is 1 when there is nothing to split or nothing beats not splitting.
     ``candidates`` defaults to :func:`split_kv_candidates` for the device.
     """
     cta_cost = _SPLIT_KV_CTA_COST if cta_cost is None else cta_cost
@@ -537,9 +542,11 @@ def choose_split_kv(
     if unsplit_launch is None:
         unsplit_launch = split_launch
     if min(*split_launch, *unsplit_launch, batch, sm_count) <= 0:
-        return 1
+        return 1, 0.0
+    unsplit_ctas = unsplit_launch.q_tiles * unsplit_launch.heads_q * batch * unsplit_launch.ctas_per_tile
+    unsplit_cost = _ceil_div(unsplit_ctas, sm_count * max(1, ctas_per_sm)) * (unsplit_launch.kv_tiles + cta_cost)
     if kv_tiles <= 1:
-        return 1
+        return 1, unsplit_cost
     if candidates is None:
         candidates = split_kv_candidates(sm_count=sm_count, kv_tiles=kv_tiles, min_tiles=min_tiles)
     # The combine reads every partial of every output row, so its grid is sized
@@ -570,7 +577,12 @@ def choose_split_kv(
             cost += split * serial_combine_cost
         if best_cost is None or cost < best_cost:
             best_split, best_cost = split, cost
-    return best_split
+    return best_split, unsplit_cost if best_cost is None else best_cost
+
+
+def choose_split_kv(**kwargs) -> int:
+    """The split of :func:`split_kv_choice`."""
+    return split_kv_choice(**kwargs)[0]
 
 
 # --- KV split on the d256 decode tile (see choose_decode_tile_split_kv) ------
@@ -1416,11 +1428,57 @@ def _sm120_prefers_tile_m_64(facts) -> bool:
     return fine
 
 
+def _sm120_priced_tiles(caps: Capabilities, facts) -> bool:
+    """A dense MHA half prefill at D64 / D128, unmasked or bottom-right causal: the graphs the tile prices were fitted on."""
+    return (
+        caps.sm_lo == 120
+        and not (facts.is_fp8 or facts.is_mxfp8 or facts.thd or facts.has_paged_kv or facts.padded)
+        and not (facts.has_sink or facts.has_bias or facts.window_left is not None or facts.right_band_widening)
+        and facts.h_q == facts.h_kv
+        and facts.d_qk == facts.d_v
+        and facts.d_qk in (64, 128)
+        and (not facts.causal or facts.bottom_right)
+        and bool(facts.device_sm_count)
+    )
+
+
+def _sm120_split_model(tile_m: int, tile_n: int) -> dict:
+    """choose_split_kv's constants for one general tile, in KV tiles of that tile. The serial combine stays in KV tiles of
+    the tile: it was measured to scale with the tile."""
+    price = _SM120_KV_TILE_PRICE[tile_m, tile_n]
+    return dict(
+        min_tiles=_SM120_SPLIT_KV_MIN_TILES,
+        cta_cost=0.0,
+        combine_cost=_SM120_COMBINE_PER_PARTIAL / price,
+        combine_floor=_SM120_COMBINE_PER_PARTIAL / price,
+        combine_launch=_SM120_COMBINE_LAUNCH / price,
+    )
+
+
+def _sm120_tile_cost(caps: Capabilities, facts, tile_m: int, tile_n: int) -> float:
+    """The tile's launch at its best split, in the time of one 128 x 128 KV tile."""
+    launch = _split_launch(caps, facts, tile_m, tile_n, None, 1)
+    _, cost = split_kv_choice(
+        q_tiles=launch.q_tiles,
+        heads_q=launch.heads_q,
+        batch=facts.b,
+        kv_tiles=launch.kv_tiles,
+        sm_count=facts.device_sm_count,
+        combine_rows=facts.s_q * facts.h_q * facts.b,
+        serial_combine=facts.s_q >= _SERIAL_COMBINE_MIN_SQ,
+        **_sm120_split_model(tile_m, tile_n),
+    )
+    return _SM120_KV_TILE_PRICE[tile_m, tile_n] * cost
+
+
 def _sm120_tiles(caps: Capabilities, facts) -> Tuple[int, int]:
     """(tile_m, tile_n) for the SM120 SDPA-forward prefill cell.
 
     A decode-shaped half graph (:func:`_sm120_decode_tile_m`) takes the decode
-    tile at its stage width (``config_sm120.decode_kv_stage``).
+    tile at its stage width (``config_sm120.decode_kv_stage``). A dense MHA half
+    graph (:func:`_sm120_priced_tiles`) takes the tile whose launch, at its own
+    best split, :func:`split_kv_choice` prices cheapest (``_SM120_KV_TILE_PRICE``).
+    The rule below covers every other graph.
 
     ``tile_m=64`` when the grid cannot fill the machine AND each CTA has enough
     KV tiles to amortize the extra Q-tile loop; a causal mask counts as a
@@ -1446,6 +1504,10 @@ def _sm120_tiles(caps: Capabilities, facts) -> Tuple[int, int]:
     decode_tile_m = _sm120_decode_tile_m(caps, facts)
     if decode_tile_m:
         return decode_tile_m, _sm120_decode_kv_stage(*_sm120_envelope(facts))
+    if _sm120_priced_tiles(caps, facts):
+        priced = [(m, n) for m, n in _SM120_KV_TILE_PRICE if m in caps.tile_ms and n in caps.tile_ns and _sm120_fits_smem(facts, m, n)]
+        if priced:
+            return min(priced, key=lambda tile: _sm120_tile_cost(caps, facts, *tile))
     preferred_tile_m = 64 if _sm120_prefers_tile_m_64(facts) else 128
     kv_order = kv_tile_preference(facts.d_qk, mxfp8=facts.is_mxfp8)
     # Prefer the selected query tile, then larger query tiles and faster KV tiles.
@@ -3159,8 +3221,10 @@ def _sm100_fp8_window_split_pack(caps: Capabilities, facts, cga: Optional[int]) 
     return _swa_kv_tiles(facts, token_span=tokens, tile_n=128) <= SM100_FP8_WINDOW_UNSPLIT_MAX_TILES and _split_points(caps, facts, 128, 128, cga, g)[0] > 1
 
 
-def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int], pack_g: int = 1, cga: Optional[int] = None) -> dict:
+def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int], pack_g: int = 1, cga: Optional[int] = None, tile_n: Optional[int] = None) -> dict:
     """The constants choose_split_kv takes in place of the shared (SM100-fitted) ones, for the machines fitted on their own."""
+    if _sm120_priced_tiles(caps, facts) and pack_g == 1 and (tile_m, tile_n) in _SM120_KV_TILE_PRICE:
+        return _sm120_split_model(tile_m, tile_n)
     if caps.sm_lo == 120 and not (caps.is_fp8 or caps.is_mxfp8):
         units = facts.b * (facts.h_q // pack_g) * _ceil_div(facts.s_q * pack_g, tile_m or 128)
         if _sm120_paged_thd_split(caps, facts, tile_m) and units <= _SM120_PAGED_THD_SPLIT_MAX_WAVES * (facts.device_sm_count or 0):
@@ -3612,7 +3676,7 @@ def _split_points(
     unsplit_pack_g = None
     if unsplit_knobs is not None:
         unsplit_pack_g = _pack_gqa_group(caps, facts, unsplit_knobs.tile_m, unsplit_knobs.pack_gqa)
-    overrides = _split_model_overrides(caps, facts, tile_m, pack_g, cga)
+    overrides = _split_model_overrides(caps, facts, tile_m, pack_g, cga, tile_n)
     if _sm100_fp8_swap_ab_split(caps, facts, cga, pack_g):
         # The swap-AB decode body keeps SM100_FP8_SWAP_AB_RESIDENT_CTAS CTAs per SM.
         overrides["ctas_per_sm"] = SM100_FP8_SWAP_AB_RESIDENT_CTAS
@@ -4884,9 +4948,12 @@ def fused_selected(facts, knobs: SdpaFwdKnobs, implementation: Optional[str] = N
     from .kernels.sm100.d256_f16_swap_ab.contract import cluster_reduce_decline
     from .kernels.sm100.half_flavor_contract import padded_shape
     from .kernels.sm100.d128_f16_single_q.contract import NAME as SINGLE_Q
+    from .kernels.sm100.d128_fp8_swap_ab.contract import NAME as FP8_SWAP_AB
 
     if implementation == SINGLE_Q:
         return _fused_single_q_selected(facts, knobs)
+    if implementation == FP8_SWAP_AB:
+        return False  # the FP8 swap-AB tile reduces in the launch by an explicit CLUSTER_K_REDUCE knob only
     split = int(knobs.split_kv or 1)
     sm_count = int(facts.device_sm_count or 0)
     if split < 2 or sm_count <= 0 or knobs.tile_m is None or not (knobs.pack_gqa and facts.h_kv):
@@ -5200,6 +5267,11 @@ def _recommend_sm100_implementation(kind, facts, offered, select_geometry, *, po
         policy_facts = replace(
             policy_facts, kv_block_descale_k_t=None, kv_block_descale_v_t=None, kv_block_descale_v_swizzled=False, kv_dtype=data_type.FP8_E4M3
         )
+    small_pages = facts.has_paged_kv and 0 < facts.page_size < 8
+    if small_pages:
+        # Pages below one TMA box: the policy generates the knob sets of 8-key pages; only implementations with a gather stage
+        # (Capabilities.small_pages) admit the real facts below.
+        policy_facts = replace(policy_facts, page_size=8)
     if mismatch(policy.capabilities, policy_facts) is not None:
         return []
     sets = (
@@ -5208,11 +5280,11 @@ def _recommend_sm100_implementation(kind, facts, offered, select_geometry, *, po
         else [_fallback_knobs(policy, policy_facts)]
     )
     by_name = {s.name: s for s in ENGINE_SPECS}
-    out = []
-    for knobs in sets:
+
+    def resolve(knobs):
         if mismatch(policy.capabilities, policy_facts, knobs) is not None:
             if knobs.split_kv != 1 or launch_grid_mismatch(policy.capabilities, policy_facts, knobs) is None:
-                continue
+                return None
             knobs = next(
                 (
                     lpt
@@ -5222,21 +5294,28 @@ def _recommend_sm100_implementation(kind, facts, offered, select_geometry, *, po
                 None,
             )
             if knobs is None:
-                continue
+                return None
         geometry = select_geometry(facts, knobs)
         engine_id = offered.get(geometry.implementation)
         if engine_id is None:
-            continue
+            return None
         resolved = geometry.canonical_knobs(knobs)
         if mismatch(by_name[geometry.implementation].capabilities, facts, resolved) is not None:
-            continue
+            return None
         if True in by_name[geometry.implementation].capabilities.cluster_reduces and fused_selected(facts, resolved, geometry.implementation):
             # Same set, same split; only the launch count differs. Honoured or never listed: the row re-checks the marked set.
             fused = replace(resolved, cluster_reduce=True)
             if mismatch(by_name[geometry.implementation].capabilities, facts, fused) is None:
                 resolved = fused
-        plan = PlanConfig(engine_id, resolved)
-        if plan not in out:
+        return PlanConfig(engine_id, resolved)
+
+    out = []
+    for knobs in sets:
+        plan = resolve(knobs)
+        if plan is None and small_pages and knobs.cga not in (None, 1):
+            # Only one-CTA bodies gather small pages: a cluster's knob set falls back to its one-CTA twin.
+            plan = resolve(replace(knobs, cga=1))
+        if plan is not None and plan not in out:
             out.append(plan)
     return out
 

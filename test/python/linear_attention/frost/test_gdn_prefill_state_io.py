@@ -347,7 +347,7 @@ _PROBE_SRC = textwrap.dedent('''
                 nvvm.tcgen05_wait("load")
 
 
-    probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    probe.set_name_prefix("cudnn")
 
 
     @cute.jit

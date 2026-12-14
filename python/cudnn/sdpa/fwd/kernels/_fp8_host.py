@@ -69,6 +69,11 @@ def host(
     table_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64]],
     thd_origin_ptrs: Optional[tuple] = None,
     thd_origin_specs: cutlass.Constexpr = None,
+    # In-launch split reduction (the native binder fills these only for a fused split plan): the caller's final O / Stats.
+    final_o_ptr: Optional[cute.Pointer] = None,
+    final_lse_ptr: Optional[cute.Pointer] = None,
+    final_o_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
+    final_lse_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
     # The prepared binder requires the runtime stream slot to remain last.
     stream: _cuda_driver.CUstream = None,
 ) -> None:
@@ -161,6 +166,8 @@ def host(
         kernel_kwargs.update(o_partial_f32=o_partial_f32)
     if cutlass.const_expr(paged):
         kernel_kwargs.update(block_table_tensor=block_table_tensor, block_table_v_tensor=block_table_v_tensor, paged_hnd_prepared=paged_hnd)
+    if cutlass.const_expr(final_o_ptr is not None):
+        kernel_kwargs.update(final_o_ptr=final_o_ptr, final_lse_ptr=final_lse_ptr, final_o_strides=final_o_strides, final_lse_strides=final_lse_strides)
     kernel_host(
         *args,
         scale_softmax_log2,
@@ -205,10 +212,14 @@ def compile_host(
     sfo_geometry=None,
     amax_prescaled=False,
     thd_origin_specs=None,
+    cluster_combine=False,
+    has_final_lse=False,
 ):
     # None means this specialization cannot be identified for reuse.
     if cache_key is not None and amax_prescaled:
         cache_key = f"{cache_key}:amax_prescaled"
+    if cluster_combine and cfg.SPLIT_KV < 2:
+        raise ValueError("cluster_combine reduces split-KV partials")
     if cfg.SPLIT_KV > 1 and not has_lse:
         raise ValueError("prepared FP8 split-KV requires partial LSE")
     gmem = cute.AddressSpace.gmem
@@ -285,6 +296,10 @@ def compile_host(
             else None
         ),
         thd_origin_specs=thd_origin_specs,
+        final_o_ptr=P(output_dtype, 2) if cluster_combine else None,
+        final_lse_ptr=P(cutlass.Float32, 4) if cluster_combine and has_final_lse else None,
+        final_o_strides=i64_3,
+        final_lse_strides=i64_3,
         stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
         options="--enable-tvm-ffi",
         cache_key=cache_key,

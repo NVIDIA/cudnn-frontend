@@ -11,7 +11,7 @@ import torch
 import cudnn
 from cudnn.linear_attention.ops import kimi_delta_attention
 
-from linear_attention.test_la import Backend, CUDNN_DTYPE, LEAF_NAMES, assert_bwd_parity, frost_la_unavailable, make_case, thd_tensors
+from linear_attention.test_la import Backend, CUDNN_DTYPE, LEAF_NAMES, assert_bwd_parity, assert_fwd_parity, frost_la_unavailable, make_case, thd_tensors
 
 requirement_error = frost_la_unavailable()
 if requirement_error:
@@ -236,3 +236,40 @@ def test_kda_backward_only_changed_input_replay(dim, dtype, optional, length):
     finally:
         torch.cuda.synchronize()
         graph.reset()
+
+
+@pytest.mark.parametrize("dim", [64, 128])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("regime", ["normal", "big_key", "steep_gate"])
+def test_kda_steep_decay_fast_scan_parity(dim, dtype, regime):
+    """Unnormalized KDA forward/backward matches FP64 across normal, large-key, and steep-gate chunks."""
+    case = make_case("kda", dtype, T=65, H=2, K=dim, V=dim, seed=421)
+    if regime == "big_key":
+        # Push a single key channel past the warp-wide exponent threshold to trigger the exact fallback.
+        case.k[0, 3, 0, dim - 1] = 2048.0 if dtype == torch.float16 else 1e4
+    elif regime == "steep_gate":
+        case.gates["g"][0, :, 1, 0] = -12.0 if dtype == torch.bfloat16 else -2.5
+    assert_bwd_parity(Backend("frost"), case, l2norm=False)
+
+
+@pytest.mark.parametrize("dim", [64, 128])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_kda_steep_decay_fast_scan_key_dependent_fallback(dim, dtype):
+    """Discriminator for the key-dependent threshold: log2 prefix sits above the dtype floor
+    (-120 bf16 / -14 fp16) but below ``log2(|k|) - limit`` (-113 bf16 / -4 fp16), so dropping
+    the key scan misses the exact fallback and overflows K_inv."""
+    case = make_case("kda", dtype, T=32, H=2, K=dim, V=dim, seed=422)
+    case.q.zero_()
+    case.k.zero_()
+    case.v.fill_(1.0)
+    case.gates["g"].zero_()
+    case.q[..., -1] = 1.0
+    if dtype == torch.bfloat16:
+        case.k[:, 15::16, :, -1] = 16384.0
+        case.gates["beta"].fill_(2.0**-14)
+        case.gates["g"][..., -1] = -115.0 * math.log(2.0) / 16.0
+    else:
+        case.k[:, 15::16, :, -1] = 2048.0
+        case.gates["beta"].fill_(2.0**-11)
+        case.gates["g"][..., -1] = -7.0 * math.log(2.0) / 16.0
+    assert_fwd_parity(Backend("frost"), case, l2norm=False)
