@@ -40,19 +40,19 @@ from ._block_scaled import BLOCK_SCALED_PRECISION_NAMES
 
 
 def _check_score_arch(api: APIBase) -> None:
-    major, _ = torch.cuda.get_device_capability()
+    major, _ = device_capability(api.q_desc.device)
     api._runtime_error_if(
         major != 9 and not has_tcgen05(major),
         f"{type(api).__name__} requires SM90 or SM100+ compute capability with tcgen05 (not cc 12.x), found SM{major}",
     )
     # This also rejects capabilities without an architecture-specific compiler target (for example SM110).
-    gpu_arch_flag()
+    gpu_arch_flag(api.q_desc.device)
 
 
 def _check_sm100_bf16_indexer_tile(api: APIBase, q_desc, k_desc, is_thd: bool) -> None:
     """The SM100 BF16 indexer kernel packs 128 // H tokens per 128-row tile: head groups 4..64, and a head dim
     whose Q tile plus two K blocks fit shared memory (SM90 runs its own kernel)."""
-    major, _ = torch.cuda.get_device_capability()
+    major, _ = device_capability(q_desc.device)
     if major == 9:
         return
     from cudnn.deepseek_sparse_attention.indexer_forward._support import SUPPORTED_QHEAD_PER_KV_HEAD_BF16
@@ -935,7 +935,7 @@ def _check_dense_thd_plan(api: APIBase) -> None:
         api.max_seqlen_k != out_k,
         f"{name}: max_seqlen_k ({api.max_seqlen_k}) must equal sample_out.shape[1] ({out_k})",
     )
-    major, _ = torch.cuda.get_device_capability()
+    major, _ = device_capability(api.q_desc.device)
     api._not_implemented_error_if(major == 9, _SM90_THD_DECLINE.format(name=name))
 
 

@@ -152,13 +152,13 @@ class IndexerForward(APIBase):
             f"Out seqlen_k dim ({s_k_padded_from_out}) must cover logical K length ({s_k})",
         )
 
-        major = device_major()
+        major = device_capability(self.q_desc.device)[0]
         self._runtime_error_if(
             not has_tcgen05(major),
             f"IndexerForward requires SM100+ compute capability with tcgen05 (not cc 12.x), found SM{major}",
         )
         # This also rejects capabilities without an architecture-specific compiler target (for example SM110).
-        gpu_arch_flag()
+        gpu_arch_flag(self.q_desc.device)
 
         self.batch_size = b
         self.s_q = s_q
