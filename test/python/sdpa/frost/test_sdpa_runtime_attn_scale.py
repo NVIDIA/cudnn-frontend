@@ -30,7 +30,7 @@ CASES = (
     ("bwd", "sdpa_bwd_sm100_d128_accumulation", (100, 103, 107), 128, "-0"),
     ("bwd", "sdpa_bwd_sm107_d256_f16_4x1", (107,), 256, ""),
     ("bwd", "sdpa_bwd_sm107_d512", (107,), 512, ""),
-    ("bwd", "sdpa_bwd_sm120_f16_two_subgroup", (120,), 128, ""),
+    ("bwd", "sdpa_bwd_sm120_f16_two_subgroup", (120,), 128, "-0"),
     ("bwd", "sdpa_bwd_sm89_f16_d64", (89,), 64, ""),
     ("bwd", "sdpa_bwd_sm80_f16_two_subgroup", (80,), 128, ""),
 )

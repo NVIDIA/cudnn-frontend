@@ -1723,6 +1723,7 @@ def _sm100_d128_mxfp8_spec() -> EngineSpec:
             bottom_right=True,  # S_q == S_kv only (declaration check): the bottom-right diagonal is the top-left one
             deterministic=True,
             decode=False,
+            dynamic_scale=False,  # attn_scale is folded into the compiled kernel constants (geometry.py)
             layouts=frozenset({"dense_flex"}),
             declaration_check=_sm100_d128_mxfp8_declaration_mismatch,
             band=band.BandSupport.from_legacy_flags(causal=True, bottom_right=True),

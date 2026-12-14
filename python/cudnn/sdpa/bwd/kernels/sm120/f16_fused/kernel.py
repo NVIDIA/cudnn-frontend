@@ -338,7 +338,8 @@ class SM120FusedMultiHeadAttentionFP16Backward:
         signed_scale: bool = False,
     ):
         self.in_dtype = in_dtype
-        # attn_scale may be <= 0 (a runtime or non-positive one): scale before masking so a masked logit stays -inf.
+        # attn_scale may be <= 0: exp2 reads the unmasked logit and the mask selects 0 after it (a masked -inf times a
+        # negative scale is +inf). Unmasked lanes run the positive variant's arithmetic.
         self.signed_scale = bool(signed_scale)
         # causal mask
         self.is_causal = is_causal
@@ -927,10 +928,7 @@ class SM120FusedMultiHeadAttentionFP16Backward:
                         s2 = acc_s[off + 2]
                         s3 = acc_s[off + 3]
                         if cutlass.const_expr(self.signed_scale):
-                            s0 = s0 * softmax_scale_log2
-                            s1 = s1 * softmax_scale_log2
-                            s2 = s2 * softmax_scale_log2
-                            s3 = s3 * softmax_scale_log2
+                            u0, u1, u2, u3 = s0, s1, s2, s3
                         if cutlass.const_expr(self.is_causal):
                             if do_mask_causal:
                                 hi0 = r0 + diag_off + self.right_slack
@@ -970,6 +968,9 @@ class SM120FusedMultiHeadAttentionFP16Backward:
                             if kv_a1 >= S_KV:
                                 s1 = neg_inf
                                 s3 = neg_inf
+                        if cutlass.const_expr(self.signed_scale):
+                            k0, k1, k2, k3 = s0 != neg_inf, s1 != neg_inf, s2 != neg_inf, s3 != neg_inf
+                            s0, s1, s2, s3 = u0, u1, u2, u3
                         lse0 = lse_r[row_blk * 2 + 0]
                         lse8 = lse_r[row_blk * 2 + 1]
                         if cutlass.const_expr(self.bias_present):
@@ -991,26 +992,21 @@ class SM120FusedMultiHeadAttentionFP16Backward:
                             b01 = (bias_ptr + bias_row0 + bias_k1).load().to(cutlass.Float32) * cutlass.Float32(_LOG2E)
                             b80 = (bias_ptr + bias_row8 + bias_k0).load().to(cutlass.Float32) * cutlass.Float32(_LOG2E)
                             b81 = (bias_ptr + bias_row8 + bias_k1).load().to(cutlass.Float32) * cutlass.Float32(_LOG2E)
-                            if cutlass.const_expr(self.signed_scale):
-                                p0 = cute.math.exp2(s0 + b00 - lse0, fastmath=True)
-                                p1 = cute.math.exp2(s1 + b01 - lse0, fastmath=True)
-                                p2 = cute.math.exp2(s2 + b80 - lse8, fastmath=True)
-                                p3 = cute.math.exp2(s3 + b81 - lse8, fastmath=True)
-                            else:
-                                p0 = cute.math.exp2(s0 * softmax_scale_log2 + b00 - lse0, fastmath=True)
-                                p1 = cute.math.exp2(s1 * softmax_scale_log2 + b01 - lse0, fastmath=True)
-                                p2 = cute.math.exp2(s2 * softmax_scale_log2 + b80 - lse8, fastmath=True)
-                                p3 = cute.math.exp2(s3 * softmax_scale_log2 + b81 - lse8, fastmath=True)
-                        elif cutlass.const_expr(self.signed_scale):
-                            p0 = cute.math.exp2(s0 - lse0, fastmath=True)
-                            p1 = cute.math.exp2(s1 - lse0, fastmath=True)
-                            p2 = cute.math.exp2(s2 - lse8, fastmath=True)
-                            p3 = cute.math.exp2(s3 - lse8, fastmath=True)
+                            p0 = cute.math.exp2(s0 * softmax_scale_log2 + b00 - lse0, fastmath=True)
+                            p1 = cute.math.exp2(s1 * softmax_scale_log2 + b01 - lse0, fastmath=True)
+                            p2 = cute.math.exp2(s2 * softmax_scale_log2 + b80 - lse8, fastmath=True)
+                            p3 = cute.math.exp2(s3 * softmax_scale_log2 + b81 - lse8, fastmath=True)
                         else:
                             p0 = cute.math.exp2(s0 * softmax_scale_log2 - lse0, fastmath=True)
                             p1 = cute.math.exp2(s1 * softmax_scale_log2 - lse0, fastmath=True)
                             p2 = cute.math.exp2(s2 * softmax_scale_log2 - lse8, fastmath=True)
                             p3 = cute.math.exp2(s3 * softmax_scale_log2 - lse8, fastmath=True)
+                        if cutlass.const_expr(self.signed_scale):
+                            zero = cutlass.Float32(0.0).ir_value()
+                            p0 = cutlass.Float32(arith.select(k0.ir_value(), p0.ir_value(), zero))
+                            p1 = cutlass.Float32(arith.select(k1.ir_value(), p1.ir_value(), zero))
+                            p2 = cutlass.Float32(arith.select(k2.ir_value(), p2.ir_value(), zero))
+                            p3 = cutlass.Float32(arith.select(k3.ir_value(), p3.ir_value(), zero))
                         acc_s[off + 0] = p0
                         acc_s[off + 1] = p1
                         acc_s[off + 2] = p2
