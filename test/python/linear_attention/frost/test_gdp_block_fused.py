@@ -137,6 +137,15 @@ def test_typed_declines_name_the_operand(case):
         host_check(positional, keyword)
 
 
+def test_conv_state_slots_must_not_share_rows():
+    positional, keyword = operands(slots=4)
+    conv = entry.conv_channels(6)
+    shared = torch.zeros(6, conv, dtype=torch.bfloat16).unfold(0, 3, 1).permute(0, 2, 1)  # slot i is rows i, i + 1, i + 2
+    assert tuple(shared.shape) == (4, 3, conv)
+    with pytest.raises(ValueError, match="conv_state"):
+        host_check(positional, {**keyword, "conv_state": shared})
+
+
 def test_a_written_buffer_must_not_overlap_another_operand():
     positional, keyword = operands()
     row, width = entry.row_channels(6), 6 * V
@@ -166,8 +175,9 @@ def test_an_operand_that_requires_grad_is_declined():
 def test_every_operand_lives_on_the_entry_device_and_a_cpu_call_is_declined():
     positional, keyword = operands()
     block = entry.GdpBlockFused("cpu", 6)
-    with pytest.raises(NotImplementedError, match="CUDA tensors only"):
-        block(*(positional[n] for n in NAMES), **keyword)
+    for _ in range(20):  # every call, not only the first of a shape
+        with pytest.raises(NotImplementedError, match="CUDA tensors only"):
+            block(*(positional[n] for n in NAMES), **keyword)
     with pytest.raises(NotImplementedError, match="compute capability"):
         entry.check_support(6, *(positional[n] for n in NAMES), *(keyword[n] for n in SLOT_NAMES), device_cc=(9, 0))
     if torch.cuda.is_available():
@@ -407,29 +417,50 @@ def test_the_slot_guards_reach_the_output():
     assert bool(torch.isnan(twice[:16].float()).all()) and bits_equal(twice[16:], one[:8])
 
 
-def test_rows_outside_every_sequence_are_nan_and_far_offsets_read_no_slot():
+@pytest.mark.parametrize(
+    "cu, exact, nan",
+    (
+        ([0, 5, 8], (0, 1), (8, 10)),  # the last two rows belong to no sequence
+        ([1 << 30, 5, 10], (1,), (0, 5)),  # the first sequence starts far behind the rows
+        ([-(1 << 30), 5, 10], (1,), (0, 5)),  # and far in front of them
+        ([-(1 << 31)] * 3, (), (0, 10)),
+        ([0, 5, -(1 << 31)], (0,), (5, 10)),  # a length that wraps
+        ([0, 5, (1 << 31) - 1], (0,), (5, 10)),
+    ),
+)
+def test_offsets_that_do_not_partition_the_rows_give_nan_rows_and_touch_nothing_else(cu, exact, nan):
     device = served_device()
-    model = Model(6, 3, device)
+    model = Model(6, 4, device)
     x = model.rows(60, 21)
-    one = model.cuts(x, [(0, 60)], 2)
-    model.call(torch.cat([x[:20], x[:20]]), [20, 20], [0, 1], [0, 0])
-    rows = torch.cat([x[20:25], x[20:25]])
+    one = model.cuts(x, [(0, 60)], 3)
+    model.call(torch.cat([x[:20], x[:20]]), [20, 20], [0, 1], [0, 0])  # the slots are in use: the taps come from them
+    untouched = {name: getattr(model, name)[2].clone() for name in ("state", "open_chunk", "conv_state")}
+    out = torch.empty(10, 6 * V, dtype=torch.bfloat16, device=device)
+    model.block(
+        torch.cat([x[20:25], x[20:25]]), torch.tensor(cu, dtype=torch.int32, device=device), *model.weights, state=model.state, open_chunk=model.open_chunk,
+        conv_state=model.conv_state, state_indices=torch.tensor([0, 1], dtype=torch.int32, device=device), positions=torch.tensor([20, 20], dtype=torch.int64, device=device), out=out,
+    )  # fmt: skip
+    torch.cuda.synchronize()
+    assert bool(torch.isnan(out[nan[0] : nan[1]].float()).all())
+    for i in exact:
+        n = cu[i + 1] - cu[i]
+        assert bits_equal(out[cu[i] : cu[i + 1]], one[20 : 20 + n]), i
+        # the sequence goes on from its slot
+        assert bits_equal(model.call(x[20 + n : 40], [20 - n], [i], [20 + n]), one[20 + n : 40]), i
+    for name, before in untouched.items():
+        assert bits_equal(getattr(model, name)[2], before), name
+    # a slot whose sequence was refused starts again from position 0
+    assert bits_equal(model.call(torch.cat([x[:30], x[:30]]), [30, 30], [0, 1], [0, 0]), torch.cat([one[:30], one[:30]]))
 
-    def call(cu):
-        out = torch.empty(10, 6 * V, dtype=torch.bfloat16, device=device)
-        model.block(
-            rows, torch.tensor(cu, dtype=torch.int32, device=device), *model.weights, state=model.state, open_chunk=model.open_chunk, conv_state=model.conv_state,
-            state_indices=torch.tensor([0, 1], dtype=torch.int32, device=device), positions=torch.tensor([20, 20], dtype=torch.int64, device=device), out=out,
-        )  # fmt: skip
-        torch.cuda.synchronize()
-        return out
 
-    short = call([0, 5, 8])  # the offsets leave the last two rows to no sequence
-    assert bits_equal(short[:5], one[20:25]) and bits_equal(short[5:8], one[20:23])
-    assert bool(torch.isnan(short[8:].float()).all())
-    for cu in ([1 << 30, 5, 10], [-(1 << 30), 5, 10], [-(1 << 31)] * 3):  # offsets far outside the call's rows
-        assert bool(torch.isnan(call(cu)[:5].float()).all())
-    assert bits_equal(model.call(x[:30], [30], [2], [0]), one[:30])
+def test_two_token_calls_and_an_empty_sequence_keep_the_bytes():
+    device = served_device()
+    model = Model(6, 4, device)
+    x = model.rows(41, 25)
+    one = model.cuts(x, [(0, 41)], 3)
+    assert bits_equal(model.cuts(x, [(t, min(t + 2, 41)) for t in range(0, 41, 2)], 0), one)
+    packed = model.call(torch.cat([x[:5], x[:7]]), [5, 0, 7], [1, 0, 2], [0, 41, 0])
+    assert bits_equal(packed[:5], one[:5]) and bits_equal(packed[5:], one[:7])
 
 
 def test_an_operand_that_requires_grad_is_declined_on_a_replayed_signature():
@@ -440,6 +471,10 @@ def test_an_operand_that_requires_grad_is_declined_on_a_replayed_signature():
         model.call(x[t : t + 1], [1], [0], [t])
     weights = list(model.weights)
     weights[1] = weights[1].clone().requires_grad_(True)
+    from cudnn import cpp_launcher
+
+    if cpp_launcher.ENABLED and not cpp_launcher.VERIFY:  # the signature is replayed: the launcher holds its recording
+        assert any(type(state) is not int for state in entry.block_call.recordings.values())
     out = torch.empty(1, 6 * V, dtype=torch.bfloat16, device=device)
     with pytest.raises(NotImplementedError, match="requires grad"):
         model.block(
@@ -451,18 +486,20 @@ def test_an_operand_that_requires_grad_is_declined_on_a_replayed_signature():
 def test_a_declined_call_writes_no_slot():
     device = served_device()
     model = Model(6, 2, device)
-    x = model.rows(40, 15)
-    model.call(x[:20], [20], [1], [0])
+    x = model.rows(90, 15)
+    model.call(x[:70], [70], [1], [0])  # past a 64-token boundary: the pool row holds a state
     kept = {name: getattr(model, name).clone() for name in ("state", "open_chunk", "conv_state")}
-    with pytest.raises(ValueError, match="open_chunk"):  # the op's own check of the buffer's size
-        out = torch.empty(20, 6 * V, dtype=torch.bfloat16, device=device)
-        model.block(
-            x[20:], torch.tensor([0, 20], dtype=torch.int32, device=device), *model.weights, state=model.state, open_chunk=model.open_chunk[:, :-16],
-            conv_state=model.conv_state, state_indices=torch.tensor([1], dtype=torch.int32, device=device), positions=torch.tensor([20], dtype=torch.int64, device=device), out=out,
-        )  # fmt: skip
-    torch.cuda.synchronize()
-    for name, before in kept.items():
-        assert bits_equal(getattr(model, name), before), name
+    assert bool(kept["state"][1].abs().sum() > 0)
+    for position in (70, 0):  # at position 0 the restart kernel would zero the state row
+        with pytest.raises(ValueError, match="open_chunk"):  # the op's own check of the buffer's size
+            out = torch.empty(20, 6 * V, dtype=torch.bfloat16, device=device)
+            model.block(
+                x[70:], torch.tensor([0, 20], dtype=torch.int32, device=device), *model.weights, state=model.state, open_chunk=model.open_chunk[:, :-16],
+                conv_state=model.conv_state, state_indices=torch.tensor([1], dtype=torch.int32, device=device), positions=torch.tensor([position], dtype=torch.int64, device=device), out=out,
+            )  # fmt: skip
+        torch.cuda.synchronize()
+        for name, before in kept.items():
+            assert bits_equal(getattr(model, name), before), (name, position)
 
 
 def test_a_warm_call_reads_no_device_value_on_the_host():

@@ -350,9 +350,10 @@ def frost_gdp_block_conv_state(
     tidx = I32(cute.arch.thread_idx()[0])
     seq, cb, _ = cute.arch.block_idx()
     first = I32(mCu[seq])
-    length = I32(mCu[I32(seq) + I32(1)]) - first
+    bound = I32(mCu[I32(seq) + I32(1)])
+    length = bound - first
     slot = I64(mIdx[seq])
-    in_rows = (first >= I32(0)) and (length > I32(0)) and (first + length <= total)
+    in_rows = (first >= I32(0)) and (first < bound) and (bound <= total)  # on the offsets themselves: a difference can wrap
     if in_rows and (slot >= I64(0)) and (slot < I64(n_pool)):
         c0 = I32(cb) * I32(KEY_DIM) + tidx * I32(8)
         held = I64(mPos[seq]) > I64(0)

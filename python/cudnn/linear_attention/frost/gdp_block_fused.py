@@ -28,7 +28,8 @@ sequence and leaves the slot refused until a call at position 0.
 A call launches the prep kernel, the restart kernel, the recurrence (the op's slot forward, which allocates its output
 and workspace through torch as it always does), the convolution-state kernel and the norm kernel, on torch's current
 stream of the entry's device.  The five operand tensors between them are allocated per call through torch as well.  No
-slot is written before the host checks of the block and of the recurrence's slot operands pass.
+slot is written before the host checks of the block and of the recurrence's slot operands pass (a failure behind
+them, such as an allocation, can leave a position-0 sequence's ``state`` row zeroed).
 
 The whole call is one function of the C++ launcher (:mod:`cudnn.cpp_launcher`): once a signature (every operand's
 dtype, shape, strides and device, and the head count) has been called a few times, its later calls allocate and launch
@@ -111,9 +112,13 @@ def resolve_device(device):
 
 
 def _rows_ok(t, width: int) -> bool:
-    """Unit-stride rows of ``width`` elements that start 16 bytes apart or a multiple, and do not overlap."""
+    """Unit-stride rows of ``width`` elements that start 16 bytes apart or a multiple, and do not overlap: every
+    leading stride spans what lies below it."""
     step = ALIGN_BYTES // t.element_size()
-    return t.stride(-1) == 1 and all(stride % step == 0 and stride >= width for stride in t.stride()[:-1])
+    strides, spans = t.stride(), [width]
+    for extent in reversed(t.shape[1:-1]):
+        spans.insert(0, int(extent) * strides[len(strides) - 1 - len(spans)])
+    return strides[-1] == 1 and all(stride % step == 0 and stride >= span for stride, span in zip(strides[:-1], spans))
 
 
 def check_binding(
@@ -340,7 +345,8 @@ class GdpBlockFused:
         ``conv_state`` rows of the named slots are updated in place."""
         operands = (x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out)
         _refuse_grad(operands)  # here as well: a signature's later calls skip the checks of block_call
-        if self.device_index < 0:
-            return block_call(*operands, self.heads, self.device_index)
+        if self.device_index < 0:  # the typed declines without the launcher, which needs a CUDA device for its key
+            check_support(self.heads, *operands, device=self.device)
+            raise NotImplementedError(f"{NAME} serves CUDA tensors only; the entry was built for {self.device}")
         with device_context(self.device_index):
             return block_call(*operands, self.heads, self.device_index)

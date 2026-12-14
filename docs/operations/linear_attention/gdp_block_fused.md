@@ -78,15 +78,15 @@ assert torch.equal(torch.cat([head, tail]).view(torch.int16), whole.view(torch.i
 
 ## Slots
 
-A slot is one row of the three caller-owned buffers `state`, `open_chunk` and `conv_state`. The first two are the slot buffers of `gated_delta_product(..., call_invariant=True, state_indices=..., open_chunk=..., positions=...)`, with that op's layout, so a pool can be handed between the block and the op.
+A slot is one row of the three caller-owned buffers `state`, `open_chunk` and `conv_state`. The first two are the slot buffers of `gated_delta_product(..., call_invariant=True, state_indices=..., open_chunk=..., positions=...)`, with that op's layout. A sequence should stay with one of the two: the op does not maintain `conv_state`, so a sequence advanced through the op alone leaves the block's convolution rows behind.
 
 `positions[i]` is the number of tokens sequence `i` has consumed. At position 0 the sequence starts from a zero state and whatever its slot held is ignored. This differs from the op in one point: the block zeroes the slot's `state` row at position 0, where the op takes that row as the caller's initial state.
 
 The recurrence's guards apply to the block's output. A position that does not match the one the slot holds, a slot outside the pool, and a slot that two sequences of one call name give NaN rows of `out` for that sequence and leave the slot refused until a call at position 0. The other sequences of the call are not affected.
 
-`cu_seqlens` is read on the device, so the host does not check that it partitions the call's rows. Offsets that do not are safe and visible: nothing is read or written outside the operands, a sequence whose range leaves the call's rows is refused like a wrong position, and a row of `out` outside every sequence that lies inside the call's rows is NaN. Ranges that overlap each other are not detected.
+`cu_seqlens` is read on the device, as 32-bit offsets, so the host does not check that it partitions the call's rows. Offsets that do not are safe and visible: nothing is read or written outside the operands, a sequence whose range leaves the call's rows is refused like a wrong position, and a row of `out` outside every sequence that lies inside the call's rows is NaN. Ranges that overlap each other are not detected.
 
-No slot is written before the host checks of the block and of the recurrence's slot operands pass, so a call that raises leaves `state`, `open_chunk` and `conv_state` as they were.
+No slot is written before the host checks of the block and of the recurrence's slot operands pass, so a call that one of these checks refuses leaves `state`, `open_chunk` and `conv_state` as they were.
 
 ## How a call runs
 
