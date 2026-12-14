@@ -50,6 +50,15 @@ state to a private full-width buffer without exposing its storage or layout.
 `seq_idx` remains reserved and declines explicitly until a matching backend
 exists.
 
+`backend="auto"` runs inference on the [SE backend](#se-backend) whenever SE
+admits the call. That covers packed calls, and dense calls with channel-last
+storage, which are viewed as packed without a copy. A call is differentiable
+when any of `x`, `weight`, `bias` or `initial_states` requires grad. Such calls
+stay on the route described above. They use SE only for calls that route
+would reject: packed or stateful calls outside BF16 width-four SiLU, and
+deterministic calls with `bias`. Calls that SE does not admit run on the route
+described above.
+
 `final_states_out` must not share memory with `x`, `weight`, `bias`,
 `cu_seqlens`, or `initial_states`. The final state is written after the forward
 and the inputs are saved for backward, so an aliased output would corrupt them;
@@ -131,8 +140,7 @@ No Miles or FlashInfer installation is required.
 ## SE backend
 
 `causal_conv1d(..., backend="se")` selects the CuTe DSL SE implementation.
-It supports autograd and `torch.compile`; `backend="auto"` keeps its existing
-routing. CuTe DSL 4.8.0 or newer is required. SM107 additionally requires
+It supports autograd and `torch.compile`. CuTe DSL 4.8.0 or newer is required. SM107 additionally requires
 the DSL CUDA compiler version 13.4 or newer; the CUDA 12 compiler flavor
 declines before JIT compilation, regardless of the Torch runtime version.
 

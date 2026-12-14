@@ -198,10 +198,14 @@ def test_public_w_minus_one_state_matches_oracle_and_initial_gradient(
     torch.testing.assert_close(initial_states.grad.float(), reference_initial_states.grad, atol=5e-2, rtol=5e-2)
 
 
-def test_public_inference_separates_bf16_and_fp32_weight_plans() -> None:
+def test_public_inference_separates_bf16_and_fp32_weight_plans(monkeypatch) -> None:
     """A same-shape FP32 call must not reuse the preceding BF16 plan."""
 
     _require_native_route()
+    import importlib
+
+    # Keep the BF16 call on the native route, which ``auto`` would otherwise send to SE.
+    monkeypatch.setattr(importlib.import_module("cudnn.ops.causal_conv1d"), "_se_admits", lambda *args, **kwargs: False)
     from cudnn.ops.causal_conv1d import (
         _get_causal_conv1d_last_route,
         causal_conv1d,
