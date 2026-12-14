@@ -20,6 +20,7 @@ import torch
 import cuda.bindings.driver as cuda
 
 from cudnn.tensor_adapter import has_tcgen05
+from cudnn.deepseek_sparse_attention.utils.compiler import gpu_arch_flag
 from cudnn.deepseek_sparse_attention.utils.runtime import (
     device_capability,
     maybe_contiguous,
@@ -44,6 +45,8 @@ def _check_score_arch(api: APIBase) -> None:
         major != 9 and not has_tcgen05(major),
         f"{type(api).__name__} requires SM90 or SM100+ compute capability with tcgen05 (not cc 12.x), found SM{major}",
     )
+    # This also rejects capabilities without an architecture-specific compiler target (for example SM110).
+    gpu_arch_flag()
 
 
 def _check_sm100_bf16_indexer_tile(api: APIBase, q_desc, k_desc, is_thd: bool) -> None:

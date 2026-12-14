@@ -20,6 +20,7 @@ import cuda.bindings.driver as cuda
 
 from cudnn.api_base import APIBase, TupleDict
 
+from cudnn.deepseek_sparse_attention.utils.compiler import gpu_arch_flag
 from cudnn.deepseek_sparse_attention.utils.runtime import device_capability, device_major
 from cudnn.tensor_adapter import has_tcgen05
 
@@ -156,6 +157,8 @@ class IndexerForward(APIBase):
             not has_tcgen05(major),
             f"IndexerForward requires SM100+ compute capability with tcgen05 (not cc 12.x), found SM{major}",
         )
+        # This also rejects capabilities without an architecture-specific compiler target (for example SM110).
+        gpu_arch_flag()
 
         self.batch_size = b
         self.s_q = s_q
