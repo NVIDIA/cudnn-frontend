@@ -118,4 +118,4 @@ Not served: the backward pass, a call without slots, an output mask, a quantized
 
 ## Determinism
 
-See the [determinism status page](../determinism.md) for the status row and the [qualification record](../../../test/python/determinism_goldens/README.md#fused-gdp-block-2026-12-14) for the tests and the devices they ran on. SM100 and SM103 are verified on compute capability 10.0 and 10.3; SM107 is served by the same gate and not yet verified.
+See the [determinism status page](../determinism.md) for the status row and the [qualification record](../../../test/python/determinism_goldens/README.md#fused-gdp-block-2026-12-14) for the tests and the devices they ran on. SM100, SM103 and SM107 are verified on compute capability 10.0, 10.3 and 10.7.

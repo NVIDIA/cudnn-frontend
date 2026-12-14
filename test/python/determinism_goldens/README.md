@@ -29,9 +29,11 @@ cases are host checks of the typed declines. No golden is recorded for this entr
 | B300 (SM103) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 50 passed, 1 skipped |
 | B200 (SM100) | same | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 51 passed |
 | B200 (SM100) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 50 passed, 1 skipped |
+| R100 (SM107, 208 SMs) | same | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 51 passed |
+| R100 (SM107, 208 SMs) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 50 passed, 1 skipped |
 
-The runs loaded this change's Python sources over the compiled 1.35.0 package. Not covered: SM107 (served by the same
-compute-capability gate, not run), the backward (unsupported), a sequence past 8192 tokens.
+The runs loaded this change's Python sources over the compiled 1.35.0 package. Not covered: the backward
+(unsupported), a sequence past 8192 tokens.
 
 ### GDP `open_chunk` slots (2026-12-11)
 
