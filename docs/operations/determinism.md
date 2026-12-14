@@ -642,6 +642,10 @@ for replay, batch-invariance, and stress-test results.
   These statuses concern the selected depthwise engine, not fallback plans.
 - Linear attention: select the FROST plan with `batch_invariant=True`.
   Initial/final state and state gradients use FP32.
+  On SM100, single-sequence KDA and GDN-2 prefills selected by the value-split
+  cost rule have additional FP16 and BF16 forward and backward replay
+  coverage with `batch_invariant=False`, including state and gate gradients.
+  This replay coverage is unverified on SM103 and SM107.
   KDA's packed workspace uses a shape-only bound on the number of piece slots;
   it preserves the per-sequence split rule and arithmetic. Compact-workspace
   output, gradient and CP-summary byte parity is additionally checked on SM103

@@ -14048,3 +14048,18 @@ SM100. NCHW inference no longer applies the training-only geometry bounds; wide
 inference tests passed. These results add no native SM107/SM103, mixed-device,
 NCHW TMEM-sharing or performance qualification. The existing determinism support
 rows remain unchanged.
+
+## FROST KDA and GDN-2 single-sequence prefill replay — 2026-12-14
+
+B200 SM100 passed all four short-prefill reference and CUDA Graph cases
+with cuDNN 9.28, Frontend 1.36.0, PyTorch 2.15.0a0 with CUDA 13.5, and
+CuTe DSL 4.8.0. The cases cover BF16 and FP16 for KDA and GDN-2 at one
+sequence, 2,048 tokens, 24 heads, and 128 key and value channels. Outputs,
+final state, and all input and state gradients pass the independent FP64
+reference. Two graph replays reproduce every eager output and gradient byte.
+SM103 and SM107 replay coverage for this routing change is unverified.
+
+```bash
+cd test/python
+python -m pytest -q -m L0 linear_attention/test_la.py::test_short_prefill_value_split
+```

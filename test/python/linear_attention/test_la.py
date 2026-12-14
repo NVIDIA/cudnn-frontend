@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
 
 """Backend-parametrized tests for the linear-attention ops (``gated_delta_net``,
 ``kimi_delta_attention``, ``gated_delta_net_v2``, ``gated_delta_product`` and
@@ -6259,7 +6260,22 @@ def test_long_head_folds_and_l2norm(backend, variant, H, HK, HV, l2norm):
 @pytest.mark.parametrize("variant", VARIANTS)
 def test_long_cuda_graph_replay(backend, variant):
     """A long sequence's forward + backward captured into a CUDA graph replays bitwise the eager run."""
-    case = long_case(variant, [4096], H=4)
+    assert_cuda_graph_training_replay(backend, long_case(variant, [4096], H=4))
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("variant", ["kda", "gdn2"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=DTYPE_IDS.get)
+def test_short_prefill_value_split(backend, variant, dtype):
+    """Check the states, outputs and gradients for a short sequence that can use a value split."""
+    case = make_case(variant, dtype, T=2048, H=24, K=128, V=128)
+    assert_bwd_parity(backend, case, use_initial_state=True, use_dfs=True, l2norm=True)
+    assert_cuda_graph_training_replay(backend, case)
+
+
+def assert_cuda_graph_training_replay(backend, case):
+    variant = case.variant
     leaves = [t.requires_grad_(True) for t in thd_tensors(case)]
     state0 = random_state(case).requires_grad_(True)
     d_final = random_state(case, scale=0.1, seed=SEED + 3)
@@ -6280,14 +6296,17 @@ def test_long_cuda_graph_replay(backend, variant):
     torch.cuda.current_stream().wait_stream(side)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=side):
-        captured = launch()
-    for _ in range(2):
-        graph.replay()
-    torch.cuda.synchronize()
-    names = ["o", "final_state"] + [f"d{name}" for name in LEAF_NAMES[variant]] + ["d_initial_state"]
-    for name, a, b in zip(names, eager, captured):
-        assert_bitwise(f"replayed {name}", b, a)
+    try:
+        with torch.cuda.graph(graph, stream=side):
+            captured = launch()
+        names = ["o", "final_state"] + [f"d{name}" for name in LEAF_NAMES[variant]] + ["d_initial_state"]
+        for _ in range(2):
+            graph.replay()
+            torch.cuda.synchronize()
+            for name, a, b in zip(names, eager, captured, strict=True):
+                assert_bitwise(f"replayed {name}", b, a)
+    finally:
+        graph.reset()
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)

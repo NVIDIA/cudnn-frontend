@@ -70,6 +70,8 @@ DV_SPLIT_TILES = 2
 # What a GDN forward chain costs against the plan it replaces, in units of the uncut prefill (``chain_pays``, ``chain_group_pays``).
 CHAIN_PASSES_PCT = 218
 CHAIN_FIXED_TOKENS = 1620
+# Fixed setup cost of the KDA/GDN2 prefill chain competing with a value split, in uncut-prefill tokens.
+DELTA_PREFILL_CHAIN_FIXED_TOKENS = 1250
 # The fixed part of a chain tail, in tokens of the uncut prefill: what the tail's prologue, state chain and launches cost beside the
 # leftover round it replaces.  A tail of ``p`` slots is taken from a mean of ``100 * p * CHAIN_TAIL_FIXED_TOKENS / (100 * p - CHAIN_PASSES_PCT)`` tokens.
 CHAIN_TAIL_FIXED_TOKENS = 2239
@@ -143,13 +145,14 @@ def choose_pieces(*, num_seqs, heads_out, num_sm, total_tokens, b_t, cadence_tok
     return 0, unit_chunks
 
 
-def chain_pays(*, pieces, num_seqs, total_tokens, split=False, tail=False) -> bool:
-    """Whether a GDN forward chain of ``pieces`` slots per sequence is faster than the plan that runs without it.
+def chain_pays(*, pieces, num_seqs, total_tokens, split=False, tail=False, fixed_tokens=None) -> bool:
+    """Whether a forward chain of ``pieces`` slots per sequence is faster than the plan that runs without it.
 
     A chain runs every chunk through the summary and through the prefill and factors it in a pass of its own:
     ``CHAIN_PASSES_PCT`` percent of the uncut prefill's work per chunk, shared by ``pieces`` slots that run side by side.  Its
-    prologue, state chain and extra launches cost what the uncut prefill spends on ``CHAIN_FIXED_TOKENS`` tokens, whatever the
-    length.  The plan it replaces walks a sequence at the uncut prefill's pace, or at ``DV_SPLIT_CHUNK_PCT`` percent of it
+    prologue, state chain and extra launches cost what the uncut prefill spends on ``fixed_tokens`` tokens
+    (default ``CHAIN_FIXED_TOKENS``), whatever the length. The plan it replaces walks a sequence at the uncut prefill's pace,
+    or at ``DV_SPLIT_CHUNK_PCT`` percent of it
     where that plan is the d_v split (``split``).  The chain pays from the mean sequence length at which the per-chunk gain
     covers the fixed part::
 
@@ -160,7 +163,10 @@ def chain_pays(*, pieces, num_seqs, total_tokens, split=False, tail=False) -> bo
     the slot budget (the SM count over the tiles), the tokens and the rival plan; its four constants are tuning."""
     pieces, num_seqs = int(pieces), max(1, int(num_seqs))
     rival_pct = DV_SPLIT_CHUNK_PCT if split else 100
-    fixed_tokens = CHAIN_TAIL_FIXED_TOKENS if tail else CHAIN_FIXED_TOKENS
+    if tail:
+        fixed_tokens = CHAIN_TAIL_FIXED_TOKENS
+    elif fixed_tokens is None:
+        fixed_tokens = CHAIN_FIXED_TOKENS
     return int(total_tokens) * (rival_pct * pieces - CHAIN_PASSES_PCT) >= 100 * fixed_tokens * pieces * num_seqs
 
 

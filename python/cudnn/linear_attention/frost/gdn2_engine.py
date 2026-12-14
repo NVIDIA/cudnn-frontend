@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
 
 """FROST GDN-2 engine: GDN2 / GDN2_BWD nodes on the chunked prefill and backward kernels (SM100 / SM103 / SM107, bf16/fp16,
 BT=16), the only GDN-2 engine; the backward regenerates the checkpoint series with the recompute kernel when the graph
@@ -138,7 +139,10 @@ class CompiledGdn2:
 
     def __init__(self, node, kernel_module):
         from .common.piece_chain import (
+            DELTA_PREFILL_CHAIN_FIXED_TOKENS,
             DV_SPLIT_TILES,
+            LENGTH_RULE_PIECE_TOKENS,
+            chain_pays,
             chain_rows_per_cta,
             choose_pieces,
             is_dv_split,
@@ -204,10 +208,17 @@ class CompiledGdn2:
             batch_invariant=self.batch_invariant,
             expand_num=1,
         )
-        self.chain = self.pieces > 0
-        self.dv_split = (
-            not self.chain
+        compare_uncut = (
+            self.pieces > 0
+            and B == 1
+            and total <= LENGTH_RULE_PIECE_TOKENS
             and not self.batch_invariant
+            and not self.checkpoint
+            and not node.params.get("output_context", False)
+        )
+        dv_split = (
+            not self.batch_invariant
+            and (not self.pieces or compare_uncut)
             and is_dv_split(
                 num_seqs=B,
                 heads_out=HO,
@@ -217,8 +228,17 @@ class CompiledGdn2:
                 b_t=self.b_t,
                 expand_num=1,
                 unit_chunks=self.unit_chunks,
+                uncut=compare_uncut,
             )
         )
+        if (
+            compare_uncut
+            and dv_split
+            and not chain_pays(pieces=self.pieces, num_seqs=B, total_tokens=total, split=True, fixed_tokens=DELTA_PREFILL_CHAIN_FIXED_TOKENS)
+        ):
+            self.pieces = 0
+        self.chain = self.pieces > 0
+        self.dv_split = not self.chain and dv_split
         self.tiles_per_head = DV_SPLIT_TILES if self.dv_split else 1
         self.prep = self.dv_split and B * HO <= int(PREP_TILE_FRACTION * self.num_sm)
         self.tail = None
