@@ -13,12 +13,16 @@ KERNEL_FILE = "sm90/d128_f16_multi_q/kernel.py"
 LEGACY_ROW = "sdpa_fwd_prefill_sm90"
 
 
-def in_domain(facts):
-    from cudnn.sdpa.fwd.config_sm90 import MULTI_Q_GEOMETRY
+def _geometries(facts):
+    from cudnn.sdpa.fwd.config_sm90 import MULTI_Q_GEOMETRY, MULTI_Q_PAGED_GEOMETRY
 
+    return MULTI_Q_PAGED_GEOMETRY if facts.has_paged_kv else MULTI_Q_GEOMETRY
+
+
+def in_domain(facts):
     return (
         facts.device_cc == (9, 0)
-        and (facts.d_qk, facts.d_v) in MULTI_Q_GEOMETRY
+        and (facts.d_qk, facts.d_v) in _geometries(facts)
         and not (facts.invalid or facts.is_backward or facts.is_fp8 or facts.is_mxfp8)
         and facts.dtype in (data_type.HALF, data_type.BFLOAT16)
     )
@@ -74,17 +78,16 @@ class Geometry:
 
 def geometry(facts) -> Geometry:
     """The geometry of ``facts``' head pair: D128's, or a wide pair's KV tile under its own flavor."""
-    from cudnn.sdpa.fwd.config_sm90 import MULTI_Q_GEOMETRY
-
     shape = (facts.d_qk, facts.d_v)
-    if shape == (128, 128) or shape not in MULTI_Q_GEOMETRY:
+    geometries = _geometries(facts)
+    if shape not in geometries:
         return Geometry()
-    return Geometry(kv_tile=MULTI_Q_GEOMETRY[shape][0], flavor=shape)
+    return Geometry(kv_tile=geometries[shape][0], flavor=shape)
 
 
 def mismatch(facts, knobs):
     if not in_domain(facts):
-        return "requires exact D128/V128, D192/V192 or D256/V256 FP16/BF16 on SM90"
+        return "requires exact D128/V128, D192/V192 or D256/V256, or paged D64/V64 or D192/V128 FP16/BF16 on SM90"
     if knobs is not None:
         kv_tile = geometry(facts).kv_tile
         if (facts.d_qk, facts.d_v) == (128, 128) and (knobs.tile_m not in (None, 128) or knobs.tile_n not in (None, 128)):
@@ -99,6 +102,8 @@ def mismatch(facts, knobs):
 def declaration_mismatch(facts):
     # Common band and storage diagnostics run before graph-only body limits.
     # Pack/split are already refused by this owner's declared knob domains.
-    from cudnn.sdpa.fwd.config_sm90 import d128_graph_decline, multi_q_graph_decline
+    from cudnn.sdpa.fwd.config_sm90 import d128_graph_decline, multi_q_graph_decline, multi_q_paged_decline
 
+    if facts.has_paged_kv:
+        return multi_q_paged_decline(facts)
     return d128_graph_decline(facts) if (facts.d_qk, facts.d_v) == (128, 128) else multi_q_graph_decline(facts)

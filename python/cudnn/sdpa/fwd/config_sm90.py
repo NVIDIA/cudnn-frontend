@@ -81,7 +81,14 @@ MULTI_Q_GEOMETRY = {
     D192_FLAVOR: (64, 2, True),
     D256_FLAVOR: (64, 2, True),
 }
-# Exact (64, 64) per-tensor FP8 runs the multi-Q body (its rows padded to 128 bytes); half D64 keeps the D64 / D512 bodies.
+# Paged-only extensions leave the dedicated dense D64 and D192/V128 owners in place.
+MULTI_Q_PAGED_FEATURES = frozenset({"paged", "lengths"})
+MULTI_Q_PAGED_GEOMETRY = {
+    **MULTI_Q_GEOMETRY,
+    (64, 64): (128, 2, True),
+    D192_128_FLAVOR: (64, 2, True),
+}
+# Per-tensor FP8 D64 pads its shared rows to 128 bytes.
 D64_FP8 = (64, 64)
 # FP8 Q/K/V on the multi-Q body, per exact head pair: (default kv_tile, kv_stages, unused), and the kv_tile knob's domain.
 # D256 at 128 keys needs an FP8 O staged in Q's rows; a BF16 / FP16 O takes 64 (shared memory).
@@ -511,6 +518,9 @@ def pick_flavor(d_qk: int, d_v: int, flavors: tuple[tuple[int, int], ...] = (D51
     ``declared`` is ``declared_features`` of the declaration. A ``D128_PINNED_ONLY`` feature
     selects D128 only from a pool without D512 (a pinned 128 tile).
     """
+    shape = (d_qk, d_v)
+    if declared == MULTI_Q_PAGED_FEATURES and D512_FLAVOR not in flavors and shape in flavors and shape in MULTI_Q_GEOMETRY:
+        return shape
     for flavor in FLAVORS:
         if flavor == D512_FLAVOR or flavor not in flavors or declared & NOT_SERVED.get(flavor, {}).keys():
             continue
@@ -622,6 +632,14 @@ def d192_128_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) 
     declared = _graph_declared(facts, pack_gqa, split_kv)
     why = d192_128_decline(facts.d_qk, facts.d_v, declared)
     return why if why is not None else _row_graph_declines(facts, declared)
+
+
+def multi_q_paged_decline(facts) -> str | None:
+    """Pinned half multi-Q serving dense queries over page pools. Leave the policy row's tile selection unchanged."""
+    declared = _graph_declared(facts, False, 1)
+    if facts.seq_kv_t is None or declared != MULTI_Q_PAGED_FEATURES:
+        return "SM90 paged multi-Q requires dense Q and device KV lengths without bias, sink or window"
+    return _row_graph_declines(facts, declared)
 
 
 def multi_q_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -> str | None:
@@ -873,8 +891,15 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
         if params.persistent and (params.seq_q_lens_present or params.seq_kv_lens_present):
             raise ValueError("SM90 D128 per-batch lengths require one work tile per CTA")
         fp8_paged = params.dtype_qkv in (DTYPE_E4M3, DTYPE_E5M2) and flavor == D128_FLAVOR
+        half_paged = (
+            flavor in MULTI_Q_GEOMETRY
+            and params.dtype_qkv in (DTYPE_FP16, DTYPE_BF16)
+            and params.dtype_kv == -1
+            and not params.batch_invariant
+            and declared == MULTI_Q_PAGED_FEATURES
+        )
         for feature, label in NOT_SERVED[flavor].items():
-            if feature in declared and not (feature == "paged" and fp8_paged):
+            if feature in declared and not (feature == "paged" and (fp8_paged or half_paged)):
                 raise ValueError(f"SM90 D{flavor[0]} does not serve {label}; the D512 body (tile 64) serves such declarations")
         if flavor == D192_128_FLAVOR and not params.intra_wg_overlap:
             raise ValueError("SM90 D192 runs the overlapped loop only (intra_wg_overlap)")
