@@ -114,7 +114,7 @@ arbitrary user callbacks.
 | `cudnn.ops.causal_conv1d(..., backend="se")`, packed | fprop, dgrad, history gradients | matching FP16/BF16/FP32 | Unverified | SM100/SM103: Supported (tested configurations) | Unsupported |
 | `cudnn.ops.causal_conv1d(..., backend="se")`, packed | wgrad, bgrad | matching FP16/BF16/FP32 parameters | Unverified | SM100/SM103: Replay only | Unsupported |
 | `cudnn.ops.causal_conv1d(..., backend="se")`, dense persistent SM103 route | fprop, dgrad, wgrad, bgrad | BF16 | Unsupported for this route | SM100: Unsupported for this route; SM103: Replay only | Unsupported for this route |
-| `cudnn.ops.causal_conv1d(..., backend="se")`, dense tiled route | wgrad, bgrad | BF16 | Unsupported for this route | SM100: Unsupported for this route; SM103: Not guaranteed (atomic parameter reduction) | Unsupported for this route |
+| `cudnn.ops.causal_conv1d(..., backend="se")`, dense tiled route | wgrad, bgrad | BF16 | Not guaranteed (atomic parameter reduction) | Not guaranteed (atomic parameter reduction) | Not guaranteed (atomic parameter reduction) |
 | `cudnn.ops.causal_conv1d_update`, width four | fprop (inference step) | FP16 inputs, output, and state with FP32 accumulation | Supported (GH200, tested configurations) | Unverified | Unsupported |
 | `SharedExpertDecode` (shared-expert decode pair) | fprop (inference step) | BF16 in / out; FP32 accumulate | Unsupported | Supported | Supported |
 | `MoeEp.__call__` (expert-parallel MoE inference) | fprop | MXFP8 activation and weights; BF16 or MXFP8 combine; BF16 out | Unsupported | Unsupported | Unverified |

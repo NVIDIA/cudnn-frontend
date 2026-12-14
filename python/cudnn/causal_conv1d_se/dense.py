@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Native channel-last SE autograd adapter for SM103/SM107 BF16 width-four SiLU."""
+"""Native channel-last SE autograd adapter for BF16 width-four SiLU."""
 
 from functools import cache
 from hashlib import sha256
@@ -12,6 +12,9 @@ from torch import Tensor
 
 from .packed import _require_dsl
 from .runtime import require_arch, stream_multiprocessors
+
+# GPUs the tiled dense kernels run on. The persistent backward below stays on SM103/SM107.
+DENSE_CAPABILITIES = ((8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (10, 3), (10, 7), (12, 0))
 
 
 @cache
@@ -87,8 +90,8 @@ def _forward(x: Tensor, weight: Tensor, bias: Tensor) -> Tensor:
     _require_dsl()
     capability = torch.cuda.get_device_capability(x.device)
     require_arch(capability)
-    if capability not in ((10, 3), (10, 7)):
-        raise NotImplementedError("dense SE causal_conv1d is qualified on SM103/SM107")
+    if capability not in DENSE_CAPABILITIES:
+        raise NotImplementedError("dense SE causal_conv1d is qualified on SM80/86/89/90/100/103/107/120")
     if any(t.data_ptr() % 16 for t in (x, weight, bias)):
         raise ValueError("dense SE tensors require 16-byte aligned storage")
     y = torch.empty_like(x)
@@ -161,6 +164,15 @@ def _autograd(ctx, dy):
 _forward.register_autograd(_autograd, setup_context=_setup_context)
 
 
+def _forward_token_tile(elements, capability):
+    """Token rows per block of the width-four SiLU schedule ``launch_fwd`` selects for this size and GPU."""
+    if elements < 32_000_000 or capability[0] < 10:
+        return 8
+    if elements < 100_000_000:
+        return 256 if capability == (10, 0) and elements < 48_000_000 else 512
+    return 256
+
+
 def dense_causal_conv1d(x, weight, bias, activation):
     if not x.is_cuda or x.dtype != torch.bfloat16 or weight.dtype != x.dtype:
         raise NotImplementedError("dense SE causal_conv1d requires BF16 CUDA activations and weights")
@@ -168,10 +180,10 @@ def dense_causal_conv1d(x, weight, bias, activation):
         raise NotImplementedError("dense SE causal_conv1d requires width four, SiLU, and channels divisible by eight")
     if x.shape[0] <= 0 or x.shape[2] <= 0:
         raise ValueError("dense SE causal_conv1d requires positive batch and token counts; use packed offsets for empty inputs")
-    # The existing SM103 K4 forward schedules put batch in grid.z and token
-    # tiles in grid.y. Reject unsupported launch geometry before compiling.
+    # The K4 forward schedules put batch in grid.z and token tiles in grid.y.
+    # Reject unsupported launch geometry before compiling.
     elements = x.shape[0] * x.shape[1] * x.shape[2]
-    forward_tile = 8 if elements < 32_000_000 else 512 if elements < 100_000_000 else 256
+    forward_tile = _forward_token_tile(elements, torch.cuda.get_device_capability(x.device))
     if x.shape[0] > 65535 or (x.shape[2] + forward_tile - 1) // forward_tile > 65535 or x.shape[1] > 2**31 - 1024:
         raise NotImplementedError("dense SE causal_conv1d exceeds its CUDA grid limits; use packed offsets")
     if weight.device != x.device or (bias is not None and (bias.device != x.device or bias.dtype != x.dtype)):

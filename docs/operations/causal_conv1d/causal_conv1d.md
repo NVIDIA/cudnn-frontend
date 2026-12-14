@@ -137,7 +137,7 @@ the DSL CUDA compiler version 13.4 or newer; the CUDA 12 compiler flavor
 declines before JIT compilation, regardless of the Torch runtime version.
 
 ```python
-# Dense: BF16 channel-last physical storage, SM103/SM107, width four, SiLU.
+# Dense: BF16 channel-last physical storage, width four, SiLU.
 y = causal_conv1d(x_btd.transpose(1, 2), weight, bias, "silu", backend="se")
 
 # Packed: x_tc concatenates the sequences without padding.
@@ -163,8 +163,9 @@ empty sequences. An all-empty pack is supported. Offset values are checked
 on the device without a host read; invalid values cause a device trap and
 invalidate the CUDA context. Every replay reads the current offsets.
 
-Dense SE currently admits SM103/SM107 BF16 width-four SiLU with matching parameters,
-positive batch and token counts, and channel-last physical storage. It
+Dense SE currently admits BF16 width-four SiLU with matching parameters,
+positive batch and token counts, and channel-last physical storage, on
+SM80/86/89/90/100/103/107/120. It
 prepares a contiguous `[4, channels]` filter for forward and saves that tensor
 for backward. Broadcast output gradients are materialized at the allocating
 autograd boundary. Dense initial/final history is not supported by this route;
@@ -172,9 +173,9 @@ use an equivalent packed call when history is needed.
 
 For contiguous BF16, width-four SiLU packed backward on SM100/SM103/SM107, the persistent
 schedule is selected at 8192 or more tokens and 768 or 2048 channels, with no
-state gradients. Other cases retain the tiled schedules. Dense backward uses
-the persistent schedule at 2048 channels and at least 100 million activation
-elements, with more than one token per sequence. The kernel retains its input
+state gradients. Other cases retain the tiled schedules. On SM103/SM107, dense
+backward uses the persistent schedule at 2048 channels and at least 100 million
+activation elements, with more than one token per sequence. The kernel retains its input
 and pending-gradient windows in registers across eight-token TMA stages.
 
 The BF16 K4 SiLU parameter reduction on SM100/SM103/SM107 assigns each filter tap
