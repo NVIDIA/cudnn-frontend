@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# ADAPT provenance https://gitlab-master.nvidia.com/gkwasniewski/adapt
 #
 # This kernel is derived from cuDNN, NVIDIA Corporation.
 #
@@ -97,6 +98,7 @@ import cutlass.cute as cute
 from ..common.beta_guard import beta_guard
 from ..common.gdn2_operands import scan_gate_prefixes, load_qk_beta_row, load_operand_scales, key_operand_half, query_operand_half
 from ..common.split_k import ORDER_CAPACITY, ORDER_ELEMENTS, ORDER_THREADS, WORK_ITEM_FINAL_DST, decode_head, decode_work_item, order_body
+from .gdn2_overlap_guard import HEADS as OVERLAP_HEADS, build_overlap_table, store_incoming_carry
 from ..common.tail import gate_body
 from ..common.blockwise_inverse import invert_unit_lower_16x16_fragments
 from ..common.steep_decay import (
@@ -1062,6 +1064,7 @@ def compute0_warp_group(
     lane_idx,
     warp_idx,
     mQ,
+    mState_out,
     mA_log,
     mDt_bias,
     sK_inv_raw,
@@ -1374,6 +1377,11 @@ def compute0_warp_group(
                     l_state_vecs = []
                     for b in cutlass.range_constexpr(dk_halves):
                         l_state_vecs.append(nvvm.tcgen05_ld("32x32b", nvvm.make_tmem_ptr(row_lo_addr + state_col_id + b * 32, cutlass.Float32), num=32))
+                    if cutlass.const_expr(cfg.capture_incoming_carry):
+                        if chunk_idx == write_start and write_start > 0:
+                            row = cg0_local_warp * cfg.threads_per_warp + lane_idx
+                            for b in cutlass.range_constexpr(dk_halves):
+                                store_incoming_carry(mState_out, tile_idx // OVERLAP_HEADS, head_o, row, b * 32, l_state_vecs[b], 32)
                     l_packed_blocks = []
                     for b in cutlass.range_constexpr(dk_halves):
                         l_packed = cutlass.Array(cutlass.Int32, 16, alignment=16)
@@ -1900,6 +1908,18 @@ def compute1_warp_group(
                 state_vecs = []
                 for i in cutlass.range_constexpr(state_blocks_per_half, cfg.d_k // 16):
                     state_vecs.append(nvvm.tcgen05_ld("32x32b", nvvm.make_tmem_ptr(row_lo_addr + state_col_id + i * 16, cutlass.Float32), num=16))
+                if cutlass.const_expr(cfg.capture_incoming_carry):
+                    if chunk_idx == write_start and write_start > 0:
+                        for i in cutlass.range_constexpr(state_blocks_per_half, cfg.d_k // 16):
+                            store_incoming_carry(
+                                mState_out,
+                                tile_idx // OVERLAP_HEADS,
+                                head_o,
+                                state_gmem_row,
+                                i * 16,
+                                state_vecs[i - state_blocks_per_half],
+                                16,
+                            )
             else:
                 state_right = nvvm.tcgen05_ld("16x256b", nvvm.make_tmem_ptr(row_lo_addr + state_col_id + cfg.d_k // 2, cutlass.Float32), num=cfg.d_k // 16)
             bars.mb_o_tmastg_done[drain_o_stage].wait(drain_o_parity)
@@ -2455,6 +2475,7 @@ def frost_gdn2_prefill_prologue(
     gate_sms: cutlass.Constexpr[int] = 0,
     gate_chain_pieces: cutlass.Constexpr[int] = 0,
     gate_tail: cutlass.Constexpr[bool] = True,
+    overlap_tokens: cutlass.Constexpr[int] = 0,
 ) -> None:
     """Two-CTA prologue. Block 0 synthesizes and LPT-orders the uncut work-item table and zeroes the
     scheduler rings via :func:`order_body`; block 1 builds the per-batch
@@ -2478,24 +2499,27 @@ def frost_gdn2_prefill_prologue(
             n_items = cutlass.Int32(mItemLimit[1])
         if cutlass.const_expr(mTailEnable is not None):
             n_items = n_items if cutlass.Int32(mTailEnable[0]) != cutlass.Int32(0) else cutlass.Int32(0)
-        order_body(
-            True,
-            b_t,
-            ORDER_THREADS,
-            ORDER_ELEMENTS,
-            tidx,
-            n_heads_out,
-            n_items,
-            cu_seqlens,
-            None,
-            mCount,
-            mWorkItems,
-            mScheduler,
-            sKey,
-            sIdx,
-            sSpread,
-            item_base=item_base,
-        )
+        if cutlass.const_expr(overlap_tokens):
+            build_overlap_table(overlap_tokens, tidx, cu_seqlens, gate, mWorkItems, mCount, mScheduler)
+        else:
+            order_body(
+                True,
+                b_t,
+                ORDER_THREADS,
+                ORDER_ELEMENTS,
+                tidx,
+                n_heads_out,
+                n_items,
+                cu_seqlens,
+                None,
+                mCount,
+                mWorkItems,
+                mScheduler,
+                sKey,
+                sIdx,
+                sSpread,
+                item_base=item_base,
+            )
     else:
         build_descs_body(
             widx,
@@ -2552,6 +2576,7 @@ def prologue(
     gate_sms: cutlass.Constexpr[int] = 0,
     gate_chain_pieces: cutlass.Constexpr[int] = 0,
     gate_tail: cutlass.Constexpr[bool] = True,
+    overlap_tokens: cutlass.Constexpr[int] = 0,
 ):
     """One-launch prologue. Synthesizes and LPT-orders the uncut work items and builds the 8
     per-batch TMA-descriptor arrays (q, k, v, gate, beta, w, o,
@@ -2658,6 +2683,7 @@ def prologue(
         gate_sms,
         gate_chain_pieces,
         gate_tail,
+        overlap_tokens,
     ).launch(grid=(2, 1, 1), block=(ORDER_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL)
 
 
@@ -2783,6 +2809,8 @@ def frost_gdn2_prefill(
     lane_idx = tidx % cfg.threads_per_warp
 
     total_tiles = mCount[0]
+    if total_tiles == 0:
+        nvvm.exit()
     # per-batch TMA-descriptor arrays (heads are load coordinates): [Q, K, V, Gate, Beta, W, O]
     desc_base_words = tensormap_workspace.iterator.raw_ptr()
     arr_words = n_desc * cutlass.Int32(TENSOR_MAP_QWORDS)
@@ -3019,6 +3047,7 @@ def frost_gdn2_prefill(
             lane_idx,
             warp_idx,
             mQ,
+            mState_out,
             mA_log,
             mDt_bias,
             sK_inv_raw,
@@ -3172,6 +3201,7 @@ class Gdn2PrefillCfg:
     tma_w_bytes: int = 0
     intermediate_cosize: int = 0
     steep_mode: int = STEEP_FAST  # common/steep_decay.py: STEEP_OFF / STEEP_FAST / STEEP_EXACT
+    capture_incoming_carry: bool = False
     steep_scan_cosize: int = 0
     steep_last_cosize: int = 0
     steep_norm_cosize: int = 0

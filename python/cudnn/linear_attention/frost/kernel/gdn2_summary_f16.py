@@ -2135,6 +2135,8 @@ def frost_gdn2_summary(
     lane_idx = tidx % cfg.threads_per_warp
 
     total_tiles = mCount[0]
+    if total_tiles == 0:
+        nvvm.exit()
     # per-batch TMA-descriptor arrays (heads are load coordinates): K, V, Gate, Beta, W
     desc_base_words = tensormap_workspace.iterator.raw_ptr()
     arr_words = n_desc * cutlass.Int32(TENSOR_MAP_QWORDS)

@@ -646,6 +646,15 @@ for replay, batch-invariance, and stress-test results.
   cost rule have additional FP16 and BF16 forward and backward replay
   coverage with `batch_invariant=False`, including state and gate gradients.
   This replay coverage is unverified on SM103 and SM107.
+  On SM100, the seedless BF16 GDN-2 prefill for one 2,048- or 8,192-token
+  sequence with 16 heads and 128 key and value channels also has
+  `batch_invariant=False` forward replay coverage. The overlap schedule uses
+  the computed outputs when its finite FP32 boundary states match bit for bit.
+  A carry mismatch or a different device sequence extent uses the standard
+  piece-chain plan. A sample of slow-decay gates can also select that plan before
+  computing the overlap. Coverage includes changing gates and sequence extents
+  within one CUDA Graph. This schedule's replay coverage is unverified on SM103
+  and SM107.
   On SM100, BF16 GDN, GDP, KDA and GDN-2 summary chains preserve the FP32
   terminal state and transition bytes when omitting the private per-piece
   state writes. The measured comparisons cover forward and backward
