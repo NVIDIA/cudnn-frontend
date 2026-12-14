@@ -250,18 +250,20 @@ the V tail zeroing fails the byte comparison (NaN rows).
 
 Not covered: per-(token, KV head) scales and NVFP4 K/V at D256, bias or key masks with FP8 K/V at D256 (declined), SM90 D256.
 
-### SM100 / SM103 FP8 K/V at D256: two raw slabs and the strided widening (2026-12-13 PT)
+### SM100 / SM103 FP8 K/V at D256: two raw slabs, the strided widening and a second widening warp (2026-12-14 PT)
 
-Engine 20574's load warp widens each raw FP8 half tile with the strided converter, from one of two 16 KiB raw slabs (K,
-V) so the next fill's TMA overlaps the widening. `test_fp8_kv_d256_phases_plans_and_descales` also compares the FP8
-rows with the half rows over the widened K/V byte for byte. `test_fp8_kv_raw_slots_under_warm_stress[256]` refills the
-slabs under its packed plan (1136 CTAs, 7.7 per SM, 1587 refills per launch) against the half rows over the widened K/V
-as an independent reference, with a cluster-2 control: 0 wrong of 3000 warm and 3000 poisoned launches, control 200 of
-200. `test_fp8_kv_d256_keyless_row_between_live_rows` stores `O = +0` and the sink logit as Stats for a keyless request
-between live requests of odd and even KV-tile counts, which keep their isolated bytes. The 35 half lookahead renderings
-(FP16 and BF16) compile to develop's cubins on sm_100a and sm_107a. On sm_100a every raw-slab load of the 32 FP8
-renderings, and of the 16 BF16 ones widened through FP16 (the lowering below CUDA 13.2), is read before the next arrive,
-branch or fence and fenced before the slab's next TMA fill.
+Engine 20574 widens each raw FP8 half tile with the strided converter, split between the load warp and the store warp,
+from one of two 16 KiB raw slabs (K, V) so the next fill's TMA overlaps the widening; the store warp hands each slab back
+to the load warp's TMA through its own barrier. `test_fp8_kv_d256_phases_plans_and_descales` also compares the FP8 rows
+with the half rows over the widened K/V byte for byte. `test_fp8_kv_raw_slots_under_warm_stress[256]` refills the slabs
+under its packed plan (1136 CTAs, 7.7 per SM, 1587 refills per launch) against the half rows over the widened K/V as an
+independent reference, with a cluster-2 control: 0 wrong of 3000 warm and 3000 poisoned launches, control 200 of 200.
+`test_fp8_kv_d256_keyless_row_between_live_rows` stores `O = +0` and the sink logit as Stats for a keyless request
+between live requests of odd and even KV-tile counts, which keep their isolated bytes. compute-sanitizer racecheck and
+synccheck report no hazard or error over every plan of a paged prefill with descales and V tails and a dense prefill. The
+35 half lookahead renderings (FP16 and BF16) compile to develop's cubins on sm_100a and sm_107a. On sm_100a every
+raw-slab load of the 32 FP8 renderings, and of the 16 BF16 ones widened through FP16 (the lowering below CUDA 13.2), in
+both widening warps, is read before the next arrive, branch or fence, and fenced before the slab's next TMA fill.
 
 | GPU | Runtime | Command (from `test/python`) | Result |
 | --- | --- | --- | --- |

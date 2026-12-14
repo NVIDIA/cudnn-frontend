@@ -1488,7 +1488,7 @@ def test_fp8_kv_raw_slots_under_warm_stress(d):
     """FP8 K/V: the converter warps hand each raw slot back to the load warp's TMA right after widening it (AGENTS.md
     Rule 11). A paged prefill that refills the slots many times per CTA stores the same O and Stats bytes across warm
     launches and launches behind a shared-memory poison. D64 runs a ring of two raw slots per side. D256 runs one K slab
-    and one V slab per CTA of the pair, which its TMA-LDG warp widens and refills; its control runs in clusters of two,
+    and one V slab per CTA of the pair, which its load and store warps widen and its load warp refills; its control runs in clusters of two,
     and its reference is the half rows over the widened K/V."""
     import warm_stress
 
