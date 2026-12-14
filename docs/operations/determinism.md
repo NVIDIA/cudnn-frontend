@@ -646,6 +646,10 @@ for replay, batch-invariance, and stress-test results.
   cost rule have additional FP16 and BF16 forward and backward replay
   coverage with `batch_invariant=False`, including state and gate gradients.
   This replay coverage is unverified on SM103 and SM107.
+  On SM100, BF16 GDN and GDP summary chains preserve the FP32 terminal
+  state and transition bytes when omitting the private per-piece state
+  writes. The measured comparisons cover forward and backward summaries
+  and the GDN summary tail. This change is unverified on SM103 and SM107.
   KDA's packed workspace uses a shape-only bound on the number of piece slots;
   it preserves the per-sequence split rule and arithmetic. Compact-workspace
   output, gradient and CP-summary byte parity is additionally checked on SM103

@@ -14063,3 +14063,36 @@ SM103 and SM107 replay coverage for this routing change is unverified.
 cd test/python
 python -m pytest -q -m L0 linear_attention/test_la.py::test_short_prefill_value_split
 ```
+
+## FROST GDN and GDP summary workspace — 2026-12-14
+
+On B200 SM100 with cuDNN 9.28, Frontend 1.36.0, PyTorch 2.15.0a0 with
+CUDA 13.5, and CuTe DSL 4.8.0, all seven BF16 comparisons reproduced the
+FP32 summary state and transition byte-for-byte against base
+`c19c038b`. The comparisons include forward and backward GDN and GDP
+standalone chains, forward and backward GDN warmup tails, and a second
+GDN forward summary with fixed grouped-head inputs. They use K=V=128
+and 16 output heads. The standalone chain cases use 4,096 tokens, and
+the GDN tail cases use ten sequences of 2,048 tokens. The cases replayed
+the captured graphs with the same output bytes. The workspace savings
+were 9 MiB for the standalone chain and 8 MiB for the GDN tail.
+
+The 29-case L0 selection passed on SM100. It covers the independent
+forward and adjoint references, CUDA Graph replay, and context reuse and
+geometry for GDN and GDP. The context cases include checkpointed and
+normalized inputs. An earlier run reached its command timeout before
+printing the failure report. Its four failure markers did not recur in
+the completed rerun of the same selection.
+
+Four GDN cases also passed 128 mixed CUDA Graph replays per base and patch
+arm, including transition outputs and regular and ragged zero-seeded backward
+summaries. The stress poisoned every output before each reuse and checked
+the complete recovered output bytes against the base.
+
+```bash
+cd test/python
+python -m pytest -v -x --tb=short -m L0 linear_attention/test_la.py \
+  -k '(gdn or gdp) and not gdn2 and (summary_chain_matches_oracle or summary_bwd_chain_matches_adjoint or summary_chain_cuda_graph_replay or summary_bwd_chain_cuda_graph_replay or context_parallel_context)'
+```
+
+SM103 and SM107 coverage for this workspace change is unverified.
