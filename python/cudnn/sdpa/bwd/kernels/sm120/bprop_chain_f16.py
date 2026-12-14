@@ -283,7 +283,7 @@ class SM120DetDqGemmKernel:
                         alignment=4,
                     )
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def __call__(
@@ -397,7 +397,7 @@ def convert_dq_kernel(
                 )
 
 
-convert_dq_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+convert_dq_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -447,7 +447,7 @@ def convert_dbias_kernel(
         (out_ptr + gidx).store((acc_ptr + gidx).load().to(out_dtype))
 
 
-convert_dbias_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+convert_dbias_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

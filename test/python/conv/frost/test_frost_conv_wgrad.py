@@ -90,6 +90,21 @@ def reference(x, dy, wshape, *, padding=(0, 0, 0), stride=(1, 1, 1), dilation=(1
     return result.to(output_dtype)
 
 
+@pytest.fixture
+def torch_on_handle_stream(cudnn_handle):
+    # The session handle launches on its own non-blocking stream. Tests that fill
+    # inputs and check dW on torch's current stream must share that stream, or the
+    # check can read dW before the plan has written it.
+    from cudnn._torch_stream import stream_context
+
+    saved_stream = cudnn.get_stream(cudnn_handle)
+    try:
+        with stream_context(saved_stream, torch.cuda.current_device()):
+            yield
+    finally:
+        cudnn.set_stream(cudnn_handle, saved_stream)
+
+
 def prepare(monkeypatch, xshape, wshape, *, handle=None, seed=3, dtype=torch.bfloat16, output_dtype=None, knobs=None, **geometry):
     monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
     output_dtype = output_dtype or dtype
@@ -486,8 +501,8 @@ def test_frost_wgrad_release_rendering(tmp_path):
     assert len(split_renders) == 1
     split_ptx = split_renders[0].read_text()
     assert_release_dependence(split_ptx, sites=1, words=32)
-    assert "cudnn_kernel__kernel_" in split_ptx
-    assert "cudnn_kernel__splitk_reduce_kernel_" in split_ptx
+    assert "cudnn_kernel_cutlass__kernel_" in split_ptx
+    assert "cudnn_kernel_cutlass__splitk_reduce_kernel_" in split_ptx
     assert "griddepcontrol.wait;" in split_ptx
 
 
@@ -755,6 +770,7 @@ def test_frost_wgrad_extended_rejections(monkeypatch, mutation, match):
     "dilation,filter_shape",
     (((31, 1, 1), (2, 2, 2)), ((1, 31, 1), (2, 2, 2)), ((1, 1, 31), (2, 2, 2)), ((15, 15, 15), (3, 3, 3))),
 )
+@pytest.mark.usefixtures("torch_on_handle_stream")
 def test_frost_wgrad_filter_offset_boundary(monkeypatch, cudnn_handle, dtype, group, dilation, filter_shape):
     # Exercise the five-bit im2col limit independently on each spatial axis
     # and offsets near the limit with wider filters.

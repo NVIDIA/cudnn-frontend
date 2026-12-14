@@ -72,6 +72,40 @@ def test_sm120_fp8_workspace_sized_before_compile(thd, d, output_dtype):
     shared._check(bufs, thd=thd, sq=sq, skv=skv)
 
 
+def test_sm120_fp8_standalone_paged_reads_both_tables():
+    """The standalone adapter forwards distinct K and V page tables: V reads its own pages, not K's."""
+    import math
+
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm120
+
+    torch.manual_seed(0)
+    b, h, hk, sq, page, blocks, d = 2, 4, 2, 64, 64, 4, 128
+    skv, pool = page * blocks, b * blocks
+    q = (torch.randn(b, sq, h, d, device="cuda") * 0.5).to(torch.float8_e4m3fn).transpose(1, 2)
+    k = (torch.randn(pool, hk, page, d, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    v = (torch.randn(pool, hk, page, d, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    perm = torch.randperm(pool, device="cuda").to(torch.int32)
+    kt = perm.view(b, 1, blocks, 1).contiguous()
+    vt = perm.flip(0).view(b, 1, blocks, 1).contiguous()
+    o = torch.empty(b, sq, h, d, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+    api = SdpaFwdDslSm120(q, k, v, o, pertensor_fp8=True, seq_kv_lens_present=True, paged_page_size=page, paged_max_seq_len_kv=skv)
+    assert api.check_support()
+    api.compile()
+    kl = torch.full((b, 1, 1, 1), skv, dtype=torch.int32, device="cuda")
+    ws = torch.empty(max(1, api.scratch_workspace_bytes()), dtype=torch.uint8, device="cuda")
+    one = torch.ones(1, dtype=torch.float32, device="cuda")
+    scales = {name: one for name in ("descale_q", "descale_k", "descale_v", "scale_o")}
+    api.execute(q, k, v, o, seq_kv_lens=kl, block_table=kt, block_table_v=vt, workspace=ws, **scales)
+    torch.cuda.synchronize()
+
+    def gather(pool_t, table):
+        return pool_t[table.view(b, blocks).long()].transpose(1, 2).reshape(b, hk, skv, d).float().repeat_interleave(h // hk, 1)
+
+    scores = q.float() @ gather(k, kt).transpose(-1, -2) / math.sqrt(d)
+    ref = scores.softmax(-1) @ gather(v, vt)
+    torch.testing.assert_close(o.float(), ref, atol=0.03, rtol=0.03)
+
+
 @pytest.fixture(autouse=True)
 def sm120_cases(monkeypatch):
     monkeypatch.setattr(shared, "_case", partial(shared._case, arch="sm120"))

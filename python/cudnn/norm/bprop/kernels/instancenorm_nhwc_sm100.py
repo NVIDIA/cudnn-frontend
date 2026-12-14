@@ -27,11 +27,13 @@ never wait on each other.
 
 from __future__ import annotations
 
+from cudnn.frost.device import current_device
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.experimental.primitives as nvvm
-from cutlass.memory import SmemAllocator
+from cudnn._cutlass_compat import SmemAllocator
 
 from cudnn.norm.dtypes import DTYPE_BYTES, DTYPE_TO_CUTLASS
 from cudnn.norm.utils import COOP_OCC_MAX, ws_bytes, ws_empty, ws_reset, ws_zeros, cur_stream, dyn, fake_stream, run_coop, sm_count, dsl_compile_lock
@@ -275,7 +277,7 @@ def _in_bwd_nhwc_kernel(
         row = row + PPL
 
 
-_in_bwd_nhwc_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_in_bwd_nhwc_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -326,7 +328,7 @@ def _in_bwd_nhwc_finalize(
             mDBeta[c] = sb
 
 
-_in_bwd_nhwc_finalize.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_in_bwd_nhwc_finalize.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -478,7 +480,7 @@ def backward(spec, dy4d, x4d, gamma, mean, rstd, *, has_beta, cfg, params, knobs
         )
         ce = (C, V, TPP, PPL, BT, KC, KS, CPC, cblks, mparts > 1, it_ty, et, float(HW), has_beta, smem_bytes, N, fgrid, fcw, fr, fsmem)
         # dyn() specializes strides 0 and 1; larger strides are dynamic.
-        key = (params.io_dtype, min(gamma.stride(0), 2), min(mean.stride(0), 2), min(rstd.stride(0), 2)) + ce
+        key = (params.io_dtype, min(gamma.stride(0), 2), min(mean.stride(0), 2), min(rstd.stride(0), 2)) + ce + (current_device(),)
         fn = _KCACHE.get(key)
         if fn is None:
             with dsl_compile_lock():

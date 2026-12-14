@@ -1220,7 +1220,7 @@ def _kernel(
                         final_lse[batch_idx, head, tok] = _select_f32(dead, cutlass.Float32(float("-inf")), result_lse)
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

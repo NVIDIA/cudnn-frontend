@@ -183,7 +183,7 @@ def test_kernel_source_arrive_sites_match_the_ledger():
     idx = [i for i, ln in enumerate(lines) if "mb_p_full[" in ln and "].arrive(" in ln]
     assert len(idx) == 1 and 'fence_proxy("async.shared", space="cta")' in lines[idx[0] - 1]
     assert src.count("make_sdpa_helpers(") == 1 and "kv_shared_cluster=True" in src
-    assert 'set_name_prefix("cudnn", remove_cutlass_symbol=True)' in src
+    assert 'set_name_prefix("cudnn")' in src
 
 
 _CROSS_PAIR_BARS = ("mb_k_full", "mb_k_empty", "mb_v_full", "mb_v_empty", "mb_o_empty")
