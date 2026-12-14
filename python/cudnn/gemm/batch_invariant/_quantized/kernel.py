@@ -161,7 +161,7 @@ class BlockGemm:
             # per stage: the landing stage, the widened ring's barrier pair, and the A rows past the box given back
             extra = cute.size_in_bytes(cutlass.BFloat16, landing) + 16 - (self.knobs.tile_m - self.landing_rows) * bk * 4
             if cutlass.const_expr(self.a_tmem):
-                extra = cute.size_in_bytes(cutlass.BFloat16, landing) + 16 - self.landing_rows * bk * 4  # A takes no smem stage
+                extra = cute.size_in_bytes(cutlass.BFloat16, landing) + 32 - self.landing_rows * bk * 4  # no A stage; landing + A barriers
         elif cutlass.const_expr(a.element_type != b.element_type):
             raise TypeError(f"A and B must have one type: {a.element_type} != {b.element_type}")
         st = StaticPlan(
@@ -315,6 +315,18 @@ class BlockGemm:
                 reduce_mailbox: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, st.mailbox_elems], 16]
 
             storage = smem.allocate(SharedStorageCluster)
+        elif cutlass.const_expr(self.a_tmem):
+
+            @cute.struct
+            class SharedStorageWidenedTmem:
+                ab_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, st.num_ab_stage * 2]
+                acc_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, st.num_acc_stage * 2]
+                tmem_dealloc_mbar: cutlass.Int64
+                tmem_holding_buf: cutlass.Int32
+                a32_mbar_ptr: cute.struct.MemRange[cutlass.Int64, st.num_ab_stage * 2]
+                land_mbar_ptr: cute.struct.MemRange[cutlass.Int64, st.num_ab_stage * 2]
+
+            storage = smem.allocate(SharedStorageWidenedTmem)
         elif cutlass.const_expr(self.widened):
 
             @cute.struct
@@ -324,7 +336,6 @@ class BlockGemm:
                 tmem_dealloc_mbar: cutlass.Int64
                 tmem_holding_buf: cutlass.Int32
                 a32_mbar_ptr: cute.struct.MemRange[cutlass.Int64, st.num_ab_stage * 2]
-                land_mbar_ptr: cute.struct.MemRange[cutlass.Int64, st.num_ab_stage * 2]
 
             storage = smem.allocate(SharedStorageWidened)
         else:

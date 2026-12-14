@@ -118,7 +118,7 @@ def sweep(args):
                         force(widen=widen)
                         plans.append((f"{widen}:{S.select_schedule(m, n, args.k, 'k', device, in_fmt='tf32', widen_a=True).knobs}", dict(widen=widen)))
                     except NotImplementedError:
-                        pass
+                        continue  # no such widen for this class
                 records = S._tf32_candidates(m, n, args.k, "k", chunks, "tmem")
                 plans += [(f"tmem:{r}", dict(widen="tmem", knobs=r)) for r in records if r.swizzle_size == 1 and r.tile_n in TILE_NS]
                 for key, pin in plans:
@@ -151,7 +151,9 @@ def freeze(args):
     keep = ("gpu", "family", "sm_count", "l2", "capacities", "n", "k", "m", "chunks", "default", "us", "spread")
     cells = {}  # a later file's cell replaces an earlier one (a re-sweep after a schedule change)
     for path in args.files:
-        for line in open(path):
+        with open(path) as fh:
+            lines = fh.readlines()
+        for line in lines:
             if line.strip():
                 cell = json.loads(line)
                 if not all(cell.get("bits", {}).values()):

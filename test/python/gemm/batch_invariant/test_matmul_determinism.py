@@ -271,13 +271,13 @@ def test_batch_invariant_tf32_rows_and_replays(gemm_device, n, k, a_dtype):
 
 @pytest.mark.parametrize("edge", ["decode", "tmem"])
 def test_batch_invariant_tf32_rows_across_the_widen_choice(gemm_device, edge):
-    """The BF16 activation is widened in shared memory, in tensor memory or by a separate pass, chosen by M; the token
+    """The BF16 activation is widened in shared memory, in tensor memory or by a separate pass, chosen by M and K; the token
     counts on each side of a choice give the same row bytes as the full batch."""
     from cudnn.gemm.batch_invariant import _schedule as S
     from cudnn.gemm.batch_invariant._schedule import select_schedule
 
-    n, k = 2048, 1024
-    tmem_m = S.TF32_WIDEN_TMEM_WIDE_MIN_M if n >= S.TF32_WIDEN_TMEM_WIDE_N else S.TF32_WIDEN_TMEM_MIN_M
+    n, k = 2048, 2048
+    tmem_m = max(S.TF32_WIDEN_TMEM_MIN_M, -(-S.TF32_WIDEN_TMEM_WIDE_MIN_MK // k))  # n >= TF32_WIDEN_TMEM_WIDE_N
     first = S.TF32_WIDEN_KERNEL_DECODE_M if edge == "decode" else tmem_m - 1
     ms = (first, first + 1)
     placed = [select_schedule(m, n, k, "k", gemm_device.index, in_fmt="tf32", widen_a=True).widen for m in ms]

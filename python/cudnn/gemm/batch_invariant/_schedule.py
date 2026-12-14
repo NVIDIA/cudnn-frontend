@@ -36,16 +36,24 @@ CHAIN_MAX_N = 256
 TF32_CHAIN_MAX_K = 1024
 TF32_CHAIN_MAX_N = 2048
 # `widen_in_kernel`: the in-kernel widen up to TF32_WIDEN_KERNEL_DECODE_M rows on weights up to TF32_WIDEN_KERNEL_MAX_N columns,
-# and from TF32_WIDEN_KERNEL_NARROW_M rows on weights up to TF32_WIDEN_KERNEL_NARROW_N columns
+# and from TF32_WIDEN_KERNEL_NARROW_M rows (and TF32_WIDEN_KERNEL_NARROW_MIN_MK activation elements) on weights up to
+# TF32_WIDEN_KERNEL_NARROW_N columns
 TF32_WIDEN_KERNEL_MAX_N = 2048
 TF32_WIDEN_KERNEL_DECODE_M = 32
-# from this many rows (TF32_WIDEN_TMEM_WIDE_MIN_M on weights from TF32_WIDEN_TMEM_WIDE_N columns) a BF16 activation is widened
-# into tensor memory where a placement allows it; below, a narrow grid of its 128-row tiles leaves SMs idle
-TF32_WIDEN_TMEM_MIN_M = 384
+# a BF16 activation of at least TF32_WIDEN_TMEM_MIN_MK elements (and TF32_WIDEN_TMEM_MIN_M rows) is widened into tensor memory
+# where a placement allows it: the cast pass's extra FP32 round trip grows with M*K, the converter's per-tile fill does not.
+# Weights from TF32_WIDEN_TMEM_WIDE_N columns amortize it sooner; under TF32_WIDEN_TMEM_NARROW_N columns half the TMEM tile is
+# idle, so short K (under TF32_WIDEN_TMEM_NARROW_K) needs TF32_WIDEN_TMEM_NARROW_MIN_MK
+TF32_WIDEN_TMEM_MIN_M = 256
+TF32_WIDEN_TMEM_MIN_MK = 2**21
 TF32_WIDEN_TMEM_WIDE_N = 1024
-TF32_WIDEN_TMEM_WIDE_MIN_M = 256
+TF32_WIDEN_TMEM_WIDE_MIN_MK = 3 * 2**18
+TF32_WIDEN_TMEM_NARROW_N = 64
+TF32_WIDEN_TMEM_NARROW_K = 4096
+TF32_WIDEN_TMEM_NARROW_MIN_MK = 2**23
 TF32_WIDEN_KERNEL_NARROW_N = 256
 TF32_WIDEN_KERNEL_NARROW_M = 1024
+TF32_WIDEN_KERNEL_NARROW_MIN_MK = 2**21
 # bytes of weight per smem stage the widened decode placement aims at: below it the per-stage hand-off, not the stream, paces a CTA
 TF32_STAGE_B_BYTES = 16384
 # ... and the most bytes one stage (FP32 A rows, BF16 landing, weight) may take, so the ring keeps several stages in flight
@@ -161,7 +169,7 @@ def _decode_folds_in_cluster(m: int, n: int, chunks: int, sm_count: int) -> bool
     return chunks <= TF32_DECODE_MAX_CLUSTER_K or -(-m // 64) * -(-n // _decode_tile_n(m, n, chunks, sm_count)) * chunks <= sm_count // 2
 
 
-def widen_in_kernel(m: int, n: int, chunks: int, sm_count: int) -> bool:
+def widen_in_kernel(m: int, n: int, k: int, chunks: int, sm_count: int) -> bool:
     """Where a BF16 activation is widened (measured, B300 / B200). In the kernel each N tile widens its own copy of A on the
     1-CTA instruction; the cast pass widens A once, at the cost of a launch and 6 bytes per element of traffic. The kernel wins at decode when its placement folds the chunks in a cluster (with
     the workspace split the cast pass is level or ahead), and when one or two N tiles cover the weight at large M."""
@@ -169,7 +177,7 @@ def widen_in_kernel(m: int, n: int, chunks: int, sm_count: int) -> bool:
         return False
     if m <= TF32_WIDEN_KERNEL_DECODE_M:
         return _decode_folds_in_cluster(m, n, chunks, sm_count)
-    return n <= TF32_WIDEN_KERNEL_NARROW_N and m >= TF32_WIDEN_KERNEL_NARROW_M
+    return n <= TF32_WIDEN_KERNEL_NARROW_N and m >= TF32_WIDEN_KERNEL_NARROW_M and m * k >= TF32_WIDEN_KERNEL_NARROW_MIN_MK
 
 
 def _ctas(m, n, knobs):
@@ -250,10 +258,15 @@ def select_schedule(m, n, k, b_major, device, *, in_fmt="bf16", batch=1, widen_a
 
 def _place_widen(m, n, k, b_major, chunks, sm_count):
     """Where the cost model widens a BF16 activation (the bits do not depend on it)."""
-    min_m = TF32_WIDEN_TMEM_WIDE_MIN_M if n >= TF32_WIDEN_TMEM_WIDE_N else TF32_WIDEN_TMEM_MIN_M
-    if m >= min_m and _tf32_candidates(m, n, k, b_major, chunks, "tmem"):
+    if n >= TF32_WIDEN_TMEM_WIDE_N:
+        min_mk = TF32_WIDEN_TMEM_WIDE_MIN_MK
+    elif n < TF32_WIDEN_TMEM_NARROW_N and k < TF32_WIDEN_TMEM_NARROW_K:
+        min_mk = TF32_WIDEN_TMEM_NARROW_MIN_MK
+    else:
+        min_mk = TF32_WIDEN_TMEM_MIN_MK
+    if m >= TF32_WIDEN_TMEM_MIN_M and m * k >= min_mk and _tf32_candidates(m, n, k, b_major, chunks, "tmem"):
         return "tmem"
-    return "kernel" if widen_in_kernel(m, n, chunks, sm_count) else "prepass"
+    return "kernel" if widen_in_kernel(m, n, k, chunks, sm_count) else "prepass"
 
 
 @lru_cache(maxsize=4096)
