@@ -125,6 +125,7 @@ from cudnn.frost.tile_dsl.mma import desc_opaque, mma_step, mma_ts_step
 from cudnn.frost.tile_dsl.swizzle import swizzle_xor, swizzle_xor_128b, swizzle_xor_32b
 from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_store_commit, tma_store_tile, tma_store_wait, tma_tensormap_acquire
 from cudnn.frost.tile_dsl.pointwise import (
+    opaque_f32,
     sigmoid2,
     sigmoid,
     opaque_f32_zero,
@@ -1238,11 +1239,11 @@ def compute0_warp_group(
             if cutlass.const_expr(cfg.safe_gate):
                 for row_pair in cutlass.range_constexpr(cfg.b_t // 2):
                     y0, y1 = fadd2(gate_raw[2 * row_pair], gate_raw[2 * row_pair + 1], cg0_dt_bias_value, cg0_dt_bias_value)
-                    z0, z1 = fmul2(cg0_a_log_exp, cg0_a_log_exp, y0, y1)
+                    a_log_exp = opaque_f32(1.0) if cutlass.const_expr(mA_log is None) else cg0_a_log_exp
+                    z0, z1 = fmul2(a_log_exp, a_log_exp, y0, y1)
                     sig0, sig1 = sigmoid2(z0, z1)
-                    g_prefix_regs[2 * row_pair], g_prefix_regs[2 * row_pair + 1] = fmul2(
-                        sig0, sig1, cutlass.Float32(cfg.gate_scale_log2), cutlass.Float32(cfg.gate_scale_log2)
-                    )
+                    gate_scale_log2 = opaque_f32(cfg.gate_scale_log2)
+                    g_prefix_regs[2 * row_pair], g_prefix_regs[2 * row_pair + 1] = fmul2(sig0, sig1, gate_scale_log2, gate_scale_log2)
             else:
                 for row in cutlass.range_constexpr(cfg.b_t):
                     g_prefix_regs[row] = gate_scale(cfg, gate_raw[row])

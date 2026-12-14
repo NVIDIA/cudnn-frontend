@@ -94,7 +94,7 @@ import cutlass.experimental.primitives as nvvm
 
 from cutlass.cute.arch.nvvm_wrappers import inline_ptx
 
-from cudnn.frost.tile_dsl.pointwise import fmax_f32, sigmoid
+from cudnn.frost.tile_dsl.pointwise import fmax_f32, opaque_f32, sigmoid
 from cudnn.frost.tile_dsl.swizzle import swizzle_xor_128b
 
 STEEP_LOG2_PREFIX: float = -120.0
@@ -290,11 +290,11 @@ def classify_steep_channel(cfg: cutlass.Constexpr, prefix, raw_k_ptr, channel, c
             if cutlass.const_expr(cfg.io_dtype == cutlass.Float16):
                 inf_bits = cutlass.Int32(0x7C00)
                 exp_bound = (warp_max_u32 >> cutlass.Int32(10)).to(cutlass.Float32) - cutlass.Float32(29.0)
-                upper_thresh = fmax_f32(cutlass.Float32(STEEP_LOG2_PREFIX_FP16), exp_bound)
+                upper_thresh = fmax_f32(opaque_f32(STEEP_LOG2_PREFIX_FP16), exp_bound)
             else:
                 inf_bits = cutlass.Int32(0x7F80)
                 exp_bound = (warp_max_u32 >> cutlass.Int32(7)).to(cutlass.Float32) - cutlass.Float32(253.0)
-                upper_thresh = fmax_f32(cutlass.Float32(STEEP_LOG2_PREFIX), exp_bound)
+                upper_thresh = fmax_f32(opaque_f32(STEEP_LOG2_PREFIX), exp_bound)
             maybe_steep = (warp_max_u32 >= inf_bits) or (prefix < upper_thresh)
             any_maybe = cutlass.Int32(nvvm.vote_sync(0xFFFFFFFF, maybe_steep, nvvm.VoteSync.BALLOT))
             if cutlass.const_expr(channel_rows < cfg.threads_per_warp):

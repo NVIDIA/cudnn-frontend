@@ -3,6 +3,7 @@
 
 
 import inspect
+import struct
 from typing import Type
 
 import cutlass
@@ -1188,6 +1189,11 @@ def opaque_f32_bits(bits: int) -> cutlass.Float32:
     if not 0 <= int(bits) < (1 << 32):
         raise ValueError(f"opaque_f32_bits: bits must be a 32-bit pattern, got {bits!r}")
     return inline_ptx(f"mov.b32 {{$w0}}, 0x{int(bits):08X};", write_only_types=[cutlass.Float32])
+
+
+def opaque_f32(value: float) -> cutlass.Float32:
+    """``fp32(value)`` as a REGISTER operand the optimizer cannot fold (:func:`opaque_f32_bits`)."""
+    return opaque_f32_bits(struct.unpack("<I", struct.pack("<f", value))[0])
 
 
 @cute.jit

@@ -145,6 +145,7 @@ from cudnn.frost.tile_dsl.mma import desc_halves, mma_halves, mma_step
 from cudnn.frost.tile_dsl.swizzle import swizzle_xor_128b, swizzle_xor_32b
 from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_store_commit, tma_store_tile, tma_store_wait, tma_tensormap_acquire
 from cudnn.frost.tile_dsl.pointwise import (
+    opaque_f32,
     sigmoid,
     sigmoid2,
     f16x2_to_f32,
@@ -1765,9 +1766,11 @@ def compute0_warp_group(
                 token_idx1 = chunk_idx * cutlass.Int32(cfg.b_t) + row1
                 if cutlass.const_expr(cfg.safe_gate):
                     y0, y1 = fadd2(gate0, gate1, cg0_dt_bias_value, cg0_dt_bias_value)
-                    z0, z1 = fmul2(cg0_a_log_exp, cg0_a_log_exp, y0, y1)
+                    a_log_exp = opaque_f32(1.0) if cutlass.const_expr(mA_log is None) else cg0_a_log_exp
+                    z0, z1 = fmul2(a_log_exp, a_log_exp, y0, y1)
                     sig0, sig1 = sigmoid2(z0, z1)
-                    g_log0, g_log1 = fmul2(sig0, sig1, cutlass.Float32(cfg.gate_scale_log2), cutlass.Float32(cfg.gate_scale_log2))
+                    gate_scale_log2 = opaque_f32(cfg.gate_scale_log2)
+                    g_log0, g_log1 = fmul2(sig0, sig1, gate_scale_log2, gate_scale_log2)
                     gate0 = g_log0 if token_idx0 < batch_seqlen else cutlass.Float32(0.0)
                     gate1 = g_log1 if token_idx1 < batch_seqlen else cutlass.Float32(0.0)
                 else:
