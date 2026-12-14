@@ -1346,9 +1346,11 @@ _SM120_DECODE_PAGED_COSTS = (4.0, 0.0, 0.06)
 
 def sm120_decode_split_candidates(*, sm_count: int, kv_stages: int) -> List[int]:
     """The power-of-two ladder of :func:`split_kv_candidates` plus its multiples of three, which fill a wave of SMs
-    where no power of two does (48 SMs: 1 unit at 48, 4 units at 12)."""
+    where no power of two does (48 SMs: 1 unit at 48, 4 units at 12). Both stop at the ladder's own bound, one stage
+    per chunk and the SM count rounded up to a power of two, not at the ladder's last power of two."""
     ladder = split_kv_candidates(sm_count=sm_count, kv_tiles=kv_stages, min_tiles=1)
-    return sorted(set(ladder) | {3 * s for s in ladder if 3 * s <= ladder[-1]})
+    bound = min(1 << max(0, (sm_count - 1).bit_length()), kv_stages)
+    return sorted(set(ladder) | {3 * s for s in ladder if 3 * s <= bound})
 
 
 def choose_sm120_decode_split_kv(

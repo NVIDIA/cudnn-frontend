@@ -536,7 +536,7 @@ def test_sm120_decode_split_model_anchors():
 def test_sm120_decode_split_follows_the_board_and_the_tile():
     """The decode split model's device and tile terms: GB10 (cc 12.1) reaches its DRAM bound with fewer CTAs than a
     cc 12.0 board of the same SM count, a 32-row Q tile streams slower than a 16-row one and so splits no less, and a
-    multiple of three fills a 48-SM wave where no power of two does."""
+    multiple of three fills a 48-SM wave where no power of two does, up to one stage per chunk."""
     from cudnn.sdpa.fwd import heuristics
     from cudnn.sdpa.fwd.config_sm120 import decode_stage_bytes
 
@@ -555,6 +555,9 @@ def test_sm120_decode_split_follows_the_board_and_the_tile():
     # 32 units of the 32-row tile over 128 stages: split 2 measured 24.4 us against 33.7 unsplit (RTX 5090).
     assert choose(units=32, kv_stages=128, stage_bytes=decode_stage_bytes(64, 64), d_v=64, sm_count=170, tile_m=32) == 2
     assert choose(units=4, paged=True, device_cc=(12, 1), **on_48_sms) == 12
+    # The multiples of three reach the stage bound, not just the ladder's last power of two: one stage per chunk at 12.
+    assert heuristics.sm120_decode_split_candidates(sm_count=48, kv_stages=12)[-1] == 12
+    assert choose(units=4, kv_stages=12, stage_bytes=decode_stage_bytes(256, 256), d_v=256, sm_count=48, paged=True, device_cc=(12, 1)) == 12
 
 
 @pytest.mark.L0
