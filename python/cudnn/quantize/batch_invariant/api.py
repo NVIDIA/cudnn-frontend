@@ -20,7 +20,7 @@ or fp32 (one class per format: the 16-bit inputs are exact widenings).
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from typing import Any, Callable, Optional, Tuple
 
 import torch
 
@@ -28,8 +28,8 @@ from cudnn._tupledict import TupleDict
 from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error
 from cudnn.frost.pdl import graph_pdl_default
 
-from .layout import layout_name, padded_sf_cols, padded_sf_rows, sf_numel
-from .mx_schedule import BLOCK, MXQuantConfig, default_config, num_blocks
+from .layout import SF_ROW_TILE, layout_name, padded_sf_cols, padded_sf_rows, sf_numel
+from .mx_schedule import BLOCK, MAX_TILE_GRID_Y, MXQuantConfig, default_config, num_blocks
 from .mx_spec import DEFAULT_RULE, FORMATS, MXFP4, MXFP8, MXFormat, ScaleRule
 
 CLASS_MXFP8 = "mxfp8.quant"
@@ -128,7 +128,22 @@ def device_sm_count(device) -> int:
     return _sm_count_cache[key]
 
 
+_get_compiled_kernel: Optional[Callable[..., Any]] = None
+
+
+def _compiled_kernel(*key, **kwargs):
+    """``mx_kernel.get_compiled_kernel`` imported on first use; resolves dynamically so monkeypatches on ``mx_kernel`` apply."""
+    global _get_compiled_kernel
+    if _get_compiled_kernel is None:
+        from . import mx_kernel
+
+        _get_compiled_kernel = mx_kernel
+    return _get_compiled_kernel.get_compiled_kernel(*key, **kwargs)
+
+
 def _rows(t: torch.Tensor, K: int, name: str) -> torch.Tensor:
+    if t.dim() == 2 and t.stride(1) == 1 and t.shape[1] == K:
+        return t  # already the kernel's (rows, K) form: no view, no check to repeat
     try:
         t2 = t.view(-1, K)
     except RuntimeError:
@@ -151,15 +166,17 @@ def mx_quantize(
     config: Optional[MXQuantConfig] = None,
     enable_pdl: bool = False,
     sm_count: Optional[int] = None,
+    valid: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Quantize ``x`` (bf16 / f16 / fp32, last dim ``K`` a multiple of 32) to the MX format ``fmt``.
+    """Quantize ``x`` (bf16 / f16 / fp32, last dim ``K`` a multiple of 32) to the MX format ``fmt``. ``valid`` (int32
+    ``[M]``, negative = skip) restricts the pass to the rows marked live: the same bytes on those rows; a dead row's
+    input is not read, its scale bytes are zero, and its code bytes are zero when ``out is None`` or left untouched in
+    caller-supplied ``out`` buffers.
 
     Returns ``(codes, sf)``: ``codes`` uint8 of shape ``(..., K)`` (e4m3 bytes); ``sf`` the flat uint8 UE8M0 scale bytes in the layout ``swizzled``
     names: ``"128x4"`` (rows padded to 128, scale columns to 4, padding zero), ``"8x4"`` (rows padded to 8, columns to 4)
     or ``"linear"`` (``M x K/32``). Bitwise identical for every ``config`` in :func:`mx_schedule.all_valid_configs`, for
     every batch composition, every SM count and the three layouts."""
-    from .mx_kernel import get_compiled_kernel
-
     if x.dtype not in _DTYPE_STR:
         raise ValueError(f"input dtype {x.dtype} not supported (bf16 / f16 / fp32)")
     swizzled = layout_name(swizzled)
@@ -181,10 +198,16 @@ def mx_quantize(
         sf = sf.view(torch.uint8).view(-1)
         assert sf.is_contiguous() and sf.numel() >= nsf, (sf.numel(), nsf)
         sf = sf[:nsf]
+    if M == 0 and valid is not None:
+        return codes.view(*x.shape[:-1], kbytes), sf
     if config is None:
         config = default_config(M, K, elem_bytes, sm_count or device_sm_count(x.device), swizzled)
     else:
         config.validate(K, elem_bytes, swizzled)
+        if config.mode == "tile" and padded_M // SF_ROW_TILE > MAX_TILE_GRID_Y:
+            raise ValueError(
+                f"config {config.describe()} launches grid.y = {padded_M // SF_ROW_TILE} > {MAX_TILE_GRID_Y} at M = {M}; " "use a row configuration"
+            )
     if x2.data_ptr() % 16:
         # an under-aligned storage offset: the 16-byte vector loads need the base aligned (a copy is a placement)
         x2 = x2.clone(memory_format=torch.contiguous_format)
@@ -194,9 +217,19 @@ def mx_quantize(
     assert x2.stride(0) % vec == 0 or M == 1, "input row stride must be a multiple of 16 bytes"
     assert codes.stride(0) % 16 == 0 or M == 1, "codes row stride must be a multiple of 16 bytes"
     assert nb >= 1
-    kernel = get_compiled_kernel(_DTYPE_STR[x.dtype], K, config, fmt, rule, swizzled, bool(enable_pdl) and graph_pdl_default(), x.device.index)
-    kernel(x2, codes, sf, M, K, padded_M)
-    return codes.view(*x.shape[:-1], kbytes), sf
+    pdl = bool(enable_pdl) and graph_pdl_default()
+    if valid is None:
+        kernel = _compiled_kernel(_DTYPE_STR[x.dtype], K, config, fmt, rule, swizzled, pdl, x.device.index)
+        kernel(x2, codes, sf, M, K, padded_M)
+    else:
+        if valid.device != x.device or valid.dtype != torch.int32 or valid.dim() != 1 or not valid.is_contiguous() or valid.numel() < M:
+            raise ValueError(f"valid must be a 1-D contiguous int32 tensor on {x.device} of at least {M} elements")
+        masked_mode = "zero" if out is None else True
+        kernel = _compiled_kernel(_DTYPE_STR[x.dtype], K, config, fmt, rule, swizzled, pdl, x.device.index, masked=masked_mode)
+        kernel(x2, codes, sf, valid, M, K, padded_M)
+    if x.dim() != 2:
+        codes = codes.view(*x.shape[:-1], kbytes)
+    return codes, sf
 
 
 def mxfp8_quantize_forward(
@@ -207,6 +240,7 @@ def mxfp8_quantize_forward(
     *,
     config: Optional[MXQuantConfig] = None,
     sm_count: Optional[int] = None,
+    valid: Optional[torch.Tensor] = None,
 ) -> TupleDict:
     """Quantize ``input`` (bf16, f16 or fp32, shape ``(..., K)``, ``K`` a multiple of 32) to MXFP8: the class ``mxfp8.quant``.
 
@@ -214,7 +248,11 @@ def mxfp8_quantize_forward(
     ``padded_K = ceil(K / alignment) * alignment`` (the padding columns are zero e4m3 bytes under a zero scale byte),
     ``sf`` the flat ``uint8`` UE8M0 scales of ``sf_layout``: ``"128x4"`` (rows padded to 128 and scale columns to 4),
     ``"8x4"`` (rows to 8, columns to 4) or ``"linear"`` (``M x padded_K / 32``). FlashInfer's ``SfLayout`` members are
-    accepted as well. ``enable_pdl=None`` follows the device (programmatic dependent launch on SM >= 9.0).
+    accepted as well. ``enable_pdl=None`` follows the device (programmatic dependent launch on SM >= 9.0). ``valid``
+    (optional 1-D contiguous ``int32`` tensor on ``input.device`` of at least ``M`` elements; ``valid[r] < 0`` marks row
+    ``r`` inactive): the quantization kernel skips reading inactive rows (host-side alignment/row-padding copies may still
+    stage ``input`` when ``padded_K > K`` or ``input`` is misaligned) and writes deterministic ``+0`` codes and ``0`` scale
+    bytes for inactive rows.
 
     A row's codes and scale bytes depend on the row alone: they are the same for any batch size, row position, tile
     configuration and SM count. ``config`` / ``sm_count`` force a configuration / another part's dispatcher pick
@@ -262,8 +300,11 @@ def mxfp8_quantize_forward(
         codes = torch.empty((*input.shape[:-1], padded_k), dtype=torch.float8_e4m3fn, device=input.device)
         sf = torch.empty(sf_numel(0, padded_k, BLOCK, layout), dtype=torch.uint8, device=input.device)
         return TupleDict(x_q=codes, sf=sf)
-    codes, sf = mx_quantize(x2, MXFP8, layout, config=config, enable_pdl=bool(enable_pdl), sm_count=sm_count)
-    return TupleDict(x_q=codes.view(torch.float8_e4m3fn).view(*input.shape[:-1], padded_k), sf=sf)
+    codes, sf = mx_quantize(x2, MXFP8, layout, config=config, enable_pdl=bool(enable_pdl), sm_count=sm_count, valid=valid)
+    codes = codes.view(torch.float8_e4m3fn)
+    if input.dim() != 2:
+        codes = codes.view(*input.shape[:-1], padded_k)
+    return TupleDict(x_q=codes, sf=sf)
 
 
 def mxfp4_quantize_forward(
@@ -315,7 +356,9 @@ def mxfp4_quantize_forward(
         sf = torch.empty(sf_numel(0, K, BLOCK, layout), dtype=torch.uint8, device=input.device).view(-1, padded_sf_cols(K, BLOCK, layout))
         return TupleDict(fp4=codes, sf=sf)
     codes, sf = mx_quantize(x2, MXFP4, layout, config=config, enable_pdl=bool(enable_pdl), sm_count=sm_count)
-    return TupleDict(fp4=codes.view(*input.shape[:-1], K // 2), sf=sf.view(-1, padded_sf_cols(K, BLOCK, layout)))
+    if input.dim() != 2:
+        codes = codes.view(*input.shape[:-1], K // 2)
+    return TupleDict(fp4=codes, sf=sf.view(-1, padded_sf_cols(K, BLOCK, layout)))
 
 
 def format_of(name: str) -> MXFormat:

@@ -345,9 +345,10 @@ _FP32_PARTIALS = SPLIT_KV > 1
 # handshake), so the TMA-LDG warp loads the NEXT tile's Q while this tile is still in its tail -- a tile of one or two KV steps (a sliding window,
 # a short cache at batch) no longer pays the O drain + alias round trip + Q load latency in series.  It needs O out of the slab: the fp32 split
 # partials already go straight from TMEM to the workspace, and the dense / paged half output is stored directly by the correction warps
-# (DIRECT_O). Unsplit THD keeps the staged TMA store; split THD writes FP32 partials directly, so it can release Q after the final BMM1 too.
+# (DIRECT_O). Split THD writes FP32 partials directly, so it can release Q after the final BMM1 too; unsplit THD stores O directly on the
+# batch-invariant class (each row at its sequence's O origin) and keeps the staged TMA store elsewhere.
 # ``PARAMS.early_q`` (the adapter's claim of the measured cc) gates it: a part nobody measured keeps the staged store.
-EARLY_Q = bool(PARAMS.early_q) and (not CFG.THD_VARLEN or _FP32_PARTIALS) and (not RAGGED_Q)
+EARLY_Q = bool(PARAMS.early_q) and (not CFG.THD_VARLEN or _FP32_PARTIALS or bool(getattr(CFG, "BI", 0))) and (not RAGGED_Q)
 DIRECT_O = EARLY_Q and not _FP32_PARTIALS
 # Quadrant-cooperative softmax (``PARAMS.decode_quad``, the d64 flavor).  A decode step has at most QUAD_ROWS = 32 live Q rows (S_q x PACK_G), a quarter
 # of the tile's 128 TMEM lanes, yet each of the four softmax warps -- one per lane quadrant -- exponentiates all 128 key columns of its 32 lanes, so the
@@ -595,6 +596,8 @@ def _kernel(
     o_direct: Optional[cute.Tensor] = None,
     thd_origins: Optional[cute.Tensor] = None,
     o_scale: Optional[cutlass.Float32] = None,
+    # The origins row of O under THD_VARLEN with origins (-1: O is bound without offsets and sits at the compact Q prefix).
+    thd_o_row: cutlass.Constexpr[int] = 3,
     # NVFP4 K/V: the E4M3 block scales, K's / V's view with D -> D / 16 (None-specialized otherwise).
     sf_k_tensor: Optional[cute.Tensor] = None,
     sf_v_tensor: Optional[cute.Tensor] = None,
@@ -921,6 +924,7 @@ def _kernel(
             thd_origins=thd_origins,
             o_scale=o_scale,
             n_splits=rt_splits,
+            thd_o_row=thd_o_row,
         )
 
     elif warp_idx == CFG.MMA_WARP_ID:
@@ -1045,7 +1049,7 @@ def _kernel(
             )
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 # The in-launch reduction runs on the softmax and correction warpgroups (their register budgets hold the fold); the service warps only
 # pass the cluster barrier.
@@ -1257,10 +1261,12 @@ def _stage_block_scales(
 
 
 @cute.jit
-def _stage_th_scales(sf_k, sf_v, side, bt_k, bt_v, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, dense_row, tma_batch, bar):
+def _stage_th_scales(sf_k, sf_v, side, bt_k, bt_v, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, dense_row, tma_batch, bar, thd_rows=None):
     """TH_KV: copy one tile's FP32 per-key K scales, then its V scales, into ``side`` (``TH_SLOT`` floats) with 4-byte
     ``cp.async`` copies hooked to ``bar`` (as :func:`_stage_block_scales`); lane l takes keys l, l + 32, ... A key past the
-    cache or in a page wholly before the sliding window gets 0, so a garbage scale never meets the softmax or P V."""
+    cache or in a page wholly before the sliding window gets 0, so a garbage scale never meets the softmax or P V.
+    Ragged K/V (``thd_rows`` = K's and V's first token rows and the sequence's key count): each side's scale rows start at
+    its port's token origin, since the scales share K's / V's ragged offsets; a key past the sequence gets 0."""
     lane = cute.arch.lane_idx()
     for side_i in cutlass.range_constexpr(2):
         sf = sf_k if side_i == 0 else sf_v
@@ -1275,6 +1281,11 @@ def _stage_th_scales(sf_k, sf_v, side, bt_k, bt_v, batch_idx, kv_head_idx, n_pag
                 first = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)])
                 second = g % cutlass.Int32(PAGE_SIZE)
                 live = cutlass.Int32((slot >= first_page_b) & (slot < n_pages_b))
+            elif cutlass.const_expr(thd_rows is not None):
+                row = kv_tile * cutlass.Int32(CFG.TILE_N) + key
+                second = thd_rows[side_i] + row
+                live = cutlass.Int32(row < thd_rows[2])
+                first = cutlass.Int32(0)
             else:
                 second = dense_row + key
                 live = cutlass.Int32(second < sf.shape[1])
@@ -1376,7 +1387,20 @@ def _mixed_fp8_issue(
     if cutlass.const_expr(th is not None):
         # TH_KV (the K tile's issue): the tile's K and V per-key scales ride the raw K slot's barrier.
         _stage_th_scales(
-            th[0], th[1], th[2], block_table, th[3], batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, dense_row, tma_batch, copy_bar.smem_ptr
+            th[0],
+            th[1],
+            th[2],
+            block_table,
+            th[3],
+            batch_idx,
+            kv_head_idx,
+            n_pages_b,
+            first_page_b,
+            kv_tile,
+            dense_row,
+            tma_batch,
+            copy_bar.smem_ptr,
+            th[4],
         )
         cute.arch.sync_warp()
     copy_bar.arrive(n_bytes=src.elems_per_stage, pred=nvvm.elect_sync())
@@ -1625,6 +1649,14 @@ def _tmaldg_warp_group(
             # view's token extent zero-fills through TMA OOB.  Dense: the
             # (B, H, S, D) descriptor's batch coord.
             q_seq_off, kv_seq_off, q_tma_batch = _thd_tma_offsets(seq_kv_lens_tensor, batch_idx, n_batch)
+            th_rows = None
+            if cutlass.const_expr(TH_KV and CFG.THD_VARLEN and not PAGED_KV):
+                # Ragged K/V: the per-key scales follow K's and V's token origins (their ragged offsets are K's and V's).
+                th_k0 = th_v0 = kv_seq_off
+                if cutlass.const_expr(thd_origins is not None):
+                    th_k0 = cutlass.Int32(thd_port_origin(thd_origins, 1, batch_idx, kv_seq_off))
+                    th_v0 = cutlass.Int32(thd_port_origin(thd_origins, 2, batch_idx, kv_seq_off))
+                th_rows = (th_k0, th_v0, eff_seqlen_kv)
             if cutlass.const_expr(thd_origins is not None):
                 q_map = (o_desc_words.iterator.raw_ptr() + (n_batch + 1 + batch_idx) * TENSOR_MAP_QWORDS).tospace(cutlass.AddressSpace.generic)
                 tma_tensormap_acquire(q_map)
@@ -1682,7 +1714,7 @@ def _tmaldg_warp_group(
                         sSF.subview(raw_state.idx * cutlass.Int32(SF_SLOT_BYTES)) if cutlass.const_expr(NVFP4_KV) else None,
                         SF_ROW_K,
                         (
-                            (sf_k_tensor, sf_v_tensor, th[0].subview(raw_state.idx * cutlass.Int32(TH_SLOT)), block_table_v_tensor)
+                            (sf_k_tensor, sf_v_tensor, th[0].subview(raw_state.idx * cutlass.Int32(TH_SLOT)), block_table_v_tensor, th_rows)
                             if cutlass.const_expr(TH_KV)
                             else None
                         ),
@@ -3440,6 +3472,7 @@ def _correction_warp_group(
     thd_origins=None,
     o_scale=None,
     n_splits=None,
+    thd_o_row: cutlass.Constexpr[int] = 3,
 ):
     """Correction warp group: 4 warps x 32 lanes = 128 lanes, 1 lane per O row.
 
@@ -3824,15 +3857,27 @@ def _correction_warp_group(
                 row_zero = row_zero | (bounds.right <= bounds.left)
             if cutlass.const_expr(CFG.SEQ_Q_LENS_PRESENT):
                 row_zero = row_zero | row_trim
+            o_row_valid = q_row_global < seqlen_q
+            o_row_batch = batch_idx
+            o_row = q_row_global
+            if cutlass.const_expr(CFG.THD_VARLEN):
+                # Packed [1, T, H, D] O: the row's token is its sequence's O origin plus its sequence-local row.
+                _ocu = cutlass.make_array_view(seq_kv_lens_tensor)
+                _o_cu_q_b = cutlass.Int32(_ocu[n_batch + batch_idx])
+                o_row_valid = q_row_global < cutlass.Int32(_ocu[n_batch + batch_idx + cutlass.Int32(1)]) - _o_cu_q_b
+                _o_base = thd_port_origin(thd_origins, thd_o_row, batch_idx, _o_cu_q_b) if cutlass.const_expr(thd_origins is not None) else _o_cu_q_b
+                o_row_batch = cutlass.Int32(0)
+                # 64-bit: an O port's origins may address past 2**31 token rows (sparse ragged offsets).
+                o_row = cutlass.Int64(_o_base + cutlass.Int64(q_row_global))
             _store_o_tile_direct(
                 o_direct,
                 tmem_base_epi,
                 LAYOUT.O0_OFF,
                 inv_sum,
                 row_zero,
-                q_row_global < seqlen_q,
-                batch_idx,
-                q_row_global,
+                o_row_valid,
+                o_row_batch,
+                o_row,
                 row_head_idx,
                 CFG.TILE_O,
                 O_CHUNK,
@@ -4108,6 +4153,7 @@ def _launch(
         o_tensor if cutlass.const_expr(DIRECT_O) else None,
         thd_origins=origins if cutlass.const_expr(thd_origin_ptrs is not None) else None,
         o_scale=o_scale if cutlass.const_expr(O_SCALE) else None,
+        thd_o_row=3 if cutlass.const_expr(thd_origin_specs is not None and thd_origin_specs[3] is not None) else -1,
         sf_k_tensor=sf_k_tensor if cutlass.const_expr(NVFP4_KV or TH_KV) else None,
         sf_v_tensor=sf_v_tensor if cutlass.const_expr(NVFP4_KV or TH_KV) else None,
         n_splits=n_splits if RUNTIME_SPLIT else cutlass.Int32(SPLIT_KV),
@@ -4708,8 +4754,9 @@ def compile(  # noqa: A001
     # The scale staging addresses keys through the page table or the dense (batch, row) view, so ragged Q needs paged K/V.
     if NVFP4_KV and (CFG.THD_VARLEN or RAGGED_Q or thd_origin_specs is not None) and not PAGED_KV:
         raise ValueError("NVFP4 K/V: dense K/V with dense Q, or paged K/V (the block-scale staging has no ragged K/V addressing)")
-    if TH_KV and ((CFG.THD_VARLEN or RAGGED_Q or thd_origin_specs is not None) and not PAGED_KV or QUAD):
-        raise ValueError("per-key K / V scales: dense K/V with dense Q, or paged K/V, on the one-warpgroup softmax body")
+    # Ragged K/V: the scale staging follows K's and V's token origins, so ragged Q over dense K/V has no scale addressing.
+    if TH_KV and (RAGGED_Q and not PAGED_KV or QUAD):
+        raise ValueError("per-key K / V scales: dense K/V with dense Q, paged K/V, or ragged K/V, on the one-warpgroup softmax body")
     if not (0 < d_qk <= CFG.TILE_K and 0 < d_v <= CFG.TILE_O):
         raise ValueError(f"d128 envelope: need 0 < d_qk <= {CFG.TILE_K} and 0 < d_v <= {CFG.TILE_O}; got ({d_qk}, {d_v})")
     if (d_qk * CFG.BPE) % 16 != 0 or (d_v * CFG.BPE_O) % 16 != 0:

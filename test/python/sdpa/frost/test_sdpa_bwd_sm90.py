@@ -127,7 +127,7 @@ def _tensors(dt, d, causal, b, hq, hkv, sq, sk, seed=729, bottom_right=False):
     return tensors, expected, keep
 
 
-def _case(dt, d, causal, b, hq, hkv, sq, sk, deterministic=True, seed=729, bottom_right=False):
+def _case(dt, d, causal, b, hq, hkv, sq, sk, deterministic=True, seed=729, bottom_right=False, workspace_fill=0xA5):
     """A dense graph pinned to the Hopper chain: its three launches, its workspace, the fp64 gate."""
     from cudnn.sdpa.bwd.d128_contract import relay_workspace_layout
 
@@ -156,7 +156,7 @@ def _case(dt, d, causal, b, hq, hkv, sq, sk, deterministic=True, seed=729, botto
     assert required == prepared.spec.workspace_bytes >= relay_workspace_layout(b, hq, sq, dqk)[1]
     refs.update(zip(("dq", "dk", "dv"), outputs))
     pack = {refs[n]: value for n, value in tensors.items()}
-    workspace = torch.full((required,), 0xA5, dtype=torch.uint8, device="cuda")
+    workspace = torch.full((required,), workspace_fill, dtype=torch.uint8, device="cuda")
     graph.execute(pack, workspace)
     torch.cuda.synchronize()
     case = SimpleNamespace(graph=graph, tensors=tensors, refs=refs, pack=pack, expected=expected, keep=keep, dt=dt, workspace=workspace)
@@ -254,6 +254,35 @@ def test_default_request_matches_fp64_with_repeatable_dk_dv(d, causal, hq, hkv, 
 
 
 @requires_hopper
+@pytest.mark.parametrize(
+    "d,causal,bottom_right,deterministic,sq,sk",
+    [
+        (128, False, False, False, 257, 193),
+        (128, True, False, True, 257, 257),
+        (128, True, False, False, 257, 257),
+        (64, True, True, True, 130, 257),
+        (_WIDE, True, False, True, 129, 129),
+        (_WIDE, False, False, False, 257, 385),
+        (256, True, False, False, 257, 257),
+        (256, True, True, True, 129, 450),
+    ],
+    ids=[
+        "d128-dense",
+        "d128-causal-det",
+        "d128-causal",
+        "d64-bottom-right-det",
+        "d192x128-causal-det",
+        "d192x128-dense",
+        "d256-causal",
+        "d256-bottom-right-det",
+    ],
+)
+def test_nan_workspace_does_not_reach_dq(d, causal, bottom_right, deterministic, sq, sk):
+    """The chain writes every dQ scratch row it reads, so a NaN-filled workspace still gives the fp64 result."""
+    _case(torch.bfloat16, d, causal, 2, 4, 2, sq, sk, deterministic=deterministic, bottom_right=bottom_right, workspace_fill=0xFF)
+
+
+@requires_hopper
 @pytest.mark.parametrize("sq", [128, 129, 133])
 def test_d192_cast_at_the_scratch_row_boundary(sq):
     """D192 casts five 24-lane rows per block, so the grid runs past the last row; one head and batch put the scratch's end there.
@@ -322,8 +351,17 @@ def test_deterministic_request_replays_bitwise(bottom_right, d):
         (torch.bfloat16, 64, True, 2, 8, 4, 129, 2177, True),
         (torch.bfloat16, _WIDE, True, 2, 8, 8, 1536, 1536, False),
         (torch.float16, 256, True, 2, 8, 4, 1536, 2177, True),
+        # past the causal round-order limits: 65 key tiles a head, 2080 CTAs in head-major order
+        (torch.bfloat16, 64, True, 1, 32, 32, 128, 8320, True),
     ],
-    ids=["d128-dense-256cta", "d64-causal-144cta", "d64-bottom-right-gqa-144cta", "d192x128-causal-192cta", "d256-bottom-right-gqa-288cta"],
+    ids=[
+        "d128-dense-256cta",
+        "d64-causal-144cta",
+        "d64-bottom-right-gqa-144cta",
+        "d192x128-causal-192cta",
+        "d256-bottom-right-gqa-288cta",
+        "d64-bottom-right-head-major-2080cta",
+    ],
 )
 def test_multiwave_grid_matches_fp64_and_repeats(dt, d, causal, b, hq, hkv, sq, sk, bottom_right):
     assert (sk + 127) // 128 * hkv * b > torch.cuda.get_device_properties(0).multi_processor_count

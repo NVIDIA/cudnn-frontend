@@ -83,6 +83,7 @@ from cudnn.frost.tile_dsl.barrier import wait_on_dependent_grids
 from cudnn.frost.tile_dsl.pointwise import opaque_f32_zero, softplus
 
 from .host import get_dtype
+from .thd import SEQ_PLAN_STORE
 from .tail import gate_body
 from cudnn.frost.device import current_device
 from cudnn.frost.pdl import graph_pdl_default
@@ -1036,10 +1037,12 @@ def write_item(
     first_head_lo=None,
     item_base=None,
     first_slot: cutlass.Constexpr[int] = 0,
+    mSeqPlan=None,
 ):
     """Final-table row ``dst`` from source item ``src``: the walk's staged row, (``gen``) the
     synthesized uncut item ``(0, nc, 0, nc)``, or (``chain``) the piece item regenerated from
-    ``mCuSeqlens`` (then the piece-wise ``cu_pieces``), ``mRowBase`` and ``mSlotRows``."""
+    ``mCuSeqlens`` (then the piece-wise ``cu_pieces``), ``mRowBase`` and ``mSlotRows``.  ``mSeqPlan`` (the sequence plan of
+    ``common/thd.py``): an uncut item stores its final state only where the plan's ``SEQ_PLAN_STORE`` word is nonzero."""
     if cutlass.const_expr(chain):
         slot, head_idx, row_start, row_end, num_chunks, final_dst, dstate_dst = piece_item_bounds(
             b_t, n_heads_out, mCuSeqlens, mRowBase, mSlotRows, src, expand_num, first_head_lo, first_slot
@@ -1067,7 +1070,10 @@ def write_item(
         mWorkItems[dst, 5] = batch_num_chunks
         mWorkItems[dst, 6] = batch_start
         mWorkItems[dst, 7] = batch_end
-        mWorkItems[dst, WORK_ITEM_FINAL_DST] = batch_idx
+        final_dst = batch_idx
+        if cutlass.const_expr(mSeqPlan is not None):
+            final_dst = batch_idx if cutlass.Int32(mSeqPlan[batch_idx, SEQ_PLAN_STORE]) != cutlass.Int32(0) else cutlass.Int32(-1)
+        mWorkItems[dst, WORK_ITEM_FINAL_DST] = final_dst
         mWorkItems[dst, WORK_ITEM_DSTATE_DST] = batch_idx
     else:
         for f in cutlass.range_constexpr(WORK_ITEM_FIELDS):
@@ -1144,6 +1150,7 @@ def order_body(
     first_head_lo=None,
     item_base=None,
     first_slot: cutlass.Constexpr[int] = 0,
+    mSeqPlan: cute.Tensor | None = None,
 ):
     """Bitonic-sort the staged items by ``compute_end - compute_start``,
     longest first, into ``work_items``; with ``gen`` synthesize the uncut item
@@ -1151,7 +1158,7 @@ def order_body(
     items from the piece-wise ``cu_seqlens``, the row bases ``mRowBase`` of this
     table and the main table's row bases ``mSlotRows`` that number the flat slots
     (``mCount`` holds their number).  Thread 0 also zeroes the
-    scheduler ticket ring when one is passed.  Caller owns ``sKey``/``sIdx`` (``n_threads *
+    scheduler ticket ring when one is passed.  ``mSeqPlan`` as in :func:`write_item`.  Caller owns ``sKey``/``sIdx`` (``n_threads *
     order_elements`` Int32 each) and a 2-cell ``sSpread``.  CTA-wide barriers
     inside: every thread of the calling CTA must reach it."""
     capacity = cutlass.const_expr(n_threads * order_elements)
@@ -1176,7 +1183,22 @@ def order_body(
         i = tidx
         while i < n:
             write_item(
-                gen, b_t, n_heads_out, mCuSeqlens, mStaging, mWorkItems, i, i, expand_num, chain, mRowBase, mSlotRows, first_head_lo, item_base, first_slot
+                gen,
+                b_t,
+                n_heads_out,
+                mCuSeqlens,
+                mStaging,
+                mWorkItems,
+                i,
+                i,
+                expand_num,
+                chain,
+                mRowBase,
+                mSlotRows,
+                first_head_lo,
+                item_base,
+                first_slot,
+                mSeqPlan,
             )
             i = i + cutlass.Int32(n_threads)
     else:
@@ -1236,6 +1258,7 @@ def order_body(
                     first_head_lo,
                     item_base,
                     first_slot,
+                    mSeqPlan,
                 )
                 i2 = i2 + cutlass.Int32(n_threads)
         else:
@@ -1285,6 +1308,7 @@ def order_body(
                         first_head_lo,
                         item_base,
                         first_slot,
+                        mSeqPlan,
                     )
 
 

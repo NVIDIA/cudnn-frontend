@@ -403,33 +403,34 @@ two-SM clusters. The plan fixes the split count at compile time.
 On SM90, `deterministic=True` and the default
 `deterministic_dkv_mode='records'` use conflict-rank dKV storage for
 H16/H32/H64/H96/H128. A setup kernel builds an immutable 128-bit
-query-selection bitmap and four zero-initialized ticket words for every
-referenced `(query wave, M64 head tile, KV row)`. Each query computes its stable
-conflict rank by popcounting lower query ordinals. Ranks zero through three
-accumulate into four separate dense FP32 planes. Higher ranks reuse plane zero
-after all lower plane-zero writers for that row publish monotonically increasing
-release tickets. On a resident 128-CTA wave, D512 uses four independent column groups
-and D576 uses two, so adjacent overflow ranks can pipeline disjoint columns
-instead of serializing the complete row update. A multi-launch schedule keeps
-one ticket per row because its phases are already stream ordered. Ranks one
-through three require no ticket because their planes are disjoint. A prepared
-plan reads the device SM count once and divides each wave into cooperative
-power-of-two phases with at most one CTA per SM. Cooperative launch guarantees
-that every writer a CTA can wait for is resident; same-stream phase order
-carries completed tickets across launches. The selected phase count is compiled
-into the plan and is not queried during execution or CUDA Graph replay.
-Head tiles and later waves remain stream ordered, and
-the postprocess kernel combines the four planes in fixed order. One warp per
+query-selection bitmap for every referenced `(128-query wave, KV row)` and
+writes each query's valid rows in ascending order to the workspace; a second
+pass counts, for every KV row and wave, the queries of earlier waves that
+select the row. The queries that select a KV row are ranked in query order.
+Rank `r` accumulates into dense FP32 plane `r % 4` after rank `r - 4`
+publishes the row's ticket on that plane, so each plane chains a quarter of the
+row's queries; a query's M64 head tiles follow each other on its plane. Each
+row keeps one ticket per column phase, so a later rank starts a phase as soon as
+the earlier rank publishes it. The plan uses `min(4, 2048 / top-k)` phases,
+at least one. One launch covers every query and head tile, and each CTA
+claims the next `(query, head tile)` item from a counter, so every writer it
+can wait for is already running or done; this needs no co-residency and no
+cooperative launch. Every CTA walks its rows in ascending order, so a writer
+reaches a shared row after the lower-ranked writers that started before it.
+The postprocess kernel combines the four planes in fixed order. One warp per
 head computes `d_sink` with a fixed strided-lane/tree reduction order.
-Duplicate valid top-k indices within one query row remain outside this
-deterministic contract.
+A duplicate valid top-k index publishes its row only after the query's last
+copy. With `cli_target`, rows keep slot order and duplicate valid top-k indices
+within one query row remain outside this deterministic contract.
 
 The conflict-rank dKV allocation is
 `4 * (K64 + mask_rows) * D32 * sizeof(float)`, where
 `K64 = round_up(total_S_kv, 64)`, `D32 = round_up(D, 32)`, and
-`mask_rows = ceil(2 * ceil(total_S_q / 128) * ceil(H / 64) * K64 / D32)`.
-The factor two stores the immutable bitmap and four 32-bit column-phase ticket
-words; both groups are striped across the four planes.
+`mask_rows = ceil((W * K64 + (W + 1) * K64 / 4 + 4 * K64 + 4) / D32)` with
+`W = ceil(total_S_q / 128)`. Plane `p` stores, for KV rows `p (mod 4)`, the
+bitmaps, the earlier-wave counts and the total count, then four 32-bit
+column-phase tickets per KV row for its own rank chain; plane zero ends with the
+claim counter.
 
 An explicit `deterministic_relay_cluster_size=C`, for
 `C in {4, 8, 16, 32, 64}`, selects the previous `'shards'` cluster relay even
@@ -443,7 +444,8 @@ same row, and the postprocess combines `128 / C` planes. Its allocation is
 `(128 / C) * (K64 + mask_rows) * D32 * sizeof(float)`, with
 `mask_rows = ceil(ceil(total_S_q / 128) * ceil(H / 64) *
 (K64 / (mask_bits / C)) * (mask_bits / 32) / D32)` and `mask_bits` equal to
-64 for C64 and 32 otherwise.
+64 for C64 and 32 otherwise. Both deterministic layouts also hold the sorted
+rows, `total_S_q * topk_max * sizeof(int32)` bytes after the dKV allocation.
 The caller-owned workspace is cleared and the masks are rebuilt on every
 execution, so changing `topk_idxs` or `topk_length` between launches is safe.
 After one eager execution populates the SM90 concrete-tensor compile caches,
