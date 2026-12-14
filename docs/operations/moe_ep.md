@@ -962,12 +962,33 @@ capability `10.x`, with CuTe DSL compiler ≥ CUDA 13.4 on SM107):
   the ring or a positive integer to request a minimum ring size. Setting
   `fc1_ring_overlap=False` disables the ring when `fc1_ring_slots=None` and
   rejects `fc1_ring_slots > 0` or non-zero `CUDNN_NVFP4_FUSED_RING_BLOCKS`.
-  `recompute_fc1=True` requires `nvfp4_fused_forward=True`.
-- **Unsupported entry points**: `prepare_training(enable_combine_wgrad=True)`
-  raises `ValueError`; inference (`forward`, `autotune_inference`),
-  `autotune_training_forward`, `autotune_training_backward`,
-  `training_backward`, and `training_wgrad` raise `NotImplementedError` in the
-  forward-only NVFP4 backend.
+  `recompute_fc1=True` requires `nvfp4_fused_forward=True`; when enabled,
+  `prepare_training()` omits `fc1_preact`, `saved_a`, and `saved_sfa` from the
+  required forward bundle (supplying non-`None` tensors raises `ValueError`),
+  and `training_backward()` requires `forward_weights` to recompute FC1
+  preactivations on the fly.
+- **Backward & autograd (`training_backward` / `nvfp4_moe_ep_apply`)**:
+  `grad_output` must be a BF16 `(T, H)` tensor; `weights` is a
+  `MoeEpNvfp4BackwardWeights` pack containing K-packed transposed weights
+  `w1_transpose` `[E_local, H, 2I]` and `w2_transpose` `[E_local, I, H]` plus
+  positive FP32 scalar or 1-element CUDA tensor norms `w1_norm` / `w2_norm`
+  (disjoint from writable outputs). Optional `stochastic_rounding=True`
+  accepts integer `rng_seed` and `rng_offset` in `[0, 2**31 - 1]`, and
+  `rht_wgrad=True` applies the 16-point Random Hadamard Transform on WGrad
+  operands. In `nvfp4_moe_ep_apply`, either supply both `forward_weights` and
+  `backward_weights` together or omit both to auto-quantize master weights via
+  2D 16x16 block scaling; when supplying a reusable `forward_record`, its
+  underlying tensor storage must not be shared across overlapping unfinished
+  microbatches (including shallow dataclass copies) or overwritten before a
+  retained graph replays.
+- **Deferred / scheduled WGrad (`training_wgrad`)**: accepts either
+  `out=MoeEpTrainingWgradOutputs(fc1, fc2)` (each contiguous in
+  `GEMM_ROW_MAJOR` `(E_local, H, 2I)` / `(E_local, I, H)` or transposed
+  `WEIGHT_ROW_MAJOR` views) OR direct contiguous FP32 master-layout buffers
+  `dw1` `(E_local, 2I, H)` and `dw2` `(E_local, H, I)` — never both. In-place
+  TMA accumulation is controlled via `accumulate=True` (or NVFP4 alias
+  `accumulate_wgrad=True`); NVFP4-only arguments (`dw1`, `dw2`,
+  `accumulate_wgrad`) are rejected on MXFP8 instances.
 - **EP1 / EP8 collectives**: EP1 or a single EP8 NVLink domain is supported;
   environment overrides (`CUDNN_NVFP4_FUSED_GATHER_CLUSTERS`,
   `CUDNN_NVFP4_FUSED_COMBINE_DEDUP`, `CUDNN_NVFP4_FUSED_HINT`,

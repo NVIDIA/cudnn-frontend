@@ -1252,11 +1252,15 @@ class MoeEp:
                         resolve_default_ring_slots,
                     )
 
-                    require_nvfp4_cutedsl("Blackwell NVFP4 MoE forward", resolved_device)
-                    nvfp4_env = parse_fused_forward_env_overrides(
-                        default_gather_clusters=None,
-                        default_ring_slots=resolve_default_ring_slots(resolved.public_config.data_path),
-                        ring_overlap=resolved.public_config.data_path.fc1_ring_overlap,
+                    require_nvfp4_cutedsl("Blackwell NVFP4 MoE training", resolved_device)
+                    nvfp4_env = (
+                        parse_fused_forward_env_overrides(
+                            default_gather_clusters=None,
+                            default_ring_slots=resolve_default_ring_slots(resolved.public_config.data_path),
+                            ring_overlap=resolved.public_config.data_path.fc1_ring_overlap,
+                        )
+                        if resolved.public_config.data_path.nvfp4_fused_forward
+                        else None
                     )
                     nvfp4_env_sig = env_preflight_signature(nvfp4_env)
             except BaseException as exc:
@@ -1732,7 +1736,17 @@ class MoeEp:
             self._require_training_prepared()
             assert self._training_state is not None
             if self.config.data_path.compute_format is MoeFormat.NVFP4:
-                acc = accumulate if accumulate_wgrad is None else bool(accumulate_wgrad)
+                if not isinstance(accumulate, bool):
+                    raise TypeError(f"accumulate must be a bool, got {type(accumulate).__name__}")
+                if accumulate_wgrad is not None and not isinstance(accumulate_wgrad, bool):
+                    raise TypeError(f"accumulate_wgrad must be a bool or None, got {type(accumulate_wgrad).__name__}")
+                if accumulate_wgrad is not None and accumulate and not accumulate_wgrad:
+                    raise ValueError("conflicting accumulate=True and accumulate_wgrad=False")
+                if out is not None and (dw1 is not None or dw2 is not None):
+                    raise ValueError("pass either out=MoeEpTrainingWgradOutputs or dw1/dw2, not both")
+                if out is None and (dw1 is None) != (dw2 is None):
+                    raise ValueError("supply both dw1 and dw2 together")
+                acc = accumulate if accumulate_wgrad is None else accumulate_wgrad
                 st = self._training_state
                 copy_back_1 = None
                 copy_back_2 = None
@@ -1774,6 +1788,8 @@ class MoeEp:
                     if copy_back_2 is not None:
                         copy_back_2[0].copy_(copy_back_2[1].transpose(1, 2))
                 return out
+            if dw1 is not None or dw2 is not None or accumulate_wgrad is not None:
+                raise ValueError("dw1, dw2, and accumulate_wgrad are NVFP4-only options; use out= and accumulate= for MXFP8 training_wgrad")
             if out is None:
                 raise TypeError("out must be a MoeEpTrainingWgradOutputs or MoeEpTrainingDiscreteWgradOutputs")
             if getattr(self._training_state, "combine_prepared", None) is not None:

@@ -115,6 +115,7 @@ class PackTile:
         stochastic_rounding: bool = False,
         rht: bool = False,
         rht_sign_mask: int = DEFAULT_RHT_SIGN_MASK,
+        philox_key: int | None = None,
     ):
         self.width = width
         self.tiles = tiles
@@ -125,6 +126,7 @@ class PackTile:
         self.sr = stochastic_rounding and not forward
         self.rht = rht and token_axis and not forward
         self.rht_sign_mask = rht_sign_mask
+        self.philox_key = (0x31415926 if token_axis else 0x27182818) if philox_key is None else int(philox_key)
         self.rows, self.k = (width, 256) if token_axis else (256, width)
 
         def fake(dt, *shape):
@@ -202,7 +204,7 @@ class PackTile:
                     rng_state=rng_state,
                     c0=group.to(cutlass.Uint32),
                     c1=global_tile.to(cutlass.Uint32),
-                    k1_const=0x31415926 if self.token_axis else 0x27182818,
+                    k1_const=self.philox_key,
                 )
             row += tile * self.rows
             sf[row, block] = rounded

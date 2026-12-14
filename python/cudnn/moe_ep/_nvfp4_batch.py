@@ -117,12 +117,16 @@ class BackwardWindow:
             )
         self.recomp_gather = None
         self.recomp_pack_a = None
+        self.recomp_pre_deint = None
+        self.recomp_da_scaled = None
         if self.recompute_fc1:
             self.recomp_gather = GatherSwizzleX(h, rows, device, indirect_k=state.k if state.compact_fc1_a else 0)
             self.recomp_gemm = state.recomp_fc1_gemm
             self.recomp_direct = self.recomp_gemm.compile_dgrad(state.topology.experts_per_rank, 2 * i, h, tiles, live=state.bounded_groups)
             self.recomp_pre = torch.empty((1, rows, 2 * i), dtype=torch.float32, device=device).permute(1, 2, 0)
             if self.activation is not None:
+                self.recomp_pre_deint = torch.empty((rows, 2 * i), dtype=torch.float32, device=device)
+                self.recomp_da_scaled = torch.empty((rows, i), dtype=torch.float32, device=device)
                 self.recomp_pack_a = RecomputePreScaleAndPackA(
                     i,
                     rows,
@@ -255,7 +259,8 @@ class BackwardWindow:
                 pre_2d = self.recomp_pre.squeeze(-1)
                 if self.activation is not None:
                     if fc1_interleaved:
-                        pre_2d = pre_2d.reshape(rows, (2 * state.i) // 32, 2, 16).transpose(1, 2).reshape(rows, 2 * state.i).contiguous()
+                        self.recomp_pre_deint.view(rows, 2, (2 * state.i) // 32, 16).copy_(pre_2d.view(rows, (2 * state.i) // 32, 2, 16).transpose(1, 2))
+                        pre_2d = self.recomp_pre_deint
                     self.recomp_pack_a.run(
                         pre_2d,
                         self.p[buffer],
@@ -296,7 +301,8 @@ class BackwardWindow:
                 dx = self.fc1.multiply(banks[0], e, dest=self.dx[buffer], route=route)
             else:
                 if self.recompute_fc1:
-                    dgu = self.activation.run(pre_source, da / divisors[1], self.p[buffer], self.dp[buffer], slots_g)
+                    torch.div(da, divisors[1], out=self.recomp_da_scaled)
+                    dgu = self.activation.run(pre_source, self.recomp_da_scaled, self.p[buffer], self.dp[buffer], slots_g)
                 else:
                     dgu = self.activation.run(pre_source, da, self.p[buffer], self.dp[buffer], slots_g, base.view(1), offset, divisors[1:2])
                 dx = self.fc1.run(

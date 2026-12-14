@@ -49,14 +49,9 @@ class Nvfp4Training:
     weight_storage_mode = "contiguous"
 
     def __init__(self, resolved, device):
-        from cudnn.frost.buffers import cutedsl_requirement_error
+        from ._nvfp4_compat import require_nvfp4_cutedsl
 
-        error = cutedsl_requirement_error("Blackwell NVFP4 MoE training")
-        if error:
-            raise RuntimeError(error)
-        major, minor = torch.cuda.get_device_capability(device)
-        if major != 10:
-            raise NotImplementedError(f"NVFP4 MegaMoE training requires SM100-family (compute capability 10.x); found SM{major}{minor}")
+        require_nvfp4_cutedsl("Blackwell NVFP4 MoE training", device)
         config = resolved.public_config
         self.path = config.data_path
         wgrad_norms = (
@@ -190,6 +185,14 @@ class Nvfp4Training:
             if self.recompute_fc1
             else None
         )
+        # Preallocate scalar-fallback recompute scratch on the prepared plan so
+        # RouteConditions.while_true child graph capture performs zero dynamic allocations.
+        self.tile_recomp_alpha_e = torch.empty((1,), dtype=torch.float32, device=device) if self.recompute_fc1 else None
+        self.tile_recomp_fc1_n_e = torch.empty((1,), dtype=torch.float32, device=device) if self.recompute_fc1 else None
+        self.tile_recomp_pre = torch.empty((TILE, 2 * i), dtype=torch.float32, device=device) if self.recompute_fc1 else None
+        self.tile_recomp_valid = torch.empty((TILE, 1), dtype=torch.bool, device=device) if self.recompute_fc1 else None
+        self.tile_recomp_zero = torch.zeros((1,), dtype=torch.float32, device=device) if self.recompute_fc1 else None
+        self.tile_recomp_weighted = torch.empty((TILE, i), dtype=torch.float32, device=device) if self.recompute_fc1 else None
         self.pack_x = PackTile(h, torch.bfloat16, False, False, forward=True)
         self.pack_a = PackTile(i, torch.float32, False, False, forward=True)
         self.activation_fwd = SwiGLUForward(i, self.path.gate_up_clamp, device)
@@ -198,18 +201,28 @@ class Nvfp4Training:
         self.tile_experts = torch.empty_like(self.tile_starts)
 
         self.pack_feature = {
-            key: PackTile(*key, False, False, stochastic_rounding=self.path.stochastic_rounding) for key in {(h, torch.bfloat16), (2 * i, torch.float32)}
+            (dim, dt): PackTile(
+                dim,
+                dt,
+                False,
+                False,
+                stochastic_rounding=self.path.stochastic_rounding,
+                philox_key=0x27182818 if dt == torch.bfloat16 else 0x13579BDF,
+            )
+            for dim, dt in {(h, torch.bfloat16), (2 * i, torch.float32)}
         }
         self.pack_token = {
-            key: PackTile(
-                *key[:2],
+            (dim, dt, deq): PackTile(
+                dim,
+                dt,
                 True,
-                key[2],
+                deq,
                 stochastic_rounding=self.path.stochastic_rounding,
                 rht=self.path.rht_wgrad,
                 rht_sign_mask=self.path.rht_sign_mask,
+                philox_key=0x31415926 if dt == torch.bfloat16 else 0x2468ACE0,
             )
-            for key in {(h, torch.bfloat16, False), (2 * i, torch.float32, False)}
+            for dim, dt, deq in {(h, torch.bfloat16, False), (2 * i, torch.float32, False)}
         }
         self.norm = {n: torch.tensor([n], dtype=torch.float32, device=device) for n in self.encoding_norms}
         self.feature_scratch = {
@@ -409,9 +422,11 @@ class Nvfp4Training:
             raise TypeError(f"expected {cls.__name__}")
         items = {f.name: getattr(bundle, f.name) for f in fields(cls)}
         if cls is MoeEpTrainingForwardOutputs and self.recompute_fc1:
+            extra = [skipped for skipped in ("fc1_preact", "saved_a", "saved_sfa") if items[skipped] is not None]
+            if extra:
+                raise ValueError(f"recompute_fc1=True does not accept retained forward buffers: {', '.join(extra)}")
             for skipped in ("fc1_preact", "saved_a", "saved_sfa"):
-                if items[skipped] is None:
-                    del items[skipped]
+                del items[skipped]
         if cls is MoeEpTrainingBackwardOutputs:
             if (bundle.wgrad_expert_offsets is None) != (bundle.wgrad_valid_route_counts is None):
                 raise ValueError("supply both NVFP4 wgrad metadata buffers")
@@ -622,12 +637,19 @@ class Nvfp4Training:
         if self.recompute_fc1 and forward_weights is None:
             raise ValueError("recompute_fc1=True requires forward_weights to be passed to training_backward")
         validate_training_non_aliasing(dict(saved, **writable, dy=dy, ids=ids, prob=prob, dw1=dw1, dw2=dw2, **weight_tensors))
+        out_targets = dict(writable)
+        if dw1 is not None:
+            out_targets["dw1"] = dw1
+            out_targets["dw2"] = dw2
+        readonly_norms: dict[str, torch.Tensor] = {}
+        if w1_norm_t:
+            readonly_norms["weights.w1_norm"] = weights.w1_norm
+        if w2_norm_t:
+            readonly_norms["weights.w2_norm"] = weights.w2_norm
+        if readonly_norms:
+            validate_readonly_against_outputs(readonly_norms, out_targets)
         if self.recompute_fc1:
             fw_tensors = self.check_weight(forward_weights, False)
-            out_targets = dict(writable)
-            if dw1 is not None:
-                out_targets["dw1"] = dw1
-                out_targets["dw2"] = dw2
             validate_readonly_against_outputs(dict(fw_tensors, fc31_alpha=forward_weights.fc31_alpha), out_targets)
         if dw1 is not None:
             self.check_gradients(dw1, dw2)
@@ -638,8 +660,11 @@ class Nvfp4Training:
             torch.le(record.expert_offsets[-1], record.route_slots.numel(), out=self.more_tiles)
             torch._assert_async(self.more_tiles, "NVFP4 expert offsets exceed retained record capacity")
         if self.path.stochastic_rounding:
-            self.rng_state[0].fill_(int(rng_seed) & 0x7FFFFFFF)
-            self.rng_state[1].fill_(int(rng_offset) & 0x7FFFFFFF)
+            for rng_name, rng_val in (("rng_seed", rng_seed), ("rng_offset", rng_offset)):
+                if isinstance(rng_val, bool) or not isinstance(rng_val, int) or not (0 <= rng_val <= 0x7FFFFFFF):
+                    raise ValueError(f"{rng_name} must be an integer in [0, 2**31 - 1]; got {rng_val!r}")
+            self.rng_state[0].fill_(rng_seed)
+            self.rng_state[1].fill_(rng_offset)
         main = torch.cuda.current_stream()
         worker = self.weight_stream if overlap else main
         exchange = self.exchange
@@ -796,22 +821,27 @@ class Nvfp4Training:
                     cuda.CUstream(main.cuda_stream),
                     e,
                 )
-                pre = fc1_g.output.squeeze(-1) * self.recomp_alpha.index_select(0, e)
+                torch.index_select(self.recomp_alpha, 0, e, out=self.tile_recomp_alpha_e)
+                raw_pre = fc1_g.output.squeeze(-1)
                 if fc1_interleaved:
-                    pre = pre.reshape(TILE, (2 * self.i) // 32, 2, 16).transpose(1, 2).reshape(TILE, 2 * self.i).contiguous()
-                weighted = self.activation_fwd.run(pre, pt)
-                weighted = torch.where(slot[:, None] >= 0, weighted, 0.0)
-                fc1_n = self.recomp_fc1_norm.index_select(0, e)
-                self.pack_a.run(weighted, fc1_n, *self.tile_recomp_a_tmp)
+                    self.tile_recomp_pre.view(TILE, 2, (2 * self.i) // 32, 16).copy_(raw_pre.view(TILE, (2 * self.i) // 32, 2, 16).transpose(1, 2))
+                    self.tile_recomp_pre.mul_(self.tile_recomp_alpha_e)
+                else:
+                    torch.mul(raw_pre, self.tile_recomp_alpha_e, out=self.tile_recomp_pre)
+                weighted = self.activation_fwd.run(self.tile_recomp_pre, pt)
+                torch.ge(slot.unsqueeze(1), 0, out=self.tile_recomp_valid)
+                torch.where(self.tile_recomp_valid, weighted, self.tile_recomp_zero, out=self.tile_recomp_weighted)
+                torch.index_select(self.recomp_fc1_norm, 0, e, out=self.tile_recomp_fc1_n_e)
+                self.pack_a.run(self.tile_recomp_weighted, self.tile_recomp_fc1_n_e, *self.tile_recomp_a_tmp)
                 self.tile_recomp_pack_a.run(
                     self.tile_recomp_a_tmp[0],
                     self.norm[self.path.a_wgrad_norm],
                     out.fc2_a[tile],
                     out.fc2_sfa[tile],
                     source_sf=self.tile_recomp_a_tmp[1],
-                    source_norm=fc1_n,
+                    source_norm=self.tile_recomp_fc1_n_e,
                 )
-                dgu = self.activation_bwd.run(pre, da, pt, self.dp[dest, 0], slot)
+                dgu = self.activation_bwd.run(self.tile_recomp_pre, da, pt, self.dp[dest, 0], slot)
             else:
                 dgu = self.activation_bwd.run(record.fc1_preact[rows], da, pt, self.dp[dest, 0], slot)
             gu_pack = self.feature_scratch[2 * self.i]

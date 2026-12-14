@@ -67,7 +67,6 @@ def _acquire_record_lease(rec: MoeEpTrainingForwardOutputs) -> _LeaseToken:
         live_refs.append(ref)
         if _spans_overlap(spans, tok.spans):
             if tok.active:
-                _LIVE_TOKENS[:] = live_refs
                 raise RuntimeError(
                     "forward_record storage is already owned by an unfinished nvfp4_moe_ep_apply forward; "
                     "complete backward before reusing it or pass forward_record=None for an independent tape"
@@ -221,7 +220,9 @@ class MoeEpNvfp4Function(torch.autograd.Function):
             raise ValueError("supply both w1_main_grad and w2_main_grad")
         if accumulate_wgrad and w1_main_grad is None:
             raise ValueError("accumulate_wgrad=True requires w1_main_grad and w2_main_grad")
-        if forward_weights is None or backward_weights is None:
+        if (forward_weights is None) != (backward_weights is None):
+            raise ValueError("supply both forward_weights and backward_weights together, or omit both to auto-quantize master weights")
+        if forward_weights is None:
             fused = bool(op.config.data_path.nvfp4_fused_forward)
             forward_weights, backward_weights = MoeEpNvfp4ForwardWeights.from_master_2d(
                 w1_master.detach(),

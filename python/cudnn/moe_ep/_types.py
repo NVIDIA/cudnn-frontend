@@ -730,9 +730,16 @@ class MoeEpTrainingBackwardOutputs:
 class MoeEpTrainingWgradOperands:
     """Non-owning views over caller-owned fixed-capacity WGrad operands.
 
-    ``fc1_a`` and ``fc2_a`` are contiguous token-major activations with shapes
-    ``(T, H)`` and ``(T, I)``. Their corresponding token-major gradient
-    outputs are ``fc1_b=(T, 2I)`` and ``fc2_b=(T, H)``.
+    For MXFP8 training, ``fc1_a`` and ``fc2_a`` are contiguous token-major
+    activations with shapes ``(T, H)`` and ``(T, I)``, and ``fc1_b=(T, 2I)``
+    and ``fc2_b=(T, H)`` are the matching token-major gradients.
+
+    For NVFP4 training, each operand is stored as 256-route token-axis packed
+    tiles: ``fc1_a`` ``(tiles, H, 128)`` / ``fc1_sfa`` ``(tiles, H, 16)``,
+    ``fc1_b`` ``(tiles, 2I, 128)`` / ``fc1_sfb`` ``(tiles, 2I, 16)``,
+    ``fc2_a`` ``(tiles, I, 128)`` / ``fc2_sfa`` ``(tiles, I, 16)``, and
+    ``fc2_b`` ``(tiles, H, 128)`` / ``fc2_sfb`` ``(tiles, H, 16)``, together
+    with ``encoding_norms`` matching the prepared ``MoeEpDataPathConfig``.
 
     For expert ``e``, the physical segment starts at zero or
     ``expert_offsets[e - 1]`` and ends at ``expert_offsets[e]``.  The first
