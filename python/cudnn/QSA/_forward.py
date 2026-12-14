@@ -51,7 +51,7 @@ def _launch(
     if cutlass.const_expr(gated):
         tiles = cute.ceil_div(total, 128)
         words = cute.math.min(cute.ceil_div(total, 256) * 8, Int64(fprop_prepare.MASK_WORDS))
-        pieces = cute.ceil_div(Int64(cute.size(k)), 1024) * 4
+        pieces = Int64(fprop_prepare.MAX_SCAN_BLOCKS)
         modes_offset = pieces
         ranges_offset = modes_offset + cute.ceil_div(tiles, 4) * 4
         bits_offset = ranges_offset + cute.ceil_div(tiles * 2, 4) * 4
@@ -168,7 +168,7 @@ def launch(impl, arch, q, k, v, sel_blocks, lo, hi, blk_base, tok_base, block_fi
     scratch_elements = align4(total * sel_blocks.shape[1]) + total
     if gated:
         tiles, words = (total + 127) // 128, min(((total + 255) // 256) * 8, fprop_prepare.MASK_WORDS)
-        pieces = ((k.numel() + 1023) // 1024) * 4
+        pieces = fprop_prepare.MAX_SCAN_BLOCKS
         scratch_elements += pieces + 2 * align4(tiles) + align4(2 * tiles) + total * words
     scratch = torch.empty(scratch_elements, dtype=torch.int32, device=q.device)
     compiled(q, k, v, sel_blocks, lo, hi, blk_base, tok_base, block_first, block_last, out, out_fp32, lse, scratch, Float32(scale), stream)
