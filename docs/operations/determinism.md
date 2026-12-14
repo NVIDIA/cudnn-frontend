@@ -665,6 +665,10 @@ for replay, batch-invariance, and stress-test results.
   bitwise repeatable FP32 states across CUDA Graph replays with independent
   workspaces and streams. This coverage applies to forward state composition.
   SM103 and SM107 replay are unverified for this path.
+  The private KDA adjoint cutoff writes both packed boundaries for a dense
+  BF16 sequence. On SM100 it replays bitwise when changing the gates and
+  returns the complete sequence when an operand fails admission. This
+  private cutoff is unverified on SM103 and SM107.
   KDA's packed workspace uses a shape-only bound on the number of piece slots;
   it preserves the per-sequence split rule and arithmetic. Compact-workspace
   output, gradient and CP-summary byte parity is additionally checked on SM103

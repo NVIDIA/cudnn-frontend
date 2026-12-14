@@ -4,6 +4,8 @@
 
 """Exact summary/state aliasing preserves the FP32 piece-chain recurrence."""
 
+import math
+
 import pytest
 import torch
 
@@ -11,6 +13,54 @@ from determinism_utils import assert_bitwise, snapshot
 from linear_attention.test_la import frost_la_unavailable
 
 pytestmark = [pytest.mark.L0, pytest.mark.gpu_exclusive, pytest.mark.xdist_group(name="gpu_exclusive")]
+
+
+def test_safe_gated_summary_cutoff_replay():
+    reason = frost_la_unavailable()
+    if reason:
+        pytest.skip(reason)
+    from cudnn.linear_attention.frost.kernel.kda_summary_cutoff_f16 import build_cutoff, run_cutoff
+
+    tokens, heads = 512, 3
+    shape = (tokens, heads, 128)
+    gate = torch.full(shape, -3.5, device="cuda", dtype=torch.bfloat16)
+    q = torch.full_like(gate, 0.125)
+    k = q.clone()
+    dout = torch.full_like(gate, 0.5)
+    beta = torch.zeros((tokens, heads), device="cuda", dtype=torch.bfloat16)
+    sums = torch.empty((heads, tokens // 128), device="cuda")
+    valid = torch.empty_like(sums, dtype=torch.int32)
+    offsets = torch.empty(2, device="cuda", dtype=torch.int32)
+    buffers = (gate, q, k, dout, beta, sums, valid, offsets)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    compiled = build_cutoff(*buffers, stream=stream.cuda_stream)
+
+    def launch():
+        run_cutoff(compiled, *buffers, stream=stream.cuda_stream)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream):
+        launch()
+        with torch.cuda.graph(graph, stream=stream):
+            launch()
+
+        def replay(expected):
+            offsets.fill_(-1)
+            graph.replay()
+            wanted = torch.tensor([0, expected], device=offsets.device, dtype=offsets.dtype)
+            assert_bitwise(snapshot({"offsets": offsets}), {"offsets": wanted}, "KDA cutoff")
+
+        contract = 4.95 / (1.0 + math.exp(3.5))
+        strong_cut = math.ceil(32.0 / (128 * contract)) * 128
+        replay(strong_cut)
+        gate.fill_(-12.0)
+        replay(tokens)
+        gate.fill_(-3.5)
+        dout[-1, -1, -1] = float("nan")
+        replay(tokens)
+        dout[-1, -1, -1] = 0.5
+        replay(strong_cut)
 
 
 def test_forward_state_arena_policy():
