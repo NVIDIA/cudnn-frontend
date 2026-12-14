@@ -5459,6 +5459,9 @@ def _sm80_later_part_plan(facts, offered: Dict[str, int]) -> List[PlanConfig]:
         if mismatch(spec.capabilities, facts, None) is not None:
             continue
         knobs = _fallback_knobs(spec, facts)
+        if knobs.cga not in (None, 1):
+            # These bodies run one CTA on every part; a part's own cluster rule does not apply to them.
+            knobs = replace(knobs, cga=1)
         if mismatch(spec.capabilities, facts, knobs) is not None:
             knobs = next(
                 (lpt for lpt in (replace(knobs, sched_policy=p) for p in (SCHED_LPT, SCHED_LPT_L2)) if mismatch(spec.capabilities, facts, lpt) is None), None

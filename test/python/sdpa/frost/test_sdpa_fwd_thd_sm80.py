@@ -846,3 +846,24 @@ def test_graph_thd_rejects_undersized_workspace():
     assert workspace.numel() > 1
     with pytest.raises(ValueError, match="workspace"):
         graph.execute(vp, torch.empty(1, dtype=torch.uint8, device="cuda"))
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_graph_paged_thd_d128_lists_and_runs(dtype, cudnn_handle, monkeypatch):
+    """A paged packed D128 prefill graph: the row that runs these bodies on this part lists a plan for it, and the plan
+    matches the reference through rebinding and replay."""
+    import test_sdpa_fwd_paged_sm80 as paged
+
+    class Declared:
+        """Stands in for the cc 8.0 standalone adapter on a later part, where only the graph runs."""
+
+        def __init__(self, *descs, **options):
+            pass
+
+        def check_support(self):
+            return True
+
+    monkeypatch.setattr(paged, "half_engine_names", lambda arch: _engines())
+    if _LATER_PART:
+        monkeypatch.setattr(paged, "SdpaFwdDslSm80", Declared)
+    paged.test_native_paged_adapter_rebind_replay((128, 128, 64, "NHD", "HND", "causal"), dtype, True, True, cudnn_handle, monkeypatch)
