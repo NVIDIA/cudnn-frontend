@@ -1353,7 +1353,7 @@ class BlockScaledGemm:
             cute.arch.cluster_arrive()  # no CTA leaves while a peer may still address its smem
             cute.arch.cluster_wait()
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 class ScaledBlockScaledGemm(BlockScaledGemm):

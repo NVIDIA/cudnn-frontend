@@ -127,7 +127,7 @@ def _tensors(dt, d, causal, b, hq, hkv, sq, sk, seed=729, bottom_right=False):
     return tensors, expected, keep
 
 
-def _case(dt, d, causal, b, hq, hkv, sq, sk, deterministic=True, seed=729, bottom_right=False):
+def _case(dt, d, causal, b, hq, hkv, sq, sk, deterministic=True, seed=729, bottom_right=False, workspace_fill=0xA5):
     """A dense graph pinned to the Hopper chain: its three launches, its workspace, the fp64 gate."""
     from cudnn.sdpa.bwd.d128_contract import relay_workspace_layout
 
@@ -152,11 +152,11 @@ def _case(dt, d, causal, b, hq, hkv, sq, sk, deterministic=True, seed=729, botto
     graph.build_plans()
     prepared = graph._compiled_plans[graph._plan_index]._prepared
     assert prepared.spec.artifact.implementation == "relay"
-    required = relay_workspace_layout(b, hq, sq, dqk)[1]
-    assert graph.get_workspace_size() == required == prepared.spec.workspace_bytes
+    required = graph.get_workspace_size()
+    assert required == prepared.spec.workspace_bytes >= relay_workspace_layout(b, hq, sq, dqk)[1]
     refs.update(zip(("dq", "dk", "dv"), outputs))
     pack = {refs[n]: value for n, value in tensors.items()}
-    workspace = torch.full((required,), 0xA5, dtype=torch.uint8, device="cuda")
+    workspace = torch.full((required,), workspace_fill, dtype=torch.uint8, device="cuda")
     graph.execute(pack, workspace)
     torch.cuda.synchronize()
     case = SimpleNamespace(graph=graph, tensors=tensors, refs=refs, pack=pack, expected=expected, keep=keep, dt=dt, workspace=workspace)
@@ -254,6 +254,35 @@ def test_default_request_matches_fp64_with_repeatable_dk_dv(d, causal, hq, hkv, 
 
 
 @requires_hopper
+@pytest.mark.parametrize(
+    "d,causal,bottom_right,deterministic,sq,sk",
+    [
+        (128, False, False, False, 257, 193),
+        (128, True, False, True, 257, 257),
+        (128, True, False, False, 257, 257),
+        (64, True, True, True, 130, 257),
+        (_WIDE, True, False, True, 129, 129),
+        (_WIDE, False, False, False, 257, 385),
+        (256, True, False, False, 257, 257),
+        (256, True, True, True, 129, 450),
+    ],
+    ids=[
+        "d128-dense",
+        "d128-causal-det",
+        "d128-causal",
+        "d64-bottom-right-det",
+        "d192x128-causal-det",
+        "d192x128-dense",
+        "d256-causal",
+        "d256-bottom-right-det",
+    ],
+)
+def test_nan_workspace_does_not_reach_dq(d, causal, bottom_right, deterministic, sq, sk):
+    """The chain writes every dQ scratch row it reads, so a NaN-filled workspace still gives the fp64 result."""
+    _case(torch.bfloat16, d, causal, 2, 4, 2, sq, sk, deterministic=deterministic, bottom_right=bottom_right, workspace_fill=0xFF)
+
+
+@requires_hopper
 @pytest.mark.parametrize("sq", [128, 129, 133])
 def test_d192_cast_at_the_scratch_row_boundary(sq):
     """D192 casts five 24-lane rows per block, so the grid runs past the last row; one head and batch put the scratch's end there.
@@ -322,8 +351,17 @@ def test_deterministic_request_replays_bitwise(bottom_right, d):
         (torch.bfloat16, 64, True, 2, 8, 4, 129, 2177, True),
         (torch.bfloat16, _WIDE, True, 2, 8, 8, 1536, 1536, False),
         (torch.float16, 256, True, 2, 8, 4, 1536, 2177, True),
+        # past the causal round-order limits: 65 key tiles a head, 2080 CTAs in head-major order
+        (torch.bfloat16, 64, True, 1, 32, 32, 128, 8320, True),
     ],
-    ids=["d128-dense-256cta", "d64-causal-144cta", "d64-bottom-right-gqa-144cta", "d192x128-causal-192cta", "d256-bottom-right-gqa-288cta"],
+    ids=[
+        "d128-dense-256cta",
+        "d64-causal-144cta",
+        "d64-bottom-right-gqa-144cta",
+        "d192x128-causal-192cta",
+        "d256-bottom-right-gqa-288cta",
+        "d64-bottom-right-head-major-2080cta",
+    ],
 )
 def test_multiwave_grid_matches_fp64_and_repeats(dt, d, causal, b, hq, hkv, sq, sk, bottom_right):
     assert (sk + 127) // 128 * hkv * b > torch.cuda.get_device_properties(0).multi_processor_count
@@ -528,6 +566,45 @@ def test_three_launches_without_allocation_or_sync():
     assert len(names[0]) == 3, names[0]
     for name, expected in zip(names[0], ("dot_do_o_kernel", "bprop_sm90_kernel", "cast_dq_d128_kernel")):
         assert expected in name, names[0]
+
+
+def test_group_split_choice():
+    """The split divides the head ratio, leaves MHA alone and splits an under-filled GQA grid."""
+    from cudnn.sdpa.bwd.d128_contract import relay_group_splits
+
+    for d in (64, 128, 192, 256):
+        for ratio in (1, 2, 3, 4, 8, 16):
+            for s in (1, 129, 877, 4096):
+                for offset in (None, 0):
+                    picks = {relay_group_splits(b, 2, s, s, d, ratio, 132, offset) for b in (1, 4, 32)}
+                    assert all(ratio % p == 0 for p in picks)
+                    assert ratio > 1 or picks == {1}
+    assert relay_group_splits(1, 3, 877, 877, 128, 16, 132) > 1
+    assert relay_group_splits(1, 2, 1024, 1024, 128, 16, 132, 0) > 1
+
+
+@requires_hopper
+@pytest.mark.parametrize("deterministic", [True, False], ids=["deterministic", "default"])
+@pytest.mark.parametrize("d,causal", [(128, True), (64, False), (_WIDE, True), (256, False)], ids=["d128-causal", "d64", "d192x128-causal", "d256"])
+def test_split_group_matches_fp64_and_repeats_dk_dv(d, causal, deterministic):
+    """A default request on an under-filled GQA grid splits each KV head's query heads across CTAs: their fp32 dK / dV partial
+    planes fold in plane order after the main kernel, so dK and dV still repeat bitwise. A deterministic request keeps one CTA
+    per key tile (the split follows the batch count) and repeats dQ too."""
+    case = _case(torch.bfloat16, d, causal, 1, 16, 2, 385, 385, deterministic=deterministic)
+    names = cuda_launch_names(lambda: case.graph.execute(case.pack, case.workspace))
+    if names is not None:
+        assert sum("fold_dkv" in name for name in names[0]) == (0 if deterministic else 2), names[0]
+    torch.cuda.synchronize()
+    repeat = ("dq", "dk", "dv") if deterministic else ("dk", "dv")
+    first = {name: case.tensors[name].clone() for name in repeat}
+    case.workspace.fill_(0x5A)
+    for name in ("dq", "dk", "dv"):
+        case.tensors[name].fill_(float("nan"))
+    case.graph.execute(case.pack, case.workspace)
+    torch.cuda.synchronize()
+    _check_case(case)
+    for name, expected in first.items():
+        assert torch.equal(case.tensors[name].contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8)), f"{name} changed across executions"
 
 
 def _adapter(b, hq, hkv, s, d, **kw):

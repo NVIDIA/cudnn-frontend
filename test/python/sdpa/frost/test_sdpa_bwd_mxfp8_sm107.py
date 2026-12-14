@@ -755,7 +755,7 @@ _SASS_PROBE = inspect.getsource(ptx_entry) + "\n" + inspect.getsource(kernel_sas
     from cudnn.sdpa.bwd.config_sm107 import smem_layout
     ptxs = sorted(glob.glob(os.path.join(dump, "*.ptx")), key=os.path.getmtime)
     assert ptxs, "no PTX dumped for the backward kernel"
-    _, ptx = ptx_entry(open(ptxs[-1]).read(), "cudnn_kernel__kernel")
+    _, ptx = ptx_entry(open(ptxs[-1]).read(), "cudnn_kernel_cutlass__kernel")
     for slab in smem_layout(mod.CFG):
         # Slab BASES only: a ring stage's root is base + idx * stride at run time (no literal), the base is a compile-time immediate.
         n = len(re.findall(r"(?<![0-9])%d(?![0-9])" % slab.offset, ptx)) if slab.offset else -1
@@ -772,7 +772,7 @@ _SASS_PROBE = inspect.getsource(ptx_entry) + "\n" + inspect.getsource(kernel_sas
     if nvd is None:
         print("SKIP no nvdisasm candidate decodes the cubin"); sys.exit(0)
     sass = subprocess.run([nvd, "-c", cubins[-1]], capture_output=True, text=True, check=True).stdout.splitlines()
-    sass = kernel_sass(sass, "cudnn_kernel__kernel")
+    sass = kernel_sass(sass, "cudnn_kernel_cutlass__kernel")
     def cnt(*subs):
         return sum(1 for ln in sass if all(sb in ln for sb in subs))
     print("SASS USETMAXREG", cnt("USETMAXREG"))
@@ -968,7 +968,7 @@ _DEQUANT_PTX_PROBE = inspect.getsource(ptx_entry) + "\n" + textwrap.dedent(r"""
         print("FAIL no ptx dumped into", dump, os.listdir(dump)); sys.exit(3)
     for f in ptxs:
         txt = open(f).read()
-        name, body = ptx_entry(txt, "cudnn_kernel__dequant_mxfp8_to_bf16")
+        name, body = ptx_entry(txt, "cudnn_kernel_cutlass__dequant_mxfp8_to_bf16")
         # .s8 sign-extends into the 32-bit register; .u8 / .b8 zero-extend (PTX ISA ld: 8-bit values are extended to the register
         # width, sign- or zero- per the type).  A masked Int8 load lowers to .b8 (the `and` folds into the load).
         s8 = len(re.findall(r"ld\.global\.(?:nc\.)?s8\b", body))
@@ -1128,6 +1128,7 @@ def test_row_capabilities_match_what_is_implemented():
     assert not c.bias and not c.dbias and not c.decode
     assert c.layouts == frozenset({"bshd"})
     assert not c.tile_ms and not c.tile_ns, "the sm107 rows have no tile axis ({} is the complete record)"
+    assert c.dynamic_scale == frozenset({_RUBIN_CC}), "the runtime attn_scale is read on the host at execute (test_sdpa_bwd_mxfp8_runtime_scale.py)"
     for deferred in ("sink", "dsink", "deterministic"):
         assert not getattr(c, deferred), f"{deferred} is deferred: claim it together with its accept test here and the tracker line"
     assert not c.padded, (
@@ -2405,7 +2406,7 @@ def test_p_b_runs_no_dequant_pass_and_p_c_runs_two(monkeypatch):
         counts[policy] = dict(
             dequant=sum("dequant_mxfp8_to_bf16" in k for k in launches),
             gemm=sum("bprop_matmul_bh_sm100_kernel" in k for k in launches),
-            main=sum("__kernel_TensorMap" in k for k in launches),  # the main kernel under the cuDNN name prefix (cudnn_kernel__kernel_TensorMap...)
+            main=sum("__kernel_TensorMap" in k for k in launches),  # the main kernel under the cuDNN name prefix (cudnn_kernel_cutlass__kernel_TensorMap...)
         )
         print(f"\npolicy {policy}: {counts[policy]} from {sorted(set(launches))}")
     group = 4 // 2  # the cell's H_q / H_kv
@@ -3024,7 +3025,7 @@ for c in cands:
 if nvd is None:
     print("SKIP no nvdisasm candidate decodes the cubin"); sys.exit(0)
 sass = subprocess.run([nvd, "-c", cubins[-1]], capture_output=True, text=True, check=True).stdout.splitlines()
-sass = kernel_sass(sass, "cudnn_kernel_dkv_reduce_kernel")
+sass = kernel_sass(sass, "cudnn_kernel_cutlass_dkv_reduce_kernel")
 def cnt(pat):
     rx = re.compile(pat)
     return sum(1 for ln in sass if rx.search(ln))

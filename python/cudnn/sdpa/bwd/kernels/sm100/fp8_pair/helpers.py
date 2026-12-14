@@ -117,7 +117,7 @@ def dot_do_o_d192_fp8_kernel(
         (delta.iterator.raw_ptr() + delta_offset).store(dot)
 
 
-dot_do_o_d192_fp8_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+dot_do_o_d192_fp8_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
