@@ -135,8 +135,8 @@ def test_indexer_top_k_declines_a_capability_without_a_compiler_target(monkeypat
     if not torch.cuda.is_available():
         pytest.skip("CUDA is required to build IndexerTopK tensor descriptors")
 
-    input_values = torch.empty(64, 4096, dtype=torch.float32, device="cuda")
-    seq_lens = torch.full((64,), 4096, dtype=torch.int32, device="cuda")
+    input_values = torch.empty(64, 4096, dtype=torch.float32, device="cuda:0")
+    seq_lens = torch.full((64,), 4096, dtype=torch.int32, device="cuda:0")
     plan = DSA.IndexerTopK(sample_input_values=input_values, sample_seq_lens=seq_lens, top_k=512)
     _report_cc(monkeypatch, (11, 0))
     with pytest.raises(RuntimeError, match=_NO_TARGET):
