@@ -107,7 +107,7 @@ from cutlass.experimental import primitives as nvvm
 from cutlass._mlir.dialects import arith
 
 from cudnn.frost.tile_dsl.mma import load_b_smem_x4, mma_step  # noqa: E402
-from cudnn.frost.tile_dsl.pointwise import fp32_to_fp16  # noqa: E402
+from cudnn.frost.tile_dsl.pointwise import fp32_to_fp16, opaque_f32_zero  # noqa: E402
 from cudnn.frost.tile_dsl.swizzle import swizzle_xor, swizzle_xor_128b  # noqa: E402
 from cudnn.frost.tile_dsl.tma import load_tile_2d, cp_async_commit, cp_async_wait  # noqa: E402
 from cudnn.frost.tile_dsl.mask import MASK_NONE, MASK_PADDED, MASK_CAUSAL, MASK_SWA, compute_q_loop_bounds, q_tile_kv_hi  # noqa: E402
@@ -149,7 +149,7 @@ from cudnn.sdpa.bwd.config_sm80 import TemplateParams  # noqa: E402
 PARAMS: TemplateParams = globals().get("FROST_TEMPLATE_PARAMS", TemplateParams())
 
 
-def _mask_p(p, kv_abs, q_abs, *, mask_flags: int, swa_window: int, causal_bottom_right: int, causal_diag, eff_skv, right_bound):
+def _mask_p(p, kv_abs, q_abs, *, mask_flags: int, swa_window: int, causal_bottom_right: int, causal_diag, eff_skv, right_bound, zero):
     """Zero a recomputed softmax probability ``p`` if its ``(kv_abs, q_abs)``
     cell is masked.  Mirrors ``tile_dsl.mask.apply_mask_chunk`` but per-scalar
     (the bprop sg0 frag holds 4 scattered cells/lane).  Masking ``P=0`` makes
@@ -157,7 +157,8 @@ def _mask_p(p, kv_abs, q_abs, *, mask_flags: int, swa_window: int, causal_bottom
 
     All ``mask_flags`` / ``swa_window`` / ``causal_bottom_right`` are Python
     constexprs (arms fold out); ``causal_diag`` (= SKV-SQ), ``eff_skv``,
-    ``right_bound`` are runtime ``cutlass.Int32``.  ``mask_flags == 0`` → no IR.
+    ``right_bound`` are runtime ``cutlass.Int32``; ``zero`` is the register zero
+    a masked cell takes.  ``mask_flags == 0`` → no IR.
     """
     if cutlass.const_expr(mask_flags == MASK_NONE):
         return p
@@ -177,16 +178,17 @@ def _mask_p(p, kv_abs, q_abs, *, mask_flags: int, swa_window: int, causal_bottom
         swa_anchor = (q_abs + causal_diag) if cutlass.const_expr(causal_bottom_right) else q_abs
         t = kv_abs < (swa_anchor - cutlass.Int32(swa_window))
         masked = t if masked is None else (masked | t)
-    return cutlass.Float32(arith.select(masked.ir_value(), cutlass.Float32(0.0).ir_value(), p.ir_value()))
+    return cutlass.Float32(arith.select(masked.ir_value(), zero.ir_value(), p.ir_value()))
 
 
-def _zero_if_ge(p, idx, lim):
+def _zero_if_ge(p, idx, lim, zero):
     """Partial-tile bound: zero ``p`` when ``idx >= lim`` (runtime cutlass.Int32).
     Used to mask padded kv-rows (kv >= SKV) / q-rows (q >= SQ) on the last
     partial tile of an arbitrary-seqlen problem.  ``idx`` runtime, ``lim``
-    runtime; caller const_expr-gates the whole call so dense folds out."""
+    runtime; ``zero`` is the register zero the cell takes; caller
+    const_expr-gates the whole call so dense folds out."""
     m = idx >= lim
-    return cutlass.Float32(arith.select(m.ir_value(), cutlass.Float32(0.0).ir_value(), p.ir_value()))
+    return cutlass.Float32(arith.select(m.ir_value(), zero.ir_value(), p.ir_value()))
 
 
 def _clamp_lt(idx, bound_rt):
@@ -845,6 +847,8 @@ def _bprop_kernel(
             # (bias is dense-only; kv_bound == SKV here.)
             ka = _clamp_lt(kv_a, kv_bound) if cutlass.const_expr(GATE_KV) else kv_a
             ka8 = _clamp_lt(kv_a8, kv_bound) if cutlass.const_expr(GATE_KV) else kv_a8
+            # The zero a masked P cell takes, held in a register (operand of the half2 convert).
+            p_zero = opaque_f32_zero()
             for nf in cutlass.range_constexpr(S_NFRAGS):
                 qc0 = q_base + cutlass.Int32(nf * 8 + 0) + cutlass.Int32(2) * p_lane
                 qc1 = qc0 + cutlass.Int32(1)
@@ -885,10 +889,10 @@ def _bprop_kernel(
                 # when LSE is non-finite so dS/dQ/dK can't pick up a +inf -> NaN.
                 _f0 = lse0 > cutlass.Float32(-3.0e38)
                 _f1 = lse1 > cutlass.Float32(-3.0e38)
-                p0 = cutlass.Float32(arith.select(_f0.ir_value(), p0.ir_value(), cutlass.Float32(0.0).ir_value()))
-                p2 = cutlass.Float32(arith.select(_f0.ir_value(), p2.ir_value(), cutlass.Float32(0.0).ir_value()))
-                p1 = cutlass.Float32(arith.select(_f1.ir_value(), p1.ir_value(), cutlass.Float32(0.0).ir_value()))
-                p3 = cutlass.Float32(arith.select(_f1.ir_value(), p3.ir_value(), cutlass.Float32(0.0).ir_value()))
+                p0 = cutlass.Float32(arith.select(_f0.ir_value(), p0.ir_value(), p_zero.ir_value()))
+                p2 = cutlass.Float32(arith.select(_f0.ir_value(), p2.ir_value(), p_zero.ir_value()))
+                p1 = cutlass.Float32(arith.select(_f1.ir_value(), p1.ir_value(), p_zero.ir_value()))
+                p3 = cutlass.Float32(arith.select(_f1.ir_value(), p3.ir_value(), p_zero.ir_value()))
                 # Mask: zero P on masked cells (causal / SWA / padded).  dS/dK/dV/
                 # dQ/dBias all ∝ P so they inherit the mask.  Folds out at NONE.
                 if cutlass.const_expr(mask_flags != MASK_NONE):
@@ -899,6 +903,7 @@ def _bprop_kernel(
                         causal_diag=causal_diag,
                         eff_skv=eff_skv,
                         right_bound=right_bound,
+                        zero=p_zero,
                     )
                     p0 = _mask_p(p0, kv_a, qc0, **_mk)
                     p1 = _mask_p(p1, kv_a, qc1, **_mk)
@@ -909,15 +914,15 @@ def _bprop_kernel(
                 # clean; the dQ dSᵀ·K term over padded kv is already 0 via the K
                 # zero-fill.  Bounds are runtime (SQ/SKV dense, s_q_b/s_kv_b THD).
                 if cutlass.const_expr(GATE_KV):
-                    p0 = _zero_if_ge(p0, kv_a, kv_bound)
-                    p1 = _zero_if_ge(p1, kv_a, kv_bound)
-                    p2 = _zero_if_ge(p2, kv_a8, kv_bound)
-                    p3 = _zero_if_ge(p3, kv_a8, kv_bound)
+                    p0 = _zero_if_ge(p0, kv_a, kv_bound, p_zero)
+                    p1 = _zero_if_ge(p1, kv_a, kv_bound, p_zero)
+                    p2 = _zero_if_ge(p2, kv_a8, kv_bound, p_zero)
+                    p3 = _zero_if_ge(p3, kv_a8, kv_bound, p_zero)
                 if cutlass.const_expr(GATE_Q):
-                    p0 = _zero_if_ge(p0, qc0, q_bound)
-                    p1 = _zero_if_ge(p1, qc1, q_bound)
-                    p2 = _zero_if_ge(p2, qc0, q_bound)
-                    p3 = _zero_if_ge(p3, qc1, q_bound)
+                    p0 = _zero_if_ge(p0, qc0, q_bound, p_zero)
+                    p1 = _zero_if_ge(p1, qc1, q_bound, p_zero)
+                    p2 = _zero_if_ge(p2, qc0, q_bound, p_zero)
+                    p3 = _zero_if_ge(p3, qc1, q_bound, p_zero)
                 h01 = fp32_to_fp16(p0, p1, dtype=io_dtype)  # row gid  (q 2p, 2p+1)
                 h23 = fp32_to_fp16(p2, p3, dtype=io_dtype)  # row gid+8
                 # BMM2 (dV) A-fragment, in registers (no ldmatrix round-trip).
