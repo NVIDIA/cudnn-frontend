@@ -13946,9 +13946,12 @@ rows remain unchanged.
 
 ### Rubin shared-expert forward ABI probe
 
-The public dual-output API with caller-supplied blocked scales has **unverified**
-EP4 and EP32 coverage. The updated L0 case snapshots both BF16 outputs
-independently. The public results below cover the earlier summed API.
+Rubin EP4 job `3660535` (source tree of `1f7cfc142`, CuTeDSL 4.8.1)
+passed 20 fixed-input Graph replays against eager byte snapshots of both
+BF16 outputs and saved state. Separate numerical checks covered updated
+activations, weights and routes. Dual-output EP32 qualification is pending.
+
+#### Historical probes with the summed public API
 
 The L0 single-node EP4 BF16-combine probe is
 `moe_ep/test_moe_ep_shared_expert_abi.py::test_shared_expert_bf16_product_abi`.

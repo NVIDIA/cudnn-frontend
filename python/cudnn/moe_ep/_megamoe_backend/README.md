@@ -71,7 +71,8 @@ storage. The caller must keep both encodings consistent across replays.
 
 Bind the local BF16 FC2 destination directly to `out.shared_output`.
 The routed Top-K tail writes only `out.output`. The caller controls any
-addition or gating. Keep the two destinations and all saved tensors
+addition or gating. Avoid inserting a scale conversion or output add in
+the frontend. Profile caller-side packing and combination separately. Keep the two destinations and all saved tensors
 disjoint. Verify each branch separately, including overflow and empty ranks.
 
 ## Native weights

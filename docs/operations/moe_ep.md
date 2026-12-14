@@ -841,9 +841,9 @@ consumed.
 ### Shared-expert forward
 
 All ranks in a Rubin SM107 group call `prepare_training(enable_shared_expert=True)`
-with the same configuration. The validated configurations use public CuTe DSL
-4.8.1 for CUDA 13 on single-node EP4 and on EP32 across eight four-GPU nodes
-with direct NVLink peer access between all ranks. Shared forward uses MXFP8
+with the same configuration. The dual-output path was tested with public CuTe DSL
+4.8.1 for CUDA 13 on single-node EP4. EP32 qualification is pending on
+eight four-GPU nodes with direct NVLink peer access between all ranks. Shared forward uses MXFP8
 compute, BF16 combine and contiguous native weights. The hidden size must be
 divisible by 256. Each rank provides one shared expert with the same hidden
 and intermediate dimensions as its routed experts. Shared forward can be
