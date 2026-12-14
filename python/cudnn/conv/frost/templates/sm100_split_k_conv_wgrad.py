@@ -55,7 +55,6 @@ import cutlass.cute as cute
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 from cutlass.experimental import primitives as prims
 import cutlass.experimental.cuda as cuda
-from cudnn._cutlass_compat import setmaxregister_decrease, setmaxregister_increase
 from cudnn._cutlass_helpers import static_persistent_tile_scheduler as scheduler
 from cudnn.frost.device import build_target, device_context, shared_memory_per_block_optin
 from cudnn.frost.tile_dsl.consume import consume_then_arrive, consume_then_arrive_on_peer, release_zero
@@ -244,7 +243,7 @@ def _kernel(
 
     # ======================== TMA producer warp =============================
     if warp_idx == _TMA_WARP_ID:
-        setmaxregister_decrease(_NON_EPI_REG_COUNT)
+        cute.arch.setmaxregister_decrease(_NON_EPI_REG_COUNT)
         prims.griddepcontrol("wait")
         ab_stage_idx = 0  # index into the operand ring
         ab_empty_phase = 1  # parity of the empty-barrier phase being awaited; flips when the ring wraps
@@ -318,7 +317,7 @@ def _kernel(
 
     # =========================== MMA warp ==================================
     elif warp_idx == _MMA_WARP_ID:
-        setmaxregister_decrease(_NON_EPI_REG_COUNT)
+        cute.arch.setmaxregister_decrease(_NON_EPI_REG_COUNT)
         # Waits for the TMEM token the allocator warp (epilogue warp 0) publishes.
         # Named barrier 1 is a 5-warp subset barrier (warps 0-4), never an
         # all-CTA one, so it uses the non-aligned form.
@@ -414,7 +413,7 @@ def _kernel(
 
     # ========================= Epilogue warps ==============================
     elif warp_idx < _NUM_EPI_WARPS:
-        setmaxregister_increase(_EPI_REG_COUNT)
+        cute.arch.setmaxregister_increase(_EPI_REG_COUNT)
         # This warp's position in the (M sub-band, N band) grid. Each warp owns
         # a disjoint warp_rows x subtile_n slice of smem_c and issues its own
         # TMA store into partials_map, so no intra-loop CTA barrier is needed.

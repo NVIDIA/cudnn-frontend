@@ -30,7 +30,6 @@ import cutlass.cute as cute
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 from cutlass.experimental import primitives as prims
 import cutlass.experimental.cuda as cuda
-from cudnn._cutlass_compat import setmaxregister_decrease, setmaxregister_increase
 from cudnn._cutlass_helpers import static_persistent_tile_scheduler as scheduler
 
 from cudnn.frost.device import build_target, device_context, shared_memory_per_block_optin
@@ -169,7 +168,7 @@ def _kernel(
 
     # ======================== TMA producer warp =============================
     if warp_idx == _TMA_WARP_ID:
-        setmaxregister_decrease(_NON_EPI_REG_COUNT)
+        cute.arch.setmaxregister_decrease(_NON_EPI_REG_COUNT)
         ab_stage_idx = 0
         ab_empty_phase = 1
         d_divisor, h_divisor, w_divisor = dhw_divisors
@@ -241,7 +240,7 @@ def _kernel(
 
     # =========================== MMA warp ==================================
     elif warp_idx == _MMA_WARP_ID:
-        setmaxregister_decrease(_NON_EPI_REG_COUNT)
+        cute.arch.setmaxregister_decrease(_NON_EPI_REG_COUNT)
         prims.barrier_cta_sync(_TMEM_ALLOC_BAR_ID, thread_count=_TMEM_ALLOC_SYNC_THREADS)
         tmem_base_ptr = prims.make_tmem_ptr(tmem_ptr_slot.load(), cutlass.Float32)
         desc_a = prims.Tcgen05SmemDesc.build(
@@ -315,7 +314,7 @@ def _kernel(
 
     # ========================= Epilogue warps ==============================
     elif warp_idx < _NUM_EPI_WARPS:
-        setmaxregister_increase(_EPI_REG_COUNT)
+        cute.arch.setmaxregister_increase(_EPI_REG_COUNT)
         warp_m_idx = warp_idx % epi_datapath.warp_m_count
         warp_n_idx = warp_idx // epi_datapath.warp_m_count
         warp_rows = cta_tile_m // epi_datapath.warp_m_count
