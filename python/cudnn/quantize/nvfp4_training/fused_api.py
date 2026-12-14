@@ -93,6 +93,29 @@ def _bump_version(tensor, torch) -> None:
         torch.autograd.graph.increment_version(tensor)
 
 
+def _tensor_byte_range(tensor) -> tuple[int, int]:
+    start = tensor.data_ptr()
+    return start, start + tensor.numel() * tensor.element_size()
+
+
+def _check_disjoint_outputs(inputs: list[tuple[str, Any]], outputs: list[tuple[str, Any]]) -> None:
+    """Reject aliasing between active caller output buffers and any input or other output buffer."""
+    out_ranges = [(name, *_tensor_byte_range(t)) for name, t in outputs if t is not None]
+    for i_idx in range(len(out_ranges)):
+        n1, s1, e1 = out_ranges[i_idx]
+        for j_idx in range(i_idx + 1, len(out_ranges)):
+            n2, s2, e2 = out_ranges[j_idx]
+            if s1 < e2 and s2 < e1:
+                raise ValueError(f"output buffers {n1} and {n2} must not alias or overlap")
+    for in_name, in_t in inputs:
+        if in_t is None:
+            continue
+        si, ei = _tensor_byte_range(in_t)
+        for out_name, so, eo in out_ranges:
+            if so < ei and si < eo:
+                raise ValueError(f"output buffer {out_name} must not alias or overlap input {in_name}")
+
+
 def _validate_out_scales(buf, *, name: str, expected_shape: tuple[int, ...], device, torch, needs_pad_zero: bool):
     if not isinstance(buf, torch.Tensor) or buf.device != device:
         raise ValueError(f"{name} must be a torch.Tensor on {device}")
@@ -530,6 +553,7 @@ def nvfp4_adamw_step_forward(
     Updates ``weight``, ``exp_avg``, and ``exp_avg_sq`` in-place and emits
     bitwise-consistent 2D 16x16 block-scaled NVFP4 ``W`` and ``W^T`` in one HBM
     pass. Optional ``out_*`` buffers and a 1-element CUDA tensor ``step``
+    (maintained and incremented by the caller to ``>= 1`` on each step)
     enable zero-allocation CUDA Graph replay with dynamic bias correction.
     """
     torch = _torch()
@@ -620,11 +644,50 @@ def nvfp4_adamw_step_forward(
 
     with device_context(device), stream_context(stream, device):
         enc = _validate_encode_scale(encode_scale, device)
+
+        # Validate shapes/dtypes and check read/write aliasing BEFORE zeroing any caller-owned buffer.
+        active_caller_outputs: list[tuple[str, Any]] = []
+        if out_w_packed is not None:
+            w_i64 = _validate_out_packed(out_w_packed, name="out_w_packed", expected_shape=w_packed_shape, device=device, torch=torch)
+            active_caller_outputs.append(("out_w_packed", out_w_packed))
+        if out_w_scales is not None:
+            w_sf_flat = _validate_out_scales(out_w_scales, name="out_w_scales", expected_shape=w_sf_shape, device=device, torch=torch, needs_pad_zero=False)
+            active_caller_outputs.append(("out_w_scales", out_w_scales))
+        if return_transpose:
+            if out_wt_packed is not None:
+                wt_i64 = _validate_out_packed(out_wt_packed, name="out_wt_packed", expected_shape=wt_packed_shape, device=device, torch=torch)
+                active_caller_outputs.append(("out_wt_packed", out_wt_packed))
+            if out_wt_scales is not None:
+                wt_sf_flat = _validate_out_scales(
+                    out_wt_scales, name="out_wt_scales", expected_shape=wt_sf_shape, device=device, torch=torch, needs_pad_zero=False
+                )
+                active_caller_outputs.append(("out_wt_scales", out_wt_scales))
+        if collect_amax and out_amax is not None:
+            if not isinstance(out_amax, torch.Tensor) or out_amax.device != device or out_amax.dtype != torch.float32:
+                raise ValueError(f"out_amax must be a float32 CUDA tensor on {device}")
+            if out_amax.numel() != 1 or not out_amax.is_contiguous():
+                raise ValueError(f"out_amax must be a contiguous 1-element tensor; got shape {tuple(out_amax.shape)}")
+            active_caller_outputs.append(("out_amax", out_amax))
+
+        if active_caller_outputs:
+            _check_disjoint_outputs(
+                [
+                    ("weight", weight),
+                    ("grad", grad),
+                    ("exp_avg", exp_avg),
+                    ("exp_avg_sq", exp_avg_sq),
+                    ("encode_scale", enc),
+                    ("step", step if step_is_tensor else None),
+                ],
+                active_caller_outputs,
+            )
+
         dec = enc.reciprocal()
 
         step_factors = None
         if step_is_tensor:
             s64 = step.reshape(1).to(torch.float64)
+            torch._assert_async((s64 >= 1.0).all(), "nvfp4_adamw_step_forward requires step >= 1")
             bc1_t = (1.0 - torch.pow(float(beta1), s64)) if beta1 > 0.0 else torch.ones_like(s64)
             bc2_t = (1.0 - torch.pow(float(beta2), s64)) if beta2 > 0.0 else torch.ones_like(s64)
             step_factors = torch.cat(((float(lr) / bc1_t).to(torch.float32), (1.0 / bc2_t).to(torch.float32)))
@@ -633,7 +696,6 @@ def nvfp4_adamw_step_forward(
             w_i64 = torch.empty((e * n * k_groups,), device=device, dtype=torch.int64)
             w_packed_out = _view_packed_from_i64(w_i64, w_packed_shape)
         else:
-            w_i64 = _validate_out_packed(out_w_packed, name="out_w_packed", expected_shape=w_packed_shape, device=device, torch=torch)
             w_packed_out = out_w_packed
 
         if out_w_scales is None:
@@ -641,31 +703,30 @@ def nvfp4_adamw_step_forward(
             w_sf_flat = alloc_w((e * w_sf_stride_e,), device=device, dtype=torch.float8_e4m3fn)
             w_scale_out = w_sf_flat.view(w_sf_shape)
         else:
-            w_sf_flat = _validate_out_scales(
-                out_w_scales, name="out_w_scales", expected_shape=w_sf_shape, device=device, torch=torch, needs_pad_zero=w_needs_zero
-            )
+            if w_needs_zero:
+                w_sf_flat.zero_()
             w_scale_out = out_w_scales
 
-        wt_i64 = None
-        wt_sf_flat = None
+        wt_i64_arg = None
+        wt_sf_flat_arg = None
         wt_packed_out = None
         wt_scale_out = None
         if return_transpose:
             if out_wt_packed is None:
-                wt_i64 = torch.empty((e * k * n_groups,), device=device, dtype=torch.int64)
-                wt_packed_out = _view_packed_from_i64(wt_i64, wt_packed_shape)
+                wt_i64_arg = torch.empty((e * k * n_groups,), device=device, dtype=torch.int64)
+                wt_packed_out = _view_packed_from_i64(wt_i64_arg, wt_packed_shape)
             else:
-                wt_i64 = _validate_out_packed(out_wt_packed, name="out_wt_packed", expected_shape=wt_packed_shape, device=device, torch=torch)
+                wt_i64_arg = wt_i64
                 wt_packed_out = out_wt_packed
 
             if out_wt_scales is None:
                 alloc_wt = torch.zeros if wt_needs_zero else torch.empty
-                wt_sf_flat = alloc_wt((e * wt_sf_stride_e,), device=device, dtype=torch.float8_e4m3fn)
-                wt_scale_out = wt_sf_flat.view(wt_sf_shape)
+                wt_sf_flat_arg = alloc_wt((e * wt_sf_stride_e,), device=device, dtype=torch.float8_e4m3fn)
+                wt_scale_out = wt_sf_flat_arg.view(wt_sf_shape)
             else:
-                wt_sf_flat = _validate_out_scales(
-                    out_wt_scales, name="out_wt_scales", expected_shape=wt_sf_shape, device=device, torch=torch, needs_pad_zero=wt_needs_zero
-                )
+                wt_sf_flat_arg = wt_sf_flat
+                if wt_needs_zero:
+                    wt_sf_flat_arg.zero_()
                 wt_scale_out = out_wt_scales
 
         amax_buf = None
@@ -673,10 +734,6 @@ def nvfp4_adamw_step_forward(
             if out_amax is None:
                 amax_buf = torch.zeros((1,), dtype=torch.float32, device=device)
             else:
-                if not isinstance(out_amax, torch.Tensor) or out_amax.device != device or out_amax.dtype != torch.float32:
-                    raise ValueError(f"out_amax must be a float32 CUDA tensor on {device}")
-                if out_amax.numel() != 1 or not out_amax.is_contiguous():
-                    raise ValueError(f"out_amax must be a contiguous 1-element tensor; got shape {tuple(out_amax.shape)}")
                 amax_buf = out_amax.view(1)
                 amax_buf.zero_()
 
@@ -699,8 +756,8 @@ def nvfp4_adamw_step_forward(
             enc,
             w_i64,
             w_sf_flat,
-            wt_i64,
-            wt_sf_flat,
+            wt_i64_arg,
+            wt_sf_flat_arg,
             amax_buf,
             step_factors,
             n,
@@ -724,7 +781,12 @@ def nvfp4_adamw_step_forward(
         )
         fn(*args) if use_env else fn(*args, custream)
 
-    for mutated in (weight, exp_avg, exp_avg_sq, out_w_packed, out_w_scales, out_wt_packed, out_wt_scales, out_amax):
+    mutated_tensors = [weight, exp_avg, exp_avg_sq, out_w_packed, out_w_scales]
+    if return_transpose:
+        mutated_tensors.extend((out_wt_packed, out_wt_scales))
+    if collect_amax:
+        mutated_tensors.append(out_amax)
+    for mutated in mutated_tensors:
         _bump_version(mutated, torch)
 
     res_fields: dict[str, Any] = {

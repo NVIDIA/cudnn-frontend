@@ -69,8 +69,8 @@ def _ref_swiglu_bwd(gu: torch.Tensor, da: torch.Tensor, clamp_limit: float | Non
     dg = da.float() * u * (sig + silu * (1.0 - sig))
     du = da.float() * silu
     if clamp_limit is not None:
-        dg = torch.where(g_raw >= clamp_limit, torch.zeros_like(dg), dg)
-        du = torch.where(u_raw.abs() >= clamp_limit, torch.zeros_like(du), du)
+        dg = torch.where(g_raw > clamp_limit, torch.zeros_like(dg), dg)
+        du = torch.where(u_raw.abs() > clamp_limit, torch.zeros_like(du), du)
     return torch.cat([dg, du], dim=-1)
 
 
@@ -498,9 +498,22 @@ def test_nvfp4_fused_ops_input_validation():
     gf = torch.randn(32, 32, device="cuda", dtype=torch.bfloat16)
     mf = torch.zeros_like(wf)
     vf = torch.zeros_like(wf)
-    enc = torch.tensor([1.0], device="cuda", dtype=torch.float32)
+    enc = torch.tensor([100.0], device="cuda", dtype=torch.float32)
     with pytest.raises(ValueError, match="beta1"):
         cudnn.ops.nvfp4_adamw_step_forward(wf, gf, mf, vf, enc, beta1=1.0)
+
+    # Aliasing out_amax=encode_scale must be rejected BEFORE zeroing encode_scale
+    with pytest.raises(ValueError, match="alias or overlap"):
+        cudnn.ops.nvfp4_adamw_step_forward(wf, gf, mf, vf, enc, collect_amax=True, out_amax=enc)
+    assert enc.item() == 100.0
+
+    # Inactive caller outputs must NOT have their autograd version bumped
+    unused_wt = torch.empty((32, 16), device="cuda", dtype=torch.uint8)
+    unused_amax = torch.zeros((1,), device="cuda", dtype=torch.float32)
+    wt_ver, am_ver = unused_wt._version, unused_amax._version
+    cudnn.ops.nvfp4_adamw_step_forward(wf, gf, mf, vf, enc, return_transpose=False, collect_amax=False, out_wt_packed=unused_wt, out_amax=unused_amax)
+    assert unused_wt._version == wt_ver
+    assert unused_amax._version == am_ver
     with pytest.raises(ValueError, match="step"):
         cudnn.ops.nvfp4_adamw_step_forward(wf, gf, mf, vf, enc, step=0)
     with pytest.raises(ValueError, match="out_w_packed"):
