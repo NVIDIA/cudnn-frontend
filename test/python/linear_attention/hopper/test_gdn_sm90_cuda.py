@@ -441,6 +441,42 @@ def test_declined_graph_falls_through(launches):
     assert launches == [], "the 128-only kernels served a 64-dim graph"
 
 
+def make_grouped_case(lengths, qk_heads, v_heads, gate="init"):
+    """``make_case`` at ``v_heads`` with q/k cut to ``qk_heads``; also the q/k expanded back to one per value head."""
+    (q, k, v, g, beta), cu, d_out = make_case(lengths, v_heads, gate)
+    group = v_heads // qk_heads
+    q, k = q[:, ::group].contiguous(), k[:, ::group].contiguous()
+    expanded = (q.repeat_interleave(group, dim=1), k.repeat_interleave(group, dim=1), v, g, beta)
+    return (q, k, v, g, beta), expanded, cu, d_out
+
+
+@requires_hopper
+@pytest.mark.parametrize(
+    "lengths, qk_heads, v_heads", [([130, 1, 63, 64, 65], 2, 4), ([257], 2, 6), ([64] * 8, 4, 12)], ids=["ragged_x2", "one_seq_x3", "packed_x3"]
+)
+@pytest.mark.L0
+def test_grouped_value_heads_forward(launches, lengths, qk_heads, v_heads):
+    """Grouped value heads run the forward by default, match the fp64 recurrence, and equal the run on q/k expanded per value head."""
+    tensors, expanded, cu, d_out = make_grouped_case(lengths, qk_heads, v_heads)
+    out, _ = run_engine(tensors, cu, plan=None)
+    torch.cuda.synchronize()
+    assert launches == [("fwd", True)], f"expected the scalar-gate sm90 forward, got {launches}"
+    ref = run_reference(tensors, cu, d_out)
+    err = rms_ratio(out, ref[0])
+    assert err <= FWD_TOL, f"o rms_ratio {err:.3e} > {FWD_TOL}"
+    assert torch.equal(out, run_engine(expanded, cu)[0]), "grouped value heads differ from the same q/k expanded per value head"
+
+
+@requires_hopper
+@pytest.mark.L0
+def test_grouped_value_heads_backward_is_declined(launches):
+    """The backward kernels need equal head counts: a grouped gradient must not reach them."""
+    tensors, _, cu, d_out = make_grouped_case([512], 2, 4)
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="gdn_hopper_cuda: .*backward kernels need equal"):
+        run_engine(tensors, cu, d_out)
+    assert ("bwd", True) not in launches, "the equal-head backward kernels were launched on grouped value heads"
+
+
 @requires_hopper
 @pytest.mark.parametrize("kwargs", [{"use_qk_l2norm_in_kernel": True}, {"use_beta_sigmoid_in_kernel": True}], ids=["l2norm", "beta_sigmoid"])
 @pytest.mark.L0
