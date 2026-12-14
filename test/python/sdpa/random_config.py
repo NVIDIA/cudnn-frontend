@@ -55,6 +55,7 @@ def packed_token_capacity(seq_lens):
 
 # TE qkv_layout -> (outer dims, interleave count) per port. "t" is THD: packed tokens addressed by ragged offsets.
 _TE_LAYOUTS = {
+    "bshd": {"q": ("bs", 1), "k": ("bs", 1), "v": ("bs", 1), "o": ("bs", 1)},
     "sbhd": {"q": ("sb", 1), "k": ("sb", 1), "v": ("sb", 1), "o": ("sb", 1)},
     "bshd_bs2hd": {"q": ("bs", 1), "k": ("bs", 2), "v": ("bs", 2), "o": ("bs", 1)},
     "sbhd_sb2hd": {"q": ("sb", 1), "k": ("sb", 2), "v": ("sb", 2), "o": ("sb", 1)},

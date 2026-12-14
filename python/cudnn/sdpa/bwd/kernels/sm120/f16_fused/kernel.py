@@ -335,8 +335,11 @@ class SM120FusedMultiHeadAttentionFP16Backward:
         bias_present: bool = False,
         dbias_present: bool = False,
         bias_is_fp32: bool = False,
+        signed_scale: bool = False,
     ):
         self.in_dtype = in_dtype
+        # attn_scale may be <= 0 (a runtime or non-positive one): scale before masking so a masked logit stays -inf.
+        self.signed_scale = bool(signed_scale)
         # causal mask
         self.is_causal = is_causal
         self.causal_top_left = bool(causal_top_left)
@@ -923,6 +926,11 @@ class SM120FusedMultiHeadAttentionFP16Backward:
                         s1 = acc_s[off + 1]
                         s2 = acc_s[off + 2]
                         s3 = acc_s[off + 3]
+                        if cutlass.const_expr(self.signed_scale):
+                            s0 = s0 * softmax_scale_log2
+                            s1 = s1 * softmax_scale_log2
+                            s2 = s2 * softmax_scale_log2
+                            s3 = s3 * softmax_scale_log2
                         if cutlass.const_expr(self.is_causal):
                             if do_mask_causal:
                                 hi0 = r0 + diag_off + self.right_slack
@@ -983,10 +991,21 @@ class SM120FusedMultiHeadAttentionFP16Backward:
                             b01 = (bias_ptr + bias_row0 + bias_k1).load().to(cutlass.Float32) * cutlass.Float32(_LOG2E)
                             b80 = (bias_ptr + bias_row8 + bias_k0).load().to(cutlass.Float32) * cutlass.Float32(_LOG2E)
                             b81 = (bias_ptr + bias_row8 + bias_k1).load().to(cutlass.Float32) * cutlass.Float32(_LOG2E)
-                            p0 = cute.math.exp2(s0 * softmax_scale_log2 + b00 - lse0, fastmath=True)
-                            p1 = cute.math.exp2(s1 * softmax_scale_log2 + b01 - lse0, fastmath=True)
-                            p2 = cute.math.exp2(s2 * softmax_scale_log2 + b80 - lse8, fastmath=True)
-                            p3 = cute.math.exp2(s3 * softmax_scale_log2 + b81 - lse8, fastmath=True)
+                            if cutlass.const_expr(self.signed_scale):
+                                p0 = cute.math.exp2(s0 + b00 - lse0, fastmath=True)
+                                p1 = cute.math.exp2(s1 + b01 - lse0, fastmath=True)
+                                p2 = cute.math.exp2(s2 + b80 - lse8, fastmath=True)
+                                p3 = cute.math.exp2(s3 + b81 - lse8, fastmath=True)
+                            else:
+                                p0 = cute.math.exp2(s0 * softmax_scale_log2 + b00 - lse0, fastmath=True)
+                                p1 = cute.math.exp2(s1 * softmax_scale_log2 + b01 - lse0, fastmath=True)
+                                p2 = cute.math.exp2(s2 * softmax_scale_log2 + b80 - lse8, fastmath=True)
+                                p3 = cute.math.exp2(s3 * softmax_scale_log2 + b81 - lse8, fastmath=True)
+                        elif cutlass.const_expr(self.signed_scale):
+                            p0 = cute.math.exp2(s0 - lse0, fastmath=True)
+                            p1 = cute.math.exp2(s1 - lse0, fastmath=True)
+                            p2 = cute.math.exp2(s2 - lse8, fastmath=True)
+                            p3 = cute.math.exp2(s3 - lse8, fastmath=True)
                         else:
                             p0 = cute.math.exp2(s0 * softmax_scale_log2 - lse0, fastmath=True)
                             p1 = cute.math.exp2(s1 * softmax_scale_log2 - lse0, fastmath=True)
@@ -1548,6 +1567,7 @@ def compile(  # noqa: A001
         bias_present=PARAMS.bias_present,
         dbias_present=PARAMS.dbias_present,
         bias_is_fp32=PARAMS.bias_is_fp32,
+        signed_scale=PARAMS.signed_scale,
     )
     if PARAMS.bias_present and bias_batch not in (1, b):
         raise ValueError(f"bias_batch must be 1 (broadcast) or B={b}; got {bias_batch}")

@@ -70,6 +70,8 @@ class TemplateParams:
     dbias_present: bool = False
     bias_is_fp32: bool = False
     dbias_is_fp32: bool = False
+    # attn_scale may be <= 0 (a runtime scale, or a non-positive constant): the fused kernel scales before masking.
+    signed_scale: bool = False
 
 
 def validate_params(params: TemplateParams) -> None:

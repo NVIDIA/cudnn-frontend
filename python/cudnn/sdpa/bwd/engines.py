@@ -345,8 +345,9 @@ class Capabilities:
     rng_dump: bool = False
     score_max: bool = False
     score_sum_exp: bool = False
-    # Device ccs where the row serves a runtime attn_scale (a pass-by-value FP32 scalar read at every execute).
-    dynamic_scale: frozenset = frozenset()
+    # The row serves a runtime attn_scale (a pass-by-value FP32 scalar read at every execute) on every cc it runs on; a
+    # sign its constant admission refuses is refused at execute. Routing a runtime-scale graph to the row is placement's call.
+    dynamic_scale: bool = True
     unfuse_fma: bool = False
     seq_q_trim: bool = False
     right_band_widening: bool = False
@@ -646,7 +647,7 @@ def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", r
         (facts.has_rng_dump, capabilities.rng_dump, "rng_dump"),
         (facts.has_score_max, capabilities.score_max, "score_max"),
         (facts.has_score_sum_exp, capabilities.score_sum_exp, "score_sum_exp"),
-        (facts.dynamic_scale, facts.device_cc in capabilities.dynamic_scale, "tensor attn_scale"),
+        (facts.dynamic_scale, capabilities.dynamic_scale, "tensor attn_scale"),
         (facts.scale == 0.0, capabilities.zero_scale, "attn_scale = 0"),
         (facts.has_unfuse_fma, capabilities.unfuse_fma, "unfuse_fma"),
         (facts.seq_q_trim, capabilities.seq_q_trim, "seq_len_q without padding mask"),
@@ -1013,6 +1014,14 @@ def _ragged_ports(facts, ports=None) -> dict:
     return ragged
 
 
+def runtime_scale_refusals(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any = None) -> tuple:
+    """Why the plan refuses a negative and a zero runtime attn_scale (None = served): the row's constant-scale admission
+    asked at -1 and 0, so a runtime value is held to what the same graph would accept as a constant."""
+    if not facts.dynamic_scale:
+        return (None, None)
+    return tuple(mismatch(spec.capabilities, replace(facts, dynamic_scale=False, scale=probe), requested) for probe in (-1.0, 0.0))
+
+
 def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any = None, api_type: str = _SM120):
     """Lower the selected SDPA backward engine through its DSL adapter.
 
@@ -1104,6 +1113,7 @@ def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any =
         "bias_batch": int(facts.bias_t.get_dim()[0]) if facts.bias_t is not None else 1,
         "has_rope": False,  # RoPE-fused multi-node graphs never reach the analyzer
         "thd_ragged_offsets": {port: (dtype, mult) for port, (_, dtype, mult) in _ragged.items()},
+        "runtime_scale": facts.dynamic_scale,
     }
     _extra_ctor = {k: v for k, v in _extra_ctor.items() if k in inspect.signature(adapter_cls.__init__).parameters}
     api = adapter_cls(
@@ -1170,7 +1180,9 @@ def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any =
         return SimpleNamespace(
             binding=binding,
             workspace_bytes=total_workspace_bytes,
-            prepared=PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale),
+            prepared=PreparedBwdLaunch(
+                api._prepared, binding, runtime_scale=facts.dynamic_scale, scale_refusals=runtime_scale_refusals(spec, facts, requested)
+            ),
             default_stream=lambda: _cuda_driver().CUstream(torch.cuda.current_stream(api.q_desc.device).cuda_stream),
         )
 
@@ -1510,9 +1522,7 @@ def _sm100_spec() -> EngineSpec:
 
 def _sm100_d512_role_split_spec() -> EngineSpec:
     # The runtime attn_scale: the backend has no plan for these graphs on cc 10.0 / 10.3.
-    return explicit_engine(
-        _sm100_spec(), _sm100_d512_half.ROLE_SPLIT, partial(lower_dsl_bwd, api_type=_SM100_D512_ROLE_SPLIT), dynamic_scale=frozenset({(10, 0), (10, 3)})
-    )
+    return explicit_engine(_sm100_spec(), _sm100_d512_half.ROLE_SPLIT, partial(lower_dsl_bwd, api_type=_SM100_D512_ROLE_SPLIT))
 
 
 def _sm100_d512_two_by_two_spec() -> EngineSpec:
@@ -1660,7 +1670,7 @@ def lower_dsl_bwd_mxfp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested:
     return SimpleNamespace(
         binding=binding,
         workspace_bytes=total_workspace_bytes,
-        prepared=PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale),
+        prepared=PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale, scale_refusals=runtime_scale_refusals(spec, facts, requested)),
         default_stream=lambda: _cuda_driver().CUstream(torch.cuda.current_stream(api.q_desc.device).cuda_stream),
     )
 
@@ -1814,13 +1824,11 @@ def _sm100_d256_mxfp8_spec() -> EngineSpec:
     from .kernels.sm100.d256_mxfp8.host import lower
 
     lower_impl = partial(lower_dsl_bwd_mxfp8, api_type=_SM100_MXFP8)
-    # The runtime attn_scale (a pass-by-value FP32 scalar read at every execute): the backend has no D256 MXFP8 backward.
     return explicit_engine(
         _sm100_mxfp8_spec(),
         _sm100_q.D256_MXFP8,
         partial(lower, lower_impl=lower_impl),
         d=frozenset({256}),
-        dynamic_scale=frozenset({(10, 0), (10, 3)}),
     )
 
 
@@ -1916,7 +1924,7 @@ def _sm107_spec() -> EngineSpec:
 
 
 def _sm107_d256_native_spec() -> EngineSpec:
-    return explicit_engine(_sm107_spec(), _sm107_d256_half.NATIVE, partial(lower_dsl_bwd, api_type=_SM107_D256_NATIVE), dynamic_scale=frozenset({(10, 7)}))
+    return explicit_engine(_sm107_spec(), _sm107_d256_half.NATIVE, partial(lower_dsl_bwd, api_type=_SM107_D256_NATIVE))
 
 
 def _sm107_d256_two_by_two_spec() -> EngineSpec:
@@ -2028,6 +2036,7 @@ def lower_dsl_bwd_fp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: A
         **scalars,
         **{name: t for name, t in amaxes.items() if t is not None},
         **{"ragged_" + port: ro for port, (ro, _, _) in ragged.items()},
+        attn_scale=facts.scale_t,
     )
 
     # The prepared launch: the graph's normalized variant pack binds straight into the
@@ -2039,7 +2048,7 @@ def lower_dsl_bwd_fp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: A
     return SimpleNamespace(
         binding=binding,
         workspace_bytes=total_workspace_bytes,
-        prepared=PreparedBwdLaunch(api._prepared, binding),
+        prepared=PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale, scale_refusals=runtime_scale_refusals(spec, facts, requested)),
         default_stream=lambda: _cuda_driver().CUstream(torch.cuda.current_stream(api.q_desc.device).cuda_stream),
     )
 
@@ -2199,7 +2208,6 @@ def _sm107_mxfp8_spec() -> EngineSpec:
             implementation="sdpa_bwd_sm107_mxfp8",
             declaration_check=_sm107_mxfp8_mismatch,
             zero_scale=True,
-            dynamic_scale=frozenset({(10, 7)}),  # the runtime attn_scale: the backend has no D256 MXFP8 backward on cc 10.7
             sm_lo=_RUBIN[0],
             sm_hi=_RUBIN[1],
             d=frozenset({256}),
@@ -2336,6 +2344,9 @@ def _sm100_d192_head_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[s
 def _sm100_d192_fp8_head_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
     from .d128_contract import D192_FP8_CCS
 
+    reason = _positive_scale_mismatch(facts, "sdpa_bwd_sm100_d192_fp8")
+    if reason is not None:
+        return reason
     if _d192_accumulation_serves(facts, D192_FP8_CCS, deterministic_ok=True):
         return _d192_dense_bounds_mismatch(facts, version, input_bytes=1)
     return "the d192 fp8 kernel pair serves dense MHA (192, 128) without windows on cc 10.0 / 10.3 / 10.7"
@@ -2746,17 +2757,24 @@ def _sm90_spec() -> EngineSpec:
             # bs3hd / sb3hd / bs2hd views. The tensor maps take each port's strides; interleaved gradients share no address.
             layouts=frozenset({"bshd", "dense_flex"}),
             gqa=True,
-            # Masks select after the exponential, so any finite scale (zero and negative included) is served; it is a launch
-            # argument of the compiled chain, so a pass-by-value tensor scale is read at execute.
+            # Masks select after the exponential, so any finite scale (zero and negative included) is served.
             zero_scale=True,
-            dynamic_scale=frozenset({(9, 0)}),
             declaration_check=_sm90_declaration_mismatch,
         ),
         lower=partial(lower_dsl_bwd, api_type=_SM90),
     )
 
 
+def _positive_scale_mismatch(facts: "ga.SdpaGraphFacts", row: str) -> Optional[str]:
+    if facts.scale is not None and not (math.isfinite(facts.scale) and facts.scale > 0):
+        return f"{row}: attn_scale must be finite and positive"
+    return None
+
+
 def _sm100_d128_fp8_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
+    reason = _positive_scale_mismatch(facts, "sdpa_bwd_sm100_d128_fp8")
+    if reason is not None:
+        return reason
     if facts.thd:
         from .prepared_sm100_d128_fp8 import thd_declaration_error
 

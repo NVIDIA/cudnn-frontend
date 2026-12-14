@@ -20,13 +20,19 @@ from frost_test_utils import _SM, requires_dsl, select_engine
 LENGTHS = (130, 67)  # ragged, off the 128-key tile
 HQ, HKV = 4, 2
 CASES = (
-    # (direction, engine, device ccs, head dim)
-    ("fwd", "sdpa_fwd_sm100_d128_multi_q", (100,), 128),
-    ("fwd", "sdpa_fwd_sm100_d256_lookahead", (100,), 256),
-    ("fwd", "sdpa_fwd_sm100_d512_2x2", (100, 103), 512),
-    ("fwd", "sdpa_fwd_sm107_d512_2x2", (107,), 512),
-    ("bwd", "sdpa_bwd_sm100_d512_role_split", (100, 103), 512),
-    ("bwd", "sdpa_bwd_sm107_d256_f16_4x1", (107,), 256),
+    # (direction, engine, device ccs, head dim, signs the row refuses at execute: "-" negative, "0" zero)
+    ("fwd", "sdpa_fwd_sm100_d128_multi_q", (100,), 128, ""),
+    ("fwd", "sdpa_fwd_sm100_d256_lookahead", (100,), 256, ""),
+    ("fwd", "sdpa_fwd_sm100_d512_2x2", (100, 103), 512, ""),
+    ("fwd", "sdpa_fwd_sm107_d512_2x2", (107,), 512, ""),
+    ("bwd", "sdpa_bwd_sm100_d512_role_split", (100, 103), 512, ""),
+    ("bwd", "sdpa_bwd_sm100_d256", (100, 103), 256, ""),
+    ("bwd", "sdpa_bwd_sm100_d128_accumulation", (100, 103, 107), 128, "-0"),
+    ("bwd", "sdpa_bwd_sm107_d256_f16_4x1", (107,), 256, ""),
+    ("bwd", "sdpa_bwd_sm107_d512", (107,), 512, ""),
+    ("bwd", "sdpa_bwd_sm120_f16_two_subgroup", (120,), 128, "0"),
+    ("bwd", "sdpa_bwd_sm89_f16_d64", (89,), 64, ""),
+    ("bwd", "sdpa_bwd_sm80_f16_two_subgroup", (80,), 128, ""),
 )
 
 
@@ -165,8 +171,8 @@ def _check(got, ref, case):
 
 @requires_dsl
 @pytest.mark.L0
-@pytest.mark.parametrize("direction, engine, sms, d", CASES, ids=[c[1] for c in CASES])
-def test_runtime_scale_changes_between_executes(direction, engine, sms, d):
+@pytest.mark.parametrize("direction, engine, sms, d, refused", CASES, ids=[c[1] for c in CASES])
+def test_runtime_scale_changes_between_executes(direction, engine, sms, d, refused):
     if _SM not in sms:
         pytest.skip(f"{engine}: the runtime scale is admitted on sm_{sms}; have sm_{_SM}")
     case = _Thd(d, direction == "bwd")
@@ -184,6 +190,11 @@ def test_runtime_scale_changes_between_executes(direction, engine, sms, d):
             stats[0].copy_(ref["o"].to(torch.bfloat16))
             stats[1].copy_(ref["lse"].unsqueeze(-1))
         pack[scale_t] = torch.tensor([scale], dtype=torch.float32)
+        if (scale < 0 and "-" in refused) or (scale == 0 and "0" in refused):
+            # A sign the row's constant admission refuses: refused at execute, never computed.
+            with pytest.raises(ValueError, match="attn_scale"):
+                _run(g, pack, out, ws)
+            continue
         got = _run(g, pack, out, ws)
         _check(got, ref, f"{engine} scale {scale:+.4f}{' (logits 2^100)' if huge else ''}")
         if scale != 0.0:
