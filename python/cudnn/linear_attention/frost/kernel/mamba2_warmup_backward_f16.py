@@ -1,3 +1,4 @@
+# ADAPT https://gitlab-master.nvidia.com/gkwasniewski/adapt
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
@@ -517,36 +518,7 @@ def warmup_backward_host(
             stream,
             ragged_enable,
         )
-    if cutlass.const_expr(reduce_dq is not None):
-        dq_words = cutlass.Int64(reduce_dq.shape[0]) * cutlass.Int64(reduce_dq.shape[1]) * cutlass.Int64(bprop_cfg.d_k // 2)
-        head_reduce.launch(
-            reduce_dq_src,
-            reduce_dq,
-            dq_words,
-            cutlass.Int64(reduce_dq.stride[0]) // cutlass.Int64(2),
-            cutlass.Int64(reduce_dq.stride[1]) // cutlass.Int64(2),
-            cutlass.Int32((dq_words + cutlass.Int64(head_reduce.BLOCK - 1)) // cutlass.Int64(head_reduce.BLOCK)),
-            cutlass.Int32(reduce_dq.shape[1]),
-            cutlass.Int32(reduce_dq_src.shape[1]) // cutlass.Int32(reduce_dq.shape[1]),
-            bprop_cfg.d_k // 2,
-            bprop_cfg.io_dtype,
-            stream,
-        )
-    if cutlass.const_expr(reduce_dk is not None):
-        dk_words = cutlass.Int64(reduce_dk.shape[0]) * cutlass.Int64(reduce_dk.shape[1]) * cutlass.Int64(bprop_cfg.d_k // 2)
-        head_reduce.launch(
-            reduce_dk_src,
-            reduce_dk,
-            dk_words,
-            cutlass.Int64(reduce_dk.stride[0]) // cutlass.Int64(2),
-            cutlass.Int64(reduce_dk.stride[1]) // cutlass.Int64(2),
-            cutlass.Int32((dk_words + cutlass.Int64(head_reduce.BLOCK - 1)) // cutlass.Int64(head_reduce.BLOCK)),
-            cutlass.Int32(reduce_dk.shape[1]),
-            cutlass.Int32(reduce_dk_src.shape[1]) // cutlass.Int32(reduce_dk.shape[1]),
-            bprop_cfg.d_k // 2,
-            bprop_cfg.io_dtype,
-            stream,
-        )
+    head_reduce.launch_mamba2_pair(reduce_dq_src, reduce_dq, reduce_dk_src, reduce_dk, bprop_cfg.d_k, bprop_cfg.io_dtype, stream)
     if cutlass.const_expr(gate_bwd_dgate is not None):
         gate_bwd.mamba2_gate_bwd_launch(
             dot_q,
@@ -1654,36 +1626,7 @@ def regenerate_backward_host(
             stream,
             ragged_enable,
         )
-    if cutlass.const_expr(reduce_dq is not None):
-        dq_words = cutlass.Int64(reduce_dq.shape[0]) * cutlass.Int64(reduce_dq.shape[1]) * cutlass.Int64(bprop_cfg.d_k // 2)
-        head_reduce.launch(
-            reduce_dq_src,
-            reduce_dq,
-            dq_words,
-            cutlass.Int64(reduce_dq.stride[0]) // cutlass.Int64(2),
-            cutlass.Int64(reduce_dq.stride[1]) // cutlass.Int64(2),
-            cutlass.Int32((dq_words + cutlass.Int64(head_reduce.BLOCK - 1)) // cutlass.Int64(head_reduce.BLOCK)),
-            cutlass.Int32(reduce_dq.shape[1]),
-            cutlass.Int32(reduce_dq_src.shape[1]) // cutlass.Int32(reduce_dq.shape[1]),
-            bprop_cfg.d_k // 2,
-            bprop_cfg.io_dtype,
-            stream,
-        )
-    if cutlass.const_expr(reduce_dk is not None):
-        dk_words = cutlass.Int64(reduce_dk.shape[0]) * cutlass.Int64(reduce_dk.shape[1]) * cutlass.Int64(bprop_cfg.d_k // 2)
-        head_reduce.launch(
-            reduce_dk_src,
-            reduce_dk,
-            dk_words,
-            cutlass.Int64(reduce_dk.stride[0]) // cutlass.Int64(2),
-            cutlass.Int64(reduce_dk.stride[1]) // cutlass.Int64(2),
-            cutlass.Int32((dk_words + cutlass.Int64(head_reduce.BLOCK - 1)) // cutlass.Int64(head_reduce.BLOCK)),
-            cutlass.Int32(reduce_dk.shape[1]),
-            cutlass.Int32(reduce_dk_src.shape[1]) // cutlass.Int32(reduce_dk.shape[1]),
-            bprop_cfg.d_k // 2,
-            bprop_cfg.io_dtype,
-            stream,
-        )
+    head_reduce.launch_mamba2_pair(reduce_dq_src, reduce_dq, reduce_dk_src, reduce_dk, bprop_cfg.d_k, bprop_cfg.io_dtype, stream)
     if cutlass.const_expr(gate_bwd_dgate is not None):
         gate_bwd.mamba2_gate_bwd_launch(
             dot_q,

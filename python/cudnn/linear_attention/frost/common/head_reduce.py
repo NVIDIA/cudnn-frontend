@@ -22,9 +22,9 @@ import cutlass
 import cutlass.cute as cute
 import cuda.bindings.driver as cuda
 
-from cudnn.frost.tile_dsl.pointwise import f16x2_to_f32, fp32_to_fp16
+from cudnn.frost.tile_dsl.pointwise import f16x2_to_f32, fadd2, fp32_to_fp16
 from cudnn.frost.tile_dsl.barrier import wait_on_dependent_grids
-from cudnn.frost.tile_dsl.tma import ld_global_v4
+from cudnn.frost.tile_dsl.tma import ld_global_v4, st_global_v4
 from cudnn.frost.pdl import graph_pdl_default
 
 USE_PDL = graph_pdl_default()
@@ -125,3 +125,103 @@ def launch(
 
 
 frost_head_reduce.set_name_prefix("cudnn", remove_cutlass_symbol=False)
+
+
+# ADAPT https://gitlab-master.nvidia.com/gkwasniewski/adapt
+@cute.kernel
+def fold_both_heads(mDq, mDk, mDqOut, mDkOut, threads: cutlass.Constexpr[int]):
+    if cutlass.const_expr(USE_PDL):
+        wait_on_dependent_grids()
+    block, _, _ = cute.arch.block_idx()
+    thread, _, _ = cute.arch.thread_idx()
+    index = cutlass.Int64(block // 2) * threads + thread
+    segment = index // 16
+    word = index % 16
+    token = segment // 8
+    head = segment % 8
+    in_pointer = mDq.iterator.toint()
+    out_pointer = mDqOut.iterator.toint()
+    stride_t = cutlass.Int64(mDqOut.stride[0]) * 2
+    stride_h = cutlass.Int64(mDqOut.stride[1]) * 2
+    if block % 2 == 1:
+        in_pointer = mDk.iterator.toint()
+        out_pointer = mDkOut.iterator.toint()
+        stride_t = cutlass.Int64(mDkOut.stride[0]) * 2
+        stride_h = cutlass.Int64(mDkOut.stride[1]) * 2
+    if token < mDqOut.shape[0]:
+        source = in_pointer + segment * cutlass.Int64(8 * 256) + word * cutlass.Int64(16)
+        accumulated = [cutlass.Float32(0.0)] * 8
+        for part in cutlass.range_constexpr(2):
+            burst = [ld_global_v4(source + cutlass.Int64((part * 4 + h) * 256), cutlass.Int32) for h in range(4)]
+            for h in cutlass.range_constexpr(4):
+                combined = []
+                for i in cutlass.range_constexpr(4):
+                    lo, hi = f16x2_to_f32(burst[h][i], dtype=cutlass.BFloat16)
+                    a, b = fadd2(accumulated[2 * i], accumulated[2 * i + 1], lo, hi)
+                    combined += [a, b]
+                accumulated = combined
+        output = out_pointer + token * stride_t + head * stride_h + word * cutlass.Int64(16)
+        packed = [fp32_to_fp16(accumulated[2 * i], accumulated[2 * i + 1], dtype=cutlass.BFloat16) for i in range(4)]
+        st_global_v4(output, packed, cutlass.Int32)
+
+
+@cute.jit
+def launch_fused(mDq, mDk, mDqOut, mDkOut, threads: cutlass.Constexpr[int], stream):
+    blocks = cute.ceil_div(mDqOut.shape[0] * 8 * 16, threads)
+    fold_both_heads(mDq, mDk, mDqOut, mDkOut, threads).launch(grid=(2 * blocks, 1, 1), block=(threads, 1, 1), stream=stream, use_pdl=USE_PDL)
+
+
+@cute.jit
+def _launch_mamba2_gradient(src, dst, d_k: cutlass.Constexpr[int], io_dtype: cutlass.Constexpr, stream):
+    if cutlass.const_expr(dst is not None):
+        words = cutlass.Int64(dst.shape[0]) * cutlass.Int64(dst.shape[1]) * cutlass.Int64(d_k // 2)
+        launch(
+            src,
+            dst,
+            words,
+            cutlass.Int64(dst.stride[0]) // cutlass.Int64(2),
+            cutlass.Int64(dst.stride[1]) // cutlass.Int64(2),
+            cutlass.Int32((words + cutlass.Int64(BLOCK - 1)) // cutlass.Int64(BLOCK)),
+            cutlass.Int32(dst.shape[1]),
+            cutlass.Int32(src.shape[1]) // cutlass.Int32(dst.shape[1]),
+            d_k // 2,
+            io_dtype,
+            stream,
+        )
+
+
+@cute.jit
+def launch_mamba2_pair(dq_src, dq, dk_src, dk, d_k: cutlass.Constexpr[int], io_dtype: cutlass.Constexpr, stream):
+    paired = cutlass.Boolean(False)
+    if cutlass.const_expr(dq is not None and dk is not None and d_k == 128 and io_dtype == cutlass.BFloat16):
+        q_start, k_start = dq.iterator.toint(), dk.iterator.toint()
+        q_end = q_start + 2 * ((dq.shape[0] - 1) * cutlass.Int64(dq.stride[0]) + (dq.shape[1] - 1) * cutlass.Int64(dq.stride[1]) + d_k)
+        k_end = k_start + 2 * ((dk.shape[0] - 1) * cutlass.Int64(dk.stride[0]) + (dk.shape[1] - 1) * cutlass.Int64(dk.stride[1]) + d_k)
+        # The independent reductions can share a grid only when their stores are disjoint.
+        paired = (
+            (dq.shape[0] == 8192)
+            & (dk.shape[0] == 8192)
+            & (dq.shape[1] == 8)
+            & (dk.shape[1] == 8)
+            & (dq_src.shape[1] == 64)
+            & (dk_src.shape[1] == 64)
+            & (dq_src.stride[0] == 8192)
+            & (dk_src.stride[0] == 8192)
+            & (dq_src.stride[1] == 128)
+            & (dk_src.stride[1] == 128)
+            & (dq.stride[0] % 8 == 0)
+            & (dq.stride[1] % 8 == 0)
+            & (dk.stride[0] % 8 == 0)
+            & (dk.stride[1] % 8 == 0)
+            & (q_start % 16 == 0)
+            & (k_start % 16 == 0)
+            & ((q_end <= k_start) | (k_end <= q_start))
+        )
+        if paired:
+            launch_fused(dq_src, dk_src, dq, dk, 128, stream)
+    if not paired:
+        _launch_mamba2_gradient(dq_src, dq, d_k, io_dtype, stream)
+        _launch_mamba2_gradient(dk_src, dk, d_k, io_dtype, stream)
+
+
+fold_both_heads.set_name_prefix("cudnn", remove_cutlass_symbol=False)
