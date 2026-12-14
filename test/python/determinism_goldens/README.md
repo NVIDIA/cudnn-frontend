@@ -1231,6 +1231,34 @@ reproduced on both devices. Fourteen small quantized forward cases per GPU
 also passed strict [golden comparison](../gemm/batch_invariant/goldens/). SM103 hardware execution
 remains unverified.
 
+### FP32-weight (TF32) matmul: tensor-memory widen of a BF16 activation (2026-12-13 PT)
+
+A BF16 activation against an FP32 weight can now be widened in tensor memory: converter
+warps read the BF16 tile from a 64-byte-swizzled landing ring, widen it exactly and store it
+with `tcgen05.st`; the MMA reads A from tensor memory (1-CTA and 2-CTA). The widen is exact,
+so every placement (`A_WIDEN` 0 cast pass, 1 shared memory, 2 tensor memory) gives the FP32
+activation's bytes; the schedule picks one by M and N. No existing bits change and no
+goldens were added.
+
+New checks in `test_matmul_determinism.py`: every `A_WIDEN` value against the default plan
+and the FP32 activation at slices 0:1, 37:300, 513:1100 and the full batch, for a two-chunk
+and a one-chunk weight; token counts on both sides of the decode and tensor-memory widen
+edges against the full batch; and a warm-stress case of the tensor-memory landing ring
+(Rule 11; one refill per launch, control validated).
+
+A/B on a B200 (SM100, 1000 W) and a B300 SXM6 (SM103, 1100 W), cuDNN 9.27.0, CuTe DSL
+4.8.0, one nanobind module for both trees, `-m L0` over `gemm/batch_invariant` and
+`core/test_knob_vocabulary.py`: develop ran 114 passed, 24 failed and the branch 123
+passed, 23 failed on each GPU, with the same failing tests on both sides except
+`test_frontend_only_band` (develop's vocabulary test against the branch's module, which
+has `A_WIDEN`). The shared failures are FlashInfer-integration tests (environmental: the
+FlashInfer checkout under test does not match them) and the quantized and BF16 goldens, which have no
+record for this runtime hash. SM107 is unverified.
+
+```sh
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -q -m L0 -rs gemm/batch_invariant core/test_knob_vocabulary.py
+```
+
 ### FP32-weight (TF32) batch-invariant matmul (2026-12-10 PT)
 
 A new class of the dense kernel: an FP32 weight read as TF32 by `tcgen05.mma kind::tf32`
