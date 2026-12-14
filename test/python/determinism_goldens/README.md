@@ -4,6 +4,22 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM120 FP16/BF16 fused backward with a negative attn_scale (2026-12-14 PT)
+
+`sdpa/frost/test_sdpa_bwd_dsl_sm120.py::test_sdpa_bwd_dsl_sm120_deterministic_bitwise` runs `pygraph.sdpa_backward` with
+`use_deterministic_algorithm` on the pinned fused body (`sdpa_bwd_sm120_f16_fused`), FP16, B=2, H=4, S=1024, at D64 and
+D128, dense, causal and causal + left window 127, with `attn_scale = 1/sqrt(D)`, and causal with `attn_scale = -0.75/sqrt(D)`
+(the scale-before-mask variant). dQ, dK and dV bytes replay over three fresh graph runs. In the negative-scale cases batch 0's
+dQ, dK and dV bytes are also unchanged when batch 1's dO is redrawn. The FP32 reference for the negative scale under each
+mask (top-left causal, bottom-right causal + window, padding, causal + bias) is
+`test_sdpa_bwd_dsl_sm120_negative_scale_masked`.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| RTX PRO 6000 Blackwell Server Edition (SM120) | cuDNN 9.30.0.26, CuTe DSL 4.8.0 | `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 pytest -m L0 sdpa/frost/test_sdpa_bwd_dsl_sm120.py sdpa/frost/test_sdpa_bwd_thd_sm120.py sdpa/frost/test_sdpa_bwd_sm120_padding_nan.py` | 252 passed (8 deterministic_bitwise cases, 4 negative-scale reference cases) |
+
+Not covered: SM121, goldens, batch isolation at a positive scale, BF16 in the replay cases, and concurrent-load replay.
+
 ### Batch-invariant MX and NVFP4 quantizers: cached global scale, native masked MX, and NVFP4 4over6 classes (2026-12-13 PT)
 
 `cudnn.ops.mxfp8_quantize_forward`, `cudnn.ops.mxfp4_quantize_forward`, and `cudnn.ops.nvfp4_quantize_forward`

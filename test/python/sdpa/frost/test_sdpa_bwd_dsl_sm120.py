@@ -411,10 +411,11 @@ def _run_case(
     bias_dtype: torch.dtype | None = None,  # None = the io dtype
     dbias: bool = True,  # bias only: also request the dBias output
     stats_layout: str = "contiguous",
+    scale_mult: float = 1.0,
 ) -> str:
     h_kv = h_q if h_kv is None else h_kv
     head_dim_v = head_dim if head_dim_v is None else head_dim_v
-    scale = 1.0 / math.sqrt(head_dim)
+    scale = scale_mult / math.sqrt(head_dim)
     q = _bhsd(batch, h_q, s_q, head_dim, dtype, layout=layout)
     k = _bhsd(batch, h_kv, s_kv, head_dim, dtype, layout=layout)
     v = _bhsd(batch, h_kv, s_kv, head_dim_v, dtype, layout=layout)
@@ -574,6 +575,21 @@ def test_sdpa_bwd_dsl_sm120_sequence_tails(mask: str):
         is_causal=mask != "dense",
         causal_bottom_right=mask == "causal_br",
     )
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("mask", ["causal_tl", "causal_br_window", "padding", "bias_causal"])
+@torch_fork_set_rng(seed=7)
+def test_sdpa_bwd_dsl_sm120_negative_scale_masked(mask: str):
+    """A negative attn_scale under a mask: a masked logit must stay excluded, not turn into +inf."""
+
+    kwargs = {
+        "causal_tl": dict(is_causal=True),
+        "causal_br_window": dict(s_q=384, s_kv=1024, is_causal=True, causal_bottom_right=True, window_size_left=127),
+        "padding": dict(padding=([301, 512], [512, 187])),
+        "bias_causal": dict(is_causal=True, bias=True),
+    }[mask]
+    _run_case(head_dim=64, scale_mult=-0.75, **kwargs)
 
 
 @pytest.mark.L0
@@ -1208,8 +1224,11 @@ def test_sdpa_bwd_dsl_sm120_deterministic_numeric(mask: str):
     )
 
 
-def _run_bitwise_case(n_runs: int = 3, padding: tuple[list[int], list[int]] | None = None, **case_kwargs) -> None:
-    """Same inputs, ``n_runs`` independent graph runs: outputs must be bitwise equal."""
+def _run_bitwise_case(
+    n_runs: int = 3, padding: tuple[list[int], list[int]] | None = None, scale_mult: float = 1.0, isolation: bool = False, **case_kwargs
+) -> None:
+    """Same inputs, ``n_runs`` independent graph runs: outputs must be bitwise equal. ``isolation`` also reruns with
+    batch 1's dO changed: batch 0's gradients must keep their bytes."""
 
     batch, heads, dtype = 2, 4, torch.float16
     s_q = case_kwargs.pop("s_q", 1024)
@@ -1217,7 +1236,7 @@ def _run_bitwise_case(n_runs: int = 3, padding: tuple[list[int], list[int]] | No
     head_dim = case_kwargs.pop("head_dim", 64)
     head_dim_v = case_kwargs.pop("head_dim_v", head_dim)
     h_kv = case_kwargs.pop("h_kv", heads)
-    scale = 1.0 / math.sqrt(head_dim)
+    scale = scale_mult / math.sqrt(head_dim)
     q = _bhsd(batch, heads, s_q, head_dim, dtype)
     k = _bhsd(batch, h_kv, s_kv, head_dim, dtype)
     v = _bhsd(batch, h_kv, s_kv, head_dim_v, dtype)
@@ -1243,19 +1262,29 @@ def _run_bitwise_case(n_runs: int = 3, padding: tuple[list[int], list[int]] | No
         assert torch.equal(dq, dq0), f"run {run_i}: dQ is not bitwise reproducible"
         assert torch.equal(dk, dk0), f"run {run_i}: dK is not bitwise reproducible"
         assert torch.equal(dv, dv0), f"run {run_i}: dV is not bitwise reproducible"
+    if isolation:
+        do_other = do.clone()
+        do_other[1:].normal_()
+        dq, dk, dv, _, _ = _run_bwd_graph(q, k, v, o, do_other, stats, scale=scale, deterministic=True, **case_kwargs)
+        for name, got, ref in (("dQ", dq, dq0), ("dK", dk, dk0), ("dV", dv, dv0)):
+            assert torch.equal(got[:1], ref[:1]), f"batch 0 {name} changed with batch 1's dO"
 
 
 @pytest.mark.L0
 @pytest.mark.parametrize("head_dim", [64, 128])
-@pytest.mark.parametrize("mask", ["dense", "causal", "swa"])
+@pytest.mark.parametrize("mask", ["dense", "causal", "swa", "causal_negative_scale"])
 @torch_fork_set_rng(seed=13)
 def test_sdpa_bwd_dsl_sm120_deterministic_bitwise(head_dim: int, mask: str):
-    """Repeated deterministic runs are bitwise identical (dQ relay ordering)."""
+    """Repeated deterministic runs are bitwise identical (dQ relay ordering); a negative attn_scale compiles the
+    scale-before-mask variant."""
 
+    negative = mask == "causal_negative_scale"
     _run_bitwise_case(
         head_dim=head_dim,
         is_causal=mask != "dense",
         window_size_left=127 if mask == "swa" else None,
+        scale_mult=-0.75 if negative else 1.0,
+        isolation=negative,
     )
 
 
