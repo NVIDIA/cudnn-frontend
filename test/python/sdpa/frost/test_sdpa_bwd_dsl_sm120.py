@@ -233,6 +233,7 @@ def _run_bwd_graph(
     bias_gpu: torch.Tensor | None = None,
     dbias_gpu: torch.Tensor | None = None,  # filled in place when given (requires bias_gpu)
     build_only: bool = False,
+    runtime_scale: bool = False,  # declare attn_scale as a pass-by-value FP32 tensor bound to ``scale`` at execute
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, "torch.Tensor | None", str]:
     """Build and execute the SM120 FROST backward graph; returns (dq, dk, dv, dsink, plan_name)."""
 
@@ -274,6 +275,10 @@ def _run_bwd_graph(
         "stats": stats,
         "attn_scale": scale,
     }
+    scale_t = None
+    if runtime_scale:
+        scale_t = graph.tensor(name="attn_scale", dim=(1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
+        bwd_kwargs["attn_scale"] = scale_t
     if window_size_right is not None:
         bwd_kwargs["diagonal_band_right_bound"] = window_size_right
         bwd_kwargs["diagonal_alignment"] = cudnn.diagonal_alignment.BOTTOM_RIGHT if causal_bottom_right else cudnn.diagonal_alignment.TOP_LEFT
@@ -370,6 +375,8 @@ def _run_bwd_graph(
     }
     if seq_q_t is not None:
         variant_pack.update({seq_q_t: seq_q_lens, seq_kv_t: seq_kv_lens})
+    if scale_t is not None:
+        variant_pack[scale_t] = torch.full((1, 1, 1, 1), scale, dtype=torch.float32)
     if sink_t is not None:
         variant_pack.update({sink_t: sink_gpu, dsink_t: dsink_gpu})
     if bias_t is not None:
@@ -1268,6 +1275,34 @@ def _run_bitwise_case(
         dq, dk, dv, _, _ = _run_bwd_graph(q, k, v, o, do_other, stats, scale=scale, deterministic=True, **case_kwargs)
         for name, got, ref in (("dQ", dq, dq0), ("dK", dk, dk0), ("dV", dv, dv0)):
             assert torch.equal(got[:1], ref[:1]), f"batch 0 {name} changed with batch 1's dO"
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("mask", ["causal", "padding"])
+@torch_fork_set_rng(seed=19)
+def test_sdpa_bwd_dsl_sm120_runtime_scale_matches_static(mask: str):
+    """attn_scale bound as a pass-by-value FP32 tensor: the deterministic gradients are bit-identical to the plan of a graph
+    that declares the same constant, at a positive and a negative scale, and match the reference at zero."""
+
+    batch, heads, seq, head_dim, dtype = 2, 4, 384, 64, torch.float16
+    padding = ([384, 200], [384, 150]) if mask == "padding" else None
+    q, k, v, do = (_bhsd(batch, heads, seq, head_dim, dtype) for _ in range(4))
+    lens = {}
+    if padding is not None:
+        lens = {name: torch.tensor(p, dtype=torch.int32, device="cuda").view(batch, 1, 1, 1) for name, p in zip(("seq_q_lens", "seq_kv_lens"), padding)}
+    for mult in (1.0, -0.75, 0.0):
+        scale = mult / math.sqrt(head_dim)
+        o, stats, *ref = _ref_bwd(q, k, v, do, scale=scale, is_causal=mask == "causal", padding=padding)[:5]
+        o = _bhsd(batch, heads, seq, head_dim, dtype, empty=True).copy_(o)
+        case = dict(scale=scale, is_causal=mask == "causal", deterministic=True, **lens)
+        runtime = _run_bwd_graph(q, k, v, o, do, stats, runtime_scale=True, **case)[:3]
+        if mult == 0.0:
+            for got, want in zip(runtime, ref):
+                torch.testing.assert_close(got.float(), want.float(), **_tolerances(dtype))
+            continue
+        static = _run_bwd_graph(q, k, v, o, do, stats, **case)[:3]
+        for name, got, want in zip(("dQ", "dK", "dV"), runtime, static):
+            assert torch.equal(got.view(torch.uint8), want.view(torch.uint8)), f"scale {scale}: {name} differs from the static plan"
 
 
 @pytest.mark.L0
