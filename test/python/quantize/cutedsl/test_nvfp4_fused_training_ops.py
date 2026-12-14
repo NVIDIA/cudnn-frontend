@@ -479,7 +479,7 @@ def test_fused_ops_multi_device_cache_separation():
         assert torch.isfinite(a_out["next_amax"]).all()
 
 
-def test_nvfp4_fused_ops_input_validation():
+def test_nvfp4_fused_ops_input_validation(monkeypatch):
     _require_sm100()
     x = torch.randn(32, 32, device="cuda", dtype=torch.bfloat16)
     w = torch.ones(32, device="cuda", dtype=torch.bfloat16)
@@ -507,6 +507,20 @@ def test_nvfp4_fused_ops_input_validation():
         cudnn.ops.nvfp4_adamw_step_forward(wf, gf, mf, vf, enc, collect_amax=True, out_amax=enc)
     assert enc.item() == 100.0
 
+    # Overlapping mutated AdamW state tensors must be rejected both with and without optional outputs
+    with pytest.raises(ValueError, match="alias or overlap"):
+        cudnn.ops.nvfp4_adamw_step_forward(wf, gf, mf, mf, enc)
+    out_w_ok = torch.empty((32, 16), device="cuda", dtype=torch.uint8)
+    with pytest.raises(ValueError, match="alias or overlap"):
+        cudnn.ops.nvfp4_adamw_step_forward(wf, gf, mf, mf, enc, out_w_packed=out_w_ok)
+    # Partially overlapping 16-byte-aligned slices of weight and exp_avg must also be rejected
+    slab = torch.zeros((48, 32), device="cuda", dtype=torch.float32)
+    w_ov = slab[:32]
+    m_ov = slab[16:48]
+    assert w_ov.data_ptr() % 16 == 0 and m_ov.data_ptr() % 16 == 0
+    with pytest.raises(ValueError, match="alias or overlap"):
+        cudnn.ops.nvfp4_adamw_step_forward(w_ov, gf, m_ov, vf, enc)
+
     # Inactive caller outputs must NOT have their autograd version bumped
     unused_wt = torch.empty((32, 16), device="cuda", dtype=torch.uint8)
     unused_amax = torch.zeros((1,), device="cuda", dtype=torch.float32)
@@ -518,3 +532,17 @@ def test_nvfp4_fused_ops_input_validation():
         cudnn.ops.nvfp4_adamw_step_forward(wf, gf, mf, vf, enc, step=0)
     with pytest.raises(ValueError, match="out_w_packed"):
         cudnn.ops.nvfp4_adamw_step_forward(wf, gf, mf, vf, enc, out_w_packed=torch.empty((16, 16), device="cuda", dtype=torch.uint8))
+
+    # Rule 7: SM107 requires CuTe DSL compiler >= CUDA 13.4 before JIT, and sub-floor DSL declines cleanly
+    import cudnn.quantize.nvfp4_training.fused_api as fused_api_mod
+
+    with monkeypatch.context() as mp:
+        mp.setattr(fused_api_mod, "_check_sm100_or_newer", lambda dev: (10, 7))
+        mp.setattr(fused_api_mod, "cutedsl_arch_requirement_error", lambda cc: None)
+        mp.setattr(fused_api_mod, "_dsl_compiler_version", lambda: (12, 9))
+        with pytest.raises(RuntimeError, match="CUDA 13.4"):
+            cudnn.ops.nvfp4_adamw_step_forward(wf, gf, mf, vf, enc)
+    with monkeypatch.context() as mp:
+        mp.setattr(fused_api_mod, "cutedsl_requirement_error", lambda *a, **kw: "CuTe DSL >= 4.7.0 required")
+        with pytest.raises(RuntimeError, match="4.7.0"):
+            cudnn.ops.rmsnorm_rht_nvfp4_quantize_forward(x, w)

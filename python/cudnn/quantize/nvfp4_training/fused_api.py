@@ -21,7 +21,7 @@ from typing import Any
 
 from cudnn._torch_stream import device_context, stream_context
 from cudnn._tupledict import TupleDict
-from cudnn.frost.buffers import cutedsl_requirement_error
+from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error
 
 from .api import (
     _CUDA_GRID_YZ_MAX,
@@ -38,6 +38,34 @@ if _dsl_error is not None:
     raise ImportError(_dsl_error)
 
 _FUSED_KERNELS_MOD: Any = None
+_DSL_COMPILER_FLOORS: dict[tuple[int, int], tuple[int, int]] = {(10, 7): (13, 4)}
+
+
+def _dsl_compiler_version() -> tuple[int, int] | None:
+    try:
+        from cutlass.base_dsl.version_info import CUDA_VERSION
+
+        return (int(CUDA_VERSION.major), int(CUDA_VERSION.minor))
+    except Exception:  # noqa: BLE001 - do not decline on an unreadable version field
+        return None
+
+
+def _check_fused_device_and_dsl(device, what: str = "NVFP4 fused training operations") -> tuple[int, int]:
+    cc = _check_sm100_or_newer(device)
+    error = cutedsl_requirement_error(what, require_installed=True)
+    if error is None:
+        error = cutedsl_arch_requirement_error(cc)
+    compiler_floor = _DSL_COMPILER_FLOORS.get(cc)
+    compiler = _dsl_compiler_version() if error is None and compiler_floor is not None else None
+    if compiler is not None and compiler < compiler_floor:
+        error = (
+            f"{what} on SM{cc[0]}{cc[1]} needs a CuTe DSL that compiles with CUDA "
+            f"{compiler_floor[0]}.{compiler_floor[1]} or newer; the installed DSL compiles with "
+            f"CUDA {compiler[0]}.{compiler[1]}."
+        )
+    if error is not None:
+        raise RuntimeError(error)
+    return cc
 
 
 def _fused_kernels():
@@ -176,7 +204,7 @@ def rmsnorm_rht_nvfp4_quantize_forward(
         if residual.shape != input_tensor.shape:
             raise ValueError(f"residual must match input shape {tuple(input_tensor.shape)}; got {tuple(residual.shape)}")
 
-    arch = _check_sm100_or_newer(device)
+    arch = _check_fused_device_and_dsl(device, "rmsnorm_rht_nvfp4_quantize_forward")
     use_env = stream is None
     custream = None if use_env else _as_custream(stream)
     sign_mask = int(rht_sign_mask) & 0xFFFF
@@ -339,7 +367,7 @@ def swiglu_nvfp4_quantize_forward(
         raise ValueError(f"I={inner} exceeds CUDA grid.y limit ({_CUDA_GRID_YZ_MAX * 128})")
 
     device = gate_up.device
-    arch = _check_sm100_or_newer(device)
+    arch = _check_fused_device_and_dsl(device, "swiglu_nvfp4_quantize_forward")
     use_env = stream is None
     custream = None if use_env else _as_custream(stream)
     sign_mask = int(rht_sign_mask) & 0xFFFF
@@ -445,7 +473,7 @@ def swiglu_nvfp4_quantize_backward(
         raise ValueError(f"I={inner} exceeds CUDA grid.y limit ({_CUDA_GRID_YZ_MAX * 128})")
 
     device = gate_up.device
-    arch = _check_sm100_or_newer(device)
+    arch = _check_fused_device_and_dsl(device, "swiglu_nvfp4_quantize_backward")
     use_env = stream is None
     custream = None if use_env else _as_custream(stream)
     sign_mask = int(rht_sign_mask) & 0xFFFF
@@ -609,7 +637,7 @@ def nvfp4_adamw_step_forward(
         raise ValueError(f"weight shape {(e, n, k)} exceeds CUDA grid y/z limits ({_CUDA_GRID_YZ_MAX})")
 
     swz_wt = swizzle_scales if swizzle_transpose_scales is None else bool(swizzle_transpose_scales)
-    arch = _check_sm100_or_newer(device)
+    arch = _check_fused_device_and_dsl(device, "nvfp4_adamw_step_forward")
     use_env = stream is None
     custream = None if use_env else _as_custream(stream)
 
@@ -669,18 +697,20 @@ def nvfp4_adamw_step_forward(
                 raise ValueError(f"out_amax must be a contiguous 1-element tensor; got shape {tuple(out_amax.shape)}")
             active_caller_outputs.append(("out_amax", out_amax))
 
-        if active_caller_outputs:
-            _check_disjoint_outputs(
-                [
-                    ("weight", weight),
-                    ("grad", grad),
-                    ("exp_avg", exp_avg),
-                    ("exp_avg_sq", exp_avg_sq),
-                    ("encode_scale", enc),
-                    ("step", step if step_is_tensor else None),
-                ],
-                active_caller_outputs,
-            )
+        writable_buffers: list[tuple[str, Any]] = [
+            ("weight", weight),
+            ("exp_avg", exp_avg),
+            ("exp_avg_sq", exp_avg_sq),
+            *active_caller_outputs,
+        ]
+        _check_disjoint_outputs(
+            [
+                ("grad", grad),
+                ("encode_scale", enc),
+                ("step", step if step_is_tensor else None),
+            ],
+            writable_buffers,
+        )
 
         dec = enc.reciprocal()
 
