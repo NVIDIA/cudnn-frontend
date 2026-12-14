@@ -4,6 +4,35 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### Fused GDP block (2026-12-14)
+
+`linear_attention/frost/test_gdp_block_fused.py` has 51 cases on `GdpBlockFused` (fprop, BF16 rows, FP32 gate parameters
+and state pool, K=128, V=64, three Householder steps). Every device case starts from slot buffers
+filled with arbitrary bytes. `test_prefill_equals_chunked_prefill_equals_decode` (6 and 24 heads): a 150-token sequence
+in one call against the same rows cut at 70 and 139, cut on the 64-token block boundaries, as a 101-token call followed
+by one token per call, and as one token per call from the first. `test_a_packed_call_returns_each_sequence_solo_bytes_and_continues_from_its_slots`:
+three sequences of 80, 200 and 37 tokens in one call against each sequence alone, then two of them continued from their
+slots in a second packed call. `test_the_rows_a_prep_thread_walks_change_no_byte` (6 and 24 heads): nine sequences of 1
+to 600 tokens at positions 0 to 40 with the prep kernel's run length forced to 1, 2, 3, 5, 8 and 32, every operand of
+the recurrence compared. `test_the_entry_equals_its_stages_run_apart_and_its_slots_serve_the_op`: the entry against its
+kernels and `gated_delta_product(..., call_invariant=True, open_chunk=...)` launched one by one on the same slots.
+`test_the_block_matches_a_torch_model_of_its_stages`: against an FP32 torch model of the convolution, gates and norm
+around the op's recurrence, within tolerance. `test_the_slot_guards_reach_the_output` (a wrong position, a slot outside
+the pool, a slot named twice: NaN rows for that sequence alone), `test_a_declined_call_writes_no_slot`,
+`test_a_warm_call_reads_no_device_value_on_the_host` (synchronization made an error) and
+`test_a_captured_decode_call_replays` (a CUDA-graph capture of a one-token call replayed at later positions). The other
+cases are host checks of the typed declines. No golden is recorded for this entry.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B300 (SM103) | cuDNN 9.26.0, Torch 2.15.0+cu134, CuTe DSL 4.8.0 (CUDA 13.4) | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 51 passed |
+| B300 (SM103) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 50 passed, 1 skipped |
+| B200 (SM100) | same | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 51 passed |
+| B200 (SM100) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 50 passed, 1 skipped |
+
+The runs loaded this change's Python sources over the compiled 1.35.0 package. Not covered: SM107 (served by the same
+compute-capability gate, not run), the backward (unsupported), a sequence past 8192 tokens.
+
 ### GDP `open_chunk` slots (2026-12-11)
 
 `linear_attention/frost/test_gdp_determinism.py` has `test_call_invariant_open_chunk` (fprop, BF16, two heads, K=128,

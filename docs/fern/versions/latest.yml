@@ -171,6 +171,9 @@ navigation:
           - page: Fused GDN Decode / Verify Steps (FlashInfer Backend)
             path: ../../operations/linear_attention/gdn_decode_flashinfer_backend.md
             slug: gdn_decode_flashinfer_backend
+          - page: Fused GDP Block
+            path: ../../operations/linear_attention/gdp_block_fused.md
+            slug: gdp_block_fused
       - section: Matmul
         path: ../../operations/Matmul.md
         slug: operations/Matmul

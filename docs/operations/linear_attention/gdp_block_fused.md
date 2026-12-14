@@ -1,0 +1,121 @@
+# Fused GDP Block (`GdpBlockFused`)
+
+**Experimental.** `cudnn.GdpBlockFused` (also `cudnn.linear_attention.frost.GdpBlockFused`) runs the linear-attention block around the gated delta product (GDP) recurrence as one direct-call entry: the causal convolution and SiLU of the q, k and v rows, the L2 norm of q and k, the gate and beta activations, the `call_invariant` recurrence of [`gated_delta_product`](../LinearAttention.md) on `open_chunk` slots, and the gated RMS norm of the output. It serves SM100-class parts (compute capability 10.x) with CuTe DSL 4.8.0 or later, forward only.
+
+The entry is batch invariant and call invariant, and has no other mode. A token's output bytes depend on its own sequence's rows up to that token and on the parameters. They do not depend on the other sequences of the call, and they do not depend on how the sequence is cut into calls: a prefill, a chunked prefill and one-token decode calls of the same sequence return the same bytes. One entry serves all of them; a call in which every sequence holds one token is a decode step, any other is a prefill.
+
+## What a call computes
+
+With `H = heads`, a token is one row of `x`:
+
+```
+x[T, 772 H] bf16 = [ z: 64 H | v in: 3 x 64 H | k in: 3 x 128 H | q in: 128 H | b: 3 H | a: H ]
+
+v, k, q  = silu(causal_conv4(v in, k in, q in))            k and q rows L2-normalized (epsilon 1e-6)
+beta     = sigmoid(b)                                       gate = exp(-exp(A_log) softplus(a + dt_bias))
+o        = gated_delta_product(q, k, v, gate, beta, ...)    three Householder rows per token, K = 128, V = 64
+out[T, 64 H] bf16 = rms_norm(o silu(z), epsilon 1e-5) norm_weight
+```
+
+The convolution is depthwise over the 704 H channels of `v in`, `k in` and `q in`, causal, four taps wide, and reads the three rows in front of a token from the call or, at the start of a call, from the sequence's slot.
+
+## Usage
+
+```python
+import torch
+import cudnn
+from cudnn.linear_attention import gated_delta_product_open_chunk_size
+
+H, n_slots, dev = 24, 8, "cuda"
+block = cudnn.GdpBlockFused(dev, H)            # batch_invariant=True, call_invariant=True
+
+# the layer's parameters
+conv_weight = torch.randn(704 * H, 4, device=dev).to(torch.bfloat16)
+A_log, dt_bias = torch.zeros(H, device=dev), torch.zeros(H, device=dev)
+norm_weight = torch.ones(64 * H, dtype=torch.bfloat16, device=dev)
+
+# the slot pool: one row of each buffer per live sequence
+state = torch.zeros(n_slots, H, 64, 128, device=dev)
+open_chunk = torch.zeros(n_slots, gated_delta_product_open_chunk_size(H), dtype=torch.uint8, device=dev)
+conv_state = torch.zeros(n_slots, 3, 704 * H, dtype=torch.bfloat16, device=dev)
+slots = dict(state=state, open_chunk=open_chunk, conv_state=conv_state)
+
+
+def call(x, lens, slot_ids, positions):
+    cu = torch.tensor([0] + torch.tensor(lens).cumsum(0).tolist(), dtype=torch.int32, device=dev)
+    out = torch.empty(x.shape[0], 64 * H, dtype=torch.bfloat16, device=dev)
+    return block(
+        x, cu, conv_weight, A_log, dt_bias, norm_weight, **slots,
+        state_indices=torch.tensor(slot_ids, dtype=torch.int32, device=dev),
+        positions=torch.tensor(positions, dtype=torch.int64, device=dev), out=out,
+    )
+
+
+x = (torch.randn(150, 772 * H, device=dev) * 0.5).to(torch.bfloat16)
+whole = call(x, [150], [0], [0])                         # prefill of 150 tokens in slot 0
+head = call(x[:100], [100], [1], [0])                    # the same sequence in slot 1: 100 tokens,
+tail = torch.cat([call(x[t : t + 1], [1], [1], [t]) for t in range(100, 150)])   # then one token per call
+assert torch.equal(torch.cat([head, tail]).view(torch.int16), whole.view(torch.int16))
+```
+
+## Operands
+
+| Operand | Shape | Dtype | Notes |
+| --- | --- | --- | --- |
+| `x` | `[tokens, 772 H]` | bf16 | Packed rows of every sequence of the call, at least one token. Unit-stride rows that start a multiple of 16 bytes apart; 16-byte aligned. |
+| `cu_seqlens` | `[sequences + 1]` | int32 or int64 | Prefix sums of the sequence lengths; must partition the call's tokens. |
+| `conv_weight` | `[704 H, 4]` or `[704 H, 1, 4]` | bf16 | Channel order of `x`'s convolution columns (v, k, q). |
+| `A_log`, `dt_bias` | `[H]` | fp32 | Gate parameters. |
+| `norm_weight` | `[64 H]` | bf16 | Output norm weight. |
+| `state` | `[n_slots, H, 64, 128]` | fp32 | The recurrence's state pool. Written. |
+| `open_chunk` | `[n_slots, gated_delta_product_open_chunk_size(H)]` | uint8 | The recurrence's slot buffer. Written. |
+| `conv_state` | `[n_slots, 3, 704 H]` | bf16 | The sequence's last three convolution input rows. Written. |
+| `state_indices` | `[sequences]` | int32 or int64 | The slot of each sequence. |
+| `positions` | `[sequences]` | int32 or int64 | The tokens each sequence has consumed before this call. |
+| `out` | `[tokens, 64 H]` | bf16 | Written and returned. |
+
+`state`, `open_chunk`, `conv_state`, `state_indices`, `positions` and `out` are keyword arguments. Every operand is a tensor on the entry's device, and `cu_seqlens`, `state_indices` and `positions` are read on the device: the entry reads no device value on the host.
+
+## Slots
+
+A slot is one row of the three caller-owned buffers `state`, `open_chunk` and `conv_state`. The first two are the slot buffers of `gated_delta_product(..., call_invariant=True, state_indices=..., open_chunk=..., positions=...)`, with that op's layout, so a pool can be handed between the block and the op.
+
+`positions[i]` is the number of tokens sequence `i` has consumed. At position 0 the sequence starts from a zero state and whatever its slot held is ignored. This differs from the op in one point: the block zeroes the slot's `state` row at position 0, where the op takes that row as the caller's initial state.
+
+The recurrence's guards apply to the block's output. A position that does not match the one the slot holds, a slot outside the pool, and a slot that two sequences of one call name give NaN rows of `out` for that sequence and leave the slot refused until a call at position 0. The other sequences of the call are not affected.
+
+No slot is written before the host checks of the block and of the recurrence's slot operands pass, so a call that raises leaves `state`, `open_chunk` and `conv_state` as they were.
+
+## How a call runs
+
+A call launches five stages on torch's current stream of the entry's device:
+
+1. the prep kernel (`python/cudnn/linear_attention/frost/kernel/gdp_block_f16.py`): convolution, SiLU, the L2 norm of q and k, gate and beta, written as the recurrence's operands;
+2. the restart kernel, which zeroes the `state` row of every sequence at position 0;
+3. the recurrence, the slot forward of `gated_delta_product` served by `gdp_step_frost`;
+4. the convolution-state kernel, which stores each sequence's last three convolution input rows in its slot;
+5. the norm kernel, which writes `out`.
+
+The five operand tensors between the stages and the recurrence's own output and workspace are allocated per call through torch.
+
+On a long call a prep thread walks a run of up to eight consecutive rows and keeps the three rows in front in registers. The run length is a function of the call's token count alone, and the output bytes are the same for every run length.
+
+The whole call is one function of the [C++ launcher](../../utilities/cpp_launcher.md). Once a signature (every operand's dtype, shape, strides and device, and the head count) has been called a few times, its later calls allocate and launch from C++ and skip the entry's Python, the checks included. A call whose operands are less aligned or overlap differently than the recorded one runs the Python again. A decode call can be captured in a CUDA graph and replayed at later positions.
+
+`GdpBlockFused.compile(...)` takes the operands of a call, runs the checks and compiles the block's four kernels without launching anything or writing an operand. The recurrence compiles on the first call of a shape, as the op does.
+
+## Limits and declines
+
+Every decline is typed and names the operand.
+
+- `NotImplementedError`: a head count that is odd or outside 2 to 80; a part outside compute capability 10.x; operands off a CUDA device; a CuTe DSL older than 4.8.0 or missing; an operand that requires grad outside `torch.no_grad()`; `batch_invariant` or `call_invariant` other than `True`.
+- `TypeError`: an operand that is not a tensor, or one of another dtype than the table's.
+- `ValueError`: a shape, stride, alignment or device other than the table's, and a written buffer (`out`, `conv_state`, `state`, `open_chunk`) that shares bytes with another operand.
+
+The recurrence's limits hold: a sequence over a slot holds at most 8192 tokens, and a call holds 1 to 4096 sequences.
+
+Not served: the backward pass, a call without slots, an output mask, a quantized output, and speculative (multi-token verify) windows.
+
+## Determinism
+
+See the [determinism status page](../determinism.md) for the status row and the [qualification record](../../../test/python/determinism_goldens/README.md#fused-gdp-block-2026-12-14) for the tests and the devices they ran on. SM100 and SM103 are verified on compute capability 10.0 and 10.3; SM107 is served by the same gate and not yet verified.
