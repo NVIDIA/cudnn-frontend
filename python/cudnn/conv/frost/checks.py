@@ -4,12 +4,9 @@
 """Shared admission checks for FROST convolution engines."""
 
 import cudnn
-from cutlass.testing import CantImplementError
-
 from cudnn import GraphContext
 from cudnn.frost import buffers
 
-from .templates.epilogue import get_backward_epilogue_op, get_epilogue_op
 from .utils import _ONE, _ZERO, _channels_last_3d_stride, _expected_output_shape, _storage_dtype_name, _tuple_param
 
 BLOCK_SCALE_CUTEDSL_MIN_VERSION = (4, 8)
@@ -119,6 +116,9 @@ def _check_fp32_conv_and_epilogue(owner: str, analysis, conv_output_port: str) -
 
 def _check_epilogue_op(owner: str, epilogue: str, epilogue_attrs, *, binary: bool = False) -> None:
     """Validate epilogue mode and attributes after the CuTeDSL version gate."""
+    from cutlass.testing import CantImplementError
+    from .templates.epilogue import get_backward_epilogue_op, get_epilogue_op
+
     try:
         if binary:
             get_backward_epilogue_op(epilogue, epilogue_attrs)
