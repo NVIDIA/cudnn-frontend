@@ -2060,6 +2060,25 @@ class SdpaFwdDsl(APIBase):
         lse_part = carver.take(lse_shape[0] * self.h_q * self.s_q_max, torch.float32).view(lse_shape)
         return o_part, lse_part
 
+    @property
+    def runtime_scale_sign(self) -> bool:
+        """Whether this plan takes an execute-time attn_scale of any sign; otherwise a positive one (the kernel compiles the sign)."""
+        return False
+
+    def checked_runtime_scale(self, scale: float) -> float:
+        """An execute-time attn_scale this plan serves, in natural units; ValueError otherwise."""
+        scale = float(scale)
+        if not self.runtime_scale_sign and not scale > 0:
+            raise ValueError(
+                f"runtime attn_scale = {scale}: this plan needs a positive attn_scale (its kernel compiles the scale's sign); "
+                "bind attn_scale as a constant or choose another plan"
+            )
+        return scale
+
+    def runtime_scale_arg(self, scale: float) -> float:
+        """The kernel's ``scale_softmax_log2`` for an execute-time attn_scale (the constant plan's formula)."""
+        return self.checked_runtime_scale(scale) * math.log2(math.e)
+
     @abstractmethod
     def execute(
         self,
@@ -5449,13 +5468,6 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         and the plan was compiled for a positive scale (a negate_scores plan keeps the sign it was compiled for)."""
         return bool(getattr(getattr(self, "_k_mod", None), "RUNTIME_SCALE_SIGN", False)) and not self._score_negated
 
-    def runtime_scale_arg(self, scale: float) -> float:
-        """The kernel's ``scale_softmax_log2`` for an execute-time attn_scale: signed (the kernel negates S in BMM1 for a
-        negative scale; at 0 the kernel zero-fills Q and runs at scale 1, so S = 0 exactly)."""
-        if not self.runtime_scale_sign:
-            raise ValueError("cudnn.sdpa: this plan's kernel takes a static attn_scale only")
-        return float(scale) * math.log2(math.e)
-
     def execute(
         self,
         q_tensor: torch.Tensor,
@@ -5587,6 +5599,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         )
         scale_val = self.scale_softmax if scale_softmax is None else float(scale_softmax)
         if self.runtime_scale_sign:
+            # A signed runtime scale: the kernel negates S in BMM1 for a negative scale; at 0 it zero-fills Q and runs at
+            # scale 1, so S = 0 exactly.
             scale_softmax_log2 = self.runtime_scale_arg(scale_val)
         else:
             self._value_error_if(scale_val == 0, _ZERO_SCALE_UNSUPPORTED)
@@ -6959,6 +6973,10 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         SdpaFwdDslSm120._persistent_ctas: FROST_THD_CTAS and FROST_THD_CTAS_PER_SM tune THD grids and must not resize
         this one. Tests force a count by patching this method or by calling the template's compile() directly."""
         return _device_sm_count(device)
+
+    def runtime_scale_arg(self, scale: float) -> float:
+        """The kernel's natural-unit ``scale_softmax`` for an execute-time attn_scale (the constant plan's value)."""
+        return self.checked_runtime_scale(scale)
 
     def execute(
         self,
@@ -9209,6 +9227,10 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
             self._value_error_if(any(n > 1 and a != b for n, a, b in zip(shape, tensor.stride(), strides)), f"{name} strides must match its declaration")
 
     # ------------------------------------------------------------------
+    def runtime_scale_arg(self, scale: float) -> float:
+        """The kernel's natural-unit ``scale_softmax`` for an execute-time attn_scale (the constant plan's value)."""
+        return self.checked_runtime_scale(scale)
+
     def execute(
         self,
         q_tensor: torch.Tensor,
