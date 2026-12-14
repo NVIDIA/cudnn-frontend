@@ -96,15 +96,16 @@ elif CFG.DTYPE_QKV == 3:
 if CFG.DTYPE_O != CFG.DTYPE_QKV:
     raise NotImplementedError(f"prefill_sdpa_d256_f16: DTYPE_O={CFG.DTYPE_O} != DTYPE_QKV={CFG.DTYPE_QKV} not yet supported.")
 OUT_STORAGE_DTYPE = STORAGE_DTYPE
-# FP8 K/V (batch-invariant class only): each CTA's load warp TMAs its raw byte half into one local slab, widens it exactly
-# into the half KV ring and releases it to the leader; o_scale is the graph's per-tensor descale_v (O times it before
-# its one rounding).
+# FP8 K/V (batch-invariant class only): each CTA's load warp TMAs its raw byte half into a local slab (one for K, one for
+# V), widens it exactly into the half KV ring and releases it to the leader; o_scale is the graph's per-tensor descale_v
+# (O times it before its one rounding).
 MIXED_FP8_KV = PARAMS.dtype_kv in (0, 1)
 KV_STORAGE_DTYPE = (cutlass.Float8E4M3FN if PARAMS.dtype_kv == 0 else cutlass.Float8E5M2) if MIXED_FP8_KV else STORAGE_DTYPE
 O_SCALE = bool(getattr(PARAMS, "o_scale", 0))
 if O_SCALE and not MIXED_FP8_KV:
     raise ValueError("o_scale (descale_v) needs FP8 K/V")
 from cudnn.sdpa.fwd.kernels._mixed_kv import convert_fp8_smem_tile
+from cutlass.base_dsl.version_info import CUDA_VERSION
 
 
 from cudnn.sdpa.fwd.config_d128_family import BIAS_MODE_GMEM, KV_MASK_ADDITIVE_16, KV_MASK_ADDITIVE_F32, KV_MASK_BOOL_WORD
@@ -336,6 +337,13 @@ if MIXED_FP8_KV and not BI:
 BI_OM_SLOT_FLOATS = CFG.TILE_M * CFG.TILE_O
 # Rows past a row's KV length inside its last tile hold stale pool or padding data: P = +0 there, but 0 * NaN would reach O.
 BI_ZERO_V_TAIL = BI and CFG.MASK_FLAGS != MASK_NONE and bool(PAGED_KV or CFG.SEQ_KV_LENS_PRESENT)
+# The widening's strided form (kernels/_mixed_kv.py): CVT_CHUNKS groups per lane spaced 2048 elements (32 rows) apart, whole
+# 8-row swizzle periods of both the K (64-row) and V (128-row) subtiles. Without the direct FP8 -> BF16 conversion (CUDA
+# below 13.2) it widens through FP16, which is exact for every FP8 value.
+CVT_CHUNKS = 8
+CVT_VIA_F16 = (CUDA_VERSION.major, CUDA_VERSION.minor) < (13, 2)
+# One raw slab: this CTA's half of a K or a V tile, in bytes.
+RAW_SLAB_ELEMS = max(kBufferElems, vBufferElems)
 # The kernel derives the sign of a runtime attn_scale itself (runtime_scale_negate_bit).
 RUNTIME_SCALE_SIGN = True
 
@@ -463,11 +471,12 @@ def _kernel(
     )
 
     bars = make_d256_bars(CFG, N_O_CHUNKS=N_O_CHUNKS, epilogue_gate=EPILOGUE_GATE)
-    # FP8 K/V: one raw byte slab (K, then V) and its local TMA barrier; the converted stages publish to the leader once
-    # every load-warp lane of both CTAs has fenced its generic stores.
-    sKV_copy = cutlass.Array(KV_STORAGE_DTYPE, max(kBufferElems, vBufferElems), alignment=1024, space=cutlass.AddressSpace.smem) if MIXED_FP8_KV else None
+    # FP8 K/V: two raw byte slabs ([0, RAW_SLAB_ELEMS) K, then V), so the TMA of one fills while the load warp widens the
+    # other, and their local TMA barriers ([0] K, [1] V; one fill per KV tile each); the converted stages publish to the
+    # leader once every load-warp lane of both CTAs has fenced its generic stores.
+    sKV_copy = cutlass.Array(KV_STORAGE_DTYPE, 2 * RAW_SLAB_ELEMS, alignment=1024, space=cutlass.AddressSpace.smem) if MIXED_FP8_KV else None
     mb_kv_copy = (
-        MBarrier(cutlass.Array(cutlass.Int64, 1, alignment=16, space=cutlass.AddressSpace.smem), stages=1, init_count=1, producer=Producer.TMA_LOAD)
+        MBarrier(cutlass.Array(cutlass.Int64, 2, alignment=16, space=cutlass.AddressSpace.smem), stages=2, init_count=1, producer=Producer.TMA_LOAD)
         if MIXED_FP8_KV
         else None
     )
@@ -538,7 +547,8 @@ def _kernel(
                 bars.mb_gate_full.init()
                 bars.mb_gate_empty.init()
             if cutlass.const_expr(MIXED_FP8_KV):
-                mb_kv_copy.init()
+                mb_kv_copy[0].init()
+                mb_kv_copy[1].init()
             if cutlass.const_expr(BI_ZERO_V_TAIL and not MIXED_FP8_KV):
                 nvvm.mbarrier_init(bi_v_bars.subview(0), CFG.ONE_LANE)
                 nvvm.mbarrier_init(bi_v_bars.subview(1), CFG.ONE_LANE)
@@ -877,12 +887,10 @@ def _bi_v_tail(v_load, v_coords, v_full, bi_v_bars, phase, row_lo, is_leader):
 
 
 @cute.jit
-def _mixed_fp8_load_tile(
-    dst,
+def _mixed_fp8_issue(
+    like,
     raw,
     copy_bar,
-    phase,
-    ready,
     tma,
     block_table,
     batch_idx,
@@ -897,17 +905,14 @@ def _mixed_fp8_load_tile(
     box_rows: cutlass.Constexpr[int],
     n_boxes: cutlass.Constexpr[int],
     granu_elems: cutlass.Constexpr[int],
-    dst_swizzle: cutlass.Constexpr[int],
-    tail_row_lo=None,
 ):
-    """FP8 K/V: this CTA's raw byte half by local TMA, widened exactly into ``dst``, then released to the leader's ``ready``.
+    """FP8 K/V: arm the raw slab ``raw``'s barrier ``copy_bar`` and TMA this CTA's raw byte half of one K or V tile into it
+    (``like``: a half ring stage, whose geometry the raw tile shares).
 
-    The caller holds the stage's empty credit. One local raw slab and barrier serve K then V; the phase flips per copy.
-    ``tail_row_lo`` (V of a row's last tile) zeroes key rows from it to the tile end after widening: they hold stale pool
-    or padding codes, and P = +0 there would still carry a NaN into O. Every lane fences its generic stores to the async
-    proxy before its leader arrive (32 per CTA)."""
-    src = replace(dst, base=raw)
-    copy_bar.arrive(n_bytes=dst.elems_per_stage, pred=nvvm.elect_sync())
+    The caller has finished the slab's previous fill (:func:`_mixed_fp8_finish`): its loads were consumed by the widening's
+    stores, fenced to the async proxy and ordered across the warp, so this TMA write cannot reach a value not yet read."""
+    src = replace(like, base=raw)
+    copy_bar.arrive(n_bytes=like.elems_per_stage, pred=nvvm.elect_sync())
     if cutlass.const_expr(PAGED_KV):
         _paged_load_tile(
             src,
@@ -929,8 +934,21 @@ def _mixed_fp8_load_tile(
         )
     else:
         tma_load_tile(src, tma(d_coord, kv_head_idx, dense_row, tma_batch), copy_bar.smem_ptr, cta_group=1, acquire=not (CFG.THD_VARLEN and not PAGED_KV))
+
+
+@cute.jit
+def _mixed_fp8_finish(dst, raw, copy_bar, phase, ready, dst_swizzle: cutlass.Constexpr[int], tail_row_lo=None):
+    """FP8 K/V: wait for the raw slab's fill, widen it exactly into ``dst``, then release it to the leader's ``ready``.
+
+    The caller holds the stage's empty credit. ``tail_row_lo`` (V of a row's last tile) zeroes key rows from it to the
+    tile end after widening: they hold stale pool or padding codes, and P = +0 there would still carry a NaN into O. Every
+    lane fences its generic stores to the async proxy before its leader arrive (32 per CTA); that fence and the warp sync
+    also order every lane's slab reads before the slab's next fill."""
+    src = replace(dst, base=raw)
     copy_bar.wait(phase)
-    convert_fp8_smem_tile(src, dst, dst_swizzle, STORAGE_DTYPE)
+    # The strided widening: each lane issues CVT_CHUNKS loads at immediate offsets before converting, so the warp is not
+    # paced by shared-memory latency group by group.
+    convert_fp8_smem_tile(src, dst, dst_swizzle, STORAGE_DTYPE, chunks=CVT_CHUNKS, via_f16=CVT_VIA_F16)
     if cutlass.const_expr(tail_row_lo is not None):
         if tail_row_lo < cutlass.Int32(CFG.TILE_N):
             nvvm.bar_warp_sync(cute.arch.FULL_MASK)
@@ -939,7 +957,6 @@ def _mixed_fp8_load_tile(
     nvvm.bar_warp_sync(cute.arch.FULL_MASK)
     leader = cute.arch.block_idx_in_cluster() & cutlass.Int32(~1 & 0xFFFFFFFF)
     ready.arrive(cta_group=CFG.CTA_MMA, leader_cta_id=leader)
-    return phase ^ cutlass.Int32(1)
 
 
 @cute.jit
@@ -1130,33 +1147,75 @@ def _tmaldg_warp_group(
                 acquire=thd_origins is None,
             )
 
-            for kv_loop in cutlass.range(kv_left, kv_right, 1, unroll=1):
-                kv_row_base = kv_loop * cutlass.Int32(CFG.TILE_N)
-
-                bars.mb_k_empty[kv_state.idx].wait(kv_state.phase)
-                if cutlass.const_expr(MIXED_FP8_KV):
-                    kv_copy_phase = _mixed_fp8_load_tile(
+            # FP8 K/V over the two raw slabs: K(t + 1)'s TMA fills slab 0 while V(t) is widened from slab 1, and V(t + 1)'s
+            # fills slab 1 while K(t + 1) is widened. Each slab's barrier completes once per KV tile, so one phase serves
+            # both; every fill issued is finished in the same work item, so nothing is in flight between work items.
+            if cutlass.const_expr(MIXED_FP8_KV):
+                if kv_left < kv_right:
+                    _mixed_fp8_issue(
                         sK[kv_state.idx],
                         sKV_copy,
-                        mb_kv_copy,
-                        kv_copy_phase,
-                        bars.mb_k_full[kv_state.idx],
+                        mb_kv_copy[0],
                         tma_k,
                         block_table_tensor,
                         batch_idx,
                         kv_head_idx,
                         n_pages_b,
                         first_page_b,
-                        kv_loop,
+                        kv_left,
                         K_ROW_OFFSET_PEER,
                         cutlass.Int32(0),
-                        kv_row_base + K_ROW_OFFSET_PEER + kv_seq_off,
+                        kv_left * cutlass.Int32(CFG.TILE_N) + K_ROW_OFFSET_PEER + kv_seq_off,
                         tma_batch,
                         K_BOX_ROWS,
                         K_BOXES,
                         TMA_QK_GRANU_ELEMS,
-                        CFG.K_SWZ_BYTES,
                     )
+            for kv_loop in cutlass.range(kv_left, kv_right, 1, unroll=1):
+                kv_row_base = kv_loop * cutlass.Int32(CFG.TILE_N)
+
+                bars.mb_k_empty[kv_state.idx].wait(kv_state.phase)
+                if cutlass.const_expr(MIXED_FP8_KV):
+                    _mixed_fp8_issue(
+                        sV[kv_state.idx],
+                        sKV_copy.subview(cutlass.Int32(RAW_SLAB_ELEMS)),
+                        mb_kv_copy[1],
+                        tma_v,
+                        block_table_v_tensor,
+                        batch_idx,
+                        kv_head_idx,
+                        n_pages_b,
+                        first_page_b,
+                        kv_loop,
+                        cutlass.Int32(0),
+                        V_COL_OFFSET_PEER,
+                        kv_row_base + kv_seq_off,
+                        tma_batch,
+                        V_BOX_ROWS,
+                        V_BOXES,
+                        TMA_VO_GRANU_ELEMS,
+                    )
+                    _mixed_fp8_finish(sK[kv_state.idx], sKV_copy, mb_kv_copy[0], kv_copy_phase, bars.mb_k_full[kv_state.idx], CFG.K_SWZ_BYTES)
+                    if kv_loop + cutlass.Int32(1) < kv_right:
+                        _mixed_fp8_issue(
+                            sK[kv_state.idx],
+                            sKV_copy,
+                            mb_kv_copy[0],
+                            tma_k,
+                            block_table_tensor,
+                            batch_idx,
+                            kv_head_idx,
+                            n_pages_b,
+                            first_page_b,
+                            kv_loop + cutlass.Int32(1),
+                            K_ROW_OFFSET_PEER,
+                            cutlass.Int32(0),
+                            kv_row_base + cutlass.Int32(CFG.TILE_N) + K_ROW_OFFSET_PEER + kv_seq_off,
+                            tma_batch,
+                            K_BOX_ROWS,
+                            K_BOXES,
+                            TMA_QK_GRANU_ELEMS,
+                        )
                 else:
                     if cutlass.const_expr(CFG.CTA_MMA == 2):
                         bars.mb_k_full[kv_state.idx].arrive(n_bytes=kTmaTransactionBytes, pred=is_leader & nvvm.elect_sync())
@@ -1204,29 +1263,16 @@ def _tmaldg_warp_group(
                                 cutlass.Int32(CFG.TILE_N).ir_value(),
                             )
                         )
-                    kv_copy_phase = _mixed_fp8_load_tile(
+                    _mixed_fp8_finish(
                         sV[kv_state.idx],
-                        sKV_copy,
-                        mb_kv_copy,
+                        sKV_copy.subview(cutlass.Int32(RAW_SLAB_ELEMS)),
+                        mb_kv_copy[1],
                         kv_copy_phase,
                         bars.mb_v_full[kv_state.idx],
-                        tma_v,
-                        block_table_v_tensor,
-                        batch_idx,
-                        kv_head_idx,
-                        n_pages_b,
-                        first_page_b,
-                        kv_loop,
-                        cutlass.Int32(0),
-                        V_COL_OFFSET_PEER,
-                        kv_row_base + kv_seq_off,
-                        tma_batch,
-                        V_BOX_ROWS,
-                        V_BOXES,
-                        TMA_VO_GRANU_ELEMS,
                         CFG.V_SWZ_BYTES,
                         tail_row_lo=v_tail,
                     )
+                    kv_copy_phase = kv_copy_phase ^ cutlass.Int32(1)
                 elif cutlass.const_expr(BI_ZERO_V_TAIL):
                     v_row_lo = eff_seqlen_kv - kv_row_base
                     if (kv_loop == kv_right - cutlass.Int32(1)) & (v_row_lo < cutlass.Int32(CFG.TILE_N)):

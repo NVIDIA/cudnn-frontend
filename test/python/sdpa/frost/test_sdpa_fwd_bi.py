@@ -1481,31 +1481,59 @@ def test_whole_group_pack_matches_the_fused_rows(h_q, monkeypatch):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("d", [128, 64])
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
+@pytest.mark.parametrize("d", [128, 64, 256])
 def test_fp8_kv_raw_slots_under_warm_stress(d):
     """FP8 K/V: the converter warps hand each raw slot back to the load warp's TMA right after widening it (AGENTS.md
     Rule 11). A paged prefill that refills the slots many times per CTA stores the same O and Stats bytes across warm
-    launches and launches behind a shared-memory poison. D64 runs a ring of two raw slots per side."""
+    launches and launches behind a shared-memory poison. D64 runs a ring of two raw slots per side. D256 runs one K slab
+    and one V slab per CTA of the pair, which its TMA-LDG warp widens and refills; its control runs in clusters of two,
+    and its reference is the half rows over the widened K/V."""
     import warm_stress
 
     if d not in FP8_KV_DIMS:
         pytest.skip(f"the class takes FP8 K/V at D{d} on SM100 / SM103 / SM107")
     dtype = torch.bfloat16
-    reqs = _problem(dtype, d, kv_dtype=torch.float8_e4m3fn)
+    reqs = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=torch.float8_e4m3fn)
     run = _dense(reqs, _full(reqs), d, dtype, page=64)
     run.g.select_plan(0)
     run.g.build_plans()
     run.ws = torch.empty(max(run.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
-    # Causal prefill: query tile t of a request reads K/V tiles [0, t]; each read refills the K slot and the V slot once.
-    refills = sum(t + 1 for q, _, _ in reqs for t in range(-(-q.shape[0] // 128)))
+    extra, validation = {}, None
+    if d == 256:
+        # The lookahead pair: 256-row tiles of packed rows (token x packed head; PackGQA packs the whole group here) over
+        # 128-key tiles, a grid of (row tiles x 2 CTAs, heads / packed, batch). Row tile t reads the K/V tiles up to its
+        # last token's; each read refills a K slab and a V slab per CTA.
+        packed = H_Q // H_KV if run.g.get_engine_and_knobs_at_index(0)[1].get(cudnn.knob_type.PACK_GQA, 0) else 1
+        rows = max(q.shape[0] for q, _, _ in reqs) * packed
+        thread_blocks = -(-rows // 256) * 2 * (H_Q // packed) * len(reqs)
+        refills = sum(min(-(-((256 * t + 255) // packed + 1) // 128), -(-q.shape[0] // 128)) for q, _, _ in reqs for t in range(-(-q.shape[0] * packed // 256)))
+        # The half plan of the FP8 plan's knobs, launched behind the helper's sentinel fill, also writes its padding rows.
+        half = _dense([(q, k.to(dtype), v.to(dtype)) for q, k, v in reqs], _full(reqs), d, dtype, page=64)
+        name = run.g.get_plan_name_at_index(0)
+        half.g.select_plan(next(i for i in half.plans if half.g.get_plan_name_at_index(i) == name))
+        half.g.build_plans()
+        half.ws = torch.empty(max(half.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+        for name in ("o", "stats"):
+            half.out[name].view(torch.uint8).fill_(warm_stress.SENTINEL_BYTE)
+        half.g.execute(half.vp, half.ws)
+        torch.cuda.synchronize()
+        extra["reference"] = {name: half.out[name].clone() for name in ("o", "stats")}
+        validation = warm_stress.stress_validation(cluster=2)
+    else:
+        # Causal prefill: query tile t of a request reads K/V tiles [0, t]; each read refills the K slot and the V slot once.
+        thread_blocks = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+        refills = sum(t + 1 for q, _, _ in reqs for t in range(-(-q.shape[0] // 128)))
     case = warm_stress.StressCase(
         name=f"BI FP8 K/V raw slots (D{d} paged prefill, page 64)",
         launch=lambda: run.g.execute(run.vp, run.ws),
         outputs={"o": run.out["o"], "stats": run.out["stats"]},
-        thread_blocks=torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count,
+        thread_blocks=thread_blocks,
         refills_per_launch=refills,
+        **extra,
     )
-    warm_stress.assert_warm_stress(case)
+    warm_stress.assert_warm_stress(case, validation=validation)
 
 
 @pytest.mark.L0
@@ -1731,6 +1759,49 @@ def test_keyless_paged_decode_row_stores_the_sink(d):
         assert torch.equal(bits[0], first[0]) and torch.equal(bits[1], first[1]), run.g.get_plan_name_at_index(plan)
 
 
+@pytest.mark.L0
+@pytest.mark.skipif(256 not in FP8_KV_DIMS, reason="the SM100 / SM103 class takes FP8 K/V at D256")
+def test_fp8_kv_d256_keyless_row_between_live_rows():
+    """FP8 K/V at D256 decode: a keyless request between live requests of an odd (9) and an even (12) count of 128-key
+    tiles. Under every plan the keyless row stores O = +0 and the sink logit as Stats, and each live row stores the bytes
+    it stores alone. The empty work item must leave the raw slabs' barrier phase where the next live item expects it."""
+    dtype, d = torch.bfloat16, 256
+    reqs = _problem(dtype, d, lengths=(1100, 1500), kv_dtype=torch.float8_e4m3fn)
+    segs = [(0, 0, 1100), (0, 0, 0), (1, 0, 1500)]
+    q_rows = torch.randn(len(segs), H_Q, 1, d, generator=torch.Generator(device="cuda").manual_seed(5), device="cuda").to(dtype)
+    sink = torch.tensor([float("-inf"), 0.9375] * (H_Q // 2), device="cuda").view(1, H_Q, 1, 1)
+
+    def build(picks):
+        g, vp = _graph(dtype), {}
+        q = q_rows[list(picks)].contiguous()
+        qi, si = g.tensor_like(q), g.tensor_like(sink)
+        vp.update({qi: q, si: sink})
+        kv, paging = _paged_kv(g, reqs, [segs[i] for i in picks], d, dtype, 64, vp)
+        ql, kl = _lengths(g, [1] * len(picks), vp), _lengths(g, [segs[i][2] for i in picks], vp)
+        o, st = _sdpa(g, qi, kv["k"], kv["v"], ql, kl, d, sink=si, descales=_descales(g, vp, _DESCALE), causal=False, **paging)
+        out = {"o": torch.empty_like(q), "stats": torch.empty(len(picks), H_Q, 1, 1, dtype=torch.float32, device="cuda")}
+        o.set_output(True).set_dim(list(out["o"].shape)).set_stride(list(out["o"].stride()))
+        st.set_output(True).set_dim(list(out["stats"].shape)).set_stride(list(out["stats"].stride())).set_data_type(cudnn.data_type.FLOAT)
+        vp[o], vp[st] = out["o"], out["stats"]
+        return _Run(g, vp, out, [], _plans(g))
+
+    alone = {}
+    for i in (0, 2):
+        run = build((i,))
+        run.launch(run.plans[0])
+        alone[i] = (_bits(run.out["o"][0]).clone(), _bits(run.out["stats"][0]).clone())
+    run = build((0, 1, 2))
+    assert run.plans
+    for plan in run.plans:
+        name = run.g.get_plan_name_at_index(plan)
+        run.launch(plan)
+        o, st = _bits(run.out["o"]), _bits(run.out["stats"])
+        assert torch.equal(o[1], _bits(torch.zeros_like(run.out["o"][1]))), f"{name}: a keyless row's O is +0"
+        assert torch.equal(st[1, :, 0, 0], _bits(sink.view(H_Q).contiguous())), f"{name}: a keyless row's Stats is its sink logit"
+        for i in (0, 2):
+            assert torch.equal(o[i], alone[i][0]) and torch.equal(st[i], alone[i][1]), f"{name}: request {i} differs from its rows alone"
+
+
 _SERDES_CHILD = r"""
 import hashlib, json, sys, torch, cudnn
 from cudnn.frost import compiled_cache
@@ -1886,12 +1957,15 @@ def test_fp8_kv_descales_phases_plans_and_rebind(kv_dtype):
 @pytest.mark.parametrize("dtype, kv_dtype", [(torch.bfloat16, torch.float8_e4m3fn), (torch.float16, torch.float8_e5m2)], ids=["bf16-e4m3", "fp16-e5m2"])
 def test_fp8_kv_d256_phases_plans_and_descales(dtype, kv_dtype):
     """FP8 K/V at D256 (the lookahead placement): every phase stores the reference layout's rows and stays within
-    tolerance of FP64; every offered plan, a repeat and every plan with descales store the descaled reference rows."""
+    tolerance of FP64, and the rows are those of half K/V holding the widened values (the widening is exact); every
+    offered plan, a repeat and every plan with descales store the descaled reference rows."""
     d = 256
     _check_phases(dtype, d, kv_dtype=kv_dtype)
     reqs = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=kv_dtype)
     base = _layout()(reqs, _full(reqs), d, dtype)
     reference = base.launch()
+    widened = [(q, k.to(dtype), v.to(dtype)) for q, k, v in reqs]
+    _assert_rows_equal(reference, _layout()(widened, _full(reqs), d, dtype).launch(), "half K/V holding the widened values")
     for plan in base.plans:
         _assert_rows_equal(reference, base.launch(plan), f"plan {base.g.get_plan_name_at_index(plan)}")
     _assert_rows_equal(reference, base.launch(), "repeat")
