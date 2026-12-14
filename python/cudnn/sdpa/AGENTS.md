@@ -30,9 +30,10 @@ General (unnumbered):
 - **Paged live-page counts** stay scalar: keep `(length + page_size - 1) // page_size` in persistent loaders;
   `cute.ceil_div(Int32, Int32)` can fail with an illegal `cute.derefine` on CuTe DSL 4.8. Detector: page8 case in
   `TestNativeSingleQPaged`. For an opaque compiler failure, retain the module after the failing pass with line info.
-- **Backward band narrowing.** When narrowing a backward owner's mask flags with `dataclasses.replace`, pass
-  `band=None` so `BandSupport` is recomputed. The band matrix samples each owner's real non-mask domain. Detectors:
-  `test_every_row_carries_a_normalized_band_support`, `test_unmasked_baseline_is_accepted_by_every_row`.
+- **Band narrowing.** When narrowing an owner's mask flags with `dataclasses.replace`, pass `band=None` so
+  `BandSupport` is recomputed. Clear an inherited `thd_band` if the new owner lacks that specialization.
+  Detectors include `test_every_row_carries_a_normalized_band_support`, `test_unmasked_baseline_is_accepted_by_every_row`
+  and `test_sm90_multi_q_band_by_layout`.
 
 **Rule S1 — Respect the declared Stats (LSE) packing: packed and explicitly padded Stats are different contracts.**
 

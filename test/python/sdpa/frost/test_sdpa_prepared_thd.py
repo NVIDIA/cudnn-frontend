@@ -122,6 +122,7 @@ def _thd_graph(
     window_left=None,
     independent_o_offsets=False,
     explicit_engine=None,
+    max_total_seq_len_q=None,
 ):
     """A THD bf16 graph the way FlashInfer declares it: BHSD dims with ragged offsets, cu_seq_len
     lengths, token-major Stats. ``ragged_batch_stride`` mimics FlashInfer's small declared batch
@@ -163,7 +164,7 @@ def _thd_graph(
         use_padding_mask=True,
         cu_seq_len_q=t_cu_q,
         cu_seq_len_kv=t_cu_kv,
-        max_total_seq_len_q=b * ql,
+        max_total_seq_len_q=b * ql if max_total_seq_len_q is None else max_total_seq_len_q,
         max_total_seq_len_kv=b * kl,
     )
     to.set_output(True).set_dim([b, hq, ql, d]).set_stride([q_bs, d, hq * d, 1]).set_ragged_offset(off_o)

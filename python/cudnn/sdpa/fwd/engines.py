@@ -727,6 +727,11 @@ class Capabilities:
     band: Optional["band.BandSupport"] = None
     # Independent physical pool capacities are separate from shared H/page geometry.
     independent_paged_pool_counts: bool = False
+    # A THD specialization may support a different mask set from the dense body.
+    thd_band: Optional["band.BandSupport"] = None
+
+    def band_for(self, facts: "ga.SdpaGraphFacts") -> "band.BandSupport":
+        return self.thd_band if facts.thd and self.thd_band is not None else self.band
 
     def __post_init__(self) -> None:
         """Single normalization layer: legacy mask flags -> canonical band set."""
@@ -3178,7 +3183,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
     # first reported reason -- part of the contract -- is unchanged.
     # band.BandSupport.decline() is the same decision in a single call.
     band_facts = band.BandFacts.from_sdpa_facts(facts)
-    band_support = capabilities.band
+    band_support = capabilities.band_for(facts)
     for fact, cap, label in (
         (facts.has_bias, capabilities.bias, "bias"),
         (facts.has_dropout, capabilities.dropout, "dropout"),
@@ -6977,8 +6982,9 @@ def _sm90_specs():
                 thd=owner is _sm90_d128_owner,
                 dynamic_scale=frozenset({(9, 0)}) if owner is _sm90_d128_owner else frozenset(),
                 cu_seq_len=owner is _sm90_d128_owner,
-                right_band_widening=owner is _sm90_d128_owner,
-                swa=owner is _sm90_d128_owner,
+                right_band_widening=False,
+                swa=False,
+                thd_band=band.BandSupport.full_masks() if owner is _sm90_d128_owner else None,
                 padded=owner in (_sm90_d128_owner, _sm90_d192_128_owner),
                 paged_kv=False,
                 sink=owner is _sm90_d128_owner,
@@ -7036,6 +7042,8 @@ def _sm90_specs():
     fp8 = replace(
         d128,
         implementation=_sm90_d128_fp8_owner.NAME,
+        band=None,
+        thd_band=None,
         dynamic_scale=frozenset(),
         right_band_widening=False,
         swa=False,

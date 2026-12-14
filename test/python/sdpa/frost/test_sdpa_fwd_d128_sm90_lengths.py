@@ -453,3 +453,29 @@ def test_sm90_thd_hn_override_replay(dtype):
     from test_sdpa_prepared_thd import _check_hn_capture
 
     _check_hn_capture(dtype, False, 128, "sdpa_fwd_sm90_d128_multi_q", "sm90")
+
+
+def test_sm90_thd_hn_unit_pitch_override():
+    """A single packed token has unit H and S strides. Rebinding head pitch must leave padding untouched."""
+    import cudnn
+    from test_sdpa_prepared_thd import _buffers, _pack, _reference, _thd_graph
+
+    g, tensors = _thd_graph(
+        1, 2, 64, 2, 2, 128, override_enabled=True, stats_head_stride=1, explicit_engine="sdpa_fwd_sm90_d128_multi_q", max_total_seq_len_q=1
+    )
+    assert cudnn.behavior_note.SUPPORTS_SDPA_STATS_STRIDE_OVERRIDE in g.get_behavior_notes()
+    workspace = torch.empty(g.get_workspace_size(), device="cuda", dtype=torch.uint8)
+    buf = _buffers(1, 1, 64, 2, 2, 128)
+    buf["off_lse"] = buf["cu_q"]
+    storage = torch.full((2, 4), -12345.0, device="cuda")
+    buf["lse"] = storage
+    g.execute(
+        _pack(tensors, buf),
+        workspace,
+        override_uids=[tensors["stats"].get_uid()],
+        override_shapes=[[1, 2, 1, 1]],
+        override_strides=[[8, 4, 1, 1]],
+    )
+    _, expected = _reference(buf, 1, 1, 64, 2, 2, 128)
+    torch.testing.assert_close(storage[:, :1].T, expected, atol=1e-3, rtol=1e-3)
+    assert (storage[:, 1:] == -12345.0).all()

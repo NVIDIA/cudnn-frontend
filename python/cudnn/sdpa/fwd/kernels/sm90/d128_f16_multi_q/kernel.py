@@ -99,6 +99,7 @@ from cudnn.frost.tile_dsl.thd import (
     thd_port_origin,
 )
 from cudnn.frost.tile_dsl.tma import st_shared_v4, tma_load_tile, tma_store_commit, tma_store_tile, tma_store_wait
+from cudnn.sdpa.graph_analyzer import thd_stats_packing
 from cudnn.sdpa.fwd.config_sm90 import (  # noqa: F401 (the planner's names stay this module's attributes)
     CAUSAL_WALK_CUT_MAX_QH,
     CAUSAL_WALK_L2_CAP,
@@ -3511,7 +3512,7 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
         for stride, shape in ((q_stride, (b, h_q, s_q)), (k_stride, (b, h_kv, s_kv)), (v_stride, (b, h_kv, s_kv)), (o_stride, (b, h_q, s_q)))
     )
     kernel.thd_lse_head_stride = int(lse_stride[1]) if PARAMS.thd_varlen and lse_stride else 0
-    lse_head_major = bool(PARAMS.thd_varlen and lse_stride and lse_stride[2] == 1 and lse_stride[1] != 1)
+    lse_head_major = bool(PARAMS.thd_varlen and lse_stride and thd_stats_packing(lse_stride[1], lse_stride[2], h_q) == "head_major")
     fp8 = PARAMS.dtype_qkv in (DTYPE_E4M3, DTYPE_E5M2)
     kernel.writes_lse = PARAMS.has_lse
     scores = (PARAMS.has_score_max, PARAMS.has_score_sum_exp) if PARAMS.has_score_max or PARAMS.has_score_sum_exp else None
