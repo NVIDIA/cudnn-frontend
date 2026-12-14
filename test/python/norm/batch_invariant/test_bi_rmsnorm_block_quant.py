@@ -393,9 +393,9 @@ _ENCODE_GLOBAL_SCALES = [0.75, 1.0, 1 / 3, 6.0, 336.0, -0.75, 2.0**-126, 3.0e-39
 
 @pytest.mark.parametrize("recipe", ["nvfp4", "mx"])
 def test_encode_scales_match_the_spec(bi_device, recipe):
-    """The kernel's encode scale of every scale byte, which fills the CTA's table and encodes the blocks of a launch that
-    does without it, has the bits of the spec's ``inv_scale``: NVFP4 under each of ``_ENCODE_GLOBAL_SCALES`` (its terms
-    as the kernel forms them), MX for every UE8M0 byte."""
+    """The kernel's encode scale of every scale byte, which fills the CTA's table (and for MX also encodes the blocks of a
+    launch that does without one), has the bits of the spec's ``inv_scale``: NVFP4 under each of
+    ``_ENCODE_GLOBAL_SCALES`` (its terms as the kernel forms them), MX for every UE8M0 byte."""
     import cutlass
     import cutlass.cute as cute
     from cutlass import Float32, Int32, Int64
@@ -403,7 +403,7 @@ def test_encode_scales_match_the_spec(bi_device, recipe):
     from cudnn.norm.batch_invariant import class_for
     from cudnn.norm.batch_invariant._heuristic import base
     from cudnn.norm.batch_invariant._spec import QuantEpilogue
-    from cudnn.norm.batch_invariant.kernel import _mx_encode_scale, _nvfp4_encode_scale, _quant_terms, make_config
+    from cudnn.norm.batch_invariant.kernel import _mx_encode_scale, _nvfp4_table_scale, _quant_terms, make_config
     from cudnn.quantize.batch_invariant import mx_spec, nvfp4_spec
     from cudnn.quantize.batch_invariant.cute_ext import CuteF32
     from cudnn.quantize.batch_invariant.blocks import cvt_f32_to_ue8m0
@@ -424,7 +424,7 @@ def test_encode_scales_match_the_spec(bi_device, recipe):
         )
         if cutlass.const_expr(cfg.quant.nvfp4_chain):
             sf_d = cutlass.Vector.from_elements((cutlass.Uint8(b),), cutlass.Uint8).bitcast(cutlass.Float8E4M3FN)[0].to(Float32)
-            out[0, k, b] = _nvfp4_encode_scale(sf_d, _quant_terms(cfg, gs))
+            out[0, k, b] = _nvfp4_table_scale(sf_d, _quant_terms(cfg, gs))
             out[1, k, b] = nvfp4_spec.inv_scale(CuteF32, sf_d, gs)
             out[2, k, b] = Float32(b)
         else:

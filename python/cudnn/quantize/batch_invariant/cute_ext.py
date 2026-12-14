@@ -201,7 +201,8 @@ def lg2_approx_ftz(a: Float32, *, loc=None, ip=None) -> Float32:
 def rcp_rn(a: Float32, *, loc=None, ip=None) -> Float32:
     """PTX ``rcp.rn.f32``: the correctly rounded reciprocal, no flush-to-zero, so the bits of ``div.rn(1, a)`` for every
     ``a`` (both round the same real number; ``1/±0 = ±inf``, ``1/±inf = ±0``, a NaN stays NaN). Its fast path is shorter
-    than the general division's (no remainder correction), which matters on a latency-bound chain."""
+    than the general division's (no remainder correction) and holds fewer registers, which decides how many CTAs of a
+    register-tight kernel an SM holds."""
     return Float32(
         llvm.inline_asm(
             T.f32(),

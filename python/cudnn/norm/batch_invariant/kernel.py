@@ -1340,7 +1340,9 @@ def _encode_block(cfg: cutlass.Constexpr, leaves, amax, q_out, g, ragged: cutlas
         if cutlass.const_expr(cfg.encode_table):
             inv = table[sf_byte.to(Int32)]
         else:
-            inv = _nvfp4_encode_scale(sf_d, q_out[6])
+            # A block's own x is zero or not finite only for an all-zero block: the spec's chain costs less here than
+            # selecting those values (see _nvfp4_table_scale).
+            inv = nvfp4_spec.inv_scale(CuteF32, sf_d, None, q_out[6])
         ys = [nvfp4_spec.quant_pre(CuteF32, v, inv) for v in vals]
     elif cutlass.const_expr(quant.recipe == FP8_1X128):
         sf_byte = None
@@ -1603,7 +1605,7 @@ def _fill_scale_table(cfg: cutlass.Constexpr, table, terms, tid):
         if b < SCALE_TABLE_ENTRIES:
             byte = cutlass.Vector.from_elements((cutlass.Uint8(b),), cutlass.Uint8)
             if cutlass.const_expr(quant.nvfp4_chain):
-                table[b] = _nvfp4_encode_scale(byte.bitcast(cutlass.Float8E4M3FN)[0].to(Float32), terms)
+                table[b] = _nvfp4_table_scale(byte.bitcast(cutlass.Float8E4M3FN)[0].to(Float32), terms)
             else:
                 table[b] = _mx_encode_scale(Int32(b))
 
@@ -1619,11 +1621,12 @@ def _f32_of(bits):
 
 
 @cute.jit
-def _nvfp4_encode_scale(sf_d, terms):
-    """``nvfp4_spec.inv_scale(sf_d)``, ``fmin(div.rn(1, x), FLT_MAX)`` with ``x = mul.rn(sf_d, div.rn(1, gs))``, the
-    division as ``rcp.rn`` (the same bits). A zero, infinite or NaN ``x`` would take the reciprocal's slow path, and the
-    chain's value there is fixed, so it is selected instead: ``+0`` and NaN give ``FLT_MAX`` (``min.f32`` returns the
-    number), ``-0`` gives ``-inf``, and ``±inf`` give ``±0``. A subnormal ``x`` divides."""
+def _nvfp4_table_scale(sf_d, terms):
+    """``nvfp4_spec.inv_scale(sf_d)``, ``fmin(div.rn(1, x), FLT_MAX)`` with ``x = mul.rn(sf_d, div.rn(1, gs))``, for an
+    entry of the encode-scale table, the division as ``rcp.rn`` (the same bits). The table holds every byte, among them
+    0 and the NaN bytes, whose ``x`` would take the reciprocal's slow path; the chain's value there is fixed, so it is
+    selected instead: ``+0`` and NaN give ``FLT_MAX`` (``min.f32`` returns the number), ``-0`` gives ``-inf``, and
+    ``±inf`` give ``±0``. A subnormal ``x`` divides."""
     x = CuteF32.mul(sf_d, terms[1])
     bits = cutlass.Vector.from_elements((x,), Float32).bitcast(Int32)[0]
     mag = bits & 0x7FFFFFFF
