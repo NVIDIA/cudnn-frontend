@@ -13,6 +13,7 @@ from typing import Literal
 
 import torch.distributed as dist
 
+from ._math import positive_fp32
 from ._tuning import _FORWARD_KERNEL_TUNING_DEFAULTS, MoeEpTuningConfig
 from ._types import MoeEpNativeWeightStorageMode, MoeFormat
 
@@ -123,10 +124,17 @@ class MoeEpDataPathConfig:
     fc1_weight_layout: MoeEpFc1WeightLayout = MoeEpFc1WeightLayout.GATE_THEN_UP
     gate_up_clamp: float | None = None
     compute_format: MoeFormat = MoeFormat.MXFP8
+    dy_norm: float = 1.0
+    dgu_norm: float = 1.0
+    x_wgrad_norm: float = 1.0
+    a_wgrad_norm: float = 1.0
     nvfp4_fused_forward: bool = False
     fc1_ring_slots: int | None = None
     fc1_ring_overlap: bool = True
     recompute_fc1: bool = False
+    stochastic_rounding: bool = False
+    rht_wgrad: bool = False
+    rht_sign_mask: int = 0xB4D2
 
     def __post_init__(self) -> None:
         if self.compute_format not in (MoeFormat.MXFP8, MoeFormat.NVFP4) or not isinstance(self.compute_format, MoeFormat):
@@ -145,10 +153,17 @@ class MoeEpDataPathConfig:
             raise ValueError("fc1_ring_slots requires compute_format=MoeFormat.NVFP4")
         if self.fc1_ring_slots and not self.nvfp4_fused_forward:
             raise ValueError("fc1_ring_slots requires nvfp4_fused_forward=True")
-        if type(self.recompute_fc1) is not bool:
-            raise TypeError("recompute_fc1 must be a bool")
+        for flag in ("stochastic_rounding", "rht_wgrad", "recompute_fc1"):
+            if type(getattr(self, flag)) is not bool:
+                raise TypeError(f"{flag} must be a bool")
+            if getattr(self, flag) and self.compute_format is not MoeFormat.NVFP4:
+                raise ValueError(f"{flag} requires compute_format=MoeFormat.NVFP4")
         if self.recompute_fc1 and not self.nvfp4_fused_forward:
             raise ValueError("recompute_fc1 requires nvfp4_fused_forward=True")
+        if type(self.rht_sign_mask) is not int or not (0 <= self.rht_sign_mask <= 0xFFFF):
+            raise ValueError("rht_sign_mask must be a 16-bit integer in [0, 0xFFFF]")
+        for name in ("dy_norm", "dgu_norm", "x_wgrad_norm", "a_wgrad_norm"):
+            object.__setattr__(self, name, positive_fp32(getattr(self, name), name))
         for name in ("output_format", "combine_format"):
             value = getattr(self, name)
             if not isinstance(value, MoeFormat):

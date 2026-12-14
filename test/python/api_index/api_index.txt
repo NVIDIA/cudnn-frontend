@@ -1212,6 +1212,7 @@ cudnn.moe_ep.MoeEp.autotune_training_backward
 cudnn.moe_ep.MoeEp.autotune_training_forward
 cudnn.moe_ep.MoeEp.close
 cudnn.moe_ep.MoeEp.combine_format
+cudnn.moe_ep.MoeEp.compact_training_record
 cudnn.moe_ep.MoeEp.compute_format
 cudnn.moe_ep.MoeEp.config
 cudnn.moe_ep.MoeEp.drop_on_overflow
@@ -1254,9 +1255,12 @@ cudnn.moe_ep.MoeEpConfig
 cudnn.moe_ep.MoeEpConfig.training_weight_storage_mode
 cudnn.moe_ep.MoeEpConfig.validation_mode
 cudnn.moe_ep.MoeEpDataPathConfig
+cudnn.moe_ep.MoeEpDataPathConfig.a_wgrad_norm
 cudnn.moe_ep.MoeEpDataPathConfig.apply_topk_in_fc1
 cudnn.moe_ep.MoeEpDataPathConfig.combine_format
 cudnn.moe_ep.MoeEpDataPathConfig.compute_format
+cudnn.moe_ep.MoeEpDataPathConfig.dgu_norm
+cudnn.moe_ep.MoeEpDataPathConfig.dy_norm
 cudnn.moe_ep.MoeEpDataPathConfig.fc1_ring_overlap
 cudnn.moe_ep.MoeEpDataPathConfig.fc1_ring_slots
 cudnn.moe_ep.MoeEpDataPathConfig.fc1_weight_layout
@@ -1264,6 +1268,10 @@ cudnn.moe_ep.MoeEpDataPathConfig.gate_up_clamp
 cudnn.moe_ep.MoeEpDataPathConfig.nvfp4_fused_forward
 cudnn.moe_ep.MoeEpDataPathConfig.output_format
 cudnn.moe_ep.MoeEpDataPathConfig.recompute_fc1
+cudnn.moe_ep.MoeEpDataPathConfig.rht_sign_mask
+cudnn.moe_ep.MoeEpDataPathConfig.rht_wgrad
+cudnn.moe_ep.MoeEpDataPathConfig.stochastic_rounding
+cudnn.moe_ep.MoeEpDataPathConfig.x_wgrad_norm
 cudnn.moe_ep.MoeEpFc1WeightLayout
 cudnn.moe_ep.MoeEpFc1WeightLayout.GATE_THEN_UP
 cudnn.moe_ep.MoeEpFc1WeightLayout.GATE_UP_INTERLEAVED_32
@@ -1435,7 +1443,10 @@ cudnn.moe_ep.MoeEpNativeWeightStorageMode.translate
 cudnn.moe_ep.MoeEpNativeWeightStorageMode.upper
 cudnn.moe_ep.MoeEpNativeWeightStorageMode.value
 cudnn.moe_ep.MoeEpNativeWeightStorageMode.zfill
+cudnn.moe_ep.MoeEpNvfp4BackwardWeights
+cudnn.moe_ep.MoeEpNvfp4BackwardWeights.from_master
 cudnn.moe_ep.MoeEpNvfp4ForwardWeights
+cudnn.moe_ep.MoeEpNvfp4ForwardWeights.from_master_2d
 cudnn.moe_ep.MoeEpNvfp4ForwardWeights.from_trtllm
 cudnn.moe_ep.MoeEpNvfp4FusedForwardWeights
 cudnn.moe_ep.MoeEpNvfp4FusedForwardWeights.from_logical
@@ -1452,11 +1463,15 @@ cudnn.moe_ep.MoeEpTrainingBackwardOutputs
 cudnn.moe_ep.MoeEpTrainingBackwardOutputs.dprob
 cudnn.moe_ep.MoeEpTrainingBackwardOutputs.fc1_b
 cudnn.moe_ep.MoeEpTrainingBackwardOutputs.fc1_sfb
+cudnn.moe_ep.MoeEpTrainingBackwardOutputs.fc1_wgrad_a
+cudnn.moe_ep.MoeEpTrainingBackwardOutputs.fc1_wgrad_sfa
 cudnn.moe_ep.MoeEpTrainingBackwardOutputs.fc2_a
 cudnn.moe_ep.MoeEpTrainingBackwardOutputs.fc2_b
 cudnn.moe_ep.MoeEpTrainingBackwardOutputs.fc2_sfa
 cudnn.moe_ep.MoeEpTrainingBackwardOutputs.fc2_sfb
 cudnn.moe_ep.MoeEpTrainingBackwardOutputs.grad_activation
+cudnn.moe_ep.MoeEpTrainingBackwardOutputs.wgrad_expert_offsets
+cudnn.moe_ep.MoeEpTrainingBackwardOutputs.wgrad_valid_route_counts
 cudnn.moe_ep.MoeEpTrainingDiscreteWgradOutputs
 cudnn.moe_ep.MoeEpTrainingDiscreteWgradOutputs.layout
 cudnn.moe_ep.MoeEpTrainingForwardOutputs
@@ -1471,6 +1486,7 @@ cudnn.moe_ep.MoeEpTrainingForwardOutputs.saved_a
 cudnn.moe_ep.MoeEpTrainingForwardOutputs.saved_sfa
 cudnn.moe_ep.MoeEpTrainingForwardOutputs.valid_route_counts
 cudnn.moe_ep.MoeEpTrainingWgradOperands
+cudnn.moe_ep.MoeEpTrainingWgradOperands.encoding_norms
 cudnn.moe_ep.MoeEpTrainingWgradOutputs
 cudnn.moe_ep.MoeEpTuningConfig
 cudnn.moe_ep.MoeEpTuningConfig.dgrad_optimization
@@ -1588,6 +1604,7 @@ cudnn.moe_ep.MoeFormat.upper
 cudnn.moe_ep.MoeFormat.value
 cudnn.moe_ep.MoeFormat.zfill
 cudnn.moe_ep.MoeTensor
+cudnn.moe_ep.nvfp4_moe_ep_apply
 cudnn.moe_ep.pack_backward_weights
 cudnn.moe_ep.pack_forward_weights
 cudnn.moe_grouped_matmul_mode
