@@ -14,7 +14,7 @@ import contextlib
 import threading
 import warnings
 import weakref
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from typing import TYPE_CHECKING, Literal, Mapping, Sequence
 
 import torch
@@ -1739,12 +1739,16 @@ class MoeEp:
                 if out is not None:
                     if not isinstance(out, MoeEpTrainingWgradOutputs):
                         raise TypeError(f"NVFP4 training_wgrad expects MoeEpTrainingWgradOutputs or dw1/dw2, got {type(out).__name__}")
+                    if not isinstance(operands, MoeEpTrainingWgradOperands):
+                        raise TypeError(f"expected MoeEpTrainingWgradOperands, got {type(operands).__name__}")
                     e_loc, h_dim, i_dim = st.topology.experts_per_rank, st.h, st.i
                     if tuple(out.fc1.shape) != (e_loc, h_dim, 2 * i_dim) or tuple(out.fc2.shape) != (e_loc, i_dim, h_dim):
                         raise ValueError(
                             f"MoeEpTrainingWgradOutputs expects fc1={(e_loc, h_dim, 2 * i_dim)} and fc2={(e_loc, i_dim, h_dim)}; "
                             f"got {tuple(out.fc1.shape)} and {tuple(out.fc2.shape)}"
                         )
+                    operand_tensors = {f.name: getattr(operands, f.name) for f in fields(operands) if f.name != "encoding_norms"}
+                    validate_training_non_aliasing(dict(operand_tensors, out_fc1=out.fc1, out_fc2=out.fc2))
                     fc1_t = out.fc1.transpose(1, 2)
                     fc2_t = out.fc2.transpose(1, 2)
                     if fc1_t.is_contiguous():

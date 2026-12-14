@@ -54,6 +54,9 @@ class Nvfp4Training:
         error = cutedsl_requirement_error("Blackwell NVFP4 MoE training")
         if error:
             raise RuntimeError(error)
+        major, minor = torch.cuda.get_device_capability(device)
+        if major != 10:
+            raise NotImplementedError(f"NVFP4 MegaMoE training requires SM100-family (compute capability 10.x); found SM{major}{minor}")
         config = resolved.public_config
         self.path = config.data_path
         wgrad_norms = (
@@ -136,10 +139,17 @@ class Nvfp4Training:
         }
 
         direct_shapes = {(i, h), (h, 2 * i)}
-        if self.recompute_fc1 or h % 128 or i % 128:
+        if h % 128 or i % 128:
             direct_shapes.update(((2 * i, h), (h, i)))
         for n, k_dim in sorted(direct_shapes):
             self.gemms[TILE, n, k_dim].prepare_dgrad(e, n, k_dim, device)
+        # Keep FC1 recomputation on a dedicated TileGemm so W1 and W1^T never
+        # share fallback_weights or expert_sf when H == 2 * I.
+        self.recomp_fc1_gemm = None
+        if self.recompute_fc1:
+            self.recomp_fc1_gemm = TileGemm(TILE, 2 * i, h, device, communication_sms=comm_sms)
+            self.recomp_fc1_gemm.prepare_dgrad(e, 2 * i, h, device)
+        self.recomp_x_ptrs = torch.empty(2, dtype=torch.int64, device=device) if self.recompute_fc1 else None
 
         from ._nvfp4_wgrad import GroupedWgrad
 
@@ -293,23 +303,32 @@ class Nvfp4Training:
         self.remaining_tiles = torch.empty_like(self.live_tiles)
         self.more_tiles = torch.empty((), dtype=torch.bool, device=device)
         # Eager uses the same device-side route count without a D2H read. The
-        # two prepared graphs bind caller-owned records through a pointer table.
+        # prepared graphs bind caller-owned records through pointer tables.
         self.eager_graphs = {}
-        if not self.recompute_fc1:
-            eager_banks = tuple(self.gemms[TILE, n, kk].fallback_weights.view(torch.float4_e2m1fn_x2).permute(1, 2, 0) for n, kk in ((h, 2 * i), (i, h)))
-            capture_stream = torch.cuda.Stream(device=device)
-            capture_stream.wait_stream(torch.cuda.current_stream(device))
-            for overlap in (False, True):
+        eager_banks = tuple(self.gemms[TILE, n, kk].fallback_weights.view(torch.float4_e2m1fn_x2).permute(1, 2, 0) for n, kk in ((h, 2 * i), (i, h)))
+        recomp_bank = self.recomp_fc1_gemm.fallback_weights.view(torch.float4_e2m1fn_x2).permute(1, 2, 0) if self.recompute_fc1 else None
+        recomp_sf = self.recomp_fc1_gemm.expert_sf if self.recompute_fc1 else None
+        interleave_modes = ((False, True) if self.fused is not None else (False,)) if self.recompute_fc1 else (False,)
+        capture_stream = torch.cuda.Stream(device=device)
+        capture_stream.wait_stream(torch.cuda.current_stream(device))
+        for overlap in (False, True):
+            for fc1_interleaved in interleave_modes:
                 graph = torch.cuda.CUDAGraph()
                 # torch.cuda.graph.__enter__ synchronizes the whole device. Explicit
                 # capture preserves setup ordering without waiting for unrelated work.
                 with torch.cuda.stream(capture_stream):
                     graph.capture_begin()
                     try:
-                        self._live_windows(eager_banks, overlap)
+                        self._live_windows(
+                            eager_banks,
+                            overlap,
+                            fc1_fwd_bank=recomp_bank,
+                            fc1_fwd_sf=recomp_sf,
+                            fc1_interleaved=fc1_interleaved,
+                        )
                     finally:
                         graph.capture_end()
-                self.eager_graphs[overlap] = graph
+                self.eager_graphs[(overlap, fc1_interleaved)] = graph
 
     def close(self):
         with torch.cuda.device(self.device):
@@ -320,68 +339,10 @@ class Nvfp4Training:
                 self.fused.close()
                 self.fused = None
 
-    def _live_windows(self, banks, overlap, *, full_record=None, full_out=None, fc1_fwd_bank=None, fc1_fwd_sf=None, fc1_interleaved=False):
+    def _live_windows(self, banks, overlap, *, fc1_fwd_bank=None, fc1_fwd_sf=None, fc1_interleaved=False):
         record = MoeEpTrainingForwardOutputs(**self.window_inputs)
         out = MoeEpTrainingBackwardOutputs(**self.window_outputs, grad_activation=self.buffers["grad_activation"])
-        capturing = torch.cuda.is_current_stream_capturing()
         self.run_base.zero_()
-        if not capturing and self.recompute_fc1:
-            live = int(self.live_tiles.item())
-            base_val = 0
-            for n in self.window_widths:
-                threshold = n - self.group_tiles + 1 if self.bounded_groups else n
-                while live - base_val >= threshold:
-                    self.run_base.fill_(base_val)
-                    if self.bounded_groups:
-                        self.routes.fn(
-                            self.read_window.external,
-                            self.tile_experts,
-                            self.bounds,
-                            record.route_slots,
-                            self.window_experts,
-                            n,
-                            cuda.CUstream(torch.cuda.current_stream().cuda_stream),
-                        )
-                    else:
-                        self.read_window.copy(self.run_base, n, fields=1)
-                        torch.add(self.window_ids[:n], self.run_base, out=self.window_index[:n])
-                        torch.index_select(self.tile_experts, 0, self.window_index[:n], out=self.window_experts[:n])
-                        self.recomp_bounds[0].fill_(base_val)
-                        self.recomp_bounds[1].fill_(live)
-                    if n in self.batches:
-                        self.batches[n].run(
-                            self,
-                            record,
-                            self.dgrad_divisors,
-                            banks,
-                            overlap,
-                            self.window_experts,
-                            n,
-                            full_record=full_record,
-                            full_out=full_out,
-                            fc1_fwd_bank=fc1_fwd_bank,
-                            fc1_fwd_sf=fc1_fwd_sf,
-                            fc1_interleaved=fc1_interleaved,
-                        )
-                    else:
-                        self._tile_run(
-                            record,
-                            out,
-                            self.dgrad_divisors,
-                            banks,
-                            overlap,
-                            n,
-                            self.window_experts,
-                            full_record=full_record,
-                            full_out=full_out,
-                            fc1_fwd_bank=fc1_fwd_bank,
-                            fc1_fwd_sf=fc1_fwd_sf,
-                            fc1_interleaved=fc1_interleaved,
-                        )
-                        self.write_window.copy(self.run_base, n)
-                    base_val += n
-            self.run_base.fill_(base_val)
-            return
         for n in self.window_widths:
             # Include the final partial group only if it contains a live tile.
             threshold = n - self.group_tiles + 1 if self.bounded_groups else n
@@ -414,8 +375,6 @@ class Nvfp4Training:
                         overlap,
                         self.window_experts,
                         n,
-                        full_record=full_record,
-                        full_out=full_out,
                         fc1_fwd_bank=fc1_fwd_bank,
                         fc1_fwd_sf=fc1_fwd_sf,
                         fc1_interleaved=fc1_interleaved,
@@ -429,8 +388,6 @@ class Nvfp4Training:
                         overlap,
                         n,
                         self.window_experts,
-                        full_record=full_record,
-                        full_out=full_out,
                         fc1_fwd_bank=fc1_fwd_bank,
                         fc1_fwd_sf=fc1_fwd_sf,
                         fc1_interleaved=fc1_interleaved,
@@ -509,7 +466,7 @@ class Nvfp4Training:
             if self.fused is None:
                 raise TypeError("MoeEpNvfp4FusedForwardWeights requires nvfp4_fused_forward=True")
             if weights.fc1_weight.shape != (e, 2 * i, h // 2) or weights.fc2_weight.shape != (e, h, i // 2) or weights.fc1_weight.device != self.device:
-                raise ValueError(f"expected TRT-native NVFP4 weights for {e} experts (H={h}, I={i}) on {self.device}")
+                raise ValueError(f"TRT-native NVFP4 weights do not match prepared plan ({e} experts, H={h}, I={i}, {self.device})")
             items = dict(
                 payload0=weights.fc1_weight,
                 sf0=weights.fc1_weight_sf,
@@ -530,7 +487,7 @@ class Nvfp4Training:
         items = {}
         for idx, (matrix, shape) in enumerate(matrices):
             if matrix.format is not MoeFormat.NVFP4 or matrix.axis != 2 or matrix.shape != shape or matrix.device != self.device:
-                raise ValueError(f"expected K-packed NVFP4 expert weights of shape {shape} on {self.device}")
+                raise ValueError(f"NVFP4 expert weights do not match prepared plan (expected K-packed shape {shape} on {self.device})")
             items[f"payload{idx}"], items[f"sf{idx}"] = matrix.data, matrix.scale
         if not backward:
             for name in _FORWARD_SCALES:
@@ -615,15 +572,21 @@ class Nvfp4Training:
 
     def _bind_recomp_fc1(self, forward_weights, *, fixed_address: bool):
         if isinstance(forward_weights, MoeEpNvfp4FusedForwardWeights):
-            # Zero-copy TRT-native weight consumption: fc1_weight is already 16-byte aligned
-            # (16-row gate/up interleaved) and fc1_weight_sf is already F8_128x4 swizzled.
-            # SwiGLU backward reads interleaved columns directly, eliminating all weight/scale copies.
             e = self.topology.experts_per_rank
+            fc1_g = self.recomp_fc1_gemm
+            if fixed_address:
+                fc1_g.fallback_weights.copy_(forward_weights.fc1_weight.view(torch.uint8))
+                fc1_g.expert_sf.view(torch.uint8).reshape(e, -1).copy_(forward_weights.fc1_weight_sf.view(torch.uint8))
+                bank = fc1_g.fallback_weights.view(torch.float4_e2m1fn_x2).permute(1, 2, 0)
+                return bank, fc1_g.expert_sf, forward_weights.fc31_alpha, True
+            # Zero-copy TRT-native weight consumption under caller graph capture:
+            # fc1_weight is 16-byte aligned (16-row gate/up interleaved) and
+            # fc1_weight_sf is already F8_128x4 swizzled.
             bank = forward_weights.fc1_weight.view(torch.float4_e2m1fn_x2).permute(1, 2, 0)
             sf = forward_weights.fc1_weight_sf.view(torch.float8_e4m3fn).view(e, (2 * self.i) // 128, self.h // 64, 32, 4, 4)
             return bank, sf, forward_weights.fc31_alpha, True
         if isinstance(forward_weights, MoeEpNvfp4ForwardWeights):
-            fc1_g = self.gemms[TILE, 2 * self.i, self.h]
+            fc1_g = self.recomp_fc1_gemm
             bank = fc1_g.bind_dgrad(forward_weights.fc1, fixed_address=fixed_address)
             return bank, fc1_g.expert_sf, forward_weights.fc31_alpha, False
         raise TypeError("recompute_fc1=True requires forward_weights (MoeEpNvfp4ForwardWeights or MoeEpNvfp4FusedForwardWeights)")
@@ -659,6 +622,13 @@ class Nvfp4Training:
         if self.recompute_fc1 and forward_weights is None:
             raise ValueError("recompute_fc1=True requires forward_weights to be passed to training_backward")
         validate_training_non_aliasing(dict(saved, **writable, dy=dy, ids=ids, prob=prob, dw1=dw1, dw2=dw2, **weight_tensors))
+        if self.recompute_fc1:
+            fw_tensors = self.check_weight(forward_weights, False)
+            out_targets = dict(writable)
+            if dw1 is not None:
+                out_targets["dw1"] = dw1
+                out_targets["dw2"] = dw2
+            validate_readonly_against_outputs(dict(fw_tensors, fc31_alpha=forward_weights.fc31_alpha), out_targets)
         if dw1 is not None:
             self.check_gradients(dw1, dw2)
             if accumulate_wgrad:
@@ -684,6 +654,8 @@ class Nvfp4Training:
             fc1_fwd_bank, fc1_fwd_sf, fc31_alpha, fc1_interleaved = self._bind_recomp_fc1(forward_weights, fixed_address=not capturing)
             self.recomp_alpha.copy_(fc31_alpha)
             self.recomp_fc1_norm.copy_(record.activation_norms[:, 1])
+            self.recomp_x_ptrs[0].fill_(record.fc1_a.data_ptr())
+            self.recomp_x_ptrs[1].fill_(record.fc1_sfa.data_ptr())
         exchange.begin(dy, prob, overlap)
         torch.searchsorted(record.expert_offsets, self.tile_starts, right=True, out=self.tile_experts)
         torch.div(record.expert_offsets[-1], TILE, rounding_mode="floor", out=self.live_tiles)
@@ -727,18 +699,16 @@ class Nvfp4Training:
             torch.mul(weights.w2_norm.reshape(()), self.path.dy_norm, out=self.dgrad_divisors[1])
         else:
             self.dgrad_divisors[1].fill_(divisor2)
-        if capturing or self.recompute_fc1:
+        if capturing:
             self._live_windows(
                 banks,
                 overlap,
-                full_record=record,
-                full_out=out,
                 fc1_fwd_bank=fc1_fwd_bank,
                 fc1_fwd_sf=fc1_fwd_sf,
                 fc1_interleaved=fc1_interleaved,
             )
         else:
-            self.eager_graphs[overlap].replay()
+            self.eager_graphs[(overlap, fc1_interleaved)].replay()
         exchange.reader = exchange.writer = main
         if dw1 is not None:
             worker.wait_stream(main)
@@ -778,9 +748,7 @@ class Nvfp4Training:
         )
         return grad_x, grad_p, operands
 
-    def _tile_run(
-        self, record, out, divisors, banks, overlap, n, experts, *, full_record=None, full_out=None, fc1_fwd_bank=None, fc1_fwd_sf=None, fc1_interleaved=False
-    ):
+    def _tile_run(self, record, out, divisors, banks, overlap, n, experts, *, fc1_fwd_bank=None, fc1_fwd_sf=None, fc1_interleaved=False):
         main = torch.cuda.current_stream()
         exchange = self.exchange
         exchange.reader = exchange.get_stream if overlap else main
@@ -816,8 +784,8 @@ class Nvfp4Training:
                 main.wait_event(exchange.sent[tile - 2])
             dest = slice(tile % 2 * TILE, (tile % 2 + 1) * TILE)
             if self.recompute_fc1:
-                rx, rxsf = self.tile_recomp_gather.run(full_record.fc1_a, full_record.fc1_sfa, slot)
-                fc1_g = self.gemms[TILE, 2 * self.i, self.h]
+                rx, rxsf = self.tile_recomp_gather.run(self.recomp_x_ptrs, slot, self.run_base, tile)
+                fc1_g = self.recomp_fc1_gemm
                 fc1_g.direct(
                     mma_operand(rx),
                     fc1_fwd_bank,

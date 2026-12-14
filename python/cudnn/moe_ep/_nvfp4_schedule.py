@@ -5,6 +5,7 @@
 
 from contextlib import contextmanager
 from ctypes import c_uint64
+import threading
 from weakref import finalize
 
 import cutlass
@@ -39,26 +40,60 @@ _SET_PREDICATE = b"""
 """
 
 
+_STREAM_LOCK = threading.Lock()
+_NON_POOL_STREAMS: dict[int, list[cuda.CUstream]] = {}
+_PREDICATE_MODULES: dict[int, tuple] = {}
+
+
+def acquire_non_pool_stream(device) -> tuple[cuda.CUstream, torch.cuda.ExternalStream]:
+    """Acquire a dedicated non-pool CUstream recycled across plan lifetimes.
+
+    PyTorch's CUDACachingAllocator tracks raw stream handles across allocations
+    and synchronizes them on ``torch.cuda.empty_cache()``. Recycling instead of
+    calling ``cuStreamDestroy`` prevents dangling stream handles in the allocator.
+    """
+    dev = torch.device(device)
+    dev_idx = torch.cuda.current_device() if dev.index is None else int(dev.index)
+    with _STREAM_LOCK:
+        free = _NON_POOL_STREAMS.get(dev_idx)
+        if free:
+            raw = free.pop()
+            return raw, torch.cuda.ExternalStream(int(raw), device=device)
+    with torch.cuda.device(device):
+        (raw,) = _result(cuda.cuStreamCreate(cuda.CUstream_flags.CU_STREAM_NON_BLOCKING))
+    return raw, torch.cuda.ExternalStream(int(raw), device=device)
+
+
+def release_non_pool_stream(device, raw_stream: cuda.CUstream) -> None:
+    """Return a dedicated non-pool CUstream to the per-device free list."""
+    dev = torch.device(device)
+    dev_idx = torch.cuda.current_device() if dev.index is None else int(dev.index)
+    with _STREAM_LOCK:
+        _NON_POOL_STREAMS.setdefault(dev_idx, []).append(raw_stream)
+
+
 class RouteConditions:
     def __init__(self, device):
-        (module,) = _result(cuda.cuModuleLoadData(_SET_PREDICATE))
-        try:
-            (self.setter,) = _result(cuda.cuModuleGetFunction(module, b"set_predicate"))
-            (self.context,) = _result(cuda.cuCtxGetCurrent())
-            (self.raw_stream,) = _result(cuda.cuStreamCreate(cuda.CUstream_flags.CU_STREAM_NON_BLOCKING))
-        except Exception:
-            _result(cuda.cuModuleUnload(module))
-            raise
-        self._release = finalize(self, self._destroy, device, self.raw_stream, module)
-        self.stream = torch.cuda.ExternalStream(int(self.raw_stream), device=device)
-
-    @staticmethod
-    def _destroy(device, stream, module):
         with torch.cuda.device(device):
-            try:
-                _result(cuda.cuStreamDestroy(stream))
-            finally:
-                _result(cuda.cuModuleUnload(module))
+            (self.context,) = _result(cuda.cuCtxGetCurrent())
+            ctx_key = int(self.context)
+            with _STREAM_LOCK:
+                cached = _PREDICATE_MODULES.get(ctx_key)
+            if cached is None:
+                (module,) = _result(cuda.cuModuleLoadData(_SET_PREDICATE))
+                try:
+                    (setter,) = _result(cuda.cuModuleGetFunction(module, b"set_predicate"))
+                except Exception:
+                    _result(cuda.cuModuleUnload(module))
+                    raise
+                with _STREAM_LOCK:
+                    cached = _PREDICATE_MODULES.setdefault(ctx_key, (module, setter))
+                if cached[0] is not module:
+                    _result(cuda.cuModuleUnload(module))
+            self.setter = cached[1]
+            self.raw_stream, self.stream = acquire_non_pool_stream(device)
+        self._release = finalize(self, release_non_pool_stream, device, self.raw_stream)
+        self._release.atexit = False
 
     @contextmanager
     def while_true(self, predicate):

@@ -119,7 +119,7 @@ class BackwardWindow:
         self.recomp_pack_a = None
         if self.recompute_fc1:
             self.recomp_gather = GatherSwizzleX(h, rows, device, indirect_k=state.k if state.compact_fc1_a else 0)
-            self.recomp_gemm = state.gemms[256, 2 * i, h]
+            self.recomp_gemm = state.recomp_fc1_gemm
             self.recomp_direct = self.recomp_gemm.compile_dgrad(state.topology.experts_per_rank, 2 * i, h, tiles, live=state.bounded_groups)
             self.recomp_pre = torch.empty((1, rows, 2 * i), dtype=torch.float32, device=device).permute(1, 2, 0)
             if self.activation is not None:
@@ -127,6 +127,7 @@ class BackwardWindow:
                     i,
                     rows,
                     state.path.gate_up_clamp,
+                    state.write_window,
                     rht_wgrad=state.path.rht_wgrad,
                     rht_sign_mask=state.path.rht_sign_mask,
                 )
@@ -161,8 +162,6 @@ class BackwardWindow:
         experts,
         width,
         *,
-        full_record=None,
-        full_out=None,
         fc1_fwd_bank=None,
         fc1_fwd_sf=None,
         fc1_interleaved=False,
@@ -241,7 +240,7 @@ class BackwardWindow:
             slots_g = record.route_slots[group * rows : (group + 1) * rows]
             pre_source = state.read_window.external
             if self.recompute_fc1:
-                rx, rxsf = self.recomp_gather.run(full_record.fc1_a, full_record.fc1_sfa, slots_g)
+                rx, rxsf = self.recomp_gather.run(state.recomp_x_ptrs, slots_g, base, offset)
                 self.recomp_direct(
                     mma_operand(rx),
                     fc1_fwd_bank,
@@ -265,8 +264,7 @@ class BackwardWindow:
                         state.recomp_alpha,
                         state.recomp_fc1_norm,
                         norm[path.a_wgrad_norm],
-                        full_out.fc2_a,
-                        full_out.fc2_sfa,
+                        state.write_window.external,
                         base if state.bounded_groups else state.recomp_bounds,
                         offset,
                     )
@@ -289,8 +287,6 @@ class BackwardWindow:
                     recomp_alpha=state.recomp_alpha if self.recompute_fc1 else None,
                     recomp_fc1_norm=state.recomp_fc1_norm if self.recompute_fc1 else None,
                     a_norm=norm[path.a_wgrad_norm] if self.recompute_fc1 else None,
-                    fc2_a=full_out.fc2_a if self.recompute_fc1 else None,
-                    fc2_sfa=full_out.fc2_sfa if self.recompute_fc1 else None,
                     interleaved_pre=fc1_interleaved,
                     grouped_b=state.grouped[1].b if state.fused_recomp_grouped else None,
                     group_ends=state.group_ends if state.fused_recomp_grouped else None,

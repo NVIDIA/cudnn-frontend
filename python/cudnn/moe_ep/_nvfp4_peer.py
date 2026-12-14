@@ -280,11 +280,6 @@ class PeerKernels:
 
 
 class TileExchange:
-    @staticmethod
-    def _destroy_stream(device, stream):
-        with torch.cuda.device(device):
-            _result(cuda.cuStreamDestroy(stream))
-
     def __init__(self, state):
         t, h, k = state.max_tokens, state.h, state.k
         kernel = PeerKernels(t, h, k)
@@ -318,13 +313,17 @@ class TileExchange:
         ]
         self.mma_ready = [torch.cuda.Event() for _ in range(state.rows // 256)]
         # Pooled handles can alias the caller's capture stream after pool
-        # wraparound. The child graph needs two distinct, owned handles.
+        # wraparound. The child graph needs two distinct, owned non-pool handles
+        # that are recycled instead of destroyed so PyTorch's caching allocator
+        # never synchronizes a destroyed ExternalStream.
+        from ._nvfp4_schedule import acquire_non_pool_stream, release_non_pool_stream
+
         with torch.cuda.device(state.device), ExitStack() as cleanup:
             streams = []
             for _ in range(2):
-                (raw,) = _result(cuda.cuStreamCreate(cuda.CUstream_flags.CU_STREAM_NON_BLOCKING))
-                cleanup.callback(TileExchange._destroy_stream, state.device, raw)
-                streams.append(torch.cuda.ExternalStream(int(raw), device=state.device))
+                raw, ext = acquire_non_pool_stream(state.device)
+                cleanup.callback(release_non_pool_stream, state.device, raw)
+                streams.append(ext)
             self.get_stream, self.put_stream = streams
             self._release = finalize(self, cleanup.pop_all().close)
             self._release.atexit = False

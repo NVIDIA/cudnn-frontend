@@ -10,42 +10,173 @@ import weakref
 import torch
 
 from ._types import (
+    BlockScaledTensor,
     MoeEpNvfp4BackwardWeights,
     MoeEpNvfp4ForwardWeights,
     MoeEpNvfp4FusedForwardWeights,
     MoeEpTrainingBackwardOutputs,
     MoeEpTrainingForwardOutputs,
 )
+from ._validation import _tensor_byte_range
 
-# Guard caller-supplied mutable forward_record buffers against overlapping microbatches
-# and post-overwrite replay on retained autograd graphs.
-_IN_FLIGHT_RECORDS: dict[int, weakref.ReferenceType] = {}
-_RECORD_GENERATIONS: dict[int, int] = {}
-
-
-def _acquire_record_lease(rec, owner_token) -> int:
-    key = id(rec)
-    live_ref = _IN_FLIGHT_RECORDS.get(key)
-    if live_ref is not None and live_ref() is not None:
-        raise RuntimeError(
-            "forward_record is already owned by an unfinished nvfp4_moe_ep_apply forward; "
-            "complete backward before reusing it or pass forward_record=None for an independent tape"
-        )
-    gen = _RECORD_GENERATIONS.get(key, 0) + 1
-    _RECORD_GENERATIONS[key] = gen
-    _IN_FLIGHT_RECORDS[key] = weakref.ref(owner_token)
-    return gen
-
-
-def _release_record_lease(rec, owner_token) -> None:
-    key = id(rec)
-    live_ref = _IN_FLIGHT_RECORDS.get(key)
-    if live_ref is not None and live_ref() is owner_token:
-        _IN_FLIGHT_RECORDS.pop(key, None)
+# Guard caller-supplied mutable forward_record storage spans against overlapping
+# microbatches (including shallow dataclass copies / shared views) and against
+# post-overwrite replay on retained autograd graphs.
+_LIVE_TOKENS: list[weakref.ReferenceType[_LeaseToken]] = []
 
 
 class _LeaseToken:
-    __slots__ = ("__weakref__",)
+    __slots__ = ("spans", "active", "overwritten", "__weakref__")
+
+    def __init__(self, spans: tuple[tuple[tuple[str, int], int, int], ...]):
+        self.spans = spans
+        self.active = True
+        self.overwritten = False
+
+
+def _record_spans(rec: MoeEpTrainingForwardOutputs) -> tuple[tuple[tuple[str, int], int, int], ...]:
+    spans = []
+    for f in fields(MoeEpTrainingForwardOutputs):
+        t = getattr(rec, f.name)
+        if isinstance(t, torch.Tensor) and t.numel() > 0:
+            start, end = _tensor_byte_range(t)
+            dev_key = (t.device.type, -1 if t.device.index is None else int(t.device.index))
+            spans.append((dev_key, start, end))
+    return tuple(spans)
+
+
+def _spans_overlap(
+    spans_a: tuple[tuple[tuple[str, int], int, int], ...],
+    spans_b: tuple[tuple[tuple[str, int], int, int], ...],
+) -> bool:
+    for dev_a, start_a, end_a in spans_a:
+        for dev_b, start_b, end_b in spans_b:
+            if dev_a == dev_b and start_a < end_b and start_b < end_a:
+                return True
+    return False
+
+
+def _acquire_record_lease(rec: MoeEpTrainingForwardOutputs) -> _LeaseToken:
+    spans = _record_spans(rec)
+    live_refs = []
+    overlapping_inactive: list[_LeaseToken] = []
+    for ref in _LIVE_TOKENS:
+        tok = ref()
+        if tok is None:
+            continue
+        live_refs.append(ref)
+        if _spans_overlap(spans, tok.spans):
+            if tok.active:
+                _LIVE_TOKENS[:] = live_refs
+                raise RuntimeError(
+                    "forward_record storage is already owned by an unfinished nvfp4_moe_ep_apply forward; "
+                    "complete backward before reusing it or pass forward_record=None for an independent tape"
+                )
+            overlapping_inactive.append(tok)
+    for tok in overlapping_inactive:
+        tok.overwritten = True
+    token = _LeaseToken(spans)
+    live_refs.append(weakref.ref(token))
+    _LIVE_TOKENS[:] = live_refs
+    return token
+
+
+def _release_record_lease(token: _LeaseToken | None) -> None:
+    if token is not None:
+        token.active = False
+
+
+def _construct_validated(cls, values: dict):
+    obj = object.__new__(cls)
+    for k, v in values.items():
+        object.__setattr__(obj, k, v)
+    return obj
+
+
+def _pack_bst(bst: BlockScaledTensor, saved: list[torch.Tensor]):
+    data_idx = len(saved)
+    saved.append(bst.data)
+    scale_idx = len(saved)
+    saved.append(bst.scale)
+    return (data_idx, scale_idx, bst.format, bst.logical_shape, bst.axis)
+
+
+def _unpack_bst(meta, saved_tensors) -> BlockScaledTensor:
+    data_idx, scale_idx, fmt, logical_shape, axis = meta
+    return BlockScaledTensor(saved_tensors[data_idx], saved_tensors[scale_idx], fmt, logical_shape, axis)
+
+
+def _pack_forward_record(rec: MoeEpTrainingForwardOutputs, saved: list[torch.Tensor]):
+    meta = []
+    for f in fields(MoeEpTrainingForwardOutputs):
+        val = getattr(rec, f.name)
+        if val is None:
+            meta.append((f.name, None))
+        else:
+            meta.append((f.name, len(saved)))
+            saved.append(val)
+    return tuple(meta)
+
+
+def _unpack_forward_record(meta, saved_tensors) -> MoeEpTrainingForwardOutputs:
+    return MoeEpTrainingForwardOutputs(**{name: (None if idx is None else saved_tensors[idx]) for name, idx in meta})
+
+
+def _pack_backward_weights(bw: MoeEpNvfp4BackwardWeights, saved: list[torch.Tensor]):
+    def pack_norm(v):
+        if isinstance(v, torch.Tensor):
+            idx = len(saved)
+            saved.append(v)
+            return ("tensor", idx)
+        return ("scalar", v)
+
+    return (
+        _pack_bst(bw.w1_transpose, saved),
+        _pack_bst(bw.w2_transpose, saved),
+        pack_norm(bw.w1_norm),
+        pack_norm(bw.w2_norm),
+    )
+
+
+def _unpack_backward_weights(meta, saved_tensors) -> MoeEpNvfp4BackwardWeights:
+    w1_meta, w2_meta, n1_meta, n2_meta = meta
+    return _construct_validated(
+        MoeEpNvfp4BackwardWeights,
+        {
+            "w1_transpose": _unpack_bst(w1_meta, saved_tensors),
+            "w2_transpose": _unpack_bst(w2_meta, saved_tensors),
+            "w1_norm": saved_tensors[n1_meta[1]] if n1_meta[0] == "tensor" else n1_meta[1],
+            "w2_norm": saved_tensors[n2_meta[1]] if n2_meta[0] == "tensor" else n2_meta[1],
+        },
+    )
+
+
+def _pack_forward_weights(fw: MoeEpNvfp4ForwardWeights | MoeEpNvfp4FusedForwardWeights, saved: list[torch.Tensor]):
+    if isinstance(fw, MoeEpNvfp4FusedForwardWeights):
+        items = []
+        for f in fields(MoeEpNvfp4FusedForwardWeights):
+            items.append((f.name, len(saved)))
+            saved.append(getattr(fw, f.name))
+        return ("fused", tuple(items))
+    if isinstance(fw, MoeEpNvfp4ForwardWeights):
+        scales = []
+        for name in ("input_norm", "fc1_norm_const", "fc31_alpha", "fc2_alpha"):
+            scales.append((name, len(saved)))
+            saved.append(getattr(fw, name))
+        return ("logical", _pack_bst(fw.fc1, saved), _pack_bst(fw.fc2, saved), tuple(scales))
+    raise TypeError(f"unsupported NVFP4 forward_weights type {type(fw).__name__}")
+
+
+def _unpack_forward_weights(meta, saved_tensors):
+    if meta is None:
+        return None
+    if meta[0] == "fused":
+        return _construct_validated(MoeEpNvfp4FusedForwardWeights, {name: saved_tensors[idx] for name, idx in meta[1]})
+    _, fc1_meta, fc2_meta, scales = meta
+    values = {"fc1": _unpack_bst(fc1_meta, saved_tensors), "fc2": _unpack_bst(fc2_meta, saved_tensors)}
+    for name, idx in scales:
+        values[name] = saved_tensors[idx]
+    return _construct_validated(MoeEpNvfp4ForwardWeights, values)
 
 
 def _alloc_bundle(reqs, cls, device):
@@ -99,23 +230,20 @@ class MoeEpNvfp4Function(torch.autograd.Function):
             )
 
         caller_record = forward_record is not None
-        lease_token = _LeaseToken() if caller_record else None
-        rec_gen = _acquire_record_lease(forward_record, lease_token) if caller_record else 0
+        lease_token = _acquire_record_lease(forward_record) if caller_record else None
         rec = _alloc_bundle(reqs, MoeEpTrainingForwardOutputs, device) if not caller_record else forward_record
         try:
             y = op.training_forward(x.detach(), topk_idx, topk_weights.detach(), weights=forward_weights, out=rec)
         except Exception:
-            if caller_record:
-                _release_record_lease(forward_record, lease_token)
+            _release_record_lease(lease_token)
             raise
 
+        saved: list[torch.Tensor] = [topk_idx, topk_weights]
+        ctx.rec_meta = _pack_forward_record(rec, saved)
+        ctx.bw_meta = _pack_backward_weights(backward_weights, saved)
+        ctx.fw_meta = _pack_forward_weights(forward_weights, saved) if op.config.data_path.recompute_fc1 else None
         ctx.op = op
-        ctx.forward_weights = forward_weights
-        ctx.backward_weights = backward_weights
-        ctx.rec = rec
-        ctx.caller_record = caller_record
         ctx.lease_token = lease_token
-        ctx.rec_gen = rec_gen
         ctx.backward_out = backward_out
         ctx.reuse_backward_out = backward_out is not None
         ctx.overlap = overlap
@@ -130,18 +258,21 @@ class MoeEpNvfp4Function(torch.autograd.Function):
         ctx.w2_dtype = w2_master.dtype
         ctx.w1_shape = tuple(w1_master.shape)
         ctx.w2_shape = tuple(w2_master.shape)
-        ctx.save_for_backward(topk_idx, topk_weights)
-        return y.clone() if forward_record is not None else y
+        ctx.save_for_backward(*saved)
+        return y.clone() if caller_record else y
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
-        if ctx.caller_record:
-            if _RECORD_GENERATIONS.get(id(ctx.rec)) != ctx.rec_gen:
-                raise RuntimeError(
-                    "forward_record was overwritten by a later nvfp4_moe_ep_apply forward before this backward executed; "
-                    "pass forward_record=None when overlapping microbatches or retaining autograd graphs"
-                )
-        topk_idx, topk_weights = ctx.saved_tensors
+        if ctx.lease_token is not None and ctx.lease_token.overwritten:
+            raise RuntimeError(
+                "forward_record storage was overwritten by a later nvfp4_moe_ep_apply forward before this backward executed; "
+                "pass forward_record=None when overlapping microbatches or retaining autograd graphs"
+            )
+        saved_tensors = ctx.saved_tensors
+        topk_idx, topk_weights = saved_tensors[0], saved_tensors[1]
+        rec = _unpack_forward_record(ctx.rec_meta, saved_tensors)
+        backward_weights = _unpack_backward_weights(ctx.bw_meta, saved_tensors)
+        forward_weights = _unpack_forward_weights(ctx.fw_meta, saved_tensors)
         op = ctx.op
         device = grad_output.device
         reqs = op._training_requirements
@@ -160,8 +291,8 @@ class MoeEpNvfp4Function(torch.autograd.Function):
                 dy,
                 topk_idx,
                 topk_weights.detach(),
-                weights=ctx.backward_weights,
-                forward_record=ctx.rec,
+                weights=backward_weights,
+                forward_record=rec,
                 out=out,
                 overlap=ctx.overlap,
                 dw1=dw1,
@@ -169,11 +300,10 @@ class MoeEpNvfp4Function(torch.autograd.Function):
                 accumulate_wgrad=ctx.accumulate_wgrad if use_main_grad else False,
                 rng_seed=ctx.rng_seed,
                 rng_offset=ctx.rng_offset,
-                forward_weights=ctx.forward_weights if op.config.data_path.recompute_fc1 else None,
+                forward_weights=forward_weights,
             )
         finally:
-            if ctx.caller_record:
-                _release_record_lease(ctx.rec, ctx.lease_token)
+            _release_record_lease(ctx.lease_token)
 
         grad_w1 = None if use_main_grad else dw1.to(dtype=ctx.w1_dtype)
         grad_w2 = None if use_main_grad else dw2.to(dtype=ctx.w2_dtype)

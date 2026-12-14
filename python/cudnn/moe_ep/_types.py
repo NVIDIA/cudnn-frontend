@@ -645,13 +645,14 @@ class MoeEpNvfp4BackwardWeights:
 
     def __post_init__(self):
         dev = self.w1_transpose.device
-        capturing = torch.cuda.is_current_stream_capturing() if dev.type == "cuda" else False
         for name in ("w1_norm", "w2_norm"):
             val = getattr(self, name)
             if isinstance(val, torch.Tensor):
                 if val.dtype != torch.float32 or val.device != dev or val.numel() != 1:
                     raise ValueError(f"{name} tensor must be a 1-element float32 tensor on {dev}")
-                if not capturing and not bool((torch.isfinite(val) & (val > 0)).all()):
+                if dev.type == "cuda":
+                    torch._assert_async((torch.isfinite(val) & (val > 0)).all(), f"{name} must contain a finite positive FP32 scale")
+                elif not bool((torch.isfinite(val) & (val > 0)).all()):
                     raise ValueError(f"{name} must contain a finite positive FP32 scale")
             else:
                 object.__setattr__(self, name, positive_fp32(val, name))

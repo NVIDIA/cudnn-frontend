@@ -479,6 +479,8 @@ class DualPack:
         self.padded_inner = ((width // 2) + 127) // 128 * 128
         self.data_field = bindings.names.index(data_name)
         self.scale_field = bindings.names.index(sf_name)
+        self.fc2_a_field = bindings.names.index("fc2_a") if self.local_pre else -1
+        self.fc2_sfa_field = bindings.names.index("fc2_sfa") if self.local_pre else -1
         self.dtype = cutlass.BFloat16 if dtype == torch.bfloat16 else cutlass.Float32
         self.vector = 8 if dtype == torch.bfloat16 else 4
         blocks = (width + 63) // 64
@@ -515,8 +517,6 @@ class DualPack:
                 flat(cutlass.Float32, cute.sym_int(), align=4) if self.local_pre else None,
                 flat(cutlass.Float32, cute.sym_int(), align=4) if self.local_pre else None,
                 flat(cutlass.Float32, 1, align=4) if self.local_pre else None,
-                flat(cutlass.Int64, cute.sym_int(), align=16) if self.local_pre else None,
-                flat(cutlass.Uint8, cute.sym_int(), align=16) if self.local_pre else None,
                 cutlass.Int32(0),
                 flat(cutlass.Int64, cute.sym_int(), align=16) if self.fused_grouped_a else None,
                 flat(cutlass.Uint8, cute.sym_int(), align=16) if self.fused_grouped_a else None,
@@ -565,8 +565,6 @@ class DualPack:
         recomp_alpha,
         recomp_fc1_norm,
         a_norm,
-        fc2_a,
-        fc2_sfa,
         interleaved_pre: cutlass.Int32,
         grouped_b_data,
         grouped_b_sf,
@@ -714,8 +712,10 @@ class DualPack:
                     a_scale_u8 = a_scale_e4m3.bitcast(cutlass.Uint8)
                     g_tile = tile_base + rb // 16
                     at_a = (g_tile * inner + ch) * 16 + rb % 16
-                    fc2_a[at_a] = a_packed
-                    fc2_sfa[at_a] = a_scale_u8
+                    fc2_a_ptr = cute.make_ptr(cutlass.Int64, table[self.fc2_a_field], cute.AddressSpace.gmem)
+                    fc2_sfa_ptr = cute.make_ptr(cutlass.Uint8, table[self.fc2_sfa_field], cute.AddressSpace.gmem)
+                    cute.arch.store(fc2_a_ptr + at_a, a_packed)
+                    cute.arch.store(fc2_sfa_ptr + at_a, a_scale_u8)
                     if cutlass.const_expr(self.fused_grouped_a):
                         e_a = recomp_experts[rb // 16].to(cutlass.Int32)
                         start_a = cutlass.Int32(0)
@@ -765,8 +765,6 @@ class DualPack:
         recomp_alpha,
         recomp_fc1_norm,
         a_norm,
-        fc2_a,
-        fc2_sfa,
         interleaved_pre: cutlass.Int32,
         grouped_b_data,
         grouped_b_sf,
@@ -791,8 +789,6 @@ class DualPack:
             recomp_alpha,
             recomp_fc1_norm,
             a_norm,
-            fc2_a,
-            fc2_sfa,
             interleaved_pre,
             grouped_b_data,
             grouped_b_sf,
@@ -818,8 +814,6 @@ class DualPack:
         recomp_alpha=None,
         recomp_fc1_norm=None,
         a_norm=None,
-        fc2_a=None,
-        fc2_sfa=None,
         interleaved_pre: bool = False,
         grouped_b=None,
         group_ends=None,
@@ -843,8 +837,6 @@ class DualPack:
             recomp_alpha if self.local_pre else None,
             recomp_fc1_norm if self.local_pre else None,
             a_norm.view(1) if self.local_pre else None,
-            fc2_a.view(torch.int64).view(-1) if self.local_pre else None,
-            fc2_sfa.view(torch.uint8).view(-1) if self.local_pre else None,
             1 if (self.local_pre and interleaved_pre) else 0,
             grouped_b.data.view(torch.int64).view(-1) if self.fused_grouped_a else None,
             grouped_b.sf.view(torch.uint8).view(-1) if self.fused_grouped_a else None,
@@ -1267,21 +1259,24 @@ class GatherSwizzleX:
 
         self.fn = cute.compile(
             self,
-            flat(cutlass.Int64, cute.sym_int(), align=16),
-            flat(cutlass.Float8E4M3FN, cute.sym_int(), align=16),
+            flat(cutlass.Int64, 2, align=8),
             flat(cutlass.Int64, rows, align=8),
             flat(cutlass.Int64, rows * self.groups, align=16),
             flat(cutlass.Float8E4M3FN, self.sf.numel(), align=16),
+            flat(cutlass.Int64, cute.sym_int(), align=8),
             cutlass.Int32(0),
             make_fake_stream(use_tvm_ffi_env_stream=False),
             options="--enable-tvm-ffi",
         )
 
     @cute.kernel
-    def kernel(self, src_x, src_sf, slots, dst_x, dst_sf, base_row: cutlass.Int32):
+    def kernel(self, src_ptrs, slots, dst_x, dst_sf, base, tile_offset: cutlass.Int32):
         gid = cute.arch.block_idx()[0] * 256 + cute.arch.thread_idx()[0]
         total = self.rows * self.groups
         step = cute.arch.grid_dim()[0] * 256
+        src_x = cute.make_ptr(cutlass.Int64, src_ptrs[0], cute.AddressSpace.gmem)
+        src_sf = cute.make_ptr(cutlass.Uint8, src_ptrs[1], cute.AddressSpace.gmem)
+        base_row = (base[0] + cutlass.Int64(tile_offset)) * cutlass.Int64(256)
         while gid < total:
             row = gid // self.groups
             grp = gid - row * self.groups
@@ -1289,12 +1284,10 @@ class GatherSwizzleX:
             word = cutlass.Int64(0)
             scale = cutlass.Float8E4M3FN(0.0)
             if slot >= cutlass.Int64(0):
-                src_row = (
-                    (slot // cutlass.Int64(self.indirect_k)) if cutlass.const_expr(self.indirect_k > 0) else (cutlass.Int64(base_row) + cutlass.Int64(row))
-                )
+                src_row = (slot // cutlass.Int64(self.indirect_k)) if cutlass.const_expr(self.indirect_k > 0) else (base_row + cutlass.Int64(row))
                 src_idx = src_row * cutlass.Int64(self.groups) + cutlass.Int64(grp)
-                word = src_x[src_idx]
-                scale = src_sf[src_idx]
+                word = cute.arch.load(src_x + src_idx, cutlass.Int64)
+                scale = cute.arch.load(src_sf + src_idx, cutlass.Uint8).bitcast(cutlass.Float8E4M3FN)
             dst_x[gid] = word
             sf_block = (row // 128) * self.sf_blocks + grp // 4
             dst_sf[sf_block * 512 + (row % 32) * 16 + ((row % 128) // 32) * 4 + (grp % 4)] = scale
@@ -1303,18 +1296,18 @@ class GatherSwizzleX:
     kernel.set_name_prefix("cudnn")
 
     @cute.jit
-    def __call__(self, src_x, src_sf, slots, dst_x, dst_sf, base_row: cutlass.Int32, stream: cuda.CUstream):
+    def __call__(self, src_ptrs, slots, dst_x, dst_sf, base, tile_offset: cutlass.Int32, stream: cuda.CUstream):
         grid_x = min(1024, (self.rows * self.groups + 255) // 256)
-        self.kernel(src_x, src_sf, slots, dst_x, dst_sf, base_row).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
+        self.kernel(src_ptrs, slots, dst_x, dst_sf, base, tile_offset).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
 
-    def run(self, src_x, src_sf, slots, base_row: int = 0):
+    def run(self, src_ptrs, slots, base, tile_offset: int = 0):
         self.fn(
-            src_x.view(torch.int64).view(-1),
-            src_sf.view(-1),
+            src_ptrs,
             slots,
             self.payload.view(torch.int64).view(-1),
             self.sf.view(-1),
-            base_row,
+            base.reshape(-1),
+            tile_offset,
             cuda.CUstream(torch.cuda.current_stream().cuda_stream),
         )
         return self.payload, self.sf
@@ -1323,12 +1316,14 @@ class GatherSwizzleX:
 class RecomputePreScaleAndPackA:
     """In-place scale recomputed FC1 preactivations by fc31_alpha and emit token-axis fc2_a / fc2_sfa directly."""
 
-    def __init__(self, inner, rows, limit, *, rht_wgrad: bool = False, rht_sign_mask: int = DEFAULT_RHT_SIGN_MASK):
+    def __init__(self, inner, rows, limit, bindings, *, rht_wgrad: bool = False, rht_sign_mask: int = DEFAULT_RHT_SIGN_MASK):
         self.inner = inner
         self.rows = rows
         self.limit = limit
         self.rht_wgrad = rht_wgrad
         self.rht_sign_mask = rht_sign_mask
+        self.fc2_a_field = bindings.names.index("fc2_a")
+        self.fc2_sfa_field = bindings.names.index("fc2_sfa")
 
         def flat(dt, size, align=16):
             return make_fake_compact_tensor(dt, (size,), stride_order=(0,), assumed_align=align)
@@ -1342,8 +1337,7 @@ class RecomputePreScaleAndPackA:
             flat(cutlass.Float32, cute.sym_int(), align=4),
             flat(cutlass.Float32, cute.sym_int(), align=4),
             flat(cutlass.Float32, 1, align=4),
-            flat(cutlass.Int64, cute.sym_int()),
-            flat(cutlass.Uint8, cute.sym_int()),
+            flat(cutlass.Int64, bindings.count, align=8),
             flat(cutlass.Int64, 2, align=8),
             cutlass.Int32(0),
             make_fake_stream(use_tvm_ffi_env_stream=False),
@@ -1351,7 +1345,7 @@ class RecomputePreScaleAndPackA:
         )
 
     @cute.kernel
-    def kernel(self, pre, prob, slots, experts, alpha, fc1_norm, norm, fc2_a, fc2_sfa, base, offset: cutlass.Int32):
+    def kernel(self, pre, prob, slots, experts, alpha, fc1_norm, norm, table, base, offset: cutlass.Int32):
         # 128 threads/CTA process [16 rows x 128 inner cols] (both gate and up halves).
         rb, cb, _ = cute.arch.block_idx()
         tid = cute.arch.thread_idx()[0]
@@ -1401,18 +1395,20 @@ class RecomputePreScaleAndPackA:
                     vals[j] = sm[j * 132 + tid]
                 packed, scale = _encode_block(vals, norm[0], rht=self.rht_wgrad, rht_sign_mask=self.rht_sign_mask)
                 at = ((tile_base + tile_idx) * self.inner + ch) * 16 + rb % 16
-                fc2_a[at] = packed
-                fc2_sfa[at] = scale.bitcast(cutlass.Uint8)
+                fc2_a_ptr = cute.make_ptr(cutlass.Int64, table[self.fc2_a_field], cute.AddressSpace.gmem)
+                fc2_sfa_ptr = cute.make_ptr(cutlass.Uint8, table[self.fc2_sfa_field], cute.AddressSpace.gmem)
+                cute.arch.store(fc2_a_ptr + at, packed)
+                cute.arch.store(fc2_sfa_ptr + at, scale.bitcast(cutlass.Uint8))
 
     kernel.set_name_prefix("cudnn")
 
     @cute.jit
-    def __call__(self, pre, prob, slots, experts, alpha, fc1_norm, norm, fc2_a, fc2_sfa, base, offset: cutlass.Int32, stream: cuda.CUstream):
-        self.kernel(pre, prob, slots, experts, alpha, fc1_norm, norm, fc2_a, fc2_sfa, base, offset).launch(
+    def __call__(self, pre, prob, slots, experts, alpha, fc1_norm, norm, table, base, offset: cutlass.Int32, stream: cuda.CUstream):
+        self.kernel(pre, prob, slots, experts, alpha, fc1_norm, norm, table, base, offset).launch(
             grid=(self.rows // 16, (self.inner + 127) // 128, 1), block=(128, 1, 1), stream=stream
         )
 
-    def run(self, pre, prob, slots, experts, alpha, fc1_norm, norm, fc2_a, fc2_sfa, base, offset):
+    def run(self, pre, prob, slots, experts, alpha, fc1_norm, norm, table, base, offset):
         self.fn(
             pre.view(-1),
             prob,
@@ -1421,8 +1417,7 @@ class RecomputePreScaleAndPackA:
             alpha,
             fc1_norm,
             norm.view(1),
-            fc2_a.view(torch.int64).view(-1),
-            fc2_sfa.view(torch.uint8).view(-1),
+            table,
             base.reshape(-1),
             offset,
             cuda.CUstream(torch.cuda.current_stream().cuda_stream),
