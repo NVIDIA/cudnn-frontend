@@ -28,7 +28,7 @@ def test_dense_pitch_is_checked_at_admission(monkeypatch, engine, cc, d, dv):
     from cudnn.frost import buffers
 
     monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
-    monkeypatch.setattr(buffers, "_cutedsl_compiler_version", lambda: None)
+    monkeypatch.setattr(buffers, "cutedsl_compiler_version", lambda: None)
     assert _decline_reason(monkeypatch, engine=engine, cc=cc, d=d, d_v=dv, hq=1) is None
     reason = _decline_reason(monkeypatch, engine=engine, cc=cc, d=d, d_v=dv, hq=1, stride_fn={"q": _padded_sequence_pitch})
     assert reason is not None and "16-byte outer pitches" in reason, reason

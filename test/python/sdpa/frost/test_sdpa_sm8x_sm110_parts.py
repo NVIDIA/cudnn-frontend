@@ -22,7 +22,7 @@ A100, GA10X = native_sm80.SMEM_OPTIN_BYTES[(8, 0)], native_sm80.SMEM_OPTIN_BYTES
 @pytest.fixture(autouse=True)
 def _dsl_compiler_is_not_read(monkeypatch):
     """These tests read the architecture tables: the compiler the installed DSL is bound to does not decide them."""
-    monkeypatch.setattr(buffers, "_cutedsl_compiler_version", lambda: None)
+    monkeypatch.setattr(buffers, "cutedsl_compiler_version", lambda: None)
 
 
 def _fwd_facts(**over):
