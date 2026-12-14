@@ -1,0 +1,724 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""PyTorch entry points for fused SM100+ NVFP4 training operations.
+
+* :func:`rmsnorm_rht_nvfp4_quantize_forward` — fused RMSNorm (+ optional
+  residual add and ``rstd`` save) + optional 16-point RHT + rowwise or dual
+  NVFP4 quantization.
+* :func:`swiglu_nvfp4_quantize_forward` — fused SwiGLU forward directly into
+  rowwise (+ optional colwise) NVFP4 with optional RHT.
+* :func:`swiglu_nvfp4_quantize_backward` — fused SwiGLU backward directly into
+  rowwise (+ optional colwise) NVFP4 with optional hardware SR and RHT.
+* :func:`nvfp4_adamw_step_forward` — single-pass fused FP32 AdamW update + 2D
+  16x16 NVFP4 weight quantization emitting bitwise-consistent ``W`` and
+  ``W^T`` plus optional ``next_amax`` for delayed scaling.
+"""
+
+from __future__ import annotations
+
+from contextlib import nullcontext
+from typing import Any
+
+from cudnn._tupledict import TupleDict
+from cudnn.frost.buffers import cutedsl_requirement_error
+
+from .api import (
+    _CUDA_GRID_YZ_MAX,
+    _as_custream,
+    _check_sm100_or_newer,
+    _round_up,
+    _stream_ctx,
+    _torch,
+    _validate_encode_scale,
+    _view_packed_from_i64,
+)
+
+_dsl_error = cutedsl_requirement_error("NVFP4 fused training operations", require_installed=True)
+if _dsl_error is not None:
+    raise ImportError(_dsl_error)
+
+_FUSED_KERNELS_MOD: Any = None
+
+
+def _fused_kernels():
+    global _FUSED_KERNELS_MOD
+    if _FUSED_KERNELS_MOD is None:
+        from . import fused_kernels as mod
+
+        _FUSED_KERNELS_MOD = mod
+    return _FUSED_KERNELS_MOD
+
+
+def _supported_dtypes(torch):
+    return (torch.bfloat16, torch.float16, torch.float32)
+
+
+def _validate_cuda_2d(tensor, *, name: str, torch, device=None, dtype=None):
+    if not isinstance(tensor, torch.Tensor) or tensor.device.type != "cuda":
+        raise TypeError(f"{name} must be a CUDA torch.Tensor")
+    if device is not None and tensor.device != device:
+        raise ValueError(f"{name} must be on device {device}; got {tensor.device}")
+    if dtype is not None:
+        if tensor.dtype != dtype:
+            raise ValueError(f"{name} must have dtype {dtype}; got {tensor.dtype}")
+    elif tensor.dtype not in _supported_dtypes(torch):
+        raise ValueError(f"{name} supports bf16/fp16/fp32; got {tensor.dtype}")
+    if tensor.ndim != 2:
+        raise ValueError(f"{name} must be 2D; got shape {tuple(tensor.shape)}")
+    if not tensor.is_contiguous():
+        raise ValueError(f"{name} must be C-contiguous")
+    if tensor.data_ptr() % 16 != 0:
+        raise ValueError(f"{name} pointer must be 16-byte aligned; got 0x{tensor.data_ptr():x}")
+
+
+def _validate_out_packed(buf, *, name: str, expected_shape: tuple[int, ...], device, torch):
+    if not isinstance(buf, torch.Tensor) or buf.device != device:
+        raise ValueError(f"{name} must be a torch.Tensor on {device}")
+    fp4_dtype = getattr(torch, "float4_e2m1fn_x2", None)
+    valid_dtypes = (torch.uint8, fp4_dtype) if fp4_dtype is not None else (torch.uint8,)
+    if buf.dtype not in valid_dtypes:
+        raise ValueError(f"{name} must have dtype uint8 or float4_e2m1fn_x2; got {buf.dtype}")
+    if tuple(buf.shape) != expected_shape:
+        raise ValueError(f"{name} must have shape {expected_shape}; got {tuple(buf.shape)}")
+    if not buf.is_contiguous():
+        raise ValueError(f"{name} must be C-contiguous")
+    if buf.data_ptr() % 8 != 0:
+        raise ValueError(f"{name} pointer must be 8-byte aligned; got 0x{buf.data_ptr():x}")
+    return buf.view(torch.int64).view(-1)
+
+
+def _validate_out_scales(buf, *, name: str, expected_shape: tuple[int, ...], device, torch, needs_pad_zero: bool):
+    if not isinstance(buf, torch.Tensor) or buf.device != device:
+        raise ValueError(f"{name} must be a torch.Tensor on {device}")
+    if buf.dtype not in (torch.float8_e4m3fn, torch.uint8):
+        raise ValueError(f"{name} must have dtype float8_e4m3fn or uint8; got {buf.dtype}")
+    if tuple(buf.shape) != expected_shape:
+        raise ValueError(f"{name} must have shape {expected_shape}; got {tuple(buf.shape)}")
+    if not buf.is_contiguous():
+        raise ValueError(f"{name} must be C-contiguous")
+    flat = buf.view(torch.float8_e4m3fn).view(-1)
+    if needs_pad_zero:
+        flat.zero_()
+    return flat
+
+
+def rmsnorm_rht_nvfp4_quantize_forward(
+    input_tensor,
+    weight,
+    encode_scale=None,
+    *,
+    eps: float = 1e-5,
+    rht: bool = True,
+    rht_sign_mask: int = 0xB4D2,
+    stochastic_rounding: bool = False,
+    rng_seed: int = 0,
+    rng_offset: int = 0,
+    swizzle_scales: bool = True,
+    return_colwise: bool = False,
+    return_rstd: bool = False,
+    rht_row: bool | None = None,
+    rht_col: bool | None = None,
+    residual=None,
+    stream=None,
+) -> TupleDict:
+    """Fused SM100+ RMSNorm (+ optional residual add and ``rstd``) + optional 16-pt RHT + NVFP4 quantization.
+
+    When ``encode_scale`` is ``None``, defaults to a unit global scale ``1.0``
+    (suitable for normalized unit-variance activations or delayed scaling where
+    the caller passes ``encode_scale`` derived from the previous step's amax).
+    """
+    torch = _torch()
+    _validate_cuda_2d(input_tensor, name="input_tensor", torch=torch)
+    device = input_tensor.device
+    m, k = input_tensor.shape
+    if m <= 0 or k <= 0 or k % 16 != 0:
+        raise ValueError(f"rmsnorm_rht_nvfp4_quantize_forward requires M > 0 and K > 0 divisible by 16; got {(m, k)}")
+    if eps < 0.0:
+        raise ValueError(f"eps must be >= 0; got {eps}")
+
+    if not isinstance(weight, torch.Tensor) or weight.device != device or weight.dtype != input_tensor.dtype:
+        raise ValueError(f"weight must be a {input_tensor.dtype} tensor on {device}")
+    if weight.shape != (k,) or not weight.is_contiguous() or weight.data_ptr() % 16 != 0:
+        raise ValueError(f"weight must be contiguous 16-byte-aligned shape ({k},); got {tuple(weight.shape)}")
+
+    has_residual = residual is not None
+    if has_residual:
+        _validate_cuda_2d(residual, name="residual", torch=torch, device=device, dtype=input_tensor.dtype)
+        if residual.shape != input_tensor.shape:
+            raise ValueError(f"residual must match input shape {tuple(input_tensor.shape)}; got {tuple(residual.shape)}")
+
+    arch = _check_sm100_or_newer(device)
+    same_dev = device.index == torch.cuda.current_device()
+    use_env = stream is None
+    custream = None if use_env else _as_custream(stream)
+    sign_mask = int(rht_sign_mask) & 0xFFFF
+    seed_u32 = int(rng_seed) & 0xFFFFFFFF
+    off_u32 = int(rng_offset) & 0xFFFFFFFF
+
+    k_groups = k // 16
+    m_pad = _round_up(m, 128) if swizzle_scales else m
+    k_groups_pad = _round_up(k_groups, 4) if swizzle_scales else k_groups
+    sf_shape = (m_pad, k_groups_pad) if swizzle_scales else (m, k_groups)
+    alloc_sf = torch.empty if (not swizzle_scales or (m_pad == m and k_groups_pad == k_groups)) else torch.zeros
+
+    km = _fused_kernels()
+    dev_ctx = nullcontext() if same_dev else torch.cuda.device(device)
+
+    with dev_ctx, _stream_ctx(device, stream, custream):
+        enc = torch.ones((1,), dtype=torch.float32, device=device) if encode_scale is None else _validate_encode_scale(encode_scale, device)
+        dec = enc.reciprocal()
+        packed_i64 = torch.empty((m * k_groups,), device=device, dtype=torch.int64)
+        scale_flat = alloc_sf((sf_shape[0] * sf_shape[1],), device=device, dtype=torch.float8_e4m3fn)
+        out_res = torch.empty_like(input_tensor) if has_residual else None
+        rstd_out = torch.empty((m,), device=device, dtype=torch.float32) if return_rstd else None
+
+        if not return_colwise:
+            use_rht = rht if rht_row is None else bool(rht_row)
+            fn = km.compile_rmsnorm_rht_nvfp4(
+                torch_dtype=input_tensor.dtype,
+                rht=use_rht,
+                rht_sign_mask=sign_mask,
+                stochastic_rounding=stochastic_rounding,
+                swizzle_scales=swizzle_scales,
+                has_residual=has_residual,
+                return_rstd=return_rstd,
+                use_env_stream=use_env,
+                arch=arch,
+            )
+            args = (
+                input_tensor.view(-1),
+                weight.view(-1),
+                enc,
+                packed_i64,
+                scale_flat,
+                residual.view(-1) if has_residual else None,
+                out_res.view(-1) if has_residual else None,
+                rstd_out,
+                m,
+                k,
+                k_groups_pad,
+                float(eps),
+                seed_u32,
+                off_u32,
+                min(4096, m),
+            )
+            fn(*args) if use_env else fn(*args, custream)
+            out = TupleDict(
+                packed_tensor=_view_packed_from_i64(packed_i64, (m, k // 2)),
+                scale_tensor=scale_flat.view(sf_shape),
+                encode_scale=enc,
+                decode_scale=dec,
+            )
+            if return_rstd:
+                out["rstd"] = rstd_out
+            if has_residual:
+                out["residual_output"] = out_res
+            return out
+
+        tile_gy = (k + 63) // 64
+        if tile_gy > _CUDA_GRID_YZ_MAX:
+            raise ValueError(f"K={k} exceeds CUDA grid.y limit ({_CUDA_GRID_YZ_MAX * 64})")
+
+        use_rht_row = rht if rht_row is None else bool(rht_row)
+        use_rht_col = rht if rht_col is None else bool(rht_col)
+        m_groups = (m + 15) // 16
+        k_pad = _round_up(k, 128) if swizzle_scales else k
+        m_groups_pad = _round_up(m_groups, 4) if swizzle_scales else m_groups
+        csf_shape = (k_pad, m_groups_pad) if swizzle_scales else (k, m_groups)
+        alloc_csf = torch.empty if (not swizzle_scales or (k_pad == k and m_groups_pad == m_groups)) else torch.zeros
+        col_i64 = torch.empty((k * m_groups,), device=device, dtype=torch.int64)
+        col_sf_flat = alloc_csf((csf_shape[0] * csf_shape[1],), device=device, dtype=torch.float8_e4m3fn)
+        rstd_buf = rstd_out if return_rstd else torch.empty((m,), device=device, dtype=torch.float32)
+
+        fn = km.compile_rmsnorm_dual_nvfp4(
+            torch_dtype=input_tensor.dtype,
+            rht_row=use_rht_row,
+            rht_col=use_rht_col,
+            rht_sign_mask=sign_mask,
+            stochastic_rounding=stochastic_rounding,
+            swizzle_scales=swizzle_scales,
+            has_residual=has_residual,
+            use_env_stream=use_env,
+            arch=arch,
+        )
+        args = (
+            input_tensor.view(-1),
+            weight.view(-1),
+            enc,
+            packed_i64,
+            scale_flat,
+            col_i64,
+            col_sf_flat,
+            residual.view(-1) if has_residual else None,
+            out_res.view(-1) if has_residual else None,
+            rstd_buf,
+            m,
+            k,
+            m_groups_pad,
+            k_groups_pad,
+            float(eps),
+            seed_u32,
+            off_u32,
+            min(4096, m),
+            (m + 63) // 64,
+            tile_gy,
+        )
+        fn(*args) if use_env else fn(*args, custream)
+
+    out = TupleDict(
+        packed_tensor=_view_packed_from_i64(packed_i64, (m, k // 2)),
+        scale_tensor=scale_flat.view(sf_shape),
+        colwise_packed_tensor=_view_packed_from_i64(col_i64, (k, m_groups * 8)),
+        colwise_scale_tensor=col_sf_flat.view(csf_shape),
+        encode_scale=enc,
+        decode_scale=dec,
+    )
+    if return_rstd:
+        out["rstd"] = rstd_out
+    if has_residual:
+        out["residual_output"] = out_res
+    return out
+
+
+def swiglu_nvfp4_quantize_forward(
+    gate_up,
+    encode_scale=None,
+    *,
+    clamp_limit: float | None = None,
+    rht: bool = False,
+    rht_row: bool | None = None,
+    rht_col: bool | None = None,
+    rht_sign_mask: int = 0xB4D2,
+    return_colwise: bool = False,
+    swizzle_scales: bool = True,
+    stream=None,
+) -> TupleDict:
+    """Fused SM100+ SwiGLU forward ``[M, 2I] -> [M, I]`` directly into rowwise (+ optional colwise) NVFP4.
+
+    When ``encode_scale`` is ``None``, defaults to unit global scale ``1.0``
+    (or pass a caller-supplied ``encode_scale`` for delayed scaling).
+    """
+    torch = _torch()
+    _validate_cuda_2d(gate_up, name="gate_up", torch=torch)
+    m, two_i = gate_up.shape
+    if m <= 0 or two_i <= 0 or two_i % 32 != 0:
+        raise ValueError(f"swiglu_nvfp4_quantize_forward requires M > 0 and 2I > 0 divisible by 32; got {(m, two_i)}")
+    if clamp_limit is not None and float(clamp_limit) <= 0.0:
+        raise ValueError(f"clamp_limit must be > 0 when specified; got {clamp_limit}")
+
+    inner = two_i // 2
+    gy = (inner + 127) // 128
+    if gy > _CUDA_GRID_YZ_MAX:
+        raise ValueError(f"I={inner} exceeds CUDA grid.y limit ({_CUDA_GRID_YZ_MAX * 128})")
+
+    device = gate_up.device
+    arch = _check_sm100_or_newer(device)
+    same_dev = device.index == torch.cuda.current_device()
+    use_env = stream is None
+    custream = None if use_env else _as_custream(stream)
+    sign_mask = int(rht_sign_mask) & 0xFFFF
+    has_clamp = clamp_limit is not None
+    clamp_val = float(clamp_limit) if has_clamp else 0.0
+
+    i_groups = inner // 16
+    m_pad = _round_up(m, 128) if swizzle_scales else m
+    i_groups_pad = _round_up(i_groups, 4) if swizzle_scales else i_groups
+    sf_shape = (m_pad, i_groups_pad) if swizzle_scales else (m, i_groups)
+    alloc_sf = torch.empty if (not swizzle_scales or (m_pad == m and i_groups_pad == i_groups)) else torch.zeros
+
+    m_groups = (m + 15) // 16
+    inner_pad = _round_up(inner, 128) if swizzle_scales else inner
+    m_groups_pad = _round_up(m_groups, 4) if swizzle_scales else m_groups
+    csf_shape = (inner_pad, m_groups_pad) if swizzle_scales else (inner, m_groups)
+    alloc_csf = torch.empty if (not swizzle_scales or (inner_pad == inner and m_groups_pad == m_groups)) else torch.zeros
+
+    use_rht_row = rht if rht_row is None else bool(rht_row)
+    use_rht_col = rht if rht_col is None else bool(rht_col)
+    km = _fused_kernels()
+    dev_ctx = nullcontext() if same_dev else torch.cuda.device(device)
+
+    with dev_ctx, _stream_ctx(device, stream, custream):
+        enc = torch.ones((1,), dtype=torch.float32, device=device) if encode_scale is None else _validate_encode_scale(encode_scale, device)
+        dec = enc.reciprocal()
+        row_i64 = torch.empty((m * i_groups,), device=device, dtype=torch.int64)
+        row_sf_flat = alloc_sf((sf_shape[0] * sf_shape[1],), device=device, dtype=torch.float8_e4m3fn)
+        col_i64 = torch.empty((inner * m_groups,), device=device, dtype=torch.int64) if return_colwise else None
+        col_sf_flat = alloc_csf((csf_shape[0] * csf_shape[1],), device=device, dtype=torch.float8_e4m3fn) if return_colwise else None
+
+        fn = km.compile_swiglu_nvfp4(
+            torch_dtype=gate_up.dtype,
+            has_clamp=has_clamp,
+            rht_row=use_rht_row,
+            rht_col=use_rht_col,
+            rht_sign_mask=sign_mask,
+            return_colwise=return_colwise,
+            swizzle_scales=swizzle_scales,
+            use_env_stream=use_env,
+            arch=arch,
+        )
+        args = (
+            gate_up.view(-1),
+            enc,
+            row_i64,
+            row_sf_flat,
+            col_i64,
+            col_sf_flat,
+            m,
+            inner,
+            m_groups_pad,
+            i_groups_pad,
+            clamp_val,
+            m_groups,
+            gy,
+        )
+        fn(*args) if use_env else fn(*args, custream)
+
+    out = TupleDict(
+        packed_tensor=_view_packed_from_i64(row_i64, (m, inner // 2)),
+        scale_tensor=row_sf_flat.view(sf_shape),
+        encode_scale=enc,
+        decode_scale=dec,
+    )
+    if return_colwise:
+        out["colwise_packed_tensor"] = _view_packed_from_i64(col_i64, (inner, m_groups * 8))
+        out["colwise_scale_tensor"] = col_sf_flat.view(csf_shape)
+    return out
+
+
+def swiglu_nvfp4_quantize_backward(
+    gate_up,
+    grad_act,
+    encode_scale=None,
+    *,
+    clamp_limit: float | None = None,
+    stochastic_rounding: bool = False,
+    rht: bool = False,
+    rht_row: bool | None = None,
+    rht_col: bool | None = None,
+    rht_sign_mask: int = 0xB4D2,
+    return_colwise: bool = True,
+    rng_seed: int = 0,
+    rng_offset: int = 0,
+    swizzle_scales: bool = True,
+    stream=None,
+) -> TupleDict:
+    """Fused SM100+ SwiGLU backward ``([M, 2I], [M, I]) -> dGU [M, 2I]`` directly into NVFP4 with SR & RHT."""
+    torch = _torch()
+    _validate_cuda_2d(gate_up, name="gate_up", torch=torch)
+    m, two_i = gate_up.shape
+    if m <= 0 or two_i <= 0 or two_i % 32 != 0:
+        raise ValueError(f"swiglu_nvfp4_quantize_backward requires M > 0 and 2I > 0 divisible by 32; got {(m, two_i)}")
+    inner = two_i // 2
+    _validate_cuda_2d(grad_act, name="grad_act", torch=torch, device=gate_up.device, dtype=gate_up.dtype)
+    if grad_act.shape != (m, inner):
+        raise ValueError(f"grad_act must have shape ({m}, {inner}); got {tuple(grad_act.shape)}")
+    if clamp_limit is not None and float(clamp_limit) <= 0.0:
+        raise ValueError(f"clamp_limit must be > 0 when specified; got {clamp_limit}")
+
+    gy = (inner + 127) // 128
+    if gy > _CUDA_GRID_YZ_MAX:
+        raise ValueError(f"I={inner} exceeds CUDA grid.y limit ({_CUDA_GRID_YZ_MAX * 128})")
+
+    device = gate_up.device
+    arch = _check_sm100_or_newer(device)
+    same_dev = device.index == torch.cuda.current_device()
+    use_env = stream is None
+    custream = None if use_env else _as_custream(stream)
+    sign_mask = int(rht_sign_mask) & 0xFFFF
+    seed_u32 = int(rng_seed) & 0xFFFFFFFF
+    off_u32 = int(rng_offset) & 0xFFFFFFFF
+    has_clamp = clamp_limit is not None
+    clamp_val = float(clamp_limit) if has_clamp else 0.0
+
+    dgu_groups = two_i // 16
+    m_pad = _round_up(m, 128) if swizzle_scales else m
+    dgu_groups_pad = _round_up(dgu_groups, 4) if swizzle_scales else dgu_groups
+    sf_shape = (m_pad, dgu_groups_pad) if swizzle_scales else (m, dgu_groups)
+    alloc_sf = torch.empty if (not swizzle_scales or (m_pad == m and dgu_groups_pad == dgu_groups)) else torch.zeros
+
+    m_groups = (m + 15) // 16
+    two_i_pad = _round_up(two_i, 128) if swizzle_scales else two_i
+    m_groups_pad = _round_up(m_groups, 4) if swizzle_scales else m_groups
+    csf_shape = (two_i_pad, m_groups_pad) if swizzle_scales else (two_i, m_groups)
+    alloc_csf = torch.empty if (not swizzle_scales or (two_i_pad == two_i and m_groups_pad == m_groups)) else torch.zeros
+
+    use_rht_row = rht if rht_row is None else bool(rht_row)
+    use_rht_col = rht if rht_col is None else bool(rht_col)
+    km = _fused_kernels()
+    dev_ctx = nullcontext() if same_dev else torch.cuda.device(device)
+
+    with dev_ctx, _stream_ctx(device, stream, custream):
+        enc = torch.ones((1,), dtype=torch.float32, device=device) if encode_scale is None else _validate_encode_scale(encode_scale, device)
+        dec = enc.reciprocal()
+        row_i64 = torch.empty((m * dgu_groups,), device=device, dtype=torch.int64)
+        row_sf_flat = alloc_sf((sf_shape[0] * sf_shape[1],), device=device, dtype=torch.float8_e4m3fn)
+        col_i64 = torch.empty((two_i * m_groups,), device=device, dtype=torch.int64) if return_colwise else None
+        col_sf_flat = alloc_csf((csf_shape[0] * csf_shape[1],), device=device, dtype=torch.float8_e4m3fn) if return_colwise else None
+
+        fn = km.compile_swiglu_bwd_nvfp4(
+            torch_dtype=gate_up.dtype,
+            has_clamp=has_clamp,
+            stochastic_rounding=stochastic_rounding,
+            rht_row=use_rht_row,
+            rht_col=use_rht_col,
+            rht_sign_mask=sign_mask,
+            return_colwise=return_colwise,
+            swizzle_scales=swizzle_scales,
+            use_env_stream=use_env,
+            arch=arch,
+        )
+        args = (
+            gate_up.view(-1),
+            grad_act.view(-1),
+            enc,
+            row_i64,
+            row_sf_flat,
+            col_i64,
+            col_sf_flat,
+            m,
+            inner,
+            m_groups_pad,
+            dgu_groups_pad,
+            clamp_val,
+            seed_u32,
+            off_u32,
+            m_groups,
+            gy,
+        )
+        fn(*args) if use_env else fn(*args, custream)
+
+    out = TupleDict(
+        packed_tensor=_view_packed_from_i64(row_i64, (m, two_i // 2)),
+        scale_tensor=row_sf_flat.view(sf_shape),
+        encode_scale=enc,
+        decode_scale=dec,
+    )
+    if return_colwise:
+        out["colwise_packed_tensor"] = _view_packed_from_i64(col_i64, (two_i, m_groups * 8))
+        out["colwise_scale_tensor"] = col_sf_flat.view(csf_shape)
+    return out
+
+
+def nvfp4_adamw_step_forward(
+    weight,
+    grad,
+    exp_avg,
+    exp_avg_sq,
+    encode_scale,
+    *,
+    lr: float = 1e-4,
+    beta1: float = 0.9,
+    beta2: float = 0.999,
+    eps: float = 1e-8,
+    weight_decay: float = 0.01,
+    step: int = 1,
+    grad_scale: float = 1.0,
+    return_transpose: bool = True,
+    swizzle_scales: bool = True,
+    swizzle_transpose_scales: bool | None = None,
+    gate_up_interleave: bool = False,
+    collect_amax: bool = True,
+    out_w_packed=None,
+    out_w_scales=None,
+    out_wt_packed=None,
+    out_wt_scales=None,
+    out_amax=None,
+    stream=None,
+) -> TupleDict:
+    """Single-pass fused FP32 AdamW update + 2D 16x16 NVFP4 weight quantization (``W``, ``W^T``, ``next_amax``).
+
+    Updates ``weight``, ``exp_avg``, and ``exp_avg_sq`` in-place and emits
+    bitwise-consistent 2D 16x16 block-scaled NVFP4 ``W`` and ``W^T`` in one HBM
+    pass. Optional ``out_*`` buffers enable zero-allocation CUDA Graph replay.
+    """
+    torch = _torch()
+    for name, t in (("weight", weight), ("exp_avg", exp_avg), ("exp_avg_sq", exp_avg_sq)):
+        if not isinstance(t, torch.Tensor) or t.device.type != "cuda" or t.dtype != torch.float32 or not t.is_contiguous():
+            raise ValueError(f"{name} must be a contiguous FP32 CUDA tensor")
+        if t.data_ptr() % 16 != 0:
+            raise ValueError(f"{name} pointer must be 16-byte aligned; got 0x{t.data_ptr():x}")
+    if weight.ndim not in (2, 3):
+        raise ValueError(f"expected 2D [N,K] or 3D [E,N,K] weight; got shape {tuple(weight.shape)}")
+    device = weight.device
+    if exp_avg.device != device or exp_avg_sq.device != device:
+        raise ValueError(f"exp_avg and exp_avg_sq must be on {device}")
+    if exp_avg.shape != weight.shape or exp_avg_sq.shape != weight.shape:
+        raise ValueError("exp_avg and exp_avg_sq must match weight shape")
+
+    if not isinstance(grad, torch.Tensor) or grad.device != device or grad.shape != weight.shape:
+        raise ValueError(f"grad must match weight shape {tuple(weight.shape)} on {device}")
+    if grad.dtype not in _supported_dtypes(torch):
+        raise ValueError(f"grad supports fp32/bf16/fp16; got {grad.dtype}")
+    if not grad.is_contiguous():
+        raise ValueError("grad must be C-contiguous")
+    grad_align = 16 if grad.dtype == torch.float32 else 8
+    if grad.data_ptr() % grad_align != 0:
+        raise ValueError(f"grad pointer must be {grad_align}-byte aligned; got 0x{grad.data_ptr():x}")
+
+    if step < 1:
+        raise ValueError(f"step must be >= 1; got {step}")
+    if not (0.0 <= beta1 < 1.0) or not (0.0 <= beta2 < 1.0):
+        raise ValueError(f"beta1 and beta2 must be in [0, 1); got beta1={beta1}, beta2={beta2}")
+    if eps < 0.0:
+        raise ValueError(f"eps must be >= 0; got {eps}")
+
+    is_2d = weight.ndim == 2
+    if is_2d:
+        e = 1
+        n, k = weight.shape
+    else:
+        e, n, k = weight.shape
+    if e <= 0 or n <= 0 or k <= 0 or n % 16 != 0 or k % 16 != 0:
+        raise ValueError(f"nvfp4_adamw_step_forward requires E > 0 and N, K divisible by 16; got {(e, n, k)}")
+    if gate_up_interleave and n % 32 != 0:
+        raise ValueError(f"gate_up_interleave=True requires N divisible by 32; got N={n}")
+
+    gx, gy = (n + 63) // 64, (k + 63) // 64
+    if gy > _CUDA_GRID_YZ_MAX or e > _CUDA_GRID_YZ_MAX:
+        raise ValueError(f"weight shape {(e, n, k)} exceeds CUDA grid y/z limits ({_CUDA_GRID_YZ_MAX})")
+
+    swz_wt = swizzle_scales if swizzle_transpose_scales is None else bool(swizzle_transpose_scales)
+    arch = _check_sm100_or_newer(device)
+    same_dev = device.index == torch.cuda.current_device()
+    use_env = stream is None
+    custream = None if use_env else _as_custream(stream)
+
+    n_groups = n // 16
+    k_groups = k // 16
+    n_pad = _round_up(n, 128) if swizzle_scales else n
+    k_groups_pad = _round_up(k_groups, 4) if swizzle_scales else k_groups
+    k_pad = _round_up(k, 128) if swz_wt else k
+    n_groups_pad = _round_up(n_groups, 4) if swz_wt else n_groups
+
+    w_packed_shape = (n, k // 2) if is_2d else (e, n, k // 2)
+    w_sf_shape = ((n_pad, k_groups_pad) if swizzle_scales else (n, k_groups)) if is_2d else ((e, n_pad, k_groups_pad) if swizzle_scales else (e, n, k_groups))
+    wt_packed_shape = (k, n // 2) if is_2d else (e, k, n // 2)
+    wt_sf_shape = ((k_pad, n_groups_pad) if swz_wt else (k, n_groups)) if is_2d else ((e, k_pad, n_groups_pad) if swz_wt else (e, k, n_groups))
+
+    w_needs_zero = swizzle_scales and (n_pad != n or k_groups_pad != k_groups)
+    wt_needs_zero = swz_wt and (k_pad != k or n_groups_pad != n_groups)
+    w_sf_stride_e = (n_pad * k_groups_pad) if swizzle_scales else (n * k_groups)
+    wt_sf_stride_e = ((k_pad * n_groups_pad) if swz_wt else (k * n_groups)) if return_transpose else 0
+
+    bc1 = 1.0 - (beta1**step)
+    bc2 = 1.0 - (beta2**step)
+    step_size = float(lr) / bc1
+    bc2_inv = 1.0 / bc2
+    wd_factor = 1.0 - float(lr) * float(weight_decay)
+
+    km = _fused_kernels()
+    dev_ctx = nullcontext() if same_dev else torch.cuda.device(device)
+
+    with dev_ctx, _stream_ctx(device, stream, custream):
+        enc = _validate_encode_scale(encode_scale, device)
+        dec = enc.reciprocal()
+
+        if out_w_packed is None:
+            w_i64 = torch.empty((e * n * k_groups,), device=device, dtype=torch.int64)
+            w_packed_out = _view_packed_from_i64(w_i64, w_packed_shape)
+        else:
+            w_i64 = _validate_out_packed(out_w_packed, name="out_w_packed", expected_shape=w_packed_shape, device=device, torch=torch)
+            w_packed_out = out_w_packed
+
+        if out_w_scales is None:
+            alloc_w = torch.zeros if w_needs_zero else torch.empty
+            w_sf_flat = alloc_w((e * w_sf_stride_e,), device=device, dtype=torch.float8_e4m3fn)
+            w_scale_out = w_sf_flat.view(w_sf_shape)
+        else:
+            w_sf_flat = _validate_out_scales(
+                out_w_scales, name="out_w_scales", expected_shape=w_sf_shape, device=device, torch=torch, needs_pad_zero=w_needs_zero
+            )
+            w_scale_out = out_w_scales
+
+        wt_i64 = None
+        wt_sf_flat = None
+        wt_packed_out = None
+        wt_scale_out = None
+        if return_transpose:
+            if out_wt_packed is None:
+                wt_i64 = torch.empty((e * k * n_groups,), device=device, dtype=torch.int64)
+                wt_packed_out = _view_packed_from_i64(wt_i64, wt_packed_shape)
+            else:
+                wt_i64 = _validate_out_packed(out_wt_packed, name="out_wt_packed", expected_shape=wt_packed_shape, device=device, torch=torch)
+                wt_packed_out = out_wt_packed
+
+            if out_wt_scales is None:
+                alloc_wt = torch.zeros if wt_needs_zero else torch.empty
+                wt_sf_flat = alloc_wt((e * wt_sf_stride_e,), device=device, dtype=torch.float8_e4m3fn)
+                wt_scale_out = wt_sf_flat.view(wt_sf_shape)
+            else:
+                wt_sf_flat = _validate_out_scales(
+                    out_wt_scales, name="out_wt_scales", expected_shape=wt_sf_shape, device=device, torch=torch, needs_pad_zero=wt_needs_zero
+                )
+                wt_scale_out = out_wt_scales
+
+        amax_buf = None
+        if collect_amax:
+            if out_amax is None:
+                amax_buf = torch.zeros((1,), dtype=torch.float32, device=device)
+            else:
+                if not isinstance(out_amax, torch.Tensor) or out_amax.device != device or out_amax.dtype != torch.float32:
+                    raise ValueError(f"out_amax must be a float32 CUDA tensor on {device}")
+                if out_amax.numel() != 1 or not out_amax.is_contiguous():
+                    raise ValueError(f"out_amax must be a contiguous 1-element tensor; got shape {tuple(out_amax.shape)}")
+                amax_buf = out_amax.view(1)
+                amax_buf.zero_()
+
+        fn = km.compile_fused_adamw_weight_2d(
+            grad_torch_dtype=grad.dtype,
+            return_transpose=return_transpose,
+            swizzle_w_scales=swizzle_scales,
+            swizzle_wt_scales=swz_wt,
+            gate_up_interleave=gate_up_interleave,
+            collect_amax=collect_amax,
+            use_env_stream=use_env,
+            arch=arch,
+        )
+        args = (
+            weight.view(-1),
+            grad.view(-1),
+            exp_avg.view(-1),
+            exp_avg_sq.view(-1),
+            enc,
+            w_i64,
+            w_sf_flat,
+            wt_i64,
+            wt_sf_flat,
+            amax_buf,
+            n,
+            k,
+            n_groups_pad,
+            k_groups_pad,
+            w_sf_stride_e,
+            wt_sf_stride_e,
+            float(beta1),
+            float(1.0 - beta1),
+            float(beta2),
+            float(1.0 - beta2),
+            float(step_size),
+            float(bc2_inv),
+            float(wd_factor),
+            float(eps),
+            float(grad_scale),
+            gx,
+            gy,
+            e,
+        )
+        fn(*args) if use_env else fn(*args, custream)
+
+    res = TupleDict(packed_tensor=w_packed_out, scale_tensor=w_scale_out, encode_scale=enc, decode_scale=dec)
+    if return_transpose:
+        res["transposed_packed_tensor"] = wt_packed_out
+        res["transposed_scale_tensor"] = wt_scale_out
+    if collect_amax:
+        res["next_amax"] = amax_buf
+    return res
+
+
+__all__ = [
+    "nvfp4_adamw_step_forward",
+    "rmsnorm_rht_nvfp4_quantize_forward",
+    "swiglu_nvfp4_quantize_backward",
+    "swiglu_nvfp4_quantize_forward",
+]

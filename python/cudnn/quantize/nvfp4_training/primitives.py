@@ -391,3 +391,33 @@ def scale_index_f8_128x4(row: Int64, group: Int64, groups_per_row_padded: Int64)
     """F8_128x4 swizzled byte offset for logical [row, group]."""
     scale_block = (row >> Int64(7)) * (groups_per_row_padded >> Int64(2)) + (group >> Int64(2))
     return scale_block * Int64(512) + (row & Int64(31)) * Int64(16) + ((row & Int64(127)) >> Int64(5)) * Int64(4) + (group & Int64(3))
+
+
+@cute.jit
+def swiglu_fwd_scalar(g: Float32, u: Float32, has_clamp: cutlass.Constexpr, limit: Float32) -> Float32:
+    """SwiGLU forward: ``silu(g) * u`` with optional clamp ``g <= limit, |u| <= limit``."""
+    if cutlass.const_expr(has_clamp):
+        g = cute.math.min(g, limit)
+        u = cute.math.max(cute.math.min(u, limit), -limit)
+    sig = cute.arch.rcp_approx(Float32(1.0) + cute.math.exp2(g * Float32(-1.4426950408889634), fastmath=True))
+    return (u * g) * sig
+
+
+@cute.jit
+def swiglu_bwd_scalar(g: Float32, u: Float32, da: Float32, has_clamp: cutlass.Constexpr, limit: Float32):
+    """SwiGLU backward: returns ``(dG, dU)`` matching :func:`swiglu_fwd_scalar`."""
+    gc = g
+    uc = u
+    if cutlass.const_expr(has_clamp):
+        gc = cute.math.min(g, limit)
+        uc = cute.math.max(cute.math.min(u, limit), -limit)
+    sig = cute.arch.rcp_approx(Float32(1.0) + cute.math.exp2(gc * Float32(-1.4426950408889634), fastmath=True))
+    silu = gc * sig
+    dg = (da * uc) * (sig + silu * (Float32(1.0) - sig))
+    du = da * silu
+    if cutlass.const_expr(has_clamp):
+        if g >= limit:
+            dg = Float32(0.0)
+        if cute.math.abs(u) >= limit:
+            du = Float32(0.0)
+    return dg, du
