@@ -150,18 +150,25 @@ def lpt_l2_launch(q_h, batch, q_tiles, heads_per_kv, seqlen_kv, kv_bytes_per_row
     )
 
 
+def _select_divisor(pred, a, b):
+    """``a`` where ``pred`` else ``b``, for two fast divisors: one divmod chain instead of both."""
+    picked = [arith.select(pred.ir_value(), x, y) for x, y in zip(cutlass.extract_mlir_values(a), cutlass.extract_mlir_values(b))]
+    return cutlass.new_from_mlir_values(a, picked)
+
+
 @cute.jit
 def lpt_l2_launch_coords(linear, q_h, batch, q_tiles, heads_per_kv, launch):
     """``lpt_l2_tile_coords`` over a host-computed ``LptL2Launch``: the same (Q tile, head, batch) for each ``linear``."""
     active_groups, num_blocks, tiles_per_blk, rank, group, last_rank, last_group = launch.fields
     n_kh = q_h // heads_per_kv
     block_idx, within_blk = divmod(linear, tiles_per_blk)
+    # The last block may hold fewer groups: pick its divisors, then decode once.
+    is_last = block_idx + cutlass.Int32(1) == num_blocks
     # in_rank lays out as (sub_head, kv_group), as in lpt_l2_tile_coords.
-    row_rank, in_rank = divmod(within_blk, rank)
-    sub_head, group_rank = divmod(in_rank, group)
-    if block_idx + cutlass.Int32(1) == num_blocks:
-        row_rank, in_rank = divmod(within_blk, last_rank)
-        sub_head, group_rank = divmod(in_rank, last_group)
+    row_rank, in_rank = divmod(within_blk, _select_divisor(is_last, last_rank, rank))
+    sub_head, group_rank = cutlass.Int32(0), in_rank
+    if cutlass.const_expr(heads_per_kv != 1):
+        sub_head, group_rank = divmod(in_rank, _select_divisor(is_last, last_group, group))
     kv_group = group_rank + block_idx * active_groups
     kv_head = kv_group % n_kh
     batch_idx = kv_group // n_kh

@@ -280,7 +280,9 @@ class SM90FusedMultiHeadAttentionForward:
         # A live row r of a square causal plan sees columns <= r < S_q == S_kv, so the KV-tail mask is implied; a
         # constant length lets the compiler fold it, and a runtime one needs it dropped here.
         causal_bounds_kv = self.square and self.mask_flags & MASK_CAUSAL and not (self.dense_q_lengths or self.dense_kv_lengths)
-        self.kv_tail_mask = MASK_NONE if causal_bounds_kv else MASK_PADDED
+        # S_kv a whole number of KV tiles leaves no column past the tail: the key says so (S_kv % KV_TILE).
+        self.kv_aligned = self.s_kv % self.KV_TILE == 0 and not self.dense_kv_lengths
+        self.kv_tail_mask = MASK_NONE if causal_bounds_kv or self.kv_aligned else MASK_PADDED
         # SMEM elements per tile; a compute warpgroup's O half is WG_ROWS x HEAD_V.
         self.q_tile_elems = self.Q_TILE * self.HEAD_QK
         self.k_tile_elems = self.KV_TILE * self.HEAD_QK
@@ -921,6 +923,9 @@ class SM90FusedMultiHeadAttentionForward:
         # under causal, by the diagonal of the CTA's last row.
         bounds = compute_kv_loop_bounds(q_base, q_len, kv_len, 0, self.mask_flags, self.KV_TILE, self.Q_TILE, bottom_right=self.kv_loop_bottom_right)
         iterations = cute.math.max(cutlass.Int32(0), bounds.right)
+        if cutlass.const_expr(self.square and not (self.dense_q_lengths or self.dense_kv_lengths)):
+            # A launched tile of a square plan has a row r < S_kv, so its KV range holds at least one tile.
+            iterations = cute.math.max(cutlass.Int32(1), bounds.right)
         if cutlass.const_expr(self.dense_q_lengths):
             # All roles skip the same empty work. Compute still owns the declared
             # output rows and writes O=0 / Stats=-inf without waiting on Q or KV.
@@ -1288,6 +1293,7 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
         h_kv=h_kv,
         q_rows_full=kernel.q_rows_full,
         square=kernel.square,
+        kv_aligned=kernel.kv_aligned,
         tma_orders=kernel.tma_orders,
         target=target,
         d_qk=d_qk,

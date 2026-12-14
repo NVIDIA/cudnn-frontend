@@ -328,7 +328,8 @@ class SM90FusedMultiHeadAttentionForward:
                         for row_half in cutlass.range_constexpr(2):
                             row = owned_row(local_tid, row_half)
                             token, subhead = (row // self.heads_per_tile + work.q_base, row % self.heads_per_tile)
-                            live = token < work.q_output_limit
+                            # Whole Q tiles launch no row past q_len.
+                            live = cutlass.Boolean(True) if cutlass.const_expr(self.q_rows_full) else token < work.q_output_limit
                             if live:
                                 q_head = work.head * self.heads_per_tile + subhead
                                 origin = cutlass.Int64(work.batch) * cutlass.Int64(lse.stride[0])
@@ -602,7 +603,9 @@ class SM90FusedMultiHeadAttentionForward:
         #   is implied;
         # - without causal or a left window and with whole Q tiles, only the first (KV-tail) tile is ever masked.
         causal_bounds_kv = self.square and self.mask_flags == MASK_CAUSAL and self.window_right == 0 and not (self.dense_q_lengths or self.dense_kv_lengths)
-        self.kv_tail_mask = MASK_NONE if self.runtime_s and causal_bounds_kv else MASK_PADDED
+        # S_kv a whole number of KV tiles leaves no column past the tail: the key says so (S_kv % KV_TILE).
+        self.kv_aligned = self.runtime_s and not self.dense_kv_lengths and self.s_kv % self.KV_TILE == 0
+        self.kv_tail_mask = MASK_NONE if self.runtime_s and (causal_bounds_kv or self.kv_aligned) else MASK_PADDED
         self.boundary_phases = not (self.runtime_s and self.mask_flags == MASK_NONE and self.q_rows_full)
         # Q_TILE == KV_TILE, so one Q_TILE x HEAD_TILE count sizes the Q, K and V/O
         # regions.
@@ -1177,7 +1180,16 @@ def compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, lse
         for stride, shape in ((q_stride, (b, h_q, s_q)), (k_stride, (b, h_kv, s_kv)), (v_stride, (b, h_kv, s_kv)), (o_stride, (b, h_q, s_q)))
     )
     traced = dict(
-        b=b, h_q=h_q, h_kv=h_kv, q_rows_full=kernel.q_rows_full, square=kernel.square, tma_orders=kernel.tma_orders, target=target, d_qk=d_qk, d_v=d_v
+        b=b,
+        h_q=h_q,
+        h_kv=h_kv,
+        q_rows_full=kernel.q_rows_full,
+        square=kernel.square,
+        kv_aligned=kernel.kv_aligned,
+        tma_orders=kernel.tma_orders,
+        target=target,
+        d_qk=d_qk,
+        d_v=d_v,
     )
     cache_key = template_key(globals(), traced, "compile")
     return compile_host(kernel, STORAGE_DTYPE, 64, 64, PARAMS.has_lse, False, cache_key, target)
