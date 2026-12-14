@@ -69,7 +69,7 @@ from ..tile_config import ConvTileConfig
 from .epilogue import get_epilogue_op
 from .sm100_common import (
     DEFAULT_CONFIG,
-    OperandLayout,
+    MNMajorOperandLayout,
     _ALLOCATOR_WARP_ID,
     _BITS_PER_BYTE,
     _EPI_REG_COUNT,
@@ -157,8 +157,8 @@ def _kernel(
     release_arg: cutlass.Int32,
     config: cutlass.Constexpr[ConvTileConfig],
     ab_dtype: cutlass.Constexpr[Type[Numeric]],
-    a_layout: cutlass.Constexpr[OperandLayout],
-    b_layout: cutlass.Constexpr[OperandLayout],
+    a_layout: cutlass.Constexpr[MNMajorOperandLayout],
+    b_layout: cutlass.Constexpr[MNMajorOperandLayout],
     epi_datapath: cutlass.Constexpr[_EpiDatapath],
     ab_stages: cutlass.Constexpr[int],
     split_k_slices: cutlass.Constexpr[int],
@@ -564,8 +564,8 @@ class _SplitKWgradKernel:
         reduction_per_stage = config.cta_tile_k(ab_dtype.width)  # reduction pixels per stage
         # A (dY) tiles the K-out channels; B (X) tiles the C-in channels, split
         # over the CTA group.
-        self.a_layout = OperandLayout(config.cta_tile_m, reduction_per_stage, ab_dtype.width)
-        self.b_layout = OperandLayout(
+        self.a_layout = MNMajorOperandLayout(config.cta_tile_m, reduction_per_stage, ab_dtype.width)
+        self.b_layout = MNMajorOperandLayout(
             config.cta_tile_n // config.cta_group,
             reduction_per_stage,
             ab_dtype.width,
@@ -723,8 +723,8 @@ def compile(
     device, target = build_target()
     smem_capacity_bytes = shared_memory_per_block_optin(device)
     reduction_per_stage = config.cta_tile_k(ab_dtype.width)
-    a_layout = OperandLayout(config.cta_tile_m, reduction_per_stage, ab_dtype.width)
-    b_layout = OperandLayout(
+    a_layout = MNMajorOperandLayout(config.cta_tile_m, reduction_per_stage, ab_dtype.width)
+    b_layout = MNMajorOperandLayout(
         config.cta_tile_n // config.cta_group,
         reduction_per_stage,
         ab_dtype.width,

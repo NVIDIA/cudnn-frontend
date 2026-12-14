@@ -38,7 +38,7 @@ from ..tile_config import ConvTileConfig
 from .epilogue import get_backward_epilogue_op, get_epilogue_op
 from .sm100_common import (
     DEFAULT_CONFIG,
-    OperandLayout,
+    MNMajorOperandLayout,
     _ALLOCATOR_WARP_ID,
     _EPI_REG_COUNT,
     _EPI_SYNC_BAR_ID,
@@ -98,7 +98,7 @@ def _kernel(
     config: cutlass.Constexpr[ConvTileConfig],
     ab_dtype: cutlass.Constexpr[Type[Numeric]],
     c_dtype: cutlass.Constexpr[Type[Numeric]],
-    b_layout: cutlass.Constexpr[OperandLayout],
+    b_layout: cutlass.Constexpr[MNMajorOperandLayout],
     epi_datapath: cutlass.Constexpr[_EpiDatapath],
     epilogue_op: cutlass.Constexpr[Callable[..., Any]],
     ab_stages: cutlass.Constexpr[int],
@@ -484,7 +484,7 @@ class _DgradKernel:
         self.epilogue = get_backward_epilogue_op(epilogue, attrs) if aux_dtype is not None else get_epilogue_op(epilogue, attrs)
         k_tile = config.cta_tile_k(ab_dtype.width)
         self.a_stage_bytes = config.cta_tile_m * config.cta_tile_k_bytes
-        self.b_layout = OperandLayout(
+        self.b_layout = MNMajorOperandLayout(
             config.cta_tile_n // config.cta_group,
             k_tile,
             ab_dtype.width,
@@ -618,7 +618,7 @@ def compile(
     smem_capacity_bytes = shared_memory_per_block_optin(device)
     k_tile = config.cta_tile_k(ab_dtype.width)
     a_stage_bytes = config.cta_tile_m * config.cta_tile_k_bytes
-    b_layout = OperandLayout(
+    b_layout = MNMajorOperandLayout(
         config.cta_tile_n // config.cta_group,
         k_tile,
         ab_dtype.width,

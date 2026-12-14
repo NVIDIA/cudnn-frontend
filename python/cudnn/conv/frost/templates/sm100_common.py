@@ -201,13 +201,12 @@ def _select_epi_datapath(
 
 
 @dataclass(frozen=True)
-class OperandLayout:
-    """A TMA box is (contiguous MN channels, reduction pixels), swizzled in bytes.
+class MNMajorOperandLayout:
+    """TMA and shared-memory layout for one MN-major tcgen05 operand.
 
-    Both tcgen05 operands are MN-major (``a_major``/``b_major`` = 1), so a
-    pipeline stage is a stack of whole swizzle TMA boxes: each TMA box is
-    ``tma_box_channels`` channels by ``reduction`` pixels, laid out so that the
-    channel axis of every pixel row is one contiguous, swizzled run.
+    The operand's ``a_major`` or ``b_major`` must be 1 (channels contiguous).
+    Each pipeline stage stacks whole TMA boxes of ``tma_box_channels`` channels
+    by ``reduction`` pixels, with one swizzled channel run per pixel.
     Channel counts that do not fill the last TMA box are padded up to it, which is
     why ``stage_bytes`` can exceed ``channels * reduction * bits / 8``.
 
@@ -318,8 +317,8 @@ def _align_up(value: int, alignment: int = _SMEM_ALIGNMENT) -> int:
 
 
 def _smem_bytes(
-    a_layout: OperandLayout | int,
-    b_layout: OperandLayout | int,
+    a_layout: MNMajorOperandLayout | int,
+    b_layout: MNMajorOperandLayout | int,
     epi_datapath: _EpiDatapath,
     c_dtype: Type[Numeric],
     num_ab_stages: int,
@@ -331,8 +330,8 @@ def _smem_bytes(
 
 
 def _select_ab_stages(
-    a_layout: OperandLayout | int,
-    b_layout: OperandLayout | int,
+    a_layout: MNMajorOperandLayout | int,
+    b_layout: MNMajorOperandLayout | int,
     epi_datapath: _EpiDatapath,
     c_dtype: Type[Numeric],
     smem_capacity_bytes: int,

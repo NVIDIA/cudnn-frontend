@@ -32,7 +32,7 @@ position t*r*s) dealt by the static persistent scheduler, so the compiled
 artifact does not depend on the shape it runs on.
 
 MN-major TMA boxes keep channels contiguous and pixels in the reduction axis.
-OperandLayout derives TMA boxes, SMEM capacity, descriptors and MMA offsets
+MNMajorOperandLayout derives TMA boxes, SMEM capacity, descriptors and MMA offsets
 from the same TMA-box geometry. TF32 uses the required 32-byte-atomic swizzle.
 Operand slots are released by MMA commit; every TMEM fragment participates in
 its release dependency; output slots drain bulk reads before reuse.
@@ -77,7 +77,7 @@ from ..tile_config import ConvTileConfig
 from .epilogue import get_epilogue_op
 from .sm100_common import (
     DEFAULT_CONFIG,
-    OperandLayout,
+    MNMajorOperandLayout,
     _ALLOCATOR_WARP_ID,
     _EPI_REG_COUNT,
     _EPI_SYNC_BAR_ID,
@@ -137,8 +137,8 @@ def _kernel(
     config: cutlass.Constexpr[ConvTileConfig],
     ab_dtype: cutlass.Constexpr[Type[Numeric]],
     c_dtype: cutlass.Constexpr[Type[Numeric]],
-    a_layout: cutlass.Constexpr[OperandLayout],
-    b_layout: cutlass.Constexpr[OperandLayout],
+    a_layout: cutlass.Constexpr[MNMajorOperandLayout],
+    b_layout: cutlass.Constexpr[MNMajorOperandLayout],
     epi_datapath: cutlass.Constexpr[_EpiDatapath],
     epilogue_op: cutlass.Constexpr[Callable[[Any], Any]],
     ab_stages: cutlass.Constexpr[int],
@@ -319,8 +319,7 @@ def _kernel(
             stride_byte_offset=b_layout.stride_bytes,
             layout=b_layout.descriptor_layout,
         )
-        # a_major/b_major = 1: both operands are MN-major (channels contiguous),
-        # the layout OperandLayout built. m_dim spans the whole 2-CTA group.
+        # Both major flags must match MNMajorOperandLayout. m_dim spans the whole 2-CTA group.
         mma_instr_desc = prims.Tcgen05InstrDesc.build(
             a_dtype=ab_dtype,
             b_dtype=ab_dtype,
@@ -560,11 +559,11 @@ class _WgradKernel:
         reduction_per_stage = config.cta_tile_k(ab_dtype.width)  # reduction pixels per stage
         # A (dY) tiles the K-out channels; B (X) tiles the C-in channels, split
         # over the CTA group.
-        self.a_layout = OperandLayout(config.cta_tile_m, reduction_per_stage, ab_dtype.width)
+        self.a_layout = MNMajorOperandLayout(config.cta_tile_m, reduction_per_stage, ab_dtype.width)
         # Keep X TMA boxes 128-byte aligned across tile widths and CTA groups: the
         # im2col descriptor takes its channels_per_pixel from this TMA box, and
         # every stage then starts on a 128 B (whole swizzle) boundary.
-        self.b_layout = OperandLayout(
+        self.b_layout = MNMajorOperandLayout(
             config.cta_tile_n // config.cta_group,
             reduction_per_stage,
             ab_dtype.width,
@@ -696,8 +695,8 @@ def compile(
     device, target = build_target()
     smem_capacity_bytes = shared_memory_per_block_optin(device)
     reduction_per_stage = config.cta_tile_k(ab_dtype.width)
-    a_layout = OperandLayout(config.cta_tile_m, reduction_per_stage, ab_dtype.width)
-    b_layout = OperandLayout(
+    a_layout = MNMajorOperandLayout(config.cta_tile_m, reduction_per_stage, ab_dtype.width)
+    b_layout = MNMajorOperandLayout(
         config.cta_tile_n // config.cta_group,
         reduction_per_stage,
         ab_dtype.width,

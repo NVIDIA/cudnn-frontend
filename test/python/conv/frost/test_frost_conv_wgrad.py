@@ -643,12 +643,12 @@ def test_frost_wgrad_rounding(monkeypatch, dtype):
 
 @requires_dense_cutedsl
 def test_frost_wgrad_operand_descriptor_swizzles():
-    from cudnn.conv.frost.templates.sm100_conv_wgrad import OperandLayout
+    from cudnn.conv.frost.templates.sm100_common import MNMajorOperandLayout
     from cutlass.experimental import primitives as prims
 
     for bits in (8, 16, 32):
         for channels in (16, 32, 48, 64, 96, 128, 256):
-            layout = OperandLayout(channels, 128 * 8 // bits, bits)
+            layout = MNMajorOperandLayout(channels, 128 * 8 // bits, bits)
             expected = (
                 prims.Tcgen05SmemSwizzle.SWIZZLE_128B_ATOM_32B
                 if bits == 32
