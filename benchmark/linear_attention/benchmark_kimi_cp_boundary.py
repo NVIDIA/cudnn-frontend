@@ -212,9 +212,14 @@ def step(xs, dy, plan, *, safe_gate=False, a_log=None, dt_bias=None):
         return 0
     _, s = kda_cp_forward(*xs, plan=plan, safe_gate=safe_gate, a_log=a_log, dt_bias=dt_bias)
     kda_cp_backward(dy, s)
+    saved_bytes = 0 if s.piece_transitions is None else s.piece_transitions.nbytes
     if plan.compact_pieces is not None:
-        return sum(m.nbytes for _, _, m in s.frames.values() if m is not None)
-    return 0 if s.piece_transitions is None else s.piece_transitions.nbytes
+        for frame in s.frames.values():
+            if len(frame) == 3 and frame[2] is not None:
+                saved_bytes += frame[2].nbytes
+            elif len(frame) == 1 and frame[0] is not None:
+                saved_bytes += frame[0].nbytes
+    return saved_bytes
 
 
 def main():
@@ -307,7 +312,8 @@ def benchmark(a, bounds, xs, dy):
             # Adaptive pieces may cut inside a different document.
             ex = plan.piece_exchange
             cuts = tuple(ex.cu.tolist()) if boundary is None and ex is not None else ()
-            local = (plan.strategy_for_heads(a.heads), middle.cu.numel() - 1 if middle else 0, runs, cuts)
+            compact_tag = type(plan.compact_pieces).__name__ if plan.compact_pieces is not None else ""
+            local = (plan.strategy_for_heads(a.heads), compact_tag, middle.cu.numel() - 1 if middle else 0, runs, cuts)
             keys = [None] * size
             dist.all_gather_object(keys, local)
             aliases[name] = seen.setdefault(tuple(keys), name)

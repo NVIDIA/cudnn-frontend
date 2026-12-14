@@ -151,14 +151,15 @@ def test_middle_pieces():
     from cudnn.linear_attention._kimi_cp_boundary import _middle_offsets, _middle_piece_count
 
     for tokens in (17, 1024, 2047, 4096, 8192, 131072):
-        for heads in (1, 16, 64, 128, 256):
+        for heads in (1, 16, 64, 96, 128, 256):
             for sms in (16, 64, 148):
                 count = _middle_piece_count(tokens, heads, sms)
-                assert count in (1, 2, 4, 8)
-                assert count <= max(1, min(tokens // 1024, sms // heads))
+                assert 1 <= count <= max(1, min(8, tokens // 1024, (2 * sms) // heads))
                 offsets = _middle_offsets(tokens, count)
                 assert len(offsets) == count + 1 and offsets[0] == 0 and offsets[-1] == tokens
                 assert all(a % 16 == 0 and a < b for a, b in zip(offsets, offsets[1:]))
+    assert _middle_piece_count(65536, 96, 148) == 3
+    assert _middle_piece_count(65536, 64, 148) == 4
     assert _middle_offsets(65, 4) == [0, 16, 32, 48, 65]
     assert _middle_offsets(17, 8) == [0, 16, 17]
 
@@ -613,6 +614,43 @@ def test_auto_distributed_replay(monkeypatch):
                 plan.close()
                 dist.all_reduce(passed, op=dist.ReduceOp.MIN)
                 assert passed.item(), "target document changed across packing, replay or upstream gradient strides"
+        # Exercise CrossingPieceExchange (slab >= 4096 with mixed local + multi-rank crossing doc):
+        # verify accuracy against baseline and reverse-order backward on a separate stream.
+        c_slab = 4096
+        c_bounds = torch.tensor([0, 1024, 2048, c_slab * size - 1024, c_slab * size], dtype=torch.int64)
+        c_xs = tuple(x.repeat(c_slab // len(q), *(1 for _ in x.shape[1:])) for x in (q, k, v, g, beta, dy))
+        c_plan = prepare_kda_cp(c_bounds, dist.group.WORLD)
+        c_ref_plan = _prepare_kda_cp(c_bounds, dist.group.WORLD, strategy="baseline")
+        try:
+            with _collective_checks(group):
+                assert c_plan.strategy == "pieces" and c_plan.compact_pieces is not None
+            c_ref_out, c_ref_saved = kda_cp_forward(*c_xs[:5], safe_gate=False, plan=c_ref_plan)
+            c_ref = (c_ref_out, *kda_cp_backward(c_xs[5], c_ref_saved))
+            c_isolated = []
+            for c_v, c_dy in ((c_xs[2], c_xs[5]), (-c_xs[2], -c_xs[5])):
+                c_out, c_saved = kda_cp_forward(c_xs[0], c_xs[1], c_v, c_xs[3], c_xs[4], safe_gate=False, plan=c_plan)
+                c_isolated.append(c_out.clone())
+                c_isolated.extend(grad.clone() for grad in kda_cp_backward(c_dy, c_saved))
+            c_first, c_saved_first = kda_cp_forward(*c_xs[:5], safe_gate=False, plan=c_plan)
+            c_second, c_saved_second = kda_cp_forward(c_xs[0], c_xs[1], -c_xs[2], c_xs[3], c_xs[4], safe_gate=False, plan=c_plan)
+            c_consumer = torch.cuda.Stream()
+            c_consumer.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(c_consumer):
+                c_grad_second = kda_cp_backward(-c_xs[5], c_saved_second)
+                c_grad_first = kda_cp_backward(c_xs[5], c_saved_first)
+            torch.cuda.current_stream().wait_stream(c_consumer)
+            c_values = (c_first, *c_grad_first, c_second, *c_grad_second)
+            c_same = all(torch.equal(a.view(torch.uint8), b.view(torch.uint8)) for a, b in zip(c_values, c_isolated, strict=True))
+            c_ok = torch.tensor(int(c_same), dtype=torch.int32, device=device)
+            dist.all_reduce(c_ok, op=dist.ReduceOp.MIN)
+            assert c_ok.item(), "CrossingPieceExchange reverse-order backward changed relative to isolated execution"
+            c_actual = (c_first, *c_grad_first)
+            c_errs = torch.stack([(a.float() - r.float()).norm() / r.float().norm().clamp_min(1e-12) for a, r in zip(c_actual, c_ref, strict=True)])
+            dist.all_reduce(c_errs, op=dist.ReduceOp.MAX)
+            assert (c_errs <= c_errs.new_tensor([0.02] + [0.05] * 5)).all(), c_errs.tolist()
+        finally:
+            c_plan.close()
+            c_ref_plan.close()
     finally:
         if own_group:
             dist.destroy_process_group()
@@ -1007,3 +1045,42 @@ def test_short_boundary_planner_fallbacks():
     # Only rank zero is fragmented. Every rank must decline the alternative.
     bounds = [*range(500), n - 17, n + 31, 2 * n]
     assert packed_schedule(bounds, 2, 0.5) == (None, ())
+
+
+@pytest.mark.L0
+def test_crossing_piece_exchange_schedule():
+    from cudnn.linear_attention._kimi_cp_pieces import CrossingPieceExchange, _fragment_cuts
+
+    assert _fragment_cuts(65536, 3) == [0, 21840, 43680, 65536]
+    assert _fragment_cuts(65, 4) == [0, 16, 32, 48, 65]
+    assert _fragment_cuts(17, 8) == [0, 16, 17]
+
+    # 4 ranks x 65536 tokens:
+    # - rank 0 has two wholly-local docs [0, 16384), [16384, 32768) plus a crossing doc starting at 32768
+    # - doc [32768, 229376) spans ranks 0, 1, 2, 3
+    # - rank 3 has a trailing wholly-local doc [229376, 262144)
+    size, slab = 4, 65536
+    bounds = [0, 16384, 32768, 3 * slab + 32768, size * slab]
+    for rank in range(size):
+        ex = CrossingPieceExchange(bounds, size, rank, torch.device("cpu"))
+        scan, crossing_runs, frag_piece_counts = ex._schedule_for_heads(96)
+        # Exactly one crossing fragment per rank -> 1 wire row per rank regardless of local piece splits.
+        assert list(scan.counts) == [1, 1, 1, 1]
+        assert scan.capacity == 1
+        assert len(crossing_runs) == 1
+        if rank in (0, 3):
+            assert len(ex.local_blocks) == 1
+            assert frag_piece_counts == (3,)
+        else:
+            assert len(ex.local_blocks) == 0
+            assert frag_piece_counts == (3,)
+
+    # Two contiguous crossing fragments on one rank merge into a single crossing run while keeping 2 wire rows.
+    bounds_two = [0, slab + 16384, 3 * slab + 16384, size * slab]
+    ex_r1 = CrossingPieceExchange(bounds_two, size, 1, torch.device("cpu"))
+    scan, crossing_runs, frag_piece_counts = ex_r1._schedule_for_heads(96)
+    assert list(scan.counts) == [1, 2, 1, 1]
+    assert len(crossing_runs) == 1
+    assert crossing_runs[0][0] == slice(0, slab)
+    assert len(frag_piece_counts) == 2
+    assert crossing_runs[0][2] == sum(frag_piece_counts)

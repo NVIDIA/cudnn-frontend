@@ -228,36 +228,59 @@ def _prepare_local(bounds, cp_group, strategy, pieces_per_rank, boundary_split):
     ranks = tuple(dist.get_global_rank(cp_group, i) for i in range(size))
     plan = Plan(layout, cp_group, ranks, cu, strategy)
     if strategy == "pieces":
-        from ._kimi_cp_pieces import PieceExchange, PiecePartition
+        from ._kimi_cp_pieces import CrossingPieceExchange, PieceExchange, PiecePartition
 
-        count = pieces_per_rank or 2
-        partition = PiecePartition(bounds, size, count)
-        alternative = partition.compact_route(bounds) if automatic and pieces_per_rank is None else None
-        if alternative is None:
-            plan.piece_exchange = PieceExchange(bounds, size, rank, count, cu.device, partition=partition)
+        if automatic and pieces_per_rank is None:
+            partition = PiecePartition(bounds, size, 2)
+            alternative = partition.compact_route(bounds)
+            slab = layout.offsets[-1]
+            # When an interior doc has a long tail (> 35% slab on >=16K slabs), doc_boundary
+            # serializes bwd(tail) ahead of bwd(middle), whereas CrossingPieceExchange runs in parallel.
+            long_interior_tail = slab >= 16384 and any(
+                (b - 1) // slab > a // slab + 1 and (b - 1) % slab + 1 > int(0.35 * slab) for a, b in zip(bounds, bounds[1:])
+            )
+            if alternative == "doc_boundary" and not long_interior_tail:
+                plan.strategy = strategy = "doc_boundary"
+                # Keep the edge fragments separate: the cost bound used their true lengths.
+                automatic = False
+            elif slab >= 4096 or alternative == "baseline":
+                plan.compact_pieces = CrossingPieceExchange(bounds, size, rank, cu.device)
+            else:
+                plan.piece_exchange = PieceExchange(bounds, size, rank, 2, cu.device, partition=partition)
         else:
-            plan.strategy = strategy = alternative
-            # Keep the edge fragments separate: the cost bound used their true lengths.
-            automatic = False
+            count = pieces_per_rank or 2
+            partition = PiecePartition(bounds, size, count)
+            plan.piece_exchange = PieceExchange(bounds, size, rank, count, cu.device, partition=partition)
     if strategy == "doc_boundary":
         from ._kimi_cp_boundary import BoundaryExchange
 
-        # Use the same NCCL submission mode on both ends, including single-neighbor ranks.
+        # Use the same NCCL submission mode on both ends; non-middle ranks can pair send+recv.
         slab = layout.offsets[-1]
-        batched = all((b - 1) // slab - a // slab <= 1 for a, b in zip(bounds, bounds[1:]))
+        no_interior = all((b - 1) // slab - a // slab <= 1 for a, b in zip(bounds, bounds[1:]))
         # Each packed sequence can need an additional FP32 state row (256 BF16
         # token rows per head). Keep at least 1K tokens per row on this rank.
-        split = _auto_boundary_split(bounds, size) if automatic and batched else boundary_split
-        if automatic and len(layout.offsets) - 1 <= slab // 1024:
-            boundary_split = split
-        plan.doc_boundary = BoundaryExchange(plan, cu.device, batched=batched, fraction=boundary_split, middle_pieces=pieces_per_rank)
+        split = _auto_boundary_split(bounds, size) if automatic and no_interior else boundary_split
+        if automatic and split is not None and len(layout.offsets) - 1 <= slab // 1024:
+            # On large slabs (>=16K), skip packing local docs into a crossing edge if the nearest
+            # cut would bloat a small crossing fragment (< 50% slab) into > 80% of the rank's tokens.
+            offs = layout.offsets
+            left, right = bool(layout.preceding), bool(layout.following)
+            lopsided = False
+            if slab >= 16384 and (left or right) and len(offs) > 2:
+                cut = min(range(1, len(offs) - 1), key=lambda i: abs(offs[i] - split * slab))
+                left_len, right_len = offs[cut], slab - offs[cut]
+                if (right and right_len > int(0.80 * slab) and (slab - offs[-2]) < slab // 2) or (left and left_len > int(0.80 * slab) and offs[1] < slab // 2):
+                    lopsided = True
+            if not lopsided:
+                boundary_split = split
+        plan.doc_boundary = BoundaryExchange(plan, cu.device, batched=True, fraction=boundary_split, middle_pieces=pieces_per_rank)
         if automatic and split is not None and pieces_per_rank is None:
             from ._kimi_cp_schedule import packed_schedule
 
             # Only global inputs may choose between collectives.
             alternative, cuts = packed_schedule(bounds, size, split)
             if alternative == "isolated" and boundary_split is not None:
-                plan.boundaries_by_heads[64] = BoundaryExchange(plan, cu.device, batched=batched, links=plan.doc_boundary.links)
+                plan.boundaries_by_heads[64] = BoundaryExchange(plan, cu.device, batched=True, links=plan.doc_boundary.links)
             if alternative == "pieces":
                 from ._kimi_cp_pieces import PieceExchange
 
@@ -281,6 +304,8 @@ def _prepare_local(bounds, cp_group, strategy, pieces_per_rank, boundary_split):
             plan.offset_tensors += tuple(b.cu for b in plan.compact_pieces.blocks if b.cu is not None)
         else:
             plan.offset_tensors += (plan.piece_exchange.cu,)
+    elif plan.compact_pieces is not None:
+        plan.offset_tensors += tuple(b.cu for b in plan.compact_pieces.blocks if b.cu is not None)
     plan.ready = torch.cuda.current_stream(cu.device).record_event()
     return plan
 

@@ -125,7 +125,7 @@ def main():
         if a.auto:
             if candidate.strategy == "baseline":
                 replay = make_plan(cu, "baseline", heads)
-            elif candidate.strategy == "pieces":
+            elif candidate.strategy == "pieces" and candidate.compact_pieces is None:
                 replay = base
             else:
                 # Head-specific cuts and rank-local grouping belong to the plan.
