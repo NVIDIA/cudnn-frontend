@@ -523,13 +523,38 @@ def test_sm120_decode_split_model_anchors():
     assert choose(units=64, kv_stages=512, stage_bytes=stage, d_v=128, sm_count=188) == 1
     paged_split = choose(units=64, kv_stages=512, stage_bytes=stage, d_v=128, sm_count=188, paged=True)
     assert paged_split > 1 and paged_split & (paged_split - 1) == 0, paged_split
-    # 512 paged units split in two: unsplit, the paged tile ran 1.34-1.49x the best split (sm120_decode_split_v5_20261117), while many
-    # chunks lost 1.11-1.17x (_v2 verification). Dense keeps them whole.
-    assert choose(units=512, kv_stages=512, stage_bytes=stage, d_v=128, sm_count=188, paged=True) == 2
+    # 512 paged units still split: unsplit, the paged tile ran 1.34-1.49x the best split (sm120_decode_split_v5_20261117), and
+    # with L2 flushed split 4 ran 7-9% under split 2 at 512 units (RTX PRO 6000, 256-8192 stages). Dense keeps them whole.
+    assert choose(units=512, kv_stages=512, stage_bytes=stage, d_v=128, sm_count=188, paged=True) == 4
     assert choose(units=512, kv_stages=512, stage_bytes=stage, d_v=128, sm_count=188) == 1
     # Through the heuristics: b = 1, GQA 4 over 128K keys leads with that split on the packed decode tile.
     lead_set = heuristics._knob_sets(_spec(), _facts(s_kv=131072))[0]
     assert (lead_set.tile_m, lead_set.pack_gqa, lead_set.split_kv) == (16, True, split), lead_set
+
+
+@pytest.mark.L0
+def test_sm120_decode_split_follows_the_board_and_the_tile():
+    """The decode split model's device and tile terms: GB10 (cc 12.1) reaches its DRAM bound with fewer CTAs than a
+    cc 12.0 board of the same SM count, a 32-row Q tile streams slower than a 16-row one and so splits no less, and a
+    multiple of three fills a 48-SM wave where no power of two does."""
+    from cudnn.sdpa.fwd import heuristics
+    from cudnn.sdpa.fwd.config_sm120 import decode_stage_bytes
+
+    stage = decode_stage_bytes(128, 128)
+    choose = heuristics.choose_sm120_decode_split_kv
+    on_48_sms = dict(kv_stages=8192, stage_bytes=stage, d_v=128, sm_count=48)
+    assert choose(units=4, device_cc=(12, 1), **on_48_sms) < choose(units=4, device_cc=(12, 0), **on_48_sms)
+    assert choose(units=8, kv_stages=8192, stage_bytes=stage, d_v=128, sm_count=188) == choose(
+        units=8, kv_stages=8192, stage_bytes=stage, d_v=128, sm_count=188, device_cc=(12, 0)
+    )
+    for units in (1, 4, 32, 256):
+        for kv_stages in (16, 256, 4096):
+            shape = dict(units=units, kv_stages=kv_stages, stage_bytes=stage, d_v=128, sm_count=170)
+            assert choose(tile_m=32, **shape) >= choose(tile_m=16, **shape), shape
+            assert choose(device_cc=(12, 1), **shape) <= choose(device_cc=(12, 0), **shape), shape
+    # 32 units of the 32-row tile over 128 stages: split 2 measured 24.4 us against 33.7 unsplit (RTX 5090).
+    assert choose(units=32, kv_stages=128, stage_bytes=decode_stage_bytes(64, 64), d_v=64, sm_count=170, tile_m=32) == 2
+    assert choose(units=4, paged=True, device_cc=(12, 1), **on_48_sms) == 12
 
 
 @pytest.mark.L0

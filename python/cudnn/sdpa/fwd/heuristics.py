@@ -1330,38 +1330,68 @@ def choose_decode_tile_split_kv(
     return pick
 
 
-def choose_sm120_decode_split_kv(*, units: int, kv_stages: int, stage_bytes: int, d_v: int, sm_count: int, paged: bool = False) -> int:
+# The SM120 decode tile's stream rates, bytes / us, fitted cold (L2 flushed) on an RTX 5090, an RTX PRO 6000 and a
+# DGX Spark (GB10). One CTA streaming alone: a dense CTA of 32 Q rows streams slower than one of 16; a CTA gathering
+# paged KV streams ~6x slower, and slower again unsplit, where the SPLIT_KV=1 build reloads its kernel parameters
+# inside the page-copy loop (95 instructions per iteration against 67 split). The DRAM bound is per SM so one figure
+# covers every cc 12.0 board; GB10's LPDDR5X gives each SM about half.
+_SM120_DECODE_CTA_RATE = {16: 5.0e4, 32: 3.65e4}
+_SM120_DECODE_PAGED_CTA_RATE = 8.0e3
+_SM120_DECODE_PAGED_UNSPLIT_CTA_RATE = 6.5e3
+_SM120_DECODE_DRAM_RATE_PER_SM = {(12, 0): 1.0e4, (12, 1): 5.4e3}
+# us: a wave's fixed cost, then the combine's fixed cost and its cost per split per 128 O columns.
+_SM120_DECODE_DENSE_COSTS = (0.55, 3.5, 0.04)
+_SM120_DECODE_PAGED_COSTS = (4.0, 0.0, 0.06)
+
+
+def sm120_decode_split_candidates(*, sm_count: int, kv_stages: int) -> List[int]:
+    """The power-of-two ladder of :func:`split_kv_candidates` plus its multiples of three, which fill a wave of SMs
+    where no power of two does (48 SMs: 1 unit at 48, 4 units at 12)."""
+    ladder = split_kv_candidates(sm_count=sm_count, kv_tiles=kv_stages, min_tiles=1)
+    return sorted(set(ladder) | {3 * s for s in ladder if 3 * s <= ladder[-1]})
+
+
+def choose_sm120_decode_split_kv(
+    *,
+    units: int,
+    kv_stages: int,
+    stage_bytes: int,
+    d_v: int,
+    sm_count: int,
+    tile_m: int = 16,
+    paged: bool = False,
+    device_cc: Optional[Tuple[int, int]] = None,
+) -> int:
     """How many KV chunks the SM120 decode tile cuts each unit into; 1 = do not split.
 
-    ``units`` is the launch's CTA count before splitting (Q tiles x batch x
-    packed KV-head groups, or query heads unpacked); ``kv_stages`` the K/V
-    stages of the longest unit, ``stage_bytes`` each; ``d_v`` the O width the
-    combine reduces; ``paged`` whether the stages gather KV pages.
+    ``units`` is the launch's CTA count before splitting, ``kv_stages`` the K/V stages of the longest unit,
+    ``stage_bytes`` each, ``d_v`` the O width the combine reduces, ``tile_m`` the CTA's Q rows.
 
-    The tile streams K/V from DRAM, one CTA per SM. Its time is the longer of
-    the longest unit's stage chain at one CTA's stream rate and all the units'
-    bytes at the DRAM rate, so a split pays until the DRAM bound takes over and
-    past it only adds combine work. The rates are an RTX PRO 6000 Blackwell
-    Workstation's; gathering paged KV, one CTA streams about 6x slower and the
-    whole board about 0.6x (studies sm120_decode_split_20261117 and _v2, RTX PRO
-    6000 Server). Unsplit, the paged tile streams slower again: at 512-2048
-    units split 1 ran 1.34-1.49x the best split at the same bytes, so split 1
-    prices paged bytes at its own rate (study _v5; raising the shared rates
-    instead over-split small launches, _v3 / _v4). Candidates are
-    :func:`split_kv_candidates`; ties keep the smaller split.
+    The CTAs run in waves of ``sm_count``. A wave takes the longer of one CTA streaming its chunk alone and the
+    wave's bytes at the DRAM rate, plus a fixed cost; a split adds the combine. ``device_cc`` picks the DRAM rate
+    (cc 12.0 when None). Ties keep the smaller split.
     """
     if min(units, kv_stages, stage_bytes, d_v, sm_count) <= 0:
         return 1
-    cta_rate, dram_rate = (7.0e3, 9.0e5) if paged else (4.0e4, 1.55e6)  # bytes / us: one CTA streaming alone; all CTAs together
-    unsplit_rate = 8.75e5 if paged else dram_rate
-    nbytes = units * kv_stages * stage_bytes
+    dram_rate = _SM120_DECODE_DRAM_RATE_PER_SM.get(tuple(device_cc or (12, 0))[:2], _SM120_DECODE_DRAM_RATE_PER_SM[(12, 0)]) * sm_count
+    wave_us, combine_us, combine_per_split_us = _SM120_DECODE_PAGED_COSTS if paged else _SM120_DECODE_DENSE_COSTS
+
+    def cta_rate(split: int) -> float:
+        if not paged:
+            return _SM120_DECODE_CTA_RATE[tile_m]
+        return _SM120_DECODE_PAGED_CTA_RATE if split > 1 else _SM120_DECODE_PAGED_UNSPLIT_CTA_RATE
 
     def cost_us(split: int) -> float:
-        chain_us = _ceil_div(units * split, sm_count) * _ceil_div(kv_stages, split) * stage_bytes / cta_rate
-        combine_us = 2.0 + split * 0.055 * d_v / 128 if split > 1 else 0.0
-        return max(chain_us, nbytes / (dram_rate if split > 1 else unsplit_rate)) + combine_us
+        cta_bytes = _ceil_div(kv_stages, split) * stage_bytes
+        full_waves, tail = divmod(units * split, sm_count)
 
-    return min(split_kv_candidates(sm_count=sm_count, kv_tiles=kv_stages, min_tiles=1), key=cost_us)
+        def wave(ctas: int) -> float:
+            return max(cta_bytes / cta_rate(split), ctas * cta_bytes / dram_rate) + wave_us
+
+        streaming = full_waves * wave(sm_count) + (wave(tail) if tail else 0.0)
+        return streaming + (combine_us + combine_per_split_us * split * d_v / 128 if split > 1 else 0.0)
+
+    return min(sm120_decode_split_candidates(sm_count=sm_count, kv_stages=kv_stages), key=cost_us)
 
 
 def _sm120_envelope(facts) -> Tuple[int, int]:
@@ -3603,7 +3633,9 @@ def _split_points(
             stage_bytes=_sm120_decode_stage_bytes(*envelope),
             d_v=envelope[1],
             sm_count=sm_count,
+            tile_m=tile_m,
             paged=facts.has_paged_kv,
+            device_cc=facts.device_cc,
         )
         return [split, no_split] if split > 1 else [no_split]
     swap_pack_g = _decode_tile_pack_g(facts, pack_g)
