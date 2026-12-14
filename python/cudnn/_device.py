@@ -321,6 +321,29 @@ def execution_partition(stream, device: int) -> ExecutionPartition:
     return whole if count >= whole.sm_count else ExecutionPartition(device, ctx, count)
 
 
+def kernel_occupancy(binary: bytes, device: int, block_threads: int, dynamic_shared_bytes: int) -> int:
+    """CTAs of ``block_threads`` threads and ``dynamic_shared_bytes`` of dynamic shared memory that one SM of ``device``
+    holds at once, by the driver's occupancy query, of the kernels in a device image (cubin): the fewest of any of them.
+    The image is loaded as a library in the device's primary context and unloaded after.
+
+    Raises ``RuntimeError`` when the driver cannot load the image or answer."""
+    drv = _driver()
+    if drv is None:
+        raise RuntimeError("cudnn: no CUDA device is visible")
+    with execution_context(None, int(device)):
+        library = _ck(*drv.cuLibraryLoadData(binary, None, None, 0, None, None, 0))
+        try:
+            kernels = _ck(*drv.cuLibraryEnumerateKernels(_ck(*drv.cuLibraryGetKernelCount(library)), library))
+            ctas = []
+            for kernel in kernels:
+                function = _ck(*drv.cuKernelGetFunction(kernel))
+                _ck(*drv.cuFuncSetAttribute(function, drv.CUfunction_attribute.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, dynamic_shared_bytes))
+                ctas.append(int(_ck(*drv.cuOccupancyMaxActiveBlocksPerMultiprocessor(function, block_threads, dynamic_shared_bytes))))
+            return min(ctas)
+        finally:
+            _ck(*drv.cuLibraryUnload(library))
+
+
 @functools.lru_cache(maxsize=None)
 def device_info(ordinal: int) -> DeviceInfo:
     """The :class:`DeviceInfo` for a CUDA ordinal — one per ordinal, so a GPU's

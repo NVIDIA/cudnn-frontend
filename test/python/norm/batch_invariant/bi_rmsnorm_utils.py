@@ -37,6 +37,17 @@ def weight(hidden, dtype, seed, device):
     return (torch.rand(hidden, generator=g) * 1.5 + 0.25).to(dtype).to(device)
 
 
+def centered_weight(hidden, dtype, seed, device):
+    """A weight ``w`` of a zero-centered scale ``1 + w``: both signs over exponents from -30 to 0 and a few exact 0 and
+    -1, so that ``add.rn(w, 1)`` rounds in FP32 for the smallest values and its rounding to 16 bits drops bits."""
+    g = torch.Generator().manual_seed(seed)
+    w = (torch.rand(hidden, generator=g) * 2 - 1) * torch.exp2(-30 * torch.rand(hidden, generator=g))
+    special = torch.randint(0, 61, (hidden,), generator=g)
+    w[special == 0] = 0.0
+    w[special == 1] = -1.0
+    return w.to(dtype).to(device)
+
+
 # Classes a single CTA cannot hold, or a cluster may hold: blocks of the two-level fold, ragged and narrow granules, FP32.
 CLUSTER_CLASSES = [
     pytest.param(65536, torch.bfloat16, id="bf16-h65536"),
@@ -70,7 +81,7 @@ def _launches(cls, rows, part, sm_count, placements):
             yield replace(knobs, one_wave=True), ()
 
 
-def assert_placements(device, rows, hidden, dtype, choose_placements, heads=1, residual=False, quant=None, copy=None, both_layouts=False):
+def assert_placements(device, rows, hidden, dtype, choose_placements, heads=1, residual=False, quant=None, copy=None, both_layouts=False, zero_centered=""):
     """Each placement ``choose_placements(class)`` returns, among those the device launches, computes the class: at its
     scheduled grid, and at grids of 1 and 7 CTAs (or clusters) that make each walk many row groups; and marked
     ``one_wave`` where the launch holds every row group (see :func:`_launches`). Packed outputs extend ``GUARD_ROWS``
@@ -83,11 +94,12 @@ def assert_placements(device, rows, hidden, dtype, choose_placements, heads=1, r
     ``BLOCK_RECIPES``, the kernel writes the FP32 Y block-scale quantized (with the NVFP4 global scale 0.75) instead of
     Y, its scales in the recipe's first layout of ``SCALE_LAYOUTS`` (the 128x4 layout of scale bytes, the column layout
     of FP32 scales), and with ``both_layouts`` the scale bytes also linear; with ``copy`` (a dtype) it also stores Y
-    converted to that dtype."""
+    converted to that dtype. With ``zero_centered`` (a dtype tag) the scale is ``1 + w`` rounded to it, over a weight
+    near zero (:func:`centered_weight`)."""
     if quant is not None:
         if heads > 1:
             raise ValueError("assert_placements checks a block-scaled quantization over packed rows only")
-        _assert_block_placements(device, rows, hidden, dtype, choose_placements, quant, residual, copy, both_layouts)
+        _assert_block_placements(device, rows, hidden, dtype, choose_placements, quant, residual, copy, both_layouts, zero_centered)
         return
     from determinism_utils import assert_bitwise
 
@@ -110,11 +122,11 @@ def assert_placements(device, rows, hidden, dtype, choose_placements, heads=1, r
 
     fp32_sum = residual == "fp32"
     x = rows_of(41)
-    w = weight(hidden, dtype, 42, device)
+    w = (centered_weight if zero_centered else weight)(hidden, dtype, 42, device)
     r = rows_of(43) if residual else None
     h_ref = add_rounded(x, r).reshape(rows, hidden) if residual else None
-    y_ref, rstd_ref = exact(norm_input(x, r, fp32_sum).reshape(rows, hidden), w, in_dtype=dtype)
-    kw = dict(residual=bool(residual), fp32_sum=fp32_sum)
+    y_ref, rstd_ref = exact(norm_input(x, r, fp32_sum).reshape(rows, hidden), zero_centered_weight(w, zero_centered), in_dtype=dtype)
+    kw = dict(residual=bool(residual), fp32_sum=fp32_sum, zero_centered=zero_centered)
     schedule, _ = build_kernel(rows, hidden, tag, tag, tag, True, device.index, **kw)
     part, sm_count = part_for(device.index, schedule.cls)
     placements = [k for k in choose_placements(schedule.cls) if k.cluster <= part.max_cluster]
@@ -164,11 +176,11 @@ def assert_placements(device, rows, hidden, dtype, choose_placements, heads=1, r
                     assert torch.isnan(h_out[rows:].float()).all(), f"placement {knobs}, grid {grid} wrote the sum past the last row"
 
 
-def _assert_block_placements(device, rows, hidden, dtype, choose_placements, recipe, residual=False, copy=None, both_layouts=False):
+def _assert_block_placements(device, rows, hidden, dtype, choose_placements, recipe, residual=False, copy=None, both_layouts=False, zero_centered=""):
     """:func:`assert_placements` of a block-scaled Q, against the quantizer model of the exact FP32 Y (``quantize_blocks``);
     with ``residual`` of the sum of X and a residual, which the kernel also writes out (``"fp32"`` normalizes the FP32
     sum); with ``copy`` the exact Y in that dtype, which the kernel also stores, and with ``both_layouts`` the linear
-    scale bytes as well."""
+    scale bytes as well; ``zero_centered`` as in :func:`assert_placements`."""
     from determinism_utils import assert_bitwise
 
     from cudnn.norm.batch_invariant._schedule import part_for
@@ -180,21 +192,22 @@ def _assert_block_placements(device, rows, hidden, dtype, choose_placements, rec
     layout = SCALE_LAYOUTS[recipe][0]
     tag = TAGS[dtype]
     x = adversarial(rows, hidden, dtype, 41, device)
-    w = weight(hidden, dtype, 42, device)
+    w = (centered_weight if zero_centered else weight)(hidden, dtype, 42, device)
+    w_scale = zero_centered_weight(w, zero_centered)
     r = adversarial(rows, hidden, dtype, 43, device) if residual else None
     h_ref = add_rounded(x, r) if residual else None
-    y32, rstd_ref = exact(norm_input(x, r, residual == "fp32"), w, out_dtype=torch.float32, in_dtype=dtype)
+    y32, rstd_ref = exact(norm_input(x, r, residual == "fp32"), w_scale, out_dtype=torch.float32, in_dtype=dtype)
     expected = {**quantize_blocks(y32, recipe, layout), "rstd": rstd_ref}
     if residual:
         expected["sum"] = h_ref
     if copy is not None:
-        expected["y"] = exact(norm_input(x, r, residual == "fp32"), w, out_dtype=copy, in_dtype=dtype)[0]
+        expected["y"] = exact(norm_input(x, r, residual == "fp32"), w_scale, out_dtype=copy, in_dtype=dtype)[0]
     if both_layouts:
         expected["sf_linear"] = quantize_blocks(y32, recipe, "linear")["sf"]
     gs = torch.full((1,), 0.75, dtype=torch.float32, device=device)
     copy_dtype = TAGS[copy] if copy is not None else ""
     kw = dict(residual=bool(residual), quant=quant, store_y=copy is not None, sf_layout=layout, fp32_sum=residual == "fp32")
-    kw.update(copy_dtype=copy_dtype, sf_linear=both_layouts)
+    kw.update(copy_dtype=copy_dtype, sf_linear=both_layouts, zero_centered=zero_centered)
     schedule, _ = build_kernel(rows, hidden, tag, tag, "fp32", True, device.index, **kw)
     part, sm_count = part_for(device.index, schedule.cls)
     placements = [k for k in choose_placements(schedule.cls) if k.cluster <= part.max_cluster]
@@ -281,13 +294,49 @@ def _packed(shape):
     return strides
 
 
-def build(x, w, *, training=False, out_dtype=None, note=True, eps=EPS, override=False, y_strides=None, pdl=False):
+#: The dtypes a zero-centered scale ``1 + w`` may be rounded to, by the class's dtype tag.
+ZERO_CENTERED = {tag: dtype for dtype, tag in TAGS.items()}
+
+
+def scale_operand(graph, x, w, zero_centered="", host_one=False, swap=False):
+    """The rmsnorm scale of a test graph over X ``x`` and weight ``w``, and the bindings it takes: ``(scale, pack)``.
+
+    The scale is the weight, or with ``zero_centered`` (a dtype tag) the virtual sum of the weight and a scalar 1 in
+    that dtype, the 1 a graph constant or, with ``host_one``, a host FP32 tensor bound at execute; ``swap`` adds them
+    in the order ``1 + w``."""
+    view = w.view(*([1] * (x.dim() - 1)), -1)
+    wt = graph.tensor(name="scale", dim=view.size(), stride=view.stride(), data_type=w.dtype)
+    pack = {wt: view}
+    if not zero_centered:
+        return wt, pack
+    ones = [1] * x.dim()
+    if host_one:
+        one_cpu = torch.ones(ones, dtype=torch.float32)
+        one = graph.tensor_like(one_cpu, name="one")
+        pack[one] = one_cpu
+    else:
+        one = graph.tensor_scalar(1.0, cudnn.scalar_type.RUNTIME_PARAM).set_dim(ones).set_stride(ones).set_data_type(cudnn.data_type.FLOAT)
+    gamma = graph.add(a=one, b=wt, name="zero_centered") if swap else graph.add(a=wt, b=one, name="zero_centered")
+    gamma.set_data_type(ZERO_CENTERED[zero_centered]).set_dim(list(view.size())).set_stride(list(view.stride()))
+    return gamma, pack
+
+
+def zero_centered_weight(w, zero_centered):
+    """The FP32 weight of the class without a zero-centered scale whose bits a class with one computes: ``w`` widened,
+    or ``rd(add.rn(w, 1))`` with ``rd`` the rounding to ``zero_centered`` widened back (``_spec``)."""
+    if not zero_centered:
+        return w.float()
+    return (w.float() + 1.0).to(ZERO_CENTERED[zero_centered]).float()
+
+
+def build(x, w, *, training=False, out_dtype=None, note=True, eps=EPS, override=False, y_strides=None, pdl=False, zero_centered="", host_one=False):
     """A built graph and ``run(rows=None) -> {"y", ["rstd"]}`` over freshly allocated outputs: Y packed, or at
     ``y_strides`` (any rank) when given, and a packed inverse RMS.
 
     With ``override`` the graph is built for ``x`` and ``run(rows)`` normalizes the leading ``rows`` entries of the
     first axis of ``x`` (rows of a 2-D ``x``, tokens of a ``[tokens, heads, hidden]`` view) through execute-time shape
-    overrides of X, Y and the inverse RMS. ``pdl`` sets the rmsnorm node's ``enable_pdl``.
+    overrides of X, Y and the inverse RMS. ``pdl`` sets the rmsnorm node's ``enable_pdl``. ``zero_centered`` and
+    ``host_one`` make the scale ``1 + w`` (:func:`scale_operand`).
     """
     graph = cudnn.pygraph(
         intermediate_data_type=cudnn.data_type.FLOAT,
@@ -295,8 +344,7 @@ def build(x, w, *, training=False, out_dtype=None, note=True, eps=EPS, override=
         is_override_shape_enabled=override,
     )
     xt = graph.tensor(name="X", dim=x.size(), stride=x.stride(), data_type=x.dtype)
-    scale = w.view(*([1] * (x.dim() - 1)), -1)
-    wt = graph.tensor(name="scale", dim=scale.size(), stride=scale.stride(), data_type=w.dtype)
+    wt, w_pack = scale_operand(graph, x, w, zero_centered, host_one)
     eps_cpu = torch.full((1,) * x.dim(), eps, dtype=torch.float32)
     et = graph.tensor_like(eps_cpu, name="epsilon")
     phase = cudnn.norm_forward_phase.TRAINING if training else cudnn.norm_forward_phase.INFERENCE
@@ -323,7 +371,7 @@ def build(x, w, *, training=False, out_dtype=None, note=True, eps=EPS, override=
                 override_strides=[list(x.stride()), y_strides or _packed(shape)] + ([_packed(stats)] if inv is not None else []),
             )
         out = {"y": torch.empty_strided(shape, y_strides or _packed(shape), dtype=out_dtype, device=x.device).fill_(float("nan"))}
-        pack = {xt: x if rows is None else x[:rows], wt: scale, et: eps_cpu, y: out["y"]}
+        pack = {xt: x if rows is None else x[:rows], **w_pack, et: eps_cpu, y: out["y"]}
         if inv is not None:
             out["rstd"] = torch.full(stats, float("nan"), dtype=torch.float32, device=x.device)
             pack[inv] = out["rstd"]
@@ -365,13 +413,28 @@ def residual_sum(graph, xt, x, residual, fp32_sum=False):
     return rt, ht, st
 
 
-def build_add(x, residual, w, *, training=False, out_dtype=None, note=True, eps=EPS, override=False, y_strides=None, pdl=False, fp32_sum=False):
+def build_add(
+    x,
+    residual,
+    w,
+    *,
+    training=False,
+    out_dtype=None,
+    note=True,
+    eps=EPS,
+    override=False,
+    y_strides=None,
+    pdl=False,
+    fp32_sum=False,
+    zero_centered="",
+    host_one=False,
+):
     """A built residual-add graph, ``h = x + residual`` then ``rmsnorm(h)``, and ``run(rows=None, in_place=False) ->
     {"sum", "y", ["rstd"]}`` over freshly allocated outputs: the sum packed, Y packed or at ``y_strides``.
 
     ``in_place`` binds the sum to a copy of the residual and Y to a copy of X, so that each overwrites an input. With ``override`` the graph is built for ``x`` and ``run(rows)`` takes the leading ``rows`` rows through
-    execute-time shape overrides of every row operand and the inverse RMS. ``pdl`` as in :func:`build`. With ``fp32_sum``
-    the norm reads the FP32 sum, which an identity stores (see :func:`residual_sum`).
+    execute-time shape overrides of every row operand and the inverse RMS. ``pdl``, ``zero_centered`` and ``host_one`` as
+    in :func:`build`. With ``fp32_sum`` the norm reads the FP32 sum, which an identity stores (see :func:`residual_sum`).
     """
     graph = cudnn.pygraph(
         intermediate_data_type=cudnn.data_type.FLOAT,
@@ -380,8 +443,7 @@ def build_add(x, residual, w, *, training=False, out_dtype=None, note=True, eps=
     )
     xt = graph.tensor(name="X", dim=x.size(), stride=x.stride(), data_type=x.dtype)
     rt, ht, st = residual_sum(graph, xt, x, residual, fp32_sum)
-    scale = w.view(*([1] * (x.dim() - 1)), -1)
-    wt = graph.tensor(name="scale", dim=scale.size(), stride=scale.stride(), data_type=w.dtype)
+    wt, w_pack = scale_operand(graph, x, w, zero_centered, host_one)
     eps_cpu = torch.full((1,) * x.dim(), eps, dtype=torch.float32)
     et = graph.tensor_like(eps_cpu, name="epsilon")
     phase = cudnn.norm_forward_phase.TRAINING if training else cudnn.norm_forward_phase.INFERENCE
@@ -416,7 +478,7 @@ def build_add(x, residual, w, *, training=False, out_dtype=None, note=True, eps=
         else:
             total = torch.full(shape, float("nan"), dtype=x.dtype, device=x.device)
             out = {"sum": total, "y": torch.empty_strided(shape, y_strides or _packed(shape), dtype=out_dtype, device=x.device).fill_(float("nan"))}
-        pack = {xt: xs, rt: rs, st: out["sum"], wt: scale, et: eps_cpu, y: out["y"]}
+        pack = {xt: xs, rt: rs, st: out["sum"], **w_pack, et: eps_cpu, y: out["y"]}
         if inv is not None:
             out["rstd"] = torch.full(stats, float("nan"), dtype=torch.float32, device=x.device)
             pack[inv] = out["rstd"]
@@ -453,6 +515,8 @@ def build_quant(
     pdl=False,
     fp32_sum=False,
     y_copy=None,
+    zero_centered="",
+    host_one=False,
 ):
     """A built graph that quantizes Y per tensor to FP8, and ``run(rows=None, scale_value=0.37) -> {"q", ["y"], ["sum"],
     ["rstd"]}`` over freshly allocated outputs, with the scale bound to a one-element tensor of ``scale_value``.
@@ -463,7 +527,7 @@ def build_quant(
     Y itself is declared FP8. With ``residual`` the norm reads ``x + residual``, written out as the sum (``fp32_sum`` as
     in :func:`build_add`). Q is packed or at ``q_strides``. With ``override`` the graph is built for ``x`` and
     ``run(rows)`` takes the leading ``rows`` entries of its first axis through execute-time shape overrides of every row
-    operand and the inverse RMS. ``pdl`` as in :func:`build`.
+    operand and the inverse RMS. ``pdl``, ``zero_centered`` and ``host_one`` as in :func:`build`.
     """
     graph = cudnn.pygraph(
         intermediate_data_type=cudnn.data_type.FLOAT,
@@ -475,8 +539,7 @@ def build_quant(
     norm_in = xt
     if residual is not None:
         rt, norm_in, st_sum = residual_sum(graph, xt, x, residual, fp32_sum)
-    scale = w.view(*([1] * (x.dim() - 1)), -1)
-    wt = graph.tensor(name="scale", dim=scale.size(), stride=scale.stride(), data_type=w.dtype)
+    wt, w_pack = scale_operand(graph, x, w, zero_centered, host_one)
     eps_cpu = torch.full((1,) * x.dim(), eps, dtype=torch.float32)
     et = graph.tensor_like(eps_cpu, name="epsilon")
     phase = cudnn.norm_forward_phase.TRAINING if training else cudnn.norm_forward_phase.INFERENCE
@@ -522,7 +585,7 @@ def build_quant(
             out["rstd"] = torch.full(stats, float("nan"), dtype=torch.float32, device=x.device)
             rows_of.append((inv, out["rstd"]))
         pack = {t: buf for t, buf in rows_of}
-        pack.update({wt: scale, et: eps_cpu})
+        pack.update({**w_pack, et: eps_cpu})
         if st is not None:
             pack[st] = torch.full((1,) * x.dim(), scale_value, dtype=torch.float32, device=x.device)
         overrides = {}
@@ -650,6 +713,8 @@ def build_block_quant(
     pdl=False,
     fp32_sum=False,
     y_copy=None,
+    zero_centered="",
+    host_one=False,
 ):
     """A built graph that quantizes Y by ``block_scale_quantize`` along its last axis, and ``run(rows=None, gs=0.75) ->
     {"q", "sf", ["sf_linear"], ["y"], ["sum"], ["rstd"]}`` over freshly allocated outputs filled with ``0x5A`` (so that
@@ -662,8 +727,8 @@ def build_block_quant(
     ``recipe`` is a key of ``BLOCK_RECIPES``; with ``global_scale`` (by default, for the NVFP4 chain alone) every quantize
     takes one one-element FP32 ``global_scale`` bound to ``run``'s value. Y is declared ``leaf`` (virtual, or also an
     output with ``y_output``); with ``y_copy`` (a dtype) the virtual Y is also stored, as the output ``"y"`` of a
-    pointwise identity in that dtype. ``residual``, ``training``, ``override``, ``pdl`` and ``fp32_sum`` are as in
-    :func:`build_quant`. ``run(rows, keep_sf=True)`` overrides every row operand but the scale bytes
+    pointwise identity in that dtype. ``residual``, ``training``, ``override``, ``pdl``, ``fp32_sum``, ``zero_centered``
+    and ``host_one`` are as in :func:`build_quant`. ``run(rows, keep_sf=True)`` overrides every row operand but the scale bytes
     (``keep_sf="linear"``: but the linear ones); ``run(in_place=True)`` binds the sum over a copy of the residual and a
     stored Y of X's dtype over a copy of X, ``run(in_place="sum")`` the sum alone.
     """
@@ -680,8 +745,7 @@ def build_block_quant(
     norm_in = xt
     if residual is not None:
         rt, norm_in, st_sum = residual_sum(graph, xt, x, residual, fp32_sum)
-    scale = w.view(*([1] * (x.dim() - 1)), -1)
-    wt = graph.tensor(name="scale", dim=scale.size(), stride=scale.stride(), data_type=w.dtype)
+    wt, w_pack = scale_operand(graph, x, w, zero_centered, host_one)
     eps_cpu = torch.full((1,) * x.dim(), eps, dtype=torch.float32)
     et = graph.tensor_like(eps_cpu, name="epsilon")
     phase = cudnn.norm_forward_phase.TRAINING if training else cudnn.norm_forward_phase.INFERENCE
@@ -746,7 +810,7 @@ def build_block_quant(
             out["rstd"] = torch.full(stats, float("nan"), dtype=torch.float32, device=x.device)
             rows_of.append((inv, out["rstd"], stats, _packed(stats)))
         pack = {t: buf for t, buf, _, _ in rows_of}
-        pack.update({wt: scale, et: eps_cpu})
+        pack.update({**w_pack, et: eps_cpu})
         if gt is not None:
             pack[gt] = torch.full((1,) * x.dim(), gs, dtype=torch.float32, device=x.device)
         overrides = {}

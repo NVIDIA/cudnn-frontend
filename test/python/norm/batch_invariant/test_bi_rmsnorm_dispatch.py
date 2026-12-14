@@ -12,7 +12,21 @@ import pytest
 import torch
 
 import cudnn
-from bi_rmsnorm_utils import adversarial, build, exact, weight
+from bi_rmsnorm_utils import (
+    EPS,
+    adversarial,
+    build,
+    build_block_quant,
+    build_quant,
+    centered_weight,
+    exact,
+    exact_block_quant,
+    exact_quant,
+    residual_sum,
+    scale_operand,
+    weight,
+    zero_centered_weight,
+)
 
 pytestmark = pytest.mark.L0
 
@@ -107,6 +121,191 @@ def test_an_fp32_sum_of_fp32_rows_is_the_rounded_class():
 
     assert class_for(2048, "fp32", residual=True, fp32_sum=True) == class_for(2048, "fp32", residual=True)
     assert class_for(2048, "bf16", residual=True, fp32_sum=True).name.endswith(",residual-fp32]")
+
+
+@pytest.mark.parametrize("zero_centered", ["fp32", "bf16", "fp16"])
+def test_a_zero_centered_scale_names_its_rounding(zero_centered):
+    """A zero-centered scale ``1 + w`` names the dtype it is rounded to in the class, and keeps the lanes and granules of
+    the class without it."""
+    from cudnn.norm.batch_invariant._spec import class_for
+
+    plain = class_for(4096, "bf16", residual=True, fp32_sum=True)
+    cls = class_for(4096, "bf16", residual=True, fp32_sum=True, zero_centered=zero_centered)
+    assert cls.name == plain.name.replace(",residual-fp32", f",zero-centered-{zero_centered},residual-fp32")
+    assert (cls.vector, cls.lanes) == (plain.vector, plain.lanes)
+    with pytest.raises(NotImplementedError, match="zero-centered"):
+        class_for(4096, "bf16", zero_centered="fp64")
+
+
+def _zero_centered_graph(x, w, *, residual=None, add_dtype=cudnn.data_type.FLOAT, one="constant", swap=False, twice=False, note=True):
+    """An RMSNorm graph of ``x`` (with ``residual``, of the FP32 sum ``x + residual``) scaled by ``w + 1`` declared
+    ``add_dtype``, and ``(X, Y, epsilon, the host offset or None, pack)``. ``one`` is ``"constant"``, ``"host"`` (an
+    FP32 tensor bound at execute), ``"fp16-host"`` or a constant value; ``swap`` adds ``1 + w``, ``twice`` adds 1
+    again to the sum."""
+    graph = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    xt = graph.tensor(name="X", dim=x.size(), stride=x.stride(), data_type=x.dtype)
+    norm_in, pack = xt, {xt: x}
+    if residual is not None:
+        rt, norm_in, st = residual_sum(graph, xt, x, residual, fp32_sum=True)
+        pack.update({rt: residual, st: torch.empty_like(x)})
+    if one in ("constant", "host"):
+        scale, w_pack = scale_operand(graph, x, w, "fp32", host_one=one == "host", swap=swap)
+        pack.update(w_pack)
+    else:
+        wt = graph.tensor(name="scale", dim=[1, w.numel()], stride=[w.numel(), 1], data_type=w.dtype)
+        pack[wt] = w.view(1, -1)
+        if one == "fp16-host":
+            offset = torch.ones((1, 1), dtype=torch.float16)
+            ot = graph.tensor_like(offset, name="one")
+            pack[ot] = offset
+        else:
+            ot = graph.tensor_scalar(float(one), cudnn.scalar_type.RUNTIME_PARAM).set_dim([1, 1]).set_stride([1, 1]).set_data_type(cudnn.data_type.FLOAT)
+        scale = graph.add(a=wt, b=ot, name="zero_centered")
+    if twice:
+        again = graph.tensor_scalar(1.0, cudnn.scalar_type.RUNTIME_PARAM).set_dim([1, 1]).set_stride([1, 1]).set_data_type(cudnn.data_type.FLOAT)
+        scale.set_data_type(cudnn.data_type.FLOAT)
+        scale = graph.add(a=scale, b=again, name="zero_centered_again")
+    scale.set_data_type(add_dtype).set_dim([1, w.numel()]).set_stride([w.numel(), 1])
+    et = graph.tensor_like(torch.full((1, 1), EPS, dtype=torch.float32), name="epsilon")
+    pack[et] = torch.full((1, 1), EPS, dtype=torch.float32)
+    y, _ = graph.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.INFERENCE, input=norm_in, scale=scale, bias=None, epsilon=et)
+    y.set_output(True).set_data_type(x.dtype)
+    pack[y] = torch.empty_like(x)
+    if note:
+        graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    host = next((t for t in pack if t.get_name() == "one"), None)
+    return graph, (xt, y, et, host, pack)
+
+
+@pytest.mark.parametrize("one", ["constant", "host"])
+@pytest.mark.parametrize("swap", [False, True], ids=["w-plus-1", "1-plus-w"])
+def test_a_zero_centered_offset_must_be_1(bi_device, one, swap):
+    """A graph constant 1 or an offset bound at execute, in either operand order, computes the class over ``1 + w``;
+    a bound offset is read at every execute, and another value, or another dtype, raises."""
+    from determinism_utils import assert_bitwise
+
+    x = adversarial(8, 1024, torch.bfloat16, 7, bi_device)
+    w = centered_weight(1024, torch.bfloat16, 8, bi_device)
+    graph, (_, y, _, offset, pack) = _zero_centered_graph(x, w, one=one, swap=swap)
+    graph.build([cudnn.heur_mode.A])
+    assert graph.selected_engine.name == "batch_invariant_rmsnorm"
+    graph.execute(pack)
+    assert_bitwise({"y": pack[y]}, {"y": exact(x, zero_centered_weight(w, "fp32"))[0]}, "offset of 1")
+    if offset is None:
+        return
+    with pytest.raises(ValueError, match="offset of 1"):
+        graph.execute({**pack, offset: torch.full((1, 1), 2.0)})
+    with pytest.raises(ValueError, match="host FP32 scalar"):
+        graph.execute({**pack, offset: torch.ones((1, 1), dtype=torch.float64)})
+
+
+@pytest.mark.parametrize("case", ["fp64-sum", "fp16-offset", "offset-of-2", "offset-added-twice"])
+def test_unsupported_zero_centered_scales_raise(bi_device, case):
+    """A zero-centered scale rounded to a dtype the class does not define, an offset bound at execute in another dtype
+    than FP32, an offset other than 1, and an offset added twice are declined."""
+    x = adversarial(8, 1024, torch.bfloat16, 9, bi_device)
+    w = centered_weight(1024, torch.bfloat16, 10, bi_device)
+    # The graph and the engine's reason; the analyzer describes no offset other than one 1.
+    kwargs, reason = {
+        "fp64-sum": (dict(add_dtype=cudnn.data_type.DOUBLE), "rounds a zero-centered scale"),
+        "fp16-offset": (dict(one="fp16-host"), "bound at execute to be an FP32 scalar"),
+        "offset-of-2": (dict(one=2.0), "requires a single RMSNorm forward node"),
+        "offset-added-twice": (dict(twice=True), "requires a single RMSNorm forward node"),
+    }[case]
+    graph, _ = _zero_centered_graph(x, w, **kwargs)
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match=reason):
+        graph.build([cudnn.heur_mode.A])
+
+
+@pytest.mark.parametrize("note", [True, False], ids=["note", "no-note"])
+def test_a_residual_add_with_a_zero_centered_scale(bi_device, note):
+    """A graph of a residual add into X and a zero-centered scale: under the note its backend verdict waits for plan
+    selection, where the batch-invariant engine serves it; without the note the extended affine rule, which fuses no add
+    into X, leaves it to the classic validation."""
+    from cudnn._norm_validate import validate_graph
+    from cudnn.norm.graph_analyzer import analyze
+
+    x = adversarial(8, 1024, torch.bfloat16, 11, bi_device)
+    r = adversarial(8, 1024, torch.bfloat16, 12, bi_device)
+    w = centered_weight(1024, torch.bfloat16, 13, bi_device)
+    graph, _ = _zero_centered_graph(x, w, residual=r, note=note)
+    graph.validate()
+    facts = analyze(graph)
+    assert facts.zero_centered_gamma and facts.x_addends
+    assert validate_graph(graph) is note
+    if note:
+        graph.build([cudnn.heur_mode.A])
+        assert graph.selected_engine.name == "batch_invariant_rmsnorm"
+
+
+def _declared_launch(graph):
+    """``(plan, knobs, launch)`` of a graph's plan at its declared rows, once the graph has executed (which compiles
+    the plan)."""
+    (plan,) = graph._compiled_plans.values()
+    knobs = next(k for k, compiled in plan.kernels.items() if compiled is plan.declared.compiled)
+    return plan, knobs, plan.declared
+
+
+#: Persistent launches of many row groups: (rows, hidden, recipe or None, residual add of the FP32 sum).
+PERSISTENT_LAUNCHES = [
+    pytest.param(16384, 512, "nvfp4", True, id="nvfp4-add-fp32-h512"),
+    pytest.param(16384, 8192, "fp8", False, id="fp8-h8192"),
+]
+
+
+def _persistent_graph(device, rows, hidden, recipe, residual):
+    x = adversarial(rows, hidden, torch.bfloat16, 31, device)
+    w = weight(hidden, torch.bfloat16, 32, device)
+    r = adversarial(rows, hidden, torch.bfloat16, 33, device) if residual else None
+    if recipe == "fp8":
+        quant = dict(fmt="e4m3", op="div", leaf=torch.float32)
+        graph, run = build_quant(x, w, training=True, **quant)
+        return graph, run, lambda: exact_quant(x, w, **quant)
+    graph, run = build_block_quant(x, w, recipe=recipe, residual=r, fp32_sum=residual, training=True)
+    return graph, run, lambda: exact_block_quant(x, w, recipe=recipe, residual=r, fp32_sum=residual)
+
+
+@pytest.mark.parametrize("rows, hidden, recipe, residual", PERSISTENT_LAUNCHES)
+def test_a_persistent_grid_fits_its_compiled_kernel(bi_device, rows, hidden, recipe, residual):
+    """A persistent launch holds no more CTAs than the device holds of its compiled kernel, by the driver's occupancy
+    query on the kernel's device image, nor more than the estimate; and where the kernel holds fewer, the grid that fits
+    computes the class."""
+    from cudnn.frost.compiled_cache import device_binary
+    from cudnn.norm.batch_invariant._schedule import grid_for
+
+    from determinism_utils import assert_bitwise
+
+    graph, run, expected = _persistent_graph(bi_device, rows, hidden, recipe, residual)
+    assert_bitwise(run(), expected(), "the grid of the compiled kernel")
+    plan, knobs, launch = _declared_launch(graph)
+    assert knobs.persistent and not knobs.one_wave
+    assert device_binary(launch.compiled.launch)[:4] == b"\x7fELF"
+    ctas = plan._ctas[knobs]
+    estimate = grid_for(knobs, plan.cls, rows, plan.part, plan.sm_count)
+    assert launch.grid == min(estimate, ctas * plan.sm_count // knobs.cluster)
+
+
+def test_a_persistent_grid_follows_the_occupancy_query(bi_device, monkeypatch):
+    """The grid takes the CTAs per SM the occupancy query reports for the compiled kernel, and computes the class at
+    one CTA per SM; without the kernel's device image the estimate's grid stays."""
+    import cudnn._device
+    from cudnn.frost import compiled_cache
+    from cudnn.norm.batch_invariant._schedule import grid_for
+
+    from determinism_utils import assert_bitwise
+
+    rows, hidden, recipe, residual = PERSISTENT_LAUNCHES[0].values
+    monkeypatch.setattr(cudnn._device, "kernel_occupancy", lambda binary, device, threads, shared: 1)
+    graph, run, expected = _persistent_graph(bi_device, rows, hidden, recipe, residual)
+    assert_bitwise(run(), expected(), "one CTA per SM")
+    plan, knobs, launch = _declared_launch(graph)
+    assert launch.grid == plan.sm_count // knobs.cluster
+    monkeypatch.setattr(compiled_cache, "device_binary", lambda compiled: None)
+    graph, run, _ = _persistent_graph(bi_device, rows, hidden, recipe, residual)
+    run()
+    plan, knobs, launch = _declared_launch(graph)
+    assert plan._ctas[knobs] is None
+    assert launch.grid == grid_for(knobs, plan.cls, rows, plan.part, plan.sm_count)
 
 
 def test_classes_of_one_cta_keep_their_lanes():
