@@ -28,9 +28,9 @@ import cutlass.experimental.primitives as nvvm
 
 from cudnn.frost.tile_dsl.barrier import wait_on_dependent_grids
 
-from ..common.piece_chain import CHAIN_MIN_PIECES, piece_table_body
+from ..common.piece_chain import CHAIN_MIN_PIECES, chunks_per_slot, piece_span, piece_table_body
 from ..common.gate_bwd import exit_base_table_body, exit_slot_table_body
-from ..common.split_k import ORDER_CAPACITY, ORDER_ELEMENTS, ORDER_THREADS, expanded_cu_seqlen, order_body
+from ..common.split_k import ORDER_CAPACITY, ORDER_ELEMENTS, ORDER_THREADS, expanded_cu_seqlen, order_body, write_item
 from . import mamba2_bprop_f16, mamba2_prefill_f16
 from cudnn.frost.pdl import graph_pdl_default
 
@@ -90,6 +90,7 @@ def frost_mamba2_chain_prologue(
     seed_every_n: cutlass.Int32 = 0,
     seed_row_base: Optional[cute.Tensor] = None,
     tail_enable: Optional[cute.Tensor] = None,
+    short_single_sequence: cutlass.Constexpr[bool] = False,
 ) -> None:
     if cutlass.const_expr(USE_PDL):
         wait_on_dependent_grids()
@@ -104,95 +105,130 @@ def frost_mamba2_chain_prologue(
     if cutlass.const_expr(tail_enable is not None):
         enabled = cutlass.Int32(tail_enable[0]) != cutlass.Int32(0)
     if enabled:
-        # ---- piece table -----------------------------------------------------------------
-        piece_table_body(
-            ORDER_THREADS,
-            pieces,
-            unit_chunks,
-            b_t,
-            1,
-            length_rule,
-            heads_out,
-            tidx,
-            num_seqs,
-            cu_seqlens,
-            cu_pieces,
-            main_rows,
-            summary_rows,
-            min_slots=CHAIN_MIN_PIECES if cutlass.const_expr(tail and length_rule) else 2,
-        )
-        if tidx == cutlass.Int32(0):
-            main_count[0] = cutlass.Int32(main_rows[num_seqs]) - first_head_lo * (cutlass.Int32(main_rows[1]) // n_heads_out)
-            summary_count[0] = cutlass.Int32(summary_rows[num_seqs]) - first_head_lo * (cutlass.Int32(summary_rows[1]) // n_heads_out)
-        nvvm.barrier_cta_sync()
-        n_pieces = cutlass.Int32(cu_pieces.shape[0]) - cutlass.Int32(1)
-        n_items = n_heads_out * n_pieces
-        if cutlass.const_expr(tail and seed_row_base is not None):
-            if tidx == cutlass.Int32(0):
-                seed_rows = cutlass.Int32(0)
-                seed_b = cutlass.Int32(0)
-                while seed_b < batch_base:
-                    seed_len = expanded_cu_seqlen(1, cu_full, seed_b + 1) - expanded_cu_seqlen(1, cu_full, seed_b)
-                    seed_rows = seed_rows + (seed_len + seed_every_n - cutlass.Int32(1)) // seed_every_n
-                    seed_b = seed_b + cutlass.Int32(1)
-                seed_row_base[0] = seed_rows
-        if cutlass.const_expr(exit_slots is not None and not tail):
-            # ---- exit-slot table + exit slot bases ---------------------------------------
-            exit_slot_table_body(b_t, tidx, ORDER_THREADS, num_seqs, cu_seqlens, exit_slots)
-            exit_base_table_body(b_t, tidx, ORDER_THREADS, n_heads_out, n_pieces, cu_seqlens, cu_pieces, main_rows, exit_base)
-        if cutlass.const_expr(exit_slots is not None and tail):
-            exit_base_table_body(
-                b_t, tidx, ORDER_THREADS, n_heads_out, n_pieces, cu_seqlens, cu_pieces, main_rows, exit_base, slot_base=cutlass.Int32(2) * batch_base
+        if cutlass.const_expr(short_single_sequence):
+            # One sequence, with at least one CTA per head and piece.
+            seq_start = cutlass.Int32(cu_seqlens[0])
+            seq_end = cutlass.Int32(cu_seqlens[1])
+            length = seq_end - seq_start
+            total_chunks = cute.ceil_div(length, b_t)
+            span_chunks = chunks_per_slot(unit_chunks, total_chunks, pieces)
+            span, last = piece_span(pieces, unit_chunks, b_t, 1, length_rule, length, span_chunks)
+            main_size = (last + cutlass.Int32(1)) * n_heads_out
+            summary_size = last * n_heads_out
+            if tidx == 0:
+                main_count[0] = main_size
+                summary_count[0] = summary_size
+                main_rows[0] = cutlass.Int32(0)
+                main_rows[1] = main_size
+                summary_rows[0] = cutlass.Int32(0)
+                summary_rows[1] = summary_size
+            if tidx < scheduler.shape[0]:
+                scheduler[tidx] = cutlass.Int32(0)
+            index = tidx
+            while index < cu_pieces.shape[0]:
+                offset = cutlass.Int64(index) * span
+                cu_pieces[index] = seq_start + cutlass.min(offset, cutlass.Int64(length)).to(cutlass.Int32)
+                index = index + cutlass.Int32(256)
+            nvvm.barrier_cta_sync()
+            index = tidx
+            while index < main_size:
+                write_item(False, b_t, n_heads_out, cu_pieces, None, work_items, index, index, chain=True, mRowBase=main_rows)
+                if index < summary_size:
+                    write_item(
+                        False, b_t, n_heads_out, cu_pieces, None, work_items_summary, index, index, chain=True, mRowBase=summary_rows, mSlotRows=main_rows
+                    )
+                index = index + cutlass.Int32(256)
+            n_pieces = cutlass.Int32(cu_pieces.shape[0]) - cutlass.Int32(1)
+        else:
+            # ---- piece table -----------------------------------------------------------------
+            piece_table_body(
+                ORDER_THREADS,
+                pieces,
+                unit_chunks,
+                b_t,
+                1,
+                length_rule,
+                heads_out,
+                tidx,
+                num_seqs,
+                cu_seqlens,
+                cu_pieces,
+                main_rows,
+                summary_rows,
+                min_slots=CHAIN_MIN_PIECES if cutlass.const_expr(tail and length_rule) else 2,
             )
+            if tidx == cutlass.Int32(0):
+                main_count[0] = cutlass.Int32(main_rows[num_seqs]) - first_head_lo * (cutlass.Int32(main_rows[1]) // n_heads_out)
+                summary_count[0] = cutlass.Int32(summary_rows[num_seqs]) - first_head_lo * (cutlass.Int32(summary_rows[1]) // n_heads_out)
+            nvvm.barrier_cta_sync()
+            n_pieces = cutlass.Int32(cu_pieces.shape[0]) - cutlass.Int32(1)
+            n_items = n_heads_out * n_pieces
+            if cutlass.const_expr(tail and seed_row_base is not None):
+                if tidx == cutlass.Int32(0):
+                    seed_rows = cutlass.Int32(0)
+                    seed_b = cutlass.Int32(0)
+                    while seed_b < batch_base:
+                        seed_len = expanded_cu_seqlen(1, cu_full, seed_b + 1) - expanded_cu_seqlen(1, cu_full, seed_b)
+                        seed_rows = seed_rows + (seed_len + seed_every_n - cutlass.Int32(1)) // seed_every_n
+                        seed_b = seed_b + cutlass.Int32(1)
+                    seed_row_base[0] = seed_rows
+            if cutlass.const_expr(exit_slots is not None and not tail):
+                # ---- exit-slot table + exit slot bases ---------------------------------------
+                exit_slot_table_body(b_t, tidx, ORDER_THREADS, num_seqs, cu_seqlens, exit_slots)
+                exit_base_table_body(b_t, tidx, ORDER_THREADS, n_heads_out, n_pieces, cu_seqlens, cu_pieces, main_rows, exit_base)
+            if cutlass.const_expr(exit_slots is not None and tail):
+                exit_base_table_body(
+                    b_t, tidx, ORDER_THREADS, n_heads_out, n_pieces, cu_seqlens, cu_pieces, main_rows, exit_base, slot_base=cutlass.Int32(2) * batch_base
+                )
 
-        # ---- work-item tables --------------------------------------------------------
-        sKey = cutlass.Array(cutlass.Int32, ORDER_CAPACITY, space=cutlass.AddressSpace.smem, alignment=16)
-        sIdx = cutlass.Array(cutlass.Int32, ORDER_CAPACITY, space=cutlass.AddressSpace.smem, alignment=16)
-        sSpread = cutlass.Array(cutlass.Int32, 2, space=cutlass.AddressSpace.smem, alignment=8)
-        order_body(
-            False,
-            b_t,
-            ORDER_THREADS,
-            ORDER_ELEMENTS,
-            tidx,
-            n_heads_out,
-            n_items,
-            cu_pieces,
-            None,
-            main_count,
-            work_items,
-            scheduler,
-            sKey,
-            sIdx,
-            sSpread,
-            num_ctas=num_ctas,
-            chain=True,
-            mRowBase=main_rows,
-            first_head_lo=head_floor,
-        )
-        nvvm.barrier_cta_sync()
-        order_body(
-            False,
-            b_t,
-            ORDER_THREADS,
-            ORDER_ELEMENTS,
-            tidx,
-            n_heads_out,
-            n_items,
-            cu_pieces,
-            None,
-            summary_count,
-            work_items_summary,
-            None,
-            sKey,
-            sIdx,
-            sSpread,
-            num_ctas=num_ctas,
-            chain=True,
-            mRowBase=summary_rows,
-            mSlotRows=main_rows,
-            first_head_lo=head_floor,
-        )
+            # ---- work-item tables --------------------------------------------------------
+            sKey = cutlass.Array(cutlass.Int32, ORDER_CAPACITY, space=cutlass.AddressSpace.smem, alignment=16)
+            sIdx = cutlass.Array(cutlass.Int32, ORDER_CAPACITY, space=cutlass.AddressSpace.smem, alignment=16)
+            sSpread = cutlass.Array(cutlass.Int32, 2, space=cutlass.AddressSpace.smem, alignment=8)
+            order_body(
+                False,
+                b_t,
+                ORDER_THREADS,
+                ORDER_ELEMENTS,
+                tidx,
+                n_heads_out,
+                n_items,
+                cu_pieces,
+                None,
+                main_count,
+                work_items,
+                scheduler,
+                sKey,
+                sIdx,
+                sSpread,
+                num_ctas=num_ctas,
+                chain=True,
+                mRowBase=main_rows,
+                first_head_lo=head_floor,
+            )
+            nvvm.barrier_cta_sync()
+            order_body(
+                False,
+                b_t,
+                ORDER_THREADS,
+                ORDER_ELEMENTS,
+                tidx,
+                n_heads_out,
+                n_items,
+                cu_pieces,
+                None,
+                summary_count,
+                work_items_summary,
+                None,
+                sKey,
+                sIdx,
+                sSpread,
+                num_ctas=num_ctas,
+                chain=True,
+                mRowBase=summary_rows,
+                mSlotRows=main_rows,
+                first_head_lo=head_floor,
+            )
         # ---- descriptor arrays -------------------------------------------------------
         checkpoint_row_base = None
         if cutlass.const_expr(tail and checkpoints is not None):
@@ -307,6 +343,7 @@ def chain_prologue(
     seed_every_n=None,
     seed_row_base=None,
     tail_enable=None,
+    short_single_sequence: cutlass.Constexpr[bool] = False,
 ) -> None:
     """One-launch chain prologue: the piece table, the LPT-ordered work-item tables, the per-piece TMA-descriptor
     arrays of the prefill and the bprop, and in the backward the exit-slot table and the per-piece exit slot bases."""
@@ -427,7 +464,8 @@ def chain_prologue(
         seed_n,
         seed_row_base,
         tail_enable,
-    ).launch(grid=(1, 1, 1), block=(ORDER_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL)
+        short_single_sequence,
+    ).launch(grid=(1, 1, 1), block=(256 if short_single_sequence else ORDER_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL)
 
 
 frost_mamba2_chain_prologue.set_name_prefix("cudnn", remove_cutlass_symbol=False)

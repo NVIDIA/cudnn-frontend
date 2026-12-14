@@ -133,6 +133,7 @@ def chain_forward_host(
     fold_transition: Optional[cute.Tensor] = None,
     fold_seed: Optional[cute.Tensor] = None,
     fold_composed: Optional[cute.Tensor] = None,
+    fold_local_carry: cutlass.Constexpr[bool] = False,
 ) -> None:
     if cutlass.const_expr(fold_update is not None):
         launch_scalar_state_chain(
@@ -212,7 +213,18 @@ def chain_forward_host(
         cu_full=cu_full,
         batch_base=batch_base,
         tail_enable=tail_enable,
+        short_single_sequence=fold_local_carry,
     )
+    carry_peaks = None
+    carry_transition = None
+    state_in = state_x
+    if cutlass.const_expr(fold_local_carry):
+        carry_transition = transition
+        state_in = state_h
+        carry_peaks = cute.make_tensor(
+            state_x.iterator,
+            cute.make_layout((state_x.shape[0], state_x.shape[1], 4), stride=(state_x.stride[0], state_x.stride[1], 1)),
+        )
     mamba2_recompute_f16.host(
         summary_cfg,
         1,
@@ -239,30 +251,32 @@ def chain_forward_host(
         dt_max,
         words,
         stream,
+        carry_peaks=carry_peaks,
     )
-    launch_scalar_state_chain(
-        heads_out,
-        dim_v,
-        dim_k,
-        chain_rows,
-        pieces,
-        has_seed,
-        False,
-        False,
-        True,
-        num_seqs,
-        state_h,
-        transition,
-        state_x,
-        seed,
-        None,
-        main_rows,
-        seed_indices,
-        composed,
-        stream,
-        mTailEnable=tail_enable,
-        first_head_lo=first_head_lo,
-    )
+    if cutlass.const_expr(not fold_local_carry):
+        launch_scalar_state_chain(
+            heads_out,
+            dim_v,
+            dim_k,
+            chain_rows,
+            pieces,
+            has_seed,
+            False,
+            False,
+            True,
+            num_seqs,
+            state_h,
+            transition,
+            state_x,
+            seed,
+            None,
+            main_rows,
+            seed_indices,
+            composed,
+            stream,
+            mTailEnable=tail_enable,
+            first_head_lo=first_head_lo,
+        )
     mamba2_prefill_f16.host(
         prefill_cfg,
         q,
@@ -276,7 +290,7 @@ def chain_forward_host(
         o,
         o_pre,
         cu_pieces,
-        state_x,
+        state_in,
         None,
         final_state,
         None,
@@ -290,6 +304,8 @@ def chain_forward_host(
         dt_max,
         words,
         stream,
+        carry_transition=carry_transition,
+        carry_peaks=carry_peaks,
     )
 
 
@@ -402,7 +418,20 @@ def build_chain_forward(
     io_dtype = get_dtype(q.dtype)
     has_seed = seed is not None
     seed_name = dtype_name(seed.dtype) if has_seed else "float32"
+    fold_local_carry = (
+        io_dtype == cutlass.BFloat16
+        and int(num_seqs) == 1
+        and q.shape[0] >= 4096
+        and DK == 128
+        and DV == 64
+        and not tail
+        and tail_enable is None
+        and not length_rule
+        and int(pieces) * int(heads_out) <= int(num_sm)
+        and all(buffer is None for buffer in (seed, composed, seed_indices, final_state, final_indices, checkpoints, *fold_buffers))
+    )
     disk_key = (
+        fold_local_carry,
         str(q.dtype),
         str(gate.dtype),
         str(a.dtype),
@@ -528,6 +557,7 @@ def build_chain_forward(
             from_dlpack(tail_enable, assumed_align=16).mark_layout_dynamic() if tail_enable is not None else None,
             fold_rows,
             *fold_placeholders,
+            fold_local_carry,
             cache_key=repr((__name__, disk_key)),
             symbol="frost_la_mamba2_chain_forward_f16",
             options="--enable-tvm-ffi --opt-level 2",

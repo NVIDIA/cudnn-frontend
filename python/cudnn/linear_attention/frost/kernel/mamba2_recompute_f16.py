@@ -561,6 +561,7 @@ def compute1_warp_group(
     mState_init,
     mComposed,
     mState_out,
+    mCarryPeaks,
     mSeedIndices,
     mFinalIndices,
     checkpoint_every_n_tokens,
@@ -778,11 +779,19 @@ def compute1_warp_group(
                 if cutlass.const_expr(mFinalIndices is not None):
                     final_row = cutlass.Int32(mFinalIndices[batch_idx])
                 gState_out = mState_out[None, None, head_o, final_row]
+                peak = cutlass.Uint32(0)
                 for i in cutlass.range_constexpr(num_ldtms):
                     state_vector = nvvm.tcgen05_ld("32x32b", nvvm.make_tmem_ptr(row_lo_addr + tmem_state_col + i * ldtm_width, cutlass.Float32), num=32)
                     nvvm.tcgen05_wait("load")
                     for t in cutlass.range_constexpr(ldtm_width):
                         gState_out[i * ldtm_width + t + v_offset, cg1_tidx] = state_vector[t].to(mState_out.element_type)
+                        if cutlass.const_expr(mCarryPeaks is not None):
+                            bits = state_vector[t].bitcast(cutlass.Uint32) & cutlass.Uint32(0x7FFFFFFF)
+                            peak = cutlass.max(peak, bits)
+                if cutlass.const_expr(mCarryPeaks is not None):
+                    peak = cute.arch.warp_redux_sync(value=peak, kind="max", mask_and_clamp=0xFFFFFFFF)
+                    if cg1_tidx % 32 == 0:
+                        mCarryPeaks[final_row, head_o, cg1_tidx // 32] = peak.bitcast(cutlass.Float32)
         else:
             if cutlass.const_expr(cfg.store_final_state):
                 final_row = batch_idx
@@ -807,6 +816,10 @@ def compute1_warp_group(
                     for p in cutlass.range_constexpr(cfg.d_v):
                         gState_out[p + v_offset, cg1_tidx] = cutlass.Float32(0.0).to(mState_out.element_type)
 
+                if cutlass.const_expr(mCarryPeaks is not None):
+                    if cg1_tidx % 32 == 0:
+                        mCarryPeaks[final_row, head_o, cg1_tidx // 32] = cutlass.Float32(0.0)
+
         tile_idx, scheduler_state = scheduler_next_tile(cfg, bars, sScheduler, scheduler_state, elect_one, rz)
 
     bars.mb_tmem_done[0].arrive()
@@ -830,6 +843,7 @@ def frost_mamba2_recompute(
     mState_init: Optional[cute.Tensor],
     mComposed: Optional[cute.Tensor],
     mState_out: Optional[cute.Tensor],
+    mCarryPeaks: Optional[cute.Tensor],
     mSeedIndices: Optional[cute.Tensor],
     mFinalIndices: Optional[cute.Tensor],
     mWorkItems: cute.Tensor,
@@ -974,6 +988,7 @@ def frost_mamba2_recompute(
             mState_init=mState_init,
             mComposed=mComposed,
             mState_out=mState_out,
+            mCarryPeaks=mCarryPeaks,
             mSeedIndices=mSeedIndices,
             mFinalIndices=mFinalIndices,
             checkpoint_every_n_tokens=checkpoint_every_n_tokens,
@@ -1381,6 +1396,7 @@ def host(
     tensormap_workspace: cute.Tensor,
     stream: cuda.CUstream,
     seed_row_base: Optional[cute.Tensor] = None,
+    carry_peaks: Optional[cute.Tensor] = None,
 ):
     batch_size = cu_seqlens.shape[0] - 1
     heads_out = cutlass.Int32(gate.shape[1])
@@ -1447,6 +1463,7 @@ def host(
         state_in,
         composed,
         state_out,
+        carry_peaks,
         seed_indices,
         final_indices,
         work_items,
