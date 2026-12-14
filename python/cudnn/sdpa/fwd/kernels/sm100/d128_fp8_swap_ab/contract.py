@@ -151,8 +151,8 @@ def mismatch(facts, knobs):
 
 
 def pdl_fields(facts, knobs, live_columns: int) -> dict:
-    """The lowering's PDL fields: the tile and its split combine launch with PDL unless opted out or a split sink folds in combine
-    entries without a PDL form. The tile releases its dependent after the prologue only when the grid it is LAUNCHED with fits one wave
+    """The lowering's PDL fields: the tile and its split combine launch with PDL unless opted out, a split sink folds in combine
+    entries without a PDL form, or the plan reduces its partials inside the launch (CLUSTER_K_REDUCE has no PDL form). The tile releases its dependent after the prologue only when the grid it is LAUNCHED with fits one wave
     of SMs (checked in the kernel: a plan's batch can exceed the graph's), else at exit. A graph whose grid is wider than one wave
     takes PDL only where that is faster: SM100, and SM107 when each CTA streams at most PDL_WIDE_KEYS keys."""
     from cudnn.frost.pdl import graph_pdl_default
@@ -163,7 +163,7 @@ def pdl_fields(facts, knobs, live_columns: int) -> dict:
     ctas = facts.b * (facts.h_q // heads_per_tile) * -(-facts.s_q // q_box_tokens) * split
     one_wave = ctas <= (facts.device_sm_count or 0)
     wide_ok = facts.device_cc == (10, 0) or (facts.device_cc == (10, 7) and -(-facts.s_kv // split) <= PDL_WIDE_KEYS)
-    use_pdl = graph_pdl_default() and not facts.has_sink and (one_wave or wide_ok)
+    use_pdl = graph_pdl_default() and not facts.has_sink and not knobs.cluster_reduce and (one_wave or wide_ok)
     return dict(use_pdl=use_pdl, pdl_release_ctas=(facts.device_sm_count or 0) if use_pdl else 0)
 
 
