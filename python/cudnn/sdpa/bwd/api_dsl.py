@@ -500,6 +500,7 @@ class SdpaBwdDslSm120(SdpaBwdDsl):
             use_pdl=graph_pdl_default(),
             signed_scale=self.runtime_scale or self.scale_softmax <= 0,
         )
+        self._signed_scale = params.signed_scale
         self._k_mod = _load_sm120_kernel_module(params)
         self._compiled_kernel = self._k_mod.compile(
             compute_capability=self.compute_capability,
@@ -592,6 +593,9 @@ class SdpaBwdDslSm120(SdpaBwdDsl):
 
         if self._compiled_kernel is None:
             raise RuntimeError("SdpaBwdDslSm120 kernel is not compiled")
+        # The positive-scale kernel multiplies after the mask: a scale <= 0 would turn a masked -inf into +inf or NaN.
+        if scale_softmax is not None and scale_softmax <= 0 and not self._signed_scale:
+            raise ValueError(f"scale_softmax = {scale_softmax}: this plan was compiled for a positive scale_softmax; compile it with the scale it runs")
 
         from cudnn.sdpa.fwd.prepared import facts_of_tensor
         from .prepared import ROLES, execute
