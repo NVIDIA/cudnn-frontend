@@ -9,6 +9,11 @@
 # synchronization, and a tcgen05.mma + tcgen05.commit handshake for the TMEM
 # accumulator.
 #
+# The producer uses C -> S -> R -> T for all shapes solely to avoid a separate
+# traversal ordering branch for C=96, K=96. No speedup is observed over
+# S -> R -> T -> C for large inputs.
+
+#
 # Data movement:
 #   - A (activations) is loaded via im2col TMA:
 #     prims.cp_async_bulk_tensor_shared_cluster_global with TMALoadMode.IM2COL,
