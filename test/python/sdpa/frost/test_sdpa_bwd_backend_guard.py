@@ -411,3 +411,155 @@ def test_nonpositive_scale_guard_is_current(monkeypatch):
         )
     elif cudnn.backend_version() >= recorded:
         assert not wrong, f"cuDNN {cudnn.backend_version()} (scale, engine, wrong) {outcomes} at or above the recorded fix {recorded}"
+
+
+# Backend engine 6 on cc 9.0 returns a wrong dQ for a deterministic dense backward at head pairs inside
+# 128 < D_QK <= 192, 64 < D_V <= 128 other than (192, 128), unless the mask is causal on the top-left diagonal.
+
+_DET_DENSE = dict(thd=False, deterministic=True, d_qk=192, d_v=96, s_q=300, s_kv=300, device_cc=(9, 0))
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        dict(),
+        dict(d_qk=136, d_v=72),
+        dict(d_qk=160, d_v=128),
+        dict(d_qk=184, d_v=128),
+        dict(d_qk=192, d_v=120),
+        dict(dtype=cudnn.data_type.HALF),
+        dict(causal=True, bottom_right=True, s_q=200),
+        dict(right_band_widening=True),
+        dict(window_left=64),  # a left window without a causal bound
+        dict(h_q=8, h_kv=2),
+        dict(padded=True),
+    ],
+)
+def test_deterministic_dense_dq_guard_arms(monkeypatch, over):
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 92900)
+    result = guard.backend_engine_guard(None, _facts(**{**_DET_DENSE, **over}))
+    assert set(result) == {6} and all("deterministic" in reason for reason in result.values())
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        dict(deterministic=False),
+        dict(thd=True),
+        dict(causal=True),
+        dict(causal=True, s_q=200),  # top-left diagonal, unequal lengths
+        dict(causal=True, bottom_right=True),  # a square graph: the two alignments are one mask
+        dict(causal=True, window_left=64),
+        dict(d_qk=192, d_v=128),
+        dict(d_qk=128, d_v=96),
+        dict(d_qk=200, d_v=96),
+        dict(d_qk=192, d_v=64),
+        dict(d_qk=192, d_v=136),
+        dict(device_cc=(8, 0)),
+        dict(device_cc=(10, 0)),
+        dict(device_cc=(12, 0)),
+        dict(is_backward=False),
+        dict(is_fp8=True),
+        dict(is_mxfp8=True),
+        dict(dtype=cudnn.data_type.FLOAT),
+    ],
+)
+def test_deterministic_dense_dq_guard_preserves_other_domains(monkeypatch, over):
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 92900)
+    assert guard.backend_engine_guard(None, _facts(**{**_DET_DENSE, **over})) == {}
+
+
+def test_deterministic_dense_dq_guard_version_bound(monkeypatch):
+    facts = _facts(**_DET_DENSE)
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 93100)
+    monkeypatch.setattr(guard, "DETERMINISTIC_DENSE_DQ_FIXED_IN", 93100)
+    assert guard.backend_engine_guard(None, facts) == {}
+    monkeypatch.setattr(guard, "DETERMINISTIC_DENSE_DQ_FIXED_IN", 93101)
+    assert set(guard.backend_engine_guard(None, facts)) == {6}
+
+
+def _deterministic_dense_part():
+    import torch
+
+    cc = tuple(torch.cuda.get_device_capability()) if torch.cuda.is_available() else None
+    if cc not in guard.DETERMINISTIC_DENSE_DQ_ENGINES:
+        pytest.skip("the deterministic dense backward guard covers cc 9.0 devices")
+    return cc
+
+
+def _deterministic_dense_case(dq, dv, *, causal=False, hkv=4):
+    """Deterministic dense bf16 backward at a head pair of the guarded domain; gradients against the fp64 reference."""
+    import torch
+
+    import test_sdpa_bwd_dsl_sm107 as helper
+
+    b, h, s, dt = 2, 4, 300, torch.bfloat16
+    gen = torch.Generator(device="cpu").manual_seed(23)
+
+    def operand(heads, d):
+        return torch.randn(b, s, heads, d, generator=gen).to(device="cuda", dtype=dt).permute(0, 2, 1, 3)
+
+    q, k, v, do = operand(h, dq), operand(hkv, dq), operand(hkv, dv), operand(h, dv)
+    o64, lse, _, *want = helper._reference64(q, k, v, do, helper._causal_keep(s, s) if causal else None, h // hkv)
+    tensors = dict(q=q, k=k, v=v, do=do, o=helper._bshd_empty(b, s, h, dv, dt).copy_(o64), stats=lse.float().unsqueeze(-1).contiguous())
+    for name, heads, d in (("dq", h, dq), ("dk", hkv, dq), ("dv", hkv, dv)):
+        tensors[name] = helper._bshd_empty(b, s, heads, d, dt, fill=float("nan"))
+    graph, refs, outputs = helper._half_bwd_graph(
+        b=b, hq=h, hkv=hkv, sq=s, skv=s, d=dq, d_v=dv, dt=dt, use_causal_mask=causal, use_deterministic_algorithm=True
+    )
+    graph.validate()
+    graph.build_operation_graph()
+    refs.update(zip(("dq", "dk", "dv"), outputs))
+    return graph, {refs[name]: value for name, value in tensors.items()}, tensors, want
+
+
+@pytest.mark.parametrize("dims", [(192, 96), (160, 128), (136, 72)], ids=lambda dims: f"d{dims[0]}x{dims[1]}")
+@pytest.mark.parametrize("causal,hkv", [(False, 4), (False, 1), (True, 4)], ids=["unmasked", "unmasked-mqa", "causal"])
+def test_deterministic_dense_backend_plans_are_right_or_withheld(monkeypatch, dims, causal, hkv):
+    """Default rank: every backend plan offered for the graph returns the reference gradients, and so does the plan the
+    graph selects."""
+    from cudnn.engines.engine_ids import is_python_engine
+
+    _deterministic_dense_part()
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    graph, pack, tensors, want = _deterministic_dense_case(*dims, causal=causal, hkv=hkv)
+    graph.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    excluded = guard.backend_engine_guard(graph, graph._facts_for(graph_analyzer.analyze))
+    assert set(excluded) == (set() if causal else {6})
+    backend = [i for i, plan in enumerate(graph.plans) if not is_python_engine(plan.engine_id)]
+    assert not {int(graph.plans[i].engine_id) for i in backend} & set(excluded)
+    for index in [0] + backend:
+        _run_backend_plan(graph, pack, tensors, index)
+        assert not _gradients_wrong(tensors, want), graph.get_plan_name_at_index(index)
+
+
+def test_deterministic_dense_dq_guard_is_current(monkeypatch):
+    """Detector for DETERMINISTIC_DENSE_DQ_FIXED_IN: with the guard lifted, the guarded engine's plan runs the unmasked
+    deterministic graph at two head pairs of the domain. While no fix version is recorded it must still be wrong (right
+    gradients fail with the version to record); at or above a recorded version it must be right."""
+    cc = _deterministic_dense_part()
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    recorded = guard.DETERMINISTIC_DENSE_DQ_FIXED_IN
+    monkeypatch.setattr(guard, "DETERMINISTIC_DENSE_DQ_FIXED_IN", 0)  # lift the guard
+    engines = set(guard.DETERMINISTIC_DENSE_DQ_ENGINES[cc])
+    outcomes = []
+    for dims in ((192, 96), (160, 128)):
+        graph, pack, tensors, want = _deterministic_dense_case(*dims)
+        graph.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+        seen = set()
+        for index, plan in enumerate(graph.plans):
+            engine = int(plan.engine_id)
+            if engine in engines and engine not in seen:
+                seen.add(engine)
+                _run_backend_plan(graph, pack, tensors, index)
+                outcomes.append((dims, engine, _gradients_wrong(tensors, want)))
+    if not outcomes:
+        pytest.skip(f"cuDNN {cudnn.backend_version()} offers none of engines {sorted(engines)} for this graph")
+    wrong = [outcome for outcome in outcomes if outcome[2]]
+    if recorded is None:
+        assert len(wrong) == len(outcomes), (
+            f"cuDNN {cudnn.backend_version()} (head pair, engine, wrong) {outcomes}: some guarded plans return the right gradients; narrow "
+            f"the guard to the wrong ones or record DETERMINISTIC_DENSE_DQ_FIXED_IN = {cudnn.backend_version()} in sdpa/bwd/backend_guard.py"
+        )
+    elif cudnn.backend_version() >= recorded:
+        assert not wrong, f"cuDNN {cudnn.backend_version()} (head pair, engine, wrong) {outcomes} at or above the recorded fix {recorded}"

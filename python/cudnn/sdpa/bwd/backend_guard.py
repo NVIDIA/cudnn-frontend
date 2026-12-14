@@ -29,6 +29,38 @@ NONPOSITIVE_SCALE_NAN_TAIL_KV_TILE = 128
 # detector is test_sdpa_bwd_backend_guard.py::test_nonpositive_scale_guard_is_current.
 NONPOSITIVE_SCALE_NAN_FIXED_IN: Optional[int] = None
 
+# Backend engine 6 (cc 9.0) returns a wrong dQ, and with fewer KV heads than query heads a wrong dK, for a deterministic
+# f16 / bf16 dense backward whose head pair is inside 128 < D_QK <= 192, 64 < D_V <= 128 other than (192, 128), when a
+# key right of the top-left diagonal is visible: no causal mask, a widened right band, or a bottom-right diagonal with
+# S_kv != S_q. A causal mask on the top-left diagonal, the pair (192, 128), packed graphs and the same graphs without
+# the deterministic request are right.
+DETERMINISTIC_DENSE_DQ_ENGINES = {(9, 0): (6,)}
+# First backend version that returns the right gradients; None while no such version is known. The detector is
+# test_sdpa_bwd_backend_guard.py::test_deterministic_dense_dq_guard_is_current.
+DETERMINISTIC_DENSE_DQ_FIXED_IN: Optional[int] = None
+
+
+def _deterministic_dense_dq_engine_guard(facts):
+    import cudnn
+
+    engines = DETERMINISTIC_DENSE_DQ_ENGINES.get(facts.device_cc, ())
+    if not engines or not facts.deterministic or facts.thd or facts.is_fp8 or facts.is_mxfp8:
+        return {}
+    if facts.dtype not in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16):
+        return {}
+    if not (128 < facts.d_qk <= 192 and 64 < facts.d_v <= 128) or (facts.d_qk, facts.d_v) == (192, 128):
+        return {}
+    if facts.causal and (not facts.bottom_right or facts.s_q == facts.s_kv):
+        return {}
+    if DETERMINISTIC_DENSE_DQ_FIXED_IN is not None and cudnn.backend_version() >= DETERMINISTIC_DENSE_DQ_FIXED_IN:
+        return {}
+    return {
+        engine: f"cuDNN {cudnn.backend_version_string()} engine {engine} returns incorrect gradients for deterministic dense SDPA backward "
+        "with 128 < d_qk <= 192 and 64 < d_v <= 128 (other than 192 / 128) unless the mask is causal on the top-left diagonal; "
+        "other engines serve this graph"
+        for engine in engines
+    }
+
 
 def _nonpositive_scale_engine_guard(facts):
     import cudnn
@@ -55,8 +87,9 @@ def backend_engine_guard(graph, facts):
     if facts is None or facts.invalid is not None or not facts.is_backward:
         return {}
     excluded = _ragged_tile_mapping_engine_guard(facts)
-    for engine, reason in _nonpositive_scale_engine_guard(facts).items():
-        excluded.setdefault(engine, reason)
+    for guard in (_nonpositive_scale_engine_guard, _deterministic_dense_dq_engine_guard):
+        for engine, reason in guard(facts).items():
+            excluded.setdefault(engine, reason)
     return excluded
 
 

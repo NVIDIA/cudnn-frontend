@@ -909,6 +909,7 @@ graph.sdpa_backward(
 - `diagonal_band_right_bound` (Optional[int]): Must match the forward pass.
 - `dropout` (Optional[tuple]): Dropout configuration. Must match the forward pass to ensure the same dropout mask is applied.
 - `use_deterministic_algorithm` (Optional[bool]): If True, forces deterministic gradient computation. This ensures bitwise-identical results across multiple runs but may be slower. Default is False.
+  - **Known issue (backward, f16/bf16, cc 9.0)**: backend engine 6 returns a wrong dQ (and, with fewer KV heads than query heads, a wrong dK) for a deterministic dense graph whose head pair is inside `128 < d_qk <= 192`, `64 < d_v <= 128` other than (192, 128), unless the mask is causal on the top-left diagonal. The frontend keeps the engine off such graphs until a cuDNN release with the fix is recorded in `DETERMINISTIC_DENSE_DQ_FIXED_IN` (`python/cudnn/sdpa/bwd/backend_guard.py`); the remaining backend engines and FROST serve them. Packed graphs and graphs without the deterministic request are not affected.
 - `compute_data_type` (Optional[cudnn.data_type]): Data type for internal computation.
 - `name` (Optional[str]): Name for the operation.
 
