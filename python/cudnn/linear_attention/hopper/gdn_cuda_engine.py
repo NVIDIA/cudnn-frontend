@@ -375,6 +375,24 @@ class GdnHopperCudaEngine(BaseEngine):
         reason = declared_layout_reason(node, ENGINE, inputs_too=False)
         if reason is not None:
             raise NotImplementedError(reason)
+        # The launches take T, N and the head counts from q and v, so every other port must be declared at exactly
+        # the extent the kernels index; a smaller one would be written past its end, and grouped heads carried only
+        # by dO / dV would reach the equal-head backward.
+        t, n, hq, hv, d = facts.total_t, facts.n_seq, facts.h_q, facts.h_v, HEAD_DIM
+        want = {
+            **dict.fromkeys(("q", "k", "dQ", "dK"), (t, hq, d)),
+            **dict.fromkeys(("v", "O", "dO", "dV"), (t, hv, d)),
+            **dict.fromkeys(("g", "beta", "dG", "dBeta"), (t, hv)),
+            **dict.fromkeys(("initial_state", "final_state", "d_initial_state", "d_final_state"), (n, hv, d, d)),
+            "cu_seqlens": (n + 1,),
+        }
+        for ports in (node.inputs, node.outputs):
+            for name, tensor in ports.items():
+                if tensor is None or name not in want:
+                    continue
+                got = tuple(int(x) for x in tensor.dim)
+                if got != want[name]:
+                    raise NotImplementedError(f"{ENGINE}: '{name}' must be declared {want[name]} for q {(t, hq, d)} and v {(t, hv, d)}, got {got}")
 
         # --- dtypes. q/k/v and their gradients are bf16; the gate, beta and their gradients
         # fp32; a state is carried in fp32 and converted at execute when it arrives as bf16.

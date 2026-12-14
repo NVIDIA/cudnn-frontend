@@ -467,6 +467,64 @@ def test_grouped_value_heads_forward(launches, lengths, qk_heads, v_heads):
     assert torch.equal(out, run_engine(expanded, cu)[0]), "grouped value heads differ from the same q/k expanded per value head"
 
 
+def _pinned_graph(backward, declared):
+    """A graph-API GDN graph (2 sequences, 96 tokens each) at the ``declared`` port dims, built with this engine pinned."""
+    t, n = 192, 2
+    bf16, fp32 = cudnn.data_type.BFLOAT16, cudnn.data_type.FLOAT
+    kinds = {"q": bf16, "k": bf16, "v": bf16, "dO": bf16, "g": fp32, "beta": fp32, "initial_state": fp32, "cu_seqlens": cudnn.data_type.INT32}
+    graph = cudnn.pygraph()
+    ports = {name: graph.tensor(dims, data_type=kinds[name], name=name) for name, dims in declared.items() if name != "O"}
+    if backward:
+        graph.gdn_bwd(**ports, scale=1.0, name="gdn_bwd")
+    else:
+        o_port = graph.gdn(**ports, scale=1.0, output_final_state=False, name="gdn")[0]
+        o_port.set_output(True).set_data_type(bf16)
+        if "O" in declared:
+            dims = declared["O"]
+            o_port.set_dim(dims).set_stride([dims[1] * dims[2], dims[2], 1])
+    graph.validate()
+    graph.build_operation_graph()
+    graph.create_execution_plans([cudnn.heur_mode.A])
+    names = [graph.get_plan_name_at_index(i) for i in range(len(graph.plans))]
+    graph.select_plan(names.index(ENGINE))
+    graph.check_support()
+    graph.build_plans()
+    return t, n
+
+
+def _ports(t, n, qk_heads, v_heads, **changes):
+    dims = {
+        "q": [t, qk_heads, DIM],
+        "k": [t, qk_heads, DIM],
+        "v": [t, v_heads, DIM],
+        "g": [t, v_heads],
+        "beta": [t, v_heads],
+        "cu_seqlens": [n + 1],
+        "initial_state": [n, v_heads, DIM, DIM],
+    }
+    dims.update(changes)
+    return dims
+
+
+@requires_hopper
+@pytest.mark.parametrize(
+    "backward, port, declared",
+    [
+        pytest.param(False, "O", _ports(192, 2, 2, 4, O=[192, 2, DIM]), id="fwd_O_at_qk_heads"),
+        pytest.param(False, "initial_state", _ports(192, 2, 2, 4, initial_state=[2, 2, DIM, DIM]), id="fwd_state_at_qk_heads"),
+        pytest.param(True, "dO", _ports(192, 2, 2, 2, dO=[192, 4, DIM]), id="bwd_grouped_dO"),
+    ],
+)
+@pytest.mark.L0
+def test_a_port_declared_off_the_kernel_geometry_is_declined_at_build(backward, port, declared):
+    """Every port the kernels index is checked against the q / v geometry when the plan is built, not at execute."""
+    if backward:
+        declared = {**declared, "dO": declared.get("dO", [192, 2, DIM])}
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match=f"gdn_hopper_cuda: .*'{port}' must be declared"):
+        _pinned_graph(backward, declared)
+    _pinned_graph(backward, _ports(192, 2, 2, 2 if backward else 4, **({"dO": [192, 2, DIM]} if backward else {})))
+
+
 @requires_hopper
 @pytest.mark.L0
 def test_grouped_value_heads_backward_is_declined(launches):
