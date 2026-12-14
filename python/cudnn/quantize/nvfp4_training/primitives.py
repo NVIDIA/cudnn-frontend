@@ -416,8 +416,8 @@ def swiglu_bwd_scalar(g: Float32, u: Float32, da: Float32, has_clamp: cutlass.Co
     dg = (da * uc) * (sig + silu * (Float32(1.0) - sig))
     du = da * silu
     if cutlass.const_expr(has_clamp):
-        if g >= limit:
+        if g > limit:
             dg = Float32(0.0)
-        if cute.math.abs(u) >= limit:
+        if cute.math.abs(u) > limit:
             du = Float32(0.0)
     return dg, du

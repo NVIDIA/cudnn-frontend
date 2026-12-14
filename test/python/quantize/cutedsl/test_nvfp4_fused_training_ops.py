@@ -12,7 +12,6 @@ import torch
 import torch.nn.functional as F
 
 import cudnn
-from cudnn.quantize.nvfp4_training import fused_kernels
 
 pytestmark = pytest.mark.L0
 
@@ -282,8 +281,10 @@ def test_nvfp4_fused_ops_explicit_stream_cuda_graph_and_zero_sync():
     )
     torch.cuda.synchronize()
 
-    # Zero D2H sync + plan-time-only compile cache reuse
-    cache_before = len(fused_kernels._FUSED_COMPILE_CACHE)
+    # Zero D2H sync + plan-time-only compile_cached reuse
+    from cudnn.frost import compiled_cache
+
+    hits_before = compiled_cache.stats()["memo_hits"]
     torch.cuda.set_sync_debug_mode("error")
     try:
         cudnn.ops.rmsnorm_rht_nvfp4_quantize_forward(x, w_rms)
@@ -304,17 +305,64 @@ def test_nvfp4_fused_ops_explicit_stream_cuda_graph_and_zero_sync():
     finally:
         torch.cuda.set_sync_debug_mode("default")
     torch.cuda.synchronize()
-    assert len(fused_kernels._FUSED_COMPILE_CACHE) == cache_before
+    assert compiled_cache.stats()["memo_hits"] >= hits_before + 4
 
-    # CUDA Graph capture & replay with pre-allocated AdamW output buffers
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    # CUDA Graph capture & two consecutive replays with device step tensor must match two eager steps
+    w_g = torch.full((k, k), 10.0, device="cuda", dtype=torch.float32)
+    g_g = torch.ones((k, k), device="cuda", dtype=torch.float32)
+    m_g = torch.zeros_like(w_g)
+    v_g = torch.zeros_like(w_g)
+    step_g = torch.zeros((1,), device="cuda", dtype=torch.int64)
+
+    w_e = w_g.clone()
+    m_e = m_g.clone()
+    v_e = v_g.clone()
+    for step_idx in (1, 2):
+        cudnn.ops.nvfp4_adamw_step_forward(w_e, g_g, m_e, v_e, enc, lr=1.0, beta1=0.9, beta2=0.999, eps=1e-8, weight_decay=0.0, step=step_idx)
+
+    # Warmup step-tensor specialization on side stream before graph capture
+    w_warm = w_g.clone()
+    m_warm = m_g.clone()
+    v_warm = v_g.clone()
+    step_warm = torch.ones((1,), device="cuda", dtype=torch.int64)
+    s_cap = torch.cuda.Stream()
+    s_cap.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s_cap):
         cudnn.ops.nvfp4_adamw_step_forward(
-            w_adam,
-            g_adam,
-            m_adam,
-            v_adam,
+            w_warm,
+            g_g,
+            m_warm,
+            v_warm,
             enc,
+            lr=1.0,
+            beta1=0.9,
+            beta2=0.999,
+            eps=1e-8,
+            weight_decay=0.0,
+            step=step_warm,
+            out_w_packed=out_wp,
+            out_w_scales=out_ws,
+            out_wt_packed=out_wtp,
+            out_wt_scales=out_wts,
+            out_amax=out_amax,
+        )
+    s_cap.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=s_cap):
+        step_g.add_(1)
+        cudnn.ops.nvfp4_adamw_step_forward(
+            w_g,
+            g_g,
+            m_g,
+            v_g,
+            enc,
+            lr=1.0,
+            beta1=0.9,
+            beta2=0.999,
+            eps=1e-8,
+            weight_decay=0.0,
+            step=step_g,
             out_w_packed=out_wp,
             out_w_scales=out_ws,
             out_wt_packed=out_wtp,
@@ -322,8 +370,113 @@ def test_nvfp4_fused_ops_explicit_stream_cuda_graph_and_zero_sync():
             out_amax=out_amax,
         )
     graph.replay()
+    graph.replay()
     torch.cuda.synchronize()
+    torch.testing.assert_close(w_g, w_e, atol=1e-5, rtol=1e-5)
+    # Two unit-gradient steps with lr=1, wd=0 must subtract 1.0 each (8.0, not ~7.656)
+    torch.testing.assert_close(w_g, torch.full_like(w_g, 8.0), atol=1e-4, rtol=1e-4)
     assert math.isfinite(out_amax.item()) and out_amax.item() > 0.0
+
+
+def test_rmsnorm_persistent_grid_over_4096_rows():
+    _require_sm100()
+    torch.manual_seed(7)
+    m, k = 4608, 4096
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(k, device="cuda", dtype=torch.bfloat16)
+    out = cudnn.ops.rmsnorm_rht_nvfp4_quantize_forward(x, w, rht=False, return_rstd=True, swizzle_scales=False)
+    xf = x.float()
+    rstd_ref = torch.rsqrt((xf * xf).mean(dim=-1) + 1e-5)
+    torch.testing.assert_close(out["rstd"], rstd_ref, atol=1e-3, rtol=1e-3)
+    y_ref = xf * rstd_ref.unsqueeze(-1) * w.float()
+    dq = _dequant_nvfp4(out["packed_tensor"], out["scale_tensor"], out["decode_scale"], m, k, swizzled=False)
+    assert F.cosine_similarity(dq.reshape(-1), y_ref.reshape(-1), dim=0).item() > 0.99
+
+
+def test_swiglu_bwd_clamp_boundary_includes_endpoints():
+    _require_sm100()
+    m, inner = 16, 16
+    limit = 1.0
+    gu = torch.full((m, 2 * inner), limit, device="cuda", dtype=torch.float32)
+    da = torch.ones((m, inner), device="cuda", dtype=torch.float32)
+    enc = torch.tensor([100.0], device="cuda", dtype=torch.float32)
+    out = cudnn.ops.swiglu_nvfp4_quantize_backward(
+        gu, da, enc, clamp_limit=limit, stochastic_rounding=False, rht=False, return_colwise=False, swizzle_scales=False
+    )
+    dq = _dequant_nvfp4(out["packed_tensor"], out["scale_tensor"], out["decode_scale"], m, 2 * inner, swizzled=False)
+    sig = 1.0 / (1.0 + math.exp(-limit))
+    expected_dg = limit * (sig + limit * sig * (1.0 - sig))
+    expected_du = limit * sig
+    torch.testing.assert_close(dq[:, :inner], torch.full((m, inner), expected_dg, device="cuda"), atol=0.1, rtol=0.1)
+    torch.testing.assert_close(dq[:, inner:], torch.full((m, inner), expected_du, device="cuda"), atol=0.1, rtol=0.1)
+
+
+def test_fused_ops_tuple_unpacking_stream0_and_version_bump(monkeypatch):
+    _require_sm100()
+    m, k = 32, 32
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    w_rms = torch.ones(k, device="cuda", dtype=torch.bfloat16)
+    res_in = torch.randn_like(x)
+    gu = torch.randn(m, 2 * k, device="cuda", dtype=torch.bfloat16)
+    da = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+
+    # Tuple unpacking must expose optional outputs alongside named keys
+    r_out = cudnn.ops.rmsnorm_rht_nvfp4_quantize_forward(x, w_rms, return_rstd=True, residual=res_in)
+    assert len(r_out) == 6
+    assert tuple(r_out.keys()) == ("packed_tensor", "scale_tensor", "encode_scale", "decode_scale", "rstd", "residual_output")
+    assert len(tuple(r_out)) == 6
+
+    s_out = cudnn.ops.swiglu_nvfp4_quantize_forward(gu, return_colwise=True)
+    assert len(s_out) == 6 and len(tuple(s_out)) == 6
+
+    sb_out = cudnn.ops.swiglu_nvfp4_quantize_backward(gu, da, return_colwise=True)
+    assert len(sb_out) == 6 and len(tuple(sb_out)) == 6
+
+    wf = torch.randn(k, k, device="cuda", dtype=torch.float32)
+    gf = torch.randn(k, k, device="cuda", dtype=torch.float32)
+    mf = torch.zeros_like(wf)
+    vf = torch.zeros_like(wf)
+    enc = torch.tensor([100.0], device="cuda", dtype=torch.float32)
+
+    # Raw stream=0 must not call torch.cuda.ExternalStream (Rule 5 sentinel-aware context)
+    def _forbid_external_stream(*args, **kwargs):
+        raise AssertionError("ExternalStream must not be called for default stream handle 0")
+
+    monkeypatch.setattr(torch.cuda, "ExternalStream", _forbid_external_stream)
+    ver_before = wf._version
+    a_out = cudnn.ops.nvfp4_adamw_step_forward(wf, gf, mf, vf, enc, return_transpose=True, collect_amax=True, stream=0)
+    assert wf._version == ver_before + 1
+    assert len(a_out) == 7 and len(tuple(a_out)) == 7
+    assert tuple(a_out.keys()) == (
+        "packed_tensor",
+        "scale_tensor",
+        "encode_scale",
+        "decode_scale",
+        "transposed_packed_tensor",
+        "transposed_scale_tensor",
+        "next_amax",
+    )
+
+
+def test_fused_ops_multi_device_cache_separation():
+    _require_sm100()
+    if torch.cuda.device_count() < 2:
+        pytest.skip("requires at least 2 CUDA devices")
+    for dev_idx in (0, 1):
+        dev = torch.device(f"cuda:{dev_idx}")
+        x = torch.randn(64, 64, device=dev, dtype=torch.bfloat16)
+        w = torch.ones(64, device=dev, dtype=torch.bfloat16)
+        out = cudnn.ops.rmsnorm_rht_nvfp4_quantize_forward(x, w, return_rstd=True)
+        assert out["packed_tensor"].device == dev
+        assert torch.isfinite(out["rstd"]).all()
+        wf = torch.randn(64, 64, device=dev, dtype=torch.float32)
+        gf = torch.randn(64, 64, device=dev, dtype=torch.float32)
+        mf = torch.zeros_like(wf)
+        vf = torch.zeros_like(wf)
+        enc = torch.tensor([100.0], device=dev, dtype=torch.float32)
+        a_out = cudnn.ops.nvfp4_adamw_step_forward(wf, gf, mf, vf, enc)
+        assert a_out["packed_tensor"].device == dev
+        assert torch.isfinite(a_out["next_amax"]).all()
 
 
 def test_nvfp4_fused_ops_input_validation():

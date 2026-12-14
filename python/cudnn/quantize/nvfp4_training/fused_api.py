@@ -17,9 +17,9 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from typing import Any
 
+from cudnn._torch_stream import device_context, stream_context
 from cudnn._tupledict import TupleDict
 from cudnn.frost.buffers import cutedsl_requirement_error
 
@@ -28,7 +28,6 @@ from .api import (
     _as_custream,
     _check_sm100_or_newer,
     _round_up,
-    _stream_ctx,
     _torch,
     _validate_encode_scale,
     _view_packed_from_i64,
@@ -86,6 +85,12 @@ def _validate_out_packed(buf, *, name: str, expected_shape: tuple[int, ...], dev
     if buf.data_ptr() % 8 != 0:
         raise ValueError(f"{name} pointer must be 8-byte aligned; got 0x{buf.data_ptr():x}")
     return buf.view(torch.int64).view(-1)
+
+
+def _bump_version(tensor, torch) -> None:
+    """Notify PyTorch autograd that a caller-owned tensor was mutated in place by a foreign kernel."""
+    if tensor is not None and not tensor.is_inference():
+        torch.autograd.graph.increment_version(tensor)
 
 
 def _validate_out_scales(buf, *, name: str, expected_shape: tuple[int, ...], device, torch, needs_pad_zero: bool):
@@ -149,7 +154,6 @@ def rmsnorm_rht_nvfp4_quantize_forward(
             raise ValueError(f"residual must match input shape {tuple(input_tensor.shape)}; got {tuple(residual.shape)}")
 
     arch = _check_sm100_or_newer(device)
-    same_dev = device.index == torch.cuda.current_device()
     use_env = stream is None
     custream = None if use_env else _as_custream(stream)
     sign_mask = int(rht_sign_mask) & 0xFFFF
@@ -163,9 +167,8 @@ def rmsnorm_rht_nvfp4_quantize_forward(
     alloc_sf = torch.empty if (not swizzle_scales or (m_pad == m and k_groups_pad == k_groups)) else torch.zeros
 
     km = _fused_kernels()
-    dev_ctx = nullcontext() if same_dev else torch.cuda.device(device)
 
-    with dev_ctx, _stream_ctx(device, stream, custream):
+    with device_context(device), stream_context(stream, device):
         enc = torch.ones((1,), dtype=torch.float32, device=device) if encode_scale is None else _validate_encode_scale(encode_scale, device)
         dec = enc.reciprocal()
         packed_i64 = torch.empty((m * k_groups,), device=device, dtype=torch.int64)
@@ -204,17 +207,17 @@ def rmsnorm_rht_nvfp4_quantize_forward(
                 min(4096, m),
             )
             fn(*args) if use_env else fn(*args, custream)
-            out = TupleDict(
-                packed_tensor=_view_packed_from_i64(packed_i64, (m, k // 2)),
-                scale_tensor=scale_flat.view(sf_shape),
-                encode_scale=enc,
-                decode_scale=dec,
-            )
+            out_fields: dict[str, Any] = {
+                "packed_tensor": _view_packed_from_i64(packed_i64, (m, k // 2)),
+                "scale_tensor": scale_flat.view(sf_shape),
+                "encode_scale": enc,
+                "decode_scale": dec,
+            }
             if return_rstd:
-                out["rstd"] = rstd_out
+                out_fields["rstd"] = rstd_out
             if has_residual:
-                out["residual_output"] = out_res
-            return out
+                out_fields["residual_output"] = out_res
+            return TupleDict(**out_fields)
 
         tile_gy = (k + 63) // 64
         if tile_gy > _CUDA_GRID_YZ_MAX:
@@ -266,19 +269,19 @@ def rmsnorm_rht_nvfp4_quantize_forward(
         )
         fn(*args) if use_env else fn(*args, custream)
 
-    out = TupleDict(
-        packed_tensor=_view_packed_from_i64(packed_i64, (m, k // 2)),
-        scale_tensor=scale_flat.view(sf_shape),
-        colwise_packed_tensor=_view_packed_from_i64(col_i64, (k, m_groups * 8)),
-        colwise_scale_tensor=col_sf_flat.view(csf_shape),
-        encode_scale=enc,
-        decode_scale=dec,
-    )
+    out_fields = {
+        "packed_tensor": _view_packed_from_i64(packed_i64, (m, k // 2)),
+        "scale_tensor": scale_flat.view(sf_shape),
+        "colwise_packed_tensor": _view_packed_from_i64(col_i64, (k, m_groups * 8)),
+        "colwise_scale_tensor": col_sf_flat.view(csf_shape),
+        "encode_scale": enc,
+        "decode_scale": dec,
+    }
     if return_rstd:
-        out["rstd"] = rstd_out
+        out_fields["rstd"] = rstd_out
     if has_residual:
-        out["residual_output"] = out_res
-    return out
+        out_fields["residual_output"] = out_res
+    return TupleDict(**out_fields)
 
 
 def swiglu_nvfp4_quantize_forward(
@@ -314,7 +317,6 @@ def swiglu_nvfp4_quantize_forward(
 
     device = gate_up.device
     arch = _check_sm100_or_newer(device)
-    same_dev = device.index == torch.cuda.current_device()
     use_env = stream is None
     custream = None if use_env else _as_custream(stream)
     sign_mask = int(rht_sign_mask) & 0xFFFF
@@ -336,9 +338,8 @@ def swiglu_nvfp4_quantize_forward(
     use_rht_row = rht if rht_row is None else bool(rht_row)
     use_rht_col = rht if rht_col is None else bool(rht_col)
     km = _fused_kernels()
-    dev_ctx = nullcontext() if same_dev else torch.cuda.device(device)
 
-    with dev_ctx, _stream_ctx(device, stream, custream):
+    with device_context(device), stream_context(stream, device):
         enc = torch.ones((1,), dtype=torch.float32, device=device) if encode_scale is None else _validate_encode_scale(encode_scale, device)
         dec = enc.reciprocal()
         row_i64 = torch.empty((m * i_groups,), device=device, dtype=torch.int64)
@@ -374,16 +375,16 @@ def swiglu_nvfp4_quantize_forward(
         )
         fn(*args) if use_env else fn(*args, custream)
 
-    out = TupleDict(
-        packed_tensor=_view_packed_from_i64(row_i64, (m, inner // 2)),
-        scale_tensor=row_sf_flat.view(sf_shape),
-        encode_scale=enc,
-        decode_scale=dec,
-    )
+    out_fields: dict[str, Any] = {
+        "packed_tensor": _view_packed_from_i64(row_i64, (m, inner // 2)),
+        "scale_tensor": row_sf_flat.view(sf_shape),
+        "encode_scale": enc,
+        "decode_scale": dec,
+    }
     if return_colwise:
-        out["colwise_packed_tensor"] = _view_packed_from_i64(col_i64, (inner, m_groups * 8))
-        out["colwise_scale_tensor"] = col_sf_flat.view(csf_shape)
-    return out
+        out_fields["colwise_packed_tensor"] = _view_packed_from_i64(col_i64, (inner, m_groups * 8))
+        out_fields["colwise_scale_tensor"] = col_sf_flat.view(csf_shape)
+    return TupleDict(**out_fields)
 
 
 def swiglu_nvfp4_quantize_backward(
@@ -422,7 +423,6 @@ def swiglu_nvfp4_quantize_backward(
 
     device = gate_up.device
     arch = _check_sm100_or_newer(device)
-    same_dev = device.index == torch.cuda.current_device()
     use_env = stream is None
     custream = None if use_env else _as_custream(stream)
     sign_mask = int(rht_sign_mask) & 0xFFFF
@@ -446,9 +446,8 @@ def swiglu_nvfp4_quantize_backward(
     use_rht_row = rht if rht_row is None else bool(rht_row)
     use_rht_col = rht if rht_col is None else bool(rht_col)
     km = _fused_kernels()
-    dev_ctx = nullcontext() if same_dev else torch.cuda.device(device)
 
-    with dev_ctx, _stream_ctx(device, stream, custream):
+    with device_context(device), stream_context(stream, device):
         enc = torch.ones((1,), dtype=torch.float32, device=device) if encode_scale is None else _validate_encode_scale(encode_scale, device)
         dec = enc.reciprocal()
         row_i64 = torch.empty((m * dgu_groups,), device=device, dtype=torch.int64)
@@ -488,16 +487,16 @@ def swiglu_nvfp4_quantize_backward(
         )
         fn(*args) if use_env else fn(*args, custream)
 
-    out = TupleDict(
-        packed_tensor=_view_packed_from_i64(row_i64, (m, two_i // 2)),
-        scale_tensor=row_sf_flat.view(sf_shape),
-        encode_scale=enc,
-        decode_scale=dec,
-    )
+    out_fields: dict[str, Any] = {
+        "packed_tensor": _view_packed_from_i64(row_i64, (m, two_i // 2)),
+        "scale_tensor": row_sf_flat.view(sf_shape),
+        "encode_scale": enc,
+        "decode_scale": dec,
+    }
     if return_colwise:
-        out["colwise_packed_tensor"] = _view_packed_from_i64(col_i64, (two_i, m_groups * 8))
-        out["colwise_scale_tensor"] = col_sf_flat.view(csf_shape)
-    return out
+        out_fields["colwise_packed_tensor"] = _view_packed_from_i64(col_i64, (two_i, m_groups * 8))
+        out_fields["colwise_scale_tensor"] = col_sf_flat.view(csf_shape)
+    return TupleDict(**out_fields)
 
 
 def nvfp4_adamw_step_forward(
@@ -512,7 +511,7 @@ def nvfp4_adamw_step_forward(
     beta2: float = 0.999,
     eps: float = 1e-8,
     weight_decay: float = 0.01,
-    step: int = 1,
+    step: Any = 1,
     grad_scale: float = 1.0,
     return_transpose: bool = True,
     swizzle_scales: bool = True,
@@ -530,7 +529,8 @@ def nvfp4_adamw_step_forward(
 
     Updates ``weight``, ``exp_avg``, and ``exp_avg_sq`` in-place and emits
     bitwise-consistent 2D 16x16 block-scaled NVFP4 ``W`` and ``W^T`` in one HBM
-    pass. Optional ``out_*`` buffers enable zero-allocation CUDA Graph replay.
+    pass. Optional ``out_*`` buffers and a 1-element CUDA tensor ``step``
+    enable zero-allocation CUDA Graph replay with dynamic bias correction.
     """
     torch = _torch()
     for name, t in (("weight", weight), ("exp_avg", exp_avg), ("exp_avg_sq", exp_avg_sq)):
@@ -556,7 +556,13 @@ def nvfp4_adamw_step_forward(
     if grad.data_ptr() % grad_align != 0:
         raise ValueError(f"grad pointer must be {grad_align}-byte aligned; got 0x{grad.data_ptr():x}")
 
-    if step < 1:
+    step_is_tensor = isinstance(step, torch.Tensor)
+    if step_is_tensor:
+        if step.device != device or step.numel() != 1:
+            raise ValueError(f"step tensor must be a 1-element CUDA tensor on {device}; got {step.device}, shape {tuple(step.shape)}")
+        if step.dtype.is_complex or step.dtype == torch.bool:
+            raise ValueError(f"step tensor must have a real numeric dtype; got {step.dtype}")
+    elif step < 1:
         raise ValueError(f"step must be >= 1; got {step}")
     if not (0.0 <= beta1 < 1.0) or not (0.0 <= beta2 < 1.0):
         raise ValueError(f"beta1 and beta2 must be in [0, 1); got beta1={beta1}, beta2={beta2}")
@@ -580,7 +586,6 @@ def nvfp4_adamw_step_forward(
 
     swz_wt = swizzle_scales if swizzle_transpose_scales is None else bool(swizzle_transpose_scales)
     arch = _check_sm100_or_newer(device)
-    same_dev = device.index == torch.cuda.current_device()
     use_env = stream is None
     custream = None if use_env else _as_custream(stream)
 
@@ -601,18 +606,28 @@ def nvfp4_adamw_step_forward(
     w_sf_stride_e = (n_pad * k_groups_pad) if swizzle_scales else (n * k_groups)
     wt_sf_stride_e = ((k_pad * n_groups_pad) if swz_wt else (k * n_groups)) if return_transpose else 0
 
-    bc1 = 1.0 - (beta1**step)
-    bc2 = 1.0 - (beta2**step)
-    step_size = float(lr) / bc1
-    bc2_inv = 1.0 / bc2
+    if not step_is_tensor:
+        bc1 = 1.0 - (beta1**step)
+        bc2 = 1.0 - (beta2**step)
+        step_size = float(lr) / bc1
+        bc2_inv = 1.0 / bc2
+    else:
+        step_size = float(lr)
+        bc2_inv = 1.0
     wd_factor = 1.0 - float(lr) * float(weight_decay)
 
     km = _fused_kernels()
-    dev_ctx = nullcontext() if same_dev else torch.cuda.device(device)
 
-    with dev_ctx, _stream_ctx(device, stream, custream):
+    with device_context(device), stream_context(stream, device):
         enc = _validate_encode_scale(encode_scale, device)
         dec = enc.reciprocal()
+
+        step_factors = None
+        if step_is_tensor:
+            s64 = step.reshape(1).to(torch.float64)
+            bc1_t = (1.0 - torch.pow(float(beta1), s64)) if beta1 > 0.0 else torch.ones_like(s64)
+            bc2_t = (1.0 - torch.pow(float(beta2), s64)) if beta2 > 0.0 else torch.ones_like(s64)
+            step_factors = torch.cat(((float(lr) / bc1_t).to(torch.float32), (1.0 / bc2_t).to(torch.float32)))
 
         if out_w_packed is None:
             w_i64 = torch.empty((e * n * k_groups,), device=device, dtype=torch.int64)
@@ -672,6 +687,7 @@ def nvfp4_adamw_step_forward(
             swizzle_wt_scales=swz_wt,
             gate_up_interleave=gate_up_interleave,
             collect_amax=collect_amax,
+            has_step_factors=step_is_tensor,
             use_env_stream=use_env,
             arch=arch,
         )
@@ -686,6 +702,7 @@ def nvfp4_adamw_step_forward(
             wt_i64,
             wt_sf_flat,
             amax_buf,
+            step_factors,
             n,
             k,
             n_groups_pad,
@@ -707,13 +724,21 @@ def nvfp4_adamw_step_forward(
         )
         fn(*args) if use_env else fn(*args, custream)
 
-    res = TupleDict(packed_tensor=w_packed_out, scale_tensor=w_scale_out, encode_scale=enc, decode_scale=dec)
+    for mutated in (weight, exp_avg, exp_avg_sq, out_w_packed, out_w_scales, out_wt_packed, out_wt_scales, out_amax):
+        _bump_version(mutated, torch)
+
+    res_fields: dict[str, Any] = {
+        "packed_tensor": w_packed_out,
+        "scale_tensor": w_scale_out,
+        "encode_scale": enc,
+        "decode_scale": dec,
+    }
     if return_transpose:
-        res["transposed_packed_tensor"] = wt_packed_out
-        res["transposed_scale_tensor"] = wt_scale_out
+        res_fields["transposed_packed_tensor"] = wt_packed_out
+        res_fields["transposed_scale_tensor"] = wt_scale_out
     if collect_amax:
-        res["next_amax"] = amax_buf
-    return res
+        res_fields["next_amax"] = amax_buf
+    return TupleDict(**res_fields)
 
 
 __all__ = [
