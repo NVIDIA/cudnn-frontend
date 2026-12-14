@@ -147,7 +147,6 @@ from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_store_commit, tma_store_
 from cudnn.frost.tile_dsl.pointwise import (
     sigmoid,
     sigmoid2,
-    f16x2_to_f32,
     fadd2,
     ffma2,
     fmul2,
@@ -1526,7 +1525,7 @@ def tmaldg_warp(
         layout=0,
         tma_loads_per_tile=(cfg.d_k // gate_box_elems),
         tma_granu_elems=gate_box_elems,
-        tma_subtile_stride_elems=(cfg.b_t * 32),
+        tma_subtile_stride_elems=(cfg.b_t * gate_box_elems) if cutlass.const_expr(cfg.safe_gate) else (cfg.b_t * 32),
     )
     sDo_tma = SmemTile(
         base=sDo_raw,
@@ -1782,9 +1781,10 @@ def compute0_warp_group(
                 gate_raw[row0] = gate0
                 gate_raw[row1] = gate1
 
-            # sGate_ptr and sGate_exchange_ptr alias.  Finish every lane's
-            # input loads before any lane writes the in-place swizzled prefix.
-            nvvm.barrier_cta_sync(cfg.cg0_sync_barrier_id, thread_count=cfg.cg0_threads)
+            if cutlass.const_expr(not cfg.safe_gate):
+                # sGate_ptr and sGate_exchange_ptr alias when safe_gate is False.
+                # Finish every lane's input loads before any lane writes the in-place swizzled prefix.
+                nvvm.barrier_cta_sync(cfg.cg0_sync_barrier_id, thread_count=cfg.cg0_threads)
             steep_scan_ptr = sSteepScan_ptr + raw_stage * len(cfg.compute_group_0_warp_ids)
             steep_last_ptr = sSteepLast_ptr + raw_stage * cfg.d_k
             if cutlass.const_expr(cfg.steep_mode != STEEP_EXACT):
@@ -2748,6 +2748,12 @@ def compute2_warp_group(
     scale,
     bars,
     rz,
+    mA_log,
+    mDt_bias,
+    mPartA,
+    mPartDt,
+    h_o,
+    sGate_in_raw,
 ) -> None:
     """WG2 warp role (warps 8-11): the gradient drain.  Each thread owns one
     key channel d for all 16 tokens.  It reads the dQ accumulator and the four
@@ -2767,6 +2773,9 @@ def compute2_warp_group(
     tmem_row = tmem_base >> 16
     cg2_warp = warp_idx - cfg.compute_group_2_warp_ids[0]
     linear_gate = cutlass.const_expr(not cfg.log_gate and not cfg.safe_gate)
+    safe_gate = cutlass.const_expr(cfg.safe_gate)
+    has_part_a = cutlass.const_expr(safe_gate and (mPartA is not None))
+    has_part_dt = cutlass.const_expr(safe_gate and (mPartDt is not None))
     channel_rows = cutlass.const_expr(cfg.d_k // len(cfg.compute_group_2_warp_ids))
     split_channels = cutlass.const_expr(channel_rows < cfg.threads_per_warp)
     channel = cg2_warp * cfg.threads_per_warp + lane_idx
@@ -2794,10 +2803,38 @@ def compute2_warp_group(
             cfg, tile_idx, mWorkItems
         )
         num_compute_chunks = compute_end - write_start
+        if cutlass.const_expr(safe_gate):
+            cg2_exp_a = opaque_f32_zero() + cutlass.Float32(1.0)
+            if cutlass.const_expr(mA_log is not None):
+                if num_compute_chunks > 0:
+                    cg2_exp_a = cute.math.exp2(mA_log[head_idx].to(cutlass.Float32) * LOG2_E, fastmath=True)
+            if cutlass.const_expr(split_channels):
+                cg2_dt_bias_lo = opaque_f32_zero()
+                cg2_dt_bias_hi = opaque_f32_zero()
+                if cutlass.const_expr(mDt_bias is not None):
+                    if num_compute_chunks > 0:
+                        cg2_dt_bias_lo = mDt_bias[head_idx, channel_lo].to(cutlass.Float32)
+                        cg2_dt_bias_hi = mDt_bias[head_idx, channel_hi].to(cutlass.Float32)
+                if cutlass.const_expr(has_part_a):
+                    cg2_acc_a_0 = cutlass.Float32(0.0)
+                    cg2_acc_a_1 = cutlass.Float32(0.0)
+                if cutlass.const_expr(has_part_dt):
+                    cg2_acc_dt_lo = cutlass.Float32(0.0)
+                    cg2_acc_dt_hi = cutlass.Float32(0.0)
+            else:
+                cg2_dt_bias = opaque_f32_zero()
+                if cutlass.const_expr(mDt_bias is not None):
+                    if num_compute_chunks > 0:
+                        cg2_dt_bias = mDt_bias[head_idx, channel].to(cutlass.Float32)
+                if cutlass.const_expr(has_part_a):
+                    cg2_acc_a_0 = cutlass.Float32(0.0)
+                    cg2_acc_a_1 = cutlass.Float32(0.0)
+                if cutlass.const_expr(has_part_dt):
+                    cg2_acc_dt_0 = cutlass.Float32(0.0)
+                    cg2_acc_dt_1 = cutlass.Float32(0.0)
         for rev_idx in cutlass.range(num_compute_chunks, unroll=1):
             chunk_idx = compute_end - cutlass.Int32(1) - rev_idx
             chunk_serial = chunk_serial_base + rev_idx
-            chunk_start = chunk_idx * cfg.b_t
             raw_stage = chunk_serial % cfg.smem_raw_stages
             decay_stage = chunk_serial % cfg.smem_decay_stages
             has_dstate = cutlass.Boolean(rev_idx > 0)
@@ -2852,8 +2889,9 @@ def compute2_warp_group(
                             steep_decay = steep_decay * steep_token_factor(cfg, sGate_exchange_ptr, steep_last_ptr, t, channel)
                             eg[t] = steep_decay
             nvvm.fence_proxy("async.shared", space="cta")
-            # a steep tile's correction still reads the raw stage: it arrives after the corrections instead
-            if cutlass.const_expr(not cfg.l2norm or split_channels):
+            # a steep tile's correction still reads the raw stage: it arrives after the corrections instead;
+            # safe_gate also keeps raw_stage live until CG2 reads sGate_in_raw during dGate staging.
+            if cutlass.const_expr(not safe_gate and (not cfg.l2norm or split_channels)):
                 if cutlass.const_expr(cfg.steep_mode != STEEP_EXACT):
                     bars.mb_raw_done[raw_stage].arrive()
                 else:
@@ -3185,7 +3223,7 @@ def compute2_warp_group(
                         dk_n,
                     )
             bars.mb_da_diag_done[da_diag_stage].arrive()
-            if cutlass.const_expr((not cfg.l2norm or split_channels) and cfg.steep_mode == STEEP_EXACT):
+            if cutlass.const_expr(not safe_gate and (not cfg.l2norm or split_channels) and cfg.steep_mode == STEEP_EXACT):
                 if steep_any != 0:
                     nvvm.fence_proxy("async.shared", space="cta")
                     bars.mb_raw_done[raw_stage].arrive()
@@ -3389,8 +3427,9 @@ def compute2_warp_group(
                             out_vec = cutlass.Vector.from_elements((packed01, packed23, packed45, packed67), cutlass.Int32).bitcast(cfg.io_dtype)
                             (stage_ptr + proj_out_idx).store(out_vec, alignment=16)
 
-                    nvvm.fence_proxy("async.shared", space="cta")
-                    bars.mb_raw_done[raw_stage].arrive()
+                    if cutlass.const_expr(not safe_gate):
+                        nvvm.fence_proxy("async.shared", space="cta")
+                        bars.mb_raw_done[raw_stage].arrive()
 
             # Drain the raw-Q/K TMEM reads before CG0 can reuse their slot.
             # Register dependencies order arithmetic, not the anti-dependency
@@ -3466,6 +3505,100 @@ def compute2_warp_group(
                     suffix = suffix + dgate_regs[t]
                     dgate_regs[t] = suffix
 
+            # ---- fused safe_gate backward chain rule (overlapped with epilogue dGate TMA store) ----
+            if cutlass.const_expr(safe_gate):
+                sGate_in_ptr = sGate_in_raw.data_ptr() + raw_stage * (cfg.d_k * cfg.b_t)
+                sg_chunk_start = chunk_idx * cfg.b_t
+                sg_lb = opaque_f32_zero() + cutlass.Float32(cfg.gate_lower_bound)
+                sg_one = opaque_f32_zero() + cutlass.Float32(1.0)
+                sg_full = (sg_chunk_start + cutlass.Int32(cfg.b_t)) <= batch_seqlen
+                if cutlass.const_expr(split_channels):
+                    for cs in cutlass.range_constexpr(2):
+                        channel_cs = channel_lo if cs == 0 else channel_hi
+                        bias_cs = cg2_dt_bias_lo if cs == 0 else cg2_dt_bias_hi
+                        for rep in cutlass.range_constexpr(2):
+                            sg_k0 = rep * 4 + cs * 2
+                            sg_k1 = sg_k0 + 1
+                            sg_t0 = fragment_quad * 2 + cutlass.Int32(rep * 8)
+                            sg_t1 = sg_t0 + cutlass.Int32(1)
+                            if cutlass.const_expr(cfg.gate_dtype == cutlass.Float32):
+                                sg_seg = channel_cs // 32
+                                sg_dim = channel_cs - sg_seg * 32
+                                sg_idx0 = sg_seg * (cfg.b_t * 32) + sg_t0 * 32 + swizzle_xor_128b(sg_t0, sg_dim, elem_bytes=4)
+                                sg_idx1 = sg_seg * (cfg.b_t * 32) + sg_t1 * 32 + swizzle_xor_128b(sg_t1, sg_dim, elem_bytes=4)
+                                sg_g0 = (sGate_in_ptr + sg_idx0).load()
+                                sg_g1 = (sGate_in_ptr + sg_idx1).load()
+                            else:
+                                sg_idx0 = sg_t0 * 64 + swizzle_xor_128b(sg_t0, channel_cs, elem_bytes=2)
+                                sg_idx1 = sg_t1 * 64 + swizzle_xor_128b(sg_t1, channel_cs, elem_bytes=2)
+                                sg_g0 = (sGate_in_ptr + sg_idx0).load().to(cutlass.Float32)
+                                sg_g1 = (sGate_in_ptr + sg_idx1).load().to(cutlass.Float32)
+                            sg_y0, sg_y1 = fadd2(sg_g0, sg_g1, bias_cs, bias_cs)
+                            sg_z0, sg_z1 = fmul2(cg2_exp_a, cg2_exp_a, sg_y0, sg_y1)
+                            sg_sig0, sg_sig1 = sigmoid2(sg_z0, sg_z1)
+                            sg_c0, sg_c1 = fadd2(sg_one, sg_one, -sg_sig0, -sg_sig1)
+                            sg_s01, sg_s11 = fmul2(sg_sig0, sg_sig1, sg_c0, sg_c1)
+                            sg_b0, sg_b1 = fmul2(dgate_frag[sg_k0], dgate_frag[sg_k1], sg_lb, sg_lb)
+                            sg_w0_val, sg_w1_val = fmul2(sg_b0, sg_b1, sg_s01, sg_s11)
+                            sg_raw0, sg_raw1 = fmul2(sg_w0_val, sg_w1_val, cg2_exp_a, cg2_exp_a)
+                            dgate_frag[sg_k0] = sg_raw0
+                            dgate_frag[sg_k1] = sg_raw1
+                            if cutlass.const_expr(has_part_a or has_part_dt):
+                                sg_v0 = sg_full or ((sg_chunk_start + sg_t0) < batch_seqlen)
+                                sg_v1 = sg_full or ((sg_chunk_start + sg_t1) < batch_seqlen)
+                            if cutlass.const_expr(has_part_a):
+                                sg_w0_v = sg_w0_val if sg_v0 else cutlass.Float32(0.0)
+                                sg_w1_v = sg_w1_val if sg_v1 else cutlass.Float32(0.0)
+                                sg_z0_v = sg_z0 if sg_v0 else cutlass.Float32(0.0)
+                                sg_z1_v = sg_z1 if sg_v1 else cutlass.Float32(0.0)
+                                cg2_acc_a_0, cg2_acc_a_1 = ffma2(sg_w0_v, sg_w1_v, sg_z0_v, sg_z1_v, cg2_acc_a_0, cg2_acc_a_1)
+                            if cutlass.const_expr(has_part_dt):
+                                sg_r0_v = sg_raw0 if sg_v0 else cutlass.Float32(0.0)
+                                sg_r1_v = sg_raw1 if sg_v1 else cutlass.Float32(0.0)
+                                if cs == 0:
+                                    cg2_acc_dt_lo = cg2_acc_dt_lo + (sg_r0_v + sg_r1_v)
+                                else:
+                                    cg2_acc_dt_hi = cg2_acc_dt_hi + (sg_r0_v + sg_r1_v)
+                else:
+                    for sg_p in cutlass.range_constexpr(cfg.b_t // 2):
+                        sg_t0 = 2 * sg_p
+                        sg_t1 = sg_t0 + 1
+                        if cutlass.const_expr(cfg.gate_dtype == cutlass.Float32):
+                            sg_idx0 = f32_seg * (cfg.b_t * 32) + sg_t0 * 32 + swizzle_xor_128b(sg_t0, f32_dim, elem_bytes=4)
+                            sg_idx1 = f32_seg * (cfg.b_t * 32) + sg_t1 * 32 + swizzle_xor_128b(sg_t1, f32_dim, elem_bytes=4)
+                            sg_g0 = (sGate_in_ptr + sg_idx0).load()
+                            sg_g1 = (sGate_in_ptr + sg_idx1).load()
+                        else:
+                            sg_idx0 = f16_seg * (cfg.b_t * 64) + sg_t0 * 64 + swizzle_xor_128b(sg_t0, f16_dim, elem_bytes=2)
+                            sg_idx1 = f16_seg * (cfg.b_t * 64) + sg_t1 * 64 + swizzle_xor_128b(sg_t1, f16_dim, elem_bytes=2)
+                            sg_g0 = (sGate_in_ptr + sg_idx0).load().to(cutlass.Float32)
+                            sg_g1 = (sGate_in_ptr + sg_idx1).load().to(cutlass.Float32)
+                        sg_y0, sg_y1 = fadd2(sg_g0, sg_g1, cg2_dt_bias, cg2_dt_bias)
+                        sg_z0, sg_z1 = fmul2(cg2_exp_a, cg2_exp_a, sg_y0, sg_y1)
+                        sg_sig0, sg_sig1 = sigmoid2(sg_z0, sg_z1)
+                        sg_c0, sg_c1 = fadd2(sg_one, sg_one, -sg_sig0, -sg_sig1)
+                        sg_s01, sg_s11 = fmul2(sg_sig0, sg_sig1, sg_c0, sg_c1)
+                        sg_b0, sg_b1 = fmul2(dgate_regs[sg_t0], dgate_regs[sg_t1], sg_lb, sg_lb)
+                        sg_w0_val, sg_w1_val = fmul2(sg_b0, sg_b1, sg_s01, sg_s11)
+                        sg_raw0, sg_raw1 = fmul2(sg_w0_val, sg_w1_val, cg2_exp_a, cg2_exp_a)
+                        dgate_regs[sg_t0] = sg_raw0
+                        dgate_regs[sg_t1] = sg_raw1
+                        if cutlass.const_expr(has_part_a or has_part_dt):
+                            sg_v0 = sg_full or ((sg_chunk_start + cutlass.Int32(sg_t0)) < batch_seqlen)
+                            sg_v1 = sg_full or ((sg_chunk_start + cutlass.Int32(sg_t1)) < batch_seqlen)
+                        if cutlass.const_expr(has_part_a):
+                            sg_w0_v = sg_w0_val if sg_v0 else cutlass.Float32(0.0)
+                            sg_w1_v = sg_w1_val if sg_v1 else cutlass.Float32(0.0)
+                            sg_z0_v = sg_z0 if sg_v0 else cutlass.Float32(0.0)
+                            sg_z1_v = sg_z1 if sg_v1 else cutlass.Float32(0.0)
+                            cg2_acc_a_0, cg2_acc_a_1 = ffma2(sg_w0_v, sg_w1_v, sg_z0_v, sg_z1_v, cg2_acc_a_0, cg2_acc_a_1)
+                        if cutlass.const_expr(has_part_dt):
+                            sg_r0_v = sg_raw0 if sg_v0 else cutlass.Float32(0.0)
+                            sg_r1_v = sg_raw1 if sg_v1 else cutlass.Float32(0.0)
+                            cg2_acc_dt_0, cg2_acc_dt_1 = fadd2(cg2_acc_dt_0, cg2_acc_dt_1, sg_r0_v, sg_r1_v)
+                nvvm.fence_proxy("async.shared", space="cta")
+                bars.mb_raw_done[raw_stage].arrive()
+
             # ---- stage dGate for the epilogue TMA store ------------------------------
             dgate_stage = chunk_serial % cfg.smem_dgate_stages
             bars.mb_dgate_tmastg_done[dgate_stage].wait(((chunk_serial // cfg.smem_dgate_stages) + 1) % 2)
@@ -3478,7 +3611,7 @@ def compute2_warp_group(
                             k = rep * 4 + cs * 2 + n
                             token = fragment_quad * 2 + cutlass.Int32(rep * 8 + n)
                             if cutlass.const_expr(linear_gate):
-                                token_idx = chunk_start + token
+                                token_idx = chunk_idx * cfg.b_t + token
                                 if token_idx < batch_seqlen:
                                     dgate_frag[k] = dgate_frag[k] * cute.math.rcp(
                                         mGate[batch_start + token_idx, head_idx, channel_cs].to(cutlass.Float32) + cutlass.Float32(1e-10), approx=True, ftz=True
@@ -3494,7 +3627,7 @@ def compute2_warp_group(
             else:
                 if cutlass.const_expr(linear_gate):
                     for t in cutlass.range_constexpr(cfg.b_t):
-                        token_idx = chunk_start + cutlass.Int32(t)
+                        token_idx = chunk_idx * cfg.b_t + cutlass.Int32(t)
                         if token_idx < batch_seqlen:
                             dgate_regs[t] = dgate_regs[t] * cute.math.rcp(
                                 mGate[batch_start + token_idx, head_idx, channel].to(cutlass.Float32) + cutlass.Float32(1e-10), approx=True, ftz=True
@@ -3512,6 +3645,33 @@ def compute2_warp_group(
             nvvm.fence_proxy("async.shared", space="cta")
             bars.mb_dgate_tmastg_ready[dgate_stage].arrive()
             raw_index = advance(raw_index, cfg.smem_raw_stages)
+        if cutlass.const_expr(has_part_dt):
+            if cutlass.const_expr(split_channels):
+                dt_lo = cg2_acc_dt_lo + cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, cg2_acc_dt_lo, 1, 31, kind=nvvm.Shfl.BFLY))
+                dt_lo = dt_lo + cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, dt_lo, 2, 31, kind=nvvm.Shfl.BFLY))
+                dt_hi = cg2_acc_dt_hi + cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, cg2_acc_dt_hi, 1, 31, kind=nvvm.Shfl.BFLY))
+                dt_hi = dt_hi + cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, dt_hi, 2, 31, kind=nvvm.Shfl.BFLY))
+                if fragment_quad == 0:
+                    dt_row = (cutlass.Int64(batch_idx) * cutlass.Int64(h_o) + cutlass.Int64(head_idx)) * cutlass.Int64(cfg.d_k)
+                    (mPartDt.iterator + dt_row + cutlass.Int64(channel_lo)).store(dt_lo)
+                    (mPartDt.iterator + dt_row + cutlass.Int64(channel_hi)).store(dt_hi)
+            else:
+                dt_row = (cutlass.Int64(batch_idx) * cutlass.Int64(h_o) + cutlass.Int64(head_idx)) * cutlass.Int64(cfg.d_k)
+                (mPartDt.iterator + dt_row + cutlass.Int64(channel)).store(cg2_acc_dt_0 + cg2_acc_dt_1)
+        if cutlass.const_expr(has_part_a):
+            pa = cg2_acc_a_0 + cg2_acc_a_1
+            pa = pa + cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, pa, 16, 31, kind=nvvm.Shfl.BFLY))
+            pa = pa + cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, pa, 8, 31, kind=nvvm.Shfl.BFLY))
+            pa = pa + cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, pa, 4, 31, kind=nvvm.Shfl.BFLY))
+            pa = pa + cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, pa, 2, 31, kind=nvvm.Shfl.BFLY))
+            pa = pa + cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, pa, 1, 31, kind=nvvm.Shfl.BFLY))
+            if lane_idx == 0:
+                sRed1_raw[4 * cfg.b_t + cg2_warp] = pa
+            nvvm.barrier_cta_sync(cfg.cg2_sync_barrier_id, thread_count=cfg.cg2_threads)
+            if cg2_warp == 0 and lane_idx == 0:
+                total_a = (sRed1_raw[4 * cfg.b_t + 0] + sRed1_raw[4 * cfg.b_t + 1]) + (sRed1_raw[4 * cfg.b_t + 2] + sRed1_raw[4 * cfg.b_t + 3])
+                (mPartA.iterator + cutlass.Int64(batch_idx) * cutlass.Int64(h_o) + cutlass.Int64(head_idx)).store(total_a)
+            nvvm.barrier_cta_sync(cfg.cg2_sync_barrier_id, thread_count=cfg.cg2_threads)
         chunk_serial_base += num_compute_chunks
         tile_idx, scheduler_state = scheduler_next_tile(cfg, bars, sScheduler, scheduler_state, elect_one, rz)
 
@@ -3857,6 +4017,8 @@ def host(
     dstate_scratch: cute.Tensor,
     scale: cutlass.Float32,
     stream,
+    gate_part_a: cute.Tensor | None = None,
+    gate_part_dt: cute.Tensor | None = None,
 ) -> None:
     q_ratio = cute.FastDivmodDivisorV2(q_ratio)
     k_ratio = cute.FastDivmodDivisorV2(k_ratio)
@@ -3890,6 +4052,8 @@ def host(
             dstate_scratch,
             scale,
             cutlass.Int32(0),
+            gate_part_a,
+            gate_part_dt,
         ).launch(
             grid=grid_shape,
             block=(cfg.threads_per_cta, 1, 1),
@@ -3923,6 +4087,8 @@ def frost_kda_bprop(
     mDstateScratch: cute.Tensor,
     scale: cutlass.Float32,
     rz_arg: cutlass.Int32,
+    mPartA: cute.Tensor | None = None,
+    mPartDt: cute.Tensor | None = None,
 ) -> None:
     """BT=16 KDA backward kernel (persistent, 16 warps)."""
     rz = release_zero(rz_arg)
@@ -3979,7 +4145,10 @@ def frost_kda_bprop(
     sK_raw = cutlass.Array(cfg.io_dtype, cfg.raw_qk_cosize, space=SMEM, alignment=cfg.buffer_align_bytes)
     sV_raw = cutlass.Array(cfg.io_dtype, cfg.raw_v_cosize, space=SMEM, alignment=cfg.buffer_align_bytes)
     sGate_raw = cutlass.Array(cutlass.Float32, cfg.raw_gate_cosize, space=SMEM, alignment=1024)
-    if cutlass.const_expr(cfg.gate_dtype == cutlass.Float32):
+    sGate_in_raw = cutlass.Array(cfg.gate_dtype, cfg.raw_gate_cosize if cfg.safe_gate else 1, space=SMEM, alignment=1024)
+    if cutlass.const_expr(cfg.safe_gate):
+        sGate_load_ptr = sGate_in_raw.data_ptr()
+    elif cutlass.const_expr(cfg.gate_dtype == cutlass.Float32):
         sGate_load_ptr = sGate_raw.data_ptr()
     else:
         sGate_load_ptr = cute.make_ptr(cfg.gate_dtype, sGate_raw.data_ptr().toint(), mem_space=SMEM, assumed_align=1024)
@@ -4207,7 +4376,7 @@ def frost_kda_bprop(
             sQ_raw,
             sK_raw,
             sV_raw,
-            sGate_raw,
+            sGate_in_raw if cutlass.const_expr(cfg.safe_gate) else sGate_raw,
             sDo_raw,
             sState_raw,
             desc_q_base,
@@ -4368,6 +4537,12 @@ def frost_kda_bprop(
             scale,
             bars,
             rz,
+            mA_log,
+            mDt_bias,
+            mPartA,
+            mPartDt,
+            cutlass.Int32(mDgate.shape[1]),
+            sGate_in_raw,
         )
     elif warp_idx >= cfg.compute_group_1_warp_ids[0] and warp_idx <= cfg.compute_group_1_warp_ids[-1]:
         compute1_warp_group(
@@ -4421,6 +4596,7 @@ class KdaBpropCfg:
     max_active_clusters: int
     d_k: int
     d_v: int
+    gate_lower_bound: float = DEFAULT_GATE_LOWER_BOUND
     state_head_divisor: int = 1
     checkpoint_head_divisor: int = 1
     dstate_table: bool = True
@@ -4532,6 +4708,7 @@ def build_cfg(
     d_v: int,
     dstate_table: bool | None = None,
     has_composed_dstate: bool = False,
+    gate_lower_bound: float | None = None,
 ) -> KdaBpropCfg:
     """Derive all buffer sizes from the configured tile and ring depths."""
     cfg = KdaBpropCfg(
@@ -4544,6 +4721,7 @@ def build_cfg(
         l2norm=l2norm,
         safe_gate=safe_gate,
         gate_scale_log2=gate_scale_log2,
+        gate_lower_bound=float(gate_lower_bound) if gate_lower_bound is not None else float(gate_scale_log2) / LOG2_E,
         log_gate=log_gate,
         beta_sigmoid=beta_sigmoid,
         allow_neg_eigval=allow_neg_eigval,
@@ -4556,6 +4734,13 @@ def build_cfg(
     cfg.cg0_threads = len(cfg.compute_group_0_warp_ids) * cfg.threads_per_warp
     cfg.cg2_threads = len(cfg.compute_group_2_warp_ids) * cfg.threads_per_warp
     cfg.cg1_threads = len(cfg.compute_group_1_warp_ids) * cfg.threads_per_warp
+    if cfg.safe_gate and cfg.d_k < 128:
+        # For D=64 (split_channels=True), CG2 + epilogue run close to 160/56 regs while
+        # CG0/CG1 have 20-40 spare registers; shift 8+16 regs keeping 512 total.
+        cfg.num_regs_compute_group_0 = 136
+        cfg.num_regs_compute_group_1 = 136
+        cfg.num_regs_compute_group_2 = 176
+        cfg.num_regs_other = 64
     cfg.tmem_user_threads = (
         1 + len(cfg.compute_group_2_warp_ids) + len(cfg.compute_group_1_warp_ids) + len(cfg.compute_group_0_warp_ids)
     ) * cfg.threads_per_warp
@@ -4581,7 +4766,7 @@ def build_cfg(
     cfg.raw_qk_cosize = cfg.smem_raw_stages * cfg.d_k * cfg.b_t
     cfg.raw_v_cosize = cfg.smem_raw_stages * cfg.d_v * cfg.b_t
     cfg.raw_gate_cosize = cfg.smem_raw_stages * cfg.d_k * cfg.b_t
-    cfg.gate_stage_elems = (cfg.d_k * cfg.b_t) * (4 // (cfg.gate_dtype.width // 8))
+    cfg.gate_stage_elems = (cfg.d_k * cfg.b_t) if cfg.safe_gate else (cfg.d_k * cfg.b_t) * (4 // (cfg.gate_dtype.width // 8))
     cfg.operand_cosize = cfg.smem_decay_stages * cfg.b_t * cfg.d_k
     cfg.decay_scale_cosize = cfg.smem_decay_stages * cfg.d_k
     cfg.intermediate_cosize = cfg.smem_intermediate_stages * cfg.intermediate_tiles * cfg.b_t * cfg.b_t

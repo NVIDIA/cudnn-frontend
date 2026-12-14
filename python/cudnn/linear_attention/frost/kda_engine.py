@@ -838,7 +838,6 @@ class CompiledKdaBwd:
 
     def __init__(self, node, bwd_module, recompute_module):
         """Resolve graph attributes and select the backward scheduling family."""
-        from .common.gate_bwd import GATE_BWD_BLOCKS
         from .common.host import tensormap_workspace_bytes
         from .common.piece_chain import chain_rows_per_cta, choose_pieces, piece_capacity, piece_table_layout, ragged_pieces
         from .kernel.kda_chain_backward_f16 import build_chain_backward, run_chain_backward
@@ -866,12 +865,13 @@ class CompiledKdaBwd:
         self.allow_neg_eigval = bool(node.params.get("allow_neg_eigval", False))
         gate_lower_bound = node.params.get("gate_lower_bound")
         self.gate_lower_bound = float(gate_lower_bound) if gate_lower_bound is not None else bwd_module.DEFAULT_GATE_LOWER_BOUND
-        self.gate_bwd_blocks = GATE_BWD_BLOCKS
         after_block = bool(node.params.get("checkpoint_after_block", False))
         self.has_state_checkpoints = "state_checkpoints" in node.inputs and not after_block
         self.has_dstate0 = "d_initial_state" in node.outputs
         self.has_a_log = "a_log" in node.inputs
         self.has_dt_bias = "dt_bias" in node.inputs
+        self.has_d_a_log = "d_a_log" in node.outputs
+        self.has_d_dt_bias = "d_dt_bias" in node.outputs
         self.cu_name = "int32" if node.inputs["cu_seqlens"].get_data_type().name == "INT32" else "int64"
 
         q, g, v = node.inputs["q"], node.inputs["g"], node.inputs["v"]
@@ -1120,10 +1120,17 @@ class CompiledKdaBwd:
             regions.append(("dk_ho", layout.add(total * HO * K * 2), self.io_name, (total, HO, K)))
         if self.fold_dv:
             regions.append(("dv_ho", layout.add(total * HO * V * 2), self.io_name, (total, HO, V)))
-        if self.safe_gate and self.has_a_log:
-            regions.append(("gate_part_a", layout.add(self.gate_bwd_blocks * HO * K * 4), "float32", (self.gate_bwd_blocks * HO * K,)))
-        if self.safe_gate and self.has_dt_bias:
-            regions.append(("gate_part_dt", layout.add(self.gate_bwd_blocks * HO * K * 4), "float32", (self.gate_bwd_blocks * HO * K,)))
+        if self.safe_gate and (self.has_d_a_log or self.has_d_dt_bias):
+            if self.chain:
+                gate_part_slots = max(1, self.num_pieces)
+            else:
+                tail_slots = self.tail.num_seqs * self.tail.pieces if self.tail is not None else 0
+                ragged_slots = piece_capacity(num_seqs=B, pieces=self.ragged_pieces, total_tokens=total, batch_invariant=True) if self.ragged_pieces else 0
+                gate_part_slots = max(1, B + tail_slots, ragged_slots)
+            if self.has_d_a_log:
+                regions.append(("gate_part_a", layout.add(gate_part_slots * HO * 4), "float32", (gate_part_slots * HO,)))
+            if self.has_d_dt_bias:
+                regions.append(("gate_part_dt", layout.add(gate_part_slots * HO * K * 4), "float32", (gate_part_slots * HO * K,)))
         if self.chain:
             table = piece_table_layout(B, self.pieces, HO, capacity=self.num_pieces)
             off_piece_table = layout.add(table.nbytes, align=256)
@@ -1436,7 +1443,7 @@ class CompiledKdaBwd:
         coarse = self.coarse_checkpoints
         checkpoint_series = state_checkpoints if (self.has_state_checkpoints and not coarse) else region["state_checkpoints"]
         post_buffers = (
-            *((dg, g, a_log, dt_bias, region.get("gate_part_a"), region.get("gate_part_dt"), d_a_log, d_dt_bias) if self.safe_gate else (None,) * 8),
+            *((region.get("gate_part_a"), region.get("gate_part_dt"), d_a_log, d_dt_bias) if self.safe_gate else (None,) * 4),
             *((dq_out, dq) if self.fold_dq else (None, None)),
             *((dk_out, dk) if self.fold_dk else (None, None)),
             *((dv_out, dv) if self.fold_dv else (None, None)),

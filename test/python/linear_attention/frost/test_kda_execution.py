@@ -11,7 +11,17 @@ import torch
 import cudnn
 from cudnn.linear_attention.ops import kimi_delta_attention
 
-from linear_attention.test_la import Backend, CUDNN_DTYPE, LEAF_NAMES, assert_bwd_parity, assert_fwd_parity, frost_la_unavailable, make_case, thd_tensors
+from linear_attention.test_la import (
+    Backend,
+    CUDNN_DTYPE,
+    LEAF_NAMES,
+    assert_bwd_parity,
+    assert_fwd_parity,
+    frost_la_unavailable,
+    make_case,
+    over_sm_shape,
+    thd_tensors,
+)
 
 requirement_error = frost_la_unavailable()
 if requirement_error:
@@ -273,3 +283,196 @@ def test_kda_steep_decay_fast_scan_key_dependent_fallback(dim, dtype):
         case.gates["beta"].fill_(2.0**-11)
         case.gates["g"][..., -1] = -7.0 * math.log(2.0) / 16.0
     assert_fwd_parity(Backend("frost"), case, l2norm=False)
+
+
+@pytest.mark.parametrize("dim", [64, 128])
+@pytest.mark.parametrize("gate_dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+def test_kda_safe_gate_bwd_avoids_lowp_dg_roundtrip(dim, gate_dtype):
+    """Fused safe_gate backward evaluates the chain rule directly from FP32 dGate
+    registers in CG2: low-precision ``g`` must produce bitwise identical ``d_a_log``
+    and ``d_dt_bias`` to ``g.float()`` (and ``dG == dG_fp32.to(gate_dtype)``),
+    including under strong cross-token cancellation and large FP16 intermediate
+    ``dGate`` that previously overflowed before ``channel_gate_bwd``."""
+    generator = torch.Generator().manual_seed(423)
+    lengths = [129, 0, 65]
+    total = sum(lengths)
+    heads = 2
+    io_dtype = torch.bfloat16 if gate_dtype == torch.bfloat16 else torch.float16
+    q = torch.randn((total, heads, dim), generator=generator, dtype=io_dtype).cuda()
+    k = torch.randn((total, heads, dim), generator=generator, dtype=io_dtype).cuda()
+    v = torch.randn((total, heads, dim), generator=generator, dtype=io_dtype).cuda()
+    g_lowp = (torch.randn((total, heads, dim), generator=generator) * 2.0 - 1.0).to(gate_dtype).cuda()
+    beta = (torch.randn((total, heads), generator=generator) * 0.5).cuda()
+    a_log = (torch.randn((heads,), generator=generator) * 0.3 - 0.5).cuda()
+    dt_bias = (torch.randn((heads, dim), generator=generator) * 0.5).cuda()
+    cu = torch.tensor([0, 129, 129, total], dtype=torch.int32, device="cuda")
+
+    # Alternating sign on dO induces strong cross-token cancellation in d_a_log / d_dt_bias;
+    # for FP16, scaling dO pushes intermediate dGate past 65504 while final dg_raw stays finite.
+    do = torch.randn((total, heads, dim), generator=generator, dtype=io_dtype).cuda()
+    sign = torch.where((torch.arange(total, device="cuda") % 2) == 0, 1.0, -1.0).view(total, 1, 1)
+    do = (do * sign * (2048.0 if gate_dtype == torch.float16 else 16.0)).to(io_dtype)
+
+    def run_bwd(g_tensor):
+        q_in = q.clone().requires_grad_(True)
+        k_in = k.clone().requires_grad_(True)
+        v_in = v.clone().requires_grad_(True)
+        g_in = g_tensor.clone().requires_grad_(True)
+        beta_in = beta.clone().requires_grad_(True)
+        a_in = a_log.clone().requires_grad_(True)
+        dt_in = dt_bias.clone().requires_grad_(True)
+        out, _ = kimi_delta_attention(
+            q_in,
+            k_in,
+            v_in,
+            g_in,
+            beta_in,
+            cu,
+            a_log=a_in,
+            dt_bias=dt_in,
+            safe_gate=True,
+            use_qk_l2norm_in_kernel=True,
+            use_beta_sigmoid_in_kernel=True,
+            plan_name="kda_frost",
+        )
+        return torch.autograd.grad(out, (g_in, a_in, dt_in), do)
+
+    dg_lowp, da_lowp, ddt_lowp = run_bwd(g_lowp)
+    dg_fp32, da_fp32, ddt_fp32 = run_bwd(g_lowp.float())
+
+    assert torch.isfinite(dg_lowp).all() and torch.isfinite(da_lowp).all() and torch.isfinite(ddt_lowp).all()
+    torch.testing.assert_close(da_lowp, da_fp32, rtol=0, atol=0)
+    torch.testing.assert_close(ddt_lowp, ddt_fp32, rtol=0, atol=0)
+    torch.testing.assert_close(dg_lowp, dg_fp32.to(gate_dtype), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("schedule", ["uncut", "chain", "tail_split", "tail_fallback", "ragged_chain", "steep_exact"])
+def test_kda_safe_gate_bwd_fused_schedules(schedule):
+    """Fused safe_gate backward matches ``g.float()`` bitwise across uncut, chain,
+    wave-split tail, tail ragged fallback, device-chosen ragged chain, and STEEP_EXACT."""
+    generator = torch.Generator().manual_seed(424)
+    dim = 64
+    l2norm = True
+    batch_invariant = False
+    if schedule == "uncut":
+        heads, lengths = 2, [65, 0, 33]
+    elif schedule == "chain":
+        heads, lengths, batch_invariant = 2, [0, 17, 8193, 513], True
+    elif schedule == "tail_split":
+        heads, B, _, _ = over_sm_shape()
+        lengths = [2048] * B
+    elif schedule == "tail_fallback":
+        heads, B, _, _ = over_sm_shape()
+        lengths = [4096] + [1920] * (B - 1)
+    elif schedule == "ragged_chain":
+        heads, B, _, _ = over_sm_shape()
+        lengths = [32768] + [64] * (B - 1)
+    else:  # steep_exact
+        heads, lengths, l2norm = 2, [65, 33], False
+
+    total = sum(lengths)
+    q = (torch.randn((total, heads, dim), generator=generator) * 0.25).to(torch.bfloat16).cuda()
+    k = (torch.randn((total, heads, dim), generator=generator) * 0.25).to(torch.bfloat16).cuda()
+    v = (torch.randn((total, heads, dim), generator=generator) * 0.25).to(torch.bfloat16).cuda()
+    do = (torch.randn((total, heads, dim), generator=generator) * 0.25).to(torch.bfloat16).cuda()
+    g_bf16 = (torch.randn((total, heads, dim), generator=generator) - 1.0).to(torch.bfloat16).cuda()
+    beta = torch.randn((total, heads), generator=generator).cuda()
+    a_log = (torch.randn((heads,), generator=generator) * 0.2 - 0.5).cuda()
+    dt_bias = (torch.randn((heads, dim), generator=generator) * 0.25).cuda()
+    cu = torch.tensor([0, *lengths], dtype=torch.int32, device="cuda").cumsum(0, dtype=torch.int32)
+
+    if schedule == "steep_exact":
+        k[3, 0, dim - 1] = 1e4
+
+    def run_bwd(g_tensor, *, force_batch_invariant=None):
+        q_in = q.clone().requires_grad_(True)
+        k_in = k.clone().requires_grad_(True)
+        v_in = v.clone().requires_grad_(True)
+        g_in = g_tensor.clone().requires_grad_(True)
+        beta_in = beta.clone().requires_grad_(True)
+        a_in = a_log.clone().requires_grad_(True)
+        dt_in = dt_bias.clone().requires_grad_(True)
+        out, _ = kimi_delta_attention(
+            q_in,
+            k_in,
+            v_in,
+            g_in,
+            beta_in,
+            cu,
+            a_log=a_in,
+            dt_bias=dt_in,
+            safe_gate=True,
+            use_qk_l2norm_in_kernel=l2norm,
+            use_beta_sigmoid_in_kernel=True,
+            batch_invariant=batch_invariant if force_batch_invariant is None else force_batch_invariant,
+            plan_name="kda_frost",
+        )
+        return torch.autograd.grad(out, (g_in, a_in, dt_in), do)
+
+    dg_bf16, da_bf16, ddt_bf16 = run_bwd(g_bf16)
+    dg_fp32, da_fp32, ddt_fp32 = run_bwd(g_bf16.float())
+
+    assert torch.isfinite(dg_bf16).all() and torch.isfinite(da_bf16).all() and torch.isfinite(ddt_bf16).all()
+    torch.testing.assert_close(da_bf16, da_fp32, rtol=0, atol=0)
+    torch.testing.assert_close(ddt_bf16, ddt_fp32, rtol=0, atol=0)
+    torch.testing.assert_close(dg_bf16, dg_fp32.to(torch.bfloat16), rtol=0, atol=0)
+
+    if schedule in ("tail_split", "tail_fallback", "ragged_chain"):
+        dg_inv, da_inv, ddt_inv = run_bwd(g_bf16.float(), force_batch_invariant=True)
+        torch.testing.assert_close(da_bf16, da_inv, rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(ddt_bf16, ddt_inv, rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(dg_bf16.float(), dg_inv, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize(
+    "a_mode,dt_mode",
+    [
+        ("none", "none"),
+        ("grad", "none"),
+        ("none", "grad"),
+        ("frozen", "grad"),
+        ("grad", "frozen"),
+        ("frozen", "frozen"),
+    ],
+)
+def test_kda_safe_gate_bwd_optional_param_grads(a_mode, dt_mode):
+    """Fused safe_gate backward handles absent or frozen ``a_log`` / ``dt_bias`` cleanly."""
+    generator = torch.Generator().manual_seed(425)
+    total, heads, dim = 65, 2, 128
+    q = torch.randn((total, heads, dim), generator=generator, dtype=torch.bfloat16).cuda()
+    k = torch.randn((total, heads, dim), generator=generator, dtype=torch.bfloat16).cuda()
+    v = torch.randn((total, heads, dim), generator=generator, dtype=torch.bfloat16).cuda()
+    do = torch.randn((total, heads, dim), generator=generator, dtype=torch.bfloat16).cuda()
+    g_bf16 = (torch.randn((total, heads, dim), generator=generator) - 1.0).to(torch.bfloat16).cuda()
+    beta = torch.randn((total, heads), generator=generator).cuda()
+    cu = torch.tensor([0, total], dtype=torch.int32, device="cuda")
+    a_base = (torch.randn((heads,), generator=generator) * 0.2 - 0.5).cuda()
+    dt_base = (torch.randn((heads, dim), generator=generator) * 0.25).cuda()
+
+    def run_bwd(g_tensor):
+        g_in = g_tensor.clone().requires_grad_(True)
+        leaves = [g_in]
+        kw = dict(
+            safe_gate=True,
+            use_qk_l2norm_in_kernel=True,
+            use_beta_sigmoid_in_kernel=True,
+            plan_name="kda_frost",
+        )
+        if a_mode != "none":
+            a_in = a_base.clone().requires_grad_(a_mode == "grad")
+            kw["a_log"] = a_in
+            if a_mode == "grad":
+                leaves.append(a_in)
+        if dt_mode != "none":
+            dt_in = dt_base.clone().requires_grad_(dt_mode == "grad")
+            kw["dt_bias"] = dt_in
+            if dt_mode == "grad":
+                leaves.append(dt_in)
+        out, _ = kimi_delta_attention(q, k, v, g_in, beta, cu, **kw)
+        return torch.autograd.grad(out, leaves, do)
+
+    got = run_bwd(g_bf16)
+    want = run_bwd(g_bf16.float())
+    torch.testing.assert_close(got[0], want[0].to(torch.bfloat16), rtol=0, atol=0)
+    for g_param, w_param in zip(got[1:], want[1:], strict=True):
+        torch.testing.assert_close(g_param, w_param, rtol=0, atol=0)
