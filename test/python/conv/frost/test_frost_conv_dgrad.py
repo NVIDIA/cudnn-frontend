@@ -670,9 +670,7 @@ def test_frost_dgrad_filter_offset_boundary(monkeypatch, cudnn_handle, dtype, gr
 
 @requires_dense_cutedsl
 def test_frost_dgrad_backward_epilogue_cases_match_contract():
-    from cudnn.conv.frost.templates.epilogue import SUPPORTED_BACKWARD_EPILOGUES as TEMPLATE_BACKWARD_EPILOGUES
-
-    assert {case.mode for case in BACKWARD_EPILOGUE_CASES} == set(SUPPORTED_BACKWARD_EPILOGUES) == set(TEMPLATE_BACKWARD_EPILOGUES)
+    assert {case.mode for case in BACKWARD_EPILOGUE_CASES} == SUPPORTED_BACKWARD_EPILOGUES
 
 
 @requires_dense_cutedsl

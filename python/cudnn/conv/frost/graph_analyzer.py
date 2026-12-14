@@ -17,48 +17,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 from cudnn import pygraph, GraphContext, Node, NodeType, Tensor
 
-SUPPORTED_UNARY_EPILOGUES = frozenset(
-    (
-        "abs",
-        "ceil",
-        "cos",
-        "elu",
-        "erf",
-        "exp",
-        "floor",
-        "gelu",
-        "gelu_approx_tanh",
-        "identity",
-        "leaky_relu",
-        "log",
-        "logical_not",
-        "neg",
-        "reciprocal",
-        "relu",
-        "rsqrt",
-        "sigmoid",
-        "sin",
-        "softplus",
-        "sqrt",
-        "swish",
-        "tan",
-        "tanh",
-    )
-)
-
-SUPPORTED_BACKWARD_EPILOGUES = frozenset(
-    (
-        "elu_backward",
-        "gelu_approx_tanh_backward",
-        "gelu_backward",
-        "leaky_relu_backward",
-        "relu_backward",
-        "sigmoid_backward",
-        "softplus_backward",
-        "swish_backward",
-        "tanh_backward",
-    )
-)
+from .templates.epilogue import SUPPORTED_BACKWARD_EPILOGUES, SUPPORTED_EPILOGUES as SUPPORTED_UNARY_EPILOGUES
 
 
 @dataclass(frozen=True)
