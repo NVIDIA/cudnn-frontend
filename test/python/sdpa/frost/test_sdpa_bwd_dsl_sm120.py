@@ -2004,6 +2004,39 @@ class TestPreparedSm120Bwd:
         assert not launches
 
     @pytest.mark.L0
+    def test_standalone_scale_override_matches_the_compiled_sign(self):
+        """A plan compiled for a positive scale refuses a scale_softmax <= 0 override before launch; a plan compiled for a
+        negative scale (the mask-after-exp2 variant) runs a positive override correctly."""
+        from dataclasses import replace
+        from cudnn.sdpa.bwd.api_dsl import SdpaBwdDslSm120
+
+        case = _prepared_bwd_case()
+        args = {name + "_tensor": value for name, value in case.tensors.items()}
+        positive = SdpaBwdDslSm120(**{"sample_" + name: value for name, value in case.tensors.items()}, is_causal=True, scale_softmax=case.scale)
+        positive.check_support()
+        positive.compile()
+        prepared = positive._prepared
+        launches = []
+        positive._prepared = replace(prepared, fn=lambda *a: launches.append(a))
+        for scale in (-case.scale, 0.0):
+            with pytest.raises(ValueError, match="scale_softmax"):
+                positive.execute(**args, scale_softmax=scale, workspace=case.workspace)
+        assert not launches
+        positive._prepared = prepared
+        for name in ("dq", "dk", "dv"):
+            case.tensors[name].fill_(float("nan"))
+        positive.execute(**args, scale_softmax=case.scale, workspace=case.workspace)
+        _check_prepared_bwd(case)
+
+        signed = SdpaBwdDslSm120(**{"sample_" + name: value for name, value in case.tensors.items()}, is_causal=True, scale_softmax=-case.scale)
+        signed.check_support()
+        signed.compile()
+        for name in ("dq", "dk", "dv"):
+            case.tensors[name].fill_(float("nan"))
+        signed.execute(**args, scale_softmax=case.scale, workspace=case.workspace)
+        _check_prepared_bwd(case)
+
+    @pytest.mark.L0
     @pytest.mark.parametrize("role", ["q", "k", "v", "o", "do", "stats", "dq", "dk", "dv"])
     @pytest.mark.parametrize("ordered", [False, True])
     def test_graph_accepts_strided_raw_storage(self, role, ordered):
