@@ -4,6 +4,7 @@
 for each family's chunk size and geometry, and on the device the levelled table as the host form has it, the level words of
 every launch, and output and final state bitwise the uncut plan's."""
 
+import importlib
 import sys
 from typing import NamedTuple
 
@@ -23,6 +24,7 @@ from linear_attention.test_la import (
     clear_caches,
     frost_la_unavailable,
     make_case,
+    op_args,
     random_state,
     reference,
     run_fwd,
@@ -325,3 +327,46 @@ def test_uneven_chunk_counts_take_the_uncut_table(frost, request):
     assert sorted(parts) == expected
     assert_bitwise(f"o[{variant}, uneven]", o_on, o_off)
     assert_bitwise(f"final_state[{variant}, uneven]", fs_on, fs_off)
+
+
+def bound_forward(backend, case, seed, final):
+    """The family's forward seeded from ``seed`` with the final state bound to ``final`` (the in-place op binds the seed
+    buffer itself): ``o``."""
+    variant = case.variant
+    run = getattr(importlib.import_module(f"cudnn.linear_attention.ops.{variant}"), f"run_{variant}_fwd")
+    kw = dict(initial_state=seed, output_final_state=True, final_state_out=final, plan_name=backend.plan(variant))
+    scale = case.K**-0.5
+    if variant == "mamba2":
+        q, k, v, g, cu, a, dt_bias = op_args(case)
+        return run(v, g, a, k, (q.float() * scale).to(q.dtype), cu, dt_bias=dt_bias, **kw)[0]
+    return run(*op_args(case), scale, **kw)[0]
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("frost", list(FAMILIES), indirect=True)
+def test_two_state_buffers_run_the_uncut_build(frost, request):
+    """The family's cell with the final state bound to another buffer than the seed: a cut tile's second item would start
+    from the seed buffer, which its first item did not write.  The engine runs the uncut build then, over one item per
+    sequence and head, and leaves the seed as it was; with one buffer bound for both it runs the level build, with the
+    uncut build's bytes."""
+    backend, built, regions = frost
+    variant = request.node.callspec.params["frost"]
+    family = FAMILIES[variant]
+    case = make_case(variant, torch.bfloat16, seq_lens=[family.cell_tokens] * 4, H=48, lo=0.9)
+    packed = random_state(case)
+
+    def forward(two_buffers):
+        seed = packed.clone()
+        final = torch.zeros_like(seed) if two_buffers else seed
+        builds = len(built)
+        o = bound_forward(backend, case, seed, final)
+        torch.cuda.synchronize()
+        assert_bitwise("seed", seed, packed if two_buffers else final)
+        return o, final, [cfg.level_plan for cfg in built[builds:]]
+
+    o_off, final_off, level_two = forward(True)
+    assert not any(level_two) and device_table(regions, case)[0] == case.N * case.HO
+    o_one, final_one, level_one = forward(False)
+    assert any(level_one) and device_table(regions, case)[0] > case.N * case.HO
+    assert_bitwise(f"o[{variant}, one buffer]", o_one, o_off)
+    assert_bitwise(f"final_state[{variant}, one buffer]", final_one, final_off)

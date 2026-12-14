@@ -751,6 +751,7 @@ class CompiledGdn2:
                 ),
                 tail_prep=self.tail_prep,
                 tiles_per_head=self.tiles_per_head,
+                n_tiles=self.n_tiles,
                 prep=self.prep,
                 num_sm=self.num_sm,
                 b_t=self.b_t,
@@ -773,9 +774,7 @@ class CompiledGdn2:
                 self.uncut_launch = launch
             else:
                 self.two_buffer_launch = launch
-        self.run_uncut_forward(
-            launch, **buffers, checkpoint_every_n_tokens=checkpoint, scale=self.scale, stream=stream, item_limit=self.n_tiles if level_plan else None
-        )
+        self.run_uncut_forward(*launch, **buffers, checkpoint_every_n_tokens=checkpoint, scale=self.scale, stream=stream)
 
     def run_chain(
         self,

@@ -31,6 +31,7 @@ from cudnn import cpp_launcher
 from cudnn.frost.buffers import DeviceView
 from cudnn.frost.compiled_cache import compile_cached
 
+from ..common import split_k
 from ..common.host import get_dtype
 from ..common.piece_chain import DV_SPLIT_TILES, chain_rows_per_cta, dtype_name, launch_state_chain
 from ..common.state_snapshot import snapshot_states
@@ -564,6 +565,7 @@ def build_uncut_forward(
     work_count,
     scheduler,
     workspace,
+    n_tiles,
     num_sm,
     b_t,
     log_gate,
@@ -618,6 +620,19 @@ def build_uncut_forward(
     if not safe_gate:
         a_log = None
         dt_bias = None
+    facts = split_k.split_table_facts(
+        gate,
+        cu_seqlens,
+        split=False,
+        n_tiles=n_tiles,
+        ideal_chunks=None,
+        num_sms=num_sm,
+        b_t=b_t,
+        log2_threshold=None,
+        log_gate=log_gate,
+        safe_gate=safe_gate,
+        expand_num=1,
+    )
     io_dtype = get_dtype(q.dtype)
     gate_dtype = get_dtype(gate.dtype)
     state_src = state_in if state_in is not None else state_out
@@ -910,12 +925,13 @@ def build_uncut_forward(
         )
         if compile_host is None:
             uncut_forward_cache[key] = compiled
-        return compiled
-    return uncut_forward_cache[key]
+        return compiled, facts
+    return uncut_forward_cache[key], facts
 
 
 def run_uncut_forward(
     compiled,
+    facts,
     *,
     q,
     k,
@@ -966,7 +982,7 @@ def run_uncut_forward(
         compiled,
         int(checkpoint_every_n_tokens),
         float(scale),
-        int(work_items.shape[0]) if item_limit is None else int(item_limit),
+        facts.n_tiles if item_limit is None else int(item_limit),
         0 if item_base is None else int(item_base),
         0 if row_seq_lo is None else int(row_seq_lo),
         q,
