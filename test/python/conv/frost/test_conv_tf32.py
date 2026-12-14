@@ -28,19 +28,18 @@ from utils import make_input, requires_dense_cutedsl, requires_frost_conv_sm
 
 pytestmark = [pytest.mark.L0, requires_frost_conv_sm, requires_dense_cutedsl]
 
-# Every epilogue datapath: three tiles store through the 32-column swizzled
-# epilogue and take beta; 64 rows on one CTA store through stmatrix and take
-# alpha only.
+# Every epilogue datapath, all with beta: three tiles store through the
+# 32-column swizzled epilogue, and 64 rows on one CTA store through stmatrix.
 _TILES = {
     "m128-1cta": ConvTileConfig(128, 128, 128, 1),
     "m128-2cta": ConvTileConfig(128, 128, 128, 2),
     "m64-2cta-banded": ConvTileConfig(64, 128, 128, 2),
     "m64-1cta-stmatrix": ConvTileConfig(64, 128, 128, 1),
 }
-_TAKES_BETA = {"m128-1cta", "m128-2cta", "m64-2cta-banded"}
 # A 128-byte channel tile holds 32 FP32 channels, so C = 36 is one whole tile
 # plus a 4-channel tail. K = 60 is a multiple of the 4-element (16-byte) vector
-# but not of 8, and leaves a partial N tile.
+# but not of 8, and leaves a partial N tile (half of the last 8-channel stmatrix
+# subtile).
 _BATCH, _CHANNELS, _SPATIAL, _FILTER, _PAD, _K = 2, 36, (3, 5, 7), (3, 3, 3), (1, 1, 1), 60
 _OUTPUT_SPATIAL = tuple(size + 2 * pad - extent + 1 for size, extent, pad in zip(_SPATIAL, _FILTER, _PAD))
 _ALPHA = 2.0
@@ -53,7 +52,7 @@ def _fake(n, k):
 
 
 def _compile(tile: ConvTileConfig, epilogue: str, with_beta: bool):
-    """Compile an FP32 kernel with runtime alpha, and beta when the tile takes it (the source is the output)."""
+    """Compile an FP32 kernel with runtime alpha, and runtime beta when ``with_beta`` is set (the source is the output)."""
     device, gpu_arch = build_target()
     with device_context(device):
         kernel = conv._FpropKernel(cutlass.Float32, tile)
@@ -157,21 +156,19 @@ def test_frost_conv_fp32_exact_sums_with_a_channel_tail(tile_name: str) -> None:
     too, so the output must equal the reference bit for bit. A dropped channel
     tail, a misread accumulator or a wrong store width all break that.
     """
-    with_beta = tile_name in _TAKES_BETA
-    compiled = _compile(_TILES[tile_name], "relu", with_beta)
+    compiled = _compile(_TILES[tile_name], "relu", with_beta=True)
     image = _half_steps((_BATCH, _CHANNELS, *_SPATIAL), seed=2468)
     weight = _half_steps((_K, _CHANNELS, *_FILTER), seed=1357)
     accumulator = _convolution(image, weight)
     assert accumulator.abs().max() > 4.0
-    # Without beta, or at beta == 0, the source is never read: a NaN output buffer stays harmless.
+    # At beta == 0 the source is never read: a NaN output buffer stays harmless.
     output = _run(compiled, image, weight, _nan_output())
     torch.testing.assert_close(output.double(), (_ALPHA * accumulator).clamp_min(0.0), atol=0.0, rtol=0.0)
-    if with_beta:
-        source = make_input((_BATCH, _K, *_OUTPUT_SPATIAL), torch.float32, seed=8642)
-        for beta in (1.0, -0.5):
-            output = _run(compiled, image, weight, source.clone(), beta)
-            expected = (_ALPHA * accumulator + beta * source.double()).clamp_min(0.0)
-            torch.testing.assert_close(output.double(), expected, atol=0.0, rtol=0.0)
+    source = make_input((_BATCH, _K, *_OUTPUT_SPATIAL), torch.float32, seed=8642)
+    for beta in (1.0, -0.5):
+        output = _run(compiled, image, weight, source.clone(), beta)
+        expected = (_ALPHA * accumulator + beta * source.double()).clamp_min(0.0)
+        torch.testing.assert_close(output.double(), expected, atol=0.0, rtol=0.0)
 
 
 def test_frost_conv_fp32_multiplies_in_tf32() -> None:

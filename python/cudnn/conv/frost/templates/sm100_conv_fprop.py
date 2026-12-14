@@ -682,18 +682,37 @@ def _kernel(
         tmem_ptr = prims.make_tmem_ptr(tmem_ptr_i32.load(), acc_dtype)
         tmem_raw_addr = tmem_ptr_i32.load()
 
+        # Accumulator values one thread holds per subtile: a 32-channel row on the
+        # swizzled datapath, one 16-byte stmatrix fragment (8 b16 or 4 f32) on the
+        # stmatrix datapath.
+        t2r_elems = 128 // c_dtype.width if cutlass.const_expr(use_stmatrix_epi) else 32
+
         if cutlass.const_expr(beta is not None):
             # beta == 0 must not read the source: cuDNN allows it to hold anything.
             c_src_active = beta != cutlass.Float32(0.0)
-            # Each thread blends the 32 channels of its own output row (the 32x32b
-            # LDTM row, also its row in the C SMEM band); the host refuses beta on
-            # the other datapaths.
-            c_row_in_band = tidx - warp_n_idx * mma_tiler_per_cta_m
+            if cutlass.const_expr(use_stmatrix_epi):
+                # Each thread blends the fragment it stores (see the stmatrix store
+                # below). Register j of the fragment holds output row
+                # c_row_in_band + 8 * (j % 2) of the warp's 16-row band, at channels
+                # (j // 2) * (subtile_n // 2) + c_lane_k: c_pair channels (two b16 or
+                # one f32) in 32 bits.
+                c_pair = 32 // c_dtype.width
+                c_row_in_band = (tidx // 32) * 16 + (tidx % 32) // 4
+                c_lane_k = (tidx % 4) * c_pair
+                # Per work tile: the batch index (to drop rows past N*Z*P*Q) and the
+                # element offset of each of the two rows.
+                c_row_n = cute.make_rmem_tensor(cute.make_layout(2), cutlass.Int32)
+                c_row_off = cute.make_rmem_tensor(cute.make_layout(2), cutlass.Int64)
+            else:
+                # Each thread blends the 32 channels of its own output row (the
+                # 32x32b LDTM row, also its row in the C SMEM band). The host refuses
+                # beta on the FP8 SIMT datapath.
+                c_row_in_band = tidx - warp_n_idx * mma_tiler_per_cta_m
             c_band_k = warp_n_idx * (mma_tiler[1] // warp_n_count)
             # c_vals holds the subtile being blended; c_next is read one subtile
             # ahead so the global-load latency overlaps the previous store.
-            c_vals = cute.make_rmem_tensor(cute.make_layout(32), c_dtype)
-            c_next = cute.make_rmem_tensor(cute.make_layout(32), c_dtype)
+            c_vals = cute.make_rmem_tensor(cute.make_layout(t2r_elems), c_dtype)
+            c_next = cute.make_rmem_tensor(cute.make_layout(t2r_elems), c_dtype)
 
         # Persistent loop: outer over work-tiles (one per acc stage), inner over
         # epilogue subtiles within each tile.
@@ -738,7 +757,34 @@ def _kernel(
                 n_out, z_out = divmod(div, z_divisor)
                 # K-out channel base for this N-tile (no cta_rank, see above).
                 k_off_base = mma_tile_coord_mnl[1] * mma_tiler[1]
-                if cutlass.const_expr(beta is not None):
+                if cutlass.const_expr(beta is not None and use_stmatrix_epi):
+                    # This thread's two output pixels. Rows past N*Z*P*Q are dropped
+                    # by the TMA store, so they skip the source read.
+                    for r in cutlass.range_constexpr(2):
+                        c_div, c_q = divmod(m_off_cta + c_row_in_band + r * 8, q_divisor)
+                        c_div, c_p = divmod(c_div, p_divisor)
+                        c_n, c_z = divmod(c_div, z_divisor)
+                        c_row_n[r] = c_n
+                        c_row_off[r] = (
+                            cutlass.Int64(c_n) * cutlass.Int64(c_src.stride[0])
+                            + cutlass.Int64(c_z) * cutlass.Int64(c_src.stride[1])
+                            + cutlass.Int64(c_p) * cutlass.Int64(c_src.stride[2])
+                            + cutlass.Int64(c_q) * cutlass.Int64(c_src.stride[3])
+                        )
+                    # Read the first subtile's source while the MMA finishes.
+                    if c_src_active:
+                        c_next.fill(0.0)
+                        for j in cutlass.range_constexpr(4):
+                            c_k = k_off_base + (j // 2) * (subtile_n // 2) + c_lane_k
+                            # K is a multiple of 16 bytes and c_k of c_pair, so a
+                            # 32-bit run is wholly in range or wholly past K.
+                            if c_row_n[j % 2] < c_src.shape[0]:
+                                if c_k < c_src.shape[4]:
+                                    cute.autovec_copy(
+                                        cute.make_tensor((c_src.iterator + (c_row_off[j % 2] + c_k)).align(4), cute.make_layout(c_pair)),
+                                        cute.make_tensor((c_next.iterator + j * c_pair).align(4), cute.make_layout(c_pair)),
+                                    )
+                elif cutlass.const_expr(beta is not None):
                     # This thread's output pixel. Rows past N*Z*P*Q are dropped
                     # by the TMA store, so they skip the source read.
                     c_div, c_q = divmod(m_off_cta + c_row_in_band, q_divisor)
@@ -777,7 +823,21 @@ def _kernel(
                     # drain in parallel with the next t2r/r2s.
                     epi_stage_idx = (epi_stage_idx + 1) % num_c_stage
 
-                    if cutlass.const_expr(beta is not None):
+                    if cutlass.const_expr(beta is not None and use_stmatrix_epi):
+                        if c_src_active:
+                            # Take this subtile's source, then read the next one.
+                            c_vals.store(c_next.load())
+                            if subtile_idx + 1 < subtile_cnt:
+                                c_next.fill(0.0)
+                                for j in cutlass.range_constexpr(4):
+                                    c_k = k_off_base + (subtile_idx + 1) * subtile_n + (j // 2) * (subtile_n // 2) + c_lane_k
+                                    if c_row_n[j % 2] < c_src.shape[0]:
+                                        if c_k < c_src.shape[4]:
+                                            cute.autovec_copy(
+                                                cute.make_tensor((c_src.iterator + (c_row_off[j % 2] + c_k)).align(4), cute.make_layout(c_pair)),
+                                                cute.make_tensor((c_next.iterator + j * c_pair).align(4), cute.make_layout(c_pair)),
+                                            )
+                    elif cutlass.const_expr(beta is not None):
                         if c_src_active:
                             if c_row_valid:
                                 # Take this subtile's source, then read the next one.
@@ -853,13 +913,18 @@ def _kernel(
                         t2r_rmem = t2r_rmem * _full_like(t2r_rmem, alpha)
                     if cutlass.const_expr(beta is not None):
                         # epilogue_op(alpha * acc + beta * source), in FP32.
-                        blended = cutlass.Array(cutlass.Float32, 32)
-                        blended[0:32] = t2r_rmem
+                        blended = cutlass.Array(cutlass.Float32, t2r_elems)
+                        blended[0:t2r_elems] = t2r_rmem
                         if c_src_active:
-                            if c_row_valid:
-                                for element in cutlass.range_constexpr(32):
+                            if cutlass.const_expr(use_stmatrix_epi):
+                                # Rows past N*Z*P*Q and channels past K read as zero.
+                                for element in cutlass.range_constexpr(t2r_elems):
                                     blended[element] = blended[element] + beta * c_vals[element].to(cutlass.Float32)
-                        t2r_rmem = blended[0:32]
+                            else:
+                                if c_row_valid:
+                                    for element in cutlass.range_constexpr(32):
+                                        blended[element] = blended[element] + beta * c_vals[element].to(cutlass.Float32)
+                        t2r_rmem = blended[0:t2r_elems]
                     t2r_rmem = epilogue_op(t2r_rmem)
 
                     # RMEM -> SMEM. sC is a flat cutlass.Array (c_dtype elements);
@@ -1499,8 +1564,9 @@ class _FpropKernel:
         ``c = epilogue_op(alpha * acc + beta * source)``. The source is
         ``c_input`` (same shape, dtype and layout as ``c``) or, when that is
         ``None``, the previous contents of ``c``. ``beta == 0`` does not read the
-        source. Leaving ``beta`` ``None`` compiles no source read. Only tiles whose
-        epilogue stores through the 32-column swizzled datapath take ``beta``.
+        source. Leaving ``beta`` ``None`` compiles no source read. Every tile takes
+        ``beta`` except a 64-row single-CTA tile with an 8-bit output, whose
+        epilogue stores through the FP8 SIMT datapath.
         """
         p = self._setup
         # Derive the integer mma/stage/byte config.
@@ -1512,8 +1578,8 @@ class _FpropKernel:
             raise ValueError(f"an FP16 accumulator needs the swizzled epilogue datapath; this tile stores through {epi_store_kind}")
         c_src = None
         if cutlass.const_expr(beta is not None):
-            if cutlass.const_expr(epi_store_kind != "swizzled"):
-                raise ValueError(f"beta needs the swizzled epilogue datapath; this tile stores through {epi_store_kind}")
+            if cutlass.const_expr(epi_store_kind == "fp8_simt"):
+                raise ValueError(f"beta needs the swizzled or stmatrix epilogue datapath; this tile stores through {epi_store_kind}")
             c_src = c if cutlass.const_expr(c_input is None) else c_input
             if cutlass.const_expr(c_src.element_type is not p.c_dtype):
                 raise ValueError(f"beta source dtype {c_src.element_type} must match the output dtype {p.c_dtype}")

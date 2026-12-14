@@ -28,16 +28,18 @@ from utils import make_input, requires_dense_cutedsl, requires_frost_conv_sm
 pytestmark = [pytest.mark.L0, requires_frost_conv_sm, requires_dense_cutedsl]
 
 _DTYPES = {"bf16": (torch.bfloat16, cutlass.BFloat16), "fp16": (torch.float16, cutlass.Float16)}
-# The three tiles that store through the 32-column swizzled epilogue: one CTA,
-# two CTAs with 128 rows each, and two CTAs with 64 rows split into two
-# 64-channel bands.
+# Three tiles store through the 32-column swizzled epilogue: one CTA, two CTAs
+# with 128 rows each, and two CTAs with 64 rows split into two 64-channel bands.
+# A 64-row single-CTA tile stores 16-byte stmatrix fragments, two rows apart.
 _TILES = {
     "m128-1cta": ConvTileConfig(128, 128, 128, 1),
     "m128-2cta": ConvTileConfig(128, 128, 128, 2),
     "m64-2cta-banded": ConvTileConfig(64, 128, 128, 2),
+    "m64-1cta-stmatrix": ConvTileConfig(64, 128, 128, 1),
 }
 # 3x3x3 with padding at every filter position. 210 output pixels leave partial
-# M tiles, and K = 72 leaves one 8-channel vector in the second 64-channel band.
+# M tiles, and K = 72 leaves one 8-channel vector in the second 64-channel band
+# (half of the last 16-channel stmatrix subtile).
 _BATCH, _CHANNELS, _SPATIAL, _FILTER, _PAD, _K = 2, 64, (3, 5, 7), (3, 3, 3), (1, 1, 1), 72
 _OUTPUT_SPATIAL = tuple(size + 2 * pad - extent + 1 for size, extent, pad in zip(_SPATIAL, _FILTER, _PAD))
 _ALPHA = 2.0
@@ -149,16 +151,17 @@ def test_frost_conv_beta_adds_previous_output_before_epilogue(dtype_name: str, t
         _assert_matches(output, _reference(image, weight, source, beta, "relu"))
 
 
-def test_frost_conv_beta_reads_separate_source() -> None:
+@pytest.mark.parametrize("tile_name", ["m128-1cta", "m64-1cta-stmatrix"])
+def test_frost_conv_beta_reads_separate_source(tile_name: str) -> None:
     """A separate source tensor leaves the output's previous contents unread."""
     torch_dtype, dtype = _DTYPES["bf16"]
-    compiled = _compile(dtype, _TILES["m128-1cta"], "identity", beta=True, separate_source=True)
+    compiled = _compile(dtype, _TILES[tile_name], "identity", beta=True, separate_source=True)
     image, weight, source = _inputs(torch_dtype)
     output = _run(compiled, image, weight, _nan_output(torch_dtype), cutlass.Float32(_ALPHA), cutlass.Float32(-0.5), source)
     _assert_matches(output, _reference(image, weight, source, -0.5, "identity"))
 
 
-@pytest.mark.parametrize("tile_name", ["m128-1cta", "m64-2cta-banded"])
+@pytest.mark.parametrize("tile_name", ["m128-1cta", "m64-2cta-banded", "m64-1cta-stmatrix"])
 def test_frost_conv_beta_zero_matches_kernel_without_beta(tile_name: str) -> None:
     """beta = 0 never reads the source and is bit-identical to the beta-free artifact."""
     torch_dtype, dtype = _DTYPES["bf16"]
@@ -179,7 +182,7 @@ def test_frost_conv_beta_zero_matches_kernel_without_beta(tile_name: str) -> Non
 
 
 @pytest.mark.host_only(100)
-def test_frost_conv_beta_refuses_tiles_without_the_swizzled_epilogue() -> None:
-    """A 64-row single-CTA tile stores through stmatrix, which has no beta path."""
-    with pytest.raises(ValueError, match="swizzled epilogue"):
-        _compile(cutlass.BFloat16, ConvTileConfig(64, 128, 128, 1), "identity", beta=True)
+def test_frost_conv_beta_refuses_the_fp8_simt_epilogue() -> None:
+    """A 64-row single-CTA tile with an 8-bit output stores through FP8 SIMT, which has no beta path."""
+    with pytest.raises(ValueError, match="swizzled or stmatrix epilogue"):
+        _compile(cutlass.Float8E4M3FN, ConvTileConfig(64, 128, 128, 1), "identity", beta=True)
