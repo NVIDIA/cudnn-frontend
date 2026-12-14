@@ -651,6 +651,11 @@ for replay, batch-invariance, and stress-test results.
   state writes. The measured comparisons cover forward and backward
   summaries and the GDN, KDA and GDN-2 summary tails. This change is
   unverified on SM103 and SM107.
+  The standalone GDN chunk inverse accepts an opt-in path for one full
+  sequence and aligned groups of output heads sharing a key head. On SM100,
+  FP16 and BF16 factors replay bitwise and match the same sequence packed
+  with partial neighbors. This standalone path is unverified on SM103 and
+  SM107.
   KDA's packed workspace uses a shape-only bound on the number of piece slots;
   it preserves the per-sequence split rule and arithmetic. Compact-workspace
   output, gradient and CP-summary byte parity is additionally checked on SM103

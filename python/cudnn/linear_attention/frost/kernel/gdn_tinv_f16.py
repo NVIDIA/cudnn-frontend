@@ -1,3 +1,4 @@
+# ADAPT provenance https://gitlab-master.nvidia.com/gkwasniewski/adapt
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
@@ -39,6 +40,10 @@ Tiles run in PAIRS (one KK GEMM and one accumulator stage per pair); CTA c owns 
 [c * n_items // num_ctas, (c + 1) * n_items // num_ctas) of the row table's (chunk row, head) tiles, one row's heads then
 the next row's; the per-batch K descriptors zero-fill the rows past the sequence end.
 
+For a full single sequence, the standalone caller can let the kernel derive the chunk rows and use its parameter
+tensor maps directly. Each CTA processes eight output heads of one chunk. The two output heads of each pair share
+the key head, so one Gram column block serves both inverses.
+
 SMEM layout (stage counts live in gdn_tinv_config.py; sizes at DK = 128):
   Buffer                       Size (B)  Stages
   K (two-box stage)               32768       4    <-- both members' BT x DK boxes; 3 in a call_invariant_rows build
@@ -72,6 +77,7 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.experimental.primitives as nvvm
 import cutlass.experimental.cuda.tensor_map as tma
+from cutlass.base_dsl.typing import Pointer
 from cutlass.cute.runtime import from_dlpack
 
 from ..common.thd import (
@@ -109,6 +115,7 @@ from cudnn.frost.pdl import graph_pdl_default
 
 USE_PDL = graph_pdl_default()
 KEY_DIMS = (64, 128)
+DENSE_HEADS_PER_CTA = 8
 
 
 class GdnTinvBars(NamedTuple):
@@ -153,6 +160,17 @@ def make_bars(cfg) -> GdnTinvBars:
 
 
 @cute.jit
+def chunk_row(cfg, table, row, field: cutlass.Constexpr[int], end=None):
+    if cutlass.const_expr(cfg.shared_key_gram):
+        if cutlass.const_expr(field == 0):
+            return row
+        if cutlass.const_expr(field == 3):
+            return end
+        return cutlass.Int32(0)
+    return table[row, field]
+
+
+@cute.jit
 def tmastg_warp(
     cfg,
     n_tiles,
@@ -175,7 +193,7 @@ def tmastg_warp(
     # ---- descriptor acquire, one per batch of the block ------------------------------
     r0 = item_begin // heads_out
     head0 = item_begin - r0 * heads_out.divisor
-    if n_tiles > cutlass.Int32(0):
+    if not cutlass.const_expr(cfg.shared_key_gram) and n_tiles > cutlass.Int32(0):
         batch_first = mRows[r0, 1]
         batch_last = mRows[(item_begin + n_tiles - cutlass.Int32(1)) // heads_out, 1]
         if elect_one:
@@ -184,6 +202,8 @@ def tmastg_warp(
     # ---- (row, head) of pair p's first member: two items per pair, carried with one wrap, no division ----
     pair_rows = cutlass.Int32(2) // heads_out
     pair_heads = cutlass.Int32(2) - pair_rows * heads_out.divisor
+    previous_slot0 = cutlass.Int32(0)
+    previous_slot1 = cutlass.Int32(0)
     for p in cutlass.range(n_pairs):
         group = p % cutlass.Int32(NG)
         j = p // cutlass.Int32(NG)
@@ -192,10 +212,10 @@ def tmastg_warp(
         wrap1 = head0 + cutlass.Int32(1) == heads_out.divisor
         r1 = r0 + cutlass.Int32(1) if have_m1 and wrap1 else r0
         head1 = (cutlass.Int32(0) if wrap1 else head0 + cutlass.Int32(1)) if have_m1 else head0
-        tile_row0 = mRows[r0, 0]
-        tile_row1 = mRows[r1, 0]
-        desc_tinv0 = (desc_tinv_base + mRows[r0, 1] * cutlass.Int32(TENSOR_MAP_QWORDS)).tospace(cutlass.AddressSpace.generic)
-        desc_tinv1 = (desc_tinv_base + mRows[r1, 1] * cutlass.Int32(TENSOR_MAP_QWORDS)).tospace(cutlass.AddressSpace.generic)
+        tile_row0 = chunk_row(cfg, mRows, r0, 0)
+        tile_row1 = chunk_row(cfg, mRows, r1, 0)
+        desc_tinv0 = (desc_tinv_base + chunk_row(cfg, mRows, r0, 1) * cutlass.Int32(TENSOR_MAP_QWORDS)).tospace(cutlass.AddressSpace.generic)
+        desc_tinv1 = (desc_tinv_base + chunk_row(cfg, mRows, r1, 1) * cutlass.Int32(TENSOR_MAP_QWORDS)).tospace(cutlass.AddressSpace.generic)
         tile_seq0 = 2 * j
         tile_seq1 = tile_seq0 + cutlass.Int32(1)
         tile_slot0 = group * cutlass.Int32(TS) + tile_seq0 % cutlass.Int32(TS)
@@ -211,15 +231,31 @@ def tmastg_warp(
                 tma_store_tile(sTinv_tma[tile_slot1], tma_slice_runtime_desc(desc_tinv1, zero, zero, head1, tile_row1), acquire=False)
         if elect_one:
             tma_store_commit()
-            tma_store_wait(0)
-            bars.mb_tile_done[tile_slot0].arrive()
-            if have_m1:
-                bars.mb_tile_done[tile_slot1].arrive()
+            if cutlass.const_expr(cfg.shared_key_gram):
+                # Dense CTAs always have both members. Keep one committed
+                # pair in flight and release only the older pair's stages.
+                if p > cutlass.Int32(0):
+                    tma_store_wait(1)
+                    bars.mb_tile_done[previous_slot0].arrive()
+                    bars.mb_tile_done[previous_slot1].arrive()
+                previous_slot0 = tile_slot0
+                previous_slot1 = tile_slot1
+            else:
+                tma_store_wait(0)
+                bars.mb_tile_done[tile_slot0].arrive()
+                if have_m1:
+                    bars.mb_tile_done[tile_slot1].arrive()
         head0 = head0 + pair_heads
         r0 = r0 + pair_rows
         wrap0 = head0 >= heads_out.divisor
         head0 = head0 - heads_out.divisor if wrap0 else head0
         r0 = r0 + cutlass.Int32(1) if wrap0 else r0
+
+    if cutlass.const_expr(cfg.shared_key_gram):
+        if elect_one:
+            tma_store_wait(0)
+            bars.mb_tile_done[previous_slot0].arrive()
+            bars.mb_tile_done[previous_slot1].arrive()
 
 
 @cute.jit
@@ -264,8 +300,8 @@ def gate_warp(
         for member in cutlass.range_constexpr(2):
             r = r0 if cutlass.const_expr(member == 0) else r1
             head_idx = head0 if cutlass.const_expr(member == 0) else head1
-            chunk_offset = mRows[r, 2] + mRows[r, 0] * cutlass.Int32(cfg.b_t)
-            member_end = mRows[r, 3]
+            chunk_offset = chunk_row(cfg, mRows, r, 2) + chunk_row(cfg, mRows, r, 0) * cutlass.Int32(cfg.b_t)
+            member_end = chunk_row(cfg, mRows, r, 3, cutlass.Int32(mGate.shape[0]))
 
             # ---- safe-gate per-head parameters: a = -exp(A_log) / ln 2, bias -----
             if cutlass.const_expr(cfg.safe_gate and mA_log is None):
@@ -391,12 +427,13 @@ def tcgen05_mma_warp(
     tmem_base = tmem_col
 
     # ---- chunk-invariant GEMM descriptor ---------------------------------------------
+    gram_columns = cfg.b_t if cfg.shared_key_gram else 2 * cfg.b_t
     instruction_descriptor_kk = nvvm.Tcgen05InstrDesc.build(
-        c_dtype=cutlass.Float32, a_dtype=cfg.io_dtype, b_dtype=cfg.io_dtype, n_dim=2 * cfg.b_t, m_dim=2 * cfg.b_t
+        c_dtype=cutlass.Float32, a_dtype=cfg.io_dtype, b_dtype=cfg.io_dtype, n_dim=gram_columns, m_dim=2 * cfg.b_t
     )
     bmm_k_k_desc = MmaDesc(
         M=2 * cfg.b_t,
-        N=2 * cfg.b_t,
+        N=gram_columns,
         K=cfg.d_k,
         bpe_a=bytes_per_element,
         bpe_b=bytes_per_element,
@@ -455,7 +492,7 @@ def tmaldg_warp(
     # ---- descriptor acquire, one per batch of the block ------------------------------
     r0 = item_begin // heads_out
     head_o0 = item_begin - r0 * heads_out.divisor
-    if n_tiles > cutlass.Int32(0):
+    if not cutlass.const_expr(cfg.shared_key_gram) and n_tiles > cutlass.Int32(0):
         batch_first = mRows[r0, 1]
         batch_last = mRows[(item_begin + n_tiles - cutlass.Int32(1)) // heads_out, 1]
         if elect_one:
@@ -472,10 +509,10 @@ def tmaldg_warp(
         wrap1 = head_o0 + cutlass.Int32(1) == heads_out.divisor
         r1 = r0 + cutlass.Int32(1) if have_m1 and wrap1 else r0
         head_o1 = (cutlass.Int32(0) if wrap1 else head_o0 + cutlass.Int32(1)) if have_m1 else head_o0
-        token0 = mRows[r0, 0] * cutlass.Int32(cfg.b_t)
-        token1 = mRows[r1, 0] * cutlass.Int32(cfg.b_t)
-        desc_k0 = desc_k_base + mRows[r0, 1] * cutlass.Int32(TENSOR_MAP_QWORDS)
-        desc_k1 = desc_k_base + mRows[r1, 1] * cutlass.Int32(TENSOR_MAP_QWORDS)
+        tile_row0 = chunk_row(cfg, mRows, r0, 0)
+        tile_row1 = chunk_row(cfg, mRows, r1, 0)
+        desc_k0 = desc_k_base + chunk_row(cfg, mRows, r0, 1) * cutlass.Int32(TENSOR_MAP_QWORDS)
+        desc_k1 = desc_k_base + chunk_row(cfg, mRows, r1, 1) * cutlass.Int32(TENSOR_MAP_QWORDS)
         head_k0 = head_o0 // k_ratio
         head_k1 = head_o1 // k_ratio
 
@@ -484,10 +521,10 @@ def tmaldg_warp(
         bars.mb_k_done[k_stage].wait(done_phase)
         if elect_one:
             mb_k_ready_stage.arrive(n_bytes=cutlass.Int32(cfg.tma_k_bytes) * (cutlass.Int32(2) if have_m1 else cutlass.Int32(1)))
-        tma_load_family(sK_tma[k_stage], desc_k0, arr_words, head_k0, mRows[r0, 0], mb_k_ready_stage.smem_ptr, zero, cfg.b_t, cfg.k_slots)
+        tma_load_family(sK_tma[k_stage], desc_k0, arr_words, head_k0, tile_row0, mb_k_ready_stage.smem_ptr, zero, cfg.b_t, cfg.k_slots)
         if have_m1:
             tma_load_family(
-                sK_tma[k_stage].shifted(half_elements), desc_k1, arr_words, head_k1, mRows[r1, 0], mb_k_ready_stage.smem_ptr, zero, cfg.b_t, cfg.k_slots
+                sK_tma[k_stage].shifted(half_elements), desc_k1, arr_words, head_k1, tile_row1, mb_k_ready_stage.smem_ptr, zero, cfg.b_t, cfg.k_slots
             )
         head_o0 = head_o0 + pair_heads
         r0 = r0 + pair_rows
@@ -613,7 +650,7 @@ def compute_warp_group(
 
         # ---- KK epilogue: M kk[i,j] = W kk[i,j] * T[i,j] * Beta[i] -------------------
         acc0_idx = cutlass.Int32(0)
-        acc1_idx = cutlass.Int32(1) if have_m1 else cutlass.Int32(0)
+        acc1_idx = cutlass.Int32(1) if have_m1 and not cutlass.const_expr(cfg.shared_key_gram) else cutlass.Int32(0)
         kk_acc_idx = acc1_idx if pair_half == 1 else acc0_idx
         kk_base = tinv1_base if pair_half == 1 else tinv0_base
         if cutlass.const_expr(cfg.call_invariant_rows):
@@ -654,7 +691,9 @@ def compute_warp_group(
             # ---- row-order forward substitution, two warps per matrix ----------------
             if do_inv:
                 inv_item = item_begin + t0 + pair_half
-                rowwise_inverse_64x64(cfg, kk_base, inv_base, lane_idx, mRows[inv_item // heads_out, 0] % cutlass.Int32(cfg.expand_num), inverse_local_warp)
+                rowwise_inverse_64x64(
+                    cfg, kk_base, inv_base, lane_idx, chunk_row(cfg, mRows, inv_item // heads_out, 0) % cutlass.Int32(cfg.expand_num), inverse_local_warp
+                )
             nvvm.barrier_cta_sync(cfg.inverse_barrier_id, thread_count=cfg.inverse_barrier_threads)
         else:
             # ---- diagonal 8x8 inverse ------------------------------------------------
@@ -871,6 +910,9 @@ def host(
     k_ratio = cute.FastDivmodDivisorV2(heads_out // cutlass.Int32(k.shape[2]))
     num_ctas = cutlass.min(cutlass.Int32(cfg.num_sm), cutlass.Int32(tinv.shape[0]) * heads_out)
 
+    if cutlass.const_expr(cfg.shared_key_gram):
+        num_ctas = (cutlass.Int32(gate.shape[0]) // cutlass.Int32(cfg.b_t)) * heads_out // cutlass.Int32(DENSE_HEADS_PER_CTA)
+
     # ---- SMEM sizing: per-buffer element cosizes -------------------------------------
     bytes_per_element = cfg.io_dtype.width // 8
     k_stage_elements = 2 * cfg.b_t * cfg.d_k
@@ -901,7 +943,7 @@ def host(
     base_desc_tinv = tma.create_tensor_map_tiled_from_view(tinv_tiles, box_dims=(1, 1, cfg.b_t, cfg.b_t), stride_order=(3, 2, 1, 0), swizzle=swizzle_128b)
 
     # ---- launch ----------------------------------------------------------------------
-    if cutlass.const_expr(publish_desc):
+    if cutlass.const_expr(publish_desc and not cfg.shared_key_gram):
         frost_gdn_tinv_prologue(
             cfg.b_t, cfg.expand_num, base_desc_k, base_desc_tinv, k_desc, cu_seqlens, k, tinv, rows, row_count, cfg.k_slots, seq_plan, enable
         ).launch(grid=(1, 1, 1), block=(cfg.threads_per_warp, 1, 1), stream=stream, use_pdl=USE_PDL)
@@ -919,6 +961,8 @@ def host(
         row_count,
         tinv,
         cutlass.Int32(cu_seqlens.shape[0] - 1),
+        base_desc_k if cutlass.const_expr(cfg.shared_key_gram) else None,
+        base_desc_tinv if cutlass.const_expr(cfg.shared_key_gram) else None,
     ).launch(
         grid=(num_ctas, 1, 1),
         block=(cfg.threads_per_cta, 1, 1),
@@ -943,6 +987,8 @@ def frost_gdn_tinv(
     mCount: cute.Tensor,
     mTinv: cute.Tensor,
     num_batches: cutlass.Int32,
+    base_k: Optional[cutlass.GridConstant[tma.TensorMap]],
+    base_tinv: Optional[cutlass.GridConstant[tma.TensorMap]],
 ):
     """Chunk-factor kernel: persistent CTAs each own a contiguous block of the row table's (chunk row, head) tiles,
     warp-specialized pair loop over the block."""
@@ -955,9 +1001,15 @@ def frost_gdn_tinv(
     arr_words = num_batches * cutlass.Int32(TENSOR_MAP_QWORDS)
     desc_k_base = mDesc.iterator.raw_ptr()
     desc_tinv_base = desc_k_base + cutlass.Int32(1 if cfg.b_t % cfg.expand_num == 0 else cfg.expand_num + 1) * arr_words
-    n_items = cutlass.Int32(mCount[0]) * heads_out.divisor
-    item_begin = (bidx * n_items) // num_ctas
-    n_tiles = ((bidx + cutlass.Int32(1)) * n_items) // num_ctas - item_begin
+    if cutlass.const_expr(cfg.shared_key_gram):
+        desc_k_base = Pointer(base_k.get_ptr(), dtype=cutlass.Int64)
+        desc_tinv_base = Pointer(base_tinv.get_ptr(), dtype=cutlass.Int64)
+        item_begin = bidx * cutlass.Int32(DENSE_HEADS_PER_CTA)
+        n_tiles = cutlass.Int32(DENSE_HEADS_PER_CTA)
+    else:
+        n_items = cutlass.Int32(mCount[0]) * heads_out.divisor
+        item_begin = (bidx * n_items) // num_ctas
+        n_tiles = ((bidx + cutlass.Int32(1)) * n_items) // num_ctas - item_begin
     n_pairs = (n_tiles + cutlass.Int32(1)) // cutlass.Int32(2)
     NG = len(cfg.compute_group_warp_ids)
     GS = cfg.smem_gate_stages
@@ -1163,6 +1215,7 @@ class GdnTinvCfg:
     beta_sigmoid: bool = False
     allow_neg_eigval: bool = False
     call_invariant_rows: bool = False
+    shared_key_gram: bool = False
 
     # ---- fixed constants stamped from CFG at build time ------------------------------
     b_t: int = CFG.B_T
@@ -1212,6 +1265,7 @@ def build_cfg(
     k_slots: int = 1,
     beta_slots: int = 1,
     call_invariant_rows: bool = False,
+    shared_key_gram: bool = False,
 ) -> GdnTinvCfg:
     """Build the per-compile ``GdnTinvCfg`` (io_dtype in {Float16, BFloat16}; acc is always Float32).
     ``call_invariant_rows``: the factor of the three-step product rows whose bytes do not depend on the call
@@ -1233,6 +1287,7 @@ def build_cfg(
         k_slots=k_slots,
         beta_slots=beta_slots,
         call_invariant_rows=bool(call_invariant_rows),
+        shared_key_gram=shared_key_gram,
     )
     if call_invariant_rows:
         # the M tiles of the pairs in flight take a K stage's room
@@ -1306,6 +1361,7 @@ def compile(
     rows_cute,
     row_count_cute,
     stream,
+    shared_key_gram: bool = False,
 ):
     """JIT-compile the chunk-factor pass for one static config."""
     cfg = build_cfg(
@@ -1319,6 +1375,7 @@ def compile(
         expand_num=expand_num,
         k_slots=k_slots,
         beta_slots=beta_slots,
+        shared_key_gram=shared_key_gram,
     )
 
     return cute.compile(
@@ -1360,10 +1417,11 @@ def chunk_gdn_tinv(
     device: int,
     stream,
     publish_desc: bool = True,
+    dense_full_sequence: bool = False,
 ):
     """Execute the GDN chunk-factor pass (THD / varlen entry), compiled once per static config and replayed; tensors are
-    DLPack CUDA tensors with a stride-1 innermost dim.  Two launches per call: the one-warp prologue emits the per-batch
-    K and tinv descriptor arrays into ``workspace``, then the pass reads them.
+    DLPack CUDA tensors with a stride-1 innermost dim. The one-warp prologue normally emits the per-batch K and tinv
+    descriptor arrays into ``workspace``, then the pass reads them.
     k: ``(total_tokens * expand_num, HK, DK)`` normalized keys, row and head strides multiples of 8 elements
     gate: raw linear alpha, natural-log decay under ``log_gate``, or raw logits under ``safe_gate`` (``a_log`` / ``dt_bias`` per head)
     beta: ``(total_tokens * expand_num, HO)`` post-sigmoid, or raw logits under ``use_beta_sigmoid``
@@ -1372,6 +1430,8 @@ def chunk_gdn_tinv(
     the count), written by the prologue, or by the caller's prologue under ``publish_desc=False``
     expand_num: GDP's ``num_householder`` timeline factor (1 = off)
     publish_desc: False when the caller's prologue already emitted the descriptor arrays and the row table (no prologue launch)
+    dense_full_sequence: The caller guarantees that ``cu_seqlens`` is [0, total_tokens] and only consumes ``tinv``.
+    With full tiles and aligned groups of shared key heads this allows one launch without publishing metadata.
     """
     HK = k.shape[-2]
     HO = gate.shape[1]
@@ -1401,6 +1461,17 @@ def chunk_gdn_tinv(
     cu_stream = cuda.CUstream(int(stream))
     k_slots = family_slots(k, expand_num, 3)
     beta_slots = family_slots(beta, expand_num, 2)
+    shared_key_gram = (
+        dense_full_sequence
+        and publish_desc
+        and B == 1
+        and expand_num == k_slots == 1
+        and gate.shape[0] > 0
+        and gate.shape[0] % CFG.B_T == 0
+        and HO % DENSE_HEADS_PER_CTA == 0
+        and HO % HK == 0
+        and (HO // HK) % 2 == 0
+    )
     cache = get_compiled_cache(
         str(k.dtype),
         str(cu_seqlens.dtype),
@@ -1416,7 +1487,7 @@ def chunk_gdn_tinv(
         use_beta_sigmoid,
         allow_neg_eigval,
         publish_desc,
-        layout_key=(len(k.shape), len(beta.shape), k_slots, beta_slots),
+        layout_key=(len(k.shape), len(beta.shape), k_slots, beta_slots, shared_key_gram),
     )
 
     if "compiled" not in cache:
@@ -1454,6 +1525,7 @@ def chunk_gdn_tinv(
             rows_cute=rows_cute,
             row_count_cute=row_count_cute,
             stream=cu_stream,
+            shared_key_gram=shared_key_gram,
         )
 
     cache["compiled"](k, workspace, gate, a_log, dt_bias, beta, cu_seqlens, tinv, row_table, row_count, cu_stream)
