@@ -1148,8 +1148,12 @@ def compute0_warp_group(
     channel_dim = cg0_local_warp * cfg.threads_per_warp + lane_idx
     if cutlass.const_expr(channel_rows < cfg.threads_per_warp):
         channel_dim = cg0_local_warp * channel_rows + lane_idx % channel_rows
-    cg0_a_log_exp = cutlass.Float32(1.0)
-    cg0_dt_bias_value = cutlass.Float32(0.0)
+    # Keep the gate defaults and scale in registers for packed PTX.
+    gate_zero = opaque_f32_zero()
+    gate_one = gate_zero + cutlass.Float32(1.0)
+    gate_scale_log2 = gate_one * cutlass.Float32(cfg.gate_scale_log2)
+    cg0_a_log_exp = gate_one
+    cg0_dt_bias_value = gate_zero
     if cutlass.const_expr(cfg.enable_checkpoints):
         checkpoint_chunks = checkpoint_every_n_tokens // cutlass.Int32(cfg.b_t)
         checkpoint_row_base = cutlass.Int32(0)
@@ -1240,9 +1244,7 @@ def compute0_warp_group(
                     y0, y1 = fadd2(gate_raw[2 * row_pair], gate_raw[2 * row_pair + 1], cg0_dt_bias_value, cg0_dt_bias_value)
                     z0, z1 = fmul2(cg0_a_log_exp, cg0_a_log_exp, y0, y1)
                     sig0, sig1 = sigmoid2(z0, z1)
-                    g_prefix_regs[2 * row_pair], g_prefix_regs[2 * row_pair + 1] = fmul2(
-                        sig0, sig1, cutlass.Float32(cfg.gate_scale_log2), cutlass.Float32(cfg.gate_scale_log2)
-                    )
+                    g_prefix_regs[2 * row_pair], g_prefix_regs[2 * row_pair + 1] = fmul2(sig0, sig1, gate_scale_log2, gate_scale_log2)
             else:
                 for row in cutlass.range_constexpr(cfg.b_t):
                     g_prefix_regs[row] = gate_scale(cfg, gate_raw[row])
