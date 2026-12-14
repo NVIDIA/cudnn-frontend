@@ -47,7 +47,7 @@ def knob_mismatch(facts, requested):
     return None
 
 
-def validate_bounds(batch, heads, kv_heads, sq, skv, d_qk, d_v, cap_q, cap_kv, scale):
+def validate_bounds(batch, heads, kv_heads, sq, skv, d_qk, d_v, cap_q, cap_kv, scale, deterministic=False):
     if not (0 < d_qk <= 256 and 0 < d_v <= 256) or d_qk % 8 or d_v % 8:
         raise ValueError("SM120 THD backward requires eight-aligned D_QK and D_V in (0, 256]")
     if kv_heads <= 0 or heads % kv_heads:
@@ -70,6 +70,10 @@ def validate_bounds(batch, heads, kv_heads, sq, skv, d_qk, d_v, cap_q, cap_kv, s
     # physical addressing itself retains each port's Int64 strides/origins.
     if max(cap_q, cap_kv) * heads * max(native_head_dims(d_qk, d_v)) >= 2**31:
         raise ValueError("SM120 THD backward packed capacity exceeds the Int32 element launch range")
+    # The ordered dQ relay indexes one Int32 counter per (sequence, head, Q tile) over the declared envelope;
+    # 32 rows is the smallest Q tile a plan can take.
+    if deterministic and batch * heads * ((sq + 31) // 32) >= 2**31:
+        raise ValueError("SM120 THD backward deterministic relay exceeds the Int32 index range")
     validate_signed_scale(d_qk**-0.5 if scale is None else scale)
 
 
@@ -98,6 +102,7 @@ def graph_mismatch(facts, version):
             facts.max_total_seq_len_q,
             facts.max_total_seq_len_kv,
             facts.scale,
+            facts.deterministic,
         )
     except ValueError as error:
         return str(error)

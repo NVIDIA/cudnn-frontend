@@ -57,6 +57,7 @@ def test_envelope_pair_admission(monkeypatch, d, dv, served, thd):
     from cudnn.frost import buffers
 
     monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+    monkeypatch.setattr(buffers, "cutedsl_compiler_version", lambda: None)
     reason = _decline_reason(monkeypatch, engine=_ENGINE, d=d, d_v=dv, thd=thd)
     assert (reason is None) == served, reason
 
@@ -70,6 +71,7 @@ def test_decode_declines_before_lowering(monkeypatch):
     from cudnn.frost import buffers
 
     monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+    monkeypatch.setattr(buffers, "cutedsl_compiler_version", lambda: None)
     reason = _decline_reason(monkeypatch, engine=_ENGINE, d=64, d_v=64, sq=1)
     assert reason is not None and "decode" in reason, reason
 
@@ -78,6 +80,7 @@ def test_dense_bias_is_admitted_and_a_packed_bias_declines(monkeypatch):
     from cudnn.frost import buffers
 
     monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+    monkeypatch.setattr(buffers, "cutedsl_compiler_version", lambda: None)
     assert _decline_reason(monkeypatch, engine=_ENGINE, d=64, d_v=64, bias=True) is None
     assert _decline_reason(monkeypatch, engine=_ENGINE, d=64, d_v=64, thd=True, bias=True) is not None
 

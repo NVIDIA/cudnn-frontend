@@ -109,6 +109,7 @@ def test_d576_row_admission(monkeypatch, cc, d, dv, served):
     from cudnn.frost import buffers
 
     monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+    monkeypatch.setattr(buffers, "cutedsl_compiler_version", lambda: None)
     reason = _decline_reason(monkeypatch, engine="sdpa_bwd_sm100_f16_two_subgroup", cc=cc, d=d, d_v=dv)
     assert (reason is None) == served, reason
 

@@ -261,30 +261,33 @@ def check_backward_replay_and_rebind(
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     capture = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(capture, stream=stream):
-        g.execute(bindings, ws)
-    torch.cuda.current_stream().wait_stream(stream)
-    fresh, fresh_refs = inputs(47)
-    for name, value in values.items():
-        value.copy_(fresh[name])
-    poison()
-    capture.replay()
-    torch.cuda.synchronize()
-    check(fresh_refs)
-    expected = [grad.clone() for grad in grads] if deterministic else None
-    poison()
-    g.execute(pack(fresh), ws)
-    torch.cuda.synchronize()
-    check(fresh_refs)
-    if deterministic:
-        for got, want in zip(grads, expected):
-            assert torch.equal(got.view(torch.int16), want.view(torch.int16)), "rebind differs from retained replay"
+    try:
+        with torch.cuda.graph(capture, stream=stream):
+            g.execute(bindings, ws)
+        torch.cuda.current_stream().wait_stream(stream)
+        fresh, fresh_refs = inputs(47)
+        for name, value in values.items():
+            value.copy_(fresh[name])
         poison()
         capture.replay()
         torch.cuda.synchronize()
         check(fresh_refs)
-        for got, want in zip(grads, expected):
-            assert torch.equal(got.view(torch.int16), want.view(torch.int16)), "retained replay changed raw gradient bits"
+        expected = [grad.clone() for grad in grads] if deterministic else None
+        poison()
+        g.execute(pack(fresh), ws)
+        torch.cuda.synchronize()
+        check(fresh_refs)
+        if deterministic:
+            for got, want in zip(grads, expected):
+                assert torch.equal(got.view(torch.int16), want.view(torch.int16)), "rebind differs from retained replay"
+            poison()
+            capture.replay()
+            torch.cuda.synchronize()
+            check(fresh_refs)
+            for got, want in zip(grads, expected):
+                assert torch.equal(got.view(torch.int16), want.view(torch.int16)), "retained replay changed raw gradient bits"
+    finally:
+        capture.reset()
 
 
 @pytest.mark.cpu_only_test

@@ -235,3 +235,18 @@ def test_wide_deterministic_relay_index_boundary():
     validate_bounds(65535, 32768, 1, 1, 1, 512, 512, 1, 1, 512**-0.5, True, False)
     with pytest.raises(ValueError, match="relay"):
         validate_bounds(65535, 32768, 1, 1, 1, 512, 512, 1, 1, 512**-0.5, True, True)
+
+
+def test_frost_thd_sm120_deterministic_relay_index_boundary():
+    from cudnn.sdpa.bwd.sm120_thd_contract import validate_bounds
+
+    # 65536 (sequence, head) pairs with one counter per 32-row Q tile of the declared envelope.
+    shape = dict(b=2, h_q=32768, h_kv=1, d_qk=256, d_v=256, max_total_seq_len_q=1, max_total_seq_len_kv=1)
+    last_safe = 32 * ((2**31 - 1) // 65536)
+    validate_bounds(2, 32768, 1, last_safe, 1, 256, 256, 1, 1, 256**-0.5, True)
+    validate_bounds(2, 32768, 1, last_safe + 1, 1, 256, 256, 1, 1, 256**-0.5)
+    assert reason(s_q=last_safe, deterministic=True, **shape) is None
+    assert reason(s_q=last_safe + 1, **shape) is None
+    with pytest.raises(ValueError, match="relay"):
+        validate_bounds(2, 32768, 1, last_safe + 1, 1, 256, 256, 1, 1, 256**-0.5, True)
+    assert "relay" in reason(s_q=last_safe + 1, deterministic=True, **shape)

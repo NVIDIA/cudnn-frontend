@@ -301,8 +301,8 @@ only the unused relay operand remains in the kernel ABI.
   computes on the next supported size, in place through the TMA zero-fill
   envelope. Rectangular pairs are supported: `d_qk >= d_v` (MLA, e.g. 192/128) on its own geometry, and `d_v > d_qk`
   on the equal geometry of the value width.
-  Graphs with `256 < d_qk <= 576` and `d_v <= min(d_qk, 512)`, dense or THD,
-  run the two-subgroup kernel on 16 x 16 tiles.
+  Graphs with `d_qk` or `d_v` above 256 (`d_qk <= 576`, `d_v <= 512`, in either
+  order), dense or THD, run the two-subgroup kernel on 16 x 16 tiles.
 - `attn_scale`: any finite value, zero and negative included.
 - Masks: none, causal (top-left or bottom-right), right-band-widened causal
   (`diagonal_band_right_bound` > 0, the causal diagonal shifted right by a

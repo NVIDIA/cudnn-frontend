@@ -73,7 +73,7 @@ FROST serves `sdpa` / `sdpa_backward` through python engines (`sdpa_fwd_prefill_
 | Blackwell B200 / B300 (cc 10.0, 10.3)⁸ | Yes¹¹ | Yes | Yes | Fprop; bprop | Fprop; bprop | Fprop d &lt;= 512 (d_qk = 576, d_vo = 512); bprop d &lt;= 512 (d_qk = 192, d_vo = 128; d_qk = 576, d_vo = 512) |
 | Thor (SM110, cc 11.0)⁹ | Yes | Yes | Yes | Fprop | As cc 10.0 / 10.3 | As cc 10.0 / 10.3 |
 | SM107 (cc 10.7)⁸ | Yes¹¹ | Yes | Yes | Fprop; bprop | Fprop; bprop | Fprop d &lt;= 512 (d_qk = 576, d_vo = 512); bprop d &lt;= 512 (d_qk = 192, d_vo = 128; d_qk = 576, d_vo = 512) |
-| Blackwell consumer (cc 12.0) | Yes¹¹ | Yes | Yes (THD: d_qk &gt; 256) | Fprop, bprop | Fprop, bprop | Fprop d &lt;= 512 (d_qk = 576, d_vo = 512); bprop d &lt;= 512 (d_qk = 576, d_vo = 512) |
+| Blackwell consumer (cc 12.0) | Yes¹¹ | Yes | Yes | Fprop, bprop | Fprop, bprop | Fprop d &lt;= 512 (d_qk = 576, d_vo = 512); bprop d &lt;= 512 (d_qk = 576, d_vo = 512) |
 
 ⁶ `use_deterministic_algorithm=True`: the rows listed produce bitwise identical gradients across runs. FROST fprop plans are bitwise repeatable; FROST bprop plans without the flag are not (atomic dQ accumulation).
 

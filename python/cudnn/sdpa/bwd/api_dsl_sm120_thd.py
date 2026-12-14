@@ -44,5 +44,7 @@ class SdpaBwdDslSm120Thd(SdpaBwdDslSm80):
             self._not_implemented_error_if(enabled, f"SM120 THD backward does not support {label}")
         b, h, sq, d = self.q_desc.shape
         _, hk, skv, _ = self.k_desc.shape
-        validate_bounds(b, h, hk, sq, skv, d, self.v_desc.shape[-1], self.max_total_seq_len_q, self.max_total_seq_len_kv, self.scale_softmax)
+        validate_bounds(
+            b, h, hk, sq, skv, d, self.v_desc.shape[-1], self.max_total_seq_len_q, self.max_total_seq_len_kv, self.scale_softmax, self.deterministic
+        )
         return super().check_support()
