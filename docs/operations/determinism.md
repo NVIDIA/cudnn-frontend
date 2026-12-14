@@ -665,6 +665,12 @@ for replay, batch-invariance, and stress-test results.
   bitwise repeatable FP32 states across CUDA Graph replays with independent
   workspaces and streams. This coverage applies to forward state composition.
   SM103 and SM107 replay are unverified for this path.
+  The private prepared GDN reverse summary reuses the bound packed metadata
+  for repeated calls with the same buffer addresses and sequence layout. On
+  SM100, the FP16 and BF16 tests change the upstream gradient in place,
+  compare the FP32 adjoint with an independent recurrence, and reproduce the
+  original bytes after restoring the gradient. SM103 and SM107 replay is
+  unverified for this path.
   The private KDA adjoint cutoff writes both packed boundaries for a dense
   BF16 sequence. On SM100 it replays bitwise when changing the gates and
   returns the complete sequence when an operand fails admission. This

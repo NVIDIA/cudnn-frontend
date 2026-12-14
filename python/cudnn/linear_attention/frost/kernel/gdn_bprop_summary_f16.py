@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
 #
 # This kernel is derived from cuDNN, NVIDIA Corporation.
 #
@@ -225,24 +226,30 @@ def make_bars(cfg) -> GdnBpropSummaryBars:
 @cute.jit
 def scheduler_publish_next(cfg, bars, sScheduler, mScheduler, scheduler_state, num_ctas, elect_one):
     """TMA-LDG-warp side: pull the next tile off the global ticket, publish it."""
-    bars.mb_scheduler_done[scheduler_state.idx].wait(scheduler_state.phase)
-    if elect_one:
-        fetched = cutlass.Int32(nvvm.atomicrmw("add", mScheduler.iterator, cutlass.Int32(1), mem_order="relaxed", syncscope="gpu"))
-        sScheduler[scheduler_state.idx] = num_ctas + fetched
-    nvvm.bar_warp_sync(cute.arch.FULL_MASK)
-    next_tile = sScheduler[scheduler_state.idx]
-    if elect_one:
-        bars.mb_scheduler_ready[scheduler_state.idx].arrive()
-    return next_tile, advance(scheduler_state, cfg.scheduler_stages)
+    if cutlass.const_expr(cfg.single_wave):
+        return num_ctas, scheduler_state
+    else:
+        bars.mb_scheduler_done[scheduler_state.idx].wait(scheduler_state.phase)
+        if elect_one:
+            fetched = cutlass.Int32(nvvm.atomicrmw("add", mScheduler.iterator, cutlass.Int32(1), mem_order="relaxed", syncscope="gpu"))
+            sScheduler[scheduler_state.idx] = num_ctas + fetched
+        nvvm.bar_warp_sync(cute.arch.FULL_MASK)
+        next_tile = sScheduler[scheduler_state.idx]
+        if elect_one:
+            bars.mb_scheduler_ready[scheduler_state.idx].arrive()
+        return next_tile, advance(scheduler_state, cfg.scheduler_stages)
 
 
 @cute.jit
 def scheduler_next_tile(cfg, bars, sScheduler, scheduler_state, elect_one, rz):
     """Consumer side: read the TMA-LDG warp's published next tile."""
-    bars.mb_scheduler_ready[scheduler_state.idx].wait(scheduler_state.phase)
-    next_tile = sScheduler[scheduler_state.idx]
-    consume_then_arrive(bars.mb_scheduler_done[scheduler_state.idx], next_tile, rz)
-    return next_tile, advance(scheduler_state, cfg.scheduler_stages)
+    if cutlass.const_expr(cfg.single_wave):
+        return cutlass.Int32(2147483647), scheduler_state
+    else:
+        bars.mb_scheduler_ready[scheduler_state.idx].wait(scheduler_state.phase)
+        next_tile = sScheduler[scheduler_state.idx]
+        consume_then_arrive(bars.mb_scheduler_done[scheduler_state.idx], next_tile, rz)
+        return next_tile, advance(scheduler_state, cfg.scheduler_stages)
 
 
 @cute.jit
@@ -2378,6 +2385,7 @@ class GdnBpropSummaryCfg:
     tma_k_bytes: int = 0
     tma_do_bytes: int = 0
     tma_tinv_bytes: int = 0
+    single_wave: bool = False
 
 
 def build_cfg(

@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
+# Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
 #
 # This kernel is derived from cuDNN, NVIDIA Corporation.
 #
@@ -43,7 +44,14 @@ from ..common.host import get_dtype, family_slots
 from ..common.piece_chain import chain_rows_per_cta, dtype_name, launch_state_chain
 from . import gdn_bprop_summary_f16, gdn_chain_prologue_f16, gdn_recompute_f16, gdn_summary_f16, gdn_tinv_f16
 
+from .gdn_reverse_fold_f16 import launch_fold as launch_reverse_tensor_fold
+
 chain_backward_cache = {}
+
+# The prepared client binds the buffers, lengths and stream dependency once.
+METADATA_DYNAMIC = 0
+METADATA_PREPARE = 1
+METADATA_REPLAY = 2
 
 
 @cute.jit
@@ -1444,6 +1452,7 @@ def chain_summary_backward_host(
     l2norm_inv_q: Optional[cute.Tensor] = None,
     l2norm_inv_k: Optional[cute.Tensor] = None,
     l2norm_eps: cutlass.Float32 = l2norm.L2_NORM_EPS,
+    metadata_mode: cutlass.Constexpr[int] = METADATA_DYNAMIC,
 ) -> None:
     """The chain of the backward summary node."""
     if cutlass.const_expr(l2norm_q is not None):
@@ -1489,131 +1498,136 @@ def chain_summary_backward_host(
                 transition.iterator + batch_base * transition.stride[0],
                 cute.make_layout((num_seqs, transition.shape[1], transition.shape[2], transition.shape[3]), stride=transition.stride),
             )
-    gdn_chain_prologue_f16.chain_prologue(
-        pieces,
-        unit_chunks,
-        b_t,
-        expand_num,
-        length_rule,
-        bprop_summary_cfg.max_active_clusters,
-        heads_out,
-        False,
-        1,
-        cutlass.Int32(0),
-        cutlass.Int32(0),
-        cu_seqlens,
-        cu_pieces,
-        main_rows,
-        summary_rows,
-        main_count,
-        summary_count,
-        work_items,
-        None,
-        scheduler_all,
-        None,
-        None,
-        tinv_words,
-        tinv_rows,
-        tinv_row_count,
-        None,
-        None,
-        recompute_m_words,
-        None,
-        None,
-        bprop_summary_words,
-        None,
-        None,
-        k,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        q,
-        do,
-        tinv,
-        stream,
-        k_slots,
-        tail=tail,
-        first_head_lo=first_head_lo,
-        cu_full=cu_full,
-        batch_base=batch_base,
-        tail_enable=tail_enable,
-    )
-    if cutlass.const_expr(tinv_rows is not None):
-        gdn_tinv_f16.host(tinv_cfg, False, k, tinv_words, gate, a_log, dt_bias, beta, cu_pieces, tinv, tinv_rows, tinv_row_count, stream)
-    gdn_recompute_f16.host(
-        transition_cfg,
-        k,
-        k,
-        gate,
-        a_log,
-        dt_bias,
-        cu_pieces,
-        None,
-        None,
-        state_m_main,
-        None,
-        tinv,
-        work_items,
-        main_count,
-        scheduler_m,
-        cutlass.Int32(0),
-        cutlass.Int32(0),
-        recompute_m_words,
-        stream,
-    )
-    gdn_bprop_summary_f16.host(
-        bprop_summary_cfg,
-        q,
-        k,
-        gate,
-        a_log,
-        dt_bias,
-        do,
-        cu_pieces,
-        state_g,
-        None,
-        None,
-        tinv,
-        work_items,
-        main_count,
-        scheduler_summary,
-        scale,
-        bprop_summary_words,
-        stream,
-    )
-    head_floor = None
-    if cutlass.const_expr(tail):
-        head_floor = first_head_lo
-    launch_state_chain(
-        heads_out,
-        dim_v,
-        dim_k,
-        chain_rows,
-        pieces,
-        True,
-        True,
-        has_seed,
-        True,
-        emit_summary,
-        False,
-        num_seqs,
-        state_g_chain,
-        state_m_chain,
-        None,
-        dstate_in,
-        dstate0,
-        transition,
-        main_rows,
-        None,
-        None,
-        stream,
-        mTailEnable=tail_enable,
-        first_head_lo=head_floor,
-    )
+    if cutlass.const_expr(metadata_mode != METADATA_REPLAY):
+        gdn_chain_prologue_f16.chain_prologue(
+            pieces,
+            unit_chunks,
+            b_t,
+            expand_num,
+            length_rule,
+            bprop_summary_cfg.max_active_clusters,
+            heads_out,
+            False,
+            1,
+            cutlass.Int32(0),
+            cutlass.Int32(0),
+            cu_seqlens,
+            cu_pieces,
+            main_rows,
+            summary_rows,
+            main_count,
+            summary_count,
+            work_items,
+            None,
+            scheduler_all,
+            None,
+            None,
+            tinv_words,
+            tinv_rows,
+            tinv_row_count,
+            None,
+            None,
+            recompute_m_words,
+            None,
+            None,
+            bprop_summary_words,
+            None,
+            None,
+            k,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            q,
+            do,
+            tinv,
+            stream,
+            k_slots,
+            tail=tail,
+            first_head_lo=first_head_lo,
+            cu_full=cu_full,
+            batch_base=batch_base,
+            tail_enable=tail_enable,
+        )
+        if cutlass.const_expr(tinv_rows is not None):
+            gdn_tinv_f16.host(tinv_cfg, False, k, tinv_words, gate, a_log, dt_bias, beta, cu_pieces, tinv, tinv_rows, tinv_row_count, stream)
+    if cutlass.const_expr(metadata_mode != METADATA_PREPARE):
+        gdn_recompute_f16.host(
+            transition_cfg,
+            k,
+            k,
+            gate,
+            a_log,
+            dt_bias,
+            cu_pieces,
+            None,
+            None,
+            state_m_main,
+            None,
+            tinv,
+            work_items,
+            main_count,
+            scheduler_m,
+            cutlass.Int32(0),
+            cutlass.Int32(0),
+            recompute_m_words,
+            stream,
+        )
+        gdn_bprop_summary_f16.host(
+            bprop_summary_cfg,
+            q,
+            k,
+            gate,
+            a_log,
+            dt_bias,
+            do,
+            cu_pieces,
+            state_g,
+            None,
+            None,
+            tinv,
+            work_items,
+            main_count,
+            scheduler_summary,
+            scale,
+            bprop_summary_words,
+            stream,
+        )
+        if cutlass.const_expr(metadata_mode == METADATA_REPLAY):
+            launch_reverse_tensor_fold(state_g, state_m_main, main_rows, dstate0, num_seqs, heads_out, first_head_lo, stream)
+        else:
+            head_floor = None
+            if cutlass.const_expr(tail):
+                head_floor = first_head_lo
+            launch_state_chain(
+                heads_out,
+                dim_v,
+                dim_k,
+                chain_rows,
+                pieces,
+                True,
+                True,
+                has_seed,
+                True,
+                emit_summary,
+                False,
+                num_seqs,
+                state_g_chain,
+                state_m_chain,
+                None,
+                dstate_in,
+                dstate0,
+                transition,
+                main_rows,
+                None,
+                None,
+                stream,
+                mTailEnable=tail_enable,
+                first_head_lo=head_floor,
+            )
 
 
 def build_chain_summary_backward(
@@ -1667,9 +1681,15 @@ def build_chain_summary_backward(
     l2norm_buffers=(None,) * 4,
     l2norm_eps=l2norm.L2_NORM_EPS,
     compile_host=None,
+    metadata_mode=METADATA_DYNAMIC,
 ):
-    """Compile (cached per static config) the backward summary chain launch over the buffers of one plan; ``pieces``,
-    ``heads_out``, ``num_seqs`` and ``l2norm_eps`` (the q/k normalize's additive epsilon) are launch arguments."""
+    """Compile a backward summary chain for the buffers of one plan.
+
+    A fixed-address prepared client runs METADATA_PREPARE once and orders
+    METADATA_REPLAY after it on the same buffers and sequence lengths. It may
+    update tensor payloads in place between replays. The prepared transition
+    workspace is BF16 because replay's tensor core fold rounds this operand.
+    """
     DK = q.shape[2]
     DV = do.shape[2]
     HO = gate.shape[1]
@@ -1687,7 +1707,26 @@ def build_chain_summary_backward(
     l2norm_k = l2norm_buffers[1]
     l2norm_k_slots = family_slots(l2norm_k, expand_num, 3) if l2norm_k is not None else 1
     l2norm_k_expand_num = int(l2norm_k.shape[1]) if l2norm_k is not None and len(l2norm_k.shape) == 4 else 1
+    if metadata_mode not in (METADATA_DYNAMIC, METADATA_PREPARE, METADATA_REPLAY):
+        raise ValueError("Invalid backward summary metadata mode")
+    fixed_metadata = metadata_mode != METADATA_DYNAMIC
+    if fixed_metadata and (
+        not tail
+        or tail_enable is not None
+        or has_seed
+        or emit_summary
+        or any(buffer is not None for buffer in l2norm_buffers)
+        or tinv_words is not None
+        or tinv_rows is not None
+        or work_items.shape[0] > num_sm
+        or DK != 128
+        or DV != 128
+        or get_dtype(state_m.dtype) != cutlass.BFloat16
+    ):
+        raise ValueError("Fixed metadata requires a one-wave, zero-seeded GDN summary tail with BF16 transitions and supplied factors")
     disk_key = (
+        metadata_mode,
+        str(state_m.dtype),
         str(q.dtype),
         str(cu_seqlens.dtype),
         str(gate.dtype),
@@ -1765,6 +1804,8 @@ def build_chain_summary_backward(
             expand_num=expand_num,
             k_slots=k_slots,
         )
+        transition_cfg.single_wave = fixed_metadata
+        bprop_summary_cfg.single_wave = fixed_metadata
         work_items_placeholder = from_dlpack(work_items, assumed_align=16)
         work_items_placeholder.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1), divisibility=1)
         state_m_placeholder = from_dlpack(state_m, assumed_align=16)
@@ -1814,7 +1855,11 @@ def build_chain_summary_backward(
             from_dlpack(bprop_summary_words, assumed_align=128).mark_layout_dynamic(),
             from_dlpack(tinv, assumed_align=128).mark_layout_dynamic(leading_dim=3),
             state_m_placeholder,
-            from_dlpack(DeviceView(256, (1, HO, DK, DK), "float32", int(device)), assumed_align=16).mark_layout_dynamic(leading_dim=3),
+            (
+                state_m_placeholder
+                if fixed_metadata
+                else from_dlpack(DeviceView(256, (1, HO, DK, DK), "float32", int(device)), assumed_align=16).mark_layout_dynamic(leading_dim=3)
+            ),
             from_dlpack(state_g, assumed_align=16).mark_layout_dynamic(leading_dim=3),
             from_dlpack(DeviceView(256, (1, HO, DV, DK), "float32", int(device)), assumed_align=16).mark_layout_dynamic(leading_dim=3),
             from_dlpack(DeviceView(256, (1, HO, DV, DK), seed_name, int(device)), assumed_align=4).mark_layout_dynamic(leading_dim=3) if has_seed else None,
@@ -1834,6 +1879,7 @@ def build_chain_summary_backward(
                 for buffer in l2norm_buffers
             ),
             float(l2norm_eps),
+            int(metadata_mode),
             cache_key=repr((__name__, disk_key)),
             symbol="frost_la_gdn_chain_summary_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
