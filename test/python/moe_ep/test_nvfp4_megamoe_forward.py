@@ -110,7 +110,8 @@ def test_nvfp4_megamoe_forward_accuracy_and_ring(ring_slots, recompute_fc1):
 def test_nvfp4_megamoe_forward_ring_and_recompute_bitwise_parity():
     _require_sm100()
     torch.manual_seed(19)
-    t, e, h, i, k = 64, 4, 256, 256, 2
+    # T=2048, E=4, H=4096, I=2048, K=4 -> 8192 routed tokens (mma_n=256); min_ring~21 blocks (5376 rows < 8192) actively wraps!
+    t, e, h, i, k = 2048, 4, 4096, 2048, 4
     x = (torch.randn(t, h, device="cuda", dtype=torch.bfloat16) * 0.5).contiguous()
     w1 = (torch.randn(e, 2 * i, h, device="cuda", dtype=torch.bfloat16) * 0.1).contiguous()
     w2 = (torch.randn(e, h, i, device="cuda", dtype=torch.bfloat16) * 0.1).contiguous()
@@ -123,11 +124,103 @@ def test_nvfp4_megamoe_forward_ring_and_recompute_bitwise_parity():
         cfg = _make_config(t=t, e=e, h=h, i=i, k=k, ring_slots=ring_slots, recompute_fc1=recompute_fc1)
         with MoeEp(cfg) as op:
             reqs = op.prepare_training(device="cuda")
+            eff_ring = op._training_state.fused.kernel.ring_token_blocks
+            if ring_slots > 0:
+                assert eff_ring > 0 and eff_ring * 256 < t * k, f"expected wrapping ring_token_blocks, got {eff_ring}"
+            else:
+                assert eff_ring == 0
             out = _alloc_forward_out(reqs, x.device)
             outputs.append(op.training_forward(x, topk_idx, topk_weights, weights=fw, out=out).clone())
             torch.cuda.synchronize()
     torch.testing.assert_close(outputs[1], outputs[0], atol=0, rtol=0)
     torch.testing.assert_close(outputs[2], outputs[0], atol=0, rtol=0)
+
+
+def test_nvfp4_megamoe_forward_default_pool_repeated_experts_and_weight_validation():
+    from cudnn.moe_ep._trt_blackwell.helpers.utils import worst_case_padded_rows
+
+    # Repetition-aware dispatch pool sizing (matching _megamoe_backend contract)
+    assert worst_case_padded_rows(8 * 16, local_experts=1, topk=2, padding_block=128) == 256
+    assert worst_case_padded_rows(4 * 32, local_experts=1, topk=3, padding_block=128) == 384
+    assert worst_case_padded_rows(4 * 32, local_experts=2, topk=3, padding_block=128) == 512
+    assert worst_case_padded_rows(0, local_experts=2, topk=3, padding_block=128) == 0
+
+    _require_sm100()
+    torch.manual_seed(29)
+    t, e, h, i, k = 64, 4, 256, 256, 2
+    x = (torch.randn(t, h, device="cuda", dtype=torch.bfloat16) * 0.5).contiguous()
+    w1 = (torch.randn(e, 2 * i, h, device="cuda", dtype=torch.bfloat16) * 0.1).contiguous()
+    w2 = (torch.randn(e, h, i, device="cuda", dtype=torch.bfloat16) * 0.1).contiguous()
+    # Repeated expert IDs: both top-k slots route to expert 0
+    topk_idx = torch.zeros((t, k), device="cuda", dtype=torch.int32)
+    topk_weights = torch.full((t, k), 0.5, device="cuda", dtype=torch.float32)
+    fw = MoeEpNvfp4FusedForwardWeights.from_master_2d(w1, w2)
+
+    # Default physical_recv_pool_rows=None must resolve to 256-row NVFP4 padding without error
+    cfg = MoeEpConfig(
+        model=MoeEpModelConfig(num_experts=e, hidden_size=h, intermediate_size=i, top_k=k),
+        parallel=MoeEpParallelConfig(max_tokens_per_rank=t),
+        data_path=MoeEpDataPathConfig(compute_format=MoeFormat.NVFP4, nvfp4_fused_forward=True),
+    )
+    with MoeEp(cfg) as op:
+        reqs = op.prepare_training(device="cuda")
+        out = _alloc_forward_out(reqs, x.device)
+        y = op.training_forward(x, topk_idx, topk_weights, weights=fw, out=out)
+        torch.cuda.synchronize()
+        ref = _ref_moe_swiglu(x, w1, w2, topk_idx, topk_weights)
+        assert F.cosine_similarity(y.float().reshape(-1), ref.reshape(-1), dim=0).item() > 0.96
+
+        # Mismatched weight geometry must be rejected before launch
+        fw_wrong_e = MoeEpNvfp4FusedForwardWeights.from_master_2d(w1[:2], w2[:2])
+        with pytest.raises(ValueError, match="do not match prepared plan"):
+            op.training_forward(x, topk_idx, topk_weights, weights=fw_wrong_e, out=out)
+
+
+def test_nvfp4_megamoe_stage_meta_many_experts_small_batch():
+    _require_sm100()
+    from cudnn.moe_ep._nvfp4_fused import StageRoutesAndMeta
+
+    local_experts = 512
+    stage = StageRoutesAndMeta(max_tokens=1, k=1, local=local_experts, ids_is_int64=False)
+    src_ids = torch.zeros((1,), device="cuda", dtype=torch.int32)
+    src_prob = torch.ones((1,), device="cuda", dtype=torch.float32)
+    dst_i64 = torch.empty((1,), device="cuda", dtype=torch.int64)
+    dst_i32 = torch.empty((1,), device="cuda", dtype=torch.int32)
+    dst_prob = torch.empty((1,), device="cuda", dtype=torch.float32)
+    fc31_a = torch.arange(1, local_experts + 1, device="cuda", dtype=torch.float32)
+    fc2_a = fc31_a * 2.0
+    fc1_n = fc31_a * 3.0
+    in_n = torch.tensor([7.0], device="cuda", dtype=torch.float32)
+    alpha_buf = torch.full((3 * local_experts,), -1.0, device="cuda", dtype=torch.float32)
+    act_norms = torch.full((local_experts, 2), -1.0, device="cuda", dtype=torch.float32)
+    tape = torch.zeros((4,), device="cuda", dtype=torch.int64)
+    from cuda.bindings import driver as cuda_drv
+
+    stage.launch(
+        src_ids,
+        src_prob,
+        dst_i64,
+        dst_i32,
+        dst_prob,
+        fc31_a,
+        fc2_a,
+        fc1_n,
+        in_n,
+        alpha_buf,
+        act_norms.view(-1),
+        tape,
+        11,
+        22,
+        33,
+        1,
+        cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream),
+    )
+    torch.cuda.synchronize()
+    torch.testing.assert_close(alpha_buf[:local_experts], fc31_a)
+    torch.testing.assert_close(alpha_buf[local_experts : 2 * local_experts], fc2_a)
+    torch.testing.assert_close(alpha_buf[2 * local_experts :], fc1_n)
+    torch.testing.assert_close(act_norms[:, 0], torch.full((local_experts,), 7.0, device="cuda"))
+    torch.testing.assert_close(act_norms[:, 1], fc1_n)
 
 
 def test_nvfp4_megamoe_forward_cuda_graph_clamp_and_zero_sync():

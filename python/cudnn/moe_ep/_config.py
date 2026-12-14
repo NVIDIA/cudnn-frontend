@@ -280,7 +280,7 @@ def _resolve_receive_capacity(
     if raw_route_count > _MAX_KERNEL_ROUTE_INDEX:
         raise ValueError("raw route count exceeds the kernel Int32 route-index limit: " f"R={raw_route_count}, limit={_MAX_KERNEL_ROUTE_INDEX}")
 
-    training_padding = _PHYSICAL_RECV_POOL_ALIGNMENT
+    training_padding = 256 if config.data_path.compute_format is MoeFormat.NVFP4 else _PHYSICAL_RECV_POOL_ALIGNMENT
     inference_padding = parallel.token_padding_size
     if parallel.physical_recv_pool_rows is None:
         canonical_rows = max(
@@ -295,7 +295,8 @@ def _resolve_receive_capacity(
                 padding_block=inference_padding,
             ),
         )
-        physical_rows = (canonical_rows + _PHYSICAL_RECV_POOL_ALIGNMENT - 1) // _PHYSICAL_RECV_POOL_ALIGNMENT * _PHYSICAL_RECV_POOL_ALIGNMENT
+        pool_align = max(_PHYSICAL_RECV_POOL_ALIGNMENT, training_padding)
+        physical_rows = (canonical_rows + pool_align - 1) // pool_align * pool_align
     else:
         physical_rows = parallel.physical_recv_pool_rows
     if physical_rows > _MAX_KERNEL_ROUTE_INDEX:

@@ -304,7 +304,7 @@ class StageRoutesAndMeta:
         self.total = max_tokens * k
         self.local = local
         self.ids_is_int64 = ids_is_int64
-        self.grid = min(512, max(1, (self.total + 255) // 256))
+        self.grid = min(512, max(1, (max(self.total, self.local) + 255) // 256))
         ids_dtype = cutlass.Int64 if ids_is_int64 else cutlass.Int32
         self.launch = cute.compile(
             self,
@@ -349,19 +349,22 @@ class StageRoutesAndMeta:
         n_routes: cutlass.Int32,
     ):
         idx = cute.arch.block_idx()[0] * 256 + cute.arch.thread_idx()[0]
+        stride = cute.arch.grid_dim()[0] * 256
         if idx == 0:
             tape[1] = p1
             tape[2] = p2
             tape[3] = p3
-        if idx < self.local:
-            a1 = fc31_alpha[idx]
-            a2 = fc2_alpha[idx]
-            nc = fc1_norm[idx]
-            alpha_buf[idx] = a1
-            alpha_buf[self.local + idx] = a2
-            alpha_buf[2 * self.local + idx] = nc
-            act_norms[idx * 2] = in_norm[0]
-            act_norms[idx * 2 + 1] = nc
+        e_idx = idx
+        while e_idx < self.local:
+            a1 = fc31_alpha[e_idx]
+            a2 = fc2_alpha[e_idx]
+            nc = fc1_norm[e_idx]
+            alpha_buf[e_idx] = a1
+            alpha_buf[self.local + e_idx] = a2
+            alpha_buf[2 * self.local + e_idx] = nc
+            act_norms[e_idx * 2] = in_norm[0]
+            act_norms[e_idx * 2 + 1] = nc
+            e_idx += stride
         while idx < self.total:
             if idx < n_routes:
                 val = src_ids[idx]
@@ -372,7 +375,7 @@ class StageRoutesAndMeta:
                 dst_i64[idx] = cutlass.Int64(-1)
                 dst_i32[idx] = cutlass.Int32(-1)
                 dst_prob[idx] = cutlass.Float32(0.0)
-            idx += cute.arch.grid_dim()[0] * 256
+            idx += stride
 
     kernel.set_name_prefix("cudnn")
 
@@ -728,7 +731,7 @@ class FusedForward:
             token_in_flag_batch = 1
         else:
             token_back_mode = "epi_warps"
-            token_in_flag_batch = 1 if t <= 1024 else 4
+            token_in_flag_batch = 1 if (t <= 1024 or (not self.recompute_fc1 and (h < 1024 or i < 1024))) else 4
 
         problem = ProblemDesc(
             dict(
@@ -1129,6 +1132,25 @@ class Nvfp4ForwardState:
             raise TypeError(f"expected MoeEpNvfp4ForwardWeights or MoeEpNvfp4FusedForwardWeights, got {type(weights).__name__}")
         if not isinstance(out, MoeEpTrainingForwardOutputs):
             raise TypeError(f"expected MoeEpTrainingForwardOutputs, got {type(out).__name__}")
+        e_exp = self.topology.experts_per_rank
+        h_exp = self.h
+        i_exp = self.i
+        if isinstance(weights, MoeEpNvfp4FusedForwardWeights):
+            if weights.fc1_weight.device != self.device:
+                raise ValueError(f"NVFP4 forward weights reside on {weights.fc1_weight.device}, expected {self.device}")
+            if tuple(weights.fc1_weight.shape) != (e_exp, 2 * i_exp, h_exp // 2) or tuple(weights.fc2_weight.shape) != (e_exp, h_exp, i_exp // 2):
+                raise ValueError(
+                    f"NVFP4 fused forward weight shapes {tuple(weights.fc1_weight.shape)} / {tuple(weights.fc2_weight.shape)} "
+                    f"do not match prepared plan (E_local={e_exp}, H={h_exp}, I={i_exp})"
+                )
+        else:
+            if weights.fc1.device != self.device:
+                raise ValueError(f"NVFP4 forward weights reside on {weights.fc1.device}, expected {self.device}")
+            if tuple(weights.fc1.shape) != (e_exp, 2 * i_exp, h_exp) or tuple(weights.fc2.shape) != (e_exp, h_exp, i_exp):
+                raise ValueError(
+                    f"NVFP4 forward weight shapes {tuple(weights.fc1.shape)} / {tuple(weights.fc2.shape)} "
+                    f"do not match prepared plan (E_local={e_exp}, H={h_exp}, I={i_exp})"
+                )
         validate_training_input(
             self.resolved,
             "activation",
@@ -1144,6 +1166,16 @@ class Nvfp4ForwardState:
         req_sub = {k: self.requirements[k] for k in req_keys}
         _validate_named_buffers({k: getattr(out, k) for k in req_keys}, req_sub, device=self.device)
         readonly = {"activation": x, "topk_idx": ids, "topk_weights": prob}
+        if isinstance(weights, MoeEpNvfp4FusedForwardWeights):
+            readonly["weights.fc1_weight"] = weights.fc1_weight
+            readonly["weights.fc1_weight_sf"] = weights.fc1_weight_sf
+            readonly["weights.fc2_weight"] = weights.fc2_weight
+            readonly["weights.fc2_weight_sf"] = weights.fc2_weight_sf
+        else:
+            readonly["weights.fc1.data"] = weights.fc1.data
+            readonly["weights.fc1.scale"] = weights.fc1.scale
+            readonly["weights.fc2.data"] = weights.fc2.data
+            readonly["weights.fc2.scale"] = weights.fc2.scale
         for name in _FORWARD_SCALES:
             readonly[f"weights.{name}"] = getattr(weights, name)
         validate_readonly_against_outputs(readonly, {k: getattr(out, k) for k in req_keys})

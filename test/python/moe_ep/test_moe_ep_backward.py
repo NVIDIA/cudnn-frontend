@@ -481,13 +481,26 @@ def test_training_bundle_fields_match_public_contracts():
     ]
     assert MoeEpForwardWeights(dummy, dummy).fc1 is dummy
     assert MoeEpBackwardWeights(dummy, dummy).w2_transpose is dummy
-    assert [field.name for field in fields(MoeEpTrainingForwardOutputs)] == [
+    fwd_fields = [field.name for field in fields(MoeEpTrainingForwardOutputs)]
+    assert fwd_fields[:6] == [
         "fc1_preact",
         "output",
         "fc1_a",
         "fc1_sfa",
         "valid_route_counts",
         "expert_offsets",
+    ]
+    assert fwd_fields == [
+        "fc1_preact",
+        "output",
+        "fc1_a",
+        "fc1_sfa",
+        "valid_route_counts",
+        "expert_offsets",
+        "saved_a",
+        "saved_sfa",
+        "route_slots",
+        "activation_norms",
     ]
     assert [field.name for field in fields(MoeEpTrainingBackwardOutputs)] == [
         "grad_activation",
