@@ -101,12 +101,16 @@ def test_unsafe_address_domain_is_refused_without_allocation(field, elements):
         assert not indices_safe(huge, SELECTOR.schema.from_knobs(knobs))
 
 
-def test_single_legal_configuration_near_index_limit_supports_public_pin():
+def test_single_legal_configuration_near_index_limit_supports_public_pin(monkeypatch):
+    from cudnn.conv.frost import engine_base
     from cudnn.conv.frost.depthwise_configs import SELECTOR
     from cudnn.conv.frost.depthwise_engine import ConvDepthwiseEngine
     from cudnn.conv.frost.fprop_heuristics import analyze_facts as analyze
+    from cudnn.frost import device
     from depthwise_test_utils import graph_for
 
+    monkeypatch.setattr(engine_base, "compute_capability", lambda ordinal: (10, 0))
+    monkeypatch.setattr(device, "compute_capability", lambda ordinal: (10, 0))
     graph = graph_for(n=12, c=1149, h=344, w=452)
     facts = analyze(graph).require_2d()
     legal, illegal = [SELECTOR.schema.from_knobs(knobs) for knobs in list(assignments())[-2:]]
