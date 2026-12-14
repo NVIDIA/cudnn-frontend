@@ -92,7 +92,9 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.experimental.primitives as nvvm
 
-from cudnn.frost.tile_dsl.pointwise import sigmoid
+from cutlass.cute.arch.nvvm_wrappers import inline_ptx
+
+from cudnn.frost.tile_dsl.pointwise import fmax_f32, sigmoid
 from cudnn.frost.tile_dsl.swizzle import swizzle_xor_128b
 
 STEEP_LOG2_PREFIX: float = -120.0
@@ -202,6 +204,74 @@ def channel_needs_exact_decay(cfg: cutlass.Constexpr, prefix, raw_k_ptr, channel
 
 
 @cute.jit
+def _warp_max_raw_k_bits(
+    cfg: cutlass.Constexpr,
+    raw_k_ptr,
+    channel,
+    channel_rows: cutlass.Constexpr,
+    lane_idx,
+) -> cutlass.Int32:
+    """Warp-wide max unsigned 15-bit magnitude across ``raw_k[0..BT-1, warp_channels]``.
+
+    Loads the warp's ``[16, channel_rows]`` BF16/FP16 tile via 128-bit bank-conflict-free
+    vector loads (2 loads/lane for 32 channels, 1 load/lane for 16 channels) and reduces
+    with packed ``max.NaN`` + ``redux.sync.max.u32``.  Propagates Inf/NaN (>= inf_bits)
+    so the caller falls back to the exact per-channel scan whenever any lane could be steep.
+    """
+    tag = "f16" if cfg.io_dtype == cutlass.Float16 else "bf16"
+    if cutlass.const_expr(channel_rows == 32):
+        warp_base = channel - lane_idx
+        seg = warp_base // 64
+        seg_col0 = warp_base - seg * 64
+        group = lane_idx // 4
+        c_blk = lane_idx & 3
+        # Order rows so each 8-lane LDS.128 wavefront hits disjoint 16-byte swizzle halves (0 bank conflicts).
+        r0 = (group & 1) * 4 + (group // 2)
+        c0 = seg_col0 + c_blk * 8
+        off0 = seg * (cfg.b_t * 64) + r0 * 64 + swizzle_xor_128b(r0, c0, elem_bytes=2)
+        v0 = (raw_k_ptr + off0).load(count=8, alignment=16).bitcast(cutlass.Int32)
+        v1 = (raw_k_ptr + off0 + 8 * 64).load(count=8, alignment=16).bitcast(cutlass.Int32)
+        return inline_ptx(
+            "{ .reg .b32 a0, a1, a2, a3, b0, b1, b2, b3, m0, m1, m2, m3, lo, hi, lm;\n"
+            "and.b32 a0, $1, 0x7fff7fff; and.b32 a1, $2, 0x7fff7fff;\n"
+            "and.b32 a2, $3, 0x7fff7fff; and.b32 a3, $4, 0x7fff7fff;\n"
+            "and.b32 b0, $5, 0x7fff7fff; and.b32 b1, $6, 0x7fff7fff;\n"
+            "and.b32 b2, $7, 0x7fff7fff; and.b32 b3, $8, 0x7fff7fff;\n"
+            f"max.NaN.{tag}x2 m0, a0, b0; max.NaN.{tag}x2 m1, a1, b1;\n"
+            f"max.NaN.{tag}x2 m2, a2, b2; max.NaN.{tag}x2 m3, a3, b3;\n"
+            f"max.NaN.{tag}x2 m0, m0, m1; max.NaN.{tag}x2 m2, m2, m3;\n"
+            f"max.NaN.{tag}x2 m0, m0, m2;\n"
+            "and.b32 lo, m0, 0xffff; shr.u32 hi, m0, 16;\n"
+            "max.u32 lm, lo, hi;\n"
+            "redux.sync.max.u32 $0, lm, 0xffffffff; }",
+            write_only_types=[cutlass.Int32],
+            read_only_args=[v0[0], v0[1], v0[2], v0[3], v1[0], v1[1], v1[2], v1[3]],
+        )
+    else:
+        warp_base = channel - (lane_idx & 15)
+        seg = warp_base // 64
+        seg_col0 = warp_base - seg * 64
+        group = lane_idx // 2
+        c_blk = lane_idx & 1
+        r0 = (group & 3) * 2 + ((group // 4) & 1) + (group // 8) * 8
+        c0 = seg_col0 + c_blk * 8
+        off0 = seg * (cfg.b_t * 64) + r0 * 64 + swizzle_xor_128b(r0, c0, elem_bytes=2)
+        v0 = (raw_k_ptr + off0).load(count=8, alignment=16).bitcast(cutlass.Int32)
+        return inline_ptx(
+            "{ .reg .b32 a0, a1, a2, a3, m0, m1, lo, hi, lm;\n"
+            "and.b32 a0, $1, 0x7fff7fff; and.b32 a1, $2, 0x7fff7fff;\n"
+            "and.b32 a2, $3, 0x7fff7fff; and.b32 a3, $4, 0x7fff7fff;\n"
+            f"max.NaN.{tag}x2 m0, a0, a1; max.NaN.{tag}x2 m1, a2, a3;\n"
+            f"max.NaN.{tag}x2 m0, m0, m1;\n"
+            "and.b32 lo, m0, 0xffff; shr.u32 hi, m0, 16;\n"
+            "max.u32 lm, lo, hi;\n"
+            "redux.sync.max.u32 $0, lm, 0xffffffff; }",
+            write_only_types=[cutlass.Int32],
+            read_only_args=[v0[0], v0[1], v0[2], v0[3]],
+        )
+
+
+@cute.jit
 def classify_steep_channel(cfg: cutlass.Constexpr, prefix, raw_k_ptr, channel, channel_rows: cutlass.Constexpr, flag_slot, lane_idx):
     """Classify a scan lane, mask duplicate lanes, and flag a FAST relaunch.
 
@@ -210,11 +280,37 @@ def classify_steep_channel(cfg: cutlass.Constexpr, prefix, raw_k_ptr, channel, c
     channel_steep = cutlass.Boolean(False)
     word = cutlass.Int32(0)
     if cutlass.const_expr(cfg.steep_mode != STEEP_OFF):
-        channel_steep = channel_needs_exact_decay(cfg, prefix, raw_k_ptr, channel)
-        word = cutlass.Int32(nvvm.vote_sync(0xFFFFFFFF, channel_steep, nvvm.VoteSync.BALLOT))
-        if cutlass.const_expr(channel_rows < cfg.threads_per_warp):
-            word = word & cutlass.Int32((1 << channel_rows) - 1)
-        steep_raise_flag(cfg, flag_slot, word, lane_idx)
+        if cutlass.const_expr(
+            not cfg.l2norm
+            and cfg.b_t == 16
+            and (channel_rows == 32 or channel_rows == 16)
+            and (cfg.io_dtype == cutlass.Float16 or cfg.io_dtype == cutlass.BFloat16)
+        ):
+            warp_max_u32 = _warp_max_raw_k_bits(cfg, raw_k_ptr, channel, channel_rows, lane_idx)
+            if cutlass.const_expr(cfg.io_dtype == cutlass.Float16):
+                inf_bits = cutlass.Int32(0x7C00)
+                exp_bound = (warp_max_u32 >> cutlass.Int32(10)).to(cutlass.Float32) - cutlass.Float32(29.0)
+                upper_thresh = fmax_f32(cutlass.Float32(STEEP_LOG2_PREFIX_FP16), exp_bound)
+            else:
+                inf_bits = cutlass.Int32(0x7F80)
+                exp_bound = (warp_max_u32 >> cutlass.Int32(7)).to(cutlass.Float32) - cutlass.Float32(253.0)
+                upper_thresh = fmax_f32(cutlass.Float32(STEEP_LOG2_PREFIX), exp_bound)
+            maybe_steep = (warp_max_u32 >= inf_bits) or (prefix < upper_thresh)
+            any_maybe = cutlass.Int32(nvvm.vote_sync(0xFFFFFFFF, maybe_steep, nvvm.VoteSync.BALLOT))
+            if cutlass.const_expr(channel_rows < cfg.threads_per_warp):
+                any_maybe = any_maybe & cutlass.Int32((1 << channel_rows) - 1)
+            if any_maybe != cutlass.Int32(0):
+                channel_steep = channel_needs_exact_decay(cfg, prefix, raw_k_ptr, channel)
+                word = cutlass.Int32(nvvm.vote_sync(0xFFFFFFFF, channel_steep, nvvm.VoteSync.BALLOT))
+                if cutlass.const_expr(channel_rows < cfg.threads_per_warp):
+                    word = word & cutlass.Int32((1 << channel_rows) - 1)
+                steep_raise_flag(cfg, flag_slot, word, lane_idx)
+        else:
+            channel_steep = channel_needs_exact_decay(cfg, prefix, raw_k_ptr, channel)
+            word = cutlass.Int32(nvvm.vote_sync(0xFFFFFFFF, channel_steep, nvvm.VoteSync.BALLOT))
+            if cutlass.const_expr(channel_rows < cfg.threads_per_warp):
+                word = word & cutlass.Int32((1 << channel_rows) - 1)
+            steep_raise_flag(cfg, flag_slot, word, lane_idx)
     return channel_steep, word
 
 
