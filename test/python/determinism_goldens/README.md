@@ -14096,3 +14096,28 @@ python -m pytest -v -x --tb=short -m L0 linear_attention/test_la.py \
 ```
 
 SM103 and SM107 coverage for this workspace change is unverified.
+
+## FROST KDA and GDN-2 summary workspace — 2026-12-14
+
+B200 SM100 passed all six focused L0 cases on cuDNN 9.28, Frontend 1.36.0,
+PyTorch 2.15.0a0 with CUDA 13.5, and CuTe DSL 4.8.0. The cases check
+forward and backward summary replay and backward context reuse across
+sequence geometries for KDA and GDN-2. Four paired BF16 summaries at
+4,096 tokens also reproduced the base `6240caeb` output bytes while
+reducing standalone-chain workspace by 9 MiB. The forward cases compare
+both terminal state and transition. The backward cases compare the
+terminal state gradient.
+
+The public forward and backward tail plans for both families also
+reproduced the base output bytes at batch 10, 2,048 tokens per sequence,
+16 heads, and 128 key and value channels. These balanced shapes select
+12 piece slots in the tail plan and save 12 MiB of workspace. Tail
+execution follows from the selected plan and equal sequence lengths.
+
+```bash
+cd test/python
+python -m pytest -v -x --tb=short -m L0 linear_attention/test_la.py \
+  -k '(kda or gdn2) and (summary_chain_cuda_graph_replay or summary_bwd_chain_cuda_graph_replay or context_parallel_context_geometry)'
+```
+
+SM103 and SM107 coverage for this workspace change is unverified.

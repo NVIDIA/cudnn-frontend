@@ -1887,7 +1887,6 @@ class CompiledGdn2Summary:
                 ("work_items", layout.add(table.item_rows * WORK_ITEM_FIELDS * 4), "int32", (table.item_rows, WORK_ITEM_FIELDS)),
                 ("state_h", layout.add(self.num_pieces * HO * V * K * 4), "float32", (self.num_pieces, HO, V, K)),
                 ("state_m", layout.add(self.num_pieces * HO * K * K * 4), "float32", (self.num_pieces, HO, K, K)),
-                ("state_x", layout.add(self.num_pieces * HO * V * K * 4), "float32", (self.num_pieces, HO, V, K)),
             ]
             fused_bytes = tensormap_workspace_bytes(summary_module, self.num_pieces)
             regions.append(("fused_tensormaps", layout.add(fused_bytes, align=128), "int64", (fused_bytes // 8,)))
@@ -1924,7 +1923,6 @@ class CompiledGdn2Summary:
                 ("tail_work_items", layout.add(table.item_rows * WORK_ITEM_FIELDS * 4), "int32", (table.item_rows, WORK_ITEM_FIELDS)),
                 ("tail_state_h", layout.add(self.tail_pieces_total * HO * V * K * 4), "float32", (self.tail_pieces_total, HO, V, K)),
                 ("tail_state_m", layout.add(self.tail_pieces_total * HO * K * K * 4), "float32", (self.tail_pieces_total, HO, K, K)),
-                ("tail_state_x", layout.add(self.tail_pieces_total * HO * V * K * 4), "float32", (self.tail_pieces_total, HO, V, K)),
             ]
             tail_fused_bytes = tensormap_workspace_bytes(summary_module, self.tail_pieces_total)
             regions.append(("tail_fused_tensormaps", layout.add(tail_fused_bytes, align=128), "int64", (tail_fused_bytes // 8,)))
@@ -1958,7 +1956,6 @@ class CompiledGdn2Summary:
                 "state_m_summary": "tail_state_m",
                 "state_h_chain": "tail_state_h",
                 "state_m_chain": "tail_state_m",
-                "state_x_chain": "tail_state_x",
                 "seed": "initial_state",
                 "final_state": "final_state",
                 "transition": "transition",
@@ -2051,7 +2048,6 @@ class CompiledGdn2Summary:
             summary_words=region["fused_tensormaps"],
             state_h=region["state_h"],
             state_m=region["state_m"],
-            state_x=region["state_x"],
             seed=state0,
             final_state=final_state,
             transition=transition,
@@ -2220,7 +2216,6 @@ class CompiledGdn2SummaryBwd:
                 ("main_count", off_piece_table + table.main_count, "int32", (1,)),
                 ("summary_count", off_piece_table + table.summary_count, "int32", (1,)),
                 ("work_items", layout.add(table.item_rows * WORK_ITEM_FIELDS * 4), "int32", (table.item_rows, WORK_ITEM_FIELDS)),
-                ("state_x", layout.add(self.num_pieces * HO * V * K * 4), "float32", (self.num_pieces, HO, V, K)),
             ]
             if not self.has_piece_tables:
                 regions.append(("state_g", layout.add(self.num_pieces * HO * V * K * 4), "float32", (self.num_pieces, HO, V, K)))
@@ -2270,7 +2265,6 @@ class CompiledGdn2SummaryBwd:
                 ("tail_main_count", off_tail_table + table.main_count, "int32", (1,)),
                 ("tail_summary_count", off_tail_table + table.summary_count, "int32", (1,)),
                 ("tail_work_items", layout.add(table.item_rows * WORK_ITEM_FIELDS * 4), "int32", (table.item_rows, WORK_ITEM_FIELDS)),
-                ("tail_state_x", layout.add(self.tail_pieces_total * HO * V * K * 4), "float32", (self.tail_pieces_total, HO, V, K)),
                 ("tail_state_g", layout.add(self.tail_pieces_total * HO * V * K * 4), "float32", (self.tail_pieces_total, HO, V, K)),
                 ("tail_state_m", layout.add(self.tail_pieces_total * HO * K * K * 4), "float32", (self.tail_pieces_total, HO, K, K)),
             ]
@@ -2308,7 +2302,6 @@ class CompiledGdn2SummaryBwd:
                 "state_m_main": "tail_state_m",
                 "state_m_chain": "tail_state_m",
                 "state_g_chain": "tail_state_g",
-                "state_x_chain": "tail_state_x",
                 "dstate_in": "d_final_state",
                 "dstate0": "d_initial_state",
             }
@@ -2411,7 +2404,6 @@ class CompiledGdn2SummaryBwd:
             dstate_scratch=region["dstate_scratch"],
             state_m=state_m,
             state_g=state_g,
-            state_x=region["state_x"],
             dstate_in=dstate_in,
             dstate0=dstate0,
             transition=transition,

@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
 #
 # This kernel is derived from cuDNN, NVIDIA Corporation.
 #
@@ -1096,7 +1097,6 @@ CHAIN_SUMMARY_BACKWARD_BUFFERS = (
     "state_m",
     "state_g",
     "state_g",
-    "state_x",
     "dstate_in",
     "dstate0",
     "transition",
@@ -1149,7 +1149,6 @@ def chain_summary_backward_host(
     state_m_chain: cute.Tensor,
     state_g: cute.Tensor,
     state_g_chain: cute.Tensor,
-    state_x_chain: cute.Tensor,
     dstate_in: Optional[cute.Tensor],
     dstate0: cute.Tensor,
     transition: Optional[cute.Tensor],
@@ -1281,11 +1280,11 @@ def chain_summary_backward_host(
         has_seed,
         True,
         emit_summary,
-        True,
+        False,
         num_seqs,
         state_g_chain,
         state_m_chain,
-        state_x_chain,
+        None,
         dstate_in,
         dstate0,
         transition,
@@ -1322,7 +1321,6 @@ def build_chain_summary_backward(
     dstate_scratch,
     state_m,
     state_g,
-    state_x,
     dstate_in,
     dstate0,
     transition,
@@ -1474,7 +1472,6 @@ def build_chain_summary_backward(
             from_dlpack(DeviceView(256, (1, HO, DK, DK), "float32", int(device)), assumed_align=16).mark_layout_dynamic(leading_dim=3),
             from_dlpack(state_g, assumed_align=16).mark_layout_dynamic(leading_dim=3),
             from_dlpack(DeviceView(256, (1, HO, DV, DK), "float32", int(device)), assumed_align=16).mark_layout_dynamic(leading_dim=3),
-            from_dlpack(DeviceView(256, (1, HO, DV, DK), "float32", int(device)), assumed_align=16).mark_layout_dynamic(leading_dim=3),
             from_dlpack(DeviceView(256, (1, HO, DV, DK), seed_name, int(device)), assumed_align=4).mark_layout_dynamic(leading_dim=3) if has_seed else None,
             from_dlpack(DeviceView(256, (1, HO, DV, DK), tail_name, int(device)), assumed_align=4).mark_layout_dynamic(leading_dim=3),
             (
@@ -1519,7 +1516,6 @@ def run_chain_summary_backward(
     dstate_scratch,
     state_m,
     state_g,
-    state_x,
     dstate_in,
     dstate0,
     transition,

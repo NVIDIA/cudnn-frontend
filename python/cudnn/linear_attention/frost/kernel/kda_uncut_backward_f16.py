@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
 #
 # This kernel is derived from cuDNN, NVIDIA Corporation.
 #
@@ -1453,7 +1454,6 @@ SUMMARY_TAIL_BUFFERS = (
     "state_m_chain",
     "state_g",
     "state_g_chain",
-    "state_x_chain",
     "dstate_in",
     "dstate0",
 )
@@ -1516,7 +1516,6 @@ def uncut_summary_backward_host(
     tail_state_m_chain: Optional[cute.Tensor] = None,
     tail_state_g: Optional[cute.Tensor] = None,
     tail_state_g_chain: Optional[cute.Tensor] = None,
-    tail_state_x_chain: Optional[cute.Tensor] = None,
     tail_dstate_in: Optional[cute.Tensor] = None,
     tail_dstate0: Optional[cute.Tensor] = None,
 ) -> None:
@@ -1670,7 +1669,6 @@ def uncut_summary_backward_host(
             tail_state_m_chain,
             tail_state_g,
             tail_state_g_chain,
-            tail_state_x_chain,
             tail_dstate_in,
             tail_dstate0,
             transition,
@@ -1814,7 +1812,6 @@ def build_uncut_summary_backward(
                 from_dlpack(buffers["state_m_main"], assumed_align=16).mark_layout_dynamic(leading_dim=3),
                 from_dlpack(DeviceView(256, (1, HO, DK, DK), "float32", int(device)), assumed_align=16).mark_layout_dynamic(leading_dim=3),
                 from_dlpack(buffers["state_g"], assumed_align=16).mark_layout_dynamic(leading_dim=3),
-                from_dlpack(DeviceView(256, (1, HO, DV, DK), "float32", int(device)), assumed_align=16).mark_layout_dynamic(leading_dim=3),
                 from_dlpack(DeviceView(256, (1, HO, DV, DK), "float32", int(device)), assumed_align=16).mark_layout_dynamic(leading_dim=3),
                 (
                     from_dlpack(DeviceView(256, (1, HO, DV, DK), dtype_name(buffers["dstate_in"].dtype), int(device)), assumed_align=4).mark_layout_dynamic(

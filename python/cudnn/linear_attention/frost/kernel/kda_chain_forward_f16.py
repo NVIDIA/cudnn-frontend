@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
 #
 # This kernel is derived from cuDNN, NVIDIA Corporation.
 #
@@ -667,7 +668,6 @@ CHAIN_SUMMARY_BUFFERS = (
     "state_m",
     "state_h",
     "state_m",
-    "state_x",
     "seed",
     "final_state",
     "transition",
@@ -713,7 +713,6 @@ def chain_summary_host(
     state_m_summary: cute.Tensor,
     state_h_chain: cute.Tensor,
     state_m_chain: cute.Tensor,
-    state_x_chain: cute.Tensor,
     seed: Optional[cute.Tensor],
     final_state: cute.Tensor,
     transition: Optional[cute.Tensor],
@@ -816,11 +815,11 @@ def chain_summary_host(
         has_seed,
         True,
         emit_summary,
-        True,
+        False,
         num_seqs,
         state_h_chain,
         state_m_chain,
-        state_x_chain,
+        None,
         seed,
         final_state,
         transition,
@@ -853,7 +852,6 @@ def build_chain_summary(
     summary_words,
     state_h,
     state_m,
-    state_x,
     seed,
     final_state,
     transition,
@@ -976,7 +974,6 @@ def build_chain_summary(
             from_dlpack(state_m, assumed_align=16).mark_layout_dynamic(leading_dim=3),
             from_dlpack(DeviceView(256, (1, HO, DV, DK), "float32", int(device)), assumed_align=16).mark_layout_dynamic(leading_dim=3),
             from_dlpack(DeviceView(256, (1, HO, DK, DK), "float32", int(device)), assumed_align=16).mark_layout_dynamic(leading_dim=3),
-            from_dlpack(DeviceView(256, (1, HO, DV, DK), "float32", int(device)), assumed_align=16).mark_layout_dynamic(leading_dim=3),
             from_dlpack(DeviceView(256, (1, HO, DV, DK), seed_name, int(device)), assumed_align=4).mark_layout_dynamic(leading_dim=3) if has_seed else None,
             from_dlpack(DeviceView(256, (1, HO, DV, DK), tail_name, int(device)), assumed_align=4).mark_layout_dynamic(leading_dim=3),
             (
@@ -1017,7 +1014,6 @@ def run_chain_summary(
     summary_words,
     state_h,
     state_m,
-    state_x,
     seed,
     final_state,
     transition,

@@ -151,7 +151,6 @@ def test_builder_shares_disk_key_across_devices_and_keeps_per_device_cache(monke
             summary_words=_fake_tensor((4,), "int32"),
             state_h=_fake_tensor((1, 4, 128, 128), "float32"),
             state_m=_fake_tensor((1, 4, 128, 128), "float32"),
-            state_x=_fake_tensor((1, 4, 128, 128), "float32"),
             seed=None,
             final_state=_fake_tensor((1, 4, 128, 128), "float32"),
             transition=None,
