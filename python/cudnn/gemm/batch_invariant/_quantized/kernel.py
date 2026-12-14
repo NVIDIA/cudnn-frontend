@@ -578,6 +578,7 @@ class BlockGemm:
                 chunks=chunk_count,
                 cc=cc,
                 a_consumer=a32_consumer,
+                a_tmem=self.a_tmem,
             )
         if cutlass.const_expr(self.a_tmem):
             if warp_idx >= CONVERT_WARPS[0]:

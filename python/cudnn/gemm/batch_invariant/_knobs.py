@@ -224,7 +224,8 @@ def widen_tmem_ok(knobs: Knobs, K: int, b_major: str, chunks: int) -> bool:
     converter stores them widened into tensor memory, which the MMA reads as A. One 64-byte landing row per k-tile (the
     default 32-wide one), no multicast cluster, and room in the 512 tensor-memory columns for two accumulator stages (three
     with the in-CTA fold) beside two 32-column A stages. A single accumulator serializes the epilogue with the mainloop,
-    which the cost model does not price."""
+    which the cost model does not price. Tile N at least 64: the converters widen the CTA's whole 128-row A block per k-tile,
+    which a narrower tile does not amortize."""
     group = 2 if knobs.use_2cta_instrs else 1
     return (
         b_major == "k"
@@ -234,6 +235,7 @@ def widen_tmem_ok(knobs: Knobs, K: int, b_major: str, chunks: int) -> bool:
         and knobs.cluster_k == 1
         and knobs.tile_m == 128 * group
         and knobs.cluster_shape_mn == (group, 1)
+        and knobs.tile_n >= 64
         and (3 if knobs.cta_chunks else 2) * knobs.tile_n + 2 * 32 <= 512
     )
 

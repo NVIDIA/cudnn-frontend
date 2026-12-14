@@ -11,6 +11,29 @@ from __future__ import annotations
 import cutlass
 import cutlass.cute as cute
 from cutlass import Float32
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import dsl_user_op
+
+
+@dsl_user_op
+def tcgen05_fence_before_thread_sync(*, loc=None, ip=None):
+    llvm.inline_asm(None, [], "tcgen05.fence::before_thread_sync;", "", has_side_effects=True, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT)
+
+
+@dsl_user_op
+def tcgen05_fence_after_thread_sync(*, loc=None, ip=None):
+    llvm.inline_asm(None, [], "tcgen05.fence::after_thread_sync;", "", has_side_effects=True, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT)
+
+
+def acquire_tmem_a(a_consumer):
+    """The MMA side of the TMEM A hand-off: wait for the stage, then ``tcgen05.fence::after_thread_sync`` before the
+    ``tcgen05.mma`` that reads it. Each converter thread (in both CTAs of a pair) has completed its ``tcgen05.st``
+    (``tcgen05.wait::st``) and fenced it before its arrive, so the stage is in tensor memory before the phase flips. The
+    arrive is CTA-scoped, as in ``PipelineAsyncUmma``."""
+    handle = a_consumer.wait_and_advance()
+    tcgen05_fence_after_thread_sync()
+    return handle
+
 
 #: elements each converter thread widens per row slab: one 8-byte BF16 load, one 16-byte FP32 store (one swizzle unit)
 VEC = 4
@@ -105,7 +128,8 @@ def widen_loop_tmem(
             landed.release()  # the stage is consumed into registers: the TMA may refill it
             cute.copy(tiled_copy, wide, dst)
             cute.arch.fence_view_async_tmem_store()  # the tcgen05.st complete before the MMA is signalled
-            handle.commit()
+            tcgen05_fence_before_thread_sync()
+            handle.commit()  # arrives on the leader CTA's barrier
         tile_sched.advance_to_next_work()
         work_tile = tile_sched.get_current_work()
     a_producer.tail()

@@ -24,7 +24,7 @@ from pathlib import Path
 
 FIXTURE = Path(__file__).resolve().parents[2] / "test/python/gemm/batch_invariant/tf32_widen_cells.json.gz"
 MS = (128, 256, 384, 512, 768, 1000, 1536, 2048, 4096, 8192, 16384)
-NS = (256, 512, 1024, 2048)
+NS = (32, 64, 128, 192, 256, 512, 1024, 2048)
 TILE_NS = (64, 128, 192, 256)
 
 
