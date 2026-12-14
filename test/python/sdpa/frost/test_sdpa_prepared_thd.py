@@ -3043,10 +3043,13 @@ def test_paged_thd_split_capture_lengths_and_stats(hnd, dtype, page, geometry, s
 )
 def test_hn_stride_override_reuses_plan_and_old_capture(dtype, python_binding, d, explicit_engine):
     """Vary compact HN stride, then replay older independent captures with no compile or adaptation."""
-    b, qmax, kl, hq, hk = 2, 16, 64, 8, 2
     if torch.cuda.get_device_capability() == (10, 7):
         pytest.skip("SM107 overlaunch admission is qualified separately")
-    arch = "sm100"
+    _check_hn_capture(dtype, python_binding, d, explicit_engine, "sm100")
+
+
+def _check_hn_capture(dtype, python_binding, d, explicit_engine, arch):
+    b, qmax, kl, hq, hk = 2, 16, 64, 8, 2
     dt = cudnn.data_type.HALF if dtype == torch.float16 else cudnn.data_type.BFLOAT16
     g, t = _thd_graph(b, qmax, kl, hq, hk, d, override_enabled=True, dtype=dt, arch=arch, stats_head_stride=b * qmax, explicit_engine=explicit_engine)
     note = cudnn.behavior_note.SUPPORTS_SDPA_STATS_STRIDE_OVERRIDE

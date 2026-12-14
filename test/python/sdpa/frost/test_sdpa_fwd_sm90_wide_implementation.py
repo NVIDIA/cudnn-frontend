@@ -55,6 +55,7 @@ def test_full_ownership_preserves_policy_candidates_and_placement(dims, features
 @pytest.mark.parametrize(
     "over",
     [
+        dict(thd=True, d_qk=192, d_v=192),
         dict(has_sink=True),
         dict(window_left=16),
         dict(has_paged_kv=True, padded=True, page_size=16),
@@ -66,8 +67,11 @@ def test_d128_declaration_declines_before_lowering(over):
     assert engines.mismatch(SPECS[d128.NAME].capabilities, _facts(**over)) is not None
 
 
-def test_d128_declaration_admits_nonpaged_thd():
-    assert engines.mismatch(SPECS[d128.NAME].capabilities, _facts(thd=True)) is None
+@pytest.mark.parametrize("d,dv", [(64, 64), (128, 128), (192, 128), (256, 256)])
+def test_d128_declaration_admits_nonpaged_thd(d, dv):
+    caps = SPECS[d128.NAME].capabilities
+    facts = _facts(thd=True, d_qk=d, d_v=dv, shape_overrides=True)
+    assert engines.mismatch(caps, facts) is None
 
 
 @pytest.mark.parametrize("owner,tile", [(wide, 64), (d128, 128)])
@@ -205,8 +209,9 @@ def test_d128_compiled_identity_rejects_shared_and_sibling_records():
         ("f16_three_wg", False, 512),
         ("f16_three_wg", True, 512),
         ("d128_f16_multi_q", False, 128),
+        ("d128_f16_multi_q", True, 128),
     ],
-    ids=["native-d64", "three-wg-dense", "three-wg-thd", "dedicated-d128"],
+    ids=["native-d64", "three-wg-dense", "three-wg-thd", "dedicated-d128", "dedicated-d128-thd"],
 )
 def test_owned_artifact_reloads_without_jit_in_fresh_process(tmp_path, owner, thd, d):
     from test_sdpa_prepared_sm90 import test_prepared_artifact_reloads_in_fresh_process
