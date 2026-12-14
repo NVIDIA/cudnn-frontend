@@ -2164,6 +2164,31 @@ Replay, isolated batch checks, and all six goldens passed on GeForce RTX 4090
 (SM89), with PyTorch 2.12.1+cu130 and CuTe DSL 4.8.0. The goldens are in
 `c74756f44f441362/`.
 
+### BF16 packed causal convolution with zero-length sequences
+
+`causal_conv1d/cutedsl/test_causal_conv1d_bulk_determinism.py` drives the public
+`cudnn.ops.causal_conv1d` native route with `cu_seqlens` offsets that contain
+leading, middle and trailing zero-length sequences around ragged lengths
+crossing the eight- and sixteen-token tiles (lengths 0, 37, 0, 0, 300, 5, 0, 1,
+64, 0), at D264 and the D257 channel tail. Forward covers the output and the
+`W - 1` final state; backward runs under `torch.use_deterministic_algorithms(True)`
+without bias and covers dX, dWeight and dInitialState. Each direction replays
+eight times under concurrent CUDA work against an FP32 reference. Batch checks
+compare one sequence's output, final state, dX and dInitialState alone,
+reordered, with negated neighbours, and with only empty neighbours, and move
+every empty sequence to the front to check that its initial state passes
+through. dWeight reduces over all sequences and is replay-checked only. Two small
+goldens (lengths 0, 3, 0, 2, D16) record each direction.
+
+Measured 2026-12-14 with PyTorch 2.14.1+cu130, CUDA 13.0, cuDNN 9.30.0 and CuTe
+DSL 4.8.0, from `test/python`:
+`python -m pytest causal_conv1d/cutedsl/test_causal_conv1d_bulk_determinism.py -m L0`
+(6 cases). All passed on A100 PCIe (SM80, goldens `7a6a3a13719e4329/`), H100 NVL
+(SM90, `6757e2321d6755d6/`) and B200 (SM100, `c8aefc970ef3af15/`). The same runs
+passed the added decode case
+`test_fp16_decode_null_slot_paged_replay_and_batch_invariance` (null-slot rows on
+paged slot strides). SM103 and SM120 were not run.
+
 ### Conv3D post-operations
 
 `conv/cutedsl/test_conv3d_postops_determinism.py` adds 27 L0 cases:
@@ -3205,6 +3230,7 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 | `TestKDA` | `kimi_delta_attention` | output, final state | dQ, dK, dV, dG, dBeta, dInitialState |
 | `hopper/test_kda_sm90_local_precision.py` | `kimi_delta_attention`, pinned `kda_hopper_cuda` | output, FP32 final state | BF16 dQ/dK/dV; FP32 dG/dBeta/dInitialState |
 | `causal_conv1d/cutedsl/test_causal_conv1d_update_determinism.py` | `cudnn.ops.causal_conv1d_update`, FP16 width-four decode | FP16 output and mutated state | Unsupported (inference only) |
+| `causal_conv1d/cutedsl/test_causal_conv1d_bulk_determinism.py` | `cudnn.ops.causal_conv1d`, packed BF16 width-four native route with zero-length sequences | BF16 output and final state | dX, dInitialState (batch invariant); dWeight (replay only) |
 | `TestGDP` | `gated_delta_product`, 1/2/3 Householder steps | output, final state | dQ, dK, dV, dG, dBeta, dInitialState |
 | `TestGDN` | `gated_delta_net` | output, final state | dQ, dK, dV, dG, dBeta, dInitialState |
 | `TestGDN2` | `gated_delta_net_v2` | output, final state | dQ, dK, dV, dG, dBeta, dW, dInitialState |

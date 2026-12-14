@@ -26,7 +26,10 @@ first sequence interval once and advances it whenever the token loop crosses a
 boundary, resetting the window from that sequence's initial state or zeros.
 Thus a packed tile may safely straddle any number of sequences.  Packed
 launches first run a one-CTA device validator which traps unless the prefix
-sums start at zero, end at the runtime token total, and are strictly increasing.
+sums start at zero, end at the runtime token total, and never decrease.
+A zero-length sequence owns no token; its final state is its initial state (or
+zeros), written by the CTA that ends the preceding non-empty sequence, or by
+token tile zero for leading empty sequences.
 
 Callers must provide non-overlapping input, output, and state storage.  In
 particular, in-place output is unsafe because token CTAs execute independently
@@ -100,6 +103,73 @@ def _store_bf16x8(address, value_0, value_1, value_2, value_3, value_4, value_5,
     )
 
 
+@cute.jit
+def _write_empty_final_states(
+    initial_state: Optional[cute.Tensor],
+    final_state: cute.Tensor,
+    cu_seqlens: cute.Tensor,
+    num_sequences: cutlass.Int32,
+    first_sequence: cutlass.Int32,
+    position: cutlass.Int32,
+    channel: cutlass.Int32,
+) -> None:
+    """Copy one channel's state through the run of empty sequences that starts at ``first_sequence``."""
+
+    sequence = first_sequence
+    while sequence < num_sequences:
+        if cutlass.Int32(cu_seqlens[sequence + cutlass.Int32(1)]) == position:
+            for lane in cutlass.range_constexpr(WIDTH):
+                if cutlass.const_expr(initial_state is not None):
+                    final_state[sequence, channel, lane] = initial_state[sequence, channel, lane]
+                else:
+                    final_state[sequence, channel, lane] = cutlass.Float32(0.0).to(cutlass.BFloat16)
+            sequence += cutlass.Int32(1)
+        else:
+            sequence = num_sequences
+
+
+@cute.jit
+def _write_empty_final_states_vec8(
+    initial_state: Optional[cute.Tensor],
+    final_state: cute.Tensor,
+    cu_seqlens: cute.Tensor,
+    num_sequences: cutlass.Int32,
+    first_sequence: cutlass.Int32,
+    position: cutlass.Int32,
+    channel_base: cutlass.Int32,
+) -> None:
+    """Eight-channel form of :func:`_write_empty_final_states`, one 16-byte move per channel pair."""
+
+    sequence = first_sequence
+    while sequence < num_sequences:
+        if cutlass.Int32(cu_seqlens[sequence + cutlass.Int32(1)]) == position:
+            for channel_pair in cutlass.range_constexpr(VEC_CHANNELS_PER_THREAD // 2):
+                pair_channel = channel_base + cutlass.Int32(2 * channel_pair)
+                final_element = cutlass.Int64(sequence) * cutlass.Int64(final_state.stride[0]) + cutlass.Int64(pair_channel) * cutlass.Int64(
+                    final_state.stride[1]
+                )
+                word_0 = cutlass.Int32(0)
+                word_1 = cutlass.Int32(0)
+                word_2 = cutlass.Int32(0)
+                word_3 = cutlass.Int32(0)
+                if cutlass.const_expr(initial_state is not None):
+                    initial_element = cutlass.Int64(sequence) * cutlass.Int64(initial_state.stride[0]) + cutlass.Int64(pair_channel) * cutlass.Int64(
+                        initial_state.stride[1]
+                    )
+                    word_0, word_1, word_2, word_3 = inline_ptx(
+                        "ld.global.v4.b32 {$0, $1, $2, $3}, [$4];",
+                        write_only_types=[cutlass.Int32, cutlass.Int32, cutlass.Int32, cutlass.Int32],
+                        read_only_args=[initial_state.iterator.toint() + initial_element * cutlass.Int64(2)],
+                    )
+                inline_ptx(
+                    "st.global.v4.b32 [$0], {$1, $2, $3, $4};",
+                    read_only_args=[final_state.iterator.toint() + final_element * cutlass.Int64(2), word_0, word_1, word_2, word_3],
+                )
+            sequence += cutlass.Int32(1)
+        else:
+            sequence = num_sequences
+
+
 @cute.kernel
 def _validate_cu_seqlens_kernel(
     cu_seqlens: cute.Tensor,
@@ -129,7 +199,7 @@ def _validate_cu_seqlens_kernel(
     while boundary < num_sequences:
         left = cutlass.Int32(cu_seqlens[boundary])
         right = cutlass.Int32(cu_seqlens[boundary + cutlass.Int32(1)])
-        inline_ptx("trap;", predicate=right <= left)
+        inline_ptx("trap;", predicate=right < left)
         boundary += cutlass.Int32(THREADS)
 
 
@@ -241,14 +311,16 @@ def _causal_conv1d_bulk_fwd_kernel(
         elif cutlass.const_expr(initial_state is not None):
             history_2 = initial_state[sequence, channel, cutlass.Int32(3)].to(cutlass.Float32)
 
+    if cutlass.const_expr(cu_seqlens is not None and final_state is not None):
+        if first_token == cutlass.Int32(0) and channel < n_channels:
+            _write_empty_final_states(initial_state, final_state, cu_seqlens, num_sequences, cutlass.Int32(0), cutlass.Int32(0), channel)
+
     tile_end = first_token + cutlass.Int32(TOKENS_PER_CTA)
     if tile_end > total_tokens:
         tile_end = total_tokens
 
     token = first_token
     while token < tile_end:
-        # Strictly positive sequence lengths guarantee that incrementing one
-        # interval is sufficient when the unit-stride token loop hits an end.
         if token == sequence_end:
             sequence += cutlass.Int32(1)
             sequence_start = sequence_end
@@ -256,6 +328,10 @@ def _causal_conv1d_bulk_fwd_kernel(
                 sequence_end += tokens_per_sequence
             else:
                 sequence_end = cutlass.Int32(cu_seqlens[sequence + cutlass.Int32(1)])
+                # Skip zero-length sequences; their final states were written at the preceding end.
+                while sequence_end == token:
+                    sequence += cutlass.Int32(1)
+                    sequence_end = cutlass.Int32(cu_seqlens[sequence + cutlass.Int32(1)])
 
             if channel < n_channels:
                 history_0 = cutlass.Float32(0.0)
@@ -282,6 +358,16 @@ def _causal_conv1d_bulk_fwd_kernel(
                     final_state[sequence, channel, cutlass.Int32(1)] = history_1.to(cutlass.BFloat16)
                     final_state[sequence, channel, cutlass.Int32(2)] = history_2.to(cutlass.BFloat16)
                     final_state[sequence, channel, cutlass.Int32(3)] = current.to(cutlass.BFloat16)
+                    if cutlass.const_expr(cu_seqlens is not None):
+                        _write_empty_final_states(
+                            initial_state,
+                            final_state,
+                            cu_seqlens,
+                            num_sequences,
+                            sequence + cutlass.Int32(1),
+                            sequence_end,
+                            channel,
+                        )
 
             history_0 = history_1
             history_1 = history_2
@@ -455,6 +541,10 @@ def _causal_conv1d_bulk_vec8_fwd_kernel(
                         history_0[channel_offset] = values[3]
                         history_0[channel_offset + 1] = values[7]
 
+    if cutlass.const_expr(cu_seqlens is not None and final_state is not None):
+        if first_token == cutlass.Int32(0) and valid_channel_group:
+            _write_empty_final_states_vec8(initial_state, final_state, cu_seqlens, num_sequences, cutlass.Int32(0), cutlass.Int32(0), channel_base)
+
     tile_end = first_token + cutlass.Int32(VEC_TOKENS_PER_CTA)
     if tile_end > total_tokens:
         tile_end = total_tokens
@@ -470,6 +560,10 @@ def _causal_conv1d_bulk_vec8_fwd_kernel(
                 sequence_end += tokens_per_sequence
             else:
                 sequence_end = cutlass.Int32(cu_seqlens[sequence + cutlass.Int32(1)])
+                # Skip zero-length sequences; their final states were written at the preceding end.
+                while sequence_end == token:
+                    sequence += cutlass.Int32(1)
+                    sequence_end = cutlass.Int32(cu_seqlens[sequence + cutlass.Int32(1)])
 
             if valid_channel_group:
                 for channel_offset in cutlass.range_constexpr(VEC_CHANNELS_PER_THREAD):
@@ -541,6 +635,16 @@ def _causal_conv1d_bulk_vec8_fwd_kernel(
                             history_1[channel_offset + 1],
                             history_2[channel_offset + 1],
                             current[channel_offset + 1],
+                        )
+                    if cutlass.const_expr(cu_seqlens is not None):
+                        _write_empty_final_states_vec8(
+                            initial_state,
+                            final_state,
+                            cu_seqlens,
+                            num_sequences,
+                            sequence + cutlass.Int32(1),
+                            sequence_end,
+                            channel_base,
                         )
 
             for channel_offset in cutlass.range_constexpr(VEC_CHANNELS_PER_THREAD):

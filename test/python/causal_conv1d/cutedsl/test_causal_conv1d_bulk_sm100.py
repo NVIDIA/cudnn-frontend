@@ -449,19 +449,58 @@ def test_vec8_packed_short_sequences_match_reference_and_final_state_bits():
     _assert_state_bits_equal(result["final_state_tensor"], expected_final)
     _assert_state_bits_equal(initial_state, initial_state_before)
 
-    # N is part of the cache key but T is symbolic. Rebinding this cached packed
-    # signature to fewer tokens than positive sequences must fail on the host,
-    # before the device-side metadata validator can trap.
-    too_short_x = torch.randn(1, 3, channels, device="cuda", dtype=torch.bfloat16)
-    too_short_cu = torch.tensor((0, 1, 2, 3, 3, 3), device="cuda", dtype=torch.int32)
-    with pytest.raises(ValueError, match="cannot exceed total_T"):
-        wrapper(
-            too_short_x,
-            weight,
-            cu_seqlens_tensor=too_short_cu,
-            initial_state_tensor=initial_state,
-            output_final_state=True,
-        )
+    # The cached packed plan rebinds to more sequences than tokens; the
+    # trailing zero-length sequences carry their initial state through.
+    short_x = torch.randn(1, 3, channels, device="cuda", dtype=torch.bfloat16)
+    short_cu = torch.tensor((0, 1, 2, 3, 3, 3), device="cuda", dtype=torch.int32)
+    short_expected, short_expected_final = causal_conv1d_bulk_reference(short_x, weight, cu_seqlens=short_cu, initial_state=initial_state)
+    short_result = wrapper(
+        short_x,
+        weight,
+        cu_seqlens_tensor=short_cu,
+        initial_state_tensor=initial_state,
+        output_final_state=True,
+    )
+    torch.testing.assert_close(short_result["output_tensor"], short_expected, atol=3e-2, rtol=3e-2)
+    _assert_state_bits_equal(short_result["final_state_tensor"], short_expected_final)
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("channels", [264, 257], ids=["vec8-or-scalar", "scalar-tail"])
+@pytest.mark.parametrize("with_initial_state", [True, False], ids=["initial", "zero-initial"])
+@pytest.mark.parametrize(
+    "lengths",
+    [
+        (0, 3, 0, 0, 5, 0),
+        (0, 0, 1),
+        (2, 0, 0, 0),
+        # Empty runs on the eight- and sixteen-token tile boundaries.
+        (8, 0, 8, 0, 0, 16, 0, 3),
+    ],
+    ids=["lead-mid-trail", "leading-only", "trailing-only", "tile-boundaries"],
+)
+def test_packed_zero_length_sequences_match_reference(lengths, with_initial_state, channels):
+    wrapper = _load_wrapper()
+    torch.manual_seed(106 + len(lengths))
+    offsets = [0]
+    for length in lengths:
+        offsets.append(offsets[-1] + length)
+    x = torch.randn(1, offsets[-1], channels, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(channels, 4, device="cuda", dtype=torch.bfloat16)
+    cu_seqlens = torch.tensor(offsets, device="cuda", dtype=torch.int32)
+    initial_state = torch.randn(len(lengths), channels, 4, device="cuda", dtype=torch.bfloat16) if with_initial_state else None
+    expected, expected_final = causal_conv1d_bulk_reference(x, weight, cu_seqlens=cu_seqlens, initial_state=initial_state)
+
+    result = wrapper(
+        x,
+        weight,
+        cu_seqlens_tensor=cu_seqlens,
+        initial_state_tensor=initial_state,
+        output_final_state=True,
+    )
+
+    torch.testing.assert_close(result["output_tensor"], expected, atol=3e-2, rtol=3e-2)
+    _assert_state_bits_equal(result["final_state_tensor"], expected_final)
 
 
 @pytest.mark.parametrize(
@@ -474,7 +513,6 @@ def test_vec8_packed_short_sequences_match_reference_and_final_state_bits():
         "x-stride",
         "weight-stride",
         "packed-batch",
-        "packed-too-many-sequences",
         "cu-too-short",
         "cu-dtype",
         "cu-stride",
@@ -506,8 +544,6 @@ def test_invalid_public_contract_is_rejected_before_launch(case):
     elif case == "packed-batch":
         x = x.expand(2, -1, -1).contiguous()
         cu_seqlens = torch.tensor([0, 4], device="cuda", dtype=torch.int32)
-    elif case == "packed-too-many-sequences":
-        cu_seqlens = torch.arange(6, device="cuda", dtype=torch.int32)
     elif case == "cu-too-short":
         cu_seqlens = torch.empty(0, device="cuda", dtype=torch.int32)
     elif case == "cu-dtype":

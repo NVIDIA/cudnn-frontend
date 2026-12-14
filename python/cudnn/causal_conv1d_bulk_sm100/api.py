@@ -96,8 +96,6 @@ def _packed_num_sequences(cu_seqlens: torch.Tensor, total_tokens: int) -> int:
     num_sequences = cu_seqlens.shape[0] - 1
     if num_sequences > _MAX_PACKED_SEQUENCES:
         raise ValueError(f"Packed N exceeds the safe Int32 search limit: {num_sequences}")
-    if num_sequences > total_tokens:
-        raise ValueError(f"Packed N={num_sequences} cannot exceed total_T={total_tokens} " "when every sequence must be non-empty")
     return num_sequences
 
 
@@ -290,10 +288,6 @@ class CausalConv1dBulkFwdSm100(APIBase):
             self._value_error_if(
                 num_sequences > _MAX_PACKED_SEQUENCES,
                 f"Packed N exceeds the safe Int32 search limit: {num_sequences}",
-            )
-            self._value_error_if(
-                num_sequences > batch_size * sequence_length,
-                f"Packed N={num_sequences} cannot exceed total_T={batch_size * sequence_length} " "when every sequence must be non-empty",
             )
 
         self._check_tensor_shape(self.weight_desc, (n_channels, 4), "Weight")
@@ -661,8 +655,6 @@ def _cache_key(
         num_sequences = cu_seqlens_tensor.shape[0] - 1
         if num_sequences > _MAX_PACKED_SEQUENCES:
             raise ValueError(f"Packed N exceeds the safe Int32 search limit: {num_sequences}")
-        if num_sequences > total_tokens:
-            raise ValueError(f"Packed N={num_sequences} cannot exceed total_T={total_tokens} " "when every sequence must be non-empty")
     compute_capability = torch.cuda.get_device_capability(x_tensor.device)
     use_vec8_schedule = uses_vec8_schedule(compute_capability, n_channels)
     if not use_vec8_schedule:
@@ -701,7 +693,8 @@ def causal_conv1d_bulk_fwd_wrapper_sm100(
     The result always contains ``output_tensor`` and ``final_state_tensor`` in
     that order.  When ``output_final_state`` is false, the latter is a BF16
     CUDA sentinel with shape ``(0,)``.  Packed metadata is consumed on device;
-    it must start at zero, end at ``total_T``, and be strictly increasing.
+    it must start at zero, end at ``total_T``, and be non-decreasing.
+    A zero-length sequence's final state is its initial state, or zeros.
     """
 
     for name, tensor in (("X", x_tensor), ("Weight", weight_tensor)):

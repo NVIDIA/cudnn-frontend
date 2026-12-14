@@ -95,9 +95,13 @@ def test_glm_mixed_fp32_weight_contract_matches_fp32_oracle() -> None:
     torch.testing.assert_close(weight.grad, reference_weight.grad, atol=1e-1, rtol=5e-2)
 
 
-@pytest.mark.parametrize("packed", [False, True], ids=("dense", "packed"))
+@pytest.mark.parametrize(
+    "packed_offsets",
+    [None, (0, 1, 3, 6), (0, 0, 1, 1, 3, 6, 6)],
+    ids=("dense", "packed", "packed-zero-length"),
+)
 def test_public_w_minus_one_state_matches_oracle_and_initial_gradient(
-    packed: bool,
+    packed_offsets: tuple[int, ...] | None,
 ) -> None:
     """Exercise public state shape, output/final values, and dInitial mapping."""
 
@@ -107,9 +111,10 @@ def test_public_w_minus_one_state_matches_oracle_and_initial_gradient(
         causal_conv1d,
     )
 
+    packed = packed_offsets is not None
     generator = torch.Generator(device="cuda").manual_seed(20260902 + int(packed))
     batch, tokens, channels = (1, 6, 8) if packed else (2, 5, 8)
-    offsets = (0, 1, 3, 6) if packed else None
+    offsets = packed_offsets
     num_sequences = len(offsets) - 1 if offsets is not None else batch
     cu_seqlens = None if offsets is None else torch.tensor(offsets, device="cuda", dtype=torch.int32)
 

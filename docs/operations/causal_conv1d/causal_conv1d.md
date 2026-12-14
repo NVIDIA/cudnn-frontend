@@ -56,9 +56,12 @@ and the inputs are saved for backward, so an aliased output would corrupt them;
 overlapping storage is rejected with `ValueError`.
 
 Packed `cu_seqlens` values are validated on the device to avoid a host read.
-Malformed metadata—including a first offset other than zero, a final offset
-other than the runtime token total, non-increasing offsets, or an empty
-sequence—executes a device trap. The resulting sticky CUDA failure is not a
+Zero-length sequences (repeated offsets) are accepted, including more
+sequences than tokens: such a sequence produces no output tokens, its final
+state equals its initial state (zeros when `initial_states` is omitted), and in
+backward its final-state gradient passes to its initial-state gradient.
+Malformed metadata—a first offset other than zero, a final offset other than
+the runtime token total, or decreasing offsets—executes a device trap. The resulting sticky CUDA failure is not a
 recoverable Python exception; the process must discard that CUDA context before
 continuing GPU work.
 
