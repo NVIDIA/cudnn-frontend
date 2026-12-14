@@ -54,7 +54,7 @@ from typing import TYPE_CHECKING
 
 from cudnn import behavior_note
 from cudnn._torch_stream import launch_stream
-from cudnn.engines.base import BaseEngine, CompiledPlan, bind_ports
+from cudnn.engines.base import BaseEngine, CompiledPlan, bind_ports, check_engine_support
 from cudnn.frost import buffers
 from cudnn.frost.workspace import Workspace
 from cudnn.graph_types import NodeType
@@ -445,6 +445,8 @@ class GdnHopperCudaEngine(BaseEngine):
         # batch either (the 64-column scan only groups value columns differently per CTA).
 
     def build_plan(self, graph, plan, ctx=None) -> CompiledPlan:
+        # A plan created by engine id (create_execution_plan) reaches here without the ranked path's admission.
+        check_engine_support(self, graph)
         (node,) = graph.nodes
         is_bwd = node.node_type == NodeType.GDN_BWD
         # Compile (or load the cached cubin) here rather than at the first execute. build_plans()
