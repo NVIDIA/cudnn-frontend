@@ -1005,7 +1005,6 @@ def _run_compress_gemm_varlen(
             w.dtype,
             q_scale.dtype,
             k_scale.dtype,
-            bs,
             n_heads_kv,
             head_dim,
             qhead_per_kv_head,
@@ -1013,8 +1012,6 @@ def _run_compress_gemm_varlen(
             m_block_size,
             n_block_size,
             sf_vec_size,
-            int(max_seqlen_q),
-            int(max_seqlen_k),
             q_causal_offsets is not None,
             bool(want_lse),
         )
@@ -1090,11 +1087,12 @@ def _run_compress_gemm_varlen(
             )
         return cand, offsets
 
+    # B and max_seqlen_q/k are runtime arguments over layout-dynamic tensors: keying on them
+    # would recompile for every document packing.
     compile_key = (
         "bf16_varlen_compress",
         q.dtype,
         w.dtype,
-        bs,
         n_heads_kv,
         head_dim,
         qhead_per_kv_head,
@@ -1102,8 +1100,6 @@ def _run_compress_gemm_varlen(
         m_block_size,
         n_block_size,
         unified_k_block_size,
-        int(max_seqlen_q),
-        None if page_size else int(max_seqlen_k),  # paged: a runtime bound, not a layout parameter
         q_causal_offsets is not None,
         bool(want_lse),
         page_size,
