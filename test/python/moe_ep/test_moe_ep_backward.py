@@ -502,7 +502,8 @@ def test_training_bundle_fields_match_public_contracts():
         "route_slots",
         "activation_norms",
     ]
-    assert [field.name for field in fields(MoeEpTrainingBackwardOutputs)] == [
+    bwd_fields = [field.name for field in fields(MoeEpTrainingBackwardOutputs)]
+    assert bwd_fields[:8] == [
         "grad_activation",
         "dprob",
         "fc1_b",
@@ -511,6 +512,20 @@ def test_training_bundle_fields_match_public_contracts():
         "fc2_sfa",
         "fc2_b",
         "fc2_sfb",
+    ]
+    assert bwd_fields == [
+        "grad_activation",
+        "dprob",
+        "fc1_b",
+        "fc1_sfb",
+        "fc2_a",
+        "fc2_sfa",
+        "fc2_b",
+        "fc2_sfb",
+        "fc1_wgrad_a",
+        "fc1_wgrad_sfa",
+        "wgrad_expert_offsets",
+        "wgrad_valid_route_counts",
     ]
 
 

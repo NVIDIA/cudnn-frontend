@@ -1733,14 +1733,42 @@ class MoeEp:
             assert self._training_state is not None
             if self.config.data_path.compute_format is MoeFormat.NVFP4:
                 acc = accumulate if accumulate_wgrad is None else bool(accumulate_wgrad)
+                st = self._training_state
+                copy_back_1 = None
+                copy_back_2 = None
                 if out is not None:
                     if not isinstance(out, MoeEpTrainingWgradOutputs):
                         raise TypeError(f"NVFP4 training_wgrad expects MoeEpTrainingWgradOutputs or dw1/dw2, got {type(out).__name__}")
-                    dw1, dw2 = out.fc1, out.fc2
+                    e_loc, h_dim, i_dim = st.topology.experts_per_rank, st.h, st.i
+                    if tuple(out.fc1.shape) != (e_loc, h_dim, 2 * i_dim) or tuple(out.fc2.shape) != (e_loc, i_dim, h_dim):
+                        raise ValueError(
+                            f"MoeEpTrainingWgradOutputs expects fc1={(e_loc, h_dim, 2 * i_dim)} and fc2={(e_loc, i_dim, h_dim)}; "
+                            f"got {tuple(out.fc1.shape)} and {tuple(out.fc2.shape)}"
+                        )
+                    fc1_t = out.fc1.transpose(1, 2)
+                    fc2_t = out.fc2.transpose(1, 2)
+                    if fc1_t.is_contiguous():
+                        dw1 = fc1_t
+                    elif out.fc1.is_contiguous():
+                        dw1 = fc1_t.contiguous() if acc else torch.empty((e_loc, 2 * i_dim, h_dim), dtype=out.fc1.dtype, device=out.fc1.device)
+                        copy_back_1 = (out.fc1, dw1)
+                    else:
+                        raise ValueError("MoeEpTrainingWgradOutputs.fc1 must be contiguous in GEMM_ROW_MAJOR or WEIGHT_ROW_MAJOR transpose layout")
+                    if fc2_t.is_contiguous():
+                        dw2 = fc2_t
+                    elif out.fc2.is_contiguous():
+                        dw2 = fc2_t.contiguous() if acc else torch.empty((e_loc, h_dim, i_dim), dtype=out.fc2.dtype, device=out.fc2.device)
+                        copy_back_2 = (out.fc2, dw2)
+                    else:
+                        raise ValueError("MoeEpTrainingWgradOutputs.fc2 must be contiguous in GEMM_ROW_MAJOR or WEIGHT_ROW_MAJOR transpose layout")
                 if dw1 is None or dw2 is None:
                     raise ValueError("NVFP4 training_wgrad requires dw1 and dw2 (or out=MoeEpTrainingWgradOutputs)")
-                with torch.cuda.device(self._training_state.device):
-                    self._training_state.wgrad(operands, dw1, dw2, accumulate=acc)
+                with torch.cuda.device(st.device):
+                    st.wgrad(operands, dw1, dw2, accumulate=acc)
+                    if copy_back_1 is not None:
+                        copy_back_1[0].copy_(copy_back_1[1].transpose(1, 2))
+                    if copy_back_2 is not None:
+                        copy_back_2[0].copy_(copy_back_2[1].transpose(1, 2))
                 return out
             if out is None:
                 raise TypeError("out must be a MoeEpTrainingWgradOutputs or MoeEpTrainingDiscreteWgradOutputs")

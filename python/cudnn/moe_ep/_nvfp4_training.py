@@ -149,6 +149,7 @@ class Nvfp4Training:
 
         self.rng_state = torch.zeros(2, dtype=torch.int32, device=device)
         self.recomp_alpha = torch.ones(e, dtype=torch.float32, device=device)
+        self.recomp_fc1_norm = torch.ones(e, dtype=torch.float32, device=device)
         self.recomp_bounds = torch.zeros(2, dtype=torch.int64, device=device)
         self.repack_x = RepackSaved(
             h,
@@ -172,7 +173,12 @@ class Nvfp4Training:
         )
         self.tile_recomp_gather = GatherSwizzleX(h, TILE, device, indirect_k=k if self.compact_fc1_a else 0) if self.recompute_fc1 else None
         self.tile_recomp_pack_a = (
-            PackTile(i, torch.float32, True, False, rht=self.path.rht_wgrad, rht_sign_mask=self.path.rht_sign_mask) if self.recompute_fc1 else None
+            PackTile(i, torch.float32, True, True, rht=self.path.rht_wgrad, rht_sign_mask=self.path.rht_sign_mask) if self.recompute_fc1 else None
+        )
+        self.tile_recomp_a_tmp = (
+            (torch.empty((TILE, i // 2), dtype=torch.uint8, device=device), torch.empty((TILE, i // 16), dtype=torch.float8_e4m3fn, device=device))
+            if self.recompute_fc1
+            else None
         )
         self.pack_x = PackTile(h, torch.bfloat16, False, False, forward=True)
         self.pack_a = PackTile(i, torch.float32, False, False, forward=True)
@@ -236,7 +242,14 @@ class Nvfp4Training:
         # DualPack.receive overlaps with dgrad across >= 2 groups.
         self.group_tiles = 64 if long_return else (16 if expected_tiles <= 48 else 32)
         fc1_tiler, fc1_cluster = TileGemm.select_dgrad_tiler(h, 2 * i, self.group_tiles, peer_store=True)
-        self.direct_return = self.bounded_groups and self.topology.ep_size == 8 and h >= 1024 and h % 128 == 0 and h % (fc1_tiler[1] * fc1_cluster[1]) == 0
+        self.direct_return = (
+            self.bounded_groups
+            and self.topology.ep_size == 8
+            and h >= 1024
+            and h % 128 == 0
+            and h % (fc1_tiler[1] * fc1_cluster[1]) == 0
+            and self.group_tiles * TILE <= t * k
+        )
         if self.bounded_groups:
             # Expert padding adds roughly half a tile per local expert under
             # balanced routing. Only the captured group count uses this estimate.
@@ -637,8 +650,10 @@ class Nvfp4Training:
         saved = self.validate_bundle(record, MoeEpTrainingForwardOutputs, retained=True)
         writable = self.validate_bundle(out, MoeEpTrainingBackwardOutputs)
         weight_tensors = self.check_weight(weights, True)
-        divisor1 = positive_fp32(self.path.dgu_norm * weights.w1_norm, "FC1 dgrad divisor")
-        divisor2 = positive_fp32(self.path.dy_norm * weights.w2_norm, "FC2 dgrad divisor")
+        w1_norm_t = isinstance(weights.w1_norm, torch.Tensor)
+        w2_norm_t = isinstance(weights.w2_norm, torch.Tensor)
+        divisor1 = None if w1_norm_t else positive_fp32(self.path.dgu_norm * weights.w1_norm, "FC1 dgrad divisor")
+        divisor2 = None if w2_norm_t else positive_fp32(self.path.dy_norm * weights.w2_norm, "FC2 dgrad divisor")
         if (dw1 is None) != (dw2 is None):
             raise ValueError("supply both master gradient buffers")
         if self.recompute_fc1 and forward_weights is None:
@@ -668,6 +683,7 @@ class Nvfp4Training:
         if self.recompute_fc1:
             fc1_fwd_bank, fc1_fwd_sf, fc31_alpha, fc1_interleaved = self._bind_recomp_fc1(forward_weights, fixed_address=not capturing)
             self.recomp_alpha.copy_(fc31_alpha)
+            self.recomp_fc1_norm.copy_(record.activation_norms[:, 1])
         exchange.begin(dy, prob, overlap)
         torch.searchsorted(record.expert_offsets, self.tile_starts, right=True, out=self.tile_experts)
         torch.div(record.expert_offsets[-1], TILE, rounding_mode="floor", out=self.live_tiles)
@@ -703,8 +719,14 @@ class Nvfp4Training:
                 )
         self.read_window.bind(record)
         self.write_window.bind(out)
-        self.dgrad_divisors[0].fill_(divisor1)
-        self.dgrad_divisors[1].fill_(divisor2)
+        if w1_norm_t:
+            torch.mul(weights.w1_norm.reshape(()), self.path.dgu_norm, out=self.dgrad_divisors[0])
+        else:
+            self.dgrad_divisors[0].fill_(divisor1)
+        if w2_norm_t:
+            torch.mul(weights.w2_norm.reshape(()), self.path.dy_norm, out=self.dgrad_divisors[1])
+        else:
+            self.dgrad_divisors[1].fill_(divisor2)
         if capturing or self.recompute_fc1:
             self._live_windows(
                 banks,
@@ -774,9 +796,13 @@ class Nvfp4Training:
             e = experts[tile : tile + 1]
             slot = record.route_slots[rows]
             yt, pt = exchange.take(tile)
-            self.pack_token[self.h, yt.dtype, False].run(yt, self.norm[self.path.dy_norm], out.fc2_b[tile], out.fc2_sfb[tile], rng_state=self.rng_state)
+            self.pack_token[self.h, yt.dtype, False].run(
+                yt, self.norm[self.path.dy_norm], out.fc2_b[tile], out.fc2_sfb[tile], rng_state=self.rng_state, tile_base=self.run_base, tile_offset=tile
+            )
             dy_pack = self.feature_scratch[self.h]
-            self.pack_feature[self.h, yt.dtype].run(yt, self.norm[self.path.dy_norm], *dy_pack, rng_state=self.rng_state)
+            self.pack_feature[self.h, yt.dtype].run(
+                yt, self.norm[self.path.dy_norm], *dy_pack, rng_state=self.rng_state, tile_base=self.run_base, tile_offset=tile
+            )
             dgrad2 = self.gemms[TILE, self.i, self.h]
             da = dgrad2.dgrad(dy_pack, banks[1], e, ready=exchange.mma_ready[tile])
             # Release the preceding tile alongside this tile's FC2 MMA. The MMA
@@ -806,12 +832,24 @@ class Nvfp4Training:
                 if fc1_interleaved:
                     pre = pre.reshape(TILE, (2 * self.i) // 32, 2, 16).transpose(1, 2).reshape(TILE, 2 * self.i).contiguous()
                 weighted = self.activation_fwd.run(pre, pt)
-                self.tile_recomp_pack_a.run(weighted, self.norm[self.path.a_wgrad_norm], out.fc2_a[tile], out.fc2_sfa[tile])
-                dgu = self.activation_bwd.run(pre, da, pt, self.dp[dest, 0])
+                weighted = torch.where(slot[:, None] >= 0, weighted, 0.0)
+                fc1_n = self.recomp_fc1_norm.index_select(0, e)
+                self.pack_a.run(weighted, fc1_n, *self.tile_recomp_a_tmp)
+                self.tile_recomp_pack_a.run(
+                    self.tile_recomp_a_tmp[0],
+                    self.norm[self.path.a_wgrad_norm],
+                    out.fc2_a[tile],
+                    out.fc2_sfa[tile],
+                    source_sf=self.tile_recomp_a_tmp[1],
+                    source_norm=fc1_n,
+                )
+                dgu = self.activation_bwd.run(pre, da, pt, self.dp[dest, 0], slot)
             else:
-                dgu = self.activation_bwd.run(record.fc1_preact[rows], da, pt, self.dp[dest, 0])
+                dgu = self.activation_bwd.run(record.fc1_preact[rows], da, pt, self.dp[dest, 0], slot)
             gu_pack = self.feature_scratch[2 * self.i]
-            self.pack_feature[2 * self.i, dgu.dtype].run(dgu, self.norm[self.path.dgu_norm], *gu_pack, rng_state=self.rng_state)
+            self.pack_feature[2 * self.i, dgu.dtype].run(
+                dgu, self.norm[self.path.dgu_norm], *gu_pack, rng_state=self.rng_state, tile_base=self.run_base, tile_offset=tile
+            )
             dgrad1 = self.gemms[TILE, self.h, 2 * self.i]
             block = dgrad1.dgrad(gu_pack, banks[0], e)
             torch.div(block, divisors[0], out=self.dx[dest])
@@ -820,7 +858,9 @@ class Nvfp4Training:
                 pending_return = result
             else:
                 exchange.send(*result)
-            self.pack_token[2 * self.i, dgu.dtype, False].run(dgu, self.norm[self.path.dgu_norm], out.fc1_b[tile], out.fc1_sfb[tile], rng_state=self.rng_state)
+            self.pack_token[2 * self.i, dgu.dtype, False].run(
+                dgu, self.norm[self.path.dgu_norm], out.fc1_b[tile], out.fc1_sfb[tile], rng_state=self.rng_state, tile_base=self.run_base, tile_offset=tile
+            )
             exchange.events[1][tile].record(main)
         main.wait_stream(exchange.writer)
         # finish() drains the rank once in the parent graph, after the last run.

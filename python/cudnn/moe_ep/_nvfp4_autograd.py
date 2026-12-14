@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import fields
+import weakref
 import torch
 
 from ._types import (
@@ -15,6 +16,36 @@ from ._types import (
     MoeEpTrainingBackwardOutputs,
     MoeEpTrainingForwardOutputs,
 )
+
+# Guard caller-supplied mutable forward_record buffers against overlapping microbatches
+# and post-overwrite replay on retained autograd graphs.
+_IN_FLIGHT_RECORDS: dict[int, weakref.ReferenceType] = {}
+_RECORD_GENERATIONS: dict[int, int] = {}
+
+
+def _acquire_record_lease(rec, owner_token) -> int:
+    key = id(rec)
+    live_ref = _IN_FLIGHT_RECORDS.get(key)
+    if live_ref is not None and live_ref() is not None:
+        raise RuntimeError(
+            "forward_record is already owned by an unfinished nvfp4_moe_ep_apply forward; "
+            "complete backward before reusing it or pass forward_record=None for an independent tape"
+        )
+    gen = _RECORD_GENERATIONS.get(key, 0) + 1
+    _RECORD_GENERATIONS[key] = gen
+    _IN_FLIGHT_RECORDS[key] = weakref.ref(owner_token)
+    return gen
+
+
+def _release_record_lease(rec, owner_token) -> None:
+    key = id(rec)
+    live_ref = _IN_FLIGHT_RECORDS.get(key)
+    if live_ref is not None and live_ref() is owner_token:
+        _IN_FLIGHT_RECORDS.pop(key, None)
+
+
+class _LeaseToken:
+    __slots__ = ("__weakref__",)
 
 
 def _alloc_bundle(reqs, cls, device):
@@ -67,13 +98,24 @@ class MoeEpNvfp4Function(torch.autograd.Function):
                 fused_forward=fused,
             )
 
-        rec = _alloc_bundle(reqs, MoeEpTrainingForwardOutputs, device) if forward_record is None else forward_record
-        y = op.training_forward(x.detach(), topk_idx, topk_weights.detach(), weights=forward_weights, out=rec)
+        caller_record = forward_record is not None
+        lease_token = _LeaseToken() if caller_record else None
+        rec_gen = _acquire_record_lease(forward_record, lease_token) if caller_record else 0
+        rec = _alloc_bundle(reqs, MoeEpTrainingForwardOutputs, device) if not caller_record else forward_record
+        try:
+            y = op.training_forward(x.detach(), topk_idx, topk_weights.detach(), weights=forward_weights, out=rec)
+        except Exception:
+            if caller_record:
+                _release_record_lease(forward_record, lease_token)
+            raise
 
         ctx.op = op
         ctx.forward_weights = forward_weights
         ctx.backward_weights = backward_weights
         ctx.rec = rec
+        ctx.caller_record = caller_record
+        ctx.lease_token = lease_token
+        ctx.rec_gen = rec_gen
         ctx.backward_out = backward_out
         ctx.reuse_backward_out = backward_out is not None
         ctx.overlap = overlap
@@ -93,6 +135,12 @@ class MoeEpNvfp4Function(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
+        if ctx.caller_record:
+            if _RECORD_GENERATIONS.get(id(ctx.rec)) != ctx.rec_gen:
+                raise RuntimeError(
+                    "forward_record was overwritten by a later nvfp4_moe_ep_apply forward before this backward executed; "
+                    "pass forward_record=None when overlapping microbatches or retaining autograd graphs"
+                )
         topk_idx, topk_weights = ctx.saved_tensors
         op = ctx.op
         device = grad_output.device
@@ -107,27 +155,30 @@ class MoeEpNvfp4Function(torch.autograd.Function):
             dw1 = torch.empty(ctx.w1_shape, dtype=torch.float32, device=device)
             dw2 = torch.empty(ctx.w2_shape, dtype=torch.float32, device=device)
 
-        dx, dp, _ = op.training_backward(
-            dy,
-            topk_idx,
-            topk_weights.detach(),
-            weights=ctx.backward_weights,
-            forward_record=ctx.rec,
-            out=out,
-            overlap=ctx.overlap,
-            dw1=dw1,
-            dw2=dw2,
-            accumulate_wgrad=ctx.accumulate_wgrad if use_main_grad else False,
-            rng_seed=ctx.rng_seed,
-            rng_offset=ctx.rng_offset,
-            forward_weights=ctx.forward_weights if op.config.data_path.recompute_fc1 else None,
-        )
+        try:
+            dx, dp, _ = op.training_backward(
+                dy,
+                topk_idx,
+                topk_weights.detach(),
+                weights=ctx.backward_weights,
+                forward_record=ctx.rec,
+                out=out,
+                overlap=ctx.overlap,
+                dw1=dw1,
+                dw2=dw2,
+                accumulate_wgrad=ctx.accumulate_wgrad if use_main_grad else False,
+                rng_seed=ctx.rng_seed,
+                rng_offset=ctx.rng_offset,
+                forward_weights=ctx.forward_weights if op.config.data_path.recompute_fc1 else None,
+            )
+        finally:
+            if ctx.caller_record:
+                _release_record_lease(ctx.rec, ctx.lease_token)
 
         grad_w1 = None if use_main_grad else dw1.to(dtype=ctx.w1_dtype)
         grad_w2 = None if use_main_grad else dw2.to(dtype=ctx.w2_dtype)
         dx_ret = (dx.clone() if ctx.reuse_backward_out else dx).to(dtype=ctx.x_dtype)
         dp_ret = (dp.clone() if ctx.reuse_backward_out else dp).to(dtype=ctx.prob_dtype)
-        ctx.rec = ctx.forward_weights = ctx.backward_weights = ctx.w1_main_grad = ctx.w2_main_grad = None
         return (
             dx_ret,
             dp_ret,

@@ -238,9 +238,9 @@ class BackwardWindow:
                 # The previous owner of this dX/dp buffer may still be returning it.
                 main.wait_event(self.sent[buffer])
 
+            slots_g = record.route_slots[group * rows : (group + 1) * rows]
             pre_source = state.read_window.external
             if self.recompute_fc1:
-                slots_g = record.route_slots[group * rows : (group + 1) * rows]
                 rx, rxsf = self.recomp_gather.run(full_record.fc1_a, full_record.fc1_sfa, slots_g)
                 self.recomp_direct(
                     mma_operand(rx),
@@ -260,8 +260,10 @@ class BackwardWindow:
                     self.recomp_pack_a.run(
                         pre_2d,
                         self.p[buffer],
+                        slots_g,
                         e,
                         state.recomp_alpha,
+                        state.recomp_fc1_norm,
                         norm[path.a_wgrad_norm],
                         full_out.fc2_a,
                         full_out.fc2_sfa,
@@ -275,6 +277,7 @@ class BackwardWindow:
                     pre_source,
                     da,
                     self.p[buffer],
+                    slots_g,
                     divisors[1:2],
                     norm[path.dgu_norm],
                     state.write_window.external,
@@ -284,6 +287,7 @@ class BackwardWindow:
                     rng_state=rng_state,
                     recomp_experts=e if self.recompute_fc1 else None,
                     recomp_alpha=state.recomp_alpha if self.recompute_fc1 else None,
+                    recomp_fc1_norm=state.recomp_fc1_norm if self.recompute_fc1 else None,
                     a_norm=norm[path.a_wgrad_norm] if self.recompute_fc1 else None,
                     fc2_a=full_out.fc2_a if self.recompute_fc1 else None,
                     fc2_sfa=full_out.fc2_sfa if self.recompute_fc1 else None,
@@ -292,14 +296,13 @@ class BackwardWindow:
                     group_ends=state.group_ends if state.fused_recomp_grouped else None,
                 )
                 if self.notify is not None:
-                    slots = record.route_slots[group * rows : (group + 1) * rows]
-                    route = (*route, (self.dx_peers, slots, divisors[:1]))
+                    route = (*route, (self.dx_peers, slots_g, divisors[:1]))
                 dx = self.fc1.multiply(banks[0], e, dest=self.dx[buffer], route=route)
             else:
                 if self.recompute_fc1:
-                    dgu = self.activation.run(pre_source, da / divisors[1], self.p[buffer], self.dp[buffer])
+                    dgu = self.activation.run(pre_source, da / divisors[1], self.p[buffer], self.dp[buffer], slots_g)
                 else:
-                    dgu = self.activation.run(pre_source, da, self.p[buffer], self.dp[buffer], base.view(1), offset, divisors[1:2])
+                    dgu = self.activation.run(pre_source, da, self.p[buffer], self.dp[buffer], slots_g, base.view(1), offset, divisors[1:2])
                 dx = self.fc1.run(
                     dgu,
                     norm[path.dgu_norm],

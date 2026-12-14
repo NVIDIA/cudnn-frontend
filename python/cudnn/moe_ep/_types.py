@@ -454,8 +454,8 @@ class MoeEpNvfp4ForwardWeights:
         else:
             q1 = nvfp4_weight_2d_quantize_forward(w1, enc1, return_transpose=True, swizzle_scales=False)
             q2 = nvfp4_weight_2d_quantize_forward(w2, enc2, return_transpose=True, swizzle_scales=False)
-        w1_n = w1_n_arg if w1_n_arg is not None else float(q1["encode_scale"].item())
-        w2_n = w2_n_arg if w2_n_arg is not None else float(q2["encode_scale"].item())
+        w1_n = w1_n_arg if w1_n_arg is not None else q1["encode_scale"]
+        w2_n = w2_n_arg if w2_n_arg is not None else q2["encode_scale"]
         in_norm = torch.ones((1,), dtype=torch.float32, device=dev) if input_norm is None else input_norm.to(device=dev, dtype=torch.float32).reshape(1)
         a1_norm = torch.ones((e,), dtype=torch.float32, device=dev) if fc1_norm_const is None else fc1_norm_const.to(device=dev, dtype=torch.float32).reshape(e)
         fc31_alpha = (1.0 / (in_norm * q1["encode_scale"])).expand(e).contiguous().to(torch.float32)
@@ -640,12 +640,21 @@ class MoeEpNvfp4BackwardWeights:
 
     w1_transpose: BlockScaledTensor
     w2_transpose: BlockScaledTensor
-    w1_norm: float
-    w2_norm: float
+    w1_norm: float | torch.Tensor
+    w2_norm: float | torch.Tensor
 
     def __post_init__(self):
+        dev = self.w1_transpose.device
+        capturing = torch.cuda.is_current_stream_capturing() if dev.type == "cuda" else False
         for name in ("w1_norm", "w2_norm"):
-            object.__setattr__(self, name, positive_fp32(getattr(self, name), name))
+            val = getattr(self, name)
+            if isinstance(val, torch.Tensor):
+                if val.dtype != torch.float32 or val.device != dev or val.numel() != 1:
+                    raise ValueError(f"{name} tensor must be a 1-element float32 tensor on {dev}")
+                if not capturing and not bool((torch.isfinite(val) & (val > 0)).all()):
+                    raise ValueError(f"{name} must contain a finite positive FP32 scale")
+            else:
+                object.__setattr__(self, name, positive_fp32(val, name))
 
     @classmethod
     @torch.no_grad()
