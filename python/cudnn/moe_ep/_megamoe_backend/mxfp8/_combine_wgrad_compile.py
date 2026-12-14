@@ -161,7 +161,7 @@ def bind_combine_wgrad(
 def compile_combine_wgrad_or_get(prepared: PreparedCombineWgrad):
     import cutlass
     from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream, make_ptr
-    from cutlass.cute.typing import AddressSpace
+    from cudnn._cutlass_compat import AddressSpace
 
     producer, entry = prepared.producer, prepared.entry
     config, fused = producer.config, entry.fused

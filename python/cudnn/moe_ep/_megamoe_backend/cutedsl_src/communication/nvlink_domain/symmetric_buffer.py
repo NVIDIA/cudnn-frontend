@@ -12,9 +12,9 @@ from cutlass._mlir.dialects import arith, llvm
 from cutlass.base_dsl.dsl import extract_mlir_values, get_mlir_types, new_from_mlir_values
 from cutlass.base_dsl.runtime.jit_arg_adapters import JitArgAdapterRegistry
 from cutlass.base_dsl.typing import get_c_pointers
-from cutlass.cute.typing import AddressSpace
 from cutlass.cutlass_dsl import Int32, Int64, dsl_user_op
 
+from cudnn._cutlass_compat import AddressSpace
 
 try:
     from cutlass.base_dsl.typing import MLIR_DYNAMIC_INDEX

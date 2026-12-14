@@ -7,7 +7,6 @@ from typing import Any, ClassVar, Optional, Tuple
 import cutlass
 import cutlass.cute as cute
 import cutlass.pipeline as pipeline
-import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass.cute.nvgpu import cpasync
 from cutlass.cutlass_dsl import Int16, Int32, Int64
@@ -17,6 +16,8 @@ from cutlass.utils.gemm.sm100 import (
     transform_partitioned_tensor_layout,
 )
 
+from cudnn._cutlass_compat import LayoutEnum
+
 from ......api import ImplDesc, KernelComponent, ProblemDesc, StaticOrRuntimeIntegerType
 from ......helpers.dsl_helpers import is_fully_oob_tile, make_override_tma_atom
 from ......helpers.ptx_helpers import tma_reduce_add_override
@@ -24,9 +25,7 @@ from ......helpers.smem_workspace import SmemRegion, SmemWorkspace
 from .....schedulers.base import SchedulerConsumer
 
 
-def _make_epilogue_smem_region(
-    output_dtype: type, output_layout: utils.LayoutEnum, epilogue_tile_shape: Tuple[int, int], stage_count: int
-) -> SmemRegion:
+def _make_epilogue_smem_region(output_dtype: type, output_layout: LayoutEnum, epilogue_tile_shape: Tuple[int, int], stage_count: int) -> SmemRegion:
     """Derive the staged C layout without constructing CuTe IR objects."""
     tile_m, tile_n = epilogue_tile_shape
     leading_extent = tile_n if output_layout.is_n_major_c() else tile_m
@@ -123,7 +122,7 @@ class BlockScaledMoeWgradEpilogue(KernelComponent):
             "hidden": StaticOrRuntimeIntegerType,
             "output_dtype": type,
             "acc_dtype": type,
-            "output_layout": utils.LayoutEnum,
+            "output_layout": LayoutEnum,
             "global_scale_mode": str,
             "output_storage_mode": str,
             "accumulate_on_output": bool,
@@ -332,7 +331,7 @@ class BlockScaledMoeWgradEpilogue(KernelComponent):
         self.materialize_codegen_members()
         if output_template.element_type is not self.output_dtype:
             raise TypeError(f"C output dtype must be {self.output_dtype}, got {output_template.element_type}.")
-        actual_layout = utils.LayoutEnum.from_tensor(output_template)
+        actual_layout = LayoutEnum.from_tensor(output_template)
         if actual_layout is not self.output_layout:
             raise ValueError(f"C output layout must be {self.output_layout}, got {actual_layout}.")
 

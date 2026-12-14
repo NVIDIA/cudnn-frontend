@@ -73,6 +73,10 @@ are in `cudnn.ops`; their rows cover the blk64 kernels (`sparse_block_size=64`).
 `MoeEp` (expert-parallel MoE, `cudnn.MoeEp`) has an inference entry (`__call__`)
 and stateless training entries (`training_forward`, `training_backward`,
 `training_wgrad`).
+The MoE EP DSL-name migration checks column requantization on SM100 and compiles
+SM107 wgrad with DSL 4.8.0, 4.9.0, and 4.10.0a0 using their CUDA 13 compilers.
+Full-layer SM107 execution for this migration remains unverified; see the
+[warning-check coverage record](../../test/python/determinism_goldens/README.md#megamoe-dsl-warning-checks-2026-12-14).
 The required settings below apply to this table. The `pygraph.custom_reduction`
 rows describe only the named reducer bodies and consumed graph outputs, not
 arbitrary user callbacks.

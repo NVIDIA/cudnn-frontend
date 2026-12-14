@@ -24,9 +24,10 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass.cute.nvgpu import cpasync
 from cutlass._mlir.dialects import cute as cute_ir, cute_nvgpu as cute_nvgpu_ir, llvm
-from cutlass.cute.typing import AddressSpace, Pointer
+from cutlass.cute.typing import Pointer
 from cutlass.cutlass_dsl import Int32, dsl_user_op
 
+from cudnn._cutlass_compat import AddressSpace
 
 WeightStorageMode = Literal["contiguous", "discrete"]
 DiscreteWeightRole = Literal["fc1_weight", "fc1_weight_sf", "fc2_weight", "fc2_weight_sf"]
@@ -129,7 +130,7 @@ def int64_pointer_array_tensor(pointer_array: Pointer, element_count: int):
         cute.make_ptr(
             cutlass.Int64,
             pointer_array.toint(),
-            cute.AddressSpace.gmem,
+            AddressSpace.gmem,
             assumed_align=8,
         ),
         cute.make_layout((element_count,)),
@@ -183,7 +184,7 @@ def _write_expert_weight_descriptors(
         pointer = cute.make_ptr(
             dtype,
             int64_pointer_array_tensor(pointer_array, expert_count)[expert_idx],
-            cute.AddressSpace.gmem,
+            AddressSpace.gmem,
         )
         if cutlass.const_expr(stride_n is None):
             tensor = cute.make_tensor(

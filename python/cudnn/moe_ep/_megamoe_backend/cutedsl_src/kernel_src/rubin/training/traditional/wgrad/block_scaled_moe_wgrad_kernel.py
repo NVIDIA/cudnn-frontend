@@ -9,11 +9,12 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.pipeline as pipeline
-import cutlass.utils as utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass.cute.nvgpu import OperandMajorMode
 from cutlass.cutlass_dsl import Boolean, Int32
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
+
+from cudnn._cutlass_compat import LayoutEnum, SmemAllocator, setmaxregister_decrease, setmaxregister_increase
 
 from ......api import ImplDesc, KernelClass, OptionalRequirement, ProblemDesc, StaticOrRuntimeIntegerType
 from ......helpers.cute_py_helpers import Tcgen05MmaInstruction, make_tcgen05_tmem_plan
@@ -70,7 +71,7 @@ class BlockScaledMoeWgradKernel(KernelClass):
             "ab_quant_kind": str,
             "a_major_mode": OperandMajorMode,
             "b_major_mode": OperandMajorMode,
-            "output_layout": utils.LayoutEnum,
+            "output_layout": LayoutEnum,
             "input_order": str,
             "output_storage_mode": str,
             "global_scale_mode": str,
@@ -391,7 +392,8 @@ class BlockScaledMoeWgradKernel(KernelClass):
     def aot_compile(self, out_path: Optional[str] = None, **_compile_kwargs):
         """Compile a dynamic-token TVM-FFI callable and optionally export it."""
         from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream, make_fake_tensor, make_ptr
-        from cutlass.cute.typing import AddressSpace, sym_int64
+        from cutlass.cute.typing import sym_int64
+        from cudnn._cutlass_compat import AddressSpace
 
         dynamic_tokens = sym_int64(divisibility=self.fix_pad_size)
         dynamic_scale_columns = dynamic_tokens // self.ab_sf_vec_size
@@ -575,9 +577,9 @@ class BlockScaledMoeWgradKernel(KernelClass):
                 stride=(mat_b.stride[1], mat_b.stride[0], zero),
             ),
         )
-        if cutlass.const_expr(utils.LayoutEnum.from_tensor(a_gemm).mma_major_mode() != self.a_major_mode):
+        if cutlass.const_expr(LayoutEnum.from_tensor(a_gemm).mma_major_mode() != self.a_major_mode):
             raise ValueError("mat_a layout does not match a_major_mode.")
-        if cutlass.const_expr(utils.LayoutEnum.from_tensor(b_gemm).mma_major_mode() != self.b_major_mode):
+        if cutlass.const_expr(LayoutEnum.from_tensor(b_gemm).mma_major_mode() != self.b_major_mode):
             raise ValueError("mat_b layout does not match b_major_mode.")
 
         scale_a_non_k_extent = cutlass.Int32(scale_a.shape[0])
@@ -631,7 +633,7 @@ class BlockScaledMoeWgradKernel(KernelClass):
             ),
         )
 
-        if cutlass.const_expr(utils.LayoutEnum.from_tensor(c_gemm) is not self.output_layout):
+        if cutlass.const_expr(LayoutEnum.from_tensor(c_gemm) is not self.output_layout):
             raise ValueError("Output tensor layout does not match output_layout.")
 
         self.mainloop.materialize_codegen_members()
@@ -731,7 +733,7 @@ class BlockScaledMoeWgradKernel(KernelClass):
         self.epilogue.materialize_codegen_members()
 
         storage_type = self._smem_workspace.storage_class()
-        smem_allocator = utils.SmemAllocator()
+        smem_allocator = SmemAllocator()
         storage = smem_allocator.allocate(storage_type)
         smem_base = storage.buffer.data_ptr()
         self._device_workspace.assign_device_members(local_workspace)
@@ -804,7 +806,7 @@ class BlockScaledMoeWgradKernel(KernelClass):
         if cutlass.const_expr(self.epilogue_register_staging):
             # Auxiliary warps donate registers to the epilogue warp group(s).
             if warp_idx >= len(self.epilogue_warp_ids):
-                cute.arch.warpgroup_reg_dealloc(80)
+                setmaxregister_decrease(80)
         scheduler = self.scheduler
 
         if warp_idx == self.scheduler_warp_id:
@@ -849,7 +851,7 @@ class BlockScaledMoeWgradKernel(KernelClass):
                 # Keep the increase inside the epilogue branch: merging it
                 # with the 80-register auxiliary branch before dispatch makes
                 # ptxas conservatively spill the later epilogue at that limit.
-                cute.arch.warpgroup_reg_alloc(208)
+                setmaxregister_increase(208)
             sched_consumer = scheduler.make_consumer()
             tmem_allocator.allocate(self.mainloop.num_tmem_alloc_cols)
             tmem_allocator.wait_for_alloc()

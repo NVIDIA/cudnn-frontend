@@ -13,13 +13,14 @@ import cutlass
 import cutlass.cute as cute
 
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
-import cutlass.utils as utils
 import cutlass.pipeline as pipeline
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 import cutlass.utils.rubin_helpers as sm107_utils
 from cutlass.cute.nvgpu.tcgen05 import CollectorOp
+
+from cudnn._cutlass_compat import AddressSpace, LayoutEnum, SmemAllocator, TmemAllocator, get_smem_capacity_in_bytes, setmaxregister_decrease, setmaxregister_increase
 
 from .dglu_mxfp8_fc12_epilogue import DgluMxfp8Epilogue
 from .....schedulers.fc12_mapping import BlockPhase
@@ -124,7 +125,6 @@ class Sm107Mxfp8DgluDfc21Kernel:
             raise NotImplementedError(
                 f"sf_vec_size must be one of {valid_sf_vec_sizes} (MXFP8); got {sf_vec_size}."
             )
-
 
         if load_balance_mode not in ("static", "atomic_counter"):
             raise ValueError(
@@ -330,7 +330,6 @@ class Sm107Mxfp8DgluDfc21Kernel:
                 )
             self.dfc2_ready_full_mask = (1 << ready_bit_count) - 1
 
-
         self.cta_group = (
             tcgen05.CtaGroup.TWO if use_2cta_instrs else tcgen05.CtaGroup.ONE
         )
@@ -361,7 +360,7 @@ class Sm107Mxfp8DgluDfc21Kernel:
         self.tmem_dealloc_sync_bar_id = 3
         self.epi_subtile_bar_ids = (4, 5, 6, 7)
 
-        self.smem_capacity = utils.get_smem_capacity_in_bytes()
+        self.smem_capacity = get_smem_capacity_in_bytes()
         self.num_tmem_alloc_cols = cute.arch.get_max_tmem_alloc_cols(
             self.arch
         )
@@ -886,9 +885,6 @@ class Sm107Mxfp8DgluDfc21Kernel:
         """Return the scale factor for the fc1 ready-counter slot formula."""
         return 1
 
-
-
-
     @cute.jit
     def token_comm_hook_sched_warp_pre_init_wait(self, token_comm_args):
         """Sched warp: wait for dispatch barrier before reading sizes.  No-op base."""
@@ -1090,7 +1086,7 @@ class Sm107Mxfp8DgluDfc21Kernel:
                 cute.make_ptr(
                     self.ab_dtype,
                     fc1_weight.toint(),
-                    cute.AddressSpace.gmem,
+                    AddressSpace.gmem,
                     assumed_align=16,
                 ),
                 cute.make_layout(
@@ -1162,7 +1158,7 @@ class Sm107Mxfp8DgluDfc21Kernel:
             fc1_weight_sf_iterator = cute.make_ptr(
                 activation_sf.element_type,
                 fc1_weight_sf.toint(),
-                cute.AddressSpace.gmem,
+                AddressSpace.gmem,
                 assumed_align=16,
             )
             fc1_weight_sf_shape = (
@@ -1202,7 +1198,7 @@ class Sm107Mxfp8DgluDfc21Kernel:
                 cute.make_ptr(
                     self.ab_dtype,
                     fc2_weight.toint(),
-                    cute.AddressSpace.gmem,
+                    AddressSpace.gmem,
                     assumed_align=16,
                 ),
                 cute.make_layout(
@@ -1261,7 +1257,7 @@ class Sm107Mxfp8DgluDfc21Kernel:
             fc2_weight_sf_iterator = cute.make_ptr(
                 activation_sf.element_type,
                 fc2_weight_sf.toint(),
-                cute.AddressSpace.gmem,
+                AddressSpace.gmem,
                 assumed_align=16,
             )
             fc2_weight_sf_shape = (
@@ -1285,14 +1281,12 @@ class Sm107Mxfp8DgluDfc21Kernel:
         self.b_dtype: Type[cutlass.Numeric] = fc1_weight_gemm.element_type
         self.fc1_output_dtype: Type[cutlass.Numeric] = fc1_output_gemm.element_type
         self.sf_dtype: Type[cutlass.Numeric] = activation_sf_gemm.element_type
-        self.a_major_mode = utils.LayoutEnum.from_tensor(activation_gemm).mma_major_mode()
+        self.a_major_mode = LayoutEnum.from_tensor(activation_gemm).mma_major_mode()
         if cutlass.const_expr(self.weight_storage_mode == "contiguous"):
-            self.b_major_mode = utils.LayoutEnum.from_tensor(
-                fc1_weight_gemm
-            ).mma_major_mode()
+            self.b_major_mode = LayoutEnum.from_tensor(fc1_weight_gemm).mma_major_mode()
         else:
             self.b_major_mode = OperandMajorMode.K
-        self.fc1_output_layout = utils.LayoutEnum.from_tensor(fc1_output_gemm)
+        self.fc1_output_layout = LayoutEnum.from_tensor(fc1_output_gemm)
 
         self._setup_attributes()
         tiled_mma, tiled_mma_sfb = self._create_tiled_mmas()
@@ -1602,7 +1596,6 @@ class Sm107Mxfp8DgluDfc21Kernel:
             min_blocks_per_mp=self.occupancy,
         )
 
-
     @cute.kernel
     def kernel(
         self,
@@ -1799,8 +1792,7 @@ class Sm107Mxfp8DgluDfc21Kernel:
                 1024,
             ]
 
-
-        smem = utils.SmemAllocator()
+        smem = SmemAllocator()
         storage = smem.allocate(CombinedAbSharedStorage)
 
         # next scheduler SMEM: a self-contained workspace carved from the same
@@ -1878,13 +1870,12 @@ class Sm107Mxfp8DgluDfc21Kernel:
             producer_group=d_producer_group,
         )
 
-
         # TMEM allocator
         tmem_alloc_barrier = pipeline.NamedBarrier(
             barrier_id=self.tmem_alloc_sync_bar_id,
             num_threads=32 * len((self.mma_warp_id, *self.epilogue_warp_id)),
         )
-        tmem = utils.TmemAllocator(
+        tmem = TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=tmem_alloc_barrier,
             allocator_warp_id=self.epilogue_warp_id[0],
@@ -1904,9 +1895,8 @@ class Sm107Mxfp8DgluDfc21Kernel:
             self.sched_device_ws.assign_device_members(
                 cute.make_ptr(
                     cutlass.Uint8,
-                    mega_local_workspace.toint()
-                    + self._mega_device_workspace.offset(self.sched_work_id_region),
-                    cute.AddressSpace.gmem,
+                    mega_local_workspace.toint() + self._mega_device_workspace.offset(self.sched_work_id_region),
+                    AddressSpace.gmem,
                     assumed_align=16,
                 ),
                 mega_shared_workspace,
@@ -1996,7 +1986,7 @@ class Sm107Mxfp8DgluDfc21Kernel:
         # Scheduler warp (warp 7) — lean path
         # ════════════════════════════════════════════════════════════════════
         if warp_idx == self.sched_warp_id:
-            cute.arch.warpgroup_reg_dealloc(self.task_reg_cnt)
+            setmaxregister_decrease(self.task_reg_cnt)
             # MegaMoE: block until the Router has published this rank's per-expert sizes
             self.token_comm_hook_sched_warp_pre_init_wait(token_comm_args)
             work_tile = scheduler.gen_next_work()
@@ -2117,7 +2107,7 @@ class Sm107Mxfp8DgluDfc21Kernel:
 
         # ── TMA-A warp (warp 5) ─────────────────────────────────────────────
         if warp_idx == self.tma_a_warp_id:
-            cute.arch.warpgroup_reg_dealloc(self.task_reg_cnt)
+            setmaxregister_decrease(self.task_reg_cnt)
             a_full_mcast_mask = None
             sfa_full_mcast_mask = None
             if cutlass.const_expr(self.is_a_mcast or use_2cta_instrs):
@@ -2456,7 +2446,7 @@ class Sm107Mxfp8DgluDfc21Kernel:
 
         # ── TMA-B warp (warp 6) ─────────────────────────────────────────────
         if warp_idx == self.tma_b_warp_id:
-            cute.arch.warpgroup_reg_dealloc(self.task_reg_cnt)
+            setmaxregister_decrease(self.task_reg_cnt)
             b_full_mcast_mask = None
             sfb_full_mcast_mask = None
             if cutlass.const_expr(self.is_b_mcast or use_2cta_instrs):
@@ -2651,7 +2641,7 @@ class Sm107Mxfp8DgluDfc21Kernel:
         #
         # Both phases share tiled_mma and TMEM; only K-tile count differs.
         if warp_idx == self.mma_warp_id:
-            cute.arch.warpgroup_reg_dealloc(self.task_reg_cnt)
+            setmaxregister_decrease(self.task_reg_cnt)
             tCrA = tiled_mma.make_fragment_A(sA)
             tCrB = tiled_mma.make_fragment_B(sB)
 
@@ -2714,7 +2704,6 @@ class Sm107Mxfp8DgluDfc21Kernel:
                 else:
                     k_tile_cnt = k_tile_cnt_fc2
                     iket.range_push("mma_dfc1")
-
 
                 acc_stage_index = acc_producer_state.index
 
@@ -2808,7 +2797,7 @@ class Sm107Mxfp8DgluDfc21Kernel:
         # tiles in lockstep, and for each Linear1 (dfc2) tile TMA-load gate
         # (epi-tile 2*s) then up (2*s+1) into successive c_pipeline stages.
         if warp_idx == self.c_load_warp_id:
-            cute.arch.warpgroup_reg_dealloc(self.task_reg_cnt)
+            setmaxregister_decrease(self.task_reg_cnt)
 
             c_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, num_c_pipe_stage
@@ -2890,7 +2879,6 @@ class Sm107Mxfp8DgluDfc21Kernel:
                         )
                         c_producer_state.advance()
 
-
                 work_tile_info = sched_consumer.consume_work()
 
             c_pipeline.producer_tail(c_producer_state)
@@ -2902,7 +2890,7 @@ class Sm107Mxfp8DgluDfc21Kernel:
         # Fully delegated to ``self.epilogue.run(...)`` -- the epilogue owns
         # the entire 2-phase task-tile loop.
         if warp_idx < self.mma_warp_id:
-            cute.arch.warpgroup_reg_alloc(self.epi_reg_cnt)
+            setmaxregister_increase(self.epi_reg_cnt)
             epi_warp_idx = warp_idx
 
             tmem.allocate(self.num_tmem_alloc_cols)
@@ -2989,7 +2977,7 @@ class Sm107Mxfp8DgluDfc21Kernel:
                 else self.dispatch_warp_id[-1]
             )
             if (warp_idx >= self.dispatch_warp_id[0]) & (warp_idx <= _last_transfer_warp):
-                cute.arch.warpgroup_reg_dealloc(self.task_reg_cnt)
+                setmaxregister_decrease(self.task_reg_cnt)
                 lane_idx_for_dispatch = cute.arch.lane_idx()
                 if cutlass.const_expr(self.token_back_standalone):
                     if warp_idx < self.token_back_warp_id[0]:

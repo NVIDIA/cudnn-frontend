@@ -15,9 +15,11 @@ from typing import ClassVar, Literal, Optional, Tuple
 import cutlass
 import cutlass.cute as cute
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync
-from cutlass.cute.typing import AddressSpace, Pointer
+from cutlass.cute.typing import Pointer
 from cutlass.cutlass_dsl import Int32, Int64
 from cutlass.utils.blockscaled_layout import tile_atom_to_shape_SF
+
+from cudnn._cutlass_compat import AddressSpace
 
 from ......api import ImplDesc, KernelComponent, OptionalRequirement, ProblemDesc
 from ......helpers.device_workspace import DeviceWorkspace

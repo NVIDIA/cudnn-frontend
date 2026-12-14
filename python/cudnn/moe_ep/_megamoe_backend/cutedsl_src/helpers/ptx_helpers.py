@@ -7,9 +7,10 @@ import cutlass.cute as cute
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import arith, llvm, vector
 from cutlass._mlir.dialects import cute as cute_ir, cute_nvgpu as cute_nvgpu_ir
-from cutlass.cute.typing import AddressSpace, Pointer
+from cutlass.cute.typing import Pointer
 from cutlass.cutlass_dsl import Float32, Int16, Int32, Int64, T, dsl_user_op
 
+from cudnn._cutlass_compat import AddressSpace
 
 TmaCacheHintEvictFirst = 0x12F0000000000000
 

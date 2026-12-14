@@ -6,8 +6,9 @@ import dataclasses
 from typing import ClassVar, Union
 
 import cutlass.cute as cute
-from cutlass.cute.typing import AddressSpace
 from cutlass.cutlass_dsl import Int32, Int64
+
+from cudnn._cutlass_compat import AddressSpace
 
 # Relay records of the internode component: the top-k field is
 # RELAY_RECORD_TOPK_MARKER | (source slot << RELAY_RECORD_SLOT_SHIFT) | top-k slot of the route
