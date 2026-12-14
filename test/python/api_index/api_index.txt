@@ -1239,6 +1239,7 @@ cudnn.moe_ep.MoeEp.training_backward_tuning
 cudnn.moe_ep.MoeEp.training_backward_with_wgrad
 cudnn.moe_ep.MoeEp.training_forward
 cudnn.moe_ep.MoeEp.training_forward_tuning
+cudnn.moe_ep.MoeEp.training_shared_activation_scale_spec
 cudnn.moe_ep.MoeEp.training_symmetric_buffers
 cudnn.moe_ep.MoeEp.training_weight_storage_mode
 cudnn.moe_ep.MoeEp.training_wgrad
@@ -1455,6 +1456,7 @@ cudnn.moe_ep.MoeEpTrainingForwardOutputs.output
 cudnn.moe_ep.MoeEpTrainingForwardOutputs.shared_fc1_a
 cudnn.moe_ep.MoeEpTrainingForwardOutputs.shared_fc1_preact
 cudnn.moe_ep.MoeEpTrainingForwardOutputs.shared_fc1_sfa
+cudnn.moe_ep.MoeEpTrainingForwardOutputs.shared_output
 cudnn.moe_ep.MoeEpTrainingForwardOutputs.valid_route_counts
 cudnn.moe_ep.MoeEpTrainingWgradOperands
 cudnn.moe_ep.MoeEpTrainingWgradOutputs

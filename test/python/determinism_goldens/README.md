@@ -13946,6 +13946,10 @@ rows remain unchanged.
 
 ### Rubin shared-expert forward ABI probe
 
+The public dual-output API with caller-supplied blocked scales has **unverified**
+EP4 and EP32 coverage. The updated L0 case snapshots both BF16 outputs
+independently. The public results below cover the earlier summed API.
+
 The L0 single-node EP4 BF16-combine probe is
 `moe_ep/test_moe_ep_shared_expert_abi.py::test_shared_expert_bf16_product_abi`.
 It compares raw bytes across 20 CUDA Graph replays for the captured inputs and

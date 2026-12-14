@@ -63,11 +63,16 @@ WGrad operands, weight gradients, or weight-staging bundles. No slot is
 exposed by the public API.
 
 Opt-in shared forward prepares the Rubin CTA-Sp entry with forward resources
-only. The shared GEMM reuses the staged local payload and reads a blocked copy
-of its scales from private scratch. The entry completes the routed communication
-protocol even on overflow. The frontend adds the private shared FC2 result to
-the symmetric BF16 output on the launch stream. The shared saved tensors are
-caller-owned.
+only. The shared GEMM reuses the local activation payload and binds the
+caller's blocked E8M0 scale tensor directly. The shared column quantizer
+reads compact tiles with H/32 columns. The transport may pad its row
+stride to 16 scale bytes. Never pass the transport scale buffer as blocked
+storage. The caller must keep both encodings consistent across replays.
+
+Bind the local BF16 FC2 destination directly to `out.shared_output`.
+The routed Top-K tail writes only `out.output`. The caller controls any
+addition or gating. Keep the two destinations and all saved tensors
+disjoint. Verify each branch separately, including overflow and empty ranks.
 
 ## Native weights
 

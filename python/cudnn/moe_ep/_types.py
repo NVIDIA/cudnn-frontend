@@ -355,6 +355,7 @@ class MoeEpTrainingForwardOutputs:
     shared_fc1_preact: torch.Tensor | None = None
     shared_fc1_a: torch.Tensor | None = None
     shared_fc1_sfa: torch.Tensor | None = None
+    shared_output: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)

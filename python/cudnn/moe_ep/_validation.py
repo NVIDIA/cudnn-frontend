@@ -680,6 +680,22 @@ def validate_training_non_aliasing(
         ranges.append((byte_start, byte_end, name))
 
 
+def shared_activation_scale_spec(config: ResolvedMoeEpConfig) -> tuple[tuple[int, int], tuple[int, int], torch.dtype, int]:
+    """The shared GEMM and column quantizer consume compact 128x4 scale tiles."""
+    rows = round_up(config.public_config.parallel.max_tokens_per_rank, 128)
+    columns = config.public_config.model.hidden_size // 32
+    return (rows, columns), (columns, 1), torch.float8_e8m0fnu, 16
+
+
+def validate_shared_activation_scale(config: ResolvedMoeEpConfig, scale: torch.Tensor | None, *, device: torch.device) -> None:
+    _validate_named_buffers(
+        {"shared_activation_scale": scale},
+        {"shared_activation_scale": shared_activation_scale_spec(config)},
+        device=device,
+        prefix="inputs",
+    )
+
+
 def validate_training_forward_outputs(
     output: MoeEpTrainingForwardOutputs,
     requirements: Mapping[str, tuple[Tuple[int, ...], Tuple[int, ...], torch.dtype, int]],

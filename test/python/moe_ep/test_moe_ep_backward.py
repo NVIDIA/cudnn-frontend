@@ -491,6 +491,7 @@ def test_training_bundle_fields_match_public_contracts():
         "shared_fc1_preact",
         "shared_fc1_a",
         "shared_fc1_sfa",
+        "shared_output",
     ]
     assert [field.name for field in fields(MoeEpTrainingBackwardOutputs)] == [
         "grad_activation",
@@ -715,9 +716,9 @@ def test_prepare_training_rejects_cross_rank_storage_mode_mismatch(monkeypatch):
     )
 
     def gather(output, value, *, group):
-        assert value == ("discrete", False, None)
+        assert value == ("discrete", False, False, None)
         assert group is op.config.parallel.ep_group
-        output[:] = [value, ("contiguous", False, None)]
+        output[:] = [value, ("contiguous", False, False, None)]
 
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
     with pytest.raises(RuntimeError, match="must match on every"):
@@ -745,7 +746,7 @@ def test_prepare_training_exchanges_entry_error_on_bound_device(monkeypatch, loc
         assert group is op.ep_group
         assert entered_devices == [device]
         error = _backend._TrainingPreflightError("ValueError", "training device must be CUDA, got cpu")
-        mode = ("contiguous", False, None)
+        mode = ("contiguous", False, False, None)
         assert value == (error if local_failure else mode)
         output[:] = [error, mode]
 
@@ -1368,7 +1369,7 @@ def test_training_rejects_a_working_device_outside_the_bound_group(monkeypatch):
 
     def gather(output, value, *, group):
         assert isinstance(value, _backend._TrainingPreflightError)
-        output[:] = [value, ("contiguous", False, None)]
+        output[:] = [value, ("contiguous", False, False, None)]
 
     monkeypatch.setattr(torch.cuda, "device", device_context)
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
@@ -1394,7 +1395,7 @@ def test_training_agreement_rejects_different_effective_transport(monkeypatch):
             training_backward_tuning=MoeEpTuningConfig(token_back_mode="standalone_warps", input_dedup_mode="rank"),
         ),
     )
-    exchanges = iter((("contiguous", False, None), api_module._training_prepare_signature(peer)))
+    exchanges = iter((("contiguous", False, False, None), api_module._training_prepare_signature(peer)))
 
     def gather(output, value, *, group):
         assert group is op.ep_group

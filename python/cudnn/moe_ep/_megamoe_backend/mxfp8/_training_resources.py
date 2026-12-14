@@ -263,14 +263,6 @@ def build_training_workspace_requirements(
                 BufferRegion("combine.ends2", experts * torch.int32.itemsize, 16),
             )
         )
-    if forward.shared_expert is not None:
-        tokens, hidden = forward_config.max_tokens_per_rank, forward_config.hidden
-        local_regions.extend(
-            (
-                BufferRegion("shared_expert.scale", round_up(tokens, 128) * padded_mxfp8_scale_columns(hidden)),
-                BufferRegion("shared_expert.output", tokens * hidden * torch.bfloat16.itemsize),
-            )
-        )
     return WorkspaceRequirements(
         max_tokens_per_rank=forward_config.max_tokens_per_rank,
         symmetric_regions=tuple(symmetric_regions),
@@ -494,8 +486,6 @@ class Mxfp8TrainingExecutionViews:
     backward: PreparedResources | None
     forward_expert_size_snapshot: torch.Tensor
     wgrad_workspace: torch.Tensor | None = None
-    shared_scale: torch.Tensor | None = None
-    shared_output: torch.Tensor | None = None
 
 
 class _Mxfp8TrainingState:
@@ -899,6 +889,7 @@ class _Mxfp8TrainingState:
             preact = shared_shapes["shared_fc1_c"]
             payload = shared_shapes["shared_col_quant_data"]
             requirements.update(
+                shared_output=requirements["output"],
                 shared_fc1_preact=(preact, (preact[1], 1), torch.bfloat16, 128),
                 shared_fc1_a=(payload, (1, payload[0]), _DATA_DTYPE, 128),
                 shared_fc1_sfa=(shared_shapes["shared_col_quant_sf"], (1,), _SCALE_DTYPE, 128),
@@ -1004,13 +995,6 @@ class _Mxfp8TrainingState:
                     runtime=self._runtime,
                     workspace=self._phase_workspace(flat, self.backward_prepared.workspace_requirements, phase="backward"),
                 )
-            shared_scale = shared_output = None
-            if self.shared_enabled:
-                config = self.forward_prepared.config
-                shared_scale = _typed_view(
-                    flat.local["shared_expert.scale"], _SCALE_DTYPE, (round_up(config.max_tokens_per_rank, 128), padded_mxfp8_scale_columns(config.hidden))
-                )
-                shared_output = _typed_view(flat.local["shared_expert.output"], torch.bfloat16, (config.max_tokens_per_rank, config.hidden))
             return Mxfp8TrainingExecutionViews(
                 scratch=self._scratch_views(flat),
                 forward=PreparedResources(
@@ -1020,8 +1004,6 @@ class _Mxfp8TrainingState:
                 backward=backward,
                 forward_expert_size_snapshot=snapshot,
                 wgrad_workspace=wgrad_workspace,
-                shared_scale=shared_scale,
-                shared_output=shared_output,
             )
 
     def close(self) -> None:

@@ -142,6 +142,7 @@ def launch_training_forward(
     weights: MoeEpNativeForwardWeights | MoeEpNativeDiscreteForwardWeights,
     out: MoeEpTrainingForwardOutputs,
     shared_weights: MoeEpNativeForwardWeights | None = None,
+    shared_activation_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Launch one stateless forward over caller-owned outputs."""
 
@@ -157,6 +158,21 @@ def launch_training_forward(
         capacity=capacity,
         hidden=config.hidden,
     )
+    if shared_weights is not None:
+        from ..._validation import validate_training_non_aliasing
+
+        # Staging can overwrite symmetric storage even for external inputs.
+        validate_training_non_aliasing(
+            {
+                "forward_input": activation_data,
+                "forward_input_scale": activation_sf,
+                "shared_activation_scale": shared_activation_scale,
+                "out.shared_output": out.shared_output,
+                "out.shared_fc1_preact": out.shared_fc1_preact,
+                "out.shared_fc1_a": out.shared_fc1_a,
+                "out.shared_fc1_sfa": out.shared_fc1_sfa,
+            }
+        )
     _runtime_debug("training-forward.stage.begin")
     _stage_input(
         state,
@@ -217,7 +233,8 @@ def launch_training_forward(
     if shared_weights is not None:
         from ._shared_forward import launch_shared_forward
 
-        launch_shared_forward(state, execution, inputs, shared_weights, out)
+        assert shared_activation_scale is not None
+        launch_shared_forward(state, execution, inputs, shared_weights, shared_activation_scale, out)
     else:
         compiled = compile_or_get(
             prepared,
@@ -239,9 +256,6 @@ def launch_training_forward(
     state.apply_overflow(phase="forward")
 
     output = out.output[:token_count]
-    if execution.shared_output is not None:
-        # CUDA BF16 add uses FP32 arithmetic and rounds once to the output dtype.
-        torch.add(output, execution.shared_output[:token_count], out=output)
     _runtime_debug("training-forward.end")
     return output
 

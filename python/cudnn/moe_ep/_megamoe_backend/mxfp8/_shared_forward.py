@@ -65,21 +65,12 @@ def prepare_shared_forward(resolved: ResolvedMoeEpConfig, device: torch.device) 
     )
 
 
-def _stage_shared_scale(src: torch.Tensor, dst: torch.Tensor) -> None:
-    """Copy the transport's row scales into the shared GEMM's blocked atom view."""
-
-    rows, columns = src.shape
-    row_blocks, column_blocks = rows // 128, columns // 4
-    plain = src.view(torch.uint8).view(row_blocks, 4, 32, column_blocks, 4)
-    blocked = dst.view(torch.uint8).view(row_blocks, column_blocks, 32, 4, 4)
-    blocked.permute(0, 3, 2, 1, 4).copy_(plain)
-
-
 def launch_shared_forward(
     state: _Mxfp8TrainingState,
     execution: Mxfp8TrainingExecutionViews,
     inputs: Mxfp8LaunchInputs,
     shared_weights: MoeEpNativeForwardWeights,
+    shared_activation_scale: torch.Tensor,
     out: MoeEpTrainingForwardOutputs,
 ) -> None:
     import cuda.bindings.driver as cuda
@@ -92,10 +83,9 @@ def launch_shared_forward(
     addresses = (mapping.base_address, *offsets)
     stream = cuda.CUstream(execution.forward.runtime.current_stream().cuda_stream)
     weights = inputs.weights
-    assert execution.shared_scale is not None and execution.shared_output is not None
+    assert out.shared_output is not None
     assert out.shared_fc1_preact is not None and out.shared_fc1_a is not None and out.shared_fc1_sfa is not None
     assert inputs.fc1_c is not None and inputs.col_quant_data is not None and inputs.col_quant_sf is not None
-    _stage_shared_scale(inputs.activation_sf, execution.shared_scale)
     dynamic = (
         inputs.activation,
         inputs.activation_sf,
@@ -106,13 +96,13 @@ def launch_shared_forward(
         weights.fc2_weight,
         weights.fc2_weight_sf,
         inputs.activation,
-        execution.shared_scale,
+        shared_activation_scale,
         shared_weights.fc1.payload,
         shared_weights.fc1.scale,
         shared_weights.fc2.payload,
         shared_weights.fc2.scale,
         inputs.output_data,
-        execution.shared_output,
+        out.shared_output,
     )
     saved = (
         inputs.fc1_c,
