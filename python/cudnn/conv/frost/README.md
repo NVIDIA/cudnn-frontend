@@ -46,9 +46,10 @@ must fit signed 32-bit indexing.
 The direct kernels target SM100, SM103 and SM107. The register-MMA split-K
 kernel additionally targets SM90 and requires even output channels and at
 least one reduction tile per split. Native compiler and target checks run
-before importing any kernel. On SM90, default placement keeps cuDNN first for
+before importing any kernel. On SM90 and SM103, default placement keeps cuDNN first for
 every graph; the engine remains available through explicit engine/knob selection
-or autotune. SM103 is admitted without native local runs; GPU CI must qualify it.
+or autotune. SM103 is admitted without native local runs; native compile/execute
+evidence comes from the PR's FE GPU CI SM103 convolution lane.
 
 Explicit replay supplies `KERNEL_CFG` plus every tuning axis for that module.
 Only the following eleven combinations are admitted; other combinations of
@@ -75,6 +76,19 @@ requires even Co and at least SPLIT_K reduction tiles of sixteen elements.
 Leading placement is restricted to the preferred complete configuration inside
 the public training envelope: the size ranges above, eight-aligned Ci and equal
 spatial padding. Other supported declarations and alternate knobs trail cuDNN.
+
+Automatic recipe choice uses per-sample geometry, independent of N throughout
+the supported batch range. Placement evaluates the former total-work limits at
+the maximum supported batch of eight: Co below 128 and at most 8192 output
+elements per sample for 1x1/stride1/padding0, or 2048 otherwise. Legal shapes
+outside these measured regions remain available explicitly and through autotune.
+
+The knobs retain the declared convolution, suffix order and FP32 compute
+precision. Like ordinary graph FROST GEMM's `SPLIT_K_SLC`, they can reassociate
+FP32 sums, so choosing a different complete knob record can change output bits.
+Fixed-recipe repeatability and batch invariance do not promise byte equality
+across autotuned recipes or backend fallback plans. A caller needing identical
+bytes across plan retuning must retain the complete engine/knob record.
 
 Direct configurations use zero workspace. Split-K configurations reserve
 `4 * splits * N * Ho * Wo * Co` bytes, rounded to 128 bytes, in caller-provided
@@ -104,7 +118,7 @@ python benchmark/conv/frost/benchmark_small_dense.py \
 Timing uses external CUDA events in captured replay, with warm caches and
 512 MiB eviction outside the measured interval. All arms check numerical
 output and changed-input replay. `--sweep-configs` is restricted to the public
-training grid. On SM100/103/107, selection and placement use size rules fitted
+training grid. On SM100/107, selection and placement use size rules fitted
 on that grid; only the preferred measured configuration can lead cuDNN. Other candidates
 and unqualified regions trail, retaining backend fallback.
 

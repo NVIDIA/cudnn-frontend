@@ -647,9 +647,15 @@ for replay, batch-invariance, and stress-test results.
   determinism switch. FP16/BF16 forward supports the ordered optional bias,
   residual and ReLU suffix with FP32 intermediates. Replay and batch comparisons
   pin the same configuration; different reduction configurations need not return
-  identical bytes. Automatic selection may change configuration with batch size.
-  On SM90, default placement leaves cuDNN first; select this engine explicitly
-  or through autotune to use its tested MMA configurations.
+  identical bytes. Recipe selection and placement use per-sample geometry and
+  are independent of N within the supported batch range. Retuning may change
+  FP32 reduction association, as with ordinary graph GEMM split-K; retain the
+  complete engine/knob record when comparing bytes across plan rebuilds.
+  On SM90 and SM103, default placement leaves cuDNN first. SM90's MMA
+  configurations remain available explicitly or through autotune; SM103 has
+  no native local qualification. SM103 native compile/execute evidence is
+  supplied by the PR's FE GPU CI SM103 convolution lane; it remains unverified
+  until that lane passes.
   The engine's geometry, compiler, alignment and workspace requirements apply.
   Backward/dgrad/wgrad are unsupported; fallback plans are outside this contract.
 - Linear attention: select the FROST plan with `batch_invariant=True`.
