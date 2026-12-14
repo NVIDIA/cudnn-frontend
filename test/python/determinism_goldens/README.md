@@ -9,7 +9,7 @@ This report holds test coverage, measured results, and failure diagnostics.
 `sdpa/frost/test_sdpa_bwd_dsl_sm120.py::test_sdpa_bwd_dsl_sm120_deterministic_bitwise` runs `pygraph.sdpa_backward` with
 `use_deterministic_algorithm` on the pinned fused body (`sdpa_bwd_sm120_f16_fused`), FP16, B=2, H=4, S=1024, at D64 and
 D128, dense, causal and causal + left window 127, with `attn_scale = 1/sqrt(D)`, and causal with `attn_scale = -0.75/sqrt(D)`
-(the scale-before-mask variant). dQ, dK and dV bytes replay over three fresh graph runs. In the negative-scale cases batch 0's
+(the mask-after-exp2 variant). dQ, dK and dV bytes replay over three fresh graph runs. In the negative-scale cases batch 0's
 dQ, dK and dV bytes are also unchanged when batch 1's dO is redrawn. The FP32 reference for the negative scale under each
 mask (top-left causal, bottom-right causal + window, padding, causal + bias) is
 `test_sdpa_bwd_dsl_sm120_negative_scale_masked`.

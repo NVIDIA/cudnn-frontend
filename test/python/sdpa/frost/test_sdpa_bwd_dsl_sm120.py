@@ -1276,7 +1276,7 @@ def _run_bitwise_case(
 @torch_fork_set_rng(seed=13)
 def test_sdpa_bwd_dsl_sm120_deterministic_bitwise(head_dim: int, mask: str):
     """Repeated deterministic runs are bitwise identical (dQ relay ordering); a negative attn_scale compiles the
-    scale-before-mask variant."""
+    mask-after-exp2 variant."""
 
     negative = mask == "causal_negative_scale"
     _run_bitwise_case(
