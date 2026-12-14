@@ -66,3 +66,46 @@ def widen_loop(
         tile_sched.advance_to_next_work()
         work_tile = tile_sched.get_current_work()
     a_producer.tail()
+
+
+@cute.jit
+def widen_loop_tmem(
+    k_tile_cnt: cutlass.Int32,
+    tile_sched,
+    land_consumer,
+    a_producer,
+    sLand: cute.Tensor,
+    tA: cute.Tensor,
+    thr_copy,
+    tiled_copy,
+    row,
+    chunks=1,
+):
+    """The TMEM variant of ``widen_loop``: each landed BF16 stage is widened in registers and stored with ``tcgen05.st`` into
+    the TMEM A stage ``a_producer`` hands out, which the MMA reads in place of an smem stage. ``tA``: the TMEM ring as
+    (lane = tile row, column = K element, stage); a thread stores the lane its warp may address, tile row ``row``, its K elements in order."""
+    bk = cute.size(sLand, mode=[1])
+    # the register side of the store: this thread's row, its bk elements in K order (the TMEM side spans the warp's lanes)
+    frag = thr_copy.partition_S(cute.make_identity_tensor((cute.size(tA, mode=[0]), bk))).shape
+    work_tile = tile_sched.initial_work_tile_info()
+    while work_tile.is_valid_tile:
+        for _ in cutlass.range(0, chunks * k_tile_cnt, 1, unroll=1):
+            landed = land_consumer.wait_and_advance()
+            handle = a_producer.acquire_and_advance()
+            dst = thr_copy.partition_D(tA[(None, None, handle.index)])
+            stage = sLand[(None, None, landed.index)]
+            narrow = cute.make_rmem_tensor(frag, cutlass.BFloat16)
+            # the landing stage is 64-byte swizzled: 16-byte chunk j of a row sits at chunk j ^ ((row >> 1) & 3)
+            for j in cutlass.range_constexpr(bk // 8):
+                src = cute.make_tensor((stage.iterator + row * bk + ((j ^ ((row >> 1) & 3)) * 8)).align(16), cute.make_layout(8))
+                dst8 = cute.make_tensor(narrow.iterator + j * 8, cute.make_layout(8))
+                cute.autovec_copy(src, dst8)
+            wide = cute.make_rmem_tensor(frag, Float32)
+            wide.store(narrow.load().to(Float32))
+            landed.release()  # the stage is consumed into registers: the TMA may refill it
+            cute.copy(tiled_copy, wide, dst)
+            cute.arch.fence_view_async_tmem_store()  # the tcgen05.st complete before the MMA is signalled
+            handle.commit()
+        tile_sched.advance_to_next_work()
+        work_tile = tile_sched.get_current_work()
+    a_producer.tail()

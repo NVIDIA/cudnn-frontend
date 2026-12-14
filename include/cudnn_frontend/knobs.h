@@ -105,6 +105,9 @@ enum class KnobType_t : int64_t {
     // The engine chooses the SPLIT_KV count at execute from the live sizes (1); SPLIT_KV then only marks the
     // split path. 0 (or absent): SPLIT_KV is the count, as recorded.
     SPLIT_KV_RUNTIME = 1012,
+    // Where a narrower activation is widened to the MMA's input type: 0 a cast pass into the workspace, 1 converter
+    // warps into shared memory, 2 converter warps into tensor memory. The same bits either way.
+    A_WIDEN = 1013,
     // Knobs are performance-only: a plan must compute the same function
     // whichever knob values it runs with, so an autotuner may pick any of
     // them. Anything that changes numerics (e.g. a reduced-precision softmax

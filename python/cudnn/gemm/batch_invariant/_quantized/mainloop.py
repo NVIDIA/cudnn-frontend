@@ -46,7 +46,10 @@ def mma_fold(
             for j in cutlass.range_constexpr(lowering.inner):
                 tiled_mma.set(tcgen05.Field.ACCUMULATE, lowering.accumulate(k_tile, j))  # off on the fold's first step only
                 crd = (None, None, j, handle.index)
-                cute.gemm(tiled_mma, tCtAcc, tCrA[crd], tCrB[crd], tCtAcc)  # one fold step
+                a_crd = crd
+                if cutlass.const_expr(a_consumer is not None):
+                    a_crd = (None, None, j, a_handle.index)  # the widened A ring's own stage
+                cute.gemm(tiled_mma, tCtAcc, tCrA[a_crd], tCrB[crd], tCtAcc)  # one fold step
             handle.release()
             if cutlass.const_expr(a_consumer is not None):
                 a_handle.release()

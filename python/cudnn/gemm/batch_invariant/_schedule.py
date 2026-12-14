@@ -14,7 +14,7 @@ from cudnn._device import device_info, execution_context
 
 from ._formats import FP8_BLOCKSCALE_FMTS, MX_MIXED_FMTS, chunk_unit
 from ._heuristic import DECODE_M, PART_TABLE, TOKEN_BOX_ROWS, decode_sane, estimate_cycles
-from ._knobs import CLUSTER_K_DENSE, CLUSTERS, Knobs, can_implement, knob_product, widen_ok
+from ._knobs import CLUSTER_K_DENSE, CLUSTERS, Knobs, can_implement, knob_product, widen_ok, widen_tmem_ok
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +39,11 @@ TF32_CHAIN_MAX_N = 2048
 # and from TF32_WIDEN_KERNEL_NARROW_M rows on weights up to TF32_WIDEN_KERNEL_NARROW_N columns
 TF32_WIDEN_KERNEL_MAX_N = 2048
 TF32_WIDEN_KERNEL_DECODE_M = 32
+# from this many rows (TF32_WIDEN_TMEM_WIDE_MIN_M on weights from TF32_WIDEN_TMEM_WIDE_N columns) a BF16 activation is widened
+# into tensor memory where a placement allows it; below, a narrow grid of its 128-row tiles leaves SMs idle
+TF32_WIDEN_TMEM_MIN_M = 384
+TF32_WIDEN_TMEM_WIDE_N = 1024
+TF32_WIDEN_TMEM_WIDE_MIN_M = 256
 TF32_WIDEN_KERNEL_NARROW_N = 256
 TF32_WIDEN_KERNEL_NARROW_M = 1024
 # bytes of weight per smem stage the widened decode placement aims at: below it the per-stage hand-off, not the stream, paces a CTA
@@ -100,8 +105,9 @@ class Geometry:
     knobs: Knobs
     total_clusters: int
     resident_clusters: int
-    #: tf32 with a BF16 activation: "kernel" (converter warps widen it in shared memory) or "prepass" (a cast kernel widens
-    #: it into the workspace and the GEMM reads FP32); "" otherwise. Both read the same values, so the bits are the same.
+    #: tf32 with a BF16 activation: "kernel" (converter warps widen it in shared memory), "tmem" (converter warps widen it
+    #: into tensor memory, which the MMA reads as A) or "prepass" (a cast kernel widens it into the workspace and the GEMM
+    #: reads FP32); "" otherwise. All read the same values, so the bits are the same.
     widen: str = ""
     b_prefetch_tiles: int = 0  # the bf16 kernel's early release and weight L2 prefetch (BlockGemm.b_prefetch_tiles)
 
@@ -189,12 +195,24 @@ def _widened_decode(candidates, m, n, chunks, sm_count):
     return next(c for c in pool if (c.k_block or 32) == kb)
 
 
-def _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity, widen_a=False):
-    candidates = [knobs for knobs in knob_product(cta_chunks=chunks > 1, in_fmt=fmt) if can_implement(knobs, m, n, k, b_major, chunks, fmt)]
+def _tf32_candidates(m, n, k, b_major, chunks, widen):
+    """The tf32 records that can run the widen ``widen`` ("" for an FP32 activation or the cast pass)."""
+    candidates = [knobs for knobs in knob_product(cta_chunks=chunks > 1, in_fmt="tf32") if can_implement(knobs, m, n, k, b_major, chunks, "tf32")]
+    if widen == "tmem":
+        return [c for c in candidates if widen_tmem_ok(c, k, b_major, chunks)]
+    if widen == "kernel":
+        return [c for c in candidates if widen_ok(c, k, b_major, chunks)]
+    return [c for c in candidates if not c.k_block]
+
+
+def _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity, widen=""):
+    widen_a = widen == "kernel"
     if fmt == "tf32":
-        candidates = [c for c in candidates if widen_ok(c, k, b_major, chunks)] if widen_a else [c for c in candidates if not c.k_block]
+        candidates = _tf32_candidates(m, n, k, b_major, chunks, widen)
         if widen_a:
             candidates = [c for c in candidates if c.cluster_k <= TF32_DECODE_MAX_CLUSTER_K or _ctas(m, n, c) <= sm_count // 2] or candidates
+    else:
+        candidates = [knobs for knobs in knob_product(cta_chunks=chunks > 1, in_fmt=fmt) if can_implement(knobs, m, n, k, b_major, chunks, fmt)]
     if not candidates:
         raise NotImplementedError(f"no batch_invariant_gemm placement for {(m, n, k)} in {fmt}, layout {b_major}, chunks {chunks}")
     if widen_a and m <= TF32_WIDEN_KERNEL_DECODE_M:
@@ -217,25 +235,37 @@ def _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity, widen_a=F
     return min(guarded or candidates, key=lambda knobs: estimate_cycles(knobs, m, n, k, chunks, fmt, part, sm_count, capacity, l2, partials))
 
 
-def select_schedule(m, n, k, b_major, device, *, in_fmt="bf16", batch=1, widen_a=False):
+def select_schedule(m, n, k, b_major, device, *, in_fmt="bf16", batch=1, widen_a=False, widen=None):
     """Select the instruction, chunk fold, persistent tile order and grid for a graph plan. ``widen_a``: the tf32 class with
     a BF16 activation; ``Geometry.widen`` says where it is widened. The chunk count is the FP32 activation's, so both give
-    the same bits."""
+    the same bits. ``widen``: place the widen there instead of where the cost model would (the A_WIDEN knob); a choice the
+    shape cannot take raises NotImplementedError."""
+    if widen is not None and not widen_a:
+        raise NotImplementedError("batch_invariant_gemm: A_WIDEN applies to an FP32 weight with a BF16 activation only")
     if min(m, n, k, batch) <= 0 or max(m, n, k, batch) >= 2**31:
         raise NotImplementedError("batch_invariant_gemm requires positive int32 dimensions")
     part, sm_count, l2, capacity = _hardware(device)
-    return _schedule_for_profile(m, n, k, b_major, in_fmt, batch, part, sm_count, l2, tuple(sorted(capacity.items())), widen_a)
+    return _schedule_for_profile(m, n, k, b_major, in_fmt, batch, part, sm_count, l2, tuple(sorted(capacity.items())), widen_a, widen)
+
+
+def _place_widen(m, n, k, b_major, chunks, sm_count):
+    """Where the cost model widens a BF16 activation (the bits do not depend on it)."""
+    min_m = TF32_WIDEN_TMEM_WIDE_MIN_M if n >= TF32_WIDEN_TMEM_WIDE_N else TF32_WIDEN_TMEM_MIN_M
+    if m >= min_m and _tf32_candidates(m, n, k, b_major, chunks, "tmem"):
+        return "tmem"
+    return "kernel" if widen_in_kernel(m, n, chunks, sm_count) else "prepass"
 
 
 @lru_cache(maxsize=4096)
-def _schedule_for_profile(m, n, k, b_major, in_fmt, batch, part, sm_count, l2, capacities, widen_a=False):
+def _schedule_for_profile(m, n, k, b_major, in_fmt, batch, part, sm_count, l2, capacities, widen_a=False, widen=None):
     # Key the placement by queried hardware facts so a plan built with nominal occupancy
     # does not mask a subsequent successful occupancy query.
     capacity = dict(capacities)
     fmt = _instruction_format(in_fmt, n, k, part.family)
     chunks = chunks_for(n, k, fmt)
-    widen = ("kernel" if widen_in_kernel(m, n, chunks, sm_count) else "prepass") if widen_a else ""
-    knobs = _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity, widen == "kernel")
+    if widen is None:
+        widen = _place_widen(m, n, k, b_major, chunks, sm_count) if widen_a else ""
+    knobs = _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity, widen)
     pm, pn = (n, m) if knobs.swap_ab else (m, n)
     cm, cn = knobs.cluster_shape_mn
     rows, cols = knobs.cta_tile_mn

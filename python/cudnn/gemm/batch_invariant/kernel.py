@@ -82,7 +82,7 @@ class _Gemm:
         self.in_fmt = in_fmt
         self.in_dt = TFloat32 if in_fmt == "tf32" else BFloat16
         self.a_widen = widen == "prepass"  # tf32 with a BF16 activation: widen it into the workspace first
-        self.a_dt = BFloat16 if widen == "kernel" else self.in_dt  # ... or in the kernel
+        self.a_dt = BFloat16 if widen in ("kernel", "tmem") else self.in_dt  # ... or in the kernel (into smem or TMEM)
         self.pdl = pdl
         self.b_major = b_major
         self.chunks = chunks
@@ -97,8 +97,9 @@ class _Gemm:
             cta_chunks=knobs.cta_chunks,
             enable_pdl=pdl,
             a_box_rows=a_box_rows,
-            widen_a=widen == "kernel",
+            widen_a=widen in ("kernel", "tmem"),
             b_prefetch_tiles=b_prefetch_tiles,
+            widen_tmem=widen == "tmem",
         )
 
     @cute.jit
@@ -178,8 +179,8 @@ class _Compiled:
         self.launch(a, b, out, bias or 0, workspace or 0, *self.args, cuda.CUstream(stream))
 
 
-def build(m, n, k, lda, b_major, bias, device, out_fmt="bf16", in_fmt="bf16", a_widen=False):
-    """``a_widen``: tf32 with a BF16 activation; the schedule places the widen (``Geometry.widen``)."""
+def build(m, n, k, lda, b_major, bias, device, out_fmt="bf16", in_fmt="bf16", a_widen=False, widen=None):
+    """``a_widen``: tf32 with a BF16 activation; the schedule places the widen (``Geometry.widen``), or ``widen`` does."""
     if device_info(device).compute_capability == (9, 0):
         if in_fmt != "bf16":
             raise NotImplementedError("batch_invariant_gemm on SM90 supports BF16 matmul only")
@@ -188,11 +189,12 @@ def build(m, n, k, lda, b_major, bias, device, out_fmt="bf16", in_fmt="bf16", a_
 
         cfg = sm90_schedule(m, n, k, device)
         return build_sm90(m, n, k, lda, b_major, bias, cfg.chunks, cfg.tile, cfg.max_active_clusters, device, out_fmt)
-    cfg = select_schedule(m, n, k, b_major, device, in_fmt=in_fmt, widen_a=a_widen)
+    cfg = select_schedule(m, n, k, b_major, device, in_fmt=in_fmt, widen_a=a_widen, widen=widen)
     widen = cfg.widen
     knobs, chunks = cfg.knobs, cfg.chunks
     pdl = graph_pdl_default()
-    a_rows = _a_box_rows(m, knobs, widen == "kernel")
+    # the TMEM widen stores every one of the CTA's 128 lanes: its landing box is the full tile
+    a_rows = 0 if widen == "tmem" else _a_box_rows(m, knobs, widen == "kernel")
     b_prefetch = cfg.b_prefetch_tiles if pdl else 0
     with device_context(device):
         launch = compile_cached(

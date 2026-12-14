@@ -219,6 +219,25 @@ def widen_ok(knobs: Knobs, K: int, b_major: str, chunks: int) -> bool:
     return not knobs.use_2cta_instrs and knobs.cluster_shape_mn == (1, 1) and b_major == "k" and Kc % 8 == 0 and (not knobs.k_block or Kc % knobs.k_block == 0)
 
 
+def widen_tmem_ok(knobs: Knobs, K: int, b_major: str, chunks: int) -> bool:
+    """The TMEM widen: each CTA lands its own 128 BF16 rows (the 2-CTA instruction's pair covers a 256-row tile) and the
+    converter stores them widened into tensor memory, which the MMA reads as A. One 64-byte landing row per k-tile (the
+    default 32-wide one), no multicast cluster, and room in the 512 tensor-memory columns for two accumulator stages (three
+    with the in-CTA fold) beside two 32-column A stages. A single accumulator serializes the epilogue with the mainloop,
+    which the cost model does not price."""
+    group = 2 if knobs.use_2cta_instrs else 1
+    return (
+        b_major == "k"
+        and (K // chunks) % 8 == 0
+        and not knobs.k_block
+        and not knobs.swap_ab
+        and knobs.cluster_k == 1
+        and knobs.tile_m == 128 * group
+        and knobs.cluster_shape_mn == (group, 1)
+        and (3 if knobs.cta_chunks else 2) * knobs.tile_n + 2 * 32 <= 512
+    )
+
+
 def can_implement(
     knobs: Knobs,
     M: int,
