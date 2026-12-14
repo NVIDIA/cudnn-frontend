@@ -285,10 +285,101 @@ def test_nvfp4_megamoe_forward_cuda_graph_clamp_and_zero_sync():
         assert F.cosine_similarity(y_graph.float().reshape(-1), ref.reshape(-1), dim=0).item() > 0.96
 
 
-def test_nvfp4_megamoe_forward_config_validation():
+def test_nvfp4_megamoe_forward_config_validation(monkeypatch):
     with pytest.raises(ValueError, match="nvfp4_fused_forward"):
         MoeEpDataPathConfig(compute_format=MoeFormat.MXFP8, nvfp4_fused_forward=True)
     with pytest.raises(ValueError, match="fc1_ring_slots"):
         MoeEpDataPathConfig(compute_format=MoeFormat.MXFP8, fc1_ring_slots=4)
+    with pytest.raises(ValueError, match="fc1_ring_slots"):
+        MoeEpDataPathConfig(compute_format=MoeFormat.NVFP4, nvfp4_fused_forward=False, fc1_ring_slots=4)
     with pytest.raises(ValueError, match="recompute_fc1"):
         MoeEpDataPathConfig(compute_format=MoeFormat.NVFP4, nvfp4_fused_forward=False, recompute_fc1=True)
+
+    # Logical forward weights must reject non-K-packed (axis=1) or mismatched-device FC2 at construction
+    from cudnn.moe_ep import BlockScaledTensor, MoeEpNvfp4ForwardWeights
+
+    e, h, i = 2, 256, 256
+    fc1_ok = BlockScaledTensor(
+        torch.zeros((e, 2 * i, h // 2), dtype=torch.uint8),
+        torch.ones((e, 2 * i, h // 16), dtype=torch.float8_e4m3fn),
+        MoeFormat.NVFP4,
+        (e, 2 * i, h),
+        axis=2,
+    )
+    fc2_axis1 = BlockScaledTensor(
+        torch.zeros((e, h // 2, i), dtype=torch.uint8),
+        torch.ones((e, h // 16, i), dtype=torch.float8_e4m3fn),
+        MoeFormat.NVFP4,
+        (e, h, i),
+        axis=1,
+    )
+    fc2_meta = BlockScaledTensor(
+        torch.empty((e, h, i // 2), dtype=torch.uint8, device="meta"),
+        torch.empty((e, h, i // 16), dtype=torch.float8_e4m3fn, device="meta"),
+        MoeFormat.NVFP4,
+        (e, h, i),
+        axis=2,
+    )
+    ones_1 = torch.ones((1,), dtype=torch.float32)
+    ones_e = torch.ones((e,), dtype=torch.float32)
+    with pytest.raises(ValueError, match="axis=2"):
+        MoeEpNvfp4ForwardWeights(fc1_ok, fc2_axis1, ones_1, ones_e, ones_e, ones_e)
+    with pytest.raises(ValueError, match="one device"):
+        MoeEpNvfp4ForwardWeights(fc1_ok, fc2_meta, ones_1, ones_e, ones_e, ones_e)
+
+    # Rule 7: pre-import DSL floor and SM107 CUDA 13.4 compiler floor must decline cleanly
+    import cudnn.moe_ep._nvfp4_compat as compat_mod
+
+    with monkeypatch.context() as mp:
+        mp.setattr(compat_mod, "cutedsl_requirement_error", lambda *a, **kw: "CuTe DSL >= 4.7.0 required")
+        with pytest.raises(ImportError, match="4.7.0"):
+            compat_mod.require_nvfp4_cutedsl("Blackwell NVFP4 MoE forward", None)
+    with monkeypatch.context() as mp:
+        mp.setattr(compat_mod, "cutedsl_requirement_error", lambda *a, **kw: None)
+        mp.setattr(compat_mod, "cutedsl_arch_requirement_error", lambda cc: None)
+        mp.setattr(torch.cuda, "get_device_capability", lambda dev: (10, 7))
+        mp.setattr(compat_mod, "_dsl_compiler_version", lambda: (12, 9))
+        with pytest.raises(RuntimeError, match="CUDA 13.4"):
+            compat_mod.require_nvfp4_cutedsl("Blackwell NVFP4 MoE forward", torch.device("cuda:0"))
+
+    # Malformed env override must fail inside preflight before collectives
+    with monkeypatch.context() as mp:
+        mp.setenv("CUDNN_NVFP4_FUSED_GATHER_CLUSTERS", "")
+        with pytest.raises(ValueError):
+            compat_mod.parse_fused_forward_env_overrides()
+
+
+def test_nvfp4_megamoe_fast_route_table_leader_handoff_parity():
+    """Verify FastRouteTable histogram and scatter match stable reference when expert leader lane switches across 32-slot chunks."""
+    _require_sm100()
+    from cuda.bindings import driver as cuda_drv
+    from cudnn.moe_ep._nvfp4_fused import FastRouteTable, route_table
+
+    t, k, e, i = 2048, 1, 2, 256
+    rows = ((t * k + e * 256 + 255) // 256) * 256
+    ids = torch.ones((t, k), dtype=torch.int32, device="cuda")
+    # Route only slots 0 and 33 to expert 0: within the 64-slot chunk, leadership switches from lane 0 to lane 1.
+    ids[0, 0] = 0
+    ids[33, 0] = 0
+
+    peer_buf = ids.contiguous()
+    peer_bases = torch.tensor([peer_buf.data_ptr()], dtype=torch.int64, device="cuda")
+    frt = FastRouteTable(1, 0, t, k, 0, e, rows, 0, i, torch.device("cuda"), zero_saved=False)
+    rec = MoeEpTrainingForwardOutputs(
+        route_slots=torch.full((rows,), -99, dtype=torch.int64, device="cuda"),
+        valid_route_counts=torch.empty((e,), dtype=torch.int64, device="cuda"),
+        expert_offsets=torch.empty((e,), dtype=torch.int64, device="cuda"),
+    )
+    inverse = torch.empty((t * k + 1,), dtype=torch.int32, device="cuda")
+
+    frt.run(peer_bases, rec, inverse, cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream))
+    torch.cuda.synchronize()
+
+    ref_slots, ref_counts, ref_ends = route_table(ids, 0, e, rows)
+    torch.testing.assert_close(rec.valid_route_counts, ref_counts, atol=0, rtol=0)
+    torch.testing.assert_close(rec.expert_offsets, ref_ends, atol=0, rtol=0)
+    torch.testing.assert_close(rec.route_slots, ref_slots, atol=0, rtol=0)
+    assert rec.valid_route_counts.tolist() == [2, 2046]
+    assert rec.expert_offsets.tolist() == [256, 2304]
+    assert rec.route_slots[:2].tolist() == [0, 33]
+    assert inverse[0].item() == 0 and inverse[33].item() == 1

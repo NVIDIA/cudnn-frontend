@@ -511,6 +511,7 @@ class FastRouteTable:
             intra_rank = cute.arch.popc(peer_mask & lane_mask)
             if valid and intra_rank == cutlass.Int32(0):
                 smem[wbase + e_key] = smem[wbase + e_key] + cute.arch.popc(peer_mask)
+            cute.arch.sync_warp()
             base += 32
         cute.arch.sync_warp()
         i = lane
@@ -610,6 +611,7 @@ class FastRouteTable:
             if valid:
                 route_slots[pos] = slot.to(cutlass.Int64)
                 inverse[slot] = pos
+            cute.arch.sync_warp()
             base += 32
 
         # Fill disjoint per-expert padding tails (route_slots=-1, saved_a/sfa=0) and trailing rows.
@@ -683,24 +685,40 @@ class FusedForward:
             raise ValueError("fused NVFP4 forward requires H and I divisible by 128 and top_k <= 16")
         with torch.cuda.device(dev):
             max_clusters = int(cutlass.utils.HardwareInfo().get_max_active_clusters(2))
+        from . import _backend
+        from ._nvfp4_compat import parse_fused_forward_env_overrides
+
         gather_bytes = self.ep * t * (h // 2 + h // 16)
         if self.ep > 1 and max_clusters >= 16:
             high_gather = gather_bytes >= 256 * 1024 * 1024 or (gather_bytes >= 120 * 1024 * 1024 and k * i <= 16384)
             default_gather_clusters = 3 if high_gather else 2
         else:
             default_gather_clusters = 0
-        self.gather_clusters = int(os.environ.get("CUDNN_NVFP4_FUSED_GATHER_CLUSTERS", default_gather_clusters))
-        self.gather_clusters = max(0, min(self.gather_clusters, max_clusters - 1))
+        parse_error = None
+        env_cfg: dict[str, object] = {}
+        try:
+            env_cfg = parse_fused_forward_env_overrides(default_gather_clusters=default_gather_clusters, default_ring_slots=state.path.fc1_ring_slots)
+            gc_val = max(0, min(int(env_cfg["gather_clusters"]), max_clusters - 1))
+        except BaseException as exc:
+            parse_error = exc
+            gc_val = 0
         if self.ep > 1:
-            peer_gc = [None] * self.ep
-            dist.all_gather_object(peer_gc, self.gather_clusters, group=self.group)
+            peer_gc = _backend.gather_training_preflight(
+                state.resolved,
+                (gc_val, bool(env_cfg.get("combine_dedup", False))),
+                device=dev,
+                stage="NVFP4 fused forward env",
+                error=parse_error,
+            )
             if len(set(peer_gc)) != 1:
-                raise ValueError(f"CUDNN_NVFP4_FUSED_GATHER_CLUSTERS must match across all EP ranks to keep collective barriers symmetric; got {peer_gc}")
+                raise ValueError(f"CUDNN_NVFP4_FUSED_GATHER_CLUSTERS / COMBINE_DEDUP must match across all EP ranks; got {peer_gc}")
+        elif parse_error is not None:
+            raise parse_error
+        self.gather_clusters = gc_val
         launch_clusters = max_clusters - self.gather_clusters
         mma_n = 128 if t <= 1024 else 256
         mma_tiler_mnk = (256, mma_n, 256)
-        dedup_env = os.environ.get("CUDNN_NVFP4_FUSED_COMBINE_DEDUP", "0").strip().lower()
-        self.combine_dedup = dedup_env in ("1", "true", "on") and self.ep > 1 and mma_n == 256
+        self.combine_dedup = bool(env_cfg["combine_dedup"]) and self.ep > 1 and mma_n == 256
         self.out_align = 32 if self.combine_dedup else 16
 
         blocks_fc1 = ceil_div(2 * i, 256)
@@ -711,15 +729,13 @@ class FusedForward:
             launch_cluster_cnt_merge_as_preferred=launch_clusters,
         )
         self.recompute_fc1 = bool(state.path.recompute_fc1)
-        hint_env = os.environ.get("CUDNN_NVFP4_FUSED_HINT")
-        if hint_env is None:
-            phase_hint = None if self.recompute_fc1 else max(2, min_hint)
-        elif hint_env.strip() == "":
-            phase_hint = None
+        hint_parsed = env_cfg["hint"]
+        if hint_parsed is None:
+            phase_hint = None if (self.recompute_fc1 or "CUDNN_NVFP4_FUSED_HINT" in os.environ) else max(2, min_hint)
         else:
-            phase_hint = max(int(hint_env), min_hint)
+            phase_hint = max(int(hint_parsed), min_hint)
 
-        requested_ring = int(os.environ.get("CUDNN_NVFP4_FUSED_RING_BLOCKS", state.path.fc1_ring_slots))
+        requested_ring = int(env_cfg["ring_blocks"])
         ring_token_blocks = None
         if requested_ring > 0:
             eff_hint = min_hint if phase_hint is None else phase_hint
@@ -1053,16 +1069,11 @@ class Nvfp4ForwardState:
     weight_storage_mode = "contiguous"
 
     def __init__(self, resolved, device):
-        from cudnn.frost.buffers import cutedsl_requirement_error
         from ._config import MoeEpFc1WeightLayout, _required_padded_rows
+        from ._nvfp4_compat import require_nvfp4_cutedsl
         from ._types import MoeEpNativeWeightStorageMode, MoeFormat
 
-        error = cutedsl_requirement_error("Blackwell NVFP4 MoE forward")
-        if error:
-            raise RuntimeError(error)
-        major, minor = torch.cuda.get_device_capability(device)
-        if major != 10:
-            raise NotImplementedError(f"NVFP4 MegaMoE 2CTA kernel requires SM100-family (compute capability 10.x); found SM{major}{minor}")
+        require_nvfp4_cutedsl("Blackwell NVFP4 MoE forward", device)
         config = resolved.public_config
         self.path = config.data_path
         self.topology = resolved.topology
@@ -1154,8 +1165,10 @@ class Nvfp4ForwardState:
                     f"do not match prepared plan (E_local={e_exp}, H={h_exp}, I={i_exp})"
                 )
         else:
-            if weights.fc1.device != self.device:
-                raise ValueError(f"NVFP4 forward weights reside on {weights.fc1.device}, expected {self.device}")
+            if weights.fc1.device != self.device or weights.fc2.device != self.device:
+                raise ValueError(f"NVFP4 forward weights reside on {weights.fc1.device} / {weights.fc2.device}, expected {self.device}")
+            if weights.fc1.format is not MoeFormat.NVFP4 or weights.fc2.format is not MoeFormat.NVFP4 or weights.fc1.axis != 2 or weights.fc2.axis != 2:
+                raise ValueError("NVFP4 forward weights must use MoeFormat.NVFP4 with K-axis (axis=2) packing")
             if tuple(weights.fc1.shape) != (e_exp, 2 * i_exp, h_exp) or tuple(weights.fc2.shape) != (e_exp, h_exp, i_exp):
                 raise ValueError(
                     f"NVFP4 forward weight shapes {tuple(weights.fc1.shape)} / {tuple(weights.fc2.shape)} "

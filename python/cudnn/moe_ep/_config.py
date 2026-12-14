@@ -119,6 +119,8 @@ class MoeEpDataPathConfig:
             raise ValueError("the native FC1 ring executes inside the overlapped MegaMoE kernel")
         if self.fc1_ring_slots and self.compute_format is not MoeFormat.NVFP4:
             raise ValueError("fc1_ring_slots requires compute_format=MoeFormat.NVFP4")
+        if self.fc1_ring_slots and not self.nvfp4_fused_forward:
+            raise ValueError("fc1_ring_slots requires nvfp4_fused_forward=True")
         if type(self.recompute_fc1) is not bool:
             raise TypeError("recompute_fc1 must be a bool")
         if self.recompute_fc1 and not self.nvfp4_fused_forward:

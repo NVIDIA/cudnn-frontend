@@ -354,16 +354,26 @@ class MoeEpNvfp4ForwardWeights:
     fc2_alpha: torch.Tensor
 
     def __post_init__(self):
+        if not isinstance(self.fc1, BlockScaledTensor) or not isinstance(self.fc2, BlockScaledTensor):
+            raise TypeError("fc1 and fc2 must be BlockScaledTensor instances")
+        if self.fc1.format is not MoeFormat.NVFP4 or self.fc2.format is not MoeFormat.NVFP4:
+            raise ValueError("MoeEpNvfp4ForwardWeights requires MoeFormat.NVFP4 matrices")
+        if len(self.fc1.shape) != 3 or len(self.fc2.shape) != 3 or self.fc1.axis != 2 or self.fc2.axis != 2:
+            raise ValueError("MoeEpNvfp4ForwardWeights requires 3D K-packed (axis=2) NVFP4 matrices")
+        if self.fc2.device != self.fc1.device:
+            raise ValueError(f"FC1 ({self.fc1.device}) and FC2 ({self.fc2.device}) NVFP4 weights must reside on one device")
         experts, gateup, hidden = self.fc1.shape
         if gateup % 2 or self.fc2.shape != (experts, hidden, gateup // 2):
             raise ValueError("inconsistent FC1 and FC2 NVFP4 weight geometry")
-        capturing = torch.cuda.is_current_stream_capturing() if self.fc1.device.type == "cuda" else False
         for name in ("input_norm", "fc1_norm_const", "fc31_alpha", "fc2_alpha"):
             value = getattr(self, name)
             if value.dtype != torch.float32 or value.device != self.fc1.device or (value.numel() != 1 if name == "input_norm" else value.shape != (experts,)):
                 raise ValueError(f"invalid checkpoint scale {name}")
-            if not capturing and not bool((torch.isfinite(value) & (value > 0)).all()):
+            if self.fc1.device.type != "cuda" and not bool((torch.isfinite(value) & (value > 0)).all()):
                 raise ValueError(f"{name} must contain finite positive checkpoint scales")
+        if self.fc1.device.type == "cuda":
+            combined = torch.cat((self.input_norm.reshape(1), self.fc1_norm_const, self.fc31_alpha, self.fc2_alpha))
+            torch._assert_async((torch.isfinite(combined) & (combined > 0)).all(), "NVFP4 checkpoint scales must contain finite positive values")
 
     @classmethod
     def from_trtllm(cls, view, input_norm, *, input_channel_scale):
@@ -439,13 +449,11 @@ class MoeEpNvfp4FusedForwardWeights:
             v = getattr(self, name)
             if v.device != self.fc1_weight.device or v.dtype != torch.float32 or (v.numel() != 1 if name == "input_norm" else v.shape != (e,)):
                 raise ValueError(f"invalid checkpoint scale {name}")
-        if self.fc1_weight.device.type == "cuda" and not torch.cuda.is_current_stream_capturing():
+            if self.fc1_weight.device.type != "cuda" and not bool((torch.isfinite(v) & (v > 0)).all()):
+                raise ValueError(f"{name} must contain finite positive checkpoint scales")
+        if self.fc1_weight.device.type == "cuda":
             combined = torch.cat((self.input_norm.reshape(1), self.fc1_norm_const, self.fc31_alpha, self.fc2_alpha))
-            if not bool((torch.isfinite(combined) & (combined > 0)).all()):
-                for name in ("input_norm", "fc1_norm_const", "fc31_alpha", "fc2_alpha"):
-                    v = getattr(self, name)
-                    if not bool((torch.isfinite(v) & (v > 0)).all()):
-                        raise ValueError(f"{name} must contain finite positive checkpoint scales")
+            torch._assert_async((torch.isfinite(combined) & (combined > 0)).all(), "NVFP4 checkpoint scales must contain finite positive values")
 
     @classmethod
     def from_trtllm(cls, view, input_norm, *, input_channel_scale):
@@ -456,6 +464,11 @@ class MoeEpNvfp4FusedForwardWeights:
     @classmethod
     def from_logical(cls, weights: MoeEpNvfp4ForwardWeights):
         """Materialize once per version of the logical weights, before graph capture."""
+        if not isinstance(weights, MoeEpNvfp4ForwardWeights):
+            raise TypeError(f"expected MoeEpNvfp4ForwardWeights, got {type(weights).__name__}")
+        from ._nvfp4_compat import require_nvfp4_cutedsl
+
+        require_nvfp4_cutedsl("NVFP4 MegaMoE weight packing", weights.fc1.device if weights.fc1.device.type == "cuda" else None)
         from ._nvfp4_fused import make_native_banks, pack_weights
 
         e, n, b = weights.fc1.data.shape
