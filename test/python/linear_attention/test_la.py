@@ -631,10 +631,12 @@ def test_plan_name_pins_the_backend(backend, variant):
 @pytest.mark.parametrize("variant", CUTILE_VARIANTS)
 def test_cutile_declines_without_tileiras(variant, monkeypatch):
     """cuda.tile imports without its tileiras compiler and fails only when the first kernel compiles, so the cuTile
-    engines decline in check_support instead of failing in execute."""
+    engines leave the ranking, decline in check_support and refuse to build a replayed plan instead of failing in
+    execute. Another engine that serves the graph (FROST on SM100) still runs it."""
     from cuda.bindings import runtime
 
     from cudnn.linear_attention.cutile.engine import CUTILE_MIN_CUDART
+    from cudnn.linear_attention.ops import gdn, kda
 
     compile_module = pytest.importorskip("cuda.tile._compile")
     if runtime.cudaRuntimeGetVersion()[1] < CUTILE_MIN_CUDART:
@@ -644,11 +646,26 @@ def test_cutile_declines_without_tileiras(variant, monkeypatch):
         raise FileNotFoundError("'tileiras' compiler not found")
 
     monkeypatch.setattr(compile_module, "_find_compiler_bin", tileiras_missing)
+    cutile = Backend("cutile").plan(variant)
     clear_caches()
     try:
         case = make_case(variant, torch.bfloat16, T=4 * CHUNK[variant])
-        with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="requires the tileiras compiler"):
+        with pytest.raises(cudnn.cudnnGraphNotSupportedError):
             pinned_op(Backend("cutile"), variant)(*op_args(case))
+        ((graph, _),) = {"gdn": gdn, "kda": kda}[variant].fprop_cache.values()
+        offered = [graph.get_plan_name_at_index(i) for i in range(len(graph.plans))]
+        assert not any(name.startswith(cutile) for name in offered), offered
+
+        engine = next(e for e in graph._candidate_engines() if e.name == cutile)
+        with pytest.raises(NotImplementedError, match="requires the tileiras compiler"):
+            engine.check_support(graph)
+        graph.create_execution_plan(engine.engine_id)
+        graph.select_plan(len(graph.plans) - 1)
+        with pytest.raises(NotImplementedError, match="requires the tileiras compiler"):
+            graph.build_plans()
+
+        if offered:
+            op(variant)(*op_args(case))
     finally:
         clear_caches()
 
