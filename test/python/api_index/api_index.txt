@@ -1782,6 +1782,8 @@ cudnn.ops.nvfp4_block_scale_quantize_forward
 cudnn.ops.nvfp4_qdq_forward
 cudnn.ops.nvfp4_qdq_grouped_forward
 cudnn.ops.nvfp4_quantize_forward
+cudnn.ops.nvfp4_training_quantize_forward
+cudnn.ops.nvfp4_weight_2d_quantize_forward
 cudnn.ops.prepare_batch_invariant_moe_weights
 cudnn.ops.prepare_mok_training
 cudnn.ops.qsa_backward
