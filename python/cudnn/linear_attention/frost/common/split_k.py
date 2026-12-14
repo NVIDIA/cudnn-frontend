@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
 
 """Split-K sequence partitioning for the scalar-gate chunked linear-attention
 kernels, GDN and GDP (``gate (T, HO)``, b_t=64).  The per-key-channel gates of
@@ -106,6 +107,8 @@ SCAN_TOKEN_STRIDE = 1  # tokens sampled per chunk; a stride > 1 scales the effec
 OVERHEAD_TOKENS = 256  # per-item fixed cost for the piece model: state reseed + pipeline refill + typical warmup
 P_WINDOW = 16  # fill-regime piece-count search width
 P_BELOW = 8  # how far below the ideal-cap floor the fill-regime search may go
+CUT_COST_NUMERATOR = 3
+CUT_COST_DENOMINATOR = 4
 
 ORDER_THREADS = 1024
 ORDER_ELEMENTS = 4
@@ -200,6 +203,19 @@ def level_table_gate(parts, order, n_tiles: int, chunks: int, num_sms: int) -> b
         if not (0 < word < num_sms and row < held and chain == held_chain and start == 0 < end == held_start < held_end == chunks):
             return False
     return True
+
+
+def warmup_split_may_cut(num_seqs: int, heads_out: int, num_sms: int) -> bool:
+    """Whether the fill rule can admit a cut for any packed lengths and gates.
+
+    With at least one wave the ragged common-span search is inactive. In the fill regime, splitting into p > 1
+    costs at least (tiles / SMs) * (chunks + p * overhead), even before warmup. At 75% wave occupancy or higher
+    this exceeds the three-quarter margin against the uncut wave estimate. A tail leaves one full prefix wave
+    when this proof applies. A ragged chain consumes the entire batch and leaves no prefix items.
+    """
+    n_tiles = num_seqs * heads_out
+    waves = -(-n_tiles // num_sms)
+    return n_tiles < num_sms or n_tiles >= 2 * num_sms or CUT_COST_DENOMINATOR * n_tiles < CUT_COST_NUMERATOR * num_sms * waves
 
 
 def compute_ideal_chunks(total_tokens: int, n_heads_out: int, num_sms: int, b_t: int) -> int:
@@ -355,7 +371,7 @@ def piece_choice(
 
         # ---- margin over uncut -------------------------------------------------------
         uncut_estimate = ((n_tiles + num_sms - cutlass.Int32(1)) // num_sms) * (batch_num_chunks + cutlass.Int32(overhead_chunks))
-        if cutlass.Int32(4) * best > cutlass.Int32(3) * uncut_estimate:
+        if cutlass.Int32(CUT_COST_DENOMINATOR) * best > cutlass.Int32(CUT_COST_NUMERATOR) * uncut_estimate:
             p = cutlass.Int32(1)
     span = cutlass.Int32(0)
     num_blocks = cutlass.Int32(0)
@@ -436,7 +452,7 @@ def common_span(
                     best = estimate if hit else best
                     common = s if hit else common
                 uncut = ((n_tiles + num_sms - cutlass.Int32(1)) // num_sms) * (max_chunks + cutlass.Int32(overhead_chunks))
-                chosen = common if cutlass.Int32(4) * best <= cutlass.Int32(3) * uncut else cutlass.Int32(0)
+                chosen = common if cutlass.Int32(CUT_COST_DENOMINATOR) * best <= cutlass.Int32(CUT_COST_NUMERATOR) * uncut else cutlass.Int32(0)
     return chosen
 
 
@@ -839,7 +855,7 @@ def frost_split_k_walk(
                 # ---- ragged underfill override under the 3/4 margin ------------------
                 s_c = common if common < batch_num_chunks else batch_num_chunks
                 oh = cutlass.Int32(overhead_chunks)
-                if cutlass.Int32(4) * (s_c + oh + w_est) <= cutlass.Int32(3) * (batch_num_chunks + oh):
+                if cutlass.Int32(CUT_COST_DENOMINATOR) * (s_c + oh + w_est) <= cutlass.Int32(CUT_COST_NUMERATOR) * (batch_num_chunks + oh):
                     span_w = s_c
                     nb_w = cute.ceil_div(batch_num_chunks, s_c)
                 else:

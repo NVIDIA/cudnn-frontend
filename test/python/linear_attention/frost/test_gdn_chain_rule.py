@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
 
 """Where the chunked GDN forward chains, and that both sides of that length compute the same function.
 
@@ -8,7 +9,7 @@ overwrites its initial state keeps the chain only where ``chain_pays`` against t
 split for one sequence, the uncut plan otherwise, and the leftover tiles' own round for the chain tail of a batch above one
 wave.  Such a plan that does not chain carries the length-rule chain group for the device to take only where some batch of
 its shape can gain from it (``chain_group_pays``), and a chain whose plan below would carry that group stays.  The default
-call, whose plan below the chain is the split-K table, ``batch_invariant``, a context port, GDP and the summary node keep the
+call, which can take the split-K table below the chain, ``batch_invariant``, a context port, GDP and the summary node keep the
 shared rule.
 
 The rule tests state properties of ``chain_pays``.  Equal function cannot tell which plan ran and the ops report no plan, so
@@ -39,6 +40,27 @@ from test_gdn_value_width_split import CHUNK, KEY_HEADS, SM_COUNTS, SUB_TOKENS, 
 SLOTS = range(CHAIN_MIN_PIECES, CHAIN_MAX_PIECES + 1)
 LENGTHS = range(CHUNK, 64 * CHAIN_MIN_MEAN_TOKENS + 1, CHUNK)  # whole chunks, far past every length at which a chain starts
 NEVER = float("inf")
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("householders", [1, SUB_TOKENS], ids=["gdn", "gdp"])
+def test_warmup_split_respects_the_fill_rule(monkeypatch, householders):
+    """Check the warmup plan across the fill regimes without reading the packed lengths."""
+    heads_out = VALUE_HEADS
+    lengths = [LENGTH_RULE_PIECE_TOKENS // 4] * 4
+    tiles = len(lengths) * heads_out
+    fill_edge = 2 * tiles // 3
+
+    def plan(lengths):
+        return build_plan(lengths, value_heads=heads_out, value_dim=WIDTH // 2, in_place=False, householders=householders)
+
+    for num_sm in (tiles, fill_edge):
+        monkeypatch.setattr(gdn_engine, "multiprocessor_count", lambda device: num_sm)
+        assert not plan(lengths).split
+        assert not plan([LENGTH_RULE_PIECE_TOKENS + 1, 0, 0, 0]).split
+    for num_sm in (tiles + 1, fill_edge + 1, tiles // 2):
+        monkeypatch.setattr(gdn_engine, "multiprocessor_count", lambda device: num_sm)
+        assert plan(lengths).split
 
 
 def first_paying(pieces, **rival):

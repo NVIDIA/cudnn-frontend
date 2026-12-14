@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
 
 """FROST Mamba-2 engine: MAMBA2 / MAMBA2_BWD nodes on the chunk-128 prefill and backward kernels (SM100 / SM103 / SM107,
 bf16/fp16, d_qk = 128, d_v = 64).  Mamba-2 is the gated delta rule without the erase term: the gate is dt, the write
@@ -137,7 +138,7 @@ class CompiledMamba2:
 
     def __init__(self, node, kernel_module):
         from .common.piece_chain import CHAIN_THREADS, LENGTH_RULE_PIECE_TOKENS, choose_pieces, piece_capacity, piece_table_layout, ragged_pieces
-        from .common.split_k import WORK_ITEM_FIELDS, compute_ideal_chunks, max_work_items, split_scratch_rows
+        from .common.split_k import WORK_ITEM_FIELDS, compute_ideal_chunks, max_work_items, split_scratch_rows, warmup_split_may_cut
         from .common.tail import GATE_WORDS, choose_tail
         from cuda.bindings.driver import CUstream
 
@@ -212,6 +213,7 @@ class CompiledMamba2:
             and not self.batch_invariant
             and not self.overwrite_initial_state
             and total >= LENGTH_RULE_PIECE_TOKENS  # the split table (plan, scan, walk) costs a short batch more than its cuts save
+            and warmup_split_may_cut(B, HO, self.num_sm)
             and warmup_split_applies(self.dt_softplus, self.dt_min, self.dt_max)
         )
 
@@ -637,7 +639,7 @@ class CompiledMamba2Bwd:
     def __init__(self, node, bwd_module, prefill_module, recompute_module):
         from .common.host import tensormap_workspace_bytes
         from .common.piece_chain import CHAIN_THREADS, LENGTH_RULE_PIECE_TOKENS, choose_pieces, piece_capacity, piece_table_layout, ragged_pieces
-        from .common.split_k import WORK_ITEM_FIELDS, compute_ideal_chunks, max_work_items, split_scratch_rows
+        from .common.split_k import WORK_ITEM_FIELDS, compute_ideal_chunks, max_work_items, split_scratch_rows, warmup_split_may_cut
         from .common.tail import GATE_WORDS, choose_tail
         from .kernel.mamba2_chain_backward_f16 import build_chain_backward, run_chain_backward
         from .kernel.mamba2_warmup_backward_f16 import (
@@ -729,6 +731,7 @@ class CompiledMamba2Bwd:
             not self.chain
             and not self.batch_invariant
             and total >= LENGTH_RULE_PIECE_TOKENS  # the split table (plan, scan, walk) costs a short batch more than its cuts save
+            and warmup_split_may_cut(B, HO, self.num_sm)
             and warmup_split_applies(self.dt_softplus, self.dt_min, self.dt_max)
         )
         self.has_context = bool(node.params.get("input_context", False))

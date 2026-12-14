@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
 
 """FROST GDN engine: GDN / GDN_BWD nodes on the chunked prefill and backward kernels (SM100 / SM103 / SM107, bf16/fp16); the
 backward regenerates the checkpoint series with the recompute kernel when the graph carries none.  Long sequences on few
@@ -228,7 +229,7 @@ class CompiledGdn:
 
         from .kernel.gdn_chain_forward_f16 import CHAIN_FORWARD_BUFFERS, build_chain_forward, run_chain_forward
         from .kernel.gdn_warmup_forward_f16 import TAIL_BUFFERS, build_warmup_forward, run_warmup_forward
-        from .common.split_k import WORK_ITEM_FIELDS, compute_ideal_chunks, level_scheduler_words, max_work_items, split_scratch_rows
+        from .common.split_k import WORK_ITEM_FIELDS, compute_ideal_chunks, level_scheduler_words, max_work_items, split_scratch_rows, warmup_split_may_cut
         from .common.tail import GATE_WORDS, choose_tail
 
         self.node = node
@@ -308,9 +309,9 @@ class CompiledGdn:
             unit_chunks=self.unit_chunks,
             uncut=self.overwrite_initial_state,
         )
-        # A context port fixes the pieces by the shared rule (common/context.py) and batch_invariant by the length rule.  A plan
-        # that does not overwrite its initial state runs the split-K table below the chain, whose pace follows the gates, and
-        # keeps the shared rule too.  Every other GDN forward chains only where the chain beats the plan it would run instead.
+        # The shared rule applies to context ports (common/context.py) and to out-of-place state, which can use the
+        # gate-dependent split-K table below the chain. Batch-invariant plans follow the length rule. Other GDN forward
+        # plans chain where the chain beats the plan they would run otherwise.
         by_shape = self.batch_invariant or self.has_context or node.params.get("output_context", False)
         chain_by_cost = self.expand_num == 1 and self.overwrite_initial_state and not by_shape
         chain_group = 0
@@ -327,7 +328,9 @@ class CompiledGdn:
             self.pieces = 0
         self.chain = self.pieces > 0
         self.dv_split = not self.chain and dv_split
-        self.split = not self.chain and not self.dv_split and not self.batch_invariant and not self.overwrite_initial_state
+        self.split = (
+            not self.chain and not self.dv_split and not self.batch_invariant and not self.overwrite_initial_state and warmup_split_may_cut(B, HO, self.num_sm)
+        )
         self.tiles_per_head = DV_SPLIT_TILES if self.dv_split else 1
         self.tail = None
         self.ragged_pieces = 0 if self.chain else chain_group
@@ -1189,7 +1192,7 @@ class CompiledGdnBwd:
         from .common.piece_chain import chain_rows_per_cta, choose_pieces, piece_capacity, piece_table_layout, ragged_pieces
         from .kernel.gdn_chain_backward_f16 import build_chain_backward, run_chain_backward
         from .kernel.gdn_warmup_backward_f16 import TAIL_BUFFERS, build_warmup_backward, run_warmup_backward
-        from .common.split_k import WORK_ITEM_FIELDS, compute_ideal_chunks, max_work_items, split_scratch_rows
+        from .common.split_k import WORK_ITEM_FIELDS, compute_ideal_chunks, max_work_items, split_scratch_rows, warmup_split_may_cut
         from .common.tail import GATE_WORDS, choose_tail
 
         self.node = node
@@ -1277,7 +1280,7 @@ class CompiledGdnBwd:
             )
             if self.tail is not None and self.tail.batch_base == 0 and ("preceding_state_update" in node.inputs or "composed_initial_state" in node.inputs):
                 self.tail = None
-        self.split = not self.chain and not self.batch_invariant and not self.overwrite_initial_state
+        self.split = not self.chain and not self.batch_invariant and not self.overwrite_initial_state and warmup_split_may_cut(B, HO, self.num_sm)
         self.length_rule = self.chain and self.batch_invariant
         self.num_pieces = piece_capacity(num_seqs=B, pieces=self.pieces, total_tokens=self.q_rows, batch_invariant=self.batch_invariant) if self.chain else B
         self.pack_bwd_needed = self.num_householder > 1 and not self.compact_qdo
