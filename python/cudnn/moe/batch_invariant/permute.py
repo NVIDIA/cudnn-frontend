@@ -119,7 +119,7 @@ class PlanKernel:
         cute.arch.griddepcontrol_wait()  # no trigger: the dependent is a one-wave grid whose waiting CTAs would crowd this one out
         self.cta(mExp, mCounts, mDest, mSrc, mDestPad, mPosPad, n, E, e, tidx)
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def cta(
@@ -317,7 +317,7 @@ class PlanBlocksKernel:
                     d = rs[c] + wcnt[warp * MAX_E + es[c]]
                 mDest[i] = d
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 class PlanFinishKernel:
@@ -419,7 +419,7 @@ class PlanFinishKernel:
                     if (e < Int32(0)) | (e >= E):
                         mDestPad[i] = Int32(-1)
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 class PlanMultiKernel:
@@ -525,7 +525,7 @@ class GatherKernel:
             if valid & (j < n_vec):
                 cute.copy(atom, frag, cute.local_tile(row_p, (vec,), (jc,)))
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 def plan_kernel_name(kind: str, align: int, dual: bool, pad_align: int, threads: int = THREADS) -> str:

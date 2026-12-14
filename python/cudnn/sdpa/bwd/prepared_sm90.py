@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 from cudnn.frost.compiled_cache import positional_entry
 from cudnn.sdpa.bwd.prepared import ATTRIBUTES, ROLES, BwdLaunchSpec, Operand, _gradients_overlap
-from .d128_contract import RELAY, relay_workspace_layout, validate_launch
+from .d128_contract import RELAY, validate_launch
 
 
 class _GuardedEntry:
@@ -56,14 +56,14 @@ def compile_plan(api):
         operands.append(Operand(str(desc.dtype).split(".")[-1], shape, strides, span, alignment, desc.dtype.itemsize))
     device = resolve_device(api.q_desc.device)
     dtype = cutlass.BFloat16 if api.dtype == torch.bfloat16 else cutlass.Float16
-    regions, required = relay_workspace_layout(api.batch_size, api.h_q, api.s_q_max, api.head_dim_qk)
+    regions, required = api.relay_workspace()
     # compile_cached owns device/context-aware reuse; no argument-only outer cache.
     diagonal_offset = None
     if api.is_causal:
         diagonal_offset = api.s_k_max - api.s_q_max if api.causal_bottom_right else 0
     with torch.cuda.device(device):
         # a deterministic request orders the dQ adds; otherwise they land as staged, as the backend's default does
-        entry = compile_host(tuple(geometry), regions, dtype, diagonal_offset, api.h_q // api.h_kv, ordered=bool(api.deterministic))
+        entry = compile_host(tuple(geometry), regions, dtype, diagonal_offset, api.h_q // api.h_kv, ordered=bool(api.deterministic), splits=api.group_splits)
     fn = positional_entry(entry)
     if fn is None:
         raise NotImplementedError("sdpa_bwd_sm90 requires a positional tvm-ffi entry")

@@ -1500,7 +1500,7 @@ class _Sm100BlockScaledPersistentDenseImplicitGemmKernel(_PersistentKernelBase):
                 K_gemm_tile,
             )
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     @cute.jit()
     def cluster_specific_kernel(
