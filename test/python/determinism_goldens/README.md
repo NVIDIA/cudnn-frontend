@@ -4,6 +4,33 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### Batch-invariant MX and NVFP4 quantizers: cached global scale, native masked MX, and NVFP4 4over6 classes (2026-12-13 PT)
+
+`cudnn.ops.mxfp8_quantize_forward`, `cudnn.ops.mxfp4_quantize_forward`, and `cudnn.ops.nvfp4_quantize_forward`
+(`python/cudnn/quantize/batch_invariant/`, forward-only; parent revision `80a8dd225`): added cross-stream ordered cached
+float constants (`const_tensor.const_fill` via `cudnn.frost.init_order`, bypassed during CUDA Graph capture), native
+per-row validity masking (`valid: Optional[torch.Tensor] = None`, dead rows skip input reads, write zero scale bytes,
+and either emit zero code bytes when `out is None` or preserve caller code bytes when `out` is supplied), `grid.y <= 65535`
+tile-placement guards across MX and NVFP4 schedules, and the six exact NVFP4 4over6 classes
+(`nvfp4.quant.4over6.{mae,mse}` per tensor and `nvfp4.quant.4over6.{mae,mse}.pertoken.e4m3max{448,256}` per token,
+`nvfp4_4over6` argument). In `e2m1x8_to_f32x8`, bytes are unpacked via `shr.u32` + `cvt.u8.u32` rather than
+`mov.b32 {b0, b1, b2, b3}` so both the CUDA 12.9 (`cu12`) and CUDA 13.4 (`cu13`) `ptxas` flavors emit identical exact
+reconstructions on `sm_100a`. All 8 existing runtime goldens under `quantize/batch_invariant/goldens/7a2f74b324cc8da1/`
+matched without change; 6 new 4over6 goldens (`batch_invariant_nvfp4_quantize_4over6_*_bf16_128x4.json`) were recorded
+in a separate directory after `assert_replays` and the independent reference passed, then committed. Lean proofs and
+conformance (`Quant.lean`, `QuantCases.lean`, `Axioms.lean`) passed `lake build`, `lake exe axioms` (24 named
+`native_decide` error-term list theorems, 0 `sorry`), and `lake exe quantconformance`.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| NVIDIA Graphics Device (SM100, cc 10.0, 148 SMs, driver 610.11) | cuDNN 9.26.0, NVRTC 13.2, Torch 2.15.0+cu132, `nvidia-cutlass-dsl==4.8.1` + `nvidia-cutlass-dsl-libs-cu13==4.8.1` (`cu13` native compiler flavor, `CUDA_VERSION` 13.4), TVM-FFI 0.1.16, empty `CUDNN_FRONTEND_COMPILED_CACHE` | `CUDNN_FRONTEND_COMPILED_CACHE=/tmp/cu13_cache CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest quantize/batch_invariant -m L0 -q -rs` | 268 passed, 9 skipped (FlashInfer 16-bit MXFP4 reference skips) |
+| NVIDIA Graphics Device (SM100, cc 10.0, 148 SMs, driver 610.11) | cuDNN 9.26.0, NVRTC 13.2, Torch 2.15.0+cu132, `nvidia-cutlass-dsl==4.8.1` (`cu12` native compiler flavor, `CUDA_VERSION` 12.9), TVM-FFI 0.1.16, empty `CUDNN_FRONTEND_COMPILED_CACHE` | `CUDNN_FRONTEND_COMPILED_CACHE=/tmp/cu12_cache CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest quantize/batch_invariant -m L0 -q -rs` | 268 passed, 9 skipped (FlashInfer 16-bit MXFP4 reference skips) |
+| NVIDIA Graphics Device (SM100, cc 10.0, 148 SMs, driver 610.11) | same `cu13` stack (`CUDA_VERSION` 13.4) | `CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest quantize/batch_invariant -m L1 -q -rs` | 13 passed (placement sweeps + Lean build/axioms/conformance) |
+| Host + Lean 4 | Lean `leanprover/lean4:v4.15.0` (commit `11651562caae`) | `python -m pytest -n0 -q -rs -m "L0 or L1" quantize/batch_invariant/test_quant_lean.py` | 2 passed (1 L0, 1 L1) |
+
+Not covered at runtime here: SM103, SM107, and the `nvidia-cutlass-dsl==4.8.0` floor wheel (the local test environment
+has `4.8.1`; SM103 and SM107 remain unverified in [docs/operations/determinism.md](../../../docs/operations/determinism.md)).
+
 ### SM100 D128 FP8 swap-AB in-launch reduction (2026-12-11 PT)
 
 `sdpa/frost/sdpa_decode_cluster_reduce_sm100.py` (collected through `test_sdpa_fwd_fp8_sm100.py::TestFp8ClusterReduce`, L0,
