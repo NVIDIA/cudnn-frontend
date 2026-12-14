@@ -19,6 +19,8 @@ from cudnn import pygraph, GraphContext, Node, NodeType, Tensor
 
 from .templates.epilogue import SUPPORTED_BACKWARD_EPILOGUES, SUPPORTED_EPILOGUES as SUPPORTED_UNARY_EPILOGUES
 
+_DGRAD_EPILOGUES = SUPPORTED_UNARY_EPILOGUES | SUPPORTED_BACKWARD_EPILOGUES
+
 
 @dataclass(frozen=True)
 class BlockScaleData:
@@ -87,61 +89,92 @@ class DgradGraph:
     aux: Optional[Tensor] = None
 
 
-def _match_grad_conv(
-    graph: pygraph,
-    node_type: NodeType,
-    input_ports: tuple[str, str],
-    output_port: str,
-    owner: str,
-    *,
-    allow_backward_epilogue: bool = False,
-):
-    """Match one gradient conv node and its optional unary/backward epilogue."""
+def _match_grad_conv_node(
+    graph: pygraph, node_type: NodeType, input_ports: tuple[str, str], output_port: str, owner: str
+) -> tuple[Tensor, Tensor, Tensor, Node]:
+    """Match the sole gradient convolution and bind its two inputs in port order."""
     convs = [n for n in graph.nodes if n.node_type == node_type]
     if len(convs) != 1:
         raise NotImplementedError(f"{owner} requires one {node_type.name} node")
     node = convs[0]
-    if set(node.inputs) != set(input_ports) or set(node.outputs) != {output_port}:
+    if node.inputs.keys() != set(input_ports) or node.outputs.keys() != {output_port}:
         raise NotImplementedError(f"{owner} requires {input_ports[0]}, {input_ports[1]}, and {output_port} ports")
-    in0, in1, conv_out = node.inputs[input_ports[0]], node.inputs[input_ports[1]], node.outputs[output_port]
-    mode, attrs, epi, aux = "identity", (), None, None
-    output = conv_out
-    supported = SUPPORTED_UNARY_EPILOGUES | SUPPORTED_BACKWARD_EPILOGUES if allow_backward_epilogue else SUPPORTED_UNARY_EPILOGUES
-    if match := _match_pointwise_epilogue_node(graph, conv_out, supported):
-        mode, attrs, epi, output = match
-        if mode in SUPPORTED_UNARY_EPILOGUES:
-            if len(epi.inputs) != 1 or epi.inputs.get("IN_0") is not conv_out:
-                raise NotImplementedError(f"{owner} requires a unary epilogue with one input and one output")
-        else:
-            if set(epi.inputs) != {"IN_0", "IN_1"}:
-                raise NotImplementedError(f"{owner} backward epilogue requires two inputs (loss on IN_0 and input on IN_1)")
-            if epi.inputs["IN_0"] is not conv_out:
-                raise NotImplementedError(f"{owner} backward epilogue requires conv_dgrad output on IN_0 (loss)")
-            aux = epi.inputs["IN_1"]
-            if aux.is_virtual:
-                raise NotImplementedError(f"{owner} backward epilogue requires a materialized pre-activation input tensor")
-        if not conv_out.is_virtual:
-            raise NotImplementedError(f"{owner} requires a virtual intermediate before its epilogue")
-        if tuple(conv_out.dim) != tuple(output.dim) or tuple(conv_out.stride) != tuple(output.stride):
-            raise NotImplementedError(f"{owner} epilogue must preserve {output_port} shape and layout")
-    if any(n not in (node, epi) for n in graph.nodes):
+    return node.inputs[input_ports[0]], node.inputs[input_ports[1]], node.outputs[output_port], node
+
+
+def _match_grad_epilogue(graph: pygraph, conv_output: Tensor, supported: frozenset[str], output_port: str, owner: str) -> Optional[tuple]:
+    """Match a layout-preserving unary or activation-backward epilogue."""
+    match = _match_pointwise_epilogue_node(graph, conv_output, supported)
+    if match is None:
+        return None
+
+    mode, attrs, epilogue_node, output = match
+    inputs = epilogue_node.inputs
+    aux = None
+    if mode in SUPPORTED_BACKWARD_EPILOGUES:
+        if inputs.keys() != {"IN_0", "IN_1"}:
+            raise NotImplementedError(f"{owner} backward epilogue requires two inputs (loss on IN_0 and input on IN_1)")
+        if inputs["IN_0"] is not conv_output:
+            raise NotImplementedError(f"{owner} backward epilogue requires conv_dgrad output on IN_0 (loss)")
+        aux = inputs["IN_1"]
+        if aux.is_virtual:
+            raise NotImplementedError(f"{owner} backward epilogue requires a materialized pre-activation input tensor")
+    elif inputs.keys() != {"IN_0"}:
+        raise NotImplementedError(f"{owner} requires a unary epilogue with one input and one output")
+
+    if not conv_output.is_virtual:
+        raise NotImplementedError(f"{owner} requires a virtual intermediate before its epilogue")
+    if tuple(conv_output.dim) != tuple(output.dim) or tuple(conv_output.stride) != tuple(output.stride):
+        raise NotImplementedError(f"{owner} epilogue must preserve {output_port} shape and layout")
+    return mode, attrs, epilogue_node, output, aux
+
+
+def _match_grad_conv(graph: pygraph, node_type: NodeType, input_ports: tuple[str, str], output_port: str, owner: str):
+    """Match one gradient convolution and its optional pointwise epilogue."""
+    in0, in1, output, conv_node = _match_grad_conv_node(graph, node_type, input_ports, output_port, owner)
+    supported = _DGRAD_EPILOGUES if node_type == NodeType.CONV_DGRAD else SUPPORTED_UNARY_EPILOGUES
+    mode, attrs, epilogue_node, aux = "identity", (), None, None
+    if match := _match_grad_epilogue(graph, output, supported, output_port, owner):
+        mode, attrs, epilogue_node, output, aux = match
+
+    if any(n not in (conv_node, epilogue_node) for n in graph.nodes):
         raise NotImplementedError(f"{owner} supports only a single epilogue node")
     if any(t.is_virtual for t in (in0, in1, output)):
         raise NotImplementedError(f"{owner} requires materialized inputs and output")
-    return node, in0, in1, output, mode, attrs, epi, aux
+    return conv_node, in0, in1, output, mode, attrs, epilogue_node, aux
 
 
 def analyze_wgrad(graph: pygraph) -> WgradGraph:
-    """Match wgrad and an optional unary suffix without importing the kernel."""
+    """Match one weight-gradient convolution with an optional unary epilogue::
+
+        CONV_WGRAD(image, loss) [-> POINTWISE] -> dW
+
+    No other nodes are accepted. The inputs and final dW must be materialized.
+    If present, the epilogue consumes the virtual convolution result on
+    ``IN_0`` and preserves its shape and layout.
+    """
     node, x, dy, output, mode, attrs, epi, _ = _match_grad_conv(graph, NodeType.CONV_WGRAD, ("image", "loss"), "DW", "frost_conv_wgrad")
     return WgradGraph(graph.context, node, x, dy, output, mode, attrs, epi)
 
 
 def analyze_dgrad(graph: pygraph) -> DgradGraph:
-    """Match dgrad and an optional unary or activation-backward suffix without importing the kernel."""
-    node, dy, w, output, mode, attrs, epi, aux = _match_grad_conv(
-        graph, NodeType.CONV_DGRAD, ("loss", "filter"), "DX", "frost_conv_dgrad", allow_backward_epilogue=True
-    )
+    """Match one data-gradient convolution with an optional unary epilogue::
+
+        CONV_DGRAD(loss, filter) [-> POINTWISE] -> dX
+
+    A binary activation-backward epilogue may take the place of the unary
+    epilogue. It takes the convolution result on ``IN_0`` and the saved
+    pre-activation on ``IN_1``::
+
+        CONV_DGRAD(loss, filter) --IN_0--+
+                                         +-> DPOINTWISE -> dX
+        aux (pre-activation) ------IN_1--+
+
+    No other nodes are accepted. All inputs, including ``aux`` when present,
+    and the final dX must be materialized. Either epilogue consumes the
+    virtual convolution result and preserves its shape and layout.
+    """
+    node, dy, w, output, mode, attrs, epi, aux = _match_grad_conv(graph, NodeType.CONV_DGRAD, ("loss", "filter"), "DX", "frost_conv_dgrad")
     return DgradGraph(graph.context, node, dy, w, output, mode, attrs, epi, aux)
 
 
