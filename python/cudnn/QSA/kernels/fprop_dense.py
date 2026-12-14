@@ -98,8 +98,11 @@ def frost_qsa_fprop_dense(
     nw: Int32,
     h_r: cutlass.Constexpr,
     mma_dtype: cutlass.Constexpr,
+    use_pdl: cutlass.Constexpr[bool] = False,
 ):
     head, slot, _ = cute.arch.block_idx()
+    if cutlass.const_expr(use_pdl):
+        cute.arch.griddepcontrol_wait()
     tile = Int32(mOrder[slot])
     if mMode[tile] == 0:
         head_kv = Int32(head) // Int32(h_r)
@@ -422,6 +425,7 @@ def _attn_launch(
     stream: cuda.CUstream,
     h_r: cutlass.Constexpr,
     n_heads: cutlass.Constexpr,
+    use_pdl: cutlass.Constexpr[bool] = False,
 ):
     mma_dtype = mQ.element_type
     t_total = mQ.shape[0]
@@ -488,12 +492,14 @@ def _attn_launch(
         nw,
         h_r,
         mma_dtype,
+        use_pdl,
     ).launch(
         grid=[n_heads, cute.ceil_div(t_total, TILE_M), 1],
         block=[2 * WG, 1, 1],
         cluster=[1, 1, 1],
         min_blocks_per_mp=1,
         stream=stream,
+        use_pdl=use_pdl,
     )
 
 

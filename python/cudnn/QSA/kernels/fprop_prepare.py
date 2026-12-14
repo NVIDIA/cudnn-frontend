@@ -24,6 +24,7 @@ MAX_SCAN_BLOCKS = 512
 
 @cute.kernel
 def frost_qsa_scan_kv(k: cute.Tensor, v: cute.Tensor, partials: cute.Tensor):
+    cute.arch.griddepcontrol_launch_dependents()
     tid = Int32(cute.arch.thread_idx()[0])
     block = Int32(cute.arch.block_idx()[0])
     nblocks = Int32(cute.arch.grid_dim()[0])
@@ -79,6 +80,7 @@ def frost_qsa_tile_bounds(lo: cute.Tensor, hi: cute.Tensor, partials: cute.Tenso
         right = cute.math.min(hi[row], total - 1)
         if left <= right:
             low, high = left, right
+    cute.arch.griddepcontrol_wait()
     bad = Int32(0)
     for index in cutlass.range(tid, n_partials, 128):
         bad = bad | partials[index]
@@ -106,6 +108,7 @@ def frost_qsa_tile_bounds(lo: cute.Tensor, hi: cute.Tensor, partials: cute.Tenso
                 unsafe = Int32(1)
         modes[tile] = unsafe
         ranges[tile, 0], ranges[tile, 1] = begin, chunks
+    cute.arch.griddepcontrol_launch_dependents()
 
 
 frost_qsa_tile_bounds.set_name_prefix("cudnn", remove_cutlass_symbol=True)
@@ -117,6 +120,7 @@ MAX_SORT = 4096
 @cute.kernel
 def frost_qsa_schedule(modes: cute.Tensor, ranges: cute.Tensor, order: cute.Tensor):
     """Rank query tiles by descending dense work so the largest launch first."""
+    cute.arch.griddepcontrol_wait()
     tid = Int32(cute.arch.thread_idx()[0])
     count = Int32(modes.shape[0])
     keys_smem = SmemAllocator().allocate_tensor(Int32, cute.make_layout(MAX_SORT), byte_alignment=16)
@@ -138,6 +142,7 @@ def frost_qsa_schedule(modes: cute.Tensor, ranges: cute.Tensor, order: cute.Tens
     else:
         for tile in cutlass.range(tid, count, 128):
             order[tile] = tile
+    cute.arch.griddepcontrol_launch_dependents()
 
 
 frost_qsa_schedule.set_name_prefix("cudnn", remove_cutlass_symbol=True)
@@ -158,6 +163,10 @@ def frost_qsa_pack_bits(
     ids: cute.Tensor,
     counts: cute.Tensor,
 ):
+    # Release dense early when fast_compact does not follow; dense waits before reading schedule and mask outputs.
+    cute.arch.griddepcontrol_wait()
+    if not _metadata._fast_scan(sel):
+        cute.arch.griddepcontrol_launch_dependents()
     tid = cute.arch.thread_idx()[0]
     row = Int64(cute.arch.block_idx()[0]) * 4 + tid // 32
     lane = Int32(tid % 32)
@@ -217,10 +226,10 @@ def prepare(
     n_partials = Int32(scan_blocks)
     frost_qsa_scan_kv(k, v, partials).launch(grid=(scan_blocks, 1, 1), block=(256, 1, 1), stream=stream)
     tiles = Int64(cute.ceil_div(lo.shape[0], TILE_M))
-    frost_qsa_tile_bounds(lo, hi, partials, modes, ranges, n_partials).launch(grid=(tiles, 1, 1), block=(128, 1, 1), stream=stream)
-    frost_qsa_schedule(modes, ranges, order).launch(grid=(1, 1, 1), block=(128, 1, 1), stream=stream)
+    frost_qsa_tile_bounds(lo, hi, partials, modes, ranges, n_partials).launch(grid=(tiles, 1, 1), block=(128, 1, 1), stream=stream, use_pdl=True)
+    frost_qsa_schedule(modes, ranges, order).launch(grid=(1, 1, 1), block=(128, 1, 1), stream=stream, use_pdl=True)
     frost_qsa_pack_bits(sel, lo, hi, bases, origins, first, last, bits, modes, ranges, ids, counts).launch(
-        grid=(cute.ceil_div(bits.shape[0], 4), 1, 1), block=(128, 1, 1), stream=stream
+        grid=(cute.ceil_div(bits.shape[0], 4), 1, 1), block=(128, 1, 1), stream=stream, use_pdl=True
     )
     if _metadata._fast_scan(sel):
         _metadata_fast.frost_qsa_fast_compact_host(sel, lo, hi, first, last, ids, counts, modes, stream)

@@ -453,6 +453,7 @@ def _fprop_body(
     group_size: cutlass.Constexpr,
     query_override=None,
     keys=None,
+    wait_metadata: cutlass.Constexpr[bool] = False,
     selection=None,
     kv_stages: cutlass.Constexpr[int] = KV_STAGES,
 ):
@@ -518,9 +519,11 @@ def _fprop_body(
         nvvm.fence_proxy("async.shared", space="cta")
     nvvm.fence_mbarrier_init()
     nvvm.barrier_cta_sync()
-    count, low, high = I32(counts[query]), I32(lo[query]), I32(hi[query])
-    tiles = cute.math.max((count + I32(31)) // I32(32), I32(1))
     if warp < SOFTMAX_WARPS:
+        if cutlass.const_expr(wait_metadata):
+            cute.arch.griddepcontrol_wait()
+        count, low, high = I32(counts[query]), I32(lo[query]), I32(hi[query])
+        tiles = cute.math.max((count + I32(31)) // I32(32), I32(1))
         if cutlass.const_expr(group_size <= 12):
             if warp < 4:
                 _fprop_softmax(
@@ -538,10 +541,17 @@ def _fprop_body(
         if cutlass.const_expr(selection is not None) and warp == SOFTMAX_WARPS:
             bars.q_full.arrive(n_bytes=group_size * D * 2, pred=nvvm.elect_sync())
             tma_load_tile(sq, GmemTileTma(q_desc)(I32(0), head * group_size, query), bars.q_full.smem_ptr, cta_group=1)
+        if cutlass.const_expr(wait_metadata):
+            cute.arch.griddepcontrol_wait()
+        count, low, high = I32(counts[query]), I32(lo[query]), I32(hi[query])
+        tiles = cute.math.max((count + I32(31)) // I32(32), I32(1))
         _fprop_gather_loop(
             k_desc, v_desc, k_contiguous_desc, v_contiguous_desc, kv_raw, bars, ids, first, last, query, head, count, low, high, key_rows, tiles, kv_stages
         )
     elif warp == SOFTMAX_WARPS + GATHER_WARPS:
+        if cutlass.const_expr(wait_metadata):
+            cute.arch.griddepcontrol_wait()
+        tiles = cute.math.max((I32(counts[query]) + I32(31)) // I32(32), I32(1))
         _fprop_mma(sq, sk, sv, sp, tmem, bars, tiles, dtype, cutlass.const_expr(query_override is not None), kv_stages)
     elif cutlass.const_expr(selection is None) and warp == SOFTMAX_WARPS + GATHER_WARPS + 1:
         bars.q_full.arrive(n_bytes=group_size * D * 2, pred=nvvm.elect_sync())
@@ -571,6 +581,7 @@ def frost_qsa_fprop_sm100(
     group_size: cutlass.Constexpr[int],
     serial: cutlass.Constexpr[bool],
     selection=None,
+    wait_metadata: cutlass.Constexpr[bool] = False,
 ):
     if cutlass.const_expr(selection is not None):
         _fprop_body(
@@ -596,7 +607,24 @@ def frost_qsa_fprop_sm100(
         )
     elif cutlass.const_expr(mode is None):
         _fprop_body(
-            q_desc, k_desc, v_desc, k_contiguous_desc, v_contiguous_desc, out, out_fp32, lse, ids, counts, lo, hi, first, last, scale, group_size, keys=keys
+            q_desc,
+            k_desc,
+            v_desc,
+            k_contiguous_desc,
+            v_contiguous_desc,
+            out,
+            out_fp32,
+            lse,
+            ids,
+            counts,
+            lo,
+            hi,
+            first,
+            last,
+            scale,
+            group_size,
+            keys=keys,
+            wait_metadata=wait_metadata,
         )
     elif cutlass.const_expr(not serial):
         if mode[I64(cute.arch.block_idx()[0] // 128)] != 0:
@@ -658,6 +686,7 @@ def _fprop_host(
     arch: cutlass.Constexpr[int],
     serial=True,
     selection=None,
+    use_pdl: cutlass.Constexpr[bool] = False,
 ):
     group_size = cutlass.const_expr(q.shape[1] // k.shape[1])
     q_desc = tmap.create_tensor_map_tiled(
@@ -738,11 +767,13 @@ def _fprop_host(
             group_size,
             serial,
             selection,
+            cutlass.const_expr(use_pdl and selection is None and mode is None),
         ).launch(
             grid=(cute.ceil_div(q.shape[0], 32) if cutlass.const_expr(mode is not None and serial) else q.shape[0], k.shape[1], 1),
             block=(SHORT_THREADS if cutlass.const_expr(selection is not None) else THREADS, 1, 1),
             min_blocks_per_mp=2 if cutlass.const_expr(selection is not None) else 1,
             stream=stream,
+            use_pdl=cutlass.const_expr(use_pdl and selection is None and mode is None),
         )
 
 
@@ -779,7 +810,7 @@ def _compile_args(dtype, query_heads, kv_heads, gated):
     )
 
 
-def compile_kernel(dtype, query_heads: int, kv_heads: int, arch: int, gated=False):
+def compile_kernel(dtype, query_heads: int, kv_heads: int, arch: int, gated=False, use_pdl=False):
     """Compile dynamic extents with the common device-aware artifact cache."""
     key = template_key(globals(), {**locals(), "sm107_source_digest": _FPROP_SM107_SOURCE_DIGEST if arch == 107 else None}, "compile_kernel")
     if arch not in (100, 103, 107):
@@ -792,6 +823,9 @@ def compile_kernel(dtype, query_heads: int, kv_heads: int, arch: int, gated=Fals
         _fprop_host,
         *_compile_args(dtype, query_heads, kv_heads, gated),
         arch,
+        True,
+        None,
+        use_pdl,
         options=f"--enable-tvm-ffi --gpu-arch=sm_{arch}a",
         cache_key=key,
         symbol="qsa_forward",

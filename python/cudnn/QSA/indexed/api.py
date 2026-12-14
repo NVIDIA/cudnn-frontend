@@ -136,7 +136,10 @@ class _QsaIndexedPlan(APIBase):
                 if self.arch == 107 and self.total >= 32768 and self.hq == 12 * self.hkv:
                     module = "fprop_n64_sm107"  # specialised for 12 heads per KV head
                 self.impl = importlib.import_module(f"cudnn.QSA.kernels.{module}")
-                self._compiled_kernel = self.impl.compile_kernel(dtype, self.hq, self.hkv, self.arch)
+                if module == "fprop_sm100" and self.arch in (100, 103):
+                    self._compiled_kernel = self.impl.compile_kernel(dtype, self.hq, self.hkv, self.arch, use_pdl=True)
+                else:
+                    self._compiled_kernel = self.impl.compile_kernel(dtype, self.hq, self.hkv, self.arch)
             else:
                 from cudnn.QSA import _backward as engine
 

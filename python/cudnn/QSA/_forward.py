@@ -80,7 +80,22 @@ def _launch(
         flat_out32 = cute.make_tensor(out32.iterator, cute.make_layout((cute.size(out32),)))
         flat_lse = cute.make_tensor(lse.iterator, cute.make_layout((cute.size(lse),)))
         fprop_dense._attn_launch(
-            q_view, k_view, v_view, flat_bits, ranges, modes, order, flat_out, flat_out32, flat_lse, scale, Int32(bits.shape[1]), stream, hq // hkv, hq
+            q_view,
+            k_view,
+            v_view,
+            flat_bits,
+            ranges,
+            modes,
+            order,
+            flat_out,
+            flat_out32,
+            flat_lse,
+            scale,
+            Int32(bits.shape[1]),
+            stream,
+            hq // hkv,
+            hq,
+            use_pdl=True,
         )
         # Past 16384 tokens a gathered query keeps its own CTA, which spreads a long sequence evenly over the SMs.
         if total <= 16384:
@@ -97,7 +112,7 @@ def _launch(
 
             fprop_n64_sm107._fprop_host(q, k, v, out, out32, lse, ids, counts, lo, hi, first, last, None, scale, stream, arch)
         else:
-            fprop_sm100._fprop_host(q, k, v, out, out32, lse, ids, counts, lo, hi, first, last, None, scale, stream, arch)
+            fprop_sm100._fprop_host(q, k, v, out, out32, lse, ids, counts, lo, hi, first, last, None, scale, stream, arch, use_pdl=True)
 
 
 @lru_cache(maxsize=None)
