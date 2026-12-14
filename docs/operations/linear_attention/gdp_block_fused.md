@@ -63,7 +63,7 @@ assert torch.equal(torch.cat([head, tail]).view(torch.int16), whole.view(torch.i
 | Operand | Shape | Dtype | Notes |
 | --- | --- | --- | --- |
 | `x` | `[tokens, 772 H]` | bf16 | Packed rows of every sequence of the call, at least one token. Unit-stride rows that start a multiple of 16 bytes apart; 16-byte aligned. |
-| `cu_seqlens` | `[sequences + 1]` | int32 or int64 | Prefix sums of the sequence lengths; must partition the call's tokens. |
+| `cu_seqlens` | `[sequences + 1]` | int32 or int64 | Prefix sums of the sequence lengths; must partition the call's tokens (see below). |
 | `conv_weight` | `[704 H, 4]` or `[704 H, 1, 4]` | bf16 | Channel order of `x`'s convolution columns (v, k, q). |
 | `A_log`, `dt_bias` | `[H]` | fp32 | Gate parameters. |
 | `norm_weight` | `[64 H]` | bf16 | Output norm weight. |
@@ -83,6 +83,8 @@ A slot is one row of the three caller-owned buffers `state`, `open_chunk` and `c
 `positions[i]` is the number of tokens sequence `i` has consumed. At position 0 the sequence starts from a zero state and whatever its slot held is ignored. This differs from the op in one point: the block zeroes the slot's `state` row at position 0, where the op takes that row as the caller's initial state.
 
 The recurrence's guards apply to the block's output. A position that does not match the one the slot holds, a slot outside the pool, and a slot that two sequences of one call name give NaN rows of `out` for that sequence and leave the slot refused until a call at position 0. The other sequences of the call are not affected.
+
+`cu_seqlens` is read on the device, so the host does not check that it partitions the call's rows. Offsets that do not are safe and visible: nothing is read or written outside the operands, a sequence whose range leaves the call's rows is refused like a wrong position, and a row of `out` outside every sequence that lies inside the call's rows is NaN. Ranges that overlap each other are not detected.
 
 No slot is written before the host checks of the block and of the recurrence's slot operands pass, so a call that raises leaves `state`, `open_chunk` and `conv_state` as they were.
 
@@ -108,7 +110,7 @@ The whole call is one function of the [C++ launcher](../../utilities/cpp_launche
 
 Every decline is typed and names the operand.
 
-- `NotImplementedError`: a head count that is odd or outside 2 to 80; a part outside compute capability 10.x; operands off a CUDA device; a CuTe DSL older than 4.8.0 or missing; an operand that requires grad outside `torch.no_grad()`; `batch_invariant` or `call_invariant` other than `True`.
+- `NotImplementedError`: a head count that is odd or outside 2 to 80; a part outside compute capability 10.x; operands off a CUDA device; a CuTe DSL older than 4.8.0 or missing; an operand that requires grad outside `torch.no_grad()` (also on a call replayed from C++); `batch_invariant` or `call_invariant` other than `True`.
 - `TypeError`: an operand that is not a tensor, or one of another dtype than the table's.
 - `ValueError`: a shape, stride, alignment or device other than the table's, and a written buffer (`out`, `conv_state`, `state`, `open_chunk`) that shares bytes with another operand.
 
