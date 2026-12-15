@@ -16,6 +16,6 @@ def select_sm107_d512_geometry(facts, knobs):
     split = knobs.split_kv or 1
     group = facts.h_q // facts.h_kv if pack else 1
     two_by_two = facts.d_qk == 576 or (split == 1 and not facts.has_paged_kv and 64 % group == 0)
-    # Native dense packed, paged, split and mixed-KV plans already require 2x2.
-    two_by_two = two_by_two or not facts.uniform_dtype or (not facts.thd and (facts.has_paged_kv or pack or split > 1))
+    # Paged K/V (dense or THD Q), dense packed and split, and mixed-KV plans require 2x2.
+    two_by_two = two_by_two or not facts.uniform_dtype or facts.has_paged_kv or (not facts.thd and (pack or split > 1))
     return explicit_geometry(TWO_BY_TWO if two_by_two else ROLE_SPLIT, facts)

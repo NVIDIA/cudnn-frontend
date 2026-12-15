@@ -161,7 +161,7 @@ from cutlass.cute.runtime import from_dlpack, make_fake_stream
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.pipeline import PipelineTmaUmma, PipelineUmmaAsync
 
-from cudnn._cutlass_compat import LayoutEnum, SmemAllocator, get_smem_capacity_in_bytes
+from cudnn._cutlass_compat import AddressSpace, LayoutEnum, SmemAllocator, get_smem_capacity_in_bytes
 from cudnn._cutlass_helpers.static_persistent_tile_scheduler import PersistentTileSchedulerParams, StaticPersistentTileScheduler
 from cudnn.frost.buffers import cutedsl_state
 from cudnn.frost.tile_dsl import barrier, pointwise, sf_layout, tma
@@ -254,7 +254,7 @@ def swiglu_quant_epilogue(shared, out, out_scale, global_scale, tid, buffer, cha
 
 class SwigluFp4DecodeKernel:
     """The kernel object of one form (``Cfg``): the persistent block-scaled tcgen05 GEMM with the tokens on the N tile and the SwiGLU +
-    block-quantising epilogue.  ``__call__`` is the host launch (called from :func:`launch`), ``frost_swiglu_fp4_decode`` the device
+    block-quantising epilogue.  ``__call__`` is the host launch (called from :func:`launch`), ``frost_swiglu_fp4_dec`` the device
     kernel.  ``str(kernel)`` is the form's compact text followed by the class name: the DSL writes it into the kernel symbol right
     behind the kernel's name, so the symbol's head names the form."""
 
@@ -937,7 +937,7 @@ class SwigluFp4DecodeKernel:
         self.shared_storage = SharedStorage
 
         # Launch the kernel synchronously
-        self.frost_swiglu_fp4_decode(
+        self.frost_swiglu_fp4_dec(
             tiled_mma,
             tiled_mma_sfb,
             tma_atom_a,
@@ -976,7 +976,7 @@ class SwigluFp4DecodeKernel:
 
     # GPU device kernel
     @cute.kernel
-    def frost_swiglu_fp4_decode(
+    def frost_swiglu_fp4_dec(
         self,
         tiled_mma: cute.TiledMma,
         tiled_mma_sfb: cute.TiledMma,
@@ -1739,7 +1739,7 @@ class SwigluFp4DecodeKernel:
                 cute.arch.dealloc_tmem(acc_tmem_ptr, self.num_tmem_alloc_cols, is_two_cta=use_2cta_instrs)
         griddepcontrol_launch_dependents()
 
-    frost_swiglu_fp4_decode.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    frost_swiglu_fp4_dec.set_name_prefix("cudnn")
 
     @staticmethod
     def _compute_grid(
@@ -1796,9 +1796,8 @@ def launch(
     m = activation.shape[0]
     a = cute.make_tensor(cute.recast_ptr(weight.iterator, dtype=cutlass.Float4E2M1FN), cute.make_ordered_layout((n, k, 1), order=(1, 0, 2)))
     b = cute.make_tensor(cute.recast_ptr(activation.iterator, dtype=cutlass.Float4E2M1FN), cute.make_ordered_layout((m, k, 1), order=(1, 0, 2)))
-    # The product is never stored: C is a NULL-pointer tensor that carries the shape (2 x INTERMEDIATE, rows) and the bf16 staging
-    # dtype only.  No buffer stands behind it.
-    c = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, 0, cute.AddressSpace.gmem, assumed_align=16), cute.make_ordered_layout((n, m, 1), order=(0, 1, 2)))
+    # C carries the product shape and BF16 staging dtype; the product is never stored.
+    c = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, 0, AddressSpace.gmem, assumed_align=16), cute.make_ordered_layout((n, m, 1), order=(0, 1, 2)))
     sa = cute.make_tensor(cute.recast_ptr(weight_scale.iterator, dtype=cutlass.Float8E4M3FN), cute.make_layout(weight_scale.shape))
     sb = cute.make_tensor(cute.recast_ptr(activation_scale.iterator, dtype=cutlass.Float8E4M3FN), cute.make_layout(activation_scale.shape))
     gemm(a, b, sa, sb, c, alpha, max_clusters, stream, out, out_scale, out_global_scale)

@@ -120,7 +120,8 @@ def _build_graph(q, k, v, cu, max_seqlen, stats_layout, pack, policy, monkeypatc
     else:
         assert all(m._BOUNDED_THD_DECODE == (q.dtype == torch.bfloat16) for m in loaded)
     assert all(int(m.CFG.PACK_GQA) == pack for m in loaded), "The executed kernel must honor the requested packing mode"
-    expected_group = math.gcd(hq // hkv, 128) if pack else 1
+    # The Rubin body packs a whole group that does not divide its 128-row tile (dead tail rows); SM100 packs the gcd.
+    expected_group = (hq // hkv if arch == "sm107" else math.gcd(hq // hkv, 128)) if pack else 1
     assert all(m.CFG.PACK_G == expected_group for m in loaded), "The kernel must use the expected partial head group"
     if page_tables is not None:
         assert all(m.CFG.PAGED_KV for m in loaded), "The paged bounded decoder must be exercised"

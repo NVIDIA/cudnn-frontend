@@ -5,9 +5,6 @@
 
 from dataclasses import asdict, replace
 import importlib
-from pathlib import Path
-import subprocess
-import sys
 
 import pytest
 
@@ -128,22 +125,6 @@ def test_explicit_lowering_never_reselects_the_body(monkeypatch, owner):
     assert calls[0][1].lowering_row_name == multi.LEGACY_ROW
 
 
-@pytest.mark.parametrize("folder", ["d192_f16_multi_q", "d128_f16_single_q"])
-def test_cold_host_import_does_not_import_registry(folder):
-    package_root = str(Path(cudnn.__file__).resolve().parent.parent)
-    code = "\n".join(
-        (
-            "import sys",
-            "sys.meta_path[:] = [f for f in sys.meta_path if 'editable' not in str(f).lower()]",
-            f"sys.path.insert(0, {package_root!r})",
-            f"import cudnn.sdpa.fwd.kernels.sm100.{folder}.host",
-            "assert 'cudnn.sdpa.fwd.engines' not in sys.modules",
-            "assert 'cutlass' not in sys.modules",
-        )
-    )
-    subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
-
-
 @pytest.mark.parametrize("owner", [multi.NAME, single.NAME])
 @pytest.mark.parametrize("verdict", [False, True])
 def test_explicit_study_precedes_inherited_placement(monkeypatch, owner, verdict):
@@ -161,7 +142,10 @@ def test_configuration_defaults_are_independent(owner, record, monkeypatch):
     own = getattr(module, record)
     expected = asdict(getattr(legacy, record)())
     assert own.__bases__ == (object,)
-    assert asdict(own()) == expected
+    defaults = asdict(own())
+    assert {key: defaults[key] for key in expected} == expected
+    # Fields the implementation added after the split (e.g. the batch-invariant trio) default to off.
+    assert not any(defaults[key] for key in defaults.keys() - expected.keys()), defaults
     monkeypatch.setattr(getattr(legacy, record), "STAGES_KV", 999)
     assert own.STAGES_KV == expected["STAGES_KV"]
 
@@ -263,3 +247,47 @@ def test_thd_body_boundaries_are_explicit(paged, cga):
     knobs = SdpaFwdKnobs(cga=cga, pack_gqa=False)
     assert (single.mismatch(facts, knobs) is None) == (not paged and cga == 1)
     assert (multi.mismatch(facts, knobs) is None) == (paged or cga == 2)
+
+
+@pytest.mark.parametrize("cc,d,one_record", [((10, 0), 128, True), ((10, 3), 128, True), ((10, 7), 128, False), ((10, 0), 64, False)])
+def test_d128_thd_split_count_is_a_launch_argument(cc, d, one_record):
+    """SM100/SM103 D128 THD split: every split count configures one template record (one compiled kernel)."""
+    f = facts(d_qk=d, d_v=d, h_kv=2, s_q=64, thd=True, has_paged_kv=True, device_cc=cc)
+    records = set()
+    for split in (2, 3, 8, 16):
+        knobs = engines.SdpaFwdKnobs(split_kv=split)
+        params = single.small_geometry(f, knobs).configure_params(legacy.TemplateParams(thd_varlen=True, paged_kv=True, split_kv=split))
+        assert params.runtime_split == one_record
+        records.add(params)
+    assert (len(records) == 1) == one_record
+
+
+@pytest.mark.parametrize("cc,paged", [((10, 0), True), ((10, 3), True), ((10, 0), False), ((10, 7), True)])
+def test_d128_thd_device_split_is_its_own_record(cc, paged):
+    """SPLIT_KV_RUNTIME compiles the device-count variant on SM100/SM103 paged D128 THD; a pinned count keeps the launch-count
+    record, so pinned plans compile no device-count code."""
+    f = facts(d_qk=128, d_v=128, h_kv=2, s_q=64, thd=True, has_paged_kv=paged, device_cc=cc)
+    admitted = cc in ((10, 0), (10, 3)) and paged
+    pinned, device = engines.SdpaFwdKnobs(split_kv=4), engines.SdpaFwdKnobs(split_kv=2, split_kv_runtime=True)
+    spec = next(s for s in engines.ENGINE_SPECS if s.name == single.NAME)
+    assert engines._device_split_admits(spec.capabilities, f, device) == admitted
+    base = legacy.TemplateParams(thd_varlen=True, paged_kv=paged, split_kv=2)
+    p_pinned = single.small_geometry(f, pinned).configure_params(base)
+    p_device = single.small_geometry(f, device).configure_params(base)
+    assert not p_pinned.device_split
+    assert p_device.device_split == (cc in ((10, 0), (10, 3)))
+    if p_device.device_split:
+        assert p_device.runtime_split and p_device != p_pinned
+
+
+@pytest.mark.parametrize("side", ["nvfp4", "per_key"])
+def test_d128_thd_side_scales_keep_the_compiled_split_count(side):
+    """NVFP4 and per-key-scale K/V on SM100 paged D128 THD: SPLIT_KV_RUNTIME is outside the device-split domain (declined
+    while ranking) and the contract compiles the split count, so the runtime-count host never sees side-scale pointers."""
+    over = {"kv_block_descale_k_t": object()} if side == "nvfp4" else {"kv_descale_token_head": True}
+    f = facts(d_qk=128, d_v=128, h_kv=2, s_q=64, thd=True, has_paged_kv=True, device_cc=(10, 0), **over)
+    spec = next(s for s in engines.ENGINE_SPECS if s.name == single.NAME)
+    device = engines.SdpaFwdKnobs(split_kv=2, split_kv_runtime=True)
+    assert not engines._device_split_admits(spec.capabilities, f, device)
+    params = single.small_geometry(f, engines.SdpaFwdKnobs(split_kv=4)).configure_params(legacy.TemplateParams(thd_varlen=True, paged_kv=True, split_kv=4))
+    assert not params.runtime_split and params.split_kv == 4

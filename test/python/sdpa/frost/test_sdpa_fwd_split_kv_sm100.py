@@ -586,7 +586,8 @@ def _fp8_family_split(kfile, dtype_qkv, splits, cta_mma, mx, *, d_qk=128, d_v=12
 
         # Bind the pointer ABI directly to preserve inspection of partial O/LSE
         # before combine. Keep every scalar owner alive until the final sync.
-        scales = [torch.ones(1, dtype=torch.float32, device=dev) for _ in range(4)]
+        # descale_q/k/v, scale_o, then descale_s/scale_s after amax_o.
+        scales = [torch.ones(1, dtype=torch.float32, device=dev) for _ in range(6)]
         o_desc = torch.zeros(1, dtype=torch.int64, device=dev)
 
         fn(
@@ -616,12 +617,19 @@ def _fp8_family_split(kfile, dtype_qkv, splits, cta_mma, mx, *, d_qk=128, d_v=12
             None,
             (cutlass.Int64(0), cutlass.Int64(0)),
             cutlass.Int32(0),
-            *(ptr(t, cutlass.Float32, 4) for t in scales),
+            *(ptr(t, cutlass.Float32, 4) for t in scales[:4]),
             ptr(amax_o, cutlass.Float32, 4),
+            *(ptr(t, cutlass.Float32, 4) for t in scales[4:]),
             None,
             None,
             (cutlass.Int64(0), cutlass.Int64(0), cutlass.Int64(0)),
             None,
+            None,  # thd_origin_ptrs
+            # final O / Stats of the in-launch reduction: unused by the two-launch form, but the stride slots stay typed.
+            None,
+            None,
+            (cutlass.Int64(0), cutlass.Int64(0), cutlass.Int64(0)),
+            (cutlass.Int64(0), cutlass.Int64(0), cutlass.Int64(0)),
             stream=stream,
         )
         qf, kf, vf = (t.float().permute(0, 2, 1, 3) for t in (q, k, v))

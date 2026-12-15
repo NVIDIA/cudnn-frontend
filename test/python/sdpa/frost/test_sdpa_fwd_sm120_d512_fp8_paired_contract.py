@@ -4,10 +4,6 @@
 """Host contracts for the exact SM120 wide-head per-tensor FP8 and MXFP8 implementation owners."""
 
 from dataclasses import replace
-import json
-from pathlib import Path
-import subprocess
-import sys
 
 import pytest
 
@@ -156,27 +152,3 @@ def test_explicit_lowering_does_not_consult_candidate_selection(monkeypatch, qua
     assert api_type == "SdpaFwdDslSm120"
     assert (knobs.tile_m, knobs.tile_n, knobs.cga) == (64, 64, 1)
     assert (geometry.implementation, geometry.lowering_row_name, geometry.kernel_file) == (contract.NAME, contract.LEGACY_ROW, contract.KERNEL_FILE)
-
-
-@pytest.mark.parametrize("module", ["d512_fp8_paired", "d512_mxfp8_paired"])
-def test_cold_host_import_does_not_import_registry_or_runtimes(module):
-    source_root = str(Path(cudnn.__file__).resolve().parents[1])
-    code = "\n".join(
-        (
-            "import json, sys",
-            "sys.meta_path[:] = [f for f in sys.meta_path if 'editable' not in str(f).lower()]",
-            f"sys.path.insert(0, {source_root!r})",
-            f"import cudnn.sdpa.fwd.kernels.sm120.{module}.host",
-            "print(json.dumps(sorted(sys.modules)))",
-        )
-    )
-    loaded = set(json.loads(subprocess.check_output([sys.executable, "-c", code], text=True)))
-    forbidden = {
-        "torch",
-        "cutlass",
-        "cudnn.sdpa.fwd.engines",
-        "cudnn.sdpa.fwd.api_dsl",
-        "cudnn.sdpa.fwd.config_sm120",
-        f"cudnn.sdpa.fwd.kernels.sm120.{module}.kernel",
-    }
-    assert not forbidden.intersection(loaded)

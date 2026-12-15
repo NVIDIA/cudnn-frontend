@@ -6,10 +6,10 @@
 import cudnn
 import pytest
 
-from cudnn.conv.frost.engine import FrostConvEngine
-from utils import requires_dense_cutedsl, requires_sm100
+from cudnn.conv.frost.fprop_engine import FrostConvFpropEngine
+from utils import requires_dense_cutedsl, requires_frost_conv_sm
 
-pytestmark = [pytest.mark.L0, requires_sm100, requires_dense_cutedsl]
+pytestmark = [pytest.mark.L0, requires_frost_conv_sm, requires_dense_cutedsl]
 
 _BLOCK_SIZE = 16
 
@@ -55,4 +55,4 @@ def test_dense_conv_rejects_output_block_scale_quantize(epilogue) -> None:
     graph.validate()
 
     with pytest.raises(NotImplementedError, match=r"fused block-scale quantize .* only supported when both convolution inputs"):
-        FrostConvEngine().check_support(graph)
+        FrostConvFpropEngine().check_support(graph)

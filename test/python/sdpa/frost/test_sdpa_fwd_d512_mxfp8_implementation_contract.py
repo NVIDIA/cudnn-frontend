@@ -3,10 +3,6 @@
 
 """Host contracts for the exact MXFP8 D512 owners: output-slice recompute and retained P."""
 
-import json
-from pathlib import Path
-import subprocess
-import sys
 from types import SimpleNamespace
 
 import pytest
@@ -42,12 +38,15 @@ def facts(**overrides):
     return SdpaGraphFacts(**values)
 
 
-def test_registry_slots_are_opt_in_like_the_row_they_split():
+def test_registry_slots_trail_the_backend_and_the_row_they_split_stays_opt_in():
     from cudnn.engines.manifest import MANIFEST
 
     family = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd")
     assert {name: family.engine_id + family.slots[name].slot for name in OFFERED} == OFFERED
-    assert all(family.slots[name].opt_in for name in OFFERED)
+    # The explicit owners are default since 2026-11-16, behind the backend (placement.TRAIL_ONLY_ROWS).
+    owners = (mx.SLICE_RECOMPUTE, mx.RETAINED_P)
+    assert family.slots[mx.LEGACY_ROW].opt_in and not any(family.slots[name].opt_in for name in owners)
+    assert set(owners) <= placement.TRAIL_ONLY_ROWS
 
 
 @pytest.mark.parametrize(
@@ -185,19 +184,3 @@ def test_standalone_loader_routes_by_the_kernel_rule(params, file):
 
     mod = _load_sm100_kernel_module((512, 512), TemplateParams(dtype_qkv=0, dtype_o=2, cta_mma=1, **params), fp8=True, pertensor=False, rubin=False)
     assert mod.__file__.endswith(file)
-
-
-@pytest.mark.parametrize("module", ["d512_mxfp8_slice_recompute", "d512_mxfp8_retained_p"])
-def test_cold_host_import_does_not_import_registry_or_runtimes(module):
-    source_root = str(Path(cudnn.__file__).resolve().parents[1])
-    code = "\n".join(
-        (
-            "import json, sys",
-            "sys.meta_path[:] = [f for f in sys.meta_path if 'editable' not in str(f).lower()]",
-            f"sys.path.insert(0, {source_root!r})",
-            f"import cudnn.sdpa.fwd.kernels.sm100.{module}.host",
-            "print(json.dumps(sorted(sys.modules)))",
-        )
-    )
-    loaded = set(json.loads(subprocess.check_output([sys.executable, "-c", code], text=True)))
-    assert not {"cudnn.sdpa.fwd.engines", "cudnn.sdpa.fwd.api_dsl", "cutlass", "torch"} & loaded

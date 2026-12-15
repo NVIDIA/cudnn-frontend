@@ -278,6 +278,15 @@ def get_dtype_rcp_limits(dtype: torch.dtype) -> float:
     return 1.0
 
 
+def glu_ref(up, gate, act_func="swiglu", linear_offset=None, geglu_alpha=1.702, glu_clamp_max=7.0, glu_clamp_min=-7.0):
+    if act_func == "swiglu":
+        return up * (gate * torch.sigmoid(gate))
+    assert act_func == "geglu"
+    gate = gate.clamp(max=glu_clamp_max)
+    up = up.clamp(min=glu_clamp_min, max=glu_clamp_max)
+    return (up + (1.0 if linear_offset is None else linear_offset)) * gate * torch.sigmoid(geglu_alpha * gate)
+
+
 def run_gemm_swiglu_quant_ref(
     a_ref,
     b_ref,
@@ -290,6 +299,7 @@ def run_gemm_swiglu_quant_ref(
     c_dtype,
     sfc_dtype,
     sf_vec_size,
+    **glu,
 ):
     res_a = torch.einsum("mkl,mkl->mkl", a_ref, sfa_ref)
     res_b = torch.einsum("nkl,nkl->nkl", b_ref, sfb_ref)
@@ -308,7 +318,7 @@ def run_gemm_swiglu_quant_ref(
     gate_idx = block_cols[1::2].reshape(-1)
     ref_input = ab12_ref.index_select(1, input_idx)
     ref_gate = ab12_ref.index_select(1, gate_idx)
-    c_ref = ref_input * (ref_gate * torch.sigmoid(ref_gate))
+    c_ref = glu_ref(ref_input, ref_gate, **glu)
 
     amax_ref = None
     sfc_ref = None
@@ -359,8 +369,7 @@ def run_gemm_swiglu_quant_ref(
     return ab12_ref_ret, c_ref, sfc_ref, amax_ref
 
 
-def run_gemm_swiglu_ref(a_ref, b_ref, alpha):
-    ab12_ref, c_ref = None, None
+def run_gemm_swiglu_ref(a_ref, b_ref, alpha, **glu):
     if a_ref.dtype in {torch.int8, torch.uint8, torch.float8_e4m3fn, torch.float8_e5m2}:
         ab12_ref = alpha * torch.einsum("mkl,nkl->mnl", (a_ref).cpu(), (b_ref).cpu())
     else:
@@ -376,7 +385,7 @@ def run_gemm_swiglu_ref(a_ref, b_ref, alpha):
     block_cols = cols.view(num_blocks, group)
     input_idx = block_cols[0::2].reshape(-1)
     gate_idx = block_cols[1::2].reshape(-1)
-    c_ref = ab12_ref.index_select(1, input_idx) * (ab12_ref.index_select(1, gate_idx) * torch.sigmoid(ab12_ref.index_select(1, gate_idx)))
+    c_ref = glu_ref(ab12_ref.index_select(1, input_idx), ab12_ref.index_select(1, gate_idx), **glu)
     c_ref = c_ref.to(torch.float32)
 
     return ab12_ref, c_ref
@@ -472,12 +481,13 @@ def check_ref_gemm_swiglu(
     c: torch.Tensor,
     alpha: float = 1.0,
     skip_ref: bool = False,
+    **glu,
 ):
     if not skip_ref:
         a_ref = a.clone().to(torch.float32)
         b_ref = b.clone().to(torch.float32)
         with _tf32_reference(a.dtype == torch.float32):
-            ab12_ref, c_ref = run_gemm_swiglu_ref(a_ref, b_ref, alpha)
+            ab12_ref, c_ref = run_gemm_swiglu_ref(a_ref, b_ref, alpha, **glu)
 
         is_ab12_fp8 = ab12.dtype in {torch.float8_e4m3fn, torch.float8_e5m2}
         if is_ab12_fp8:
@@ -502,6 +512,8 @@ def check_ref_gemm_swiglu(
             else:
                 torch.testing.assert_close(c.cpu(), c_ref.to(c.dtype), atol=0.01, rtol=9e-03)
         except AssertionError:
+            if glu.get("act_func", "swiglu") != "swiglu":
+                raise
             import json
 
             try:
@@ -530,6 +542,7 @@ def check_ref_gemm_swiglu_quant(
     sf_vec_size: int = 16,
     alpha: float = 1.0,
     skip_ref: bool = False,
+    **glu,
 ):
     if skip_ref:
         print("Skipping reference check")
@@ -556,6 +569,7 @@ def check_ref_gemm_swiglu_quant(
         c_dtype,
         sfc_dtype,
         sf_vec_size,
+        **glu,
     )
 
     if ab12.dtype in {torch.float8_e4m3fn, torch.float8_e5m2}:

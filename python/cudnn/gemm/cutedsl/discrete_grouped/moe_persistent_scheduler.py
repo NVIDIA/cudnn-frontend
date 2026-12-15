@@ -673,7 +673,7 @@ class MoEPersistentTileScheduler:
         Create a MoE persistent tile scheduler.
 
         :param params: Scheduler parameters (from host)
-        :param offs: Cumsum tensor of token counts per expert, shape (experts,)
+        :param offs: Cumsum tensor of token counts per expert, shape (experts,), int32 or int64
         :param block_idx: CUDA block index
         :param grid_dim: CUDA grid dimensions
         :param counter_ptr: Pointer to gmem atomic counter (dynamic mode only)
@@ -766,49 +766,57 @@ class MoEPersistentTileScheduler:
         """
         assert self.use_dynamic_sched
         ds = self._dynamic_state
-        broadcast_tensor = cute.make_tensor(ds.broadcast_ptr, cute.make_layout((1,)))
-        cluster_idx = Int32(0)
+        cluster_size = self.cluster_shape_mn[0] * self.cluster_shape_mn[1]
+        if const_expr(cluster_size == 1):
+            # One CTA needs no DSMEM broadcast (compute-sanitizer rejects shared::cluster ops in a one-CTA cluster).
+            claim = cute.make_rmem_tensor((1,), Int32)
+            claim[0] = Int32(0)
+            with cute.arch.elect_one(loc=loc, ip=ip):
+                claim[0] = atomic_add_i32(ds.counter_ptr.llvm_ptr, Int32(1), loc=loc, ip=ip)
+            # The full-mask shuffle needs a converged warp, so elect.sync picked lane 0.
+            cluster_idx = cute.arch.shuffle_sync(claim[0], offset=0, mask=0xFFFFFFFF, mask_and_clamp=31)
+        else:
+            broadcast_tensor = cute.make_tensor(ds.broadcast_ptr, cute.make_layout((1,)))
 
-        # --- Producer: leader acquires and broadcasts ---
-        if ds.is_leader_cta:
-            self.cluster_pipeline.producer_acquire(ds.producer_state)
-            full_barrier_ptr = self.cluster_pipeline.sync_object_full.get_barrier(ds.producer_state.index, loc=loc, ip=ip)
-            tidx, _, _ = cute.arch.thread_idx(loc=loc, ip=ip)
-            lane_idx = tidx % Int32(32)
-            cluster_size = self.cluster_shape_mn[0] * self.cluster_shape_mn[1]
+            # --- Producer: leader acquires and broadcasts ---
+            if ds.is_leader_cta:
+                self.cluster_pipeline.producer_acquire(ds.producer_state)
+                full_barrier_ptr = self.cluster_pipeline.sync_object_full.get_barrier(ds.producer_state.index, loc=loc, ip=ip)
+                tidx, _, _ = cute.arch.thread_idx(loc=loc, ip=ip)
+                lane_idx = tidx % Int32(32)
 
-            atomic_idx = Int32(0)
-            if lane_idx == 0:
-                atomic_idx = atomic_add_i32(
-                    ds.counter_ptr.llvm_ptr,
-                    Int32(1),
-                    loc=loc,
-                    ip=ip,
-                )
-            atomic_idx = cute.arch.shuffle_sync(
-                atomic_idx,
-                offset=0,
-                mask=0xFFFFFFFF,
-                mask_and_clamp=31,
-            )
-
-            if lane_idx < Int32(cluster_size):
-                store_i32_to_peer_cluster_smem_async(
-                    ds.broadcast_ptr,
+                atomic_idx = Int32(0)
+                if lane_idx == 0:
+                    atomic_idx = atomic_add_i32(
+                        ds.counter_ptr.llvm_ptr,
+                        Int32(1),
+                        loc=loc,
+                        ip=ip,
+                    )
+                atomic_idx = cute.arch.shuffle_sync(
                     atomic_idx,
-                    full_barrier_ptr,
-                    lane_idx,
-                    loc=loc,
-                    ip=ip,
+                    offset=0,
+                    mask=0xFFFFFFFF,
+                    mask_and_clamp=31,
                 )
 
-            self._cluster_producer_commit(loc=loc, ip=ip)
+                if lane_idx < Int32(cluster_size):
+                    store_i32_to_peer_cluster_smem_async(
+                        ds.broadcast_ptr,
+                        atomic_idx,
+                        full_barrier_ptr,
+                        lane_idx,
+                        loc=loc,
+                        ip=ip,
+                    )
 
-        ds.producer_state.advance()
+                self._cluster_producer_commit(loc=loc, ip=ip)
 
-        # --- Consumer: all CTAs read the broadcast value ---
-        self.cluster_pipeline.consumer_wait(ds.consumer_state)
-        cluster_idx = broadcast_tensor[0]
+            ds.producer_state.advance()
+
+            # --- Consumer: all CTAs read the broadcast value ---
+            self.cluster_pipeline.consumer_wait(ds.consumer_state)
+            cluster_idx = broadcast_tensor[0]
 
         return cluster_idx
 
@@ -816,9 +824,10 @@ class MoEPersistentTileScheduler:
     @cute.jit
     def _release_cluster_idx(self, *, loc=None, ip=None) -> None:
         """Release the cluster broadcast slot after the fetched value has been consumed."""
-        ds = self._dynamic_state
-        self._cluster_consumer_release(loc=loc, ip=ip)
-        ds.consumer_state.advance()
+        if const_expr(self.cluster_shape_mn[0] * self.cluster_shape_mn[1] > 1):
+            ds = self._dynamic_state
+            self._cluster_consumer_release(loc=loc, ip=ip)
+            ds.consumer_state.advance()
 
     @dsl_user_op
     @cute.jit
@@ -937,9 +946,9 @@ class MoEPersistentTileScheduler:
             return cluster_tile_m_cnt * cluster_tile_n_cnt
         else:  # 2Dx3D
             # Variable M (tokens), fixed N
-            tokens_i = self.offs[expert_idx]
+            tokens_i = Int32(self.offs[expert_idx])
             if expert_idx > 0:
-                tokens_i = tokens_i - self.offs[expert_idx - 1]
+                tokens_i = tokens_i - Int32(self.offs[expert_idx - 1])
             cluster_tile_m_cnt = (tokens_i + self.cluster_tile_m - 1) // self.cluster_tile_m
             cluster_tile_n_cnt = (self.intermediate + self.cluster_tile_n - 1) // self.cluster_tile_n
             return cluster_tile_m_cnt * cluster_tile_n_cnt
@@ -1001,9 +1010,9 @@ class MoEPersistentTileScheduler:
             cluster_tile_n_cnt = (self.intermediate + self.cluster_tile_n - 1) // self.cluster_tile_n
         else:  # 2Dx3D
             # Variable M (tokens), fixed N
-            tokens_i = self.offs[expert_idx]
+            tokens_i = Int32(self.offs[expert_idx])
             if expert_idx > 0:
-                tokens_i = tokens_i - self.offs[expert_idx - 1]
+                tokens_i = tokens_i - Int32(self.offs[expert_idx - 1])
             cluster_tile_m_cnt = (tokens_i + self.cluster_tile_m - 1) // self.cluster_tile_m
             cluster_tile_n_cnt = (self.intermediate + self.cluster_tile_n - 1) // self.cluster_tile_n
         return (cluster_tile_m_cnt, cluster_tile_n_cnt)
@@ -1028,7 +1037,7 @@ class MoEPersistentTileScheduler:
             return (self.hidden + self.cta_tile_k - 1) // self.cta_tile_k
         else:  # 2Dx2D
             # K is tokens_i (variable per expert)
-            tokens_i = self.offs[expert_idx]
+            tokens_i = Int32(self.offs[expert_idx])
             if expert_idx > cutlass.Int32(0):
-                tokens_i = tokens_i - self.offs[expert_idx - 1]
+                tokens_i = tokens_i - Int32(self.offs[expert_idx - 1])
             return (tokens_i + self.cta_tile_k - 1) // self.cta_tile_k

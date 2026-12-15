@@ -34,7 +34,10 @@ def _cc():
 
 
 needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="a CUDA device is needed for the input tensors")
-needs_sm100_family = pytest.mark.skipif(_cc() is None or _cc()[0] != 10, reason=f"the scorer is a tcgen05 kernel (cc 10.x); found {_cc()}")
+needs_sm100_family = pytest.mark.skipif(
+    _cc() is None or (_cc() != (9, 0) and _cc()[0] != 10),
+    reason=f"qsa_select_forward requires SM90 or SM100-family (cc 10.x); found {_cc()}",
+)
 # Below FROST's CuTe DSL floor the selector declines by VERSION ahead of its later gates (the head groups, the target, the device family)
 # and ahead of any scorer launch (Rule 7): the cells that expect one of those later answers, and every accept cell, skip there instead of
 # failing; the form checks ahead of the gate and the version-decline cell itself run on any DSL.
@@ -99,11 +102,11 @@ def _assert_selection(block_ids, scores, ref, top_k, tie_tol=1e-4):
         assert bool((gap <= tie_tol).all()), f"{int(differs.sum())} ids differ from torch.topk beyond a tie (max gap {float(gap.max()):.3e})"
 
 
-def _inputs(lengths, n_blocks_max, device, seed=0, n_heads=_H):
+def _inputs(lengths, n_blocks_max, device, seed=0, n_heads=_H, dtype=torch.bfloat16):
     g = torch.Generator(device=device).manual_seed(seed)
     total = sum(lengths)
-    qi = torch.randn(total, n_heads, _D, dtype=torch.bfloat16, device=device, generator=g)
-    kbar = torch.randn(len(lengths), n_blocks_max, _D, dtype=torch.bfloat16, device=device, generator=g)
+    qi = torch.randn(total, n_heads, _D, dtype=dtype, device=device, generator=g)
+    kbar = torch.randn(len(lengths), n_blocks_max, _D, dtype=dtype, device=device, generator=g)
     return qi, kbar, _cu(lengths, device)
 
 
@@ -193,8 +196,8 @@ def test_qsa_select_declines_a_dsl_without_the_target(monkeypatch):
 def test_qsa_select_declines_devices_below_the_sm100_family(monkeypatch):
     device = torch.device("cuda")
     qi, kbar, cu = _inputs([8], 4, device)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (9, 0))
-    with pytest.raises(NotImplementedError, match=r"cc 10\.x.*found cc 9\.0"):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (8, 0))
+    with pytest.raises(NotImplementedError, match=r"SM90 or SM100-family.*found cc 8\.0"):
         qsa_select_forward(qi, kbar, cu, top_k=2)
 
 
@@ -204,12 +207,12 @@ def test_qsa_select_rejects_a_mixed_or_unsupported_cache_dtype():
     weights with e4m3 inputs are refused (the MXFP8 scorer takes bf16 weights)."""
     device = torch.device("cuda")
     qi, kbar, cu = _inputs([8], 4, device)
-    with pytest.raises(ValueError, match="both be bfloat16, or both float8_e4m3fn"):
+    with pytest.raises(ValueError, match="both be bfloat16, both float16, or both float8_e4m3fn"):
         qsa_select_forward(qi.to(_E4M3), kbar, cu, top_k=2)
-    with pytest.raises(ValueError, match="both be bfloat16, or both float8_e4m3fn"):
+    with pytest.raises(ValueError, match="both be bfloat16, both float16, or both float8_e4m3fn"):
         qsa_select_forward(qi, kbar.to(_E4M3), cu, top_k=2)
-    with pytest.raises(ValueError, match="both be bfloat16, or both float8_e4m3fn"):
-        qsa_select_forward(qi.half(), kbar.half(), cu, top_k=2)
+    with pytest.raises(ValueError, match="both be bfloat16, both float16, or both float8_e4m3fn"):
+        qsa_select_forward(qi.float(), kbar.float(), cu, top_k=2)
     with pytest.raises(ValueError, match="bfloat16 head weights"):
         qsa_select_forward(qi.to(_E4M3), kbar.to(_E4M3), cu, top_k=2, w=torch.ones(8, _H, dtype=torch.float32, device=device))
 
@@ -425,19 +428,42 @@ def test_unit_scale_blob_views_of_one_bucket_keep_the_batched_decode_packing_con
 
 @needs_dsl_floor
 @needs_sm100_family
-@pytest.mark.parametrize("n_blocks", [1, 7, 512, 513, 8192, 65536])
-def test_qsa_select_matches_topk_of_the_fp64_reference(n_blocks):
+@pytest.mark.parametrize(
+    "dtype,n_heads,n_blocks",
+    [
+        *(pytest.param(torch.bfloat16, _H, n_blocks, id=f"bf16-h4-b{n_blocks}") for n_blocks in (1, 7, 512, 513, 8192, 65536)),
+        *(
+            pytest.param(
+                torch.float16,
+                n_heads,
+                32,
+                marks=pytest.mark.skipif(_cc() != (9, 0), reason="FP16 selector is currently supported on SM90"),
+                id=f"fp16-h{n_heads}-b32",
+            )
+            for n_heads in (4, 8, 16, 32, 64)
+        ),
+    ],
+)
+def test_qsa_select_matches_topk_of_the_fp64_reference(dtype, n_heads, n_blocks):
     """top_k = 512 over n_blocks compressed keys: the selected set equals torch.topk of the fp64 reference up to
     ties at the 512th score; -1 padded below 512 visible blocks (the identity region selects every visible block).
     Short key lengths run a whole sequence from position 0 (its last 3 tokens trail the last complete block);
     the long ones score the last rows of a sequence through ``q_pos0`` so every row sees up to n_blocks keys."""
     device = torch.device("cuda")
+    if dtype == torch.float16:
+        lengths, top_k, q_pos0, n_blocks_per_seq = [17, 20], 3, None, None
+        qi, kbar, cu = _inputs(lengths, n_blocks, device, seed=n_heads, n_heads=n_heads, dtype=dtype)
+        result = qsa_select_forward(qi, kbar, cu, top_k=top_k)
+        torch.cuda.synchronize()
+        ref = _qsa_reference(qi, kbar, cu, q_pos0, QSA_BLOCK_SIZE, _D**-0.5)
+        _assert_selection(result["block_ids"], result["scores"], ref, top_k, tie_tol=1e-3)
+        return
     if n_blocks <= QSA_TOP_K:
         s_q, pos0 = QSA_BLOCK_SIZE * n_blocks + QSA_BLOCK_SIZE - 1, 0
     else:
         s_q = 128 if n_blocks <= 8192 else 64
         pos0 = QSA_BLOCK_SIZE * n_blocks - s_q
-    qi, kbar, cu = _inputs([s_q], n_blocks, device, seed=n_blocks)
+    qi, kbar, cu = _inputs([s_q], n_blocks, device, seed=n_blocks, n_heads=n_heads, dtype=dtype)
     q_pos0 = torch.tensor([pos0], dtype=torch.int32, device=device)
 
     result = qsa_select_forward(qi, kbar, cu, q_pos0=q_pos0, n_blocks_per_seq=[n_blocks])
@@ -703,7 +729,9 @@ def test_qsa_select_on_an_explicit_stream_with_a_cold_weight_bucket_matches_the_
     weights_ptr = (entry[0] if isinstance(entry, tuple) else entry).data_ptr() if entry is not None else 0
     print(f"premise: parked_at_issue={parked_at_issue} buckets_created={created}; weights at 0x{weights_ptr:x}, poisoned block 0x{poison_ptr:x}")
     assert parked_at_issue, "the premise: the ambient stream must still be busy when the call was issued"
-    assert created == 1, "the premise: the call created the weight bucket (it was cold)"
+    if _cc() != (9, 0):
+        # SM90's selector hardcodes constant weight 1.0 in-kernel when w is None, so it allocates no weight bucket.
+        assert created == 1, "the premise: the call created the weight bucket (it was cold)"
     ids_side, ids_ctl = torch.sort(outs["side"][0], dim=-1).values, torch.sort(outs["control"][0], dim=-1).values
     differ = int((ids_side != ids_ctl).any(dim=-1).sum())
     assert (

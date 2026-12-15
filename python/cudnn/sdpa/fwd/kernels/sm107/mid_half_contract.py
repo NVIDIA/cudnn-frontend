@@ -62,8 +62,8 @@ class Geometry:
         )
 
     def configure_params(self, params):
-        # The existing D192 and D256 factories retain generic d_flavor=128.
-        # Their local geometry determines operand widths; do not rewrite it.
+        if self.implementation == D192:
+            return replace(params, d_flavor=192)
         if self.implementation == LOOKAHEAD and self.d_qk == 128:
             return replace(params, softmax_wgs=1, s_slots=2, cta_mma=1)
         if self.implementation == SWAP_AB:

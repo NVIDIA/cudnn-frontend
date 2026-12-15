@@ -9,8 +9,8 @@ ratio-causal K range under CLC persistent scheduling, with K as the MMA's A oper
 packed Q as the B operand.  A load warp streams Q / K by TMA and stages the tile's per-head vector
 (W or the scaled LSE) in SMEM, an MMA warp fills TMEM accumulators, a CLC warp fetches the next
 tile, and math warpgroups reduce the heads.  :class:`ScoreKernelSm100` holds that common
-configuration and the host / device helpers; :class:`BlockScaledScoreSm100Mixin` adds the E8M0
-scale plumbing (scale TMA, SMEM -> TMEM S2T copies) of the MXFP8 / MXFP4 kernels.
+configuration and the host / device helpers; :class:`BlockScaledScoreSm100Mixin` adds the block-scale
+plumbing (scale TMA, SMEM -> TMEM S2T copies) of the MXFP8 / MXFP4 (E8M0) and NVFP4 (E4M3) kernels.
 """
 
 from __future__ import annotations
@@ -173,10 +173,29 @@ class ScoreKernelSm100:
         mode = [1, 2, 0] if const_expr(rank == 3) else [1, 0]
         return cute.make_tensor(t.iterator, cute.select(t.layout, mode=mode))
 
-    def _tile_scheduler(self, seqlen_q, batch_size):
-        """One CLC work tile per packed m block and batch."""
+    def _tile_scheduler(self, seqlen_q, batch_size, total_q=None):
+        """CLC grid of one work tile per (m block, sequence), or for varlen the token-ordered grid of
+        :meth:`_packed_tile_to_seq` when it is smaller: it grows with tokens plus slots, not slots * ``max_seqlen_q``.
+
+        Args:
+            seqlen_q: Query tokens per sequence (BSHD) or ``max_seqlen_q`` (varlen).
+            batch_size: Batch size (BSHD) or ``cu_seqlens_q`` slots, empty ones included (varlen).
+            total_q: Packed query tokens (varlen); ``None`` keeps the (m block, sequence) grid.
+
+        Returns:
+            params: ``ClcDynamicPersistentTileSchedulerParams`` of the chosen grid.
+            grid_dim: Launch grid; ``gridDim.z == 1`` marks the token-ordered grid.
+        """
         num_m_blocks = cute.ceil_div(seqlen_q * self.qhead_per_kvhead, self.m_block_size)
-        params = utils.ClcDynamicPersistentTileSchedulerParams((num_m_blocks, 1, batch_size), (*self.cluster_shape_mn, 1))
+        grid_x, grid_z = num_m_blocks, batch_size
+        if const_expr(total_q is not None):
+            g = self.q_tokens_per_tile
+            num_packed = (total_q + batch_size * (g - 1)) // g  # P[batch_size]: the last sequence ends by then
+            # Runtime extents, so a branch-free select; the quotient form cannot overflow.
+            use_packed = Int32(num_packed // batch_size < num_m_blocks)
+            grid_x = num_m_blocks + use_packed * (num_packed - num_m_blocks)
+            grid_z = batch_size - use_packed * (batch_size - 1)
+        params = utils.ClcDynamicPersistentTileSchedulerParams((grid_x, 1, grid_z), (*self.cluster_shape_mn, 1))
         return params, utils.ClcDynamicPersistentTileScheduler.get_grid_shape(params)
 
     # ------------------------------------------------------------------ device helpers
@@ -193,18 +212,71 @@ class ScoreKernelSm100:
         return cute.ceil_div(max_kv_needed, self.n_block_size)
 
     @cute.jit
-    def _tile_info(self, work_tile, SeqlenInfoCls, mQCausalOffsets):
+    def _tile_info(self, work_tile, SeqlenInfoCls, mQCausalOffsets, seq_hint=None):
         """``(valid, m_block, seqlen, batch_idx, q_causal_offset)`` of a work tile.  Tiles are walked longest first
         (the last m block of a sequence sees the most keys); a valid tile's key-block count is
-        ``_dense_compute_n_blocks`` (left to the caller's ``if valid`` so invalid tiles skip it)."""
+        ``_dense_compute_n_blocks`` (left to the caller's ``if valid`` so invalid tiles skip it).  ``seq_hint``: the
+        ``batch_idx`` of the caller's previous tile (varlen lookup shortcut)."""
         m_block_sched = work_tile.tile_idx[0]
         batch_idx = work_tile.tile_idx[2]
+        if const_expr(self.is_varlen):
+            # A single-row grid is the token-ordered one (_tile_scheduler): map the packed tile index to
+            # (sequence, tile within it). With one slot both grids give the same mapping.
+            _, _, grid_z = cute.arch.grid_dim()
+            if grid_z == 1:
+                batch_idx, m_block_sched = self._packed_tile_to_seq(m_block_sched, SeqlenInfoCls.keywords["mCuSeqlensQ"], seq_hint)
         seqlen = SeqlenInfoCls(batch_idx)
         q_causal_offset = Int32(0) if const_expr(mQCausalOffsets is None) else mQCausalOffsets[batch_idx]
         num_m_blocks_cur = cute.ceil_div(seqlen.seqlen_q * self.qhead_per_kvhead, self.m_block_size)
         valid = m_block_sched < num_m_blocks_cur
         m_block = num_m_blocks_cur - Int32(1) - m_block_sched
         return valid, m_block, seqlen, batch_idx, q_causal_offset
+
+    @cute.jit
+    def _packed_tile_to_seq(self, tile, mCuSeqlensQ, seq_hint=None):
+        """Sequence and local tile index of a tile of the token-ordered varlen grid.
+
+        Sequence ``b`` starts at tile ``P[b] = (cu_q[b] + b * (g - 1)) // g`` (``g`` query tokens per tile), so it
+        starts on a tile boundary and owns ``ceil(len_b / g)`` tiles; tiles after them, up to ``P[b + 1]``, are invalid.
+
+        Args:
+            tile: Tile index in the token-ordered grid.
+            mCuSeqlensQ: ``cu_seqlens_q``, empty slots included.
+            seq_hint: Sequence of the caller's previous tile, tried before the binary search (optional).
+
+        Returns:
+            seq: Last sequence ``b`` with ``P[b] <= tile``.
+            local_tile: ``tile - P[seq]``; at least ``ceil(len_seq / g)`` for an invalid tile.
+        """
+        g = self.q_tokens_per_tile
+        num_seqs = cute.size(mCuSeqlensQ.shape[0]) - 1
+        lo = Int32(0)
+        hi = Int32(num_seqs)
+        if const_expr(g > 1):
+            # Past the last token, P[b0] <= tile for b0 below; if slot b0 is empty, so is every later slot, and any of
+            # them makes the tile invalid.
+            total_q = mCuSeqlensQ[num_seqs]
+            if tile * Int32(g) >= total_q:
+                b0 = (tile * Int32(g) - total_q) // Int32(g - 1)
+                b0 = b0 if b0 < hi else hi - Int32(1)
+                if mCuSeqlensQ[b0] == total_q:
+                    lo = b0
+                    hi = b0 + Int32(1)
+        if const_expr(seq_hint is not None):
+            # A persistent CTA's successive tiles mostly stay in one sequence.
+            if hi - lo > Int32(1):
+                if (mCuSeqlensQ[seq_hint] + seq_hint * Int32(g - 1)) // Int32(g) <= tile:
+                    lo = seq_hint
+                    if tile < (mCuSeqlensQ[seq_hint + Int32(1)] + (seq_hint + Int32(1)) * Int32(g - 1)) // Int32(g):
+                        hi = seq_hint + Int32(1)
+        while hi - lo > Int32(1):
+            mid = (lo + hi) // Int32(2)
+            if (mCuSeqlensQ[mid] + mid * Int32(g - 1)) // Int32(g) <= tile:
+                lo = mid
+            else:
+                hi = mid
+        start = (mCuSeqlensQ[lo] + lo * Int32(g - 1)) // Int32(g)
+        return lo, tile - start
 
     @cute.jit
     def _clc_response_slot(self, clc_response_ptr, clc_state):
@@ -268,7 +340,7 @@ class ScoreKernelSm100:
 
 
 class BlockScaledScoreSm100Mixin:
-    """E8M0 block-scale plumbing of the MXFP8 / MXFP4 score kernels (mixed into a :class:`ScoreKernelSm100`)."""
+    """Block-scale plumbing of the MXFP8 / MXFP4 / NVFP4 score kernels (mixed into a :class:`ScoreKernelSm100`)."""
 
     sf_vec_size = 32
 
@@ -283,7 +355,7 @@ class BlockScaledScoreSm100Mixin:
 
     def _block_scaled_operands(self, mQ, mK, mQScale, mKScale, is_varlen, *, scale_tile_k, q_data_stages, q_scale_stages, k_data_stages, k_scale_stages):
         """Host side: packed Q/K, the block-scaled and data tiled MMAs, SMEM layouts and TMA atoms of Q, K and their
-        E8M0 scale tiles (``scale_tile_k`` wide along the head dim).  Returns a dict; also sets ``self.tma_bytes``."""
+        one-byte scale tiles (``scale_tile_k`` wide along the head dim).  Returns a dict; also sets ``self.tma_bytes``."""
         mQ = self._qk_tensor(mQ)
         mK = self._qk_tensor(mK)
         self.q_dtype = mQ.element_type
@@ -323,7 +395,7 @@ class BlockScaledScoreSm100Mixin:
         tma_atom_K, mK = cute.nvgpu.make_tiled_tma_atom_A(
             tma_load_op, mK, cute.select(sK_layout, mode=[0, 1, 2]), self.mma_tiler_qk, tiled_mma_qk, self.cluster_layout_vmnk.shape
         )
-        # Scale TMA moves the packed E8M0 bytes as Int16 (the blockscaled layouts store two per compact element).
+        # Scale TMA moves the packed scale bytes as Int16 (the blockscaled layouts store two per compact element).
         k_scale_smem_layout = cute.slice_(sKScale_layout, (None, None, None, 0))
         q_scale_smem_layout = cute.slice_(sQScale_layout, (None, None, None, 0))
         tma_atom_KScale, mKScale = cute.nvgpu.make_tiled_tma_atom_A(
@@ -384,7 +456,7 @@ class BlockScaledScoreSm100Mixin:
 
     @cute.jit
     def _s2t_copy_and_partition(self, sSF: cute.Tensor, tSF: cute.Tensor) -> Tuple[cute.TiledCopy, cute.Tensor, cute.Tensor]:
-        """tcgen05 S2T copy of a packed E8M0 scale tile from SMEM into a TMEM SF field (zeros of the blockscaled
+        """tcgen05 S2T copy of a packed scale tile from SMEM into a TMEM SF field (zeros of the blockscaled
         layout's sparse strides filtered out)."""
         tCsSF_compact = cute.filter_zeros(sSF)
         tCtSF_compact = cute.filter_zeros(tSF)

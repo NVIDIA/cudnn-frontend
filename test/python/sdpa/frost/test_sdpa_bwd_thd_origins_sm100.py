@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""SM100 large-head THD backward (explicit role-split/2x2 owners, D in (256, 512]) with independent physical origins.
+"""SM100 large-head THD backward (explicit role-split/2x2 owners, and the cc 10.7 ``sdpa_bwd_sm107_d512`` row; D in (256, 512])
+with independent physical origins.
 
 Every port is bound at its own per-sequence offsets with poisoned gaps between sequences (NaN inputs, sentinel
 outputs).  A chain that addressed a port at the compact length prefixes would read the poison or write the gap.
@@ -13,10 +14,11 @@ import torch
 import cudnn.sdpa.bwd.api_dsl as api_dsl
 from cudnn.sdpa.bwd.kernels.sm100.d512_f16_role_split.host import SdpaBwdDslSm100D512RoleSplit
 import test_sdpa_bwd_thd_d256_sm100 as thd
-from frost_test_utils import requires_dsl, requires_pre_rubin_blackwell
-from test_sdpa_bwd_thd_sm100 import stage2_datapath  # noqa: F401  (fixture: pins and checks the stage-2 body)
+from frost_test_utils import requires_dsl
+from test_sdpa_bwd_thd_sm100 import STAGE2_ARMS, pytestmark as _thd_marks, stage2_datapath  # noqa: F401  (fixture: pins and checks the stage-2 body)
+from test_sdpa_bwd_thd_sm100 import _cc107_runs_only_its_row  # noqa: F401  (autouse: cc 10.7 runs the sm107 arm only)
 
-pytestmark = [requires_dsl, requires_pre_rubin_blackwell]
+pytestmark = [requires_dsl, *(m for m in _thd_marks if m.name == "skipif")]
 _ENGINE = "sdpa_bwd_sm100_d512_role_split"
 _ADAPTER = SdpaBwdDslSm100D512RoleSplit
 _LQ, _LK = (257, 93, 128), (383, 129, 267)
@@ -53,7 +55,7 @@ def test_graph_independent_origins(d, dt, token_major, hq, hkv, causal, bottom_r
     thd.check(p)
 
 
-@pytest.mark.parametrize("stage2_datapath", [True], ids=["2x2"], indirect=True)
+@pytest.mark.parametrize("stage2_datapath", [STAGE2_ARMS["2x2"], STAGE2_ARMS["sm107"]], indirect=True)
 @pytest.mark.parametrize(
     "d,dt,token_major,hq,hkv,causal,bottom_right,window_left",
     [
@@ -86,9 +88,10 @@ def test_graph_deterministic_origins_repeat_bitwise():
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("stage2_datapath", [STAGE2_ARMS["4x1"], STAGE2_ARMS["sm107"]], indirect=True)
 @pytest.mark.parametrize("dt,token_major", [(torch.bfloat16, True), (torch.float16, False)], ids=["bf16-token-stats", "fp16-head-stats"])
 @pytest.mark.parametrize("surface", ["standalone", "graph"])
-def test_origins_rebind_and_replay(monkeypatch, dt, token_major, surface):
+def test_origins_rebind_and_replay(stage2_datapath, monkeypatch, dt, token_major, surface):
     # The shared harness forces two GQA groups through reused scratch; this chain's chunk rule is a module function.
     monkeypatch.setattr(api_dsl.SdpaBwdDslSm100, "_ws_budget_bytes", None, raising=False)
     monkeypatch.setattr(api_dsl, "_sm100_head_chunk_thd", lambda *args, **kwargs: 4)

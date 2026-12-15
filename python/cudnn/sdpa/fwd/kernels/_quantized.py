@@ -29,6 +29,12 @@ def _scale_or_one(scale):
 
 
 @cute.jit
+def _s_gain(scale_s, descale_s):
+    """Scale_S * Descale_S, the factor the graph's S scales put on O (1 when unbound)."""
+    return _scale_or_one(scale_s) * _scale_or_one(descale_s)
+
+
+@cute.jit
 def _descale_qk_negate_bit(descale_q, descale_k):
     """tcgen05 a_negate (bit 13) when the device descale_q * descale_k is negative (#1435)."""
     bit = cutlass.Int32(0)
@@ -42,7 +48,7 @@ def _reset_amax_kernel(amax: cute.Pointer):
     amax.store(cutlass.Float32(0.0))
 
 
-_reset_amax_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_reset_amax_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -50,4 +56,4 @@ def _unscale_amax_kernel(amax: cute.Pointer, scale: cute.Pointer):
     amax.store(amax.load() / scale.load())
 
 
-_unscale_amax_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_unscale_amax_kernel.set_name_prefix("cudnn")

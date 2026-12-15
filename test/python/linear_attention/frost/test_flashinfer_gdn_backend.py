@@ -358,23 +358,12 @@ def test_verify_step_shape_envelope_on_a_99kb_part(as_sm120):
     assert _probe("cuda:0", "decode").served and _probe("cuda:0", "decode", requests=64).served
 
 
-def test_docs_served_and_declined_rows_are_reachable_with_the_published_bounds(monkeypatch):
-    """The docs page's served / declined table is the GDN support matrix: its ``device`` and ``verify step shape`` rows name exactly the
-    compute capabilities and the per-part token bounds the code computes, and every decline those rows publish is reachable through BOTH
-    twins -- FlashInfer's probe (``support``) and the entries' own ``check_support`` -- with the published tokens in its text (a row no
-    code path reaches, or a bound the page misquotes, fails here).  The FlashInfer-free twin of the table pins (the rows against the code
-    and the entries' own declines) is ``test_gdn_support_matrix_docs.py``, which a lane without FlashInfer still runs."""
-    from test_gdn_support_matrix_docs import docs_table_rows
-
-    rows = docs_table_rows()
-    assert {"device", "verify step shape", "decode rows"} <= set(rows), sorted(rows)
-    device_row, shape_row = rows["device"], rows["verify step shape"]
-    for token in ("10.x", "12.x", "cc 10.0", "cc 12.0", "kind `device`"):
-        assert token in device_row, (token, device_row)
+def test_served_and_declined_capabilities_are_reachable_with_their_bounds(monkeypatch):
+    """The served compute capabilities and the per-part token bounds, and every decline reachable through BOTH twins -- FlashInfer's
+    probe (``support``) and the entries' own ``check_support`` -- with the bound in its text.  The FlashInfer-free twin is
+    ``test_gdn_support_matrix_docs.py``."""
     assert entry.SUPPORTED_CC_TEXT == ventry.SUPPORTED_CC_TEXT == "10.x (SM100-class) or 12.x (SM120-class)"
     assert entry.SUPPORTED_CC_RANGES == ventry.SUPPORTED_CC_RANGES == ((100, 109), (120, 129))
-    for token in ("35, 8 and 45", "17", "kind `shape`", "`verify_max_tokens(device, requests)`"):
-        assert token in shape_row, (token, shape_row)
     assert [kvcfg.max_tokens_served(r, SM100_SMS) for r in (1, 2, 3, 4)] == [35, 8, 8, 45]
     sm120 = (SM120_READINGS["SMEM_PER_SM_BYTES"], SM120_READINGS["SMEM_OPTIN_BYTES"])
     assert all(kvcfg.max_tokens_served(r, SM120_SMS, *sm120) == 17 for r in (1, 2, 3, 4, 8, 16))

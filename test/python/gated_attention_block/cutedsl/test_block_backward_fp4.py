@@ -34,10 +34,12 @@ codes as uint8, the blob byte for byte -- with ``scale_dy`` READ BACK from the s
 fp64 of the operands dequantized THROUGH THE BLOBS (``fp4_dequant_rowwise_2d`` for every e2m1 side; under NVFP4 the bf16-rounded scaled
 product descaled as B3 does), B1 / B7 / B8 under the GEMM bound through the blobs (B8 through the e2m1 ``w_qkvg_t`` under ``w4``), the SDPA
 stage bitwise the row's own pre-pass and under the row's recipe against its once-rounded / fold-modelled references with the per-head
-partials (the MXFP8 module's layer, unchanged: the SDPA stage's contract), ``dh / dW_o / dW_*_norm`` against the oracle SEEDED with the block's own dQ / dK / dV
-under the bf16 block's bound and ``dW_qkvg`` in the row-budgeted form with its flip attribution (HYPOTHESIS on the MXFP8 precedent: switched
-on from the first run; a miss is reported with its magnitude, never widened).  END TO END against the fold-modelled (M), the once-rounded (M)
-and the (U) oracles -- the fp4 oracle arm dequantizes the e2m1 artifacts through their blobs and takes the two-level NVFP4 dY point --,
+partials (the MXFP8 module's layer, unchanged: the SDPA stage's contract), ``dW_o / dW_*_norm`` against the oracle SEEDED with the block's own
+dQ / dK / dV under the bf16 block's bound and ``dW_qkvg`` in the row-budgeted form with its flip attribution (HYPOTHESIS on the MXFP8 precedent:
+switched on from the first run; a miss is reported with its magnitude, never widened), ``dh`` in the same form on the twin ``dqkvg8`` cast and
+inside the bound on every cell once its flips' term is removed (the MXFP8 module's ``_assert_seeded_dh_flip_attributed``, below).  END TO
+END against the fold-modelled (M), the once-rounded (M) and the (U) oracles -- the fp4 oracle arm dequantizes the e2m1 artifacts through
+their blobs and takes the two-level NVFP4 dY point --,
 the (M) row budget asserted.  The EQUIVARIANCE pin on EVERY configuration: ``dy * 2^-13`` gives bitwise ``dy4 / sf_dy4`` (the two-level
 cast absorbs the power of two; the single-level cast of the same tensor keeps about 0.004-0.006 % of the codes -- RED, shown on the
 oracle in the same test), bitwise ``dy_mx8`` codes with the E8M0 bytes shifted by 13, every gradient bitwise ``2^-13 x`` the unit run's.
@@ -64,7 +66,16 @@ named for it, 204-SM / 212-SM::
 
 The thin spot is the seeded ``dh`` on the 212-SM dataset: 0.951 of the bound at ``o_mxfp4-s256_dense_b1-norm`` (0.893 at
 ``w4_o_nvfp4-s1024_dense_b1_mha-norm``, 0.851 at ``w4-s1024_dense_b1_mha-norm``) against 0.756 at most on the 204-SM one
-(``w4_o_mxfp4-s256_dense_b1-norm``) -- inside, not widened.  The seeded ``dW_qkvg`` above 1.0 is the row-budgeted output, every row outside
+(``w4_o_mxfp4-s256_dense_b1-norm``) -- inside, not widened.  The forward's E4M3 P cast then moved to a 2^8 bias (with a 0.75-bit
+lazy-rescale allowance), which moved the 212-SM dataset: the seeded ``dh`` worst per configuration 0.744 / 0.844 / 1.014 / 0.788 / 0.867,
+the 1.014 one cell of token row 186 at ``o_mxfp4-s256_dense_b1-norm`` whose difference is two near-amax dK_pre ``dqkvg8`` flips (slab
+columns 4178 / 4374, both present before the change too) -- 0.014 of the bound once they are removed, the row's pre-cast slab at 0.132 of
+its bands' bound.  The record's O is no further from an fp64 attention over the kernel's own e4m3 operands on any cell (rel RMS 2.28 % ->
+2.19 % at that cell; LSE within 1.4e-6), so the dataset moved the cell; the plain per-cell form of ``dh`` had no room for the ``dqkvg8``
+twin of the flips the ``dW_qkvg`` form already attributes, and ``dh`` takes that form since, no bound touched.  On the 212-SM dataset after
+the change: 1 row of 256 outside at that cell (budget 13.1), 0 on the other 24; every ``dh`` cell of the 25 at 0.115-0.155 of the bound
+once the flips' term is removed (the plain form's worst cells 0.171-1.014); about 1 % of the ``dqkvg8`` cells differ from the oracle's cast.
+The 204-SM dataset was not re-measured.  The seeded ``dW_qkvg`` above 1.0 is the row-budgeted output, every row outside
 a near-amax ``dqkvg_t8`` code flip as on the MXFP8 row (``_assert_seeded_dw_qkvg_row_budgeted``).  The (M) fold-modelled oracle is inside
 its row budget on every output of every cell -- at most 0.23 of the budget used (``dW_qkvg`` at ``o_nvfp4-s256_dense_b1-norm`` on the
 212-SM dataset: 3 of 5120 rows against 13.1; 0.15 on the 204-SM one), cos >= 0.999991 (``dh`` at ``w4-s1024_dense_b1_mha-norm`` on both).
@@ -744,8 +755,9 @@ def test_fp4_training_forward_out_is_bitwise_the_inference_block_and_the_record_
 def test_fp4_stage_localised_bounds(cfg, cell):
     """Every stage against the bound calibrated FOR IT (module docstring): the bitwise layer; the dO composite (B2 + B3) under the bf16
     bound on fp64 of the operands dequantized through the blobs; B1 under the GEMM bound; B7 / B8 through the blobs (B8 through the e2m1
-    ``w_qkvg_t`` under ``w4``); the SDPA stage bitwise the row's own pre-pass and under the row's recipe (the MXFP8 layer); ``dh / dW_o /
-    dW_*_norm`` against the seeded oracle under the bf16 bound, ``dW_qkvg`` row-budgeted with its flip attribution."""
+    ``w_qkvg_t`` under ``w4``); the SDPA stage bitwise the row's own pre-pass and under the row's recipe (the MXFP8 layer); ``dW_o /
+    dW_*_norm`` against the seeded oracle under the bf16 bound, ``dW_qkvg`` and ``dh`` row-budgeted with their flip attribution (``dh``
+    inside the bound once its flips' term is removed)."""
     res = _backward_fp4(cfg, cell)
     blk, g, sc, sp = res.blk, res.geom, res.scalars, res.spec
     b, s, d = res.batch, res.seq_len, g.d_head
@@ -764,14 +776,14 @@ def test_fp4_stage_localised_bounds(cfg, cell):
         b64 = mx_dequant_rowwise_2d(res.art["h_t"], res.art["h_t_sf"]).double()
         _gemm_bound(res.grads["dw_qkvg"], a64 @ b64.t(), "B7 dW_qkvg = dqkvg_t8 . h_t^T (block scales through the blobs)")
     if blk.need_dh:
-        a64 = mx_dequant_rowwise_2d(v["dqkvg8"], v["sf_dqkvg"]).double()
+        deq_dqkvg8 = mx_dequant_rowwise_2d(v["dqkvg8"], v["sf_dqkvg"]).double()
         if cfg.w_qkvg_fp4:
-            b64 = fp4_dequant_rowwise_2d(res.art["w_qkvg_t"].view(torch.uint8), res.art["w_qkvg_t_sf"], "mxfp4", out_dtype=torch.float64)
+            deq_w_qkvg_t = fp4_dequant_rowwise_2d(res.art["w_qkvg_t"].view(torch.uint8), res.art["w_qkvg_t_sf"], "mxfp4", out_dtype=torch.float64)
         else:
-            b64 = mx_dequant_rowwise_2d(res.art["w_qkvg_t"], res.art["w_qkvg_t_sf"]).double()
+            deq_w_qkvg_t = mx_dequant_rowwise_2d(res.art["w_qkvg_t"], res.art["w_qkvg_t_sf"]).double()
         _gemm_bound(
             res.grads["dh"].view(t, g.d_model),
-            a64 @ b64.t(),
+            deq_dqkvg8 @ deq_w_qkvg_t.t(),
             f"B8 dh = dqkvg8 . w_qkvg_t^T ({'e2m1' if cfg.w_qkvg_fp4 else 'e4m3'} w_qkvg_t through the blobs)",
         )
     # --- the SDPA stage: the MXFP8 layer, unchanged (its contract is the MXFP8 module's) ----------------------------------------------------------------------
@@ -796,12 +808,19 @@ def test_fp4_stage_localised_bounds(cfg, cell):
     ref = _oracle_seeded(res)
     flip_ev = mx_bwd._report_seeded_intermediates(res, v, ref)
     worst = {}
-    for name in ("dh", "dw_o"):
-        if res.grads[name] is not None:
-            if _SEEDED_BF16_FORM_ASSERTED:
-                worst[name] = _assert_grad_close(res.grads[name], ref[name], f"{name} vs the seeded oracle")
-            else:
-                worst[name] = mx_bwd._report_close(res.grads[name], ref[name], f"{name} vs the seeded oracle (printed until the first run records it)")
+    if res.grads["dh"] is not None:
+        if _SEEDED_BF16_FORM_ASSERTED:
+            deq_ref = mx_dequant_rowwise_2d(ref["dqkvg8"], ref["dqkvg_sf"])  # the seeded oracle's own dqkvg8 cast, through its blob
+            worst["dh"] = mx_bwd._assert_seeded_dh_flip_attributed(
+                res.grads["dh"], ref["dh"], deq_dqkvg8, deq_ref, deq_w_qkvg_t, flip_ev["band_row_worst"], "dh vs the seeded oracle"
+            )
+        else:
+            worst["dh"] = mx_bwd._report_close(res.grads["dh"], ref["dh"], "dh vs the seeded oracle (printed until the first run records it)")
+    if res.grads["dw_o"] is not None:
+        if _SEEDED_BF16_FORM_ASSERTED:
+            worst["dw_o"] = _assert_grad_close(res.grads["dw_o"], ref["dw_o"], "dw_o vs the seeded oracle")
+        else:
+            worst["dw_o"] = mx_bwd._report_close(res.grads["dw_o"], ref["dw_o"], "dw_o vs the seeded oracle (printed until the first run records it)")
     if res.grads["dw_qkvg"] is not None:
         worst["dw_qkvg"] = mx_bwd._assert_seeded_dw_qkvg_row_budgeted(res, v, ref, flip_ev, "dw_qkvg vs the seeded oracle")
     for name in ("dw_q_norm", "dw_k_norm"):

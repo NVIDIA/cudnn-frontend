@@ -31,6 +31,7 @@ add_executable(
     plans.cpp
     serialize.cpp
     validate.cpp
+    sdpa_alignment.cpp
     version.cpp
     numerical_notes.cpp
     tensor.cpp
@@ -42,6 +43,7 @@ add_executable(
     legacy_slice.cpp
     cuda_graph_lifetime.cpp
     shared_memory_limit.cpp
+    disable_cooperative.cpp
 )
 
 if (MSVC)

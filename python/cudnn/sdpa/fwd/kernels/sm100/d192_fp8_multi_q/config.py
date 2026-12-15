@@ -268,7 +268,7 @@ def make_cfg_d192(params: TemplateParams) -> Tuple[CfgD192, TmaIters]:
         CTA_MMA=params.cta_mma,
         V_SWZ_BYTES=v_swz_bytes(128, params.cta_mma, b_v),
         O_SWZ_BYTES=o_swz_bytes(128, b_o),
-        RESCALE_THRESHOLD=rescale_threshold(params.dtype_qkv),
+        RESCALE_THRESHOLD=rescale_threshold(params.dtype_qkv, fp8_p=not params.pv_bf16),
         TILE_K_HW_BMM1=32 if fp8 else tile_k_hw(params.dtype_qkv),
         TILE_K_HW_BMM2=16 if params.pv_bf16 else (32 if fp8 else tile_k_hw(params.dtype_qkv)),
         STAGES_KV=stages_kv,

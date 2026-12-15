@@ -160,7 +160,7 @@ def test_delegated_paged_split_retains_parent_study_and_placement():
         v_t=pool,
     )
     assert pt.class_key("sdpa_fwd_prefill_sm100", f)[8] == "gqa_split"
-    assert pt.matched_entry("sdpa_fwd_prefill_sm100", f).study == "sm100_paged_d64_d256_prefill_20261111"
+    assert pt.lookup("sdpa_fwd_prefill_sm100", f) is None  # the hand rule's split arm answers gqa_split
     first = heuristics.recommend("A", f, OFFERED)[0]
     spec = next(s for s in engines.ENGINE_SPECS if OFFERED.get(s.name) == first.engine_id)
     assert first.knobs.pack_gqa and first.knobs.split_kv > 1

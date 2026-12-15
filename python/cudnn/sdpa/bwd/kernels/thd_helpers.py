@@ -227,10 +227,14 @@ def build_thd_bwd_setup_kernel(
                     cutlass.make_array_view(sf_meta_t), cutlass.make_array_view(kv_lens_t), n_batch, THD_SF_CU_K_OFF(n_batch), (lens_form & 2) != 0, lane
                 )
     if cutlass.const_expr(org_t is not None):
+        # One warp per port (warps 0-2 start with the prefixes), lanes over the batch: the ports run concurrently.
+        port_warp = cutlass.Int32(tidx) // cutlass.Int32(32)
+        port_lane = cutlass.Int32(tidx) % cutlass.Int32(32)
         for port in cutlass.range_constexpr(len(origin_specs)):
             if cutlass.const_expr(origin_specs[port] is not None):
                 row, mult, stride = origin_specs[port]
-                write_thd_port_origins(org_t, origin_offsets[port], row, mult, stride, n_batch, cutlass.Int32(tidx), cutlass.Int32(nthreads))
+                if port_warp == cutlass.Int32((port + 3) % (THD_SETUP_THREADS // 32)):
+                    write_thd_port_origins(org_t, origin_offsets[port], row, mult, stride, n_batch, port_lane, cutlass.Int32(32))
     # Outside the elect: every thread helps rank the batches.  The barrier makes
     # the cu_seqlens_q written above visible to the whole block first.  Stage 2's
     # decode walks this permutation, so skipping it leaves the region
@@ -245,7 +249,7 @@ def build_thd_bwd_setup_kernel(
     )
 
 
-build_thd_bwd_setup_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+build_thd_bwd_setup_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -305,7 +309,7 @@ def build_thd_meta_kernel(
         write_thd_prefix_warp(meta, cutlass.make_array_view(kv_lens_t), n_batch, 2 * n_batch + 1, (lens_form & 2) != 0, cutlass.Int32(tidx), store_lengths=True)
 
 
-build_thd_meta_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+build_thd_meta_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -412,7 +416,7 @@ def _pad_sf_atoms_thd(
         slab += cutlass.Int64(blocks)
 
 
-_pad_sf_atoms_thd.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_pad_sf_atoms_thd.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -485,7 +489,7 @@ def build_thd_meta_origins_kernel(
             write_thd_port_origins(org_t, ro[i], origins[i][0], origins[i][1], origins[i][2], n_batch, cutlass.Int32(tidx), cutlass.Int32(nthreads))
 
 
-build_thd_meta_origins_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+build_thd_meta_origins_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

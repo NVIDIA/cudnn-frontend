@@ -11,7 +11,7 @@ from .prepared_sm100_d128_fp8 import ATTRIBUTES_FP8_D128, ROLES_FP8_D128, _Guard
 
 
 def compile_plan(api):
-    import cutlass
+    from cudnn.datatypes import _convert_to_cutlass_data_type
     import torch
 
     from cudnn.frost.device import compute_capability, resolve_device
@@ -40,7 +40,7 @@ def compile_plan(api):
     operands += [scalar if flag else None for flag in requested]
     device = resolve_device(api.q_desc.device)
     cc = compute_capability(device)
-    grad_dtype = {torch.float8_e4m3fn: cutlass.Float8E4M3FN, torch.bfloat16: cutlass.BFloat16, torch.float16: cutlass.Float16}[api.grad_dtype]
+    grad_dtype = _convert_to_cutlass_data_type(api.grad_dtype)
     from .kernels.sm100.prepared_d192_fp8_host import compile_host, workspace_layout
 
     regions, required = workspace_layout(api.batch_size, api.h_q, api.s_q_max)
@@ -57,6 +57,7 @@ def compile_plan(api):
             api.head_dim_v,
             api.h_q // api.h_kv,
             0 if api.window_size_left is None else api.window_size_left + 1,
+            input_dtype=_convert_to_cutlass_data_type(api.q_desc.dtype),
         )
     fn = positional_entry(entry)
     if fn is None:

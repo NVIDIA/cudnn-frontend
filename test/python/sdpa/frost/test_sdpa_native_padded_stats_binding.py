@@ -186,22 +186,21 @@ def _gpu_arch():
     from frost_test_utils import _dsl_installed
 
     cc = torch.cuda.get_device_capability()
-    if not _dsl_installed() or cc not in ((10, 0), (10, 3), (10, 7), (12, 0)):
+    if not _dsl_installed() or cc not in ((10, 0), (10, 3), (10, 7), (12, 0), (12, 1)):
         pytest.skip("requires an existing Blackwell/Rubin THD row and CuTe DSL")
-    return "sm107" if cc == (10, 7) else "sm120" if cc == (12, 0) else "sm100"
+    return "sm107" if cc == (10, 7) else "sm120" if cc[0] == 12 else "sm100"
 
 
 def _case(*, fp8=False, layout="bsh", arch=None):
-    from cudnn.sdpa.fwd.engines import ENGINE_SPECS, engine_name
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
     from frost_test_utils import select_engine
 
     arch = arch or _gpu_arch()
-    owner = ("sdpa_fwd_sm100_d128_fp8_multi_q" if fp8 else "sdpa_fwd_sm100_d128_multi_q") if arch == "sm100" else engine_name(arch=arch, fp8=fp8)
-    if arch == "sm107" and not fp8:
-        owner = "sdpa_fwd_sm107_d128_multi_q"
-
-    if arch == "sm107" and fp8:
-        owner = "sdpa_fwd_sm107_d128_fp8_multi_q"
+    owner = {
+        "sm100": "sdpa_fwd_sm100_d128_fp8_multi_q" if fp8 else "sdpa_fwd_sm100_d128_multi_q",
+        "sm107": "sdpa_fwd_sm107_d128_fp8_multi_q" if fp8 else "sdpa_fwd_sm107_d128_multi_q",
+        "sm120": "sdpa_fwd_sm120_fp8_general" if fp8 else "sdpa_fwd_sm120_f16_general",
+    }[arch]
     row = next(row for row in ENGINE_SPECS if row.name == owner)
     if not row.capabilities.thd_padded_stats:
         pytest.skip(f"{row.name} currently requires packed THD Stats")

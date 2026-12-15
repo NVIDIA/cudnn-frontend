@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -50,6 +51,56 @@ def _host_tag():
     """How the routing directory's name spells the owning host: this machine's hostname, every character outside ``[A-Za-z0-9.-]``
     replaced by ``-`` (so the name's ``_`` separator never occurs in it)."""
     return re.sub(r"[^A-Za-z0-9.-]", "-", socket.gethostname()) or "unknown-host"
+
+
+def test_host_only_selection_preserves_device_tests_and_local_collection(top_conftest, request, monkeypatch):
+    def item(name, owner=None):
+        result = pytest.Function.from_parent(request.node.parent, name=name, callobj=lambda: None)
+        if owner is not None:
+            result.add_marker(pytest.mark.host_only(owner))
+        return result
+
+    device, ampere, blackwell = item("device"), item("ampere", 80), item("blackwell", 100)
+    items = [device, ampere, blackwell]
+    for caps, expected in ((None, items), ("80", [device, ampere]), ("100", [device, blackwell]), ("120 121", [device])):
+        if caps is None:
+            monkeypatch.delenv("EXPECTED_COMPUTE_CAP", raising=False)
+        else:
+            monkeypatch.setenv("EXPECTED_COMPUTE_CAP", caps)
+        reported = []
+        hook = SimpleNamespace(pytest_deselected=lambda items: reported.extend(items))
+        selected = items.copy()
+        top_conftest._select_host_only_tests(SimpleNamespace(hook=hook), selected)
+        assert selected == expected
+        assert reported == [case for case in items if case not in expected]
+
+
+def test_collection_requires_an_owner_for_an_offline_probe(top_conftest, request):
+    from sdpa.frost.frost_test_utils import run_sass_probe
+
+    def probe():
+        run_sass_probe()
+
+    def mixed():
+        run_sass_probe()
+        graph = SimpleNamespace()
+        graph.execute()
+
+    def uncalled_launch():
+        run_sass_probe()
+        graph = SimpleNamespace()
+        return graph.execute
+
+    def make_item(fn):
+        return pytest.Function.from_parent(request.node.parent, name=fn.__name__, callobj=fn)
+
+    offline = make_item(probe)
+    with pytest.raises(pytest.UsageError, match=r"host_only\(owner_cc\)"):
+        top_conftest.require_host_only_markers([offline])
+    with pytest.raises(pytest.UsageError, match="uncalled_launch"):
+        top_conftest.require_host_only_markers([make_item(uncalled_launch)])
+    offline.add_marker(pytest.mark.host_only(80))
+    top_conftest.require_host_only_markers([offline, make_item(mixed)])
 
 
 def test_routing_dir_is_keyed_by_this_host_and_this_runs_id(top_conftest):
@@ -347,3 +398,57 @@ def test_a_measurement_reaches_the_controllers_summary(workers):
     assert re.search(r"^=+ measured =+$", out, re.M), f"no 'measured' section:\n{out[-3000:]}"
     assert f"  pin {tag}: alpha=crash beta=planned(3) gamma=declined" in out, out[-3000:]  # one line, whitespace collapsed
     assert "CAPTURED STDOUT OF A PASSING TEST" not in out, "the channel exists because this line is NOT in the log"
+
+
+# ---- gpu_exclusive covers the complete pytest protocol
+
+_LOCK_PROBE = """
+import fcntl
+import sys
+with open(sys.argv[1], "a") as lock:
+    try:
+        fcntl.flock(lock, int(sys.argv[2]) | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(1)
+"""
+
+
+def _probe_lock(path, mode):
+    return subprocess.run([sys.executable, "-c", _LOCK_PROBE, str(path), str(mode)], capture_output=True, text=True, timeout=10).returncode
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX GPU test locking")
+@pytest.mark.parametrize("exclusive", [False, True], ids=["shared", "exclusive"])
+@pytest.mark.parametrize("body_raises", [False, True], ids=["return", "raise"])
+def test_gpu_exclusive_protocol_blocks_conflicts_and_releases(top_conftest, monkeypatch, tmp_path, exclusive, body_raises):
+    import fcntl
+
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setattr(top_conftest, "_FROST_ROUTING_DIR", str(tmp_path))
+    item = SimpleNamespace(get_closest_marker=lambda name: object() if exclusive else None)
+    protocol = top_conftest.pytest_runtest_protocol(item, None)
+    next(protocol)
+    path = tmp_path / "gpu.lock"
+    try:
+        assert _probe_lock(path, fcntl.LOCK_SH) == int(exclusive)
+        assert _probe_lock(path, fcntl.LOCK_EX) == 1
+    finally:
+        if body_raises:
+            with pytest.raises(RuntimeError, match="test body failed"):
+                protocol.throw(RuntimeError("test body failed"))
+        else:
+            with pytest.raises(StopIteration):
+                protocol.send(None)
+    assert _probe_lock(path, fcntl.LOCK_EX) == 0
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX GPU test locking")
+def test_gpu_exclusive_protocol_keeps_torchrun_ranks_concurrent(top_conftest, monkeypatch, tmp_path):
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setattr(top_conftest, "_FROST_ROUTING_DIR", str(tmp_path))
+    item = SimpleNamespace(get_closest_marker=lambda name: object())
+    protocol = top_conftest.pytest_runtest_protocol(item, None)
+    next(protocol)
+    with pytest.raises(StopIteration):
+        protocol.send(None)
+    assert not (tmp_path / "gpu.lock").exists()

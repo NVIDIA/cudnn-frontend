@@ -43,6 +43,8 @@ except (ImportError, OSError):
 
 import cudnn
 
+from host_only_checks import require_host_only_markers
+
 # Caller-owned DSA plan contracts: host-sync and compile-allocation detectors.
 from rule8_detector import _execute_never_blocks_the_host, compile_allocates_nothing  # noqa: E402,F401
 
@@ -201,6 +203,22 @@ def _trace(event, nodeid):
             fh.write(f"{time.strftime('%H:%M:%S')} {event} {nodeid}\n")
     except OSError:
         pass  # a diagnostic must never be what breaks the run
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_protocol(item, nextitem):
+    # Torchrun ranks must enter collectives together, each on its own GPU.
+    if os.name != "posix" or int(os.environ.get("WORLD_SIZE", "1")) > 1:
+        return (yield)
+    import fcntl
+
+    os.makedirs(_FROST_ROUTING_DIR, exist_ok=True)
+    with open(os.path.join(_FROST_ROUTING_DIR, "gpu.lock"), "a") as lock:
+        mode = fcntl.LOCK_EX if item.get_closest_marker("gpu_exclusive") else fcntl.LOCK_SH
+        fcntl.flock(lock, mode)
+        # Lock before logstart arms the watchdog; include fixture teardown and
+        # the final CUDA synchronization before another worker gets the GPU.
+        return (yield)
 
 
 def pytest_runtest_logstart(nodeid, location):
@@ -439,13 +457,51 @@ def _skip_jax_tests_when_xla_cannot_compile(items):
             item.add_marker(skip)
 
 
+_LEVEL_MARKERS = frozenset(("L0", "L1", "L2", "L3", "L4"))
+# unittest suites run by their own command (see the directory's README), never selected by -m.
+_LEVEL_EXEMPT_DIRS = ("api_index/",)
+
+
+def _require_level_markers(items):
+    # Every -m selection deselects a test without a level, so it would never run.
+    unmarked = [
+        item.nodeid
+        for item in items
+        if not item.nodeid.startswith(_LEVEL_EXEMPT_DIRS) and not any(mark.name in _LEVEL_MARKERS for mark in item.iter_markers())
+    ]
+    if unmarked:
+        shown = "\n  ".join(unmarked[:50]) + (f"\n  ... and {len(unmarked) - 50} more" if len(unmarked) > 50 else "")
+        raise pytest.UsageError(f"{len(unmarked)} test(s) carry no level marker (L0..L4):\n  {shown}")
+
+
+def _select_host_only_tests(config, items):
+    # The CI runner exports its accepted compute capabilities (e.g. "120 121").
+    # Local pytest has no lane assignment and can exercise every offline compiler target.
+    lane_caps = os.environ.get("EXPECTED_COMPUTE_CAP", "").split()
+    if not lane_caps:
+        return
+    selected, deselected = [], []
+    for item in items:
+        owner = item.get_closest_marker("host_only")
+        if owner is None or str(owner.args[0]) in lane_caps:
+            selected.append(item)
+        else:
+            deselected.append(item)
+    if deselected:
+        items[:] = selected
+        config.hook.pytest_deselected(items=deselected)
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config, items):
     # The tier markers must be ON the items before the built-in mark plugin's impl of this hook deselects by `-m`
     # (`_pytest/mark/__init__.py::deselect_by_mark`).  A plain conftest impl runs first today only because plain impls are
     # called last-registered-first and that impl carries no tryfirst; tryfirst makes the order explicit on every pytest
     # (pinned by test_tiers.py).  The JAX skip markers are order-independent.
+    _require_level_markers(items)
     _apply_tier_markers(config, items)
+    require_host_only_markers(items)
+    _select_host_only_tests(config, items)
     _skip_jax_tests_when_xla_cannot_compile(items)
 
 
@@ -532,6 +588,20 @@ def _gpu_memory_gate(request):
     yield
     if _under_xdist():
         _torch_empty_cache()
+
+
+@pytest.fixture(autouse=True)
+def _compiled_cache_dir_unchanged():
+    """A test that leaves a compiled-cache root override behind redirects every later test's cache, so outcomes depend
+    on file order: restore the prior override and fail the test that leaked it."""
+    module = sys.modules.get("cudnn.frost.compiled_cache")
+    before = getattr(module, "_dir_override", None)
+    yield
+    module = sys.modules.get("cudnn.frost.compiled_cache")
+    after = getattr(module, "_dir_override", None)
+    if after != before:
+        module.set_cache_dir(before)
+        pytest.fail(f"the test left the compiled-cache root override at {after} (was {before}); restore it, e.g. with monkeypatch.setattr")
 
 
 @pytest.hookimpl(hookwrapper=True)

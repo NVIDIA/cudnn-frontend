@@ -1159,3 +1159,8 @@ class HopperSelectAttentionFwd:
                 cute.arch.cp_async_bulk_wait_group(self.epi_stage - 1, read=True)
 
             cute.arch.barrier()
+
+        # Up to epi_stage - 1 stores of the last tiles can still be reading sD here:
+        # wait for them before the kernel returns and the CTA can exit.
+        if warp_idx == 0:
+            cute.arch.cp_async_bulk_wait_group(0, read=True)

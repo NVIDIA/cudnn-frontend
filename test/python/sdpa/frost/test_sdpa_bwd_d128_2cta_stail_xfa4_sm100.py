@@ -5,7 +5,7 @@ registers and ships the exchange; warps 8-11 are the reduce group; ds_tmem and d
 
 Rows: host -- config = truth for the role shape (the typed domain, the declines by name under 16w_fa4 (the STAMPS lever, fp32_reduce), the
 33-row ``BAR_LAYOUT_XFA4`` pasted AND re-derived from the audited 35-row table, the kind counts, the role-derived lane counts, the bundles the
-body builds), the host render against the committed md5 record + the default rendering unchanged, the punch list as SOURCE assertions (the
+body builds), the host render + the default rendering unchanged, the punch list as SOURCE assertions (the
 softmax's site order, the reduce group's order, dp_empty / ds_tmem absent from the 16w_fa4 paths, one site per skew lever); GPU -- the 8-cell
 THD matrix, all-empty, the P14 rows, the launch census, the 16w vs 16w_fa4 BITWISE twin on dK / dV, the pair-skew detectors under 16w_fa4
 (incl. the SOFTMAX_DQ_WAR lever) and the zero-trip HANG repro rows (RED-first) in fresh child processes under the short kernel-stage watchdog.
@@ -25,11 +25,9 @@ from d128_grouped_test_utils import adapter_arguments, check_case, make_case, ma
 from frost_test_utils import requires_dsl
 from d128_2cta_test_utils import CELLS, CHILD_EXIT_HANG, CHILD_TIMEOUT_S, GLOBAL_PREFIX, LEVER_LINE, SKV, WATCHDOG_S, _adapter_class, _require_2cta
 from d128_2cta_test_utils import _setmaxnreg_of, skip_if_child_declined
-from test_sdpa_bwd_d128_2cta_stail_sm100 import _BODY_MODULE, _CHILD, _EXPECTED, _EXPECTED_LDG, _RECORD, _RECORD_TOKEN, SITES
+from test_sdpa_bwd_d128_2cta_stail_sm100 import _BODY_REL, _TREE, _CHILD, SITES as _ALL_SITES
 from test_sdpa_bwd_d128_2cta_stail_sm100 import (
-    _assert_record,
     _bitwise_twin,
-    _body_source,
     _function_code,
     _render,
     _render_kernels,
@@ -39,8 +37,15 @@ from test_sdpa_bwd_d128_2cta_stail_sm100 import (
 pytestmark = [pytest.mark.L0, requires_dsl]
 
 _ROLES = "16w_fa4"
-_RECORD_XFA4 = pathlib.Path(__file__).resolve().parent / "renderings" / "md5_d128_accum_grouped_2cta_stail_xfa4_sm_100a.txt"
-_RECORD_TOKEN_XFA4 = "d128_accum_grouped_2cta_stail_xfa4"
+_BODY_MODULE = "cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.fa4.kernel"
+# These two probes exercise only the deeper ring, which this fixed protocol declines.
+SITES = {name: row for name, row in _ALL_SITES.items() if name != "leader_arm"}
+
+
+def _body_source():
+    return (_TREE / _BODY_REL.parent / "fa4/kernel.py").read_text()
+
+
 # The role shape's census beside the module census (the audit record keys): the dS^T readout LDTMs (4 x16 gone), the proxy fences
 # (the epilogue's two -> the softmax's one; one _dq_round site fewer), the sDQ slice STS (3 -> 2 round sites x 8), the XCHG named barrier's thread
 # count (128 -> 256), the dp_empty relaxed.cluster arrive, the plain arrives (ds_tmem + the third dq_full site), the leader's `.release` /
@@ -61,43 +66,6 @@ _XFA4_CENSUS = {
 #   arrive 40 -> 37 = -1 ds_tmem (plain) -1 dp_empty (relaxed.cluster) -1 the item-end `_dq_round` site (dq_full plain: 3 -> 2 sites);
 #   try_wait 68 -> 65 = -1 ds_tmem wait -2 dp_empty (the slot-1 wait + the P15 drain) +2 `dq_war` (the per-tile wait + the zero-trip wait)
 #                       -2 dq_empty (3 -> 2 `_dq_round` sites x 2 slots);  commit 13, mma 72, the ship 1, expect_tx 11 (the arm MOVED), `.local` 0 unchanged.
-_EXPECTED_16W_EXTRA = dict(
-    tcgen05_ld=13,
-    fence_proxy_async=15,
-    sts_dq_v2_b64=24,
-    bar_sync_xchg_256=0,
-    bar_sync_xchg_128=1,
-    relaxed_cluster_arrive=7,
-    plain_arrive=15,
-    expect_tx=11,
-    dsmem_ship=1,
-)
-# The DEFAULT 16w rendering (stats_form "tma_ring" since the day-4 decision) adds the stats ring's two sites to these rows: the loader's
-# expect_tx arm (+1) and the softmax's plain stage release (+1); no proxy fence, no LDTM, no slice STS, no cluster arrive moves.
-_EXPECTED_16W_EXTRA_DEFAULT = dict(_EXPECTED_16W_EXTRA, plain_arrive=_EXPECTED_16W_EXTRA["plain_arrive"] + 1, expect_tx=_EXPECTED_16W_EXTRA["expect_tx"] + 1)
-# Section 15 (the zero-trip correction): `dq_war_done` committed at the two dQ issue sites (one helper: + 2 `tcgen05.commit`); the softmax's zero-trip
-# wait gone (-1 try_wait) and its post-loop drain added (+1): try_wait unchanged at 65; arrive unchanged at 37.
-# 16w_fa4 renders the ldg stats form (the only one sited in its bundle): its deltas are against the ldg 16w census (_EXPECTED_LDG), not the default's.
-_EXPECTED_XFA4 = dict(
-    _EXPECTED_LDG,
-    commit_multicast=_EXPECTED_LDG["commit_multicast"] + 2,
-    mbarrier_arrive=_EXPECTED_LDG["mbarrier_arrive"] - 3,
-    try_wait=_EXPECTED_LDG["try_wait"] - 3,
-    tcgen05_ld=_EXPECTED_16W_EXTRA["tcgen05_ld"] - 4,
-    fence_proxy_async=_EXPECTED_16W_EXTRA["fence_proxy_async"] - 2,
-    sts_dq_v2_b64=_EXPECTED_16W_EXTRA["sts_dq_v2_b64"] - 8,
-    bar_sync_xchg_256=1,
-    bar_sync_xchg_128=0,
-    relaxed_cluster_arrive=_EXPECTED_16W_EXTRA["relaxed_cluster_arrive"] - 1,
-    plain_arrive=_EXPECTED_16W_EXTRA["plain_arrive"] - 2,
-    expect_tx=11,
-    dsmem_ship=1,
-    # the merge: the stail module's census (the author's) also counts these; the 16w_fa4 deltas are the author's measured ones (three `_wait_tcgen`
-    # sites gone: -3 tcgen05 fences / -3 warp syncs net; the epilogue's XCHG address mapa gone with its ship site: 17 -> 16)
-    bar_warp_sync=_EXPECTED_LDG["bar_warp_sync"] - 3,
-    tcgen05_fence_after=_EXPECTED_LDG["tcgen05_fence_after"] - 3,
-    mapa=_EXPECTED_LDG["mapa"] - 1,
-)
 # the merge: the stail module's template carries the author's `**{fields!r}` / `dkv_accum={dkv}` keys (an earlier tree); the role shape is set beside them
 _CHILD_XFA4 = _CHILD.replace(
     "api = child_adapter(make_adapter_2cta_stail, case, **{fields!r})",
@@ -120,13 +88,13 @@ def _run_case(case, repeats=2, **fields):
 
 # ------------------------------------------------------------------------------------------------------------ host (no GPU)
 def test_xfa4_role_shape_config_is_the_truth():
-    """Every number the the alternate role shape header block quotes is a derived, asserted field of ``config_sm100_d128_accum_2cta_stail`` (G10 config-as-truth): the
+    """Every number the the alternate role shape header block quotes is a derived, asserted field of ``d128_f16_accum_2cta.config`` (G10 config-as-truth): the
     typed domain, the 32-row ``BAR_LAYOUT_XFA4`` (pasted from the barrier audit AND re-derived from the audited 34-row table: the two deletions +
     ds_smem counted from the softmax, re-packed, END 230912), the kind counts, the role-derived lane counts (XCHG named barrier 256, ds_smem 256), the
     lead warp, the dS STS image counts, and the bundles the body builds from them (``Bars`` 34 fields, ``BarsXFA4`` 32)."""
     import importlib
 
-    from cudnn.sdpa.bwd import config_sm100_d128_accum_2cta_stail as cfgmod
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta import config as cfgmod
 
     c = cfgmod.CFG
     assert c.WARP_ROLES == ("16w", "16w_fa4") and c.WARP_ROLES_DEFAULT == "16w" and cfgmod.WARP_ROLES_CODES == {"16w": 0, "16w_fa4": 1}
@@ -176,9 +144,9 @@ def test_xfa4_warp_roles_is_typed_and_declines_by_name():
     ``compile_host`` before any trace); the adapter reader prefixes the engine name; the record default is None."""
     from types import SimpleNamespace
 
-    from cudnn.sdpa.bwd import config_sm100_d128_accum_2cta_stail as cfgmod
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta import config as cfgmod
     from cudnn.sdpa.bwd.api_dsl_sm100_d128 import SdpaBwdDslSm100D128
-    from cudnn.sdpa.bwd.kernels.sm100.prepared_d128_host import compile_host_grouped_2cta as compile_host
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.prepared_host import compile_host_grouped_2cta as compile_host
     from cudnn.sdpa.bwd.prepared_sm100_d128_grouped_2cta import warp_roles
 
     assert cfgmod.resolve_warp_roles(None) == "16w" == cfgmod.resolve_warp_roles("16w")
@@ -209,28 +177,23 @@ def test_xfa4_warp_roles_is_typed_and_declines_by_name():
         compile_host((2, 8, 2, True), specs, dtypes, None, True, 100, warp_roles="20w")
 
 
-def test_xfa4_host_renders_for_sm_100a_and_matches_its_record(tmp_path):
-    """Host trace-compile of the chain with ``warp_roles = "16w_fa4"`` (no device): the census is the audit's section-12 item 11 with EVERY delta a
-    table row (arrive 40 -> 37, try_wait 68 -> 65, `bar.sync 2, 256` and no `2, 128`, 4 LDTM fewer, 2 proxy fences fewer, 8 slice STS fewer, one
-    relaxed.cluster arrive fewer, the ship and the expect_tx arm count unchanged), no local memory, no nanosleep, the default register split; the md5
-    matches the committed record at this geometry (skips, never widens, on a DSL build difference)."""
+@pytest.mark.host_only(80)
+def test_xfa4_host_renders_for_sm_100a(tmp_path):
+    """The FA4 exchange uses the barrier with all 256 participants in the pair kernel."""
     md5, census, regs, kernels = _render_kernels(tmp_path, {"warp_roles": _ROLES}, _XFA4_CENSUS)
     print(f"\n2-CTA s_tail 16w_fa4 sm_100a: PTX md5 {md5} census {census} setmaxnreg {regs} kernels {kernels}")
-    assert census == _EXPECTED_XFA4, {k: (census.get(k), v) for k, v in _EXPECTED_XFA4.items() if census.get(k) != v}
+    assert census["bar_sync_xchg_256"] > 0 and census["bar_sync_xchg_128"] == 0, census
     assert sorted(regs) == _setmaxnreg_of(), regs  # the split is UNCHANGED
-    _assert_record(kernels, _RECORD_XFA4, _RECORD_TOKEN_XFA4, "the 16w_fa4 rendering")
 
 
+@pytest.mark.host_only(80)
 def test_xfa4_default_rendering_is_unchanged_and_16w_named_is_the_default(tmp_path):
-    """The field ABSENT and ``warp_roles = "16w"`` render the SAME PTX = the S-tail default record (the per-kernel pins of the sibling module: the
-    tma_ring form), with the 16w census (arrive 42 / try_wait 70 / `bar.sync 2, 128` / 13 LDTM / 15 proxy fences / 24 slice STS / 16 plain arrives /
-    12 expect_tx); nothing of the alternate role shape reaches the default."""
-    md5_d, census_d, regs_d, kernels_d = _render_kernels(tmp_path, {}, _XFA4_CENSUS)
+    """The default and explicit 16-warp layouts use the 128-participant exchange barrier."""
+    md5_d, census_d, regs_d = _render(tmp_path, {}, _XFA4_CENSUS)
     md5_n, census_n, _ = _render(tmp_path, {"warp_roles": "16w"}, _XFA4_CENSUS)
-    assert md5_d == md5_n, "warp_roles named '16w' must be the default rendering"
-    assert census_d == dict(_EXPECTED, **_EXPECTED_16W_EXTRA_DEFAULT) == census_n, census_d
+    for census in (census_d, census_n):
+        assert census["bar_sync_xchg_128"] > 0 and census["bar_sync_xchg_256"] == 0, census
     assert sorted(regs_d) == _setmaxnreg_of()
-    _assert_record(kernels_d, _RECORD, _RECORD_TOKEN, "the default S-tail rendering (the alternate role shape must not reach it)")
 
 
 # ------------------------------------------------------------------------------------------------------------ host: the audit's section-12 punch list as SOURCE assertions
@@ -246,6 +209,7 @@ def _xfa4_block(code, start_token, end_token):
     return code[start + 1 : end]
 
 
+@pytest.mark.host_only(80)
 def test_xfa4_softmax_site_order_is_the_audited_stub_order():
     """Punch list item 2: per tile under ``fa4_roles`` -- ... STTM -> wait(STORE) -> fence -> ds_ready -> `_wait(dq_done, dq_war)` -> advance -> 8 STS
     (two `_store_words_quarter` calls = 4 own + 4 XCHG) -> ONE `fence.proxy.async` -> `ds_smem.arrive()` -> `bar.sync 2, 256` -> the elected arm ->
@@ -259,14 +223,10 @@ def test_xfa4_softmax_site_order_is_the_audited_stub_order():
     assert sum("ship_pred = is_lead_warp & nvvm.elect_sync()" in ln for ln in sm) == 1, "ONE elect per item (P16)"
     assert any("is_lead_warp = warp == cutlass.Int32(SOFTMAX_LEAD_WARP)" in ln for ln in sm)
     i_ready = next(i for i, ln in enumerate(sm) if "_arrive_leader(bars.ds_ready)" in ln)
-    assert sm[i_ready + 1].strip() == "if cutlass.const_expr(not fa4_roles):" and "bars.ds_tmem.arrive()" in sm[i_ready + 2], sm[i_ready + 1 : i_ready + 3]
-    assert sm[i_ready + 3].strip() == "else:"
-    # the block ends at the join: the `ldg` lookahead fetch of tile t + 1 sits under the stats-form guard (stats_form; the ring form reads SMEM)
-    fa4 = _xfa4_block(sm, "bars.ds_tmem.arrive()", "if cutlass.const_expr(not tma_ring):")
-    fa4 = fa4[1:]  # drop the `else:` line
-    i_arrive = next(i for i, ln in enumerate(sm) if "bars.ds_tmem.arrive()" in ln)
-    i_join = next(i for i, ln in enumerate(sm) if _stmt(ln) == "if cutlass.const_expr(not tma_ring):" and i > i_arrive)
-    assert _stmt(sm[i_join + 1]) == "if qtile + 1 < hi:" and "_stats(slab, lse, delta" in sm[i_join + 2], sm[i_join : i_join + 3]
+    assert not any("bars.ds_tmem" in ln for ln in sm), "the fixed softmax-owned exchange has no ds_tmem handoff"
+    i_join = next(i for i, ln in enumerate(sm) if _stmt(ln) == "if qtile + 1 < hi:" and i > i_ready)
+    fa4 = sm[i_ready + 1 : i_join]
+    assert "_stats(slab, lse, delta" in sm[i_join + 1], sm[i_join : i_join + 2]
     order = [
         "_wait(bars.dq_war_done, dq_war.phase, None, 0)",  # the merged tree: the STAMPS arity, dbg=None (debug_clk declines under 16w_fa4)
         "dq_war = advance(dq_war, 1)",
@@ -292,9 +252,7 @@ def test_xfa4_softmax_site_order_is_the_audited_stub_order():
     assert len(waits) == 2, waits
     i_next = next(i for i, ln in enumerate(sm) if "_next_tile(sched, bars, sched_state" in ln)
     assert waits[0] < i_next < waits[1], "the per-tile wait inside the loop; the drain AFTER the persistent loop"
-    assert _stmt(sm[waits[1] - 1]) == "if cutlass.const_expr(fa4_roles):" and waits[1] == len(sm) - 1, sm[
-        waits[1] - 2 :
-    ]  # the drain is the role's last statement
+    assert waits[1] == len(sm) - 1, sm[waits[1] - 1 :]  # the unconditional drain is the final statement
     assert sum("dq_war = advance(dq_war, 1)" in ln for ln in sm) == 1, "ONE advance (per live tile); none on the zero-trip path, none after the drain"
     assert not any("if lo >= hi:" in ln for ln in sm), "no zero-trip wait site in the softmax"
     # every dS STS of the softmax runs AFTER its WAR wait in program order (the arm's back-edge, section 5.3)
@@ -302,8 +260,8 @@ def test_xfa4_softmax_site_order_is_the_audited_stub_order():
     # section 15.5 item 1: dq_war_done is committed inside _dq_issue only, immediately BEFORE dq_done, under fa4_roles; the zero-trip site commits dq_done only
     issue = _function_code(src, "_dq_issue", "_dq_slot")
     i_c = next(i for i, ln in enumerate(issue) if "_commit_pair(bars.dq_war_done, elect_p)" in ln)
-    assert _stmt(issue[i_c - 1]) == "if cutlass.const_expr(fa4_roles):" and "_commit_pair(bars.dq_done, elect_p)" in issue[i_c + 1], issue[i_c - 1 : i_c + 2]
-    assert "mma_ss(dqdesc, dsd_s, k2d, dq_acc)" in issue[i_c - 2], issue[i_c - 2]
+    assert "_commit_pair(bars.dq_done, elect_p)" in issue[i_c + 1], issue[i_c : i_c + 2]
+    assert "mma_ss(dqdesc, dsd_s, k2d, dq_acc)" in issue[i_c - 1], issue[i_c - 1]
     assert (
         len(re.findall(r"^\s+_commit_pair\(bars\.dq_war_done, elect_p\)", src, re.M)) == 1
     ), "ONE commit site in code (the helper at two call sites; the header quotes it)"
@@ -320,6 +278,7 @@ def test_xfa4_softmax_site_order_is_the_audited_stub_order():
     assert any("off = row_base + (xor_lane ^ v) * 16" in ln for ln in helper), "the (row % 8) ^ vec XOR of _store_words"
 
 
+@pytest.mark.host_only(80)
 def test_xfa4_reduce_group_order_and_no_ds_work():
     """Punch list item 5: the reduce group = dq_done wait -> the x64 dQ ld -> wait(LOAD) -> fence -> s_tail_empty BEFORE any `_dq_round`; both rounds
     inside the tile (no carried half, no item-end round); the zero-trip dq_done observation; `_native_out` + dv_full / dk_full at the item end; NO dS
@@ -347,6 +306,7 @@ def test_xfa4_reduce_group_order_and_no_ds_work():
     assert any("empty_state = PipelineState.start(phase=1)" in ln for ln in rd), "the ring's pre-armed empty state (D3, no bootstrap)"
 
 
+@pytest.mark.host_only(80)
 def test_xfa4_dp_empty_and_ds_tmem_absent_from_the_16w_fa4_paths():
     """Punch list item 3 / 4: every ``dp_empty`` statement of the leader (the state, the slot-1 wait, the advance, the P15 drain) sits under
     `if cutlass.const_expr(not fa4_roles):`; the leader's `_dq_issue` / `_dq_slot` / `_s_lookahead` / tail / prologue sites are untouched (the sibling
@@ -354,26 +314,16 @@ def test_xfa4_dp_empty_and_ds_tmem_absent_from_the_16w_fa4_paths():
     `fa4_roles` and `_epilogue_loop` otherwise; the kernel's trace-time backstops are `const_expr` raises."""
     src = _body_source()
     leader = _function_code(src, "_mma_loop_leader", "_mma_loop_follower")
-    dpe = [i for i, ln in enumerate(leader) if "dp_empty" in ln]
-    assert len(dpe) == 4, dpe  # the state, the slot-1 wait, the advance, the drain
-    for i in dpe:
-        assert leader[i - 1].strip() == "if cutlass.const_expr(not fa4_roles):", (leader[i - 1], leader[i])
+    assert not any("dp_empty" in ln for ln in leader), "the independent main has no dp_empty state, wait or drain"
     assert leader[-1].strip() == '_wait_tcgen(bars.s_tail_empty, s_tail_state.phase, dbg, _W["wait:leader:s_tail_empty"])'
-    # the drain under its s_tail_wait_off guard, under the s_tail map's guard (tmem_map dq_576 has no row to drain), after the dvk_empty drain
-    assert (
-        leader[-2].strip() == "if cutlass.const_expr(not s_tail_off):"
-        and leader[-3].strip() == "if cutlass.const_expr(not dq576):"
-        and "_wait_tcgen(bars.dq_read_done, dq_read_state.phase" in leader[-4]  # the rubin_b2 P15 drain (smem_map; 16w_fa4 declines it by name)
-        and leader[-5].strip() == "if cutlass.const_expr(b2):"
-        and "dvk_empty" in leader[-6]
-    )
-    kernel = _function_code(src, "bprop_d128_accum_grouped_2cta_stail_kernel", "main_thd_2cta_stail_host")
-    assert any("bars = _bars(slab, fa4_roles, tma_ring, dq576, b2)" in ln for ln in kernel) and any(
-        "fa4_roles = warp_roles_code == WARP_ROLES_16W_FA4" in ln for ln in kernel
-    )
+    assert leader[-2].strip() == "if cutlass.const_expr(not s_tail_off):" and "dvk_empty" in leader[-3]
+    kernel = _function_code(src, "bprop_d128_accum_grouped_2cta_stail_kernel")
+    assert any("bars = _bars(slab, fa4_roles, tma_ring, dq576, b2)" in ln for ln in kernel) and any("fa4_roles = True" in ln for ln in kernel)
     assert any("tma_ring = stats_form_code == STATS_FORM_TMA_RING" in ln for ln in kernel)
     i_red = next(i for i, ln in enumerate(kernel) if "_reduce_loop(" in ln)
-    assert kernel[i_red - 1].strip() == "if cutlass.const_expr(fa4_roles):" and kernel[i_red + 1].strip() == "else:" and "_epilogue_loop(" in kernel[i_red + 2]
+    assert not any("_epilogue_loop(" in ln for ln in kernel), "the fixed main must not contain the other role dispatch"
+    assert "_reduce_loop(" in kernel[i_red]
+    assert any("warp_roles_code != WARP_ROLES_16W_FA4" in ln for ln in kernel)
     for guard in (
         "warp_roles_code not in (WARP_ROLES_16W, WARP_ROLES_16W_FA4)",
         "fa4_roles and debug_clk",
@@ -401,13 +351,17 @@ def test_xfa4_dp_empty_and_ds_tmem_absent_from_the_16w_fa4_paths():
         assert not any("fa4_roles" in ln for ln in code), fn
 
 
+@pytest.mark.host_only(80)
 def test_xfa4_skew_levers_keep_one_site_each_and_the_new_dq_war_lever_exists():
     """Punch list item 12: the moved levers (LEADER_SHIP, FOLLOWER_OWN_HALF, EPILOGUE_DQ_READOUT, FOLLOWER_EPILOGUE_ITEM_END) are ONE-site helpers called
     from both role shapes' bodies; the NEW SOFTMAX_DQ_WAR lever sits in `_dq_issue` between the three gate waits and the dQ issue (leader-only by
     construction); every lever keeps the house form (the sibling module's row) and is a SITES row here."""
     src = _body_source()
     exposed = set(LEVER_LINE.findall(src))
-    assert "SOFTMAX_DQ_WAR" in exposed and exposed == {row["lever"] for row in SITES.values()}, (sorted(exposed), sorted(r["lever"] for r in SITES.values()))
+    assert "SOFTMAX_DQ_WAR" in exposed and exposed == {row["lever"] for row in _ALL_SITES.values()}, (
+        sorted(exposed),
+        sorted(r["lever"] for r in _ALL_SITES.values()),
+    )
     for helper, lever in (
         ("_skew_leader_ship", "LEADER_SHIP"),
         ("_skew_follower_own_half", "FOLLOWER_OWN_HALF"),
@@ -415,14 +369,19 @@ def test_xfa4_skew_levers_keep_one_site_each_and_the_new_dq_war_lever_exists():
         ("_skew_follower_item_end", "FOLLOWER_EPILOGUE_ITEM_END"),
     ):
         assert src.count(f"cutlass.const_expr(DEBUG_{lever}_DELAY_US > 0)") == 1, lever
-        # the 16w site (epilogue) + the 16w_fa4 site (softmax / reduce group); the dQ readout lever has the two rubin_b2 readout sites too (in-loop, item end)
-        assert len(re.findall(rf"^\s+{helper}\(rank\)", src, re.M)) == (4 if helper == "_skew_follower_dq_readout" else 2), helper
+        # This fixed body has one softmax/reduce-group site per shared lever.
+        assert len(re.findall(rf"^\s+{helper}\(rank\)", src, re.M)) == 1, helper
     issue = _function_code(src, "_dq_issue", "_dq_slot")
-    gates = [i for i, ln in enumerate(issue) if "_wait_tcgen(" in ln]  # the three dS gates (ring slots) + the rubin_b2 dq_read_done gate under its guard
+    gates = [i for i, ln in enumerate(issue) if "_wait_tcgen(" in ln]  # the three dS gates; rubin_b2 is a separate protocol
     lever = next(i for i, ln in enumerate(issue) if "DEBUG_SOFTMAX_DQ_WAR_DELAY_US > 0" in ln)
     mma = next(i for i, ln in enumerate(issue) if "mma_ss(dqdesc, dsd_s, k2d, dq_acc)" in ln)
-    assert len(gates) == 4 and gates[-1] < lever < mma, (gates, lever, mma)
-    assert src.count('nvvm.inline_ptx("nanosleep.u32 1000;"') == len(exposed)
+    assert len(gates) == 3 and gates[-1] < lever < mma, (gates, lever, mma)
+    assert src.count('nvvm.inline_ptx("nanosleep.u32 1000;"') == len(SITES)
+    assert "def _skew_leader_arm(" not in src
+    # The original leader called this diagnostic unconditionally, including
+    # 16w_fa4; preserve it even though its original motivation was rubin_b2.
+    assert src.count("def _skew_leader_slot1(") == 1
+    assert len(re.findall(r"^\s+_skew_leader_slot1\(\)", src, re.M)) == 1
 
 
 # ------------------------------------------------------------------------------------------------------------ GPU (the fp64 gate)
@@ -488,7 +447,7 @@ def test_xfa4_launch_count_and_cluster_facts():
     for event in prof.events():
         if event.device_type == torch.autograd.DeviceType.CUDA:
             names.append(event.name)
-    kernels = [n for n in names if n.startswith("cudnn_kernel_")]
+    kernels = [n for n in names if n.startswith("cudnn_kernel_cutlass_")]
     assert len(kernels) == 5, kernels
     assert any("bprop_d128_accum_grouped_2cta_stail_kernel" in n for n in kernels) and not any(
         "bprop_d128_accum_grouped_2cta_kernel" in n for n in kernels

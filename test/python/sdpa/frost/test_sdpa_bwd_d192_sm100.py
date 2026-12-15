@@ -27,7 +27,7 @@ def test_rectangular_raw_stage2_frame(dt, fused):
     params = TemplateParams2x2(
         datapath_2x2_profile=1, head_dim_qk=192, head_dim_v=128, dtype_qkv=DTYPE_BF16 if dt == torch.bfloat16 else DTYPE_FP16, fuse_dk=fused
     )
-    mod = load_template(_sm100_kernel_path("bprop_d256_2x2_f16.py"), params, tag="d192_raw_frame")
+    mod = load_template(_sm100_kernel_path("sm100/d256_f16_2x2/kernel.py"), params, tag="d192_raw_frame")
     fn = mod.compile(b=b, qh=h, kh=h, sq=sq, skv=sk)
     gen = torch.Generator(device="cpu").manual_seed(81)
 
@@ -93,6 +93,52 @@ def test_rectangular_backward_replay_and_rebind(monkeypatch, dt, sq, sk, hk, cau
     check_backward_replay_and_rebind(monkeypatch, dt, sq, sk, hk, causal, br, left, budget)
 
 
+@requires_pre_rubin_blackwell
+@pytest.mark.parametrize("dt", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize(
+    "d,dv,sq,sk,hk,causal,br,left,deterministic",
+    [
+        (192, 192, 256, 512, 4, False, False, None, False),
+        (192, 192, 257, 385, 2, True, True, None, False),
+        (192, 192, 257, 513, 1, True, False, 128, False),
+        (192, 192, 512, 512, 2, True, False, None, True),
+        (256, 192, 256, 512, 4, False, False, None, False),
+        (256, 192, 257, 385, 1, True, False, None, True),
+        (224, 192, 257, 385, 2, True, True, None, False),
+        (200, 192, 256, 512, 4, False, False, 128, False),
+        (128, 128, 257, 385, 2, True, False, None, False),
+        (96, 96, 256, 512, 4, False, False, None, False),
+        (64, 64, 257, 385, 1, True, True, None, False),
+        (32, 32, 512, 512, 2, True, False, None, True),
+        (8, 8, 257, 513, 4, True, False, 128, False),
+        (160, 160, 257, 385, 2, True, False, None, True),
+        (128, 96, 256, 512, 4, False, False, None, False),
+        (64, 32, 257, 385, 1, True, False, None, False),
+    ],
+    ids=[
+        "d192-dense",
+        "d192-gqa-br",
+        "d192-mqa-window",
+        "d192-det",
+        "d256x192-dense",
+        "d256x192-mqa-det",
+        "d224x192-gqa-br",
+        "d200x192-window",
+        "d128-gqa",
+        "d96-dense",
+        "d64-mqa-br",
+        "d32-gqa-det",
+        "d8-window",
+        "d160-gqa-det",
+        "d128x96-dense",
+        "d64x32-mqa",
+    ],
+)
+def test_head_pair_envelope_replay_and_rebind(monkeypatch, dt, d, dv, sq, sk, hk, causal, br, left, deterministic):
+    """Dense head pairs under (256, 256) run the (256, 256) body over real-width tensor maps."""
+    check_backward_replay_and_rebind(monkeypatch, dt, sq, sk, hk, causal, br, left, None, d=d, dv=dv, deterministic=deterministic)
+
+
 def check_backward_replay_and_rebind(
     monkeypatch, dt, sq, sk, hk, causal, br, left, budget, *, d=192, dv=128, deterministic=False, api_type=None, engine=_ENGINE, scale=None, batch_pitch=False
 ):
@@ -108,8 +154,11 @@ def check_backward_replay_and_rebind(
     compiled_hosts = []
     original_host = prepared_host.compile_host_f16
 
+    native_d192 = (d, dv) == (192, 128)
+    geometry = (d, dv) if native_d192 or (d, dv) == (256, 256) else (256, 256)
+
     def record_host(main, mm_dk, mm_dq, *args, **kwargs):
-        assert (mm_dk is None) == (d == 192), "D192 must omit the separate dK GEMM; D256 must retain it"
+        assert (mm_dk is None) == native_d192, "D192x128 must omit the separate dK GEMM; D256 and its envelope must retain it"
         compiled_hosts.append(main)
         return original_host(main, mm_dk, mm_dq, *args, **kwargs)
 
@@ -120,11 +169,13 @@ def check_backward_replay_and_rebind(
 
     def record_compile(api, main, mm_dk, mm_dq):
         compiled_geometry.append((main.CFG.TILE_K, main.CFG.TILE_O))
-        assert compiled_geometry[-1] == (d, dv), "the actual compiled body must use native geometry"
-        assert bool(main.CFG.FUSE_DK) == (d == 192)
+        assert compiled_geometry[-1] == geometry, "native pairs compile their own geometry; envelope pairs the (256, 256) body"
+        assert bool(main.CFG.FUSE_DK) == native_d192
         for stage3 in (mm_dk, mm_dq):
-            assert stage3.PARAMS.cgrp_tile_mn == ((128, 192) if d == 192 else (256, 256))
-            assert stage3.cta_group == (1 if d == 192 else 2)
+            if stage3 is None:
+                continue
+            assert stage3.PARAMS.cgrp_tile_mn == ((128, 192) if native_d192 else (256, 256))
+            assert stage3.cta_group == (1 if native_d192 else 2)
         return original_compile(api, main, mm_dk, mm_dq)
 
     monkeypatch.setattr(api_type, "_compile_plan", record_compile)
@@ -232,13 +283,62 @@ def check_backward_replay_and_rebind(
 
 @pytest.mark.parametrize(
     "d,dv,thd,served",
-    [(192, 128, False, True), (192, 128, True, True), (128, 128, False, False), (192, 192, False, False), (256, 128, False, False), (256, 256, False, True)],
+    [
+        (192, 128, False, True),
+        (192, 128, True, True),
+        (128, 128, False, True),
+        (128, 128, True, True),
+        (192, 192, False, True),
+        (192, 192, True, True),
+        (256, 192, False, True),
+        (224, 192, False, True),
+        (160, 160, False, True),
+        (256, 160, False, True),
+        (192, 136, False, True),
+        (256, 128, False, True),
+        (64, 64, False, True),
+        (64, 64, True, True),
+        (8, 8, False, True),
+        (64, 32, False, True),
+        (64, 128, False, False),
+        (60, 60, False, False),
+        (264, 264, False, False),
+        (256, 256, False, True),
+    ],
 )
 def test_exact_head_pair_admission(monkeypatch, d, dv, thd, served):
     from test_sdpa_bwd_d256_sm100 import _decline_reason
 
     reason = _decline_reason(monkeypatch, d=d, d_v=dv, thd=thd)
     assert (reason is None) == served, reason
+
+
+@pytest.mark.parametrize(
+    "d,h_kv,dtype,native_first",
+    [
+        (64, 2, "BFLOAT16", True),
+        (128, 2, "HALF", True),
+        (128, 1, "BFLOAT16", True),
+        (128, 1, "HALF", False),
+        (64, 1, "BFLOAT16", False),
+        (96, 2, "BFLOAT16", False),
+    ],
+    ids=["d64-mha", "d128-mha-fp16", "d128-mqa-bf16", "d128-mqa-fp16", "d64-mqa", "d96-mha"],
+)
+def test_envelope_pair_lists_after_the_rows_native_to_it(monkeypatch, d, h_kv, dtype, native_first):
+    """The (256, 256) body serves a smaller dense pair last: the rows native to that pair, when one accepts the graph,
+    stay ahead of it."""
+    import cudnn
+    from cudnn.sdpa.bwd import engines, heuristics
+    from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
+
+    monkeypatch.setattr(engines, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.0")))
+    facts = SdpaGraphFacts(is_backward=True, b=2, h_q=2, h_kv=h_kv, s_q=256, s_kv=256, d_qk=d, d_v=d, dtype=getattr(cudnn.data_type, dtype), device_cc=(10, 0))
+    offered = {spec.name: 20_000 + i for i, spec in enumerate(engines.ENGINE_SPECS)}
+    name_of = {engine_id: name for name, engine_id in offered.items()}
+    plans = [name_of[plan.engine_id] for plan in heuristics.recommend("A", facts, offered)]
+    assert plans[-1] == _ENGINE and plans.count(_ENGINE) == 1
+    assert (len(plans) > 1) == native_first, plans
 
 
 @pytest.mark.parametrize("profile,thd,dqk,dv", [(2, False, 192, 128), (1, False, 128, 128), (1, False, 256, 128)])

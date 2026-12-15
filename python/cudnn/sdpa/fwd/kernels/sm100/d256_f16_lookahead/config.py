@@ -21,6 +21,7 @@ from cudnn.frost.tile_dsl.constants import (
     MASK_SWA,
     SCHED_NATURAL,
 )
+from cudnn.sdpa.fwd.config_d128_family import BIAS_MODE_GMEM, BIAS_MODE_NONE, KV_MASK_FORMS
 from cudnn.sdpa.fwd.config_common import (
     TemplateParams,
     TmaIters,
@@ -157,6 +158,17 @@ class CfgD256:
     # correction warps. Append-only internal topology, not an autotune knob.
     HALF_FUSED_CORR_SPLIT_P: int = 0
 
+    # The SM100 batch-invariant class (d256_f16_lookahead/batch_invariant.py): BI_CHUNK_TILES-tile absolute chunks merged
+    # into a global scratch of BI_OM_SLOTS slots, each claimed by one CTA for its lifetime (bi_lock_words). 0 = off.
+    BI: int = 0
+    BI_CHUNK_TILES: int = 0
+    BI_OM_SLOTS: int = 0
+
+    # The per-key kv_mask form (0 none, 1 the bit word, 2 / 3 the additive io-dtype / fp32 vector). Append-only.
+    KV_MASK_FORM: int = 0
+    # The bias form (0 none, 4 read per lane from GMEM). Append-only.
+    BIAS_MODE: int = 0
+
 
 def d256_gate_smem_bytes(cfg: CfgD256) -> int:
     """The SMEM the GATED d256 half rendering allocates, from the SAME constants its arrays are declared with:
@@ -240,6 +252,22 @@ def _validate_cfg_d256(cfg: CfgD256) -> None:
             raise ValueError(msg)
 
 
+def bi_lock_words(slots: int) -> int:
+    """The merged-O scratch's leading lock words: one int32 per slot (0 = free), padded to 128 bytes so the slots after
+    them stay aligned. The binder zeroes them before every launch; each CTA claims a free slot and frees it at exit."""
+    return -(-int(slots) // 32) * 32
+
+
+def _bi_fields(params: TemplateParams) -> dict:
+    if not params.batch_invariant:
+        return {}
+    from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q.batch_invariant import chunk_tiles
+
+    if params.split_kv != 1 or params.epilogue_gate or params.bi_om_slots <= 0:
+        raise ValueError("d256 batch-invariant: the fused fold over a slotted merged-O scratch, no split or gate")
+    return dict(BI=1, BI_CHUNK_TILES=chunk_tiles(256), BI_OM_SLOTS=int(params.bi_om_slots))
+
+
 def make_cfg_d256(params: TemplateParams) -> Tuple[CfgD256, TmaIters]:
     """Build the half lookahead geometry; no dispatch or performance choice."""
     _validate_params("d256", params)
@@ -247,16 +275,28 @@ def make_cfg_d256(params: TemplateParams) -> Tuple[CfgD256, TmaIters]:
         raise ValueError("d256 lookahead: f16/bf16 inputs only")
     if params.cta_mma != 2:
         raise ValueError(f"d256: BF16/FP16 requires cta_mma=2; got {params.cta_mma}")
+    # The per-key kv_mask and the bias read from GMEM: the masked softmax body on every kv tile, nothing staged in SMEM.
+    kv_mask_form = int(getattr(params, "kv_mask_form", 0))
+    if kv_mask_form not in KV_MASK_FORMS:
+        raise ValueError(f"d256: kv_mask_form must be 0 / 1 (bit word) / 2 / 3 (additive io-dtype / fp32 vector); got {kv_mask_form}")
+    bias_mode = int(getattr(params, "bias_mode", 0))
+    if bias_mode not in (BIAS_MODE_NONE, BIAS_MODE_GMEM):
+        raise ValueError("d256: a staged additive bias is not served by this body; its operands leave the block no room")
+    if (kv_mask_form or bias_mode) and (params.thd_varlen or params.split_kv != 1 or params.pack_gqa or params.paged_kv or params.epilogue_gate):
+        raise ValueError("d256: the bias / per-key kv_mask serve dense, unsplit, unpaged, non-PackGQA, ungated graphs")
     mask_flags = _mask_flags_from(params)
     plain_top_left_causal = (mask_flags & ~MASK_PADDED) == MASK_CAUSAL and not params.bottom_right and not params.window_left and not params.window_right
     fused = (
         params.dtype_qkv == DTYPE_BF16
+        and not kv_mask_form
+        and not bias_mode
         and mask_flags == MASK_CAUSAL
         and plain_top_left_causal
         and not params.thd_varlen
         and not params.paged_kv
         and not params.epilogue_gate
         and params.split_kv == 1
+        and not params.batch_invariant
     )
     # Preserve the existing padded top-left register profile, including its
     # unused WG1 tracing placeholder. Pipeline retuning is outside this move.
@@ -276,13 +316,16 @@ def make_cfg_d256(params: TemplateParams) -> Tuple[CfgD256, TmaIters]:
         TILE_K_HW_BMM1=tile_k_hw(params.dtype_qkv),
         TILE_K_HW_BMM2=tile_k_hw(params.dtype_qkv),
         HALF_FUSED_CORR_SPLIT_P=int(fused),
+        KV_MASK_FORM=kv_mask_form,
+        BIAS_MODE=bias_mode,
         MMA_REGS=producer_regs,
         TMALDG_REGS=producer_regs,
         TMASTG_REGS=producer_regs,
         SCHEDULER_REGS=producer_regs,
         OTHER_REGS=producer_regs,
         SOFTMAX_WG1_REGS=144 if padded_top_left else 40,
-        CORRECTION_REGS=216 if fused else 88 if padded_top_left else 96,
+        # A batch-invariant merge holds a group of merged-O, O_c and the next group's prefetch.
+        CORRECTION_REGS=224 if params.batch_invariant else 216 if fused else 88 if padded_top_left else 96,
         SOFTMAX_WG1_BASE=64,
         MASK_FLAGS=mask_flags,
         WINDOW_LEFT=params.window_left or 0,
@@ -302,6 +345,7 @@ def make_cfg_d256(params: TemplateParams) -> Tuple[CfgD256, TmaIters]:
         PAGED_KV=int(params.paged_kv),
         PAGE_SIZE=int(params.page_size),
         EPILOGUE_GATE=int(params.epilogue_gate),
+        **_bi_fields(params),
     )
     _validate_cfg_d256(cfg)
     return cfg, _tma_iters(cfg)

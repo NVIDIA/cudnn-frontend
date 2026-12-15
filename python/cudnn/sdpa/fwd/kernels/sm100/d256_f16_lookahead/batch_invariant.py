@@ -1,0 +1,70 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The D256 placement of the SM100 / SM103 batch-invariant class on the lookahead (CTA-pair) body.
+
+The class of ``d128_f16_single_q/batch_invariant.py`` at D256: the same per-row steps, the same rows as the swap-AB
+decode placement (``d256_f16_swap_ab/batch_invariant.py``) bit for bit -- a ``cta_group::2`` MMA rounds every row as the
+``cta_group::1`` and role-swapped forms do. Absolute chunks fold from the init state and merge, in order, into a per-SM
+merged-O slot in the caller workspace (the pair's TMEM holds only O_c). Dense, THD or paged layouts; the fused fold only.
+"""
+
+from dataclasses import dataclass, replace
+
+from ..d128_f16_single_q import batch_invariant as _class
+from ..d256_f16_contract import LOOKAHEAD, D256Geometry
+
+NAME = "sdpa_fwd_sm100_bi_lookahead"
+QUERY_TILE = 128
+
+
+def split_domain(facts) -> bool:
+    return False
+
+
+def chunk_count(facts) -> int:
+    return _class.chunk_count(facts)
+
+
+def mismatch(facts, knobs):
+    if not facts.batch_invariant:
+        return "serves only graphs that request the BATCH_INVARIANT numerical note"
+    if not _class.in_domain(facts):
+        return "requires an SM100 / SM103 FP16/BF16 forward graph"
+    if (facts.d_qk, facts.d_v) != (256, 256):
+        return "the batch-invariant lookahead placement serves exact D256"
+    if facts.softmax_precision is not None:
+        from cudnn import data_type
+
+        if facts.softmax_precision != data_type.FLOAT:
+            return "the batch-invariant class computes the softmax in FP32"
+    if facts.scale is not None and not facts.scale > 0:
+        return "the batch-invariant class requires a positive attn_scale"
+    if knobs is not None:
+        if knobs.tile_m not in (None, QUERY_TILE) or knobs.tile_n not in (None, 128):
+            return "the batch-invariant lookahead placement is the 128-row tile over 128-key tiles"
+        if knobs.cga not in (None, 2) or knobs.cluster_reduce:
+            return "the batch-invariant lookahead placement runs the CTA pair"
+        if knobs.kv_chunk_split or (knobs.split_kv or 1) != 1:
+            return "the batch-invariant lookahead placement runs the fused fold (no KV split)"
+    return None
+
+
+@dataclass(frozen=True)
+class Geometry(D256Geometry):
+    # ``bi`` marks the class's placement; ``om_slots`` sizes the merged-O scratch: one slot per SM of the build device, so
+    # every resident CTA (one per SM) can claim one.
+    bi: bool = True
+    om_slots: int = 0
+
+    def configure_params(self, params):
+        return replace(super().configure_params(params), batch_invariant=1, bi_om_slots=self.om_slots)
+
+
+def lower(spec, facts, knobs, *, lower_impl, knob_type):
+    from cudnn._device import device_info
+    from cudnn.frost.device import current_device
+
+    knobs = replace(knobs or knob_type(), split_kv=1, kv_chunk_split=None)
+    geometry = Geometry(LOOKAHEAD, QUERY_TILE, om_slots=device_info(current_device()).sm_count)
+    return lower_impl(spec, facts, geometry.canonical_knobs(knobs), selected_kernel=geometry)

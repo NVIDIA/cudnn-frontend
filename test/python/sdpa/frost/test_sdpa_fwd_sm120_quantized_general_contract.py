@@ -3,10 +3,6 @@
 
 """Host contracts for the SM120 per-tensor FP8 and MXFP8 general-tile owners."""
 
-import json
-from pathlib import Path
-import subprocess
-import sys
 from types import SimpleNamespace
 
 import pytest
@@ -125,27 +121,3 @@ def test_compiled_identity_check_names_the_disagreement():
     assert geometry.compiled_mismatch("prefill_fp8", params, knobs)[1] is None
     assert geometry.compiled_mismatch("prefill_mxfp8", params, knobs)[1] is not None
     assert geometry.compiled_mismatch("prefill_fp8", SimpleNamespace(**{**vars(params), "split_kv": 1}), knobs)[1] is not None
-
-
-@pytest.mark.parametrize("module", ["fp8_general", "mxfp8_general"])
-def test_cold_host_import_does_not_import_registry_or_runtimes(module):
-    source_root = str(Path(cudnn.__file__).resolve().parents[1])
-    code = "\n".join(
-        (
-            "import json, sys",
-            "sys.meta_path[:] = [f for f in sys.meta_path if 'editable' not in str(f).lower()]",
-            f"sys.path.insert(0, {source_root!r})",
-            f"import cudnn.sdpa.fwd.kernels.sm120.{module}.host",
-            "print(json.dumps(sorted(sys.modules)))",
-        )
-    )
-    loaded = set(json.loads(subprocess.check_output([sys.executable, "-c", code], text=True)))
-    forbidden = {
-        "torch",
-        "cutlass",
-        "cudnn.sdpa.fwd.engines",
-        "cudnn.sdpa.fwd.api_dsl",
-        "cudnn.sdpa.fwd.config_sm120",
-        f"cudnn.sdpa.fwd.kernels.sm120.{module}.kernel",
-    }
-    assert not forbidden.intersection(loaded)

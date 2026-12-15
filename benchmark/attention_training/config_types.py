@@ -150,7 +150,7 @@ class BenchmarkResult:
         deterministic_bwd: Whether deterministic backward was used
         time_ms: Measured time of this pass in milliseconds
         tflops: Measured throughput of this pass in TFLOPS
-        max_diff: Maximum difference vs reference (if validated)
+        max_diff: Maximum absolute difference across checked tensors (NaN if validation was skipped or failed)
         num_iterations: Number of iterations run
         success: Whether the benchmark completed successfully
         error_message: Error message if benchmark failed
@@ -203,6 +203,11 @@ class BenchmarkResult:
     peak_mma_tflops: Optional[float] = None
     # The plan the measured pass ran (cuDNN legs), e.g. which engine cudnn_auto picked.
     backend_detail: Optional[str] = None
+    # cuDNN legs: the graph build repeated in a warm process (ms), the median wall time of one execute of the measured pass
+    # on an idle GPU (us), and the CuTe DSL version.
+    host_build_ms: Optional[float] = None
+    host_exec_us: Optional[float] = None
+    dsl_version: Optional[str] = None
 
 
 def fa2_on_ampere():

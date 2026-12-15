@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Ahead-of-time (AOT) export of the SM120 f16/bf16 prefill templates and the split combine.
+"""Ahead-of-time (AOT) export of the SM120 f16/bf16 prefill templates, the decode tile and the split combine.
 
 The prepared pointer host (``prepared_host.host``) binds batch, sequence lengths and strides at run time but keeps the head counts
 as plan constants. The AOT host below also takes ``h_q`` and ``h_kv`` at run time, so one exported object serves every head
 count (PackGQA kernels still bake the ratio G = h_q / h_kv). Exports go through ``cute.compile(..., options=...)`` and
 ``export_to_c``: a plain C ABI with the cubin embedded, no tvm-ffi and no FE runtime at the call site. ``aot/`` at the repository
-root builds ``libcudnn_frontend_aot_sm120.so`` from these objects; see ``docs/operations/attention/aot_sm120_attention.md``.
+root builds ``libcudnn_frontend_aot_attention.so`` from these objects; see ``docs/operations/attention/aot_attention.md``.
 
 The kernel object is the one the template's own ``compile()`` constructs (captured, not rebuilt), so an exported kernel is the
 kernel the Python FROST engine runs for the same TemplateParams and knobs.
@@ -22,9 +22,10 @@ import cutlass.cute as cute
 from cuda.bindings import driver as cuda_driver
 
 from cudnn.frost.template_loader import load_template
+from cudnn.sdpa.fwd.config_sm120 import is_decode_tile
 from cudnn.sdpa.fwd.kernels._common_blackwell import _bshd
 
-EXPORT_OPTIONS = "--gpu-arch sm_120a"
+EXPORT_OPTIONS = "--gpu-arch sm_120f"
 
 
 @cute.jit
@@ -83,15 +84,18 @@ def aot_prefill_host(
     )
 
 
-def _template_path(d: int) -> str:
-    name = "d256_f16_all_compute/kernel.py" if d == 256 else "f16_general/kernel.py"
+def _template_path(d: int, q_tile: int) -> str:
+    if is_decode_tile(q_tile):
+        name = "decode_f16_key_group/kernel.py"
+    else:
+        name = "d256_f16_all_compute/kernel.py" if d == 256 else "f16_general/kernel.py"
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
 
 
 def build_prefill_kernel(params, d: int, gqa: int, tag: str):
     """The template's own kernel object for ``params`` (a config_sm120.TemplateParams), head dim ``d`` and PackGQA ratio ``gqa``
     (1 when ``params.pack_gqa`` is off), captured from the template's ``compile()`` instead of being re-constructed here."""
-    mod = load_template(_template_path(d), params, tag=tag)
+    mod = load_template(_template_path(d, params.q_tile), params, tag=tag)
     captured = {}
 
     def capture(kernel, *args, **kwargs):
@@ -117,7 +121,7 @@ def compile_prefill(params, d: int, gqa: int, kernel_name: str, options: str = E
 
     strides = (cutlass.Int64(0),) * 3
     kernel_fn = type(kernel).kernel
-    kernel_fn.set_name_prefix(kernel_name, remove_cutlass_symbol=True, keep_mangled_name=False)
+    kernel_fn.set_name_prefix(kernel_name, keep_mangled_name=False)
     try:
         return cute.compile(
             aot_prefill_host,
@@ -141,7 +145,7 @@ def compile_prefill(params, d: int, gqa: int, kernel_name: str, options: str = E
             options=options,
         )
     finally:
-        kernel_fn.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+        kernel_fn.set_name_prefix("cudnn")
 
 
 def compile_combine(dtype: str, has_sink: bool, kernel_name: str, options: str = EXPORT_OPTIONS):
@@ -161,7 +165,7 @@ def compile_combine(dtype: str, has_sink: bool, kernel_name: str, options: str =
     # that every symbol in the object carries the export's name.
     kernels = {"rows": sc._combine_kernel, "decode": sc._combine_decode_kernel, "unused": sc._combine_decode_grid_kernel}
     for suffix, k in kernels.items():
-        k.set_name_prefix(f"{kernel_name}_{suffix}", remove_cutlass_symbol=True, keep_mangled_name=False)
+        k.set_name_prefix(f"{kernel_name}_{suffix}", keep_mangled_name=False)
     try:
         return cute.compile(
             entry,
@@ -181,4 +185,4 @@ def compile_combine(dtype: str, has_sink: bool, kernel_name: str, options: str =
         )
     finally:
         for k in kernels.values():
-            k.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+            k.set_name_prefix("cudnn")

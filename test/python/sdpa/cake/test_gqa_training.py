@@ -42,6 +42,7 @@ def test_host_rejection_precedes_compilation(monkeypatch):
         api.gqa_attention_forward(q, q, q, cu, cu)
 
 
+@pytest.mark.host_only(80)
 def test_vendor_files_match_record():
     source_root = Path(__file__).resolve().parents[4] / "python" / "cudnn" / "_cake"
     wheel_root = Path(api.__file__).resolve().parents[2] / "_cake"

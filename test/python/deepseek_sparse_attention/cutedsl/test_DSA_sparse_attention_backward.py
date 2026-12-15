@@ -168,6 +168,7 @@ def _plan_case(
     deterministic_relay_cluster_size=None,
     compile_plan=True,
     deterministic_dkv_mode="records",
+    dkv_dtype=None,
 ):
     """Inputs, a checked plan, caller-owned outputs, and scratch for one route."""
     from cudnn import DSA
@@ -181,6 +182,7 @@ def _plan_case(
     topk_length = torch.randint(1, topk + 1, (s_q,), dtype=torch.int32, device=device) if has_topk_length else None
     out, lse = ref_sparse_attention_forward_chunked(q, kv, attn_sink, topk_idxs, topk_length=topk_length, softmax_scale=softmax_scale)
     dout = torch.randn_like(out)
+    dkv = torch.empty_like(kv, dtype=dkv_dtype)
     plan = DSA.SparseAttentionBackward(
         q,
         kv,
@@ -189,6 +191,7 @@ def _plan_case(
         lse,
         attn_sink,
         topk_idxs,
+        sample_dkv=dkv,
         sample_topk_length=topk_length,
         softmax_scale=softmax_scale,
         deterministic=deterministic,
@@ -203,7 +206,7 @@ def _plan_case(
     assert workspace_bytes > 0
     workspace = torch.empty(workspace_bytes, dtype=torch.uint8, device=device)
     inputs = (q, kv, out, dout, lse, attn_sink, topk_idxs)
-    outputs = (torch.empty_like(q), torch.empty_like(kv), torch.empty_like(attn_sink))
+    outputs = (torch.empty_like(q), dkv, torch.empty_like(attn_sink))
     return plan, inputs, outputs, topk_length, softmax_scale, workspace
 
 
@@ -973,6 +976,18 @@ def test_DSA_sparse_attention_backward_relay_acquire_load_controls_exit(helper_n
             controlled_values.update(value.id for value in node.args[0].elts if isinstance(value, ast.Name))
 
     assert acquire_values & controlled_values, "an unused acquire load is eliminated from generated PTX"
+
+
+@pytest.mark.L0
+def test_DSA_sparse_attention_backward_sm100_empty_dkv_workspace():
+    """Only the direct-deposit plan omits the dKV tensor from the compiled ABI."""
+    from cudnn.deepseek_sparse_attention.sparse_attention_backward._interface_sm100 import _carve_workspace_sm100
+
+    buf = torch.empty(256, dtype=torch.uint8)
+    _, empty = _carve_workspace_sm100(buf, buf.device, (1, 1, 1, 8), (1, 1, 0, 2048))
+    assert empty.shape == (1, 1, 0, 2048)
+    _, direct = _carve_workspace_sm100(buf, buf.device, (1, 1, 1, 8), (0,))
+    assert direct is None
 
 
 @pytest.mark.L0
@@ -2587,9 +2602,15 @@ def test_DSA_sparse_attention_backward_deterministic_dkv_mode_public_contract():
     plan = inspect.signature(DSA.SparseAttentionBackward).parameters
     assert wrapper["deterministic_dkv_mode"].default == "records"
     assert plan["deterministic_dkv_mode"].default == "records"
-    # The new option follows every positional parameter of the existing signatures.
-    assert list(wrapper)[-1] == "deterministic_dkv_mode"
-    assert list(plan)[-1] == "deterministic_dkv_mode"
+    for parameters in (wrapper, plan):
+        positional = [
+            name for name, parameter in parameters.items() if parameter.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        assert positional[-1] == "deterministic_dkv_mode"
+        assert parameters["return_cli_target"].kind == inspect.Parameter.KEYWORD_ONLY
+        assert parameters["return_cli_target"].default is False
+        assert parameters["cli_target_head_count"].kind == inspect.Parameter.KEYWORD_ONLY
+        assert parameters["cli_target_head_count"].default is None
 
 
 @pytest.mark.L0
@@ -3638,8 +3659,8 @@ def test_DSA_sparse_attention_backward_sm100_compile_cache_is_device_and_address
 
 
 @pytest.mark.L0
-def test_DSA_sparse_attention_backward_sm100_d576_compile_cache_separates_address_width(monkeypatch):
-    """The shared H96/H128 D576 compiler never reuses compact code for a wide plan."""
+def test_DSA_sparse_attention_backward_sm100_d576_compile_cache_separates_output_types_and_address_width(monkeypatch):
+    """D576 artifacts distinguish both address width and the dKV output ABI."""
     from cudnn.deepseek_sparse_attention.sparse_attention_backward import _interface_sm100_d576 as interface
 
     compile_artifact = interface._compile_d576_2cta
@@ -3654,14 +3675,22 @@ def test_DSA_sparse_attention_backward_sm100_d576_compile_cache_separates_addres
     monkeypatch.setattr(interface, "compile_options", lambda: "")
     args = ((10, 3), 2048, True, False, False, True, 96, 76)
     try:
-        narrow = compile_artifact(*args)
-        assert compile_artifact(*args) is narrow
-        wide = compile_artifact(*args, True)
+        for wide in (False, True):
+            for dtype in (torch.bfloat16, torch.float32):
+                artifact = compile_artifact(*args, wide, dkv_dtype=dtype)
+                assert compile_artifact(*args, wide, dkv_dtype=dtype) is artifact
+        for topk in (128, 512):
+            assert not interface._logical_dkv(128, 8191, 128, topk, False, torch.float32)
+            assert interface._logical_dkv(128, 8192, 128, topk, False, torch.float32)
+        ordinary = ((10, 0), 128, True, False, False, False, 128, 74)
+        for dtype in (torch.bfloat16, torch.float32):
+            for logical in (False, True):
+                artifact = compile_artifact(*ordinary, dkv_dtype=dtype, logical_dkv=logical)
+                assert compile_artifact(*ordinary, dkv_dtype=dtype, logical_dkv=logical) is artifact
     finally:
         compile_artifact.cache_clear()
 
-    assert wide is not narrow
-    assert len(compiled) == 2
+    assert len(compiled) == 8
 
 
 @pytest.mark.L0
@@ -4630,6 +4659,244 @@ def test_DSA_sparse_attention_backward_d576_2cta_numerics(s_q, topk, has_topk_le
         atol=5e-2,
         rtol=5e-2,
     )
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "dim,heads,topk,policy,dtype",
+    [
+        (512, 16, 128, "ordinary", torch.bfloat16),
+        (512, 32, 64, "ordinary", torch.float16),
+        (512, 64, 64, "records", torch.bfloat16),
+        (512, 64, 64, "chain", torch.bfloat16),
+        (512, 96, 128, "ordinary", torch.bfloat16),
+        (512, 128, 128, "ordinary", torch.bfloat16),
+        (512, 128, 128, "records", torch.bfloat16),
+        (512, 128, 128, "shards", torch.bfloat16),
+        (576, 16, 128, "ordinary", torch.bfloat16),
+        (576, 32, 64, "ordinary", torch.bfloat16),
+        (576, 64, 64, "ordinary", torch.float16),
+        (576, 96, 64, "ordinary", torch.bfloat16),
+        (576, 128, 64, "ordinary", torch.bfloat16),
+        (576, 16, 512, "adaptive_pair", torch.bfloat16),
+        (576, 32, 256, "adaptive_pair", torch.bfloat16),
+        (576, 64, 64, "records", torch.bfloat16),
+        (576, 64, 64, "chain", torch.bfloat16),
+        (576, 32, 64, "shards", torch.bfloat16),
+        (576, 96, 64, "shards", torch.float16),
+        (576, 96, 128, "ordinary", torch.bfloat16),
+        (576, 96, 128, "shards", torch.bfloat16),
+        (576, 128, 128, "ordinary", torch.bfloat16),
+        (576, 128, 128, "records", torch.bfloat16),
+        (576, 128, 128, "shards", torch.bfloat16),
+    ],
+)
+def test_DSA_sparse_attention_backward_fp32_dkv_writeback(dim, heads, topk, policy, dtype):
+    """Two exact head contributions sum to a narrow-output midpoint in both dV and dK."""
+    _require_sm100()
+    if policy in ("adaptive_pair", "chain") and torch.cuda.get_device_capability() not in _TWO_CTA_CAPABILITIES:
+        pytest.skip("adaptive pairing and the chain relay require SM100 or SM103")
+    from cudnn import DSA
+
+    # One key and one sink have equal logits. V[0] = 1, so O[0] = 1/2.
+    # Each head contributes dO/2 to dV[0] and dO/4 to the last key coordinate.
+    queries = 2 if policy == "adaptive_pair" else 1
+    kv_rows = 4096 if policy in ("records", "chain") else topk
+    q = torch.zeros((queries, heads, dim), device="cuda", dtype=dtype)
+    q[:, :, -1] = 1
+    kv = torch.zeros((kv_rows, dim), device="cuda", dtype=q.dtype)
+    kv[0, 0] = 1
+    indices = torch.arange(topk, device="cuda", dtype=torch.int32).repeat(queries, 1)
+    lengths = torch.ones(queries, device="cuda", dtype=torch.int32)
+    sink = torch.zeros(heads, device="cuda")
+    lse = torch.zeros((queries, heads), device="cuda", dtype=torch.float32)  # KV-only logsumexp
+    out = torch.zeros((queries, heads, 512), device="cuda", dtype=q.dtype)
+    out[:, :, 0] = 0.5
+    dout = torch.zeros_like(out)
+    dout[0, 0, 0] = 1
+    half_ulp = torch.finfo(dtype).eps / 2
+    dout[0, -1, 0] = half_ulp
+    args = (q, kv, out, dout, lse, sink, indices)
+    deterministic = policy in ("records", "shards", "chain")
+    kwargs = dict(
+        topk_length=lengths,
+        softmax_scale=1.0,
+        deterministic=deterministic,
+        deterministic_dkv_mode=policy if deterministic else "records",
+        q_cluster_mode="adaptive_pair" if policy == "adaptive_pair" else "off",
+    )
+    expected = torch.zeros_like(kv, dtype=torch.float32)
+    expected[0, 0] = (1 + half_ulp) / 2
+    expected[0, -1] = (1 + half_ulp) / 4
+
+    if policy == "adaptive_pair":
+        # Identical full Top-K rows take the shared-key branch. V is +1/-1
+        # in equal halves, giving O = 0 and p = 1/topk for every key.
+        lengths.fill_(topk)
+        sink.fill_(-math.inf)
+        lse.fill_(math.log(topk))
+        kv[: topk // 2, 0] = 1
+        kv[topk // 2 :, 0] = -1
+        out.zero_()
+        expected[:, 0] = (1 + half_ulp) / topk
+        expected[:, -1] = kv[:, 0].float() * ((1 + half_ulp) / topk)
+
+    default = DSA.sparse_attention_backward_wrapper(*args, **kwargs)["dkv"]
+    torch.testing.assert_close(default, expected.to(dtype), rtol=0, atol=0)
+
+    if policy == "adaptive_pair":
+        # Rebind each dtype to a contiguous view at a one-element offset.
+        for output_dtype in (dtype, torch.float32):
+            storage = torch.full((expected.numel() + 2,), -99, dtype=output_dtype, device="cuda")
+            dst = storage[1:-1].view_as(kv)
+            DSA.sparse_attention_backward_wrapper(*args, dkv=dst, **kwargs)
+            torch.testing.assert_close(dst, expected.to(output_dtype), rtol=0, atol=0)
+            assert storage[0].item() == storage[-1].item() == -99
+
+    def run():
+        dst = torch.full_like(expected, float("nan"))
+        if deterministic:
+            dst = dst.T.contiguous().T  # wrapper stages and copies back a strided output
+        result = DSA.sparse_attention_backward_wrapper(*args, dkv=dst, **kwargs)
+        assert result["dkv"] is dst
+        torch.testing.assert_close(dst, expected, rtol=0, atol=0)
+        return result
+
+    if deterministic:
+        from determinism_utils import assert_replays
+
+        assert_replays(run)
+    else:
+        run()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("sq", [3, 129], ids=["split", "unsplit"])
+@pytest.mark.parametrize(
+    "dim,heads,topk", [(576, 96, 128), (576, 96, 512), (576, 96, 2048), (576, 128, 128), (576, 128, 512), (512, 128, 128), (512, 128, 512), (512, 128, 2048)]
+)
+def test_DSA_sparse_attention_backward_direct_fp32_dkv(sq, dim, heads, topk):
+    """Check every permuted column, colliding queries and cold graph replay with stats-only scratch."""
+    _require_h128_two_cta()
+    from cudnn import DSA
+
+    skv = max(topk, 64 * sq) + 1
+    dtype = torch.bfloat16
+    q = torch.zeros((sq, heads, dim), device="cuda", dtype=dtype)
+    q[:, :, -1] = 1
+    kv = torch.zeros((skv, dim), device="cuda", dtype=dtype)
+    kv[:, 0] = 1
+    out = torch.zeros((sq, heads, 512), device="cuda", dtype=dtype)
+    out[:, :, 0] = 0.5
+    dout = torch.zeros_like(out)
+    # With one KV token and one sink at equal logits, dV = dO/2 and the
+    # last key coordinate receives dO[0]/4. Two queries update the last row.
+    pattern = (torch.arange(512, device="cuda") % 127 + 1).float()
+    dout[:3, 0] = pattern
+    dout[:3, -1] = 1 / 256
+    # Put each collision in a different tile, including the final Top-K slot.
+    indices = torch.full((sq, topk), -1, device="cuda", dtype=torch.int32)
+    indices[:, 0] = 0
+    indices[1:3, 0] = -1
+    indices[1, topk // 2 - 1] = indices[2, -1] = skv - 1
+    lengths = torch.ones(sq, device="cuda", dtype=torch.int32)
+    lengths[1] = topk // 2
+    lengths[2] = topk
+    sink = torch.zeros(heads, device="cuda")
+    lse = torch.zeros((sq, heads), device="cuda")
+    inputs = (q, kv, out, dout, lse, sink, indices)
+    dkv = torch.empty_like(kv, dtype=torch.float32)
+    plan = DSA.SparseAttentionBackward(*inputs, sample_dkv=dkv, sample_topk_length=lengths, softmax_scale=1.0)
+    assert plan.check_support()
+    plan.compile()
+    size = plan.scratch_workspace_bytes()
+    assert 0 < size < dkv.numel() * dkv.element_size()
+    scratch = torch.empty(size, dtype=torch.uint8, device="cuda")
+    dq, dsink = torch.empty_like(q), torch.empty_like(sink)
+    expected = torch.zeros_like(dkv)
+    expected[0, :512] = (pattern + 1 / 256) / 2
+    expected[0, -1] += (1 + 1 / 256) / 4
+    expected[-1] = 2 * expected[0]
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        plan.execute(*inputs, dq, dkv, d_sink=dsink, workspace=scratch, topk_length=lengths, softmax_scale=1.0)
+    for sign in (1, -1):
+        if sign == -1:
+            dout.neg_()
+        dkv.fill_(float("nan"))
+        graph.replay()
+        torch.testing.assert_close(dkv, sign * expected, rtol=0, atol=0)
+        expected_sink = torch.zeros_like(sink)
+        expected_sink[0] = -sign * 0.75
+        expected_sink[-1] = -sign * 0.75 / 256
+        torch.testing.assert_close(dsink, expected_sink, rtol=0, atol=0)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("heads,topk", [(16, 512), (32, 512), (64, 512), (96, 512), (96, 2048), (128, 512)])
+@pytest.mark.parametrize("dim", [512, 576])
+@torch_fork_set_rng(seed=512)
+def test_DSA_sparse_attention_backward_fp32_dkv_full_tiles(heads, topk, dim):
+    """Use row-dependent dK and column-dependent dV to check the warp transpose with every slot active."""
+    if heads == 128 or (heads == 96 and dim == 576):
+        _require_h128_two_cta()
+    else:
+        _require_sm100()
+    from cudnn import DSA
+
+    sq, skv = 3, 2 * topk + 1
+    q = torch.zeros((sq, heads, dim), dtype=torch.bfloat16, device="cuda")
+    q[:, 0, 1:] = torch.arange(dim - 1, device="cuda") % 13
+    kv = torch.zeros((skv, dim), dtype=q.dtype, device="cuda")
+    selected = torch.randperm(skv, device="cuda")[:topk]
+    # All logits are zero. The values sum to zero and the KV softmax is uniform.
+    kv[selected, 0] = ((torch.arange(topk, device="cuda") % 2) * 2 - 1).to(kv.dtype)
+    indices = torch.stack([selected[torch.randperm(topk, device="cuda")] for _ in range(sq)]).int()
+    out = torch.zeros((sq, heads, 512), dtype=q.dtype, device="cuda")
+    dout = torch.zeros_like(out)
+    dout[:, 0] = torch.arange(512, device="cuda") % 31 + 1
+    lse = torch.full((sq, heads), math.log(topk), device="cuda")
+    sink = torch.full((heads,), -math.inf, device="cuda")
+    dkv = torch.empty_like(kv, dtype=torch.float32)
+    DSA.sparse_attention_backward_wrapper(q, kv, out, dout, lse, sink, indices, dkv=dkv, softmax_scale=1.0)
+    expected = torch.zeros_like(dkv)
+    expected[selected] = (sq / topk) * kv[selected, :1].float() * q[0, 0].float()
+    expected[selected, :512] += (sq / topk) * dout[0, 0].float()
+    torch.testing.assert_close(dkv, expected, rtol=0, atol=0)
+
+    default = DSA.sparse_attention_backward_wrapper(q, kv, out, dout, lse, sink, indices, softmax_scale=1.0)["dkv"]
+    torch.testing.assert_close(default, expected.to(kv.dtype), rtol=0, atol=0)
+
+    if dim == 512 or heads in (16, 32, 64):
+        # Contiguous slices may start one element past an aligned allocation.
+        for dtype in (torch.bfloat16, torch.float32):
+            storage = torch.full((dkv.numel() + 2,), -99, dtype=dtype, device="cuda")
+            sliced = storage[1:-1].view_as(dkv)
+            DSA.sparse_attention_backward_wrapper(q, kv, out, dout, lse, sink, indices, dkv=sliced, softmax_scale=1.0)
+            torch.testing.assert_close(sliced, expected.to(dtype), rtol=0, atol=0)
+            assert storage[0].item() == storage[-1].item() == -99
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("heads,topk", [(64, 64), (128, 128)])
+@pytest.mark.parametrize("dim", [512, 576])
+@torch_fork_set_rng(seed=576)
+def test_DSA_sparse_attention_backward_fp32_dkv_captured_plan(heads, topk, dim):
+    """Reject a narrow output before launch, then capture and replay the FP32 plan with new dO."""
+    _require_sm100()
+    plan, inputs, (dq, dkv, ds), lengths, scale, workspace = _plan_case(heads, dim, topk, deterministic=True, has_topk_length=True, dkv_dtype=torch.float32)
+    kwargs = dict(topk_length=lengths, softmax_scale=scale, workspace=workspace, d_sink=ds)
+    with pytest.raises(ValueError, match="dkv dtype must match the compiled plan"):
+        plan.execute(*inputs, dq, torch.empty_like(inputs[1]), **kwargs)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        plan.execute(*inputs, dq, dkv, **kwargs)
+    graph.replay()
+    before = dkv.clone()
+    inputs[3].neg_()
+    graph.replay()
+    assert torch.count_nonzero(before)
+    torch.testing.assert_close(dkv, -before, rtol=0, atol=0)
 
 
 @pytest.mark.L0
@@ -5879,6 +6146,26 @@ def test_DSA_sparse_attention_backward_sm90_saturating_attn_sink(sink_value, emp
     assert torch.equal(dkv, torch.zeros_like(dkv))
 
 
+@pytest.mark.L1
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("has_lengths", [False, True])
+def test_h16_dkv_read_acknowledges_every_tmem_word(dtype, has_lengths, monkeypatch, tmp_path):
+    """Even lanes with invalid Top-K rows must consume the T2R fragment before slot reuse."""
+    _require_sm100_family()
+    from cudnn.deepseek_sparse_attention.sparse_attention_backward import _interface_sm100 as interface
+    from warm_stress import release_dependence
+
+    options = interface.compile_options
+    monkeypatch.setattr(interface, "compile_options", lambda **kw: options(f'--keep-ptx --dump-dir="{tmp_path}"', **kw))
+    compiled = interface._compile_nondeterministic_sm100.__wrapped__(
+        torch.cuda.current_device(), torch.cuda.get_device_capability(), "h16_m128", dtype, 576, 512, 16, 513, has_lengths, 128
+    )
+    (bwd,) = (entry for entry in compiled.__ptx__.split(".visible .entry") if entry.lstrip().startswith("kernel_cutlass_bwd_"))
+    for barrier, words in ((8, 32), (10, 128)):
+        (site,) = release_dependence(bwd, named_barrier=barrier)
+        assert site.dependent and site.loaded_registers == words, site
+
+
 @pytest.mark.L0
 @torch_fork_set_rng(seed=434)
 @pytest.mark.parametrize(
@@ -6070,9 +6357,13 @@ def test_DSA_sparse_attention_backward_qh32_uses_per_query_topk_without_padding(
 
     # qhpkv controls the query-head tiling and must remain part of the main
     # compile key, independently of the runtime tensor shape.
-    matching_keys = [key for key in _interface_sm90.flash_attn_bwd_sm90.compile_cache if key[1:4] == (head_dim, head_dim_v, num_heads) and key[-5] is False]
+    matching_keys = [
+        key
+        for key in _interface_sm90.flash_attn_bwd_sm90.compile_cache
+        if (key.head_dim, key.head_dim_v, key.qhead_per_kvhead) == (head_dim, head_dim_v, num_heads) and not key.deterministic
+    ]
     assert matching_keys
-    assert all(key[-1] == 0 for key in matching_keys), "non-deterministic kernels must not specialize on rounded head extents"
+    assert all(key.padded_head_dim == 0 for key in matching_keys), "non-deterministic kernels must not specialize on rounded head extents"
 
     dq, dkv, d_sink = result["dq"], result["dkv"], result["d_sink"]
     assert torch.isfinite(dq).all()
@@ -6668,8 +6959,8 @@ def test_DSA_sparse_attention_backward_check_support_validates_contract(monkeypa
 
     with monkeypatch.context() as old_dsl:
         old_dsl.setattr(buffers, "_DSL_STATE", (True, ("nvidia-cutlass-dsl", "4.6.2")))
-        # CuTe DSL 4.7 is a relay-only requirement. Preserve the repository's
-        # 4.6.2 floor for the established short-context and two-CTA paths.
+        # The DSL floor is checked by the relay only; the established
+        # short-context and two-CTA paths still accept a 4.6.2 DSL.
         assert SparseAttentionBackward(**good, deterministic=True).check_support()
         for route in (
             metadata_case(4, 128, 96, 576, 64),  # H96 composite
@@ -6681,7 +6972,7 @@ def test_DSA_sparse_attention_backward_check_support_validates_contract(monkeypa
 
         # Above 16 GiB of shards this shape runs the cluster relay under 'shards' or an explicit relay size.
         relay = metadata_case(257, 65537, 16, 512, 64)
-        relay_floor = r"deterministic DSA backward cluster relay requires nvidia-cutlass-dsl >= 4\.7\.0; found 4\.6\.2"
+        relay_floor = r"deterministic DSA backward cluster relay requires nvidia-cutlass-dsl >= 4\.8\.0; found 4\.6\.2"
         with pytest.raises(RuntimeError, match=relay_floor):
             SparseAttentionBackward(**relay, deterministic=True, deterministic_dkv_mode="shards").check_support()
         with pytest.raises(RuntimeError, match=relay_floor):
@@ -6692,7 +6983,7 @@ def test_DSA_sparse_attention_backward_check_support_validates_contract(monkeypa
         assert SparseAttentionBackward(**good).check_support()
 
     with monkeypatch.context() as supported_dsl:
-        supported_dsl.setattr(buffers, "_DSL_STATE", (True, ("nvidia-cutlass-dsl", "4.7.0")))
+        supported_dsl.setattr(buffers, "_DSL_STATE", (True, ("nvidia-cutlass-dsl", "4.8.0")))
         assert SparseAttentionBackward(**relay, deterministic=True, deterministic_dkv_mode="shards").check_support()
         assert SparseAttentionBackward(**relay, deterministic=True, deterministic_relay_cluster_size=8).check_support()
 
@@ -6814,7 +7105,19 @@ def test_DSA_sparse_attention_backward_sm90_scratch_workspace_bytes_formula():
     expected_cluster16 = 2 * ws_align(sq_r * num_heads * 4) + ws_align(8 * (sk_r + 1) * hd_r * 4)
     expected_cluster32 = 2 * ws_align(sq_r * num_heads * 4) + ws_align(4 * (sk_r + 2) * hd_r * 4)
     expected_cluster64 = 2 * ws_align(sq_r * num_heads * 4) + ws_align(2 * (sk_r + 4) * hd_r * 4)
+    expected_records = 2 * ws_align(sq_r * num_heads * 4) + ws_align(4 * (sk_r + 11) * hd_r * 4)
     assert flash_attn_bwd_sm90_workspace_size(s_q, s_kv, head_dim, num_heads, deterministic=True) == expected_cluster16
+    assert (
+        flash_attn_bwd_sm90_workspace_size(
+            s_q,
+            s_kv,
+            head_dim,
+            num_heads,
+            deterministic=True,
+            deterministic_dkv_mode="records",
+        )
+        == expected_records
+    )
     assert (
         flash_attn_bwd_sm90_workspace_size(
             s_q,
@@ -6885,7 +7188,19 @@ def test_DSA_sparse_attention_backward_sm90_scratch_workspace_bytes_formula():
     expected_large_cluster16 = 2 * large_stats + ws_align(8 * (1088 + 17) * 576 * 4)
     expected_large_cluster32 = 2 * large_stats + ws_align(4 * (1088 + 34) * 576 * 4)
     expected_large_cluster64 = 2 * large_stats + ws_align(2 * (1088 + 68) * 576 * 4)
+    expected_large_records = 2 * large_stats + ws_align(4 * (1088 + 30) * 576 * 4)
     assert flash_attn_bwd_sm90_workspace_size(1025, 1025, 576, 128, deterministic=True) == expected_large_cluster16
+    assert (
+        flash_attn_bwd_sm90_workspace_size(
+            1025,
+            1025,
+            576,
+            128,
+            deterministic=True,
+            deterministic_dkv_mode="records",
+        )
+        == expected_large_records
+    )
     assert (
         flash_attn_bwd_sm90_workspace_size(
             1025,
@@ -6971,7 +7286,8 @@ def test_DSA_sparse_attention_backward_sm90_scratch_workspace_bytes_formula():
         deterministic_relay_cluster_size=4,
     )
     assert cluster4_plan.check_support()
-    assert cluster4_plan.scratch_workspace_bytes() == expected_cluster4
+    # Deterministic plans add each query's sorted top-k rows.
+    assert cluster4_plan.scratch_workspace_bytes() == expected_cluster4 + ws_align(s_q * 64 * 4)
 
 
 @pytest.mark.L0
@@ -7057,6 +7373,43 @@ def test_DSA_sparse_attention_backward_sm90_relay_int32_element_boundary():
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize(
+    "relay_cluster_size,active_sizes,expected",
+    [
+        (4, (4, 8), 4),
+        (8, (4, 8), 8),
+        (16, (4, 8), 8),
+        (32, (4, 8, 16), 16),
+        (64, (4,), 4),
+    ],
+)
+def test_DSA_sparse_attention_backward_sm90_physical_relay_uses_largest_launchable(monkeypatch, relay_cluster_size, active_sizes, expected):
+    """Logical relays split at the device's actual physical-cluster limit."""
+    _require_sm90_relay_dependencies()
+    from cudnn.deepseek_sparse_attention.sparse_attention_backward import _sm90_relay
+    from cudnn.frost import occupancy
+
+    active_clusters = [0] * occupancy.MAX_CLUSTER_SIZE
+    for size in active_sizes:
+        active_clusters[size - 1] = 1
+    monkeypatch.setattr(occupancy, "occupancy_map", lambda device=None: active_clusters)
+
+    assert _sm90_relay.sm90_physical_relay_cluster_size(relay_cluster_size, "cuda:7") == expected
+
+
+@pytest.mark.L0
+def test_DSA_sparse_attention_backward_sm90_physical_relay_rejects_unlaunchable_device(monkeypatch):
+    """A plan declines before compilation when even a physical C4 cannot launch."""
+    _require_sm90_relay_dependencies()
+    from cudnn.deepseek_sparse_attention.sparse_attention_backward import _sm90_relay
+    from cudnn.frost import occupancy
+
+    monkeypatch.setattr(occupancy, "occupancy_map", lambda device=None: [0] * occupancy.MAX_CLUSTER_SIZE)
+    with pytest.raises(NotImplementedError, match=r"requires a launchable C4, C8, or C16 physical cluster"):
+        _sm90_relay.sm90_physical_relay_cluster_size(16, "cuda:0")
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("relay_cluster_size", [4, 8, 16, 32, 64])
 def test_DSA_sparse_attention_backward_sm90_relay_host_span_matches_workspace_layout(relay_cluster_size):
     """The support-check span calculation matches the execution workspace."""
@@ -7074,7 +7427,7 @@ def test_DSA_sparse_attention_backward_sm90_relay_rejects_oversized_accumulator_
     from cudnn import DSA
     from cudnn.deepseek_sparse_attention.sparse_attention_backward import api
 
-    monkeypatch.setattr(api, "sm90_deterministic_relay_accumulator_elements", lambda *args: (1 << 31) + 1)
+    monkeypatch.setattr(api, "sm90_deterministic_relay_accumulator_elements", lambda *args, **kwargs: (1 << 31) + 1)
     device = torch.device("cuda")
     plan = DSA.SparseAttentionBackward(
         sample_q=torch.empty(1, 16, 512, dtype=torch.bfloat16, device=device),
@@ -7120,8 +7473,8 @@ def test_DSA_sparse_attention_backward_sm90_kernels_have_public_symbol_prefix():
     module = _import_or_skip("cudnn.deepseek_sparse_attention.sparse_attention_backward.dsa_bwd_sm90")
     source = inspect.getsource(module)
 
-    assert source.count("@cute.kernel") == 5
-    assert source.count('.set_name_prefix("cudnn", remove_cutlass_symbol=True)') == 5
+    assert source.count("@cute.kernel") == 6
+    assert source.count('.set_name_prefix("cudnn", remove_cutlass_symbol=True)') == 6
 
 
 @pytest.mark.L0
@@ -7205,9 +7558,86 @@ def test_DSA_sparse_attention_backward_sm90_deterministic_relay(has_topk_length,
 
 
 @pytest.mark.L0
+@torch_fork_set_rng(seed=20261117)
+@pytest.mark.parametrize("head_dim", [512, 576], ids=["d512", "d576"])
+def test_DSA_sparse_attention_backward_sm90_conflict_rank_high_overlap(head_dim):
+    """SM90 column-phase tickets keep high-conflict overflow ranks bitwise stable.
+
+    Every query selects the same unsorted rows, each at least twice; after sorting, one row's four copies straddle
+    the boundary of the two 64-row blocks.
+    """
+    cuda = _import_or_skip("cuda.bindings.driver", reason="Environment not supported: cuda-python not installed")
+
+    _require_sm90_deterministic_relay()
+    plan, inputs, outputs, topk_length, softmax_scale, workspace = _plan_case(
+        64,
+        head_dim,
+        128,
+        s_q=65,
+        s_kv=256,
+        deterministic=True,
+    )
+    assert plan._deterministic_dkv_route() == "records"
+    q, kv, out, dout, lse, attn_sink, topk_idxs = inputs
+    distinct = topk_idxs[0, :63]
+    rows = torch.cat([distinct, distinct, distinct.sort().values[31:32].repeat(2)])
+    topk_idxs.copy_(rows[torch.randperm(rows.numel(), device=rows.device)].expand_as(topk_idxs))
+    shared_out, shared_lse = ref_sparse_attention_forward_chunked(
+        q,
+        kv,
+        attn_sink,
+        topk_idxs,
+        topk_length=topk_length,
+        softmax_scale=softmax_scale,
+    )
+    out.copy_(shared_out)
+    lse.copy_(shared_lse)
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+
+    def run():
+        dq, dkv, d_sink = outputs
+        for tensor in (*outputs, workspace):
+            tensor.view(torch.uint8).fill_(0xA5)
+        result = plan.execute(
+            *inputs,
+            dq,
+            dkv,
+            topk_length=topk_length,
+            softmax_scale=softmax_scale,
+            current_stream=stream,
+            workspace=workspace,
+            d_sink=d_sink,
+        )
+        torch.cuda.synchronize()
+        return tuple(tensor.clone() for tensor in result)
+
+    reference = run()
+    for repeat in range(1, 4):
+        actual = run()
+        for name, actual_tensor, reference_tensor in zip(("dQ", "dKV", "dSink"), actual, reference):
+            assert torch.equal(bitwise_bits(actual_tensor), bitwise_bits(reference_tensor)), f"{name} differs at repetition {repeat}"
+
+    check_ref_dsa_sparse_attention_backward(
+        q,
+        kv,
+        attn_sink,
+        topk_idxs,
+        out,
+        dout,
+        lse,
+        *reference,
+        softmax_scale=softmax_scale,
+        topk_length=topk_length,
+        atol=5e-2,
+        rtol=5e-2,
+    )
+
+
+@pytest.mark.L0
 @torch_fork_set_rng(seed=94)
-def test_DSA_sparse_attention_backward_sm90_deterministic_compile_cache_reuses_runtime_extents(monkeypatch):
-    """Packed Q/KV extents stay runtime values for all deterministic artifacts."""
+@pytest.mark.parametrize("relay_cluster_size", [None, 16], ids=["records", "shards"])
+def test_DSA_sparse_attention_backward_sm90_deterministic_compile_cache_reuses_runtime_extents(monkeypatch, relay_cluster_size):
+    """Packed Q/KV extents stay runtime values for records and shard relays."""
     _require_sm90_deterministic_relay()
     cuda = _import_or_skip("cuda.bindings.driver", reason="Environment not supported: cuda-python not installed")
     _interface_sm90 = _import_or_skip("cudnn.deepseek_sparse_attention.sparse_attention_backward._interface_sm90")
@@ -7227,7 +7657,7 @@ def test_DSA_sparse_attention_backward_sm90_deterministic_compile_cache_reuses_r
             s_kv=s_kv,
             has_topk_length=True,
             deterministic=True,
-            deterministic_relay_cluster_size=16,
+            deterministic_relay_cluster_size=relay_cluster_size,
         )
         dq, dkv, d_sink = outputs
         result = plan.execute(
@@ -7315,10 +7745,10 @@ def test_DSA_sparse_attention_backward_sm90_multiphase_relay_repeat100(relay_clu
 @pytest.mark.parametrize(
     "relay_cluster_size",
     [None, 32, 64],
-    ids=["default-cluster16", "cluster32", "cluster64"],
+    ids=["records", "cluster32", "cluster64"],
 )
 def test_DSA_sparse_attention_backward_sm90_relay_cuda_graph(relay_cluster_size):
-    """C16/C32/C64 relays replay with poisoned storage and changed sparse inputs."""
+    """Records and explicit C32/C64 relays replay with poisoned storage and changed sparse inputs."""
     cuda = _import_or_skip("cuda.bindings.driver", reason="Environment not supported: cuda-python not installed")
 
     _require_sm90_deterministic_relay()

@@ -29,11 +29,9 @@ FROST_SOURCE_DIGEST = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:1
 
 I32 = cutlass.Int32
 F32 = cutlass.Float32
-BF16 = cutlass.BFloat16
 
-# Geometry: GQ head rows per query in the MMA tiles, HKV in (1, 2) KV heads. The kernels take HKV and GH, the real
-# query heads per KV head (12, or 6 for the four-way tensor-parallel shard), as compile-time parameters: with GH < GQ
-# the tile rows past GH read zero Q / dO, lse = +inf and delta = 0, so their P and dS are zero and dQ skips them.
+# Each KV group has GQ rows in the MMA tiles and GH real query heads.
+# Padded rows read zero Q and dO, +inf LSE and zero delta. They contribute no gradients.
 GQ = 12
 D = 256
 SPARSE_CAP = 513  # blocks per query past the dense prefix: top-512 complete blocks and the causal tail block
@@ -42,8 +40,8 @@ LOG2E = 1.4426950408889634
 NTHREADS = 512
 # Blocks per chunk fill 8 * CHB of the 128 MMA rows. With the K and V tiles copied on to TMEM, 12 blocks leave room
 # for a 3-stage K ring. Rows past 8 * CHB alias the next region and are
-# masked out. The dQ^T MMA reads K^T from TMEM in K-steps of two slots, so no alien row reaches it; the softmax warps
-# zero a nonfinite K row in SMEM before the copy warps transpose it, since 0 * NaN would poison the paired query.
+# masked out. The softmax warps zero a nonfinite K row in SMEM before dQ^T reads it, since 0 * NaN would poison its
+# neighbours.
 CHB = 12
 
 # shared memory of the query-major kernel (bytes from a 1024-aligned base): [K0][K1][dO][K2][Q][V][dS]. The third K
@@ -60,7 +58,7 @@ QSLAB = 3072
 Q_BYTES = 4 * QSLAB  # [4 slabs][24 rows x 128 B] with SW128: rows 0-11 are KV head 0 / the first query of the pair
 OFF_K = 0
 GAP12 = Q_BYTES  # dO sits between stages 1 and 2
-DS_BYTES = CHB * 384  # bf16 dS^T, the B operand of dQ^T: 8 key rows x 48 B per slot, rows in the key order of the K^T columns
+DS_BYTES = CHB * 384  # bf16 dS^T, the B operand of dQ^T: 8 key rows x 48 B per slot, rows in the key order of the K^T columns or the K rows
 
 
 def _k_stage(pair):
@@ -115,6 +113,16 @@ def _pad(hkv):
 def _rec_w(hkv):
     # int32 words per (query, block) record: P[4 tokens][12 * hkv heads] bf16, then dS in the same layout
     return 48 * hkv
+
+
+@cute.jit
+def _load_padded_q_do(dst_q, dst_do, tma_q, tma_do, bar, slab, row, gh: cutlass.Constexpr):
+    # Place the two KV groups in separate 12-row slots. Shared memory starts zeroed.
+    for hk in cutlass.range_constexpr(2):
+        offset = hk * GQ * 128 // 4
+        coord = (slab * 64, hk * gh, row)
+        prims.cp_async_bulk_tensor_shared_cta_global(dst_q + offset, tma_q.get_ptr(), coord, bar)
+        prims.cp_async_bulk_tensor_shared_cta_global(dst_do + offset, tma_do.get_ptr(), coord, bar)
 
 
 @cute.jit
@@ -251,6 +259,7 @@ def qsa_bwd_sparse_query_kernel(
     scale: F32,
     HKV: cutlass.Constexpr[int],
     GH: cutlass.Constexpr[int],
+    DTYPE: cutlass.Constexpr,
 ):
     # An item is one sparse query (two KV heads) or two consecutive ones of the compacted list (one KV head), see the
     # SMEM layout note.
@@ -260,6 +269,9 @@ def qsa_bwd_sparse_query_kernel(
     HALF_B = cutlass.const_expr(PAIR_HALF if HKV == 1 else HALF_BLK)
     HQ = GH * HKV
     PAIR = HKV == 1
+    # A pair's 2 KB box per query leaves 4 keys in each 8-row K atom, so K^T in TMEM halves the dQ^T MMAs. With two KV
+    # heads every atom row is a key, so dQ^T reads K from SMEM and skips the transpose.
+    KT_TMEM = PAIR
     QSTEP = 2 if PAIR else 1
     REC_W = _rec_w(HKV)
     nsq = g_sparse_count.iterator.raw_ptr().load()
@@ -286,9 +298,9 @@ def qsa_bwd_sparse_query_kernel(
     b_dqe = cutlass.Array(cutlass.Int64, 1, space=cutlass.AddressSpace.smem, alignment=8)
     b_sde = cutlass.Array(cutlass.Int64, 2, space=cutlass.AddressSpace.smem, alignment=8)
     b_dsf = cutlass.Array(cutlass.Int64, 1, space=cutlass.AddressSpace.smem, alignment=8)
-    b_ktf = cutlass.Array(cutlass.Int64, 4, space=cutlass.AddressSpace.smem, alignment=8)
+    b_ktf = cutlass.Array(cutlass.Int64, 2, space=cutlass.AddressSpace.smem, alignment=8)
     b_kte = cutlass.Array(cutlass.Int64, 1, space=cutlass.AddressSpace.smem, alignment=8)
-    b_vtf = cutlass.Array(cutlass.Int64, 4, space=cutlass.AddressSpace.smem, alignment=8)
+    b_vtf = cutlass.Array(cutlass.Int64, 2, space=cutlass.AddressSpace.smem, alignment=8)
     b_vte = cutlass.Array(cutlass.Int64, 1, space=cutlass.AddressSpace.smem, alignment=8)
     b_kzf = cutlass.Array(cutlass.Int64, 2, space=cutlass.AddressSpace.smem, alignment=8)  # softmax -> copy warps: K rows final, nonfinite ones zeroed
     b_ktrf = cutlass.Array(cutlass.Int64, 2, space=cutlass.AddressSpace.smem, alignment=8)  # copy warps -> dQ warp: the chunk's K^T is in TMEM
@@ -310,21 +322,21 @@ def qsa_bwd_sparse_query_kernel(
             prims.mbarrier_init(b_qe, 1)
             for s in cutlass.range_constexpr(NKS):
                 prims.mbarrier_init(b_kf.subview(s), 1)
-                prims.mbarrier_init(b_ke.subview(s), 4)
+                prims.mbarrier_init(b_ke.subview(s), 4 if KT_TMEM else 1)
             for s in cutlass.range_constexpr(2):
                 prims.mbarrier_init(b_pf.subview(s), 4)
             prims.mbarrier_init(b_sf.subview(0), 1)
             prims.mbarrier_init(b_sf.subview(1), 1)
             prims.mbarrier_init(b_vf, 1)
-            prims.mbarrier_init(b_ve, 4)
+            prims.mbarrier_init(b_ve, 4 if KT_TMEM else 8)
             prims.mbarrier_init(b_dqf, 1)
             prims.mbarrier_init(b_dqe, 4)
             for s in cutlass.range_constexpr(2):
                 prims.mbarrier_init(b_sde.subview(s), 4)
             prims.mbarrier_init(b_dsf, 1)
-            for s in cutlass.range_constexpr(4):
-                prims.mbarrier_init(b_ktf.subview(s), 4)
-                prims.mbarrier_init(b_vtf.subview(s), 4)
+            for s in cutlass.range_constexpr(2):
+                prims.mbarrier_init(b_ktf.subview(s), 4 if KT_TMEM else 8)
+                prims.mbarrier_init(b_vtf.subview(s), 4 if KT_TMEM else 8)
             prims.mbarrier_init(b_kte, 1)
             prims.mbarrier_init(b_vte, 1)
             for s in cutlass.range_constexpr(2):
@@ -375,8 +387,6 @@ def qsa_bwd_sparse_query_kernel(
                         nchunks = (nblk + (CHB - 1)) // CHB
                         _wait(b_qe, (nq & 1) ^ 1)
                         if prims.elect_sync():
-                            # Q / dO rows of the item: the query's 24 head rows, or 12 of each query of the pair (the
-                            # partner's rows land 1.5 KB into every slab)
                             nqq = I32(1)
                             if cutlass.const_expr(PAIR):
                                 if j + 1 < nsq:
@@ -386,20 +396,32 @@ def qsa_bwd_sparse_query_kernel(
                                 if h < nqq:
                                     qh = (p_sparse_queries + (j + h)).load()
                                     for s in cutlass.range_constexpr(4):
-                                        prims.cp_async_bulk_tensor_shared_cta_global(
-                                            sbase + (OFF_Q + s * QSLAB + h * (QSLAB // 2)) // 4,
-                                            tma_q.get_ptr(),
-                                            (s * 64, 0, qh),
-                                            b_qf,
-                                            l2_cache_hint=hint_q,
-                                        )
-                                        prims.cp_async_bulk_tensor_shared_cta_global(
-                                            sbase + (OFF_DO + s * QSLAB + h * (QSLAB // 2)) // 4,
-                                            tma_do.get_ptr(),
-                                            (s * 64, 0, qh),
-                                            b_qf,
-                                            l2_cache_hint=hint_q,
-                                        )
+                                        if cutlass.const_expr(HKV == 2 and GH < GQ):
+                                            _load_padded_q_do(
+                                                sbase + (OFF_Q + s * QSLAB) // 4,
+                                                sbase + (OFF_DO + s * QSLAB) // 4,
+                                                tma_q,
+                                                tma_do,
+                                                b_qf,
+                                                s,
+                                                qh,
+                                                GH,
+                                            )
+                                        else:
+                                            prims.cp_async_bulk_tensor_shared_cta_global(
+                                                sbase + (OFF_Q + s * QSLAB + h * (QSLAB // 2)) // 4,
+                                                tma_q.get_ptr(),
+                                                (s * 64, 0, qh),
+                                                b_qf,
+                                                l2_cache_hint=hint_q,
+                                            )
+                                            prims.cp_async_bulk_tensor_shared_cta_global(
+                                                sbase + (OFF_DO + s * QSLAB + h * (QSLAB // 2)) // 4,
+                                                tma_do.get_ptr(),
+                                                (s * 64, 0, qh),
+                                                b_qf,
+                                                l2_cache_hint=hint_q,
+                                            )
                         # this lane's block slot of the next chunk, loaded one chunk ahead with the column clamped to a
                         # valid one
                         m0 = jl
@@ -476,8 +498,8 @@ def qsa_bwd_sparse_query_kernel(
         if warp == 2:
             idesc_s = prims.Tcgen05InstrDesc.build(
                 c_dtype=F32,
-                a_dtype=BF16,
-                b_dtype=BF16,
+                a_dtype=DTYPE,
+                b_dtype=DTYPE,
                 n_dim=24,
                 m_dim=128,
                 a_major=0,
@@ -498,60 +520,58 @@ def qsa_bwd_sparse_query_kernel(
                     if nblk > 0:
                         nchunks = (nblk + (CHB - 1)) // CHB
                         _wait(b_qf, nq & 1)
-                        for c in cutlass.range(nchunks + 1, unroll=1):
+                        for c in cutlass.range(nchunks, unroll=1):
                             # S(c) and dP(c) only need softmax(c-2), the last reader of this S/dP buffer, to have read it
                             # (signalled early through sde), so softmax(c) overlaps dQ(c-1) and S/dP(c+1) on the tensor pipe.
                             cgc = gc + c
                             st = cgc % NKS
-                            if c < nchunks:
-                                _wait(b_kf.subview(st), (cgc // NKS) & 1)
-                                # softmax(c-2) has loaded this S/dP buffer into registers
-                                _wait(b_sde.subview(cgc & 1), ((cgc >> 1) & 1) ^ 1)
-                                prims.fence_proxy(prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta)
+                            _wait(b_kf.subview(st), (cgc // NKS) & 1)
+                            # softmax(c-2) has loaded this S/dP buffer into registers
+                            _wait(b_sde.subview(cgc & 1), ((cgc >> 1) & 1) ^ 1)
+                            prims.fence_proxy(prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta)
+                            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
+                            # A = K(c) from TMEM (copied there slab by slab by warps 8-15), because the SMEM operand
+                            # fetch, not the math, bounds these small-N MMAs
+                            for pub in cutlass.range_constexpr(2):
+                                _wait(b_ktf.subview(pub), cgc & 1)
                                 prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
-                                # A = K(c) from TMEM (copied there slab by slab by warps 8-15), because the SMEM operand
-                                # fetch, not the math, bounds these small-N MMAs
-                                for pub in cutlass.range_constexpr(2):
-                                    _wait(b_ktf.subview(pub), cgc & 1)
-                                    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
-                                    stop = 1 if pub == 0 else 4
-                                    for sl4 in cutlass.range(pub, stop, unroll=1):
-                                        for k4 in cutlass.range_constexpr(4):
-                                            if prims.elect_sync():
-                                                prims.tcgen05_mma(
-                                                    prims.Tcgen05MMAKind.F16,
-                                                    prims.CTAGroup.CTA_1,
-                                                    prims.make_tmem_ptr(tmem_raw + (TM_S + (cgc & 1) * 48), F32),
-                                                    prims.make_tmem_ptr(tmem_raw + (TM_KA + sl4 * 32 + k4 * 8), BF16),
-                                                    d_q_kmaj.advance_start_address(sl4 * QSLAB + k4 * 32),
-                                                    idesc_s,
-                                                    (sl4 * 4 + k4) > 0,
-                                                )
-                                if prims.elect_sync():
-                                    prims.tcgen05_commit(b_kte, group=prims.CTAGroup.CTA_1)
-                            if c < nchunks:
-                                # A = V(c) from TMEM (copied by warps 8-15, which also release the V SMEM stage)
-                                for pub in cutlass.range_constexpr(2):
-                                    _wait(b_vtf.subview(pub), cgc & 1)
-                                    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
-                                    stop = 1 if pub == 0 else 4
-                                    for sl4 in cutlass.range(pub, stop, unroll=1):
-                                        for k4 in cutlass.range_constexpr(4):
-                                            if prims.elect_sync():
-                                                prims.tcgen05_mma(
-                                                    prims.Tcgen05MMAKind.F16,
-                                                    prims.CTAGroup.CTA_1,
-                                                    prims.make_tmem_ptr(tmem_raw + (TM_DP + (cgc & 1) * 48), F32),
-                                                    prims.make_tmem_ptr(tmem_raw + (TM_VA + sl4 * 32 + k4 * 8), BF16),
-                                                    d_do_kmaj.advance_start_address(sl4 * QSLAB + k4 * 32),
-                                                    idesc_s,
-                                                    (sl4 * 4 + k4) > 0,
-                                                )
-                                if prims.elect_sync():
-                                    prims.tcgen05_commit(b_vte, group=prims.CTAGroup.CTA_1)
-                                    prims.tcgen05_commit(b_sf.subview(cgc & 1), group=prims.CTAGroup.CTA_1)
-                                    if c == nchunks - 1:
-                                        prims.tcgen05_commit(b_qe, group=prims.CTAGroup.CTA_1)
+                                stop = 1 if pub == 0 else 4
+                                for sl4 in cutlass.range(pub, stop, unroll=1):
+                                    for k4 in cutlass.range_constexpr(4):
+                                        if prims.elect_sync():
+                                            prims.tcgen05_mma(
+                                                prims.Tcgen05MMAKind.F16,
+                                                prims.CTAGroup.CTA_1,
+                                                prims.make_tmem_ptr(tmem_raw + (TM_S + (cgc & 1) * 48), F32),
+                                                prims.make_tmem_ptr(tmem_raw + (TM_KA + sl4 * 32 + k4 * 8), DTYPE),
+                                                d_q_kmaj.advance_start_address(sl4 * QSLAB + k4 * 32),
+                                                idesc_s,
+                                                (sl4 * 4 + k4) > 0,
+                                            )
+                            if prims.elect_sync():
+                                prims.tcgen05_commit(b_kte, group=prims.CTAGroup.CTA_1)
+                            # A = V(c) from TMEM (copied by warps 8-15, which also release the V SMEM stage)
+                            for pub in cutlass.range_constexpr(2):
+                                _wait(b_vtf.subview(pub), cgc & 1)
+                                prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
+                                stop = 1 if pub == 0 else 4
+                                for sl4 in cutlass.range(pub, stop, unroll=1):
+                                    for k4 in cutlass.range_constexpr(4):
+                                        if prims.elect_sync():
+                                            prims.tcgen05_mma(
+                                                prims.Tcgen05MMAKind.F16,
+                                                prims.CTAGroup.CTA_1,
+                                                prims.make_tmem_ptr(tmem_raw + (TM_DP + (cgc & 1) * 48), F32),
+                                                prims.make_tmem_ptr(tmem_raw + (TM_VA + sl4 * 32 + k4 * 8), DTYPE),
+                                                d_do_kmaj.advance_start_address(sl4 * QSLAB + k4 * 32),
+                                                idesc_s,
+                                                (sl4 * 4 + k4) > 0,
+                                            )
+                            if prims.elect_sync():
+                                prims.tcgen05_commit(b_vte, group=prims.CTAGroup.CTA_1)
+                                prims.tcgen05_commit(b_sf.subview(cgc & 1), group=prims.CTAGroup.CTA_1)
+                                if c == nchunks - 1:
+                                    prims.tcgen05_commit(b_qe, group=prims.CTAGroup.CTA_1)
                         gc = gc + nchunks
                         nq = nq + 1
 
@@ -561,15 +581,15 @@ def qsa_bwd_sparse_query_kernel(
         if warp == 3:
             idesc_q3 = prims.Tcgen05InstrDesc.build(
                 c_dtype=F32,
-                a_dtype=BF16,
-                b_dtype=BF16,
+                a_dtype=DTYPE,
+                b_dtype=DTYPE,
                 n_dim=24,
                 m_dim=128,
-                a_major=0,
+                a_major=0 if KT_TMEM else 1,
                 b_major=1,
             )
-            # A = K^T(c) from TMEM (transposed there by the copy warps), B = dS^T in SMEM. A K-step covers the
-            # 16 keys of two slots.
+            # A = K^T(c) in TMEM or K(c) in SMEM (see KT_TMEM), B = dS^T in SMEM. A K-step covers the 16 keys of two slots.
+            d_k_mn3 = _desc(sbase + OFF_K // 4, SLAB, BLK_SMEM, prims.Tcgen05SmemSwizzle.SWIZZLE_128B)
             d_ds_mn3 = _desc(sbase + OFF_DS // 4, 384, 128, prims.Tcgen05SmemSwizzle.NONE)
             gc = I32(0)
             nq = I32(0)
@@ -584,9 +604,10 @@ def qsa_bwd_sparse_query_kernel(
                             cgb = gc + c
                             pb = cgb & 1
                             nv3 = _chunk_valid(nblk, c)
-                            # softmax(c) has written dS^T to SMEM and warps 8-15 K^T(c) to TMEM
+                            # softmax(c) has written dS^T to SMEM and warps 12-15 K^T(c) to TMEM
                             _wait(b_pf.subview(pb), (cgb >> 1) & 1)
-                            _wait(b_ktrf.subview(pb), (cgb >> 1) & 1)
+                            if cutlass.const_expr(KT_TMEM):
+                                _wait(b_ktrf.subview(pb), (cgb >> 1) & 1)
                             prims.fence_proxy(prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta)
                             prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                             if c == 0:
@@ -596,19 +617,26 @@ def qsa_bwd_sparse_query_kernel(
                             acc_q = c > 0  # the first chunk of an item initialises the dQ accumulator
                             # K-steps over the chunk's valid slots only, two slots per step
                             nkk = (nv3 + 1) >> 1
+                            kst = cgb % NKS
                             for hh in cutlass.range_constexpr(2):
                                 for kk in cutlass.range(nkk, unroll=1):
+                                    if cutlass.const_expr(KT_TMEM):
+                                        a_k = prims.make_tmem_ptr(tmem_raw + (TM_KT + hh * 48 + kk * 8), DTYPE)
+                                    else:
+                                        a_k = d_k_mn3.advance_start_address(_koff(kst, KS) + hh * 2 * SLAB + kk * 2 * BLK_SMEM)
                                     if prims.elect_sync():
                                         prims.tcgen05_mma(
                                             prims.Tcgen05MMAKind.F16,
                                             prims.CTAGroup.CTA_1,
                                             prims.make_tmem_ptr(tmem_raw + (TM_DQ + hh * 32), F32),
-                                            prims.make_tmem_ptr(tmem_raw + (TM_KT + hh * 48 + kk * 8), BF16),
+                                            a_k,
                                             d_ds_mn3.advance_start_address(kk * 768),
                                             idesc_q3,
                                             acc_q | (kk > 0),
                                         )
                             if prims.elect_sync():
+                                if cutlass.const_expr(not KT_TMEM):
+                                    prims.tcgen05_commit(b_ke.subview(kst), group=prims.CTAGroup.CTA_1)
                                 prims.tcgen05_commit(b_dsf, group=prims.CTAGroup.CTA_1)
                                 if c == nchunks - 1:
                                     prims.tcgen05_commit(b_dqf, group=prims.CTAGroup.CTA_1)
@@ -630,11 +658,12 @@ def qsa_bwd_sparse_query_kernel(
         c_s = scale * F32(LOG2E)
         gc = I32(0)
         nq = I32(0)
-        # dS^T row of this key inside its K-step, in the key order of the TMEM K^T columns (see the copy warps)
-        if cutlass.const_expr(PAIR):
+        # dS^T row of this key inside its K-step, in the key order of the TMEM K^T columns (see the copy warps) or of
+        # the K rows in SMEM
+        if cutlass.const_expr(KT_TMEM):
             ds_off = (OFF_DS + (jrow >> 1) * 768 + hrow * 384 + ((trow >> 1) * 4 + (jrow & 1) * 2 + (trow & 1)) * 16) // 4
         else:
-            ds_off = (OFF_DS + (jrow >> 1) * 768 + (trow >> 1) * 384 + ((trow & 1) * 4 + (jrow & 1) * 2 + hrow) * 16) // 4
+            ds_off = (OFF_DS + jrow * 384 + (row & 7) * 16) // 4
         for pp in cutlass.range(NP, unroll=1):
             for j in cutlass.range(QSTEP * bid, nsq, QSTEP * nctas, unroll=1):
                 o0_0, nblk_0 = _item_meta(p_sparse_pass_offsets, j, pp)
@@ -710,7 +739,7 @@ def qsa_bwd_sparse_query_kernel(
                         # a nonfinite K row makes every head's score nonfinite, so one head tells
                         bad = valid & (~cute.math.isfinite(score_v[0]))
                         if cute.arch.vote_any_sync(bad):
-                            # Zero a nonfinite K row before the copy warps transpose it into the dQ^T operand: the paired query then sees
+                            # Zero a nonfinite K row before it reaches the dQ^T operand: the paired query or KV head then sees
                             # 0 x finite, while S^T already read the TMEM copy and keeps the selecting query poisoned.
                             if bad:
                                 st_k = cgc % NKS
@@ -724,10 +753,11 @@ def qsa_bwd_sparse_query_kernel(
                                     for s4 in cutlass.range_constexpr(4):
                                         for u in cutlass.range_constexpr(8):
                                             (krow + (s4 * SLAB) // 4 + u * 4).store(zero4, alignment=16)
-                        # the K rows of the chunk are final: warps 8-15 may transpose them into TMEM
-                        prims.bar_warp_sync(0xFFFFFFFF)
-                        if prims.elect_sync():
-                            prims.mbarrier_arrive(b_kzf.subview(cgc & 1))
+                        if cutlass.const_expr(KT_TMEM):
+                            # the K rows of the chunk are final: warps 12-15 may transpose them into TMEM
+                            prims.bar_warp_sync(0xFFFFFFFF)
+                            if prims.elect_sync():
+                                prims.mbarrier_arrive(b_kzf.subview(cgc & 1))
                         valid = valid & (tk >= lo_q) & (tk <= hi_q)
                         prob_v = zero12
                         ds_v = zero12
@@ -737,8 +767,8 @@ def qsa_bwd_sparse_query_kernel(
 
                         # dS^T in block-diagonal placement (own head group or own query, zeros elsewhere), built in
                         # packed bf16 words
-                        prw = prob_v.to(BF16).bitcast(I32)
-                        drw = ds_v.to(BF16).bitcast(I32)
+                        prw = prob_v.to(DTYPE).bitcast(I32)
+                        drw = ds_v.to(DTYPE).bitcast(I32)
                         dwords = []
                         for n in cutlass.range_constexpr(16):
                             dv_ = I32(0)
@@ -777,8 +807,7 @@ def qsa_bwd_sparse_query_kernel(
                                 prims.store_ext(prw[2 * u : 2 * u + 2], rbase + 2 * u, cache_modifier=prims.StoreCacheModifier.CS)
                                 prims.store_ext(drw[2 * u : 2 * u + 2], rbase + REC_W // 2 + 2 * u, cache_modifier=prims.StoreCacheModifier.CS)
 
-                    # ---- dQ of the item: dQ^T[dim, 12 * query + head] from TMEM -> dq[query row, head, dim], which
-                    # for two KV heads is dq[row, kv head * 12 + head, dim]
+                    # Store dQ from padded tile slots into the compact query-head layout.
                     _wait(b_dqf, nq & 1)
                     prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                     dqv = []
@@ -807,14 +836,14 @@ def qsa_bwd_sparse_query_kernel(
                                 qb = p_dq + (qrow * (HQ * D) + dim)
                                 if o0_h == 0:
                                     for n in cutlass.range_constexpr(GH if PAIR else HQ):
-                                        (qb + n * D).store(dqv[hh][h * GQ + n])
+                                        (qb + n * D).store(dqv[hh][h * GQ + n + (n // GH) * (GQ - GH)])
                                 else:
                                     for n in cutlass.range_constexpr(GH if PAIR else HQ):
                                         prims.red(
                                             prims.ReductionOp.ADD,
                                             prims.ReductionType.F32,
                                             qb + n * D,
-                                            dqv[hh][h * GQ + n],
+                                            dqv[hh][h * GQ + n + (n // GH) * (GQ - GH)],
                                             mem_order=prims.MemOrder.RELAXED,
                                             mem_scope=prims.MemScope.GPU,
                                             cache_hint=cutlass.Int64(L2_EVICT_FIRST),
@@ -847,11 +876,24 @@ def qsa_bwd_sparse_query_kernel(
         for e in cutlass.range_constexpr(32):
             zw.append(I32(0))
         zero32 = cutlass.Vector.from_elements(zw, I32)
-        if group == 0:
+        # with two KV heads warps 12-15 have no K^T to transpose and copy half of every row segment
+        CPW = 8 if KT_TMEM else 4
+        copier = group == 0
+        cc0 = I32(0)
+        col0 = I32(0)
+        if cutlass.const_expr(not KT_TMEM):
+            copier = group >= 0
+            cc0 = group * 4
+            col0 = group * 16
+        if copier:
             # zero the quadrant's K / V operand rows once, so rows a chunk does not copy keep finite data
             for zb in cutlass.range_constexpr(2):
                 for sl4 in cutlass.range_constexpr(4):
-                    prims.tcgen05_st("32x32b", prims.TmemAddr.from_row_col(tmem_row0 + qd * 32, tmem_col0 + TM_KA + zb * 128 + sl4 * 32).as_ptr(I32), zero32)
+                    prims.tcgen05_st(
+                        "32x32b",
+                        prims.TmemAddr.from_row_col(tmem_row0 + qd * 32, tmem_col0 + TM_KA + zb * 128 + sl4 * 32 + col0).as_ptr(I32),
+                        zero32[0 : 4 * CPW],
+                    )
             prims.tcgen05_wait(prims.Tcgen05Wait.STORE)
             gc = I32(0)
             for pp in cutlass.range(NP, unroll=1):
@@ -878,13 +920,13 @@ def qsa_bwd_sparse_query_kernel(
                                 if do_cp:
                                     off = roff + _koff(st, KS) // 4 + sl4 * slab_w
                                     wv = []
-                                    for cc in cutlass.range_constexpr(8):
-                                        v4 = (sbase + (off + ((ys ^ cc) * 4))).load(count=4, alignment=16)
+                                    for i in cutlass.range_constexpr(CPW):
+                                        v4 = (sbase + (off + ((ys ^ (cc0 + i)) * 4))).load(count=4, alignment=16)
                                         for e in cutlass.range_constexpr(4):
                                             wv.append(v4[e])
                                     prims.tcgen05_st(
                                         "32x32b",
-                                        prims.TmemAddr.from_row_col(tmem_row0 + qd * 32, tmem_col0 + TM_KA + sl4 * 32).as_ptr(I32),
+                                        prims.TmemAddr.from_row_col(tmem_row0 + qd * 32, tmem_col0 + TM_KA + sl4 * 32 + col0).as_ptr(I32),
                                         cutlass.Vector.from_elements(wv, I32),
                                     )
                                 if cutlass.const_expr(sl4 == 0):
@@ -912,13 +954,13 @@ def qsa_bwd_sparse_query_kernel(
                                     ys = yr + (yq ^ (4 * (sl4 % 2)))
                                 if do_cp:
                                     wv = []
-                                    for cc in cutlass.range_constexpr(8):
-                                        v4 = (vb + (sl4 * slab_w + ((ys ^ cc) * 4))).load(count=4, alignment=16)
+                                    for i in cutlass.range_constexpr(CPW):
+                                        v4 = (vb + (sl4 * slab_w + ((ys ^ (cc0 + i)) * 4))).load(count=4, alignment=16)
                                         for e in cutlass.range_constexpr(4):
                                             wv.append(v4[e])
                                     prims.tcgen05_st(
                                         "32x32b",
-                                        prims.TmemAddr.from_row_col(tmem_row0 + qd * 32, tmem_col0 + TM_VA + sl4 * 32).as_ptr(I32),
+                                        prims.TmemAddr.from_row_col(tmem_row0 + qd * 32, tmem_col0 + TM_VA + sl4 * 32 + col0).as_ptr(I32),
                                         cutlass.Vector.from_elements(wv, I32),
                                     )
                                 if cutlass.const_expr(sl4 == 0):
@@ -939,65 +981,66 @@ def qsa_bwd_sparse_query_kernel(
                                 prims.mbarrier_arrive(b_ve)
                         gc = gc + nchunks
         else:
-            # ldmatrix.x4.trans: lane L feeds row L & 7 of tile L >> 3, and a tile is one slot's eight rows (eight SW128 bank
-            # groups). The softmax writes the dS^T rows in the same key order.
-            ldm_tile = lane >> 3
-            ldm_row = lane & 7
-            kstep_row = 8 * (ldm_tile & 1) + ldm_row
-            ldm_off = []
-            for h2 in cutlass.range_constexpr(2):
-                dim_slab = 2 * h2 + (qd >> 1)
-                for half in cutlass.range_constexpr(2):
-                    dim_chunk = (qd & 1) * 4 + half * 2 + (ldm_tile >> 1)
-                    if cutlass.const_expr(PAIR):
-                        row_phase = (kstep_row & 3) + 4 * ((dim_slab + ((kstep_row >> 2) & 1)) & 1)
-                        row_off = (
-                            (kstep_row >> 3) * HALF_BLK
-                            + ((kstep_row >> 2) & 1) * PAIR_HALF
-                            + dim_slab * 512
-                            + (kstep_row & 3) * 128
-                            + ((dim_chunk ^ row_phase) << 4)
-                        )
-                    else:
-                        row_off = (kstep_row >> 3) * BLK_SMEM + dim_slab * SLAB + (kstep_row & 7) * 128 + ((dim_chunk ^ (kstep_row & 7)) << 4)
-                    ldm_off.append(row_off // 4)
-            # zero the quadrant's K^T rows once: the columns of invalid slots meet zero dS^T rows and must be finite
-            for z3 in cutlass.range_constexpr(3):
-                prims.tcgen05_st("32x32b", prims.TmemAddr.from_row_col(tmem_row0 + qd * 32, tmem_col0 + TM_KT + z3 * 32).as_ptr(I32), zero32)
-            prims.tcgen05_wait(prims.Tcgen05Wait.STORE)
-            gc = I32(0)
-            for pp in cutlass.range(NP, unroll=1):
-                for j in cutlass.range(QSTEP * bid, nsq, QSTEP * nctas, unroll=1):
-                    o0_0, nblk_0 = _item_meta(p_sparse_pass_offsets, j, pp)
-                    o0_1, nblk_1 = _pair_meta(p_sparse_pass_offsets, j, pp, nsq, PAIR)
-                    nblk, _, _ = _lane_meta(o0_0, nblk_0, o0_1, nblk_1, I32(0))
-                    if nblk > 0:
-                        nchunks = (nblk + (CHB - 1)) // CHB
-                        for c in cutlass.range(nchunks, unroll=1):
-                            cgc = gc + c
-                            st = cgc % NKS
-                            # K^T(c): once softmax(c) has zeroed the chunk's nonfinite K rows in SMEM and dQ(c-1) has
-                            # finished reading the previous K^T. The K SMEM stage is free after this copy.
-                            _wait(b_kzf.subview(cgc & 1), (cgc >> 1) & 1)
-                            _wait(b_dsf, (cgc & 1) ^ 1)
-                            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
-                            kbase = sbase + (OFF_K + _koff(st, KS)) // 4
-                            for kk in cutlass.range_constexpr(CHB // 2):
-                                for h2 in cutlass.range_constexpr(2):
-                                    for half in cutlass.range_constexpr(2):
-                                        frag = prims.ldmatrix(kbase + ((kk * 2 * SLOT_B) // 4 + ldm_off[h2 * 2 + half]), 4, prims.MMALayout.COL)
-                                        prims.tcgen05_st(
-                                            "16x256b",
-                                            prims.TmemAddr.from_row_col(tmem_row0 + qd * 32 + half * 16, tmem_col0 + TM_KT + h2 * 48 + kk * 8).as_ptr(I32),
-                                            frag,
-                                        )
-                            prims.tcgen05_wait(prims.Tcgen05Wait.STORE)
-                            prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
-                            prims.bar_warp_sync(0xFFFFFFFF)
-                            if prims.elect_sync():
-                                prims.mbarrier_arrive(b_ktrf.subview(cgc & 1))
-                                prims.mbarrier_arrive(b_ke.subview(st))
-                        gc = gc + nchunks
+            if cutlass.const_expr(KT_TMEM):
+                # ldmatrix.x4.trans: lane L feeds row L & 7 of tile L >> 3, and a tile is one slot's eight rows (eight SW128 bank
+                # groups). The softmax writes the dS^T rows in the same key order.
+                ldm_tile = lane >> 3
+                ldm_row = lane & 7
+                kstep_row = 8 * (ldm_tile & 1) + ldm_row
+                ldm_off = []
+                for h2 in cutlass.range_constexpr(2):
+                    dim_slab = 2 * h2 + (qd >> 1)
+                    for half in cutlass.range_constexpr(2):
+                        dim_chunk = (qd & 1) * 4 + half * 2 + (ldm_tile >> 1)
+                        if cutlass.const_expr(PAIR):
+                            row_phase = (kstep_row & 3) + 4 * ((dim_slab + ((kstep_row >> 2) & 1)) & 1)
+                            row_off = (
+                                (kstep_row >> 3) * HALF_BLK
+                                + ((kstep_row >> 2) & 1) * PAIR_HALF
+                                + dim_slab * 512
+                                + (kstep_row & 3) * 128
+                                + ((dim_chunk ^ row_phase) << 4)
+                            )
+                        else:
+                            row_off = (kstep_row >> 3) * BLK_SMEM + dim_slab * SLAB + (kstep_row & 7) * 128 + ((dim_chunk ^ (kstep_row & 7)) << 4)
+                        ldm_off.append(row_off // 4)
+                # zero the quadrant's K^T rows once: the columns of invalid slots meet zero dS^T rows and must be finite
+                for z3 in cutlass.range_constexpr(3):
+                    prims.tcgen05_st("32x32b", prims.TmemAddr.from_row_col(tmem_row0 + qd * 32, tmem_col0 + TM_KT + z3 * 32).as_ptr(I32), zero32)
+                prims.tcgen05_wait(prims.Tcgen05Wait.STORE)
+                gc = I32(0)
+                for pp in cutlass.range(NP, unroll=1):
+                    for j in cutlass.range(QSTEP * bid, nsq, QSTEP * nctas, unroll=1):
+                        o0_0, nblk_0 = _item_meta(p_sparse_pass_offsets, j, pp)
+                        o0_1, nblk_1 = _pair_meta(p_sparse_pass_offsets, j, pp, nsq, PAIR)
+                        nblk, _, _ = _lane_meta(o0_0, nblk_0, o0_1, nblk_1, I32(0))
+                        if nblk > 0:
+                            nchunks = (nblk + (CHB - 1)) // CHB
+                            for c in cutlass.range(nchunks, unroll=1):
+                                cgc = gc + c
+                                st = cgc % NKS
+                                # K^T(c): once softmax(c) has zeroed the chunk's nonfinite K rows in SMEM and dQ(c-1) has
+                                # finished reading the previous K^T. The K SMEM stage is free after this copy.
+                                _wait(b_kzf.subview(cgc & 1), (cgc >> 1) & 1)
+                                _wait(b_dsf, (cgc & 1) ^ 1)
+                                prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
+                                kbase = sbase + (OFF_K + _koff(st, KS)) // 4
+                                for kk in cutlass.range_constexpr(CHB // 2):
+                                    for h2 in cutlass.range_constexpr(2):
+                                        for half in cutlass.range_constexpr(2):
+                                            frag = prims.ldmatrix(kbase + ((kk * 2 * SLOT_B) // 4 + ldm_off[h2 * 2 + half]), 4, prims.MMALayout.COL)
+                                            prims.tcgen05_st(
+                                                "16x256b",
+                                                prims.TmemAddr.from_row_col(tmem_row0 + qd * 32 + half * 16, tmem_col0 + TM_KT + h2 * 48 + kk * 8).as_ptr(I32),
+                                                frag,
+                                            )
+                                prims.tcgen05_wait(prims.Tcgen05Wait.STORE)
+                                prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
+                                prims.bar_warp_sync(0xFFFFFFFF)
+                                if prims.elect_sync():
+                                    prims.mbarrier_arrive(b_ktrf.subview(cgc & 1))
+                                    prims.mbarrier_arrive(b_ke.subview(st))
+                            gc = gc + nchunks
 
     prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
     prims.barrier_cta_sync(0)
@@ -1032,8 +1075,8 @@ def _sparse_query_host(
     GH: cutlass.Constexpr[int],
     stream: cuda_driver.CUstream,
 ):
-    T = q.shape[0]
-    qbox = (1, GH * HKV, 64)
+    T = k.shape[0]
+    qbox = (1, GH if HKV == 2 and GH < GQ else GH * HKV, 64)
     tma_q = cuda.create_tensor_map_tiled_from_view(q, box_dims=qbox, stride_order=(2, 1, 0), swizzle=cuda.TensorMapSwizzle.s128b)
     tma_do = cuda.create_tensor_map_tiled_from_view(do, box_dims=qbox, stride_order=(2, 1, 0), swizzle=cuda.TensorMapSwizzle.s128b)
     if cutlass.const_expr(HKV == 1):
@@ -1073,6 +1116,7 @@ def _sparse_query_host(
         scale,
         HKV,
         GH,
+        q.element_type,
     ).launch(grid=(nctas, 1, 1), block=(NTHREADS, 1, 1), stream=stream)
 
 
@@ -1147,6 +1191,7 @@ def qsa_bwd_sparse_key_kernel(
     SK: cutlass.Constexpr[int],
     HKV: cutlass.Constexpr[int],
     GH: cutlass.Constexpr[int],
+    DTYPE: cutlass.Constexpr,
 ):
     PB = _PbLayout(HKV, GH)
     # the items: the keys with at least one record, compacted by the index scan
@@ -1263,12 +1308,14 @@ def qsa_bwd_sparse_key_kernel(
                             if i < nq:
                                 if cutlass.const_expr(HKV == 2):
                                     for s in cutlass.range_constexpr(4):
-                                        prims.cp_async_bulk_tensor_shared_cta_global(
-                                            sb + (PB.off_q + s * PB.slab + i * 3072) // 4, tma_q.get_ptr(), (s * 64, 0, qids[i]), b_full.subview(slot)
-                                        )
-                                        prims.cp_async_bulk_tensor_shared_cta_global(
-                                            sb + (PB.off_do + s * PB.slab + i * 3072) // 4, tma_do.get_ptr(), (s * 64, 0, qids[i]), b_full.subview(slot)
-                                        )
+                                        dst_q = sb + (PB.off_q + s * PB.slab + i * 3072) // 4
+                                        dst_do = sb + (PB.off_do + s * PB.slab + i * 3072) // 4
+                                        bar = b_full.subview(slot)
+                                        if cutlass.const_expr(GH < GQ):
+                                            _load_padded_q_do(dst_q, dst_do, tma_q, tma_do, bar, s, qids[i], GH)
+                                        else:
+                                            prims.cp_async_bulk_tensor_shared_cta_global(dst_q, tma_q.get_ptr(), (s * 64, 0, qids[i]), bar)
+                                            prims.cp_async_bulk_tensor_shared_cta_global(dst_do, tma_do.get_ptr(), (s * 64, 0, qids[i]), bar)
                                 elif cutlass.const_expr(GH == GQ):
                                     prims.cp_async_bulk_tensor_shared_cta_global(
                                         sb + (PB.off_q + i * 4 * PB.slab) // 4, tma_q.get_ptr(), (0, 0, 0, qids[i]), b_full.subview(slot)
@@ -1298,8 +1345,8 @@ def qsa_bwd_sparse_key_kernel(
         # ---------------------------------------------------------------- MMA issuer
         idesc = prims.Tcgen05InstrDesc.build(
             c_dtype=F32,
-            a_dtype=BF16,
-            b_dtype=BF16,
+            a_dtype=DTYPE,
+            b_dtype=DTYPE,
             n_dim=16,
             m_dim=128,
             a_major=1,
@@ -1322,7 +1369,6 @@ def qsa_bwd_sparse_key_kernel(
             n_nx = (p_key_pair_counts + k_nx).load()
         for i in cutlass.range(bid, Ktot, nctas, unroll=1):
             n = n_nx
-            w = k_nx
             if i + nctas < Ktot:
                 k_nx = _active_key(p_active, n0, KR, i + nctas)
                 n_nx = (p_key_pair_counts + k_nx).load()
@@ -1454,7 +1500,6 @@ def qsa_bwd_sparse_key_kernel(
             n_nx = (p_key_pair_counts + k_nx).load()
         for i in cutlass.range(bid, Ktot, nctas, unroll=1):
             n = n_nx
-            w = k_nx
             if i + nctas < Ktot:
                 k_nx = _active_key(p_active, n0, KR, i + nctas)
                 n_nx = (p_key_pair_counts + k_nx).load()
@@ -1594,8 +1639,9 @@ def _sparse_key_host(
 ):
     T = q.shape[0]
     if cutlass.const_expr(HKV == 2):
-        tma_q = cuda.create_tensor_map_tiled_from_view(q, box_dims=(1, 24, 64), stride_order=(2, 1, 0), swizzle=cuda.TensorMapSwizzle.s128b)
-        tma_do = cuda.create_tensor_map_tiled_from_view(do, box_dims=(1, 24, 64), stride_order=(2, 1, 0), swizzle=cuda.TensorMapSwizzle.s128b)
+        qbox = (1, GH if GH < GQ else 2 * GH, 64)
+        tma_q = cuda.create_tensor_map_tiled_from_view(q, box_dims=qbox, stride_order=(2, 1, 0), swizzle=cuda.TensorMapSwizzle.s128b)
+        tma_do = cuda.create_tensor_map_tiled_from_view(do, box_dims=qbox, stride_order=(2, 1, 0), swizzle=cuda.TensorMapSwizzle.s128b)
     else:
         # a query's 12 head rows of all 4 slabs in one box, slab-major in SMEM
         q_layout = cute.make_layout((T, GH, 4, 64), stride=(GH * D, D, 64, 1))
@@ -1623,7 +1669,7 @@ def _sparse_key_host(
         swizzle=cuda.TensorMapSwizzle.none,
     )
     qsa_bwd_sparse_key_kernel(
-        tma_q, tma_do, tma_rk, tma_rv, pair_records, key_slot_offsets, key_pair_counts, slot_queries, active_keys, active_count, KR, SK, HKV, GH
+        tma_q, tma_do, tma_rk, tma_rv, pair_records, key_slot_offsets, key_pair_counts, slot_queries, active_keys, active_count, KR, SK, HKV, GH, q.element_type
     ).launch(grid=(nctas, 1, 1), block=(PB_THREADS, 1, 1), stream=stream)
 
 
@@ -1647,6 +1693,7 @@ def qsa_bwd_prep_kernel(
     g_dense_hi: cute.Tensor,
     g_dense_sync: cute.Tensor,
     T: I32,
+    Q0: I32,
     nz: I32,
     nsel: I32,
     n_key_pair_counts: I32,
@@ -1705,7 +1752,7 @@ def qsa_bwd_prep_kernel(
     p_dense_hi = g_dense_hi.iterator.raw_ptr()
     p_dq_acc = g_dq_acc.iterator.raw_ptr()
     for r in cutlass.range(bid * (PREP_THREADS // 32) + wib, T, nwarps, unroll=1):
-        if r < (p_dense_hi + r).load():
+        if r + Q0 < (p_dense_hi + r + Q0).load():
             for v in cutlass.range(lane, HQ * D // 8, 32, unroll=1):
                 (p_dq_acc + (r * (HQ * D) + v * 8)).store(zf, alignment=16)
     p_dense_dk_acc = g_dense_dk_acc.iterator.raw_ptr()
@@ -1736,6 +1783,7 @@ def _prep_host(
     dense_hi: cute.Tensor,
     dense_sync: cute.Tensor,
     nblocks: I32,
+    Q0: I32,
     HKV: cutlass.Constexpr[int],
     GH: cutlass.Constexpr[int],
     stream: cuda_driver.CUstream,
@@ -1756,6 +1804,7 @@ def _prep_host(
         dense_hi,
         dense_sync,
         I32(T),
+        Q0,
         I32(nz),
         I32(dense_block_bitmap.shape[0]),
         I32(key_pair_counts.shape[0]),
@@ -1771,7 +1820,7 @@ def _prep_host(
 # positions in the packed buffer. A sequence's first nd queries run on the dense key-tile kernel, the rest on the
 # query-major / key-major pair. seq_start gives every token its sequence, sparse_queries lists the sparse
 # queries of all sequences in order, seq_sparse_base[d] is the first entry of sequence d and sparse_count their total.
-SCAN_T = 1024  # the largest CTA, so one CTA scans a whole range's keys or all sequences with a serial per-thread prefix
+SCAN_T = 1024  # the largest CTA, so one CTA scans all sequences with a serial per-thread prefix
 
 
 @cute.jit
@@ -1875,6 +1924,24 @@ def _dense_queries(L):
     return nd
 
 
+@cute.jit
+def _first_sparse(s, e, Q0):
+    # the first sparse query of the sequence [s, e): past its dense queries and at or after the first query row Q0
+    first = s + _dense_queries(e - s)
+    if first < Q0:
+        first = Q0
+    return first
+
+
+@cute.jit
+def _sparse_queries(s, e, Q0):
+    # the sparse queries of the sequence [s, e)
+    n = e - _first_sparse(s, e, Q0)
+    if n < 0:
+        n = I32(0)
+    return n
+
+
 @cute.kernel
 def qsa_bwd_seq_scan_kernel(
     g_cu: cute.Tensor,
@@ -1884,6 +1951,7 @@ def qsa_bwd_seq_scan_kernel(
     g_seq_sparse_base: cute.Tensor,
     g_sparse_count: cute.Tensor,
     T: I32,
+    Q0: I32,
     B_in: I32,
     mode: I32,
     unit_fixed: I32,
@@ -1945,7 +2013,7 @@ def qsa_bwd_seq_scan_kernel(
     max_len = I32(0)
     for d in cutlass.range(e0, e1, unroll=1):
         L = (p_cu + d + 1).load() - (p_cu + d).load()
-        s = s + (L - _dense_queries(L))
+        s = s + _sparse_queries((p_cu + d).load(), (p_cu + d + 1).load(), Q0)
         if L > max_len:
             max_len = L
     max_len = _cta_max(sp, tidx, max_len)
@@ -1970,8 +2038,7 @@ def qsa_bwd_seq_scan_kernel(
         g_dense_unit.iterator.raw_ptr().store(unit)
     for d in cutlass.range(e0, e1, unroll=1):
         (p_base + d).store(acc)
-        L = (p_cu + d + 1).load() - (p_cu + d).load()
-        acc = acc + (L - _dense_queries(L))
+        acc = acc + _sparse_queries((p_cu + d).load(), (p_cu + d + 1).load(), Q0)
 
 
 qsa_bwd_seq_scan_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
@@ -1986,6 +2053,7 @@ def _seq_scan_host(
     seq_sparse_base: cute.Tensor,
     sparse_count: cute.Tensor,
     T: I32,
+    Q0: I32,
     B: I32,
     mode: I32,
     unit_fixed: I32,
@@ -1994,7 +2062,7 @@ def _seq_scan_host(
     nparts: I32,
     stream: cuda_driver.CUstream,
 ):
-    qsa_bwd_seq_scan_kernel(cu, tok_base, nseq, dense_unit, seq_sparse_base, sparse_count, T, B, mode, unit_fixed, HKV, num_sms, nparts).launch(
+    qsa_bwd_seq_scan_kernel(cu, tok_base, nseq, dense_unit, seq_sparse_base, sparse_count, T, Q0, B, mode, unit_fixed, HKV, num_sms, nparts).launch(
         grid=(1, 1, 1), block=(SCAN_T, 1, 1), stream=stream
     )
 
@@ -2009,10 +2077,12 @@ def qsa_bwd_seq_fill_kernel(
     g_sparse_queries: cute.Tensor,
     g_first_group: cute.Tensor,
     T: I32,
+    Q0: I32,
 ):
     # one thread per token: its sequence by binary search, the first row past its sequence's dense queries, then its
-    # entry in the compacted sparse list. The thread of a key tile's first token also resets the tile's first-group
-    # entry, which the bitmap kernel lowers for queries that see keys after themselves.
+    # entry in the compacted sparse list, which holds query rows (the token less Q0, the key row of the first query).
+    # The thread of a key tile's first token also resets the tile's first-group entry, which the bitmap kernel lowers
+    # for queries that see keys after themselves.
     tidx, _, _ = cute.arch.thread_idx()
     bid, _, _ = cute.arch.block_idx()
     t = bid * 256 + tidx
@@ -2030,11 +2100,11 @@ def qsa_bwd_seq_fill_kernel(
         s = (p_cu + lo).load()
         e = (p_cu + lo + 1).load()
         (g_seq_start.iterator.raw_ptr() + t).store(s)
-        p = t - s
         nd = _dense_queries(e - s)
         (g_dense_hi.iterator.raw_ptr() + t).store(s + nd)
-        if p >= nd:
-            (g_sparse_queries.iterator.raw_ptr() + ((g_seq_sparse_base.iterator.raw_ptr() + lo).load() + (p - nd))).store(t)
+        first = _first_sparse(s, e, Q0)
+        if t >= first:
+            (g_sparse_queries.iterator.raw_ptr() + ((g_seq_sparse_base.iterator.raw_ptr() + lo).load() + (t - first))).store(t - Q0)
         if t % DP_TT == 0:
             (g_first_group.iterator.raw_ptr() + t // DP_TT).store(I32(2**31 - 1))
 
@@ -2052,20 +2122,29 @@ def _seq_fill_host(
     sparse_queries: cute.Tensor,
     first_group: cute.Tensor,
     T: I32,
+    Q0: I32,
     stream: cuda_driver.CUstream,
 ):
-    qsa_bwd_seq_fill_kernel(cu, nseq, seq_sparse_base, seq_start, dense_hi, sparse_queries, first_group, T).launch(
+    qsa_bwd_seq_fill_kernel(cu, nseq, seq_sparse_base, seq_start, dense_hi, sparse_queries, first_group, T, Q0).launch(
         grid=((T + 255) // 256, 1, 1), block=(256, 1, 1), stream=stream
     )
 
 
 @cute.kernel
 def qsa_bwd_window_kernel(
-    total_count: cute.Tensor, window_count: cute.Tensor, key_counts: cute.Tensor, key_query_bits: cute.Tensor, offset: I32, capacity: I32
+    total_count: cute.Tensor,
+    window_count: cute.Tensor,
+    key_counts: cute.Tensor,
+    key_query_bits: cute.Tensor,
+    scan_state: cute.Tensor,
+    offset: I32,
+    capacity: I32,
 ):
     # The window's query count is rebuilt on the device for every call and replay, and the key counts of the inverted
     # index start from zero. So do the query bits, which only the keys the previous window counted hold.
     tid = cute.arch.block_idx()[0] * 256 + cute.arch.thread_idx()[0]
+    if tid < cute.size(scan_state):
+        scan_state[tid] = I32(0)
     if tid < cute.size(key_counts):
         if (offset == 0) | (key_counts[tid] != 0):
             row = key_query_bits.iterator.raw_ptr() + tid * QB
@@ -2091,11 +2170,12 @@ def _window_host(
     window_count: cute.Tensor,
     key_counts: cute.Tensor,
     key_query_bits: cute.Tensor,
+    scan_state: cute.Tensor,
     offset: I32,
     capacity: I32,
     stream: cuda_driver.CUstream,
 ):
-    qsa_bwd_window_kernel(total_count, window_count, key_counts, key_query_bits, offset, capacity).launch(
+    qsa_bwd_window_kernel(total_count, window_count, key_counts, key_query_bits, scan_state, offset, capacity).launch(
         grid=(cute.ceil_div(cute.size(key_counts), 256), 1, 1), block=(256, 1, 1), stream=stream
     )
 
@@ -2257,88 +2337,197 @@ def _part_host(
     ).launch(grid=((nsq_cap + 7) // 8, 1, 1), block=(256, 1, 1), stream=stream)
 
 
+INDEX_TILE_KEYS = 256
+INDEX_THREADS = 512  # the first INDEX_TILE_KEYS threads scan a key each, all of them build group bases
+INDEX_GROUP_ITEMS = INDEX_TILE_KEYS * 2 // (INDEX_THREADS // 16)  # per half warp, sized for two ranges
+KEY_GROUPS = QB // 4  # 16-byte groups of a key's query bits
+SCAN_TILE_W = 8  # int32 words of a tile's look-back state: flag, the tile's three sums, their inclusive prefixes
+
+
+@cute.jit
+def _zero_scan_slots(sp, tidx):
+    # _cta_scan2 uses slots 0-63 and _cta_scan 64-95. Each sums all 32 warp slots, but this CTA has only 16 warps, so
+    # all 96 start at zero.
+    if tidx < 96:
+        (sp + tidx).store(I32(0))
+    prims.barrier_cta_sync(0)
+
+
+LOOK_BACK_TILES_PER_LANE = 4
+
+
+@cute.jit
+def _look_back(p_tiles, t, lane):
+    # Decoupled look-back, nearest tiles first. The flags are polled relaxed, then one acquire fence orders the reads of
+    # the published sums.
+    b0 = I32(0)
+    b1 = I32(0)
+    bl = I32(0)
+    hi = t
+    while hi > 0:
+        us = []
+        first = []
+        for k in cutlass.range_constexpr(LOOK_BACK_TILES_PER_LANE):
+            u = hi - 1 - (k * 32 + lane)
+            f = I32(2)
+            if u >= 0:
+                f = prims.load_ext(p_tiles + u * SCAN_TILE_W, order=prims.MemOrder.RELAXED, scope=prims.MemScope.GPU)
+            us.append(u)
+            first.append(f)
+        fs = []
+        for k in cutlass.range_constexpr(LOOK_BACK_TILES_PER_LANE):
+            f = first[k]
+            while f == 0:
+                f = prims.load_ext(p_tiles + us[k] * SCAN_TILE_W, order=prims.MemOrder.RELAXED, scope=prims.MemScope.GPU)
+            fs.append(f)
+        prims.fence_acq_rel(prims.MemScope.GPU)
+        x0 = I32(0)
+        x1 = I32(0)
+        xl = I32(0)
+        found = I32(0)
+        for k in cutlass.range_constexpr(LOOK_BACK_TILES_PER_LANE):
+            bal = prims.vote_sync(0xFFFFFFFF, fs[k] == 2, prims.VoteSync.BALLOT)
+            stop = cute.arch.popc((bal & -bal) - 1)
+            if (found == 0) & (lane <= stop) & (us[k] >= 0):
+                q = p_tiles + us[k] * SCAN_TILE_W
+                if fs[k] == 2:
+                    q = q + 4
+                v = q.load(count=4, alignment=16)
+                x0 = x0 + v[1]
+                x1 = x1 + v[2]
+                xl = xl + v[3]
+            if bal != 0:
+                found = I32(1)
+        b0 = b0 + cute.arch.warp_reduction_sum(x0)
+        b1 = b1 + cute.arch.warp_reduction_sum(x1)
+        bl = bl + cute.arch.warp_reduction_sum(xl)
+        hi = hi - 32 * LOOK_BACK_TILES_PER_LANE
+        if found != 0:
+            hi = I32(0)
+    return b0, b1, bl
+
+
 @cute.kernel
 def qsa_bwd_index_scan_kernel(
     g_window_count: cute.Tensor,
     g_key_pair_counts: cute.Tensor,
+    g_scan_state: cute.Tensor,
     g_key_slot_offsets: cute.Tensor,
+    g_key_group_base: cute.Tensor,
+    g_key_query_bits: cute.Tensor,
     g_active_keys: cute.Tensor,
     g_active_count: cute.Tensor,
     KR: I32,
     NR: I32,
     nctas: I32,
 ):
-    # one CTA per range over tiles of 8 * SCAN_T keys, a thread holding 8 consecutive keys (two 16-byte vectors, so
-    # a warp's loads coalesce): slot offsets = the range's slot base + exclusive scan of its key counts. Range 0's CTA
-    # also compacts the tokens holding a record in either range into the key-major kernel's item list, padded with
-    # the never-selected token KR - 1 to a multiple of that kernel's grid (active_count[0], and [1] with two ranges).
+    # One pass, a CTA per tile of keys in ticket order, the tile's base from a decoupled look-back. The last tile pads
+    # the key-major item list with the never-selected token KR - 1 to a multiple of that kernel's grid.
     tidx, _, _ = cute.arch.thread_idx()
-    r, _, _ = cute.arch.block_idx()
-    sm = cutlass.Array(I32, 64, space=cutlass.AddressSpace.smem, alignment=16)
+    bid, _, _ = cute.arch.block_idx()
+    nt, _, _ = cute.arch.grid_dim()
+    lane = tidx % 32
+    # 96 warp slots of the two scans, then the ticket and the three look-back bases
+    sm = cutlass.Array(I32, 100, space=cutlass.AddressSpace.smem, alignment=16)
     sp = sm.data_ptr()
-    p_key_pair_counts = g_key_pair_counts.iterator.raw_ptr()
-    p_key_slot_offsets = g_key_slot_offsets.iterator.raw_ptr()
-    p_active = g_active_keys.iterator.raw_ptr()
-    zero4 = cutlass.Vector.from_elements([I32(0)] * 4, I32)
-    kb = r * KR
-    ko = (NR - 1 - r) * KR  # the other range, or this one again when it is alone
-    pos = I32(0)
-    if g_window_count.iterator.raw_ptr().load() > 0:
-        acc = r * RANGE_PAIRS
-        for t0 in cutlass.range(0, KR, 8 * SCAN_T, unroll=1):
-            e = t0 + 8 * tidx
-            inr = e < KR
-            ca = zero4
-            cb = zero4
-            ua = zero4
-            ub = zero4
-            if inr:
-                ca = (p_key_pair_counts + (kb + e)).load(count=4, alignment=16)
-                cb = (p_key_pair_counts + (kb + e + 4)).load(count=4, alignment=16)
-                ua = (p_key_pair_counts + (ko + e)).load(count=4, alignment=16)
-                ub = (p_key_pair_counts + (ko + e + 4)).load(count=4, alignment=16)
-            s = ca[0] + ca[1] + ca[2] + ca[3] + cb[0] + cb[1] + cb[2] + cb[3]
-            live = I32(0)
-            for u in cutlass.range_constexpr(4):
-                if (ca[u] | ua[u]) > 0:
-                    live = live + 1
-                if (cb[u] | ub[u]) > 0:
-                    live = live + 1
-            off, tot_s, lpos, tot_l = _cta_scan2(sp, tidx, s, live)
-            if inr:
-                a = acc + off
-                p = pos + lpos
-                offs = []
-                for u in cutlass.range_constexpr(4):
-                    offs.append(a)
-                    a = a + ca[u]
-                    if (ca[u] | ua[u]) > 0:
-                        if r == 0:
-                            (p_active + p).store(e + u)
-                        p = p + 1
-                (p_key_slot_offsets + (kb + e)).store(cutlass.Vector.from_elements(offs, I32), alignment=16)
-                offs = []
-                for u in cutlass.range_constexpr(4):
-                    offs.append(a)
-                    a = a + cb[u]
-                    if (cb[u] | ub[u]) > 0:
-                        if r == 0:
-                            (p_active + p).store(e + 4 + u)
-                        p = p + 1
-                (p_key_slot_offsets + (kb + e + 4)).store(cutlass.Vector.from_elements(offs, I32), alignment=16)
-            acc = acc + tot_s
-            pos = pos + tot_l
-    if r == 0:
-        padded = (pos + nctas - 1) // nctas * nctas
-        if tidx < padded - pos:
-            (p_active + (pos + tidx)).store(KR - 1)
+    if g_window_count.iterator.raw_ptr().load() == 0:
+        if (bid == 0) & (tidx == 0):
+            g_active_count.iterator.raw_ptr().store(I32(0))
+            (g_active_count.iterator.raw_ptr() + 1).store(I32(0))
+    else:
+        p_state = g_scan_state.iterator.raw_ptr()
+        p_tiles = p_state + SCAN_TILE_W
         if tidx == 0:
-            p_count = g_active_count.iterator.raw_ptr()
-            p_count.store(padded)
-            second = I32(0)
+            # a ticket, unlike the block index, is only drawn by a running CTA, so the tiles a CTA waits on are
+            # resident
+            (sp + 96).store(prims.atomicrmw("add", p_state, I32(1), mem_order=prims.MemOrder.RELAXED, syncscope=prims.MemScope.GPU))
+        _zero_scan_slots(sp, tidx)
+        t = (sp + 96).load()
+        p_counts = g_key_pair_counts.iterator.raw_ptr()
+        p_key_slot_offsets = g_key_slot_offsets.iterator.raw_ptr()
+        p_active = g_active_keys.iterator.raw_ptr()
+        tok = t * INDEX_TILE_KEYS + tidx
+        c0 = I32(0)
+        c1 = I32(0)
+        if (tok < KR) & (tidx < INDEX_TILE_KEYS):
+            c0 = (p_counts + tok).load()
             if NR == 2:
-                second = padded
-            (p_count + 1).store(second)
+                c1 = (p_counts + (KR + tok)).load()
+        live = I32(0)
+        if (c0 | c1) > 0:
+            live = I32(1)
+        o0, a0, o1, a1 = _cta_scan2(sp, tidx, c0, c1)
+        lpos, al = _cta_scan(sp + 64, tidx, live)
+        p_tile = p_tiles + t * SCAN_TILE_W
+        if tidx == 0:
+            (p_tile + 1).store(a0)
+            (p_tile + 2).store(a1)
+            (p_tile + 3).store(al)
+            _publish(p_tile, I32(1))
+        # key_group_base: a counted key's slot of its first query in each group of 128 query bits. The in-group
+        # prefixes are computed before the look-back so the two overlap.
+        g = lane % 16
+        hw = tidx // 16
+        p_bits = g_key_query_bits.iterator.raw_ptr()
+        keys = []
+        rels = []
+        for j in cutlass.range_constexpr(INDEX_GROUP_ITEMS):
+            i = hw + j * (INDEX_THREADS // 16)
+            k_tok = t * INDEX_TILE_KEYS + i % INDEX_TILE_KEYS
+            key = (i // INDEX_TILE_KEYS) * KR + k_tok
+            cnt = I32(0)
+            if (i < INDEX_TILE_KEYS * NR) & (k_tok < KR):
+                cnt = (p_counts + key).load()
+            bits_set = I32(0)
+            if cnt > 0:
+                bits = (p_bits + (key * QB + g * 4)).load(count=4, alignment=16)
+                bits_set = cute.arch.popc(bits[0]) + cute.arch.popc(bits[1]) + cute.arch.popc(bits[2]) + cute.arch.popc(bits[3])
+            incl = bits_set
+            for offset in (1, 2, 4, 8):
+                prior = cute.arch.shuffle_sync_up(incl, offset)
+                if g >= offset:
+                    incl = incl + prior
+            rel = I32(-1)
+            if cnt > 0:
+                rel = incl - bits_set
+            keys.append(key)
+            rels.append(rel)
+        if tidx < 32:
+            b0, b1, bl = _look_back(p_tiles, t, lane)
+            if tidx == 0:
+                (p_tile + 4).store(cutlass.Vector.from_elements([I32(0), b0 + a0, b1 + a1, bl + al], I32), alignment=16)
+                _publish(p_tile, I32(2))
+                (sp + 97).store(b0)
+                (sp + 98).store(b1)
+                (sp + 99).store(bl)
+        prims.barrier_cta_sync(0)
+        b0 = (sp + 97).load()
+        b1 = (sp + 98).load()
+        bl = (sp + 99).load()
+        if (tok < KR) & (tidx < INDEX_TILE_KEYS):
+            (p_key_slot_offsets + tok).store(b0 + o0)
+            if NR == 2:
+                (p_key_slot_offsets + (KR + tok)).store(RANGE_PAIRS + b1 + o1)
+            if live > 0:
+                (p_active + (bl + lpos)).store(tok)
+        # the offsets above are visible to the whole CTA
+        prims.barrier_cta_sync(0)
+        p_group = g_key_group_base.iterator.raw_ptr()
+        for j in cutlass.range_constexpr(INDEX_GROUP_ITEMS):
+            if rels[j] >= 0:
+                (p_group + (keys[j] * KEY_GROUPS + g)).store((p_key_slot_offsets + keys[j]).load() + rels[j])
+        if t == nt - 1:
+            pos = bl + al
+            padded = (pos + nctas - 1) // nctas * nctas
+            for i in cutlass.range(tidx, padded - pos, INDEX_THREADS, unroll=1):
+                (p_active + (pos + i)).store(KR - 1)
+            if tidx == 0:
+                p_count = g_active_count.iterator.raw_ptr()
+                p_count.store(padded)
+                second = I32(0)
+                if NR == 2:
+                    second = padded
+                (p_count + 1).store(second)
 
 
 qsa_bwd_index_scan_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
@@ -2348,7 +2537,10 @@ qsa_bwd_index_scan_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 def _scan_host(
     window_count: cute.Tensor,
     key_pair_counts: cute.Tensor,
+    scan_state: cute.Tensor,
     key_slot_offsets: cute.Tensor,
+    key_group_base: cute.Tensor,
+    key_query_bits: cute.Tensor,
     active_keys: cute.Tensor,
     active_count: cute.Tensor,
     KR: I32,
@@ -2356,9 +2548,9 @@ def _scan_host(
     nctas: I32,
     stream: cuda_driver.CUstream,
 ):
-    qsa_bwd_index_scan_kernel(window_count, key_pair_counts, key_slot_offsets, active_keys, active_count, KR, NR, nctas).launch(
-        grid=(NR, 1, 1), block=(SCAN_T, 1, 1), stream=stream
-    )
+    qsa_bwd_index_scan_kernel(
+        window_count, key_pair_counts, scan_state, key_slot_offsets, key_group_base, key_query_bits, active_keys, active_count, KR, NR, nctas
+    ).launch(grid=((KR + INDEX_TILE_KEYS - 1) // INDEX_TILE_KEYS, 1, 1), block=(INDEX_THREADS, 1, 1), stream=stream)
 
 
 @cute.kernel
@@ -2367,7 +2559,7 @@ def qsa_bwd_index_fill_kernel(
     g_sparse_count: cute.Tensor,
     g_sparse_blocks: cute.Tensor,
     g_sparse_pass_offsets: cute.Tensor,
-    g_key_slot_offsets: cute.Tensor,
+    g_key_group_base: cute.Tensor,
     g_key_query_bits: cute.Tensor,
     g_sparse_block_slots: cute.Tensor,
     g_slot_queries: cute.Tensor,
@@ -2382,7 +2574,7 @@ def qsa_bwd_index_fill_kernel(
     j = bid * 8 + tidx // 32
     p_sparse_blocks = g_sparse_blocks.iterator.raw_ptr()
     p_sparse_pass_offsets = g_sparse_pass_offsets.iterator.raw_ptr()
-    p_key_slot_offsets = g_key_slot_offsets.iterator.raw_ptr()
+    p_key_group_base = g_key_group_base.iterator.raw_ptr()
     p_key_query_bits = g_key_query_bits.iterator.raw_ptr()
     p_sparse_block_slots = g_sparse_block_slots.iterator.raw_ptr()
     p_slot_queries = g_slot_queries.iterator.raw_ptr()
@@ -2394,18 +2586,17 @@ def qsa_bwd_index_fill_kernel(
         tot = (p_sparse_pass_offsets + (j * POS + NP)).load()
         for L in cutlass.range(lane, tot, 32, unroll=1):
             key = kb + (p_sparse_blocks + (j * PART_W + L)).load()
-            row = p_key_query_bits + key * QB
-            pos = (p_key_slot_offsets + key).load()
-            for w4 in cutlass.range(0, jw // 4 + 1, unroll=1):
-                bits = (row + w4 * 4).load(count=4, alignment=16)
-                for e in cutlass.range_constexpr(4):
-                    word = w4 * 4 + e
-                    mask = I32(-1)
-                    if word == jw:
-                        mask = below
-                    if word > jw:
-                        mask = I32(0)
-                    pos = pos + cute.arch.popc(bits[e] & mask)
+            w4 = jw // 4
+            pos = (p_key_group_base + (key * KEY_GROUPS + w4)).load()
+            bits = (p_key_query_bits + (key * QB + w4 * 4)).load(count=4, alignment=16)
+            for e in cutlass.range_constexpr(4):
+                word = w4 * 4 + e
+                mask = I32(-1)
+                if word == jw:
+                    mask = below
+                if word > jw:
+                    mask = I32(0)
+                pos = pos + cute.arch.popc(bits[e] & mask)
             (p_sparse_block_slots + (j * PART_W + L)).store(pos)
             (p_slot_queries + pos).store(qi)
 
@@ -2419,7 +2610,7 @@ def _fill_host(
     sparse_count: cute.Tensor,
     sparse_blocks: cute.Tensor,
     sparse_pass_offsets: cute.Tensor,
-    key_slot_offsets: cute.Tensor,
+    key_group_base: cute.Tensor,
     key_query_bits: cute.Tensor,
     sparse_block_slots: cute.Tensor,
     slot_queries: cute.Tensor,
@@ -2429,7 +2620,7 @@ def _fill_host(
     stream: cuda_driver.CUstream,
 ):
     qsa_bwd_index_fill_kernel(
-        sparse_queries, sparse_count, sparse_blocks, sparse_pass_offsets, key_slot_offsets, key_query_bits, sparse_block_slots, slot_queries, NP, KR
+        sparse_queries, sparse_count, sparse_blocks, sparse_pass_offsets, key_group_base, key_query_bits, sparse_block_slots, slot_queries, NP, KR
     ).launch(grid=((nsq_cap + 7) // 8, 1, 1), block=(256, 1, 1), stream=stream)
 
 
@@ -2450,23 +2641,26 @@ def qsa_bwd_bitmap_kernel(
     cap: I32,
     NW: I32,
     HQD: I32,
+    Q0: I32,
 ):
     # Row qi of the bitmap holds one bit per sequence-relative key token a dense query attends: the tokens of its
     # selected blocks within [lo, hi] and the dense prefix, so the dense kernel tests the bit alone and a block may
     # start anywhere. A query that sees keys after itself lowers the first query group of the key tiles up to hi, so
     # the dense kernel walks those groups. Keys past the dense prefix have no bits, and selecting one leaves the
-    # query's dQ NaN (the sparse path alone reaches them).
+    # query's dQ NaN (the sparse path alone reaches them). Query row qi sits at key position qp = qi + Q0, and the
+    # bitmap has a row per query.
     tidx, _, _ = cute.arch.thread_idx()
     bid, _, _ = cute.arch.block_idx()
     lane = tidx % 32
     qi = bid * 8 + tidx // 32
+    qp = qi + Q0
     p_ids = g_ids.iterator.raw_ptr()
     p_first = g_first.iterator.raw_ptr()
     p_dense_block_bitmap = g_dense_block_bitmap.iterator.raw_ptr()
     if qi < T:
-        dense_end = (g_dense_hi.iterator.raw_ptr() + qi).load()
-        if qi < dense_end:
-            s = (g_seq_start.iterator.raw_ptr() + qi).load()
+        dense_end = (g_dense_hi.iterator.raw_ptr() + qp).load()
+        if qp < dense_end:
+            s = (g_seq_start.iterator.raw_ptr() + qp).load()
             n = (g_counts.iterator.raw_ptr() + qi).load()
             floor = (g_lo.iterator.raw_ptr() + qi).load()
             if floor < s:
@@ -2515,15 +2709,15 @@ def qsa_bwd_bitmap_kernel(
                             mem_order=prims.MemOrder.RELAXED,
                             mem_scope=prims.MemScope.GPU,
                         )
-            if (hi_q > qi) & (ceil > qi):
+            if (hi_q > qp) & (ceil > qp):
                 # the key tiles after the query's own, up to its bound, must walk down to this query's group
                 p_fg = g_first_group.iterator.raw_ptr()
-                for tile in cutlass.range(qi // DP_TT + 1 + lane, ceil // DP_TT + 1, 32, unroll=1):
+                for tile in cutlass.range(qp // DP_TT + 1 + lane, ceil // DP_TT + 1, 32, unroll=1):
                     prims.red(
                         prims.ReductionOp.MIN,
                         prims.ReductionType.S32,
                         p_fg + tile,
-                        qi // DP_G,
+                        qp // DP_G,
                         mem_order=prims.MemOrder.RELAXED,
                         mem_scope=prims.MemScope.GPU,
                     )
@@ -2551,11 +2745,12 @@ def _bitmap_host(
     dq_acc: cute.Tensor,
     NW: I32,
     HQD: I32,
+    Q0: I32,
     stream: cuda_driver.CUstream,
 ):
     T = counts.shape[0]
     cap = ids.shape[1]
-    qsa_bwd_bitmap_kernel(ids, counts, first, lo, hi, seq_start, dense_hi, dense_block_bitmap, first_group, dq_acc, I32(T), I32(cap), NW, HQD).launch(
+    qsa_bwd_bitmap_kernel(ids, counts, first, lo, hi, seq_start, dense_hi, dense_block_bitmap, first_group, dq_acc, I32(T), I32(cap), NW, HQD, Q0).launch(
         grid=((I32(T) + 7) // 8, 1, 1), block=(256, 1, 1), stream=stream
     )
 
@@ -2574,6 +2769,7 @@ def qsa_bwd_finalize_kernel(
     g_dv: cute.Tensor,
     g_dq: cute.Tensor,
     T: I32,
+    TQ: I32,
     HAS_SPARSE: cutlass.Constexpr[int],
     HKV: cutlass.Constexpr[int],
     GH: cutlass.Constexpr[int],
@@ -2598,11 +2794,11 @@ def qsa_bwd_finalize_kernel(
         if cutlass.const_expr(HAS_SPARSE > 0):
             ak = ak + (p_sparse_dk_acc + eo).load(count=8, alignment=16)
             av = av + (p_sparse_dv_acc + eo).load(count=8, alignment=16)
-        (p_dk + eo).store(ak.to(BF16), alignment=16)
-        (p_dv + eo).store(av.to(BF16), alignment=16)
-    nq8 = T * (HQ * D // 8)
+        (p_dk + eo).store(ak.to(g_dq.element_type), alignment=16)
+        (p_dv + eo).store(av.to(g_dq.element_type), alignment=16)
+    nq8 = TQ * (HQ * D // 8)
     for it in cutlass.range(bid * FIN_THREADS + tidx, nq8, nb * FIN_THREADS, unroll=1):
-        (p_dq + it * 8).store((p_dq_acc + it * 8).load(count=8, alignment=16).to(F32).to(BF16), alignment=16)
+        (p_dq + it * 8).store((p_dq_acc + it * 8).load(count=8, alignment=16).to(g_dq.element_type), alignment=16)
 
 
 qsa_bwd_finalize_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
@@ -2625,21 +2821,25 @@ def _fin_host(
     stream: cuda_driver.CUstream,
 ):
     T = dk.shape[0]
-    qsa_bwd_finalize_kernel(sparse_dk_acc, sparse_dv_acc, dense_dk_acc, dense_dv_acc, dq_acc, dk, dv, dq, I32(T), HAS_SPARSE, HKV, GH).launch(
+    TQ = dq.shape[0]
+    qsa_bwd_finalize_kernel(sparse_dk_acc, sparse_dv_acc, dense_dk_acc, dense_dv_acc, dq_acc, dk, dv, dq, I32(T), I32(TQ), HAS_SPARSE, HKV, GH).launch(
         grid=(nblocks, 1, 1), block=(FIN_THREADS, 1, 1), stream=stream
     )
 
 
 @cute.jit
-def _dense_sel(p_bitmap, p_seq_start, qc, tok, NW):
+def _dense_sel(p_bitmap, p_seq_start, qc, tok, NW, row=None):
     # query qc's selection word holding key token tok (zero when the token lies outside the row's span, below the
-    # query's sequence or past its dense prefix) and the token's position rel in the row
+    # query's sequence or past its dense prefix) and the token's position rel in the row. ``row`` is the query's bitmap
+    # row when the queries are the last rows of the keys, qc itself otherwise.
+    if cutlass.const_expr(row is None):
+        row = qc
     rel = tok - (p_seq_start + qc).load()
     wi = rel >> 5
     oob = (rel < 0) | (wi >= NW)
     if oob:
         wi = I32(0)
-    sw = (p_bitmap + (qc * NW + wi)).load()
+    sw = (p_bitmap + (row * NW + wi)).load()
     if oob:
         sw = I32(0)
     return sw, rel
@@ -2682,21 +2882,45 @@ DP_TM_KV = 256
 DP_TM_PA = (48, 56, 112)  # P^T / dS^T slices reuse the TMEM columns left free after S^T (0-47) and dQ^T (64-111)
 
 
+# When the queries are the last rows of a longer K/V, from key position Q0 on, a group of DP_G key positions can hold
+# key-only rows below Q0. Its Q / dO rows load from query row g * DP_G - Q0, and TMA zero-fills the rows below the first
+# query. A TMA reduce takes no negative coordinate (the device raises an illegal instruction), so dQ accumulates into a
+# buffer with Q0 % DP_G rows ahead of the first query, which take the zero rows of the group that holds Q0.
+def _first_query_group(Q0):
+    return Q0 // DP_G
+
+
+def _query_load_row(g, Q0):
+    return g * DP_G - Q0
+
+
+def _dq_pad(Q0):
+    return Q0 % DP_G
+
+
+def _dq_reduce_row(g, Q0):
+    return (g - Q0 // DP_G) * DP_G
+
+
 @cute.jit
-def _dense_rows_load(dst, tmap, s, hk, g, bar, GH: cutlass.Constexpr[int]):
+def _dense_rows_load(dst, tmap, s, hk, g, bar, GH: cutlass.Constexpr[int], Q0=None):
     # slab s of the group's DP_G queries: one box of GQ head rows per query, or one GH-row box per query into its
-    # 12-row slot when the tile has more rows than the geometry has heads
+    # 12-row slot when the tile has more rows than the geometry has heads. The group's rows less Q0 are query rows; the
+    # TMA unit zero-fills those below the first query.
+    row0 = g * DP_G
+    if cutlass.const_expr(Q0 is not None):
+        row0 = _query_load_row(g, Q0)
     if cutlass.const_expr(GH == GQ):
-        prims.cp_async_bulk_tensor_shared_cta_global(dst, tmap.get_ptr(), (s * 64, hk * GQ, g * DP_G), bar)
+        prims.cp_async_bulk_tensor_shared_cta_global(dst, tmap.get_ptr(), (s * 64, hk * GQ, row0), bar)
     else:
         for qq in cutlass.range_constexpr(DP_G):
-            prims.cp_async_bulk_tensor_shared_cta_global(dst + (qq * GQ * 128) // 4, tmap.get_ptr(), (s * 64, hk * GH, g * DP_G + qq), bar)
+            prims.cp_async_bulk_tensor_shared_cta_global(dst + (qq * GQ * 128) // 4, tmap.get_ptr(), (s * 64, hk * GH, row0 + qq), bar)
 
 
 # In the deterministic mode (DET) the pairs that add to one fp32 row add in a fixed order. A pair runs the unit of the
 # ticket it draws at its start and waits only for lower tickets, which already run, so no dispatch order deadlocks.
 DP_SYNC = 32  # dense_sync words per unit after the ticket counter's line, 16 per rank
-DP_SYNC_DQ = 0  # + drain warp: the groups whose dQ^T reduce has completed
+DP_SYNC_DQ = 0  # + issuer: the unit's steps whose dQ^T reduces have completed
 DP_SYNC_KV = 4  # + softmax warp: set once the warp's dK / dV rows are flushed
 DP_SYNC_TICKET = 15  # of the physical pair: the ticket it drew
 DP_KV_ORDER = 4  # words of a unit's flush order in shared memory
@@ -2720,9 +2944,10 @@ def _dense_ticket(g_dense_sync, bid, tidx):
 
 
 @cute.jit
-def _tile_groups(p_dense_hi, p_first_group, tile, ntiles, T, lane):
+def _tile_groups(p_dense_hi, p_first_group, tile, ntiles, T, lane, Q0=None):
     # The dense query groups [g_lo, g_top) of a key tile, empty outside the grid. They end at the largest dense limit
-    # among the sequences holding its tokens, and a bound past the query lowers the first one.
+    # among the sequences holding its tokens, and a bound past the query lowers the first one. When the queries are
+    # the last rows of the keys, from Q0 on, the groups start at the group of Q0.
     a0 = tile * DP_TT
     dh = I32(0)
     g_lo = a0 // DP_G
@@ -2743,6 +2968,12 @@ def _tile_groups(p_dense_hi, p_first_group, tile, ntiles, T, lane):
         g_top = g_cap
     if a0 >= dh:
         g_top = g_lo
+    if cutlass.const_expr(Q0 is not None):
+        q_lo = _first_query_group(Q0)
+        if (Q0 > 0) & (g_lo < q_lo):
+            g_lo = q_lo
+            if g_top < g_lo:
+                g_top = g_lo
     return g_lo, g_top
 
 
@@ -2825,7 +3056,7 @@ def _kv_done(p_order, p_sync, slot, lane):
 
 
 @cute.jit
-def _dq_turn(p_sync, slot, g, n_lo, n_top, Ut, nparts, tile, hk, pr, nb_seen, np_seen, ntiles, HKV: cutlass.Constexpr[int]):
+def _dq_turn(p_sync, slot, g, n_lo, n_top, Ut, nparts, tile, hk, pr, nb_seen, np_seen, ntiles, HKV: cutlass.Constexpr[int], NI: cutlass.Constexpr[int]):
     # The previous tile adds group g to dQ first, as step kn of its band bn, whose progress as last read is np_seen.
     if (g >= n_lo) & (g < n_top):
         bn = (n_top - 1 - g) // Ut
@@ -2838,20 +3069,78 @@ def _dq_turn(p_sync, slot, g, n_lo, n_top, Ut, nparts, tile, hk, pr, nb_seen, np
         nu = _unit_ticket(bn, tile - 1, hk, ntiles, HKV)
         # A lower ticket already runs. Tables no valid input gives must not end in a wait on a unit that never starts.
         if (np_seen <= kn) & (nu < pr):
-            np_seen = _wait_above(p_sync + (nu * DP_SYNC + slot), kn)
+            np_seen = _wait_above(p_sync + (nu * DP_SYNC + slot + kn % NI), kn)
         # the acquire load ordered that reduce before this thread, the fence orders this thread's reduce after it
         prims.fence_proxy(prims.Proxy.ASYNC_GLOBAL)
     return nb_seen, np_seen
 
 
 @cute.jit
-def _dq_done(p_sync, pr, slot, k, lane):
+def _dq_done(p_sync, pr, slot, k):
     # A completed reduce is visible to this thread alone. The fence and the release store order it before the acquire
     # load of the next tile.
     prims.cp_async_bulk_wait_group(0)
-    if lane == 0:
-        prims.fence_proxy(prims.Proxy.ASYNC_GLOBAL)
-        _publish(p_sync + (pr * DP_SYNC + slot), k + 1)
+    prims.fence_proxy(prims.Proxy.ASYNC_GLOBAL)
+    _publish(p_sync + (pr * DP_SYNC + slot), k + 1)
+
+
+def _dq_issuers(GH):
+    # Threads per CTA that add to dQ. A twelve-head group reduces twice the bytes of a six-head one, so it gets one more.
+    return 3 if GH == GQ else 2
+
+
+@cute.jit
+def _dq_issue(
+    tma_dq,
+    p_sync,
+    sbase,
+    b_stg,
+    b_stf,
+    par,
+    rank,
+    hk,
+    pr,
+    tile,
+    nk,
+    g_top,
+    n_lo,
+    n_top,
+    Ut,
+    nparts,
+    ntiles,
+    HKV: cutlass.Constexpr[int],
+    GH: cutlass.Constexpr[int],
+    Q0=None,
+):
+    # Issuer par adds every NI-th step of the unit to dQ. It issues the reduces itself because only the issuing thread
+    # can wait for them before it publishes the step. With Q0 the accumulator holds the padded query rows.
+    NI = _dq_issuers(GH)
+    slot = rank * 16 + DP_SYNC_DQ
+    nb_seen = I32(-1)
+    np_seen = I32(0)
+    for k in cutlass.range(par, nk, NI, unroll=1):
+        g = g_top - 1 - k
+        _wait(b_stg.subview(par), (k // NI) & 1)
+        nb_seen, np_seen = _dq_turn(p_sync, slot, g, n_lo, n_top, Ut, nparts, tile, hk, pr, nb_seen, np_seen, ntiles, HKV, NI)
+        # the drain warps staged step k in their box k & 1
+        box = sbase + (DP_OFF_ST // 4 + (k & 1) * ((DP_OFF_DS - DP_OFF_ST) // 4 + rank * (DP_CM // 4)))
+        row = g * DP_G
+        if cutlass.const_expr(Q0 is not None):
+            row = _dq_reduce_row(g, Q0)
+        for qd in cutlass.range_constexpr(4):
+            if cutlass.const_expr(GH == GQ):
+                prims.cp_async_bulk_tensor_reduce(tma_dq.get_ptr(), box + qd * (DP_ST_W // 4), prims.TMARedux.ADD, [rank * 128 + qd * 32, hk * GQ, row])
+            else:
+                # the GH real head rows of every query of the group
+                for qq in cutlass.range_constexpr(DP_G):
+                    prims.cp_async_bulk_tensor_reduce(
+                        tma_dq.get_ptr(), box + qd * (DP_ST_W // 4) + qq * GQ * 32, prims.TMARedux.ADD, [rank * 128 + qd * 32, hk * GH, row + qq]
+                    )
+        prims.cp_async_bulk_commit_group()
+        # the drain warps may stage into the boxes again once the reduces have read them
+        prims.cp_async_bulk_wait_group(0, read=True)
+        prims.mbarrier_arrive(b_stf.subview(k & 1))
+        _dq_done(p_sync, pr, slot + par, k)
 
 
 @cute.kernel
@@ -2881,6 +3170,7 @@ def qsa_bwd_dense_pair_kernel(
     U: I32,
     nparts: I32,
     adapt: I32,
+    Q0: I32,
     scale: F32,
     PDL: cutlass.Constexpr[int],
     HKV: cutlass.Constexpr[int],
@@ -2888,6 +3178,10 @@ def qsa_bwd_dense_pair_kernel(
     DET: cutlass.Constexpr[int],
 ):
     HQ = GH * HKV
+    # A 16-bit value is nonfinite when its exponent field is all ones: BF16 is 1 sign + 8 exponent + 7 mantissa bits (0x7F80)
+    # and FP16 is 1 sign + 5 exponent + 10 mantissa bits (0x7C00).
+    DTYPE = g_k.element_type
+    EXP16 = I32(0x7F80 if cutlass.const_expr(DTYPE == cutlass.BFloat16) else 0x7C00)
     # Rank 0 keeps the dS of DP_NX groups in flight and issues dQ^T DQL groups late, so the dS round trip through
     # rank 1 overlaps DQL groups of its work. Rank 1 writes dS once dQ^T of the previous group has read it, so one slot
     # holds it. Rank 0 sends P(k) only after its dQ^T(k - DP_NX), so rank 1's P ring is free by then.
@@ -2906,15 +3200,16 @@ def qsa_bwd_dense_pair_kernel(
     else:
         hk = I32(0)
         rest = pr
-    # the pair's key tile and unit. Key tokens and query rows are positions in the packed buffer, the per-token tables
-    # give every query its sequence start and dense limit.
+    # the pair's key tile and unit. Key tokens and query groups are positions in the packed buffer, the per-token tables
+    # give every query its sequence start and dense limit. The queries are the last rows of the keys: position qc is
+    # query row qc - Q0 of Q, dO, lse, delta, dQ and the selection bitmap.
     band = rest // ntiles
     tile = rest - band * ntiles
     a0 = tile * DP_TT
     p_seq_start = g_seq_start.iterator.raw_ptr()
     p_dense_hi = g_dense_hi.iterator.raw_ptr()
     p_first_group = g_first_group.iterator.raw_ptr()
-    t_lo, t_top = _tile_groups(p_dense_hi, p_first_group, tile, ntiles, T, lane)
+    t_lo, t_top = _tile_groups(p_dense_hi, p_first_group, tile, ntiles, T, lane, Q0)
     # Without a sparse grid to backfill, the unit is one wave of the longest sequence's causal work per pair slot
     # (decided on the device, where the sequences are known). With a sparse grid, the tuned unit backfills the
     # key-major grid.
@@ -2938,7 +3233,7 @@ def qsa_bwd_dense_pair_kernel(
             # tiles add to a group's dQ in order, so every tile walks its groups from the top
             off = I32(0)
             p_sync = g_dense_sync.iterator.raw_ptr() + DP_SYNC
-            n_lo, n_top = _tile_groups(p_dense_hi, p_first_group, tile - 1, ntiles, T, lane)
+            n_lo, n_top = _tile_groups(p_dense_hi, p_first_group, tile - 1, ntiles, T, lane, Q0)
 
         smem = cutlass.Array(I32, DP_SMEM // 4, space=cutlass.AddressSpace.smem, alignment=1024)
         b_tile = cutlass.Array(cutlass.Int64, 1, space=cutlass.AddressSpace.smem, alignment=8)
@@ -2960,6 +3255,8 @@ def qsa_bwd_dense_pair_kernel(
         tmem_slot = cutlass.Array(I32, 1, space=cutlass.AddressSpace.smem, alignment=4)
         if cutlass.const_expr(DET):
             kv_order = cutlass.Array(I32, DP_KV_ORDER, space=cutlass.AddressSpace.smem, alignment=16)
+            b_stg = cutlass.Array(cutlass.Int64, _dq_issuers(GH), space=cutlass.AddressSpace.smem, alignment=8)
+            b_stf = cutlass.Array(cutlass.Int64, 2, space=cutlass.AddressSpace.smem, alignment=8)
 
         sbase = smem.data_ptr()
         if cutlass.const_expr(GH < GQ):
@@ -2971,6 +3268,10 @@ def qsa_bwd_dense_pair_kernel(
             if prims.elect_sync():
                 if cutlass.const_expr(DET):
                     _kv_order(kv_order.data_ptr(), band, tile, hk, rank, pr, g_lo, t_lo, ntiles, HKV)
+                    for s in cutlass.range_constexpr(_dq_issuers(GH)):
+                        prims.mbarrier_init(b_stg.subview(s), 4)
+                    for s in cutlass.range_constexpr(2):
+                        prims.mbarrier_init(b_stf.subview(s), 1)
                 prims.prefetch_tensormap(tma_kd.get_ptr())
                 prims.prefetch_tensormap(tma_qd.get_ptr())
                 prims.prefetch_tensormap(tma_dod.get_ptr())
@@ -3019,6 +3320,19 @@ def qsa_bwd_dense_pair_kernel(
         p_k = g_k.iterator.raw_ptr()
         p_v = g_v.iterator.raw_ptr()
 
+        if cutlass.const_expr(DET):
+            # The wait for the previous tile, the reduce and its release store outlast a group. Issuers (lane 0 of the idle
+            # warp 2 and of the extra warps) overlap them off the path of the drain warps.
+            par = I32(-1)
+            if warp == 2:
+                par = I32(0)
+            if warp >= DP_THREADS // 32:
+                par = warp - (DP_THREADS // 32 - 1)
+                # the extra warps take no branch of the roles below
+                warp = I32(2)
+            if (par >= 0) & (lane == 0):
+                _dq_issue(tma_dq, p_sync, sbase, b_stg, b_stf, par, rank, hk, pr, tile, nk, g_top, n_lo, n_top, Ut, nparts, ntiles, HKV, GH, Q0)
+
         if warp == 0:
             if prims.elect_sync():
                 prims.mbarrier_arrive_expect_tx(b_tile, 2 * DP_KSLAB)
@@ -3034,9 +3348,9 @@ def qsa_bwd_dense_pair_kernel(
                     prims.mbarrier_arrive_expect_tx(b_ef.subview(se), 4 * DP_G * GH * 128)
                     for s in cutlass.range_constexpr(4):
                         if rank == 0:
-                            _dense_rows_load(sbase + (DP_OFF_E + se * DP_HS + s * DP_QSLAB) // 4, tma_qd, s, hk, g, b_ef.subview(se), GH)
+                            _dense_rows_load(sbase + (DP_OFF_E + se * DP_HS + s * DP_QSLAB) // 4, tma_qd, s, hk, g, b_ef.subview(se), GH, Q0)
                         else:
-                            _dense_rows_load(sbase + (DP_OFF_E + se * DP_HS + s * DP_QSLAB) // 4, tma_dod, s, hk, g, b_ef.subview(se), GH)
+                            _dense_rows_load(sbase + (DP_OFF_E + se * DP_HS + s * DP_QSLAB) // 4, tma_dod, s, hk, g, b_ef.subview(se), GH, Q0)
         elif warp == 3:
             for k in cutlass.range(nk, unroll=1):
                 g = g_top - 1 - _rot(k, off, nk)
@@ -3046,13 +3360,13 @@ def qsa_bwd_dense_pair_kernel(
                     prims.mbarrier_arrive_expect_tx(b_lf.subview(sl), 4 * DP_G * GH * 128)
                     for s in cutlass.range_constexpr(4):
                         if rank == 0:
-                            _dense_rows_load(sbase + (DP_OFF_L + sl * DP_HS + s * DP_QSLAB) // 4, tma_dod, s, hk, g, b_lf.subview(sl), GH)
+                            _dense_rows_load(sbase + (DP_OFF_L + sl * DP_HS + s * DP_QSLAB) // 4, tma_dod, s, hk, g, b_lf.subview(sl), GH, Q0)
                         else:
-                            _dense_rows_load(sbase + (DP_OFF_L + sl * DP_HS + s * DP_QSLAB) // 4, tma_qd, s, hk, g, b_lf.subview(sl), GH)
+                            _dense_rows_load(sbase + (DP_OFF_L + sl * DP_HS + s * DP_QSLAB) // 4, tma_qd, s, hk, g, b_lf.subview(sl), GH, Q0)
         elif warp == 1:
-            idesc_s = prims.Tcgen05InstrDesc.build(c_dtype=F32, a_dtype=BF16, b_dtype=BF16, n_dim=DP_N, m_dim=128, a_major=0, b_major=0)
-            idesc_q = prims.Tcgen05InstrDesc.build(c_dtype=F32, a_dtype=BF16, b_dtype=BF16, n_dim=DP_N, m_dim=128, a_major=1, b_major=1)
-            idesc_kv = prims.Tcgen05InstrDesc.build(c_dtype=F32, a_dtype=BF16, b_dtype=BF16, n_dim=256, m_dim=128, a_major=0, b_major=1)
+            idesc_s = prims.Tcgen05InstrDesc.build(c_dtype=F32, a_dtype=DTYPE, b_dtype=DTYPE, n_dim=DP_N, m_dim=128, a_major=0, b_major=0)
+            idesc_q = prims.Tcgen05InstrDesc.build(c_dtype=F32, a_dtype=DTYPE, b_dtype=DTYPE, n_dim=DP_N, m_dim=128, a_major=1, b_major=1)
+            idesc_kv = prims.Tcgen05InstrDesc.build(c_dtype=F32, a_dtype=DTYPE, b_dtype=DTYPE, n_dim=256, m_dim=128, a_major=0, b_major=1)
             SW128 = prims.Tcgen05SmemSwizzle.SWIZZLE_128B
             SWN = prims.Tcgen05SmemSwizzle.NONE
             d_kmn = _desc(sbase + DP_OFF_T // 4, DP_KSLAB, 1024, SW128)
@@ -3081,7 +3395,7 @@ def qsa_bwd_dense_pair_kernel(
                                 prims.Tcgen05MMAKind.F16,
                                 prims.CTAGroup.CTA_1,
                                 t_sd,
-                                prims.make_tmem_ptr(tmem_raw + (DP_TM_A + ks * 8), BF16),
+                                prims.make_tmem_ptr(tmem_raw + (DP_TM_A + ks * 8), DTYPE),
                                 d_e.advance_start_address(qoff + (ks >> 2) * DP_QSLAB + (ks & 3) * 32),
                                 idesc_s,
                                 ks > 0,
@@ -3104,7 +3418,7 @@ def qsa_bwd_dense_pair_kernel(
                                     prims.Tcgen05MMAKind.F16,
                                     prims.CTAGroup.CTA_1,
                                     t_kv,
-                                    prims.make_tmem_ptr(tmem_raw + DP_TM_PA[kk], BF16),
+                                    prims.make_tmem_ptr(tmem_raw + DP_TM_PA[kk], DTYPE),
                                     d_lmn.advance_start_address(qob + kk * 2048),
                                     idesc_kv,
                                     acc0 | (kk > 0),
@@ -3123,7 +3437,7 @@ def qsa_bwd_dense_pair_kernel(
                                     prims.Tcgen05MMAKind.F16,
                                     prims.CTAGroup.CTA_1,
                                     t_kv,
-                                    prims.make_tmem_ptr(tmem_raw + DP_TM_PA[kk], BF16),
+                                    prims.make_tmem_ptr(tmem_raw + DP_TM_PA[kk], DTYPE),
                                     d_lmn.advance_start_address(qob + kk * 2048),
                                     idesc_kv,
                                     acc0 | (kk > 0),
@@ -3216,11 +3530,13 @@ def qsa_bwd_dense_pair_kernel(
                     qc = g_n * DP_G + hf * 2 + jj
                     if qc >= T:
                         qc = T - 1
-                    sw_j, bq_j = _dense_sel(p_dense_block_bitmap, p_seq_start, qc, tok, NW)
+                    qr = qc - Q0
+                    if qr < 0:
+                        qr = I32(0)
+                    sw_j, bq_j = _dense_sel(p_dense_block_bitmap, p_seq_start, qc, tok, NW, qr)
                     sw_n.append(sw_j)
                     bq_n.append(bq_j)
-                    ab = qc * HQ + hk * GH
-                    av_n.append(_lse_rows(g_lse, qc, hk * GH, GH))
+                    av_n.append(_lse_rows(g_lse, qr, hk * GH, GH))
                 for k in cutlass.range(nk, unroll=1):
                     g = g_top - 1 - _rot(k, off, nk)
                     sw = sw_n
@@ -3237,11 +3553,13 @@ def qsa_bwd_dense_pair_kernel(
                         qc = g_n * DP_G + hf * 2 + jj
                         if qc >= T:
                             qc = T - 1
-                        sw_j, bq_j = _dense_sel(p_dense_block_bitmap, p_seq_start, qc, tok, NW)
+                        qr = qc - Q0
+                        if qr < 0:
+                            qr = I32(0)
+                        sw_j, bq_j = _dense_sel(p_dense_block_bitmap, p_seq_start, qc, tok, NW, qr)
                         sw_n.append(sw_j)
                         bq_n.append(bq_j)
-                        ab = qc * HQ + hk * GH
-                        av_n.append(_lse_rows(g_lse, qc, hk * GH, GH))
+                        av_n.append(_lse_rows(g_lse, qr, hk * GH, GH))
                     _wait(b_sf, k & 1)
                     prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                     xv0 = prims.tcgen05_ld("32x32b", prims.TmemAddr.from_row_col(tmem_row0 + qd * 32, scol).as_ptr(F32), num=16)
@@ -3257,7 +3575,7 @@ def qsa_bwd_dense_pair_kernel(
                         sel = (sw[jj] >> (bqs[jj] & 31)) & 1
                         # The token is visible when its bit is set: the bitmap kernel applied the sequence, the key
                         # bounds and causality per token, and a sparse query's row has no bits.
-                        valid = row_ok & (qi < T) & (sel != 0)
+                        valid = row_ok & (qi < T) & (qi >= Q0) & (sel != 0)
                         ow = []
                         for hh in cutlass.range_constexpr(GQ):
                             n = jj * GQ + hh
@@ -3271,7 +3589,7 @@ def qsa_bwd_dense_pair_kernel(
                             if valid:
                                 pj = e
                             ow.append(pj)
-                        pk = cutlass.Vector.from_elements(ow, F32).to(BF16).bitcast(I32)
+                        pk = cutlass.Vector.from_elements(ow, F32).to(DTYPE).bitcast(I32)
                         for u in cutlass.range_constexpr(GQ // 2):
                             opk.append(pk[u])
                     ovec = cutlass.Vector.from_elements(opk, I32)
@@ -3305,7 +3623,10 @@ def qsa_bwd_dense_pair_kernel(
                     qc = g_n * DP_G + hf * 2 + jj
                     if qc >= T:
                         qc = T - 1
-                    ab = qc * HQ + hk * GH
+                    qr = qc - Q0
+                    if qr < 0:
+                        qr = I32(0)
+                    ab = qr * HQ + hk * GH
                     av_n.append(_delta_rows(p_delta, ab, GH))
                 for k in cutlass.range(nk, unroll=1):
                     av = av_n
@@ -3318,7 +3639,10 @@ def qsa_bwd_dense_pair_kernel(
                         qc = g_n * DP_G + hf * 2 + jj
                         if qc >= T:
                             qc = T - 1
-                        ab = qc * HQ + hk * GH
+                        qr = qc - Q0
+                        if qr < 0:
+                            qr = I32(0)
+                        ab = qr * HQ + hk * GH
                         av_n.append(_delta_rows(p_delta, ab, GH))
                     _wait(b_sf, k & 1)
                     prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
@@ -3355,7 +3679,7 @@ def qsa_bwd_dense_pair_kernel(
                         for hp in cutlass.range_constexpr(GQ // 2):
                             n0 = jj * GQ + 2 * hp
                             pw = pin[n0 // 8][(n0 % 8) // 2]
-                            pv = cutlass.Vector.from_elements([pw], I32).bitcast(BF16).to(F32)
+                            pv = cutlass.Vector.from_elements([pw], I32).bitcast(DTYPE).to(F32)
                             # a masked token has P = 0 and must give dS = 0 even when its dP is nonfinite
                             d0 = F32(0.0)
                             d1 = F32(0.0)
@@ -3365,7 +3689,7 @@ def qsa_bwd_dense_pair_kernel(
                                 d1 = pv[1] * dw[2 * hp + 1] * scale
                             dpk.append(d0)
                             dpk.append(d1)
-                    dvec = cutlass.Vector.from_elements(dpk, F32).to(BF16).bitcast(I32)
+                    dvec = cutlass.Vector.from_elements(dpk, F32).to(DTYPE).bitcast(I32)
                     if k >= 1:
                         # dK / dQ^T(k-1) have read the TMEM dS^T slot and the SMEM slot. The copy of dS(k - DP_NX) has
                         # landed and rank 0's dQ^T(k - DP_NX) has consumed it (both implied by the arrival of P(k)).
@@ -3427,10 +3751,10 @@ def qsa_bwd_dense_pair_kernel(
                 nbad = I32(0)
                 for e in cutlass.range_constexpr(4):
                     w = w4[e]
-                    if (w & I32(0x7F80)) == I32(0x7F80):
+                    if (w & EXP16) == EXP16:
                         w = w & I32(-65536)
                         nbad = nbad + 1
-                    if (w & I32(0x7F800000)) == I32(0x7F800000):
+                    if (w & (EXP16 << 16)) == (EXP16 << 16):
                         w = w & I32(0xFFFF)
                         nbad = nbad + 1
                     ws.append(w)
@@ -3445,9 +3769,8 @@ def qsa_bwd_dense_pair_kernel(
             # box per drain warp and the reduce of group k-1 may still be reading while k is staged.
             stg1 = sbase + (DP_OFF_DS + qd * DP_ST_W) // 4
             if cutlass.const_expr(DET):
-                dq_slot = rank * 16 + DP_SYNC_DQ + qd
-                nb_seen = I32(-1)
-                np_seen = I32(0)
+                # rank 1's dS slot is the first DP_CM bytes of its dS region, so both ranks have a second box
+                stg1 = stg1 + rank * (DP_CM // 4)
             for k in cutlass.range(nk, unroll=1):
                 g = g_top - 1 - _rot(k, off, nk)
                 _wait(b_dqf, k & 1)
@@ -3462,7 +3785,13 @@ def qsa_bwd_dense_pair_kernel(
                 # the reduce that last used this staging box must have finished reading it. Rank 0 has two boxes, so one
                 # reduce may stay in flight. Rank 1 has one.
                 stg = stg0
-                if rank == 0:
+                if cutlass.const_expr(DET):
+                    # an issuer adds the staged group to dQ and says when its reduces have read the box
+                    if (k & 1) == 1:
+                        stg = stg1
+                    if k >= 2:
+                        _wait(b_stf.subview(k & 1), ((k >> 1) - 1) & 1)
+                elif rank == 0:
                     if (k & 1) == 1:
                         stg = stg1
                     prims.cp_async_bulk_wait_group(1, read=True)
@@ -3477,20 +3806,20 @@ def qsa_bwd_dense_pair_kernel(
                     (stg + n * 32 + lane).store(prims.mov_b32(val, target_type=I32))
                 prims.fence_proxy(prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta)
                 prims.bar_warp_sync(0xFFFFFFFF)
-                if lane == 0:
-                    if cutlass.const_expr(DET):
-                        nb_seen, np_seen = _dq_turn(p_sync, dq_slot, g, n_lo, n_top, Ut, nparts, tile, hk, pr, nb_seen, np_seen, ntiles, HKV)
+                if cutlass.const_expr(DET):
+                    if prims.elect_sync():
+                        prims.mbarrier_arrive(b_stg.subview(k % _dq_issuers(GH)))
+                elif lane == 0:
                     if cutlass.const_expr(GH == GQ):
-                        prims.cp_async_bulk_tensor_reduce(tma_dq.get_ptr(), stg, prims.TMARedux.ADD, [rank * 128 + qd * 32, hk * GQ, g * DP_G])
+                        prims.cp_async_bulk_tensor_reduce(tma_dq.get_ptr(), stg, prims.TMARedux.ADD, [rank * 128 + qd * 32, hk * GQ, _dq_reduce_row(g, Q0)])
                     else:
                         # the GH real head rows of every query of the group
                         for qq in cutlass.range_constexpr(DP_G):
                             prims.cp_async_bulk_tensor_reduce(
-                                tma_dq.get_ptr(), stg + qq * GQ * 32, prims.TMARedux.ADD, [rank * 128 + qd * 32, hk * GH, g * DP_G + qq]
+                                tma_dq.get_ptr(), stg + qq * GQ * 32, prims.TMARedux.ADD, [rank * 128 + qd * 32, hk * GH, _dq_reduce_row(g, Q0) + qq]
                             )
-                prims.cp_async_bulk_commit_group()
-                if cutlass.const_expr(DET):
-                    _dq_done(p_sync, pr, dq_slot, k, lane)
+                if cutlass.const_expr(not DET):
+                    prims.cp_async_bulk_commit_group()
             prims.cp_async_bulk_wait_group(0)
 
         prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
@@ -3539,6 +3868,7 @@ def _dpair_host(
     U: I32,
     nparts: I32,
     adapt: I32,
+    Q0: I32,
     scale: F32,
     PDL: cutlass.Constexpr[int],
     HKV: cutlass.Constexpr[int],
@@ -3548,6 +3878,7 @@ def _dpair_host(
 ):
     HQ = GH * HKV
     T = k.shape[0]
+    TQ = q.shape[0]
     tma_kd = cuda.create_tensor_map_tiled_from_view(k, box_dims=(DP_TT, 1, 64), stride_order=(2, 1, 0), swizzle=cuda.TensorMapSwizzle.s128b)
     if cutlass.const_expr(GH == GQ):
         qbox = (DP_G, GQ, 64)
@@ -3558,7 +3889,7 @@ def _dpair_host(
     tma_qd = cuda.create_tensor_map_tiled_from_view(q, box_dims=qbox, stride_order=(2, 1, 0), swizzle=cuda.TensorMapSwizzle.s128b)
     tma_dod = cuda.create_tensor_map_tiled_from_view(do, box_dims=qbox, stride_order=(2, 1, 0), swizzle=cuda.TensorMapSwizzle.s128b)
     tma_dq = cuda.create_tensor_map_tiled_from_view(
-        cute.make_tensor(dq_acc.iterator, cute.make_layout((T, HQ, D), stride=(HQ * D, D, 1))),
+        cute.make_tensor(dq_acc.iterator, cute.make_layout((TQ + _dq_pad(Q0), HQ, D), stride=(HQ * D, D, 1))),
         box_dims=dqbox,
         stride_order=(2, 1, 0),
         swizzle=cuda.TensorMapSwizzle.none,
@@ -3589,12 +3920,19 @@ def _dpair_host(
         U,
         nparts,
         adapt,
+        Q0,
         scale,
         PDL,
         HKV,
         GH,
         DET,
-    ).launch(grid=(nparts * ntiles * 2 * HKV, 1, 1), block=(DP_THREADS, 1, 1), cluster=(2, 1, 1), stream=stream, use_pdl=(PDL == 1))
+    ).launch(
+        grid=(nparts * ntiles * 2 * HKV, 1, 1),
+        block=(DP_THREADS + 32 * (_dq_issuers(GH) - 1) * DET, 1, 1),
+        cluster=(2, 1, 1),
+        stream=stream,
+        use_pdl=(PDL == 1),
+    )
 
 
 # Tuned dense/sparse crossover: below it row i selects 2048 of its i + 1 tokens, dense enough that keeping dK/dV on

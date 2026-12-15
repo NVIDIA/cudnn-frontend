@@ -14,8 +14,8 @@ from functools import partial
 from types import SimpleNamespace
 
 from cudnn.frost.compiled_cache import positional_entry
-from .config_sm100_d128_accum_2cta import resolve_diag_2cta
-from .config_sm100_d128_accum_2cta_stail import (
+from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.geometry import resolve_diag_2cta
+from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.config import (
     TmemMapNotServed,
     dbg_clk_records,
     dbg_clk_region_offset,
@@ -48,11 +48,12 @@ from .d128_grouped_2cta_contract import (
     validate_thd_bounds,
 )
 from .d128_grouped_contract import dsl_version_decline
-from .d128_thd_contract import KV_PORTS, validate_launch
-from .prepared import ATTRIBUTES, ROLES, BwdLaunchSpec, Operand
+from .d128_thd_contract import KV_PORTS, ORIGIN_PORTS, validate_launch
+from .prepared import ATTRIBUTES, ROLES, BwdLaunchSpec, Operand, guard_bytes, origin_min_span
 from .prepared_sm100_d128_grouped import check_support as _check_support_grouped
 from .prepared_sm100_d128_grouped import dkv_accum
-from .prepared_sm100_d128_thd import THD_ATTRIBUTES, THD_ROLES, _GuardedEntry
+from .prepared_sm100_d128_thd import THD_ATTRIBUTES, THD_ROLES
+from .thd_plan import GuardedFrame
 
 
 def cta_pair(api):
@@ -281,7 +282,7 @@ def debug_clk_record(api):
     four S-tail words dead under dq_576), its WORDS / BYTES the bar block's spare DERIVED from that layout ((TMEM_HANDLE - the layout's end) / 4;
     config = truth, never a literal) and asserted here against the rendering's geometry, so a layout change can never leave a stale record size
     behind."""
-    from .config_sm100_d128_accum_2cta_stail import cfg_for_geometry
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.config import cfg_for_geometry
 
     form, roles, tmap, smap = stats_form(api), warp_roles(api), tmem_map(api), smem_map(api)
     record = dbg_clk_for_stats_form(form, roles, tmap, smap)
@@ -334,7 +335,7 @@ def check_support(api):
     except ValueError as error:
         require(False, str(error))
     # The body's whole typed field bundle, resolved HERE: a value outside a domain is a ValueError BY NAME at support time (never first at
-    # compile, after auto committed to the pair); then the role shape's cross-field rule (config_sm100_d128_accum_2cta_stail.
+    # compile, after auto committed to the pair); then the role shape's cross-field rule (d128_f16_accum_2cta.config.
     # validate_fields_for_roles): a combination that is not built is a typed DECLINE -- under cta_pair=auto the dispatch then serves the
     # one-CTA body with this text in its reason, under on it is the answer.  ``stats_form`` joins the bundle (tma_ring x 16w_fa4 declines here);
     # ``tmem_map`` joins it PART-KEYED (``tmem_map(api)``: a map the part does not serve is the typed decline itself; dq_576 x 16w_fa4 and the
@@ -357,7 +358,7 @@ def check_support(api):
         # the kernel writes every record at exit, so no zeroing; the caller's workspace grows by the region only under the lever; the record's
         # size follows the stats form (96 words under ldg, 88 under tma_ring: the re-based bar block's spare).
         offset = dbg_clk_region_offset(thd_workspace_offsets(b, h, api._thd_t_q, api._thd_t_kv, ring)[-2])
-        n_rec = dbg_clk_records(b, h, sk)
+        n_rec = dbg_clk_records(b, h, api._thd_t_kv)
         api._dbg_clk_region = (offset, n_rec)
         api._grouped_workspace_bytes = max(api._grouped_workspace_bytes, offset + n_rec * debug_clk_record(api).BYTES + WORKSPACE_SLACK)
     api._implementation = IMPLEMENTATIONS[layout_form(api)]
@@ -376,7 +377,7 @@ class _GuardedDenseEntry:
     def __init__(self, entry, prefix, operands, workspace_bytes):
         self.entry = entry
         self.prefix = tuple(prefix)
-        self.spans = tuple(op.span * op.itemsize for op in operands)
+        self.spans = tuple(guard_bytes(op) for op in operands)
         self.workspace_bytes = workspace_bytes
 
     def __call__(self, q, k, v, o, do, lse, dq, dk, dv, workspace, scale, stream):
@@ -390,13 +391,14 @@ def compile_plan(api):
     import torch
 
     from cudnn.frost.device import compute_capability, resolve_device
-    from .kernels.sm100.prepared_d128_host import compile_host_grouped_2cta as compile_host
+    from .kernels.sm100.d128_f16_accum_2cta.prepared_host import compile_host_grouped_2cta as compile_host
 
     b, h, hk = api.batch_size, api.h_q, api.h_kv
     layout = layout_form(api)
     dense = layout == "dense"
     # the packed Stats field describes a THD declaration only (check_support): the dense form binds head-major Stats whatever the field says
     token_major = bool(api.thd_stats_token_major) and not dense
+    bound = set() if dense else {port for port, spec in zip(ORIGIN_PORTS, api._thd_origins) if spec is not None}
     operands = []
     for role in ROLES[:9]:
         desc = getattr(api, role + "_desc")
@@ -414,7 +416,8 @@ def compile_plan(api):
             span = b * h * api._thd_head_pitch
         if span * desc.dtype.itemsize > 2**63 - 1:
             raise NotImplementedError(f"{api._NAME}: grouped {role} exceeds the signed pointer range")
-        operands.append(Operand(str(desc.dtype).split(".")[-1], shape, strides, span, 4 if role == "stats" else 16, desc.dtype.itemsize))
+        min_span = -1 if dense else origin_min_span(role, span, bound, token_major)
+        operands.append(Operand(str(desc.dtype).split(".")[-1], shape, strides, span, 4 if role == "stats" else 16, desc.dtype.itemsize, min_span=min_span))
     dtype = cutlass.BFloat16 if api.dtype == torch.bfloat16 else cutlass.Float16
     device = resolve_device(api.q_desc.device)
     cc = compute_capability(device)
@@ -449,7 +452,7 @@ def compile_plan(api):
     if fn is None:
         raise NotImplementedError("grouped 2-CTA d128 requires a positional tvm-ffi entry")
     prefix = (api._thd_t_q, api._thd_t_kv, api._thd_t_q_phys, api._thd_t_kv_phys, api.s_q_max, api.s_k_max, api._thd_head_pitch)
-    fn = _GuardedDenseEntry(fn, prefix, operands, required) if dense else _GuardedEntry(partial(fn, *prefix), operands, required)
+    fn = _GuardedDenseEntry(fn, prefix, operands, required) if dense else GuardedFrame(partial(fn, *prefix), operands, required)
     owner = SimpleNamespace(
         entry=entry,
         workspace_bytes=required,
@@ -465,7 +468,7 @@ def compile_plan(api):
         required,
         device,
         api.scale_softmax,
-        api._NAME,
+        getattr(api, "_BINDING_NAME", api._NAME),
         length_form=not dense,
         roles=ROLES[:9] if dense else THD_ROLES,
         attributes=ATTRIBUTES[:9] if dense else THD_ATTRIBUTES,

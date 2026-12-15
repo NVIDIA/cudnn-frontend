@@ -92,7 +92,10 @@ def native_paged_contract():
         selected = replace(facts, d_qk=dims[0], d_v=dims[1])
         assert engines.mismatch(selected_caps, replace(selected, has_paged_kv=False, page_size=0, padded=False)) is None
         reason = engines.mismatch(selected_caps, selected)
-        assert reason is not None and "paged attention" in reason
+        if dims == (192, 128):
+            assert reason is not None and "paged attention" in reason
+        else:
+            assert reason is None, reason
     owner = next(s.capabilities for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_sm107_d512_fp8_role_split")
     assert "THD" in engines.mismatch(owner, replace(facts, thd=True))
 
