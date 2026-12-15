@@ -370,6 +370,10 @@ for _r in (CFG.MMA_REGS, CFG.SOFTMAX_REGS, CFG.OTHER_REGS):
     assert 24 <= _r <= 256, f"reg count out of range [24..256]: {_r}"
 
 
+# Test only, off: the leader MMA warp sleeps about this many microseconds after committing mb_dk_ready, so the
+# follower CTA reaches its exit before the last K/V release lands.  0 emits nothing.
+DK_READY_STRESS_US = 0
+
 # ============================================================================
 # Imports from tile_dsl — same surface as the prefill kernels.
 # ============================================================================
@@ -385,6 +389,7 @@ from cudnn.frost.tile_dsl.barrier import (
     # `wait` (free fn) — still used for sched.mb_* (Sched not in Bars).
     wait,
     arrive_expect_tx,
+    timer_sleep,
 )
 from cudnn.frost.tile_dsl.scheduler import (
     Sched,
@@ -1860,6 +1865,8 @@ def _mma_warp(
         elect_p = nvvm.elect_sync()
         bars.mb_dv_ready.arrive(mcast_mask=mcast_mask, cta_group=CFG.CTA_MMA, pred=elect_p)
         bars.mb_dk_ready.arrive(mcast_mask=mcast_mask, cta_group=CFG.CTA_MMA, pred=elect_p)
+        if cutlass.const_expr(DK_READY_STRESS_US > 0):
+            timer_sleep(DK_READY_STRESS_US)
         # dV / dK TMEM reads drained by the epilogue before the next kv-tile's
         # first accumulate=False MMA overwrites them — gate the next tile here.
         bars.mb_dv_acc_empty[dv_empty_state.idx].wait(dv_empty_state.phase)
@@ -2160,6 +2167,13 @@ def _tmaldg_warp(
         for _qs in cutlass.range_constexpr(STAGES_Q_DK):
             bars.mb_qdk_empty[qdk_empty_state.idx].wait(qdk_empty_state.phase)
             qdk_empty_state = advance(qdk_empty_state, STAGES_Q_DK)
+        # The leader MMA multicasts the last tile's K/V release after mb_dk_ready,
+        # so the follower must not exit before it lands in its SMEM.
+        for _s in cutlass.range_constexpr(CFG.STAGES_KV):
+            bars.mb_k_empty[k_empty_state.idx].wait(k_empty_state.phase)
+            k_empty_state = advance(k_empty_state, CFG.STAGES_KV)
+            bars.mb_v_empty[v_empty_state.idx].wait(v_empty_state.phase)
+            v_empty_state = advance(v_empty_state, CFG.STAGES_KV)
 
 
 @cute.jit
