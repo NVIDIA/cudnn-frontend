@@ -1001,7 +1001,7 @@ def nwh_pipeline(
 nwh_pipeline.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 
 
-def _use_nwh_pipeline(dtype, width, silu, shape):
+def _use_nwh_pipeline(dtype, width, silu, shape, rows):
     """Use staged tiles only where enough sequence work amortizes synchronization."""
     from cutlass.cutlass_dsl import CuTeDSL
 
@@ -1013,7 +1013,12 @@ def _use_nwh_pipeline(dtype, width, silu, shape):
     if width == 3 and shape[2] >= 1024 and arch.major < 12:
         return True
     if arch.major == 10 and width == 4 and shape[0] * shape[1] * shape[2] >= 100_000_000:
-        return True
+        # SM100 with SiLU stays on the fused kernel where it measured 1.3x to 1.5x faster than the
+        # staged tiles, from 100M to 537M elements: every token tile full, so its range checks fold,
+        # at least two channel blocks, and a token grid within the launch limit. The staged tiles
+        # are level or faster on the other SM100 shapes; SM103 and SM107 have not been measured.
+        fused = silu and arch.minor == 0 and shape[2] >= 256 and _bounds_token_tile(shape, rows) and shape[1] // rows <= 65535
+        return not fused
     if arch.major == 8 and arch.minor in (0, 6) and width == 4:
         return shape[0] * shape[1] * shape[2] >= (6_000_000 if arch.minor == 6 else 100_000_000)
     return False
@@ -1091,7 +1096,7 @@ def launch_bwd(
         nwh_pipeline(x, w, b, dy, dx, dw, db, width, silu, 8, 32, 128).launch(
             grid=(cute.ceil_div(x.shape[2], 128), cute.ceil_div(x.shape[1], 256), x.shape[0]), block=(128, 1, 1), stream=stream
         )
-    elif cutlass.const_expr(_use_nwh_pipeline(x.element_type, width, silu, x.shape)):
+    elif cutlass.const_expr(_use_nwh_pipeline(x.element_type, width, silu, x.shape, rows)):
         from cutlass.cutlass_dsl import CuTeDSL
 
         tile_s, tile_h, nt = 64, 64, 16
