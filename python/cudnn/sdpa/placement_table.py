@@ -3446,4 +3446,11 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_bwd_sm90", (9, 0), "bf16", (64, 64), "prefill", "dense", "none", False, "gqa", True): Entry("le", 9.502, "sm90_bwd_20261211", "kv"),
     ("sdpa_bwd_sm90", (9, 0), "bf16", (64, 64), "prefill_det", "dense", "none", False, "gqa", False): Entry("ge", 7.161, "sm90_bwd_20261211", "tiles"),
     ("sdpa_bwd_sm90", (9, 0), "bf16", (64, 64), "prefill_det", "dense", "none", False, "gqa", True): Entry("ge", 25.017, "sm90_bwd_20261211", "cost"),
+    # study sm90_bwd_det_20261213 (pre-registered placement of the deterministic request on the nightly shapes: H100 SXM 80GB and
+    # H200 SXM, cuDNN 9.24.0.43 and 9.30.0.26; bf16 dense BSHD squares, top-left causal and mask-free, deterministic, MHA and GQA,
+    # repeated legs; one rule per class held on both boards against both builds, a fresh holdout scored once, then the nightly rows
+    # re-timed with graph replay). Causal d192x128 MHA ships. Causal d128 GQA passed but is held back: a small-work counter-example
+    # (b 1-2, 16/4 heads, 2048 keys) runs FROST 1.07-1.87x slower than the backend on H100 NVL. No other class changes.
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (192, 128), "prefill_det", "dense", "causal_br", False, "mha", False): Entry("always", None, "sm90_bwd_det_20261213"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (192, 128), "prefill_det", "dense", "causal_br", False, "mha", True): Entry("always", None, "sm90_bwd_det_20261213"),
 }
