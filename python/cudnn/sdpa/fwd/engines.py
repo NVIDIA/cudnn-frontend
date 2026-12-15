@@ -829,6 +829,9 @@ class Capabilities:
     # The batch-invariant classes (SdpaGraphFacts.bi_class) a batch-invariant row computes. APPENDED after
     # key_mask_thd (append-only contract above).
     bi_classes: frozenset[str] = frozenset({"decode_optimized"})
+    # The kv_descales granularities the row also applies over ragged (nonpaged THD) K / V, each scale tensor carrying its
+    # K / V tensor's ragged offsets. APPENDED after bi_classes (append-only contract above).
+    ragged_kv_descales: frozenset = frozenset()
 
 
 # The block sizes the own-block-excluded causal bound is wired for: the MXFP8 V
@@ -863,6 +866,24 @@ def _sm90_d128_tile_mismatch(facts: "ga.SdpaGraphFacts", knobs: "SdpaFwdKnobs") 
         return f"SM90's {name} template runs a {tile_m} x {tile_n} tile; requested tile_m={knobs.tile_m}/tile_n={knobs.tile_n}"
     decline = d192_128_graph_decline if d192 else multi_q_graph_decline if wide else d128_graph_decline
     return decline(facts, pack_gqa=knobs.pack_gqa is True, split_kv=knobs.split_kv or 1)
+
+
+def _th_scales_follow_ragged_kv(facts):
+    """Ragged K / V with per-(token, KV head) scales: the kernel finds each sequence's scale rows at K's and V's token
+    origins, so each scale tensor must carry its port's ragged offset tensor in the same token units. Returns the decline
+    reason, or None."""
+    for port, scale in (("k", facts.kv_descale_k_t), ("v", facts.kv_descale_v_t)):
+        kv = getattr(facts, port + "_t")
+        kv_off, sf_off = getattr(kv, "ragged_offset", None), getattr(scale, "ragged_offset", None)
+        if (kv_off is None) != (sf_off is None) or (kv_off is not None and kv_off.get_uid() != sf_off.get_uid()):
+            return f"per-(token, KV head) descale_{port} over ragged K / V must carry {port.upper()}'s ragged offset tensor"
+        if kv_off is not None:
+            (mk, sk), (ms, ss) = [(int(t.get_ragged_offset_multiplier() or 1), int(t.get_stride()[2])) for t in (kv, scale)]
+            if sk <= 0 or ss <= 0:
+                return f"per-(token, KV head) descale_{port} over ragged K / V needs positive token strides on {port.upper()} and its scale"
+            if mk * ss != ms * sk:
+                return f"per-(token, KV head) descale_{port}'s ragged offset multiplier must address the same token rows as {port.upper()}'s"
+    return None
 
 
 def _has_kv_descale(facts: "ga.SdpaGraphFacts") -> bool:
@@ -3049,8 +3070,17 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         if facts.has_epilogue_gate:
             return "descale_k / descale_v cannot be combined with the fused epilogue gate"
         if facts.kv_descale_token_head:
-            if (facts.thd and not facts.has_paged_kv) or facts.mixed_qkv_ragged or facts.seq_q_trim:
-                return "per-(token, KV head) descale_k / descale_v serve dense BSHD K / V with dense Q rows, or paged K / V"
+            ragged_kv = facts.thd and not facts.has_paged_kv
+            if facts.mixed_qkv_ragged or facts.seq_q_trim or (ragged_kv and "token_head" not in capabilities.ragged_kv_descales):
+                return (
+                    "per-(token, KV head) descale_k / descale_v serve dense BSHD K / V with dense Q rows, paged K / V, or ragged K / V on rows that list them"
+                )
+            if ragged_kv:
+                reason = _th_scales_follow_ragged_kv(facts)
+                if reason is not None:
+                    return reason
+                if not getattr(cudnn._pybind_module._SdpaThdBinder, "supports_ragged_kv_scale_th", False):
+                    return "per-(token, KV head) descale_k / descale_v over ragged K / V require the matching native cuDNN Frontend extension"
             if facts.shape_overrides:
                 return "per-(token, KV head) descale_k / descale_v bind at the graph's declared geometry (no shape / stride overrides)"
             if facts.device_cc not in ((9, 0), (10, 0), (10, 3)):
@@ -3752,6 +3782,7 @@ def _sm100_d192_half_specs():
         sched_policies_by_d_shape=(),
         # FP8 K/V descales: the epilogue's O scale and the host constant of the scores (the batch-invariant row inherits).
         kv_descales=frozenset({"tensor", "token_head"}),
+        ragged_kv_descales=frozenset({"token_head"}),
         nvfp4_kv_d_shapes=frozenset({(128, 128)}),
         # The gather stage (TMA_GATHER) loads pages smaller than one TMA box; the contract keeps it to its D128 tile.
         small_pages=frozenset({1, 2, 4}),
@@ -4902,6 +4933,8 @@ def _sm100_small_fp8_specs():
         sched_policies=frozenset({SCHED_NATURAL}),
         out_dtypes=frozenset({cudnn.data_type.HALF, cudnn.data_type.BFLOAT16, cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2}),
         o_block_scales=frozenset({0}),
+        # CLUSTER_K_REDUCE: the in-launch split reduction (contract.cluster_reduce_decline is its domain).
+        cluster_reduces=frozenset({False, True}),
     )
     return tuple(
         EngineSpec(caps.implementation, caps, partial(lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs))
@@ -6013,6 +6046,8 @@ def lower_dsl_prefill(
     # The immutable implementation selection is attached before support or
     # compilation; the shared host code consumes it without choosing again.
     api._selected_kernel = selected_kernel
+    # Per-key K / V scales are bound by the graph's side-scale binding; the SM90 stand-alone execute() has no operand for them.
+    api._graph_binds_kv_scale_th = bool(facts.kv_descale_token_head)
     if facts.thd and lowering_row_name == "sdpa_fwd_prefill_sm80":
         # Graph carriers expose raw storage; the declaration owns the sink's
         # head pitch, independently of the carrier's observed dimensions.
@@ -6608,7 +6643,7 @@ def lower_dsl_prefill(
         kv_block_scales = (
             KvBlockScales(facts.kv_block_descale_k_t, facts.kv_block_descale_v_t)
             if facts.kv_block_descale_k_t is not None
-            else KvBlockScales(facts.kv_descale_k_t, facts.kv_descale_v_t, per_key=True) if facts.kv_descale_token_head else None
+            else KvBlockScales(facts.kv_descale_k_t, facts.kv_descale_v_t, per_key=True, kv=(facts.k_t, facts.v_t)) if facts.kv_descale_token_head else None
         )
         if facts.thd and getattr(api, "_thd_spec", None) is not None:
             # The selected adapter has built a THD launch. Its concrete LSE
@@ -6981,6 +7016,7 @@ def _sm90_specs():
         mixed_fp8_kv_d_shapes=frozenset({(64, 64), (128, 128)}),
         nvfp4_kv_d_shapes=frozenset({(64, 64), (128, 128)}),
         kv_descales=frozenset({"tensor", "token_head"}),
+        ragged_kv_descales=frozenset({"token_head"}),
     )
     specs.append(
         EngineSpec(_sm90_bi_owner.NAME, bi, partial(_sm90_bi_owner.lower, lower_impl=partial(lower_dsl_prefill, api_type=_SM90), knob_type=SdpaFwdKnobs))

@@ -2959,9 +2959,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 not getattr(_pybind_module._SdpaDenseBinder, "supports_kv_scale_th", False),
                 "per-key K / V scales require the matching native cuDNN Frontend extension",
             )
+            ragged_th = getattr(_pybind_module._SdpaThdBinder, "supports_ragged_kv_scale_th", False)
             self._not_implemented_error_if(
-                major != 10 or self._device_cc == (10, 7) or ((self.thd or self.cu_seq_kv_lens) and not self.paged),
-                "per-key K / V scales serve SM100/SM103 dense K/V with dense Q, or paged K/V (no ragged K/V addressing)",
+                major != 10 or self._device_cc == (10, 7) or (not self.paged and ((self.thd and not ragged_th) or (self.cu_seq_kv_lens and not self.thd))),
+                "per-key K / V scales serve SM100/SM103 dense K/V with dense Q, paged K/V, or ragged K/V with ragged Q",
             )
         if self._nvfp4_kv:
             from cudnn import _pybind_module
@@ -2995,7 +2996,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             f"decode_q_tile_max={self.decode_q_tile_max} caps the Rubin (cc 10.7) d256 decode route's width table; this plan lowers for "
             f"cc {major}.{minor}, whose decode tile has one routed width",
         )
-        # The split combine's programmatic-dependent-launch form is wired on its sink-free dense half entries only (the sink entries
+        # The split combine's programmatic-dependent-launch form is wired on its sink-free dense entries only (the sink entries
         # carry no use_pdl): a split plan with an attention sink declares use_pdl=False -- refused HERE, before any entry is compiled,
         # on every arch line (the same knob combination compile_ptr refuses; this is the typed decline a ranked plan must see).
         self._not_implemented_error_if(
@@ -4302,9 +4303,28 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab.contract import cluster_reduce_decline
         from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q import contract as single_q
 
+        from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_swap_ab import contract as fp8_swap_ab
+
         selected = getattr(self, "_selected_kernel", None)
         tile = 0 if (self._fp8 or self._low_bit_kv or self._device_cc == (10, 7)) else self._decode_q_tile()
-        if selected is not None and getattr(selected, "implementation", None) == single_q.NAME:
+        if selected is not None and getattr(selected, "implementation", None) == fp8_swap_ab.NAME:
+            reason = fp8_swap_ab.cluster_reduce_decline(
+                device_cc=self._device_cc,
+                d_shape=self.flavor,
+                split_kv=self.split_kv,
+                q_rows=int(self.s_q_max) * ((int(self.h_q) // int(self.h_kv)) if self.pack_gqa else 1),
+                live_columns=int(selected.live_columns),
+                d_v=int(self.head_dim_v),
+                thd=self.thd,
+                has_sink=self.has_sink,
+                stats_log2=self.stats_log2,
+                half_o=self._o_dtype() in (torch.float16, torch.bfloat16),
+                has_amax=self.has_amax_o,
+                use_pdl=self.use_pdl,
+            )
+            if reason is None and not getattr(_pybind_module._SdpaDenseBinder, "supports_fused_split_fp8", False):
+                return "CLUSTER_K_REDUCE=1 on an FP8 plan needs the native binder that binds its scalar scales into the reduced launch; rebuild the extension"
+        elif selected is not None and getattr(selected, "implementation", None) == single_q.NAME:
             reason = single_q.cluster_reduce_decline(
                 device_cc=self._device_cc,
                 d_flavor=selected.d_flavor,
@@ -6438,6 +6458,11 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             self._not_implemented_error_if(True, f"SM90 SDPA: {_sm90_d128_decline(d_qk, d_v, declared)}")
         tile_m, tile_n = _sm90_flavor_tiles(self.flavor)
 
+        ragged_th = False
+        if self.kv_scale_th and self.thd and not self.paged:
+            from cudnn import _pybind_module
+
+            ragged_th = getattr(_pybind_module._SdpaThdBinder, "supports_ragged_kv_scale_th", False)
         nvfp4_binder = False
         if self._nvfp4_kv:
             from cudnn import _pybind_module
@@ -6506,8 +6531,12 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             ),
             (self.o_scale and not (self._mixed_fp8_kv or self._nvfp4_kv), "o_scale (descale_v) without FP8 or NVFP4 K/V"),
             (
-                self.kv_scale_th and (not self._mixed_fp8_kv or self.o_scale or (self.thd and not self.paged)),
-                "per-key K / V scales outside FP8 K/V over dense or paged K/V (no ragged K/V addressing, no per-tensor descale_v)",
+                self.kv_scale_th and (not self._mixed_fp8_kv or self.o_scale or (self.thd and not self.paged and not ragged_th)),
+                "per-key K / V scales outside FP8 K/V over dense, paged or ragged K/V (no per-tensor descale_v)",
+            ),
+            (
+                self.kv_scale_th and not getattr(self, "_graph_binds_kv_scale_th", False),
+                "per-key K / V scales outside the graph API (execute() binds no per-key scales)",
             ),
             (self.kv_mask_desc is not None, "a per-key kv_mask"),
             (

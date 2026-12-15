@@ -15,7 +15,7 @@ from cudnn.deepseek_sparse_attention.utils.runtime import (
     resolve_stream,
 )
 from cudnn.deepseek_sparse_attention.utils.tensor_conversion import to_cute_tensor
-from cudnn.frost.buffers import memset_zero_async
+from cudnn.frost.buffers import fill_word_strided_async, memset_zero_async
 
 from .dsa_bwd_sm90 import (
     _FlashAttentionDSABackwardDSinkSm90,
@@ -25,10 +25,8 @@ from .dsa_bwd_sm90 import (
     _FlashAttentionDSABackwardPreprocessSm90,
 )
 from ._sm90_relay import (
-    SM90_CONFLICT_RANK_RELAY_PHASES,
     SM90_DEFAULT_DETERMINISTIC_RELAY_CLUSTER_SIZE,
     normalize_sm90_relay_cluster_size,
-    sm90_conflict_rank_relay_phases,
     sm90_deterministic_relay_layout,
     sm90_deterministic_relay_indexing_error,
     sm90_physical_relay_cluster_size,
@@ -71,7 +69,6 @@ class _Sm90MainCompileKey(NamedTuple):
     relay_cluster_size: int
     physical_relay_cluster_size: int
     q_wave_ctas: int
-    conflict_rank_phases: int
     padded_head_dim: int
 
 
@@ -149,7 +146,6 @@ def flash_attn_bwd_sm90(
     cli_target: Optional[torch.Tensor] = None,
     cli_target_head_count: int = 0,
     physical_relay_cluster_size: Optional[int] = None,
-    conflict_rank_phases: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """FlashAttention (DSA) Backward Pass for Hopper (SM90), with K=V.
 
@@ -187,10 +183,6 @@ def flash_attn_bwd_sm90(
         physical_relay_cluster_size: Preselected physical C4/C8/C16 launch
             width. ``None`` queries the current device before compilation.
             Prepared plans pass their cached support-check result here.
-        conflict_rank_phases: Preselected power-of-two phase count for
-            cooperative conflict-rank launches. ``None`` selects phases whose
-            CTA count fits at one CTA per device SM. Prepared plans cache the
-            result before execution.
 
     Returns:
         (dq, dkv, d_sink) -- flat layout gradients
@@ -255,13 +247,7 @@ def flash_attn_bwd_sm90(
         conflict_rank = deterministic_dkv_mode == "records"
         if conflict_rank:
             physical_relay_cluster_size = 1
-            if conflict_rank_phases is None:
-                sm_count = torch.cuda.get_device_properties(q.device).multi_processor_count
-                conflict_rank_phases = sm90_conflict_rank_relay_phases(sm_count)
-            if conflict_rank_phases not in SM90_CONFLICT_RANK_RELAY_PHASES:
-                raise ValueError(f"conflict_rank_phases must be one of {SM90_CONFLICT_RANK_RELAY_PHASES}, " f"got {conflict_rank_phases!r}")
         else:
-            conflict_rank_phases = 1
             if physical_relay_cluster_size is None:
                 physical_relay_cluster_size = sm90_physical_relay_cluster_size(relay_cluster_size, q.device)
             if (
@@ -285,7 +271,6 @@ def flash_attn_bwd_sm90(
         conflict_rank = False
         relay_cluster_size = 1
         physical_relay_cluster_size = 1
-        conflict_rank_phases = 1
         physical_plane_elems = seqlen_k_rounded * head_dim_rounded
         num_relay_waves = 1
         num_head_tiles = 1
@@ -322,7 +307,12 @@ def flash_attn_bwd_sm90(
         memset_zero_async(cli_target.data_ptr(), cli_target.numel() * cli_target.element_size(), int(current_stream))
     # Deterministic planes include trailing packed relay masks. The mask
     # builder and main kernel share them only through the caller workspace.
-    memset_zero_async(dkv_accum.data_ptr(), dkv_accum.numel() * dkv_accum.element_size(), int(current_stream))
+    if conflict_rank and sort_rows:
+        # Each plane's first writer of a row stores it, and the postprocess skips planes a row's writers never reached.
+        tails = dkv_accum[0, :, seqlen_k_rounded * head_dim_rounded :]
+        fill_word_strided_async(tails.data_ptr(), tails.shape, tails.stride(), tails.element_size(), 0, int(current_stream))
+    else:
+        memset_zero_async(dkv_accum.data_ptr(), dkv_accum.numel() * dkv_accum.element_size(), int(current_stream))
     if not deterministic:
         memset_zero_async(d_sink.data_ptr(), d_sink.numel() * d_sink.element_size(), int(current_stream))
 
@@ -495,7 +485,6 @@ def flash_attn_bwd_sm90(
         relay_cluster_size,
         physical_relay_cluster_size,
         _DETERMINISTIC_Q_WAVE_CTAS if deterministic else 1,
-        conflict_rank_phases,
         head_dim_rounded if deterministic else 0,
     )
     if compile_key not in flash_attn_bwd_sm90.compile_cache:
@@ -532,7 +521,6 @@ def flash_attn_bwd_sm90(
             padded_head_dim=head_dim_rounded if deterministic else 0,
             emit_cli_target=cli_target is not None,
             physical_relay_cluster_size=physical_relay_cluster_size,
-            conflict_rank_phases=conflict_rank_phases,
         )
         flash_attn_bwd_sm90.compile_cache[compile_key] = cute.compile(
             fa_bwd_obj,
@@ -585,6 +573,7 @@ def flash_attn_bwd_sm90(
         num_threads_post,
         N_hdim_chunks,
         num_dkv_shards,
+        conflict_rank,
     )
     if compile_key_post not in flash_attn_bwd_sm90.compile_cache_post:
         dkv_accum_tensor = to_cute_tensor(dkv_accum, fully_dynamic=True)
@@ -598,11 +587,14 @@ def flash_attn_bwd_sm90(
             num_threads=num_threads_post,
             N_hdim_chunks=N_hdim_chunks,
             num_dkv_shards=num_dkv_shards,
+            conflict_rank=conflict_rank,
         )
         flash_attn_bwd_sm90.compile_cache_post[compile_key_post] = cute.compile(
             postprocess,
             dkv_accum_tensor,
             dkv_tensor,
+            cutlass.Int32(0),
+            cutlass.Int32(0),
             cutlass.Int32(0),
             current_stream,
             options="--enable-tvm-ffi",
@@ -611,6 +603,8 @@ def flash_attn_bwd_sm90(
         dkv_accum,
         dkv4,
         seqlen_k,
+        num_relay_waves,
+        seqlen_k_rounded,
         current_stream,
     )
 

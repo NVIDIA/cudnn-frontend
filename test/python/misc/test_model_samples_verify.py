@@ -131,7 +131,7 @@ def _pair(sequences, tokens, steps=32, page=None):
 
 
 def _plan(sequences=1, tokens=1, stack="native", cc=(10, 0), sms=148, model=None, max_model_len=2051):
-    """A plan on stated device facts for a run of the maximum length ``max_model_len`` (the scripts' default)."""
+    """A plan on stated device facts for a run of the maximum length ``max_model_len`` (the program's default)."""
     from model_samples import blocks
     from model_samples.qwen_dense import QwenDense
 

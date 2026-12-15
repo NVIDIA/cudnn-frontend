@@ -18,6 +18,17 @@ CUTILE_MIN_CUDART = 13030
 CUTILE_MAX_D_QK = 256
 
 
+def require_tileiras(engine: str) -> None:
+    """Decline without the tileiras compiler. cuda.tile looks for it only when the first kernel compiles, so the
+    support check and the build of a replayed plan run the same (cached) lookup."""
+    from cuda.tile._compile import _find_compiler_bin
+
+    try:
+        _find_compiler_bin()
+    except FileNotFoundError as exc:
+        raise NotImplementedError(f"{engine} requires the tileiras compiler: {exc}") from exc
+
+
 def cutile_la_gate(engine: str, facts, op: str, dg_want) -> None:
     """The cuTile LA engines' shared check_support core: the analyzer record,
     the runtime environment, and the gates common to both kernel modules.
@@ -43,6 +54,7 @@ def cutile_la_gate(engine: str, facts, op: str, dg_want) -> None:
         raise NotImplementedError(f"{engine}: cudaRuntimeGetVersion failed ({err})")
     if cudart_version < CUTILE_MIN_CUDART:
         raise NotImplementedError(f"{engine} requires CUDA 13.3+ (found {cudart_version})")
+    require_tileiras(engine)
     if facts.checkpoint_every_n_tokens > 0 or facts.wants_state_checkpoints:
         raise NotImplementedError(f"{engine}: per-chunk state_checkpoints output is not supported")
     if facts.has_state_indices:
