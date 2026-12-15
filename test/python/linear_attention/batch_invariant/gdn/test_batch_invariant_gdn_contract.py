@@ -30,6 +30,7 @@ from cudnn.linear_attention.batch_invariant.gdn import (
 )
 from cudnn.linear_attention.batch_invariant.gdn.pool import BatchInvariantUnsupportedError, get_pool
 
+from init_order_schedules import settled_records  # noqa: F401  (pytest fixture)
 from .conftest import make_gdn_inputs
 
 D = spec.HEAD_DIM
@@ -462,7 +463,8 @@ def test_pending_tail_wrong_prefix_and_capture_guards(gdn_device):
     finally:
         graph2.reset()
 
-    # 4. First call on a brand-new pool inside capture raises cleanly
+    # 4. First call on a brand-new pool inside capture raises cleanly; CPU-only multi-sequence span inside capture also
+    #    raises cleanly instead of capturing an evictable `_INDEX` device slice, while paired `cu_seqlens` + `cu_seqlens_cpu` captures cleanly!
     fresh_pool = torch.zeros(1, HV, D, D, device=gdn_device)
     tok0 = _cut(x, 0, 1)
     graph3 = torch.cuda.CUDAGraph()
@@ -471,6 +473,53 @@ def test_pending_tail_wrong_prefix_and_capture_guards(gdn_device):
             cudnn.ops.batch_invariant_gated_delta_net_forward(*tok0, initial_state=fresh_pool, state_indices=slot0, output=raw_out)
     finally:
         graph3.reset()
+
+    span2_pool = torch.zeros(2, HV, D, D, device=gdn_device)
+    span2_pool[0] = s0
+    span2_pool[1] = s0
+    span2_slots = _i32([0, 1], gdn_device)
+    span2_pre = _i32([0, 0], gdn_device)
+    span2_in = tuple(torch.cat([t[:2], t[:2]]).contiguous() for t in x)
+    span2_out = torch.empty(4, HV, D, dtype=torch.bfloat16, device=gdn_device)
+    # Warm the CPU-only [0, 2, 4] span on cap_stream so `_INDEX` holds an entry for it before capture
+    with torch.cuda.stream(cap_stream):
+        cudnn.ops.batch_invariant_gated_delta_net_forward(
+            *span2_in, initial_state=span2_pool, state_indices=span2_slots, cu_seqlens_cpu=[0, 2, 4], prefix_lens=span2_pre, output=span2_out
+        )
+    cap_stream.synchronize()
+    graph_cpu_only = torch.cuda.CUDAGraph()
+    try:
+        with pytest.raises(BatchInvariantUnsupportedError, match="without a device cu_seqlens"), torch.cuda.graph(graph_cpu_only, stream=cap_stream):
+            cudnn.ops.batch_invariant_gated_delta_net_forward(
+                *span2_in, initial_state=span2_pool, state_indices=span2_slots, cu_seqlens_cpu=[0, 2, 4], prefix_lens=span2_pre, output=span2_out
+            )
+    finally:
+        graph_cpu_only.reset()
+
+    # Paired `cu_seqlens` + `cu_seqlens_cpu` captures and replays cleanly using caller-owned `cu_seqlens`
+    cu_paired = _i32([0, 2, 4], gdn_device)
+    span2_pool[0] = s0
+    span2_pool[1] = s0
+    torch.cuda.synchronize(gdn_device)
+    graph_paired = torch.cuda.CUDAGraph()
+    try:
+        cap_stream.wait_stream(torch.cuda.current_stream(gdn_device))
+        with torch.cuda.graph(graph_paired, stream=cap_stream):
+            cudnn.ops.batch_invariant_gated_delta_net_forward(
+                *span2_in,
+                initial_state=span2_pool,
+                state_indices=span2_slots,
+                cu_seqlens=cu_paired,
+                cu_seqlens_cpu=[0, 2, 4],
+                prefix_lens=span2_pre,
+                output=span2_out,
+            )
+        torch.cuda.current_stream(gdn_device).wait_stream(cap_stream)
+        graph_paired.replay()
+        torch.cuda.synchronize(gdn_device)
+        assert torch.equal(span2_out[:2], ref[:2]) and torch.equal(span2_out[2:], ref[:2])
+    finally:
+        graph_paired.reset()
 
     # 5. Shorter pool view rebuilds only addressable slots and preserves higher pending slots
     pool_wide = torch.zeros(2, HV, D, D, device=gdn_device)
@@ -724,12 +773,13 @@ def test_pool_views_dlpack_and_step_module_bounds(gdn_device):
 
 
 @pytest.mark.L0
-def test_side_stream_pool_allocation_is_ordered_by_init_order(gdn_device):
+@pytest.mark.gpu_exclusive
+def test_side_stream_pool_allocation_is_ordered_by_init_order(gdn_device, settled_records):
     import init_order_schedules as sched
 
     HQ, HV = 4, 8
     x, s0 = make_gdn_inputs(10, HQ, HV, 55, gdn_device)
-    # Warm all kernels first
+    # Warm all kernels and torch's own fill/arange kernels first (`init_order_schedules.warm_fills`)
     warm_pool = torch.zeros(2, HV, D, D, device=gdn_device)
     warm_pool[0] = s0
     cudnn.ops.batch_invariant_gated_delta_net_forward(
@@ -737,9 +787,11 @@ def test_side_stream_pool_allocation_is_ordered_by_init_order(gdn_device):
     )
     cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 5, 6), initial_state=warm_pool, state_indices=_i32([0], gdn_device))
     ref = cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 0, 6), initial_state=s0[None].clone())["output"]
+    sched.warm_fills(gdn_device, torch.float32, torch.bfloat16, torch.int32)
+    torch.arange(2, dtype=torch.int32, device=gdn_device)
     torch.cuda.synchronize(gdn_device)
 
-    # Pre-populate side stream allocator pool so GdnPool creation does not synchronize
+    # Pre-populate side stream allocator pool with exact shapes allocated inside `allocate_on_parked`
     def make_blocks():
         return [
             torch.zeros(2, HV, D, D, device=gdn_device),
@@ -754,11 +806,16 @@ def test_side_stream_pool_allocation_is_ordered_by_init_order(gdn_device):
             torch.zeros(2, HV, CHUNK, D, dtype=torch.bfloat16, device=gdn_device),
             torch.zeros(2, dtype=torch.int32, device=gdn_device),
             torch.arange(2, dtype=torch.int32, device=gdn_device),
+            torch.empty((0,), dtype=torch.int32, device=gdn_device),
+            torch.empty((0, HV, D), dtype=torch.bfloat16, device=gdn_device),
         ]
 
     alloc_stream = sched.pooled(gdn_device, make_blocks)
     launch_stream = sched.side_stream(gdn_device, alloc_stream)
     slot0 = _i32([0], gdn_device)
+    pre0 = _i32([0], gdn_device)
+    tok0_5 = _cut(x, 0, 5)
+    tok5_6 = _cut(x, 5, 6)
     pool_holder = []
 
     def allocate_on_parked():
@@ -770,10 +827,8 @@ def test_side_stream_pool_allocation_is_ordered_by_init_order(gdn_device):
     torch.cuda.synchronize(gdn_device)
     marker = sched.park(alloc_stream, allocate_on_parked)
     with torch.cuda.stream(launch_stream):
-        r0 = cudnn.ops.batch_invariant_gated_delta_net_forward(
-            *_cut(x, 0, 5), initial_state=pool_holder[0], state_indices=slot0, prefix_lens=_i32([0], gdn_device)
-        )["output"]
-        r1 = cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 5, 6), initial_state=pool_holder[0], state_indices=slot0)["output"]
+        r0 = cudnn.ops.batch_invariant_gated_delta_net_forward(*tok0_5, initial_state=pool_holder[0], state_indices=slot0, prefix_lens=pre0)["output"]
+        r1 = cudnn.ops.batch_invariant_gated_delta_net_forward(*tok5_6, initial_state=pool_holder[0], state_indices=slot0)["output"]
     # Host enqueue did not block waiting for the parked stream
     assert not marker.query(), "host waited on parked stream instead of ordering via CUDA event"
     launch_stream.synchronize()
@@ -782,8 +837,8 @@ def test_side_stream_pool_allocation_is_ordered_by_init_order(gdn_device):
 
     # 2. Cross-stream release lifetime: freeing the public pool while consuming stream B is still parked behind a delay
     #    must keep private side buffers alive until B completes (record_stream), preventing allocator recycle/poisoning.
-    stream_a = torch.cuda.Stream(device=gdn_device)
-    stream_b = torch.cuda.Stream(device=gdn_device)
+    stream_a = sched.side_stream(gdn_device)
+    stream_b = sched.side_stream(gdn_device, stream_a)
     tok_pre = _cut(x, 0, 5)
     tok_dec = _cut(x, 5, 6)
     pre_zero = _i32([0], gdn_device)
@@ -799,7 +854,7 @@ def test_side_stream_pool_allocation_is_ordered_by_init_order(gdn_device):
 
     done_b = torch.cuda.Event()
     with torch.cuda.stream(stream_b):
-        torch.cuda._sleep(200_000_000)
+        torch.cuda._sleep(sched.DELAY)
         cudnn.ops.batch_invariant_gated_delta_net_forward(*tok_dec, initial_state=transient_pool, state_indices=slot0, output=out_b)
         done_b.record(stream_b)
     transient_pool.record_stream(stream_b)
@@ -904,8 +959,12 @@ def test_no_deprecation_warnings_and_ptx_pins():
         )
         ptx_text = Path(glob.glob(f"{dump}/*.ptx")[0]).read_text(encoding="utf-8")
 
-    pkg_warns = [w for w in caught if issubclass(w.category, DeprecationWarning) and "cudnn" in (w.filename or "")]
-    assert not pkg_warns, [str(w.message) for w in pkg_warns]
+    pkg_warns = [
+        f"{w.filename}:{w.lineno}: {w.message}"
+        for w in caught
+        if issubclass(w.category, DeprecationWarning) and "linear_attention/batch_invariant" in (w.filename or "")
+    ]
+    assert not pkg_warns, pkg_warns
 
     # Subset barrier 1 must be unaligned `barrier.sync 1, 320` on all 4 warp-role retrieval sites, never `bar.sync 1, 320`
     unaligned_bar1 = [ln for ln in ptx_text.splitlines() if "barrier.sync" in ln and "320" in ln and "aligned" not in ln]

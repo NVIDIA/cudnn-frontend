@@ -105,12 +105,15 @@ from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream, mak
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
 from cudnn._cutlass_compat import (
+    AddressSpace,
     LayoutEnum,
     OperandMajorMode,
     SmemAllocator,
     TensorMapManager,
     TensorMapUpdateMode,
     TmemAllocator,
+    setmaxregister_decrease,
+    setmaxregister_increase,
 )
 from cudnn.frost.compiled_cache import compile_cached
 from cudnn.frost.device import compute_capability, device_context, multiprocessor_count, resolve_device
@@ -285,17 +288,8 @@ class GatedDeltaNetChunkedKernel:
         self.load_gate_beta_warp_id = self.epilogue_warp_id
 
         # Give the MMA/TMA/gate/epilogue warps enough registers to keep their
-        # pipeline handles resident. Fund the increase from CG1 first while
-        # preserving the existing 64,512-register CTA budget.
-        self.num_regs_compute_group_0 = 224
-        self.num_regs_compute_group_1 = 256
-        self.num_regs_other = 24
-        if not self.use_initial_state:
-            # The peeled zero-state MMA carries more pipeline cursors.  Transfer
-            # twenty-four registers from each CG1 warp to each lightweight warp while
-            # retaining the same 64,512-register CTA allocation.
-            self.num_regs_compute_group_1 = 232
-            self.num_regs_other = 48
+        # pipeline handles resident while preserving the 64,512-register CTA budget.
+        self.num_regs_compute_group_0, self.num_regs_compute_group_1, self.num_regs_other = self._register_budget()
 
         self.threads_per_cta = 32 * (
             len(
@@ -315,7 +309,7 @@ class GatedDeltaNetChunkedKernel:
         self.cta_group = tcgen05.CtaGroup.TWO if self.use_2cta_instrs else tcgen05.CtaGroup.ONE
         self.occupancy = 1
         self.threads_per_warp = 32
-        self.tmem_alloc_cols = cute.arch.get_max_tmem_alloc_cols(self.arch)
+        self.tmem_alloc_cols = self._default_tmem_alloc_cols()
 
         # ------------------------------------------------------------------
         # Named barriers - only TmemAllocator requires a NamedBarrier;
@@ -348,6 +342,14 @@ class GatedDeltaNetChunkedKernel:
             barrier_id=4,
             num_threads=self.threads_per_warp * len(self.compute_group_1_warp_ids),
         )
+
+    def _register_budget(self) -> Tuple[int, int, int]:
+        if not self.use_initial_state:
+            return (224, 232, 48)
+        return (224, 256, 24)
+
+    def _default_tmem_alloc_cols(self) -> int:
+        return cute.arch.get_max_tmem_alloc_cols(self.arch)
 
     def _setup_attributes(self):
         # ------------------------------------------------------------------
@@ -1200,7 +1202,7 @@ class GatedDeltaNetChunkedKernel:
         # COMPUTE WARP GROUP 0 (warps 0-3)
         # ==============================================================
         if warp_idx >= self.compute_group_0_warp_ids[0] and warp_idx <= self.compute_group_0_warp_ids[-1]:
-            cute.arch.setmaxregister_increase(self.num_regs_compute_group_0)
+            setmaxregister_increase(self.num_regs_compute_group_0)
             named_barrier_sync_unaligned(self.tmem_alloc_barrier.barrier_id, self.tmem_alloc_barrier.num_threads)
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
 
@@ -1259,7 +1261,7 @@ class GatedDeltaNetChunkedKernel:
         # COMPUTE WARP GROUP 1 (warps 4-7)
         # ==============================================================
         if warp_idx >= self.compute_group_1_warp_ids[0] and warp_idx <= self.compute_group_1_warp_ids[-1]:
-            cute.arch.setmaxregister_increase(self.num_regs_compute_group_1)
+            setmaxregister_increase(self.num_regs_compute_group_1)
             # Total TMEM columns: state + q_state_acc + shared_acc + input staging.
             tmem.allocate(self.tmem_alloc_cols)
             named_barrier_sync_unaligned(self.tmem_alloc_barrier.barrier_id, self.tmem_alloc_barrier.num_threads)
@@ -1417,7 +1419,7 @@ class GatedDeltaNetChunkedKernel:
         # CG0 MMA ISSUER (warp 8: KK/QK)
         # ==============================================================
         elif warp_idx == self.mma_warp_id:
-            cute.arch.setmaxregister_decrease(self.num_regs_other)
+            setmaxregister_decrease(self.num_regs_other)
             named_barrier_sync_unaligned(self.tmem_alloc_barrier.barrier_id, self.tmem_alloc_barrier.num_threads)
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             scheduler = GDNTileScheduler.create(scheduler_params, (bidx, bidy, bidz), grid_dim)
@@ -1429,7 +1431,7 @@ class GatedDeltaNetChunkedKernel:
                 if cutlass.const_expr(self.use_prefix_lens):
                     seqlen_b += self._lead_rows(mPrefix_lens, batch_idx, seqlen_b)
                 num_pairs_b = cute.ceil_div(seqlen_b, self.b_t * 2)
-                for _pair_idx in cutlass.range(num_pairs_b):
+                for _ in cutlass.range(num_pairs_b):
                     (
                         cg0_shared_acc_producer,
                         load_k_consumer,
@@ -1453,7 +1455,7 @@ class GatedDeltaNetChunkedKernel:
         # CG1 MMA ISSUER (warp 10: KS/QS/NV/QKV/KV)
         # ==============================================================
         elif warp_idx == self.mma_cg1_warp_id:
-            cute.arch.setmaxregister_decrease(self.num_regs_other)
+            setmaxregister_decrease(self.num_regs_other)
             named_barrier_sync_unaligned(self.tmem_alloc_barrier.barrier_id, self.tmem_alloc_barrier.num_threads)
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             scheduler = GDNTileScheduler.create(scheduler_params, (bidx, bidy, bidz), grid_dim)
@@ -1562,7 +1564,7 @@ class GatedDeltaNetChunkedKernel:
         # TMA LOAD WARP (warp 9)
         # ==============================================================
         elif warp_idx == self.tma_qkv_warp_id:
-            cute.arch.setmaxregister_decrease(self.num_regs_other)
+            setmaxregister_decrease(self.num_regs_other)
             scheduler = GDNTileScheduler.create(scheduler_params, (bidx, bidy, bidz), grid_dim)
             work = scheduler.initial_work_tile_info()
 
@@ -1707,7 +1709,7 @@ class GatedDeltaNetChunkedKernel:
         # EPILOGUE WARP (warp 11)
         # ==============================================================
         if warp_idx == self.epilogue_warp_id:
-            cute.arch.setmaxregister_decrease(self.num_regs_other)
+            setmaxregister_decrease(self.num_regs_other)
             scheduler = GDNTileScheduler.create(scheduler_params, (bidx, bidy, bidz), grid_dim)
             work = scheduler.initial_work_tile_info()
 
@@ -1943,7 +1945,7 @@ class GatedDeltaNetChunkedKernel:
             tKgK[(None, 0, 0)],
             tKsK[(None, k_handle.index)],
             tma_bar_ptr=k_handle.barrier,
-            tma_desc_ptr=tensormap_manager.get_tensormap_ptr(tensormap_k_ptr, cute.AddressSpace.generic),
+            tma_desc_ptr=tensormap_manager.get_tensormap_ptr(tensormap_k_ptr, AddressSpace.generic),
         )
 
         # ------------------------------------------------------------------
@@ -1968,7 +1970,7 @@ class GatedDeltaNetChunkedKernel:
             tQgQ[(None, 0, 0)],
             tQsQ[(None, q_handle.index)],
             tma_bar_ptr=q_handle.barrier,
-            tma_desc_ptr=tensormap_manager.get_tensormap_ptr(tensormap_q_ptr, cute.AddressSpace.generic),
+            tma_desc_ptr=tensormap_manager.get_tensormap_ptr(tensormap_q_ptr, AddressSpace.generic),
         )
 
         # ------------------------------------------------------------------
@@ -1993,7 +1995,7 @@ class GatedDeltaNetChunkedKernel:
             tVgV[(None, 0, 0)],
             tVsV[(None, v_handle.index)],
             tma_bar_ptr=v_handle.barrier,
-            tma_desc_ptr=tensormap_manager.get_tensormap_ptr(tensormap_v_ptr, cute.AddressSpace.generic),
+            tma_desc_ptr=tensormap_manager.get_tensormap_ptr(tensormap_v_ptr, AddressSpace.generic),
         )
 
         return load_q_producer, load_k_producer, load_v_producer
@@ -2024,6 +2026,7 @@ class GatedDeltaNetChunkedKernel:
         gate, beta = gmem_args
         sCumsumlog, sCumprod, sBeta = smem_args
         load_gate_producer, load_beta_producer = pipeline_args
+        batch_start = cutlass.Int32(0)
         if cutlass.const_expr(self.use_prefix_lens):
             chunk_offset, head_idx, is_last_tile, batch_end, batch_start = work_args
         else:
@@ -2084,8 +2087,8 @@ class GatedDeltaNetChunkedKernel:
 
         # --- Gate load ---
         # Load into scalar temporaries and select in 32-bit registers: writing into a
-        # 2-element RMEM vector across predicated branches lowers to `mov.b64 {r0, _}, rd`,
-        # which CUDA 12.9 ptxas mis-compiles across reconvergent basic blocks.
+        # 2-element RMEM vector across predicated branches lowers to a 64-bit partial
+        # move that CUDA 12.9 ptxas schedules differently across convergent blocks.
         g_col0 = cutlass.Float32(1.0)
         g_col1 = cutlass.Float32(1.0)
         if is_last_tile:
@@ -4275,7 +4278,7 @@ class GatedDeltaNetChunkedKernel:
             tma_o.atom,
             tOsO[(None, o_handle.index)],
             tOgO[(None, 0, 0)],
-            tma_desc_ptr=tensormap_manager.get_tensormap_ptr(tensormap_o_ptr, cute.AddressSpace.generic),
+            tma_desc_ptr=tensormap_manager.get_tensormap_ptr(tensormap_o_ptr, AddressSpace.generic),
         )
 
         # Wait for the store to complete before releasing the SMEM slot
@@ -4390,12 +4393,15 @@ class Sm107GatedDeltaNetChunkedKernel(GatedDeltaNetChunkedKernel):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.tmem_alloc_cols = 512
-        if not self.use_initial_state:
-            self.num_regs_compute_group_0 = 208
-            self.num_regs_compute_group_1 = 256
-            self.num_regs_other = 40
         assert self.num_regs_compute_group_0 + self.num_regs_compute_group_1 + self.num_regs_other <= 504, "register budget above 504 hangs the CTA on SM107"
+
+    def _register_budget(self) -> Tuple[int, int, int]:
+        if not self.use_initial_state:
+            return (208, 256, 40)
+        return (224, 256, 24)
+
+    def _default_tmem_alloc_cols(self) -> int:
+        return 512
 
     @cute.jit
     def _scale_convert_shared_acc_fragment(self, frag, tGr, scalar, out_frag, out_dtype, sub):
@@ -4686,16 +4692,15 @@ def run_chunked_prefill_bt64(
         store_final_state = output_state is not None
         enable_checkpoints = checkpoint_every_n_tokens > 0
         use_state_indices = state_indices is not None
-        slot_call = not (output_state_indices is None and checkpoint_state_indices is None and prefix_lens is None)
-        store_align = (
-            _state_align(
+        if output_state_indices is None and checkpoint_state_indices is None and prefix_lens is None:
+            store_align = 16
+            load_align = 16
+        else:
+            store_align = _state_align(
                 output_state if store_final_state else None,
                 output_checkpoints if enable_checkpoints else None,
             )
-            if slot_call
-            else 16
-        )
-        load_align = _state_align(initial_state) if slot_call and kernel_variant != "sm107" else 16
+            load_align = _state_align(initial_state) if kernel_variant != "sm107" else 16
 
         if checkpoint_state_indices is not None:
             pools = (initial_state, output_state, output_checkpoints)

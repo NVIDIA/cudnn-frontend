@@ -482,6 +482,12 @@ def batch_invariant_gated_delta_net_forward(
             starts, ends = empty_cu, empty_cu
         elif cu_seqlens is not None:
             starts, ends = cu_seqlens[:-1], cu_seqlens[1:]
+        elif capturing(dev):
+            raise unsupported(
+                CLASS,
+                "a multi-sequence span inside a CUDA graph capture without a device cu_seqlens tensor",
+                "a preallocated device cu_seqlens tensor",
+            )
         else:
             (cu_dev,) = index_tensors("cu", cpu_offs, dev, lambda: (cpu_offs,))
             starts, ends = cu_dev[:-1], cu_dev[1:]

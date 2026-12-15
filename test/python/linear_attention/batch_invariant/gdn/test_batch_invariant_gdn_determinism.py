@@ -506,11 +506,12 @@ def test_cuda_graph_capture_allocates_nothing_and_never_synchronizes(gdn_device,
         torch.cuda.synchronize(gdn_device)
 
         alloc_before = torch.cuda.memory_stats(gdn_device)["allocation.all.allocated"]
+        prev_sync = torch.cuda.get_sync_debug_mode()
         torch.cuda.set_sync_debug_mode("error")
         try:
             run_step()
         finally:
-            torch.cuda.set_sync_debug_mode("default")
+            torch.cuda.set_sync_debug_mode(prev_sync)
         assert torch.cuda.memory_stats(gdn_device)["allocation.all.allocated"] == alloc_before
 
         # Reset pool and step 0 cleanly, then capture on an explicit non-default stream
@@ -531,11 +532,12 @@ def test_cuda_graph_capture_allocates_nothing_and_never_synchronizes(gdn_device,
             load(1)
             cap_stream.wait_stream(torch.cuda.current_stream(gdn_device))
             with torch.cuda.graph(graph, stream=cap_stream):
+                prev_sync = torch.cuda.get_sync_debug_mode()
                 torch.cuda.set_sync_debug_mode("error")
                 try:
                     run_step()
                 finally:
-                    torch.cuda.set_sync_debug_mode("default")
+                    torch.cuda.set_sync_debug_mode(prev_sync)
             torch.cuda.current_stream(gdn_device).wait_stream(cap_stream)
             for c in range(1, calls):
                 load(c)
@@ -563,11 +565,12 @@ def test_cuda_graph_capture_allocates_nothing_and_never_synchronizes(gdn_device,
 
         # Warm decode with omitted state_indices allocates 0 bytes and never syncs
         alloc0 = torch.cuda.memory_stats(gdn_device)["allocation.all.allocated"]
+        prev_sync = torch.cuda.get_sync_debug_mode()
         torch.cuda.set_sync_debug_mode("error")
         try:
             cudnn.ops.batch_invariant_gated_delta_net_forward(*tok1, initial_state=pool, output=out1)
         finally:
-            torch.cuda.set_sync_debug_mode("default")
+            torch.cuda.set_sync_debug_mode(prev_sync)
         assert torch.cuda.memory_stats(gdn_device)["allocation.all.allocated"] == alloc0
 
         # Now capture a 2-token span with NO prefix_lens, NO state_indices, NO cu_seqlens on the decode-warmed pool!
@@ -581,11 +584,12 @@ def test_cuda_graph_capture_allocates_nothing_and_never_synchronizes(gdn_device,
             cap_stream.wait_stream(torch.cuda.current_stream(gdn_device))
             alloc_cap = torch.cuda.memory_stats(gdn_device)["allocation.all.allocated"]
             with torch.cuda.graph(graph, stream=cap_stream):
+                prev_sync = torch.cuda.get_sync_debug_mode()
                 torch.cuda.set_sync_debug_mode("error")
                 try:
                     cudnn.ops.batch_invariant_gated_delta_net_forward(*tok2, initial_state=pool, output=out2)
                 finally:
-                    torch.cuda.set_sync_debug_mode("default")
+                    torch.cuda.set_sync_debug_mode(prev_sync)
             assert torch.cuda.memory_stats(gdn_device)["allocation.all.allocated"] == alloc_cap
             torch.cuda.current_stream(gdn_device).wait_stream(cap_stream)
             graph.replay()
@@ -611,11 +615,12 @@ def test_cuda_graph_capture_allocates_nothing_and_never_synchronizes(gdn_device,
     torch.cuda.synchronize(gdn_device)
 
     alloc0 = torch.cuda.memory_stats(gdn_device)["allocation.all.allocated"]
+    prev_sync = torch.cuda.get_sync_debug_mode()
     torch.cuda.set_sync_debug_mode("error")
     try:
         cudnn.ops.batch_invariant_gated_delta_net_forward(*bufs, initial_state=pool, state_indices=slots, cu_seqlens=cu_i64, prefix_lens=pre_i64, output=out)
     finally:
-        torch.cuda.set_sync_debug_mode("default")
+        torch.cuda.set_sync_debug_mode(prev_sync)
     assert torch.cuda.memory_stats(gdn_device)["allocation.all.allocated"] == alloc0
 
     cap_stream = torch.cuda.Stream(device=gdn_device)
@@ -626,13 +631,14 @@ def test_cuda_graph_capture_allocates_nothing_and_never_synchronizes(gdn_device,
         pre_i64.fill_(T)
         cap_stream.wait_stream(torch.cuda.current_stream(gdn_device))
         with torch.cuda.graph(graph, stream=cap_stream):
+            prev_sync = torch.cuda.get_sync_debug_mode()
             torch.cuda.set_sync_debug_mode("error")
             try:
                 cudnn.ops.batch_invariant_gated_delta_net_forward(
                     *bufs, initial_state=pool, state_indices=slots, cu_seqlens=cu_i64, prefix_lens=pre_i64, output=out
                 )
             finally:
-                torch.cuda.set_sync_debug_mode("default")
+                torch.cuda.set_sync_debug_mode(prev_sync)
         torch.cuda.current_stream(gdn_device).wait_stream(cap_stream)
         graph.replay()
         assert_bitwise({"s0": out[:T], "s1": out[T:]}, {"s0": refs[0][T : 2 * T], "s1": refs[1][T : 2 * T]}, "int64 span replay")

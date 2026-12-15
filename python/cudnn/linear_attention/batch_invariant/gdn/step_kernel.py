@@ -515,7 +515,7 @@ def _step_kernel(
         Areg = _load_a(Ss + warp * (16 * SD * 2), lane)
         if cutlass.const_expr(not SPAN):
             # the warp's state rows are in registers: VKS (warps 0-3) or NV rows take their place;
-            # sync the warp for racecheck and anchor dst on Areg + Breg so every LDSM word is read before Ss refill (Rule 11).
+            # sync the warp for racecheck and anchor dst on Areg + Breg so every ldmatrix word is read before Ss refill (Rule 11).
             ptx.bar_warp_sync()
             src = _sel(warp < 4, Vpool, Npool)
             j0 = 16 * (warp & 3)
