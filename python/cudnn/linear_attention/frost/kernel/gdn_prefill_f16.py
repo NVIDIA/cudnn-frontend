@@ -698,6 +698,7 @@ def tmastg_warp(
     bars,
     rz,
     mSeqPlan=None,
+    late_words=None,
 ):
     """Epilogue warp role (warp 11): persistent scheduler loop issuing the
     per-chunk O and state-checkpoint TMA stores."""
@@ -751,6 +752,9 @@ def tmastg_warp(
         desc_o_slot = (desc_o_base + slot).tospace(cutlass.AddressSpace.generic)
         if elect_one:
             tma_tensormap_acquire(desc_o_slot)
+            if cutlass.const_expr(late_words is not None):
+                if batch_num_chunks > cutlass.Int32(cfg.expand_num):
+                    tma_tensormap_acquire((desc_o_base + slot + late_words).tospace(cutlass.AddressSpace.generic))
         if cutlass.const_expr(cfg.enable_checkpoints):
             desc_checkpoint_slot = (desc_checkpoint_base + slot).tospace(cutlass.AddressSpace.generic)
             if cutlass.const_expr(cfg.checkpoint_after_block):
@@ -794,9 +798,16 @@ def tmastg_warp(
                         tok_coord = (chunk_idx // cutlass.Int32(cfg.expand_num)) * cutlass.Int32(cfg.b_t)
                     o_slice = tma_slice_runtime_desc(desc_o_slot, v_offset, head_o, tok_coord)
                     if cutlass.const_expr(mSeqPlan is not None):
-                        tma_store_tile(
-                            sO_tma[o_idx].shifted(cutlass.Int32(mSeqPlan[batch_idx, SEQ_PLAN_SKIP]) * cutlass.Int32(box_elems)), o_slice, acquire=False
-                        )
+                        # the first block's box starts behind its skipped tokens; a later block stores whole through the late map
+                        o_tokens = cutlass.Int32(mSeqPlan[batch_idx, SEQ_PLAN_SKIP])
+                        o_skip = o_tokens * cutlass.Int32(box_elems)
+                        if cutlass.const_expr(late_words is not None):
+                            o_late = chunk_idx >= cutlass.Int32(cfg.expand_num)
+                            o_below = o_tokens if o_late else cutlass.Int32(0)
+                            o_skip = cutlass.Int32(0) if o_late else o_skip
+                            desc_o_chunk = (desc_o_base + slot + (late_words if o_late else cutlass.Int32(0))).tospace(cutlass.AddressSpace.generic)
+                            o_slice = tma_slice_runtime_desc(desc_o_chunk, v_offset, head_o, tok_coord - o_below)
+                        tma_store_tile(sO_tma[o_idx].shifted(o_skip), o_slice, acquire=False)
                     else:
                         tma_store_tile(sO_tma[o_idx], o_slice, acquire=False)
                     tma_store_commit()
@@ -1504,6 +1515,7 @@ def tmaldg_warp(
     state_seed_map=None,
     mLevelOrder=None,
     mSeqPlan=None,
+    late_words=None,
 ):
     """TMA-LDG warp role (warp 9): persistent scheduler loop + per-chunk
     Q/K/V G->S TMA loads, plus the chunk-factor tile TMA loads at the V
@@ -1591,6 +1603,9 @@ def tmaldg_warp(
         desc_q_slot = (desc_q_base + slot).tospace(cutlass.AddressSpace.generic)
         desc_k_family = desc_k_base + slot
         desc_v_family = desc_v_base + slot
+        late_rows = None
+        if cutlass.const_expr(late_words is not None):
+            late_rows = cutlass.Int32(0)
         if cutlass.const_expr(cfg.tinv_source == "gmem"):
             desc_tinv_slot = (desc_tinv_base + slot).tospace(cutlass.AddressSpace.generic)
         if batch_idx != acquired_batch:
@@ -1601,6 +1616,13 @@ def tmaldg_warp(
                     tma_tensormap_acquire((desc_k_family + s * arr_words).tospace(cutlass.AddressSpace.generic))
                 for s in cutlass.range_constexpr(1 if cfg.b_t % cfg.v_slots == 0 else cfg.v_slots + 1):
                     tma_tensormap_acquire((desc_v_family + s * arr_words).tospace(cutlass.AddressSpace.generic))
+                if cutlass.const_expr(late_words is not None):
+                    if batch_num_chunks > cutlass.Int32(cfg.expand_num):
+                        tma_tensormap_acquire((desc_q_base + slot + late_words).tospace(cutlass.AddressSpace.generic))
+                        for s in cutlass.range_constexpr(1 if cfg.b_t % cfg.k_slots == 0 else cfg.k_slots + 1):
+                            tma_tensormap_acquire((desc_k_family + s * arr_words + late_words).tospace(cutlass.AddressSpace.generic))
+                        for s in cutlass.range_constexpr(1 if cfg.b_t % cfg.v_slots == 0 else cfg.v_slots + 1):
+                            tma_tensormap_acquire((desc_v_family + s * arr_words + late_words).tospace(cutlass.AddressSpace.generic))
                 if cutlass.const_expr(cfg.tinv_source == "gmem"):
                     tma_tensormap_acquire(desc_tinv_slot)
 
@@ -1625,15 +1647,40 @@ def tmaldg_warp(
             kq_bytes = cfg.tma_kq_bytes
             if cutlass.const_expr(mSeqPlan is not None):
                 # the q box starts behind the block's skipped tokens: those rows of the tile are not loaded
-                q_skip = cutlass.Int32(mSeqPlan[batch_idx, SEQ_PLAN_SKIP]) * cutlass.Int32(box_elems)
+                late_tokens = cutlass.Int32(mSeqPlan[batch_idx, SEQ_PLAN_SKIP])
+                first_skip = late_tokens * cutlass.Int32(box_elems)
+                q_skip = first_skip
+                if cutlass.const_expr(late_words is not None):
+                    # behind the first block a late map starts at the sequence's first q / O token: its skipped tokens lie below
+                    late_rows = late_tokens * cutlass.Int32(cfg.expand_num)
+                    q_skip = first_skip if compute_start < cutlass.Int32(cfg.expand_num) else cutlass.Int32(0)
                 kq_bytes = cutlass.Int32(cfg.tma_kq_bytes) - q_skip * cutlass.Int32((cfg.d_k // box_elems) * bytes_per_element)
             if elect_one:
                 bars.mb_kq_ready[kq_idx].arrive(n_bytes=kq_bytes)
             tok_coord = compute_start * cutlass.Int32(cfg.b_t)
             q_coord = tok_coord if cutlass.const_expr(cfg.expand_num == 1) else (compute_start // cutlass.Int32(cfg.expand_num)) * cutlass.Int32(cfg.b_t)
             kq_tile = sKQ_lo_tma[kq_idx]
-            tma_load_family(kq_tile, desc_k_family, arr_words, head_k, compute_start, bars.mb_kq_ready[kq_idx].smem_ptr, cutlass.Int32(0), cfg.b_t, cfg.k_slots)
+            tma_load_family(
+                kq_tile,
+                desc_k_family,
+                arr_words,
+                head_k,
+                compute_start,
+                bars.mb_kq_ready[kq_idx].smem_ptr,
+                cutlass.Int32(0),
+                cfg.b_t,
+                cfg.k_slots,
+                late_words=late_words,
+                late_chunk=cfg.expand_num,
+                late_rows=late_rows,
+            )
             q_slice = tma_slice_runtime_desc(desc_q_slot, cutlass.Int32(0), head_q, q_coord)
+            if cutlass.const_expr(late_words is not None):
+                q_shift = late_words if compute_start >= cutlass.Int32(cfg.expand_num) else cutlass.Int32(0)
+                q_below = late_tokens if compute_start >= cutlass.Int32(cfg.expand_num) else cutlass.Int32(0)
+                q_slice = tma_slice_runtime_desc(
+                    (desc_q_base + slot + q_shift).tospace(cutlass.AddressSpace.generic), cutlass.Int32(0), head_q, q_coord - q_below
+                )
             if cutlass.const_expr(mSeqPlan is not None):
                 tma_load_tile(kq_tile.shifted(cutlass.Int32(kq_box_elements) + q_skip), q_slice, bars.mb_kq_ready[kq_idx].smem_ptr, acquire=False)
             else:
@@ -1645,15 +1692,37 @@ def tmaldg_warp(
                 kq_idx = kq_index.idx
                 bars.mb_kq_done[kq_idx].wait(kq_index.phase)
                 kq_index = advance(kq_index, cfg.smem_kq_stages)
+                if cutlass.const_expr(late_words is not None):
+                    # behind the sequence's first block q loads whole, through the late map
+                    q_late = chunk_idx >= cutlass.Int32(cfg.expand_num)
+                    q_skip = cutlass.Int32(0) if q_late else first_skip
+                    kq_bytes = cutlass.Int32(cfg.tma_kq_bytes) - q_skip * cutlass.Int32((cfg.d_k // box_elems) * bytes_per_element)
                 if elect_one:
                     bars.mb_kq_ready[kq_idx].arrive(n_bytes=kq_bytes)
                 member = (chunk_idx - compute_start) & 1
                 kq_tile = sKQ_lo_tma[kq_idx]
                 q_coord = tok_coord if cutlass.const_expr(cfg.expand_num == 1) else (chunk_idx // cutlass.Int32(cfg.expand_num)) * cutlass.Int32(cfg.b_t)
                 q_slice = tma_slice_runtime_desc(desc_q_slot, cutlass.Int32(0), head_q, q_coord)
+                if cutlass.const_expr(late_words is not None):
+                    q_shift = late_words if q_late else cutlass.Int32(0)
+                    q_below = late_tokens if q_late else cutlass.Int32(0)
+                    q_slice = tma_slice_runtime_desc(
+                        (desc_q_base + slot + q_shift).tospace(cutlass.AddressSpace.generic), cutlass.Int32(0), head_q, q_coord - q_below
+                    )
                 if member == 0:
                     tma_load_family(
-                        kq_tile, desc_k_family, arr_words, head_k, chunk_idx, bars.mb_kq_ready[kq_idx].smem_ptr, cutlass.Int32(0), cfg.b_t, cfg.k_slots
+                        kq_tile,
+                        desc_k_family,
+                        arr_words,
+                        head_k,
+                        chunk_idx,
+                        bars.mb_kq_ready[kq_idx].smem_ptr,
+                        cutlass.Int32(0),
+                        cfg.b_t,
+                        cfg.k_slots,
+                        late_words=late_words,
+                        late_chunk=cfg.expand_num,
+                        late_rows=late_rows,
                     )
                     if cutlass.const_expr(mSeqPlan is not None):
                         tma_load_tile(kq_tile.shifted(cutlass.Int32(kq_box_elements) + q_skip), q_slice, bars.mb_kq_ready[kq_idx].smem_ptr, acquire=False)
@@ -1674,6 +1743,9 @@ def tmaldg_warp(
                         cutlass.Int32(0),
                         cfg.b_t,
                         cfg.k_slots,
+                        late_words=late_words,
+                        late_chunk=cfg.expand_num,
+                        late_rows=late_rows,
                     )
 
                 # ---- V load ----------------------------------------------------------
@@ -1692,6 +1764,9 @@ def tmaldg_warp(
                     v_offset,
                     cfg.b_t,
                     cfg.v_slots,
+                    late_words=late_words,
+                    late_chunk=cfg.expand_num,
+                    late_rows=late_rows,
                 )
 
                 # ---- chunk-factor tile load ------------------------------------------
@@ -1711,7 +1786,18 @@ def tmaldg_warp(
             if elect_one:
                 bars.mb_v_ready[v_idx].arrive(n_bytes=cfg.tma_v_bytes)
             tma_load_family(
-                sV_tma[v_idx], desc_v_family, arr_words, head_v, write_end - cutlass.Int32(1), bars.mb_v_ready[v_idx].smem_ptr, v_offset, cfg.b_t, cfg.v_slots
+                sV_tma[v_idx],
+                desc_v_family,
+                arr_words,
+                head_v,
+                write_end - cutlass.Int32(1),
+                bars.mb_v_ready[v_idx].smem_ptr,
+                v_offset,
+                cfg.b_t,
+                cfg.v_slots,
+                late_words=late_words,
+                late_chunk=cfg.expand_num,
+                late_rows=late_rows,
             )
             if cutlass.const_expr(cfg.tinv_source == "gmem"):
                 tinv_idx = tinv_index.idx
@@ -3492,6 +3578,9 @@ def build_descs_body(
     arr_words = n_batch * cutlass.Int32(TENSOR_MAP_QWORDS)
     if cutlass.const_expr(n_emit is not None):
         n_batch = n_emit
+    late_words = None
+    if cutlass.const_expr(seq_plan is not None):
+        late_words = cutlass.Int32(desc_workspace.shape[0]) // cutlass.Int32(2)  # the workspace's second half holds the late maps
     family_arrays = 1 if b_t % expand_num == 0 else expand_num + 1
     sub0 = cute.make_tensor(desc_workspace.iterator, cute.make_layout((arr_words,), stride=(1,)))
     sub1 = cute.make_tensor(desc_workspace.iterator + arr_words, cute.make_layout((family_arrays * arr_words,), stride=(1,)))
@@ -3501,19 +3590,39 @@ def build_descs_body(
     sub5 = cute.make_tensor(desc_workspace.iterator + (3 + 2 * family_arrays) * arr_words, cute.make_layout((arr_words,), stride=(1,)))
 
     if widx == 0:
-        emit_seq_descs(base_q, sub0, cu_seqlens, q, n_batch, 2, lanes=32, seq_plan=seq_plan, plan_field=SEQ_PLAN_QO, plan_box=b_t)
+        emit_seq_descs(
+            base_q, sub0, cu_seqlens, q, n_batch, 2, lanes=32, seq_plan=seq_plan, plan_field=SEQ_PLAN_QO, plan_box=b_t, late_words=late_words, late_tokens=b_t
+        )
         nvvm.fence_proxy_release(nvvm.MemScope.GPU, from_proxy=nvvm.Proxy.GENERIC, to_proxy=nvvm.Proxy.TENSORMAP)
     if widx == 1:
-        emit_family_descs(base_k, sub1, cu_seqlens, k, n_batch, b_t, k_slots, expand_num, lanes=32, seq_plan=seq_plan, plan_field=SEQ_PLAN_K)
+        emit_family_descs(
+            base_k, sub1, cu_seqlens, k, n_batch, b_t, k_slots, expand_num, lanes=32, seq_plan=seq_plan, plan_field=SEQ_PLAN_K, late_words=late_words
+        )
         if cutlass.const_expr(tinv is not None):
             emit_tile_seq_descs(base_tinv, sub5, cu_seqlens, tinv, n_batch, b_t, 3, expand_num, lanes=32)
         nvvm.fence_proxy_release(nvvm.MemScope.GPU, from_proxy=nvvm.Proxy.GENERIC, to_proxy=nvvm.Proxy.TENSORMAP)
     if widx == 2:
-        emit_family_descs(base_v, sub2, cu_seqlens, v, n_batch, b_t, v_slots, expand_num, lanes=32, seq_plan=seq_plan, plan_field=SEQ_PLAN_V)
+        emit_family_descs(
+            base_v, sub2, cu_seqlens, v, n_batch, b_t, v_slots, expand_num, lanes=32, seq_plan=seq_plan, plan_field=SEQ_PLAN_V, late_words=late_words
+        )
         nvvm.fence_proxy_release(nvvm.MemScope.GPU, from_proxy=nvvm.Proxy.GENERIC, to_proxy=nvvm.Proxy.TENSORMAP)
     if cutlass.const_expr(o is not None):
         if widx == 3:
-            emit_seq_descs(base_o, sub3, cu_seqlens, o, n_batch, 2, 1, lanes=32, seq_plan=seq_plan, plan_field=SEQ_PLAN_QO, plan_box=b_t)
+            emit_seq_descs(
+                base_o,
+                sub3,
+                cu_seqlens,
+                o,
+                n_batch,
+                2,
+                1,
+                lanes=32,
+                seq_plan=seq_plan,
+                plan_field=SEQ_PLAN_QO,
+                plan_box=b_t,
+                late_words=late_words,
+                late_tokens=b_t,
+            )
             nvvm.fence_proxy_release(nvvm.MemScope.GPU, from_proxy=nvvm.Proxy.GENERIC, to_proxy=nvvm.Proxy.TENSORMAP)
     if cutlass.const_expr(state_checkpoints_out is not None):
         if widx == 4:
@@ -4086,6 +4195,9 @@ def frost_gdn_prefill(
     desc_base_words = tensormap_workspace.iterator.raw_ptr()
     desc_qwords = cutlass.Int32(TENSOR_MAP_QWORDS)
     arr_words = n_desc * desc_qwords
+    late_words = None
+    if cutlass.const_expr(mSeqPlan is not None):
+        late_words = cutlass.Int32(tensormap_workspace.shape[0]) // cutlass.Int32(2)
     family_arrays = 1 if cfg.b_t % cfg.expand_num == 0 else cfg.expand_num + 1
     desc_q_base = desc_base_words
     desc_k_base = desc_base_words + arr_words
@@ -4481,6 +4593,7 @@ def frost_gdn_prefill(
             state_seed_map=state_seed_map,
             mLevelOrder=mLevelOrder,
             mSeqPlan=mSeqPlan,
+            late_words=late_words,
         )
 
     if warp_idx == cfg.epilogue_warp_id:
@@ -4501,6 +4614,7 @@ def frost_gdn_prefill(
             bars=bars,
             rz=rz,
             mSeqPlan=mSeqPlan,
+            late_words=late_words,
         )
 
 

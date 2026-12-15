@@ -14,6 +14,10 @@ to two sequences of the ``call_invariant`` forward, each from the state pool row
   the last boundary as one sequence, which stores the state at that boundary (the forward's chunk loop does, where the
   sequence ends inside a block).
 
+Where the call's k and v rows lie as the slot's do (dense, token-major), the two run as one sequence of one forward
+(``single``): its first block from the slot's rows when the slot phase would run, every later token from the call's rows
+(the plan's late maps, ``common/thd.py``), so a call launches one forward where it launched two.
+
 ``enter`` runs in front of the forwards: it checks each position against the slot's header, appends the call's rows
 that the open block takes to the slot, writes the two phases' token counts (``cu``), sequence plans and pool rows,
 packs the gates and betas each phase reads and leaves each phase's token count as the word that enables its forward.
@@ -232,6 +236,7 @@ def inclusive_scan(lane, value):
 @cute.kernel
 def frost_gdp_open_chunk_enter(
     geometry: cutlass.Constexpr,
+    single: cutlass.Constexpr[bool],
     mPos: cute.Tensor,
     mCu: cute.Tensor,
     mIdx: cute.Tensor,
@@ -304,6 +309,9 @@ def frost_gdp_open_chunk_enter(
         )
         count_slot = n_slot if live else cutlass.Int32(0)
         count_rest = (n_whole + n_tail) if live else cutlass.Int32(0)
+        if cutlass.const_expr(single):
+            count_slot = count_slot + count_rest
+            count_rest = cutlass.Int32(0)
         incl_slot = inclusive_scan(lane, count_slot)
         incl_rest = inclusive_scan(lane, count_rest)
         if live:
@@ -314,19 +322,33 @@ def frost_gdp_open_chunk_enter(
                 mGood[b] = cutlass.Int32(1) if good else cutlass.Int32(0)
                 slot_elems = row * (row_bytes // cutlass.Int64(io_bytes))
                 one, none = cutlass.Int64(1), cutlass.Int64(0)
-                mPlan[PHASE_SLOT, b, SEQ_PLAN_K] = slot_elems
-                mPlan[PHASE_SLOT, b, SEQ_PLAN_V] = slot_elems
-                mPlan[PHASE_SLOT, b, SEQ_PLAN_QO] = cutlass.Int64(first)
-                mPlan[PHASE_SLOT, b, SEQ_PLAN_QO_TOKENS] = cutlass.Int64(appended)
-                mPlan[PHASE_SLOT, b, SEQ_PLAN_SKIP] = cutlass.Int64(opened) if count_slot > cutlass.Int32(0) else none
-                mPlan[PHASE_SLOT, b, SEQ_PLAN_STORE] = one if count_slot == cutlass.Int32(BLOCK_TOKENS) else none
-                rest_token = cutlass.Int64(first + appended)
-                mPlan[PHASE_REST, b, SEQ_PLAN_K] = rest_token * cutlass.Int64(mK.stride[0])
-                mPlan[PHASE_REST, b, SEQ_PLAN_V] = rest_token * cutlass.Int64(mV.stride[0])
-                mPlan[PHASE_REST, b, SEQ_PLAN_QO] = rest_token
-                mPlan[PHASE_REST, b, SEQ_PLAN_QO_TOKENS] = cutlass.Int64(count_rest)
-                mPlan[PHASE_REST, b, SEQ_PLAN_SKIP] = none
-                mPlan[PHASE_REST, b, SEQ_PLAN_STORE] = one if count_rest >= cutlass.Int32(BLOCK_TOKENS) else none
+                if cutlass.const_expr(single):
+                    # the first block's rows: the slot's, as elements from the call's k / v, or the call's own
+                    held = opened if n_slot > cutlass.Int32(0) else cutlass.Int32(0)
+                    k_gap = (cutlass.Int64(mSlotK.iterator.toint()) - cutlass.Int64(mK.iterator.toint())) // cutlass.Int64(io_bytes)
+                    v_gap = (cutlass.Int64(mSlotV.iterator.toint()) - cutlass.Int64(mV.iterator.toint())) // cutlass.Int64(io_bytes)
+                    call_k = cutlass.Int64(first) * cutlass.Int64(mK.stride[0])
+                    call_v = cutlass.Int64(first) * cutlass.Int64(mV.stride[0])
+                    mPlan[PHASE_SLOT, b, SEQ_PLAN_K] = (k_gap + slot_elems) if n_slot > cutlass.Int32(0) else call_k
+                    mPlan[PHASE_SLOT, b, SEQ_PLAN_V] = (v_gap + slot_elems) if n_slot > cutlass.Int32(0) else call_v
+                    mPlan[PHASE_SLOT, b, SEQ_PLAN_QO] = cutlass.Int64(first)
+                    mPlan[PHASE_SLOT, b, SEQ_PLAN_QO_TOKENS] = cutlass.Int64(length) if count_slot > cutlass.Int32(0) else none
+                    mPlan[PHASE_SLOT, b, SEQ_PLAN_SKIP] = cutlass.Int64(held)
+                    mPlan[PHASE_SLOT, b, SEQ_PLAN_STORE] = one if count_slot >= cutlass.Int32(BLOCK_TOKENS) else none
+                else:
+                    mPlan[PHASE_SLOT, b, SEQ_PLAN_K] = slot_elems
+                    mPlan[PHASE_SLOT, b, SEQ_PLAN_V] = slot_elems
+                    mPlan[PHASE_SLOT, b, SEQ_PLAN_QO] = cutlass.Int64(first)
+                    mPlan[PHASE_SLOT, b, SEQ_PLAN_QO_TOKENS] = cutlass.Int64(appended)
+                    mPlan[PHASE_SLOT, b, SEQ_PLAN_SKIP] = cutlass.Int64(opened) if count_slot > cutlass.Int32(0) else none
+                    mPlan[PHASE_SLOT, b, SEQ_PLAN_STORE] = one if count_slot == cutlass.Int32(BLOCK_TOKENS) else none
+                    rest_token = cutlass.Int64(first + appended)
+                    mPlan[PHASE_REST, b, SEQ_PLAN_K] = rest_token * cutlass.Int64(mK.stride[0])
+                    mPlan[PHASE_REST, b, SEQ_PLAN_V] = rest_token * cutlass.Int64(mV.stride[0])
+                    mPlan[PHASE_REST, b, SEQ_PLAN_QO] = rest_token
+                    mPlan[PHASE_REST, b, SEQ_PLAN_QO_TOKENS] = cutlass.Int64(count_rest)
+                    mPlan[PHASE_REST, b, SEQ_PLAN_SKIP] = none
+                    mPlan[PHASE_REST, b, SEQ_PLAN_STORE] = one if count_rest >= cutlass.Int32(BLOCK_TOKENS) else none
         carry_slot = carry_slot + nvvm.shfl_sync(0xFFFFFFFF, incl_slot, 31, 31, kind=nvvm.Shfl.IDX)
         carry_rest = carry_rest + nvvm.shfl_sync(0xFFFFFFFF, incl_rest, 31, 31, kind=nvvm.Shfl.IDX)
     if lane == cutlass.Int32(0):
@@ -381,7 +403,10 @@ def frost_gdp_open_chunk_enter(
             head = u - r * cutlass.Int32(heads_o)
             mBetaSlot[start * cutlass.Int32(steps) + r, head] = (held_beta + cutlass.Int64(u)).load()
             u = u + step_items
-        pack_gates(at, step_items, geometry, mG, mBeta, mGateSlot, mBetaSlot, appended, first, start + held)
+        packed = appended
+        if cutlass.const_expr(single):
+            packed = appended + n_whole + n_tail
+        pack_gates(at, step_items, geometry, mG, mBeta, mGateSlot, mBetaSlot, packed, first, start + held)
         if cutlass.const_expr(mGateRest is not None):
             pack_gates(at, step_items, geometry, mG, mBeta, mGateRest, mBetaRest, n_whole + n_tail, first + appended, sStart[PHASE_REST * MAX_SEQS + b])
         b = b + num_ctas
@@ -488,6 +513,7 @@ def token_major(t: cute.Tensor, steps: cutlass.Constexpr[int], rank: cutlass.Con
 @cute.jit
 def enter_host(
     geometry: cutlass.Constexpr,
+    single: cutlass.Constexpr[bool],
     mPos: cute.Tensor,
     mCu: cute.Tensor,
     mIdx: cute.Tensor,
@@ -520,6 +546,7 @@ def enter_host(
     steps = geometry[0]
     frost_gdp_open_chunk_enter(
         geometry,
+        single,
         mPos,
         mCu,
         mIdx,
@@ -640,16 +667,18 @@ ENTER_BUFFERS = (
 LEAVE_BUFFERS = ENTER_BUFFERS[:12] + ("good", "o")
 
 
-def build_open_chunk(buffers, *, device, stream):
-    """Compile (cached per static config: dtypes, ranks, the slot's geometry, phases, device) the ``enter`` and ``leave``
-    launches of one plan over ``buffers`` (``ENTER_BUFFERS`` and ``o``); ``slot_k`` / ``slot_v`` / ``slot_beta`` /
-    ``slot_g`` are the tables of the buffer's first row, and a phase the call's shape rules out has no gate tables."""
+def build_open_chunk(buffers, *, single, device, stream):
+    """Compile (cached per static config: dtypes, ranks, the slot's geometry, phases, ``single``, device) the ``enter`` and
+    ``leave`` launches of one plan over ``buffers`` (``ENTER_BUFFERS`` and ``o``); ``slot_k`` / ``slot_v`` / ``slot_beta`` /
+    ``slot_g`` are the tables of the buffer's first row, and a phase the call's shape rules out has no gate tables.
+    ``single``: both phases as one sequence of one forward, whose tables are the slot phase's."""
     steps, heads_k, d_k = (int(extent) for extent in buffers["slot_k"].shape[1:])
     heads_v, d_v = (int(extent) for extent in buffers["slot_v"].shape[2:])
     geometry = (steps, heads_k, heads_v, int(buffers["slot_g"].shape[1]), d_k, d_v)
     disk_key = (
         tuple((name, str(buffers[name].dtype), len(buffers[name].shape)) if buffers[name] is not None else (name, None, 0) for name in (*ENTER_BUFFERS, "o")),
         geometry,
+        bool(single),
     )
     key = (*disk_key, int(device))
     if key not in open_chunk_cache:
@@ -657,6 +686,7 @@ def build_open_chunk(buffers, *, device, stream):
         enter = compile_cached(
             enter_host,
             geometry,
+            bool(single),
             *table_views(buffers, ENTER_BUFFERS),
             *scalars,
             cutlass.Int32(1),

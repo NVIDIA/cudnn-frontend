@@ -252,6 +252,8 @@ def test_prefill_equals_chunked_prefill_equals_decode(heads):
         ("cuts on block boundaries", [(0, 64), (64, 128), (128, tokens)], 2),
         ("prefill then one token per call", [(0, 101)] + [(t, t + 1) for t in range(101, tokens)], 3),
         ("one token per call from the first", [(t, t + 1) for t in range(70)], 1),
+        ("open tokens, then past the block in one call", [(0, 63), (63, 129), (129, tokens)], 2),
+        ("a call that ends two rows into a chunk", [(0, 10), (10, tokens)], 3),
     ):
         got = model.cuts(x, cuts, slot)
         assert bits_equal(got, one[: cuts[-1][1]]), label
