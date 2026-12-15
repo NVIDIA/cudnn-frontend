@@ -150,6 +150,7 @@ def chain_forward_host(
     fold_composed: Optional[cute.Tensor] = None,
     state_head_divisor: cutlass.Constexpr[int] = 1,
     state_wave_counts: Optional[cute.Tensor] = None,
+    single_wave: cutlass.Constexpr[bool] = False,
     guarded_entries: cutlass.Constexpr[bool] = False,
 ) -> None:
     if cutlass.const_expr(fold_update is not None):
@@ -196,7 +197,7 @@ def chain_forward_host(
             final_indices = cute.make_tensor(final_indices.iterator + batch_base, cute.make_layout((num_seqs,), stride=(1,)))
     summary_prologue_words = summary_words
     summary_kernel_words = summary_words
-    if cutlass.const_expr(guarded_entries):
+    if cutlass.const_expr(single_wave):
         # Q is first in prefill's descriptor array, followed by K, V and gate.
         stride = (cu_pieces_main.shape[0] - 1) * TENSOR_MAP_QWORDS
         summary_prologue_words = None
@@ -248,7 +249,7 @@ def chain_forward_host(
         batch_base=batch_base,
         tail_enable=tail_enable,
         summary_skip=1,
-        single_wave=guarded_entries,
+        single_wave=single_wave,
     )
     for state_phase in cutlass.range(state_head_divisor):
         active_main_count = main_count
@@ -367,14 +368,18 @@ def guarded_chain_shape(*, pieces, num_seqs, heads_out, num_sm, dim_k, dim_v, io
     """Whether the shape and arithmetic support guarded private piece entries."""
     # The synopsis and zero row fit in the final M slot for at most 32 pieces.
     return (
-        num_seqs == 1
-        and 2 <= pieces <= 32
-        and pieces * heads_out <= min(num_sm, kda_chain_prologue_f16.SINGLE_WAVE_THREADS)
+        single_wave_chain_shape(pieces, num_seqs, heads_out, num_sm)
+        and pieces <= 32
         and dim_k == dim_v == 128
         and io_name == "bfloat16"
         and safe_gate
         and use_qk_l2norm
     )
+
+
+def single_wave_chain_shape(pieces, num_seqs, heads_out, num_sm):
+    """Each work item in a single sequence has its own CTA and prologue thread."""
+    return num_seqs == 1 and 2 <= pieces and pieces * heads_out <= min(num_sm, kda_chain_prologue_f16.SINGLE_WAVE_THREADS)
 
 
 def build_chain_forward(
@@ -457,14 +462,19 @@ def build_chain_forward(
     seed_name = dtype_name(seed.dtype) if has_seed else "float32"
     gate_scale_log2 = float(gate_lower_bound) * kda_summary_f16.LOG2_E
     fold_rows = chain_rows_per_cta(DV, DK, 1, gate.shape[1], num_sm) if fold_buffers[0] is not None else 0
-    # Only this private, seedless forward chain leaves the last M slot unused.
-    guarded_entries = (
+    single_wave = (
         private_piece_states
         and state_head_divisor == 1
-        and not (tail or length_rule or has_seed or tail_enable is not None)
+        and not (tail or length_rule or tail_enable is not None)
         and composed is None
         and fold_buffers[0] is None
         and checkpoints is None
+        and single_wave_chain_shape(pieces, num_seqs, heads_out, num_sm)
+    )
+    # Only the seedless guard can substitute the summary for the state walk.
+    guarded_entries = (
+        single_wave
+        and not has_seed
         and final_state is None
         and dtype_name(state_x.dtype) == dtype_name(state_m.dtype) == "float32"
         and guarded_chain_shape(
@@ -514,6 +524,7 @@ def build_chain_forward(
         tail_enable is not None,
         (int(fold_rows), tuple(str(buffer.dtype) if buffer is not None else None for buffer in fold_buffers)),
         int(state_head_divisor),
+        single_wave,
         guarded_entries,
     )
     key = (*disk_key, int(device))
@@ -624,6 +635,7 @@ def build_chain_forward(
             *fold_placeholders,
             int(state_head_divisor),
             from_dlpack(state_wave_counts, assumed_align=4).mark_layout_dynamic() if state_wave_counts is not None else None,
+            single_wave,
             guarded_entries,
             cache_key=repr((__name__, disk_key)),
             symbol="frost_la_kda_chain_forward_f16",
