@@ -503,35 +503,41 @@ The checkpoint's drafter got its draft pass on reference blocks first (`QwenDens
 
 Four blocks of a draft pass are entries of the package on the checked stacks (`configs.DRAFTER_PROVIDERS`: the attention
 preparation, the per-row 8-bit quantise, the final norm, the head's 4-bit quantise; the key
-`fe.row_quantize_fp8_decode` is new).
+`fe.row_quantize_fp8_decode` is new). The detectors are host tests of
+`test/python/misc/test_model_samples_drafter_kernels.py` unless another file is named.
 
 - A pass has two row counts, so the drafter has two plans: one row per sequence, and the rows of a verify step for the
   body of the first pass behind one. One table, resolved twice and held to itself; each entry makes its first launch at
-  both row counts before the first step; a call is served by the plan of its rows (`Session._draft_call`). A new
-  row count of a pass is a new plan, never a block that happens to take any rows.
-- The kernel check holds an entry to the rows of the call, not of the step: the sites of the first pass carry the
-  entry's facts at both row counts (`census.passes(first=)`, `Site.at_rows`), and a traced call is held to those of the
-  rows it logged.
+  both row counts before the first step; a call is served by the plan of its rows (`Session._draft_call`). A new row
+  count of a pass is a new plan. Two plans that share an entry launch the same kernel at the same rows: hold which
+  plan served a call on the block object, never on the launch. Detector:
+  `test_a_drafter_is_planned_at_both_row_counts_and_a_call_is_served_by_the_plan_of_its_rows`.
+- The kernel check holds an entry to the rows of the call, not of the step (`census.passes(first=)`, `Site.at_rows`).
+  Detector: `test_the_kernel_check_holds_the_first_pass_to_the_entrys_facts_at_the_rows_of_the_call`.
 - The drafter's provider blocks are judged against the drafter's own plan on the reference stack
-  (`Session.draft_reference_plan`): the reference session of a run's checks has no drafter. They have a line of their
-  own, and a plan of chains alone has none -- a line that compares nothing is not printed as a pass.
-- A quantised operand shows the comparison its codes alone. Where the scales are formed by the kernel too, the adapter
-  names a twin that hands over both (`torch_ref.QuantizePerRow`); a wrong scale with right codes then fails the band.
-- A band of bytes says how many bytes differ. The generic line counted bf16 units, which a band of bytes has none of.
-- A row of the drafter's that reuses a model row's form, field for field, reuses its kernel: the final norm of a pass
-  is the model's final-norm kernel, and nothing is built twice.
-- What a run says of its drafter is read from its plan, not written beside it: the header names the table, the last
-  line names the blocks a provider served and counts the chains.
+  (`Session.draft_reference_plan`), on a line of their own. A quantised operand whose scales the kernel forms is
+  compared through a twin that hands over codes and scales (`torch_ref.QuantizePerRow`), and a band of bytes counts
+  bytes. Detector: `test_the_checks_judge_the_drafters_provider_blocks_on_a_line_of_their_own` (a wrong code, a
+  wrong scale).
+- A row of the drafter's that reuses a model row's form, field for field, reuses its kernel. A row states no gate
+  that no run evaluates: a session with a drafter serves one sequence, so no row of the drafter's table names a class
+  under `batch_invariant`. Detector: `test_the_drafters_plan_its_table_and_its_keys` (`test_model_samples_plan.py`).
+- What a run says of its drafter is read from its plan: the header names the table; the last line counts every block
+  once and says of a chain that the table names no kernel for it in this run, never that none exists. When a row
+  moves a block onto a kernel, read the parser's help, its usage errors and the tests that hold them: a sentence a
+  test holds word for word stays green when it has become false. Detector:
+  `test_a_run_says_which_blocks_of_its_drafter_a_provider_served`; for the sentences,
+  `git grep -n "in every stack" -- samples docs test/python/misc`.
 - The drafter's cache has the layout the blocks of the DRAFTER's plans ask for (`Session.cache_page(drafter=True)`),
-  never the state's: a kernel that writes a pool gets a pool of the drafter's own, with tables of its own for the two
-  row counts of a pass. The wiring asks the cache how a pass of N rows per sequence takes it (`cache.for_pass`) and
-  builds no cache object itself; a pool refuses a row count it has no tables for.
-- Whatever reads the drafter's cache outside a block goes through the accessors (`keys`, `values`, `tensors`): the
-  lines that write the passes out a second time, the snapshot, the memory sentence (`cache_bytes`, held to the bytes
-  of the cache that was built). A read of `cache.k` holds on one layout alone.
+  with tables for the two row counts of a pass. The wiring asks the cache how a pass takes it (`cache.for_pass`), and
+  whatever reads the cache outside a block goes through the accessors (`keys`, `values`, `tensors`; `cache_bytes` for
+  the memory sentence). Detector: `test_the_drafters_cache_is_a_pool_of_pages_where_a_block_of_its_plans_asks_for_one`.
 - The lines that write the passes out at one row hold bytes only over blocks that give the same bytes at any row
   count. The preparation's kernel and the chain do; a kernel that states no such equality between its row counts
   needs those lines run at the session's launch shape first.
+- A run that stays inside the first page of a pool holds nothing of the second: the default run with draft tokens
+  ends at position 57 of pages of 64. Detector: the GPU cell
+  `test_a_speculative_run_of_80_new_tokens_moves_the_drafters_cache_past_its_first_page`.
 
 ## What the speculative step taught
 
