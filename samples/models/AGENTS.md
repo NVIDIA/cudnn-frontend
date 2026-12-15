@@ -560,7 +560,8 @@ A session that is handed the drafter runs the whole step of speculative decoding
   snapshotted and restored with the model's; a cache kept beside the state would have carried the first prompt set into the second, and a stale position reads without error.
 - `verify` on a session with a drafter is refused; the caller-drafted step is `speculate(force=)`.
 - A check that calls the function it checks holds nothing. The second run of the passes never calls `draft`: it writes
-  the passes out at one row per call from its own books; its lines hold what a step hands its passes, not arithmetic.
+  the passes out from its own books, at the row counts the session launches them at (a kernel may be another at
+  another row count: bytes are compared at one launch shape); its lines hold what a step hands its passes, not arithmetic.
 - `drafter cache` and `draft proposals` each catch defects the other misses. Eight wrong passes, each in a loop that still emits the plain session's ids, hold that split in a host test.
 - The window of a step is the session's. An emitted drafted token reaches no comparison line; the run's ids against the
   plain run's do.

@@ -2508,10 +2508,10 @@ def test_a_speculative_step_drafts_verifies_and_keeps_what_the_comparison_says()
     steps = len(scheduled)
     assert _line(checks, "drafter cache") == (
         f"  drafter cache     after the passes of {steps} of {steps} steps the drafter's cache up to the last kept position is the "
-        "bytes of the passes written out at one row per position    PASS"
+        "bytes of the passes written out a second time at the session's row counts    PASS"
     )
     assert _line(checks, "draft proposals") == (
-        f"  draft proposals   the 5 proposals the run recorded are those of the passes written out at one row, in {steps} of {steps} steps    PASS"
+        f"  draft proposals   the 5 proposals the run recorded are those of the passes written out a second time, in {steps} of {steps} steps    PASS"
     )
     assert [line.split()[0] for line in checks.lines[1:]].count("drafter") == 1 and all("FAIL" not in line for line in checks.lines)
     assert session.record.count == steps and torch.equal(session.record.proposals[:steps], recorded), "the comparison leaves the run's record"

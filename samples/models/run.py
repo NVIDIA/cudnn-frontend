@@ -803,7 +803,8 @@ NO_KERNEL_ROW = "the drafter's table names no kernel for them in this run"
 def _drafter_line(session) -> str:
     """The line a run with draft tokens ends its report with, every block of a draft pass counted once: the blocks a
     provider's kernel served -- they are judged against the reference on the checks' line of the drafter's passes --, the
-    blocks on reference chains, and what is a call of PyTorch's own (the embedding lookup); or, where the plan put every
+    blocks on reference chains, and the blocks that are launches of PyTorch's own with nothing formed on the host, which a
+    recorded step can hold (the embedding lookup, SiLU x up, the token choice over a list no entry serves); or, where the plan put every
     block on its chain, that nothing of the drafter was compared."""
     served, plan = session.draft_plan.provider_parts(), session.draft_plan
     if not served:
@@ -812,8 +813,8 @@ def _drafter_line(session) -> str:
     own = [label for label, _, _, row, _ in plan.parts() if not row.fallback and label not in served]
     return (
         f"the drafter ran {len(served)} of its {len(plan.parts())} blocks on provider kernels ({', '.join(served)}: judged against the reference on "
-        f"the line of the drafter's passes), {len(chains)} on reference chains ({NO_KERNEL_ROW}) and {len(own)} on PyTorch's own call "
-        f"({', '.join(own)})"
+        f"the line of the drafter's passes), {len(chains)} on reference chains ({NO_KERNEL_ROW}) and {len(own)} on PyTorch's own launches, which a "
+        f"recorded step can hold ({', '.join(own)})"
     )
 
 

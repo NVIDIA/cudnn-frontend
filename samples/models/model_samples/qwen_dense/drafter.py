@@ -91,7 +91,7 @@ import torch
 
 from ..providers import AttentionParams, Quant
 from ..state import KvCache, PagedKvCache, PageTable
-from ..weights import BLOCK, BlockScaledTensor, Dequantized, ScaledTensor, TensorSpec, dequantize, quantize_fp8_per_channel
+from ..weights import BLOCK, TILE_COLUMNS, TILE_ROWS, BlockScaledTensor, Dequantized, ScaledTensor, TensorSpec, dequantize, quantize_fp8_per_channel
 from . import configs, wiring  # the module of the block calls; the method ``QwenDenseDrafter.wiring()`` is its order as data
 from .model import BRANCH_GAIN, Geometry
 from .wiring import DRAFT_BODY as BODY, DRAFT_HEAD as HEAD  # the block calls of one pass, under the names they have here
@@ -290,6 +290,16 @@ class QwenDenseDrafter:
     @property
     def norm_eps(self) -> float:
         return self.geometry.norm_eps
+
+    #: the weights of a load a provider may multiply on in a layout of its entry's own, each with the block of the pass that
+    #: multiplies by it: a session asks the layout of that block's adapter and hands it to the load (``load(layouts=)``)
+    laid_out = {"head": "draft.head"}
+
+    @property
+    def listed_ids(self) -> int:
+        """The ids of the draft vocabulary: the rows of the head a pass multiplies by and the columns of its token choice.
+        The drafter's own width and no layer's: a provider row that serves one list size names it (``widths``)."""
+        return len(self.vocabulary.ids)
 
     def calls(self) -> Dict[str, int]:
         """Calls per pass of every block: five for the multiply, two for the norm + quantise, one for every other block."""
@@ -501,14 +511,33 @@ class QwenDenseDrafter:
         return {"weights": weights, "head": 2 * len(self.vocabulary.ids) * self.geometry.hidden}
 
     def memory_bytes(
-        self, sequences: int, capacity: int, copies: bool = True, tokens: int = 1, page: Optional[int] = None, max_model_len: Optional[int] = None
+        self,
+        sequences: int,
+        capacity: int,
+        copies: bool = True,
+        tokens: int = 1,
+        page: Optional[int] = None,
+        max_model_len: Optional[int] = None,
+        layouts: Tuple[str, ...] = (),
     ) -> int:
         """What a loaded drafter and its cache hold on the device besides the model's embedding table, in bytes: what the
-        load holds (``load_bytes``), the bf16 copies of a load with ``copies`` (``copy_bytes``), and the cache of
-        ``sequences`` sequences of ``capacity`` positions (``cache_bytes``, with its three keywords).  No working memory:
-        a run that states what it needs adds its own allowance."""
+        load holds (``load_bytes``), the bf16 copies of a load with ``copies`` (``copy_bytes``), the cache of
+        ``sequences`` sequences of ``capacity`` positions (``cache_bytes``, with its three keywords), and for
+        every weight of ``layouts`` what a load keeps beside it for a provider that multiplies on it in a layout of its
+        own (``layout_bytes``).  No working memory: a run that states what it needs adds its own allowance."""
         cache = self.cache_bytes(sequences, capacity, tokens, page, max_model_len)
-        return sum(self.load_bytes().values()) + (sum(self.copy_bytes().values()) if copies else 0) + cache
+        laid_out = sum(self.layout_bytes(name) for name in layouts)
+        return sum(self.load_bytes().values()) + (sum(self.copy_bytes().values()) if copies else 0) + cache + laid_out
+
+    def layout_bytes(self, name: str) -> int:
+        """What a load holds beside the weight ``name`` where a provider multiplies on it in a layout of its entry's own
+        (``load(layouts=)``), in bytes.  The one such weight is the head (``laid_out``): its block scales a second time in
+        the 128 x 4 layout, whole bands of 128 rows and whole tiles of 4 scale columns (``weights.tile_scales``); the
+        packed codes are held once, the layout shares them."""
+        if name not in self.laid_out:
+            raise ValueError(f"no provider multiplies on the drafter's weight {name!r} in a layout of its own (those it can: {', '.join(self.laid_out)})")
+        rows, blocks = len(self.vocabulary.ids), self.geometry.hidden // BLOCK
+        return (-(-rows // TILE_ROWS) * TILE_ROWS) * (-(-blocks // TILE_COLUMNS) * TILE_COLUMNS)
 
     def cache_bytes(self, sequences: int, capacity: int, tokens: int = 1, page: Optional[int] = None, max_model_len: Optional[int] = None) -> int:
         """Bytes of the cache ``state`` builds from the same arguments: arithmetic, not a measurement.  A plain cache holds
@@ -576,13 +605,17 @@ class QwenDenseDrafter:
         return "\n".join(lines)
 
     # ------------------------------------------------------------------ load
-    def load(self, checkpoint, device, stages=None, embedding=None, copies: bool = True) -> DrafterWeights:
+    def load(self, checkpoint, device, stages=None, embedding=None, copies: bool = True, layouts: Optional[dict] = None) -> DrafterWeights:
         """Read (or draw) the drafter's tensors, concatenate the parts of its merged weights, quantise the five weights to
         8 bits per row, and cut the head.  The head is read whole on the CPU and only its listed rows go to ``device``.
         ``embedding``: the table the model loaded, so that the drafter holds no second copy; without it the table is read.
         ``copies``: beside the codes, the bf16 copies the reference blocks of a pass multiply on -- of the five weights
         and of the listed head rows, each made from the codes the load keeps (``DrafterWeights.copies``; exact:
         ``weights.dequantize``).  A pass on a load without them is a ``ValueError``.
+        ``layouts``: for a weight a provider of the run's plans multiplies on in a layout of its entry's own, the function
+        that makes the layout from the stored tensor (``{"head": Block.stored_layout}``): the stored tensor beside that
+        weight's copy is then in that layout -- the same codes, nothing requantised -- and its copy stays, for the
+        reference blocks of the checks.  It is asked of a load with ``copies``.
         ``stages`` (``timing.Stages``) accumulates the seconds of read (or draw), merge, quantise and dequantise."""
         from ..timing import Stages
 
@@ -613,7 +646,9 @@ class QwenDenseDrafter:
             with stages.stage("dequantise"):
                 for name, held in (*((name, loaded[name]) for name, _ in MULTIPLIES), ("head", head)):
                     copied[name] = dequantize(held)
-                    copied[name].stored = held
+                    copied[name].stored = held if not (layouts and name in layouts) else layouts[name](held)
+        elif layouts:
+            raise ValueError("a load that keeps a weight in a provider's layout keeps it beside that weight's copy; this load is asked for no copies")
         return DrafterWeights(
             embedding=stored(SHARED[0]) if embedding is None else embedding,
             head=head,

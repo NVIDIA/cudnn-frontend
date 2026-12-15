@@ -1748,9 +1748,11 @@ the band of its row (the per-row quantisation: the bytes of the codes and of the
 reference chains alone has no such line: the block check judges none of them. `tie_out.speculative_checks` holds a
 session with a drafter by two more lines.
 Beside its replay it
-writes the drafter's passes out a second time, at one row per call, from books of its own: the kept tokens of the
+writes the drafter's passes out a second time from books of its own: the kept tokens of the
 run in order and, per kept position, the model's final-norm row of it. A position gets its pass when the token that
-follows it is known; the passes of a step are then the head on the last of those rows and, for every later draft,
+follows it is known -- a prompt position at one row, the positions a verify step kept in one call of that step's rows,
+as the session launches them (a library's attention states no equality between its kernels at two row counts, and
+these lines hold bytes); the passes of a step are then the head on the last of those rows and, for every later draft,
 the body on the row and the proposal of the pass before, one position further. `drafter cache`: after the passes of
 every step, the session's drafter cache up to the last kept position is that second run's, byte for byte -- it sees
 the rows, tokens and positions of the first pass of a step and of the passes over the prompt. `draft proposals`: the
