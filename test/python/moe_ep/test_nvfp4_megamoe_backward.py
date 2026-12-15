@@ -33,9 +33,12 @@ pytestmark = pytest.mark.L0
 def _require_sm100() -> None:
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
-    major, minor = torch.cuda.get_device_capability()
-    if major != 10:
-        pytest.skip(f"SM100-family (10.x) required for NVFP4 MegaMoE; found SM{major}{minor}")
+    try:
+        from cudnn.moe_ep._nvfp4_compat import require_nvfp4_cutedsl
+
+        require_nvfp4_cutedsl("NVFP4 MegaMoE backward tests", torch.device("cuda"))
+    except (ImportError, NotImplementedError, RuntimeError) as exc:
+        pytest.skip(str(exc))
 
 
 def _alloc_bundle(reqs, cls, device):
@@ -215,6 +218,18 @@ def test_nvfp4_moe_ep_apply_autograd_and_main_grad():
         torch.testing.assert_close(w1_mg, dw1_auto, atol=5e-2, rtol=5e-2)
         torch.testing.assert_close(w2_mg, dw2_auto, atol=5e-2, rtol=5e-2)
 
+        # 3. main_grad aliasing FP32 master weights (detached alias or aligned partial slice) must be rejected before forward
+        w1_fp32 = w1.detach().float().requires_grad_(True)
+        w2_fp32 = w2.detach().float().requires_grad_(True)
+        with pytest.raises(ValueError, match="must not alias"):
+            nvfp4_moe_ep_apply(x, topk_weights, w1_fp32, w2_fp32, topk_idx, op, w1_main_grad=w1_fp32.detach(), w2_main_grad=w2_mg)
+        slab = torch.zeros((e + 1, 2 * i, h), dtype=torch.float32, device=x.device)
+        w1_part = slab[:e].requires_grad_(True)
+        w1_mg_part = slab[1 : e + 1]
+        assert w1_mg_part.data_ptr() % 16 == 0
+        with pytest.raises(ValueError, match="must not alias"):
+            nvfp4_moe_ep_apply(x, topk_weights, w1_part, w2_fp32, topk_idx, op, w1_main_grad=w1_mg_part, w2_main_grad=w2_mg)
+
 
 @pytest.mark.parametrize("rht_wgrad", [False, True])
 def test_nvfp4_megamoe_recompute_fc1_matches_saved_dw2_exact(rht_wgrad):
@@ -351,11 +366,14 @@ def test_nvfp4_megamoe_autograd_record_guard_retain_graph_and_zero_sync_pack():
     s_cap.synchronize()
     assert isinstance(bw0.w1_norm, torch.Tensor) and bw0.w1_norm.device == w1.device
     g_pack = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g_pack, stream=s_cap):
-        fw_g, bw_g = MoeEpNvfp4ForwardWeights.from_master_2d(w1.detach(), w2.detach(), fused_forward=True)
-    g_pack.replay()
-    torch.cuda.synchronize()
-    assert torch.isfinite(bw_g.w1_norm).all() and torch.isfinite(bw_g.w2_norm).all()
+    try:
+        with torch.cuda.graph(g_pack, stream=s_cap):
+            fw_g, bw_g = MoeEpNvfp4ForwardWeights.from_master_2d(w1.detach(), w2.detach(), fused_forward=True)
+        g_pack.replay()
+        torch.cuda.synchronize()
+        assert torch.isfinite(bw_g.w1_norm).all() and torch.isfinite(bw_g.w2_norm).all()
+    finally:
+        g_pack.reset()
 
     cfg = _make_cfg(t=t, e=e, h=h, i=i, k=k, fused_fwd=True, sr=False, rht_wgrad=False)
     with MoeEp(cfg) as op:
@@ -489,6 +507,7 @@ def test_nvfp4_megamoe_scalar_sr_distinct_operands_rng_bounds_and_recompute_extr
     # 1. Distinct Philox keys for dY vs dGU on identical inputs
     x_mid = torch.full((256, 256), 2.5, device="cuda", dtype=torch.float32)
     x_mid[:, 0::16] = 6.0
+    x_mid[0::16, :] = 6.0
     norm = torch.tensor([1.0], device="cuda", dtype=torch.float32)
     rng = torch.tensor([123, 456], device="cuda", dtype=torch.int32)
     base0 = torch.tensor([0], device="cuda", dtype=torch.int64)
@@ -500,6 +519,38 @@ def test_nvfp4_megamoe_scalar_sr_distinct_operands_rng_bounds_and_recompute_extr
     p_dgu.run(x_mid, norm, d_b, s_b, rng_state=rng, tile_base=base0, tile_offset=0)
     torch.cuda.synchronize()
     assert not torch.equal(d_a, d_b)
+
+    # 1b. Batched DualPack generic kernel must also produce distinct SR draws for dY (fc2_b) vs dGU (fc1_b)
+    # on BOTH feature and token axes at equal width (256), while staying repeatable for the same seed.
+    from cudnn.moe_ep._nvfp4_pack import DualPack
+    from cudnn.moe_ep._nvfp4_schedule import WindowBindings
+
+    dev = torch.device("cuda")
+    w_out = {
+        "fc1_b": torch.empty((1, 256, 128), dtype=torch.uint8, device=dev),
+        "fc1_sfb": torch.empty((1, 256, 16), dtype=torch.float8_e4m3fn, device=dev),
+        "fc2_b": torch.empty((1, 256, 128), dtype=torch.uint8, device=dev),
+        "fc2_sfb": torch.empty((1, 256, 16), dtype=torch.float8_e4m3fn, device=dev),
+    }
+    wb = WindowBindings(w_out, 1, dev, write=True)
+    wb.bind(MoeEpTrainingBackwardOutputs(**w_out))
+    dp_dy = DualPack(256, 256, torch.float32, dev, wb, "fc2_b", "fc2_sfb", stochastic_rounding=True)
+    dp_dgu = DualPack(256, 256, torch.float32, dev, wb, "fc1_b", "fc1_sfb", stochastic_rounding=True)
+    dp_dy.run(x_mid, norm, wb.external, base0, 0, rng_state=rng)
+    dp_dgu.run(x_mid, norm, wb.external, base0, 0, rng_state=rng)
+    torch.cuda.synchronize()
+    dy_feat_1 = dp_dy.payload.clone()
+    dgu_feat_1 = dp_dgu.payload.clone()
+    dy_tok_1 = w_out["fc2_b"].clone()
+    dgu_tok_1 = w_out["fc1_b"].clone()
+    assert not torch.equal(dy_feat_1, dgu_feat_1)
+    assert not torch.equal(dy_tok_1, dgu_tok_1)
+    # Repeatability with same seed/offset
+    dp_dy.run(x_mid, norm, wb.external, base0, 0, rng_state=rng)
+    dp_dgu.run(x_mid, norm, wb.external, base0, 0, rng_state=rng)
+    torch.cuda.synchronize()
+    assert torch.equal(dp_dy.payload, dy_feat_1) and torch.equal(w_out["fc2_b"], dy_tok_1)
+    assert torch.equal(dp_dgu.payload, dgu_feat_1) and torch.equal(w_out["fc1_b"], dgu_tok_1)
 
     # 2. Out-of-range rng_seed / rng_offset must raise ValueError instead of masking silently
     t, e, h, i, k = 32, 4, 256, 256, 2
@@ -599,6 +650,21 @@ def test_nvfp4_megamoe_recompute_fc1_scalar_fallback_under_empty_cache_pressure(
     torch.testing.assert_close(grads[True][1], grads[False][1], atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(grads[True][2], grads[False][2], atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(grads[True][3], grads[False][3], atol=2e-2, rtol=2e-2)
+
+
+def test_nvfp4_megamoe_paired_from_master_2d_sm107_decline(monkeypatch):
+    """Rule 7: paired MoeEpNvfp4ForwardWeights.from_master_2d declines SM107 + CUDA < 13.4 before JIT."""
+    import cudnn.moe_ep._nvfp4_compat as compat_mod
+
+    with monkeypatch.context() as mp:
+        mp.setattr(compat_mod, "cutedsl_requirement_error", lambda *a, **kw: None)
+        mp.setattr(compat_mod, "cutedsl_arch_requirement_error", lambda cc: None)
+        mp.setattr(torch.cuda, "get_device_capability", lambda dev: (10, 7))
+        mp.setattr(compat_mod, "_dsl_compiler_version", lambda: (12, 9))
+        w1_m = torch.empty((2, 256, 128), dtype=torch.bfloat16, device="meta")
+        w2_m = torch.empty((2, 128, 128), dtype=torch.bfloat16, device="meta")
+        with pytest.raises(RuntimeError, match="CUDA 13.4"):
+            MoeEpNvfp4ForwardWeights.from_master_2d(w1_m, w2_m, fused_forward=True)
 
 
 def test_nvfp4_megamoe_recompute_fc1_square_h_eq_2i_logical_and_zero_sync_eager():

@@ -433,13 +433,16 @@ class MoeEpNvfp4ForwardWeights:
         Returns ``(forward_weights, backward_weights)`` whose ``W`` and ``W^T``
         packs are bitwise transpose-consistent.
         """
-        from cudnn.ops import nvfp4_weight_2d_quantize_forward
-
         if w1.ndim != 3 or w2.ndim != 3 or w2.shape != (w1.shape[0], w1.shape[2], w1.shape[1] // 2) or w2.device != w1.device:
             raise ValueError("expected master weights [E,2I,H] and [E,H,I] on one CUDA device")
         e, two_i, h = w1.shape
         i = two_i // 2
         dev = w1.device
+        from ._nvfp4_compat import require_nvfp4_cutedsl
+
+        require_nvfp4_cutedsl("NVFP4 master weight quantization", dev)
+        from cudnn.ops import nvfp4_weight_2d_quantize_forward
+
         w1_n_arg = None if w1_norm is None else positive_fp32(w1_norm, "w1_norm")
         w2_n_arg = None if w2_norm is None else positive_fp32(w2_norm, "w2_norm")
         enc1 = None if w1_n_arg is None else torch.tensor([w1_n_arg], dtype=torch.float32, device=dev)

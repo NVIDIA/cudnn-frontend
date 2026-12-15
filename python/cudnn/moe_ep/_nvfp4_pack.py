@@ -483,6 +483,14 @@ class DualPack:
         self.scale_field = bindings.names.index(sf_name)
         self.fc2_a_field = bindings.names.index("fc2_a") if self.local_pre else -1
         self.fc2_sfa_field = bindings.names.index("fc2_sfa") if self.local_pre else -1
+        # Distinct per-(operand, axis) Philox keys so batched dY (fc2_b) and dGU (fc1_b)
+        # never reuse identical SR draws when H == 2 * I and I % 256 != 0.
+        if data_name == "fc1_b":
+            self.philox_feat_key = 0x13579BDF
+            self.philox_tok_key = 0x2468ACE0
+        else:
+            self.philox_feat_key = 0x5A5AA5A5
+            self.philox_tok_key = 0xA5A55A5A
         self.dtype = cutlass.BFloat16 if dtype == torch.bfloat16 else cutlass.Float32
         self.vector = 8 if dtype == torch.bfloat16 else 4
         blocks = (width + 63) // 64
@@ -920,7 +928,7 @@ class DualPack:
                         rng_state=rng_state,
                         c0=feat_idx.to(cutlass.Uint32),
                         c1=tile_base.to(cutlass.Uint32),
-                        k1_const=0x5A5AA5A5,
+                        k1_const=self.philox_feat_key,
                     )
                     feature[feat_idx] = packed
                     sf_block = (row // 128) * ((self.width + 63) // 64) + col // 64
@@ -941,7 +949,7 @@ class DualPack:
                         rng_state=rng_state,
                         c0=(at & cutlass.Int64(0xFFFFFFFF)).to(cutlass.Uint32),
                         c1=(at >> cutlass.Int64(32)).to(cutlass.Uint32),
-                        k1_const=0xA5A55A5A,
+                        k1_const=self.philox_tok_key,
                     )
                     cute.arch.store(data + at, packed)
                     cute.arch.store(scales + at, scale.bitcast(cutlass.Uint8))
@@ -988,7 +996,7 @@ class DualPack:
                         rng_state=rng_state,
                         c0=feat_idx.to(cutlass.Uint32),
                         c1=tile_base.to(cutlass.Uint32),
-                        k1_const=0x5A5AA5A5,
+                        k1_const=self.philox_feat_key,
                     )
                     feature[feat_idx] = packed
                     sf_block = (row // 128) * ((self.width + 63) // 64) + col // 64
@@ -1011,7 +1019,7 @@ class DualPack:
                         rng_state=rng_state,
                         c0=(at & cutlass.Int64(0xFFFFFFFF)).to(cutlass.Uint32),
                         c1=(at >> cutlass.Int64(32)).to(cutlass.Uint32),
-                        k1_const=0xA5A55A5A,
+                        k1_const=self.philox_tok_key,
                     )
                     data = cute.make_ptr(cutlass.Int64, table[self.data_field], cute.AddressSpace.gmem)
                     scales = cute.make_ptr(cutlass.Uint8, table[self.scale_field], cute.AddressSpace.gmem)
