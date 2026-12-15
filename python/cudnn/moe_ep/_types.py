@@ -785,8 +785,9 @@ class MoeEpTrainingWgradOutputs:
     ``(E_local, I, H)``. Each is either row-major in that shape
     (``MoeEpWgradLayout.GEMM_ROW_MAJOR``) or the transpose of a contiguous
     weight-oriented buffer, e.g. ``grad_w1.transpose(1, 2)`` for a contiguous
-    ``(E_local, 2I, H)`` gradient (``WEIGHT_ROW_MAJOR``). The dW1 columns
-    follow ``fc1_b``: gate and up interleaved in 32-column strips.
+    ``(E_local, 2I, H)`` gradient (``WEIGHT_ROW_MAJOR``). For MXFP8, the dW1
+    columns follow ``fc1_b`` with gate and up interleaved in 32-column strips;
+    for NVFP4, dW1 uses contiguous gate-then-up order (``[gate, up]`` along ``2I``).
     """
 
     fc1: torch.Tensor

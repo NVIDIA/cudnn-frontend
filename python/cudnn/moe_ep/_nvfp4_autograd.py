@@ -220,11 +220,27 @@ class MoeEpNvfp4Function(torch.autograd.Function):
             raise ValueError("supply both w1_main_grad and w2_main_grad")
         if accumulate_wgrad and w1_main_grad is None:
             raise ValueError("accumulate_wgrad=True requires w1_main_grad and w2_main_grad")
+        caller_targets: dict[str, torch.Tensor] = {}
         if w1_main_grad is not None:
+            if w1_main_grad.is_neg() or w2_main_grad.is_neg():
+                raise ValueError("w1_main_grad and w2_main_grad must not be lazy-negative views")
             validate_training_non_aliasing({"w1_main_grad": w1_main_grad, "w2_main_grad": w2_main_grad})
+            caller_targets["w1_main_grad"] = w1_main_grad
+            caller_targets["w2_main_grad"] = w2_main_grad
+        if forward_record is not None:
+            for f in fields(MoeEpTrainingForwardOutputs):
+                buf = getattr(forward_record, f.name, None)
+                if isinstance(buf, torch.Tensor):
+                    caller_targets[f"forward_record.{f.name}"] = buf
+        if backward_out is not None:
+            for f in fields(MoeEpTrainingBackwardOutputs):
+                buf = getattr(backward_out, f.name, None)
+                if isinstance(buf, torch.Tensor):
+                    caller_targets[f"backward_out.{f.name}"] = buf
+        if caller_targets:
             validate_readonly_against_outputs(
                 {"w1_master": w1_master, "w2_master": w2_master},
-                {"w1_main_grad": w1_main_grad, "w2_main_grad": w2_main_grad},
+                caller_targets,
             )
         if (forward_weights is None) != (backward_weights is None):
             raise ValueError("supply both forward_weights and backward_weights together, or omit both to auto-quantize master weights")

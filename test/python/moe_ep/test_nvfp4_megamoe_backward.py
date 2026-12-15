@@ -230,6 +230,19 @@ def test_nvfp4_moe_ep_apply_autograd_and_main_grad():
         with pytest.raises(ValueError, match="must not alias"):
             nvfp4_moe_ep_apply(x, topk_weights, w1_part, w2_fp32, topk_idx, op, w1_main_grad=w1_mg_part, w2_main_grad=w2_mg)
 
+        # 3b. Caller forward_record or backward_out overlapping BF16 master weights must also be rejected before forward
+        reqs = op._training_requirements
+        rec_alias = _alloc_bundle(reqs, MoeEpTrainingForwardOutputs, x.device)
+        bout_alias = _alloc_bundle(reqs, MoeEpTrainingBackwardOutputs, x.device)
+        w1_snapshot = w1.detach().clone()
+        rec_w1_alias = replace(rec_alias, output=w1.detach()[0, :t, :])
+        with pytest.raises(ValueError, match="must not alias"):
+            nvfp4_moe_ep_apply(x, topk_weights, w1, w2, topk_idx, op, forward_record=rec_w1_alias)
+        bout_w1_alias = replace(bout_alias, grad_activation=w1.detach()[0, :t, :])
+        with pytest.raises(ValueError, match="must not alias"):
+            nvfp4_moe_ep_apply(x, topk_weights, w1, w2, topk_idx, op, backward_out=bout_w1_alias)
+        torch.testing.assert_close(w1.detach(), w1_snapshot, atol=0, rtol=0)
+
         # 4. Upstream gradient aliasing forward output (e.g. y.backward(y.detach())) must match cloned gradient
         x.grad = topk_weights.grad = w1.grad = w2.grad = None
         y_det = nvfp4_moe_ep_apply(x, topk_weights, w1, w2, topk_idx, op)
@@ -265,9 +278,8 @@ def test_nvfp4_megamoe_recompute_fc1_matches_saved_dw2_exact(rht_wgrad, norm_val
     topk_idx = torch.stack([torch.randperm(e, device="cuda")[:k] for _ in range(t)]).to(torch.int32).contiguous()
     topk_weights = torch.softmax(torch.randn(t, k, device="cuda", dtype=torch.float32), dim=-1).contiguous()
     dy = (torch.randn(t, h, device="cuda", dtype=torch.bfloat16) * 0.5).contiguous()
-    fw, bw = MoeEpNvfp4ForwardWeights.from_master_2d(w1, w2, fused_forward=True)
-    if norm_val != 1.0:
-        fw = replace(fw, fc1_norm_const=torch.full_like(fw.fc1_norm_const, norm_val))
+    fc1_norm_arg = None if norm_val == 1.0 else torch.full((e,), norm_val, dtype=torch.float32, device=x.device)
+    fw, bw = MoeEpNvfp4ForwardWeights.from_master_2d(w1, w2, fc1_norm_const=fc1_norm_arg, fused_forward=True)
 
     grads = {}
     packed_a = {}
@@ -564,8 +576,8 @@ def test_nvfp4_megamoe_autograd_record_guard_retain_graph_and_zero_sync_pack():
 def test_nvfp4_megamoe_deferred_wgrad_nonsquare_bundle_layouts():
     _require_sm100()
     torch.manual_seed(53)
-    # Non-square H != 2I and H != I to expose any GEMM_ROW_MAJOR / WEIGHT_ROW_MAJOR transpose mismatch
-    t, e, h, i, k = 48, 4, 512, 256, 2
+    # Non-square H != 2I and H != I so both dW1 (2I x H = 512 x 768) and dW2 (H x I = 768 x 256) are non-square
+    t, e, h, i, k = 48, 4, 768, 256, 2
     x = (torch.randn(t, h, device="cuda", dtype=torch.bfloat16) * 0.5).contiguous()
     w1 = (torch.randn(e, 2 * i, h, device="cuda", dtype=torch.bfloat16) * 0.1).contiguous()
     w2 = (torch.randn(e, h, i, device="cuda", dtype=torch.bfloat16) * 0.1).contiguous()

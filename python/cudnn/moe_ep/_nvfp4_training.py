@@ -904,5 +904,7 @@ class Nvfp4Training:
         for weight, shape in ((dw1, (e, 2 * self.i, self.h)), (dw2, (e, self.h, self.i))):
             if weight.shape != shape or weight.dtype != torch.float32 or weight.device != self.device or not weight.is_contiguous():
                 raise ValueError(f"expected contiguous FP32 weight gradient of shape {shape} on {self.device}")
+            if weight.is_neg():
+                raise ValueError("NVFP4 weight gradient buffers must not be lazy-negative views")
             if weight.data_ptr() % 16:
                 raise ValueError("NVFP4 weight gradient buffers must be 16-byte aligned")
