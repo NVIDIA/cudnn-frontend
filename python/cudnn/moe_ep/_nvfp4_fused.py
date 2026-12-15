@@ -977,6 +977,8 @@ class FusedForward:
         main = torch.cuda.current_stream(self.device)
         stream = cuda.CUstream(main.cuda_stream)
         n = x.shape[0]
+        x = x.resolve_neg()
+        prob = prob.resolve_neg()
         x_in = x if (x.is_contiguous() and x.data_ptr() % 16 == 0) else x.clone(memory_format=torch.contiguous_format)
         ids_in = ids if (ids.is_contiguous() and ids.data_ptr() % ids.element_size() == 0) else ids.clone(memory_format=torch.contiguous_format)
         prob_in = prob if (prob.is_contiguous() and prob.data_ptr() % 4 == 0) else prob.clone(memory_format=torch.contiguous_format)

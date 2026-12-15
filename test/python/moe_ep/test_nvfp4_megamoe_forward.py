@@ -315,6 +315,13 @@ def test_nvfp4_megamoe_forward_cuda_graph_clamp_and_zero_sync():
         torch.cuda.synchronize()
         torch.testing.assert_close(y_neg, y_eager, atol=0, rtol=0)
 
+        # Lazy-negative contiguous routing probabilities must also materialize before kernel launch
+        prob_neg = torch._neg_view(-topk_weights)
+        assert prob_neg.is_neg() and prob_neg.is_contiguous()
+        y_prob_neg = op.training_forward(x, topk_idx, prob_neg, weights=fw, out=out).clone()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(y_prob_neg, y_eager, atol=0, rtol=0)
+
 
 def test_nvfp4_megamoe_forward_config_validation(monkeypatch):
     with pytest.raises(ValueError, match="nvfp4_fused_forward"):
@@ -395,6 +402,55 @@ def test_nvfp4_megamoe_forward_config_validation(monkeypatch):
         mp.setenv("CUDNN_NVFP4_FUSED_GATHER_CLUSTERS", "")
         with pytest.raises(ValueError):
             compat_mod.parse_fused_forward_env_overrides()
+
+    # Unchecked vendor diagnostic env vars must not crash import/init or disable combine
+    import os
+    import subprocess
+    import sys
+
+    env = dict(
+        os.environ,
+        MEGA_DEDUP_WAIT_SLEEP_NS="bad",
+        MEGA_DEDUP_WAIT_SLEEP_MAX_NS="bad",
+        MEGA_DIAG_SKIP_TOKEN_BACK="1",
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from cudnn.moe_ep._trt_blackwell.communication.nvlink_domain.token_comm_dedup import TokenCommDedup; "
+            "assert TokenCommDedup.fc2_done_wait_sleep_ns == 500; "
+            "assert TokenCommDedup.fc2_done_wait_sleep_max_ns == 8000",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.parametrize(("num_tokens", "top_k"), [(65, 3), (64, 3), (65, 2)])
+def test_nvfp4_megamoe_forward_odd_and_even_route_capacities(num_tokens, top_k):
+    """Odd T*K capacities (e.g. 65*3=195) must use a bounded scalar router tail without OOB loads."""
+    _require_sm100()
+    torch.manual_seed(77 + num_tokens * 7 + top_k)
+    e, h, i = 4, 256, 256
+    x = (torch.randn(num_tokens, h, device="cuda", dtype=torch.bfloat16) * 0.5).contiguous()
+    w1 = (torch.randn(e, 2 * i, h, device="cuda", dtype=torch.bfloat16) * 0.1).contiguous()
+    w2 = (torch.randn(e, h, i, device="cuda", dtype=torch.bfloat16) * 0.1).contiguous()
+    topk_idx = torch.stack([torch.randperm(e, device="cuda")[:top_k] for _ in range(num_tokens)]).to(torch.int32).contiguous()
+    topk_weights = torch.softmax(torch.randn(num_tokens, top_k, device="cuda", dtype=torch.float32), dim=-1).contiguous()
+    fw = MoeEpNvfp4FusedForwardWeights.from_master_2d(w1, w2)
+    cfg = _make_config(t=num_tokens, e=e, h=h, i=i, k=top_k)
+    with MoeEp(cfg) as op:
+        reqs = op.prepare_training(device="cuda")
+        out = _alloc_forward_out(reqs, x.device)
+        y = op.training_forward(x, topk_idx, topk_weights, weights=fw, out=out)
+        torch.cuda.synchronize()
+        ref = _ref_moe_swiglu(x, w1, w2, topk_idx, topk_weights)
+        assert torch.isfinite(y).all()
+        assert F.cosine_similarity(y.float().reshape(-1), ref.reshape(-1), dim=0).item() > 0.96
 
 
 def test_nvfp4_megamoe_fast_route_table_leader_handoff_parity():

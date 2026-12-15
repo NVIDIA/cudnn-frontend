@@ -1378,10 +1378,10 @@ class TokenCommDedup(KernelComponent):
     # Epilogue-tail ring (in the kernel's FC2 staging SMEM): two fill buffers of one copy.
     epilogue_tail_fill_buffers: ClassVar[int] = 2
     epilogue_tail_copies_per_fill: ClassVar[int] = 1
-    # Combine-warp fc2_done prefix-wait spin cadence (ns). Diagnostic override: MEGA_DEDUP_WAIT_SLEEP_NS.
-    fc2_done_wait_sleep_ns: ClassVar[int] = int(os.environ.get("MEGA_DEDUP_WAIT_SLEEP_NS", "500"))
-    # Backoff cap (ns) of that spin; polling every 0.5 us slows the MMA/epilogue warps (DSV4 T8192: -12 us).
-    fc2_done_wait_sleep_max_ns: ClassVar[int] = int(os.environ.get("MEGA_DEDUP_WAIT_SLEEP_MAX_NS", "8000"))
+    # Combine-warp fc2_done prefix-wait spin cadence (ns).
+    fc2_done_wait_sleep_ns: ClassVar[int] = 500
+    # Backoff cap (ns) of that spin; polling every 0.5 us slows the MMA/epilogue warps.
+    fc2_done_wait_sleep_max_ns: ClassVar[int] = 8000
     # SMEM cap per combine warp for the fill buffers (reuse mode shares the token_in overlay).
     stage_ring_budget_bytes: ClassVar[int] = 12288
     transfer_lifetime_barrier_id: ClassVar[int] = 9
@@ -1991,17 +1991,6 @@ class TokenCommDedup(KernelComponent):
                     (self.transfer_warp_count, self.token_back_stage_slots, chunk_elements),
                     byte_alignment=16,
                 )
-        if False:  # bf16-only combine: no scale stage
-            sf_row_bytes = self.combine_sf_hidden_padded * int(self.combine_format.scale_dtype.width) // 8
-            if sf_row_bytes > available_bytes_per_warp:
-                raise ValueError("Token-back scale row exceeds its per-warp stage.")
-            token_back_lifetime.register_tensor(
-                self.token_back_sf_smem_region,
-                self.combine_format.scale_dtype,
-                (self.transfer_warp_count, (self.combine_format.scale_block, self.combine_sf_hidden_padded)),
-                stride=(self.combine_sf_hidden_padded, (0, 1)),
-                byte_alignment=16,
-            )
 
     @cute.jit
     def fc1_ready_counter_pointer(self, device_workspace: DeviceWorkspace) -> cute.Pointer:
@@ -2759,16 +2748,6 @@ class TokenCommDedup(KernelComponent):
         iket.range_pop()
         if cutlass.const_expr(pdl_after_drain):
             cute.arch.griddepcontrol_launch_dependents()
-        if cutlass.const_expr(os.environ.get("MEGA_USE_NCU", "0") == "1"):
-            iket.range_push("tail.ncu_finalize")
-            self._nvlink_barrier.finalize(
-                1,
-                self.transfer_thread_count,
-                Int32(self.promised_launchable_sm_count),
-                self._linear_cta_idx,
-                transfer_thread_idx,
-            )
-            iket.range_pop()
 
 
 __all__ = ["TokenCommDedup"]

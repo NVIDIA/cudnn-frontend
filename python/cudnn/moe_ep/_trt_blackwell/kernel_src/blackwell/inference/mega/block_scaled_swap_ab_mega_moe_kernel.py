@@ -300,13 +300,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             else 1 if self.token_back_mode in ("reuse_dispatch_warps", "hybrid_warps") else 2
         )
         requested_poll_cap = impl_desc.get("dedup_poll_max_sleep_ns")
-        self.dedup_poll_max_sleep_ns = int(
-            requested_poll_cap
-            if requested_poll_cap is not None
-            else os.environ.get("MEGA_DEDUP_WAIT_SLEEP_MAX_NS", self.default_dedup_poll_max_sleep_ns)
-        )
-        # Diagnostic only (MEGA_DIAG_SKIP_TOKEN_BACK=1): the combine warps do nothing and the output is wrong.
-        self._diag_skip_token_back = os.environ.get("MEGA_DIAG_SKIP_TOKEN_BACK", "0") == "1"
+        self.dedup_poll_max_sleep_ns = int(requested_poll_cap if requested_poll_cap is not None else self.default_dedup_poll_max_sleep_ns)
+        self._diag_skip_token_back = False
         if self.combine_dedup:
             # The one-round router and tail parity are TRT-LLM-local and exist only in the NVLink token comm, not in
             # the dedup one; the fused shared expert is not wired into the dedup epilogue.

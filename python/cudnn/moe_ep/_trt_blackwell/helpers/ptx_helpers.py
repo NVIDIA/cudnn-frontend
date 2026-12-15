@@ -1361,7 +1361,6 @@ __all__ = [
     "stg_v4_b32",
     "stg_v8_b32",
     "tma_load_1d",
-    "fence_acq_rel_gpu",
     "f32x2_pack",
     "fma_rn_f32x2_bf16x2",
     "fma_rn_f32x2_bf16x2_unpacked",

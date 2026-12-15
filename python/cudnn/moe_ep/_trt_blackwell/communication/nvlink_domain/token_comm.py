@@ -1134,27 +1134,60 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
         topk_vectors = cute.logical_divide(cute.zipped_divide(topk_flat, (tile_span,)), (elements_per_vector, None))
         load_atom = _copy_atom(topk_indices.dtype, 128)
         expert_registers = cute.make_rmem_tensor((elements_per_thread,), cutlass.Int32)
+        has_vector_tail: cutlass.Constexpr[bool] = (maximum_elements % elements_per_vector) != 0
         if cutlass.const_expr(topk_indices.dtype.width == 64):
             raw_indices = cute.make_rmem_tensor((elements_per_thread,), topk_indices.dtype)
             raw_vectors = cute.zipped_divide(raw_indices, (elements_per_vector,))
             for load_round in cutlass.range_constexpr(load_round_count):
                 tile_begin = Int32(load_round * tile_span) + self._router_grid_thread_idx * Int32(elements_per_vector)
-                if tile_begin < actual_elements:
-                    cute.copy(
-                        load_atom,
-                        mark_alignment(topk_vectors[(None, self._router_grid_thread_idx), load_round], 16),
-                        raw_vectors[None, load_round],
-                    )
+                if cutlass.const_expr(has_vector_tail):
+                    if tile_begin + Int32(elements_per_vector) <= actual_elements:
+                        cute.copy(
+                            load_atom,
+                            mark_alignment(topk_vectors[(None, self._router_grid_thread_idx), load_round], 16),
+                            raw_vectors[None, load_round],
+                        )
+                    elif tile_begin < actual_elements:
+                        for lane in cutlass.range_constexpr(elements_per_vector):
+                            elem_idx = tile_begin + Int32(lane)
+                            reg_idx = load_round * elements_per_vector + lane
+                            if elem_idx < actual_elements:
+                                raw_indices[reg_idx] = topk_flat[elem_idx]
+                            else:
+                                raw_indices[reg_idx] = topk_indices.dtype(-1)
+                else:
+                    if tile_begin < actual_elements:
+                        cute.copy(
+                            load_atom,
+                            mark_alignment(topk_vectors[(None, self._router_grid_thread_idx), load_round], 16),
+                            raw_vectors[None, load_round],
+                        )
         else:
             expert_vectors = cute.zipped_divide(expert_registers, (elements_per_vector,))
             for load_round in cutlass.range_constexpr(load_round_count):
                 tile_begin = Int32(load_round * tile_span) + self._router_grid_thread_idx * Int32(elements_per_vector)
-                if tile_begin < actual_elements:
-                    cute.copy(
-                        load_atom,
-                        mark_alignment(topk_vectors[(None, self._router_grid_thread_idx), load_round], 16),
-                        expert_vectors[None, load_round],
-                    )
+                if cutlass.const_expr(has_vector_tail):
+                    if tile_begin + Int32(elements_per_vector) <= actual_elements:
+                        cute.copy(
+                            load_atom,
+                            mark_alignment(topk_vectors[(None, self._router_grid_thread_idx), load_round], 16),
+                            expert_vectors[None, load_round],
+                        )
+                    elif tile_begin < actual_elements:
+                        for lane in cutlass.range_constexpr(elements_per_vector):
+                            elem_idx = tile_begin + Int32(lane)
+                            reg_idx = load_round * elements_per_vector + lane
+                            if elem_idx < actual_elements:
+                                expert_registers[reg_idx] = Int32(topk_flat[elem_idx])
+                            else:
+                                expert_registers[reg_idx] = Int32(-1)
+                else:
+                    if tile_begin < actual_elements:
+                        cute.copy(
+                            load_atom,
+                            mark_alignment(topk_vectors[(None, self._router_grid_thread_idx), load_round], 16),
+                            expert_vectors[None, load_round],
+                        )
 
         score_registers = None
         if cutlass.const_expr(self.apply_topk_at_fc1):
@@ -1167,12 +1200,28 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
             score_register_vectors = cute.zipped_divide(score_registers, (elements_per_vector,))
             for load_round in cutlass.range_constexpr(load_round_count):
                 tile_begin = Int32(load_round * tile_span) + self._router_grid_thread_idx * Int32(elements_per_vector)
-                if tile_begin < actual_elements:
-                    cute.copy(
-                        score_atom,
-                        mark_alignment(score_vectors[(None, self._router_grid_thread_idx), load_round], 16),
-                        score_register_vectors[None, load_round],
-                    )
+                if cutlass.const_expr(has_vector_tail):
+                    if tile_begin + Int32(elements_per_vector) <= actual_elements:
+                        cute.copy(
+                            score_atom,
+                            mark_alignment(score_vectors[(None, self._router_grid_thread_idx), load_round], 16),
+                            score_register_vectors[None, load_round],
+                        )
+                    elif tile_begin < actual_elements:
+                        for lane in cutlass.range_constexpr(elements_per_vector):
+                            elem_idx = tile_begin + Int32(lane)
+                            reg_idx = load_round * elements_per_vector + lane
+                            if elem_idx < actual_elements:
+                                score_registers[reg_idx] = scores_flat[elem_idx]
+                            else:
+                                score_registers[reg_idx] = cutlass.Float32(0.0)
+                else:
+                    if tile_begin < actual_elements:
+                        cute.copy(
+                            score_atom,
+                            mark_alignment(score_vectors[(None, self._router_grid_thread_idx), load_round], 16),
+                            score_register_vectors[None, load_round],
+                        )
 
         expert_registers_u32 = cute.recast_tensor(expert_registers, cutlass.Uint32)
         if cutlass.const_expr(topk_indices.dtype.width == 64):
@@ -3826,16 +3875,6 @@ class TokenCommNonDeterministic(KernelComponent):
             iket.range_pop()
             if cutlass.const_expr(pdl_after_drain):
                 cute.arch.griddepcontrol_launch_dependents()
-        if cutlass.const_expr(os.environ.get("MEGA_USE_NCU", "0") == "1"):
-            iket.range_push("tail.ncu_finalize")
-            self._nvlink_barrier.finalize(
-                1,
-                self.transfer_thread_count,
-                Int32(self.promised_launchable_sm_count),
-                self._linear_cta_idx,
-                transfer_thread_idx,
-            )
-            iket.range_pop()
 
 
 __all__ = ["TokenCommNonDeterministic", "TokenCommArgs"]
