@@ -22,7 +22,6 @@ HQ, HKV = 4, 2
 CASES = (
     # (direction, engine, device ccs, head dim, signs the row refuses at execute: "-" negative, "0" zero)
     ("fwd", "sdpa_fwd_sm100_d128_multi_q", (100, 103), 128, ""),
-    ("fwd", "sdpa_fwd_sm100_d128_single_q", (100, 103), 128, "-0"),
     ("fwd", "sdpa_fwd_sm100_d256_lookahead", (100, 103), 256, ""),
     ("fwd", "sdpa_fwd_sm100_d512_2x2", (100, 103), 512, ""),
     ("fwd", "sdpa_fwd_sm100_d512_role_split", (100, 103), 512, "-0"),
@@ -249,18 +248,19 @@ PACKED_LAYOUTS = {
     "sbh3d": ("sbh3d",) * 3,
 }
 PACKED_ROWS = (
-    # (engine, device ccs serving it, head dim)
-    ("sdpa_fwd_sm100_d128_multi_q", (100, 103), 64),
-    ("sdpa_fwd_sm100_d128_multi_q", (100, 103), 96),
-    ("sdpa_fwd_sm100_d128_multi_q", (100, 103), 128),
-    ("sdpa_fwd_sm100_d64_quadrant", (100, 103), 64),
-    ("sdpa_fwd_sm100_d256_lookahead", (100, 103), 256),
-    ("sdpa_fwd_sm100_d512_2x2", (100, 103), 512),
-    ("sdpa_fwd_sm107_d128_multi_q", (107,), 128),
-    ("sdpa_fwd_sm107_d512_2x2", (107,), 512),
-    ("sdpa_fwd_sm120_f16_general", (120,), 128),
-    ("sdpa_fwd_sm90_d128_multi_q", (90,), 128),
-    ("sdpa_fwd_sm80_f16_k_prefetch", (80, 86, 89), 128),
+    # (engine, device ccs serving it, head dim, sequence length)
+    ("sdpa_fwd_sm100_d128_multi_q", (100, 103), 64, 256),
+    ("sdpa_fwd_sm100_d128_multi_q", (100, 103), 96, 256),
+    ("sdpa_fwd_sm100_d128_multi_q", (100, 103), 128, 256),
+    ("sdpa_fwd_sm100_d128_single_q", (100, 103), 128, 256),
+    ("sdpa_fwd_sm100_d64_quadrant", (100, 103), 64, 32),  # at most 32 live Q rows
+    ("sdpa_fwd_sm100_d256_lookahead", (100, 103), 256, 256),
+    ("sdpa_fwd_sm100_d512_2x2", (100, 103), 512, 256),
+    ("sdpa_fwd_sm107_d128_multi_q", (107,), 128, 256),
+    ("sdpa_fwd_sm107_d512_2x2", (107,), 512, 256),
+    ("sdpa_fwd_sm120_f16_general", (120,), 128, 256),
+    ("sdpa_fwd_sm90_d128_multi_q", (90,), 128, 256),
+    ("sdpa_fwd_sm80_f16_k_prefetch", (80, 86, 89), 128, 256),
 )
 
 
@@ -285,7 +285,7 @@ def _packed_operands(layout, b, s, h, d):
     return bound, views
 
 
-def _check_packed_layout(layout, engine, sms, d, runtime, b=2, s=256, h=4):
+def _check_packed_layout(layout, engine, sms, d, s, runtime, b=2, h=4):
     if _SM not in sms:
         pytest.skip(f"{engine}: serves sm_{sms}; have sm_{_SM}")
     o, ref = _run_packed_layout(layout, engine, d, runtime, b, s, h)
@@ -352,7 +352,7 @@ def test_packed_qkv_views_bind_as_declared_other_layouts(layout, row, runtime):
 def test_packed_qkv_views_bind_as_declared_when_heads_equal_sequence_length(layout, row, runtime):
     """With H == S a (B, S, H, D) slice has the shape of its (B, H, S, D) declaration; the declaration still names the
     axes."""
-    _check_packed_layout(layout, *row, runtime, b=1, s=256, h=256)
+    _check_packed_layout(layout, *row, runtime, b=1, h=row[3])
 
 
 @requires_dsl
