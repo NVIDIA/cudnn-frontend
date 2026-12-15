@@ -136,8 +136,8 @@ def capturing(device: torch.device) -> bool:
 
 
 def get_pool(pool: torch.Tensor, num_q_heads: int) -> "GdnPool":
-    """The class's state next to ``pool`` (created on first use for every slot the pool's storage can hold from the
-    pool's offset, released when all storage wrappers for that allocation are freed)."""
+    """The class's state next to ``pool`` (created on first use for the visible slots of ``pool`` from its offset,
+    shared across same-origin prefix views, and released when all storage wrappers for that allocation are freed)."""
     key = pool_key(pool)
     storage = pool.untyped_storage()
     with _POOLS_LOCK:
@@ -156,9 +156,7 @@ def get_pool(pool: torch.Tensor, num_q_heads: int) -> "GdnPool":
             return gp
         if capturing(pool.device):
             raise RuntimeError("the first call on a pool allocates the class's state next to it: run it outside the CUDA graph" " capture")
-        slot_bytes = 4 * int(pool.shape[1]) * HEAD_DIM * HEAD_DIM
-        capacity = (storage.nbytes() - 4 * pool.storage_offset()) // slot_bytes
-        gp = GdnPool(max(capacity, int(pool.shape[0])), pool, num_q_heads)
+        gp = GdnPool(int(pool.shape[0]), pool, num_q_heads)
         gp._track_storage(key, storage)
         _POOLS[key] = gp
         return gp

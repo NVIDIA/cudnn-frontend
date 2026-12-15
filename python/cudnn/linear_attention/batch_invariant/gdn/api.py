@@ -186,7 +186,8 @@ def _integers(src: Union[Sequence[int], torch.Tensor]) -> List[int]:
             if not any(isinstance(x, bool) for x in values):
                 cu = [operator.index(x) for x in values]
         except TypeError:
-            pass
+            # Non-iterable or non-integer sequence elements fall through to raise `unsupported(...)` below.
+            cu = None
     if cu is None:
         raise unsupported(CLASS, "offsets that are not 1-D integers", "1-D integer offsets")
     return cu
@@ -474,33 +475,29 @@ def batch_invariant_gated_delta_net_forward(
     offs = cpu_offs
     if offs is None and (T >= CHUNK or cu_seqlens is None):
         offs = _host_offsets(cu_seqlens, None, T, integers_only=True)
-    if offs is not None and cu_seqlens is not None and cu_seqlens_cpu is not None and not capturing(dev):
-        # When non-capturing prefill/span has both offset tables and we must inspect host offsets or can verify without extra cost:
-        if T >= CHUNK:
-            dev_offs = _integers(cu_seqlens)
-            if dev_offs != offs:
-                raise unsupported(
-                    CLASS,
-                    "cu_seqlens and cu_seqlens_cpu with different values",
-                    "matching sequence offsets on the device and on the host",
-                )
 
     if offs is None or uses_step_kernel(max(b - a for a, b in zip(offs, offs[1:], strict=False))):
         if cu_seqlens is None and cpu_offs is None:
             empty_cu = gp.empty_cu()
             starts, ends = empty_cu, empty_cu
-        elif cpu_offs is not None:
-            if capturing(dev) and cu_seqlens is not None:
-                starts, ends = cu_seqlens[:-1], cu_seqlens[1:]
-            else:
-                (cu_dev,) = index_tensors("cu", cpu_offs, dev, lambda: (cpu_offs,))
-                starts, ends = cu_dev[:-1], cu_dev[1:]
-        else:
+        elif cu_seqlens is not None:
             starts, ends = cu_seqlens[:-1], cu_seqlens[1:]
+        else:
+            (cu_dev,) = index_tensors("cu", cpu_offs, dev, lambda: (cpu_offs,))
+            starts, ends = cu_dev[:-1], cu_dev[1:]
         prefix = gp.zero_prefix_slice(N) if prefix_lens is None else prefix_lens
         gp.rebuild(pool)
         gp.span(pool, slots, starts, ends, prefix, rows, scale_f, out)
         return _finish()
+
+    if cu_seqlens is not None and cu_seqlens_cpu is not None and not capturing(dev):
+        dev_offs = _integers(cu_seqlens)
+        if dev_offs != offs:
+            raise unsupported(
+                CLASS,
+                "cu_seqlens and cu_seqlens_cpu with different values",
+                "matching sequence offsets on the device and on the host",
+            )
 
     cu = None
     if cu_seqlens_cpu is None and cu_seqlens is not None and cu_seqlens.dtype == torch.int32:

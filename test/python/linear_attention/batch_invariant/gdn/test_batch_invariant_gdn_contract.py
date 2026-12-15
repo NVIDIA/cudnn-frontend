@@ -315,14 +315,71 @@ def test_unsupported_arguments_and_overlaps_raise_without_writing(gdn_device, mo
     with pytest.raises(BatchInvariantUnsupportedError, match="16-byte aligned"):
         fn(q, k, v, g, beta, cu_seqlens=cu, train_states=flat_ts[1 : 1 + 4 * HV * D * D].view(4, HV, D, D))
 
-    # Register pool, then verify train_states or pooled output overlapping any slot of a registered pool is refused
-    fn(q[:10], k[:10], v[:10], g[:10], beta[:10], initial_state=pool[:1])
+    # Register full 3-slot pool, then verify train_states or pooled output overlapping any slot of that registered pool is refused
+    fn(q[:10], k[:10], v[:10], g[:10], beta[:10], initial_state=pool, state_indices=_i32([0], gdn_device))
     kept = pool.clone()
     with pytest.raises(BatchInvariantUnsupportedError, match="state pool"):
         fn(q[:64], k[:64], v[:64], g[:64], beta[:64], train_states=pool)
     with pytest.raises(BatchInvariantUnsupportedError, match="state pool"):
         fn(q[:1], k[:1], v[:1], g[:1], beta[:1], initial_state=torch.zeros_like(pool[:1]), output=pool[1:2].view(torch.bfloat16).reshape(-1, HV, D)[:1])
     assert torch.equal(pool, kept)
+
+    # Eager short-span path (each sequence < 64 tokens, total T >= 64) with supplied cu_seqlens_cpu must NOT synchronize / read device cu_seqlens!
+    span_pool = torch.zeros(2, HV, D, D, device=gdn_device)
+    span_slots = _i32([0, 1], gdn_device)
+    cu_span = _i32([0, 32, 64], gdn_device)
+    pre_span0 = _i32([0, 0], gdn_device)
+    pre_span1 = _i32([32, 32], gdn_device)
+    out_span = torch.empty(64, HV, D, dtype=torch.bfloat16, device=gdn_device)
+    q_s1, k_s1, v_s1, g_s1, b_s1 = (t[64:128].contiguous() for t in (q, k, v, g, beta))
+    # Warm once, then verify even a brand-new offset shape [0, 31, 64] on an eager call neither reads device cu_seqlens nor uploads H2D!
+    fn(
+        q[:64],
+        k[:64],
+        v[:64],
+        g[:64],
+        beta[:64],
+        initial_state=span_pool,
+        state_indices=span_slots,
+        cu_seqlens=cu_span,
+        cu_seqlens_cpu=[0, 32, 64],
+        prefix_lens=pre_span0,
+        output=out_span,
+    )
+    cu_span_alt = _i32([0, 31, 64], gdn_device)
+    pre_span_alt = _i32([0, 0], gdn_device)
+    torch.cuda.synchronize(gdn_device)
+    prev_sync = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        fn(
+            q_s1,
+            k_s1,
+            v_s1,
+            g_s1,
+            b_s1,
+            initial_state=span_pool,
+            state_indices=span_slots,
+            cu_seqlens=cu_span,
+            cu_seqlens_cpu=[0, 32, 64],
+            prefix_lens=pre_span1,
+            output=out_span,
+        )
+        fn(
+            q_s1,
+            k_s1,
+            v_s1,
+            g_s1,
+            b_s1,
+            initial_state=span_pool,
+            state_indices=span_slots,
+            cu_seqlens=cu_span_alt,
+            cu_seqlens_cpu=[0, 31, 64],
+            prefix_lens=pre_span_alt,
+            output=out_span,
+        )
+    finally:
+        torch.cuda.set_sync_debug_mode(prev_sync)
 
 
 @pytest.mark.L0
@@ -470,18 +527,46 @@ def test_pool_views_dlpack_and_step_module_bounds(gdn_device):
     x, s0 = make_gdn_inputs(12, HQ, HV, 41, gdn_device)
     ref = cudnn.ops.batch_invariant_gated_delta_net_forward(*x, initial_state=s0[None].clone())["output"]
 
-    # DLPack views share pool side state; larger view over shorter registered storage is refused
+    # DLPack views share pool side state sized to the visible slot range; growing the range is refused, while disjoint
+    # slices of a shared backing arena register independently without false overlap errors!
     whole = torch.zeros(6, HV, D, D, device=gdn_device)
     whole[0] = s0
+    whole[2] = s0
     short = torch.from_dlpack(whole[:2])
     r0 = cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 0, 1), initial_state=short, state_indices=_i32([0], gdn_device))["output"]
     assert torch.equal(r0, ref[0:1])
-    with pytest.raises(BatchInvariantUnsupportedError):
+    assert get_pool(short, HQ).slots == 2
+    assert get_pool(whole[:1], HQ) is get_pool(short, HQ)
+    with pytest.raises(BatchInvariantUnsupportedError, match="holds the state of 2 slots"):
         cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 1, 2), initial_state=whole, state_indices=_i32([0], gdn_device))
     r1 = cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 1, 2), initial_state=torch.from_dlpack(short), state_indices=_i32([0], gdn_device))[
         "output"
     ]
     assert torch.equal(r1, ref[1:2])
+
+    # Disjoint adjacent views from one arena (`arena[:1]` and `arena[1:]`) get independent 1-slot side pools, while overlapping
+    # non-prefix views (`whole[1:3]` overlapping `whole[:2]`) are rejected!
+    with pytest.raises(BatchInvariantUnsupportedError, match="overlaps another state pool"):
+        cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 0, 1), initial_state=whole[1:3], state_indices=_i32([0], gdn_device))
+    arena = torch.zeros(2, HV, D, D, device=gdn_device)
+    arena[0] = s0
+    arena[1] = s0
+    sub0, sub1 = arena[:1], arena[1:]
+    a0 = cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 0, 5), initial_state=sub0, prefix_lens=_i32([0], gdn_device))["output"]
+    b0 = cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 0, 3), initial_state=sub1, prefix_lens=_i32([0], gdn_device))["output"]
+    gp_sub0, gp_sub1 = get_pool(sub0, HQ), get_pool(sub1, HQ)
+    assert gp_sub0 is not gp_sub1 and gp_sub0.slots == 1 and gp_sub1.slots == 1
+    a1 = cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 5, 6), initial_state=sub0)["output"]
+    b1 = cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 3, 4), initial_state=sub1)["output"]
+    assert torch.equal(torch.cat([a0, a1]), ref[:6])
+    assert torch.equal(torch.cat([b0, b1]), ref[:4])
+    with pytest.raises(BatchInvariantUnsupportedError, match="overlaps another state pool"):
+        cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 0, 1), initial_state=arena, state_indices=_i32([0], gdn_device))
+    # Same-origin range growth without another offset pool hits the explicit slot-growth guard
+    grow_arena = torch.zeros(2, HV, D, D, device=gdn_device)
+    cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 0, 1), initial_state=grow_arena[:1])
+    with pytest.raises(BatchInvariantUnsupportedError, match="holds the state of 1 slots"):
+        cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 0, 1), initial_state=grow_arena, state_indices=_i32([0], gdn_device))
 
     # Out-of-range slots and out-of-bounds [start, end) ranges in StepModule write nothing to pool/side buffers
     gp = get_pool(short, HQ)
@@ -597,7 +682,7 @@ def test_pool_views_dlpack_and_step_module_bounds(gdn_device):
         try:
             barrier.wait(timeout=10.0)
             got_pools[tid] = get_pool(shared_pool, HQ)
-        except BaseException as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             errors.append(exc)
 
     t0 = threading.Thread(target=worker, args=(0,))
@@ -614,7 +699,7 @@ def test_pool_views_dlpack_and_step_module_bounds(gdn_device):
     inf_caller_pool[0] = s0
     with torch.inference_mode():
         cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 0, 1), initial_state=inf_caller_pool, state_indices=_i32([0], gdn_device))
-    # Outside inference_mode: whole-chunk prefill (default and indexed) and subsequent decode succeed
+    # Outside inference_mode: whole-chunk prefill (both prefix view and full 2-slot pool) and subsequent decode succeed
     cudnn.ops.batch_invariant_gated_delta_net_forward(*x64, initial_state=inf_caller_pool[:1], cu_seqlens=cu64)
     cudnn.ops.batch_invariant_gated_delta_net_forward(*x64, initial_state=inf_caller_pool, state_indices=_i32([1], gdn_device), cu_seqlens=cu64)
     cudnn.ops.batch_invariant_gated_delta_net_forward(*_cut(x, 0, 1), initial_state=inf_caller_pool, state_indices=_i32([1], gdn_device))
@@ -817,7 +902,7 @@ def test_no_deprecation_warnings_and_ptx_pins():
             stream_fk,
             options=f"--enable-tvm-ffi --gpu-arch=sm_100a --opt-level 3 --keep-ptx --dump-dir={dump}",
         )
-        ptx_text = open(glob.glob(f"{dump}/*.ptx")[0], encoding="utf-8").read()
+        ptx_text = Path(glob.glob(f"{dump}/*.ptx")[0]).read_text(encoding="utf-8")
 
     pkg_warns = [w for w in caught if issubclass(w.category, DeprecationWarning) and "cudnn" in (w.filename or "")]
     assert not pkg_warns, [str(w.message) for w in pkg_warns]
@@ -892,7 +977,7 @@ def test_no_deprecation_warnings_and_ptx_pins():
                 make_fake_stream(use_tvm_ffi_env_stream=True),
                 options=f"--enable-tvm-ffi --gpu-arch=sm_100a --keep-ptx --dump-dir={step_dump}",
             )
-            step_ptx = open(glob.glob(f"{step_dump}/*.ptx")[0], encoding="utf-8").read()
+            step_ptx = Path(glob.glob(f"{step_dump}/*.ptx")[0]).read_text(encoding="utf-8")
             dep_bars = [ln for ln in step_ptx.splitlines() if "barrier.sync.aligned %" in ln]
             assert len(dep_bars) >= min_dep_barriers, (is_span, dep_bars)
 
