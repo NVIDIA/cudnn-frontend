@@ -29,6 +29,7 @@ here is what that fixture does not reach:
 """
 
 import importlib.util
+import re
 from math import prod
 
 import pytest
@@ -468,6 +469,19 @@ def test_grouped_value_heads_forward(launches, lengths, qk_heads, v_heads):
     assert torch.equal(out, run_engine(expanded, cu)[0]), "grouped value heads differ from the same q/k expanded per value head"
 
 
+@requires_hopper
+@pytest.mark.L0
+def test_grouped_value_heads_carried_state_bytes():
+    """With a nonzero carried state and an empty sequence, O and final_state are byte-equal to the expanded q/k call."""
+    tensors, expanded, cu, _ = make_grouped_case([200, 0, 77], 2, 6)
+    gen = torch.Generator(device="cuda").manual_seed(3)
+    seed = 0.1 * torch.randn(cu.numel() - 1, 6, DIM, DIM, generator=gen, device="cuda", dtype=torch.float32)
+    grouped, repeated = (gated_delta_net(*ts, cu, initial_state=seed.clone(), output_final_state=True, plan_name=ENGINE) for ts in (tensors, expanded))
+    torch.cuda.synchronize()
+    for name, mine, theirs in zip(("o", "final_state"), grouped, repeated):
+        assert torch.equal(_raw(mine), _raw(theirs)), f"{name}: grouped value heads differ from the same q/k expanded per value head"
+
+
 def _engine_id():
     from cudnn.engines.manifest import MANIFEST
 
@@ -476,9 +490,9 @@ def _engine_id():
 
 
 def _pinned_graph(backward, declared, explicit=False):
-    """A graph-API GDN graph (2 sequences, 96 tokens each) at the ``declared`` port dims, built with this engine pinned:
-    from the ranked plans, or (``explicit``) from a plan created by engine id and built by index."""
-    t, n = 192, 2
+    """A graph-API GDN graph at the ``declared`` port dims, built with this engine pinned: from the ranked plans, or
+    (``explicit``) from a plan created by engine id and built by index. Returns the offered plan names when the ranked
+    plans hold some but not this engine, else None."""
     bf16, fp32 = cudnn.data_type.BFLOAT16, cudnn.data_type.FLOAT
     kinds = {"q": bf16, "k": bf16, "v": bf16, "dO": bf16, "g": fp32, "beta": fp32, "initial_state": fp32, "cu_seqlens": cudnn.data_type.INT32}
     graph = cudnn.pygraph()
@@ -500,13 +514,15 @@ def _pinned_graph(backward, declared, explicit=False):
     if explicit:
         graph.create_execution_plan(_engine_id(), {})
         graph.build_plan_at_index(0)
-        return t, n
+        return None
     graph.create_execution_plans([cudnn.heur_mode.A])
     names = [graph.get_plan_name_at_index(i) for i in range(len(graph.plans))]
+    if ENGINE not in names:
+        return names
     graph.select_plan(names.index(ENGINE))
     graph.check_support()
     graph.build_plans()
-    return t, n
+    return None
 
 
 def _ports(t, n, qk_heads, v_heads, **changes):
@@ -541,11 +557,17 @@ def test_a_port_declared_off_the_kernel_geometry_is_declined_at_build(backward, 
     including for a plan created by engine id and built by index, which skips the ranked path's admission."""
     if backward:
         declared = {**declared, "dO": declared.get("dO", [192, 2, DIM])}
-    # Ranked selection reports every engine's decline; a plan built by index raises the engine's own.
-    declined = NotImplementedError if explicit else cudnn.cudnnGraphNotSupportedError
-    with pytest.raises(declined, match=f"GdnHopperCudaEngine: .*{reason}"):
-        _pinned_graph(backward, declared, explicit)
-    _pinned_graph(backward, explicit=explicit, declared=_ports(192, 2, 2, 2 if backward else 4, **({"dO": [192, 2, DIM]} if backward else {})))
+    if explicit:  # a plan built by index raises the engine's own decline
+        with pytest.raises(NotImplementedError, match=f"GdnHopperCudaEngine: .*{reason}"):
+            _pinned_graph(backward, declared, explicit)
+    else:  # another provider (cuTile) may serve the graph; this engine must not be among the plans
+        try:
+            offered = _pinned_graph(backward, declared)
+        except cudnn.cudnnGraphNotSupportedError as exc:
+            assert re.search(f"GdnHopperCudaEngine: .*{reason}", str(exc)), str(exc)
+        else:
+            assert offered is not None, f"{ENGINE} built a graph off its kernel geometry"
+    assert None is _pinned_graph(backward, explicit=explicit, declared=_ports(192, 2, 2, 2 if backward else 4, **({"dO": [192, 2, DIM]} if backward else {})))
 
 
 @requires_hopper
