@@ -90,7 +90,7 @@ from cudnn.sdpa.fwd.config_sm90 import (
 )
 from cudnn.sdpa.fwd.kernels.sm90.prepared_host import compile_host, host as _host, host_bias as _host_bias, host_scores as _host_scores
 from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg.thd_split_host import host_thd_split as _host_thd_split
-from cudnn.sdpa.fwd.kernels.sm90.thd_origins import ROW_Q, ROW_STATS, build_thd_origin_setup_kernel, origin_row
+from cudnn.sdpa.fwd.kernels.sm90.thd_origins import ROW_K, ROW_Q, ROW_STATS, ROW_V, build_thd_origin_setup_kernel, origin_row
 from cudnn.sdpa.fwd.kernels.thd_helpers import THD_SETUP_THREADS, build_thd_meta_o_descs_kernel
 from cudnn.sdpa.fwd.kernels.sm90._common_hopper import (
     FLT_MAX_F64,
@@ -317,7 +317,7 @@ class SM90FusedMultiHeadAttentionForward:
         :param o_scale: Multiply O by the runtime ``o_scale`` (the V descale) before its one rounding. FP8 K/V only.
         :param kv_scale_th: FP8 K/V with FP32 per-(token, KV head) scales ``sf_k`` / ``sf_v``: key k's score is
             ``mul(s_k, ks_k)`` before the mask and the max, its PV operand ``cvt(mul(p_k, vs_k))`` (+0 for a masked key),
-            and ``l`` sums the unscaled ``p_k``. Dense or paged K/V; not with ``o_scale``.
+            and ``l`` sums the unscaled ``p_k``. Dense, paged or ragged K/V; not with ``o_scale``.
         :param v_sf_swizzled: NVFP4 K/V (``kv_dtype`` ``Uint8``, packed E2M1) over paged K/V: V's block scales are in
             the 4-token swizzle (``stage_block_scales``), K's key-major.
         """
@@ -369,8 +369,8 @@ class SM90FusedMultiHeadAttentionForward:
         if o_scale and not self.low_bit_kv:
             raise ValueError("prefill_d512_f16_sm90: o_scale is the V descale of FP8 K/V")
         self.kv_scale_th = kv_scale_th
-        if kv_scale_th and (not self.low_bit_kv or o_scale or (thd_varlen and page_size == 0)):
-            raise ValueError("prefill_d512_f16_sm90: per-key scales need FP8 K/V, no o_scale, and dense or paged K/V")
+        if kv_scale_th and (not self.low_bit_kv or o_scale):
+            raise ValueError("prefill_d512_f16_sm90: per-key scales need FP8 K/V and no o_scale")
         # NVFP4 K/V: Uint8 raw slots of packed E2M1 bytes, widened with the E4M3 block scales sf_k / sf_v (D / 16 per key).
         self.nvfp4_kv = kv_dtype is cutlass.Uint8
         self.kv_pack = 2 if self.nvfp4_kv else 1
@@ -802,7 +802,9 @@ class SM90FusedMultiHeadAttentionForward:
     def stage_th_scales(self, work, slot, kv_seq_idx):
         """``kv_scale_th``, the K converter warp: tile ``kv_seq_idx``'s per-key K scales, then its V scales, into K ring
         slot ``slot``'s pair of ``KV_TILE``-float rows, before that slot's FULL arrive. Lane l takes keys l, l + 32, ...
-        A key outside ``[kv_first, kv_len)`` gets 0 and is never read: the caller's spare rows may hold anything."""
+        A key outside ``[kv_first, kv_len)`` gets 0 and is never read: the caller's spare rows may hold anything.
+        Ragged K/V: each side's scale rows start at its port's token origin (the scales share K's / V's ragged offsets),
+        and a row past the scale view's extent gets 0."""
         th = work.side
         lane = cute.arch.lane_idx()
         base = slot * cutlass.Int32(2 * self.KV_TILE)
@@ -816,6 +818,12 @@ class SM90FusedMultiHeadAttentionForward:
                     row = token % cutlass.Int32(self.page_size)
                     ks = th.sf_k[work.block_table[work.batch, token // self.page_size], row, work.kv_head]
                     vs = th.sf_v[work.block_table_v[work.batch, token // self.page_size], row, work.kv_head]
+                elif cutlass.const_expr(self.thd_varlen):
+                    row_k, row_v = work.th_k0 + token, work.th_v0 + token
+                    if row_k < th.sf_k.shape[1]:
+                        ks = th.sf_k[0, row_k, work.kv_head]
+                    if row_v < th.sf_v.shape[1]:
+                        vs = th.sf_v[0, row_v, work.kv_head]
                 else:
                     ks = th.sf_k[work.batch, token, work.kv_head]
                     vs = th.sf_v[work.batch, token, work.kv_head]
@@ -1604,6 +1612,8 @@ class SM90FusedMultiHeadAttentionForward:
         k_desc_ptr, v_desc_ptr, o_desc_ptr = None, None, None
         q_offset, kv_offset = cutlass.Int32(0), cutlass.Int32(0)
         lse_offset = cutlass.Int32(0)
+        # Ragged K/V with per-key scales: K's and V's first token rows, where each side's scale rows start too.
+        th_k0, th_v0 = cutlass.Int32(0), cutlass.Int32(0)
         if cutlass.const_expr(self.thd_varlen):
             # seq_kv_lens is the setup launch's metadata, Int32 [seq_kv(B), cu_q(B+1),
             # cu_k(B+1), remap(B), live, ctr], then the tensor maps at THD_MAPS_OFF.
@@ -1615,6 +1625,7 @@ class SM90FusedMultiHeadAttentionForward:
             q_len = q_end - q_offset
             kv_len = cutlass.Int32(meta[batch])
             kv_offset = cutlass.Int32(meta[2 * self.b + 1 + batch])
+            th_k0, th_v0 = kv_offset, kv_offset
             if cutlass.const_expr(self.page_size > 0):
                 # Paged K/V: the table capacity bounds the walk, so an out-of-contract
                 # length never reads past a table row.
@@ -1641,10 +1652,12 @@ class SM90FusedMultiHeadAttentionForward:
                 # and Stats rows start at theirs.
                 k_desc_ptr = base + (self.b + 1 + batch) * TENSOR_MAP_QWORDS
                 v_desc_ptr = base + (2 * self.b + 1 + batch) * TENSOR_MAP_QWORDS
-                kv_offset = cutlass.Int32(0)
                 org = cute.make_tensor(
                     cute.recast_ptr(seq_kv_lens.iterator + thd_origins_off(self.b), dtype=cutlass.Int64), cute.make_layout((5, self.b), stride=(self.b, 1))
                 )
+                th_k0 = cutlass.Int32(thd_port_origin(org, origin_row(self.thd_origins, ROW_K), batch, kv_offset))
+                th_v0 = cutlass.Int32(thd_port_origin(org, origin_row(self.thd_origins, ROW_V), batch, kv_offset))
+                kv_offset = cutlass.Int32(0)
                 q_offset = cutlass.Int32(thd_port_origin(org, origin_row(self.thd_origins, ROW_Q), batch, q_offset))
                 lse_offset = cutlass.Int32(thd_port_origin(org, origin_row(self.thd_origins, ROW_STATS), batch, lse_offset))
             if cutlass.const_expr(self.thd_split):
@@ -1721,6 +1734,8 @@ class SM90FusedMultiHeadAttentionForward:
             kv_first=kv_first,
             q_offset=q_offset,
             kv_offset=kv_offset,
+            th_k0=th_k0,
+            th_v0=th_v0,
             lse_offset=lse_offset,
             q_output_limit=q_output_limit,
             iterations=iterations,
