@@ -265,7 +265,8 @@ def extract(boards, out, fp8_facts=()):
 
 def _tensors(f):
     """The harness's operands (``gen.harness_operands``)."""
-    sys.path.insert(0, _HERE)
+    if _HERE not in sys.path:
+        sys.path.insert(0, _HERE)
     import gen  # noqa: E402
 
     return gen.harness_operands(f)

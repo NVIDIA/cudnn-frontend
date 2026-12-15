@@ -42,6 +42,7 @@ the honest answer while nobody has timed it.
 
 from __future__ import annotations
 
+import contextlib
 import sys
 import threading
 from dataclasses import replace
@@ -5564,31 +5565,51 @@ class PlannedLaunch(NamedTuple):
 _PLANNED = threading.local()
 
 
+def _launch_of(facts, spec: Optional[EngineSpec], knobs) -> Optional[PlannedLaunch]:
+    if spec is None or not isinstance(knobs, SdpaFwdKnobs) or not facts.device_sm_count or not facts.h_kv:
+        return None
+    split = knobs.split_kv or 1
+    # The heads one packed tile holds, as the engine packs them (a partial pack when the ratio overflows the tile).
+    pack_g = _pack_gqa_group(spec.capabilities, facts, knobs.tile_m, knobs.pack_gqa, split) or 1
+    shape = _split_launch(spec.capabilities, facts, knobs.tile_m, knobs.tile_n, knobs.cga, pack_g, split_kv=split)
+    ctas = shape.q_tiles * shape.heads_q * facts.b * split * shape.ctas_per_tile
+    return PlannedLaunch(spec.capabilities.implementation or spec.name, knobs.tile_m, knobs.tile_n, pack_g, split, ctas, ctas / facts.device_sm_count)
+
+
 def planned_launch(facts, spec: Optional[EngineSpec] = None, knobs=None) -> Optional[PlannedLaunch]:
     """The launch of the first FROST plan for ``facts``, or None where FROST proposes none.
 
-    ``spec`` / ``knobs`` name that plan when the caller already holds it (``propose`` hands its own first plan to placement);
-    otherwise this runs :func:`recommend`. Its CTA count is :func:`_split_launch`'s, the launch model the split chooser prices.
-    The last answer is kept per thread for the same facts object, so placement's class key reads that plan."""
-    last = getattr(_PLANNED, "last", None)
-    if knobs is None and last is not None and last[0] is facts:
-        return last[1]
-    if spec is None or knobs is None:
-        from cudnn.engines.manifest import MANIFEST
+    ``spec`` / ``knobs`` name the plan when the caller already holds it; otherwise this reads the plan :func:`holding_plan`
+    holds for ``facts``, else runs :func:`recommend` (its answer is kept per thread for the same facts object). Its CTA count is
+    :func:`_split_launch`'s, the launch model the split chooser prices."""
+    if spec is not None and knobs is not None:
+        return _launch_of(facts, spec, knobs)
+    held = getattr(_PLANNED, "held", None)
+    if held is not None and held[0] is facts:
+        return held[1]
+    cached = getattr(_PLANNED, "default", None)
+    if cached is not None and cached[0] is facts:
+        return cached[1]
+    from cudnn.engines.manifest import MANIFEST
 
-        offered = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()
-        plans = recommend("A", facts, offered)
-        spec = next((s for s in ENGINE_SPECS if plans and offered.get(s.name) == plans[0].engine_id), None)
-        knobs = plans[0].knobs if spec is not None else None
-    launch = None
-    if spec is not None and isinstance(knobs, SdpaFwdKnobs) and facts.device_sm_count and facts.h_kv:
-        pack_g = facts.h_q // facts.h_kv if knobs.pack_gqa else 1
-        split = knobs.split_kv or 1
-        shape = _split_launch(spec.capabilities, facts, knobs.tile_m, knobs.tile_n, knobs.cga, pack_g, split_kv=split)
-        ctas = shape.q_tiles * shape.heads_q * facts.b * split * shape.ctas_per_tile
-        launch = PlannedLaunch(spec.capabilities.implementation or spec.name, knobs.tile_m, knobs.tile_n, pack_g, split, ctas, ctas / facts.device_sm_count)
-    _PLANNED.last = (facts, launch)
+    offered = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()
+    plans = recommend("A", facts, offered)
+    spec = next((s for s in ENGINE_SPECS if plans and offered.get(s.name) == plans[0].engine_id), None)
+    launch = _launch_of(facts, spec, plans[0].knobs if spec is not None else None)
+    _PLANNED.default = (facts, launch)
     return launch
+
+
+@contextlib.contextmanager
+def holding_plan(facts, spec: EngineSpec, knobs):
+    """While open, :func:`planned_launch` answers ``facts`` with this plan (``propose``'s own first plan, handed to placement)
+    instead of running :func:`recommend`; the previous holding is restored on exit."""
+    previous = getattr(_PLANNED, "held", None)
+    _PLANNED.held = (facts, _launch_of(facts, spec, knobs))
+    try:
+        yield
+    finally:
+        _PLANNED.held = previous
 
 
 def propose(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:

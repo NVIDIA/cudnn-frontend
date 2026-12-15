@@ -1052,22 +1052,26 @@ def test_sm120_dense_q_class_follows_the_planned_launch(monkeypatch):
 @pytest.mark.L0
 def test_sm120_planned_launch_counts_the_kernel_grid():
     """`planned_launch` counts the CTAs the SM120 half body launches: ceil(S_q / query rows per tile) tiles for each batch and
-    head on the head axis (H_kv when packed), times the KV split; waves divide by the part's SMs."""
-    packed = 0
-    for over in (dict(), dict(d_qk=128, d_v=128, s_q=1024), dict(h_kv=32, s_q=96), dict(b=8, h_q=64, h_kv=8, s_q=2048, s_kv=16384), dict(b=1, s_q=16)):
+    head on the head axis (H_q / pack width when packed, which is a part of the group when the group overflows the tile), times the
+    KV split; waves divide by the part's SMs."""
+    packed = partial = 0
+    wide = dict(b=1, h_q=128, h_kv=1, s_q=1, s_kv=131072, d_qk=512, d_v=512, has_paged_kv=False, padded=False)  # G overflows the tile
+    for over in (dict(), dict(d_qk=128, d_v=128, s_q=1024), dict(h_kv=32, s_q=96), dict(b=8, h_q=64, h_kv=8, s_q=2048, s_kv=16384), dict(b=1, s_q=16), wide):
         f = _sm120_dense_q(**over)
         launch = heuristics.planned_launch(f)
         rows = launch.tile_m // launch.pack_g
+        assert rows >= 1 and f.h_q % launch.pack_g == 0, over
         assert launch.ctas == -(-f.s_q // rows) * f.b * (f.h_q // launch.pack_g) * launch.split_kv, over
         assert launch.waves == launch.ctas / f.device_sm_count, over
         packed += launch.pack_g > 1
-    assert packed, "no packed plan exercised"
+        partial += 1 < launch.pack_g < f.h_q // f.h_kv
+    assert packed and partial, "no packed or partially packed plan exercised"
 
 
 @pytest.mark.L0
 def test_sm120_dense_q_placement_reads_the_proposed_plan(monkeypatch):
     """`propose` hands its own first plan to placement: the class key reads that launch rather than running `recommend` again,
-    and the verdict is the table entry of the plan's class."""
+    the verdict is the table entry of the plan's class, and a later proposal of another kind leaves the default lookup alone."""
     from cudnn.sdpa import placement_table as pt
 
     calls = []
@@ -1078,7 +1082,7 @@ def test_sm120_dense_q_placement_reads_the_proposed_plan(monkeypatch):
         return first(kind, facts, offered)
 
     monkeypatch.setattr(heuristics, "recommend", counted)
-    for over in (dict(), dict(h_kv=32, s_q=96), dict(b=16, s_q=4096, s_kv=8192), dict(b=1, s_q=32)):
+    for over in (dict(), dict(h_kv=32, s_q=96), dict(b=16, s_q=4096, s_kv=8192), dict(b=1, s_q=32), dict(b=2, h_q=64, h_kv=8, s_q=1024)):
         f = _sm120_dense_q(**over)
         calls.clear()
         plans = heuristics.propose("A", f, _OFFERED)
@@ -1087,6 +1091,9 @@ def test_sm120_dense_q_placement_reads_the_proposed_plan(monkeypatch):
         frost_first = not is_backend_block(plans[0])
         measured = pt.lookup(_SM120, f)
         assert measured is not None and frost_first == measured, over
+        # Another kind's proposal does not leave its plan behind for the default lookup of the same graph.
+        heuristics.propose("FALLBACK", f, _OFFERED)
+        assert pt.lookup(_SM120, f) == measured and pt.class_key(_SM120, f) == pt.class_key(_SM120, replace(f)), over
 
 
 @pytest.mark.L0
