@@ -2941,8 +2941,8 @@ class Graph : public ICudnn, public INode {
 
     // On SM90 no backend plan computes per-tensor FP8 SDPA with dropout correctly, and none raises: the forward faults
     // (TILE_N 3 writes shared memory out of bounds) or returns O without the dropout mask (TILE_N 2), and the backward
-    // returns gradients off by the S / dP scale factors. Measured on cuDNN 9.21 through 9.30; no fixed version is
-    // known, so the decline has no upper bound yet.
+    // returns wrong dQ / dK / dV. A dropout node at probability 0 still lowers the RNG and is wrong in the backward
+    // too. Measured on cuDNN 9.21 through 9.30; no fixed version is known, so the decline has no upper bound yet.
     error_t
     check_sm90_fp8_dropout_() const {
         auto const fp8_dropout = std::any_of(
@@ -2955,7 +2955,7 @@ class Graph : public ICudnn, public INode {
             "cuDNN " + std::to_string(detail::get_backend_version()) +
                 ": per-tensor FP8 SDPA with dropout (forward and backward) is not supported on "
                 "SM90; the backend's plans fault or return wrong results. Use FP16/BF16 "
-                "SDPA for dropout, or dropout probability 0.");
+                "SDPA for dropout, or omit the dropout node (a probability of 0 still lowers it).");
         return {error_code_t::OK, ""};
     }
 

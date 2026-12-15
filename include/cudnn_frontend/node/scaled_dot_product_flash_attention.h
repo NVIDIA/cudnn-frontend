@@ -204,7 +204,7 @@ class SDPANodeBase : public NodeCRTP<DerivedT> {
     is_fp8_dropout_sdpa() const override final {
         auto const fp8 =
             attributes.mma_core_mode == DataType_t::FP8_E4M3 || attributes.mma_core_mode == DataType_t::FP8_E5M2;
-        return fp8 && !is_mxfp8_scaling() && attributes.dropout_probability.value_or(0.0f) != 0.0f;
+        return fp8 && !is_mxfp8_scaling() && attributes.dropout_probability.has_value();
     }
 
     bool

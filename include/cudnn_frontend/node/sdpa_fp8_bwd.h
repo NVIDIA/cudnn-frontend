@@ -91,7 +91,7 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
 
     bool
     is_fp8_dropout_sdpa() const override final {
-        return !is_mxfp8_scaling() && attributes.dropout_probability.value_or(0.0f) != 0.0f;
+        return !is_mxfp8_scaling() && attributes.dropout_probability.has_value();
     }
 
     error_t

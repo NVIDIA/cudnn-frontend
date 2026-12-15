@@ -4,8 +4,8 @@
 """SM90 per-tensor FP8 SDPA with dropout, forward and backward, is declined before any backend plan runs.
 
 Every backend plan for it faults (an illegal address that kills the process) or returns wrong results, so the graph
-must come back as a typed decline from plan creation and from an explicit engine pin.
-Dropout probability 0 is not dropout and still builds and runs.
+must come back as a typed decline from plan creation and from an explicit engine pin. A dropout node with probability 0
+still lowers the RNG and is declined too; a graph without a dropout node still builds and runs.
 """
 
 import pytest
@@ -52,7 +52,7 @@ def _graph(bindings, dropout):
         scalar("scale_o", 1.0),
         attn_scale=D**-0.5,
         generate_stats=True,
-        dropout=(dropout, scalar("seed", 1234, torch.int64, DT.INT64), scalar("offset", 0, torch.int64, DT.INT64)),
+        dropout=None if dropout is None else (dropout, scalar("seed", 1234, torch.int64, DT.INT64), scalar("offset", 0, torch.int64, DT.INT64)),
     )
     out = torch.full((B, S, H, D), float("nan"), device="cuda").to(torch.float8_e4m3fn)
     o.set_output(True).set_dim(dim).set_stride(stride).set_data_type(DT.FP8_E4M3)
@@ -67,8 +67,9 @@ def _graph(bindings, dropout):
     return g, out
 
 
-def test_heuristics_decline_fp8_dropout():
-    g, _ = _graph({}, 0.125)
+@pytest.mark.parametrize("dropout", [0.125, 0.0])
+def test_heuristics_decline_fp8_dropout(dropout):
+    g, _ = _graph({}, dropout)
     with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="dropout"):
         g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
         g.build_plans()
@@ -81,7 +82,8 @@ def test_engine_pin_declines_fp8_dropout():
         g.build_plans()
 
 
-def test_backward_declines_fp8_dropout():
+@pytest.mark.parametrize("dropout", [0.125, 0.0])
+def test_backward_declines_fp8_dropout(dropout):
     g = cudnn.pygraph(io_data_type=DT.FP8_E4M3, intermediate_data_type=DT.FLOAT, compute_data_type=DT.FLOAT)
     d = 128  # the SM90 FP8 backward needs head dim 128
     dim, stride = (B, H, S, d), (S * H * d, d, H * d, 1)
@@ -89,7 +91,7 @@ def test_backward_declines_fp8_dropout():
     stats = g.tensor(name="stats", dim=(B, H, S, 1), stride=(H * S, S, 1, 1), data_type=DT.FLOAT)
     scalars = [g.tensor(name=f"s{i}", dim=(1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=DT.FLOAT) for i in range(12)]
     seed, offset = (g.tensor(name=n, dim=(1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=DT.INT64) for n in ("seed", "offset"))
-    dq, dk, dv, *amaxes = g.sdpa_fp8_backward(q, k, v, o, dO, stats, *scalars, attn_scale=d**-0.5, dropout=(0.125, seed, offset))
+    dq, dk, dv, *amaxes = g.sdpa_fp8_backward(q, k, v, o, dO, stats, *scalars, attn_scale=d**-0.5, dropout=(dropout, seed, offset))
     for t in (dq, dk, dv):
         t.set_output(True).set_dim(dim).set_stride(stride).set_data_type(DT.FP8_E4M3)
     for t in amaxes:
@@ -101,9 +103,9 @@ def test_backward_declines_fp8_dropout():
         g.build_plans()
 
 
-def test_zero_dropout_still_runs():
+def test_no_dropout_node_still_runs():
     bindings = {}
-    g, out = _graph(bindings, 0.0)
+    g, out = _graph(bindings, None)
     g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
     g.build_plans()
     workspace = torch.empty(max(g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
