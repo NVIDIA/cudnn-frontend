@@ -34,7 +34,7 @@ from cudnn.deepseek_sparse_attention.utils.sm90.mma import (
 )
 from cudnn.deepseek_sparse_attention.utils.sm90.bwd_barriers import NamedBarrierBwd
 from cudnn.deepseek_sparse_attention.utils.seqlen import SeqlenInfoQK
-from cudnn.deepseek_sparse_attention.utils.sort import sort_cap, sort_query_rows, sort_smem_bytes
+from cudnn.deepseek_sparse_attention.utils.sort import SORT_SENTINEL, sort_cap, sort_query_rows, sort_smem_bytes
 from cudnn.deepseek_sparse_attention.utils.sm90.bwd_tile_scheduler import (
     ParamsBase,
     SingleTileHeadFastScheduler,
@@ -57,7 +57,8 @@ from cudnn.deepseek_sparse_attention.utils.sm90.primitives import (
 from ._sm90_relay import SM90_CONFLICT_RANK_PLANES, SM90_CONFLICT_RANK_TICKET_PHASES, SM90_DETERMINISTIC_RELAY_CLUSTER_SIZES
 
 _RANK_PLANE_BITS = SM90_CONFLICT_RANK_PLANES.bit_length() - 1
-_RANK_CHAIN_SHIFT = _RANK_PLANE_BITS + 1
+_RANK_STORE_BIT = _RANK_PLANE_BITS + 1
+_RANK_CHAIN_SHIFT = _RANK_STORE_BIT + 1
 # A 128-query wave's selection bitmap is four 32-bit words. Striping KV rows over the planes by row % 4 lets each
 # plane keep one word per KV row and wave.
 _RANK_BITMAP_WORDS = 4
@@ -650,7 +651,7 @@ class _FlashAttentionDSABackwardRelayMasksSm90:
             topk = mTopkLength[batch_idx, query_idx]
         topk = min(max(topk, Int32(0)), mTopkIdxs.shape[2])
         if cutlass.const_expr(mSortedIdxs is not None):
-            sort_query_rows(
+            keys = sort_query_rows(
                 mTopkIdxs[batch_idx, query_idx, None],
                 topk,
                 seqlen_kv,
@@ -659,6 +660,14 @@ class _FlashAttentionDSABackwardRelayMasksSm90:
                 sort_cap(self.sorted_topk),
                 self.num_threads,
             )
+            if cutlass.const_expr(self.conflict_rank):
+                # A query that selects a row more than once adds every copy, so the row cannot start unzeroed.
+                for position in cutlass.range(tidx + 1, self.sorted_topk, self.num_threads, unroll=1):
+                    row = keys[position]
+                    if row == keys[position - 1] and row != Int32(SORT_SENTINEL):
+                        for plane in cutlass.range_constexpr(SM90_CONFLICT_RANK_PLANES):
+                            for col in cutlass.range(self.padded_head_dim, unroll=1):
+                                mdKVaccum[batch_idx, plane, row * self.padded_head_dim + col] = Float32(0.0)
         rank = query_idx % self.relay_cluster_size
         mask_dtype = Uint32 if cutlass.const_expr(self.conflict_rank) else self.mask_dtype
         rank_bit = mask_dtype(1) << mask_dtype(query_idx % 32 if cutlass.const_expr(self.conflict_rank) else rank)
@@ -748,6 +757,8 @@ class FlashAttentionDSABackwardSm90:
         self.have_topk_length = have_topk_length
         self.max_topk = max_topk
         self.emit_cli_target = emit_cli_target
+        # CLI targets keep slot order, so a repeated row cannot be found from its neighbors.
+        self.first_writer_stores = conflict_rank and not emit_cli_target
         self.deterministic = deterministic
         self.conflict_rank = conflict_rank
         self.num_dkv_shards = num_dkv_shards
@@ -1460,8 +1471,12 @@ class FlashAttentionDSABackwardSm90:
         """Write one block's conflict-rank codes and KV rows to its sRank stage while the KV gather is in flight.
 
         A query's rank among a KV row's selectors picks its plane, and its head tiles follow each other on that plane.
-        A code is ``(chain position * planes + plane) * 2``, plus one when a later writer waits for this block's adds;
-        inactive and invalid rows get zero. The rank words are immutable during this kernel, so plain loads suffice.
+        A code packs ``chain position``, a store bit, ``plane`` and a successor bit, which is set when a later writer
+        waits for this block's adds; inactive and invalid rows get zero. The rank words are immutable during this
+        kernel, so plain loads suffice.
+
+        With sorted rows the planes start unzeroed: each plane's first writer stores its row, unless the query selects
+        the row more than once. The relay-mask builder zeroes such rows on every plane, and those writers add.
         """
         if wg_tidx < self.tile_n:
             kv_row = Int32(-1)
@@ -1494,6 +1509,14 @@ class FlashAttentionDSABackwardSm90:
             code = Int32(0)
             if row_is_valid:
                 code = (chain << _RANK_CHAIN_SHIFT) | (plane << 1)
+                if cutlass.const_expr(self.first_writer_stores):
+                    if chain == 0:
+                        slot = n_block * self.tile_n + wg_tidx
+                        repeated = self._row_continues(mTopkIdxs_cur, slot, kv_row)
+                        if slot + 1 < mTopkIdxs_cur.shape[0]:
+                            repeated = repeated or mTopkIdxs_cur[slot + 1] == kv_row
+                        if not repeated:
+                            code = code | (Int32(1) << _RANK_STORE_BIT)
                 if has_successor:
                     if not self._row_continues(mTopkIdxs_cur, n_block * self.tile_n + wg_tidx, kv_row):
                         code = code | Int32(1)
@@ -2107,6 +2130,7 @@ class FlashAttentionDSABackwardSm90:
             # writes the N-tile half (row_parity ^ i) of each 128-byte line.
             pair_ptr = []
             pair_is_valid = []
+            pair_store = []
             for i in cutlass.range_constexpr(2):
                 local_row = tScDKV_mn[r, 0][0] - row_parity + i
                 global_topk_row = n_block * self.tile_n + local_row
@@ -2117,7 +2141,12 @@ class FlashAttentionDSABackwardSm90:
                 row_base = global_kv_row * self.tile_hdim + chunk_idx * self.hdim_chunk
                 row_pointer = mdKVaccum_cur.iterator
                 if cutlass.const_expr(self.conflict_rank):
-                    row_pointer = mdKVaccum[None, (sRank[local_row, n_block % 2, 0] >> Int32(1)) & (SM90_CONFLICT_RANK_PLANES - 1), batch_idx].iterator
+                    code = sRank[local_row, n_block % 2, 0]
+                    row_pointer = mdKVaccum[None, (code >> Int32(1)) & (SM90_CONFLICT_RANK_PLANES - 1), batch_idx].iterator
+                    if cutlass.const_expr(self.first_writer_stores):
+                        is_store = (code >> _RANK_STORE_BIT) & Int32(1) == Int32(1)
+                        pair_store.append(pair_is_valid[i] and is_store)
+                        pair_is_valid[i] = pair_is_valid[i] and not is_store
                 pair_ptr.append(row_pointer + row_base + (lane_off if i == 0 else lane_off ^ 16))
 
             # One 128-byte line holds N-tiles c4 = 2 * line and 2 * line + 1.
@@ -2132,7 +2161,13 @@ class FlashAttentionDSABackwardSm90:
                     pair_vals[1].append(other if is_even_row else lo)
                 for i in cutlass.range_constexpr(2):
                     # Keep FP32 accumulator lines at evict_last relative to the gathered KV and Q/dO lines.
-                    red_add_fp32x4(*pair_vals[i], pair_ptr[i] + line * 32, pair_is_valid[i], l2_cache_hint="evict_last")
+                    red_add_fp32x4(
+                        *pair_vals[i],
+                        pair_ptr[i] + line * 32,
+                        pair_is_valid[i],
+                        l2_cache_hint="evict_last",
+                        store=pair_store[i] if cutlass.const_expr(self.first_writer_stores) else None,
+                    )
 
     @cute.jit
     def _gather_kv_block(
@@ -3094,9 +3129,14 @@ class _FlashAttentionDSABackwardPostprocessSm90:
         num_threads: int = 128,
         N_hdim_chunks: int = 4,
         num_dkv_shards: int = 1,
+        conflict_rank: bool = False,
     ):
-        """Configure the fixed-order shard reduction and output conversion."""
+        """Configure the fixed-order shard reduction and output conversion.
+
+        With ``conflict_rank``, a row sums only the planes its selectors reached: the others may hold stale data.
+        """
         self.dtype = dtype
+        self.conflict_rank = conflict_rank
         self.hdim_chunk = hdim_chunk
         self.tile_n = tile_n
         self.head_dim = head_dim
@@ -3114,6 +3154,8 @@ class _FlashAttentionDSABackwardPostprocessSm90:
         mdKVaccum: cute.Tensor,
         mdKV: cute.Tensor,
         seqlen_k: cutlass.Int32,
+        num_waves: cutlass.Int32,
+        padded_seqlen_kv: cutlass.Int32,
         stream: cuda.CUstream,
     ):
         """Launch one postprocess CTA per KV-row tile and head-dimension chunk."""
@@ -3124,7 +3166,7 @@ class _FlashAttentionDSABackwardPostprocessSm90:
 
         smem_bytes = self.tile_n * self.hdim_chunk * (self.dtype.width // 8)
 
-        self.kernel(mdKVaccum, mdKV, seqlen_k).launch(
+        self.kernel(mdKVaccum, mdKV, seqlen_k, num_waves, padded_seqlen_kv).launch(
             grid=[num_blocks, num_head_kv, num_batch],
             block=[self.num_threads, 1, 1],
             smem=smem_bytes,
@@ -3137,6 +3179,8 @@ class _FlashAttentionDSABackwardPostprocessSm90:
         mdKVaccum: cute.Tensor,
         mdKV: cute.Tensor,
         seqlen_k: cutlass.Int32,
+        num_waves: cutlass.Int32,
+        padded_seqlen_kv: cutlass.Int32,
     ):
         """Sum relay shards in index order, convert, and store one output tile."""
         tidx, _, _ = cute.arch.thread_idx()
@@ -3166,6 +3210,8 @@ class _FlashAttentionDSABackwardPostprocessSm90:
             chunk_k,
             seqlen_k,
             batch_idx,
+            num_waves,
+            padded_seqlen_kv,
         )
         cute.arch.sync_threads()
         self._smem_to_gmem(
@@ -3187,6 +3233,8 @@ class _FlashAttentionDSABackwardPostprocessSm90:
         chunk_k: cutlass.Int32,
         seqlen_k: cutlass.Int32,
         batch_idx: cutlass.Int32,
+        num_waves: cutlass.Int32,
+        padded_seqlen_kv: cutlass.Int32,
     ):
         """Phase 1: gmem f32 (fake-col) -> cvt f32->bf16 -> smem (real-col).
 
@@ -3208,8 +3256,14 @@ class _FlashAttentionDSABackwardPostprocessSm90:
             if kv_row < seqlen_k:
                 fake_addr = kv_row * self.head_dim_rounded + chunk_k * self.hdim_chunk + fake_col
                 val_f32 = Float32(0.0)
+                planes_reached = Int32(self.num_dkv_shards)
+                if cutlass.const_expr(self.conflict_rank):
+                    # Rank r writes plane r % planes, so a row with t selectors reached planes [0, min(t, planes)).
+                    tail = _rank_tail_ptr(mdKVaccum[batch_idx, kv_row % _RANK_BITMAP_WORDS, None], padded_seqlen_kv, self.head_dim_rounded)
+                    planes_reached = Int32(cute.arch.load(_rank_count_ptr(tail, num_waves, kv_row, num_waves, padded_seqlen_kv), Uint32))
                 for shard_idx in cutlass.range_constexpr(self.num_dkv_shards):
-                    val_f32 += mdKVaccum[batch_idx, shard_idx, fake_addr]
+                    if Int32(shard_idx) < planes_reached:
+                        val_f32 += mdKVaccum[batch_idx, shard_idx, fake_addr]
                 sdKV[row, real_col] = self.dtype(val_f32)
             else:
                 sdKV[row, real_col] = self.dtype(0)
