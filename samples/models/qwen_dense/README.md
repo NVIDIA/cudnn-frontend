@@ -1433,13 +1433,14 @@ What ran with these rows (2026-12-15; compute capability 10.0, 148 SMs; a shared
 2.14.0, CuTe DSL 4.8.0, `native` with FlashInfer 0.7.2.post1). The default run with draft tokens (`--draft-tokens 5`)
 on `native` and on `fe-entries`: the ids hash was the plain run's (`11bfb9f9bcf5`), and over the prompt's 25 passes
 and the 10 steps of the run the four blocks were inside their bands -- the multiply at most 1.00 bf16 unit from the reference multiply in 375
-calls; of the codes the other three wrote (1,228,800 by the pair of norms, as many by the two norm + quantise calls,
+calls, every row judged at its own size; of the codes the other three wrote (1,228,800 by the pair of norms, as many by the two norm + quantise calls,
 737,280 by the gate) at most one per block was the other value's, inside the margin, and every row scale was the
 nearest values'. The kernel check held 70 launches of a traced step on exact rows on `native` and 65 on `fe-entries`.
-The cell of one draft pass on drawn operands passed at 6 and at 32 rows, and at 160 rows with the multiplies on their
-chain. On the 27B checkpoint the nine calls were held to their reference blocks in two ways. The run's own checks
+The cell of one draft pass on drawn operands passed at 6 and at 32 rows, at 160 rows with the multiplies on their
+chain, and at 1,024 rows -- the last row count the pair of norms and the norm + quantise serve -- with the multiplies
+and the gate on theirs. On the 27B checkpoint the nine calls were held to their reference blocks in two ways. The run's own checks
 judged the four blocks on the checkpoint's weights: inside their bands on both stacks, the multiply at most 1.00
-bf16 unit in 195 calls. And each stack answered one request twice, at three drafted tokens a step with a draft list
+bf16 unit in 195 calls, row by row. And each stack answered one request twice, at three drafted tokens a step with a draft list
 of 65,536 ids: once on the kernel rows, once with the four blocks selected on their reference blocks
 (`--provider draft.<block>=<key>`). On `native` the two runs wrote the same 230 tokens and kept 2.48 tokens per step
 in 93 steps on the kernel rows, 2.46 in 94 steps without them; on `fe-entries` the same 254 tokens, 2.72 per step in
