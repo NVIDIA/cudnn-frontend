@@ -34,8 +34,6 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("cudnn")
 
-pytestmark = [pytest.mark.L0]
-
 MODELS = Path(__file__).resolve().parents[3] / "samples" / "models"
 LA, FA = "linear_attention", "full_attention"
 PAGE = 64  # positions of a page of a paged attention cache
@@ -143,6 +141,7 @@ def _verdicts(checks):
 
 
 # ---------------------------------------------------------------------- what a pass stands on: a row's bytes
+@pytest.mark.L0
 def test_a_row_of_a_reference_chain_does_not_depend_on_the_rows_beside_it():
     """A pass calls the row-wise reference chains at ``sequences x C`` rows where a decode step calls them at ``sequences``.
     Each chain, called once at 1,024 rows and again on single rows, on 64 rows off a border and on the rows a decode
@@ -153,7 +152,7 @@ def test_a_row_of_a_reference_chain_does_not_depend_on_the_rows_beside_it():
     from model_samples.weights import dequantize, quantize_fp8, quantize_nvfp4
 
     rows, hidden, qkvz, out, mlp, vocab = 1024, 64, 144, 48, 96, 272
-    generator = torch.Generator().manual_seed(20261215)
+    generator = torch.Generator().manual_seed(7)
     acc, eps = torch.float64, 1.0e-6
 
     def draw(*shape, scale=1.0):
@@ -220,6 +219,7 @@ def test_a_row_of_a_reference_chain_does_not_depend_on_the_rows_beside_it():
 
 
 # ---------------------------------------------------------------------- the parts of a prompt
+@pytest.mark.L0
 def test_the_chunks_of_a_prompt():
     """``loop.prompt_chunks``: the parts a ``prefill`` call is fed in, ``(position, tokens)`` in order.  A full chunk is whole
     pages of the attention cache at 1,024 rows a pass at most (``PromptPass.chunk``): 1,024 tokens at one sequence, 256
@@ -256,6 +256,7 @@ def test_the_chunks_of_a_prompt():
 
 
 # ---------------------------------------------------------------------- the plan of a pass
+@pytest.mark.L0
 def test_the_prompt_plan_its_table_and_its_keys():
     """The prompt pass of a model as a plan sees it (``QwenDense.prompt()``): a provider table of its own, resolved on stated
     facts in every stack and for every GPU class to the same rows; every block a reference chain but the lookup and
@@ -375,6 +376,7 @@ def test_the_prompt_plan_its_table_and_its_keys():
 
 
 # ---------------------------------------------------------------------- the two blocks of a pass
+@pytest.mark.L0
 def test_the_reference_chains_of_a_pass_are_decode_steps_token_by_token():
     """The two blocks a pass has and a step has not, called directly on the layers of a loaded model.  The linear-attention
     block over ``C`` tokens is the decode step's chain once per token on the slots of the sequences: its output rows,
@@ -440,36 +442,56 @@ def _left(session, first):
 
 
 CELLS = [
-    # sequences, tokens, a paged cache, the parts
-    (1, 2, False, [(0, 2)]),
+    # sequences, tokens, a paged cache, the parts: one cell per path
+    (1, 2, False, [(0, 2)]),  # the smallest pass
+    (3, 64, True, [(0, 64)]),  # one page
+    (3, 65, False, [(0, 65)]),  # one token behind a page border
+    (16, 128, True, [(0, 64), (64, 64)]),  # several passes
+    (16, 65, True, [(0, 64), (64, 1)]),  # a pass and a decode step
+    (1, 1025, True, [(0, 1024), (1024, 1)]),  # the largest pass
+]
+MORE_CELLS = [
+    # the other lengths around a page, on the other layout, and three passes
     (1, 3, True, [(0, 3)]),
     (3, 3, False, [(0, 3)]),
     (1, 58, False, [(0, 58)]),
     (3, 58, True, [(0, 58)]),
     (1, 63, True, [(0, 63)]),
     (1, 64, False, [(0, 64)]),
-    (3, 64, True, [(0, 64)]),
     (1, 65, True, [(0, 65)]),
-    (3, 65, False, [(0, 65)]),
     (1, 128, False, [(0, 128)]),
     (3, 128, True, [(0, 128)]),
-    (16, 128, True, [(0, 64), (64, 64)]),
     (16, 192, False, [(0, 64), (64, 64), (128, 64)]),
-    (16, 65, True, [(0, 64), (64, 1)]),
-    (1, 1025, True, [(0, 1024), (1024, 1)]),
 ]
 
 
-@pytest.mark.parametrize("sequences, tokens, paged, parts", CELLS, ids=lambda value: str(value) if isinstance(value, (int, bool)) else "")
+def _cell_id(value):
+    return str(value) if isinstance(value, (int, bool)) else ""
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("sequences, tokens, paged, parts", CELLS, ids=_cell_id)
 def test_a_prompt_pass_leaves_what_decode_steps_leave(sequences, tokens, paged, parts):
     """A prompt fed in prompt passes against the same prompt fed through decode steps, two sessions of the reference stack on
-    one load: prompts of 2 and 3 tokens, around a page of the attention cache (58, 63, 64, 65, 128), at 16 sequences in
-    two and three passes of one page and in a pass and a decode step, and of 1,025 tokens at one sequence -- the
-    largest pass and a part of one token.  Behind the prompt both stand on the same bytes: the first new ids and their
-    logits, the position, the final-norm row and the kept ids of every sequence, every recurrent state with its three
-    history taps and every cached key and value -- on a plain cache and on a paged one --; and three decode steps
-    behind it choose the same ids from the same logits.  The session of the route keeps the prompt, its parts and one
-    row per part; its record holds the steps behind the prompt alone."""
+    one load, one cell per path: the smallest pass, a prompt of one page and of one token more, at 16 sequences two
+    passes of one page and a pass and a decode step, and 1,025 tokens at one sequence -- the largest pass and a part
+    of one token.  Behind the prompt both stand on the same bytes: the first new ids and their logits, the position,
+    the final-norm row and the kept ids of every sequence, every recurrent state with its three history taps and
+    every cached key and value -- on a plain cache and on a paged one --; and three decode steps behind it choose the
+    same ids from the same logits.  The session of the route keeps the prompt, its parts and one row per part; its
+    record holds the steps behind the prompt alone."""
+    _a_pass_against_decode_steps(sequences, tokens, paged, parts)
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("sequences, tokens, paged, parts", MORE_CELLS, ids=_cell_id)
+def test_a_prompt_pass_leaves_what_decode_steps_leave_around_a_page(sequences, tokens, paged, parts):
+    """The sweep behind the cells above: the same comparison for prompts of 3 tokens, around a page of the attention cache
+    (58, 63, 64, 65, 128) on the layout the cells above leave out, and at 16 sequences in three passes of one page."""
+    _a_pass_against_decode_steps(sequences, tokens, paged, parts)
+
+
+def _a_pass_against_decode_steps(sequences, tokens, paged, parts):
     decode, passes = _pair(sequences, tokens + 4, paged=paged)
     prompts = _prompts(sequences, tokens, seed=tokens)
     theirs = _left(decode, decode.prefill(prompts))
@@ -502,6 +524,7 @@ def test_a_prompt_pass_leaves_what_decode_steps_leave(sequences, tokens, paged, 
     assert all(_same(x, y) for layer, layer_b in zip(passes.state.standing(), decode.state.standing()) for x, y in zip(layer, layer_b))
 
 
+@pytest.mark.L0
 def test_a_prompt_fed_in_two_calls():
     """A prompt in two ``prefill`` calls is one prompt.  A second call that starts off a page border first runs to the border
     (30 + 98 tokens: parts of 30, 34 and 64), one that starts on a border goes on in full chunks (64 + 64), and both
@@ -544,6 +567,7 @@ def test_a_prompt_fed_in_two_calls():
 
 
 # ---------------------------------------------------------------------- the comparison of the two routes, line by line
+@pytest.mark.L0
 def test_the_lines_of_the_cross_route_check():
     """``tie_out.prompt_checks``: a session of the route against a session that feeds decode steps, on one load, both fed
     the prompt from a fresh state.  One line per item a pass hands over -- the parts, the position, the recurrent
@@ -618,6 +642,7 @@ WRONG_LOOPS = {
 }
 
 
+@pytest.mark.L0
 @pytest.mark.parametrize("defect", list(WRONG_LOOPS))
 def test_a_wrong_pass_fails_the_line_that_sees_it(monkeypatch, defect):
     """A pass that leaves one thing wrong, each on a prompt of 70 tokens in one pass: the recurrent states not handed over,
@@ -647,6 +672,7 @@ def test_a_wrong_pass_fails_the_line_that_sees_it(monkeypatch, defect):
     assert all(verdict == "PASS" for name, verdict in verdicts.items() if name != failing), checks.text()
 
 
+@pytest.mark.L0
 def test_a_wrong_pass_in_front_of_the_last_part_fails_the_first_new_token(monkeypatch):
     """Sixteen sequences of 65 tokens are one pass and one decode step, so behind the prompt the final-norm rows, the kept ids
     and the first new token are the decode step's.  The comparison holds the row of EVERY part against the decode
@@ -677,6 +703,7 @@ def test_a_wrong_pass_in_front_of_the_last_part_fails_the_first_new_token(monkey
     assert tie_out.prompt_checks(passes, decode, prompts).ok
 
 
+@pytest.mark.L0
 def test_the_byte_lines_are_reported_and_hold_finite_values_where_the_decode_steps_run_on_kernels(monkeypatch):
     """Where the two sessions are not both on the reference stack no band is declared for the distance between a pass and
     decode steps on kernels: a byte line is ``REPORTED`` there with its largest distance, never ``PASS`` -- equal bytes
@@ -741,6 +768,7 @@ def test_the_byte_lines_are_reported_and_hold_finite_values_where_the_decode_ste
         assert f"hold a value that is not finite{' ' + where if where else ''}    FAIL" in _line(made, failing), made.text()
 
 
+@pytest.mark.L0
 def test_a_chunk_border_off_by_one_fails_the_parts_line(monkeypatch):
     """A prompt in two calls of 30 and 98 tokens whose second call is cut one token behind the page border -- parts of 35 and
     63 where the rule has 34 and 64.  On the reference stack every part leaves the bytes of its tokens, so no byte
@@ -785,6 +813,7 @@ def _run(sequences=2, tokens=70, steps=6, capacity=None, **more):
     return session, prompts
 
 
+@pytest.mark.L0
 def test_the_checks_of_a_run_feed_its_prompt_by_its_route(monkeypatch):
     """``tie_out.run_checks`` on a run whose prompt was fed in passes.  The record of such a session holds the steps behind
     the prompt, so every replay of the checks -- the session's own and the reference stack's -- first feeds the kept
@@ -841,6 +870,7 @@ def test_the_checks_of_a_run_feed_its_prompt_by_its_route(monkeypatch):
         tie_out.Stream.of(session)
 
 
+@pytest.mark.L0
 def test_the_checks_of_a_run_do_not_hold_a_pass_against_decode_steps(monkeypatch):
     """What ``tie_out.run_checks`` cannot see on a run whose prompt was fed in passes, pinned as that: its replay and the
     reference stack's both feed the prompt by the route, so a pass that leaves something wrong -- here the recurrent
@@ -870,6 +900,7 @@ def test_the_checks_of_a_run_do_not_hold_a_pass_against_decode_steps(monkeypatch
     assert not against.ok and [name for name, verdict in _verdicts(against).items() if verdict == "FAIL"] == [failing], against.text()
 
 
+@pytest.mark.L0
 def test_a_traced_pass_feeds_the_prompt_by_the_route(monkeypatch):
     """The traced pass of a run whose prompt was fed in passes: in front of the window the kept prompt is fed again from a
     zero state by the route -- in the run's parts, launched from Python, ended by a host read -- and the traced steps
@@ -910,6 +941,7 @@ def test_a_traced_pass_feeds_the_prompt_by_the_route(monkeypatch):
 
 
 # ---------------------------------------------------------------------- what the route refuses
+@pytest.mark.L0
 def test_what_the_route_refuses():
     """Each refusal is a ``ValueError`` that names what is asked, in front of the first block call.  Where the session is
     built: more sequences than a pass of one page has rows for (the sentence names route ``decode-step``), draft tokens,
@@ -997,6 +1029,7 @@ def test_what_the_route_refuses():
 
 
 # ---------------------------------------------------------------------- the table, the memory, the report
+@pytest.mark.L0
 def test_the_table_and_the_memory_arithmetic_of_a_session_with_a_pass(monkeypatch):
     """A session of the route prints, under the table of its step, one line and the table of a pass at its full chunk; the
     plan of a pass is one of the session's plans, so what the load keeps follows it; a part of another size gets a
@@ -1065,6 +1098,7 @@ def test_the_table_and_the_memory_arithmetic_of_a_session_with_a_pass(monkeypatc
     assert 51 < copies / (1 << 30) < 52, "the published model: the copies of 64 layers and the head, until a pass multiplies on the stored formats"
 
 
+@pytest.mark.L0
 def test_the_first_token_line_names_the_parts():
     """The report of a run on the route: the ``first token`` line names the route and the parts the prompt was fed in -- a
     part of two tokens or more is one pass, never ``x one step`` -- and stays no time to first token of record.  A
