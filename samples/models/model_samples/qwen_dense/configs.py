@@ -42,6 +42,12 @@ stack, at any row count.  Every block of it is a reference chain -- no kernel se
 embedding lookup is PyTorch's gather.  A pass calls its multiply at five sites and its norm at two
 (``DRAFT_PROJECTION_SITES``, ``DRAFT_NORM_SITES``: the names ``QwenDenseDrafter.sites()`` hands the blocks); the rows
 name no form for them, because a reference chain is called in none.
+
+A prompt pass has a table of its own as well, ``PROMPT_PROVIDERS``: one row per block of the pass (``wiring.prompt_pass``),
+in every stack.  A pass feeds a chunk of a prompt, ``C`` tokens per sequence at once, at up to ``PASS_ROWS`` rows; its
+row-wise blocks are the step's blocks at those rows, a linear-attention layer is one block for its ``C`` steps and an
+attention layer one block from its 8-bit operand to its branch.  Every block of it is a reference chain today, and the
+table says so on every row; the decode steps behind a pass run on the rows of ``PROVIDERS``.
 """
 
 from __future__ import annotations
@@ -570,6 +576,37 @@ DRAFTER_PROVIDERS = {
     "draft.token_choice": [ProviderRow(*ANY, "torch.argmax+lookup", EVERY, serves="any", fallback="reference chain")],
 }
 
+#: the rows of a prompt pass at most (sequences x tokens per sequence): the largest row count at which every row-wise block
+#: of a pass is one call.  With the page of the attention cache it gives the chunks a prompt is fed in: whole pages of
+#: ``ATTENTION_PAGE`` positions, ``ATTENTION_PAGE * (PASS_ROWS // (ATTENTION_PAGE * sequences))`` tokens per sequence at
+#: most -- 1,024 at one sequence, 256 at four, 64 at sixteen, and no pass above sixteen
+PASS_ROWS = 1024
+PASS = (("any",), (1, None), (1, None))  # the classes, sequences and tokens of a row of a pass; its rows are a range of their own
+
+
+def _pass_row(key: str, how: str = "reference chain") -> ProviderRow:
+    """A row of a prompt pass: the reference chain ``key`` in every stack, at up to ``PASS_ROWS`` rows."""
+    return ProviderRow(*PASS, key, EVERY, serves=f"up to {PASS_ROWS:,} rows", fallback=how, rows=(1, PASS_ROWS))
+
+
+#: the blocks of one prompt pass, in the order a pass over the published layers first calls them.  Every row serves every stack and every GPU class: a reference
+#: chain, named as one in the table a run prints.  The two blocks a pass has and a step has not run the step's chains
+#: token by token at the step's own shapes, so what a pass leaves on the reference stack is what its tokens leave as
+#: decode steps, byte for byte
+PROMPT_PROVIDERS = {
+    "embedding": [ProviderRow(*ANY, "torch.index_select", EVERY, serves="any")],
+    "add_norm_quantize": [_pass_row("torch_ref.add_norm_quantize")],
+    "projection.fp8.in": [_pass_row("torch_ref.linear")],
+    "linear_attention.prompt": [_pass_row("torch_ref.gdn_prompt", "reference chain, the decode step's token by token")],
+    "projection.fp8.out": [_pass_row("torch_ref.linear")],
+    "mlp.gate_up": [_pass_row("torch_ref.linear+torch_ref.silu_mul_quantize")],
+    "mlp.down": [_pass_row("torch_ref.linear")],
+    "attention.block": [_pass_row("torch_ref.attention_block", "reference chain, its preparation and core token by token")],
+    "output_head.quantize": [_pass_row("torch_ref.quantize")],
+    "output_head": [_pass_row("torch_ref.linear")],
+    "token_choice": [ProviderRow(*ANY, "torch.argmax", EVERY, serves="any")],
+}
+
 REGIMES = [
     Regime(
         ("any",),
@@ -612,6 +649,22 @@ DRAFTER_BLOCK_TITLES = {
     "draft.head.quantize": "4-bit quantisation of the head's operand",
     "draft.head": "output head over the listed rows",
     "draft.token_choice": "token choice over the listed rows",
+}
+
+#: how each block of a prompt pass is named in text: the step's titles for the step's blocks, as far as they hold in a
+#: pass (its in- and out-projection calls are those of the linear-attention layers alone)
+PROMPT_BLOCK_TITLES = {
+    "embedding": BLOCK_TITLES["embedding"],
+    "add_norm_quantize": BLOCK_TITLES["add_norm_quantize"],
+    "projection.fp8.in": "8-bit in-projection (linear attention QKVZ)",
+    "linear_attention.prompt": "linear-attention layer over the tokens of a pass",
+    "projection.fp8.out": "8-bit out-projection (linear attention)",
+    "mlp.gate_up": BLOCK_TITLES["mlp.gate_up"],
+    "mlp.down": BLOCK_TITLES["mlp.down"],
+    "attention.block": "attention layer over the tokens of a pass: in-projection, preparation, core, gate + quantise, out-projection",
+    "output_head.quantize": BLOCK_TITLES["output_head.quantize"],
+    "output_head": BLOCK_TITLES["output_head"],
+    "token_choice": BLOCK_TITLES["token_choice"],
 }
 
 #: device memory the first launch of the fused linear-attention step reserves outside PyTorch's allocator, per GPU class: an

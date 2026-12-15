@@ -49,6 +49,18 @@ the cache holds the prompt when the first step drafts.  The drafter has a plan o
 its table stands under the session's two, its load takes the model's embedding table, its memory is in the one
 sentence.  ``speculate`` reads nothing and compares nothing: the count is the caller's (``accept``).
 
+A session built with ``prefill="prompt-pass"`` feeds its prompt in prompt passes (the family's ``prompt_pass``): a
+``prefill`` call is cut into parts (:func:`prompt_chunks`) -- whole chunks of the family's full chunk size, on a grid
+of its page -- and a part of two tokens or more is ONE pass over all its tokens, a part of one token a decode step.
+A pass has a plan of its own, one per chunk size the session has met (``pass_plan``: the full chunk's is resolved
+with the session's and its table stands under the step's; another size is resolved at its first pass), and leaves
+the state where that many decode steps leave it, so ``step`` goes on behind it unchanged.  Such a session keeps its
+prompt for the checks and the traced pass, which feed it again by the same route: the ids, the parts they were fed
+in and one row per part -- the ids of the part's last token, the logits and the ids behind it
+(``prompt_record``); its ``record`` then holds the steps behind the prompt alone.  The route serves a plain decode
+session: draft tokens, a session of several tokens per sequence and more sequences than a pass of one page has rows
+for are refused by name, as is a prompt behind the first step.
+
 A session built with ``capture=True`` records its decode step once as a launch sequence and replays it for every token
 (:class:`Recorded`): ``prefill`` and ``step`` then issue one replay where they issue every block's launch from Python, and
 Python runs nothing between two tokens but the caller's one host read.  Whether a step can be recorded is the plan's data
@@ -83,7 +95,8 @@ from .timing import Report, Stages, now, trace_steps
 
 STACKS = ("fe-cublas", "native", "fe-entries", "reference")
 REFERENCE = "reference"  # the stack of the plain-PyTorch reference blocks: what the checks of a run compare it with
-PREFILL_ROUTES = ("decode-step",)
+PREFILL_ROUTES = ("decode-step", "prompt-pass")
+PROMPT_PASS = "prompt-pass"  # the route that feeds a prompt in prompt passes; the default feeds it through decode steps
 #: how a stored weight is laid out for a block that multiplies on it and names no layout of its provider's own
 CHECKPOINT_ORDER = "the checkpoint's row order"
 #: the line between the two tables of a session built with ``draft_tokens=``: its verify steps' rows, then its prompt's
@@ -92,6 +105,11 @@ PROMPT_ROWS = "the prompt of this session goes through decode steps, one per pro
 DRAFTER_ROWS = (
     "the drafter: {calls} block calls a pass; the first pass of a step behind a verify step runs at S x T rows, every other pass "
     "and every pass over the prompt at S rows; every row of this table serves any row count"
+)
+#: the line in front of the table of a prompt pass
+PASS_TABLE = (
+    "the prompt of this session goes through prompt passes of up to {tokens:,} tokens per sequence, {calls} block calls a pass (a part of one "
+    "token is a decode step); it keeps {rows} rows of the prompt's parts for its checks.  A pass runs on these rows:"
 )
 ONE_SEQUENCE = "a session with a drafter serves one sequence: one request, as the drafter rows are for"
 #: what the memory sentence adds for PyTorch's pool to what the checks hold for every sequence beyond the first, as a share of
@@ -113,6 +131,40 @@ NOT_PLAIN = {
     "on_demand": "the reference session of a run's checks makes a copy of a weight per call, which a recorded launch sequence cannot hold",
     "device": "a launch sequence is recorded on a CUDA device",
 }
+
+
+def prompt_chunks(position: int, tokens: int, chunk: int, page: int) -> List[tuple]:
+    """The parts a ``prefill`` call of ``tokens`` tokens per sequence is fed in on route ``prompt-pass`` from ``position`` on,
+    as ``(position, tokens)`` in order.  ``chunk`` is the full chunk, a whole number of pages of ``page`` positions.
+    Where ``position`` is not on a page border -- a prompt fed in several calls -- the first part runs to the next
+    border, or to the end of the call where that comes first; then full chunks; then one part of what is left.  So
+    every border behind the first part is one the same prompt has when it is fed in one call.  A part of one token
+    is fed as a decode step, any other as one pass."""
+    parts, end = [], position + tokens
+    if position % page and tokens:
+        first = min(page - position % page, tokens)
+        parts.append((position, first))
+        position += first
+    while position < end:
+        size = min(chunk, end - position)
+        parts.append((position, size))
+        position += size
+    return parts
+
+
+def parts_text(parts: Sequence[tuple]) -> str:
+    """The parts of a prompt as a run prints them, in the order they were fed, equal parts side by side as one term:
+    ``2 x 1,024 + 3 tokens``, ``64 tokens + 1 decode step``."""
+    terms = []  # [tokens of a part, how many such parts in a row]
+    for _, tokens in parts:
+        if terms and terms[-1][0] == tokens:
+            terms[-1][1] += 1
+        else:
+            terms.append([tokens, 1])
+    passes = [f"{count} x {tokens:,}" if count > 1 else f"{tokens:,}" for tokens, count in terms if tokens > 1]
+    steps = sum(count for tokens, count in terms if tokens == 1)
+    text = [" + ".join(passes) + " tokens"] if passes else []
+    return " + ".join(text + ([f"{steps} decode step{'s' if steps > 1 else ''}"] if steps else []))
 
 
 class LaunchGraph:
@@ -304,6 +356,11 @@ class Record:
         self.forced = 0
         #: the ids of a whole prompt ``[sequences, tokens]``, kept by a session that replays its prompt in front of its steps
         self.prompt: Optional[torch.Tensor] = None
+        #: of a prompt that was fed in prompt passes: the parts it was fed in, ``(position, tokens)`` in order, on the host.
+        #: The record then has one row per part: the ids of the part's last token, the logits and the ids behind it
+        self.parts: List[tuple] = []
+        #: ... and the tokens per sequence of every ``prefill`` call it came in: the parts follow from them (``prompt_chunks``)
+        self.calls: List[int] = []
 
     def add(self, ids: torch.Tensor, logits: torch.Tensor, next_ids: torch.Tensor, accept: int = 0, proposals: Optional[torch.Tensor] = None) -> None:
         if self.count < self.inputs.shape[0]:
@@ -424,7 +481,32 @@ class Session:
                     f"the drafter was described for a model of other widths than this session's: its {width} is {theirs.get(width)!r}, "
                     f"the model's {ours[width]!r}"
                 )
+        passes = None  # the prompt pass of the model as a plan sees it, for a session that feeds its prompt in passes
+        if prefill == PROMPT_PASS:  # what the route does not serve, said here: before anything is planned
+            if getattr(model, "prompt", None) is None:
+                raise ValueError(
+                    f"route {PROMPT_PASS} feeds a prompt in prompt passes, which this family of models does not have; route decode-step feeds any prompt"
+                )
+            if draft_tokens is not None:
+                raise ValueError(
+                    f"route {PROMPT_PASS} is not built for a session with draft tokens: the drafter's cache of a prompt is filled behind every "
+                    "decode step of it; such a session feeds its prompt on route decode-step"
+                )
+            if tokens != 1:
+                raise ValueError(
+                    f"route {PROMPT_PASS} feeds the prompt of a session of decode steps; a session of {tokens} tokens per sequence feeds no prompt "
+                    "(its steps are verify steps)"
+                )
+            passes = model.prompt()
+            if not passes.chunk(int(sequences)):
+                raise ValueError(
+                    f"route {PROMPT_PASS} feeds a prompt in whole pages of {passes.page} positions, at {passes.max_rows:,} rows a pass at most: it serves "
+                    f"1 to {passes.max_rows // passes.page} sequences; got sequences={sequences} (route decode-step feeds any number)"
+                )
         self.model, self.text, self.sequences, self.stack, self.prefill_route = model, text, int(sequences), stack, prefill
+        self.pass_model = passes
+        self.pass_chunk = passes.chunk(self.sequences) if passes is not None else 0  # the tokens per sequence of a full chunk
+        self.pass_plans: dict = {}  # tokens per sequence of a chunk -> the plan of a pass of that size, for every size met
         self.tokens = tokens  # per sequence, of a step of this session's plan
         self.draft_tokens = draft_tokens  # of a session that feeds its prompt through decode steps and verifies behind it; else None
         self.drafter = drafter  # what drafts those tokens; None: the caller does
@@ -479,7 +561,43 @@ class Session:
             self.prefill_plan = self._resolve(1, state_tokens=self.tokens)
         if self.drafter is not None and self.draft_plan is None:  # one plan, at one row per sequence; the overrides are the model's
             self.draft_plan = self._resolve(1, self.drafter, {})
+        if self.pass_model is not None and self.pass_chunk not in self.pass_plans:  # the full chunk's: printed, and a decline of it comes here
+            self.pass_plans[self.pass_chunk] = self._resolve(self.pass_chunk, self.pass_model, {})
         return self.plan
+
+    def pass_plan(self, tokens: int) -> blocks.Plan:
+        """The plan of a prompt pass of ``tokens`` tokens per sequence: one per chunk size this session has met.  The full
+        chunk's is resolved with the session's own plan (``resolve``), so its table is printed and its declines come
+        before the load; another size -- the last part of a prompt, the first part of a prompt fed in several calls
+        -- is resolved at its first pass, where its blocks make their first use and compile what they compile, as a
+        stage of its own.  The overrides of the session are the model's and select no row of a pass."""
+        plan = self.pass_plans.get(tokens)
+        if plan is None:
+            self.resolve()
+            plan = self.pass_plans[tokens] = self._resolve(tokens, self.pass_model, {})
+            plan.first_use()
+            for name, block in plan.items():
+                if getattr(block, "compiles", False):
+                    with self.stages.stage(f"compile and first launch {name} ({self.sequences * tokens} rows of a prompt pass)"):
+                        block.compile(self.sequences, tokens)
+        return plan
+
+    def prompt_rows(self) -> int:
+        """The rows of the record of a prompt that is fed in passes: the parts a prompt of the run's maximum length has in one
+        ``prefill`` call, and one more for a prompt fed in two calls (a later call that needs more is given them in
+        front of its first part)."""
+        return -(-self.max_model_len // self.pass_chunk) + 1
+
+    def _pass_bytes(self, references: int = 1) -> int:
+        """What feeding its prompt in passes adds to the need of a run, in bytes; 0 on route ``decode-step``.  The family's
+        arithmetic: the record of the prompt's parts (``prompt_rows`` rows) -- the session's own, and for its checks
+        their copy of it and that of every reference stack they replay; a session of the reference stack runs no
+        checks -- and the working memory of one full pass on reference chains.  The bf16 copies those chains read
+        are counted with the weights: the plan of a pass is one of the session's plans (``_plans``)."""
+        if self.pass_model is None:
+            return 0
+        records = 1 if self.stack == REFERENCE else 2 + references
+        return records * self.model.prompt_record_bytes(self.sequences, self.prompt_rows()) + self.model.pass_bytes(self.sequences, self.pass_chunk)
 
     def _resolve(self, tokens: int, model=None, overrides: Optional[dict] = None, **more) -> blocks.Plan:
         """A plan of ``model`` (default: the session's model, with the session's overrides) at ``tokens`` tokens per sequence."""
@@ -510,7 +628,8 @@ class Session:
         """``(plan, tokens per sequence)`` of every kind of step this session runs, in the order it runs them: the decode
         steps of its prompt (a session built with ``draft_tokens=``), then its own step."""
         self.resolve()
-        return [*([(self.prefill_plan, 1)] if self.prefill_plan is not None else []), (self.plan, self.tokens)]
+        passes = [(plan, tokens) for tokens, plan in self.pass_plans.items()]  # the prompt passes of a session of that route, by chunk size
+        return [*passes, *([(self.prefill_plan, 1)] if self.prefill_plan is not None else []), (self.plan, self.tokens)]
 
     def recordable(self) -> str:
         """Whether this session's step can be recorded once as a launch sequence and replayed: ``""``, or why not, in one
@@ -529,7 +648,11 @@ class Session:
         and those of the sessions that will run on its weights.  ``own``: this session's alone."""
         self.resolve()
         sessions = (self,) if own else (self, *self._followers)
-        return [plan for session in sessions for plan in (session.resolve(), *([session.prefill_plan] if session.prefill_plan is not None else []))]
+        return [
+            plan
+            for session in sessions
+            for plan in (session.resolve(), *([session.prefill_plan] if session.prefill_plan is not None else []), *session.pass_plans.values())
+        ]
 
     def _on_stored(self, every: bool, own: bool = False) -> tuple:
         """The weights that a plan of the run -- ``every``: that every plan of the run -- multiplies on the stored format,
@@ -732,6 +855,7 @@ class Session:
             need += sum(session.model.state_bytes(session.sequences, session.capacity, **session._per_token(), **session._paged()) for session in later)
             need += sum(session._drafter_bytes() for session in (self, *later))
             need += sum(session._recorded_bytes() for session in (self, *later))  # what a recorded step keeps in a pool of its own
+            need += sum(session._pass_bytes(references) for session in (self, *later))  # ... and a prompt fed in passes: its record, one pass
             # one state per session: a session that feeds its prompt through decode steps runs them on the state of its verify
             # steps, so it is counted once.  Nothing is added for its second plan either: what a first launch of the fused step
             # reserves outside the pool is reserved once in a process, and the sentence carries it once (``Plan.memory``)
@@ -802,6 +926,9 @@ class Session:
             table = f"{table}\n{PROMPT_ROWS}\n{self.prefill_plan.table()}"
         if self.draft_plan is not None:
             table = f"{table}\n{DRAFTER_ROWS.format(calls=self.drafter.calls_per_pass())}\n{self.draft_plan.table()}"
+        if self.pass_model is not None:
+            line = PASS_TABLE.format(tokens=self.pass_chunk, calls=self.pass_model.calls_per_pass(), rows=self.prompt_rows())
+            table = f"{table}\n{line}\n{self.pass_plans[self.pass_chunk].table()}"
         return table
 
     def _kind(self) -> str:
@@ -897,6 +1024,8 @@ class Session:
             self.record.accepted_all.clear()
             if self.prompt_record is not None:
                 self.prompt_record.count, self.prompt_record.prompt = 0, None
+                self.prompt_record.parts.clear()
+                self.prompt_record.calls.clear()
         self.tail = None
         steps = self.record_steps if recorded else 0
         if self.record.inputs.shape[0] != steps:  # a request that keeps nothing, or the first one behind it that records again
@@ -914,6 +1043,9 @@ class Session:
         state = DecodeState(self.model.geometry.layer_kinds, self.sequences, self.capacity, shapes, self.device, self.tokens, **self._paged())
         if self.drafter is not None:  # the drafter's own cache: as many positions as the model's
             state.draft = self.drafter.state(self.sequences, self.capacity, self.device)
+        if self.pass_model is not None and self.weights is not None:  # what a pass leaves for the next step: made with the state, written by every pass
+            table = self.weights.embedding  # [vocabulary, hidden]: the width and the dtype of a row of the model
+            state.pass_hidden = torch.zeros((self.sequences, table.shape[1]), dtype=table.dtype, device=self.device)
         return state
 
     def _record(self, steps: int) -> Record:
@@ -922,7 +1054,11 @@ class Session:
         return Record(steps, self.sequences * self.tokens, self.model.geometry.vocab, self.device, drafted)
 
     def _prompt_record(self, steps: int) -> Optional[Record]:
-        """An empty record of the prompt's decode steps, one row per sequence, for a session built with ``draft_tokens=``."""
+        """An empty record of the prompt's decode steps, one row per sequence, for a session built with ``draft_tokens=``;
+        for a session that feeds its prompt in passes, an empty record of the prompt's PARTS (``prompt_rows`` rows, or
+        none where ``steps`` is 0: a request that keeps nothing for the checks)."""
+        if self.pass_model is not None:
+            return Record(self.prompt_rows() if steps else 0, self.sequences, self.model.geometry.vocab, self.device)
         return Record(steps, self.sequences, self.model.geometry.vocab, self.device) if self.draft_tokens is not None else None
 
     # ------------------------------------------------------------------ the recorded step
@@ -1012,7 +1148,7 @@ class Session:
             return False
         return not self.record_step()
 
-    def _replay(self, ids: torch.Tensor) -> torch.Tensor:
+    def _replay(self, ids: torch.Tensor, record: Optional[Record] = None) -> torch.Tensor:
         """One decode step as one replay of the recorded step: ``ids`` are fed, the next ids returned -- in the session's
         ids buffer, into which the sequence's own last copy has written them and which the next replay's lookup
         reads.  Handed back, that tensor is fed as it then is; any other tensor is copied into it first.  In front
@@ -1021,9 +1157,10 @@ class Session:
         position, the state the sequence was recorded on.  The record holds, for a recorded step, the ids the caller
         HANDED OVER -- copied before the replay, which writes the buffer -- and the logits and the ids the replay
         left: the ids as the token choice wrote them, the tensor the state keeps too (``state.greedy``), never the
-        buffer."""
+        buffer.  ``record``: the record the step is written into, where that is not the session's ``record`` -- a
+        part of one token of a prompt that is fed in passes goes into the prompt record."""
         self._fits(1)
-        recorded, record, state = self.recorded, self.record, self.state
+        recorded, record, state = self.recorded, self.record if record is None else record, self.state
         kept = record.count < record.inputs.shape[0]
         recorded.feed(ids)
         if kept:
@@ -1107,6 +1244,86 @@ class Session:
         self.prompt_record.add(ids, logits, next_ids)
         return next_ids
 
+    # ------------------------------------------------------------------ a prompt fed in passes
+    def _pass_call(self, name: str, layer: int, *operands):
+        """One block call of a prompt pass, served by the plan of the pass that is running.  Not handed to ``tap``: every
+        block of a pass is a reference chain, and the tap of a run's checks is built on the plans of its steps.  A
+        traced call is logged at the rows of the call -- the head of a pass runs on one row per sequence (a
+        quantised operand follows a call at its row count)."""
+        self._calls += 1
+        block = self._running[name]
+        if self.on_demand is not None:  # the reference of a run's checks: a bf16 copy for this call where the load kept none
+            operands = self.on_demand.operands(operands)
+        out = block(*operands)
+        if self._call_log is not None:
+            if isinstance(operands[0], torch.Tensor):
+                self._rows = int(operands[0].shape[0])
+            self._call_log.append(census.Call(name, layer, self._rows, *block.serving()))
+        return out
+
+    def _pass(self, ids: torch.Tensor, tokens: int) -> torch.Tensor:
+        """One prompt pass on the session's state: ``ids`` ``[sequences x tokens]``, sequence by sequence -> the ids behind the
+        last token of every sequence.  The plan is the pass's own for that chunk size; the row of the part goes into
+        the prompt record: the ids of its last token, the logits and the ids behind it."""
+        self._fits(tokens)
+        self._running, self._rows = self.pass_plan(tokens), self.sequences * tokens
+        next_ids, logits = self.model.prompt_pass(self._pass_call, self.weights, self.state, ids, tokens)
+        self.prompt_record.add(ids.view(self.sequences, tokens)[:, -1], logits, next_ids)
+        return next_ids
+
+    def _prompt_step(self, ids: torch.Tensor, python: bool = False) -> torch.Tensor:
+        """A part of one token of a prompt that is fed in passes: a decode step of the session's own plan -- one replay
+        where the session replays its step, unless ``python`` asks for the step launched from Python -- whose row goes
+        into the prompt record."""
+        if not python and self._replays():
+            return self._replay(ids, self.prompt_record)
+        next_ids, logits = self._run(self.plan, 1, ids)
+        self.prompt_record.add(ids, logits, next_ids)
+        return next_ids
+
+    def _feed_parts(self, ids: torch.Tensor, parts: Sequence[tuple], python: bool = False) -> torch.Tensor:
+        """Feed ``ids`` ``[sequences, tokens]`` in ``parts`` -- ``(position, tokens)`` each, in order, the first where the state
+        stands and where ``ids`` begins -- and return the ids behind the last part.  A part of two tokens or more is
+        one prompt pass on one copy of its ids, sequence by sequence; a part of one token is a decode step
+        (``_prompt_step``; ``python``: launched from Python, for the passes of the checks and of a traced pass).
+        Every part writes its row into the prompt record and its ``(position, tokens)`` into the record's parts; a record
+        that keeps rows and has too few for these parts is given them here, in front of the first part."""
+        record = self.prompt_record
+        rows = int(record.inputs.shape[0])
+        if rows and record.count + len(parts) > rows:  # a prompt fed in more calls than the record was made for
+            grown = Record(record.count + len(parts), self.sequences, self.model.geometry.vocab, self.device)
+            for mine, theirs in ((grown.inputs, record.inputs), (grown.outputs, record.outputs), (grown.logits, record.logits)):
+                mine[: record.count].copy_(theirs[: record.count])
+            grown.count, grown.accepted, grown.prompt, grown.parts, grown.calls = record.count, record.accepted, record.prompt, record.parts, record.calls
+            self.prompt_record = grown
+        start, next_ids = parts[0][0], None
+        for position, tokens in parts:
+            chunk = ids[:, position - start : position - start + tokens]
+            next_ids = self._prompt_step(chunk[:, 0].contiguous(), python) if tokens == 1 else self._pass(chunk.reshape(-1), tokens)
+            self.prompt_record.parts.append((position, tokens))
+        return next_ids
+
+    def _prefill_passes(self, ids: torch.Tensor) -> torch.Tensor:
+        """``prefill`` on route ``prompt-pass``: the tokens of the call in parts from where the state stands
+        (``prompt_chunks``).  The session keeps the whole prompt, the parts it was fed in and one row per part
+        (``prompt_record``): a prompt fed in several calls is one prompt, with the parts of its calls.  A prompt comes
+        before the first step: behind one the kept prompt would no longer be what the state stands on, and that is a
+        ``ValueError``, as is a call that ends past the capacity -- both in front of the first launch."""
+        record, state = self.prompt_record, self.state
+        fed = 0 if record.prompt is None else int(record.prompt.shape[1])
+        if state.position != fed:
+            raise ValueError(
+                f"route {PROMPT_PASS} feeds the prompt of a session before its first step: this session stands at position {state.position} behind a "
+                f"prompt of {fed} tokens"
+            )
+        self._fits(int(ids.shape[1]))
+        parts = prompt_chunks(state.position, int(ids.shape[1]), self.pass_chunk, self.pass_model.page)
+        record.prompt = ids if record.prompt is None else torch.cat([record.prompt, ids], dim=1)
+        record.calls.append(int(ids.shape[1]))
+        self._report.prompt_tokens = int(record.prompt.shape[1])
+        self._report.prefill_route, self._report.prefill_parts = "prompt pass", parts_text([*record.parts, *parts])
+        return self._feed_parts(ids, parts)
+
     # ------------------------------------------------------------------ the drafter's passes
     def _draft_call(self, name: str, index: int, *operands):
         """One block call of a draft pass, served by the drafter's plan; ``index`` is the pass, where a step has the layer.
@@ -1175,6 +1392,9 @@ class Session:
     def prefill(self, prompts: List[torch.Tensor]) -> torch.Tensor:
         """Feed one prompt per sequence and return the first new ids ``[sequences]`` on the GPU.  Route ``decode-step``: every
         prompt token goes through the decode step, one step per token, so the prompts of one run have one length.
+        Route ``prompt-pass``: the call is fed in parts, each of two tokens or more as ONE prompt pass over all its
+        tokens and a part of one token as a decode step (``_prefill_passes``); the prompts have one length there too,
+        and the session keeps the prompt whole, with its parts (``prompt_record``).
 
         On a session built with ``draft_tokens=`` these are steps of its decode plan on token 0 of its state: they come
         before its first verify step (a ``ValueError`` behind one), and the prompt is kept whole for the replays of the
@@ -1187,10 +1407,12 @@ class Session:
             raise ValueError(f"this session has {self.sequences} sequences; got {len(prompts)} prompts")
         lengths = {int(p.numel()) for p in prompts}
         if len(lengths) != 1 or 0 in lengths:
-            raise ValueError(f"route decode-step feeds the prompts in lockstep: they need one non-zero length; got {sorted(lengths)}")
+            raise ValueError(f"route {self.prefill_route} feeds the prompts in lockstep: they need one non-zero length; got {sorted(lengths)}")
         self._prefill_start = now()
         ids = torch.stack([p.to(torch.int32) for p in prompts]).to(self.device)
         self._report.text_path["to_device"] = now() - self._prefill_start
+        if self.pass_model is not None:  # route prompt-pass: the call in parts, a part of two tokens or more as one pass
+            return self._prefill_passes(ids)
         self._report.prompt_tokens = ids.shape[1]
         self._report.prefill_route = "decode step"
         feed = self._advance
@@ -1345,6 +1567,13 @@ class Session:
         recorded verify steps with their kept counts under it.  The launch records are those of verify steps alone, held
         against the verify plan; the kernels of the prompt's decode steps are not observed.
 
+        On a session that fed its prompt in passes (route ``prompt-pass``) the record holds the steps behind the prompt:
+        the pass first feeds the kept prompt from a zero state by the same route, in the parts the run fed it in and
+        launched from Python, WITHOUT the profiler and ended by the host read that ends a prompt; the traced steps are
+        then the first ``steps`` steps behind the prompt, and the kernels of the prompt's passes are not observed.  Where
+        the run replayed its steps the prompt is fed the same way on the run's own state too, so the replays of the
+        pass stand at the positions of the traced steps they are held against.
+
         On a session that replayed its request the pass runs ``REPLAYED_TRACED`` steps more: the first traced steps
         again as replays of the recorded step, on the run's own state from zero (saved before, written back after).
         The report then has the GPU-busy figure and the launches of both forms (``Trace.replayed``), and the launch
@@ -1373,6 +1602,7 @@ class Session:
         inputs, accepted, calls = self.record.inputs[:count], list(self.record.accepted[:count]), self._calls
         kept = (self.state, self.record, self.prompt_record)
         prompt = None if self.prompt_record is None else self.prompt_record.prompt
+        parts = [] if self.prompt_record is None else list(self.prompt_record.parts)  # of a prompt that was fed in passes
         # a session that replayed its request: the first of the traced steps once more as replays, in the same pass, on the
         # run's own state -- the one the sequence was recorded on -- from zero; what that state held is saved and written back
         own, live = self.state, self.recorded
@@ -1401,7 +1631,13 @@ class Session:
                 self._speculative_step(inputs[i].view(self.sequences, self.tokens)[:, 1:], accepted[i]).tolist()
 
         try:  # the device is trace_steps' to decline: what is swapped here is put back whatever it does
-            if prompt is not None:  # the prompt of the traced steps, from the zero state: in front of the profiler, in no record of it
+            if prompt is not None and self.pass_model is not None:  # ... fed by the run's route, in the parts the run fed it in, ended by its host read
+                if tail:  # ... and on the run's own state as well, from zero: the replays of the tail stand behind the prompt, as the traced steps do
+                    fresh, self.state = self.state, own
+                    self._feed_parts(prompt, parts, python=True)
+                    self.state = fresh
+                self._feed_parts(prompt, parts, python=True).tolist()
+            elif prompt is not None:  # the prompt of the traced steps, from the zero state: in front of the profiler, in no record of it
                 for t in range(prompt.shape[1]):
                     next_ids = self._feed(prompt[:, t].contiguous())
                     # ... ended as the loop ends a prompt, by the host read of its last ids: none of its kernels is in flight when the window opens

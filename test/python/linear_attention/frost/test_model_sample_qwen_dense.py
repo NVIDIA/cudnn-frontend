@@ -103,6 +103,11 @@ where it was.  A second program holds that a replayed step feeds the ids it is h
 changed in place and handed back, gives the request launched from Python on the changed ids.  They run where the
 library is installed, as the ``native`` cell does.
 
+Two cells hold a prompt that is fed in prompt passes (``Session(prefill="prompt-pass")``), in a fresh interpreter: on the
+reference stack a pass of 1,024 rows against the decode steps of its tokens, every line byte for byte on the device,
+with the measured peak of the pass against the allowance of the memory sentence; and on the sample's stack the decode
+steps behind such a prompt -- replays of the recorded step -- under the run's own checks.
+
 Every line of a run is read from standard error, which is not the sample's alone: a library may print there first, and
 behind the run's last line.  A cell that reads the header of a run finds it by the run's tag (``_header``), and
 one that reads the line in front of the verdict counts from the verdict (``_in_front_of_the_verdict``); host cases
@@ -2255,4 +2260,160 @@ def test_the_speculative_run_on_the_fe_entries_stack_passes_its_kernel_check(cap
     assert "; the library launched " not in out, "no row of this stack is a library's"
     frost_routing.measured(
         "model sample qwen_dense run --draft-tokens 5 --stack fe-entries: the kernel check", "; ".join(line.split("    ")[-1] for line in observed)
+    )
+
+
+# ---------------------------------------------------------------------- a prompt fed in prompt passes
+PROMPT_PROGRAM = """
+import faulthandler, sys
+faulthandler.dump_traceback_later({deadline}, exit=True)
+sys.path.insert(0, {package_root!r})
+import cudnn
+assert cudnn.__file__ == {cudnn_file!r}, f'the child imported another cudnn: {{cudnn.__file__}}'
+import torch
+sys.path.insert(0, {models!r})
+import model_samples
+from model_samples import census, tie_out
+from model_samples.qwen_dense import QwenDense
+
+STACK, SEQUENCES, TOKENS, STEPS = {stack!r}, {sequences}, {tokens}, {steps}
+
+
+def say(text):
+    print(text, file=sys.stderr, flush=True)
+
+
+def hold(name, held, text):
+    say(f"[prompt] {{name}}: {{text}}    {{'PASS' if held else 'FAIL'}}")
+    return bool(held)
+
+
+model = QwenDense.reduced()
+text = model_samples.TextIO.synthetic(model.geometry.vocab)
+generator = torch.Generator().manual_seed(0)
+prompts = [torch.randint(0, model.geometry.vocab, (TOKENS,), generator=generator, dtype=torch.int32) for _ in range(SEQUENCES)]
+common = dict(sequences=SEQUENCES, stack=STACK, device="cuda:0", capacity=TOKENS + STEPS + 2)
+# the session of the route -- on the sample's stack it records its step, as a default run does -- and one that feeds decode steps
+session = model_samples.Session(model, text, prefill="prompt-pass", capture=STACK != "reference", **common)
+decode = model_samples.Session(model, text, share=session, **common)
+try:
+    say(session.plan_table([decode]))
+    if session.check_kernels:
+        say(census.table(session.plan))
+except NotImplementedError as error:
+    say(f"[prompt] SKIP {{error}}")
+    raise SystemExit(0)
+say(f"[prompt] {{model_samples.check_environment().header()}}")
+session.load()
+decode.load()
+say(f"[prompt] {{session.stages.line()}}")
+passed = True
+if STACK == "reference":
+    # the working memory of the pass against the family's allowance: what PyTorch held at most, beyond what it held in front
+    torch.cuda.synchronize()
+    held = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    session.prefill(prompts)
+    torch.cuda.synchronize()
+    peak = torch.cuda.max_memory_allocated() - held
+    rows = SEQUENCES * session.prompt_record.parts[0][1]
+    allowance = model.pass_bytes(SEQUENCES, session.prompt_record.parts[0][1])
+    text_ = f"a pass of {{rows}} rows took {{peak / 2**20:.0f}} MiB beyond what was held; the family's allowance is {{allowance / 2**20:.0f}} MiB"
+    passed = hold("memory of a pass", 0 < peak <= allowance, text_) and passed
+else:
+    # a run: the prompt in passes, the decode steps behind it, the traced pass, the report and the session's own checks
+    ids = session.prefill(prompts)
+    session.read(ids)
+    for _ in range(STEPS):
+        ids = session.step(ids)
+        session.read(ids)
+    session.read_tail()
+    session.trace(16)
+    say(session.report().text())
+    own = tie_out.run_checks(session, prompt_tokens=TOKENS)
+    say(own.text())
+    passed = own.ok
+    unobserved = own.unobserved
+# the two routes side by side, both fed from a fresh state: the lines of what a pass hands over
+against = tie_out.prompt_checks(session, decode, prompts)
+say(against.text())
+passed = passed and against.ok
+if STACK != "reference" and passed and unobserved:
+    say(f"[prompt] RAN {{STACK}} stack (kernels not observed: {{unobserved}})")
+else:
+    say("[prompt] PASS" if passed else "[prompt] FAIL")
+raise SystemExit(0 if passed else 1)
+"""
+
+
+def _prompt_pass(stack, sequences, tokens, steps=12):
+    """A session that feeds its prompt in prompt passes and one that feeds decode steps, on one load, in a fresh interpreter
+    (``PROMPT_PROGRAM``): the run's lines."""
+    key = f"model sample qwen_dense prompt pass, {sequences} x {tokens} tokens, stack {stack}"
+    unobserved = f"RAN {stack} stack (kernels not observed: "
+    return _program(PROMPT_PROGRAM, "[prompt]", key, "run with a prompt pass", unobserved, stack=stack, sequences=sequences, tokens=tokens, steps=steps)
+
+
+def _prompt_lines(out):
+    """The lines of the comparison of the two routes in a run's output, by name."""
+    lines = out.splitlines()
+    start = next(index for index, line in enumerate(lines) if line.startswith("prompt passes against decode steps ("))
+    return lines[start], {line[2:20].strip(): line for line in lines[start + 1 : start + 9]}
+
+
+@pytest.mark.L0
+def test_a_prompt_pass_on_the_reference_stack_leaves_the_bytes_of_its_decode_steps_on_the_device():
+    """Sixteen sequences of 65 tokens on the reference stack, on the GPU: the prompt goes through one pass of 1,024 rows --
+    the largest -- and one decode step, and through 65 decode steps in a second session on the same load.  What the
+    pass leaves is what the decode steps leave, byte for byte, line by line: the parts, the position, the recurrent
+    states, the history, the attention caches, the final-norm rows and the first new token.  The working memory of
+    the pass is inside the allowance the memory sentence counts for it."""
+    out = _prompt_pass("reference", 16, 65)
+    first, lines = _prompt_lines(out)
+    assert first == "prompt passes against decode steps (16 sequences, a prompt of 65 tokens fed as 64 tokens + 1 decode step; 2 layers)"
+    for name in ("parts", "position", "recurrent state", "history", "attention cache", "last rows", "first new token"):
+        assert lines[name].endswith("    PASS"), lines[name]
+    assert "byte-identical" in lines["recurrent state"] and "byte-identical" in lines["first new token"]
+    assert "the prompt of this session goes through prompt passes of up to 64 tokens per sequence, " in out
+    assert "stack reference, 16 sequences x 64 tokens per sequence" in out, "the table of a pass under the table of the step"
+    memory = [line for line in out.splitlines() if line.startswith("[prompt] memory of a pass: a pass of 1024 rows took ")]
+    assert len(memory) == 1 and memory[0].endswith("    PASS"), memory
+    frost_routing.measured("model sample qwen_dense prompt pass, 16 x 65 tokens, stack reference: memory", memory[0].split(": ", 1)[1])
+
+
+@pytest.mark.L0
+def test_decode_steps_behind_a_prompt_pass_on_the_native_stack_pass_the_checks_of_the_run():
+    """The sample's stack with its prompt in prompt passes, sixteen sequences of 65 tokens: one pass of 1,024 rows on
+    reference chains, one decode step -- a replay of the recorded step, at the first position of the cache's second
+    page -- and twelve replayed decode steps behind it, on the kernels of the stack.  The run's own checks hold it:
+    the replayed steps launched again from Python behind the prompt fed again by its route, every provider block of
+    the steps against the reference stack, the tokens, the kernels of the traced steps; the report names the route
+    and the parts.  Side by side with the same prompt through decode steps the integer lines hold -- the parts, the
+    position, the rows of the tables of the paged cache --; the byte lines are printed, and where the kernels of the
+    decode steps round otherwise than the chains of a pass they are reported, never failed."""
+    _needs_the_library()
+    out = _prompt_pass("native", 16, 65)
+    lines = out.splitlines()
+    assert "the prompt of this session goes through prompt passes of up to 64 tokens per sequence, " in out
+    assert "stack native, 16 sequences x 64 tokens per sequence" in out, "the table of a pass under the table of the step"
+    assert any(line.startswith("first token ") and "prefill route: prompt pass, 65 tokens as 64 tokens + 1 decode step; not a time" in line for line in lines)
+    checks = [line for line in lines if line.startswith("checks (16 sequences, ")]
+    assert checks == ["checks (16 sequences, 12 steps: 12 decode; behind a prompt of 65 tokens fed as 64 tokens + 1 decode step)"], checks
+    recorded = [line for line in lines if line.startswith("  recorded step  ") or line.startswith("  replay  ")]
+    assert len(recorded) == 1 and recorded[0].endswith("    PASS"), recorded
+    if recorded[0].startswith("  recorded step  "):  # the step was recorded and replayed: the recomputation stands behind the prompt
+        assert "the replayed steps at positions 65-76 (behind a prompt of 65 tokens fed in prompt passes, 12 steps that feed on their own token" in recorded[0]
+    assert sum(line.startswith("  tokens  ") and line.endswith("    PASS") for line in lines) == 1
+    assert "    the prompt's passes: 65 tokens fed as 64 tokens + 1 decode step in front of the traced window, their kernels not observed" in lines
+    first, compared = _prompt_lines(out)
+    assert first == "prompt passes against decode steps (16 sequences, a prompt of 65 tokens fed as 64 tokens + 1 decode step; 2 layers)"
+    for name in ("parts", "position", "tables"):
+        assert compared[name].endswith("    PASS"), compared[name]
+    assert "the position, slot, length and page-table rows of 1 pass, from host integers" in compared["tables"]
+    for name in ("recurrent state", "history", "attention cache", "last rows", "first new token"):
+        assert compared[name].endswith(("    PASS", "    REPORTED")), compared[name]
+    observed = [line for line in lines if line.startswith("  kernels  ")]
+    frost_routing.measured(
+        "model sample qwen_dense prompt pass, 16 x 65 tokens, stack native: the kernel check and the two routes side by side",
+        "; ".join([*(line.split("    ")[-1] for line in observed), *(f"{name} {line.rsplit('    ', 1)[-1]}" for name, line in compared.items())]),
     )

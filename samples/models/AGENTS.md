@@ -304,6 +304,34 @@ does not hold is printed as not known and ignored, so a new name for one of them
       function of the file gets its run there. A refusal, a kernel name and geometry in the file raise nothing
       there: a review holds them.
 
+22. **A prompt pass leaves what its tokens leave as decode steps.** `Session(prefill="prompt-pass")` feeds a prompt in
+    passes -- a chunk of every sequence at once (`QwenDense.prompt_pass`, the calls `wiring.prompt_layer` and
+    `wiring.prompt_pass`, the order as data `PROMPT_LAYER`) -- and the decode steps behind it are the session's own,
+    unchanged. A pass is a pass of rule 21: its calls go into the wiring file, its refusals and the state's books
+    into the class.
+    - A pass has a provider table of its own (`PROMPT_PROVIDERS`) and a plan per chunk size; the plan of the full
+      chunk is resolved with the session's, printed under the step's table and counted in the memory sentence. A
+      block of a pass that no kernel serves is a reference chain and its row says `fallback: reference chain`: a
+      kernel row for it comes with its band, its twin and its line in the checks, never as a silent replacement.
+    - The parts of a prompt are a rule (`loop.prompt_chunks`): whole pages of the attention cache, at most 1,024 rows
+      a pass, a call that starts off a page border first runs to the border. A part of one token is a decode step.
+      What the rule does not serve is refused by name where the session is built -- more than sixteen sequences,
+      draft tokens, several tokens per sequence -- never fed by another route without a line.
+    - A pass writes the recurrent states and histories in the slots of the sequences, the cache rows of its
+      positions, the position, the final-norm row of the last token of every sequence (one copy into the state's own
+      buffer) and the chosen ids. It leaves the cursor of a recorded step alone: the first replay behind it sets the
+      rows from the tables (rule 20).
+    - The session keeps its prompt, the tokens of every `prefill` call, the parts and one row per part
+      (`prompt_record`); its `record` holds the steps behind the prompt. Everything that feeds a run again feeds the
+      prompt by the route, in the recorded parts, launched from Python: the checks' own replay and the reference
+      stack's, the traced pass in front of its window and, of a replayed run, on the run's own state in front of its
+      replayed steps. A reader of `record` that assumes it starts at position 0 refuses such a session by name
+      (`tie_out.Stream.of`).
+    - Detector: `test/python/misc/test_model_samples_prompt.py` holds a pass against decode steps byte for byte on
+      the reference stack -- around a page border, at the largest pass, in several parts and in two calls, on both
+      cache layouts -- and one wrong loop per line of `tie_out.prompt_checks`; the GPU test holds the same lines on
+      the device and the checks of a run on the sample's stack.
+
 ## Checks, tests and kernels: lessons
 
 Each item below once let a wrong provider or a wrong text pass every test; the host tests now hold the defect.
@@ -672,3 +700,22 @@ The 4-bit operand of the output head is a block of the wiring, `output_head.quan
 - An exact cell is stated against the exact quotient with ties to the even code, written out in the test, never against
   a twin's low code: at a tie a bracket holds two codes.
 - A block more in the wiring moves every stack's tables and its count of block calls.
+
+## What the prompt pass taught
+
+A prompt pass feeds a chunk of every sequence at once and is held to the decode steps of its tokens (rule 22).
+
+- Before a pass called a reference chain at more rows than a step does, a probe held that the chain gives a row the
+  bytes it has in a call of its own -- with a control chain that reads the rows beside a row and must come out as
+  differing. A probe without such a control proves nothing when it passes.
+- On the reference stack every partition of a prompt leaves the same bytes, so no byte line can see a chunk border that
+  is off by one: the parts are held against the rule written out a second time, from host integers, on a line of
+  their own.
+- A record that starts behind the prompt changes what every reader of it may assume. Each reader was named and either
+  taught the route or made to refuse it: the checks, the traced pass, the replayed steps of the traced pass -- which
+  ran from position 0 on a zero state until they were fed the prompt too -- and the token stream of the verify check.
+- An allowance for working memory is arithmetic on the terms that were measured, block by block, not a guess: the
+  widest multiply of a pass on reference chains is the MLP's down, whose whole weight is one chunk in fp64, not the
+  gate / up that has the larger result. The GPU test holds the measured peak of the largest pass against it.
+- A pass on reference chains makes the load keep a bf16 copy of every weight it multiplies on. That is the price of
+  the route on a provider stack until its kernel rows land, and the memory sentence prints it.
