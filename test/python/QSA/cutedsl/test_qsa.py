@@ -586,3 +586,104 @@ def test_compaction_boundaries_and_replay(supported_gpu, blocks, offset):
                 torch.testing.assert_close(ids, expected_ids, atol=0, rtol=0)
     finally:
         graph.reset()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+def test_scan_kv_tail_poison_replay(supported_gpu, dtype):
+    """Poison the masked final token beyond MAX_SCAN_BLOCKS * 2048 flat elements (both halfwords)."""
+    inputs = make_inputs((2050,), 24, 2, all_selected=True, dtype=dtype)
+    inputs["hi"].clamp_(max=2048)
+    clean_k, clean_v = inputs["k"][-1].clone(), inputs["v"][-1].clone()
+    clean = qsa_forward(**inputs)
+    for actual, ref in zip(clean, reference(inputs)):
+        assert_close(actual, ref)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.stream(stream):
+            for _ in range(2):
+                qsa_forward(**inputs)
+        stream.synchronize()
+        with torch.cuda.graph(graph, stream=stream):
+            captured = qsa_forward(**inputs)
+        for target, elem in (("v", -2), ("v", -1), ("k", -2), ("k", -1), (None, None)):
+            inputs["k"][-1].copy_(clean_k)
+            inputs["v"][-1].copy_(clean_v)
+            if target is not None:
+                inputs[target].view(-1)[elem] = torch.nan
+            for tensor in captured:
+                tensor.fill_(torch.nan)
+            graph.replay()
+            torch.cuda.synchronize()
+            for actual, ref in zip(captured, clean):
+                assert actual.isfinite().all()
+                assert_close(actual, ref)
+    finally:
+        graph.reset()
+
+    if dtype == torch.bfloat16:
+        from cuda.bindings import driver as cuda
+        from cudnn.QSA.kernels import fprop_prepare
+
+        major, minor = torch.cuda.get_device_capability()
+        compiled_prep = fprop_prepare.compile_kernel(major * 10 + minor)
+        total, blocks = inputs["sel_blocks"].shape
+        tiles = (total + 127) // 128
+        words = min(((total + 255) // 256) * 8, fprop_prepare.MASK_WORDS)
+        partials = torch.empty(1, dtype=torch.int32, device="cuda")
+        modes = torch.empty(tiles, dtype=torch.int32, device="cuda")
+        ranges = torch.empty((tiles, 2), dtype=torch.int32, device="cuda")
+        bits = torch.empty((total, words), dtype=torch.int32, device="cuda")
+        order = torch.empty(tiles, dtype=torch.int32, device="cuda")
+        ids = torch.empty((total, blocks), dtype=torch.int32, device="cuda")
+        counts = torch.empty(total, dtype=torch.int32, device="cuda")
+        stream_handle = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+        flat_k, flat_v = inputs["k"].reshape(-1), inputs["v"].reshape(-1)
+        for elem, expected_mode in ((None, 0), (-2, 1), (-1, 1)):
+            inputs["k"][-1].copy_(clean_k)
+            inputs["v"][-1].copy_(clean_v)
+            if elem is not None:
+                flat_k[elem] = torch.nan
+            compiled_prep(
+                flat_k,
+                flat_v,
+                inputs["sel_blocks"],
+                inputs["lo"],
+                inputs["hi"],
+                inputs["blk_base"],
+                inputs["tok_base"],
+                inputs["block_first"],
+                inputs["block_last"],
+                partials,
+                modes,
+                ranges,
+                bits,
+                order,
+                ids,
+                counts,
+                stream_handle,
+            )
+            torch.cuda.synchronize()
+            assert (modes == expected_mode).all()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("lengths", [(2,) * 256, (1, 1) + (2,) * 255], ids=["nb256-fused", "nb257-global"])
+def test_short_fused_compaction_boundary(supported_gpu, lengths):
+    """Cover T=512 across the 256-block shared-memory compaction threshold with partial blocks and empty rows."""
+    from determinism_utils import assert_bitwise, snapshot
+
+    inputs = make_inputs(lengths, 6, 1, empty=True)
+    expected = reference(inputs)
+    result = qsa_forward(**inputs)
+    for actual, ref in zip(result, expected):
+        assert_close(actual, ref)
+    replayed = qsa_forward(**inputs)
+    assert_bitwise(
+        snapshot(dict(zip(replayed.keys(), replayed))),
+        snapshot(dict(zip(result.keys(), result))),
+        "short fused compaction boundary replay",
+    )
