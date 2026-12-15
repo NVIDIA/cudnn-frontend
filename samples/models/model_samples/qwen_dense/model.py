@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The dense Qwen 3.5-architecture model: geometry, the layer list in order and the block wiring of one decode step.
+"""The dense Qwen 3.5-architecture model: geometry, the layer list in order, the load and the step.  The block calls of a
+step, in order, are ``wiring.py`` beside this file; ``QwenDense.step`` calls them and keeps what is not a block call.
 
 A layer is a linear-attention (gated delta-rule) layer or an attention layer, three of the first to one of the second, each
 followed by an MLP.  One decode step of ``rows`` sequences, block by block (the operands of every block kind):
@@ -63,9 +64,10 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from ..blocks import GIB, scoped
-from ..providers import AttentionParams, GdnParams, Quant, split_qkvz
+from ..providers import AttentionParams, GdnParams, Quant
 from ..weights import BLOCK, E2M1_MAX, E4M3_MAX, TensorSpec
-from . import configs
+from . import configs, wiring  # the module of the block calls; the method ``QwenDense.wiring()`` is its order as data
+from .wiring import FIRST, IN_PROJECTION_SITES, OUT_PROJECTION_SITES  # the call sites, under the names they have here
 
 PATTERN = ("linear_attention", "linear_attention", "linear_attention", "full_attention")
 #: seeded weights only.  The projections that write a branch back into the residual stream are drawn at a quarter of the unit
@@ -74,22 +76,13 @@ PATTERN = ("linear_attention", "linear_attention", "linear_attention", "full_att
 #: step.  The output head is a seeded permutation of the embedding table, so the greedy token is decided by a wide margin and
 #: the produced ids are a walk through that permutation: the layers move the logits, not the choice.
 BRANCH_GAIN = 0.25
-#: the call sites of the residual add + RMSNorm + quantise block, by what the normed rows feed: the mixer of a layer (the
-#: layer's kind), its MLP, the output head.  The first call of a step has no residual stream yet: ``FIRST`` behind its site
-NORM_SITES = ("linear_attention", "full_attention", "mlp", "output_head")
-FIRST = ".first"
+#: the call sites of the norm block, by what the normed rows feed: the wiring file's tuple, under the name it has here
+NORM_SITES = wiring.NORM_SITES
 #: the blocks that multiply a weight.  For each the loader keeps what the plans of a run read (``QwenDense.load``): the
 #: bf16 copy, and -- for a provider that multiplies on the stored format (``Block.stored_weights``) -- the merged stored
 #: tensor: 8-bit codes with one scale for the two projections, packed 4-bit codes with block scales and a global scale
 #: for the MLP's two multiplies and the output head (``QwenDense.weight_shapes`` has the format and the shapes)
 STORED_WEIGHTS = ("projection.fp8.in", "projection.fp8.out", "mlp.gate_up", "mlp.down", "output_head")
-#: the call sites of the in-projection, by the layer's kind: what the merged weight holds there (its shape differs).  A
-#: site name belongs to one block: a provider reads the sites of its row out of ``sites()`` by name
-IN_PROJECTION_SITES = {"linear_attention": "linear_attention.qkvz", "full_attention": "full_attention.qkv"}
-#: the call sites of the out-projection, by the layer's kind.  The weight has one shape in both kinds (hidden x the
-#: mixer's output width, which the two kinds share); what differs is the kernel the stack ``native`` launches for it in
-#: a step of several tokens per sequence, so a provider row serves the calls of one kind and hands the other's on
-OUT_PROJECTION_SITES = {"linear_attention": "linear_attention.out", "full_attention": "full_attention.out"}
 #: block -> its call sites by the layer's kind, for the blocks that multiply a weight and are called at a site per kind:
 #: how a weight of one call site is named where a load keeps the forms of a block per site (``<block> at <call site>``)
 WEIGHT_SITES = {"projection.fp8.in": IN_PROJECTION_SITES, "projection.fp8.out": OUT_PROJECTION_SITES}
@@ -346,18 +339,8 @@ class QwenDense:
     def wiring(self) -> Tuple[Tuple[str, int], ...]:
         """The block calls of one decode step in the order ``step`` makes them, as ``(block, layer)``: the wiring order the
         kernel check holds a step's launches against.  A block outside the layers has layer -1; the final norm is the call
-        after the last layer."""
-        kinds = self.geometry.layer_kinds
-        calls = [("embedding", -1)]
-        for i, kind in enumerate(kinds):
-            calls += [("add_norm_quantize", i), ("projection.fp8.in", i)]
-            if kind == "linear_attention":
-                calls.append(("linear_attention.step", i))
-            else:
-                calls += [("attention.prepare", i), ("attention.core", i), ("attention.gate_quantize", i)]
-            calls += [("projection.fp8.out", i), ("add_norm_quantize", i), ("mlp.gate_up", i), ("mlp.down", i)]
-        calls += [("add_norm_quantize", len(kinds)), ("output_head.quantize", -1), ("output_head", -1), ("token_choice", -1)]
-        return tuple(calls)
+        after the last layer.  It is the order the wiring file states as data (``wiring.step_calls``)."""
+        return wiring.step_calls(self.geometry.layer_kinds)
 
     def sites(self) -> Tuple[str, ...]:
         """The call site of every call of ``wiring()``, in its order: for the norm block what its normed rows feed (the layer's
@@ -882,7 +865,10 @@ class QwenDense:
         ``ValueError``: a state serves its own step and the decode step of its prompt.
 
         The step leaves on the state what a drafter reads of it: ``state.hidden``, the final-norm rows ``[rows, hidden]``
-        bf16 -- the tensor the last norm's call returned, by reference -- and ``state.greedy``, the ids it chose."""
+        bf16 -- the tensor the last norm's call returned, by reference -- and ``state.greedy``, the ids it chose.
+
+        The block calls themselves are ``wiring.step``: this method says which views of the state the step is handed,
+        refuses a count the state does not serve, and keeps the state's books behind the calls."""
         tokens = state.tokens if tokens is None else tokens
         if tokens == state.tokens:
             layers = state.layers
@@ -892,25 +878,7 @@ class QwenDense:
             raise ValueError(f"a state of {state.tokens} tokens per sequence runs steps of {state.tokens} tokens or of one (its prompt); got tokens={tokens!r}")
         position = state.position
         slots = state.slot_ids if tokens == 1 else state.slots  # the slot of every row, or the table of a step of several tokens
-        branch, residual = call("embedding", -1, ids, weights.embedding), None
-        for i, layer in enumerate(weights.layers):
-            site = layer.kind if residual is not None else layer.kind + FIRST  # the first norm of a step starts the residual stream
-            q, normed, residual = call("add_norm_quantize", i, branch, residual, layer.input_norm, layer.in_quant, site)
-            row = call("projection.fp8.in", i, q, layer.in_proj, IN_PROJECTION_SITES[layer.kind])
-            if layer.kind == "linear_attention":
-                x, z = split_qkvz(row, layer.gdn.qkv_channels, layer.gdn.value_heads, layer.gdn.head_dim)
-                mixed = call("linear_attention.step", i, x, z, normed, slots, layer.gdn, layers[i])
-            else:
-                qh, gate = call("attention.prepare", i, row, layers[i], position, layer.attn)
-                attended = call("attention.core", i, qh, layers[i], position)
-                mixed = call("attention.gate_quantize", i, attended, gate, layer.out_quant)
-            branch = call("projection.fp8.out", i, mixed, layer.out_proj, OUT_PROJECTION_SITES[layer.kind])
-            q, _, residual = call("add_norm_quantize", i, branch, residual, layer.post_norm, layer.mlp_quant, "mlp")
-            branch = call("mlp.down", i, call("mlp.gate_up", i, q, layer.gate_up, layer.down_quant), layer.down)
-        _, normed, _ = call("add_norm_quantize", len(weights.layers), branch, residual, weights.final_norm, None, "output_head")
-        q = call("output_head.quantize", -1, normed, weights.head_quant)
-        logits = call("output_head", -1, q, weights.head)
-        next_ids = call("token_choice", -1, logits)
+        next_ids, logits, normed = wiring.step(call, weights, layers, slots, position, ids)
         # what a drafter reads of this step, by reference: the final-norm rows and, for each of them, the token that follows it
         state.hidden, state.greedy = normed, next_ids
         if tokens == 1:

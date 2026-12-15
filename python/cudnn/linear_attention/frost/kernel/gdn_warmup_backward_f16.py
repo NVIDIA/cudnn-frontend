@@ -427,6 +427,7 @@ def warmup_backward_host(
     gather_dq: Optional[cute.Tensor] = None,
     tail_unit_chunks: cutlass.Constexpr[int] = 0,
     tail_chain_rows: cutlass.Constexpr[int] = 0,
+    tail_has_piece_transitions: cutlass.Constexpr[bool] = False,
     tail_summary_q_step: cutlass.Constexpr[int] = 1,
     tail_tinv_cfg: cutlass.Constexpr = None,
     tail_summary_cfg: cutlass.Constexpr = None,
@@ -480,6 +481,7 @@ def warmup_backward_host(
     tail_seed_row_base: Optional[cute.Tensor] = None,
     ragged_unit_chunks: cutlass.Constexpr[int] = 0,
     ragged_chain_rows: cutlass.Constexpr[int] = 0,
+    ragged_has_piece_transitions: cutlass.Constexpr[bool] = False,
     ragged_summary_q_step: cutlass.Constexpr[int] = 1,
     ragged_tinv_cfg: cutlass.Constexpr = None,
     ragged_summary_cfg: cutlass.Constexpr = None,
@@ -797,7 +799,7 @@ def warmup_backward_host(
             tail_summary_cfg is not None,
             tail_series_cfg is not None,
             tinv_pass,
-            False,
+            tail_has_piece_transitions,
             tail_tinv_cfg,
             tail_summary_cfg,
             tail_transition_cfg,
@@ -897,7 +899,7 @@ def warmup_backward_host(
             ragged_summary_cfg is not None,
             ragged_series_cfg is not None,
             tinv_pass,
-            False,
+            ragged_has_piece_transitions,
             ragged_tinv_cfg,
             ragged_summary_cfg,
             ragged_transition_cfg,
@@ -1129,6 +1131,7 @@ def build_warmup_backward(
     item_limit_word=None,
     tail=None,
     tail_chain_rows=0,
+    tail_has_piece_transitions=False,
     tail_summary_q_step=1,
     tail_scalars=(),
     tail_buffers=(),
@@ -1138,6 +1141,7 @@ def build_warmup_backward(
     ragged_pieces=0,
     ragged_unit_chunks=0,
     ragged_chain_rows=0,
+    ragged_has_piece_transitions=False,
     ragged_enable=None,
     ragged_scalars=(),
     ragged_buffers=(),
@@ -1215,6 +1219,7 @@ def build_warmup_backward(
             (
                 int(tail.unit_chunks),
                 int(tail_chain_rows),
+                bool(tail_has_piece_transitions),
                 int(tail_summary_q_step),
                 *(str(buffer.dtype) if buffer is not None else None for buffer in tail_buffers),
                 *(buffer.shape[1] for name, buffer in zip(TAIL_BUFFERS, tail_buffers) if name in ("summary_q", "summary_do")),
@@ -1237,6 +1242,7 @@ def build_warmup_backward(
                 int(ragged_pieces),
                 int(ragged_unit_chunks),
                 int(ragged_chain_rows),
+                bool(ragged_has_piece_transitions),
                 int(tail_summary_q_step),
                 *(str(buffer.dtype) if buffer is not None else None for buffer in ragged_buffers),
             )
@@ -1364,7 +1370,7 @@ def build_warmup_backward(
                 v_slots=v_slots,
                 beta_slots=beta_slots,
             )
-            tail_constexprs = (int(tail.unit_chunks), int(tail_chain_rows), int(tail_summary_q_step), *tail_cfgs)
+            tail_constexprs = (int(tail.unit_chunks), int(tail_chain_rows), bool(tail_has_piece_transitions), int(tail_summary_q_step), *tail_cfgs)
             tail_items = {}
             for name in ("work_items", "work_items_summary", "series_items"):
                 tail_items[name] = None
@@ -1435,7 +1441,7 @@ def build_warmup_backward(
         ragged_placeholders = ()
         if ragged_pieces:
             if tail is None:
-                tail_constexprs = (0, 0, 0, None, None, None, None, None, None)
+                tail_constexprs = (0, 0, False, 0, None, None, None, None, None, None)
                 tail_placeholders = [*(cutlass.Int32(0) for _ in range(5)), *([None] * len(TAIL_BUFFERS))]
             buffers = dict(zip(TAIL_BUFFERS, ragged_buffers))
             HO = gate.shape[1]
@@ -1462,7 +1468,7 @@ def build_warmup_backward(
                 v_slots=v_slots,
                 beta_slots=beta_slots,
             )
-            ragged_constexprs = (int(ragged_unit_chunks), int(ragged_chain_rows), int(tail_summary_q_step), *ragged_cfgs)
+            ragged_constexprs = (int(ragged_unit_chunks), int(ragged_chain_rows), bool(ragged_has_piece_transitions), int(tail_summary_q_step), *ragged_cfgs)
             ragged_items = {}
             for name in ("work_items", "work_items_summary", "series_items"):
                 ragged_items[name] = None

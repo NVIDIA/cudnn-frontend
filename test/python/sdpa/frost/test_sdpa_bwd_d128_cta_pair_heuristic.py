@@ -762,7 +762,7 @@ def _kernels(api, case, workspace):
     for event in prof.events():
         if event.device_type == torch.autograd.DeviceType.CUDA:
             names.append(event.name)
-    return [n for n in names if n.startswith("cudnn_kernel_")]
+    return [n for n in names if n.startswith("cudnn_kernel_cutlass_")]
 
 
 def test_cta_pair_on_declines_by_name_off_the_measured_part():

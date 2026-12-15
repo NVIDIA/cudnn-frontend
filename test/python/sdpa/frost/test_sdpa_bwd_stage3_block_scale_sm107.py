@@ -526,7 +526,7 @@ _PROBE = inspect.getsource(ptx_entry) + "\n" + inspect.getsource(kernel_sass) + 
         print("FAIL no cubin / ptx dumped into", dump, os.listdir(dump)); sys.exit(3)
     print("PTX_MD5", hashlib.md5(open(ptxs[-1], "rb").read()).hexdigest())
     print("CUBIN_MD5", hashlib.md5(open(cubins[-1], "rb").read()).hexdigest())
-    _, ptx = ptx_entry(open(ptxs[-1]).read(), "cudnn_kernel__bprop_matmul_bh_sm100_kernel")
+    _, ptx = ptx_entry(open(ptxs[-1]).read(), "cudnn_kernel_cutlass__bprop_matmul_bh_sm100_kernel")
     assert ptx.strip()
     print("PTX TCGEN05_CP", ptx.count("tcgen05.cp"))
     print("PTX BLOCK_SCALE_MMA", ptx.count("kind::mxf8f6f4"))
@@ -542,7 +542,7 @@ _PROBE = inspect.getsource(ptx_entry) + "\n" + inspect.getsource(kernel_sass) + 
     if nvd is None:
         print("SKIP no nvdisasm candidate decodes the cubin"); sys.exit(0)
     sass = subprocess.run([nvd, "-c", cubins[-1]], capture_output=True, text=True, check=True).stdout.splitlines()
-    sass = kernel_sass(sass, "cudnn_kernel__bprop_matmul_bh_sm100_kernel")
+    sass = kernel_sass(sass, "cudnn_kernel_cutlass__bprop_matmul_bh_sm100_kernel")
     def cnt(*subs):
         return sum(1 for ln in sass if all(sb in ln for sb in subs))
     for key, subs in {"STL": ("STL",), "LDL": ("LDL",), "MEMBAR_GPU": ("MEMBAR.ALL.GPU",), "CGAERRBAR": ("CGAERRBAR",), "UTCCP": ("UTCCP",),

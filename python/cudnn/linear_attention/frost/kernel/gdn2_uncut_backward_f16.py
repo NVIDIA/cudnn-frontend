@@ -345,6 +345,7 @@ def uncut_backward_host(
     reduce_dv: Optional[cute.Tensor] = None,
     tail_unit_chunks: cutlass.Constexpr[int] = 0,
     tail_chain_rows: cutlass.Constexpr[int] = 0,
+    tail_has_piece_transitions: cutlass.Constexpr[bool] = False,
     tail_summary_cfg: cutlass.Constexpr = None,
     tail_transition_cfg: cutlass.Constexpr = None,
     tail_bwd_summary_cfg: cutlass.Constexpr = None,
@@ -396,6 +397,7 @@ def uncut_backward_host(
     tail_seed_row_base: Optional[cute.Tensor] = None,
     ragged_unit_chunks: cutlass.Constexpr[int] = 0,
     ragged_chain_rows: cutlass.Constexpr[int] = 0,
+    ragged_has_piece_transitions: cutlass.Constexpr[bool] = False,
     ragged_summary_cfg: cutlass.Constexpr = None,
     ragged_transition_cfg: cutlass.Constexpr = None,
     ragged_bwd_summary_cfg: cutlass.Constexpr = None,
@@ -635,7 +637,7 @@ def uncut_backward_host(
             False,
             tail_summary_cfg is not None,
             tail_series_cfg is not None,
-            False,
+            tail_has_piece_transitions,
             False,
             tail_summary_cfg,
             tail_transition_cfg,
@@ -728,7 +730,7 @@ def uncut_backward_host(
             True,
             ragged_summary_cfg is not None,
             ragged_series_cfg is not None,
-            False,
+            ragged_has_piece_transitions,
             False,
             ragged_summary_cfg,
             ragged_transition_cfg,
@@ -937,6 +939,7 @@ def build_uncut_backward(
     item_limit_word=None,
     tail=None,
     tail_chain_rows=0,
+    tail_has_piece_transitions=False,
     tail_scalars=(),
     tail_buffers=(),
     lead_buffers=(None,) * 4,
@@ -944,6 +947,7 @@ def build_uncut_backward(
     ragged_pieces=0,
     ragged_unit_chunks=0,
     ragged_chain_rows=0,
+    ragged_has_piece_transitions=False,
     ragged_enable=None,
     ragged_scalars=(),
     ragged_buffers=(),
@@ -999,7 +1003,12 @@ def build_uncut_backward(
         dstate_snapshot is not None,
         item_limit_word is not None,
         (
-            (int(tail.unit_chunks), int(tail_chain_rows), *(str(buffer.dtype) if buffer is not None else None for buffer in tail_buffers))
+            (
+                int(tail.unit_chunks),
+                int(tail_chain_rows),
+                bool(tail_has_piece_transitions),
+                *(str(buffer.dtype) if buffer is not None else None for buffer in tail_buffers),
+            )
             if tail is not None
             else None
         ),
@@ -1010,6 +1019,7 @@ def build_uncut_backward(
                 int(ragged_pieces),
                 int(ragged_unit_chunks),
                 int(ragged_chain_rows),
+                bool(ragged_has_piece_transitions),
                 *(str(buffer.dtype) if buffer is not None else None for buffer in ragged_buffers),
             )
             if ragged_pieces
@@ -1102,6 +1112,7 @@ def build_uncut_backward(
             tail_constexprs = (
                 int(tail.unit_chunks),
                 int(tail_chain_rows),
+                bool(tail_has_piece_transitions),
                 tail_summary_cfg,
                 tail_transition_cfg,
                 tail_bwd_summary_cfg,
@@ -1176,7 +1187,7 @@ def build_uncut_backward(
         ragged_placeholders = ()
         if ragged_pieces:
             if tail is None:
-                tail_constexprs = (0, 0, None, None, None, None, None)
+                tail_constexprs = (0, 0, False, None, None, None, None, None)
                 tail_placeholders = [*(cutlass.Int32(0) for _ in range(5)), *([None] * len(TAIL_BUFFERS))]
             buffers = dict(zip(TAIL_BUFFERS, ragged_buffers))
             HO = gate.shape[1]
@@ -1216,6 +1227,7 @@ def build_uncut_backward(
             ragged_constexprs = (
                 int(ragged_unit_chunks),
                 int(ragged_chain_rows),
+                bool(ragged_has_piece_transitions),
                 ragged_summary_cfg,
                 ragged_transition_cfg,
                 ragged_bwd_summary_cfg,

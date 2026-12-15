@@ -161,6 +161,8 @@ class NormGraphFacts:
     y_epilogue: Optional[NormEpilogue] = None
     # The node requests programmatic dependent launch (the rmsnorm ``enable_pdl`` attribute).
     enable_pdl: bool = False
+    # The graph's block_scale_quantize nodes, in node order. The FROST norm engines fuse those of Y or DX (block_scale.py).
+    quantize_nodes: tuple = ()
 
     @property
     def extended_affine(self):
@@ -184,6 +186,17 @@ class NormGraphFacts:
     dx_t: Any = None
     dscale_t: Any = None
     dbias_t: Any = None
+
+
+def quantize_coverage_mismatch(facts: NormGraphFacts) -> Optional[str]:
+    """Why some ``block_scale_quantize`` of the graph is not a quantization in Y's epilogue (one of X, say), else None.
+    A plan of the norm and Y's epilogue writes no other quantizer's codes or scales."""
+    covered = facts.y_epilogue.quantizes if facts.y_epilogue is not None else ()
+    for node in facts.quantize_nodes:
+        q = _port(dict(getattr(node, "outputs", {}) or {}), "Y")
+        if not any(q is quantize.q_t for quantize in covered):
+            return "every block_scale_quantize must quantize Y"
+    return None
 
 
 def rowwise_axes_mismatch(facts: NormGraphFacts) -> Optional[str]:
@@ -538,11 +551,17 @@ def _analyze(graph: "cudnn.pygraph") -> Optional[NormGraphFacts]:
     facts = _extract_facts(node)
     if facts.invalid or len(graph.nodes) == 1:
         return facts
+    # Every block_scale_quantize is listed in quantize_nodes. Those of Y in a forward graph also join the epilogue; the
+    # others, such as a backward graph's quantizations of DX, are left out of the prologue.
+    quantizers = tuple(n for n in graph.nodes if _node_type_name(n) == "BLOCK_SCALE_QUANTIZE")
+    if quantizers:
+        facts = replace(facts, quantize_nodes=quantizers)
     epilogue, others = _epilogue(facts, [n for n in graph.nodes if n is not node], node)
     if others is None:
         return None
     if epilogue is not None:
         facts = replace(facts, y_epilogue=epilogue)
+    others = [n for n in others if not any(n is q for q in quantizers)]
     stored = None
     if len(others) == 2:
         stored = _stored_sum(others, facts.x_t)
