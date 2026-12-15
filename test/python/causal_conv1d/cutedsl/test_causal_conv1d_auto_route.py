@@ -126,6 +126,18 @@ def test_inference_stays_native_when_se_declines(case):
     torch.testing.assert_close(output.float(), expected, atol=3e-2, rtol=3e-2)
 
 
+@pytest.mark.parametrize("backend", ["auto", "se"])
+def test_malformed_initial_states_raise_the_public_error(backend):
+    from cudnn.ops import causal_conv1d
+
+    generator = torch.Generator(device="cuda").manual_seed(20261221)
+    x = _channel_last(1, 8, 5, torch.bfloat16, generator)
+    weight = torch.randn((8, 4), device="cuda", dtype=torch.bfloat16, generator=generator)
+    initial_states = torch.randn((8, 3), device="cuda", dtype=torch.bfloat16, generator=generator)
+    with pytest.raises(ValueError, match="initial_states"), torch.no_grad():
+        causal_conv1d(x, weight, None, "silu", initial_states=initial_states, backend=backend)
+
+
 class _LaunchSentinel(Exception):
     """Raised by a stubbed SE launch: reaching a kernel means a check was skipped."""
 

@@ -761,6 +761,8 @@ def _se_admits(
 ) -> bool:
     """SE's own validator decides admission; a decline keeps the call on native."""
 
+    if initial_states is not None and initial_states.ndim != 3:
+        return False  # the public validator names the malformed state
     try:
         from cudnn.causal_conv1d_se.packed import _validate
 
