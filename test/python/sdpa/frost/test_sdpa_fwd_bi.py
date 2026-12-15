@@ -3254,7 +3254,7 @@ def test_single_q_decode_launches_with_pdl(tmp_path, monkeypatch, engine, d, opt
     here = pathlib.Path(__file__).resolve().parent
     dump = dump_ptx(tmp_path, _ONE_PLAN_PDL_PROBE, engine, d, 16, paths=[here, here.parent.parent])
     if opt_out:
-        assert not any(dump.launches.values()), dump.launches
+        assert dump.launches and not any(dump.launches.values()), dump.launches
         return
     assert dump.launches and all(dump.launches.values()), dump.launches
     kernels = {name: lines for text in dump.ptx.values() for name, lines in _bodies(text) if name in set(entry.findall(text))}
