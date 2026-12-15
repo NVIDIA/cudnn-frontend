@@ -11,9 +11,13 @@ from typing import Dict, Sequence, Tuple
 
 # The row's admission limits, shared by its declaration check (engines.py) and its support check (the adapter):
 # - the nvidia-cutlass-dsl floor (Rule 7): 4.8.1, the version (cu13 flavor) every result of this row was measured with;
-# - the attn_scale range: logit magnitude grows with the scale and P's precision follows it (exp2 of fp32 scores);
+# - the attn_scale range: logit magnitude grows with the scale and P's precision follows it (exp2 of fp32 scores); below
+#   MIN_SCALE the scaled intermediates (P * scale out of the dQ kernel's exp2, prep's delta * -scale / 256) fall under FP32's
+#   normal range and the flush-to-zero arithmetic zeroes them (dQ is all zeros once max(P) * scale < 2^-126); max(P) >=
+#   1 / S >= 2^-31 keeps P * scale >= 2^-95 at MIN_SCALE;
 # - the kernels' int32 row index: B * H_q * S_ALLOC rows (S rounded up to 256 per head) must fit.
 CUTEDSL_FLOOR = (4, 8, 1)
+MIN_SCALE = 2.0**-64
 MAX_SCALE = 2.0**12
 MAX_ROWS = 2**31 - 1
 

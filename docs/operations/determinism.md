@@ -1596,7 +1596,7 @@ changes. Measured on B200 (cc 10.0) and B300 (cc 10.3). The four golden cases wr
 bytes on both; other cross-runtime bit identity is unverified. Other GPUs are not served.
 
 A pass-by-value `attn_scale` is a launch argument of all three kernels. One plan
-serves every scale in (0, 2^12], and for each value it writes the bytes the plan
+serves every scale in [2^-64, 2^12], and for each value it writes the bytes the plan
 built with that constant writes, amax included
 ([record](../../test/python/determinism_goldens/README.md#sm100sm103-d128-mxfp8-backward-runtime-attn_scale-2026-12-15-pt)).
 
