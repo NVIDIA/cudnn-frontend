@@ -2106,7 +2106,7 @@ def _sm107_fp8_spec() -> EngineSpec:
             sm_hi=_RUBIN[1],
             d=frozenset({128, 192, 256}),
             dqk_ge_dv=True,
-            declaration_check=_native_d256_launch_mismatch,
+            declaration_check=_sm107_fp8_declaration_mismatch,
             d_envelope=False,
             dtypes=frozenset({cudnn.data_type.FP8_E4M3}),
             is_fp8=True,
@@ -2285,6 +2285,14 @@ def _sm107_half_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
 
 def _native_d256_launch_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
     return _native_d256_head_mismatch(facts, version) or _sm107_chunk_launch_mismatch(facts, version)
+
+
+def _sm107_fp8_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
+    # The THD chain launches through the origin wrapper with the positive-scale validator (prepared_sm107.compile_plan_fp8_thd),
+    # so a scale <= 0 is declined here (and a runtime one refused before launch) rather than failing at execute.
+    if facts.thd and facts.scale is not None and not facts.scale > 0:
+        return "the sm107 FP8 THD backward needs a positive attn_scale"
+    return _native_d256_launch_mismatch(facts, version)
 
 
 def _native_d256_head_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
