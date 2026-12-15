@@ -3318,6 +3318,7 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 | `gemm/frost/projection_decode/test_fp8_projection_decode_determinism.py` | `Fp8ProjectionDecode` (the FP8 split-K projection for decode rows, `ProjectionGeometry(OUT_FEATURES, IN_FEATURES)` at a fixed `split_k` and a fixed `scale_form`) | BF16 output `out` (the entry's only result) | — (inference-only step kernel; no backward) |
 | `norm/frost/test_add_norm_quant_decode_determinism.py` | `AddNormQuantDecode` (the add + RMSNorm + quantize decode step, hidden 5120, rows 1 .. 1024) | the updated BF16 residual, BF16 output `out`, FP8 E4M3 or packed E2M1 `codes`, the NVFP4 E4M3 block `scales` or the row form's FP32 row `scales` | — (inference-only step kernel; no backward) |
 | `norm/frost/test_norm_pair_quant_decode_determinism.py` | `NormPairQuantDecode` (the norm pair + quantize decode step, hidden 5120 per half, rows 1 .. 1024) | E4M3 `codes` of both halves, one FP32 scale per row (`scales`) | — (inference-only step kernel; no backward) |
+| `norm/frost/test_gated_norm_quant_prefill_determinism.py` | `GatedNormQuantPrefill` (the gated RMSNorm + quantize prefill step, 48 heads of 128, rows 1 .. 16384) | E4M3 `codes` and, in the form that writes it, the BF16 output `out` | — (inference-only step kernel; no backward) |
 | `attention_prepare/frost/test_attention_prepare_decode_determinism.py` | `AttentionPrepareDecode` (the attention preparation decode step, 24 query and 4 key/value heads of width 256, tokens 1 .. 1024) | BF16 `q_out` and `gate_out`, the K and V rows of the paged cache | — (inference-only step kernel; no backward) |
 | `row_quantize/frost/test_row_quantize_fp4_decode_determinism.py` | `RowQuantizeFp4Decode` (the FP4 row quantization decode step, width 5120, rows 1 .. 1024) | packed E2M1 `codes`, the E4M3 block `scales` in the 128 x 4 layout | — (inference-only step kernel; no backward) |
 | `row_quantize/frost/test_row_quantize_fp8_decode_determinism.py` | `RowQuantizeFp8Decode` (the FP8 row quantization decode step, width 5120, 10240 or 17408, rows 1 .. 1024) | E4M3 `codes`, one FP32 scale per row (`scales`) | — (inference-only step kernel; no backward) |
@@ -7328,6 +7329,105 @@ the CUDA 12.9 compiler, with the same PTX under both flavours apart from the `.v
 second, in two disjoint slot arrays -- and in its disassembly every slot load is read in front of the next barrier; the wait has the
 two weight loads as the only global accesses in front of it; the release precedes the wait and every access; and the three arms
 differ only in those control instructions.
+
+### Gated RMSNorm + quantize prefill step: replay, batch invariance, locality and goldens
+
+`norm/frost/test_gated_norm_quant_prefill_determinism.py` pins `cudnn.GatedNormQuantPrefill` (the gated RMSNorm of a linear-attention
+output per head of 128 and the static FP8 quantization of the result in one launch: bf16 `o` and `z` `[rows, 6144]` -- 48 heads of
+128 --, one bf16 weight `[128]` and one fp32 scale; E4M3 `codes` `[rows, 6144]` and, in the form that writes it, the bf16 output
+`out`; rows 1 .. 16384).  Forward only: the entry is an inference step with no backward entry point, no gradient and no state, so
+there is no backward case.  Every comparison is raw bytes over every buffer a launch writes.  The entry has ONE kernel body in two
+forms, with and without `out`: they write the same codes and are compared where a case says so.
+
+What is held fixed: an element's bytes are a function of its head's values of `o`, its own `z` and weight, `eps` and the scale -- the
+sum of squares of a head is one fixed tree inside the row's thread block (explicitly rounded squares, a balanced tree over a thread's
+eight elements, a butterfly over the sixteen lanes of the head: its shape is that of 128 elements whatever the row count), and every
+step behind it is one fixed chain -- so no split, pick or knob selects another association and there is nothing to pin across batch
+layouts besides the operands.  Operands are built on the host, once per case; the cases slice and permute them.  Every output is a
+fresh caller-owned buffer filled with a sentinel.  The independent references are separate checks and gate the goldens: here, every
+code byte against the static FP8 rule evaluated on the host on the launch's own bf16 output
+(`gated_norm_quant_prefill_utils.assert_static_codes`); in `test_gated_norm_quant_prefill.py`, every byte of `out` and of the codes
+of both forms against the fused decode step (`cudnn.GdnDecodeFused`) on the same operands
+(`test_bytes_are_those_of_the_fused_decode_step`) and against rows whose bytes are decided on the host by construction.
+
+| Test method | Level | Parameters and purpose | Cases |
+| --- | --- | --- | ---: |
+| `test_replay` | L0 | form (codes; `out` and codes) x rows 1 / 17 / 297 / 2048; eight executions into fresh buffers under side-stream contention; then the reference on the form that writes `out` | 8 |
+| `test_replay_on_a_fresh_entry_and_fresh_operands` | L0 | two entries, two identical 24-row operand sets built afresh | 1 |
+| `test_launch_on_a_side_stream_writes_the_same_bytes` | L0 | form; 17 rows under a side stream (ordered after the operands' producer stream) vs the current stream | 2 |
+| `test_batch_invariance` | L0 | one 1024-row operand set: the 1024-row call replayed three times and checked against the reference; every row alone (a one-row call) vs inside that call, vs the first 2 / 3 / 8 / 16 / 17 / 64 / 129 / 160 rows and the rows around the part's first two scheduling-wave edges (one and two times its SM count) as one call, vs the reversed batch | 1 |
+| `test_insertion_removal_and_reordering` | L0 | a 40-row call, then a row inserted at position 5, rows 3 / 11 / 39 removed, a permutation: every row keeps its bytes, the inserted row writes its alone bytes | 1 |
+| `test_duplicated_row_and_neighbour_isolation` | L0 | a row twice in one call (both copies = alone); the row at position 5 among 63 and at position 299 among 600 redrawn neighbours; the row between two rows of values near the largest finite magnitude | 1 |
+| `test_inputs_are_unmodified` | L0 | form x rows 1 / 17 / 1024 (6 launches): `o`, `z`, the weight and the scale hold their bytes | 1 |
+| `test_one_element_moves_its_own_head_only` | L0 | 15 elements (the first, a middle and the last row x the two ends of the first vector of the first head, an element of a middle head, the two ends of the last vector of the last head): one element of `o` made its head's largest moves bytes of its own head and no byte of another head or row; one element of `z` moves its own element only | 1 |
+| `test_the_scale_moves_codes_only` | L0 | four other scales on 33 rows: `out` keeps every bit, the codes move and are the static rule under that scale | 1 |
+| `test_the_row_ceiling_call` | L0 | the 16384-row call (2048 distinct rows, eight times), three executions: every copy writes the bytes of the 2048-row call; rows 0 / 8191 / 8192 / 16383 and the rows on both sides of the part's first four and last two scheduling-wave edges alone vs inside; the number of rows compared is reported in the run's `measured` section, not asserted | 1 |
+| `test_row_ceiling_is_the_typed_decline` | L0 | 16385 rows is a `NotImplementedError`, zero rows a `ValueError`; never a launch (sentinel-filled outputs keep their bytes), never another provider | 1 |
+| `test_golden` | L0 | two cases: three executions, the reference, the form without `out` on the same operands, the saved hashes of `out` and of the codes | 2 |
+
+Collected: 21 cases, all on a device.  Replay executions: `test_replay` 8 x 8 = 64; `test_batch_invariance` 3 of the 1024-row call and
+1,024 of a row alone; `test_the_row_ceiling_call` 3; `test_golden` 2 x 3.
+
+Golden sets: `gated-norm-quant-prefill-h48x128-<case>`, two files in `c84dd9abaee769b4/`, the first goldens of this API --
+`random-rows1` (one random row) and `structured-rows8` (eight rows, each with one edge among random heads: a head of zeros, of
+negative zeros, of values whose squares underflow, of values whose sum of squares overflows, one value in the first or the last
+column of a head, gates of zeros, of the largest negative magnitude and of 40, and a gate that sweeps -20 .. 20).  The form without
+`out` writes the set's codes inside `test_golden` and, on more shapes, in `test_gated_norm_quant_prefill.py` (its byte cases launch
+both forms and compare their codes first), so the one set holds for both forms.  The bytes follow the part's approximate reciprocal
+square root and approximate exponential, so the hashes are a record of this runtime (the runtime is part of a golden's key), not a
+claim across GPU architectures, and cannot be derived on the host.  A new set is owed with a stated reason when the sum tree or the
+rounding chain changes.
+
+GPU coverage: cc 10.0 (replay, batch invariance and goldens).  cc 10.3 and cc 10.7 have not been run on a device: the entry admits
+compute capability 10.x and the status page reads "SM103: Unverified" and, for SM107, "Unverified"; a run there skips the two golden
+cases (no set for its runtime) -- a coverage gap, not a pass.  cc 9.0 and cc 12.x are declined by type.  Every run below is one
+pytest run per command on one visible device, from `test/python`; `<suite>` =
+`norm/frost/test_gated_norm_quant_prefill_determinism.py`, `<module>` = `norm/frost/test_gated_norm_quant_prefill.py`.  The device is
+a shared development part: these are correctness runs, and no timing was taken.
+
+cc 10.0 record (2026-12-15 UTC): a cc 10.0 part with 148 SMs (the device reports the name `NVIDIA Graphics Device`; x86 host, Python
+3.10) with torch 2.13.0+cu130, CUDA 13.0, driver API 13010, cuDNN 92700, nvidia-cutlass-dsl 4.8.0 (compiling with CUDA 13.4), tvm-ffi
+0.1.13.post3 (the `runtime` block of the goldens in `c84dd9abaee769b4/`).  Before the set existed: `pytest -n 0 <suite> -m L0 -q -ra`
+-> 19 passed, 2 skipped (the two `test_golden` cases, "no golden for ...").  The set was then recorded into a new directory:
+`CUDNN_DETERMINISM_RECORD=<new directory> pytest -n 0 <suite> -m L0 -q -ra -k golden` -> 2 passed, 19 deselected.  The two records
+were inspected before the copy: one runtime block whose key is the directory's name; the output names, shapes and dtypes; the operand
+hashes equal those of the operands rebuilt on an x86 host from the suite's own builder in 2 of 2 files; the two cases differ in `out`
+and in their codes.
+
+Strict check from a clean tree with the package, test and golden files of this change (the same day and runtime; the two golden
+files are unchanged since they were recorded).  `CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" pytest -n 0 <suite> -m L0 -q
+-ra` -> 21 passed, 0 skipped -- `test_replay` 8, `test_replay_on_a_fresh_entry_and_fresh_operands` 1,
+`test_launch_on_a_side_stream_writes_the_same_bytes` 2, `test_batch_invariance` 1, `test_insertion_removal_and_reordering` 1,
+`test_duplicated_row_and_neighbour_isolation` 1, `test_inputs_are_unmodified` 1, `test_one_element_moves_its_own_head_only` 1,
+`test_the_scale_moves_codes_only` 1, `test_the_row_ceiling_call` 1, `test_row_ceiling_is_the_typed_decline` 1, `test_golden` 2.
+`test_the_row_ceiling_call` compared eight copies of 2048 rows inside the 16384-row call and 22 rows alone against it (around
+multiples of the part's 148 SMs).  The same strict command over the suites of the directory's other two steps
+(`norm/frost/test_add_norm_quant_decode_determinism.py norm/frost/test_norm_pair_quant_decode_determinism.py`) -> 98 passed, 0
+skipped, each against its own set: this change moves no byte of theirs.  The directory in one process:
+`CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" CUDNN_TEST_SHARED_GPU=1 pytest -n 0 norm/frost -m L0 -q -ra` (its six modules;
+the switch is set because other pytest processes share the device) -> 737 passed, 2 skipped.  `<suite>`: 21 passed; `<module>`: 139
+passed, 0 skipped, its three rendering cases included.  The add + RMSNorm + quantize decode step's suite 80 passed, its module 294
+passed and 1 skipped; the norm pair step's suite 18 passed, its module 185 passed and 1 skipped (the two skips are their two-device
+cases, "two CUDA devices are required": one device is visible; this step has no such case, so an entry on a device that is not the
+caller's current one is not covered on a device).  The module's launch-facts case compared the profiler's record of a launch with
+the entry's facts in 6 of 6 cells (one kernel per call; grid `(rows, 1, 1)`, block `(768, 1, 1)`, no shared memory).  The suite of
+the row-reduction helpers the kernel calls, in its default per-test isolation: `pytest sdpa/frost/test_tile_dsl_rowwise.py -m L0 -q
+-ra` -> 29 passed (the head tree's helper against a host replay of the documented tree at group sizes 2 / 4 / 8 / 16 / 32).
+
+The CUDA 12.9 compiler flavour has not been run on a device for this step -- a coverage gap, not a pass; its renderings are checked
+on a host (below).
+
+Host record (2026-12-15 UTC; an x86 host with a cc 8.0 device: every device case skips, which is a coverage gap; no kernel was
+launched and no timing was taken), nvidia-cutlass-dsl 4.8.0, one pytest run per command from `test/python`.  `pytest <module> <suite>
+-m L0 -q -ra` with the CUDA 13.4 compiler flavour -> 104 passed, 56 skipped (the 35 device cases of the module and the 21 of the
+suite: "serves cc 10.x; this device is 8.0"); with the CUDA 12.9 flavour -> 103 passed, 57 skipped (the same 56 and the `sm_107a`
+rendering case: that flavour does not assemble the target, which is the entry's own typed decline on cc 10.7).  The host cases hold
+the typed declines by name, the config's limits and tables, the launch facts against the configuration arithmetic, the import
+boundary, the static rule on rows whose bytes are decided by construction, and the kernel's rendering: its two forms compile for
+`sm_100a`, `sm_103a` and `sm_107a` with the CUDA 13.4 compiler and for `sm_100a` and `sm_103a` with the CUDA 12.9 compiler; each
+rendering holds no barrier, no shared memory and no dependent-launch control, explicitly rounded products in front of the first
+exchange of the head tree, that tree's four exchanges in their order, one rounding to bf16 in front of every conversion to E4M3, and
+the saturating nearest-even conversion alone; and the two forms differ in the store of `out`, not in their float arithmetic.
 
 ### Attention preparation decode step: replay, batch invariance and goldens per position form
 
