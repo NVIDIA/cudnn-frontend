@@ -7348,7 +7348,10 @@ fresh caller-owned buffer filled with a sentinel.  The independent references ar
 code byte against the static FP8 rule evaluated on the host on the launch's own bf16 output
 (`gated_norm_quant_prefill_utils.assert_static_codes`); in `test_gated_norm_quant_prefill.py`, every byte of `out` and of the codes
 of both forms against the fused decode step (`cudnn.GdnDecodeFused`) on the same operands
-(`test_bytes_are_those_of_the_fused_decode_step`) and against rows whose bytes are decided on the host by construction.
+(`test_bytes_are_those_of_the_fused_decode_step` and its cases over eight further draws and over tiled prompt row counts), against
+rows whose bytes are decided on the host by construction, and the association of a head's sum of squares, exactly, on constructed
+heads that are zeros or values according to the order of the additions
+(`test_the_association_of_a_heads_sum_decides_constructed_heads`).
 
 | Test method | Level | Parameters and purpose | Cases |
 | --- | --- | --- | ---: |
@@ -7360,7 +7363,7 @@ of both forms against the fused decode step (`cudnn.GdnDecodeFused`) on the same
 | `test_duplicated_row_and_neighbour_isolation` | L0 | a row twice in one call (both copies = alone); the row at position 5 among 63 and at position 299 among 600 redrawn neighbours; the row between two rows of values near the largest finite magnitude | 1 |
 | `test_inputs_are_unmodified` | L0 | form x rows 1 / 17 / 1024 (6 launches): `o`, `z`, the weight and the scale hold their bytes | 1 |
 | `test_one_element_moves_its_own_head_only` | L0 | 15 elements (the first, a middle and the last row x the two ends of the first vector of the first head, an element of a middle head, the two ends of the last vector of the last head): one element of `o` made its head's largest moves bytes of its own head and no byte of another head or row; one element of `z` moves its own element only | 1 |
-| `test_the_scale_moves_codes_only` | L0 | four other scales on 33 rows: `out` keeps every bit, the codes move and are the static rule under that scale | 1 |
+| `test_the_scale_moves_codes_only` | L0 | six other scales on 33 rows, the two ends of the scale's contract (`2^-100`, `2^100`) among them: `out` keeps every bit, the codes move and are the static rule under that scale | 1 |
 | `test_the_row_ceiling_call` | L0 | the 16384-row call (2048 distinct rows, eight times), three executions: every copy writes the bytes of the 2048-row call; rows 0 / 8191 / 8192 / 16383 and the rows on both sides of the part's first four and last two scheduling-wave edges alone vs inside; the number of rows compared is reported in the run's `measured` section, not asserted | 1 |
 | `test_row_ceiling_is_the_typed_decline` | L0 | 16385 rows is a `NotImplementedError`, zero rows a `ValueError`; never a launch (sentinel-filled outputs keep their bytes), never another provider | 1 |
 | `test_golden` | L0 | two cases: three executions, the reference, the form without `out` on the same operands, the saved hashes of `out` and of the codes | 2 |
@@ -7405,7 +7408,7 @@ multiples of the part's 148 SMs).  The same strict command over the suites of th
 (`norm/frost/test_add_norm_quant_decode_determinism.py norm/frost/test_norm_pair_quant_decode_determinism.py`) -> 98 passed, 0
 skipped, each against its own set: this change moves no byte of theirs.  The directory in one process:
 `CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" CUDNN_TEST_SHARED_GPU=1 pytest -n 0 norm/frost -m L0 -q -ra` (its six modules;
-the switch is set because other pytest processes share the device) -> 737 passed, 2 skipped.  `<suite>`: 21 passed; `<module>`: 139
+the switch is set because other pytest processes share the device) -> 747 passed, 2 skipped.  `<suite>`: 21 passed; `<module>`: 149
 passed, 0 skipped, its three rendering cases included.  The add + RMSNorm + quantize decode step's suite 80 passed, its module 294
 passed and 1 skipped; the norm pair step's suite 18 passed, its module 185 passed and 1 skipped (the two skips are their two-device
 cases, "two CUDA devices are required": one device is visible; this step has no such case, so an entry on a device that is not the
@@ -7414,19 +7417,24 @@ the entry's facts in 6 of 6 cells (one kernel per call; grid `(rows, 1, 1)`, blo
 the row-reduction helpers the kernel calls, in its default per-test isolation: `pytest sdpa/frost/test_tile_dsl_rowwise.py -m L0 -q
 -ra` -> 29 passed (the head tree's helper against a host replay of the documented tree at group sizes 2 / 4 / 8 / 16 / 32).
 
-The CUDA 12.9 compiler flavour has not been run on a device for this step -- a coverage gap, not a pass; its renderings are checked
-on a host (below).
+The CUDA 12.9 compiler flavour on the same part (the same day and runtime; nvidia-cutlass-dsl 4.8.0 compiling with CUDA 12.9), one
+pytest run per command: the strict command over `<suite>` -> 21 passed, 0 skipped, against the set recorded under the CUDA 13.4
+flavour (a golden's key does not hold the compiler flavour: the two flavours write the same bytes); `pytest <module> -m L0 -q -ra`
+-> 148 passed, 1 skipped (the `sm_107a` rendering case: that flavour does not assemble the target); the helper suite -> 28 passed,
+1 skipped (its `sm_107a` rendering).
 
 Host record (2026-12-15 UTC; an x86 host with a cc 8.0 device: every device case skips, which is a coverage gap; no kernel was
 launched and no timing was taken), nvidia-cutlass-dsl 4.8.0, one pytest run per command from `test/python`.  `pytest <module> <suite>
--m L0 -q -ra` with the CUDA 13.4 compiler flavour -> 104 passed, 56 skipped (the 35 device cases of the module and the 21 of the
-suite: "serves cc 10.x; this device is 8.0"); with the CUDA 12.9 flavour -> 103 passed, 57 skipped (the same 56 and the `sm_107a`
+-m L0 -q -ra` with the CUDA 13.4 compiler flavour -> 107 passed, 63 skipped (the 42 device cases of the module and the 21 of the
+suite: "serves cc 10.x; this device is 8.0"); with the CUDA 12.9 flavour -> 106 passed, 64 skipped (the same 63 and the `sm_107a`
 rendering case: that flavour does not assemble the target, which is the entry's own typed decline on cc 10.7).  The host cases hold
 the typed declines by name, the config's limits and tables, the launch facts against the configuration arithmetic, the import
-boundary, the static rule on rows whose bytes are decided by construction, and the kernel's rendering: its two forms compile for
+boundary, the static rule on rows whose bytes are decided by construction, a replay of three associations of the sum on the
+constructed heads, and the kernel's rendering: its two forms compile for
 `sm_100a`, `sm_103a` and `sm_107a` with the CUDA 13.4 compiler and for `sm_100a` and `sm_103a` with the CUDA 12.9 compiler; each
 rendering holds no barrier, no shared memory and no dependent-launch control, explicitly rounded products in front of the first
-exchange of the head tree, that tree's four exchanges in their order, one rounding to bf16 in front of every conversion to E4M3, and
+exchange of the head tree, that tree's four exchanges in their order and in front of the gate's first division, one rounding to
+bf16 in front of every conversion to E4M3, and
 the saturating nearest-even conversion alone; and the two forms differ in the store of `out`, not in their float arithmetic.
 
 ### Attention preparation decode step: replay, batch invariance and goldens per position form
