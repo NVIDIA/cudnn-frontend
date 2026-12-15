@@ -309,23 +309,19 @@ does not hold is printed as not known and ignored, so a new name for one of them
     `wiring.prompt_pass`, the order as data `PROMPT_LAYER`, `pass_calls`) -- and the decode steps behind it are the session's own,
     unchanged. A pass is a pass of rule 21: its calls go into the wiring file, its refusals and the state's books
     into the class.
-    - A pass has a provider table of its own (`PROMPT_PROVIDERS`) and a plan per chunk size; the plan of the full
-      chunk is resolved with the session's, printed under the step's table and counted in the memory sentence. A
-      block of a pass that no kernel serves is a reference chain and its row says `fallback: reference chain`: a
-      kernel row for it comes with its band, its twin and its line in the checks, never as a silent replacement.
+    - A pass has a provider table of its own (`PROMPT_PROVIDERS`) and a plan per chunk size; the full chunk's is
+      resolved with the session's, printed under the step's table and counted in the memory sentence. A block of a
+      pass that no kernel serves is a reference chain and its row says `fallback: reference chain`: a kernel row
+      comes with its band, its twin and its line in the checks, never as a silent replacement.
     - The parts of a prompt are a rule (`loop.prompt_chunks`): whole pages of the attention cache, at most 1,024 rows
-      a pass, a call that starts off a page border first runs to the border. A part of one token is a decode step.
-      What the rule does not serve is refused by name where the session is built -- more than sixteen sequences,
-      draft tokens, several tokens per sequence -- never fed by another route without a line.
-    - A pass writes the recurrent states and histories in the slots of the sequences, the cache rows of its
-      positions, the position, the final-norm row of the last token of every sequence (one copy into the state's own
-      buffer) and the chosen ids. It leaves the cursor of a recorded step alone: the first replay behind it sets the
-      rows from the tables (rule 20).
-    - The session keeps its prompt, the tokens of every `prefill` call, the parts and one row per part
-      (`prompt_record`); its `record` holds the steps behind the prompt. Everything that feeds a run again feeds the
-      prompt by the route, in the recorded parts, launched from Python: the checks' own replay and the reference
-      stack's, the traced pass in front of its window and, of a replayed run, on the run's own state in front of its
-      replayed steps. A reader of `record` that assumes it starts at position 0 refuses such a session by name
+      a pass, a part of one token a decode step. What the rule does not serve is refused by name where the session
+      is built, never fed by another route without a line.
+    - A pass writes what its decode steps write -- states and histories in the slots of the sequences, the cache
+      rows of its positions, the position, the final-norm row of the last token and the chosen ids -- and leaves the
+      cursor of a recorded step alone (rule 20).
+    - The session keeps its prompt, its parts and one row per part (`prompt_record`); its `record` holds the steps
+      behind the prompt. Everything that feeds a run again feeds the prompt by the route, in the recorded parts, and
+      a reader of `record` that assumes it starts at position 0 refuses such a session by name
       (`tie_out.Stream.of`, `perf.run`). The run's own checks feed both sides by the route, so they hold no pass
       against decode steps and say so under `tokens`: `tie_out.prompt_checks` does.
     - Detector: `test/python/misc/test_model_samples_prompt.py` holds a pass against decode steps byte for byte on
@@ -719,4 +715,4 @@ A prompt pass feeds a chunk of every sequence at once and is held to the decode 
   widest multiply of a pass on reference chains is the MLP's down, whose whole weight is one chunk in fp64, not the
   gate / up that has the larger result. The GPU test holds the measured peak of the largest pass against it.
 - A pass on reference chains makes the load keep a bf16 copy of every weight it multiplies on. That is the price of
-  the route on a provider stack until its kernel rows land, and the memory sentence prints it.
+  the route on a provider stack until its kernel rows land, and the memory sentence counts it.
