@@ -29,13 +29,22 @@ def _require_sm100(device: torch.device | None = None) -> None:
         pytest.skip(str(exc))
 
 
-def _unswizzle_f8_128x4(scale_swz: torch.Tensor, rows: int, groups: int) -> torch.Tensor:
-    raw = scale_swz.view(torch.float8_e4m3fn).reshape(-1).float()
+def _unswizzle_f8_128x4_u8(scale_swz: torch.Tensor, rows: int, groups: int) -> torch.Tensor:
+    raw = scale_swz.view(torch.uint8).reshape(-1)
     g_pad = ((groups + 3) // 4) * 4
     r = torch.arange(rows, device=scale_swz.device, dtype=torch.int64)[:, None]
     g = torch.arange(groups, device=scale_swz.device, dtype=torch.int64)[None, :]
     idx = ((r >> 7) * (g_pad >> 2) + (g >> 2)) * 512 + (r & 31) * 16 + ((r & 127) >> 5) * 4 + (g & 3)
     return raw[idx]
+
+
+def _unswizzle_f8_128x4(scale_swz: torch.Tensor, rows: int, groups: int) -> torch.Tensor:
+    return _unswizzle_f8_128x4_u8(scale_swz, rows, groups).view(torch.float8_e4m3fn).float()
+
+
+def _unpack_e2m1_nibbles_u8(packed: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
+    u8 = packed.view(torch.uint8).reshape(rows, cols // 2)
+    return torch.stack([u8 & 0x0F, (u8 >> 4) & 0x0F], dim=-1).reshape(rows, cols)
 
 
 def _dequant_nvfp4(packed: torch.Tensor, scale: torch.Tensor, decode_scale: torch.Tensor, rows: int, cols: int, *, swizzled: bool) -> torch.Tensor:
@@ -212,16 +221,26 @@ def test_nvfp4_adamw_step_forward_reference_and_bitwise_wt(grad_dtype, gate_up_i
     torch.testing.assert_close(out["next_amax"].item(), w_ref.abs().max().item(), atol=1e-5, rtol=1e-5)
 
     for ei in range(e):
+        nib_w = _unpack_e2m1_nibbles_u8(out["packed_tensor"][ei], n, k)
+        nib_wt = _unpack_e2m1_nibbles_u8(out["transposed_packed_tensor"][ei], k, n)
+        sf_w_u8 = _unswizzle_f8_128x4_u8(out["scale_tensor"][ei], n, k // 16)
+        sf_wt_u8 = _unswizzle_f8_128x4_u8(out["transposed_scale_tensor"][ei], k, n // 16)
         dq_w = _dequant_nvfp4(out["packed_tensor"][ei], out["scale_tensor"][ei], out["decode_scale"], n, k, swizzled=True)
         dq_wt = _dequant_nvfp4(out["transposed_packed_tensor"][ei], out["transposed_scale_tensor"][ei], out["decode_scale"], k, n, swizzled=True)
         if gate_up_interleave:
             half = n // 2
-            dq_w_un = torch.cat([dq_w.view(half // 16, 2, 16, k)[:, 0].reshape(half, k), dq_w.view(half // 16, 2, 16, k)[:, 1].reshape(half, k)], dim=0)
-            torch.testing.assert_close(dq_w_un.T, dq_wt, atol=0, rtol=0)
-            assert F.cosine_similarity(dq_w_un.reshape(-1), w_ref[ei].reshape(-1), dim=0).item() > 0.99
-        else:
-            torch.testing.assert_close(dq_w.T, dq_wt, atol=0, rtol=0)
-            assert F.cosine_similarity(dq_w.reshape(-1), w_ref[ei].reshape(-1), dim=0).item() > 0.99
+            nib_w = torch.cat([nib_w.view(half // 16, 2, 16, k)[:, 0].reshape(half, k), nib_w.view(half // 16, 2, 16, k)[:, 1].reshape(half, k)], dim=0)
+            sf_w_u8 = torch.cat(
+                [sf_w_u8.view(half // 16, 2, 16, k // 16)[:, 0].reshape(half, k // 16), sf_w_u8.view(half // 16, 2, 16, k // 16)[:, 1].reshape(half, k // 16)],
+                dim=0,
+            )
+            dq_w = torch.cat([dq_w.view(half // 16, 2, 16, k)[:, 0].reshape(half, k), dq_w.view(half // 16, 2, 16, k)[:, 1].reshape(half, k)], dim=0)
+        assert torch.equal(nib_w.T, nib_wt)
+        assert torch.equal(sf_w_u8.view(n // 16, 16, k // 16)[:, 0, :].T, sf_wt_u8.view(k // 16, 16, n // 16)[:, 0, :])
+        assert torch.equal(sf_w_u8.view(n // 16, 16, k // 16), sf_w_u8.view(n // 16, 16, k // 16)[:, :1, :].expand(-1, 16, -1))
+        assert torch.equal(sf_wt_u8.view(k // 16, 16, n // 16), sf_wt_u8.view(k // 16, 16, n // 16)[:, :1, :].expand(-1, 16, -1))
+        torch.testing.assert_close(dq_w.T, dq_wt, atol=0, rtol=0)
+        assert F.cosine_similarity(dq_w.reshape(-1), w_ref[ei].reshape(-1), dim=0).item() > 0.99
 
 
 def test_nvfp4_fused_ops_explicit_stream_cuda_graph_and_zero_sync():
@@ -612,10 +631,7 @@ def test_nvfp4_fused_ops_input_validation():
 
 def test_nvfp4_fused_ops_sm107_and_dsl_decline(monkeypatch):
     """Rule 7: SM107 requires CuTe DSL compiler >= CUDA 13.4 before JIT, and sub-floor DSL declines cleanly (runs independently of GPU arch)."""
-    try:
-        import cudnn.quantize.nvfp4_training.fused_api as fused_api_mod
-    except ImportError as exc:
-        pytest.skip(str(exc))
+    fused_api_mod = pytest.importorskip("cudnn.quantize.nvfp4_training.fused_api")
 
     with monkeypatch.context() as mp:
         mp.setattr(fused_api_mod, "_check_sm100_or_newer", lambda dev: (10, 7))

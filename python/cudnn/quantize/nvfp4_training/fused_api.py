@@ -218,15 +218,15 @@ def rmsnorm_rht_nvfp4_quantize_forward(
             dtype and device.
         encode_scale: Optional 1-element FP32 CUDA global scale (for delayed scaling). When
             ``None``, defaults to ``1.0``.
-        eps: Non-negative finite variance epsilon (default ``1e-6``).
+        eps: Non-negative finite variance epsilon (default ``1e-5``).
         rht: Default enable flag for 16-point RHT (default ``True``); overridden per axis by
             ``rht_row`` / ``rht_col``.
         rht_sign_mask: 16-bit sign mask for the 16-point RHT (default ``0xB4D2``). Ignored and
             canonicalized in compile keys when RHT is inactive on all enabled outputs.
         stochastic_rounding: Enable hardware stochastic rounding via Philox4x32-7 (default
-            ``False``). Repeated calls with identical coordinates and ``(rng_seed, rng_offset)``
-            (including CUDA Graph replays) reuse the same draws; advance ``rng_seed`` or
-            ``rng_offset`` across steps for fresh rounding noise.
+            ``False``). ``rng_seed`` and ``rng_offset`` are passed by value, so replaying an
+            already-captured CUDA Graph reuses the captured draws; advancing a Python counter
+            takes effect only on a new launch or graph capture.
         rng_seed: 32-bit Philox seed (default ``0``).
         rng_offset: 32-bit Philox offset (default ``0``).
         swizzle_scales: Emit SM100 ``F8_128x4`` padded/swizzled scales when ``True`` (default)
@@ -587,8 +587,9 @@ def swiglu_nvfp4_quantize_backward(
         clamp_limit: Optional positive finite clamp limit ``L`` matching forward; uses strict
             inequalities (``gate > L``, ``up > L``, ``up < -L``) so clamp endpoints remain active.
         stochastic_rounding: Enable hardware stochastic rounding via Philox4x32-7 (default
-            ``True``). Repeated calls with identical ``(rng_seed, rng_offset)`` (including CUDA
-            Graph replays) reuse the same draws; advance ``rng_seed`` or ``rng_offset`` per step.
+            ``False``). ``rng_seed`` and ``rng_offset`` are passed by value, so replaying an
+            already-captured CUDA Graph reuses the captured draws; advancing a Python counter
+            takes effect only on a new launch or graph capture.
         rht: Default enable flag for 16-point RHT (default ``False``); overridden per axis by
             ``rht_row`` / ``rht_col``.
         rht_row: Optional override for row-wise RHT (defaults to ``rht``).
@@ -766,10 +767,10 @@ def nvfp4_adamw_step_forward(
         eps: Non-negative finite denominator epsilon (default ``1e-8``).
         weight_decay: Finite decoupled weight decay (default ``0.01``).
         step: Finite scalar ``>= 1`` (non-``bool``) or 1-element real numeric CUDA tensor
-            (validated asynchronously via ``torch._assert_async(step >= 1)`` for CUDA-Graph
+            (validated asynchronously via ``torch._assert_async(isfinite(step) & (step >= 1))`` for CUDA-Graph
             replay with dynamic bias correction; default ``1``).
         grad_scale: Finite gradient multiplier (default ``1.0``).
-        return_transpose: Also emit ``W^T`` packed weights and scales (default ``False``).
+        return_transpose: Also emit ``W^T`` packed weights and scales (default ``True``).
         swizzle_scales: Emit SM100 ``F8_128x4`` padded/swizzled scales for ``W`` (default ``True``).
         swizzle_transpose_scales: Optional override for ``W^T`` scale swizzling (defaults to
             ``swizzle_scales``).
@@ -982,7 +983,7 @@ def nvfp4_adamw_step_forward(
         step_factors = None
         if step_is_tensor:
             s64 = step.reshape(1).to(torch.float64)
-            torch._assert_async((s64 >= 1.0).all(), "nvfp4_adamw_step_forward requires step >= 1")
+            torch._assert_async((torch.isfinite(s64) & (s64 >= 1.0)).all(), "nvfp4_adamw_step_forward requires finite step >= 1")
             bc1_t = (1.0 - torch.pow(beta1_f, s64)) if beta1_f > 0.0 else torch.ones_like(s64)
             bc2_t = (1.0 - torch.pow(beta2_f, s64)) if beta2_f > 0.0 else torch.ones_like(s64)
             step_factors = torch.cat(((lr_f / bc1_t).to(torch.float32), (1.0 / bc2_t).to(torch.float32)))
