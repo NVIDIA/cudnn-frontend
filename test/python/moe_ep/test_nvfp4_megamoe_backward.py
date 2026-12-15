@@ -230,9 +230,32 @@ def test_nvfp4_moe_ep_apply_autograd_and_main_grad():
         with pytest.raises(ValueError, match="must not alias"):
             nvfp4_moe_ep_apply(x, topk_weights, w1_part, w2_fp32, topk_idx, op, w1_main_grad=w1_mg_part, w2_main_grad=w2_mg)
 
+        # 4. Upstream gradient aliasing forward output (e.g. y.backward(y.detach())) must match cloned gradient
+        x.grad = topk_weights.grad = w1.grad = w2.grad = None
+        y_det = nvfp4_moe_ep_apply(x, topk_weights, w1, w2, topk_idx, op)
+        y_det.backward(y_det.detach())
+        grads_det = (x.grad.clone(), topk_weights.grad.clone(), w1.grad.clone(), w2.grad.clone())
+
+        x.grad = topk_weights.grad = w1.grad = w2.grad = None
+        y_cln = nvfp4_moe_ep_apply(x, topk_weights, w1, w2, topk_idx, op)
+        y_cln.backward(y_cln.detach().clone())
+        grads_cln = (x.grad.clone(), topk_weights.grad.clone(), w1.grad.clone(), w2.grad.clone())
+        for g_det, g_cln in zip(grads_det, grads_cln):
+            torch.testing.assert_close(g_det, g_cln, atol=0, rtol=0)
+
+        # 5. dy aliasing a writable backward output buffer must still be rejected
+        reqs = op._training_requirements
+        fw_only, bw_only = MoeEpNvfp4ForwardWeights.from_master_2d(w1.detach(), w2.detach(), fused_forward=True)
+        rec = _alloc_bundle(reqs, MoeEpTrainingForwardOutputs, x.device)
+        bout = _alloc_bundle(reqs, MoeEpTrainingBackwardOutputs, x.device)
+        op.training_forward(x.detach(), topk_idx, topk_weights.detach(), weights=fw_only, out=rec)
+        with pytest.raises(ValueError, match="must not alias"):
+            op.training_backward(bout.grad_activation[:t], topk_idx, topk_weights.detach(), weights=bw_only, forward_record=rec, out=bout)
+
 
 @pytest.mark.parametrize("rht_wgrad", [False, True])
-def test_nvfp4_megamoe_recompute_fc1_matches_saved_dw2_exact(rht_wgrad):
+@pytest.mark.parametrize("norm_val", [1.0, 35.0])
+def test_nvfp4_megamoe_recompute_fc1_matches_saved_dw2_exact(rht_wgrad, norm_val):
     _require_sm100()
     torch.manual_seed(31)
     t, e, h, i, k = 64, 4, 256, 256, 2
@@ -243,14 +266,20 @@ def test_nvfp4_megamoe_recompute_fc1_matches_saved_dw2_exact(rht_wgrad):
     topk_weights = torch.softmax(torch.randn(t, k, device="cuda", dtype=torch.float32), dim=-1).contiguous()
     dy = (torch.randn(t, h, device="cuda", dtype=torch.bfloat16) * 0.5).contiguous()
     fw, bw = MoeEpNvfp4ForwardWeights.from_master_2d(w1, w2, fused_forward=True)
+    if norm_val != 1.0:
+        fw = replace(fw, fc1_norm_const=torch.full_like(fw.fc1_norm_const, norm_val))
 
     grads = {}
+    packed_a = {}
     for recomp in (False, True):
-        cfg = _make_cfg(t=t, e=e, h=h, i=i, k=k, fused_fwd=True, sr=False, rht_wgrad=rht_wgrad, recompute_fc1=recomp)
+        base_cfg = _make_cfg(t=t, e=e, h=h, i=i, k=k, fused_fwd=True, sr=False, rht_wgrad=rht_wgrad, recompute_fc1=recomp)
+        cfg = replace(base_cfg, data_path=replace(base_cfg.data_path, a_wgrad_norm=norm_val))
         with MoeEp(cfg) as op:
             reqs = op.prepare_training(device="cuda")
             rec = _alloc_bundle(reqs, MoeEpTrainingForwardOutputs, x.device)
             bout = _alloc_bundle(reqs, MoeEpTrainingBackwardOutputs, x.device)
+            bout.fc2_a.zero_()
+            bout.fc2_sfa.zero_()
             dw1 = torch.empty((e, 2 * i, h), dtype=torch.float32, device=x.device)
             dw2 = torch.empty((e, h, i), dtype=torch.float32, device=x.device)
             op.training_forward(x, topk_idx, topk_weights, weights=fw, out=rec)
@@ -267,11 +296,105 @@ def test_nvfp4_megamoe_recompute_fc1_matches_saved_dw2_exact(rht_wgrad):
             )
             torch.cuda.synchronize()
             grads[recomp] = (dx.clone(), dp.clone(), dw1.clone(), dw2.clone())
-    # Recompute reproduces forward feature-axis NVFP4 rounding so dW2 matches closely (and dx/dp/dW1 match).
+            packed_a[recomp] = (bout.fc2_a.clone(), bout.fc2_sfa.clone())
+    # Recompute reproduces forward feature-axis NVFP4 rounding so packed FC2 WGrad operands and dW2 match closely.
+    live_bytes = packed_a[False][0].numel()
+    byte_match = (packed_a[True][0].view(torch.uint8) == packed_a[False][0].view(torch.uint8)).float().mean().item()
+    sf_match = (packed_a[True][1].view(torch.uint8) == packed_a[False][1].view(torch.uint8)).float().mean().item()
+    assert live_bytes > 0 and byte_match > 0.99 and sf_match > 0.99
     assert F.cosine_similarity(grads[True][3].reshape(-1), grads[False][3].reshape(-1), dim=0).item() > 0.999
     torch.testing.assert_close(grads[True][3], grads[False][3], atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(grads[True][0], grads[False][0], atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(grads[True][1], grads[False][1], atol=2e-2, rtol=2e-2)
+
+
+def test_nvfp4_recompute_dequant_order_matches_saved_midpoint():
+    """Both batched recompute helpers (_roundtrip_nvfp4_16 and _roundtrip_nvfp4_4lane) must use (v * sf) / norm."""
+    _require_sm100()
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import make_fake_compact_tensor
+    from cudnn.moe_ep._nvfp4_pack import _encode_block, _roundtrip_nvfp4_16, _roundtrip_nvfp4_4lane
+
+    @cute.kernel
+    def probe_kernel(inp, out_deq16, out_deq4, out_pk16, out_pk4, out_sf16, out_sf4):
+        tid = cute.arch.thread_idx()[0]
+        fc1_enc = cutlass.Float32(35.0)
+        # Path 1: 16-element helper per row (lanes 0..15 each own one 16-element row)
+        if tid < 16:
+            row = cute.make_rmem_tensor((16,), cutlass.Float32)
+            for j in cutlass.range_constexpr(16):
+                row[j] = inp[tid * 16 + j]
+            _roundtrip_nvfp4_16(row, fc1_enc)
+            out_deq16[tid] = row[0]
+        # Path 2: 4-lane helper (lanes 0..3 hold row 0, lanes 4..7 hold row 1; 4 elements/lane)
+        r = tid // 4
+        lane4 = tid % 4
+        av = cute.make_rmem_tensor((4,), cutlass.Float32)
+        if r < 16:
+            for j in cutlass.range_constexpr(4):
+                av[j] = inp[r * 16 + lane4 * 4 + j]
+        else:
+            for j in cutlass.range_constexpr(4):
+                av[j] = cutlass.Float32(0.0)
+        _roundtrip_nvfp4_4lane(av, fc1_enc)
+        if r < 16 and lane4 == 0:
+            out_deq4[r] = av[0]
+        cute.arch.sync_threads()
+        if tid == 0:
+            col16 = cute.make_rmem_tensor((16,), cutlass.Float32)
+            col4 = cute.make_rmem_tensor((16,), cutlass.Float32)
+            for j in cutlass.range_constexpr(16):
+                col16[j] = out_deq16[j]
+                col4[j] = out_deq4[j]
+            pk16, sf16 = _encode_block(col16, fc1_enc, rht=False)
+            pk4, sf4 = _encode_block(col4, fc1_enc, rht=False)
+            out_pk16[0] = pk16
+            out_pk4[0] = pk4
+            out_sf16[0] = sf16.bitcast(cutlass.Uint8)
+            out_sf4[0] = sf4.bitcast(cutlass.Uint8)
+
+    @cute.jit
+    def launch(inp, out_deq16, out_deq4, out_pk16, out_pk4, out_sf16, out_sf4):
+        probe_kernel(inp, out_deq16, out_deq4, out_pk16, out_pk4, out_sf16, out_sf4).launch(grid=(1, 1, 1), block=(64, 1, 1))
+
+    fn = cute.compile(
+        launch,
+        make_fake_compact_tensor(cutlass.Float32, (256,), stride_order=(0,), assumed_align=16),
+        make_fake_compact_tensor(cutlass.Float32, (16,), stride_order=(0,), assumed_align=16),
+        make_fake_compact_tensor(cutlass.Float32, (16,), stride_order=(0,), assumed_align=16),
+        make_fake_compact_tensor(cutlass.Int64, (1,), stride_order=(0,), assumed_align=8),
+        make_fake_compact_tensor(cutlass.Int64, (1,), stride_order=(0,), assumed_align=8),
+        make_fake_compact_tensor(cutlass.Uint8, (1,), stride_order=(0,), assumed_align=1),
+        make_fake_compact_tensor(cutlass.Uint8, (1,), stride_order=(0,), assumed_align=1),
+        options="--enable-tvm-ffi",
+    )
+
+    # Exact midpoint counterexample: fc1_norm_const = a_wgrad_norm = 35.0
+    # Row 0: amax = 6 * 10 / 35 -> sf = 10, col 0 = 1.5 * 10 / 35 -> FP4 value 1.5
+    # Row 1: amax = 6 * 9 / 35  -> sf = 9,  col 0 = 2.0 * 9 / 35  -> FP4 value 2.0
+    # Under (v * sf) / 35, token-axis scale is 3 and row 0 rounds nearest-even from 5.0 -> 4 (nibble 0x6), not 6 (0x7).
+    inp = torch.zeros((16, 16), dtype=torch.float32, device="cuda")
+    inp[0, 0] = 15.0 / 35.0
+    inp[0, 1] = 60.0 / 35.0
+    inp[1, 0] = 18.0 / 35.0
+    inp[1, 1] = 54.0 / 35.0
+    out_deq16 = torch.empty((16,), dtype=torch.float32, device="cuda")
+    out_deq4 = torch.empty((16,), dtype=torch.float32, device="cuda")
+    out_pk16 = torch.empty((1,), dtype=torch.int64, device="cuda")
+    out_pk4 = torch.empty((1,), dtype=torch.int64, device="cuda")
+    out_sf16 = torch.empty((1,), dtype=torch.uint8, device="cuda")
+    out_sf4 = torch.empty((1,), dtype=torch.uint8, device="cuda")
+    fn(inp.view(-1), out_deq16, out_deq4, out_pk16, out_pk4, out_sf16, out_sf4)
+    torch.cuda.synchronize()
+
+    # Exact saved-path expectation: FP4 nibble 0 = 4.0 (code 6), nibble 1 = 6.0 (code 7), token scale = 3.0
+    assert (int(out_pk16.item()) & 0xF) == 6, f"expected nibble 6 (4.0), got {int(out_pk16.item()) & 0xF}"
+    assert (int(out_pk4.item()) & 0xF) == 6, f"expected nibble 6 (4.0), got {int(out_pk4.item()) & 0xF}"
+    assert out_pk16.item() == out_pk4.item()
+    assert out_sf16.item() == out_sf4.item()
+    assert out_sf16.view(torch.float8_e4m3fn).float().item() == 3.0
+    torch.testing.assert_close(out_deq16, out_deq4, atol=0, rtol=0)
 
 
 def test_nvfp4_megamoe_nan_padding_under_rht_and_zero_prob_route():

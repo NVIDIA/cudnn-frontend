@@ -636,11 +636,16 @@ class Nvfp4Training:
             raise ValueError("supply both master gradient buffers")
         if self.recompute_fc1 and forward_weights is None:
             raise ValueError("recompute_fc1=True requires forward_weights to be passed to training_backward")
-        validate_training_non_aliasing(dict(saved, **writable, dy=dy, ids=ids, prob=prob, dw1=dw1, dw2=dw2, **weight_tensors))
         out_targets = dict(writable)
         if dw1 is not None:
             out_targets["dw1"] = dw1
             out_targets["dw2"] = dw2
+        validate_training_non_aliasing(out_targets)
+        validate_training_non_aliasing(saved)
+        # Read-only inputs (including dy aliasing saved record.output, e.g. y.backward(y.detach()))
+        # may overlap each other, but must never overlap any writable backward output or wgrad target.
+        readonly_inputs = dict(saved, dy=dy, ids=ids, prob=prob, **weight_tensors)
+        validate_readonly_against_outputs(readonly_inputs, out_targets)
         readonly_norms: dict[str, torch.Tensor] = {}
         if w1_norm_t:
             readonly_norms["weights.w1_norm"] = weights.w1_norm

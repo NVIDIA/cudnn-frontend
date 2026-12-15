@@ -38,16 +38,38 @@ def _forward_scale(amax, encode, bf16_input: cutlass.Constexpr):
 
 
 @cute.jit
+def _dequant_e2m1_block(vals, block_scale, source_norm, count: cutlass.Constexpr):
+    """Dequantize E2M1 float32 register values in the exact (v * block_scale) / source_norm order."""
+    if source_norm == 1.0:
+        for j in cutlass.range_constexpr(count):
+            vals[j] = vals[j] * block_scale
+    elif source_norm >= cutlass.Float32(2.0**-110) and source_norm <= cutlass.Float32(2.0**110):
+        # All nonzero E2M1 magnitudes are 1 or 1.5 times a power of two.
+        # Every nonzero decoded E4M3/E2M1 product here is normal and finite,
+        # so power-of-two scaling commutes with RN.
+        one = div_rn_f32(block_scale, source_norm)
+        one_and_half = div_rn_f32(1.5 * block_scale, source_norm)
+        # E2M1 has only one fraction bit. Clearing it in the FP32
+        # representation leaves the signed power of two (or signed zero).
+        bits = cute.recast_tensor(vals, cutlass.Uint32)
+        for j in cutlass.range_constexpr(count):
+            word = bits[j]
+            factor = cutlass.select_((word & 0x00400000) != 0, one_and_half, one)
+            vals[j] = (word & cutlass.Uint32(0xFFBFFFFF)).bitcast(cutlass.Float32) * factor
+    else:
+        for j in cutlass.range_constexpr(count):
+            vals[j] = div_rn_f32(vals[j] * block_scale, source_norm)
+
+
+@cute.jit
 def _roundtrip_nvfp4_16(vals, fc1_enc):
     """Apply forward feature-axis NVFP4 quantization+dequantization to a 16-element register vector."""
     amax = cute.math.abs(vals.load()).reduce(cute.ReductionOp.MAX, cutlass.Float32(0), 0)
     rounded, inv = _forward_scale(amax, fc1_enc, False)
     packed = cute.make_rmem_tensor((16,), cutlass.Float4E2M1FN)
     packed.store((vals.load() * inv).to(cutlass.Float4E2M1FN))
-    deq_scale = rounded.to(cutlass.Float32)
-    if fc1_enc != 1.0:
-        deq_scale = div_rn_f32(deq_scale, fc1_enc)
-    vals.store(packed.load().to(cutlass.Float32) * deq_scale)
+    vals.store(packed.load().to(cutlass.Float32))
+    _dequant_e2m1_block(vals, rounded.to(cutlass.Float32), fc1_enc, 16)
 
 
 @cute.jit
@@ -66,11 +88,9 @@ def _roundtrip_nvfp4_4lane(av, fc1_enc):
     packed.store(v8.load().to(cutlass.Float4E2M1FN))
     deq8 = cute.make_rmem_tensor((8,), cutlass.Float32)
     deq8.store(packed.load().to(cutlass.Float32))
-    deq_scale = rounded.to(cutlass.Float32)
-    if fc1_enc != 1.0:
-        deq_scale = div_rn_f32(deq_scale, fc1_enc)
+    _dequant_e2m1_block(deq8, rounded.to(cutlass.Float32), fc1_enc, 4)
     for j in cutlass.range_constexpr(4):
-        av[j] = deq8[j] * deq_scale
+        av[j] = deq8[j]
 
 
 @cute.jit
