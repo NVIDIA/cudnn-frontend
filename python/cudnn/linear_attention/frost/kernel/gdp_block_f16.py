@@ -473,9 +473,9 @@ def pre_host(
     restart_tiles: I32,
     stream: cuda.CUstream,
 ) -> None:
-    frost_gdp_block_pre(heads, mX, mCu, mPos, mIdx, mConvW, mConvState, mALog, mDtBias, mQ, mK, mV, mG, mBeta, mState, mSafe, total, n_seqs, n_pool, run, tiles).launch(
-        grid=(tiles + restart_tiles, conv_channels(heads) // KEY_DIM + 1, 1), block=(PREP_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL
-    )
+    frost_gdp_block_pre(
+        heads, mX, mCu, mPos, mIdx, mConvW, mConvState, mALog, mDtBias, mQ, mK, mV, mG, mBeta, mState, mSafe, total, n_seqs, n_pool, run, tiles
+    ).launch(grid=(tiles + restart_tiles, conv_channels(heads) // KEY_DIM + 1, 1), block=(PREP_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL)
 
 
 @cute.jit
@@ -501,7 +501,23 @@ def post_host(
     )
 
 
-PRE_BUFFERS = ("x", "cu_seqlens", "positions", "state_indices", "conv_weight", "conv_state", "a_log", "dt_bias", "q", "k", "v", "gate", "beta", "state", "cu_safe")
+PRE_BUFFERS = (
+    "x",
+    "cu_seqlens",
+    "positions",
+    "state_indices",
+    "conv_weight",
+    "conv_state",
+    "a_log",
+    "dt_bias",
+    "q",
+    "k",
+    "v",
+    "gate",
+    "beta",
+    "state",
+    "cu_safe",
+)
 POST_BUFFERS = ("o", "x", "norm_weight", "out", "cu_safe", "positions", "state_indices", "conv_state")
 ALIGNED = ("x", "conv_weight", "conv_state", "q", "k", "v", "o", "norm_weight", "out", "state")
 FLAT = ("q", "k", "v", "gate", "beta", "o", "out", "conv_weight", "norm_weight")  # addressed by element: one compact run
