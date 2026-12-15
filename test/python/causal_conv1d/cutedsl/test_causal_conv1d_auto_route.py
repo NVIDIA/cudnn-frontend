@@ -4,7 +4,8 @@
 """Route properties of ``cudnn.ops.causal_conv1d(backend="auto")``.
 
 Dense calls without history prefer dense SE for inference and for
-non-deterministic training. Other inference prefers SE whenever SE admits the
+non-deterministic training, except where native's single-sequence streaming
+backward applies. Other inference prefers SE whenever SE admits the
 call. Other differentiable calls keep native's backward unless native declines;
 without history their forward comes from SE when SE admits it. Every routed
 result is checked against an independent reference, so a route change cannot
@@ -212,12 +213,12 @@ def test_dense_se_backward_realigns_an_offset_gradient(monkeypatch, dtype):
 
 
 def _dense_reference_gradients(x, weight, bias, dy):
-    reference = [t.detach().double().requires_grad_() for t in (x, weight, bias)]
+    reference = [None if t is None else t.detach().double().requires_grad_() for t in (x, weight, bias)]
     width = weight.shape[1]
     output = torch.nn.functional.conv1d(reference[0], reference[1].unsqueeze(1), reference[2], padding=width - 1, groups=x.shape[1])
     output = torch.nn.functional.silu(output[..., : x.shape[2]])
     output.backward(dy.double())
-    return output, [t.grad for t in reference]
+    return output, [t.grad for t in reference if t is not None]
 
 
 @pytest.mark.parametrize("case", ["bf16-channel-last", "fp16-channel-last", "bf16-ncw"])
@@ -251,6 +252,47 @@ def test_dense_training_runs_on_se_when_se_admits(case):
     torch.testing.assert_close(x.grad.double(), dx, atol=5e-2, rtol=5e-2)
     torch.testing.assert_close(weight.grad.double(), dweight, atol=2e-1, rtol=5e-2)
     torch.testing.assert_close(bias.grad.double(), dbias, atol=2e-1, rtol=5e-2)
+
+
+@pytest.mark.parametrize("case", ["one-long-sequence", "one-short-sequence", "one-long-sequence-with-bias", "two-long-sequences"])
+def test_dense_training_keeps_native_backward_where_native_streams(case):
+    """Native's single-sequence streaming backward outruns dense SE's; only those calls keep it, with SE's forward."""
+
+    from cudnn.ops import causal_conv1d
+
+    semantic = _semantic()
+    generator = torch.Generator(device="cuda").manual_seed(20261220)
+    channels = 512
+    batch = 2 if case == "two-long-sequences" else 1
+    tokens = 4096 if case == "one-short-sequence" else 8192
+    x = _channel_last(batch, channels, tokens, torch.bfloat16, generator).detach().requires_grad_()
+    weight = (torch.randn((channels, 4), device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25).requires_grad_()
+    bias = None
+    if case.endswith("with-bias"):
+        bias = (torch.randn((channels,), device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25).requires_grad_()
+    dy = _channel_last(batch, channels, tokens, torch.bfloat16, generator)
+    if not semantic._can_route_causal_conv1d_bulk(x, weight, bias, None, "silu") or not _se_dense_qualified(x, weight, bias):
+        pytest.skip("this property needs both the native route and dense SE on this GPU")
+    previous = torch.are_deterministic_algorithms_enabled()
+    torch.use_deterministic_algorithms(False)
+    try:
+        output = causal_conv1d(x, weight, bias, "silu")
+        route = _route()
+        gradients = torch.autograd.grad(output, [t for t in (x, weight, bias) if t is not None], dy)
+    finally:
+        torch.use_deterministic_algorithms(previous)
+
+    if case == "one-long-sequence":
+        assert route == "se-forward-native-backward"
+        backend = semantic._get_causal_conv1d_training_backend(x.transpose(1, 2), weight, bias, None, None, False, False)
+        assert backend.backward_backend.schedule in ("v2-cpasync", "v4-stream")
+    else:
+        assert route == "se"
+    expected, expected_gradients = _dense_reference_gradients(x, weight, bias, dy)
+    torch.testing.assert_close(output.double(), expected, atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(gradients[0].double(), expected_gradients[0], atol=5e-2, rtol=5e-2)
+    for actual, reference in zip(gradients[1:], expected_gradients[1:]):
+        torch.testing.assert_close(actual.double(), reference, atol=2e-1, rtol=5e-2)
 
 
 def _training_run(x, weight, cu_seqlens, dy):

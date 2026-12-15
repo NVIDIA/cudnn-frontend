@@ -863,6 +863,20 @@ def _try_causal_conv1d_se(
     return result
 
 
+def _native_streams_backward(x: Tensor, weight: Tensor, bias: Optional[Tensor], activation: str) -> bool:
+    """Whether a dense stateless differentiable call would get native's single-sequence streaming backward.
+
+    That schedule outruns the dense SE backward, so such a call keeps native's backward with SE's forward.
+    """
+
+    if not _can_route_causal_conv1d_bulk(x, weight, bias, None, activation):
+        return False
+    from cudnn.causal_conv1d_bulk_sm100.backward import streams_single_sequence
+
+    batch, channels, tokens = x.shape
+    return streams_single_sequence(packed=False, batch_size=batch, sequence_length=tokens, n_channels=channels, has_bias=bias is not None, has_state=False)
+
+
 def _se_forward_for_native_backward(x: Tensor, weight: Tensor, bias: Optional[Tensor], activation: str, cu_seqlens: Optional[Tensor]):
     """SE's output for a stateless call whose backward native runs, or None when SE declines.
 
@@ -981,7 +995,8 @@ def causal_conv1d(
         stateful = initial_states is not None or return_final_states or final_states_out is not None
         training = _causal_conv1d_requires_grad(x, weight, bias, initial_states)
         # The dense SE tiled backward reduces parameter gradients with atomics.
-        if cu_seqlens is None and not stateful and not (training and torch.are_deterministic_algorithms_enabled()):
+        dense_se_trains = not (training and torch.are_deterministic_algorithms_enabled())
+        if cu_seqlens is None and not stateful and dense_se_trains and not (training and _native_streams_backward(x, weight, bias, normalized_activation)):
             result = _try_causal_conv1d_se_dense(x, weight, bias, normalized_activation)
             if result is not None:
                 return result
