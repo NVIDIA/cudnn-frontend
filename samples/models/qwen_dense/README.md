@@ -1421,6 +1421,23 @@ The drafter keeps the bf16 copies of its five weights on these rows too: the cha
 reference of the checks multiply on them. And `--stack native` or `fe-entries` on another GPU class than compute
 capability 10.0 runs every block of a pass on its chain, as before.
 
+What ran with these rows (2026-12-15; compute capability 10.0, 148 SMs; a shared GPU: correctness only; PyTorch
+2.14.0, CuTe DSL 4.8.0, `native` with FlashInfer 0.7.2.post1). The default run with draft tokens (`--draft-tokens 5`)
+on `native` and on `fe-entries`: the ids hash was the plain run's (`11bfb9f9bcf5`), and over the 10 steps of the run
+the four blocks were inside their bands -- the multiply at most 1.00 bf16 unit from the reference multiply in 375
+calls; of the codes the other three wrote (1,228,800 by the pair of norms, as many by the two norm + quantise calls,
+737,280 by the gate) at most one per block was the other value's, inside the margin, and every row scale was the
+nearest values'. The kernel check held 70 launches of a traced step on exact rows on `native` and 65 on `fe-entries`.
+The cell of one draft pass on drawn operands passed at 6 and at 32 rows, and at 160 rows with the multiplies on their
+chain. On the 27B checkpoint the nine calls were held to their reference blocks in two ways. The run's own checks
+judged the four blocks on the checkpoint's weights: inside their bands on both stacks, the multiply at most 1.00
+bf16 unit in 195 calls. And each stack answered one request twice, at three drafted tokens a step with a draft list
+of 65,536 ids: once on the kernel rows, once with the four blocks selected on their reference blocks
+(`--provider draft.<block>=<key>`). On `native` the two runs wrote the same 230 tokens and kept 2.48 tokens per step
+in 93 steps on the kernel rows, 2.46 in 94 steps without them; on `fe-entries` the same 254 tokens, 2.72 per step in
+93 steps both times. The two runs of a pair are not the same arithmetic in the drafter: the counts their steps kept
+are not the same list on either stack, only close in the mean. No rate was read: the GPU was shared.
+
 **What is not here.** The drafter's draft pass is reached from the library
 (`QwenDenseDrafter.body`, `propose`, `draft`): every block of it has a reference chain in every stack, and its embedding
 lookup is PyTorch's gather. A session that is handed the drafter runs its passes (`Session.speculate`, in the next
