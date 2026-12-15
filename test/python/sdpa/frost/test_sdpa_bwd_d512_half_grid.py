@@ -159,22 +159,25 @@ def test_thd_grid_product_numerics_and_replay(monkeypatch, twin, dtype, hkv):
         tensor.fill_(float("nan"))
     case.workspace.fill_(0xBD)
     capture = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(capture):
-        case.graph.execute(case.vp, case.workspace)
-    capture.replay()
-    torch.cuda.synchronize()
-    helper._check(case, dq, dk, dv)
-    assert_bitwise(snapshot(outputs), expected)
-    # Changed upstream gradients must be consumed by the retained capture.
-    case.do.neg_()
-    for tensor in (dq, dk, dv):
-        tensor.fill_(float("nan"))
-    capture.replay()
-    torch.cuda.synchronize()
-    helper._check(case, dq, dk, dv)
-    for name, actual in snapshot(outputs).items():
-        original = expected[name]
-        assert not torch.equal(actual.view(torch.int16), original.view(torch.int16))
+    try:
+        with torch.cuda.graph(capture):
+            case.graph.execute(case.vp, case.workspace)
+        capture.replay()
+        torch.cuda.synchronize()
+        helper._check(case, dq, dk, dv)
+        assert_bitwise(snapshot(outputs), expected)
+        # Changed upstream gradients must be consumed by the retained capture.
+        case.do.neg_()
+        for tensor in (dq, dk, dv):
+            tensor.fill_(float("nan"))
+        capture.replay()
+        torch.cuda.synchronize()
+        helper._check(case, dq, dk, dv)
+        for name, actual in snapshot(outputs).items():
+            original = expected[name]
+            assert not torch.equal(actual.view(torch.int16), original.view(torch.int16))
+    finally:
+        capture.reset()
     # Removing empty neighbors changes the chunk from 128 to 256. Preserve
     # packed data and the original upstream gradients, then compare all outputs.
     compact, cq, ck, cv = helper._run_graph([2, 3, 2], [2, 3, 2], h=256, hkv=hkv, d=264, dtype=dtype, poison=True)

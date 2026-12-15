@@ -188,9 +188,15 @@ compiles its own kernel on first use.
 BF16 width-four SiLU with channel-last storage and a channel count divisible
 by eight is the tuned dense configuration. It is also admitted on SM107 and
 prepares a contiguous `[4, channels]` filter for forward, saved for backward.
-Broadcast output gradients are materialized at the allocating
-autograd boundary. Dense initial/final history is not supported by this route;
-use an equivalent packed call when history is needed.
+Dense backward copies a broadcast output gradient, or one that starts off a
+16-byte boundary, at the allocating autograd boundary. Dense initial/final
+history is not supported by this route; use an equivalent packed call when
+history is needed.
+
+Packed backward with contiguous tokens copies a broadcast, column-major, or
+misaligned output gradient into row-major storage once, so the gradient's layout
+changes neither the schedule nor the gradient bits. Strided tokens read the
+gradient in place.
 
 For contiguous BF16, width-four SiLU packed backward on SM100/SM103/SM107, the persistent
 schedule is selected at 8192 or more tokens and 768 or 2048 channels, with no
@@ -221,8 +227,9 @@ validated guarantees and the test coverage report for hardware-specific results.
 
 Dense calls also require legal CUDA launch geometry: batch and the selected
 forward token-tile count must each fit 65535, and channels must leave room for
-signed int32 tile arithmetic. Unsupported geometry raises before compilation;
-packed offsets avoid the dense batch-grid limit.
+signed int32 tile arithmetic. A call that requires gradients must also fit the
+tiled backward's 32-token tiles within 65535. Unsupported geometry raises before
+compilation; packed offsets avoid the dense batch-grid limit.
 
 The backward schedule sizes persistent work from the current CUDA stream's
 SM resource count. A green-context stream therefore uses its partition's

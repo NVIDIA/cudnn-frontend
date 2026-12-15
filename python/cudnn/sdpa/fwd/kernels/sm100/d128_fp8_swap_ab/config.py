@@ -64,8 +64,8 @@ def make_cfg_d128_fp8_decode(params: TemplateParams) -> Tuple[CfgD128Fp8Decode, 
         (not params.dual_kv_stream, "dual_kv_stream selects the prefill pipeline"),
         (params.decode_q_tile == 16, "a 16-column MMA tile is required"),
         (getattr(params, "decode_head_dim", 0) == 128, "a physical D128 envelope is required"),
-        (getattr(params, "decode_live_columns", 0) == 8, "eight live softmax columns are required"),
-        (not params.pack_gqa or params.qh_per_kh <= 8, "the full packed head group must fit eight columns"),
+        (getattr(params, "decode_live_columns", 0) in (8, 16), "eight or sixteen live softmax columns are required"),
+        (not params.pack_gqa or params.qh_per_kh <= getattr(params, "decode_live_columns", 0), "the full packed head group must fit the live columns"),
     )
     for ok, message in checks:
         if not ok:

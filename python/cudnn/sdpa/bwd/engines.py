@@ -450,6 +450,9 @@ class Capabilities:
     delegated: frozenset[str] = frozenset()
     # cc codes outside [sm_lo, sm_hi] the row also serves (Thor on the SM100-line rows, cc 8.6 / 8.9 on the SM80 row).
     sm_extra: frozenset[int] = frozenset()
+    # A ``bias`` row that reads the bias through its declared strides: ``(1|B, 1|H_q, S_q, S_kv)``, a stride-0 batch /
+    # head / query axis broadcasting.  False = the compact ``(1|B, H_q, S_q, S_kv)`` bias.
+    bias_strided: bool = False
 
     def __post_init__(self) -> None:
         """Single normalization layer: legacy mask flags -> canonical band set."""
@@ -546,6 +549,11 @@ def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", r
     if cutedsl_too_old(version):
         want = ".".join(str(v) for v in CUTEDSL_MIN_VERSION)
         return f"requires nvidia-cutlass-dsl >= {want}; found {version[1]}"
+    from cudnn.frost.device import dsl_target_error
+
+    target_error = dsl_target_error()
+    if target_error is not None:
+        return target_error
     # AGENTS.md Rule 7, the ARCH half (fwd/engines.py has the same line): the floor (4.7.0) is below what the Rubin rows need
     # (a DSL that knows sm_107a, >= 4.8.0).  Said HERE so a cc 10.7 box on a 4.7.x DSL gets a typed decline at eligibility
     # instead of `KeyError: 'sm_107a'` out of Arch.from_string inside the template compile, after the plan is already ranked --
@@ -790,6 +798,15 @@ def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", r
         if bias_like_t is None:
             continue
         dim = tuple(bias_like_t.get_dim())
+        if capabilities.bias_strided and label == "bias":
+            stride = tuple(bias_like_t.get_stride())
+            if len(dim) != 4 or dim[0] not in (1, facts.b) or dim[1] not in (1, facts.h_q) or dim[2:] != (facts.s_q, facts.s_kv):
+                return f"bias must be (1|B, 1|H_q, S_q, S_kv) = (1|{facts.b}, 1|{facts.h_q}, {facts.s_q}, {facts.s_kv}); got {dim}"
+            if any(st < 0 for st in stride) or (facts.s_kv > 1 and stride[3] == 0):
+                return f"bias strides must be non-negative with a stepping key axis; got {stride}"
+            if bias_like_t.get_data_type() not in (facts.dtype, cudnn.data_type.FLOAT):
+                return f"bias must be fp32 or match the io dtype {facts.dtype}; got {bias_like_t.get_data_type()}"
+            continue
         if dim not in ((1, facts.h_q, facts.s_q, facts.s_kv), (facts.b, facts.h_q, facts.s_q, facts.s_kv)):
             return f"{label} must be (1|B, H_q, S_q, S_kv) = (1|{facts.b}, {facts.h_q}, {facts.s_q}, {facts.s_kv}); got {dim}"
         expect_bias_stride = (facts.h_q * facts.s_q * facts.s_kv, facts.s_q * facts.s_kv, facts.s_kv, 1)
@@ -926,7 +943,10 @@ def build(spec: EngineSpec, graph, knobs: Optional[SdpaBwdKnobs] = None):
     facts, reason = analyze_for(spec, graph, knobs)
     if reason is not None:
         raise ValueError(reason)
-    return spec.lower(spec, facts, knobs)
+    from cudnn._experimental_warnings import lowering_graph_plan
+
+    with lowering_graph_plan():
+        return spec.lower(spec, facts, knobs)
 
 
 def _thd_ctor_facts(facts: "ga.SdpaGraphFacts", stats_geom) -> dict:
@@ -1630,6 +1650,7 @@ def lower_dsl_bwd_mxfp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested:
         sf_dO=facts.sf_dO_t,
         sf_dO_T=facts.sf_dO_T_t,
         **amaxes,
+        attn_scale=facts.scale_t,
         **{"ragged_" + port: ro for port, (ro, _, _) in ragged.items()},
     )
 
@@ -1639,7 +1660,7 @@ def lower_dsl_bwd_mxfp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested:
     return SimpleNamespace(
         binding=binding,
         workspace_bytes=total_workspace_bytes,
-        prepared=PreparedBwdLaunch(api._prepared, binding),
+        prepared=PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale),
         default_stream=lambda: _cuda_driver().CUstream(torch.cuda.current_stream(api.q_desc.device).cuda_stream),
     )
 
@@ -1716,6 +1737,13 @@ def _sm100_mxfp8_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Op
         return "the mxfp8 row serves a sliding window while every query row keeps a key (S_q <= S_kv + left offset)"
     if facts.d_qk != 256 and facts.scale is not None and not (math.isfinite(facts.scale) and facts.scale > 0):
         return "the mxfp8 kernel pair (D_QK 64, 128, 192) requires a finite positive attn_scale"
+    return _d256_mxfp8_scale_mismatch(facts)
+
+
+def _d256_mxfp8_scale_mismatch(facts: "ga.SdpaGraphFacts") -> Optional[str]:
+    """The D256 MXFP8 kernels fold attn_scale * log2(e) into an FP32 exponent multiplier (a runtime scale is checked at execute)."""
+    if facts.d_qk == 256 and facts.scale is not None and not ga.attn_scale_in_range(facts.scale):
+        return "the D256 mxfp8 backward requires attn_scale and attn_scale * log2(e) finite in FP32"
     return None
 
 
@@ -1786,7 +1814,14 @@ def _sm100_d256_mxfp8_spec() -> EngineSpec:
     from .kernels.sm100.d256_mxfp8.host import lower
 
     lower_impl = partial(lower_dsl_bwd_mxfp8, api_type=_SM100_MXFP8)
-    return explicit_engine(_sm100_mxfp8_spec(), _sm100_q.D256_MXFP8, partial(lower, lower_impl=lower_impl), d=frozenset({256}))
+    # The runtime attn_scale (a pass-by-value FP32 scalar read at every execute): the backend has no D256 MXFP8 backward.
+    return explicit_engine(
+        _sm100_mxfp8_spec(),
+        _sm100_q.D256_MXFP8,
+        partial(lower, lower_impl=lower_impl),
+        d=frozenset({256}),
+        dynamic_scale=frozenset({(10, 0), (10, 3)}),
+    )
 
 
 def _sm107_spec() -> EngineSpec:
@@ -2162,8 +2197,9 @@ def _sm107_mxfp8_spec() -> EngineSpec:
         name="sdpa_bwd_sm107_mxfp8",
         capabilities=Capabilities(
             implementation="sdpa_bwd_sm107_mxfp8",
-            declaration_check=_sm107_chunk_launch_mismatch,
+            declaration_check=_sm107_mxfp8_mismatch,
             zero_scale=True,
+            dynamic_scale=frozenset({(10, 7)}),  # the runtime attn_scale: the backend has no D256 MXFP8 backward on cc 10.7
             sm_lo=_RUBIN[0],
             sm_hi=_RUBIN[1],
             d=frozenset({256}),
@@ -2210,6 +2246,10 @@ def _d192_accumulation_serves(facts: "ga.SdpaGraphFacts", ccs=None, deterministi
         and facts.device_cc is not None
         and tuple(facts.device_cc) in ccs
     )
+
+
+def _sm107_mxfp8_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
+    return _sm107_chunk_launch_mismatch(facts, version) or _d256_mxfp8_scale_mismatch(facts)
 
 
 def _sm107_chunk_launch_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
@@ -2273,13 +2313,11 @@ def _d192_dense_bounds_mismatch(facts: "ga.SdpaGraphFacts", version, *, input_by
 
 
 def _sm100_d256_head_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
-    """The native pairs, plus dense head pairs below (256, 256) that compute on its geometry (``_sm100_d256_envelope``)."""
+    """The native pairs, plus the head pairs below (256, 256) that compute on its geometry (``_sm100_d256_envelope``)."""
     if _native_d256_head_mismatch(facts, version) is None:
         return None
     if not _sm100_d256_envelope(facts.d_qk, facts.d_v):
-        return "D256 backward serves (192, 128), and D_V in {192, 256} with D_V <= D_QK <= 256 and D_QK a multiple of 8"
-    if facts.thd:
-        return "the D256 head-pair envelope is dense BSHD only; THD serves the exact (256, 256) and (192, 128) pairs"
+        return "D256 backward serves D_V <= D_QK <= 256 in multiples of 8"
     return None
 
 
@@ -2316,12 +2354,15 @@ def _sm100_d256_spec() -> EngineSpec:
 
     Packed THD accepts independent per-port physical origins and both packed Stats layouts, with declared token capacities.
     Exact ``d_qk == d_v == 256``, plus dense and THD ``(d_qk, d_v) == (192, 128)`` through native 192/128 stage-2 geometry,
-    plus dense BSHD pairs with ``d_v`` in {192, 256} and ``d_v <= d_qk <= 256`` (``d_qk`` a multiple of 8) on the (256, 256)
-    geometry (``_sm100_d256_envelope``).
+    plus every other dense or THD pair with ``d_v <= d_qk <= 256`` (both multiples of 8) on the (256, 256) geometry
+    (``_sm100_d256_envelope``); such a pair lists after the rows native to it (``heuristics._lists_last``).
     Tensor maps retain each operand's actual width; delta and GQA fold use the value width. Any S_q / S_kv (padded to 128 / 256 and masked), dense, top-left and bottom-right causal,
-    sliding window (left), MHA / GQA / MQA, BSHD-physical io, contiguous fp32 Stats, bf16 / fp16.  Declined, each asserted
-    by a test (``test_sdpa_bwd_d256_sm100.py``): dense padding masks, sink / dSink, bias / dBias, right-band widening,
-    decode shapes and ``dense_flex``. Dense and THD deterministic requests use the same fixed-order chain.  ``sm_hi = 106``: 107+ is the native Rubin
+    sliding window (left), MHA / GQA / MQA, contiguous fp32 Stats, bf16 / fp16.  Dense io takes any nonoverlapping B/H/S
+    stride order with 16-byte pitches (``dense_flex``), port by port; packed THD io stays BSHD rows.  A dense additive
+    bias ``(1|B, 1|H_q, S_q, S_kv)`` in the io dtype or fp32 is read through its declared strides (``bias_strided``): one
+    value per key row when the query axis broadcasts, one per cell otherwise.  Declined, each
+    asserted by a test (``test_sdpa_bwd_d256_sm100.py``): dense padding masks, sink / dSink, dBias, right-band
+    widening and decode shapes. Dense and THD deterministic requests use the same fixed-order chain.  ``sm_hi = 106``: 107+ is the native Rubin
     row's.  The native competitor on this box is cuDNN backend ENGINE 5 (``eng5_k14=3_k24=2_k27=0_k38=0_k40=3_k41=2``, the
     FORT flash_bprop 128x128x256 cga2x1x1 chain) -- opt_in, and every test / benchmark pins the FROST plan by name.
     """
@@ -2333,7 +2374,7 @@ def _sm100_d256_spec() -> EngineSpec:
             sm_lo=100,
             sm_hi=106,
             sm_extra=frozenset({_THOR}),
-            d=frozenset({128, *range(192, 257, 8)}),
+            d=frozenset(range(8, 257, 8)),
             dqk_ge_dv=True,
             declaration_check=_sm100_d256_launch_mismatch,
             d_envelope=False,
@@ -2347,7 +2388,9 @@ def _sm100_d256_spec() -> EngineSpec:
             thd_declared_totals=True,
             thd_ragged_offsets=True,
             decode=False,  # prefill body: a 128-row q tile per iteration
-            layouts=frozenset({"bshd"}),
+            layouts=frozenset({"bshd", "dense_flex"}),
+            bias=True,
+            bias_strided=True,
         ),
         lower=partial(lower_dsl_bwd, api_type=_SM100_D256),
     )
@@ -2648,12 +2691,14 @@ def _sm100_d128_pair_spec() -> EngineSpec:
     )
 
 
-_SM90_HEAD_PAIRS = ((64, 64), (128, 128), (192, 128))
+_SM90_HEAD_PAIRS = ((64, 64), (128, 128), (192, 128), (256, 256))
 
 
 def _sm90_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
-    """The Hopper chain serves dense compact-BSHD half-precision graphs: unmasked or causal in either alignment, MHA or an integral head ratio."""
-    from .d128_contract import validate_dense_bounds, validate_relay_launch
+    """The Hopper chain serves dense half-precision graphs: unmasked or causal in either alignment, MHA or an integral head ratio."""
+    from cudnn.sdpa.layout import tma_dense_layout_ok
+
+    from .d128_contract import validate_dense_bounds, validate_relay_launch, validate_signed_scale
 
     if (facts.d_qk, facts.d_v) not in _SM90_HEAD_PAIRS:
         return f"the SM90 backward chain serves (D_QK, D_V) in {_SM90_HEAD_PAIRS}; graph has ({facts.d_qk}, {facts.d_v})"
@@ -2667,12 +2712,13 @@ def _sm90_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[
         return "the SM90 backward chain serves graphs without bias, sinks or dropout"
     if facts.h_kv <= 0 or facts.h_q % facts.h_kv:
         return "the SM90 backward chain requires an integral head ratio"
+    for name, dim, stride in facts.port_layouts:
+        if not tma_dense_layout_ok(dim, stride):
+            return f"the SM90 backward chain needs 16-byte outer pitches on {name}; got stride {tuple(stride)}"
     if version is None or cutedsl_too_old(version, floor=(4, 8, 0)):
         return f"the SM90 backward chain requires nvidia-cutlass-dsl >= 4.8.0; found {version}"
-    scale = facts.d_qk**-0.5 if facts.scale is None else facts.scale
-    if not (scale > 0 and scale < float("inf")):
-        return "the SM90 backward chain requires a positive finite attn_scale"
     try:
+        validate_signed_scale(facts.d_qk**-0.5 if facts.scale is None else facts.scale)
         validate_dense_bounds(facts.b, facts.h_q, facts.s_q, facts.s_kv, None)
         validate_relay_launch(facts.b, facts.h_q)
     except ValueError as error:
@@ -2683,21 +2729,27 @@ def _sm90_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[
 def _sm90_spec() -> EngineSpec:
     """Hopper dense d64 / d128 / d192x128 backward: the key-owner kernel with the ordered dQ relay (cc 9.0 only).
 
-    Every request runs the same ordered chain, so the row claims ``deterministic`` for free; the row is opt-in
-    (``EngineSlot.opt_in``).
+    A deterministic request compiles the relay that orders the dQ adds per query tile; the default request adds them as
+    staged. Offered by default behind the backend (``heuristics.TRAIL_ONLY_ROWS``).
     """
     return EngineSpec(
         name="sdpa_bwd_sm90",
         capabilities=Capabilities(
             sm_lo=90,
             sm_hi=90,
-            d=frozenset({64, 128, 192}),
+            d=frozenset({64, 128, 192, 256}),
             dqk_ge_dv=True,
             causal=True,
             bottom_right=True,
             deterministic=True,
-            compact_bshd=True,
+            # Q/K/V/O/dO and the gradients in any B/H/S stride order with 16-byte pitches: TransformerEngine's packed
+            # bs3hd / sb3hd / bs2hd views. The tensor maps take each port's strides; interleaved gradients share no address.
+            layouts=frozenset({"bshd", "dense_flex"}),
             gqa=True,
+            # Masks select after the exponential, so any finite scale (zero and negative included) is served; it is a launch
+            # argument of the compiled chain, so a pass-by-value tensor scale is read at execute.
+            zero_scale=True,
+            dynamic_scale=frozenset({(9, 0)}),
             declaration_check=_sm90_declaration_mismatch,
         ),
         lower=partial(lower_dsl_bwd, api_type=_SM90),
@@ -2705,6 +2757,10 @@ def _sm90_spec() -> EngineSpec:
 
 
 def _sm100_d128_fp8_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
+    if facts.thd:
+        from .prepared_sm100_d128_fp8 import thd_declaration_error
+
+        return thd_declaration_error(facts.device_cc, facts.d_qk, facts.window_left, facts.causal, facts.dtype_o == cudnn.data_type.FP8_E4M3)
     if facts.window_left is not None and facts.d_qk != 64:
         return "the fp8 d128 row serves a sliding window at d64 only"
     on_pair = _sm100_q.d128_fp8_on_pair(facts.d_qk, facts.window_left, facts.deterministic)
@@ -2731,6 +2787,10 @@ def _sm100_d128_fp8_spec() -> EngineSpec:
             causal=True,
             swa=True,
             compact_bshd=True,
+            # Packed THD runs on the pair only (the accumulation body narrows it away).
+            thd=True,
+            thd_declared_totals=True,
+            thd_ragged_offsets=True,
             layouts=frozenset({"bshd"}),
             deterministic=True,  # the pair only: the accumulation body declines it
             declaration_check=_sm100_d128_fp8_declaration_mismatch,
@@ -2742,8 +2802,9 @@ def _sm100_d128_fp8_spec() -> EngineSpec:
 
 
 def _sm100_d128_fp8_pair_spec() -> EngineSpec:
-    """The D128 FP8 row's unwindowed D128 graphs, and every deterministic one (D64 and windowed included), on the FP8
-    dK/dV + dQ pair; each kernel owns its output tiles and the amax folds are maxima, so a deterministic request is served."""
+    """The D128 FP8 row's unwindowed D128 graphs, every deterministic one (D64 and windowed included) and every packed THD
+    one, on the FP8 dK/dV + dQ pair; each kernel owns its output tiles and the amax folds are maxima, so a deterministic
+    request is served."""
     from .kernels.sm100.fp8_pair.host import lower
 
     lower_impl = partial(lower_dsl_bwd_fp8, api_type=_SM100_D128_FP8)
@@ -2755,7 +2816,15 @@ def _sm100_d128_fp8_accumulation_spec() -> EngineSpec:
     from .kernels.sm100.d128_fp8_accumulation.host import lower
 
     lower_impl = partial(lower_dsl_bwd_fp8, api_type=_SM100_D128_FP8)
-    return explicit_engine(_sm100_d128_fp8_spec(), _sm100_q.D128_FP8_ACCUMULATION, partial(lower, lower_impl=lower_impl), deterministic=False)
+    return explicit_engine(
+        _sm100_d128_fp8_spec(),
+        _sm100_q.D128_FP8_ACCUMULATION,
+        partial(lower, lower_impl=lower_impl),
+        deterministic=False,
+        thd=False,
+        thd_declared_totals=False,
+        thd_ragged_offsets=False,
+    )
 
 
 def _sm100_d192_half_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
@@ -2765,7 +2834,7 @@ def _sm100_d192_half_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[s
     import re
 
     from .d128_contract import ACCUMULATION_CCS, validate_accumulation_scale
-    from cudnn.sdpa.bwd.kernels.sm100.d192_f16_accum.thd_contract import validate_bounds, validate_stats_span
+    from .d128_thd_contract import validate_bounds, validate_stats_span
 
     if (facts.d_qk, facts.d_v) != (192, 128) or facts.h_q != facts.h_kv:
         return "d192 THD requires MHA with exact (192, 128) head dimensions"
@@ -2782,7 +2851,7 @@ def _sm100_d192_half_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[s
         validate_accumulation_scale(192**-0.5 if facts.scale is None else facts.scale)
         if tq is None or tk is None:
             return "d192 THD requires positive declared packed capacities"
-        validate_bounds(b, h, sq, sk, min(b * sq, tq), min(b * sk, tk), tq, tk)
+        validate_bounds(b, h, sq, sk, min(b * sq, tq), min(b * sk, tk), tq, tk, 192, 192)
     except ValueError as error:
         return str(error)
     if facts.stats_t is not None and tuple(facts.stats_t.get_dim()) == (b, h, sq, 1):

@@ -5,7 +5,7 @@
 from collections.abc import Mapping
 from enum import Enum
 from types import MappingProxyType, SimpleNamespace
-from typing import Any, Literal, Optional, Tuple, Type
+from typing import Any, Literal, Optional, Tuple, Type, Union
 
 import cuda.bindings.driver as cuda
 
@@ -60,6 +60,8 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
     token_src_metadata_local_region = "rubin.dglu_mxfp8.mega.token_src_metadata_local"
     fc1_preact_region = "rubin.dglu_mxfp8.mega.fc1_preact"
     grad_y2_sizes_region = "rubin.dglu_mxfp8.mega.grad_y2_expert_token_sizes"
+    # token_back_mode None: the local grad_x row pool (CombinePush.row_layout)
+    combine_row_pool_region = "rubin.dglu_mxfp8.mega.combine_row_pool"
     grad_y2_previous_sizes_region = "rubin.dglu_mxfp8.mega.grad_y2_previous_expert_token_sizes"
     weight_descriptor_region = "rubin.dglu_mxfp8.mega.weight_descriptors"
 
@@ -98,7 +100,8 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
             "sf_vec_size": int,
             "launch_cluster_count": int,
             "drop_on_overflow": bool,
-            "token_back_mode": str,
+            # None: no combine in this kernel
+            "token_back_mode": Optional[str],
             "epi_flag_batch": tuple,
             "flag_batch": int,
             "token_in_async_flags": OptionalRequirement(bool),
@@ -122,6 +125,7 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
             "weight_storage_mode": OptionalRequirement(str),
             "input_dedup_mode": OptionalRequirement(str),
             "dfc1_m_group": OptionalRequirement(int),
+            "gate_up_interleaved": OptionalRequirement(bool),
         }
 
     def name(self) -> str:
@@ -147,6 +151,7 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
             f"scaledcvt{int(self.use_scaled_cvt)}_"
             f"preactarg1_"
             f"weight{self.weight_storage_mode}"
+            + ("" if self.gate_up_interleaved else "_gusplit")
             + ("_cleary2tail1" if self.clear_grad_y2_stale_tail else "")
             + (f"_dfc1mg{self.dfc1_m_group}" if self.dfc1_m_group != 1 else "")
             + ("_inputdedup_rank_batched_rows" if self.token_comm.input_dedup_mode != "off" else "")
@@ -154,6 +159,7 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
                if (self.token_padding_block, self.sf_padding_block) != (128, 128) else "")
             + (f"_cluster{self.cluster_shape_mn[0]}x{self.cluster_shape_mn[1]}"
                if tuple(self.cluster_shape_mn) != (2, 1) else "")
+            + ("_notb" if self.token_back_mode is None else "")
         )
 
     def aot_compile(self, out_path: Optional[str] = None, **_compile_kwargs):
@@ -350,7 +356,13 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
             mma_tiler_mnk=resolved["mma_tiler_mnk"],
             use_2cta_instrs=resolved["use_2cta_instrs"],
         ))
-        resolved["epi_flag_batch"] = tuple(resolved["epi_flag_batch"]) if resolved["epi_flag_batch"] is not None else (1, 1)
+        epi = resolved["epi_flag_batch"]
+        if resolved["token_back_mode"] is None:
+            # no token-back: only the fc1 batch applies
+            fc1 = 1 if epi is None else epi if isinstance(epi, int) else tuple(epi)[0]
+            resolved["epi_flag_batch"] = (fc1, None)
+        else:
+            resolved["epi_flag_batch"] = tuple(epi) if epi is not None else (1, 1)
 
         if type(resolved["token_in_async_flags"]) is not bool:
             raise TypeError("token_in_async_flags must be bool")
@@ -406,8 +418,8 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
         launch_cluster_count: int,
         drop_on_overflow: bool,
         data_token_capacity: Optional[int] = None,
-        token_back_mode: Literal["epi_warps", "standalone_warps", "reuse_dispatch_warps"] = "epi_warps",
-        epi_flag_batch: Optional[Tuple[int, int]] = _UNSPECIFIED,
+        token_back_mode: Optional[Literal["epi_warps", "standalone_warps", "reuse_dispatch_warps"]] = "epi_warps",
+        epi_flag_batch: Union[int, Tuple[int, Optional[int]], None] = _UNSPECIFIED,
         flag_batch: int = 1,
         token_in_transfer_warp_count: int = 4,
         combine_format: Optional[CombineFormat] = None,
@@ -429,6 +441,7 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
         input_dedup_mode: str = _UNSPECIFIED,
         dfc1_m_group: int = _UNSPECIFIED,
         token_in_async_flags: bool = _UNSPECIFIED,
+        gate_up_interleaved: bool = True,
     ) -> "Sm107MegaMoEMxfp8DgluKernel":
         """Build the ``(ProblemDesc, ImplDesc)`` pair from the legacy flat signature."""
         if static_expert_shape is None:
@@ -495,6 +508,8 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
                 "weight_storage_mode": weight_storage_mode,
                 "input_dedup_mode": input_dedup_mode,
                 "dfc1_m_group": dfc1_m_group,
+                # Present only for the non-interleaved gate/up layout (absent == interleaved).
+                **({"gate_up_interleaved": False} if not gate_up_interleaved else {}),
             }
         )
         return cls(problem_desc, impl_desc)
@@ -556,13 +571,14 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
         self.enable_grad_y2_col_quant = impl_desc["enable_grad_y2_col_quant"]
         # Retired rows must be cleared when a captured graph receives fewer tokens.
         self.clear_grad_y2_stale_tail = self.enable_grad_y2_col_quant
+        # token_back_mode None: rows go to combine_row_pool_region; no token-back warps, landing or TopkReduce
         weight_storage_mode = impl_desc.get("weight_storage_mode") or "contiguous"
 
         if hidden != static_expert_shape[2]:
             raise ValueError(f"hidden ({hidden}) must equal static_expert_shape[2] ({static_expert_shape[2]}).")
-        token_back_by_dispatch = token_back_mode != "epi_warps"
+        token_back_by_dispatch = token_back_mode in ("standalone_warps", "reuse_dispatch_warps")
         combine_format = CombineFormat.parse("bf16" if combine_format is None else str(combine_format))
-        if token_back_mode not in ("epi_warps", "standalone_warps", "reuse_dispatch_warps"):
+        if token_back_mode not in ("epi_warps", "standalone_warps", "reuse_dispatch_warps", None):
             raise ValueError(f"unsupported token_back_mode={token_back_mode!r}.")
         if type(token_in_transfer_warp_count) is not int or not 1 <= token_in_transfer_warp_count <= 32:
             raise ValueError("token_in_transfer_warp_count must be an integer in [1, 32]")
@@ -600,6 +616,7 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
             act_func=act_func,
             gate_up_clamp=gate_up_clamp,
             weight_storage_mode=weight_storage_mode,
+            gate_up_interleaved=impl_desc.get("gate_up_interleaved") is not False,
         )
 
         # --- Warp topology (realigned for next's TokenCommDeterministic). ---
@@ -615,13 +632,7 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
             range(8, 8 + self.token_in_transfer_warp_count)
         )
         self.token_back_mode = token_back_mode
-        # Thread token_back_by_dispatch to the FC12 base (it hardcodes False) so the
-        # epilogue, built later in _setup_attributes(), fires the fc2_done counter for
-        # the standalone / reuse_dispatch token-back warps.  Without this the dedicated
-        # token-back warps spin forever on fc2_done < target and the block-wide
-        # sync_threads() in kernel_tail deadlocks. epi_warps peer-writes grad_x;
-        # quantized combine still uses the communication path to return SFs.
-        self.token_back_by_dispatch = token_back_by_dispatch
+        # read by the epilogue: token-back warps wait on its fc2_done counter
         self.token_back_standalone = token_back_by_dispatch and token_back_mode == "standalone_warps"
         self.token_back_warp_id = (
             tuple(
@@ -694,7 +705,11 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
         # Training always reduces top-k in the separate deterministic TopkReduce kernel;
         # the attribute is part of the kernel interface.
         self.reduce_topk_in_kernel = False
-        self.token_back_schedule_mode = load_balance_mode if load_balance_mode == "atomic_counter" else "static"
+        # token-back row claiming follows the dgrad's load balancing; None without token-back
+        self.token_back_schedule_mode = (
+            None if self.token_back_mode is None
+            else load_balance_mode if load_balance_mode == "atomic_counter" else "static"
+        )
 
         # --- next Router-push token communication component. ---
         # dGLU dispatches raw grad_out tokens + the per-token routing prob (topk score)
@@ -745,6 +760,10 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
         self.token_comm = self._build_token_comm(tc_problem_desc, tc_impl_desc, self.input_dedup_mode)
         # The mode actually built: "auto" resolves to "rank" or "off" here.
         self.input_dedup_mode = self.token_comm.input_dedup_mode
+        if self.token_back_mode is None:
+            from ......communication.nvlink_domain.combine_push.kernel import CombinePush
+
+            _, _, self.combine_row_bytes = CombinePush.row_layout(hidden, combine_format)
         self.dfc1_m_group = impl_desc["dfc1_m_group"]
         if self.dfc1_m_group not in (1, 16):
             raise ValueError("dfc1_m_group must be 1 or 16")
@@ -774,8 +793,8 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
                 f"local={sched_local_bytes}, shared={sched_shared_bytes}."
             )
 
-        # --- Post-kernel top-k reduction. ---
-        self._topk_reduce = TopkReduce(hidden, num_topk, combine_format)
+        # --- Post-kernel top-k reduction (none without a combine). ---
+        self._topk_reduce = None if self.token_back_mode is None else TopkReduce(hidden, num_topk, combine_format)
 
         # --- Device workspace (next model): dGLU pools + token_comm regions. ---
         self._mega_device_workspace = self._build_megamoe_device_workspace()
@@ -971,6 +990,15 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
                 buffer_space="local",
                 byte_alignment=discrete_weight_descriptor_workspace_alignment(),
             )
+        if self.token_back_mode is None:
+            dw.register(
+                self.combine_row_pool_region,
+                cutlass.Uint8,
+                (data_token_capacity, self.combine_row_bytes),
+                buffer_space="local",
+                mem_order=(1, 0),
+                byte_alignment=128,
+            )
         self.token_comm.register_device_workspace(dw)
         dw.finalize()
         return dw
@@ -1043,17 +1071,11 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
         self.token_comm.token_in(self.tc_smem_ws, token_comm_storage.buffer.data_ptr())
         if cutlass.const_expr(self.token_comm.token_back_enabled and not self.token_back_standalone):
             self.token_comm.token_back(self.tc_smem_ws, token_comm_storage.buffer.data_ptr())
-            # token_back only drains SMEM reads; finish peer writes before
-            # the CTA tail barrier and cross-rank workspace reset.
-            cute.arch.cp_async_bulk_wait_group(0)
 
     @cute.jit
     def token_comm_hook_token_back_warp_body(self, token_comm_args, token_comm_storage, *, warp_idx, lane_idx, tidx):
         """Standalone token-back warps (12-15): push grad_x back to source ranks."""
         self.token_comm.token_back(self.tc_smem_ws, token_comm_storage.buffer.data_ptr())
-        # These warps issue their own bulk groups, so they must drain them
-        # before handing completion to the dispatch warps at the tail barrier.
-        cute.arch.cp_async_bulk_wait_group(0)
 
     @cute.jit
     def token_comm_hook_kernel_tail(self, token_comm_args, *, warp_idx, lane_idx, tidx):
@@ -1178,14 +1200,23 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
         fc1_output_sf = dw.tensor(self.fc1_output_sf_region)
         fc1_done_counter = dw.tensor(self.fc1_done_counter_region)
         load_balance_counter = (
-            dw.tensor(self.load_balance_counter_region) if self.token_back_schedule_mode == "atomic_counter" else None
+            dw.tensor(self.load_balance_counter_region) if self.load_balance_mode == "atomic_counter" else None
         )
         pool_topk_scores = self.token_comm.fc1_topk_scores_tensor(dw)
 
         pre_reduced = self.token_comm.pre_reduced_activation_tensor(dw)
         pre_reduced_sf = self.token_comm.pre_reduced_activation_sf_tensor(dw)
-
-        if cutlass.const_expr(self.token_comm.token_back_push_data):
+        combine_row_pool = None
+        if cutlass.const_expr(self.token_back_mode is None):
+            combine_row_pool = dw.tensor(self.combine_row_pool_region)
+            fc2_output = cute.make_tensor(
+                cute.recast_ptr(combine_row_pool.iterator, dtype=self.token_comm.combine_format.act_dtype),
+                cute.make_layout(
+                    (combine_row_pool.shape[0], self.hidden),
+                    stride=(self.combine_row_bytes * 8 // int(self.token_comm.combine_format.act_dtype.width), 1),
+                ),
+            )
+        elif cutlass.const_expr(self.token_comm.token_back_push_data):
             # token_back-by-dispatch: the epilogue writes grad_x to the LOCAL fc2_activation
             # pool (same pool token_back reads), in its native (tokens, 1, hidden) shape.
             fc2_output = self.token_comm.fc2_activation_tensor(dw)
@@ -1245,11 +1276,13 @@ class Sm107MegaMoEMxfp8DgluKernel(Sm107Mxfp8DgluDfc21Kernel, KernelClass):
             mega_activation_sf=grad_out_sf,
             mega_pre_reduced_activation=pre_reduced,
             mega_pre_reduced_activation_sf=pre_reduced_sf,
+            mega_combine_row_pool=combine_row_pool,
             weight_descriptor_workspace=weight_descriptor_workspace,
         )
 
         # Post-kernel top-k reduction: dequant + K-sum into the final output.
-        self._topk_reduce(pre_reduced, pre_reduced_sf, output_activation, None, stream)
+        if cutlass.const_expr(self.token_back_mode is not None):
+            self._topk_reduce(pre_reduced, pre_reduced_sf, output_activation, None, stream)
 
         # Export the routed dfc2 input in token-axis MXFP8 form. The source
         # grad_out pool and its row-wise SF remain resident after reset_tail.

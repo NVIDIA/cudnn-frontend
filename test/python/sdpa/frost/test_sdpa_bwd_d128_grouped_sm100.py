@@ -257,13 +257,17 @@ def test_grouped_compile_key_excludes_runtime_metadata(tmp_path, monkeypatch):
     assert initial["misses"] > 0, initial
 
     def forbidden(*args, **kwargs):
-        raise AssertionError("changed capacities, envelope, HN pitch or device metadata entered the compilation key")
+        raise AssertionError("changed batch size, capacities, envelope, HN pitch or device metadata entered the compilation key")
 
     monkeypatch.setattr(cute, "compile", forbidden)
     second = make_case((257, 0, 65), (513, 0, 129), hq=3, hkv=1, seed=159, layout_shift=11, stats_layout="HN", envelope=(385, 513), capacities=(1536, 2048))
     graph2, _, pack2, workspace2 = _graph_case(second)
     graph2.execute(pack2, workspace2.tensor)
     check_case(second, workspace2)
+    third = make_case((65, 129, 0, 33, 1), (129, 257, 0, 65, 3), hq=3, hkv=1, seed=160, stats_layout="HN", envelope=(257, 257), capacities=(1024, 1024))
+    graph3, _, pack3, workspace3 = _graph_case(third)
+    graph3.execute(pack3, workspace3.tensor)
+    check_case(third, workspace3)
     final = compiled_cache.stats()
     assert final["misses"] == initial["misses"] and final["hits"] > initial["hits"], (initial, final)
 

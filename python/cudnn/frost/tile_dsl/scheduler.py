@@ -306,6 +306,7 @@ def scheduler_warp_loop_persistent(
     live_off,
     cga_size: int,
     cga_m: int,
+    n_splits=None,
 ):
     """Persistent tile scheduler over a LIVE-ONLY unit range (THD).
 
@@ -344,6 +345,9 @@ def scheduler_warp_loop_persistent(
         if nvvm.elect_sync() and is_cga_first_cta:
             uid = cutlass.Int32(nvvm.atomicrmw(nvvm.AtomicOp.ADD, ctr_ptr, cutlass.Int32(1)))
             live = cutlass.Int32(meta[live_off])
+            if cutlass.const_expr(n_splits is not None):
+                # A runtime split count scales a total the setup published with splits=1.
+                live = live * n_splits
             valid = cutlass.Int32(arith.select((uid < live).ir_value(), cutlass.Int32(1).ir_value(), cutlass.Int32(0).ir_value()))
             # Stride by CGA_M, not the cluster size: the consumer decodes the
             # unit id back out as linear // CGA_M.

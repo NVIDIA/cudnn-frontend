@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from ..glu_layout import validate_glu_layout
 from .moe_blockscaled_grouped_gemm_glu_bias import BlockScaledMoEGroupedGemmGluBiasKernel
-from ..backend_utils import kernel_stream, rubin_single_group_offsets_kwarg
+from ..backend_utils import kernel_stream, on_operand_device, operand_device_index, operand_device_scope, rubin_single_group_offsets_kwarg
 from ..canonical import (
     canonical_b_fake,
     canonical_mx_fake,
@@ -37,7 +37,7 @@ from ..canonical import (
 )
 from ..moe_utils import MoEWeightMode
 from ..moe_kernel_helpers import check_streaming_signal_capacity, check_streaming_signal_workspace, streaming_signal_workspace_offsets
-from ..backend_utils import reject_streaming_options, streaming_kernel_options, streaming_needs_static_shapes
+from ..backend_utils import reject_rubin_streaming_options, streaming_kernel_options, streaming_needs_static_shapes
 from ..scheduler_counter import validate_scheduler_counter
 from cuda.bindings import driver as cuda
 import math
@@ -148,6 +148,7 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
         compact_sfa_sf_warp: bool = False,
+        producer_is_pdl_primary: bool = False,
     ):
         """Initialize the GroupedGemmGluSm100 API.
 
@@ -189,8 +190,9 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
             ``4.0`` enables an exact sigmoid-reuse specialization.
         :param b_major: Major dimension for B tensor, one of "k" or "n"
         :param use_dynamic_sched: Enable dynamic tile scheduling for load balancing
-        :param streaming_signal_capacity, device_layout, use_pdl, launch_pdl_dependents_at_entry, compact_sfa_sf_warp:
-            the SM100 streaming input options (dense weights, ``use_dynamic_sched``); see
+        :param streaming_signal_capacity, device_layout, use_pdl, launch_pdl_dependents_at_entry, compact_sfa_sf_warp, producer_is_pdl_primary:
+            the streaming input options of the SM100 kernel and its SM107 (Rubin) twin (dense weights,
+            ``use_dynamic_sched``; compact SFA rows: MXFP8, and on SM107 also NVFP4); see
             docs/operations/moe/streaming_signal_contract.md (sections 4a and 4c). With ``streaming_signal_capacity``
             ``execute`` takes the caller-owned ``streaming_signal_workspace``.
         """
@@ -205,7 +207,10 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
 
         if acc_dtype is None:
             acc_dtype = torch.float32
-        super().__init__()
+        # The architecture (Rubin twin or SM100 kernel) and every later device read follow sample_a's GPU.
+        self._device_index = operand_device_index(sample_a)
+        with operand_device_scope(self._device_index):
+            super().__init__()
 
         self._warn_experimental_api()
         self._logger.debug("Entering __init__")
@@ -309,9 +314,10 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
             use_pdl=use_pdl,
             launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
             compact_sfa_sf_warp=compact_sfa_sf_warp,
+            producer_is_pdl_primary=producer_is_pdl_primary,
         )
         if self._is_rubin_kernel:
-            reject_streaming_options(self.streaming_options, "on Rubin (SM107)")
+            reject_rubin_streaming_options(self.streaming_options, "glu")
         self.streaming_workspace_bytes = (
             None
             if streaming_signal_capacity is None
@@ -333,6 +339,7 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
     #  check_support
     # --------------------------------------------------------------------- #
 
+    @on_operand_device
     def check_support(self) -> bool:
         """Check if the kernel configuration is supported.
 
@@ -698,6 +705,16 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
         )
         self._not_implemented_error_if(self._has_bias and self.mma_tiler_mn[1] != 256, "Bias fusion currently requires mma_tiler_mn[1] == 256")
         self._not_implemented_error_if(self.c_desc is None and self._is_rubin_kernel, "sample_c=None (no C output) requires SM100/103")
+        # The Rubin GLU's compact MXFP8 SFA runs a 128-deep K tile in boxes of 4 K tiles and needs 6 A/B stages; with the
+        # SFD outputs the MXFP8 recipe writes, a 16-bit D's epilogue stages leave fewer (an FP8 D leaves enough).
+        self._value_error_if(
+            self._is_rubin_kernel
+            and self.streaming_options.get("compact_sfa_sf_warp")
+            and self.generate_sfd
+            and self.sf_vec_size == 32
+            and self.d_dtype in (torch.bfloat16, torch.float16),
+            "compact_sfa_sf_warp: on SM107 the MXFP8 GLU takes compact SFA rows only with an FP8 D (E4M3 or E5M2); " f"got {self.d_dtype}",
+        )
 
         # ---- SM100+ check ----
         if not torch.cuda.is_available():
@@ -719,9 +736,12 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
                 compute_capability not in (100, 103, 107) or not (is_mxfp8 or is_nvfp4),
                 "gate_then_up GLU requires MXFP8 E4M3/E8M0 or NVFP4 E2M1/E4M3 on SM100/103/107",
             )
+            self._not_implemented_error_if(
+                compute_capability == 107 and self.act_func != "swiglu",
+                "gate_then_up GLU on SM107 currently supports swiglu only",
+            )
             self._not_implemented_error_if(n % 256 != 0 or self.mma_tiler_mn[1] != 256, "gate_then_up GLU requires N divisible by 256 and tile_N=256")
             self._not_implemented_error_if(self.b_major != "k", "gate_then_up GLU requires K-major weights")
-            self._not_implemented_error_if(self.act_func != "swiglu", "gate_then_up GLU currently supports swiglu only")
             self._not_implemented_error_if(
                 self.c_dtype not in (None, torch.bfloat16) or self.d_dtype != (torch.float8_e4m3fn if is_mxfp8 else torch.bfloat16),
                 "gate_then_up GLU requires BF16 saved C, E4M3 D for MXFP8, and BF16 D for NVFP4",
@@ -730,25 +750,9 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
         self._logger.debug("check_support completed successfully")
         return True
 
-    # --------------------------------------------------------------------- #
-    #  compile
-    # --------------------------------------------------------------------- #
-
-    def compile(self) -> None:
-        """Compile the kernel."""
-        import torch
-
-        self._logger.debug("Entering compile")
-        self._ensure_support_checked()
-        if self._compiled_kernel is not None:
-            self._logger.debug("Kernel already compiled; skipping recompilation")
-            return
-        if self.a_desc.shape[0] == 0:
-            self._logger.debug("sample valid_m is zero, skipping kernel compilation")
-            return
-
-        # ---- Instantiate the unified kernel ----
-        gemm_glu = self._kernel(
+    def _kernel_instance(self):
+        """The unified kernel for this configuration; its constructor checks the kernel options."""
+        return self._kernel(
             sf_vec_size=self.sf_vec_size,
             acc_dtype=_convert_to_cutlass_data_type(self.acc_dtype),
             use_2cta_instrs=self.use_2cta_instrs,
@@ -772,6 +776,26 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
             # that internal-only type is never named outside the Rubin module.
             **({"sf_fp8_dtype_override": self.sf_fp8_dtype_override} if self.sf_fp8_dtype_override == "e5m3" else {}),
         )
+
+    # --------------------------------------------------------------------- #
+    #  compile
+    # --------------------------------------------------------------------- #
+
+    @on_operand_device
+    def compile(self) -> None:
+        """Compile the kernel."""
+        import torch
+
+        self._logger.debug("Entering compile")
+        self._ensure_support_checked()
+        if self._compiled_kernel is not None:
+            self._logger.debug("Kernel already compiled; skipping recompilation")
+            return
+        if self.a_desc.shape[0] == 0:
+            self._logger.debug("sample valid_m is zero, skipping kernel compilation")
+            return
+
+        gemm_glu = self._kernel_instance()
 
         hardware_info = cutlass.utils.HardwareInfo()
         max_active_clusters = hardware_info.get_max_active_clusters(self.cluster_shape_mn[0] * self.cluster_shape_mn[1])
@@ -1350,6 +1374,7 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
     #  execute
     # --------------------------------------------------------------------- #
 
+    @on_operand_device
     def execute(
         self,
         a_tensor: torch.Tensor,
@@ -1376,7 +1401,7 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
         geglu_alpha: float = 1.702,
         glu_clamp_max: float = 7.0,
         glu_clamp_min: float = -7.0,
-        situ_beta1: float = 4.0,
+        situ_beta1: Optional[float] = None,
         situ_beta2: float = 25.0,
         current_stream: Optional[cuda.CUstream] = None,
         *,
@@ -1425,7 +1450,8 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
         :param glu_clamp_min: Lower clamp limit applied only to ``up`` (the
             kernel never lower-clamps ``gate``). Default ``-7.0``. Ignored
             when ``act_func == "swiglu"``.
-        :param situ_beta1: Gate tanh scale for SiTU-GLU. Default ``4.0``.
+        :param situ_beta1: Gate tanh scale for SiTU-GLU. Defaults to the
+            compile-time ``self.situ_beta1`` when ``None``.
         :param situ_beta2: Up-branch tanh scale for SiTU-GLU. Default ``25.0``.
         :param current_stream: CUDA stream
         :param scheduler_counter_tensor: Caller-owned contiguous CUDA int32 counter,
@@ -1462,6 +1488,8 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
         # that pre-date the explicit linear_offset kwarg.
         if linear_offset is None:
             linear_offset = 1.0 if self.act_func == "geglu" else 0.0
+        if situ_beta1 is None:
+            situ_beta1 = self.situ_beta1
         if self.act_func == "situglu":
             self._value_error_if(
                 not math.isfinite(situ_beta1) or situ_beta1 <= 0.0,

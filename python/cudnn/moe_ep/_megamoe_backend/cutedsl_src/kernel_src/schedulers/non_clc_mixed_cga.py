@@ -162,7 +162,7 @@ class NonClcMixedCgaSchedulerWorker:
         # when some clusters only communicate. Atomic claims do not use this.
         self.work_id_stride = work_id_stride
         # Atomic claims only: clusters with blockIdx.z >= early_exit_cluster_start stop
-        # claiming at early_exit_work_id_limit (work_id_claim.early_exit_max_work_id).
+        # claiming at early_exit_work_id_limit (same cutoff as ContiguousFc1Scheduler).
         self.early_exit_cluster_start = early_exit_cluster_start
         self.early_exit_work_id_limit = early_exit_work_id_limit
 
@@ -331,10 +331,9 @@ class NonClcMixedCgaSchedulerWorker:
         """Scheduler warp, once after the last claim: the leader waits until every peer's remote arrive has landed.
 
         Peers arrive on the leader's empty mbarrier over DSMEM after each broadcast (``sync_object_empty.arrive`` in
-        work_id_claim). The gen-phase kernel's last-arriver tail has no grid sync to keep the leader resident, so the
-        leader must not exit while an arrive is in flight; the kernel calls this under the decode scheduler. Its
-        grouped / phase_interleave builds exit without this drain; their atomic_counter builds share the same
-        in-flight-arrive hazard, which a separate change addresses for every schedule.
+        work_id_claim). The gen-phase kernels' last-arriver tail has no grid sync to keep the leader resident, so the
+        leader must not exit while an arrive is in flight: the Rubin gen-phase kernel calls this in every build, the
+        Blackwell one in its decode builds (its grouped / phase_interleave builds exit without this drain).
         ``producer_tail`` waits for the empty phase of the last broadcast (all ``32 * cluster_size`` arrives). It cannot
         deadlock: every scheduler warp consumes every broadcast, including the past-the-end ids. No-op without the
         atomic_counter claim channel.
@@ -346,7 +345,7 @@ class NonClcMixedCgaSchedulerWorker:
                     "work id across split_factor clusters and are not supported by the early-exit tail."
                 )
             # The else-branch re-assignment yields the state from the dynamic ``if``, carrying producer_tail's in-place
-            # producer_state advance.
+            # producer_state advance (same pattern as BlackwellMoeWgradScheduler.produce_tail).
             work_id_state = self._work_id_state
             if self._work_id_state.is_leader_cta:
                 self._work_id_state.cluster_pipeline.producer_tail(self._work_id_state.producer_state)

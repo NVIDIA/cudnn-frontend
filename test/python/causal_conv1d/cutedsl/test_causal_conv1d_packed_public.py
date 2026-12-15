@@ -66,6 +66,43 @@ def test_public_packed_outputs_history_and_all_gradients(dtype, width, layout):
         torch.testing.assert_close(actual, expected.to(dtype), atol=atol, rtol=rtol)
 
 
+@pytest.mark.parametrize("gradient", ["scalar-loss", "contiguous-bdt"])
+def test_public_packed_foreign_gradient_reaches_kernel_row_major(monkeypatch, gradient):
+    """A scalar loss broadcasts its gradient and a contiguous [1, D, T] one is column-major per token; both are copied once."""
+    from cudnn.causal_conv1d_se import packed
+    from cudnn.ops import causal_conv1d
+
+    lengths, h = [0, 1, 2, 7, 33, 0], 24
+    t = sum(lengths)
+    torch.manual_seed(2719)
+    x = (torch.randn(1, t, h, device="cuda", dtype=torch.bfloat16) * 0.25).transpose(1, 2).requires_grad_()
+    w = (torch.randn(h, 4, device="cuda", dtype=torch.bfloat16) * 0.25).requires_grad_()
+    b = (torch.randn(h, device="cuda", dtype=torch.bfloat16) * 0.25).requires_grad_()
+    cu = torch.tensor([0] + torch.tensor(lengths).cumsum(0).tolist(), device="cuda", dtype=torch.int32)
+    launch, launched = packed._launch, []
+
+    def spy(direction, tensors, width, silu):
+        if direction == "backward":
+            launched.append(tensors[5])
+        launch(direction, tensors, width, silu)
+
+    monkeypatch.setattr(packed, "_launch", spy)
+    y = causal_conv1d(x, w, b, activation="silu", cu_seqlens=cu, backend="se")
+    xx, ww, bb = (v.double().detach().requires_grad_() for v in (x, w, b))
+    ry = reference(xx[0].T, ww, bb, None, lengths, True)[0].T[None]
+    if gradient == "scalar-loss":
+        got = torch.autograd.grad(y.sum(), (x, w, b))
+        want = torch.autograd.grad(ry.sum(), (xx, ww, bb))
+    else:
+        dy = torch.randn(y.shape, device="cuda", dtype=torch.bfloat16)
+        got = torch.autograd.grad(y, (x, w, b), dy)
+        want = torch.autograd.grad(ry, (xx, ww, bb), dy.double())
+    assert [(g.stride(), g.data_ptr() % 16) for g in launched] == [((h, 1), 0)]
+    atol, rtol = TOL[torch.bfloat16]
+    for actual, expected in zip(got, want):
+        torch.testing.assert_close(actual, expected.to(torch.bfloat16), atol=atol, rtol=rtol)
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_public_chunked_prefill_decode_composition(dtype):
     from functools import partial

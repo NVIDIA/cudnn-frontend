@@ -31,10 +31,14 @@ BATCH_INVARIANT plans or declined. ``SdpaOverrides.varlen_rejection_reasons`` an
 the override serves by. Torch's public varlen selector does not consult it yet: its built-in cuDNN rules reject every
 ``num_splits``, so such a call reaches the provider only through a selector that asks it.
 
+An attn_bias runs on the Python API as well: a mask that is one value per key
+goes in as the per-key ``kv_mask``, any other as the additive bias, in the
+(B, 1|H, S_q, S_kv) broadcast form torch's own cuDNN path declares.
+
 Hybrid fallback to the C++ worker ops (bit-exact with the shadowed native
-kernel): attn_bias, dropout_p > 0, and the padded dense backward (per-batch
-lengths). Dense and varlen backward both run on the python API. The forward runs on the python API
-either way, so training still exercises the python fwd path.
+kernel): dropout_p > 0, the padded dense backward (per-batch lengths), and an
+attn_bias no Python-API plan serves. Dense and varlen backward both run on the
+python API.
 """
 
 import math
@@ -67,8 +71,16 @@ def _fwd(
     *,
     scale: Optional[float] = None,
 ):
-    if attn_bias is not None or dropout_p != 0.0 or return_debug_mask:
-        # Not wired in the python path yet — fall back to the C++ implementation
+    attn_scale = scale if scale is not None else 1.0 / math.sqrt(query.size(-1))
+    served = None
+    if dropout_p == 0.0 and not return_debug_mask:
+        # Below-autograd call: runs the raw CUDA impl (graph-cached cuDNN execute).
+        if attn_bias is None:
+            served = torch.ops.cudnn.sdpa_fwd(query, key, value, attn_scale, is_causal=is_causal, return_lse=compute_log_sumexp)
+        else:
+            served = _fwd_masked(query, key, value, attn_bias, attn_scale, is_causal, compute_log_sumexp)
+    if served is None:
+        # Not served on the python path — fall back to the C++ implementation
         # through the (un-shadowed) worker op. Bit-exact with the native kernel.
         calls["fwd_cpp"] += 1
         return torch.ops.aten._cudnn_attention_forward(
@@ -78,16 +90,48 @@ def _fwd(
         )  # fmt: skip
 
     calls["fwd"] += 1
-    attn_scale = scale if scale is not None else 1.0 / math.sqrt(query.size(-1))
-
-    # Below-autograd call: runs the raw CUDA impl (graph-cached cuDNN execute).
-    o, stats = torch.ops.cudnn.sdpa_fwd(query, key, value, attn_scale, is_causal=is_causal, return_lse=compute_log_sumexp)
+    o, stats = served
 
     # aten contract: (output, logsumexp(B,H,S,1) f32, cum_seq_q, cum_seq_k,
     #                 max_q, max_k, philox_seed, philox_offset, debug_attn_mask)
     philox_seed = torch.zeros((), dtype=torch.long, device=query.device)
     philox_offset = torch.zeros((), dtype=torch.long, device=query.device)
     return (o, stats, None, None, query.size(-2), key.size(-2), philox_seed, philox_offset, None)
+
+
+def _dense_mask(attn_bias: torch.Tensor, query: torch.Tensor, key: torch.Tensor) -> Optional[torch.Tensor]:
+    """torch's attn_bias as the (B, 1|H, S_q, S_kv) broadcast view its own cuDNN path declares, or None when it has
+    no such view."""
+    B, S_q, S_kv = query.size(0), query.size(-2), key.size(-2)
+    heads = attn_bias.size(1) if attn_bias.dim() == 4 else 1
+    try:
+        return attn_bias.expand(B, heads, S_q, S_kv)
+    except RuntimeError:
+        return None
+
+
+def _per_key(mask: torch.Tensor) -> Optional[torch.Tensor]:
+    """The (1|B, 1, 1, S_kv) vector behind a mask that is broadcast over the heads and the query rows, else None."""
+    if any(mask.size(dim) > 1 and mask.stride(dim) != 0 for dim in (1, 2)):
+        return None
+    vector = mask[:, :1, :1]
+    return vector[:1] if mask.size(0) > 1 and mask.stride(0) == 0 else vector
+
+
+def _fwd_masked(query, key, value, attn_bias, attn_scale, is_causal, compute_log_sumexp):
+    """Forward with an attn_bias on the python path: (o, stats), or None when no plan serves it."""
+    mask = _dense_mask(attn_bias, query, key)
+    if mask is None:
+        return None
+    vector = _per_key(mask)
+    for operand in ({"kv_mask": vector}, {"bias": mask}):
+        if next(iter(operand.values())) is None:
+            continue
+        try:
+            return torch.ops.cudnn.sdpa_fwd(query, key, value, attn_scale, is_causal=is_causal, return_lse=compute_log_sumexp, **operand)
+        except (cudnn.cudnnGraphNotSupportedError, ValueError):
+            continue
+    return None
 
 
 def _bwd(
@@ -110,10 +154,30 @@ def _bwd(
     scale: Optional[float] = None,
 ):
     # Anything cudnn::sdpa_bwd does not serve goes to the C++ worker op
-    # (bit-exact with the shadowed native kernel): attention bias, dropout,
-    # and the padded dense path (per-batch lengths). Everything else runs on
-    # the python API, closing the last C++ hop in a dense training step.
-    if attn_bias is not None or dropout_p > 0.0 or cum_seq_q is not None:
+    # (bit-exact with the shadowed native kernel): dropout, the padded dense
+    # path (per-batch lengths) and an attention bias no plan serves. Everything
+    # else runs on the python API, closing the last C++ hop in a dense
+    # training step.
+    served = None
+    if dropout_p == 0.0 and cum_seq_q is None:
+        attn_scale = scale if scale is not None else query.shape[-1] ** -0.5
+        # aten hands us logsumexp as (B, H, S) fp32 — exactly the layout the dense
+        # backward wants, modulo the trailing 1 the descriptor declares.
+        lse = logsumexp if logsumexp.dim() == 4 else logsumexp.unsqueeze(-1)
+        deterministic = torch.are_deterministic_algorithms_enabled()
+        if attn_bias is None:
+            served = torch.ops.cudnn.sdpa_bwd(grad_out, query, key, value, out, lse, attn_scale, is_causal=is_causal, is_deterministic=deterministic)
+        else:
+            mask = _dense_mask(attn_bias, query, key)
+            try:
+                if mask is not None:
+                    served = torch.ops.cudnn.sdpa_bwd(
+                        grad_out, query, key, value, out, lse, attn_scale,
+                        is_causal=is_causal, is_deterministic=deterministic, bias=mask,
+                    )  # fmt: skip
+            except (cudnn.cudnnGraphNotSupportedError, ValueError):
+                pass  # no Python-API plan serves this bias: the C++ worker below runs it
+    if served is None:
         calls["bwd_cpp"] += 1
         return torch.ops.aten._cudnn_attention_backward(
             grad_out, query, key, value, out, logsumexp,
@@ -122,15 +186,7 @@ def _bwd(
         )  # fmt: skip
 
     calls["bwd"] += 1
-    attn_scale = scale if scale is not None else query.shape[-1] ** -0.5
-    # aten hands us logsumexp as (B, H, S) fp32 — exactly the layout the dense
-    # backward wants, modulo the trailing 1 the descriptor declares.
-    lse = logsumexp if logsumexp.dim() == 4 else logsumexp.unsqueeze(-1)
-    return torch.ops.cudnn.sdpa_bwd(
-        grad_out, query, key, value, out, lse, attn_scale,
-        is_causal=is_causal,
-        is_deterministic=torch.are_deterministic_algorithms_enabled(),
-    )  # fmt: skip
+    return served
 
 
 def install() -> None:
@@ -315,16 +371,10 @@ def _varlen_bwd(grad_out, query, key, value, out, lse, cu_seq_q, cu_seq_k, max_q
 
     calls["bwd"] += 1
     attn_scale = scale if scale is not None else query.shape[-1] ** -0.5
-    # (H, T) packed -> (B, H, max_q, 1) padded: the backend rejects ragged LSE
-    # for bprop THD on SM8X/SM12X, so the bwd op takes the padded layout.
-    # (H, T) -> (T, H) for the shared device-side repad. The naive
-    # `for i in range(B): int(cu_seq_q[i])` loop that used to live here was
-    # 2*B blocking D2H copies per backward call, before the kernel even
-    # launched — an async-launch API turned synchronous, and un-capturable
-    # (python/cudnn/AGENTS.md Rule 3).
-    lse_padded = _cudnn_ops.thd_lse_to_padded(lse.transpose(0, 1), cu_seq_q, max_q)
+    # (H, T) flash convention -> (T, H) packed; the bwd op declares it ragged
+    # or repads it on device, whichever the backend reads on this GPU.
     dq, dk, dv = torch.ops.cudnn.sdpa_bwd(
-        grad_out, query, key, value, out, lse_padded, attn_scale,
+        grad_out, query, key, value, out, lse.transpose(0, 1), attn_scale,
         is_causal=is_causal, window_left=_fa_window_left_to_cudnn(ws[0]), window_right=window_right,
         cu_seqlens_q=cu_seq_q, cu_seqlens_kv=cu_seq_k,
         max_seqlen_q=max_q, max_seqlen_kv=max_k,

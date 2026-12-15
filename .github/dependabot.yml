@@ -19,15 +19,6 @@ updates:
       - area:packaging
 
   - package-ecosystem: pip
-    directory: /tools/cudnn_repro
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    labels:
-      - cat-routine-update
-      - area:packaging
-
-  - package-ecosystem: pip
     directory: /samples/models
     schedule:
       interval: weekly

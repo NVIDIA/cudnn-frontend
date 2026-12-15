@@ -112,7 +112,13 @@ def _facts(**overrides):
         ({"s_q": 33}, dict(cga=1, pack_gqa=True), "multi_q"),
         ({"s_q": 32}, dict(cga=1, pack_gqa=True), "dual_kv"),
         ({"has_paged_kv": True}, dict(cga=1, pack_gqa=True), "swap_ab"),
-        ({"has_paged_kv": True, "s_q": 3}, dict(cga=1, pack_gqa=True), "dual_kv"),
+        ({"has_paged_kv": True, "s_q": 3}, dict(cga=1, pack_gqa=True), "swap_ab"),
+        ({"has_paged_kv": True, "s_q": 4}, dict(cga=1, pack_gqa=True), "swap_ab"),
+        ({"has_paged_kv": True, "s_q": 5}, dict(cga=1, pack_gqa=True), "dual_kv"),
+        ({"has_paged_kv": True, "s_q": 4, "h_q": 6}, dict(cga=1, pack_gqa=True), "dual_kv"),
+        ({"has_paged_kv": True, "h_q": 32}, dict(cga=1, pack_gqa=True), "swap_ab"),
+        ({"has_paged_kv": True, "s_q": 3, "device_cc": (10, 3)}, dict(cga=1, pack_gqa=True), "dual_kv"),
+        ({"has_paged_kv": True, "s_q": 3, "window_left": 255, "causal": True, "bottom_right": True}, dict(cga=1, pack_gqa=True), "dual_kv"),
         ({"has_paged_kv": True, "device_cc": (10, 3)}, dict(cga=1, pack_gqa=True), "dual_kv"),
         ({"has_paged_kv": True, "b": 65536}, dict(cga=1, pack_gqa=True), "dual_kv"),
         ({"has_paged_kv": True, "thd": True}, dict(cga=1, pack_gqa=True), "multi_q"),
@@ -129,6 +135,26 @@ def test_central_selection_preserves_body_boundaries(overrides, knobs, expected,
     monkeypatch.setattr(legacy, "FP8_DUAL_KV_STREAM_ROUTED", True)
     selected = heuristics.select_sm100_small_fp8_geometry(_facts(**overrides), engines.SdpaFwdKnobs(**knobs))
     assert selected.implementation == f"sdpa_fwd_sm100_d128_fp8_{expected}"
+
+
+def test_sixteen_live_rows_keep_dual_kv_across_one_short_wave(monkeypatch):
+    """Nine to sixteen packed rows ride swap-AB with sixteen live columns, except a launch of more than half and at most one wave
+    of KV units over a short cache, or a cache past the measured range, which keeps dual-KV. Bounds come from the module."""
+    monkeypatch.setattr(legacy, "FP8_DUAL_KV_STREAM_ROUTED", True)
+    sms, keys = 148, heuristics.SM100_FP8_SWAP_AB_LIVE16_ONE_WAVE_MAX_KV
+    knobs = engines.SdpaFwdKnobs(cga=1, pack_gqa=True)
+
+    def body(units, s_kv, s_q=4):
+        facts = _facts(has_paged_kv=True, s_q=s_q, b=units, h_q=4, h_kv=1, s_kv=s_kv, device_sm_count=sms)
+        selected = heuristics.select_sm100_small_fp8_geometry(facts, knobs)
+        return selected.implementation.rsplit("_fp8_", 1)[1], getattr(selected, "live_columns", None)
+
+    half = sms // 2
+    assert [body(u, keys) for u in (half, half + 1, sms, sms + 1)] == [("swap_ab", 16), ("dual_kv", None), ("dual_kv", None), ("swap_ab", 16)]
+    assert body(sms, keys + 1) == ("swap_ab", 16)
+    assert body(sms, keys, s_q=2) == ("swap_ab", 8)
+    longest = heuristics.SM100_FP8_SWAP_AB_LIVE16_MAX_KV
+    assert [body(sms, longest), body(sms, longest + 1), body(sms, longest + 1, s_q=2)] == [("swap_ab", 16), ("dual_kv", None), ("swap_ab", 8)]
 
 
 @pytest.mark.parametrize("variant", ["multi_q", "dual_kv", "swap_ab"])

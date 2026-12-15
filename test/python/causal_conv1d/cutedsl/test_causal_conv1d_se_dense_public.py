@@ -63,3 +63,34 @@ def test_launch_limit_follows_the_forward_schedule(monkeypatch, capability, decl
                 causal_conv1d(x, weight, activation="silu", backend="se")
         else:
             assert causal_conv1d(x, weight, activation="silu", backend="se").shape == x.shape
+
+
+@pytest.mark.parametrize(
+    "capability,shape,differentiable,declines",
+    [
+        # 2,097,152 tokens are 8,192 forward tiles of 256 tokens, but 65,536 backward tiles of 32.
+        ((10, 0), (1, 2_097_152, 16), False, False),
+        ((10, 0), (1, 2_097_152, 16), True, True),
+        ((10, 0), (1, 2_097_120, 16), True, False),
+        # The persistent backward does not put token tiles in grid.y.
+        ((10, 3), (1, 2_097_152, 2048), True, False),
+        ((10, 0), (1, 2_097_152, 2048), True, True),
+    ],
+)
+def test_launch_limit_covers_the_tiled_backward(monkeypatch, capability, shape, differentiable, declines):
+    """A differentiable call is declined at the forward when its backward could not be launched."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from cudnn.ops import causal_conv1d
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
+    with FakeTensorMode():
+        x = torch.empty(shape, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+        weight = torch.empty((shape[2], 4), device=x.device, dtype=x.dtype, requires_grad=differentiable)
+        if declines:
+            with pytest.raises(NotImplementedError, match="CUDA grid limits"):
+                causal_conv1d(x, weight, activation="silu", backend="se")
+            with torch.no_grad():
+                assert causal_conv1d(x, weight, activation="silu", backend="se").shape == x.shape
+        else:
+            assert causal_conv1d(x, weight, activation="silu", backend="se").shape == x.shape

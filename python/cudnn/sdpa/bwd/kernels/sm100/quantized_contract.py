@@ -20,8 +20,9 @@ def d128_fp8_on_pair(d, window_left, deterministic):
 
 
 def select_d128_fp8(facts):
-    """prepared_sm100_d128_fp8.compile_plan: :func:`d128_fp8_on_pair` graphs run the pair; everything else the accumulation body."""
-    return D128_FP8_PAIR if d128_fp8_on_pair(facts.d_qk, facts.window_left, facts.deterministic) else D128_FP8_ACCUMULATION
+    """prepared_sm100_d128_fp8.compile_plan: every packed THD graph and the :func:`d128_fp8_on_pair` dense graphs run the pair;
+    everything else the accumulation body."""
+    return D128_FP8_PAIR if facts.thd or d128_fp8_on_pair(facts.d_qk, facts.window_left, facts.deterministic) else D128_FP8_ACCUMULATION
 
 
 def select_mxfp8(facts):

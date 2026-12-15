@@ -1,21 +1,52 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Dedicated Hopper D128 device lengths, including changes after graph capture."""
+"""Hopper multi-Q (D128, D192, D256) and D192/V128 device lengths, including changes after graph capture."""
 
 import pytest
 import torch
 
 from frost_test_utils import _SM, requires_dsl
-from test_sdpa_fwd_d128_sm90 import _inputs, _plan
+from test_sdpa_fwd_d128_sm90 import _plan as _plan_d128
+from test_sdpa_fwd_dsl_sm100 import _bhsd
 from test_utils import torch_fork_set_rng
 
 pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.skipif(_SM != 90, reason="requires Hopper")]
 
+# Each dedicated template's exact (D_QK, D_V); D192/V128 runs a 128 x 96 tile, so its key tails differ from D128's. The
+# multi-Q body serves D128 on its own and D192/D256 under a pinned 128-row tile (config_sm90.FLAVOR_PINNED_ONLY).
+_SHAPES = {"d128": (128, 128), "d192x128": (192, 128), "d192": (192, 192), "d256": (256, 256)}
+_MULTI_Q = ("d128", "d192", "d256")
 
-def _reference(q, k, v, q_lengths, kv_lengths, mask, scale=128**-0.5):
+
+def _inputs(shape, b, h_q, h_kv, s_q, s_kv, dtype):
+    d_qk, d_v = _SHAPES[shape]
+    return _bhsd(b, h_q, s_q, d_qk, dtype), _bhsd(b, h_kv, s_kv, d_qk, dtype), _bhsd(b, h_kv, s_kv, d_v, dtype)
+
+
+def _plan(shape, q, k, v, *, stats=False, variant=None, **kw):
+    """One compiled plan of ``shape``'s template over NaN-filled O (and Stats), at scale 1/sqrt(D_QK) unless given."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
+
+    kw.setdefault("scale_softmax", q.shape[-1] ** -0.5)
+    if shape in _MULTI_Q:
+        if shape != "d128":
+            kw.setdefault("tile_m", 128)
+        return _plan_d128(q, k, v, stats=stats, variant=variant, **kw)
+    assert variant is None, "the D192/V128 template has one switch record"
+    b, h_q, s_q, _ = q.shape
+    o = torch.full((b, s_q, h_q, v.shape[-1]), float("nan"), dtype=q.dtype, device="cuda").transpose(1, 2)
+    lse = torch.full((b, h_q, s_q), float("nan"), dtype=torch.float32, device="cuda") if stats else None
+    api = SdpaFwdDslSm90(q, k, v, o, sample_lse=lse, **kw)
+    assert api.check_support() and api.flavor == _SHAPES[shape], api.flavor
+    api.compile()
+    return api, o, lse
+
+
+def _reference(q, k, v, q_lengths, kv_lengths, mask, scale=None):
     """FP32 attention on each live request, with declared padding written explicitly."""
-    out = torch.zeros_like(q)
+    scale = q.shape[-1] ** -0.5 if scale is None else scale
+    out = torch.zeros(*q.shape[:3], v.shape[-1], dtype=q.dtype, device=q.device)
     stats = torch.full(q.shape[:3], -float("inf"), dtype=torch.float32, device=q.device)
     for batch, (qlen, klen) in enumerate(zip(q_lengths, kv_lengths)):
         if not qlen or not klen:
@@ -32,18 +63,20 @@ def _reference(q, k, v, q_lengths, kv_lengths, mask, scale=128**-0.5):
     return out, stats
 
 
+@pytest.mark.parametrize("shape", list(_SHAPES))
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("mask", ["none", "tl", "br"])
 @pytest.mark.parametrize("lengths", ["kv", "both"])
 @torch_fork_set_rng(seed=1729)
-def test_d128_runtime_lengths_replay(dtype, mask, lengths):
+def test_d128_runtime_lengths_replay(shape, dtype, mask, lengths):
     # A whole declared Q tile must still mask a partial *runtime* Q tile.
     sq, skv = 256, 385
-    q, k, v = _inputs(4, 4, 2, sq, skv, dtype)
+    q, k, v = _inputs(shape, 4, 4, 2, sq, skv, dtype)
     originals = tuple(t.clone() for t in (q, k, v))
     q_lens = torch.full((4,), sq, dtype=torch.int32, device="cuda") if lengths in ("q", "both") else None
     kv_lens = torch.full((4,), skv, dtype=torch.int32, device="cuda") if lengths in ("kv", "both") else None
     api, o, stats = _plan(
+        shape,
         q,
         k,
         v,
@@ -73,6 +106,7 @@ def test_d128_runtime_lengths_replay(dtype, mask, lengths):
             ([sq] * 4, [skv] * 4),
             ([0, 65, 127, sq], [skv, 0, 31, skv - 1]),
             ([sq, 129, 0, 1], [0, 1, skv, 129]),
+            ([95, sq, 129, 97], [95, 96, 97, 193]),
         ):
             if q_lens is not None:
                 q_lens.copy_(torch.tensor(q_values, dtype=torch.int32, device="cuda"))
@@ -102,15 +136,17 @@ def test_d128_runtime_lengths_replay(dtype, mask, lengths):
         captured.reset()
 
 
+@pytest.mark.parametrize("shape", list(_SHAPES))
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("scale", [128**-0.5, 0.0, -0.125])
+@pytest.mark.parametrize("scale", [None, 0.0, -0.125], ids=["rsqrt_d", "zero", "negative"])
 @torch_fork_set_rng(seed=1731)
-def test_d128_lengths_without_stats_on_partial_q_tail(dtype, scale):
+def test_d128_lengths_without_stats_on_partial_q_tail(shape, dtype, scale):
     # Declared Q > KV is legal with lengths. Bottom-right causal has fully
     # masked leading rows, a whole empty Q tile, and a partial declared tail.
     sq, skv = 257, 129
-    q, k, v = _inputs(4, 4, 2, sq, skv, dtype)
-    q_values, kv_values = [sq, 129, 0, 65], [skv, 0, skv, 31]
+    q, k, v = _inputs(shape, 4, 4, 2, sq, skv, dtype)
+    scale = q.shape[-1] ** -0.5 if scale is None else scale
+    q_values, kv_values = [sq, 129, 0, 65], [skv, 0, skv, 31] if shape in _MULTI_Q else [97, 96, 95, 31]
     q_lens = torch.tensor(q_values, dtype=torch.int32, device="cuda")
     kv_lens = torch.tensor(kv_values, dtype=torch.int32, device="cuda")
     for batch, (qlen, klen) in enumerate(zip(q_values, kv_values)):
@@ -118,10 +154,11 @@ def test_d128_lengths_without_stats_on_partial_q_tail(dtype, scale):
         k[batch, :, klen:] = float("nan")
         v[batch, :, klen:] = float("nan")
     api, o, stats = _plan(
+        shape,
         q,
         k,
         v,
-        variant="v1",
+        variant="v1" if shape in _MULTI_Q else None,
         is_causal=True,
         causal_bottom_right=True,
         scale_softmax=scale,
@@ -134,20 +171,35 @@ def test_d128_lengths_without_stats_on_partial_q_tail(dtype, scale):
     torch.testing.assert_close(o, expected, atol=5e-2, rtol=3e-2)
 
 
+# Per-batch Q and KV lengths around each template's key tile (128 for D128, 64 for D192/D256, 96 for D192/V128) and its
+# 128-row Q tile; the D128 lengths also straddle every 64-key edge.
+_TAILS = {
+    "d128": (
+        [0, 1, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 512, 257, 129],
+        [0, 1, 63, 64, 65, 127, 128, 129, 255, 256, 257, 383, 384, 385, 65, 129],
+    ),
+    "d192x128": (
+        [0, 1, 95, 96, 97, 127, 128, 129, 191, 192, 193, 511, 512, 512, 257, 129],
+        [0, 1, 95, 96, 97, 127, 191, 192, 193, 287, 288, 289, 384, 385, 65, 97],
+    ),
+}
+_TAILS["d192"] = _TAILS["d256"] = _TAILS["d128"]
+
+
+@pytest.mark.parametrize("shape", list(_SHAPES))
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @torch_fork_set_rng(seed=1733)
-def test_d128_v_tail_rendezvous_repeated_replay(dtype):
+def test_d128_v_tail_rendezvous_repeated_replay(shape, dtype):
     """Both Q warpgroups must see the cleared V tail before PV, through ring refills."""
-    q_values = [0, 1, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 512, 257, 129]
-    kv_values = [0, 1, 63, 64, 65, 127, 128, 129, 255, 256, 257, 383, 384, 385, 65, 129]
-    q, k, v = _inputs(16, 8, 2, 512, 385, dtype)
+    q_values, kv_values = _TAILS[shape]
+    q, k, v = _inputs(shape, 16, 8, 2, 512, 385, dtype)
     q_lens = torch.tensor(q_values, dtype=torch.int32, device="cuda")
     kv_lens = torch.tensor(kv_values, dtype=torch.int32, device="cuda")
     for batch, (qlen, klen) in enumerate(zip(q_values, kv_values)):
         q[batch, :, qlen:] = float("nan")
         k[batch, :, klen:] = float("nan")
         v[batch, :, klen:] = float("nan")
-    api, o, stats = _plan(q, k, v, stats=True, seq_q_lens_present=True, seq_kv_lens_present=True)
+    api, o, stats = _plan(shape, q, k, v, stats=True, seq_q_lens_present=True, seq_kv_lens_present=True)
 
     def execute():
         api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, lse_tensor=stats, seq_q_lens=q_lens, seq_kv_lens=kv_lens)
@@ -170,3 +222,162 @@ def test_d128_v_tail_rendezvous_repeated_replay(dtype):
             torch.testing.assert_close(stats, first_stats, atol=0, rtol=0)
     finally:
         captured.reset()
+
+
+# Ragged THD lengths: a sequence under one 64-row warpgroup, one ending on a Q tile, ones crossing the 128-key tile and the
+# batch-invariant class's 512-key chunk, and a KV-only tail.
+_THD_Q, _THD_KV = (37, 128, 300, 530), (37, 400, 300, 700)
+
+
+def _thd_plan(sample, *, bi, causal):
+    """A pinned 128 x 128 THD plan over the declared envelope, with packed Stats."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
+
+    q, k = sample
+    api = SdpaFwdDslSm90(
+        q,
+        k,
+        k,
+        q,
+        sample_lse=torch.empty(q.shape[0], q.shape[2], q.shape[1], dtype=torch.float32, device="cuda").transpose(1, 2),
+        thd=True,
+        cu_seq_q_lens=True,
+        cu_seq_kv_lens=True,
+        tile_m=128,
+        tile_n=128,
+        batch_invariant=bi,
+        is_causal=causal,
+        causal_bottom_right=causal,
+        scale_softmax=128**-0.5,
+    )
+    assert api.check_support() and api.flavor == (128, 128), api.flavor
+    api.compile()
+    return api
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("bi, mask", [(False, "br"), (True, "none"), (True, "br")], ids=["plain-br", "bi-none", "bi-br"])
+@torch_fork_set_rng(seed=1737)
+def test_d128_thd_per_sequence(dtype, bi, mask):
+    """Packed THD on the 128 x 128 tile matches an FP64 reference per sequence, with bottom-right causal anchored per
+    sequence; under the batch-invariant class each sequence's O and Stats bytes equal that sequence run alone, dense and
+    uniform, on the same tile."""
+    h_q, h_kv, d = 4, 2, 128
+    causal = mask == "br"
+    cu_q, cu_k = (torch.tensor([0, *torch.tensor(lens).cumsum(0).tolist()], dtype=torch.int32, device="cuda") for lens in (_THD_Q, _THD_KV))
+    q = torch.randn(int(cu_q[-1]), h_q, d, dtype=dtype, device="cuda")
+    # A NaN capacity tail of one full tile past cu_k[-1]: the last sequence's final tile must not read it (under BI a
+    # masked p = 0 times NaN would poison O).
+    k, v = (
+        torch.cat([torch.randn(int(cu_k[-1]), h_kv, d, dtype=dtype, device="cuda"), torch.full((128, h_kv, d), float("nan"), dtype=dtype, device="cuda")])
+        for _ in range(2)
+    )
+    bhsd = lambda t: t.permute(1, 0, 2).unsqueeze(0)  # noqa: E731
+    o = torch.full_like(q, float("nan"))
+    stats = torch.full((q.shape[0], h_q), float("nan"), dtype=torch.float32, device="cuda")  # token-major packed (T, H) Stats
+    envelope = (_bhsd(len(_THD_Q), h_q, max(_THD_Q), d, dtype), _bhsd(len(_THD_Q), h_kv, max(_THD_KV), d, dtype))
+    api = _thd_plan(envelope, bi=bi, causal=causal)
+    workspace = torch.empty(api.scratch_workspace_bytes(), dtype=torch.uint8, device="cuda")
+    api.execute(
+        q_tensor=bhsd(q), k_tensor=bhsd(k), v_tensor=bhsd(v), o_tensor=bhsd(o), lse_tensor=stats, seq_q_lens=cu_q, seq_kv_lens=cu_k, workspace=workspace
+    )
+    torch.cuda.synchronize()
+    for i, (qlen, klen) in enumerate(zip(_THD_Q, _THD_KV)):
+        rows, keys = slice(int(cu_q[i]), int(cu_q[i + 1])), slice(int(cu_k[i]), int(cu_k[i + 1]))
+        qs, ks, vs = (bhsd(t[r]).contiguous() for t, r in ((q, rows), (k, keys), (v, keys)))
+        scores = (qs.double() @ ks.double().repeat_interleave(h_q // h_kv, 1).transpose(-1, -2)) * d**-0.5
+        if causal:
+            scores.masked_fill_(torch.ones(qlen, klen, dtype=torch.bool, device="cuda").triu(klen - qlen + 1), -float("inf"))
+        expected = torch.softmax(scores, -1) @ vs.double().repeat_interleave(h_q // h_kv, 1)
+        torch.testing.assert_close(bhsd(o[rows]).double(), expected, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(stats[rows].t().unsqueeze(0).double(), torch.logsumexp(scores, -1), atol=1e-3, rtol=1e-4)
+        if bi:
+            alone, o_alone, stats_alone = _plan(
+                "d128", qs, ks, vs, stats=True, tile_m=128, tile_n=128, batch_invariant=True, is_causal=causal, causal_bottom_right=causal
+            )
+            alone.execute(q_tensor=qs, k_tensor=ks, v_tensor=vs, o_tensor=o_alone, lse_tensor=stats_alone)
+            torch.cuda.synchronize()
+            assert torch.equal(bhsd(o[rows]).contiguous().view(torch.int16), o_alone.contiguous().view(torch.int16)), i
+            assert torch.equal(stats[rows].t().unsqueeze(0).contiguous().view(torch.int32), stats_alone.contiguous().view(torch.int32)), i
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@torch_fork_set_rng(seed=1741)
+def test_d128_thd_graph_engine_pin(dtype):
+    """A graph-API THD declaration (ragged offsets, per-sequence lengths, bottom-right causal) pinned to the public D128
+    engine at TILE_M = 128 builds and matches an FP64 reference per sequence; unpinned, the same graph's first plan is
+    not that engine (THD placement on it is pin-only)."""
+    import cudnn
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
+
+    h_q, h_kv, d = 4, 2, 128
+    b, s_q, s_kv = len(_THD_Q), max(_THD_Q), max(_THD_KV)
+    io = cudnn.data_type.HALF if dtype == torch.float16 else cudnn.data_type.BFLOAT16
+    cu = {n: torch.tensor([0, *torch.tensor(lens).cumsum(0).tolist()], dtype=torch.int32, device="cuda") for n, lens in (("q", _THD_Q), ("kv", _THD_KV))}
+    q = torch.randn(int(cu["q"][-1]), h_q, d, dtype=dtype, device="cuda")
+    k, v = (torch.randn(int(cu["kv"][-1]), h_kv, d, dtype=dtype, device="cuda") for _ in range(2))
+    o = torch.full_like(q, float("nan"))
+    stats = torch.full((q.shape[0], h_q, 1), float("nan"), dtype=torch.float32, device="cuda")
+    d128_id = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()["sdpa_fwd_sm90_d128_multi_q"]
+
+    def graph(pin):
+        g = cudnn.pygraph(io_data_type=io, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+        vp = {}
+
+        def ragged(node, per_token, which):
+            ro = g.tensor(dim=[b + 1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT32)
+            node.set_ragged_offset(ro)
+            vp[ro] = (cu[which] * per_token).contiguous()
+
+        nodes = {}
+        for name, heads, seq, which in (("q", h_q, s_q, "q"), ("k", h_kv, s_kv, "kv"), ("v", h_kv, s_kv, "kv")):
+            nodes[name] = g.tensor(dim=[b, heads, seq, d], stride=[seq * heads * d, d, heads * d, 1], data_type=io)
+            ragged(nodes[name], heads * d, which)
+        vp.update({nodes["q"]: q, nodes["k"]: k, nodes["v"]: v})
+        lens = {}
+        for name, values in (("q", _THD_Q), ("kv", _THD_KV)):
+            lens[name] = g.tensor(dim=[b, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT32)
+            vp[lens[name]] = torch.tensor(values, dtype=torch.int32, device="cuda").view(b, 1, 1, 1)
+        out, st = g.sdpa(
+            q=nodes["q"],
+            k=nodes["k"],
+            v=nodes["v"],
+            attn_scale=d**-0.5,
+            generate_stats=True,
+            use_padding_mask=True,
+            seq_len_q=lens["q"],
+            seq_len_kv=lens["kv"],
+            use_causal_mask_bottom_right=True,
+        )
+        out.set_output(True).set_dim([b, h_q, s_q, d]).set_stride([s_q * h_q * d, d, h_q * d, 1])
+        ragged(out, h_q * d, "q")
+        st.set_output(True).set_data_type(cudnn.data_type.FLOAT).set_dim([b, h_q, s_q, 1]).set_stride([s_q * h_q, 1, h_q, 1])
+        ragged(st, h_q, "q")
+        vp.update({out: o, st: stats})
+        g.validate()
+        g.build_operation_graph()
+        if pin:
+            g.create_execution_plan(d128_id, SdpaFwdKnobs(tile_m=128, tile_n=128, cga=1, pack_gqa=False, split_kv=1))
+            g.select_plan(len(g.plans) - 1)
+        else:
+            g.create_execution_plans([cudnn.heur_mode.A])
+        g.check_support()
+        return g, vp
+
+    auto, _ = graph(pin=False)
+    assert auto.get_engine_and_knobs_at_index(0)[0] != d128_id
+    g, vp = graph(pin=True)
+    assert g.get_engine_and_knobs_at_index(g._plan_index)[0] == d128_id
+    g.build_plans()
+    ws = torch.empty(max(g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    for i, (qlen, klen) in enumerate(zip(_THD_Q, _THD_KV)):
+        rows, keys = slice(int(cu["q"][i]), int(cu["q"][i + 1])), slice(int(cu["kv"][i]), int(cu["kv"][i + 1]))
+        qs, ks, vs = (t[r].permute(1, 0, 2).double() for t, r in ((q, rows), (k, keys), (v, keys)))
+        scores = (qs @ ks.repeat_interleave(h_q // h_kv, 0).transpose(-1, -2)) * d**-0.5
+        scores.masked_fill_(torch.ones(qlen, klen, dtype=torch.bool, device="cuda").triu(klen - qlen + 1), -float("inf"))
+        expected = torch.softmax(scores, -1) @ vs.repeat_interleave(h_q // h_kv, 0)
+        torch.testing.assert_close(o[rows].permute(1, 0, 2).double(), expected, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(stats[rows, :, 0].t().double(), torch.logsumexp(scores, -1), atol=1e-3, rtol=1e-4)

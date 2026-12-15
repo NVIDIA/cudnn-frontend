@@ -22,9 +22,14 @@ copied into ``stages`` shared-memory buffers with ``cp.async``, and the next
 ``stages - 1`` row groups stream in while the current one is reduced and stored
 (one stage copies only the current row group); such a placement may keep the
 widened row in registers between its two passes (``x_regs``) or read it back
-from shared memory. A ``persistent`` placement launches the CTAs the device holds
+from shared memory. A class with a residual add stages both addends and, when
+it reads the row back, reads the sum written over the staged X. A ``persistent`` placement launches the CTAs the device holds
 at once and walks the row groups; otherwise each CTA takes one row group and the
-hardware scheduler fills the SMs. The compiled kernel is the same either way.
+hardware scheduler fills the SMs. The compiled kernel is the same either way; a
+launch whose grid holds every row group at once compiles its placement apart
+(``one_wave``): each CTA takes one step, loads its words of the scale with its rows
+and may form encode scales without the table. That changes the code, not the bits,
+and serves only a grid of every row group.
 
 ``L / C`` and ``T`` are multiples of 32 unless the row is one group of fewer
 lanes, so the partner of lane ``c * L / C + t + i * T`` at an offset ``< 32`` is
@@ -65,7 +70,9 @@ class Knobs:
     ``stages`` row-group buffers in shared memory carry a ``cp.async`` prefetch ``stages - 1`` row groups deep.
     ``x_regs`` keeps the widened row in registers between the reduction and the store pass; without it a staged
     placement reads the row back from shared memory for the store pass. ``persistent`` sizes the grid to the
-    resident CTAs; otherwise the grid has one CTA per row group.
+    resident CTAs; otherwise the grid has one CTA per row group. ``one_wave`` marks a launch whose grid holds every row
+    group at once, so that each CTA takes at most one; its kernel serves no other grid (see ``kernel`` and
+    ``_heuristic.mark_one_wave``).
     """
 
     threads_per_row: int
@@ -74,6 +81,7 @@ class Knobs:
     x_regs: bool = True
     persistent: bool = True
     cluster: int = 1
+    one_wave: bool = False
 
     @property
     def cta_threads(self) -> int:
@@ -84,13 +92,18 @@ class Knobs:
         return cls.lanes // (self.cluster * self.threads_per_row)
 
     def staged_elements(self, cls: RmsNormClass) -> int:
-        """Elements of one row a CTA stages: the row, or the granules of the CTA's lanes in a cluster."""
+        """Elements of one input row a CTA stages: the row, or the granules of the CTA's lanes in a cluster."""
         if self.cluster == 1:
             return cls.hidden
         return cls.granules_per_lane * (cls.lanes // self.cluster) * cls.vector
 
     def elements_per_thread(self, cls: RmsNormClass) -> int:
         return self.lanes_per_thread(cls) * cls.granules_per_lane * cls.vector
+
+
+def staged_bytes(knobs: Knobs, cls: RmsNormClass) -> int:
+    """Shared memory of the staged row-group buffers of one CTA: every input row of each row group, per stage."""
+    return knobs.stages * knobs.rows_per_cta * cls.input_rows * knobs.staged_elements(cls) * ELEMENT_BYTES[cls.in_dtype]
 
 
 def stageable(cls: RmsNormClass) -> bool:
@@ -119,7 +132,7 @@ def well_formed(knobs: Knobs, cls: RmsNormClass) -> bool:
         return False
     if knobs.cta_threads > MAX_CTA_THREADS or knobs.cta_threads % 32:
         return False
-    if knobs.stages not in STAGES or knobs.stages * r * knobs.staged_elements(cls) * ELEMENT_BYTES[cls.in_dtype] > MAX_STAGED_BYTES:
+    if knobs.stages not in STAGES or staged_bytes(knobs, cls) > MAX_STAGED_BYTES:
         return False
     if knobs.stages and not stageable(cls):
         return False

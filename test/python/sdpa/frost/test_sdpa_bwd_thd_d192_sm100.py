@@ -51,6 +51,39 @@ def test_rectangular_thd_rebind_and_replay(monkeypatch, cudnn_handle, dt, token_
         cudnn.set_stream(cudnn_handle, saved_stream)
 
 
+@pytest.mark.parametrize("dt", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize(
+    "d,d_v,hq,hkv,causal,bottom_right,window_left",
+    [
+        (64, 64, 2, 2, True, False, None),
+        (64, 64, 8, 2, False, False, None),
+        (32, 32, 2, 2, True, True, 129),
+        (96, 96, 8, 2, True, False, None),
+        (128, 128, 8, 2, True, False, None),
+        (160, 160, 2, 2, False, False, None),
+        (256, 192, 2, 2, True, False, None),
+        (128, 64, 8, 1, True, False, None),
+    ],
+    ids=["d64", "d64-gqa-unmasked", "d32-window", "d96-gqa", "d128-gqa", "d160-unmasked", "d256x192", "d128x64-mqa"],
+)
+def test_head_pair_envelope_thd(cudnn_handle, dt, d, d_v, hq, hkv, causal, bottom_right, window_left):
+    """Packed head pairs under (256, 256) run the (256, 256) body over real-width tensor maps."""
+    p = thd.make_payload(
+        dt, True, (257, 93, 128), (383, 129, 267), 0, False, hq=hq, hkv=hkv, causal=causal, bottom_right=bottom_right, window_left=window_left, d=d, d_v=d_v
+    )
+    saved_stream = cudnn.get_stream(cudnn_handle)
+    try:
+        graph, execute = thd.make_graph(p, True, cudnn_handle)
+        p["ws"] = torch.empty(graph.get_workspace_size(), dtype=torch.uint8, device="cuda")
+        p["snapshots"] = thd.snapshots(p)
+        thd.poison(p)
+        execute(p)
+        torch.cuda.synchronize()
+        thd.check(p)
+    finally:
+        cudnn.set_stream(cudnn_handle, saved_stream)
+
+
 @pytest.mark.parametrize("hq,hkv", [(2, 2), (8, 2)], ids=["mha", "gqa"])
 @pytest.mark.parametrize(
     "causal,bottom_right,window_left", [(False, False, None), (True, False, None), (True, True, 129)], ids=["unmasked", "top-left", "window"]

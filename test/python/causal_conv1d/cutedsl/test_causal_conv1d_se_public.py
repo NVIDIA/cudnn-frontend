@@ -140,6 +140,56 @@ def test_b2b_outputs_and_gradients(dtype, projection_width, mixer_width):
         )
 
 
+@pytest.mark.parametrize(
+    "route,dtype,channel_last",
+    [("tuned", torch.bfloat16, True), ("general", torch.float16, True), ("general", torch.float32, False), ("b2b", torch.float32, False)],
+    ids=["tuned-bf16", "general-fp16-channel-last", "general-fp32-ncw", "b2b-fp32"],
+)
+def test_backward_copies_a_gradient_that_starts_off_a_16_byte_boundary(monkeypatch, route, dtype, channel_last):
+    """A contiguous gradient view can start between 16-byte boundaries, where the kernels' 128-bit loads cannot read."""
+    _dsl()
+    from cudnn.causal_conv1d_se import b2b, dense
+    from cudnn.ops import b2b_causal_conv1d, causal_conv1d
+
+    torch.manual_seed(20261215)
+    if route == "b2b":
+        shapes = ((2, 24, 96), (24, 3), (8, 8), (8,))
+        leaves = [(torch.randn(shape, device="cuda", dtype=dtype) * 0.25).requires_grad_() for shape in shapes]
+        y = b2b_causal_conv1d(*leaves, backend="se")
+    else:
+        leaves = [t.detach().requires_grad_() for t in _dense_inputs(dtype, (2, 264, 96), 4, channel_last)]
+        assert dense._tuned(*leaves, "silu") == (route == "tuned")
+        y = causal_conv1d(*leaves, "silu", backend="se")
+    batch, channels, tokens = y.shape
+    # The kernels' own layout, one element past an aligned address.
+    storage = torch.randn(y.numel() + 1, device="cuda", dtype=dtype)[1:]
+    offset = storage.view(batch, tokens, channels).transpose(1, 2) if channel_last else storage.view(batch, channels, tokens)
+    aligned = offset.clone()
+    assert offset.data_ptr() % 16 and not aligned.data_ptr() % 16 and aligned.stride() == offset.stride()
+
+    addresses = []
+
+    def record(module, name, position):
+        original = getattr(module, name)
+
+        def spy(*args):
+            addresses.extend(t.data_ptr() % 16 for t in args[position] if isinstance(t, torch.Tensor))
+            return original(*args)
+
+        monkeypatch.setattr(module, name, spy)
+
+    record(dense, "_launch", 1)
+    record(dense, "launch", 3)
+    record(b2b, "launch", 3)
+    got = torch.autograd.grad(y, leaves, offset, retain_graph=True)
+    want = torch.autograd.grad(y, leaves, aligned)
+    assert addresses and not any(addresses)
+    assert torch.equal(_bits(got[0]), _bits(want[0]))
+    # Parameter gradients are reduced with atomics, so their bits can change between launches.
+    for out, ref in zip(got[1:], want[1:]):
+        torch.testing.assert_close(out.float(), ref.float(), atol=1e-2 * max(float(ref.abs().max()), 1.0), rtol=1e-2)
+
+
 def test_routes_compile_fullgraph():
     _dsl()
     from cudnn.ops import b2b_causal_conv1d, causal_conv1d

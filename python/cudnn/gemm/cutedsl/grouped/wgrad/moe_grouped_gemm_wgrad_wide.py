@@ -35,6 +35,9 @@ from ..moe_persistent_scheduler import (
 from ..moe_utils import compute_expert_token_range
 from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 
+#: ``pdl_mode`` values; the first is the default.
+PDL_MODES = ("wait_at_start", "wait_then_trigger", "trigger_then_wait_at_exit")
+
 
 class MoEGroupedGemmWgradWideBF16Kernel:
     """BF16 MoE wgrad kernel (2Dx2D), dense output, Tensor2D input, 2-CTA 256 x 512 tiles, FP32 accumulation.
@@ -46,6 +49,14 @@ class MoEGroupedGemmWgradWideBF16Kernel:
     :param use_pdl: Launch as the programmatic dependent of the kernel before it on the stream (the counter reset
         kernel is launched the same way); every thread waits for that grid before its first global memory access.
     :param launch_pdl_dependents_at_entry: Let this kernel's own programmatic dependent launch at its entry.
+    :param pdl_mode: Where the kernel waits for the grid before it on the stream and where it lets its own dependent
+        launch. ``"wait_at_start"`` (default) is the ``use_pdl`` wait above, with a trigger at entry only with
+        ``launch_pdl_dependents_at_entry``. The other two need ``use_pdl`` and place the trigger themselves (no
+        ``launch_pdl_dependents_at_entry``). ``"wait_then_trigger"``: the same wait, then every thread lets the dependent
+        launch, so the dependent starts only once the grid before this one (and everything it waited for) has ended.
+        ``"trigger_then_wait_at_exit"`` lets the dependent launch at entry and waits at exit, so the GEMM runs beside
+        that grid: the caller guarantees that grid writes no input of this GEMM. The call must launch no counter reset
+        (with ``atomic_counter_claim``, pass a ``scheduler_counter``).
     """
 
     N_HALVES = 2  # 256-column MMA tiles per work tile
@@ -61,7 +72,12 @@ class MoEGroupedGemmWgradWideBF16Kernel:
         atomic_counter_claim: bool = False,
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
+        pdl_mode: str = "wait_at_start",
     ):
+        if pdl_mode not in PDL_MODES:
+            raise ValueError(f"pdl_mode must be one of {PDL_MODES}, got {pdl_mode!r}")
+        if pdl_mode != "wait_at_start" and (not use_pdl or launch_pdl_dependents_at_entry):
+            raise ValueError(f"pdl_mode={pdl_mode!r} requires use_pdl and sets the trigger itself (no launch_pdl_dependents_at_entry)")
         self.expert_cnt = expert_cnt
         self.acc_dtype = cutlass.Float32
         self.mma_inst_mn = (256, 256)
@@ -73,6 +89,11 @@ class MoEGroupedGemmWgradWideBF16Kernel:
         self.atomic_counter_claim = atomic_counter_claim
         self.use_pdl = use_pdl
         self.launch_pdl_dependents_at_entry = launch_pdl_dependents_at_entry
+        self.pdl_mode = pdl_mode
+        self._trigger_at_entry = launch_pdl_dependents_at_entry or pdl_mode == "trigger_then_wait_at_exit"
+        self._wait_at_start = use_pdl and pdl_mode != "trigger_then_wait_at_exit"
+        self._wait_at_exit = pdl_mode == "trigger_then_wait_at_exit"
+        self._trigger_after_wait = pdl_mode == "wait_then_trigger"
 
         self.occupancy = 1
         self.epilogue_warp_id = tuple(range(8))
@@ -254,6 +275,11 @@ class MoEGroupedGemmWgradWideBF16Kernel:
         # No per-expert descriptors: a helper launch only resets the atomic-counter-claim counter. A caller's
         # scheduler_counter is never reset here: launches sharing it split one tile list.
         if cutlass.const_expr(self.atomic_counter_claim and not caller_counter):
+            if cutlass.const_expr(self._wait_at_exit):
+                raise ValueError(
+                    "pdl_mode='trigger_then_wait_at_exit' with atomic_counter_claim needs a caller's scheduler_counter: "
+                    "the GEMM would claim before its counter reset ends"
+                )
             self.counter_reset_kernel(workspace.iterator).launch(
                 grid=(1, 1, 1),
                 block=(1, 1, 1),
@@ -340,7 +366,7 @@ class MoEGroupedGemmWgradWideBF16Kernel:
         scheduler_counter_ptr=None,
     ):
         """Run the body traced for the cluster shape this CTA was launched with (preferred or fallback)."""
-        if cutlass.const_expr(self.launch_pdl_dependents_at_entry):
+        if cutlass.const_expr(self._trigger_at_entry):
             cute.arch.griddepcontrol_launch_dependents()
         common = (
             tma_atom_c,
@@ -372,6 +398,10 @@ class MoEGroupedGemmWgradWideBF16Kernel:
                     cluster_layout_vmnk_fb,
                     *common,
                 )
+        # pdl_mode='trigger_then_wait_at_exit': every thread waits for the grid before this one last, so this grid ends
+        # after it.
+        if cutlass.const_expr(self._wait_at_exit):
+            cute.arch.griddepcontrol_wait()
 
     kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 
@@ -509,8 +539,11 @@ class MoEGroupedGemmWgradWideBF16Kernel:
         pipeline_init_wait(cluster_shape_mn=cluster_shape_mn)
         # use_pdl: the setup above touches no global memory; the kernel before this one on the stream (the counter
         # reset, or the producer of A, B, the offsets or the output) may still be running, so every thread waits here.
-        if cutlass.const_expr(self.use_pdl):
+        # pdl_mode='trigger_then_wait_at_exit' moves this wait to the kernel's end.
+        if cutlass.const_expr(self._wait_at_start):
             cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(self._trigger_after_wait):
+            cute.arch.griddepcontrol_launch_dependents()
 
         # TMEM: epilogue warp 0 allocates, and the MMA and epilogue warps wait for it on a subset barrier
         tmem.allocate(self.num_tmem_alloc_cols)

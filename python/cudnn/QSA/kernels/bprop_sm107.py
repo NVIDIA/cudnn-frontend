@@ -50,6 +50,7 @@ from .bprop_sm100 import (
     DP_TT,
     F32,
     GQ,
+    _load_padded_q_do,
     I32,
     L2_EVICT_FIRST,
     LOG2E,
@@ -222,12 +223,14 @@ def qsa_bwd_sparse_key_sm107_kernel(
                             if i < nq:
                                 if cutlass.const_expr(HKV == 2):
                                     for s in cutlass.range_constexpr(4):
-                                        prims.cp_async_bulk_tensor_shared_cta_global(
-                                            sb + (PB.off_q + s * PB.slab + i * 3072) // 4, tma_q.get_ptr(), (s * 64, 0, qids[i]), b_full.subview(slot)
-                                        )
-                                        prims.cp_async_bulk_tensor_shared_cta_global(
-                                            sb + (PB.off_do + s * PB.slab + i * 3072) // 4, tma_do.get_ptr(), (s * 64, 0, qids[i]), b_full.subview(slot)
-                                        )
+                                        dst_q = sb + (PB.off_q + s * PB.slab + i * 3072) // 4
+                                        dst_do = sb + (PB.off_do + s * PB.slab + i * 3072) // 4
+                                        bar = b_full.subview(slot)
+                                        if cutlass.const_expr(GH < GQ):
+                                            _load_padded_q_do(dst_q, dst_do, tma_q, tma_do, bar, s, qids[i], GH)
+                                        else:
+                                            prims.cp_async_bulk_tensor_shared_cta_global(dst_q, tma_q.get_ptr(), (s * 64, 0, qids[i]), bar)
+                                            prims.cp_async_bulk_tensor_shared_cta_global(dst_do, tma_do.get_ptr(), (s * 64, 0, qids[i]), bar)
                                 elif cutlass.const_expr(GH == GQ):
                                     prims.cp_async_bulk_tensor_shared_cta_global(
                                         sb + (PB.off_q + i * 4 * PB.slab) // 4, tma_q.get_ptr(), (0, 0, 0, qids[i]), b_full.subview(slot)
@@ -540,8 +543,9 @@ def _sparse_key_host(
 ):
     T = q.shape[0]
     if cutlass.const_expr(HKV == 2):
-        tma_q = cuda.create_tensor_map_tiled_from_view(q, box_dims=(1, 24, 64), stride_order=(2, 1, 0), swizzle=cuda.TensorMapSwizzle.s128b)
-        tma_do = cuda.create_tensor_map_tiled_from_view(do, box_dims=(1, 24, 64), stride_order=(2, 1, 0), swizzle=cuda.TensorMapSwizzle.s128b)
+        qbox = (1, GH if GH < GQ else 2 * GH, 64)
+        tma_q = cuda.create_tensor_map_tiled_from_view(q, box_dims=qbox, stride_order=(2, 1, 0), swizzle=cuda.TensorMapSwizzle.s128b)
+        tma_do = cuda.create_tensor_map_tiled_from_view(do, box_dims=qbox, stride_order=(2, 1, 0), swizzle=cuda.TensorMapSwizzle.s128b)
     else:
         q_layout = cute.make_layout((T, GH, 4, 64), stride=(GH * D, D, 64, 1))
         if cutlass.const_expr(GH == GQ):

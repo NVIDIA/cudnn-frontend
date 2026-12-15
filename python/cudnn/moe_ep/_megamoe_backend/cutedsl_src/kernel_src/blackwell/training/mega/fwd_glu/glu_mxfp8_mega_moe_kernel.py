@@ -15,6 +15,7 @@ from ......helpers.device_workspace import DeviceWorkspace
 from ......helpers.mxfp8_col_requant import Mxfp8ColRequant
 from ......helpers.smem_workspace import SmemWorkspace
 from ......helpers.topk_reduce import TopkReduce
+from ......helpers.training_fwd_batch_invariant import validate_training_fwd_batch_invariant
 from ......helpers.utils import ceil_div, round_up
 from ......quant_def import CombineFormat, QuantKind
 from ......communication.nvlink_domain.token_comm_deterministic import TokenCommDeterministic
@@ -63,6 +64,7 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
             "max_recv_size_per_rank": int,
             "data_token_capacity": OptionalRequirement(int),
             "gate_up_clamp": Optional[float],
+            "batch_invariant": OptionalRequirement(bool),
         }
 
     @classmethod
@@ -90,6 +92,7 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
             "generate_c": bool,
             "use_stg_fc1": bool,
             "use_stg_fc1_c": OptionalRequirement(bool),
+            "gate_up_interleaved": OptionalRequirement(bool),
             "act_func": str,
             "fc2_use_bulk": bool,
             "fc2_tma_stages": OptionalRequirement(int),
@@ -114,6 +117,9 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
             f"weight{self.weight_storage_mode}"
             + ("_stgfc11" if self.use_stg_fc1 else "")
             + ("_stgfc1c1" if self.use_stg_fc1_c else "")
+            + ("" if self.gate_up_interleaved else "_gusplit")
+            + ("_bi_v1" if self.batch_invariant else "")
+            + (f"_cqctas{self._col_quant_num_ctas}" if self.batch_invariant and self.enable_col_quant and self._col_quant_num_ctas > 0 else "")
             + ("_skiptopk" if self.skip_topk_reduce else "")
             + ("_clearcoltail1" if self.enable_col_quant else "")
             + (f"_lb{self.load_balance_mode}" if self.load_balance_mode != "static" else "")
@@ -136,7 +142,7 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
             )
             return make_fake_compact_tensor(dtype, extents, stride_order=stride_order, assumed_align=alignment)
 
-        tokens = self.max_tokens_per_rank
+        tokens = 1 if self.batch_invariant else self.max_tokens_per_rank
         aux_shapes = self.get_aux_output_shapes()
         hidden = self.hidden_size
         intermediate_gateup = self.intermediate_gateup_size
@@ -295,8 +301,18 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
         col_quant_num_ctas: int = -1,
         weight_storage_mode: WeightStorageMode = "contiguous",
         use_stg_fc1_c: bool = False,
+        gate_up_interleaved: bool = True,
+        batch_invariant: bool = False,
+        is_inference: bool = False,
     ) -> "Sm100MegaMoEMxfp8GluKernel":
-        """Build the ``(ProblemDesc, ImplDesc)`` pair from the legacy flat signature."""
+        """Build the ``(ProblemDesc, ImplDesc)`` pair from the legacy flat signature.
+
+        ``is_inference=True`` disables ``generate_c`` and ``enable_col_quant``.
+        """
+        if is_inference:
+            generate_c = False
+            use_stg_fc1_c = False
+            enable_col_quant = False
         if static_expert_shape is None:
             raise NotImplementedError("Sm100MegaMoEMxfp8GluKernel requires a static_expert_shape.")
         if hidden != static_expert_shape[2]:
@@ -323,6 +339,7 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
                     else {}
                 ),
                 "gate_up_clamp": gate_up_clamp,
+                "batch_invariant": batch_invariant,
             }
         )
         impl_desc = ImplDesc(
@@ -354,6 +371,8 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
                 # OptionalRequirement: present only when set (absent == None).
                 **({"fc2_tma_stages": fc2_tma_stages} if fc2_tma_stages is not None else {}),
                 **({"skip_topk_reduce": True} if skip_topk_reduce else {}),
+                # Present only for the non-interleaved fc1 weight layout (absent == interleaved).
+                **({"gate_up_interleaved": False} if not gate_up_interleaved else {}),
                 # Col-quant keys present only when enabled
                 **(
                     {
@@ -369,6 +388,9 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
         self._validate_desc_inputs(problem_desc, impl_desc)
+        self.batch_invariant = problem_desc.get("batch_invariant", False)
+        if self.batch_invariant:
+            validate_training_fwd_batch_invariant(problem_desc, impl_desc)
 
         # -- Extract descriptors into locals matching the legacy param names so the body below
         #    is unchanged; derive the base-class flat inputs (static_expert_shape, ab_dtype). --
@@ -464,6 +486,7 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
             generate_c=generate_c,
             use_stg_fc1=use_stg_fc1,
             use_stg_fc1_c=use_stg_fc1_c,
+            gate_up_interleaved=impl_desc.get("gate_up_interleaved") is not False,
             act_func=act_func,
             fc2_use_bulk=fc2_use_bulk,
             fc2_tma_stages=fc2_tma_stages,
@@ -521,6 +544,7 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
                 "quant_kind": str(quant_kind),
                 "combine_format": combine_format,
                 "apply_topk_at_fc1": True,
+                "batch_invariant": self.batch_invariant,
             }
         )
         tc_impl_desc = ImplDesc(
@@ -561,7 +585,7 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
         self._topk_reduce = (
             None
             if fc2_in_kernel_topk_reduce or skip_topk_reduce
-            else TopkReduce(hidden, num_topk, combine_format)
+            else TopkReduce(hidden, num_topk, combine_format, num_experts=self.num_total_experts if self.batch_invariant else None)
         )
 
         # --- Device workspace (next model): fc1 pool/output + token_comm regions. ---
@@ -793,17 +817,11 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
         self.token_comm.token_in(self.tc_smem_ws, token_comm_storage.buffer.data_ptr())
         if cutlass.const_expr(self.token_comm.token_back_enabled and not self.token_back_standalone):
             self.token_comm.token_back(self.tc_smem_ws, token_comm_storage.buffer.data_ptr())
-            # token_back only drains SMEM reads; finish peer writes before
-            # the CTA tail barrier and cross-rank workspace reset.
-            cute.arch.cp_async_bulk_wait_group(0)
 
     @cute.jit
     def token_comm_hook_token_back_warp_body(self, token_comm_args, token_comm_storage, *, warp_idx, lane_idx, tidx):
         """Standalone token-back warps (12-15): push FC2 output back to source ranks."""
         self.token_comm.token_back(self.tc_smem_ws, token_comm_storage.buffer.data_ptr())
-        # These warps issue their own bulk groups, so they must drain them
-        # before handing completion to the dispatch warps at the tail barrier.
-        cute.arch.cp_async_bulk_wait_group(0)
 
     @cute.jit
     def token_comm_hook_tail_reset_shared_counters(self, token_comm_args, *, warp_idx, lane_idx, tidx):
@@ -990,7 +1008,9 @@ class Sm100MegaMoEMxfp8GluKernel(Sm100Mxfp8GluFc12Kernel, KernelClass):
         # Top-k weights were already applied before FC1 quantization, so the
         # post-kernel reduction is a plain dequantized sum.
         if cutlass.const_expr(not self.reduce_topk_in_kernel and not self.skip_topk_reduce):
-            self._topk_reduce(pre_reduced, pre_reduced_sf, output_activation, None, stream)
+            # Masked slots have no FC2 writer and can contain a previous call's data.
+            indices = topk_indices if cutlass.const_expr(self.batch_invariant) else None
+            self._topk_reduce(pre_reduced, pre_reduced_sf, output_activation, None, stream, topk_indices=indices)
 
         # Post-kernel token-axis MXFP8 requantization of the preserved dispatch-local
         # FC1 activation pool, stored by the tail snapshot of per-expert token counts.

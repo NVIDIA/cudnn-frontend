@@ -149,8 +149,8 @@ def test_sm107_half_row_lists_one_knobless_entry_on_the_rubin_line(cc, want):
 def test_sm100_d256_row_lists_one_knobless_entry_on_the_sm100_line(monkeypatch, cc, listed):
     """The SM100 d256 bf16 / fp16 backward row (slot 7 -> 20607, the 2x2-datapath body) lists one knob-less entry on the
     SM100 line (cc 10.0-10.6: the row's ``sm_hi = 106`` admits every pre-Rubin Blackwell datacenter cc, like the MXFP8
-    row) for the causal GQA graph too, and nowhere else (the other lines list their own rows); on the SM100 line it never
-    lists for d != 256 or for a decode-shaped graph."""
+    row) for the causal GQA graph too, and nowhere else (the other lines list their own rows); on the SM100 line it lists
+    last for a head pair of its envelope (d = 128 below), and never for d = 512 or for a decode-shaped graph."""
     monkeypatch.setattr(bwd_engines, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.0")))
     assert any(s.name == "sdpa_bwd_sm100_d256" for s in bwd_engines.ENGINE_SPECS), "sdpa_bwd_sm100_d256 is not registered"
     facts = _facts(d_qk=256, d_v=256, h_kv=2, dtype=cudnn.data_type.BFLOAT16, causal=True, device_cc=cc)
@@ -161,7 +161,7 @@ def test_sm100_d256_row_lists_one_knobless_entry_on_the_sm100_line(monkeypatch, 
         assert [p.engine_id for p in plans] == [20607]
         assert 20607 not in [p.engine_id for p in recommend("A", _facts(d_qk=512, d_v=512, device_cc=cc), _OFFERED)]
         expected = [20630, 20628, 20629] if cc in ((10, 0), (10, 3)) else [20628]
-        assert [p.engine_id for p in recommend("A", _facts(d_qk=128, d_v=128, device_cc=cc), _OFFERED)] == expected
+        assert [p.engine_id for p in recommend("A", _facts(d_qk=128, d_v=128, device_cc=cc), _OFFERED)] == expected + [20607]
         assert recommend("A", _facts(d_qk=256, d_v=256, s_q=1, device_cc=cc), _OFFERED) == []
 
 
@@ -180,7 +180,8 @@ def test_sm100_d256_row_lists_ahead_of_the_d192_half_row_on_dense_graphs(monkeyp
 
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3), (10, 6), (10, 7), (11, 0)], ids=["cc10.0", "cc10.3", "cc10.6", "cc10.7", "cc11.0"])
 def test_sm100_d128_dense_owners_keep_default_order(monkeypatch, cc):
-    """Dense MHA offers recompute explicitly; grouped and THD retain the accumulation row."""
+    """Dense MHA offers recompute explicitly; grouped and THD retain the accumulation row. The D256 row's head-pair
+    envelope lists after them on its own line (cc 10.0-10.6 and Thor), and alone for a grouped FP16 graph."""
     from cudnn.sdpa.bwd.d128_contract import ACCUMULATION_CCS, PAIR_CCS
 
     monkeypatch.setattr(bwd_engines, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.0")))
@@ -188,12 +189,14 @@ def test_sm100_d128_dense_owners_keep_default_order(monkeypatch, cc):
     expected = [(20630, None), (20628, None)] if cc in ACCUMULATION_CCS else [(20628, None)]
     if cc in PAIR_CCS:
         expected.append((20629, None))
-    assert [(p.engine_id, p.knobs) for p in recommend("A", facts, _OFFERED)] == expected
+    envelope = [(20607, None)] if cc != (10, 7) else []
+    assert [(p.engine_id, p.knobs) for p in recommend("A", facts, _OFFERED)] == expected + envelope
     grouped = recommend("A", _facts(device_cc=cc, h_kv=2, dtype=cudnn.data_type.BFLOAT16), _OFFERED)
     two_cta = [(20631, None)] if cc != (11, 0) else []  # the two-CTA accumulation row keeps its named parts (no Thor)
-    assert [(p.engine_id, p.knobs) for p in grouped] == ([(20630, None)] + two_cta if cc in ACCUMULATION_CCS else [])
+    assert [(p.engine_id, p.knobs) for p in grouped] == ([(20630, None)] + two_cta if cc in ACCUMULATION_CCS else []) + envelope
     assert ((10, 7) in ACCUMULATION_CCS) and ((10, 6) not in ACCUMULATION_CCS)  # the admitted parts are named, the envelope's hypothetical ccs are not
-    assert recommend("A", _facts(device_cc=cc, h_kv=2, dtype=cudnn.data_type.HALF), _OFFERED) == []
+    half_grouped = recommend("A", _facts(device_cc=cc, h_kv=2, dtype=cudnn.data_type.HALF), _OFFERED)
+    assert [(p.engine_id, p.knobs) for p in half_grouped] == envelope
 
 
 @pytest.mark.parametrize(
@@ -207,7 +210,7 @@ def test_sm100_d128_dense_owners_keep_default_order(monkeypatch, cc):
         ((10, 3), 512, [20626, 20627]),
         ((10, 7), 256, [20632]),
         ((10, 7), 128, [20630, 20628, 20629]),  # accumulation default, explicit recompute, then the pair; never the d512 row
-        ((11, 0), 128, [20630, 20628]),  # Thor: the SM100 d128 rows (sm_extra), the cc 10.7 order
+        ((11, 0), 128, [20630, 20628, 20607]),  # Thor: the SM100 d128 rows (sm_extra), the cc 10.7 order, then the D256 row's envelope
         ((12, 0), 512, [20621]),  # SM120's two-subgroup body
     ],
     ids=["sm107-d512", "sm110-d512", "sm107-d264", "sm107-d504", "sm100-d512", "sm103-d512", "sm107-d256", "sm107-d128", "sm110-d128", "sm120-d512"],
@@ -342,6 +345,23 @@ def test_trail_only_rows_rank_behind_the_backend(monkeypatch):
             assert [tag(p) for p in heuristics.propose("A", _facts(d_qk=256, d_v=256), _OFFERED)] == ["backend", "last_resort", "frost"], owner
     monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
     assert [tag(p) for p in heuristics.propose("A", _facts(), _OFFERED)] == ["frost"]
+
+
+def test_sm90_square_study_lifts_squares_of_its_own_request_mode(monkeypatch):
+    """A ``sm90_bwd_`` entry answers the square graphs of its class: a non-square graph keyed the same keeps trailing (the study
+    timed squares only), and a deterministic graph keys its own ``prefill_det`` class."""
+    from cudnn.sdpa import placement_table as pt
+    from cudnn.sdpa.bwd import heuristics
+
+    spec = {s.name: s for s in bwd_engines.ENGINE_SPECS}["sdpa_bwd_sm90"]
+    square = _facts(dtype=cudnn.data_type.BFLOAT16, device_cc=(9, 0), causal=False, s_q=4096, s_kv=4096)
+    key = pt.class_key("sdpa_bwd_sm90", square)
+    monkeypatch.setattr(pt, "TABLE", {key: pt.Entry("always", None, "sm90_bwd_property")})
+    assert heuristics._lifted(spec, square)
+    chunk = dataclasses.replace(square, s_q=2048)
+    assert pt.class_key("sdpa_bwd_sm90", chunk) == key and not heuristics._lifted(spec, chunk)
+    det = dataclasses.replace(square, deterministic=True)
+    assert pt.class_key("sdpa_bwd_sm90", det)[4] == "prefill_det" and not heuristics._lifted(spec, det)
 
 
 @pytest.mark.parametrize("row,cc", [("sdpa_bwd_sm120", (12, 1)), ("sdpa_bwd_sm80", (8, 0)), ("sdpa_fwd_prefill_sm120", (12, 0))])

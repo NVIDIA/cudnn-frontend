@@ -411,10 +411,11 @@ def _run_case(
     bias_dtype: torch.dtype | None = None,  # None = the io dtype
     dbias: bool = True,  # bias only: also request the dBias output
     stats_layout: str = "contiguous",
+    scale_mult: float = 1.0,
 ) -> str:
     h_kv = h_q if h_kv is None else h_kv
     head_dim_v = head_dim if head_dim_v is None else head_dim_v
-    scale = 1.0 / math.sqrt(head_dim)
+    scale = scale_mult / math.sqrt(head_dim)
     q = _bhsd(batch, h_q, s_q, head_dim, dtype, layout=layout)
     k = _bhsd(batch, h_kv, s_kv, head_dim, dtype, layout=layout)
     v = _bhsd(batch, h_kv, s_kv, head_dim_v, dtype, layout=layout)
@@ -574,6 +575,21 @@ def test_sdpa_bwd_dsl_sm120_sequence_tails(mask: str):
         is_causal=mask != "dense",
         causal_bottom_right=mask == "causal_br",
     )
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("mask", ["causal_tl", "causal_br_window", "padding", "bias_causal"])
+@torch_fork_set_rng(seed=7)
+def test_sdpa_bwd_dsl_sm120_negative_scale_masked(mask: str):
+    """A negative attn_scale under a mask: a masked logit must stay excluded, not turn into +inf."""
+
+    kwargs = {
+        "causal_tl": dict(is_causal=True),
+        "causal_br_window": dict(s_q=384, s_kv=1024, is_causal=True, causal_bottom_right=True, window_size_left=127),
+        "padding": dict(padding=([301, 512], [512, 187])),
+        "bias_causal": dict(is_causal=True, bias=True),
+    }[mask]
+    _run_case(head_dim=64, scale_mult=-0.75, **kwargs)
 
 
 @pytest.mark.L0
@@ -1208,8 +1224,11 @@ def test_sdpa_bwd_dsl_sm120_deterministic_numeric(mask: str):
     )
 
 
-def _run_bitwise_case(n_runs: int = 3, padding: tuple[list[int], list[int]] | None = None, **case_kwargs) -> None:
-    """Same inputs, ``n_runs`` independent graph runs: outputs must be bitwise equal."""
+def _run_bitwise_case(
+    n_runs: int = 3, padding: tuple[list[int], list[int]] | None = None, scale_mult: float = 1.0, isolation: bool = False, **case_kwargs
+) -> None:
+    """Same inputs, ``n_runs`` independent graph runs: outputs must be bitwise equal. ``isolation`` also reruns with
+    batch 1's dO changed: batch 0's gradients must keep their bytes."""
 
     batch, heads, dtype = 2, 4, torch.float16
     s_q = case_kwargs.pop("s_q", 1024)
@@ -1217,7 +1236,7 @@ def _run_bitwise_case(n_runs: int = 3, padding: tuple[list[int], list[int]] | No
     head_dim = case_kwargs.pop("head_dim", 64)
     head_dim_v = case_kwargs.pop("head_dim_v", head_dim)
     h_kv = case_kwargs.pop("h_kv", heads)
-    scale = 1.0 / math.sqrt(head_dim)
+    scale = scale_mult / math.sqrt(head_dim)
     q = _bhsd(batch, heads, s_q, head_dim, dtype)
     k = _bhsd(batch, h_kv, s_kv, head_dim, dtype)
     v = _bhsd(batch, h_kv, s_kv, head_dim_v, dtype)
@@ -1243,19 +1262,29 @@ def _run_bitwise_case(n_runs: int = 3, padding: tuple[list[int], list[int]] | No
         assert torch.equal(dq, dq0), f"run {run_i}: dQ is not bitwise reproducible"
         assert torch.equal(dk, dk0), f"run {run_i}: dK is not bitwise reproducible"
         assert torch.equal(dv, dv0), f"run {run_i}: dV is not bitwise reproducible"
+    if isolation:
+        do_other = do.clone()
+        do_other[1:].normal_()
+        dq, dk, dv, _, _ = _run_bwd_graph(q, k, v, o, do_other, stats, scale=scale, deterministic=True, **case_kwargs)
+        for name, got, ref in (("dQ", dq, dq0), ("dK", dk, dk0), ("dV", dv, dv0)):
+            assert torch.equal(got[:1], ref[:1]), f"batch 0 {name} changed with batch 1's dO"
 
 
 @pytest.mark.L0
 @pytest.mark.parametrize("head_dim", [64, 128])
-@pytest.mark.parametrize("mask", ["dense", "causal", "swa"])
+@pytest.mark.parametrize("mask", ["dense", "causal", "swa", "causal_negative_scale"])
 @torch_fork_set_rng(seed=13)
 def test_sdpa_bwd_dsl_sm120_deterministic_bitwise(head_dim: int, mask: str):
-    """Repeated deterministic runs are bitwise identical (dQ relay ordering)."""
+    """Repeated deterministic runs are bitwise identical (dQ relay ordering); a negative attn_scale compiles the
+    mask-after-exp2 variant."""
 
+    negative = mask == "causal_negative_scale"
     _run_bitwise_case(
         head_dim=head_dim,
         is_causal=mask != "dense",
         window_size_left=127 if mask == "swa" else None,
+        scale_mult=-0.75 if negative else 1.0,
+        isolation=negative,
     )
 
 
@@ -1975,6 +2004,39 @@ class TestPreparedSm120Bwd:
         assert not launches
 
     @pytest.mark.L0
+    def test_standalone_scale_override_matches_the_compiled_sign(self):
+        """A plan compiled for a positive scale refuses a scale_softmax <= 0 override before launch; a plan compiled for a
+        negative scale (the mask-after-exp2 variant) runs a positive override correctly."""
+        from dataclasses import replace
+        from cudnn.sdpa.bwd.api_dsl import SdpaBwdDslSm120
+
+        case = _prepared_bwd_case()
+        args = {name + "_tensor": value for name, value in case.tensors.items()}
+        positive = SdpaBwdDslSm120(**{"sample_" + name: value for name, value in case.tensors.items()}, is_causal=True, scale_softmax=case.scale)
+        positive.check_support()
+        positive.compile()
+        prepared = positive._prepared
+        launches = []
+        positive._prepared = replace(prepared, fn=lambda *a: launches.append(a))
+        for scale in (-case.scale, 0.0):
+            with pytest.raises(ValueError, match="scale_softmax"):
+                positive.execute(**args, scale_softmax=scale, workspace=case.workspace)
+        assert not launches
+        positive._prepared = prepared
+        for name in ("dq", "dk", "dv"):
+            case.tensors[name].fill_(float("nan"))
+        positive.execute(**args, scale_softmax=case.scale, workspace=case.workspace)
+        _check_prepared_bwd(case)
+
+        signed = SdpaBwdDslSm120(**{"sample_" + name: value for name, value in case.tensors.items()}, is_causal=True, scale_softmax=-case.scale)
+        signed.check_support()
+        signed.compile()
+        for name in ("dq", "dk", "dv"):
+            case.tensors[name].fill_(float("nan"))
+        signed.execute(**args, scale_softmax=case.scale, workspace=case.workspace)
+        _check_prepared_bwd(case)
+
+    @pytest.mark.L0
     @pytest.mark.parametrize("role", ["q", "k", "v", "o", "do", "stats", "dq", "dk", "dv"])
     @pytest.mark.parametrize("ordered", [False, True])
     def test_graph_accepts_strided_raw_storage(self, role, ordered):
@@ -2124,3 +2186,103 @@ def test_sdpa_bwd_dsl_sm120_retired_row_record_is_declined(monkeypatch):
     monkeypatch.setattr(sys.modules[__name__], "RECORD_SLOT", 0)
     with pytest.raises((NotImplementedError, cudnn.cudnnGraphNotSupportedError), match="owned by the explicit implementation engine sdpa_bwd_sm120_f16_fused"):
         _run_case(head_dim=64, is_causal=True, q_tile=64, kv_tile=128)
+
+
+@pytest.mark.L0
+def test_sdpa_bwd_dsl_sm120_pdl_waits_behind_an_early_releasing_writer(monkeypatch):
+    """The backward chain's programmatic-dependent-launch form reads no Q / K / V / O / dO / Stats in front of its waits. The six
+    inputs share one buffer that a predecessor writes after releasing its dependents first (``pdl_dependent_copy.
+    EarlyReleaseWriter``: one thread block, several passes, only the last leaves the written bytes), so the chain's kernels may
+    start while their operands hold other bytes. The PDL plan must store the plain plan's dQ / dK / dV bytes, eager and under
+    CUDA graph replay. A control without a wait must see the early start first; where it does not, the case skips (a coverage
+    gap, not a pass)."""
+    _require_dsl()
+    from cudnn.frost.pdl import ENV_DISABLE
+    from cudnn.sdpa.bwd.api_dsl import SdpaBwdDslSm120
+    from pdl_dependent_copy import DependentCopy, EarlyReleaseWriter
+
+    dev = torch.device("cuda")
+    b, h, s, d, dtype = 2, 4, 512, 128, torch.bfloat16
+    scale = 1.0 / math.sqrt(d)
+    gen = torch.Generator(device="cpu").manual_seed(47)
+    q, k, v, do = ((torch.randn(b, s, h, d, generator=gen) * 0.5).to(dtype).to(dev).transpose(1, 2) for _ in range(4))
+    o_ref, stats_ref = _ref_bwd(q, k, v, do, scale=scale)[:2]
+    parts = [t.transpose(1, 2).contiguous().view(torch.uint8).reshape(-1) for t in (q, k, v, o_ref.to(dtype), do)]
+    parts.append(stats_ref.float().contiguous().view(torch.uint8).reshape(-1))
+    new_bytes = torch.cat(parts)
+    stale = torch.zeros_like(new_bytes)
+    buf = stale.clone()
+    views, at = [], 0
+    for p in parts[:5]:
+        views.append(buf[at : at + p.numel()].view(dtype).view(b, s, h, d).transpose(1, 2))
+        at += p.numel()
+    views.append(buf[at:].view(torch.float32).view(b, h, s, 1))
+    grads = tuple(torch.empty(b, s, h, d, dtype=dtype, device=dev).transpose(1, 2) for _ in range(3))
+
+    def plan(pdl):
+        if pdl:
+            monkeypatch.delenv(ENV_DISABLE, raising=False)
+        else:
+            monkeypatch.setenv(ENV_DISABLE, "1")
+        api = SdpaBwdDslSm120(*views, *grads, deterministic=True)
+        api.check_support()
+        api.compile()
+        assert api._k_mod.PARAMS.use_pdl is pdl
+        return api, torch.empty(max(api.scratch_workspace_bytes(), 1), dtype=torch.uint8, device=dev)
+
+    plain, pdl = plan(False), plan(True)
+
+    def backward(p):
+        p[0].execute(*views, *grads, scale_softmax=scale, workspace=p[1])
+
+    buf.copy_(new_bytes)
+    backward(plain)
+    torch.cuda.synchronize()
+    want = tuple(g.clone() for g in grads)
+
+    writer, unwaited = EarlyReleaseWriter(dev, passes=2), DependentCopy(dev, wait=False)
+    tail = 4096
+    seen = torch.zeros(tail, dtype=torch.uint8, device=dev)
+
+    def control():
+        writer(new_bytes, buf)
+        unwaited(buf[-tail:], seen)
+
+    def runs(run, check):
+        hits = 0
+        for _ in range(4):
+            buf.copy_(stale)
+            seen.zero_()
+            for g in grads:
+                g.fill_(float("nan"))
+            torch.cuda.synchronize()
+            run()
+            torch.cuda.synchronize()
+            assert torch.equal(buf, new_bytes), "the writer leaves the written bytes"
+            hits += check()
+        return hits
+
+    def replayed(body):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            body()
+        return graph.replay
+
+    control()
+    torch.cuda.synchronize()
+    early = runs(control, lambda: int(not torch.equal(seen, new_bytes[-tail:])))
+    early += runs(replayed(control), lambda: int(not torch.equal(seen, new_bytes[-tail:])))
+    if early == 0:
+        pytest.skip("a dependent without a wait never started early on this device (a coverage gap, not a pass)")
+
+    def chain():
+        writer(new_bytes, buf)
+        backward(pdl)
+
+    def same():
+        for name, got, ref in zip(("dQ", "dK", "dV"), grads, want):
+            assert torch.equal(got.view(torch.int16), ref.view(torch.int16)), f"{name} bytes differ from the plain plan's"
+        return 0
+
+    runs(chain, same)
+    runs(replayed(chain), same)

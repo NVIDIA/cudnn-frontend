@@ -5,6 +5,7 @@
 import torch
 from torch import Tensor
 
+from .dense import _aligned_gradient
 from .runtime import admit, launch, reject_atomic_reductions, require_aligned, source_digest
 
 _WHAT = "SE b2b_causal_conv1d"
@@ -44,8 +45,8 @@ def _backward(
 
     admit(_WHAT, x.device)
     reject_atomic_reductions(_WHAT)
-    # Autograd may provide broadcast gradients; materialize them at this allocating API boundary.
-    grad_y_gated = grad_y_gated.contiguous()
+    # Autograd may provide broadcast or offset gradients; materialize them at this allocating API boundary.
+    grad_y_gated = _aligned_gradient(grad_y_gated)
     require_aligned(_WHAT, x, weights_proj, weights_mixer, skip_bias, y, grad_y_gated)
     # FP16 and BF16 parameter gradients accumulate in FP32; FP32 and FP64 in their own type.
     compute = torch.float64 if x.dtype == torch.float64 else torch.float32

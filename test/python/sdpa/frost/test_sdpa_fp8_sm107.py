@@ -77,6 +77,7 @@ class TestHalfForwardOwnerRegressions:
     from sdpa.frost import native_d64_paged_thd_determinism as _paged_thd
 
     _d512_role_split = staticmethod(_half._d512_role_split)
+    test_packed_sink_combine_counts_virtual_key_once = staticmethod(_half.test_packed_sink_combine_counts_virtual_key_once)
     test_role_split_reference = staticmethod(_half.test_d512_half_prefolded_scale_matches_the_oracle)
     test_role_split_dead_rows = staticmethod(_half.test_d512_half_prefolded_scale_keyless_and_dead_rows)
     test_role_split_masked_leading_tile = staticmethod(_half.test_d512_half_masked_leading_tile_keeps_rows_with_later_keys_finite)
@@ -90,7 +91,6 @@ class TestHalfForwardOwnerRegressions:
     test_wide_thd_batch_and_golden = staticmethod(_paged_thd.test_wide_thd_batch_and_golden)
 
 
-@requires_rubin
 @pytest.mark.L0
 class TestSparseDecodeForwardRegressions:
     """Exercise the reference ABI and explicit decode body through the CI entry."""
@@ -114,6 +114,17 @@ class TestE4M3PeakedRowTailMass:
     from sdpa.frost import test_sdpa_fwd_fp8_peaked_row as _peaked
 
     test_keeps_tail_mass = staticmethod(_peaked.test_e4m3_peaked_row_keeps_tail_mass)
+
+
+@requires_rubin
+class TestSignedRuntimeScale:
+    """Keep the signed and zero attn_scale regressions in the selected SM107 CI entry."""
+
+    from sdpa.frost import test_sdpa_bwd_dsl_sm107 as _bwd
+    from sdpa.frost import test_sdpa_fwd_dsl_sm107 as _fwd
+
+    test_runtime_attn_scale = staticmethod(_bwd.test_runtime_attn_scale_on_the_sm107_lane)
+    test_standalone_zero_attn_scale = staticmethod(_fwd.test_standalone_zero_attn_scale_on_the_sm107_lane)
 
 
 @requires_rubin
@@ -147,6 +158,18 @@ class TestNativeFp8WholeGroupPack:
 
     test_whole_group_pack = staticmethod(_decode.test_native_fp8_whole_group_pack)
     test_whole_group_replay_batch = staticmethod(_determinism.test_whole_group_replay_batch)
+
+
+@requires_rubin
+class TestNativeFp8PagedSwapAB:
+    """Paged D128 per-tensor FP8 decode on the swap-AB body: replay, batch-order and warm-refill bytes."""
+
+    from sdpa.frost import native_fp8_decode_determinism as _determinism
+
+    test_replay_batch = staticmethod(_determinism.test_replay_batch)
+    test_golden = staticmethod(_determinism.test_golden)
+    test_warm_refill = staticmethod(_determinism.test_warm_refill)
+    test_whole_group_swap_ab_replay_batch = staticmethod(_determinism.test_whole_group_swap_ab_replay_batch)
 
 
 @requires_rubin

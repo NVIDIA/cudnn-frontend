@@ -165,7 +165,7 @@ def test_other_sdpa_ops_refuse_it(fake_sm100):
     dims, bshd = (2, 8, 256, 128), (256 * 8 * 128, 128, 8 * 128, 1)
     g = cudnn.pygraph(io_data_type=cudnn.data_type.HALF, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     q, k, v = (g.tensor(dim=dims, stride=bshd, data_type=cudnn.data_type.HALF, name=n) for n in "qkv")
-    o, _ = g.sdpa(q=q, k=k, v=v, attn_scale=0.1, is_inference=True, use_causal_mask=True, causal_exclude_own_block=OWN)
+    o, _ = g.sdpa(q=q, k=k, v=v, attn_scale=0.1, generate_stats=False, use_causal_mask=True, causal_exclude_own_block=OWN)
     o.set_output(True).set_dim(dims).set_stride(bshd).set_data_type(cudnn.data_type.HALF)
     assert "is an sdpa_mxfp8 op attribute" in (ga.analyze(g).invalid or "")
     assert not _eligible(g)

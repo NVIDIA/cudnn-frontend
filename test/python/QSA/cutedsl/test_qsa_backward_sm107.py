@@ -21,7 +21,7 @@ def rubin():
         pytest.skip("the SM107 backward kernels need SM107 and the oversized shared memory carveout of a CUDA 13.4 driver")
 
 
-@pytest.mark.parametrize("h_kv, group", [(2, 12), (1, 12), (1, 6)])
+@pytest.mark.parametrize("h_kv, group", [(2, 12), (1, 12), (1, 6), (1, 8), (2, 8)])
 @pytest.mark.parametrize("lengths", [(4099,), (3, 2051, 22529)])
 def test_sm107_kernels_match_the_sm100_kernels(rubin, monkeypatch, lengths, h_kv, group):
     # the dense pair kernel alone, then both with packed documents off the 4-token grid

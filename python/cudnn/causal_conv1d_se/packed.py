@@ -277,6 +277,10 @@ def _backward(
         if dfinal is not None:
             _launch("state_backward", (cu, dfinal, dx, di), weight.shape[1], silu)
         return dx, dw, db, di
+    if x.stride() == (x.shape[1], 1) and (dy.stride() != x.stride() or dy.data_ptr() % 16):
+        # Autograd may provide a broadcast, column-major, or misaligned gradient. One row-major
+        # copy keeps that layout from moving contiguous tokens off the specialized kernels.
+        dy = dy.clone(memory_format=torch.contiguous_format)
     dx = torch.empty(x.shape, device=x.device, dtype=x.dtype)
     dw = torch.empty_like(weight)
     db = torch.empty_like(bias) if bias is not None else None

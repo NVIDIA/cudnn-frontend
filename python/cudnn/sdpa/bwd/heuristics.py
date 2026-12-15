@@ -150,7 +150,7 @@ backend declines it (a correctness fallback, not a performance claim) -- except 
 leads the graph's class (:func:`_measured_lead`) or the graph is in the quantized lead box (:func:`_sm100_quantized_leads`)."""
 
 
-SQUARE_ONLY_STUDIES = ("sm80_bwd_square_", "sm120_bwd_", "sm120_det_bwd_", "sm80_det_bwd_")
+SQUARE_ONLY_STUDIES = ("sm80_bwd_square_", "sm120_bwd_", "sm120_det_bwd_", "sm80_det_bwd_", "sm90_bwd_")
 """Study name prefixes whose train and holdout timed square graphs only. ``class_key`` excludes squareness (Rule S12: a feature the key does not
 hold), so a non-square graph that one of their entries answers for keeps trailing. A100 under a left window: every square holdout case ran faster
 than the backend, while q < kv ran up to 1.45x slower in the same classes (b12 40/8 d64 q128 kv8960, 7.0 vs 4.8 ms). RTX 5090 (cc 12.0): the
@@ -270,8 +270,12 @@ def propose(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
 
 def _lists_last(spec: EngineSpec, facts) -> bool:
     """Rows listed after the other eligible rows: the d192 half row on a dense graph, where the d256 row's native
-    192/128 geometry serves the same declaration."""
-    return policy_name(spec) == "sdpa_bwd_sm100_d192" and not facts.thd
+    192/128 geometry serves the same declaration, and the d256 row on a head pair below its native geometries, which
+    the rows native to that pair serve first."""
+    name = policy_name(spec)
+    if name == "sdpa_bwd_sm100_d256":
+        return (facts.d_qk, facts.d_v) not in ((256, 256), (192, 128))
+    return name == "sdpa_bwd_sm100_d192" and not facts.thd
 
 
 def _default_rank(spec: EngineSpec, facts) -> int:

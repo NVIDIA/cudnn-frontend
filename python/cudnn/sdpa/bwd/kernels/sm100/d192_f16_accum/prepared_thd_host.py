@@ -9,19 +9,9 @@ import cutlass.cute as cute
 from cuda.bindings import driver
 
 from cudnn.frost.compiled_cache import compile_cached
-from cudnn.sdpa.bwd.kernels.sm100.d192_f16_accum.thd_contract import ABI_VERSION, MAPS_PER_SEQUENCE, ORIGIN_PORTS, workspace_offsets
+from cudnn.sdpa.bwd.kernels.sm100._prepared_d128_common import _io, thd_carve, thd_lengths, thd_stats_view
+from cudnn.sdpa.bwd.kernels.sm100.d192_f16_accum.thd_contract import ABI_VERSION, WIDTH
 from cudnn.sdpa.bwd.kernels.sm100.d192_f16_accum.helpers_thd import host_thd
-
-
-@cute.jit
-def _io(ptr, tokens, heads: cutlass.Constexpr[int], dim: cutlass.Constexpr[int]):
-    return cute.make_tensor(ptr, cute.make_layout((1, tokens, heads, dim), stride=(tokens * heads * dim, heads * dim, dim, 1)))
-
-
-@cute.jit
-def _scratch(payload, offset, dtype: cutlass.Constexpr, shape, strides):
-    ptr = cute.make_ptr(dtype, payload + offset, cute.AddressSpace.gmem, assumed_align=256)
-    return cute.make_tensor(ptr, cute.make_layout(shape, stride=strides))
 
 
 @cute.jit
@@ -65,21 +55,10 @@ def host(
     q, k, v = _io(q_ptr, t_q_phys, heads, 192), _io(k_ptr, t_kv_phys, heads, 192), _io(v_ptr, t_kv_phys, heads, 128)
     o, do = _io(o_ptr, t_q_phys, heads, 128), _io(do_ptr, t_q_phys, heads, 128)
     dq, dk, dv = _io(dq_ptr, t_q_phys, heads, 192), _io(dk_ptr, t_kv_phys, heads, 192), _io(dv_ptr, t_kv_phys, heads, 128)
-    if cutlass.const_expr(token_major):
-        stats = cute.make_tensor(stats_ptr, cute.make_layout((t_q_phys, heads), stride=(heads, 1)))
-    else:
-        stats = cute.make_tensor(stats_ptr, cute.make_layout((1, heads, stats_head_stride), stride=(heads * stats_head_stride, stats_head_stride, 1)))
-    payload = (workspace + cutlass.Int64(255)) & cutlass.Int64(-256)
-    rounded, delta_off, meta_off, origins_off, maps_off, _ = workspace_offsets(batch, heads, t_q)
-    dq_accum = _scratch(payload, cutlass.Int64(0), cutlass.Float32, (1, rounded, heads, 192), (rounded * heads * 192, heads * 192, 192, 1))
-    delta = _scratch(payload, delta_off, cutlass.Float32, (1, heads, rounded), (heads * rounded, rounded, 1))
-    meta = _scratch(payload, meta_off, cutlass.Int32, (4 * batch + 4,), (1,))
-    origins = _scratch(payload, origins_off, cutlass.Int64, (len(ORIGIN_PORTS), batch), (batch, 1))
-    maps = _scratch(payload, maps_off, cutlass.Int64, (MAPS_PER_SEQUENCE * batch * 16,), (1,))
-    q_lens = cute.make_tensor(q_lens_ptr, cute.make_layout((batch + 1,), stride=(1,)))
-    kv_lens = cute.make_tensor(kv_lens_ptr, cute.make_layout((batch + 1,), stride=(1,)))
+    stats = thd_stats_view(stats_ptr, t_q_phys, heads, stats_head_stride, token_major)
+    dq_accum, delta, meta, origins, maps = thd_carve(workspace, batch, heads, t_q, WIDTH)
     ro_ptrs = (ro_q_ptr, ro_k_ptr, ro_v_ptr, ro_o_ptr, ro_do_ptr, ro_dq_ptr, ro_dk_ptr, ro_dv_ptr, ro_stats_ptr)
-    ro = tuple(cute.make_tensor(ptr, cute.make_layout((batch + 1,), stride=(1,))) if cutlass.const_expr(ptr is not None) else None for ptr in ro_ptrs)
+    q_lens, kv_lens, ro = thd_lengths(q_lens_ptr, kv_lens_ptr, ro_ptrs, batch)
     host_thd(
         q,
         k,

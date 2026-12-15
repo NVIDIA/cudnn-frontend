@@ -193,7 +193,7 @@ class SdpaBwdDslSm100D192(SdpaBwdDsl):
         if self._prepared is None:
             raise RuntimeError(f"{self._NAME}: compile the plan before execute")
         if self.thd:
-            from cudnn.sdpa.bwd.kernels.sm100.d192_f16_accum.prepared_thd import execute_standalone
+            from cudnn.sdpa.bwd.thd_plan import execute_standalone
 
             tensors = (q_tensor, k_tensor, v_tensor, o_tensor, do_tensor, stats_tensor, dq_tensor, dk_tensor, dv_tensor)
             execute_standalone(self, tensors, workspace, current_stream, scale_softmax, optional)
