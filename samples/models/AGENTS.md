@@ -480,7 +480,7 @@ A session built with `draft_tokens=` feeds its prompt through decode steps and r
 
 ## What building the drafter's pass taught
 
-The checkpoint's drafter has its draft pass on reference blocks (`QwenDenseDrafter.body`, `propose`, `draft`; the table
+The checkpoint's drafter has a reference chain for every block of its draft pass (`QwenDenseDrafter.body`, `propose`, `draft`; the table
 `configs.DRAFTER_PROVIDERS`; the keys `torch_ref.pre_fc_norm_quantize`, `torch_ref.gate_row_quantize`,
 `torch_ref.silu_mul`, `torch_ref.quantize`, `torch.argmax+lookup`).
 
@@ -498,6 +498,21 @@ The checkpoint's drafter has its draft pass on reference blocks (`QwenDenseDraft
 - A reference row names no form; the drafter's sites are data beside the table until a kernel's row takes them.
 - An arm that takes an input away has to take it away. On the checkpoint the pass's first proposal was the model's token at 167 of 207 positions. With the two halves in front of the first multiply exchanged it was 0, with the hidden row replaced by zeros 8 -- and with the hidden row of the position before, 108: a one-position shift is a cost measurement, not a collapse. Run the arm before holding a figure against it.
 - Where a load is shown, say what it keeps for today's blocks (bf16 copies) and name the argument that leaves them out.
+
+## What the drafter's first kernel rows taught
+
+Nine of the 18 block calls of a draft pass are on four entries of cuDNN Frontend (the keys `fe.norm_pair_quant_decode`,
+`fe.fp8_projection_decode` in its form `per_channel_row`, `fe.add_norm_quant_decode` in its form `e4m3_row`,
+`fe.attention_gate_row_quant_decode`; `configs.DRAFTER_PROVIDERS`, the bands `norm_row_fp8` and `gate_row_fp8`).
+
+- A code is only comparable under its scale. An entry that forms a scale per row and stores codes cannot be judged code by code against a twin's codes: one row maximum that rounds the other way gives another scale and every code of the row moves. Judge the scale against the rule on the row maxima the bracket admits, and the codes under the scale the kernel stored.
+- A plan has one row count; a drafter's passes have two (S x T behind a verify step, S everywhere else). Tell the plan the other count (`pass_tokens`) and let an entry claim, build and compile for both. A kernel that is compiled per row count has another symbol per count, a row-wise kernel another grid: the sites of the first pass carry the facts of both, and the kernel check picks by the rows of the logged call.
+- One row per block, whatever the pass: where the wide pass exceeds a kernel row, put the block on its chain in every pass. A block that changes its provider between two passes of one step has two bands and two entries in every report.
+- A kernel row names the class it has been run on, not the class its entry would accept.
+- The sentence that names a format in a decline changes when the entry gains a format: search the tests for the old sentence before the run does.
+- A line that says nothing was compared belongs to a check that could compare something. A tap on a plan of reference chains alone is not built, and prints nothing.
+- Two calls of a pass that fail the same way are one sentence of the kernel check: count failures in `Comparison.failures`, sentences in `sentences()`.
+- A stand-in entry for a host test computes the entry's function, with the entry's own argument names: a stand-in that read the geometry by other names than the entry's passed until the adapter was run through it.
 
 ## What the speculative step taught
 
