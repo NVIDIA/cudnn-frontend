@@ -58,6 +58,16 @@ tail = torch.cat([call(x[t : t + 1], [1], [1], [t]) for t in range(100, 150)])  
 assert torch.equal(torch.cat([head, tail]).view(torch.int16), whole.view(torch.int16))
 ```
 
+## Stateless call (training)
+
+Without the five slot operands the call is stateless: every sequence of the call is whole and starts from a zero state, nothing is kept between calls, and `out` may be left out (the call allocates it). A token's bytes are those of the calls on slots, so a trainer that recomputes a sampled sequence gets the bytes the prefill and decode calls returned for it.
+
+```python
+out = block(x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight)        # whole sequences, no slots
+```
+
+With grad enabled and an operand that requires grad, the stateless call returns the same bytes and a backward for `x`, `conv_weight`, `A_log`, `dt_bias` and `norm_weight`. The gradients are those of the block written in fp32 torch around the default `gated_delta_product` (`torch_block` in `python/cudnn/linear_attention/frost/gdp_block_fused.py`), evaluated by that model: the forward values are the kernels', the gradients are taken through arithmetic that rounds differently. The backward runs that model's forward again, reads `cu_seqlens` on the host, and keeps `x` and the parameters alive until then. A call on slots stays forward only.
+
 ## Operands
 
 | Operand | Shape | Dtype | Notes |
@@ -74,7 +84,7 @@ assert torch.equal(torch.cat([head, tail]).view(torch.int16), whole.view(torch.i
 | `positions` | `[sequences]` | int32 or int64 | The tokens each sequence has consumed before this call. |
 | `out` | `[tokens, 64 H]` | bf16 | Written and returned. |
 
-`state`, `open_chunk`, `conv_state`, `state_indices`, `positions` and `out` are keyword arguments. Every operand is a tensor on the entry's device, and `cu_seqlens`, `state_indices` and `positions` are read on the device: the entry reads no device value on the host.
+`state`, `open_chunk`, `conv_state`, `state_indices`, `positions` and `out` are keyword arguments; a call passes all five slot operands or none of them (the stateless call). Every operand is a tensor on the entry's device, and `cu_seqlens`, `state_indices` and `positions` are read on the device: the entry reads no device value on the host.
 
 ## Slots
 
@@ -108,13 +118,13 @@ The whole call is one function of the [C++ launcher](../../utilities/cpp_launche
 
 Every decline is typed and names the operand.
 
-- `NotImplementedError`: a head count that is odd or outside 2 to 80; a part outside compute capability 10.x; operands off a CUDA device; a CuTe DSL older than 4.8.0 or missing; an operand that requires grad outside `torch.no_grad()` (also on a call replayed from C++); `batch_invariant` or `call_invariant` other than `True`.
+- `NotImplementedError`: a head count that is odd or outside 2 to 80; a part outside compute capability 10.x; operands off a CUDA device; a CuTe DSL older than 4.8.0 or missing; an operand of a call on slots that requires grad outside `torch.no_grad()` (also on a call replayed from C++); `batch_invariant` or `call_invariant` other than `True`.
 - `TypeError`: an operand that is not a tensor, or one of another dtype than the table's.
 - `ValueError`: a shape, stride, alignment or device other than the table's, and a written buffer (`out`, `conv_state`, `state`, `open_chunk`) that shares bytes with another operand.
 
 The recurrence's limits hold: a sequence over a slot holds at most 8192 tokens, and a call holds 1 to 4096 sequences.
 
-Not served: the backward pass, a call without slots, an output mask, a quantized output, and speculative (multi-token verify) windows.
+Not served: the backward of a call on slots, an output mask, a quantized output, and speculative (multi-token verify) windows.
 
 ## Determinism
 

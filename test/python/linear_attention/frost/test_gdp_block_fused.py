@@ -235,6 +235,13 @@ class Model:
         )  # fmt: skip
         return out
 
+    def stateless(self, x, lens, index_dtype=torch.int32):
+        cu = [0]
+        for n in lens:
+            cu.append(cu[-1] + n)
+        out = torch.empty(x.shape[0], self.heads * V, dtype=torch.bfloat16, device=self.device)
+        return self.block(x, torch.tensor(cu, dtype=index_dtype, device=self.device), *self.weights, out=out)
+
     def cuts(self, x, cuts, slot):
         return torch.cat([self.call(x[a:b], [b - a], [slot], [a]) for a, b in cuts])
 
@@ -257,6 +264,99 @@ def test_prefill_equals_chunked_prefill_equals_decode(heads):
     ):
         got = model.cuts(x, cuts, slot)
         assert bits_equal(got, one[: cuts[-1][1]]), label
+
+
+@pytest.mark.parametrize("heads", (6, 24))
+def test_a_stateless_call_returns_the_bytes_of_the_calls_on_slots(heads):
+    """The call without slot operands (every sequence whole, from a zero state): one sequence against the prefill and
+    the one-token calls of a slot, a packed call against each sequence alone, and no slot buffer written."""
+    device = served_device()
+    model = Model(heads, 2, device)
+    kept = [t.clone() for t in (model.state, model.open_chunk, model.conv_state)]
+    x = model.rows(400, 9)
+    whole = model.stateless(x, [400])
+    assert bool(torch.isfinite(whole.float()).all())
+    for t, was in zip((model.state, model.open_chunk, model.conv_state), kept):
+        assert bits_equal(t, was)
+    assert bits_equal(whole, model.cuts(x, [(0, 400)], 0))
+    assert bits_equal(whole[:70], model.cuts(x, [(t, t + 1) for t in range(70)], 1))
+    lens = [150, 1, 64, 400, 2, 129, 3, 65, 7]
+    packed = model.stateless(torch.cat([x[:n] for n in lens]), lens, index_dtype=torch.int64)
+    at = 0
+    for n in lens:
+        assert bits_equal(packed[at : at + n], whole[:n]), n
+        at += n
+    with_empty = model.stateless(torch.cat([x[:5], x[:200]]), [5, 0, 200])
+    assert bits_equal(with_empty[:5], whole[:5]) and bits_equal(with_empty[5:], whole[:200])
+
+
+def test_a_stateless_call_with_offsets_that_do_not_partition_the_rows_is_refused():
+    device = served_device()
+    model = Model(6, 1, device)
+    x = model.rows(20, 2)
+    for cu in ([0, 12, 19], [1, 12, 20], [0, 15, 12, 20], [0, 30, 20]):
+        out = torch.zeros(20, 6 * V, dtype=torch.bfloat16, device=device)
+        model.block(x, torch.tensor(cu, dtype=torch.int32, device=device), *model.weights, out=out)
+        assert bool(torch.isnan(out.float()).all()), cu
+
+
+def test_a_stateless_call_with_grad_keeps_the_bytes_and_returns_the_torch_model_gradients():
+    """With grad enabled the stateless call returns the kernels' bytes, and its backward the gradients of
+    ``torch_block`` (fp32 torch around the op's default recurrence) for the operands that require grad; a step against
+    them lowers a loss computed by the kernels."""
+    device = served_device()
+    model = Model(6, 1, device)
+    lens = [70, 0, 5, 130]
+    x = model.rows(sum(lens), 13)
+    cu = torch.tensor([0, 70, 70, 75, 205], dtype=torch.int32, device=device)
+    with torch.no_grad():
+        plain = model.block(x, cu, *model.weights)
+    target = torch.randn(plain.shape, generator=torch.Generator().manual_seed(3)).to(device)
+
+    def loss_of(out):
+        return (out.float() - target).square().mean()
+
+    def close(a, b):
+        return float((a.float() - b.float()).abs().max()) <= 1e-3 * float(b.float().abs().max())
+
+    leaves = [t.clone().requires_grad_(True) for t in (x, *model.weights)]
+    out = model.block(leaves[0], cu, *leaves[1:])
+    assert out.requires_grad and bits_equal(out.detach(), plain)
+    out.retain_grad()
+    loss_of(out).backward()
+    twins = [t.clone().requires_grad_(True) for t in (x, *model.weights)]
+    want = torch.autograd.grad(entry.torch_block(twins[0], cu, *twins[1:], 6), twins, out.grad.float())  # seeded at the kernels' output
+    for name, leaf, grad in zip(("x", "conv_weight", "A_log", "dt_bias", "norm_weight"), leaves, want):
+        assert leaf.grad is not None and leaf.grad.dtype == leaf.dtype and leaf.grad.shape == leaf.shape, name
+        assert bool(torch.isfinite(leaf.grad.float()).all()) and float(leaf.grad.float().abs().max()) > 0, name
+        assert close(leaf.grad, grad), name  # the default recurrence's backward does not repeat its bytes
+    # only the operands that require grad get one, and a caller's ``out`` carries the graph
+    only = [x, model.weights[0], model.weights[1].clone().requires_grad_(True), model.weights[2], model.weights[3]]
+    given = torch.empty_like(plain)
+    again = model.block(only[0], cu, *only[1:], out=given)
+    assert again is given and bits_equal(again.detach(), plain)
+    loss_of(again).backward()
+    assert close(only[2].grad, leaves[2].grad)
+    with torch.no_grad():
+        base = float(loss_of(plain))
+        stepped = [
+            x,
+            model.weights[0],
+            model.weights[1] - 0.05 * leaves[2].grad / leaves[2].grad.abs().max(),
+            model.weights[2] - 0.05 * leaves[3].grad / leaves[3].grad.abs().max(),
+            model.weights[3],
+        ]
+        assert float(loss_of(model.block(stepped[0], cu, *stepped[1:]))) < base
+
+
+def test_a_call_with_some_slot_operands_is_declined():
+    positional, keyword = operands()
+    block = entry.GdpBlockFused("cpu", 6)
+    for name in ("state", "open_chunk", "conv_state", "state_indices", "positions"):
+        with pytest.raises(TypeError, match=name):
+            block(*positional.values(), **{**keyword, name: None})
+    stateless = (*positional.values(), None, None, None, None, None, keyword["out"])
+    assert entry.check_binding(6, *stateless, device="cpu") == (5, 1)
 
 
 def test_a_packed_call_returns_each_sequence_solo_bytes_and_continues_from_its_slots():

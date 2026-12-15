@@ -40,7 +40,10 @@ No DSL import at module level: the kernels are imported inside :meth:`GdpBlockFu
 architecture gates.  The binding checks (:func:`check_binding`) run before every compile and every launch.
 
 Not served (typed declines): an odd head count or one outside 2 .. 80, a part outside compute capability 10.x, the
-speculative window, the output mask, a quantized output, a call without slots, the backward pass.
+speculative window, the output mask, a quantized output, the backward of a call on slots.
+
+A call without the slot operands is stateless (whole sequences from a zero state, the same bytes); with grad enabled
+it carries a backward whose gradients are those of :func:`torch_block`.
 """
 
 from typing import Optional, Tuple
@@ -137,6 +140,12 @@ def check_binding(
         x=x, cu_seqlens=cu_seqlens, conv_weight=conv_weight, A_log=a_log, dt_bias=dt_bias, norm_weight=norm_weight,
         state=state, open_chunk=open_chunk, conv_state=conv_state, state_indices=state_indices, positions=positions, out=out,
     )  # fmt: skip
+    stateless = all(tensors[name] is None for name in SLOT_NAMES)
+    if stateless:
+        tensors = {name: t for name, t in tensors.items() if name not in SLOT_NAMES}
+    elif any(tensors[name] is None for name in SLOT_NAMES):
+        missing = next(name for name in SLOT_NAMES if tensors[name] is None)
+        raise TypeError(f"{NAME}: a call on slots takes all of {', '.join(SLOT_NAMES)} and a stateless call none of them; {missing} is missing")
     for name, t in tensors.items():
         if not isinstance(t, torch.Tensor):
             raise TypeError(f"{NAME}: {name} must be a torch.Tensor, got {type(t).__name__}")
@@ -153,7 +162,7 @@ def check_binding(
         open_chunk=(torch.uint8,), cu_seqlens=ints, state_indices=ints, positions=ints,
     )  # fmt: skip
     for name, allowed in dtypes.items():
-        if tensors[name].dtype not in allowed:
+        if name in tensors and tensors[name].dtype not in allowed:
             raise TypeError(f"{NAME}: {name} must be {' or '.join(str(d) for d in allowed)}, got {tensors[name].dtype}")
     conv, row, width = conv_channels(heads), row_channels(heads), out_channels(heads)
     if x.dim() != 2 or x.shape[0] < 1 or x.shape[1] != row:
@@ -163,52 +172,54 @@ def check_binding(
         raise ValueError(f"{NAME}: cu_seqlens must be [sequences + 1] with at least one sequence; got {tuple(cu_seqlens.shape)}")
     seqs = int(cu_seqlens.shape[0]) - 1
     for name in ("state_indices", "positions"):
-        if tuple(tensors[name].shape) != (seqs,):
+        if name in tensors and tuple(tensors[name].shape) != (seqs,):
             raise ValueError(f"{NAME}: {name} must be [sequences] = [{seqs}]; got {tuple(tensors[name].shape)}")
     if conv_weight.numel() != conv * TAPS or conv_weight.shape[0] != conv or conv_weight.shape[-1] != TAPS:
         raise ValueError(f"{NAME}: conv_weight must be [{conv}, {TAPS}] or [{conv}, 1, {TAPS}]; got {tuple(conv_weight.shape)}")
     for name, n in (("A_log", heads), ("dt_bias", heads), ("norm_weight", width)):
         if tuple(tensors[name].shape) != (n,):
             raise ValueError(f"{NAME}: {name} must be [{n}]; got {tuple(tensors[name].shape)}")
-    if state.dim() != 4 or tuple(state.shape[1:]) != (heads, VALUE_DIM, KEY_DIM):
-        raise ValueError(f"{NAME}: state must be [n_slots, {heads}, {VALUE_DIM}, {KEY_DIM}]; got {tuple(state.shape)}")
-    slots = int(state.shape[0])
-    if conv_state.dim() != 3 or tuple(conv_state.shape) != (slots, TAPS - 1, conv):
-        raise ValueError(
-            f"{NAME}: conv_state must be [n_slots, {TAPS - 1}, {conv}] = [{slots}, {TAPS - 1}, {conv}] (one row per state pool row); got {tuple(conv_state.shape)}"
-        )
-    if open_chunk.dim() != 2 or open_chunk.shape[0] != slots:
-        raise ValueError(f"{NAME}: open_chunk must be [n_slots, open_chunk_size] with n_slots = {slots}; got {tuple(open_chunk.shape)}")
+    if not stateless:
+        if state.dim() != 4 or tuple(state.shape[1:]) != (heads, VALUE_DIM, KEY_DIM):
+            raise ValueError(f"{NAME}: state must be [n_slots, {heads}, {VALUE_DIM}, {KEY_DIM}]; got {tuple(state.shape)}")
+        slots = int(state.shape[0])
+        if conv_state.dim() != 3 or tuple(conv_state.shape) != (slots, TAPS - 1, conv):
+            raise ValueError(
+                f"{NAME}: conv_state must be [n_slots, {TAPS - 1}, {conv}] = [{slots}, {TAPS - 1}, {conv}] (one row per state pool row); got {tuple(conv_state.shape)}"
+            )
+        if open_chunk.dim() != 2 or open_chunk.shape[0] != slots:
+            raise ValueError(f"{NAME}: open_chunk must be [n_slots, open_chunk_size] with n_slots = {slots}; got {tuple(open_chunk.shape)}")
     if tuple(out.shape) != (tokens, width):
         raise ValueError(f"{NAME}: out must be [tokens, {width}] = [{tokens}, {width}]; got {tuple(out.shape)}")
     for name in ("conv_weight", "A_log", "dt_bias", "norm_weight", "out", "cu_seqlens", "state_indices", "positions"):
-        if not tensors[name].is_contiguous():
+        if name in tensors and not tensors[name].is_contiguous():
             raise ValueError(f"{NAME}: {name} must be contiguous; got strides {tuple(tensors[name].stride())}")
     if not _rows_ok(x, row):
         raise ValueError(f"{NAME}: x needs unit-stride rows that start a multiple of 16 bytes apart and do not overlap; got strides {tuple(x.stride())}")
-    if not _rows_ok(conv_state, conv):
+    if not stateless and not _rows_ok(conv_state, conv):
         raise ValueError(
             f"{NAME}: conv_state needs unit-stride rows that start a multiple of 16 bytes apart and do not overlap; got strides {tuple(conv_state.stride())}"
         )
     for name in ("x", "conv_weight", "norm_weight", "conv_state", "out"):
-        if tensors[name].data_ptr() % ALIGN_BYTES:
+        if name in tensors and tensors[name].data_ptr() % ALIGN_BYTES:
             raise ValueError(
                 f"{NAME}: {name} must start at a {ALIGN_BYTES}-byte aligned address, got data_ptr % {ALIGN_BYTES} = {tensors[name].data_ptr() % ALIGN_BYTES}"
             )
-    step = ALIGN_BYTES // state.element_size()
-    strides = state.stride()
-    if (
-        strides[3] != 1
-        or any(s % step for s in strides[:3])
-        or strides[2] < KEY_DIM
-        or strides[1] < VALUE_DIM * strides[2]
-        or strides[0] < heads * strides[1]
-        or state.data_ptr() % ALIGN_BYTES
-    ):
-        raise ValueError(
-            f"{NAME}: state needs [{heads}, {VALUE_DIM}, {KEY_DIM}] rows with unit K stride and 16-byte aligned, non-overlapping row, head and slot strides; got {tuple(strides)}"
-        )
-    written = [("out", out), ("conv_state", conv_state), ("state", state), ("open_chunk", open_chunk)]
+    if not stateless:
+        step = ALIGN_BYTES // state.element_size()
+        strides = state.stride()
+        if (
+            strides[3] != 1
+            or any(s % step for s in strides[:3])
+            or strides[2] < KEY_DIM
+            or strides[1] < VALUE_DIM * strides[2]
+            or strides[0] < heads * strides[1]
+            or state.data_ptr() % ALIGN_BYTES
+        ):
+            raise ValueError(
+                f"{NAME}: state needs [{heads}, {VALUE_DIM}, {KEY_DIM}] rows with unit K stride and 16-byte aligned, non-overlapping row, head and slot strides; got {tuple(strides)}"
+            )
+    written = [(name, tensors[name]) for name in ("out", "conv_state", "state", "open_chunk") if name in tensors]
     read = [(name, t) for name, t in tensors.items() if name not in ("out", "conv_state", "state", "open_chunk")]
     check_buffers_disjoint(written, read, what=f"the kernels of {NAME}")
     return tokens, seqs
@@ -229,6 +240,7 @@ def check_support(heads, *operands, device=None, device_cc=None) -> Tuple[int, i
     return shape
 
 
+SLOT_NAMES = ("state", "open_chunk", "conv_state", "state_indices", "positions")
 OPERAND_NAMES = ("x", "cu_seqlens", "conv_weight", "A_log", "dt_bias", "norm_weight", "state", "open_chunk", "conv_state", "state_indices", "positions", "out")
 
 
@@ -293,6 +305,116 @@ def block_call(
     return out
 
 
+@cpp_launched
+def stateless_call(x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, out, heads: int, device_index: int):
+    """One stateless call of the block (every sequence whole, from a zero state) on the current stream; returns ``out``."""
+    import torch
+
+    from cudnn.linear_attention.ops.gdp import run_gdp_fwd
+
+    device = torch.device("cuda", device_index) if device_index >= 0 else torch.device("cpu")
+    operands = (x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, None, None, None, None, None, out)
+    tokens, _ = check_binding(heads, *operands, device=device)
+    if (device_index, heads) not in _served:
+        check_support(heads, *operands, device=device)
+        msg = _dsl_error(torch.cuda.get_device_capability(device))
+        if msg is not None:
+            raise NotImplementedError(msg)
+        _served.add((device_index, heads))
+    from .kernel import gdp_block_f16 as kernels
+
+    buffers = stateless_buffers(x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, out, heads, tokens, device)
+    stream = torch.cuda.current_stream(device).cuda_stream
+    compiled = kernels.build_block(buffers, heads=heads, device=device_index, stream=stream, stateless=True)
+    kernels.run_pre(compiled, buffers, heads=heads, stream=stream, stateless=True)
+    buffers["o"] = run_gdp_fwd(
+        q=buffers["q"], k=buffers["k"], v=buffers["v"], g=buffers["gate"], beta=buffers["beta"], cu_seqlens=buffers["cu_safe"],
+        num_householder=STEPS, scale=KEY_DIM**-0.5, batch_invariant=True, gate_domain="linear", call_invariant=True,
+    )[0]  # fmt: skip
+    kernels.run_post(compiled, buffers, heads=heads, stream=stream, stateless=True)
+    return out
+
+
+def stateless_buffers(x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, out, heads, tokens, device):
+    """The kernels' buffers of a stateless call; the slot operands, which that build never reads, are stand-ins."""
+    import torch
+
+    rows = dict(
+        cu_safe=torch.empty(cu_seqlens.shape[0], dtype=torch.int32, device=device),
+        q=torch.empty(tokens, heads, KEY_DIM, dtype=torch.bfloat16, device=device),
+        k=torch.empty(tokens * STEPS, heads, KEY_DIM, dtype=torch.bfloat16, device=device),
+        v=torch.empty(tokens * STEPS, heads, VALUE_DIM, dtype=torch.bfloat16, device=device),
+        gate=torch.empty(tokens, heads, dtype=torch.float32, device=device),
+        beta=torch.empty(tokens * STEPS, heads, dtype=torch.float32, device=device),
+    )
+    return dict(
+        x=x, cu_seqlens=cu_seqlens, conv_weight=conv_weight, a_log=a_log, dt_bias=dt_bias, norm_weight=norm_weight, out=out, o=out,
+        positions=rows["cu_safe"], state_indices=rows["cu_safe"], conv_state=rows["q"], state=rows["gate"], **rows,
+    )  # fmt: skip
+
+
+def torch_block(x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, heads: int):
+    """The stateless block in fp32 torch around the op's default recurrence: what the backward differentiates."""
+    import torch
+    import torch.nn.functional as F
+
+    from cudnn.linear_attention import gated_delta_product
+
+    h, t, conv = heads, x.shape[0], conv_channels(heads)
+    z, mixed, b, a = x.float().split([h * VALUE_DIM, conv, STEPS * h, h], dim=-1)
+    weight = conv_weight.float().reshape(conv, 1, TAPS)
+    bounds = cu_seqlens.tolist()
+    spans = [(first, last) for first, last in zip(bounds[:-1], bounds[1:]) if last > first]
+    y = torch.cat([F.conv1d(mixed[first:last].t().unsqueeze(0), weight, padding=TAPS - 1, groups=conv)[0, :, : last - first].t() for first, last in spans])
+    v, k, q = F.silu(y).split([STEPS * h * VALUE_DIM, STEPS * h * KEY_DIM, h * KEY_DIM], dim=-1)
+    k, q = k.reshape(t * STEPS, h, KEY_DIM), q.reshape(t, h, KEY_DIM)
+    k = k * torch.rsqrt(k.square().sum(-1, keepdim=True) + 1e-6)
+    q = q * torch.rsqrt(q.square().sum(-1, keepdim=True) + 1e-6)
+    gate = (-a_log.float().exp() * F.softplus(a + dt_bias.float())).exp()
+    beta = b.sigmoid().reshape(t * STEPS, h)
+    bf16 = torch.bfloat16
+    core = gated_delta_product(
+        q.to(bf16).contiguous(), k.to(bf16).contiguous(), v.reshape(t * STEPS, h, VALUE_DIM).to(bf16).contiguous(), gate.contiguous(), beta.contiguous(),
+        cu_seqlens.to(torch.int32), STEPS, scale=KEY_DIM**-0.5, gate_domain="linear",
+    )  # fmt: skip
+    core = (core[0] if isinstance(core, tuple) else core).float().reshape(t, h, VALUE_DIM)
+    hs = core * F.silu(z).reshape(t, h, VALUE_DIM)
+    hs = hs * torch.rsqrt(hs.square().mean(-1, keepdim=True) + 1e-5)
+    return hs.reshape(t, h * VALUE_DIM) * norm_weight.float()
+
+
+_function = []
+
+
+def stateless_function():
+    """The autograd function of a stateless call: the kernels' forward, and gradients taken through :func:`torch_block`."""
+    if not _function:
+        import torch
+
+        class StatelessGdpBlock(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, out, heads, device_index):
+                ctx.save_for_backward(x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight)
+                ctx.heads = heads
+                ctx.mark_dirty(out)
+                return stateless_call(x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, out, heads, device_index)
+
+            @staticmethod
+            def backward(ctx, d_out):
+                x, cu_seqlens, *weights = ctx.saved_tensors
+                with torch.enable_grad():
+                    leaves = [t.detach().requires_grad_(True) for t in (x, *weights)]
+                    model = torch_block(leaves[0], cu_seqlens, *leaves[1:], ctx.heads)
+                    wanted = [i for i, slot in enumerate((0, 2, 3, 4, 5)) if ctx.needs_input_grad[slot]]
+                    grads = torch.autograd.grad(model, [leaves[i] for i in wanted], d_out.float(), allow_unused=True)
+                found = dict(zip(wanted, grads))
+                cast = [None if found.get(i) is None else found[i].to(t.dtype).reshape(t.shape) for i, t in enumerate((x, *weights))]
+                return cast[0], None, cast[1], cast[2], cast[3], cast[4], None, None, None
+
+        _function.append(StatelessGdpBlock)
+    return _function[0]
+
+
 class GdpBlockFused:
     """The fused GDP block of one rank's ``heads`` heads: built once, called for every prefill and decode of every
     layer (all tensors are call arguments).  ``batch_invariant`` and ``call_invariant`` state what every call
@@ -313,7 +435,9 @@ class GdpBlockFused:
         self.row_channels = row_channels(self.heads)
         self.out_channels = out_channels(self.heads)
 
-    def compile(self, x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, *, state, open_chunk, conv_state, state_indices, positions, out) -> None:
+    def compile(
+        self, x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, *, state=None, open_chunk=None, conv_state=None, state_indices=None, positions=None, out
+    ) -> None:
         """Validate (typed declines, on every call), gate the DSL and compile the block's two launches for the operands'
         dtypes.  Launches nothing and writes no operand; the recurrence compiles on the first call of a shape, as the
         op does."""
@@ -336,17 +460,48 @@ class GdpBlockFused:
             x=x, cu_seqlens=cu_seqlens, positions=positions, state_indices=state_indices, conv_weight=conv_weight, conv_state=conv_state,
             a_log=A_log, dt_bias=dt_bias, norm_weight=norm_weight, out=out, state=state, o=out, **rows,
         )  # fmt: skip
+        stateless = state is None
+        if stateless:
+            buffers = stateless_buffers(x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, out, h, 1, self.device)
         with device_context(self.device):
-            kernels.build_block(buffers, heads=h, device=self.device_index, stream=torch.cuda.current_stream(self.device).cuda_stream)
+            kernels.build_block(buffers, heads=h, device=self.device_index, stream=torch.cuda.current_stream(self.device).cuda_stream, stateless=stateless)
 
-    def __call__(self, x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, *, state, open_chunk, conv_state, state_indices, positions, out):
+    def __call__(
+        self,
+        x,
+        cu_seqlens,
+        conv_weight,
+        A_log,
+        dt_bias,
+        norm_weight,
+        *,
+        state=None,
+        open_chunk=None,
+        conv_state=None,
+        state_indices=None,
+        positions=None,
+        out=None,
+    ):
         """Run the block over the call's rows and return ``out``.  A call in which every sequence holds one token is a
         decode step, any other a prefill; both give a token the same bytes.  ``state``, ``open_chunk`` and
-        ``conv_state`` rows of the named slots are updated in place."""
+        ``conv_state`` rows of the named slots are updated in place.  Without the five slot operands the call is
+        stateless: every sequence is whole and starts from a zero state, nothing is kept, and a token's bytes are those
+        of the calls on slots."""
+        import torch
+
+        stateless = all(operand is None for operand in (state, open_chunk, conv_state, state_indices, positions))
+        if stateless and out is None and isinstance(x, torch.Tensor) and x.dim() == 2:
+            out = torch.empty(x.shape[0], self.out_channels, dtype=torch.bfloat16, device=x.device)
         operands = (x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out)
-        _refuse_grad(operands)  # here as well: a signature's later calls skip the checks of block_call
+        differentiated = stateless and torch.is_grad_enabled() and any(isinstance(t, torch.Tensor) and t.requires_grad for t in operands[:6])
+        if not differentiated:
+            _refuse_grad(operands)  # here as well: a signature's later calls skip the checks of block_call
         if self.device_index < 0:  # the typed declines without the launcher, which needs a CUDA device for its key
             check_support(self.heads, *operands, device=self.device)
             raise NotImplementedError(f"{NAME} serves CUDA tensors only; the entry was built for {self.device}")
         with device_context(self.device_index):
+            if differentiated:
+                return stateless_function().apply(*operands[:6], out, self.heads, self.device_index)
+            if stateless:
+                return stateless_call(*operands[:6], out, self.heads, self.device_index)
             return block_call(*operands, self.heads, self.device_index)
