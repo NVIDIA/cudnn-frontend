@@ -3138,31 +3138,48 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         return "Q/K/V/O must be BSHD-physical (stride order 3,1,2,0)"
 
     if facts.has_paged_kv and capabilities.sm_lo in (90, 100, 107, 120):
-        # The binder's own pool predicate (the native THD binder's under THD queries), so a pool the prepared launch
-        # cannot bind is declined here rather than at execute.
+        # The pool predicate of the binder the plan launches with, so a pool it cannot bind is declined here rather
+        # than at execute. Under THD queries that is the native THD binder, except on the single-CTA ragged-Q decode
+        # split (``ragged_decode`` above), which launches through the dense binder; knobless discovery keeps a pool
+        # either binder the graph may reach can take.
         from cudnn.graph_types import storage_geometry, storage_slot_bytes
         from cudnn.sdpa.fwd.config_sm100 import native_thd_pool_strides_ok, paged_pool_layout
 
+        dense_binder, native_binder = not facts.thd, facts.thd
+        if facts.thd and not capabilities.batch_invariant and _thd_decode_leg(capabilities, facts):
+            if knobs is None:
+                dense_binder = True
+            elif knobs.cga == 1 and not supports_paged_prefill_cga1(
+                (facts.d_qk, facts.d_v),
+                device_cc=facts.device_cc,
+                fp8=facts.is_fp8 or facts.is_mxfp8,
+                thd=facts.thd,
+                paged=facts.has_paged_kv,
+                split_kv=knobs.split_kv or 1,
+                max_q=facts.s_q,
+            ):
+                dense_binder, native_binder = True, False
         for role in ("k", "v"):
             tensor = getattr(facts, role + "_t")
             if tensor is None or not hasattr(tensor, "get_dim"):
                 continue  # pure-fact probes omit the descriptor or carry only its strides
             geometry = storage_geometry(tensor.get_dim(), tensor.get_stride(), tensor.get_data_type())
             width = storage_slot_bytes(tensor.get_data_type())
-            why = None
             if geometry is None or width is None or len(geometry[0]) != 4:
-                why = f"a page pool is a 4-D (n_pages, H_kv, page_size, D) tensor; got {tuple(tensor.get_dim())}"
-            elif facts.thd:
-                if not native_thd_pool_strides_ok(*geometry, width):
-                    why = f"page-pool strides must nest with the page axis outermost and be 16-byte aligned; got {geometry[0]} / {geometry[1]}"
-            else:
+                return f"{role}: a page pool is a 4-D (n_pages, H_kv, page_size, D) tensor; got {tuple(tensor.get_dim())}"
+            reasons = []
+            if native_binder:
+                if native_thd_pool_strides_ok(*geometry, width):
+                    continue
+                reasons.append(f"page-pool strides must nest with the page axis outermost and be 16-byte aligned; got {geometry[0]} / {geometry[1]}")
+            if dense_binder:
                 shape, strides = geometry
                 try:
                     paged_pool_layout(shape, strides, width, strides[1] > strides[2], shape[1], shape[2], shape[3])
+                    continue
                 except ValueError as error:
-                    why = str(error)
-            if why is not None:
-                return f"{role}: {why}"
+                    reasons.append(str(error))
+            return f"{role}: " + "; ".join(reasons)
 
     if not facts.thd and capabilities.sm_lo in (90, 100, 107, 120):
         from cudnn.graph_types import storage_geometry, storage_slot_bytes
