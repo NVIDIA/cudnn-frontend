@@ -152,12 +152,20 @@ FE_CUBLAS = "by provider: cuDNN FE 1 | fallbacks 9 (cuBLAS over copies 4, PyTorc
 #: quantise (compute capability 10.x) five more blocks are cuDNN Frontend's: four reference chains and one multiply over a copy
 #: fewer are fallbacks
 FE_ENTRIES = "by provider: cuDNN FE 6 | fallbacks 4 (cuBLAS over copies 3, PyTorch chains 1) | PyTorch 2"
-#: on compute capability 10.0 the in-projection is the FP8 projection entry's as well; the out-projection stays a multiply over a copy
+#: the classes the row of the FP8 projection entry names: the classes its form has run on, at both weight shapes and every row count
+IN_PROJECTION_CLASSES = ((10, 0), (10, 7))
+#: on those classes the in-projection is the FP8 projection entry's as well; the out-projection stays a multiply over a copy
 FE_ENTRIES_CC100 = "by provider: cuDNN FE 7 | fallbacks 4 (cuBLAS over copies 3, PyTorch chains 1) | PyTorch 2"
 #: the stack native on compute capability 10.x: the three multiplies and the attention core FlashInfer serves are no fallbacks,
 #: and no lane of this repository runs them
 NATIVE = "by provider: cuDNN FE 6 | FlashInfer 4 | fallbacks 1 (cuBLAS over copies 1) | PyTorch 2 | unverified in CI: 4"
+#: ... and on the classes of the in-projection's row no block of the stack is on a fallback row
 NATIVE_CC100 = "by provider: cuDNN FE 7 | FlashInfer 4 | PyTorch 2 | unverified in CI: 4"
+
+
+def _in_projection_class() -> bool:
+    """Whether this device is of a class the row of the FP8 projection entry names (``IN_PROJECTION_CLASSES``)."""
+    return tuple(torch.cuda.get_device_capability()) in IN_PROJECTION_CLASSES
 
 
 CHILD_SECONDS = 3600  # the fresh interpreter's deadline: imports, the compiles of both sequence counts and the run, far above what they take
@@ -234,7 +242,11 @@ def _run(sample, capsys, arguments, stack="fe-cublas", by_provider=FE_CUBLAS, un
     first = "recorded step" if "[00] step recorded: " in out else "replay"  # of a replayed run: the replayed steps launched again from Python
     for check in (first, "blocks", "tokens"):
         assert out.count(f"  {check} ") == 2 and f"  {check} " in out, f"the {check} check ran at both sequence counts"
-    assert "linear_attention.step equal (gated)" in out or "REPORTED" in out, "batch invariance was checked at 4 sequences"
+    in_projection_gate = stack != "fe-cublas" and _in_projection_class()  # the row of the FP8 projection entry gates its block on the classes it names
+    if in_projection_gate:
+        assert "projection.fp8.in equal (gated)" in out, "one sequence alone gives the in-projection the bytes it has among 4: a gate on this class"
+    if not in_projection_gate or tuple(torch.cuda.get_device_capability()) == (10, 0):  # the fused step's gate, or a class no row gates
+        assert "linear_attention.step equal (gated)" in out or "REPORTED" in out, "batch invariance was checked at 4 sequences"
     assert out.count("\ntraced pass ") == 2 and out.count("\nbytes per step ") == 2, "each count reports its traced pass (or why there is none) and its bytes"
     assert " FAIL" not in out
     # every session says in one line whether its step is recorded or launched from Python, and a validation stack says what it is
@@ -322,12 +334,12 @@ def test_default_run_on_the_fe_entries_stack_passes_its_own_checks_and_its_kerne
     compute capability 10.x, the gate + quantise entry, the add + RMSNorm + quantise entry (four of its forms on the
     two-layer model, each call served by the instance of its call site) and the fused 4-bit gate / up entry (the kernel
     stated whole, in the token tile of the row count) and the attention preparation entry (on a paged attention cache, the
-    kernel stated whole) inside their bands against their twins; on compute capability 10.0
+    kernel stated whole) inside their bands against their twins; on compute capability 10.0 and 10.7
     the FP8 projection entry for the in-projections (one instance per weight shape) inside the band of the reference
     multiply, and on every other class that block on its multiply over a copy; the kernel check on every launch of the
     traced steps, and under each kernel table its count of a step.
     Where an entry that multiplies on the stored format serves both sequence counts -- the fused gate / up entry on
-    compute capability 10.x, the projection entry on 10.0 -- the run holds those weights on their stored format alone, so
+    compute capability 10.x, the projection entry on 10.0 and 10.7 -- the run holds those weights on their stored format alone, so
     the reference of the checks makes its own bf16 copies: the run says that the stored bytes they are made from are those
     of the load (``stored weights``) and what the copies cost (``on demand``), and PyTorch's peak stays below the memory
     sentence -- one copy at a time, where all of them together are many times that sentence.  On compute capability 12.x
@@ -337,7 +349,7 @@ def test_default_run_on_the_fe_entries_stack_passes_its_own_checks_and_its_kerne
     if not torch.cuda.is_available():  # decided here, before a child is started
         pytest.skip("needs a CUDA GPU")
     gate = torch.cuda.get_device_capability()[0] == 10  # the gate entry and the norm entry serve compute capability 10.x
-    projection = tuple(torch.cuda.get_device_capability()) == (10, 0)  # the class the row of the FP8 projection entry claims
+    projection = _in_projection_class()  # the classes the row of the FP8 projection entry names
     by_provider = FE_ENTRIES_CC100 if projection else (FE_ENTRIES if gate else FE_CUBLAS)
     out = _run(None, capsys, ["--stack", "fe-entries"], "fe-entries", by_provider, unobserved=True)
     assert "2 of 64 layers (1 linear-attention + 1 attention)" in out and "stack fe-entries" in out
@@ -383,7 +395,7 @@ def test_default_run_on_the_fe_entries_stack_passes_its_own_checks_and_its_kerne
         assert "attention.prepare equal (gated)" in out or "REPORTED" in out
         stated = [line for line in out.splitlines() if line.strip().startswith(f"mlp.gate_up: {fused}, 2 launches per step") and "; the entry states " in line]
         assert len(stated) == 2 and all("block (192, 1, 1), shared memory 231,424 B" in line for line in stated), "one launch per MLP, at both sequence counts"
-        # the weights the run keeps on their stored format alone: the gate / up weights, and on 10.0 the in-projections too
+        # the weights the run keeps on their stored format alone: the gate / up weights, and on 10.0 and 10.7 the in-projections too
         kept, count = ("projection.fp8.in, mlp.gate_up", 4) if projection else ("mlp.gate_up", 2)
         made = [line for line in out.splitlines() if line.startswith("  on demand ")]
         assert len(made) == 2 and all(
@@ -423,7 +435,7 @@ def test_default_run_on_the_fe_entries_stack_passes_its_own_checks_and_its_kerne
         stated = [line for line in out.splitlines() if line.strip().startswith("projection.fp8.in at ") and "; the entry states " in line]
         assert len(stated) == 4 and all("block (256, 1, 1), shared memory" in line for line in stated), "both shapes, at both sequence counts"
     else:
-        assert "cudnn.Fp8ProjectionDecode" not in out, "the row claims compute capability 10.0 only"
+        assert "cudnn.Fp8ProjectionDecode" not in out, "the row names compute capability 10.0 and 10.7 only"
         assert any(line.split()[:1] == ["projection.fp8.in"] and line.endswith("fallback: bf16 copy of 8-bit weights") for line in out.splitlines())
     observed = [line for line in out.splitlines() if line.startswith("  kernels  ")]
     frost_routing.measured("model sample qwen_dense run --stack fe-entries: the kernel check", "; ".join(line.split("    ")[-1] for line in observed))
@@ -476,7 +488,7 @@ def test_the_performance_mode_of_the_seeded_run_reports_and_writes_its_file(stac
     said = " ".join(line.strip() for line in screen)
     assert "timed requests give the checked request's tokens and state: PASS" in said
     assert ("kernels, traced steps: NOT OBSERVED (" if unobserved else "kernels, traced steps: PASS") in said
-    replayed = stack == "native" and tuple(torch.cuda.get_device_capability()) == (10, 0)  # every row a kernel: the step is recorded and replayed
+    replayed = stack == "native" and _in_projection_class()  # every row a kernel: the step is recorded and replayed
     path = "launch sequence captured" if replayed else "launched from Python, not captured"
     assert f"protocol    warm-up 4 steps | timed 16 steps x 2, end token ignored | {path}" in screen
     if replayed:
@@ -562,7 +574,7 @@ def test_the_performance_mode_of_the_seeded_run_reports_and_writes_its_file(stac
         assert 0 < data["traced"]["time_resolution_us"] <= 1 and data["per_kernel"]["us_per_launch_printed"] == (data["traced"]["time_resolution_us"] < 1)
     # the launches of a step as the plan states them: on exact rows, by provider, and the block calls on fallback rows -- an exact
     # row launches once per call, so the two add up to the 20 block calls of a step of the two-layer model that are no host path
-    # (the sample's own stack on compute capability 10.0 has no block on a fallback row: every call is a launch on an exact row)
+    # (the sample's own stack on compute capability 10.0 and 10.7 has no block on a fallback row: every call is a launch on an exact row)
     assert kernels["exact_launches_per_step"] == sum(kernels["by_provider"].values()) and bool(kernels["fallback_rows"]) == (not replayed)
     assert kernels["exact_launches_per_step"] + kernels["fallback_calls"] == 20
     if stack == "fe-cublas":
@@ -570,9 +582,9 @@ def test_the_performance_mode_of_the_seeded_run_reports_and_writes_its_file(stac
     elif stack == "native":
         if replayed:
             assert kernels["by_provider"] == {"cuDNN Frontend": 13, "FlashInfer": 6, "PyTorch": 1} and kernels["fallback_calls"] == 0
-    elif tuple(torch.cuda.get_device_capability()) == (10, 0):
+    elif _in_projection_class():
         assert kernels["by_provider"] == {"cuDNN Frontend": 13, "PyTorch": 1}
-    else:  # a row of an entry claims its GPU classes: off compute capability 10.0 fewer of the 13 are exact rows
+    else:  # a row of an entry claims its GPU classes: off compute capability 10.0 and 10.7 fewer of the 13 are exact rows
         assert kernels["by_provider"]["PyTorch"] == 1 and 1 <= kernels["by_provider"]["cuDNN Frontend"] < 13 and len(kernels["by_provider"]) == 2
     at = next(index for index, line in enumerate(screen) if line.startswith("kernels     "))
     assert screen[at] == f"kernels     {kernels['exact_launches_per_step']} launches per step on exact rows: " + ", ".join(
@@ -596,7 +608,7 @@ def test_default_run_on_the_native_stack_with_its_library_rows(capsys):
     names the kernel the library launched, at both sequence counts.
     Skipped where the library is absent, and by the sample's own line where a kernel binary is."""
     _needs_the_library()
-    cc100 = tuple(torch.cuda.get_device_capability()) == (10, 0)
+    cc100 = _in_projection_class()  # compute capability 10.0 and 10.7: the in-projection on its entry, and with it every row of the stack
     out = _run(None, capsys, [], "native", NATIVE_CC100 if cc100 else NATIVE, unobserved=True)  # no flag: the sample's stack is the default
     assert (
         "| stack native\n" in out and out.count("[00] planning: first use of FlashInfer ") == 1
@@ -1615,12 +1627,12 @@ def test_a_verify_step_on_the_fe_entries_stack_is_the_decode_steps_of_its_tokens
     compared with the decode step of its token, the state of the kept tokens with the decode steps' state, the verify
     entry token by token with reference decode steps, and every launch of the traced verify steps with the plan.  Six
     rows are a row of the FP8 projection entry for the linear-attention layer's out-projection on compute capability
-    10.x: on compute capability 10.0 the kernel table counts 15 launches of a step on exact rows."""
+    10.x: on compute capability 10.0 and 10.7 the kernel table counts 15 launches of a step on exact rows."""
     out = _verify(1, 6)
     _verify_asserts(out, 1, 6)
     assert "tokens kept behind the first: 0, 1, 2, 3, 4, 5" in out, "every number of tokens is kept once"
     assert "batch invariance  not applicable at 1 sequence" in out
-    if tuple(torch.cuda.get_device_capability()) == (10, 0):  # every entry row of the stack serves this class
+    if _in_projection_class():  # every entry row of the stack serves this class
         counted = "  per step: 15 launches on 9 exact rows, checked one by one in the wiring order; the launches of 5 fallback calls and of the host path "
         assert counted + "are attributed by family\n" in out, "the count of a step under the kernel table of the verify plan"
 
@@ -2245,7 +2257,7 @@ def test_the_speculative_run_on_the_fe_entries_stack_passes_its_kernel_check(cap
     assert out.count("\nkernels, planned (decided before the load") == 1, "the kernel table of the verify plan"
     traced = [line for line in lines if line.startswith("traced pass (")]
     assert not traced or traced[0].endswith(" | behind the prompt's 26 decode steps, replayed untraced")
-    if tuple(torch.cuda.get_device_capability()) == (10, 0):  # every entry row of the stack serves this class
+    if _in_projection_class():  # every entry row of the stack serves this class
         counted = "  per step: 15 launches on 9 exact rows, checked one by one in the wiring order; the launches of 5 fallback calls and of the host path "
         assert counted + "are attributed by family\n" in out, "the count of a step under the kernel table of the verify plan"
     observed = [line for line in lines if line.startswith("  kernels  ")]
