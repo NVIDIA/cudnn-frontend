@@ -19,11 +19,12 @@ from typing import NamedTuple
 import cutlass
 import cutlass.cute as cute
 import cutlass.pipeline as pipeline
-import cutlass.utils as utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass.cute.nvgpu import OperandMajorMode
 from cutlass.cutlass_dsl import Int32, extract_mlir_values, new_from_mlir_values
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
+
+from cudnn._cutlass_compat import LayoutEnum, SmemAllocator, setmaxregister_decrease, setmaxregister_increase
 
 from ......api import ImplDesc, ProblemDesc
 from ......helpers.device_workspace import DeviceWorkspace
@@ -53,14 +54,27 @@ def wgrad_descriptors(*, experts: int, hidden: int, intermediate: int, quant_kin
                      "use_2cta_instrs": True})
 
     def problem(m: int, n: int, a_major: OperandMajorMode, b_major: OperandMajorMode) -> ProblemDesc:
-        return ProblemDesc({
-            "expert_count": int(experts), "intermediate": int(n), "hidden": int(m),
-            "a_dtype": kind.activation_dtype, "b_dtype": kind.activation_dtype, "sf_dtype": kind.sf_dtype,
-            "output_dtype": cutlass.BFloat16, "acc_dtype": cutlass.Float32, "ab_quant_kind": kind.value,
-            "a_major_mode": a_major, "b_major_mode": b_major, "output_layout": utils.LayoutEnum.ROW_MAJOR,
-            "input_order": "tensor2d", "output_storage_mode": "dense", "global_scale_mode": "none",
-            "accumulate_on_output": False, "fix_pad_size": int(pool_padding),
-        })
+        return ProblemDesc(
+            {
+                "expert_count": int(experts),
+                "intermediate": int(n),
+                "hidden": int(m),
+                "a_dtype": kind.activation_dtype,
+                "b_dtype": kind.activation_dtype,
+                "sf_dtype": kind.sf_dtype,
+                "output_dtype": cutlass.BFloat16,
+                "acc_dtype": cutlass.Float32,
+                "ab_quant_kind": kind.value,
+                "a_major_mode": a_major,
+                "b_major_mode": b_major,
+                "output_layout": LayoutEnum.ROW_MAJOR,
+                "input_order": "tensor2d",
+                "output_storage_mode": "dense",
+                "global_scale_mode": "none",
+                "accumulate_on_output": False,
+                "fix_pad_size": int(pool_padding),
+            }
+        )
 
     k_major, mn_major = OperandMajorMode.K, OperandMajorMode.MN
     return ((problem(hidden, 2 * intermediate, dw1_a_major_mode, mn_major), impl),
@@ -248,11 +262,11 @@ def gemm_views(k, mat_a, mat_b, scale_a, scale_b, output):
             (hidden, intermediate, Int32(k.expert_count)), stride=(output.stride[1], output.stride[2], output.stride[0])
         ),
     )
-    if cutlass.const_expr(utils.LayoutEnum.from_tensor(a_gemm).mma_major_mode() != k.a_major_mode):
+    if cutlass.const_expr(LayoutEnum.from_tensor(a_gemm).mma_major_mode() != k.a_major_mode):
         raise ValueError("mat_a layout does not match a_major_mode.")
-    if cutlass.const_expr(utils.LayoutEnum.from_tensor(b_gemm).mma_major_mode() != k.b_major_mode):
+    if cutlass.const_expr(LayoutEnum.from_tensor(b_gemm).mma_major_mode() != k.b_major_mode):
         raise ValueError("mat_b layout does not match b_major_mode.")
-    if cutlass.const_expr(utils.LayoutEnum.from_tensor(c_gemm) is not k.output_layout):
+    if cutlass.const_expr(LayoutEnum.from_tensor(c_gemm) is not k.output_layout):
         raise ValueError("Output tensor layout does not match output_layout.")
     k.mainloop.materialize_codegen_members()
     (ta, aa, tb, ab, tsfa, asfa, tsfb, asfb) = k.mainloop.prepare_tma_load_params(
@@ -369,7 +383,7 @@ class DualWgradRole:
         for k in (self.dw1, self.dw2, self.dw1f, self.dw2f):
             k.mainloop.materialize_codegen_members()
             k.epilogue.materialize_codegen_members()
-        storage = utils.SmemAllocator().allocate(self.smem_workspace.storage_class())
+        storage = SmemAllocator().allocate(self.smem_workspace.storage_class())
         smem_base = storage.buffer.data_ptr()
         self.device_workspace.assign_device_members(local_workspace)
         return smem_base
@@ -420,7 +434,7 @@ class DualWgradRole:
         pipeline_init_wait(cluster_shape_mn=self.g1.cluster_shape_mn)
         if cutlass.const_expr(self.epilogue_register_staging):
             if warp_idx >= len(self.epilogue_warp_ids):
-                cute.arch.warpgroup_reg_dealloc(80)
+                setmaxregister_decrease(80)
         scheduler = self.scheduler
         e1 = Int32(self.g1.expert_count)
 
@@ -484,7 +498,7 @@ class DualWgradRole:
 
         if warp_idx < len(self.epilogue_warp_ids):
             if cutlass.const_expr(self.epilogue_register_staging):
-                cute.arch.warpgroup_reg_alloc(208)
+                setmaxregister_increase(208)
             sched_consumer = scheduler.make_consumer()
             tmem_allocator.allocate(self.g1.mainloop.num_tmem_alloc_cols)
             tmem_allocator.wait_for_alloc()

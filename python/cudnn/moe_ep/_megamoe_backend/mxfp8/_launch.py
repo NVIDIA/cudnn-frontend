@@ -37,7 +37,7 @@ def _to_cute_ptr(tensor: torch.Tensor, assumed_align: int = 128):
 
     import cutlass
     from cutlass.cute.runtime import make_ptr
-    from cutlass.cute.typing import AddressSpace
+    from cudnn._cutlass_compat import AddressSpace
 
     address = int(tensor.data_ptr())
     if address % assumed_align:
@@ -55,7 +55,7 @@ def _to_discrete_ptr_table(tensor: torch.Tensor):
 
     import cutlass
     from cutlass.cute.runtime import make_ptr
-    from cutlass.cute.typing import AddressSpace
+    from cudnn._cutlass_compat import AddressSpace
 
     address = int(tensor.data_ptr())
     if address % 8:

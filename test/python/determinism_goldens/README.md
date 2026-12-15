@@ -14140,3 +14140,38 @@ SM100. NCHW inference no longer applies the training-only geometry bounds; wide
 inference tests passed. These results add no native SM107/SM103, mixed-device,
 NCHW TMEM-sharing or performance qualification. The existing determinism support
 rows remain unchanged.
+
+
+### MegaMoE DSL warning checks (2026-12-14)
+
+On base `fd7f933d8` plus the DSL-name migration, the following command runs
+with deprecation warnings treated as errors:
+
+```bash
+python -m pytest -q test/python/moe_ep/test_megamoe_vendor_contracts.py \
+  -W error::DeprecationWarning
+```
+
+The CUDA 13 compiler lanes for public DSL 4.8.0, public DSL 4.9.0, and
+DSL `4.10.0a0+20261210230000.10a2f2f` each pass 13 tests: seven host contracts,
+four SM100 column-requantization cases (E4M3/E5M2, row-major/K-major), and
+two offline SM107 wgrad cases compiling both dW1 and dW2. The numerical check
+reconstructs uniform unit inputs exactly from output codes and blocked scales.
+The column test reproduced the original deprecated LayoutEnum access before
+the fix; an offline wgrad probe also reproduced deprecated register allocation.
+Separate SM107 offline probes compile all four column-requantization variants.
+All changed MegaMoE modules also import with deprecation warnings as errors.
+
+Runtime: SM100, driver 610.11, Torch `2.13.0.dev20260601+cu132`, framework
+CUDA 13.2, cuDNN 92300. The DSL compilers are CUDA 13.4 (4.8/4.9) and
+CUDA 13.5 (4.10 alpha). Separate CUDA-12-only environments use CUDA 12.9:
+the column kernel's existing `cvt...scaled::n2::ue8m0` cannot assemble there,
+and SM107 requires CUDA 13.4 or later. These six new cases are compiler-gated
+on that lane: each version reports seven passed and six skipped. Skips do not
+qualify numerical support on CUDA 12.
+
+This validates API-name compatibility and the small column-conversion identity.
+It adds no replay, batch-invariance, full-layer, or multi-rank qualification.
+The reported SM107 combine/wgrad job was not rerun because host access was
+unavailable. Existing support statuses and goldens are unchanged. The compiler's
+separate `DivmodMigration` notices remain outside the deprecated-API cleanup.

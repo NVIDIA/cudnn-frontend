@@ -13,12 +13,13 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from cutlass.cute.nvgpu import cpasync, tcgen05, OperandMajorMode
-import cutlass.utils as utils
 import cutlass.pipeline as pipeline
 import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 import cutlass.utils.rubin_helpers as sm107_utils
 from cutlass.cute.nvgpu.tcgen05 import CollectorOp
+
+from cudnn._cutlass_compat import AddressSpace, LayoutEnum, SmemAllocator, TmemAllocator, get_smem_capacity_in_bytes
 
 
 from ......helpers.iket_compat import iket
@@ -175,7 +176,6 @@ class Sm107Mxfp8GluFc12Kernel:
             raise NotImplementedError(
                 f"sf_vec_size must be one of {valid_sf_vec_sizes} (MXFP8); got {sf_vec_size}."
             )
-
 
         if load_balance_mode not in ("static", "atomic_counter", "cluster_launch_control"):
             raise ValueError(
@@ -426,7 +426,7 @@ class Sm107Mxfp8GluFc12Kernel:
         self.token_back_warp_id: Optional[Tuple[int, int, int, int]] = None
         self.token_back_standalone: bool = False
 
-        self.smem_capacity = utils.get_smem_capacity_in_bytes()
+        self.smem_capacity = get_smem_capacity_in_bytes()
         self.num_tmem_alloc_cols = cute.arch.get_max_tmem_alloc_cols(
             self.arch
         )
@@ -1069,7 +1069,7 @@ class Sm107Mxfp8GluFc12Kernel:
         return cute.make_ptr(
             cutlass.Uint8,
             workspace_ptr.toint() + cutlass.Int64(byte_offset),
-            cute.AddressSpace.gmem,
+            AddressSpace.gmem,
             assumed_align=discrete_weight_descriptor_workspace_alignment(),
         )
 
@@ -1353,7 +1353,7 @@ class Sm107Mxfp8GluFc12Kernel:
                 cute.make_ptr(
                     self.ab_dtype,
                     fc1_weight.toint(),
-                    cute.AddressSpace.gmem,
+                    AddressSpace.gmem,
                     assumed_align=16,
                 ),
                 cute.make_layout(
@@ -1402,7 +1402,7 @@ class Sm107Mxfp8GluFc12Kernel:
             fc1_weight_sf_iterator = cute.make_ptr(
                 activation_sf.element_type,
                 fc1_weight_sf.toint(),
-                cute.AddressSpace.gmem,
+                AddressSpace.gmem,
                 assumed_align=16,
             )
             fc1_weight_sf_shape = (
@@ -1447,7 +1447,7 @@ class Sm107Mxfp8GluFc12Kernel:
                 cute.make_ptr(
                     self.ab_dtype,
                     fc2_weight.toint(),
-                    cute.AddressSpace.gmem,
+                    AddressSpace.gmem,
                     assumed_align=16,
                 ),
                 cute.make_layout(
@@ -1512,7 +1512,7 @@ class Sm107Mxfp8GluFc12Kernel:
             fc2_weight_sf_iterator = cute.make_ptr(
                 activation_sf.element_type,
                 fc2_weight_sf.toint(),
-                cute.AddressSpace.gmem,
+                AddressSpace.gmem,
                 assumed_align=16,
             )
             fc2_weight_sf_shape = (
@@ -1536,14 +1536,12 @@ class Sm107Mxfp8GluFc12Kernel:
         self.b_dtype: Type[cutlass.Numeric] = fc1_weight_gemm.element_type
         self.fc1_output_dtype: Type[cutlass.Numeric] = fc1_output_gemm.element_type
         self.sf_dtype: Type[cutlass.Numeric] = activation_sf_gemm.element_type
-        self.a_major_mode = utils.LayoutEnum.from_tensor(activation_gemm).mma_major_mode()
+        self.a_major_mode = LayoutEnum.from_tensor(activation_gemm).mma_major_mode()
         if cutlass.const_expr(self.weight_storage_mode == "contiguous"):
-            self.b_major_mode = utils.LayoutEnum.from_tensor(
-                fc1_weight_gemm
-            ).mma_major_mode()
+            self.b_major_mode = LayoutEnum.from_tensor(fc1_weight_gemm).mma_major_mode()
         else:
             self.b_major_mode = OperandMajorMode.K
-        self.fc1_output_layout = utils.LayoutEnum.from_tensor(fc1_output_gemm)
+        self.fc1_output_layout = LayoutEnum.from_tensor(fc1_output_gemm)
 
         self._legacy_token_comm_args = token_comm_args is not None
         self._setup_attributes()
@@ -2056,7 +2054,6 @@ class Sm107Mxfp8GluFc12Kernel:
             ),
         )
 
-
     @cute.kernel
     def kernel(
         self,
@@ -2253,7 +2250,7 @@ class Sm107Mxfp8GluFc12Kernel:
             _mbar_field_offsets["b_full_mbar_ptr"] + self.num_b_stage * 2 * _mbar_bytes
         ), "SharedStorage: acc_full_mbar_ptr must directly follow b_full_mbar_ptr"
 
-        smem = utils.SmemAllocator()
+        smem = SmemAllocator()
         storage = smem.allocate(SharedStorage)
 
         # next scheduler SMEM: a self-contained workspace carved from the same
@@ -2351,7 +2348,7 @@ class Sm107Mxfp8GluFc12Kernel:
             barrier_id=self.tmem_alloc_sync_bar_id,
             num_threads=32 * len((self.mma_warp_id, *self.epilogue_warp_id)),
         )
-        tmem = utils.TmemAllocator(
+        tmem = TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=tmem_alloc_barrier,
             allocator_warp_id=self.epilogue_warp_id[0],
@@ -2369,11 +2366,8 @@ class Sm107Mxfp8GluFc12Kernel:
             self.sched_device_ws.assign_device_members(
                 cute.make_ptr(
                     cutlass.Uint8,
-                    mega_local_workspace.toint()
-                    + self._mega_device_workspace.offset(
-                        self.sched_work_id_region
-                    ),
-                    cute.AddressSpace.gmem,
+                    mega_local_workspace.toint() + self._mega_device_workspace.offset(self.sched_work_id_region),
+                    AddressSpace.gmem,
                     assumed_align=16,
                 ),
                 mega_shared_workspace,
@@ -3461,13 +3455,13 @@ class Sm107Mxfp8GluFc12Kernel:
             acc_tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             acc_tensor = cute.make_tensor(acc_tmem_ptr, acc_fake.layout)
 
-            #acc_tensor = cute.make_tensor(
+            # acc_tensor = cute.make_tensor(
             #    acc_tmem_ptr,
             #    cute.make_layout(
             #        (((128, self.cta_tile_shape_mnk[1]), 1),),
             #        stride=(((1 << 16, 1), 0),),
             #    ),
-            #)
+            # )
 
             # PDL: topk scores are read, and the outputs / fc1_done slots are
             # written, from here on; the TMEM allocation above is local.

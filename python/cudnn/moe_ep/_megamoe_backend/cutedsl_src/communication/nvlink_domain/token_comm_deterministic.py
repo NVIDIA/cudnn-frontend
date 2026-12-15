@@ -11,9 +11,10 @@ import cutlass.cute as cute
 import cutlass.pipeline as pipeline
 import cutlass.utils
 from cutlass._mlir.dialects import llvm
-from cutlass.cute.typing import AddressSpace
 from cutlass.cutlass_dsl import Int32, Int64
 from cutlass.utils.blockscaled_layout import tile_atom_to_shape_SF
+
+from cudnn._cutlass_compat import AddressSpace, SmemAllocator
 
 from ...api import ImplDesc, KernelComponent, OptionalRequirement, ProblemDesc
 from ...helpers.device_workspace import DeviceWorkspace
@@ -528,7 +529,7 @@ class _MetadataPushRouter(KernelComponent):
         lane_idx = thread_idx % Int32(32)
 
         storage_type = self._router_smem_workspace.storage_class()
-        smem_allocator = cutlass.utils.SmemAllocator()
+        smem_allocator = SmemAllocator()
         storage = smem_allocator.allocate(storage_type)
         smem_base = storage.buffer.data_ptr()
 

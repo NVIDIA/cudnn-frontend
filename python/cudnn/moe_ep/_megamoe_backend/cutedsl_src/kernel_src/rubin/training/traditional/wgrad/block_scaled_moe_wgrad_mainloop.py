@@ -7,12 +7,13 @@ from typing import ClassVar, Optional, Tuple
 import cutlass
 import cutlass.cute as cute
 import cutlass.pipeline as pipeline
-import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 import cutlass.utils.rubin_helpers as sm107_utils
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from cutlass.cutlass_dsl import Boolean, Int32
+
+from cudnn._cutlass_compat import TmemAllocator
 
 from ......api import ImplDesc, KernelComponent, OptionalRequirement, ProblemDesc, StaticOrRuntimeIntegerType
 from ......helpers.cute_py_helpers import Tcgen05MmaInstruction, Tcgen05TmemPlan, make_smem_layouts
@@ -812,7 +813,7 @@ class BlockScaledMoeWgradMainloop(KernelComponent):
             barrier_id=self.tmem_allocation_barrier_id,
             num_threads=32 * (1 + self.num_accumulator_consumer_warps_per_cta),
         )
-        return utils.TmemAllocator(
+        return TmemAllocator(
             smem_workspace.ptr(self.tmem_holding_buffer_region, smem_base),
             barrier_for_retrieve=allocation_barrier,
             allocator_warp_id=allocator_warp_id,

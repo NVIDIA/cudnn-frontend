@@ -24,6 +24,8 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cutlass_dsl import Boolean, Int32, Int64
 
+from cudnn._cutlass_compat import AddressSpace
+
 from ....helpers.dsl_helpers import spin_wait
 from ....helpers.ptx_helpers import fence_acq_rel_sys, red_add_relaxed_sys_u64
 
@@ -48,8 +50,7 @@ class PushSync:
     @staticmethod
     def aux_ptr(aux: cute.Tensor, word: int, dtype=Int32, align: int = 4):
         """GMEM pointer to aux word ``word`` (4 B words; the Int64 epoch spans [2:4])."""
-        return cute.make_ptr(dtype, aux.iterator.toint() + Int64(4 * word), cute.AddressSpace.gmem,
-                             assumed_align=align)
+        return cute.make_ptr(dtype, aux.iterator.toint() + Int64(4 * word), AddressSpace.gmem, assumed_align=align)
 
     def extra_ptr(self, aux: cute.Tensor, i: int):
         """GMEM pointer to the host's extra aux word ``i`` (reset by ``end_launch``)."""
@@ -113,8 +114,7 @@ class PushSync:
         for blk in cutlass.range_constexpr(-(-world // 32)):
             r = lane + Int32(32 * blk)
             if r < Int32(world):
-                ptr = cute.make_ptr(Int64, self._counter_addr(counter, Int64(self.counter_free) + Int64(r)),
-                                    cute.AddressSpace.gmem, assumed_align=8)
+                ptr = cute.make_ptr(Int64, self._counter_addr(counter, Int64(self.counter_free) + Int64(r)), AddressSpace.gmem, assumed_align=8)
                 spin_wait(ptr, lambda v: v >= need, scope="sys")
 
     # ------------------------------------------------------------------ rows complete
@@ -141,8 +141,7 @@ class PushSync:
         """One thread: every rank's rows of this launch landed here; then an async proxy fence for TMA reads."""
         world: cutlass.Constexpr[int] = self.world
         epoch = self._epoch(aux)
-        ptr = cute.make_ptr(Int64, self._counter_addr(counter, self.counter_rows), cute.AddressSpace.gmem,
-                            assumed_align=8)
+        ptr = cute.make_ptr(Int64, self._counter_addr(counter, self.counter_rows), AddressSpace.gmem, assumed_align=8)
         spin_wait(ptr, lambda v: v >= (epoch + Int64(1)) * Int64(world), scope="sys")
         cute.arch.fence_proxy("async.global")
 

@@ -9,8 +9,9 @@ import cuda.bindings.driver as cuda
 
 import cutlass
 import cutlass.cute as cute
-from cutlass.cute.typing import AddressSpace
 from cutlass.cutlass_dsl import Int32, Int64
+
+from cudnn._cutlass_compat import AddressSpace
 
 from ......api import ImplDesc, KernelClass, OptionalRequirement, ProblemDesc, StaticOrRuntimeIntegerType
 from .dgrad_config import DGRAD_UNSPECIFIED, resolve_dgrad_config
@@ -158,7 +159,8 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
         import math
 
         from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream, make_ptr
-        from cutlass.cute.typing import AddressSpace, sym_int64
+        from cutlass.cute.typing import sym_int64
+        from cudnn._cutlass_compat import AddressSpace
         from cutlass.cutlass_dsl import Int32, Int64
 
         from ......communication.nvlink_domain.symmetric_buffer import SymmetricBufferHost
@@ -596,7 +598,7 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
         # (17 with standalone token-back), so the
         # per-CTA register file can no longer grant 256 regs to all 4 epilogue warps
         # -- the epilogue warpgroup then stalls forever inside
-        # ``warpgroup_reg_alloc`` and the mma/tmem barrier deadlocks.
+        # ``setmaxregister_increase`` and the mma/tmem barrier deadlocks.
         self.epi_reg_cnt = 168 if self.token_back_standalone else 200
         self.threads_per_cta = 32 * (
             len(self.epilogue_warp_id)  # 4  (warps 0-3)

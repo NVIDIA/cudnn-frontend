@@ -6,8 +6,6 @@ from typing import Optional, Tuple, Type, Union
 import cutlass
 import cutlass.cute as cute
 from cutlass.cute.nvgpu import cpasync, tcgen05
-from cutlass.cute.typing import AddressSpace
-import cutlass.utils as utils
 import cutlass.pipeline as pipeline
 import cutlass.utils.blackwell_helpers as sm100_utils
 
@@ -16,6 +14,8 @@ from cutlass._mlir.dialects import arith as _arith
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op, Int32 as _epi_Int32, Int64
 from cutlass.cute.typing import Float32
+
+from cudnn._cutlass_compat import AddressSpace, LayoutEnum
 
 from ......helpers.iket_compat import iket
 from ......helpers.tmem_transpose import _TmemTranspose16x32Core
@@ -77,7 +77,7 @@ class DgluMxfp8Epilogue:
         use_2cta_instrs: bool,
         sf_vec_size: int,
         fc1_output_dtype: Type[cutlass.Numeric],
-        fc1_output_layout: utils.LayoutEnum,
+        fc1_output_layout: LayoutEnum,
         acc_dtype: Type[cutlass.Numeric] = cutlass.Float32,
         sf_dtype: Type[cutlass.Numeric] = cutlass.Float8E8M0FNU,
         epilog_sync_bar_id: int = 1,
@@ -201,7 +201,7 @@ class DgluMxfp8Epilogue:
         )
 
         pass
-        
+
     # -- Codegen-time queries  --
 
     @property
@@ -576,7 +576,7 @@ class DgluMxfp8Epilogue:
         self._stg_sf_dfc2(
             rmem_sf, real_fc1_output_sf, work_tile_info, tidx, valid_inter
         )
-    
+
         # MegaMoE maps the receiver-pool row back to the source rank's combine slot.
         if cutlass.const_expr(token_comm_args is not None):
             if token_row_in_cta < valid_tokens:
@@ -887,7 +887,7 @@ class DgluMxfp8Epilogue:
                     sf_ptr = cute.make_ptr(
                         self.sf_dtype,
                         sf_base.iterator.toint(),
-                        cute.AddressSpace.gmem,
+                        AddressSpace.gmem,
                         assumed_align=4,
                     )
                     gmem_sf4 = cute.make_tensor(sf_ptr, cute.make_layout(4))
@@ -1089,7 +1089,6 @@ class DgluMxfp8Epilogue:
                 )
         d_pipeline.producer_commit()
 
-
     @cute.jit
     def _subtile_dfc12_tmem_tensor(
         self,
@@ -1200,7 +1199,7 @@ class DgluMxfp8Epilogue:
                     dest_fp8_ptr = cute.make_ptr(
                         fp8_dtype,
                         dest_row_addr + Int64(hidden_col_start) + Int64(part * stg_elems),
-                        cute.AddressSpace.gmem,
+                        AddressSpace.gmem,
                         assumed_align=stg_bits // 8,
                     )
                     cute.copy(
@@ -1235,7 +1234,7 @@ class DgluMxfp8Epilogue:
             aligned_fp8_iter = cute.make_ptr(
                 fp8_dtype,
                 fp8_byte_addr,
-                cute.AddressSpace.gmem,
+                AddressSpace.gmem,
                 assumed_align=32,
             )
             r_fp8_flat = cute.make_tensor(r_fp8.iterator, cute.make_layout(EpilogueTileN))
@@ -1285,7 +1284,7 @@ class DgluMxfp8Epilogue:
                     dest_ptr = cute.make_ptr(
                         cutlass.BFloat16,
                         dest_row_base + hidden_off * cutlass.Int64(2),
-                        cute.AddressSpace.gmem,
+                        AddressSpace.gmem,
                         assumed_align=32,
                     )
                     if is_valid:
@@ -1309,7 +1308,7 @@ class DgluMxfp8Epilogue:
                     aligned_iter = cute.make_ptr(
                         cutlass.BFloat16,
                         g_flat.iterator.toint(),
-                        cute.AddressSpace.gmem,
+                        AddressSpace.gmem,
                         assumed_align=32,
                     )
                     if is_valid:
@@ -1382,7 +1381,6 @@ class DgluMxfp8Epilogue:
                     )
                     if block_hidden_start < valid_hidden:
                         stg_e8m0_from_f32(sf_byte_addr + Int64(j), rmem_sf_dfc1[j])
-
 
     @cute.jit
     def _run_dfc1_task_tile(
@@ -1490,7 +1488,6 @@ class DgluMxfp8Epilogue:
             )
 
         iket.range_pop()
-
 
     @cute.jit
     def run(

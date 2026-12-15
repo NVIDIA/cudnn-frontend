@@ -8,7 +8,8 @@ import cuda.bindings.driver as cuda
 
 import cutlass
 import cutlass.cute as cute
-from cutlass.cute.typing import AddressSpace
+
+from cudnn._cutlass_compat import AddressSpace
 
 from ......api import ImplDesc, KernelClass, OptionalRequirement, ProblemDesc, StaticOrRuntimeIntegerType
 from ......helpers.device_workspace import DeviceWorkspace
@@ -130,7 +131,8 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         import math
 
         from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream, make_ptr
-        from cutlass.cute.typing import AddressSpace, sym_int64
+        from cutlass.cute.typing import sym_int64
+        from cudnn._cutlass_compat import AddressSpace
         from cutlass.cutlass_dsl import Int32, Int64
 
         from ......communication.nvlink_domain.symmetric_buffer import SymmetricBufferHost

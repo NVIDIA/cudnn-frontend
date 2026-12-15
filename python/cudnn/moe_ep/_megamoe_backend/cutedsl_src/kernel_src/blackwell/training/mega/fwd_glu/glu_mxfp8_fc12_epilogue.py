@@ -13,8 +13,6 @@ import cutlass
 import cutlass.cute as cute
 
 from cutlass.cute.nvgpu import cpasync, tcgen05
-from cutlass.cute.typing import AddressSpace
-import cutlass.utils as utils
 import cutlass.pipeline as pipeline
 import cutlass.utils.blackwell_helpers as sm100_utils
 
@@ -24,6 +22,8 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op, Int32 as _epi_Int32, Int64
 
 from cutlass.cute.typing import Float32
+
+from cudnn._cutlass_compat import AddressSpace, LayoutEnum
 
 from ......helpers.iket_compat import iket
 from ......helpers.tmem_transpose import _TmemTranspose16x32Core
@@ -118,7 +118,7 @@ class GluMxfp8Epilogue:
         use_2cta_instrs: bool,
         sf_vec_size: int,
         fc1_output_dtype: Type[cutlass.Numeric],
-        fc1_output_layout: utils.LayoutEnum,
+        fc1_output_layout: LayoutEnum,
         acc_dtype: Type[cutlass.Numeric] = cutlass.Float32,
         sf_dtype: Type[cutlass.Numeric] = cutlass.Float8E8M0FNU,
         c_dtype: Type[cutlass.Numeric] = cutlass.BFloat16,
@@ -484,8 +484,10 @@ class GluMxfp8Epilogue:
                 Fc1GateUpInterleave if self._gate_up_interleaved else self._c_up_col_base
             )
             ptr = cute.make_ptr(
-                self._c_dtype, row_view.iterator.toint(),
-                cute.AddressSpace.gmem, assumed_align=32,
+                self._c_dtype,
+                row_view.iterator.toint(),
+                AddressSpace.gmem,
+                assumed_align=32,
             )
             atom = cute.make_copy_atom(
                 cute.nvgpu.CopyUniversalOp(), self._c_dtype, num_bits_per_copy=256,
@@ -903,7 +905,7 @@ class GluMxfp8Epilogue:
                 aligned_iter = cute.make_ptr(
                     self.fc1_output_dtype,
                     g_base.iterator.toint(),
-                    cute.AddressSpace.gmem,
+                    AddressSpace.gmem,
                     assumed_align=32,
                 )
                 g_vec = cute.make_tensor(aligned_iter, cute.make_layout(Fc1GateUpInterleave))
@@ -914,7 +916,6 @@ class GluMxfp8Epilogue:
                 sC_stage, (1, Fc1GateUpInterleave), (thread_in_warp, subtile_idx)
             )
             cute.copy(r2s_copy_atom, cute.coalesce(c), cute.coalesce(sC_thread_row))
-
 
         if cutlass.const_expr(self._generate_c and not self._use_stg_fc1_c):
             if warp_idx == 0:
@@ -1060,7 +1061,7 @@ class GluMxfp8Epilogue:
                 dest_fp8_ptr = cute.make_ptr(
                     fp8_dtype,
                     dest_row.iterator.toint() + Int64(hidden_col_start),
-                    cute.AddressSpace.gmem,
+                    AddressSpace.gmem,
                     assumed_align=32,
                 )
                 if cutlass.const_expr(self._fc2_use_ublk):
@@ -1137,7 +1138,7 @@ class GluMxfp8Epilogue:
                     aligned_fp8_iter = cute.make_ptr(
                         fp8_dtype,
                         fp8_byte_addr,
-                        cute.AddressSpace.gmem,
+                        AddressSpace.gmem,
                         assumed_align=32,
                     )
                     cute.copy(
@@ -1170,7 +1171,7 @@ class GluMxfp8Epilogue:
                 aligned_iter = cute.make_ptr(
                     fp8_dtype,
                     g_flat.iterator.toint(),
-                    cute.AddressSpace.gmem,
+                    AddressSpace.gmem,
                     assumed_align=32,
                 )
                 stg_fp8_atom = cute.make_copy_atom(
@@ -1231,7 +1232,7 @@ class GluMxfp8Epilogue:
                         dest_ptr = cute.make_ptr(
                             cutlass.BFloat16,
                             dest_row.iterator.toint() + hidden_off * cutlass.Int64(2),
-                            cute.AddressSpace.gmem,
+                            AddressSpace.gmem,
                             assumed_align=32,
                         )
                         # Reduce path staged to SMEM above; only the non-reduce Form-A
@@ -1255,7 +1256,7 @@ class GluMxfp8Epilogue:
                         aligned_iter = cute.make_ptr(
                             cutlass.BFloat16,
                             g_flat.iterator.toint(),
-                            cute.AddressSpace.gmem,
+                            AddressSpace.gmem,
                             assumed_align=32,
                         )
                         cute.copy(stg_atom, reg_view, cute.make_tensor(aligned_iter, g_flat.layout))
@@ -1285,7 +1286,6 @@ class GluMxfp8Epilogue:
 
         if warp_idx == 0:
             iket.range_pop()
-
 
     @cute.jit
     def _issue_fc2_tma_store(
@@ -1401,7 +1401,7 @@ class GluMxfp8Epilogue:
                 dest_ptr = cute.make_ptr(
                     cutlass.BFloat16,
                     dest_row.iterator.toint() + Int64(hidden_off) * Int64(2),
-                    cute.AddressSpace.gmem,
+                    AddressSpace.gmem,
                     assumed_align=8,
                 )
                 _red_add_relaxed_sys_v2_bf16x2(
@@ -1565,7 +1565,6 @@ class GluMxfp8Epilogue:
         if warp_idx == 0:
             iket.range_pop()
 
-
     @cute.jit
     def _stg_sf_fc1(
         self,
@@ -1590,7 +1589,7 @@ class GluMxfp8Epilogue:
             sf_ptr = cute.make_ptr(
                 self.sf_dtype,
                 sf_base.iterator.toint(),
-                cute.AddressSpace.gmem,
+                AddressSpace.gmem,
                 assumed_align=4,
             )
             gmem_sf_f8 = cute.make_tensor(sf_ptr, cute.make_layout(4))
@@ -1598,7 +1597,6 @@ class GluMxfp8Epilogue:
             r_sf_f8 = cute.make_rmem_tensor(sf_layout.shape, self.sf_dtype)
             r_sf_f8.store(rmem_sf_f32.load().to(self.sf_dtype))
             cute.autovec_copy(r_sf_f8, gmem_sf_f8)
-
 
     @cute.jit
     def run(

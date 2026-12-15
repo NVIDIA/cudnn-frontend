@@ -19,6 +19,8 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cutlass_dsl import Int32, Int64
 
+from cudnn._cutlass_compat import AddressSpace
+
 from ...token_protocol import TokenSrcMetadata
 from ....helpers.ptx_helpers import cp_async_bulk_s2g, tma_load_1d
 from ....quant_def import CombineFormat
@@ -187,7 +189,7 @@ class CombinePushRole:
             slot = n_done % Int32(stages)
             ph = (n_done // Int32(stages)) % Int32(2)
             cute.arch.mbarrier_wait(my_mbar + slot, ph)
-            dst_ptr = cute.make_ptr(cutlass.Uint8, my_dst[slot], cute.AddressSpace.gmem, assumed_align=16)
+            dst_ptr = cute.make_ptr(cutlass.Uint8, my_dst[slot], AddressSpace.gmem, assumed_align=16)
             cp_async_bulk_s2g(dst_ptr, my_ring + slot * Int32(row_bytes), Int32(row_bytes))
             cute.arch.cp_async_bulk_commit_group()
             cute.arch.cp_async_bulk_wait_group(0, read=True)    # slot read out; the peer write keeps flying

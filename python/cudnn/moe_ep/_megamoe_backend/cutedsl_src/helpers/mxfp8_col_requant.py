@@ -13,7 +13,6 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.cute.nvgpu.cpasync as cpasync
-import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass.cutlass_dsl import (
     Float32,
@@ -24,7 +23,8 @@ from cutlass.cutlass_dsl import (
     dsl_user_op,
 )
 from cutlass._mlir.dialects import arith, llvm
-from cutlass.cute.typing import AddressSpace
+
+from cudnn._cutlass_compat import AddressSpace, LayoutEnum, SmemAllocator
 
 from .constants import Fp8E4M3FNMax, Fp8E5M2Max
 
@@ -42,7 +42,7 @@ def _lcm(a: int, b: int) -> int:
 def _smem_capacity() -> int:
     """Max dynamic SMEM per CTA, from CUTLASS's per-arch table."""
     try:
-        from cutlass.utils import get_smem_capacity_in_bytes
+        from cudnn._cutlass_compat import get_smem_capacity_in_bytes
 
         return int(get_smem_capacity_in_bytes())
     except Exception:
@@ -611,7 +611,7 @@ class Mxfp8ColRequant:
         """Canonical swizzled FP8 hidden-by-token TMA staging tile."""
         staged = sm100_utils.make_smem_layout_epi(
             self.quant_dtype,
-            utils.LayoutEnum.ROW_MAJOR,
+            LayoutEnum.ROW_MAJOR,
             (self.TILE_HID, self.TILE_TOK),
             1,
         )
@@ -921,7 +921,7 @@ class Mxfp8ColRequant:
         warp_idx = tidx // Int32(32)
         lane_idx = tidx % Int32(32)
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = SmemAllocator()
         mbar_full = smem.allocate_array(cutlass.Int64, S)
         mbar_empty = smem.allocate_array(cutlass.Int64, S)
         tbl_vend = smem.allocate_tensor(cutlass.Int32, cute.make_layout((table_len,)), 16)

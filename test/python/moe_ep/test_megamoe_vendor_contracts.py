@@ -85,3 +85,79 @@ def test_padded_route_pool_counts_repeated_experts():
     # Placing one route on a second expert incurs a separate padding block.
     assert worst_case_padded_rows(4 * 32, local_experts=2, topk=3, padding_block=128) == 512
     assert worst_case_padded_rows(0, local_experts=2, topk=3, padding_block=128) == 0
+
+
+@pytest.mark.L0
+@pytest.mark.filterwarnings("error::DeprecationWarning")
+@pytest.mark.parametrize("k_major", [False, True], ids=["row-major", "k-major"])
+@pytest.mark.parametrize("quant_type", ["mxfp8_e4m3", "mxfp8_e5m2"])
+def test_column_requant_raises_no_dsl_deprecations(k_major, quant_type):
+    import cuda.bindings.driver as cuda
+    import cutlass.cute as cute
+    import torch
+    from cutlass.base_dsl.version_info import CUDA_VERSION
+    from cutlass.cute.runtime import from_dlpack, make_fake_stream
+
+    if CUDA_VERSION.major < 13:
+        pytest.skip("column requant uses scaled FP8 conversions unavailable in the CUDA 12 compiler")
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("column requant requires SM100-family or SM107")
+    dtype = torch.float8_e4m3fn if quant_type == "mxfp8_e4m3" else torch.float8_e5m2
+    rows, hidden = 256, 256
+    src = torch.ones((rows, hidden), dtype=dtype, device="cuda")
+    src_sf = torch.full((rows * hidden // 32,), 127, dtype=torch.uint8, device="cuda")
+    sizes = torch.full((2,), rows // 2, dtype=torch.int32, device="cuda")
+    dst = torch.empty_like(src)
+    dst_sf = torch.full_like(src_sf, 255)
+    operands = (src, src_sf, sizes, dst, dst_sf)
+    args = [from_dlpack(t, assumed_align=16, enable_tvm_ffi=True) for t in operands]
+    from cudnn.moe_ep._megamoe_backend.cutedsl_src.helpers.mxfp8_col_requant import Mxfp8ColRequant
+
+    kernel = Mxfp8ColRequant(hidden, 2, rows, quant_type, num_persistent_ctas=1, dst_k_major=k_major)
+    compiled = cute.compile(kernel, *args, make_fake_stream(use_tvm_ffi_env_stream=False), options="--enable-tvm-ffi")
+    compiled(*operands, cuda.CUstream(torch.cuda.current_stream().cuda_stream))
+    torch.cuda.synchronize()
+    # Uniform unit inputs make the blocked scale-factor order immaterial.
+    scale = torch.exp2(dst_sf.float() - 127)
+    torch.testing.assert_close(dst.float().reshape(-1, 32) * scale[:, None], torch.ones((rows * hidden // 32, 32), device="cuda"), rtol=0, atol=0)
+
+
+@pytest.mark.L0
+@pytest.mark.host_only(107)
+@pytest.mark.filterwarnings("error::DeprecationWarning")
+@pytest.mark.parametrize("quant_type", ["mxfp8_e4m3", "mxfp8_e5m2"])
+def test_wgrad_compile_raises_no_dsl_deprecations(quant_type):
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass.base_dsl.version_info import CUDA_VERSION
+    from cutlass.cute.nvgpu import OperandMajorMode
+    from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream, make_ptr
+
+    if (CUDA_VERSION.major, CUDA_VERSION.minor) < (13, 4):
+        pytest.skip("SM107 requires a DSL compiler >= CUDA 13.4")
+    from cudnn._cutlass_compat import AddressSpace
+    from cudnn.moe_ep._megamoe_backend.cutedsl_src.kernel_src.rubin.training.mega.combine_wgrad.wgrad_role import wgrad_descriptors
+    from cudnn.moe_ep._megamoe_backend.cutedsl_src.kernel_src.rubin.training.traditional.wgrad.block_scaled_moe_wgrad_kernel import BlockScaledMoeWgradKernel
+
+    def tensor(dtype, shape, order, align=16):
+        return make_fake_compact_tensor(dtype, shape, stride_order=order, assumed_align=align)
+
+    for problem, implementation in wgrad_descriptors(experts=2, hidden=512, intermediate=512, quant_kind=quant_type, pool_padding=256):
+        kernel = BlockScaledMoeWgradKernel(problem, implementation)
+        m, n, k = kernel.hidden, kernel.intermediate, 256
+        a_order = (1, 0) if kernel.a_major_mode == OperandMajorMode.K else (0, 1)
+        b_order = (0, 1) if kernel.b_major_mode == OperandMajorMode.K else (1, 0)
+        cute.compile(
+            kernel,
+            mat_a=tensor(kernel.a_dtype, (m, k), a_order),
+            mat_b=tensor(kernel.b_dtype, (k, n), b_order),
+            scale_a=tensor(kernel.sf_dtype, (m, k // 32), (1, 0)),
+            scale_b=tensor(kernel.sf_dtype, (n, k // 32), (1, 0)),
+            output=tensor(cutlass.BFloat16, (2, m, n), (2, 1, 0)),
+            expert_token_prefix_sum=tensor(cutlass.Int32, (2,), (0,), 4),
+            local_workspace=make_ptr(cutlass.Uint8, 0, AddressSpace.gmem, assumed_align=128),
+            stream=make_fake_stream(),
+            global_scale_a=None,
+            global_scale_b=None,
+            options="--gpu-arch=sm_107a --enable-tvm-ffi",
+        )

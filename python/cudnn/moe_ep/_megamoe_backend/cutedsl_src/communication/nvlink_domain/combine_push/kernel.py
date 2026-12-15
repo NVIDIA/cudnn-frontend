@@ -25,6 +25,8 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cutlass_dsl import Int32
 
+from cudnn._cutlass_compat import SmemAllocator, get_smem_capacity_in_bytes
+
 from .plan import PushRingPlan, default_push_warps, row_layout
 from .role import CombinePushRole
 
@@ -38,7 +40,7 @@ class CombinePush:
                  combine_format: str = "bf16") -> None:
         self.push_ctas = int(push_ctas)
         row_bytes = row_layout(hidden, combine_format)[2]
-        span = int(cutlass.utils.get_smem_capacity_in_bytes()) - PushRingPlan.SPAN_ALIGN   # allocator alignment slack
+        span = int(get_smem_capacity_in_bytes()) - PushRingPlan.SPAN_ALIGN  # allocator alignment slack
         self.role = CombinePushRole(hidden, num_topk, world, combine_format, warps=default_push_warps(row_bytes),
                                     span_bytes=span, experts=experts, pad=pad, chains_per_warp=1,
                                     free_release="launch_start")
@@ -53,7 +55,7 @@ class CombinePush:
     def _kernel(self, src_pool: cute.Tensor, metadata: cute.Tensor, counts: cute.Tensor, pre_reduced: cute.Tensor,
                 counter: cute.Tensor, aux: cute.Tensor, mapper, my_rank: Int32) -> None:
         tid = cute.arch.thread_idx()[0]
-        smem = cutlass.utils.SmemAllocator()
+        smem = SmemAllocator()
         region = smem.allocate_array(cutlass.Uint8, self.role.plan.total, byte_alignment=PushRingPlan.SPAN_ALIGN)
         # stream order put this rank's previous reduce (the landing's reader) before this launch
         self.sync.release_landing_free(tid, counter, aux, mapper, my_rank)

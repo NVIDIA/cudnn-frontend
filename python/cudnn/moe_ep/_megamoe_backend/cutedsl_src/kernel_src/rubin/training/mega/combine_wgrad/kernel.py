@@ -34,6 +34,8 @@ from .reduce_role import TopkReduceRole
 from .smem_plan import mbarrier_free_span
 from .wgrad_role import DualWgradRole, DualWgradScheduler, WgradOperands, gemm_views
 
+from cudnn._cutlass_compat import setmaxregister_decrease, setmaxregister_increase
+
 
 class CombineBuffers(NamedTuple):
     """Buffers of the push and the reduce. ``counter`` / ``aux`` are zeroed once, before the first launch."""
@@ -164,7 +166,7 @@ class CombineWgradKernel:
         run_wgrad = is_wgrad_cta
         if not is_wgrad_cta:
             if cutlass.const_expr(self.wgrad.epilogue_register_staging):
-                cute.arch.warpgroup_reg_dealloc(self.shared_body_regs)
+                setmaxregister_decrease(self.shared_body_regs)
             self.push.run(span, thread_idx, src_pool, metadata, counts, landing, counter, aux, mapper)
             run_wgrad = self.fallback_joins_wgrad(span, thread_idx, counter, aux)
         if run_wgrad:
@@ -180,13 +182,13 @@ class CombineWgradKernel:
             # one register budget for the shared code: releases, cluster barrier, then increases (setmaxnreg order)
             if cutlass.const_expr(self.wgrad.epilogue_register_staging):
                 if warp_idx < len(self.wgrad.epilogue_warp_ids):
-                    cute.arch.warpgroup_reg_dealloc(self.shared_body_regs)
+                    setmaxregister_decrease(self.shared_body_regs)
             # the whole cluster is done with the SMEM arena before the push / reduce reuses it
             cute.arch.cluster_arrive()
             cute.arch.cluster_wait()
             if cutlass.const_expr(self.wgrad.epilogue_register_staging):
                 if warp_idx >= len(self.wgrad.epilogue_warp_ids):
-                    cute.arch.warpgroup_reg_alloc(self.shared_body_regs)
+                    setmaxregister_increase(self.shared_body_regs)
             cute.arch.fence_proxy("async.shared", space="cta")
 
         # a 2x2 CTA joins the push only if rows are still unclaimed (a 2x1 CTA has pushed until none were left)

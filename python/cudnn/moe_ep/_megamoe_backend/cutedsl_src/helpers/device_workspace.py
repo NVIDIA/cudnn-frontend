@@ -6,8 +6,9 @@ from typing import Any, Dict, List, Literal, Optional, Tuple, Type
 
 import cutlass
 import cutlass.cute as cute
-from cutlass.cute.typing import AddressSpace
 from cutlass.cutlass_dsl import Int32, Int64
+
+from cudnn._cutlass_compat import AddressSpace
 
 from .utils import (
     ceil_div,

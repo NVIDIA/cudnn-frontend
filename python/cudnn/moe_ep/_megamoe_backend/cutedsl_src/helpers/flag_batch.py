@@ -5,8 +5,9 @@ from typing import Any, Union
 
 import cutlass
 import cutlass.cute as cute
-from cutlass.cute.typing import AddressSpace
 from cutlass.cutlass_dsl import Boolean, Int32, Int64
+
+from cudnn._cutlass_compat import AddressSpace
 
 from .ptx_helpers import red_add_release_gpu_s32, red_add_release_sys_s32, red_async_add_release_gpu_s32
 
