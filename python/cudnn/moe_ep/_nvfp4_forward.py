@@ -105,9 +105,9 @@ class ForwardPack:
                     prob[row] = p
                 encode = norm[0]
             amax = cute.math.abs(vals.load()).reduce(cute.ReductionOp.MAX, cutlass.Float32(0), 0)
-            rounded, inv = _forward_scale(amax, encode, not self.swiglu)
+            rounded, pre_scale, inv = _forward_scale(amax, encode, not self.swiglu)
             packed = cute.make_rmem_tensor((16,), cutlass.Float4E2M1FN)
-            packed.store((vals.load() * inv).to(cutlass.Float4E2M1FN))
+            packed.store(((vals.load() * pre_scale) * inv).to(cutlass.Float4E2M1FN))
             word = cute.recast_tensor(packed, cutlass.Int64)[0]
             data[job] = word
             saved_data[global_row * groups + block] = word

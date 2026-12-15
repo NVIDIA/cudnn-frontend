@@ -430,10 +430,9 @@ class Nvfp4Training:
             raise TypeError(f"expected {cls.__name__}")
         items = {f.name: getattr(bundle, f.name) for f in fields(cls)}
         if cls is MoeEpTrainingForwardOutputs and self.recompute_fc1:
-            extra = [skipped for skipped in ("fc1_preact", "saved_a", "saved_sfa") if items[skipped] is not None]
-            if extra:
-                raise ValueError(f"recompute_fc1=True does not accept retained forward buffers: {', '.join(extra)}")
             for skipped in ("fc1_preact", "saved_a", "saved_sfa"):
+                if items[skipped] is not None:
+                    raise ValueError(f"out.{skipped} must be None when recompute_fc1=True")
                 del items[skipped]
         if cls is MoeEpTrainingBackwardOutputs:
             if (bundle.wgrad_expert_offsets is None) != (bundle.wgrad_valid_route_counts is None):

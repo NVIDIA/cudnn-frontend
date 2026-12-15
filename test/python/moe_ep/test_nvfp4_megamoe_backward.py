@@ -1158,6 +1158,11 @@ def test_nvfp4_megamoe_backward_review_guards():
         with pytest.raises(ValueError, match="lazy-negative view"):
             op.training_wgrad(operands, out=MoeEpTrainingWgradOutputs(fc1=neg_fc1, fc2=rm_fc2))
 
+        neg_grad_act = torch._neg_view(bout.grad_activation)
+        assert neg_grad_act.is_neg()
+        with pytest.raises(ValueError, match="lazy-negative view"):
+            op.training_backward(dy, topk_idx, topk_weights, weights=bw, forward_record=rec, out=replace(bout, grad_activation=neg_grad_act))
+
         unaligned_buf = torch.zeros(rm_fc1.numel() + 1, dtype=torch.float32, device=x.device)
         unaligned_fc1 = unaligned_buf[1:].view(e, h, 2 * i)
         assert unaligned_fc1.data_ptr() % 16 != 0

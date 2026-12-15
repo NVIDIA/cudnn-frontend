@@ -22,20 +22,31 @@ _FP4_MAX_BITS = 0x40C00000
 
 @cute.jit
 def _forward_scale(amax, encode, bf16_input: cutlass.Constexpr):
-    # TRT-LLM uses different reciprocal sequences at the two forward boundaries.
+    # Split scaling above NVFP4_INVERSE_SPLIT so encode * rcp_approx(scale) never
+    # saturates/overflows before scaling tiny activations, while matching TRT-LLM
+    # bit-for-bit across the normal range.
+    split_norm = encode > cutlass.Float32(NVFP4_INVERSE_SPLIT)
+    pre_scale = cutlass.select_(split_norm, cutlass.Float32(512.0), cutlass.Float32(1.0))
+    eff_enc = cutlass.select_(split_norm, encode * cutlass.Float32(1.0 / 512.0), encode)
     if cutlass.const_expr(bf16_input):
-        scaled_max = encode * (amax * cute.arch.rcp_approx(cutlass.Float32(6.0)))
+        rcp6 = cute.arch.rcp_approx(cutlass.Float32(6.0))
+        scaled_max = cutlass.select_(
+            split_norm,
+            (amax * cutlass.Float32(512.0)) * (eff_enc * rcp6),
+            encode * (amax * rcp6),
+        )
     else:
-        scaled_max = (amax * cutlass.Float32(1.0 / 6.0)) * encode
+        scaled_max = cutlass.select_(
+            split_norm,
+            (amax * cutlass.Float32(512.0)) * eff_enc * cutlass.Float32(1.0 / 6.0),
+            (amax * cutlass.Float32(1.0 / 6.0)) * encode,
+        )
     rounded = cute.math.min(scaled_max, cutlass.Float32(448)).to(cutlass.Float8E4M3FN)
     scale = rounded.to(cutlass.Float32)
     inv = cutlass.Float32(0)
-    if cutlass.const_expr(bf16_input):
-        if amax != 0:
-            inv = cute.arch.rcp_approx(scale * cute.arch.rcp_approx(encode))
-    elif scale != 0:
-        inv = cute.arch.fmin(encode * cute.arch.rcp_approx(scale), cutlass.Float32(3.4028234663852886e38))
-    return rounded, inv
+    if scale != cutlass.Float32(0):
+        inv = cute.arch.fmin(eff_enc * cute.arch.rcp_approx(scale), cutlass.Float32(3.4028234663852886e38))
+    return rounded, pre_scale, inv
 
 
 @cute.jit
@@ -66,9 +77,9 @@ def _dequant_e2m1_block(vals, block_scale, source_norm, count: cutlass.Constexpr
 def _roundtrip_nvfp4_16(vals, fc1_enc):
     """Apply forward feature-axis NVFP4 quantization+dequantization to a 16-element register vector."""
     amax = cute.math.abs(vals.load()).reduce(cute.ReductionOp.MAX, cutlass.Float32(0), 0)
-    rounded, inv = _forward_scale(amax, fc1_enc, False)
+    rounded, pre_scale, inv = _forward_scale(amax, fc1_enc, False)
     packed = cute.make_rmem_tensor((16,), cutlass.Float4E2M1FN)
-    packed.store((vals.load() * inv).to(cutlass.Float4E2M1FN))
+    packed.store(((vals.load() * pre_scale) * inv).to(cutlass.Float4E2M1FN))
     vals.store(packed.load().to(cutlass.Float32))
     _dequant_e2m1_block(vals, rounded.to(cutlass.Float32), fc1_enc, 16)
 
@@ -79,11 +90,11 @@ def _roundtrip_nvfp4_4lane(av, fc1_enc):
     blk_max = cute.math.abs(av.load()).reduce(cute.ReductionOp.MAX, cutlass.Float32(0), 0)
     blk_max = cute.math.max(blk_max, cute.arch.shuffle_sync_bfly(blk_max, offset=1, mask=-1, mask_and_clamp=31))
     blk_max = cute.math.max(blk_max, cute.arch.shuffle_sync_bfly(blk_max, offset=2, mask=-1, mask_and_clamp=31))
-    rounded, inv = _forward_scale(blk_max, fc1_enc, False)
+    rounded, pre_scale, inv = _forward_scale(blk_max, fc1_enc, False)
     # Float4E2M1FN vectors require 32-bit alignment (8 elements) in CuTeDSL.
     v8 = cute.make_rmem_tensor((8,), cutlass.Float32)
     for j in cutlass.range_constexpr(4):
-        v8[j] = av[j] * inv
+        v8[j] = (av[j] * pre_scale) * inv
         v8[j + 4] = cutlass.Float32(0.0)
     packed = cute.make_rmem_tensor((8,), cutlass.Float4E2M1FN)
     packed.store(v8.load().to(cutlass.Float4E2M1FN))
@@ -210,9 +221,9 @@ class PackTile:
             amax = cute.math.abs(vals.load()).reduce(cute.ReductionOp.MAX, cutlass.Float32(0), 0)
             encode = norm[0]
             if cutlass.const_expr(self.forward):
-                rounded, inv = _forward_scale(amax, encode, self.bf16_input)
+                rounded, pre_scale, inv = _forward_scale(amax, encode, self.bf16_input)
                 packed = cute.make_rmem_tensor((16,), cutlass.Float4E2M1FN)
-                packed.store((vals.load() * inv).to(cutlass.Float4E2M1FN))
+                packed.store(((vals.load() * pre_scale) * inv).to(cutlass.Float4E2M1FN))
                 word = cute.recast_tensor(packed, cutlass.Int64)[0]
             else:
                 rounded = cute.math.min(div_rn_f32(amax * encode, opaque_f32_bits(_FP4_MAX_BITS)), cutlass.Float32(448)).to(cutlass.Float8E4M3FN)

@@ -475,6 +475,8 @@ class MoeEpNvfp4ForwardWeights:
         a1_norm = torch.ones((e,), dtype=torch.float32, device=dev) if fc1_norm_const is None else fc1_norm_const.to(device=dev, dtype=torch.float32).reshape(e)
         enc1 = None if w1_n_arg is None else torch.tensor([w1_n_arg], dtype=torch.float32, device=dev)
         enc2 = None if w2_n_arg is None else torch.tensor([w2_n_arg], dtype=torch.float32, device=dev)
+        w1 = w1.resolve_neg()
+        w2 = w2.resolve_neg()
         if fused_forward:
             q1 = nvfp4_weight_2d_quantize_forward(w1, enc1, return_transpose=True, swizzle_scales=True, swizzle_transpose_scales=False, gate_up_interleave=True)
             q2 = nvfp4_weight_2d_quantize_forward(
@@ -686,6 +688,8 @@ class MoeEpNvfp4BackwardWeights:
         s1, s2 = self.w1_transpose.logical_shape, self.w2_transpose.logical_shape
         if len(s1) != 3 or len(s2) != 3 or s1[2] % 2 != 0 or s2 != (s1[0], s1[2] // 2, s1[1]):
             raise ValueError(f"expected transposed backward shapes [E,H,2I] and [E,I,H], got {s1} and {s2}")
+        if self.w1_transpose.scale.is_neg() or self.w2_transpose.scale.is_neg():
+            raise ValueError("NVFP4 backward weight scale tensors must not be lazy-negative views")
         for name in ("w1_norm", "w2_norm"):
             val = getattr(self, name)
             if isinstance(val, torch.Tensor):
