@@ -21,9 +21,12 @@ _E2M1_LUT = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.
 def _require_sm100() -> None:
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
-    major, _ = torch.cuda.get_device_capability()
-    if major < 10:
-        pytest.skip(f"SM100+ required; found SM{major}")
+    try:
+        from cudnn.quantize.nvfp4_training.fused_api import _check_fused_device_and_dsl
+
+        _check_fused_device_and_dsl(torch.device("cuda"), "NVFP4 fused training tests")
+    except (ImportError, NotImplementedError, RuntimeError) as exc:
+        pytest.skip(str(exc))
 
 
 def _unswizzle_f8_128x4(scale_swz: torch.Tensor, rows: int, groups: int) -> torch.Tensor:
@@ -245,6 +248,7 @@ def test_nvfp4_fused_ops_explicit_stream_cuda_graph_and_zero_sync():
 
     # Warmup compile cache on default stream + explicit non-default stream
     s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
     cudnn.ops.rmsnorm_rht_nvfp4_quantize_forward(x, w_rms, return_colwise=True, stream=s)
     cudnn.ops.swiglu_nvfp4_quantize_forward(gu, return_colwise=True, stream=s)
     cudnn.ops.swiglu_nvfp4_quantize_backward(gu, da, stochastic_rounding=True, stream=s)
@@ -349,29 +353,32 @@ def test_nvfp4_fused_ops_explicit_stream_cuda_graph_and_zero_sync():
     s_cap.synchronize()
 
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=s_cap):
-        step_g.add_(1)
-        cudnn.ops.nvfp4_adamw_step_forward(
-            w_g,
-            g_g,
-            m_g,
-            v_g,
-            enc,
-            lr=1.0,
-            beta1=0.9,
-            beta2=0.999,
-            eps=1e-8,
-            weight_decay=0.0,
-            step=step_g,
-            out_w_packed=out_wp,
-            out_w_scales=out_ws,
-            out_wt_packed=out_wtp,
-            out_wt_scales=out_wts,
-            out_amax=out_amax,
-        )
-    graph.replay()
-    graph.replay()
-    torch.cuda.synchronize()
+    try:
+        with torch.cuda.graph(graph, stream=s_cap):
+            step_g.add_(1)
+            cudnn.ops.nvfp4_adamw_step_forward(
+                w_g,
+                g_g,
+                m_g,
+                v_g,
+                enc,
+                lr=1.0,
+                beta1=0.9,
+                beta2=0.999,
+                eps=1e-8,
+                weight_decay=0.0,
+                step=step_g,
+                out_w_packed=out_wp,
+                out_w_scales=out_ws,
+                out_wt_packed=out_wtp,
+                out_wt_scales=out_wts,
+                out_amax=out_amax,
+            )
+        graph.replay()
+        graph.replay()
+        torch.cuda.synchronize()
+    finally:
+        graph.reset()
     torch.testing.assert_close(w_g, w_e, atol=1e-5, rtol=1e-5)
     # Two unit-gradient steps with lr=1, wd=0 must subtract 1.0 each (8.0, not ~7.656)
     torch.testing.assert_close(w_g, torch.full_like(w_g, 8.0), atol=1e-4, rtol=1e-4)
@@ -479,7 +486,7 @@ def test_fused_ops_multi_device_cache_separation():
         assert torch.isfinite(a_out["next_amax"]).all()
 
 
-def test_nvfp4_fused_ops_input_validation(monkeypatch):
+def test_nvfp4_fused_ops_input_validation():
     _require_sm100()
     x = torch.randn(32, 32, device="cuda", dtype=torch.bfloat16)
     w = torch.ones(32, device="cuda", dtype=torch.bfloat16)
@@ -533,7 +540,9 @@ def test_nvfp4_fused_ops_input_validation(monkeypatch):
     with pytest.raises(ValueError, match="out_w_packed"):
         cudnn.ops.nvfp4_adamw_step_forward(wf, gf, mf, vf, enc, out_w_packed=torch.empty((16, 16), device="cuda", dtype=torch.uint8))
 
-    # Rule 7: SM107 requires CuTe DSL compiler >= CUDA 13.4 before JIT, and sub-floor DSL declines cleanly
+
+def test_nvfp4_fused_ops_sm107_and_dsl_decline(monkeypatch):
+    """Rule 7: SM107 requires CuTe DSL compiler >= CUDA 13.4 before JIT, and sub-floor DSL declines cleanly (runs independently of GPU arch)."""
     import cudnn.quantize.nvfp4_training.fused_api as fused_api_mod
 
     with monkeypatch.context() as mp:
@@ -541,8 +550,9 @@ def test_nvfp4_fused_ops_input_validation(monkeypatch):
         mp.setattr(fused_api_mod, "cutedsl_arch_requirement_error", lambda cc: None)
         mp.setattr(fused_api_mod, "_dsl_compiler_version", lambda: (12, 9))
         with pytest.raises(RuntimeError, match="CUDA 13.4"):
-            cudnn.ops.nvfp4_adamw_step_forward(wf, gf, mf, vf, enc)
+            fused_api_mod._check_fused_device_and_dsl(torch.device("cuda:0"), "nvfp4_adamw_step_forward")
     with monkeypatch.context() as mp:
+        mp.setattr(fused_api_mod, "_check_sm100_or_newer", lambda dev: (10, 0))
         mp.setattr(fused_api_mod, "cutedsl_requirement_error", lambda *a, **kw: "CuTe DSL >= 4.7.0 required")
         with pytest.raises(RuntimeError, match="4.7.0"):
-            cudnn.ops.rmsnorm_rht_nvfp4_quantize_forward(x, w)
+            fused_api_mod._check_fused_device_and_dsl(torch.device("cuda:0"), "rmsnorm_rht_nvfp4_quantize_forward")
