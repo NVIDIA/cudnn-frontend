@@ -48,6 +48,9 @@ Algorithm overview (per chunk c of C = 128 tokens, natural orientation, tokens o
     O[i,:]        = exp2(cumsumlog_i) O_inter[i,:] + O_intra[i,:] + D x[i,:]  (D per head or per channel)
                     (* z sigmoid(z) when the z gate is fused; the pre-gate O is stored too under grad)
 
+The levelled plan (``cfg.level_plan``) is the chunked GDN prefill's (``gdn_prefill_f16.py``): a tile across a share
+border runs as two work items, the second started from the row the first stored.
+
 SMEM layout (227 KB SM100 / SM103 / SM107 cap; stage counts live in mamba2_prefill_config.py; fp32 checkpoint rows
 trim Q and K to one stage each, which drops the Q K^T hoist, and stage the fp32 tile in the freed space; fp8 rows with z
 trim V to one stage):
@@ -95,7 +98,20 @@ import cutlass.experimental.primitives as nvvm
 import cutlass.experimental.cuda.tensor_map as tma
 
 from ..common.thd import emit_checkpoint_seq_descs, emit_seq_descs, TENSOR_MAP_QWORDS
-from ..common.split_k import ORDER_CAPACITY, ORDER_ELEMENTS, ORDER_THREADS, WORK_ITEM_FINAL_DST, decode_head, decode_work_item, order_body
+from ..common.split_k import (
+    ORDER_CAPACITY,
+    ORDER_ELEMENTS,
+    ORDER_THREADS,
+    WORK_ITEM_FINAL_DST,
+    decode_head,
+    decode_work_item,
+    level_closing_body,
+    level_hold,
+    level_order_body,
+    level_order_entry,
+    level_set,
+    order_body,
+)
 from ..common.tail import gate_body
 
 RCP_LN2 = 1.4426950408889634  # 1/ln(2): natural-log decays -> the kernel's log2 domain
@@ -222,17 +238,39 @@ def make_bars(cfg) -> Mamba2PrefillBars:
     )
 
 
+LEVEL_TEST = False
+LEVEL_FORCE = False
+
+
+def level_plan_form(io_dtype: Type[cutlass.Numeric], d_k: int, d_v: int) -> bool:
+    """Whether a level plan can be built at this geometry: every geometry the kernel serves -- the hand-over is the scalar
+    fp32 store and load of the state rows, one per thread."""
+    return True
+
+
 @cute.jit
-def scheduler_publish_next(cfg, bars, sScheduler, mScheduler, scheduler_state, num_ctas, elect_one):
-    """TMA-LDG-warp side: pull the next tile off the global ticket, publish it."""
+def scheduler_publish_next(cfg, bars, sScheduler, mScheduler, scheduler_state, num_ctas, elect_one, total_tiles=None, mLevelOrder=None):
+    """TMA-LDG-warp side: pull the next tile off the global ticket, publish it.  Level plan: the slot holds the ticket
+    itself, and a row that continues a cut tile is held back (``level_hold``) in front of the arrive that releases the
+    consumers."""
     bars.mb_scheduler_done[scheduler_state.idx].wait(scheduler_state.phase)
     if elect_one:
         fetched = cutlass.Int32(nvvm.atomicrmw("add", mScheduler.iterator, cutlass.Int32(1), mem_order="relaxed", syncscope="gpu"))
-        sScheduler[scheduler_state.idx] = num_ctas + fetched
+        sScheduler[scheduler_state.idx] = fetched if cutlass.const_expr(cfg.level_plan) else num_ctas + fetched
     nvvm.bar_warp_sync(cute.arch.FULL_MASK)
     next_tile = sScheduler[scheduler_state.idx]
-    if elect_one:
-        bars.mb_scheduler_ready[scheduler_state.idx].arrive()
+    if cutlass.const_expr(cfg.level_plan):
+        hold = cutlass.Int32(0)
+        if next_tile < total_tiles:
+            hold = level_hold(cfg.threads_per_warp * len(cfg.compute_group_1_warp_ids), next_tile, mLevelOrder, mScheduler)
+        next_tile = next_tile + hold
+        nvvm.bar_warp_sync(cute.arch.FULL_MASK)
+        if elect_one:
+            sScheduler[scheduler_state.idx] = next_tile
+            bars.mb_scheduler_ready[scheduler_state.idx].arrive()
+    else:
+        if elect_one:
+            bars.mb_scheduler_ready[scheduler_state.idx].arrive()
     return next_tile, advance(scheduler_state, cfg.scheduler_stages)
 
 
@@ -243,6 +281,28 @@ def scheduler_next_tile(cfg, bars, sScheduler, scheduler_state, elect_one, rz):
     next_tile = sScheduler[scheduler_state.idx]
     consume_then_arrive(bars.mb_scheduler_done[scheduler_state.idx], next_tile, rz)
     return next_tile, advance(scheduler_state, cfg.scheduler_stages)
+
+
+@cute.jit
+def scheduler_publish_first(cfg, bars, sScheduler, mScheduler, scheduler_state, bidx, num_ctas, elect_one, total_tiles=None, mLevelOrder=None):
+    """TMA-LDG-warp side: the CTA's first tile, its own index or, in a level plan, the first ticket it publishes (one
+    ring step in front of the tile loop: no row of the levelled table belongs to a CTA)."""
+    if cutlass.const_expr(cfg.level_plan):
+        first_tile, scheduler_state = scheduler_publish_next(cfg, bars, sScheduler, mScheduler, scheduler_state, num_ctas, elect_one, total_tiles, mLevelOrder)
+    else:
+        first_tile = cutlass.Int32(bidx)
+    return first_tile, scheduler_state
+
+
+@cute.jit
+def scheduler_first_tile(cfg, bars, sScheduler, scheduler_state, bidx, elect_one, rz):
+    """Consumer side: the CTA's first tile, its own index or, in a level plan, the first published ticket (the ring step
+    every consumer warp owes ``scheduler_publish_first``'s publication, on every path)."""
+    if cutlass.const_expr(cfg.level_plan):
+        first_tile, scheduler_state = scheduler_next_tile(cfg, bars, sScheduler, scheduler_state, elect_one, rz)
+    else:
+        first_tile = cutlass.Int32(bidx)
+    return first_tile, scheduler_state
 
 
 @cute.jit
@@ -274,7 +334,7 @@ def tmastg_warp(
     scheduler_state = PipelineState.start(phase=0)
 
     elect_one = nvvm.elect_sync()
-    tile_idx = cutlass.Int32(bidx)
+    tile_idx, scheduler_state = scheduler_first_tile(cfg, bars, sScheduler, scheduler_state, bidx, elect_one, rz)
     bytes_per_element = cfg.io_dtype.width // 8
     box_elements = 128 // bytes_per_element
     sO_tma = SmemTile(
@@ -427,7 +487,7 @@ def gate_warp(
 
     a = cutlass.Float32(0.0)
     bias = cutlass.Float32(0.0)
-    tile_idx = cutlass.Int32(bidx)
+    tile_idx, scheduler_state = scheduler_first_tile(cfg, bars, sScheduler, scheduler_state, bidx, elect_one, rz)
     while tile_idx < total_tiles:
         batch_idx, head_idx, batch_start, batch_end, batch_seqlen, batch_num_chunks, write_start, write_end, compute_start, compute_end = decode_work_item(
             cfg, tile_idx, mWorkItems
@@ -627,7 +687,7 @@ def tcgen05_mma_warp(
     desc_u_trans = desc_opaque(sU_trans[0].desc())
 
     scheduler_state = PipelineState.start(phase=0)
-    tile_idx = cutlass.Int32(bidx)
+    tile_idx, scheduler_state = scheduler_first_tile(cfg, bars, sScheduler, scheduler_state, bidx, elect_one, rz)
     while tile_idx < total_tiles:
         batch_idx, head_idx, batch_start, batch_end, batch_seqlen, batch_num_chunks, write_start, write_end, compute_start, compute_end = decode_work_item(
             cfg, tile_idx, mWorkItems
@@ -749,6 +809,7 @@ def tmaldg_warp(
     q_ratio,
     k_ratio,
     v_ratio,
+    mLevelOrder=None,
 ):
     """TMA-LDG warp role (warp 13): persistent scheduler loop + per-chunk Q / K / V (+ z) G->S TMA loads."""
     nvvm.setmaxregister(cfg.num_regs_other, nvvm.SetMaxRegisterAction.DECREASE)
@@ -760,7 +821,7 @@ def tmaldg_warp(
     scheduler_state = PipelineState.start(phase=1)
 
     elect_one = nvvm.elect_sync()
-    tile_idx = cutlass.Int32(bidx)
+    tile_idx, scheduler_state = scheduler_publish_first(cfg, bars, sScheduler, mScheduler, scheduler_state, bidx, num_ctas, elect_one, total_tiles, mLevelOrder)
     bytes_per_element = cfg.io_dtype.width // 8
     box_elements = 128 // bytes_per_element
     bt = cfg.b_t
@@ -872,7 +933,7 @@ def tmaldg_warp(
                 z_slice = tma_slice_runtime_desc(desc_z_slot, v_offset, head_o, token_coordinate)
                 tma_load_tile(sZ_tma[z_idx], z_slice, bars.mb_z_ready[z_idx].smem_ptr, acquire=False)
 
-        tile_idx, scheduler_state = scheduler_publish_next(cfg, bars, sScheduler, mScheduler, scheduler_state, num_ctas, elect_one)
+        tile_idx, scheduler_state = scheduler_publish_next(cfg, bars, sScheduler, mScheduler, scheduler_state, num_ctas, elect_one, total_tiles, mLevelOrder)
 
     for _ in range(cfg.smem_q_stages):
         bars.mb_q_done[q_index.idx].wait(q_index.phase)
@@ -923,7 +984,7 @@ def compute0_warp_group(
     sttm_width = 16
     QK_STAGE_COLS = cfg.b_t
     neg_inf = cutlass.Float32(float("-inf"))
-    tile_idx = cutlass.Int32(bidx)
+    tile_idx, scheduler_state = scheduler_first_tile(cfg, bars, sScheduler, scheduler_state, bidx, elect_one, rz)
 
     nvvm.barrier_cta_sync(cfg.tmem_lifecycle_barrier_id, thread_count=cfg.tmem_user_threads)
     tmem_base = tmem_base_slot.load()
@@ -1010,6 +1071,8 @@ def compute1_warp_group(
     sScheduler,
     bars,
     rz,
+    mScheduler=None,
+    mLevelOrder=None,
 ):
     """Compute warp-group 1 role (warps 4-7): the state epilogue (bf16 copy, checkpoint hand-off, in-place rescale), the
     U' build and the per-tile state seed / final-state store; one state row per thread, one key token per thread in the
@@ -1057,11 +1120,12 @@ def compute1_warp_group(
     tmem_state_col = tmem_col + cfg.tmem_state_acc_offset
 
     scheduler_state = PipelineState.start(phase=0)
-    tile_idx = cutlass.Int32(bidx)
+    tile_idx, scheduler_state = scheduler_first_tile(cfg, bars, sScheduler, scheduler_state, bidx, elect_one, rz)
+    ahead = (cutlass.Int32(0),) * 10
+    if tile_idx < total_tiles:
+        ahead = decode_work_item(cfg, tile_idx, mWorkItems)
     while tile_idx < total_tiles:
-        batch_idx, head_idx, batch_start, batch_end, batch_seqlen, batch_num_chunks, write_start, write_end, compute_start, compute_end = decode_work_item(
-            cfg, tile_idx, mWorkItems
-        )
+        batch_idx, head_idx, batch_start, batch_end, batch_seqlen, batch_num_chunks, write_start, write_end, compute_start, compute_end = ahead
         head_o, v_offset = decode_head(cfg, head_idx)
         seed_row = batch_idx
         if cutlass.const_expr(mSeedIndices is not None):
@@ -1078,7 +1142,7 @@ def compute1_warp_group(
             if cutlass.const_expr(cfg.use_initial_state):
                 if cutlass.const_expr(cfg.state_table):
                     gState_init = mState_init[None, None, head_o, seed_row]
-                seed_state = compute_start == 0
+                seed_state = cutlass.Boolean(True) if cutlass.const_expr(cfg.level_plan) else compute_start == 0
                 if seed_state:
                     if cutlass.const_expr(mCarryTransition is not None):
                         values = cutlass.Array(cutlass.Float32, cfg.d_v)
@@ -1282,6 +1346,18 @@ def compute1_warp_group(
                     bars.mb_u_ready[0].arrive()
                     bars.mb_gate_done[gate_idx].arrive()
 
+        # ---- the next item, ahead of this item's final-state store: its ticket and its row ----
+        if cutlass.const_expr(cfg.level_plan):
+            level_entry = level_order_entry(tile_idx, mLevelOrder)
+            hands_over = level_entry > cutlass.Int32(0)
+            next_tile = tile_idx
+            if not hands_over:
+                next_tile, scheduler_state = scheduler_next_tile(cfg, bars, sScheduler, scheduler_state, elect_one, rz)
+                ahead = decode_work_item(cfg, next_tile if next_tile < total_tiles else tile_idx, mWorkItems)
+        else:
+            next_tile, scheduler_state = scheduler_next_tile(cfg, bars, sScheduler, scheduler_state, elect_one, rz)
+            ahead = decode_work_item(cfg, next_tile if next_tile < total_tiles else tile_idx, mWorkItems)
+
         # ---- final state store: TMEM -> GMEM (V-major) ----------------------------------
         if n_local > 0:
             bars.mb_state_acc_ready[0].wait(state_acc_index.phase)
@@ -1339,6 +1415,9 @@ def compute1_warp_group(
                         nvvm.tcgen05_wait("load")
                         for t in cutlass.range_constexpr(ldtm_width):
                             gState_out[i * ldtm_width + t + v_offset, cg1_tidx] = state_vector[t].to(mState_out.element_type)
+                    if cutlass.const_expr(cfg.level_plan):
+                        if hands_over:
+                            level_set(level_entry, mScheduler, False)
         else:
             if cutlass.const_expr(cfg.store_final_state):
                 final_destination = mWorkItems[tile_idx, WORK_ITEM_FINAL_DST]
@@ -1365,7 +1444,12 @@ def compute1_warp_group(
                         for p in cutlass.range_constexpr(cfg.d_v):
                             gState_out[p + v_offset, cg1_tidx] = cutlass.Float32(0.0).to(mState_out.element_type)
 
-        tile_idx, scheduler_state = scheduler_next_tile(cfg, bars, sScheduler, scheduler_state, elect_one, rz)
+        if cutlass.const_expr(cfg.level_plan):
+            # ---- the ticket of an item that handed its state over: behind its set ----
+            if hands_over:
+                next_tile, scheduler_state = scheduler_next_tile(cfg, bars, sScheduler, scheduler_state, elect_one, rz)
+                ahead = decode_work_item(cfg, next_tile if next_tile < total_tiles else tile_idx, mWorkItems)
+        tile_idx = next_tile
 
     bars.mb_tmem_done[0].arrive()
 
@@ -1435,7 +1519,7 @@ def compute2_warp_group(
     tmem_o_intra_col = tmem_col + cfg.tmem_o_intra_acc_offset
 
     scheduler_state = PipelineState.start(phase=0)
-    tile_idx = cutlass.Int32(bidx)
+    tile_idx, scheduler_state = scheduler_first_tile(cfg, bars, sScheduler, scheduler_state, bidx, elect_one, rz)
     while tile_idx < total_tiles:
         batch_idx, head_idx, batch_start, batch_end, batch_seqlen, batch_num_chunks, write_start, write_end, compute_start, compute_end = decode_work_item(
             cfg, tile_idx, mWorkItems
@@ -1598,6 +1682,7 @@ def frost_mamba2_prefill(
     tensormap_workspace: cute.Tensor,
     n_desc: cutlass.Int32,
     rz_arg: cutlass.Int32,
+    mLevelOrder: Optional[cute.Tensor] = None,
 ):
     """Main Mamba-2 chunked kernel: warp-specialized persistent tile loop."""
     rz = release_zero(rz_arg)
@@ -1838,6 +1923,8 @@ def frost_mamba2_prefill(
             sScheduler=sScheduler,
             bars=bars,
             rz=rz,
+            mScheduler=mScheduler,
+            mLevelOrder=mLevelOrder,
         )
     elif warp_idx >= cfg.compute_group_2_warp_ids[0] and warp_idx <= cfg.compute_group_2_warp_ids[-1]:
         compute2_warp_group(
@@ -1922,6 +2009,7 @@ def frost_mamba2_prefill(
             q_ratio=q_ratio,
             k_ratio=k_ratio,
             v_ratio=v_ratio,
+            mLevelOrder=mLevelOrder,
         )
     elif warp_idx == cfg.epilogue_warp_id:
         tmastg_warp(
@@ -1972,6 +2060,8 @@ class Mamba2PrefillCfg:
     tiles_per_head: int = 1
     state_table: bool = True
     has_composed: bool = False
+    level_plan: bool = False
+    level_group: int = 1
     scheduler_stages: int = CFG.SMEM_SCHEDULER_STAGES
 
     # ---- fixed constants stamped from CFG at build time ------------------------------
@@ -2055,6 +2145,8 @@ def build_cfg(
     d_v: int,
     state_table: Optional[bool] = None,
     has_composed: bool = False,
+    level_plan: bool = False,
+    level_group: int = 1,
 ) -> Mamba2PrefillCfg:
     """Build the per-compile ``Mamba2PrefillCfg`` (io_dtype in {Float16, BFloat16}; acc is always Float32); ``has_z``
     compiles run two gate-table stages; fp32 checkpoint rows (``checkpoint_dtype`` Float32) run one Q and one K stage and
@@ -2076,7 +2168,16 @@ def build_cfg(
         store_pre_gate=store_pre_gate and has_z,
         d_k=d_k,
         d_v=d_v,
+        level_plan=bool(level_plan),
+        level_group=int(level_group) if level_plan else 1,
     )
+    if level_plan and not (
+        use_initial_state and cfg.state_table and store_final_state and state_dtype == cutlass.Float32 and not has_composed and not enable_checkpoints
+    ):
+        raise ValueError(
+            "level_plan runs a tile as two items that hand the fp32 state over through its stored row: it needs a build with an fp32 "
+            "state table that is stored back, no composed state, no checkpoints"
+        )
     if has_z:
         cfg.smem_gate_stages = 2
     cfg.checkpoint_dtype = io_dtype if checkpoint_dtype is None else checkpoint_dtype
@@ -2207,10 +2308,15 @@ def frost_mamba2_prefill_prologue(
     gate_sms: cutlass.Constexpr[int] = 0,
     gate_chain_pieces: cutlass.Constexpr[int] = 0,
     gate_tail: cutlass.Constexpr[bool] = True,
+    level_blocks: cutlass.Constexpr[int] = 0,
+    mLevelOrder: Optional[cute.Tensor] = None,
+    level_group: cutlass.Constexpr[int] = 1,
+    mPoolRows: Optional[cute.Tensor] = None,
 ) -> None:
     """Two-CTA prologue: block 0 LPT-orders the work-item table and zeroes the scheduler rings via
     :func:`order_body`, block 1 builds the per-batch TMA-descriptor arrays via :func:`build_descs_body`,
-    one warp per array."""
+    one warp per array.  With ``level_blocks`` > 0 block 0 writes the levelled table
+    (:func:`level_order_body`) and a third CTA its closing parts (:func:`level_closing_body`)."""
     if cutlass.const_expr(USE_PDL):
         wait_on_dependent_grids()
     tidx, _, _ = cute.arch.thread_idx()
@@ -2227,24 +2333,73 @@ def frost_mamba2_prefill_prologue(
             if cutlass.const_expr(gate_sms > 0):
                 gate_body(ORDER_THREADS, tidx, n_heads_out, gate_sms, cu_seqlens, mItemLimit, gate_chain_pieces, gate_tail)
             n_items = cutlass.Int32(mItemLimit[1])
-        order_body(
-            order_gen,
-            b_t,
-            ORDER_THREADS,
-            ORDER_ELEMENTS,
-            tidx,
-            n_heads_out,
-            n_items,
-            cu_seqlens,
-            mStaging,
-            mCount,
-            mWorkItems,
-            mScheduler,
-            sKey,
-            sIdx,
-            sSpread,
-        )
+        if cutlass.const_expr(level_blocks > 0):
+            sVerdict = cutlass.Array(cutlass.Int32, 1, space=cutlass.AddressSpace.smem, alignment=8)
+            level_order_body(
+                b_t,
+                ORDER_THREADS,
+                ORDER_ELEMENTS,
+                level_blocks,
+                level_group,
+                tidx,
+                n_heads_out,
+                n_items,
+                n_batch,
+                cutlass.Int32(q.shape[0]),
+                cu_seqlens,
+                mCount,
+                mWorkItems,
+                mScheduler,
+                sKey,
+                sIdx,
+                sSpread,
+                sVerdict,
+                mLevelOrder=mLevelOrder,
+                mPoolRows=mPoolRows,
+            )
+        else:
+            order_body(
+                order_gen,
+                b_t,
+                ORDER_THREADS,
+                ORDER_ELEMENTS,
+                tidx,
+                n_heads_out,
+                n_items,
+                cu_seqlens,
+                mStaging,
+                mCount,
+                mWorkItems,
+                mScheduler,
+                sKey,
+                sIdx,
+                sSpread,
+            )
     else:
+        if cutlass.const_expr(level_blocks > 0):
+            if bidx != cutlass.Int32(1):
+                sRank = cutlass.Array(cutlass.Int32, level_blocks, space=cutlass.AddressSpace.smem, alignment=16)
+                sVerdict = cutlass.Array(cutlass.Int32, 1, space=cutlass.AddressSpace.smem, alignment=8)
+                n_heads_out = cutlass.Int32(q.shape[1] if q.shape[1] >= v.shape[1] else v.shape[1])
+                level_closing_body(
+                    b_t,
+                    ORDER_THREADS,
+                    level_blocks,
+                    level_group,
+                    tidx,
+                    n_heads_out,
+                    n_heads_out * n_batch,
+                    n_batch,
+                    cutlass.Int32(q.shape[0]),
+                    cu_seqlens,
+                    mCount,
+                    mWorkItems,
+                    sRank,
+                    sVerdict,
+                    mLevelOrder=mLevelOrder,
+                    mPoolRows=mPoolRows,
+                )
+                widx = cutlass.Int32(ORDER_THREADS)
         build_descs_body(
             widx,
             base_q,
@@ -2295,6 +2450,10 @@ def prologue(
     gate_sms: cutlass.Constexpr[int] = 0,
     gate_chain_pieces: cutlass.Constexpr[int] = 0,
     gate_tail: cutlass.Constexpr[bool] = True,
+    level_blocks: cutlass.Constexpr[int] = 0,
+    level_order: Optional[cute.Tensor] = None,
+    level_group: cutlass.Constexpr[int] = 1,
+    level_pool_rows: Optional[cute.Tensor] = None,
 ):
     """One-launch prologue: LPT-order the work items and build the per-(b,h) TMA-descriptor arrays
     (Q, K, V, O, checkpoints, z, pre-gate O) into ``tensormap_workspace``."""
@@ -2383,7 +2542,11 @@ def prologue(
         gate_sms,
         gate_chain_pieces,
         gate_tail,
-    ).launch(grid=(2, 1, 1), block=(ORDER_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL)
+        level_blocks,
+        level_order,
+        level_group,
+        level_pool_rows,
+    ).launch(grid=(3 if cutlass.const_expr(level_blocks > 0) else 2, 1, 1), block=(ORDER_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL)
 
 
 @cute.jit
@@ -2414,6 +2577,7 @@ def host(
     dt_max: cutlass.Float32,
     tensormap_workspace: cute.Tensor,
     stream: cuda.CUstream,
+    level_order: Optional[cute.Tensor] = None,
     carry_transition: Optional[cute.Tensor] = None,
     carry_peaks: Optional[cute.Tensor] = None,
 ):
@@ -2518,6 +2682,7 @@ def host(
         tensormap_workspace,
         cutlass.Int32(num_descs),
         cutlass.Int32(0),
+        level_order if cutlass.const_expr(cfg.level_plan) else None,
     ).launch(
         grid=grid_shape,
         block=(cfg.threads_per_cta, 1, 1),

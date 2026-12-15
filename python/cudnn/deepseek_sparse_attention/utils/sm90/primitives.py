@@ -205,6 +205,7 @@ def red_add_fp32x4(
     pred: cutlass.Boolean,
     *,
     l2_cache_hint: Literal["evict_normal", "evict_first", "evict_last"] | None = None,
+    store: cutlass.Boolean | None = None,
     loc=None,
     ip=None,
 ) -> None:
@@ -212,17 +213,24 @@ def red_add_fp32x4(
 
     Requires `gmem_ptr` aligned to 16 bytes; no reduction when `pred` is false.
     Python-static `l2_cache_hint` only hints L2 eviction priority; None leaves RED unhinted.
+    Where `store` is true, a plain st.global.v4.f32 writes the values; `pred` must be false there.
     """
+    hint = ""
     if l2_cache_hint is None:
-        asm = "@$5 red.relaxed.gpu.global.add.v4.f32 [$0], {$1, $2, $3, $4};"
+        pol = ""
     elif isinstance(l2_cache_hint, str) and l2_cache_hint in ("evict_normal", "evict_first", "evict_last"):
-        asm = (
-            "{ .reg .b64 pol; "
-            f"createpolicy.fractional.L2::{l2_cache_hint}.b64 pol, 1.0; "
-            "@$5 red.relaxed.gpu.global.add.L2::cache_hint.v4.f32 [$0], {$1, $2, $3, $4}, pol; }"
-        )
+        hint = ".L2::cache_hint"
+        pol = ", pol"
     else:
         raise ValueError(f"l2_cache_hint must be None, 'evict_normal', 'evict_first', or 'evict_last'; got {l2_cache_hint!r}")
+    if store is None:
+        asm = f"@$5 red.relaxed.gpu.global.add{hint}.v4.f32 [$0], {{$1, $2, $3, $4}}{pol};"
+        preds = [cutlass.Boolean(pred)]
+    else:
+        asm = f"@$5 red.relaxed.gpu.global.add{hint}.v4.f32 [$0], {{$1, $2, $3, $4}}{pol}; @$6 st.global{hint}.v4.f32 [$0], {{$1, $2, $3, $4}}{pol};"
+        preds = [cutlass.Boolean(pred), cutlass.Boolean(store)]
+    if pol:
+        asm = f"{{ .reg .b64 pol; createpolicy.fractional.L2::{l2_cache_hint}.b64 pol, 1.0; {asm} }}"
     llvm.inline_asm(
         None,
         [
@@ -231,10 +239,10 @@ def red_add_fp32x4(
             Float32(a1).ir_value(loc=loc, ip=ip),
             Float32(a2).ir_value(loc=loc, ip=ip),
             Float32(a3).ir_value(loc=loc, ip=ip),
-            cutlass.Boolean(pred).ir_value(loc=loc, ip=ip),
-        ],
+        ]
+        + [p.ir_value(loc=loc, ip=ip) for p in preds],
         asm,
-        "l,f,f,f,f,b",
+        "l,f,f,f,f" + ",b" * len(preds),
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,

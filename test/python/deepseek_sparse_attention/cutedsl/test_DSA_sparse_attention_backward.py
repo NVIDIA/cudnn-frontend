@@ -7564,7 +7564,8 @@ def test_DSA_sparse_attention_backward_sm90_conflict_rank_high_overlap(head_dim)
     """SM90 column-phase tickets keep high-conflict overflow ranks bitwise stable.
 
     Every query selects the same unsorted rows, each at least twice; after sorting, one row's four copies straddle
-    the boundary of the two 64-row blocks.
+    the boundary of the two 64-row blocks. Planes start unzeroed, so each repetition poisons the scratch with a
+    different byte, NaN included.
     """
     cuda = _import_or_skip("cuda.bindings.driver", reason="Environment not supported: cuda-python not installed")
 
@@ -7594,10 +7595,10 @@ def test_DSA_sparse_attention_backward_sm90_conflict_rank_high_overlap(head_dim)
     lse.copy_(shared_lse)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
 
-    def run():
+    def run(poison):
         dq, dkv, d_sink = outputs
         for tensor in (*outputs, workspace):
-            tensor.view(torch.uint8).fill_(0xA5)
+            tensor.view(torch.uint8).fill_(poison)
         result = plan.execute(
             *inputs,
             dq,
@@ -7611,9 +7612,9 @@ def test_DSA_sparse_attention_backward_sm90_conflict_rank_high_overlap(head_dim)
         torch.cuda.synchronize()
         return tuple(tensor.clone() for tensor in result)
 
-    reference = run()
-    for repeat in range(1, 4):
-        actual = run()
+    reference = run(0xA5)
+    for repeat, poison in enumerate((0xFF, 0x7F, 0xA5), start=1):
+        actual = run(poison)
         for name, actual_tensor, reference_tensor in zip(("dQ", "dKV", "dSink"), actual, reference):
             assert torch.equal(bitwise_bits(actual_tensor), bitwise_bits(reference_tensor)), f"{name} differs at repetition {repeat}"
 

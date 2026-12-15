@@ -642,7 +642,7 @@ def build_warmup_forward(
     normalize's additive epsilon) is a launch argument, absent from the key.  ``level_plan``: the uncut prologue writes the
     levelled work-item table for ``num_sm`` CTAs, in groups of ``level_group`` tiles, and its order entries into
     ``level_order`` -- or the uncut table where the batch's lengths or pool rows cannot take the levelled one -- and the
-    prefill runs it (``gdn_prefill_f16.LEVEL_PLAN``); ``scheduler`` then carries a level word per CTA behind the ticket
+    prefill runs it; ``scheduler`` then carries a level word per CTA behind the ticket
     words.  ``call_invariant_rows``: the prefill's call-invariant rows (``gdn_prefill_f16.build_cfg``), on an uncut plan
     without a tail; the chunk factor then comes from the chunk-factor pass (``gdn_tinv_f16.py``, launched here between the
     prologue and the prefill) through ``factor_buffers``, the plan's ``(tinv, tinv_words, tinv_rows, tinv_row_count)``.
@@ -735,12 +735,16 @@ def build_warmup_forward(
             if ragged_pieces
             else None
         ),
-        # build_cfg reads the prefill kernel's build switches: they select the compiled code.
-        bool(gdn_prefill_f16.STATE_IO_COALESCED),
-        bool(gdn_prefill_f16.TILE_HANDOVER_EARLY),
-        bool(gdn_prefill_f16.STATE_SEED_COPY),
         bool(call_invariant_rows),
-        gdn_prefill_f16.level_build_key(bool(level_plan), level_group),
+        (
+            (
+                True,
+                int(level_group),
+                gdn_prefill_f16.LEVEL_TEST and (gdn_prefill_f16.LEVEL_UNORDERED, tuple(gdn_prefill_f16.LEVEL_STRESS), gdn_prefill_f16.LEVEL_RELOAD_COUNT),
+            )
+            if level_plan
+            else False
+        ),
         seq_plan is not None,
     )
     key = (*disk_key, int(device))
