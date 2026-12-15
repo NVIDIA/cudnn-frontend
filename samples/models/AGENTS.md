@@ -170,7 +170,10 @@ does not hold is printed as not known and ignored, so a new name for one of them
     - Every adapter declares its census entries (`kernels`, `model_samples/census.py`): the kernels one call launches, as
       `exact` (name, order, count, launch shape where the entry states one) or as families of a `fallback` row or the
       `host` path. A new adapter comes with its entries; an operator whose kernel no pattern of `census.FAMILIES` names
-      adds the pattern in the same change (an unnamed kernel fails the check by name).
+      adds the pattern in the same change (an unnamed kernel fails the check by name). An operation whose engine plans
+      its own launches for the shape of a call is declared `engine`: its call is held to at least one kernel of the
+      engine's family and to no kernel of another block, and what it launched is printed with its counts, never gated
+      -- a count or a name pinned per shape would fail the next default of that operation.
     - A provider row names its entry's form (`form`); the adapter passes exactly those fields; `--check-kernels` compares
       them with the entry's answer on the objects. An entry row that states its launch must name at least one field.
     - The call log is an observation: after each call the adapter reports which instance it called and what that instance
@@ -313,6 +316,17 @@ does not hold is printed as not known and ignored, so a new name for one of them
       resolved with the session's, printed under the step's table and counted in the memory sentence. A block of a
       pass that no kernel serves is a reference chain and its row says `fallback: reference chain`: a kernel row
       comes with its band, its twin and its line in the checks, never as a silent replacement.
+    - A kernel row of a pass stands above the block's chain and names where it was run (classes, head counts); the
+      chain stays the block's last row and serves everything else. It calls a public entry of cuDNN Frontend as it
+      is, in its default form: a row names a field of the entry only where the table wants another form
+      (`PLAN` -> the operation's `plan_name`), and the sample imports no engine, planner or kernel module. The first
+      such row is the recurrence of a linear-attention layer (`fe.gated_delta_net+torch_ref.gdn_chains`): the
+      operation between the chain's own conv, gates and gated norm, the key naming both.
+    - The checks of a pass with a kernel row (`tie_out.PassTap`): `prompt_checks` holds a pass with the chain's
+      result going on behind every call of the row, so its byte lines keep their gate while the row is judged at
+      every layer; then the same prompt as the run feeds it (`hand-over`), and one traced pass call by call
+      (`pass_kernel_check`). The band is the entry's own documented band, by name, never a distance this sample
+      measured. An override that names a block only a pass has selects its row in the passes, not in the steps.
     - The parts of a prompt are a rule (`loop.prompt_chunks`): whole pages of the attention cache, at most 1,024 rows
       a pass, a part of one token a decode step. What the rule does not serve is refused by name where the session
       is built, never fed by another route without a line.
@@ -328,7 +342,10 @@ does not hold is printed as not known and ignored, so a new name for one of them
       the reference stack -- around a page border, at the largest pass, in several parts and in two calls, on both
       cache layouts -- and one wrong loop per line of `tie_out.prompt_checks`; the GPU test holds the same lines on
       the device, a pass of the sample's stack against decode steps of the reference stack byte for byte, and the
-      checks of a run on the sample's stack.
+      checks of a run on the sample's stack. The kernel row: `test/python/misc/test_model_samples_prompt_op.py` runs
+      the adapter over a stand-in for the operation -- the reference recurrence on the operands it is handed, so the
+      pass must leave the chain's bytes -- with one defect per gated thing of the band and per sentence of the
+      kernel check; `test/python/linear_attention/frost/test_model_sample_prompt_op.py` runs the operation itself.
 
 ## Checks, tests and kernels: lessons
 

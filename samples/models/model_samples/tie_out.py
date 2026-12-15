@@ -240,6 +240,23 @@ distance was 0.99); a write to the null slot; and any element beyond the cap.  O
 step stays inside the band.  The line of the step also prints the state's rms ratio -- the rms of the difference over the rms
 of the reference state, at the worst call -- as a second, averaged view of the same comparison: one flipped head barely moves
 it, an error of the wiring moves it to order one.  It is printed, not gated.
+
+``gdn_prompt_op``, the band of the recurrence of a whole prompt pass in one call of cuDNN Frontend's gated delta-rule
+operation (``cudnn.linear_attention.gated_delta_net``), is the band that operation's own tests hold it to for bf16
+operands (``test/python/linear_attention/test_la.py``: ``FWD_TOL``, ``STATE_TOL``): the rms of the difference over the rms
+of the reference, under 2e-2 -- for the rows the call returns, and for the state it leaves in the slots of the call's
+sequences -- here against the reference chain run token by token from the same state.  It is the operation's band and
+no tolerance of this sample: ``GDN_OP_BAND`` moves only with those tests.  Around it the line holds byte for byte what
+that band says nothing about: every slot of the pool the call did not address, the null slot included, and the conv
+history, which the adapter's own chain writes.  The share of equal 8-bit bytes behind the gated norm is printed, not
+gated.
+
+What the band tolerates: the operation accumulates the state over the tokens of a call in its own order and precision,
+where the chain rounds it to fp32 token by token.  What it still catches: a value that is not finite; an error in the
+layout of an operand -- exchanged gates, the rows of one sequence at the slot of another -- which moves the ratio to
+order one; a write to a slot of no sequence; a history that is not the chain's.  What it cannot see: one wrong row among
+many, which an average hides.  The hand-over line of ``prompt_checks`` stands beside it for that: the ids and the logits
+behind every part of the prompt, as the pass of the run leaves them, against decode steps.
 """
 
 from __future__ import annotations
@@ -254,6 +271,7 @@ from . import census
 from .blocks import GIB, call_site, scoped
 from .loop import PROMPT_PASS, REFERENCE, Session, parts_text
 from .sampling import margin
+from .timing import trace_steps
 from .weights import OnDemand
 
 LOGITS_FACTOR = 2.0
@@ -279,6 +297,10 @@ NORM_MARGIN_ULP32 = 20.0
 ATTENTION_BAND_COEFFICIENT = 1.0
 ATTENTION_WEIGHT_TERM = 2.0**-8
 ATTENTION_SPACINGS = 1.0
+#: the band cuDNN Frontend's gated delta-rule operation is held to by its own tests for bf16 operands -- the rms of the
+#: difference over the rms of the reference, for its output and for its final state (``test/python/linear_attention/test_la.py``:
+#: ``FWD_TOL``, ``STATE_TOL``).  Not a tolerance of this sample: it moves only with those tests
+GDN_OP_BAND = 2e-2
 BANDS = {
     "same": "the provider is the reference chain",
     "bitwise": "byte-identical",
@@ -322,6 +344,12 @@ BANDS = {
         f"{ATTENTION_SPACINGS:g} spacing of bf16 values at |chain|] -- the bound of a stated model of the kernel's arithmetic (every weight one rounding at "
         "eight significant bits, the divisor one of its own, the output one), declared before any run and never taken from a measured distance; the cache "
         "bitwise"
+    ),
+    "gdn_prompt_op": (
+        "against the reference chain token by token from the same state, in every call: the rms of the difference of the rows in front of the gated "
+        f"norm under {GDN_OP_BAND:g} of the rms of the chain's rows, and of the state in the slots of the call's sequences under {GDN_OP_BAND:g} of the "
+        "rms of the chain's state there (the operation's own band for bf16 operands); every value finite; every other slot of the pool, the null slot "
+        "included, and the conv history bitwise; the share of equal 8-bit bytes behind the gated norm printed, not gated"
     ),
 }
 
@@ -419,6 +447,7 @@ class BlockStats:
     #: attention_bf16_weights: the chain and the spread of the element that used the largest share of its bound (``worst_share``, for this band the
     #: largest distance of an element from the chain as a share of its bound)
     worst_at: Tuple[float, float] = (0.0, 0.0)
+    rows_rms: float = 0.0  # gdn_prompt_op: the rms ratio of the rows in front of the gated norm at the worst call (``state_rms``: of the state)
     cells: Dict[int, _Cells] = field(default_factory=dict)
     cell_bytes: Dict[int, Tuple[float, str]] = field(default_factory=dict)  # layer -> (the smallest share of a cell, which cell)
     cell_state: Dict[int, Tuple[float, str]] = field(default_factory=dict)
@@ -479,6 +508,12 @@ class BlockStats:
                 f"{self.elements:,} elements, {self.other_value:,} of them not the reference chain's byte; {self.outside:,} outside their bound; the largest "
                 f"distance {self.worst_share:.3f} of its bound, at a chain of {chain:.4g} with a spread of {spread:.4g} (printed, not gated); "
                 f"the cache {'untouched' if self.state_equal else 'WRITTEN'}{loud}"
+            )
+        if self.band == "gdn_prompt_op":
+            return (
+                f"rows in front of the gated norm: rms ratio {self.rows_rms:.2e} at the worst call; state in the slots of the sequences: rms ratio "
+                f"{self.state_rms:.2e} at the worst call; every other slot {'untouched' if self.null_equal else 'WRITTEN'}; conv history "
+                f"{'equal' if self.conv_equal else 'DIFFERS'}; {self.equal_bytes / max(self.total_bytes, 1):.3%} of 8-bit bytes equal (printed, not gated){loud}"
             )
         share = self.off_by_one / max(self.elements, 1)
         state = "" if self.state_equal else "; STATE DIFFERS"
@@ -618,6 +653,9 @@ class BlockTap:
             stats.state_equal = stats.state_equal and bytes_equal(state, ref_state)  # the call writes nothing: what it reads, byte for byte
             stats.ok = stats.ok and stats.state_equal
             return
+        if stats.band == "gdn_prompt_op":
+            _judge_prompt_op(stats, out, ref, state, ref_state, twin)
+            return
         if stats.band == "gdn_step":
             codes, ref_codes = out[0], ref[0]
             (recurrent, conv), (ref_recurrent, ref_conv) = state[0], ref_state[0]
@@ -683,6 +721,140 @@ class BlockTap:
             stats.ok = stats.ok and bool((units <= 1.0).all())  # element by element: False for a NaN
         stats.state_equal = stats.state_equal and bytes_equal(state, ref_state)  # no rule of this band for state: byte for byte
         stats.ok = stats.ok and stats.finite and stats.state_equal
+
+
+def _judge_prompt_op(stats: BlockStats, out, ref, state, ref_state, twin) -> None:
+    """One call of the recurrence of a prompt pass on cuDNN Frontend's operation against the reference chain token by token
+    (band ``gdn_prompt_op``): ``out`` / ``ref`` are ``(the rows in front of the gated norm, the 8-bit codes behind it)`` of
+    the two, ``state`` / ``ref_state`` what each left in the pool and the history, ``twin`` the chain -- it keeps the
+    slots its call addressed.  The ratios are those of the worst call so far; a ratio that is not a number is outside."""
+    if getattr(twin, "slot_ids", None) is None:  # a table that names this band for a block whose twin is another chain
+        raise ValueError(
+            "the band gdn_prompt_op is judged against the chain that keeps the rows in front of its gated norm and the slots of its call: "
+            "the block's twin keeps neither"
+        )
+    (rows, codes), (ref_rows, ref_codes) = out, ref
+    (recurrent, conv), (ref_recurrent, ref_conv) = state[0], ref_state[0]
+    live = torch.zeros(recurrent.shape[0], dtype=torch.bool, device=recurrent.device)
+    live[twin.slot_ids.long()] = True
+    stats.rows_rms = _largest(stats.rows_rms, rms_ratio(rows, ref_rows))
+    stats.state_rms = _largest(stats.state_rms, rms_ratio(recurrent[live], ref_recurrent[live]))
+    stats.equal_bytes += int((codes == ref_codes).sum())
+    stats.total_bytes += codes.numel()
+    stats.null_equal = stats.null_equal and bytes_equal(recurrent[~live], ref_recurrent[~live])
+    stats.conv_equal = stats.conv_equal and bytes_equal(conv, ref_conv)
+    stats.finite = (
+        stats.finite
+        and bool(torch.isfinite(rows.float()).all())
+        and bool(torch.isfinite(recurrent).all())
+        and bool(((codes & 0x7F) != 0x7F).all())  # E4M3 has no infinity; these two codes are its NaN
+    )
+    # ``<``: False for a ratio that is not a number
+    stats.ok = stats.finite and stats.rows_rms < GDN_OP_BAND and stats.state_rms < GDN_OP_BAND and stats.null_equal and stats.conv_equal
+
+
+class PassTap:
+    """The hook of a checked prompt pass (``Session.pass_tap``).  A block call of a pass whose block is a kernel row -- its
+    twin is another block than itself -- is made twice from the same state, by the block and by its twin, and judged
+    in the band of its row (``BlockTap._judge``).  ``forced`` says what the pass goes on with:
+
+    * ``"provider"`` -- the block's own output and state, as in the run: the pass is the run's pass, and every call of
+      a kernel row in it is judged from the state the pass itself left (teacher-forced);
+    * ``"reference"`` -- the twin's: the pass goes on as a pass of reference chains alone.  What it leaves can then be
+      held to reference decode steps byte for byte, while the kernel row is still called, and judged, at every layer
+      -- from the chain's own state.
+
+    ``reference(tokens)`` is the plan of a pass of that chunk size on the reference stack.  A block that is its own twin
+    (a reference chain) is called as it is and counted nowhere.  One sequence alone is not run here: no row of a
+    pass names a class on which its entry is batch-invariant."""
+
+    def __init__(self, session, reference, forced: str = "provider", on_demand=None):
+        if forced not in ("provider", "reference"):
+            raise ValueError(f"a checked pass goes on with the provider's results or the reference's; got forced={forced!r}")
+        self.session, self.reference, self.forced, self.on_demand = session, reference, forced, on_demand
+        self.stats: Dict[str, BlockStats] = {}
+        self.rows: Dict[str, object] = {}
+        self.blocks: Dict[str, object] = {}
+        self.calls = 0
+
+    def __call__(self, name, layer, block, operands):
+        self.calls += 1
+        plan = self.session._running
+        ref = block.twin(self.reference(plan.tokens)[name])
+        if type(ref) is type(block):
+            return block(*operands)
+        row = plan.rows[name]
+        stats = self.stats.setdefault(name, BlockStats(row.band))
+        self.rows[name], self.blocks[name] = row, block
+        stats.calls += 1
+        holders = BlockTap._state(block, operands)
+        before = BlockTap._save(holders)
+        out = block(*operands)
+        compared = tuple(t.clone() for t in _tensors(block.compared(out)))
+        after = BlockTap._save(holders)
+        BlockTap._load(holders, before)
+        ref_out = ref(*(operands if self.on_demand is None else self.on_demand.operands(operands)))
+        BlockTap._judge(stats, compared, _tensors(ref.compared(ref_out)), after, BlockTap._save(holders), layer, ref)
+        if self.forced == "reference":  # the pass goes on from what the chain left
+            return ref_out
+        BlockTap._load(holders, after)
+        return out
+
+
+def kernel_rows(plan) -> List[str]:
+    """The blocks of ``plan`` that a kernel row serves: those whose row names another band than the reference chain's own."""
+    return [name for name, row in plan.rows.items() if row.band != "same"]
+
+
+class _CallMarks:
+    """The hook of a traced prompt pass: every block call is ended by a host read of ``census.CALL_MARK_BYTES`` bytes, so
+    that the launch records of the pass can be cut into its calls (``census.split_calls``)."""
+
+    def __init__(self, device):
+        self.mark = torch.zeros(census.CALL_MARK_BYTES, dtype=torch.uint8, device=device)
+
+    def __call__(self, name, layer, block, operands):
+        out = block(*operands)
+        self.mark.cpu()
+        return out
+
+
+def pass_kernel_check(session: Session, prompt: Optional[torch.Tensor] = None, parts: Optional[Sequence[tuple]] = None) -> Tuple[str, str, List[str]]:
+    """The kernel check of ONE prompt pass of ``session``, traced on its own: ``(PASS | FAIL | NOT OBSERVED, why not
+    observed, lines)``.  ``prompt`` ``[sequences, tokens]`` and the ``parts`` it was fed in default to those the session
+    kept.  The session is reset, the first part of the prompt that is a pass -- two tokens per sequence or more -- is
+    fed once under the profiler, from position 0 and with every block call ended by a host read of the check's own,
+    and its launch records are held call by call to the rows of the pass's plan (``census.TracedPass``): every kernel
+    one a pattern names and one of its call's block, every call of an operation with an engine of its own at least
+    one kernel of that engine -- named and counted on the lines below, printed and never gated.  A prompt whose first
+    part is a decode step has no pass at position 0, and nothing is observed.  Leaves the session reset."""
+    record = session.prompt_record
+    prompt = record.prompt if prompt is None else prompt
+    parts = list(record.parts if parts is None else parts)
+    label = "  kernels, a pass   "
+
+    def unobserved(reason: str) -> Tuple[str, str, List[str]]:
+        return census.NOT_OBSERVED, reason, [f"{label}of a prompt pass not observed: {reason}    {census.NOT_OBSERVED}"]
+
+    if prompt is None or not parts or parts[0][0] != 0 or parts[0][1] < 2:
+        return unobserved("the first part of the prompt is no pass at position 0")
+    tokens = parts[0][1]
+    ids = prompt[:, :tokens].contiguous()
+    session.reset(fresh=True)
+    plan = session.pass_plan(tokens)  # its first use, where this size has not run, comes before the traced window
+    launches: list = []
+    session.pass_tap = _CallMarks(session.device)
+    try:
+        _, reason = trace_steps(lambda _: session._feed_parts(ids, [(0, tokens)], python=True), 1, session.device, records=launches)
+    finally:
+        session.pass_tap = None
+        session.reset(fresh=True)
+    traced = census.TracedPass.of(census.expected(plan, session.pass_model), launches, "" if launches else reason)
+    status, sentences = traced.judge()
+    lines = [f"{label}{traced.summary()} ({session.sequences} x {tokens} tokens)    {status}"]
+    lines += [f"    kernels of a pass: {sentence}" for sentence in sentences]
+    lines += [f"    {detail}" for detail in traced.details()]
+    return status, traced.missing if status == census.NOT_OBSERVED else "", lines
 
 
 def _judge_norm(stats: BlockStats, out, ref, twin) -> None:
@@ -1176,7 +1348,12 @@ def run_checks(
     it in and launched from Python: the session's own, and the reference stack's, whose session is built on the
     same route.  ``replay`` and ``tokens`` cover the row of every part with the steps.  Both sides then ran the same
     passes, so these checks do NOT hold a pass against decode steps -- a pass that is wrong is wrong alike on both
-    -- and a line under ``tokens`` says so; :func:`prompt_checks` is the comparison that does."""
+    -- and a line under ``tokens`` says so; :func:`prompt_checks` is the comparison that does.  Where a kernel row
+    serves a block of the passes, the passes fed again run under :class:`PassTap`: every call of that block is
+    judged in the band of its row against its twin, from the state the pass left, on ``blocks`` lines of their own
+    (``the prompt's passes:``); and with the kernel check one pass is traced on its own behind the steps' check
+    (:func:`pass_kernel_check`, the lines ``kernels, a pass``) -- a kernel of it that is not its block's fails the
+    run, and a pass that could not be observed makes the run's kernels not observed."""
     if kernels is None:
         kernels = session.check_kernels
     elif not kernels and session.stack in getattr(session.model, "checked_stacks", ()):
@@ -1255,11 +1432,15 @@ def run_checks(
 
     tap = BlockTap(session.plan, reference.plan, cost)
     prompt_tap = BlockTap(session.prefill_plan, reference.prefill_plan, cost) if drafted else None
+    # the passes of a routed run, fed again: a kernel row of a pass is judged there against its twin, from the state the pass left
+    pass_tap = PassTap(session, reference.pass_plan, "provider", cost) if routed and session.stack != REFERENCE else None
     session.reset(fresh=True)
     try:
         own = None  # of a replayed run: the ids the step in front chose, as this pass computed them
         if routed and fed:  # the prompt again by the run's route, in its parts and launched from Python: the steps stand on what it leaves
+            session.pass_tap = pass_tap
             own = session._feed_parts(prompt, parts, python=True)  # ... and the first of them feeds on the ids behind it
+            session.pass_tap = None
         for t in range(0 if routed else fed):  # the prompt's decode steps, on the decode plan: the first of them under its block check
             session.tap = prompt_tap if t < judged_prompt else None
             prompt_tap.step = t
@@ -1272,7 +1453,7 @@ def run_checks(
             feeds = own if replays and own is not None and t >= prompt_tokens else inputs[t]
             own = session._advance(feeds, accepted[t])
     finally:
-        session.tap = None
+        session.tap = session.pass_tap = None
     compared = [(session.record.logits, logits), (session.record.outputs, ids)]
     if replays:  # ... and the ids every step was fed, with the logits and the ids it chose
         compared.append((session.record.inputs, inputs))
@@ -1370,7 +1551,8 @@ def run_checks(
     else:
         lines.append(f"  replay            {what} byte-identical on a second run from a fresh state    {_verdict(replay_ok)}")
     blocks_ok, judged = True, 0
-    for what, each in taps:
+    in_passes = pass_tap is not None and bool(pass_tap.stats)  # a kernel row served a block of the prompt's passes: judged in them, on lines of its own
+    for what, each in taps + ([("the prompt's passes: ", pass_tap)] if in_passes else []):
         held, count, block_lines = _block_lines(each, session.reference_precision, what)
         blocks_ok, judged, lines = blocks_ok and held, judged + count, lines + block_lines
     lines.append(f"  tokens            {tokens_text}    {'REPORTED' if band_units is None and tokens_ok else _verdict(tokens_ok)}")
@@ -1383,6 +1565,10 @@ def run_checks(
             batch_ok, lines = batch_ok and held, lines + batch_lines
     else:
         lines.append("  batch invariance  not applicable at 1 sequence")
+    if in_passes and session.sequences > 1:  # said, not left out: no row of a pass names a class for that gate
+        lines.append(
+            f"    the prompt's passes: one sequence alone is not run ({', '.join(pass_tap.stats)}: its row names no class on which it is batch-invariant)"
+        )
     if alone:  # said only where the run keeps a weight without its bf16 copy: whether the reference's copies were made from the load's bytes
         lines.append(stored_weights_line(alone, changed_before, changed_after))
     if cost.copies:  # what the checks cost beyond the run: said only where a copy was made on demand
@@ -1395,6 +1581,11 @@ def run_checks(
         lines += kernel_lines
         if routed:  # the traced window holds the steps behind the prompt: what this check did not look at is said beside its verdict
             lines.append(f"    the prompt's passes: {fed} tokens fed as {parts_text(parts)} in front of the traced window, their kernels not observed")
+            if in_passes:  # ... and a pass with a kernel row is traced on its own, behind the checks of the steps: its first pass
+                of_pass, why, pass_lines = pass_kernel_check(session, prompt, parts)
+                lines += pass_lines
+                if of_pass == census.FAIL or (of_pass == census.NOT_OBSERVED and status == census.PASS):
+                    status, unobserved = of_pass, why
         if drafted:  # the traced window holds the verify steps alone: what this check did not look at is said beside its verdict
             lines.append(
                 f"    the prompt's decode steps: {fed} replayed in front of the traced window, their kernels not observed (the check is of the verify steps)"
@@ -1422,7 +1613,7 @@ def _parts_of(calls: Sequence[int], chunk: int, page: int) -> List[tuple]:
     return parts
 
 
-def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Tensor]) -> Checks:
+def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Tensor], kernels: bool = False) -> Checks:
     """A prompt fed in prompt passes against the same prompt fed through decode steps: ``session`` on route ``prompt-pass``,
     ``decode`` on route ``decode-step``, for the same sequences on one load (``share=``), both loaded.  Both are fed
     ``prompts`` from a fresh state -- ``session`` in ``prefill`` calls of ``prompts`` as it is handed them: one list of
@@ -1447,7 +1638,8 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     The integer lines (parts, position) are gated on every stack.  The others are byte for byte, and gated, where
     both sides ran reference chains alone: a pass's blocks are then the decode step's chains at other row counts, or
     token by token at the step's own.  That is so where ``decode`` runs on the reference stack and ``session`` either
-    runs on it too or fed its prompt in passes alone -- every block of a pass is a reference chain on every stack,
+    runs on it too or fed its prompt in passes alone -- a pass that is held here computes on every stack what a
+    pass of reference chains computes (below: a kernel row is judged beside it, and the chain's result goes on),
     so a pass of the sample's stack is held to the bytes of decode steps of the reference stack.  Where the decode
     steps of ``decode``, or a part of one token of ``session``, run on kernels, the two runs differ by what those
     kernels round otherwise, and no band is declared for that distance: such a line is REPORTED with its largest
@@ -1456,7 +1648,24 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     lines that were gated byte for byte or by their integers.  Both sessions are left reset.
 
     ``decode`` keeps a row of every step of the prompt (``record_steps``): one whose record is shorter than the prompt
-    is refused, since the logits behind a part would then be compared with nothing."""
+    is refused, since the logits behind a part would then be compared with nothing.
+
+    **Where a kernel row serves a block of a pass** (``kernel_rows``: the recurrence of a linear-attention layer on cuDNN
+    Frontend's operation) the seven lines above are of a HELD pass: the prompt is fed under :class:`PassTap` with the
+    reference's results going on, so the kernel row is called, and judged, at every layer -- from the chain's own
+    state -- and every other call of the pass computes what a pass of reference chains computes: the byte lines keep
+    their gate.  Three more lines follow:
+
+    * **blocks of a pass** -- every kernel row of the passes inside the band of its row against its twin, with one
+      line per block and the band's text, as a run prints them.
+    * **hand-over** -- the same prompt once more, fed as the run feeds it (the kernel rows' own results go on), against
+      the decode steps: the row of every part by the rule of the run's token line (``token_check``: the logits inside
+      the family's band, the ids equal wherever the reference's margin decides them; reported where the family
+      declares no band), with the count of equal ids, and the distance of the recurrent states -- the rms of the
+      difference over the rms of the decode steps' state at the worst layer -- which is printed and never gated:
+      no band is declared for it.
+    * **kernels, a pass** -- with ``kernels``: one pass traced on its own (:func:`pass_kernel_check`).  A failure
+      fails the checks; ``Checks.kernels`` and ``Checks.unobserved`` say what was observed."""
     if session.prefill_route != PROMPT_PASS or decode.prefill_route == PROMPT_PASS:
         raise ValueError(f"prompt_checks compares a session on route {PROMPT_PASS} with a session on route decode-step")
     if decode.sequences != session.sequences or decode.weights is not session.weights or decode.weights is None:
@@ -1470,8 +1679,15 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
         )
     session.reset(fresh=True)
     decode.reset(fresh=True)
+    # a pass with a kernel row is held with the reference's results going on: judged at every call, and a pass of chains behind it
+    held = PassTap(session, session.reference_pass_plan, "reference") if session.stack != REFERENCE else None
+    session.pass_tap = held
+    try:
+        for call in calls:
+            mine = session.prefill(call)
+    finally:
+        session.pass_tap = None
     for call in calls:
-        mine = session.prefill(call)
         theirs = decode.prefill(call)
     record, state, other = session.prompt_record, session.state, decode.state
     tokens, parts = int(record.prompt.shape[1]), list(record.parts)
@@ -1562,9 +1778,53 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     )
     lines.append(f"  first new token   {text}")
     gated = 2 + (5 if bytewise else 0)  # the integer lines, and where both sides ran reference chains alone the byte lines
+    ok = parts_ok and position_ok and state_ok and history_ok and cache_ok and hidden_ok and token_ok
+    status, unobserved = "", ""
+    if held is not None and held.stats:  # a kernel row served a block of the passes: its band, the pass as the run makes it, its kernels
+        inside = sum(stats.ok for stats in held.stats.values())
+        blocks_ok = inside == len(held.stats)
+        lines.append(
+            f"  blocks of a pass  {inside} of {len(held.stats)} kernel row{'s' if len(held.stats) != 1 else ''} of the passes inside their bands against the "
+            f"{session.reference_precision}-accumulated reference chain, every call from the chain's own state (the lines above are of that held pass)    "
+            f"{_verdict(blocks_ok)}"
+        )
+        for name, stats in held.stats.items():
+            lines.append(f"    {name:<22} {stats.calls:>4} calls  {stats.line()}  [band: {stats.band}]  {_verdict(stats.ok)}")
+        for band in dict.fromkeys(stats.band for stats in held.stats.values()):
+            lines.append(f"    band {band}: {BANDS[band]}")
+        # the same prompt as the run feeds it: the kernel rows' own results go on.  The decode steps' state and record still stand
+        session.reset(fresh=True)
+        for call in calls:
+            session.prefill(call)
+        record, state = session.prompt_record, session.state
+        last = [position + size - 1 for position, size in parts]
+        shaped = list(record.parts) == parts and state.position == other.position
+        if shaped:
+            logits, ref_logits = record.logits[: len(parts)], decode.record.logits[last]
+            ids, ref_ids = record.outputs[: len(parts)], decode.record.outputs[last]
+            band_units = session.model.logits_band_units
+            tokens_ok, tokens_text = token_check(logits, ref_logits, ids, ref_ids, None if band_units is None else float(band_units))
+            far = max((rms_ratio(state.layers[i].state[slots], other.layers[i].state[slots]), i) for i in recurrent) if recurrent else (0.0, -1)
+            finite = all(bool(torch.isfinite(state.layers[i].state).all()) for i in recurrent)
+            handed_ok = tokens_ok and finite
+            verdict = "REPORTED" if band_units is None and handed_ok else _verdict(handed_ok)
+            text = (
+                f"the same prompt as the run feeds it, the kernel rows' own results going on, against the decode steps: the ids behind "
+                f"{int((ids == ref_ids).all(dim=-1).sum())} of {len(parts)} parts equal; {tokens_text}; recurrent states: rms ratio {far[0]:.2e} at the worst "
+                f"layer ({far[1]}), printed and not gated: no band is declared for it" + ("" if finite else "; NON-FINITE STATE")
+            )
+        else:  # another prompt than the held pass fed: nothing to compare row by row
+            handed_ok, verdict = False, "FAIL"
+            text = f"the same prompt fed again stands at {state.position} in {parts_text(list(record.parts))}: not the parts of the held pass"
+        lines.append(f"  hand-over         {text}    {verdict}")
+        ok = ok and blocks_ok and handed_ok
+        if kernels:
+            status, unobserved, kernel_lines = pass_kernel_check(session)
+            lines += kernel_lines
+            ok = ok and status != census.FAIL
     session.reset(fresh=True)
     decode.reset(fresh=True)
-    return Checks(lines, parts_ok and position_ok and state_ok and history_ok and cache_ok and hidden_ok and token_ok, gated)
+    return Checks(lines, ok, gated, status, unobserved)
 
 
 @dataclass

@@ -117,6 +117,24 @@ requirement, and a fault of the table otherwise.  The reference chain divides wh
 and drops the sign of a zero the kernel keeps, so the adapter names its twin: the quantisation at the kernel's rounding
 points.
 
+``fe.gated_delta_net+torch_ref.gdn_chains`` calls ``cudnn.linear_attention.gated_delta_net``, the public gated
+delta-rule operation (``docs/operations/LinearAttention.md``), for the linear-attention layer of a PROMPT PASS: the
+recurrence of every token of every sequence of the pass in ONE call a layer, on the layer's state pool.  The operation
+is the recurrence alone, so the block is that call between the reference chain's own functions: the causal conv with
+its history and the beta / alpha projection in front of it, token by token at the decode step's shapes
+(``torch_ref.gdn_conv``, ``torch_ref.gdn_gates``), and the gated RMSNorm with the 8-bit quantisation behind it
+(``torch_ref.gdn_norm_quantize``).  The adapter decides nothing about the operation's launches: it imports nothing
+below the public function, passes no plan and no batch-invariance switch, and hands over the whole call -- the conv's
+rows as contiguous queries, keys and values, the alpha and beta logits, one ``cu_seqlens`` row of the pass's tokens
+per sequence, the session's pool in the decode slot layout (slot 0 the null slot, sequence ``i`` at slot ``i + 1``)
+with the slot ids, and the layer's ``A_log`` and ``dt_bias`` -- so the operation's engine plans from the whole shape
+and writes the state of every sequence into its slot, where the fused decode step and the verify step read it next.
+A row may name ONE field of a form, ``PLAN``, which is passed as the operation's own ``plan_name=``; the default row
+names none, so a run never pins a plan.  The operation states no launch: its kernels are the engine's plan for the
+call (``census``: an ``engine`` entry -- held by name, printed, never counted).  The operation accumulates the state
+over the tokens of a call in its own order, so the adapter names its twin: the reference chain of a pass, which keeps
+the rows in front of the gated norm (``torch_ref.GdnPromptRecurrence``; band ``gdn_prompt_op``).
+
 A provider row says in which form its entry is called (``row.form``: fields of the entry's own form, under the entry's names).
 An adapter passes exactly those to the entry and nothing else that fixes the kernel, so the row is the whole statement;
 ``launch_facts`` hands the kernel check the entry's own answers for a row count -- the symbols of the kernels it compiled, its
@@ -152,7 +170,7 @@ import re
 from ..census import Facts, Kernel, RecordingOnly
 from ..state import PagedKvCache, RecurrentSlots, TokenSlots
 from ..weights import BLOCK, TILE_COLUMNS, TILE_ROWS, BlockScaledTensor, InterleavedBlockScaledTensor, ScaledTensor, TiledBlockScaledTensor, tile_scales
-from . import BlockBase, GdnParams, split_qkvz
+from . import PYTORCH_CHAIN_WITH_MULTIPLY, BlockBase, GdnParams, split_qkvz
 
 #: the files of the package this adapter runs, relative to the ``cudnn`` package: the source hash of ``check_environment``.
 #: The list is closed under one rule, to its fixed point: a module under ``frost/``, ``_torch_stream.py`` or ``_cutlass_*``
@@ -212,6 +230,9 @@ SOURCE_FILES = (
 )
 #: a field of the entry's form a provider row may name -> the constructor argument of ``cudnn.GdnDecodeFused`` that sets it
 FORM_ARGUMENTS = {"PDL": "pdl", "PDL_RELEASE": "pdl_release"}
+#: a field of the form a row of the public gated delta-rule operation may name -> the operation's own argument that sets
+#: it: the name of ONE execution plan of the operation.  The default row names none: the operation's own ranking serves it
+GDN_OP_ARGUMENTS = {"PLAN": "plan_name"}
 #: the kernel by which PyTorch fills an int32 tensor (``torch.zeros``): how ``cudnn.GdnDecodeFused`` initialises its reader
 #: tickets.  The pattern reads the kernel's name in both spellings a run meets: as the profiler records the launch
 #: (``FillFunctor<int>``) and as the CUDA runtime states the node of a recorded sequence (mangled, ``FillFunctorIiE``)
@@ -602,6 +623,212 @@ class GdnDecodeFusedBlock(EntryBlock):
         except NotImplementedError as error:
             raise RuntimeError(f"cudnn.GdnDecodeFused declined the operands of this step: {error}") from error
         return ScaledTensor(qout.view(torch.uint8).view(x.shape[0], -1), params.out_scale_value)
+
+
+class GatedDeltaNetPromptBlock(BlockBase):
+    """The linear-attention layer of a prompt pass with its recurrence on ``cudnn.linear_attention.gated_delta_net``, the
+    public operation in its default form: one call a layer for every token of every sequence of the pass, in place on
+    the layer's state pool.  The conv, the beta / alpha projection and the gated norm + quantise around it are the
+    reference chain's own functions (the module's docstring)."""
+
+    provider = "cuDNN FE + PyTorch"
+    compiles = True
+    #: the operation's kernels are its engine's plan for the call; around them the chains' families
+    kernels = (Kernel("gdn_forward", "cuDNN FE", "engine"), *PYTORCH_CHAIN_WITH_MULTIPLY)
+    per_row = (0, 1, 2)
+    state_args = (5,)
+    #: the device types on which the plan makes the operation's first use (a host test names its own to run it on a stand-in)
+    first_use_devices = ("cuda",)
+    rows = None  # of the last call: what the operation returned, ``[rows, V, D]`` bf16 -- what the block check compares
+
+    def __init__(self, row, model, facts, options):
+        from . import acc_dtype
+
+        super().__init__(row, model, facts, options)
+        self.acc = acc_dtype(options)
+        self.eps = float(getattr(model, "norm_eps", 1e-6))
+
+    def _arguments(self) -> dict:
+        """The operation's arguments the row's form stands for.  A field this adapter cannot pass is a wrong table."""
+        unknown = [name for name, _ in self.row.form if name not in GDN_OP_ARGUMENTS]
+        if unknown:
+            raise ValueError(
+                f"provider row {self.row.key}: its form names {', '.join(unknown)}; this adapter passes {', '.join(GDN_OP_ARGUMENTS)} to "
+                "cudnn.linear_attention.gated_delta_net"
+            )
+        return {GDN_OP_ARGUMENTS[name]: value for name, value in self.row.form}
+
+    def _operation(self):
+        """The public operation, or ``None`` where the installed package has none that takes a state pool."""
+        import inspect
+
+        try:  # a subpackage of cudnn: imported here, where torch is already loaded by the sample
+            from cudnn.linear_attention import gated_delta_net as operation
+        except ImportError:
+            return None
+        if "state_indices" not in inspect.signature(operation).parameters:
+            return None
+        return operation
+
+    def _unmet(self) -> bool:
+        """Whether the installation lacks what the operation's engine needs on this GPU class, as far as this adapter can
+        tell without the operation: the CuTe DSL's target of the part, by cuDNN Frontend's public probe."""
+        from cudnn.frost import cutedsl_runtime_available
+
+        return not cutedsl_runtime_available(tuple(self.facts.cc))
+
+    @staticmethod
+    def _declines() -> tuple:
+        """The operation's typed declines: an engine's ``NotImplementedError`` and the graph's own "not supported" -- no
+        engine admits the call, or the graph offers no plan of the name it was handed."""
+        import cudnn
+
+        return (NotImplementedError, cudnn.cudnnGraphNotSupportedError)
+
+    def check_support(self, sequences: int, tokens: int) -> None:
+        self._arguments()
+        if tokens < 2:
+            raise NotImplementedError(
+                "cudnn.linear_attention.gated_delta_net serves a prompt pass of two tokens per sequence or more; a part of one is a decode step"
+            )
+        self._installed()
+
+    def _installed(self) -> None:
+        """A ``NotImplementedError`` (a SKIP) where the installation has not what the row needs: the public operation with a
+        state pool, and the CuTe DSL its engine builds its kernels with."""
+        import cudnn
+
+        if self._operation() is None:
+            raise NotImplementedError(
+                "needs nvidia-cudnn-frontend whose cudnn.linear_attention.gated_delta_net takes a state pool (state_indices); this is "
+                f"{cudnn.__version__}: install from the checkout (see README)"
+            )
+        import importlib.metadata as metadata
+
+        try:
+            installed = metadata.version("nvidia-cutlass-dsl")
+        except metadata.PackageNotFoundError:
+            installed = None
+        if installed is None or not serves_floor(installed, DSL_FLOOR):
+            floor = ".".join(str(n) for n in DSL_FLOOR)
+            raise NotImplementedError(f"{self.entry} needs nvidia-cutlass-dsl >= {floor}; this is {installed or 'not installed'}")
+
+    def _scratch(self, sequences: int, tokens: int) -> tuple:
+        """Scratch operands of a pass in the layout the wiring hands the block: zero rows, a zero pool, the weights' shapes."""
+        import torch
+
+        g = self.model.geometry
+        device = torch.device(self.options.get("device", "cuda"))
+        rows, D, NV = sequences * tokens, g.la_head_dim, g.la_value_heads
+        qkv = (2 * g.la_key_heads + NV) * D
+        bf16 = dict(dtype=torch.bfloat16, device=device)
+        x, z = split_qkvz(torch.zeros((rows, qkv + NV * D), **bf16), qkv, NV, D)
+        slots = RecurrentSlots(
+            torch.zeros((sequences + 1, NV, D, D), dtype=torch.float32, device=device), torch.zeros((sequences + 1, g.la_conv_width - 1, qkv), **bf16)
+        )
+        params = GdnParams(
+            g.la_key_heads,
+            NV,
+            D,
+            torch.zeros((qkv, g.la_conv_width), **bf16),
+            torch.zeros(NV, dtype=torch.float32, device=device),
+            torch.zeros(NV, **bf16),
+            torch.ones(D, **bf16),
+            torch.zeros((2 * NV, g.hidden), **bf16),
+            torch.ones(1, dtype=torch.float32, device=device),
+            1.0,
+        )
+        slot_ids = torch.arange(1, sequences + 1, dtype=torch.int32, device=device)
+        return x, z, torch.zeros((rows, g.hidden), **bf16), slot_ids, params, slots, tokens
+
+    def first_use(self, sequences: int, tokens: int) -> None:
+        """While the run is planned, on a real CUDA device: one call of the block on scratch operands of the pass's shape.
+        The operation builds the kernels of its plan for that shape there and gates the installed toolchain, so its
+        decline comes before the load: a ``NotImplementedError`` (a SKIP, in the operation's own words) where the
+        installation does not meet a requirement this adapter can name (``_unmet``) or the operation offers no plan of
+        the name the row passes; a ``ValueError`` (an ERROR) for any other decline -- then the operands are this
+        adapter's.  Made after the memory sentence has held (``Plan.first_use``)."""
+        import torch
+
+        if not self.facts.total_bytes or "device" not in self.options:  # a plan on stated device facts launches nothing
+            return
+        if torch.device(self.options["device"]).type not in self.first_use_devices:
+            return
+        try:
+            self(*self._scratch(sequences, tokens))
+        except RuntimeError as error:
+            declined = error.__cause__
+            if not isinstance(declined, self._declines()):
+                raise
+            if self._unmet() or self.row.form:
+                named = f" (the row passes {form_of(self.row.form)})" if self.row.form else ""
+                raise NotImplementedError(f"{self.entry.split(' ')[0]} declines this installation at its first use{named}: {declined}") from None
+            raise ValueError(f"{self.entry.split(' ')[0]} declined the operands this adapter built for its first use: {declined}") from None
+
+    def _recurrence(self, q, k, v, g, beta, cu_seqlens, pool, slot_ids, a_log, dt_bias):
+        """The one place this adapter reaches cuDNN Frontend: the public operation in the form of a prompt with a state pool
+        -- queries and keys normalised and the write gate formed in the kernel, the decay from ``A_log`` and ``dt_bias``,
+        the pool read at ``slot_ids`` and written back there -- with the row's form and nothing else that selects a
+        launch.  Returns the rows ``[rows, V, D]``."""
+        o, _ = self._operation()(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            cu_seqlens,
+            initial_state=pool,
+            state_indices=slot_ids,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+            use_beta_sigmoid_in_kernel=True,
+            safe_gate=True,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            **self._arguments(),
+        )
+        return o
+
+    def compared(self, out):
+        """What the block check compares with the twin: the rows the operation returned, in front of the chain the block
+        shares with the reference, and the codes that chain made of them (printed, never gated)."""
+        return (self.rows, out.codes)
+
+    def twin(self, reference):
+        """The reference chain of a pass, which keeps its rows in front of the gated norm."""
+        from .torch_ref import GdnPromptRecurrence
+
+        return GdnPromptRecurrence(reference.row, reference.model, reference.facts, reference.options)
+
+    def __call__(self, x, z, hidden, slot_ids, params, slots, tokens):
+        import torch
+
+        from .torch_ref import gdn_conv, gdn_gates, gdn_norm_quantize
+
+        p, sequences = params, int(slot_ids.shape[0])
+        K0, V0 = p.key_heads * p.head_dim, 2 * p.key_heads * p.head_dim
+        xs, hs = x.unflatten(0, (sequences, tokens)), hidden.unflatten(0, (sequences, tokens))
+        conv, gates = [], []
+        for t in range(tokens):  # the chains in front of the operation, at the decode step's shapes: the history moves on with every token
+            conv.append(gdn_conv(xs[:, t], slot_ids, p, slots, self.acc).to(torch.bfloat16))
+            gates.append(gdn_gates(hs[:, t], p, self.acc).to(torch.bfloat16))
+        c = torch.stack(conv, dim=1).flatten(0, 1)  # [rows, channels], sequence by sequence: every value the chain's bf16 value
+        ba = torch.stack(gates, dim=1).flatten(0, 1)  # [rows, 2 V]: the beta logits first, then the alpha logits
+        q = c[:, :K0].unflatten(1, (p.key_heads, p.head_dim)).contiguous()
+        k = c[:, K0:V0].unflatten(1, (p.key_heads, p.head_dim)).contiguous()
+        v = c[:, V0:].unflatten(1, (p.value_heads, p.head_dim)).contiguous()
+        g, beta = ba[:, p.value_heads :].contiguous(), ba[:, : p.value_heads].contiguous()
+        cu_seqlens = torch.arange(0, (sequences + 1) * tokens, tokens, dtype=torch.int32, device=x.device)  # the rows of a pass: tokens per sequence
+        try:
+            self.rows = self._recurrence(q, k, v, g, beta, cu_seqlens, slots.state, slot_ids, p.a_log, p.dt_bias)
+        except self._declines() as error:
+            raise RuntimeError(f"cudnn.linear_attention.gated_delta_net declined the operands of this pass: {error}") from error
+        return gdn_norm_quantize(self.rows, z, p, self.eps, self.acc)
+
+
+def form_of(form) -> str:
+    """The fields of a row's form as a sentence names them: ``PLAN='name'``."""
+    return ", ".join(f"{name}={value!r}" for name, value in form)
 
 
 class GdnVerifyFusedBlock(EntryBlock):

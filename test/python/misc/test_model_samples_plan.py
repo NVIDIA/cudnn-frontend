@@ -158,11 +158,15 @@ def test_the_drafters_plan_its_table_and_its_keys():
     new = ("torch.argmax+lookup", "torch_ref.pre_fc_norm_quantize", "torch_ref.gate_row_quantize", "torch_ref.silu_mul", "torch_ref.quantize")
     classes = (torch_ref.ListedTokenChoice, torch_ref.PreFcNormQuantize, torch_ref.GateRowQuantize, torch_ref.SiluMul, torch_ref.Quantize)
     assert all(key in providers.KEYS for key in new) and [providers.factories()[key] for key in new] == list(classes)
-    assert len(providers.KEYS) == len(set(providers.KEYS)) == len(providers.factories()) == 30 and set(providers.KEYS) == set(providers.factories())
+    assert len(providers.KEYS) == len(set(providers.KEYS)) == len(providers.factories()) == 31 and set(providers.KEYS) == set(providers.factories())
     used_by_the_model = {row.key for rows in configs.PROVIDERS.values() for row in rows}
     assert used_by_the_model & set(new) == {"torch_ref.quantize"}, "one key of the pass is a row of the model too: the reference chain of the head's quantise"
     used_by_a_prompt_pass = {row.key for rows in configs.PROMPT_PROVIDERS.values() for row in rows}
-    assert used_by_a_prompt_pass - used_by_the_model == {"torch_ref.gdn_prompt", "torch_ref.attention_prompt"}, "the two blocks a pass has and a step has not"
+    assert used_by_a_prompt_pass - used_by_the_model == {
+        "torch_ref.gdn_prompt",
+        "torch_ref.attention_prompt",
+        "fe.gated_delta_net+torch_ref.gdn_chains",
+    }, "the two blocks a pass has and a step has not, and the kernel row of the first"
     assert set(providers.KEYS) == used_by_the_model | set(new) | used_by_a_prompt_pass, "no key that no table names"
     assert all(providers.ENTRY_NAMES[key] == key for key in new[1:]) and providers.ENTRY_NAMES[new[0]] == "torch.argmax + the token id of the chosen row"
 
@@ -2412,7 +2416,8 @@ def test_a_plan_says_whether_its_step_can_be_recorded():
     """``Plan.recordable()``: whether a step of the plan can be recorded once as a launch sequence and replayed, from the
     adapters' own data (``Block.captures``) and before anything is built.  The adapters that say yes are the closed
     list's adapters to an entry and to a library call, the lookup and the token choice; every reference chain and
-    every multiply over a copy says no.  On compute capability 10.0 the stack ``native`` has no block that says no, at
+    every multiply over a copy says no, and so does the adapter of a prompt pass that runs an operation between
+    reference chains (a pass is not recorded).  On compute capability 10.0 the stack ``native`` has no block that says no, at
     two layers and at the published depth; every other stack names its first block that cannot, with the reason of
     its row; and ``native`` itself names one where a block of it falls to a fallback row (a row count past its rows,
     a class its library rows do not serve).  A block whose calls several rows serve answers part by part."""
@@ -2420,7 +2425,9 @@ def test_a_plan_says_whether_its_step_can_be_recorded():
     from model_samples.qwen_dense import QwenDense
 
     yes = {key for key, factory in providers.factories().items() if getattr(factory, "captures", False)}
-    assert yes == {key for key in providers.KEYS if key.startswith(("fe.", "flashinfer."))} | {"torch.index_select", "torch.argmax"}
+    between_chains = {key for key in providers.KEYS if key.startswith("fe.") and "+torch_ref." in key}
+    assert between_chains == {"fe.gated_delta_net+torch_ref.gdn_chains"}
+    assert yes == {key for key in providers.KEYS if key.startswith(("fe.", "flashinfer."))} - between_chains | {"torch.index_select", "torch.argmax"}
     assert providers.BlockBase.captures is False and blocks.BySite.captures is False, "an adapter that does not say so cannot be recorded"
     cannot = "which a recorded launch sequence cannot hold"
     for layers in (2, 64):
