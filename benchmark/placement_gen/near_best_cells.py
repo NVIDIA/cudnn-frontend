@@ -264,34 +264,11 @@ def extract(boards, out, fp8_facts=()):
 
 
 def _tensors(f):
-    """The Q / K / V / O operands and sequence-length tensors the harnesses declare: BSHD-physical (THD token-major) Q / O,
-    K / V likewise or, paged, the head-major page pool of ``paged_pool_counts`` pages (1 where no count was recorded). K / V
-    carry ``kv_dtype`` when it is set (FP8-KV); O carries ``dtype_o`` except on the per-tensor FP8 backward, where O is a
-    payload in Q's dtype and ``dtype_o`` names the gradients. Placement and admissibility read their geometry and dtype.
-    Captured FP8 graphs record no operands, so they get these too."""
-    from types import SimpleNamespace
+    """The harness's operands (``gen.harness_operands``)."""
+    sys.path.insert(0, _HERE)
+    import gen  # noqa: E402
 
-    def tensor(dims, strides, dtype=f.dtype):
-        return SimpleNamespace(get_dim=lambda: dims, get_stride=lambda: strides, get_data_type=lambda: dtype)
-
-    kv_dtype = f.kv_dtype or f.dtype
-
-    def bshd(h, s, d, dtype=f.dtype):
-        return tensor((f.b, h, s, d), (s * h * d, d, h * d, 1), dtype)
-
-    o_dtype = f.dtype if f.is_fp8 and f.is_backward else (f.dtype_o or f.dtype)
-    kw = dict(q_t=bshd(f.h_q, f.s_q, f.d_qk), o_t=bshd(f.h_q, f.s_q, f.d_v, o_dtype))
-    if f.has_paged_kv:
-        page = f.page_size
-        for name, d, pages in (("k_t", f.d_qk, f.paged_pool_counts[0]), ("v_t", f.d_v, f.paged_pool_counts[1])):
-            stride = f.k_t.get_stride() if f.k_t is not None and name == "k_t" else (page * d * f.h_kv, page * d, d, 1)
-            kw[name] = tensor((pages or 1, f.h_kv, page, d), tuple(stride), kv_dtype)
-        kw.update(paged_k_table_t=SimpleNamespace(), paged_v_table_t=SimpleNamespace(), seq_kv_t=SimpleNamespace())
-    else:
-        kw.update(k_t=bshd(f.h_kv, f.s_kv, f.d_qk, kv_dtype), v_t=bshd(f.h_kv, f.s_kv, f.d_v, kv_dtype))
-    if f.thd or f.padded:
-        kw.update(seq_q_t=SimpleNamespace(), seq_kv_t=SimpleNamespace())
-    return dataclasses.replace(f, **kw)
+    return gen.harness_operands(f)
 
 
 def _cell(board, direction, suite, phase, f, legs, prov):
@@ -486,7 +463,7 @@ def extract_studies(study_paths, out, per_entry=8):
         cc = tuple(st["device_cc"])
 
         def facts(rec, sm):
-            f = (_facts_bias if st["adapter"] == "bias" else gen.ADAPTERS[st["adapter"]])(rec["cudnn"]["case"], st)
+            f = (_facts_bias if st["adapter"] == "bias" else gen.study_adapter(st))(rec["cudnn"]["case"], st)
             f = dataclasses.replace(f, device_sm_count=sm, is_backward=direction == "bwd") if sm else f
             return _tensors(dataclasses.replace(f, backend_lead_engine=lead_engine(rec["cudnn"].get("plan"))))
 

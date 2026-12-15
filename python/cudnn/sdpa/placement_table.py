@@ -46,6 +46,12 @@ def _dtype_name(dtype) -> Optional[str]:
 DETERMINISTIC_KEYED_ROWS = frozenset({"sdpa_bwd_sm120", "sdpa_bwd_sm80", "sdpa_bwd_sm100_d128", "sdpa_bwd_sm100_d256", "sdpa_bwd_sm90"})
 SM80_DET_NARROW_WINDOW_MAX_LEFT = 383  # window_left at or below keys `window_narrow` on sdpa_bwd_sm80 prefill_det (256 measured, 512 not)
 SM120_PAGED_BODY_MAX_S_Q = 16  # sdpa_fwd_prefill_sm120 paged d128 up to this s_q, off the decode tile, keys `gqa_body`
+# sdpa_fwd_prefill_sm120 dense-query paged prefill past SM120_PAGED_BODY_MAX_S_Q keys on its planned launch (`_sm120_dense_q_plan`)
+# over the range sm120_dense_q_plan_20261215 timed: these heads, pages and caches, on parts of these SM counts.
+SM120_DENSE_Q_PLAN_HEADS = ((64, 64),)
+SM120_DENSE_Q_PLAN_PAGES = (16, 32, 64)
+SM120_DENSE_Q_PLAN_KV = (1024, 65536)
+SM120_DENSE_Q_PLAN_SMS = (188,)
 SM100_WINDOW_PREFILL_MIN_S_Q = 256  # the smallest S_q the SM100 windowed packing studies timed (sm100_d192x128_swa_sink_pack_20261118)
 SM100_WINDOW_LONG_CACHE_MIN_S_KV = 1 << 16  # dense d192 x 128 windowed packed prefill from this KV length keys `gqa_long_cache`
 """Rows whose deterministic graphs are classes of their own (phase ``<phase>_det``): the row's deterministic body is a different kernel
@@ -277,6 +283,26 @@ def _sm120_paged_body(row: str, facts) -> bool:
     return spec is not None and heuristics._sm120_decode_tile_m(spec.capabilities, facts) == 0
 
 
+def _sm120_dense_q_plan(row: str, facts) -> Optional[str]:
+    """``m<TILE_M>`` (``p`` when packed) of the first FROST plan for an SM120 dense-query paged half prefill inside the timed range,
+    else None. The class follows the plan the row runs (``heuristics.planned_launch``): its query tile and packing set the launch, which
+    the shape alone does not (sm120_dense_q_plan_20261215). Mask and phase are checked by the caller."""
+    if row != "sdpa_fwd_prefill_sm120" or not facts.has_paged_kv or facts.thd or facts.s_q <= SM120_PAGED_BODY_MAX_S_Q:
+        return None
+    if (facts.d_qk, facts.d_v) not in SM120_DENSE_Q_PLAN_HEADS or facts.kv_dtype != facts.dtype:
+        return None
+    if facts.page_size not in SM120_DENSE_Q_PLAN_PAGES or not SM120_DENSE_Q_PLAN_KV[0] <= facts.s_kv <= SM120_DENSE_Q_PLAN_KV[1]:
+        return None
+    if facts.device_sm_count not in SM120_DENSE_Q_PLAN_SMS:
+        return None
+    from cudnn.sdpa.fwd import heuristics
+
+    launch = heuristics.planned_launch(facts)
+    if launch is None or launch.tile_m not in (64, 128):
+        return None
+    return f"m{launch.tile_m}" + ("p" if launch.pack_g > 1 else "")
+
+
 def _packed_split(row: str, facts) -> bool:
     """A paged GQA prefix the SM100 row packs and splits (``heuristics.sm100_paged_packed_split_choice``): a different kernel
     regime from the unsplit graphs beside it (B200 D64: 0.02-0.61 of the backend split, 0.24-1.08 unsplit), so it is a class
@@ -495,6 +521,9 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
         group = "gqa_split" if _packed_split(row, facts) or dense_split or _sm100_thd_split(row, facts) else "gqa"
     if group == "gqa" and _sm120_paged_body(row, facts):
         group = "gqa_body"
+    if group in ("gqa", "mha") and phase == "prefill" and layout == "paged" and mask == "causal_br" and not facts.has_sink:
+        plan = _sm120_dense_q_plan(row, facts)
+        group = f"{group}_{plan}" if plan else group
     if group == "gqa" and _sm100_short_window_d192(row, facts):
         group = "gqa_short"
     if group == "gqa" and _sm100_long_cache_window_d192(row, facts):
@@ -705,8 +734,15 @@ PART_TRANSFER_HELD_BACK: Dict[Tuple[int, int], FrozenSet[Tuple]] = {
 """Classes (row, dims, phase, layout, mask, sink, group) a part keeps on the hand rules although their study is in its transfer."""
 
 
-HAND_RULE_SIDES: FrozenSet[Tuple] = frozenset({("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "mtp", "paged", "window", False, "gqa", False)})
-"""Class sides a placement hand rule answers while the twin keeps its table entry (sm107_d128_window_mtp_v4_20261118)."""
+HAND_RULE_SIDES: FrozenSet[Tuple] = frozenset(
+    {("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "mtp", "paged", "window", False, "gqa", False)}
+    | {
+        ("sdpa_fwd_prefill_sm120", (12, 0), "bf16", (64, 64), "prefill", "paged", "causal_br", False, group, True)
+        for group in ("gqa_m128", "gqa_m128p", "gqa_m64", "gqa_m64p", "mha_m64")
+    }
+)
+"""Class sides a placement hand rule answers while the twin keeps its table entry (sm107_d128_window_mtp_v4_20261118; the off-tile
+sides of sm120_dense_q_plan_20261215, which timed caches on the 128-key tile only)."""
 
 
 def _answer(entry: Entry, facts) -> bool:
@@ -2364,6 +2400,26 @@ TABLE: Dict[Tuple, Entry] = {
     # (sm120_paged_d512_q1_v2_20261117 and the D576 transfer check sm120_paged_d576_q1_xfer_20261117; fwd/placement._place_sm120_f16))
     # Its d128 paged MTP entries (sm120_paged_d128_mtp_20261117, `le 5.5 tiles`) are retired the same way: FROST's time is flat in
     # the GQA group and the backend's grows with it, so the group decides (sm120_paged_d128_mtp_v6_20261117; fwd/placement._place_sm120_f16).
+    # study sm120_dense_q_plan_20261215 (RTX PRO 6000 Server, 188 SMs, cuDNN 9.24.0.43; 9.30 checked): padded-Q bf16 prefill over paged K/V
+    # past 16 query rows, keyed on the first FROST plan's query tile and packing (`_sm120_dense_q_plan`). 168 train cells fitted under the
+    # criterion. Two seeded holdouts (h2 seed 1215, 47 bf16 cells; dq_hold, 37): 12 and 9 changed cells in these D64 classes, worst 1.062
+    # and 1.008 (9.30: 1.048, 1.063). D128 classes failed a holdout and stay on the hand rule, as does D64 `mha_m128` (no holdout cell).
+    # On the 128-key tile only (no off-tile cell was timed).
+    ("sdpa_fwd_prefill_sm120", (12, 0), "bf16", (64, 64), "prefill", "paged", "causal_br", False, "gqa_m128", False): Entry(
+        "always", None, "sm120_dense_q_plan_20261215"
+    ),
+    ("sdpa_fwd_prefill_sm120", (12, 0), "bf16", (64, 64), "prefill", "paged", "causal_br", False, "gqa_m128p", False): Entry(
+        "always", None, "sm120_dense_q_plan_20261215"
+    ),
+    ("sdpa_fwd_prefill_sm120", (12, 0), "bf16", (64, 64), "prefill", "paged", "causal_br", False, "gqa_m64", False): Entry(
+        "le", 8.5, "sm120_dense_q_plan_20261215", "tiles"
+    ),
+    ("sdpa_fwd_prefill_sm120", (12, 0), "bf16", (64, 64), "prefill", "paged", "causal_br", False, "gqa_m64p", False): Entry(
+        "always", None, "sm120_dense_q_plan_20261215"
+    ),
+    ("sdpa_fwd_prefill_sm120", (12, 0), "bf16", (64, 64), "prefill", "paged", "causal_br", False, "mha_m64", False): Entry(
+        "le", 8.5, "sm120_dense_q_plan_20261215", "tiles"
+    ),
     # study sm120_paged_d128_body_20261117 (RTX PRO 6000 Server, cuDNN 9.24.0.43, FE a09a291e7; paged d128 at s_q 2-16 past 32
     # packed rows, which the decode tile declines (`gqa_body`), causal and windowed; groups 2-16, b 1-64, KV 4k-131k on and off the
     # tile; 480 train cells fitted under the criterion, a 70-cell holdout scored once: 37 changed at 0.39-0.81, worst 0.985). The

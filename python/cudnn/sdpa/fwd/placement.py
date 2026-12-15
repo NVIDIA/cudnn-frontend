@@ -125,11 +125,13 @@ Dense (padded, non-THD) half queries over paged K/V on the SM120 prefill body (p
 ``_sm120_paged_dense_q_lead`` (study sm120_paged_dense_q_20261213, RTX PRO 6000 Server, CUDA-graph replay, FROST against cuDNN
 9.24.0.43 / 9.30.0.22, eng8 / eng11 leading): half K/V matching Q, bottom-right causal, equal D64 / D128 heads, pages of
 16 / 32 / 64 tokens, caches of 1k-64k, and b * h_q 64-row query tiles within one wave of SMs; D128 also needs 256 query rows (shorter ran up to 1.65x).
-Past one wave FROST still won most cells, but by the tile and packing the plan picks, which placement cannot see: the same
-launch-size rule read on the first proposed plan led a group-5 cell that ran unpacked on the 64-row tile at 1.15 / 1.24x.
+Past one wave FROST still won most cells, by the tile and packing the plan picks: on 188-SM parts, bf16 D64 graphs past 16
+query rows on the 128-key tile key on the first FROST plan's query tile and packing (``placement_table._sm120_dense_q_plan``) and
+the entries of study sm120_dense_q_plan_20261215 answer them; this rule decides the rest (D128, f16, other SM counts, off-tile
+caches, and D64 MHA plans on the 128-row tile).
 168-cell lattice (b 1 / 8, heads 32/8, 64/8, 32/32, 8/1, s_q 16-4096, KV 1k-32k): 36 led at geomean 0.58, worst 0.67 / 0.71;
 56-cell seeded holdout (bf16 / f16, groups 1-16, b 1-16, pages 16-64, ragged caches, KV 2k-64k): 10 led at geomean 0.56, worst
-0.71 / 0.82 (9.24 / 9.30). Generated table entries still answer first for the classes they measured.
+0.71 / 0.82 (9.24 / 9.30).
 THD queries over paged K/V (D <= 256) are placed by ``_sm120_paged_thd_lead`` (study
 sm120_paged_thd_prefill_20261207, RTX PRO 6000 Server, CUDA-graph replay, FROST against cuDNN 9.24.0.43 / 9.30.0.22, both
 leading eng8 here). The unpacked 128-row tile reads the cache once per query head, so it wins only when the backend leaves SMs
@@ -1382,7 +1384,9 @@ def place(spec, facts, knobs=None) -> str:
 
     from .kernels.sm120 import half_exact_contract as sm120_half
 
+    sm120_plan = None
     if spec.capabilities.implementation in sm120_half.IMPLEMENTATIONS:
+        sm120_plan = spec
         spec = sm100_legacy_policy_spec(sm120_half.LEGACY_ROW)
 
     from .kernels.sm90.d64_f16_one_wg import contract as sm90_d64
@@ -1418,6 +1422,11 @@ def place(spec, facts, knobs=None) -> str:
         # a shallow copy, as dataclasses.replace re-runs every field's init.
         facts = copy.copy(facts)
         object.__setattr__(facts, "bottom_right", True)
+    if sm120_plan is not None and knobs is not None:
+        from .heuristics import planned_launch
+
+        # propose's own first plan: the class key reads this launch instead of re-running recommend.
+        planned_launch(facts, sm120_plan, knobs)
     if _sm107_divisor_lead(spec, facts):
         return LEAD
     if spec.name == "sdpa_fwd_prefill_sm90" and _sm90_multi_q_d256_lead(facts):

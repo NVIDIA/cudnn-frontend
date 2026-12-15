@@ -43,6 +43,7 @@ the honest answer while nobody has timed it.
 from __future__ import annotations
 
 import sys
+import threading
 from dataclasses import replace
 from math import gcd
 from typing import Dict, Iterator, List, NamedTuple, Optional, Tuple
@@ -5546,6 +5547,48 @@ def _recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
             if knobs is not None and PlanConfig(engine_id, knobs) not in out:
                 out.append(PlanConfig(engine_id, knobs))
     return out
+
+
+class PlannedLaunch(NamedTuple):
+    """The launch of the first plan :func:`recommend` proposes, which the default dispatch runs when FROST leads."""
+
+    implementation: str
+    tile_m: Optional[int]
+    tile_n: Optional[int]
+    pack_g: int  # query heads one tile packs per KV head (1 = unpacked)
+    split_kv: int
+    ctas: int
+    waves: float  # ctas / device_sm_count
+
+
+_PLANNED = threading.local()
+
+
+def planned_launch(facts, spec: Optional[EngineSpec] = None, knobs=None) -> Optional[PlannedLaunch]:
+    """The launch of the first FROST plan for ``facts``, or None where FROST proposes none.
+
+    ``spec`` / ``knobs`` name that plan when the caller already holds it (``propose`` hands its own first plan to placement);
+    otherwise this runs :func:`recommend`. Its CTA count is :func:`_split_launch`'s, the launch model the split chooser prices.
+    The last answer is kept per thread for the same facts object, so placement's class key reads that plan."""
+    last = getattr(_PLANNED, "last", None)
+    if knobs is None and last is not None and last[0] is facts:
+        return last[1]
+    if spec is None or knobs is None:
+        from cudnn.engines.manifest import MANIFEST
+
+        offered = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()
+        plans = recommend("A", facts, offered)
+        spec = next((s for s in ENGINE_SPECS if plans and offered.get(s.name) == plans[0].engine_id), None)
+        knobs = plans[0].knobs if spec is not None else None
+    launch = None
+    if spec is not None and isinstance(knobs, SdpaFwdKnobs) and facts.device_sm_count and facts.h_kv:
+        pack_g = facts.h_q // facts.h_kv if knobs.pack_gqa else 1
+        split = knobs.split_kv or 1
+        shape = _split_launch(spec.capabilities, facts, knobs.tile_m, knobs.tile_n, knobs.cga, pack_g, split_kv=split)
+        ctas = shape.q_tiles * shape.heads_q * facts.b * split * shape.ctas_per_tile
+        launch = PlannedLaunch(spec.capabilities.implementation or spec.name, knobs.tile_m, knobs.tile_n, pack_g, split, ctas, ctas / facts.device_sm_count)
+    _PLANNED.last = (facts, launch)
+    return launch
 
 
 def propose(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
