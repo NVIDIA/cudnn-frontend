@@ -1584,8 +1584,12 @@ _DIV_SCALE_MIN = 2.0**-126
 _DIV_SCALE_MAX = 2.0**126
 #: Bit steps around the reciprocal's quotient that cover two ulps of its spacing.
 _DIV_STEPS = 4
-#: The 19 low fraction bits: zero at every FP8 code boundary and every power of two.
-_DIV_LOW_MASK = (1 << 19) - 1
+#: The low fraction bits that are zero at every FP8 code boundary and every power of two.
+_DIV_LOW_BITS = 19
+#: A quotient of smaller magnitude converts to an FP8 zero of its sign, as every value within two ulps of it does: it
+#: lies far below half the smallest E4M3 and E5M2 subnormals (2^-10, 2^-17). It is normal, and its low fraction bits
+#: (2^18) lie outside the window :func:`_divided` tests, so a magnitude raised to it passes.
+_DIV_FLOOR = 2.0**-21 * (1 + 2.0**-5)
 #: The exponent field of an FP32 value (the bits of +inf): zero for zeros and subnormals.
 _F32_EXPONENT = 0x7F800000
 
@@ -1712,6 +1716,14 @@ def _quant_terms(cfg: cutlass.Constexpr, factor):
 
 
 @cute.jit
+def _window(q, top: cutlass.Constexpr):
+    """The low fraction bits of ``max.NaN(|q|, _DIV_FLOOR) + _DIV_STEPS``, shifted to the top of an unsigned word."""
+    tested = cute.arch.fmax(CuteF32.fabs(q), Float32(_DIV_FLOOR), nan=True)
+    bits = cutlass.Vector.from_elements((tested,), Float32).bitcast(cutlass.Uint32)[0]
+    return (bits << top) + cutlass.Uint32(_DIV_STEPS << top)
+
+
+@cute.jit
 def _divided(cfg: cutlass.Constexpr, vals, s, terms):
     """Values whose ``cvt.rn.satfinite`` codes are those of ``div.rn(v, s)``, for the granule's values ``vals``.
 
@@ -1719,25 +1731,29 @@ def _divided(cfg: cutlass.Constexpr, vals, s, terms):
     ``r`` is normal and within half an ulp of ``1 / s``, so where ``q = mul.rn(v, r)`` is a normal number it is within
     1.5 ulps of ``v / s``, and so within two ulps of ``div.rn(v, s)``: the correctly rounded quotient lies among the
     ``_DIV_STEPS`` bit steps on either side of ``q``. Every point where the FP8 conversion changes code (a midpoint
-    between adjacent E4M3 or E5M2 values, of at most four significant bits) and every power of two has its 19 low
-    fraction bits zero, so where no bit pattern within those steps of ``q`` has them zero, ``q`` and the quotient lie
-    between the same two such points and convert to one code: ``q`` serves in the quotient's place. A ``q`` below the
-    normal range converts to zero of the quotient's sign either way, as the quotient does. Otherwise (such a pattern in
-    reach, or a scale outside the range) the granule takes ``div.rn`` itself.
+    between adjacent E4M3 or E5M2 values, of at most four significant bits) and every power of two has its
+    ``_DIV_LOW_BITS`` low fraction bits zero, so where no bit pattern within those steps of ``q`` has them zero, ``q``
+    and the quotient lie between the same two such points and convert to one code: ``q`` serves in the quotient's
+    place. A ``q`` smaller in magnitude than ``_DIV_FLOOR`` converts to zero of the quotient's sign either way, as the
+    quotient does; the test takes ``max.NaN(|q|, _DIV_FLOOR)`` (a NaN stays NaN, an infinity stays infinite, and both
+    fail the test). Otherwise (such a pattern in reach, or a scale outside the range) the granule takes ``div.rn``
+    itself.
+
+    The test shifts the low bits of ``pattern + _DIV_STEPS`` to the top of an unsigned word, so one shift-and-add forms
+    it and unsigned minimums join the granule's values. The quotients stay scalar ``mul.rn``: the paired form holds them
+    in aligned register pairs, which costs some placements their occupancy.
     """
     V: cutlass.Constexpr = cfg.vector
     r, slow = terms
     out = cute.make_rmem_tensor((V,), Float32)
-    nearest = Int32(_DIV_LOW_MASK)
-    for e in cutlass.range_constexpr(V):
-        q = CuteF32.mul(vals[e], r)
-        out[e] = q
-        bits = cutlass.Vector.from_elements((q,), Float32).bitcast(Int32)[0]
-        # A zero or subnormal q (exponent field zero) takes no exact path: (e - 1) >> 31 is all ones exactly then.
-        below_normal = ((bits & _F32_EXPONENT) - 1) >> 31
-        nearest = cutlass.min(nearest, ((bits + _DIV_STEPS) & _DIV_LOW_MASK) | (below_normal & _DIV_LOW_MASK))
+    top: cutlass.Constexpr = 32 - _DIV_LOW_BITS
+    out[0] = CuteF32.mul(vals[0], r)
+    nearest = _window(out[0], top)
+    for e in cutlass.range_constexpr(1, V):
+        out[e] = CuteF32.mul(vals[e], r)
+        nearest = cutlass.min(nearest, _window(out[e], top))
     exact = slow
-    if nearest < 2 * _DIV_STEPS:
+    if nearest < cutlass.Uint32((2 * _DIV_STEPS) << top):
         exact = Int32(1)
     if exact != 0:
         for e in cutlass.range_constexpr(V):

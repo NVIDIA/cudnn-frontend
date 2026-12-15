@@ -111,9 +111,10 @@ def check_scale_value(device, scale_value):
     assert_bitwise(run(scale_value=scale_value), exact_quant(x, w, op="div", scale_value=scale_value, training=False), f"scale {scale_value}")
 
 
-#: Scales of the division-code check: in range (the reciprocal's quotient, ``div.rn`` near a code boundary) and outside
-#: ``[2^-126, 2^126]`` (``div.rn`` throughout) first (L0), then powers of two, subnormal and other values (L1).
-DIVISION_SCALES = [0.37, 2.0**127, 1.0, 3.0, 2.0**-9, 1.0 / 3.0, 7.5e-3, 6.1e4, 2.0**30 * 1.7, 2.0**-30 * 1.3, 2.0**-126, 2.0**126, 2.0**-127 * 1.5]
+#: Scales of the division-code check: in range (the reciprocal's quotient, ``div.rn`` near a code boundary), outside
+#: ``[2^-126, 2^126]`` (``div.rn`` throughout) and one whose quotients all lie below the reciprocal path's floor (codes of
+#: zero, passed without the test) first (L0), then powers of two, subnormal and other values (L1).
+DIVISION_SCALES = [0.37, 2.0**127, 2.0**30 * 1.7, 1.0, 3.0, 2.0**-9, 1.0 / 3.0, 7.5e-3, 6.1e4, 2.0**-30 * 1.3, 2.0**-126, 2.0**126, 2.0**-127 * 1.5]
 
 
 def check_division_codes(device, fmt, scales=DIVISION_SCALES):
@@ -129,8 +130,8 @@ def check_division_codes(device, fmt, scales=DIVISION_SCALES):
 def test_division_codes(bi_device):
     """The kernel encodes ``div(Y, s)`` from the reciprocal's quotient and takes ``div.rn`` where the quotient's
     neighbourhood spans two codes, or the scale lies outside [2^-126, 2^126]: every E4M3 code is that of ``div.rn``
-    under a scale of each path (every scale and E5M2 in the L1 sweep)."""
-    check_division_codes(bi_device, "e4m3", DIVISION_SCALES[:2])
+    under a scale of each path, a quotient below the floor included (every scale and E5M2 in the L1 sweep)."""
+    check_division_codes(bi_device, "e4m3", DIVISION_SCALES[:3])
 
 
 @pytest.mark.parametrize("leaf", [torch.bfloat16, torch.float32])
