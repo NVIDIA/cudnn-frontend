@@ -829,6 +829,9 @@ class Capabilities:
     # The batch-invariant classes (SdpaGraphFacts.bi_class) a batch-invariant row computes. APPENDED after
     # key_mask_thd (append-only contract above).
     bi_classes: frozenset[str] = frozenset({"decode_optimized"})
+    # The kv_descales granularities the row also applies over ragged (nonpaged THD) K / V, each scale tensor carrying its
+    # K / V tensor's ragged offsets. APPENDED after bi_classes (append-only contract above).
+    ragged_kv_descales: frozenset = frozenset()
 
 
 # The block sizes the own-block-excluded causal bound is wired for: the MXFP8 V
@@ -3068,8 +3071,10 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             return "descale_k / descale_v cannot be combined with the fused epilogue gate"
         if facts.kv_descale_token_head:
             ragged_kv = facts.thd and not facts.has_paged_kv
-            if facts.mixed_qkv_ragged or facts.seq_q_trim or (ragged_kv and facts.device_cc == (9, 0)):
-                return "per-(token, KV head) descale_k / descale_v serve dense BSHD K / V with dense Q rows, paged K / V, or (SM100 / SM103) ragged K / V"
+            if facts.mixed_qkv_ragged or facts.seq_q_trim or (ragged_kv and "token_head" not in capabilities.ragged_kv_descales):
+                return (
+                    "per-(token, KV head) descale_k / descale_v serve dense BSHD K / V with dense Q rows, paged K / V, or ragged K / V on rows that list them"
+                )
             if ragged_kv:
                 reason = _th_scales_follow_ragged_kv(facts)
                 if reason is not None:
@@ -3777,6 +3782,7 @@ def _sm100_d192_half_specs():
         sched_policies_by_d_shape=(),
         # FP8 K/V descales: the epilogue's O scale and the host constant of the scores (the batch-invariant row inherits).
         kv_descales=frozenset({"tensor", "token_head"}),
+        ragged_kv_descales=frozenset({"token_head"}),
         nvfp4_kv_d_shapes=frozenset({(128, 128)}),
         # The gather stage (TMA_GATHER) loads pages smaller than one TMA box; the contract keeps it to its D128 tile.
         small_pages=frozenset({1, 2, 4}),
@@ -6040,6 +6046,8 @@ def lower_dsl_prefill(
     # The immutable implementation selection is attached before support or
     # compilation; the shared host code consumes it without choosing again.
     api._selected_kernel = selected_kernel
+    # Per-key K / V scales are bound by the graph's side-scale binding; the SM90 stand-alone execute() has no operand for them.
+    api._graph_binds_kv_scale_th = bool(facts.kv_descale_token_head)
     if facts.thd and lowering_row_name == "sdpa_fwd_prefill_sm80":
         # Graph carriers expose raw storage; the declaration owns the sink's
         # head pitch, independently of the carrier's observed dimensions.
@@ -7008,6 +7016,7 @@ def _sm90_specs():
         mixed_fp8_kv_d_shapes=frozenset({(64, 64), (128, 128)}),
         nvfp4_kv_d_shapes=frozenset({(64, 64), (128, 128)}),
         kv_descales=frozenset({"tensor", "token_head"}),
+        ragged_kv_descales=frozenset({"token_head"}),
     )
     specs.append(
         EngineSpec(_sm90_bi_owner.NAME, bi, partial(_sm90_bi_owner.lower, lower_impl=partial(lower_dsl_prefill, api_type=_SM90), knob_type=SdpaFwdKnobs))

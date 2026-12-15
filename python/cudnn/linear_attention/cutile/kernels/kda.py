@@ -58,7 +58,7 @@ BT_CHUNK = 64
 
 
 def cast(bufs, name, src, ref, stream=None):
-    """Dtype cast at the gradient boundary, through the ``bufs[name]`` carve."""
+    """Dtype cast through the ``bufs[name]`` carve."""
     if str(src.dtype).split(".")[-1] == str(ref.dtype).split(".")[-1]:
         return src
     from .common import cast_copy
@@ -3054,7 +3054,7 @@ def chunk_kda_fwd(
     if use_gate_in_kernel:
         g_org = g
         g = kda_gate_chunk_cumsum(
-            g=g_org,
+            g=cast(bufs, "g_cast", g_org, bufs["g_cum"], stream=stream),
             A_log=A_log,
             dt_bias=dt_bias,
             scale=RCP_LN2,

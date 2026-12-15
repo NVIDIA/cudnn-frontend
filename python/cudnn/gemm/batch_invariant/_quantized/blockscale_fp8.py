@@ -759,7 +759,7 @@ class BlockScaleFp8Gemm:
             consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 32 * len(PROMO_WARPS)),
             defer_sync=True,
         )
-        tmem_alloc_barrier = pipeline.NamedBarrier(barrier_id=BAR_TMEM_ALLOC, num_threads=THREADS_BS)
+        tmem_alloc_barrier = pipeline.NamedBarrier(barrier_id=BAR_TMEM_ALLOC, num_threads=32 * (len(PROMO_WARPS) + 1))
         tmem = cutlass.memory.TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=tmem_alloc_barrier,
@@ -855,8 +855,9 @@ class BlockScaleFp8Gemm:
         tile_sched = TileScheduler.create(tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim())
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
         tmem.allocate(st.num_tmem_alloc_cols)
-        tmem.wait_for_alloc()
-        tmem_ptr = tmem.retrieve_ptr(ACC_DTYPE)
+        # Only the promotion and MMA warps consume TMEM. The TMA warp can start its first transfer during allocation.
+        if warp_idx <= MMA_WARP_BS:
+            named_barrier_sync_unaligned(BAR_TMEM_ALLOC, tmem_alloc_barrier.num_threads)
 
         # --- roles
         if warp_idx == TMA_WARP_BS:
@@ -884,6 +885,7 @@ class BlockScaleFp8Gemm:
             )
         if warp_idx == MMA_WARP_BS:
             cute.arch.setmaxregister_decrease(UNIFORM_REGS)
+            tmem_ptr = tmem.retrieve_ptr(ACC_DTYPE)
             tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
             blockscale_mma_loop(
                 self.lowering,
@@ -906,6 +908,7 @@ class BlockScaleFp8Gemm:
         )
         if warp_idx < NUM_PROMO_WARPS:
             cute.arch.setmaxregister_increase(PROMO_REGS)
+            tmem_ptr = tmem.retrieve_ptr(ACC_DTYPE)
             tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
             blockscale_epilogue_loop(
                 st,
@@ -937,6 +940,6 @@ class BlockScaleFp8Gemm:
 
         cute.arch.sync_threads()
         tmem.relinquish_alloc_permit()
-        tmem.free(tmem_ptr)
+        tmem.free(tmem.retrieve_ptr(ACC_DTYPE))
 
     kernel.set_name_prefix("cudnn")

@@ -277,6 +277,32 @@ does not hold is printed as not known and ignored, so a new name for one of them
       holds initialises it, and the entry's adapter states that launch (`recording_only`).
     - A test that keeps a session with a recorded step releases it (`Session.close`): a sequence the collector
       destroys inside a later recording invalidates that recording.
+21. **The wiring file calls blocks and takes views.** A family's `wiring.py` is how its layers are called: every block
+    call of every pass, in order, one call a line with the dtype and shape of what it hands back at the published
+    widths -- a step of the model (`layer`, `head`, `step`) and the drafter's passes (`draft_pass`, `draft_head`,
+    `draft`) -- and the same order as data (`STEP_LAYER`, `DRAFT_BODY`, `DRAFT_HEAD`, `step_calls`): the lists
+    `wiring()` and `sites()` are made from, for a plan and the kernel check. A new block call, call site or pass goes
+    into that file and its lists, not into a class or the program; the model's `sites()` and `calls()` name a step's
+    call sites and count its calls per block with code of their own, and follow in the same change.
+    - In the file: `call(block, layer, *operands)` and the unpacking of what it hands back; a view by host integers
+      (a slice, `unflatten`, a row select, a cache as the view a pass works on); a row count read from a shape;
+      arithmetic on host integers (a position, the rows per sequence); the loop over layers or passes; a branch on a
+      layer's kind or on whether a residual stream exists yet; and the one `torch.stack` that puts the proposals of a
+      step's passes side by side.
+    - Not in the file: a value read back from the device, a branch on a tensor value, arithmetic on a tensor or a
+      copy of one; a refusal or a check of an argument; the state's books; geometry, the tensor list, the load; a
+      kernel, library or stack name (which kernel serves a block is a row of `configs.py`); the loop over steps, the
+      recorded step, the checks, the report.
+    - What a pass refuses and what it leaves on the state belong to the class that calls the wiring
+      (`QwenDense.step`; `QwenDenseDrafter.body`, `propose`, `draft`). Every refusal stands in front of the first
+      call, so a refused pass ran no block; an operand that is not a tensor of the pass (the attention operands of
+      the drafter's layer) is built there once and handed in.
+    - Detector: `test/python/misc/test_model_samples_wiring.py` runs the functions on recording stand-ins for the
+      blocks and holds the calls -- block, layer, call site, order -- to the lists and to `wiring()`, `sites()` and
+      `calls()`, the operand flow call by call, and what is applied to a tensor: every tensor of a run raises for any
+      torch function but a row count, a view -- held to stand in the memory of its source -- and that `stack`. A new
+      function of the file gets its run there. A refusal, a kernel name and geometry in the file raise nothing
+      there: a review holds them.
 
 ## Checks, tests and kernels: lessons
 
