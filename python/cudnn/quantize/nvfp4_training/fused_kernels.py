@@ -1194,12 +1194,13 @@ def compile_fused_adamw_weight_2d(
     use_env_stream: bool = False,
     arch: tuple[int, int] | None = None,
 ):
+    eff_swz_wt = swizzle_wt_scales if return_transpose else False
     spec_key = (
         "adamw_w2d",
         grad_torch_dtype,
         return_transpose,
         swizzle_w_scales,
-        swizzle_wt_scales,
+        eff_swz_wt,
         gate_up_interleave,
         collect_amax,
         has_step_factors,
@@ -1210,7 +1211,7 @@ def compile_fused_adamw_weight_2d(
     if spec is None:
         cache_key = (
             f"adamw_w2d_v2_{_dtype_tag(grad_torch_dtype)}_tr{int(return_transpose)}_sww{int(swizzle_w_scales)}"
-            f"_swwt{int(swizzle_wt_scales)}_gui{int(gate_up_interleave)}_am{int(collect_amax)}"
+            f"_swwt{int(eff_swz_wt)}_gui{int(gate_up_interleave)}_am{int(collect_amax)}"
             f"_sf{int(has_step_factors)}_env{int(use_env_stream)}_a{arch}"
         )
         grad_dtype = _cutlass_in_dtype(grad_torch_dtype)
@@ -1223,7 +1224,7 @@ def compile_fused_adamw_weight_2d(
             grad_dtype=grad_dtype,
             return_transpose=return_transpose,
             swizzle_w_scales=swizzle_w_scales,
-            swizzle_wt_scales=swizzle_wt_scales,
+            swizzle_wt_scales=eff_swz_wt,
             gate_up_interleave=gate_up_interleave,
             collect_amax=collect_amax,
             has_step_factors=has_step_factors,
@@ -1278,12 +1279,13 @@ def compile_swiglu_nvfp4(
     use_env_stream: bool = False,
     arch: tuple[int, int] | None = None,
 ):
-    sign_key = rht_sign_mask if (rht_row or (return_colwise and rht_col)) else 0
-    spec_key = ("swiglu_fwd", torch_dtype, has_clamp, rht_row, rht_col, sign_key, return_colwise, swizzle_scales, use_env_stream, arch)
+    eff_rht_col = rht_col if return_colwise else False
+    sign_key = rht_sign_mask if (rht_row or eff_rht_col) else 0
+    spec_key = ("swiglu_fwd", torch_dtype, has_clamp, rht_row, eff_rht_col, sign_key, return_colwise, swizzle_scales, use_env_stream, arch)
     spec = _SPEC_CACHE.get(spec_key)
     if spec is None:
         cache_key = (
-            f"swiglu_fwd_v2_{_dtype_tag(torch_dtype)}_cl{int(has_clamp)}_rr{int(rht_row)}_rc{int(rht_col)}"
+            f"swiglu_fwd_v2_{_dtype_tag(torch_dtype)}_cl{int(has_clamp)}_rr{int(rht_row)}_rc{int(eff_rht_col)}"
             f"_m{sign_key:x}_col{int(return_colwise)}_sw{int(swizzle_scales)}_env{int(use_env_stream)}_a{arch}"
         )
         in_dtype = _cutlass_in_dtype(torch_dtype)
@@ -1296,8 +1298,8 @@ def compile_swiglu_nvfp4(
             in_dtype=in_dtype,
             has_clamp=has_clamp,
             rht_row=rht_row,
-            rht_col=rht_col,
-            rht_sign_mask=rht_sign_mask,
+            rht_col=eff_rht_col,
+            rht_sign_mask=sign_key,
             return_colwise=return_colwise,
             swizzle_scales=swizzle_scales,
         )
@@ -1336,14 +1338,15 @@ def compile_swiglu_bwd_nvfp4(
     use_env_stream: bool = False,
     arch: tuple[int, int] | None = None,
 ):
-    sign_key = rht_sign_mask if (rht_row or (return_colwise and rht_col)) else 0
+    eff_rht_col = rht_col if return_colwise else False
+    sign_key = rht_sign_mask if (rht_row or eff_rht_col) else 0
     spec_key = (
         "swiglu_bwd",
         torch_dtype,
         has_clamp,
         stochastic_rounding,
         rht_row,
-        rht_col,
+        eff_rht_col,
         sign_key,
         return_colwise,
         swizzle_scales,
@@ -1354,7 +1357,7 @@ def compile_swiglu_bwd_nvfp4(
     if spec is None:
         cache_key = (
             f"swiglu_bwd_v2_{_dtype_tag(torch_dtype)}_cl{int(has_clamp)}_sr{int(stochastic_rounding)}"
-            f"_rr{int(rht_row)}_rc{int(rht_col)}_m{sign_key:x}_col{int(return_colwise)}_sw{int(swizzle_scales)}"
+            f"_rr{int(rht_row)}_rc{int(eff_rht_col)}_m{sign_key:x}_col{int(return_colwise)}_sw{int(swizzle_scales)}"
             f"_env{int(use_env_stream)}_a{arch}"
         )
         in_dtype = _cutlass_in_dtype(torch_dtype)
@@ -1369,8 +1372,8 @@ def compile_swiglu_bwd_nvfp4(
             has_clamp=has_clamp,
             stochastic_rounding=stochastic_rounding,
             rht_row=rht_row,
-            rht_col=rht_col,
-            rht_sign_mask=rht_sign_mask,
+            rht_col=eff_rht_col,
+            rht_sign_mask=sign_key,
             return_colwise=return_colwise,
             swizzle_scales=swizzle_scales,
         )

@@ -400,7 +400,7 @@ def swiglu_fwd_scalar(g: Float32, u: Float32, has_clamp: cutlass.Constexpr, limi
         g = cute.math.min(g, limit)
         u = cute.math.max(cute.math.min(u, limit), -limit)
     sig = cute.arch.rcp_approx(Float32(1.0) + cute.math.exp2(g * Float32(-1.4426950408889634), fastmath=True))
-    return (u * g) * sig
+    return (g * sig) * u
 
 
 @cute.jit

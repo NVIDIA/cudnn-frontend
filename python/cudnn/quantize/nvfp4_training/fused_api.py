@@ -17,13 +17,18 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
-from cudnn._torch_stream import device_context, stream_context
+from cudnn._torch_stream import device_context, record_streams, stream_context
 from cudnn._tupledict import TupleDict
 from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error
 
-from .api import (
+_dsl_error = cutedsl_requirement_error("NVFP4 fused training operations", require_installed=True)
+if _dsl_error is not None:
+    raise ImportError(_dsl_error)
+
+from .api import (  # noqa: E402
     _CUDA_GRID_YZ_MAX,
     _as_custream,
     _check_sm100_or_newer,
@@ -32,10 +37,6 @@ from .api import (
     _validate_encode_scale,
     _view_packed_from_i64,
 )
-
-_dsl_error = cutedsl_requirement_error("NVFP4 fused training operations", require_installed=True)
-if _dsl_error is not None:
-    raise ImportError(_dsl_error)
 
 _FUSED_KERNELS_MOD: Any = None
 _DSL_COMPILER_FLOORS: dict[tuple[int, int], tuple[int, int]] = {(10, 7): (13, 4)}
@@ -52,12 +53,18 @@ def _dsl_compiler_version() -> tuple[int, int] | None:
 
 
 def _check_fused_device_and_dsl(device, what: str = "NVFP4 fused training operations") -> tuple[int, int]:
-    dev_idx = device.index
+    torch = _torch()
+    if device.index is None:
+        dev_idx = int(torch.cuda.current_device())
+        resolved_device = torch.device("cuda", dev_idx)
+    else:
+        dev_idx = int(device.index)
+        resolved_device = device
     compat_key = (dev_idx, _check_sm100_or_newer, cutedsl_requirement_error, cutedsl_arch_requirement_error, _dsl_compiler_version)
     cached = _DEVICE_COMPAT_CACHE.get(compat_key)
     if cached is not None:
         return cached
-    cc = _check_sm100_or_newer(device)
+    cc = _check_sm100_or_newer(resolved_device)
     error = cutedsl_requirement_error(what, require_installed=True)
     if error is None:
         error = cutedsl_arch_requirement_error(cc)
@@ -151,7 +158,14 @@ def _check_disjoint_outputs(inputs: list[tuple[str, Any]], outputs: list[tuple[s
                 raise ValueError(f"output buffer {out_name} must not alias or overlap input {in_name}")
 
 
-def _validate_out_scales(buf, *, name: str, expected_shape: tuple[int, ...], device, torch, needs_pad_zero: bool):
+def _resolve_neg_on_stream(tensor, stream, device):
+    if tensor.is_neg():
+        record_streams((tensor,), stream, device)
+        return tensor.resolve_neg()
+    return tensor
+
+
+def _validate_out_scales(buf, *, name: str, expected_shape: tuple[int, ...], device, torch):
     if not isinstance(buf, torch.Tensor) or buf.device != device:
         raise ValueError(f"{name} must be a torch.Tensor on {device}")
     if buf.dtype not in (torch.float8_e4m3fn, torch.uint8):
@@ -162,10 +176,7 @@ def _validate_out_scales(buf, *, name: str, expected_shape: tuple[int, ...], dev
         raise ValueError(f"{name} must be C-contiguous")
     if buf.is_neg():
         raise ValueError(f"{name} must not be a lazy-negative view")
-    flat = buf.view(torch.float8_e4m3fn).view(-1)
-    if needs_pad_zero:
-        flat.zero_()
-    return flat
+    return buf.view(torch.float8_e4m3fn).view(-1)
 
 
 def rmsnorm_rht_nvfp4_quantize_forward(
@@ -199,8 +210,8 @@ def rmsnorm_rht_nvfp4_quantize_forward(
     m, k = input_tensor.shape
     if m <= 0 or k <= 0 or k % 16 != 0:
         raise ValueError(f"rmsnorm_rht_nvfp4_quantize_forward requires M > 0 and K > 0 divisible by 16; got {(m, k)}")
-    if eps < 0.0:
-        raise ValueError(f"eps must be >= 0; got {eps}")
+    if not (math.isfinite(eps) and eps >= 0.0):
+        raise ValueError(f"eps must be finite and >= 0; got {eps}")
 
     if not isinstance(weight, torch.Tensor) or weight.device != device or weight.dtype != input_tensor.dtype:
         raise ValueError(f"weight must be a {input_tensor.dtype} tensor on {device}")
@@ -229,11 +240,15 @@ def rmsnorm_rht_nvfp4_quantize_forward(
     km = _fused_kernels()
 
     with device_context(device), stream_context(stream, device):
-        input_tensor = input_tensor.resolve_neg()
-        weight = weight.resolve_neg()
+        input_tensor = _resolve_neg_on_stream(input_tensor, stream, device)
+        weight = _resolve_neg_on_stream(weight, stream, device)
         if has_residual:
-            residual = residual.resolve_neg()
-        enc = torch.ones((1,), dtype=torch.float32, device=device) if encode_scale is None else _validate_encode_scale(encode_scale, device).resolve_neg()
+            residual = _resolve_neg_on_stream(residual, stream, device)
+        enc = (
+            torch.ones((1,), dtype=torch.float32, device=device)
+            if encode_scale is None
+            else _resolve_neg_on_stream(_validate_encode_scale(encode_scale, device), stream, device)
+        )
         dec = enc.reciprocal()
         packed_i64 = torch.empty((m * k_groups,), device=device, dtype=torch.int64)
         scale_flat = alloc_sf((sf_shape[0] * sf_shape[1],), device=device, dtype=torch.float8_e4m3fn)
@@ -371,8 +386,8 @@ def swiglu_nvfp4_quantize_forward(
     m, two_i = gate_up.shape
     if m <= 0 or two_i <= 0 or two_i % 32 != 0:
         raise ValueError(f"swiglu_nvfp4_quantize_forward requires M > 0 and 2I > 0 divisible by 32; got {(m, two_i)}")
-    if clamp_limit is not None and float(clamp_limit) <= 0.0:
-        raise ValueError(f"clamp_limit must be > 0 when specified; got {clamp_limit}")
+    if clamp_limit is not None and not (math.isfinite(float(clamp_limit)) and float(clamp_limit) > 0.0):
+        raise ValueError(f"clamp_limit must be finite and > 0 when specified; got {clamp_limit}")
 
     inner = two_i // 2
     gy = (inner + 127) // 128
@@ -404,8 +419,12 @@ def swiglu_nvfp4_quantize_forward(
     km = _fused_kernels()
 
     with device_context(device), stream_context(stream, device):
-        gate_up = gate_up.resolve_neg()
-        enc = torch.ones((1,), dtype=torch.float32, device=device) if encode_scale is None else _validate_encode_scale(encode_scale, device).resolve_neg()
+        gate_up = _resolve_neg_on_stream(gate_up, stream, device)
+        enc = (
+            torch.ones((1,), dtype=torch.float32, device=device)
+            if encode_scale is None
+            else _resolve_neg_on_stream(_validate_encode_scale(encode_scale, device), stream, device)
+        )
         dec = enc.reciprocal()
         row_i64 = torch.empty((m * i_groups,), device=device, dtype=torch.int64)
         row_sf_flat = alloc_sf((sf_shape[0] * sf_shape[1],), device=device, dtype=torch.float8_e4m3fn)
@@ -479,8 +498,8 @@ def swiglu_nvfp4_quantize_backward(
     _validate_cuda_2d(grad_act, name="grad_act", torch=torch, device=gate_up.device, dtype=gate_up.dtype)
     if grad_act.shape != (m, inner):
         raise ValueError(f"grad_act must have shape ({m}, {inner}); got {tuple(grad_act.shape)}")
-    if clamp_limit is not None and float(clamp_limit) <= 0.0:
-        raise ValueError(f"clamp_limit must be > 0 when specified; got {clamp_limit}")
+    if clamp_limit is not None and not (math.isfinite(float(clamp_limit)) and float(clamp_limit) > 0.0):
+        raise ValueError(f"clamp_limit must be finite and > 0 when specified; got {clamp_limit}")
 
     gy = (inner + 127) // 128
     if gy > _CUDA_GRID_YZ_MAX:
@@ -513,9 +532,13 @@ def swiglu_nvfp4_quantize_backward(
     km = _fused_kernels()
 
     with device_context(device), stream_context(stream, device):
-        gate_up = gate_up.resolve_neg()
-        grad_act = grad_act.resolve_neg()
-        enc = torch.ones((1,), dtype=torch.float32, device=device) if encode_scale is None else _validate_encode_scale(encode_scale, device).resolve_neg()
+        gate_up = _resolve_neg_on_stream(gate_up, stream, device)
+        grad_act = _resolve_neg_on_stream(grad_act, stream, device)
+        enc = (
+            torch.ones((1,), dtype=torch.float32, device=device)
+            if encode_scale is None
+            else _resolve_neg_on_stream(_validate_encode_scale(encode_scale, device), stream, device)
+        )
         dec = enc.reciprocal()
         row_i64 = torch.empty((m * dgu_groups,), device=device, dtype=torch.int64)
         row_sf_flat = alloc_sf((sf_shape[0] * sf_shape[1],), device=device, dtype=torch.float8_e4m3fn)
@@ -632,12 +655,12 @@ def nvfp4_adamw_step_forward(
             raise ValueError(f"step tensor must be a 1-element CUDA tensor on {device}; got {step.device}, shape {tuple(step.shape)}")
         if step.dtype.is_complex or step.dtype == torch.bool:
             raise ValueError(f"step tensor must have a real numeric dtype; got {step.dtype}")
-    elif step < 1:
-        raise ValueError(f"step must be >= 1; got {step}")
+    elif isinstance(step, bool) or not (math.isfinite(step) and step >= 1):
+        raise ValueError(f"step must be a finite number >= 1; got {step!r}")
     if not (0.0 <= beta1 < 1.0) or not (0.0 <= beta2 < 1.0):
         raise ValueError(f"beta1 and beta2 must be in [0, 1); got beta1={beta1}, beta2={beta2}")
-    if eps < 0.0:
-        raise ValueError(f"eps must be >= 0; got {eps}")
+    if not (math.isfinite(eps) and eps >= 0.0):
+        raise ValueError(f"eps must be finite and >= 0; got {eps}")
 
     is_2d = weight.ndim == 2
     if is_2d:
@@ -697,16 +720,14 @@ def nvfp4_adamw_step_forward(
             w_i64 = _validate_out_packed(out_w_packed, name="out_w_packed", expected_shape=w_packed_shape, device=device, torch=torch)
             active_caller_outputs.append(("out_w_packed", out_w_packed))
         if out_w_scales is not None:
-            w_sf_flat = _validate_out_scales(out_w_scales, name="out_w_scales", expected_shape=w_sf_shape, device=device, torch=torch, needs_pad_zero=False)
+            w_sf_flat = _validate_out_scales(out_w_scales, name="out_w_scales", expected_shape=w_sf_shape, device=device, torch=torch)
             active_caller_outputs.append(("out_w_scales", out_w_scales))
         if return_transpose:
             if out_wt_packed is not None:
                 wt_i64 = _validate_out_packed(out_wt_packed, name="out_wt_packed", expected_shape=wt_packed_shape, device=device, torch=torch)
                 active_caller_outputs.append(("out_wt_packed", out_wt_packed))
             if out_wt_scales is not None:
-                wt_sf_flat = _validate_out_scales(
-                    out_wt_scales, name="out_wt_scales", expected_shape=wt_sf_shape, device=device, torch=torch, needs_pad_zero=False
-                )
+                wt_sf_flat = _validate_out_scales(out_wt_scales, name="out_wt_scales", expected_shape=wt_sf_shape, device=device, torch=torch)
                 active_caller_outputs.append(("out_wt_scales", out_wt_scales))
         if collect_amax and out_amax is not None:
             if not isinstance(out_amax, torch.Tensor) or out_amax.device != device or out_amax.dtype != torch.float32:
@@ -731,15 +752,16 @@ def nvfp4_adamw_step_forward(
             ],
             writable_buffers,
         )
-        grad = grad.resolve_neg()
-        enc = enc.resolve_neg()
+        grad = _resolve_neg_on_stream(grad, stream, device)
+        enc = _resolve_neg_on_stream(enc, stream, device)
         if step_is_tensor:
-            step = step.resolve_neg()
+            step = _resolve_neg_on_stream(step, stream, device)
 
         dec = enc.reciprocal()
 
         step_factors = None
         if step_is_tensor:
+            record_streams((step,), stream, device)
             s64 = step.reshape(1).to(torch.float64)
             torch._assert_async((s64 >= 1.0).all(), "nvfp4_adamw_step_forward requires step >= 1")
             bc1_t = (1.0 - torch.pow(float(beta1), s64)) if beta1 > 0.0 else torch.ones_like(s64)

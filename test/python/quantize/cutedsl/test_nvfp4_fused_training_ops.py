@@ -598,7 +598,10 @@ def test_nvfp4_fused_ops_input_validation():
 
 def test_nvfp4_fused_ops_sm107_and_dsl_decline(monkeypatch):
     """Rule 7: SM107 requires CuTe DSL compiler >= CUDA 13.4 before JIT, and sub-floor DSL declines cleanly (runs independently of GPU arch)."""
-    import cudnn.quantize.nvfp4_training.fused_api as fused_api_mod
+    try:
+        import cudnn.quantize.nvfp4_training.fused_api as fused_api_mod
+    except ImportError as exc:
+        pytest.skip(str(exc))
 
     with monkeypatch.context() as mp:
         mp.setattr(fused_api_mod, "_check_sm100_or_newer", lambda dev: (10, 7))
@@ -611,3 +614,18 @@ def test_nvfp4_fused_ops_sm107_and_dsl_decline(monkeypatch):
         mp.setattr(fused_api_mod, "cutedsl_requirement_error", lambda *a, **kw: "CuTe DSL >= 4.7.0 required")
         with pytest.raises(RuntimeError, match="4.7.0"):
             fused_api_mod._check_fused_device_and_dsl(torch.device("cuda:0"), "rmsnorm_rht_nvfp4_quantize_forward")
+
+    # Verify NaN and bool scalar guards
+    if torch.cuda.is_available():
+        x = torch.zeros((16, 32), dtype=torch.bfloat16, device="cuda")
+        w = torch.ones((32,), dtype=torch.bfloat16, device="cuda")
+        with pytest.raises(ValueError, match="eps"):
+            fused_api_mod.rmsnorm_rht_nvfp4_quantize_forward(x, w, eps=float("nan"))
+        with pytest.raises(ValueError, match="clamp_limit"):
+            fused_api_mod.swiglu_nvfp4_quantize_forward(x, clamp_limit=float("nan"))
+        w32 = torch.zeros((16, 16), dtype=torch.float32, device="cuda")
+        enc = torch.ones((1,), dtype=torch.float32, device="cuda")
+        with pytest.raises(ValueError, match="step"):
+            fused_api_mod.nvfp4_adamw_step_forward(w32, w32.clone(), w32.clone(), w32.clone(), enc, step=True)
+        with pytest.raises(ValueError, match="step"):
+            fused_api_mod.nvfp4_adamw_step_forward(w32, w32.clone(), w32.clone(), w32.clone(), enc, step=float("nan"))
