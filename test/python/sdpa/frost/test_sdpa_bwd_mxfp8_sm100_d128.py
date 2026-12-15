@@ -303,15 +303,22 @@ def _built_row_plan(g):
 @pytest.mark.parametrize("causal", [False, True], ids=["dense", "causal"])
 def test_runtime_attn_scale_matches_the_constant_plan(causal):
     """A pass-by-value FP32 attn_scale, changed between executes of one plan, writes the bytes (gradients and amax) the
-    plan built for that scale as a constant writes; a value outside (0, 2^12] is refused by name."""
+    plan built for that scale as a constant writes, and the same bytes again when the scale returns; a value outside
+    (0, 2^12] is refused by name."""
     b, hq, hkv, s = 1, 8, 2, 1000  # a tail build
     kw = dict(use_causal_mask=True) if causal else {}
     g, t, outs = _build_graph(b, hq, hkv, s, runtime_scale=True, declare_amax=True, **kw)
     _built_row_plan(g)
-    for scale in (1.0 / math.sqrt(_D), 0.5, 2.0**-6):
+    seen = {}
+    for scale in (1.0 / math.sqrt(_D), 0.5, 2.0**-6, 1.0 / math.sqrt(_D)):
         inp = _inputs(b, hq, hkv, s, seed=3, scale=scale, causal=causal)
         bound = torch.full((1, 1, 1, 1), scale, dtype=torch.float32)
         got, amaxes, _, _ = _execute(g, t, outs, inp, b, hq, hkv, s, amax=True, extra={t["attn_scale"]: bound})
+        out_bytes = [_bits(x).clone() for x in got] + [_bits(amaxes[name]).clone() for name in ("dQ", "dK", "dV")]
+        if scale in seen:
+            assert all(torch.equal(x, y) for x, y in zip(out_bytes, seen[scale])), f"scale {scale}: a repeat changed the bytes"
+            continue
+        seen[scale] = out_bytes
         gc, tc, oc = _build_graph(b, hq, hkv, s, scale=scale, declare_amax=True, **kw)
         want, want_amaxes, _, _ = _execute(_built_row_plan(gc), tc, oc, inp, b, hq, hkv, s, amax=True)
         for name, x, w in zip(("dQ", "dK", "dV"), got, want):
