@@ -433,7 +433,7 @@ class MoeEpNvfp4ForwardWeights:
         Returns ``(forward_weights, backward_weights)`` whose ``W`` and ``W^T``
         packs are bitwise transpose-consistent.
         """
-        if w1.ndim != 3 or w2.ndim != 3 or w2.shape != (w1.shape[0], w1.shape[2], w1.shape[1] // 2) or w2.device != w1.device:
+        if w1.ndim != 3 or w2.ndim != 3 or w1.shape[1] % 2 != 0 or w2.shape != (w1.shape[0], w1.shape[2], w1.shape[1] // 2) or w2.device != w1.device:
             raise ValueError("expected master weights [E,2I,H] and [E,H,I] on one CUDA device")
         e, two_i, h = w1.shape
         i = two_i // 2
@@ -665,7 +665,7 @@ class MoeEpNvfp4BackwardWeights:
     def from_master(cls, w1, w2, *, w1_norm=1.0, w2_norm=1.0):
         from ._nvfp4 import MasterWeightPacker
 
-        if w1.ndim != 3 or w2.shape != (w1.shape[0], w1.shape[2], w1.shape[1] // 2) or w2.device != w1.device:
+        if w1.ndim != 3 or w2.ndim != 3 or w1.shape[1] % 2 != 0 or w2.shape != (w1.shape[0], w1.shape[2], w1.shape[1] // 2) or w2.device != w1.device:
             raise ValueError("expected master weights [E,2I,H] and [E,H,I] on one device")
 
         w1_norm, w2_norm = positive_fp32(w1_norm, "w1_norm"), positive_fp32(w2_norm, "w2_norm")

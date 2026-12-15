@@ -1484,7 +1484,7 @@ class MoeEp:
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
-        MoeEpTrainingWgradOperands,
+        MoeEpTrainingWgradOperands | None,
     ]:
         """Run backward sequentially using explicit caller-owned forward state."""
 
@@ -1494,6 +1494,8 @@ class MoeEp:
             if self.config.data_path.compute_format is MoeFormat.NVFP4:
                 if not isinstance(overlap, bool):
                     raise TypeError("overlap must be a bool")
+                if not isinstance(accumulate_wgrad, bool):
+                    raise TypeError("accumulate_wgrad must be a bool")
                 with torch.cuda.device(self._training_state.device):
                     return self._training_state.backward(
                         grad_output,
@@ -1603,7 +1605,7 @@ class MoeEp:
             self._require_training_prepared()
             assert self._training_state is not None
             if self.config.data_path.compute_format is MoeFormat.NVFP4:
-                raise NotImplementedError("NVFP4 MegaMoE backward is not enabled in this forward-only backend")
+                raise NotImplementedError("NVFP4 MoeEp does not support training_backward_with_wgrad; pass dw1 and dw2 to training_backward()")
             prepared_for_combine = getattr(self._training_state, "combine_prepared", None) is not None
             if combined and not prepared_for_combine:
                 raise RuntimeError("training_backward_with_wgrad requires prepare_training(enable_combine_wgrad=True)")
@@ -1756,11 +1758,18 @@ class MoeEp:
                     if not isinstance(operands, MoeEpTrainingWgradOperands):
                         raise TypeError(f"expected MoeEpTrainingWgradOperands, got {type(operands).__name__}")
                     e_loc, h_dim, i_dim = st.topology.experts_per_rank, st.h, st.i
-                    if tuple(out.fc1.shape) != (e_loc, h_dim, 2 * i_dim) or tuple(out.fc2.shape) != (e_loc, i_dim, h_dim):
-                        raise ValueError(
-                            f"MoeEpTrainingWgradOutputs expects fc1={(e_loc, h_dim, 2 * i_dim)} and fc2={(e_loc, i_dim, h_dim)}; "
-                            f"got {tuple(out.fc1.shape)} and {tuple(out.fc2.shape)}"
-                        )
+                    for name, buf, expected_shape in (
+                        ("out.fc1", out.fc1, (e_loc, h_dim, 2 * i_dim)),
+                        ("out.fc2", out.fc2, (e_loc, i_dim, h_dim)),
+                    ):
+                        if not isinstance(buf, torch.Tensor):
+                            raise TypeError(f"{name} must be a torch.Tensor, got {type(buf).__name__}")
+                        if tuple(buf.shape) != expected_shape or buf.dtype != torch.float32 or buf.device != st.device:
+                            raise ValueError(f"{name} must be a float32 tensor of shape {expected_shape} on {st.device}")
+                        if buf.is_neg():
+                            raise ValueError(f"{name} must not be a lazy-negative view")
+                        if buf.data_ptr() % 16:
+                            raise ValueError(f"{name} must be 16-byte aligned")
                     operand_tensors = {f.name: getattr(operands, f.name) for f in fields(operands) if f.name != "encoding_norms"}
                     validate_training_non_aliasing(dict(operand_tensors, out_fc1=out.fc1, out_fc2=out.fc2))
                     fc1_t = out.fc1.transpose(1, 2)

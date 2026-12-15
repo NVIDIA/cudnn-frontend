@@ -13,6 +13,8 @@ from cutlass import cute
 from cuda.bindings import driver as cuda
 import torch
 
+from cudnn._torch_stream import as_torch_stream
+
 
 def _result(call):
     status, *values = call
@@ -45,7 +47,7 @@ _NON_POOL_STREAMS: dict[int, list[cuda.CUstream]] = {}
 _PREDICATE_MODULES: dict[int, tuple] = {}
 
 
-def acquire_non_pool_stream(device) -> tuple[cuda.CUstream, torch.cuda.ExternalStream]:
+def acquire_non_pool_stream(device) -> tuple[cuda.CUstream, torch.cuda.Stream]:
     """Acquire a dedicated non-pool CUstream recycled across plan lifetimes.
 
     PyTorch's CUDACachingAllocator tracks raw stream handles across allocations
@@ -58,10 +60,10 @@ def acquire_non_pool_stream(device) -> tuple[cuda.CUstream, torch.cuda.ExternalS
         free = _NON_POOL_STREAMS.get(dev_idx)
         if free:
             raw = free.pop()
-            return raw, torch.cuda.ExternalStream(int(raw), device=device)
+            return raw, as_torch_stream(int(raw), device)
     with torch.cuda.device(device):
         (raw,) = _result(cuda.cuStreamCreate(cuda.CUstream_flags.CU_STREAM_NON_BLOCKING))
-    return raw, torch.cuda.ExternalStream(int(raw), device=device)
+    return raw, as_torch_stream(int(raw), device)
 
 
 def release_non_pool_stream(device, raw_stream: cuda.CUstream) -> None:

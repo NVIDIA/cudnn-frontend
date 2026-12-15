@@ -132,6 +132,8 @@ class GroupedWgrad:
 
     def prepare_accumulate(self):
         if self.op_accum is None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("warm up accumulate_wgrad=True / accumulate=True once before CUDA Graph capture")
             self.op_accum = self._build_op(accumulate=True)
 
     def run(self, grad, a, sfa, experts, ends, *, accumulate: bool = False, skip_a_bind: bool = False):

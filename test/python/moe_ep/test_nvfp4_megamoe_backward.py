@@ -18,6 +18,7 @@ from cudnn.moe_ep import (
     MoeEpConfig,
     MoeEpDataPathConfig,
     MoeEpModelConfig,
+    MoeEpNvfp4BackwardWeights,
     MoeEpNvfp4ForwardWeights,
     MoeEpParallelConfig,
     MoeEpTrainingBackwardOutputs,
@@ -1102,3 +1103,69 @@ def test_nvfp4_megamoe_bf16_dx_return_and_zero_atomic_local_reduce():
     for name, got, ref in (("dx", dx, ref_dx), ("dp", dp, ref_dp), ("dw1", dw1, ref_dw1), ("dw2", dw2, ref_dw2)):
         cos = F.cosine_similarity(got.float().reshape(-1), ref.float().reshape(-1), dim=0).item()
         assert cos > 0.94, f"H=1024 BF16 dx return {name} cosine too low: {cos:.4f}"
+
+
+def test_nvfp4_megamoe_backward_review_guards():
+    """Verify validation guards on GEMM_ROW_MAJOR wgrad outputs, accumulate_wgrad, odd w1, and lazy op_accum capture."""
+    _require_sm100()
+    torch.manual_seed(103)
+    t, e, h, i, k = 64, 4, 256, 256, 2
+    x = (torch.randn(t, h, device="cuda", dtype=torch.bfloat16) * 0.5).contiguous()
+    w1 = (torch.randn(e, 2 * i, h, device="cuda", dtype=torch.bfloat16) * 0.1).contiguous()
+    w2 = (torch.randn(e, h, i, device="cuda", dtype=torch.bfloat16) * 0.1).contiguous()
+    dy = (torch.randn(t, h, device="cuda", dtype=torch.bfloat16) * 0.5).contiguous()
+    topk_idx = torch.stack([torch.randperm(e, device="cuda")[:k] for _ in range(t)]).to(torch.int32).contiguous()
+    topk_weights = torch.softmax(torch.randn(t, k, device="cuda", dtype=torch.float32), dim=-1).contiguous()
+
+    # 1. Odd w1.shape[1] must be rejected by both forward and backward weight packers.
+    bad_w1 = torch.randn(e, 2 * i + 1, h, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="expected master weights"):
+        MoeEpNvfp4ForwardWeights.from_master_2d(bad_w1, w2)
+    with pytest.raises(ValueError, match="expected master weights"):
+        MoeEpNvfp4BackwardWeights.from_master(bad_w1, w2)
+
+    fw, bw = MoeEpNvfp4ForwardWeights.from_master_2d(w1, w2, fused_forward=True)
+    cfg = _make_cfg(t=t, e=e, h=h, i=i, k=k, fused_fwd=True, rht_wgrad=False)
+    with MoeEp(cfg) as op:
+        reqs = op.prepare_training(device="cuda")
+        rec = _alloc_bundle(reqs, MoeEpTrainingForwardOutputs, x.device)
+        bout = _alloc_bundle(reqs, MoeEpTrainingBackwardOutputs, x.device)
+        op.training_forward(x, topk_idx, topk_weights, weights=fw, out=rec)
+
+        # 2. accumulate_wgrad must be bool and requires dw1/dw2.
+        with pytest.raises(TypeError, match="accumulate_wgrad must be a bool"):
+            op.training_backward(dy, topk_idx, topk_weights, weights=bw, forward_record=rec, out=bout, accumulate_wgrad=1)
+        with pytest.raises(ValueError, match="accumulate_wgrad=True requires dw1 and dw2"):
+            op.training_backward(dy, topk_idx, topk_weights, weights=bw, forward_record=rec, out=bout, accumulate_wgrad=True)
+
+        # 3. Deferred op_accum compile must fail explicitly if first triggered inside CUDA Graph capture.
+        dw1 = torch.zeros((e, 2 * i, h), dtype=torch.float32, device=x.device)
+        dw2 = torch.zeros((e, h, i), dtype=torch.float32, device=x.device)
+        _, _, operands = op.training_backward(dy, topk_idx, topk_weights, weights=bw, forward_record=rec, out=bout)
+        assert operands is not None
+        graph = torch.cuda.CUDAGraph()
+        with pytest.raises(RuntimeError, match="warm up accumulate_wgrad=True"):
+            with torch.cuda.graph(graph):
+                op.training_wgrad(operands, dw1=dw1, dw2=dw2, accumulate=True)
+        graph.reset()
+
+        # 4. GEMM_ROW_MAJOR training_wgrad(out=...) must validate dtype, lazy-neg, alignment, and tensor type before staging.
+        rm_fc1 = torch.zeros((e, h, 2 * i), dtype=torch.float32, device=x.device)
+        rm_fc2 = torch.zeros((e, i, h), dtype=torch.float32, device=x.device)
+
+        neg_fc1 = torch._neg_view(rm_fc1)
+        assert neg_fc1.is_neg()
+        with pytest.raises(ValueError, match="lazy-negative view"):
+            op.training_wgrad(operands, out=MoeEpTrainingWgradOutputs(fc1=neg_fc1, fc2=rm_fc2))
+
+        unaligned_buf = torch.zeros(rm_fc1.numel() + 1, dtype=torch.float32, device=x.device)
+        unaligned_fc1 = unaligned_buf[1:].view(e, h, 2 * i)
+        assert unaligned_fc1.data_ptr() % 16 != 0
+        with pytest.raises(ValueError, match="16-byte aligned"):
+            op.training_wgrad(operands, out=MoeEpTrainingWgradOutputs(fc1=unaligned_fc1, fc2=rm_fc2))
+
+        with pytest.raises(ValueError, match="float32"):
+            op.training_wgrad(operands, out=MoeEpTrainingWgradOutputs(fc1=rm_fc1.to(torch.bfloat16), fc2=rm_fc2))
+
+        with pytest.raises(TypeError, match="torch.Tensor"):
+            op.training_wgrad(operands, out=MoeEpTrainingWgradOutputs(fc1=None, fc2=rm_fc2))

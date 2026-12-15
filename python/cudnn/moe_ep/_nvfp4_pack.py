@@ -9,6 +9,7 @@ from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 from cuda.bindings import driver as cuda
 import torch
 
+from cudnn._cutlass_compat import SmemAllocator
 from cudnn.frost.tile_dsl.pointwise import div_rn_f32, opaque_f32_bits
 from cudnn.quantize.nvfp4_training.primitives import pack_e2m1_16_sr, philox4x32_7, rht16_inplace
 
@@ -372,7 +373,7 @@ class SwiGLUBackward:
         row = cute.arch.block_idx()[0]
         warp = cute.arch.thread_idx()[0] // 32
         lane = cute.arch.lane_idx()
-        parts = cutlass.utils.SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_layout(self.chunks), byte_alignment=4)
+        parts = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_layout(self.chunks), byte_alignment=4)
         valid_row = slots[row] >= cutlass.Int64(0)
         if cutlass.const_expr(self.bound):
             start = (base[0] + offset) * 256 * 2 * self.width
@@ -624,7 +625,7 @@ class DualPack:
             pre_ptr = cute.make_ptr(cutlass.Float32, pre[self.pre_field], cute.AddressSpace.gmem)
             pre_ptr = pre_ptr + (tile_base * 256 + row) * self.width
         pitch = 260
-        sm = cutlass.utils.SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_layout(2 * 16 * pitch), byte_alignment=16)
+        sm = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_layout(2 * 16 * pitch), byte_alignment=16)
         active = True
         if cutlass.const_expr(self.masked):
             active = tile_base + rb // 16 < base[1]
@@ -955,7 +956,7 @@ class DualPack:
     @cute.kernel
     def kernel(self, x, norm, feature, fs, table, base, offset, rng_state, grouped_a_data, grouped_a_sf, grouped_experts, group_ends, slots, prob):
         tid = cute.arch.thread_idx()[0]
-        sm = cutlass.utils.SmemAllocator().allocate_tensor(self.dtype, cute.make_layout(16 * 128), byte_alignment=16)
+        sm = SmemAllocator().allocate_tensor(self.dtype, cute.make_layout(16 * 128), byte_alignment=16)
         if cutlass.const_expr(self.persistent):
             col_blocks = (self.width + 127) // 128
             tile_base = base[0] + offset
@@ -1243,7 +1244,8 @@ class RepackSaved:
         groups = (self.width + 127) // 128
         job = cute.arch.block_idx()[0]
         limit = live[0] * groups
-        sm = cutlass.utils.SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_layout(16 * 128), byte_alignment=16)
+        smem = SmemAllocator()
+        sm_stages = [smem.allocate_tensor(cutlass.Float32, cute.make_layout(16 * 128), byte_alignment=16) for _ in range(4)]
         encode_val = encode[0]
         while job < limit:
             tile = job // groups
@@ -1263,6 +1265,7 @@ class RepackSaved:
                 tok_packed = cute.make_rmem_tensor((4,), cutlass.Int64)
                 tok_scales4 = cute.make_rmem_tensor((4,), cutlass.Uint8)
                 for sub in cutlass.range_constexpr(4):
+                    sm = sm_stages[sub]
                     rb = g4 * 4 + sub
                     row = tile * 256 + rb * 16 + tid // 8
                     if col < self.width:
@@ -1314,7 +1317,6 @@ class RepackSaved:
                         s_u8 = scale.bitcast(cutlass.Uint8)
                         tok_scales[rb] = s_u8
                         tok_scales4[sub] = s_u8
-                    cute.arch.sync_threads()
                 if channel < self.width:
                     if write_public != 0:
                         out4 = (tile.to(cutlass.Int64) * self.width + channel) * 16 + g4 * 4
@@ -1328,6 +1330,8 @@ class RepackSaved:
                         sf_idx = cutlass.Int64(start) * self.padded_width * 16 + sf_atom * 512 + swz
                         s4_word = cute.recast_tensor(tok_scales4, cutlass.Uint32)[0]
                         cute.arch.store(cute.recast_ptr((blocked.iterator + sf_idx).align(4), dtype=cutlass.Uint32), s4_word)
+                # Release all 4 SMEM stages only after GMEM stores consume tok_packed/tok_scales4.
+                cute.arch.sync_threads()
             if channel < self.width and write_public != 0:
                 out_sf = (tile.to(cutlass.Int64) * self.width + channel) * 16
                 cute.autovec_copy(
@@ -1493,7 +1497,7 @@ class RecomputePreScaleAndPackA:
         col = cb * 128 + local_g * 16
         tile_idx = rb // 16
         tile_base = base[0] + offset
-        sm = cutlass.memory.SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_layout(16 * 132), byte_alignment=16)
+        sm = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_layout(16 * 132), byte_alignment=16)
 
         if tile_base + tile_idx < base[1]:
             e_idx = experts[tile_idx]

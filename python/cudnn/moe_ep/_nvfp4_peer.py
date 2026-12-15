@@ -13,6 +13,7 @@ from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 from cuda.bindings import driver as cuda
 import torch
 
+from cudnn._cutlass_compat import SmemAllocator
 from cudnn.frost.tile_dsl.pointwise import div_rn_f32
 from ._nvfp4_schedule import _result
 
@@ -115,7 +116,7 @@ class PeerKernels:
     @cute.kernel
     def publish(self, base: cute.Tensor, slots: cute.Tensor, dx: cute.Tensor, dp: cute.Tensor, generation: cute.Tensor, divisor):
         row, chunk, _ = cute.arch.block_idx()
-        last = cutlass.utils.SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_layout(1), byte_alignment=4)
+        last = SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_layout(1), byte_alignment=4)
         lane = cute.arch.thread_idx()[0]
         slot = slots[row]
         if slot >= 0:
@@ -177,26 +178,18 @@ class PeerKernels:
     @cute.kernel
     def signal_return(self, base, slots, dp):
         row = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
-        chunk = cute.arch.block_idx()[1]
         slot = slots[row]
         if slot >= 0:
             peer = base[slot // (self.tokens * self.k)]
             local = slot % (self.tokens * self.k)
-            if chunk == 0:
-                dprob = cute.make_ptr(cutlass.Float32, peer + self.dp, cute.AddressSpace.gmem)
-                cute.arch.store(dprob + local, dp[row])
-            if cutlass.const_expr(not self.local_reduce):
-                # The return stream waits for the entire FC1 grid. Its peer
-                # stores happen before this cumulative system release.
-                counts = cute.make_ptr(cutlass.Int32, peer + self.flags, cute.AddressSpace.gmem)
-                cute.arch.atomic_add(counts + local // self.k * self.chunks + chunk, cutlass.Int32(1), sem="acq_rel", scope="sys")
+            dprob = cute.make_ptr(cutlass.Float32, peer + self.dp, cute.AddressSpace.gmem)
+            cute.arch.store(dprob + local, dp[row])
 
     signal_return.set_name_prefix("cudnn")
 
     @cute.jit
     def notify(self, base: cute.Tensor, slots: cute.Tensor, dp: cute.Tensor, stream: cuda.CUstream):
-        grid_y = 1 if cutlass.const_expr(self.local_reduce) else self.chunks
-        self.signal_return(base, slots, dp).launch(grid=(slots.shape[0] // 128, grid_y, 1), block=(128, 1, 1), stream=stream)
+        self.signal_return(base, slots, dp).launch(grid=(slots.shape[0] // 128, 1, 1), block=(128, 1, 1), stream=stream)
 
     @cute.kernel
     def reduce_all(self, dx, combined, token_count: cutlass.Int32):
@@ -230,52 +223,6 @@ class PeerKernels:
     @cute.jit
     def combine_all(self, dx: cute.Tensor, combined: cute.Tensor, token_count: cutlass.Int32, stream: cuda.CUstream):
         self.reduce_all(dx, combined, token_count).launch(grid=(min(self.tokens * self.chunks, 2048), 1, 1), block=(128, 1, 1), stream=stream)
-
-    @cute.kernel
-    def reduce_ready(self, counts, gen, done, dx, combined):
-        tid = cute.arch.thread_idx()[0]
-        entry = cute.arch.block_idx()[0]
-        target = (gen[0] + 1) * self.k
-        decision = cutlass.utils.SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_layout(1), byte_alignment=4)
-        while entry < self.tokens * self.chunks:
-            if tid == 0:
-                ready = cutlass.Int32(0)
-                if done[entry] == 0:
-                    ready = (cute.arch.load(counts.iterator + entry, cutlass.Int32, sem="acquire", scope="sys") == target).to(cutlass.Int32)
-                decision[0] = ready
-                if ready:
-                    done[entry] = 1
-            # All four warps share one acquire decision for the whole chunk.
-            cute.arch.sync_threads()
-            if decision[0]:
-                token = entry // self.chunks
-                # Form long-window slot offsets in 64 bits before pointer addition.
-                if cutlass.const_expr(self.tokens * self.k * self.h > 2**31):
-                    token = token.to(cutlass.Int64)
-                for part in cutlass.range_constexpr(self.chunk // (4 * self.threads)):
-                    col = entry % self.chunks * self.chunk + (part * self.threads + tid) * 4
-                    if col < self.h:
-                        total = cute.make_rmem_tensor((4,), cutlass.Float32)
-                        total.fill(0.0)
-                        for slot in cutlass.range_constexpr(self.k):
-                            ptr = dx.iterator + (token * self.k + slot) * self.h + col
-                            vals = cute.make_rmem_tensor((4,), cutlass.Float32)
-                            # Peer heap regions start on 16-byte boundaries, H
-                            # is a multiple of 32, and col a multiple of four.
-                            cute.autovec_copy(cute.make_tensor(ptr.align(16), cute.make_layout(4)), vals)
-                            total.store(total.load() + vals.load())
-                        result = cute.make_rmem_tensor((4,), cutlass.BFloat16)
-                        result.store(total.load().to(cutlass.BFloat16))
-                        ptr = combined.iterator + token * self.h + col
-                        cute.autovec_copy(result, cute.make_tensor(ptr.align(8), cute.make_layout(4)))
-            cute.arch.sync_threads()
-            entry += cute.arch.grid_dim()[0]
-
-    reduce_ready.set_name_prefix("cudnn")
-
-    @cute.jit
-    def drain(self, counts: cute.Tensor, gen: cute.Tensor, done: cute.Tensor, dx: cute.Tensor, combined: cute.Tensor, stream: cuda.CUstream):
-        self.reduce_ready(counts, gen, done, dx, combined).launch(grid=(min(self.tokens * self.chunks, 1024), 1, 1), block=(128, 1, 1), stream=stream)
 
     @cute.jit
     def get(self, base: cute.Tensor, slots: cute.Tensor, y: cute.Tensor, p: cute.Tensor, stream: cuda.CUstream):
@@ -339,7 +286,6 @@ class TileExchange:
         self.start = torch.cuda.Event()
         self.end = torch.cuda.Event()
 
-        self.drain = None
         self.combine_all = None
         if kernel.local_reduce:
 
@@ -360,6 +306,9 @@ class TileExchange:
         self._release()
 
     def compile_notification(self, kernel, rows):
+        if not kernel.local_reduce:
+            raise ValueError("direct_return notification requires PeerKernels.local_reduce=True")
+
         def vector(dtype, length):
             return make_fake_compact_tensor(dtype, (length,), stride_order=(0,), assumed_align=dtype.width // 8)
 
@@ -435,8 +384,6 @@ class TileExchange:
             dst = getattr(self, "_combine_dst", self.combined)
             count = getattr(self, "_combine_count", self.combined.shape[0])
             self.combine_all(self.dx.view(-1), dst.view(-1), count, cuda.CUstream(stream.cuda_stream))
-        elif self.drain is not None:
-            self.drain(self.flags, self.gen, self.done, self.dx.view(-1), self.combined.view(-1), cuda.CUstream(stream.cuda_stream))
 
     def finish(self, out, count):
         main = torch.cuda.current_stream()

@@ -129,6 +129,7 @@ class Nvfp4Training:
         self.fused_grouped_out = self.bounded_groups
         self._dummy_i64 = torch.empty((4,), dtype=torch.int64, device=device)
         self._dummy_u8 = torch.empty((4,), dtype=torch.uint8, device=device)
+        self._inline_fallback_wgrad = None
         routes_per_rank = t * k
         long_return = routes_per_rank >= 262144 or (routes_per_rank >= 512 * TILE and routes_per_rank // e >= 16 * TILE)
         self.long_recv_overlap = self.bounded_groups and self.topology.ep_size == 8 and long_return and h >= 6144 and i >= 3072
@@ -245,6 +246,8 @@ class Nvfp4Training:
             from ._nvfp4_fused import FusedForward
 
             self.fused = FusedForward(self)
+            out_shape, out_stride, out_dtype, _ = self.requirements["output"]
+            self.requirements["output"] = (out_shape, out_stride, out_dtype, self.fused.out_align)
             self.grouped_forward = None
         else:
             from ._nvfp4_forward import ExpertForward
@@ -350,6 +353,7 @@ class Nvfp4Training:
     def close(self):
         with torch.cuda.device(self.device):
             self.eager_graphs.clear()
+            self._inline_fallback_wgrad = None
             self.conditions.close()
             self.exchange.close()
             if self.fused is not None:
@@ -641,6 +645,8 @@ class Nvfp4Training:
         count = self.validate_inputs(dy, ids, prob)
         if (dw1 is None) != (dw2 is None):
             raise ValueError("supply both master gradient buffers")
+        if accumulate_wgrad and dw1 is None:
+            raise ValueError("accumulate_wgrad=True requires dw1 and dw2")
         saved = self.validate_bundle(record, MoeEpTrainingForwardOutputs, retained=True)
         writable = self.validate_bundle(out, MoeEpTrainingBackwardOutputs, inline_wgrad=dw1 is not None)
         inline_only = out.fc1_b is None
@@ -707,12 +713,20 @@ class Nvfp4Training:
         self.group_ends.copy_(record.expert_offsets)
         exec_out = out
         if inline_only and not self.fused_grouped_out:
-            # Small/non-256-aligned scalar fallback shapes allocate tiny temporary WGrad operands internally
-            # so minimal inline-WGrad bundles work uniformly across all geometries.
+            # Reuse a single plan-owned fallback WGrad scratch bundle on small/non-256-aligned shapes
+            # so minimal inline-WGrad bundles perform zero per-execute allocations after first use.
+            if self._inline_fallback_wgrad is None:
+                if capturing:
+                    raise RuntimeError("warm up minimal inline-WGrad backward once before CUDA Graph capture on scalar-fallback shapes")
+                self._inline_fallback_wgrad = {
+                    name: torch.empty(self.requirements[name][0], dtype=self.requirements[name][2], device=self.device) for name in _WGRAD_OUT_FIELDS
+                }
+            for buf in self._inline_fallback_wgrad.values():
+                buf.record_stream(worker)
             exec_out = MoeEpTrainingBackwardOutputs(
                 grad_activation=out.grad_activation,
                 dprob=out.dprob,
-                **{name: torch.empty(self.requirements[name][0], dtype=self.requirements[name][2], device=self.device) for name in _WGRAD_OUT_FIELDS},
+                **self._inline_fallback_wgrad,
             )
         write_public_wgrad = exec_out.fc1_wgrad_a is not None
         worker.wait_stream(main)

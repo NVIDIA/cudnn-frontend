@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import fields
+import threading
 import weakref
 import torch
 
@@ -22,6 +23,7 @@ from ._validation import _tensor_byte_range, validate_readonly_against_outputs, 
 # Guard caller-supplied mutable forward_record storage spans against overlapping
 # microbatches (including shallow dataclass copies / shared views) and against
 # post-overwrite replay on retained autograd graphs.
+_LIVE_TOKENS_LOCK = threading.Lock()
 _LIVE_TOKENS: list[weakref.ReferenceType[_LeaseToken]] = []
 
 
@@ -58,31 +60,33 @@ def _spans_overlap(
 
 def _acquire_record_lease(rec: MoeEpTrainingForwardOutputs) -> _LeaseToken:
     spans = _record_spans(rec)
-    live_refs = []
-    overlapping_inactive: list[_LeaseToken] = []
-    for ref in _LIVE_TOKENS:
-        tok = ref()
-        if tok is None:
-            continue
-        live_refs.append(ref)
-        if _spans_overlap(spans, tok.spans):
-            if tok.active:
-                raise RuntimeError(
-                    "forward_record storage is already owned by an unfinished nvfp4_moe_ep_apply forward; "
-                    "complete backward before reusing it or pass forward_record=None for an independent tape"
-                )
-            overlapping_inactive.append(tok)
-    for tok in overlapping_inactive:
-        tok.overwritten = True
-    token = _LeaseToken(spans)
-    live_refs.append(weakref.ref(token))
-    _LIVE_TOKENS[:] = live_refs
-    return token
+    with _LIVE_TOKENS_LOCK:
+        live_refs = []
+        overlapping_inactive: list[_LeaseToken] = []
+        for ref in _LIVE_TOKENS:
+            tok = ref()
+            if tok is None:
+                continue
+            live_refs.append(ref)
+            if _spans_overlap(spans, tok.spans):
+                if tok.active:
+                    raise RuntimeError(
+                        "forward_record storage is already owned by an unfinished nvfp4_moe_ep_apply forward; "
+                        "complete backward before reusing it or pass forward_record=None for an independent tape"
+                    )
+                overlapping_inactive.append(tok)
+        for tok in overlapping_inactive:
+            tok.overwritten = True
+        token = _LeaseToken(spans)
+        live_refs.append(weakref.ref(token))
+        _LIVE_TOKENS[:] = live_refs
+        return token
 
 
 def _release_record_lease(token: _LeaseToken | None) -> None:
     if token is not None:
-        token.active = False
+        with _LIVE_TOKENS_LOCK:
+            token.active = False
 
 
 def _construct_validated(cls, values: dict):
@@ -286,11 +290,14 @@ class MoeEpNvfp4Function(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
-        if ctx.lease_token is not None and ctx.lease_token.overwritten:
-            raise RuntimeError(
-                "forward_record storage was overwritten by a later nvfp4_moe_ep_apply forward before this backward executed; "
-                "pass forward_record=None when overlapping microbatches or retaining autograd graphs"
-            )
+        if ctx.lease_token is not None:
+            with _LIVE_TOKENS_LOCK:
+                is_overwritten = ctx.lease_token.overwritten
+            if is_overwritten:
+                raise RuntimeError(
+                    "forward_record storage was overwritten by a later nvfp4_moe_ep_apply forward before this backward executed; "
+                    "pass forward_record=None when overlapping microbatches or retaining autograd graphs"
+                )
         saved_tensors = ctx.saved_tensors
         topk_idx, topk_weights = saved_tensors[0], saved_tensors[1]
         rec = _unpack_forward_record(ctx.rec_meta, saved_tensors)
