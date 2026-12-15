@@ -22,6 +22,7 @@ replay; the warm path; a declined warm call; and the launch facts against the pr
 """
 
 import json
+import math
 import re
 import subprocess
 import sys
@@ -186,8 +187,9 @@ def test_form_keywords_are_required_and_validated_by_name():
         entry.GatedNormQuantPrefill("cpu", HEADS, EPS)
     with pytest.raises(TypeError):
         entry.GatedNormQuantPrefill("cpu", HEADS, EPS, bf16=True)
+    positional = ("cpu", HEADS, EPS, True, QUANT)  # the two options are keyword-only
     with pytest.raises(TypeError):
-        entry.GatedNormQuantPrefill("cpu", HEADS, EPS, True, QUANT)
+        entry.GatedNormQuantPrefill(*positional)
     for bad in (1, 0, None, "yes"):
         with pytest.raises(TypeError, match="bf16 must be a bool"):
             entry.GatedNormQuantPrefill("cpu", HEADS, EPS, bf16=bad, quant=QUANT)
@@ -996,7 +998,7 @@ def _assert_same(got, want, label):
 @pytest.mark.parametrize(
     "rows, form, eps",
     [(1, None, EPS), (3, None, EPS), (58, None, EPS), (65, None, EPS), (1, "one-cta", EPS), (1, "pair", EPS), (3, None, 1e-5)],
-    ids=lambda v: str(v),
+    ids=str,
 )
 def test_bytes_are_those_of_the_fused_decode_step(rows, form, eps):
     """THE CONTRACT.  The fused decode step, in its debug form, on seeded operands: the attention output it normalized is this
@@ -1132,7 +1134,7 @@ def test_a_nan_or_an_infinity_touches_only_its_own_head():
         own = got["out"].view(BF16).view(rows, HEADS, HEAD_DIM)[row, head].float()
         beside = torch.arange(HEAD_DIM, device=dev) != column
         assert bool(torch.isnan(own[column])), f"{value} in o[{row}, {head}, {column}]: the element's out is not a NaN"
-        if value != value:
+        if math.isnan(value):
             assert bool(torch.isnan(own).all()), "a NaN in o: an out of its head is not a NaN"
         else:
             assert bool((own[beside] == 0).all()), f"{value} in o[{row}, {head}, {column}]: the head's other elements are not signed zeros"

@@ -54,7 +54,7 @@ import pytest
 torch = pytest.importorskip("torch")
 cudnn = pytest.importorskip("cudnn")
 
-from norm_pair_quant_utils import bf16_from_patterns, e4m3_encode, e4m3_values, f32  # noqa: E402, F401  (re-exported to the test modules)
+from norm_pair_quant_utils import bf16_from_patterns, e4m3_encode  # noqa: E402
 
 from cudnn.norm.frost import gated_norm_quant_prefill as entry  # noqa: E402
 from cudnn.norm.frost.kernel import gated_norm_quant_prefill_config as kcfg  # noqa: E402
