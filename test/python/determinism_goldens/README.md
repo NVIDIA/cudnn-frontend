@@ -40,8 +40,8 @@ cases are host checks of the typed declines. No golden is recorded for this entr
 | R100 (SM107, 208 SMs) | same | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 81 passed |
 | R100 (SM107, 208 SMs) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 80 passed, 1 skipped |
 
-The runs loaded this change's Python sources over the compiled 1.35.0 package. Not covered: the backward
-(unsupported), a sequence past 8192 tokens.
+The runs loaded this change's Python sources over the compiled 1.35.0 package. Not covered: the backward of a call on
+slots (unsupported), a sequence past 8192 tokens over a slot.
 
 Stateless call (2026-12-15), the same file, 92 cases: `test_a_stateless_call_returns_the_bytes_of_the_calls_on_slots`
 (6 and 24 heads): a 400-token sequence without slot operands against the prefill of a slot and against one-token calls,

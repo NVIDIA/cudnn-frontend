@@ -17,6 +17,8 @@ o        = gated_delta_product(q, k, v, gate, beta, ...)    three Householder ro
 out[T, 64 H] bf16 = rms_norm(o silu(z), epsilon 1e-5) norm_weight
 ```
 
+The gate's softplus is `log(1 + e^x)` in fp32 with `x = a + dt_bias`; above 20 it is `x`, and where `1 + e^x` rounds to one (below about -16.6) it is `e^x`, so a strongly negative input keeps its decay under a large `exp(A_log)`.
+
 The convolution is depthwise over the 704 H channels of `v in`, `k in` and `q in`, causal, four taps wide, and reads the three rows in front of a token from the call or, at the start of a call, from the sequence's slot.
 
 ## Usage
@@ -66,7 +68,7 @@ Without the five slot operands the call is stateless: every sequence of the call
 out = block(x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight)        # whole sequences, no slots
 ```
 
-With grad enabled and an operand that requires grad, the stateless call returns the same bytes and a backward for `x`, `conv_weight`, `A_log`, `dt_bias` and `norm_weight`. The gradients are those of the block written in fp32 torch around the default `gated_delta_product` (`torch_block` in `python/cudnn/linear_attention/frost/gdp_block_fused.py`), evaluated by that model: the forward values are the kernels', the gradients are taken through arithmetic that rounds differently. The backward runs that model's forward again, reads `cu_seqlens` on the host, and keeps `x` and the parameters alive until then. It is differentiable once: `create_graph=True` is declined, as are an `out` that requires grad, an `out` that is a view autograd cannot write through (made under `torch.no_grad()` or inference mode, or by `split`, `chunk` or `unbind`; its rows may then hold the output) and the backward of a call whose offsets were refused. A call on slots stays forward only.
+With grad enabled and an operand that requires grad, the stateless call returns the same bytes and a backward for `x`, `conv_weight`, `A_log`, `dt_bias` and `norm_weight`. The gradients are those of the block written in fp32 torch around the default `gated_delta_product` (`torch_block` in `python/cudnn/linear_attention/frost/gdp_block_fused.py`), evaluated by that model: the forward values are the kernels', the gradients are taken through arithmetic that rounds differently. The backward runs that model's forward again, reads `cu_seqlens` on the host, and keeps `x` and the parameters alive until then. It is differentiable once: `create_graph=True` is declined, as are an `out` that requires grad, an `out` that is an inference tensor outside inference mode, an `out` that is a view autograd cannot write through (made under `torch.no_grad()`; its rows may then hold the output) and the backward of a call whose offsets were refused. A call on slots stays forward only.
 
 A stateless call launches `pre` with the offsets check as its only restart work, the op's `call_invariant` forward without slots, and `post` without its state blocks. A sequence may have any length there and runs as one work item per head.
 
@@ -120,9 +122,9 @@ The whole call is one function of the [C++ launcher](../../utilities/cpp_launche
 
 Every decline is typed and names the operand.
 
-- `NotImplementedError`: a head count that is odd or outside 2 to 80; a part outside compute capability 10.x; operands off a CUDA device; a CuTe DSL older than 4.8.0 or missing; an operand of a call on slots that requires grad outside `torch.no_grad()` (also on a call replayed from C++); `batch_invariant` or `call_invariant` other than `True`.
+- `NotImplementedError`: a head count that is odd or outside 2 to 80; a part outside compute capability 10.x; operands off a CUDA device; a CuTe DSL older than 4.8.0 or missing; an operand of a call on slots that requires grad outside `torch.no_grad()` (also on a call replayed from C++); an operand with torch's lazy negative bit (`Tensor.is_neg()`, also on a replayed call: the kernels read the stored bytes); a CuTe DSL whose compiler cannot target the part; `batch_invariant` or `call_invariant` other than `True`.
 - `TypeError`: an operand that is not a tensor, one of another dtype than the table's, or a call with some of the five slot operands and not the others.
-- `ValueError`: a shape, stride, alignment or device other than the table's, a written buffer (`out`, `conv_state`, `state`, `open_chunk`) that shares bytes with another operand, and the backward of a stateless call whose offsets did not partition its rows.
+- `ValueError`: a shape, stride, alignment or device other than the table's, a slot pool without a slot, a written buffer (`out`, `conv_state`, `state`, `open_chunk`) that shares bytes with another operand, and the backward of a stateless call whose offsets did not partition its rows.
 
 The recurrence's limits hold: a sequence over a slot holds at most 8192 tokens, and a call holds 1 to 4096 sequences.
 

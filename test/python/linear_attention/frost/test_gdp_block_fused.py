@@ -137,6 +137,47 @@ def test_typed_declines_name_the_operand(case):
         host_check(positional, keyword)
 
 
+def test_a_pool_without_a_slot_is_declined():
+    from cudnn.linear_attention import gated_delta_product_open_chunk_size
+    from cudnn.linear_attention.ops.gdp_open_chunk import check_open_chunk
+
+    positional, keyword = operands(lens=(1,), slots=0, open_chunk_size=gated_delta_product_open_chunk_size(6))
+    with pytest.raises(ValueError, match="at least one slot"):
+        host_check(positional, keyword)
+    q, k, v = torch.zeros(1, 6, K, dtype=torch.bfloat16), torch.zeros(N, 6, K, dtype=torch.bfloat16), torch.zeros(N, 6, V, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="at least one row"):
+        check_open_chunk(
+            keyword["open_chunk"], keyword["positions"], q, k, v, torch.zeros(1, 6), torch.zeros(N, 6), keyword["state"], keyword["state_indices"], N
+        )
+
+
+@pytest.mark.parametrize("name", NAMES + SLOT_NAMES)
+def test_an_operand_with_the_lazy_negative_bit_is_declined(name):
+    """A view whose values are the negation of its stored bytes (``Tensor.is_neg()``): the kernels would read the bytes."""
+    positional, keyword = operands()
+    both = {**positional, **keyword}
+    both[name] = torch._neg_view(both[name])
+    assert both[name].is_neg()
+    with pytest.raises(NotImplementedError, match=f"{name} without the lazy negative bit"):
+        entry.check_binding(6, *(both[n] for n in NAMES + SLOT_NAMES), device="cpu")
+    with pytest.raises(NotImplementedError, match="lazy negative bit"):
+        entry.GdpBlockFused("cpu", 6)(*(both[n] for n in NAMES), **{n: both[n] for n in SLOT_NAMES})
+    if name in NAMES or name == "out":
+        with pytest.raises(NotImplementedError, match="lazy negative bit"):
+            entry.GdpBlockFused("cpu", 6)(*(both[n] for n in NAMES), out=both["out"])
+
+
+def test_the_dsl_gate_names_a_compiler_that_cannot_target_the_part(monkeypatch):
+    from cudnn.frost import buffers
+
+    if not buffers.cutedsl_state()[0] or entry._dsl_error((10, 0)) is not None:
+        pytest.skip("needs a CuTe DSL that serves cc 10.0")
+    monkeypatch.setattr(buffers, "cutedsl_compiler_version", lambda: (12, 9))
+    monkeypatch.setattr(buffers, "cutedsl_arch_requirement_error", lambda cc: None)
+    monkeypatch.setattr(entry, "cutedsl_arch_requirement_error", lambda cc: None)
+    assert "CUDA 13.4" in entry._dsl_error((10, 7)) and entry._dsl_error((10, 0)) is None
+
+
 def test_conv_state_slots_must_not_share_rows():
     positional, keyword = operands(slots=4)
     conv = entry.conv_channels(6)
@@ -353,13 +394,19 @@ def test_a_stateless_call_with_grad_keeps_the_bytes_and_returns_the_torch_model_
     twice = [t.clone().requires_grad_(True) for t in (x, *model.weights)]
     with pytest.raises(NotImplementedError, match="create_graph"):
         torch.autograd.grad(model.block(twice[0], cu, *twice[1:]).float().square().sum(), twice[2], create_graph=True)
-    with pytest.raises(NotImplementedError, match="out"):
+    with pytest.raises(NotImplementedError, match="cannot require grad"):
         model.block(twice[0], cu, *twice[1:], out=torch.zeros_like(plain).requires_grad_(True))
-    with pytest.raises(NotImplementedError, match="out"):
+    with pytest.raises(NotImplementedError, match="cannot require grad"):
         model.block.compile(twice[0], cu, *twice[1:], out=torch.zeros_like(plain).requires_grad_(True))
+    with torch.inference_mode():
+        made_in_inference = torch.zeros_like(plain)
+    with pytest.raises(NotImplementedError, match="inference tensor"):
+        model.block(twice[0], cu, *twice[1:], out=made_in_inference)
+    with torch.no_grad():
+        assert bits_equal(model.block(x, cu, *model.weights, out=made_in_inference), plain)
     with torch.no_grad():
         made_without_grad = torch.zeros(x.shape[0] + 8, heads * V, dtype=torch.bfloat16, device=device)[: x.shape[0]]
-    with pytest.raises(NotImplementedError, match="view"):
+    with pytest.raises(NotImplementedError, match="view autograd cannot write through"):
         model.block(twice[0], cu, *twice[1:], out=made_without_grad)
     refused = model.block(twice[0], torch.tensor([0, 12, 19], dtype=torch.int32, device=device), *twice[1:])
     assert bool(torch.isnan(refused.float()).all())
@@ -545,6 +592,42 @@ def test_the_block_matches_a_torch_model_of_its_stages():
     want = reference(model, x)
     assert (got - want).abs().max().item() < 0.1
     assert ((got - want).abs().mean() / want.abs().mean()).item() < 0.01
+
+
+def test_a_strongly_negative_gate_input_keeps_its_decay():
+    """Where ``1 + exp(a + dt_bias)`` rounds to one, the gate still decays by ``exp(-exp(A_log) exp(a + dt_bias))``."""
+    import torch.nn.functional as F
+
+    device = served_device()
+    model = Model(6, 1, device)
+    for a_log, shifted in ((18.0, -18.0), (17.0, -17.0), (12.0, -12.0), (0.5, -3.0)):
+        model.weights[1] = torch.full((6,), a_log, device=device)
+        x = model.rows(4, 2)
+        x[:, -6:] = shifted - float(model.weights[2][0])
+        buffers, compiled, stream = stage_buffers(model, x, [4], [0], [0])
+        from cudnn.linear_attention.frost.kernel import gdp_block_f16 as kernels
+
+        kernels.run_pre(compiled, buffers, heads=6, stream=stream)
+        want = (-model.weights[1].exp() * F.softplus(x[:, -6:].float() + model.weights[2])).exp()
+        assert torch.allclose(buffers["gate"], want, rtol=2e-2, atol=1e-6), (a_log, shifted, buffers["gate"][0], want[0])
+
+
+def test_a_warmed_call_declines_a_lazy_negative_view():
+    device = served_device()
+    model = Model(6, 1, device)
+    x = model.rows(30, 6)
+    for _ in range(20):
+        want = model.call(x, [30], [0], [0])
+    lazy = torch._neg_view(-x)
+    assert lazy.is_neg() and bool((lazy == x).all())
+    kept = [t.clone() for t in (model.state, model.open_chunk, model.conv_state)]
+    with pytest.raises(NotImplementedError, match="lazy negative bit"):
+        model.call(lazy, [30], [0], [0])
+    with pytest.raises(NotImplementedError, match="lazy negative bit"):
+        model.stateless(lazy, [30])
+    for t, was in zip((model.state, model.open_chunk, model.conv_state), kept):
+        assert bits_equal(t, was)
+    assert bits_equal(model.call(x, [30], [0], [0]), want)
 
 
 def test_the_slot_guards_reach_the_output():

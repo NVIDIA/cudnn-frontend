@@ -249,6 +249,9 @@ def frost_gdp_block_pre(
         restart_rows(heads, stateless, mPos, mIdx, mState, mCu, mSafe, total, n_seqs, I32(mState.shape[0]), tiles)
 
 
+frost_gdp_block_pre.set_name_prefix("cudnn", remove_cutlass_symbol=False)
+
+
 @cute.jit
 def prep_rows(
     heads: cutlass.Constexpr[int],
@@ -373,7 +376,10 @@ def prep_rows(
                 for h in cutlass.range(lane, I32(heads), 16, unroll=1):
                     a = mX[token, I32(gate_dim + conv_dim + STEPS * heads) + h].to(F32)
                     xa = add_rn(a, F32(mDtBias[h]))
-                    softplus = xa if xa > F32(20.0) else log_f32(add_rn(ex2_approx(mul_rn(xa, bits(LOG2_E))), bits(ONE)))
+                    grown = ex2_approx(mul_rn(xa, bits(LOG2_E)))
+                    summed = add_rn(grown, bits(ONE))
+                    # where the sum rounds to one, log(1 + e^x) is e^x: the decay of a strongly negative input is kept
+                    softplus = xa if xa > F32(20.0) else (grown if summed == bits(ONE) else log_f32(summed))
                     rate = negated(ex2_approx(mul_rn(F32(mALog[h]), bits(LOG2_E))))
                     mG[token * I32(heads) + h] = exp_f32(mul_rn(softplus, rate))
 
@@ -482,6 +488,9 @@ def frost_gdp_block_post(
                             ring = I64((phase + (length - I32(1 + back)) % I32(TAPS - 1)) % I32(TAPS - 1))
                             words = ld_global_v4(a_x + I64(bound - I32(1 + back)) * row_bytes, I32)
                             st_global_v4(a_state + ring * state_bytes, words, I32)
+
+
+frost_gdp_block_post.set_name_prefix("cudnn", remove_cutlass_symbol=False)
 
 
 @cute.jit

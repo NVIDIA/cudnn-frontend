@@ -51,7 +51,7 @@ from typing import Optional, Tuple
 
 from cudnn._torch_stream import device_context  # imports no framework at module level
 from cudnn.cpp_launcher import cpp_launched  # imports no framework at module level
-from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error, cutedsl_state
+from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_compiler_requirement_error, cutedsl_requirement_error, cutedsl_state
 
 NAME = "the fused GDP block"
 KEY_DIM, VALUE_DIM, STEPS, TAPS = 128, 64, 3, 4
@@ -94,13 +94,13 @@ def cc_supported(cc) -> bool:
 
 
 def _dsl_error(device_cc) -> Optional[str]:
-    """The DSL gates in order (installed, version floor, the part's target); None when the installed DSL serves the part."""
+    """The DSL gates in order (installed, version floor, the part's target, the bound compiler); None when the installed DSL serves the part."""
     installed, _ = cutedsl_state()
     if not installed:
         return f"{NAME} requires nvidia-cutlass-dsl >= {DSL_FLOOR_TEXT}; the CuTe DSL is not installed"
     msg = cutedsl_requirement_error(NAME, floor=DSL_FLOOR)
     if msg is None:
-        arch = cutedsl_arch_requirement_error(tuple(device_cc))
+        arch = cutedsl_arch_requirement_error(tuple(device_cc)) or cutedsl_compiler_requirement_error(tuple(device_cc))
         msg = None if arch is None else f"{NAME}: {arch}"
     return msg
 
@@ -153,6 +153,7 @@ def check_binding(
     if not stateless and torch.is_grad_enabled() and any(t.requires_grad for t in tensors.values()):
         name = next(name for name, t in tensors.items() if t.requires_grad)
         raise NotImplementedError(f"{NAME} is forward only: {name} requires grad; call it under torch.no_grad() or detach the operand")
+    _refuse_lazy_negative(tensors.items())
     want = resolve_device(device) if device is not None else x.device
     for name, t in tensors.items():
         if t.device != want:
@@ -184,6 +185,8 @@ def check_binding(
         if state.dim() != 4 or tuple(state.shape[1:]) != (heads, VALUE_DIM, KEY_DIM):
             raise ValueError(f"{NAME}: state must be [n_slots, {heads}, {VALUE_DIM}, {KEY_DIM}]; got {tuple(state.shape)}")
         slots = int(state.shape[0])
+        if slots < 1:
+            raise ValueError(f"{NAME}: the slot pool must hold at least one slot; state has {slots} rows")
         if conv_state.dim() != 3 or tuple(conv_state.shape) != (slots, TAPS - 1, conv):
             raise ValueError(
                 f"{NAME}: conv_state must be [n_slots, {TAPS - 1}, {conv}] = [{slots}, {TAPS - 1}, {conv}] (one row per state pool row); got {tuple(conv_state.shape)}"
@@ -253,6 +256,16 @@ def _refuse_grad(operands) -> None:
         for name, t in zip(OPERAND_NAMES, operands):
             if isinstance(t, torch.Tensor) and t.requires_grad:
                 raise NotImplementedError(f"{NAME} is forward only: {name} requires grad; call it under torch.no_grad() or detach the operand")
+
+
+def _refuse_lazy_negative(named) -> None:
+    """``NotImplementedError`` for an operand with torch's lazy negative bit: the kernels read the stored bytes."""
+    for name, t in named:
+        if t is not None and t.is_neg():
+            raise NotImplementedError(
+                f"{NAME} needs {name} without the lazy negative bit (the kernels read and write the stored bytes, and the values of such a "
+                f"view are their negation; no copy is made); got a tensor with is_neg() set"
+            )
 
 
 def _refuse_out_grad(out) -> None:
@@ -440,7 +453,10 @@ class GdpBlockFused:
         for name, value in (("batch_invariant", batch_invariant), ("call_invariant", call_invariant)):
             if value is not True:
                 raise NotImplementedError(f"{NAME} has no other mode: {name} must be True, got {value!r}")
+        import torch
+
         self.device = resolve_device(device)
+        self._is_neg = torch.Tensor.is_neg
         self.device_index: int = self.device.index if self.device.type == "cuda" else -1
         self.heads: int = validate_heads(heads)
         self.batch_invariant = True
@@ -448,6 +464,16 @@ class GdpBlockFused:
         self.conv_channels = conv_channels(self.heads)
         self.row_channels = row_channels(self.heads)
         self.out_channels = out_channels(self.heads)
+
+    def _stateless_out(self, x):
+        """The ``out`` a stateless call allocates for ``x``."""
+        import torch
+
+        if not isinstance(x, torch.Tensor):
+            raise TypeError(f"{NAME}: x must be a torch.Tensor, got {type(x).__name__}")
+        if x.dim() != 2:
+            raise ValueError(f"{NAME}: x must be [tokens, {self.row_channels}]; got {tuple(x.shape)}")
+        return torch.empty(x.shape[0], self.out_channels, dtype=torch.bfloat16, device=x.device)
 
     def compile(
         self,
@@ -470,8 +496,8 @@ class GdpBlockFused:
         op does."""
         import torch
 
-        if state is None and out is None and isinstance(x, torch.Tensor) and x.dim() == 2:
-            out = torch.empty(x.shape[0], self.out_channels, dtype=torch.bfloat16, device=x.device)
+        if state is None and out is None:
+            out = self._stateless_out(x)
         operands = (x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out)
         if state is None:
             _refuse_out_grad(out)
@@ -522,6 +548,12 @@ class GdpBlockFused:
         if state is not None:  # a call on slots
             operands = (x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out)
             _refuse_grad(operands)  # here as well: a signature's later calls skip the checks of block_call
+            try:  # and the lazy negative bit, which the signature does not hold
+                lazy = any(map(self._is_neg, operands))
+            except TypeError:
+                lazy = False  # an operand that is not a tensor: block_call declines it by name
+            if lazy:
+                check_binding(self.heads, *operands, device=self.device)
             if self.device_index < 0:  # the typed declines without the launcher, which needs a CUDA device for its key
                 check_support(self.heads, *operands, device=self.device)
                 raise NotImplementedError(f"{NAME} serves CUDA tensors only; the entry was built for {self.device}")
@@ -530,14 +562,11 @@ class GdpBlockFused:
         import torch
 
         if out is None:
-            if not isinstance(x, torch.Tensor):
-                raise TypeError(f"{NAME}: x must be a torch.Tensor, got {type(x).__name__}")
-            if x.dim() != 2:
-                raise ValueError(f"{NAME}: x must be [tokens, {self.row_channels}]; got {tuple(x.shape)}")
-            out = torch.empty(x.shape[0], self.out_channels, dtype=torch.bfloat16, device=x.device)
+            out = self._stateless_out(x)
         operands = (x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out)
         if any(operand is not None for operand in operands[7:11]):
             check_binding(self.heads, *operands, device=self.device)  # some slot operands without the others: declined by name
+        _refuse_lazy_negative((name, t) for name, t in zip(OPERAND_NAMES, operands) if isinstance(t, torch.Tensor))
         differentiated = torch.is_grad_enabled() and any(isinstance(t, torch.Tensor) and t.requires_grad for t in operands[:6])
         _refuse_out_grad(out)
         if self.device_index < 0:
@@ -546,15 +575,20 @@ class GdpBlockFused:
         with device_context(self.device_index):
             if differentiated:
                 check_binding(self.heads, *operands, device=self.device)  # in front of the graph: a declined call records nothing
+                if out.is_inference() and not torch.is_inference_mode_enabled():
+                    raise NotImplementedError(f"{NAME}: out is an inference tensor, which a call that records a graph cannot write outside inference mode")
                 try:
                     return stateless_function().apply(out, *operands[:6], self.heads, self.device_index)
+                except NotImplementedError:
+                    raise
                 except RuntimeError as error:
-                    if "view" not in str(error):
+                    if "view" not in str(error) or "inplace" not in str(error).lower():  # torch's refusals to rebase a view
                         raise
                     raise NotImplementedError(
-                        f"{NAME}: out is a view autograd cannot write through (made under no_grad or inference mode, or by split, chunk or unbind); "
+                        f"{NAME}: out is a view autograd cannot write through (made under no_grad, or by split, chunk or unbind); "
                         f"its rows may hold the call's output. Pass a tensor that owns its rows, or leave out to the call"
                     ) from error
             stateless_call(*operands[:6], out, self.heads, self.device_index)
-            torch.autograd.graph.increment_version(out)  # a graph that saved out's earlier rows sees the write
+            if not out.is_inference():
+                torch.autograd.graph.increment_version(out)  # a graph that saved out's earlier rows sees the write
             return out
