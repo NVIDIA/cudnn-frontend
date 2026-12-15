@@ -96,9 +96,9 @@ def test_backward_declines_fp8_dropout(dropout):
         t.set_output(True).set_dim(dim).set_stride(stride).set_data_type(DT.FP8_E4M3)
     for t in amaxes:
         t.set_output(True).set_dim((1, 1, 1, 1)).set_stride((1, 1, 1, 1)).set_data_type(DT.FLOAT)
-    g.validate()
-    g.build_operation_graph()
     with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="dropout"):
+        g.validate()
+        g.build_operation_graph()
         g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
         g.build_plans()
 
