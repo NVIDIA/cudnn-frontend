@@ -490,8 +490,6 @@ class MoeEpNvfp4FusedForwardWeights:
         w2_norm: float | None = None,
     ):
         """Quantize BF16/FP16/FP32 master weights ``[E, 2I, H]`` and ``[E, H, I]`` directly into native fused layout."""
-        from cudnn.ops import nvfp4_weight_2d_quantize_forward
-
         if w1.ndim != 3 or w2.ndim != 3 or w2.shape != (w1.shape[0], w1.shape[2], w1.shape[1] // 2) or w2.device != w1.device:
             raise ValueError("expected master weights [E,2I,H] and [E,H,I] on one CUDA device")
         e, two_i, h = w1.shape
@@ -499,6 +497,11 @@ class MoeEpNvfp4FusedForwardWeights:
         if h % 128 or i % 128:
             raise ValueError("invalid TRT-native NVFP4 matrix or scale geometry")
         dev = w1.device
+        from ._nvfp4_compat import require_nvfp4_cutedsl
+
+        require_nvfp4_cutedsl("NVFP4 master weight quantization", dev)
+        from cudnn.ops import nvfp4_weight_2d_quantize_forward
+
         enc1 = None if w1_norm is None else torch.tensor([positive_fp32(w1_norm, "w1_norm")], dtype=torch.float32, device=dev)
         enc2 = None if w2_norm is None else torch.tensor([positive_fp32(w2_norm, "w2_norm")], dtype=torch.float32, device=dev)
         q1 = nvfp4_weight_2d_quantize_forward(w1, enc1, return_transpose=False, swizzle_scales=True, gate_up_interleave=True)

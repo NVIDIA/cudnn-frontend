@@ -695,57 +695,63 @@ class FusedForward:
         else:
             default_gather_clusters = 0
         parse_error = None
-        env_cfg: dict[str, object] = {}
+        gc_val = 0
+        combine_dedup = False
+        phase_hint = None
+        ring_token_blocks = None
+        blocks_fc1 = ceil_div(2 * i, 256)
+        blocks_fc2 = ceil_div(h, 256)
+        mma_n = 128 if t <= 1024 else 256
+        mma_tiler_mnk = (256, mma_n, 256)
+        self.recompute_fc1 = bool(state.path.recompute_fc1)
         try:
             env_cfg = parse_fused_forward_env_overrides(default_gather_clusters=default_gather_clusters, default_ring_slots=state.path.fc1_ring_slots)
             gc_val = max(0, min(int(env_cfg["gather_clusters"]), max_clusters - 1))
+            launch_clusters = max_clusters - gc_val
+            combine_dedup = bool(env_cfg["combine_dedup"]) and self.ep > 1 and mma_n == 256
+            min_hint = minimum_phase_interleave_hint(
+                blocks_fc1=blocks_fc1,
+                blocks_fc2=blocks_fc2,
+                launch_cluster_cnt_merge_as_preferred=launch_clusters,
+            )
+            hint_tag, hint_val = env_cfg["hint_mode"]
+            if hint_tag == "unset":
+                phase_hint = None if self.recompute_fc1 else max(2, min_hint)
+            elif hint_tag == "empty":
+                phase_hint = None
+            else:
+                phase_hint = max(int(hint_val), min_hint)
+            requested_ring = int(env_cfg["ring_blocks"])
+            if requested_ring > 0:
+                eff_hint = min_hint if phase_hint is None else phase_hint
+                min_ring = minimum_phase_interleave_ring_token_blocks(
+                    blocks_fc1=blocks_fc1,
+                    blocks_fc2=blocks_fc2,
+                    launch_cluster_cnt_merge_as_preferred=launch_clusters,
+                    hint=eff_hint,
+                )
+                ring_token_blocks = max(requested_ring, min_ring)
         except BaseException as exc:
             parse_error = exc
-            gc_val = 0
+        effective_env = (gc_val, combine_dedup, phase_hint, ring_token_blocks)
         if self.ep > 1:
-            peer_gc = _backend.gather_training_preflight(
+            peer_env = _backend.gather_training_preflight(
                 state.resolved,
-                (gc_val, bool(env_cfg.get("combine_dedup", False))),
+                effective_env,
                 device=dev,
                 stage="NVFP4 fused forward env",
                 error=parse_error,
             )
-            if len(set(peer_gc)) != 1:
-                raise ValueError(f"CUDNN_NVFP4_FUSED_GATHER_CLUSTERS / COMBINE_DEDUP must match across all EP ranks; got {peer_gc}")
+            if len(set(peer_env)) != 1:
+                raise ValueError(
+                    f"NVFP4 fused forward settings (gather_clusters, combine_dedup, hint, ring_blocks) must match across all EP ranks; got {peer_env}"
+                )
         elif parse_error is not None:
             raise parse_error
         self.gather_clusters = gc_val
         launch_clusters = max_clusters - self.gather_clusters
-        mma_n = 128 if t <= 1024 else 256
-        mma_tiler_mnk = (256, mma_n, 256)
-        self.combine_dedup = bool(env_cfg["combine_dedup"]) and self.ep > 1 and mma_n == 256
+        self.combine_dedup = combine_dedup
         self.out_align = 32 if self.combine_dedup else 16
-
-        blocks_fc1 = ceil_div(2 * i, 256)
-        blocks_fc2 = ceil_div(h, 256)
-        min_hint = minimum_phase_interleave_hint(
-            blocks_fc1=blocks_fc1,
-            blocks_fc2=blocks_fc2,
-            launch_cluster_cnt_merge_as_preferred=launch_clusters,
-        )
-        self.recompute_fc1 = bool(state.path.recompute_fc1)
-        hint_parsed = env_cfg["hint"]
-        if hint_parsed is None:
-            phase_hint = None if (self.recompute_fc1 or "CUDNN_NVFP4_FUSED_HINT" in os.environ) else max(2, min_hint)
-        else:
-            phase_hint = max(int(hint_parsed), min_hint)
-
-        requested_ring = int(env_cfg["ring_blocks"])
-        ring_token_blocks = None
-        if requested_ring > 0:
-            eff_hint = min_hint if phase_hint is None else phase_hint
-            min_ring = minimum_phase_interleave_ring_token_blocks(
-                blocks_fc1=blocks_fc1,
-                blocks_fc2=blocks_fc2,
-                launch_cluster_cnt_merge_as_preferred=launch_clusters,
-                hint=eff_hint,
-            )
-            ring_token_blocks = max(requested_ring, min_ring)
 
         if self.combine_dedup:
             token_back_mode = "standalone_warps" if ring_token_blocks else "reuse_dispatch_warps"
@@ -982,16 +988,21 @@ class FusedForward:
                 self.stage_i64 = StageRoutesAndMeta(self.t, self.k, state.topology.experts_per_rank, ids_is_int64=True)
             stager = self.stage_i64
 
+        fc31_alpha = weights.fc31_alpha.resolve_neg().contiguous().view(-1)
+        fc2_alpha = weights.fc2_alpha.resolve_neg().contiguous().view(-1)
+        fc1_norm_const = weights.fc1_norm_const.resolve_neg().contiguous().view(-1)
+        input_norm = weights.input_norm.resolve_neg().contiguous().reshape(1)
+
         stager.launch(
             ids_in.view(-1),
             prob_in.view(-1),
             self.indices.view(-1),
             self.ids_i32.view(-1),
             self.prob.view(-1),
-            weights.fc31_alpha.contiguous().view(-1),
-            weights.fc2_alpha.contiguous().view(-1),
-            weights.fc1_norm_const.contiguous().view(-1),
-            weights.input_norm.reshape(1),
+            fc31_alpha,
+            fc2_alpha,
+            fc1_norm_const,
+            input_norm,
             self.alpha.view(-1),
             record.activation_norms.view(-1),
             self.tape,
@@ -1002,10 +1013,10 @@ class FusedForward:
             stream,
         )
 
-        self.pack_x.run(x_in, weights.input_norm, self.data, self.wire_sf, self.scale, n, stream)
+        self.pack_x.run(x_in, input_norm, self.data, self.wire_sf, self.scale, n, stream)
 
-        if self.strict and self.ep > 1:
-            self.gather(self.norms, weights.input_norm.reshape(1))
+        if self.ep > 1:
+            self.gather(self.norms, input_norm)
             torch._assert_async((self.norms == self.norms[:1]).all(), "TRT NVFP4 forward requires one checkpoint input scale across EP")
 
         # One NVLink barrier publishes ids_i32, data, and wire_sf across all peers in self.arena.
@@ -1144,7 +1155,7 @@ class Nvfp4ForwardState:
         return torch.stack(parts, dim=0)
 
     def forward(self, x, ids, prob, weights, out):
-        from ._types import MoeEpNvfp4ForwardWeights, MoeEpNvfp4FusedForwardWeights, MoeEpTrainingForwardOutputs
+        from ._types import MoeEpNvfp4ForwardWeights, MoeEpNvfp4FusedForwardWeights, MoeEpTrainingForwardOutputs, MoeFormat
         from ._validation import _validate_named_buffers, validate_readonly_against_outputs, validate_training_input
 
         if not isinstance(x, torch.Tensor) or x.dtype != torch.bfloat16:

@@ -1237,18 +1237,19 @@ class MoeEp:
                     raise ValueError("prepare_training requires fc1_weight_layout=GATE_UP_INTERLEAVED_32")
                 resolved_device = _resolve_training_device(device)
                 _backend.validate_training_device(resolved, resolved_device)
-                nvfp4_env = None
+                nvfp4_env_sig = None
                 if is_nvfp4:
-                    from ._nvfp4_compat import parse_fused_forward_env_overrides, require_nvfp4_cutedsl
+                    from ._nvfp4_compat import env_preflight_signature, parse_fused_forward_env_overrides, require_nvfp4_cutedsl
 
                     require_nvfp4_cutedsl("Blackwell NVFP4 MoE forward", resolved_device)
                     nvfp4_env = parse_fused_forward_env_overrides(
                         default_gather_clusters=None,
                         default_ring_slots=resolved.public_config.data_path.fc1_ring_slots,
                     )
+                    nvfp4_env_sig = env_preflight_signature(nvfp4_env)
             except BaseException as exc:
                 entry_error = exc
-                nvfp4_env = None
+                nvfp4_env_sig = None
             mode = (weight_storage_mode, enable_combine_wgrad)
             modes = _backend.gather_training_preflight(resolved, mode, device=resolved_device, stage="prepare_training entry", error=entry_error)
             if any(value[0] != weight_storage_mode for value in modes):
@@ -1256,7 +1257,7 @@ class MoeEp:
             if any(value != mode for value in modes):
                 raise RuntimeError("enable_combine_wgrad must match on every expert-parallel rank")
             assert resolved_device is not None
-            signature = (_training_prepare_signature(resolved), None if nvfp4_env is None else (nvfp4_env["gather_clusters"], nvfp4_env["combine_dedup"]))
+            signature = (_training_prepare_signature(resolved), nvfp4_env_sig)
             if any(
                 value != signature for value in _backend.gather_training_preflight(resolved, signature, device=resolved_device, stage="prepare_training config")
             ):

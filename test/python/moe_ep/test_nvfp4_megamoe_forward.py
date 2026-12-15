@@ -28,9 +28,12 @@ pytestmark = pytest.mark.L0
 def _require_sm100() -> None:
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
-    major, minor = torch.cuda.get_device_capability()
-    if major != 10:
-        pytest.skip(f"SM100-family (10.x) required for 2CTA MegaMoE; found SM{major}{minor}")
+    try:
+        from cudnn.moe_ep._nvfp4_compat import require_nvfp4_cutedsl
+
+        require_nvfp4_cutedsl("NVFP4 MegaMoE forward tests", torch.device("cuda"))
+    except (ImportError, NotImplementedError, RuntimeError) as exc:
+        pytest.skip(str(exc))
 
 
 def _alloc_forward_out(reqs, device):
@@ -274,15 +277,43 @@ def test_nvfp4_megamoe_forward_cuda_graph_clamp_and_zero_sync():
 
         # Verify CUDA Graph capture & replay
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            y_graph = op.training_forward(x, topk_idx, topk_weights, weights=fw, out=out)
-        out.output.zero_()
-        graph.replay()
-        torch.cuda.synchronize()
-        torch.testing.assert_close(y_graph, y_eager, atol=0, rtol=0)
+        try:
+            with torch.cuda.graph(graph):
+                y_graph = op.training_forward(x, topk_idx, topk_weights, weights=fw, out=out)
+            out.output.zero_()
+            graph.replay()
+            torch.cuda.synchronize()
+            torch.testing.assert_close(y_graph, y_eager, atol=0, rtol=0)
+        finally:
+            graph.reset()
 
         ref = _ref_moe_swiglu(x, w1, w2, topk_idx, topk_weights, clamp_limit=4.0)
         assert F.cosine_similarity(y_graph.float().reshape(-1), ref.reshape(-1), dim=0).item() > 0.96
+
+        # Valid logical MoeEpNvfp4ForwardWeights (decoded via from_trtllm) must match native pack bitwise
+        # on standalone PR2 (exercising Nvfp4ForwardState.forward logical branch) and handle lazy neg views.
+        from cudnn.moe_ep import MoeEpNvfp4ForwardWeights
+
+        fw_log = MoeEpNvfp4ForwardWeights.from_trtllm(fw, fw.input_norm, input_channel_scale=None)
+        y_log = op.training_forward(x, topk_idx, topk_weights, weights=fw_log, out=out).clone()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(y_log, y_eager, atol=0, rtol=0)
+
+        neg_scale = torch.tensor([1.0 - float(fw.input_norm.item()) * 1j], dtype=torch.complex64, device=x.device).conj().imag
+        assert neg_scale.is_neg() and neg_scale.item() > 0
+        fw_neg = MoeEpNvfp4FusedForwardWeights(
+            fw.fc1_weight,
+            fw.fc1_weight_sf,
+            fw.fc2_weight,
+            fw.fc2_weight_sf,
+            neg_scale,
+            fw.fc1_norm_const,
+            fw.fc31_alpha,
+            fw.fc2_alpha,
+        )
+        y_neg = op.training_forward(x, topk_idx, topk_weights, weights=fw_neg, out=out).clone()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(y_neg, y_eager, atol=0, rtol=0)
 
 
 def test_nvfp4_megamoe_forward_config_validation(monkeypatch):
@@ -327,7 +358,7 @@ def test_nvfp4_megamoe_forward_config_validation(monkeypatch):
     with pytest.raises(ValueError, match="one device"):
         MoeEpNvfp4ForwardWeights(fc1_ok, fc2_meta, ones_1, ones_e, ones_e, ones_e)
 
-    # Rule 7: pre-import DSL floor and SM107 CUDA 13.4 compiler floor must decline cleanly
+    # Rule 7: pre-import DSL floor, SM107 CUDA 13.4 compiler floor, and from_master_2d pre-JIT gate
     import cudnn.moe_ep._nvfp4_compat as compat_mod
 
     with monkeypatch.context() as mp:
@@ -341,6 +372,23 @@ def test_nvfp4_megamoe_forward_config_validation(monkeypatch):
         mp.setattr(compat_mod, "_dsl_compiler_version", lambda: (12, 9))
         with pytest.raises(RuntimeError, match="CUDA 13.4"):
             compat_mod.require_nvfp4_cutedsl("Blackwell NVFP4 MoE forward", torch.device("cuda:0"))
+        # from_master_2d must decline SM107 + CUDA 12.9 BEFORE calling the base quantizer JIT
+        w1_m = torch.empty((2, 256, 128), dtype=torch.bfloat16, device="meta")
+        w2_m = torch.empty((2, 128, 128), dtype=torch.bfloat16, device="meta")
+        with pytest.raises(RuntimeError, match="CUDA 13.4"):
+            MoeEpNvfp4FusedForwardWeights.from_master_2d(w1_m, w2_m)
+
+    # Preflight signature must distinguish unset vs empty vs numeric HINT and distinct RING_BLOCKS
+    with monkeypatch.context() as mp:
+        mp.delenv("CUDNN_NVFP4_FUSED_HINT", raising=False)
+        mp.delenv("CUDNN_NVFP4_FUSED_RING_BLOCKS", raising=False)
+        sig_unset = compat_mod.env_preflight_signature(compat_mod.parse_fused_forward_env_overrides())
+        mp.setenv("CUDNN_NVFP4_FUSED_HINT", "")
+        sig_empty = compat_mod.env_preflight_signature(compat_mod.parse_fused_forward_env_overrides())
+        mp.setenv("CUDNN_NVFP4_FUSED_HINT", "7")
+        mp.setenv("CUDNN_NVFP4_FUSED_RING_BLOCKS", "4")
+        sig_num = compat_mod.env_preflight_signature(compat_mod.parse_fused_forward_env_overrides())
+        assert sig_unset != sig_empty and sig_empty != sig_num and sig_unset != sig_num
 
     # Malformed env override must fail inside preflight before collectives
     with monkeypatch.context() as mp:

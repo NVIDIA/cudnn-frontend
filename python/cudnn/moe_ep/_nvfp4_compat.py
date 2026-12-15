@@ -56,12 +56,30 @@ def parse_fused_forward_env_overrides(default_gather_clusters: int | None = None
     if dedup_raw not in ("0", "1", "true", "false", "on", "off", ""):
         raise ValueError(f"invalid CUDNN_NVFP4_FUSED_COMBINE_DEDUP={dedup_raw!r}")
     hint_raw = os.environ.get("CUDNN_NVFP4_FUSED_HINT")
-    hint = None if (hint_raw is None or hint_raw.strip() == "") else int(hint_raw)
+    if hint_raw is None:
+        hint_mode: tuple[str, int | None] = ("unset", None)
+    elif hint_raw.strip() == "":
+        hint_mode = ("empty", None)
+    else:
+        hint_mode = ("value", int(hint_raw))
     ring_raw = os.environ.get("CUDNN_NVFP4_FUSED_RING_BLOCKS")
     ring_blocks = int(default_ring_slots) if ring_raw is None else int(ring_raw)
     return {
         "gather_clusters": gather_clusters,
         "combine_dedup": dedup_raw in ("1", "true", "on"),
-        "hint": hint,
+        "hint_mode": hint_mode,
+        "hint": hint_mode[1],
         "ring_blocks": ring_blocks,
     }
+
+
+def env_preflight_signature(env_cfg: dict[str, object] | None) -> tuple[object, ...] | None:
+    """Return a canonical 4-setting tuple for collective EP preflight comparison."""
+    if env_cfg is None:
+        return None
+    return (
+        env_cfg["gather_clusters"],
+        env_cfg["combine_dedup"],
+        env_cfg["hint_mode"],
+        env_cfg["ring_blocks"],
+    )
