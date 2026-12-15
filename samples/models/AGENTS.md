@@ -326,7 +326,8 @@ does not hold is printed as not known and ignored, so a new name for one of them
       prompt by the route, in the recorded parts, launched from Python: the checks' own replay and the reference
       stack's, the traced pass in front of its window and, of a replayed run, on the run's own state in front of its
       replayed steps. A reader of `record` that assumes it starts at position 0 refuses such a session by name
-      (`tie_out.Stream.of`).
+      (`tie_out.Stream.of`, `perf.run`). The run's own checks feed both sides by the route, so they hold no pass
+      against decode steps and say so under `tokens`: `tie_out.prompt_checks` does.
     - Detector: `test/python/misc/test_model_samples_prompt.py` holds a pass against decode steps byte for byte on
       the reference stack -- around a page border, at the largest pass, in several parts and in two calls, on both
       cache layouts -- and one wrong loop per line of `tie_out.prompt_checks`; the GPU test holds the same lines on

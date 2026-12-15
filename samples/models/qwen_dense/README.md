@@ -2134,8 +2134,11 @@ from Python -- in its own replay and in the reference stack's, whose session is 
 row of every part with the steps: the first new token is part of `replay` (of a replayed run: the steps behind the prompt
 are launched again from Python behind it, and the `recorded step` line names their positions). The traced pass feeds the
 prompt the same way in front of its window; the kernels of the prompt's passes are not observed, and the run says so
-beside its kernel verdict. `tie_out.prompt_checks(session, decode, prompts)` holds a session of the route against a
-session that feeds decode steps, on one load, one line per item of the table above:
+beside its kernel verdict. Both sides of these checks ran the same passes, so they do **not** hold a pass against decode
+steps -- a pass that is wrong is wrong alike on both -- and a line under `tokens` says so.
+
+`tie_out.prompt_checks(session, decode, prompts)` is the comparison that does: it holds a session of the route against
+a session that feeds decode steps, on one load, one line per item of the table above:
 
 ```
 prompt passes against decode steps (16 sequences, a prompt of 65 tokens fed as 64 tokens + 1 decode step; 2 layers)
@@ -2160,7 +2163,8 @@ the prompt; one whose record is shorter (`record_steps`) is refused by name.
 **What is refused**, each by a `ValueError` that names it, in front of the first block call: more than sixteen sequences;
 a session with draft tokens (the drafter's cache of a prompt is filled behind every decode step of it); a session of
 several tokens per sequence; a pass of fewer than two tokens, of more than 1,024 rows, or behind a verify step; a
-prompt behind the first step; a token stream of such a run (`tie_out.Stream.of`: its record starts behind the prompt).
+prompt behind the first step; a token stream of such a run and the performance mode on such a session
+(`tie_out.Stream.of`, `perf.run`: its record starts behind the prompt).
 
 **What is not here.** A kernel under any block of a pass. A flag of the program for the route, a time to first token
 of record, the performance mode on the route. The block check of a pass and the kernel check of its launches: both

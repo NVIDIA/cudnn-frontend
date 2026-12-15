@@ -2409,6 +2409,7 @@ def test_decode_steps_behind_a_prompt_pass_on_the_native_stack_pass_the_checks_o
     if recorded[0].startswith("  recorded step  "):  # the step was recorded and replayed: the recomputation stands behind the prompt
         assert "the replayed steps at positions 65-76 (behind a prompt of 65 tokens fed in prompt passes, 12 steps that feed on their own token" in recorded[0]
     assert sum(line.startswith("  tokens  ") and line.endswith("    PASS") for line in lines) == 1
+    assert sum(line.startswith("    the prompt's passes: fed again by the route ") and "a pass is not held to decode steps here" in line for line in lines) == 1
     assert "    the prompt's passes: 65 tokens fed as 64 tokens + 1 decode step in front of the traced window, their kernels not observed" in lines
     first, compared = _prompt_lines(out)
     assert first == "prompt passes against decode steps (16 sequences, a prompt of 65 tokens fed as 64 tokens + 1 decode step; 2 layers)"

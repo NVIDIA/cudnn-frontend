@@ -790,8 +790,10 @@ def test_the_checks_of_a_run_feed_its_prompt_by_its_route(monkeypatch):
     the prompt, so every replay of the checks -- the session's own and the reference stack's -- first feeds the kept
     prompt again by the route, in the parts the run fed it in and launched from Python, and the steps then stand on
     what that leaves.  ``replay`` holds the row of every part with the steps: the logits and the ids behind it, the
-    first new token among them.  The first line names the prompt and its parts.  A replay that leaves the prompt
-    out, and a row of a part that is not what the replay computes, each fail ``replay``."""
+    first new token among them.  The first line names the prompt and its parts, and a line under ``tokens`` says what
+    the two lines above it did not look at.  ``prompt_tokens`` is not read: the prompt is the one the session kept,
+    and a judged position is a step behind it, printed with the position it stands at.  A replay that leaves the
+    prompt out, and a row of a part that is not what the replay computes, each fail ``replay``."""
     from model_samples import loop, tie_out
 
     session, prompts = _run()
@@ -807,6 +809,16 @@ def test_the_checks_of_a_run_feed_its_prompt_by_its_route(monkeypatch):
     assert [(parts, python) for _, parts, python in fed] == [([(0, 70)], True)] * 2, "the session's replay and the reference stack's, each by the route"
     assert fed[0][0] is session and fed[1][0] is not session and fed[1][0].prefill_route == ROUTE and fed[1][0].stack == "reference"
     assert (session.state.position, session.record.count, session.prompt_record.count) == (0, 0, 0), "the checks leave the session reset"
+    assert checks.lines.index(f"    {tie_out.PASSES_NOT_HELD}") == [line[:10] for line in checks.lines].index("  tokens  ") + 1
+    assert tie_out.PASSES_NOT_HELD.startswith("the prompt's passes: fed again by the route in the replay and by the reference stack, so a pass is not held")
+    # judged positions are steps behind the prompt; what the caller says of the prompt's length is not read
+    session, _ = _run()
+    judged = tie_out.run_checks(session, prompt_tokens=3, positions=(0, 5))
+    assert judged.ok and judged.positions == (0, 5), judged.text()
+    assert judged.lines[0] == (
+        "checks (2 sequences, 6 steps replayed: 6 decode; blocks judged at steps 0, 5 behind the prompt (positions 70, 75); tokens on the first 6 steps; "
+        "behind a prompt of 70 tokens fed as 70 tokens)"
+    )
 
     # a replay of the checks that leaves the prompt out: the steps then stand on a zero state
     session, _ = _run()
@@ -827,6 +839,35 @@ def test_the_checks_of_a_run_feed_its_prompt_by_its_route(monkeypatch):
     session, _ = _run()
     with pytest.raises(ValueError, match="the record of a session on route prompt-pass holds the steps behind its prompt alone"):
         tie_out.Stream.of(session)
+
+
+def test_the_checks_of_a_run_do_not_hold_a_pass_against_decode_steps(monkeypatch):
+    """What ``tie_out.run_checks`` cannot see on a run whose prompt was fed in passes, pinned as that: its replay and the
+    reference stack's both feed the prompt by the route, so a pass that leaves something wrong -- here the recurrent
+    states not handed over -- is wrong alike on both sides and every line of the run's checks holds.  The comparison
+    of the two routes is what holds a pass against decode steps, and it fails on the line of that item."""
+    from model_samples import tie_out
+    from model_samples.qwen_dense import QwenDense
+
+    spoil, failing = WRONG_LOOPS["the recurrent state is not handed over"]
+    prompt_pass = QwenDense.prompt_pass
+
+    def wrong(self, call, weights, state, ids, tokens):
+        before = [tuple(t.clone() for t in layer.tensors()) for layer in state.layers]
+        out = prompt_pass(self, call, weights, state, ids, tokens)
+        spoil(state, before)
+        return out
+
+    monkeypatch.setattr(QwenDense, "prompt_pass", wrong)
+    decode, session = _pair(2, 80)
+    prompts = _prompts(2, 70)
+    ids = session.prefill(prompts)
+    for _ in range(6):
+        ids = session.step(ids)
+    own = tie_out.run_checks(session, prompt_tokens=70)
+    assert own.ok and f"    {tie_out.PASSES_NOT_HELD}" in own.lines, own.text()
+    against = tie_out.prompt_checks(session, decode, prompts)
+    assert not against.ok and [name for name, verdict in _verdicts(against).items() if verdict == "FAIL"] == [failing], against.text()
 
 
 def test_a_traced_pass_feeds_the_prompt_by_the_route(monkeypatch):

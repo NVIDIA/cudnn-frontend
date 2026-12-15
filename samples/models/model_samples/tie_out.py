@@ -947,6 +947,13 @@ def _verdict(ok: bool) -> str:
 DEFERRED = "DEFERRED"
 
 
+#: under ``replay`` and ``tokens`` of a run whose prompt was fed in prompt passes: what those two lines did not look at
+PASSES_NOT_HELD = (
+    "the prompt's passes: fed again by the route in the replay and by the reference stack, so a pass is not held to decode steps here "
+    "(tie_out.prompt_checks holds it)"
+)
+
+
 def positions_text(positions: Sequence[int]) -> str:
     """Step positions as a run prints them: in ascending order, three or more consecutive ones as ``first-last``
     (``0-15, 63, 64, 312, 313``)."""
@@ -1161,7 +1168,15 @@ def run_checks(
 
     **With a drafter** the replay runs the drafter's passes again -- over the prompt, and in front of every verify step,
     which is fed the recorded window -- and ``replay`` holds the drafter's proposals of every recorded step beside the
-    ids and logits.  The reference sessions have no drafter: they are fed the recorded windows."""
+    ids and logits.  The reference sessions have no drafter: they are fed the recorded windows.
+
+    **A session that fed its prompt in prompt passes** (route ``prompt-pass``) records the steps behind its prompt alone:
+    ``max_steps``, ``positions`` and ``reach`` count those steps from 0, and ``prompt_tokens`` is not read -- the prompt
+    is the one the session kept.  Every replay first feeds that prompt again by the route, in the parts the run fed
+    it in and launched from Python: the session's own, and the reference stack's, whose session is built on the
+    same route.  ``replay`` and ``tokens`` cover the row of every part with the steps.  Both sides then ran the same
+    passes, so these checks do NOT hold a pass against decode steps -- a pass that is wrong is wrong alike on both
+    -- and a line under ``tokens`` says so; :func:`prompt_checks` is the comparison that does."""
     if kernels is None:
         kernels = session.check_kernels
     elif not kernels and session.stack in getattr(session.model, "checked_stacks", ()):
@@ -1191,7 +1206,7 @@ def run_checks(
     with_prompt = drafted or routed  # the session keeps its prompt, and rows of what it was fed as
     prompt = session.prompt_record.prompt if with_prompt else None
     parts = list(session.prompt_record.parts) if routed else []
-    if routed:
+    if routed:  # no step of its record is a prompt token
         prompt_tokens = 0
     fed = 0 if prompt is None else int(prompt.shape[1])
     judged_prompt = fed if max_prompt_steps is None else min(fed, max_prompt_steps)
@@ -1333,7 +1348,13 @@ def run_checks(
         lines[0] = lines[0][:-1] + f"; behind a prompt of {fed} decode steps{some})"
         taps = [("the prompt's decode steps: ", prompt_tap), ("the verify steps: ", tap)]
     if routed:  # the steps are those behind the prompt; the prompt was fed again by its route, and its parts' rows are in ``replay``
-        lines[0] = lines[0][:-1].replace(": 0 prompt + ", ": ") + f"; behind a prompt of {fed} tokens fed as {parts_text(parts)})"
+        said = f"{'the first ' if steps < main.count else ''}{steps} steps: {steps} decode"
+        if judged_at is not None:  # a judged position is a step of the record: the position of the sequence it stands at is said beside it
+            said = (
+                f"{last} steps replayed: {last} decode; blocks judged at steps {positions_text(judged_at)} behind the prompt (positions "
+                f"{positions_text([fed + step for step in judged_at])}); tokens on the first {steps} steps"
+            )
+        lines = [f"checks ({session.sequences} sequence{'s' if session.sequences > 1 else ''}, {said}; behind a prompt of {fed} tokens fed as {parts_text(parts)})"]
     what = "ids and logits" if proposals is None else "ids, logits and the drafter's proposals"
     tail_ok = True
     if replays:  # the record came out of replays: the line says what it holds, and the step's own tail stands under it
@@ -1351,6 +1372,8 @@ def run_checks(
         held, count, block_lines = _block_lines(each, session.reference_precision, what)
         blocks_ok, judged, lines = blocks_ok and held, judged + count, lines + block_lines
     lines.append(f"  tokens            {tokens_text}    {'REPORTED' if band_units is None and tokens_ok else _verdict(tokens_ok)}")
+    if routed:  # what the two lines above did not look at, said beside their verdicts
+        lines.append(f"    {PASSES_NOT_HELD}")
     batch_ok = True
     if session.sequences > 1:
         for what, each in taps:
