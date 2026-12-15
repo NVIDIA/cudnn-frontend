@@ -1,5 +1,9 @@
 -- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+-- SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 -- SPDX-License-Identifier: Apache-2.0
+--
+-- Adapted from FlashInfer's flashinfer/batch_invariant/lean/Axioms.lean (26075a1331ff), via
+-- test/python/quantize/batch_invariant/lean/Axioms.lean.
 
 import Lean
 import BIGemm

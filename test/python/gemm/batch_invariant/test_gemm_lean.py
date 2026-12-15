@@ -28,6 +28,11 @@ def test_generated_cases_are_current():
     assert committed == lean_cases.render(), "regenerate with: python gemm/batch_invariant/lean_cases.py (from test/python)"
 
 
+@pytest.mark.L0
+def test_every_served_shape_has_a_plan_at_every_batch_size():
+    assert lean_cases.partially_declined() == []
+
+
 @pytest.mark.L1
 @pytest.mark.skipif(not os.path.exists(LAKE), reason="Lean toolchain (elan / lake) not installed")
 def test_lean_model_builds_and_keeps_the_axiom_policy():

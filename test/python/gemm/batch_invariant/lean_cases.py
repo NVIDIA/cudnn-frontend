@@ -32,27 +32,49 @@ def _modules():
     return _formats, _heuristic, _schedule
 
 
-def plans():
-    """``(N, K, plan)`` triples, sorted and deduplicated; ``plan`` is the tuple of ``BIGemm.Plan``'s fields."""
+def _schedules():
+    """Every grid point with the schedule's result: ``(shape, m, (plan_tuple, records) or None)``; None where it declines."""
     _formats, _heuristic, _schedule = _modules()
-    out = set()
     for family in FAMILIES:
         part = _heuristic.PART_TABLE[family]
         for in_fmt in IN_FMTS:
             for widen in (False, True) if in_fmt == "tf32" else (False,):
-                for b_major in ("k", "n"):
+                # the engine takes an FP32 (TF32) weight K-major only (`engine.py`)
+                for b_major in ("k",) if in_fmt == "tf32" else ("k", "n"):
                     for n in NS:
                         for k in KS:
                             for m in MS:
+                                shape = (family, in_fmt, widen, b_major, n, k)
                                 try:
                                     g = _schedule._schedule_for_profile(m, n, k, b_major, in_fmt, 1, part, part.sm_count, part.l2_bytes, part.capacity, widen)
                                 except NotImplementedError:
+                                    yield shape, m, None
                                     continue
                                 records = [g.knobs] + _schedule.candidates_for(m, n, k, b_major, g.fmt, g.chunks, part.sm_count, g.widen == "kernel")
-                                for r in records:
-                                    kt = r.k_block or 1024 // _formats.ELEM_BITS_OF[g.fmt]
-                                    out.add((n, k, (in_fmt, family, g.fmt, g.chunks, r.cta_chunks, r.cluster_k, kt)))
+                                yield shape, m, (g, records)
+
+
+def plans():
+    """``(N, K, plan)`` triples, sorted and deduplicated; ``plan`` is the tuple of ``BIGemm.Plan``'s fields."""
+    _formats, _, _ = _modules()
+    out = set()
+    for (family, in_fmt, _, _, n, k), _, result in _schedules():
+        if result is None:
+            continue
+        g, records = result
+        for r in records:
+            kt = r.k_block or 1024 // _formats.ELEM_BITS_OF[g.fmt]
+            out.add((n, k, (in_fmt, family, g.fmt, g.chunks, r.cta_chunks, r.cluster_k, kt)))
     return sorted(out)
+
+
+def partially_declined():
+    """Shapes the schedule serves at some batch sizes of ``MS`` and declines at others: the plans above drop M, so a
+    shape that loses its decode plans would otherwise still look covered by its prefill records."""
+    served = {}
+    for shape, m, result in _schedules():
+        served.setdefault(shape, {})[m] = result is not None
+    return sorted(shape for shape, by_m in served.items() if any(by_m.values()) and not all(by_m.values()))
 
 
 def tables():
