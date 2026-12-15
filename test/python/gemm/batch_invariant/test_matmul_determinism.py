@@ -117,12 +117,18 @@ def test_batch_invariant_batch_edits_and_cuda_graph(bf16_gemm_device, n, k, out_
 
 
 @pytest.mark.parametrize(
-    "chunks,biased,out_dtype",
-    [(2, True, torch.bfloat16), (4, False, torch.float32), (8, True, torch.float32)],
-    ids=["two-bias-bf16", "four-fp32", "eight-bias-fp32"],
+    "chunks,biased,out_dtype,weight_dtype",
+    [
+        (2, True, torch.bfloat16, torch.bfloat16),
+        (4, False, torch.float32, torch.bfloat16),
+        (8, True, torch.float32, torch.bfloat16),
+        (4, False, torch.float32, torch.float32),
+    ],
+    ids=["two-bias-bf16", "four-fp32", "eight-bias-fp32", "four-tf32"],
 )
-def test_batch_invariant_cluster_fold_matches_workspace_and_cta_fold(gemm_device, monkeypatch, chunks, biased, out_dtype):
-    """The three folds of one chunk count produce the same bytes; partial M and N tiles, a single row."""
+def test_batch_invariant_cluster_fold_matches_workspace_and_cta_fold(gemm_device, monkeypatch, chunks, biased, out_dtype, weight_dtype):
+    """The three folds of one chunk count produce the same bytes; partial M and N tiles, a single row; for tf32 (BF16
+    activation widened in the kernel) also every k-tile width."""
     from cudnn.gemm.batch_invariant import _schedule
     from cudnn.gemm.batch_invariant._knobs import Knobs
 
@@ -134,6 +140,8 @@ def test_batch_invariant_cluster_fold_matches_workspace_and_cta_fold(gemm_device
     # Pin the chunk count and the placement; the schedule cache would otherwise key both placements alike.
     monkeypatch.setattr(_schedule, "_schedule_for_profile", _schedule._schedule_for_profile.__wrapped__)
     monkeypatch.setattr(_schedule, "chunks_for", lambda N, K, fmt="bf16": chunks)
+    monkeypatch.setattr(_schedule, "widen_in_kernel", lambda *shape: True)  # tf32: the converter warps' ring and k-tiles
+    w = w.to(weight_dtype)
 
     def build(rows, **fold):
         knobs = Knobs(mma_tiler_mn=(64, 32), cluster_shape_mn=(1, 1), use_2cta_instrs=False, **fold)
@@ -141,33 +149,50 @@ def test_batch_invariant_cluster_fold_matches_workspace_and_cta_fold(gemm_device
         return build_matmul(x[rows], w, bias, out_dtype)
 
     expected = assert_replays(build(slice(None)))
-    ref = x.double() @ w.double() + (bias.double() if biased else 0)
+    ref = x.double() @ _tf32(w).double() + (bias.double() if biased else 0)
     tol = 1e-4 if out_dtype == torch.float32 else 0.01
     torch.testing.assert_close(expected["out"].double(), ref, atol=tol, rtol=tol)
     assert_bitwise(assert_replays(build(slice(None), cta_chunks=True)), expected, "in-CTA fold vs workspace split")
     assert_bitwise(assert_replays(build(slice(None), cluster_k=chunks)), expected, "in-cluster fold vs workspace split")
     assert_bitwise(build(slice(29, 30), cluster_k=chunks)(), {"out": expected["out"][29:30]}, "in-cluster fold, one row")
+    if weight_dtype == torch.float32:
+        # the wider k-tiles: the same fold, and the one-row operand on the box-row A ring
+        for k_block in (64, 128):
+            assert_bitwise(assert_replays(build(slice(None), k_block=k_block)), expected, f"k-tile {k_block} vs 32")
+            assert_bitwise(build(slice(29, 30), cluster_k=chunks, k_block=k_block)(), {"out": expected["out"][29:30]}, f"k-tile {k_block}, one row")
 
 
 @pytest.mark.gpu_exclusive
 @pytest.mark.xdist_group(name="gpu_exclusive")
-def test_batch_invariant_matmul_pipeline_refill(gemm_device):
+@pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32], ids=["bf16", "tf32"])
+def test_batch_invariant_matmul_pipeline_refill(gemm_device, monkeypatch, weight_dtype):
+    """tf32: the converter warps read each landed BF16 stage before the TMA refills it."""
+    from cudnn.gemm.batch_invariant import _schedule
     from cudnn.gemm.batch_invariant._schedule import select_schedule
     from warm_stress import StressCase, assert_warm_stress, stress_validation
 
     m, n, k = 2048, 2048, 2048
-    schedule = select_schedule(m, n, k, "n", gemm_device.index)
+    widened = weight_dtype == torch.float32
+    if widened:
+        monkeypatch.setattr(_schedule, "_schedule_for_profile", _schedule._schedule_for_profile.__wrapped__)
+        monkeypatch.setattr(_schedule, "widen_in_kernel", lambda *shape: True)
+    schedule = select_schedule(m, n, k, "k" if widened else "n", gemm_device.index, in_fmt="tf32" if widened else "bf16", widen_a=widened)
     rng = torch.Generator().manual_seed(83)
-    a, b = [torch.randint(-4, 5, shape, generator=rng).to(device=gemm_device, dtype=torch.bfloat16) for shape in ((m, k), (k, n))]
-    run = build_matmul(a, b)
-    out = torch.empty((m, n), dtype=torch.bfloat16, device=gemm_device)
-    expected = (a.double() @ b.double()).bfloat16()
+    a = torch.randint(-4, 5, (m, k), generator=rng).to(device=gemm_device, dtype=torch.bfloat16)
+    # tf32 takes a K-major (N, K) weight
+    b = torch.randint(-4, 5, (n, k), generator=rng).to(device=gemm_device, dtype=weight_dtype).T if widened else None
+    if not widened:
+        b = torch.randint(-4, 5, (k, n), generator=rng).to(device=gemm_device, dtype=torch.bfloat16)
+    out_dtype = torch.float32 if widened else torch.bfloat16
+    run = build_matmul(a, b, out_dtype=out_dtype)
+    out = torch.empty((m, n), dtype=out_dtype, device=gemm_device)
+    expected = (a.double() @ b.double()).to(out_dtype)
     cluster_size = schedule.knobs.cluster_m * schedule.knobs.cluster_n
-    # Even if A alone occupied all opt-in shared memory, the pipeline would wrap.
-    resident_k = torch.cuda.get_device_properties(gemm_device).shared_memory_per_block_optin // (a.element_size() * schedule.knobs.cta_tile_mn[0])
+    # Even if A alone occupied all opt-in shared memory, the pipeline would wrap (the widened A stage holds 4-byte elements).
+    resident_k = torch.cuda.get_device_properties(gemm_device).shared_memory_per_block_optin // ((4 if widened else 2) * schedule.knobs.cta_tile_mn[0])
     assert_warm_stress(
         StressCase(
-            "batch_invariant_bf16_pipeline",
+            f"batch_invariant_{'tf32' if widened else 'bf16'}_pipeline",
             lambda: run(out),
             {"out": out},
             thread_blocks=schedule.resident_clusters * cluster_size,
@@ -211,6 +236,87 @@ def test_batch_invariant_forward_golden(bf16_gemm_device, n, k):
     exact = (a.double() @ b.double() + bias.double()).float()
     assert_bitwise(assert_replays(build_matmul(a, b, bias, torch.float32), repeats=2), {"out": exact}, "fp32 output")
     assert_golden(f"batch_invariant_bf16_matmul_n{n}_k{k}_bias", {"a": a, "b": b, "bias": bias}, output, baseline_dir=Path(__file__).with_name("goldens"))
+
+
+def _tf32(t):
+    """The value the MMA reads: binary32 rounded to TF32 (10 mantissa bits), to nearest, ties to even."""
+    i = t.float().view(torch.int32).long()
+    return ((i + 0xFFF + ((i >> 13) & 1)) & ~0x1FFF).to(torch.int32).view(torch.float32)
+
+
+@pytest.mark.parametrize(
+    "n,k,a_dtype",
+    [(72, 264, torch.bfloat16), (64, 8192, torch.bfloat16), (4096, 1024, torch.float32)],
+    ids=["kfold-tail-bf16x", "router-chunks-bf16x", "lm-head-fp32x"],
+)
+def test_batch_invariant_tf32_rows_and_replays(gemm_device, n, k, a_dtype):
+    """FP32 weight read as TF32 against a BF16 or FP32 activation, FP32 output: rows of any batch are the batch's rows."""
+    rng = torch.Generator(device=gemm_device).manual_seed(3217)
+    x = torch.randn((135, k), device=gemm_device, dtype=torch.float32, generator=rng).to(a_dtype)
+    w = torch.randn((n, k), device=gemm_device, dtype=torch.float32, generator=rng) * k**-0.5
+    b = w.T
+    out = assert_replays(build_matmul(x, b, out_dtype=torch.float32))["out"]
+    torch.testing.assert_close(out.double(), _tf32(x).double() @ _tf32(b).double(), atol=1e-4, rtol=1e-4)
+    assert_bitwise(build_matmul(x, b)(), {"out": out.bfloat16()}, "bf16 output is the rounded fp32 output")
+    if a_dtype == torch.bfloat16:
+        assert_bitwise(build_matmul(x.float(), b, out_dtype=torch.float32)(), {"out": out}, "the bf16 activation widens exactly")
+    for lo, hi in ((0, 1), (1, 10), (10, 43), (43, 135)):
+        assert_bitwise(build_matmul(x[lo:hi], b, out_dtype=torch.float32)(), {"out": out[lo:hi]}, f"tokens {lo}:{hi}")
+    rows = [129, 0, 129, 134, 17]
+    assert_bitwise(build_matmul(x[rows], b, out_dtype=torch.float32)(), {"out": out[rows]}, "reorder and duplicate")
+
+
+@pytest.mark.parametrize("n,k,ms", [(2048, 1024, (32, 33)), (256, 2048, (1023, 1024))], ids=["decode-edge", "prefill-edge"])
+def test_batch_invariant_tf32_rows_across_the_widen_choice(gemm_device, n, k, ms):
+    """The BF16 activation is widened either in the GEMM or by a separate pass, chosen by M; the token counts on each side
+    of that choice give the same row bytes as the full batch."""
+    from cudnn.gemm.batch_invariant._schedule import select_schedule
+
+    placed = {select_schedule(m, n, k, "k", gemm_device.index, in_fmt="tf32", widen_a=True).widen for m in ms}
+    assert placed == {"kernel", "prepass"}, f"token counts {ms} must straddle the widen choice, got {placed}"
+    rng = torch.Generator(device=gemm_device).manual_seed(5150)
+    x = torch.randn((1100, k), device=gemm_device, dtype=torch.bfloat16, generator=rng)
+    b = (torch.randn((n, k), device=gemm_device, dtype=torch.float32, generator=rng) * k**-0.5).T
+    out = assert_replays(build_matmul(x, b, out_dtype=torch.float32))["out"]
+    torch.testing.assert_close(out.double(), x.double() @ _tf32(b).double(), atol=1e-4, rtol=1e-4)
+    for m in ms:
+        assert_bitwise(build_matmul(x[:m], b, out_dtype=torch.float32)(), {"out": out[:m]}, f"first {m} tokens")
+        assert_bitwise(build_matmul(x[1100 - m :], b, out_dtype=torch.float32)(), {"out": out[1100 - m :]}, f"last {m} tokens")
+
+
+def test_batch_invariant_tf32_rounds_weight_to_nearest(gemm_device):
+    """The MMA rounds the weight to TF32, to nearest: dyadic values exact in TF32, plus 3/4 of a TF32 ulp, read one ulp up."""
+    rng = torch.Generator().manual_seed(11)
+    a = (torch.randint(-8, 9, (5, 256), generator=rng) / 8).to(device=gemm_device, dtype=torch.bfloat16)
+    w = (torch.randint(-8, 9, (64, 256), generator=rng) / 8).to(device=gemm_device, dtype=torch.float32).T
+    dirty = w + w.abs() * 0.75 * 2.0**-10
+    assert not torch.equal(_tf32(dirty), w)
+    exact = (a.double() @ _tf32(dirty).double()).float()
+    assert_bitwise(assert_replays(build_matmul(a, dirty, out_dtype=torch.float32), repeats=2), {"out": exact})
+
+
+def test_batch_invariant_tf32_declines_n_major_weight(gemm_device):
+    x = torch.randn((4, 256), device=gemm_device, dtype=torch.bfloat16)
+    w = torch.randn((256, 64), device=gemm_device, dtype=torch.float32)
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError):
+        build_matmul(x, w, out_dtype=torch.float32)
+
+
+def test_batch_invariant_tf32_cuda_graph(gemm_device):
+    x = torch.randn((9, 1024), device=gemm_device, dtype=torch.bfloat16)
+    w = torch.randn((2048, 1024), device=gemm_device, dtype=torch.float32) * 1024**-0.5
+    run = build_matmul(x, w.T, out_dtype=torch.float32)
+    out = torch.empty((9, 2048), device=gemm_device, dtype=torch.float32)
+    expected = run()["out"]
+    run(out)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run(out)
+    out.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert_bitwise({"out": out}, {"out": expected}, "graph replay")
 
 
 @pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])

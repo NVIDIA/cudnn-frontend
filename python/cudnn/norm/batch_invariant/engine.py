@@ -215,7 +215,7 @@ def _match(graph) -> _RmsNorm:
     # A graph constant (``tensor_scalar``) has no buffer in the variant pack to read the value from.
     if eps is None or not eps.is_pass_by_value or eps.pass_by_value is not None or _DTYPES.get(eps.get_data_type()) != "fp32":
         raise NotImplementedError(f"{NAME} requires a pass-by-value FP32 epsilon bound at execute")
-    reason = ga.rowwise_axes_mismatch(facts)
+    reason = ga.rowwise_axes_mismatch(facts) or ga.quantize_coverage_mismatch(facts)
     if reason:
         raise NotImplementedError(f"{NAME}: {reason}")
     operands = {"X": facts.x_t, "Y": facts.y_t}
@@ -652,7 +652,7 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
             from .kernel import launch_grid
 
             rows = layouts["X"].rows
-            schedule = schedule_for(self.cls, rows, self.part, self.sm_count)
+            schedule = schedule_for(self.cls, rows, self.part, self.sm_count, pdl=self.op.pdl)
             spans = {what: -(-self.element_bits[what] * lay.span(self.op.hidden) // 8) for what, lay in layouts.items()}
             sf_bytes = _scale_span(rows, self.op.hidden, self.op.quant, self.op.sf_layout) if self.op.sf is not None else 0
             sf_linear_bytes = sf_numel(rows, self.op.hidden, self.op.quant.block, "linear") if self.op.sf_linear is not None else 0
@@ -872,7 +872,7 @@ class BatchInvariantRmsNormEngine(BaseEngine):
             raise NotImplementedError(reason)
         from ._schedule import select_schedule
 
-        select_schedule(op.rows, op.hidden, op.in_dtype, device, residual=op.residual, quant=op.quant, fp32_sum=op.fp32_sum)
+        select_schedule(op.rows, op.hidden, op.in_dtype, device, residual=op.residual, quant=op.quant, fp32_sum=op.fp32_sum, pdl=op.pdl)
         return op
 
     def build_plan(self, graph, plan, ctx=None):
@@ -886,9 +886,9 @@ class BatchInvariantRmsNormEngine(BaseEngine):
 
         cls = class_for(op.hidden, op.in_dtype, op.residual, op.quant, op.fp32_sum)
         part, sm_count = part_for(device, cls)
-        schedule = schedule_for(cls, op.rows, part, sm_count)
+        schedule = schedule_for(cls, op.rows, part, sm_count, pdl=op.pdl)
         overrides = bool(graph._cpp_graph_kwargs.get("is_override_shape_enabled"))
-        placements = reachable(cls, part, sm_count) if overrides else {schedule.knobs}
+        placements = reachable(cls, part, sm_count, op.pdl) if overrides else {schedule.knobs}
         kernels = {
             k: compile_config(
                 make_config(

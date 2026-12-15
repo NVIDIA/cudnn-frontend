@@ -235,7 +235,7 @@ class RoutePlanKernel:
                 mPosPad[r] = Int32(-1)
         pdl.trigger_one_wave()
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 def route_plan_kernel_name(

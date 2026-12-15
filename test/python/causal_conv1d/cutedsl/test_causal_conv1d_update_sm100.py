@@ -185,6 +185,32 @@ def test_padding_state_indices_write_zero_and_do_not_mutate_state(state_len):
 
 @pytest.mark.L0
 @torch.no_grad()
+@pytest.mark.parametrize("state_len", [3, 4], ids=["w-minus-one", "legacy-four"])
+@pytest.mark.parametrize("indices", [[0, -1], [-1, 0]], ids=["live-first", "padding-first"])
+def test_padding_row_next_to_slot_zero_matches_unpadded_call(state_len, indices):
+    # A padding row must not touch slot 0, which a live row of the same launch owns.
+    causal_conv1d_update = _load_api()
+    torch.manual_seed(11 + state_len)
+    slots, channels = 3, 515
+    live = indices.index(0)
+    x = torch.randn(2, channels, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(channels, 4, device="cuda", dtype=torch.bfloat16)
+    initial = torch.randn(slots, channels, state_len, device="cuda", dtype=torch.bfloat16)
+
+    unpadded_state = initial.clone()
+    unpadded_output = causal_conv1d_update(
+        x[live : live + 1].clone(), unpadded_state, weight, activation="silu", conv_state_indices=torch.tensor([0], device="cuda", dtype=torch.int32)
+    )
+    padded_state = initial.clone()
+    padded_output = causal_conv1d_update(x, padded_state, weight, activation="silu", conv_state_indices=torch.tensor(indices, device="cuda", dtype=torch.int32))
+
+    _assert_state_bits_equal(padded_state, unpadded_state)
+    _assert_state_bits_equal(padded_output[live : live + 1], unpadded_output)
+    assert torch.equal(padded_output[1 - live], torch.zeros_like(padded_output[1 - live]))
+
+
+@pytest.mark.L0
+@torch.no_grad()
 def test_channel_fast_wminus1_state_matches_next_causal_output():
     causal_conv1d_update = _load_api()
     torch.manual_seed(7)
