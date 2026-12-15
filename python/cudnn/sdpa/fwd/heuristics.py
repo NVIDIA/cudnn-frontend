@@ -3200,6 +3200,10 @@ def _sm100_fp8_window_unsplit(caps: Capabilities, facts, tile_m, tile_n, cga, pa
 
 # CTAs of the cc 10.0 D128 FP8 swap-AB decode body resident per SM, the count its split choice is costed with.
 SM100_FP8_SWAP_AB_RESIDENT_CTAS = 2
+# A packed single-token decode of at most this many (KV-head group, batch) units, over a cache of at most this many keys, takes
+# the decode-tile model's split count when that count is higher than the shared model's.
+SM100_FP8_SWAP_AB_SMALL_LAUNCH_UNITS = 8
+SM100_FP8_SWAP_AB_SMALL_LAUNCH_MAX_KV = 16384
 
 
 def _sm100_fp8_swap_ab_split(caps: Capabilities, facts, cga: Optional[int], pack_g: int) -> bool:
@@ -3705,6 +3709,32 @@ def _split_points(
         )
 
     split = _sm80_d256_decode_split_choice(facts, tile_m, tile_n, pack_g, sm_count) if _sm80_d256_decode_split(caps, facts, tile_m) else _choose(physical=True)
+    if (
+        facts.has_paged_kv
+        and facts.s_q == 1
+        and (facts.d_qk, facts.d_v) == (128, 128)
+        # a top-left diagonal or band (causal or widened right bound) walks only its first keys, not the cache
+        and (facts.bottom_right or not (facts.causal or facts.right_band_widening))
+        and facts.window_left is None
+        and not facts.has_sink
+        and swap_pack_g * facts.h_kv == facts.h_q
+        and facts.b * facts.h_kv <= SM100_FP8_SWAP_AB_SMALL_LAUNCH_UNITS
+        and facts.s_kv <= SM100_FP8_SWAP_AB_SMALL_LAUNCH_MAX_KV
+        and _sm100_fp8_swap_ab_split(caps, facts, cga, pack_g)
+    ):
+        # One-sided: such a launch leaves most SMs idle and the shared wave model under-splits it; on B200 every raise to the
+        # decode-tile model's count timed faster, while its lower counts on larger launches timed slower.
+        geometry = dict(
+            units=facts.b * facts.h_kv,
+            kv_tiles=_ceil_div(facts.s_kv, 128),
+            sm_count=sm_count,
+            q_tile=16,
+            device_cc=decode_tile_line_cc(caps),
+            combine_grid=(int(facts.b), int(facts.h_q), int(facts.s_q)),
+            stream_bytes=facts.d_v / 256,
+        )
+        tile_split = choose_decode_tile_split_kv(**geometry, launch_cost=0.0 if facts.cuda_graph_replay else decode_tile_split_launch_cost(caps))
+        split = max(split, tile_split)
     if _sm90_paged_thd_split(caps, facts) and facts.s_q <= SM90_PAGED_THD_DECODE_MAX_S_Q:
         # SM90 THD-Q decode / MTP whose unsplit launch already fills this many waves ran fastest unsplit on every timed row.
         launch = _split_launch(caps, facts, tile_m, tile_n, cga, pack_g)
