@@ -50,13 +50,16 @@ def _fake(dtype, n, k):
     return make_fake_compact_tensor(dtype, shape, stride_order=(4, 3, 2, 1, 0), assumed_align=16)
 
 
-def _compile(dtype, tile: ConvTileConfig, epilogue: str, *, beta: bool, separate_source: bool = False):
-    """Compile with runtime alpha, and runtime beta when ``beta`` is set."""
+def _compile(dtype, tile: ConvTileConfig, epilogue: str, *, beta: bool, separate_source: bool = False, channel_tail: bool = False):
+    """Compile with runtime alpha, and runtime beta when ``beta`` is set.
+
+    ``channel_tail`` admits any C with 16-byte rows instead of whole channel tiles.
+    """
     device, gpu_arch = build_target()
     with device_context(device):
         kernel = conv._FpropKernel(cutlass.Float32, tile)
         fake_n, fake_k = cute.sym_int(), cute.sym_int(divisibility=128 // dtype.width)
-        fake_c = cute.sym_int(divisibility=tile.cta_tile_k(dtype.width))
+        fake_c = cute.sym_int(divisibility=128 // dtype.width if channel_tail else tile.cta_tile_k(dtype.width))
         image = make_fake_compact_tensor(
             dtype, (fake_n, cute.sym_int(), cute.sym_int(), cute.sym_int(), fake_c), stride_order=(4, 3, 2, 1, 0), assumed_align=16
         )
@@ -197,8 +200,20 @@ def test_frost_conv_beta_zero_matches_kernel_without_beta(tile_name: str) -> Non
     assert torch.equal(with_beta, without_beta)
 
 
-@pytest.mark.host_only(100)
-def test_frost_conv_beta_refuses_the_fp8_simt_epilogue() -> None:
-    """A 64-row single-CTA tile with an 8-bit output stores through FP8 SIMT, which has no beta path."""
-    with pytest.raises(ValueError, match="swizzled or stmatrix epilogue"):
-        _compile(cutlass.Float8E4M3FN, ConvTileConfig(64, 128, 128, 1), "identity", beta=True)
+def test_frost_conv_beta_fp8_simt_epilogue_adds_previous_output() -> None:
+    """A 64-row single-CTA tile with an 8-bit output stores through the SIMT epilogue.
+
+    Each thread reads the 32 source channels it stores. FP8 rows are 16 bytes,
+    so K = 80 (a partial N tile) replaces K = 72, and C = 64 is a partial
+    128-channel tile.
+    """
+    torch_dtype, dtype = torch.float8_e4m3fn, cutlass.Float8E4M3FN
+    compiled = _compile(dtype, ConvTileConfig(64, 128, 128, 1), "relu", beta=True, channel_tail=True)
+    k = 80
+    output_shape = (_BATCH, k, *_OUTPUT_SPATIAL)
+    image = make_input((_BATCH, _CHANNELS, *_SPATIAL), torch_dtype, seed=2468)
+    weight = make_input((k, _CHANNELS, *_FILTER), torch_dtype, seed=1357)
+    source = make_input(output_shape, torch_dtype, seed=8642)
+    for beta in (1.0, -0.5):
+        output = _run(compiled, image, weight, source.clone(), cutlass.Float32(_ALPHA), cutlass.Float32(beta))
+        _assert_matches(output, _reference(image, weight, source, beta, "relu"))

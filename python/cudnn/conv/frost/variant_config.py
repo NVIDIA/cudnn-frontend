@@ -30,6 +30,9 @@ _DTYPE_INFO: dict[str, tuple[int, str, str]] = {
     "float8_e4m3fn": (8, "fp8_e4m3", "f8E4M3FN"),
     "float8_e5m2": (8, "fp8_e5m2", "f8E5M2"),
     "float4_e2m1fn_x2": (4, "fp4", "f4E2M1FN"),
+    # Signed INT8 operands and output; INT32 is the INT8 accumulator.
+    "int8": (8, "s8", "i8"),
+    "int32": (32, "s32", "i32"),
 }
 
 _DTYPE_ALIASES: dict[str, str] = {
@@ -52,6 +55,12 @@ _DTYPE_ALIASES: dict[str, str] = {
     "fp4": "float4_e2m1fn_x2",
     "e2m1": "float4_e2m1fn_x2",
     "float4_e2m1fn_x2": "float4_e2m1fn_x2",
+    "s8": "int8",
+    "i8": "int8",
+    "int8": "int8",
+    "s32": "int32",
+    "i32": "int32",
+    "int32": "int32",
 }
 
 _SMEM_CAPACITY_BY_ARCH: dict[str, int] = {

@@ -161,6 +161,21 @@ def test_conv_variant_config_fp16_accumulator_symbol() -> None:
 
 
 @pytest.mark.L0
+def test_conv_variant_config_int8_symbol_and_mma_shape() -> None:
+    """INT8 accumulates in INT32: the symbol names it, and one MMA covers 32 INT8 channels (32 bytes of K)."""
+    tile = ConvTileConfig(64, 64, 128, 1)
+    cfg = ConvVariantConfig(tile=tile, ab_dtype="s8", acc_dtype="s32", epilogue="relu")
+    assert (cfg.ab_dtype, cfg.c_dtype, cfg.acc_dtype) == ("int8", "int8", "int32")
+    assert (cfg.mlir_ab_dtype, cfg.mlir_acc_dtype) == ("i8", "i32")
+    assert cfg.k == 128
+    assert cfg.mma_inst_shape_mnk == (64, 64, 32)
+    assert cfg.symbol == "frost_conv_fprop_s8_64x64x128_1cta_relu_accs32"
+    tail = ConvVariantConfig(tile=tile, ab_dtype="int8", acc_dtype="int32", epilogue="relu", channel_tail=True)
+    assert tail.channel_divisibility == 16
+    assert tail.symbol == "frost_conv_fprop_s8_64x64x128_1cta_relu_accs32_ctail"
+
+
+@pytest.mark.L0
 def test_fprop_engine_knobs_round_trip_and_plan_routing(monkeypatch) -> None:
     from types import SimpleNamespace
     from cudnn.conv.frost.fprop_engine import FrostConvFpropEngine
@@ -212,11 +227,15 @@ def test_variant_config_stages_and_smem_match_fprop_template() -> None:
     from cudnn.conv.frost.templates.sm100_common import _select_epi_datapath
 
     smem_cap = cutlass.memory.get_smem_capacity_in_bytes("sm_100")
-    for dtype_name, cutlass_dtype in (("bf16", cutlass.BFloat16), ("fp16", cutlass.Float16)):
+    for dtype_name, cutlass_dtype, acc_name, acc_dtype in (
+        ("bf16", cutlass.BFloat16, "fp32", cutlass.Float32),
+        ("fp16", cutlass.Float16, "fp32", cutlass.Float32),
+        ("s8", cutlass.Int8, "s32", cutlass.Int32),
+    ):
         for m, n, group in itertools.product((64, 128), (64, 128, 256), (1, 2)):
             tile = ConvTileConfig(m, n, 128, group)
-            cfg = ConvVariantConfig(tile=tile, ab_dtype=dtype_name, epilogue="identity")
-            setup = conv._PersistentConvSetup(cutlass.Float32, tile)
+            cfg = ConvVariantConfig(tile=tile, ab_dtype=dtype_name, acc_dtype=acc_name, epilogue="identity")
+            setup = conv._PersistentConvSetup(acc_dtype, tile)
             exp_acc, exp_ab, exp_c = setup._stage_counts(cutlass_dtype, cutlass_dtype, smem_cap)
             epi = _select_epi_datapath(m, tile.use_2cta_instrs, cutlass_dtype)
             k_tile = tile.cta_tile_k(cutlass_dtype.width)

@@ -28,6 +28,8 @@ def _mma_kind_for_dtype(ab_dtype: Type[Numeric]) -> "prims.Tcgen05MMAKind":
         return prims.Tcgen05MMAKind.TF32
     if ab_dtype in {cutlass.Float8E4M3FN, cutlass.Float8E5M2}:
         return prims.Tcgen05MMAKind.F8F6F4
+    if ab_dtype is cutlass.Int8:
+        return prims.Tcgen05MMAKind.INT8
     raise TypeError(f"Unsupported tcgen05 MMA dtype: {ab_dtype!r}")
 
 
@@ -85,7 +87,7 @@ class _EpiDatapath:
 
     store_kind selects the SMEM store path:
       - "stmatrix"  : M==64, 1cta, width>=16  -> stmatrix (16x256b/16x128b LDTM)
-      - "fp8_simt"  : M==64, 1cta, width==8   -> SIMT store_swizzled (16x32bx2)
+      - "fp8_simt"  : M==64, 1cta, width==8 (FP8 or INT8) -> SIMT store_swizzled (16x32bx2)
       - "swizzled"  : everything else (cfgA M==128, cfgC M==64+2cta) -> 32x32b
     """
 
