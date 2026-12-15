@@ -214,7 +214,7 @@ def _fprop_gather_loop(
         elif tile + 1 < tiles:
             state = _fprop_gather(k_desc, k_contiguous_desc, storage, bars, state, tile + 1, query, head, ids, first, last, count, low, high, total, kv_stages)
         state = _fprop_gather(v_desc, v_contiguous_desc, storage, bars, state, tile, query, head, ids, first, last, count, low, high, total, kv_stages)
-    for stage in cutlass.range_constexpr(kv_stages):
+    for _ in cutlass.range_constexpr(kv_stages):
         bars.kv_empty[state.idx].wait(state.phase ^ 1)
         state = advance(state, kv_stages)
 

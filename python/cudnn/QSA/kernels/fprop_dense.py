@@ -214,7 +214,7 @@ def frost_qsa_fprop_dense(
             q_mma_desc = q_smem.desc()
             bars.q_full.wait(0)
             k_state, s_state = PipelineState.start(), PipelineState.start()
-            for s in cutlass.range(n_tiles, unroll=1):
+            for _ in cutlass.range(n_tiles, unroll=1):
                 bars.k_full[k_state.idx].wait(k_state.phase)
                 bars.s_empty[s_state.idx].wait(s_state.phase ^ 1)
                 nvvm.tcgen05_fence(nvvm.Tcgen05Fence.AFTER_THREAD_SYNC)
