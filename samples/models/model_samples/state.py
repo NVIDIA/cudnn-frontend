@@ -336,7 +336,7 @@ class PassRows:
         if tokens < 1 or position < 0 or position + tokens > held:
             raise IndexError(f"a pass of {tokens} tokens from position {position} is not inside the {held} positions the tables hold, from 0")
         window = slice(first, first + sequences)
-        lengths = None if single.lengths is None else single.lengths[position + tokens - 1, :sequences]
+        lengths = None if single.lengths is None else single.lengths[position + tokens - 1, window]
         blocks = None if single.blocks is None else single.blocks[window]
         steps = slice(position, position + tokens)
         return cls(single, position, tokens, first, sequences, single.positions[steps, 0, window].t(), single.slots[steps, window].t(), lengths, blocks)
