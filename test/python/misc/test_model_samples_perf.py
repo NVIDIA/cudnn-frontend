@@ -585,31 +585,81 @@ def _line(lines, start):
     return next(line for line in lines if line.startswith(start))
 
 
-def test_a_session_that_feeds_its_prompt_in_passes_is_refused(monkeypatch, tmp_path):
-    """The mode reads the record of a request from its first token and prints that the prompt goes through the decode step.
-    The record of a session on route ``prompt-pass`` starts behind its prompt: the mode refuses it by the route's
-    name, in front of the first request -- no step runs, nothing is said, no file is written."""
-    from model_samples import perf
+def test_the_mode_on_route_prompt_pass_times_the_route_and_holds_its_passes(monkeypatch, capsys, tmp_path):
+    """``main()`` with ``--perf --prompt-route prompt-pass`` on the CPU, the seeded tiny model on the stand-ins.  Every request
+    of the mode feeds its prompt in prompt passes; the record of the session holds the steps behind the prompt, so the
+    judged positions are timed positions; behind the checks the run holds its passes against decode steps of the
+    reference stack; the screen and the file name the route, the parts and what serves a pass -- from the plan of the
+    pass -- and the run's class is ``orientation`` with the reason of the route.  A pass that leaves one thing wrong
+    ends the run at the pass check: ``[00] FAIL``, nothing timed, no file."""
+    from model_samples.qwen_dense import QwenDense
 
-    events, said = [], []
-    session, text = _session(monkeypatch, events)
-    monkeypatch.setattr(session, "prefill_route", "prompt-pass")
-    with pytest.raises(ValueError, match="prompt-pass"):
-        perf.run(
-            session,
-            text,
-            lambda: [text.encode("ab0xy")],
-            perf.Protocol(2, 6, 2),
-            lambda *lines_said, flush=False: said.extend(lines_said),
-            name="tiny model, reduced model",
-            facts=None,
-            environment=None,
-            sink=_Sink(),
-            report=str(tmp_path / "report.json"),
-            verdict=lambda passed, judged, unobserved: "PASS" if passed else "FAIL",
-            real=False,
-        )
-    assert events == [] and said == [] and not (tmp_path / "report.json").exists()
+    calls, prompt_pass = [], QwenDense.prompt_pass
+
+    def counted(self, call, weights, state, ids, tokens):
+        calls.append(tokens)
+        return prompt_pass(self, call, weights, state, ids, tokens)
+
+    monkeypatch.setattr(QwenDense, "prompt_pass", counted)
+    events = []
+    sample = _sample_on_the_cpu(monkeypatch, events)
+    monkeypatch.chdir(tmp_path)
+    capsys.readouterr()
+    arguments = ["--perf", "--prompt-route", "prompt-pass", "--perf-steps", "6", "--perf-requests", "2", "--perf-warmup", "2"]
+    code = sample.main([*arguments, "--perf-report", "routed.json"])
+    out, err = capsys.readouterr()
+    lines = err.splitlines()
+    assert code == 0 and lines[-1] == "[00] PASS" and out == "", err[-4000:]
+    mode = _line(lines, "[00] performance mode: at most ")
+    assert mode.startswith("[00] performance mode: at most 32 decode steps of this stack in all: ") and 5 * 6 + 2 == 32, "a pass is no decode step"
+    assert "; a prompt of 26 tokens is fed as 26 tokens in front of each (route prompt-pass: a pass is no decode step); " in mode
+    banner = _line(lines, "[00] performance mode: the checked request (")
+    assert banner.startswith(
+        "[00] performance mode: the checked request (26 prompt tokens in prompt passes (26 tokens), the first new token, 6 forced steps), "
+    )
+    assert banner.endswith("the blocks at positions 26-31, the tokens; then the pass check: the prompt's passes against decode steps of the reference stack")
+    head = "checks (1 sequence, 6 steps replayed: 6 decode; blocks judged at steps 0-5 behind the prompt (positions 26-31); tokens on the first 6 steps; "
+    assert _line(lines, "checks (1 sequence, ") == head + "behind a prompt of 26 tokens fed as 26 tokens)"
+    at = lines.index("pass check (the whole prompt of 26 tokens; the passes of stack fe-cublas against decode steps of the reference stack)")
+    assert lines[at + 1] == "prompt passes against decode steps (1 sequence, a prompt of 26 tokens fed as 26 tokens; 2 layers)"
+    assert [line.rsplit("    ", 1)[-1] for line in lines[at + 2 : at + 9]] == ["PASS"] * 7, lines[at : at + 9]
+    # the checked request, its replay by the checks and by their reference, the pass check, the warm-up, two timed, the traced request
+    assert calls == [26] * 8, "one pass of 26 tokens per request, and per side of every check that feeds the prompt by the route"
+    report = lines.index("cuDNN Frontend model sample: decode performance report")
+    screen = lines[report:]
+    record = " ".join(line.strip() for line in screen[1:4])
+    assert record.startswith("record class          orientation, not a number of record: reduced model; ") and "prompt passes on reference chains" in record
+    assert "checks      blocks against the reference at positions 26-31: PASS" in screen
+    assert "            the prompt's passes against decode steps of the reference stack: PASS" in screen
+    first = screen.index(_line(screen, "time to first token   "))
+    said = screen[first] + " " + screen[first + 1].strip()
+    assert said.startswith("time to first token   reduced model: ") and said.endswith(
+        " ms for a 26-token prompt (route prompt-pass: 26 tokens; every block of a pass is a reference chain: no prefill kernel; "
+        "not a time to first token of record)"
+    ), said
+    assert all(len(line) <= 110 for line in screen[: first + 2])
+    data = json.loads((tmp_path / "routed.json").read_text())
+    prompt = data["protocol"]["prompt"]
+    assert (prompt["tokens"], prompt["route"], prompt["parts"], prompt["pass_kernels"]) == (26, "prompt-pass", "26 tokens", [])
+    assert data["record"]["class"] == "orientation" and data["record"]["reasons"][-1] == "prompt passes on reference chains"
+    assert [judged["position"] for judged in data["checks"]["judged_positions"]] == [26, 27, 28, 29, 30, 31]
+    assert data["checks"]["passes"]["verdict"] == "PASS" and data["checks"]["passes"]["lines"][0].startswith("pass check (the whole prompt of 26 tokens; ")
+    assert (data["protocol"]["first_timed_position"], data["protocol"]["last_timed_position"], data["traced"]["first_position"]) == (26, 31, 26)
+    assert "the prompt on the run's route (decode-step: " in data["statistics"]["time_to_first_token"]["definition"]
+
+    # a pass that leaves the final-norm rows of another token: the run ends at the pass check
+    def wrong(self, call, weights, state, ids, tokens):
+        result = prompt_pass(self, call, weights, state, ids, tokens)
+        state.pass_hidden.copy_(state.pass_hidden.roll(1, dims=1))
+        return result
+
+    monkeypatch.setattr(QwenDense, "prompt_pass", wrong)
+    code = sample.main([*arguments, "--perf-report", "wrong.json"])
+    failed = capsys.readouterr().err.splitlines()
+    assert code == 1 and failed[-1] == "[00] FAIL", "\n".join(failed[-14:])
+    assert [line[2:20].strip() for line in failed if line.endswith("    FAIL")] == ["last rows"], "the line of the item, and no other"
+    assert not (tmp_path / "wrong.json").exists() and "cuDNN Frontend model sample: decode performance report" not in failed, "nothing timed, no file"
+    assert not any(line.startswith("[00] performance mode: a warm-up request") for line in failed)
 
 
 def test_no_profiler_before_the_last_timed_request(monkeypatch, tmp_path):
@@ -968,7 +1018,7 @@ def test_the_step_line_says_what_was_not_measured():
     at = lines.index(_line(lines, "step  "))
     said = lines[at] + " " + lines[at + 1].strip()
     assert said == f"step                  400.000  ms at the 51 traced positions, 58 to 108; GPU busy not measured ({cut})"
-    assert _line(lines, "time to first token   ").endswith(" ms for a 58-token prompt (58 decode steps: this sample has no prefill kernel)")
+    assert _line(lines, "time to first token   ").endswith(" ms for a 58-token prompt (58 decode steps: route decode-step, no prefill kernel)")
     assert not any("launch overhead" in line or line.startswith(("note ", "per kernel, per step (")) for line in lines)
     one = perf.screen(_gpu_side(_checkpoint_form(traced={"steps": 1, "last_position": 58}), busy=None, why=cut))
     assert _line(one, "step  ").startswith("step                  400.000  ms at the traced position, 58; GPU busy not measured (the launch records ")
@@ -2511,7 +2561,8 @@ def test_perf_main_on_cpu(monkeypatch, capsys, tmp_path):
     assert lines[named + 1] == "                      (every number, its definition, the protocol, the environment)"
     data = json.loads(written.read_text())
     assert data["checks"]["last_line"] == "[00] PASS" and data["model"]["name"] == "qwen_dense, reduced model" and data["protocol"]["stack"] == "fe-cublas"
-    assert data["protocol"]["prompt"] == {"tokens": 26, "sha256": data["protocol"]["prompt"]["sha256"], "source": "the seeded prompt"}
+    prompt = {"tokens": 26, "sha256": data["protocol"]["prompt"]["sha256"], "source": "the seeded prompt"}
+    assert data["protocol"]["prompt"] == {**prompt, "route": "decode-step", "parts": None, "pass_kernels": None} and data["checks"]["passes"] is None
     assert str(tmp_path) not in err and str(tmp_path) not in written.read_text()
     assert "[00] seeded weights: the output is not language; ids hash " in lines[-2] and lines[-3].startswith("[00] GPU memory: PyTorch peak ")
     # the same command again: a second file beside the first, or an ERROR that keeps the first (the name holds the second)

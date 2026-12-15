@@ -73,6 +73,20 @@ reaches the library.
 ``--no-capture`` launches every block of every step from Python, as the checks' own passes and the traced steps always
 are: the same kernels, the same tokens, a host round trip per block.
 
+``--prompt-route prompt-pass`` feeds a prompt in prompt passes instead of one decode step per prompt token: one pass over
+a chunk of every sequence -- up to 1,024 rows a pass, in whole pages of 64 positions -- and what is left of the prompt
+as one more pass, or as a decode step where it is one token; 1 to 16 sequences.  The default, ``decode-step``, is the
+run as it always was.  Every block of a pass is a reference chain in every stack: the route states no speed, and its
+run keeps a bf16 copy of every weight a pass multiplies on.  The checks of a run feed both of their sides by the run's
+route, so a run on this one makes one check more, the pass check (``tie_out.pass_checks``): its passes against decode
+steps of the reference stack, line by line -- the parts, the position, the recurrent states, the history, the
+attention cache, the last rows, the first new token -- byte for byte, on the whole prompt of the seeded run and on
+the first 64 prompt tokens of a checkpoint.  A line of it that fails is the run's ``[00] FAIL``, on the reference
+stack too.  ``--perf`` on the route times the same requests: the time to first token is the route's, and the report
+names the route, the parts and what serves a pass.  Not with draft tokens.
+
+    python samples/models/run.py --prompt-route prompt-pass
+
 The other stacks are for functional validation, and a run takes one only where ``--stack`` names it: they are what
 the checks compare against and how a block is told from its neighbours, launched from Python, with no step recorded and
 no speed to state.  ``--stack fe-entries`` is every cuDNN Frontend row of ``native`` with the rest on fallback rows: no
@@ -185,6 +199,8 @@ from run_options import (  # noqa: E402, F401
     DRAFT_OBJECT,
     EPILOG,
     PERF_COUNTS,
+    PROMPT_PASS,
+    PROMPT_ROUTES,
     SAMPLE_STACK,
     STACKS,
     VALIDATION_STACKS,
@@ -211,6 +227,10 @@ DRAFT_TAG = "[02]"  # of a run with draft tokens
 CHECKED_STEPS = 16  # with a checkpoint the checks cover the first steps of every prompt
 TRACED_STEPS = 32
 SELF_FED_STEPS = 8  # ... and the recomputation of a replayed run reaches this many steps behind the prompt, and the first page boundary
+#: with a checkpoint the pass check of a run on route prompt-pass holds this many prompt tokens, the first ones, fed as a prompt of their
+#: own -- a page of the attention cache; the comparison costs a decode step of the reference stack per held token.  The seeded run holds
+#: its whole prompt
+PASS_CHECKED_TOKENS = 64
 # a run with draft tokens:
 DRAFT_CHECKED_PROMPT_STEPS = 16  # with a checkpoint: the prompt steps under the block check; the others are replayed in front of the steps
 DRAFT_CHECKED_STEPS = 8  # ... and the steps of speculative decoding under it
@@ -257,22 +277,28 @@ def _perf_limit(args, request, prompt_tokens: int) -> list:
     return [] if request.max_tokens is None else [f'{request.shown}: its "{request.limit_field}": {request.max_tokens} {beside}']
 
 
-def _reach(prompt_tokens: int, page) -> int:
+def _reach(prompt_tokens: int, page, routed: bool = False) -> int:
     """How far the recomputation from Python of a replayed checkpoint run reaches, as a count of steps from position 0:
     the steps the blocks are judged on; the prompt and the first ``SELF_FED_STEPS`` steps behind it, which feed on their
     own token; and the positions on either side of the first page boundary of the attention cache (``page``: the
-    positions of a page; ``None``: a cache without pages).  A run that ends earlier is recomputed whole."""
+    positions of a page; ``None``: a cache without pages).  A run that ends earlier is recomputed whole.
+
+    ``routed``: a run on route ``prompt-pass``, whose record holds the steps behind the prompt alone.  The count is then
+    one of those steps: the judged steps, the first ``SELF_FED_STEPS``, and the steps on either side of the first page
+    boundary behind the prompt."""
+    if routed:
+        return max(CHECKED_STEPS, SELF_FED_STEPS, 0 if page is None else page - prompt_tokens % page + 2)
     return max(CHECKED_STEPS, prompt_tokens + SELF_FED_STEPS, 0 if page is None else page + 2)
 
 
-def _record_steps(real: bool, perf: bool, prompt_tokens: int = 0, page=None):
+def _record_steps(real: bool, perf: bool, prompt_tokens: int = 0, page=None, routed: bool = False):
     """The steps a session records for its checks: with a checkpoint the first steps an ordinary run checks and traces,
     and those the recomputation of a replayed run reaches (``_reach``); every step (``None``) of a seeded run and of the
     performance mode, whose checked request the checks replay whole."""
-    return max(CHECKED_STEPS, TRACED_STEPS, _reach(prompt_tokens, page)) if real and not perf else None
+    return max(CHECKED_STEPS, TRACED_STEPS, _reach(prompt_tokens, page, routed)) if real and not perf else None
 
 
-def _decode(session, text, rule, prompts, tie_out, check, checked_steps, sink=None):
+def _decode(session, text, rule, prompts, tie_out, check, checked_steps, sink=None, pass_tokens=None):
     """One prompt set: prefill, the decode loop (the one host read of a step is here), the traced pass, the report and the
     checks.  Returns ``(passed, provider blocks judged, tokens per sequence)``.  Whether the kernels are checked is the
     session's decision (``session.check_kernels``: the flag, or a stack that always checks its kernels) and is read
@@ -285,14 +311,27 @@ def _decode(session, text, rule, prompts, tie_out, check, checked_steps, sink=No
     text, and the ``text out`` line then says whether this count produced the same one.  Seeded weights give no
     language, and their text is written nowhere.  Every other line goes to standard error.
 
+    A session on route ``prompt-pass`` feeds the prompt in prompt passes, and its checks feed both of their sides by that
+    route.  Such a run makes one check more, behind them and on every stack -- the reference stack, whose plain run
+    checks nothing else, included: the pass check (``tie_out.pass_checks``), its passes against decode steps of the
+    reference stack on the whole prompt or on its first ``pass_tokens`` tokens.  Its outcome is part of ``passed``;
+    it judges no provider block -- every block of a pass is a reference chain -- and adds none to the count.
+
     Two lines say what comes next before the phases that print nothing for a while (the prompt and the decode loop; the
     checks).  They are printed outside every timed interval, and flushed, so a run through a pipe shows them too."""
     language = not getattr(text, "synthetic_text", True)
+    routed = session.prefill_route == PROMPT_PASS
+    fed = int(prompts[0].numel())
     sink = serving_options.TextSink() if sink is None else sink
     streamed = language and sink.streamed
     new_tokens = f"{rule.limit} new tokens" if rule.force_tokens is not None else f"up to {rule.limit} new tokens"
     where = sink.announced() if language else "the report and the text follow, the text is not streamed"
-    _say(f"{TAG} decoding: {int(prompts[0].numel())} prompt tokens through the decode step, then {new_tokens} and a traced pass; {where}", flush=True)
+    through = "through the decode step"
+    if routed:
+        from model_samples.loop import parts_text, prompt_chunks  # the helper layer is loaded: the session is one of its objects
+
+        through = f"in prompt passes ({parts_text(prompt_chunks(0, fed, session.pass_chunk, session.pass_model.page))})"
+    _say(f"{TAG} decoding: {fed} prompt tokens {through}, then {new_tokens} and a traced pass; {where}", flush=True)
     next_ids = session.prefill(prompts)
     tokens = session.read(next_ids)  # the first new token of every sequence
     produced = [[] for _ in prompts]
@@ -332,20 +371,31 @@ def _decode(session, text, rule, prompts, tie_out, check, checked_steps, sink=No
         _say(f"text out              sequence 0, {len(produced[0])} tokens, {ended}: {sink.reported(pieces[0] + rest)}", flush=True)
         if not streamed:
             sink.write(pieces[0] + rest + "\n")
-    if not check:
-        return True, 0, produced
-    steps = "every step" if checked_steps is None else f"the first {checked_steps} steps"
-    also = "; the kernels of the traced steps against the plan" if kernels else ""
-    first = "the replayed steps launched again from Python" if session.replays else "replay"
-    _say(
-        f"{TAG} checks on {steps} against the {session.reference_precision}-accumulated reference ({first}, every provider block, the tokens){also}",
-        flush=True,
-    )
-    fed = int(prompts[0].numel())
-    reach = _reach(fed, session.cache_page()) if session.replays and checked_steps is not None else None
-    checks = tie_out.run_checks(session, prompt_tokens=fed, max_steps=checked_steps, second_reference=checked_steps is not None, reach=reach)
-    _say(checks.text())
-    return checks.ok, checks.judged, produced
+    passed, judged = True, 0
+    if check:
+        steps = "every step" if checked_steps is None else f"the first {checked_steps} steps"
+        steps += " behind the prompt" if routed else ""
+        also = "; the kernels of the traced steps against the plan" if kernels else ""
+        first = "the replayed steps launched again from Python" if session.replays else "replay"
+        _say(
+            f"{TAG} checks on {steps} against the {session.reference_precision}-accumulated reference ({first}, every provider block, the tokens){also}",
+            flush=True,
+        )
+        reach = _reach(fed, session.cache_page(), routed) if session.replays and checked_steps is not None else None
+        checks = tie_out.run_checks(session, prompt_tokens=fed, max_steps=checked_steps, second_reference=checked_steps is not None, reach=reach)
+        _say(checks.text())
+        passed, judged = checks.ok, checks.judged
+    if routed:  # what the checks above cannot see: they feed both of their sides by the route.  On every stack, and counted into the verdict
+        held = fed if pass_tokens is None else min(fed, pass_tokens)
+        _say(
+            f"{TAG} pass check: the prompt's passes against decode steps of the reference stack, a decode step per held prompt token "
+            f"({'the whole prompt' if held == fed else f'the first {held} of its {fed} tokens'})",
+            flush=True,
+        )
+        passes = tie_out.pass_checks(session, prompts, max_tokens=pass_tokens)
+        _say(passes.text())
+        passed = passed and passes.ok
+    return passed, judged, produced
 
 
 def _plain_run(args) -> int:
@@ -472,6 +522,7 @@ def _plain_run(args) -> int:
     # the sample's stack records its step once and replays it, where the plan says it can be (the session decides and says why
     # not), in an ordinary run and in the performance mode alike
     replayed = args.stack == SAMPLE_STACK and not args.no_capture
+    routed = args.prompt_route == PROMPT_PASS  # the prompt in prompt passes; the default feeds it through the decode step
     runs = []  # (session, prompt sets) per sequence count; the later sessions run on the first one's weights
     for index, sequences in enumerate(args.sequences):
         if real:
@@ -479,23 +530,30 @@ def _plain_run(args) -> int:
         else:
             prompt_sets = [seeded[index]]
         longest = max(int(prompts[0].numel()) for prompts, _, _ in prompt_sets)
-        session = model_samples.Session(
-            model,
-            text,
-            sequences=sequences,
-            stack=args.stack,
-            device=device,
-            overrides=overrides,
-            reference_precision=args.reference_precision,
-            capacity=max(_positions(args, int(prompts[0].numel()), rule) for prompts, _, rule in prompt_sets),
-            max_model_len=args.max_model_len,
-            checkpoint=checkpoint,
-            share=runs[0][0] if runs else None,
-            # a run that replays its step records as far as the recomputation of its checks reaches
-            record_steps=_record_steps(real, args.perf, longest if replayed else 0, ATTENTION_PAGE if replayed else None),
-            check_kernels=args.check_kernels,
-            capture=replayed,
-        )
+        try:
+            session = model_samples.Session(
+                model,
+                text,
+                sequences=sequences,
+                stack=args.stack,
+                prefill=args.prompt_route,
+                device=device,
+                overrides=overrides,
+                reference_precision=args.reference_precision,
+                capacity=max(_positions(args, int(prompts[0].numel()), rule) for prompts, _, rule in prompt_sets),
+                max_model_len=args.max_model_len,
+                checkpoint=checkpoint,
+                share=runs[0][0] if runs else None,
+                # a run that replays its step records as far as the recomputation of its checks reaches
+                record_steps=_record_steps(real, args.perf, longest if replayed else 0, ATTENTION_PAGE if replayed else None, routed),
+                check_kernels=args.check_kernels,
+                capture=replayed,
+            )
+        except ValueError as error:  # what route prompt-pass does not serve, in the session's sentence: before anything is planned or loaded
+            if not routed:
+                raise
+            _say(f"{TAG} ERROR --prompt-route {args.prompt_route}: {error}")
+            return 1
         runs.append((session, prompt_sets))
     # Every sequence count is planned before the first load, and the memory sentence covers the whole run: a GPU class, a
     # library version or a free-memory budget this sample does not serve is a SKIP here, and nothing skips after it.
@@ -512,6 +570,8 @@ def _plain_run(args) -> int:
         for note in dict.fromkeys(note for session, _ in runs for note in session.resolve().announcements()):
             _say(f"{TAG} planning: {note}", flush=True)
         tables = [first.plan_table(later, references=2 if real else 1)] + [session.resolve().table() for session in later]
+        if routed:  # a later count: the table of a pass at its own chunk under the table of its step, as the first count prints it
+            tables[1:] = [f"{table}\n{session.pass_table()}" for table, session in zip(tables[1:], later)]
     except MissingPackage as error:  # a package the stack calls is not installed: the run stops here, and no other stack takes its place
         _say(f"{TAG} ERROR the stack {args.stack} cannot run: {error}")
         return 1
@@ -536,11 +596,24 @@ def _plain_run(args) -> int:
         clock = f"clock lock declared: {args.perf_clock_lock} MHz, set outside this sample, which sets no clock"
     _say(f"{TAG} {clock} | reference precision {args.reference_precision}")
     if real:  # before the load: what a prompt costs before its first new token
-        _say(f"{TAG} {serving_options.first_token_line([(request.shown, int(ids.numel())) for request, (ids, _, _) in zip(requests, sets)])}")
+        counts = [(request.shown, int(ids.numel())) for request, (ids, _, _) in zip(requests, sets)]
+        if routed:  # the parts of every prompt at the first sequence count, and what the plan of a pass says serves its blocks
+            from model_samples.loop import parts_text, pass_blocks_text, prompt_chunks
+
+            chunk, page = first.pass_chunk, first.pass_model.page
+            counts = [(shown, tokens, parts_text(prompt_chunks(0, tokens, chunk, page))) for shown, tokens in counts]
+            _say(f"{TAG} {serving_options.first_token_line(counts, pass_blocks_text(first.pass_kernels()))}")
+        else:
+            _say(f"{TAG} {serving_options.first_token_line(counts)}")
 
     if args.perf:  # before the load: what the mode will run, a rule and counts
         protocol = perf.Protocol(args.perf_warmup, args.perf_steps, args.perf_requests, args.perf_trace_records)
-        _say(f"{TAG} {protocol.line(int(runs[0][1][0][0][0].numel()), replayed and not runs[0][0].recordable())}")
+        tokens, parts = int(runs[0][1][0][0][0].numel()), ()
+        if routed:  # the parts the prompt of every request is fed in
+            from model_samples.loop import prompt_chunks
+
+            parts = prompt_chunks(0, tokens, first.pass_chunk, first.pass_model.page)
+        _say(f"{TAG} {protocol.line(tokens, replayed and not first.recordable(), parts)}")
         observer = perf.observe.Observer(device, args.perf_clock_lock)  # the GPU and the host before the load: the driver is asked, nothing is set
         observer.read("before the load")
 
@@ -594,6 +667,7 @@ def _plain_run(args) -> int:
                     source=requests[0].shown if real else "the seeded prompt",
                     text_path=seconds,
                     observer=observer,
+                    pass_tokens=PASS_CHECKED_TOKENS if real else None,
                 )
                 ok, blocks_judged, produced = outcome.passed, outcome.judged, outcome.produced
             else:
@@ -606,6 +680,7 @@ def _plain_run(args) -> int:
                     check=args.stack != "reference",
                     checked_steps=CHECKED_STEPS if real else None,
                     sink=text_to,
+                    pass_tokens=PASS_CHECKED_TOKENS if real else None,
                 )
             passed, judged = passed and ok, judged + blocks_judged
             if session.check_kernels and session.traced is not None:  # None: a run of the performance mode that ended at its first checks

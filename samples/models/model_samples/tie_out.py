@@ -1455,6 +1455,13 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     of another shape, fails it -- and never prints PASS, equal bytes included.  ``Checks.judged`` is the number of
     lines that were gated byte for byte or by their integers.  Both sessions are left reset.
 
+    On every stack, and in front of every PASS, a line fails by its own name where a tensor it compares is not there on
+    one side (a pass that kept none: it counts as a tensor of another shape), is of another shape, or holds a value
+    that is not finite on either side: the same NaN on both sides is equal bytes and no pass.  The floating-point
+    tensors that gate reads: the states (recurrent state), the taps (history), the keys and values in bf16 and the
+    stored tensors of a cache that are floating point (attention cache), the final-norm rows (last rows) and the
+    logits behind every part (first new token); ids and stored integers are compared by their bytes alone.
+
     ``decode`` keeps a row of every step of the prompt (``record_steps``): one whose record is shorter than the prompt
     is refused, since the logits behind a part would then be compared with nothing."""
     if session.prefill_route != PROMPT_PASS or decode.prefill_route == PROMPT_PASS:
@@ -1491,14 +1498,19 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
         def first(named) -> str:
             return f" at {named[0]}" if named[0] else ""
 
-        misshapen = [where for a, b, where in pairs if a.shape != b.shape]
+        # a tensor one side does not hold at all (a pass that kept none) is of another shape: it fails its line by name
+        misshapen = [where for a, b, where in pairs if a is None or b is None or a.shape != b.shape]
+        if misshapen:
+            return False, f"{what} differ{first(misshapen)}    FAIL"
         wrong = [where for a, b, where in pairs if not bytes_equal(a, b)]
-        if bytewise or misshapen:
-            return (False, f"{what} differ{first(misshapen or wrong)}    FAIL") if wrong else (True, f"{what} byte-identical    PASS")
-        # one side ran on kernels and no band is declared for this distance: the line gates finite values alone
+        if bytewise and wrong:
+            return False, f"{what} differ{first(wrong)}    FAIL"
+        # on every stack, in front of every PASS: the same value that is not finite on both sides is equal bytes and no pass
         astray = [where for a, b, where in pairs if not all(bool(torch.isfinite(t).all()) for t in (a, b) if t.is_floating_point())]
         if astray:
             return False, f"{what} hold a value that is not finite{first(astray)}    FAIL"
+        if bytewise:
+            return True, f"{what} byte-identical    PASS"
         if not wrong:
             return True, f"{what} byte-identical (not gated: {on_kernels})    REPORTED"
         far = [float((a.double() - b.double()).abs().max()) for a, b, _ in pairs if a.is_floating_point() and a.numel()]
@@ -1565,6 +1577,54 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     session.reset(fresh=True)
     decode.reset(fresh=True)
     return Checks(lines, parts_ok and position_ok and state_ok and history_ok and cache_ok and hidden_ok and token_ok, gated)
+
+
+def pass_checks(session: Session, prompts: Sequence[torch.Tensor], max_tokens: Optional[int] = None) -> Checks:
+    """The prompt passes of a run against decode steps of the reference stack, for the run's own verdict.  ``session`` is the
+    run's session on route ``prompt-pass``, loaded; ``prompts`` the prompt it was fed, one per sequence.  ``run_checks``
+    feeds both of its sides by the route and so holds no pass against decode steps (``PASSES_NOT_HELD``); this is the
+    check of a run that does.  A session of the reference stack on route ``decode-step`` is built here on the run's
+    load (``share=``; of a weight the load kept without a bf16 copy it reads one per call), recording a row of every
+    prompt token, and ``prompt_checks`` feeds both from a fresh state: its lines come back under one line that says
+    what was held.  It runs on every stack, the reference stack included: the passes of that stack are held to its
+    own decode steps.  Leaves the session reset; the session it built goes with the call.
+
+    What is held: the whole prompt, or its first ``max_tokens`` tokens fed as a prompt of their own (a decode step of
+    the reference stack per prompt token and sequence is what the comparison costs, so a run of a deep model bounds
+    it; the line names both counts).  On a stack other than the reference stack a last part of one token is a decode
+    step on kernels, behind which ``prompt_checks`` gates no byte: the prompt is then held without that token -- its
+    passes, byte for byte -- and the line says so; that step is one of the steps ``run_checks`` holds.  A prompt of
+    one token has no pass: nothing is fed, one line says so, and ``Checks.judged`` is 0."""
+    if session.prefill_route != PROMPT_PASS:
+        raise ValueError(f"pass_checks holds the prompt passes of a session on route {PROMPT_PASS}; this session feeds its prompt on route decode-step")
+    tokens = int(prompts[0].numel())
+    held = tokens if max_tokens is None else min(tokens, int(max_tokens))
+    what = f"the whole prompt of {tokens:,} tokens" if held == tokens else f"the first {held:,} of {tokens:,} prompt tokens, fed as a prompt of their own"
+    if session.stack != REFERENCE and held > 1 and held % session.pass_chunk == 1:
+        held -= 1
+        what += f", without token {held}: a part of one token, a decode step of stack {session.stack} that the checks of the run's steps hold"
+    head = f"pass check ({what}; the passes of stack {session.stack} against decode steps of the reference stack)"
+    if held < 2:
+        return Checks([head, "  passes            a prompt of one token is a decode step: no pass was fed and none is held    REPORTED"], True, 0)
+    cost = OnDemand()  # the decode steps' bf16 copies of the weights the load kept none of: one per call
+    decode = Session(
+        session.model,
+        session.text,
+        session.sequences,
+        stack=REFERENCE,
+        device=session.device,
+        reference_precision=session.reference_precision,
+        capacity=session.capacity,
+        share=session,
+        record_steps=held,
+        on_demand=cost,
+    )
+    decode.load()
+    checks = prompt_checks(session, decode, [prompt[:held] for prompt in prompts])
+    lines = [head, *checks.lines]
+    if cost.copies:  # what the comparison cost beyond the run: said only where a copy was made on demand
+        lines.append(on_demand_line(cost, getattr(session.weights, "uncopied", ())))
+    return Checks(lines, checks.ok, checks.judged, on_demand=cost)
 
 
 @dataclass

@@ -167,6 +167,16 @@ def parts_text(parts: Sequence[tuple]) -> str:
     return " + ".join(text + ([f"{steps} decode step{'s' if steps > 1 else ''}"] if steps else []))
 
 
+def pass_blocks_text(kernels: Sequence[str]) -> str:
+    """What serves the blocks of a prompt pass, as a run says it beside a first-token time.  ``kernels``: the blocks of a
+    pass that a kernel serves (``Session.pass_kernels``).  The sentence follows the plan of the pass and is no
+    constant: with none it says that every block of a pass is a reference chain, and so that the route has no prefill
+    kernel; with some it names them."""
+    if not kernels:
+        return "every block of a pass is a reference chain: no prefill kernel"
+    return f"of a pass a kernel serves {', '.join(kernels)}: the table of the pass has every row"
+
+
 class LaunchGraph:
     """The launches of one pass of a step's Python, recorded on PyTorch's capture stream (``torch.cuda.graph``) and issued
     again as one launch (``replay``).  ``record(body)`` runs ``body`` once with the capture stream current: every launch
@@ -578,6 +588,26 @@ class Session:
             plan = self.pass_plans[tokens] = self._resolve(tokens, self.pass_model, {})
             plan.first_use()
         return plan
+
+    def pass_table(self) -> str:
+        """The line in front of the table of a prompt pass and that table, at this session's full chunk, as ``plan_table`` prints
+        them under the table of the step: every block of a pass with the row that serves it.  For a caller that prints
+        the table of a later session of a run itself; ``""`` on route ``decode-step``."""
+        if self.pass_model is None:
+            return ""
+        self.resolve()
+        line = PASS_TABLE.format(tokens=self.pass_chunk, calls=self.pass_model.calls_per_pass(), rows=self.prompt_record_rows())
+        return f"{line}\n{self.pass_plans[self.pass_chunk].table()}"
+
+    def pass_kernels(self) -> List[str]:
+        """The blocks of this session's prompt pass that a kernel serves, as the table of the pass labels them: the parts of
+        the full chunk's plan that are neither on a fallback row nor a plain PyTorch call.  Empty while every block of
+        a pass is a reference chain, and on route ``decode-step``.  What a run says of a prefill kernel is read
+        here, from the plan (``pass_blocks_text``)."""
+        if self.pass_model is None:
+            return []
+        self.resolve()
+        return [label for label, _, _, row, block in self.pass_plans[self.pass_chunk].parts() if not row.fallback and block.provider != "PyTorch"]
 
     def prompt_record_rows(self) -> int:
         """The rows of the record of a prompt that is fed in passes: the parts a prompt of the run's maximum length has in one

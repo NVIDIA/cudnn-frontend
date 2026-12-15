@@ -878,8 +878,8 @@ def test_the_first_token_line_counts_decode_steps_and_states_no_time():
 
     one = serving_options.first_token_line([("--prompt 1", 58)])
     assert one == (
-        "first token: a prompt goes through the decode step, one step per prompt token (no stack of this sample has a prefill kernel): "
-        "58 decode steps before the first new token of --prompt 1, as long as 58 new tokens take. "
+        "first token: a prompt goes through the decode step, one step per prompt token (--prompt-route decode-step, the default: no prefill kernel on "
+        "this route): 58 decode steps before the first new token of --prompt 1, as long as 58 new tokens take. "
         "No text is written until then; the first token line of the report has the time"
     )
     several = serving_options.first_token_line([("--prompt 1", 58), ("--messages body.json", 1204), ("--messages -", 7)])
@@ -1499,8 +1499,8 @@ def test_a_client_body_runs_to_the_last_line_with_the_text_on_standard_output(tm
         "Not used: stream true (the text goes where the command line says, as it is generated unless --no-stream); "
         "seed 7 (token choice is greedy, nothing is drawn). At the value that changes nothing: n 1, top_p 1."
     )
-    first = "[00] first token: a prompt goes through the decode step, one step per prompt token (no stack of this sample has a prefill kernel): "
-    first += "5 decode steps before the first new token of --messages body.json, as long as 5 new tokens take. "
+    first = "[00] first token: a prompt goes through the decode step, one step per prompt token (--prompt-route decode-step, the default: no prefill "
+    first += "kernel on this route): 5 decode steps before the first new token of --messages body.json, as long as 5 new tokens take. "
     first += "No text is written until then; the first token line of the report has the time"
     table = next(index for index, line in enumerate(lines) if line.startswith("served by (decided before the load"))
     load = next(index for index, line in enumerate(lines) if line.startswith("[00] stage "))
@@ -1561,6 +1561,59 @@ def test_a_client_body_runs_to_the_last_line_with_the_text_on_standard_output(tm
         code == 1
         and last == f"[00] ERROR the generated text could not be written to stdout: {PIPE} (the run itself: RAN reference stack (no provider checked))"
     )
+
+
+def test_a_checkpoint_run_on_route_prompt_pass_writes_the_text_of_the_default_route(tmp_path, monkeypatch, capsys):
+    """``main()`` on the CPU, on a checkpoint directory generated here, on the reference stack, with ``--prompt-route
+    prompt-pass``: the same request as on the default route gives the same tokens and the same text.  Before the load
+    the first-token line names the route, the parts of the prompt and what serves a pass; the run says that its
+    prompt goes through prompt passes; behind its report it holds its passes against decode steps of the reference
+    stack -- the whole prompt, which is shorter than the bound of a checkpoint run -- and its last line stands on
+    that.  A longer prompt is held on its first 64 tokens, and the line names both counts."""
+    directory = _checkpoint_directory(tmp_path / "tiny-checkpoint")
+    sample = _sample_on_the_cpu(monkeypatch)
+    body = {"messages": [{"role": "user", "content": "w3 w1 w4 w1 w5"}], "max_tokens": 6}
+    (tmp_path / "body.json").write_text(json.dumps(body))
+    arguments = ["--model", str(directory), "--stack", "reference", "--messages", str(tmp_path / "body.json"), "--dump-tokens", str(tmp_path / "ids.json")]
+    capsys.readouterr()
+    assert sample.main(arguments) == 0
+    text, plain = capsys.readouterr()
+    ids = json.loads((tmp_path / "ids.json").read_text())["runs"][0]
+    assert "pass check" not in plain and "[00] decoding: 5 prompt tokens through the decode step, then up to 6 new tokens" in plain
+
+    code = sample.main([*arguments, "--prompt-route", "prompt-pass"])
+    out, err = capsys.readouterr()
+    lines = err.splitlines()
+    assert code == 0 and lines[-1] == "[00] RAN reference stack (no provider checked)", err[-3000:]
+    assert out == text and json.loads((tmp_path / "ids.json").read_text())["runs"][0] == ids, "the tokens and the text of the default route"
+    first = "[00] first token: a prompt goes through prompt passes (--prompt-route prompt-pass), a part of two tokens or more as one pass: "
+    first += "5 tokens of --messages body.json as 5 tokens; every block of a pass is a reference chain: no prefill kernel. "
+    first += "No text is written until then; the first token line of the report has the time"
+    load = next(index for index, line in enumerate(lines) if line.startswith("[00] stage "))
+    assert lines.index(first) < load, "before the load"
+    assert any(line.startswith("[00] decoding: 5 prompt tokens in prompt passes (5 tokens), then up to 6 new tokens and a traced pass; ") for line in lines)
+    assert any(
+        line.startswith("first token ") and "prefill route: prompt pass, 5 tokens as 5 tokens; not a time to first token of record" in line for line in lines
+    )
+    said = "[00] pass check: the prompt's passes against decode steps of the reference stack, a decode step per held prompt token (the whole prompt)"
+    head = "pass check (the whole prompt of 5 tokens; the passes of stack reference against decode steps of the reference stack)"
+    at = lines.index(head)
+    assert lines.index(said) == at - 1 and lines[at + 1] == "prompt passes against decode steps (1 sequence, a prompt of 5 tokens fed as 5 tokens; 2 layers)"
+    assert [line.rsplit("    ", 1)[-1] for line in lines[at + 2 : at + 9]] == ["PASS"] * 7, lines[at : at + 9]
+
+    # a prompt longer than the bound of a checkpoint run: held on its first 64 tokens
+    long = " ".join(f"w{1 + index % 7}" for index in range(70))
+    code = sample.main(["--model", str(directory), "--stack", "reference", "--prompt", long, "--max-tokens", "2", "--prompt-route", "prompt-pass"])
+    lines = capsys.readouterr().err.splitlines()
+    assert code == 0 and lines[-1] == "[00] RAN reference stack (no provider checked)", "\n".join(lines[-12:])
+    tokens = int(next(line for line in lines if line.startswith("[00] decoding: ")).split("[00] decoding: ", 1)[1].split(" ", 1)[0])
+    assert tokens > 64
+    assert (
+        f"[00] pass check: the prompt's passes against decode steps of the reference stack, a decode step per held prompt token (the first 64 of its {tokens} tokens)"
+        in lines
+    )
+    head = f"pass check (the first 64 of {tokens} prompt tokens, fed as a prompt of their own; the passes of stack reference against decode steps of the reference stack)"
+    assert lines[lines.index(head) + 1] == "prompt passes against decode steps (1 sequence, a prompt of 64 tokens fed as 64 tokens; 2 layers)"
 
 
 def test_a_request_gets_one_text_whatever_the_sequence_counts_and_no_line_of_a_run_reaches_standard_output(tmp_path, monkeypatch, capsys):
@@ -2672,7 +2725,7 @@ def test_one_help_text_holds_both_kinds_of_run_and_names_no_other_program(monkey
         "samples/models/qwen_dense/README.md",
     ):
         assert part in shown, part
-    assert shown.count("; not with draft tokens") == 3, "--no-capture, --dump-census and --perf"
+    assert shown.count("; not with draft tokens") == 4, "--no-capture, --prompt-route, --dump-census and --perf"
     assert sorted(set(re.findall(r"[\w/.-]+\.py\b", out))) == [
         "run.py",
         "samples/models/run.py",
