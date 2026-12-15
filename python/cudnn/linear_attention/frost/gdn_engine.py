@@ -204,7 +204,7 @@ class CompiledGdn:
     each owning half of d_v) or ``chain`` (per-piece H and M from the fused summary, an fp32 state chain seeding every piece,
     the prefill over the pieces as independent sequences).  The chunk factor T comes from the T pass in chain
     plans and in ``call_invariant`` plans, which stay uncut at every batch.  A ``call_invariant`` GDP node with the
-    ``open_chunk`` and ``positions`` operands runs as up to three such forwards between the two kernels of
+    ``open_chunk`` and ``positions`` operands runs as up to two such forwards between the two kernels of
     ``kernel/gdp_open_chunk_f16.py``, every one placed by a sequence plan those kernels write on the device.
     A GDN plan that overwrites its initial state, without a context port and without ``batch_invariant``, carries the
     length-rule chain group only where ``chain_group_pays``, and keeps a chain, whole-batch or tail, only where ``chain_pays``
@@ -623,15 +623,17 @@ class CompiledGdn:
             from .common.thd import SEQ_PLAN_FIELDS
             from .kernel.gdp_open_chunk_f16 import MAX_SEQS, PHASES
 
+            if self.b_t != BLOCK_TOKENS:  # the forward stores a sequence's state at its last block of b_t tokens
+                raise ValueError(f"{self.plan_name}: open_chunk blocks are {BLOCK_TOKENS} tokens, the forward's chunks {self.b_t} rows")
             if not self.call_invariant or self.use_qk_l2norm or B > MAX_SEQS or B < 1:
                 raise ValueError(
                     f"{self.plan_name}: open_chunk runs call_invariant forwards of 1 to {MAX_SEQS} sequences on rows normalized by the caller, "
                     f"got call_invariant={self.call_invariant}, use_qk_l2norm={self.use_qk_l2norm}, {B} sequences"
                 )
             self.gate_name, self.beta_name = ({"FLOAT": "float32", "HALF": "float16"}.get(t.get_data_type().name, "bfloat16") for t in (g, node.inputs["beta"]))
-            # the slot forward always runs; a second token can leave a tail behind a closed block, a 64th a whole block
+            # the slot forward always runs; a second token can leave tokens behind the open block
             tokens = self.q_rows
-            self.phase_tokens = (BLOCK_TOKENS * B, tokens if tokens >= BLOCK_TOKENS else 0, min(tokens, (BLOCK_TOKENS - 1) * B) if tokens >= 2 else 0)
+            self.phase_tokens = (BLOCK_TOKENS * B, tokens if tokens >= 2 else 0)
             off_cu = layout.add(PHASES * (B + 1) * 4)
             off_plan = layout.add(PHASES * B * SEQ_PLAN_FIELDS * 8, align=16)
             off_enable = layout.add(PHASES * 16, align=16)
@@ -642,7 +644,7 @@ class CompiledGdn:
                 ("oc_good", layout.add(B * 4), "int32", (B,)),
                 ("oc_enable", off_enable, "int32", (PHASES, 4)),
             ]
-            for phase, (name, held) in enumerate(zip(("slot", "whole", "tail"), self.phase_tokens)):
+            for phase, (name, held) in enumerate(zip(("slot", "rest"), self.phase_tokens)):
                 # each phase's rows of the three tables above, as the forward's own operands
                 regions += [
                     (f"oc_cu_{name}", off_cu + phase * (B + 1) * 4, "int32", (B + 1,)),
@@ -1021,10 +1023,8 @@ class CompiledGdn:
             enable=region["oc_enable"],
             gate_slot=region["oc_gate_slot"],
             beta_slot=region["oc_beta_slot"],
-            gate_whole=region.get("oc_gate_whole"),
-            beta_whole=region.get("oc_beta_whole"),
-            gate_tail=region.get("oc_gate_tail"),
-            beta_tail=region.get("oc_beta_tail"),
+            gate_rest=region.get("oc_gate_rest"),
+            beta_rest=region.get("oc_beta_rest"),
             o=o,
         )
         if self.open_launch is None:
@@ -1040,7 +1040,7 @@ class CompiledGdn:
             stream=stream,
         )
         slot_kernels.run_enter(enter, buffers, **launch)
-        for phase, (name, rows) in enumerate((("slot", (slot["rows_k"], slot["rows_v"])), ("whole", (k, v)), ("tail", (k, v)))):
+        for phase, (name, rows) in enumerate((("slot", (slot["rows_k"], slot["rows_v"])), ("rest", (k, v)))):
             if not self.phase_tokens[phase]:
                 continue
             forward = dict(

@@ -31,7 +31,7 @@ SEQ_PLAN_V = 1  # v's first element, likewise
 SEQ_PLAN_QO = 2  # the q / O token that the sequence's token SEQ_PLAN_SKIP reads and writes
 SEQ_PLAN_QO_TOKENS = 3  # q / O tokens of the sequence: the tokens from SEQ_PLAN_SKIP on
 SEQ_PLAN_SKIP = 4  # leading tokens of the sequence without a q / O row, fewer than one block; 0 past the first block
-SEQ_PLAN_STORE = 5  # nonzero: the sequence's final state is stored
+SEQ_PLAN_STORE = 5  # nonzero: the state at the sequence's last block boundary is stored (none without a whole block)
 SEQ_PLAN_FIELDS = 6
 
 TENSOR_MAP_BIT21 = 1 << 21  # qword 1: encoder's "tensor >= 128 KiB" flag; tensormap.replace does not update it (issue #1013)

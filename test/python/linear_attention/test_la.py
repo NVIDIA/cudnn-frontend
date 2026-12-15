@@ -5096,6 +5096,29 @@ def test_gdp_open_chunk_slot_named_twice_is_refused(backend, tokens, count):
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("H", [2, 24])
+def test_gdp_open_chunk_tokens_behind_the_open_block_are_one_sequence(backend, H):
+    """The tokens of a call behind a sequence's open block run as one sequence of the forward, which stores the state at
+    its last 64-token boundary on the way: tails of one to three 64-row chunks, sequences without a whole block or without
+    a tail, from position 0 and from inside a block.  The bytes are those of the same sequences cut at that boundary
+    first, where each call's forward ends on a boundary or has no whole block."""
+    lengths = [65, 150, 107, 63, 192, 5, 256, 86]
+    case = step_case(seq_lens=lengths, H=H)
+    state = random_state(case)
+    whole = slot_run(case, state, [lengths])
+    assert not torch.isnan(whole[0].float()).any()
+    at_boundary = [length // 64 * 64 for length in lengths]
+    assert_slot_bitwise("cut at the last boundary first", slot_run(case, state, [at_boundary, lengths], on_device=True), whole)
+    inside = [min(30, length) for length in lengths]
+    assert_slot_bitwise("from inside a block", slot_run(case, state, [inside, lengths], on_device=True), whole)
+    assert_slot_bitwise(
+        "from inside a block, then to the boundary",
+        slot_run(case, state, [inside, [max(a, b) for a, b in zip(inside, at_boundary)], lengths], on_device=True),
+        whole,
+    )
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
 def test_gdp_open_chunk_replay_beside_a_busy_stream(backend):
     """Calls of several tokens at positions inside a block return the one call's bytes while another stream keeps the
     device busy.  The thread blocks that share a sequence's rows then start far apart, and the last kernel must go by

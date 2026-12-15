@@ -107,6 +107,7 @@ from ..common.thd import (
     SEQ_PLAN_K,
     SEQ_PLAN_QO,
     SEQ_PLAN_SKIP,
+    SEQ_PLAN_STORE,
     SEQ_PLAN_V,
     emit_checkpoint_seq_descs,
     emit_family_descs,
@@ -2546,6 +2547,7 @@ def compute1_warp_group(
     sFinalKeys=None,
     mScheduler=None,
     mLevelOrder=None,
+    mSeqPlan=None,
 ):
     """Compute warp-group 1 role (warps 4-7): persistent scheduler loop
     running the per-chunk state-update and output epilogues.  In a level plan that orders its cut tiles the group adds
@@ -2687,6 +2689,11 @@ def compute1_warp_group(
         if cutlass.const_expr(cfg.enable_checkpoints):
             checkpoint_chunks = checkpoint_every_n_tokens // cutlass.Int32(cfg.b_t)
             checkpoint_mod = compute_start % checkpoint_chunks
+        if cutlass.const_expr(mSeqPlan is not None and cfg.store_final_state):
+            # a sequence that ends inside a block stores its state at the last block boundary: the chunk that starts from it
+            boundary_chunk = cutlass.Int32(0)
+            if cutlass.Int32(mSeqPlan[batch_idx, SEQ_PLAN_STORE]) != cutlass.Int32(0):
+                boundary_chunk = (batch_seqlen // cutlass.Int32(cfg.b_t * cfg.expand_num)) * cutlass.Int32(cfg.expand_num)
         if n_local > 0:
             if cutlass.const_expr(cfg.use_initial_state):
                 if cutlass.const_expr(cfg.state_table and not early_handover):
@@ -2797,6 +2804,28 @@ def compute1_warp_group(
                             bars.mb_state_acc_ready[kv_acc_index.idx].wait(kv_acc_index.phase)
                             kv_acc_index = advance(kv_acc_index, cfg.tmem_state_acc_stages)
 
+                        if cutlass.const_expr(mSeqPlan is not None and cfg.store_final_state):
+                            if (chunk_idx == boundary_chunk) and (chunk_idx > 0):
+                                boundary_row = batch_idx
+                                if cutlass.const_expr(mFinalIndices is not None):
+                                    boundary_row = cutlass.Int32(mFinalIndices[batch_idx])
+                                gBoundary = mState_out[None, None, head_o, boundary_row]
+                                boundary_vw = 16 // (mState_out.element_type.width // 8)
+                                boundary_dst = (gBoundary.iterator + gBoundary.layout((state_gmem_row + v_offset, 0))).raw_ptr()
+                                for i in cutlass.range_constexpr(num_ldtms):
+                                    boundary_vec = nvvm.tcgen05_ld(
+                                        "32x32b", nvvm.make_tmem_ptr(row_lo_addr + tmem_state_col + i * ldtm_width, cutlass.Float32), num=32
+                                    )
+                                    if state_row_valid:
+                                        for g in cutlass.range_constexpr(ldtm_width // boundary_vw):
+                                            (boundary_dst + i * ldtm_width + g * boundary_vw).store(
+                                                cutlass.Vector.from_elements(
+                                                    tuple(boundary_vec[g * boundary_vw + t].to(mState_out.element_type) for t in range(boundary_vw)),
+                                                    mState_out.element_type,
+                                                ),
+                                                alignment=16,
+                                            )
+                                nvvm.tcgen05_wait("load")
                         state_input_stage_idx = state_input_cnt % cfg.tmem_state_input_stages
                         state_regs = [[cutlass.Float32(0.0) for _ in range(num_ldtms)] for _ in range(32)]
                         state_halves = []
@@ -4367,6 +4396,7 @@ def frost_gdn_prefill(
             sFinalKeys=sFinalKeys,
             mScheduler=mScheduler,
             mLevelOrder=mLevelOrder,
+            mSeqPlan=mSeqPlan,
         )
 
     elif warp_idx == cfg.load_gate_warp_id:

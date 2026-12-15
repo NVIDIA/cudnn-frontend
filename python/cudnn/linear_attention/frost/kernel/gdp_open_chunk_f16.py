@@ -4,17 +4,18 @@
 """The two kernels around the forwards of a GDP ``open_chunk`` call (``common/gdp_slot.py`` has the slot's layout).
 
 A sequence at position ``p`` with ``L`` new tokens has ``o = p % 64`` tokens open in its slot.  The call runs it as up
-to three sequences of the ``call_invariant`` forward, each from the state pool row and each placed by a sequence plan
+to two sequences of the ``call_invariant`` forward, each from the state pool row and each placed by a sequence plan
 (``common/thd.py``):
 
 * slot: tokens ``[0, min(o + L, 64))`` of the open block, k / v read from the slot's rows, q and O for the tokens from
   ``o`` on; stores the state when the block closes.  Not run for a sequence that starts on a boundary with a whole block
   of its own.
-* whole: the further whole blocks, read from the call's rows; stores the state.
-* tail: the tokens behind the last boundary, read from the call's rows; stores nothing.
+* rest: the tokens behind the open block, read from the call's rows: the further whole blocks and the tokens behind
+  the last boundary as one sequence, which stores the state at that boundary (the forward's chunk loop does, where the
+  sequence ends inside a block).
 
 ``enter`` runs in front of the forwards: it checks each position against the slot's header, appends the call's rows
-that the open block takes to the slot, writes the three phases' token counts (``cu``), sequence plans and pool rows,
+that the open block takes to the slot, writes the two phases' token counts (``cu``), sequence plans and pool rows,
 packs the gates and betas each phase reads and leaves each phase's token count as the word that enables its forward.
 A sequence whose position, slot or token range is refused, or whose slot another sequence of the call names too, gets
 no tokens in any phase; ``enter`` leaves each sequence's verdict in the workspace.  ``leave`` runs behind them and goes
@@ -49,10 +50,10 @@ USE_PDL = graph_pdl_default()
 
 BLOCK = 1024
 WARPS = BLOCK // 32
-MAX_SEQS = MAX_SEQUENCES  # the packed starts of the three phases are kept in shared memory
+MAX_SEQS = MAX_SEQUENCES  # the packed starts of the phases are kept in shared memory
 TABLE = 2 * MAX_SEQS  # buckets of the table that finds a slot two sequences name
-PHASES = 3
-PHASE_SLOT, PHASE_WHOLE, PHASE_TAIL = 0, 1, 2
+PHASES = 2
+PHASE_SLOT, PHASE_REST = 0, 1
 
 open_chunk_cache = {}
 
@@ -90,7 +91,7 @@ def find_twice(lane, lo, hi, sKey, sTable, sTwice):
 def sequence_facts(b, mPos, mCu, mIdx, mHeader, row_words, n_pool, word, max_tokens, total, twice):
     """Sequence ``b`` of the call: ``(good, slot_ok, row, position, first, length, opened, n_slot, appended, n_whole,
     n_tail)``.  ``row`` is the pool row (0 when ``state_indices[b]`` is outside the pool), ``first`` the sequence's first
-    token in the call, ``n_slot`` / ``n_whole`` / ``n_tail`` the tokens of its three phases and ``appended`` the tokens
+    token in the call, ``n_slot`` the tokens of its slot phase, ``n_whole`` + ``n_tail`` those of the rest (whole blocks, then the tail) and ``appended`` the tokens
     of the call that the open block takes.  ``total`` is the call's token count: a sequence outside it is refused, and
     so is one whose slot is named twice (``twice`` nonzero, :func:`find_twice`)."""
     position = cutlass.Int64(mPos[b])
@@ -250,10 +251,8 @@ def frost_gdp_open_chunk_enter(
     mEnable: cute.Tensor,
     mGateSlot: cute.Tensor,
     mBetaSlot: cute.Tensor,
-    mGateWhole: Optional[cute.Tensor],
-    mBetaWhole: Optional[cute.Tensor],
-    mGateTail: Optional[cute.Tensor],
-    mBetaTail: Optional[cute.Tensor],
+    mGateRest: Optional[cute.Tensor],
+    mBetaRest: Optional[cute.Tensor],
     row_bytes: cutlass.Int64,
     n_pool: cutlass.Int32,
     word: cutlass.Int64,
@@ -294,8 +293,7 @@ def frost_gdp_open_chunk_enter(
     find_twice(lane, lo, hi, sKey, sTable, sTwice)
     nvvm.barrier_cta_sync()
     carry_slot = cutlass.Int32(0)
-    carry_whole = cutlass.Int32(0)
-    carry_tail = cutlass.Int32(0)
+    carry_rest = cutlass.Int32(0)
     for b0 in cutlass.range(lo, hi, 32, unroll=1):
         b = b0 + lane
         live = b < hi
@@ -305,15 +303,12 @@ def frost_gdp_open_chunk_enter(
             at, mPos, mCu, mIdx, mHeader, row_words, n_pool, word, max_tokens, total, twice
         )
         count_slot = n_slot if live else cutlass.Int32(0)
-        count_whole = n_whole if live else cutlass.Int32(0)
-        count_tail = n_tail if live else cutlass.Int32(0)
+        count_rest = (n_whole + n_tail) if live else cutlass.Int32(0)
         incl_slot = inclusive_scan(lane, count_slot)
-        incl_whole = inclusive_scan(lane, count_whole)
-        incl_tail = inclusive_scan(lane, count_tail)
+        incl_rest = inclusive_scan(lane, count_rest)
         if live:
             sStart[PHASE_SLOT * MAX_SEQS + b] = carry_slot + incl_slot - count_slot
-            sStart[PHASE_WHOLE * MAX_SEQS + b] = carry_whole + incl_whole - count_whole
-            sStart[PHASE_TAIL * MAX_SEQS + b] = carry_tail + incl_tail - count_tail
+            sStart[PHASE_REST * MAX_SEQS + b] = carry_rest + incl_rest - count_rest
             if writes:
                 mRows[b] = row.to(cutlass.Int32)
                 mGood[b] = cutlass.Int32(1) if good else cutlass.Int32(0)
@@ -325,47 +320,33 @@ def frost_gdp_open_chunk_enter(
                 mPlan[PHASE_SLOT, b, SEQ_PLAN_QO_TOKENS] = cutlass.Int64(appended)
                 mPlan[PHASE_SLOT, b, SEQ_PLAN_SKIP] = cutlass.Int64(opened) if count_slot > cutlass.Int32(0) else none
                 mPlan[PHASE_SLOT, b, SEQ_PLAN_STORE] = one if count_slot == cutlass.Int32(BLOCK_TOKENS) else none
-                whole_token = cutlass.Int64(first + appended)
-                mPlan[PHASE_WHOLE, b, SEQ_PLAN_K] = whole_token * cutlass.Int64(mK.stride[0])
-                mPlan[PHASE_WHOLE, b, SEQ_PLAN_V] = whole_token * cutlass.Int64(mV.stride[0])
-                mPlan[PHASE_WHOLE, b, SEQ_PLAN_QO] = whole_token
-                mPlan[PHASE_WHOLE, b, SEQ_PLAN_QO_TOKENS] = cutlass.Int64(count_whole)
-                mPlan[PHASE_WHOLE, b, SEQ_PLAN_SKIP] = none
-                mPlan[PHASE_WHOLE, b, SEQ_PLAN_STORE] = one if count_whole > cutlass.Int32(0) else none
-                tail_token = cutlass.Int64(first + appended + count_whole)
-                mPlan[PHASE_TAIL, b, SEQ_PLAN_K] = tail_token * cutlass.Int64(mK.stride[0])
-                mPlan[PHASE_TAIL, b, SEQ_PLAN_V] = tail_token * cutlass.Int64(mV.stride[0])
-                mPlan[PHASE_TAIL, b, SEQ_PLAN_QO] = tail_token
-                mPlan[PHASE_TAIL, b, SEQ_PLAN_QO_TOKENS] = cutlass.Int64(count_tail)
-                mPlan[PHASE_TAIL, b, SEQ_PLAN_SKIP] = none
-                mPlan[PHASE_TAIL, b, SEQ_PLAN_STORE] = none
+                rest_token = cutlass.Int64(first + appended)
+                mPlan[PHASE_REST, b, SEQ_PLAN_K] = rest_token * cutlass.Int64(mK.stride[0])
+                mPlan[PHASE_REST, b, SEQ_PLAN_V] = rest_token * cutlass.Int64(mV.stride[0])
+                mPlan[PHASE_REST, b, SEQ_PLAN_QO] = rest_token
+                mPlan[PHASE_REST, b, SEQ_PLAN_QO_TOKENS] = cutlass.Int64(count_rest)
+                mPlan[PHASE_REST, b, SEQ_PLAN_SKIP] = none
+                mPlan[PHASE_REST, b, SEQ_PLAN_STORE] = one if count_rest >= cutlass.Int32(BLOCK_TOKENS) else none
         carry_slot = carry_slot + nvvm.shfl_sync(0xFFFFFFFF, incl_slot, 31, 31, kind=nvvm.Shfl.IDX)
-        carry_whole = carry_whole + nvvm.shfl_sync(0xFFFFFFFF, incl_whole, 31, 31, kind=nvvm.Shfl.IDX)
-        carry_tail = carry_tail + nvvm.shfl_sync(0xFFFFFFFF, incl_tail, 31, 31, kind=nvvm.Shfl.IDX)
+        carry_rest = carry_rest + nvvm.shfl_sync(0xFFFFFFFF, incl_rest, 31, 31, kind=nvvm.Shfl.IDX)
     if lane == cutlass.Int32(0):
         sTotal[PHASE_SLOT * WARPS + warp] = carry_slot
-        sTotal[PHASE_WHOLE * WARPS + warp] = carry_whole
-        sTotal[PHASE_TAIL * WARPS + warp] = carry_tail
+        sTotal[PHASE_REST * WARPS + warp] = carry_rest
     nvvm.barrier_cta_sync()
     # ---- the tokens of the warps in front of this one make its starts the call's ----
     base_slot = cutlass.Int32(0)
-    base_whole = cutlass.Int32(0)
-    base_tail = cutlass.Int32(0)
+    base_rest = cutlass.Int32(0)
     for w in cutlass.range(0, warp, 1, unroll=1):
         base_slot = base_slot + sTotal[cutlass.Int32(PHASE_SLOT * WARPS) + w]
-        base_whole = base_whole + sTotal[cutlass.Int32(PHASE_WHOLE * WARPS) + w]
-        base_tail = base_tail + sTotal[cutlass.Int32(PHASE_TAIL * WARPS) + w]
+        base_rest = base_rest + sTotal[cutlass.Int32(PHASE_REST * WARPS) + w]
     for b in cutlass.range(lo + lane, hi, 32, unroll=1):
         start_slot = sStart[PHASE_SLOT * MAX_SEQS + b] + base_slot
-        start_whole = sStart[PHASE_WHOLE * MAX_SEQS + b] + base_whole
-        start_tail = sStart[PHASE_TAIL * MAX_SEQS + b] + base_tail
+        start_rest = sStart[PHASE_REST * MAX_SEQS + b] + base_rest
         sStart[PHASE_SLOT * MAX_SEQS + b] = start_slot
-        sStart[PHASE_WHOLE * MAX_SEQS + b] = start_whole
-        sStart[PHASE_TAIL * MAX_SEQS + b] = start_tail
+        sStart[PHASE_REST * MAX_SEQS + b] = start_rest
         if writes:
             mCuOut[PHASE_SLOT, b] = start_slot
-            mCuOut[PHASE_WHOLE, b] = start_whole
-            mCuOut[PHASE_TAIL, b] = start_tail
+            mCuOut[PHASE_REST, b] = start_rest
     if writes and (tidx == cutlass.Int32(0)):
         for phase in cutlass.range_constexpr(PHASES):
             tokens = cutlass.Int32(0)
@@ -401,10 +382,8 @@ def frost_gdp_open_chunk_enter(
             mBetaSlot[start * cutlass.Int32(steps) + r, head] = (held_beta + cutlass.Int64(u)).load()
             u = u + step_items
         pack_gates(at, step_items, geometry, mG, mBeta, mGateSlot, mBetaSlot, appended, first, start + held)
-        if cutlass.const_expr(mGateWhole is not None):
-            pack_gates(at, step_items, geometry, mG, mBeta, mGateWhole, mBetaWhole, n_whole, first + appended, sStart[PHASE_WHOLE * MAX_SEQS + b])
-        if cutlass.const_expr(mGateTail is not None):
-            pack_gates(at, step_items, geometry, mG, mBeta, mGateTail, mBetaTail, n_tail, first + appended + n_whole, sStart[PHASE_TAIL * MAX_SEQS + b])
+        if cutlass.const_expr(mGateRest is not None):
+            pack_gates(at, step_items, geometry, mG, mBeta, mGateRest, mBetaRest, n_whole + n_tail, first + appended, sStart[PHASE_REST * MAX_SEQS + b])
         b = b + num_ctas
 
 
@@ -528,10 +507,8 @@ def enter_host(
     mEnable: cute.Tensor,
     mGateSlot: cute.Tensor,
     mBetaSlot: cute.Tensor,
-    mGateWhole: Optional[cute.Tensor],
-    mBetaWhole: Optional[cute.Tensor],
-    mGateTail: Optional[cute.Tensor],
-    mBetaTail: Optional[cute.Tensor],
+    mGateRest: Optional[cute.Tensor],
+    mBetaRest: Optional[cute.Tensor],
     row_units: cutlass.Int32,
     n_pool: cutlass.Int32,
     word_lo: cutlass.Int32,
@@ -562,10 +539,8 @@ def enter_host(
         mEnable,
         mGateSlot,
         mBetaSlot,
-        mGateWhole,
-        mBetaWhole,
-        mGateTail,
-        mBetaTail,
+        mGateRest,
+        mBetaRest,
         cutlass.Int64(row_units) * cutlass.Int64(16),
         n_pool,
         cutlass.Int64(word_hi) * cutlass.Int64(1 << 32) + cutlass.Int64(word_lo),
@@ -659,10 +634,8 @@ ENTER_BUFFERS = (
     "enable",
     "gate_slot",
     "beta_slot",
-    "gate_whole",
-    "beta_whole",
-    "gate_tail",
-    "beta_tail",
+    "gate_rest",
+    "beta_rest",
 )
 LEAVE_BUFFERS = ENTER_BUFFERS[:12] + ("good", "o")
 

@@ -1042,7 +1042,8 @@ def write_item(
     """Final-table row ``dst`` from source item ``src``: the walk's staged row, (``gen``) the
     synthesized uncut item ``(0, nc, 0, nc)``, or (``chain``) the piece item regenerated from
     ``mCuSeqlens`` (then the piece-wise ``cu_pieces``), ``mRowBase`` and ``mSlotRows``.  ``mSeqPlan`` (the sequence plan of
-    ``common/thd.py``): an uncut item stores its final state only where the plan's ``SEQ_PLAN_STORE`` word is nonzero."""
+    ``common/thd.py``): an uncut item stores its final state only where the plan's ``SEQ_PLAN_STORE`` word is nonzero and
+    the sequence ends on a block boundary."""
     if cutlass.const_expr(chain):
         slot, head_idx, row_start, row_end, num_chunks, final_dst, dstate_dst = piece_item_bounds(
             b_t, n_heads_out, mCuSeqlens, mRowBase, mSlotRows, src, expand_num, first_head_lo, first_slot
@@ -1072,7 +1073,10 @@ def write_item(
         mWorkItems[dst, 7] = batch_end
         final_dst = batch_idx
         if cutlass.const_expr(mSeqPlan is not None):
-            final_dst = batch_idx if cutlass.Int32(mSeqPlan[batch_idx, SEQ_PLAN_STORE]) != cutlass.Int32(0) else cutlass.Int32(-1)
+            # a sequence that ends inside a block stores at its last block boundary, in the prefill's chunk loop
+            ends_block = (batch_end > batch_start) and ((batch_end - batch_start) % cutlass.Int32(b_t * expand_num) == cutlass.Int32(0))
+            stored = (cutlass.Int32(mSeqPlan[batch_idx, SEQ_PLAN_STORE]) != cutlass.Int32(0)) and ends_block
+            final_dst = batch_idx if stored else cutlass.Int32(-1)
         mWorkItems[dst, WORK_ITEM_FINAL_DST] = final_dst
         mWorkItems[dst, WORK_ITEM_DSTATE_DST] = batch_idx
     else:
