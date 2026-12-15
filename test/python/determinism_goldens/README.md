@@ -4,6 +4,28 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM120 D256 forward output
+
+`test_dsl_sm120_d256_output_replay` checks FP16 and BF16 causal packed GQA (12 Q heads, 2 KV heads,
+D256/V248, 64 × 64 tile). Eight executions with fresh output buffers check O and LSE bytes under
+concurrent stream work. Changing the neighboring sequence and its lengths preserves the first
+sequence's bytes. An FP32 reference checks the values, and a sentinel checks the eight padding
+elements after each output row.
+
+On GeForce RTX 5090 (SM120), cuDNN 9.9 and CuTe DSL 4.8.0, the two output replay cases,
+two paged THD cases, two warm stress cases and three dead-row cases passed (9 passed) from
+`test/python` with `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 pytest -m L0 sdpa/frost/test_sdpa_fwd_dsl_sm120.py -k 'd256_output_replay or d256_paged_thd_refill or d256_paged_refill_warm or pack_gqa_dead_rows_never_store'`.
+SM121 and cross-runtime replay remain unverified. The output permutation changes no arithmetic or golden files.
+
+`test_dsl_sm120_d256_paged_thd_refill` covers BF16 (M128, 16-row pages) and FP16 (M64, 32-row pages).
+Independent K and V tables, bottom-right causal masking and partial final pages exercise repeated
+barrier phases. The test checks O and LSE against FP32, eight bytewise replays and the unused
+capacity of both outputs. This test does not establish batch invariance for paged attention.
+
+`test_dsl_sm120_d256_paged_refill_warm` checks independent table strides and four refills in the
+same launch for FP16 and BF16. The warm stress control reproduced on RTX 5090. The 256 warm and
+256 poisoned launches per dtype reported no differing bytes.
+
 ### SM120 FP16/BF16 fused backward with a negative attn_scale (2026-12-14 PT)
 
 `sdpa/frost/test_sdpa_bwd_dsl_sm120.py::test_sdpa_bwd_dsl_sm120_deterministic_bitwise` runs `pygraph.sdpa_backward` with
