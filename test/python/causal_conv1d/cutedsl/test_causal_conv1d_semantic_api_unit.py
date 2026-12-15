@@ -123,9 +123,10 @@ def test_dense_native_route_is_bdt_public_and_btd_zero_copy(monkeypatch):
 
     monkeypatch.setattr(module, "_can_route_causal_conv1d_bulk", lambda *args: True)
 
-    def run(x_btd, native_weight, bias, cu_seqlens):
+    def run(x_btd, native_weight, bias, cu_seqlens, forward_output=None):
         observed.update(x_btd=x_btd, weight=native_weight, bias=bias)
         assert cu_seqlens is None
+        assert forward_output is None  # inference runs native's own forward
         return torch.empty_like(x_btd)
 
     monkeypatch.setattr(module, "_run_causal_conv1d_bulk_backend", run)
@@ -513,8 +514,9 @@ def test_cu_seqlens_packed_route_returns_a_tensor_and_is_mutually_exclusive(
 
     monkeypatch.setattr(module, "_can_route_causal_conv1d_bulk", lambda *args: True)
 
-    def run(x_btd, native_weight, bias, native_cu_seqlens):
+    def run(x_btd, native_weight, bias, native_cu_seqlens, forward_output=None):
         observed.update(x_btd=x_btd, weight=native_weight, cu_seqlens=native_cu_seqlens)
+        assert forward_output is None  # inference runs native's own forward
         return output_btd
 
     monkeypatch.setattr(module, "_run_causal_conv1d_bulk_backend", run)
