@@ -30,9 +30,8 @@ FROST_SOURCE_DIGEST = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:1
 I32 = cutlass.Int32
 F32 = cutlass.Float32
 
-# Geometry: GQ head rows per query in the MMA tiles, HKV in (1, 2) KV heads. The kernels take HKV and GH, the real
-# query heads per KV head (12, or 6 for the four-way tensor-parallel shard), as compile-time parameters: with GH < GQ
-# the tile rows past GH read zero Q / dO, lse = +inf and delta = 0, so their P and dS are zero and dQ skips them.
+# Each KV group has GQ rows in the MMA tiles and GH real query heads.
+# Padded rows read zero Q and dO, +inf LSE and zero delta. They contribute no gradients.
 GQ = 12
 D = 256
 SPARSE_CAP = 513  # blocks per query past the dense prefix: top-512 complete blocks and the causal tail block
@@ -114,6 +113,16 @@ def _pad(hkv):
 def _rec_w(hkv):
     # int32 words per (query, block) record: P[4 tokens][12 * hkv heads] bf16, then dS in the same layout
     return 48 * hkv
+
+
+@cute.jit
+def _load_padded_q_do(dst_q, dst_do, tma_q, tma_do, bar, slab, row, gh: cutlass.Constexpr):
+    # Place the two KV groups in separate 12-row slots. Shared memory starts zeroed.
+    for hk in cutlass.range_constexpr(2):
+        offset = hk * GQ * 128 // 4
+        coord = (slab * 64, hk * gh, row)
+        prims.cp_async_bulk_tensor_shared_cta_global(dst_q + offset, tma_q.get_ptr(), coord, bar)
+        prims.cp_async_bulk_tensor_shared_cta_global(dst_do + offset, tma_do.get_ptr(), coord, bar)
 
 
 @cute.jit
@@ -378,8 +387,6 @@ def qsa_bwd_sparse_query_kernel(
                         nchunks = (nblk + (CHB - 1)) // CHB
                         _wait(b_qe, (nq & 1) ^ 1)
                         if prims.elect_sync():
-                            # Q / dO rows of the item: the query's 24 head rows, or 12 of each query of the pair (the
-                            # partner's rows land 1.5 KB into every slab)
                             nqq = I32(1)
                             if cutlass.const_expr(PAIR):
                                 if j + 1 < nsq:
@@ -389,20 +396,32 @@ def qsa_bwd_sparse_query_kernel(
                                 if h < nqq:
                                     qh = (p_sparse_queries + (j + h)).load()
                                     for s in cutlass.range_constexpr(4):
-                                        prims.cp_async_bulk_tensor_shared_cta_global(
-                                            sbase + (OFF_Q + s * QSLAB + h * (QSLAB // 2)) // 4,
-                                            tma_q.get_ptr(),
-                                            (s * 64, 0, qh),
-                                            b_qf,
-                                            l2_cache_hint=hint_q,
-                                        )
-                                        prims.cp_async_bulk_tensor_shared_cta_global(
-                                            sbase + (OFF_DO + s * QSLAB + h * (QSLAB // 2)) // 4,
-                                            tma_do.get_ptr(),
-                                            (s * 64, 0, qh),
-                                            b_qf,
-                                            l2_cache_hint=hint_q,
-                                        )
+                                        if cutlass.const_expr(HKV == 2 and GH < GQ):
+                                            _load_padded_q_do(
+                                                sbase + (OFF_Q + s * QSLAB) // 4,
+                                                sbase + (OFF_DO + s * QSLAB) // 4,
+                                                tma_q,
+                                                tma_do,
+                                                b_qf,
+                                                s,
+                                                qh,
+                                                GH,
+                                            )
+                                        else:
+                                            prims.cp_async_bulk_tensor_shared_cta_global(
+                                                sbase + (OFF_Q + s * QSLAB + h * (QSLAB // 2)) // 4,
+                                                tma_q.get_ptr(),
+                                                (s * 64, 0, qh),
+                                                b_qf,
+                                                l2_cache_hint=hint_q,
+                                            )
+                                            prims.cp_async_bulk_tensor_shared_cta_global(
+                                                sbase + (OFF_DO + s * QSLAB + h * (QSLAB // 2)) // 4,
+                                                tma_do.get_ptr(),
+                                                (s * 64, 0, qh),
+                                                b_qf,
+                                                l2_cache_hint=hint_q,
+                                            )
                         # this lane's block slot of the next chunk, loaded one chunk ahead with the column clamped to a
                         # valid one
                         m0 = jl
@@ -788,8 +807,7 @@ def qsa_bwd_sparse_query_kernel(
                                 prims.store_ext(prw[2 * u : 2 * u + 2], rbase + 2 * u, cache_modifier=prims.StoreCacheModifier.CS)
                                 prims.store_ext(drw[2 * u : 2 * u + 2], rbase + REC_W // 2 + 2 * u, cache_modifier=prims.StoreCacheModifier.CS)
 
-                    # ---- dQ of the item: dQ^T[dim, 12 * query + head] from TMEM -> dq[query row, head, dim], which
-                    # for two KV heads is dq[row, kv head * 12 + head, dim]
+                    # Store dQ from padded tile slots into the compact query-head layout.
                     _wait(b_dqf, nq & 1)
                     prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                     dqv = []
@@ -818,14 +836,14 @@ def qsa_bwd_sparse_query_kernel(
                                 qb = p_dq + (qrow * (HQ * D) + dim)
                                 if o0_h == 0:
                                     for n in cutlass.range_constexpr(GH if PAIR else HQ):
-                                        (qb + n * D).store(dqv[hh][h * GQ + n])
+                                        (qb + n * D).store(dqv[hh][h * GQ + n + (n // GH) * (GQ - GH)])
                                 else:
                                     for n in cutlass.range_constexpr(GH if PAIR else HQ):
                                         prims.red(
                                             prims.ReductionOp.ADD,
                                             prims.ReductionType.F32,
                                             qb + n * D,
-                                            dqv[hh][h * GQ + n],
+                                            dqv[hh][h * GQ + n + (n // GH) * (GQ - GH)],
                                             mem_order=prims.MemOrder.RELAXED,
                                             mem_scope=prims.MemScope.GPU,
                                             cache_hint=cutlass.Int64(L2_EVICT_FIRST),
@@ -1058,7 +1076,7 @@ def _sparse_query_host(
     stream: cuda_driver.CUstream,
 ):
     T = k.shape[0]
-    qbox = (1, GH * HKV, 64)
+    qbox = (1, GH if HKV == 2 and GH < GQ else GH * HKV, 64)
     tma_q = cuda.create_tensor_map_tiled_from_view(q, box_dims=qbox, stride_order=(2, 1, 0), swizzle=cuda.TensorMapSwizzle.s128b)
     tma_do = cuda.create_tensor_map_tiled_from_view(do, box_dims=qbox, stride_order=(2, 1, 0), swizzle=cuda.TensorMapSwizzle.s128b)
     if cutlass.const_expr(HKV == 1):
@@ -1290,12 +1308,14 @@ def qsa_bwd_sparse_key_kernel(
                             if i < nq:
                                 if cutlass.const_expr(HKV == 2):
                                     for s in cutlass.range_constexpr(4):
-                                        prims.cp_async_bulk_tensor_shared_cta_global(
-                                            sb + (PB.off_q + s * PB.slab + i * 3072) // 4, tma_q.get_ptr(), (s * 64, 0, qids[i]), b_full.subview(slot)
-                                        )
-                                        prims.cp_async_bulk_tensor_shared_cta_global(
-                                            sb + (PB.off_do + s * PB.slab + i * 3072) // 4, tma_do.get_ptr(), (s * 64, 0, qids[i]), b_full.subview(slot)
-                                        )
+                                        dst_q = sb + (PB.off_q + s * PB.slab + i * 3072) // 4
+                                        dst_do = sb + (PB.off_do + s * PB.slab + i * 3072) // 4
+                                        bar = b_full.subview(slot)
+                                        if cutlass.const_expr(GH < GQ):
+                                            _load_padded_q_do(dst_q, dst_do, tma_q, tma_do, bar, s, qids[i], GH)
+                                        else:
+                                            prims.cp_async_bulk_tensor_shared_cta_global(dst_q, tma_q.get_ptr(), (s * 64, 0, qids[i]), bar)
+                                            prims.cp_async_bulk_tensor_shared_cta_global(dst_do, tma_do.get_ptr(), (s * 64, 0, qids[i]), bar)
                                 elif cutlass.const_expr(GH == GQ):
                                     prims.cp_async_bulk_tensor_shared_cta_global(
                                         sb + (PB.off_q + i * 4 * PB.slab) // 4, tma_q.get_ptr(), (0, 0, 0, qids[i]), b_full.subview(slot)
@@ -1619,8 +1639,9 @@ def _sparse_key_host(
 ):
     T = q.shape[0]
     if cutlass.const_expr(HKV == 2):
-        tma_q = cuda.create_tensor_map_tiled_from_view(q, box_dims=(1, 24, 64), stride_order=(2, 1, 0), swizzle=cuda.TensorMapSwizzle.s128b)
-        tma_do = cuda.create_tensor_map_tiled_from_view(do, box_dims=(1, 24, 64), stride_order=(2, 1, 0), swizzle=cuda.TensorMapSwizzle.s128b)
+        qbox = (1, GH if GH < GQ else 2 * GH, 64)
+        tma_q = cuda.create_tensor_map_tiled_from_view(q, box_dims=qbox, stride_order=(2, 1, 0), swizzle=cuda.TensorMapSwizzle.s128b)
+        tma_do = cuda.create_tensor_map_tiled_from_view(do, box_dims=qbox, stride_order=(2, 1, 0), swizzle=cuda.TensorMapSwizzle.s128b)
     else:
         # a query's 12 head rows of all 4 slabs in one box, slab-major in SMEM
         q_layout = cute.make_layout((T, GH, 4, 64), stride=(GH * D, D, 64, 1))

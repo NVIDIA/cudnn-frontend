@@ -26,6 +26,7 @@ from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_tensor
 from cutlass.cute.runtime import make_fake_stream
 from cuda.bindings import driver as _cuda
 from cutlass.cute.arch import clc as cute_clc
+from cudnn.frost.pdl import graph_pdl_default
 
 # @@INJECT_TILE_CONSTANTS@@
 
@@ -46,7 +47,7 @@ _cta_group_shift = cta_group.bit_length() - 1
 CLC_SCHED_STAGES = 1
 
 # Programmatic Dependent Launch (PDL, sm_90+).
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 
 # Double-buffer for the TMA-store epilogue path.
 EPI_SMEM_STAGES = 2
@@ -1200,7 +1201,7 @@ def _kernel(
         nvvm.barrier_cluster_wait()
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

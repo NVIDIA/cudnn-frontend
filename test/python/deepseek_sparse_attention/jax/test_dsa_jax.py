@@ -66,12 +66,13 @@ def test_indexer_jax_matches_native_math():
     np.testing.assert_allclose(np.asarray(got[valid]), np.asarray(ref[valid]), atol=2e-5, rtol=2e-5)
 
 
-@pytest.mark.parametrize("lengths", [(21, 33), (3, 33)])
+# The last entry packs interior and trailing empty sequences, more slots than a warp has lanes.
+@pytest.mark.parametrize("lengths", [(21, 33), (3, 33), (21, 0, 33, 7, *[0] * 40)])
 def test_indexer_jax_thd_matches_independent_sequences(lengths):
     compressed = [n // 4 for n in lengths]
     # The last prefix pair repeats: an empty sequence.
-    cu_q = jnp.array([0, lengths[0], sum(lengths), sum(lengths)], jnp.int32)
-    cu_k = jnp.array([0, compressed[0], sum(compressed), sum(compressed)], jnp.int32)
+    cu_q = jnp.array([0, *np.cumsum(lengths), sum(lengths)], jnp.int32)
+    cu_k = jnp.array([0, *np.cumsum(compressed), sum(compressed)], jnp.int32)
     # One extra NaN row of capacity in each tensor must not be read.
     key = jax.random.key(12)
     q = jax.random.normal(key, (sum(lengths) + 1, 64, 128), jnp.bfloat16).at[-1].set(jnp.nan)

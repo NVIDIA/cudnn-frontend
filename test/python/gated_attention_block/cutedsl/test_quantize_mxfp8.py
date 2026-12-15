@@ -731,6 +731,7 @@ _SASS_PROBE = textwrap.dedent("""
     """)
 
 
+@pytest.mark.host_only(107)
 @pytest.mark.parametrize(
     "axis, sf_layout, transposed, packed, e8m0_cvts",
     [
@@ -1269,6 +1270,7 @@ _DUAL_SASS_PROBE = textwrap.dedent("""
     """)
 
 
+@pytest.mark.host_only(107)
 @pytest.mark.parametrize("canonical", [False, True], ids=["sdpa-pair", "canonical-pair"])
 def test_dual_axis_sm107_trace_compile_has_no_spills(canonical, tmp_path):
     """The dual arm compiled for Rubin here (no device match needed), decoded with an nvdisasm that knows sm_107a: STL/LDL must be 0

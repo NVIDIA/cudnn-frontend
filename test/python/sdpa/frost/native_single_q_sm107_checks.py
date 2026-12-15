@@ -162,7 +162,7 @@ def test_one_q_forced_rescale(dtype_name, bottom_right, window_left, window_righ
         q=nodes["q"],
         k=nodes["k"],
         v=nodes["v"],
-        is_inference=False,
+        generate_stats=True,
         attn_scale=0.125,
         diagonal_band_right_bound=window_right,
         use_padding_mask=True,

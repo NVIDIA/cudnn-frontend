@@ -14,7 +14,6 @@ Directory-specific guides: [include/cudnn_frontend/AGENTS.md](include/cudnn_fron
 | `samples/` | C++ samples (Catch2 binaries `samples`, `legacy_samples`) and Python notebooks |
 | `test/` | `test/cpp` (Catch2 binary `tests`) and `test/python` (pytest) |
 | `benchmark/` | Standalone perf harnesses (SDPA training, norms, DSA, CuTeDSL fusions); each has a README |
-| `tools/cudnn_repro/` | Standalone CLI that parses cuDNN logs into repro commands (own pyproject) |
 | `docs/` | Markdown docs: `operations/` (graph and OSS API reference), how-to guides |
 | `cmake/cuDNN.cmake` | Locates the cuDNN backend library (or reuses existing `CUDNN::` targets) |
 | `skills/` | Agent skills (see [Agent skills](#agent-skills)) |
@@ -116,6 +115,7 @@ The internal pipeline's `analysis:guardwords_scan` scans the whole tree, docs in
 - No `__getattr__` forwarding to another object. No broad `except` that silently changes the result.
 - A graph-API engine builds for the device in scope (`frost.device.current_device()` inside the graph's `build_device`, or `ctx.handle.device`) and launches on `ctx.stream`. It never calls `torch.cuda.current_device()`, reads device 0, or falls back with `stream or 0`. Detectors: `engines.base.require_stream` refuses a missing stream; the `python-source-invariants` pre-commit hook flags a device-0 property query.
 - Every `execute()` argument (`context`, overrides, workspace) is honored or rejected by the graph; a plan never drops one silently.
+- A graph's `sm_count` below the device's SM count is honored or declined. An engine sets `honors_sm_count` only when every kernel its plans launch occupies at most `min(sm_count, device SMs)` SMs and its heuristics read that budget instead of the device. Detector: `engines.base.check_engine_support` declines the rest; `test/python/core/test_sm_carveout.py`.
 - A cache of device facts (arch, SM count, shared memory) or of handles is keyed by device ordinal; a handle cache is also per thread. Detector: grep `lru_cache` and module globals next to `get_device_capability` / `get_device_properties` / `create_handle`.
 - License headers: NVIDIA-only code is `SPDX-License-Identifier: Apache-2.0`. Code derived from a third party keeps its upstream license and is listed in [LICENSING.md](LICENSING.md).
 - Kernels not behind the graph API (HSTU, BSA, DSA, NSA, CSA, flex attention, `gemm/cutedsl`, ...) belong to their contributing teams. Fix clear bugs there; do not impose graph-API conventions.
@@ -133,7 +133,7 @@ The internal pipeline's `analysis:guardwords_scan` scans the whole tree, docs in
 
 ## Agent skills
 
-Reusable task recipes live in `skills/` (auto-discovered by Claude Code via `.claude/skills` and by Codex via `.agents/skills`; other agents: read the relevant `skills/<name>/SKILL.md` before starting a matching task):
+Reusable task recipes live in `skills/`. Read the relevant `skills/<name>/SKILL.md` before starting a matching task:
 
 - `skills/cutedsl-kernel-integration/` — integrating a CuTeDSL kernel as a frontend-only Python API end to end (API class, wrapper, exports, docs, tests).
 - [skills/determinism_tests/](skills/determinism_tests/SKILL.md) — required for new numerical APIs and changes to kernels, datatypes, or GPU targets: add and run L0 determinism tests, then update the API support page.
@@ -154,6 +154,8 @@ A draft PR gets no automatic review and skips the GitHub checks. Mark it ready (
 Leave `closed-*` and `open-*` labels for maintainers; Milestone/Projects sidebar fields are set by reviewers/maintainers, not authors.
 
 ## Reviewing a PR (human or agent)
+
+- Do not commit symlinks, including agent skill discovery links. Check the full proposed tree with `git ls-tree -r HEAD`; no entry may have mode `120000`.
 
 ### Kernel determinism and batch invariance
 

@@ -602,8 +602,7 @@ class BlockScaledMoEGroupedGemmWgradReuseKernel(BlockScaledMoEGroupedGemmWgradDe
         if cutlass.const_expr(self._trigger_after_wait):
             cute.arch.griddepcontrol_launch_dependents()
 
-        # TMEM: epilogue warp 0 allocates, and the MMA and epilogue warps wait at this one site: the allocation
-        # barrier is aligned, so every warp must reach it at the same instruction
+        # TMEM: epilogue warp 0 allocates, and the MMA and epilogue warps wait at this one site.
         tmem.allocate(self.num_tmem_alloc_cols)
         if warp_idx <= self.mma_warp_id:
             named_barrier_sync_unaligned(tmem_alloc_barrier.barrier_id, tmem_alloc_barrier.num_threads)
@@ -1259,7 +1258,7 @@ class BlockScaledMoEGroupedGemmWgradReuseKernel(BlockScaledMoEGroupedGemmWgradDe
             cute.arch.cp_async_bulk_wait_group(0, read=True)
 
             tmem.relinquish_alloc_permit()
-            named_barrier_sync_unaligned(epilog_sync_barrier.barrier_id, epilog_sync_barrier.num_threads)
+            epilog_sync_barrier.arrive_and_wait()
             tmem.free(acc_tmem_ptr)
 
         # pdl_mode='trigger_then_wait_at_exit': every thread waits for the grid before this one last, so this grid ends

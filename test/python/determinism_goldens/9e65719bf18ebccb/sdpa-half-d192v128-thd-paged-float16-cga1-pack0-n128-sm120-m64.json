@@ -1,0 +1,91 @@
+{
+  "inputs": {
+    "k": {
+      "dtype": "torch.float16",
+      "sha256": "d3e05616c88a56cedaa5ef2fadf1906e1897abde4d1f01cce85fea63ec67c7aa",
+      "shape": [
+        89,
+        2,
+        16,
+        192
+      ]
+    },
+    "kt": {
+      "dtype": "torch.int32",
+      "sha256": "c27dbe1eb0aa4f07d5cdeb3abf578f1329f844a4532a1eb47dfd724d50f9aa1c",
+      "shape": [
+        5,
+        17
+      ]
+    },
+    "q": {
+      "dtype": "torch.float16",
+      "sha256": "23f01cae3c35d69fe8e8c09f5ae3671cefd6a24a24cbbf8684881c22f55277c8",
+      "shape": [
+        5,
+        8,
+        17,
+        192
+      ]
+    },
+    "sink": {
+      "dtype": "torch.float32",
+      "sha256": "4b3f7f735a63b0c69d84e4625e084644be609dc28209b5046f7bd99cae3acb45",
+      "shape": [
+        8
+      ]
+    },
+    "v": {
+      "dtype": "torch.float16",
+      "sha256": "b7120386ebfd7e47f791e703e62a39bc297b3470f19ec025cd2a7b893afd0e86",
+      "shape": [
+        89,
+        2,
+        16,
+        128
+      ]
+    },
+    "vt": {
+      "dtype": "torch.int32",
+      "sha256": "7cbe8ceff78730d843c2fa0143b61b8274f025b7e01ae51bce97184ea188f459",
+      "shape": [
+        5,
+        17
+      ]
+    }
+  },
+  "outputs": {
+    "lse": {
+      "dtype": "torch.float32",
+      "sha256": "b6d8932f64d67aa3453360797619900a958117a329fd7b6a9e6fac8cb6234d66",
+      "shape": [
+        26,
+        8
+      ]
+    },
+    "o": {
+      "dtype": "torch.float16",
+      "sha256": "991f6951a5a74eb52c17f2863db376af2506b4a2a2beafe9e4af7c2d11251804",
+      "shape": [
+        26,
+        8,
+        128
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.0",
+    "cuda_driver": 13050,
+    "cudnn": 92400,
+    "cutlass": "4.8.0",
+    "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "sm": [
+      12,
+      0
+    ],
+    "sm_count": 188,
+    "torch": "2.14.1+cu130",
+    "tvm_ffi": "0.1.14.post1"
+  },
+  "schema": 1
+}

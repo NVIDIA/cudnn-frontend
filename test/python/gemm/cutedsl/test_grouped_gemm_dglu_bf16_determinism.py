@@ -7,7 +7,7 @@ By default each N-tile adds its ``dprob[token]`` partial with an fp32 atomic, so
 tile arrival order once N spans more than one 256-wide tile. ``deterministic=True`` gives each
 (token, N-tile) partial its own fp32 slot and sums the slots in a fixed order on the launch stream.
 
-The suite covers both activations, dense and discrete weights, the static and dynamic schedulers,
+The suite covers all three activations, dense and discrete weights, the static and dynamic schedulers,
 ragged and empty experts, capacity past the last expert, natural-rank tensors and both GLU branch
 orders. dprob and D are compared as raw bytes across replays under concurrent work and across expert
 reordering, duplication and neighbor changes; the reference and the atomic path are separate
@@ -32,7 +32,7 @@ pytestmark = pytest.mark.L0
 GROUP_M = (512, 0, 256, 768)
 TAIL_M = 256
 N, K = 1024, 256  # four 256-wide N tiles per token
-ACTIVATIONS = [("dswiglu", 0.0), ("dgeglu", 1.0)]
+ACTIVATIONS = [("dswiglu", 0.0), ("dgeglu", 1.0), ("dsituglu", 0.0)]
 
 
 @pytest.fixture(autouse=True)
@@ -102,6 +102,8 @@ def test_bf16_deterministic_dprob(act_func, linear_offset, discrete, use_dynamic
     """Bit-exact dprob over replays, same D as the atomic path, and the reference's values."""
     from cudnn.gemm.cutedsl.grouped.dglu import api as dglu_api
 
+    if act_func == "dsituglu" and torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("BF16 dsituglu requires SM100/SM103")
     p = make_problem()
     valid_m = p["valid_m"]
     launch = dict(discrete=discrete, use_dynamic_sched=use_dynamic_sched)
@@ -125,12 +127,18 @@ def test_bf16_deterministic_dprob(act_func, linear_offset, discrete, use_dynamic
 
 
 @torch_fork_set_rng(seed=1)
-@pytest.mark.parametrize("glu_layout", ["interleaved_32", "gate_then_up"])
-@pytest.mark.parametrize("act_func", ["dswiglu", "dgeglu"])
-def test_bf16_deterministic_dprob_expert_batch_invariance(act_func, glu_layout):
+@pytest.mark.parametrize(
+    "act_func,glu_layout,situ_options",
+    [pytest.param(act_func, layout, {}, id=f"{act_func}-{layout}") for act_func, _ in ACTIVATIONS for layout in ("interleaved_32", "gate_then_up")]
+    + [pytest.param("dsituglu", "gate_then_up", dict(situ_beta1=2.5, situ_beta2=10.0), id="dsituglu-gate_then_up-custom-beta")],
+)
+def test_bf16_deterministic_dprob_expert_batch_invariance(act_func, glu_layout, situ_options):
     """An expert's dprob and D bytes do not depend on which experts share the launch."""
-    if glu_layout == "gate_then_up" and (act_func != "dswiglu" or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7))):
-        pytest.skip("BF16 gate_then_up dGLU is dSwiGLU on SM100/103/107 only")
+    cc = torch.cuda.get_device_capability()
+    if act_func == "dsituglu" and cc not in ((10, 0), (10, 3)):
+        pytest.skip("BF16 dsituglu requires SM100/SM103")
+    if glu_layout == "gate_then_up" and (cc not in ((10, 0), (10, 3), (10, 7)) or (cc == (10, 7) and act_func != "dswiglu")):
+        pytest.skip("BF16 gate_then_up dGLU requires SM100/SM103 (or SM107 for dswiglu)")
     group_m = (512, 256, 768)
     p = make_problem(group_m=group_m, tail_m=0, seed=1)
     # Natural ranks: A (m, k), C (m, 2n), prob/dprob (m,), B (experts, n, k).
@@ -158,10 +166,14 @@ def test_bf16_deterministic_dprob_expert_batch_invariance(act_func, glu_layout):
             glu_layout=glu_layout,
             use_dynamic_sched=True,
             deterministic=True,
+            **situ_options,
         )
         return {name: t.clone() for name, t in outputs(result, len(rows)).items()}, rows
 
-    packed, _ = invoke((0, 1, 2))
+    if situ_options:
+        packed = assert_replays(lambda: invoke((0, 1, 2))[0], repeats=4)
+    else:
+        packed, _ = invoke((0, 1, 2))
     for order in ((2,), (2, 0, 1), (1, 1)):  # alone, reordered, duplicated
         result, rows = invoke(order)
         assert_bitwise(result, {name: t[rows] for name, t in packed.items()}, f"order {order}")

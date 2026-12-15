@@ -107,6 +107,7 @@ from .sm100_conv_wgrad import (
     _select_wgrad_epi_datapath,
     check_config,
 )
+from cudnn.frost.pdl import graph_pdl_default
 
 # The engine enforces 16-byte channel alignment on X and dW, so C is always a
 # multiple of 128 // c_dtype.width >= 4 elements; 4 FP32 elements (16 B)
@@ -534,7 +535,7 @@ def _kernel(
             prims.tcgen05_dealloc(prims.make_tmem_ptr(tmem_raw_addr, cutlass.Float32), _TMEM_COLS, group=cta_group)
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 
 class _SplitKWgradKernel:
@@ -668,7 +669,7 @@ class _SplitKWgradKernel:
             grid=grid,
             block=(_NUM_WARPS * _WARP_SIZE, 1, 1),
             cluster=(config.cta_group, 1, 1),
-            use_pdl=True,
+            use_pdl=graph_pdl_default(),
             stream=stream,
             smem_merge_branch_allocs=True,
             min_blocks_per_mp=1,
@@ -699,7 +700,7 @@ class _SplitKWgradKernel:
                 1,
             ),
             block=(SPLITK_REDUCE_THREADS, 1, 1),
-            use_pdl=True,
+            use_pdl=graph_pdl_default(),
             stream=stream,
         )
 

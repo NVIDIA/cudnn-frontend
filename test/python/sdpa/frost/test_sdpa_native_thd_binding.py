@@ -303,6 +303,69 @@ def test_native_stats_and_workspace_contracts():
         _native(s, dict(facts, sinks=facts["lse"]))
 
 
+def _score_fixture(layout="NH", outputs=("score_max", "score_sum_exp")):
+    """``_fixture`` with score outputs in Stats' layout (separate storage for each)."""
+    s, facts, frames = _fixture(layout=layout)
+    s.has_score_max, s.has_score_sum_exp = "score_max" in outputs, "score_sum_exp" in outputs
+    s.native = cudnn._pybind_module._SdpaThdBinder(s)
+    for i, role in enumerate(outputs):
+        facts[role] = facts["lse"]._replace(ptr=0x60000 + i * 0x1000)
+    return s, facts, frames
+
+
+@pytest.mark.parametrize("outputs", [("score_max", "score_sum_exp"), ("score_max",), ("score_sum_exp",)], ids=["both", "max", "sum_exp"])
+@pytest.mark.parametrize("layout", ["NH", "HN"])
+def test_native_score_outputs_match_python_contract(layout, outputs):
+    s, facts, _ = _score_fixture(layout, outputs)
+    frame = _equal(s, facts)
+    for i, role in enumerate(outputs):
+        assert frame[s.index[role + "_ptr"]] == 0x60000 + i * 0x1000
+    for role in {"score_max", "score_sum_exp"} - set(outputs):
+        assert frame[s.index[role + "_ptr"]] is None
+
+
+@pytest.mark.parametrize(
+    "updates",
+    [
+        {"dtype": "bfloat16"},
+        {"ptr": 0x60002},
+        {"device": (2, 1)},
+        {"shape": (1, 8, 15)},
+        {"strides": (128, 17, 1)},
+        {"span": 127},
+        "missing",
+    ],
+)
+def test_native_rejects_invalid_score_outputs(updates):
+    s, facts, frames = _score_fixture("HN")
+    _equal(s, facts)
+    changed = dict(facts)
+    if updates == "missing":
+        del changed["score_sum_exp"]
+    else:
+        changed["score_sum_exp"] = facts["score_sum_exp"]._replace(**updates)
+    with pytest.raises(ValueError):
+        _reference(s, changed)
+    with pytest.raises(ValueError):
+        _native(s, changed)
+
+
+def test_native_rejects_score_outputs_on_a_plan_without_them():
+    s, facts, _ = _fixture(layout="NH")
+    unexpected = dict(facts, score_max=facts["lse"]._replace(ptr=0x60000))
+    with pytest.raises(ValueError, match="without score_max"):
+        _native(s, unexpected)
+    with pytest.raises(ValueError, match="without score_max"):
+        _reference(s, unexpected)
+
+
+def test_native_score_outputs_need_an_unpadded_stats_reference():
+    s, _, _ = _fixture(layout="NH")
+    s.has_score_max, s.lse_padded = True, True
+    with pytest.raises(ValueError, match="unpadded Stats-layout reference"):
+        cudnn._pybind_module._SdpaThdBinder(s)
+
+
 @pytest.mark.parametrize("bind", [_native, _reference], ids=["native", "python"])
 def test_head_major_padding_separates_logical_rows_from_storage(bind):
     s, facts, _ = _fixture(layout="HN")

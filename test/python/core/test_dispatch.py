@@ -2091,3 +2091,47 @@ def test_behavior_notes_follow_plan_configuration_and_selection(monkeypatch):
     assert 0 in g._barred_indices() and 1 not in g._barred_indices()
     g.deselect_behavior_notes([note])
     assert {0, 1}.issubset(g._barred_indices())
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "entries, want",
+    [
+        pytest.param([(1, None), (5, "FALLBACK"), (9, "A"), (8, "A")], 9, id="first-A-entry"),
+        pytest.param([(7, "B"), (9, "A")], 7, id="first-B-entry"),
+        pytest.param([(1, None), (5, "FALLBACK")], None, id="no-A-or-B-entry"),
+        pytest.param([], None, id="no-backend-plan"),
+    ],
+)
+def test_rank_hands_the_backend_lead_engine_to_a_family_that_declares_it(monkeypatch, entries, want):
+    """``rank`` gives a family whose facts declare ``backend_lead_engine`` the engine of the backend's first mode-A / B entry:
+    a mode-less delegate and FALLBACK entries never count, and no such entry is None (the placement keys on it)."""
+    from dataclasses import dataclass
+    from typing import Optional
+
+    import cudnn
+    from cudnn.engines import heuristics, manifest
+    from cudnn.engines.base import PlanConfig
+
+    @dataclass(frozen=True)
+    class Facts:
+        backend_lead_engine: Optional[int] = None
+
+    seen = []
+
+    def hook(kind, facts, offered):
+        seen.append(facts.backend_lead_engine)
+        return []
+
+    class Graph:
+        def _facts_for(self, analyzer):
+            return analyzer(self)
+
+    family = object()
+    monkeypatch.setattr(manifest, "family_for", lambda graph: family)
+    monkeypatch.setattr(manifest, "resolve_heuristics", lambda fam: hook)
+    monkeypatch.setattr(manifest, "resolve_analyzer", lambda fam: lambda graph: Facts())
+    modes = {"A": cudnn.heur_mode.A, "B": cudnn.heur_mode.B, "FALLBACK": cudnn.heur_mode.FALLBACK, None: None}
+    plans = [PlanConfig(e, None, cpp_index=i, mode=modes[m]) for i, (e, m) in enumerate(entries)]
+    heuristics.rank(Graph(), [], plans, [cudnn.heur_mode.A, cudnn.heur_mode.B, cudnn.heur_mode.FALLBACK])
+    assert seen and set(seen) == {want}, seen

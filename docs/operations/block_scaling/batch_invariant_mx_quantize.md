@@ -42,6 +42,16 @@ gs  = min( gs0 / row_amax, FLT_MAX ), or 1 when that is 0
 per_token_scale = 1 / gs
 ```
 
+### NVFP4 4over6 recipe
+
+Passing `nvfp4_4over6` (`Recipe(err_mode, e4m3_max)` from `cudnn.quantize.batch_invariant.nvfp4_spec`, or FlashInfer's
+`NVFP44Over6Config` with `err_use_fast_math=False`) selects the exact NVFP4 4over6 recipe: each 16-element block
+evaluates two candidate E4M3 scales — `sf6 = e4m3((amax / 6) * gs)` and `sf4 = e4m3(sf6_unrounded * 1.5)` — encodes and
+reconstructs all 16 elements under both candidates, accumulates the MAE (`|d_j - x_j|`) or MSE (`(d_j - x_j)^2`) error
+in element order from `+0`, and selects `sf4` strictly when `error_4 < error_6` (ties keep `sf6`; blocks with `amax = 0`
+emit zero scale and `+0` codes, and per-token rows with `row_amax = 0` emit `per_token_scale = 0`). Per-tensor 4over6
+takes `gs` as input; per-token 4over6 takes `global_scale = 1 / (6 * e4m3_max)` (`e4m3_max` in `{448, 256}`).
+
 ## Use
 
 ```python
@@ -54,6 +64,9 @@ codes, sf = cudnn.ops.mxfp8_quantize_forward(x, "128x4")   # float8_e4m3fn [4096
 fp4, sf4 = cudnn.ops.mxfp4_quantize_forward(x, "128x4")    # uint8 [4096, 4096], uint8 [M_pad, K_pad / 32]
 nv, nsf = cudnn.ops.nvfp4_quantize_forward(x, 0.37, "128x4")                       # uint8 [4096, 4096], uint8 [M_pad, K_pad / 16]
 nv, nsf, pts = cudnn.ops.nvfp4_quantize_forward(x, 1 / (448 * 6), "128x4", per_token=True)   # pts: fp32 [4096]
+
+from cudnn.quantize.batch_invariant.nvfp4_spec import Recipe
+nv46, nsf46 = cudnn.ops.nvfp4_quantize_forward(x, 0.37, "128x4", nvfp4_4over6=Recipe("mae"))
 ```
 
 Each function returns a `TupleDict`: it unpacks as a tuple in the order below and its fields are also available by name
@@ -61,9 +74,9 @@ Each function returns a `TupleDict`: it unpacks as a tuple in the order below an
 
 | Function | Returns |
 | --- | --- |
-| `mxfp8_quantize_forward(input, sf_layout="128x4", enable_pdl=None, alignment=32)` | `x_q`: `float8_e4m3fn` of shape `(*input.shape[:-1], padded_K)`, with `padded_K = ceil(K / alignment) * alignment` (padding columns are zero bytes under a zero scale). `sf`: flat `uint8` UE8M0 scales. |
+| `mxfp8_quantize_forward(input, sf_layout="128x4", enable_pdl=None, alignment=32, *, valid=None)` | `x_q`: `float8_e4m3fn` of shape `(*input.shape[:-1], padded_K)`, with `padded_K = ceil(K / alignment) * alignment` (padding columns are zero bytes under a zero scale). `sf`: flat `uint8` UE8M0 scales. When `valid` (1-D contiguous `int32` of at least `M` entries on `input.device`) is given, the quantization kernel skips inactive-row loads (`valid[r] < 0`; host-side padding/alignment staging still copies `input` when `padded_K > K` or `input` is misaligned) and emits zero `x_q` bytes and zero `sf` bytes for inactive rows. |
 | `mxfp4_quantize_forward(input, sf_layout="128x4", enable_pdl=None)` | `fp4`: `uint8` of shape `(*input.shape[:-1], K / 2)`, two E2M1 codes per byte with element `2j` in the low nibble. `sf`: `uint8` UE8M0 scales as a `(rows, columns)` view. |
-| `nvfp4_quantize_forward(input, global_scale, sf_layout="128x4", enable_pdl=None, per_token=False)` | `fp4`: as for MXFP4. `sf`: `uint8` E4M3 scales, one per 16 elements, as a `(rows, columns)` view. With `per_token=True` also `per_token_scale`, an fp32 vector with one element per row. |
+| `nvfp4_quantize_forward(input, global_scale, sf_layout="128x4", enable_pdl=None, per_token=False, nvfp4_4over6=None)` | `fp4`: as for MXFP4. `sf`: `uint8` E4M3 scales, one per 16 elements, as a `(rows, columns)` view. With `per_token=True` also `per_token_scale`, an fp32 vector with one element per row. `nvfp4_4over6` selects the exact MAE / MSE 4over6 recipe (`e4m3_max` 448 or 256). |
 
 - `input` has shape `(..., K)` with `K` a positive multiple of 32 (16 for NVFP4) and at most 131072 bytes per row. The leading
   dimensions are flattened to rows. An input that cannot be viewed as unit-stride rows, a row stride or a base address

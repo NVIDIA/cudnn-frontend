@@ -1,10 +1,26 @@
 # MegaMoE backend
 
-The private backend provides Rubin SM107 MXFP8 execution for `cudnn.moe_ep`.
+The private backend provides MXFP8 execution for `cudnn.moe_ep` on Rubin
+SM107 and Blackwell SM100.
 
 ## Capability
 
-- CUDA Rubin SM107
+- Rubin SM107 supports inference and training, including `training_wgrad`.
+- Rubin SM107 also supports opt-in `training_backward_with_wgrad` with CuTe
+  DSL Rubin TMA overrides and a CUDA 13.4 or newer compiler. The fused path
+  requires contiguous native weights, `drop_on_overflow=False`, hidden and
+  intermediate sizes divisible by 512, and up to eight EP ranks in one
+  NVLink domain. It accepts `baseline + off` or `rolling + rank` backward
+  tuning with the default `token_back_mode`.
+- Blackwell SM100 supports training forward and backward. Grouped WGrad can
+  consume the resulting operands.
+- Rubin SM107 training backward supports epilogue and standalone combine and
+  independent rank input deduplication with the baseline and rolling profiles.
+  Blackwell SM100 uses epilogue combine and supports rank deduplication
+  through the DS3 preset. DS3 requires epilogue combine and rank deduplication
+  on both architectures.
+- Rank input deduplication requires a full-topology receive pool and fewer
+  than `2**22` required padded rows.
 - BF16 output with BF16 or MXFP8 combine
 - `hidden_size % 128 == 0`
 - `intermediate_size % 256 == 0`
@@ -13,7 +29,7 @@ The private backend provides Rubin SM107 MXFP8 execution for `cudnn.moe_ep`.
   stores the source token index in 16 bits)
 - expert-parallel group size at most 256 (the same record stores the source
   rank in 8 bits)
-- forward `fc2_bulk_store` requires `hidden_size % 256 == 0`, and an explicit
+- on Rubin SM107, forward `fc2_bulk_store` requires `hidden_size % 256 == 0` and an explicit
   stage count within the store path's limit (4 for BF16 and 2 for MXFP8 combine
   under `epi_warps`, 8 under dispatch token-back); the vendored epilogue only
   checks these at compile time, after workspace allocation
@@ -119,6 +135,24 @@ descriptor overrides (`_cutedsl.rubin_wgrad_cutedsl_error`). Kernels compile
 lazily per output specialization through `aot_compile()` (dynamic token
 extent), and a first compile during capture raises.
 
+## Fused backward and WGrad
+
+`prepare_training(enable_combine_wgrad=True)` checks mode agreement across
+the EP group and compiles the fused consumer. The workspace keeps stable
+landing and counter storage in the symmetric slab and the device work state
+and dW2 boundaries in the local slab. After the group allocates the symmetric
+root, ranks coordinate peer mapping and bindings before publishing the
+prepared state. A recoverable rank-local mapping failure releases the root
+in the same order across the group and permits the same instance to retry.
+
+`training_backward_with_wgrad()` launches producer-only dGLU on the caller's
+stream. The fused kernel reads its local row pool, shared route metadata,
+and counts. It binds dW1 A through an MN-major view and uses the saved dW1
+boundaries and this backward call's computed dW2 boundaries. The group-wide
+overflow check follows the fused launch. Warm each input geometry before
+Graph capture. The fused consumer can reuse its compiled callable across
+active token counts within the prepared capacity.
+
 ## Overflow and distributed ordering
 
 Each phase keeps overflow state private and applies the configured policy
@@ -126,6 +160,11 @@ before returning. The transport always truncates safely and derives the same
 group-wide overflow bit on every rank from the route totals already exchanged
 by the kernel, without a separate scalar collective. There is no public
 `finalize_overflow`.
+
+`TokenCommDeterministic.token_back` drains pending bulk writes to peer ranks
+before the enclosing kernel reaches its CTA tail barrier. The current vendor
+also includes dedicated communication CTA support. MoeEP uses fused placement
+and its existing routing defaults.
 
 One `MoeEp` instance supports only sequential work on one CUDA stream. The
 implementation does not bind or validate that stream, and stable symmetric
