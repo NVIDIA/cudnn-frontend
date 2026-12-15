@@ -857,8 +857,7 @@ class BlockScaleFp8Gemm:
         tmem.allocate(st.num_tmem_alloc_cols)
         # Only the promotion and MMA warps consume TMEM. The TMA warp can start its first transfer during allocation.
         if warp_idx <= MMA_WARP_BS:
-            tmem.wait_for_alloc()
-        tmem_ptr = tmem.retrieve_ptr(ACC_DTYPE)
+            named_barrier_sync_unaligned(BAR_TMEM_ALLOC, tmem_alloc_barrier.num_threads)
 
         # --- roles
         if warp_idx == TMA_WARP_BS:
@@ -886,6 +885,7 @@ class BlockScaleFp8Gemm:
             )
         if warp_idx == MMA_WARP_BS:
             cute.arch.setmaxregister_decrease(UNIFORM_REGS)
+            tmem_ptr = tmem.retrieve_ptr(ACC_DTYPE)
             tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
             blockscale_mma_loop(
                 self.lowering,
@@ -908,6 +908,7 @@ class BlockScaleFp8Gemm:
         )
         if warp_idx < NUM_PROMO_WARPS:
             cute.arch.setmaxregister_increase(PROMO_REGS)
+            tmem_ptr = tmem.retrieve_ptr(ACC_DTYPE)
             tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
             blockscale_epilogue_loop(
                 st,
@@ -939,6 +940,6 @@ class BlockScaleFp8Gemm:
 
         cute.arch.sync_threads()
         tmem.relinquish_alloc_permit()
-        tmem.free(tmem_ptr)
+        tmem.free(tmem.retrieve_ptr(ACC_DTYPE))
 
     kernel.set_name_prefix("cudnn")
