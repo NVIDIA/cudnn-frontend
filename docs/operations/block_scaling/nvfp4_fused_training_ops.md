@@ -5,7 +5,7 @@ Four CuTeDSL fused training operations that eliminate intermediate BF16/FP16 HBM
 ## Entry Points
 
 - `cudnn.ops.rmsnorm_rht_nvfp4_quantize_forward` — fused RMSNorm (+ optional residual add and `rstd` save) + optional 16-point Random Hadamard Transform (`rht_row`, `rht_col`) + optional hardware stochastic rounding + rowwise or dual (rowwise + colwise transposed) NVFP4 quantization.
-- `cudnn.ops.swiglu_nvfp4_quantize_forward` — fused SwiGLU forward (`[M, 2I] -> [M, I]`, optional symmetric `clamp_limit`) + optional RHT + rowwise (or dual rowwise + colwise) NVFP4 quantization.
+- `cudnn.ops.swiglu_nvfp4_quantize_forward` — fused SwiGLU forward (`[M, 2I] -> [M, I]`, optional `clamp_limit` capping gate at `+L` and clamping up to `[-L, +L]`) + optional RHT + rowwise (or dual rowwise + colwise) NVFP4 quantization.
 - `cudnn.ops.swiglu_nvfp4_quantize_backward` — fused SwiGLU backward (`([M, 2I], [M, I]) -> dGU [M, 2I]`, optional `clamp_limit`) + optional hardware stochastic rounding & RHT + rowwise (or dual rowwise + colwise) NVFP4 quantization.
 - `cudnn.ops.nvfp4_adamw_step_forward` — single-pass fused FP32 decoupled AdamW update + 2D `16x16` block-scaled NVFP4 weight quantization emitting bitwise-consistent `W` and `W^T` (with optional `gate_up_interleave`, pre-allocated `out_*` CUDA-graph buffers, and `next_amax` collection for delayed scaling).
 

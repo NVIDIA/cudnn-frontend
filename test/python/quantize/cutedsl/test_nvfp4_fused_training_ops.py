@@ -18,13 +18,13 @@ pytestmark = pytest.mark.L0
 _E2M1_LUT = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
 
 
-def _require_sm100() -> None:
+def _require_sm100(device: torch.device | None = None) -> None:
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     try:
         from cudnn.quantize.nvfp4_training.fused_api import _check_fused_device_and_dsl
 
-        _check_fused_device_and_dsl(torch.device("cuda"), "NVFP4 fused training tests")
+        _check_fused_device_and_dsl(device or torch.device("cuda"), "NVFP4 fused training tests")
     except (ImportError, NotImplementedError, RuntimeError) as exc:
         pytest.skip(str(exc))
 
@@ -466,9 +466,12 @@ def test_fused_ops_tuple_unpacking_stream0_and_version_bump(monkeypatch):
 
 
 def test_fused_ops_multi_device_cache_separation():
-    _require_sm100()
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
     if torch.cuda.device_count() < 2:
         pytest.skip("requires at least 2 CUDA devices")
+    for dev_idx in (0, 1):
+        _require_sm100(torch.device(f"cuda:{dev_idx}"))
     for dev_idx in (0, 1):
         dev = torch.device(f"cuda:{dev_idx}")
         x = torch.randn(64, 64, device=dev, dtype=torch.bfloat16)
@@ -539,6 +542,38 @@ def test_nvfp4_fused_ops_input_validation():
         cudnn.ops.nvfp4_adamw_step_forward(wf, gf, mf, vf, enc, step=0)
     with pytest.raises(ValueError, match="out_w_packed"):
         cudnn.ops.nvfp4_adamw_step_forward(wf, gf, mf, vf, enc, out_w_packed=torch.empty((16, 16), device="cuda", dtype=torch.uint8))
+
+    # Lazy-negative views: reject writable state/output buffers and resolve read-only inputs accurately
+    neg_w = torch._neg_view(wf)
+    neg_g = torch._neg_view(gf)
+    neg_amax = torch.complex(torch.zeros((1,), device="cuda", dtype=torch.float32), torch.ones((1,), device="cuda", dtype=torch.float32)).conj().imag
+    assert neg_w.is_neg() and neg_w.is_contiguous() and neg_g.is_neg() and neg_g.is_contiguous() and neg_amax.is_neg()
+    with pytest.raises(ValueError, match="lazy-negative"):
+        cudnn.ops.nvfp4_adamw_step_forward(neg_w, gf, mf, vf, enc)
+    with pytest.raises(ValueError, match="lazy-negative"):
+        cudnn.ops.nvfp4_adamw_step_forward(wf, gf, neg_w, vf, enc)
+    with pytest.raises(ValueError, match="lazy-negative"):
+        cudnn.ops.nvfp4_adamw_step_forward(wf, gf, mf, neg_w, enc)
+    with pytest.raises(ValueError, match="lazy-negative"):
+        cudnn.ops.nvfp4_adamw_step_forward(wf, gf, mf, vf, enc, out_amax=neg_amax)
+
+    w_a, m_a, v_a = wf.clone(), mf.clone(), vf.clone()
+    w_b, m_b, v_b = wf.clone(), mf.clone(), vf.clone()
+    out_a = cudnn.ops.nvfp4_adamw_step_forward(w_a, neg_g, m_a, v_a, enc)
+    out_b = cudnn.ops.nvfp4_adamw_step_forward(w_b, neg_g.clone(), m_b, v_b, enc)
+    assert torch.equal(w_a, w_b) and torch.equal(m_a, m_b) and torch.equal(v_a, v_b)
+    assert torch.equal(out_a["packed_tensor"].view(torch.uint8), out_b["packed_tensor"].view(torch.uint8))
+    assert torch.equal(out_a["scale_tensor"].view(torch.uint8), out_b["scale_tensor"].view(torch.uint8))
+
+    x_neg = torch._neg_view(torch.randn((32, 32), device="cuda", dtype=torch.float32))
+    rw_neg = torch._neg_view(torch.ones((32,), device="cuda", dtype=torch.float32))
+    assert x_neg.is_neg() and x_neg.is_contiguous() and rw_neg.is_neg() and rw_neg.is_contiguous()
+    r_a = cudnn.ops.rmsnorm_rht_nvfp4_quantize_forward(x_neg, rw_neg, rht=False)
+    r_b = cudnn.ops.rmsnorm_rht_nvfp4_quantize_forward(x_neg.clone(), rw_neg.clone(), rht=False)
+    assert torch.equal(r_a["packed_tensor"].view(torch.uint8), r_b["packed_tensor"].view(torch.uint8))
+    s_a = cudnn.ops.swiglu_nvfp4_quantize_forward(x_neg)
+    s_b = cudnn.ops.swiglu_nvfp4_quantize_forward(x_neg.clone())
+    assert torch.equal(s_a["packed_tensor"].view(torch.uint8), s_b["packed_tensor"].view(torch.uint8))
 
 
 def test_nvfp4_fused_ops_sm107_and_dsl_decline(monkeypatch):
