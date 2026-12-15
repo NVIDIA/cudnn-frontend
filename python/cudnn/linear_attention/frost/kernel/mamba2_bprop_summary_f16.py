@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
 #
 # This kernel is derived from cuDNN, NVIDIA Corporation.
 #
@@ -29,7 +30,7 @@ Algorithm overview (chunks c = NT-1 .. 0 of C = 128 tokens):
   decay product per (sequence, head)
 
   Per chunk:
-    dO'[i,:]  = exp2(cumsumlog_i) dO[i,:]                  (bf16 SMEM, CG1: the other dO buffer)
+    dO'[i,:]  = exp2(cumsumlog_i) dO[i,:]                  (bf16 SMEM, CG1)
     dS       += Q^T @ dO'                                   (the one GEMM; dS entered pre-scaled by gamma_c)
     dS       <- exp2(cumsumlog_127 of chunk c-1) dS         (in place, CG2: the next chunk's gate stage, peeked)
   dS_0 of every item goes to its own row of ``d_initial_state``.
@@ -37,9 +38,13 @@ Algorithm overview (chunks c = NT-1 .. 0 of C = 128 tokens):
 SMEM layout:
   Buffer                           Size (B)  Stages
   Q                                32768     1
-  dO                               16384     2      <-- the two buffers alternate between dO (TMA) and dO' (CG1)
+  dO                               16384     2      <-- the default buffers alternate between dO (TMA) and dO' (CG1)
   cumsumlog / beta                   512     2
   scheduler ring, mbarriers
+
+The pipelined uncut plan keeps two Q stages and independent pairs of dO
+and dO' stages. The async shared fence orders CG1's dO reads before it
+releases that stage to TMA. MMA commits release Q and dO' after use.
 
 TMEM layout (``d_v`` columns allocated, 32 at least):
   cols 0-d_v   : dS accumulator (fp32), lane = d_k row
@@ -90,7 +95,7 @@ class Mamba2BpropSummaryBars(NamedTuple):
     mb_q_ready: MBarrier
     mb_q_done: MBarrier
     mb_do_ready: MBarrier
-    mb_do_mma_done: MBarrier
+    mb_do_done: MBarrier
     mb_do_prime_ready: MBarrier
     mb_do_prime_mma_done: MBarrier
 
@@ -123,7 +128,13 @@ def make_bars(cfg) -> Mamba2BpropSummaryBars:
         mb_q_ready=MBarrier(alloc(cfg.smem_q_stages), try_wait=True, stages=cfg.smem_q_stages, init_count=ONE_LANE, producer=Producer.TMA_LOAD),
         mb_q_done=MBarrier(alloc(cfg.smem_q_stages), try_wait=True, stages=cfg.smem_q_stages, init_count=MMA_ARRIVERS, producer=Producer.MMA_COMMIT),
         mb_do_ready=MBarrier(alloc(cfg.smem_do_stages), try_wait=True, stages=cfg.smem_do_stages, init_count=ONE_LANE, producer=Producer.TMA_LOAD),
-        mb_do_mma_done=MBarrier(alloc(cfg.smem_do_stages), try_wait=True, stages=cfg.smem_do_stages, init_count=MMA_ARRIVERS, producer=Producer.MMA_COMMIT),
+        mb_do_done=MBarrier(
+            alloc(cfg.smem_do_stages),
+            try_wait=True,
+            stages=cfg.smem_do_stages,
+            init_count=CG1_THREADS if cfg.pipeline_qdo else MMA_ARRIVERS,
+            producer=Producer.THREAD if cfg.pipeline_qdo else Producer.MMA_COMMIT,
+        ),
         mb_do_prime_ready=MBarrier(alloc(cfg.smem_do_stages), try_wait=True, stages=cfg.smem_do_stages, init_count=CG1_THREADS, producer=Producer.THREAD),
         mb_do_prime_mma_done=MBarrier(
             alloc(cfg.smem_do_stages), try_wait=True, stages=cfg.smem_do_stages, init_count=MMA_ARRIVERS, producer=Producer.MMA_COMMIT
@@ -280,7 +291,7 @@ def tcgen05_mma_warp(
     bars,
     rz,
 ):
-    """MMA issuer role (warp 10): dS += Q^T dO' of every chunk; dO' alternates between the two dO buffers."""
+    """MMA issuer role (warp 10): dS += Q^T dO' of every chunk."""
     q_index = PipelineState.start(phase=0)
     do_index = PipelineState.start(phase=0)
     do_prime_index = PipelineState.start(phase=0)
@@ -312,7 +323,7 @@ def tcgen05_mma_warp(
 
     tmem_col = tmem_base_slot.load() & 0xFFFF
     dstate_acc_ptr = nvvm.make_tmem_ptr(tmem_col + cfg.tmem_dstate_acc_offset, cutlass.Float32)
-    desc_q_trans = desc_opaque(sQ_trans[0].desc())
+    desc_q_static = desc_opaque(sQ_trans[0].desc())
 
     scheduler_state = PipelineState.start(phase=0)
     tile_idx = cutlass.Int32(bidx)
@@ -325,12 +336,19 @@ def tcgen05_mma_warp(
         for reverse_idx in cutlass.range(n_local):  # noqa: B007
             have_dstate = cutlass.Boolean(True) if cutlass.const_expr(cfg.use_dstate_in) else reverse_idx > 0
             do_buffer = do_index.idx
-            do_prime_buffer = cutlass.Int32(1) - do_buffer
+            do_prime_buffer = do_buffer if cutlass.const_expr(cfg.pipeline_qdo) else cutlass.Int32(1) - do_buffer
             desc_do_prime_trans = desc_opaque(sDo_trans[do_prime_buffer].desc())
 
             # ---- dS += Q(S)^T @ dO'(S) ----------------------------------------------------
-            bars.mb_q_ready[0].wait(q_index.phase)
-            q_index = advance(q_index, 1)
+            if cutlass.const_expr(cfg.pipeline_qdo):
+                q_buffer = q_index.idx
+                desc_q_trans = desc_opaque(sQ_trans[q_buffer].desc())
+                bars.mb_q_ready[q_buffer].wait(q_index.phase)
+                q_index = advance(q_index, cfg.smem_q_stages)
+            else:
+                desc_q_trans = desc_q_static
+                bars.mb_q_ready[0].wait(q_index.phase)
+                q_index = advance(q_index, 1)
             if have_dstate:
                 bars.mb_dstate_scaled[0].wait(dstate_scaled_index.phase)
                 dstate_scaled_index = advance(dstate_scaled_index, 1)
@@ -338,9 +356,13 @@ def tcgen05_mma_warp(
             mma_ss(bmm_qt_do_prime_desc, desc_q_trans, desc_do_prime_trans, dstate_acc_ptr, accumulate=have_dstate)
             if elect_one:
                 bars.mb_dstate_acc_ready[0].arrive(cta_group=1)
-                bars.mb_q_done[0].arrive(cta_group=1)
+                if cutlass.const_expr(cfg.pipeline_qdo):
+                    bars.mb_q_done[q_buffer].arrive(cta_group=1)
+                else:
+                    bars.mb_q_done[0].arrive(cta_group=1)
                 bars.mb_do_prime_mma_done[do_prime_buffer].arrive(cta_group=1)
-                bars.mb_do_mma_done[do_buffer].arrive(cta_group=1)
+                if cutlass.const_expr(not cfg.pipeline_qdo):
+                    bars.mb_do_done[do_buffer].arrive(cta_group=1)
 
             do_index = advance(do_index, cfg.smem_do_stages)
             do_prime_index = advance(do_prime_index, cfg.smem_do_stages)
@@ -374,9 +396,9 @@ def tmaldg_warp(
     bars,
     q_ratio,
 ):
-    """TMA-LDG warp role (warp 9): the per-chunk dO and Q loads of the reverse walk; dO(c) lands in buffer
-    ``do_step & 1``."""
+    """TMA-LDG warp role (warp 9): the per-chunk dO and Q loads of the reverse walk."""
     q_index = PipelineState.start(phase=1)
+    do_index = PipelineState.start(phase=1)
     scheduler_state = PipelineState.start(phase=1)
     do_step = cutlass.Int32(0)
 
@@ -387,8 +409,8 @@ def tmaldg_warp(
     bt = cfg.b_t
     sQ_tma = SmemTile(
         base=sQ_raw,
-        elems_per_stage=cfg.q_cosize,
-        stages=1,
+        elems_per_stage=cfg.q_cosize // cfg.smem_q_stages,
+        stages=cfg.smem_q_stages,
         leading_byte_offset=0,
         stride_byte_offset=0,
         layout=0,
@@ -427,30 +449,52 @@ def tmaldg_warp(
             token_coordinate = chunk_idx * cutlass.Int32(cfg.b_t)
 
             # ---- dO load -------------------------------------------------------------------
-            do_buffer = do_step & cutlass.Int32(1)
-            prior_do_prime = (do_step + do_buffer) >> 1
-            bars.mb_do_prime_mma_done[do_buffer].wait((prior_do_prime & cutlass.Int32(1)) ^ cutlass.Int32(1))
+            if cutlass.const_expr(cfg.pipeline_qdo):
+                do_buffer = do_index.idx
+                bars.mb_do_done[do_buffer].wait(do_index.phase)
+            else:
+                do_buffer = do_step & cutlass.Int32(1)
+                prior_do_prime = (do_step + do_buffer) >> 1
+                bars.mb_do_prime_mma_done[do_buffer].wait((prior_do_prime & cutlass.Int32(1)) ^ cutlass.Int32(1))
             if elect_one:
                 bars.mb_do_ready[do_buffer].arrive(n_bytes=cfg.tma_do_bytes)
             do_slice = tma_slice_runtime_desc(desc_do_slot, v_offset, head_o, token_coordinate)
             tma_load_tile(sDo_tma[do_buffer], do_slice, bars.mb_do_ready[do_buffer].smem_ptr, acquire=False)
-            do_step = do_step + cutlass.Int32(1)
+            if cutlass.const_expr(cfg.pipeline_qdo):
+                do_index = advance(do_index, cfg.smem_do_stages)
+            else:
+                do_step = do_step + cutlass.Int32(1)
 
             # ---- Q load --------------------------------------------------------------------
-            bars.mb_q_done[0].wait(q_index.phase)
-            q_index = advance(q_index, 1)
-            if elect_one:
-                bars.mb_q_ready[0].arrive(n_bytes=cfg.tma_q_bytes)
-            q_slice = tma_slice_runtime_desc(desc_q_slot, cutlass.Int32(0), head_q, token_coordinate)
-            tma_load_tile(sQ_tma[0], q_slice, bars.mb_q_ready[0].smem_ptr, acquire=False)
+            if cutlass.const_expr(cfg.pipeline_qdo):
+                q_buffer = q_index.idx
+                bars.mb_q_done[q_buffer].wait(q_index.phase)
+                if elect_one:
+                    bars.mb_q_ready[q_buffer].arrive(n_bytes=cfg.tma_q_bytes)
+                q_slice = tma_slice_runtime_desc(desc_q_slot, cutlass.Int32(0), head_q, token_coordinate)
+                tma_load_tile(sQ_tma[q_buffer], q_slice, bars.mb_q_ready[q_buffer].smem_ptr, acquire=False)
+                q_index = advance(q_index, cfg.smem_q_stages)
+            else:
+                bars.mb_q_done[0].wait(q_index.phase)
+                q_index = advance(q_index, 1)
+                if elect_one:
+                    bars.mb_q_ready[0].arrive(n_bytes=cfg.tma_q_bytes)
+                q_slice = tma_slice_runtime_desc(desc_q_slot, cutlass.Int32(0), head_q, token_coordinate)
+                tma_load_tile(sQ_tma[0], q_slice, bars.mb_q_ready[0].smem_ptr, acquire=False)
 
         tile_idx, scheduler_state = scheduler_publish_next(cfg, bars, sScheduler, mScheduler, scheduler_state, num_ctas, elect_one)
 
-    bars.mb_q_done[0].wait(q_index.phase)
-    for b in cutlass.range_constexpr(cfg.smem_do_stages):
-        buffer = cutlass.Int32(b)
-        loads = (do_step + cutlass.Int32(1) - buffer) >> 1
-        bars.mb_do_mma_done[buffer].wait((loads & cutlass.Int32(1)) ^ cutlass.Int32(1))
+    if cutlass.const_expr(cfg.pipeline_qdo):
+        for b in cutlass.range_constexpr(cfg.smem_q_stages):
+            bars.mb_q_done[b].wait(q_index.phase ^ (q_index.idx > cutlass.Int32(b)).to(cutlass.Int32))
+        for b in cutlass.range_constexpr(cfg.smem_do_stages):
+            bars.mb_do_done[b].wait(do_index.phase ^ (do_index.idx > cutlass.Int32(b)).to(cutlass.Int32))
+    else:
+        bars.mb_q_done[0].wait(q_index.phase)
+        for b in cutlass.range_constexpr(cfg.smem_do_stages):
+            buffer = cutlass.Int32(b)
+            loads = (do_step + cutlass.Int32(1) - buffer) >> 1
+            bars.mb_do_done[buffer].wait((loads & cutlass.Int32(1)) ^ cutlass.Int32(1))
 
 
 @cute.jit
@@ -464,6 +508,7 @@ def compute1_warp_group(
     tidx,
     warp_idx,
     sDo_raw,
+    sDo_prime_base,
     sCumsumlog,
     sScheduler,
     bars,
@@ -499,12 +544,17 @@ def compute1_warp_group(
             gate_index = advance(gate_index, cfg.smem_gate_stages)
             gamma_token = cute.math.exp2(sCumsumlog[cg1_tidx, 0, gate_idx], fastmath=True)
 
-            # ---- dO' build: dO'[i, :] = Gamma_i dO[i, :] -> the other dO buffer ---------------
-            do_buffer = do_step & cutlass.Int32(1)
-            do_prime_buffer = cutlass.Int32(1) - do_buffer
-            bars.mb_do_ready[do_buffer].wait(do_index.phase)
-            prior_do = (do_step + do_buffer) >> 1
-            bars.mb_do_mma_done[do_prime_buffer].wait((prior_do & cutlass.Int32(1)) ^ cutlass.Int32(1))
+            # ---- dO' build: dO'[i, :] = Gamma_i dO[i, :] ---------------
+            if cutlass.const_expr(cfg.pipeline_qdo):
+                do_buffer = do_prime_buffer = do_index.idx
+                bars.mb_do_ready[do_buffer].wait(do_index.phase)
+                bars.mb_do_prime_mma_done[do_prime_buffer].wait(do_index.phase ^ cutlass.Int32(1))
+            else:
+                do_buffer = do_step & cutlass.Int32(1)
+                do_prime_buffer = cutlass.Int32(1) - do_buffer
+                bars.mb_do_ready[do_buffer].wait(do_index.phase)
+                prior_do = (do_step + do_buffer) >> 1
+                bars.mb_do_done[do_prime_buffer].wait((prior_do & cutlass.Int32(1)) ^ cutlass.Int32(1))
             do_row_offset = do_buffer * do_stage_elements + cg1_tidx * cfg.d_v + row_swizzle_elements
             do_prime_row_offset = do_prime_buffer * do_stage_elements + cg1_tidx * cfg.d_v + row_swizzle_elements
             for q in cutlass.range_constexpr(num_vectors):
@@ -515,11 +565,16 @@ def compute1_warp_group(
                     do_lo, do_hi = f16x2_to_f32(do_words[w], dtype=cfg.io_dtype)
                     d0, d1 = fmul2(do_lo, do_hi, gamma_token, gamma_token)
                     words.append(fp32_to_fp16(d0, d1, dtype=cfg.io_dtype))
-                (sDo_base + (do_prime_row_offset ^ slot)).store(cutlass.Vector.from_elements(tuple(words), cutlass.Int32).bitcast(cfg.io_dtype), alignment=16)
+                (sDo_prime_base + (do_prime_row_offset ^ slot)).store(
+                    cutlass.Vector.from_elements(tuple(words), cutlass.Int32).bitcast(cfg.io_dtype), alignment=16
+                )
             nvvm.fence_proxy("async.shared", space="cta")
+            if cutlass.const_expr(cfg.pipeline_qdo):
+                bars.mb_do_done[do_buffer].arrive()
             bars.mb_do_prime_ready[do_prime_buffer].arrive()
             do_index = advance(do_index, cfg.smem_do_stages)
-            do_step = do_step + cutlass.Int32(1)
+            if cutlass.const_expr(not cfg.pipeline_qdo):
+                do_step = do_step + cutlass.Int32(1)
             bars.mb_gate_done[gate_idx].arrive()
         tile_idx, scheduler_state = scheduler_next_tile(cfg, bars, sScheduler, scheduler_state, elect_one, rz)
 
@@ -710,11 +765,18 @@ def frost_mamba2_bprop_summary(
     V_LEAD = cfg.b_t * 128
     sQ_raw = cutlass.Array(cfg.io_dtype, cfg.q_cosize, space=SMEM, alignment=cfg.buffer_align_bytes)
     sQ_trans = SmemTile(
-        base=sQ_raw.data_ptr(), elems_per_stage=cfg.q_cosize, stages=1, leading_byte_offset=KT_LEAD, stride_byte_offset=STRIDE, layout=SWIZZLE_LAYOUT
+        base=sQ_raw.data_ptr(),
+        elems_per_stage=cfg.q_cosize // cfg.smem_q_stages,
+        stages=cfg.smem_q_stages,
+        leading_byte_offset=KT_LEAD,
+        stride_byte_offset=STRIDE,
+        layout=SWIZZLE_LAYOUT,
     )
-    sDo_raw = cutlass.Array(cfg.io_dtype, cfg.do_cosize, space=SMEM, alignment=cfg.buffer_align_bytes)
+    do_prime_offset = cfg.do_cosize if cfg.pipeline_qdo else 0
+    sDo_raw = cutlass.Array(cfg.io_dtype, cfg.do_cosize + do_prime_offset, space=SMEM, alignment=cfg.buffer_align_bytes)
+    sDo_prime_base = sDo_raw.data_ptr() + do_prime_offset
     sDo_trans = SmemTile(
-        base=sDo_raw.data_ptr(),
+        base=sDo_prime_base,
         elems_per_stage=(cfg.do_cosize // cfg.smem_do_stages),
         stages=cfg.smem_do_stages,
         leading_byte_offset=V_LEAD,
@@ -741,7 +803,7 @@ def frost_mamba2_bprop_summary(
         bars.mb_q_done[s].init()
     for s in range(cfg.smem_do_stages):
         bars.mb_do_ready[s].init()
-        bars.mb_do_mma_done[s].init()
+        bars.mb_do_done[s].init()
         bars.mb_do_prime_ready[s].init()
         bars.mb_do_prime_mma_done[s].init()
     for s in range(cfg.smem_gate_stages):
@@ -772,6 +834,7 @@ def frost_mamba2_bprop_summary(
             tidx,
             warp_idx=warp_idx,
             sDo_raw=sDo_raw,
+            sDo_prime_base=sDo_prime_base,
             sCumsumlog=sCumsumlog,
             sScheduler=sScheduler,
             bars=bars,
@@ -872,6 +935,7 @@ class Mamba2BpropSummaryCfg:
     tiles_per_head: int = 1
     dstate_table: bool = True
     has_composed_dstate: bool = False
+    pipeline_qdo: bool = False
     scheduler_stages: int = CFG.SMEM_SCHEDULER_STAGES
 
     # ---- fixed constants stamped from CFG at build time ------------------------------
@@ -916,6 +980,7 @@ def build_cfg(
     d_v: int,
     dstate_table: Optional[bool] = None,
     has_composed_dstate: bool = False,
+    pipeline_qdo: bool = False,
 ) -> Mamba2BpropSummaryCfg:
     """Build the per-compile ``Mamba2BpropSummaryCfg`` (io_dtype in {Float16, BFloat16}; acc is always Float32)."""
     cfg = Mamba2BpropSummaryCfg(
@@ -929,7 +994,10 @@ def build_cfg(
         dt_softplus=dt_softplus,
         d_k=d_k,
         d_v=d_v,
+        pipeline_qdo=pipeline_qdo,
     )
+    if pipeline_qdo:
+        cfg.smem_q_stages = 2
     n_cg1 = len(cfg.compute_group_1_warp_ids)
     n_cg2 = len(cfg.compute_group_2_warp_ids)
     cfg.threads_per_cta = cfg.threads_per_warp * (3 + n_cg1 + n_cg2)

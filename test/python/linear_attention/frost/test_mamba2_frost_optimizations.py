@@ -141,6 +141,108 @@ def test_mamba2_private_prefill_warm_stress():
         torch.cuda.current_stream().wait_stream(stream)
 
 
+@pytest.mark.parametrize("seeded", [False, True], ids=["zero", "seeded"])
+def test_mamba2_adjoint_summary_operand_pipeline(seeded, monkeypatch):
+    from cudnn.frost.compiled_cache import compile_cached
+    from cudnn.frost.device import compute_capability, current_device, multiprocessor_count
+    from cudnn.linear_attention.frost.common.host import tensormap_workspace_bytes
+    from cudnn.linear_attention.frost.common.split_k import WORK_ITEM_FIELDS
+    from cudnn.linear_attention.frost.kernel import mamba2_bprop_summary_f16 as kernel
+    from cudnn.linear_attention.frost.kernel.mamba2_warmup_backward_f16 import build_summary_backward, run_summary_backward
+    from warm_stress import StressCase, assert_warm_stress
+
+    device = current_device()
+    batch, length, heads, groups = 9, 641, 16, 2
+    tiles = batch * heads
+    num_sm = multiprocessor_count(device)
+    if compute_capability(device) != (10, 0) or num_sm < tiles:
+        pytest.skip("two-stage BF16 adjoint test requires a 144-item Blackwell SM100 wave")
+    rng = torch.Generator(device="cuda").manual_seed(42517)
+    tokens = batch * length
+    q = torch.randn((tokens, groups, 128), device="cuda", dtype=torch.bfloat16, generator=rng) / 8
+    do = torch.randn((tokens, heads, 64), device="cuda", dtype=q.dtype, generator=rng) / 8
+    dt = torch.rand((tokens, heads), device="cuda", dtype=torch.float32, generator=rng) * 3 - 5
+    a = -torch.ones(heads, device="cuda", dtype=torch.float32)
+    regular = torch.arange(batch + 1, device="cuda", dtype=torch.int32) * length
+    offsets = regular.clone()
+    state_shape = (batch, heads, 64, 128)
+    seed = torch.randn(state_shape, device="cuda", dtype=torch.float32, generator=rng) / 8 if seeded else None
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+
+    choices = []
+    build_cfg = kernel.build_cfg
+
+    def observe_cfg(*args, **kwargs):
+        config = build_cfg(*args, **kwargs)
+        choices.append(config.pipeline_qdo)
+        return config
+
+    monkeypatch.setattr(kernel, "build_cfg", observe_cfg)
+
+    def make_launch(available_sms):
+        out = torch.empty(state_shape, device="cuda", dtype=torch.float32)
+        buffers = dict(
+            q=q,
+            do=do,
+            gate=dt,
+            a=a,
+            dt_bias=None,
+            cu_seqlens=offsets,
+            dstate_in=seed,
+            dstate0=out,
+            work_items=torch.empty((tiles, WORK_ITEM_FIELDS), device="cuda", dtype=torch.int32),
+            work_count=torch.empty((1,), device="cuda", dtype=torch.int32),
+            scheduler=torch.empty((4,), device="cuda", dtype=torch.int32),
+            workspace=torch.empty((tensormap_workspace_bytes(kernel, batch) // 8,), device="cuda", dtype=torch.int64),
+            dt_min=0.0,
+            dt_max=float("inf"),
+            stream=stream.cuda_stream,
+        )
+        compiled = build_summary_backward(
+            **buffers,
+            num_sm=available_sms,
+            b_t=128,
+            dt_softplus=True,
+            device=device,
+            compile_host=compile_cached,
+        )
+        return lambda: run_summary_backward(compiled, **buffers), out
+
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.stream(stream):
+            reference, want = make_launch(tiles - 1)
+            execute, got = make_launch(num_sm)
+            assert choices == [False, True]
+            reference()
+            execute()
+            with torch.cuda.graph(graph, stream=stream):
+                execute()
+
+            log_prefix = (-torch.nn.functional.softplus(dt[:length, 0].double())).cumsum(0)
+            expected = (do[:length, 0, :4].double() * log_prefix.exp()[:, None]).T @ q[:length, 0].double()
+            if seed is not None:
+                expected += seed[0, 0, :4].double() * log_prefix[-1].exp()
+            assert_rms_close("adjoint summary FP64", want[0, 0, :4], expected, BWD_TOL[q.dtype])
+            assert_warm_stress(StressCase("Mamba-2 adjoint Q/dO stage reuse", graph.replay, {"d_initial_state": got}, tiles, 3, {"d_initial_state": want}))
+
+            ragged = regular.clone()
+            ragged[0] += 13
+            ragged[2] = ragged[1]
+            ragged[-1] -= 31
+            for bounds in (ragged, regular):
+                offsets.copy_(bounds)
+                reference()
+                got.fill_(torch.nan)
+                graph.replay()
+                assert_bitwise(snapshot({"d_initial_state": got}), snapshot({"d_initial_state": want}), "adjoint summary rebound offsets")
+    finally:
+        stream.synchronize()
+        graph.reset()
+        torch.cuda.current_stream().wait_stream(stream)
+
+
 def test_mamba2_paired_grouped_backward_fold():
     import cudnn
     from cudnn.linear_attention.ops.common import select_plan

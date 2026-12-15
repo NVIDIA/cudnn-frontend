@@ -35,6 +35,7 @@ import cutlass.experimental.cuda.tensor_map as tma
 from cudnn import cpp_launcher
 from cudnn.frost.buffers import DeviceView
 from cudnn.frost.compiled_cache import compile_cached
+from cudnn.frost.device import compute_capability
 from cudnn.frost.tile_dsl.barrier import wait_on_dependent_grids
 
 from ..common import gate_bwd, head_reduce, split_k
@@ -2356,6 +2357,21 @@ def build_summary_backward(
     io_dtype = get_dtype(q.dtype)
     state_source = dstate_in if dstate_in is not None else dstate0
     state_dtype = get_dtype(state_source.dtype)
+    # The extra SMEM keeps independent Q and dO transfers outstanding. Use it
+    # where the grid already fits one wave and the nominal sequence spans
+    # several tiles. Keep the compact schedule for occupancy-limited grids.
+    num_seqs = int(cu_seqlens.shape[0]) - 1
+    pipeline_qdo = (
+        io_dtype == cutlass.BFloat16
+        and (DK, DV) == (128, 64)
+        and 0 < int(work_items.shape[0]) <= int(num_sm)
+        and int(q.shape[0]) >= 4 * int(b_t) * max(1, num_seqs)
+        and item_limit_word is None
+        and tail is None
+        and dcomposed is None
+        and transition is None
+        and compute_capability(int(device)) == (10, 0)
+    )
     disk_key = (
         str(q.dtype),
         str(gate.dtype),
@@ -2372,6 +2388,7 @@ def build_summary_backward(
         dcomposed is not None,
         str(transition.dtype) if transition is not None else "none",
         item_limit_word is not None,
+        pipeline_qdo,
         (
             (int(tail.unit_chunks), int(tail_chain_rows), *(str(buffer.dtype) if buffer is not None else None for buffer in tail_buffers))
             if tail is not None
@@ -2390,6 +2407,7 @@ def build_summary_backward(
             dt_softplus=dt_softplus,
             d_k=DK,
             d_v=DV,
+            pipeline_qdo=pipeline_qdo,
         )
         work_items_placeholder = from_dlpack(work_items, assumed_align=16)
         work_items_placeholder.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1), divisibility=1)
