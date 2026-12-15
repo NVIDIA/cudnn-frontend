@@ -36,9 +36,9 @@ class SdpaBwdDslSm100D128Mxfp8(SdpaBwdDslSm100Mxfp8):
     def __init__(self, *args, amax_requested=(), runtime_scale=False, **kwargs) -> None:
         # names among amax_dQ / amax_dK / amax_dV the graph made real outputs (the sibling rows' spelling)
         self.amax_requested = frozenset(amax_requested)
-        # attn_scale is read at every launch (a graph's pass-by-value tensor) instead of compiled in
-        self.runtime_scale = bool(runtime_scale)
-        super().__init__(*args, **kwargs)
+        # runtime_scale: attn_scale is read at every launch (a graph's pass-by-value tensor) instead of compiled in; the base
+        # class owns the attribute, so it is passed through rather than set here (the base __init__ would reset it)
+        super().__init__(*args, runtime_scale=runtime_scale, **kwargs)
 
     def check_support(self) -> bool:
         """Validate the adapter contract independently of graph eligibility."""
