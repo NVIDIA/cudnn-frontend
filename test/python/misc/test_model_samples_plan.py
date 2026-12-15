@@ -132,7 +132,7 @@ def test_the_drafters_plan_its_table_and_its_keys():
     chain = "reference chain"
     on_kernels = {
         "draft.pre_fc_norm": ("fe.norm_pair_quant_decode", (1, 1024), "norm_row_fp8"),
-        "draft.projection": ("fe.fp8_projection_decode", (1, 32), "bf16_rounding"),
+        "draft.projection": ("fe.fp8_projection_decode", (1, 32), "bf16_rounding_row"),
         "draft.norm_quantize": ("fe.add_norm_quant_decode", (1, 1024), "norm_row_fp8"),
         "draft.gate_quantize": ("fe.attention_gate_row_quant_decode", (1, 160), "gate_row_fp8"),
     }
@@ -257,7 +257,7 @@ def test_the_drafters_plan_its_table_and_its_keys():
     assert (
         lines["draft.gate_quantize"].split()[1:5] == ["1", "cuDNN", "FE", "cudnn.AttentionGateRowQuantDecode"] and "rows 1-160" in lines["draft.gate_quantize"]
     )
-    assert lines["draft.silu_mul"].split()[1:4] == ["1", "PyTorch", "torch_ref.silu_mul"], "a block of the other slice stays on its chain"
+    assert lines["draft.silu_mul"].split()[1:4] == ["1", "PyTorch", "torch_ref.silu_mul"], "a block with no kernel row stays on its chain"
     with pytest.raises(ValueError, match="unknown stack 'fast'"):
         plan(table, drafter.regimes, DeviceFacts((10, 0)), 1, 1, "fast", model=drafter)
 
@@ -1449,7 +1449,7 @@ def test_a_run_with_draft_tokens_plans_every_kind_of_step_before_its_first_load(
     assert '[02] --draft-tokens 5: read: method "mtp", num_speculative_tokens 5, use_local_argmax_reduction true.' in lines, "the flag's own count, key by key"
     assert "[02] draft vocabulary seeded list (seed 0): 3,880 ids of the model's 15,520, in ascending order" in said
     reductions = "acceptance is scheduled, not measured: the drafted tokens of every step are replaced by the plain run's tokens for 0, 1, .., 5 "
-    assert reductions + "positions in turn and by another token behind them | the drafter runs on reference blocks" in lines[0]
+    assert lines[0].endswith(reductions + "positions in turn and by another token behind them")
     # said once, before the tables, in the words of a run with draft tokens: a kernel for each kind of step
     assert [line for line in lines if " planning: on a GPU " in line] == [BUILDS.format(tag="[02]", each="kind of step")]
     assert lines.index(BUILDS.format(tag="[02]", each="kind of step")) < first

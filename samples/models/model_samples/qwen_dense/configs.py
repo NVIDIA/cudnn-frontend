@@ -610,7 +610,8 @@ DRAFTER_PROVIDERS = {
             "fe.fp8_projection_decode",
             CHECKED_STACKS,
             serves="rows 1-32, the drafter's five weights, a scale per weight row and per row of the step",
-            band="bf16_rounding",
+            # the operand carries a scale per row of the step, so every row is judged as a call of its own: the unit's floor is the row's
+            band="bf16_rounding_row",
             # the entry's other scale form: the weight's fp32 scale per row and the operand's per row of the step are both
             # read on the device; the tensor memory is released late, which is the one release this scale form takes
             form=(("SCALE_FORM", "per_channel_row"), ("TMEM_COLS", 32), ("PREWAIT_WEIGHTS", True), ("HOLD_TMEM", True), *DRAFT_LAUNCH),

@@ -109,7 +109,10 @@ NOT_ASKED = "recording the step was not asked for (Session(capture=True))"
 NOT_PLAIN = {
     "tokens": "a step of several tokens per sequence (a verify step) is not recorded: the count it keeps is the host's, between two steps",
     "draft_tokens": "a session that verifies behind its prompt is not recorded: its steps are verify steps, whose kept count is the host's",
-    "drafter": "a step of speculative decoding is not recorded: the drafter's passes run on reference blocks, which a recorded launch sequence cannot hold",
+    "drafter": (
+        "a step of speculative decoding is not recorded: block calls of the drafter's passes run on reference blocks, which a recorded launch "
+        "sequence cannot hold"
+    ),
     "on_demand": "the reference session of a run's checks makes a copy of a weight per call, which a recorded launch sequence cannot hold",
     "device": "a launch sequence is recorded on a CUDA device",
 }
@@ -502,8 +505,15 @@ class Session:
 
     def _overrides(self, drafter: bool) -> dict:
         """The session's overrides that name a block of its drafter's table (``drafter``), or all the others: the first select
-        rows of the drafter's plan, the others rows of the model's plans, where a name no table holds is refused."""
+        rows of the drafter's plan, the others rows of the model's plans, where a name no table holds is refused.  A
+        session with a drafter refuses such a name here, with the blocks of both tables: the model's plan would answer a
+        misspelt block of the drafter with the model's blocks alone."""
         table = self.drafter.provider_table if self.drafter is not None else {}
+        unknown = next((block for block in self.overrides if table and block not in table and block not in self.model.provider_table), None)
+        if unknown is not None:
+            raise ValueError(
+                f"--provider {unknown}=...: no such block; blocks: {', '.join(self.model.provider_table)}; blocks of the drafter: {', '.join(table)}"
+            )
         return {block: key for block, key in self.overrides.items() if (block in table) == drafter}
 
     def _resolve(self, tokens: int, model=None, overrides: Optional[dict] = None, stack: Optional[str] = None, **more) -> blocks.Plan:

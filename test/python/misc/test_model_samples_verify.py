@@ -2968,7 +2968,7 @@ def test_a_drafter_on_its_sessions_seed_or_one_share_behind_it_is_drawn_as_it_wa
 def test_the_report_of_a_speculative_session():
     """The report of a session with a drafter: the first-token line names the drafter's passes over the prompt; the
     acceptance lines are the measured ones for a run on the drafter's own proposals and say "scheduled, not measured" for
-    a run whose steps were handed drafted tokens; no rate while the drafter runs on reference blocks; the bytes of a step
+    a run whose steps were handed drafted tokens; no rate while block calls of the drafter's passes run on reference blocks; the bytes of a step
     are the verify step's arithmetic at its tokens per sequence and a draft pass's, once per drafted token."""
     from model_samples import tie_out
     from model_samples.qwen_dense import QwenDense, QwenDenseDrafter
@@ -2986,7 +2986,10 @@ def test_the_report_of_a_speculative_session():
     first = "first token           reduced model: prefill route: decode step, 5 tokens x one step, each but the first behind one pass of the drafter "
     assert any(line.startswith(first + "over the position in front of it; not a time to first token of record (") for line in lines)
     assert "acceptance            scheduled, not measured (reduction): 8 steps; kept 1: 2, 2: 2, 3: 1, 4: 1, 5: 1, 6: 1" in lines
-    assert "rate                  not printed while the drafter runs on reference blocks (kept tokens per step: the acceptance line)" in lines
+    assert (
+        "rate                  not printed while block calls of the drafter's passes run on reference blocks (kept tokens per step: the acceptance line)"
+        in lines
+    )
     assert [line for line in lines if line.startswith("steps (8) ")][0].endswith("| 118 block calls per step"), "the model's 28 and five passes of 18"
     assert not any("their caller's" in line or "not stated for a verify step" in line for line in lines), "the sentences of a session without a drafter"
     # behind the comparison, which leaves the session reset with the record of its run, the acceptance lines are still the run's; the bytes
@@ -3212,7 +3215,7 @@ def test_the_kernel_check_of_a_speculative_step_on_constructed_records():
 
 
 def test_the_report_of_a_session_with_a_drafter_prints_no_rate_and_its_acceptance_line():
-    """The report of a session with a drafter: no rate while the drafter runs on reference blocks, and the acceptance
+    """The report of a session with a drafter: no rate while block calls of its passes run on reference blocks, and the acceptance
     line in its place; the count of a step that accepted the first drafted token."""
     from model_samples import sampling
     from model_samples.timing import Report
@@ -3220,7 +3223,10 @@ def test_the_report_of_a_session_with_a_drafter_prints_no_rate_and_its_acceptanc
     stated = Report("qwen_dense", reduced=False, tokens=6, draft_tokens=5, drafter=True)
     stated.accepted = [0]
     lines = stated.text().splitlines()
-    assert "rate                  not printed while the drafter runs on reference blocks (kept tokens per step: the acceptance line)" in lines
+    assert (
+        "rate                  not printed while block calls of the drafter's passes run on reference blocks (kept tokens per step: the acceptance line)"
+        in lines
+    )
     assert any(
         line.startswith("acceptance            kept tokens per step 1.00 of 6 (1 + accepted drafted tokens / steps), 1 steps; kept 1: 1, ") for line in lines
     )
@@ -3288,6 +3294,87 @@ def test_the_traced_pass_of_a_session_with_a_drafter_runs_whole_steps(monkeypatc
     assert session.state is state and session.record is record and torch.equal(state.draft.k, cache) and record.accepted_all == scheduled
     own = tie_out.run_checks(session, prompt_tokens=5)
     assert own.ok and own.kernels == census.NOT_OBSERVED, "a stand-in ran the steps: every other check of the run holds, the kernels were not observed"
+
+
+def test_a_block_of_the_drafter_that_no_check_judged_is_not_said_to_be_compared(monkeypatch):
+    """What a run says of its drafter's blocks follows what its checks judged, never the plan alone.  A drafter with ONE
+    block on a kernel row -- the gate, over a stand-in for its entry that computes the entry's function -- in a session
+    on the CPU: the checks judge every call of the block under the line of the drafter's passes and hand its name back
+    (``Checks.drafter_judged``), which is what a run's last line reads.  With the passes run untapped the plan still
+    says that a provider serves the block; the checks then fail by a line that names it, and hand back no name.  Where
+    the check holds no step that a pass runs in front of, there was nothing to judge: reported, and no failure."""
+    from dataclasses import replace
+
+    import cudnn
+
+    from model_samples import Session, blocks, tie_out
+    from model_samples.providers import fe
+    from model_samples.weights import quantize_fp8_per_row
+
+    class Gate:
+        """The entry's function on the CPU, with the entry's own argument names."""
+
+        def __init__(self, device, width, *, pdl=None, pdl_release=None):
+            self.width = width
+
+        def compile(self, rows=None):
+            pass
+
+        def __call__(self, attn, gate, codes=None, scales=None):
+            q = quantize_fp8_per_row((attn.double() * torch.sigmoid(gate.double())).float().to(torch.bfloat16))
+            codes.view(torch.uint8).copy_(q.codes)
+            scales.view(-1).copy_(q.scale)
+            return codes, scales
+
+    monkeypatch.setattr(cudnn, "AttentionGateRowQuantDecode", Gate, raising=False)
+    monkeypatch.setattr(fe, "_ENTRIES", {})
+    monkeypatch.setattr(fe.EntryBlock, "first_use_devices", ("cpu",))
+
+    def one_kernel_row(self, stack=None):
+        """The drafter's plan with the gate's kernel row at this model's widths, on the stated facts of the class the row names."""
+        table = dict(self.drafter.provider_table)
+        kernel, *chains = table["draft.gate_quantize"]
+        table["draft.gate_quantize"] = [replace(kernel, widths=()), *chains]
+        options = {"device": "cpu", "reference_precision": self.reference_precision, "pass_tokens": self.tokens}
+        facts = blocks.DeviceFacts((10, 0), "stated device", 148)
+        return blocks.plan(table, self.drafter.regimes, facts, 1, 1, stack or "fe-entries", model=self.drafter, options=options)
+
+    monkeypatch.setattr(Session, "_resolve_drafter", one_kernel_row)
+    plain, session, prompts, stream = _speculative(1, 5, drafter=_seeded_drafter)
+    served = {name for name, block in session.draft_plan.items() if block.provider != "PyTorch"}
+    assert served == {"draft.gate_quantize"} and session.draft_plan.rows["draft.gate_quantize"].band == "gate_row_fp8"
+    of_the_passes = "  blocks            the drafter's passes: "
+
+    def checked(**more):
+        _speculative_loop(session, prompts, stream)
+        checks = tie_out.run_checks(session, prompt_tokens=5, **more)
+        return checks, [line[len(of_the_passes) :] for line in checks.lines if line.startswith(of_the_passes)]
+
+    # every call of the block is judged, in a line of the drafter's passes; the checks hand the block's name back
+    own, said = checked()
+    assert own.ok and own.drafter_judged == ("draft.gate_quantize",), own.text()
+    assert said == ["1 of 1 provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS"]
+    (gate,) = [line for line in own.lines if line.split()[:1] == ["draft.gate_quantize"]]
+    assert gate.endswith("[band: gate_row_fp8]  PASS") and int(gate.split()[1]) > 0, gate
+    # no step under the block check that a pass runs in front of: nothing to judge, reported; no name, and no failure
+    none, said = checked(max_steps=0, max_prompt_steps=1)
+    assert none.ok and none.drafter_judged == () and said == ["no step of this kind was judged    REPORTED"], none.text()
+
+    # the passes run untapped: a provider serves the block in the drafter's plan, and no call of it was judged
+    class Untapped(tie_out.BlockTap):
+        def __call__(self, name, layer, block, operands):
+            if self.plan is session.draft_plan:
+                return block(*operands)
+            return super().__call__(name, layer, block, operands)
+
+    monkeypatch.setattr(tie_out, "BlockTap", Untapped)
+    untapped, said = checked()
+    assert not untapped.ok and untapped.drafter_judged == (), untapped.text()
+    assert said == [
+        "no step of this kind was judged    REPORTED",
+        "no call of draft.gate_quantize was judged against its reference block, and the drafter's plan serves it on a provider    FAIL",
+    ]
+    assert [line for line in untapped.lines if line.endswith("    FAIL")] == [of_the_passes + said[1]], "that line fails, and no other"
 
 
 # ---------------------------------------------------------------- what a session refuses of a drafter that is not its own; a snapshot behind a keep

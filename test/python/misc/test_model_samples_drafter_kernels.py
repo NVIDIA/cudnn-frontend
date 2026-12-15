@@ -393,6 +393,54 @@ def test_the_judge_of_a_row_scaled_entry_and_every_way_a_call_fails_it():
 
 
 # ------------------------------------------------------------------------------------------------- the adapters
+def test_the_band_of_the_drafters_multiply_judges_every_row_as_a_call_of_its_own():
+    """The drafter's multiply reads a scale per row of the step, so each of its rows is judged at its own size
+    (``bf16_rounding_row``): the unit of a distance is not taken below 2**-8 of the ROW's largest value, where
+    ``bf16_rounding`` takes that floor from the largest value of the whole call.  A call of two rows, one 65,536 times
+    smaller than the other: the small row written as zeros is under one unit of the call's floor from its reference --
+    inside ``bf16_rounding`` -- and more than a hundred units of its own, exactly as when it is judged as a call of its
+    own; the row's band fails it.  One unit off is inside both, two units in the small row inside the call's floor
+    alone.  At one row the two bands are one judgement, and a value that is not finite fails either."""
+    from model_samples import tie_out
+
+    generator = torch.Generator().manual_seed(11)
+    large = (torch.randn((1, 512), generator=generator) * 40.0).to(BF16)
+    small = (large.float() * 2.0**-16).to(BF16)  # a power of two: the same row, 65,536 times smaller
+    ref = torch.cat((large, small))
+
+    def judged(band, out, reference=ref):
+        stats = tie_out.BlockStats(band)
+        tie_out.BlockTap._judge(stats, (out,), (reference,), [], [])
+        return stats
+
+    for band in ("bf16_rounding", "bf16_rounding_row"):
+        assert judged(band, ref.clone()).ok and judged(band, ref.clone()).worst_units == 0.0 and "bf16 rounding" in tie_out.BANDS[band]
+    assert "row" in tie_out.BANDS["bf16_rounding_row"] and "row" not in tie_out.BANDS["bf16_rounding"]
+    zeroed = torch.cat((large, torch.zeros_like(small)))
+    by_call, by_row, alone = judged("bf16_rounding", zeroed), judged("bf16_rounding_row", zeroed), judged("bf16_rounding", zeroed[1:], ref[1:])
+    assert by_call.ok and 0.5 <= by_call.worst_units < 1.0, "one floor for the call: a row of zeros is inside the band"
+    assert not by_row.ok and by_row.worst_units > 100.0 and "largest distance" in by_row.line()
+    assert not alone.ok and alone.worst_units == by_row.worst_units, "the row as a call of its own: the same distance"
+    # the largest element of the small row one bf16 unit off, then two: the second is outside the row's band and inside the call's floor
+    at = int(small.abs().argmax())
+    unit = 2.0 ** (torch.frexp(small.float().abs()[0, at]).exponent.item() - 8)
+    one_off, two_off = ref.clone(), ref.clone()
+    one_off[1, at], two_off[1, at] = small[0, at].float() + unit, small[0, at].float() + 2 * unit
+    assert judged("bf16_rounding_row", one_off).ok and judged("bf16_rounding_row", one_off).worst_units == 1.0
+    assert not judged("bf16_rounding_row", two_off).ok and judged("bf16_rounding_row", two_off).worst_units == 2.0 and judged("bf16_rounding", two_off).ok
+    # the large row is judged as it was: a defect there fails both bands
+    wrong = ref.clone()
+    wrong[0, int(large.abs().argmax())] *= 1.5
+    assert not judged("bf16_rounding", wrong).ok and not judged("bf16_rounding_row", wrong).ok
+    # one row: one judgement; a value that is not finite fails
+    for out in (one_off[1:], two_off[1:], zeroed[1:]):
+        assert judged("bf16_rounding", out, ref[1:]).worst_units == judged("bf16_rounding_row", out, ref[1:]).worst_units
+    nan = ref.clone()
+    nan[1, 3] = float("nan")
+    assert not judged("bf16_rounding_row", nan).ok and not judged("bf16_rounding_row", nan).finite
+    assert torch.equal(tie_out.bf16_units(wrong, ref, by_row=True)[:1], tie_out.bf16_units(wrong[:1], ref[:1])), "row 0 is judged as a call of its own"
+
+
 def test_the_drafters_kernel_rows_over_stand_in_entries(monkeypatch):
     """The four adapters of the drafter's kernel rows over stand-in entries: each row's form reaches the constructor as the
     entry's own arguments, one entry instance per form and call site; a call hands the entry the operands of the step and
@@ -401,6 +449,7 @@ def test_the_drafters_kernel_rows_over_stand_in_entries(monkeypatch):
     log reads the instance that served.  Every decline is a sentence of its own."""
     from model_samples import census
     from model_samples.providers import ROW_QUANT, Quant, fe, torch_ref
+    from model_samples.qwen_dense import configs
     from model_samples.weights import Dequantized, ScaledTensor, quantize_fp8, quantize_fp8_per_row
 
     entries = _stand_ins(monkeypatch)
@@ -421,12 +470,10 @@ def test_the_drafters_kernel_rows_over_stand_in_entries(monkeypatch):
     assert len(entries["multiply"].built) == 5, "asked again, the same instances"
     stated = {site: entry.arguments for site, entry in by_site.items()}
     assert all(a["scale_form"] == "per_channel_row" and a["pdl"] is False and a["pdl_release"] is False for a in stated.values())
+    # ... field by field what the row states for the site (the row's own values are pinned where the table is held: test_model_samples_plan.py)
+    fields = ("OUT_FEATURES", "IN_FEATURES", "SPLIT_K", "MMA_M", "STAGES")
     assert {site: (a["geometry"].OUT_FEATURES, a["geometry"].IN_FEATURES, a["split_k"], a["form"].MMA_M, a["form"].STAGES) for site, a in stated.items()} == {
-        "fc": (5120, 10240, 2, 64, 11),
-        "qkv": (14336, 5120, 1, 128, 8),
-        "o": (5120, 6144, 2, 64, 11),
-        "gate_up": (34816, 5120, 4, 64, 7),
-        "down": (5120, 17408, 2, 64, 11),
+        site: tuple(dict(form)[name] for name in fields) for site, form in configs.DRAFT_PROJECTION_FORMS
     }
     assert all(a["form"].HOLD_TMEM is True and a["form"].TMEM_COLS == 32 and a["form"].PREWAIT_WEIGHTS is True for a in stated.values())
     norms = {site: plan["draft.norm_quantize"]._build("cpu", site).arguments for site in ("input", "mlp")}
@@ -444,8 +491,9 @@ def test_the_drafters_kernel_rows_over_stand_in_entries(monkeypatch):
         ("add_norm_quant", "exact", 1, "entry"),
         ("gate_row_quant", "exact", 1, "entry"),
     ]
-    assert all(census.canonical(census.Launch(plan[name].launch_facts(1, site).symbols[0], "kernel", 0.0, 1.0)) == plan[name].kernels[0].id for name, site in (
-        ("draft.pre_fc_norm", ""), ("draft.projection", "fc"), ("draft.norm_quantize", "mlp"), ("draft.gate_quantize", "")))  # fmt: skip
+    for name, site in (("draft.pre_fc_norm", ""), ("draft.projection", "fc"), ("draft.norm_quantize", "mlp"), ("draft.gate_quantize", "")):
+        launch = census.Launch(plan[name].launch_facts(1, site).symbols[0], "kernel", 0.0, 1.0)
+        assert census.canonical(launch) == plan[name].kernels[0].id, f"{name}: the entry's symbol is a kernel of its own family"
 
     # the first use and the compile stage: both row counts of the passes, the multiply's kernel once per count and site
     plan.first_use()
@@ -578,7 +626,7 @@ def test_a_pass_of_the_drafter_on_its_kernel_rows_is_judged_block_by_block(monke
         assert {name: stats.calls for name, stats in tap.stats.items()} == ON_KERNELS
         assert {name: stats.band for name, stats in tap.stats.items()} == {
             "draft.pre_fc_norm": "norm_row_fp8",
-            "draft.projection": "bf16_rounding",
+            "draft.projection": "bf16_rounding_row",
             "draft.norm_quantize": "norm_row_fp8",
             "draft.gate_quantize": "gate_row_fp8",
         }
@@ -747,6 +795,7 @@ def test_the_plan_of_a_sessions_drafter_serves_every_pass_with_one_row_per_block
             model.provider_table, model.regimes, facts, self.sequences, tokens, stack or self.stack, overrides or {}, model=model, options=options
         )
 
+    own_resolve = Session._resolve
     monkeypatch.setattr(Session, "_resolve", stated)
 
     def resolved(draft_tokens, stack="native", of=None):
@@ -791,13 +840,25 @@ def test_the_plan_of_a_sessions_drafter_serves_every_pass_with_one_row_per_block
     # a session without a drafter knows no block of one: every override is the model's plans', where a name no table holds is refused
     alone = Session(model, text, stack="native", device="cpu", overrides=both)
     assert (alone._overrides(drafter=True), alone._overrides(drafter=False)) == ({}, both)
+    # ... and a session with a drafter refuses a name neither table holds with the blocks of BOTH: the model's plan would answer a
+    # misspelt block of the drafter with the model's blocks alone
+    misspelt = Session(model, text, draft_tokens=3, drafter=drafter, stack="native", device="cpu", overrides={"draft.projektion": "torch_ref.linear"})
+    refusal = r"^--provider draft\.projektion=\.\.\.: no such block; blocks: embedding, .*, token_choice; blocks of the drafter: draft\.embedding, .*draft\.projection, .*$"
+    with pytest.raises(ValueError, match=refusal):
+        misspelt._resolve_drafter()
+    monkeypatch.setattr(Session, "_resolve", own_resolve)  # the session's own: the model's plan is the first it resolves
+    with pytest.raises(ValueError, match=refusal):
+        misspelt.resolve()
     assert "every row of this table serves both row counts of this run" in loop.DRAFTER_ROWS
 
 
 def test_the_last_line_of_a_run_says_what_served_the_drafter_and_what_the_run_selected(monkeypatch):
     """The line of a run with draft tokens that says what served the drafter's passes is read from the drafter's plan: the
-    calls on kernels and the calls on reference blocks.  "No provider serves them yet" is said of a reference block the
-    table offers nothing else for -- never of one this run selected with ``--provider`` in the place of a kernel row."""
+    calls on kernels and the calls on reference blocks.  A block on its reference block is there for one of three
+    reasons, each said of the blocks it is true of: the run selected the reference block with ``--provider`` where the
+    table has a kernel row; the table's kernel row does not serve the run (its stack, its GPU class, the rows of its
+    passes); the table has no provider row -- "no provider serves ... yet" is said of those alone.  And "compared" is
+    read from the run's checks: it is said of the blocks a call of which they judged, and of no other."""
     import importlib.util
 
     from model_samples import Session, TextIO, blocks
@@ -819,27 +880,50 @@ def test_the_last_line_of_a_run_says_what_served_the_drafter_and_what_the_run_se
 
     monkeypatch.setattr(Session, "_resolve", stated)
 
-    def line(stack="native", **overrides):
+    def line(stack="native", draft_tokens=3, judged=tuple(ON_KERNELS), **overrides):
         text = TextIO.synthetic(model.geometry.vocab)
-        session = Session(
-            model, text, draft_tokens=3, drafter=drafter, stack=stack, device="cpu", overrides={name.replace("__", "."): key for name, key in overrides.items()}
-        )
-        return program._drafter_line(SimpleNamespace(drafter=drafter, draft_plan=session._resolve_drafter()))
+        named = {name.replace("__", "."): key for name, key in overrides.items()}
+        session = Session(model, text, draft_tokens=draft_tokens, drafter=drafter, stack=stack, device="cpu", overrides=named)
+        return program._drafter_line(SimpleNamespace(drafter=drafter, draft_plan=session._resolve_drafter()), judged)
 
     names = ", ".join(ON_KERNELS)
-    kernels = f"the drafter ran 9 of the 18 block calls of a pass on kernels of cuDNN Frontend ({names}), each compared with its reference block by the checks above; "
+    on = f"the drafter ran 9 of the 18 block calls of a pass on kernels of cuDNN Frontend ({names}), "
+    kernels = on + "each compared with its reference block by the checks above; "
     assert line() == kernels + "the other 9 ran on reference blocks, which no provider serves yet"
+    # a kernel row that does not serve the run -- another stack, a first pass of more rows than the row serves -- is named with its block
+    beyond = "not serve this run's stack, GPU class or row counts"
     nowhere = "the drafter ran on reference blocks: none of its blocks was compared with a provider "
-    assert line("fe-cublas") == nowhere + "(no provider serves them yet)"
+    assert line("fe-cublas") == nowhere + f"(the kernel rows of {names} do {beyond}; no provider serves the others yet)"
+    wide = line(draft_tokens=32)
+    assert wide.startswith(
+        "the drafter ran 4 of the 18 block calls of a pass on kernels of cuDNN Frontend (draft.pre_fc_norm, draft.norm_quantize, draft.gate_quantize), each"
+    )
+    assert wide.endswith(f"; the other 14 ran on reference blocks, draft.projection whose kernel row does {beyond} and the rest served by no provider yet")
+    # a block the run put on its reference block with --provider is named as selected ...
     chains = {
         "draft__pre_fc_norm": "torch_ref.pre_fc_norm_quantize",
         "draft__projection": "torch_ref.linear",
         "draft__norm_quantize": "torch_ref.add_norm_quantize",
         "draft__gate_quantize": "torch_ref.gate_row_quantize",
     }
-    assert line(**chains) == nowhere + f"(this run selected the reference block of {names} with --provider)"
+    assert line(**chains) == nowhere + f"(this run selected the reference block of {names} with --provider; no provider serves the others yet)"
     one = line(draft__projection="torch_ref.linear")
     assert one.startswith(
         "the drafter ran 4 of the 18 block calls of a pass on kernels of cuDNN Frontend (draft.pre_fc_norm, draft.norm_quantize, draft.gate_quantize)"
     )
     assert one.endswith("; the other 14 ran on reference blocks, draft.projection selected there with --provider and the rest served by no provider yet")
+    # ... where the table has a kernel row for it: naming the one row of a block is no reason for anything, and the line is the stack's
+    assert line("fe-cublas", draft__silu_mul="torch_ref.silu_mul") == line("fe-cublas")
+    assert line("fe-cublas", draft__projection="torch_ref.linear") == nowhere + (
+        "(this run selected the reference block of draft.projection with --provider; the kernel rows of draft.pre_fc_norm, draft.norm_quantize, "
+        f"draft.gate_quantize do {beyond}; no provider serves the others yet)"
+    )
+    # "compared" follows the checks: said of the blocks they judged a call of, never of a block the plan alone names
+    rest = "; the other 9 ran on reference blocks, which no provider serves yet"
+    three = ("draft.pre_fc_norm", "draft.projection", "draft.norm_quantize")
+    assert (
+        line(judged=three)
+        == on + f"{', '.join(three)} compared with the reference block by the checks above, no call of draft.gate_quantize judged by them" + rest
+    )
+    assert line(judged=()) == on + "none of them compared with its reference block: the checks above judged no call of them" + rest
+    assert program._drafter_line.__defaults__ == ((),), "a caller that hands no judged block over is told that none was compared"

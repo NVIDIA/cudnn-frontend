@@ -59,7 +59,7 @@ def _arguments(argv):
     and each kind keeps the order of its refusals."""
     parser = argparse.ArgumentParser(
         description="The dense Qwen model in one process: the reduced seeded model (self-checking), or a checkpoint from local disk.\n"
-        "Plain decoding, or -- with --draft-tokens N -- speculative decoding with the checkpoint's drafter on reference blocks: one request, one sequence.",
+        "Plain decoding, or -- with --draft-tokens N -- speculative decoding with the checkpoint's drafter: one request, one sequence.",
         epilog=EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )

@@ -10,7 +10,7 @@ global scale). Area rules, the helper layer and the words a run uses: [../README
 | command | what it runs | status |
 |---|---|---|
 | `samples/models/run.py` | plain greedy decode in one process: on the reduced seeded model, token ids in and out, self-checking; with `--model`, text in and text out on a checkpoint from local disk, from a prompt, chat messages or the request body a chat client sends, with the generated text on standard output | this page |
-| `samples/models/run.py --draft-tokens N` | speculative decoding with the checkpoint's drafter, one request in one process: the prompt through decode steps, then per step the drafter's passes on reference blocks, one verify step and one host read; on the reduced seeded model self-checking against decode steps of the same tokens, with `--model` text out and the tokens a step kept | the section "Speculative decoding" |
+| `samples/models/run.py --draft-tokens N` | speculative decoding with the checkpoint's drafter, one request in one process: the prompt through decode steps, then per step the drafter's passes (in `native` and `fe-entries` on compute capability 10.0 nine of the 18 block calls of a pass on kernels of cuDNN Frontend, every other call on a reference block), one verify step and one host read; on the reduced seeded model self-checking against decode steps of the same tokens, with `--model` text out and the tokens a step kept | the section "Speculative decoding" |
 
 ```bash
 python samples/models/run.py                                           # the stack native: 2 layers, 1 and 4 sequences, 32 tokens each, the step recorded and replayed
@@ -551,7 +551,9 @@ blocks, fed the same tokens, have them 0.625 apart. The speculative recipe of th
 in `[02] PASS` at the end token, twice with the same figures on each stack: on `native` 230 new tokens in 70 steps (3.30
 kept tokens a step; 12, 18, 12, 4, 13 and 11 steps kept one to six tokens), on `fe-entries` 254 in 76 (3.36; 16, 15, 13,
 7, 8 and 17), where the runs before the row wrote 231 in 71 and 204 in 63. Its kernel check passed over 16 traced steps,
-with 467 of the 484 block calls of the verify step on kernels on `native` and 386 of the 484 on `fe-entries`.
+with 467 of the 484 block calls of the verify step on kernels on `native` and 386 of the 484 on `fe-entries`. In these
+runs every block call of the drafter ran on its reference block: the drafter had no kernel row then (the note at the
+head of the dated runs of the section "Speculative decoding").
 
 Seven runs with one thing wrong each, every one in a fresh interpreter (`fe-entries`, one sequence). A row that names one
 position row passed its checks, with 12 of the 20 block calls of a step on kernels. A row that names
@@ -807,7 +809,8 @@ twice on `native` with equal figures -- 2.89 kept tokens per step over 80 steps,
 verify step 484 launches on exact rows, where the tree before the change kept 3.30
 tokens per step over 70 steps of another text with 467 launches of a verify step on exact rows; and once on `fe-entries`, with the tokens
 and the figures it had before -- 3.36 kept tokens per step over 76 steps, ids hash `bc7666f08a83` --, its verify step
-387 launches on exact rows.
+387 launches on exact rows. The drafter of these runs was on its reference blocks in every block call, as in every
+run of this page dated before 2026-12-15.
 
 ### What the first run does
 
@@ -1050,8 +1053,10 @@ A checkpoint of this family can carry a second, small network beside the model: 
 drafter proposes the next few tokens from the model's last hidden row, and the model then checks all of them in one step
 instead of producing them one by one. `nvidia/Qwen3.8-27B-NVFP4` carries one.
 
-**What is here today is its loader and its draft pass on reference blocks, both reached from the library**
-(`QwenDenseDrafter`, `model_samples/qwen_dense/drafter.py`). A session that is handed the drafter runs its passes
+**What is here today is its loader and its draft pass, both reached from the library**
+(`QwenDenseDrafter`, `model_samples/qwen_dense/drafter.py`). A pass runs through the blocks of a plan: every block has a
+reference block in every stack, and in `native` and `fe-entries` on compute capability 10.0 nine of the 18 block calls
+of a pass run on kernels of cuDNN Frontend. A session that is handed the drafter runs its passes
 in front of every verify step (`Session.speculate`, in the section "The verify step"), and a run with draft tokens
 (`run.py --draft-tokens N`) drafts with it (the section "Speculative decoding"). A plain run neither reads the drafter nor
 drafts: `--draft-vocab` without draft tokens is a usage error. The loader
@@ -1395,7 +1400,10 @@ not.
   one scale per row.
 
 Three bands judge them (`tie_out.BANDS`). The multiply is judged against the reference multiply on the bf16 copies
-in `bf16_rounding`, as the model's 8-bit multiplies are. The other three write codes and row scales, and a code is
+in `bf16_rounding_row`: within one bf16 rounding, as the model's 8-bit multiplies are in `bf16_rounding`, with the
+floor of the unit -- 2^-8 of the largest value -- taken from the element's own row and not from the whole call. The
+operand carries a scale per row, so a row is judged as a call of its own: a row far below another row of its call is
+not judged by that row's size. The other three write codes and row scales, and a code is
 only comparable under its scale: in `norm_row_fp8` and `gate_row_fp8` the twin of the entry
 (`torch_ref.PreFcNormQuantizeBracket`, `AddNormQuantizeBracket`, `GateRowQuantizeBracket`) computes per element the
 two bf16 values around the exact result and the distance of that result from their midpoint; a row's scale must be
@@ -1423,8 +1431,8 @@ capability 10.0 runs every block of a pass on its chain, as before.
 
 What ran with these rows (2026-12-15; compute capability 10.0, 148 SMs; a shared GPU: correctness only; PyTorch
 2.14.0, CuTe DSL 4.8.0, `native` with FlashInfer 0.7.2.post1). The default run with draft tokens (`--draft-tokens 5`)
-on `native` and on `fe-entries`: the ids hash was the plain run's (`11bfb9f9bcf5`), and over the 10 steps of the run
-the four blocks were inside their bands -- the multiply at most 1.00 bf16 unit from the reference multiply in 375
+on `native` and on `fe-entries`: the ids hash was the plain run's (`11bfb9f9bcf5`), and over the prompt's 25 passes
+and the 10 steps of the run the four blocks were inside their bands -- the multiply at most 1.00 bf16 unit from the reference multiply in 375
 calls; of the codes the other three wrote (1,228,800 by the pair of norms, as many by the two norm + quantise calls,
 737,280 by the gate) at most one per block was the other value's, inside the margin, and every row scale was the
 nearest values'. The kernel check held 70 launches of a traced step on exact rows on `native` and 65 on `fe-entries`.
@@ -1798,9 +1806,9 @@ kernel rows, its nine calls on them; then the model's -- attributes everything e
 launches to the drafter's fallback rows, and holds the model's part to the verify plan as before. The report of such a session has two acceptance lines: `kept tokens per step X.XX of 6 (1 + accepted drafted tokens /
 steps), n steps; kept 1: .., .. 6: ..` and `accepted per draft: 1: x of n, 2: y of x, ..` -- per drafted token the
 steps that kept it among those that kept the one before. A run whose steps verified drafted tokens of its caller's
-prints `scheduled, not measured (reduction)` in their place. The rate line reads "not printed while the drafter runs
-on reference blocks (kept tokens per step: the acceptance line)": a pass multiplies in fp64 on copies, and a rate
-of such a loop would be read as a speed. The bytes of a step are stated: the verify step's arithmetic at its tokens
+prints `scheduled, not measured (reduction)` in their place. The rate line reads "not printed while block calls of the
+drafter's passes run on reference blocks (kept tokens per step: the acceptance line)": a reference block of a pass
+multiplies in fp64 on copies, and a rate of such a loop would be read as a speed. The bytes of a step are stated: the verify step's arithmetic at its tokens
 per sequence -- every weight once, six embedding rows, one recurrent state read and six written, three history
 columns read and eight written, the caches up to the step's last position -- and a draft pass's, five times.
 
@@ -1835,7 +1843,8 @@ the window of the next step is the session's -- and showed in the ids against th
 prompt was refused by name: such a session has no step in front of its prompt.
 
 On the published checkpoint (the cuDNN Frontend rows -- the rows `native` selected when this run was made and
-`fe-entries` selects today without the attention preparation's row; PyTorch 2.13.0 --, one sequence, five drafted
+`fe-entries` selects today without the attention preparation's row, with every block call of the drafter on its
+reference block; PyTorch 2.13.0 --, one sequence, five drafted
 tokens; the default prompt, 58 tokens through
 `prefill`; then the loop above on the drafter's own proposals until the end token or 256 new tokens; the draft
 vocabulary of this README's recipe as the runs of the section above made it -- the 342 ids of six dump files, then
@@ -1859,7 +1868,8 @@ Replay with the proposals, the blocks of both kinds of step and the kernel check
 With its library rows `native` runs three multiplies on other kernels -- inside the band of the reference multiply,
 not to the bytes of a multiply over a copy -- and a greedy run on a checkpoint follows its first other token: the
 plain run of the default prompt is another text there, and so is the loop. The same loop on `native` (PyTorch 2.14.0,
-FlashInfer 0.7.2.post1; the attention preparation on its reference chain) ended at the end token after 231 new tokens in
+FlashInfer 0.7.2.post1; the attention preparation on its reference chain, and every block call of the drafter on its
+reference block) ended at the end token after 231 new tokens in
 71 steps and kept 3.27 tokens a step (1 + 161
 accepted drafted tokens / 71 steps); 9, 16, 20, 9, 7 and 10 steps kept one to six tokens; the first drafted token was
 accepted in 62 of 71 steps, the second in 46 of those 62, the third in 26 of 46, the fourth in 17 of 26, the fifth in
@@ -1985,7 +1995,7 @@ is an `ERROR` before the plan; left to its default, the count follows the schedu
 | `--draft-vocab FILE` | -- | read only beside one of the two flags above. With `--model`, required: the JSON list of token ids the drafter proposes from. Without `--model` the flag is an error: the seeded run draws its list from the seed |
 | `--sequences N` | `1` | accepted at 1 only: a run with draft tokens serves one request. Another count, the list a plain run takes, or a word is one `ERROR` line of the run, before the plan: "a session with a drafter serves one sequence: one request, as the drafter rows are for" |
 | `--force-tokens N` | `32` without `--model`, or what the schedule needs if that is more; off with it | produce exactly N new tokens, ignoring the end token |
-| `--stack`, `--provider BLOCK=KEY`, `--check-kernels` | as in a plain run | the stack and the rows of the MODEL's blocks, in both kinds of its steps: a row selected with `--provider` must serve the verify step and the decode step, or the plan declines by that row's sentence. A block of the drafter (`draft.<block>`) is selected in the drafter's plan: `--provider draft.projection=torch_ref.linear` puts the five multiplies of a pass on their reference chain where a kernel row would serve them; the reference of the checks is not changed by it |
+| `--stack`, `--provider BLOCK=KEY`, `--check-kernels` | as in a plain run | the stack of the model's blocks and of the drafter's (a pass has kernel rows in `native` and `fe-entries` alone), and the rows of the MODEL's blocks in both kinds of its steps: a row selected with `--provider` must serve the verify step and the decode step, or the plan declines by that row's sentence. A block of the drafter (`draft.<block>`) is selected in the drafter's plan: `--provider draft.projection=torch_ref.linear` puts the five multiplies of a pass on their reference chain where a kernel row would serve them; the reference of the checks is not changed by it |
 | `--dump-tokens FILE` | -- | the file of a plain run with `"sample": "qwen_dense/02_speculative_decode"`, the drafted tokens of a step (`draft_tokens`) and, per prompt, `kept`: the drafted tokens every step kept |
 | `--model`, `--prompt`, `--messages`, `--max-tokens`, `--max-model-len`, `--temperature`, `--text-out`, `--no-stream`, `--layers`, `--reference-precision` | as in a plain run | the flag table at the top of this page; a request body is answered field by field ("A request body and its options"); under `--max-model-len` the limit of new tokens is held together with the rows the last verify step writes behind the last new token (one fewer than the drafted tokens), so the limit that fits is that many smaller than in a plain run |
 | `--dump-census FILE`, `--no-capture`, `--perf` and the flags of the performance mode | -- | not with draft tokens: each is a usage error. A plain run writes the launch records of a decode step, records its step and times it |
@@ -2041,8 +2051,9 @@ of n, 2: y of x, ..` -- per drafted token the steps that kept it among those tha
 in full, the last one included, whose tokens behind an end token are not written. The acceptance length is a figure of
 this run's prompts and of this draft-vocabulary list; it is not comparable with a figure made with another list. Nor
 with a figure of another stack: a greedy run follows the first token its stack chooses otherwise (this section's last
-runs have three). The rate line reads "not printed while the drafter runs on reference blocks (kept tokens per step: the
-acceptance line)": a draft pass multiplies in fp64 on copies, and a rate of such a loop would be read as a speed. The
+runs have three). The rate line reads "not printed while block calls of the drafter's passes run on reference blocks
+(kept tokens per step: the acceptance line)": a reference block of a draft pass multiplies in fp64 on copies, and a rate of
+such a loop would be read as a speed. The
 `bytes per step` line is the verify step's arithmetic at six tokens per sequence and a draft pass's, five times. The
 `text out` line says how many tokens came out in how many steps. The report is printed before the checks.
 
@@ -2055,7 +2066,7 @@ run's own, and the checks of every run.
 | every stack | `tokens`: every kept token is the decode step's on the same tokens, inside the declared band, and the loop's greedy rule holds -- every window starts with the greedy token kept last, every kept drafted token is the greedy token of the row in front of it. `ids`, the run's own line: the new tokens are the plain session's of the same process (a drafted token that a loop emitted reaches no other line). `acceptance`: every step kept the count it was scheduled to keep, and every count from 0 to 5 was kept. `position`: the session stands where the decode steps stand, an integer. `prompt`: after the prompt, what every layer stands on and the logits of every prompt step are the decode session's bytes. `rejected rows`: a second replay with other tokens behind the kept ones is byte-identical -- a kept row does not read what a rejected draft wrote. `drafter cache`, `draft proposals`: what the drafter's passes are handed. `kept state`: the recurrent state of a linear-attention layer both runs fed the same rows, inside the fused step's band. `replay`, with the drafter's proposals, byte-identical |
 | `reference` | also `bytes`: the logits of every kept row and what every layer stands on after every step are the decode steps' bytes. The run compares the reference with itself block by block and ends in `[02] RAN reference stack (no provider checked)`, or in `[02] FAIL` |
 | `fe-cublas`, `native`, `fe-entries` | also the blocks of both kinds of step against the reference, teacher-forced; `bytes` is reported |
-| `native` and `fe-entries`, and any stack with `--check-kernels` | also the kernel check of whole steps: the lookups of the drafter's passes and the verify plan's rows one by one, everything else a pass launches attributed to the drafter's fallback rows |
+| `native` and `fe-entries`, and any stack with `--check-kernels` | also the kernel check of whole steps: the lookups of the drafter's passes, the calls of a pass that are on kernel rows (nine on compute capability 10.0) and the verify plan's rows one by one, everything else a pass launches attributed to the drafter's fallback rows |
 
 On `native`, at one sequence of six tokens on compute capability 10.0 with 148 SMs, a run proves what the verify step
 proves -- on the 64-layer model 484 of the 485 block calls of a verify step on kernels, on the two-layer model of the default run 20 of 21; on `fe-entries`, without
@@ -2065,9 +2076,14 @@ prefill, in one session, with kept counts the comparison decides. The last line 
 its plan has kernel rows -- `native` and `fe-entries` on compute capability 10.0 --: "the drafter ran 9 of the 18 block calls of a pass on kernels of cuDNN
 Frontend (draft.pre_fc_norm, draft.projection, draft.norm_quantize, draft.gate_quantize), each compared with its reference block by the checks above; the
 other 9 ran on reference blocks, which no provider serves yet". Everywhere else: "the
-drafter ran on reference blocks: none of its blocks was compared with a provider (no provider serves them yet)". A block
-the run itself put on its reference block with `--provider draft.<block>=<key>` is named as selected, in either line: "no
-provider serves" is never said of a block that has a kernel row.
+drafter ran on reference blocks: none of its blocks was compared with a provider (the kernel rows of draft.pre_fc_norm,
+draft.projection, draft.norm_quantize, draft.gate_quantize do not serve this run's stack, GPU class or row counts; no
+provider serves the others yet)". A block on its reference block is named with its reason, in either line: one the run
+itself put there with `--provider draft.<block>=<key>` as selected, one whose kernel row does not serve the run -- the
+multiply where the first pass of a step has more than 32 rows -- as that; "no provider serves" is said of a block the
+table has no provider row for, and never of a block that has a kernel row. "Compared" is read from the run's checks,
+not from the plan: it is said of the blocks a call of which they judged, and a block on a kernel row of which they
+judged no call fails the run by a line of its own (`blocks  the drafter's passes: no call of ... was judged`).
 
 On a checkpoint `position`, `prompt`, `recorded`, `rejected rows`, `drafter cache`, `draft proposals`, replay, the
 blocks and the kernel check are gated as on the seeded model; `tokens` is reported, with the first kept token that
@@ -2075,6 +2091,14 @@ differs; nothing is scheduled and no plain run is made for the ids, so the token
 line of that run: the loop that writes them is the one the default run proves. The comparison covers the first 16 steps
 behind the prompt, the block check the first 16 prompt steps and the first 8 steps, the traced pass 16 steps. The last
 line of a run is the verdict of a plain run with the tag `[02]` ([../README.md](../README.md) has the table).
+
+**Which rows served the drafter in the dated runs.** In every run of this page dated before 2026-12-15 -- the runs
+below, and those the other sections quote of this recipe -- every block call of the drafter ran on its reference
+block: the drafter had no kernel row then. On compute capability 10.0 the stacks `native` and `fe-entries` select
+four kernel rows for it today (the section "The checkpoint's drafter", "The kernel rows of a pass"), and a run on
+them is not the same arithmetic in the drafter: its steps keep other counts than those runs' did.
+`--provider draft.<block>=<key>` for the four blocks, with the keys of their reference rows as the plan table of the
+drafter prints them, selects the rows those runs ran on.
 
 **What ran** (2026-11-19; PyTorch 2.13.0; compute capability 10.0, 148 SMs; a shared GPU: correctness only; `native` on
 the cuDNN Frontend rows -- the rows it selected when these runs were made and `fe-entries` selects today without the

@@ -503,7 +503,8 @@ The checkpoint's drafter has a reference chain for every block of its draft pass
 
 Nine of the 18 block calls of a draft pass are on four entries of cuDNN Frontend (the keys `fe.norm_pair_quant_decode`,
 `fe.fp8_projection_decode` in its form `per_channel_row`, `fe.add_norm_quant_decode` in its form `e4m3_row`,
-`fe.attention_gate_row_quant_decode`; `configs.DRAFTER_PROVIDERS`, the bands `norm_row_fp8` and `gate_row_fp8`).
+`fe.attention_gate_row_quant_decode`; `configs.DRAFTER_PROVIDERS`, the bands `norm_row_fp8`, `gate_row_fp8` and
+`bf16_rounding_row`).
 
 - A code is only comparable under its scale. An entry that forms a scale per row and stores codes cannot be judged code by code against a twin's codes: one row maximum that rounds the other way gives another scale and every code of the row moves. Judge the scale against the rule on the row maxima the bracket admits, and the codes under the scale the kernel stored.
 - A plan has one row count; a drafter's passes have two (S x T behind a verify step, S everywhere else). Tell the plan the other count (`pass_tokens`) and let an entry claim, build and compile for both. A kernel that is compiled per row count has another symbol per count, a row-wise kernel another grid: the sites of the first pass carry the facts of both, and the kernel check picks by the rows of the logged call.
@@ -513,6 +514,12 @@ Nine of the 18 block calls of a draft pass are on four entries of cuDNN Frontend
 - A line that says nothing was compared belongs to a check that could compare something. A tap on a plan of reference chains alone is not built, and prints nothing.
 - Two calls of a pass that fail the same way are one sentence of the kernel check: count failures in `Comparison.failures`, sentences in `sentences()`.
 - A stand-in entry for a host test computes the entry's function, with the entry's own argument names: a stand-in that read the geometry by other names than the entry's passed until the adapter was run through it.
+- When a block gains its first kernel row, search every text for the sentence that said it had none: the header of a run, `--help`, the reason a step is not recorded, the rate line, the folder tables, the dated runs of the READMEs. A sentence printed before a plan exists makes no claim about the plan.
+- "Compared" is read from what the checks judged, not from the plan. The tap hands back the blocks it judged (`Checks.drafter_judged`), the last line of a run says "compared" of those alone, and a block the plan serves on a provider with no judged call fails the run.
+- A band's floor follows the scale of what it judges. Rows that each carry a scale are judged row by row (`bf16_rounding_row`): one floor per call judges a small row by its largest neighbour, and a row of zeros passed there.
+- A block on its reference block is there for one of three reasons, and the line that reports it says which: the run selected it, its kernel row does not serve the run, or no provider has a row for it.
+- A refusal of a block name lists every table the name could be in: a session with a drafter answers a misspelt name with the blocks of both.
+- The last row count a row claims is run too: one cell of a pass at 1,024 rows, the blocks with a narrower row on their chains.
 
 ## What the speculative step taught
 

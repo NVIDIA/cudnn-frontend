@@ -1118,17 +1118,6 @@ class _RowScaledBlock(EntryBlock):
             for rows in self._run_rows(sequences, tokens):  # the first use follows the memory sentence
                 self._check_claim(self._build(self.options["device"]), rows)
 
-    def _unmet(self) -> bool:
-        """Beyond the part's target: on compute capability 10.7 the entry's page asks for a CuTe DSL whose compiler is CUDA 13.4
-        or later (the CUDA 12 flavour lists the target and cannot assemble it)."""
-        if super()._unmet():
-            return True
-        if tuple(self.facts.cc) != (10, 7):
-            return False
-        from cutlass.base_dsl.version_info import CUDA_VERSION  # the compiler the installed CuTe DSL bound
-
-        return (int(CUDA_VERSION.major), int(CUDA_VERSION.minor)) < (13, 4)
-
     def _build(self, device, site: str = ""):  # one form per row: the call site is not read
         import torch
 

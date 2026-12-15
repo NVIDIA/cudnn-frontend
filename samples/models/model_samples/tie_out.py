@@ -79,7 +79,10 @@ arithmetic of a block, which both runs share.
 
 Bands: ``bf16_rounding`` / ``bf16_unit`` = every element finite and within one bf16 unit of the reference, the unit taken at
 the larger magnitude and not below 2**-8 of the tensor's largest value (a multiply that rounds its unscaled sum to bf16 and the
-scaled result again differs from the once-rounded reference by one unit on a share of its elements); ``gdn_step`` = see below;
+scaled result again differs from the once-rounded reference by one unit on a share of its elements); ``bf16_rounding_row`` =
+the same, row by row of the step -- the unit not below 2**-8 of the ROW's largest value: the band of a multiply whose operand
+carries a scale per row, so that every row is judged as a call of its own and a row far below another one of its call is not
+judged by that one's size; ``gdn_step`` = see below;
 ``gate_fp8`` = see below; ``add_norm_quant`` = see below; ``swiglu_fp4`` = see below; ``attention_prepare`` = see below;
 ``row_quantize_fp4`` = see below; ``same`` = the provider is the reference chain, nothing to compare.
 ``attention_bf16_weights`` = see below: the bound of a stated model, for a library kernel that documents no contract.
@@ -283,6 +286,7 @@ BANDS = {
     "same": "the provider is the reference chain",
     "bitwise": "byte-identical",
     "bf16_rounding": "finite and within one bf16 rounding",
+    "bf16_rounding_row": "finite and within one bf16 rounding, row by row: the unit not below 2**-8 of the largest value of the element's own row",
     "bf16_unit": "finite and within one bf16 unit",
     "gdn_step": (
         f"8-bit bytes: more than {GDN_EQUAL_BYTES:.1%} equal over the run and more than {GDN_CELL_BYTES:.0%} in every cell (layer, sequence, value head); "
@@ -365,10 +369,13 @@ def bytes_equal(a, b) -> bool:
     )
 
 
-def bf16_units(out: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
-    """``|out - ref|`` in bf16 units at the larger magnitude of the two (not below 2**-8 of the reference's largest value)."""
+def bf16_units(out: torch.Tensor, ref: torch.Tensor, by_row: bool = False) -> torch.Tensor:
+    """``|out - ref|`` in bf16 units at the larger magnitude of the two (not below 2**-8 of the reference's largest value).
+    ``by_row``: that floor is taken per row of the leading dimension, from the row's own largest value -- every row is
+    judged as a call of its own (the band ``bf16_rounding_row``)."""
     a, r = out.float(), ref.float()
-    floor = (r.abs().amax() * 2.0**-8).clamp_min(torch.finfo(torch.float32).tiny)
+    largest = r.abs().flatten(1).amax(dim=1).reshape(-1, *([1] * (r.dim() - 1))) if by_row and r.dim() > 1 else r.abs().amax()
+    floor = (largest * 2.0**-8).clamp_min(torch.finfo(torch.float32).tiny)
     exponent = torch.frexp(torch.maximum(torch.maximum(a.abs(), r.abs()), floor)).exponent
     return (a - r).abs() / torch.pow(2.0, exponent.float() - 8)  # not torch.exp2: that one is compiled at first use on the GPU
 
@@ -524,6 +531,7 @@ class BlockTap:
         self.plan, self.reference, self.on_demand = plan, reference, on_demand
         self.stats: Dict[str, BlockStats] = {}
         self.rows: Dict[str, object] = {}  # the provider row behind every entry of ``stats``
+        self.names: Dict[str, str] = {}  # and the name of its block: an entry of a block several rows serve is named by call site
         self.blocks: Dict[str, object] = {}  # and the block: for a block several rows serve, the part of that call site
         self.step = 0  # set by the checked pass before every step
         self.calls = 0  # the block calls this tap was handed: none where no step of its plan ran under the check
@@ -537,6 +545,10 @@ class BlockTap:
         site = call_site(operands)
         row, part = block.of(site)
         return scoped(name, site), row, part
+
+    def judged(self) -> Tuple[str, ...]:
+        """The blocks a call of which this tap judged against the reference: in the order of their first call."""
+        return tuple(dict.fromkeys(self.names[label] for label, stats in self.stats.items() if stats.band != "same" and stats.calls))
 
     @staticmethod
     def _state(block, operands):
@@ -569,7 +581,7 @@ class BlockTap:
         if not independent and not alone:
             return block(*operands)
         stats = self.stats.setdefault(label, BlockStats(row.band if independent else "same"))
-        self.rows[label], self.blocks[label] = row, block
+        self.rows[label], self.blocks[label], self.names[label] = row, block, name
         stats.calls += 1
         holders = self._state(block, operands)
         before = self._save(holders)
@@ -700,7 +712,7 @@ class BlockTap:
             if stats.band == "bitwise" or o.dtype != torch.bfloat16:
                 stats.ok = stats.ok and bytes_equal(o, r)
                 continue
-            units = bf16_units(o, r)
+            units = bf16_units(o, r, by_row=stats.band == "bf16_rounding_row")
             stats.elements += units.numel()
             stats.off_by_one += int((units >= 0.5).sum())
             stats.worst_units = _largest(stats.worst_units, float(units.amax()))
@@ -1004,6 +1016,9 @@ class Checks:
     recorded: str = ""
     recomputed: int = 0
     end_state: Optional[str] = None
+    #: of a session with a drafter: the blocks of the drafter's plan a call of which was judged against its reference chain.
+    #: What a run says was compared is read from here, never from the plan
+    drafter_judged: Tuple[str, ...] = ()
 
     def text(self) -> str:
         return "\n".join(self.lines)
@@ -1412,6 +1427,19 @@ def run_checks(
     for what, each in taps:
         held, count, block_lines = _block_lines(each, session.reference_precision, what)
         blocks_ok, judged, lines = blocks_ok and held, judged + count, lines + block_lines
+    # what the drafter's plan serves on a provider, against what a call of was judged: the two are read apart, from the plan
+    # and from the tap, so that a pass that ran untapped fails here and no line of a run says its blocks were compared.  A
+    # pass runs in front of every prompt step but the first and in front of every verify step: where the check held no such
+    # step there was nothing to judge, which the line above reports
+    drafter_judged = draft_tap.judged() if draft_tap is not None else ()
+    on_providers = [name for name, row in session.draft_plan.rows.items() if row.band != "same"] if session.drafter is not None else []
+    unjudged = [name for name in on_providers if name not in drafter_judged]
+    if unjudged and (judged_prompt > 1 or steps > 0):
+        lines.append(
+            f"  blocks            the drafter's passes: no call of {', '.join(unjudged)} was judged against its reference block, and the drafter's plan "
+            f"serves {'it' if len(unjudged) == 1 else 'them'} on a provider    FAIL"
+        )
+        blocks_ok = False
     lines.append(f"  tokens            {tokens_text}    {'REPORTED' if band_units is None and tokens_ok else _verdict(tokens_ok)}")
     batch_ok = True
     if session.sequences > 1:
@@ -1439,7 +1467,7 @@ def run_checks(
     recorded = ""
     if replays:
         recorded = "PASS" if replay_ok and tail_ok else (f"FAIL (first at step {first_wrong})" if not replay_ok else "FAIL (the step's own tail)")
-    return Checks(lines, ok, judged, status, unobserved, cost, tuple(sorted(judged_at or ())), recorded, last if replays else 0, end_state)
+    return Checks(lines, ok, judged, status, unobserved, cost, tuple(sorted(judged_at or ())), recorded, last if replays else 0, end_state, drafter_judged)
 
 
 @dataclass

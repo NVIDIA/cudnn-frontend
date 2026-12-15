@@ -286,7 +286,8 @@ class Report:
         ``drafter``: such a session has a drafter, so its steps are whole steps of speculative decoding.  Its report then
         has the acceptance lines (from ``accepted``: the count every step kept; ``scheduled``: some step verified drafted
         tokens of its caller's, so nothing was measured), the bytes of such a step (``bytes`` at the step's tokens and
-        ``pass_bytes``, a draft pass's), and says why no rate is printed while the drafter runs on reference blocks."""
+        ``pass_bytes``, a draft pass's), and says why no rate is printed while block calls of the drafter's passes run on
+        reference blocks."""
         self.tag, self.reduced, self.tokens, self.draft_tokens = tag, reduced, tokens, draft_tokens
         self.drafter = drafter
         self.accepted: List[int] = []  # of every step: the drafted tokens it kept
@@ -379,7 +380,9 @@ class Report:
             lines.append(f"traced pass           not available: {self.trace_missing}")
         if self.drafter:
             lines += self.acceptance()
-            lines.append("rate                  not printed while the drafter runs on reference blocks (kept tokens per step: the acceptance line)")
+            lines.append(
+                "rate                  not printed while block calls of the drafter's passes run on reference blocks (kept tokens per step: the acceptance line)"
+            )
         elif behind_prompt:  # no drafter runs: what a step keeps follows the tokens its caller drafted
             lines.append(f"rate                  not printed: the drafted tokens of these steps are their caller's ({self.tokens} tokens per sequence a step)")
         elif several:  # how many tokens a verify step keeps is its caller's: steps per second would not be tokens per second

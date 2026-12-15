@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The drafter of a dense Qwen 3.5-architecture checkpoint: which tensors it is, what a load makes of them, the rows of the
-model's output head it proposes tokens from, and its draft pass on reference blocks.
+model's output head it proposes tokens from, and its draft pass, run through the blocks of a plan.
 
 A checkpoint of this family can carry a drafter beside the model: a small network that reads the model's last hidden row
 and the embedding of the last token and proposes the next tokens, which the model then verifies in one step (speculative
@@ -222,8 +222,8 @@ class DrafterWeights:
 
 @dataclass
 class QwenDenseDrafter:
-    """The drafter of one model: its tensor list, its draft vocabulary and its load; its draft pass on reference blocks
-    (``state``, ``body``, ``propose``, ``draft``) and what a plan asks of a model (``provider_table``, ``regimes``,
+    """The drafter of one model: its tensor list, its draft vocabulary and its load; its draft pass through the blocks of a
+    plan (``state``, ``body``, ``propose``, ``draft``) and what a plan asks of a model (``provider_table``, ``regimes``,
     ``wiring()``, ``sites()``).  ``describe`` makes it from a described checkpoint, ``seeded`` for the reduced seeded
     model."""
 
