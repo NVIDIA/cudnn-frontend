@@ -43,7 +43,7 @@ cases are host checks of the typed declines. No golden is recorded for this entr
 The runs loaded this change's Python sources over the compiled 1.35.0 package. Not covered: the backward of a call on
 slots (unsupported), a sequence past 8192 tokens over a slot.
 
-Stateless call (2026-12-15), the same file, 92 cases: `test_a_stateless_call_returns_the_bytes_of_the_calls_on_slots`
+Stateless call and declines (2026-12-15), the same file, 108 cases: `test_a_stateless_call_returns_the_bytes_of_the_calls_on_slots`
 (6 and 24 heads): a 400-token sequence without slot operands against the prefill of a slot and against one-token calls,
 a packed call of nine sequences of 1 to 400 tokens with int64 offsets and a call with an empty sequence against each
 sequence alone, and no byte of a slot buffer written. `test_a_stateless_call_with_offsets_that_do_not_partition_the_rows_is_refused`
@@ -51,13 +51,21 @@ sequence alone, and no byte of a slot buffer written. `test_a_stateless_call_wit
 first call of that head count): the bytes with grad enabled are the bytes without, also through an `out` that is a
 view, and the gradients are those of the fp32 torch model seeded at the kernels' output, within 0.1 % of the largest
 entry (the default recurrence's backward does not repeat its bytes); a second derivative, an `out` that requires grad
-and the backward of a refused call are declined.
+and the backward of a refused call are declined; `test_a_first_call_without_grad_takes_operands_that_require_grad`
+(a slot call and a stateless call). Added with them: `test_a_pool_without_a_slot_is_declined`,
+`test_an_operand_with_the_lazy_negative_bit_is_declined` (every operand) and
+`test_a_warmed_call_declines_a_lazy_negative_view`, `test_a_strongly_negative_gate_input_keeps_its_decay` (the gate
+against torch at `a + dt_bias` of -18, -17, -12 and -3; the gate's bytes changed where `1 + e^x` rounds to one),
+`test_the_dsl_gate_names_a_compiler_that_cannot_target_the_part`.
 
 | GPU | Runtime | Command (from `test/python`) | Result |
 | --- | --- | --- | --- |
-| B300 (SM103) | cuDNN 9.26.0, Torch 2.15.0+cu134, CuTe DSL 4.8.0 (CUDA 13.4) | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 92 passed |
-| B200 (SM100) | same | same | 92 passed |
-| R100 (SM107, 216 SMs) | same | same | 92 passed |
+| B300 (SM103) | cuDNN 9.26.0, Torch 2.15.0+cu134, CuTe DSL 4.8.0 (CUDA 13.4) | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 108 passed |
+| B300 (SM103) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 107 passed, 1 skipped |
+| B200 (SM100) | same | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 108 passed |
+| B200 (SM100) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 107 passed, 1 skipped |
+| R100 (SM107, 216 SMs) | same | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 108 passed |
+| R100 (SM107, 216 SMs) | same | `CUDNN_FRONTEND_CPP_LAUNCHER=verify pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 107 passed, 1 skipped |
 
 These runs loaded this change's Python sources over a 1.36.0 package built from `develop`. Not covered: a replay or
 batch-invariance statement for the gradients, a stateless call of more than 4096 sequences.
