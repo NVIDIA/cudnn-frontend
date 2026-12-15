@@ -35,7 +35,7 @@ import torch
 
 from cudnn.frost.compiled_cache import positional_entry
 
-from frost_test_utils import launch_f16, requires_dsl, requires_pre_rubin_blackwell, select_engine
+from frost_test_utils import launch_f16, requires_dsl, requires_pre_rubin_blackwell, select_engine, uncached_compile
 
 pytestmark = [requires_pre_rubin_blackwell, requires_dsl]
 
@@ -1305,6 +1305,7 @@ def _run_kernel(B, H, KH, P, max_pages, lens, hnd, splits, *, cta_mma=1, dtype=t
         block_table_v_tensor=bt,
         page_size=P,
         stream=stream,
+        host=mod._host,
     )
     if splits == 1:
         o_out, lse_out = o_p, lse_p
@@ -1326,6 +1327,13 @@ def test_paged_kernel_page_sizes(page_size):
     """Pages narrower than the tile (several row boxes per tile) and wider than it
     (one box inside the page, runtime row offset)."""
     _run_kernel(2, 8, 2, page_size, -(-1100 // page_size), [1000, 77], hnd=page_size == 256, splits=2, cta_mma=2)
+
+
+@pytest.mark.L0
+def test_paged_kernel_uncached_compile(monkeypatch):
+    """The direct launch with the compiled cache off, where ``mod.compile`` returns the DSL's in-process callable."""
+    uncached_compile(monkeypatch)
+    _run_kernel(2, 8, 2, 8, -(-1100 // 8), [1000, 77], hnd=False, splits=2, cta_mma=2)
 
 
 @pytest.mark.L0

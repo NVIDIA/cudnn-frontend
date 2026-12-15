@@ -997,10 +997,8 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
         raise ValueError(f"{name} v_sf_swizzled lays out paged NVFP4 V block scales")
     if params.o_scale and params.dtype_kv == -1:
         raise ValueError(f"{name} o_scale is the V descale of FP8 K/V")
-    if params.kv_scale_th and (
-        params.dtype_kv in (-1, DTYPE_KV_NVFP4) or params.o_scale or (params.thd_varlen and params.page_size == 0) or flavor != D512_FLAVOR
-    ):
-        raise ValueError(f"{name} kv_scale_th needs FP8 K/V without o_scale over dense or paged K/V, on the three-warpgroup body")
+    if params.kv_scale_th and (params.dtype_kv in (-1, DTYPE_KV_NVFP4) or params.o_scale or flavor != D512_FLAVOR):
+        raise ValueError(f"{name} kv_scale_th needs FP8 K/V without o_scale, on the three-warpgroup body")
     if params.dtype_kv != -1 and (
         not params.batch_invariant
         or flavor not in (D512_FLAVOR, D128_FLAVOR)

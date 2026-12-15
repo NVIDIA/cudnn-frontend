@@ -2768,11 +2768,11 @@ def test_fp8_kv_token_head_scales_phases_agree(d, kv_dtype):
         "multi-token decode over paged K/V": _dense(reqs, [(0, 1020, 1025), (1, 513, 517), (2, 60, 64)], d, dtype, page=8),
     }
     if THD_Q:
-        if _SM in (100, 103):
+        if _SM in (90, 100, 103):
             phases.update(
                 {
                     "THD prefill over ragged K/V": _thd(reqs, _full(reqs), d, dtype),
-                    "THD prefill over ragged K/V at independent origins": _thd(reqs, _full(reqs)[::-1], d, dtype, gaps=(3, 5, 2, 1, 4)),
+                    "THD prefill over ragged K/V at independent origins": _thd(reqs, _full(reqs)[::-1], d, dtype, gaps=(3, 2, 5, 1, 4)),
                     "chunked THD prefill over ragged K/V": _thd(reqs, [(0, 0, 300), (1, 0, 200), (0, 300, n), (2, 0, 64)], d, dtype),
                     "THD decode over ragged K/V": _thd(reqs, _paged_decode(reqs), d, dtype),
                 }
@@ -2791,16 +2791,7 @@ def test_fp8_kv_token_head_scales_phases_agree(d, kv_dtype):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(_SM != 90 or not THD_Q, reason="SM90's class takes FP8 K/V and THD queries; SM100 / SM103 serve ragged K/V scales")
-def test_fp8_kv_token_head_scales_ragged_kv_refused():
-    """SM90 addresses per-key scales through the page table or the dense (batch, row) view: ragged K / V are refused."""
-    reqs = _th_problem(128)
-    with pytest.raises(Exception, match="descale_k / descale_v"):
-        _thd(reqs, _full(reqs), 128, torch.bfloat16)
-
-
-@pytest.mark.L0
-@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM100 / SM103")
+@pytest.mark.skipif(128 not in TH_KV_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM90 / SM100 / SM103")
 @pytest.mark.parametrize("case", ["own_offsets", "no_offsets"])
 def test_fp8_kv_token_head_scales_ragged_kv_need_kv_offsets(case, monkeypatch):
     """Over ragged K / V the scales sit at K's / V's token rows, so each must carry its port's ragged offset tensor: a scale
@@ -2819,7 +2810,23 @@ def test_fp8_kv_token_head_scales_ragged_kv_need_kv_offsets(case, monkeypatch):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM100 / SM103")
+@pytest.mark.skipif(_SM != 90, reason="the SM90 stand-alone adapter")
+@pytest.mark.parametrize("thd", [False, True], ids=["dense", "ragged"])
+def test_fp8_kv_token_head_scales_sm90_standalone_declined(thd):
+    """The SM90 stand-alone execute() binds no per-key K / V scales, so its support check declines them before compiling:
+    only the graph, which binds them, admits the plan."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
+
+    q, o = (torch.empty(1, 8, 64, 128, dtype=torch.bfloat16, device="cuda") for _ in range(2))
+    k, v = (torch.empty(1, 2, 64, 128, device="cuda").to(torch.float8_e4m3fn) for _ in range(2))
+    kw = dict(thd=True, cu_seq_q_lens=True, cu_seq_kv_lens=True) if thd else {}
+    api = SdpaFwdDslSm90(q, k, v, o, batch_invariant=True, kv_scale_th=True, **kw)
+    with pytest.raises(NotImplementedError, match="graph API"):
+        api.check_support()
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in TH_KV_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM90 / SM100 / SM103")
 @pytest.mark.parametrize("port", [0, 1], ids=["descale_k", "descale_v"])
 def test_fp8_kv_token_head_scales_ragged_kv_undersized_refused(port):
     """A ragged scale buffer holding fewer tokens than its K / V buffer is refused at execute: the kernel reads scales at
@@ -2834,7 +2841,7 @@ def test_fp8_kv_token_head_scales_ragged_kv_undersized_refused(port):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM100 / SM103")
+@pytest.mark.skipif(128 not in TH_KV_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM90 / SM100 / SM103")
 def test_fp8_kv_token_head_scales_ragged_kv_bound_stride_refused():
     """K / V declared with twice their row as token stride but bound compact are refused at execute: the scale rows follow
     the declared token units, which the bound buffer no longer has, and its scales would be counted on the wrong rows."""
@@ -2845,7 +2852,7 @@ def test_fp8_kv_token_head_scales_ragged_kv_bound_stride_refused():
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM100 / SM103")
+@pytest.mark.skipif(128 not in TH_KV_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM90 / SM100 / SM103")
 def test_fp8_kv_token_head_scales_ragged_kv_singleton_axis_pitch_refused():
     """A (B, H, 1, D) K view whose token stride is twice the declared one is refused at execute: its sequence axis is
     one, but the binder still addresses several rows of the buffer by that stride, and the scales by the declared one."""
@@ -3192,6 +3199,78 @@ def test_swap_ab_decode_launches_with_pdl(tmp_path, monkeypatch, opt_out):
         findings = [f"{fn}: {line}" for text in dump.ptx.values() for fn, line in s1_violations(text)]
         findings += [f"{fn}: spins at {label}" for text in dump.ptx.values() for fn, label in s3_violations(text)]
         assert not findings, f"page {page}:\n" + "\n".join(findings)
+
+
+_ONE_PLAN_PDL_PROBE = """
+import os
+os.environ["CUDNN_FRONTEND_ENABLE_FROST_ENGINES"] = "1"
+import re
+import sys
+import torch
+import cudnn
+import test_sdpa_fwd_bi as t
+
+engine, d, page = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+own = re.compile(re.escape(engine) + "(?![A-Za-z0-9_])")
+
+
+def one_plan(g, bi=True):
+    # Build one plan of the engine, split when one is offered (attention + ordered fixup), so the dump holds only its kernels.
+    g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A])
+    g.check_support()
+    names = [(i, g.get_plan_name_at_index(i)) for i in range(len(g.plans))]
+    mine = [(i, name) for i, name in names if own.match(name)]
+    assert mine, [name for _, name in names]
+    plan = next((i for i, name in mine if "KV_CHUNK_SPLIT=1" in name), mine[0][0])
+    g.select_plan(plan)
+    g.build_plans()
+    return [plan]
+
+
+t._plans = one_plan
+dtype = torch.bfloat16
+segments = [(r, n - 1, n) for r, n in enumerate(t.LENGTHS)]
+run = t._dense(t._problem(dtype, d), segments, d, dtype, page=page)
+for plan in run.plans:
+    run.launch(plan)
+torch.cuda.synchronize()
+"""
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("opt_out", [False, True], ids=["pdl", "opt-out"])
+@pytest.mark.parametrize("engine, d", [("sdpa_fwd_sm100_bi", 128), ("sdpa_fwd_sm100_bi_quad", 64)], ids=["single-q", "quad"])
+def test_single_q_decode_launches_with_pdl(tmp_path, monkeypatch, engine, d, opt_out):
+    """The single-Q and quad BI decode placements launch every kernel with PDL, each waiting before its global reads;
+    ``CUDNN_FRONTEND_DISABLE_PDL`` launches them plain."""
+    if _SM not in (100, 103):
+        pytest.skip("the single-Q / quad BI placements are SM100 / SM103")
+    import pathlib
+    import re
+
+    from pdl_hazards import _bodies, dump_ptx, s1_violations, s3_violations
+
+    entry = re.compile(r"\.entry\s+([A-Za-z_$][\w$]*)")
+    if opt_out:
+        monkeypatch.setenv("CUDNN_FRONTEND_DISABLE_PDL", "1")
+    else:
+        monkeypatch.delenv("CUDNN_FRONTEND_DISABLE_PDL", raising=False)
+    here = pathlib.Path(__file__).resolve().parent
+    dump = dump_ptx(tmp_path, _ONE_PLAN_PDL_PROBE, engine, d, 16, paths=[here, here.parent.parent])
+    if opt_out:
+        assert dump.launches and not any(dump.launches.values()), dump.launches
+        return
+    assert dump.launches and all(dump.launches.values()), dump.launches
+    kernels = {name: lines for text in dump.ptx.values() for name, lines in _bodies(text) if name in set(entry.findall(text))}
+    assert kernels, sorted(dump.ptx)
+    unwaited = sorted(name for name, lines in kernels.items() if not any("griddepcontrol.wait" in ln for ln in lines))
+    assert not unwaited, unwaited
+    findings = [f"{fn}: {line}" for text in dump.ptx.values() for fn, line in s1_violations(text)]
+    findings += [f"{fn}: spins at {label}" for text in dump.ptx.values() for fn, label in s3_violations(text)]
+    assert not findings, "\n".join(findings)
 
 
 @pytest.mark.L0
