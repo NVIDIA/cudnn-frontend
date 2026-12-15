@@ -25,7 +25,7 @@ block zeroes the slot's ``state`` row, where the op would take it as the caller'
 does not match the slot, a slot outside the pool or one that two sequences of a call name gives NaN rows for that
 sequence and leaves the slot refused until a call at position 0.
 
-A call launches ``pre`` (the prep and restart thread blocks), the recurrence (the op's slot forward, which allocates
+A call on slots launches ``pre`` (the prep and restart thread blocks), the recurrence (the op's slot forward, which allocates
 its output and workspace through torch as it always does) and ``post`` (the norm and convolution-state thread blocks),
 on torch's current stream of the entry's device.  The six operand tensors between them are allocated per call through torch as well.  No
 slot is written before the host checks of the block and of the recurrence's slot operands pass (a failure behind
@@ -34,7 +34,8 @@ them, such as an allocation, can leave a position-0 sequence's ``state`` row zer
 The whole call is one function of the C++ launcher (:mod:`cudnn.cpp_launcher`): once a signature (every operand's
 dtype, shape, strides and device, and the head count) has been called a few times, its later calls allocate and launch
 from C++ and skip this module's Python, the checks included -- a call whose operands are less aligned or overlap
-differently than the recorded one runs the Python again.  Nothing reads a device value on the host.
+differently than the recorded one runs the Python again.  No forward reads a device value on the host (the backward
+of a stateless call reads ``cu_seqlens``).
 
 No DSL import at module level: the kernels are imported inside :meth:`GdpBlockFused.compile`, behind the version and
 architecture gates.  The binding checks (:func:`check_binding`) run before every compile and every launch.
@@ -129,7 +130,7 @@ def check_binding(
 ) -> Tuple[int, int]:
     """The binding checks, run before every compile and every launch: ``TypeError`` for a non-tensor or a dtype,
     ``ValueError`` for a device, shape, stride, alignment or an overlap of a written buffer, ``NotImplementedError``
-    for an operand that requires grad.  Returns ``(tokens,
+    for an operand of a call on slots that requires grad.  Returns ``(tokens,
     sequences)``.  The slot operands of the recurrence (``state``, ``open_chunk``, ``positions``) are checked again, in
     full, by the op.  Host-only metadata arithmetic: no value of a device tensor is read."""
     import torch
@@ -149,7 +150,7 @@ def check_binding(
     for name, t in tensors.items():
         if not isinstance(t, torch.Tensor):
             raise TypeError(f"{NAME}: {name} must be a torch.Tensor, got {type(t).__name__}")
-    if torch.is_grad_enabled() and any(t.requires_grad for t in tensors.values()):
+    if not stateless and torch.is_grad_enabled() and any(t.requires_grad for t in tensors.values()):
         name = next(name for name, t in tensors.items() if t.requires_grad)
         raise NotImplementedError(f"{NAME} is forward only: {name} requires grad; call it under torch.no_grad() or detach the operand")
     want = resolve_device(device) if device is not None else x.device
@@ -364,6 +365,8 @@ def torch_block(x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, heads: 
     z, mixed, b, a = x.float().split([h * VALUE_DIM, conv, STEPS * h, h], dim=-1)
     weight = conv_weight.float().reshape(conv, 1, TAPS)
     bounds = cu_seqlens.tolist()
+    if bounds[0] != 0 or bounds[-1] != t or any(last < first for first, last in zip(bounds[:-1], bounds[1:])):
+        raise ValueError(f"{NAME}: cu_seqlens does not partition the call's {t} rows; such a call has no gradient")
     spans = [(first, last) for first, last in zip(bounds[:-1], bounds[1:]) if last > first]
     y = torch.cat([F.conv1d(mixed[first:last].t().unsqueeze(0), weight, padding=TAPS - 1, groups=conv)[0, :, : last - first].t() for first, last in spans])
     v, k, q = F.silu(y).split([STEPS * h * VALUE_DIM, STEPS * h * KEY_DIM, h * KEY_DIM], dim=-1)
@@ -393,23 +396,26 @@ def stateless_function():
 
         class StatelessGdpBlock(torch.autograd.Function):
             @staticmethod
-            def forward(ctx, x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, out, heads, device_index):
+            def forward(ctx, out, x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, heads, device_index):
                 ctx.save_for_backward(x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight)
                 ctx.heads = heads
-                ctx.mark_dirty(out)
-                return stateless_call(x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, out, heads, device_index)
+                ctx.mark_dirty(out)  # the first input: a view's history is rebased through it
+                read = [t.detach() for t in (x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight)]
+                stateless_call(*read, out, heads, device_index)
+                return out
 
             @staticmethod
+            @torch.autograd.function.once_differentiable
             def backward(ctx, d_out):
                 x, cu_seqlens, *weights = ctx.saved_tensors
-                with torch.enable_grad():
+                with torch.enable_grad(), torch.autocast(device_type=x.device.type, enabled=False):
                     leaves = [t.detach().requires_grad_(True) for t in (x, *weights)]
                     model = torch_block(leaves[0], cu_seqlens, *leaves[1:], ctx.heads)
-                    wanted = [i for i, slot in enumerate((0, 2, 3, 4, 5)) if ctx.needs_input_grad[slot]]
+                    wanted = [i for i, slot in enumerate((1, 3, 4, 5, 6)) if ctx.needs_input_grad[slot]]
                     grads = torch.autograd.grad(model, [leaves[i] for i in wanted], d_out.float(), allow_unused=True)
                 found = dict(zip(wanted, grads))
                 cast = [None if found.get(i) is None else found[i].to(t.dtype).reshape(t.shape) for i, t in enumerate((x, *weights))]
-                return cast[0], None, cast[1], cast[2], cast[3], cast[4], None, None, None
+                return None, cast[0], None, cast[1], cast[2], cast[3], cast[4], None, None
 
         _function.append(StatelessGdpBlock)
     return _function[0]
@@ -436,13 +442,28 @@ class GdpBlockFused:
         self.out_channels = out_channels(self.heads)
 
     def compile(
-        self, x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, *, state=None, open_chunk=None, conv_state=None, state_indices=None, positions=None, out
+        self,
+        x,
+        cu_seqlens,
+        conv_weight,
+        A_log,
+        dt_bias,
+        norm_weight,
+        *,
+        state=None,
+        open_chunk=None,
+        conv_state=None,
+        state_indices=None,
+        positions=None,
+        out=None,
     ) -> None:
         """Validate (typed declines, on every call), gate the DSL and compile the block's two launches for the operands'
         dtypes.  Launches nothing and writes no operand; the recurrence compiles on the first call of a shape, as the
         op does."""
         import torch
 
+        if state is None and out is None and isinstance(x, torch.Tensor) and x.dim() == 2:
+            out = torch.empty(x.shape[0], self.out_channels, dtype=torch.bfloat16, device=x.device)
         operands = (x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out)
         check_support(self.heads, *operands, device=self.device)
         msg = _dsl_error(torch.cuda.get_device_capability(self.device))
@@ -462,7 +483,8 @@ class GdpBlockFused:
         )  # fmt: skip
         stateless = state is None
         if stateless:
-            buffers = stateless_buffers(x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, out, h, 1, self.device)
+            read = [t.detach() for t in (x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight)]
+            buffers = stateless_buffers(*read, out, h, 1, self.device)
         with device_context(self.device):
             kernels.build_block(buffers, heads=h, device=self.device_index, stream=torch.cuda.current_stream(self.device).cuda_stream, stateless=stateless)
 
@@ -487,21 +509,29 @@ class GdpBlockFused:
         ``conv_state`` rows of the named slots are updated in place.  Without the five slot operands the call is
         stateless: every sequence is whole and starts from a zero state, nothing is kept, and a token's bytes are those
         of the calls on slots."""
+        if state is not None:  # a call on slots
+            operands = (x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out)
+            _refuse_grad(operands)  # here as well: a signature's later calls skip the checks of block_call
+            if self.device_index < 0:  # the typed declines without the launcher, which needs a CUDA device for its key
+                check_support(self.heads, *operands, device=self.device)
+                raise NotImplementedError(f"{NAME} serves CUDA tensors only; the entry was built for {self.device}")
+            with device_context(self.device_index):
+                return block_call(*operands, self.heads, self.device_index)
         import torch
 
-        stateless = all(operand is None for operand in (state, open_chunk, conv_state, state_indices, positions))
-        if stateless and out is None and isinstance(x, torch.Tensor) and x.dim() == 2:
+        if out is None and isinstance(x, torch.Tensor) and x.dim() == 2:
             out = torch.empty(x.shape[0], self.out_channels, dtype=torch.bfloat16, device=x.device)
         operands = (x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out)
-        differentiated = stateless and torch.is_grad_enabled() and any(isinstance(t, torch.Tensor) and t.requires_grad for t in operands[:6])
-        if not differentiated:
-            _refuse_grad(operands)  # here as well: a signature's later calls skip the checks of block_call
-        if self.device_index < 0:  # the typed declines without the launcher, which needs a CUDA device for its key
+        if any(operand is not None for operand in operands[7:11]):
+            check_binding(self.heads, *operands, device=self.device)  # some slot operands without the others: declined by name
+        differentiated = torch.is_grad_enabled() and any(isinstance(t, torch.Tensor) and t.requires_grad for t in operands[:6])
+        if isinstance(out, torch.Tensor) and out.requires_grad and torch.is_grad_enabled():
+            raise NotImplementedError(f"{NAME}: out is written in place and cannot require grad")
+        if self.device_index < 0:
             check_support(self.heads, *operands, device=self.device)
             raise NotImplementedError(f"{NAME} serves CUDA tensors only; the entry was built for {self.device}")
         with device_context(self.device_index):
             if differentiated:
-                return stateless_function().apply(*operands[:6], out, self.heads, self.device_index)
-            if stateless:
-                return stateless_call(*operands[:6], out, self.heads, self.device_index)
-            return block_call(*operands, self.heads, self.device_index)
+                check_binding(self.heads, *operands, device=self.device)  # in front of the graph: a declined call records nothing
+                return stateless_function().apply(out, *operands[:6], self.heads, self.device_index)
+            return stateless_call(*operands[:6], out, self.heads, self.device_index)

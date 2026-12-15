@@ -302,16 +302,16 @@ def test_a_stateless_call_with_offsets_that_do_not_partition_the_rows_is_refused
 
 def test_a_stateless_call_with_grad_keeps_the_bytes_and_returns_the_torch_model_gradients():
     """With grad enabled the stateless call returns the kernels' bytes, and its backward the gradients of
-    ``torch_block`` (fp32 torch around the op's default recurrence) for the operands that require grad; a step against
-    them lowers a loss computed by the kernels."""
+    ``torch_block`` (fp32 torch around the op's default recurrence), seeded at the kernels' output, for the operands
+    that require grad; a step against them lowers a loss computed by the kernels.  The head count is this test's own,
+    so its first call, which compiles, is the one whose operands require grad."""
     device = served_device()
-    model = Model(6, 1, device)
+    heads = 8
+    model = Model(heads, 1, device)
     lens = [70, 0, 5, 130]
     x = model.rows(sum(lens), 13)
     cu = torch.tensor([0, 70, 70, 75, 205], dtype=torch.int32, device=device)
-    with torch.no_grad():
-        plain = model.block(x, cu, *model.weights)
-    target = torch.randn(plain.shape, generator=torch.Generator().manual_seed(3)).to(device)
+    target = torch.randn(x.shape[0], heads * V, generator=torch.Generator().manual_seed(3)).to(device)
 
     def loss_of(out):
         return (out.float() - target).square().mean()
@@ -320,33 +320,44 @@ def test_a_stateless_call_with_grad_keeps_the_bytes_and_returns_the_torch_model_
         return float((a.float() - b.float()).abs().max()) <= 1e-3 * float(b.float().abs().max())
 
     leaves = [t.clone().requires_grad_(True) for t in (x, *model.weights)]
+    model.block.compile(leaves[0], cu, *leaves[1:])
     out = model.block(leaves[0], cu, *leaves[1:])
+    with torch.no_grad():
+        plain = model.block(x, cu, *model.weights)
     assert out.requires_grad and bits_equal(out.detach(), plain)
     out.retain_grad()
     loss_of(out).backward()
     twins = [t.clone().requires_grad_(True) for t in (x, *model.weights)]
-    want = torch.autograd.grad(entry.torch_block(twins[0], cu, *twins[1:], 6), twins, out.grad.float())  # seeded at the kernels' output
+    by_torch = entry.torch_block(twins[0], cu, *twins[1:], heads)
+    assert ((by_torch - plain.float()).abs().mean() / plain.float().abs().mean()).item() < 0.01  # the model is the block
+    want = torch.autograd.grad(by_torch, twins, out.grad.float())  # seeded at the kernels' output
     for name, leaf, grad in zip(("x", "conv_weight", "A_log", "dt_bias", "norm_weight"), leaves, want):
         assert leaf.grad is not None and leaf.grad.dtype == leaf.dtype and leaf.grad.shape == leaf.shape, name
         assert bool(torch.isfinite(leaf.grad.float()).all()) and float(leaf.grad.float().abs().max()) > 0, name
         assert close(leaf.grad, grad), name  # the default recurrence's backward does not repeat its bytes
-    # only the operands that require grad get one, and a caller's ``out`` carries the graph
-    only = [x, model.weights[0], model.weights[1].clone().requires_grad_(True), model.weights[2], model.weights[3]]
-    given = torch.empty_like(plain)
-    again = model.block(only[0], cu, *only[1:], out=given)
-    assert again is given and bits_equal(again.detach(), plain)
+    # only the operands that require grad get one; a caller's ``out`` that is a view carries the graph
+    only = [x.clone().requires_grad_(True), model.weights[0], model.weights[1].clone().requires_grad_(True), model.weights[2], model.weights[3]]
+    wide = torch.zeros(x.shape[0] + 8, heads * V, dtype=torch.bfloat16, device=device)
+    again = model.block(only[0], cu, *only[1:], out=wide[: x.shape[0]])
+    assert bits_equal(again.detach(), plain) and bits_equal(wide[: x.shape[0]].detach(), plain) and not bool(wide[x.shape[0] :].any())
     loss_of(again).backward()
-    assert close(only[2].grad, leaves[2].grad)
+    assert close(only[0].grad, leaves[0].grad) and close(only[2].grad, leaves[2].grad)
     with torch.no_grad():
         base = float(loss_of(plain))
-        stepped = [
-            x,
-            model.weights[0],
-            model.weights[1] - 0.05 * leaves[2].grad / leaves[2].grad.abs().max(),
-            model.weights[2] - 0.05 * leaves[3].grad / leaves[3].grad.abs().max(),
-            model.weights[3],
-        ]
-        assert float(loss_of(model.block(stepped[0], cu, *stepped[1:]))) < base
+        a_log = model.weights[1] - 0.05 * leaves[2].grad / leaves[2].grad.abs().max()
+        dt_bias = model.weights[2] - 0.05 * leaves[3].grad / leaves[3].grad.abs().max()
+        assert float(loss_of(model.block(x, cu, model.weights[0], a_log, dt_bias, model.weights[3]))) < base
+    # declines: a second derivative, an ``out`` that requires grad, the backward of a refused call
+    twice = [t.clone().requires_grad_(True) for t in (x, *model.weights)]
+    (first,) = torch.autograd.grad(model.block(twice[0], cu, *twice[1:]).float().sum(), twice[2], create_graph=True)
+    with pytest.raises(RuntimeError):
+        first.sum().backward()
+    with pytest.raises(NotImplementedError, match="out"):
+        model.block(twice[0], cu, *twice[1:], out=torch.zeros_like(plain).requires_grad_(True))
+    refused = model.block(twice[0], torch.tensor([0, 12, 19], dtype=torch.int32, device=device), *twice[1:])
+    assert bool(torch.isnan(refused.float()).all())
+    with pytest.raises(ValueError, match="cu_seqlens"):
+        refused.float().sum().backward()
 
 
 def test_a_call_with_some_slot_operands_is_declined():
