@@ -91,7 +91,7 @@ PROMPT_ROWS = "the prompt of this session goes through decode steps, one per pro
 #: the line above the drafter's table of a session with a drafter (``{calls}``: the block calls of one pass)
 DRAFTER_ROWS = (
     "the drafter: {calls} block calls a pass; the first pass of a step behind a verify step runs at S x T rows, every other pass "
-    "and every pass over the prompt at S rows; every row of this table serves any row count"
+    "and every pass over the prompt at S rows; every row of this table serves both row counts"
 )
 ONE_SEQUENCE = "a session with a drafter serves one sequence: one request, as the drafter rows are for"
 #: what the memory sentence adds for PyTorch's pool to what the checks hold for every sequence beyond the first, as a share of
@@ -109,7 +109,7 @@ NOT_ASKED = "recording the step was not asked for (Session(capture=True))"
 NOT_PLAIN = {
     "tokens": "a step of several tokens per sequence (a verify step) is not recorded: the count it keeps is the host's, between two steps",
     "draft_tokens": "a session that verifies behind its prompt is not recorded: its steps are verify steps, whose kept count is the host's",
-    "drafter": "a step of speculative decoding is not recorded: the drafter's passes run on reference blocks, which a recorded launch sequence cannot hold",
+    "drafter": "a step of speculative decoding is not recorded: blocks of the drafter's passes are reference chains, which a recorded launch sequence cannot hold",
     "on_demand": "the reference session of a run's checks makes a copy of a weight per call, which a recorded launch sequence cannot hold",
     "device": "a launch sequence is recorded on a CUDA device",
 }
@@ -429,6 +429,10 @@ class Session:
         self.draft_tokens = draft_tokens  # of a session that feeds its prompt through decode steps and verifies behind it; else None
         self.drafter = drafter  # what drafts those tokens; None: the caller does
         self.draft_plan: Optional[blocks.Plan] = None  # the drafter's plan, at one row per sequence
+        # ... and at the rows of a verify step, for the body of the first pass behind one; None: the one plan serves every pass
+        self.draft_first_plan: Optional[blocks.Plan] = None
+        self.draft_tap = None  # tie_out's hook for the block calls of the drafter's passes, as ``tap`` is for a step's
+        self._draft_rows = int(sequences)  # the rows of the draft call that is running
         self.draft_weights = None
         self.device = torch.device(device)
         self.overrides, self.reference_precision, self.capacity = dict(overrides or {}), reference_precision, int(capacity)
@@ -477,12 +481,40 @@ class Session:
             self.plan = self._resolve(self.tokens)
         if self.draft_tokens is not None and self.prefill_plan is None:
             self.prefill_plan = self._resolve(1, state_tokens=self.tokens)
-        if self.drafter is not None and self.draft_plan is None:  # one plan, at one row per sequence; the overrides are the model's
+        if self.drafter is not None and self.draft_plan is None:  # the overrides are the model's: none reaches the drafter's table
             self.draft_plan = self._resolve(1, self.drafter, {})
+            if self.tokens > 1:  # the body of the first pass behind a verify step runs at that step's rows
+                self.draft_first_plan = self._resolve(self.tokens, self.drafter, {})
+                self._one_table(self.draft_plan, self.draft_first_plan)
         return self.plan
 
-    def _resolve(self, tokens: int, model=None, overrides: Optional[dict] = None, **more) -> blocks.Plan:
-        """A plan of ``model`` (default: the session's model, with the session's overrides) at ``tokens`` tokens per sequence."""
+    @staticmethod
+    def _one_table(one: blocks.Plan, first: blocks.Plan) -> None:
+        """The drafter's two plans are the same rows: a ``ValueError`` names the first block that the table serves with one
+        row at one row per sequence and with another at the rows of a verify step.  One printed table then says what
+        serves every pass."""
+        for (label, _, _, row, _), (_, _, _, other, _) in zip(one.parts(), first.parts()):
+            if row.key != other.key:
+                raise ValueError(
+                    f"the drafter's table is wrong: {label} is served by {row.key} at {one.sequences * one.tokens} row(s) and by {other.key} at "
+                    f"{first.sequences * first.tokens}, the rows of the first pass behind a verify step; one row serves a block at both row counts"
+                )
+
+    def draft_reference_plan(self) -> blocks.Plan:
+        """The drafter's plan on the reference stack, at one row per sequence: what the checks of a run compare the blocks
+        of its passes with.  (The reference session of those checks has no drafter: it is fed the recorded windows.)"""
+        return self._resolve(1, self.drafter, {}, stack=REFERENCE)
+
+    def _draft_kinds(self) -> list:
+        """``(plan, tokens per sequence)`` of the drafter's plans: at one row per sequence and, where the session has it, at
+        the rows of a verify step.  Empty without a drafter."""
+        self.resolve()
+        first = [(self.draft_first_plan, self.tokens)] if self.draft_first_plan is not None else []
+        return [*first, (self.draft_plan, 1)] if self.draft_plan is not None else []
+
+    def _resolve(self, tokens: int, model=None, overrides: Optional[dict] = None, stack: Optional[str] = None, **more) -> blocks.Plan:
+        """A plan of ``model`` (default: the session's model, with the session's overrides) at ``tokens`` tokens per sequence,
+        on ``stack`` (default: the session's)."""
         model = self.model if model is None else model
         options = {
             "reference_precision": self.reference_precision,
@@ -499,7 +531,7 @@ class Session:
             facts,
             self.sequences,
             tokens,
-            self.stack,
+            self.stack if stack is None else stack,
             self.overrides if overrides is None else overrides,
             model=model,
             options=options,
@@ -777,8 +809,9 @@ class Session:
         return parts[most] + sum(record for index, record in enumerate(records) if index != most)
 
     def _first_used(self) -> list:
-        """The plans whose blocks make their first use for this session: its own and, where it has one, its drafter's."""
-        return [*self._plans(own=True), *([self.draft_plan] if self.draft_plan is not None else [])]
+        """The plans whose blocks make their first use for this session: its own and, where it has one, its drafter's --
+        at the rows of a verify step where it has that plan, then at one row per sequence."""
+        return [*self._plans(own=True), *(plan for plan, _ in self._draft_kinds())]
 
     def _drafter_bytes(self) -> int:
         """What a drafter adds to the need of a run, in bytes; 0 without one: what its load and its cache hold
@@ -850,7 +883,8 @@ class Session:
 
                 checkpoint = Checkpoint.synthetic(self.drafter, checkpoint.seed)
             self.draft_weights = self.drafter.load(checkpoint, self.device, self.stages, embedding=self.weights.embedding)
-        for each, tokens in self._kinds():  # every kind of step this session runs: each block's compile is a stage named with its rows
+        # every kind of step this session runs, then its drafter's passes at their row counts: each block's compile is a stage named with its rows
+        for each, tokens in (*self._kinds(), *reversed(self._draft_kinds())):
             for name, block in each.items():
                 if getattr(block, "compiles", False):
                     rows = self.sequences * tokens
@@ -1109,15 +1143,19 @@ class Session:
 
     # ------------------------------------------------------------------ the drafter's passes
     def _draft_call(self, name: str, index: int, *operands):
-        """One block call of a draft pass, served by the drafter's plan; ``index`` is the pass, where a step has the layer.
-        Not handed to ``tap``: every block of the drafter but its embedding lookup is a reference chain, and the tap of a
-        run's checks is built on the model's plans."""
+        """One block call of a draft pass, served by the drafter's plan of the call's rows; ``index`` is the pass, where a
+        step has the layer.  The rows are those of the call's first operand (a quantised operand follows a call at its
+        row count): the body of the first pass behind a verify step has that step's rows and is served by the plan that
+        was resolved, and made its first launches, at them.  Handed to ``draft_tap`` where the checks of a run set one --
+        a tap of the drafter's own plans, never the step's ``tap``, which is built on the model's."""
         self._calls += 1
-        block = self.draft_plan[name]
-        out = block(*operands)
-        if self._call_log is not None:  # a traced step: at the rows of the call (a quantised operand follows a call at its row count)
-            if isinstance(operands[0], torch.Tensor):
-                self._rows = int(operands[0].shape[0])
+        if isinstance(operands[0], torch.Tensor):
+            self._draft_rows = int(operands[0].shape[0])
+        wide = self.draft_first_plan is not None and self._draft_rows == self.sequences * self.tokens
+        block = (self.draft_first_plan if wide else self.draft_plan)[name]
+        out = self.draft_tap(name, index, block, operands) if self.draft_tap is not None else block(*operands)
+        if self._call_log is not None:  # a traced step: at the rows of the call
+            self._rows = self._draft_rows
             self._call_log.append(census.Call(name, index, self._rows, *block.serving()))
         return out
 
@@ -1359,7 +1397,9 @@ class Session:
                 "a session that makes bf16 copies of its weights per call (on_demand) is the reference of a run's checks; its steps are not traced"
             )
         records = self.check_kernels if records is None else bool(records)
-        passes = census.passes(self.draft_plan, self.drafter, self.draft_tokens) if records and self.drafter is not None else []
+        passes = []
+        if records and self.drafter is not None:  # the body of the first pass at both of its row counts, where the session has both plans
+            passes = census.passes(self.draft_plan, self.drafter, self.draft_tokens, first=self.draft_first_plan)
         sites = passes + census.expected(self.plan, self.model) if records else []
         self._closed("a traced pass")
         count = min(steps, self.record.count, self.record.inputs.shape[0])

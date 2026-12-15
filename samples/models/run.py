@@ -125,8 +125,11 @@ The stack of the model's blocks is ``native`` unless ``--stack`` names another, 
 the prompt's decode steps on kernels of cuDNN Frontend and of FlashInfer.  A package that stack calls that is not
 installed stops the run before anything is loaded (``[02] ERROR``, one line that names the package, exit code 1); the
 other stacks are for functional validation and are taken by ``--stack`` alone.  A step of speculative decoding is not
-recorded as a launch sequence: the drafter's passes run on reference blocks, which a recorded sequence cannot hold, so
-every step of such a run is launched from Python, and a run says so in one line.
+recorded as a launch sequence: blocks of the drafter's passes are reference chains, which a recorded sequence cannot
+hold, so every step of such a run is launched from Python, and a run says so in one line.  On a checked stack three
+blocks of a draft pass are kernels of cuDNN Frontend where the device has their rows (the drafter's table, printed with
+the plans, says which); the run's checks judge them against the reference on a line of their own, and its last line
+before the verdict names them.
 
 Without a checkpoint it is the reduced seeded model with its seeded drafter.  Seeded weights draft nothing a model
 accepts, so the run schedules: a plain session decodes the token stream first, and the drafted tokens of every step are
@@ -787,6 +790,24 @@ def _check(session, plain, tie_out, produced, scheduled, stream, prompt_tokens, 
     return held and same and checks.ok, checks.judged
 
 
+#: the end of the first line of a run with draft tokens on a stack whose drafter rows are decided by the plan
+DRAFTER_TABLE = "the drafter runs on the rows of its own table"
+
+
+def _drafter_line(session) -> str:
+    """The line a run with draft tokens ends its report with: which blocks of a draft pass a provider's kernel served -- they
+    are judged against the reference on the checks' line of the drafter's passes -- and that every other block was a
+    reference chain; or, where the plan put every block on its chain, that nothing of the drafter was compared."""
+    served, plan = session.draft_plan.provider_parts(), session.draft_plan
+    if not served:
+        return "the drafter ran on reference blocks: none of its blocks was compared with a provider (no provider serves them yet)"
+    chains = [label for label, _, _, row, _ in plan.parts() if row.fallback]
+    return (
+        f"the drafter ran {len(served)} of its {len(plan.parts())} blocks on provider kernels ({', '.join(served)}: judged against the reference on "
+        f"the line of the drafter's passes) and {len(chains)} on reference chains (no provider serves them yet)"
+    )
+
+
 def _draft_run(args) -> int:
     """A run with draft tokens, from the imports to its last line: one request, the prompt through decode steps behind
     the drafter's passes, then steps of draft passes and one verify step, held against a plain session of the same tokens."""
@@ -867,7 +888,10 @@ def _draft_run(args) -> int:
     scheduled = f"acceptance is scheduled, not measured: the drafted tokens of every step are replaced by the plain run's tokens for {turns} "
     scheduled += "positions in turn and by another token behind them"
     what = checkpoint.summary() if real else "reduced model: " + "; ".join((*model.reductions, scheduled))
-    _say(f"{DRAFT_TAG} {model.name} speculative decode | {what} | the drafter runs on reference blocks")
+    # said before the plan: on a stack the family checks, a kernel of the package serves the drafter's blocks that have one, on
+    # the GPU classes of its rows -- the drafter's table, printed with the plans, says which; on every other stack none does
+    chains = "the drafter runs on reference blocks"
+    _say(f"{DRAFT_TAG} {model.name} speculative decode | {what} | {DRAFTER_TABLE if args.stack in model.checked_stacks else chains}")
     plural = "s" if drafted > 1 else ""
     _say(f"{DRAFT_TAG} {facts.name} ({facts.class_text}, {facts.sm_count} SMs) | 1 sequence, {drafted} drafted token{plural} a step | stack {args.stack}")
     if real:
@@ -1023,7 +1047,7 @@ def _draft_run(args) -> int:
             _say(f"{DRAFT_TAG} token ids and kept counts of {len(dumped)} prompt(s) written to {os.path.basename(args.dump_tokens)}")
     weights = "checkpoint weights, greedy decoding" if real else "seeded weights: the output is not language"
     _say(f"{DRAFT_TAG} {weights}; ids hash {digest.hexdigest()[:12]}")
-    _say(f"{DRAFT_TAG} the drafter ran on reference blocks: none of its blocks was compared with a provider (no provider serves them yet)")
+    _say(f"{DRAFT_TAG} {_drafter_line(session)}")
     verdict = _verdict(args.stack, passed, judged, unobserved)
     if unwritten:  # the run is done and its verdict stands, but what was asked for is not there
         _say(f"{DRAFT_TAG} ERROR {'; '.join(unwritten)} (the run itself: {verdict})")

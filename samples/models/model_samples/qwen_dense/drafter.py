@@ -296,6 +296,11 @@ class QwenDenseDrafter:
     def calls_per_pass(self) -> int:
         return len(BODY) + len(HEAD)
 
+    def body_calls(self) -> int:
+        """How many calls of a pass, from its first, are its body: they run at the rows the pass is handed -- every row of a
+        verify step for the first pass behind one -- and the calls behind them, the head, at one row per sequence."""
+        return len(BODY)
+
     def calls_text(self) -> Dict[str, str]:
         return {block: str(count) for block, count in self.calls().items()}
 

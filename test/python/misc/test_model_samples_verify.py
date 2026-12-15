@@ -2448,11 +2448,15 @@ def test_a_speculative_step_drafts_verifies_and_keeps_what_the_comparison_says()
     assert (calls, session.draft_plan.sequences, session.draft_plan.tokens, session.draft_plan.stack) == (18, 1, 1, "reference")
     # the tables: the verify steps', the prompt's, and under one line the drafter's -- one plan of it, at one row per sequence
     line = "the drafter: 18 block calls a pass; the first pass of a step behind a verify step runs at S x T rows, every other pass "
-    line += "and every pass over the prompt at S rows; every row of this table serves any row count"
+    line += "and every pass over the prompt at S rows; every row of this table serves both row counts"
     assert loop.DRAFTER_ROWS.format(calls=calls) == line
     above, said, below = session._tables().partition(f"\n{line}\n")
     assert said and below == session.draft_plan.table() and above == f"{session.plan.table()}\n{loop.PROMPT_ROWS}\n{session.prefill_plan.table()}"
     assert session.draft_plan not in session._plans() and session._first_used()[-1] is session.draft_plan and session.draft_plan.first_used
+    # ... and the same table resolved at the rows of a verify step, for the body of the first pass behind one: first-used with it
+    wide = session.draft_first_plan
+    assert (wide.sequences, wide.tokens, wide.stack) == (1, tokens, "reference") and session._first_used()[-2] is wide and wide.first_used
+    assert [row.key for row in wide.rows.values()] == [row.key for row in session.draft_plan.rows.values()] and wide not in session._plans()
     # the load: the drafter with the model's table, no second copy; a warm-up step that is a whole step
     assert session.draft_weights.embedding is session.weights.embedding and session.draft_weights.copies is not None
     assert session.report().calls_per_step == 28 + drafted * calls, "the block calls of a step: the model's and the drafter's passes"
@@ -2986,7 +2990,7 @@ def test_the_report_of_a_speculative_session():
     first = "first token           reduced model: prefill route: decode step, 5 tokens x one step, each but the first behind one pass of the drafter "
     assert any(line.startswith(first + "over the position in front of it; not a time to first token of record (") for line in lines)
     assert "acceptance            scheduled, not measured (reduction): 8 steps; kept 1: 2, 2: 2, 3: 1, 4: 1, 5: 1, 6: 1" in lines
-    assert "rate                  not printed while the drafter runs on reference blocks (kept tokens per step: the acceptance line)" in lines
+    assert "rate                  not printed while blocks of the drafter run on reference chains (kept tokens per step: the acceptance line)" in lines
     assert [line for line in lines if line.startswith("steps (8) ")][0].endswith("| 118 block calls per step"), "the model's 28 and five passes of 18"
     assert not any("their caller's" in line or "not stated for a verify step" in line for line in lines), "the sentences of a session without a drafter"
     # behind the comparison, which leaves the session reset with the record of its run, the acceptance lines are still the run's; the bytes
@@ -3220,7 +3224,7 @@ def test_the_report_of_a_session_with_a_drafter_prints_no_rate_and_its_acceptanc
     stated = Report("qwen_dense", reduced=False, tokens=6, draft_tokens=5, drafter=True)
     stated.accepted = [0]
     lines = stated.text().splitlines()
-    assert "rate                  not printed while the drafter runs on reference blocks (kept tokens per step: the acceptance line)" in lines
+    assert "rate                  not printed while blocks of the drafter run on reference chains (kept tokens per step: the acceptance line)" in lines
     assert any(
         line.startswith("acceptance            kept tokens per step 1.00 of 6 (1 + accepted drafted tokens / steps), 1 steps; kept 1: 1, ") for line in lines
     )

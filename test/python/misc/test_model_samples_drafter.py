@@ -1889,17 +1889,31 @@ def test_a_session_loads_the_drafter_of_the_checkpoint_its_weights_were_read_fro
 
 
 def test_the_drafters_pass_its_counts_its_rows_and_its_memory():
-    """The draft pass from the code: the calls of a pass and its call sites, every block a reference chain but the lookup,
-    the drafter knows no session, the constants of the row quantiser, and what a load and its cache hold at the published
-    widths."""
+    """The draft pass from the code: the calls of a pass and its call sites, every block with a reference chain for every
+    stack but the lookup and three of them with a kernel of the package in front of it, the drafter knows no session, the
+    constants of the row quantiser, and what a load and its cache hold at the published widths."""
     from model_samples import providers, weights
     from model_samples.qwen_dense import QwenDense, QwenDenseDrafter, configs
     from model_samples.qwen_dense.drafter import BODY, HEAD
 
     assert all(callable(getattr(QwenDenseDrafter, name)) for name in ("body", "propose", "draft", "state", "memory_bytes", "sites"))
-    # from the table: every block a reference chain in every stack, but the lookup, which is the gather
-    rows = {block: rows[0] for block, rows in configs.DRAFTER_PROVIDERS.items()}
+    # from the table: the last row of every block is a reference chain in every stack, but the lookup's, which is the gather
+    rows = {block: rows[-1] for block, rows in configs.DRAFTER_PROVIDERS.items()}
     assert all(row.fallback.startswith("reference chain") and row.stacks == configs.EVERY for block, row in rows.items() if block != "draft.embedding")
+    # ... and three blocks have one row in front of it: an entry of the package, on the checked stacks and its GPU classes, at the published width
+    entries = {block: rows[0] for block, rows in configs.DRAFTER_PROVIDERS.items() if len(rows) > 1}
+    assert {block: (row.key, row.band, row.widths) for block, row in entries.items()} == {
+        "draft.activation_quantize": ("fe.row_quantize_fp8_decode", "bitwise", (("mlp", 17408),)),
+        "draft.final_norm": ("fe.add_norm_quant_decode", "add_norm_quant", (("hidden", 5120),)),
+        "draft.head.quantize": ("fe.row_quantize_fp4_decode", "row_quantize_fp4", (("hidden", 5120),)),
+    }
+    assert all(len(rows) <= 2 for rows in configs.DRAFTER_PROVIDERS.values())
+    assert all((row.stacks, row.classes, row.rows, row.fallback) == (configs.CHECKED_STACKS, ("cc10.x",), (1, 1024), "") for row in entries.values())
+    # the final norm is called in the form of the model's own, field for field: one kernel serves both
+    model_norm = configs.PROVIDERS["add_norm_quantize"][0]
+    assert entries["draft.final_norm"].form == model_norm.site_form("output_head") == configs.DRAFT_FINAL_NORM_FORM
+    assert entries["draft.head.quantize"].form == configs.PROVIDERS["output_head.quantize"][0].form == configs.HEAD_QUANTIZE_FORM
+    assert entries["draft.activation_quantize"].form == (("WIDTH", 17408), ("PDL", False), ("PDL_RELEASE", False))
     assert (rows["draft.embedding"].key, rows["draft.embedding"].fallback) == ("torch.index_select", "") and not hasattr(QwenDenseDrafter, "checked_stacks")
     # a session takes the drafter and hands its passes the rows of its own state; the drafter knows no session
     assert not any("Session" in name for name in dir(QwenDenseDrafter))

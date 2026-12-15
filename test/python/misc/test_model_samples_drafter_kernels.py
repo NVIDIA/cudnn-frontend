@@ -1,0 +1,500 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Host-only tests of the kernels that serve blocks of a drafter's pass (``samples/models/model_samples``): the adapter of
+the per-row 8-bit row quantise entry over a stand-in of that entry, and what a session does once a row of the drafter's
+table is an entry's.
+
+* The adapter (``providers.fe.RowQuantizeFp8DecodeBlock``): the row's form is the entry's whole config, the width is the
+  one field of the model's geometry the row names, a call converts nothing and writes buffers of its own, and what it
+  hands on is the reference's bytes -- the codes and the scales.  Every wrong table is named.
+* The session: the drafter's table is resolved once at one row per sequence and once at the rows of a verify step, the
+  two answers are held to one another, every block makes its first launch at both row counts before the first step, and
+  a call of a pass is served by the plan of its rows.
+* The checks: the blocks of the passes that a provider serves are judged against the drafter's own plan on the reference
+  stack, on a line of their own; a stand-in that writes one code or one scale wrong fails that line.
+* The kernel check: the body of the first pass of a step has two row counts -- one row per sequence behind the prompt,
+  the rows of a verify step behind one -- and a traced call is held to the entry's facts at the rows it logged.
+
+* The program: what a run with draft tokens says of its drafter, before the plan and behind the run.
+
+The stand-in runs the entry's rule on the CPU.  No GPU, no weights, no checkpoint."""
+
+import importlib.util
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+pytestmark = [pytest.mark.L0]
+
+MODELS = Path(__file__).resolve().parents[3] / "samples" / "models"
+#: a launch of the lookup as the profiler names it: PyTorch's index-select kernel, its template arguments left out
+GATHER = "void at::native::(anonymous namespace)::indexSelectLargeIndex<bf16 rows, int ids>"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def helper_layer():
+    """``samples/models`` on ``sys.path`` for this module only: the path and every ``model_samples`` module leave with it."""
+    sys.path.insert(0, str(MODELS))
+    yield
+    sys.path.remove(str(MODELS))
+    for name in [n for n in sys.modules if n == "model_samples" or n.startswith("model_samples.")]:
+        del sys.modules[name]
+
+
+def _tiny_model():
+    from model_samples.qwen_dense import Geometry, QwenDense
+
+    geometry = Geometry(
+        layer_kinds=("linear_attention", "full_attention"),
+        hidden=64,
+        vocab=272,
+        mlp=96,
+        la_key_heads=1,
+        la_value_heads=2,
+        la_head_dim=8,
+        attn_heads=2,
+        attn_kv_heads=1,
+        attn_head_dim=8,
+        rotary_dim=4,
+    )
+    return QwenDense(geometry, reductions=("tiny geometry",))
+
+
+def _symbol(built) -> str:
+    """The symbol a stand-in instance states: the kernel's name, then the row width and the launch arm of its form."""
+    arm = ("wait_release" if built["pdl_release"] in (None, True) else "wait") if built["pdl"] else "plain"
+    return f"cudnn_kernel_cutlass_frost_row_quantize_fp8_w{built['width']}_{arm}_0"
+
+
+def _shape(rows: int) -> tuple:
+    """The launch shape the stand-in states for ``rows``: one thread block per row."""
+    return ((rows, 1, 1), (128, 1, 1), 16)
+
+
+def _entry(calls, defect=""):
+    """A stand-in for ``cudnn.RowQuantizeFp8Decode`` on the CPU, at any width, with the entry's signature and defaults.  It
+    keeps what it was built with (``built``: a knob that was not passed stays ``None``), states the entry's facts from it
+    and writes its compiles and its launches into ``calls`` (a launch: the operands it was handed, by name).  A call runs
+    the entry's rule with fp32 operations written out here -- the scale ``max(largest / 448, 1 / (448 * 512))``, its
+    reciprocal, the product, the nearest E4M3 code -- into the outputs it is handed.  ``defect`` makes every call write
+    one ``"code"`` one step off, or one ``"scale"`` one unit of fp32 off."""
+
+    class RowQuantize:
+        limit = 1024
+
+        def __init__(self, device, width, *, pdl=None, pdl_release=None):
+            self.built = dict(device=str(device), width=width, pdl=pdl, pdl_release=pdl_release)
+
+        def compile(self, rows=None):
+            calls.append(("compile", rows))
+
+        def kernel_symbols_for(self, rows):
+            return (_symbol(self.built),)
+
+        def form_for(self, rows):
+            b, wait = self.built, bool(self.built["pdl"])
+            return dict(WIDTH=b["width"], PDL=wait, PDL_RELEASE=wait if b["pdl_release"] is None else b["pdl_release"])
+
+        def launch_shape_for(self, rows):
+            if not 1 <= rows <= self.limit:
+                raise NotImplementedError(f"this stand-in serves 1 to {self.limit} rows per call; got {rows}")
+            return _shape(rows)
+
+        def __call__(self, x, codes=None, scales=None):
+            width = self.built["width"]
+            calls.append(("launch", dict(x=x, codes=codes, scales=scales)))
+            if x.dtype != torch.bfloat16 or tuple(x.shape[1:]) != (width,):
+                raise ValueError(f"x must be bf16 [rows, {width}]")
+            if codes.dtype != torch.float8_e4m3fn or scales.dtype != torch.float32 or tuple(scales.shape) != (x.shape[0], 1):
+                raise TypeError("codes must be E4M3 [rows, width] and scales fp32 [rows, 1]")
+            values = x.float()
+            floor = torch.tensor(1.0, dtype=torch.float32) / (torch.tensor(448.0, dtype=torch.float32) * 512)
+            scale = torch.maximum(values.abs().amax(dim=1, keepdim=True) / torch.tensor(448.0, dtype=torch.float32), floor)
+            inverse = torch.tensor(1.0, dtype=torch.float32) / scale
+            codes.copy_((values * inverse).clamp(-448.0, 448.0).to(torch.float8_e4m3fn))
+            scales.copy_(scale)
+            if defect == "code":
+                codes.view(torch.uint8)[0, 1] ^= 1
+            if defect == "scale":
+                scales.view(torch.int32)[0, 0] += 1
+            return codes, scales
+
+    return RowQuantize
+
+
+def test_the_per_row_quantise_entrys_adapter_over_a_stand_in_entry(monkeypatch):
+    """``fe.row_quantize_fp8_decode`` over a stand-in entry.  The row's form is the entry's whole config: the constructor is
+    handed the device, the row width and the two launch knobs, each knob by name.  The width is the one field of the
+    model's geometry the row names.  A call converts nothing: the rows are the tensor it was handed and the outputs are
+    buffers of the call's own, E4M3 ``[rows, width]`` and fp32 ``[rows, 1]``, handed on as the reference hands them on --
+    bytes ``[rows, width]`` and one fp32 scale per row -- and they ARE the reference's bytes.  The comparison is handed
+    both halves, by the adapter and by its twin.  A wrong table, another quantisation and a row count the entry declines
+    are each named."""
+    import cudnn
+
+    from model_samples import census, providers
+    from model_samples.blocks import DeviceFacts
+    from model_samples.providers import ROW_QUANT, Quant, fe, torch_ref
+    from model_samples.qwen_dense import QwenDense, QwenDenseDrafter, configs
+    from model_samples.weights import ScaledTensor, quantize_fp8_per_row
+
+    calls = []
+    monkeypatch.setattr(cudnn, "RowQuantizeFp8Decode", _entry(calls), raising=False)
+    monkeypatch.setattr(fe, "_ENTRIES", {})
+    drafter = QwenDenseDrafter.seeded(QwenDense.reduced(2))
+    row = configs.DRAFTER_PROVIDERS["draft.activation_quantize"][0]
+    assert (row.key, providers.ENTRY_NAMES[row.key], providers.factories()[row.key]) == (
+        "fe.row_quantize_fp8_decode",
+        "cudnn.RowQuantizeFp8Decode",
+        fe.RowQuantizeFp8DecodeBlock,
+    )
+    stated = DeviceFacts((10, 0), "stated device", 148, 0, 0)
+    options = {"device": "cpu", "check_kernels": True}
+    block = fe.RowQuantizeFp8DecodeBlock(row, drafter, stated, options)
+    block.check_support(1, 6)
+    assert fe._ENTRIES == {} and block.serving() == ("cudnn.RowQuantizeFp8Decode", ()), "on stated facts nothing is built; before a call nothing has served"
+    assert block.kernels == (census.Kernel("row_quantize_fp8", "cuDNN FE", "exact", launches=1, shape="entry"),)
+    assert block.per_row == (0,) and block.state_args == () and not block.stored_weights and block.entry == "cudnn.RowQuantizeFp8Decode"
+    assert block.first_version == "1.34.0" and block.compiles and block.captures, "a call is one launch: a recorded sequence can hold it"
+    facts = block.launch_facts(1)
+    (built,) = fe._ENTRIES.values()
+    assert built.built == dict(device="cpu", width=17408, pdl=False, pdl_release=False), "the device, the row width and both knobs: nothing left to the entry"
+    assert facts.form == dict(row.form) == {"WIDTH": 17408, "PDL": False, "PDL_RELEASE": False} and facts.shape == _shape(1)
+    assert facts.symbols == ("cudnn_kernel_cutlass_frost_row_quantize_fp8_w17408_plain_0",), "the form is in the symbol"
+    assert census.canonical(census.Launch(facts.symbols[0], "kernel", 0.0, 1.0)) == "row_quantize_fp8", "the kernel's family, by the head of its symbol"
+    assert block.launch_facts(6).shape == _shape(6) and len(fe._ENTRIES) == 1, "one instance, whatever the row count"
+
+    generator = torch.Generator().manual_seed(7)
+    x = (torch.randn((6, 17408), generator=generator) * 3).to(torch.bfloat16)
+    x[2] = 0  # a row of zeros: the floor scale
+    x[3, 5] = -0.0
+    out = block(x, ROW_QUANT)
+    kind, handed = calls[-1]
+    assert kind == "launch" and handed["x"] is x, "the rows are the tensor it was handed: no copy, no cast"
+    assert handed["codes"].dtype == torch.float8_e4m3fn and tuple(handed["codes"].shape) == (6, 17408)
+    assert handed["scales"].dtype == torch.float32 and tuple(handed["scales"].shape) == (6, 1)
+    assert isinstance(out, ScaledTensor) and out.codes.dtype == torch.uint8 and tuple(out.codes.shape) == (6, 17408)
+    assert out.codes.data_ptr() == handed["codes"].data_ptr() and out.scale.data_ptr() == handed["scales"].data_ptr(), "what the entry wrote, handed on"
+    assert out.scale.dtype == torch.float32 and tuple(out.scale.shape) == (6,), "one scale per row, as the reference chain hands them on"
+    reference = quantize_fp8_per_row(x)
+    assert torch.equal(out.codes, reference.codes) and torch.equal(out.scale.view(torch.int32), reference.scale.view(torch.int32)), "the reference's bytes"
+    again = block(x, ROW_QUANT)
+    assert len({out.codes.data_ptr(), again.codes.data_ptr(), out.scale.data_ptr(), again.scale.data_ptr()}) == 4, "buffers of each call's own"
+    assert block.serving() == ("cudnn.RowQuantizeFp8Decode #1", row.form), "the instance that was called, and the row's fields as it states them"
+    block.compile(1, 6)
+    assert [call[0] for call in calls[-2:]] == ["compile", "launch"] and calls[-2][1] is None and tuple(calls[-1][1]["x"].shape) == (6, 17408)
+
+    # the comparison is handed the codes and the scales, by the adapter and by its twin: the band is bytes of both
+    chain = torch_ref.Quantize(configs.DRAFTER_PROVIDERS["draft.activation_quantize"][-1], drafter, stated, options)
+    twin = block.twin(chain)
+    assert type(twin) is torch_ref.QuantizePerRow and block.twin(chain) is twin and twin.kernels == chain.kernels
+    mine, theirs = block.compared(out), twin.compared(twin(x, ROW_QUANT))
+    assert len(mine) == len(theirs) == 2 and all(torch.equal(a, b) for a, b in zip(mine, theirs))
+    assert mine[0] is out.codes and mine[1] is out.scale and row.band == "bitwise"
+    assert len(tuple(chain.compared(chain(x, ROW_QUANT)).tensors())) == 1, "the chain itself shows its codes alone: why the adapter names a twin"
+    with pytest.raises(ValueError, match=r"^this twin quantises rows each under a scale formed from the row; it is asked for another operand$"):
+        twin(x, Quant("fp8", 0.0625))
+
+    # what it does not write is named: another quantisation, and none
+    with pytest.raises(ValueError, match=r"^cudnn.RowQuantizeFp8Decode writes 8-bit codes under a scale formed from each row; this block is asked for 'fp8'$"):
+        block(x, Quant("fp8", 0.0625))
+    with pytest.raises(ValueError, match=r"this block is asked for no quantised operand$"):
+        block(x, None)
+    # a wrong table: a field left to the entry, a field this adapter cannot pass, a width that is not the model's, a row that names no width
+    for changed, said in (
+        (dict(form=tuple(field for field in row.form if field[0] != "PDL_RELEASE")), "its form does not name PDL_RELEASE"),
+        (dict(form=tuple(field for field in row.form if field[0] != "PDL")), "its form does not name PDL"),
+        (dict(form=tuple(field for field in row.form if field[0] != "WIDTH")), "its form does not name WIDTH"),
+        (dict(form=(*row.form, ("THREADS", 128))), "its form names THREADS"),
+        (dict(form=(("WIDTH", 5120), *row.form[1:])), "its form names WIDTH 5120; the rows this block quantises have the width mlp of the model, 17408"),
+        (dict(widths=()), "it names 0 widths of the model's geometry"),
+        (dict(widths=(("mlp", 17408), ("hidden", 5120))), "it names 2 widths of the model's geometry"),
+    ):
+        with pytest.raises(ValueError) as wrong:
+            fe.RowQuantizeFp8DecodeBlock(replace(row, **changed), drafter, stated, options).check_support(1, 1)
+        assert str(wrong.value).startswith("provider row fe.row_quantize_fp8_decode: ") and said in str(wrong.value), changed
+    # on a real device the row's claim is held while the run is planned: an entry that declines the row count is a wrong table
+    real = DeviceFacts((10, 0), "stated device", 148, 180 * 2**30, 80 * 2**30)
+    with pytest.raises(
+        ValueError, match=r"^the provider table is wrong: the row of fe.row_quantize_fp8_decode claims this run \(1025 rows on compute capability 10.0\)"
+    ):
+        fe.RowQuantizeFp8DecodeBlock(replace(row, rows=(1, 1025)), drafter, real, options).check_support(1025, 1)
+
+
+def _served_table(model, entries=("draft.activation_quantize",)):
+    """The drafter's table with the entry row of every block of ``entries`` moved to this model's widths and to every GPU
+    class, so a plan on the CPU takes it on a checked stack: the row an entry serves, in the tiny geometry."""
+    from model_samples.qwen_dense import configs
+
+    table = dict(configs.DRAFTER_PROVIDERS)
+    for name in entries:
+        row = table[name][0]
+        ((field, _),) = row.widths
+        width = getattr(model.geometry, field)
+        form = tuple((key, width if key == "WIDTH" else value) for key, value in row.form)
+        table[name] = [replace(row, classes=("any",), widths=((field, width),), form=form), *table[name][1:]]
+    return table
+
+
+def _on_chains(model):
+    """The model's table with every block on its row of the reference stack, in every stack: the model's part of a session of
+    a checked stack then runs on the CPU, and what is under test is the drafter's."""
+    from model_samples.qwen_dense import configs
+
+    return {block: [replace(next(row for row in rows if "reference" in row.stacks), stack=configs.EVERY)] for block, rows in model.provider_table.items()}
+
+
+def _session(monkeypatch, calls, drafted=3, new=12, prompt=4, defect="", entries=("draft.activation_quantize",)):
+    """A plain session and a session with a drafter on its weights -- the stack ``native`` on the CPU, the tiny geometry,
+    the model's blocks on their chains and the blocks ``entries`` of the drafter on the stand-in entry -- both loaded;
+    the prompt; the plain run's new tokens."""
+    import cudnn
+
+    from model_samples import Session, TextIO
+    from model_samples.providers import fe
+    from model_samples.qwen_dense import QwenDenseDrafter
+
+    monkeypatch.setattr(cudnn, "RowQuantizeFp8Decode", _entry(calls, defect), raising=False)
+    monkeypatch.setattr(fe, "_ENTRIES", {})
+    model = _tiny_model()
+    model.provider_table = _on_chains(model)
+    drafter = QwenDenseDrafter.seeded(model)
+    drafter.provider_table = _served_table(model, entries)
+    text = TextIO.synthetic(model.geometry.vocab)
+    common = dict(sequences=1, stack="native", device="cpu", capacity=prompt + new + drafted)
+    plain = Session(model, text, **common)
+    session = Session(model, text, share=plain, draft_tokens=drafted, drafter=drafter, **common)
+    plain.plan_table([session])
+    plain.load()
+    session.load()
+    generator = torch.Generator().manual_seed(1)
+    prompts = [torch.randint(0, model.geometry.vocab, (prompt,), generator=generator)]
+    ids = plain.prefill(prompts)
+    stream = [plain.read(ids)[0]]
+    for _ in range(new + drafted - 1):
+        ids = plain.step(ids)
+        stream.append(plain.read(ids)[0])
+    plain.reset(fresh=True)
+    return plain, session, prompts, stream
+
+
+def _loop(session, prompts, stream, new=12):
+    """The loop a caller writes around a session with a drafter, the drafted tokens of every step scheduled: the counts."""
+    from model_samples import sampling, tie_out
+
+    drafted, vocab = session.draft_tokens, session.model.geometry.vocab
+    out = session.read(session.prefill(prompts))
+    schedule, done = [], 1
+    while done < new:
+        length = len(schedule) % (drafted + 1)
+        force = torch.tensor([tie_out.forced_drafts(stream[done:], length, drafted, vocab)], dtype=torch.int32)
+        ((window, greedy),) = session.read(session.speculate(force))
+        kept = sampling.accepted(window, greedy)
+        session.accept(kept)
+        out += greedy[: kept + 1]
+        schedule.append(length)
+        done += kept + 1
+    return out, schedule
+
+
+def test_a_drafter_is_planned_at_both_row_counts_and_a_call_is_served_by_the_plan_of_its_rows(monkeypatch):
+    """A session with a drafter whose table has an entry's row.  The table is resolved at one row per sequence and at the
+    rows of a verify step; both are first-used with the session's own plans; every block of both makes its first launch
+    before the first step, each at its rows; the body of the first pass behind a verify step is served by the plan of
+    that step's rows and every other call by the plan of one row per sequence; and the run's ids are the plain run's.
+    Two plans that answer with two rows for one block are a wrong table, named."""
+    from model_samples import Session, TextIO, loop
+    from model_samples.providers import fe
+    from model_samples.qwen_dense import QwenDenseDrafter, configs
+
+    calls = []
+    plain, session, prompts, stream = _session(monkeypatch, calls)
+    one, first = session.draft_plan, session.draft_first_plan
+    assert (one.sequences, one.tokens, first.sequences, first.tokens, one.stack, first.stack) == (1, 1, 1, 4, "native", "native")
+    assert [row.key for row in one.rows.values()] == [row.key for row in first.rows.values()], "one table: the same row for a block at both row counts"
+    assert one.rows["draft.activation_quantize"].key == "fe.row_quantize_fp8_decode" and one.provider_parts() == ["draft.activation_quantize"]
+    assert session._first_used()[-2:] == [first, one] and first.first_used and one.first_used and first not in session._plans()
+    assert session._draft_kinds() == [(first, 4), (one, 1)]
+    line = "the drafter: 18 block calls a pass; the first pass of a step behind a verify step runs at S x T rows, every other pass "
+    line += "and every pass over the prompt at S rows; every row of this table serves both row counts"
+    assert loop.DRAFTER_ROWS.format(calls=18) == line and session._tables().endswith(f"\n{line}\n{one.table()}"), "one table is printed for both"
+    # the load: one entry instance for both plans; its first launch at 1 row and at 4 rows, in front of the warm-up's own launches
+    assert len(fe._ENTRIES) == 1 and one["draft.activation_quantize"] is not first["draft.activation_quantize"]
+    launches = [tuple(call[1]["x"].shape) for call in calls if call[0] == "launch"]
+    assert [call[0] for call in calls[:4]] == ["compile", "launch", "compile", "launch"] and launches[:2] == [(1, 96), (4, 96)]
+    assert launches[2:] == [(1, 96)] * 3, "the warm-up step: three passes behind no verify step, at one row"
+    # a run: the prompt's passes at one row; then per step pass 0 at one row behind the prompt and at 4 rows behind a verify step
+    del calls[:]
+    out, schedule = _loop(session, prompts, stream)
+    assert out[:12] == stream[:12] and set(schedule) == {0, 1, 2, 3}, "the ids are the plain session's; every count was kept"
+    launches = [call[1]["x"].shape[0] for call in calls if call[0] == "launch"]
+    steps = len(schedule)
+    assert launches == [1] * 3 + [1, 1, 1] + [4, 1, 1] * (steps - 1), "3 passes over the prompt, then 3 passes a step: the first at the step's rows"
+    assert not any(call[0] == "compile" for call in calls), "nothing is built inside a run"
+
+    # two plans that do not agree: the block and both rows are named
+    model = _tiny_model()
+    drafter = QwenDenseDrafter.seeded(model)
+    table = _served_table(model)
+    table["draft.activation_quantize"] = [
+        replace(table["draft.activation_quantize"][0], rows=(1, 3)),
+        configs.DRAFTER_PROVIDERS["draft.activation_quantize"][-1],
+    ]
+    drafter.provider_table = table
+    model.provider_table = _on_chains(model)
+    other = Session(model, TextIO.synthetic(272), sequences=1, stack="native", device="cpu", capacity=24, draft_tokens=3, drafter=drafter)
+    with pytest.raises(
+        ValueError,
+        match=r"^the drafter's table is wrong: draft.activation_quantize is served by fe.row_quantize_fp8_decode at 1 row\(s\) and by torch_ref.quantize at 4, "
+        r"the rows of the first pass behind a verify step; one row serves a block at both row counts$",
+    ):
+        other.resolve()
+
+
+@pytest.mark.parametrize("defect", ["", "code", "scale"])
+def test_the_checks_judge_the_drafters_provider_blocks_on_a_line_of_their_own(monkeypatch, defect):
+    """The checks of a run with a drafter whose plan has an entry's row: the blocks of its passes a provider serves are
+    judged against the drafter's plan on the reference stack, under ``the drafter's passes:``, in the row's band -- bytes
+    of the codes and of the scales.  A stand-in that writes one code one step off, or one scale one unit off, fails that
+    line and the run's checks; the same run with every block of the drafter on its chain prints no such line."""
+    from model_samples import tie_out
+
+    calls = []
+    plain, session, prompts, stream = _session(monkeypatch, calls, defect=defect)
+    _, schedule = _loop(session, prompts, stream)
+    checks = tie_out.run_checks(session, prompt_tokens=4)
+    lines = [line for line in checks.lines if line.startswith("  blocks  ")]
+    assert len(lines) == 3 and lines[2].startswith("  blocks            the drafter's passes: "), checks.text()
+    judged = next(line for line in checks.lines if line.strip().startswith("draft.activation_quantize"))
+    at = checks.lines.index(lines[2])
+    assert checks.lines[at + 1] == judged and checks.lines[at + 2] == f"    band bitwise: {tie_out.BANDS['bitwise']}"
+    passes = 3 + 3 * len(schedule)  # over the prompt (one in front of every prompt step but the first), then three a step
+    rows = 3 + (3 + 6 * (len(schedule) - 1))  # ... at one row each, but the first pass behind a verify step, which has that step's four
+    total = rows * (96 + 4)  # a row's 96 codes and its fp32 scale
+    assert judged.split()[1:3] == [str(passes), "calls"] and f"  {total:,} bytes, " in judged and "[band: bitwise]" in judged, judged
+    inside = "provider blocks inside their bands against the fp64-accumulated reference, teacher-forced"
+    if defect:
+        # one byte of every call: the low bit of one code, or of one scale -- the scales are held with the codes
+        assert f" bytes, {passes} of them not the reference's  [band: bitwise]  FAIL" in judged, judged
+        assert not checks.ok and lines[2].endswith(f"0 of 1 {inside}    FAIL"), checks.text()
+    else:
+        assert checks.ok, checks.text()
+        assert f" bytes, 0 of them not the reference's  [band: bitwise]  PASS" in judged and lines[2].endswith(f"1 of 1 {inside}    PASS"), judged
+    assert session.draft_tap is None and session.tap is None, "the hooks leave with the checks"
+    # what the blocks are judged against: the drafter's own table on the reference stack, where every block is its chain
+    reference = session.draft_reference_plan()
+    assert (reference.stack, reference.sequences, reference.tokens, reference.provider_parts()) == ("reference", 1, 1, [])
+
+
+def test_a_drafter_on_chains_alone_has_no_line_of_its_own_in_the_checks(monkeypatch):
+    """The same run on the family's own table, in the tiny geometry: no entry's row serves a block of the drafter there,
+    its plan is the chains and the lookup, the checks tap none of its calls and print no line for its passes."""
+    from model_samples import tie_out
+    from model_samples.qwen_dense import configs
+
+    calls = []
+    plain, session, prompts, stream = _session(monkeypatch, calls, entries=())
+    assert session.drafter.provider_table == configs.DRAFTER_PROVIDERS, "the family's table: its entry rows name the published widths"
+    assert session.draft_plan.provider_parts() == [] and session.draft_first_plan.provider_parts() == []
+    _loop(session, prompts, stream)
+    assert calls == [], "nothing of this run reached the entry"
+    checks = tie_out.run_checks(session, prompt_tokens=4)
+    assert checks.ok, checks.text()
+    assert not any("the drafter's passes" in line for line in checks.lines) and len([line for line in checks.lines if line.startswith("  blocks  ")]) == 2
+
+
+def test_the_kernel_check_holds_the_first_pass_to_the_entrys_facts_at_the_rows_of_the_call(monkeypatch):
+    """The sites of a step's passes when the drafter has both plans: the body of pass 0 carries the entry's facts at the
+    rows of a verify step beside its facts at one row per sequence, the head and every later pass the facts at one row
+    alone.  The kernel check holds a traced call to the facts of the rows it logged: a step behind the prompt (pass 0 at
+    one row) and a step behind a verify step (pass 0 at that step's rows) both hold, and a launch whose grid is the other
+    row count's is named with the shape the entry states for the call's rows.  The row's form is held at both."""
+    from model_samples import census
+
+    calls = []
+    plain, session, prompts, stream = _session(monkeypatch, calls)
+    drafter, one, first = session.drafter, session.draft_plan, session.draft_first_plan
+    assert drafter.body_calls() == 15 and drafter.calls_per_pass() == 18
+    plainly = census.passes(one, drafter, 3)
+    sites = census.passes(one, drafter, 3, first=first)
+    assert len(sites) == len(plainly) == 54 and [site.layer for site in sites] == [index for index in range(3) for _ in range(18)]
+    at = [index for index, site in enumerate(sites) if site.block == "draft.activation_quantize"]
+    assert at == [12, 30, 48] and all(not site.at_rows for site in plainly)
+    assert [bool(site.at_rows) for site in sites] == [index == 12 for index in range(54)], "of pass 0's body, the one call an entry states its launch for"
+    quantise = sites[12]
+    assert quantise.facts.shape == _shape(1) and quantise.at_rows == ((4, census.Facts(quantise.facts.symbols, quantise.facts.form, _shape(4))),)
+    assert quantise.facts_at(4).shape == _shape(4) and quantise.facts_at(1) is quantise.facts and quantise.facts_at(None) is quantise.facts
+    assert sites[30].facts_at(4) is sites[30].facts, "a later pass runs at one row per sequence: its site names no other row count"
+    assert census.passes(one, drafter, 3, first=one) == plainly and census.passes(one, drafter, 0, first=first) == []
+    assert census.check_forms(sites) == []
+
+    symbol = quantise.facts.symbols[0]
+
+    def step(rows):
+        """The launch records of the three passes of a step whose first pass's body ran at ``rows`` rows, and their call log."""
+        records, log = [], []
+        for index in range(3):
+            body = rows if index == 0 else 1
+            for place, site in enumerate(sites[:18]):
+                count = body if place < 15 else 1
+                log.append(census.Call(site.block, index, count, "cudnn.RowQuantizeFp8Decode #1" if place == 12 else "", site.form if place == 12 else ()))
+                for kernel in site.kernels:
+                    if kernel.relation != "exact":
+                        continue
+                    name, shape = (symbol, _shape(count)) if place == 12 else (GATHER, ((1, 1, 1), (128, 1, 1), 0))
+                    records.append(census.Launch(name, "kernel", 0.0, 0.5, *shape, 32))
+        return records, log
+
+    behind_prompt, behind_verify = step(1), step(4)
+    held = census.compare([behind_prompt[0], behind_verify[0]], sites, [behind_prompt[1], behind_verify[1]])
+    assert held.ok and held.failures == [], held.sentences()
+    # the launch of pass 0 with the grid of one row, in a step whose call logged four: named, with what the entry states for four
+    wrong = census.compare([behind_prompt[0]], sites, [behind_verify[1]])
+    assert not wrong.ok and len(wrong.failures) == 1
+    assert wrong.failures[0][1] == (
+        "draft.activation_quantize (layer 0) launched row_quantize_fp8 with grid (1, 1, 1), block (128, 1, 1), shared memory 16 B; "
+        "cudnn.RowQuantizeFp8Decode states grid (4, 1, 1), block (128, 1, 1), shared memory 16 B"
+    ), wrong.failures
+    # ... and the other way round; without a call log a step is held to the facts at one row per sequence
+    assert not census.compare([behind_verify[0]], sites, [behind_prompt[1]]).ok
+    assert census.compare([behind_prompt[0]], sites).ok and not census.compare([behind_verify[0]], sites).ok
+    # the row's form is held at both row counts: an entry that states another form at the rows of a verify step is named, once
+    other = dict(quantise.facts.form, PDL=True)
+    moved = [replace(site, at_rows=((4, census.Facts(site.facts.symbols, other, _shape(4))),)) if site.at_rows else site for site in sites]
+    assert census.check_forms(moved) == ["draft.activation_quantize: the row's form says PDL False, cudnn.RowQuantizeFp8Decode states PDL True for this run"]
+    # an entry that states no launch at the rows of a verify step: a wrong table, on the site of pass 0
+    monkeypatch.setattr(type(first["draft.activation_quantize"]._build("cpu")), "limit", 3)
+    declined = census.passes(one, drafter, 3, first=first)
+    assert declined[12].wrong == "this stand-in serves 1 to 3 rows per call; got 4" and not declined[30].wrong and not declined[12].at_rows
+    assert census.check_forms(declined) == [
+        "draft.activation_quantize: cudnn.RowQuantizeFp8Decode states no launch for this run (this stand-in serves 1 to 3 rows per call; got 4): "
+        "the provider table is wrong"
+    ]
+
+
+def test_a_run_says_which_blocks_of_its_drafter_a_provider_served(monkeypatch):
+    """The two sentences of ``run.py --draft-tokens N`` about its drafter.  The first line of a run on a checked stack says
+    that the drafter runs on the rows of its own table -- the plan, printed below it, decides them -- and the last line of
+    its report names the blocks a provider's kernel served and counts the chains; where the plan put every block of the
+    drafter on its chain the last line is the sentence of a drafter on reference blocks."""
+    monkeypatch.setattr(sys, "path", list(sys.path))  # the program puts its folder, samples/models, on the path
+    spec = importlib.util.spec_from_file_location("model_sample_run_drafter_kernels", MODELS / "run.py")
+    sample = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sample)
+    assert sample.DRAFTER_TABLE == "the drafter runs on the rows of its own table"
+
+    calls = []
+    _, session, _, _ = _session(monkeypatch, calls)
+    assert sample._drafter_line(session) == (
+        "the drafter ran 1 of its 13 blocks on provider kernels (draft.activation_quantize: judged against the reference on the line of the "
+        "drafter's passes) and 11 on reference chains (no provider serves them yet)"
+    )
+    _, chains, _, _ = _session(monkeypatch, calls, entries=())
+    assert sample._drafter_line(chains) == (
+        "the drafter ran on reference blocks: none of its blocks was compared with a provider (no provider serves them yet)"
+    )

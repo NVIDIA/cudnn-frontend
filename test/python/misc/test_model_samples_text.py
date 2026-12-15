@@ -2766,7 +2766,7 @@ def test_the_speculative_sample_runs_to_its_last_line_on_the_cpu(tmp_path, monke
     mean = f"kept tokens per step {1 + sum(kept) / steps:.2f} of 4 (1 + accepted drafted tokens / steps), {steps} steps; kept "
     assert lines[report].startswith("acceptance            " + mean) and lines[report + 1].startswith("                      accepted per draft: 1: ")
     assert report < against and "scheduled, not measured" not in err
-    assert "rate                  not printed while the drafter runs on reference blocks (kept tokens per step: the acceptance line)" in lines
+    assert "rate                  not printed while blocks of the drafter run on reference chains (kept tokens per step: the acceptance line)" in lines
     assert any(line.startswith("bytes per step        model ") and " + drafter 3 x " in line for line in lines[:against])
     text_out = _lines(err, "text out ")
     ended = "ended at the end token" if ids[-1] == WORDS else f"stopped after {len(ids)} tokens"

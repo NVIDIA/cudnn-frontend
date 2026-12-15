@@ -480,7 +480,7 @@ A session built with `draft_tokens=` feeds its prompt through decode steps and r
 
 ## What building the drafter's pass taught
 
-The checkpoint's drafter has its draft pass on reference blocks (`QwenDenseDrafter.body`, `propose`, `draft`; the table
+The checkpoint's drafter got its draft pass on reference blocks first (`QwenDenseDrafter.body`, `propose`, `draft`; the table
 `configs.DRAFTER_PROVIDERS`; the keys `torch_ref.pre_fc_norm_quantize`, `torch_ref.gate_row_quantize`,
 `torch_ref.silu_mul`, `torch_ref.quantize`, `torch.argmax+lookup`).
 
@@ -498,6 +498,29 @@ The checkpoint's drafter has its draft pass on reference blocks (`QwenDenseDraft
 - A reference row names no form; the drafter's sites are data beside the table until a kernel's row takes them.
 - An arm that takes an input away has to take it away. On the checkpoint the pass's first proposal was the model's token at 167 of 207 positions. With the two halves in front of the first multiply exchanged it was 0, with the hidden row replaced by zeros 8 -- and with the hidden row of the position before, 108: a one-position shift is a cost measurement, not a collapse. Run the arm before holding a figure against it.
 - Where a load is shown, say what it keeps for today's blocks (bf16 copies) and name the argument that leaves them out.
+
+## What moving the drafter's first blocks onto kernels taught
+
+Three blocks of a draft pass are entries of the package on the checked stacks (`configs.DRAFTER_PROVIDERS`: the per-row
+8-bit quantise, the final norm, the head's 4-bit quantise; the key `fe.row_quantize_fp8_decode` is new).
+
+- A pass has two row counts, so the drafter has two plans: one row per sequence, and the rows of a verify step for the
+  body of the first pass behind one. One table, resolved twice and held to itself; each entry makes its first launch at
+  both row counts before the first step; a call is served by the plan of its rows (`Session._draft_call`). A new
+  row count of a pass is a new plan, never a block that happens to take any rows.
+- The kernel check holds an entry to the rows of the call, not of the step: the sites of the first pass carry the
+  entry's facts at both row counts (`census.passes(first=)`, `Site.at_rows`), and a traced call is held to those of the
+  rows it logged.
+- The drafter's provider blocks are judged against the drafter's own plan on the reference stack
+  (`Session.draft_reference_plan`): the reference session of a run's checks has no drafter. They have a line of their
+  own, and a plan of chains alone has none -- a line that compares nothing is not printed as a pass.
+- A quantised operand shows the comparison its codes alone. Where the scales are formed by the kernel too, the adapter
+  names a twin that hands over both (`torch_ref.QuantizePerRow`); a wrong scale with right codes then fails the band.
+- A band of bytes says how many bytes differ. The generic line counted bf16 units, which a band of bytes has none of.
+- A row of the drafter's that reuses a model row's form, field for field, reuses its kernel: the final norm of a pass
+  is the model's final-norm kernel, and nothing is built twice.
+- What a run says of its drafter is read from its plan, not written beside it: the header names the table, the last
+  line names the blocks a provider served and counts the chains.
 
 ## What the speculative step taught
 
