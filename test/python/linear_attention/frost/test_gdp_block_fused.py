@@ -541,6 +541,21 @@ def test_a_declined_call_writes_no_slot():
             assert bits_equal(getattr(model, name), before), (name, position)
 
 
+@pytest.mark.parametrize("length", (1, 2, 3, 5))
+def test_a_position_at_the_int64_limit_writes_inside_its_slot(length):
+    """The convolution state's row index never adds the position to a row count: the largest int64 position (which the
+    recurrence refuses) stores inside its own slot."""
+    device = served_device()
+    model = Model(6, 3, device)
+    x = model.rows(40, 29)
+    model.call(x[:20], [10, 10], [0, 2], [0, 0])
+    kept = model.conv_state.clone()
+    out = model.call(x[20 : 20 + length], [length], [1], [2**63 - 1])
+    torch.cuda.synchronize()
+    assert bool(torch.isnan(out.float()).all())
+    assert bits_equal(model.conv_state[[0, 2]], kept[[0, 2]])
+
+
 def test_a_warm_call_reads_no_device_value_on_the_host():
     from cudnn import cpp_launcher
 

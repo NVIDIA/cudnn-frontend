@@ -314,7 +314,7 @@ class GdpBlockFused:
         self.out_channels = out_channels(self.heads)
 
     def compile(self, x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, *, state, open_chunk, conv_state, state_indices, positions, out) -> None:
-        """Validate (typed declines, on every call), gate the DSL and compile the block's four kernels for the operands'
+        """Validate (typed declines, on every call), gate the DSL and compile the block's two launches for the operands'
         dtypes.  Launches nothing and writes no operand; the recurrence compiles on the first call of a shape, as the
         op does."""
         import torch

@@ -69,7 +69,7 @@ assert torch.equal(torch.cat([head, tail]).view(torch.int16), whole.view(torch.i
 | `norm_weight` | `[64 H]` | bf16 | Output norm weight. |
 | `state` | `[n_slots, H, 64, 128]` | fp32 | The recurrence's state pool. Written. |
 | `open_chunk` | `[n_slots, gated_delta_product_open_chunk_size(H)]` | uint8 | The recurrence's slot buffer. Written. |
-| `conv_state` | `[n_slots, 3, 704 H]` | bf16 | The sequence's last three convolution input rows: the row of token `t` of the sequence lies at index `t % 3`. Written. |
+| `conv_state` | `[n_slots, 3, 704 H]` | bf16 | The sequence's last three convolution input rows: the row of token `t` of the sequence lies at index `t % 3`, and an index that holds no row of the last three (a sequence shorter than three tokens) is unspecified and never read. Written. |
 | `state_indices` | `[sequences]` | int32 or int64 | The slot of each sequence. |
 | `positions` | `[sequences]` | int32 or int64 | The tokens each sequence has consumed before this call. |
 | `out` | `[tokens, 64 H]` | bf16 | Written and returned. |
@@ -102,7 +102,7 @@ On a long call a prep thread walks a run of up to eight consecutive rows and kee
 
 The whole call is one function of the [C++ launcher](../../utilities/cpp_launcher.md). Once a signature (every operand's dtype, shape, strides and device, and the head count) has been called a few times, its later calls allocate and launch from C++ and skip the entry's Python, the checks included. A call whose operands are less aligned or overlap differently than the recorded one runs the Python again. A decode call can be captured in a CUDA graph and replayed at later positions.
 
-`GdpBlockFused.compile(...)` takes the operands of a call, runs the checks and compiles the block's four kernels without launching anything or writing an operand. The recurrence compiles on the first call of a shape, as the op does.
+`GdpBlockFused.compile(...)` takes the operands of a call, runs the checks and compiles the block's two launches without launching anything or writing an operand. The recurrence compiles on the first call of a shape, as the op does.
 
 ## Limits and declines
 

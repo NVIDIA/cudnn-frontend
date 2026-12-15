@@ -439,10 +439,10 @@ def frost_gdp_block_post(
                 a_x = mX.iterator.toint() + I64(width + c0) * I64(2)
                 a_state = mConvState.iterator.toint() + (slot * I64(mConvState.stride[0]) + I64(c0)) * I64(2)
                 state_bytes = I64(mConvState.stride[1]) * I64(2)
+                phase = I32(start - (start // I64(TAPS - 1)) * I64(TAPS - 1))  # no sum with the position: it could wrap
                 for back in cutlass.range_constexpr(TAPS - 1):
                     if length > I32(back):
-                        row = start + I64(length - I32(1 + back))
-                        ring = row - (row // I64(TAPS - 1)) * I64(TAPS - 1)
+                        ring = I64((phase + (length - I32(1 + back)) % I32(TAPS - 1)) % I32(TAPS - 1))
                         words = ld_global_v4(a_x + I64(bound - I32(1 + back)) * row_bytes, I32)
                         st_global_v4(a_state + ring * state_bytes, words, I32)
 
