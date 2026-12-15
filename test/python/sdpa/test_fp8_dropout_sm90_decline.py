@@ -1,0 +1,92 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""SM90 per-tensor FP8 SDPA with dropout is declined before any backend plan runs.
+
+Every backend plan for it either faults (an illegal address that kills the process) or returns O without the dropout
+mask applied, so the graph must come back as a typed decline from plan creation and from an explicit engine pin.
+Dropout probability 0 is not dropout and still builds and runs.
+"""
+
+import pytest
+import torch
+
+import cudnn
+
+if not torch.cuda.is_available():
+    pytest.skip("needs a CUDA GPU", allow_module_level=True)
+
+pytestmark = [
+    pytest.mark.L0,
+    pytest.mark.skipif(torch.cuda.get_device_capability() != (9, 0), reason="the decline is SM90 only"),
+    pytest.mark.skipif(cudnn.backend_version() < 92100, reason="dropout in the unified SDPA node needs cuDNN 9.21"),
+]
+
+B, H, S, D = 2, 4, 128, 64
+DT = cudnn.data_type
+
+
+def _graph(bindings, dropout):
+    g = cudnn.pygraph(io_data_type=DT.FP8_E4M3, intermediate_data_type=DT.FLOAT, compute_data_type=DT.FLOAT)
+    dim, stride = (B, H, S, D), (S * H * D, D, H * D, 1)
+
+    def tensor(name, data, data_type, dim=(1, 1, 1, 1), stride=(1, 1, 1, 1)):
+        t = g.tensor(name=name, dim=dim, stride=stride, data_type=data_type)
+        bindings[t] = data
+        return t
+
+    def scalar(name, value, torch_dtype=torch.float32, data_type=DT.FLOAT):
+        return tensor(name, torch.tensor([value], device="cuda", dtype=torch_dtype), data_type)
+
+    ones = torch.ones((B, S, H, D), device="cuda").to(torch.float8_e4m3fn)
+    q, k, v = (tensor(n, ones.clone(), DT.FP8_E4M3, dim, stride) for n in "qkv")
+    o, stats, amax_s, amax_o = g.sdpa_fp8(
+        q,
+        k,
+        v,
+        scalar("descale_q", 1.0),
+        scalar("descale_k", 1.0),
+        scalar("descale_v", 1.0),
+        scalar("descale_s", 1.0 / 128.0),
+        scalar("scale_s", 128.0),
+        scalar("scale_o", 1.0),
+        attn_scale=D**-0.5,
+        generate_stats=True,
+        dropout=(dropout, scalar("seed", 1234, torch.int64, DT.INT64), scalar("offset", 0, torch.int64, DT.INT64)),
+    )
+    out = torch.full((B, S, H, D), float("nan"), device="cuda").to(torch.float8_e4m3fn)
+    o.set_output(True).set_dim(dim).set_stride(stride).set_data_type(DT.FP8_E4M3)
+    bindings[o] = out
+    stats.set_output(True).set_dim((B, H, S, 1)).set_stride((H * S, S, 1, 1)).set_data_type(DT.FLOAT)
+    bindings[stats] = torch.empty((B, H, S, 1), device="cuda")
+    for t in (amax_s, amax_o):
+        t.set_output(True).set_dim((1, 1, 1, 1)).set_stride((1, 1, 1, 1)).set_data_type(DT.FLOAT)
+        bindings[t] = torch.empty(1, device="cuda")
+    g.validate()
+    g.build_operation_graph()
+    return g, out
+
+
+def test_heuristics_decline_fp8_dropout():
+    g, _ = _graph({}, 0.125)
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="dropout"):
+        g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+        g.build_plans()
+
+
+def test_engine_pin_declines_fp8_dropout():
+    g, _ = _graph({}, 0.125)
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="dropout"):
+        g.create_execution_plan(9, {})
+        g.build_plans()
+
+
+def test_zero_dropout_still_runs():
+    bindings = {}
+    g, out = _graph(bindings, 0.0)
+    g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    g.build_plans()
+    workspace = torch.empty(max(g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    g.execute(bindings, workspace)
+    torch.cuda.synchronize()
+    assert torch.equal(out.float(), torch.ones_like(out.float()))

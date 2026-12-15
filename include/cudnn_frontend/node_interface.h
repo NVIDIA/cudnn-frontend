@@ -497,6 +497,12 @@ class INode {
         return false;
     }
 
+    // A per-tensor FP8 SDPA with a nonzero dropout probability; Graph::create_execution_plans reads it.
+    virtual bool
+    is_fp8_dropout_sdpa() const {
+        return false;
+    }
+
     std::shared_ptr<Tensor_attributes> matmul(std::shared_ptr<Tensor_attributes>,
                                               std::shared_ptr<Tensor_attributes>,
                                               Matmul_attributes);
