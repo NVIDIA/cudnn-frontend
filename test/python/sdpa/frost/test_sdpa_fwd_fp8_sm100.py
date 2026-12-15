@@ -2549,6 +2549,23 @@ class TestNativeFp8DecodePageChunks:
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("page", [16, 32, 64, 128, 256])
+def test_paged_box_slot_near_int32_limit(page):
+    """The read-ahead block-table slot stays exact in Int32 for tiles past the last one of a cache close to 2**31 keys."""
+    import numpy as np
+    from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_swap_ab.config import CfgD128Fp8Decode, paged_box_slot
+
+    tile_n = CfgD128Fp8Decode.TILE_N
+    rows = min(page, tile_n)
+    last = (2**31 - 1) // tile_n
+    tiles = np.arange(last - 40, last + 40, dtype=np.int32)
+    for box in range(tile_n // rows):
+        got = paged_box_slot(tiles, np.int32(box), tile_n, page)
+        assert got.dtype == np.int32
+        assert got.tolist() == [(int(t) * tile_n + box * rows) // page for t in tiles]
+
+
+@pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103), reason="paged D64 swap-AB serves SM100 and SM103")
 class TestNativeFp8D64PagedDecode:
     from sdpa.frost import native_fp8_decode_sm100 as _decode

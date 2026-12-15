@@ -45,7 +45,7 @@ import cutlass.cute as cute
 import cuda.bindings.driver as _cuda_driver  # noqa: F401
 
 from cudnn.sdpa.fwd.config_fp8_decode_common import TemplateParamsDecode
-from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_swap_ab.config import make_cfg_d128_fp8_decode
+from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_swap_ab.config import make_cfg_d128_fp8_decode, paged_box_slot
 
 # The loader injects this immutable, plan-time configuration before execution.
 PARAMS: TemplateParamsDecode = globals().get(
@@ -329,7 +329,7 @@ def _paged_chunk(block_table_tensor, batch_idx, n_pages_b, first_page_b, base_ti
     bt = cutlass.make_array_view(block_table_tensor)
     last_live = cute.math.max(n_pages_b - cutlass.Int32(1), cutlass.Int32(0))
     tile = base_tile + chunk * cutlass.Int32(PF_TILES) + lane // cutlass.Int32(KV_BOXES)
-    slot = (tile * cutlass.Int32(TILE_N) + (lane % cutlass.Int32(KV_BOXES)) * cutlass.Int32(KV_BOX_ROWS)) // cutlass.Int32(PAGE_SIZE)
+    slot = paged_box_slot(tile, lane % cutlass.Int32(KV_BOXES), TILE_N, PAGE_SIZE)
     page_live = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)])
     return _select_i32((slot >= first_page_b) & (slot < n_pages_b), page_live, cutlass.Int32(-1))
 
