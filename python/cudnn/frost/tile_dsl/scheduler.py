@@ -183,12 +183,14 @@ def lpt_l2_pow2_bytes(seqlen_kv, kv_bytes_per_row: int, budget: int):
     if isinstance(seqlen_kv, int):
         groups = budget // max(1, seqlen_kv * kv_bytes_per_row)
         return (1 << groups.bit_length() - 1) * seqlen_kv * kv_bytes_per_row if groups > 1 else 0
-    per_group = seqlen_kv * cutlass.Int32(kv_bytes_per_row)
-    groups = cutlass.Int32(budget) // _imax(per_group, cutlass.Int32(1))
-    # Highest set bit of groups (0 stays 0); fewer than two groups decode as one either way.
+    # Int64: a long cache's per-group bytes exceed Int32, and a wrapped product would group KV heads the budget cannot hold.
+    per_group = cutlass.Int64(seqlen_kv) * cutlass.Int64(kv_bytes_per_row)
+    one = cutlass.Int64(1)
+    groups = cutlass.Int64(budget) // cutlass.Int64(arith.select((per_group < one).ir_value(), one.ir_value(), per_group.ir_value()))
+    # Highest set bit of groups (0 stays 0); fewer than two groups decode as one either way. groups <= budget < 2**31.
     for shift in (1, 2, 4, 8, 16):
-        groups = groups | (groups >> cutlass.Int32(shift))
-    return (groups - (groups >> cutlass.Int32(1))) * per_group
+        groups = groups | (groups >> cutlass.Int64(shift))
+    return cutlass.Int32((groups - (groups >> cutlass.Int64(1))) * per_group)
 
 
 def _read_tile_id_lane_geometry(cga_size: int):

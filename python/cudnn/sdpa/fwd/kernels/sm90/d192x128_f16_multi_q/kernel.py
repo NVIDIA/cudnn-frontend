@@ -290,7 +290,7 @@ class SM90FusedMultiHeadAttentionForward:
         # A live row r of a square causal plan sees columns <= r < S_q == S_kv, so the KV-tail mask is implied; a
         # constant length lets the compiler fold it, and a runtime one needs it dropped here.
         causal_bounds_kv = self.square and self.mask_flags & MASK_CAUSAL and not (self.dense_q_lengths or self.dense_kv_lengths)
-        # S_kv a whole number of KV tiles leaves no column past the tail: the key says so (S_kv % KV_TILE).
+        # S_kv a whole number of KV tiles leaves no column past the tail. The key names the mask this leaves (kv_tail_mask).
         self.kv_aligned = self.runtime_s and self.s_kv % self.KV_TILE == 0 and not self.dense_kv_lengths
         self.kv_tail_mask = MASK_NONE if self.runtime_s and (causal_bounds_kv or self.kv_aligned) else MASK_PADDED
         # SMEM elements per tile; a compute warpgroup's O half is WG_ROWS x HEAD_V.
@@ -1311,7 +1311,7 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
         h_kv=h_kv,
         q_rows_full=kernel.q_rows_full,
         square=kernel.square,
-        kv_aligned=kernel.kv_aligned,
+        kv_tail_mask=kernel.kv_tail_mask,
         s=None if kernel.runtime_s else (s_q, s_kv),
         tma_orders=kernel.tma_orders,
         target=target,

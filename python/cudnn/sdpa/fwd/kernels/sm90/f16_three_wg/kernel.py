@@ -475,7 +475,7 @@ class SM90FusedMultiHeadAttentionForward:
         #   is implied;
         # - without causal or a left window and with whole Q tiles, only the first (KV-tail) tile is ever masked.
         causal_bounds_kv = self.square and self.mask_flags == MASK_CAUSAL and self.window_right == 0 and not (self.dense_q_lengths or self.dense_kv_lengths)
-        # S_kv a whole number of KV tiles leaves no column past the tail: the key says so (S_kv % KV_TILE).
+        # S_kv a whole number of KV tiles leaves no column past the tail. The key names the mask this leaves (kv_tail_mask).
         self.kv_aligned = self.runtime_s and not self.dense_kv_lengths and self.s_kv % self.KV_TILE == 0
         self.kv_tail_mask = MASK_NONE if self.runtime_s and (causal_bounds_kv or self.kv_aligned) else MASK_PADDED
         self.boundary_phases = not (self.runtime_s and self.mask_flags == MASK_NONE and self.q_rows_full)
@@ -2929,7 +2929,7 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
             h_kv=h_kv,
             q_rows_full=kernel.q_rows_full,
             square=kernel.square,
-            kv_aligned=kernel.kv_aligned,
+            kv_tail_mask=kernel.kv_tail_mask,
             tma_orders=kernel.tma_orders,
             has_lse_stride=lse_stride is not None,
             target=target,
