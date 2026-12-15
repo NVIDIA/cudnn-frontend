@@ -94,3 +94,43 @@ def test_launch_limit_covers_the_tiled_backward(monkeypatch, capability, shape, 
                 assert causal_conv1d(x, weight, activation="silu", backend="se").shape == x.shape
         else:
             assert causal_conv1d(x, weight, activation="silu", backend="se").shape == x.shape
+
+
+@pytest.mark.parametrize(
+    "capability,shape,width,dtype,differentiable,declines",
+    [
+        # Width 64 on up to 256 tokens runs one channel warp per block: 2**31 backward blocks for 2**29 forward blocks.
+        ((10, 0), (65536, 32768, 2), 64, torch.float16, True, True),
+        ((10, 0), (65536, 32768, 2), 64, torch.float16, False, False),
+        ((10, 0), (65536, 32768, 2), 16, torch.float16, True, False),
+        # SM100 and SM103 also run one warp for 16-bit width 32.
+        ((10, 3), (65536, 32768, 2), 32, torch.bfloat16, True, True),
+        ((10, 7), (65536, 32768, 2), 32, torch.bfloat16, True, False),
+        # SM86 puts the channel tiles of a short sequence in grid.y, one channel per tile for an odd 16-bit length.
+        ((8, 6), (1, 300_000, 8), 4, torch.float16, True, True),
+        ((8, 6), (1, 262_140, 8), 4, torch.float16, True, False),
+        ((8, 6), (1, 70_000, 7), 4, torch.float16, True, True),
+        ((8, 0), (1, 300_000, 8), 4, torch.float16, True, False),
+        # SM89 folds 16 FP32 batches into grid.x, with channel tiles in grid.y and batch groups in grid.z.
+        ((8, 9), (16, 300_000, 8), 4, torch.float32, True, True),
+        ((8, 9), (17, 300_000, 8), 4, torch.float32, True, False),
+        ((8, 9), (1_048_576, 4, 8), 4, torch.float32, True, True),
+    ],
+)
+def test_launch_limit_covers_the_ncw_backward(monkeypatch, capability, shape, width, dtype, differentiable, declines):
+    """A differentiable NCW call is declined at the forward when its backward could not be launched."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from cudnn.ops import causal_conv1d
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
+    with FakeTensorMode():
+        x = torch.empty(shape, device="cuda", dtype=dtype)
+        weight = torch.empty((shape[1], width), device=x.device, dtype=dtype, requires_grad=differentiable)
+        if declines:
+            with pytest.raises(NotImplementedError, match="CUDA grid limits"):
+                causal_conv1d(x, weight, backend="se")
+            with torch.no_grad():
+                assert causal_conv1d(x, weight, backend="se").shape == x.shape
+        else:
+            assert causal_conv1d(x, weight, backend="se").shape == x.shape
