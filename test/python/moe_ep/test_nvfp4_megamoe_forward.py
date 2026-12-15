@@ -498,3 +498,24 @@ def test_nvfp4_megamoe_fast_route_table_leader_handoff_parity():
     assert rec.expert_offsets.tolist() == [256, 2304]
     assert rec.route_slots[:2].tolist() == [0, 33]
     assert inverse[0].item() == 0 and inverse[33].item() == 1
+
+
+def test_nvfp4_megamoe_check_peer_norm_p2p():
+    """Verify CheckPeerNorm validates matching and mismatched peer input_norm values without NCCL."""
+    _require_sm100()
+    from cuda.bindings import driver as cuda_drv
+    from cudnn.moe_ep._nvfp4_fused import CheckPeerNorm
+
+    bufs = [torch.tensor([3.25], dtype=torch.float32, device="cuda") for _ in range(4)]
+    bases = torch.tensor([b.data_ptr() for b in bufs], dtype=torch.int64, device="cuda")
+    ok = torch.zeros((), dtype=torch.bool, device="cuda")
+    checker = CheckPeerNorm(ep=4, norm_off=0)
+    stream = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
+    checker.run(bases, ok, stream)
+    torch.cuda.synchronize()
+    assert bool(ok.item()) is True
+
+    bufs[2].fill_(3.5)
+    checker.run(bases, ok, stream)
+    torch.cuda.synchronize()
+    assert bool(ok.item()) is False

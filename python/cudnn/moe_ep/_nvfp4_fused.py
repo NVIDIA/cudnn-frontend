@@ -673,6 +673,41 @@ class FastRouteTable:
         )
 
 
+class CheckPeerNorm:
+    """Single-thread P2P check that all EP peers published the same FP32 input_norm (zero NCCL)."""
+
+    def __init__(self, ep: int, norm_off: int):
+        self.ep = ep
+        self.norm_off = norm_off
+        self.launch = cute.compile(
+            self,
+            _flat_fake(cutlass.Int64, ep, align=8),
+            _flat_fake(cutlass.Uint8, 1, align=1),
+            make_fake_stream(use_tvm_ffi_env_stream=False),
+            options="--enable-tvm-ffi",
+        )
+
+    @cute.kernel
+    def kernel(self, peer_bases, ok):
+        ref_ptr = cute.make_ptr(cutlass.Float32, peer_bases[0] + cutlass.Int64(self.norm_off), cute.AddressSpace.gmem)
+        ref = cute.arch.load(ref_ptr, cutlass.Float32)
+        same = cutlass.Uint8(1)
+        for r in cutlass.range_constexpr(1, self.ep):
+            p = cute.make_ptr(cutlass.Float32, peer_bases[r] + cutlass.Int64(self.norm_off), cute.AddressSpace.gmem)
+            if cute.arch.load(p, cutlass.Float32) != ref:
+                same = cutlass.Uint8(0)
+        ok[0] = same
+
+    kernel.set_name_prefix("cudnn")
+
+    @cute.jit
+    def __call__(self, peer_bases, ok, stream: cuda.CUstream):
+        self.kernel(peer_bases, ok).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream)
+
+    def run(self, peer_bases, ok, stream):
+        self.launch(peer_bases, ok.view(torch.uint8).view(1), stream)
+
+
 class FusedForward:
     def __init__(self, state):
         dev, self.group = state.device, state.group
@@ -822,7 +857,7 @@ class FusedForward:
         tbytes = self.kernel.get_tmp_buffer_bytes()
         sf_pitch = self.kernel.token_comm.activation_sf_hidden_padded
         # Keep only peer-accessed tensors inside the symmetric arena; output_activation is local-only.
-        sizes = (t * h // 2, t * sf_pitch, t * k * 4, t * k * 4, sbytes)
+        sizes = (t * h // 2, t * sf_pitch, t * k * 4, t * k * 4, sbytes, 4)
         chunk_offsets = []
         offset = 0
         for nbytes in sizes:
@@ -844,15 +879,17 @@ class FusedForward:
         self.local = torch.zeros(lbytes, dtype=torch.uint8, device=dev)
         self.tmp = torch.empty(max(tbytes, 128), dtype=torch.uint8, device=dev)
         chunks = [self.arena[off : off + nbytes] for off, nbytes in zip(chunk_offsets, sizes)]
-        data, scale, prob, ids_i32, shared = chunks
+        data, scale, prob, ids_i32, shared, norm_slot = chunks
         self.data = data.view(t, h // 2)
         self.wire_sf = scale.view(torch.float8_e4m3fn).view(t, sf_pitch)
         self.scale = self.wire_sf if sf_pitch == h // 16 else torch.empty((t, h // 16), device=dev, dtype=torch.float8_e4m3fn)
         self.prob = prob.view(torch.float32).view(t, k)
         self.ids_i32 = ids_i32.view(torch.int32).view(t, k)
+        self.norm_slot = norm_slot.view(torch.float32)
         self.indices = torch.empty((t, k), dtype=torch.int64, device=dev)
         self.inverse = torch.empty(t * self.ep * k + 1, device=dev, dtype=torch.int32)
-        self.norms = torch.empty(self.ep, device=dev, dtype=torch.float32)
+        self.norm_ok = torch.ones((), device=dev, dtype=torch.bool)
+        self.check_norm = CheckPeerNorm(self.ep, chunk_offsets[5]) if (self.ep > 1 and self.strict) else None
         self.alpha = torch.empty((3, local), device=dev, dtype=torch.float32)
         # Lazy buffers: allocated only if caller uses logical weights, non-direct output, or fallback route table.
         self.native_weights = None
@@ -1033,13 +1070,16 @@ class FusedForward:
 
         self.pack_x.run(x_in, input_norm, self.data, self.wire_sf, self.scale, n, stream)
 
-        if self.ep > 1:
-            self.gather(self.norms, input_norm)
-            torch._assert_async((self.norms == self.norms[:1]).all(), "TRT NVFP4 forward requires one checkpoint input scale across EP")
+        if self.check_norm is not None:
+            self.norm_slot.copy_(input_norm)
 
-        # One NVLink barrier publishes ids_i32, data, and wire_sf across all peers in self.arena.
+        # One NVLink barrier publishes ids_i32, data, wire_sf, and (in strict mode) norm_slot across all peers.
         if self.handle is not None:
             self.handle.barrier()
+
+        if self.check_norm is not None:
+            self.check_norm.run(self.peer_bases, self.norm_ok, stream)
+            torch._assert_async(self.norm_ok, "TRT NVFP4 forward requires one checkpoint input scale across EP")
 
         # Launch non-blocking P2P NVLink pull of saved input payload & scales on reserved SMs (zero NCCL / zero gang-sync).
         gstream = self.gather_stream if self.gather_stream is not None else main
