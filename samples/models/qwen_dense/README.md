@@ -2048,7 +2048,9 @@ prefill, in one session, with kept counts the comparison decides. The last line 
 its plan has kernel rows -- `native` and `fe-entries` on compute capability 10.0 --: "the drafter ran 9 of the 18 block calls of a pass on kernels of cuDNN
 Frontend (draft.pre_fc_norm, draft.projection, draft.norm_quantize, draft.gate_quantize), each compared with its reference block by the checks above; the
 other 9 ran on reference blocks, which no provider serves yet". Everywhere else: "the
-drafter ran on reference blocks: none of its blocks was compared with a provider (no provider serves them yet)".
+drafter ran on reference blocks: none of its blocks was compared with a provider (no provider serves them yet)". A block
+the run itself put on its reference block with `--provider draft.<block>=<key>` is named as selected, in either line: "no
+provider serves" is never said of a block that has a kernel row.
 
 On a checkpoint `position`, `prompt`, `recorded`, `rejected rows`, `drafter cache`, `draft proposals`, replay, the
 blocks and the kernel check are gated as on the seeded model; `tokens` is reported, with the first kept token that

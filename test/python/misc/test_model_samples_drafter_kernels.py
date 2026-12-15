@@ -792,3 +792,54 @@ def test_the_plan_of_a_sessions_drafter_serves_every_pass_with_one_row_per_block
     alone = Session(model, text, stack="native", device="cpu", overrides=both)
     assert (alone._overrides(drafter=True), alone._overrides(drafter=False)) == ({}, both)
     assert "every row of this table serves both row counts of this run" in loop.DRAFTER_ROWS
+
+
+def test_the_last_line_of_a_run_says_what_served_the_drafter_and_what_the_run_selected(monkeypatch):
+    """The line of a run with draft tokens that says what served the drafter's passes is read from the drafter's plan: the
+    calls on kernels and the calls on reference blocks.  "No provider serves them yet" is said of a reference block the
+    table offers nothing else for -- never of one this run selected with ``--provider`` in the place of a kernel row."""
+    import importlib.util
+
+    from model_samples import Session, TextIO, blocks
+    from model_samples.qwen_dense import QwenDense, QwenDenseDrafter
+
+    spec = importlib.util.spec_from_file_location("the_program_of_the_drafter_line", MODELS / "run.py")
+    program = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(program)
+    _stand_ins(monkeypatch)
+    model = QwenDense.reduced()
+    drafter = QwenDenseDrafter.seeded(model)
+
+    def stated(self, tokens, model=None, overrides=None, stack=None, **more):
+        facts = blocks.DeviceFacts((10, 0), "stated device", 148)
+        options = {"device": "cpu", **more}
+        return blocks.plan(
+            model.provider_table, model.regimes, facts, self.sequences, tokens, stack or self.stack, overrides or {}, model=model, options=options
+        )
+
+    monkeypatch.setattr(Session, "_resolve", stated)
+
+    def line(stack="native", **overrides):
+        text = TextIO.synthetic(model.geometry.vocab)
+        session = Session(
+            model, text, draft_tokens=3, drafter=drafter, stack=stack, device="cpu", overrides={name.replace("__", "."): key for name, key in overrides.items()}
+        )
+        return program._drafter_line(SimpleNamespace(drafter=drafter, draft_plan=session._resolve_drafter()))
+
+    names = ", ".join(ON_KERNELS)
+    kernels = f"the drafter ran 9 of the 18 block calls of a pass on kernels of cuDNN Frontend ({names}), each compared with its reference block by the checks above; "
+    assert line() == kernels + "the other 9 ran on reference blocks, which no provider serves yet"
+    nowhere = "the drafter ran on reference blocks: none of its blocks was compared with a provider "
+    assert line("fe-cublas") == nowhere + "(no provider serves them yet)"
+    chains = {
+        "draft__pre_fc_norm": "torch_ref.pre_fc_norm_quantize",
+        "draft__projection": "torch_ref.linear",
+        "draft__norm_quantize": "torch_ref.add_norm_quantize",
+        "draft__gate_quantize": "torch_ref.gate_row_quantize",
+    }
+    assert line(**chains) == nowhere + f"(this run selected the reference block of {names} with --provider)"
+    one = line(draft__projection="torch_ref.linear")
+    assert one.startswith(
+        "the drafter ran 4 of the 18 block calls of a pass on kernels of cuDNN Frontend (draft.pre_fc_norm, draft.norm_quantize, draft.gate_quantize)"
+    )
+    assert one.endswith("; the other 14 ran on reference blocks, draft.projection selected there with --provider and the rest served by no provider yet")

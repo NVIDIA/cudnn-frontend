@@ -690,12 +690,16 @@ def _drafter_line(session) -> str:
     how many on the reference chains themselves, which nothing is compared with."""
     calls = session.drafter.calls()
     served = {name: calls[name] for name, block in session.draft_plan.items() if block.provider != "PyTorch"}
+    # a block this run put on its reference block with --provider: "no provider serves it" is not said of that one
+    chosen = [name for name in getattr(session.draft_plan, "overridden", ()) if name not in served]
     if not served:
-        return "the drafter ran on reference blocks: none of its blocks was compared with a provider (no provider serves them yet)"
+        why = f"this run selected the reference block of {', '.join(chosen)} with --provider" if chosen else "no provider serves them yet"
+        return f"the drafter ran on reference blocks: none of its blocks was compared with a provider ({why})"
     on_kernels, of = sum(served.values()), sum(calls.values())
+    others = f", {', '.join(chosen)} selected there with --provider and the rest served by no provider yet" if chosen else ", which no provider serves yet"
     return (
         f"the drafter ran {on_kernels} of the {of} block calls of a pass on kernels of cuDNN Frontend ({', '.join(served)}), each compared with its "
-        f"reference block by the checks above; the other {of - on_kernels} ran on reference blocks, which no provider serves yet"
+        f"reference block by the checks above; the other {of - on_kernels} ran on reference blocks{others}"
     )
 
 
