@@ -104,9 +104,10 @@ changed in place and handed back, gives the request launched from Python on the 
 library is installed, as the ``native`` cell does.
 
 Two cells hold a prompt that is fed in prompt passes (``Session(prefill="prompt-pass")``), in a fresh interpreter: on the
-reference stack a pass of 1,024 rows against the decode steps of its tokens, every line byte for byte on the device,
-with the measured peak of the pass against the allowance of the memory sentence; and on the sample's stack the decode
-steps behind such a prompt -- replays of the recorded step -- under the run's own checks.
+reference stack two passes of 1,024 rows against the decode steps of their tokens, every line byte for byte on the
+device -- the prompt ends in a pass, so the final-norm rows and the first new token are a pass's own -- with the
+measured peak of a pass against the allowance of the memory sentence; and on the sample's stack the decode steps
+behind such a prompt -- replays of the recorded step -- under the run's own checks.
 
 Every line of a run is read from standard error, which is not the sample's alone: a library may print there first, and
 behind the run's last line.  A cell that reads the header of a run finds it by the run's tag (``_header``), and
@@ -114,7 +115,9 @@ one that reads the line in front of the verdict counts from the verdict (``_in_f
 hold both, and the cells of a run with draft tokens read every run between two lines that are not the sample's."""
 
 import importlib.util
+import math
 import os
+import re
 import subprocess
 import sys
 import time
@@ -2363,22 +2366,24 @@ def _prompt_lines(out):
 
 @pytest.mark.L0
 def test_a_prompt_pass_on_the_reference_stack_leaves_the_bytes_of_its_decode_steps_on_the_device():
-    """Sixteen sequences of 65 tokens on the reference stack, on the GPU: the prompt goes through one pass of 1,024 rows --
-    the largest -- and one decode step, and through 65 decode steps in a second session on the same load.  What the
-    pass leaves is what the decode steps leave, byte for byte, line by line: the parts, the position, the recurrent
-    states, the history, the attention caches, the final-norm rows and the first new token.  The working memory of
-    the pass is inside the allowance the memory sentence counts for it."""
-    out = _prompt_pass("reference", 16, 65)
+    """Sixteen sequences of 128 tokens on the reference stack, on the GPU: the prompt goes through two passes of 1,024 rows --
+    the largest, the second on the second page of the cache -- and through 128 decode steps in a second session on
+    the same load.  The prompt ends in a pass, so what stands behind it is a pass's own.  What the passes leave is
+    what the decode steps leave, byte for byte, line by line: the parts, the position, the recurrent states, the
+    history, the attention caches, the final-norm rows, and the row of either part with the first new token.  The
+    working memory of a pass is inside the allowance the memory sentence counts for it."""
+    out = _prompt_pass("reference", 16, 128)
     first, lines = _prompt_lines(out)
-    assert first == "prompt passes against decode steps (16 sequences, a prompt of 65 tokens fed as 64 tokens + 1 decode step; 2 layers)"
+    assert first == "prompt passes against decode steps (16 sequences, a prompt of 128 tokens fed as 2 x 64 tokens; 2 layers)"
     for name in ("parts", "position", "recurrent state", "history", "attention cache", "last rows", "first new token"):
         assert lines[name].endswith("    PASS"), lines[name]
-    assert "byte-identical" in lines["recurrent state"] and "byte-identical" in lines["first new token"]
+    assert "byte-identical" in lines["recurrent state"] and "byte-identical" in lines["last rows"]
+    assert "the row of each of its 2 parts (the ids of its last token, the ids behind it, their logits) byte-identical" in lines["first new token"]
     assert "the prompt of this session goes through prompt passes of up to 64 tokens per sequence, " in out
     assert "stack reference, 16 sequences x 64 tokens per sequence" in out, "the table of a pass under the table of the step"
     memory = [line for line in out.splitlines() if line.startswith("[prompt] memory of a pass: a pass of 1024 rows took ")]
     assert len(memory) == 1 and memory[0].endswith("    PASS"), memory
-    frost_routing.measured("model sample qwen_dense prompt pass, 16 x 65 tokens, stack reference: memory", memory[0].split(": ", 1)[1])
+    frost_routing.measured("model sample qwen_dense prompt pass, 16 x 128 tokens, stack reference: memory", memory[0].split(": ", 1)[1])
 
 
 @pytest.mark.L0
@@ -2389,8 +2394,8 @@ def test_decode_steps_behind_a_prompt_pass_on_the_native_stack_pass_the_checks_o
     the replayed steps launched again from Python behind the prompt fed again by its route, every provider block of
     the steps against the reference stack, the tokens, the kernels of the traced steps; the report names the route
     and the parts.  Side by side with the same prompt through decode steps the integer lines hold -- the parts, the
-    position --; the byte lines are printed, and where the kernels of the decode steps round otherwise than the
-    chains of a pass they are reported, never failed."""
+    position --; no band is declared for the distance between the chains of a pass and the kernels of the decode
+    steps, so every byte line is reported with its largest distance, never passed, and holds finite values."""
     _needs_the_library()
     out = _prompt_pass("native", 16, 65)
     lines = out.splitlines()
@@ -2410,7 +2415,9 @@ def test_decode_steps_behind_a_prompt_pass_on_the_native_stack_pass_the_checks_o
     for name in ("parts", "position"):
         assert compared[name].endswith("    PASS"), compared[name]
     for name in ("recurrent state", "history", "attention cache", "last rows", "first new token"):
-        assert compared[name].endswith(("    PASS", "    REPORTED")), compared[name]
+        assert compared[name].endswith("the decode steps run on kernels)    REPORTED"), compared[name]
+        distance = re.search(r"\(largest distance ([^;]+); ", compared[name])
+        assert distance is None or math.isfinite(float(distance.group(1))), compared[name]
     observed = [line for line in lines if line.startswith("  kernels  ")]
     frost_routing.measured(
         "model sample qwen_dense prompt pass, 16 x 65 tokens, stack native: the kernel check and the two routes side by side",

@@ -1413,19 +1413,33 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
       the null slot included.
     * **attention cache** -- of every attention layer: the rows of the prompt's positions; with caches of one layout,
       every byte of them (a row behind the prompt is untouched).
-    * **last rows** -- the final-norm row of the last token of every sequence, one row per sequence.
-    * **first new token** -- the ids behind the prompt and their logits.
+    * **last rows** -- the final-norm row of the last token of every sequence, as the state holds it behind the prompt:
+      the last part's.  It is a pass's own where the last part is a pass.
+    * **first new token** -- the ids behind the prompt, as ``prefill`` returned them and as the state keeps them, and the
+      row of EVERY part against the decode steps' record at the part's last position: the ids of its last token, the
+      ids behind it and their logits.  The last part's row is the first new token.
 
-    The integer lines (parts, position) are gated on every stack.  The others are byte for byte, and gated,
-    where both sessions run on the reference stack: a pass's blocks are then the decode step's chains at other row
-    counts, or token by token at the step's own.  On a stack whose decode steps run on kernels the two runs differ
-    by what those kernels round otherwise; a line that differs there is REPORTED with its largest distance, never
-    PASS and never FAIL.  ``Checks.judged`` is the number of lines that were gated.  Both sessions are left reset."""
+    The integer lines (parts, position) are gated on every stack.  The others are byte for byte, and gated, where
+    both sessions run on the reference stack: a pass's blocks are then the decode step's chains at other row counts,
+    or token by token at the step's own.  On a stack whose decode steps run on kernels the two runs differ by what
+    those kernels round otherwise, and no band is declared for that distance: such a line is REPORTED with its
+    largest distance, gated on finite values alone -- a value that is not finite on either side, or a tensor of
+    another shape, fails it -- and never prints PASS, equal bytes included.  ``Checks.judged`` is the number of lines
+    that were gated byte for byte or by their integers.  Both sessions are left reset.
+
+    ``decode`` keeps a row of every step of the prompt (``record_steps``): one whose record is shorter than the prompt
+    is refused, since the logits behind a part would then be compared with nothing."""
     if session.prefill_route != PROMPT_PASS or decode.prefill_route == PROMPT_PASS:
         raise ValueError(f"prompt_checks compares a session on route {PROMPT_PASS} with a session on route decode-step")
     if decode.sequences != session.sequences or decode.weights is not session.weights or decode.weights is None:
         raise ValueError("prompt_checks compares two sessions of the same sequences on one load (share=), both loaded")
     calls = [list(prompts)] if isinstance(prompts[0], torch.Tensor) else [list(call) for call in prompts]
+    asked = sum(int(call[0].numel()) for call in calls)
+    if decode.record_steps < asked:
+        raise ValueError(
+            f"prompt_checks holds the logits behind every part against the record of the decode steps: the session on route decode-step keeps "
+            f"{decode.record_steps} steps (record_steps) and the prompt has {asked} tokens"
+        )
     session.reset(fresh=True)
     decode.reset(fresh=True)
     for call in calls:
@@ -1439,13 +1453,23 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
 
     def judged(pairs, what: str) -> Tuple[bool, str]:
         """One line over ``pairs`` of (the pass's tensor, the decode steps' tensor, where): ``(ok, text with its verdict)``."""
+
+        def first(named) -> str:
+            return f" at {named[0]}" if named[0] else ""
+
+        misshapen = [where for a, b, where in pairs if a.shape != b.shape]
         wrong = [where for a, b, where in pairs if not bytes_equal(a, b)]
+        if bytewise or misshapen:
+            return (False, f"{what} differ{first(misshapen or wrong)}    FAIL") if wrong else (True, f"{what} byte-identical    PASS")
+        # the decode steps ran on kernels and no band is declared for this distance: the line gates finite values alone
+        astray = [where for a, b, where in pairs if not all(bool(torch.isfinite(t).all()) for t in (a, b) if t.is_floating_point())]
+        if astray:
+            return False, f"{what} hold a value that is not finite{first(astray)}    FAIL"
         if not wrong:
-            return True, f"{what} byte-identical    PASS"
-        if bytewise:
-            return False, f"{what} differ{' at ' + wrong[0] if wrong[0] else ''}    FAIL"
-        far = max(float((a.double() - b.double()).abs().max()) if a.shape == b.shape else float("inf") for a, b, _ in pairs)
-        return True, f"{what} differ{' at ' + wrong[0] if wrong[0] else ''} (largest distance {far:.3g}; the decode steps run on kernels)    REPORTED"
+            return True, f"{what} byte-identical (not gated: the decode steps run on kernels)    REPORTED"
+        far = [float((a.double() - b.double()).abs().max()) for a, b, _ in pairs if a.is_floating_point() and a.numel()]
+        distance = f"largest distance {max(far):.3g}; " if far else ""
+        return True, f"{what} differ{first(wrong)} ({distance}the decode steps run on kernels)    REPORTED"
 
     lines = [
         f"prompt passes against decode steps ({session.sequences} sequence{'s' if session.sequences > 1 else ''}, a prompt of {tokens} tokens fed as "
@@ -1489,14 +1513,19 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
         [(state.hidden, other.hidden, "")] if shaped else [(torch.zeros(1), torch.zeros(2), "its rows: one per sequence")],
         "the final-norm row of every sequence",
     )
-    hidden_ok = hidden_ok and shaped
     lines.append(f"  last rows         {text}")
-    last = min(record.count, int(record.inputs.shape[0])) - 1  # the row of the last part: the first new token
-    theirs_logits = decode.record.logits[tokens - 1] if tokens <= int(decode.record.inputs.shape[0]) else None
-    pairs = [(mine, theirs, "the ids"), (state.greedy, other.greedy, "the ids the state keeps")]
-    if last >= 0 and theirs_logits is not None:
-        pairs.append((record.logits[last], theirs_logits, "the logits"))
-    token_ok, text = judged(pairs, "the ids behind the prompt and their logits")
+    # the row of every part against the decode steps' record at the part's last position: a pass in front of the last part is held too
+    pairs = [(mine, theirs, "the ids prefill returned"), (state.greedy, other.greedy, "the ids the state keeps")]
+    for index, (position, size) in enumerate(parts):
+        last, where = position + size - 1, f"part {index} (positions {position} to {position + size - 1})"
+        pairs.append((record.inputs[index], decode.record.inputs[last], f"the ids of the last token of {where}"))
+        pairs.append((record.outputs[index], decode.record.outputs[last], f"the ids behind {where}"))
+        pairs.append((record.logits[index], decode.record.logits[last], f"the logits behind {where}"))
+    token_ok, text = judged(
+        pairs,
+        f"the ids behind the prompt and the row of each of its {len(parts)} part{'s' if len(parts) != 1 else ''} (the ids of its last token, the ids "
+        "behind it, their logits)",
+    )
     lines.append(f"  first new token   {text}")
     gated = 2 + (5 if bytewise else 0)  # the integer lines, and on the reference stack the byte lines
     session.reset(fresh=True)

@@ -2114,8 +2114,8 @@ is a reference chain today, in every stack**, and its row says so:
 The two blocks a pass has and a step has not run the step's reference chains token by token at the step's own shapes;
 the row-wise chains give a row the bytes it has in a call of its own. So on the stack `reference` a pass leaves, byte
 for byte, what its tokens leave as decode steps. On a provider stack the decode steps behind a pass run on the stack's
-kernels, as they did, and the pass itself on these chains: the two differ by what the kernels round otherwise, inside
-the bands of the blocks.
+kernels, as they did, and the pass itself on these chains: the two differ by what the kernels round otherwise. No
+check holds that distance to a band yet: the comparison below reports its largest value on every line it cannot gate.
 
 **What the route costs on a provider stack today.** The reference chains of a pass multiply on bf16 copies of the
 weights. The plan of a pass is one of the session's plans, so the load of a session with a pass keeps a bf16 copy of
@@ -2145,12 +2145,17 @@ prompt passes against decode steps (16 sequences, a prompt of 65 tokens fed as 6
   history           the three history taps of every sequence byte-identical    PASS
   attention cache   the rows of positions 0 to 64 of 1 attention layer, and every row behind them, byte-identical    PASS
   last rows         the final-norm row of every sequence byte-identical    PASS
-  first new token   the ids behind the prompt and their logits byte-identical    PASS
+  first new token   the ids behind the prompt and the row of each of its 2 parts (the ids of its last token, the ids behind it, their logits) byte-identical    PASS
 ```
 
-That is the stack `reference`. The integer lines (`parts`, `position`) are gated on every stack. The byte lines are gated where both sessions run on the stack `reference`; on a stack
-whose decode steps run on kernels a line that differs is `REPORTED` with its largest distance, never `PASS` and
-never `FAIL`.
+That is the stack `reference`. `last rows` holds the final-norm rows as the state keeps them behind the prompt -- the
+last part's: here a decode step's, a pass's own where the prompt ends in a pass -- and `first new token` holds the row
+of every part against the decode steps' record at the part's last position, so a pass in front of the last part is
+held too. The integer lines (`parts`, `position`) are gated on every stack. The byte lines are gated where both
+sessions run on the stack `reference`. On a stack whose decode steps run on kernels no band is declared for the
+distance: a byte line is `REPORTED` there with its largest distance, never `PASS`, and holds finite values alone -- a
+value that is not finite on either side fails it. The session on route `decode-step` keeps a row of every step of
+the prompt; one whose record is shorter (`record_steps`) is refused by name.
 
 **What is refused**, each by a `ValueError` that names it, in front of the first block call: more than sixteen sequences;
 a session with draft tokens (the drafter's cache of a prompt is filled behind every decode step of it); a session of

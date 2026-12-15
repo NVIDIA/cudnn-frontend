@@ -93,16 +93,17 @@ def _a_block_asks_for_a_page(page=PAGE, key="torch_ref.attention_prepare"):
         providers.factories = registry
 
 
-def _pair(sequences, capacity, paged=False, model=None, **more):
+def _pair(sequences, capacity, paged=False, model=None, decode_keeps=None, **more):
     """Two sessions of the tiny model on one load, the reference stack on the CPU: one feeds its prompt through decode
     steps, the other in prompt passes.  ``paged``: the attention cache of the second is paged, with its tables (the
-    preparation of its decode step asks for pages); the first one's stays plain.  -> ``(decode, passes)``, loaded."""
+    preparation of its decode step asks for pages); the first one's stays plain.  ``decode_keeps``: the steps the
+    first one records (default: every step).  -> ``(decode, passes)``, loaded."""
     from model_samples import Session, TextIO
 
     model = _tiny_model() if model is None else model
     text = TextIO.synthetic(model.geometry.vocab)
     common = dict(sequences=sequences, stack="reference", device="cpu", capacity=capacity)
-    decode = Session(model, text, **common)
+    decode = Session(model, text, record_steps=decode_keeps, **common)
     passes = Session(model, text, share=decode, prefill=ROUTE, **common, **more)
     if paged:
         with _a_block_asks_for_a_page():
@@ -563,7 +564,8 @@ def test_the_lines_of_the_cross_route_check():
         "  history           the three history taps of every sequence byte-identical    PASS",
         "  attention cache   the rows of positions 0 to 69 of 1 attention layer, and every row behind them, byte-identical    PASS",
         "  last rows         the final-norm row of every sequence byte-identical    PASS",
-        "  first new token   the ids behind the prompt and their logits byte-identical    PASS",
+        "  first new token   the ids behind the prompt and the row of each of its 1 part (the ids of its last token, the ids behind it, their logits) "
+        "byte-identical    PASS",
     ]
     assert (passes.state.position, decode.state.position, passes.record.count, decode.record.count, passes.prompt_record.count) == (0, 0, 0, 0, 0)
     assert passes.prompt_record.prompt is None and passes.prompt_record.parts == [] and passes.prompt_record.calls == []
@@ -572,7 +574,7 @@ def test_the_lines_of_the_cross_route_check():
     checks = tie_out.prompt_checks(passes, decode, _prompts(16, 129))
     assert checks.ok and checks.judged == 7 and "fed as 2 x 64 tokens + 1 decode step; 3 layers)" in checks.lines[0]
     assert list(_verdicts(checks)) == ["parts", "position", "recurrent state", "history", "attention cache", "last rows", "first new token"]
-    assert set(_verdicts(checks).values()) == {"PASS"}
+    assert set(_verdicts(checks).values()) == {"PASS"} and "the row of each of its 3 parts (" in _line(checks, "first new token")
     # two sessions of one route, and sessions that do not share a load
     other, _ = _pair(16, 140)
     for a, b, sentence in ((decode, decode, "route prompt-pass with a session on route decode-step"), (passes, other, "on one load")):
@@ -580,6 +582,11 @@ def test_the_lines_of_the_cross_route_check():
             tie_out.prompt_checks(a, b, _prompts(16, 4))
     with pytest.raises(ValueError, match="route prompt-pass with a session on route decode-step"):
         tie_out.prompt_checks(passes, passes, _prompts(16, 4))
+    # a decode session whose record ends in front of the prompt's last token: the logits behind a part would be compared with nothing
+    brief, routed = _pair(2, 80, decode_keeps=8)
+    with pytest.raises(ValueError, match="record_steps"):
+        tie_out.prompt_checks(routed, brief, _prompts(2, 70))
+    assert routed.state.position == brief.state.position == 0, "refused in front of the first call"
 
 
 # ---------------------------------------------------------------------- wrong loops
@@ -638,6 +645,100 @@ def test_a_wrong_pass_fails_the_line_that_sees_it(monkeypatch, defect):
     assert not checks.ok and verdicts[failing] == "FAIL", checks.text()
     assert [name for name, verdict in verdicts.items() if verdict == "FAIL"] == [failing], checks.text()
     assert all(verdict == "PASS" for name, verdict in verdicts.items() if name != failing), checks.text()
+
+
+def test_a_wrong_pass_in_front_of_the_last_part_fails_the_first_new_token(monkeypatch):
+    """Sixteen sequences of 65 tokens are one pass and one decode step, so behind the prompt the final-norm rows, the kept ids
+    and the first new token are the decode step's.  The comparison holds the row of EVERY part against the decode
+    steps' record: a pass that hands back the logits of another row, or ids it did not choose, fails ``first new
+    token`` at its part -- the only line that sees it -- although everything behind the prompt is right."""
+    from model_samples import tie_out
+    from model_samples.qwen_dense import QwenDense
+
+    decode, passes = _pair(16, 70)
+    prompts = _prompts(16, 65)
+    prompt_pass = QwenDense.prompt_pass
+
+    def other_logits(self, call, weights, state, ids, tokens):
+        next_ids, logits = prompt_pass(self, call, weights, state, ids, tokens)
+        return next_ids, logits.roll(1, dims=0)  # the logits of the sequence beside it
+
+    def other_ids(self, call, weights, state, ids, tokens):
+        next_ids, logits = prompt_pass(self, call, weights, state, ids, tokens)
+        return next_ids + 1, logits  # ids the head did not choose
+
+    for wrong, where in ((other_logits, "the logits behind part 0 (positions 0 to 63)"), (other_ids, "the ids behind part 0 (positions 0 to 63)")):
+        monkeypatch.setattr(QwenDense, "prompt_pass", wrong)
+        checks = tie_out.prompt_checks(passes, decode, prompts)
+        verdicts = _verdicts(checks)
+        assert not checks.ok and [name for name, verdict in verdicts.items() if verdict == "FAIL"] == ["first new token"], checks.text()
+        assert _line(checks, "first new token").endswith(f"differ at {where}    FAIL"), checks.text()
+    monkeypatch.setattr(QwenDense, "prompt_pass", prompt_pass)
+    assert tie_out.prompt_checks(passes, decode, prompts).ok
+
+
+def test_the_byte_lines_are_reported_and_hold_finite_values_where_the_decode_steps_run_on_kernels(monkeypatch):
+    """Where the two sessions are not both on the reference stack no band is declared for the distance between a pass and
+    decode steps on kernels: a byte line is ``REPORTED`` there with its largest distance, never ``PASS`` -- equal bytes
+    included -- and it holds finite values alone.  A value that is not finite fails its line: in the recurrent state,
+    in the cache rows, in the final-norm rows, and in a tensor behind one whose distance is finite.  (Two sessions of
+    the reference stack stand in for a provider stack: the name the comparison holds for the reference stack is
+    changed for the call.)"""
+    from model_samples import tie_out
+    from model_samples.qwen_dense import QwenDense
+
+    decode, passes = _pair(2, 80)
+    prompts = _prompts(2, 70)
+    byte_lines = ["recurrent state", "history", "attention cache", "last rows", "first new token"]
+    monkeypatch.setattr(tie_out, "REFERENCE", "a stack whose decode steps run on kernels")
+    checks = tie_out.prompt_checks(passes, decode, prompts)
+    verdicts = _verdicts(checks)
+    assert checks.ok and checks.judged == 2 and (verdicts["parts"], verdicts["position"]) == ("PASS", "PASS"), checks.text()
+    assert [verdicts[name] for name in byte_lines] == ["REPORTED"] * 5, "a line that cannot fail on a finite value never prints PASS"
+    assert all("byte-identical (not gated: the decode steps run on kernels)" in _line(checks, name) for name in byte_lines)
+
+    prompt_pass = QwenDense.prompt_pass
+
+    def planted(spoil):
+        def wrong(self, call, weights, state, ids, tokens):
+            out = prompt_pass(self, call, weights, state, ids, tokens)
+            spoil(state)
+            return out
+
+        monkeypatch.setattr(QwenDense, "prompt_pass", wrong)
+        made = tie_out.prompt_checks(passes, decode, prompts)
+        monkeypatch.setattr(QwenDense, "prompt_pass", prompt_pass)
+        return made, _verdicts(made)
+
+    def a_little_off(state):
+        state.pass_hidden.add_(0.25)
+
+    def nan_in_the_state(state):
+        state.layers[0].state[1, 0, 0, 0] = float("nan")
+
+    def nan_in_the_cache(state):
+        state.layers[1].k[0, 0, 5, 0] = float("nan")
+
+    def infinite_last_row(state):
+        state.pass_hidden[1, 3] = float("inf")
+
+    def nan_behind_a_finite_distance(state):  # layer 0 differs by a finite distance, layer 2 holds the NaN: a running maximum keeps the first
+        state.layers[0].state[1, 0, 0, 0] += 0.5
+        state.layers[2].state[1, 0, 0, 0] = float("nan")
+
+    made, verdicts = planted(a_little_off)
+    assert made.ok and [name for name in byte_lines if "differ" in _line(made, name)] == ["last rows"] and verdicts["last rows"] == "REPORTED", made.text()
+    distance = _line(made, "last rows").split("differ (largest distance ", 1)[1].split("; the decode steps run on kernels)    REPORTED")[0]
+    assert 0.2 < float(distance) < 0.3, "the largest distance of the line, printed"
+    for spoil, failing, where in (
+        (nan_in_the_state, "recurrent state", "at layer 0"),
+        (nan_in_the_cache, "attention cache", "at layer 1"),
+        (infinite_last_row, "last rows", ""),
+        (nan_behind_a_finite_distance, "recurrent state", "at layer 2"),
+    ):
+        made, verdicts = planted(spoil)
+        assert not made.ok and [name for name, verdict in verdicts.items() if verdict == "FAIL"] == [failing], made.text()
+        assert f"hold a value that is not finite{' ' + where if where else ''}    FAIL" in _line(made, failing), made.text()
 
 
 def test_a_chunk_border_off_by_one_fails_the_parts_line(monkeypatch):
