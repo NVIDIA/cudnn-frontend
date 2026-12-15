@@ -4474,15 +4474,16 @@ SM103 and SM107 execution remains unverified.
 ### Mamba-2 uncut adjoint summary operand stages — B200, 2026-12-15
 
 The seeded and unseeded BF16 tests compare the uncut one-wave pipeline with
-the compact schedule using 144 work items. They check every FP32 state
-gradient byte and compare a subset of the gradient with an independent
-FP64 recurrence. The same CUDA Graph replays shifted, empty, and restored
-extents. Each of the two cases passed 3,000 warm and 3,000 poisoned launches
-with three stage refills in each launch. The unsafe positive control failed
-all 200 launches.
+the compact schedule. They use 144 CTAs across 144 whole items or 72 items
+with two independent key-row tiles per item. They check every FP32 state
+gradient byte and compare a subset of the gradient with an independent FP64
+recurrence. The same CUDA Graph replays shifted, empty, and restored extents.
+Each case passed 3,000 warm and 3,000 poisoned launches with three stage
+refills in each launch. The unsafe positive control failed all 200 launches.
 
-The two cases passed on B200 SM100 with cuDNN 9.28, Frontend 1.36.0,
-CUDA 13.5, PyTorch `2.15.0a0+fd23299d96.nv26.11`, and CuTe DSL 4.8.0.
+The cases passed on B200 SM100 with cuDNN 9.28, Frontend 1.36.0, CUDA 13.5,
+PyTorch `2.15.0a0+fd23299d96.nv26.11`, and CuTe DSL 4.8.0. The two
+split-key cases also passed with `CUDNN_FRONTEND_DISABLE_PDL=1`.
 
 ```bash
 python -m pytest -m L0 -q -rs \

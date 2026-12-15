@@ -712,9 +712,10 @@ for replay, batch-invariance, and stress-test results.
   disjoint output storage. These optimizations have SM100 replay coverage with
   `batch_invariant=False`. Replay on SM103 and SM107 is unverified.
   The uncut BF16 Mamba-2 adjoint summary can overlap Q and dO transfers
-  for one-wave SM100 launches. The FP32 state gradient matches the compact
-  schedule byte for byte with and without a seed, including shifted and empty
-  extents rebound inside a CUDA Graph.
+  for one-wave SM100 launches. When both key-row tiles per item fit in one
+  wave, each CTA owns a distinct half of the FP32 state gradient. Both
+  schedules match the compact schedule byte for byte with and without a seed,
+  including shifted and empty extents rebound inside a CUDA Graph.
   KDA's packed workspace uses a shape-only bound on the number of piece slots;
   it preserves the per-sequence split rule and arithmetic. Compact-workspace
   output, gradient and CP-summary byte parity is additionally checked on SM103

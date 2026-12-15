@@ -2372,6 +2372,9 @@ def build_summary_backward(
         and transition is None
         and compute_capability(int(device)) == (10, 0)
     )
+    # The two CTAs write disjoint key rows. Keep both tiles of every item
+    # in the initial wave so both can consume the same ordered work table.
+    key_tiles = 2 if pipeline_qdo and 2 * int(work_items.shape[0]) <= int(num_sm) else 1
     disk_key = (
         str(q.dtype),
         str(gate.dtype),
@@ -2389,6 +2392,7 @@ def build_summary_backward(
         str(transition.dtype) if transition is not None else "none",
         item_limit_word is not None,
         pipeline_qdo,
+        key_tiles,
         (
             (int(tail.unit_chunks), int(tail_chain_rows), *(str(buffer.dtype) if buffer is not None else None for buffer in tail_buffers))
             if tail is not None
@@ -2408,6 +2412,7 @@ def build_summary_backward(
             d_k=DK,
             d_v=DV,
             pipeline_qdo=pipeline_qdo,
+            key_tiles=key_tiles,
         )
         work_items_placeholder = from_dlpack(work_items, assumed_align=16)
         work_items_placeholder.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1), divisibility=1)

@@ -142,7 +142,8 @@ def test_mamba2_private_prefill_warm_stress():
 
 
 @pytest.mark.parametrize("seeded", [False, True], ids=["zero", "seeded"])
-def test_mamba2_adjoint_summary_operand_pipeline(seeded, monkeypatch):
+@pytest.mark.parametrize("key_tiles", [1, 2], ids=["single-key-tile", "split-key-rows"])
+def test_mamba2_adjoint_summary_operand_pipeline(seeded, key_tiles, monkeypatch):
     from cudnn.frost.compiled_cache import compile_cached
     from cudnn.frost.device import compute_capability, current_device, multiprocessor_count
     from cudnn.linear_attention.frost.common.host import tensormap_workspace_bytes
@@ -152,11 +153,13 @@ def test_mamba2_adjoint_summary_operand_pipeline(seeded, monkeypatch):
     from warm_stress import StressCase, assert_warm_stress
 
     device = current_device()
-    batch, length, heads, groups = 9, 641, 16, 2
+    batch, heads = (9, 16) if key_tiles == 1 else (4, 18)
+    length, groups = 641, 2
     tiles = batch * heads
+    blocks = tiles * key_tiles
     num_sm = multiprocessor_count(device)
-    if compute_capability(device) != (10, 0) or num_sm < tiles:
-        pytest.skip("two-stage BF16 adjoint test requires a 144-item Blackwell SM100 wave")
+    if compute_capability(device) != (10, 0) or num_sm < blocks:
+        pytest.skip("two-stage BF16 adjoint test requires a 144-CTA Blackwell SM100 wave")
     rng = torch.Generator(device="cuda").manual_seed(42517)
     tokens = batch * length
     q = torch.randn((tokens, groups, 128), device="cuda", dtype=torch.bfloat16, generator=rng) / 8
@@ -175,7 +178,7 @@ def test_mamba2_adjoint_summary_operand_pipeline(seeded, monkeypatch):
 
     def observe_cfg(*args, **kwargs):
         config = build_cfg(*args, **kwargs)
-        choices.append(config.pipeline_qdo)
+        choices.append((config.pipeline_qdo, config.key_tiles))
         return config
 
     monkeypatch.setattr(kernel, "build_cfg", observe_cfg)
@@ -213,8 +216,8 @@ def test_mamba2_adjoint_summary_operand_pipeline(seeded, monkeypatch):
     try:
         with torch.cuda.stream(stream):
             reference, want = make_launch(tiles - 1)
-            execute, got = make_launch(num_sm)
-            assert choices == [False, True]
+            execute, got = make_launch(blocks)
+            assert choices == [(False, 1), (True, key_tiles)]
             reference()
             execute()
             with torch.cuda.graph(graph, stream=stream):
@@ -225,7 +228,7 @@ def test_mamba2_adjoint_summary_operand_pipeline(seeded, monkeypatch):
             if seed is not None:
                 expected += seed[0, 0, :4].double() * log_prefix[-1].exp()
             assert_rms_close("adjoint summary FP64", want[0, 0, :4], expected, BWD_TOL[q.dtype])
-            assert_warm_stress(StressCase("Mamba-2 adjoint Q/dO stage reuse", graph.replay, {"d_initial_state": got}, tiles, 3, {"d_initial_state": want}))
+            assert_warm_stress(StressCase("Mamba-2 adjoint Q/dO stage reuse", graph.replay, {"d_initial_state": got}, blocks, 3, {"d_initial_state": want}))
 
             ragged = regular.clone()
             ragged[0] += 13
