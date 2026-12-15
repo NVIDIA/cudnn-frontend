@@ -22,8 +22,16 @@ def persistent_arch():
 
 @pytest.fixture
 def dense_arch():
+    from cudnn.causal_conv1d_se.dense import DENSE_CAPABILITIES
+
+    if torch.cuda.get_device_capability() not in DENSE_CAPABILITIES:
+        pytest.skip("the public dense SE adapter is qualified on SM80/86/89/90/100/103/107/120")
+
+
+@pytest.fixture
+def dense_persistent_arch():
     if torch.cuda.get_device_capability() not in ((10, 3), (10, 7)):
-        pytest.skip("the public dense SE adapter is qualified on SM103/SM107")
+        pytest.skip("the dense persistent SE backward is qualified on SM103/SM107")
 
 
 def _inputs(lengths, channels, bias=True):
@@ -138,14 +146,16 @@ def test_public_dense_gradients_and_dispatch(dense_shape):
     batch, tokens, channels = dense_shape
     args = _inputs([tokens] * batch, channels)
     assert _persistent_shape(dense_shape, (10, 3)) == (tokens == 8192)
+    # Only the persistent route repeats bit for bit; elsewhere this shape runs the tiled kernels.
+    persistent = _persistent_shape(dense_shape, torch.cuda.get_device_capability())
     enabled = torch.are_deterministic_algorithms_enabled()
     warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
-    if tokens == 8192:
+    if persistent:
         torch.use_deterministic_algorithms(True)
     try:
         actual = _public(args, dense_shape)
         _reference_check(actual, args, [tokens] * batch)
-        if tokens == 8192:
+        if persistent:
             for _ in range(3):
                 assert_bitwise(actual, _public(args, dense_shape), "dense persistent replay")
     finally:
@@ -168,7 +178,7 @@ def test_dense_tiled_deterministic_mode_declines():
 @pytest.mark.parametrize("mode", ["packed", "dense"])
 def test_persistent_warm_stress(mode, request):
     if mode == "dense":
-        request.getfixturevalue("dense_arch")
+        request.getfixturevalue("dense_persistent_arch")
     from cudnn.causal_conv1d_se.packed import _compiled, _backward_schedule
     from cuda.bindings import driver as cuda
     from warm_stress import StressCase, assert_warm_stress
@@ -293,7 +303,7 @@ def test_tiled_staging_warm_stress(width, channels, dtype, silu):
     assert_warm_stress(case, warm=3000, poisoned=3000)
 
 
-@pytest.mark.usefixtures("dense_arch")
+@pytest.mark.usefixtures("dense_persistent_arch")
 def test_dense_signed_zero_tail_matches_parent(monkeypatch):
     """Preserve the parent's zero sign after padded-tail arithmetic."""
     from cudnn.causal_conv1d_se import dense

@@ -137,15 +137,13 @@ def run_case(case):
         function = launch_bwd if backward else launch_fwd
         tensors = [x, w, bias] + ([dy, dz] if backward else []) + list(candidate.values())
         binding = ("causal_conv1d_nwh_" if nwh else "causal_conv1d_") + case["direction"]
+        # The public SE route launches with these same choices.
+        from cudnn.causal_conv1d_se.dense import backward_rows, forward_schedule
+
         if backward:
-            constants = [K, case["silu"], nwh, 32 if nwh else 4]
+            constants = [K, case["silu"], nwh, backward_rows(nwh)]
         else:
-            if nwh:
-                vector = 1 if dtype == torch.float64 or K >= 64 else (4 if D % 4 == 0 and (D > 768 or B * D * L > 10_000_000) else (2 if D % 2 == 0 else 1))
-                tile = 4 if K >= 32 else (16 if dtype == torch.float32 and B * D * L >= 8_000_000 else (32 if B * D * L >= 32_000_000 else 8))
-            else:
-                tile, vector = 8, 8 if L % 8 == 0 and dtype != torch.float64 else 1
-            constants = [K, case["silu"], nwh, tile, vector, nwh and vector > 1 and torch.cuda.get_device_capability()[0] >= 10]
+            constants = [K, case["silu"], nwh, *forward_schedule(tuple(x.shape), dtype, K, nwh, torch.cuda.get_device_capability())]
     compiled = cute.compile(function, *(from_dlpack(t, assumed_align=16) for t in tensors), stream, *constants, options="--enable-tvm-ffi")
 
     def backend_run():

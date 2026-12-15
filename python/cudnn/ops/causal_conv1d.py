@@ -855,8 +855,10 @@ def causal_conv1d(
 
     ``backend="se"`` selects the CuTe DSL SE implementation. Packed calls
     support matching FP16/BF16/FP32 parameters, widths 2 through 8, identity or
-    SiLU, and optional initial/final history. See the API guide for dense
-    restrictions and the SM103 persistent backward schedule.
+    SiLU, and optional initial/final history. Dense calls support matching
+    FP16/BF16/FP32/FP64 parameters, identity or SiLU, and widths 2 through 128
+    with channel-last storage or 2 through 256 otherwise. See the API guide for
+    the admitted GPUs and the SM103 persistent backward schedule.
 
     ``backend="cake"`` opts into deterministic Cake training kernels on
     SM100a/SM103a/SM107a with CUDA 13.4+. This route requires native channel-last
@@ -1446,6 +1448,8 @@ def b2b_causal_conv1d(
     weights_proj: Tensor,
     weights_mixer: Tensor,
     skip_bias: Tensor,
+    *,
+    backend: str = "auto",
 ) -> Tensor:
     r"""Fused back-to-back causal conv1d: projection conv, gating, mixer conv, and post-gating.
 
@@ -1467,10 +1471,18 @@ def b2b_causal_conv1d(
         weights_mixer (torch.Tensor): Mixer filter ``(dim, kernel_size_mixer)``.
             ``kernel_size_mixer`` must be between 2 and 256, inclusive.
         skip_bias (torch.Tensor): Skip-connection bias ``(dim,)``.
+        backend (str): ``"auto"`` (default) runs the cuDNN library kernel;
+            ``"se"`` runs the CuTe DSL SE kernel.
 
     Returns:
         torch.Tensor: ``y_gated`` of shape ``(batch, dim, seq_len)`` — the
         post-gated final output of the fused Hyena-SE block.
     """
+    if backend not in ("auto", "se"):
+        raise ValueError("backend must be 'auto' or 'se'")
+    if backend == "se":
+        from cudnn.causal_conv1d_se.b2b import b2b_causal_conv1d as se_b2b_causal_conv1d
+
+        return se_b2b_causal_conv1d(x, weights_proj, weights_mixer, skip_bias)
     _, y_gated = torch.ops.cudnn.b2b_causal_conv1d_fwd_primitive(x, weights_proj, weights_mixer, skip_bias)
     return y_gated
