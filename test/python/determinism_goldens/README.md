@@ -43,6 +43,24 @@ cases are host checks of the typed declines. No golden is recorded for this entr
 The runs loaded this change's Python sources over the compiled 1.35.0 package. Not covered: the backward
 (unsupported), a sequence past 8192 tokens.
 
+### SDPA backward with a runtime (pass-by-value) attn_scale (2026-12-14 PT)
+
+`sdpa/frost/test_sdpa_bwd_dsl_sm120.py::test_sdpa_bwd_dsl_sm120_runtime_scale_matches_static` runs the deterministic fused
+SM120 backward (FP16, B=2, H=4, S=384, D64, causal and padding) with `attn_scale` bound as a pass-by-value FP32 tensor.
+At `+1/sqrt(D)` and `-0.75/sqrt(D)`, dQ, dK and dV bytes equal those of the plan built with the same constant scale. At 0
+they match the FP32 reference. `sdpa/frost/test_sdpa_bwd_mxfp8_runtime_scale.py::test_runtime_attn_scale_on_the_kernel_pair_is_positive_only`
+checks the same byte equality for a positive runtime scale on the D128 and D192 MXFP8 kernel pair, which refuses `-s` and
+0 at execute. `sdpa/frost/test_sdpa_runtime_attn_scale.py::test_runtime_scale_changes_between_executes` changes the scale
+between executes of one plan on one row per backward family and checks each result against the reference.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| RTX PRO 6000 Blackwell Server Edition (SM120) | cuDNN 9.30.0.26, CuTe DSL 4.8.0 | `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 pytest -m L0 -n 6` over the 42 backward test files | 3635 passed, 1300 skipped |
+| B200 (SM100) | cuDNN 9.30.0.26, CuTe DSL 4.8.0 | `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 pytest -m L0 -n 6` over 39 backward test files (without the three SM120 files) | 3990 passed, 691 skipped |
+
+Not covered: batch isolation under a runtime scale, goldens, SM121, and the opt-in `sdpa_bwd_sm100_d128_mxfp8`, which
+declines a runtime scale.
+
 ### SM120 FP16/BF16 fused backward with a negative attn_scale (2026-12-14 PT)
 
 `sdpa/frost/test_sdpa_bwd_dsl_sm120.py::test_sdpa_bwd_dsl_sm120_deterministic_bitwise` runs `pygraph.sdpa_backward` with

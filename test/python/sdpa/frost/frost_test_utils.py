@@ -455,6 +455,16 @@ def check_decode_q_rows(host, sq):
         raise ValueError(f"decode Q rows exceed the compiled {namespace['N_Q']}-row tile")
 
 
+def uncached_compile(monkeypatch):
+    """Compile every template kernel afresh for the rest of the test, with the compiled cache and the in-process memo off:
+    ``mod.compile`` then returns the DSL's in-process callable instead of a reloaded export."""
+    from cudnn.frost import template_loader
+
+    monkeypatch.setenv("CUDNN_FRONTEND_DISABLE_COMPILED_CACHE", "1")
+    monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "0")
+    monkeypatch.setattr(template_loader, "_MODULES", {})
+
+
 def launch_f16(
     fn,
     q,
@@ -475,12 +485,16 @@ def launch_f16(
     block_table_v_tensor=None,
     page_size=0,
     stream=None,
-    host=None,
+    host,
 ):
     """Drive an EXPLICIT_ABI f16 host from BSHD torch tensors: the same operand
     list the old tensor entry took, translated to pointers plus (batch, seq, head) strides.
     Dense (padded) only — THD goes through the adapter. Direct tests must honor the
-    compiled head packing and decode tile; production validates these in the binder."""
+    compiled head packing and decode tile; production validates these in the binder.
+
+    ``host`` is the template module's ``_host``: its signature names the ABI slots this
+    passes. ``fn``'s may not -- with the compiled cache off, ``fn`` is the DSL's in-process
+    callable, whose signature is ``(*args, **kwargs)``."""
     import inspect
 
     import cutlass
@@ -494,12 +508,11 @@ def launch_f16(
 
     paged = block_table_tensor is not None
     b, h, kh, sq, skv, _ = problem_size
-    if host is not None:
-        namespace = inspect.unwrap(host).__globals__
-        cfg = namespace["CFG"]
-        if cfg.PACK_GQA and h != kh * cfg.QH_PER_KH:
-            raise ValueError(f"PACK_GQA requires H_q == H_kv * {cfg.QH_PER_KH}; got H_q={h}, H_kv={kh}")
-        check_decode_q_rows(host, sq)
+    namespace = inspect.unwrap(host).__globals__
+    cfg = namespace["CFG"]
+    if cfg.PACK_GQA and h != kh * cfg.QH_PER_KH:
+        raise ValueError(f"PACK_GQA requires H_q == H_kv * {cfg.QH_PER_KH}; got H_q={h}, H_kv={kh}")
+    check_decode_q_rows(host, sq)
     if paged:
         skv, n_pages = block_table_tensor.shape[1] * page_size, k.shape[0]
         k_st, v_st = (k.stride(0), k.stride(1), k.stride(2)), (v.stride(0), v.stride(1), v.stride(2))
@@ -569,7 +582,7 @@ def launch_f16(
         final_o_strides=(0, 0, 0),
         final_lse_strides=(0, 0, 0),
     )
-    params = set(inspect.signature(host if host is not None else fn).parameters)
+    params = set(inspect.signature(host).parameters)
     fn(**{name: value for name, value in kw.items() if name in params}, stream=stream)
 
 
