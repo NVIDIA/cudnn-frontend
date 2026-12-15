@@ -245,6 +245,75 @@ def test_packed_strides_and_partial_output_gradients(dtype, strided_tokens, loss
         torch.testing.assert_close(actual, target.to(dtype), atol=atol, rtol=rtol)
 
 
+def _record_backward_gradients(monkeypatch):
+    """Record the token gradient each packed backward launch hands to its kernel."""
+    from cudnn.causal_conv1d_se import packed
+
+    launch, gradients = packed._launch, []
+
+    def spy(direction, tensors, width, silu):
+        if direction == "backward":
+            gradients.append(tensors[5])
+        launch(direction, tensors, width, silu)
+
+    monkeypatch.setattr(packed, "_launch", spy)
+    return gradients
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("layout", ["broadcast", "column-major", "misaligned", "one-row"])
+def test_packed_backward_copies_foreign_gradient_layouts(monkeypatch, dtype, layout):
+    """With contiguous tokens, the gradient's layout changes neither the kernel contract nor any gradient bit."""
+    _dsl()
+    from cudnn.causal_conv1d_se.packed import packed_causal_conv1d
+
+    torch.manual_seed(913)
+    hidden, width = 24, 4
+    lengths = [1] if layout == "one-row" else [0, 1, 5, 0, 129, 257]
+    total = sum(lengths)
+    x = torch.randn(total, hidden, device="cuda", dtype=dtype, requires_grad=True)
+    weight = torch.randn(hidden, width, device="cuda", dtype=dtype, requires_grad=True)
+    bias = torch.randn(hidden, device="cuda", dtype=dtype, requires_grad=True)
+    cu = torch.tensor([0] + list(torch.tensor(lengths).cumsum(0).tolist()), device="cuda", dtype=torch.int32)
+    if layout == "broadcast":
+        dy = torch.full((), 0.75, device="cuda", dtype=dtype).expand(total, hidden)
+    elif layout == "misaligned":
+        dy = torch.randn(total * hidden + 1, device="cuda", dtype=dtype)[1:].view(total, hidden)
+    else:
+        # A one-row transpose is contiguous, yet its strides are not the row-major ones.
+        dy = torch.randn(hidden, total, device="cuda", dtype=dtype).T
+    assert dy.stride() != (hidden, 1) or dy.data_ptr() % 16
+    launched = _record_backward_gradients(monkeypatch)
+    y, _ = packed_causal_conv1d(x, weight, cu, bias, silu=True)
+    got = torch.autograd.grad(y, (x, weight, bias), dy, retain_graph=True)
+    want = torch.autograd.grad(y, (x, weight, bias), dy.clone(memory_format=torch.contiguous_format))
+    assert [(g.stride(), g.data_ptr() % 16) for g in launched] == [((hidden, 1), 0)] * 2
+    for actual, expected in zip(got, want):
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+def test_packed_backward_keeps_gradient_layout_for_strided_tokens(monkeypatch):
+    """Strided tokens stay on the runtime-stride kernels, which read a column-major gradient in place."""
+    _dsl()
+    from cudnn.causal_conv1d_se.packed import packed_causal_conv1d
+
+    torch.manual_seed(914)
+    hidden, width, lengths = 24, 4, [0, 1, 5, 0, 129, 257]
+    total = sum(lengths)
+    x = torch.randn(total, hidden * 2, device="cuda", dtype=torch.bfloat16)[:, ::2].requires_grad_()
+    weight = torch.randn(hidden, width, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    cu = torch.tensor([0] + list(torch.tensor(lengths).cumsum(0).tolist()), device="cuda", dtype=torch.int32)
+    dy = torch.randn(hidden, total, device="cuda", dtype=torch.bfloat16).T
+    launched = _record_backward_gradients(monkeypatch)
+    y, _ = packed_causal_conv1d(x, weight, cu, silu=True)
+    dx, dw = torch.autograd.grad(y, (x, weight), dy)
+    assert [(g.stride(), g.data_ptr()) for g in launched] == [(dy.stride(), dy.data_ptr())]
+    xx, ww = (t.detach().double().requires_grad_() for t in (x, weight))
+    expected_y, _ = reference(xx, ww, None, None, lengths, True)
+    for actual, target in zip((dx, dw), torch.autograd.grad(expected_y, (xx, ww), dy.double())):
+        torch.testing.assert_close(actual, target.to(torch.bfloat16), atol=0.03, rtol=0.02)
+
+
 def test_packed_history_only_gradient_ignores_nonfinite_filter():
     """A history-only loss has no mathematical dependency on filter or bias."""
     _dsl()

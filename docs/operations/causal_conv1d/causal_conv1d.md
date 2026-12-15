@@ -180,6 +180,11 @@ Broadcast output gradients are materialized at the allocating
 autograd boundary. Dense initial/final history is not supported by this route;
 use an equivalent packed call when history is needed.
 
+Packed backward with contiguous tokens copies a broadcast, column-major, or
+misaligned output gradient into row-major storage once, so the gradient's layout
+changes neither the schedule nor the gradient bits. Strided tokens read the
+gradient in place.
+
 For contiguous BF16, width-four SiLU packed backward on SM100/SM103/SM107, the persistent
 schedule is selected at 8192 or more tokens and 768 or 2048 channels, with no
 state gradients. Other cases retain the tiled schedules. On SM103/SM107, dense
