@@ -838,6 +838,81 @@ not cleared. Under dense, non-overflow routing every active
 `[T, max_tokens_per_rank)` stay unspecified and must not be returned or
 consumed.
 
+### Shared-expert forward
+
+All ranks in a Rubin SM107 group call `prepare_training(enable_shared_expert=True)`
+with the same configuration. The dual-output path was tested with public CuTe DSL
+4.8.1 for CUDA 13 on single-node EP4. EP32 qualification is pending on
+eight four-GPU nodes with direct NVLink peer access between all ranks. Shared forward uses MXFP8
+compute, BF16 combine and contiguous native weights. The hidden size must be
+divisible by 256. Each rank provides one shared expert with the same hidden
+and intermediate dimensions as its routed experts. Shared forward can be
+prepared independently of training backward. Backward and WGrad are
+unavailable on a shared-forward instance.
+
+The default uses eight token-back warps per communication CTA.
+Set `training_forward_tuning=MoeEpTuningConfig(shared_expert_token_back_warps=2)`
+or use `4` or `8` to select the count explicitly. All EP ranks must
+request the same tuning. Use the default values for the other forward fields.
+
+Pack the shared expert with the module-level `cudnn.moe_ep.pack_forward_weights`
+using single-expert source weights and staging. Use the regular per-instance
+packer for routed weights. Allocate the saved tensors and local BF16 output from the specifications
+returned by `prepare_training`. This example takes a prequantized MXFP8
+activation. Use the logical E8M0 scale columns only, excluding any transport
+padding. The rank-two blocked input uses 128-row tiles with groups of four
+scale columns. Its storage shape is `[round_up(T_max, 128), H / 32]`.
+The query returns shape, stride, dtype and byte alignment. The example
+explicitly packs the scales on the GPU. A producer that already writes
+these blocked bytes can supply its buffer directly.
+
+```python
+requirements = op.prepare_training(enable_shared_expert=True)
+buffers = op.training_symmetric_buffers()
+shape, stride, dtype, alignment = op.training_shared_activation_scale_spec()
+rows, cols = shape
+device = buffers["output"].device
+blocked = torch.empty_strided(shape, stride, dtype=dtype, device=device)
+assert blocked.data_ptr() % alignment == 0
+plain = torch.zeros(shape, dtype=torch.uint8, device=device)
+plain[:activation.scale.shape[0]].copy_(activation.scale.view(torch.uint8))
+tiles = blocked.view(torch.uint8).view(rows // 128, cols // 4, 32, 4, 4)
+tiles.permute(0, 3, 2, 1, 4).copy_(plain.view(rows // 128, 4, 32, cols // 4, 4))
+saved = {
+    name: torch.empty_strided(shape, stride, dtype=dtype, device=device)
+    for name, (shape, stride, dtype, _) in requirements.items()
+    if name != "output"
+}
+out = MoeEpTrainingForwardOutputs(output=buffers["output"], **saved)
+y = op.training_forward(
+    activation, topk_idx, topk_weights, weights=routed_weights,
+    shared_weights=shared_weights, shared_activation_scale=blocked, out=out,
+)
+shared = out.shared_output[:y.shape[0]]
+```
+
+The returned view `y` contains only the routed BF16 rows. The next call
+can overwrite it. The caller owns `out.shared_output`, which contains the
+unweighted local shared FC2 result. Only the first T rows are valid.
+To combine the branches explicitly, `torch.add(y, shared, out=y)` launches
+an extra GPU operation and overwrites the routed result.
+
+Supply matching blocked scales on every call, including zero-token ranks.
+For BF16 or FP32 inputs, the producer must match the MXFP8 quantization of
+the staged input. Prefer prequantized input when both layouts come from
+the same producer. Shape checks cannot verify the scale values or byte order.
+Update scales at the captured address whenever inputs change. Include any
+per-step scale packing and addition in end-to-end timings. Normal routed
+staging, routing, reduction and metadata operations still run.
+
+`shared_fc1_preact` stores BF16 preactivation.
+`shared_fc1_a` stores the E4M3 column-requantized input with unit token stride,
+and `shared_fc1_sfa` stores the associated E8M0 scales in blocked order.
+The caller owns these destinations and can use a separate bundle per
+microbatch. If routes are dropped on overflow, they contribute zero and the
+shared expert still processes each active local token. Warm each input shape
+before Graph capture and keep the capture's shapes and buffer addresses stable.
+
 ### CUDA Graph capture
 
 1. Collectively call `prepare_training`.

@@ -78,6 +78,8 @@ SM120 BSA backward is unsupported.
 `MoeEp` (expert-parallel MoE, `cudnn.MoeEp`) has an inference entry (`__call__`)
 and stateless training entries (`training_forward`, `training_backward`,
 `training_wgrad`).
+Shared-expert forward uses the opt-in `enable_shared_expert` preparation mode.
+See the [Rubin replay coverage](../../test/python/determinism_goldens/README.md#rubin-shared-expert-forward-abi-probe).
 The required settings below apply to this table. The `pygraph.custom_reduction`
 rows describe only the named reducer bodies and consumed graph outputs, not
 arbitrary user callbacks.
@@ -144,6 +146,7 @@ arbitrary user callbacks.
 | `SharedExpertDecode` (shared-expert decode pair) | fprop (inference step) | BF16 in / out; FP32 accumulate | Unsupported | Supported | Supported |
 | `MoeEp.__call__` (expert-parallel MoE inference) | fprop | MXFP8 activation and weights; BF16 or MXFP8 combine; BF16 out | Unsupported | Unsupported | Unverified |
 | `MoeEp.training_forward` | fprop | MXFP8 compute; BF16 or MXFP8 combine; BF16 out | Unsupported | SM100: Unverified; SM103: Unsupported | Unverified |
+| `MoeEp.training_forward` with `enable_shared_expert=True` | fprop | MXFP8 compute; BF16 combine and output | Unsupported | Unsupported | Rubin EP4 passed 20 fixed-input byte replays for both outputs. EP32 replay and batch invariance remain unverified. This probe does not establish general determinism. Shared backward and WGrad are unsupported. |
 | `MoeEp.training_backward` | bprop | MXFP8 compute; FP32 dprob | Unsupported | SM100: Unverified; SM103: Unsupported | Unverified, including standalone combine with rank input deduplication |
 | `MoeEp.training_wgrad` | wgrad | MXFP8 operands; BF16 or FP32 dW | Unsupported | Unsupported | Unverified for the current vendored snapshot. Snapshot `b3417a8e` passed replay, expert invariance and warm stress. |
 | `MoeEp.training_backward_with_wgrad` | bprop and wgrad | MXFP8 compute, BF16 or MXFP8 combine, BF16 dW, FP32 dprob | Unsupported | Unsupported | Graph replay repeatability verified for the tested EP1/EP2/EP4 and two-node EP8 cases on DSL 4.8.0 and 4.8.1. FP32 dprob uses a numerical tolerance. Batch invariance is unverified. |

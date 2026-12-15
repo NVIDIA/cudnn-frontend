@@ -141,6 +141,8 @@ def launch_training_forward(
     *,
     weights: MoeEpNativeForwardWeights | MoeEpNativeDiscreteForwardWeights,
     out: MoeEpTrainingForwardOutputs,
+    shared_weights: MoeEpNativeForwardWeights | None = None,
+    shared_activation_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Launch one stateless forward over caller-owned outputs."""
 
@@ -156,6 +158,21 @@ def launch_training_forward(
         capacity=capacity,
         hidden=config.hidden,
     )
+    if shared_weights is not None:
+        from ..._validation import validate_training_non_aliasing
+
+        # Staging can overwrite symmetric storage even for external inputs.
+        validate_training_non_aliasing(
+            {
+                "forward_input": activation_data,
+                "forward_input_scale": activation_sf,
+                "shared_activation_scale": shared_activation_scale,
+                "out.shared_output": out.shared_output,
+                "out.shared_fc1_preact": out.shared_fc1_preact,
+                "out.shared_fc1_a": out.shared_fc1_a,
+                "out.shared_fc1_sfa": out.shared_fc1_sfa,
+            }
+        )
     _runtime_debug("training-forward.stage.begin")
     _stage_input(
         state,
@@ -213,20 +230,20 @@ def launch_training_forward(
         token_count=token_count,
     )
     _runtime_debug("training-forward.compile.begin")
-    compiled = compile_or_get(
-        prepared,
-        inputs,
-        execution.forward,
-    )
-    _runtime_debug("training-forward.compile.end")
-    _runtime_debug("training-forward.launch.begin")
-    compiled.callable(
-        **build_runtime_kwargs(
+    if shared_weights is not None:
+        from ._shared_forward import launch_shared_forward
+
+        assert shared_activation_scale is not None
+        launch_shared_forward(state, execution, inputs, shared_weights, shared_activation_scale, out)
+    else:
+        compiled = compile_or_get(
+            prepared,
             inputs,
             execution.forward,
-            weight_storage_mode=state.weight_storage_mode,
         )
-    )
+        _runtime_debug("training-forward.compile.end")
+        _runtime_debug("training-forward.launch.begin")
+        compiled.callable(**build_runtime_kwargs(inputs, execution.forward, weight_storage_mode=state.weight_storage_mode))
     _runtime_debug("training-forward.launch.end")
     _runtime_debug("training-forward.offsets.begin")
     _write_expert_offsets(

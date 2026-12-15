@@ -36,7 +36,7 @@ from ......helpers.ptx_helpers import (
     stg_e8m0_from_f32,
     stg_e8m0x8_from_f32,
 )
-from ..helpers.utils import quant_sfd_row, swiglu_act
+from ......helpers.act_quant import quant_sfd_row, swiglu_act
 from ......quant_def import CombineFormat
 from ......communication.token_protocol import TokenSrcMetadata
 from .....function_mapping import CoordinateSpace, FunctionMapping
@@ -436,7 +436,9 @@ class GluMxfp8Epilogue:
 
     _SubtileBarIdBase = 4
     # Named barrier for cross-warp sync during raw-C TMA stores.
-    _CStoreBarId = 10
+    _CStoreBarId = 13
+    # Set by the kernel: fc2_done counts per cluster token tile instead of per expert.
+    fc2_done_per_token_tile = False
 
     def _validate_tile_shape(self) -> None:
         assert self._cta_tile_m == self._epi_tile_m, (
@@ -1086,9 +1088,13 @@ class GluMxfp8Epilogue:
         acc_release: bool = True,
     ) -> None:
         """MXFP8 fc1 task-tile: TmemTranspose16x32 TMEM loading + cross-warp E8M0 exchange."""
-        real_fc1_output, _    = sched_ext.get_gmem_tensor("d",    gmem_fc1_output,    work_tile_info)
+        real_fc1_output, _    = sched_ext.get_gmem_tensor(
+            "d", gmem_fc1_output, work_tile_info, fc1_output_ring=True
+        )
         if cutlass.const_expr(self.fc1_output_dtype.width == 8):
-            real_fc1_output_sf, _ = sched_ext.get_gmem_tensor("sfd",  gmem_fc1_output_sf, work_tile_info)
+            real_fc1_output_sf, _ = sched_ext.get_gmem_tensor(
+                "sfd", gmem_fc1_output_sf, work_tile_info, fc1_output_ring=True
+            )
         else:
             real_fc1_output_sf = None
 
@@ -1107,6 +1113,13 @@ class GluMxfp8Epilogue:
 
         if cutlass.const_expr(acc_wait):
             acc_pipeline.consumer_wait(acc_consumer_state)
+        # FC1-output ring: the slot's previous block must be fully read by its FC2 tiles.
+        if cutlass.const_expr(sched_ext.fc1_ring_enabled):
+            if warp_idx == 0:
+                iket.range_push("fc1_ring_wait")
+            sched_ext.wait_fc1_ring_slot(work_tile_info, async_writer=not self._use_stg_fc1)
+            if warp_idx == 0:
+                iket.range_pop()
         if warp_idx == 0:
             iket.range_push("fc1_epi_tile")
 
@@ -2219,6 +2232,7 @@ class GluMxfp8Epilogue:
         tidx,
         token_comm_args=None,
         gmem_fc2_output_sf=None,
+        sched_ext=None,
     ) -> Fc2OutputRouter:
         """Build one data/SF router for this FC2 task tile and epilogue thread."""
         epi_tid = cutlass.Int32(
@@ -2356,6 +2370,7 @@ class GluMxfp8Epilogue:
             tidx=tidx,
             token_comm_args=token_comm_args,
             gmem_fc2_output_sf=gmem_fc2_output_sf,
+            sched_ext=sched_ext,
         )
         fc2_tma_tile_router = None
         if cutlass.const_expr(self._fc2_use_tma):
@@ -2701,6 +2716,13 @@ class GluMxfp8Epilogue:
                 + work_tile_info.tile_m_idx // cutlass.Int32(self._fc1_done_slot_m)
             )
             cur_fc2_expert_idx = work_tile_info.expert_idx
+            cur_ring_slot = sched_ext._counter_slot(work_tile_info)
+            if cutlass.const_expr(self.fc2_done_per_token_tile):
+                # Per token-tile fc2_done: the slot of this tile's cluster token block, the same
+                # indexing as fc1_ready (token_back waits per token tile instead of per expert).
+                cur_fc2_expert_idx = work_tile_info.cumulative_token_block_count + work_tile_info.tile_m_idx // cutlass.Int32(
+                    self._cluster_m
+                )
 
             work_tile_info = sched_consumer.consume_work()
 
@@ -2718,6 +2740,12 @@ class GluMxfp8Epilogue:
 
             task_tile_boundary_bar.arrive_and_wait()
 
+            if cutlass.const_expr(sched_ext.fc1_ring_enabled):
+                # Every epilogue thread is past this FC2 tile, so its MMAs (and A loads) are done.
+                if not cur_was_linear1:
+                    if tidx % (len(self._epilogue_warp_ids) * WarpThreadCount) == cutlass.Int32(0):
+                        sched_ext.signal_fc2_ring_read(cur_ring_slot)
+
             if cur_was_linear1:
                 flag_tracker = flag_tracker.accumulate(
                     work_tile_info.phase,
@@ -2730,9 +2758,10 @@ class GluMxfp8Epilogue:
                     and token_comm_args is not None
                 )
                 if cutlass.const_expr(_fire_fc2_counter):
-                    # Fence before (deferred) counter release: make the fc2
-                    # pool-output STG writes device-visible.
-                    cute.arch.fence_acq_rel_gpu()
+                    # No per-tile fence.acq_rel.gpu here: the tracker publishes with
+                    # red.release.gpu after task_tile_boundary_bar, and release is
+                    # cumulative over the warpgroup's FC2 STGs ordered before it by the
+                    # barrier (same as the fc1_done path above).
                     fc2_flag_addr = (
                         token_comm_args.fc2_done_counter.iterator + cur_fc2_expert_idx
                     ).toint()

@@ -14140,3 +14140,65 @@ SM100. NCHW inference no longer applies the training-only geometry bounds; wide
 inference tests passed. These results add no native SM107/SM103, mixed-device,
 NCHW TMEM-sharing or performance qualification. The existing determinism support
 rows remain unchanged.
+
+### Rubin shared-expert forward ABI probe
+
+Rubin EP4 job `3660535` (source tree of `1f7cfc142`, CuTeDSL 4.8.1)
+passed 20 fixed-input Graph replays against eager byte snapshots of both
+BF16 outputs and saved state. Separate numerical checks covered updated
+activations, weights and routes. Dual-output EP32 qualification is pending.
+
+#### Historical probes with the summed public API
+
+The L0 single-node EP4 BF16-combine probe is
+`moe_ep/test_moe_ep_shared_expert_abi.py::test_shared_expert_bf16_product_abi`.
+It compares raw bytes across 20 CUDA Graph replays for the captured inputs and
+checks valid routed and shared output rows. The private ABI probe passed on
+Rubin EP4 with public CuTe DSL 4.8.1 in Slurm job `3570685`.
+
+The L0 public-entry case
+`moe_ep/test_moe_ep_shared_expert_abi.py::test_shared_expert_bf16_public_forward`
+checks an independent forward reference, single-destination overflow,
+saved-state lifetime, and 20 fixed-input raw-byte CUDA Graph replays.
+The public case passed on each of the four SM107 ranks in Slurm job
+`3574020` at revision `4998c8e09`. It used one Rubin node, public
+`nvidia-cutlass-dsl[cu13]==4.8.1`, driver `620.70.10`, and
+PyTorch `2.12.0a0+5aff3928d8.nv26.05` built with CUDA 13.2.
+The tested geometry had hidden size 1024, intermediate size 512,
+`T_max=129`, and 640 physical routed rows. Each rank passed one case
+with zero failures, errors, or skips. Batch invariance is unverified.
+Shared backward is unsupported.
+
+The S4 case also reuses that capture while updating activation values, native
+FC2 payloads, and route indices at their existing addresses. Each update has
+its own tolerance check against the independent reference.
+
+Slurm job `3594630` at revision `9cb580de3` ran the public case on all four
+Rubin ranks with the default (8 token-back warps) and explicit counts of 2, 4,
+and 8. Each configuration passed 20 fixed-input byte comparisons, the
+independent reference checks, and the updated-input replay checks. The run
+used the same shape, CUDA 13 and public CuTe DSL 4.8.1. Each rank passed
+the four configuration cases and the public tuning contract test, with zero
+failures or skips. The case IDs are `default`, `back2`, `back4` and `back8`.
+
+Slurm job `3599076` at revision `5dc065551` passed the public `[ep32]` case
+on all 32 Rubin SM107 ranks across eight four-GPU nodes with direct NVLink
+peer access and the default 8 token-back warps. It used public
+`nvidia-cutlass-dsl[cu13]==4.8.1`, driver `620.70.10`, and PyTorch
+`2.12.0a0+5aff3928d8.nv26.05` built with CUDA 13.2. The test uses hidden size
+1024, intermediate size 512, top-k 2, two routed experts per rank, token counts
+of 0, 1 and 129, and 640 physical routed rows. The zero-token rank still serves
+remote routes. All ranks passed without skips.
+
+The test compares raw bytes over 20 replays with fixed operands. It separately
+checks numerical agreement with the independent reference as activation values,
+native FC2 payloads and route indices change in place at stable addresses. The
+reference also covers one-destination routing overflow.
+
+With rendezvous variables set on each EP32 node, run from `test/python`:
+
+```bash
+CUDNN_TEST_NO_ISOLATION=1 torchrun --nnodes=8 --nproc-per-node=4 \
+  --node-rank="$NODE_RANK" --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
+  -m pytest 'moe_ep/test_moe_ep_shared_expert_abi.py::test_shared_expert_bf16_public_forward[ep32]'
+```

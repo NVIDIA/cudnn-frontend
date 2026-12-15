@@ -37,7 +37,14 @@ _aot_symbol_prefix = "rubin_mega_moe_glu_mxfp8_aot"
 
 
 class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
-    """Multi-rank MegaMoE wrapper around the lean mxfp8 GLU FC12 kernel."""
+    """Multi-rank MegaMoE wrapper around the lean mxfp8 GLU FC12 kernel.
+
+    Fused path: the GEMM CTAs' transfer warps run token_in / token_back. Dedicated comm
+    clusters exist only in the CTA-Sp stages (``Sm107GluThreeStageKernel`` overrides the
+    ``_init_comm_ctas`` / ``_token_comm_impl_extra`` / ``_build_token_comm_smem`` hooks).
+    """
+
+    comm_clusters = 0
 
     fc1_output_region = "rubin.glu_mxfp8.mega.fc1_output"
     fc1_output_sf_region = "rubin.glu_mxfp8.mega.fc1_output_sf"
@@ -79,6 +86,11 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
             "token_padding_block": int,
             "sf_padding_block": int,
             "load_balance_mode": str,
+            "fc2_done_per_token_tile": OptionalRequirement(bool),
+            "token_in_prefetch_metadata": OptionalRequirement(bool),
+            "token_in_async_flags": OptionalRequirement(bool),
+            "router_max_cta_capacity": OptionalRequirement(int),
+            "tail_pdl": OptionalRequirement(bool),
             "force_static_sched": bool,
             "clc_bundle_size": Optional[int],
             "num_sched_stages": Optional[int],
@@ -101,6 +113,8 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
             "enable_col_quant": OptionalRequirement(bool),
             "weight_storage_mode": OptionalRequirement(str),
             "gate_up_interleaved": OptionalRequirement(bool),
+            "dispatch_prologue_experts": OptionalRequirement(int),
+            "dispatch_streaming_clusters": OptionalRequirement(int),
         }
 
     def name(self) -> str:
@@ -123,6 +137,16 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
             f"weight{self.weight_storage_mode}"
             + ("" if self.gate_up_interleaved else "_gusplit")
             + (f"_bi_v1_colq{int(self.enable_col_quant)}" if self.batch_invariant else "")
+            + (
+                f"_dpro{self._dispatch_prologue_experts}x{self._dispatch_streaming_clusters}"
+                if self._dispatch_prologue_experts is not None
+                else ""
+            )
+            + ("_fc2tile" if self.fc2_done_per_token_tile else "")
+            + ("_tinpf" if self._token_in_prefetch_metadata else "")
+            + ("_tinaf" if self._token_in_async_flags else "")
+            + (f"_rcap{self._router_max_cta_capacity}" if self._router_max_cta_capacity else "")
+            + ("_tailpdl" if self._tail_pdl else "")
         )
 
     def aot_compile(self, out_path: Optional[str] = None, **_compile_kwargs):
@@ -287,7 +311,6 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         preferred_cluster_count: Optional[int] = None,
         fallback_cluster_count: Optional[int] = None,
         drop_on_overflow: bool,
-        data_token_capacity: Optional[int] = None,
         fc2_in_kernel_topk_reduce: bool = False,
         token_back_mode: Literal["epi_warps", "standalone_warps", "reuse_dispatch_warps"] = "epi_warps",
         epi_flag_batch: Optional[Tuple[int, int]] = (4, 2),
@@ -304,6 +327,16 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         gate_up_interleaved: bool = True,
         batch_invariant: bool = False,
         is_inference: bool = False,
+        # All dispatch CTAs pull the first ``dispatch_prologue_experts`` experts; only the first
+        # ``dispatch_streaming_clusters`` clusters pull the rest (CTA-Sp stage-1 split).
+        dispatch_prologue_experts: Optional[int] = None,
+        dispatch_streaming_clusters: Optional[int] = None,
+        fc2_done_per_token_tile: bool = False,
+        token_in_prefetch_metadata: bool = False,
+        token_in_async_flags: bool = False,
+        router_max_cta_capacity: Optional[int] = None,
+        tail_pdl: bool = False,
+        data_token_capacity: Optional[int] = None,
     ) -> "Sm107MegaMoEMxfp8GluKernel":
         """Build the ``(ProblemDesc, ImplDesc)`` pair from the legacy flat signature.
 
@@ -332,11 +365,7 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
                 "topk": num_topk,
                 "max_tokens_per_rank": max_tokens_per_rank,
                 "max_recv_size_per_rank": max_recv_size_per_rank,
-                **(
-                    {"data_token_capacity": data_token_capacity}
-                    if data_token_capacity is not None
-                    else {}
-                ),
+                **({"data_token_capacity": data_token_capacity} if data_token_capacity is not None else {}),
                 "gate_up_clamp": gate_up_clamp,
                 "batch_invariant": batch_invariant,
             }
@@ -378,6 +407,24 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
                 "weight_storage_mode": weight_storage_mode,
                 # OptionalRequirement: present only when set (absent == None).
                 **({"fc2_tma_stages": fc2_tma_stages} if fc2_tma_stages is not None else {}),
+                **(
+                    {
+                        "dispatch_prologue_experts": dispatch_prologue_experts,
+                        "dispatch_streaming_clusters": dispatch_streaming_clusters,
+                    }
+                    if dispatch_prologue_experts is not None
+                    else {}
+                ),
+                # Independent of the dispatch prologue (the comm-split kernels have none).
+                **({"fc2_done_per_token_tile": True} if fc2_done_per_token_tile else {}),
+                **({"token_in_prefetch_metadata": True} if token_in_prefetch_metadata else {}),
+                **({"token_in_async_flags": True} if token_in_async_flags else {}),
+                **(
+                    {"router_max_cta_capacity": router_max_cta_capacity}
+                    if router_max_cta_capacity is not None
+                    else {}
+                ),
+                **({"tail_pdl": True} if tail_pdl else {}),
                 # Col-quant keys present only when enabled
                 **({"enable_col_quant": True} if enable_col_quant else {}),
                 # Present only for the non-interleaved fc1 weight layout (absent == interleaved).
@@ -401,7 +448,6 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         max_recv_size_per_rank = min(
             problem_desc["max_recv_size_per_rank"], world_size * max_tokens_per_rank * num_topk
         )
-        data_token_capacity = problem_desc.get("data_token_capacity")
         hidden = problem_desc["hidden_size"]
         gate_up_clamp = problem_desc["gate_up_clamp"]
         combine_format = problem_desc["combine_format"]
@@ -454,6 +500,23 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         fc2_use_bulk = impl_desc["fc2_use_bulk"]
         fc2_tma_stages = impl_desc.get("fc2_tma_stages")
         weight_storage_mode = impl_desc.get("weight_storage_mode") or "contiguous"
+        # fc2_done per cluster token tile: token_back pushes a token once its own token tile's FC2
+        # is done, instead of waiting for the whole expert.
+        self.fc2_done_per_token_tile = bool(impl_desc.get("fc2_done_per_token_tile") or False)
+        self._token_in_prefetch_metadata = bool(impl_desc.get("token_in_prefetch_metadata") or False)
+        self._token_in_async_flags = bool(impl_desc.get("token_in_async_flags") or False)
+        # Router per-CTA routed-token capacity; smaller spreads the Router over more CTAs.
+        # (Private name: the impl-desc type check reads public attributes named like requirements.)
+        self._router_max_cta_capacity = impl_desc.get("router_max_cta_capacity")
+        # Launch the post-kernel TopK reduce and col-quant as PDL dependents (hides launch gaps).
+        self._tail_pdl = bool(impl_desc.get("tail_pdl") or False)
+        if self._router_max_cta_capacity is not None and self._router_max_cta_capacity < 2048:
+            # 1024 faults (CUDA 700) in the multi-CTA Router at DS3 t4096; unvalidated below 2048.
+            raise ValueError(f"router_max_cta_capacity must be >= 2048, got {self._router_max_cta_capacity}.")
+        self._dispatch_prologue_experts = impl_desc.get("dispatch_prologue_experts")
+        self._dispatch_streaming_clusters = impl_desc.get("dispatch_streaming_clusters")
+        if (self._dispatch_prologue_experts is None) != (self._dispatch_streaming_clusters is None):
+            raise ValueError("dispatch_prologue_experts and dispatch_streaming_clusters go together.")
         self.enable_col_quant = bool(impl_desc.get("enable_col_quant") or False)
 
         if static_expert_shape is None:
@@ -549,6 +612,12 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         )
         num_token_back_warps = len(self.token_back_warp_id) if self.token_back_standalone else 0
         self.threads_per_cta = 32 * (len(self.epilogue_warp_id) + 4 + len(self.dispatch_warp_id) + num_token_back_warps)
+        self._init_comm_ctas(
+            impl_desc,
+            launch_cluster_count=launch_cluster_count,
+            token_back_mode=token_back_mode,
+            load_balance_mode=load_balance_mode,
+        )
 
         # --- MegaMoE constants. ---
         self.world_size = world_size
@@ -565,7 +634,6 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         self.intermediate_downproj = self.intermediate_gateup // 2
         self.num_total_experts = world_size * self.num_experts_per_rank
         self.reduce_topk_in_kernel = fc2_in_kernel_topk_reduce
-        self.token_back_schedule_mode = load_balance_mode if load_balance_mode == "atomic_counter" else "static"
 
         # --- next Router-push token communication component. ---
         mma_cta_count = 2 if use_2cta_instrs else 1
@@ -583,11 +651,7 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
                 "topk": num_topk,
                 "max_tokens_per_rank": max_tokens_per_rank,
                 "max_recv_size_per_rank": max_recv_size_per_rank,
-                **(
-                    {"data_token_capacity": data_token_capacity}
-                    if data_token_capacity is not None
-                    else {}
-                ),
+                **({"data_token_capacity": problem_desc["data_token_capacity"]} if "data_token_capacity" in problem_desc else {}),
                 "hidden_size": hidden,
                 "quant_kind": str(quant_kind),
                 "combine_format": combine_format,
@@ -607,17 +671,14 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
                 "token_back_mode": token_back_mode,
                 "token_back_schedule_mode": self.token_back_schedule_mode,
                 "reduce_topk_in_kernel": fc2_in_kernel_topk_reduce,
+                **self._token_comm_impl_extra(),
             }
         )
-        self.token_comm = TokenCommDeterministic(tc_problem_desc, tc_impl_desc)
+        self.token_comm = self._token_comm_class(tc_problem_desc, tc_impl_desc)
         self.pool_token_capacity = self.token_comm.worst_case_token_count
 
         # --- SMEM sub-buffer for the token_comm transport (allocated in the device kernel). ---
-        tc_smem_ws = SmemWorkspace()
-        self.token_comm.register_smem_regions(tc_smem_ws)
-        tc_smem_ws.finalize(max_bytes=self.smem_capacity)
-        self.tc_smem_ws = tc_smem_ws
-        self._token_comm_smem_bytes = tc_smem_ws.total_bytes
+        self._build_token_comm_smem()
 
         # Build the scheduler
         _ec, _ig, _hd = static_expert_shape
@@ -630,6 +691,8 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         self._topk_reduce = TopkReduce(
             hidden, num_topk, combine_format, num_experts=self.num_total_experts if self.batch_invariant else None
         )
+        if self._tail_pdl:
+            self._topk_reduce.pdl = True
 
         # --- Device workspace (next model): fc1 pool/output + token_comm regions. ---
         self._mega_device_workspace = self._build_megamoe_device_workspace()
@@ -674,9 +737,9 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
                 quant_type=col_quant_type,
                 token_padding_block=self.token_padding_block,
                 sf_padding_block=self.sf_padding_block,
-                # Local integration ABI consumed by MoeEP WGrad operands.
-                dst_k_major=False,
+                dst_k_major=self._routed_col_quant_k_major,
             )
+            self.col_quant.pdl = self._tail_pdl
 
     def get_aux_output_shapes(self) -> dict:
         """Return receiver-domain auxiliary output shapes."""
@@ -721,6 +784,29 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         if cutlass.const_expr(tensor.stride[0] != 1):
             raise ValueError("pool-domain vector must be contiguous.")
 
+    # --- token-comm hooks (fused path; the CTA-Sp stages override them for comm clusters). ---
+
+    _token_comm_class = TokenCommDeterministic
+    _routed_col_quant_k_major = False
+
+    def _init_comm_ctas(self, impl_desc, *, launch_cluster_count, token_back_mode, load_balance_mode) -> None:
+        """The GEMM CTAs' transfer warps run token_back in the work-id order."""
+        self.token_back_schedule_mode = "atomic_counter" if load_balance_mode == "atomic_counter" else "static"
+
+    def _token_comm_impl_extra(self) -> dict:
+        """Extra TokenComm ``ImplDesc`` fields."""
+        return {}
+
+    def _build_token_comm_smem(self) -> None:
+        """The token_comm transport SMEM sub-buffer of every CTA (allocated in the device kernel)."""
+        self._comm_cta_mainloop = None
+        self._comm_smem_workspace = None
+        tc_smem_ws = SmemWorkspace()
+        self.token_comm.register_smem_regions(tc_smem_ws)
+        tc_smem_ws.finalize(max_bytes=self.smem_capacity)
+        self.tc_smem_ws = tc_smem_ws
+        self._token_comm_smem_bytes = tc_smem_ws.total_bytes
+
     def _smem_misc_budget_bytes(self) -> int:
         """Reserve the token_comm transport SMEM on top of the base misc budget."""
         _sched = getattr(self, "_sched_smem_bytes", 0)
@@ -732,12 +818,27 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         sf_column_count = round_up(ceil_div(self.intermediate_downproj, self.sf_vec_size), 4)
         max_sf_rows = self.token_comm.worst_case_sf_token_count
         counter_slot_count = self.token_comm.max_fc1_ready_slot_count
+        fc1_output_rows = self.pool_token_capacity
+        ring = self._fc1_ring_geometry()
 
         device_workspace = DeviceWorkspace()
+        if ring is not None:
+            # FC1-output ring: the output and its scales hold only `slots` cluster token blocks;
+            # fc2_read_done counts finished FC2 tiles per token block (slot reuse gate).
+            fc1_output_rows = ring["rows"]
+            max_sf_rows = ring["rows"]
+            device_workspace.register(
+                self.fc2_read_done_region,
+                cutlass.Int32,
+                (counter_slot_count,),
+                buffer_space="local",
+                byte_alignment=16,
+                reset="tail_reset",
+            )
         device_workspace.register(
             self.fc1_output_region,
             self.ab_dtype,
-            (self.pool_token_capacity, self.intermediate_downproj),
+            (fc1_output_rows, self.intermediate_downproj),
             buffer_space="local",
             mem_order=(1, 0),
             byte_alignment=128,
@@ -759,15 +860,15 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
             reset="tail_reset",
         )
         # Embed the scheduler's complete local workspace.
-        sched_workspace_bytes = max(16, self.sched_device_ws.total_bytes("local"))
-        device_workspace.register(
-            self.sched_work_id_region,
-            cutlass.Uint8,
-            (sched_workspace_bytes,),
-            buffer_space="local",
-            byte_alignment=16,
-            reset="tail_reset",
-        )
+        if self._embeds_sched_region:
+            device_workspace.register(
+                self.sched_work_id_region,
+                cutlass.Uint8,
+                (self._sched_region_bytes(),),
+                buffer_space="local",
+                byte_alignment=16,
+                reset="tail_reset",
+            )
         if self.enable_col_quant:
             # Persistent per-expert token-count snapshot for the post-kernel col-quant launch.
             device_workspace.register(
@@ -788,9 +889,65 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
                 buffer_space="local",
                 byte_alignment=discrete_weight_descriptor_workspace_alignment(),
             )
+        self._register_extra_device_regions(device_workspace)
         self.token_comm.register_device_workspace(device_workspace)
         device_workspace.finalize()
         return device_workspace
+
+    # False when a subclass registers the scheduler region(s) itself (_register_extra_device_regions).
+    _embeds_sched_region = True
+
+    def _sched_region_bytes(self) -> int:
+        """Bytes of the embedded scheduler device workspace region."""
+        return max(16, self.sched_device_ws.total_bytes("local"))
+
+    def _register_extra_device_regions(self, device_workspace: DeviceWorkspace) -> None:
+        """Hook for subclasses to add their own device-workspace regions."""
+
+    @cute.jit
+    def _routed_col_quant_tensors(self, local_workspace):
+        """The dispatch pool (data, SF bytes) and the per-expert token counts the kernel tail
+        snapshotted, as the routed col-quant reads them. Uses only host-side workspace offsets."""
+        from cutlass.cutlass_dsl import Int64
+
+        dw = self._mega_device_workspace
+        pool_base = local_workspace
+        data_offset = dw.offset(self.token_comm.fc1_activation_region)
+        sf_offset = dw.offset(self.token_comm.fc1_activation_sf_region)
+        sizes_offset = dw.offset(self.col_quant_sizes_region)
+        sf_pool_bytes = self.token_comm.worst_case_sf_token_count * (self.hidden // self.sf_vec_size)
+        src_data = cute.make_tensor(
+            cute.make_ptr(
+                self.ab_dtype, pool_base.toint() + Int64(data_offset), AddressSpace.gmem, assumed_align=128
+            ),
+            cute.make_layout(
+                (self.token_comm.worst_case_token_count, self.hidden), stride=(self.hidden, 1)
+            ),
+        )
+        src_sf_u8 = cute.make_tensor(
+            cute.make_ptr(cutlass.Uint8, pool_base.toint() + Int64(sf_offset), AddressSpace.gmem, assumed_align=16),
+            cute.make_layout((sf_pool_bytes,)),
+        )
+        expert_sizes = cute.make_tensor(
+            cute.make_ptr(cutlass.Int32, local_workspace.toint() + Int64(sizes_offset), AddressSpace.gmem, assumed_align=16),
+            cute.make_layout((self.num_experts_per_rank,)),
+        )
+        return src_data, src_sf_u8, expert_sizes
+
+    @cute.jit
+    def _launch_col_quant(self, local_workspace, col_quant_data, col_quant_sf, stream) -> None:
+        """Token-axis MXFP8 requant of the dispatch pool, by the per-expert token counts the
+        kernel tail snapshotted. Reads only host-side workspace offsets, so it can follow any
+        kernel launch."""
+        src_data, src_sf_u8, expert_sizes = self._routed_col_quant_tensors(local_workspace)
+        self.col_quant(
+            src_data,
+            src_sf_u8,
+            expert_sizes,
+            col_quant_data,
+            col_quant_sf,
+            stream,
+        )
 
     def get_workspace_sizes(self) -> Tuple[int, int]:
         """Return required (local, shared/symmetric) workspace bytes."""
@@ -807,7 +964,7 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
 
     def token_comm_extra_smem_storage_class(self) -> type:
         """SMEM struct for the token_comm transport overlay (allocated in the device kernel)."""
-        return self.tc_smem_ws.storage_class()
+        return None if self.tc_smem_ws is None else self.tc_smem_ws.storage_class()
 
     def token_comm_hook_fc1_ready_counter_ptr(self, token_comm_args):
         """Pointer the FC1 scheduler/extension spins on; token_in increments it per ready slot."""
@@ -829,7 +986,17 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
     @cute.jit
     def token_comm_hook_dispatch_warp_body(self, token_comm_args, token_comm_storage, *, warp_idx, lane_idx, tidx):
         """Transfer warps (8-11): pull activation from peers into the local FC1 pool."""
-        self.token_comm.token_in(self.tc_smem_ws, token_comm_storage.buffer.data_ptr())
+        if cutlass.const_expr(self._dispatch_prologue_experts is not None):
+            self.token_comm.token_in(
+                self.tc_smem_ws,
+                token_comm_storage.buffer.data_ptr(),
+                prologue_experts=self._dispatch_prologue_experts,
+                streaming_cta_count=self._dispatch_streaming_clusters
+                * self.cluster_shape_mn[0]
+                * self.cluster_shape_mn[1],
+            )
+        else:
+            self.token_comm.token_in(self.tc_smem_ws, token_comm_storage.buffer.data_ptr())
         if cutlass.const_expr(self.token_comm.token_back_enabled and not self.token_back_standalone):
             self.token_comm.token_back(self.tc_smem_ws, token_comm_storage.buffer.data_ptr())
 
@@ -1028,32 +1195,4 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         # Post-kernel token-axis MXFP8 requantization of the preserved dispatch-local
         # FC1 activation pool, stored by the tail snapshot of per-expert token counts.
         if cutlass.const_expr(self.enable_col_quant):
-            lw = local_workspace
-            data_offset = dw.offset(self.token_comm.fc1_activation_region)
-            sf_offset = dw.offset(self.token_comm.fc1_activation_sf_region)
-            sizes_offset = dw.offset(self.col_quant_sizes_region)
-            sf_pool_bytes = self.token_comm.worst_case_sf_token_count * (self.hidden // self.sf_vec_size)
-            src_data = cute.make_tensor(
-                cute.make_ptr(
-                    self.ab_dtype, lw.toint() + Int64(data_offset), AddressSpace.gmem, assumed_align=128
-                ),
-                cute.make_layout(
-                    (self.token_comm.worst_case_token_count, self.hidden), stride=(self.hidden, 1)
-                ),
-            )
-            src_sf_u8 = cute.make_tensor(
-                cute.make_ptr(cutlass.Uint8, lw.toint() + Int64(sf_offset), AddressSpace.gmem, assumed_align=16),
-                cute.make_layout((sf_pool_bytes,)),
-            )
-            expert_sizes = cute.make_tensor(
-                cute.make_ptr(cutlass.Int32, lw.toint() + Int64(sizes_offset), AddressSpace.gmem, assumed_align=16),
-                cute.make_layout((self.num_experts_per_rank,)),
-            )
-            self.col_quant(
-                src_data,
-                src_sf_u8,
-                expert_sizes,
-                col_quant_data,
-                col_quant_sf,
-                stream,
-            )
+            self._launch_col_quant(local_workspace, col_quant_data, col_quant_sf, stream)

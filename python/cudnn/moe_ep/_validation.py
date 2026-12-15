@@ -375,18 +375,20 @@ def validate_native_forward_weights(
     weights: MoeEpNativeForwardWeights,
     *,
     device: torch.device | None = None,
+    shared: bool = False,
 ) -> torch.device:
+    name = "shared_weights" if shared else "weights"
     if not isinstance(weights, MoeEpNativeForwardWeights):
-        raise TypeError("weights must be a MoeEpNativeForwardWeights, " f"got {type(weights).__name__}")
+        raise TypeError(f"{name} must be a MoeEpNativeForwardWeights, got {type(weights).__name__}")
     if config.public_config.data_path.fc1_weight_layout is not MoeEpFc1WeightLayout.GATE_UP_INTERLEAVED_32:
         raise ValueError("native training weights require " "fc1_weight_layout=GATE_UP_INTERLEAVED_32")
-    experts = config.topology.experts_per_rank
+    experts = 1 if shared else config.topology.experts_per_rank
     hidden = config.public_config.model.hidden_size
     intermediate = config.public_config.model.intermediate_size
     sf_dtype = _require_torch_dtype("float8_e8m0fnu")
     expected = (
         (
-            "weights.fc1",
+            f"{name}.fc1",
             weights.fc1,
             MoeEpNativeWeightLayout.FORWARD_FC1_GATE_UP_INTERLEAVED_32_V1,
             (experts, hidden, 2 * intermediate),
@@ -394,7 +396,7 @@ def validate_native_forward_weights(
             _blocked_scale_elements(2 * intermediate, hidden // 32),
         ),
         (
-            "weights.fc2",
+            f"{name}.fc2",
             weights.fc2,
             MoeEpNativeWeightLayout.FORWARD_FC2_K_MAJOR_V1,
             (experts, intermediate, hidden),
@@ -676,6 +678,22 @@ def validate_training_non_aliasing(
         byte_start, byte_end = _tensor_byte_range(tensor)
         _assert_no_overlap(name, (byte_start, byte_end), ranges)
         ranges.append((byte_start, byte_end, name))
+
+
+def shared_activation_scale_spec(config: ResolvedMoeEpConfig) -> tuple[tuple[int, int], tuple[int, int], torch.dtype, int]:
+    """The shared GEMM and column quantizer consume compact 128x4 scale tiles."""
+    rows = round_up(config.public_config.parallel.max_tokens_per_rank, 128)
+    columns = config.public_config.model.hidden_size // 32
+    return (rows, columns), (columns, 1), torch.float8_e8m0fnu, 16
+
+
+def validate_shared_activation_scale(config: ResolvedMoeEpConfig, scale: torch.Tensor | None, *, device: torch.device) -> None:
+    _validate_named_buffers(
+        {"shared_activation_scale": scale},
+        {"shared_activation_scale": shared_activation_scale_spec(config)},
+        device=device,
+        prefix="inputs",
+    )
 
 
 def validate_training_forward_outputs(

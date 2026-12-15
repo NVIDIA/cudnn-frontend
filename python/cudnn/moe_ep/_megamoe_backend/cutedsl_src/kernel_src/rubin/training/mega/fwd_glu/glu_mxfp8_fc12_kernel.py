@@ -117,6 +117,35 @@ class Sm107Mxfp8GluFc12Kernel:
     # arrivals, the high 16 bits count fc2 consumer passes in this unit.
     FC1_DONE_FC2_PASS_UNIT = 1 << 16
 
+    # Scheduler class of schedule_mode="grouped"; a CTA-Sp routed stage swaps in the
+    # early-exit capable BlackwellFusedExtFc12Scheduler.
+    grouped_scheduler_type = BlackwellFusedFc12Scheduler
+    # CTA-Sp with decoupled transfer warps: the transfer warps arrive early on the next
+    # stage's init cluster barrier (pre_arrive), and skip that arrive in the next stage.
+    # FC1-output ring (see Sm107GluThreeStageKernel.fc1_ring_geometry); None = full token pool.
+    fc2_read_done_region: Optional[str] = None
+
+    def _fc1_ring_geometry(self) -> Optional[dict]:
+        """Ring that sizes the FC1-output workspace region (shared by all stages)."""
+        return None
+
+    def _fc1_ring_stage_geometry(self) -> Optional[dict]:
+        """Ring this stage's FC1 output views and readiness use (the routed stage only)."""
+        return None
+
+    cta_sp_transfer_pre_arrive: bool = False
+    cta_sp_transfer_skip_arrive: bool = False
+
+    @property
+    def sched_sizes_from_router(self) -> bool:
+        """Whether the scheduler reads per-expert sizes from the TokenComm Router."""
+        return self.enable_token_comm
+
+    @property
+    def fc2_epilogue_to_token_pool(self) -> bool:
+        """Whether the FC2 epilogue writes into the TokenComm pool / peers instead of ``fc2_output``."""
+        return self.enable_token_comm
+
     def __init__(
         self,
         mma_tiler_mnk: Tuple[int, int, int],
@@ -648,6 +677,11 @@ class Sm107Mxfp8GluFc12Kernel:
                 "is_swap_ab": False,
                 "launch_cluster_count": launch_cluster_count,
                 **(
+                    {"compute_cluster_count": self.compute_cluster_count}
+                    if getattr(self, "comm_clusters", 0) > 0
+                    else {}
+                ),
+                **(
                     {
                         "fallback_cluster_shape_mn": self.fallback_cluster_shape_mn,
                         "preferred_cluster_count": self.preferred_cluster_count,
@@ -659,7 +693,7 @@ class Sm107Mxfp8GluFc12Kernel:
             }
         )
         scheduler_type = (
-            BlackwellFusedFc12Scheduler
+            self.grouped_scheduler_type
             if self.schedule_mode == "grouped"
             else PhaseInterleavedFc12Scheduler
         )
@@ -698,6 +732,8 @@ class Sm107Mxfp8GluFc12Kernel:
                 + len(self.dispatch_warp_id)
                 + num_token_back_warps
             )
+            # Dedicated communication CTAs can need more warps than the GEMM layout above.
+            self.threads_per_cta = max(self.threads_per_cta, getattr(self, "_comm_cta_threads", 0))
 
         _any_token_comm = self.enable_token_comm or self._legacy_token_comm_args
         if _any_token_comm and self.enable_breuse:
@@ -806,6 +842,7 @@ class Sm107Mxfp8GluFc12Kernel:
         # The tiler picks the epilogue class (B-reuse tile -> two-warpgroup epilogue).
         _epi_cls = GluMxfp8BreuseEpilogue if self.enable_breuse else GluMxfp8Epilogue
         self.epilogue = _epi_cls(**_epi_common)
+        self.epilogue.fc2_done_per_token_tile = getattr(self, "fc2_done_per_token_tile", False)
 
         if self.num_sched_stages is None:
             self.num_sched_stages = 2
@@ -1368,10 +1405,14 @@ class Sm107Mxfp8GluFc12Kernel:
 
         # D_gemm is a user-view output tensor; epilogue owns its store path.
         intermediate_downproj = fc1_output.shape[1]
+        # An FC1-output ring is smaller than the token pool; size its view by itself.
+        fc1_output_rows = tokens_sum
+        if cutlass.const_expr(self._fc1_ring_stage_geometry() is not None):
+            fc1_output_rows = fc1_output.shape[0]
         fc1_output_gemm = cute.make_tensor(
             fc1_output.iterator,
             cute.make_layout(
-                (tokens_sum, intermediate_downproj, 1),
+                (fc1_output_rows, intermediate_downproj, 1),
                 stride=(fc1_output.stride[0], fc1_output.stride[1], 0),
             ),
         )
@@ -1678,10 +1719,13 @@ class Sm107Mxfp8GluFc12Kernel:
             tma_tensor_c = tma_tensor_fc1_output
 
         # fc1 SFC GMEM tensor (= fc1_output_sf user view).
+        fc1_output_sf_rows = tokens_sum_padded
+        if cutlass.const_expr(self._fc1_ring_stage_geometry() is not None):
+            fc1_output_sf_rows = fc1_output_sf.shape[0]
         fc1_output_sf_gemm = cute.make_tensor(
             fc1_output_sf.iterator,
             blockscaled_utils.tile_atom_to_shape_SF(
-                (tokens_sum_padded, intermediate_downproj, 1),
+                (fc1_output_sf_rows, intermediate_downproj, 1),
                 self.sf_vec_size,
             ),
         )
@@ -1870,17 +1914,7 @@ class Sm107Mxfp8GluFc12Kernel:
                 f"needs {self.load_balance_counter_bytes()} bytes (kernel.load_balance_counter_bytes())."
             )
 
-        # On the MegaMoE path the per-expert sizes come from the Router (device-side), so the
-        # caller supplies neither offs nor expert_token_sizes.
-        if cutlass.const_expr(not self.enable_token_comm):
-            if cutlass.const_expr((offs is None) == (expert_token_sizes is None)):
-                raise ValueError(
-                    "Exactly one of `offs` / `expert_token_sizes` must be "
-                    "provided; got "
-                    f"offs={'set' if offs is not None else 'None'}, "
-                    f"expert_token_sizes="
-                    f"{'set' if expert_token_sizes is not None else 'None'}."
-                )
+        self._check_schedule_inputs(offs, expert_token_sizes)
 
         self._build_scheduler(
             expert_cnt=expert_cnt,
@@ -1963,7 +1997,7 @@ class Sm107Mxfp8GluFc12Kernel:
             tma_atom_fc2_output = None
             fc2_tma_output = None
 
-        self.kernel(
+        kernel_args = (
             tiled_mma,
             tiled_mma_sfb,
             # fc1 TMA atoms / tensors (A=activations, B=weights)
@@ -2037,25 +2071,77 @@ class Sm107Mxfp8GluFc12Kernel:
             tma_atom_fc2_weight_fallback,
             tma_atom_fc2_weight_sf_fallback,
             weight_descriptor_workspace,
-        ).launch(
-            grid=grid,
-            block=[self.threads_per_cta, 1, 1],
-            cluster=(*self.cluster_shape_mn, 1),
-            stream=stream,
-            min_blocks_per_mp=self.occupancy,
-            use_pdl=self.use_pdl,
-            **(
-                dict(
-                    fallback_cluster=(
-                        *self.resolved_fallback_cluster_shape_mn,
-                        1,
-                    )
-                )
-                if self.is_mixed_cga
-                else {}
-            ),
         )
+        self._launch_main_kernel(kernel_args, grid, stream)
 
+
+    KERNEL_PARAM_NAMES = (
+        "tiled_mma",
+        "tiled_mma_sfb",
+        "tma_atom_fc1_activation_1",
+        "tma_tensor_fc1_activation_1",
+        "tma_atom_weight",
+        "tma_tensor_weight",
+        "tma_atom_fc1_activation_1_sf",
+        "tma_tensor_fc1_activation_1_sf",
+        "tma_atom_fc1_weight_sf",
+        "tma_tensor_fc1_weight_sf",
+        "tma_atom_fc1_output",
+        "tma_tensor_fc1_output",
+        "tma_atom_fc2_activation",
+        "tma_tensor_fc2_activation",
+        "tma_atom_fc2_weight",
+        "tma_tensor_fc2_weight",
+        "tma_atom_fc2_activation_sf",
+        "tma_tensor_fc2_activation_sf",
+        "tma_atom_fc2_weight_sf",
+        "tma_tensor_fc2_weight_sf",
+        "activation_gemm",
+        "fc1_weight_gemm",
+        "fc1_output_gemm",
+        "activation_sf_gemm",
+        "fc1_weight_sf_gemm",
+        "fc1_output_sf_gemm",
+        "fc2_weight_gemm",
+        "fc2_output_gemm",
+        "fc2_weight_sf_gemm",
+        "fc1_output_sf_gemm_for_fc2_load",
+        "topk_scores",
+        "fc1_done_counter",
+        "load_balance_counter",
+        "offs",
+        "expert_token_sizes",
+        "cluster_layout_vmnk",
+        "cluster_layout_sfb_vmnk",
+        "fallback_cluster_layout_vmnk",
+        "fallback_cluster_layout_sfb_vmnk",
+        "a_smem_layout_staged",
+        "b_smem_layout_staged",
+        "sfa_smem_layout_staged",
+        "sfb_smem_layout_staged",
+        "d_smem_layout_staged",
+        "c_smem_layout_staged",
+        "tma_atom_c",
+        "tma_tensor_c",
+        "overflow_flag",
+        "token_comm_args",
+        "fc2_output_sf",
+        "mega_peer_rank_ptr_mapper",
+        "mega_local_rank",
+        "mega_local_workspace",
+        "mega_shared_workspace",
+        "mega_activation",
+        "mega_activation_sf",
+        "mega_pre_reduced_activation",
+        "mega_pre_reduced_activation_sf",
+        "tma_atom_fc2_output",
+        "fc2_tma_output",
+        "tma_atom_weight_fallback",
+        "tma_atom_fc1_weight_sf_fallback",
+        "tma_atom_fc2_weight_fallback",
+        "tma_atom_fc2_weight_sf_fallback",
+        "weight_descriptor_workspace",
+    )
 
     @cute.kernel
     def kernel(
@@ -2138,6 +2224,185 @@ class Sm107Mxfp8GluFc12Kernel:
         weight_descriptor_workspace: Optional[cute.Pointer] = None,
     ):
         """Device kernel for fused fc1+fc2 swap-AB GLU MXFP8 grouped GEMM."""
+        stage_args = dict(
+            tiled_mma=tiled_mma,
+            tiled_mma_sfb=tiled_mma_sfb,
+            tma_atom_fc1_activation_1=tma_atom_fc1_activation_1,
+            tma_tensor_fc1_activation_1=tma_tensor_fc1_activation_1,
+            tma_atom_weight=tma_atom_weight,
+            tma_tensor_weight=tma_tensor_weight,
+            tma_atom_fc1_activation_1_sf=tma_atom_fc1_activation_1_sf,
+            tma_tensor_fc1_activation_1_sf=tma_tensor_fc1_activation_1_sf,
+            tma_atom_fc1_weight_sf=tma_atom_fc1_weight_sf,
+            tma_tensor_fc1_weight_sf=tma_tensor_fc1_weight_sf,
+            tma_atom_fc1_output=tma_atom_fc1_output,
+            tma_tensor_fc1_output=tma_tensor_fc1_output,
+            tma_atom_fc2_activation=tma_atom_fc2_activation,
+            tma_tensor_fc2_activation=tma_tensor_fc2_activation,
+            tma_atom_fc2_weight=tma_atom_fc2_weight,
+            tma_tensor_fc2_weight=tma_tensor_fc2_weight,
+            tma_atom_fc2_activation_sf=tma_atom_fc2_activation_sf,
+            tma_tensor_fc2_activation_sf=tma_tensor_fc2_activation_sf,
+            tma_atom_fc2_weight_sf=tma_atom_fc2_weight_sf,
+            tma_tensor_fc2_weight_sf=tma_tensor_fc2_weight_sf,
+            activation_gemm=activation_gemm,
+            fc1_weight_gemm=fc1_weight_gemm,
+            fc1_output_gemm=fc1_output_gemm,
+            activation_sf_gemm=activation_sf_gemm,
+            fc1_weight_sf_gemm=fc1_weight_sf_gemm,
+            fc1_output_sf_gemm=fc1_output_sf_gemm,
+            fc2_weight_gemm=fc2_weight_gemm,
+            fc2_output_gemm=fc2_output_gemm,
+            fc2_weight_sf_gemm=fc2_weight_sf_gemm,
+            fc1_output_sf_gemm_for_fc2_load=fc1_output_sf_gemm_for_fc2_load,
+            topk_scores=topk_scores,
+            fc1_done_counter=fc1_done_counter,
+            load_balance_counter=load_balance_counter,
+            offs=offs,
+            expert_token_sizes=expert_token_sizes,
+            cluster_layout_vmnk=cluster_layout_vmnk,
+            cluster_layout_sfb_vmnk=cluster_layout_sfb_vmnk,
+            fallback_cluster_layout_vmnk=fallback_cluster_layout_vmnk,
+            fallback_cluster_layout_sfb_vmnk=fallback_cluster_layout_sfb_vmnk,
+            a_smem_layout_staged=a_smem_layout_staged,
+            b_smem_layout_staged=b_smem_layout_staged,
+            sfa_smem_layout_staged=sfa_smem_layout_staged,
+            sfb_smem_layout_staged=sfb_smem_layout_staged,
+            d_smem_layout_staged=d_smem_layout_staged,
+            c_smem_layout_staged=c_smem_layout_staged,
+            tma_atom_c=tma_atom_c,
+            tma_tensor_c=tma_tensor_c,
+            overflow_flag=overflow_flag,
+            token_comm_args=token_comm_args,
+            fc2_output_sf=fc2_output_sf,
+            mega_peer_rank_ptr_mapper=mega_peer_rank_ptr_mapper,
+            mega_local_rank=mega_local_rank,
+            mega_local_workspace=mega_local_workspace,
+            mega_shared_workspace=mega_shared_workspace,
+            mega_activation=mega_activation,
+            mega_activation_sf=mega_activation_sf,
+            mega_pre_reduced_activation=mega_pre_reduced_activation,
+            mega_pre_reduced_activation_sf=mega_pre_reduced_activation_sf,
+            tma_atom_fc2_output=tma_atom_fc2_output,
+            fc2_tma_output=fc2_tma_output,
+            tma_atom_weight_fallback=tma_atom_weight_fallback,
+            tma_atom_fc1_weight_sf_fallback=tma_atom_fc1_weight_sf_fallback,
+            tma_atom_fc2_weight_fallback=tma_atom_fc2_weight_fallback,
+            tma_atom_fc2_weight_sf_fallback=tma_atom_fc2_weight_sf_fallback,
+            weight_descriptor_workspace=weight_descriptor_workspace,
+        )
+        smem = utils.SmemAllocator()
+        storage = smem.allocate(self._single_stage_storage_class())
+        self._run_stage(stage_args, smem=smem, storage=storage)
+
+    def _single_stage_storage_class(self):
+        """SMEM struct of a single-stage launch: mbarriers, TMEM bookkeeping, epilogue scratch."""
+        # SharedStorage (mainloop + epilogue SMEM). next's scheduler owns its own
+        # SMEM workspace, allocated separately below.
+        #
+        # The six mbarrier fields must stay adjacent, in order and unpadded for the folded init below.
+        @cute.struct
+        class SharedStorage:
+            a_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_a_stage * 2]
+            b_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_b_stage * 2]
+            acc_full_mbar_ptr: cute.struct.MemRange[
+                cutlass.Int64, self.num_acc_pipeline_stages * 2
+            ]
+            tmem_dealloc_mbar_ptr: cutlass.Int64
+            tmem_holding_buf: cutlass.Int32
+            epi_scratch: cute.struct.Align[
+                cute.struct.MemRange[
+                    cutlass.Int8, self.epilogue.scratch_bytes
+                ],
+                128,
+            ]
+
+        _mbar_field_offsets = SharedStorage._offsets
+        _mbar_bytes = cutlass.Int64.width // 8
+        assert _mbar_field_offsets["b_full_mbar_ptr"] == (
+            _mbar_field_offsets["a_full_mbar_ptr"] + self.num_a_stage * 2 * _mbar_bytes
+        ), "SharedStorage: b_full_mbar_ptr must directly follow a_full_mbar_ptr"
+        assert _mbar_field_offsets["acc_full_mbar_ptr"] == (
+            _mbar_field_offsets["b_full_mbar_ptr"] + self.num_b_stage * 2 * _mbar_bytes
+        ), "SharedStorage: acc_full_mbar_ptr must directly follow b_full_mbar_ptr"
+
+        return SharedStorage
+
+    @cute.jit
+    def _run_stage(self, stage_args: dict, *, smem, storage, **body_overrides) -> None:
+        """One FC12 launch's work over caller-owned SMEM: per-launch setup, every warp role
+        (``_run_fc12_compute_body``, which receives ``body_overrides``) and the kernel tail hook.
+        ``stage_args`` maps ``KERNEL_PARAM_NAMES`` to the arguments ``kernel`` received.
+
+        ``cta_path`` (in ``body_overrides``; dedicated comm clusters only): ``"comm"`` / ``"gemm"`` emits
+        only the comm-CTA / GEMM-CTA side of this stage, for a caller that has already branched on
+        the CTA kind; ``None`` decides it here per CTA."""
+        cta_path = body_overrides.pop("cta_path", None)
+        tiled_mma = stage_args["tiled_mma"]
+        tiled_mma_sfb = stage_args["tiled_mma_sfb"]
+        tma_atom_fc1_activation_1 = stage_args["tma_atom_fc1_activation_1"]
+        tma_tensor_fc1_activation_1 = stage_args["tma_tensor_fc1_activation_1"]
+        tma_atom_weight = stage_args["tma_atom_weight"]
+        tma_tensor_weight = stage_args["tma_tensor_weight"]
+        tma_atom_fc1_activation_1_sf = stage_args["tma_atom_fc1_activation_1_sf"]
+        tma_tensor_fc1_activation_1_sf = stage_args["tma_tensor_fc1_activation_1_sf"]
+        tma_atom_fc1_weight_sf = stage_args["tma_atom_fc1_weight_sf"]
+        tma_tensor_fc1_weight_sf = stage_args["tma_tensor_fc1_weight_sf"]
+        tma_atom_fc1_output = stage_args["tma_atom_fc1_output"]
+        tma_tensor_fc1_output = stage_args["tma_tensor_fc1_output"]
+        tma_atom_fc2_activation = stage_args["tma_atom_fc2_activation"]
+        tma_tensor_fc2_activation = stage_args["tma_tensor_fc2_activation"]
+        tma_atom_fc2_weight = stage_args["tma_atom_fc2_weight"]
+        tma_tensor_fc2_weight = stage_args["tma_tensor_fc2_weight"]
+        tma_atom_fc2_activation_sf = stage_args["tma_atom_fc2_activation_sf"]
+        tma_tensor_fc2_activation_sf = stage_args["tma_tensor_fc2_activation_sf"]
+        tma_atom_fc2_weight_sf = stage_args["tma_atom_fc2_weight_sf"]
+        tma_tensor_fc2_weight_sf = stage_args["tma_tensor_fc2_weight_sf"]
+        activation_gemm = stage_args["activation_gemm"]
+        fc1_weight_gemm = stage_args["fc1_weight_gemm"]
+        fc1_output_gemm = stage_args["fc1_output_gemm"]
+        activation_sf_gemm = stage_args["activation_sf_gemm"]
+        fc1_weight_sf_gemm = stage_args["fc1_weight_sf_gemm"]
+        fc1_output_sf_gemm = stage_args["fc1_output_sf_gemm"]
+        fc2_weight_gemm = stage_args["fc2_weight_gemm"]
+        fc2_output_gemm = stage_args["fc2_output_gemm"]
+        fc2_weight_sf_gemm = stage_args["fc2_weight_sf_gemm"]
+        fc1_output_sf_gemm_for_fc2_load = stage_args["fc1_output_sf_gemm_for_fc2_load"]
+        topk_scores = stage_args["topk_scores"]
+        fc1_done_counter = stage_args["fc1_done_counter"]
+        load_balance_counter = stage_args["load_balance_counter"]
+        offs = stage_args["offs"]
+        expert_token_sizes = stage_args["expert_token_sizes"]
+        cluster_layout_vmnk = stage_args["cluster_layout_vmnk"]
+        cluster_layout_sfb_vmnk = stage_args["cluster_layout_sfb_vmnk"]
+        fallback_cluster_layout_vmnk = stage_args["fallback_cluster_layout_vmnk"]
+        fallback_cluster_layout_sfb_vmnk = stage_args["fallback_cluster_layout_sfb_vmnk"]
+        a_smem_layout_staged = stage_args["a_smem_layout_staged"]
+        b_smem_layout_staged = stage_args["b_smem_layout_staged"]
+        sfa_smem_layout_staged = stage_args["sfa_smem_layout_staged"]
+        sfb_smem_layout_staged = stage_args["sfb_smem_layout_staged"]
+        d_smem_layout_staged = stage_args["d_smem_layout_staged"]
+        c_smem_layout_staged = stage_args["c_smem_layout_staged"]
+        tma_atom_c = stage_args["tma_atom_c"]
+        tma_tensor_c = stage_args["tma_tensor_c"]
+        overflow_flag = stage_args["overflow_flag"]
+        token_comm_args = stage_args["token_comm_args"]
+        fc2_output_sf = stage_args["fc2_output_sf"]
+        mega_peer_rank_ptr_mapper = stage_args["mega_peer_rank_ptr_mapper"]
+        mega_local_rank = stage_args["mega_local_rank"]
+        mega_local_workspace = stage_args["mega_local_workspace"]
+        mega_shared_workspace = stage_args["mega_shared_workspace"]
+        mega_activation = stage_args["mega_activation"]
+        mega_activation_sf = stage_args["mega_activation_sf"]
+        mega_pre_reduced_activation = stage_args["mega_pre_reduced_activation"]
+        mega_pre_reduced_activation_sf = stage_args["mega_pre_reduced_activation_sf"]
+        tma_atom_fc2_output = stage_args["tma_atom_fc2_output"]
+        fc2_tma_output = stage_args["fc2_tma_output"]
+        tma_atom_weight_fallback = stage_args["tma_atom_weight_fallback"]
+        tma_atom_fc1_weight_sf_fallback = stage_args["tma_atom_fc1_weight_sf_fallback"]
+        tma_atom_fc2_weight_fallback = stage_args["tma_atom_fc2_weight_fallback"]
+        tma_atom_fc2_weight_sf_fallback = stage_args["tma_atom_fc2_weight_sf_fallback"]
+        weight_descriptor_workspace = stage_args["weight_descriptor_workspace"]
         # MegaMoE (push model)
         if cutlass.const_expr(self.enable_token_comm):
             self._mega_device_workspace.assign_device_members(
@@ -2163,6 +2428,15 @@ class Sm107Mxfp8GluFc12Kernel:
             weight_descriptor_workspace=weight_descriptor_workspace,
             is_mixed_cga=self.is_mixed_cga,
         )
+        ring = self._fc1_ring_stage_geometry()
+        if cutlass.const_expr(ring is not None):
+            ext = dataclasses.replace(
+                ext,
+                fc1_ring_slots=ring["slots"],
+                fc1_ring_block_rows=ring["block_rows"],
+                fc2_read_done_pointer=self._mega_device_workspace.ptr(self.fc2_read_done_region),
+                fc2_read_target=ring["fc2_read_target"],
+            )
 
         warp_idx = cute.arch.warp_idx()
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
@@ -2217,70 +2491,381 @@ class Sm107Mxfp8GluFc12Kernel:
                 + bidy * cutlass.Int32(self.cluster_shape_mn[0])
                 + bidz * cutlass.Int32(self.cluster_shape_mn[0] * self.cluster_shape_mn[1])
             )
+            _split_ordinals = {}
+            if cutlass.const_expr(getattr(self, "comm_clusters", 0) > 0):
+                _split_ordinals = {
+                    "dispatch_cta_ordinal": self._dispatch_cta_ordinal(bidz, bidx),
+                    # token_in and token_back run on the same comm CTAs.
+                    "combine_cta_ordinal": self._dispatch_cta_ordinal(bidz, bidx),
+                }
             self.token_comm.assign_device_members(
                 device_workspace=self._mega_device_workspace,
                 token_comm_args=_mega_token_comm_args,
                 local_rank=mega_local_rank,
                 linear_cta_idx=_mega_linear_cta_idx,
+                **_split_ordinals,
             )
 
-        # SharedStorage (mainloop + epilogue SMEM). next's scheduler owns its own
-        # SMEM workspace, allocated separately below.
-        #
-        # The six mbarrier fields must stay adjacent, in order and unpadded for the folded init below.
-        @cute.struct
-        class SharedStorage:
-            a_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_a_stage * 2]
-            b_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_b_stage * 2]
-            acc_full_mbar_ptr: cute.struct.MemRange[
-                cutlass.Int64, self.num_acc_pipeline_stages * 2
-            ]
-            tmem_dealloc_mbar_ptr: cutlass.Int64
-            tmem_holding_buf: cutlass.Int32
-            epi_scratch: cute.struct.Align[
-                cute.struct.MemRange[
-                    cutlass.Int8, self.epilogue.scratch_bytes
-                ],
-                128,
-            ]
+        # Dedicated communication clusters: run the token-comm mainloop instead of the GEMM body;
+        # GEMM clusters schedule over their own compute ordinal.
+        _cta_split = getattr(self, "comm_clusters", 0) > 0
+        _sched_block_idx = cute.arch.block_idx()
+        _is_comm_cta = cutlass.Boolean(False)
+        if cutlass.const_expr(_cta_split):
+            _sbx, _sby, _split_cluster_idx = cute.arch.block_idx()
+            _sched_block_idx = (_sbx, _sby, self._compute_cluster_ordinal(_split_cluster_idx))
+            if cutlass.const_expr(cta_path is None):
+                # CTA-Sp S1 (shared FC1) runs on every CTA: the comm CTAs skip its GEMM body.
+                _is_comm_cta = self._is_dispatch_cta(_split_cluster_idx)
+            else:
+                # CTA-Sp S2 / S3: the caller already branched on the CTA kind.
+                _is_comm_cta = cta_path == "comm"
+            # CTA-Sp runs this body once per stage: comm CTAs run the mainloop only in the routed
+            # stage and skip the GEMM body in the shared stages. Under CTA-Sp the comm SMEM overlays
+            # the A/B rings, which comm CTAs never touch: the storage struct in front of them holds
+            # the 2-CTA TMEM dealloc mbarrier and tmem_holding_buf, which the TMEM allocator still
+            # writes (overlaying it corrupted dispatch staging at comm_warps 4,x).
+            if cutlass.const_expr(getattr(self, "comm_mainloop_in_stage", True)):
+                if cutlass.const_expr(body_overrides.get("preallocated_sA") is not None):
+                    _comm_smem_base = cute.recast_ptr(body_overrides["preallocated_sA"].iterator, dtype=cutlass.Int8)
+                else:
+                    _comm_smem_base = storage.a_full_mbar_ptr.data_ptr()
+                if _is_comm_cta:
+                    self._comm_cta_mainloop.run(self._comm_smem_workspace, _comm_smem_base)
+        if not _is_comm_cta:
+          self._run_fc12_compute_body(
+            smem=smem,
+            storage=storage,
+            tiled_mma=tiled_mma,
+            tiled_mma_sfb=tiled_mma_sfb,
+            tma_atom_fc1_activation_1=tma_atom_fc1_activation_1,
+            tma_tensor_fc1_activation_1=tma_tensor_fc1_activation_1,
+            tma_atom_weight=tma_atom_weight,
+            tma_tensor_weight=tma_tensor_weight,
+            tma_atom_fc1_activation_1_sf=tma_atom_fc1_activation_1_sf,
+            tma_tensor_fc1_activation_1_sf=tma_tensor_fc1_activation_1_sf,
+            tma_atom_fc1_weight_sf=tma_atom_fc1_weight_sf,
+            tma_tensor_fc1_weight_sf=tma_tensor_fc1_weight_sf,
+            tma_atom_fc1_output=tma_atom_fc1_output,
+            tma_tensor_fc1_output=tma_tensor_fc1_output,
+            tma_atom_fc2_activation=tma_atom_fc2_activation,
+            tma_tensor_fc2_activation=tma_tensor_fc2_activation,
+            tma_atom_fc2_weight=tma_atom_fc2_weight,
+            tma_tensor_fc2_weight=tma_tensor_fc2_weight,
+            tma_atom_fc2_activation_sf=tma_atom_fc2_activation_sf,
+            tma_tensor_fc2_activation_sf=tma_tensor_fc2_activation_sf,
+            tma_atom_fc2_weight_sf=tma_atom_fc2_weight_sf,
+            tma_tensor_fc2_weight_sf=tma_tensor_fc2_weight_sf,
+            fc1_weight_gemm=fc1_weight_gemm,
+            fc1_output_gemm=fc1_output_gemm,
+            fc1_output_sf_gemm=fc1_output_sf_gemm,
+            fc2_weight_gemm=fc2_weight_gemm,
+            fc2_output_gemm=fc2_output_gemm,
+            topk_scores=topk_scores,
+            fc1_done_counter=fc1_done_counter,
+            load_balance_counter=load_balance_counter,
+            offs=offs,
+            expert_token_sizes=expert_token_sizes,
+            cluster_layout_vmnk=cluster_layout_vmnk,
+            cluster_layout_sfb_vmnk=cluster_layout_sfb_vmnk,
+            fallback_cluster_layout_vmnk=fallback_cluster_layout_vmnk,
+            fallback_cluster_layout_sfb_vmnk=fallback_cluster_layout_sfb_vmnk,
+            a_smem_layout_staged=a_smem_layout_staged,
+            b_smem_layout_staged=b_smem_layout_staged,
+            sfa_smem_layout_staged=sfa_smem_layout_staged,
+            sfb_smem_layout_staged=sfb_smem_layout_staged,
+            d_smem_layout_staged=d_smem_layout_staged,
+            c_smem_layout_staged=c_smem_layout_staged,
+            tma_atom_c=tma_atom_c,
+            tma_tensor_c=tma_tensor_c,
+            token_comm_args=token_comm_args,
+            fc2_output_sf=fc2_output_sf,
+            mega_peer_rank_ptr_mapper=mega_peer_rank_ptr_mapper,
+            mega_local_rank=mega_local_rank,
+            mega_local_workspace=mega_local_workspace,
+            mega_shared_workspace=mega_shared_workspace,
+            mega_pre_reduced_activation=mega_pre_reduced_activation,
+            tma_atom_fc2_output=tma_atom_fc2_output,
+            fc2_tma_output=fc2_tma_output,
+            tma_atom_weight_fallback=tma_atom_weight_fallback,
+            tma_atom_fc1_weight_sf_fallback=tma_atom_fc1_weight_sf_fallback,
+            tma_atom_fc2_weight_fallback=tma_atom_fc2_weight_fallback,
+            tma_atom_fc2_weight_sf_fallback=tma_atom_fc2_weight_sf_fallback,
+            ext=ext,
+            warp_idx=warp_idx,
+            tidx=tidx,
+            use_2cta_instrs=use_2cta_instrs,
+            mma_tile_coord_v=mma_tile_coord_v,
+            is_leader_cta=is_leader_cta,
+            cta_rank_in_cluster=cta_rank_in_cluster,
+            is_fallback_cluster=is_fallback_cluster,
+            is_preferred_cluster=is_preferred_cluster,
+            block_in_cluster_coord_vmnk=block_in_cluster_coord_vmnk,
+            block_in_cluster_coord_sfb_vmnk=block_in_cluster_coord_sfb_vmnk,
+            sched_block_idx=_sched_block_idx,
+            **body_overrides,
+          )
 
-        _mbar_field_offsets = SharedStorage._offsets
-        _mbar_bytes = cutlass.Int64.width // 8
-        assert _mbar_field_offsets["b_full_mbar_ptr"] == (
-            _mbar_field_offsets["a_full_mbar_ptr"] + self.num_a_stage * 2 * _mbar_bytes
-        ), "SharedStorage: b_full_mbar_ptr must directly follow a_full_mbar_ptr"
-        assert _mbar_field_offsets["acc_full_mbar_ptr"] == (
-            _mbar_field_offsets["b_full_mbar_ptr"] + self.num_b_stage * 2 * _mbar_bytes
-        ), "SharedStorage: acc_full_mbar_ptr must directly follow b_full_mbar_ptr"
+        # CTA-Sp with comm CTAs: after S3 the GEMM CTAs only wait for the comm CTAs' token_back, so
+        # they requant the shared input x here (its standalone launch after the kernel is dropped).
+        # All warps must be out of the GEMM before the col-quant reuses the A/B rings.
+        if cutlass.const_expr(
+            getattr(self, "_inkernel_scq", None) is not None
+            and getattr(self, "three_stage_role", "") == "combine_shared_fc2"
+            and getattr(self, "comm_clusters", 0) > 0
+        ):
+            if not _is_comm_cta:
+                cute.arch.barrier()
+                _q = self._inkernel_scq
+                _q_cluster_size = self.cluster_shape_mn[0] * self.cluster_shape_mn[1]
+                _q_bx, _q_by, _ = cute.arch.block_idx()
+                _q_cta = (
+                    _sched_block_idx[2] * cutlass.Int32(_q_cluster_size)
+                    + _q_bx
+                    + _q_by * cutlass.Int32(self.cluster_shape_mn[0])
+                )
+                self.shared_col_quant.run_device(
+                    _q["src"], _q["src_sf"], _q["sizes"], _q["dst"], _q["dst_sf"],
+                    _q["tma_atom"], _q["tma_tensor"], _q["tma_atom_st"], _q["tma_tensor_st"],
+                    tidx=tidx,
+                    bidx=_q_cta,
+                    grid_dim_x=cutlass.Int32(self.compute_cluster_count * _q_cluster_size),
+                    warp_idx=warp_idx,
+                    lane_idx=cute.arch.lane_idx(),
+                    mbar_full=_q["mbar_full"],
+                    mbar_empty=_q["mbar_empty"],
+                    smem_base_1024=_q["smem_base"],
+                )
+                if cutlass.const_expr(getattr(self, "cta_sp_trace", False)):
+                    self.cta_sp_trace_stamp(self._cta_sp_local_workspace, 60)
+        # ════════════════════════════════════════════════════════════════════
+        # Kernel tail hook (MegaMoE-only; lean base = no-op)
+        # ════════════════════════════════════════════════════════════════════
+        if cutlass.const_expr(self.enable_token_comm):
+            lane_idx = cute.arch.lane_idx()
+            self.token_comm_hook_kernel_tail(
+                token_comm_args,
+                warp_idx=warp_idx,
+                lane_idx=lane_idx,
+                tidx=tidx,
+            )
 
-        smem = utils.SmemAllocator()
-        storage = smem.allocate(SharedStorage)
+    @cute.jit
+    def _launch_main_kernel(self, kernel_args, grid, stream) -> None:
+        """Launch ``kernel`` with the arguments ``__call__`` prepared; a multi-stage
+        kernel overrides this to collect each stage's arguments instead."""
+        self.kernel(*kernel_args).launch(
+            grid=grid,
+            block=[self.threads_per_cta, 1, 1],
+            cluster=(*self.cluster_shape_mn, 1),
+            stream=stream,
+            min_blocks_per_mp=self.occupancy,
+            use_pdl=self.use_pdl,
+            **(
+                dict(
+                    fallback_cluster=(
+                        *self.resolved_fallback_cluster_shape_mn,
+                        1,
+                    )
+                )
+                if self.is_mixed_cga
+                else {}
+            ),
+        )
+
+    def _check_schedule_inputs(
+        self,
+        offs: Optional[cute.Tensor],
+        expert_token_sizes: Optional[cute.Tensor],
+    ) -> None:
+        """Validate the host-side per-expert size inputs for this scheduler."""
+        # On the MegaMoE path the per-expert sizes come from the Router (device-side), so the
+        # caller supplies neither offs nor expert_token_sizes.
+        if not self.enable_token_comm and (offs is None) == (expert_token_sizes is None):
+            raise ValueError(
+                "Exactly one of `offs` / `expert_token_sizes` must be "
+                "provided; got "
+                f"offs={'set' if offs is not None else 'None'}, "
+                f"expert_token_sizes="
+                f"{'set' if expert_token_sizes is not None else 'None'}."
+            )
+
+    @cute.jit
+    def _assign_scheduler(
+        self,
+        *,
+        scheduler,
+        expert_token_sizes,
+        expert_token_prefix_sum,
+        block_idx,
+        smem_base,
+        is_fallback_cluster,
+        activation_token_count=None,
+    ) -> None:
+        """Bind the scheduler's per-CTA state; subclasses with another work domain override it.
+
+        ``activation_token_count`` (the FC1 activation's row count, a runtime value for a dynamic
+        layout) is for subclasses that derive their work domain from the input shape."""
+        _ = activation_token_count
+        scheduler.assign_device_members(
+            expert_token_sizes=expert_token_sizes,
+            expert_token_prefix_sum=expert_token_prefix_sum,
+            actual_expert_shape=None,
+            block_idx=block_idx,
+            smem_workspace=self.sched_smem_ws,
+            smem_base=smem_base,
+            device_workspace=self.sched_device_ws,
+            is_fallback_cluster=is_fallback_cluster,
+        )
+
+    @cute.jit
+    def _run_fc12_compute_body(
+        self,
+        *,
+        smem,
+        storage,
+        tiled_mma: cute.TiledMma,
+        tiled_mma_sfb: cute.TiledMma,
+        tma_atom_fc1_activation_1: cute.CopyAtom,
+        tma_tensor_fc1_activation_1: cute.Tensor,
+        tma_atom_weight: TmaAtomOrPair,
+        tma_tensor_weight: cute.Tensor,
+        tma_atom_fc1_activation_1_sf: cute.CopyAtom,
+        tma_tensor_fc1_activation_1_sf: cute.Tensor,
+        tma_atom_fc1_weight_sf: TmaAtomOrPair,
+        tma_tensor_fc1_weight_sf: cute.Tensor,
+        tma_atom_fc1_output: cute.CopyAtom,
+        tma_tensor_fc1_output: cute.Tensor,
+        tma_atom_fc2_activation: cute.CopyAtom,
+        tma_tensor_fc2_activation: cute.Tensor,
+        tma_atom_fc2_weight: TmaAtomOrPair,
+        tma_tensor_fc2_weight: cute.Tensor,
+        tma_atom_fc2_activation_sf: cute.CopyAtom,
+        tma_tensor_fc2_activation_sf: cute.Tensor,
+        tma_atom_fc2_weight_sf: TmaAtomOrPair,
+        tma_tensor_fc2_weight_sf: cute.Tensor,
+        fc1_weight_gemm: cute.Tensor,
+        fc1_output_gemm: cute.Tensor,
+        fc1_output_sf_gemm: cute.Tensor,
+        fc2_weight_gemm: cute.Tensor,
+        fc2_output_gemm: cute.Tensor,
+        topk_scores: cute.Tensor,
+        fc1_done_counter: cute.Tensor,
+        load_balance_counter: Optional[cute.Tensor],
+        offs: Optional[cute.Tensor],
+        expert_token_sizes: Optional[cute.Tensor],
+        cluster_layout_vmnk: cute.Layout,
+        cluster_layout_sfb_vmnk: cute.Layout,
+        fallback_cluster_layout_vmnk: cute.Layout,
+        fallback_cluster_layout_sfb_vmnk: cute.Layout,
+        a_smem_layout_staged: cute.ComposedLayout,
+        b_smem_layout_staged: cute.ComposedLayout,
+        sfa_smem_layout_staged: cute.Layout,
+        sfb_smem_layout_staged: cute.Layout,
+        d_smem_layout_staged: Union[cute.Layout, cute.ComposedLayout],
+        c_smem_layout_staged: Optional[Union[cute.Layout, cute.ComposedLayout]],
+        tma_atom_c: Optional[cute.CopyAtom],
+        tma_tensor_c: Optional[cute.Tensor],
+        token_comm_args,
+        fc2_output_sf: Optional[cute.Tensor],
+        mega_peer_rank_ptr_mapper,
+        mega_local_rank: Optional[cutlass.Int32],
+        mega_local_workspace: Optional[cute.Pointer],
+        mega_shared_workspace: Optional[cute.Pointer],
+        mega_pre_reduced_activation: Optional[cute.Tensor],
+        tma_atom_fc2_output: Optional[cute.CopyAtom],
+        fc2_tma_output: Optional[cute.Tensor],
+        tma_atom_weight_fallback: Optional[cute.CopyAtom],
+        tma_atom_fc1_weight_sf_fallback: Optional[cute.CopyAtom],
+        tma_atom_fc2_weight_fallback: Optional[cute.CopyAtom],
+        tma_atom_fc2_weight_sf_fallback: Optional[cute.CopyAtom],
+        ext,
+        warp_idx,
+        tidx,
+        use_2cta_instrs,
+        mma_tile_coord_v,
+        is_leader_cta,
+        cta_rank_in_cluster,
+        is_fallback_cluster,
+        is_preferred_cluster,
+        block_in_cluster_coord_vmnk,
+        block_in_cluster_coord_sfb_vmnk,
+        sched_block_idx,
+        preallocated_sched_smem_base: Optional[cute.Pointer] = None,
+        preallocated_token_comm_storage=None,
+        preallocated_sA: Optional[cute.Tensor] = None,
+        preallocated_sB: Optional[cute.Tensor] = None,
+        preallocated_sSFA: Optional[cute.Tensor] = None,
+        preallocated_sSFB: Optional[cute.Tensor] = None,
+        preallocated_epi_scratch_ptr: Optional[cute.Pointer] = None,
+        preallocated_tmem=None,
+        allocate_tmem: bool = True,
+        free_tmem: bool = True,
+        preallocated_a_mbar_ptr: Optional[cute.Pointer] = None,
+        preallocated_b_mbar_ptr: Optional[cute.Pointer] = None,
+        preallocated_acc_mbar_ptr: Optional[cute.Pointer] = None,
+    ) -> None:
+        """Run every FC12 warp role over SMEM/TMEM from ``kernel()`` or from a caller.
+
+        The ``preallocated_*`` arguments let a multi-stage kernel reuse one allocation
+        across consecutive calls; ``allocate_tmem`` / ``free_tmem`` select which call
+        allocates and which releases the accumulator TMEM.
+        """
 
         # next scheduler SMEM: a self-contained workspace carved from the same
         # allocator; its transport regions resolve against ``sched_smem_base``.
-        sched_storage = smem.allocate(self.sched_smem_ws.storage_class())
-        sched_smem_base = sched_storage.buffer.data_ptr()
+        if cutlass.const_expr(preallocated_sched_smem_base is not None):
+            sched_smem_base = preallocated_sched_smem_base
+        else:
+            sched_storage = smem.allocate(self.sched_smem_ws.storage_class())
+            sched_smem_base = sched_storage.buffer.data_ptr()
 
         # MegaMoE-only dispatch-warp SMEM (pull_buffer, mbarriers, etc.).
         # Kept out of ``SharedStorage`` so the lean path never allocates it.
-        TokenCommStorageCls = self.token_comm_extra_smem_storage_class()
-        if cutlass.const_expr(TokenCommStorageCls is not None):
-            token_comm_storage = smem.allocate(TokenCommStorageCls)
+        if cutlass.const_expr(preallocated_token_comm_storage is not None):
+            token_comm_storage = preallocated_token_comm_storage
         else:
-            token_comm_storage = None
+            TokenCommStorageCls = self.token_comm_extra_smem_storage_class()
+            if cutlass.const_expr(TokenCommStorageCls is not None):
+                token_comm_storage = smem.allocate(TokenCommStorageCls)
+            else:
+                token_comm_storage = None
 
         # ── Pipelines: separate producer/consumer groups for A and B. ──
 
+        a_mbar_ptr = (
+            preallocated_a_mbar_ptr
+            if cutlass.const_expr(preallocated_a_mbar_ptr is not None)
+            else storage.a_full_mbar_ptr.data_ptr()
+        )
+        b_mbar_ptr = (
+            preallocated_b_mbar_ptr
+            if cutlass.const_expr(preallocated_b_mbar_ptr is not None)
+            else storage.b_full_mbar_ptr.data_ptr()
+        )
+        acc_mbar_ptr = (
+            preallocated_acc_mbar_ptr
+            if cutlass.const_expr(preallocated_acc_mbar_ptr is not None)
+            else storage.acc_full_mbar_ptr.data_ptr()
+        )
+
         # Single-pass mbarrier init: one warp-0 region initializes the whole contiguous mbarrier
         # block instead of one init block per create(). Mixed CGA keeps the per-create path, and so
-        # does a cuTeDSL without PipelineUmmaAsync.create(defer_init=...).
-        _fold_mbar_init = _UMMA_ASYNC_HAS_DEFER_INIT and not self.is_mixed_cga
+        # do caller-provided barriers, whose three blocks need not be adjacent, and so does a cuTeDSL
+        # without PipelineUmmaAsync.create(defer_init=...).
+        _fold_mbar_init = (
+            _UMMA_ASYNC_HAS_DEFER_INIT
+            and not self.is_mixed_cga
+            and preallocated_a_mbar_ptr is None
+            and preallocated_b_mbar_ptr is None
+            and preallocated_acc_mbar_ptr is None
+        )
 
         a_pipeline_producer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, 1
         )
         a_pipeline = PipelineTmaUmmaMixedCga.create(
-            barrier_storage=storage.a_full_mbar_ptr.data_ptr(),
+            barrier_storage=a_mbar_ptr,
             num_stages=self.num_a_stage,
             producer_group=a_pipeline_producer_group,
             num_mma_consumer_warps=1,
@@ -2296,7 +2881,7 @@ class Sm107Mxfp8GluFc12Kernel:
             pipeline.Agent.Thread, 1
         )
         b_pipeline = PipelineTmaUmmaMixedCga.create(
-            barrier_storage=storage.b_full_mbar_ptr.data_ptr(),
+            barrier_storage=b_mbar_ptr,
             num_stages=self.num_b_stage,
             producer_group=b_pipeline_producer_group,
             num_mma_consumer_warps=1,
@@ -2317,7 +2902,7 @@ class Sm107Mxfp8GluFc12Kernel:
             pipeline.Agent.Thread, num_acc_consumer_threads
         )
         acc_pipeline = pipeline.PipelineUmmaAsync.create(
-            barrier_storage=storage.acc_full_mbar_ptr.data_ptr(),
+            barrier_storage=acc_mbar_ptr,
             num_stages=self.num_acc_pipeline_stages,
             producer_group=acc_pipeline_producer_group,
             consumer_group=acc_pipeline_consumer_group,
@@ -2329,7 +2914,7 @@ class Sm107Mxfp8GluFc12Kernel:
         # Deferred single-pass init of the contiguous mbarrier block (adjacency asserted above).
         if cutlass.const_expr(_fold_mbar_init):
             if warp_idx == 0:
-                _mbar_flat = storage.a_full_mbar_ptr.data_ptr()
+                _mbar_flat = a_mbar_ptr
                 _mbar_lane = cute.arch.lane_idx()
                 _mbar_offset = 0
                 for _segment_stage_count, _segment_arrive_count in (
@@ -2347,25 +2932,37 @@ class Sm107Mxfp8GluFc12Kernel:
                     _mbar_offset += _segment_stage_count
 
         # TMEM allocator
-        tmem_alloc_barrier = pipeline.NamedBarrier(
-            barrier_id=self.tmem_alloc_sync_bar_id,
-            num_threads=32 * len((self.mma_warp_id, *self.epilogue_warp_id)),
-        )
-        tmem = utils.TmemAllocator(
-            storage.tmem_holding_buf.ptr,
-            barrier_for_retrieve=tmem_alloc_barrier,
-            allocator_warp_id=self.epilogue_warp_id[0],
-            is_two_cta=use_2cta_instrs,
-            two_cta_tmem_dealloc_mbar_ptr=storage.tmem_dealloc_mbar_ptr.ptr,
-            arch=self.arch,
-        )
+        if cutlass.const_expr(preallocated_tmem is not None):
+            tmem = preallocated_tmem
+            tmem._num_allocated_columns = (
+                0 if cutlass.const_expr(allocate_tmem) else self.num_tmem_alloc_cols
+            )
+        else:
+            tmem_alloc_barrier = pipeline.NamedBarrier(
+                barrier_id=self.tmem_alloc_sync_bar_id,
+                num_threads=32 * len((self.mma_warp_id, *self.epilogue_warp_id)),
+            )
+            tmem = utils.TmemAllocator(
+                storage.tmem_holding_buf.ptr,
+                barrier_for_retrieve=tmem_alloc_barrier,
+                allocator_warp_id=self.epilogue_warp_id[0],
+                is_two_cta=use_2cta_instrs,
+                two_cta_tmem_dealloc_mbar_ptr=storage.tmem_dealloc_mbar_ptr.ptr,
+                arch=self.arch,
+            )
 
         scheduler = self.scheduler
-        if cutlass.const_expr(self.enable_token_comm):
+        if cutlass.const_expr(self.sched_sizes_from_router):
             _sched_expert_sizes = self.token_comm.local_expert_sizes(
                 self._mega_device_workspace, mega_local_rank
             )
             _sched_prefix_sum = None
+        else:
+            _sched_expert_sizes = expert_token_sizes
+            _sched_prefix_sum = offs
+        # MegaMoE: the scheduler's device state (atomic work-id counters) lives in the
+        # mega workspace, whichever source the expert sizes come from.
+        if cutlass.const_expr(self.enable_token_comm):
             self.sched_device_ws.assign_device_members(
                 cute.make_ptr(
                     cutlass.Uint8,
@@ -2378,9 +2975,6 @@ class Sm107Mxfp8GluFc12Kernel:
                 ),
                 mega_shared_workspace,
             )
-        else:
-            _sched_expert_sizes = expert_token_sizes
-            _sched_prefix_sum = offs
         # Lean atomic mode: point the scheduler's work-id counter region at the caller's
         # load_balance_counter buffer.
         if cutlass.const_expr(
@@ -2407,48 +3001,63 @@ class Sm107Mxfp8GluFc12Kernel:
             # The uninitialized scheduler must not be captured by dynamic-if regions below.
             scheduler = None
         else:
-            scheduler.assign_device_members(
+            self._assign_scheduler(
+                scheduler=scheduler,
                 expert_token_sizes=_sched_expert_sizes,
                 expert_token_prefix_sum=_sched_prefix_sum,
-                actual_expert_shape=None,
-                block_idx=cute.arch.block_idx(),
-                smem_workspace=self.sched_smem_ws,
+                block_idx=sched_block_idx,
                 smem_base=sched_smem_base,
-                device_workspace=self.sched_device_ws,
                 is_fallback_cluster=_sched_is_fallback,
+                activation_token_count=tma_tensor_fc1_activation_1.shape[0],
             )
             sched_consumer = scheduler.make_consumer()
 
-        pipeline_init_arrive_mixed_cga(
-            self.cluster_shape_mn,
-            self.resolved_fallback_cluster_shape_mn,
-            is_fallback_cluster,
-            is_relaxed=True,
-        )
+        if cutlass.const_expr(self.cta_sp_transfer_skip_arrive):
+            # The transfer warps already arrived on this barrier during the previous stage.
+            if warp_idx < self.dispatch_warp_id[0]:
+                pipeline_init_arrive_mixed_cga(
+                    self.cluster_shape_mn,
+                    self.resolved_fallback_cluster_shape_mn,
+                    is_fallback_cluster,
+                    is_relaxed=True,
+                )
+        else:
+            pipeline_init_arrive_mixed_cga(
+                self.cluster_shape_mn,
+                self.resolved_fallback_cluster_shape_mn,
+                is_fallback_cluster,
+                is_relaxed=True,
+            )
 
         # ── SMEM tensors A / B / SFA / SFB (shared by fc1 / fc2) ──
-        sA = smem.allocate_tensor(
-            element_type=self.a_dtype,
-            layout=a_smem_layout_staged.outer,
-            byte_alignment=128,
-            swizzle=a_smem_layout_staged.inner,
-        )
-        sB = smem.allocate_tensor(
-            element_type=self.b_dtype,
-            layout=b_smem_layout_staged.outer,
-            byte_alignment=128,
-            swizzle=b_smem_layout_staged.inner,
-        )
-        sSFA = smem.allocate_tensor(
-            element_type=self.sf_dtype,
-            layout=sfa_smem_layout_staged,
-            byte_alignment=128,
-        )
-        sSFB = smem.allocate_tensor(
-            element_type=self.sf_dtype,
-            layout=sfb_smem_layout_staged,
-            byte_alignment=128,
-        )
+        if cutlass.const_expr(preallocated_sA is not None):
+            sA = preallocated_sA
+            sB = preallocated_sB
+            sSFA = preallocated_sSFA
+            sSFB = preallocated_sSFB
+        else:
+            sA = smem.allocate_tensor(
+                element_type=self.a_dtype,
+                layout=a_smem_layout_staged.outer,
+                byte_alignment=128,
+                swizzle=a_smem_layout_staged.inner,
+            )
+            sB = smem.allocate_tensor(
+                element_type=self.b_dtype,
+                layout=b_smem_layout_staged.outer,
+                byte_alignment=128,
+                swizzle=b_smem_layout_staged.inner,
+            )
+            sSFA = smem.allocate_tensor(
+                element_type=self.sf_dtype,
+                layout=sfa_smem_layout_staged,
+                byte_alignment=128,
+            )
+            sSFB = smem.allocate_tensor(
+                element_type=self.sf_dtype,
+                layout=sfb_smem_layout_staged,
+                byte_alignment=128,
+            )
 
         acc_shape = tiled_mma.partition_shape_C(self.mma_tiler[:2])
 
@@ -2463,6 +3072,11 @@ class Sm107Mxfp8GluFc12Kernel:
             self.resolved_fallback_cluster_shape_mn,
             is_fallback_cluster,
         )
+        if cutlass.const_expr(self.cta_sp_transfer_pre_arrive):
+            # Arrive now on the next stage's init barrier so the compute warps can start that
+            # stage while this stage's transfer work (token_back) is still running.
+            if warp_idx >= self.dispatch_warp_id[0]:
+                cute.arch.cluster_arrive_relaxed()
 
         mma_tiler_k = self.mma_tiler[2]
         k_tile_cnt_fc1 = (fc1_weight_gemm.shape[1] + mma_tiler_k - 1) // mma_tiler_k
@@ -2510,7 +3124,10 @@ class Sm107Mxfp8GluFc12Kernel:
                 # into a fixed logical preferred-cluster group BEFORE any claim.
                 if cutlass.const_expr(
                     self.is_mixed_cga
-                    and self.load_balance_mode == "atomic_counter"
+                    and (
+                        self.load_balance_mode == "atomic_counter"
+                        or getattr(scheduler, "needs_fallback_registration", False)
+                    )
                 ):
                     scheduler.initialize_fallback_group()
                 # MegaMoE: block until the Router has published this rank's per-expert sizes
@@ -2691,7 +3308,11 @@ class Sm107Mxfp8GluFc12Kernel:
                         iket.range_pop()
 
                     cute.arch.load(counter_ptr, counter_ptr.dtype, sem="acquire", scope="gpu")
-                    cute.arch.fence_proxy("async")
+                    # The FC1 output was written to global memory by other CTAs with generic
+                    # stores and published by their fc1_done release; the A TMA below reads it
+                    # through the async proxy. Only that global generic->async ordering is
+                    # needed, so fence the global state space only: the unqualified
+                    # fence.proxy.async lowers to MEMBAR.ALL.GPU (~0.9 us per FC2 tile here).
                     cute.arch.fence_proxy("async.global")
 
                     k_tile_cnt = k_tile_cnt_fc2
@@ -3197,7 +3818,8 @@ class Sm107Mxfp8GluFc12Kernel:
             tCrA = tiled_mma.make_fragment_A(sA)
             tCrB = tiled_mma.make_fragment_B(sB)
 
-            tmem.wait_for_alloc()
+            if cutlass.const_expr(allocate_tmem):
+                tmem.wait_for_alloc()
             acc_tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             acc_base = cute.make_tensor(acc_tmem_ptr, acc_fake.layout)
 
@@ -3404,7 +4026,11 @@ class Sm107Mxfp8GluFc12Kernel:
         # FC1 (sD + optional sC) and FC2 (sFC2 or sRED) scratch have
         # mutually-exclusive task-tile lifetimes.  Reinterpret one aligned raw
         # slab with each path's own dtype/layout after the tile-boundary drain.
-        epi_scratch_ptr = storage.epi_scratch.data_ptr()
+        epi_scratch_ptr = (
+            preallocated_epi_scratch_ptr
+            if cutlass.const_expr(preallocated_epi_scratch_ptr is not None)
+            else storage.epi_scratch.data_ptr()
+        )
         sD = cute.make_tensor(
             cute.recast_ptr(
                 epi_scratch_ptr,
@@ -3456,8 +4082,9 @@ class Sm107Mxfp8GluFc12Kernel:
             if cutlass.const_expr(self.breuse_two_warpgroups):
                 cute.arch.setmaxregister_increase(self.num_regs_epilogue_warps)
 
-            tmem.allocate(self.num_tmem_alloc_cols)
-            tmem.wait_for_alloc()
+            if cutlass.const_expr(allocate_tmem):
+                tmem.allocate(self.num_tmem_alloc_cols)
+                tmem.wait_for_alloc()
             acc_tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             acc_tensor = cute.make_tensor(acc_tmem_ptr, acc_fake.layout)
 
@@ -3532,7 +4159,7 @@ class Sm107Mxfp8GluFc12Kernel:
                 _run_extra["gmem_fc2_tma_output"] = fc2_tma_output
             if cutlass.const_expr(self.epilogue.fc2_reduce_coalesce):
                 _run_extra["smem_fc2_reduce_buffer"] = sRED
-            if cutlass.const_expr(self.enable_token_comm):
+            if cutlass.const_expr(self.fc2_epilogue_to_token_pool):
                 # MegaMoE (push model): bridge next's TokenComm accessors + peer mapper into
                 # the epilogue's Fc2OutputDest peer-store expectations.
                 _epi_comm = _EpilogueCommView(
@@ -3553,9 +4180,20 @@ class Sm107Mxfp8GluFc12Kernel:
             else:
                 self.epilogue.run(**_run_kwargs, **_run_extra)
 
-            tmem.relinquish_alloc_permit()
-            tmem.free(acc_tmem_ptr)
-            if cutlass.const_expr(self.enable_token_comm):
+            if cutlass.const_expr(free_tmem):
+                tmem.relinquish_alloc_permit()
+                tmem.free(acc_tmem_ptr)
+            # System-scope fence only when the epilogue itself writes peer memory (epi_warps
+            # token_back or in-kernel top-k reduce). Otherwise its FC2 stores are local, published
+            # by fc2_done releases, and the kernel tail's grid sync + leader fence.acq_rel.sys
+            # orders them for other ranks.
+            if cutlass.const_expr(
+                self.enable_token_comm
+                and (
+                    not getattr(self.epilogue, "_token_back_by_dispatch", False)
+                    or getattr(self, "reduce_topk_in_kernel", False)
+                )
+            ):
                 cute.arch.fence_acq_rel_sys()
 
         # ════════════════════════════════════════════════════════════════════
@@ -3564,7 +4202,8 @@ class Sm107Mxfp8GluFc12Kernel:
         #
         # ``enable_token_comm=False`` → warps 8-11 don't exist (threads_per_cta
         # = 256), so the guard is const_expr-eliminated in the lean path.
-        if cutlass.const_expr(self.enable_token_comm):
+        # (Dedicated comm clusters: the GEMM CTAs run no transfer work.)
+        if cutlass.const_expr(self.enable_token_comm and getattr(self, "comm_clusters", 0) == 0):
             if warp_idx >= self.dispatch_warp_id[0]:
                 lane_idx_for_dispatch = cute.arch.lane_idx()
                 if cutlass.const_expr(self.token_back_standalone):
@@ -3592,14 +4231,3 @@ class Sm107Mxfp8GluFc12Kernel:
                         lane_idx=lane_idx_for_dispatch,
                         tidx=tidx,
                     )
-
-            # ════════════════════════════════════════════════════════════════════
-            # Kernel tail hook (MegaMoE-only; lean base = no-op)
-            # ════════════════════════════════════════════════════════════════════
-            lane_idx = cute.arch.lane_idx()
-            self.token_comm_hook_kernel_tail(
-                token_comm_args,
-                warp_idx=warp_idx,
-                lane_idx=lane_idx,
-                tidx=tidx,
-            )

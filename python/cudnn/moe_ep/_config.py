@@ -172,6 +172,9 @@ class MoeEpConfig:
             if tuning._effective_input_dedup_mode != "off":
                 raise ValueError(f"{name}.input_dedup_mode must be 'off' or None")
         backward = self.training_backward_tuning
+        for name in ("inference_tuning", "training_backward_tuning"):
+            if getattr(self, name).shared_expert_token_back_warps is not None:
+                raise ValueError(f"{name}.shared_expert_token_back_warps is only supported in training_forward_tuning")
         if backward.token_back_mode not in ("epi_warps", "standalone_warps"):
             raise ValueError("training_backward_tuning requires token_back_mode='epi_warps' or 'standalone_warps'")
         for name, default in _FORWARD_KERNEL_TUNING_DEFAULTS:
