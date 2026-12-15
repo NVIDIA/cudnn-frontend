@@ -29,7 +29,15 @@ from cudnn.frost.tile_dsl.handles import GmemTileTmaSlice, SmemTile
 from cudnn.frost.tile_dsl.mask import compute_kv_loop_bounds
 from cudnn.frost.tile_dsl.pointwise import fp32_to_fp16, opaque_f32_zero
 from cudnn.frost.tile_dsl.regtile import RegTile, vec_concat
-from cudnn.frost.tile_dsl.scheduler import SCHED_LPT_L2, SCHED_NATURAL, lpt_l2_launch, lpt_l2_launch_coords, lpt_tile_coords
+from cudnn.frost.tile_dsl.scheduler import (
+    SCHED_LPT_L2,
+    SCHED_NATURAL,
+    lpt_l2_launch,
+    lpt_l2_launch_coords,
+    lpt_l2_pow2_bytes,
+    lpt_l2_tile_coords,
+    lpt_tile_coords,
+)
 from cudnn.frost.tile_dsl.thd import TENSOR_MAP_QWORDS, THD_MAPS_OFF
 from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_store_commit, tma_store_tile, tma_store_wait
 from cudnn.sdpa.fwd.config_sm100 import pack_gqa_group_size
@@ -410,6 +418,8 @@ class SM90FusedMultiHeadAttentionForward:
         prims.fence_mbarrier_init()
         prims.barrier_cta_sync()
         tile_id, head, batch = cute.arch.block_idx()
+        if cutlass.const_expr(not self.runtime_s):
+            q_len, kv_len = cutlass.Int32(self.s_q), cutlass.Int32(self.s_kv)
         # Facts the key carries let the length arithmetic fold: a square plan's diagonal offset is 0, and a whole-tile
         # Q length divides by the tile exactly.
         if cutlass.const_expr(self.square):
@@ -419,7 +429,13 @@ class SM90FusedMultiHeadAttentionForward:
             if cutlass.const_expr(self.square):
                 kv_len = q_len
         q_tiles = (q_len + self.tokens_per_tile - 1) // self.tokens_per_tile
-        if cutlass.const_expr(self.sched_policy == SCHED_LPT_L2):
+        if cutlass.const_expr(self.sched_policy == SCHED_LPT_L2 and not self.runtime_s):
+            row_bytes = 2 * self.HEAD_TILE * self.storage_dtype.bytes
+            l2_bytes = lpt_l2_pow2_bytes(self.s_kv, row_bytes, SCHED_L2_BUDGET_BYTES)
+            tile_id, head, batch = lpt_l2_tile_coords(
+                tile_id, cutlass.Int32(self.heads), cutlass.Int32(self.b), q_tiles, self.heads // self.h_kv, kv_len, row_bytes, l2_bytes
+            )
+        elif cutlass.const_expr(self.sched_policy == SCHED_LPT_L2):
             tile_id, head, batch = lpt_l2_launch_coords(tile_id, cutlass.Int32(self.heads), cutlass.Int32(self.b), q_tiles, self.heads // self.h_kv, lpt_l2)
         elif cutlass.const_expr(self.sched_policy != SCHED_NATURAL):
             tile_id, head, batch = lpt_tile_coords(tile_id, cutlass.Int32(self.heads), cutlass.Int32(self.b), q_tiles)
@@ -554,8 +570,10 @@ class SM90FusedMultiHeadAttentionForward:
         self.split_kv = split_kv
         self.thd_varlen = thd_varlen
         self.page_size = page_size
-        # Dense unpaged launches read S_q and S_kv from the views (__call__).
-        self.runtime_s = not thd_varlen and page_size == 0
+        # Dense unpaged launches read S_q and S_kv from the views (__call__), except causal plans of whole-tile lengths:
+        # those keep S in the key, as a runtime S costs their short launches more than its compiles save.
+        whole_tiles = self.s_q % self.Q_TILE == 0 and self.s_kv % self.KV_TILE == 0
+        self.runtime_s = not thd_varlen and page_size == 0 and not (self.mask_flags & MASK_CAUSAL and whole_tiles)
         self.kv_tma_rows = min(page_size, self.KV_TILE) if page_size else self.KV_TILE
         self.thd_origins = thd_origins if thd_varlen else None
         # Dense graphs clamp per-sequence device lengths to the declared envelope; THD
@@ -1034,7 +1052,7 @@ class SM90FusedMultiHeadAttentionForward:
             q_len, kv_len = cutlass.Int32(q.shape[2]), cutlass.Int32(k.shape[2])
         q_tiles = (q_len + self.tokens_per_tile - 1) // self.tokens_per_tile
         lpt_l2 = None
-        if cutlass.const_expr(self.sched_policy == SCHED_LPT_L2):
+        if cutlass.const_expr(self.sched_policy == SCHED_LPT_L2 and self.runtime_s):
             row_bytes = 2 * self.HEAD_TILE * self.storage_dtype.bytes
             lpt_l2 = lpt_l2_launch(cutlass.Int32(self.heads), cutlass.Int32(self.b), q_tiles, self.heads // self.h_kv, kv_len, row_bytes, SCHED_L2_BUDGET_BYTES)
         # The LPT policies launch the same tiles on one axis, which kernel unflattens.
@@ -1154,7 +1172,8 @@ def compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, lse
     """Compile one dense D64 pointer artifact without allocating device storage.
 
     The artifact reads S_q and S_kv from the launch; its key names only whether S_q is whole Q tiles and each port's
-    stride order, so the plans of one batch and head shape share it across sequence lengths."""
+    stride order, so the plans of one batch and head shape share it across sequence lengths. A causal plan whose S_q and
+    S_kv are whole tiles keeps both in the key (``runtime_s``)."""
     if (d_qk, d_v) != (64, 64):
         raise ValueError("native SM90 D64 requires exact D_QK=D_V=64")
     why = native_d64_mismatch(bottom_right=PARAMS.causal and PARAMS.bottom_right is not False, s_q=s_q, s_kv=s_kv)
@@ -1186,6 +1205,7 @@ def compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, lse
         q_rows_full=kernel.q_rows_full,
         square=kernel.square,
         kv_aligned=kernel.kv_aligned,
+        s=None if kernel.runtime_s else (s_q, s_kv),
         tma_orders=kernel.tma_orders,
         target=target,
         d_qk=d_qk,

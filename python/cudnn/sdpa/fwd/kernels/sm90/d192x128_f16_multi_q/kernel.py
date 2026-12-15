@@ -69,7 +69,15 @@ from cudnn.frost.tile_dsl.handles import GmemTileTmaSlice, SmemTile
 from cudnn.frost.tile_dsl.mask import compute_kv_loop_bounds
 from cudnn.frost.tile_dsl.pointwise import fp32_to_fp16, opaque_f32_zero
 from cudnn.frost.tile_dsl.regtile import RegTile, vec_concat
-from cudnn.frost.tile_dsl.scheduler import SCHED_LPT_L2, SCHED_NATURAL, lpt_l2_launch, lpt_l2_launch_coords, lpt_tile_coords
+from cudnn.frost.tile_dsl.scheduler import (
+    SCHED_LPT_L2,
+    SCHED_NATURAL,
+    lpt_l2_launch,
+    lpt_l2_launch_coords,
+    lpt_l2_pow2_bytes,
+    lpt_l2_tile_coords,
+    lpt_tile_coords,
+)
 from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_store_commit, tma_store_tile, tma_store_wait
 from cudnn.sdpa.fwd.config_sm90 import D192_128_FLAVOR, SCALE_POSITIVE, SCALE_ZERO
 from cudnn.sdpa.fwd.kernels.sm90.prepared_host import compile_host, host as _host  # noqa: F401 (read by prepared._positional_order)
@@ -277,12 +285,14 @@ class SM90FusedMultiHeadAttentionForward:
         # online_softmax's row-validity test and the partial-tile walk fold away.
         self.q_rows_full = self.s_q % self.Q_TILE == 0 and not self.dense_q_lengths
         self.square = self.s_q == self.s_kv
+        # Non-causal plans keep S in the key: a runtime S costs their short launches more than its compiles save.
+        self.runtime_s = bool(self.mask_flags & MASK_CAUSAL)
         # A live row r of a square causal plan sees columns <= r < S_q == S_kv, so the KV-tail mask is implied; a
         # constant length lets the compiler fold it, and a runtime one needs it dropped here.
         causal_bounds_kv = self.square and self.mask_flags & MASK_CAUSAL and not (self.dense_q_lengths or self.dense_kv_lengths)
         # S_kv a whole number of KV tiles leaves no column past the tail: the key says so (S_kv % KV_TILE).
-        self.kv_aligned = self.s_kv % self.KV_TILE == 0 and not self.dense_kv_lengths
-        self.kv_tail_mask = MASK_NONE if causal_bounds_kv or self.kv_aligned else MASK_PADDED
+        self.kv_aligned = self.runtime_s and self.s_kv % self.KV_TILE == 0 and not self.dense_kv_lengths
+        self.kv_tail_mask = MASK_NONE if self.runtime_s and (causal_bounds_kv or self.kv_aligned) else MASK_PADDED
         # SMEM elements per tile; a compute warpgroup's O half is WG_ROWS x HEAD_V.
         self.q_tile_elems = self.Q_TILE * self.HEAD_QK
         self.k_tile_elems = self.KV_TILE * self.HEAD_QK
@@ -840,7 +850,7 @@ class SM90FusedMultiHeadAttentionForward:
                 unmasked_end = cute.math.min(work.iterations, cute.math.max(masked_end, right - lo))
                 # Without causal or per-batch Q lengths only the first tile can be partial (KV tail, masked by
                 # overlap_first_tile), so phases 1 and 3 are empty: say so statically, as a constant length would.
-                boundary_phases = cutlass.const_expr((self.mask_flags & MASK_CAUSAL) or self.dense_q_lengths)
+                boundary_phases = cutlass.const_expr(not self.runtime_s or (self.mask_flags & MASK_CAUSAL) or self.dense_q_lengths)
                 if cutlass.const_expr(not boundary_phases):
                     masked_end, unmasked_end = cutlass.Int32(1), work.iterations
                 # Step t issues QK(t) with PV(t-1) and runs tile t's softmax; the drain issues the last PV.
@@ -923,7 +933,7 @@ class SM90FusedMultiHeadAttentionForward:
         # under causal, by the diagonal of the CTA's last row.
         bounds = compute_kv_loop_bounds(q_base, q_len, kv_len, 0, self.mask_flags, self.KV_TILE, self.Q_TILE, bottom_right=self.kv_loop_bottom_right)
         iterations = cute.math.max(cutlass.Int32(0), bounds.right)
-        if cutlass.const_expr(self.square and not (self.dense_q_lengths or self.dense_kv_lengths)):
+        if cutlass.const_expr(self.runtime_s and self.square and not (self.dense_q_lengths or self.dense_kv_lengths)):
             # A launched tile of a square plan has a row r < S_kv, so its KV range holds at least one tile.
             iterations = cute.math.max(cutlass.Int32(1), bounds.right)
         if cutlass.const_expr(self.dense_q_lengths):
@@ -1084,6 +1094,8 @@ class SM90FusedMultiHeadAttentionForward:
         # One (Q tile, head, batch) work tile per CTA; the LPT policies unflatten the single
         # grid axis they launch.
         tile, head, batch = cute.arch.block_idx()
+        if cutlass.const_expr(not self.runtime_s):
+            s_q, s_kv = cutlass.Int32(self.s_q), cutlass.Int32(self.s_kv)
         # Facts the key carries let the length arithmetic fold: a square plan's diagonal offset is 0, and a whole-tile
         # Q length divides by the tile exactly.
         if cutlass.const_expr(self.square):
@@ -1093,7 +1105,11 @@ class SM90FusedMultiHeadAttentionForward:
             if cutlass.const_expr(self.square):
                 s_kv = s_q
         q_tiles = (s_q + self.Q_TILE - 1) // self.Q_TILE
-        if cutlass.const_expr(self.sched_policy == SCHED_LPT_L2):
+        if cutlass.const_expr(self.sched_policy == SCHED_LPT_L2 and not self.runtime_s):
+            row_bytes = (self.HEAD_QK + self.HEAD_V) * self.storage_dtype.bytes
+            l2_bytes = lpt_l2_pow2_bytes(self.s_kv, row_bytes, SCHED_L2_BUDGET_BYTES)
+            tile, head, batch = lpt_l2_tile_coords(tile, cutlass.Int32(self.heads), cutlass.Int32(self.b), q_tiles, self.qh_per_kh, s_kv, row_bytes, l2_bytes)
+        elif cutlass.const_expr(self.sched_policy == SCHED_LPT_L2):
             tile, head, batch = lpt_l2_launch_coords(tile, cutlass.Int32(self.heads), cutlass.Int32(self.b), q_tiles, self.qh_per_kh, lpt_l2)
         elif cutlass.const_expr(self.sched_policy != SCHED_NATURAL):
             tile, head, batch = lpt_tile_coords(tile, cutlass.Int32(self.heads), cutlass.Int32(self.b), q_tiles)
@@ -1163,6 +1179,8 @@ class SM90FusedMultiHeadAttentionForward:
         )
         # S_q and S_kv are the views' runtime extents, so one artifact serves every length of its key.
         s_q, s_kv = cutlass.Int32(q.shape[2]), cutlass.Int32(k.shape[2])
+        if cutlass.const_expr(not self.runtime_s):
+            s_q, s_kv = cutlass.Int32(self.s_q), cutlass.Int32(self.s_kv)
         q_tiles = (s_q + self.Q_TILE - 1) // self.Q_TILE
         # The LPT policies launch the same tiles on one axis, which kernel unflattens.
         grid = (q_tiles, cutlass.Int32(self.heads), cutlass.Int32(self.b))
@@ -1172,7 +1190,7 @@ class SM90FusedMultiHeadAttentionForward:
         # LPT_L2 blocks a power of two of whole KV groups (one KV head and the query heads reading it) within the L2
         # budget; the host decodes that blocking once per launch and the kernel only divides by it.
         lpt_l2 = None
-        if cutlass.const_expr(self.sched_policy == SCHED_LPT_L2):
+        if cutlass.const_expr(self.sched_policy == SCHED_LPT_L2 and self.runtime_s):
             row_bytes = (self.HEAD_QK + self.HEAD_V) * self.storage_dtype.bytes
             lpt_l2 = lpt_l2_launch(cutlass.Int32(self.heads), cutlass.Int32(self.b), q_tiles, self.qh_per_kh, s_kv, row_bytes, SCHED_L2_BUDGET_BYTES)
         if cutlass.const_expr(sinks is not None):
@@ -1258,8 +1276,8 @@ def compile(  # noqa: A001
 def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, lse_stride, *, target, d_qk, d_v, persistent_ctas):
     """Build the compiled launcher for :func:`compile`.
 
-    ``compiled_cache`` persists it across processes. The artifact reads S_q and S_kv at launch, so its key names only
-    whether S_q is whole Q tiles and each port's stride order.
+    ``compiled_cache`` persists it across processes. A causal artifact reads S_q and S_kv at launch, so its key names only
+    whether S_q is whole Q tiles and each port's stride order; a non-causal one keeps both in the key (``runtime_s``).
     """
     kernel = SM90FusedMultiHeadAttentionForward(
         (b, h_q, h_kv, s_q, s_kv),
@@ -1294,6 +1312,7 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
         q_rows_full=kernel.q_rows_full,
         square=kernel.square,
         kv_aligned=kernel.kv_aligned,
+        s=None if kernel.runtime_s else (s_q, s_kv),
         tma_orders=kernel.tma_orders,
         target=target,
         d_qk=d_qk,
