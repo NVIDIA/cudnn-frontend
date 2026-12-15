@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""One compiled launcher with one fresh, aligned scratch allocation."""
+"""One compiled launcher with optional aligned scratch allocation."""
 
 from functools import lru_cache
 import hashlib

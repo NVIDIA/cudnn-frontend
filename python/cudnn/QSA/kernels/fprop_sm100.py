@@ -4,16 +4,18 @@
 """QSA forward for SM100/103: gathered four-token blocks and packed GQA.
 
 Each CTA processes one query, or up to 32 in gated tiles, for one KV head.
-Sixteen gather warps fill a three-stage K/V ring. One MMA warp overlaps scores with the
-current softmax and value product. The two softmax groups split the head
-columns; a group of at most 12 heads uses eight columns and four columns
-(a 6-head group occupies the first six; the padded Q rows stay zero).
-The compact block list is streamed from global memory; its width has no
-compile-time limit. All token addresses use the supplied block spans.
+Sixteen gather warps fill a three-stage K/V ring (or one stage when short
+bitmap compaction is fused into shared memory up to 256 blocks). One MMA warp
+overlaps scores with the current softmax and value product. The two softmax
+groups split the head columns; a group of at most 12 heads uses eight columns
+and four columns (smaller groups occupy the leading columns while padded Q rows
+stay zero). The compact block list is streamed from global memory unless fused
+in shared memory. All token addresses use the supplied block spans.
 
-Barrier counts: Q full=1 TMA issuer; KV full=16 TMA issuers; KV empty,
-score full and value done=1 MMA issuer; score empty, P full and TMEM
-release=256 softmax lanes. Empty rings start at phase 1; full rings at 0.
+Barrier counts: Q full=1 TMA issuer; KV full=16 gather warps (TMA bytes or
+plain arrive after zeroing empty fused tiles); KV empty, score full and value
+done=1 MMA issuer; score empty, P full and TMEM release=256 softmax lanes.
+Empty rings start at phase 1; full rings at 0.
 """
 
 import hashlib
@@ -43,8 +45,9 @@ I32, I64, F32 = cutlass.Int32, cutlass.Int64, cutlass.Float32
 D, NQ, TILE_N = 256, 16, 128
 SHARED_BLOCK_CAPACITY = 256
 KV_STAGES, S_STAGES = 3, 2
-SOFTMAX_WARPS, GATHER_WARPS, THREADS = 8, 16, 832
-SHORT_THREADS = 800
+SOFTMAX_WARPS, GATHER_WARPS = 8, 16
+THREADS = (SOFTMAX_WARPS + GATHER_WARPS + 2) * 32
+SHORT_THREADS = (SOFTMAX_WARPS + GATHER_WARPS + 1) * 32
 SOFTMAX_LANES = 256
 LOG2E, LN2 = 1.4426950408889634, 0.6931471805599453
 FROST_SOURCE_DIGEST = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]
@@ -263,16 +266,8 @@ def _fprop_mma(
         bars.kv_empty[kv.idx].arrive(cta_group=1, pred=elected)
         kv, score = advance(kv, kv_stages), advance(score, S_STAGES)
     for tile in cutlass.range(tiles, unroll=1):
-        if cutlass.const_expr(kv_stages == 1):
-            bars.kv_full[kv.idx].wait(kv.phase)
-            bars.s_empty[score.idx].wait(score.phase ^ 1)
-            nvvm.tcgen05_fence(nvvm.Tcgen05Fence.AFTER_THREAD_SYNC)
-            mma_ss(qk, sk[kv.idx].desc(), sq.desc(), tm.subview(score.idx * 16))
-            qk_elected = nvvm.elect_sync()
-            bars.s_full[score.idx].arrive(cta_group=1, pred=qk_elected)
-            bars.kv_empty[kv.idx].arrive(cta_group=1, pred=qk_elected)
-            kv, score = advance(kv, kv_stages), advance(score, S_STAGES)
-        elif tile + 1 < tiles:
+        issue_qk = True if cutlass.const_expr(kv_stages == 1) else (tile + 1 < tiles)
+        if issue_qk:
             bars.kv_full[kv.idx].wait(kv.phase)
             bars.s_empty[score.idx].wait(score.phase ^ 1)
             nvvm.tcgen05_fence(nvvm.Tcgen05Fence.AFTER_THREAD_SYNC)

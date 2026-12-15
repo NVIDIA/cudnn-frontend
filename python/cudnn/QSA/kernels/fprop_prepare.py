@@ -163,7 +163,7 @@ def frost_qsa_pack_bits(
     ids: cute.Tensor,
     counts: cute.Tensor,
 ):
-    # Release dense early when fast_compact does not follow; dense waits before reading schedule and mask outputs.
+    # Release dense early when fast_compact does not follow. Dense waits before reading schedule and mask outputs.
     cute.arch.griddepcontrol_wait()
     if not _metadata._fast_scan(sel):
         cute.arch.griddepcontrol_launch_dependents()
@@ -222,7 +222,9 @@ def prepare(
     counts,
     stream: cuda.CUstream,
 ):
-    scan_blocks = cute.math.min(Int64(cute.ceil_div(k.shape[0], 2048)), Int64(MAX_SCAN_BLOCKS))
+    # Caller provides at least one Int32 partial slot. Integrated launches reserve MAX_SCAN_BLOCKS.
+    scan_cap = cute.math.min(Int64(partials.shape[0]), Int64(MAX_SCAN_BLOCKS))
+    scan_blocks = cute.math.min(Int64(cute.ceil_div(k.shape[0], 2048)), scan_cap)
     n_partials = Int32(scan_blocks)
     frost_qsa_scan_kv(k, v, partials).launch(grid=(scan_blocks, 1, 1), block=(256, 1, 1), stream=stream)
     tiles = Int64(cute.ceil_div(lo.shape[0], TILE_M))

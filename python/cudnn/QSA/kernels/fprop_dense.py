@@ -18,6 +18,7 @@ from cuda.bindings import driver as cuda
 
 from cudnn.frost.compiled_cache import compile_cached, template_key
 from cudnn.frost.tile_dsl.barrier import MBarrier, PipelineState, Producer, advance
+from cudnn.frost.tile_dsl.consume import consume_then_arrive, release_zero
 from cudnn.frost.tile_dsl.handles import GmemTileTma, MmaDesc, SmemTile
 from cudnn.frost.tile_dsl.mask import apply_mask_words
 from cudnn.frost.tile_dsl.mma import mma_ss, mma_ts
@@ -32,7 +33,8 @@ TILE_M, TILE_N, HEAD_DIM = 128, 64, 256
 TPC, WPC, WARP, WG = 2, 4, 32, 128
 GROUP = 2
 KV_STAGES, S_STAGES, P_STAGES, O_STAGES = 2, 2, 2, 1
-NEG_INF = Float32(-3.4028235e38)
+# Finite floor keeps prev_max - new_max finite on all-masked rows so exp2 avoids NaN.
+LOWEST_F32 = Float32(-3.4028235e38)
 TMEM_COLS = 512
 TMEM_S_OFF, TMEM_P_OFF, TMEM_O_OFF = 0, 128, 256
 
@@ -77,7 +79,7 @@ def frost_qsa_fprop_dense(
     v_desc: cutlass.GridConstant[tmap.TensorMap],
     o_desc: cutlass.GridConstant[tmap.TensorMap],
     o32_desc: cutlass.GridConstant[tmap.TensorMap],
-    mBitsF: cute.Tensor,  # flat (T*nw,) int32, 16-byte aligned with nw % 4 == 0
+    mBitsF: cute.Tensor,  # flat (>= T*nw,) int32, 16-byte aligned with nw % 4 == 0 and nw >= max_chunks * WPC
     mRanges: cute.Tensor,  # (n_tiles, 2) int32
     mMode: cute.Tensor,  # (n_tiles,) int32
     mOrder: cute.Tensor,  # (n_tiles,) int32
@@ -88,7 +90,9 @@ def frost_qsa_fprop_dense(
     h_r: cutlass.Constexpr,
     mma_dtype: cutlass.Constexpr,
     use_pdl: cutlass.Constexpr[bool] = False,
+    rz_arg: Int32 = Int32(0),
 ):
+    rz = release_zero(rz_arg)
     head, slot, _ = cute.arch.block_idx()
     if cutlass.const_expr(use_pdl):
         cute.arch.griddepcontrol_wait()
@@ -263,7 +267,7 @@ def frost_qsa_fprop_dense(
             row_safe = cute.math.min(row, t_total - 1)
             bits_addr = Int64(mBitsF.iterator.toint()) + Int64(row_safe) * Int64(nw) * Int64(4)
 
-            prev_max = NEG_INF
+            prev_max = LOWEST_F32
             row_sum = Float32(0.0)
             s_state, p_state, o_state = PipelineState.start(), PipelineState.start(), PipelineState.start()
 
@@ -281,7 +285,7 @@ def frost_qsa_fprop_dense(
                     s_raw = nvvm.tcgen05_ld("32x32b", nvvm.make_tmem_ptr(tmem_base + TMEM_S_OFF + s_state.idx * TILE_N, Float32), num=TILE_N)
                     nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.LOAD)
                     nvvm.tcgen05_fence(nvvm.Tcgen05Fence.BEFORE_THREAD_SYNC)
-                    bars.s_empty[s_state.idx].arrive()
+                    consume_then_arrive(bars.s_empty[s_state.idx], s_raw, rz)
                     s_state = advance(s_state, S_STAGES)
 
                     s_scaled = vec_scale_pair(s_raw, scale_log2, TILE_N)
@@ -480,6 +484,7 @@ def _attn_launch(
         h_r,
         mma_dtype,
         use_pdl,
+        Int32(0),
     ).launch(
         grid=[n_heads, cute.ceil_div(t_total, TILE_M), 1],
         block=[2 * WG, 1, 1],
