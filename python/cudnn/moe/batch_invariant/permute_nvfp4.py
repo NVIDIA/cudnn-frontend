@@ -216,7 +216,7 @@ class ScatterFp4Kernel:
                             word = src32[_sf_group_offset(t, gg, pcols) // 4].to(Uint32)
                         dst32[_sf_group_offset(ps, gg, pcols) // 4] = word
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 class ScatterSfKernel:
@@ -309,7 +309,7 @@ class ScatterSfKernel:
                         g = jj * Int32(LANES) + lane
                         dst32[_sf_group_offset(p, g, pcols) // 4] = src32[_sf_group_offset(t, g, pcols) // 4]
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 def scatter_lanes(B: int, pcols: int, wpr: int) -> dict:

@@ -149,7 +149,7 @@ from __future__ import annotations
 
 import re
 
-from ..census import Facts, Kernel
+from ..census import Facts, Kernel, RecordingOnly
 from ..state import PagedKvCache, RecurrentSlots, TokenSlots
 from ..weights import BLOCK, TILE_COLUMNS, TILE_ROWS, BlockScaledTensor, InterleavedBlockScaledTensor, ScaledTensor, TiledBlockScaledTensor, tile_scales
 from . import BlockBase, GdnParams, split_qkvz
@@ -212,6 +212,10 @@ SOURCE_FILES = (
 )
 #: a field of the entry's form a provider row may name -> the constructor argument of ``cudnn.GdnDecodeFused`` that sets it
 FORM_ARGUMENTS = {"PDL": "pdl", "PDL_RELEASE": "pdl_release"}
+#: the kernel by which PyTorch fills an int32 tensor (``torch.zeros``): how ``cudnn.GdnDecodeFused`` initialises its reader
+#: tickets.  The pattern reads the kernel's name in both spellings a run meets: as the profiler records the launch
+#: (``FillFunctor<int>``) and as the CUDA runtime states the node of a recorded sequence (mangled, ``FillFunctorIiE``)
+TICKET_FILL = r"\bat::native::FillFunctor<int>|^_ZN2at6native\w*11FillFunctorIiE"
 #: the field of the form of ``cudnn.GdnVerifyFused`` that is the step's shape and no constructor argument: the tokens per
 #: sequence.  A row of that entry names it (the entry compiles one kernel per count, and the kernel's name does not say
 #: which); the adapter holds every call's slot table to it
@@ -500,6 +504,23 @@ class GdnDecodeFusedBlock(EntryBlock):
 
     def first_launch(self) -> dict:
         return dict(_FIRST_LAUNCH)
+
+    def recording_only(self, rows: int, site: str = "") -> tuple:
+        """What a recording of a step holds for this entry beside its one launch per call: the initialisation of its reader
+        tickets.  The entry keeps them per stream inside a graph capture and zeroes them on first use there, as it
+        documents with its buffers (``cudnn.GdnDecodeFused.outputs``, ``counts``).  So a recording holds one fill of
+        ``rows * TICKET_STRIDE`` int32 (the stride is the entry's geometry's), issued where the entry instance binds the
+        tickets for its first launch of the recording; every later call that instance serves at this row count finds
+        them, so the calls of a step share the one fill (``RecordingOnly.scratch``: the instance's tickets and their
+        size).  A step launched from Python finds the tickets of its stream, made at the entry's first launch on it.
+        An entry without ``reader_tickets`` keeps none per recording and states nothing."""
+        entry = self._build(self.options.get("device", "cuda"))
+        tickets = getattr(entry, "reader_tickets", None)
+        if tickets is None:
+            return ()
+        size = rows * entry.geometry.TICKET_STRIDE
+        # one launch: the entry zeroes the tickets of one size with one ``torch.zeros``, once per stream of a capture
+        return (RecordingOnly(f"the fill of the reader tickets of {self.entry}", TICKET_FILL, (self.entry, id(tickets), size), launches=1),)
 
     def _build(self, device):
         import torch

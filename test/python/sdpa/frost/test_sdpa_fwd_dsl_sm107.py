@@ -3234,10 +3234,10 @@ def test_shared_d256_body_gate_is_wired_through_every_layer():
     assert inspect.getsource(mod._tmaldg_warp_group).count("issue_gate_load(sGate, tma_gate, bars.mb_gate_full") == 2, "both arms of the tile loop"
     kparams = inspect.signature(mod._kernel).parameters
     # the gate descriptor and the origins, then the bias / kv_mask operands appended after them
-    assert list(kparams)[-5:] == ["tma_gate_desc", "thd_origins", "kv_mask_tensor", "inv_scale_softmax", "bias_tensor"]
+    assert list(kparams)[-6:] == ["tma_gate_desc", "thd_origins", "kv_mask_tensor", "inv_scale_softmax", "bias_tensor", "o_scale"]
     assert kparams["tma_gate_desc"].default is None
     hparams = list(inspect.signature(mod._host).parameters)
-    assert hparams[-5:] == ["gate_ptr", "gate_strides", "thd_origin_ptrs", "thd_origin_specs", "stream"]
+    assert hparams[-6:] == ["gate_ptr", "gate_strides", "thd_origin_ptrs", "thd_origin_specs", "o_scale", "stream"]
     # Both slots are REQUIRED (the sm107 d256 body's convention): gate_strides is a runtime tuple slot on every rendering (the binders
     # fill zeros), and a Python default cannot stand in -- None reaches the compiled tuple slot as a type mismatch, a non-None default
     # is one the compiled-plan cache cannot carry (the cc 10.0 direct launches saw both).
@@ -6767,7 +6767,7 @@ _D256_PTX_PROBE = inspect.getsource(ptx_entry) + textwrap.dedent("""
     ptx = sorted(glob.glob(os.path.join(dump, "**", "*.ptx"), recursive=True), key=os.path.getmtime)
     if not ptx:
         print("FAIL no ptx dumped into", dump, os.listdir(dump)); sys.exit(3)
-    _, text = ptx_entry(open(ptx[-1], encoding="utf-8").read(), "cudnn_" + mod._implementation_contract.NAME + "_kernel__kernel")
+    _, text = ptx_entry(open(ptx[-1], encoding="utf-8").read(), "cudnn_" + mod._implementation_contract.NAME + "_kernel_cutlass__kernel")
     for name, pat in (
         ("EX2_F32", r"ex2\\.approx(?:\\.ftz)?\\.f32\\b"),
         ("EX2_F16X2", r"ex2\\.approx(?:\\.ftz)?\\.f16x2\\b"),
@@ -7561,7 +7561,7 @@ _D512_HALF_FOLD_PTX_PROBE = inspect.getsource(ptx_entry) + textwrap.dedent("""
     ptxs = sorted(glob.glob(os.path.join(dump, "*.ptx")), key=os.path.getmtime)
     if not ptxs:
         print("FAIL no ptx dumped into", dump, os.listdir(dump)); sys.exit(3)
-    _, body = ptx_entry(open(ptxs[-1]).read(), "cudnn_kernel__kernel")
+    _, body = ptx_entry(open(ptxs[-1]).read(), "cudnn_kernel_cutlass__kernel")
     lines = body.splitlines()
     for key, subs in json.loads(%(counts)r).items():
         print("PTX", key, sum(1 for ln in lines if all(sb in ln for sb in subs)))

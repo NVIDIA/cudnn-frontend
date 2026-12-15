@@ -550,8 +550,8 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
 
         n_out = 2 * n
         if self.glu_layout == "gate_then_up":
-            if self.act_func != "dswiglu":
-                raise NotImplementedError("gate_then_up dGLU currently supports dswiglu only")
+            if self._is_rubin_kernel and self.act_func != "dswiglu":
+                raise NotImplementedError("Rubin gate_then_up dGLU currently supports dswiglu only")
             if self._is_rubin_kernel and (self.mma_tiler_mn[1] != 256 or self.mma_tiler_mn[0] == 512):
                 raise NotImplementedError("Rubin gate_then_up dGLU requires tile N=256 without M512 B-reuse")
             canonical_mxfp8 = self.a_desc.dtype == torch.float8_e4m3fn and self.sf_vec_size == 32 and self.sfa_desc.dtype == torch.float8_e8m0fnu

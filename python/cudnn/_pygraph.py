@@ -1849,7 +1849,7 @@ class pygraph:
             return ()
         if kind == "behavior":
             return tuple(eng.get_behavior_notes(self, cfg) or ())
-        return tuple(getattr(eng, f"{kind}_notes", ()) or ())
+        return tuple(eng.get_numerical_notes(self, cfg) or ())
 
     def _resolve_stream(self, handle: Any, device: Optional[int] = None) -> int:
         """The stream every engine launches on: a supplied handle's (classic set_stream
@@ -4187,6 +4187,7 @@ _STRUCTURED_OPS = {
             "output_pre_gate",
             "batch_invariant",
             "overwrite_initial_state",
+            "output_context",
         ),
         outputs=("O", "final_state", "state_checkpoints", "O_pre", "composed_initial_state"),
         maybe={
@@ -4233,6 +4234,8 @@ _STRUCTURED_OPS = {
             "dt_max",
             "batch_invariant",
             "overwrite_initial_state",
+            "input_context",
+            "context_from_forward",
         ),
         outputs=("dQ", "dK", "dV", "dG", "dA", "d_initial_state", "d_dt_bias", "dD", "dZ"),
         maybe={
@@ -4288,6 +4291,8 @@ _STRUCTURED_OPS = {
             "state_indices",
             "preceding_state_update",
             "preceding_transition",
+            "open_chunk",
+            "positions",
         ),
         attrs=(
             "num_householder",
@@ -4305,6 +4310,7 @@ _STRUCTURED_OPS = {
             "input_context",
             "output_context",
             "qk_l2norm_eps",
+            "call_invariant",
         ),
         outputs=("O", "final_state", "state_checkpoints", "composed_initial_state"),
         maybe={
@@ -4354,6 +4360,7 @@ _STRUCTURED_OPS = {
             "input_context",
             "context_from_forward",
             "qk_l2norm_eps",
+            "call_invariant",
         ),
         outputs=("dQ", "dK", "dV", "dG", "dBeta", "d_initial_state", "d_a_log", "d_dt_bias"),
         maybe={

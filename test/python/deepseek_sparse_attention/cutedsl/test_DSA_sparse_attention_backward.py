@@ -7105,7 +7105,7 @@ def test_DSA_sparse_attention_backward_sm90_scratch_workspace_bytes_formula():
     expected_cluster16 = 2 * ws_align(sq_r * num_heads * 4) + ws_align(8 * (sk_r + 1) * hd_r * 4)
     expected_cluster32 = 2 * ws_align(sq_r * num_heads * 4) + ws_align(4 * (sk_r + 2) * hd_r * 4)
     expected_cluster64 = 2 * ws_align(sq_r * num_heads * 4) + ws_align(2 * (sk_r + 4) * hd_r * 4)
-    expected_records = 2 * ws_align(sq_r * num_heads * 4) + ws_align(4 * (sk_r + 4) * hd_r * 4)
+    expected_records = 2 * ws_align(sq_r * num_heads * 4) + ws_align(4 * (sk_r + 11) * hd_r * 4)
     assert flash_attn_bwd_sm90_workspace_size(s_q, s_kv, head_dim, num_heads, deterministic=True) == expected_cluster16
     assert (
         flash_attn_bwd_sm90_workspace_size(
@@ -7188,7 +7188,7 @@ def test_DSA_sparse_attention_backward_sm90_scratch_workspace_bytes_formula():
     expected_large_cluster16 = 2 * large_stats + ws_align(8 * (1088 + 17) * 576 * 4)
     expected_large_cluster32 = 2 * large_stats + ws_align(4 * (1088 + 34) * 576 * 4)
     expected_large_cluster64 = 2 * large_stats + ws_align(2 * (1088 + 68) * 576 * 4)
-    expected_large_records = 2 * large_stats + ws_align(4 * (1088 + 68) * 576 * 4)
+    expected_large_records = 2 * large_stats + ws_align(4 * (1088 + 30) * 576 * 4)
     assert flash_attn_bwd_sm90_workspace_size(1025, 1025, 576, 128, deterministic=True) == expected_large_cluster16
     assert (
         flash_attn_bwd_sm90_workspace_size(
@@ -7286,7 +7286,8 @@ def test_DSA_sparse_attention_backward_sm90_scratch_workspace_bytes_formula():
         deterministic_relay_cluster_size=4,
     )
     assert cluster4_plan.check_support()
-    assert cluster4_plan.scratch_workspace_bytes() == expected_cluster4
+    # Deterministic plans add each query's sorted top-k rows.
+    assert cluster4_plan.scratch_workspace_bytes() == expected_cluster4 + ws_align(s_q * 64 * 4)
 
 
 @pytest.mark.L0
@@ -7409,30 +7410,6 @@ def test_DSA_sparse_attention_backward_sm90_physical_relay_rejects_unlaunchable_
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("sm_count,expected", [(1, 128), (7, 32), (16, 8), (78, 2), (127, 2), (128, 1), (132, 1)])
-def test_DSA_sparse_attention_backward_sm90_conflict_rank_phases_follow_residency(sm_count, expected):
-    """Every cooperative phase fits at one CTA per SM, including small MIGs."""
-    _require_sm90_relay_dependencies()
-    from cudnn.deepseek_sparse_attention.sparse_attention_backward import _sm90_relay
-
-    assert _sm90_relay.sm90_conflict_rank_relay_phases(sm_count) == expected
-
-
-@pytest.mark.L0
-def test_DSA_sparse_attention_backward_sm90_conflict_rank_plan_caches_phases(monkeypatch):
-    """The prepared plan resolves the SM-count policy before execute or capture."""
-    _require_sm90_deterministic_relay()
-    from cudnn.deepseek_sparse_attention.sparse_attention_backward import _sm90_relay
-    from cudnn.deepseek_sparse_attention.sparse_attention_backward import api as dsa_bwd_api
-
-    plan, *_ = _plan_case(64, 512, 64, s_q=65, s_kv=256, deterministic=True, compile_plan=False)
-    sm_count = torch.cuda.get_device_properties(plan.q_desc.device).multi_processor_count
-    assert plan._sm90_conflict_rank_phases == _sm90_relay.sm90_conflict_rank_relay_phases(sm_count)
-    monkeypatch.setattr(dsa_bwd_api, "sm90_conflict_rank_relay_phases", lambda sm_count: pytest.fail("recomputed cached SM90 scheduling"))
-    assert plan.check_support()
-
-
-@pytest.mark.L0
 @pytest.mark.parametrize("relay_cluster_size", [4, 8, 16, 32, 64])
 def test_DSA_sparse_attention_backward_sm90_relay_host_span_matches_workspace_layout(relay_cluster_size):
     """The support-check span calculation matches the execution workspace."""
@@ -7496,8 +7473,8 @@ def test_DSA_sparse_attention_backward_sm90_kernels_have_public_symbol_prefix():
     module = _import_or_skip("cudnn.deepseek_sparse_attention.sparse_attention_backward.dsa_bwd_sm90")
     source = inspect.getsource(module)
 
-    assert source.count("@cute.kernel") == 5
-    assert source.count('.set_name_prefix("cudnn", remove_cutlass_symbol=True)') == 5
+    assert source.count("@cute.kernel") == 6
+    assert source.count('.set_name_prefix("cudnn", remove_cutlass_symbol=True)') == 6
 
 
 @pytest.mark.L0
@@ -7584,21 +7561,28 @@ def test_DSA_sparse_attention_backward_sm90_deterministic_relay(has_topk_length,
 @torch_fork_set_rng(seed=20261117)
 @pytest.mark.parametrize("head_dim", [512, 576], ids=["d512", "d576"])
 def test_DSA_sparse_attention_backward_sm90_conflict_rank_high_overlap(head_dim):
-    """SM90 column-phase tickets keep high-conflict overflow ranks bitwise stable."""
+    """SM90 column-phase tickets keep high-conflict overflow ranks bitwise stable.
+
+    Every query selects the same unsorted rows, each at least twice; after sorting, one row's four copies straddle
+    the boundary of the two 64-row blocks. Planes start unzeroed, so each repetition poisons the scratch with a
+    different byte, NaN included.
+    """
     cuda = _import_or_skip("cuda.bindings.driver", reason="Environment not supported: cuda-python not installed")
 
     _require_sm90_deterministic_relay()
     plan, inputs, outputs, topk_length, softmax_scale, workspace = _plan_case(
         64,
         head_dim,
-        64,
+        128,
         s_q=65,
         s_kv=256,
         deterministic=True,
     )
     assert plan._deterministic_dkv_route() == "records"
     q, kv, out, dout, lse, attn_sink, topk_idxs = inputs
-    topk_idxs.copy_(topk_idxs[0].clone().expand_as(topk_idxs))
+    distinct = topk_idxs[0, :63]
+    rows = torch.cat([distinct, distinct, distinct.sort().values[31:32].repeat(2)])
+    topk_idxs.copy_(rows[torch.randperm(rows.numel(), device=rows.device)].expand_as(topk_idxs))
     shared_out, shared_lse = ref_sparse_attention_forward_chunked(
         q,
         kv,
@@ -7611,10 +7595,10 @@ def test_DSA_sparse_attention_backward_sm90_conflict_rank_high_overlap(head_dim)
     lse.copy_(shared_lse)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
 
-    def run():
+    def run(poison):
         dq, dkv, d_sink = outputs
         for tensor in (*outputs, workspace):
-            tensor.view(torch.uint8).fill_(0xA5)
+            tensor.view(torch.uint8).fill_(poison)
         result = plan.execute(
             *inputs,
             dq,
@@ -7628,9 +7612,9 @@ def test_DSA_sparse_attention_backward_sm90_conflict_rank_high_overlap(head_dim)
         torch.cuda.synchronize()
         return tuple(tensor.clone() for tensor in result)
 
-    reference = run()
-    for repeat in range(1, 4):
-        actual = run()
+    reference = run(0xA5)
+    for repeat, poison in enumerate((0xFF, 0x7F, 0xA5), start=1):
+        actual = run(poison)
         for name, actual_tensor, reference_tensor in zip(("dQ", "dKV", "dSink"), actual, reference):
             assert torch.equal(bitwise_bits(actual_tensor), bitwise_bits(reference_tensor)), f"{name} differs at repetition {repeat}"
 

@@ -177,3 +177,239 @@ def _device_or_skip():
     if msg is not None:
         pytest.skip(msg)
     return dev
+
+
+# ---------------------------------------------------------------------------------------------------------------------------
+# The gate + ROW quantize decode step (``cudnn.AttentionGateRowQuantDecode``): another function than the step above -- the
+# PRODUCT ``y = bf16(a x sigmoid(g))`` through two approximate instructions, then the row's own FP8 scale and the codes of ``y``.
+#
+# THE ROW REFERENCE.  The step stores no ``y``, only a scale and the codes of a row, so its reference is an EXISTENCE statement
+# on those outputs, built from two host-side parts:
+#
+# 1. *The gated value*, by the gate's zone.  ``fp64_bracket`` above serves as it is (the product and the quotient are one real
+#    number), with :func:`row_margin` in the place of ``MARGIN_ULP32``: an element is DECIDED -- its ``y`` is the true nearest
+#    bf16 of ``t`` -- where ``t`` lies farther than the margin from its bracket's midpoint, and otherwise ``y`` is either end of
+#    the bracket.  A gate at or below the fp32 overflow of the exponential (``g <= -89`` on the bf16 grid, ``-inf`` included) is
+#    the bracket's overflow line: ``t`` is the signed zero of ``a``, a bf16 value, decided.
+# 2. *The per-row FP8 rule*, exact on the host in fp64 with every fp32 rounding spelled (:func:`row_scales`,
+#    :func:`e4m3_encode`): ``scale = max(fp32(amax / 448), FLOOR)``, ``inv = fp32(1 / scale)``, ``code = e4m3(fp32(y * inv))``.
+#
+# :func:`assert_row_reference` then states: every code is the code of a member of its element's set under the STORED scale's
+# reciprocal, and the stored scale is the rule's scale of a row maximum formed from members that explain the codes.  A row whose
+# elements are all decided is therefore bitwise ``row_quantize`` of the true nearest values.
+#
+# THE MARGIN IS DECLARED, NOT MEASURED: it follows from the documented bound of the two instructions (2 units in the last place
+# each).  Never widen it to pass a cell -- a decided element off the true nearest is a finding.
+# ---------------------------------------------------------------------------------------------------------------------------
+from cudnn.attention_gate.frost import gate_row_quant_decode as row_entry  # noqa: E402
+
+ROW_WIDTH = 6144
+#: the served launch arms as ``(pdl, pdl_release)``: off; wait only; release + wait
+ROW_LAUNCH_ARMS = ((None, None), (True, False), (True, None))
+ROW_LAUNCH_ARM_IDS = ("plain", "wait", "release-wait")
+ROW_FLOOR_BITS = 0x36924925  # fp32(1 / (448 * 512)): the floor of a row's scale
+ROW_KNEE_PATTERN = 0x3B00  # the bf16 pattern of 2**-9: the row maximum at which amax / 448 equals the floor
+#: the bf16 gates whose sigmoid is an fp32 subnormal, as a closed value range (the patterns 0xC2AF, 0xC2B0, 0xC2B1)
+ROW_SUBNORMAL_GATES = (-88.5, -87.5)
+
+
+def make_row_entry(device, arm=(None, None), width=ROW_WIDTH):
+    return row_entry.AttentionGateRowQuantDecode(device, width, pdl=arm[0], pdl_release=arm[1])
+
+
+def bf16_from_patterns(patterns):
+    """bf16 values from their 16-bit patterns (an integer tensor of values 0 .. 0xFFFF)."""
+    return (patterns.to(torch.int32) & 0xFFFF).to(torch.int16).view(torch.bfloat16)
+
+
+def e4m3_values():
+    """The 127 finite non-negative E4M3 magnitudes by code ``0 .. 0x7E`` (fp64, increasing): ``m / 8 x 2**-6`` at exponent field 0,
+    ``(1 + m / 8) x 2**(e - 7)`` otherwise; code ``0x7E`` is 448."""
+    code = torch.arange(0x7F, dtype=torch.int64)
+    e, m = code >> 3, (code & 7).to(torch.float64)
+    return torch.where(e == 0, m / 8 * 2.0**-6, (1 + m / 8) * torch.exp2((e - 7).to(torch.float64)))
+
+
+def e4m3_encode(p):
+    """The E4M3 code bytes (host uint8) of fp32 values without a NaN: the nearest E4M3 magnitude, an exact tie to the EVEN code,
+    saturation at 448, the sign bit of the value kept (a negative value that rounds to zero is the code ``0x80``)."""
+    values = e4m3_values()
+    a = p.abs().to(torch.float64).clamp(max=E4M3_MAX)
+    hi = torch.searchsorted(values, a).clamp(max=0x7E)  # the first code whose magnitude is not below a
+    lo = (hi - 1).clamp(min=0)
+    below, above = a - values[lo], values[hi] - a
+    take_hi = (above < below) | ((above == below) & (hi % 2 == 0))
+    return (torch.where(take_hi, hi, lo) | (torch.signbit(p).to(torch.int64) << 7)).to(torch.uint8)
+
+
+def row_scales(amax):
+    """``(scale, inv)`` (host fp32) of row maxima ``amax`` (host fp32, finite, non-negative): the two correctly rounded divisions
+    (formed in fp64, rounded once) and the floor."""
+    floor = torch.tensor(ROW_FLOOR_BITS, dtype=torch.int32).view(torch.float32)
+    scale = torch.maximum((amax.to(torch.float64) / E4M3_MAX).to(torch.float32), floor)
+    return scale, (1.0 / scale.to(torch.float64)).to(torch.float32)
+
+
+def row_quantize(y):
+    """``(codes uint8 [rows, width], scales fp32 [rows, 1])`` of finite bf16 rows ``y`` (any device; the arithmetic runs on the
+    host): the per-row FP8 rule, each row under its own scale."""
+    yf = y.detach().cpu().to(torch.float32)
+    assert bool(torch.isfinite(yf).all()), "the per-row rule is defined for finite rows"
+    scale, inv = row_scales(yf.abs().amax(dim=1))
+    return e4m3_encode((yf.to(torch.float64) * inv.to(torch.float64)[:, None]).to(torch.float32)), scale[:, None].contiguous()
+
+
+def row_margin(attn, gate, t):
+    """The declared margin of the gated value in fp32 units of ``t`` (host tensors): ``2 (|g| + 5)``, and at the gates whose
+    sigmoid is an fp32 subnormal (``ROW_SUBNORMAL_GATES``) ``|a| x 2**-148`` more, expressed in the same units."""
+    g = gate.double()
+    margin = 2.0 * (g.abs() + 5.0)
+    _, exponent = torch.frexp(t.abs())
+    ulp32 = torch.ldexp(torch.ones_like(t), exponent.clamp(min=-125) - 24)
+    subnormal = (g >= ROW_SUBNORMAL_GATES[0]) & (g <= ROW_SUBNORMAL_GATES[1])
+    return torch.where(subnormal, margin + attn.double().abs() * 2.0**-148 / ulp32, margin)
+
+
+def row_members(attn, gate):
+    """``(first, second, nearest, decided)`` on the host: the bf16 values the gated value of each element may be -- ``first`` and
+    ``second`` are the two ends of the bracket, both the true nearest where the element is ``decided`` (the gated value is a bf16
+    value, or lies beyond :func:`row_margin` from the bracket's midpoint)."""
+    a, g = attn.detach().cpu(), gate.detach().cpu()
+    assert bool(torch.isfinite(a.float()).all()) and not bool(torch.isnan(g.float()).any()), "the reference needs a finite attn and a gate without a NaN"
+    t, v, other, nearest, margin = fp64_bracket(a, g)
+    decided = torch.isinf(margin) | (margin > row_margin(a, g, t))
+    return torch.where(decided, nearest, v), torch.where(decided, nearest, other), nearest, decided
+
+
+def _row_verdict(got_codes, got_scales, first, second):
+    """``(outside, formed, inv, least)`` of host outputs whose scales are finite and at or above the floor: the codes that are
+    not the code of a member of their element's set under the STORED scale's reciprocal ``inv`` (per row, fp64 of the fp32
+    value), and per row whether the stored scale is the rule's scale of a row maximum that the members which explain the codes
+    can form -- the largest of the smallest such magnitudes, ``least``, bounds it from below, and some member at or above that
+    bound has the stored scale."""
+    inv = (1.0 / got_scales.to(torch.float64)).to(torch.float32).to(torch.float64)
+    explains = [got_codes == e4m3_encode((member.to(torch.float64) * inv).to(torch.float32)) for member in (first, second)]
+    outside = ~(explains[0] | explains[1])
+    inf = torch.full(first.shape, float("inf"))
+    magnitudes = [torch.where(ok, member.float().abs(), inf) for ok, member in zip(explains, (first, second))]
+    least = torch.minimum(*magnitudes).amax(dim=1, keepdim=True)
+    stored = got_scales.view(torch.int32)
+    formed = torch.zeros(first.shape[0], dtype=torch.bool)
+    for magnitude in magnitudes:
+        reach = torch.isfinite(magnitude) & (magnitude >= least)
+        formed |= (reach & (row_scales(torch.where(reach, magnitude, torch.zeros_like(magnitude)))[0].view(torch.int32) == stored)).any(dim=1)
+    return outside, formed, inv, least
+
+
+def rows_off_the_row_reference(codes, scales, attn, gate):
+    """Per row (a host bool tensor), without raising: True where the row's codes and scale are NOT held to the existence form
+    -- what :func:`assert_row_reference` raises on.  For a cell that shows what the reference REFUSES."""
+    rows = attn.shape[0]
+    first, second, _, _ = row_members(attn, gate)
+    got_codes = codes.detach()[:rows].view(torch.uint8).cpu()
+    got_scales = scales.detach()[:rows].cpu()
+    floor = torch.tensor(ROW_FLOOR_BITS, dtype=torch.int32).view(torch.float32)
+    valid = (torch.isfinite(got_scales) & (got_scales >= floor)).reshape(-1)
+    outside, formed, _, _ = _row_verdict(got_codes, torch.where(valid[:, None], got_scales, floor), first, second)
+    return ~valid | outside.any(dim=1) | ~formed
+
+
+def assert_row_reference(codes, scales, attn, gate, label=""):
+    """The existence form of the section's comment on the live rows of one launch's outputs (``attn`` finite, ``gate`` without a
+    NaN; any device and any strides -- the arithmetic runs on the host).  Returns the counts a cell reports: the rows, the rows
+    that are bitwise the per-row rule of the true nearest values, the elements whose code is not that of the true nearest, and
+    the undecided elements."""
+    rows = attn.shape[0]
+    first, second, nearest, decided = row_members(attn, gate)
+    got_codes = codes.detach()[:rows].view(torch.uint8).cpu()
+    got_scales = scales.detach()[:rows].cpu()
+    assert got_codes.shape == first.shape, f"{label}: codes are {tuple(got_codes.shape)} for operands {tuple(first.shape)}"
+    assert got_scales.shape == (rows, 1) and got_scales.dtype == torch.float32, f"{label}: scales are {tuple(got_scales.shape)} {got_scales.dtype}"
+    floor = torch.tensor(ROW_FLOOR_BITS, dtype=torch.int32).view(torch.float32)
+    bad = ~(torch.isfinite(got_scales) & (got_scales >= floor))
+    assert not bool(bad.any()), f"{label}: {int(bad.sum())} of {rows} scales are below the floor or not finite (first at row {int(bad.nonzero()[0, 0])})"
+    outside, formed, inv, least = _row_verdict(got_codes, got_scales, first, second)  # under the STORED scale's reciprocal, per row
+    if bool(outside.any()):
+        row, column = (int(i) for i in outside.nonzero()[0])
+        raise AssertionError(
+            f"{label}: {int(outside.sum())} of {outside.numel()} codes are not the code of a bf16 neighbour of the gated value under the row's stored "
+            f"scale ({int((outside & decided).sum())} of them decided: not the code of the true nearest); first at ({row}, {column}): got "
+            f"0x{int(got_codes[row, column]):02x} for attn = {float(attn[row, column])!r}, gate = {float(gate[row, column])!r}"
+        )
+    stored = got_scales.view(torch.int32)
+    if not bool(formed.all()):
+        row = int((~formed).nonzero()[0, 0])
+        raise AssertionError(
+            f"{label}: {int((~formed).sum())} of {rows} scales are not the rule's scale of a row maximum formed from the gated values that explain the "
+            f"row's codes; first at row {row}: stored bits 0x{int(stored[row, 0]) & 0xFFFFFFFF:08x}, the row maximum is at least {float(least[row, 0])!r}"
+        )
+    want_codes, want_scales = row_quantize(nearest)
+    of_nearest = e4m3_encode((nearest.to(torch.float64) * inv).to(torch.float32))
+    bitwise = (got_codes == want_codes).all(dim=1) & (stored == want_scales.view(torch.int32)).reshape(-1)
+    return dict(rows=rows, rows_bitwise=int(bitwise.sum()), off_nearest=int((got_codes != of_nearest).sum()), undecided=int((~decided).sum()))
+
+
+def assert_row_bitwise(codes, scales, y, label=""):
+    """Every code byte and every scale bit of the live rows equals the per-row FP8 rule of the bf16 rows ``y`` (rows whose gated
+    value is stated exactly); a mismatch names its count and its first position."""
+    rows = y.shape[0]
+    want_codes, want_scales = row_quantize(y)
+    got_codes = codes.detach()[:rows].view(torch.uint8).cpu()
+    got_scales = scales.detach()[:rows].cpu()
+    assert got_scales.shape == want_scales.shape and got_scales.dtype == torch.float32, f"{label}: scales are {tuple(got_scales.shape)} {got_scales.dtype}"
+    differ = got_scales.view(torch.int32) != want_scales.view(torch.int32)
+    if bool(differ.any()):
+        row = int(differ.nonzero()[0, 0])
+        got, want = (int(s.view(torch.int32)[row, 0]) & 0xFFFFFFFF for s in (got_scales, want_scales))
+        raise AssertionError(f"{label}: {int(differ.sum())} of {rows} scales differ from the rule's; row {row}: got 0x{got:08x}, want 0x{want:08x}")
+    differ = got_codes != want_codes
+    if bool(differ.any()):
+        row, column = (int(i) for i in differ.nonzero()[0])
+        raise AssertionError(
+            f"{label}: {int(differ.sum())} of {differ.numel()} codes differ from the rule's; first at ({row}, {column}): got "
+            f"0x{int(got_codes[row, column]):02x}, want 0x{int(want_codes[row, column]):02x} for y = {float(y[row, column])!r}"
+        )
+
+
+def make_row_operands(rows, device="cpu", seed=0, kind="random", width=ROW_WIDTH):
+    """``(attn, gate)`` bf16 ``[rows, width]`` built on the host and moved to ``device``.  ``random`` and ``adversarial`` are
+    :func:`make_operands`.  ``structured`` is the random draw with, cycling over the rows: a zero row, a row of negative zeros,
+    a row far below the floor's knee, a row whose ONE dominant element sits in the last column and one where it sits in the
+    first (under a gate that passes it), a row gated off entirely (every gated value a signed zero), a row of two values of
+    opposite sign under a passing gate, and a row under a gate of 0."""
+    attn, gate = make_operands(rows, width, "cpu", seed=seed, kind="random" if kind == "structured" else kind)
+    if kind == "structured":
+        for row in range(rows):
+            shape = row % 10
+            if shape == 0:
+                attn[row] = 0.0
+            elif shape == 1:
+                attn[row] = -0.0
+            elif shape == 2:
+                attn[row] = (attn[row].float() * 2.0**-30).bfloat16()
+            elif shape in (3, 4):
+                column = width - 1 if shape == 3 else 0
+                attn[row] = (attn[row].float() * 2.0**-9).bfloat16()
+                attn[row, column] = -700.0 if row % 2 else 300.0
+                gate[row, column] = 40.0
+            elif shape == 5:
+                gate[row] = -104.0
+            elif shape == 6:
+                attn[row] = torch.tensor([1.5, -1.5]).bfloat16().repeat(width // 2)
+                gate[row] = 40.0
+            elif shape == 7:
+                gate[row] = 0.0
+    return attn.to(device), gate.to(device)
+
+
+def _row_device_or_skip():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
+    dev = torch.device("cuda", torch.cuda.current_device())
+    cc = torch.cuda.get_device_capability(dev)
+    if not row_entry.cc_supported(cc):
+        pytest.skip(f"the attention gate + row quantize decode step serves cc 10.x; this device is {cc[0]}.{cc[1]}")
+    msg = row_entry._dsl_error(cc)
+    if msg is not None:
+        pytest.skip(msg)
+    return dev
