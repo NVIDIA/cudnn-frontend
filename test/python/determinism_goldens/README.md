@@ -1424,8 +1424,7 @@ FP64 reference. The skips are the block-scaled formats and SM100 fold, placement
 The FP8 cases cover replay, the FP64 reference on exact inputs, training rows repacked and repeated, rows across batch
 sizes 1 to 300 on a K-split router weight (N=128, K=8192) and an unsplit weight, CUDA-graph replay after an in-place
 scale update, native cuDNN gradients, and warm stress of the refilled stage (0 wrong of 3000 warm and 3000 poisoned
-launches; the control failed 200 of 200). H200 and parley's H100 NVL timing are unverified; the NVL part passed the
-FP64 reference.
+launches; the control failed 200 of 200). H200 and H100 NVL are unverified.
 
 Outside the suite, a sweep forced each of 8 tiles (64 or 128 weight rows by 16 to 128 tokens) plus the default at
 M = 1 to 2048 on 4 weight shapes in both formats: 504 launches, every row byte-equal to the same row at M = 2048.
