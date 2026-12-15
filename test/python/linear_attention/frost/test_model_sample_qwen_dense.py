@@ -153,7 +153,7 @@ FE_CUBLAS = "by provider: cuDNN FE 1 | fallbacks 9 (cuBLAS over copies 4, PyTorc
 #: fewer are fallbacks
 FE_ENTRIES = "by provider: cuDNN FE 6 | fallbacks 4 (cuBLAS over copies 3, PyTorch chains 1) | PyTorch 2"
 #: the classes the row of the FP8 projection entry names: the classes its form has run on, at both weight shapes and every row count
-IN_PROJECTION_CLASSES = ((10, 0), (10, 7))
+IN_PROJECTION_CLASSES = ((10, 0), (10, 3), (10, 7))
 #: on those classes the in-projection is the FP8 projection entry's as well; the out-projection stays a multiply over a copy
 FE_ENTRIES_CC100 = "by provider: cuDNN FE 7 | fallbacks 4 (cuBLAS over copies 3, PyTorch chains 1) | PyTorch 2"
 #: the stack native on compute capability 10.x: the three multiplies and the attention core FlashInfer serves are no fallbacks,
@@ -343,12 +343,12 @@ def test_default_run_on_the_fe_entries_stack_passes_its_own_checks_and_its_kerne
     compute capability 10.x, the gate + quantise entry, the add + RMSNorm + quantise entry (four of its forms on the
     two-layer model, each call served by the instance of its call site) and the fused 4-bit gate / up entry (the kernel
     stated whole, in the token tile of the row count) and the attention preparation entry (on a paged attention cache, the
-    kernel stated whole) inside their bands against their twins; on compute capability 10.0 and 10.7
+    kernel stated whole) inside their bands against their twins; on compute capability 10.0, 10.3 and 10.7
     the FP8 projection entry for the in-projections (one instance per weight shape) inside the band of the reference
     multiply, and on every other class that block on its multiply over a copy; the kernel check on every launch of the
     traced steps, and under each kernel table its count of a step.
     Where an entry that multiplies on the stored format serves both sequence counts -- the fused gate / up entry on
-    compute capability 10.x, the projection entry on 10.0 and 10.7 -- the run holds those weights on their stored format alone, so
+    compute capability 10.x, the projection entry on 10.0, 10.3 and 10.7 -- the run holds those weights on their stored format alone, so
     the reference of the checks makes its own bf16 copies: the run says that the stored bytes they are made from are those
     of the load (``stored weights``) and what the copies cost (``on demand``), and PyTorch's peak stays below the memory
     sentence -- one copy at a time, where all of them together are many times that sentence.  On compute capability 12.x
@@ -404,7 +404,7 @@ def test_default_run_on_the_fe_entries_stack_passes_its_own_checks_and_its_kerne
         assert _judged_among_four(out, "attention.prepare")
         stated = [line for line in out.splitlines() if line.strip().startswith(f"mlp.gate_up: {fused}, 2 launches per step") and "; the entry states " in line]
         assert len(stated) == 2 and all("block (192, 1, 1), shared memory 231,424 B" in line for line in stated), "one launch per MLP, at both sequence counts"
-        # the weights the run keeps on their stored format alone: the gate / up weights, and on 10.0 and 10.7 the in-projections too
+        # the weights the run keeps on their stored format alone: the gate / up weights, and on 10.0, 10.3 and 10.7 the in-projections too
         kept, count = ("projection.fp8.in, mlp.gate_up", 4) if projection else ("mlp.gate_up", 2)
         made = [line for line in out.splitlines() if line.startswith("  on demand ")]
         assert len(made) == 2 and all(
@@ -444,7 +444,7 @@ def test_default_run_on_the_fe_entries_stack_passes_its_own_checks_and_its_kerne
         stated = [line for line in out.splitlines() if line.strip().startswith("projection.fp8.in at ") and "; the entry states " in line]
         assert len(stated) == 4 and all("block (256, 1, 1), shared memory" in line for line in stated), "both shapes, at both sequence counts"
     else:
-        assert "cudnn.Fp8ProjectionDecode" not in out, "the row names compute capability 10.0 and 10.7 only"
+        assert "cudnn.Fp8ProjectionDecode" not in out, "the row names compute capability 10.0, 10.3 and 10.7 only"
         assert any(line.split()[:1] == ["projection.fp8.in"] and line.endswith("fallback: bf16 copy of 8-bit weights") for line in out.splitlines())
     observed = [line for line in out.splitlines() if line.startswith("  kernels  ")]
     frost_routing.measured("model sample qwen_dense run --stack fe-entries: the kernel check", "; ".join(line.split("    ")[-1] for line in observed))
@@ -583,7 +583,7 @@ def test_the_performance_mode_of_the_seeded_run_reports_and_writes_its_file(stac
         assert 0 < data["traced"]["time_resolution_us"] <= 1 and data["per_kernel"]["us_per_launch_printed"] == (data["traced"]["time_resolution_us"] < 1)
     # the launches of a step as the plan states them: on exact rows, by provider, and the block calls on fallback rows -- an exact
     # row launches once per call, so the two add up to the 20 block calls of a step of the two-layer model that are no host path
-    # (the sample's own stack on compute capability 10.0 and 10.7 has no block on a fallback row: every call is a launch on an exact row)
+    # (the sample's own stack on compute capability 10.0, 10.3 and 10.7 has no block on a fallback row: every call is a launch on an exact row)
     assert kernels["exact_launches_per_step"] == sum(kernels["by_provider"].values()) and bool(kernels["fallback_rows"]) == (not replayed)
     assert kernels["exact_launches_per_step"] + kernels["fallback_calls"] == 20
     if stack == "fe-cublas":
@@ -593,7 +593,7 @@ def test_the_performance_mode_of_the_seeded_run_reports_and_writes_its_file(stac
             assert kernels["by_provider"] == {"cuDNN Frontend": 13, "FlashInfer": 6, "PyTorch": 1} and kernels["fallback_calls"] == 0
     elif _in_projection_class():
         assert kernels["by_provider"] == {"cuDNN Frontend": 13, "PyTorch": 1}
-    else:  # a row of an entry claims its GPU classes: off compute capability 10.0 and 10.7 fewer of the 13 are exact rows
+    else:  # a row of an entry claims its GPU classes: off compute capability 10.0, 10.3 and 10.7 fewer of the 13 are exact rows
         assert kernels["by_provider"]["PyTorch"] == 1 and 1 <= kernels["by_provider"]["cuDNN Frontend"] < 13 and len(kernels["by_provider"]) == 2
     at = next(index for index, line in enumerate(screen) if line.startswith("kernels     "))
     assert screen[at] == f"kernels     {kernels['exact_launches_per_step']} launches per step on exact rows: " + ", ".join(
@@ -617,7 +617,7 @@ def test_default_run_on_the_native_stack_with_its_library_rows(capsys):
     names the kernel the library launched, at both sequence counts.
     Skipped where the library is absent, and by the sample's own line where a kernel binary is."""
     _needs_the_library()
-    cc100 = _in_projection_class()  # compute capability 10.0 and 10.7: the in-projection on its entry, and with it every row of the stack
+    cc100 = _in_projection_class()  # compute capability 10.0, 10.3 and 10.7: the in-projection on its entry, and with it every row of the stack
     out = _run(None, capsys, [], "native", NATIVE_CC100 if cc100 else NATIVE, unobserved=True)  # no flag: the sample's stack is the default
     assert (
         "| stack native\n" in out and out.count("[00] planning: first use of FlashInfer ") == 1
@@ -1636,7 +1636,7 @@ def test_a_verify_step_on_the_fe_entries_stack_is_the_decode_steps_of_its_tokens
     compared with the decode step of its token, the state of the kept tokens with the decode steps' state, the verify
     entry token by token with reference decode steps, and every launch of the traced verify steps with the plan.  Six
     rows are a row of the FP8 projection entry for the linear-attention layer's out-projection on compute capability
-    10.x: on compute capability 10.0 and 10.7 the kernel table counts 15 launches of a step on exact rows."""
+    10.x: on compute capability 10.0, 10.3 and 10.7 the kernel table counts 15 launches of a step on exact rows."""
     out = _verify(1, 6)
     _verify_asserts(out, 1, 6)
     assert "tokens kept behind the first: 0, 1, 2, 3, 4, 5" in out, "every number of tokens is kept once"

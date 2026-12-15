@@ -20,7 +20,7 @@ python samples/models/run.py --stack fe-entries                        # a funct
 python samples/models/run.py --stack reference                         # every block on the reference: RAN, never PASS
 
 # A checkpoint is your own download: the sample fetches nothing. 22 GB of disk; a GPU of compute capability 10.x with
-# about 28 GiB free on 10.0 and 10.7 and about 32 GiB on the other 10.x classes ("A checkpoint from local disk" has the details).
+# about 28 GiB free on 10.0, 10.3 and 10.7 ("A checkpoint from local disk" has the details).
 pip install -r samples/models/requirements.txt                         # tokenizers, jinja2, safetensors; brings the hf command
 hf download nvidia/Qwen3.8-27B-NVFP4 --local-dir /data/Qwen3.8-27B-NVFP4
 python samples/models/run.py --model /data/Qwen3.8-27B-NVFP4 --prompt "Why is the sky blue?" --max-tokens 256
@@ -344,13 +344,13 @@ of the GPU test that hold it run where the library is installed.
 
 `--stack native` is defined by its rows, not by what is installed: every block of the decode step runs on a kernel
 that works on the stored weights. Seven are entries of cuDNN Frontend, four are calls of a library, FlashInfer, and
-the token embedding lookup is PyTorch's gather. On compute capability 10.0 at 148 SMs and 10.7 at 212 SMs, the classes that ran, a step of
+the token embedding lookup is PyTorch's gather. On compute capability 10.0 at 148 SMs, 10.3 at 152 SMs and 10.7 at 212 SMs, the classes that ran, a step of
 the 64-layer model is 484 launches on these kernels and no block is on a fallback row: 338 launches of cuDNN
 Frontend -- the norm entry's 129, the projection entry's 64, the fused gate / up entry's 64, the fused step's 48, the
 gate entry's 16, the attention preparation entry's 16 and the row quantise entry's 1 --, 145 calls of FlashInfer --
 the MLP's 64 down multiplies, the 64 out-projections, the multiply of the output head and the attention core's 16 --
-and PyTorch's gather. On compute capability 10.3 the row of the in-projection does not serve -- its form has not run
-on that class -- and that block stays on its fallback row there. What this sample holds an entry to is its documented numerics contract (the band of its row)
+and PyTorch's gather. On a 10.x class the row of the in-projection does not name -- one its form has not run
+on -- that block stays on its fallback row. What this sample holds an entry to is its documented numerics contract (the band of its row)
 and its launch facts.
 
 The stack is built block by block. A block no kernel serves for a run -- on another GPU class, at another row count,
@@ -364,7 +364,7 @@ calls of a library, FlashInfer, serve the stack:
 |---|---|---|---|
 | token embedding lookup | 1 | PyTorch's gather | its name, its count and its place in the wiring order |
 | residual add + RMSNorm + quantise | 129 | `cudnn.AddNormQuantDecode`, waiting for the launch before it and releasing the launch after it (`PDL True`, `PDL_RELEASE True`), in one of five forms by call site (the table below); compute capability 10.x | the entry's own symbol and launch shape, its count and its place in the wiring order |
-| 8-bit in-projection | 64 | `cudnn.Fp8ProjectionDecode` on the stored 8-bit weight, the kernel stated whole: one K slice per weight tile of 128 rows, a ring of 8 stages, the weight stream ahead of the wait, 32 tensor-memory columns released late, waiting for the launch before it and releasing the launch after it (`SPLIT_K 1`, `MMA_M 128`, `STAGES 8`, `TMEM_COLS 32`, `PREWAIT_WEIGHTS True`, `HOLD_TMEM True`, `PDL True`, `PDL_RELEASE True`), at one of two weight shapes by call site (the table below); compute capability 10.0 and 10.7, 1 to 32 rows | the entry's own symbol and launch shape, its count and its place in the wiring order |
+| 8-bit in-projection | 64 | `cudnn.Fp8ProjectionDecode` on the stored 8-bit weight, the kernel stated whole: one K slice per weight tile of 128 rows, a ring of 8 stages, the weight stream ahead of the wait, 32 tensor-memory columns released late, waiting for the launch before it and releasing the launch after it (`SPLIT_K 1`, `MMA_M 128`, `STAGES 8`, `TMEM_COLS 32`, `PREWAIT_WEIGHTS True`, `HOLD_TMEM True`, `PDL True`, `PDL_RELEASE True`), at one of two weight shapes by call site (the table below); compute capability 10.0, 10.3 and 10.7, 1 to 32 rows | the entry's own symbol and launch shape, its count and its place in the wiring order |
 | linear-attention step | 48 | `cudnn.GdnDecodeFused` launched as a dependent of the launch before it and releasing the launch after it at entry (`PDL True`, `PDL_RELEASE True`) | the entry's own symbol and launch shape, its count and its place in the wiring order |
 | MLP gate / up + SiLU x up + quantise | 64 | `cudnn.SwigluFp4Decode` on the stored 4-bit weight in the entry's own row order, the kernel stated whole: the token tile of the row count (8 tokens up to 8 rows), two weight stages issued ahead of the wait, the weight stream on the evict-first L2 policy, a persistent grid of at most 148 thread blocks, waiting for the launch before it (`TOKEN_TILE 8`, `PREWAIT_STAGES 2`, `L2_EVICT_FIRST True`, `MAX_CLUSTERS 148`, `PDL True`); compute capability 10.x, 1 to 64 rows | the entry's own symbol and launch shape, its count and its place in the wiring order |
 | gate + quantise | 16 | `cudnn.AttentionGateQuantDecode` with 256 threads per thread block, releasing the launch after it at entry (`THREADS 256`, `PDL_RELEASE True`); compute capability 10.x | the entry's own symbol and launch shape, its count and its place in the wiring order |
@@ -435,11 +435,11 @@ in-projections (9.7 GiB on the published model), and a run with a sequence count
 selected away, holds both. The reference blocks of the checks read copies; for these weights the checks make theirs for
 one call at a time ("What a run holds of a weight" below).
 The scale the kernel reads is the fp32 product of the operand's static scale and the weight's scale, one element built
-on the host once per layer. The row claims compute capability 10.0 and 10.7 and 1 to 32 rows -- the classes its form
+on the host once per layer. The row claims compute capability 10.0, 10.3 and 10.7 and 1 to 32 rows -- the classes its form
 has run on, a limit that is kept as it is until the row is run on another class. On 10.0 it has run at 1, 4, 9, 16, 17
-and 32 rows (the run table below); on 10.7 the entry ran in the row's form at every row count from 1 to 32 and both
-weight shapes, and this sample at 1 and 4 sequences ("What ran on compute capability 10.7" below). On every other
-class -- compute capability 10.3 among them -- and from 33 rows the block stays on its multiply over a copy
+and 32 rows (the run table below); on 10.3 and 10.7 the entry ran in the row's form at every row count from 1 to 32 and both
+weight shapes, and on 10.7 this sample at 1 and 4 sequences ("What ran on compute capability 10.7" below). On every other
+class and from 33 rows the block stays on its multiply over a copy
 (`fallback: bf16 copy of 8-bit weights`), as it does for a checkpoint of the family whose layer widths give other
 weight shapes, and with a weight merged at one scale per row (`merge_rule="own_scale"` of a session) the plan declines
 the row by name: the entry reads one scale per weight. The 8-bit out-projection is not this row's: in a plain step a
@@ -511,8 +511,8 @@ with one run of positions per sequence.
 The adapter converts nothing: the entry reads four views of the in-projection's row (the queries with their gates, the
 keys, the values), the layer's two norm weights, the table rows and the two halves of the pool, and writes the pool and
 two output buffers of the call's own. Nothing is launched between the in-projection's kernel and this one. The
-kernel check holds that on compute capability 10.0 and 10.7, where the in-projection is an exact row (up to 32 rows) and both
-are judged one by one. Where the in-projection is on its fallback row -- on compute capability 10.3, and
+kernel check holds that on compute capability 10.0, 10.3 and 10.7, where the in-projection is an exact row (up to 32 rows) and both
+are judged one by one. Where the in-projection is on its fallback row -- on a class its row does not name, and
 past 32 rows -- its launches are attributed by family, and a PyTorch launch between the two would be counted among
 them. The attention core behind it is the library's kernel in `native`, which reads the pool through the state's
 page table and lengths ("The attention core on the library" below). In `fe-entries` it is still the reference chain: it
@@ -618,7 +618,7 @@ place, with the kernel the library launched printed on the line of its row. For 
 all of it holds per call site. A
 difference fails the run with a sentence that names the block, and for a form the call and its site.
 
-**What this stack is not, today.** Its step is recorded and replayed on compute capability 10.0 and 10.7 alone, the classes on
+**What this stack is not, today.** Its step is recorded and replayed on compute capability 10.0, 10.3 and 10.7 alone, the classes on
 which every block of it is a kernel: where a block is on a fallback row the step is launched from Python, and the run
 says so. And where a neighbour is on a fallback row a kernel's launch knobs change nothing: the
 fused step, the norm, the in-projection and the quantise of the head's operand wait for the launch before them and
@@ -626,7 +626,7 @@ release the launch after them, the
 fused gate / up step waits for the launch before it, the
 gate releases the launch after it, but around a kernel that sits between fallback rows the launches are
 PyTorch's and cuBLAS's, which neither release early nor start early, so there both knobs are exercised and change
-nothing. Kernels of the stack meet at the gather and the first norm of a step and, on compute capability 10.0 and 10.7, in the chain
+nothing. Kernels of the stack meet at the gather and the first norm of a step and, on compute capability 10.0, 10.3 and 10.7, in the chain
 of a layer's input: the norm releases at its own wait, the in-projection behind it starts on that release, streams
 its weight and waits for the norm before it reads the 8-bit operand; in a linear-attention layer the fused step
 starts on the in-projection's release and waits before it reads the projection's rows. They meet in every MLP as
@@ -893,7 +893,7 @@ their own steps does not hold the set.
 
 On compute capability 12.x neither the gate entry nor the norm entry serves; both blocks then stay on their reference
 chains (`fallback: reference chain`) in both stacks. The row of the
-projection entry claims compute capability 10.0 and 10.7 only, the rows of the fused gate / up entry compute capability 10.x:
+projection entry claims compute capability 10.0, 10.3 and 10.7 only, the rows of the fused gate / up entry compute capability 10.x:
 on 12.x both multiplies are over copies.
 
 The rows of the table below are runs made before the attention preparation had its row: in each of them that block ran
@@ -945,7 +945,7 @@ accumulation precision has. The stack has not run on another GPU class.
 
 | you need | |
 |---|---|
-| GPU | compute capability 10.x or 12.x **and**, for the 27B checkpoint, about 28 GiB of free memory on the sample's stack `native` on compute capability 10.0 and 10.7 (about 32 GiB on the other 10.x classes, by arithmetic); on the functional-validation stack `fe-cublas`, about 57 GiB (about 60 GiB on compute capability 12.x, where the first launch of the fused step takes about 3 GiB more): in practice a data-center Blackwell GPU. A 32 GB card prints the memory sentence and exits 0. The checkpoint has run on compute capability 10.0 and 10.7 on the stack `native`, and on 10.0 and 10.3 on the stack `fe-cublas` |
+| GPU | compute capability 10.x or 12.x **and**, for the 27B checkpoint, about 28 GiB of free memory on the sample's stack `native` on compute capability 10.0, 10.3 and 10.7; on the functional-validation stack `fe-cublas`, about 57 GiB (about 60 GiB on compute capability 12.x, where the first launch of the fused step takes about 3 GiB more): in practice a data-center Blackwell GPU. A 32 GB card prints the memory sentence and exits 0. The checkpoint has run on compute capability 10.0 and 10.7 on the stack `native`, and on 10.0 and 10.3 on the stack `fe-cublas` |
 | disk | 22 GB for the checkpoint |
 | packages | `pip install -r samples/models/requirements.txt`; on compute capability 10.x also the two packages of the sample's stack ("The rows a library serves") |
 | time | on the stack `fe-cublas`, launched from Python: about two and a half minutes for the default prompt with 256 new tokens (the seconds are below) |
@@ -998,18 +998,17 @@ sequence and the default prompt: the copies, the state and working memory, which
 of this size (2 GiB for the default run). A run with this checkpoint held 51.5 GiB in PyTorch at its peak, reserved
 55.2 GiB from the device, and the device grew by 55.4 GiB. A GPU with less free memory than the 56.7 GiB is a `SKIP`
 before a tensor is read. A 32 GB GPU cannot run this stack with a checkpoint of this size; it prints the
-memory sentence and exits 0. On compute capability 10.0 and 10.7 the stack `fe-entries` keeps the in-projections on their stored
+memory sentence and exits 0. On compute capability 10.0, 10.3 and 10.7 the stack `fe-entries` keeps the in-projections on their stored
 8-bit codes alone, 4.8 GiB where their copies are 9.7 GiB, and the gate / up weights on their stored 4-bit codes alone,
 6.0 GiB where their copies are 21.2 GiB: it holds 30.0 GiB of weights, and its plan asks for about
 37.1 GiB -- the weights, the state, working memory (an eighth of the weights held and a quarter of the stored tensors
 kept) and 0.33 GiB for the one copy its checks make at a time. A run held 31.4 GiB in PyTorch at its peak, reserved
-36.7 GiB, and the device grew by 36.9 GiB: inside the sentence by 0.2 GiB. On the other 10.x classes, where the
-in-projections stay on their copies, its plan asks for about 41.3 GiB; that is arithmetic, not a run. The stack `native`
+36.7 GiB, and the device grew by 36.9 GiB: inside the sentence by 0.2 GiB. The stack `native`
 keeps the weights of its three library rows on their stored codes as well -- every weight a multiply reads: it holds
 18.8 GiB of weights, and its plan asks for about 28.2 GiB, 2.37 GiB of it for the one copy its checks make at a time
 (the output head's is the largest) and 0.38 GiB of it the workspace the library's attention is handed. A run before
 that row, whose plan asked for 27.9 GiB, held 22.4 GiB in PyTorch at its peak, reserved 23.9 GiB, and the device grew
-by 24.1 GiB. On the other 10.x classes its plan asks for about 32.5 GiB; that is arithmetic as well. The working
+by 24.1 GiB. The working
 memory is an allowance taken from runs, not a bound: the room
 a run took beyond its weights did not shrink with the copies it left out -- 5.3 GiB with every weight as a copy, 6.9 GiB
 with the stored in-projections beside every copy and 6.6 GiB with the stored in-projections alone (two runs of
@@ -1022,7 +1021,7 @@ The prompt goes through the decode step, one step per token (the `first token` l
 calls from Python: on the run above about twelve thousand kernel launches and a thousand small copies per step, with the
 GPU busy for about a quarter of the period. That is what this stack is: it reads 51.6 GB per step where the model in its
 stored formats needs 17.9 GB, and it is bound by the launch path, not by the GPU. The stack `fe-entries` on compute
-capability 10.0 and 10.7 reads the in-projections on their stored codes, 5.2 GB where the copies are 10.4 GB, and the gate / up
+capability 10.0, 10.3 and 10.7 reads the in-projections on their stored codes, 5.2 GB where the copies are 10.4 GB, and the gate / up
 weights on theirs, 6.4 GB where the copies are 22.8 GB: 30.0 GB per step,
 and its `bytes per step` line says so. The stack `native` reads every weight of a multiply on its stored codes there:
 17.9 GB per step, the model's own bytes. The timings a run prints are orientation
@@ -1449,7 +1448,7 @@ tokens are in the kernel's name, which is cut in front of them: the form on the 
 memory of a thread block follows the tokens (126,512 B at six tokens and one sequence on compute capability 10.0).
 
 Every other block is the row its own ranges give at `sequences x T` rows, as at any other row count. At one sequence
-of six tokens the norm entry, the in-projection entry (compute capability 10.0 and 10.7), the fused gate / up entry (the
+of six tokens the norm entry, the in-projection entry (compute capability 10.0, 10.3 and 10.7), the fused gate / up entry (the
 8-token tile) and the attention gate entry keep their rows; at 16 sequences of five tokens -- 80 rows -- the
 in-projection (rows 1-32) and the gate / up step (rows 1-64) are on their fallback rows, printed with their reasons.
 The attention preparation keeps its row as well, one launch for all `sequences x T` rows of the step, each row at its
@@ -1495,10 +1494,8 @@ sequence alone runs on the entry instance of its step's range). The rows of comp
 what the entry admits; the entry's page lists this weight shape as unverified on those classes, and no run of this
 sample has been made there. By provider, a verify plan of `fe-entries` with such a row counts what the decode plan
 counts on compute
-capability 10.0 and 10.7 -- cuDNN Frontend 7; fallbacks 4 (cuBLAS over copies 3, PyTorch chains 1) -- because the two 8-bit
-projections count as one kind of block per provider and both providers have one there already. On compute capability
-10.3 the in-projection is a multiply over a copy, so the out-projection's row makes the verify plan cuDNN Frontend 7
-where the decode plan is cuDNN Frontend 6, with the same fallbacks. A plan of `native` counts FlashInfer 4
+capability 10.0, 10.3 and 10.7 -- cuDNN Frontend 7; fallbacks 4 (cuBLAS over copies 3, PyTorch chains 1) -- because the two 8-bit
+projections count as one kind of block per provider and both providers have one there already. A plan of `native` counts FlashInfer 4
 beside them at either step shape, and one fallback row fewer per library row.
 
 The kernel multiplies on the stored 8-bit weight, and the load keeps the forms of this block per call site: the
@@ -1874,7 +1871,7 @@ python samples/models/run.py --model /data/Qwen3.8-27B-NVFP4 \
 | for the default run | this checkout and a GPU of compute capability 10.x or 12.x: no checkpoint. The stack is `native`, as for a plain run |
 | for the stack `native` on compute capability 10.x | FlashInfer at a validated version (the section "The rows a library serves"): the verify step and the decode steps call its multiplies on the stored weights. Without it the run stops before anything is loaded with `[02] ERROR the stack native cannot run:` and the package's name, exit code 1; `--stack fe-entries`, a functional-validation stack, runs the cuDNN Frontend rows without the package |
 | with `--model` | the packages of `samples/models/requirements.txt`, the checkpoint on local disk (22 GB), and a draft vocabulary: a JSON list of token ids, `--draft-vocab FILE`. The recipe of the section "The checkpoint's drafter" makes one from the files `--dump-tokens` writes, of either kind of run. Without a list the run ends in one `ERROR` line that names that recipe |
-| GPU memory with the 27B checkpoint | with a list of 65,536 ids and the default context length a run asks for about 61 GiB free on the stack `fe-cublas` (about 64 GiB on compute capability 12.x); on the stack `fe-entries` for about 44 GiB on compute capability 10.0 and 10.7, about 48 GiB on the other 10.x classes and about 64 GiB elsewhere; on the stack `native`, whose library rows need FlashInfer and its kernel-binary package (the section "The rows a library serves"), for about 33 GiB and about 37 GiB there. That is the model as a plain run holds it, a state of six tokens per sequence, and the drafter with the bf16 copies its reference blocks multiply on. These are arithmetic on stated facts; the runs at the end of this section measured compute capability 10.0 |
+| GPU memory with the 27B checkpoint | with a list of 65,536 ids and the default context length a run asks for about 61 GiB free on the stack `fe-cublas` (about 64 GiB on compute capability 12.x); on the stack `fe-entries` for about 44 GiB on compute capability 10.0, 10.3 and 10.7 and about 64 GiB elsewhere; on the stack `native`, whose library rows need FlashInfer and its kernel-binary package (the section "The rows a library serves"), for about 33 GiB on those three classes. That is the model as a plain run holds it, a state of six tokens per sequence, and the drafter with the bf16 copies its reference blocks multiply on. These are arithmetic on stated facts; the runs at the end of this section measured compute capability 10.0 |
 
 **What a run is.** A prompt of N tokens is N decode steps and N - 1 passes of the drafter before the first token; then
 every step is five draft passes and one verify step of six tokens, and keeps one to six of them. A run says so before it
@@ -2127,7 +2124,7 @@ row and the two weight
 shapes of the projection row, by call site, are in the section on the stack `native`. The row of the MLP's gate / up
 multiply is the one of 1 to 8 rows; three more rows of the same key name the other token tiles: `TOKEN_TILE 16` from 9
 to 16 rows; `TOKEN_TILE 32` from 17 to 32 rows; `TOKEN_TILE 64` from 33 to 64 rows. From 65 rows the block is the
-multiply over a copy of `fe-cublas`. On the other 10.x classes the
+multiply over a copy of `fe-cublas`. On a 10.x class the in-projection's row does not name, the
 in-projection is the multiply over a copy of `fe-cublas`: cuDNN Frontend 6; FlashInfer 4; fallbacks 1 (cuBLAS over
 copies 1); 4 rows unverified in CI. On compute capability 12.x no row of the library serves, so the
 three multiplies are over copies again; the gate / up multiply is over a copy too, and the gate + quantise row, the
@@ -2148,7 +2145,7 @@ Against the plain-PyTorch reference of every block, which keeps the chain's cast
 | replay | the same inputs from a fresh state give byte-identical ids and logits |
 | blocks, teacher-forced | every value finite; every multiply within one bf16 rounding of the reference, element by element; the linear-attention step inside its band (below); in the stacks `native` and `fe-entries`, the gate + quantise entry, the add + RMSNorm + quantise entry and the attention preparation entry each inside its band against its twin, and the fused gate / up entry inside the error bound of its contract around the fp64 chain (below) |
 | tokens | the logits of the two stacks, each run end to end on its own state, are finite. On the reduced seeded model they are also within the declared logits band (`configs.py`: 4 bf16 units of the run's largest reference logit), and the greedy token equals the reference stack's at every step whose margin exceeds twice that band; steps below it are counted and printed as near-ties. On a checkpoint no band is declared and the line is `REPORTED` (the section on checkpoints says why). The largest logit distance and the number of equal greedy tokens are printed either way |
-| batch invariance | one sequence alone gives the bytes it has among 4; the sequence that runs alone rotates with the step, so every row of the batch is covered: a gate for the linear-attention step on compute capability 10.0, 10.3 and 12.0 (in its `native` form on 10.0, the class that form has run on) and for the gate + quantise entry, the add + RMSNorm + quantise entry, the attention preparation entry and the fused gate / up entry on 10.0, for the FP8 projection entry on 10.0 and 10.7, a printed fact for every other block and class |
+| batch invariance | one sequence alone gives the bytes it has among 4; the sequence that runs alone rotates with the step, so every row of the batch is covered: a gate for the linear-attention step on compute capability 10.0, 10.3 and 12.0 (in its `native` form on 10.0, the class that form has run on) and for the gate + quantise entry, the add + RMSNorm + quantise entry, the attention preparation entry and the fused gate / up entry on 10.0, for the FP8 projection entry on 10.0, 10.3 and 10.7, a printed fact for every other block and class |
 
 The band of the linear-attention step is judged twice. Over the whole run: more than 99.9 % of its 8-bit output bytes
 equal, more than 99.9 % of its recurrent state within 1e-4 and all of it within two bf16 units of the state's largest
@@ -2270,7 +2267,7 @@ sequence count before the first load:
 | both kinds, at different sequence counts, in the two kinds of step of one load, or through `--provider` | both |
 
 So a weight that every plan of the run multiplies on its stored format has no copy. Today three kinds of row do that:
-the FP8 projection entry for the in-projections on compute capability 10.0 and 10.7, the fused gate / up entry for the MLP's
+the FP8 projection entry for the in-projections on compute capability 10.0, 10.3 and 10.7, the fused gate / up entry for the MLP's
 first multiply on compute capability 10.x, and -- in a step of several tokens per sequence -- the FP8 projection entry
 for the out-projection of the linear-attention layers. That last block is served by two rows, by call site, so its
 forms are kept per call site: the linear-attention layers' weights as their row reads them, the attention layers' as

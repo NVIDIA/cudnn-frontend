@@ -297,15 +297,15 @@ PROVIDERS = {
     "projection.fp8.in": [
         ProviderRow(
             # the classes this form has run on: the row names a class once its form has run there at both weight shapes and
-            # every row count; on a class it has not run on (compute capability 10.3 today) the block is on its multiply over a copy
-            ("cc10.0", "cc10.7"),
+            # every row count; on a class it has not run on the block is on its multiply over a copy
+            ("cc10.0", "cc10.3", "cc10.7"),
             (1, 32),
             (1, None),
             "fe.fp8_projection_decode",
             CHECKED_STACKS,
             serves="rows 1-32, weights 16384 x 5120 and 14336 x 5120",
             band="bf16_rounding",
-            batch_invariant=("cc10.0", "cc10.7"),
+            batch_invariant=("cc10.0", "cc10.3", "cc10.7"),
             # the kernel, stated whole and never left to the entry's pick: one K slice per weight tile of 128 rows, a
             # ring of 8 stages, the weight stream issued ahead of the wait; launched as a dependent of its predecessor (it
             # waits for the norm's kernel right before it reads the 8-bit operand) and releasing its successor after its last
