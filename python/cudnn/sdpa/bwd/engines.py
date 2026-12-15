@@ -2566,6 +2566,7 @@ def _sm107_d256_envelope_spec() -> EngineSpec:
         capabilities=Capabilities(
             implementation="sdpa_bwd_sm107_d256_envelope",
             zero_scale=True,
+            dynamic_scale=False,  # a runtime attn_scale stays with the rows native to a pair
             sm_lo=_RUBIN[0],
             sm_hi=_RUBIN[1],
             d=frozenset(range(8, 257, 8)),
@@ -2964,6 +2965,7 @@ def _sm80_body_spec(name: str, sm_lo: int, sm_hi: int, parts: tuple, api_type: s
             select_implementation=None,
             delegated=frozenset(),
             declaration_check=part_and_graph_mismatch,
+            dynamic_scale=False,  # a runtime attn_scale stays with the rows written for the part
         ),
         lower=partial(lower_dsl_bwd, api_type=api_type),
     )

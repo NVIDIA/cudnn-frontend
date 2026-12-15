@@ -5719,6 +5719,7 @@ def _sm80_later_parts_spec() -> EngineSpec:
         sm_extra=frozenset(major * 10 + minor for major, minor in SM80_FORWARD_LATER_PARTS),
         delegated_exact=frozenset(),
         declaration_check=part_and_graph_mismatch,
+        dynamic_scale=False,  # a runtime attn_scale stays with the rows written for the part
     )
     return EngineSpec(name="sdpa_fwd_prefill_sm80_later_parts", capabilities=capabilities, lower=partial(lower_dsl_prefill, api_type=_SM80_LATER_PARTS))
 
