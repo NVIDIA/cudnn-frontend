@@ -39,11 +39,12 @@ from cudnn.frost.tile_dsl.barrier import wait_on_dependent_grids
 
 from ..common.piece_chain import CHAIN_MIN_PIECES, piece_table_body
 from ..common.thd import expanded_view
-from ..common.split_k import ORDER_CAPACITY, ORDER_ELEMENTS, ORDER_THREADS, expanded_cu_seqlen, gen_interval_items, order_body
+from ..common.split_k import ORDER_CAPACITY, ORDER_ELEMENTS, ORDER_THREADS, expanded_cu_seqlen, gen_interval_items, order_body, single_wave_tables
 from . import gdn_bprop_f16, gdn_bprop_summary_f16, gdn_prefill_f16, gdn_recompute_f16, gdn_summary_f16, gdn_tinv_f16, gdp_bprop_v64_f16
 from cudnn.frost.pdl import graph_pdl_default
 
 USE_PDL = graph_pdl_default()
+SINGLE_WAVE_THREADS = 160
 
 
 @cute.kernel
@@ -118,6 +119,7 @@ def frost_gdn_chain_prologue(
     tail_enable: Optional[cute.Tensor] = None,
     m_count: Optional[cute.Tensor] = None,
     summary_skip: cutlass.Constexpr[int] = 0,
+    single_wave_summary: cutlass.Constexpr[bool] = False,
 ) -> None:
     if cutlass.const_expr(USE_PDL):
         wait_on_dependent_grids()
@@ -131,7 +133,27 @@ def frost_gdn_chain_prologue(
     enabled = True
     if cutlass.const_expr(tail_enable is not None):
         enabled = cutlass.Int32(tail_enable[0]) != cutlass.Int32(0)
-    if enabled:
+    n_pieces = cutlass.Int32(cu_pieces.shape[0]) - cutlass.Int32(1)
+    if cutlass.const_expr(single_wave_summary):
+        single_wave_tables(
+            SINGLE_WAVE_THREADS,
+            pieces,
+            unit_chunks,
+            b_t,
+            n_heads_out,
+            tidx,
+            cu_seqlens,
+            cu_pieces,
+            main_rows,
+            summary_rows,
+            main_count,
+            summary_count,
+            work_items,
+            None,
+            scheduler,
+            summary_skip=0,
+        )
+    elif enabled:
         # ---- piece table -----------------------------------------------------------------
         piece_table_body(
             ORDER_THREADS,
@@ -169,7 +191,6 @@ def frost_gdn_chain_prologue(
             if tidx == cutlass.Int32(0):
                 m_count[0] = cutlass.Int32(summary_count[0]) if sMiddle[0] != cutlass.Int32(0) else cutlass.Int32(0)
             nvvm.barrier_cta_sync()
-        n_pieces = cutlass.Int32(cu_pieces.shape[0]) - cutlass.Int32(1)
         n_items = n_heads_out * n_pieces
         if cutlass.const_expr(tail and seed_row_base is not None):
             if tidx == cutlass.Int32(0):
@@ -249,6 +270,7 @@ def frost_gdn_chain_prologue(
                 first_head_lo=head_floor,
                 first_head_slots=cutlass.Int32(main_rows[1]) // n_heads_out if cutlass.const_expr(tail) else None,
             )
+    if enabled:
         # ---- descriptor arrays -------------------------------------------------------
         piece_seq = None
         if cutlass.const_expr(tail and tinv_rows is None):
@@ -278,7 +300,7 @@ def frost_gdn_chain_prologue(
         if cutlass.const_expr(tinv_words is not None):
             gdn_tinv_f16.build_descs_body(widx, base_k, base_tinv, tinv_words, cu_pieces, k, tinv, n_pieces, b_t, expand_num, k_slots=k_slots)
         if cutlass.const_expr(tinv_rows is not None):
-            if widx == 26:
+            if widx == cutlass.const_expr(3 if single_wave_summary else 26):
                 gdn_tinv_f16.emit_tinv_rows(b_t, expand_num, cu_pieces, tinv_rows, tinv_row_count, tidx % cutlass.Int32(32))
         if cutlass.const_expr(summary_words is not None):
             gdn_summary_f16.build_descs_body(
@@ -548,6 +570,7 @@ def chain_prologue(
     tail_enable=None,
     m_count=None,
     summary_skip: cutlass.Constexpr[int] = 0,
+    single_wave_summary: cutlass.Constexpr[bool] = False,
 ) -> None:
     swizzle_128b = tma.TensorMapSwizzle.s128b
     head_floor = cutlass.Int32(0)
@@ -752,7 +775,13 @@ def chain_prologue(
         tail_enable,
         m_count,
         summary_skip,
-    ).launch(grid=(1, 1, 1), block=(ORDER_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL)
+        single_wave_summary,
+    ).launch(
+        grid=(1, 1, 1),
+        block=(SINGLE_WAVE_THREADS if cutlass.const_expr(single_wave_summary) else ORDER_THREADS, 1, 1),
+        stream=stream,
+        use_pdl=USE_PDL,
+    )
 
 
 frost_gdn_chain_prologue.set_name_prefix("cudnn", remove_cutlass_symbol=False)

@@ -33,6 +33,7 @@ from cutlass.cute.runtime import from_dlpack
 from cudnn import cpp_launcher
 from cudnn.frost.buffers import DeviceView, data_ptr
 from cudnn.frost.compiled_cache import compile_cached
+from cudnn.frost.device import compute_capability
 
 from ..common import l2norm
 from ..common.host import get_dtype, family_slots
@@ -846,6 +847,7 @@ def chain_summary_host(
     l2norm_k: Optional[cute.Tensor] = None,
     l2norm_eps: cutlass.Float32 = l2norm.L2_NORM_EPS,
     prepared_tensor_fold: cutlass.Constexpr[bool] = False,
+    single_wave_summary: cutlass.Constexpr[bool] = False,
 ) -> None:
     """The chain of the summary node: the chain forward without its main pass."""
     if cutlass.const_expr(l2norm_k is not None):
@@ -942,6 +944,7 @@ def chain_summary_host(
         cu_full=cu_full,
         batch_base=batch_base,
         tail_enable=tail_enable,
+        single_wave_summary=single_wave_summary,
     )
     if cutlass.const_expr(tinv_rows is not None):
         gdn_tinv_f16.host(tinv_cfg, False, k, tinv_words, gate, a_log, dt_bias, beta, cu_pieces, tinv, tinv_rows, tinv_row_count, stream)
@@ -995,6 +998,7 @@ def chain_summary_host(
             stream,
             mTailEnable=tail_enable,
             first_head_lo=head_floor,
+            discard_first_state_product=single_wave_summary,
         )
 
 
@@ -1081,6 +1085,15 @@ def build_chain_summary(
     beta_slots = family_slots(beta, expand_num, 2)
     l2norm_k_slots = family_slots(l2norm_k, expand_num, 3) if l2norm_k is not None else 1
     l2norm_k_expand_num = int(l2norm_k.shape[1]) if l2norm_k is not None and len(l2norm_k.shape) == 4 else 1
+    single_wave_summary = (
+        not (tail or length_rule)
+        and tail_enable is None
+        and num_seqs == expand_num == 1
+        and 2 <= pieces
+        and pieces * heads_out <= min(num_sm, gdn_chain_prologue_f16.SINGLE_WAVE_THREADS)
+        and tinv_rows is not None
+        and compute_capability(int(device)) == (10, 0)
+    )
     disk_key = (
         str(k.dtype),
         str(cu_seqlens.dtype),
@@ -1118,6 +1131,7 @@ def build_chain_summary(
         l2norm_k_slots,
         l2norm_k_expand_num,
         bool(prepared_tensor_fold),
+        single_wave_summary,
     )
     key = (*disk_key, int(device))
     if compile_host is not None or key not in chain_summary_cache:
@@ -1212,6 +1226,7 @@ def build_chain_summary(
             from_dlpack(l2norm_k, assumed_align=16).mark_layout_dynamic(leading_dim=len(l2norm_k.shape) - 1) if l2norm_k is not None else None,
             float(l2norm_eps),
             bool(prepared_tensor_fold),
+            single_wave_summary,
             cache_key=repr((__name__, disk_key)),
             symbol="frost_la_gdn_chain_summary_f16",
             options="--enable-tvm-ffi --opt-level 2",

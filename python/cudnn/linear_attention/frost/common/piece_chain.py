@@ -621,6 +621,7 @@ def frost_state_chain(
     skip_zero_transition: cutlass.Constexpr[bool] = False,
     published_guard: cutlass.Constexpr[bool] = False,
     reuse_m: cutlass.Constexpr[bool] = False,
+    discard_first_state_product: cutlass.Constexpr[bool] = False,
 ):
     """CTA ``(seq, h, c)`` chains rows ``[c * rows, (c + 1) * rows)`` of the state and, under ``emit_summary``, the matching
     rows of the running M product.  Eight warps (two row groups times four k slices, lane ``l`` owning ``K / 32`` columns);
@@ -976,6 +977,11 @@ def frost_state_chain(
                         do_product = nvvm.barrier_cta_red_aligned(needs_product, barrier_id=0, kind="or")
                 if do_product:
                     # ---- one sweep over the k tiles feeds both accumulations -------------------------
+                    multiply_state = cutlass.Boolean(walk_state)
+                    if cutlass.const_expr(discard_first_state_product):
+                        if cutlass.const_expr(walk_state and zero_entry and emit_summary):
+                            # The first state's four partials are replaced with +0 below.
+                            multiply_state = i > cutlass.Int32(0)
                     if cutlass.const_expr(walk_state):
                         for j in cutlass.range_constexpr(walk_group_rows * cols_per_lane):
                             acc[j] = cutlass.Float32(0.0)
@@ -1019,7 +1025,7 @@ def frost_state_chain(
                                     m_tile[kk * cols_per_lane + c] = m_vals[c]
                         # packed fma pairs (c, c + 1) where the pair sits in one 16-byte M load (the row-major read); the
                         # transposed read gathers c and c + 1 from different loads, so it keeps the scalar fma
-                        if cutlass.const_expr(walk_state):
+                        if multiply_state:
                             for r in cutlass.range_constexpr(walk_group_rows):
                                 op_row = row_group * cutlass.Int32(walk_group_rows) + cutlass.Int32(r)
                                 for kq in cutlass.range_constexpr(CHAIN_K_TILE // 4):
@@ -1266,10 +1272,13 @@ def launch_state_chain(
     skip_zero_transition: cutlass.Constexpr[bool] = False,
     published_guard: cutlass.Constexpr[bool] = False,
     reuse_m: cutlass.Constexpr[bool] = False,
+    discard_first_state_product: cutlass.Constexpr[bool] = False,
 ) -> None:
     if cutlass.const_expr(reuse_m):
         # The DSL expands each preceding term four times in a Boolean chain.
         # Independent compile-time checks keep the validation linear.
+        # The first state partial keeps every M load live until reuse is safe.
+        assert cutlass.const_expr(not discard_first_state_product)
         assert cutlass.const_expr(dim_v == dim_k == 128)
         assert cutlass.const_expr(dim_k // CHAIN_LANES == 4)
         assert cutlass.const_expr(rows == 24)
@@ -1315,6 +1324,7 @@ def launch_state_chain(
         skip_zero_transition,
         published_guard,
         reuse_m,
+        discard_first_state_product,
     ).launch(grid=grid, block=(CHAIN_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL)
 
 

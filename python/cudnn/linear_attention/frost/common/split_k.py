@@ -1096,6 +1096,7 @@ def single_wave_tables(
     work_items,
     work_items_summary,
     scheduler,
+    summary_skip: cutlass.Constexpr[int] = 1,
 ):
     """Write a single sequence's two one-wave tables without sorting."""
     start = cutlass.Int32(offsets[0])
@@ -1109,9 +1110,12 @@ def single_wave_tables(
         main_rows[0] = cutlass.Int32(0)
         main_rows[1] = (last + 1) * heads
         summary_rows[0] = cutlass.Int32(0)
-        summary_rows[1] = last * heads
+        summary_items = last * heads
+        if cutlass.const_expr(summary_skip == 0):
+            summary_items = (last + 1) * heads if last > 0 else cutlass.Int32(0)
+        summary_rows[1] = summary_items
         main_count[0] = (last + 1) * heads
-        summary_count[0] = last * heads
+        summary_count[0] = summary_items
     for i in cutlass.range(tidx, scheduler.shape[0], n_threads, unroll=1):
         scheduler[i] = cutlass.Int32(0)
     if tidx < (last + 1) * heads:
@@ -1123,9 +1127,10 @@ def single_wave_tables(
         first = cutlass.Int32(0) if slot == 0 else cutlass.Int32(-1)
         final = cutlass.Int32(0) if slot == last else cutlass.Int32(-1)
         write_piece_item(work_items, tidx, slot, head, row_start, row_end, row_chunks, final, first)
-        if slot < last:
-            final = cutlass.Int32(0) if slot == last - 1 else cutlass.Int32(-1)
-            write_piece_item(work_items_summary, tidx, slot, head, row_start, row_end, row_chunks, final, first)
+        if cutlass.const_expr(work_items_summary is not None):
+            if slot < last:
+                final = cutlass.Int32(0) if slot == last - 1 else cutlass.Int32(-1)
+                write_piece_item(work_items_summary, tidx, slot, head, row_start, row_end, row_chunks, final, first)
     nvvm.barrier_cta_sync()
 
 

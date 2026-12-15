@@ -810,7 +810,7 @@ def emit_tinv_rows(
             if lane_idx >= offset:
                 incl = incl + n
         base = carry + incl - n_chunks
-        for j in cutlass.range(32):
+        for j in cutlass.range(cutlass.min(cutlass.Int32(32), n_batch - b0)):
             n_j = nvvm.shfl_sync(0xFFFFFFFF, n_chunks, j, 31, kind=nvvm.Shfl.IDX)
             base_j = nvvm.shfl_sync(0xFFFFFFFF, base, j, 31, kind=nvvm.Shfl.IDX)
             start_j = nvvm.shfl_sync(0xFFFFFFFF, batch_start, j, 31, kind=nvvm.Shfl.IDX)
