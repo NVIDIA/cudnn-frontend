@@ -6974,10 +6974,6 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         this one. Tests force a count by patching this method or by calling the template's compile() directly."""
         return _device_sm_count(device)
 
-    def runtime_scale_arg(self, scale: float) -> float:
-        """The kernel's natural-unit ``scale_softmax`` for an execute-time attn_scale (the constant plan's value)."""
-        return self.checked_runtime_scale(scale)
-
     def execute(
         self,
         q_tensor: torch.Tensor,

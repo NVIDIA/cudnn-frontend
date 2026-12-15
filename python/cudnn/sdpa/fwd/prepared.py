@@ -2241,7 +2241,7 @@ class PreparedDenseLaunch:
 
 def _with_scale(spec, frame, scale, natural):
     """The frame with an execute-time attn_scale: ``scale`` (the adapter's runtime_scale_arg units) in the log2 slot, or
-    ``natural`` where the host keeps natural units (SM90, the SM120 bias host), and 1 / attn_scale for the bias arms, as
+    ``natural`` where the host keeps natural units (the SM120 bias host), and 1 / attn_scale for the bias arms, as
     the constant template computes them."""
     if scale is None:
         return frame

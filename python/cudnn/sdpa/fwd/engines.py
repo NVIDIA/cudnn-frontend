@@ -6836,6 +6836,8 @@ def _sm90_spec() -> EngineSpec:
         name="sdpa_fwd_prefill_sm90",
         capabilities=Capabilities(
             zero_scale=True,
+            # The SM90 rows decline a runtime attn_scale (support/sm90.md).
+            dynamic_scale=False,
             sm_lo=90,
             sm_hi=90,
             phase="prefill",

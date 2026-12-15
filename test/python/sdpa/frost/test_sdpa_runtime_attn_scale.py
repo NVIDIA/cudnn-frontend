@@ -30,7 +30,6 @@ CASES = (
     ("fwd", "sdpa_fwd_sm107_d512_2x2", (107,), 512, ""),
     ("fwd", "sdpa_fwd_sm120_f16_general", (120,), 128, "-0"),
     ("fwd", "sdpa_fwd_sm120_d256_all_compute", (120,), 256, "-0"),
-    ("fwd", "sdpa_fwd_sm90_f16_three_wg", (90,), 128, "-0"),
     ("fwd", "sdpa_fwd_sm80_f16_k_prefetch", (80, 86, 89), 128, "-0"),
     ("bwd", "sdpa_bwd_sm100_d512_role_split", (100, 103), 512, ""),
     ("bwd", "sdpa_bwd_sm100_d256", (100, 103), 256, ""),
@@ -259,7 +258,6 @@ PACKED_ROWS = (
     ("sdpa_fwd_sm107_d128_multi_q", (107,), 128, 256),
     ("sdpa_fwd_sm107_d512_2x2", (107,), 512, 256),
     ("sdpa_fwd_sm120_f16_general", (120,), 128, 256),
-    ("sdpa_fwd_sm90_d128_multi_q", (90,), 128, 256),
     ("sdpa_fwd_sm80_f16_k_prefetch", (80, 86, 89), 128, 256),
 )
 
