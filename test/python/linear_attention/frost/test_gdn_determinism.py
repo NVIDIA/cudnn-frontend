@@ -16,6 +16,74 @@ class TestGDN(LinearAttentionDeterminism):
 @pytest.mark.L0
 @pytest.mark.gpu_exclusive
 @pytest.mark.xdist_group(name="gpu_exclusive")
+@pytest.mark.parametrize(
+    "dtype,offset_dtype,tokens,seeded",
+    [(torch.bfloat16, torch.int32, 4096, False), (torch.float16, torch.int64, 4097, True)],
+    ids=("bf16", "seeded-fp16"),
+)
+def test_one_wave_summary_offset_rebind(dtype, offset_dtype, tokens, seeded, monkeypatch):
+    from cudnn.linear_attention.frost.kernel import gdn_chain_forward_f16 as chain
+    from cudnn.linear_attention.ops import gdn
+    from linear_attention.test_la import frost_la_unavailable
+
+    reason = frost_la_unavailable()
+    if reason:
+        pytest.skip(reason)
+    if torch.cuda.get_device_capability() != (10, 0) or torch.cuda.get_device_properties().multi_processor_count < 96:
+        pytest.skip("GDN summary requires a 96-CTA SM100 wave")
+
+    heads, width = 16, 128
+    rng = torch.Generator(device="cuda").manual_seed(40229)
+    k = torch.randn((tokens, heads // 4, width), device="cuda", dtype=dtype, generator=rng) / 8
+    v = torch.randn((tokens, heads, width), device="cuda", dtype=dtype, generator=rng) / 8
+    gate = -torch.rand((tokens, heads), device="cuda", dtype=torch.float32, generator=rng) / 8
+    beta = torch.rand((tokens, heads), device="cuda", dtype=torch.float32, generator=rng) / 4 + 0.125
+    seed = torch.randn((1, heads, width, width), device="cuda", dtype=torch.float32, generator=rng) / 16 if seeded else None
+    cu = torch.tensor((0, tokens), dtype=offset_dtype, device="cuda")
+
+    def run():
+        state, transition = gdn.gated_delta_net_summary(k, v, gate, beta, cu, initial_state=seed, use_qk_l2norm_in_kernel=True, plan_name="gdn_summary_frost")
+        return {"state": state, "transition": transition}
+
+    decisions = []
+    device_capability = chain.compute_capability
+
+    def capability(device):
+        arch = device_capability(device)
+        decisions.append(arch)
+        return arch
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.stream(stream), monkeypatch.context() as direct:
+            direct.setattr(gdn, "summary_cache", {})
+            direct.setattr(chain, "compute_capability", capability)
+            run()
+            with torch.cuda.graph(graph, stream=stream):
+                captured = run()
+        assert decisions and all(arch == (10, 0) for arch in decisions), "the one-wave summary dispatch was not reached"
+
+        with torch.cuda.stream(stream), monkeypatch.context() as fallback:
+            fallback.setattr(gdn, "summary_cache", {})
+            fallback.setattr(chain, "compute_capability", lambda device: (10, 3))
+            for start, end in ((0, tokens), (73, 106), (73, 73), (73, tokens - 59), (0, tokens)):
+                cu.copy_(torch.tensor((start, end), dtype=cu.dtype, device=cu.device))
+                expected = snapshot(run())
+                for _ in range(2):
+                    for output in captured.values():
+                        output.fill_(float("nan"))
+                    graph.replay()
+                    assert_bitwise(captured, expected, f"GDN summary extent [{start}, {end})")
+    finally:
+        stream.synchronize()
+        graph.reset()
+
+
+@pytest.mark.L0
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 def test_state_chain_mixes_zero_and_live_transitions():
     import cuda.bindings.driver as cuda
     import cutlass

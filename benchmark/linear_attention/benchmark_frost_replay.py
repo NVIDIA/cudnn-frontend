@@ -79,8 +79,12 @@ MAMBA_CASES = {
     "mamba2-backward-fp16": MambaCase(4, 2048, 64, 8, -1.0, backward=True, dtype=torch.float16),
 }
 GDN_INVERSE_CASES = {"gdn-inverse-4096": False, "gdn-inverse-4096-dense": True}
+SUMMARY_CASES = ("kda-summary-4096-h24", "gdn-summary-4096-h16")
+GDP_CASE = "gdp-8192-h16"
 MAMBA_SUMMARY_BWD_CASES = {f"mamba2-adjoint-summary-{length}": length for length in (513, 1537)}
-RISK_CASES = tuple(case for case in (*MAMBA_CASES, *MAMBA_SUMMARY_BWD_CASES, *KDA_CASES, *GDN2_CASES, *GDN_INVERSE_CASES) if case not in CASES)
+RISK_CASES = tuple(
+    case for case in (*MAMBA_CASES, *MAMBA_SUMMARY_BWD_CASES, *KDA_CASES, *GDN2_CASES, *GDN_INVERSE_CASES, *SUMMARY_CASES, GDP_CASE) if case not in CASES
+)
 ALL_CASES = (*CASES, *RISK_CASES)
 
 
@@ -231,6 +235,49 @@ def case_inputs(case, seed=SEED):
                 **dense_options,
             )
             return dict(tinv=tinv)
+
+        return inputs, run
+
+    if case in SUMMARY_CASES:
+        from cudnn.linear_attention.ops.gdn import gated_delta_net_summary
+        from cudnn.linear_attention.ops.kda import kimi_delta_attention_summary
+
+        tokens, width = 4096, 128
+        kda = case == "kda-summary-4096-h24"
+        key_heads, heads = (24, 24) if kda else (4, 16)
+        g_shape = (tokens, heads, width) if kda else (tokens, heads)
+        inputs = dict(
+            k=normal((tokens, key_heads, width), 1.0),
+            v=normal((tokens, heads, width), 0.5),
+            g=(-0.01 - 0.24 * torch.rand(g_shape, generator=generator)).cuda(),
+            beta=(0.05 + 0.8 * torch.rand((tokens, heads), generator=generator)).cuda(),
+            cu_seqlens=offsets(1, tokens),
+        )
+        summary = kimi_delta_attention_summary if kda else gated_delta_net_summary
+        plan = "kda_summary_frost" if kda else "gdn_summary_frost"
+
+        def run():
+            state, transition = summary(**inputs, use_qk_l2norm_in_kernel=True, plan_name=plan)
+            return dict(final_state=state, transition=transition)
+
+        return inputs, run
+
+    if case == GDP_CASE:
+        from cudnn.linear_attention.ops.gdp import gated_delta_product
+
+        tokens, heads, updates = 8192, 16, 3
+        inputs = dict(
+            q=normal((tokens, heads, 128), 1.0),
+            k=normal((tokens, updates, heads, 128), 1.0),
+            v=normal((tokens, updates, heads, 64), 0.5),
+            g=(-0.01 - 0.24 * torch.rand((tokens, heads), generator=generator)).cuda(),
+            beta=(0.05 + 0.8 * torch.rand((tokens, updates, heads), generator=generator)).cuda(),
+            cu_seqlens=offsets(1, tokens),
+        )
+
+        def run():
+            output, state = gated_delta_product(**inputs, num_householder=updates, output_final_state=True, use_qk_l2norm_in_kernel=True, plan_name="gdp_frost")
+            return dict(output=output, final_state=state)
 
         return inputs, run
 

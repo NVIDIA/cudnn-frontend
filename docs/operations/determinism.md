@@ -668,6 +668,12 @@ for replay, batch-invariance, and stress-test results.
   state writes. The measured comparisons cover forward and backward
   summaries and the GDN, KDA and GDN-2 summary tails. This change is
   unverified on SM103 and SM107.
+  On SM100, the public GDN summary can build the piece tables directly
+  for one sequence whose pieces fit in one scheduling wave. CUDA Graph
+  replays with rebound full, shortened, empty, shifted, and restored
+  offsets match the ordinary piece tables byte for byte on both the FP32
+  state and transition. Coverage includes seedless BF16 with int32 offsets
+  and FP16 with an FP32 initial state and int64 offsets.
   The standalone GDN chunk inverse accepts an opt-in path for one full
   sequence and aligned groups of output heads sharing a key head. With a
   key width of 128, four output heads can share one Gram computation.
