@@ -166,6 +166,11 @@ The bitwise forward contract applies on the same GPU architecture and software
 stack with fixed weights, scales, output dtype and logical input rows. Training
 can compute gradients for the effective floating-point operands using native
 cuDNN matmuls. A scalar output multiplier also multiplies the upstream gradient.
+A Lean model in `test/python/gemm/batch_invariant/lean/` proves that every plan the engine admits for a shape
+computes the same reduction: the K-step fold, the chunk fold (workspace fixup, in-CTA running sum or in-cluster
+fold), the block-scale promotion and the epilogue chain. A generated set of the schedule's records is checked against
+the class each shape implies, and a test keeps that set equal to what the Python schedule emits. The model proves
+invariance only, not that the product is correct.
 See the [batch-invariant tests](../../test/python/gemm/batch_invariant/README.md) for executable graphs.
 The [forward benchmark](../../benchmark/gemm/benchmark_batch_invariant.py) measures the selected
 engine and the native cuDNN plan for the same graph. Pass `--flashinfer-legacy` to include
