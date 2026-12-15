@@ -4435,6 +4435,10 @@ One capture replays the complete, shifted, shortened, empty, and restored
 extents and compares the active output and final state. SM103 and SM107
 replays are unverified.
 
+The ordinary [forward](abb84f15a2ea6aa3/kda-fprop.json) and
+[backward](abb84f15a2ea6aa3/kda-bprop.json) goldens were recorded from
+upstream `4718f3d9`. Both matched the integrated branch on this runtime.
+
 ```bash
 python -m pytest -m L0 -q -rs \
   linear_attention/frost/test_kda_determinism.py::test_seeded_one_wave_prologue_rebind
