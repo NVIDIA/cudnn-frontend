@@ -168,6 +168,15 @@ def _in_projection_class() -> bool:
     return tuple(torch.cuda.get_device_capability()) in IN_PROJECTION_CLASSES
 
 
+def _judged_among_four(out: str, block: str) -> bool:
+    """Whether the run judged ``block`` between one sequence alone and the sequence among 4: by the gate of its own row, as the
+    printed fact of a class on which no row gates (``REPORTED``), or -- on a class where the in-projection's row gates and this
+    block's row does not -- in the line of that gate, which counts the blocks that were equal."""
+    if f"{block} equal (gated)" in out or "REPORTED" in out:
+        return True
+    return _in_projection_class() and "projection.fp8.in equal (gated)" in out and " blocks equal    PASS" in out
+
+
 CHILD_SECONDS = 3600  # the fresh interpreter's deadline: imports, the compiles of both sequence counts and the run, far above what they take
 
 
@@ -363,10 +372,10 @@ def test_default_run_on_the_fe_entries_stack_passes_its_own_checks_and_its_kerne
     if gate:
         assert "cudnn.AttentionGateQuantDecode [THREADS 256, PDL_RELEASE True]" in out
         assert out.count("[band: gate_fp8]  PASS") == 2, "the gate entry was judged against its twin at both sequence counts"
-        assert "attention.gate_quantize equal (gated)" in out or "REPORTED" in out
+        assert _judged_among_four(out, "attention.gate_quantize")
         assert "cudnn.AddNormQuantDecode [PDL True, PDL_RELEASE True] + one of 6 forms, by call site" in out, "the norm entry, a form per call site"
         assert out.count("[band: add_norm_quant]  PASS") == 2, "the norm entry was judged against its twin at both sequence counts"
-        assert "add_norm_quantize equal (gated)" in out or "REPORTED" in out
+        assert _judged_among_four(out, "add_norm_quantize")
         served = [line for line in out.splitlines() if line.strip().startswith("add_norm_quantize, as the call log of a traced step has it (5 calls): ")]
         assert len(served) == 2 and all(
             line.count(" x cudnn.AddNormQuantDecode #") == 4 for line in served
@@ -374,13 +383,13 @@ def test_default_run_on_the_fe_entries_stack_passes_its_own_checks_and_its_kerne
         fused = "cudnn.SwigluFp4Decode [TOKEN_TILE 8, PREWAIT_STAGES 2, L2_EVICT_FIRST True, MAX_CLUSTERS 148, PDL True]"
         assert fused in out, "the fused gate / up entry, the kernel stated whole: 1 and 4 rows run the 8-token tile"
         assert out.count("[band: swiglu_fp4]  PASS") == 2, "judged against its twin at both sequence counts"
-        assert "mlp.gate_up equal (gated)" in out or "REPORTED" in out
+        assert _judged_among_four(out, "mlp.gate_up")
         assert "cudnn.RowQuantizeFp4Decode [WIDTH 5120, PDL True, PDL_RELEASE True]" in out, "the entry of the head's quantise, its whole config"
         quantised = [line for line in out.splitlines() if line.split()[:1] == ["output_head.quantize"] and "calls" in line and "[band: " in line]
         assert len(quantised) == 2 and all(
             line.endswith("; 0 outside  [band: row_quantize_fp4]  PASS") for line in quantised
         ), "the head's quantise was judged against its twin at both sequence counts"
-        assert "output_head.quantize equal (gated)" in out or "REPORTED" in out
+        assert _judged_among_four(out, "output_head.quantize")
         assert (
             "cudnn.AttentionPrepareDecode [POSITIONS 3d, SECTION (11, 11, 10), PAGE_SIZE 64, POSITION_DTYPE int64, SLOT_DTYPE int64, PDL False, PDL_RELEASE False]"
             in out
@@ -392,7 +401,7 @@ def test_default_run_on_the_fe_entries_stack_passes_its_own_checks_and_its_kerne
         assert len(prepared) == 2 and all(
             line.endswith(whole) for line in prepared
         ), "judged against its twin, and its pool row by row, at both sequence counts"
-        assert "attention.prepare equal (gated)" in out or "REPORTED" in out
+        assert _judged_among_four(out, "attention.prepare")
         stated = [line for line in out.splitlines() if line.strip().startswith(f"mlp.gate_up: {fused}, 2 launches per step") and "; the entry states " in line]
         assert len(stated) == 2 and all("block (192, 1, 1), shared memory 231,424 B" in line for line in stated), "one launch per MLP, at both sequence counts"
         # the weights the run keeps on their stored format alone: the gate / up weights, and on 10.0 and 10.7 the in-projections too
