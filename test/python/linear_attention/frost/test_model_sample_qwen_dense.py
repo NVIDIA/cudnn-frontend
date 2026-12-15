@@ -2358,7 +2358,7 @@ def _prompt_lines(out):
     """The lines of the comparison of the two routes in a run's output, by name."""
     lines = out.splitlines()
     start = next(index for index, line in enumerate(lines) if line.startswith("prompt passes against decode steps ("))
-    return lines[start], {line[2:20].strip(): line for line in lines[start + 1 : start + 9]}
+    return lines[start], {line[2:20].strip(): line for line in lines[start + 1 : start + 8]}
 
 
 @pytest.mark.L0
@@ -2389,8 +2389,8 @@ def test_decode_steps_behind_a_prompt_pass_on_the_native_stack_pass_the_checks_o
     the replayed steps launched again from Python behind the prompt fed again by its route, every provider block of
     the steps against the reference stack, the tokens, the kernels of the traced steps; the report names the route
     and the parts.  Side by side with the same prompt through decode steps the integer lines hold -- the parts, the
-    position, the rows of the tables of the paged cache --; the byte lines are printed, and where the kernels of the
-    decode steps round otherwise than the chains of a pass they are reported, never failed."""
+    position --; the byte lines are printed, and where the kernels of the decode steps round otherwise than the
+    chains of a pass they are reported, never failed."""
     _needs_the_library()
     out = _prompt_pass("native", 16, 65)
     lines = out.splitlines()
@@ -2407,9 +2407,8 @@ def test_decode_steps_behind_a_prompt_pass_on_the_native_stack_pass_the_checks_o
     assert "    the prompt's passes: 65 tokens fed as 64 tokens + 1 decode step in front of the traced window, their kernels not observed" in lines
     first, compared = _prompt_lines(out)
     assert first == "prompt passes against decode steps (16 sequences, a prompt of 65 tokens fed as 64 tokens + 1 decode step; 2 layers)"
-    for name in ("parts", "position", "tables"):
+    for name in ("parts", "position"):
         assert compared[name].endswith("    PASS"), compared[name]
-    assert "the position, slot, length and page-table rows of 1 pass, from host integers" in compared["tables"]
     for name in ("recurrent state", "history", "attention cache", "last rows", "first new token"):
         assert compared[name].endswith(("    PASS", "    REPORTED")), compared[name]
     observed = [line for line in lines if line.startswith("  kernels  ")]

@@ -489,8 +489,6 @@ def test_a_prompt_pass_leaves_what_decode_steps_leave(sequences, tokens, paged, 
         last = position + count - 1
         assert _same(record.logits[index], decode.record.logits[last]) and _same(record.outputs[index], decode.record.outputs[last])
         assert _same(record.inputs[index], decode.record.inputs[last]), "the ids of the part's last token"
-    if paged:
-        assert all(mine.state.pass_rows(count, position).holds() for position, count in parts)
     # the decode steps behind the prompt: unchanged, on what the pass left
     a, b = decode.prefill_route, passes.prefill_route
     assert (a, b) == ("decode-step", ROUTE)
@@ -548,15 +546,15 @@ def test_a_prompt_fed_in_two_calls():
 def test_the_lines_of_the_cross_route_check():
     """``tie_out.prompt_checks``: a session of the route against a session that feeds decode steps, on one load, both fed
     the prompt from a fresh state.  One line per item a pass hands over -- the parts, the position, the recurrent
-    states, the history, the attention caches, the tables of a paged cache, the last rows, the first new token --
-    each PASS on the reference stack, where every line is a gate; a plain cache has no tables and says so.  Both
-    sessions are left reset.  What it does not compare is refused by name."""
+    states, the history, the attention caches, the last rows, the first new token -- each PASS on the reference
+    stack, where every line is a gate, on a paged cache and on a plain one.  Both sessions are left reset.  What it
+    does not compare is refused by name."""
     from model_samples import tie_out
 
     decode, passes = _pair(3, 80, paged=True)
     prompts = _prompts(3, 70)
     checks = tie_out.prompt_checks(passes, decode, prompts)
-    assert checks.ok and checks.judged == 8, checks.text()
+    assert checks.ok and checks.judged == 7, checks.text()
     assert checks.lines == [
         "prompt passes against decode steps (3 sequences, a prompt of 70 tokens fed as 70 tokens; 3 layers)",
         "  parts             the parts are those of the route's rule for 1 call, from host integers    PASS",
@@ -564,20 +562,17 @@ def test_the_lines_of_the_cross_route_check():
         "  recurrent state   the states of 2 linear-attention layers, the null slot included, byte-identical    PASS",
         "  history           the three history taps of every sequence byte-identical    PASS",
         "  attention cache   the rows of positions 0 to 69 of 1 attention layer, and every row behind them, byte-identical    PASS",
-        "  tables            the position, slot, length and page-table rows of 1 pass, from host integers    PASS",
         "  last rows         the final-norm row of every sequence byte-identical    PASS",
         "  first new token   the ids behind the prompt and their logits byte-identical    PASS",
     ]
     assert (passes.state.position, decode.state.position, passes.record.count, decode.record.count, passes.prompt_record.count) == (0, 0, 0, 0, 0)
     assert passes.prompt_record.prompt is None and passes.prompt_record.parts == [] and passes.prompt_record.calls == []
-    # a plain cache: no tables, one line fewer that is judged
+    # a plain cache, several parts: the same lines
     decode, passes = _pair(16, 140)
     checks = tie_out.prompt_checks(passes, decode, _prompts(16, 129))
     assert checks.ok and checks.judged == 7 and "fed as 2 x 64 tokens + 1 decode step; 3 layers)" in checks.lines[0]
-    assert (
-        _line(checks, "tables") == "  tables            not applicable: a plain attention cache has no tables, and a pass reads and writes it by host integers"
-    )
-    assert set(_verdicts(checks).values()) == {"PASS", _line(checks, "tables").rsplit("    ", 1)[-1]}
+    assert list(_verdicts(checks)) == ["parts", "position", "recurrent state", "history", "attention cache", "last rows", "first new token"]
+    assert set(_verdicts(checks).values()) == {"PASS"}
     # two sessions of one route, and sessions that do not share a load
     other, _ = _pair(16, 140)
     for a, b, sentence in ((decode, decode, "route prompt-pass with a session on route decode-step"), (passes, other, "on one load")):
@@ -585,49 +580,6 @@ def test_the_lines_of_the_cross_route_check():
             tie_out.prompt_checks(a, b, _prompts(16, 4))
     with pytest.raises(ValueError, match="route prompt-pass with a session on route decode-step"):
         tie_out.prompt_checks(passes, passes, _prompts(16, 4))
-
-
-def test_the_rows_of_a_pass_on_a_paged_state():
-    """``DecodeState.pass_rows`` / ``state.PassRows``: what a pass reads of the tables of a paged attention cache.  The
-    position and slot rows of a pass of ``C`` tokens from position ``p`` are ``[sequences, C]`` views of the tables of
-    one token per sequence -- ``p + t`` and the flat row of that position of sequence ``i`` in the pool --; the lengths
-    are what every sequence holds behind the pass; the page-table rows are the sequences'.  ``holds`` writes the
-    arithmetic out from host integers: rows one position late, a slot of the wrong sequence, a length one short and a
-    page-table row of another sequence each fail it.  A pass outside the tables is an ``IndexError``; a plain cache
-    has no tables and no rows."""
-    from model_samples.state import PassRows
-
-    decode, passes = _pair(3, 200, paged=True)
-    state, plain = passes.state, decode.state
-    assert plain.table is None and plain.pass_rows(4) is None and state.table is not None
-    pages = state.layers[1].pages
-    for position, tokens in ((0, 2), (0, 64), (63, 2), (64, 64), (130, 70), (199, 1)):
-        rows = state.pass_rows(tokens, position)
-        assert rows.holds() and (rows.position, rows.tokens, rows.first, rows.sequences) == (position, tokens, 0, 3)
-        assert tuple(rows.positions.shape) == tuple(rows.slots.shape) == (3, tokens) and rows.positions.dtype == rows.slots.dtype == torch.int64
-        assert rows.positions.tolist() == [[position + t for t in range(tokens)]] * 3
-        assert rows.slots.tolist() == [[i * pages * PAGE + position + t for t in range(tokens)] for i in range(3)]
-        assert rows.lengths.tolist() == [position + tokens] * 3 and rows.lengths.dtype == torch.int32
-        assert rows.blocks.shape[0] == 3 and rows.blocks[:, 0].tolist() == [0, pages, 2 * pages]
-        single = state.table.first_token()
-        assert rows.positions.untyped_storage().data_ptr() == single.positions.untyped_storage().data_ptr(), "views of the tables: no copy, no launch"
-        assert rows.slots.untyped_storage().data_ptr() == single.slots.untyped_storage().data_ptr()
-    assert state.pass_rows(5).position == state.position == 0, "by default from where the state stands"
-    window = PassRows.of(state.table, 10, 4, first=1, sequences=2)
-    assert window.holds() and window.slots.tolist() == [[i * pages * PAGE + 10 + t for t in range(4)] for i in (1, 2)]
-    rows = state.pass_rows(4, 10)
-    wrong = {
-        "one position late": PassRows.of(state.table, 11, 4),
-        "the slots of the next sequence": dataclasses.replace(rows, slots=rows.slots + pages * PAGE),
-        "a length one short": dataclasses.replace(rows, lengths=rows.lengths - 1),
-        "the page table of other sequences": dataclasses.replace(rows, blocks=rows.blocks.flip(0)),
-        "a pass of another length": dataclasses.replace(rows, tokens=5),
-    }
-    wrong["one position late"] = dataclasses.replace(wrong["one position late"], position=10)
-    assert all(not each.holds() for each in wrong.values()), [what for what, each in wrong.items() if each.holds()]
-    for position, tokens in ((-1, 2), (0, 0), (199, 2), (200, 1)):
-        with pytest.raises(IndexError, match="is not inside the 200 positions the tables hold"):
-            state.pass_rows(tokens, position)
 
 
 # ---------------------------------------------------------------------- wrong loops
@@ -685,7 +637,7 @@ def test_a_wrong_pass_fails_the_line_that_sees_it(monkeypatch, defect):
     verdicts = _verdicts(checks)
     assert not checks.ok and verdicts[failing] == "FAIL", checks.text()
     assert [name for name, verdict in verdicts.items() if verdict == "FAIL"] == [failing], checks.text()
-    assert all(verdict == "PASS" for name, verdict in verdicts.items() if name not in (failing, "tables")), checks.text()
+    assert all(verdict == "PASS" for name, verdict in verdicts.items() if name != failing), checks.text()
 
 
 def test_a_chunk_border_off_by_one_fails_the_parts_line(monkeypatch):
@@ -719,25 +671,6 @@ def test_a_chunk_border_off_by_one_fails_the_parts_line(monkeypatch):
     monkeypatch.setattr(loop.Session, "_prefill_passes", miscounted)
     checks = tie_out.prompt_checks(passes, decode, calls)
     assert not checks.ok and [name for name, verdict in _verdicts(checks).items() if verdict == "FAIL"] == ["parts"]
-
-
-def test_rows_of_the_tables_one_position_late_fail_the_tables_line(monkeypatch):
-    """A pass that takes the rows of its tables one position late, on a paged state: the ``tables`` line of the comparison
-    holds them from host integers and fails alone -- the reference chains of a pass read the cache by host integers
-    and no table, so every byte line stays as it was."""
-    from model_samples import tie_out
-    from model_samples.state import DecodeState, PassRows
-
-    decode, passes = _pair(2, 80, paged=True)
-    prompts = _prompts(2, 70)
-
-    def late(self, tokens, position=None):
-        at = self.position if position is None else position
-        return dataclasses.replace(PassRows.of(self.table, at + 1, tokens), position=at)
-
-    monkeypatch.setattr(DecodeState, "pass_rows", late)
-    checks = tie_out.prompt_checks(passes, decode, prompts)
-    assert not checks.ok and [name for name, verdict in _verdicts(checks).items() if verdict == "FAIL"] == ["tables"], checks.text()
 
 
 # ---------------------------------------------------------------------- the checks of a run, and its traced pass

@@ -2084,8 +2084,7 @@ number of sequences.
 |---|---|
 | recurrent state | of every linear-attention layer, in the slot of its sequence: moved on by `C` tokens |
 | history | the three history taps of every sequence: the last three rows the layer was fed |
-| attention cache | the rows of positions `p .. p + C - 1` of every attention layer, in either layout of the cache |
-| tables of a paged cache | untouched: a pass reads its position, slot and length rows as views of the tables (`state.PassRows`) |
+| attention cache | the rows of positions `p .. p + C - 1` of every attention layer, in either layout of the cache, read and written by host integers |
 | position | `p + C` |
 | final-norm row | of the LAST token of every sequence, `[sequences, hidden]`, one copy into a buffer the state keeps (`state.pass_hidden`): `state.hidden` behind a pass |
 | next ids | the ids the head chose for the last row of every sequence: `state.greedy`, and what `prefill` returns |
@@ -2145,14 +2144,11 @@ prompt passes against decode steps (16 sequences, a prompt of 65 tokens fed as 6
   recurrent state   the states of 1 linear-attention layer, the null slot included, byte-identical    PASS
   history           the three history taps of every sequence byte-identical    PASS
   attention cache   the rows of positions 0 to 64 of 1 attention layer, and every row behind them, byte-identical    PASS
-  tables            not applicable: a plain attention cache has no tables, and a pass reads and writes it by host integers
   last rows         the final-norm row of every sequence byte-identical    PASS
   first new token   the ids behind the prompt and their logits byte-identical    PASS
 ```
 
-That is the stack `reference`, whose cache is plain; on a paged cache the `tables` line reads `the position, slot,
-length and page-table rows of 1 pass, from host integers    PASS`. The integer lines (`parts`, `position`, `tables`)
-are gated on every stack. The byte lines are gated where both sessions run on the stack `reference`; on a stack
+That is the stack `reference`. The integer lines (`parts`, `position`) are gated on every stack. The byte lines are gated where both sessions run on the stack `reference`; on a stack
 whose decode steps run on kernels a line that differs is `REPORTED` with its largest distance, never `PASS` and
 never `FAIL`.
 

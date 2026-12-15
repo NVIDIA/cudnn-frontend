@@ -300,65 +300,6 @@ class Cursor:
 
 
 @dataclass
-class PassRows:
-    """What a prompt pass reads beside the pool of a paged attention cache: the rows of the state's tables for a pass of
-    ``tokens`` tokens per sequence that starts at ``position``.  A pass feeds a chunk of a prompt at once, at ``sequences
-    x tokens`` rows that stand sequence by sequence; the tables hold the rows of STEPS, so a pass takes them from the
-    table of one token per sequence, as views by host integers and without a launch.
-
-    ``positions`` and ``slots`` ``[sequences, tokens]`` int64: at ``[i, t]`` the position ``position + t`` and the flat
-    index of that position's row of sequence ``i`` in the pool -- the rows ``position .. position + tokens - 1`` of the
-    two tables, transposed, so neither is contiguous: a kernel that reads the rows of a pass side by side is handed
-    one copy of each.  ``lengths`` ``[sequences]`` int32: the positions every sequence holds BEHIND the pass,
-    ``position + tokens`` -- the row of the pass's last token in the length table of one token.  ``blocks``
-    ``[sequences, width]`` int32: the page-table rows of the sequences.  The last two are ``None`` on a state that
-    was built without those tables.  ``first`` / ``sequences``: the sequences of the pool the rows are for."""
-
-    table: PageTable  # of one token per sequence
-    position: int
-    tokens: int
-    first: int
-    sequences: int
-    positions: torch.Tensor
-    slots: torch.Tensor
-    lengths: Optional[torch.Tensor]
-    blocks: Optional[torch.Tensor]
-
-    @classmethod
-    def of(cls, table: PageTable, position: int, tokens: int, first: int = 0, sequences: Optional[int] = None) -> "PassRows":
-        """The rows of ``table`` -- a state's table, of any tokens per sequence -- for a pass of ``tokens`` tokens from
-        ``position`` over ``sequences`` sequences from ``first`` on (default: every sequence of the pool).
-        ``IndexError`` for a pass that starts in front of position 0, feeds no token or ends past the positions the
-        tables hold."""
-        single = table.first_token()
-        held = int(single.positions.shape[0])  # a step of one token starts at every position of the capacity
-        sequences = single.sequences - first if sequences is None else sequences
-        if tokens < 1 or position < 0 or position + tokens > held:
-            raise IndexError(f"a pass of {tokens} tokens from position {position} is not inside the {held} positions the tables hold, from 0")
-        window = slice(first, first + sequences)
-        lengths = None if single.lengths is None else single.lengths[position + tokens - 1, window]
-        blocks = None if single.blocks is None else single.blocks[window]
-        steps = slice(position, position + tokens)
-        return cls(single, position, tokens, first, sequences, single.positions[steps, 0, window].t(), single.slots[steps, window].t(), lengths, blocks)
-
-    def holds(self) -> bool:
-        """Whether the rows are those of this pass, by the arithmetic of the tables written out here from host integers
-        (never from a row of the table: a table one row late agrees with itself): ``position + t`` at every ``[i, t]``
-        of the positions, ``i x pages x page + position + t`` in the slots, ``position + tokens`` in every length,
-        and in the page table of sequence ``i`` the page ``i x pages + j`` in column ``j``, its last own page behind
-        that.  A host read: for a check behind a pass, never inside one."""
-        table, at = self.table, self.position
-        own = range(self.first, self.first + self.sequences)
-        held = self.positions.tolist() == [[at + t for t in range(self.tokens)] for _ in own]
-        held = held and self.slots.tolist() == [[i * table.pages * table.page + at + t for t in range(self.tokens)] for i in own]
-        if self.lengths is not None:
-            width = int(self.blocks.shape[1])
-            pages = [[i * table.pages + min(j, table.pages - 1) for j in range(width)] for i in own]
-            held = held and self.lengths.tolist() == [at + self.tokens] * self.sequences and self.blocks.tolist() == pages
-        return held
-
-
-@dataclass
 class PagedKvCache:
     """Keys and values of one attention layer as ONE pool of pages, ``[sequences * pages, kv_heads, page, 2 * head_dim]`` bf16:
     keys in the first half of the last axis, values in the second; sequence ``i`` owns the pages ``i * pages .. (i + 1) *
@@ -701,12 +642,6 @@ class DecodeState:
         if self.table.cursor is None:
             self.table.cursor = Cursor.build(self.table, self.device)
         return self.table.cursor
-
-    def pass_rows(self, tokens: int, position: Optional[int] = None) -> Optional[PassRows]:
-        """The rows of this state's tables for a prompt pass of ``tokens`` tokens per sequence from ``position`` (default:
-        where the state stands), :class:`PassRows`; ``None`` on a state without the tables of a paged attention cache,
-        whose caches a pass reads and writes by host integers alone."""
-        return None if self.table is None else PassRows.of(self.table, self.position if position is None else position, tokens)
 
     @property
     def accepted(self) -> int:

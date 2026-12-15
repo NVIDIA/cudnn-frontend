@@ -1413,12 +1413,10 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
       the null slot included.
     * **attention cache** -- of every attention layer: the rows of the prompt's positions; with caches of one layout,
       every byte of them (a row behind the prompt is untouched).
-    * **tables** -- on a state with the tables of a paged cache: the position, slot and length rows and the page-table
-      rows of every pass, held from host integers (``state.PassRows.holds``).
     * **last rows** -- the final-norm row of the last token of every sequence, one row per sequence.
     * **first new token** -- the ids behind the prompt and their logits.
 
-    The integer lines (parts, position, tables) are gated on every stack.  The others are byte for byte, and gated,
+    The integer lines (parts, position) are gated on every stack.  The others are byte for byte, and gated,
     where both sessions run on the reference stack: a pass's blocks are then the decode step's chains at other row
     counts, or token by token at the step's own.  On a stack whose decode steps run on kernels the two runs differ
     by what those kernels round otherwise; a line that differs there is REPORTED with its largest distance, never
@@ -1486,15 +1484,6 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
         pairs, f"the rows of positions 0 to {at - 1} of {len(caches)} attention layer{'s' if len(caches) != 1 else ''}, and every row behind them,"
     )
     lines.append(f"  attention cache   {text}")
-    tables_ok = True
-    if state.table is None:
-        lines.append("  tables            not applicable: a plain attention cache has no tables, and a pass reads and writes it by host integers")
-    else:
-        rows = [state.pass_rows(size, position) for position, size in parts if size > 1]
-        tables_ok = all(each.holds() for each in rows)
-        lines.append(
-            f"  tables            the position, slot, length and page-table rows of {len(rows)} pass{'es' if len(rows) != 1 else ''}, from host integers    {_verdict(tables_ok)}"
-        )
     shaped = state.hidden is not None and tuple(state.hidden.shape[:1]) == (session.sequences,)
     hidden_ok, text = judged(
         [(state.hidden, other.hidden, "")] if shaped else [(torch.zeros(1), torch.zeros(2), "its rows: one per sequence")],
@@ -1509,10 +1498,10 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
         pairs.append((record.logits[last], theirs_logits, "the logits"))
     token_ok, text = judged(pairs, "the ids behind the prompt and their logits")
     lines.append(f"  first new token   {text}")
-    gated = 2 + (state.table is not None) + (5 if bytewise else 0)  # the integer lines, and on the reference stack the byte lines
+    gated = 2 + (5 if bytewise else 0)  # the integer lines, and on the reference stack the byte lines
     session.reset(fresh=True)
     decode.reset(fresh=True)
-    return Checks(lines, parts_ok and position_ok and state_ok and history_ok and cache_ok and tables_ok and hidden_ok and token_ok, gated)
+    return Checks(lines, parts_ok and position_ok and state_ok and history_ok and cache_ok and hidden_ok and token_ok, gated)
 
 
 @dataclass
