@@ -14,12 +14,13 @@ import cudnn
 from cudnn import cpp_launcher
 from cudnn.engines.base import BaseEngine, CompiledPlan, require_stream
 
-from cudnn.frost.device import current_device, multiprocessor_count
+from cudnn.frost.buffers import data_ptr
+from cudnn.frost.device import compute_capability, current_device, multiprocessor_count
 from cudnn.frost.workspace import WorkspaceLayout, carve_plan
 from ..graph_analyzer import analyze
 from . import kda_engine
 from .common.context import backward_context, forward_apply_context
-from .engine import FrostLaPlan, context_gate, frost_la_gate, summary_support_gates
+from .engine import FrostLaPlan, LevelFacts, context_gate, frost_la_gate, level_plan_refusal, summary_support_gates
 
 TMA_PORTS = frozenset({"q", "k", "v", "O", "dO", "dQ", "dK", "dV", "g", "beta", "w", "dG", "dBeta", "dW", "state_checkpoints"})
 
@@ -150,12 +151,13 @@ class CompiledGdn2:
 
         from .kernel.gdn2_chain_forward_f16 import CHAIN_FORWARD_BUFFERS, build_chain_forward, run_chain_forward
         from .kernel.gdn2_uncut_forward_f16 import RAGGED_BUFFERS, TAIL_BUFFERS, build_uncut_forward, run_uncut_forward
-        from .common.split_k import WORK_ITEM_FIELDS
+        from .common.split_k import WORK_ITEM_FIELDS, level_scheduler_words
         from .common.tail import GATE_WORDS, choose_tail
 
         self.node = node
         self.chain_rows_per_cta = chain_rows_per_cta
         self.uncut_launch = None
+        self.two_buffer_launch = None
         self.tail_buffer_names = TAIL_BUFFERS
         self.ragged_buffer_names = RAGGED_BUFFERS
         self.build_uncut_forward = build_uncut_forward
@@ -240,6 +242,40 @@ class CompiledGdn2:
                 self.tail = None
         self.tail_prep = self.tail is not None and self.tail.dv_split and self.tail.tiles <= int(PREP_TILE_FRACTION * self.num_sm)
         self.io_name = "float16" if node.inputs["q"].get_data_type().name == "HALF" else "bfloat16"
+        HK = node.inputs["k"].dim[1]
+        self.level_group = HO // HK if HK and HO % HK == 0 else 1
+        self.level_refusal = level_plan_refusal(
+            kernel_module,
+            LevelFacts(
+                io_name=self.io_name,
+                dim_k=K,
+                dim_v=V,
+                heads_out=HO,
+                heads_key=HK,
+                num_seqs=B,
+                rows=total,
+                b_t=self.b_t,
+                num_sm=self.num_sm,
+                compute_capability=compute_capability(self.device),
+                scheme="chain" if self.chain else "dv_split" if self.dv_split else "uncut",
+                batch_invariant=self.batch_invariant,
+                tail_pieces=self.tail.pieces if self.tail is not None and not self.tail.dv_split else 0,
+                ragged_pieces=bool(self.ragged_pieces),
+                state_in_place=bool(
+                    self.overwrite_initial_state
+                    and self.has_final_state
+                    and "initial_state" in node.inputs
+                    and node.inputs["initial_state"].get_data_type().name == "FLOAT"
+                ),
+                folded_seed="preceding_state_update" in node.inputs or "composed_initial_state" in node.inputs,
+                checkpoints=bool(self.checkpoint or self.has_state_checkpoints),
+                context=bool(node.params.get("output_context", False)),
+            ),
+        )
+        self.level_plan = self.level_refusal is None
+        if self.level_plan:
+            self.tail = None
+            self.tail_prep = False
         self.length_rule = self.chain and self.batch_invariant
         self.output_context = bool(node.params.get("output_context", False))
         self.has_context = False
@@ -327,11 +363,14 @@ class CompiledGdn2:
             if not self.output_piece_states:
                 regions.append(("state_x", off_state_hx, "float32", state_shape))
         else:
-            regions.append(("scheduler", layout.add(8), "int32", (2,)))
+            scheduler_words = level_scheduler_words(self.num_sm, 1 if self.steep_mode == STEEP_OFF else 2) if self.level_plan else 2
+            regions.append(("scheduler", layout.add(4 * scheduler_words), "int32", (scheduler_words,)))
             self.n_tiles = B * HO * self.tiles_per_head
-            self.work_item_rows = self.n_tiles
+            self.work_item_rows = self.n_tiles + (self.num_sm - 1 if self.level_plan else 0)
             regions.append(("work_items", layout.add(self.work_item_rows * WORK_ITEM_FIELDS * 4), "int32", (self.work_item_rows, WORK_ITEM_FIELDS)))
             regions.append(("work_count", layout.add(4), "int32", (1,)))
+            if self.level_plan:
+                regions.append(("level_order", layout.add(self.work_item_rows * 4), "int32", (self.work_item_rows,)))
             if self.tail is not None or self.ragged_pieces:
                 off_gate = layout.add(4 * GATE_WORDS, align=16)
                 regions += [("gate", off_gate, "int32", (GATE_WORDS,)), ("ragged_enable", off_gate + 8, "int32", (1,))]
@@ -695,8 +734,11 @@ class CompiledGdn2:
                 self.ragged_buffers((*views, *region.values(), *(context_region.values() if self.has_context else ()), None)) if self.ragged_pieces else ()
             ),
         )
-        if self.uncut_launch is None:
-            self.uncut_launch = self.build_uncut_forward(
+        level_plan = self.level_plan and data_ptr(state0) == data_ptr(final_state)
+        buffers["level_order"] = region.get("level_order") if level_plan else None
+        launch = self.uncut_launch if level_plan == self.level_plan else self.two_buffer_launch
+        if launch is None:
+            launch = self.build_uncut_forward(
                 **buffers,
                 ragged_pieces=self.ragged_pieces,
                 ragged_unit_chunks=self.unit_chunks if self.ragged_pieces else 0,
@@ -709,6 +751,7 @@ class CompiledGdn2:
                 ),
                 tail_prep=self.tail_prep,
                 tiles_per_head=self.tiles_per_head,
+                n_tiles=self.n_tiles,
                 prep=self.prep,
                 num_sm=self.num_sm,
                 b_t=self.b_t,
@@ -724,8 +767,14 @@ class CompiledGdn2:
                 scale=self.scale,
                 device=self.device,
                 stream=stream,
+                level_plan=level_plan,
+                level_group=self.level_group,
             )
-        self.run_uncut_forward(self.uncut_launch, **buffers, checkpoint_every_n_tokens=checkpoint, scale=self.scale, stream=stream)
+            if level_plan == self.level_plan:
+                self.uncut_launch = launch
+            else:
+                self.two_buffer_launch = launch
+        self.run_uncut_forward(*launch, **buffers, checkpoint_every_n_tokens=checkpoint, scale=self.scale, stream=stream)
 
     def run_chain(
         self,

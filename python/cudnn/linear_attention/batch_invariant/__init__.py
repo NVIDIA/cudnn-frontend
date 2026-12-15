@@ -7,6 +7,7 @@
 from importlib import import_module
 
 _EXPORT_MODULES = {
+    "batch_invariant_gated_delta_net_forward": ".gdn.api",
     "batch_invariant_recurrent_kda_forward": ".kda",
     "batch_invariant_recurrent_kda_extend_forward": ".kda",
     "batch_invariant_recurrent_kda_verify_forward": ".kda",
@@ -17,7 +18,7 @@ _EXPORT_MODULES = {
 __all__ = list(_EXPORT_MODULES)
 
 
-def __getattr__(name):
+def __getattr__(name: str):
     if name in _EXPORT_MODULES:
         value = getattr(import_module(_EXPORT_MODULES[name], __name__), name)
         globals()[name] = value

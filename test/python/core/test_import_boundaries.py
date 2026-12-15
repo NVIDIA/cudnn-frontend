@@ -252,6 +252,8 @@ def test_importing_norm_op_packages_pulls_no_framework(module):
         "cudnn.quantize.batch_invariant",
         "cudnn.norm.batch_invariant.engine",
         "cudnn.linear_attention.batch_invariant",
+        "cudnn.linear_attention.batch_invariant.gdn",
+        "cudnn.linear_attention.batch_invariant.gdn.spec",
         "cudnn.linear_attention.batch_invariant.kda",
         "cudnn.linear_attention.batch_invariant.kda.spec",
     ],

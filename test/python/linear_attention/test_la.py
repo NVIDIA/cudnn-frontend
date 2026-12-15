@@ -629,6 +629,48 @@ def test_plan_name_pins_the_backend(backend, variant):
 
 
 @pytest.mark.parametrize("variant", CUTILE_VARIANTS)
+def test_cutile_declines_without_tileiras(variant, monkeypatch):
+    """cuda.tile imports without its tileiras compiler and fails only when the first kernel compiles, so the cuTile
+    engines leave the ranking, decline in check_support and refuse to build a replayed plan instead of failing in
+    execute. Another engine that serves the graph (FROST on SM100) still runs it."""
+    from cuda.bindings import runtime
+
+    from cudnn.linear_attention.cutile.engine import CUTILE_MIN_CUDART
+    from cudnn.linear_attention.ops import gdn, kda
+
+    compile_module = pytest.importorskip("cuda.tile._compile")
+    if runtime.cudaRuntimeGetVersion()[1] < CUTILE_MIN_CUDART:
+        pytest.skip("the cuTile engines decline this CUDA runtime before the compiler lookup")
+
+    def tileiras_missing():
+        raise FileNotFoundError("'tileiras' compiler not found")
+
+    monkeypatch.setattr(compile_module, "_find_compiler_bin", tileiras_missing)
+    cutile = Backend("cutile").plan(variant)
+    clear_caches()
+    try:
+        case = make_case(variant, torch.bfloat16, T=4 * CHUNK[variant])
+        with pytest.raises(cudnn.cudnnGraphNotSupportedError):
+            pinned_op(Backend("cutile"), variant)(*op_args(case))
+        ((graph, _),) = {"gdn": gdn, "kda": kda}[variant].fprop_cache.values()
+        offered = [graph.get_plan_name_at_index(i) for i in range(len(graph.plans))]
+        assert not any(name.startswith(cutile) for name in offered), offered
+
+        engine = next(e for e in graph._candidate_engines() if e.name == cutile)
+        with pytest.raises(NotImplementedError, match="requires the tileiras compiler"):
+            engine.check_support(graph)
+        graph.create_execution_plan(engine.engine_id)
+        graph.select_plan(len(graph.plans) - 1)
+        with pytest.raises(NotImplementedError, match="requires the tileiras compiler"):
+            graph.build_plans()
+
+        if offered:
+            op(variant)(*op_args(case))
+    finally:
+        clear_caches()
+
+
+@pytest.mark.parametrize("variant", CUTILE_VARIANTS)
 def test_default_engine_is_frost(variant):
     """Unpinned GDN/KDA graphs run FROST on SM100 / SM103 / SM107, where the cuTile engines also accept them.
 
@@ -1395,15 +1437,13 @@ def test_bwd_gate_grad_dtype(backend, variant, gate_dtype):
 
 @pytest.mark.parametrize("gate_dtype", [torch.bfloat16, torch.float16], ids=DTYPE_IDS.get)
 @pytest.mark.parametrize("variant", VARIANTS)
-def test_gate_16bit_safe_gate(backend, variant, gate_dtype, request):
+def test_gate_16bit_safe_gate(backend, variant, gate_dtype):
     """Safe-gate takes the gate as raw logits, and its d_a_log / d_dt_bias
     reduction reads the raw gate again in the post-pass."""
     case, kw, _ = gate_mode_case(make_case(variant, torch.bfloat16, T=256), "safe")
     g16 = case.gates["g"].to(gate_dtype)
     o16, fs16 = run_fwd(backend, case.clone(gates=dict(case.gates, g=g16)), output_final_state=True, **kw)
     o32, fs32 = run_fwd(backend, case.clone(gates=dict(case.gates, g=g16.float())), output_final_state=True, **kw)
-    if backend.name == "cutile" and variant == "kda":
-        request.node.add_marker(pytest.mark.xfail(raises=AssertionError, strict=True, reason="cuTile KDA: 16-bit safe gate differs from its FP32 twin"))
     assert_bitwise("o", o16, o32)
     assert_bitwise("final_state", fs16, fs32)
 
@@ -7489,6 +7529,13 @@ def test_overwrite_initial_state_bwd_graph_bitwise(backend, variant, shape):
     assert_bitwise(f"d_initial_state[{variant}, {shape}]", d_state, grads["initial_state"])
 
 
+HAND_OVER_SEQ_LENS = [257, 64, 320, 129, 200, 71]
+HAND_OVER_VARIANTS = ("gdn", "gdp", "kda", "gdn2", "mamba2")
+LEVEL_VARIANTS = ("gdn", "gdp", "kda", "gdn2", "mamba2")
+LEVEL_SEQ_LENS = [1024] * 4
+LEVEL_UNEVEN_SEQ_LENS = [1025, 1023, 1024, 1024]
+
+
 def state_pool(case, packed, spare_rows=5, fill=3.14159, padded=False, head_padded=False, index_dtype=torch.int32):
     """``packed`` ``[N, ...]`` scattered into a ``[N + spare_rows, ...]`` pool at a seeded permutation of its rows;
     ``(pool, indices, spare)`` with every row outside ``indices`` holding ``fill``.  ``padded`` widens the row stride by 512
@@ -7535,6 +7582,81 @@ def test_state_indices_fwd_bitwise(backend, variant, shape, padded, head_padded,
     assert_bitwise(f"o[{variant}, {shape}]", o, o_ref)
     assert_bitwise(f"final_state[{variant}, {shape}]", pool[indices.long()], fs_ref)
     assert (pool[spare] == 3.14159).all()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("variant", HAND_OVER_VARIANTS)
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_seeded_forward_without_final_state_above_sm_count(backend, variant):
+    """A seeded ragged batch on more (sequence, head) tiles than the device has SMs, asked for no final state: the thread blocks
+    hand over between work items, the output is bitwise the call's that also returns the final state, and agrees with the fp64
+    reference."""
+    case = make_case(variant, torch.bfloat16, seq_lens=HAND_OVER_SEQ_LENS, H=64, lo=0.9)
+    packed = random_state(case)
+    o_with, _ = run_fwd(backend, case, initial_state=packed.clone(), output_final_state=True)
+    o, _ = run_fwd(backend, case, initial_state=packed.clone(), output_final_state=False)
+    assert_bitwise(f"o[{variant}, seed only]", o, o_with)
+    o_ref, _ = reference(case, initial_state=packed)
+    assert_rms_close("o", o, o_ref, FWD_TOL[case.dtype])
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("variant", HAND_OVER_VARIANTS)
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_ragged_pool_above_sm_count_bitwise(backend, variant):
+    """``state_indices`` on a seeded ragged batch above the SM count under ``batch_invariant``: output and pool rows bitwise the
+    packed run's, spare rows untouched, within tolerance of the fp64 reference."""
+    case = make_case(variant, torch.bfloat16, seq_lens=HAND_OVER_SEQ_LENS, H=64, lo=0.9)
+    packed = random_state(case)
+    o_ref, fs_ref = run_fwd(backend, case, initial_state=packed.clone(), output_final_state=True, batch_invariant=True)
+    pool, indices, spare = state_pool(case, packed)
+    o, fs = run_fwd(backend, case, initial_state=pool, state_indices=indices, output_final_state=True, batch_invariant=True)
+    assert fs is pool
+    assert_bitwise(f"o[{variant}, ragged pool]", o, o_ref)
+    assert_bitwise(f"pool[{variant}, ragged pool]", pool[indices.long()], fs_ref)
+    assert (pool[spare] == 3.14159).all()
+    o_want, fs_want = reference(case, initial_state=packed)
+    assert_rms_close("o", o, o_want, FWD_TOL[case.dtype])
+    assert_rms_close("final_state", pool[indices.long()], fs_want, STATE_TOL[case.dtype])
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("variant", LEVEL_VARIANTS)
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_in_place_batch_above_sm_count_bitwise(backend, variant):
+    """A seeded in-place batch of equal sequences on more (sequence, head) tiles than the device has SMs, with a partial last
+    wave: whatever plan the engine takes there (the levelled table where its cost model admits it), output and final state
+    are bitwise the two-buffer call's, which keeps the uncut table, and agree with the fp64 reference."""
+    case = make_case(variant, torch.bfloat16, seq_lens=LEVEL_SEQ_LENS, H=48, lo=0.9)
+    packed = random_state(case)
+    o_two, fs_two = run_fwd(backend, case, initial_state=packed.clone(), output_final_state=True)
+    state = packed.clone()
+    o, fs = run_fwd(backend, case, initial_state=state, output_final_state=True, overwrite_initial_state=True)
+    assert fs is state
+    assert_bitwise(f"o[{variant}, in place]", o, o_two)
+    assert_bitwise(f"final_state[{variant}, in place]", state, fs_two)
+    o_ref, fs_ref = reference(case, initial_state=packed)
+    assert_rms_close("o", o, o_ref, FWD_TOL[case.dtype])
+    assert_rms_close("final_state", state, fs_ref, STATE_TOL[case.dtype])
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("variant", LEVEL_VARIANTS)
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_in_place_uneven_batch_above_sm_count_bitwise(backend, variant):
+    """The same in place with sequences whose token rows agree but whose chunk counts do not: the levelled table is refused on
+    the device, the plan runs the uncut table, and output and final state are bitwise the two-buffer call's."""
+    case = make_case(variant, torch.bfloat16, seq_lens=LEVEL_UNEVEN_SEQ_LENS, H=48, lo=0.9)
+    packed = random_state(case)
+    o_two, fs_two = run_fwd(backend, case, initial_state=packed.clone(), output_final_state=True)
+    state = packed.clone()
+    o, fs = run_fwd(backend, case, initial_state=state, output_final_state=True, overwrite_initial_state=True)
+    assert fs is state
+    assert_bitwise(f"o[{variant}, in place, uneven]", o, o_two)
+    assert_bitwise(f"final_state[{variant}, in place, uneven]", state, fs_two)
+    o_ref, fs_ref = reference(case, initial_state=packed)
+    assert_rms_close("o", o, o_ref, FWD_TOL[case.dtype])
+    assert_rms_close("final_state", state, fs_ref, STATE_TOL[case.dtype])
 
 
 @pytest.mark.L0
