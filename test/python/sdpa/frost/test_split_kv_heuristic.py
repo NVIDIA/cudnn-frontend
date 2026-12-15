@@ -1773,7 +1773,8 @@ def _first_fp8_decode_key(facts):
 
 # Recorded dual-KV / multi-Q decode ladders (study f5k_sm100_fp8_decode_split, train + holdout, B200 and B300): every cell's CUDA-graph
 # replay time in us for each (body, pack_gqa, split_kv, cga, sched_policy) the forced ladder admitted. Bounds sit above the fitted
-# regret (geomean 1.045 / 1.015 on cc 10.0 / 10.3, worst 1.29).
+# regret (geomean 1.045 / 1.015 on cc 10.0 / 10.3, worst 1.29). The cc 10.0 D64 G8 cells with 16 or 32 packed rows also carry their
+# wide swap-AB plan, priced as the previous first plan's recorded time scaled by the two plans' measured B200 ratio.
 _FP8_DECODE_LADDERS = "split_ladders_sm100_fp8_decode.json"
 _FP8_DECODE_GEOMEAN_BOUND = 1.06
 _FP8_DECODE_CELL_BOUND = 1.35

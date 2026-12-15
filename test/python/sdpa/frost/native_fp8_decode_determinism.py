@@ -185,6 +185,7 @@ def _runner(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2, body="swap
                 **{name: t[name] for name in scales},
             )
 
+        launch.kernel_module = api._k_mod
         return launch, ws
 
     def run(order, capture=False):
@@ -347,9 +348,11 @@ def test_warm_refill(dtype, d, sq):
     expected = {name: value if name == "amax" else value.expand((b,) + value.shape[1:]).contiguous() for name, value in reference.items()}
     assert_bitwise(outputs(t), expected, "stress batch invariance")
     # Five visited KV tiles issue five K loads and five V loads, refilling the
-    # five-slot ring within one CTA. Four CTA waves exercise the reuse order.
+    # five-slot ring within one CTA. Four CTA waves exercise the reuse order (one CTA per token unit, head group and split).
+    m = launch.kernel_module
+    ctas = b * -(-sq // m.Q_BOX_TOKENS) * (8 // m.HEADS_PER_TILE) * m.SPLIT_KV
     assert_warm_stress(
-        StressCase(f"FP8 D{d} Q{sq} five-slot decode", launch, outputs(t), thread_blocks=b * sq, refills_per_launch=5, reference=expected),
+        StressCase(f"FP8 D{d} Q{sq} five-slot decode", launch, outputs(t), thread_blocks=ctas, refills_per_launch=5, reference=expected),
         warm=256,
         poisoned=256,
     )
