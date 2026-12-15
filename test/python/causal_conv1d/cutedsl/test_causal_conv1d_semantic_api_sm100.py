@@ -205,7 +205,9 @@ def test_public_inference_separates_bf16_and_fp32_weight_plans(monkeypatch) -> N
     import importlib
 
     # Keep the BF16 call on the native route, which ``auto`` would otherwise send to SE.
-    monkeypatch.setattr(importlib.import_module("cudnn.ops.causal_conv1d"), "_se_admits", lambda *args, **kwargs: False)
+    semantic = importlib.import_module("cudnn.ops.causal_conv1d")
+    monkeypatch.setattr(semantic, "_se_admits", lambda *args, **kwargs: False)
+    monkeypatch.setattr(semantic, "_try_causal_conv1d_se_dense", lambda *args, **kwargs: None)
     from cudnn.ops.causal_conv1d import (
         _get_causal_conv1d_last_route,
         causal_conv1d,

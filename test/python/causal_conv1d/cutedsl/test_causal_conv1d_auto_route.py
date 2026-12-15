@@ -3,9 +3,11 @@
 
 """Route properties of ``cudnn.ops.causal_conv1d(backend="auto")``.
 
-Inference prefers SE whenever SE admits the call; differentiable calls stay
-native unless native declines. Every routed result is checked against an
-independent reference, so a route change cannot hide a wrong answer.
+Dense calls without history prefer dense SE for inference and for
+non-deterministic training. Other inference prefers SE whenever SE admits the
+call; other differentiable calls stay native unless native declines. Every
+routed result is checked against an independent reference, so a route change
+cannot hide a wrong answer.
 """
 
 import importlib
@@ -30,6 +32,13 @@ def _se_admits(x, weight, bias=None, cu_seqlens=None, initial_states=None, activ
     semantic = _semantic()
     packed = semantic._se_packed_operands(x, cu_seqlens)
     return packed is not None and semantic._se_admits(packed[0], weight, bias, packed[1], initial_states, activation, return_final_states)
+
+
+def _se_dense_qualified(x, weight, bias=None, activation="silu"):
+    dense = importlib.import_module("cudnn.causal_conv1d_se.dense")
+    runtime = importlib.import_module("cudnn.causal_conv1d_se.runtime")
+    qualified = dense.DENSE_CAPABILITIES if dense._tuned(x, weight, bias, activation) else runtime.QUALIFIED_CAPABILITIES
+    return torch.cuda.get_device_capability(x.device) in qualified
 
 
 def _route():
@@ -89,27 +98,85 @@ def test_inference_runs_on_se_when_se_admits(packed, stateful):
         torch.testing.assert_close(final.float(), expected_final, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize(
-    "case",
-    ["channels-not-multiple-of-eight", "fp32-weight", "dense-ncw"],
-)
+@pytest.mark.parametrize("case", ["packed-channels-not-multiple-of-eight", "dense-fp32-weight"])
 def test_inference_stays_native_when_se_declines(case):
     from cudnn.ops import causal_conv1d
 
     generator = torch.Generator(device="cuda").manual_seed(20261215)
-    channels = 260 if case == "channels-not-multiple-of-eight" else 264
-    x = _channel_last(2, channels, 40, torch.bfloat16, generator)
-    if case == "dense-ncw":
-        x = x.contiguous()
-    weight_dtype = torch.float32 if case == "fp32-weight" else torch.bfloat16
+    packed = case.startswith("packed")
+    channels = 260 if packed else 264
+    x = _channel_last(1 if packed else 2, channels, 40, torch.bfloat16, generator)
+    cu_seqlens = torch.tensor((0, 15, 40), device="cuda", dtype=torch.int32) if packed else None
+    weight_dtype = torch.bfloat16 if packed else torch.float32
     weight = torch.randn((channels, 4), device="cuda", dtype=weight_dtype, generator=generator) * 0.25
-    assert not _se_admits(x, weight)
+    assert not _se_admits(x, weight, cu_seqlens=cu_seqlens)
 
     with torch.no_grad():
-        output = causal_conv1d(x, weight, None, "silu")
+        output = causal_conv1d(x, weight, None, "silu", cu_seqlens=cu_seqlens)
     assert _route() in ("native-inference", "generic-cudnn")
-    expected, _ = _reference(x, weight, None, None, None)
+    expected, _ = _reference(x, weight, None, cu_seqlens, None)
     torch.testing.assert_close(output.float(), expected, atol=3e-2, rtol=3e-2)
+
+
+def _dense_reference_gradients(x, weight, bias, dy):
+    reference = [t.detach().double().requires_grad_() for t in (x, weight, bias)]
+    width = weight.shape[1]
+    output = torch.nn.functional.conv1d(reference[0], reference[1].unsqueeze(1), reference[2], padding=width - 1, groups=x.shape[1])
+    output = torch.nn.functional.silu(output[..., : x.shape[2]])
+    output.backward(dy.double())
+    return output, [t.grad for t in reference]
+
+
+@pytest.mark.parametrize("case", ["bf16-channel-last", "fp16-channel-last", "bf16-ncw"])
+def test_dense_training_runs_on_se_when_se_admits(case):
+    from cudnn.ops import causal_conv1d
+
+    generator = torch.Generator(device="cuda").manual_seed(20261218)
+    channels, tokens = 264, 96
+    dtype = torch.float16 if case.startswith("fp16") else torch.bfloat16
+    x = _channel_last(2, channels, tokens, dtype, generator)
+    if case.endswith("ncw"):
+        x = x.contiguous()
+    x = x.detach().requires_grad_()
+    weight = (torch.randn((channels, 4), device="cuda", dtype=dtype, generator=generator) * 0.25).requires_grad_()
+    bias = (torch.randn((channels,), device="cuda", dtype=dtype, generator=generator) * 0.25).requires_grad_()
+    if not _se_dense_qualified(x, weight, bias):
+        pytest.skip("dense SE is not qualified on this GPU")
+    previous = torch.are_deterministic_algorithms_enabled()
+    torch.use_deterministic_algorithms(False)
+    try:
+        output = causal_conv1d(x, weight, bias, "silu")
+        assert _route() == "se"
+        dy = torch.randn(output.shape, device="cuda", dtype=dtype, generator=generator) * 0.25
+        output.backward(dy)
+    finally:
+        torch.use_deterministic_algorithms(previous)
+
+    expected, (dx, dweight, dbias) = _dense_reference_gradients(x, weight, bias, dy)
+    assert output.shape == x.shape and output.stride() == x.stride()
+    torch.testing.assert_close(output.double(), expected, atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(x.grad.double(), dx, atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(weight.grad.double(), dweight, atol=2e-1, rtol=5e-2)
+    torch.testing.assert_close(bias.grad.double(), dbias, atol=2e-1, rtol=5e-2)
+
+
+def test_deterministic_dense_training_avoids_dense_se():
+    from cudnn.ops import causal_conv1d
+
+    semantic = _semantic()
+    generator = torch.Generator(device="cuda").manual_seed(20261219)
+    channels = 264
+    x = _channel_last(2, channels, 64, torch.bfloat16, generator).detach().requires_grad_()
+    weight = (torch.randn((channels, 4), device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25).requires_grad_()
+    if not semantic._can_route_causal_conv1d_bulk(x, weight, None, None, "silu"):
+        pytest.skip("the native route does not admit this call on this GPU")
+    previous = torch.are_deterministic_algorithms_enabled()
+    torch.use_deterministic_algorithms(True)
+    try:
+        causal_conv1d(x, weight, None, "silu").sum().backward()
+    finally:
+        torch.use_deterministic_algorithms(previous)
+    assert _route() == "native-autograd"
 
 
 def test_training_stays_native_where_native_admits():

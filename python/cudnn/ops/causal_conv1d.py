@@ -772,6 +772,28 @@ def _native_declines_training(
     return x.dtype == torch.bfloat16 and weight.dtype == torch.float32
 
 
+def _try_causal_conv1d_se_dense(x: Tensor, weight: Tensor, bias: Optional[Tensor], activation: str):
+    """Run a stateless dense ``auto`` call on dense SE when SE admits it; return None to keep it on another route."""
+
+    if not x.is_cuda or x.ndim != 3 or weight.ndim != 2 or x.shape[1] != weight.shape[0]:
+        return None
+    try:
+        from cudnn.causal_conv1d_se import dense
+        from cudnn.causal_conv1d_se.runtime import QUALIFIED_CAPABILITIES
+    except ImportError:
+        return None
+    # Checked here because under torch.compile the kernel's own device check runs only at execution.
+    qualified = dense.DENSE_CAPABILITIES if dense._tuned(x, weight, bias, activation) else QUALIFIED_CAPABILITIES
+    if torch.cuda.get_device_capability(x.device) not in qualified:
+        return None
+    try:
+        result = dense.dense_causal_conv1d(x, weight, bias, activation)
+    except (NotImplementedError, ValueError, TypeError):
+        return None
+    _record_causal_conv1d_route("se")
+    return result
+
+
 def _try_causal_conv1d_se(
     x: Tensor,
     weight: Tensor,
@@ -847,11 +869,14 @@ def causal_conv1d(
     modes fail explicitly without changing the public state shape to match a
     backend cache convention.
 
-    ``backend="auto"`` runs inference on SE whenever SE admits the call: packed
-    calls, and dense calls whose storage is channel-last (viewed as packed
-    without a copy). Differentiable calls stay on the native route and use SE
-    only where the native route declines. Anything SE does not admit runs on
-    the native route.
+    ``backend="auto"`` runs a dense call without history on dense SE whenever
+    SE admits it, for inference and training; deterministic training stays on
+    the other routes, because the dense SE backward reduces parameter gradients
+    with atomics. Other calls run inference on SE whenever SE admits them:
+    packed calls, and dense calls with history whose storage is channel-last
+    (viewed as packed without a copy). Their differentiable calls stay on the
+    native route and use SE only where the native route declines. Anything SE
+    does not admit runs on the native route.
 
     ``backend="se"`` selects the CuTe DSL SE implementation. Packed calls
     support matching FP16/BF16/FP32 parameters, widths 2 through 8, identity or
@@ -911,6 +936,11 @@ def causal_conv1d(
     if seq_idx is None and operands_are_tensors:
         stateful = initial_states is not None or return_final_states or final_states_out is not None
         training = _causal_conv1d_requires_grad(x, weight, bias, initial_states)
+        # The dense SE tiled backward reduces parameter gradients with atomics.
+        if cu_seqlens is None and not stateful and not (training and torch.are_deterministic_algorithms_enabled()):
+            result = _try_causal_conv1d_se_dense(x, weight, bias, normalized_activation)
+            if result is not None:
+                return result
         if not training or _native_declines_training(x, weight, bias, cu_seqlens, stateful, normalized_activation):
             result = _try_causal_conv1d_se(
                 x,

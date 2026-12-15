@@ -50,14 +50,18 @@ state to a private full-width buffer without exposing its storage or layout.
 `seq_idx` remains reserved and declines explicitly until a matching backend
 exists.
 
-`backend="auto"` runs inference on the [SE backend](#se-backend) whenever SE
-admits the call. That covers packed calls, and dense calls with channel-last
-storage, which are viewed as packed without a copy. A call is differentiable
-when any of `x`, `weight`, `bias` or `initial_states` requires grad. Such calls
-stay on the route described above. They use SE only for calls that route
-would reject: packed or stateful calls outside BF16 width-four SiLU, and
-deterministic calls with `bias`. Calls that SE does not admit run on the route
-described above.
+`backend="auto"` runs a dense call without initial or final state on the
+[SE backend](#se-backend) whenever dense SE admits it, for inference and for
+training. Deterministic training is the exception: the dense SE backward
+reduces parameter gradients with atomics, so those calls take the routes below.
+
+Other calls run inference on SE whenever SE admits them. That covers packed
+calls, and dense calls with state and channel-last storage, which are viewed
+as packed without a copy. A call is differentiable when any of `x`, `weight`,
+`bias` or `initial_states` requires grad. Such calls stay on the route
+described above. They use SE only for calls that route would reject: packed or
+stateful calls outside BF16 width-four SiLU, and deterministic calls with
+`bias`. Calls that SE does not admit run on the route described above.
 
 `final_states_out` must not share memory with `x`, `weight`, `bias`,
 `cu_seqlens`, or `initial_states`. The final state is written after the forward
