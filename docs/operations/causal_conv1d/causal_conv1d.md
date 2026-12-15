@@ -58,8 +58,11 @@ reduces parameter gradients with atomics, so those calls take the routes below.
 Other calls run inference on SE whenever SE admits them. That covers packed
 calls, and dense calls with state and channel-last storage, which are viewed
 as packed without a copy. A call is differentiable when any of `x`, `weight`,
-`bias` or `initial_states` requires grad. Such calls stay on the route
-described above. They use SE only for calls that route would reject: packed or
+`bias` or `initial_states` requires grad. Such calls keep the backward of the
+route described above. Without initial or final state, their forward runs on SE
+when SE admits it; that backward recomputes the pre-activation from `x`,
+`weight` and `bias` and never reads the output, so the gradients are unchanged.
+They use SE for the backward only for calls that route would reject: packed or
 stateful calls outside BF16 width-four SiLU, and deterministic calls with
 `bias`. Calls that SE does not admit run on the route described above.
 

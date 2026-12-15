@@ -5,9 +5,10 @@
 
 Dense calls without history prefer dense SE for inference and for
 non-deterministic training. Other inference prefers SE whenever SE admits the
-call; other differentiable calls stay native unless native declines. Every
-routed result is checked against an independent reference, so a route change
-cannot hide a wrong answer.
+call. Other differentiable calls keep native's backward unless native declines;
+without history their forward comes from SE when SE admits it. Every routed
+result is checked against an independent reference, so a route change cannot
+hide a wrong answer.
 """
 
 import importlib
@@ -252,39 +253,63 @@ def test_dense_training_runs_on_se_when_se_admits(case):
     torch.testing.assert_close(bias.grad.double(), dbias, atol=2e-1, rtol=5e-2)
 
 
-def test_deterministic_dense_training_avoids_dense_se():
+def _training_run(x, weight, cu_seqlens, dy):
     from cudnn.ops import causal_conv1d
 
-    semantic = _semantic()
-    generator = torch.Generator(device="cuda").manual_seed(20261219)
-    channels = 264
-    x = _channel_last(2, channels, 64, torch.bfloat16, generator).detach().requires_grad_()
-    weight = (torch.randn((channels, 4), device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25).requires_grad_()
-    if not semantic._can_route_causal_conv1d_bulk(x, weight, None, None, "silu"):
-        pytest.skip("the native route does not admit this call on this GPU")
-    previous = torch.are_deterministic_algorithms_enabled()
-    torch.use_deterministic_algorithms(True)
-    try:
-        causal_conv1d(x, weight, None, "silu").sum().backward()
-    finally:
-        torch.use_deterministic_algorithms(previous)
-    assert _route() == "native-autograd"
+    output = causal_conv1d(x, weight, None, "silu", cu_seqlens=cu_seqlens)
+    route = _route()
+    return route, output.detach(), torch.autograd.grad(output, (x, weight), dy)
 
 
-def test_training_stays_native_where_native_admits():
-    from cudnn.ops import causal_conv1d
+@pytest.mark.parametrize("case", ["packed", "dense-deterministic"])
+def test_native_trained_calls_take_their_forward_from_se(monkeypatch, case):
+    """Native's backward never reads the output, so the gradients are the bits of native's own forward."""
 
     semantic = _semantic()
     generator = torch.Generator(device="cuda").manual_seed(20261216)
     channels = 264
-    x = _channel_last(1, channels, 64, torch.bfloat16, generator).requires_grad_()
+    packed = case == "packed"
+    x = _channel_last(1 if packed else 2, channels, 64, torch.bfloat16, generator).detach().requires_grad_()
     weight = (torch.randn((channels, 4), device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25).requires_grad_()
+    dy = _channel_last(x.shape[0], channels, 64, torch.bfloat16, generator)
+    cu_seqlens = torch.tensor((0, 20, 64), device="cuda", dtype=torch.int32) if packed else None
+    if not semantic._can_route_causal_conv1d_bulk(x, weight, None, cu_seqlens, "silu"):
+        pytest.skip("the native route does not admit this call on this GPU")
+    if not (_se_admits(x, weight, cu_seqlens=cu_seqlens) or (not packed and _se_dense_qualified(x, weight))):
+        pytest.skip("SE does not admit this forward on this GPU")
+    previous = torch.are_deterministic_algorithms_enabled()
+    torch.use_deterministic_algorithms(True)
+    try:
+        route, output, gradients = _training_run(x, weight, cu_seqlens, dy)
+        monkeypatch.setattr(semantic, "_se_forward_for_native_backward", lambda *args, **kwargs: None)
+        native_route, _, native_gradients = _training_run(x, weight, cu_seqlens, dy)
+    finally:
+        torch.use_deterministic_algorithms(previous)
+
+    assert route == "se-forward-native-backward"
+    assert native_route == "native-autograd"
+    for actual, expected in zip(gradients, native_gradients):
+        assert torch.equal(actual, expected)
+    expected_output, _ = _reference(x.detach(), weight.detach(), None, cu_seqlens, None)
+    torch.testing.assert_close(output.float(), expected_output, atol=3e-2, rtol=3e-2)
+
+
+def test_native_trained_call_keeps_native_forward_when_se_declines():
+    semantic = _semantic()
+    generator = torch.Generator(device="cuda").manual_seed(20261217)
+    channels = 260
+    x = _channel_last(1, channels, 64, torch.bfloat16, generator).detach().requires_grad_()
+    weight = (torch.randn((channels, 4), device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25).requires_grad_()
+    dy = _channel_last(1, channels, 64, torch.bfloat16, generator)
     cu_seqlens = torch.tensor((0, 20, 64), device="cuda", dtype=torch.int32)
+    assert not _se_admits(x, weight, cu_seqlens=cu_seqlens)
     if not semantic._can_route_causal_conv1d_bulk(x, weight, None, cu_seqlens, "silu"):
         pytest.skip("the native route does not admit this call on this GPU")
 
-    causal_conv1d(x, weight, None, "silu", cu_seqlens=cu_seqlens).sum().backward()
-    assert _route() == "native-autograd"
+    route, output, _ = _training_run(x, weight, cu_seqlens, dy)
+    assert route == "native-autograd"
+    expected_output, _ = _reference(x.detach(), weight.detach(), None, cu_seqlens, None)
+    torch.testing.assert_close(output.float(), expected_output, atol=3e-2, rtol=3e-2)
 
 
 @pytest.mark.parametrize("case", ["fp16", "width-three", "deterministic-with-bias"])

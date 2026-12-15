@@ -406,8 +406,12 @@ def _run_causal_conv1d_bulk_backend(
     *,
     initial_state: Optional[Tensor] = None,
     output_final_state: bool = False,
+    forward_output: Optional[Tensor] = None,
 ) -> Union[Tensor, Tuple[Tensor, Tensor]]:
-    """Run the current backend without exporting its lifecycle or result type."""
+    """Run the current backend without exporting its lifecycle or result type.
+
+    ``forward_output`` (differentiable stateless calls only) is the ``[B, T, D]`` output another implementation
+    computed; the backend then runs only the backward."""
 
     from cudnn.causal_conv1d_bulk_sm100.autograd import row_major_view
 
@@ -432,11 +436,13 @@ def _run_causal_conv1d_bulk_backend(
             bias=bias,
             initial_state=initial_state,
             output_final_state=output_final_state,
+            forward_output=forward_output,
         )
         if output_final_state:
             return result["output_tensor"], result["final_state_tensor"]
         return result
 
+    assert forward_output is None, "forward_output is only for differentiable calls"
     from cudnn.causal_conv1d_bulk_sm100.api import (
         causal_conv1d_bulk_fwd_wrapper_sm100 as _forward_backend,
     )
@@ -452,6 +458,24 @@ def _run_causal_conv1d_bulk_backend(
     if output_final_state:
         return result["output_tensor"], result["final_state_tensor"]
     return result["output_tensor"]
+
+
+def _run_causal_conv1d_stateless_bulk(x: Tensor, weight: Tensor, bias: Optional[Tensor], activation: str, cu_seqlens: Optional[Tensor]) -> Tensor:
+    """Run a stateless call on the native route; a differentiable one takes its forward from SE when SE admits it."""
+
+    route = _causal_conv1d_native_route(x, weight, bias)
+    forward_output = None
+    if route == "native-autograd":
+        forward_output = _se_forward_for_native_backward(x, weight, bias, activation, cu_seqlens)
+    output_btd = _run_causal_conv1d_bulk_backend(
+        x.transpose(1, 2),
+        weight,
+        bias,
+        cu_seqlens,
+        forward_output=None if forward_output is None else forward_output.transpose(1, 2),
+    )
+    _record_causal_conv1d_route(route if forward_output is None else "se-forward-native-backward")
+    return output_btd.transpose(1, 2)
 
 
 def _can_route_causal_conv1d_bulk(
@@ -839,6 +863,22 @@ def _try_causal_conv1d_se(
     return result
 
 
+def _se_forward_for_native_backward(x: Tensor, weight: Tensor, bias: Optional[Tensor], activation: str, cu_seqlens: Optional[Tensor]):
+    """SE's output for a stateless call whose backward native runs, or None when SE declines.
+
+    Native's backward recomputes the pre-activation from ``x``, ``weight`` and ``bias`` and never reads the output,
+    so its gradients are the same bits as with native's own forward."""
+
+    operands = [None if t is None else t.detach() for t in (x, weight, bias)]
+    with torch.no_grad():
+        output = None
+        if cu_seqlens is None:
+            output = _try_causal_conv1d_se_dense(*operands, activation)
+        if output is None:
+            output = _try_causal_conv1d_se(*operands, activation, cu_seqlens, None, False, None)
+    return output
+
+
 def causal_conv1d(
     x: Tensor,
     weight: Tensor,
@@ -876,9 +916,11 @@ def causal_conv1d(
     the other routes, because the dense SE backward reduces parameter gradients
     with atomics. Other calls run inference on SE whenever SE admits them:
     packed calls, and dense calls with history whose storage is channel-last
-    (viewed as packed without a copy). Their differentiable calls stay on the
-    native route and use SE only where the native route declines. Anything SE
-    does not admit runs on the native route.
+    (viewed as packed without a copy). Their differentiable calls keep the
+    native backward and use SE only where the native route declines; without
+    history, their forward runs on SE when SE admits it, since the native
+    backward never reads the output. Anything SE does not admit runs on the
+    native route.
 
     ``backend="se"`` selects the CuTe DSL SE implementation. Packed calls
     support matching FP16/BF16/FP32 parameters, widths 2 through 8, identity or
@@ -999,16 +1041,10 @@ def causal_conv1d(
         )
         if not _can_route_causal_conv1d_bulk(x, weight, bias, cu_seqlens, normalized_activation):
             raise NotImplementedError("the current backend cannot execute this cu_seqlens-packed causal_conv1d call")
-        x_btd = x.transpose(1, 2)
-        output = _run_causal_conv1d_bulk_backend(x_btd, weight, bias, cu_seqlens).transpose(1, 2)
-        _record_causal_conv1d_route(_causal_conv1d_native_route(x, weight, bias))
-        return output
+        return _run_causal_conv1d_stateless_bulk(x, weight, bias, normalized_activation, cu_seqlens)
 
     if _can_route_causal_conv1d_bulk(x, weight, bias, None, normalized_activation):
-        output_btd = _run_causal_conv1d_bulk_backend(x.transpose(1, 2), weight, bias, None)
-        output = output_btd.transpose(1, 2)
-        _record_causal_conv1d_route(_causal_conv1d_native_route(x, weight, bias))
-        return output
+        return _run_causal_conv1d_stateless_bulk(x, weight, bias, normalized_activation, None)
 
     if x.dtype == torch.bfloat16 and weight.dtype == torch.float32:
         raise NotImplementedError("BF16 activation with FP32 weight requires the native channel-last " "width-four SiLU route")
