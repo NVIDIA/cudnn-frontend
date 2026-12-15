@@ -12153,3 +12153,38 @@ CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest \
 Green-context creation requires the tested locality-domain driver interfaces.
 Other admitted GPU families and multiple physical devices retain their earlier
 coverage status. These local results do not establish repository CI coverage.
+
+## Dense and fused SE routes of the direct causal convolutions on SM100 (2026-12-04 UTC)
+
+`cudnn.ops.causal_conv1d(..., backend="se")` on dense input and `cudnn.ops.b2b_causal_conv1d(..., backend="se")`. Byte
+checks cover the output (`y`, `y_gated`) and the input gradient. Filter, bias and skip gradients are reduced with atomics:
+they are compared with the FP64 reference only, and backward rejects strict deterministic mode.
+
+| Check | Measured result (B100, cc 10.0, 148 SMs) |
+| --- | --- |
+| Eight replays with fresh outputs under concurrent work; inputs unchanged | Matched bytewise |
+| A sequence alone, in a batch of four, reversed, duplicated, and with changed neighbours | Matched its alone bytes |
+| Independent FP64 reference of the output and every gradient | Within the dtype tolerances of the kernel suite |
+| Strict goldens | Recorded into a new directory, then compared in a separate process; only the new files were added |
+
+Dense configurations: FP16, BF16, FP32 and FP64 in contiguous `[B, D, T]` and channel-last storage, identity and SiLU,
+widths 2, 4, 7 and 33, with channel and token tails and more than 768 channels. Fused configurations: the four dtypes at
+projection/mixer widths 3/8, and BF16 at 32/256. Batch invariance used width four with SiLU (dense) and widths 3/8 (fused)
+at 136 tokens. All cases are far below the element counts at which the launchers switch to their staged schedules, so
+those schedules, the other admitted GPUs, and larger batches are not covered. No `warm_stress` case was added.
+
+| GPU | Runtime | Result |
+| --- | --- | --- |
+| B100 (SM100, 148 SMs) | `bb8c1b4090274cba` | 12 passed recording, 38 passed re-checking (12 goldens) |
+
+The lane ran cuDNN 9.29.0, CuTe DSL 4.8.0 compiling with CUDA 13.4, and PyTorch 2.14.1+cu130. These are
+tested-configuration results; general batch invariance is not claimed.
+
+From `test/python`:
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  python -m pytest -n0 -q -rs -m L0 causal_conv1d/cutedsl/test_causal_conv1d_se_public_determinism.py
+```
+
+Record goldens with `CUDNN_DETERMINISM_RECORD=<dir>` in place of `CUDNN_DETERMINISM_GOLDENS`.

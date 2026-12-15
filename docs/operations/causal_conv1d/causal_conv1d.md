@@ -137,7 +137,7 @@ the DSL CUDA compiler version 13.4 or newer; the CUDA 12 compiler flavor
 declines before JIT compilation, regardless of the Torch runtime version.
 
 ```python
-# Dense: BF16 channel-last physical storage, width four, SiLU.
+# Dense: channel-last physical storage runs without a copy.
 y = causal_conv1d(x_btd.transpose(1, 2), weight, bias, "silu", backend="se")
 
 # Packed: x_tc concatenates the sequences without padding.
@@ -163,11 +163,20 @@ empty sequences. An all-empty pack is supported. Offset values are checked
 on the device without a host read; invalid values cause a device trap and
 invalidate the CUDA context. Every replay reads the current offsets.
 
-Dense SE currently admits BF16 width-four SiLU with matching parameters,
-positive batch and token counts, and channel-last physical storage, on
-SM80/86/89/90/100/103/107/120. It
-prepares a contiguous `[4, channels]` filter for forward and saves that tensor
-for backward. Broadcast output gradients are materialized at the allocating
+Dense SE admits matching FP16, BF16, FP32, or FP64 activations and parameters,
+identity or SiLU activation, and positive batch, channel, and token counts.
+Channel-last physical storage runs without a copy and accepts filter widths 2
+through 128. Any other storage runs on a contiguous `[B, D, T]` tensor, copied
+when the input is strided, and accepts widths 2 through 256. Tensors must be
+16-byte aligned. These calls are admitted on SM80/86/89/90/100/103/120; there,
+outputs and input gradients have the same bits as the cuDNN library's direct
+causal-convolution kernels with NVRTC 13.4 through 13.6. Each distinct shape
+compiles its own kernel on first use.
+
+BF16 width-four SiLU with channel-last storage and a channel count divisible
+by eight is the tuned dense configuration. It is also admitted on SM107 and
+prepares a contiguous `[4, channels]` filter for forward, saved for backward.
+Broadcast output gradients are materialized at the allocating
 autograd boundary. Dense initial/final history is not supported by this route;
 use an equivalent packed call when history is needed.
 
