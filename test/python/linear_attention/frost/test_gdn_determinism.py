@@ -93,7 +93,8 @@ def test_state_chain_mixes_zero_and_live_transitions():
 
 @pytest.mark.L0
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=("bf16", "fp16"))
-def test_chunk_inverse_dense_shared_key(dtype):
+@pytest.mark.parametrize("heads_per_key", [2, 4])
+def test_chunk_inverse_dense_shared_key(dtype, heads_per_key):
     from cudnn.frost.device import current_device
     from cudnn.linear_attention.frost.common.host import tensormap_workspace_bytes
     from cudnn.linear_attention.frost.kernel import gdn_tinv_f16 as kernel
@@ -106,7 +107,7 @@ def test_chunk_inverse_dense_shared_key(dtype):
     heads = 16
 
     def operands(length):
-        k = torch.randn(length, heads // 2, 128, device=device, generator=rng)
+        k = torch.randn(length, heads // heads_per_key, 128, device=device, generator=rng)
         k = torch.nn.functional.normalize(k, dim=-1).to(dtype)
         gate = -0.01 - 0.15 * torch.rand(length, heads, device=device, generator=rng)
         beta = 0.1 + 0.3 * torch.rand(length, heads, device=device, generator=rng)
@@ -158,7 +159,7 @@ def test_chunk_inverse_dense_shared_key(dtype):
 
     # Solve the triangular systems in FP64, independently of the CuTe inverse.
     k, gate, beta = (t[:block].cpu().double() for t in inputs)
-    k = k.repeat_interleave(2, dim=1).transpose(0, 1)
+    k = k.repeat_interleave(heads_per_key, dim=1).transpose(0, 1)
     prefix = gate.transpose(0, 1).cumsum(-1)
     lower = torch.tril((k @ k.transpose(-1, -2)) * (prefix[:, :, None] - prefix[:, None, :]).exp() * beta.T[:, :, None], diagonal=-1)
     eye = torch.eye(block, dtype=torch.float64).expand_as(lower)

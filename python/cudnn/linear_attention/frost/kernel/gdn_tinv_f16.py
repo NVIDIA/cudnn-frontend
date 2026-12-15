@@ -42,7 +42,9 @@ the next row's; the per-batch K descriptors zero-fill the rows past the sequence
 
 For a full single sequence, the standalone caller can let the kernel derive the chunk rows and use its parameter
 tensor maps directly. Each CTA processes eight output heads of one chunk. The two output heads of each pair share
-the key head, so one Gram column block serves both inverses.
+the key head, so one Gram column block serves both inverses. When four
+consecutive output heads share that key head, both compute groups read
+the same Gram block before releasing its accumulator stage.
 
 SMEM layout (stage counts live in gdn_tinv_config.py; sizes at DK = 128):
   Buffer                       Size (B)  Stages
@@ -153,7 +155,13 @@ def make_bars(cfg) -> GdnTinvBars:
         mb_gate_ready=MBarrier(alloc(GATE_RING), try_wait=True, stages=GATE_RING, init_count=GATE_WARP, producer=Producer.THREAD),
         mb_gate_done=MBarrier(alloc(GATE_RING), try_wait=True, stages=GATE_RING, init_count=GROUP_THREADS, producer=Producer.THREAD),
         mb_acc_ready=MBarrier(alloc(cfg.tmem_acc_stages), try_wait=True, stages=cfg.tmem_acc_stages, init_count=MMA_ARRIVERS, producer=Producer.MMA_COMMIT),
-        mb_acc_done=MBarrier(alloc(cfg.tmem_acc_stages), try_wait=True, stages=cfg.tmem_acc_stages, init_count=GROUP_THREADS, producer=Producer.THREAD),
+        mb_acc_done=MBarrier(
+            alloc(cfg.tmem_acc_stages),
+            try_wait=True,
+            stages=cfg.tmem_acc_stages,
+            init_count=GROUP_THREADS * cfg.pairs_per_gram,
+            producer=Producer.THREAD,
+        ),
         mb_tile_ready=MBarrier(alloc(TILE_RING), try_wait=True, stages=TILE_RING, init_count=ONE_LANE, producer=Producer.THREAD),
         mb_tile_done=MBarrier(alloc(TILE_RING), try_wait=True, stages=TILE_RING, init_count=ONE_LANE, producer=Producer.THREAD),
     )
@@ -447,7 +455,7 @@ def tcgen05_mma_warp(
     KQ_SUBTILES = bmm_k_k_desc.num_subtiles
     KQ_STEPS = bmm_k_k_desc.steps_per_subtile
     ACC_STAGE_COLS = cfg.b_t
-    for p in cutlass.range(n_pairs):
+    for p in cutlass.range(n_pairs // cfg.pairs_per_gram):
         k_stage = p % cutlass.Int32(KS)
         k_phase = (p // cutlass.Int32(KS)) & cutlass.Int32(1)
         acc_stage = p % cutlass.Int32(AS)
@@ -499,12 +507,13 @@ def tmaldg_warp(
             for b in cutlass.range(batch_first, batch_last + cutlass.Int32(1), unroll=1):
                 for s in cutlass.range_constexpr(1 if cfg.b_t % cfg.k_slots == 0 else cfg.k_slots + 1):
                     tma_tensormap_acquire((desc_k_base + b * cutlass.Int32(TENSOR_MAP_QWORDS) + s * arr_words).tospace(cutlass.AddressSpace.generic))
-    pair_rows = cutlass.Int32(2) // heads_out
-    pair_heads = cutlass.Int32(2) - pair_rows * heads_out.divisor
-    for p in cutlass.range(n_pairs):
+    heads_per_gram = cutlass.Int32(2 * cfg.pairs_per_gram)
+    pair_rows = heads_per_gram // heads_out
+    pair_heads = heads_per_gram - pair_rows * heads_out.divisor
+    for p in cutlass.range(n_pairs // cfg.pairs_per_gram):
         k_stage = p % cutlass.Int32(KS)
         done_phase = ((p // cutlass.Int32(KS)) & cutlass.Int32(1)) ^ cutlass.Int32(1)
-        t0 = 2 * p
+        t0 = heads_per_gram * p
         have_m1 = t0 + cutlass.Int32(1) < n_tiles
         wrap1 = head_o0 + cutlass.Int32(1) == heads_out.divisor
         r1 = r0 + cutlass.Int32(1) if have_m1 and wrap1 else r0
@@ -590,8 +599,9 @@ def compute_warp_group(
         p = j * cutlass.Int32(NG) + cutlass.Int32(group)
         stage = j % cutlass.Int32(GS)
         gate_slot = cutlass.Int32(group * GS) + stage
-        acc_stage = p % cutlass.Int32(AS)
-        acc_phase = (p // cutlass.Int32(AS)) & cutlass.Int32(1)
+        gram = p // cutlass.Int32(cfg.pairs_per_gram)
+        acc_stage = gram % cutlass.Int32(AS)
+        acc_phase = (gram // cutlass.Int32(AS)) & cutlass.Int32(1)
         t0 = 2 * p
         have_m1 = t0 + cutlass.Int32(1) < n_tiles
         tile_seq0 = 2 * j
@@ -1216,6 +1226,7 @@ class GdnTinvCfg:
     allow_neg_eigval: bool = False
     call_invariant_rows: bool = False
     shared_key_gram: bool = False
+    pairs_per_gram: int = 1
 
     # ---- fixed constants stamped from CFG at build time ------------------------------
     b_t: int = CFG.B_T
@@ -1266,6 +1277,7 @@ def build_cfg(
     beta_slots: int = 1,
     call_invariant_rows: bool = False,
     shared_key_gram: bool = False,
+    pairs_per_gram: int = 1,
 ) -> GdnTinvCfg:
     """Build the per-compile ``GdnTinvCfg`` (io_dtype in {Float16, BFloat16}; acc is always Float32).
     ``call_invariant_rows``: the factor of the three-step product rows whose bytes do not depend on the call
@@ -1288,10 +1300,13 @@ def build_cfg(
         beta_slots=beta_slots,
         call_invariant_rows=bool(call_invariant_rows),
         shared_key_gram=shared_key_gram,
+        pairs_per_gram=pairs_per_gram,
     )
     if call_invariant_rows:
         # the M tiles of the pairs in flight take a K stage's room
         cfg.smem_k_stages = CFG.SMEM_K_STAGES - 1
+    if pairs_per_gram > 1:
+        cfg.smem_k_stages = cfg.tmem_acc_stages = DENSE_HEADS_PER_CTA // (2 * pairs_per_gram)
     n_groups = len(cfg.compute_group_warp_ids)
     n_group_warps = len(cfg.compute_group_warp_ids[0])
     other_threads = cfg.threads_per_warp * 4
@@ -1362,6 +1377,7 @@ def compile(
     row_count_cute,
     stream,
     shared_key_gram: bool = False,
+    pairs_per_gram: int = 1,
 ):
     """JIT-compile the chunk-factor pass for one static config."""
     cfg = build_cfg(
@@ -1376,6 +1392,7 @@ def compile(
         k_slots=k_slots,
         beta_slots=beta_slots,
         shared_key_gram=shared_key_gram,
+        pairs_per_gram=pairs_per_gram,
     )
 
     return cute.compile(
@@ -1472,6 +1489,7 @@ def chunk_gdn_tinv(
         and HO % HK == 0
         and (HO // HK) % 2 == 0
     )
+    pairs_per_gram = 2 if shared_key_gram and (HO // HK) % 4 == 0 else 1
     cache = get_compiled_cache(
         str(k.dtype),
         str(cu_seqlens.dtype),
@@ -1487,7 +1505,7 @@ def chunk_gdn_tinv(
         use_beta_sigmoid,
         allow_neg_eigval,
         publish_desc,
-        layout_key=(len(k.shape), len(beta.shape), k_slots, beta_slots, shared_key_gram),
+        layout_key=(len(k.shape), len(beta.shape), k_slots, beta_slots, shared_key_gram, pairs_per_gram),
     )
 
     if "compiled" not in cache:
@@ -1526,6 +1544,7 @@ def chunk_gdn_tinv(
             row_count_cute=row_count_cute,
             stream=cu_stream,
             shared_key_gram=shared_key_gram,
+            pairs_per_gram=pairs_per_gram,
         )
 
     cache["compiled"](k, workspace, gate, a_log, dt_bias, beta, cu_seqlens, tinv, row_table, row_count, cu_stream)

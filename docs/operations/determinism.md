@@ -669,8 +669,9 @@ for replay, batch-invariance, and stress-test results.
   summaries and the GDN, KDA and GDN-2 summary tails. This change is
   unverified on SM103 and SM107.
   The standalone GDN chunk inverse accepts an opt-in path for one full
-  sequence and aligned groups of output heads sharing a key head. On SM100,
-  FP16 and BF16 factors replay bitwise and match the same sequence packed
+  sequence and aligned groups of output heads sharing a key head. Groups of
+  four output heads can use one key Gram computation. On SM100, FP16 and
+  BF16 factors replay bitwise and match the same sequence packed
   with partial neighbors. This standalone path is unverified on SM103 and
   SM107.
   The zero-seeded GDN forward chain checks exact-zero transitions before
