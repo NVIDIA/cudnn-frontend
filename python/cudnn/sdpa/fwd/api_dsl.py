@@ -2925,9 +2925,11 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 not getattr(binder, "supports_mixed_fp8_kv", False),
                 "mixed half-Q/FP8-KV requires the matching native cuDNN Frontend extension",
             )
+            # The batch-invariant class's swap-AB decode placement widens FP8 K/V in its converter warps: one CTA per unit.
+            bi_swap_decode = self.batch_invariant and getattr(getattr(self, "_selected_kernel", None), "decode_q_tile", 0) > 0
             self._not_implemented_error_if(
                 (int(d_qk), int(d_v)) == (256, 256)
-                and (self.cga != 2 or self.gate_desc is not None or (not self.batch_invariant and (self.thd or self.pack_gqa))),
+                and ((self.cga != 2 and not bi_swap_decode) or self.gate_desc is not None or (not self.batch_invariant and (self.thd or self.pack_gqa))),
                 "native mixed D256 requires two CTAs and no gate, and outside the batch-invariant class dense Q without packing",
             )
             self._not_implemented_error_if(
