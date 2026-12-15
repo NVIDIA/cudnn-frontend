@@ -129,6 +129,9 @@ def widen_loop_tmem(
             cute.copy(tiled_copy, wide, dst)
             cute.arch.fence_view_async_tmem_store()  # the tcgen05.st complete before the MMA is signalled
             tcgen05_fence_before_thread_sync()
+            # CTA-scoped arrive on purpose; do not widen it to cluster scope. It matches CUTLASS's 2-SM mixed-input
+            # transform-into-TMEM path (sm100_mma_warpspecialized_mixed_input.hpp). Cluster-scoped release variants
+            # cost 1.8-3.5x on this loop; a 2-SM stress run with this arrive showed 0 wrong rows.
             handle.commit()  # arrives on the leader CTA's barrier
         tile_sched.advance_to_next_work()
         work_tile = tile_sched.get_current_work()
