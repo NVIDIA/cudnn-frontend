@@ -6458,6 +6458,11 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             self._not_implemented_error_if(True, f"SM90 SDPA: {_sm90_d128_decline(d_qk, d_v, declared)}")
         tile_m, tile_n = _sm90_flavor_tiles(self.flavor)
 
+        ragged_th = False
+        if self.kv_scale_th and self.thd and not self.paged:
+            from cudnn import _pybind_module
+
+            ragged_th = getattr(_pybind_module._SdpaThdBinder, "supports_ragged_kv_scale_th", False)
         nvfp4_binder = False
         if self._nvfp4_kv:
             from cudnn import _pybind_module
@@ -6526,8 +6531,12 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             ),
             (self.o_scale and not (self._mixed_fp8_kv or self._nvfp4_kv), "o_scale (descale_v) without FP8 or NVFP4 K/V"),
             (
-                self.kv_scale_th and (not self._mixed_fp8_kv or self.o_scale or (self.thd and not self.paged)),
-                "per-key K / V scales outside FP8 K/V over dense or paged K/V (no ragged K/V addressing, no per-tensor descale_v)",
+                self.kv_scale_th and (not self._mixed_fp8_kv or self.o_scale or (self.thd and not self.paged and not ragged_th)),
+                "per-key K / V scales outside FP8 K/V over dense, paged or ragged K/V (no per-tensor descale_v)",
+            ),
+            (
+                self.kv_scale_th and not getattr(self, "_graph_binds_kv_scale_th", False),
+                "per-key K / V scales outside the graph API (execute() binds no per-key scales)",
             ),
             (self.kv_mask_desc is not None, "a per-key kv_mask"),
             (
