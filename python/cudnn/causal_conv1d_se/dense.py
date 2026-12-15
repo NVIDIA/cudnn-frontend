@@ -35,6 +35,12 @@ def _source_digest():
     ).hexdigest()
 
 
+def _aligned_gradient(dy):
+    """A contiguous gradient view can still start off a 16-byte boundary; the kernels copy it with 128-bit loads."""
+    dy = dy.contiguous()
+    return dy.clone() if dy.data_ptr() % 16 else dy
+
+
 def _persistent_shape(shape, capability):
     batch, tokens, channels = shape
     return capability in ((10, 3), (10, 7)) and channels == 2048 and batch * tokens * channels >= 100_000_000 and 1 < tokens and batch * tokens <= 2**31 - 257
@@ -115,8 +121,8 @@ def _backward(x: Tensor, weight: Tensor, bias: Tensor, dy: Tensor) -> tuple[Tens
         if not torch.is_deterministic_algorithms_warn_only_enabled():
             raise RuntimeError(message)
         warnings.warn(message, UserWarning, stacklevel=2)
-    # Autograd may provide broadcast gradients; materialize them at this allocating API boundary.
-    dy = dy.contiguous()
+    # Autograd may provide broadcast or offset gradients; materialize them at this allocating API boundary.
+    dy = _aligned_gradient(dy)
     dx = torch.empty_like(x)
     dz = torch.empty_like(x, dtype=torch.float32)
     if persistent:
@@ -194,8 +200,13 @@ def _tuned_dense(x, weight, bias):
     # The K4 forward schedules put batch in grid.z and token tiles in grid.y.
     # Reject unsupported launch geometry before compiling.
     elements = x.shape[0] * x.shape[1] * x.shape[2]
-    forward_tile = _forward_token_tile(elements, torch.cuda.get_device_capability(x.device))
-    if x.shape[0] > 65535 or (x.shape[2] + forward_tile - 1) // forward_tile > 65535 or x.shape[1] > 2**31 - 1024:
+    capability = torch.cuda.get_device_capability(x.device)
+    tile = _forward_token_tile(elements, capability)
+    differentiable = torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in (x, weight, bias))
+    if differentiable and not _persistent_shape((x.shape[0], x.shape[2], x.shape[1]), capability):
+        # The tiled backward puts its own, shorter token tiles in grid.y.
+        tile = min(tile, backward_rows(True))
+    if x.shape[0] > 65535 or (x.shape[2] + tile - 1) // tile > 65535 or x.shape[1] > 2**31 - 1024:
         raise NotImplementedError("dense SE causal_conv1d exceeds its CUDA grid limits; use packed offsets")
     if weight.device != x.device or (bias is not None and bias.device != x.device):
         raise ValueError("dense SE weight and bias must be on the input device")
@@ -277,8 +288,8 @@ def _general_backward(x: Tensor, weight: Tensor, bias: Tensor, dy: Tensor, silu:
 
     admit(_WHAT, x.device)
     reject_atomic_reductions(_WHAT)
-    # Autograd may provide broadcast gradients; materialize them at this allocating API boundary.
-    dy = dy.contiguous()
+    # Autograd may provide broadcast or offset gradients; materialize them at this allocating API boundary.
+    dy = _aligned_gradient(dy)
     require_aligned(_WHAT, x, weight, bias, dy)
     compute = _compute_dtype(x.dtype)
     dx = torch.empty_like(x)
