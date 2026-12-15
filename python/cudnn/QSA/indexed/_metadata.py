@@ -20,6 +20,7 @@ def frost_qsa_indexed_metadata(indices, ids, counts, lo, hi, first, last, TABLE:
     # one CTA per query: its distinct causal group starts, deduplicated through a shared-memory hash table, written
     # in column order as the query's block ids, which the insertion race must not reorder. The queries are the last
     # rows of the keys: query row sits at key position row + offset, and first / last span every key token.
+    cute.arch.griddepcontrol_launch_dependents()
     tid = Int32(cute.arch.thread_idx()[0])
     row = Int32(cute.arch.block_idx()[0])
     total = Int32(indices.shape[0])

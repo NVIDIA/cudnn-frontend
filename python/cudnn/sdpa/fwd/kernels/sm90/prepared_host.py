@@ -454,17 +454,18 @@ def _launch(
     kv_batch = n_pages if kernel.page_size else batch
     # NVFP4 K/V: packed bytes, two values each.
     pack = 2 if cutlass.const_expr(getattr(kernel, "nvfp4_kv", False)) else 1
+    v_rows = kernel.page_size if kernel.page_size else caps[2]
     k = bhsd(k_ptr, kernel.h_kv, kv_rows, d_qk // pack, k_strides, kv_batch)
-    v = bhsd(v_ptr, kernel.h_kv, kernel.page_size if kernel.page_size else caps[2], d_v // pack, v_strides, kv_batch)
+    v = bhsd(v_ptr, kernel.h_kv, v_rows, d_v // pack, v_strides, kv_batch)
     o = bhsd(o_ptr, kernel.h_q, caps[3], d_v, o_strides, batch * kernel.split_kv)
-    # kv_scale_th: the per-key scales as (batch-or-page, row, head) views over K's row extents. NVFP4: the E4M3 block
-    # scales as (batch-or-page, row, head, D / 16) byte views.
+    # kv_scale_th: the per-key scales as (batch-or-page, row, head) views over K's / V's row extents (ragged: each
+    # port's token capacity). NVFP4: the E4M3 block scales as (batch-or-page, row, head, D / 16) byte views.
     th = {}
     if cutlass.const_expr(getattr(kernel, "kv_scale_th", False)):
         sf_k_ptr, sf_v_ptr, sf_k_strides, sf_v_strides = sf
         th = {
             "sf_k": cute.make_tensor(sf_k_ptr, cute.make_layout((kv_batch, kv_rows, kernel.h_kv), stride=sf_k_strides)),
-            "sf_v": cute.make_tensor(sf_v_ptr, cute.make_layout((kv_batch, kv_rows, kernel.h_kv), stride=sf_v_strides)),
+            "sf_v": cute.make_tensor(sf_v_ptr, cute.make_layout((kv_batch, v_rows, kernel.h_kv), stride=sf_v_strides)),
         }
     if cutlass.const_expr(getattr(kernel, "nvfp4_kv", False)):
         sf_k_ptr, sf_v_ptr, sf_k_strides, sf_v_strides = sf
