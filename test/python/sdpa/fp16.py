@@ -1439,20 +1439,14 @@ def _run_recipe(cfg, request, cudnn_handle, recipe, name):
         try:
             execute_graph(graph, pack, allocs, tensors, cudnn_handle, request, label="Forward" if cfg.is_infer else "Backward")
         except ValueError as e:
-            # A plan whose kernel compiles the scale's sign refuses a runtime attn_scale <= 0 at execute, naming it.
-            graph_scale = softmax_scales(cfg)[0]
-            if cfg.runtime_attn_scale and graph_scale is not None and graph_scale <= 0 and "attn_scale" in str(e):
+            # A positive-only plan cannot see a runtime scale's sign at plan time; its execute refusal is the contract's decline.
+            if _refuses_nonpositive_runtime_scale(cfg, e):
                 return "declined"
             raise
         compute_and_compare_reference(cfg, allocs, tensors, request.config.getoption("--diffs"))
         return None
     except (pytest.fail.Exception, AssertionError) as e:
         return str(e)[:200]
-    except ValueError as e:
-        # A positive-only plan cannot see a runtime scale's sign at plan time; its execute refusal is the contract's decline.
-        if _refuses_nonpositive_runtime_scale(cfg, e):
-            return "declined"
-        return f"untyped ValueError: {str(e)[:200]}"
     except Exception as e:  # noqa: BLE001  an untyped failure is a wrong plan
         return f"untyped {type(e).__name__}: {str(e)[:200]}"
     finally:
