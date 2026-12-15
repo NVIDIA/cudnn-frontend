@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
-# Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
 #
 # This kernel is derived from cuDNN, NVIDIA Corporation.
 #
@@ -36,7 +35,7 @@ import cutlass.cute as cute
 from cutlass.cute.runtime import from_dlpack
 
 from cudnn import cpp_launcher
-from cudnn.frost.buffers import DeviceView
+from cudnn.frost.buffers import DeviceView, probe
 from cudnn.frost.compiled_cache import compile_cached
 
 from ..common import expand, gate_bwd, head_reduce, l2norm
@@ -1686,9 +1685,11 @@ def build_chain_summary_backward(
     """Compile a backward summary chain for the buffers of one plan.
 
     A fixed-address prepared client runs METADATA_PREPARE once and orders
-    METADATA_REPLAY after it on the same buffers and sequence lengths. It may
-    update tensor payloads in place between replays. The prepared transition
-    workspace is BF16 because replay's tensor core fold rounds this operand.
+    METADATA_REPLAY after it on the same buffers and sequence lengths. Query
+    and upstream output gradients may change in place. If keys, gates, beta,
+    or gate parameters change, refresh the supplied inverse factors in their
+    bound storage before replay. The prepared transition workspace has BF16
+    elements with a unit inner stride and 16-byte aligned outer strides.
     """
     DK = q.shape[2]
     DV = do.shape[2]
@@ -1724,6 +1725,17 @@ def build_chain_summary_backward(
         or get_dtype(state_m.dtype) != cutlass.BFloat16
     ):
         raise ValueError("Fixed metadata requires a one-wave, zero-seeded GDN summary tail with BF16 transitions and supplied factors")
+    if fixed_metadata:
+        pointer, shape, strides, _, _ = probe(state_m)
+        if (
+            pointer % 16
+            or shape[1:] != (heads_out, DK, DK)
+            or (
+                strides is not None
+                and (strides[-1] != 1 or any(outer % 8 or outer < inner * extent for outer, inner, extent in zip(strides[:-1], strides[1:], shape[1:])))
+            )
+        ):
+            raise ValueError("Prepared state_m needs aligned BF16 storage with shape [pieces, heads, 128, 128] and unit inner stride")
     disk_key = (
         metadata_mode,
         str(state_m.dtype),
@@ -1809,7 +1821,10 @@ def build_chain_summary_backward(
         work_items_placeholder = from_dlpack(work_items, assumed_align=16)
         work_items_placeholder.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1), divisibility=1)
         state_m_placeholder = from_dlpack(state_m, assumed_align=16)
-        state_m_placeholder.mark_layout_dynamic().mark_compact_shape_dynamic(mode=3, stride_order=(0, 1, 2, 3), divisibility=DK)
+        if fixed_metadata:
+            state_m_placeholder.mark_layout_dynamic(leading_dim=3)
+        else:
+            state_m_placeholder.mark_layout_dynamic().mark_compact_shape_dynamic(mode=3, stride_order=(0, 1, 2, 3), divisibility=DK)
         compiled = (compile_cached if compile_host is None else compile_host)(
             chain_summary_backward_host,
             int(unit_chunks),

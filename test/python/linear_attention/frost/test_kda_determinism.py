@@ -18,14 +18,16 @@ class TestKDA(LinearAttentionDeterminism):
 @pytest.mark.L0
 @pytest.mark.gpu_exclusive
 @pytest.mark.xdist_group(name="gpu_exclusive")
-def test_seedless_prefill_gate_rebind():
-    """Rebind strong and weak head decays in a single captured prefill."""
+def test_seedless_prefill_gate_rebind(monkeypatch):
+    """Check both piece-chain arms when gate strengths change during replay."""
     reason = frost_la_unavailable()
     if reason:
         pytest.skip(reason)
+    from cudnn.linear_attention.frost.kda_engine import CompiledKda
     from cudnn.linear_attention.ops import kimi_delta_attention
 
-    tokens, heads, channels = 2047, 12, 128
+    # Use a long piece chain and keep a partial final tile.
+    tokens, heads, channels = 4095, 12, 128
     inputs = (tokens, heads, channels)
     generator = torch.Generator(device="cuda").manual_seed(28431)
     q, k, v = [torch.randn(inputs, dtype=torch.bfloat16, device="cuda", generator=generator) for _ in range(3)]
@@ -37,6 +39,9 @@ def test_seedless_prefill_gate_rebind():
     cu = torch.tensor([0, tokens], dtype=torch.int32, device="cuda")
     a_log = torch.zeros(heads, dtype=torch.float32, device="cuda")
     dt_bias = torch.zeros((heads, channels), dtype=torch.float32, device="cuda")
+    all_fast = torch.ones(heads, dtype=torch.bool, device="cuda")
+    mixed_fast = all_fast.clone()
+    mixed_fast[::2] = False
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
 
@@ -55,12 +60,25 @@ def test_seedless_prefill_gate_rebind():
         )
         return out
 
+    observed_state = []
+    run_plan = CompiledKda.run
+
+    def observe_chain(plan, views, workspace, stream, context=None):
+        assert plan.chain, "test shape must exercise the piece chain"
+        state = next(region for region in plan.workspace_regions if region[0] == "state_x")
+        observed_state.append(workspace.view(*state[1:]))
+        return run_plan(plan, views, workspace, stream, context)
+
     graph = torch.cuda.CUDAGraph()
     try:
         with torch.cuda.stream(stream):
             run()
-            with torch.cuda.graph(graph, stream=stream):
-                captured = run()
+            with monkeypatch.context() as observed:
+                observed.setattr(CompiledKda, "run", observe_chain)
+                with torch.cuda.graph(graph, stream=stream):
+                    captured = run()
+            (state,) = observed_state
+            first_piece = torch.from_dlpack(state)[0]
 
             q_norm, k_norm = [l2norm_ref(t.float()).unsqueeze(0) for t in (q, k)]
             expected = []
@@ -81,11 +99,16 @@ def test_seedless_prefill_gate_rebind():
                 assert_rms_close("seedless KDA prefill", eager, ref[0], FWD_TOL[q.dtype])
                 expected.append(snapshot({"o": eager}))
 
-            for raw_gate, want in ((strong, expected[0]), (mixed, expected[1]), (strong, expected[0])):
+            for raw_gate, want, fast_heads in ((strong, expected[0], all_fast), (mixed, expected[1], mixed_fast), (strong, expected[0], all_fast)):
                 gate.copy_(raw_gate)
                 captured.fill_(float("nan"))
+                first_piece.fill_(float("nan"))
                 graph.replay()
                 assert_bitwise(snapshot({"o": captured}), want, "seedless KDA prefill replay")
+                # The fold writes a zero entry into the aliased H/X slot on fallback.
+                # Accepted heads skip that write and leave the computed summary there.
+                assert torch.isfinite(first_piece).all()
+                assert torch.equal(first_piece.ne(0).any(dim=(1, 2)), fast_heads)
     finally:
         stream.synchronize()
         graph.reset()

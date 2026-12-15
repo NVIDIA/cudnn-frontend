@@ -30,8 +30,8 @@ def reverse_reference(q, k, do, gate, inverse, block, scale):
 @pytest.mark.L0
 @pytest.mark.gpu_exclusive
 @pytest.mark.xdist_group(name="gpu_exclusive")
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_prepared_reverse_observes_bound_payload(dtype):
+@pytest.mark.parametrize("dtype,padded", [(torch.bfloat16, False), (torch.float16, False), (torch.bfloat16, True)], ids=("bf16", "fp16", "bf16_padded"))
+def test_prepared_reverse_observes_bound_payload(dtype, padded):
     from cudnn.frost.device import current_device, multiprocessor_count
     from cudnn.linear_attention.frost.common.host import tensormap_workspace_bytes
     from cudnn.linear_attention.frost.common.piece_chain import chain_rows_per_cta, piece_table_layout
@@ -61,6 +61,11 @@ def test_prepared_reverse_observes_bound_payload(dtype):
     inverse = torch.full((chunks + 1, heads, block, block), float("nan"), dtype=dtype)
     inverse[:-1] = torch.eye(block, dtype=dtype) * 0.125
     scheduler = empty((6,))
+    if padded:
+        transition_storage = empty((pieces, heads + 1, width + 1, width + 8), torch.bfloat16).fill_(31)
+        state_m = transition_storage[:, :heads, :width, :width]
+    else:
+        state_m = empty((pieces, heads, width, width), torch.bfloat16)
     buffers = dict(
         q=q.to(device),
         k=k.to(device),
@@ -84,7 +89,7 @@ def test_prepared_reverse_observes_bound_payload(dtype):
         tinv=inverse.to(device),
         recompute_m_words=empty((tensormap_workspace_bytes(recompute, pieces) // 8,), torch.int64),
         bprop_summary_words=empty((tensormap_workspace_bytes(bprop, pieces) // 8,), torch.int64),
-        state_m=empty((pieces, heads, width, width), torch.bfloat16),
+        state_m=state_m,
         state_g=empty((pieces, heads, width, width), torch.float32),
         dstate_in=None,
         dstate0=empty((1, heads, width, width), torch.float32),
@@ -121,14 +126,20 @@ def test_prepared_reverse_observes_bound_payload(dtype):
         buffers["dstate0"].fill_(float("nan"))
         chain.run_chain_summary_backward(replay, **buffers, stream=torch.cuda.current_stream(device).cuda_stream)
     first = None
-    for scalar in (1, -0.25, 1):
-        supplied = do * scalar
+    for gradient_scale, factor_scale in ((1, 1), (-0.25, 1), (1, 2), (1, 1)):
+        supplied = do * gradient_scale
+        factors = inverse * factor_scale
         buffers["do"].copy_(supplied)
+        buffers["tinv"].copy_(factors)
         graph.replay()
         obtained = buffers["dstate0"][0].cpu()
-        expected = reverse_reference(q, k, supplied, gate, inverse, block, scale)
+        expected = reverse_reference(q, k, supplied, gate, factors, block, scale)
         torch.testing.assert_close(obtained.double(), expected, atol=0.003, rtol=0.02)
         if first is None:
             first = obtained
-        elif scalar == 1:
+        elif (gradient_scale, factor_scale) == (1, 1):
             assert torch.equal(obtained.view(torch.int32), first.view(torch.int32))
+    if padded:
+        assert (transition_storage[:, heads:] == 31).all()
+        assert (transition_storage[:, :, width:] == 31).all()
+        assert (transition_storage[:, :, :, width:] == 31).all()

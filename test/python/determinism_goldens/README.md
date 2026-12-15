@@ -4296,6 +4296,46 @@ independent reference matched all 3,000 warm and 3,000 poisoned launches. The
 stress control failed on all 200 launches. SM103 and SM107 coverage of this
 specialization is unverified.
 
+### FROST recurrent attention review follow-up — B200, 2026-12-15
+
+The 8,192-token Mamba-2 forward test compares a private carry with a forward
+that exports its piece-entry states. The output and all input gradients match
+byte for byte. The same test on `a95867bd` differed in 54,266 bytes of the
+`ddt` gradient when using the exported context. A second Mamba-2 test observes
+the paired and separate gradient folds on the same graph and checks every
+gradient byte against the separate fold. It also checks an independent FP64
+reference and poisoned CUDA Graph replays.
+
+The guarded KDA prefill test uses a 4,095-token sequence and observes both
+head-level decisions under gate changes. The private KDA adjoint cutoff test
+checks the result against the full adjoint and checks complete-sequence
+fallback. The prepared GDN reverse test covers compact and padded BF16
+transition storage, FP16 input, refreshed inverse factors, and in-place
+changes to upstream gradients.
+
+The GDN-2 L0 suite passed all 30 tests. It observes overlap admission, early
+fallback, and late retry, including shorter and shifted replay extents. The
+ordinary [`fprop`](abb84f15a2ea6aa3/gdn2-fprop.json) and
+[`bprop`](abb84f15a2ea6aa3/gdn2-bprop.json) goldens were recorded on base
+`fb4d8ef5` after independent numerical and replay checks. Both matched byte for
+byte on the candidate in a separate strict run.
+
+B200 SM100 (148 SMs), cuDNN 9.28, Frontend 1.36.0, CUDA 13.5, PyTorch
+`2.15.0a0+fd23299d96.nv26.11`, CuTe DSL 4.8.0, TVM FFI 0.1.15.post2.
+Run from `test/python` with `CUBLAS_WORKSPACE_CONFIG=:4096:8`.
+
+```bash
+python -m pytest -m L0 -q -rs \
+  linear_attention/frost/test_mamba2_frost_optimizations.py \
+  linear_attention/frost/test_gdn_prepared_reverse.py \
+  linear_attention/frost/test_kda_determinism.py::test_seedless_prefill_gate_rebind \
+  linear_attention/frost/test_kda_state_reuse.py::test_safe_gated_summary_cutoff_replay
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  python -m pytest -m L0 -q -rs linear_attention/frost/test_gdn2_determinism.py
+```
+
+SM103 and SM107 runs of these changes are unverified.
+
 ### SM90 GDN engine (`gdn_hopper_cuda`) — beta in fp32, 2026-11-13 (UTC)
 
 The scalar-gate forward no longer rounds beta into a bf16 operand. The Gram

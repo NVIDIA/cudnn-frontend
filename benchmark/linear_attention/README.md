@@ -8,6 +8,7 @@ This directory contains benchmarking tools for linear attention operations (GDN/
 
 - `Dockerfile` - Docker container setup for running benchmarks
 - `benchmark_single_linear_attention.py` - Single linear attention benchmark script
+- `benchmark_frost_replay.py` - Matched public KDA, GDN-2, and Mamba-2 CUDA Graph timings with input and output hashes
 - `plot_results.py` - Renders the charts under `results/` from a sweep CSV
 - `steep_decay/` - Standalone GDN-2 steep-decay reproduction and its summary script (see its notes)
 - `results/<variant>/<gpu>/` - Dated sweep CSVs and the charts rendered from them
@@ -110,6 +111,34 @@ Run `python benchmark_single_linear_attention.py --help` for all options.
 Every variant, except Mamba-2, applies the q/k L2 normalization; pass `--no_qk_l2norm` to opt out.
 
 The decay gates are all ones (alpha = 1, log gate 0) for every variant and backend, so the measured schedule does not depend on the input draw; kda and gdn2 feed the raw safe-gate logit of that gate, whose in-kernel `lower_bound * sigmoid` transform reproduces alpha = 1 exactly in fp32. The write strengths (beta, and w for GDN-2) stay random.  Mamba-2 feeds a raw dt of -30 (A = -1, zero dt_bias): softplus makes dt vanish, so its decay exp(A dt) is 1 in fp32 as well.
+
+### FROST GDN-2 overlap and Mamba-2 carry replay
+
+`benchmark_frost_replay.py` times seedless BF16 cases. It measures KDA prefill
+with 12 heads and 128 key and value channels at 2,048 tokens and at 4,095
+tokens with mixed head decay and a partial final tile. It measures GDN-2
+prefill at 2,048 and 8,192 tokens with 16 heads, 128 key and value channels, and
+strong, weak, or weak decay outside the sampled entries. It also measures
+Mamba-2 prefill at `[1, 8192]` with 16 heads and 2 groups and standalone
+backward at `[4, 2048]` with 64 heads and 8 groups. Both Mamba-2 cases use a
+key width of 128 and a value width of 64.
+
+Build and select each revision with the same runtime dependencies. Run the same
+script by absolute path against each installation in fresh processes on the same
+idle GPU, in stock, candidate, stock order. Confirm `cudnn_python` in each report
+points to the intended build and match the input hashes before comparing timings.
+
+```bash
+python benchmark/linear_attention/benchmark_frost_replay.py --warmup 5 --samples 20
+```
+
+Each JSON line for a case contains the warmup count, individual CUDA-event
+samples, median in microseconds, and SHA-256 hashes of the tensor bytes. The
+script excludes input generation, compilation, capture, and correctness checks
+from timing. It checks that captured and eager output bytes match on each build
+and that inputs remain unchanged. Compare output hashes between builds as a
+separate check. Pass `--case` repeatedly to select a subset, for example
+`--case gdn2-8192-unsampled --case mamba2-backward`.
 
 ### Packed-ragged KDA schedule
 

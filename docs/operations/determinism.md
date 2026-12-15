@@ -675,18 +675,26 @@ for replay, batch-invariance, and stress-test results.
   workspaces and streams. This coverage applies to forward state composition.
   SM103 and SM107 replay are unverified for this path.
   The private prepared GDN reverse summary reuses the bound packed metadata
-  for repeated calls with the same buffer addresses and sequence layout. On
-  SM100, the FP16 and BF16 tests change the upstream gradient in place,
-  compare the FP32 adjoint with an independent recurrence, and reproduce the
-  original bytes after restoring the gradient. SM103 and SM107 replay is
-  unverified for this path.
+  for repeated calls with the same buffer addresses and sequence layout.
+  Clients supply updated inverse factors in the same storage when the keys,
+  gates, beta, or gate parameters change. The BF16 transition workspace can
+  use aligned outer padding. SM103 and SM107 replay is unverified for this
+  path.
   The private KDA adjoint cutoff writes both packed boundaries for a dense
-  BF16 sequence. On SM100 it replays bitwise when changing the gates and
-  returns the complete sequence when an operand fails admission. This
-  private cutoff is unverified on SM103 and SM107.
-  The BF16 KDA private seedless forward chain on SM100 also replays
-  bitwise across changing per-head gate strengths, including when the
-  last tile is partial. SM103 and SM107 replay are unverified for this path.
+  BF16 sequence for an explicitly prepared caller. Rejected operands select
+  the complete sequence. A shortened sequence approximates the full adjoint
+  within the cutoff's stated operand and real-arithmetic bounds. The public
+  KDA summary keeps the full recurrence. This private cutoff is unverified on
+  SM103 and SM107.
+  The BF16 KDA seedless forward chain on SM100 also replays bitwise across
+  changing per-head gate strengths. Coverage includes a partial final tile
+  with some heads using the shortcut and others using the ordinary recurrence.
+  SM103 and SM107 replay are unverified for this path.
+  Mamba-2 can fold the carry into a seedless BF16 prefill when the piece-entry
+  states are private. Exported forward context retains the FP32 piece-entry
+  states consumed by backward. The grouped BF16 backward path can pair the
+  query and key folds for aligned, disjoint output storage. These paths use
+  `batch_invariant=False`. Replay on SM103 and SM107 is unverified.
   KDA's packed workspace uses a shape-only bound on the number of piece slots;
   it preserves the per-sequence split rule and arithmetic. Compact-workspace
   output, gradient and CP-summary byte parity is additionally checked on SM103

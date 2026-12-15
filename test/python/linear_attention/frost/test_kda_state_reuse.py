@@ -20,6 +20,7 @@ def test_safe_gated_summary_cutoff_replay():
     if reason:
         pytest.skip(reason)
     from cudnn.linear_attention.frost.kernel.kda_summary_cutoff_f16 import build_cutoff, run_cutoff
+    from cudnn.linear_attention.ops import kimi_delta_attention_summary_bwd
 
     tokens, heads = 512, 3
     shape = (tokens, heads, 128)
@@ -31,36 +32,60 @@ def test_safe_gated_summary_cutoff_replay():
     sums = torch.empty((heads, tokens // 128), device="cuda")
     valid = torch.empty_like(sums, dtype=torch.int32)
     offsets = torch.empty(2, device="cuda", dtype=torch.int32)
+    full_offsets = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
     buffers = (gate, q, k, dout, beta, sums, valid, offsets)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     compiled = build_cutoff(*buffers, stream=stream.cuda_stream)
 
+    def adjoint(cu):
+        return kimi_delta_attention_summary_bwd(
+            q,
+            k,
+            gate,
+            beta,
+            dout,
+            cu,
+            safe_gate=True,
+            gate_lower_bound=-5.0,
+            use_qk_l2norm_in_kernel=True,
+            use_beta_sigmoid_in_kernel=True,
+            plan_name="kda_summary_frost",
+        )
+
     def launch():
         run_cutoff(compiled, *buffers, stream=stream.cuda_stream)
+        return adjoint(offsets)
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.stream(stream):
         launch()
         with torch.cuda.graph(graph, stream=stream):
-            launch()
+            captured = launch()
 
-        def replay(expected):
+        def replay(expected, *, check_adjoint=True):
             offsets.fill_(-1)
             graph.replay()
             wanted = torch.tensor([0, expected], device=offsets.device, dtype=offsets.dtype)
             assert_bitwise(snapshot({"offsets": offsets}), {"offsets": wanted}, "KDA cutoff")
+            if check_adjoint:
+                reference = adjoint(full_offsets)
+                if expected == tokens:
+                    assert_bitwise(snapshot({"state": captured}), snapshot({"state": reference}), "full KDA adjoint")
+                else:
+                    torch.testing.assert_close(captured, reference, atol=1e-7, rtol=1e-5)
+                return snapshot({"state": captured})
 
         contract = 4.95 / (1.0 + math.exp(3.5))
         strong_cut = math.ceil(32.0 / (128 * contract)) * 128
-        replay(strong_cut)
+        first = replay(strong_cut)
         gate.fill_(-12.0)
         replay(tokens)
         gate.fill_(-3.5)
         dout[-1, -1, -1] = float("nan")
-        replay(tokens)
+        replay(tokens, check_adjoint=False)
         dout[-1, -1, -1] = 0.5
-        replay(strong_cut)
+        assert_bitwise(replay(strong_cut), first, "restored KDA adjoint")
 
 
 def test_forward_state_arena_policy():

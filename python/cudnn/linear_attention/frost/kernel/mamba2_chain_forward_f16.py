@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
 #
 # This kernel is derived from cuDNN, NVIDIA Corporation.
 #
@@ -410,6 +411,7 @@ def build_chain_forward(
     tail_enable=None,
     fold_buffers=(None,) * 4,
     compile_host=None,
+    private_piece_states=False,
 ):
     """Compile (cached per static config) the chain forward launch over the buffers of one plan; ``pieces``,
     ``heads_out`` and ``num_seqs`` are launch arguments."""
@@ -419,7 +421,8 @@ def build_chain_forward(
     has_seed = seed is not None
     seed_name = dtype_name(seed.dtype) if has_seed else "float32"
     fold_local_carry = (
-        io_dtype == cutlass.BFloat16
+        private_piece_states  # The fused path uses the piece-entry state buffer for carry bounds.
+        and io_dtype == cutlass.BFloat16
         and int(num_seqs) == 1
         and q.shape[0] >= 4096
         and DK == 128

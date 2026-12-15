@@ -612,6 +612,7 @@ class CompiledMamba2:
                 checkpoint_every_n_tokens=checkpoint,
                 checkpoint_after_block=self.checkpoint_after_block,
                 chain_rows=self.chain_rows,
+                private_piece_states=not self.output_piece_states,
                 device=self.device,
                 num_sm=self.num_sm,
                 stream=stream,

@@ -41,7 +41,10 @@ def launch_fold(
     )
     matrices = cute.make_tensor(
         state_m.iterator,
-        cute.make_layout((WIDTH, WIDTH, heads, state_m.shape[0]), stride=(WIDTH, 1, WIDTH * WIDTH, heads * WIDTH * WIDTH)),
+        cute.make_layout(
+            (WIDTH, WIDTH, heads, state_m.shape[0]),
+            stride=(cute.assume(state_m.stride[2], divby=8), 1, cute.assume(state_m.stride[1], divby=8), cute.assume(state_m.stride[0], divby=8)),
+        ),
     )
     shared_layout = cute.slice_(
         hopper_helpers.make_smem_layout_b(LayoutEnum.ROW_MAJOR, (ROWS, WIDTH, WIDTH), cutlass.BFloat16, 2),
