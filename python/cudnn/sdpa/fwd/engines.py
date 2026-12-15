@@ -3137,6 +3137,33 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
     elif "bshd" in capabilities.layouts and not facts.bshd_layout:
         return "Q/K/V/O must be BSHD-physical (stride order 3,1,2,0)"
 
+    if facts.has_paged_kv and capabilities.sm_lo in (90, 100, 107, 120):
+        # The binder's own pool predicate (the native THD binder's under THD queries), so a pool the prepared launch
+        # cannot bind is declined here rather than at execute.
+        from cudnn.graph_types import storage_geometry, storage_slot_bytes
+        from cudnn.sdpa.fwd.config_sm100 import native_thd_pool_strides_ok, paged_pool_layout
+
+        for role in ("k", "v"):
+            tensor = getattr(facts, role + "_t")
+            if tensor is None or not hasattr(tensor, "get_dim"):
+                continue  # pure-fact probes omit the descriptor or carry only its strides
+            geometry = storage_geometry(tensor.get_dim(), tensor.get_stride(), tensor.get_data_type())
+            width = storage_slot_bytes(tensor.get_data_type())
+            why = None
+            if geometry is None or width is None or len(geometry[0]) != 4:
+                why = f"a page pool is a 4-D (n_pages, H_kv, page_size, D) tensor; got {tuple(tensor.get_dim())}"
+            elif facts.thd:
+                if not native_thd_pool_strides_ok(*geometry, width):
+                    why = f"page-pool strides must nest with the page axis outermost and be 16-byte aligned; got {geometry[0]} / {geometry[1]}"
+            else:
+                shape, strides = geometry
+                try:
+                    paged_pool_layout(shape, strides, width, strides[1] > strides[2], shape[1], shape[2], shape[3])
+                except ValueError as error:
+                    why = str(error)
+            if why is not None:
+                return f"{role}: {why}"
+
     if not facts.thd and capabilities.sm_lo in (90, 100, 107, 120):
         from cudnn.graph_types import storage_geometry, storage_slot_bytes
 
