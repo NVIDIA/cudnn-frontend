@@ -236,6 +236,7 @@ _FILLED_AT_BUILD = frozenset(
     "q_strides o_strides k_strides v_strides lse_strides lse_ext scale_softmax_log2 scale_softmax thd_max_sq n_thd_units n_splits split_rows split_sm_count seq_q_lens_addr thd_lens_form thd_origin_ptrs thd_origin_caps o_partial_ptr "
     "block_table_ptr block_table_v_ptr table_strides table_v_strides n_pages gate_ptr gate_strides ragged_q_addr ragged_q_div "
     "score_max_ptr score_sum_exp_ptr score_max_strides score_sum_exp_strides "
+    "final_o_ptr final_lse_ptr final_o_strides final_lse_strides "
     # The bias / kv_mask slots of the sm107 f16 d128-file host (dense-only arms; a THD plan never requests them).
     "bias_ptr bias_strides bias_extents kv_mask_ptr kv_mask_batch_stride inv_scale_softmax o_scale "
     "sf_k_ptr sf_v_ptr sf_k_strides sf_v_strides".split()
@@ -425,6 +426,11 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
     put("score_sum_exp_ptr", None)
     put("score_max_strides", (0, 0, 0))
     put("score_sum_exp_strides", (0, 0, 0))
+    # In-launch split reduction: the THD form declines it, so the slots stay null.
+    put("final_o_ptr", None)
+    put("final_lse_ptr", None)
+    put("final_o_strides", (0, 0, 0))
+    put("final_lse_strides", (0, 0, 0))
     # Bias / kv_mask: dense-only slots of the same host; a THD build never binds them (the config factory declines).
     put("bias_ptr", None)
     put("bias_strides", (0, 0, 0))
@@ -714,25 +720,63 @@ class KvBlockScales:
     ``(sf_k_ptr, sf_k_strides, sf_v_ptr, sf_v_strides)`` for the native dense binder. Strides are the kernel's
     (batch-or-page, seq-or-row, head) elements; the last axis is unit-stride or extent 1 (checked by the engine row)."""
 
-    __slots__ = ("_uids", "_index", "_strides", "_spans", "_names")
+    __slots__ = ("_uids", "_index", "_strides", "_spans", "_names", "_ragged", "_kv_index")
 
-    def __init__(self, sf_k, sf_v, per_key: bool = False):
+    def __init__(self, sf_k, sf_v, per_key: bool = False, kv=None):
         self._uids = (sf_k.get_uid(), sf_v.get_uid())
         self._names = ("descale_k", "descale_v") if per_key else ("block_descale_k", "block_descale_v")
         itemsize = 4 if per_key else 1
         self._strides, self._spans = [], []
-        for t in (sf_k, sf_v):
-            dims, st = [int(d) for d in t.get_dim()], [int(x) for x in t.get_stride()]
+        # Ragged per-key scales sit at K's / V's token origins, so no declared span bounds them. Each is instead held to
+        # the token capacity of its K / V buffer (``kv``: the FP8 K and V, one byte per element), measured per call on
+        # the geometry the native THD binder addresses: every key row inside K / V then has its scale inside the scale
+        # buffer. K / V must bind at their declared token stride: the scale rows follow the declared token units.
+        # Per side: ((token stride, row elements) of the scale, (uid, declared token stride) of K / V), or None.
+        self._ragged = []
+        for t, x in zip((sf_k, sf_v), kv or (None, None)):
+            dims, st = [int(d) for d in t.get_dim()], [int(v) for v in t.get_stride()]
             self._strides.append((st[0], st[2], st[1]))
-            self._spans.append(itemsize * (1 + sum((d - 1) * x for d, x in zip(dims, st))))
+            ragged = getattr(t, "ragged_offset", None) is not None
+            self._spans.append(0 if ragged else itemsize * (1 + sum((d - 1) * v for d, v in zip(dims, st))))
+            if ragged:
+                if x is None:
+                    raise ValueError("cudnn.sdpa: ragged per-key scales need their K / V tensors")
+                self._ragged.append(((st[2], (dims[1] - 1) * st[1] + 1), (x.get_uid(), int(x.get_stride()[2]))))
+            else:
+                self._ragged.append(None)
         self._index = None
+        self._kv_index = None
 
     def prepare(self, index_of) -> None:
         self._index = tuple(index_of(u) for u in self._uids)
+        self._kv_index = tuple(None if r is None else index_of(r[1][0]) for r in self._ragged)
+
+    @staticmethod
+    def _tokens(n_elems: int, ts: int, row: int) -> int:
+        return 0 if n_elems < row else (n_elems - row) // ts + 1
+
+    @classmethod
+    def _bound_tokens(cls, native, i: int, n_elems: int, declared_ts: int, name: str) -> int:
+        """K / V tokens as the native THD binder counts them, on the bound buffer's (T, H, D) / (B-or-1, H, S, D)
+        geometry. Past one token its token stride must be the declared one: the binder addresses the buffer's rows by
+        the bound stride (whatever the shape, e.g. (B, H, 1, D)), the scales by the declared one."""
+        shape, st = [int(v) for v in native.shape(i)], [int(v) for v in native.stride(i)]
+        if 0 in shape:
+            return 0
+        if len(shape) not in (3, 4):
+            raise ValueError(f"cudnn.sdpa: ragged {name}'s K / V must be (T, H, D) or (B, H, S, D)")
+        ts, hs, h, d = (st[2], st[1], shape[1], shape[3]) if len(shape) == 4 else (st[0], st[1], shape[1], shape[2])
+        row = (h - 1) * hs + d
+        if hs < d or ts < row:
+            raise ValueError(f"cudnn.sdpa: ragged {name}'s K / V token stride must cover its heads")
+        tokens = cls._tokens(n_elems, ts, row)
+        if ts != declared_ts and tokens > 1:
+            raise ValueError(f"cudnn.sdpa: ragged {name}'s K / V bind at token stride {ts}; the graph declares {declared_ts}")
+        return tokens
 
     def read(self, pack) -> tuple:
         out = []
-        for name, i, strides, span in zip(self._names, self._index, self._strides, self._spans):
+        for name, i, strides, span, ragged, kv_i in zip(self._names, self._index, self._strides, self._spans, self._ragged, self._kv_index):
             ptr = pack.native.pointer(i)
             kind, _ = pack.observed_device(i)
             if not ptr or kind == 1:
@@ -740,6 +784,14 @@ class KvBlockScales:
             have = pack.observed_bytes(i)
             if 0 <= have < span:
                 raise ValueError(f"cudnn.sdpa: {name} spans {have} bytes; its declared geometry needs {span}")
+            if ragged is not None:
+                (ts, row), (_, kv_ts) = ragged
+                kv_have = pack.observed_bytes(kv_i)
+                if have < 0 or kv_have < 0:
+                    raise ValueError(f"cudnn.sdpa: ragged {name} and its K / V need sized buffers, not bare addresses")
+                tokens, kv_tokens = self._tokens(have // 4, ts, row), self._bound_tokens(pack.native, kv_i, kv_have, kv_ts, name)
+                if tokens < kv_tokens:
+                    raise ValueError(f"cudnn.sdpa: ragged {name} holds {tokens} tokens; its K / V buffer holds {kv_tokens}")
             out += [ptr, strides]
         return tuple(out)
 
@@ -1260,6 +1312,8 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
                 has_o_scale=bool(getattr(api, "o_scale", False)),
                 # The plan's programmatic-dependent-launch form reaches the fixup as it reaches the combine.
                 use_pdl=bool(getattr(api, "use_pdl", False)),
+                fixup_ctas=s.b * s.qh * s.s_q_max,
+                max_splits=s.split,
             )
             s.combine_o_scale = True  # the fixup frame ends with o_scale (None unless compiled in)
             fn = positional_entry(owner)
@@ -1283,7 +1337,7 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
                 has_scale_o_input=not (s.quant is not None and s.quant.sf_sizes),
                 gate=gate_in_combine,
                 dtype_gate=({"bfloat16": "bf16", "float16": "f16"}[gate_dtype] if gate_in_combine else None),
-                # The plan's programmatic-dependent-launch form reaches the combine too (the dense half entries; a split tile
+                # The plan's programmatic-dependent-launch form reaches the combine too (the sink-free dense entries; a split tile
                 # compiled with its griddepcontrol sites releases this pass early, and this pass waits before its first read).
                 **({"use_pdl": True} if getattr(api, "use_pdl", False) else {}),
                 decode_grid=decode_grid,

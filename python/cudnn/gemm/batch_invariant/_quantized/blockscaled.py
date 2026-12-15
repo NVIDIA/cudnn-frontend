@@ -22,6 +22,7 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.tensor_utils import LayoutEnum
 
+from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 
 from .._formats import SF_ATOM_KBLOCKS, SF_ATOM_ROWS, SF_VEC
 from .._knobs import BREUSE_FMTS, Knobs
@@ -1112,7 +1113,7 @@ class BlockScaledGemm:
             cta_layout_vmnk=cluster_layout_vmnk,
             defer_sync=True,
         )
-        tmem_alloc_barrier = pipeline.NamedBarrier(barrier_id=BAR_TMEM_ALLOC, num_threads=THREADS)
+        tmem_alloc_barrier = pipeline.NamedBarrier(barrier_id=BAR_TMEM_ALLOC, num_threads=32 * (len(EPILOGUE_WARPS) + 1))
         tmem = cutlass.memory.TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=tmem_alloc_barrier,
@@ -1232,8 +1233,9 @@ class BlockScaledGemm:
         tile_sched = TileScheduler.create(tile_sched_params, sched_bidx, sched_grid)
         pipeline_init_wait(cluster_shape_mn=sync_shape)
         tmem.allocate(st.num_tmem_alloc_cols)
-        tmem.wait_for_alloc()
-        tmem_ptr = tmem.retrieve_ptr(ACC_DTYPE)
+        # Only MMA and epilogue warps consume TMEM. The TMA warp can start its first transfer during allocation.
+        if warp_idx < TMA_WARP:
+            named_barrier_sync_unaligned(BAR_TMEM_ALLOC, tmem_alloc_barrier.num_threads)
 
         # --- roles
         if warp_idx == TMA_WARP:
@@ -1265,6 +1267,7 @@ class BlockScaledGemm:
                 # every load issued: the next grid's prologue may start
                 cute.arch.griddepcontrol_launch_dependents()
         if warp_idx == MMA_WARP:
+            tmem_ptr = tmem.retrieve_ptr(ACC_DTYPE)
             tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
             tCtSFA = cute.make_tensor(
                 cute.recast_ptr(tmem_ptr + st.num_acc_tmem_cols, dtype=st.sf_dtype),
@@ -1306,6 +1309,7 @@ class BlockScaledGemm:
             swizzle=c_smem_layout_staged.inner,
         )
         if warp_idx < MMA_WARP:
+            tmem_ptr = tmem.retrieve_ptr(ACC_DTYPE)
             tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
             if cutlass.const_expr(C > 1):
                 cluster_epilogue_loop(
@@ -1346,12 +1350,12 @@ class BlockScaledGemm:
 
         cute.arch.sync_threads()
         tmem.relinquish_alloc_permit()
-        tmem.free(tmem_ptr)
+        tmem.free(tmem.retrieve_ptr(ACC_DTYPE))
         if cutlass.const_expr(C > 1):
             cute.arch.cluster_arrive()  # no CTA leaves while a peer may still address its smem
             cute.arch.cluster_wait()
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 class ScaledBlockScaledGemm(BlockScaledGemm):

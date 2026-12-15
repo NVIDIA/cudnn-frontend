@@ -20,7 +20,7 @@ the launches is `prepared_host.py` beside it.
 
 ## The chain
 
-Three launches serve every graph:
+Three launches serve every graph, five when the query-head group is split:
 
 1. the row delta `sum_d O * dO`, which also zeroes the fp32 dQ accumulator, the turn counters and the
    key-tile tickets (shared with the SM100 chain);
@@ -40,15 +40,25 @@ Three launches serve every graph:
    shared-memory budget. At `(D_QK, D_V) = (256, 256)` every key tile becomes two work items, one per 128-column
    head-dim half: each recomputes `S^T` and `dP^T` over the whole head and owns its half's columns of dK, dV and dQ, so
    its accumulators match D128's. The halves add into disjoint dQ columns and keep separate turn counters and tickets,
-   so the deterministic order holds per half;
-3. the **dQ cast** from the fp32 accumulator to the output type.
+   so the deterministic order holds per half.
+
+   **Split query-head group (default request only).** A GQA grid of `B * H_kv * ceil(S_kv / 128)` CTAs (twice that
+   at D256) can leave most of the SMs idle when `H_kv` is small. A default request then splits every key tile's group
+   of `H_q / H_kv` query heads across `splits` CTAs: a divisor of the ratio, picked by a greedy schedule of the grid
+   (`d128_contract.relay_group_splits`) and only when it is predicted to save at least 10%. Each CTA walks its share of
+   the heads and stores fp32 dK and dV partials in its own plane instead of the outputs. The split follows the batch
+   count and sets the dK / dV summation order, so a deterministic request never splits. The ticket hands out key tiles
+   key-tile-major, so a query head's key tiles are still claimed in index order;
+3. the **dQ cast** from the fp32 accumulator to the output type;
+4. with a split group, one **fold** each for dK and dV that sums the partial planes in plane order and converts.
 
 With `use_deterministic_algorithm=True` every reduction has a fixed summation order, so repeated executions
 return identical bits. The default request adds each step's dQ as soon as it is staged, without the turn wait, as the
 backend's default does: dK and dV still repeat bitwise (each key tile owns its rows), dQ's last bits may vary between
 runs. The workspace holds the
 fp32 dQ accumulator and the fp32 delta rows over the 128-row-rounded `S_q`, then one int32 turn counter
-per (batch, query head, 64-row query tile) and one ticket per (batch, query head), both doubled at D256 (one set per half)
+per (batch, query head, 64-row query tile) and one ticket per (batch, query head), both doubled at D256 (one set per half),
+and with a split group the fp32 dK and dV partial planes, `(B * splits, S_kv rounded to 128, H_kv, D)` each
 (`d128_contract.relay_workspace_layout`); always query the plan's size. Repeatability and batch
 invariance are recorded in `docs/operations/determinism.md`.
 
@@ -59,7 +69,7 @@ invariance are recorded in `docs/operations/determinism.md`.
   16-byte outer pitches, so TransformerEngine's packed `bs3hd`, `sb3hd` and `bs2hd` views bind as they are (gradients
   may interleave in one buffer); contiguous FP32 `Stats` of shape `(B, H_q, S_q, 1)`;
 * `(D_QK, D_V)` in {(64, 64), (128, 128), (192, 128), (256, 256)}; BF16 or FP16 throughout;
-* MHA, or GQA / MQA with an integral head ratio (the kernel walks the group's query heads);
+* MHA, or GQA / MQA with an integral head ratio (a CTA walks the group's query heads, or its share of them when the group is split);
 * positive sequence lengths with unmasked or top-left causal attention, or bottom-right causal attention when `S_q <= S_kv`. For bottom-right alignment query `i` sees keys through `i + S_kv - S_q`, including partial tiles;
 * batch and query-head counts of at most 65535;
 * any finite `attn_scale`, zero and negative included, declared on the graph or as a pass-by-value FP32

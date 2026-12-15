@@ -1,0 +1,97 @@
+{
+  "inputs": {
+    "beta": {
+      "dtype": "torch.bfloat16",
+      "sha256": "4f5d6a02c70c5e35952955744e996b45aef97caa0021933947108be64a0af069",
+      "shape": [
+        1,
+        130,
+        12
+      ]
+    },
+    "cu": {
+      "dtype": "torch.int64",
+      "sha256": "07967194d05b670e1c805b061061c545ee469bbaf6d4bae90927af6309364a76",
+      "shape": [
+        7
+      ]
+    },
+    "g": {
+      "dtype": "torch.bfloat16",
+      "sha256": "d35a6657269fe5e84ae694a3503adea5424939084498d816f7ef191137fa4f0a",
+      "shape": [
+        1,
+        130,
+        12,
+        128
+      ]
+    },
+    "k": {
+      "dtype": "torch.bfloat16",
+      "sha256": "0481318ca4c20389590a4097b54785ad5a65afa0f4b5349bc1e3317d3bc7ab6d",
+      "shape": [
+        1,
+        130,
+        12,
+        128
+      ]
+    },
+    "q": {
+      "dtype": "torch.bfloat16",
+      "sha256": "bbc525ddf5403adfa36f51ebe5560e92353a7a63553b6aefdec0207c0fc87798",
+      "shape": [
+        1,
+        130,
+        12,
+        128
+      ]
+    },
+    "v": {
+      "dtype": "torch.bfloat16",
+      "sha256": "bb09bb2335df4318bcc5b5287b8b35c81af033f5e4483c027b8051ff5ce6116d",
+      "shape": [
+        1,
+        130,
+        12,
+        128
+      ]
+    }
+  },
+  "outputs": {
+    "output": {
+      "dtype": "torch.bfloat16",
+      "sha256": "81d730aaf0202e959bfbb497feab6a0c7c44b79b36ad09b745ebed8f922a7632",
+      "shape": [
+        1,
+        130,
+        12,
+        128
+      ]
+    },
+    "state_checkpoints": {
+      "dtype": "torch.float32",
+      "sha256": "2efca935afada67cca04c19a172d95efe3cc544b105c8c1cf466c75f69692db7",
+      "shape": [
+        11,
+        12,
+        128,
+        128
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.2",
+    "cuda_driver": 13030,
+    "cudnn": 92600,
+    "cutlass": "4.8.1",
+    "gpu": "NVIDIA Graphics Device",
+    "sm": [
+      10,
+      0
+    ],
+    "sm_count": 148,
+    "torch": "2.15.0+cu132",
+    "tvm_ffi": "0.1.16"
+  },
+  "schema": 1
+}
