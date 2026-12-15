@@ -1,0 +1,106 @@
+{
+  "inputs": {
+    "counts": {
+      "dtype": "torch.int32",
+      "sha256": "3ab08a603e5154038300648766bc9bfec0beb9ff127e7941b05708256b046fb1",
+      "shape": [
+        3,
+        2,
+        8
+      ]
+    },
+    "do": {
+      "dtype": "torch.bfloat16",
+      "sha256": "bc0779d939ab6de882a82bdbb14f9cbd32b5cf57d29d279bdaf7e1f829cf5ce0",
+      "shape": [
+        3,
+        2,
+        512,
+        128
+      ]
+    },
+    "idx": {
+      "dtype": "torch.int32",
+      "sha256": "b5e2336e129601b7f349f7a4b113192131a2783449763afe4c6329bab4057af6",
+      "shape": [
+        3,
+        2,
+        8,
+        4
+      ]
+    },
+    "k": {
+      "dtype": "torch.bfloat16",
+      "sha256": "dc1d40ae44f166d5b54aa63a8a7fa2d1b06952cd7e871a62323903ef3329c7d5",
+      "shape": [
+        3,
+        2,
+        512,
+        128
+      ]
+    },
+    "q": {
+      "dtype": "torch.bfloat16",
+      "sha256": "96963e026180701594aa66b0f2adaf93bd93b8ec64ac5f682746c819ebaa3cdf",
+      "shape": [
+        3,
+        2,
+        512,
+        128
+      ]
+    },
+    "sizes": {
+      "dtype": "torch.int32",
+      "sha256": "e030cea42b18663607d3c62ba86522786a2635caaa9c120d57806dbe16ac6801",
+      "shape": [
+        8
+      ]
+    },
+    "v": {
+      "dtype": "torch.bfloat16",
+      "sha256": "a92509faf588726515dc3d47a56422b9e77cced72b5f670534ee4d629273e0b3",
+      "shape": [
+        3,
+        2,
+        512,
+        128
+      ]
+    }
+  },
+  "outputs": {
+    "lse": {
+      "dtype": "torch.float32",
+      "sha256": "3a42fb2c788fc4fe0bb562c2adc9f899988fe5798f8e0707dfe5b269aa5a58c1",
+      "shape": [
+        3,
+        2,
+        512
+      ]
+    },
+    "o": {
+      "dtype": "torch.bfloat16",
+      "sha256": "997fc566bc35584670b99e66f00a1551a2f9e6a28eff1564479dd1d1976e3aff",
+      "shape": [
+        3,
+        2,
+        512,
+        128
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.0",
+    "cuda_driver": 13010,
+    "cudnn": 92400,
+    "cutlass": "4.8.0",
+    "gpu": "NVIDIA GeForce RTX 5070 Laptop GPU",
+    "sm": [
+      12,
+      0
+    ],
+    "sm_count": 36,
+    "torch": "2.14.1+cu130",
+    "tvm_ffi": "0.1.16"
+  },
+  "schema": 1
+}
