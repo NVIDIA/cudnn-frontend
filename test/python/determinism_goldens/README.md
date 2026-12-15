@@ -4,6 +4,24 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM100/SM103 D128 MXFP8 backward, runtime attn_scale (2026-12-15 PT)
+
+`sdpa_bwd_sm100_d128_mxfp8` (20637) now takes a pass-by-value FP32 `attn_scale` as a launch argument of its prep, dK/dV
+and dQ kernels. `sdpa/frost/test_sdpa_bwd_mxfp8_sm100_d128.py::test_runtime_attn_scale_matches_the_constant_plan` builds
+one runtime plan (B=1, H_q=8, H_kv=2, S=1000, a tail build, amax requested, unmasked and causal) and executes it at
+1/sqrt(128), 0.5, 2^-6 and 1/sqrt(128) again. At each scale its dQ, dK, dV and amax bytes equal those of the plan built
+with that constant, and the returning scale repeats its earlier bytes. 0, -0.125, 2^13 and inf are refused at execute with
+a `ValueError` naming `attn_scale`. The constant path is unchanged: the row's four golden cases were recorded with the
+parent revision and checked with this one on the same GPU and runtime (the checked-in goldens are keyed to another runtime).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B200 (cc 10.0) | torch 2.14.1+cu130, cuDNN 9.30.0.26, CuTe DSL 4.8.1 | `CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS=<parent-recorded> pytest -m L0 sdpa/frost/test_sdpa_bwd_mxfp8_sm100_d128.py sdpa/frost/test_sdpa_bwd_mxfp8_sm100_d128_eligibility.py` | 95 passed (4 goldens from the parent: 4 passed) |
+| B300 (cc 10.3) | torch 2.14.1+cu130, cuDNN 9.30.0.26, CuTe DSL 4.8.1 | same | 95 passed (4 goldens from the parent: 4 passed) |
+
+Not covered: batch invariance under a runtime scale (the batch comparisons run with a constant scale), and runtimes other
+than the two above.
+
 ### SDPA backward with a runtime (pass-by-value) attn_scale (2026-12-14 PT)
 
 `sdpa/frost/test_sdpa_bwd_dsl_sm120.py::test_sdpa_bwd_dsl_sm120_runtime_scale_matches_static` runs the deterministic fused
