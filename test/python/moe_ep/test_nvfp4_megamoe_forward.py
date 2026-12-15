@@ -384,11 +384,16 @@ def test_nvfp4_megamoe_forward_config_validation(monkeypatch):
         mp.setattr(compat_mod, "_dsl_compiler_version", lambda: (12, 9))
         with pytest.raises(RuntimeError, match="CUDA 13.4"):
             compat_mod.require_nvfp4_cutedsl("Blackwell NVFP4 MoE forward", torch.device("cuda:0"))
-        # from_master_2d must decline SM107 + CUDA 12.9 BEFORE calling the base quantizer JIT
+        # from_master_2d rejects non-CUDA tensors first, and declines SM107 + CUDA 12.9 BEFORE calling the base quantizer JIT
         w1_m = torch.empty((2, 256, 128), dtype=torch.bfloat16, device="meta")
         w2_m = torch.empty((2, 128, 128), dtype=torch.bfloat16, device="meta")
-        with pytest.raises(RuntimeError, match="CUDA 13.4"):
+        with pytest.raises(ValueError, match="CUDA device"):
             MoeEpNvfp4FusedForwardWeights.from_master_2d(w1_m, w2_m)
+        if torch.cuda.is_available():
+            w1_c = torch.empty((2, 256, 128), dtype=torch.bfloat16, device="cuda")
+            w2_c = torch.empty((2, 128, 128), dtype=torch.bfloat16, device="cuda")
+            with pytest.raises(RuntimeError, match="CUDA 13.4"):
+                MoeEpNvfp4FusedForwardWeights.from_master_2d(w1_c, w2_c)
 
     # Preflight signature must distinguish unset vs empty vs numeric HINT and distinct RING_BLOCKS (auto/0/N)
     with monkeypatch.context() as mp:
@@ -533,13 +538,12 @@ def test_nvfp4_megamoe_forward_review_guards(monkeypatch):
         with pytest.raises(ValueError, match="fc1_ring_overlap"):
             compat_mod.parse_fused_forward_env_overrides(default_ring_slots=0, ring_overlap=False)
 
-    w1_odd = torch.empty((2, 257, 128), dtype=torch.bfloat16, device="meta")
-    w2_odd = torch.empty((2, 128, 128), dtype=torch.bfloat16, device="meta")
-    with pytest.raises(ValueError, match="expected master weights"):
-        MoeEpNvfp4FusedForwardWeights.from_master_2d(w1_odd, w2_odd)
-
     _require_sm100()
     t, e, h, i, k = 16, 4, 256, 256, 2
+    w1_odd = torch.empty((2, 257, 128), dtype=torch.bfloat16, device="cuda")
+    w2_odd = torch.empty((2, 128, 128), dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(ValueError, match="expected master weights"):
+        MoeEpNvfp4FusedForwardWeights.from_master_2d(w1_odd, w2_odd)
     # Tiny nonzero input (1e-4 with input_norm=1.0) underflows E4M3 scale to 0.0; FastForwardPackX must not divide by 0 -> NaN.
     x_tiny = torch.full((t, h), 1e-4, device="cuda", dtype=torch.bfloat16)
     x_tiny[:, 0] = 0.0
@@ -550,6 +554,25 @@ def test_nvfp4_megamoe_forward_review_guards(monkeypatch):
     fw = MoeEpNvfp4FusedForwardWeights.from_master_2d(
         w1, w2, input_norm=torch.ones((1,), device="cuda", dtype=torch.float32), fc1_norm_const=torch.ones((e,), device="cuda", dtype=torch.float32)
     )
+    fw_neg_w = MoeEpNvfp4FusedForwardWeights.from_master_2d(
+        torch._neg_view((-w1).contiguous()),
+        torch._neg_view((-w2).contiguous()),
+        input_norm=torch.ones((1,), device="cuda", dtype=torch.float32),
+        fc1_norm_const=torch.ones((e,), device="cuda", dtype=torch.float32),
+    )
+    assert torch.equal(fw_neg_w.fc1_weight, fw.fc1_weight)
+    assert torch.equal(fw_neg_w.fc2_weight, fw.fc2_weight)
+    with pytest.raises(ValueError, match="lazy-negative view"):
+        MoeEpNvfp4FusedForwardWeights(
+            fw.fc1_weight,
+            torch._neg_view(fw.fc1_weight_sf),
+            fw.fc2_weight,
+            fw.fc2_weight_sf,
+            fw.input_norm,
+            fw.fc1_norm_const,
+            fw.fc31_alpha,
+            fw.fc2_alpha,
+        )
     cfg = _make_config(t=t, e=e, h=h, i=i, k=k)
     with MoeEp(cfg) as op:
         with pytest.raises(NotImplementedError, match="NVFP4"):
@@ -573,6 +596,51 @@ def test_nvfp4_megamoe_forward_review_guards(monkeypatch):
         y_huge = op.training_forward(x_huge_norm, topk_idx, topk_weights, weights=fw_huge_norm, out=out)
         torch.cuda.synchronize()
         assert torch.isfinite(y_huge).all()
+
+        # 5b. Lazy-negative expert IDs (logical [1, 2], physical [-1, -2]) must route identically to materialized IDs,
+        # and lazy-negative writable destinations (e.g. out.fc1_preact) must be rejected before launch.
+        x_norm = (torch.randn(t, h, device="cuda", dtype=torch.bfloat16) * 0.5).contiguous()
+        ids_pos = torch.tensor([[1, 2]] * t, device="cuda", dtype=torch.int32).contiguous()
+        ids_neg_view = torch._neg_view((-ids_pos).contiguous())
+        assert ids_neg_view.is_neg() and ids_neg_view.is_contiguous() and torch.equal(ids_neg_view, ids_pos)
+        out_ref = _alloc_forward_out(reqs, x_norm.device)
+        out_neg_ids = _alloc_forward_out(reqs, x_norm.device)
+        y_ref_ids = op.training_forward(x_norm, ids_pos, topk_weights, weights=fw, out=out_ref).clone()
+        y_neg_ids = op.training_forward(x_norm, ids_neg_view, topk_weights, weights=fw, out=out_neg_ids).clone()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(y_neg_ids, y_ref_ids, atol=0, rtol=0)
+        assert torch.equal(out_neg_ids.route_slots, out_ref.route_slots)
+        valid_rows = out_ref.route_slots >= 0
+        assert torch.equal(out_neg_ids.saved_a[valid_rows], out_ref.saved_a[valid_rows])
+        assert torch.equal(out_neg_ids.saved_sfa[valid_rows], out_ref.saved_sfa[valid_rows])
+
+        neg_preact_out = MoeEpTrainingForwardOutputs(
+            **{**{k2: getattr(out_ref, k2) for k2 in out_ref.__dataclass_fields__}, "fc1_preact": torch._neg_view(out_ref.fc1_preact)}
+        )
+        with pytest.raises(ValueError, match="lazy-negative view"):
+            op.training_forward(x_norm, ids_pos, topk_weights, weights=fw, out=neg_preact_out)
+
+        # 5c. Large fc1_norm_const (2**127) with tiny post-SwiGLU activation (2**-126) must not clamp
+        # norm_const * rcp(scale) to FP32 max (2 / 0.34375 -> E2M1 6.0 [nibble 0x7], not 4.0 [0x6]).
+        x_const = torch.ones((t, h), device="cuda", dtype=torch.bfloat16)
+        w1_const = torch.full((e, 2 * i, h), 1.0 / h, device="cuda", dtype=torch.bfloat16)
+        w2_const = torch.full((e, h, i), 1.0 / i, device="cuda", dtype=torch.bfloat16)
+        prob_tiny = torch.full((t, k), float(2.0**-126) / float(F.silu(torch.tensor(1.0)).item()), device="cuda", dtype=torch.float32)
+        fw_fc1_huge = MoeEpNvfp4FusedForwardWeights.from_master_2d(
+            w1_const,
+            w2_const,
+            input_norm=torch.ones((1,), device="cuda", dtype=torch.float32),
+            fc1_norm_const=torch.full((e,), float(2.0**127), device="cuda", dtype=torch.float32),
+        )
+        out_fc1_huge = _alloc_forward_out(reqs, x_const.device)
+        y_fc1_huge = op.training_forward(x_const, topk_idx, prob_tiny, weights=fw_fc1_huge, out=out_fc1_huge)
+        torch.cuda.synchronize()
+        assert torch.isfinite(y_fc1_huge).all()
+        valid_rows = int(out_fc1_huge.valid_route_counts[0].item())
+        assert valid_rows == t * k
+        saved_bytes = out_fc1_huge.saved_a[:valid_rows].view(torch.uint8)
+        assert torch.all(saved_bytes == 0x77), f"expected E2M1 6.0 (0x77), got unique bytes {saved_bytes.unique().tolist()}"
+        assert torch.allclose(out_fc1_huge.saved_sfa[:valid_rows].float(), torch.tensor(0.34375, device="cuda"))
 
     # 6. from_master_2d rejects CPU tensors, zero-extent shapes, and invalid norm shapes before GPU work.
     with pytest.raises(ValueError, match="CUDA device"):

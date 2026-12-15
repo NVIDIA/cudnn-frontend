@@ -201,20 +201,32 @@ class QuantImpl:
             block = in_blocks[None, vec_block_idx]
             amax = self._amax_thread_fp32(block)
             if cutlass.const_expr(norm_const is not None):
-                sfc_fp32 = amax * rcp_limit * norm_const
+                split_norm = norm_const > cutlass.Float32(float.fromhex("0x1.FFFFFEP+118"))
+                sfc_fp32 = cutlass.select_(
+                    split_norm,
+                    (amax * cutlass.Float32(512.0)) * (norm_const * cutlass.Float32(1.0 / 512.0)) * rcp_limit,
+                    amax * rcp_limit * norm_const,
+                )
+                sfc_e4m3 = cute.math.min(sfc_fp32, cutlass.Float32(448.0)).to(cutlass.Float8E4M3FN)
+                sfc_rt = cutlass.Float32(sfc_e4m3)
+                eff_norm = cutlass.select_(split_norm, norm_const * cutlass.Float32(1.0 / 512.0), norm_const)
+                pre_scale = cutlass.select_(split_norm, cutlass.Float32(512.0), cutlass.Float32(1.0))
+                acc_scale = eff_norm * cute.arch.rcp_approx(sfc_rt)
             else:
                 sfc_fp32 = amax * rcp_limit
-            sfc_e4m3 = sfc_fp32.to(cutlass.Float8E4M3FN)
-            sfc_rt = cutlass.Float32(sfc_e4m3)
-            if cutlass.const_expr(norm_const is not None):
-                acc_scale = norm_const * cute.arch.rcp_approx(sfc_rt)
-            else:
+                sfc_e4m3 = cute.math.min(sfc_fp32, cutlass.Float32(448.0)).to(cutlass.Float8E4M3FN)
+                sfc_rt = cutlass.Float32(sfc_e4m3)
                 acc_scale = cute.arch.rcp_approx(sfc_rt)
             acc_scale = cute.arch.fmin(acc_scale, Fp32Max)
             mask = cute.arch.fmin(sfc_rt * cutlass.Float32(1e30), cutlass.Float32(1.0))
             acc_scale = acc_scale * mask
             sf_values.append(sfc_e4m3)
-            data_blocks.append(self._scale_to_data_ssa(block, acc_scale))
+            if cutlass.const_expr(norm_const is not None):
+                block_f32 = block.load().to(cutlass.Float32)
+                block_f32 = block_f32 * cute.full_like(block_f32, pre_scale, cutlass.Float32)
+                data_blocks.append((block_f32 * cute.full_like(block_f32, acc_scale, cutlass.Float32)).to(self.data_dtype))
+            else:
+                data_blocks.append(self._scale_to_data_ssa(block, acc_scale))
         self._store_packed_blocks(data, data_blocks)
         sf.store(self._values_to_ssa(sf_values, cutlass.Float8E4M3FN))
         return data, sf

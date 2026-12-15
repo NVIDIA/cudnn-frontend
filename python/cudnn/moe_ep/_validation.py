@@ -644,6 +644,8 @@ def _validate_named_buffers(
             raise ValueError(f"{qualified_name} dtype must be {dtype}, got {tensor.dtype}")
         if tensor.device != device:
             raise ValueError(f"{qualified_name} must be on {device}, got {tensor.device}")
+        if tensor.is_neg():
+            raise ValueError(f"{qualified_name} must not be a lazy-negative view")
         if tensor.data_ptr() % alignment:
             raise ValueError(f"{qualified_name} must be {alignment}-byte aligned")
         byte_start, byte_end = _tensor_byte_range(tensor)

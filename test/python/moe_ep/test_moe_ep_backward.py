@@ -2135,8 +2135,9 @@ def test_training_output_requirements_reject_missing_fields(phase, missing):
 
 @pytest.mark.L0
 def test_training_output_types_remain_optional_before_validation():
-    with pytest.raises(TypeError, match="fc1_preact"):
-        MoeEpTrainingForwardOutputs()
+    empty_forward = MoeEpTrainingForwardOutputs()
+    assert empty_forward.fc1_preact is None
+    assert empty_forward.output is None
     forward = MoeEpTrainingForwardOutputs(fc1_preact=torch.empty(1))
     backward = MoeEpTrainingBackwardOutputs()
     assert forward.output is None

@@ -116,18 +116,21 @@ class FastForwardPackX:
                 vals = cute.make_rmem_tensor((16,), cutlass.Float32)
                 vals.store(raw.load().to(cutlass.Float32))
                 amax = cute.math.abs(vals.load()).reduce(cute.ReductionOp.MAX, cutlass.Float32(0), 0)
-                scaled_max = encode * (amax * rcp6)
+                split_norm = encode > cutlass.Float32(NVFP4_INVERSE_SPLIT)
+                pre_scale = cutlass.select_(split_norm, cutlass.Float32(512.0), cutlass.Float32(1.0))
+                eff_enc = cutlass.select_(split_norm, encode * cutlass.Float32(1.0 / 512.0), encode)
+                scaled_max = cutlass.select_(
+                    split_norm,
+                    (amax * cutlass.Float32(512.0)) * (eff_enc * rcp6),
+                    encode * (amax * rcp6),
+                )
                 rounded = cute.math.min(scaled_max, cutlass.Float32(448)).to(cutlass.Float8E4M3FN)
                 scale = rounded.to(cutlass.Float32)
                 inv = cutlass.Float32(0)
                 if scale != cutlass.Float32(0):
-                    if encode > cutlass.Float32(NVFP4_INVERSE_SPLIT):
-                        vals.store(vals.load() * cutlass.Float32(512.0))
-                        inv = (encode * cutlass.Float32(1.0 / 512.0)) * cute.arch.rcp_approx(scale)
-                    else:
-                        inv = encode * cute.arch.rcp_approx(scale)
+                    inv = eff_enc * cute.arch.rcp_approx(scale)
                 packed = cute.make_rmem_tensor((16,), cutlass.Float4E2M1FN)
-                packed.store((vals.load() * inv).to(cutlass.Float4E2M1FN))
+                packed.store(((vals.load() * pre_scale) * inv).to(cutlass.Float4E2M1FN))
                 word = cute.recast_tensor(packed, cutlass.Int64)[0]
             data[job] = word
             wire_sf[cutlass.Int64(row) * self.sf_pitch + block] = rounded
@@ -1019,6 +1022,7 @@ class FusedForward:
         stream = cuda.CUstream(main.cuda_stream)
         n = x.shape[0]
         x = x.resolve_neg()
+        ids = ids.resolve_neg()
         prob = prob.resolve_neg()
         x_in = x if (x.is_contiguous() and x.data_ptr() % 16 == 0) else x.clone(memory_format=torch.contiguous_format)
         ids_in = ids if (ids.is_contiguous() and ids.data_ptr() % ids.element_size() == 0) else ids.clone(memory_format=torch.contiguous_format)

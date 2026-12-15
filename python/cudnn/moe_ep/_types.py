@@ -365,6 +365,8 @@ class MoeEpNvfp4ForwardWeights:
         experts, gateup, hidden = self.fc1.shape
         if gateup % 2 or self.fc2.shape != (experts, hidden, gateup // 2):
             raise ValueError("inconsistent FC1 and FC2 NVFP4 weight geometry")
+        if self.fc1.scale.is_neg() or self.fc2.scale.is_neg():
+            raise ValueError("NVFP4 weight scale tensors must not be lazy-negative views")
         for name in ("input_norm", "fc1_norm_const", "fc31_alpha", "fc2_alpha"):
             value = getattr(self, name)
             if value.dtype != torch.float32 or value.device != self.fc1.device or (value.numel() != 1 if name == "input_norm" else value.shape != (experts,)):
@@ -390,6 +392,8 @@ class MoeEpNvfp4ForwardWeights:
             sf_bytes = row_tiles * col_tiles * 512
             if sf.dtype not in (torch.uint8, torch.float8_e4m3fn) or sf.ndim != 2 or sf.shape[0] != experts or sf.shape[1] < sf_bytes:
                 raise ValueError(f"expected a flat E4M3 scale carrier per expert with at least {sf_bytes} bytes")
+            if sf.is_neg():
+                raise ValueError("NVFP4 weight scale tensors must not be lazy-negative views")
             raw = sf.view(torch.uint8)[:, :sf_bytes]
             logical = raw.reshape(experts, row_tiles, col_tiles, 32, 4, 4).permute(0, 1, 4, 3, 2, 5)
             logical = logical.reshape(experts, row_tiles * 128, col_tiles * 4)[:, :rows, :cols]
@@ -443,6 +447,8 @@ class MoeEpNvfp4FusedForwardWeights:
             ):
                 raise ValueError("invalid TRT-native NVFP4 matrix or scale geometry")
             for t in (payload, sf):
+                if t.is_neg():
+                    raise ValueError("TRT-native weight and scale banks must not be lazy-negative views")
                 if not t.is_contiguous() or t.device != self.fc1_weight.device or t.data_ptr() % 16:
                     raise ValueError("TRT-native weight and scale banks must be contiguous, colocated and 16-byte aligned")
         for name in ("input_norm", "fc1_norm_const", "fc31_alpha", "fc2_alpha"):
@@ -544,6 +550,8 @@ class MoeEpNvfp4FusedForwardWeights:
         a1_norm = torch.ones((e,), dtype=torch.float32, device=dev) if fc1_norm_const is None else fc1_norm_const.to(device=dev, dtype=torch.float32).reshape(e)
         enc1 = None if w1_norm_f is None else torch.tensor([w1_norm_f], dtype=torch.float32, device=dev)
         enc2 = None if w2_norm_f is None else torch.tensor([w2_norm_f], dtype=torch.float32, device=dev)
+        w1 = w1.resolve_neg()
+        w2 = w2.resolve_neg()
         q1 = nvfp4_weight_2d_quantize_forward(w1, enc1, return_transpose=False, swizzle_scales=True, gate_up_interleave=True)
         q2 = nvfp4_weight_2d_quantize_forward(w2, enc2, return_transpose=False, swizzle_scales=True, gate_up_interleave=False)
         fc31_alpha = (q1["decode_scale"] / in_norm).expand(e).contiguous().to(torch.float32)
