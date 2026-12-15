@@ -15,7 +15,7 @@ import pytest
 import torch
 
 import cudnn
-from frost_test_utils import _SM, requires_dsl, select_engine
+from frost_test_utils import _SM, offers_engine, requires_dsl, select_engine
 
 LENGTHS = (130, 67)  # ragged, off the 128-key tile
 HQ, HKV = 4, 2
@@ -152,10 +152,17 @@ def _dtype(buf):
 
 
 def _build(g, engine):
+    """Build the plan of row ``engine``: its ranked entry, or an explicit plan where the heuristics rank another row first."""
+    from cudnn.engines import manifest
+
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
-    select_engine(g, engine)
+    if offers_engine(g, engine):
+        select_engine(g, engine)
+    else:
+        g.create_execution_plan(next(e for e in manifest.engines_for(g) if e.name == engine).engine_id, {})
+        g.select_plan(g.get_execution_plan_count() - 1)
     g.check_support()
     g.build_plans()
     return torch.empty(max(g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
