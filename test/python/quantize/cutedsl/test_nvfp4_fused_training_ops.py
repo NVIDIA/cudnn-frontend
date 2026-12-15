@@ -495,8 +495,12 @@ def test_nvfp4_fused_ops_input_validation():
     w = torch.ones(32, device="cuda", dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="eps"):
         cudnn.ops.rmsnorm_rht_nvfp4_quantize_forward(x, w, eps=-1.0)
+    with pytest.raises(ValueError, match="eps"):
+        cudnn.ops.rmsnorm_rht_nvfp4_quantize_forward(x, w, eps=False)
     with pytest.raises(ValueError, match="clamp_limit"):
         cudnn.ops.swiglu_nvfp4_quantize_forward(torch.randn(32, 64, device="cuda", dtype=torch.bfloat16), clamp_limit=0.0)
+    with pytest.raises(ValueError, match="clamp_limit"):
+        cudnn.ops.swiglu_nvfp4_quantize_forward(torch.randn(32, 64, device="cuda", dtype=torch.bfloat16), clamp_limit=True)
     with pytest.raises(ValueError, match="clamp_limit"):
         cudnn.ops.swiglu_nvfp4_quantize_backward(
             torch.randn(32, 64, device="cuda", dtype=torch.bfloat16),
@@ -511,6 +515,16 @@ def test_nvfp4_fused_ops_input_validation():
     enc = torch.tensor([100.0], device="cuda", dtype=torch.float32)
     with pytest.raises(ValueError, match="beta1"):
         cudnn.ops.nvfp4_adamw_step_forward(wf, gf, mf, vf, enc, beta1=1.0)
+    with pytest.raises(ValueError, match="beta1"):
+        cudnn.ops.nvfp4_adamw_step_forward(wf, gf, mf, vf, enc, beta1=False)
+    with pytest.raises(ValueError, match="lr"):
+        cudnn.ops.nvfp4_adamw_step_forward(wf, gf, mf, vf, enc, lr=float("nan"))
+    with pytest.raises(ValueError, match="lr"):
+        cudnn.ops.nvfp4_adamw_step_forward(wf, gf, mf, vf, enc, lr=True)
+    with pytest.raises(ValueError, match="weight_decay"):
+        cudnn.ops.nvfp4_adamw_step_forward(wf, gf, mf, vf, enc, lr=0.0, weight_decay=float("inf"))
+    with pytest.raises(ValueError, match="grad_scale"):
+        cudnn.ops.nvfp4_adamw_step_forward(wf, gf, mf, vf, enc, grad_scale=float("inf"))
 
     # Aliasing out_amax=encode_scale must be rejected BEFORE zeroing encode_scale
     with pytest.raises(ValueError, match="alias or overlap"):
