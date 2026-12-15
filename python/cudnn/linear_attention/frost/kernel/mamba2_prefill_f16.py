@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
 #
 # This kernel is derived from cuDNN, NVIDIA Corporation.
 #
@@ -252,6 +253,9 @@ def scheduler_publish_next(cfg, bars, sScheduler, mScheduler, scheduler_state, n
     """TMA-LDG-warp side: pull the next tile off the global ticket, publish it.  Level plan: the slot holds the ticket
     itself, and a row that continues a cut tile is held back (``level_hold``) in front of the arrive that releases the
     consumers."""
+    if cutlass.const_expr(cfg.single_wave):
+        # The one-wave table has at most one row per CTA.
+        return cutlass.Int32(0x7FFFFFFF), scheduler_state
     bars.mb_scheduler_done[scheduler_state.idx].wait(scheduler_state.phase)
     if elect_one:
         fetched = cutlass.Int32(nvvm.atomicrmw("add", mScheduler.iterator, cutlass.Int32(1), mem_order="relaxed", syncscope="gpu"))
@@ -276,6 +280,8 @@ def scheduler_publish_next(cfg, bars, sScheduler, mScheduler, scheduler_state, n
 @cute.jit
 def scheduler_next_tile(cfg, bars, sScheduler, scheduler_state, elect_one, rz):
     """Consumer side: read the TMA-LDG warp's published next tile."""
+    if cutlass.const_expr(cfg.single_wave):
+        return cutlass.Int32(0x7FFFFFFF), scheduler_state
     bars.mb_scheduler_ready[scheduler_state.idx].wait(scheduler_state.phase)
     next_tile = sScheduler[scheduler_state.idx]
     consume_then_arrive(bars.mb_scheduler_done[scheduler_state.idx], next_tile, rz)
@@ -751,12 +757,15 @@ def tcgen05_mma_warp(
                     bars.mb_q_done[q_idx].arrive(cta_group=1)
 
                 # ---- S += K^T @ U' -------------------------------------------------------
-                bars.mb_u_ready[0].wait(u_ready_index.phase)
-                u_ready_index = advance(u_ready_index, 1)
-                mma_ss(bmm_kv_desc, desc_k_trans, desc_u_trans, state_acc_ptr, accumulate=have_state)
+                # The single-wave prefill only consumes the state entering its final chunk.
+                if not cutlass.const_expr(cfg.single_wave) or local_idx + 1 < n_local:
+                    bars.mb_u_ready[0].wait(u_ready_index.phase)
+                    u_ready_index = advance(u_ready_index, 1)
+                    mma_ss(bmm_kv_desc, desc_k_trans, desc_u_trans, state_acc_ptr, accumulate=have_state)
+                    if elect_one:
+                        bars.mb_state_acc_ready[0].arrive(cta_group=1)
+                        bars.mb_u_done[0].arrive(cta_group=1)
                 if elect_one:
-                    bars.mb_state_acc_ready[0].arrive(cta_group=1)
-                    bars.mb_u_done[0].arrive(cta_group=1)
                     bars.mb_k_done[k_idx].arrive(cta_group=1)
 
                 # ---- O_intra = A(T) @ V ----------------------------------------------------
@@ -1172,6 +1181,7 @@ def compute1_warp_group(
                 peel_stop = n_local if cutlass.const_expr(peel == 1 or cfg.use_initial_state) else cutlass.min(n_local, 1)
                 for local_idx in cutlass.range(peel, peel_stop, 1):  # noqa: B007
                     chunk_idx = compute_start + local_idx
+                    update_state = not cutlass.const_expr(cfg.single_wave) or local_idx + 1 < n_local
                     if cutlass.const_expr(cfg.enable_checkpoints):
                         do_checkpoint_now = checkpoint_mod == 0
                         checkpoint_mod = checkpoint_mod + cutlass.Int32(1)
@@ -1253,40 +1263,44 @@ def compute1_warp_group(
                                 bars.mb_checkpoint_tmastg_ready[0].arrive()
                                 checkpoint_count = checkpoint_count + 1
 
-                        gamma = cute.math.exp2(g_last, fastmath=True)
-                        for half in cutlass.range_constexpr(2):
-                            state_scaled = []
-                            for m in cutlass.range_constexpr(16):
-                                s0, s1 = fmul2(state_halves[half][2 * m], state_halves[half][2 * m + 1], gamma, gamma)
-                                state_scaled += [s0, s1]
-                            nvvm.tcgen05_st(
-                                "16x256b",
-                                nvvm.make_tmem_ptr((row_lo_addr if half == 0 else row_hi_addr) + tmem_state_col, cutlass.Float32),
-                                cutlass.Vector.from_elements(tuple(state_scaled), cutlass.Float32),
-                            )
-                        nvvm.tcgen05_wait("store")
+                        if update_state:
+                            gamma = cute.math.exp2(g_last, fastmath=True)
+                            for half in cutlass.range_constexpr(2):
+                                state_scaled = []
+                                for m in cutlass.range_constexpr(16):
+                                    s0, s1 = fmul2(state_halves[half][2 * m], state_halves[half][2 * m + 1], gamma, gamma)
+                                    state_scaled += [s0, s1]
+                                nvvm.tcgen05_st(
+                                    "16x256b",
+                                    nvvm.make_tmem_ptr((row_lo_addr if half == 0 else row_hi_addr) + tmem_state_col, cutlass.Float32),
+                                    cutlass.Vector.from_elements(tuple(state_scaled), cutlass.Float32),
+                                )
+                            nvvm.tcgen05_wait("store")
                         bars.mb_state_ready[0].arrive()
 
                     # ---- U' build: U'[j,:] = beta_j exp2(g_127 - g_j) V[j,:] ---------------
-                    v_idx = v_index.idx
-                    bars.mb_v_ready[v_idx].wait(v_index.phase)
-                    v_index = advance(v_index, cfg.smem_v_stages)
-                    bars.mb_u_done[0].wait(u_done_index.phase)
-                    u_done_index = advance(u_done_index, 1)
-                    s_j = sBeta[cg1_tidx, 0, gate_idx] * cute.math.exp2(g_last - sCumsumlog[cg1_tidx, 0, gate_idx], fastmath=True)
-                    v_row_offset = v_idx * v_stage_elements + cg1_tidx * cfg.d_v + row_swizzle_elements
-                    u_row_offset = cg1_tidx * cfg.d_v + row_swizzle_elements
-                    for q in cutlass.range_constexpr(num_vectors):
-                        slot = q * vector_width
-                        v_words = (sV_base + (v_row_offset ^ slot)).load(count=vector_width, alignment=16).bitcast(cutlass.Int32)
-                        words = []
-                        for w in cutlass.range_constexpr(words_per_vector):
-                            v_lo, v_hi = f16x2_to_f32(v_words[w], dtype=cfg.io_dtype)
-                            u0, u1 = fmul2(v_lo, v_hi, s_j, s_j)
-                            words.append(fp32_to_fp16(u0, u1, dtype=cfg.io_dtype))
-                        (sU_base + (u_row_offset ^ slot)).store(cutlass.Vector.from_elements(tuple(words), cutlass.Int32).bitcast(cfg.io_dtype), alignment=16)
-                    nvvm.fence_proxy("async.shared", space="cta")
-                    bars.mb_u_ready[0].arrive()
+                    if update_state:
+                        v_idx = v_index.idx
+                        bars.mb_v_ready[v_idx].wait(v_index.phase)
+                        v_index = advance(v_index, cfg.smem_v_stages)
+                        bars.mb_u_done[0].wait(u_done_index.phase)
+                        u_done_index = advance(u_done_index, 1)
+                        s_j = sBeta[cg1_tidx, 0, gate_idx] * cute.math.exp2(g_last - sCumsumlog[cg1_tidx, 0, gate_idx], fastmath=True)
+                        v_row_offset = v_idx * v_stage_elements + cg1_tidx * cfg.d_v + row_swizzle_elements
+                        u_row_offset = cg1_tidx * cfg.d_v + row_swizzle_elements
+                        for q in cutlass.range_constexpr(num_vectors):
+                            slot = q * vector_width
+                            v_words = (sV_base + (v_row_offset ^ slot)).load(count=vector_width, alignment=16).bitcast(cutlass.Int32)
+                            words = []
+                            for w in cutlass.range_constexpr(words_per_vector):
+                                v_lo, v_hi = f16x2_to_f32(v_words[w], dtype=cfg.io_dtype)
+                                u0, u1 = fmul2(v_lo, v_hi, s_j, s_j)
+                                words.append(fp32_to_fp16(u0, u1, dtype=cfg.io_dtype))
+                            (sU_base + (u_row_offset ^ slot)).store(
+                                cutlass.Vector.from_elements(tuple(words), cutlass.Int32).bitcast(cfg.io_dtype), alignment=16
+                            )
+                        nvvm.fence_proxy("async.shared", space="cta")
+                        bars.mb_u_ready[0].arrive()
                     bars.mb_gate_done[gate_idx].arrive()
 
         # ---- the next item, ahead of this item's final-state store: its ticket and its row ----
@@ -1302,7 +1316,7 @@ def compute1_warp_group(
             ahead = decode_work_item(cfg, next_tile if next_tile < total_tiles else tile_idx, mWorkItems)
 
         # ---- final state store: TMEM -> GMEM (V-major) ----------------------------------
-        if n_local > 0:
+        if not cutlass.const_expr(cfg.single_wave) and n_local > 0:
             bars.mb_state_acc_ready[0].wait(state_acc_index.phase)
             state_acc_index = advance(state_acc_index, 1)
             if cutlass.const_expr(cfg.enable_checkpoints and cfg.checkpoint_after_block):
@@ -1810,9 +1824,10 @@ def frost_mamba2_prefill(
         bars.mb_pre_tmastg_done[s].init()
     bars.mb_checkpoint_tmastg_ready[0].init()
     bars.mb_checkpoint_tmastg_done[0].init()
-    for s in range(cfg.scheduler_stages):
-        bars.mb_scheduler_ready[s].init()
-        bars.mb_scheduler_done[s].init()
+    if cutlass.const_expr(not cfg.single_wave):
+        for s in range(cfg.scheduler_stages):
+            bars.mb_scheduler_ready[s].init()
+            bars.mb_scheduler_done[s].init()
     bars.mb_tmem_done[0].init()
 
     nvvm.fence_mbarrier_init()
@@ -2001,6 +2016,7 @@ class Mamba2PrefillCfg:
     has_composed: bool = False
     level_plan: bool = False
     level_group: int = 1
+    single_wave: bool = False
     scheduler_stages: int = CFG.SMEM_SCHEDULER_STAGES
 
     # ---- fixed constants stamped from CFG at build time ------------------------------
@@ -2086,10 +2102,13 @@ def build_cfg(
     has_composed: bool = False,
     level_plan: bool = False,
     level_group: int = 1,
+    single_wave: bool = False,
 ) -> Mamba2PrefillCfg:
     """Build the per-compile ``Mamba2PrefillCfg`` (io_dtype in {Float16, BFloat16}; acc is always Float32); ``has_z``
     compiles run two gate-table stages; fp32 checkpoint rows (``checkpoint_dtype`` Float32) run one Q and one K stage and
     issue Q K^T in place instead of one chunk ahead; fp8 rows with z run one V stage."""
+    if single_wave and (store_final_state or enable_checkpoints or level_plan):
+        raise ValueError("single-wave prefill does not produce a piece-exit state")
     cfg = Mamba2PrefillCfg(
         io_dtype=io_dtype,
         acc_dtype=cutlass.Float32,
@@ -2109,6 +2128,7 @@ def build_cfg(
         d_v=d_v,
         level_plan=bool(level_plan),
         level_group=int(level_group) if level_plan else 1,
+        single_wave=bool(single_wave),
     )
     if level_plan and not (
         use_initial_state and cfg.state_table and store_final_state and state_dtype == cutlass.Float32 and not has_composed and not enable_checkpoints

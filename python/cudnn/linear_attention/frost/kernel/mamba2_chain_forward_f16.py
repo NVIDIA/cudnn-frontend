@@ -311,6 +311,7 @@ def build_configs(
     d_v,
     checkpoint_dtype=None,
     checkpoint_after_block=False,
+    single_wave=False,
 ):
     """The summary pass's recompute config (zero state in, every slot's end state out; the prefill's K, V descriptor
     arrays) and the main pass's config (seeded from the fp32 chain state)."""
@@ -324,6 +325,7 @@ def build_configs(
         dt_softplus=dt_softplus,
         d_k=d_k,
         d_v=d_v,
+        single_wave=single_wave,
     )
     prefill_cfg = mamba2_prefill_f16.build_cfg(
         io_dtype,
@@ -341,6 +343,7 @@ def build_configs(
         store_pre_gate=store_pre_gate,
         d_k=d_k,
         d_v=d_v,
+        single_wave=single_wave,
     )
     return summary_cfg, prefill_cfg
 
@@ -468,6 +471,7 @@ def build_chain_forward(
             max_active_clusters=num_sm,
             d_k=DK,
             d_v=DV,
+            single_wave=short_single_sequence,
         )
         work_items_placeholder = from_dlpack(work_items, assumed_align=16)
         work_items_placeholder.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1), divisibility=1)

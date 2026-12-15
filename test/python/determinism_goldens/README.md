@@ -4425,6 +4425,33 @@ With the B200 environment and commands above, use `-m L0` for the GDN-2 and
 Mamba-2 test files and for the KDA gate rebind and level-plan tests.
 SM103 and SM107 replays of these kernel changes are unverified.
 
+### Mamba-2 one-wave prefill and discarded piece-exit state — B200, 2026-12-15
+
+The seedless BF16 8,192-token prefill builds direct piece tables, runs one
+item per CTA, and omits the final recurrence update of each output piece.
+The forward with private piece state matches the exported-context route
+byte for byte for the output and every gradient, including the D and z
+fusions. A one-head FP64 recurrence supplies the numerical forward check.
+The same capture replays strong, weak, and near-identity gates, shifted
+and shortened extents with a partial final tile, a single partial tile, and
+an empty extent, then restores the initial inputs. Bytes outside the live
+extent must retain their sentinel fill.
+
+On B200 SM100 (148 SMs), cuDNN 9.28, Frontend 1.36.0, CUDA 13.5,
+PyTorch `2.15.0a0+fd23299d96.nv26.11`, and CuTe DSL 4.8.0, the commands
+below passed four and five L0 cases, respectively. Both forward cases and
+the grouped backward case also passed with `CUDNN_FRONTEND_DISABLE_PDL=1`.
+The warm-stress case passed 3,000 warm and 3,000 poisoned replays of the
+144-CTA prefill after two cold reference matches. The positive control
+failed all 200 launches at 444 CTAs.
+
+```bash
+python -m pytest -m L0 -q -rs linear_attention/frost/test_mamba2_frost_optimizations.py
+python -m pytest -m L0 -q -rs linear_attention/frost/test_prefill_level_plan_families.py -k mamba2
+```
+
+SM103 and SM107 execution remains unverified.
+
 ### SM90 GDN engine (`gdn_hopper_cuda`) — beta in fp32, 2026-11-13 (UTC)
 
 The scalar-gate forward no longer rounds beta into a bf16 operand. The Gram

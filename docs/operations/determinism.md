@@ -697,8 +697,12 @@ for replay, batch-invariance, and stress-test results.
   Both decisions use coalesced FP32 state I/O.
   SM103 and SM107 replay are unverified for this path.
   Mamba-2 writes the tables directly for eligible seedless BF16 single-sequence
-  prefills that fit in one scheduling wave. The scalar chain computes each FP32
-  piece-entry state once. It reuses the private summary storage for those states.
+  prefills that fit in one scheduling wave. Each summary and prefill CTA
+  consumes its own table item. When the piece-exit state has no consumer, the
+  prefill omits the state update following the last chunk.
+  The scalar chain computes each FP32 piece-entry state once, reusing the
+  private summary storage for those states. Replay covers altered packed
+  extents and the fused D and z output path.
   Exported forward context retains separate FP32 storage for backward. The
   grouped BF16 backward path can pair the query and key folds for aligned,
   disjoint output storage. These optimizations have SM100 replay coverage with

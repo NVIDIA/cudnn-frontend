@@ -21,7 +21,8 @@ def require_frost_mamba2():
         pytest.skip(reason)
 
 
-def test_mamba2_direct_piece_table_preserves_forward_context():
+@pytest.mark.parametrize("fused", [False, True], ids=["plain", "d-and-z"])
+def test_mamba2_direct_piece_table_preserves_forward_context(fused):
     from cudnn.linear_attention.ops import mamba2
 
     tokens, heads, groups = 8192, 16, 2
@@ -33,12 +34,19 @@ def test_mamba2_direct_piece_table_preserves_forward_context():
     offsets = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
     dy = torch.randn(x.shape, device="cuda", dtype=x.dtype, generator=rng) * 0.125
     leaves = tuple(t.requires_grad_() for t in (x, dt, a, b, c))
+    d = torch.randn(x.shape[1:], device="cuda", dtype=torch.float32, generator=rng).requires_grad_() if fused else None
+    z = torch.randn(x.shape, device="cuda", dtype=x.dtype, generator=rng).requires_grad_() if fused else None
 
     def forward(output_context=False):
-        return mamba2(*leaves, offsets, output_context=output_context, plan_name="mamba2_frost")
+        return mamba2(*leaves, offsets, D=d, z=z, output_context=output_context, plan_name="mamba2_frost")
 
     def gradients(y):
-        return dict(zip(("dx", "ddt", "dA", "dB", "dC"), torch.autograd.grad(y, leaves, dy)))
+        names = ("dx", "ddt", "dA", "dB", "dC")
+        operands = leaves
+        if fused:
+            names += ("dD", "dz")
+            operands += (d, z)
+        return dict(zip(names, torch.autograd.grad(y, operands, dy), strict=True))
 
     plain = forward()[0]
     y, _, context = forward(output_context=True)
@@ -55,7 +63,16 @@ def test_mamba2_direct_piece_table_preserves_forward_context():
             assert any("frost_mamba2_prefill" in record.name and "prologue" not in record.name for record in launches), launches
 
         # One head and a few value channels retain the complete history and every key channel.
-        ref, _ = mamba2_reference(c[None, :, :1], b[None, :, :1], x[None, :, :1, :4], dt[None, :, :1], A=a[:1], scale=1.0)
+        ref, _ = mamba2_reference(
+            c[None, :, :1],
+            b[None, :, :1],
+            x[None, :, :1, :4],
+            dt[None, :, :1],
+            A=a[:1],
+            D=d[:1, :4] if fused else None,
+            z=z[None, :, :1, :4] if fused else None,
+            scale=1.0,
+        )
         assert_rms_close("private state chain FP64 reference", plain[:, :1, :4], ref[0], FWD_TOL[x.dtype])
 
         stream = torch.cuda.Stream()
@@ -66,17 +83,62 @@ def test_mamba2_direct_piece_table_preserves_forward_context():
                 forward()
                 with torch.cuda.graph(graph, stream=stream):
                     captured = forward()[0]
-                for raw_dt, decay in ((2.0, -1.0), (-5.0, -1.0), (-5.0, -1.0e-6), (2.0, -1.0)):
+                for start, end, raw_dt, decay in (
+                    (0, tokens, 2.0, -1.0),
+                    (0, tokens, -5.0, -1.0),
+                    (0, tokens, -5.0, -1.0e-6),
+                    (128, tokens - 129, -5.0, -1.0e-6),
+                    (128, 173, -5.0, -1.0),
+                    (128, 128, 2.0, -1.0),
+                    (0, tokens, 2.0, -1.0),
+                ):
+                    offsets.copy_(torch.tensor((start, end), dtype=offsets.dtype, device=offsets.device))
                     dt.fill_(raw_dt)
                     a.fill_(decay)
-                    want = snapshot({"y": forward(output_context=True)[0]})
+                    want = snapshot({"y": forward(output_context=True)[0][start:end]})
                     captured.fill_(torch.nan)
                     graph.replay()
-                    assert_bitwise(snapshot({"y": captured}), want, f"private state chain CUDA Graph replay at dt={raw_dt}, A={decay}")
+                    assert_bitwise(snapshot({"y": captured[start:end]}), want, f"private state chain replay for [{start}, {end}) at dt={raw_dt}, A={decay}")
+                    assert torch.isnan(captured[:start]).all()
+                    assert torch.isnan(captured[end:]).all()
         finally:
             stream.synchronize()
             graph.reset()
             torch.cuda.current_stream().wait_stream(stream)
+
+
+def test_mamba2_private_prefill_warm_stress():
+    from cudnn.linear_attention.ops import mamba2
+    from warm_stress import StressCase, assert_warm_stress
+
+    tokens, heads, groups = 8192, 16, 2
+    rng = torch.Generator(device="cuda").manual_seed(18441)
+    x = torch.randn((tokens, heads, 64), dtype=torch.bfloat16, device="cuda", generator=rng) / 8
+    b, c = [torch.randn((tokens, groups, 128), dtype=x.dtype, device=x.device, generator=rng) / 8 for _ in range(2)]
+    dt = 8 * torch.rand((tokens, heads), dtype=torch.float32, device=x.device, generator=rng) - 7
+    a = -torch.ones(heads, dtype=torch.float32, device=x.device)
+    offsets = torch.tensor([0, tokens], dtype=torch.int32, device=x.device)
+
+    def forward(context=False):
+        return mamba2(x, dt, a, b, c, offsets, output_context=context, plan_name="mamba2_frost")[0]
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    capture = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.stream(stream):
+            reference = forward(context=True)
+            launches = kernel_records(forward)
+            (prefill,) = (record for record in launches if "frost_mamba2_prefill" in record.name and "prologue" not in record.name)
+            with torch.cuda.graph(capture, stream=stream):
+                out = forward()
+            # A 64-chunk sequence with 16 heads and at most 16 pieces
+            # refills the 2-stage value ring at least twice in a piece.
+            assert_warm_stress(StressCase("Mamba-2 private prefill", capture.replay, {"y": out}, prefill.grid[0], 2, {"y": reference}))
+    finally:
+        stream.synchronize()
+        capture.reset()
+        torch.cuda.current_stream().wait_stream(stream)
 
 
 def test_mamba2_paired_grouped_backward_fold():

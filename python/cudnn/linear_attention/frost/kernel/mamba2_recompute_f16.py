@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
 #
 # This kernel is derived from cuDNN, NVIDIA Corporation.
 #
@@ -151,6 +152,9 @@ def make_bars(cfg) -> Mamba2RecomputeBars:
 @cute.jit
 def scheduler_publish_next(cfg, bars, sScheduler, mScheduler, scheduler_state, num_ctas, elect_one):
     """TMA-LDG-warp side: pull the next tile off the global ticket, publish it."""
+    if cutlass.const_expr(cfg.single_wave):
+        # The one-wave table has at most one row per CTA.
+        return cutlass.Int32(0x7FFFFFFF), scheduler_state
     bars.mb_scheduler_done[scheduler_state.idx].wait(scheduler_state.phase)
     if elect_one:
         fetched = cutlass.Int32(nvvm.atomicrmw("add", mScheduler.iterator, cutlass.Int32(1), mem_order="relaxed", syncscope="gpu"))
@@ -165,6 +169,8 @@ def scheduler_publish_next(cfg, bars, sScheduler, mScheduler, scheduler_state, n
 @cute.jit
 def scheduler_next_tile(cfg, bars, sScheduler, scheduler_state, elect_one, rz):
     """Consumer side: read the TMA-LDG warp's published next tile."""
+    if cutlass.const_expr(cfg.single_wave):
+        return cutlass.Int32(0x7FFFFFFF), scheduler_state
     bars.mb_scheduler_ready[scheduler_state.idx].wait(scheduler_state.phase)
     next_tile = sScheduler[scheduler_state.idx]
     consume_then_arrive(bars.mb_scheduler_done[scheduler_state.idx], next_tile, rz)
@@ -952,9 +958,10 @@ def frost_mamba2_recompute(
         bars.mb_tmem_done,
     ):
         b[0].init()
-    for s in range(cfg.scheduler_stages):
-        bars.mb_scheduler_ready[s].init()
-        bars.mb_scheduler_done[s].init()
+    if cutlass.const_expr(not cfg.single_wave):
+        for s in range(cfg.scheduler_stages):
+            bars.mb_scheduler_ready[s].init()
+            bars.mb_scheduler_done[s].init()
 
     nvvm.fence_mbarrier_init()
     nvvm.barrier_cta_sync()
@@ -1084,6 +1091,7 @@ class Mamba2RecomputeCfg:
     tiles_per_head: int = 1
     state_table: bool = True
     has_composed: bool = False
+    single_wave: bool = False
     scheduler_stages: int = CFG.SMEM_SCHEDULER_STAGES
 
     # ---- fixed constants stamped from CFG at build time ------------------------------
@@ -1137,6 +1145,7 @@ def build_cfg(
     d_v: int,
     state_table: Optional[bool] = None,
     has_composed: bool = False,
+    single_wave: bool = False,
 ) -> Mamba2RecomputeCfg:
     """Build the per-compile ``Mamba2RecomputeCfg`` (io_dtype in {Float16, BFloat16}; acc is always Float32)."""
     if has_composed and seed_checkpoints:
@@ -1155,6 +1164,7 @@ def build_cfg(
         seed_checkpoints=seed_checkpoints,
         d_k=d_k,
         d_v=d_v,
+        single_wave=bool(single_wave),
     )
     n_cg1 = len(cfg.compute_group_1_warp_ids)
     cfg.threads_per_cta = cfg.threads_per_warp * (4 + n_cg1)
