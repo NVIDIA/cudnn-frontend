@@ -1419,7 +1419,8 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -n0 -q -rs gemm/batch_invariant
 weight. Each 128-element K tile's wgmma chain starts from zero and is added to the FP32 accumulator with `add.rn`; the
 scale product, read on the device at launch, multiplies the sum before the BF16/FP16 conversion. On an H100 SXM
 (132 SMs, 700 W) with cuDNN 9.29.0, CuTe DSL 4.8.0 and PyTorch 2.14.1+cu130, the batch-invariant suite reported
-**38 passed, 83 skipped**, then the four FP8 goldens were recorded and pass against an independent FP64 reference.
+**43 passed, 78 skipped** with the four FP8 goldens, which were recorded after the same cases matched an independent
+FP64 reference. The skips are the block-scaled formats and SM100 fold, placement and PDL tests, and FlashInfer absent.
 The FP8 cases cover replay, the FP64 reference on exact inputs, training rows repacked and repeated, rows across batch
 sizes 1 to 300 on a K-split router weight (N=128, K=8192) and an unsplit weight, CUDA-graph replay after an in-place
 scale update, native cuDNN gradients, and warm stress of the refilled stage (0 wrong of 3000 warm and 3000 poisoned
