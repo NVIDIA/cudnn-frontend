@@ -27,8 +27,27 @@ batch-invariant quantizers, the reduction engine and the floating-point interfac
 quantizers in `test/python/quantize/batch_invariant/lean/` and its case generator adapt FlashInfer's as well. They retain the
 upstream Apache-2.0 license and attribution; entry 12 identifies the sources.
 
+The fused NVFP4 quantize-dequantize kernels in `python/cudnn/quantize/nvfp4_qdq/cutedsl/kernels.py` adapt vectorized load,
+FP4 conversion, and Four Over Six structure from FlashInfer's CuTe DSL NVFP4 quantizer
+(https://github.com/flashinfer-ai/flashinfer/pull/3448) and `radixark/miles` (`miles/kernels/quant/nvfp4_qdq.py`,
+https://github.com/radixark/miles/pull/2864 and https://github.com/radixark/miles/pull/5206). They retain the upstream
+Apache-2.0 license and attribution; entry 12 identifies the FlashInfer source.
+
 The SDPA gather stage in `python/cudnn/sdpa/fwd/kernels/_load_stage.py` adapts the gather warps of FlashInfer's
 batch-invariant swap-AB attention. It retains the upstream Apache-2.0 license and attribution; entry 12 identifies the source.
+
+The routed MoE kernels in `python/cudnn/moe/batch_invariant/` and the Lean models and cases in
+`test/python/moe/cutedsl/lean/` adapt FlashInfer’s Apache-2.0 batch-invariant expert FFNs.
+Entry 12 in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) identifies the sources.
+
+The batch-invariant recurrent KDA kernels and pool orchestration in
+`python/cudnn/linear_attention/batch_invariant/kda/`, the Lean model and case
+generator in `test/python/linear_attention/batch_invariant/`, and the test suite
+in `test/python/linear_attention/batch_invariant/test_batch_invariant_recurrent_kda.py`
+adapt FlashInfer's `kda.bf16.c16` implementation; `prefill_bt16.py` retains the
+BSD-3-Clause notice of FlashInfer's `kda_chunked_bt16.py` and applies Apache-2.0
+to local changes. Entry 12 in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)
+identifies the sources.
 
 ## Apache-2.0 modifications to existing licensed code
 
@@ -48,6 +67,11 @@ The adapted CUTLASS static scheduler in `python/cudnn/_cutlass_helpers/` likewis
 retains BSD-3-Clause for the upstream code and applies Apache-2.0 to local changes.
 The decode-row block-scaled SwiGLU kernel in `python/cudnn/gemm/frost/swiglu_decode/kernel/`
 likewise retains BSD-3-Clause for the upstream code and applies Apache-2.0 to local changes.
+The SM90 wgmma body of the batch-invariant GEMM, `python/cudnn/gemm/batch_invariant/_sm90/dense_gemm.py`,
+likewise retains BSD-3-Clause for the upstream code and applies Apache-2.0 to local changes.
+The BT=16 chunked prefill kernel of the batch-invariant recurrent KDA class,
+`python/cudnn/linear_attention/batch_invariant/kda/prefill_bt16.py`, likewise retains
+BSD-3-Clause for the upstream code and applies Apache-2.0 to local changes.
 
 An Apache-2.0 modification does not assert that upstream authors relicensed
 their contributions. Files whose complete NVIDIA ownership is established can

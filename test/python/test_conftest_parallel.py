@@ -53,6 +53,56 @@ def _host_tag():
     return re.sub(r"[^A-Za-z0-9.-]", "-", socket.gethostname()) or "unknown-host"
 
 
+def test_host_only_selection_preserves_device_tests_and_local_collection(top_conftest, request, monkeypatch):
+    def item(name, owner=None):
+        result = pytest.Function.from_parent(request.node.parent, name=name, callobj=lambda: None)
+        if owner is not None:
+            result.add_marker(pytest.mark.host_only(owner))
+        return result
+
+    device, ampere, blackwell = item("device"), item("ampere", 80), item("blackwell", 100)
+    items = [device, ampere, blackwell]
+    for caps, expected in ((None, items), ("80", [device, ampere]), ("100", [device, blackwell]), ("120 121", [device])):
+        if caps is None:
+            monkeypatch.delenv("EXPECTED_COMPUTE_CAP", raising=False)
+        else:
+            monkeypatch.setenv("EXPECTED_COMPUTE_CAP", caps)
+        reported = []
+        hook = SimpleNamespace(pytest_deselected=lambda items: reported.extend(items))
+        selected = items.copy()
+        top_conftest._select_host_only_tests(SimpleNamespace(hook=hook), selected)
+        assert selected == expected
+        assert reported == [case for case in items if case not in expected]
+
+
+def test_collection_requires_an_owner_for_an_offline_probe(top_conftest, request):
+    from sdpa.frost.frost_test_utils import run_sass_probe
+
+    def probe():
+        run_sass_probe()
+
+    def mixed():
+        run_sass_probe()
+        graph = SimpleNamespace()
+        graph.execute()
+
+    def uncalled_launch():
+        run_sass_probe()
+        graph = SimpleNamespace()
+        return graph.execute
+
+    def make_item(fn):
+        return pytest.Function.from_parent(request.node.parent, name=fn.__name__, callobj=fn)
+
+    offline = make_item(probe)
+    with pytest.raises(pytest.UsageError, match=r"host_only\(owner_cc\)"):
+        top_conftest.require_host_only_markers([offline])
+    with pytest.raises(pytest.UsageError, match="uncalled_launch"):
+        top_conftest.require_host_only_markers([make_item(uncalled_launch)])
+    offline.add_marker(pytest.mark.host_only(80))
+    top_conftest.require_host_only_markers([offline, make_item(mixed)])
+
+
 def test_routing_dir_is_keyed_by_this_host_and_this_runs_id(top_conftest):
     base, path, run_id = top_conftest._FROST_ROUTING_BASE, top_conftest._FROST_ROUTING_DIR, top_conftest._FROST_RUN_ID
     assert run_id and path == f"{base}_{_host_tag()}_{run_id}", (base, path, run_id)

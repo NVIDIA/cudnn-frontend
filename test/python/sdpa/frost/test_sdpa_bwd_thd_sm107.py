@@ -1411,6 +1411,7 @@ def test_stage3_thd_band_arithmetic(tk):
         assert _stage3_thd_needs_zero_fill(causal, window, gran, trim=True, cgrp_tile_m=512) == bool(causal or window is not None)
 
 
+@pytest.mark.host_only(80)
 def test_stage3_thd_arm_is_gated_and_the_records_carry_no_constant_shift():
     """Source + rendering pins for the THD trim: the template keys every line of it on ``_THD_TRIM`` (THD with a trimmed mode), the
     dense and the untrimmed-THD renderings keep their statements, the epilogue's store select follows the per-tile K range, and

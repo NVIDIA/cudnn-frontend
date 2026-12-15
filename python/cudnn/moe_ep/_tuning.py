@@ -19,6 +19,7 @@ TokenBackMode = Literal[
     "standalone_warps",
     "reuse_dispatch_warps",
 ]
+InputDedupMode = Literal["off", "rank"]
 
 _TOKEN_BACK_MODES = frozenset(
     {
@@ -98,6 +99,12 @@ class MoeEpTuningConfig:
     traversal, and ``ds3_ep4_pattern`` is qualified only for the DS3 EP4
     workload; other workloads are declined when training is prepared.
 
+    On Rubin, training backward also accepts ``token_back_mode="standalone_warps"``.
+    ``input_dedup_mode`` selects how backward dispatch fetches inputs. ``None``
+    uses the profile default: ``"rank"`` for DS3 and ``"off"`` otherwise.
+    DS3 requires rank deduplication. Explicit rank deduplication with other
+    backward profiles is supported on Rubin and requires a full receive pool.
+
     On every architecture, ``rolling`` and ``ds3_ep4_pattern`` require
     ``intermediate_size <= 3840``: their dFC2 ready mask holds at most 30 bits,
     two per 256-column intermediate tile. Training preparation raises
@@ -130,6 +137,7 @@ class MoeEpTuningConfig:
     scheduling: Scheduling = "static"
     fc2_bulk_store: Literal["off", "auto"] | int = "off"
     mixed_cga: bool = False
+    input_dedup_mode: InputDedupMode | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.token_back_mode, str) or self.token_back_mode not in _TOKEN_BACK_MODES:
@@ -158,8 +166,12 @@ class MoeEpTuningConfig:
             )
         if not isinstance(self.mixed_cga, bool):
             raise ValueError(f"mixed_cga must be a bool, got {self.mixed_cga!r}")
+        if self.input_dedup_mode is not None and (not isinstance(self.input_dedup_mode, str) or self.input_dedup_mode not in ("off", "rank")):
+            raise ValueError(f"input_dedup_mode must be None, 'off', or 'rank', got {self.input_dedup_mode!r}")
         if self.dgrad_optimization != "ds3_ep4_pattern":
             return
+        if self.input_dedup_mode == "off":
+            raise ValueError("dgrad_optimization='ds3_ep4_pattern' requires input_dedup_mode='rank'")
         if self.token_back_mode != "epi_warps":
             raise ValueError("dgrad_optimization='ds3_ep4_pattern' requires " "token_back_mode='epi_warps'")
         if self.epi_flag_batch not in ((1, 1), (4, 2)):
@@ -169,6 +181,12 @@ class MoeEpTuningConfig:
         if self.group_hint is not None:
             raise ValueError("dgrad_optimization='ds3_ep4_pattern' requires group_hint=None")
         object.__setattr__(self, "epi_flag_batch", (4, 2))
+
+    @property
+    def _effective_input_dedup_mode(self) -> InputDedupMode:
+        if self.input_dedup_mode is not None:
+            return self.input_dedup_mode
+        return "rank" if self.dgrad_optimization == "ds3_ep4_pattern" else "off"
 
 
 @dataclass(frozen=True)

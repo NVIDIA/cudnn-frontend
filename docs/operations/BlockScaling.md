@@ -41,6 +41,26 @@ Block_scale_quantize_attributes&
 set_transpose(bool const value)
 ```
 
+### Python API
+
+```python
+y, scale = graph.block_scale_quantize(x, block_size=16, axis=-1, transpose=False, global_scale=None)
+```
+
+`global_scale`, in the Python graph API only, is the NVFP4 global scale: a one-element FP32 device tensor that the
+NVFP4 recipe takes into the block scale, `scale = quantize(amax(vals) * global_scale / vmax_otype)` and
+`output = quantize(vals * global_scale / scale)`, so the output decodes as `y * scale / global_scale`. The same recipe
+over blocks of 32 (`block_size=32`, FP4_E2M1 codes, FP8_E4M3 scales) takes it too. The cuDNN
+backend has no global scale: a graph that binds one runs on the frontend's engines only, today the batch-invariant
+RMSNorm fusion ([usage](/operations/Normalizations#rmsnorm--block-scaled-quantization-nvfp4-mxfp4-mxfp8),
+[GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/Normalizations.md#rmsnorm--block-scaled-quantization-nvfp4-mxfp4-mxfp8)).
+
+With `block_size=128`, an FP8_E4M3 `y` and a FLOAT `scale`, the batch-invariant RMSNorm fusion of the Python graph API
+computes the 1x128 FP8 recipe, `scale = max(amax(vals), 1e-4) / 448` stored as FP32 and
+`output = quantize_round_to_even(vals * (448 / max(amax(vals), 1e-4)))`, with the scales by row or by column
+([usage](/operations/Normalizations#rmsnorm--1x128-fp8-quantization),
+[GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/Normalizations.md#rmsnorm--1x128-fp8-quantization)).
+
 ## Block Scale Dequantize
 
 The block scale dequantize operation computes the dequantized output

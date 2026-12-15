@@ -2,6 +2,7 @@ cudnn
 cudnn.AddNormQuantDecode
 cudnn.AlignedHCABackward
 cudnn.AttentionGateQuantDecode
+cudnn.AttentionGateRowQuantDecode
 cudnn.AttentionPrepareDecode
 cudnn.BSA
 cudnn.BlockScaledTensor
@@ -161,6 +162,7 @@ cudnn.NodeType.SLICE
 cudnn.NodeType.TRANSPOSE
 cudnn.NodeType.name
 cudnn.NodeType.value
+cudnn.NormPairQuantDecode
 cudnn.Nvfp4AttentionQatBackward
 cudnn.RmsNormRhtAmaxSm100
 cudnn.RmsNormSiluPadSm100
@@ -464,7 +466,9 @@ cudnn.engines.BaseEngine.check_support
 cudnn.engines.BaseEngine.engine_id
 cudnn.engines.BaseEngine.execute
 cudnn.engines.BaseEngine.get_behavior_notes
+cudnn.engines.BaseEngine.get_numerical_notes
 cudnn.engines.BaseEngine.get_workspace_size
+cudnn.engines.BaseEngine.honors_sm_count
 cudnn.engines.BaseEngine.knobs_from_public
 cudnn.engines.BaseEngine.knobs_to_public
 cudnn.engines.BaseEngine.name
@@ -484,6 +488,7 @@ cudnn.engines.EngineFamily.heuristics
 cudnn.engines.EngineFamily.id_end
 cudnn.engines.EngineFamily.offered_ids
 cudnn.engines.EngineFamily.owns
+cudnn.engines.EngineFamily.skip_hooks_when_disabled
 cudnn.engines.EngineFamily.validator
 cudnn.engines.ExecutionContext
 cudnn.engines.ExecutionContext.context
@@ -640,6 +645,7 @@ cudnn.gated_attention_block.GatedAttentionBlockFwd.execute
 cudnn.gated_attention_block.GatedAttentionBlockFwd.get_workspace_size
 cudnn.gated_attention_block.GatedAttentionBlockFwd.index_k_raw
 cudnn.gated_attention_block.GatedAttentionBlockFwd.serving_envelope
+cudnn.gated_attention_block.GatedAttentionBlockFwd.stage_views
 cudnn.gated_attention_block.GatedAttentionBlockFwd.update_quant_scales
 cudnn.gated_attention_block.GatedAttentionBlockGeometry
 cudnn.gated_attention_block.GatedAttentionBlockGeometry.attn_scale
@@ -1127,6 +1133,7 @@ cudnn.knob_type.SPLIT_COLS
 cudnn.knob_type.SPLIT_H
 cudnn.knob_type.SPLIT_K
 cudnn.knob_type.SPLIT_KV
+cudnn.knob_type.SPLIT_KV_RUNTIME
 cudnn.knob_type.SPLIT_K_BUF
 cudnn.knob_type.SPLIT_K_SLC
 cudnn.knob_type.SPLIT_P_SLC
@@ -1161,6 +1168,7 @@ cudnn.linear_attention.gated_delta_net_v2
 cudnn.linear_attention.gated_delta_net_v2_summary
 cudnn.linear_attention.gated_delta_net_v2_summary_bwd
 cudnn.linear_attention.gated_delta_product
+cudnn.linear_attention.gated_delta_product_open_chunk_size
 cudnn.linear_attention.gated_delta_product_summary
 cudnn.linear_attention.gated_delta_product_summary_bwd
 cudnn.linear_attention.kimi_delta_attention
@@ -1177,6 +1185,7 @@ cudnn.linear_attention.ops.gated_delta_net_v2
 cudnn.linear_attention.ops.gated_delta_net_v2_summary
 cudnn.linear_attention.ops.gated_delta_net_v2_summary_bwd
 cudnn.linear_attention.ops.gated_delta_product
+cudnn.linear_attention.ops.gated_delta_product_open_chunk_size
 cudnn.linear_attention.ops.gated_delta_product_summary
 cudnn.linear_attention.ops.gated_delta_product_summary_bwd
 cudnn.linear_attention.ops.kimi_delta_attention
@@ -1227,6 +1236,7 @@ cudnn.moe_ep.MoeEp.token_padding_size
 cudnn.moe_ep.MoeEp.top_k
 cudnn.moe_ep.MoeEp.training_backward
 cudnn.moe_ep.MoeEp.training_backward_tuning
+cudnn.moe_ep.MoeEp.training_backward_with_wgrad
 cudnn.moe_ep.MoeEp.training_forward
 cudnn.moe_ep.MoeEp.training_forward_tuning
 cudnn.moe_ep.MoeEp.training_symmetric_buffers
@@ -1450,6 +1460,7 @@ cudnn.moe_ep.MoeEpTuningConfig.dgrad_optimization
 cudnn.moe_ep.MoeEpTuningConfig.epi_flag_batch
 cudnn.moe_ep.MoeEpTuningConfig.fc2_bulk_store
 cudnn.moe_ep.MoeEpTuningConfig.group_hint
+cudnn.moe_ep.MoeEpTuningConfig.input_dedup_mode
 cudnn.moe_ep.MoeEpTuningConfig.mixed_cga
 cudnn.moe_ep.MoeEpTuningConfig.scheduling
 cudnn.moe_ep.MoeEpTuningConfig.token_back_mode
@@ -1642,7 +1653,14 @@ cudnn.ops.LmHeadLogprobPlan.get_workspace_size
 cudnn.ops.SimplifiedSparseAttentionMetadata
 cudnn.ops.SimplifiedSparseAttentionMetadata.all_query_rows_valid
 cudnn.ops.SimplifiedSparseAttentionMetadata.fuse_boundary_ops
+cudnn.ops.accept_batch_invariant_recurrent_kda_tokens
 cudnn.ops.b2b_causal_conv1d
+cudnn.ops.batch_invariant_moe_bf16_forward
+cudnn.ops.batch_invariant_moe_fp4_forward
+cudnn.ops.batch_invariant_moe_fp8_per_tensor_forward
+cudnn.ops.batch_invariant_recurrent_kda_extend_forward
+cudnn.ops.batch_invariant_recurrent_kda_forward
+cudnn.ops.batch_invariant_recurrent_kda_verify_forward
 cudnn.ops.block_sparse_attention_backward
 cudnn.ops.block_sparse_attention_backward_jax
 cudnn.ops.block_sparse_attention_backward_metadata
@@ -1657,6 +1675,8 @@ cudnn.ops.cutemok_backward
 cudnn.ops.cutemok_forward
 cudnn.ops.cutemok_prepare
 cudnn.ops.cutemok_quantize_weights
+cudnn.ops.deco_attention_forward
+cudnn.ops.deco_attention_prepare_forward
 cudnn.ops.dense_gemm_backward
 cudnn.ops.dense_gemm_forward
 cudnn.ops.dense_indexer_kl_forward
@@ -1763,7 +1783,10 @@ cudnn.ops.nsa.top_k_reduction_forward
 cudnn.ops.nsa.top_k_reduction_forward_jax
 cudnn.ops.nvfp4_block_scale_dequantize_forward
 cudnn.ops.nvfp4_block_scale_quantize_forward
+cudnn.ops.nvfp4_qdq_forward
+cudnn.ops.nvfp4_qdq_grouped_forward
 cudnn.ops.nvfp4_quantize_forward
+cudnn.ops.prepare_batch_invariant_moe_weights
 cudnn.ops.prepare_mok_training
 cudnn.ops.qsa_backward
 cudnn.ops.qsa_forward
@@ -1775,6 +1798,7 @@ cudnn.ops.qsa_select_forward
 cudnn.ops.quantize_mok_weights
 cudnn.ops.ragged_grouped_gemm_backward
 cudnn.ops.ragged_grouped_gemm_forward
+cudnn.ops.reset_batch_invariant_recurrent_kda_state
 cudnn.ops.rms_norm_forward_jax
 cudnn.ops.sdpa_backward_jax
 cudnn.ops.sdpa_forward_jax

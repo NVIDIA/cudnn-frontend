@@ -507,6 +507,7 @@ def test_native_dense_engine_follows_the_bound_handle_stream():
         cudnn.destroy_handle(handle)
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.L0
 def test_engine_lane_wraps_the_adapter_entry_in_the_stream_context():
     """The adapter glue is protected by ONE outer guard: pin it structurally.

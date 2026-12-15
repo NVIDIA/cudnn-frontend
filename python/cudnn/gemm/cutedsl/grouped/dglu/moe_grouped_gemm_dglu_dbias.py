@@ -82,7 +82,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel(StreamingInputSignalMixin):
     and epilogue warps. The epilogue computes dSwiGLU or dGeGLU gradients,
     reduces dprob, optionally reduces dbias, and writes D.
 
-    :param streaming_signal_capacity, use_pdl, launch_pdl_dependents_at_entry: a streaming input producer of A (the
+    :param streaming_signal_capacity, use_pdl, launch_pdl_dependents_at_entry, producer_is_pdl_primary: a streaming input producer of A (the
         dispatched output gradient); see docs/operations/moe/streaming_signal_contract.md (section 4a).
     """
 
@@ -127,7 +127,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel(StreamingInputSignalMixin):
             fix_pad_size=MoEGroupedGemmDgluDbiasBf16Kernel.FIX_PAD_SIZE,
             n_align=32,
             tile_n_align=32,
-        ) and act_func in ["dswiglu", "dgeglu"]
+        ) and act_func in ("dswiglu", "dgeglu", "dsituglu")
 
     def __init__(
         self,
@@ -149,6 +149,9 @@ class MoEGroupedGemmDgluDbiasBf16Kernel(StreamingInputSignalMixin):
         streaming_signal_capacity: Optional[int] = None,
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
+        producer_is_pdl_primary: bool = False,
+        situ_beta1: float = 4.0,
+        situ_beta2: float = 25.0,
     ):
         # Validate FIX_PAD_SIZE compatibility with tile size
         mma_tile_m = mma_tiler_mn[0]
@@ -160,7 +163,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel(StreamingInputSignalMixin):
             raise ValueError("Expert count > 1024 is not supported.")
         if not isinstance(weight_mode, MoEWeightMode):
             raise TypeError(f"weight_mode must be a MoEWeightMode, got {type(weight_mode)}")
-        if act_func not in ["dswiglu", "dgeglu"]:
+        if act_func not in ("dswiglu", "dgeglu", "dsituglu"):
             raise ValueError(f"Invalid activation function: {act_func}")
         self.init_streaming_input_signal(
             streaming_signal_capacity,
@@ -170,6 +173,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel(StreamingInputSignalMixin):
             unmet_requirement=None if weight_mode == MoEWeightMode.DENSE else "dense weights",
             use_pdl=use_pdl,
             launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
+            producer_is_pdl_primary=producer_is_pdl_primary,
             launches_helper=weight_mode == MoEWeightMode.DISCRETE or (use_dynamic_sched and streaming_signal_capacity is None),
         )
 
@@ -237,6 +241,8 @@ class MoEGroupedGemmDgluDbiasBf16Kernel(StreamingInputSignalMixin):
         self.weight_mode = weight_mode
 
         self.act_func = act_func
+        self.situ_beta1 = float(situ_beta1)
+        self.situ_beta2 = float(situ_beta2)
         self.geglu_alpha = geglu_alpha
         self.glu_clamp_max = glu_clamp_max
         self.glu_clamp_min = glu_clamp_min
@@ -1012,6 +1018,149 @@ class MoEGroupedGemmDgluDbiasBf16Kernel(StreamingInputSignalMixin):
             d2_vec = acc_vec * mProb * swish
             primal = ab2_vec_load * swish * mProb if cutlass.const_expr(activation_vec is not None) else None
             return d1_vec, d2_vec, dprob_swiglu, primal
+
+    @cute.jit
+    def dsituglu(
+        self,
+        acc_vec: cute.Tensor,
+        gate_vec: cute.Tensor,
+        up_vec: cute.Tensor,
+        mProb: Float32,
+        beta_val: Float32,
+        square_alpha: Float32,
+        dprob_vec: cute.Tensor,
+        activation_vec: Optional[cute.Tensor],
+    ):
+        dgate_vec = cute.make_rmem_tensor(acc_vec.shape, cutlass.Float32)
+        dup_vec = cute.make_rmem_tensor(acc_vec.shape, cutlass.Float32)
+        beta1_f32 = cutlass.Float32(self.situ_beta1)
+        beta2_f32 = cutlass.Float32(self.situ_beta2)
+        beta1_rcp = cutlass.Float32(1.0 / self.situ_beta1)
+        beta2_rcp = cutlass.Float32(1.0 / self.situ_beta2)
+        square_alpha_f32 = cutlass.Float32(square_alpha)
+        beta_val_f32 = cutlass.Float32(beta_val)
+        mprob_f32 = cutlass.Float32(mProb)
+
+        # Match the block-scaled K3 specialization regardless of vector_f32;
+        # that knob still controls the common dprob reduction.
+        if cutlass.const_expr(self.situ_beta1 == 4.0):
+            fmul2 = partial(cute.arch.mul_packed_f32x2, rnd="rn", ftz=False)
+            fadd2 = partial(cute.arch.add_packed_f32x2, rnd="rn", ftz=False)
+            square_alpha2 = (square_alpha_f32, square_alpha_f32)
+            beta_val2 = (beta_val_f32, beta_val_f32)
+            beta1_2 = (beta1_f32, beta1_f32)
+            beta2_2 = (beta2_f32, beta2_f32)
+            beta1_rcp2 = (beta1_rcp, beta1_rcp)
+            beta2_rcp2 = (beta2_rcp, beta2_rcp)
+            mprob2 = (mprob_f32, mprob_f32)
+            ones2 = (cutlass.Float32(1.0), cutlass.Float32(1.0))
+            halves2 = (cutlass.Float32(0.5), cutlass.Float32(0.5))
+            twos2 = (cutlass.Float32(2.0), cutlass.Float32(2.0))
+
+            for i in cutlass.range(0, cute.size(acc_vec), 2, unroll_full=True):
+                grad = fmul2((acc_vec[i], acc_vec[i + 1]), square_alpha2)
+                if cutlass.const_expr(self.round_dgrad_to_input_dtype):
+                    grad = (
+                        grad[0].to(self.a_dtype).to(self.acc_dtype),
+                        grad[1].to(self.a_dtype).to(self.acc_dtype),
+                    )
+                gate = fmul2(
+                    (
+                        gate_vec[i].to(cutlass.Float32),
+                        gate_vec[i + 1].to(cutlass.Float32),
+                    ),
+                    beta_val2,
+                )
+                up = fmul2(
+                    (
+                        up_vec[i].to(cutlass.Float32),
+                        up_vec[i + 1].to(cutlass.Float32),
+                    ),
+                    beta_val2,
+                )
+                gate_scaled = fmul2(gate, beta1_rcp2)
+                up_scaled = fmul2(up, beta2_rcp2)
+                gate_tanh = (
+                    cute.math.tanh(gate_scaled[0], fastmath=True),
+                    cute.math.tanh(gate_scaled[1], fastmath=True),
+                )
+                up_tanh = (
+                    cute.math.tanh(up_scaled[0], fastmath=True),
+                    cute.math.tanh(up_scaled[1], fastmath=True),
+                )
+                gate_tanh_sq = fmul2(gate_tanh, gate_tanh)
+                gate_tanh_denom = fadd2(ones2, gate_tanh_sq)
+                gate_tanh_denom_rcp = (
+                    cute.arch.rcp_approx(gate_tanh_denom[0]),
+                    cute.arch.rcp_approx(gate_tanh_denom[1]),
+                )
+                sigmoid = fadd2(
+                    halves2,
+                    fmul2(gate_tanh, gate_tanh_denom_rcp),
+                )
+                gate_value = fmul2(fmul2(beta1_2, gate_tanh), sigmoid)
+                up_value = fmul2(beta2_2, up_tanh)
+                gate_tanh_denom_rcp_sq = fmul2(
+                    gate_tanh_denom_rcp,
+                    gate_tanh_denom_rcp,
+                )
+                gate_grad_inner = fadd2(
+                    halves2,
+                    fmul2(
+                        twos2,
+                        fmul2(gate_tanh, gate_tanh_denom_rcp_sq),
+                    ),
+                )
+                one_minus_gate_tanh_sq = fadd2(
+                    ones2,
+                    (-gate_tanh_sq[0], -gate_tanh_sq[1]),
+                )
+                gate_grad = fmul2(one_minus_gate_tanh_sq, gate_grad_inner)
+                up_tanh_sq = fmul2(up_tanh, up_tanh)
+                up_grad = fadd2(ones2, (-up_tanh_sq[0], -up_tanh_sq[1]))
+                activation_grad = fmul2(grad, mprob2)
+                dgate = fmul2(fmul2(activation_grad, up_value), gate_grad)
+                dup = fmul2(fmul2(activation_grad, gate_value), up_grad)
+                dgate_vec[i], dgate_vec[i + 1] = dgate
+                dup_vec[i], dup_vec[i + 1] = dup
+                if cutlass.const_expr(self.generate_dprob):
+                    dprob = fmul2(fmul2(grad, gate_value), up_value)
+                    dprob_vec[i], dprob_vec[i + 1] = dprob
+                if cutlass.const_expr(activation_vec is not None):
+                    primal_pair = fmul2(fmul2(gate_value, up_value), mprob2)
+                    activation_vec[i], activation_vec[i + 1] = primal_pair
+
+            if cutlass.const_expr(self.generate_dprob):
+                dprob_vec = dprob_vec.load()
+            primal = activation_vec.load() if cutlass.const_expr(activation_vec is not None) else None
+            return dgate_vec.load(), dup_vec.load(), dprob_vec, primal
+
+        for i in cutlass.range_constexpr(cute.size(acc_vec)):
+            grad = acc_vec[i] * square_alpha_f32
+            if cutlass.const_expr(self.round_dgrad_to_input_dtype):
+                grad = grad.to(self.a_dtype).to(self.acc_dtype)
+            gate = gate_vec[i].to(cutlass.Float32) * beta_val_f32
+            up = up_vec[i].to(cutlass.Float32) * beta_val_f32
+            gate_tanh = cute.math.tanh(gate * beta1_rcp, fastmath=True)
+            up_tanh = cute.math.tanh(up * beta2_rcp, fastmath=True)
+            sigmoid = cute.arch.rcp_approx(cutlass.Float32(1.0) + cute.math.exp(-gate, fastmath=True))
+            gate_value = beta1_f32 * gate_tanh * sigmoid
+            up_value = beta2_f32 * up_tanh
+            gate_grad = (cutlass.Float32(1.0) - gate_tanh * gate_tanh) * sigmoid
+            gate_grad = gate_grad + beta1_f32 * gate_tanh * sigmoid * (cutlass.Float32(1.0) - sigmoid)
+            up_grad = cutlass.Float32(1.0) - up_tanh * up_tanh
+            activation_grad = grad * mprob_f32
+            dgate_vec[i] = activation_grad * up_value * gate_grad
+            dup_vec[i] = activation_grad * gate_value * up_grad
+            if cutlass.const_expr(self.generate_dprob):
+                dprob_vec[i] = grad * gate_value * up_value
+            if cutlass.const_expr(activation_vec is not None):
+                activation_vec[i] = (gate_value * up_value) * mprob_f32
+
+        if cutlass.const_expr(self.generate_dprob):
+            dprob_vec = dprob_vec.load()
+        primal = activation_vec.load() if cutlass.const_expr(activation_vec is not None) else None
+        return dgate_vec.load(), dup_vec.load(), dprob_vec, primal
 
     @cute.jit
     def dgeglu(
@@ -1905,6 +2054,10 @@ class MoEGroupedGemmDgluDbiasBf16Kernel(StreamingInputSignalMixin):
                     elif cutlass.const_expr(self.act_func == "dgeglu"):
                         d1_vec, d2_vec, dprob_swiglu, primal = self.dgeglu(
                             acc_vec, ab1_vec_load, ab2_vec_load, mProb, beta_val, square_alpha, linear_offset, dprob_swiglu, activation_vec
+                        )
+                    elif cutlass.const_expr(self.act_func == "dsituglu"):
+                        d1_vec, d2_vec, dprob_swiglu, primal = self.dsituglu(
+                            acc_vec, ab1_vec_load, ab2_vec_load, mProb, beta_val, square_alpha, dprob_swiglu, activation_vec
                         )
 
                     if cutlass.const_expr(self.generate_dprob):

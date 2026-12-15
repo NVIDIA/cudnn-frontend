@@ -140,7 +140,10 @@ from cudnn.frost.tile_dsl.barrier import (
     Scope,
     advance,
     wait,
+    wait_on_dependent_grids,
 )
+from cudnn.frost.tile_dsl.barrier import PipelineState as _PipelineState, wait as _mb_wait
+from cudnn.sdpa.fwd.kernels.sm100.split_combine import G_LEAN_SMALL as _FOLD_MAX_SPLITS, lean_fold_quad, lean_fold_stats
 from cudnn.frost.tile_dsl.scheduler import (
     Sched,
     scheduler_warp_loop,
@@ -286,7 +289,7 @@ vTmaTransactionBytes = vBufferElems * CFG.BPE
 CGA_TILE_M = CFG.TILES_Q * CFG.TILE_M * CFG.CTA_MMA
 THD_PERSISTENT = True
 from cudnn.sdpa.fwd.kernels.thd_helpers import build_thd_meta_o_descs_kernel as _build_thd_meta_o_descs_kernel, TENSOR_MAP_QWORDS, THD_SETUP_THREADS
-from cudnn.frost.tile_dsl.thd import exit_if_dead_thd_cluster, thd_port_origin
+from cudnn.frost.tile_dsl.thd import THD_LIVE_OFF, exit_if_dead_thd_cluster, thd_port_origin
 from cudnn.sdpa.fwd.kernels.thd_origins import (
     origin_tensors,
     origin_tma_slice,
@@ -297,7 +300,7 @@ from cudnn.sdpa.fwd.kernels._thd_split_host import host as _host_thd_split, comp
 
 _TENSOR_MAP_QWORDS = TENSOR_MAP_QWORDS
 
-_sdpa_h = make_sdpa_helpers(CFG, lpt_q_tiles_in_cga_units=True)
+_sdpa_h = make_sdpa_helpers(CFG, lpt_q_tiles_in_cga_units=True, live_first_decode=bool(getattr(PARAMS, "device_split", False)))
 # qtrim variant: collapses the KV loop for tiles entirely past the per-batch
 # actual Q length (SEQ_Q_LENS_PRESENT; folds to plain bounds otherwise).
 _bounds_for_tile = _sdpa_h.bounds_for_tile_qtrim
@@ -334,14 +337,18 @@ _split_h = make_split_helpers(
     dispatch_decode_payload=_dispatch_decode_payload,
 )
 SPLIT_KV = _split_h.SPLIT_KV
+# PARAMS.runtime_split: the split count is a launch argument; SPLIT_KV then only says the split path is on.
+RUNTIME_SPLIT = bool(getattr(PARAMS, "runtime_split", False))
+DEVICE_SPLIT = bool(getattr(PARAMS, "device_split", False))
 _FP32_PARTIALS = SPLIT_KV > 1
 # Early Q release: the Q slab is released by the MMA's last BMM1 of a tile (its commit), not by the O store's return edge (the Q u O alias
 # handshake), so the TMA-LDG warp loads the NEXT tile's Q while this tile is still in its tail -- a tile of one or two KV steps (a sliding window,
 # a short cache at batch) no longer pays the O drain + alias round trip + Q load latency in series.  It needs O out of the slab: the fp32 split
 # partials already go straight from TMEM to the workspace, and the dense / paged half output is stored directly by the correction warps
-# (DIRECT_O). Unsplit THD keeps the staged TMA store; split THD writes FP32 partials directly, so it can release Q after the final BMM1 too.
+# (DIRECT_O). Split THD writes FP32 partials directly, so it can release Q after the final BMM1 too; unsplit THD stores O directly on the
+# batch-invariant class (each row at its sequence's O origin) and keeps the staged TMA store elsewhere.
 # ``PARAMS.early_q`` (the adapter's claim of the measured cc) gates it: a part nobody measured keeps the staged store.
-EARLY_Q = bool(PARAMS.early_q) and (not CFG.THD_VARLEN or _FP32_PARTIALS) and (not RAGGED_Q)
+EARLY_Q = bool(PARAMS.early_q) and (not CFG.THD_VARLEN or _FP32_PARTIALS or bool(getattr(CFG, "BI", 0))) and (not RAGGED_Q)
 DIRECT_O = EARLY_Q and not _FP32_PARTIALS
 # Quadrant-cooperative softmax (``PARAMS.decode_quad``, the d64 flavor).  A decode step has at most QUAD_ROWS = 32 live Q rows (S_q x PACK_G), a quarter
 # of the tile's 128 TMEM lanes, yet each of the four softmax warps -- one per lane quadrant -- exponentiates all 128 key columns of its 32 lanes, so the
@@ -379,7 +386,8 @@ _E2E_ENABLED = (
 # correction warps merge finished chunks into a register accumulator (_bi_merge). The exp2 form is the class's, the same in
 # every rendering (masked or interior tile, window or not, cc 10.0 or 10.3).
 BI = bool(getattr(CFG, "BI", 0))
-BI_CT = int(getattr(CFG, "BI_CHUNK_TILES", 0))
+# 0 is the prefill-optimized class: one chunk over every key tile, so no tile index ever starts another.
+BI_CT = int(getattr(CFG, "BI_CHUNK_TILES", 0)) or (1 << 30)
 if BI:
     _E2E_ENABLED = bool(CFG.BI_E2E)
 # The class's quadrant placement (BI and QUAD, batch_invariant_quad.py): the live rows sit in all four lane quadrants as
@@ -428,21 +436,24 @@ PAGE_SIZE = CFG.PAGE_SIZE if PAGED_KV else 0
 KV_BOX_ROWS = min(PAGE_SIZE, CFG.TILE_N) if PAGED_KV else CFG.TILE_N
 KV_BOXES = CFG.TILE_N // KV_BOX_ROWS
 # Pages below 8 keys: the TMA-LDG warp's 32 lanes gather each K / V tile with 16 B cp.async (one box per page is too many
-# serial issues). Lane l copies granule l % 16 of keys l // 16, +2, ...; the MMA warp fences the async proxy after the wait.
+# serial issues). A key row is TMA_GATHER_GRANS granules (16 at D128, 8 at D64): lane l copies granule l % GRANS of keys
+# l // GRANS, + 32 / GRANS, ...; the MMA warp fences the async proxy after the wait.
 TMA_GATHER = (
     PAGED_KV
     and PAGE_SIZE < 8
     and not LOW_BIT_KV
     and CFG.TILE_N == 128
-    and CFG.TILE_K == 128
-    and CFG.TILE_O == 128
+    and CFG.TILE_K == CFG.TILE_O
+    and CFG.TILE_K in (64, 128)
     and CFG.BPE == 2
     and CFG.K_SWZ_BYTES == 128
     and CFG.V_SWZ_BYTES == 128
 )
 if PAGED_KV and PAGE_SIZE < 8 and not TMA_GATHER:
-    raise ValueError(f"d128 single-Q: pages of {PAGE_SIZE} keys are gathered on the half D128 tile only")
-TMA_GATHER_KEYS_PER_LANE = CFG.TILE_N // 2
+    raise ValueError(f"d128 single-Q: pages of {PAGE_SIZE} keys are gathered on the D64 / half D128 tile only")
+TMA_GATHER_GRANS = CFG.TILE_K * CFG.BPE // 16
+TMA_GATHER_KEY_STEP = 32 // TMA_GATHER_GRANS
+TMA_GATHER_KEYS_PER_LANE = CFG.TILE_N // TMA_GATHER_KEY_STEP
 TMA_GATHER_SLOTS = CFG.TILE_N // max(PAGE_SIZE, 1)
 TMA_GATHER_SLOT_REGS = max(TMA_GATHER_SLOTS // 32, 1)
 
@@ -486,6 +497,67 @@ def read_clc_payload(sched, base_word):
 # === Kernel ===
 
 
+# The device-chosen THD split count (PARAMS.runtime_split, n_splits 0): the wave-count rule over the live lengths the setup
+# launch published -- live units (the unscaled total) and the longest KV -- capped by DEVICE_SPLIT_MAX
+# and by the partial reservation at the launch's slab pitch, with a floor of 2 (a split plan never runs a single partial when two fit).
+from cudnn.sdpa.fwd.prepared import DEVICE_SPLIT_MAX
+
+
+@cute.jit
+def _partial_extent(n_splits):
+    extent = n_splits
+    if n_splits <= cutlass.Int32(0):
+        extent = cutlass.Int32(DEVICE_SPLIT_MAX)
+    return extent
+
+
+@cute.jit
+def _device_split_count(meta_t, n_batch, sm_count, split_rows, split_pitch):
+    meta = cutlass.make_array_view(meta_t)
+    lane = cute.arch.thread_idx()[0] % cutlass.Int32(32)
+    units = cute.math.max(cutlass.Int32(meta[THD_LIVE_OFF(n_batch)]), cutlass.Int32(1))
+    max_kv = cutlass.Int32(0)
+    for b in cutlass.range(lane, n_batch, 32, unroll=1):
+        max_kv = cute.math.max(max_kv, cutlass.Int32(meta[b]))
+    for i in cutlass.range_constexpr(5):
+        max_kv = cute.math.max(max_kv, cute.arch.shuffle_sync_bfly(max_kv, 1 << i))
+    sms = cute.math.max(sm_count, cutlass.Int32(1))
+    kv_tiles = (max_kv + cutlass.Int32(CFG.TILE_N - 1)) // cutlass.Int32(CFG.TILE_N)
+    # Partial slabs are split_pitch tokens per split (the bound Q rows, which can exceed the live total), and the partial
+    # Stats are head-major with that pitch, so count x pitch must fit the split_rows reservation.
+    ws_cap = split_rows // cute.math.max(split_pitch, cutlass.Int32(1))
+    cap = cute.math.min(cute.math.min(cutlass.Int32(DEVICE_SPLIT_MAX), kv_tiles // cutlass.Int32(4)), ws_cap)
+    # One candidate count per lane; the warp minimum of (work, count) is the serial search's first minimum.
+    s = lane + cutlass.Int32(2)
+    work = ((units * s + sms - cutlass.Int32(1)) // sms) * ((kv_tiles + s - cutlass.Int32(1)) // s)
+    none = cutlass.Int32(0x7FFFFFFF)
+    one_wave, three_waves = none, none
+    if s <= cute.math.min(cap, sms // units):
+        one_wave = work * cutlass.Int32(32) + s
+    if s <= cute.math.min(cap, cutlass.Int32(3) * sms // units):
+        three_waves = work * cutlass.Int32(32) + s
+    for i in cutlass.range_constexpr(5):
+        one_wave = cute.math.min(one_wave, cute.arch.shuffle_sync_bfly(one_wave, 1 << i))
+        three_waves = cute.math.min(three_waves, cute.arch.shuffle_sync_bfly(three_waves, 1 << i))
+    best = cutlass.Int32(0)
+    if one_wave != none:
+        best = one_wave % cutlass.Int32(32)
+    elif (max_kv >= cutlass.Int32(4096)) & (three_waves != none):
+        # Caches of 4K keys or more take three waves when no split fits one.
+        best = three_waves % cutlass.Int32(32)
+    if best > cutlass.Int32(1):
+        # Long caches (and GQA16) refuse a split whose waves outnumber its partitions.
+        if (max_kv > cutlass.Int32(16384)) | cutlass.Boolean(CFG.QH_PER_KH == 16):
+            if (units * best + sms - cutlass.Int32(1)) // sms > best:
+                best = cutlass.Int32(0)
+    count = cutlass.Int32(1)
+    if ws_cap >= cutlass.Int32(2):
+        count = cutlass.Int32(2)
+    if best > cutlass.Int32(1):
+        count = best
+    return count
+
+
 @cute.kernel
 def _kernel(
     tma_q_desc: cutlass.GridConstant[tmap.TensorMap],
@@ -524,6 +596,8 @@ def _kernel(
     o_direct: Optional[cute.Tensor] = None,
     thd_origins: Optional[cute.Tensor] = None,
     o_scale: Optional[cutlass.Float32] = None,
+    # The origins row of O under THD_VARLEN with origins (-1: O is bound without offsets and sits at the compact Q prefix).
+    thd_o_row: cutlass.Constexpr[int] = 3,
     # NVFP4 K/V: the E4M3 block scales, K's / V's view with D -> D / 16 (None-specialized otherwise).
     sf_k_tensor: Optional[cute.Tensor] = None,
     sf_v_tensor: Optional[cute.Tensor] = None,
@@ -531,7 +605,24 @@ def _kernel(
     key_mask: Optional[cute.Tensor] = None,
     k_pool: Optional[cute.Tensor] = None,
     v_pool: Optional[cute.Tensor] = None,
+    n_splits: cutlass.Int32 = 1,
+    # A device-chosen count (n_splits 0): the partial token budget, the SM count, and the word the combine reads it from.
+    split_rows: cutlass.Int32 = 0,
+    split_sm_count: cutlass.Int32 = 0,
+    split_pitch: cutlass.Int32 = 0,
+    split_count: Optional[cute.Tensor] = None,
+    use_pdl: cutlass.Constexpr[bool] = False,
+    # In-launch reduction (compile(cluster_combine=True)): the caller's final O [B, S_q, H_q, d_v] and Stats [B, H_q, S_q]; the partial
+    # slabs stay on o_partial_f32 / lse_tensor.  None (None-specialized) is the two-launch form, whose traced code is unchanged.
+    final_o_tensor: Optional[cute.Tensor] = None,
+    final_lse_tensor: Optional[cute.Tensor] = None,
 ) -> None:
+    rt_splits = n_splits if RUNTIME_SPLIT else None
+    if cutlass.const_expr(use_pdl):
+        # Programmatic dependent launch: every global access of every role is below this wait (the THD dead-cluster exit
+        # reads lengths a setup launch writes). No explicit release: dependents start when this grid exits, since an
+        # early release in a long persistent primary parks the dependent's CTAs on SMs this grid still needs.
+        wait_on_dependent_grids()
     if cutlass.const_expr(PARAMS.thd_batch_one):
         # Fold the generic batch scan and split-index quotient/remainder.
         # Only the declared batch capacity is fixed; Q/KV lengths stay live.
@@ -542,13 +633,25 @@ def _kernel(
     bidx = cute.arch.block_idx()[0]
     bidy = cute.arch.block_idx()[1]
     bidz = cute.arch.block_idx()[2]
+    if cutlass.const_expr(final_o_tensor is not None):
+        # One unit's chunks are one thread-block cluster, so the launch puts the split on the fast index of z (batch * SPLIT_KV + split);
+        # the decoders read the split-major order (batch + split * B).
+        bidz = (bidz % cutlass.Int32(SPLIT_KV)) * n_batch + bidz // cutlass.Int32(SPLIT_KV)
+
+    if cutlass.const_expr(DEVICE_SPLIT):
+        if n_splits <= cutlass.Int32(0):
+            # Every CTA derives the same count from the setup's published live lengths.
+            # Warp-uniform, like the n_splits parameter it replaces: the split decode in every role stays off the vector datapath.
+            rt_splits = cute.arch.make_warp_uniform(_device_split_count(seq_kv_lens_tensor, n_batch, split_sm_count, split_rows, split_pitch))
+            if (bidx == cutlass.Int32(0)) & (tidx == cutlass.Int32(0)):
+                cutlass.make_array_view(split_count)[0] = rt_splits.to(cutlass.Float32)
 
     if cutlass.const_expr(CFG.THD_VARLEN and (SPLIT_KV > 1 or thd_origins is not None)):
         # Physical maps have no initialized sentinel for dead initial units.
         # The split decoder folds its composite batch modulo n_batch. Reject
         # dead initial units before that fold could turn the sentinel into a
         # real sequence and an out-of-range partial split.
-        exit_if_dead_thd_cluster(seq_kv_lens_tensor, n_batch, CFG.CGA_M)
+        exit_if_dead_thd_cluster(seq_kv_lens_tensor, n_batch, CFG.CGA_M, rt_splits)
 
     # SMEM in Q u O / K / V order — Tcgen05SmemDesc.build truncates start_address
     # past ~256 KiB so this order keeps the MMA operands in low SMEM.
@@ -787,6 +890,7 @@ def _kernel(
             leader_cta_id=leader_cta_id,
             cta_in_pair=cta_in_pair,
             qh_per_kh=qh_per_kh,
+            n_splits=rt_splits,
             **({"key_mask": key_mask} if KEY_MASK else {}),
         )
 
@@ -819,6 +923,8 @@ def _kernel(
             sMerge=sMerge,
             thd_origins=thd_origins,
             o_scale=o_scale,
+            n_splits=rt_splits,
+            thd_o_row=thd_o_row,
         )
 
     elif warp_idx == CFG.MMA_WARP_ID:
@@ -839,6 +945,7 @@ def _kernel(
             mcast_mask=mcast_mask,
             cta_in_pair=cta_in_pair,
             qh_per_kh=qh_per_kh,
+            n_splits=rt_splits,
         )
 
     elif warp_idx == CFG.TMALDG_WARP_ID:
@@ -882,6 +989,7 @@ def _kernel(
             sf_k_tensor=sf_k_tensor,
             sf_v_tensor=sf_v_tensor,
             th=th,
+            n_splits=rt_splits,
         )
 
     elif warp_idx == CFG.TMASTG_WARP_ID:
@@ -898,6 +1006,7 @@ def _kernel(
             qh_per_kh=qh_per_kh,
             seqlen_kv=seqlen_kv,
             o_desc_words=o_desc_words,
+            n_splits=rt_splits,
         )
 
     else:  # warp_idx == CFG.SCHED_WARP_ID, or (mixed FP8 K/V) a converter warp
@@ -907,17 +1016,102 @@ def _kernel(
                     sK=sK, sV=sV, sKV_copy=sKV_copy, mb_kv_copy=mb_kv_copy, mb_raw_empty=mb_raw_empty, raw_cmd=raw_cmd, bars=bars, sSF=sSF, th=th
                 )
             else:
-                _scheduler_role(sched, seq_kv_lens_tensor, n_batch)
+                _scheduler_role(sched, seq_kv_lens_tensor, n_batch, rt_splits)
+        elif cutlass.const_expr(final_o_tensor is not None):
+            _scheduler_end_of_work(sched)
         else:
-            _scheduler_role(sched, seq_kv_lens_tensor, n_batch)
+            _scheduler_role(sched, seq_kv_lens_tensor, n_batch, rt_splits)
+
+    if cutlass.const_expr(final_o_tensor is not None):
+        # In-launch reduction.  Every thread of every chunk reaches this point: the roles above cover all warps and none returns early
+        # (an empty KV range still publishes the identity partial).  The ordered cluster barrier publishes each chunk's global partial
+        # stores to its peers, so nothing below reads a slab cell before the chunk that owns it stored it in THIS launch.
+        nvvm.barrier_cluster_arrive_aligned()
+        nvvm.barrier_cluster_wait_aligned()
+        if warp_idx < CFG.MMA_WARP_ID:
+            _cluster_fold(
+                o_partial_f32,
+                lse_tensor,
+                final_o_tensor,
+                final_lse_tensor,
+                bidx,
+                bidy,
+                bidz,
+                cta_in_pair,
+                n_q_supers,
+                n_qh,
+                n_batch,
+                seq_kv_lens_tensor,
+                qh_per_kh,
+                seqlen_q,
+                seqlen_kv,
+                tidx,
+            )
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
+
+# The in-launch reduction runs on the softmax and correction warpgroups (their register budgets hold the fold); the service warps only
+# pass the cluster barrier.
+_FOLD_THREADS = CFG.MMA_WARP_ID * 32
 
 
 @cute.jit
-def _scheduler_role(sched, seq_kv_lens_tensor, n_batch):
-    """Scheduler warp: the CLC work-claim loop."""
+def _scheduler_end_of_work(sched):
+    """The in-launch reduction's scheduler: each CTA runs its one grid unit, so the warp publishes the end of work once.  A try_cancel
+    would hand this CTA a unit of another cluster, whose peers then never reach its cluster barrier."""
+    state = _PipelineState.start()
+    _mb_wait(sched.mb_read_tile_id.subview(state.idx), state.phase)
+    if nvvm.elect_sync():
+        tile = cute.make_tensor(
+            cute.make_ptr(
+                cutlass.Int32,
+                sched.tile_id_smem.subview(state.idx * cutlass.Int32(8)).data_ptr().toint(cutlass.Int32),
+                cutlass.AddressSpace.smem,
+                assumed_align=16,
+            ),
+            cute.make_layout(4),
+        )
+        for w in cutlass.range_constexpr(4):
+            tile[w] = cutlass.Int32(0)
+        nvvm.mbarrier_arrive(sched.mb_scheduler.subview(state.idx))
+    nvvm.bar_warp_sync(cute.arch.FULL_MASK)
+
+
+@cute.jit
+def _cluster_fold(
+    o_partial, lse_partial, final_o, final_lse, bidx, bidy, bidz, cta_in_pair, n_q_supers, n_qh, n_batch, seq_kv_lens_t, qh_per_kh, seqlen_q, seqlen_kv, tidx
+):
+    """Fold this unit's live (row, four-column) groups over the cluster's SPLIT_KV x _FOLD_THREADS threads with the separate pass's
+    lean sequence (split_combine.lean_fold_quad): thread t of chunk s owns the groups s * _FOLD_THREADS + t + k * SPLIT_KV *
+    _FOLD_THREADS, so every final element has one writer and the reduction order is the split index."""
+    q_super_idx, head_idx, batch_idx, split_idx = _decode_initial_split(
+        bidx, bidy, bidz, cta_in_pair, n_q_supers, n_qh, n_batch, seq_kv_lens_t, qh_per_kh, seqlen_kv
+    )
+    fold_quads = cutlass.const_expr(final_o.shape[3]) // 4
+    fold_threads = SPLIT_KV * _FOLD_THREADS
+    tok0 = q_super_idx * cutlass.Int32(TOKENS_PER_TILE)
+    live_tok = cute.math.max(cute.math.min(seqlen_q - tok0, cutlass.Int32(TOKENS_PER_TILE)), cutlass.Int32(0))
+    live_items = live_tok * cutlass.Int32(HEADS_PER_TILE * fold_quads)
+    me = split_idx * cutlass.Int32(_FOLD_THREADS) + tidx
+    if cutlass.const_expr(final_lse is not None):
+        final_lse_arr = cutlass.make_array_view(final_lse)
+    for item in cutlass.range((live_items + cutlass.Int32(fold_threads - 1)) // cutlass.Int32(fold_threads), unroll=1):
+        flat = me + item * cutlass.Int32(fold_threads)
+        if flat < live_items:
+            row = flat // cutlass.Int32(fold_quads)
+            d0 = (flat % cutlass.Int32(fold_quads)) * cutlass.Int32(4)
+            tok = tok0 + row // cutlass.Int32(HEADS_PER_TILE)
+            head = head_idx * cutlass.Int32(HEADS_PER_TILE) + row % cutlass.Int32(HEADS_PER_TILE)
+            dead, den, m_safe = lean_fold_quad(o_partial, lse_partial, final_o, n_batch, SPLIT_KV, batch_idx, tok, head, d0)
+            if cutlass.const_expr(final_lse is not None):
+                if d0 == cutlass.Int32(0):
+                    final_lse_arr[batch_idx, head, tok] = lean_fold_stats(dead, den, m_safe)
+
+
+@cute.jit
+def _scheduler_role(sched, seq_kv_lens_tensor, n_batch, n_splits=None):
+    """Scheduler warp: the CLC work-claim loop (``n_splits``: the runtime THD split count, else None)."""
     # cga1: this CTA is always the cluster's first CTA.
     is_cga_first_cta = cutlass.Int32(1) == cutlass.Int32(1)
     if cutlass.const_expr(CFG.THD_VARLEN):
@@ -930,6 +1124,7 @@ def _scheduler_role(sched, seq_kv_lens_tensor, n_batch):
             cutlass.Int32(4) * n_batch + cutlass.Int32(2),
             CGA_SIZE,
             CFG.CGA_M,
+            n_splits,
         )
     else:
         scheduler_warp_loop(sched, CFG.SCHEDULER_STAGES, is_cga_first_cta, CGA_SIZE)
@@ -1066,10 +1261,12 @@ def _stage_block_scales(
 
 
 @cute.jit
-def _stage_th_scales(sf_k, sf_v, side, bt_k, bt_v, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, dense_row, tma_batch, bar):
+def _stage_th_scales(sf_k, sf_v, side, bt_k, bt_v, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, dense_row, tma_batch, bar, thd_rows=None):
     """TH_KV: copy one tile's FP32 per-key K scales, then its V scales, into ``side`` (``TH_SLOT`` floats) with 4-byte
     ``cp.async`` copies hooked to ``bar`` (as :func:`_stage_block_scales`); lane l takes keys l, l + 32, ... A key past the
-    cache or in a page wholly before the sliding window gets 0, so a garbage scale never meets the softmax or P V."""
+    cache or in a page wholly before the sliding window gets 0, so a garbage scale never meets the softmax or P V.
+    Ragged K/V (``thd_rows`` = K's and V's first token rows and the sequence's key count): each side's scale rows start at
+    its port's token origin, since the scales share K's / V's ragged offsets; a key past the sequence gets 0."""
     lane = cute.arch.lane_idx()
     for side_i in cutlass.range_constexpr(2):
         sf = sf_k if side_i == 0 else sf_v
@@ -1084,6 +1281,11 @@ def _stage_th_scales(sf_k, sf_v, side, bt_k, bt_v, batch_idx, kv_head_idx, n_pag
                 first = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)])
                 second = g % cutlass.Int32(PAGE_SIZE)
                 live = cutlass.Int32((slot >= first_page_b) & (slot < n_pages_b))
+            elif cutlass.const_expr(thd_rows is not None):
+                row = kv_tile * cutlass.Int32(CFG.TILE_N) + key
+                second = thd_rows[side_i] + row
+                live = cutlass.Int32(row < thd_rows[2])
+                first = cutlass.Int32(0)
             else:
                 second = dense_row + key
                 live = cutlass.Int32(second < sf.shape[1])
@@ -1117,8 +1319,8 @@ def _warp_gather_tile(slot_addr, pool, block_table_tensor, batch_idx, kv_head_id
     load per copy would sit between the copies and serialize them.
     """
     lane = cute.arch.lane_idx()
-    col = lane % cutlass.Int32(16)
-    key_off = lane // cutlass.Int32(16)
+    col = lane % cutlass.Int32(TMA_GATHER_GRANS)
+    key_off = lane // cutlass.Int32(TMA_GATHER_GRANS)
     sub = col // cutlass.Int32(8)
     gran = col % cutlass.Int32(8)
     # Byte strides stay 64-bit: a padded pool's page or row pitch can exceed 32 bits.
@@ -1136,13 +1338,15 @@ def _warp_gather_tile(slot_addr, pool, block_table_tensor, batch_idx, kv_head_id
         held.append(_select_i32(live, cutlass.Int32(bt[batch_idx, _select_i32(live, slot, cutlass.Int32(0))]), cutlass.Int32(-1)))
     dst_lane = slot_addr + ((sub * cutlass.Int32(CFG.TILE_N * 64) + key_off * cutlass.Int32(64)) * cutlass.Int32(2)).to(cutlass.Int64)
     for i in cutlass.range_constexpr(TMA_GATHER_KEYS_PER_LANE):
-        key = key_off + cutlass.Int32(2 * i)
-        page = cutlass.Int32(cute.arch.shuffle_sync(held[(2 * i) // (32 * PAGE_SIZE)], (key // cutlass.Int32(PAGE_SIZE)) % cutlass.Int32(32)))
+        key = key_off + cutlass.Int32(TMA_GATHER_KEY_STEP * i)
+        page = cutlass.Int32(cute.arch.shuffle_sync(held[(TMA_GATHER_KEY_STEP * i) // (32 * PAGE_SIZE)], (key // cutlass.Int32(PAGE_SIZE)) % cutlass.Int32(32)))
         live = page >= cutlass.Int32(0)
         src = base + cutlass.Uint64(_select_i32(live, page, cutlass.Int32(0)).to(cutlass.Int64) * s_page_b)
         if cutlass.const_expr(PAGE_SIZE > 1):
             src = src + cutlass.Uint64((key % cutlass.Int32(PAGE_SIZE)).to(cutlass.Int64) * s_row_b)
-        dst = dst_lane + ((cutlass.Int32(2 * i * 64) + (gran ^ (key % cutlass.Int32(8))) * cutlass.Int32(8)) * cutlass.Int32(2)).to(cutlass.Int64)
+        dst = dst_lane + ((cutlass.Int32(TMA_GATHER_KEY_STEP * i * 64) + (gran ^ (key % cutlass.Int32(8))) * cutlass.Int32(8)) * cutlass.Int32(2)).to(
+            cutlass.Int64
+        )
         size = _select_i32(live, cutlass.Int32(16), cutlass.Int32(0))
         inline_ptx("cp.async.cg.shared.global [$0], [$1], 16, $2;", write_only_types=[], read_only_args=[dst, src, size])
     inline_ptx("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [$0];", write_only_types=[], read_only_args=[mbar_ptr])
@@ -1183,7 +1387,20 @@ def _mixed_fp8_issue(
     if cutlass.const_expr(th is not None):
         # TH_KV (the K tile's issue): the tile's K and V per-key scales ride the raw K slot's barrier.
         _stage_th_scales(
-            th[0], th[1], th[2], block_table, th[3], batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, dense_row, tma_batch, copy_bar.smem_ptr
+            th[0],
+            th[1],
+            th[2],
+            block_table,
+            th[3],
+            batch_idx,
+            kv_head_idx,
+            n_pages_b,
+            first_page_b,
+            kv_tile,
+            dense_row,
+            tma_batch,
+            copy_bar.smem_ptr,
+            th[4],
         )
         cute.arch.sync_warp()
     copy_bar.arrive(n_bytes=src.elems_per_stage, pred=nvvm.elect_sync())
@@ -1314,6 +1531,7 @@ def _tmaldg_warp_group(
     sf_k_tensor=None,
     sf_v_tensor=None,
     th=None,
+    n_splits=None,
 ):
     """TMA-LDG warp: one Q slab per tile, then K/V through the STAGES_KV ring (mixed FP8 K/V: through the raw slots)."""
     q_empty_phase = cutlass.Int32(1)
@@ -1368,6 +1586,7 @@ def _tmaldg_warp_group(
         seq_kv_lens_tensor,
         qh_per_kh,
         seqlen_kv,
+        n_splits=n_splits,
     )
     # GQA: K/V are indexed by kv-head; with PackGQA the decoded head_idx is the
     # PACKED head (Q head base = head_idx * PACK_G), the KV head is packed head
@@ -1385,11 +1604,13 @@ def _tmaldg_warp_group(
         kv_left = cutlass.Int32(0)
         kv_right = seqlen_kv // cutlass.Int32(CFG.TILE_N)
     elif cutlass.const_expr(CFG.MASK_FLAGS == 0):
-        kv_left, kv_right = _nomask_range_split(seqlen_kv, split_idx)
+        kv_left, kv_right = _nomask_range_split(seqlen_kv, split_idx, n_splits=n_splits)
     else:
         eff_seqlen_kv = _resolve_seqlen_kv(seq_kv_lens_tensor, batch_idx, seqlen_kv)
         eff_seqlen_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
-        bounds_init = _bounds_for_tile_split(q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE)
+        bounds_init = _bounds_for_tile_split(
+            q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE, n_splits=n_splits
+        )
         kv_left = bounds_init.left
         kv_right = bounds_init.right
 
@@ -1428,6 +1649,14 @@ def _tmaldg_warp_group(
             # view's token extent zero-fills through TMA OOB.  Dense: the
             # (B, H, S, D) descriptor's batch coord.
             q_seq_off, kv_seq_off, q_tma_batch = _thd_tma_offsets(seq_kv_lens_tensor, batch_idx, n_batch)
+            th_rows = None
+            if cutlass.const_expr(TH_KV and CFG.THD_VARLEN and not PAGED_KV):
+                # Ragged K/V: the per-key scales follow K's and V's token origins (their ragged offsets are K's and V's).
+                th_k0 = th_v0 = kv_seq_off
+                if cutlass.const_expr(thd_origins is not None):
+                    th_k0 = cutlass.Int32(thd_port_origin(thd_origins, 1, batch_idx, kv_seq_off))
+                    th_v0 = cutlass.Int32(thd_port_origin(thd_origins, 2, batch_idx, kv_seq_off))
+                th_rows = (th_k0, th_v0, eff_seqlen_kv)
             if cutlass.const_expr(thd_origins is not None):
                 q_map = (o_desc_words.iterator.raw_ptr() + (n_batch + 1 + batch_idx) * TENSOR_MAP_QWORDS).tospace(cutlass.AddressSpace.generic)
                 tma_tensormap_acquire(q_map)
@@ -1485,7 +1714,7 @@ def _tmaldg_warp_group(
                         sSF.subview(raw_state.idx * cutlass.Int32(SF_SLOT_BYTES)) if cutlass.const_expr(NVFP4_KV) else None,
                         SF_ROW_K,
                         (
-                            (sf_k_tensor, sf_v_tensor, th[0].subview(raw_state.idx * cutlass.Int32(TH_SLOT)), block_table_v_tensor)
+                            (sf_k_tensor, sf_v_tensor, th[0].subview(raw_state.idx * cutlass.Int32(TH_SLOT)), block_table_v_tensor, th_rows)
                             if cutlass.const_expr(TH_KV)
                             else None
                         ),
@@ -1612,6 +1841,7 @@ def _tmaldg_warp_group(
             seq_kv_lens_tensor,
             qh_per_kh,
             seqlen_kv,
+            n_splits=n_splits,
         )
         q_head_idx = head_idx * cutlass.Int32(HEADS_PER_TILE)
         kv_head_idx = cute.arch.make_warp_uniform(
@@ -1623,11 +1853,13 @@ def _tmaldg_warp_group(
         is_valid_tile = nxt_v & cutlass.Int32(1)
         sched_state = advance(sched_state, CFG.SCHEDULER_STAGES)
         if cutlass.const_expr(CFG.MASK_FLAGS == 0 and SPLIT_KV > 1):
-            kv_left, kv_right = _nomask_range_split(seqlen_kv, split_idx)
+            kv_left, kv_right = _nomask_range_split(seqlen_kv, split_idx, n_splits=n_splits)
         elif cutlass.const_expr(CFG.MASK_FLAGS != 0):
             eff_seqlen_kv = _resolve_seqlen_kv(seq_kv_lens_tensor, batch_idx, seqlen_kv)
             eff_seqlen_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
-            bounds_next = _bounds_for_tile_split(q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE)
+            bounds_next = _bounds_for_tile_split(
+                q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE, n_splits=n_splits
+            )
             kv_left = bounds_next.left
             kv_right = bounds_next.right
             if cutlass.const_expr(PAGED_KV):
@@ -1658,6 +1890,7 @@ def _tmastg_warp_group(
     qh_per_kh,
     seqlen_kv,
     o_desc_words,
+    n_splits=None,
 ):
     """Persistent O-store warp.  First tile from blockIdx; subsequent tiles
     via the scheduler warp's clusterlaunchcontrol.try_cancel.async.
@@ -1681,6 +1914,7 @@ def _tmastg_warp_group(
         seq_kv_lens_tensor,
         qh_per_kh,
         seqlen_kv,
+        n_splits=n_splits,
     )
     is_valid_tile = cutlass.Int32(1)
     sched_state = PipelineState.start()
@@ -1735,6 +1969,7 @@ def _tmastg_warp_group(
             seq_kv_lens_tensor,
             qh_per_kh,
             seqlen_kv,
+            n_splits=n_splits,
         )
         is_valid_tile = nxt_v & cutlass.Int32(1)
         sched_state = advance(sched_state, CFG.SCHEDULER_STAGES)
@@ -1840,6 +2075,7 @@ def _mma_warp_group(
     mcast_mask,
     cta_in_pair,
     qh_per_kh,
+    n_splits=None,
 ):
     """MMA warp (cga1, one Q sub-tile, two S slots): per KV tile i >= 1 issue
     BMM1(i) into slot i % 2 as soon as K(i) has landed, THEN BMM2(i-1) from the
@@ -1915,13 +2151,16 @@ def _mma_warp_group(
             seq_kv_lens_tensor,
             qh_per_kh,
             seqlen_kv,
+            n_splits=n_splits,
         )
         if cutlass.const_expr(CFG.MASK_FLAGS == 0):
-            kv_left, kv_right = _nomask_range_split(seqlen_kv, split_idx)
+            kv_left, kv_right = _nomask_range_split(seqlen_kv, split_idx, n_splits=n_splits)
         else:
             eff_seqlen_kv = _resolve_seqlen_kv(seq_kv_lens_tensor, batch_idx, seqlen_kv)
             eff_seqlen_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
-            bounds_init = _bounds_for_tile_split(q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE)
+            bounds_init = _bounds_for_tile_split(
+                q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE, n_splits=n_splits
+            )
             kv_left = bounds_init.left
             kv_right = bounds_init.right
 
@@ -2056,15 +2295,16 @@ def _mma_warp_group(
                 seq_kv_lens_tensor,
                 qh_per_kh,
                 seqlen_kv,
+                n_splits=n_splits,
             )
             is_valid_tile = nxt_v & cutlass.Int32(1)
             if cutlass.const_expr(CFG.MASK_FLAGS == 0):
-                kv_left, kv_right = _nomask_range_split(seqlen_kv, split_idx)
+                kv_left, kv_right = _nomask_range_split(seqlen_kv, split_idx, n_splits=n_splits)
             else:
                 eff_seqlen_kv = _resolve_seqlen_kv(seq_kv_lens_tensor, batch_idx, seqlen_kv)
                 eff_seqlen_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
                 bounds_next = _bounds_for_tile_split(
-                    q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE
+                    q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE, n_splits=n_splits
                 )
                 kv_left = bounds_next.left
                 kv_right = bounds_next.right
@@ -2698,6 +2938,7 @@ def _softmax_warp_group(
     key_mask=None,
     sBiX=None,
     th=None,
+    n_splits=None,
 ):
     """The softmax warp group: online softmax per kv iter over the 128 x 128 S tile.
 
@@ -2734,13 +2975,16 @@ def _softmax_warp_group(
         seq_kv_lens_tensor,
         qh_per_kh,
         seqlen_kv,
+        n_splits=n_splits,
     )
     is_valid_tile = cutlass.Int32(1)
     sched_state = PipelineState.start()
 
     eff_seqlen_kv = _resolve_seqlen_kv(seq_kv_lens_tensor, batch_idx, seqlen_kv)
     eff_seqlen_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
-    bounds = _bounds_for_tile_split(q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE)
+    bounds = _bounds_for_tile_split(
+        q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE, n_splits=n_splits
+    )
 
     tid_in_wg = cute.arch.thread_idx()[0] - cutlass.Int32(CFG.SOFTMAX_WG0_BASE * 32)
     warp_w = cute.arch.make_warp_uniform(tid_in_wg // cutlass.Int32(32))
@@ -2768,8 +3012,21 @@ def _softmax_warp_group(
         stat_empty_phase = stat_empty_phase ^ 1
         # 3-segment kv loop: LEFT-masked / fully-unmasked / RIGHT-masked.
         if cutlass.const_expr(KEY_MASK):
-            # Rows past S_q read the last row's words (their results are never stored).
-            key_mask_at = (key_mask, batch_idx, cute.math.min(q_abs, seqlen_q - cutlass.Int32(1)))
+            if cutlass.const_expr(CFG.THD_VARLEN):
+                # THD: the mask keeps its padded (B, S_q_max, W) form and seqlen_q is the packed capacity, so rows past the
+                # request's own length read its last row's words (never stored). The request's length and row are read
+                # for live units only: a dead unit (batch_idx == n_batch) walks no key tile and keeps row 0 of the last request.
+                km_b = n_batch - cutlass.Int32(1)
+                km_r = cutlass.Int32(0)
+                if batch_idx < n_batch:
+                    _cu = cutlass.make_array_view(seq_kv_lens_tensor)
+                    km_s_q = cutlass.Int32(_cu[n_batch + batch_idx + cutlass.Int32(1)]) - cutlass.Int32(_cu[n_batch + batch_idx])
+                    km_b = batch_idx
+                    km_r = cute.math.max(cute.math.min(q_abs, km_s_q - cutlass.Int32(1)), cutlass.Int32(0))
+                key_mask_at = (key_mask, km_b, km_r)
+            else:
+                # Rows past S_q read the last row's words (their results are never stored).
+                key_mask_at = (key_mask, batch_idx, cute.math.min(q_abs, seqlen_q - cutlass.Int32(1)))
             for kv_loop in cutlass.range(bounds.left, bounds.right, 1, unroll=1):
                 total_max, total_max_safe, total_sum, s_idx, s_phase, stat_empty_phase = _softmax_step(
                     True,
@@ -2915,12 +3172,15 @@ def _softmax_warp_group(
             seq_kv_lens_tensor,
             qh_per_kh,
             seqlen_kv,
+            n_splits=n_splits,
         )
         is_valid_tile = nxt_v & cutlass.Int32(1)
         sched_state = advance(sched_state, CFG.SCHEDULER_STAGES)
         eff_seqlen_kv = _resolve_seqlen_kv(seq_kv_lens_tensor, batch_idx, seqlen_kv)
         eff_seqlen_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
-        bounds = _bounds_for_tile_split(q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE)
+        bounds = _bounds_for_tile_split(
+            q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE, n_splits=n_splits
+        )
 
 
 @cute.jit
@@ -3211,6 +3471,8 @@ def _correction_warp_group(
     sAlpha=None,
     thd_origins=None,
     o_scale=None,
+    n_splits=None,
+    thd_o_row: cutlass.Constexpr[int] = 3,
 ):
     """Correction warp group: 4 warps x 32 lanes = 128 lanes, 1 lane per O row.
 
@@ -3250,13 +3512,16 @@ def _correction_warp_group(
         seq_kv_lens_tensor,
         qh_per_kh,
         seqlen_kv,
+        n_splits=n_splits,
     )
     is_valid_tile = cutlass.Int32(1)
     sched_state = PipelineState.start()
 
     eff_seqlen_kv = _resolve_seqlen_kv(seq_kv_lens_tensor, batch_idx, seqlen_kv)
     eff_seqlen_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
-    bounds = _bounds_for_tile_split(q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE)
+    bounds = _bounds_for_tile_split(
+        q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE, n_splits=n_splits
+    )
 
     bi_acc = None
     if cutlass.const_expr(BI):
@@ -3592,15 +3857,27 @@ def _correction_warp_group(
                 row_zero = row_zero | (bounds.right <= bounds.left)
             if cutlass.const_expr(CFG.SEQ_Q_LENS_PRESENT):
                 row_zero = row_zero | row_trim
+            o_row_valid = q_row_global < seqlen_q
+            o_row_batch = batch_idx
+            o_row = q_row_global
+            if cutlass.const_expr(CFG.THD_VARLEN):
+                # Packed [1, T, H, D] O: the row's token is its sequence's O origin plus its sequence-local row.
+                _ocu = cutlass.make_array_view(seq_kv_lens_tensor)
+                _o_cu_q_b = cutlass.Int32(_ocu[n_batch + batch_idx])
+                o_row_valid = q_row_global < cutlass.Int32(_ocu[n_batch + batch_idx + cutlass.Int32(1)]) - _o_cu_q_b
+                _o_base = thd_port_origin(thd_origins, thd_o_row, batch_idx, _o_cu_q_b) if cutlass.const_expr(thd_origins is not None) else _o_cu_q_b
+                o_row_batch = cutlass.Int32(0)
+                # 64-bit: an O port's origins may address past 2**31 token rows (sparse ragged offsets).
+                o_row = cutlass.Int64(_o_base + cutlass.Int64(q_row_global))
             _store_o_tile_direct(
                 o_direct,
                 tmem_base_epi,
                 LAYOUT.O0_OFF,
                 inv_sum,
                 row_zero,
-                q_row_global < seqlen_q,
-                batch_idx,
-                q_row_global,
+                o_row_valid,
+                o_row_batch,
+                o_row,
                 row_head_idx,
                 CFG.TILE_O,
                 O_CHUNK,
@@ -3667,12 +3944,15 @@ def _correction_warp_group(
             seq_kv_lens_tensor,
             qh_per_kh,
             seqlen_kv,
+            n_splits=n_splits,
         )
         is_valid_tile = nxt_v & cutlass.Int32(1)
         sched_state = advance(sched_state, CFG.SCHEDULER_STAGES)
         eff_seqlen_kv = _resolve_seqlen_kv(seq_kv_lens_tensor, batch_idx, seqlen_kv)
         eff_seqlen_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
-        bounds = _bounds_for_tile_split(q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE)
+        bounds = _bounds_for_tile_split(
+            q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE, n_splits=n_splits
+        )
 
     bars.mb_tmem_dealloc.arrive()
 
@@ -3706,11 +3986,19 @@ def _launch(
     ragged_q_i64: cutlass.Constexpr[bool],
     thd_origin_ptrs=None,
     thd_origin_specs: cutlass.Constexpr = None,
+    final_o_tensor: Optional[cute.Tensor] = None,
+    final_lse_tensor: Optional[cute.Tensor] = None,
     stream: _cuda_driver.CUstream = None,
     o_scale: Optional[cutlass.Float32] = None,
     sf_k_tensor: Optional[cute.Tensor] = None,
     sf_v_tensor: Optional[cute.Tensor] = None,
     key_mask_tensor=None,
+    n_splits=None,
+    split_rows=None,
+    split_sm_count=None,
+    split_pitch=None,
+    split_count=None,
+    use_pdl: cutlass.Constexpr[bool] = False,
 ) -> None:
     """TMA construction and launch for the explicit pointer host entry."""
     B, QH, KH, SQ, SKV, _ = problem_size
@@ -3806,8 +4094,10 @@ def _launch(
                 paged=PAGED_KV,
                 # BI ranks by KV length too: a bottom-right unit's work follows its keys, and unit order changes no bits.
                 rank_by_kv=(SPLIT_KV > 1 or BI) and bool(CFG.BOTTOM_RIGHT) and (CFG.MASK_FLAGS & MASK_SWA) == 0,
-                splits=SPLIT_KV,
+                splits=1 if RUNTIME_SPLIT else SPLIT_KV,
                 single_batch_fast=SPLIT_KV > 1,
+                # Maps are acquired per work unit only; a class graph's empty declared rows need none.
+                skip_empty_maps=DEVICE_SPLIT,
             ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
         else:
             _build_thd_meta_o_descs_kernel(
@@ -3826,7 +4116,7 @@ def _launch(
                 cutlass.Int32(CGA_TOKENS),
                 n_thd_units,
                 not PAGED_KV,  # clamp_kv: paged pools have no packed KV total to clamp to
-                SPLIT_KV,
+                1 if RUNTIME_SPLIT else SPLIT_KV,
                 SPLIT_KV > 1 and bool(CFG.BOTTOM_RIGHT) and (CFG.MASK_FLAGS & MASK_SWA) == 0,
             ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
         grid_shape = (n_thd_units * cutlass.Int32(CFG.CGA_M), cutlass.Int32(1), cutlass.Int32(1))
@@ -3863,16 +4153,27 @@ def _launch(
         o_tensor if cutlass.const_expr(DIRECT_O) else None,
         thd_origins=origins if cutlass.const_expr(thd_origin_ptrs is not None) else None,
         o_scale=o_scale if cutlass.const_expr(O_SCALE) else None,
+        thd_o_row=3 if cutlass.const_expr(thd_origin_specs is not None and thd_origin_specs[3] is not None) else -1,
         sf_k_tensor=sf_k_tensor if cutlass.const_expr(NVFP4_KV or TH_KV) else None,
         sf_v_tensor=sf_v_tensor if cutlass.const_expr(NVFP4_KV or TH_KV) else None,
+        n_splits=n_splits if RUNTIME_SPLIT else cutlass.Int32(SPLIT_KV),
+        split_rows=split_rows if DEVICE_SPLIT else cutlass.Int32(0),
+        split_sm_count=split_sm_count if DEVICE_SPLIT else cutlass.Int32(0),
+        split_pitch=split_pitch if DEVICE_SPLIT else cutlass.Int32(0),
+        split_count=split_count if DEVICE_SPLIT else None,
         **({"key_mask": key_mask_tensor} if KEY_MASK else {}),
         k_pool=k_tensor if cutlass.const_expr(TMA_GATHER) else None,
         v_pool=v_tensor if cutlass.const_expr(TMA_GATHER) else None,
+        use_pdl=use_pdl,
+        final_o_tensor=final_o_tensor,
+        final_lse_tensor=final_lse_tensor,
     ).launch(
         grid=grid_shape,
         block=[CFG.THREADS_PER_CTA, 1, 1],
-        cluster=(1, 1, 1),
+        # The in-launch reduction launches a unit's split chunks (consecutive z) as one thread-block cluster.
+        cluster=(1, 1, SPLIT_KV) if cutlass.const_expr(final_o_tensor is not None) else (1, 1, 1),
         stream=stream,
+        use_pdl=use_pdl,
     )
 
 
@@ -3918,9 +4219,19 @@ def _host_chain(
     sf_v_ptr: Optional[cute.Pointer] = None,
     sf_k_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
     sf_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
+    final_o_ptr: Optional[cute.Pointer] = None,
+    final_lse_ptr: Optional[cute.Pointer] = None,
+    final_o_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
+    final_lse_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
     stream: _cuda_driver.CUstream = None,
     key_mask_ptr: Optional[cute.Pointer] = None,
     key_mask_strides=None,
+    n_splits=None,
+    split_rows=None,
+    split_sm_count=None,
+    split_pitch=None,
+    split_count_ptr=None,
+    use_pdl: cutlass.Constexpr[bool] = False,
 ) -> None:
     """Bind the shared explicit SDPA ABI and launch the existing decode kernel.
 
@@ -3970,6 +4281,8 @@ def _host_chain(
         lse_kind=lse_kind,
         thd=CFG.THD_VARLEN,
         split_kv=SPLIT_KV,
+        # A device-chosen count (n_splits 0) addresses up to DEVICE_SPLIT_MAX partial slabs within its token budget.
+        split_extent=(_partial_extent(n_splits) if DEVICE_SPLIT else n_splits) if RUNTIME_SPLIT else None,
         tensor_map_qwords=16,
         paged=PAGED_KV,
         page_size=PAGE_SIZE,
@@ -3998,6 +4311,15 @@ def _host_chain(
         sf_k_tensor = _bshd_view(sf_k_ptr, *rows, problem_size[2], 1, sf_k_strides, False)
         sf_v_tensor = _bshd_view(sf_v_ptr, *rows, problem_size[2], 1, sf_v_strides, False)
 
+    # In-launch reduction: the caller's final O / Stats in their own strides (the partial slabs stay on o_ptr / lse_ptr).
+    final_o_tensor = None
+    final_lse_tensor = None
+    if cutlass.const_expr(final_o_ptr is not None):
+        B, QH, _KH, SQ, _SKV, _ = problem_size
+        final_o_tensor = cute.make_tensor(final_o_ptr, cute.make_layout((B, SQ, QH, d_v), stride=(*final_o_strides, 1)))
+        if cutlass.const_expr(final_lse_ptr is not None):
+            final_lse_tensor = cute.make_tensor(final_lse_ptr, cute.make_layout((B, QH, SQ), stride=final_lse_strides))
+
     _launch(
         q_tensor,
         k_tensor,
@@ -4023,11 +4345,21 @@ def _host_chain(
         ragged_q_i64,
         thd_origin_ptrs,
         thd_origin_specs,
+        final_o_tensor,
+        final_lse_tensor,
         stream,
         o_scale=o_scale,
         sf_k_tensor=sf_k_tensor,
         sf_v_tensor=sf_v_tensor,
         key_mask_tensor=sdpa_key_mask_tensor(key_mask_ptr, problem_size, key_mask_strides),
+        n_splits=n_splits,
+        split_rows=split_rows,
+        split_sm_count=split_sm_count,
+        split_pitch=split_pitch,
+        split_count=(
+            cute.make_tensor(split_count_ptr, cute.make_layout((1,), stride=(1,))) if cutlass.const_expr(DEVICE_SPLIT and split_count_ptr is not None) else None
+        ),
+        use_pdl=use_pdl,
     )
 
 
@@ -4073,7 +4405,12 @@ def _host(
     sf_v_ptr: Optional[cute.Pointer] = None,
     sf_k_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
     sf_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
+    final_o_ptr: Optional[cute.Pointer] = None,
+    final_lse_ptr: Optional[cute.Pointer] = None,
+    final_o_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
+    final_lse_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
     stream: _cuda_driver.CUstream = None,
+    use_pdl: cutlass.Constexpr[bool] = False,
 ) -> None:
     """The plain host entry: :func:`_host_chain` without a key mask."""
     _host_chain(
@@ -4117,7 +4454,12 @@ def _host(
         sf_v_ptr=sf_v_ptr,
         sf_k_strides=sf_k_strides,
         sf_v_strides=sf_v_strides,
+        final_o_ptr=final_o_ptr,
+        final_lse_ptr=final_lse_ptr,
+        final_o_strides=final_o_strides,
+        final_lse_strides=final_lse_strides,
         stream=stream,
+        use_pdl=use_pdl,
     )
 
 
@@ -4162,6 +4504,7 @@ def _host_key_mask(
     thd_origin_specs: cutlass.Constexpr = None,
     o_scale: Optional[cutlass.Float32] = None,
     stream: _cuda_driver.CUstream = None,
+    use_pdl: cutlass.Constexpr[bool] = False,
 ) -> None:
     """The KEY_MASK host entry: the key_mask pointer (uint32 words) and its (batch, row) element strides follow the
     ragged-Q slots."""
@@ -4205,6 +4548,100 @@ def _host_key_mask(
         stream=stream,
         key_mask_ptr=key_mask_ptr,
         key_mask_strides=key_mask_strides,
+        use_pdl=use_pdl,
+    )
+
+
+@cute.jit
+def _host_split(
+    q_ptr: cute.Pointer,
+    k_ptr: cute.Pointer,
+    v_ptr: cute.Pointer,
+    o_ptr: cute.Pointer,
+    lse_ptr: Optional[cute.Pointer],
+    sinks_ptr: cute.Pointer,
+    meta_ptr: cute.Pointer,
+    o_desc_ptr: cute.Pointer,
+    problem_size: Tuple[int, int, int, int, int, int],
+    q_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    k_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    v_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    o_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    lse_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    lse_ext: cutlass.Int64,
+    scale_softmax_log2: cutlass.Float32,
+    n_thd_units: cutlass.Int32,
+    seq_q_lens_addr: cutlass.Int64,
+    thd_q_lens_ptr: Optional[cute.Pointer],
+    thd_kv_lens_ptr: Optional[cute.Pointer],
+    thd_lens_form: Optional[cutlass.Int32],
+    o_partial_ptr: Optional[cute.Pointer],
+    block_table_ptr: Optional[cute.Pointer],
+    block_table_v_ptr: Optional[cute.Pointer],
+    table_strides: Tuple[cutlass.Int64, cutlass.Int64],
+    n_pages: cutlass.Int32,
+    ragged_q_addr: cutlass.Int64,
+    ragged_q_div: cutlass.Int64,
+    d_qk: cutlass.Constexpr[int],
+    d_v: cutlass.Constexpr[int],
+    lse_kind: cutlass.Constexpr[str],
+    paged_hnd: cutlass.Constexpr[bool],
+    ragged_q_i64: cutlass.Constexpr[bool],
+    thd_origin_ptrs=None,
+    thd_origin_specs: cutlass.Constexpr = None,
+    o_scale: Optional[cutlass.Float32] = None,
+    stream: _cuda_driver.CUstream = None,
+    n_splits: cutlass.Int32 = None,
+    split_rows: cutlass.Int32 = None,
+    split_sm_count: cutlass.Int32 = None,
+    split_pitch: cutlass.Int32 = None,
+    split_count_ptr: Optional[cute.Pointer] = None,
+) -> None:
+    """The packed-split host entry with the runtime KV split count (``PARAMS.runtime_split``); no key mask or K/V scale
+    pointers (``_validate_params`` refuses those with ``runtime_split``)."""
+    _host_chain(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        o_ptr,
+        lse_ptr,
+        sinks_ptr,
+        meta_ptr,
+        o_desc_ptr,
+        problem_size,
+        q_strides,
+        k_strides,
+        v_strides,
+        o_strides,
+        lse_strides,
+        lse_ext,
+        scale_softmax_log2,
+        n_thd_units,
+        seq_q_lens_addr,
+        thd_q_lens_ptr,
+        thd_kv_lens_ptr,
+        thd_lens_form,
+        o_partial_ptr,
+        block_table_ptr,
+        block_table_v_ptr,
+        table_strides,
+        n_pages,
+        ragged_q_addr,
+        ragged_q_div,
+        d_qk,
+        d_v,
+        lse_kind,
+        paged_hnd,
+        ragged_q_i64,
+        thd_origin_ptrs,
+        thd_origin_specs,
+        o_scale=o_scale,
+        stream=stream,
+        n_splits=n_splits,
+        split_rows=split_rows,
+        split_sm_count=split_sm_count,
+        split_pitch=split_pitch,
+        split_count_ptr=split_count_ptr,
     )
 
 
@@ -4215,8 +4652,13 @@ LSE_KINDS = ("token", "head", "padded") if CFG.THD_VARLEN and SPLIT_KV == 1 else
 
 
 @lru_cache(maxsize=None)
-def compile_thd_split(*, has_lse: bool = True, lse_kind: str = "head", paged_hnd: bool = False, has_sink: bool = False, thd_origin_specs=None) -> Callable:
-    """Compile only from plan facts; every token capacity and stride is dynamic."""
+def compile_thd_split(
+    *, has_lse: bool = True, lse_kind: str = "head", paged_hnd: bool = False, has_sink: bool = False, thd_origin_specs=None, use_pdl: bool = False
+) -> Callable:
+    """Compile only from plan facts; every token capacity and stride is dynamic. ``use_pdl`` is declined: the shared
+    packed split host traces its combine without the programmatic-dependent-launch form."""
+    if use_pdl:
+        raise NotImplementedError("use_pdl=True: the packed THD split host carries no programmatic-dependent-launch form; declare use_pdl=False")
     supported_shape = (CFG.TILE_K == CFG.TILE_O == 64) or (
         CFG.TILE_O == 128 and (CFG.TILE_K == 128 or (CFG.TILE_K == 192 and not PAGED_KV and not CFG.PACK_GQA))
     )
@@ -4228,7 +4670,7 @@ def compile_thd_split(*, has_lse: bool = True, lse_kind: str = "head", paged_hnd
     if has_sink and not (CFG.TILE_K == CFG.TILE_O == 128 and PAGED_KV and not CFG.HAS_SINK):
         raise ValueError("packed split sinks require sink-free D128 paged partials")
     return _compile_thd_split_host(
-        _host,
+        _host_split if RUNTIME_SPLIT else _host,
         CFG,
         STORAGE_DTYPE,
         cache_key,
@@ -4240,6 +4682,43 @@ def compile_thd_split(*, has_lse: bool = True, lse_kind: str = "head", paged_hnd
         thd_origin_specs=thd_origin_specs,
         kv_dtype=KV_STORAGE_DTYPE,
         o_scale=O_SCALE,
+        runtime_split=RUNTIME_SPLIT,
+        device_split=DEVICE_SPLIT,
+        side_scales=(cutlass.Uint8, 1) if NVFP4_KV else (cutlass.Float32, 4) if TH_KV else None,
+    )
+
+
+# The in-launch reduction of this body is the plan's CLUSTER_K_REDUCE knob: an adapter never turns it on by itself.
+CLUSTER_COMBINE_BY_KNOB = True
+
+
+def cluster_combine_supported(d_qk: int, d_v: int) -> bool:
+    """Whether THIS rendering has the in-launch reduction: 2 .. 8 chunks (one portable thread-block cluster, the lean group of the
+    separate pass), the D128 tile on the natural grid (a CTA runs exactly its one unit), dense or paged non-THD queries without the
+    ragged-Q leg, O in the Q/K/V half type, d_v a multiple of 4, and neither fold the separate pass carries instead (a sink, base-2
+    Stats).  A split rendering's own Stats are natural-log whatever the graph asks, so a base-2 request is declined by the caller's
+    contract (``contract.cluster_reduce_decline``) before compile()."""
+    return bool(
+        2 <= SPLIT_KV <= _FOLD_MAX_SPLITS
+        and CFG.TILE_K == 128
+        and CFG.TILE_O == 128
+        and not QUAD
+        and CFG.CTA_MMA == 1
+        and CFG.TILES_Q == 1
+        and CFG.SCHEDULER_POLICY == SCHED_NATURAL
+        and not CFG.THD_VARLEN
+        and not RAGGED_Q
+        and not LOW_BIT_KV
+        and not O_SCALE
+        and not KEY_MASK
+        and not BI
+        and not RUNTIME_SPLIT
+        and not DEVICE_SPLIT
+        and 0 < d_v <= CFG.TILE_O
+        and d_v % 4 == 0
+        and CFG.DTYPE_O == CFG.DTYPE_QKV
+        and not CFG.HAS_SINK
+        and not CFG.STATS_LOG2
     )
 
 
@@ -4253,17 +4732,21 @@ def compile(  # noqa: A001
     ragged_i64: bool = False,
     thd_origin_specs=None,
     has_key_mask: bool = False,
+    use_pdl: bool = False,
+    cluster_combine: bool = False,
+    has_final_lse: bool = True,
 ) -> Callable:
     """Compile the shared pointer ABI for dense/paged decode. Shapes and strides
     are runtime arguments; head-dim envelopes, Stats presence, pool layout and the
     ragged-Q offset width (``ragged_i64``: int64 offsets; int32 otherwise -- CFG.RAGGED_Q
     only) are specializations. All stride fakes, including page tables, are Int64. ``has_key_mask`` (APPENDED) binds the
-    key_mask slots through :func:`_host_key_mask` and must agree with the module's KEY_MASK."""
+    key_mask slots through :func:`_host_key_mask` and must agree with the module's KEY_MASK. ``use_pdl`` (APPENDED) launches
+    the kernel as a programmatic dependent of the grid in front of it on the stream. ``cluster_combine`` (APPENDED) traces the
+    in-launch reduction of the split partials: the host entry then takes the final O / Stats pointers and strides.
+    ``has_final_lse`` is read with it only: False compiles the final Stats store out."""
     _cache_key = _template_key(globals(), locals(), "compile")
     if has_key_mask != KEY_MASK:
         raise ValueError(f"compile(has_key_mask={has_key_mask}) disagrees with the module's KEY_MASK={KEY_MASK}")
-    if has_key_mask and (CFG.THD_VARLEN or thd_origin_specs is not None):
-        raise ValueError("key_mask serves dense or padded queries")
     if ragged_i64 and not RAGGED_Q:
         raise ValueError("ragged_i64 is a RAGGED_Q specialization")
     if LOW_BIT_KV and (d_qk, d_v) not in (((128, 128), (64, 64)) if BI else ((128, 128),)):
@@ -4271,8 +4754,9 @@ def compile(  # noqa: A001
     # The scale staging addresses keys through the page table or the dense (batch, row) view, so ragged Q needs paged K/V.
     if NVFP4_KV and (CFG.THD_VARLEN or RAGGED_Q or thd_origin_specs is not None) and not PAGED_KV:
         raise ValueError("NVFP4 K/V: dense K/V with dense Q, or paged K/V (the block-scale staging has no ragged K/V addressing)")
-    if TH_KV and ((CFG.THD_VARLEN or RAGGED_Q or thd_origin_specs is not None) and not PAGED_KV or QUAD):
-        raise ValueError("per-key K / V scales: dense K/V with dense Q, or paged K/V, on the one-warpgroup softmax body")
+    # Ragged K/V: the scale staging follows K's and V's token origins, so ragged Q over dense K/V has no scale addressing.
+    if TH_KV and (RAGGED_Q and not PAGED_KV or QUAD):
+        raise ValueError("per-key K / V scales: dense K/V with dense Q, paged K/V, or ragged K/V, on the one-warpgroup softmax body")
     if not (0 < d_qk <= CFG.TILE_K and 0 < d_v <= CFG.TILE_O):
         raise ValueError(f"d128 envelope: need 0 < d_qk <= {CFG.TILE_K} and 0 < d_v <= {CFG.TILE_O}; got ({d_qk}, {d_v})")
     if (d_qk * CFG.BPE) % 16 != 0 or (d_v * CFG.BPE_O) % 16 != 0:
@@ -4283,6 +4767,11 @@ def compile(  # noqa: A001
         raise ValueError(f"lse_kind must be one of {LSE_KINDS}; got {lse_kind!r}")
     if paged_hnd and not PAGED_KV:
         raise ValueError("paged_hnd is a paged-KV specialization")
+    if cluster_combine and (not cluster_combine_supported(d_qk, d_v) or not has_lse or thd_origin_specs is not None):
+        raise ValueError(
+            f"cluster_combine needs 2 .. {_FOLD_MAX_SPLITS} KV chunks on the D128 tile's natural grid with partial Stats, O in the Q/K/V type, "
+            "and no THD, ragged queries, sink or base-2 Stats"
+        )
     if thd_origin_specs is not None:
         supported_origins = (PAGED_KV and CFG.TILE_K == CFG.TILE_O == 64) or (not PAGED_KV and CFG.TILE_K == 192 and CFG.TILE_O == 128) or BI
         if not (CFG.THD_VARLEN and SPLIT_KV == 1 and supported_origins):
@@ -4346,7 +4835,9 @@ def compile(  # noqa: A001
         ),
         thd_origin_specs=thd_origin_specs,
         o_scale=cutlass.Float32(1.0) if O_SCALE else None,
-        # The low-bit scale slots exist on the plain host only (key_mask serves half K/V).
+        use_pdl=bool(use_pdl),
+        # The low-bit scale slots and the in-launch reduction's final O / Stats exist on the plain host only (key_mask serves
+        # half K/V on the two-launch form).
         **(
             {}
             if has_key_mask
@@ -4355,6 +4846,11 @@ def compile(  # noqa: A001
                 sf_v_ptr=P(cutlass.Uint8, 1) if NVFP4_KV else P(cutlass.Float32, 4) if TH_KV else None,
                 sf_k_strides=i64_3 if NVFP4_KV or TH_KV else None,
                 sf_v_strides=i64_3 if NVFP4_KV or TH_KV else None,
+                final_o_ptr=P(STORAGE_DTYPE, 2) if cluster_combine else None,
+                final_lse_ptr=P(cutlass.Float32, 4) if cluster_combine and has_final_lse else None,
+                # The stride slots stay typed whatever the form: the binders fill them on every frame.
+                final_o_strides=i64_3,
+                final_lse_strides=i64_3,
             )
         ),
     )

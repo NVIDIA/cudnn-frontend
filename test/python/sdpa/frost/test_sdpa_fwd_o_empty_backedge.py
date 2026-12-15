@@ -267,6 +267,7 @@ def test_d512_swa_waits_for_both_output_slices(tmp_path, layout):
     assert proc.returncode == 0 and "D512_DELAYED_SOFTMAX_PASS" in proc.stdout, f"rc={proc.returncode}\n{proc.stdout[-3000:]}\n{proc.stderr[-3000:]}"
 
 
+@pytest.mark.host_only(80)
 def test_scheduler_and_credit_target_select_the_same_layouts():
     """A local scheduler cannot wait for credits routed only to the CLC leader.
 
@@ -319,6 +320,7 @@ def test_scheduler_and_credit_target_select_the_same_layouts():
     assert scanned, "no common CLC callers were checked"
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("cga_size", [1, 2, 4])
 @pytest.mark.parametrize("predicated", [False, True])
 def test_leader_credit_honors_the_lowering_choice(cga_size, predicated):

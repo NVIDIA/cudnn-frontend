@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 import random
 import math
 import torch
@@ -9,13 +10,14 @@ import cudnn
 
 from dataclasses import dataclass, field, asdict
 
+from sdpa.ci_mode import mhas_random_fraction
+
 # fmt: off
 
 def generate_test_seeds(*, num_tests, rng_seed):
     # Env overrides for focused/expanded sweeps without editing each suite:
     #   MHAS_NUM_TESTS   - cap (or expand) the number of configs (e.g. small subset for sanitizer runs)
     #   MHAS_SEED_OFFSET - shift the geometry RNG seed to explore a fresh set of configs
-    import os
     rng_seed = rng_seed + int(os.environ.get("MHAS_SEED_OFFSET", "0"))
     n = int(os.environ.get("MHAS_NUM_TESTS", "0")) or num_tests
     rng = random.Random(rng_seed)
@@ -313,11 +315,17 @@ class ExecConfig:
     # -120 / -5 / +3 / +10 exercise both far ends of the sink fold).
     sink_token_value: float = None
     # Forward only, Rule 9 diagnostics: pin ONE plan of the unified list instead of walking it.
-    # {"engine": "backend"} selects the first backend plan; {"engine": "<FROST engine name>",
-    # "knobs": {"TILE_CGA_M": 1, "PACK_GQA": 1, "SPLIT_KV": 1}} appends that knob set through
-    # graph.create_execution_plan and selects it.  A pin is strict: a decline of the pinned plan
+    # {"engine": "backend"} selects the first backend plan; {"index": i, "name": n} selects entry i of the
+    # heuristic list (which must be named n); {"engine": "<FROST engine name>", "knobs": {"TILE_CGA_M": 1,
+    # "PACK_GQA": 1, "SPLIT_KV": 1}} appends that knob set (over the engine's heuristic knobs, or as the whole
+    # set with "exact": True) through graph.create_execution_plan and selects it.  A pin is strict: a decline of the pinned plan
     # FAILS the case (it never degrades to another plan).  Plain dict, so --repro replays the pin.
     plan_pin: dict = None
+    # Random-plan axis of the MHAS sweeps (sdpa/mhas_fuzz.py): the seed of this case's plan draw, from its own stream.
+    # Resolved into plan_pin at plan time; a served draw prints a repro that pins the plan it served.
+    fuzz_plan_seed: int = None
+    # Capture -> rebind -> replay axis (sdpa/mhas_fuzz.py): the seed of this case's rebind inputs.
+    fuzz_rebind_seed: int = None
     # Paged MXFP8 harness lever (sdpa/mxfp8.py, forward / inference; set AFTER the RandomizationContext so no seed
     # moves): V pages live at a different pool permutation than K's and bind their OWN block table (proves per-page
     # SF_V addressing rather than contiguous-pool luck).  The MXFP8 harness reads paged_pool_layout ("nhd") and

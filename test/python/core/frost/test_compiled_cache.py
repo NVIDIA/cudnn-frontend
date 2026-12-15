@@ -39,10 +39,38 @@ def test_manifest_names_every_dependency_and_is_deterministic():
         "compute_capability",
         "sm_count",
         "l2_bytes",
+        "pdl",
     ):
         assert field in m and isinstance(m[field], str) and m[field], field
     assert m["schema"] == cc._SCHEMA and m["cudnn_frontend"] == cudnn.__version__
     assert cc.environment_manifest() == m  # same process, same answer
+
+
+def test_manifest_separates_the_pdl_opt_out(monkeypatch):
+    """Kernel modules read the PDL opt-out when they load, so a kernel compiled under it must not serve a process without it."""
+    from cudnn.frost.pdl import ENV_DISABLE
+
+    from cudnn.frost import pdl
+
+    monkeypatch.setattr(pdl, "_SEEN", set())
+    monkeypatch.delenv(ENV_DISABLE, raising=False)
+    on = cc.environment_manifest(portable=True)
+    monkeypatch.setenv(ENV_DISABLE, "1")
+    off = cc.environment_manifest(portable=True)
+    assert (on["pdl"], off["pdl"]) == ("on", "off")
+    assert {k: v for k, v in on.items() if k != "pdl"} == {k: v for k, v in off.items() if k != "pdl"}
+
+
+def test_manifest_refuses_a_process_whose_pdl_reads_disagree(monkeypatch):
+    """A kernel constant read the opt-out before it changed: this process holds objects of both policies, so its manifest is
+    unknown and the persistent cache neither serves nor stores them."""
+    from cudnn.frost import pdl
+
+    monkeypatch.setattr(pdl, "_SEEN", set())
+    monkeypatch.delenv(pdl.ENV_DISABLE, raising=False)
+    assert pdl.graph_pdl_default()  # an import-time read
+    monkeypatch.setenv(pdl.ENV_DISABLE, "1")
+    assert cc.environment_manifest(portable=True)["pdl"] == "unknown"
 
 
 def test_portable_manifest_keeps_only_what_every_object_depends_on(monkeypatch):
@@ -653,3 +681,31 @@ def test_record_entries_collects_only_persisted_entries(tmp_path, monkeypatch):
         cc._record("k", "kernel", "--enable-tvm-ffi")  # outside any block: a no-op
     finally:
         cc.set_cache_dir(None)
+
+
+def test_manifest_separates_bound_compiler_and_arch_override(monkeypatch, tmp_path):
+    from cudnn.frost import buffers
+
+    monkeypatch.setattr(buffers, "cutedsl_compiler_version", lambda: (13, 4))
+    monkeypatch.delenv("CUTE_DSL_ARCH", raising=False)
+    native = cc.environment_manifest()
+    monkeypatch.setattr(buffers, "cutedsl_compiler_version", lambda: (12, 9))
+    cu12 = cc.environment_manifest()
+    monkeypatch.setattr(buffers, "cutedsl_compiler_version", lambda: (13, 4))
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_100f")
+    forced = cc.environment_manifest()
+    entries = [cc._entry_dir(tmp_path, m, "same-kernel") for m in (native, cu12, forced)]
+    assert len(set(entries)) == 3
+
+
+def test_in_process_memo_separates_forced_architecture(monkeypatch):
+    monkeypatch.setattr(cc, "_compile_persistent", lambda *a, **k: object())
+    monkeypatch.setattr(cc, "_record", lambda *a, **k: None)
+    monkeypatch.setattr(cc, "_memo_device", lambda: (0, 0))
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_100a")
+    native = cc.compile_cached(lambda: None, cache_key="arch-test")
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_100f")
+    family = cc.compile_cached(lambda: None, cache_key="arch-test")
+    assert family is not native
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_100a")
+    assert cc.compile_cached(lambda: None, cache_key="arch-test") is native

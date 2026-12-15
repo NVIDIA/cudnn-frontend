@@ -64,7 +64,7 @@ from launch_records import assert_facts_equal_the_launch  # noqa: E402
 pytestmark = [pytest.mark.L0]
 
 ROWS = (1, 2, 3, 8, 17, 64, 257)
-SYMBOL = "cudnn_kernel_frost_row_argmax_"
+SYMBOL = "cudnn_kernel_cutlass_frost_row_argmax_"
 THREADS = 1024
 SHARED_MEMORY = 256
 

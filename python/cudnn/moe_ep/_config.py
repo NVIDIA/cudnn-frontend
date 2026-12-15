@@ -169,9 +169,11 @@ class MoeEpConfig:
                 raise ValueError(
                     f"{name}.dgrad_optimization must be 'baseline'; " "dgrad optimization profiles are supported only by " "training_backward_tuning"
                 )
+            if tuning._effective_input_dedup_mode != "off":
+                raise ValueError(f"{name}.input_dedup_mode must be 'off' or None")
         backward = self.training_backward_tuning
-        if backward.token_back_mode != "epi_warps":
-            raise ValueError("training_backward_tuning requires " "token_back_mode='epi_warps'")
+        if backward.token_back_mode not in ("epi_warps", "standalone_warps"):
+            raise ValueError("training_backward_tuning requires token_back_mode='epi_warps' or 'standalone_warps'")
         for name, default in _FORWARD_KERNEL_TUNING_DEFAULTS:
             if getattr(backward, name) != default:
                 raise ValueError(
@@ -299,7 +301,7 @@ def _resolve_receive_capacity(
         padding_block=inference_padding,
     )
 
-    if config.training_backward_tuning.dgrad_optimization == "ds3_ep4_pattern":
+    if config.training_backward_tuning._effective_input_dedup_mode == "rank":
         required_for_all_routes = _required_padded_rows(
             raw_route_count,
             experts_per_rank=topology.experts_per_rank,
@@ -307,7 +309,7 @@ def _resolve_receive_capacity(
         )
         if physical_rows < required_for_all_routes:
             raise ValueError(
-                "dgrad_optimization='ds3_ep4_pattern' requires "
+                "training backward rank input deduplication requires "
                 "physical_recv_pool_rows >= the padded full-topology "
                 f"capacity ({required_for_all_routes}), got {physical_rows}"
             )
