@@ -42,6 +42,11 @@ CASES = (
 )
 
 
+# Backward rows whose THD dQ reduction over KV tiles has one fixed order: their dQ is byte-compared with the static plan.
+# Other rows may reduce dQ through FP32 atomics in any order; their dQ is checked against the reference only.
+ORDERED_DQ = frozenset({"sdpa_bwd_sm100_d512_role_split", "sdpa_bwd_sm100_d256"})
+
+
 def _scales(d):
     base = d**-0.5
     return (base, 2 * base, -base, 0.0)
@@ -213,8 +218,8 @@ def test_runtime_scale_changes_between_executes(direction, engine, sms, d, refus
         if scale != 0.0:
             gs, ps, os_, _ = case.graph(scale, stats)
             got_static = _run(gs, ps, os_, _build(gs, engine))
-            # THD dQ accumulates across KV tiles with unordered FP32 atomics: checked against the reference above.
-            for name in (n for n in got if not (direction == "bwd" and n == "dq")):
+            _check(got_static, ref, f"{engine} static scale {scale:+.4f}")
+            for name in (n for n in got if not (direction == "bwd" and n == "dq" and engine not in ORDERED_DQ)):
                 assert torch.equal(
                     got[name].view(torch.uint8), got_static[name].view(torch.uint8)
                 ), f"{engine} scale {scale}: {name} differs from the static plan"
