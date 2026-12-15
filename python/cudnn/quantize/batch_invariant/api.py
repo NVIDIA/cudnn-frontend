@@ -76,12 +76,18 @@ def _require_cutedsl(what: str, device) -> None:
     if error is None:
         error = cutedsl_arch_requirement_error(cc)
     floor = DSL_COMPILER_FLOORS.get(tuple(cc))
-    compiler = _dsl_compiler_version() if error is None and floor is not None else None
-    if compiler is not None and compiler < floor:
-        error = (
-            f"{what} on SM{cc[0]}{cc[1]} needs a CuTe DSL that compiles with CUDA {floor[0]}.{floor[1]} or newer; the installed "
-            f"DSL compiles with CUDA {compiler[0]}.{compiler[1]} (install 'nvidia-cutlass-dsl[cu13]' and run under a CUDA 13 driver)"
-        )
+    if error is None and floor is not None:
+        compiler = _dsl_compiler_version()
+        if compiler is None:
+            error = (
+                f"{what} on SM{cc[0]}{cc[1]} needs a CuTe DSL that compiles with CUDA {floor[0]}.{floor[1]} or newer, "
+                "and the installed DSL did not report its CUDA compiler version (install 'nvidia-cutlass-dsl[cu13]' and run under a CUDA 13 driver)"
+            )
+        elif compiler < floor:
+            error = (
+                f"{what} on SM{cc[0]}{cc[1]} needs a CuTe DSL that compiles with CUDA {floor[0]}.{floor[1]} or newer; the installed "
+                f"DSL compiles with CUDA {compiler[0]}.{compiler[1]} (install 'nvidia-cutlass-dsl[cu13]' and run under a CUDA 13 driver)"
+            )
     if error is not None:
         raise ImportError(error)
 
