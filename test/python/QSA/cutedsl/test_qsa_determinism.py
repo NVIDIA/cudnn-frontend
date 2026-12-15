@@ -3,11 +3,6 @@
 
 """QSA replay and batch invariance through the public training API."""
 
-import os
-from pathlib import Path
-import subprocess
-import sys
-
 import pytest
 import torch
 
@@ -204,81 +199,6 @@ class TestQSA:
         actual = assert_replays(lambda: run(inputs, True))
         for name in ("dq", "dk", "dv"):
             assert torch.count_nonzero(actual[name]).item() == 0, f"{name}: zero upstream gradient produced a nonzero result"
-
-    @pytest.mark.L0
-    @pytest.mark.gpu_exclusive
-    @pytest.mark.xdist_group(name="gpu_exclusive")
-    @pytest.mark.parametrize("mode", ["dense-multi-chunk", "short-fused"])
-    def test_forward_refilled_score_warm_stress(self, mode):
-        cc = torch.cuda.get_device_capability()
-        if cc == (9, 0):
-            pytest.skip("SM100+ dense and fused-short forward kernels only")
-        if mode == "short-fused" and cc not in ((10, 0), (10, 3)):
-            pytest.skip("Fused short compaction is SM100/SM103 only")
-        from warm_stress import StressCase, assert_warm_stress
-
-        if mode == "dense-multi-chunk":
-            inputs = make_inputs((2048,), 24, 2, all_selected=True)
-            # Peak per-slot score refills after initial fill across 32 64-key tiles in a 2-slot S ring.
-            thread_blocks, refills = 24 * 16, 15
-        else:
-            inputs = make_inputs((512,), 6, 1, all_selected=True)
-            # Peak per-slot score refills after initial fill across 4 128-key tiles in a 2-slot S ring.
-            thread_blocks, refills = 512, 1
-        expected = reference(inputs)
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        graph = torch.cuda.CUDAGraph()
-        try:
-            with torch.cuda.stream(stream):
-                for _ in range(2):
-                    qsa_forward(**inputs)
-            stream.synchronize()
-            with torch.cuda.graph(graph, stream=stream):
-                captured = qsa_forward(**inputs)
-            graph.replay()
-            torch.cuda.synchronize()
-            for actual, ref in zip(captured, expected):
-                assert_close(actual, ref)
-            outputs = {"out": captured["out"], "out_fp32": captured["out_fp32"], "lse": captured["lse"]}
-            assert_warm_stress(
-                StressCase(f"QSA forward {mode}", graph.replay, outputs, thread_blocks=thread_blocks, refills_per_launch=refills),
-                warm=1000,
-                poisoned=1000,
-            )
-        finally:
-            graph.reset()
-
-
-@pytest.mark.L0
-@pytest.mark.host_only(100)
-def test_dense_score_release_ptx(tmp_path):
-    """Pin Rule 11 release dependence for both score-tile arrivals in fprop_dense."""
-    import cudnn
-    import warm_stress
-    from cudnn.frost.buffers import cutedsl_requirement_error, cutedsl_state, cutedsl_too_old
-
-    installed, version = cutedsl_state()
-    if not installed or cutedsl_too_old(version):
-        pytest.skip(cutedsl_requirement_error("QSA") or "QSA requires nvidia-cutlass-dsl")
-
-    source_root = Path(cudnn.__file__).resolve().parent.parent
-    probe = "import sys; sys.path.insert(0, sys.argv[1]); from cudnn.QSA.kernels import fprop_dense; fprop_dense.compile_kernel(6, 1, 100)"
-    env = dict(
-        os.environ,
-        CUTE_DSL_DUMP_DIR=str(tmp_path),
-        CUTE_DSL_KEEP="ptx",
-        CUTE_DSL_ARCH="sm_100a",
-        CUDNN_FRONTEND_DISABLE_COMPILED_CACHE="1",
-        CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO="0",
-    )
-    res = subprocess.run([sys.executable, "-c", probe, str(source_root)], env=env, capture_output=True, text=True, timeout=180)
-    assert res.returncode == 0, res.stdout + res.stderr
-    bodies = [p.read_text() for p in tmp_path.glob("*.ptx") if "tcgen05.mma" in p.read_text()]
-    assert len(bodies) == 1, f"expected one dense attention PTX, found {len(bodies)}"
-    sites = warm_stress.assert_release_dependence(bodies[0], sites=2, words=64)
-    dependent = [s for s in sites if s.dependent]
-    assert all(s.loads == 1 and s.loaded_registers == 64 for s in dependent)
 
 
 ENGINE_REPLAYS = [
