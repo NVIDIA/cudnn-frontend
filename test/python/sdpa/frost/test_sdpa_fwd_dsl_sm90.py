@@ -874,3 +874,41 @@ def test_sm90_pack_gqa_uses_its_64_row_cta():
         return plans[0].knobs.pack_gqa
 
     assert [leads_packed(s) for s in (32, 64, 96, 128)] == [True, False, True, False]
+
+
+_LENGTH_CASES = [
+    pytest.param(64, {}, (500, 700), True, id="d64"),
+    pytest.param(64, dict(is_causal=True), (500, 700), True, id="d64-causal"),
+    pytest.param(64, dict(is_causal=True), (512, 768), False, id="d64-causal_whole_tiles"),
+    pytest.param(256, dict(is_causal=True, tile_m=64, tile_n=64), (500, 700), True, id="d256-three_wg-causal"),
+    pytest.param((192, 128), dict(is_causal=True), (500, 700), True, id="d192x128-causal"),
+    pytest.param((192, 128), {}, (500, 700), False, id="d192x128"),
+]
+
+
+@pytest.mark.parametrize("d, declared, lengths, shared", _LENGTH_CASES)
+@torch_fork_set_rng(seed=0)
+def test_sm90_sequence_lengths_share_one_compiled_artifact(monkeypatch, d, declared, lengths, shared):
+    """A dense plan reads S_q and S_kv at launch, so two lengths build one artifact. D64 causal plans of whole-tile
+    lengths and D192x128 non-causal plans keep S in the key. Every length matches the reference."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
+    from cudnn.sdpa.fwd.kernels.sm90 import prepared_host
+
+    keys = []
+    compile_cached = prepared_host.compile_cached
+    monkeypatch.setattr(prepared_host, "compile_cached", lambda *a, **k: keys.append(k["cache_key"]) or compile_cached(*a, **k))
+    d_qk, d_v = (d, d) if isinstance(d, int) else d
+    for s in lengths:
+        q, k, v, o = (_bhsd(1, 2, s, dim, torch.bfloat16) for dim in (d_qk, d_qk, d_v, d_v))
+        o.fill_(float("nan"))
+        api = SdpaFwdDslSm90(q, k, v, o, scale_softmax=d_qk**-0.5, **declared)
+        assert api.check_support()
+        api.compile()
+        api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o)
+        torch.cuda.synchronize()
+        expected = torch.nn.functional.scaled_dot_product_attention(
+            q.float(), k.float(), v.float(), is_causal=declared.get("is_causal", False), scale=d_qk**-0.5
+        )
+        torch.testing.assert_close(o.float(), expected, atol=5e-2, rtol=3e-2)
+    assert len(keys) == 2, keys
+    assert (keys[0] == keys[1]) == shared, "a new sequence length recompiled the plan" if shared else "S left a static-S key"
