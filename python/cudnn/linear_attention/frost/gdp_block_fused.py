@@ -25,9 +25,9 @@ block zeroes the slot's ``state`` row, where the op would take it as the caller'
 does not match the slot, a slot outside the pool or one that two sequences of a call name gives NaN rows for that
 sequence and leaves the slot refused until a call at position 0.
 
-A call launches the restart kernel, the prep kernel, the recurrence (the op's slot forward, which allocates its output
-and workspace through torch as it always does), the convolution-state kernel and the norm kernel, on torch's current
-stream of the entry's device.  The six operand tensors between them are allocated per call through torch as well.  No
+A call launches ``pre`` (the prep and restart thread blocks), the recurrence (the op's slot forward, which allocates
+its output and workspace through torch as it always does) and ``post`` (the norm and convolution-state thread blocks),
+on torch's current stream of the entry's device.  The six operand tensors between them are allocated per call through torch as well.  No
 slot is written before the host checks of the block and of the recurrence's slot operands pass (a failure behind
 them, such as an allocation, can leave a position-0 sequence's ``state`` row zeroed).
 
@@ -282,16 +282,14 @@ def block_call(
     check_open_chunk(open_chunk, positions, *rows, state, state_indices, STEPS, False, (("cu_seqlens", cu_seqlens),))
     stream = torch.cuda.current_stream(device).cuda_stream
     compiled = kernels.build_block(buffers, heads=heads, device=device_index, stream=stream)
-    kernels.run_restart(compiled, buffers, stream=stream)  # also the offsets everything behind it reads
-    kernels.run_prep(compiled, buffers, stream=stream)
+    kernels.run_pre(compiled, buffers, heads=heads, stream=stream)  # also the offsets everything behind it reads
     # what gated_delta_product(..., call_invariant=True, state_indices=, open_chunk=, positions=) runs under its custom op
     buffers["o"] = run_gdp_fwd(
         q=rows[0], k=rows[1], v=rows[2], g=rows[3], beta=rows[4], cu_seqlens=buffers["cu_safe"], num_householder=STEPS, scale=KEY_DIM**-0.5,
         initial_state=state, batch_invariant=True, gate_domain="linear", output_final_state=True, final_state_out=state,
         state_indices=state_indices, call_invariant=True, open_chunk=open_chunk, positions=positions,
     )[0]  # fmt: skip
-    kernels.run_conv_state(compiled, buffers, stream=stream)
-    kernels.run_norm(compiled, buffers, stream=stream)
+    kernels.run_post(compiled, buffers, heads=heads, stream=stream)
     return out
 
 

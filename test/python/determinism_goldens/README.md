@@ -14,7 +14,7 @@ call, and as one token per call from the first. `test_a_packed_call_returns_each
 three sequences of 80, 200 and 37 tokens in one call against each sequence alone, then two of them continued from their
 slots in a second packed call. `test_int64_index_operands_give_the_same_bytes`.
 `test_two_token_calls_and_an_empty_sequence_keep_the_bytes`. `test_the_rows_a_prep_thread_walks_change_no_byte` (6 and
-24 heads): nine sequences of 1 to 600 tokens at positions 0 to 40 with the prep kernel's run length forced to 1, 2, 3,
+24 heads): nine sequences of 1 to 600 tokens at positions 0 to 40 with the prep blocks' run length forced to 1, 2, 3,
 5, 8 and 32, every operand of the recurrence compared. `test_the_entry_equals_its_stages_run_apart_and_its_slots_serve_the_op`:
 the entry against its kernels and `gated_delta_product(..., call_invariant=True, open_chunk=...)` launched one by one on
 the same slots. `test_the_block_matches_a_torch_model_of_its_stages`: against an FP32 torch model of the convolution,

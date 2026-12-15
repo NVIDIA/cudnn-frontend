@@ -306,21 +306,19 @@ def stage_buffers(model, x, lens, slots, positions):
 
 
 def stages(model, x, lens, slots, positions):
-    """The block's stages run apart on the same slots: its restart and prep kernels, the op, its conv-state and norm kernels."""
+    """The block's stages run apart on the same slots: its ``pre`` launch, the op, its ``post`` launch."""
     from cudnn.linear_attention import gated_delta_product
     from cudnn.linear_attention.frost.kernel import gdp_block_f16 as kernels
 
     buffers, compiled, stream = stage_buffers(model, x, lens, slots, positions)
-    kernels.run_restart(compiled, buffers, stream=stream)
-    kernels.run_prep(compiled, buffers, stream=stream)
+    kernels.run_pre(compiled, buffers, heads=buffers["state"].shape[1], stream=stream)
     core = gated_delta_product(
         buffers["q"], buffers["k"], buffers["v"], buffers["gate"], buffers["beta"], buffers["cu_safe"], N,
         scale=K**-0.5, batch_invariant=True, call_invariant=True, gate_domain="linear",
         initial_state=model.state, state_indices=buffers["state_indices"], open_chunk=model.open_chunk, positions=buffers["positions"],
     )  # fmt: skip
     buffers["o"] = core[0] if isinstance(core, tuple) else core
-    kernels.run_conv_state(compiled, buffers, stream=stream)
-    kernels.run_norm(compiled, buffers, stream=stream)
+    kernels.run_post(compiled, buffers, heads=buffers["state"].shape[1], stream=stream)
     return buffers
 
 
@@ -335,15 +333,14 @@ def test_the_rows_a_prep_thread_walks_change_no_byte(heads, monkeypatch):
     buffers, compiled, stream = stage_buffers(model, model.rows(sum(lens), 11), lens, slots, positions)
     names = ("q", "k", "v", "gate", "beta")
     assert kernels.prep_run(sum(lens)) > 1
-    kernels.run_restart(compiled, buffers, stream=stream)  # the offsets prep reads
-    kernels.run_prep(compiled, buffers, stream=stream)
+    kernels.run_pre(compiled, buffers, heads=heads, stream=stream)
     want = [buffers[name].clone() for name in names]
     assert all(bool(torch.isfinite(rows.float()).all()) for rows in want)
     for run in (1, 2, 3, 5, kernels.MAX_RUN, 4 * kernels.MAX_RUN):
         monkeypatch.setattr(kernels, "prep_run", lambda total, run=run: run)
         for name in names:
             buffers[name].fill_(7)
-        kernels.run_prep(compiled, buffers, stream=stream)
+        kernels.run_pre(compiled, buffers, heads=heads, stream=stream)
         for name, rows in zip(names, want):
             assert bits_equal(buffers[name], rows), (run, name)
 

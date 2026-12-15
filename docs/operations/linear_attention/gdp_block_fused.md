@@ -69,7 +69,7 @@ assert torch.equal(torch.cat([head, tail]).view(torch.int16), whole.view(torch.i
 | `norm_weight` | `[64 H]` | bf16 | Output norm weight. |
 | `state` | `[n_slots, H, 64, 128]` | fp32 | The recurrence's state pool. Written. |
 | `open_chunk` | `[n_slots, gated_delta_product_open_chunk_size(H)]` | uint8 | The recurrence's slot buffer. Written. |
-| `conv_state` | `[n_slots, 3, 704 H]` | bf16 | The sequence's last three convolution input rows. Written. |
+| `conv_state` | `[n_slots, 3, 704 H]` | bf16 | The sequence's last three convolution input rows: the row of token `t` of the sequence lies at index `t % 3`. Written. |
 | `state_indices` | `[sequences]` | int32 or int64 | The slot of each sequence. |
 | `positions` | `[sequences]` | int32 or int64 | The tokens each sequence has consumed before this call. |
 | `out` | `[tokens, 64 H]` | bf16 | Written and returned. |
@@ -90,13 +90,11 @@ No slot is written before the host checks of the block and of the recurrence's s
 
 ## How a call runs
 
-A call launches five stages on torch's current stream of the entry's device:
+A call launches three stages on torch's current stream of the entry's device:
 
-1. the restart kernel (`python/cudnn/linear_attention/frost/kernel/gdp_block_f16.py`), which zeroes the `state` row of every sequence at position 0 and checks the offsets;
-2. the prep kernel: convolution, SiLU, the L2 norm of q and k, gate and beta, written as the recurrence's operands;
-3. the recurrence, the slot forward of `gated_delta_product` served by `gdp_step_frost`;
-4. the convolution-state kernel, which stores each sequence's last three convolution input rows in its slot;
-5. the norm kernel, which writes `out`.
+1. `pre` (`python/cudnn/linear_attention/frost/kernel/gdp_block_f16.py`), one launch of two kinds of thread blocks: the prep blocks (convolution, SiLU, the L2 norm of q and k, gate and beta, written as the recurrence's operands) and the restart blocks, which zero the `state` row of every sequence at position 0 and check the offsets;
+2. the recurrence, the slot forward of `gated_delta_product` served by `gdp_step_frost`;
+3. `post`, again one launch of two kinds of thread blocks: the norm blocks, which write `out`, and the state blocks, which store each sequence's last three convolution input rows in its slot (a one-token call writes one row and moves none).
 
 The six operand tensors between the stages and the recurrence's own output and workspace are allocated per call through torch.
 
