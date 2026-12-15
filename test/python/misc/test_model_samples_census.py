@@ -50,13 +50,13 @@ def _stacked(arguments):
 
 # kernel names as the profiler reports them (heads of the names of one traced default run; a name is matched by its head)
 SYMBOL = (
-    "cudnn_kernel_frost_gdn_decode_fused_CfgTHREADS256TPR4K_RESIDENTTrueWARPGROUP_SPLITTrueCTAS_PER_SM0STATE_LOAD_PATHbulkSTATE_STREAMFalse"
+    "cudnn_kernel_cutlass_frost_gdn_decode_fused_CfgTHREADS256TPR4K_RESIDENTTrueWARPGROUP_SPLITTrueCTAS_PER_SM0STATE_LOAD_PATHbulkSTATE_STREAMFalse"
     "MIN_CTAS_PER_SM1PDLFalsePDL_RELEASEFalsePIN_ENTRY_L_0"
 )
 SHAPE = ((96, 1, 1), (256, 1, 1), 42112)
 WAITING_SYMBOL = SYMBOL.replace("PDLFalsePDL_RELEASEFalsePIN_ENTRY_L_0", "PDLTruePDL_RELEASETruePIN_ENTRY_LOA_0")  # the wait + release form
 GATE_SYMBOL = (
-    "cudnn_kernel_frost_attention_gate_quant_CfgTHREADS256PDL_RELEASETrue_tensorptrbf16gmemalign16o1_tensorptrbf16gmemalign16o1_tensorptrf32gmemo11_"
+    "cudnn_kernel_cutlass_frost_attention_gate_quant_CfgTHREADS256PDL_RELEASETrue_tensorptrbf16gmemalign16o1_tensorptrbf16gmemalign16o1_tensorptrf32gmemo11_"
     "tensorptri8gmemalign16o1__0"
 )
 GATE_SHAPE = ((3, 1, 1), (256, 1, 1), 0)
@@ -64,18 +64,18 @@ GATHER_SHAPE = ((40, 1, 1), (128, 1, 1), 0)
 NORM_SHAPE = ((1, 1, 1), (640, 1, 1), 80)  # of the add + norm + quantise entry at 1 row: one thread block per row
 #: the symbol of that entry's kernel in two of its forms, as a traced run reported them: the form's text follows the kernel's name
 NORM_SYMBOL = (
-    "cudnn_kernel_frost_add_rms_norm_quant_h5120_add_nvfp4_wait_release_eps358637bd_tensorptrbf16gmemalign16o1_tensorptrbf16_gmem_align16_o_1_"
+    "cudnn_kernel_cutlass_frost_add_rms_norm_quant_h5120_add_nvfp4_wait_release_eps358637bd_tensorptrbf16gmemalign16o1_tensorptrbf16_gmem_align16_o_1_"
     "tensorptrbf16gmemalign16o1_tensorptrf32_gmem_o_1_0"
 )
 NORM_SYMBOL_FIRST = (
-    "cudnn_kernel_frost_add_rms_norm_quant_h5120_store_bf16_e4m3_static_wait_release_eps358637bd_tensorptrbf16gmemalign16o1_tensorptrbf16_gmem_align16_o_1_"
+    "cudnn_kernel_cutlass_frost_add_rms_norm_quant_h5120_store_bf16_e4m3_static_wait_release_eps358637bd_tensorptrbf16gmemalign16o1_tensorptrbf16_gmem_align16_o_1_"
     "tensorptrbf16gmemalign16o1_tensorpt_0"
 )
 #: of the FP8 projection entry at 1 row, per weight shape of the two in-projections: one thread block per 128 weight rows
 PROJECTION_SHAPE = {16384: ((128, 1, 1), (256, 1, 1), 139520), 14336: ((112, 1, 1), (256, 1, 1), 139520)}
 #: the symbol of that entry's kernel, as a traced run reported it: the rendering follows the kernel's name
 PROJECTION_SYMBOL = (
-    "cudnn_kernel_frost_fp8_projection_decode_n16384k5120s1r1_m128g8t8c32_w1h1p1q1_tensorptri8gmemalign32o21_tensorptri8gmemalign32o21_"
+    "cudnn_kernel_cutlass_frost_fp8_projection_decode_n16384k5120s1r1_m128g8t8c32_w1h1p1q1_tensorptri8gmemalign32o21_tensorptri8gmemalign32o21_"
     "tensorptrbf16gmemalign32o21_tensorptrf32gmemo11_0"
 )
 #: of the same entry for the out-projection of a linear-attention layer in a step of several tokens per sequence: at 2 to 8 rows
@@ -85,7 +85,7 @@ OUT_SHAPE_SPLIT_4 = ((80, 4, 1), (256, 1, 1), 84352)
 #: of the fused verify step at one sequence of six tokens, and a symbol of its kernel (cut in front of its launch knobs and tokens)
 VERIFY_SHAPE = ((96, 1, 1), (256, 1, 1), 126512)
 VERIFY_SYMBOL = (
-    "cudnn_kernel_frost_gdn_verify_fused_CfgTPR4K_RESIDENTTrueNBUF3STATE_STREAMFalseMIN_CTAS_PER_SM1CTAS_PER_SM0BA_PREFETCH_CHUNKS3"
+    "cudnn_kernel_cutlass_frost_gdn_verify_fused_CfgTPR4K_RESIDENTTrueNBUF3STATE_STREAMFalseMIN_CTAS_PER_SM1CTAS_PER_SM0BA_PREFETCH_CHUNKS3"
     "NORM_FORMctas2STATE_LOAD_PATHbulkSTATE_STORE_PATHbulkBULK_I_0"
 )
 #: the form of the row of that entry in ``native`` and ``fe-entries``, and the further fields of its two call sites
@@ -94,7 +94,7 @@ PROJECTION_FORM = "[SPLIT_K 1, MMA_M 128, STAGES 8, TMEM_COLS 32, PREWAIT_WEIGHT
 SWIGLU_SHAPE = ((1, 1, 148), (192, 1, 1), 231424)
 #: the symbol of that entry's kernel, as a traced run reported it: the form's text follows the kernel's name
 SWIGLU_SYMBOL = (
-    "cudnn_kernel_frost_swiglu_fp4_decode_h5120_i17408_t8_pw2_evf_c148_pdl_SwigluFp4DecodeKernel_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____"
+    "cudnn_kernel_cutlass_frost_swiglu_fp4_dec_h5120_i17408_t8_pw2_evf_c148_pdl_SwigluFp4DecodeKernel_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____"
     "MMAAtom_ThrID10_ShapeMNK128864_TVLayoutA1128_0"
 )
 #: the form of the row of that entry in ``native`` and ``fe-entries`` at 1 to 8 rows
@@ -146,7 +146,7 @@ VALIDATED_LIBRARY = "0.7.2.post1"
 FI_ATTENTION = "fmhaSm100fKernel_QkvBfloat16OBfloat16H256PagedKvCausalP64MultiCtasKvCgaVarSeqQ8Kv256StaticGroupedSwapsAbForGen"
 FI_ATTENTION_OTHER = "fmhaSm100fKernel_QkvBfloat16OBfloat16H256PagedKvCausalP64MultiCtasKvVarSeqQ8Kv256StaticGroupedSwapsAbForGen"
 ATTENTION_ENTRY = "flashinfer.decode.trtllm_batch_decode_with_kv_cache"
-#: the maximum length the scripts default to
+#: the maximum length a run defaults to
 DEFAULT_LENGTH = 2051
 #: the table of the stand-in library's attention kernel set, as (architecture, kernel): the two kernels its call reads at
 #: a step, one of the same geometry for compute capability 10.0 alone and one for 10.3 alone, and one of another head width
@@ -262,9 +262,11 @@ def test_canonical_ids_of_the_kernel_families_a_sample_launches():
         kernel(SWIGLU_SYMBOL) == kernel(SWIGLU_SYMBOL.replace("_t8_", "_t64_").replace("_pdl_", "_nopdl_")) == "swiglu_fp4"
     ), "every form of the fused gate / up kernel"
     assert (
-        kernel("cudnn_kernel_frost_gdn_verify_fused_CfgTPR4K_RESIDENTTrue_0") == "gdn_verify_fused"
+        kernel("cudnn_kernel_cutlass_frost_gdn_verify_fused_CfgTPR4K_RESIDENTTrue_0") == "gdn_verify_fused"
     ), "the verify step is a kernel of its own, never the decode step's"
-    assert kernel("cudnn_kernel_frost_shared_expert_decode_CfgTOKENS4_0") == "cudnn_fe", "a cuDNN Frontend kernel no pattern names is no family's member"
+    assert (
+        kernel("cudnn_kernel_cutlass_frost_shared_expert_decode_CfgTOKENS4_0") == "cudnn_fe"
+    ), "a cuDNN Frontend kernel no pattern names is no family's member"
     assert kernel(_row_quantize_symbol(dict(width=5120, pdl=True, pdl_release=True))) == "row_quantize_fp4", "the 4-bit row quantise, by its symbol's head"
     assert kernel(GATHER) == "embedding_gather" and kernel(GATHER.replace("SmallIndex", "LargeIndex")) == "embedding_gather"
     assert kernel(GATHER_VECTORIZED) == "embedding_gather", "from 17 rows the index-select of the embedding is PyTorch's vectorized gather"
@@ -546,8 +548,8 @@ def test_every_constructed_defect_fails_with_its_own_sentence():
         "launched 'some_other_library_kernel<float>' between embedding and linear_attention.step (layer 0); no block of the plan launches it",
     )
     one(
-        _compare([step[:-1] + [at("cudnn_kernel_frost_shared_expert_decode_CfgTOKENS4_0"), step[-1]]]),
-        "launched 'cudnn_kernel_frost_shared_expert_decode_CfgTOKENS4_0' after linear_attention.step (layer 0): the kernel cudnn_fe, "
+        _compare([step[:-1] + [at("cudnn_kernel_cutlass_frost_shared_expert_decode_CfgTOKENS4_0"), step[-1]]]),
+        "launched 'cudnn_kernel_cutlass_frost_shared_expert_decode_CfgTOKENS4_0' after linear_attention.step (layer 0): the kernel cudnn_fe, "
         "which no block of the plan declares",
     )
     # a copy between two exact rows
@@ -1131,9 +1133,7 @@ def _projection_symbol(fields, rows=1):
     behind the kernel's name, as the entry writes it (a row that names no split, weight tile, ring or token tile: the
     in-projection's)."""
     split, tile, stages, token_tile = (fields.get(name, default) for name, default in (("SPLIT_K", 1), ("MMA_M", 128), ("STAGES", 8), ("TOKEN_TILE", 8)))
-    return (
-        f"cudnn_kernel_frost_fp8_projection_decode_n{fields['OUT_FEATURES']}k{fields['IN_FEATURES']}s{split}r{rows}_m{tile}g{stages}t{token_tile}c32_w1h1p1q1_0"
-    )
+    return f"cudnn_kernel_cutlass_frost_fp8_projection_decode_n{fields['OUT_FEATURES']}k{fields['IN_FEATURES']}s{split}r{rows}_m{tile}g{stages}t{token_tile}c32_w1h1p1q1_0"
 
 
 def _projection_entry(calls, decline=None):
@@ -1220,14 +1220,14 @@ def _norm_symbol(form):
     entry writes it."""
     mode = "add" if form["ADD"] else ("store" if form.get("STORE_RESIDUAL") else "none")
     outputs = "_".join(part for part in ("bf16" if form["BF16_OUT"] else None, form["QUANT"]) if part)
-    return f"cudnn_kernel_frost_add_rms_norm_quant_h64_{mode}_{outputs}_wait_release_eps358637bd_0"
+    return f"cudnn_kernel_cutlass_frost_add_rms_norm_quant_h64_{mode}_{outputs}_wait_release_eps358637bd_0"
 
 
 def _swiglu_symbol(form):
     """The symbol a stand-in instance of the fused gate / up entry states for a form: the form's text behind the kernel's
     name, as the entry writes it."""
     policy, launch = ("evf" if form["L2_EVICT_FIRST"] else "dflt"), ("pdl" if form["PDL"] else "nopdl")
-    return f"cudnn_kernel_frost_swiglu_fp4_decode_h64_i96_t{form['TOKEN_TILE']}_pw{form['PREWAIT_STAGES']}_{policy}_c{form['MAX_CLUSTERS']}_{launch}_0"
+    return f"cudnn_kernel_cutlass_frost_swiglu_fp4_dec_h64_i96_t{form['TOKEN_TILE']}_pw{form['PREWAIT_STAGES']}_{policy}_c{form['MAX_CLUSTERS']}_{launch}_0"
 
 
 #: the form of the row of the attention preparation entry in ``native`` and ``fe-entries``
@@ -1247,7 +1247,7 @@ def _prepare_symbol(built):
     section = "".join(f"_{part}" for part in built["mrope_section"] or ())
     arm = "plain" if not built["pdl"] else ("wait" if built["pdl_release"] is False else "release_wait")
     return (
-        f"cudnn_kernel_frost_attention_prepare_h{g.HEADS}_{g.KV_HEADS}_d{g.HEAD_DIM}_r{g.ROTARY_DIM}_{built['positions']}{section}_p{built['page_size']}"
+        f"cudnn_kernel_cutlass_frost_attn_prep_h{g.HEADS}_{g.KV_HEADS}_d{g.HEAD_DIM}_r{g.ROTARY_DIM}_{built['positions']}{section}_p{built['page_size']}"
         f"_i{built['position_dtype'][3:]}_i{built['slot_dtype'][3:]}_{arm}_eps358637bd_0"
     )
 
@@ -1385,7 +1385,7 @@ def _row_quantize_symbol(built):
     """The symbol a stand-in instance of the 4-bit row quantise entry states: the form's text behind the kernel's name, as the
     entry writes it -- the row width and the launch arm."""
     arm = ("wait_release" if built["pdl_release"] in (None, True) else "wait") if built["pdl"] else ("release" if built["pdl_release"] else "plain")
-    return f"cudnn_kernel_frost_row_quantize_fp4_w{built['width']}_{arm}_0"
+    return f"cudnn_kernel_cutlass_frost_row_quantize_fp4_w{built['width']}_{arm}_0"
 
 
 def _row_quantize_entry(calls, launch=None, defect="", decline=None, shape=None):
@@ -2490,14 +2490,20 @@ def test_a_call_served_by_another_entry_instance_fails_the_run(monkeypatch):
     assert session.traced.dump()["sites"][3]["served"] == {"PDL": True, "PDL_RELEASE": True}
 
 
+def _draft(arguments=()) -> list:
+    """The arguments of a run with draft tokens: ``--draft-tokens 5`` in front of ``arguments`` -- unless they bring a
+    client's object (``--speculative-config``), which selects that kind of run itself, with the count it names."""
+    return list(arguments) if "--speculative-config" in arguments else ["--draft-tokens", "5", *arguments]
+
+
 def _sample_script(monkeypatch):
-    """The sample script as a module, for its own functions; what loading it changes in the process leaves with the test."""
+    """The sample's program as a module, for its own functions; what loading it changes in the process leaves with the test."""
     import importlib.util
     import os
 
-    monkeypatch.setattr(sys, "path", list(sys.path))  # the script puts samples/models on the path
+    monkeypatch.setattr(sys, "path", list(sys.path))  # the program puts its folder, samples/models, on the path
     monkeypatch.setenv("KINETO_LOG_LEVEL", os.environ.get("KINETO_LOG_LEVEL", "6"))  # and sets a default for the profiler's log level
-    spec = importlib.util.spec_from_file_location("model_sample_qwen_dense_00_decode_census", MODELS / "qwen_dense" / "00_decode.py")
+    spec = importlib.util.spec_from_file_location("model_sample_run_census", MODELS / "run.py")
     sample = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(sample)
     return sample
@@ -2639,8 +2645,8 @@ def test_the_samples_flags_for_the_kernel_check(monkeypatch, capsys):
         sample._writable("--dump-census", "/nowhere/at/all/census.json")
 
 
-def _sample_main(monkeypatch, capsys, arguments, total=0, free=80 * GIB, script="00_decode.py", stacked=True):
-    """``main()`` of a sample script on stated device facts (compute capability 10.0), up to its first load.  ``total``:
+def _sample_main(monkeypatch, capsys, arguments, total=0, free=80 * GIB, stacked=True):
+    """``main()`` of the sample's program on stated device facts (compute capability 10.0), up to its first load.  ``total``:
     the device's memory as a real device reports it; 0 states the facts only, and nothing is asked of an entry.
     A run that names no stack is planned on the validation stack of this module (``_stacked``); ``stacked=False`` hands
     the arguments over as they are: the run of the sample's own default."""
@@ -2659,7 +2665,7 @@ def _sample_main(monkeypatch, capsys, arguments, total=0, free=80 * GIB, script=
     monkeypatch.setattr(model_samples, "check_environment", lambda: model_samples.Environment("1.33.0", "1.33.0", True, "0123456789ab", "2.13.0", "4.8.0"))
     monkeypatch.setattr(model_samples.Session, "load", no_load)
     paths = list(sys.path)
-    spec = importlib.util.spec_from_file_location(f"model_sample_qwen_dense_{script[:2]}_census_main", MODELS / "qwen_dense" / script)
+    spec = importlib.util.spec_from_file_location("model_sample_run_census_main", MODELS / "run.py")
     module = importlib.util.module_from_spec(spec)
     try:
         spec.loader.exec_module(module)
@@ -2699,7 +2705,7 @@ def test_the_kernel_table_is_printed_before_the_load_and_a_decline_is_a_skip(mon
 
 
 def _sample_run(monkeypatch, capsys, arguments, cc=(10, 0), sms=148, **stand_in):
-    """``main()`` of the sample script to its LAST line, on the CPU: stated device facts (compute capability ``cc`` with
+    """``main()`` of a plain run of the sample's program to its LAST line, on the CPU: stated device facts (compute capability ``cc`` with
     ``sms`` SMs), the tiny geometry, and the stand-in providers and stand-in profiler of :func:`_stand_ins` (``stand_in``:
     its options).  Returns ``(exit code, the lines the run printed)``."""
     import importlib.util
@@ -2740,7 +2746,7 @@ def _sample_run(monkeypatch, capsys, arguments, cc=(10, 0), sms=148, **stand_in)
     monkeypatch.setattr(model_samples, "Session", session)
     monkeypatch.setattr(QwenDense, "reduced", classmethod(lambda cls, layers=None: _tiny_model()))
     paths = list(sys.path)
-    spec = importlib.util.spec_from_file_location("model_sample_qwen_dense_00_decode_census_run", MODELS / "qwen_dense" / "00_decode.py")
+    spec = importlib.util.spec_from_file_location("model_sample_run_census_plain_run", MODELS / "run.py")
     module = importlib.util.module_from_spec(spec)
     capsys.readouterr()
     try:
@@ -3506,7 +3512,7 @@ def test_the_recorded_step_line_against_the_traced_step():
     add = "void at::native::vectorized_elementwise_kernel<2, at::native::CUDAFunctorOnSelf_add<long>>"
     names = [
         "void at::native::(anonymous namespace)::indexSelectSmallIndex<c10::BFloat16>",
-        "cudnn_kernel_frost_gdn_decode_fused_Cfg",
+        "cudnn_kernel_cutlass_frost_gdn_decode_fused_Cfg",
         "fmhaSm100fKernel_QkvBfloat16OBfloat16H256PagedKvCausalP64",
     ]
     step = [kernel(names[0]), kernel(names[1], (2, 1, 1), (256, 1, 1), 4096), copy("Memset (Device)"), kernel(names[2], (1, 1, 148)), read]
@@ -3526,15 +3532,15 @@ def test_the_recorded_step_line_against_the_traced_step():
     for wrong, sentence in (
         (
             replayed(blocks[:1] + blocks[2:]),
-            "replayed step 0 launches a copy at launch 1, where the step launched from Python launches 'cudnn_kernel_frost_gdn_decode_fused_Cfg'",
+            "replayed step 0 launches a copy at launch 1, where the step launched from Python launches 'cudnn_kernel_cutlass_frost_gdn_decode_fused_Cfg'",
         ),
         (
             replayed([blocks[0], blocks[0], *blocks[1:]]),
-            "at launch 1, where the step launched from Python launches 'cudnn_kernel_frost_gdn_decode_fused_Cfg' (grid (2, 1, 1)",
+            "at launch 1, where the step launched from Python launches 'cudnn_kernel_cutlass_frost_gdn_decode_fused_Cfg' (grid (2, 1, 1)",
         ),
         (
             replayed([blocks[1], blocks[0], *blocks[2:]]),
-            "replayed step 0 launches 'cudnn_kernel_frost_gdn_decode_fused_Cfg' (grid (2, 1, 1), block (256, 1, 1), shared memory 4,096 B) at launch 0",
+            "replayed step 0 launches 'cudnn_kernel_cutlass_frost_gdn_decode_fused_Cfg' (grid (2, 1, 1), block (256, 1, 1), shared memory 4,096 B) at launch 0",
         ),
         (
             replayed([blocks[0], blocks[1]._replace(grid=(3, 1, 1)), *blocks[2:]]),
@@ -3566,6 +3572,196 @@ def test_the_recorded_step_line_against_the_traced_step():
     short = census.Traced.of(sites, [[], []], [*step, *step, *replayed()], 2, "", 1, tail=2)
     assert short.steps is None and short.undeclared == "the records show 3 host reads for 4 traced steps"
     assert short.recorded_step() == ("NOT OBSERVED", "the recorded step: not observed: the launch records cannot be cut into the traced steps")
+
+
+#: PyTorch's fill of an int32 tensor in the two spellings a run meets -- as the profiler names the launch, and as the CUDA
+#: runtime states the node of a recorded sequence (mangled) --, and its fill of a float tensor, which is another kernel
+INT32_FILL = (
+    "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul>, false>"
+    "(int, at::native::FillFunctor<int>, std::array<char*, 1ul>)"
+)
+INT32_FILL_NODE = "_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_11FillFunctorIiEESt5arrayIPcLm1EELb0EEEviT0_T1_"
+FLOAT_FILL = INT32_FILL.replace("FillFunctor<int>", "FillFunctor<float>")
+
+
+def _both_forms(sites):
+    """The launch records of one decode step of ``sites`` in both forms: ``(the step launched from Python, replayed, the
+    place of the fill)``.  The step is the plan's: one record per exact launch of every site, under a name the census
+    reads as that kernel (a kernel id the stack gains adds its name to ``pool``), then two launches of the token choice
+    and the host read.  ``replayed()`` is that step as a recording replays it -- in front the copy of the ids it is
+    fed, issued from Python; then the sequence's own records, which carry its graph id: the step's launches with
+    PyTorch's int32 fill at ``place``, in front of the first exact launch of the first site that states one, the
+    copy of the chosen ids as a kernel record and the three position updates; then the host read -- or with
+    ``blocks`` in the place of the step's launches and the fill, and ``tail`` in the place of the copy and the
+    updates."""
+    from model_samples import census
+    from model_samples.census import Launch
+
+    def kernel(name, graph=0):
+        return Launch(name, "kernel", 0.0, 0.0, (1, 1, 1), (128, 1, 1), 0, None, (graph, 1 if graph else 0))
+
+    prepare, quantize = "cudnn_kernel_cutlass_frost_attn_prep_h24_4_d256", _row_quantize_symbol(dict(width=5120, pdl=True, pdl_release=True))
+    pool = (GATHER, NORM_SYMBOL, PROJECTION_SYMBOL, SYMBOL, FI_CUTLASS_FP8, SWIGLU_SYMBOL, FI_SPLIT_K, FI_ATTENTION, GATE_SYMBOL, prepare, quantize)
+    named = {census.canonical(kernel(name)): name for name in pool}
+    exact = [(index, entry.id) for index, site in enumerate(sites) for entry in site.kernels if entry.relation == "exact" for _ in range(entry.launches)]
+    place = next(position for position, (index, _) in enumerate(exact) if sites[index].recording)
+    read = Launch(HOST_READ, "copy", 0.0, 0.0, bytes=4)
+    step = [*(kernel(named[kernel_id]) for _, kernel_id in exact), kernel(ARGMAX), kernel(ELEMENTWISE), read]
+    add = "void at::native::vectorized_elementwise_kernel<2, at::native::CUDAFunctorOnSelf_add<long>, std::array<char*, 2ul>, false>"
+    own = [kernel("memcpy32_post", graph=2), kernel(add, graph=2), kernel(add, graph=2), kernel(add.replace("<long>", "<int>"), graph=2)]
+    inside = [record._replace(graph=(2, 1)) for record in step[:-1]]
+    recorded = [*inside[:place], kernel(INT32_FILL, graph=2), *inside[place:]]
+
+    def replayed(blocks=None, tail=None):
+        return [
+            Launch("Memcpy DtoD (Device -> Device)", "copy", 0.0, 0.0, bytes=4),
+            *(recorded if blocks is None else blocks),
+            *(own if tail is None else tail),
+            read,
+        ]
+
+    return step, replayed, place
+
+
+def test_the_fused_steps_adapter_states_the_fill_of_its_reader_tickets():
+    """``GdnDecodeFusedBlock.recording_only``: what a recording holds for the fused step beside its launch per call, read from
+    the entry the adapter built -- the entry keeps its reader tickets per recording (``reader_tickets``), ``rows`` x its
+    geometry's stride of them.  The sites of a step carry the statement at every call of the block; the calls of a
+    step share it, so a recording holds one fill, in front of the first.  An entry without such tickets states
+    nothing, and a block without an entry never does."""
+    from types import SimpleNamespace
+
+    from model_samples import census
+    from model_samples.providers import BlockBase, fe
+
+    plan, model = _stack_plan(2)  # the sample's own stack on stated device facts: the real adapter over the real entry, on the host
+    block = plan.at("linear_attention.step", "")[1]
+    entry = block._build("cpu")
+    fill = census.RecordingOnly(
+        "the fill of the reader tickets of cudnn.GdnDecodeFused", fe.TICKET_FILL, ("cudnn.GdnDecodeFused", id(entry.reader_tickets), 512), 1
+    )
+    assert entry.geometry.TICKET_STRIDE == 512 and block.recording_only(1) == (fill,) and block.recording_only(4)[0].scratch[2] == 4 * 512
+    sites = census.expected(plan, model)
+    assert [site.recording for site in sites] == [(fill,) if site.block == "linear_attention.step" else () for site in sites]
+    assert census.recording_only(sites) == [(next(index for index, site in enumerate(sites) if site.recording), fill)]
+    plan, model = _stack_plan(4, sequences=4)  # three layers of linear attention, four sequences: one entry, one size
+    sites = census.expected(plan, model)
+    stated = [index for index, site in enumerate(sites) if site.recording]
+    assert [sites[index].name for index in stated] == [f"linear_attention.step (layer {layer})" for layer in range(3)]
+    assert census.recording_only(sites) == [(stated[0], fill._replace(scratch=("cudnn.GdnDecodeFused", id(entry.reader_tickets), 2048)))]
+    for name, launch in (("mangled, a node of the CUDA runtime", INT32_FILL_NODE), ("the profiler's", INT32_FILL)):
+        assert re.search(fe.TICKET_FILL, launch), name
+    for other in (FLOAT_FILL, INT32_FILL_NODE.replace("FillFunctorIiE", "FillFunctorIlE"), SYMBOL):
+        assert not re.search(fe.TICKET_FILL, other), other
+    # an entry that keeps no tickets per recording states nothing; nor does a block without an entry
+    older = SimpleNamespace(geometry=entry.geometry)
+    assert type(block).recording_only(SimpleNamespace(_build=lambda device: older, options={}, entry="cudnn.GdnDecodeFused"), 1) == ()
+    assert BlockBase.recording_only(None, 1) == () and plan.at("token_choice", "")[1].recording_only(4) == ()
+
+
+def test_what_only_a_recording_holds_is_held_at_its_place_under_the_kernel_check():
+    """``census.recorded_step`` with the sites of the step.  A launch that a row states only a recording holds -- the fill of
+    the fused step's reader tickets -- is part of the sequence a replayed step is held to: a kernel of the stated name,
+    as often as stated, directly in front of the first exact launch of the first call that states it.  On a step made
+    from the sites of the dense sample's default plan (``_both_forms``): the replay passes, and its line names the
+    fill, its count and its place; without the statement it fails on the fill, as it did before a row stated it.
+    With the statement it still fails on a launch nobody states: a kernel more, the fill missing, the fill at another
+    place, two fills where one is stated, a fill of another type, one launch more in the step's own tail, a sequence
+    that ends early.  Two calls that share the statement hold one fill, two that state their own hold two."""
+    from model_samples import census
+    from model_samples.census import Kernel, Launch, RecordingOnly, Site
+
+    plan, model = _stack_plan(2)  # the plan of the default run: the stack native on compute capability 10.0
+    sites = census.expected(plan, model)
+    step, replayed, place = _both_forms(sites)
+    count = len(step) - 1  # the kernels and copies of the step launched from Python, in front of its host read
+    assert [census.canonical(record) for record in step[: count - 2]] == [kernel.id for site in sites for kernel in site.kernels if kernel.relation == "exact"]
+    fused = "where the step launched from Python launches 'cudnn_kernel_cutlass_frost_gdn_decode_fused_"
+    status, line = census.recorded_step([step, step], [replayed(), replayed()], 1, 3)
+    assert (
+        status == "FAIL"
+        and (
+            "the recorded step: 2 replayed steps: replayed step 0 launches 'void at::native::vectorized_elementwise_kernel<4, at::native::FillFun...' "
+            f"(grid (1, 1, 1), block (128, 1, 1), shared memory 0 B) at launch {place}, {fused}"
+        )
+        in line
+    ), "without the statement: the fill is a launch the step launched from Python does not have"
+    held = f"the fill of the reader tickets of cudnn.GdnDecodeFused, in front of {sites[census.recording_only(sites)[0][0]].name}"
+    assert held.endswith("in front of linear_attention.step (layer 0)") and census.recorded_step([step, step], [replayed(), replayed()], 1, 3, sites=sites) == (
+        "PASS",
+        f"the recorded step: 2 replayed steps launch the {count} kernels and copies of the same steps launched from Python, in their order and launch shapes, "
+        f"with 1 launch that only a recording holds -- {held} --, and behind them 1 copy of the chosen ids and 3 position updates",
+    )
+    own = replayed()[1:-5]  # the sequence's own records in front of its tail: the step's launches with the fill at its place
+    fill, foreign = own[place], own[place]._replace(name=FLOAT_FILL)
+    wide = [*own[:place], fill._replace(grid=(2, 1, 1)), *own[place + 1 :]]  # the fill of four sequences' tickets has another grid: PyTorch's, not compared
+    assert census.recorded_step([step], [replayed(wide)], 1, 3, sites=sites)[0] == "PASS"
+    here = f"at launch {place}, where a recording holds {held}"
+    shape = "(grid (1, 1, 1), block (128, 1, 1), shared memory 0 B)"
+    step_there = "replayed step 0 launches 'cudnn_kernel_cutlass_frost_gdn_decode_fused_"  # the fused step where the fill is held: no fill in front of it
+    for wrong, sentences in (
+        ([*own[: place + 2], foreign, *own[place + 2 :]], [f"FillFun...' {shape} at launch {place + 2}, where the step launched from Python launches '"]),
+        ([*own[:place], *own[place + 1 :]], [step_there, f"{shape} {here}"]),  # the fill is missing
+        ([fill, *own[:place], *own[place + 1 :]], [f"FillFun...' {shape} at launch 0, where the step launched from Python launches '"]),  # earlier
+        ([*own[:place], own[place + 1], fill, *own[place + 2 :]], [step_there, f"{shape} {here}"]),  # behind the fused step's launch
+        ([*own[: place + 1], fill, *own[place + 1 :]], [f"FillFun...' {shape} at launch {place + 1}, {fused}"]),  # twice
+        ([*own[:place], foreign, *own[place + 1 :]], [f"at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int,...' {shape} {here}"]),
+        ([*own[:place], fill._replace(kind="copy", name="Memset (Device)"), *own[place + 1 :]], [f"replayed step 0 launches a copy {here}"]),
+        ([*own, own[-1]], [f"behind the {count} launches of the step launched from Python and 1 that only a recording holds, replayed step 0 holds '"]),
+        (own[:place], [f"replayed step 0 launches a copy {here}"]),
+    ):
+        status, line = census.recorded_step([step, step], [replayed(wrong), replayed()], 1, 3, sites=sites)
+        assert status == "FAIL" and all(sentence in line for sentence in sentences) and line.startswith("the recorded step: 2 replayed steps: "), line
+    status, line = census.recorded_step([step], [replayed(own[:place], tail=[])], 1, 3, sites=sites)
+    assert status == "FAIL" and line.endswith(
+        f"replayed step 0 holds {place} launches where the step launched from Python has {count} and 1 that only a recording holds: it ends in front of {held}"
+    )
+    status, line = census.recorded_step([step, step], [replayed(), replayed([*own[:place], *own[place + 1 :]])], 1, 3, sites=sites)
+    assert (
+        status == "FAIL" and "replayed step 1 launches 'cudnn_kernel_cutlass_frost_gdn_decode_fused_" in line and line.endswith(here)
+    ), "the second step is held as the first"
+    # a step launched from Python that is not the plan's: the fill has no place, and the line fails beside the kernel check's own
+    assert census.recorded_step([[*step[:place], *step[place + 1 :]]], [replayed()], 1, 3, sites=sites) == (
+        "FAIL",
+        "the recorded step: 1 replayed step: step 0 launched from Python does not launch the plan's exact kernels in the wiring order: "
+        "the fill of the reader tickets of cudnn.GdnDecodeFused cannot be placed",
+    )
+    # through a traced pass: the sites of the pass carry the statement
+    traced = census.Traced.of(sites, [[], []], [*step, *step, *replayed(), *replayed()], 2, "", 1, tail=2)
+    assert (
+        traced.recorded_step()[0] == "PASS"
+        and census.Traced.of(sites, [[], []], [*step, *step, *replayed([*own[:place], *own[place + 1 :]]), *replayed()], 2, "", 1, tail=2).recorded_step()[0]
+        == "FAIL"
+    )
+
+    # two calls of one entry instance share its tickets; two instances keep their own
+    def kernel(name, graph=0):
+        return Launch(name, "kernel", 0.0, 0.0, (1, 1, 1), (128, 1, 1), 0, None, (graph, 1 if graph else 0))
+
+    def call(layer, recording):
+        return Site("linear_attention.step", layer, (Kernel("gdn_decode_fused", "cuDNN FE", "exact", launches=1),), "cudnn.GdnDecodeFused", recording=recording)
+
+    one, other = (
+        RecordingOnly("the fill of the reader tickets of cudnn.GdnDecodeFused", r"FillFunctor<int>", ("cudnn.GdnDecodeFused", n, 512), 1) for n in (1, 2)
+    )
+    gather, fused_step, add = kernel(GATHER), kernel(SYMBOL), kernel("void at::native::CUDAFunctorOnSelf_add<long>", graph=5)
+    read = Launch("Memcpy DtoH (Device -> Pageable)", "copy", 0.0, 0.0)
+    short = [gather, fused_step, fused_step, read]
+    lookup = Site("embedding", -1, (Kernel("embedding_gather", "PyTorch", "exact", launches=1),), "torch.index_select")
+    in_graph = [record._replace(graph=(5, 1)) for record in (gather, fused_step, kernel(INT32_FILL))]
+    once, twice = [in_graph[0], in_graph[2], in_graph[1], in_graph[1]], [in_graph[0], in_graph[2], in_graph[1], in_graph[2], in_graph[1]]
+    tail = [kernel("memcpy32_post", graph=5), add, add, add, read]
+    shared, apart = [lookup, call(0, (one,)), call(1, (one,))], [lookup, call(0, (one,)), call(1, (other,))]
+    assert census.recording_only(shared) == [(1, one)] and census.recording_only(apart) == [(1, one), (2, other)]
+    assert census.recorded_step([short], [[*once, *tail]], sites=shared)[0] == "PASS"
+    status, line = census.recorded_step([short], [[*twice, *tail]], sites=shared)
+    assert status == "FAIL" and "at launch 3, where the step launched from Python launches 'cudnn_kernel_cutlass_frost_gdn_decode_fused_" in line
+    status, line = census.recorded_step([short], [[*twice, *tail]], sites=apart)
+    assert status == "PASS" and line.count("with 1 launch that only a recording holds -- ") == 2 and "in front of linear_attention.step (layer 1) --" in line
+    status, line = census.recorded_step([short], [[*once, *tail]], sites=apart)
+    assert status == "FAIL" and line.endswith(
+        "where a recording holds the fill of the reader tickets of cudnn.GdnDecodeFused, in front of linear_attention.step (layer 1)"
+    )
 
 
 def test_native_and_fe_entries_always_check_their_kernels(monkeypatch, capsys):
@@ -4270,14 +4466,14 @@ def test_a_run_that_does_not_fit_is_declined_before_an_entry_builds_anything(mon
 
         missing = isinstance(skipped.value, MissingPackage)
         assert missing == (version is None) and getattr(skipped.value, "package", None) == ("flashinfer-python" if missing else None)
-        ended = (1, f"[00] ERROR the stack native cannot run: {declined}") if missing else (0, f"[00] SKIP {declined}")
-        for named in (["--stack", "native"], ["--sequences", "1,4"]):  # by name, and as the default of a run that names no stack
+        # by name, and as the default of a run that names no stack; a plain run, and a run with draft tokens under its own tag
+        for tag, named in (("[00]", ["--stack", "native"]), ("[00]", ["--sequences", "1,4"]), ("[02]", _draft(["--stack", "native"])), ("[02]", _draft())):
+            ended = (1, f"{tag} ERROR the stack native cannot run: {declined}") if missing else (0, f"{tag} SKIP {declined}")
             with monkeypatch.context() as scoped:
                 code, out = _sample_main(scoped, capsys, named, total=180 * GIB, free=80 * GIB, stacked=False)
             assert (code, out.splitlines()[-1]) == ended and "first use of FlashInfer" not in out, out
-            assert (
-                "| stack native" in out and "\n[00] stage " not in out and out.count("[00] ERROR") + out.count("[00] SKIP") == 1
-            ), "one message, nothing loaded"
+            assert "| stack native" in out and f"\n{tag} stage " not in out and out.count(" ERROR ") + out.count(" SKIP ") == 1, "one message, nothing loaded"
+            assert all(line.startswith(tag) for line in out.splitlines() if line.startswith("[")), "every tagged line under the tag of its kind of run"
         del events[:]
         _, table = run("fe-entries", 1, 4)
         assert "FlashInfer" not in table and events == [
@@ -4291,16 +4487,16 @@ def test_a_run_that_does_not_fit_is_declined_before_an_entry_builds_anything(mon
         assert table.count("none; unverified in CI") == 4, table
         gpu.update(total=180 * GIB, free=80 * GIB)
     # ... and with the validated version a sample announces the library's first use while it plans, in one line: the plain
-    # script, and the speculative script, whose plans hold the library's rows three times (one sentence, said once)
+    # run, and the run with draft tokens, whose plans hold the library's rows three times (one sentence, said once)
     monkeypatch.setattr(flashinfer_calls, "installed", lambda: VALIDATED_LIBRARY)
     monkeypatch.setattr(Step, "decline", target)
     monkeypatch.setattr(cudnn.frost, "cutedsl_runtime_available", lambda cc=None: False)
-    for script in ("00_decode.py", "02_speculative_decode.py"):
+    for tag, kind in (("[00]", []), ("[02]", _draft())):
         for stack, said in (("native", 1), ("fe-entries", 0)):
             with monkeypatch.context() as scoped:
-                code, out = _sample_main(scoped, capsys, ["--stack", stack], total=180 * GIB, free=80 * GIB, script=script)
-            line = f"[{script[:2]}] planning: first use of FlashInfer 0.7.2.post1: it builds the kernels"
-            assert code == 0 and sum(each.startswith(line) for each in out.splitlines()) == said, (script, stack, out)
+                code, out = _sample_main(scoped, capsys, [*kind, "--stack", stack], total=180 * GIB, free=80 * GIB)
+            line = f"{tag} planning: first use of FlashInfer 0.7.2.post1: it builds the kernels"
+            assert code == 0 and sum(each.startswith(line) for each in out.splitlines()) == said, (tag, stack, out)
 
 
 # ----------------------------------------------------------------------------------------------- an entry that a step calls in several forms
@@ -4588,7 +4784,7 @@ def test_the_norm_entrys_adapter_over_a_stand_in_entry(monkeypatch):
     assert (
         facts.shape == NORM_SHAPE
         and facts.form["QUANT"] == "nvfp4"
-        and facts.symbols == ("cudnn_kernel_frost_add_rms_norm_quant_h5120_add_nvfp4_wait_release_eps358637bd_0",)
+        and facts.symbols == ("cudnn_kernel_cutlass_frost_add_rms_norm_quant_h5120_add_nvfp4_wait_release_eps358637bd_0",)
     )
     assert block.launch_facts(4, "mlp").shape == ((4, 1, 1), (640, 1, 1), 80) and len(built) == 1, "one instance per form, whatever the row count"
 
@@ -6989,7 +7185,7 @@ def test_the_loader_keeps_a_weight_in_the_layout_its_provider_multiplies_on(monk
 LA_OUT, FA_OUT = "projection.fp8.out at linear_attention.out", "projection.fp8.out at full_attention.out"
 #: the form of the row of the FP8 projection entry for the out-projection of a verify step of 2 to 8 rows, at its one call site
 OUT_FORM = "[SPLIT_K 2, MMA_M 64, STAGES 11, TOKEN_TILE 8, TMEM_COLS 32, PREWAIT_WEIGHTS True, HOLD_TMEM True, PDL True, PDL_RELEASE True, OUT_FEATURES 5120, IN_FEATURES 6144]"
-OUT_SYMBOL = "cudnn_kernel_frost_fp8_projection_decode_n5120k6144s2r6_m64g11t8c32_w1h1p1q1_0"
+OUT_SYMBOL = "cudnn_kernel_cutlass_frost_fp8_projection_decode_n5120k6144s2r6_m64g11t8c32_w1h1p1q1_0"
 
 
 def test_the_out_projection_row_of_a_verify_step_through_a_session_and_what_fails_it(monkeypatch):
@@ -7073,7 +7269,7 @@ def test_the_out_projection_row_of_a_verify_step_through_a_session_and_what_fail
                 f"(cudnn.Fp8ProjectionDecode #2); the row says {OUT_FORM}"
             ),
             (
-                f"{every}projection.fp8.out (layer 0) launched 'cudnn_kernel_frost_fp8_projection_decode_n5120k6144s4r6_m64g7t16c32_w1h1p1q1_0'; "
+                f"{every}projection.fp8.out (layer 0) launched 'cudnn_kernel_cutlass_frost_fp8_projection_decode_n5120k6144s4r6_m64g7t16c32_w1h1p1q1_0'; "
                 f"cudnn.Fp8ProjectionDecode names '{OUT_SYMBOL}' for this run"
             ),
         ]
@@ -7418,9 +7614,9 @@ def test_a_traced_pass_of_speculative_steps_replays_the_prompt_untraced(monkeypa
     assert (status, unobserved) == (census.NOT_OBSERVED, why) and lines[0].endswith(f"not observed: {why}    {census.NOT_OBSERVED}")
 
 
-# ---------------------------------------------------------------- the speculative script on the stack native, to its last line
+# ---------------------------------------------------------------- a run with draft tokens on the stack native, to its last line
 def _speculative_run(monkeypatch, capsys, arguments, **stand_in):
-    """``main()`` of ``02_speculative_decode.py`` to its LAST line, on the CPU: stated device facts (compute capability
+    """``main()`` of the sample's program with draft tokens to its LAST line, on the CPU: stated device facts (compute capability
     10.0), the tiny geometry with its seeded drafter, and the stand-in providers and stand-in profiler of
     :func:`_stand_ins` under every plan of the run -- the plain plan, the verify plan, the prompt's decode plan and the
     drafter's (its lookup is the stand-in of PyTorch's gather, which writes a launch into the log; its chains are the
@@ -7436,7 +7632,7 @@ def _speculative_run(monkeypatch, capsys, arguments, **stand_in):
     stated = blocks.DeviceFacts((10, 0), "stated device", 148, 180 * GIB, 80 * GIB)
     real_session = getattr(model_samples.Session, "real", model_samples.Session)  # of a second run of one test: not the first run's wrapper
 
-    def session(model, text, **options):  # a session of the script on the CPU, every one of its plans on the stated facts and the stand-ins
+    def session(model, text, **options):  # a session of the run on the CPU, every one of its plans on the stated facts and the stand-ins
         made = real_session(model, text, **dict(options, device="cpu"))
 
         def plan(of, tokens, overrides, **more):
@@ -7465,14 +7661,12 @@ def _speculative_run(monkeypatch, capsys, arguments, **stand_in):
     monkeypatch.setattr(model_samples, "Session", session)
     monkeypatch.setattr(QwenDense, "reduced", classmethod(lambda cls, layers=2, vocab=15520: _tiny_model()))
     paths = list(sys.path)
-    spec = importlib.util.spec_from_file_location(
-        "model_sample_qwen_dense_02_speculative_decode_census_run", MODELS / "qwen_dense" / "02_speculative_decode.py"
-    )
+    spec = importlib.util.spec_from_file_location("model_sample_run_census_draft_run", MODELS / "run.py")
     module = importlib.util.module_from_spec(spec)
     capsys.readouterr()
     try:
         spec.loader.exec_module(module)
-        code = module.main(_stacked(["--force-tokens", "24", *arguments]))
+        code = module.main(_draft(_stacked(["--force-tokens", "24", *arguments])))
     finally:
         sys.path[:] = paths
     captured = capsys.readouterr()
@@ -7480,7 +7674,7 @@ def _speculative_run(monkeypatch, capsys, arguments, **stand_in):
 
 
 def test_the_speculative_sample_on_native_to_its_last_line(monkeypatch, capsys):
-    """``main()`` of ``02_speculative_decode.py`` with ``--stack native``, on stand-in providers and the stand-in profiler,
+    """``main()`` of a run with draft tokens with ``--stack native``, on stand-in providers and the stand-in profiler,
     to its last line.  The kernel check runs without a flag, on whole steps -- the lookups of the drafter's passes and
     the verify plan's rows, one by one.
     Launch records that hold: ``[02] PASS``.  A launch more between two exact rows of the verify step: ``[02] FAIL``,
@@ -8368,7 +8562,7 @@ def test_the_attention_preparation_entrys_adapter_over_a_stand_in_entry(monkeypa
     built = dict(seven, device="cpu", geometry=AttentionPrepareGeometry(24, 4, 256, 64), eps=1e-6)
     assert entry.built == built, "the row's seven fields, as the entry's own arguments, beside the model's geometry and its epsilon"
     assert facts.shape == ((3, 28, 1), (128, 1, 1), 16) and facts.symbols == (
-        "cudnn_kernel_frost_attention_prepare_h24_4_d256_r64_3d_11_11_10_p64_i64_i64_plain_eps358637bd_0",
+        "cudnn_kernel_cutlass_frost_attn_prep_h24_4_d256_r64_3d_11_11_10_p64_i64_i64_plain_eps358637bd_0",
     )
     assert {name: facts.form[name] for name, _ in row.form} == dict(row.form)
 
@@ -9060,7 +9254,7 @@ def test_the_kernel_check_of_the_attention_preparation_on_constructed_records():
     assert census.canonical(record) == "attention_prepare" and [kernel_id for kernel_id, _ in census.FAMILIES].index("attention_prepare") < [
         kernel_id for kernel_id, _ in census.FAMILIES
     ].index("cudnn_fe"), "a pattern of its own, in front of the pattern for any other kernel of cuDNN Frontend"
-    assert census.canonical(record._replace(name="cudnn_kernel_frost_attention_gate_quant_x")) == "gate_quant"
+    assert census.canonical(record._replace(name="cudnn_kernel_cutlass_frost_attention_gate_quant_x")) == "gate_quant"
     exact = {kernel.id for factory in factories().values() for kernel in factory.kernels if kernel.relation == "exact"}
     assert "attention_prepare" in exact and exact <= {kernel_id for kernel_id, _ in census.FAMILIES}, "every exactly judged kernel id has a pattern of its own"
     for kernel_id in exact:
@@ -10383,7 +10577,7 @@ def test_the_row_quantise_entrys_adapter_over_a_stand_in_entry(monkeypatch):
     (built,) = fe._ENTRIES.values()
     assert built.built == dict(device="cpu", width=5120, pdl=True, pdl_release=True), "the device, the row width and both knobs: nothing left to the entry"
     assert facts.form == dict(row.form) == {"WIDTH": 5120, "PDL": True, "PDL_RELEASE": True} and facts.shape == _row_quantize_shape(1)
-    assert facts.symbols == ("cudnn_kernel_frost_row_quantize_fp4_w5120_wait_release_0",), "the form is in the symbol"
+    assert facts.symbols == ("cudnn_kernel_cutlass_frost_row_quantize_fp4_w5120_wait_release_0",), "the form is in the symbol"
     assert block.launch_facts(1024).shape == ((1024, 1, 1), (320, 1, 1), 0) and len(fe._ENTRIES) == 1, "one instance, whatever the row count"
 
     generator = torch.Generator().manual_seed(11)
@@ -10418,7 +10612,7 @@ def test_the_row_quantise_entrys_adapter_over_a_stand_in_entry(monkeypatch):
     assert tuple(calls[-1][1]["codes"].shape) == (129, 2560) and tuple(calls[-1][1]["scales"].shape) == (256, 320), "129 rows: two whole bands"
     block.compile(128, 1)
     assert tuple(calls[-1][1]["codes"].shape) == (128, 2560) and tuple(calls[-1][1]["scales"].shape) == (128, 320), "128 rows: one whole band, none behind it"
-    symbol = "cudnn_kernel_frost_row_quantize_fp4_w5120_wait_release_0"
+    symbol = "cudnn_kernel_cutlass_frost_row_quantize_fp4_w5120_wait_release_0"
     assert launched == [(symbol, _row_quantize_shape(3), "kernel")] * 7 + [
         (symbol, _row_quantize_shape(rows), "kernel") for rows in (129, 128)
     ], "one kernel per call, nothing else"

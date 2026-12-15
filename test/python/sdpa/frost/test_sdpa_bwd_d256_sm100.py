@@ -671,6 +671,40 @@ def test_two_launches_are_bitwise_and_race_free(dt):
 
 
 @requires_pre_rubin_blackwell
+def test_sequence_lengths_share_one_compiled_artifact(monkeypatch):
+    """Two sequence lengths of one structure (both sides tile-padded) build one artifact: the extents, strides and workspace
+    offsets are runtime arguments.  An extension whose binder cannot frame them gets the artifact specialized on S (its own
+    key) with the same raw bits, and a spec carrying runtime ints is refused on it."""
+    from cudnn import _pybind_module
+    from cudnn.sdpa.bwd import prepared
+    from cudnn.sdpa.bwd.kernels.sm107 import prepared_host
+
+    keys = []
+    compile_cached = prepared_host.compile_cached
+    monkeypatch.setattr(prepared_host, "compile_cached", lambda *a, **k: keys.append(k["cache_key"]) or compile_cached(*a, **k))
+    kw = dict(b=2, hq=4, hkv=2, use_causal_mask=True, poison=float("nan"))
+    runs = [_run(sq=s, skv=s, keep=_causal_keep(s, s), **kw).check() for s in (500, 700)]
+    assert len(keys) == 2 and keys[0] == keys[1], "a new sequence length recompiled the chain"
+
+    binder = _pybind_module._SdpaBwdBinder
+
+    class OlderBinder:  # an extension built before runtime_ints: same binder, no capability
+        supports_zero_workspace = True
+
+        def __new__(cls, spec, declared):
+            return binder(spec, declared)
+
+    monkeypatch.setattr(_pybind_module, "_SdpaBwdBinder", OlderBinder)
+    static = _run(sq=700, skv=700, keep=_causal_keep(700, 700), **kw).check()
+    assert keys[2] != keys[1]
+    for name, x, y in zip(("dQ", "dK", "dV"), runs[1].outs[0], static.outs[0]):
+        n_diff = (x.view(torch.int16) != y.view(torch.int16)).sum().item()
+        assert n_diff == 0, f"{name}: {n_diff} elements differ from the S-specialized artifact"
+    with pytest.raises(RuntimeError, match="runtime_ints"):
+        prepared.BwdLaunchSpec(None, None, (), 0, 0, 1.0, runtime_ints=(1,), native_binding=True)
+
+
+@requires_pre_rubin_blackwell
 @pytest.mark.parametrize("b", [257])
 def test_ragged_kv_batches_past_the_fill_block_read_their_own_kv_length(b):
     _run(b=b, hq=1, hkv=1, sq=128, skv=129, ws_poison=0, poison=float("nan")).check()
@@ -1052,7 +1086,7 @@ def test_head_subgroups_rebind_stream_replay_and_launch_count(monkeypatch):
         case.graph.execute(case.pack, case.workspace)
         torch.cuda.synchronize()
     kernels = Counter(e.name for e in profile.events() if e.device_type == torch.autograd.DeviceType.CUDA)
-    for pattern, expected in (("cudnn_kernel__kernel", 16), ("bprop_matmul_bh_sm100_kernel", 32), ("dkv_reduce_kernel", 1)):
+    for pattern, expected in (("cudnn_kernel_cutlass__kernel", 16), ("bprop_matmul_bh_sm100_kernel", 32), ("dkv_reduce_kernel", 1)):
         count = sum(n for name, n in kernels.items() if pattern in name)
         assert count == expected, f"{pattern}: expected {expected}, observed {count}; {kernels}"
     _check_prepared(case)
@@ -1276,7 +1310,7 @@ _SASS_PROBE = inspect.getsource(kernel_sass) + "\n" + textwrap.dedent(r"""
     if nvd is None:
         print("SKIP no nvdisasm candidate decodes the cubin"); sys.exit(0)
     sass = subprocess.run([nvd, "-c", cubins[-1]], capture_output=True, text=True, check=True).stdout.splitlines()
-    sass = kernel_sass(sass, "cudnn_kernel__kernel")
+    sass = kernel_sass(sass, "cudnn_kernel_cutlass__kernel")
     def cnt(*subs):
         return sum(1 for ln in sass if all(sb in ln for sb in subs))
     for k, subs in (("USETMAXREG", ("USETMAXREG",)), ("STL", ("STL",)), ("LDL", ("LDL",)), ("MEMBAR_GPU", ("MEMBAR.ALL.GPU",)), ("CGAERRBAR", ("CGAERRBAR",)),

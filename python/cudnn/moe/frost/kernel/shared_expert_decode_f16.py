@@ -645,7 +645,7 @@ def frost_shared_expert_gate_up(
             )
 
 
-frost_shared_expert_gate_up.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_shared_expert_gate_up.set_name_prefix("cudnn")
 
 
 # --------------------------------------------------------------------------------------------------------------------------
@@ -754,7 +754,7 @@ def frost_shared_expert_down(
             st_global((y.iterator + (tok1 * YS + n)).toint(), fp32_to_fp16(acc[4 * m + 2] * sg, acc[4 * m + 3] * sg, dtype=BF16), INT32)
 
 
-frost_shared_expert_down.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_shared_expert_down.set_name_prefix("cudnn")
 
 
 # --------------------------------------------------------------------------------------------------------------------------

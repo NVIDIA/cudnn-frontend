@@ -305,4 +305,7 @@ def test_identified_fp8_hosts_reuse_only_their_amax_variant(fp8_host_compiler):
     assert _compile_fp8_host(kernel, "fp8-test-digest", False) is ordinary
     assert _compile_fp8_host(kernel, "fp8-test-digest", True) is prescaled
     assert len(calls) == 2 and cache.stats()["memo_hits"] == 2
-    assert {key[2] for key in cache._MEMO} == {"fp8-test-digest", "fp8-test-digest:amax_prescaled"}
+    assert {part for key in cache._MEMO for part in key if isinstance(part, str) and part.startswith("fp8-test-digest")} == {
+        "fp8-test-digest",
+        "fp8-test-digest:amax_prescaled",
+    }

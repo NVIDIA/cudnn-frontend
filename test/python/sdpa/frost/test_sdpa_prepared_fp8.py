@@ -51,6 +51,7 @@ def _case(
     independent_o_offsets=False,
     record=None,
     output_batch_stride=0,
+    page_size=0,
 ):
     dv = d if dv is None else dv
     torch.manual_seed(827)
@@ -67,6 +68,20 @@ def _case(
         raw = (torch.randn(b, seq, h, dim + (16 if padded else 0), device="cuda") * 0.4).to(dtype)
         buf = raw.reshape(b * seq, h, dim) if thd else raw[..., :dim].transpose(1, 2)
         strides = [seq * h * dim, dim, h * dim, 1] if thd else list(buf.stride())
+        if page_size and name != "q":
+            # Pages land at random pool slots; unused slots and the tail past skv hold NaN.
+            pps = -(-seq // page_size)
+            pool = torch.full((b * pps + 3, h, page_size, dim), 0x7F, device="cuda", dtype=torch.uint8).view(dtype)
+            table = torch.randperm(b * pps + 3, device="cuda")[: b * pps].to(torch.int32).view(b, 1, pps, 1)
+            for i in range(b):
+                for p in range(pps):
+                    rows = buf[i, :, p * page_size : (p + 1) * page_size]
+                    pool[table[i, 0, p], :, : rows.shape[1]] = rows
+            t = g.tensor(dim=list(pool.shape), stride=list(pool.stride()), data_type=input_type, name=name)
+            buffers[name], buffers[name + "_pool"], tensors[name], vp[t] = buf, pool, t, pool
+            tt = g.tensor(dim=list(table.shape), stride=list(table.stride()), data_type=cudnn.data_type.INT32, name=name + "_table")
+            buffers[name + "_table"], tensors[name + "_table"], vp[tt] = table, tt, table
+            continue
         t = g.tensor(dim=[b, h, seq, dim], stride=strides, data_type=input_type, name=name)
         buffers[name], tensors[name], vp[t] = buf, t, buf
     kwargs = dict(sdpa_kwargs or {})
@@ -85,6 +100,11 @@ def _case(
                 tensors["off_v"], vp[off_v] = off_v, cu * hk * dv
             kwargs[("seq_len_" if arch == "sm120" else "cu_seq_len_") + name] = lens
         kwargs["use_padding_mask"] = True
+    if page_size and seq_lens is None:
+        seq_lens = ([sq] * b, [skv] * b)
+    if page_size:
+        assert not thd
+        kwargs.update(paged_attention_k_table=tensors["k_table"], paged_attention_v_table=tensors["v_table"], paged_attention_max_seq_len_kv=skv)
     if seq_lens is not None:
         assert not thd
         for name, values in zip(("seq_q", "seq_kv"), seq_lens):

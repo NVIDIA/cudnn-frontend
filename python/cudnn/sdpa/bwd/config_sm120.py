@@ -70,6 +70,8 @@ class TemplateParams:
     dbias_present: bool = False
     bias_is_fp32: bool = False
     dbias_is_fp32: bool = False
+    # attn_scale <= 0: the fused kernel selects 0 for a masked logit after exp2 instead of scaling a -inf.
+    signed_scale: bool = False
 
 
 def validate_params(params: TemplateParams) -> None:
