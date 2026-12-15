@@ -863,7 +863,7 @@ def test_rendering_pins_the_convention(arch, cc, tmp_path):
     the cubin: no ``FFMA``, the two reciprocals of each pass predicated (the zero rule is a branch, not a select).  No trace raises
     a ``DeprecationWarning`` that is attributed to a file of the cudnn package (the kernel module, the tile library, the vendored
     tile scheduler): a deprecated DSL object in the kernel body shows here on the releases that warn, ahead of the one that drops
-    it.  A compile failure FAILS; a DSL that does not serve the target SKIPS with the gate's text."""
+    it.  Unsupported targets skip with the DSL gate message."""
     msg = entry.dsl_error(cc)
     if msg is not None:
         pytest.skip(msg)
@@ -898,7 +898,14 @@ def test_rendering_pins_the_convention(arch, cc, tmp_path):
         assert count("cp.async.bulk.tensor") == (9 if prewait else 6) and count("prefetch.tensormap") == 4 and count("createpolicy") == 1, what
         assert count("tcgen05.mma") == 8 and count("tcgen05.cp") == 16 and count("tcgen05.ld") == 2 and count("tcgen05.commit") == 2, what
         operand, _ = kcfg.stages(Cfg(TOKEN_TILE=tile, PREWAIT_STAGES=prewait))
-        assert count("mbarrier.init") == 2 * operand + 4, f"{what}: the four rings' barriers and nothing else"
+        # CuTe DSL emits one init per stage or one per ring with a lane per stage.
+        stages = [operand, operand, kcfg.ACC_STAGES, kcfg.ACC_STAGES]
+        inits = count("mbarrier.init")
+        if inits == len(stages):
+            guards = re.findall(r"mov.u32\s+(%r\d+), %laneid;\s+setp.gt.u32\s+%p\d+, \1, (\d+);", ptx)
+            assert [int(last_lane) + 1 for _, last_lane in guards] == stages, what
+        else:
+            assert inits == sum(stages), what
         assert ".reqntid 192" in ptx, what
         (symbol,) = symbols[spec]
         head = f"cudnn_kernel_cutlass_frost_swiglu_fp4_dec_h5120_i17408_t{tile}_pw{prewait}_evf_c148_nopdl_SwigluFp4DecodeKernel"
