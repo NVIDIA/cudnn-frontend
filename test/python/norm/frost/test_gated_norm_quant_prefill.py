@@ -13,8 +13,10 @@ object, the sum of squares from explicitly rounded products, the order of the he
 
 DEVICE cells (a compute capability 10.x part; skipped elsewhere, which is a coverage gap and never a pass): every byte of ``out``
 and of the codes against the fused decode step on the same operands (its own thread-block policies, two values of ``eps``, every
-finite bf16 gate value); every code byte against the static rule on the step's own ``out`` at 1 .. 1024 rows; rows decided on the
-host by construction, with literal bytes; a NaN or an infinity touching only its own head; the operands as served (both row
+finite bf16 gate value, eight further draws, and its rows tiled to prompt row counts up to the ceiling); every code byte against
+the static rule on the step's own ``out`` at 1 .. 1024 rows; rows decided on the host by construction, with literal bytes, at
+other head magnitudes and at the smallest ``eps``; heads decided by the association of the sum of squares; a NaN or an infinity
+touching only its own head; the operands as served (both row
 shapes, rows of wider slabs, taller outputs, a 0-d scale); output ownership; one compile for every row count; CUDA-graph
 replay; the warm path; a declined warm call; and the launch facts against the profiler's record of a launch.
 """
@@ -45,20 +47,25 @@ from gated_norm_quant_prefill_utils import (  # noqa: E402  (the operand builder
     OUT_FILL,
     QUANT,
     U8,
+    FP64,
+    GATE,
     WIDTH,
     _device_or_skip,
     as_bytes,
     assert_static_codes,
     decided_out,
+    decode_step,
     decode_twin,
     every_finite_bf16,
     exact_operands,
     fresh_outputs,
+    head_sum,
     make_entry,
     make_operands,
     run,
     signs_of,
     static_codes,
+    tree_heads,
 )
 from norm_pair_quant_utils import kept_token_rows, rows_of_a_slab  # noqa: E402
 
@@ -152,7 +159,7 @@ def test_declines_a_head_count_outside_the_structure(heads):
 
 @pytest.mark.parametrize("heads", UNSERVED_HEADS)
 def test_declines_an_unserved_head_count_by_name(heads):
-    with pytest.raises(NotImplementedError, match=rf"serves heads 48 \(rows of 6144 elements; validated\); got heads {heads}$"):
+    with pytest.raises(NotImplementedError, match=rf"serves heads 48 .*got heads {heads}$"):
         make_entry("cpu", heads=heads)
 
 
@@ -187,7 +194,7 @@ def test_form_keywords_are_required_and_validated_by_name():
     with pytest.raises(NotImplementedError, match=r"no bf16-only form \(quant=None\).*cudnn\.ops\.gated_rmsnorm_forward"):
         entry.GatedNormQuantPrefill("cpu", HEADS, EPS, bf16=True, quant=None)
     for unserved in ("nvfp4", "e4m3_row"):
-        with pytest.raises(NotImplementedError, match=rf'serves quant="e4m3_static" \(one static scale per call\); got quant=\'{unserved}\''):
+        with pytest.raises(NotImplementedError, match=rf"serves quant=\"e4m3_static\".*got quant='{unserved}'"):
             entry.GatedNormQuantPrefill("cpu", HEADS, EPS, bf16=False, quant=unserved)
     for bad in ("e5m2", "E4M3_STATIC", "", 3, ("e4m3_static",)):
         with pytest.raises(ValueError, match='quant must be "e4m3_static"'):
@@ -646,6 +653,23 @@ def test_declines_a_compiler_that_rejects_the_parts_target(monkeypatch):
         assert entry._dsl_error((10, 7)) is None
     monkeypatch.setattr(entry, "dsl_compiler_cuda_version", lambda: (13, 3))
     assert "CUDA 13.3" in entry._dsl_error((10, 7))
+    monkeypatch.setattr(entry, "dsl_compiler_cuda_version", lambda: None)
+    assert entry._dsl_error((10, 7)) is None, "a DSL build that reports no compiler is not declined by the compiler gate"
+
+
+def test_a_dsl_that_reports_no_compiler_reaches_the_compile(monkeypatch):
+    """A DSL build that exports no compiler version (``cutlass.base_dsl.version_info`` without ``CUDA_VERSION``): the entry's
+    seam answers ``None`` -- never the import's own error -- and the compiler gate declines nothing, on cc 10.7 as elsewhere."""
+    import types
+
+    pytest.importorskip("cutlass.base_dsl")
+    from cudnn.frost import buffers
+
+    monkeypatch.setattr(buffers, "_DSL_STATE", (True, ("nvidia-cutlass-dsl", "4.8.0")))
+    monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+    monkeypatch.setitem(sys.modules, "cutlass.base_dsl.version_info", types.ModuleType("cutlass.base_dsl.version_info"))
+    assert entry.dsl_compiler_cuda_version() is None
+    assert all(entry._dsl_compiler_error(cc) is None and entry._dsl_error(cc) is None for cc in ((10, 0), (10, 3), (10, 7)))
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -744,15 +768,30 @@ PLACED = {
 ZERO_COLUMN = 8
 
 
-def _constructed(rows, device="cpu"):
+def _constructed(rows, device="cpu", amplitude=None, eps=EPS, fill=1.5):
     """Operands whose ``out`` is decided on the host, the decided ``out`` and its code bytes: the columns of ``PLACED`` on their
-    targets, column 8 a zero of the gate, every other column on 1.5 (the code of 6)."""
-    targets = torch.full((HEAD_DIM,), 1.5, dtype=torch.float64)
+    targets, column 8 a zero of the gate, every other column on ``fill`` (1.5: the code of 6).  ``amplitude``: the magnitude of
+    ``o`` in each row (one per row) instead of 1; ``eps``: the entry's."""
+    targets = torch.full((HEAD_DIM,), fill, dtype=torch.float64)
     for column, (target, _) in PLACED.items():
         targets[column] = target
-    operands = exact_operands(targets, signs_of(rows, seed=rows), device, scale=0.25, zero_columns=(ZERO_COLUMN,))
-    want_out = decided_out(operands)
+    operands = exact_operands(targets, signs_of(rows, seed=rows), device, scale=0.25, zero_columns=(ZERO_COLUMN,), amplitude=amplitude)
+    want_out = decided_out(operands, eps)
     return operands, want_out, static_codes(want_out, operands[3])
+
+
+#: the exponents e of rows of heads +-2**e at the default eps: far below sqrt(eps) (the head normalizes against eps), around
+#: it, and up to the largest magnitude whose sum of squares is finite.  These rows fill with 1.0: 1.5 over the root of the
+#: default eps is 1500, half-way between two bf16 values, which no host arithmetic decides
+MAGNITUDES = (-56, -20, -10, 20, 56, 60)
+#: at the smallest eps the entry accepts (the smallest subnormal fp32): a head of zeros (the root's operand is eps itself),
+#: squares that underflow to zero, a subnormal mean, an ordinary head
+SMALLEST_EPS = 2.0**-149
+AT_SMALLEST_EPS = (None, -80, -64, 3)
+
+
+def _amplitudes(exponents):
+    return torch.tensor([0.0 if e is None else 2.0**e for e in exponents], dtype=FP64)
 
 
 def test_constructed_rows_have_the_stated_bytes_on_the_host():
@@ -772,6 +811,36 @@ def test_constructed_rows_have_the_stated_bytes_on_the_host():
     midway = (1 - 2.0**-9) ** -2 - 1  # an eps that puts every y* of the target 1 half-way between two bf16 values
     with pytest.raises(AssertionError, match="not decided on the host"):
         decided_out(exact_operands(torch.ones(HEAD_DIM, dtype=torch.float64), signs_of(1)), eps=midway)
+
+
+def test_rows_of_other_magnitudes_are_decided_on_the_host():
+    """The builder at other magnitudes of ``o``, against literals: a head far below ``sqrt(eps)`` normalizes against ``eps``
+    (``2**-56 / sqrt(eps)`` times the target), a head far above it is the target itself; at the smallest ``eps`` a head of
+    zeros is zeros, a head whose squares underflow is ``2**-80 / sqrt(eps)`` times the target and a head whose mean is
+    subnormal is the target.  The fill of 1.5 is refused where the head normalizes against the default ``eps``."""
+    _, out, _ = _constructed(len(MAGNITUDES), amplitude=_amplitudes(MAGNITUDES), fill=1.0)
+    out = out.view(len(MAGNITUDES), HEADS, HEAD_DIM).to(FP64)
+    assert bool((out[0, :, 9:] == 1000 * 2.0**-56).all()) and bool((out[5, :, 9:].abs() == 1.0).all()) and bool((out[3, :, 0].abs() == 30.0).all())
+    _, out, codes = _constructed(len(AT_SMALLEST_EPS), amplitude=_amplitudes(AT_SMALLEST_EPS), eps=SMALLEST_EPS, fill=1.0)
+    out, codes = out.view(-1, HEADS, HEAD_DIM), codes.view(-1, HEADS, HEAD_DIM)
+    assert not bool((out[0].view(I16) & 0x7FFF).any()) and bool((codes[0] == 0x00).all()), "a head of +0 is +0"
+    assert bool((out[1, :, 9:].to(FP64).abs() == 181 * 2.0**-13).all()), "2**-5.5 rounded to bf16"
+    assert bool((out[2, :, 9:].to(FP64).abs() == 1.0).all()) and bool((out[3, :, 9:].to(FP64).abs() == 1.0).all())
+    with pytest.raises(AssertionError, match="not decided on the host"):
+        _constructed(1, amplitude=_amplitudes((-56,)))
+
+
+def test_tree_heads_tell_the_associations_of_the_sum_apart_on_the_host():
+    """The constructed heads against a host replay of three associations of the sum of squares (IEEE fp32): the documented tree,
+    a thread that adds its eight squares one after another, and the lanes paired at the offsets 8, 4, 2, 1.  ``x`` overflows
+    under the documented tree and under the other lane order and stays the largest finite value when a thread adds one after
+    another; ``z`` overflows unless the lanes pair in the other order; ``y`` is finite in all three."""
+    inf, top = float("inf"), float(torch.finfo(FP32).max)
+    heads = tree_heads()
+    sums = {name: (head_sum(head), head_sum(head, sequential=True), head_sum(head, offsets=(8, 4, 2, 1))) for name, head in heads.items()}
+    assert sums == dict(x=(inf, top, inf), y=(top, top, top), z=(inf, inf, top)), sums
+    assert all(bool((head.to(BF16).to(FP64) == head).all()) for head in heads.values()), "every element is a bf16 value"
+    assert {name: int((head != 0).sum()) for name, head in heads.items()} == dict(x=9, y=9, z=21)
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -848,7 +917,8 @@ def test_rendering_has_no_synchronization_and_the_stated_rounding_chain(arch, cc
     squares is products rounded once, then additions), and the exchanges are butterflies inside a half-warp with the offsets
     1, 2, 4, 8 in that order -- the association of the sum.  THE ROUNDING CHAIN: ``eps`` as its fp32 bits, the approximate
     reciprocal root and no other root, the reciprocal of the scale as a correctly rounded division with the numerator 1.0 and
-    no approximate reciprocal or division, every rounding to bf16 in front of every E4M3 convert (the codes are formed from the
+    no approximate reciprocal or division, every exchange in front of the first division of the gate (a division's slow path
+    is taken per lane: an exchange behind it could miss lanes), every rounding to bf16 in front of every E4M3 convert (the codes are formed from the
     rounded output), and the saturating nearest E4M3 convert alone.  THE FORMS: the symbol carries the form's text; the form
     with ``out`` stores 128-bit vectors and the form without stores none, and the two texts differ in nothing but that store and
     its address.  A target the installed compiler flavour does not assemble is the entry's own typed decline, and the cell says
@@ -888,6 +958,8 @@ def test_rendering_has_no_synchronization_and_the_stated_rounding_chain(arch, cc
         exchanges = [(i, ln) for i, ln in enumerate(lines) if "shfl." in ln]
         offsets = [int(re.search(r"shfl\.sync\.bfly\.b32\s+[^,]+,[^,]+,\s*(\d+)\s*,", ln).group(1)) for _, ln in exchanges]
         assert offsets == [1, 2, 4, 8], f"{what}: the exchanges between lanes of the head tree are {offsets}"
+        gate_divisions = [i for i, ln in enumerate(lines) if re.match(r"div\.rn\.f32\s+\S+,\s*(?!0f3F800000\b)\S", ln)]
+        assert gate_divisions and exchanges[-1][0] < gate_divisions[0], f"{what}: an exchange between lanes stands behind a division of the gate"
         ahead = lines[: exchanges[0][0]]
         fused_or_plain = [ln for ln in ahead if ln.startswith(("fma.", "mul.f32"))]
         assert not fused_or_plain, f"{what}: a product in front of the tree that is not explicitly rounded: {fused_or_plain[:3]}"
@@ -942,6 +1014,29 @@ def test_bytes_are_those_of_the_fused_decode_step(rows, form, eps):
     assert_static_codes({"out": full["out"].view(BF16), "codes": full["codes"]}, operands[3], f"rows {rows}")
 
 
+def test_bytes_are_those_of_the_fused_decode_step_over_eight_draws():
+    """The contract over a larger sample: eight further draws of 65 rows (about 3.2 million elements of ``out`` and as many
+    codes), one decode entry and one entry of each form.  The comparison holds the last bits of the product chain, the root and
+    the gate over its sample, not by construction: a change of one last bit shows in a few elements per million."""
+    dev = _device_or_skip()
+    step, with_out, codes_only = decode_step(dev), make_entry(dev, bf16=True), make_entry(dev, bf16=False)
+    for draw in range(8):
+        operands, want, _ = decode_twin(dev, 65, seed=1000 + draw, step=step)
+        _assert_same(as_bytes(run(with_out, operands)), want, f"65 rows, draw {draw}")
+        _assert_same(as_bytes(run(codes_only, operands)), {"codes": want["codes"]}, f"65 rows, draw {draw}, the form without out")
+
+
+@pytest.mark.parametrize("rows", (1024, 2051, MAX_ROWS))
+def test_tiled_prompt_rows_are_the_decode_steps_bytes(rows):
+    """Prompt row counts against the decode step without a reference of that size: the 65 rows of one decode launch tiled to
+    1024, 2051 and the ceiling.  Row ``i`` writes the decode step's bytes of row ``i % 65``, in both forms."""
+    dev = _device_or_skip()
+    (o, z, weight, scale), want, _ = decode_twin(dev, 65, seed=4242)
+    index = torch.arange(rows, device=dev) % 65
+    full, _ = _both_forms(dev, (o[index], z.reshape(65, WIDTH)[index], weight, scale))
+    _assert_same(full, {name: t[index] for name, t in want.items()}, f"{rows} rows tiled from 65")
+
+
 def test_bytes_are_those_of_the_fused_decode_step_for_every_finite_gate_value():
     """The gate holds an approximate exponential: EVERY finite bf16 value of ``z`` -- both zeros, the subnormals, the values
     whose exponential overflows or underflows -- gives the decode step's bytes (11 rows hold the 65280 patterns)."""
@@ -983,8 +1078,43 @@ def test_constructed_rows_are_decided_on_the_host(rows):
     _assert_same({name: t.cpu() for name, t in full.items()}, dict(out=want_out.view(I16), codes=want_codes), f"constructed rows {rows}")
 
 
+@pytest.mark.parametrize("eps, exponents", ((EPS, MAGNITUDES), (SMALLEST_EPS, AT_SMALLEST_EPS)), ids=("magnitudes", "smallest-eps"))
+def test_rows_of_other_magnitudes_are_decided_on_the_device(eps, exponents):
+    """The constructed rows at other magnitudes of ``o``, every byte of both outputs.  At the default ``eps``: heads of
+    ``+-2**e`` from far below ``sqrt(eps)`` to the largest magnitude whose sum of squares is finite.  At the smallest ``eps``
+    the entry accepts, a subnormal: a head of zeros (the root's operand is ``eps`` itself), a head whose squares underflow to
+    zero, a head whose mean is subnormal, and an ordinary head."""
+    dev = _device_or_skip()
+    operands, want_out, want_codes = _constructed(len(exponents), dev, amplitude=_amplitudes(exponents), eps=eps, fill=1.0)
+    full, _ = _both_forms(dev, operands, eps)
+    _assert_same({name: t.cpu() for name, t in full.items()}, dict(out=want_out.view(I16), codes=want_codes), f"heads of 2**{exponents} at eps {eps}")
+
+
+def test_the_association_of_a_heads_sum_decides_constructed_heads():
+    """THE TREE, exactly and without the decode step.  Three constructed heads among random ones (``tree_heads``): ``x`` and
+    ``z`` are signed zeros with zero codes and ``y`` keeps its nine values -- which a thread adding its eight squares one after
+    another (``x``) or lanes paired in another order (``z``) would turn around.  Each at an even and an odd head of a warp and
+    at the first or the last head of the row; the gate of these heads is exactly 32 and every weight is nonzero."""
+    dev = _device_or_skip()
+    rows = 3
+    o, z, weight, scale = make_operands(rows, "cpu", seed=31)
+    assert bool((weight != 0).all())
+    places = dict(x=((0, 4), (1, 7), (2, HEADS - 1)), y=((0, 5), (1, 8), (2, HEADS - 2)), z=((0, 6), (1, 9), (2, 0)))
+    for name, head in tree_heads().items():
+        for row, at in places[name]:
+            o.view(rows, HEADS, HEAD_DIM)[row, at] = head.to(BF16)
+            z.view(rows, HEADS, HEAD_DIM)[row, at] = GATE
+    full, _ = _both_forms(dev, tuple(t.to(dev) for t in (o, z, weight, scale)))
+    out, codes = full["out"].view(rows, HEADS, HEAD_DIM), full["codes"].view(rows, HEADS, HEAD_DIM)
+    nonzero = {name: [int((out[row, at] & 0x7FFF).ne(0).sum()) for row, at in where] for name, where in places.items()}
+    assert nonzero == dict(x=[0, 0, 0], y=[9, 9, 9], z=[0, 0, 0]), f"nonzero elements of out per constructed head: {nonzero}"
+    assert not any(bool((codes[row, at] & 0x7F).any()) for name in "xz" for row, at in places[name]), "a head of zeros has zero codes"
+    assert bool(torch.isfinite(full["out"].view(BF16).float()).all())
+
+
 def test_a_nan_or_an_infinity_touches_only_its_own_head():
-    """A head of ``o`` that holds a NaN or an infinity has a non-finite ``out``; every other head of the row and every other row
+    """A head of ``o`` that holds a NaN has a NaN in every ``out``; a head that holds an infinity has a NaN at that element and
+    signed zeros at its other elements (the root of an infinite sum is zero); every other head of the row and every other row
     keeps its bytes.  A non-finite ``z`` touches its own element alone."""
     dev = _device_or_skip()
     rows = 5
@@ -1000,7 +1130,12 @@ def test_a_nan_or_an_infinity_touches_only_its_own_head():
             a, b = got[name].view(rows, HEADS, HEAD_DIM), base[name].view(rows, HEADS, HEAD_DIM)
             assert torch.equal(a[keep], b[keep]), f"{value} in o[{row}, {head}, {column}]: a byte of {name} outside the head moved"
         own = got["out"].view(BF16).view(rows, HEADS, HEAD_DIM)[row, head].float()
-        assert not bool(torch.isfinite(own[column])), f"{value} in o[{row}, {head}, {column}]: the element's out is finite"
+        beside = torch.arange(HEAD_DIM, device=dev) != column
+        assert bool(torch.isnan(own[column])), f"{value} in o[{row}, {head}, {column}]: the element's out is not a NaN"
+        if value != value:
+            assert bool(torch.isnan(own).all()), "a NaN in o: an out of its head is not a NaN"
+        else:
+            assert bool((own[beside] == 0).all()), f"{value} in o[{row}, {head}, {column}]: the head's other elements are not signed zeros"
     changed = z.clone()
     changed.view(rows, HEADS, HEAD_DIM)[1, 5, 9] = float("nan")
     got, _ = _both_forms(dev, (o, changed, weight, scale))

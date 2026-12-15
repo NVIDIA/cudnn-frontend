@@ -33,7 +33,8 @@ head is the balanced binary tree over its 128 squares IN ELEMENT ORDER: eight le
 mean and ``eps``, the root and the gate are that kernel's expressions, spelled the same way.  The product is three
 multiplications from the left.  bf16 is rounded once (nearest-even) and the codes are those of that bf16 value times the
 correctly rounded reciprocal of the scale, rounded once to E4M3 (nearest-even, saturating at +-448).  A head that holds a NaN
-or an infinity has a non-finite ``out`` and unspecified codes; every other head and row is unaffected.
+has a NaN in every ``out``; a head that holds an infinity and no NaN has a NaN at that element and signed zeros at its other
+elements (the root of an infinite sum is zero); the code of a NaN is unspecified; every other head and row is unaffected.
 
 BATCH INVARIANCE AND REPLAY.  A thread block reads its own row and nothing of another; a head's sum never leaves its
 half-warp; there is no atomic, no scratch and no shared memory.  A head's bytes are a function of its values, the weight, the
@@ -45,7 +46,7 @@ by ``shfl.sync`` with the full-warp mask: every thread of the ``cfg.WARPS`` full
 exactly once, in straight-line code, and the partner of a lane under an offset below 16 is in its own half-warp.
 RUN-TIME BRANCHES.  None in this text.  The IEEE divisions (the scale's reciprocal, one per thread with the same operands in
 every lane; the gate's, eight per thread, data-dependent) carry the instruction's own slow path, which holds no shuffle and no
-memory access; every shuffle precedes the gate's first division.
+memory access; every shuffle precedes the gate's first division (asserted on every rendering).
 
 SHARED-MEMORY TABLE.  None: 0 bytes.  Nothing is handed over through memory, so nothing is released.  Global memory: every
 thread reads its eight weights and the scale; each element of ``o`` / ``z`` is read by ONE thread, each byte of ``codes`` /
@@ -72,7 +73,9 @@ VEC_BYTES = VEC * ELEMENT_BYTES
 
 def _square_sum(values):
     """The thread's leaf of a head's tree: the balanced sum ``((s0 + s1) + (s2 + s3)) + ...`` of the eight squares, each ONE
-    rounded product with an explicit rounding mode (``mul.rn.f32x2``).  Plain Python: traced inline, straight-line."""
+    rounded product with an explicit rounding mode (``mul.rn.f32x2``).  Plain Python on purpose, not ``@cute.jit``: the ``while``
+    folds a Python list while the kernel is traced and emits eight products and seven additions in a straight line, so there is
+    no loop or branch for the DSL to transform (the fused decode kernel spells its ``_balanced_sum`` the same way)."""
     vec = cutlass.Vector.from_elements(tuple(values), FP32)
     squares = vec_mul_vec_pair(vec, vec, VEC)
     parts = [FP32(squares[j]) for j in range(VEC)]

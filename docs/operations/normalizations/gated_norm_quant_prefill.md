@@ -46,23 +46,39 @@ operands:
 3. `y = ((o * inv) * weight) * (z / (1 + exp(-z)))`: three multiplications in that order; the gate is one approximate
    exponential, one addition and one correctly rounded division.
 4. `out = bf16(y)`: ONE rounding, nearest-even. This bf16 value is the value of record: the codes are formed from it.
-5. `codes = e4m3( fp32(out) * div.rn(1, scale) )`: one correctly rounded reciprocal of the scale per launch, one
-   multiplication per element, and the nearest-even conversion that saturates at +-448 (codes `0x7E` / `0xFE`).
+5. `codes = e4m3( fp32(out) * div.rn(1, scale) )`: one correctly rounded reciprocal of the scale per thread (the same
+   value in every thread of a launch), one multiplication per element, and the nearest-even conversion that saturates
+   at +-448 (codes `0x7E` / `0xFE`).
 
 The suite compares every byte of `out` and of `codes` with the fused decode step on the same device -- at the row
 counts where that step runs each of its thread-block policies, at two values of `eps`, and for every finite bf16 value
 of `z` -- and every code byte with step 5 evaluated on the host from the launch's own `out`. Rows whose `out` is
 decided on the host by construction (heads of `+-1`, a gate of exactly 32, the weight placing `out` on chosen values)
-are compared byte for byte with literal codes: exact codes, the saturation, ties to the even code, signed zeros.
+are compared byte for byte with literal codes: exact codes, the saturation, ties to the even code, signed zeros;
+the same rows are decided at head magnitudes from `2^-56` to `2^60` and, at the smallest `eps` the entry accepts, for
+a head of zeros, a head whose squares underflow and a head whose mean of squares is subnormal.
+
+What each comparison holds. The association of a head's sum is held exactly, without the decode step: three
+constructed heads are signed zeros or keep their values according to the order of the additions inside a thread and
+across the lanes. The comparison with the decode step runs on drawn operands (more than three million elements, and
+the rows of one decode launch tiled to 1024, 2051 and 16384 rows): it holds the last bits of the product chain, of
+the root and of the gate over that sample, not by construction.
 
 What changes bytes: the operand values and `eps`; `scale` moves codes only. What never changes a byte: the row count,
 a row's position, the other rows and the other heads of the row, the row stride of `o` or `z`, and `bf16` (the codes
 of the two forms are equal). A row alone writes the bytes it writes inside a call of up to 16384 rows.
 
-A head of `o` that holds a NaN or an infinity has a non-finite `out` and unspecified codes; every other head and row
-is unaffected. A non-finite `z` affects its own element alone. A head whose squares underflow normalizes against
-`eps`; a head whose sum of squares overflows fp32 writes signed zeros. `scale` is by contract a finite positive value
-in `2^-100 .. 2^100`; it is not read on the host.
+A head of `o` that holds a NaN or an infinity is outside the arithmetic: a NaN makes every `out` of its head NaN; an
+infinity alone leaves a NaN at its own element and signed zeros at the head's other elements (the reciprocal root of
+an infinite sum is zero); the code of a NaN is unspecified. Every other head and row is unaffected. A non-finite `z`
+affects its own element alone. A head whose squares underflow normalizes against `eps`; a head whose sum of squares
+overflows fp32 writes signed zeros. `scale` is by contract a finite positive value in `2^-100 .. 2^100`; it is not
+read on the host.
+
+`eps` is any Python `float` or `int` whose fp32 value is finite and positive. From `2^-101` (about `3.9e-31`) up, the
+mean and `eps` as one fused step and as a product followed by an addition are the same fp32 value for every sum of
+squares. Below it the two can differ in the last bit on a head whose sum of squares is under `2^-119`; equal bytes
+with the decode step then rest on both kernels being lowered alike, which no test holds.
 
 The bytes follow the part's `rsqrt.approx` and `ex2.approx` units. Equal bytes across GPU architectures are not part
 of the contract (see [determinism](/operations/determinism)).
@@ -151,11 +167,12 @@ head's sum crosses its sixteen lanes by warp shuffles, and every thread loads an
 | dtypes | bf16 `o` / `z` / `weight` / `out`; E4M3 `codes`; one fp32 `scale`; fp32 arithmetic, rounded once to bf16 in front of the quantization |
 | layouts | `o` and `z` rows of a wider slab (row stride a multiple of 8 elements, at least 6144) or contiguous; everything else contiguous; 16-byte aligned `o` / `z` / `weight` / `out`, 8-byte `codes`, 4-byte `scale`; no written operand overlapping another |
 | determinism | bitwise replay and batch invariance by construction; the verified parts are on the [status page](/operations/determinism) |
-| DSL | nvidia-cutlass-dsl >= 4.8.0. On cc 10.7 the compiler must be CUDA 13.4 or later (the CUDA 12.9 flavour rejects the `sm_107a` target): declined by name before JIT otherwise |
+| DSL | nvidia-cutlass-dsl >= 4.8.0. On cc 10.7 the compiler must be CUDA 13.4 or later (the CUDA 12.9 flavour rejects the `sm_107a` target): declined by name before JIT otherwise. A DSL build that reports no compiler version is not declined by this gate |
 
 Tests: `test/python/norm/frost/test_gated_norm_quant_prefill.py` (host declines, the config's limits and its two empty
 tables, the rendering's properties per target, the launch facts against the configuration arithmetic and against the
 profiler's record of a launch, every byte against the fused decode step, the codes against the static rule, rows
-decided by construction, non-finite values, rows of wider slabs, output ownership, one compile for every row count,
+decided by construction, the association of a head's sum on constructed heads, non-finite values, rows of wider
+slabs, output ownership, one compile for every row count,
 CUDA-graph replay, the warm path) and `test_gated_norm_quant_prefill_determinism.py` (replay, batch invariance,
 locality, the row ceiling, goldens). Source: `python/cudnn/norm/frost/`.

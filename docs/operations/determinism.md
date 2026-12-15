@@ -931,8 +931,9 @@ for replay, batch-invariance, and stress-test results.
   for the `sm_100a`, `sm_103a` and `sm_107a` targets, and cc 10.7 needs the
   DSL's CUDA 13 compiler flavour. SM90 and SM120 are declined by type. The
   status covers finite values: a head of `o` that holds a NaN or an infinity
-  has a non-finite output and unspecified codes and leaves every other head
-  and row as it is. The bytes follow the part's approximate reciprocal square
+  is outside the arithmetic (NaN outputs, or a NaN at the infinity and signed
+  zeros beside it) and leaves every other head and row as it is. The bytes
+  follow the part's approximate reciprocal square
   root and approximate exponential: equal bytes across GPU architectures are
   not claimed, and a golden recorded on one runtime does not qualify another.
   No backward entry point exists.

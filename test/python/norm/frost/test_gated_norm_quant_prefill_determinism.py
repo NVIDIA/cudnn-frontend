@@ -250,12 +250,13 @@ def test_one_element_moves_its_own_head_only():
 
 def test_the_scale_moves_codes_only():
     """The scale enters behind the rounding to bf16: another scale writes the same ``out``, bit for bit, and other codes -- and
-    those are the static rule under that scale."""
+    those are the static rule under that scale.  The two ends of the scale's contract are among them: at ``2**-100`` every
+    nonzero output saturates, at ``2**100`` every code is a zero."""
     dev = _device_or_skip()
     k = make_entry(dev, bf16=True)
     o, z, weight, scale = make_operands(33, dev, seed=77, kind="structured")
     base = snapshot(run(k, (o, z, weight, scale)))
-    for value in (0.5, 0.013, 3.0e-5, 7.0):
+    for value in (0.5, 0.013, 3.0e-5, 7.0, 2.0**-100, 2.0**100):
         other = torch.tensor([value], dtype=scale.dtype, device=dev)
         got = snapshot(run(k, (o, z, weight, other)))
         assert_bitwise({"out": got["out"]}, {"out": base["out"]}, f"out under the scale {value}")

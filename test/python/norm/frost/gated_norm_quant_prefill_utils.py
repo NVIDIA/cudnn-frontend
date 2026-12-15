@@ -13,7 +13,9 @@ THE REFERENCES are statements about BYTES.  Nothing is compared under a toleranc
    reciprocal root, the gate, ONE rounding to bf16, the static FP8 rule -- and in its debug form it also writes the attention
    output it normalized (``raw``).  A device cell runs that step on seeded operands, takes ``raw`` as ``o``, and compares every byte
    of ``out`` and of the codes.  The chain holds an approximate reciprocal root and an approximate exponential, so its values for
-   arbitrary operands are not a host statement; the twin is what pins the sum order and the rounding chain.
+   arbitrary operands are not a host statement; the twin is what pins the rounding chain.  It is a comparison over DRAWN
+   operands: a change of one last bit shows in a few elements per million, so the twin holds the chain over its sample, not by
+   construction (the association of the sum is held exactly by part 4).
 
 2. *The static FP8 rule* (:func:`static_codes`), on the host in fp64 with every fp32 rounding point spelled, applied to the bf16
    ``out`` a launch wrote::
@@ -32,7 +34,17 @@ THE REFERENCES are statements about BYTES.  Nothing is compared under a toleranc
    ``eps``, the approximate root -- specified to ``2**-22.9`` relative -- and three multiplications).  Wherever ``y* (1 - m)`` and
    ``y* (1 + m)`` round to ONE bf16 value for ``m = DECIDED_MARGIN = 2**-16`` (thirty times that distance) the kernel's ``out`` is
    that value, and the builder refuses every operand set where an element is not decided.  The WEIGHT places ``out`` on chosen
-   values (``w_j = t_j / 32``), a zero in ``z`` on a signed zero.
+   values (``w_j = t_j / 32``), a zero in ``z`` on a signed zero.  Heads of ``o = +-a`` for a power of two ``a`` (or zero) are
+   decided the same way with ``y* = +-(32 w_j) a / sqrt(m)``, ``m = fp32(a * a) + eps``: the square of a power of two is an
+   fp32 value or underflows to zero, the 128 equal squares sum exactly, and a subnormal ``m`` is formed without a rounding.
+
+4. *Heads decided by the association of the sum* (:func:`tree_heads`, :func:`head_sum`).  With ``u = 2**104`` the largest
+   finite fp32 value is ``(2**24 - 1) u``.  ``B = (4080 x 2**52)**2 = 16646400 u`` has a last place of ``1 u``; four more
+   squares (of 255, 253, 34 and 25 times ``2**52``) add ``130815 u``, so ``B`` and they sum to the largest finite value in ANY
+   order.  A square of ``2**51`` is ``u / 4`` and one of ``2**50`` is ``u / 16``: added to a partial sum of at least ``2**23 u``
+   one at a time (or two quarters at once, a tie to the even ``B``) they are absorbed; summed among themselves first they are
+   ``1 u``, and the largest finite value plus ``1 u`` is ``+inf``, whose reciprocal root is zero: the head's ``out`` is signed
+   zeros.  So whether such a head is zeros or values is decided by the order of the additions, and by nothing approximate.
 """
 
 import math
@@ -165,10 +177,11 @@ def assert_static_codes(results, scale, label=""):
 # ---------------------------------------------------------------------------------------------------------------------------
 # reference 3: rows decided by construction
 # ---------------------------------------------------------------------------------------------------------------------------
-def exact_operands(targets, signs, device="cpu", scale=0.25, zero_columns=()):
+def exact_operands(targets, signs, device="cpu", scale=0.25, zero_columns=(), amplitude=None):
     """``(o, z, weight, scale)`` whose ``out`` is decided on the host: ``o = signs`` (+-1, ``[rows, 48, 128]``), ``z = 32`` except
     the columns ``zero_columns`` (``z = +0``: the gate is +0), ``weight = targets / 32`` for the 128 bf16 ``targets`` (so
-    ``out[r, h, j]`` is ``signs[r, h, j] * targets[j]``, a signed zero in a zero column)."""
+    ``out[r, h, j]`` is ``signs[r, h, j] * targets[j]``, a signed zero in a zero column).  ``amplitude`` (one value per row: a
+    power of two, or zero) makes row ``r`` hold ``o = signs * amplitude[r]``."""
     targets = torch.as_tensor(targets, dtype=FP64)
     assert targets.shape == (HEAD_DIM,) and bool((targets.to(BF16).to(FP64) == targets).all()), "the targets are bf16 values"
     weight = (targets / GATE).to(BF16)
@@ -178,6 +191,9 @@ def exact_operands(targets, signs, device="cpu", scale=0.25, zero_columns=()):
     z = torch.full(tuple(signs.shape), GATE, dtype=FP32)
     z[..., list(zero_columns)] = 0.0
     rows = signs.shape[0]
+    if amplitude is not None:
+        signs = signs.to(FP64) * torch.as_tensor(amplitude, dtype=FP64).view(rows, 1, 1)
+        assert bool((signs.to(BF16).to(FP64) == signs).all()), "an amplitude is not a bf16 value"
     return (
         signs.to(BF16).reshape(rows, WIDTH).to(device),
         z.to(BF16).reshape(rows, WIDTH).to(device),
@@ -192,9 +208,12 @@ def decided_out(operands, eps=EPS):
     o, z, weight, _ = (t.detach().cpu() for t in operands)
     rows = o.shape[0]
     of, zf = o.to(FP64).view(rows, HEADS, HEAD_DIM), z.to(FP64).view(rows, HEADS, HEAD_DIM)
-    assert bool((of.abs() == 1).all()) and bool(((zf == GATE) | (zf == 0)).all()) and not bool(torch.signbit(zf).any())
-    root = 1.0 / math.sqrt(1.0 + float(torch.tensor(eps, dtype=FP32)))
-    y = of * weight.to(FP64) * zf * root
+    size = of.abs().amax(dim=-1, keepdim=True)  # the one magnitude of a head: a power of two, or zero
+    assert bool((of.abs() == size).all()) and bool(((zf == GATE) | (zf == 0)).all()) and not bool(torch.signbit(zf).any())
+    assert bool(((size == 0) | (torch.frexp(size)[0] == 0.5)).all()) and bool((size <= 2.0**60).all()), "128 equal squares that sum exactly"
+    mean = (size * size).to(FP32).to(FP64) + float(torch.tensor(eps, dtype=FP32))  # the fp32 square (zero where it underflows) + eps
+    y = of * weight.to(FP64) * zf / mean.sqrt()
+    assert not bool(((y != 0) & (y.abs() < 2.0**-90)).any()), "a product of the chain would be subnormal"
     low, high = (y * (1 - DECIDED_MARGIN)).to(BF16), (y * (1 + DECIDED_MARGIN)).to(BF16)
     undecided = int((low.view(I16) != high.view(I16)).sum())
     assert undecided == 0, f"{undecided} elements are not decided on the host"
@@ -246,13 +265,22 @@ def decode_operands(rows, device, seed=0):
     )
 
 
-def decode_twin(device, rows, seed=0, eps=EPS, form=None, z=None):
+def decode_step(device, eps=EPS):
+    """The fused decode step in its debug form with its own pick of the thread-block policy: ONE entry that a cell passes to
+    :func:`decode_twin` for several operand sets of one row count."""
+    from cudnn.linear_attention.frost import gdn_decode_fused as decode
+
+    return decode.GdnDecodeFused(device, eps, debug=True)
+
+
+def decode_twin(device, rows, seed=0, eps=EPS, form=None, z=None, step=None):
     """One launch of the fused decode step in its debug form on :func:`decode_operands` (``z``, a host ``[rows, 48, 128]`` bf16
     tensor, replaces the drawn gate values in place when given).  ``form``: None = the step's own pick for the row count,
     ``"one-cta"`` / ``"pair"`` = that thread-block policy at every row count.  Returns ``(operands, want, policy)``:
     ``operands = (o, z, weight, scale)`` for the prefill step -- ``o`` is the attention output the decode step normalized, ``z``
     its gate operand as it is served (the rows of the wider slab) -- ``want = {"out", "codes"}`` the decode step's bytes, and
-    ``policy`` whether the launch ran two thread blocks per head."""
+    ``policy`` whether the launch ran two thread blocks per head.  ``step`` (:func:`decode_step`) is launched instead of a new
+    entry when given."""
     from cudnn.linear_attention.frost import gdn_decode_fused as decode
     from cudnn.linear_attention.frost.kernel import gdn_decode_fused_config as dcfg
 
@@ -264,7 +292,7 @@ def decode_twin(device, rows, seed=0, eps=EPS, form=None, z=None):
         cfg = dcfg.make_cfg(TWO_CTAS_PER_HEAD=True, CTAS_PER_SM=0)
     elif form == "one-cta":
         cfg = decode.GdnDecodeFused(device, eps).cfg  # the one-CTA form this part holds: the form the entry starts from
-    k = decode.GdnDecodeFused(device, eps, cfg=cfg, debug=True)
+    k = step if step is not None else decode.GdnDecodeFused(device, eps, cfg=cfg, debug=True)
     q = k(*(ops[name] for name in ("rows", "x", "cs", "cw", "al", "dt", "state", "idx", "z", "w", "scale", "hidden", "baw")))
     torch.cuda.synchronize(device)
     bufs = k.outputs(rows)
@@ -281,3 +309,49 @@ def every_finite_bf16(rows=11):
     patterns = torch.arange(count, dtype=torch.int32) & 0xFFFF
     patterns = torch.where((patterns & 0x7F80) == 0x7F80, torch.zeros_like(patterns), patterns)
     return bf16_from_patterns(patterns).view(rows, HEADS, HEAD_DIM)
+
+
+# ---------------------------------------------------------------------------------------------------------------------------
+# reference 4: heads decided by the association of the sum of squares
+# ---------------------------------------------------------------------------------------------------------------------------
+_UNIT_ROOT = 2.0**52  # the square of this is u = 2**104 (the module docstring's part 4)
+_BIG, _REST, _QUARTER, _SIXTEENTH = 4080 * _UNIT_ROOT, tuple(v * _UNIT_ROOT for v in (255, 253, 34, 25)), 2.0**51, 2.0**50
+
+
+def tree_heads():
+    """Three heads of ``o`` (host fp64 ``[128]``, every element a bf16 value) by name (the module docstring's part 4):
+
+    * ``"x"``: thread 0 holds ``B, 0, 0, 0`` and four quarters, thread 8 the four rest squares.  The balanced tree of a thread adds
+      the quarters among themselves: the head sums to ``+inf`` and its ``out`` is ZEROS.  A thread that adds its eight squares one
+      after another absorbs each quarter: the largest finite value, and the nine elements keep VALUES.
+    * ``"y"``: the values of ``"x"`` with the quarters one leaf earlier (``B``, four quarters, ``0, 0, 0``).  Finite in every
+      association: the control that the zeros of ``"x"`` are not an overflow of the head's values.
+    * ``"z"``: thread 0 holds ``B`` and the rest squares (the largest finite value), lanes 4 and 6 six sixteenths each, lanes 5
+      and 7 two each.  The offsets 1, 2, 4, 8 pair those lanes to ``1 u`` before they meet lane 0: ``+inf``, ZEROS.  The offsets
+      8, 4, 2, 1 let lane 0 absorb them piece by piece: VALUES."""
+    heads = {name: torch.zeros(HEAD_DIM, dtype=FP64) for name in ("x", "y", "z")}
+    rest = torch.tensor(_REST, dtype=FP64)
+    for name, quarters in (("x", slice(4, 8)), ("y", slice(1, 5))):
+        heads[name][0], heads[name][quarters], heads[name][64:68] = _BIG, _QUARTER, rest
+    heads["z"][0], heads["z"][1:5] = _BIG, rest
+    for lane, count in ((4, 6), (6, 6), (5, 2), (7, 2)):
+        heads["z"][kcfg.VEC * lane : kcfg.VEC * lane + count] = _SIXTEENTH
+    return heads
+
+
+def head_sum(head, sequential=False, offsets=(1, 2, 4, 8)):
+    """The fp32 sum of squares of one head on the host, in IEEE fp32 products and additions: each thread's eight squares as the
+    balanced tree (``sequential``: one after another), then the sixteen lanes paired at ``offsets``, in that order."""
+    parts = (head.to(FP32) * head.to(FP32)).view(kcfg.HEAD_LANES, kcfg.VEC)
+    if sequential:
+        total = parts[:, 0]
+        for j in range(1, kcfg.VEC):
+            total = total + parts[:, j]
+    else:
+        while parts.shape[1] > 1:
+            parts = parts[:, 0::2] + parts[:, 1::2]
+        total = parts[:, 0]
+    lanes = torch.arange(kcfg.HEAD_LANES)
+    for offset in offsets:
+        total = total + total[lanes ^ offset]
+    return float(total[0])

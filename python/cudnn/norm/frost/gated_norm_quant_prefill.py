@@ -37,8 +37,10 @@ contiguous, THE CALLER'S buffers (rows past the call's are untouched; the entry 
 ``z``, ``weight`` and ``out`` 16-byte aligned (their 128-bit accesses), ``codes`` 8-byte (its 64-bit stores), ``scale`` 4-byte;
 every operand on the entry's device; no written operand overlapping another operand; no operand a view with torch's lazy
 negative bit (``Tensor.is_neg()``: its values are the negation of the bytes the kernel addresses); a compute capability 10.x
-part; a CuTe DSL >= 4.8.0 that holds the part's target and compiles it (cc 10.7: the CUDA 13 toolchain flavour).  A head that
-holds a NaN or an infinity in ``o`` has a non-finite ``out`` and unspecified codes; every other head and row is unaffected.
+part; a CuTe DSL >= 4.8.0 that holds the part's target and compiles it (cc 10.7: the CUDA 13 toolchain flavour).  A head of
+``o`` that holds a NaN or an infinity is outside the arithmetic: a NaN makes every ``out`` of its head NaN; an infinity alone
+leaves a NaN at its own element and signed zeros at the head's other elements (the reciprocal root of an infinite sum is zero);
+the code of a NaN is unspecified.  Every other head and row is unaffected.
 Nothing is checked on the host (Rule 3): ``scale`` is never read there.
 
 The launch is an ordinary launch on ``torch.cuda.current_stream`` of the entry's device, under that device, and the caller's
@@ -51,7 +53,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from cudnn._torch_stream import device_context  # imports no framework at module level
 from cudnn.frost import init_order  # imports no framework at module level
-from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error, cutedsl_state
+from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_compiler_version, cutedsl_requirement_error, cutedsl_state
 from cudnn.frost.launch_facts import LaunchShape, kernel_symbols, plain_form
 
 from .kernel.gated_norm_quant_prefill_config import (
@@ -106,22 +108,22 @@ def _dsl_target_error(device_cc) -> Optional[str]:
     return None if msg is None else f"{NAME}: {msg}"
 
 
-def dsl_compiler_cuda_version() -> Tuple[int, int]:
-    """``(major, minor)`` of the CUDA compiler the installed CuTe DSL bound (its CUDA 12 or CUDA 13 toolchain flavour), from
-    ``cutlass.base_dsl.version_info.CUDA_VERSION`` -- the ONE seam the compiler gate reads (tests patch it).  Never
+def dsl_compiler_cuda_version() -> Optional[Tuple[int, int]]:
+    """``(major, minor)`` of the CUDA compiler the installed CuTe DSL bound (its CUDA 12 or CUDA 13 toolchain flavour), or ``None``
+    when the DSL build reports none -- the ONE seam the compiler gate reads (tests patch it), answered by the shared probe
+    :func:`cudnn.frost.buffers.cutedsl_compiler_version` (``cutlass.base_dsl.version_info.CUDA_VERSION``).  Never
     ``torch.version.cuda`` or ``CUDA_HOME``: neither names the compiler the DSL wheel selected."""
-    from cutlass.base_dsl.version_info import CUDA_VERSION
-
-    return (int(CUDA_VERSION.major), int(CUDA_VERSION.minor))
+    return cutedsl_compiler_version()
 
 
 def _dsl_compiler_error(device_cc) -> Optional[str]:
     """The Rule-7 compiler gate: on cc 10.7 the CUDA 12.9 flavour rejects the ``sm_107a`` target at compile time although the DSL's
-    target list names it, so a compiler below ``SM107_MIN_COMPILER`` is declined here, before JIT, naming what was found."""
+    target list names it, so a compiler below ``SM107_MIN_COMPILER`` is declined here, before JIT, naming what was found.  A DSL
+    build that reports no compiler is not declined (the rule of ``cudnn.frost.buffers.cutedsl_compiler_requirement_error``)."""
     if tuple(device_cc) != (10, 7):
         return None
     found = dsl_compiler_cuda_version()
-    if found >= SM107_MIN_COMPILER:
+    if found is None or found >= SM107_MIN_COMPILER:
         return None
     need = ".".join(str(x) for x in SM107_MIN_COMPILER)
     return (
