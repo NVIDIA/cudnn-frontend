@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <mutex>
 #include <unordered_map>
 #include <stdexcept>
@@ -2948,15 +2949,33 @@ class Graph : public ICudnn, public INode {
         auto const fp8_dropout = std::any_of(
             sub_nodes.begin(), sub_nodes.end(), [](auto const &node) { return node->is_fp8_dropout_sdpa(); });
         if (!fp8_dropout) return {error_code_t::OK, ""};
-        (void)context.populate_sm_version_from_device();
+        auto const target_sm = plan_target_sm_();
         RETURN_CUDNN_FRONTEND_ERROR_IF(
-            context.get_sm_version() == 90,
+            target_sm == 90 || (target_sm == 0 && device_properties != nullptr),
             error_code_t::GRAPH_NOT_SUPPORTED,
             "cuDNN " + std::to_string(detail::get_backend_version()) +
                 ": per-tensor FP8 SDPA with dropout (forward and backward) is not supported on "
                 "SM90; the backend's plans fault or return wrong results. Use FP16/BF16 "
-                "SDPA for dropout, or omit the dropout node (a probability of 0 still lowers it).");
+                "SDPA for dropout, or omit the dropout node (a probability of 0 still lowers it)." +
+                (target_sm == 0 ? " The target SM could not be read from the device properties." : ""));
         return {error_code_t::OK, ""};
+    }
+
+    // The SM the backend plans for. A device-properties descriptor reaches the heuristics and the engine and wins over
+    // set_sm_version and the current device; its JSON carries the SM as "deviceVer" (900 for SM90). 0: unreadable.
+    int32_t
+    plan_target_sm_() const {
+        if (device_properties == nullptr) {
+            (void)context.populate_sm_version_from_device();
+            return context.get_sm_version();
+        }
+        std::vector<uint8_t> buf;
+        if (device_properties->serialize(buf).is_bad()) return 0;
+        std::string const json(buf.begin(), buf.end());
+        std::string const key = "\"deviceVer\":";
+        auto const at         = json.find(key);
+        if (at == std::string::npos) return 0;
+        return static_cast<int32_t>(std::strtol(json.c_str() + at + key.size(), nullptr, 10) / 10);
     }
 
     // cuDNN 9.11 removed Maxwell, Pascal and Volta (compute capability below 7.5), but its heuristics still return

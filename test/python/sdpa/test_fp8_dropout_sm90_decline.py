@@ -5,8 +5,11 @@
 
 Every backend plan for it faults (an illegal address that kills the process) or returns wrong results, so the graph
 must come back as a typed decline from plan creation and from an explicit engine pin. A dropout node with probability 0
-still lowers the RNG and is declined too; a graph without a dropout node still builds and runs.
+still lowers the RNG and is declined too; a graph without a dropout node still builds and runs. With a device-properties
+descriptor (deviceless AoT) the decline follows the descriptor's target SM, not the current device.
 """
+
+import re
 
 import pytest
 import torch
@@ -18,16 +21,16 @@ if not torch.cuda.is_available():
 
 pytestmark = [
     pytest.mark.L0,
-    pytest.mark.skipif(torch.cuda.get_device_capability() != (9, 0), reason="the decline is SM90 only"),
     pytest.mark.skipif(cudnn.backend_version() < 92100, reason="dropout in the unified SDPA node needs cuDNN 9.21"),
 ]
+sm90 = pytest.mark.skipif(torch.cuda.get_device_capability() != (9, 0), reason="the decline is SM90 only")
 
 B, H, S, D = 2, 4, 128, 64
 DT = cudnn.data_type
 
 
-def _graph(bindings, dropout):
-    g = cudnn.pygraph(io_data_type=DT.FP8_E4M3, intermediate_data_type=DT.FLOAT, compute_data_type=DT.FLOAT)
+def _graph(bindings, dropout, **graph_kwargs):
+    g = cudnn.pygraph(io_data_type=DT.FP8_E4M3, intermediate_data_type=DT.FLOAT, compute_data_type=DT.FLOAT, **graph_kwargs)
     dim, stride = (B, H, S, D), (S * H * D, D, H * D, 1)
 
     def tensor(name, data, data_type, dim=(1, 1, 1, 1), stride=(1, 1, 1, 1)):
@@ -67,6 +70,7 @@ def _graph(bindings, dropout):
     return g, out
 
 
+@sm90
 @pytest.mark.parametrize("dropout", [0.125, 0.0])
 def test_heuristics_decline_fp8_dropout(dropout):
     g, _ = _graph({}, dropout)
@@ -75,6 +79,7 @@ def test_heuristics_decline_fp8_dropout(dropout):
         g.build_plans()
 
 
+@sm90
 def test_engine_pin_declines_fp8_dropout():
     g, _ = _graph({}, 0.125)
     with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="dropout"):
@@ -82,6 +87,7 @@ def test_engine_pin_declines_fp8_dropout():
         g.build_plans()
 
 
+@sm90
 @pytest.mark.parametrize("dropout", [0.125, 0.0])
 def test_backward_declines_fp8_dropout(dropout):
     g = cudnn.pygraph(io_data_type=DT.FP8_E4M3, intermediate_data_type=DT.FLOAT, compute_data_type=DT.FLOAT)
@@ -103,6 +109,7 @@ def test_backward_declines_fp8_dropout(dropout):
         g.build_plans()
 
 
+@sm90
 def test_no_dropout_node_still_runs():
     bindings = {}
     g, out = _graph(bindings, None)
@@ -112,3 +119,20 @@ def test_no_dropout_node_still_runs():
     g.execute(bindings, workspace)
     torch.cuda.synchronize()
     assert torch.equal(out.float(), torch.ones_like(out.float()))
+
+
+@pytest.mark.skipif(torch.cuda.get_device_capability()[0] not in (9, 10), reason="needs an FP8 SDPA forward device (SM90 or SM10x)")
+@pytest.mark.parametrize("target_sm", [90, 100])
+def test_decline_follows_device_properties_target(target_sm):
+    json_str = cudnn.create_device_properties(torch.cuda.current_device()).serialize()
+    json_str, n = re.subn(r'"deviceVer":\s*\d+', f'"deviceVer":{target_sm * 10}', json_str)
+    assert n == 1
+    g, _ = _graph({}, 0.125, device_property=cudnn.create_device_properties(json_str))
+    if target_sm == 90:
+        with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="dropout"):
+            g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    else:
+        try:
+            g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+        except cudnn.cudnnGraphNotSupportedError as e:
+            assert "with dropout (forward and backward) is not supported on SM90" not in str(e)
