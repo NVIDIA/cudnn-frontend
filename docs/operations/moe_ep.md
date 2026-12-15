@@ -975,7 +975,11 @@ capability `10.x`, with CuTe DSL compiler ≥ CUDA 13.4 on SM107):
   (disjoint from writable outputs). Optional `stochastic_rounding=True`
   accepts integer `rng_seed` and `rng_offset` in `[0, 2**31 - 1]`, and
   `rht_wgrad=True` applies the 16-point Random Hadamard Transform on WGrad
-  operands. In `nvfp4_moe_ep_apply`, either supply both `forward_weights` and
+  operands. When WGrad runs inline (`dw1` and `dw2` supplied), `out` may omit
+  all eight WGrad operand buffers (`MoeEpTrainingBackwardOutputs(grad_activation=..., dprob=...)`),
+  writing K-grouped operands directly into the plan workspace and returning
+  `operands=None` (used automatically by `nvfp4_moe_ep_apply` when
+  `backward_out=None`). In `nvfp4_moe_ep_apply`, either supply both `forward_weights` and
   `backward_weights` together or omit both to auto-quantize master weights via
   2D 16x16 block scaling; when supplying a reusable `forward_record`, its
   underlying tensor storage must not be shared across overlapping unfinished

@@ -30,6 +30,7 @@ from ._validation import _validate_named_buffers, validate_readonly_against_outp
 TILE = 256
 _FORWARD_SCALES = ("input_norm", "fc1_norm_const", "fc31_alpha", "fc2_alpha")
 _ROUTE_ROW_FIELDS = ("route_slots", "fc1_preact", "fc1_a", "fc1_sfa", "saved_a", "saved_sfa")
+_WGRAD_OUT_FIELDS = ("fc1_wgrad_a", "fc1_wgrad_sfa", "fc1_b", "fc1_sfb", "fc2_a", "fc2_sfa", "fc2_b", "fc2_sfb")
 
 
 def route_table(ids, first, experts, rows):
@@ -125,6 +126,9 @@ class Nvfp4Training:
         large_batch = t * k // e >= 128 and tiles >= 32
         self.bounded_groups = large_batch and i % 256 == 0
         self.fused_recomp_grouped = self.recompute_fc1 and self.bounded_groups
+        self.fused_grouped_out = self.bounded_groups
+        self._dummy_i64 = torch.empty((4,), dtype=torch.int64, device=device)
+        self._dummy_u8 = torch.empty((4,), dtype=torch.uint8, device=device)
         routes_per_rank = t * k
         long_return = routes_per_rank >= 262144 or (routes_per_rank >= 512 * TILE and routes_per_rank // e >= 16 * TILE)
         self.long_recv_overlap = self.bounded_groups and self.topology.ep_size == 8 and long_return and h >= 6144 and i >= 3072
@@ -417,7 +421,7 @@ class Nvfp4Training:
     def public_symmetric_buffers(self):
         return {**self.buffers, "backward_input": self.exchange.dy, "dprob": self.exchange.dp}
 
-    def validate_bundle(self, bundle, cls, *, retained=False):
+    def validate_bundle(self, bundle, cls, *, retained=False, inline_wgrad=False):
         if not isinstance(bundle, cls):
             raise TypeError(f"expected {cls.__name__}")
         items = {f.name: getattr(bundle, f.name) for f in fields(cls)}
@@ -430,6 +434,16 @@ class Nvfp4Training:
         if cls is MoeEpTrainingBackwardOutputs:
             if (bundle.wgrad_expert_offsets is None) != (bundle.wgrad_valid_route_counts is None):
                 raise ValueError("supply both NVFP4 wgrad metadata buffers")
+            missing_wgrad = [name for name in _WGRAD_OUT_FIELDS if items[name] is None]
+            if missing_wgrad:
+                if len(missing_wgrad) != len(_WGRAD_OUT_FIELDS):
+                    raise ValueError("supply either all NVFP4 WGrad operand buffers on out or omit all of them for inline WGrad")
+                if not inline_wgrad:
+                    raise ValueError("omitting NVFP4 WGrad operand buffers on out requires inline WGrad (pass dw1 and dw2)")
+                if bundle.wgrad_expert_offsets is not None:
+                    raise ValueError("NVFP4 wgrad metadata buffers require WGrad operand buffers on out")
+                for name in _WGRAD_OUT_FIELDS:
+                    del items[name]
             if bundle.wgrad_expert_offsets is None:
                 del items["wgrad_expert_offsets"], items["wgrad_valid_route_counts"]
         requirements = {name: self.requirements[name] for name in items}
@@ -625,15 +639,16 @@ class Nvfp4Training:
         forward_weights=None,
     ):
         count = self.validate_inputs(dy, ids, prob)
+        if (dw1 is None) != (dw2 is None):
+            raise ValueError("supply both master gradient buffers")
         saved = self.validate_bundle(record, MoeEpTrainingForwardOutputs, retained=True)
-        writable = self.validate_bundle(out, MoeEpTrainingBackwardOutputs)
+        writable = self.validate_bundle(out, MoeEpTrainingBackwardOutputs, inline_wgrad=dw1 is not None)
+        inline_only = out.fc1_b is None
         weight_tensors = self.check_weight(weights, True)
         w1_norm_t = isinstance(weights.w1_norm, torch.Tensor)
         w2_norm_t = isinstance(weights.w2_norm, torch.Tensor)
         divisor1 = None if w1_norm_t else positive_fp32(self.path.dgu_norm * weights.w1_norm, "FC1 dgrad divisor")
         divisor2 = None if w2_norm_t else positive_fp32(self.path.dy_norm * weights.w2_norm, "FC2 dgrad divisor")
-        if (dw1 is None) != (dw2 is None):
-            raise ValueError("supply both master gradient buffers")
         if self.recompute_fc1 and forward_weights is None:
             raise ValueError("recompute_fc1=True requires forward_weights to be passed to training_backward")
         out_targets = dict(writable)
@@ -690,13 +705,23 @@ class Nvfp4Training:
         torch.searchsorted(record.expert_offsets, self.tile_starts, right=True, out=self.tile_experts)
         torch.div(record.expert_offsets[-1], TILE, rounding_mode="floor", out=self.live_tiles)
         self.group_ends.copy_(record.expert_offsets)
+        exec_out = out
+        if inline_only and not self.fused_grouped_out:
+            # Small/non-256-aligned scalar fallback shapes allocate tiny temporary WGrad operands internally
+            # so minimal inline-WGrad bundles work uniformly across all geometries.
+            exec_out = MoeEpTrainingBackwardOutputs(
+                grad_activation=out.grad_activation,
+                dprob=out.dprob,
+                **{name: torch.empty(self.requirements[name][0], dtype=self.requirements[name][2], device=self.device) for name in _WGRAD_OUT_FIELDS},
+            )
+        write_public_wgrad = exec_out.fc1_wgrad_a is not None
         worker.wait_stream(main)
         with torch.cuda.stream(worker):
             self.repack_x.run(
                 record.fc1_a,
                 record.fc1_sfa,
-                out.fc1_wgrad_a,
-                out.fc1_wgrad_sfa,
+                exec_out.fc1_wgrad_a if write_public_wgrad else self._dummy_i64,
+                exec_out.fc1_wgrad_sfa if write_public_wgrad else self._dummy_u8,
                 record.activation_norms,
                 self.tile_experts,
                 self.norm[self.path.x_wgrad_norm],
@@ -704,13 +729,14 @@ class Nvfp4Training:
                 record.route_slots if self.compact_fc1_a else None,
                 grouped_dst=self.grouped[0].b,
                 ends=self.group_ends,
+                write_public=write_public_wgrad,
             )
             if not self.recompute_fc1:
                 self.repack_a.run(
                     record.saved_a,
                     record.saved_sfa,
-                    out.fc2_a,
-                    out.fc2_sfa,
+                    exec_out.fc2_a if write_public_wgrad else self._dummy_i64,
+                    exec_out.fc2_sfa if write_public_wgrad else self._dummy_u8,
                     record.activation_norms,
                     self.tile_experts,
                     self.norm[self.path.a_wgrad_norm],
@@ -718,9 +744,10 @@ class Nvfp4Training:
                     record.route_slots if self.compact_fc1_a else None,
                     grouped_dst=self.grouped[1].b,
                     ends=self.group_ends,
+                    write_public=write_public_wgrad,
                 )
         self.read_window.bind(record)
-        self.write_window.bind(out)
+        self.write_window.bind(exec_out)
         if w1_norm_t:
             torch.mul(weights.w1_norm.reshape(()), self.path.dgu_norm, out=self.dgrad_divisors[0])
         else:
@@ -744,8 +771,17 @@ class Nvfp4Training:
             worker.wait_stream(main)
             with torch.cuda.stream(worker):
                 if self.recompute_fc1 and not self.fused_recomp_grouped:
-                    self.grouped[1].b.bind(out.fc2_a, out.fc2_sfa, self.tile_experts, self.group_ends)
-                self._grouped_wgrad(out.fc1_b, out.fc1_sfb, out.fc2_b, out.fc2_sfb, dw1, dw2, accumulate=accumulate_wgrad)
+                    self.grouped[1].b.bind(exec_out.fc2_a, exec_out.fc2_sfa, self.tile_experts, self.group_ends)
+                self._grouped_wgrad(
+                    exec_out.fc1_b,
+                    exec_out.fc1_sfb,
+                    exec_out.fc2_b,
+                    exec_out.fc2_sfb,
+                    dw1,
+                    dw2,
+                    accumulate=accumulate_wgrad,
+                    skip_a_bind=self.fused_grouped_out,
+                )
                 self.weight_done.record(worker)
                 self.weight_join.record(worker)
         exchange.finish(out, count)
@@ -755,6 +791,8 @@ class Nvfp4Training:
             main.wait_event(self.weight_join)
         else:
             main.wait_stream(worker)
+        if inline_only:
+            return grad_x, grad_p, None
         # Packed operands and their segment boundaries must survive reuse of
         # the forward record, including when the captured routing changes.
         offsets, counts = out.wgrad_expert_offsets, out.wgrad_valid_route_counts
@@ -895,9 +933,9 @@ class Nvfp4Training:
         self.grouped[1].b.bind(a, sa, self.tile_experts, self.group_ends)
         self.grouped[0].b.bind(x, sx, self.tile_experts, self.group_ends)
 
-    def _grouped_wgrad(self, gu, sgu, y, sy, dw1, dw2, *, accumulate: bool = False):
-        self.grouped[1].run(dw2, y, sy, self.tile_experts, self.group_ends, accumulate=accumulate)
-        self.grouped[0].run(dw1, gu, sgu, self.tile_experts, self.group_ends, accumulate=accumulate)
+    def _grouped_wgrad(self, gu, sgu, y, sy, dw1, dw2, *, accumulate: bool = False, skip_a_bind: bool = False):
+        self.grouped[1].run(dw2, y, sy, self.tile_experts, self.group_ends, accumulate=accumulate, skip_a_bind=skip_a_bind)
+        self.grouped[0].run(dw1, gu, sgu, self.tile_experts, self.group_ends, accumulate=accumulate, skip_a_bind=skip_a_bind)
 
     def check_gradients(self, dw1, dw2):
         e = self.topology.experts_per_rank

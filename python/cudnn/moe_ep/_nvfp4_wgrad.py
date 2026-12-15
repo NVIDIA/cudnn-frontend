@@ -134,8 +134,9 @@ class GroupedWgrad:
         if self.op_accum is None:
             self.op_accum = self._build_op(accumulate=True)
 
-    def run(self, grad, a, sfa, experts, ends, *, accumulate: bool = False):
-        self.a.bind(a, sfa, experts, ends)
+    def run(self, grad, a, sfa, experts, ends, *, accumulate: bool = False, skip_a_bind: bool = False):
+        if not skip_a_bind:
+            self.a.bind(a, sfa, experts, ends)
         if accumulate:
             if self.op_accum is None:
                 self.op_accum = self._build_op(accumulate=True)

@@ -27,6 +27,7 @@ class WindowDgrad:
         persistent=False,
         local_pre=False,
         fused_grouped_a=False,
+        fused_grouped_out=False,
     ):
         rows = tiles * 256
         gemm = state.gemms[256, n, k]
@@ -56,10 +57,11 @@ class WindowDgrad:
             rht_sign_mask=state.path.rht_sign_mask,
             local_pre=local_pre,
             fused_grouped_a=fused_grouped_a,
+            fused_grouped_out=fused_grouped_out,
         )
 
-    def run(self, x, norm, bank, experts, table, base, offset, mma_ready=None, dest=None, rng_state=None):
-        self.pack.run(x, norm, table, base, offset, rng_state=rng_state)
+    def run(self, x, norm, bank, experts, table, base, offset, mma_ready=None, dest=None, rng_state=None, *, grouped_a=None, group_ends=None):
+        self.pack.run(x, norm, table, base, offset, rng_state=rng_state, grouped_a=grouped_a, experts=experts, group_ends=group_ends)
         return self.multiply(bank, experts, mma_ready, dest)
 
     def multiply(self, bank, experts, mma_ready=None, dest=None, packed=None, route=()):
@@ -86,7 +88,18 @@ class BackwardWindow:
         self.tiles = tiles
         h, i, rows, device = state.h, state.i, tiles * 256, state.device
         peers = (state.topology.ep_size, state.max_tokens, state.k) if state.bounded_groups or state.window >= 64 else None
-        self.fc2 = WindowDgrad(state, tiles, i, h, torch.bfloat16, "fc2_b", "fc2_sfb", peers=peers, persistent=state.long_recv_overlap)
+        self.fc2 = WindowDgrad(
+            state,
+            tiles,
+            i,
+            h,
+            torch.bfloat16,
+            "fc2_b",
+            "fc2_sfb",
+            peers=peers,
+            persistent=state.long_recv_overlap,
+            fused_grouped_out=state.fused_grouped_out,
+        )
         self.recompute_fc1 = state.recompute_fc1
         field = 0 if self.recompute_fc1 else state.read_window.names.index("fc1_preact")
         activation = (state.path.gate_up_clamp, field, state.read_window.count) if i % 256 == 0 else None
@@ -104,6 +117,7 @@ class BackwardWindow:
             peer_store=peer_store,
             local_pre=self.recompute_fc1,
             fused_grouped_a=state.fused_recomp_grouped,
+            fused_grouped_out=state.fused_grouped_out,
         )
         self.activation = None
         if activation is None:
@@ -207,6 +221,9 @@ class BackwardWindow:
                     cuda.CUstream(reader.cuda_stream),
                     max_ctas=max_ctas,
                     rng_state=rng_state,
+                    grouped_a=state.grouped[1].a if state.fused_grouped_out else None,
+                    experts=experts[group * t : (group + 1) * t] if state.fused_grouped_out else None,
+                    group_ends=state.group_ends if state.fused_grouped_out else None,
                 )
             self.received[buffer].record(reader)
 
@@ -228,7 +245,17 @@ class BackwardWindow:
             main.wait_event(self.received[buffer])
             if self.packed is None:
                 da = self.fc2.run(
-                    self.dy[buffer], norm[path.dy_norm], banks[1], e, state.write_window.external, base, offset, self.mma_ready[buffer], rng_state=rng_state
+                    self.dy[buffer],
+                    norm[path.dy_norm],
+                    banks[1],
+                    e,
+                    state.write_window.external,
+                    base,
+                    offset,
+                    self.mma_ready[buffer],
+                    rng_state=rng_state,
+                    grouped_a=state.grouped[1].a if state.fused_grouped_out else None,
+                    group_ends=state.group_ends if state.fused_grouped_out else None,
                 )
             else:
                 da = self.fc2.multiply(banks[1], e, self.mma_ready[buffer], packed=self.packed[buffer], route=route)
@@ -288,13 +315,14 @@ class BackwardWindow:
                     offset,
                     self.dp[buffer],
                     rng_state=rng_state,
-                    recomp_experts=e if self.recompute_fc1 else None,
+                    recomp_experts=e if (self.recompute_fc1 or state.fused_grouped_out) else None,
                     recomp_alpha=state.recomp_alpha if self.recompute_fc1 else None,
                     recomp_fc1_norm=state.recomp_fc1_norm if self.recompute_fc1 else None,
                     a_norm=norm[path.a_wgrad_norm] if self.recompute_fc1 else None,
                     interleaved_pre=fc1_interleaved,
                     grouped_b=state.grouped[1].b if state.fused_recomp_grouped else None,
-                    group_ends=state.group_ends if state.fused_recomp_grouped else None,
+                    grouped_a=state.grouped[0].a if state.fused_grouped_out else None,
+                    group_ends=state.group_ends if (state.fused_recomp_grouped or state.fused_grouped_out) else None,
                 )
                 if self.notify is not None:
                     route = (*route, (self.dx_peers, slots_g, divisors[:1]))
@@ -315,6 +343,8 @@ class BackwardWindow:
                     offset,
                     dest=self.dx[buffer],
                     rng_state=rng_state,
+                    grouped_a=state.grouped[0].a if state.fused_grouped_out else None,
+                    group_ends=state.group_ends if state.fused_grouped_out else None,
                 )
             self.ready[buffer].record(main)
             writer.wait_event(self.ready[buffer])

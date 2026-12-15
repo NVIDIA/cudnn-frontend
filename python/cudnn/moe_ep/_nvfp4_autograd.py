@@ -299,7 +299,14 @@ class MoeEpNvfp4Function(torch.autograd.Function):
         op = ctx.op
         device = grad_output.device
         reqs = op._training_requirements
-        out = _alloc_bundle(reqs, MoeEpTrainingBackwardOutputs, device) if ctx.backward_out is None else ctx.backward_out
+        if ctx.backward_out is None:
+            # Inline WGrad runs directly into the plan's grouped operands; omit the 8 public WGrad buffers.
+            out = MoeEpTrainingBackwardOutputs(
+                grad_activation=torch.empty(reqs["grad_activation"][0], dtype=reqs["grad_activation"][2], device=device),
+                dprob=torch.empty(reqs["dprob"][0], dtype=reqs["dprob"][2], device=device),
+            )
+        else:
+            out = ctx.backward_out
 
         dy = grad_output.to(dtype=torch.bfloat16).contiguous()
         use_main_grad = ctx.w1_main_grad is not None and ctx.w2_main_grad is not None

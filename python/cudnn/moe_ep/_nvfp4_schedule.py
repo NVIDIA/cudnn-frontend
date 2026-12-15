@@ -161,24 +161,27 @@ class WindowBindings:
 
     def bind(self, bundle):
         for i, name in enumerate(self.names):
-            self.external[i].fill_(getattr(bundle, name).data_ptr())
+            tensor = getattr(bundle, name)
+            self.external[i].fill_(0 if tensor is None else tensor.data_ptr())
 
     @cute.kernel
     def copy_window(self, external, local, words, base, n):
         cta, field, _ = cute.arch.block_idx()
-        size = words[field]
-        count = size * n
-        big = cute.make_ptr(cutlass.Int64, external[field], cute.AddressSpace.gmem) + base[0] * size
-        small = cute.make_ptr(cutlass.Int64, local[field], cute.AddressSpace.gmem)
-        large_view = cute.make_tensor(big, cute.make_layout(count))
-        small_view = cute.make_tensor(small, cute.make_layout(count))
-        at = cutlass.Int64(cta) * 256 + cute.arch.thread_idx()[0]
-        while at < count:
-            if cutlass.const_expr(self.write):
-                large_view[at] = small_view[at]
-            else:
-                small_view[at] = large_view[at]
-            at += 256 * cute.arch.grid_dim()[0]
+        ext_addr = external[field]
+        if ext_addr != cutlass.Int64(0):
+            size = words[field]
+            count = size * n
+            big = cute.make_ptr(cutlass.Int64, ext_addr, cute.AddressSpace.gmem) + base[0] * size
+            small = cute.make_ptr(cutlass.Int64, local[field], cute.AddressSpace.gmem)
+            large_view = cute.make_tensor(big, cute.make_layout(count))
+            small_view = cute.make_tensor(small, cute.make_layout(count))
+            at = cutlass.Int64(cta) * 256 + cute.arch.thread_idx()[0]
+            while at < count:
+                if cutlass.const_expr(self.write):
+                    large_view[at] = small_view[at]
+                else:
+                    small_view[at] = large_view[at]
+                at += 256 * cute.arch.grid_dim()[0]
 
     copy_window.set_name_prefix("cudnn")
 
