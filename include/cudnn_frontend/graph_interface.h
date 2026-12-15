@@ -2930,41 +2930,32 @@ class Graph : public ICudnn, public INode {
             sub_nodes.begin(), sub_nodes.end(), [](auto const &node) { return node->is_single_row_sdpa_forward(); });
     }
 
-    // The target SM, else the current device's, without recording it as the target (a deviceless graph stays so).
-    int32_t
-    target_or_current_sm_() const {
-        if (context.get_sm_version() > 0) return context.get_sm_version();
-        int device = 0, major = 0, minor = 0;
-        if (detail::cuda_get_device(&device) != cudaSuccess ||
-            detail::cuda_device_get_attribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
-            detail::cuda_device_get_attribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
-            return -1;
-        }
-        return major * 10 + minor;
-    }
-
     // An SDPA decode graph marks the streamK decode config to refuse execute-time overrides, and declines it up
     // front when overrides are enabled (#3224).
     void
-    flag_declined_configs_() {
+    flag_streamk_decode_() {
         auto const decode = has_single_row_sdpa_forward_();
         plans.set_single_row_sdpa_forward(decode);
         plans.set_decline_streamk_decode(decode && context.get_override_shape_enabled());
     }
 
-    // On SM90 every backend plan for per-tensor FP8 SDPA with dropout either faults (TILE_N 3 writes shared memory out
-    // of bounds) or returns O without the dropout mask applied (TILE_N 2), and none raises. Measured on cuDNN 9.21
-    // through 9.30; no fixed version is known, so the decline has no upper bound yet.
+    // On SM90 no backend plan computes per-tensor FP8 SDPA with dropout correctly, and none raises: the forward faults
+    // (TILE_N 3 writes shared memory out of bounds) or returns O without the dropout mask (TILE_N 2), and the backward
+    // returns gradients off by the S / dP scale factors. Measured on cuDNN 9.21 through 9.30; no fixed version is
+    // known, so the decline has no upper bound yet.
     error_t
     check_sm90_fp8_dropout_() const {
         auto const fp8_dropout = std::any_of(
             sub_nodes.begin(), sub_nodes.end(), [](auto const &node) { return node->is_fp8_dropout_sdpa(); });
-        RETURN_CUDNN_FRONTEND_ERROR_IF(fp8_dropout && target_or_current_sm_() == 90,
-                                       error_code_t::GRAPH_NOT_SUPPORTED,
-                                       "cuDNN " + std::to_string(detail::get_backend_version()) +
-                                           ": per-tensor FP8 SDPA with dropout is not supported on SM90; the backend's "
-                                           "plans fault or ignore the dropout mask. Use FP16/BF16 SDPA for dropout, "
-                                           "or dropout probability 0.");
+        if (!fp8_dropout) return {error_code_t::OK, ""};
+        (void)context.populate_sm_version_from_device();
+        RETURN_CUDNN_FRONTEND_ERROR_IF(
+            context.get_sm_version() == 90,
+            error_code_t::GRAPH_NOT_SUPPORTED,
+            "cuDNN " + std::to_string(detail::get_backend_version()) +
+                ": per-tensor FP8 SDPA with dropout (forward and backward) is not supported on "
+                "SM90; the backend's plans fault or return wrong results. Use FP16/BF16 "
+                "SDPA for dropout, or dropout probability 0.");
         return {error_code_t::OK, ""};
     }
 
@@ -4445,7 +4436,7 @@ Graph::create_execution_plans(std::vector<HeurMode_t> const &mode) {
         CUDNN_FE_LOG_LABEL_ENDL("INFO: Extracting engine configs.");
 
         plans.set_tag(operation_graph->getTag());
-        flag_declined_configs_();
+        flag_streamk_decode_();
         plans.enqueue_engine_configs(op_graph_to_configs);
         if (!context.get_disable_cooperative()) {
             queued_without_disable_cooperative = true;
@@ -4486,7 +4477,7 @@ Graph::create_execution_plan(int64_t const engine_id, std::unordered_map<KnobTyp
 
     auto engine_config = make_shared_backend_pointer((cudnnBackendDescriptorType_t)CUDNN_BACKEND_ENGINECFG_DESCRIPTOR);
     CHECK_CUDNN_FRONTEND_ERROR(detail::create_engine_config(engine_config, engine, knob_choices));
-    flag_declined_configs_();
+    flag_streamk_decode_();
     plans.enqueue_engine_configs({engine_config});
     if (!context.get_disable_cooperative()) {
         queued_without_disable_cooperative = true;

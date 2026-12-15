@@ -497,7 +497,7 @@ class INode {
         return false;
     }
 
-    // A per-tensor FP8 SDPA with a nonzero dropout probability; Graph::create_execution_plans reads it.
+    // A per-tensor FP8 SDPA (forward or backward) with a nonzero dropout probability; Graph reads it to decline.
     virtual bool
     is_fp8_dropout_sdpa() const {
         return false;

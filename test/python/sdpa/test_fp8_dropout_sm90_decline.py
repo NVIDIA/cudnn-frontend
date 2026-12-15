@@ -1,10 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""SM90 per-tensor FP8 SDPA with dropout is declined before any backend plan runs.
+"""SM90 per-tensor FP8 SDPA with dropout, forward and backward, is declined before any backend plan runs.
 
-Every backend plan for it either faults (an illegal address that kills the process) or returns O without the dropout
-mask applied, so the graph must come back as a typed decline from plan creation and from an explicit engine pin.
+Every backend plan for it faults (an illegal address that kills the process) or returns wrong results, so the graph
+must come back as a typed decline from plan creation and from an explicit engine pin.
 Dropout probability 0 is not dropout and still builds and runs.
 """
 
@@ -78,6 +78,26 @@ def test_engine_pin_declines_fp8_dropout():
     g, _ = _graph({}, 0.125)
     with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="dropout"):
         g.create_execution_plan(9, {})
+        g.build_plans()
+
+
+def test_backward_declines_fp8_dropout():
+    g = cudnn.pygraph(io_data_type=DT.FP8_E4M3, intermediate_data_type=DT.FLOAT, compute_data_type=DT.FLOAT)
+    d = 128  # the SM90 FP8 backward needs head dim 128
+    dim, stride = (B, H, S, d), (S * H * d, d, H * d, 1)
+    q, k, v, o, dO = (g.tensor(name=n, dim=dim, stride=stride, data_type=DT.FP8_E4M3) for n in ("q", "k", "v", "o", "dO"))
+    stats = g.tensor(name="stats", dim=(B, H, S, 1), stride=(H * S, S, 1, 1), data_type=DT.FLOAT)
+    scalars = [g.tensor(name=f"s{i}", dim=(1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=DT.FLOAT) for i in range(12)]
+    seed, offset = (g.tensor(name=n, dim=(1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=DT.INT64) for n in ("seed", "offset"))
+    dq, dk, dv, *amaxes = g.sdpa_fp8_backward(q, k, v, o, dO, stats, *scalars, attn_scale=d**-0.5, dropout=(0.125, seed, offset))
+    for t in (dq, dk, dv):
+        t.set_output(True).set_dim(dim).set_stride(stride).set_data_type(DT.FP8_E4M3)
+    for t in amaxes:
+        t.set_output(True).set_dim((1, 1, 1, 1)).set_stride((1, 1, 1, 1)).set_data_type(DT.FLOAT)
+    g.validate()
+    g.build_operation_graph()
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="dropout"):
+        g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
         g.build_plans()
 
 

@@ -1265,7 +1265,7 @@ The current FP8 support is a subset of the options supported in FP16 and BF16 su
 - Head dimension must be a multiple of 16.
 - Masking support is limited compared to FP16/BF16; FP8 supports causal, padding and bias masks.
 - Requires explicit scale/descale tensors for all FP8 inputs and outputs.
-- **Known issue (cuDNN 9.21 through 9.30 and later until a fix is recorded; dropout, cc 9.0)**: no backend plan computes per-tensor FP8 SDPA forward with dropout correctly on SM90, and none raises. The engine 9 (or engine 2) plan at `TILE_N` 3, often the heuristics' first, writes shared memory out of bounds and the launch fails with an illegal address; the `TILE_N` 2 plan returns O without the dropout mask applied. The frontend declines these graphs with `GRAPH_NOT_SUPPORTED` in plan creation, in explicit engine pins and in `check_support`. Use FP16/BF16 SDPA for dropout on SM90, or dropout probability 0.
+- **Known issue (cuDNN 9.21 through 9.30 and later until a fix is recorded; dropout, cc 9.0)**: no backend plan computes per-tensor FP8 SDPA with dropout correctly on SM90, forward or backward, and none raises. In the forward, the engine 9 (or engine 2) plan at `TILE_N` 3, often the heuristics' first, writes shared memory out of bounds and the launch fails with an illegal address; the `TILE_N` 2 plan returns O without the dropout mask applied. The backward (engine 6) returns dQ / dK / dV off by the S and dP scale factors. The frontend declines these graphs with `GRAPH_NOT_SUPPORTED` in plan creation, in explicit engine pins and in `check_support`. Use FP16/BF16 SDPA for dropout on SM90, or dropout probability 0.
 
 #### Tensors
 
