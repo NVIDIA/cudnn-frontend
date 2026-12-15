@@ -20,7 +20,7 @@ draft pass   draft_pass  the rows a step hands over,    the drafter's own layer,
 
 Not in this file: geometry, tensor list and load (``model.py``, ``drafter.py``); which kernel serves a block
 (``configs.py``); what a pass refuses and what it leaves on the state (the classes of ``model.py`` and ``drafter.py``,
-which call these functions); the loop over steps, the recorded step, the checks and the report (the family's scripts and
+which call these functions); the loop over steps, the recorded step, the checks and the report (the program ``run.py`` and
 the helper layer this folder sits in).  A function of this file calls blocks and takes views (``draft`` also puts the
 proposals of its passes side by side): it reads nothing back from the device, branches on no tensor value, refuses
 nothing and names no kernel.  Widths in the comments are the published model's; ``rows`` = sequences x tokens per
