@@ -110,6 +110,11 @@ does not hold is printed as not known and ignored, so a new name for one of them
      second stored tensor, never a layout made inside a call) and a bf16 copy only where some plan of the run reads one,
      decided from the plans of every sequence count before the first load. A block whose form is missing is an error
      naming it.
+   - Row order: a block of a whole layer names the stored weights it is handed, by call site, each with its layout
+     (`stored_operands`). The other blocks of that weight then multiply on the row order the load kept, which a block
+     whose kernel names no weight row can (`any_row_order`); the rows it writes carry the order to their reader
+     (`weights.BandOrderRows`, `providers.attention_rows`). Two blocks that need two row orders of one weight are a
+     wrong table, named before the load.
    - Reference copies: where the load kept none, the checks make one per call (`weights.OnDemand`) from the stored form
      into the checkpoint's row order; the memory sentence states it and the checks print the cost. Only the reference
      session of the checks may make copies per call; any other session is refused the maker. The loader checksums every

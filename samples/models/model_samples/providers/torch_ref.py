@@ -36,7 +36,7 @@ from ..weights import (
     quantize_fp8_per_row,
     quantize_nvfp4,
 )
-from . import FP8_ROW, PYTORCH_CHAIN, PYTORCH_CHAIN_WITH_MULTIPLY, BlockBase, acc_dtype
+from . import FP8_ROW, PYTORCH_CHAIN, PYTORCH_CHAIN_WITH_MULTIPLY, BlockBase, acc_dtype, attention_rows
 
 BF16 = torch.bfloat16
 
@@ -130,12 +130,10 @@ def rotate(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tenso
 def attention_prepare(qkv: torch.Tensor, cache, position: int, p, eps: float, acc):
     """Split the in-projection's row into query, gate, key and value, norm query and key per head, rotate both, and insert key and
     value at ``position`` of the layer's cache (``cache.write``).  The row is ``[q | gate]`` per query head, then the keys, then
-    the values.  Returns ``(q [rows, heads, D] bf16, gate [rows, heads * D] bf16)``."""
-    rows, H, HK, D = qkv.shape[0], p.heads, p.kv_heads, p.head_dim
-    q_gate = qkv[:, : 2 * H * D].view(rows, H, 2 * D)
-    q, gate = q_gate[..., :D], q_gate[..., D:]
-    k = qkv[:, 2 * H * D : (2 * H + HK) * D].view(rows, HK, D)
-    v = qkv[:, (2 * H + HK) * D :].view(rows, HK, D)
+    the values -- or, written on codes a load kept in a provider's band order, in that order, which it carries
+    (``attention_rows``).  Returns ``(q [rows, heads, D] bf16, gate [rows, heads * D] bf16)``."""
+    rows, H, D = qkv.shape[0], p.heads, p.head_dim
+    q, gate, k, v = attention_rows(qkv, H, p.kv_heads, D)
     cos, sin = rope_cos_sin(position, p.rotary_dim, p.rope_theta, qkv.device)
     q = rotate(rms_norm(q.float(), p.q_norm, eps, acc), cos, sin)
     k = rotate(rms_norm(k.float(), p.k_norm, eps, acc), cos, sin)
@@ -197,11 +195,8 @@ def attention_prepare_rounded(qkv: torch.Tensor, cache, position: int, tokens: i
     and the value rows, in the step's row order, and the position and the tokens per sequence of the call."""
     from types import SimpleNamespace
 
-    rows, H, HK, D = qkv.shape[0], p.heads, p.kv_heads, p.head_dim
-    q_gate = qkv[:, : 2 * H * D].view(rows, H, 2 * D)
-    q, gate = q_gate[..., :D], q_gate[..., D:]
-    k = qkv[:, 2 * H * D : (2 * H + HK) * D].view(rows, HK, D)
-    v = qkv[:, (2 * H + HK) * D :].view(rows, HK, D)
+    rows, H, D = qkv.shape[0], p.heads, p.head_dim
+    q, gate, k, v = attention_rows(qkv, H, p.kv_heads, D)
     pairs = [rope_cos_sin(position + token, p.rotary_dim, p.rope_theta, qkv.device) for token in range(tokens)]
     cos = torch.stack([pair[0] for pair in pairs]).repeat(rows // tokens, 1)[:, None]  # row (sequence, token): the position of its token
     sin = torch.stack([pair[1] for pair in pairs]).repeat(rows // tokens, 1)[:, None]

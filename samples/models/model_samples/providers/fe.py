@@ -151,8 +151,19 @@ import re
 
 from ..census import Facts, Kernel, RecordingOnly
 from ..state import PagedKvCache, RecurrentSlots, TokenSlots
-from ..weights import BLOCK, TILE_COLUMNS, TILE_ROWS, BlockScaledTensor, InterleavedBlockScaledTensor, ScaledTensor, TiledBlockScaledTensor, tile_scales
-from . import BlockBase, GdnParams, split_qkvz
+from ..weights import (
+    BLOCK,
+    TILE_COLUMNS,
+    TILE_ROWS,
+    BandOrderRows,
+    BandOrderWeight,
+    BlockScaledTensor,
+    InterleavedBlockScaledTensor,
+    ScaledTensor,
+    TiledBlockScaledTensor,
+    tile_scales,
+)
+from . import BlockBase, GdnParams, attention_rows, split_qkvz
 
 #: the files of the package this adapter runs, relative to the ``cudnn`` package: the source hash of ``check_environment``.
 #: The list is closed under one rule, to its fixed point: a module under ``frost/``, ``_torch_stream.py`` or ``_cutlass_*``
@@ -768,6 +779,45 @@ class GdnVerifyFusedBlock(EntryBlock):
         return ScaledTensor(out.view(torch.uint8).view(rows, -1), params.out_scale_value)
 
 
+def attention_block_geometry(model):
+    """The geometry ``cudnn.GatedAttentionBlockFwd`` is declared with for an attention layer of ``model``: its widths, the
+    rotary width, and the causal mask of a chunk that attends to the positions its sequence already holds."""
+    from cudnn.gated_attention_block import GatedAttentionBlockGeometry
+
+    g = model.geometry
+    return GatedAttentionBlockGeometry(
+        d_model=g.hidden, h_q=g.attn_heads, h_kv=g.attn_kv_heads, d_head=g.attn_head_dim, rope_dim=g.rotary_dim, causal_bottom_right=True
+    )
+
+
+def attention_band_order(merged, model) -> BandOrderWeight:
+    """The merged stored in-projection of an attention layer of ``model`` -- 8-bit codes with their one scale, ``[q | gate]``
+    per query head, then the keys, then the values -- in the band order ``cudnn.GatedAttentionBlockFwd`` multiplies on:
+    the queries of every head, the gates, the keys, the values.  Built once per weight, at load, by the block's own
+    helper (``cudnn.gated_attention_block.qkvg_from_vllm``: a permutation of the rows of code bytes, under the same
+    scale); nothing of a call lays a weight out.  The result states its way back to the checkpoint's order
+    (``BandOrderWeight.back``), which the load holds it to byte for byte before it keeps it."""
+    import torch
+    from cudnn.gated_attention_block import qkvg_from_vllm
+
+    if not isinstance(merged, ScaledTensor) or isinstance(merged.scale, torch.Tensor):
+        has = "one scale per weight row" if isinstance(merged, ScaledTensor) else type(merged).__name__
+        raise ValueError(f"cudnn.GatedAttentionBlockFwd multiplies on the merged 8-bit in-projection with its one scale; this weight has {has}")
+    g, device = model.geometry, merged.codes.device
+    H, HK, D = g.attn_heads, g.attn_kv_heads, g.attn_head_dim
+    unused = torch.zeros(D, dtype=torch.bfloat16, device=device)  # the helper also forms the two norm weights; the adapter makes its own, per layer
+    banded, _, _ = qkvg_from_vllm(merged.codes.view(torch.float8_e4m3fn), unused, unused, attention_block_geometry(model))
+    row = torch.arange(2 * H * D, dtype=torch.int64, device=device)
+    head, within = row // (2 * D), row % (2 * D)
+    back = torch.cat(
+        [
+            torch.where(within < D, head * D + within, H * D + head * D + within - D),  # a query row; a gate row
+            torch.arange(2 * H * D, 2 * (H + HK) * D, dtype=torch.int64, device=device),  # the keys and the values stay where they are
+        ]
+    )
+    return BandOrderWeight(banded.contiguous().view(torch.uint8), merged.scale, back)
+
+
 class AttentionPrepareDecodeBlock(EntryBlock):
     """``cudnn.AttentionPrepareDecode``: per row of a step ``q_out = rot(n(q, q_weight))``, the gate rows copied, and ``rot(n(k,
     k_weight))`` and the value row written into the two halves of the cache's pool at the row's slot -- ``n`` the RMSNorm of
@@ -842,21 +892,21 @@ class AttentionPrepareDecodeBlock(EntryBlock):
 
     def _operands(self, qkv, q_weight, k_weight, cos_sin, positions, k_pool, v_pool, slots) -> tuple:
         """The entry's operands for the rows ``qkv`` ``[rows, 2 heads x D + 2 key / value heads x D]`` of an in-projection --
-        per query head its row and its gate row side by side, then the key rows, then the value rows: four VIEWS of
-        them, nothing copied -- and the outputs of this call, which are its own: never the entry's pair, which its next
-        call of that row count overwrites.  A row of one position row is handed the first of the table's three."""
+        per query head its row and its gate row side by side, then the key rows, then the value rows, or the four bands
+        one after another where the rows say so (``attention_rows``): four VIEWS of them either way, nothing copied,
+        and the entry takes their strides per launch -- and the outputs of this call, which are its own: never the
+        entry's pair, which its next call of that row count overwrites.  A row of one position row is handed the first
+        of the table's three."""
         import torch
 
         g = self.model.geometry
-        rows, H, HK, D = int(qkv.shape[0]), g.attn_heads, g.attn_kv_heads, g.attn_head_dim
-        pairs = qkv[:, : 2 * H * D].view(rows, H, 2 * D)
-        k = qkv[:, 2 * H * D : (2 * H + HK) * D].view(rows, HK, D)
-        v = qkv[:, (2 * H + HK) * D :].view(rows, HK, D)
+        rows, H, D = int(qkv.shape[0]), g.attn_heads, g.attn_head_dim
+        q, gate, k, v = attention_rows(qkv, H, g.attn_kv_heads, D)
         if dict(self.row.form)["POSITIONS"] != "3d":
             positions = positions[0]
         q_out = torch.empty((rows, H, D), dtype=torch.bfloat16, device=qkv.device)
         gate_out = torch.empty((rows, H, D), dtype=torch.bfloat16, device=qkv.device)
-        return (pairs[..., :D], pairs[..., D:], k, v, q_weight, k_weight, cos_sin, positions, k_pool, v_pool, slots, q_out, gate_out)
+        return (q, gate, k, v, q_weight, k_weight, cos_sin, positions, k_pool, v_pool, slots, q_out, gate_out)
 
     def _scratch(self, sequences: int, tokens: int):
         """``(entry, operands)`` on scratch tensors of the run's row count: rows of zeros, a pool of ONE page, the table of one
@@ -1361,12 +1411,15 @@ class RowQuantizeFp4DecodeBlock(EntryBlock):
 class Fp8ProjectionDecodeBlock(EntryBlock):
     """``cudnn.Fp8ProjectionDecode``: ``out[t, n] = bf16(scale * sum_k activation[t, k] * weight[n, k])`` on the 8-bit codes
     of both operands, fp32 accumulation in a fixed order; one launch per call, from the entry instance of the call's site
-    (one per weight shape), in the form the row names."""
+    (one per weight shape), in the form the row names.  An output column is the product with one weight row, wherever that
+    row stands: the block multiplies on the codes in the row order the load kept, and rows written on a provider's band
+    order carry it to their reader (``weights.BandOrderRows``)."""
 
     name = "Fp8ProjectionDecode"
     what = "the FP8 projection decode step at these weight shapes"
     kernels = (Kernel("fp8_projection", "cuDNN FE", "exact", launches=1, shape="entry"),)  # one launch per call of the block
     stored_weights = True  # the weight is multiplied on its stored 8-bit codes: the loader keeps them for this block
+    any_row_order = True  # ... in the row order the load kept them: nothing of the kernel names a weight row
     _scales = None  # (activation scale, weight scale, device) -> the one-element fp32 tensor the kernel reads: built once per pair
     _site = ""  # of the last call
 
@@ -1518,7 +1571,12 @@ class Fp8ProjectionDecodeBlock(EntryBlock):
             entry(stored.codes.view(torch.float8_e4m3fn), qx.codes.view(torch.float8_e4m3fn), scale, out)
         except NotImplementedError as error:
             raise RuntimeError(f"cudnn.Fp8ProjectionDecode declined the operands of this step: {error}") from error
-        return out
+        return stored.written(out) if isinstance(stored, BandOrderWeight) else out  # the rows say whose order their columns stand in
+
+    def compared(self, out):
+        """The rows with their columns in the checkpoint's order -- the order of the reference's rows, a multiply over the
+        bf16 copy: the rows themselves, unless they were written on codes in a provider's band order."""
+        return out.row_major() if isinstance(out, BandOrderRows) else out
 
 
 class SwigluFp4DecodeBlock(EntryBlock):

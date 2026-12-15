@@ -675,6 +675,9 @@ class Session:
             sites = tuple(dict.fromkeys(site for sites in by_plan for site in sites if site))  # the call sites some plan tells apart
             at = [site for site in sites or ("",) if held(reads[""] if "" in reads else reads.get(site, False) for reads in by_plan)]
             named += [name] if len(at) == len(sites or ("",)) else [blocks.scoped(name, site) for site in at]
+        if not every:  # what a block of a whole layer multiplies on of other blocks' weights (``Block.stored_operands``): kept, beside their copies
+            asked = dict.fromkeys(name for plan in plans for _, _, _, _, block in plan.parts() for name in getattr(block, "stored_operands", {}))
+            named += [name for name in asked if name not in named and name.split(" at ")[0] not in named]
         return tuple(named)
 
     def stored_weights(self, own: bool = False) -> tuple:
@@ -698,21 +701,46 @@ class Session:
         A load keeps ONE stored form of a weight, so two plans of a run that multiply on it in two row orders are a
         ``ValueError``, a wrong table: two providers' own layouts, and as much a provider's own layout in one plan beside
         the checkpoint's row order in another (a block that says ``stored_weights`` and names no layout).  A plan whose
-        block reads the bf16 copy is no reader of the stored form and asks for nothing here."""
+        block reads the bf16 copy is no reader of the stored form and asks for nothing here.
+
+        A block of a whole layer names the layouts of the weights it is handed, by call site (``Block.stored_operands``):
+        the answer holds them under those names (``<block> at <call site>``).  The block of that name in another plan
+        of the run then multiplies on that layout too, which it can where its kernel names no weight row
+        (``Block.any_row_order``); one that multiplies on the checkpoint's row order alone, or on a layout of its own,
+        is the same wrong table."""
         layouts, owners = {}, {}
-        for plan in self._plans():
-            for _, name, _, _, block in plan.parts():  # of every call site, for a block whose calls several rows serve
-                if not getattr(block, "stored_weights", False):
+        parts = [part for plan in self._plans() for part in plan.parts()]  # of every call site, for a block whose calls several rows serve
+        for _, name, _, _, block in parts:
+            if not getattr(block, "stored_weights", False):
+                continue
+            layout = getattr(block, "stored_layout", None)
+            owner = CHECKPOINT_ORDER if layout is None else type(block)  # whose row order this plan multiplies on
+            if owners.setdefault(name, owner) is not owner:
+                orders = ", ".join(each if isinstance(each, str) else each.__name__ for each in (owners[name], owner))
+                raise ValueError(
+                    f"the provider table is wrong: two plans of this run multiply on two layouts of the stored weight of {name} ({orders}); a load keeps one"
+                )
+            if layout is not None:
+                layouts.setdefault(name, layout)
+        for _, _, _, _, block in parts:  # the layouts a block of a whole layer names for its operands, by call site
+            for weight, layout in getattr(block, "stored_operands", {}).items():
+                if layout is None:
                     continue
-                layout = getattr(block, "stored_layout", None)
-                owner = CHECKPOINT_ORDER if layout is None else type(block)  # whose row order this plan multiplies on
-                if owners.setdefault(name, owner) is not owner:
-                    orders = ", ".join(each if isinstance(each, str) else each.__name__ for each in (owners[name], owner))
+                name, site = weight.split(" at ")
+                fixed = [  # the blocks of that name, at that site or at every one, that cannot multiply on another block's row order
+                    other
+                    for _, other_name, other_site, _, other in parts
+                    if other_name == name
+                    and other_site in ("", site)
+                    and getattr(other, "stored_weights", False)
+                    and not getattr(other, "any_row_order", False)
+                ]
+                if name in layouts or fixed:
+                    orders = ", ".join(dict.fromkeys(type(each).__name__ for each in (block, *fixed)))
                     raise ValueError(
-                        f"the provider table is wrong: two plans of this run multiply on two layouts of the stored weight of {name} ({orders}); a load keeps one"
+                        f"the provider table is wrong: two plans of this run multiply on two layouts of the stored weight of {weight} ({orders}); a load keeps one"
                     )
-                if layout is not None:
-                    layouts.setdefault(name, layout)
+                layouts.setdefault(weight, layout)
         return layouts
 
     def cache_page(self) -> Optional[int]:
@@ -804,6 +832,15 @@ class Session:
             if on_stored and (getattr(block, "stored_layout", None) is not None) != (name in laid_out):
                 wants, has = ("the checkpoint's row order", "a provider's own") if name in laid_out else ("its own row order", "the checkpoint's")
                 raise ValueError(f"{block.entry} multiplies on the stored weight of {name} in {wants}, and the load kept it in {has}: {other}")
+            fixed = on_stored and not getattr(block, "any_row_order", False)  # a block that multiplies on one row order, and reads it here
+            if fixed and any(each == blocks.scoped(name, site) if site else each.startswith(name + " at ") for each in laid_out):
+                raise ValueError(f"{block.entry} multiplies on the stored weight of {label} in one row order, and the load kept it in another block's: {other}")
+            for weight, layout in getattr(block, "stored_operands", {}).items():  # what a block of a whole layer is handed of other blocks' weights
+                if weight not in kept and weight.split(" at ")[0] not in kept:
+                    raise ValueError(f"{block.entry} multiplies on the stored format of the weight of {weight}, and the load kept none: {other}")
+                if (layout is not None) != (weight in laid_out):
+                    wants, has = ("the checkpoint's row order", "a provider's own") if weight in laid_out else ("its own row order", "the checkpoint's")
+                    raise ValueError(f"{block.entry} multiplies on the stored weight of {weight} in {wants}, and the load kept it in {has}: {other}")
             partly = not site and any(kept_alone.startswith(name + " at ") for kept_alone in uncopied)  # some call sites of this block
             if not on_stored and (names(uncopied, name, site) or partly) and self.on_demand is None:
                 raise ValueError(f"{block.entry} reads a bf16 copy of the weight of {label}, and the load kept its stored format alone: {other}")
