@@ -312,9 +312,17 @@ def _sm100_thd_split(row: str, facts) -> bool:
 
 
 def _sm100_thd_unpacked(row: str, facts) -> bool:
-    """A nonpaged THD GQA graph whose group the SM100 row cannot pack (the group shares no factor with its 128-row tile). Packed
-    multi-Q leads its class at every length, while unpacked multi-Q depends on the live lengths, which a declared envelope hides."""
-    return row == "sdpa_fwd_prefill_sm100" and facts.thd and not facts.has_paged_kv and _row_pack_group(row, facts) == 1
+    """A nonpaged THD GQA graph whose first FROST candidate on the SM100 row does not pack the group. Packed multi-Q leads its
+    class at every length, while unpacked plans depend on the live lengths, which a declared envelope hides. The class reads
+    the row's own first candidate, so it cannot disagree with the plan the entry promotes."""
+    if row != "sdpa_fwd_prefill_sm100" or not facts.thd or facts.has_paged_kv:
+        return False
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.fwd import heuristics
+
+    offered = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()
+    plans = heuristics.recommend("A", facts, offered)
+    return not plans or getattr(plans[0].knobs, "pack_gqa", None) is not True
 
 
 def _sm107_paged_mha_split(row: str, facts) -> bool:
@@ -1955,8 +1963,9 @@ TABLE: Dict[Tuple, Entry] = {
         "le", 7.377, "sm80_dense_d128_split_key_v2_20261122", "tiles"
     ),
     # study s21_thd_gqa_packed_20261215 (GB200 cuDNN 9.24 / 9.29, B200 1000 W 9.24 / 9.30, B300 SXM6 1100 W 9.30): nonpaged THD
-    # mask-free GQA whose group the row packs leads with packed multi-Q at every length, exact or under a declared envelope.
-    # Groups it cannot pack key `gqa_unpacked` and keep the backend.
+    # mask-free GQA whose first FROST candidate packs leads at every length, exact or under a declared envelope. Graphs whose first
+    # candidate runs unpacked key `gqa_unpacked` and keep the backend. A declared envelope of at most 128 query rows keys
+    # `prefill_short_q`, which this study did not time.
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "prefill", "thd", "none", False, "gqa", False): Entry(
         "always", None, "s21_thd_gqa_packed_20261215"
     ),
