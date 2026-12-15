@@ -647,9 +647,15 @@ class Nvfp4Training:
             raise ValueError("supply both master gradient buffers")
         if accumulate_wgrad and dw1 is None:
             raise ValueError("accumulate_wgrad=True requires dw1 and dw2")
+        for rng_name, rng_val in (("rng_seed", rng_seed), ("rng_offset", rng_offset)):
+            if isinstance(rng_val, bool) or not isinstance(rng_val, int) or not (0 <= rng_val <= 0x7FFFFFFF):
+                raise ValueError(f"{rng_name} must be an integer in [0, 2**31 - 1]; got {rng_val!r}")
         saved = self.validate_bundle(record, MoeEpTrainingForwardOutputs, retained=True)
         writable = self.validate_bundle(out, MoeEpTrainingBackwardOutputs, inline_wgrad=dw1 is not None)
         inline_only = out.fc1_b is None
+        capturing = torch.cuda.is_current_stream_capturing()
+        if inline_only and not self.fused_grouped_out and self._inline_fallback_wgrad is None and capturing:
+            raise RuntimeError("warm up minimal inline-WGrad backward once before CUDA Graph capture on scalar-fallback shapes")
         weight_tensors = self.check_weight(weights, True)
         w1_norm_t = isinstance(weights.w1_norm, torch.Tensor)
         w2_norm_t = isinstance(weights.w2_norm, torch.Tensor)
@@ -657,6 +663,8 @@ class Nvfp4Training:
         divisor2 = None if w2_norm_t else positive_fp32(self.path.dy_norm * weights.w2_norm, "FC2 dgrad divisor")
         if self.recompute_fc1 and forward_weights is None:
             raise ValueError("recompute_fc1=True requires forward_weights to be passed to training_backward")
+        if dw1 is not None:
+            self.check_gradients(dw1, dw2)
         out_targets = dict(writable)
         if dw1 is not None:
             out_targets["dw1"] = dw1
@@ -677,24 +685,18 @@ class Nvfp4Training:
         if self.recompute_fc1:
             fw_tensors = self.check_weight(forward_weights, False)
             validate_readonly_against_outputs(dict(fw_tensors, fc31_alpha=forward_weights.fc31_alpha), out_targets)
-        if dw1 is not None:
-            self.check_gradients(dw1, dw2)
-            if accumulate_wgrad:
-                for g_op in self.grouped:
-                    g_op.prepare_accumulate()
+        if dw1 is not None and accumulate_wgrad:
+            for g_op in self.grouped:
+                g_op.prepare_accumulate()
         if record.route_slots.numel() < self.rows:
             torch.le(record.expert_offsets[-1], record.route_slots.numel(), out=self.more_tiles)
             torch._assert_async(self.more_tiles, "NVFP4 expert offsets exceed retained record capacity")
         if self.path.stochastic_rounding:
-            for rng_name, rng_val in (("rng_seed", rng_seed), ("rng_offset", rng_offset)):
-                if isinstance(rng_val, bool) or not isinstance(rng_val, int) or not (0 <= rng_val <= 0x7FFFFFFF):
-                    raise ValueError(f"{rng_name} must be an integer in [0, 2**31 - 1]; got {rng_val!r}")
             self.rng_state[0].fill_(rng_seed)
             self.rng_state[1].fill_(rng_offset)
         main = torch.cuda.current_stream()
         worker = self.weight_stream if overlap else main
         exchange = self.exchange
-        capturing = torch.cuda.is_current_stream_capturing()
         bank2 = self.gemms[TILE, self.i, self.h].bind_dgrad(weights.w2_transpose, fixed_address=not capturing)
         bank1 = self.gemms[TILE, self.h, 2 * self.i].bind_dgrad(weights.w1_transpose, fixed_address=not capturing)
         banks = bank1, bank2
@@ -716,8 +718,6 @@ class Nvfp4Training:
             # Reuse a single plan-owned fallback WGrad scratch bundle on small/non-256-aligned shapes
             # so minimal inline-WGrad bundles perform zero per-execute allocations after first use.
             if self._inline_fallback_wgrad is None:
-                if capturing:
-                    raise RuntimeError("warm up minimal inline-WGrad backward once before CUDA Graph capture on scalar-fallback shapes")
                 self._inline_fallback_wgrad = {
                     name: torch.empty(self.requirements[name][0], dtype=self.requirements[name][2], device=self.device) for name in _WGRAD_OUT_FIELDS
                 }
@@ -922,8 +922,7 @@ class Nvfp4Training:
         exchange.writer = main
         exchange.reader = main
 
-    @torch.no_grad()
-    def wgrad(self, bundle, dw1, dw2, *, accumulate: bool = False):
+    def validate_wgrad_operands(self, bundle) -> dict[str, torch.Tensor]:
         if not isinstance(bundle, MoeEpTrainingWgradOperands):
             raise TypeError("expected MoeEpTrainingWgradOperands")
         if bundle.encoding_norms != self.encoding_norms:
@@ -931,8 +930,13 @@ class Nvfp4Training:
         tensors = {f.name: getattr(bundle, f.name) for f in fields(bundle) if f.name != "encoding_norms"}
         req = {name: self.requirements[{"fc1_a": "fc1_wgrad_a", "fc1_sfa": "fc1_wgrad_sfa"}.get(name, name)] for name in tensors}
         _validate_named_buffers(tensors, req, device=self.device)
-        validate_training_non_aliasing(dict(tensors, dw1=dw1, dw2=dw2))
+        return tensors
+
+    @torch.no_grad()
+    def wgrad(self, bundle, dw1, dw2, *, accumulate: bool = False):
+        tensors = self.validate_wgrad_operands(bundle)
         self.check_gradients(dw1, dw2)
+        validate_training_non_aliasing(dict(tensors, dw1=dw1, dw2=dw2))
         if accumulate:
             for g_op in self.grouped:
                 g_op.prepare_accumulate()
@@ -953,7 +957,9 @@ class Nvfp4Training:
 
     def check_gradients(self, dw1, dw2):
         e = self.topology.experts_per_rank
-        for weight, shape in ((dw1, (e, 2 * self.i, self.h)), (dw2, (e, self.h, self.i))):
+        for name, weight, shape in (("dw1", dw1, (e, 2 * self.i, self.h)), ("dw2", dw2, (e, self.h, self.i))):
+            if not isinstance(weight, torch.Tensor):
+                raise TypeError(f"{name} must be a torch.Tensor, got {type(weight).__name__}")
             if weight.shape != shape or weight.dtype != torch.float32 or weight.device != self.device or not weight.is_contiguous():
                 raise ValueError(f"expected contiguous FP32 weight gradient of shape {shape} on {self.device}")
             if weight.is_neg():

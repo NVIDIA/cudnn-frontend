@@ -116,6 +116,15 @@ class MoeEpDataPathConfig:
         recompute_fc1: Omit saved FC1 preactivations and post-SwiGLU activations from the
             forward record to reduce saved-activation memory (requires
             ``nvfp4_fused_forward=True``).
+        dy_norm: Positive finite FP32 global scale for ``dY`` quantization in NVFP4 backward.
+        dgu_norm: Positive finite FP32 global scale for ``dGU`` quantization in NVFP4 backward.
+        x_wgrad_norm: Positive finite FP32 global scale for repacked ``X`` WGrad operands.
+        a_wgrad_norm: Positive finite FP32 global scale for repacked ``A`` WGrad operands.
+        stochastic_rounding: Enable hardware Philox4x32-7 stochastic rounding on NVFP4
+            backward gradients (default ``False``).
+        rht_wgrad: Enable 16-point Random Hadamard Transform on NVFP4 WGrad operands
+            (default ``False``).
+        rht_sign_mask: 16-bit sign mask for ``rht_wgrad=True`` (default ``0xB4D2``).
     """
 
     output_format: MoeFormat = MoeFormat.BF16

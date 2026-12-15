@@ -937,24 +937,30 @@ scale execution weights.
 
 ### NVFP4 MegaMoE training contract (SM100 family)
 
-When `MoeEpDataPathConfig(compute_format=MoeFormat.NVFP4, nvfp4_fused_forward=True, fc1_weight_layout=MoeEpFc1WeightLayout.GATE_THEN_UP, ...)`
+When `MoeEpDataPathConfig(compute_format=MoeFormat.NVFP4, fc1_weight_layout=MoeEpFc1WeightLayout.GATE_THEN_UP, ...)`
 is prepared via `prepare_training(device=...)` on an SM100-family GPU (compute
 capability `10.x`, with CuTe DSL compiler ≥ CUDA 13.4 on SM107):
 
-- **Inputs**: `activation` must be a BF16 `torch.Tensor` of shape `(T, H)` with
-  `H` and `I` divisible by 128, `top_k <= 16`, and `experts_per_rank <= 256`
-  (misaligned contiguous views are safely staged); `topk_idx` is contiguous
-  `int32` `(T, K)` and `topk_weights` is contiguous `float32` `(T, K)`.
-- **Forward weight packs**: accepts either `MoeEpNvfp4FusedForwardWeights`
-  (TRT-native 16-row gate/up interleaved payload with SM100 `F8_128x4` swizzled
-  scales, constructed via `from_master_2d`, `from_logical`, or `from_trtllm`) or
-  logical K-packed (`axis=2`) `MoeEpNvfp4ForwardWeights` (`fc1` `[E_local, 2I, H]`,
-  `fc2` `[E_local, H, I]`, `MoeFormat.NVFP4`), colocated on the prepared device.
-- **Forward output bundle**: `prepare_training()` returns contracts for
-  `output`, `fc1_a`, `fc1_sfa`, `route_slots`, `valid_route_counts`,
+- **Forward paths & geometry**:
+  - `nvfp4_fused_forward=True` (recommended): uses the fused TRT-derived Blackwell
+    MegaMoE forward requiring `H` and `I` divisible by 128, `top_k <= 16`, and
+    `experts_per_rank <= 256`; accepts either `MoeEpNvfp4FusedForwardWeights`
+    (TRT-native 16-row gate/up interleaved payload with `F8_128x4` scales via
+    `from_master_2d`, `from_logical`, or `from_trtllm`) or logical K-packed
+    `MoeEpNvfp4ForwardWeights`.
+  - `nvfp4_fused_forward=False`: uses the unfused NVFP4 forward requiring `H` and
+    `I` divisible by 32 and logical `MoeEpNvfp4ForwardWeights` (allocating full
+    routed-capacity `fc1_a`/`fc1_sfa`).
+- **Inputs**: `activation` and `grad_output` must be BF16 `torch.Tensor` of shape
+  `(T, H)` (misaligned contiguous views are safely staged); `topk_idx` is
+  contiguous `int32` `(T, K)` and `topk_weights` is contiguous `float32` `(T, K)`.
+- **Forward output bundle & compaction**: `prepare_training()` returns contracts
+  for `output`, `fc1_a`, `fc1_sfa`, `route_slots`, `valid_route_counts`,
   `expert_offsets`, and `activation_norms`, plus `fc1_preact`, `saved_a`, and
-  `saved_sfa` when `recompute_fc1=False`. When `recompute_fc1=True`, those three
-  buffers are omitted from requirements and must be `None` in `out`.
+  `saved_sfa` when `recompute_fc1=False`. `compact_training_record(record)` trims
+  a live NVFP4 forward record to its active routed tiles (at least 1 tile / 256
+  rows); it performs a D2H sync on `expert_offsets[-1]`, raises `RuntimeError`
+  during CUDA Graph capture, and raises `ValueError` on MXFP8 instances.
 - **FC1 ring & recomputation**: `fc1_ring_slots=None` (the default) automatically
   enables the bounded FC1 ring (`max(32, min_ring + 8)` token blocks) whenever
   `nvfp4_fused_forward=True`, `fc1_ring_overlap=True`, and the ring shrinks the
@@ -967,32 +973,40 @@ capability `10.x`, with CuTe DSL compiler ≥ CUDA 13.4 on SM107):
   required forward bundle (supplying non-`None` tensors raises `ValueError`),
   and `training_backward()` requires `forward_weights` to recompute FC1
   preactivations on the fly.
-- **Backward & autograd (`training_backward` / `nvfp4_moe_ep_apply`)**:
-  `grad_output` must be a BF16 `(T, H)` tensor; `weights` is a
-  `MoeEpNvfp4BackwardWeights` pack containing K-packed transposed weights
-  `w1_transpose` `[E_local, H, 2I]` and `w2_transpose` `[E_local, I, H]` plus
-  positive FP32 scalar or 1-element CUDA tensor norms `w1_norm` / `w2_norm`
-  (disjoint from writable outputs). Optional `stochastic_rounding=True`
-  accepts integer `rng_seed` and `rng_offset` in `[0, 2**31 - 1]`, and
-  `rht_wgrad=True` applies the 16-point Random Hadamard Transform on WGrad
-  operands. When WGrad runs inline (`dw1` and `dw2` supplied), `out` may omit
-  all eight WGrad operand buffers (`MoeEpTrainingBackwardOutputs(grad_activation=..., dprob=...)`),
+- **Backward, inline WGrad, & autograd (`training_backward` / `nvfp4_moe_ep_apply`)**:
+  `weights` is a `MoeEpNvfp4BackwardWeights` pack containing K-packed transposed
+  weights `w1_transpose` `[E_local, H, 2I]` and `w2_transpose` `[E_local, I, H]`
+  plus positive FP32 scalar or 1-element CUDA tensor norms `w1_norm` / `w2_norm`
+  (disjoint from writable outputs). Global backward quantization scales are
+  configured via `dy_norm`, `dgu_norm`, `x_wgrad_norm`, and `a_wgrad_norm`;
+  `stochastic_rounding=True` accepts integer `rng_seed` and `rng_offset` in
+  `[0, 2**31 - 1]`, and `rht_wgrad=True` applies the 16-point Random Hadamard
+  Transform (`rht_sign_mask`, default `0xB4D2`) on WGrad operands. When WGrad runs
+  inline (`dw1` and `dw2` supplied), `out` may omit all eight WGrad operand
+  buffers (`MoeEpTrainingBackwardOutputs(grad_activation=..., dprob=...)`),
   writing K-grouped operands directly into the plan workspace and returning
   `operands=None` (used automatically by `nvfp4_moe_ep_apply` when
-  `backward_out=None`). In `nvfp4_moe_ep_apply`, either supply both `forward_weights` and
+  `backward_out=None`; on scalar-fallback shapes where `fused_grouped_out=False`,
+  warm up minimal inline backward once before CUDA Graph capture). In
+  `nvfp4_moe_ep_apply`, either supply both `forward_weights` and
   `backward_weights` together or omit both to auto-quantize master weights via
-  2D 16x16 block scaling; when supplying a reusable `forward_record`, its
-  underlying tensor storage must not be shared across overlapping unfinished
-  microbatches (including shallow dataclass copies) or overwritten before a
-  retained graph replays.
+  2D 16x16 block scaling; `grad_output` is cast to contiguous BF16 and returned
+  gradients are cast back to input dtypes; passing `w1_main_grad`/`w2_main_grad`
+  writes gradients directly into FP32 main-grad buffers (returning `None` for
+  weight grads) and is required for `accumulate_wgrad=True`; reusable
+  `forward_record` storage is lease-checked against overlapping unfinished
+  microbatches (including shallow dataclass copies) and post-overwrite
+  retained-graph replay.
 - **Deferred / scheduled WGrad (`training_wgrad`)**: accepts either
-  `out=MoeEpTrainingWgradOutputs(fc1, fc2)` (each contiguous in
-  `GEMM_ROW_MAJOR` `(E_local, H, 2I)` / `(E_local, I, H)` or transposed
-  `WEIGHT_ROW_MAJOR` views) OR direct contiguous FP32 master-layout buffers
-  `dw1` `(E_local, 2I, H)` and `dw2` `(E_local, H, I)` — never both. In-place
-  TMA accumulation is controlled via `accumulate=True` (or NVFP4 alias
-  `accumulate_wgrad=True`); NVFP4-only arguments (`dw1`, `dw2`,
-  `accumulate_wgrad`) are rejected on MXFP8 instances.
+  `out=MoeEpTrainingWgradOutputs(fc1, fc2)` (returning `out`; each contiguous in
+  `GEMM_ROW_MAJOR` `(E_local, H, 2I)` / `(E_local, I, H)` or zero-copy transposed
+  `WEIGHT_ROW_MAJOR` views) OR direct contiguous 16-byte-aligned non-negative-view
+  FP32 master-layout buffers `dw1` `(E_local, 2I, H)` and `dw2` `(E_local, H, I)`
+  (returning `None`) — never both. In-place TMA accumulation is controlled via
+  `accumulate=True` (or NVFP4 alias `accumulate_wgrad=True`; passing
+  `accumulate=True` with `accumulate_wgrad=False` raises `ValueError`, and
+  accumulation must be warmed up once before CUDA Graph capture). NVFP4-only
+  arguments (`dw1`, `dw2`, `accumulate_wgrad`) are rejected on MXFP8 instances.
 - **EP1 / EP8 collectives**: EP1 or a single EP8 NVLink domain is supported;
   environment overrides (`CUDNN_NVFP4_FUSED_GATHER_CLUSTERS`,
   `CUDNN_NVFP4_FUSED_COMBINE_DEDUP`, `CUDNN_NVFP4_FUSED_HINT`,

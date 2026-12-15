@@ -1486,7 +1486,30 @@ class MoeEp:
         torch.Tensor,
         MoeEpTrainingWgradOperands | None,
     ]:
-        """Run backward sequentially using explicit caller-owned forward state."""
+        """Run backward sequentially using explicit caller-owned forward state.
+
+        For ``MoeFormat.MXFP8``, pass ``fc1_preact``, ``fc1_a``, ``fc1_sfa``,
+        ``valid_route_counts``, ``expert_offsets``, and ``out``; NVFP4-only kwargs
+        are rejected with ``ValueError``.
+
+        For ``MoeFormat.NVFP4``, pass ``forward_record`` (from :meth:`training_forward`),
+        ``weights`` (:class:`MoeEpNvfp4BackwardWeights`), and ``out``
+        (:class:`MoeEpTrainingBackwardOutputs`); MXFP8-only positional/record kwargs
+        must be ``None``. Optional NVFP4 arguments:
+
+        - ``overlap``: Overlap peer transport and WGrad repacking across streams (default ``True``).
+        - ``dw1``, ``dw2``: Contiguous 16-byte-aligned non-negative-view FP32 master-layout
+          gradient targets ``(E_local, 2I, H)`` and ``(E_local, H, I)`` for inline WGrad.
+          When supplied together with a minimal ``out`` (only ``grad_activation`` and ``dprob``
+          populated), inline WGrad writes directly into internal grouped operands and returns
+          ``(grad_x, grad_p, None)``; on scalar-fallback shapes (``fused_grouped_out=False``),
+          warm up minimal inline-WGrad backward once before CUDA Graph capture.
+        - ``accumulate_wgrad``: Accumulate inline WGrad into ``dw1``/``dw2`` via TMA reduce-add
+          (requires ``dw1`` and ``dw2``; warm up once before CUDA Graph capture).
+        - ``rng_seed``, ``rng_offset``: Non-bool integers in ``[0, 2**31 - 1]`` for Philox4x32-7
+          stochastic rounding when ``stochastic_rounding=True``.
+        - ``forward_weights``: Required when ``recompute_fc1=True`` to recompute FC1 preactivations.
+        """
 
         with self._lifecycle_lock:
             self._require_training_prepared()
@@ -1496,6 +1519,8 @@ class MoeEp:
                     raise TypeError("overlap must be a bool")
                 if not isinstance(accumulate_wgrad, bool):
                     raise TypeError("accumulate_wgrad must be a bool")
+                if any(v is not None for v in (fc1_preact, fc1_a, fc1_sfa, valid_route_counts, expert_offsets)):
+                    raise ValueError("NVFP4 training_backward accepts forward_record instead of MXFP8 tensor kwargs")
                 with torch.cuda.device(self._training_state.device):
                     return self._training_state.backward(
                         grad_output,
@@ -1539,7 +1564,12 @@ class MoeEp:
             )
 
     def compact_training_record(self, record: MoeEpTrainingForwardOutputs) -> MoeEpTrainingForwardOutputs:
-        """Compact a live NVFP4 forward record to only its active routed rows."""
+        """Compact a live NVFP4 forward record to only its active routed rows.
+
+        Reads ``record.expert_offsets[-1]`` on the host (device-to-host sync), allocates
+        newly cloned tensors trimmed to at least one 256-row tile, raises ``RuntimeError``
+        if invoked during CUDA Graph capture, and raises ``ValueError`` on MXFP8 instances.
+        """
 
         with self._lifecycle_lock:
             self._require_training_prepared()
@@ -1732,7 +1762,29 @@ class MoeEp:
         dw2: torch.Tensor | None = None,
         accumulate_wgrad: bool | None = None,
     ) -> MoeEpTrainingWgradOutputs | MoeEpTrainingDiscreteWgradOutputs | None:
-        """Compute dW1 and dW2 from the operands of :meth:`training_backward`."""
+        """Compute dW1 and dW2 from the operands of :meth:`training_backward`.
+
+        For ``MoeFormat.MXFP8``, the Rubin WGrad kernel reads ``operands`` in place, so they
+        must be the caller-owned buffers in the exact layouts that ``prepare_training``
+        returned. Each expert reduces over its whole padded segment, whose padding rows
+        contribute zero. ``accumulate=False`` overwrites ``out``; ``accumulate=True`` adds
+        to it. Runs on the current CUDA stream after the backward that produced ``operands``.
+        Requires a CUTLASS DSL with Rubin TMA descriptor overrides; other DSL builds raise
+        ``RuntimeError``, as does Blackwell SM100, which has no vendored MXFP8 WGrad kernel.
+        Passing NVFP4-only kwargs (``dw1``, ``dw2``, ``accumulate_wgrad``) on MXFP8 raises
+        ``ValueError``.
+
+        For ``MoeFormat.NVFP4``, pass either ``out=MoeEpTrainingWgradOutputs(fc1, fc2)``
+        (each a 16-byte-aligned non-negative-view FP32 tensor in zero-copy transposed
+        ``WEIGHT_ROW_MAJOR`` layout or contiguous ``GEMM_ROW_MAJOR`` ``(E_local, H, 2I)`` /
+        ``(E_local, I, H)`` layout, which stages and copies back) OR direct contiguous
+        16-byte-aligned non-negative-view FP32 master-layout buffers ``dw1``
+        ``(E_local, 2I, H)`` and ``dw2`` ``(E_local, H, I)`` (mutually exclusive). Returns
+        ``out`` when ``out`` is provided, or ``None`` when ``dw1``/``dw2`` are provided.
+        ``accumulate`` (or NVFP4 alias ``accumulate_wgrad``) controls TMA accumulation
+        (passing ``accumulate=True`` with ``accumulate_wgrad=False`` raises ``ValueError``;
+        warm up ``accumulate=True`` once before CUDA Graph capture).
+        """
 
         with self._lifecycle_lock:
             self._require_training_prepared()
@@ -1755,8 +1807,7 @@ class MoeEp:
                 if out is not None:
                     if not isinstance(out, MoeEpTrainingWgradOutputs):
                         raise TypeError(f"NVFP4 training_wgrad expects MoeEpTrainingWgradOutputs or dw1/dw2, got {type(out).__name__}")
-                    if not isinstance(operands, MoeEpTrainingWgradOperands):
-                        raise TypeError(f"expected MoeEpTrainingWgradOperands, got {type(operands).__name__}")
+                    operand_tensors = st.validate_wgrad_operands(operands)
                     e_loc, h_dim, i_dim = st.topology.experts_per_rank, st.h, st.i
                     for name, buf, expected_shape in (
                         ("out.fc1", out.fc1, (e_loc, h_dim, 2 * i_dim)),
@@ -1770,24 +1821,23 @@ class MoeEp:
                             raise ValueError(f"{name} must not be a lazy-negative view")
                         if buf.data_ptr() % 16:
                             raise ValueError(f"{name} must be 16-byte aligned")
-                    operand_tensors = {f.name: getattr(operands, f.name) for f in fields(operands) if f.name != "encoding_norms"}
-                    validate_training_non_aliasing(dict(operand_tensors, out_fc1=out.fc1, out_fc2=out.fc2))
                     fc1_t = out.fc1.transpose(1, 2)
                     fc2_t = out.fc2.transpose(1, 2)
+                    if not (fc1_t.is_contiguous() or out.fc1.is_contiguous()):
+                        raise ValueError("MoeEpTrainingWgradOutputs.fc1 must be contiguous in GEMM_ROW_MAJOR or WEIGHT_ROW_MAJOR transpose layout")
+                    if not (fc2_t.is_contiguous() or out.fc2.is_contiguous()):
+                        raise ValueError("MoeEpTrainingWgradOutputs.fc2 must be contiguous in GEMM_ROW_MAJOR or WEIGHT_ROW_MAJOR transpose layout")
+                    validate_training_non_aliasing(dict(operand_tensors, out_fc1=out.fc1, out_fc2=out.fc2))
                     if fc1_t.is_contiguous():
                         dw1 = fc1_t
-                    elif out.fc1.is_contiguous():
+                    else:
                         dw1 = fc1_t.contiguous() if acc else torch.empty((e_loc, 2 * i_dim, h_dim), dtype=out.fc1.dtype, device=out.fc1.device)
                         copy_back_1 = (out.fc1, dw1)
-                    else:
-                        raise ValueError("MoeEpTrainingWgradOutputs.fc1 must be contiguous in GEMM_ROW_MAJOR or WEIGHT_ROW_MAJOR transpose layout")
                     if fc2_t.is_contiguous():
                         dw2 = fc2_t
-                    elif out.fc2.is_contiguous():
+                    else:
                         dw2 = fc2_t.contiguous() if acc else torch.empty((e_loc, h_dim, i_dim), dtype=out.fc2.dtype, device=out.fc2.device)
                         copy_back_2 = (out.fc2, dw2)
-                    else:
-                        raise ValueError("MoeEpTrainingWgradOutputs.fc2 must be contiguous in GEMM_ROW_MAJOR or WEIGHT_ROW_MAJOR transpose layout")
                 if dw1 is None or dw2 is None:
                     raise ValueError("NVFP4 training_wgrad requires dw1 and dw2 (or out=MoeEpTrainingWgradOutputs)")
                 with torch.cuda.device(st.device):

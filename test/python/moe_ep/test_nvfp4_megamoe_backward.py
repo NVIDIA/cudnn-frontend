@@ -1169,3 +1169,30 @@ def test_nvfp4_megamoe_backward_review_guards():
 
         with pytest.raises(TypeError, match="torch.Tensor"):
             op.training_wgrad(operands, out=MoeEpTrainingWgradOutputs(fc1=None, fc2=rm_fc2))
+
+        # 5. Non-tensor dw1 / invalid MXFP8 kwargs / invalid rng_seed / CPU weights / nvfp4_moe_ep_apply device mismatch.
+        with pytest.raises(TypeError, match="dw1 must be a torch.Tensor"):
+            op.training_wgrad(operands, dw1="bad", dw2=dw2)
+        with pytest.raises(ValueError, match="forward_record instead of MXFP8"):
+            op.training_backward(dy, topk_idx, topk_weights, weights=bw, forward_record=rec, out=bout, fc1_preact=rec.fc1_preact)
+        with pytest.raises(ValueError, match="rng_seed"):
+            op.training_backward(dy, topk_idx, topk_weights, weights=bw, forward_record=rec, out=bout, rng_seed=-1)
+        with pytest.raises(ValueError, match="CUDA device"):
+            MoeEpNvfp4ForwardWeights.from_master_2d(w1.cpu(), w2.cpu())
+        with pytest.raises(ValueError, match="CUDA device"):
+            MoeEpNvfp4BackwardWeights.from_master(w1.cpu(), w2.cpu())
+        with pytest.raises(ValueError, match="expected prepared device"):
+            nvfp4_moe_ep_apply(x.cpu(), topk_weights, w1, w2, topk_idx, op)
+
+        # 6. Minimal inline-WGrad capture guard on scalar-fallback shape must fail BEFORE launching exchange.begin.
+        min_bout = MoeEpTrainingBackwardOutputs(
+            grad_activation=torch.empty(reqs["grad_activation"][0], dtype=reqs["grad_activation"][2], device=x.device),
+            dprob=torch.empty(reqs["dprob"][0], dtype=reqs["dprob"][2], device=x.device),
+        )
+        assert op._training_state.fused_grouped_out is False
+        assert op._training_state._inline_fallback_wgrad is None
+        graph2 = torch.cuda.CUDAGraph()
+        with pytest.raises(RuntimeError, match="warm up minimal inline-WGrad"):
+            with torch.cuda.graph(graph2):
+                op.training_backward(dy, topk_idx, topk_weights, weights=bw, forward_record=rec, out=min_bout, dw1=dw1, dw2=dw2)
+        graph2.reset()

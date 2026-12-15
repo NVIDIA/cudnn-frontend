@@ -17,6 +17,7 @@ from ._types import (
     MoeEpNvfp4FusedForwardWeights,
     MoeEpTrainingBackwardOutputs,
     MoeEpTrainingForwardOutputs,
+    MoeFormat,
 )
 from ._validation import _tensor_byte_range, validate_readonly_against_outputs, validate_training_non_aliasing
 
@@ -215,10 +216,17 @@ class MoeEpNvfp4Function(torch.autograd.Function):
         w1_main_grad: torch.Tensor | None = None,
         w2_main_grad: torch.Tensor | None = None,
     ):
-        device = x.device
         reqs = op._training_requirements
-        if reqs is None:
+        st = getattr(op, "_training_state", None)
+        if reqs is None or st is None:
             raise RuntimeError("call op.prepare_training(device=...) before nvfp4_moe_ep_apply")
+        if op.config.data_path.compute_format is not MoeFormat.NVFP4:
+            raise ValueError("nvfp4_moe_ep_apply requires a prepared MoeEp configured with compute_format=MoeFormat.NVFP4")
+        device = st.device
+        if x.device != device:
+            raise ValueError(f"activation x resides on {x.device}, expected prepared device {device}")
+        if w1_master.device != device or w2_master.device != device:
+            raise ValueError(f"w1_master and w2_master must reside on prepared device {device}")
 
         if (w1_main_grad is None) != (w2_main_grad is None):
             raise ValueError("supply both w1_main_grad and w2_main_grad")
@@ -304,7 +312,12 @@ class MoeEpNvfp4Function(torch.autograd.Function):
         backward_weights = _unpack_backward_weights(ctx.bw_meta, saved_tensors)
         forward_weights = _unpack_forward_weights(ctx.fw_meta, saved_tensors)
         op = ctx.op
-        device = grad_output.device
+        st = getattr(op, "_training_state", None)
+        if st is None or op._training_requirements is None:
+            raise RuntimeError("MoeEp training state is closed or unprepared during nvfp4_moe_ep_apply backward")
+        device = st.device
+        if grad_output.device != device:
+            raise ValueError(f"grad_output resides on {grad_output.device}, expected prepared device {device}")
         reqs = op._training_requirements
         if ctx.backward_out is None:
             # Inline WGrad runs directly into the plan's grouped operands; omit the 8 public WGrad buffers.
@@ -385,7 +398,31 @@ def nvfp4_moe_ep_apply(
     w1_main_grad: torch.Tensor | None = None,
     w2_main_grad: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Apply a prepared NVFP4 ``MoeEp`` layer with full PyTorch autograd support."""
+    """Apply a prepared NVFP4 ``MoeEp`` layer with full PyTorch autograd support.
+
+    Convenience wrapper around :meth:`MoeEp.training_forward` and
+    :meth:`MoeEp.training_backward` (with inline WGrad). Requires ``op`` to be prepared
+    with ``compute_format=MoeFormat.NVFP4`` and all input/master-weight tensors colocated
+    on ``op``'s prepared CUDA device.
+
+    Behavior & Contracts:
+        - **Weights**: Either supply both ``forward_weights`` and ``backward_weights``, or
+          omit both to auto-quantize ``w1_master`` / ``w2_master`` via 2D 16x16 block scaling.
+        - **Gradient targets**: When ``w1_main_grad`` and ``w2_main_grad`` are supplied
+          (contiguous, 16-byte-aligned non-negative-view FP32 buffers), WGrad writes/accumulates
+          directly into them and autograd returns ``None`` for ``grad_w1`` / ``grad_w2``.
+          ``accumulate_wgrad=True`` requires both ``w1_main_grad`` and ``w2_main_grad``.
+        - **Dtype conversion**: ``grad_output`` is converted to contiguous BF16 before
+          backward, and returned ``dx`` / ``dp`` / ``grad_w1`` / ``grad_w2`` are cast back to
+          the original dtypes of ``x``, ``topk_weights``, ``w1_master``, and ``w2_master``.
+        - **Forward/backward scratch buffers**: Passing ``backward_out=None`` (default) uses
+          minimal inline-WGrad outputs (allocating only ``grad_activation`` and ``dprob``).
+          When supplying a reusable ``forward_record``, its output is cloned before returning
+          and a storage-span lease rejects overlapping unfinished microbatches or
+          post-overwrite replay on retained autograd graphs.
+        - **Overlap & SR**: ``overlap`` controls cross-stream overlap; ``rng_seed`` and
+          ``rng_offset`` are forwarded to backward when ``stochastic_rounding=True``.
+    """
     return MoeEpNvfp4Function.apply(
         x,
         topk_weights,
