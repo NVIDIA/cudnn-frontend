@@ -1347,10 +1347,11 @@ or backward kernel's determinism, or identity across forms or split counts.
 
 Engine `sdpa_fwd_prefill_sm80_later_parts` runs the SM80 half forward bodies
 compiled for cc 9.0, 10.0, 10.3, 10.7, 12.0 and 12.1. The packed THD graph
-suite of the SM80 row runs on those parts through it, including its replay
-cases: repeated execution at positive, zero and negative `attn_scale`, and
-rebinding with independent port pitches, return identical bytes on cc 9.0,
-10.0, 10.3, 10.7 and 12.0. Batch invariance is not claimed for this row.
+suite of the SM80 row runs through it on cc 9.0, 10.0, 10.3, 10.7 and 12.0,
+including its replay cases: repeated execution at positive, zero and negative
+`attn_scale`, and rebinding with independent port pitches, return identical
+bytes there. cc 12.1 is a target of the row; its execution is unverified.
+Batch invariance is not claimed for this row.
 
 ## SM80 SDPA sink qualification
 
