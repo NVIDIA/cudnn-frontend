@@ -68,10 +68,14 @@ every later pass on the pass's own output row and its own last proposal, one pos
 pass, *operands)`` runs one block, as a family's step takes it; the pass, counted from 0, stands where a step hands
 over the layer.
 
-Every block of a pass is a reference chain in every stack, so nothing judges it against another implementation of
-itself: each function is held to its definition by a host test, each block to its function, and a pass over several
-rows to passes of one row.  The reference blocks multiply on bf16 copies of the five weights and of the listed head
-rows, which a load keeps beside the codes (``load(copies=True)``).
+Every block of a pass has a reference chain in every stack: each function is held to its definition by a host test,
+each block to its function, and a pass over several rows to passes of one row.  In the two checked stacks on compute
+capability 10.0 nine of the 18 calls run on kernels of cuDNN Frontend instead (``configs.DRAFTER_PROVIDERS``: the norm
+pair in front of the first multiply, the five multiplies on the stored codes with the scale of every weight row and of
+every row of the step, the two norm + quantise calls, the gate), and a run's checks judge each of them against its
+reference chain at the kernel's rounding points (``tie_out``: the lines of the drafter's passes).  The reference blocks
+multiply on bf16 copies of the five weights and of the listed head rows, which a load keeps beside the codes
+(``load(copies=True)``); a kernel multiply reads the codes and the scales the same load holds (``Dequantized.stored``).
 """
 
 from __future__ import annotations

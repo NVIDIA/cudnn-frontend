@@ -2448,7 +2448,7 @@ def test_a_speculative_step_drafts_verifies_and_keeps_what_the_comparison_says()
     assert (calls, session.draft_plan.sequences, session.draft_plan.tokens, session.draft_plan.stack) == (18, 1, 1, "reference")
     # the tables: the verify steps', the prompt's, and under one line the drafter's -- one plan of it, at one row per sequence
     line = "the drafter: 18 block calls a pass; the first pass of a step behind a verify step runs at S x T rows, every other pass "
-    line += "and every pass over the prompt at S rows; every row of this table serves any row count"
+    line += "and every pass over the prompt at S rows; every row of this table serves both row counts of this run"
     assert loop.DRAFTER_ROWS.format(calls=calls) == line
     above, said, below = session._tables().partition(f"\n{line}\n")
     assert said and below == session.draft_plan.table() and above == f"{session.plan.table()}\n{loop.PROMPT_ROWS}\n{session.prefill_plan.table()}"

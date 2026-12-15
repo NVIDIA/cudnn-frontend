@@ -197,6 +197,9 @@ class Site:
     wrong: str = ""  # why such an entry stated none: a wrong table
     site: str = ""  # the call site, for a block whose entry is called in several forms (``form`` and ``facts`` are this site's)
     recording: Tuple[RecordingOnly, ...] = ()  # what a recording of the step holds for this call beside its kernels
+    #: rows -> the entry's facts at another row count this call may have (the first pass of a drafter behind a verify step
+    #: runs on every row of that step, behind a prompt on one row per sequence): a logged call at such a count is held to these
+    at_rows: Mapping[int, Facts] = field(default_factory=dict)
 
     @property
     def name(self) -> str:
@@ -216,7 +219,9 @@ FAMILIES: Tuple[Tuple[str, "re.Pattern"], ...] = (
     ("gdn_decode_fused", re.compile(r"^cudnn_kernel_cutlass_frost_gdn_decode_fused_")),
     ("gdn_verify_fused", re.compile(r"^cudnn_kernel_cutlass_frost_gdn_verify_fused_")),
     ("gate_quant", re.compile(r"^cudnn_kernel_cutlass_frost_attention_gate_quant_")),
+    ("gate_row_quant", re.compile(r"^cudnn_kernel_cutlass_frost_attention_gate_row_quant_")),
     ("add_norm_quant", re.compile(r"^cudnn_kernel_cutlass_frost_add_rms_norm_quant_")),
+    ("norm_pair_quant", re.compile(r"^cudnn_kernel_cutlass_frost_norm_pair_quant_")),
     ("fp8_projection", re.compile(r"^cudnn_kernel_cutlass_frost_fp8_projection_decode_")),
     ("swiglu_fp4", re.compile(r"^cudnn_kernel_cutlass_frost_swiglu_fp4_dec_")),
     ("attention_prepare", re.compile(r"^cudnn_kernel_cutlass_frost_attn_prep_")),
@@ -511,12 +516,24 @@ def recorded_launches(nodes: Sequence[Tuple[str, str]], sites: Sequence[Site], c
     }, sentences
 
 
-def passes(plan, drafter, count: int) -> List[Site]:
+def passes(plan, drafter, count: int, first_rows: Optional[int] = None) -> List[Site]:
     """The block calls of the ``count`` draft passes of a step of speculative decoding, in the order a step makes them: the
     wiring of one pass (:func:`expected` on the drafter's plan) once per pass, with the pass's number, from 0, in the place
-    of the layer.  The sites of such a step are these and then the model's."""
+    of the layer.  The sites of such a step are these and then the model's.
+
+    ``first_rows``: the rows of the first pass behind a verify step, where they are not the plan's (the plan is resolved
+    at one row per sequence; that pass runs on every row of the step in front of it).  The sites of pass 0 then also
+    carry the entries' facts at that count (``Site.at_rows``): a row-wise kernel's grid is its row count, and a kernel
+    compiled per row count has another symbol.  An entry that states none for it is a wrong table (``Site.wrong``)."""
     one = expected(plan, drafter)
-    return [replace(site, layer=index) for index in range(count) for site in one]
+    first = one
+    if first_rows is not None and first_rows != plan.sequences * plan.tokens:
+        wide = expected(plan, drafter, first_rows)
+        first = [
+            replace(site, wrong=site.wrong or other.wrong, at_rows={first_rows: other.facts} if other.facts is not None else {})
+            for site, other in zip(one, wide)
+        ]
+    return [replace(site, layer=index) for index in range(count) for site in (first if index == 0 else one)]
 
 
 def form_text(form: Sequence[Tuple[str, object]]) -> str:
@@ -748,19 +765,22 @@ def compare(steps: Sequence[Sequence[Launch]], sites: Sequence[Site], call_log: 
             picks = result.picks.setdefault(family, Counter())
             for name, count in counts.items():
                 picks[name] = max(picks[name], count)
+        logged = call_log[index] if index < len(call_log) and calls == wiring else ()
         for position, (site_index, kernel), row in zip(at, anchors, of_anchor):
             record, site = body[position], sites[site_index]
             rows[position] = row
             if kernel.shape != "entry" or site.facts is None:
                 result.served.setdefault(site.row, Counter())[record.name] += 1  # no entry states its symbol: the name is what the row shows
                 continue
-            if record.name not in site.facts.symbols:  # two symbols of one kernel differ late in their text: both are printed whole
-                stated = ", ".join(_short(symbol, 240) for symbol in site.facts.symbols) or "no compiled kernel"
+            # the entry's facts at the rows of THIS call, where the site states them for another count than the plan's
+            facts = site.at_rows.get(logged[site_index].rows, site.facts) if site.at_rows and logged else site.facts
+            if record.name not in facts.symbols:  # two symbols of one kernel differ late in their text: both are printed whole
+                stated = ", ".join(_short(symbol, 240) for symbol in facts.symbols) or "no compiled kernel"
                 fail((index, f"{site.name} launched {_short(record.name, 240)}; {site.entry} names {stated} for this run"))
             elif None in record.shape:
                 result.unobserved = "the profiler's kernel records carry no launch arguments (grid, block, shared memory)"
-            elif record.shape != tuple(site.facts.shape):
-                fail((index, f"{site.name} launched {kernel.id} with {shape_text(record.shape)}; {site.entry} states {shape_text(site.facts.shape)}"))
+            elif record.shape != tuple(facts.shape):
+                fail((index, f"{site.name} launched {kernel.id} with {shape_text(record.shape)}; {site.entry} states {shape_text(facts.shape)}"))
     return result
 
 
@@ -1010,6 +1030,8 @@ class Traced:
         row names) -- and the kernels a library chose inside the fallback rows (printed, not gated)."""
         lines = []
         calls = Counter((site.block, site.site) for site in self.sites)
+        # a call that may have another row count than the plan's (the first pass of a drafter): what the entry states there
+        wide = {(site.block, site.site): site.at_rows for site in self.sites if site.at_rows}
         for site in {(site.block, site.site): site for site in self.sites}.values():
             for kernel in site.kernels:
                 if kernel.relation != "exact":
@@ -1018,8 +1040,13 @@ class Traced:
                 count = f"{total} launch{'es' if total != 1 else ''} per step ({made} call{'s' if made != 1 else ''} x {kernel.launches} per call)"
                 if site.facts is not None:
                     symbols = ", ".join(site.facts.symbols) or "none compiled"
+                    other = "".join(
+                        f"; in a call of {rows} rows {shape_text(facts.shape)} and the kernel {', '.join(facts.symbols) or 'none compiled'}"
+                        for rows, facts in wide.get((site.block, site.site), {}).items()
+                    )
                     lines.append(
-                        f"{site.row}: {site.entry}{form_text(site.form)}, {count}; the entry states {shape_text(site.facts.shape)} and the kernel {symbols}"
+                        f"{site.row}: {site.entry}{form_text(site.form)}, {count}; the entry states {shape_text(site.facts.shape)} "
+                        f"and the kernel {symbols}{other}"
                     )
                 elif kernel.shape == "entry":
                     lines.append(f"{site.row}: {site.entry}{form_text(site.form)}, {count}; the entry states no launch for this run")

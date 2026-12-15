@@ -46,7 +46,24 @@ residual stream in place, as the form says; the adapter hands it buffers of its 
 call.  What a consumer on a fallback row needs beyond the kernel's bytes is that consumer's to launch: the block scales
 stay in the kernel's 128 x 4 layout (``weights.TiledBlockScaledTensor``).  Where the form of a site ends at the bf16 rows
 the call returns no quantised operand, and a step that asks for one there is a ``ValueError``.  The kernel normalises in
-fp32 and rounds once, so the adapter names its twin: the norm at the kernel's rounding points.
+fp32 and rounds once, so the adapter names its twin: the norm at the kernel's rounding points.  A site whose form
+writes 8-bit codes with ONE SCALE PER ROW (``QUANT "e4m3_row"``: a drafter's two norms) is handed no scale: the kernel
+forms each row's scale from the row it normed, and the call returns the codes with the fp32 scales of its rows
+(``weights.ScaledTensor`` with a scale per row), which is what the multiply behind it reads.
+
+``fe.norm_pair_quant_decode`` calls ``cudnn.NormPairQuantDecode``, the two norms in front of a drafter's first multiply and
+the quantisation of the pair in one launch (``docs/operations/normalizations/norm_pair_quant_decode.md``): the embedding
+rows and the hidden rows, each normed with its own weight and rounded once to bf16, laid side by side -- the embedding
+half first -- and quantised with ONE scale per row over both halves.  The row's form is the entry's two launch knobs;
+the codes and the row scales are buffers of the call's own.  The kernel normalises in fp32 and rounds once, so the
+adapter names its twin: the two norms at the kernel's rounding points.
+
+``fe.attention_gate_row_quant_decode`` calls ``cudnn.AttentionGateRowQuantDecode``, a drafter's gate
+(``docs/operations/attention/gate_row_quant_decode.md``): ``attn * sigmoid(gate)`` rounded once to bf16, then each row
+quantised at a scale formed from it, one launch.  The model's gate (``fe.attention_gate_quant_decode``) is another
+function -- a quotient, a static scale -- and another entry.  The row's form is the entry's two launch knobs.  The kernel
+forms the sigmoid through two approximate instructions, so the adapter names its twin: the product in fp64 with the margin
+of the entry's contract.
 
 ``fe.fp8_projection_decode`` calls ``cudnn.Fp8ProjectionDecode``, the multiply of an 8-bit activation by an 8-bit weight on
 the stored codes of both (``docs/operations/gemm_fusions/fp8_projection_decode.md``): one launch per call.  An entry is one
@@ -64,7 +81,16 @@ it as given, so the entry never runs on its own pick.  The weight is the merged 
 the weight's bf16 copy the loader makes none), the scale the fp32 product of the two static scales as one element on the
 device, formed on the host once per pair of values, and the output a buffer of the call's own.  The kernel accumulates
 in fp32 in a fixed order and rounds once, as the reference multiply does in its own precision: the reference block of
-the same name is its twin.
+the same name is its twin.  A row whose form names ``SCALE_FORM "per_channel_row"`` is the entry's other scale form (a
+drafter's five multiplies): the weight keeps one fp32 scale per row and the operand comes with one per row of the step
+(the block in front formed them), and the kernel reads both vectors on the device -- the weight's as the loader holds
+it, the operand's as the kernel in front wrote it; nothing is multiplied on the host and nothing is merged.  The two
+forms never serve each other's operands: a call whose weight or operand has the other kind of scale is a ``ValueError``.
+
+**A drafter's plan is one plan at one row per sequence, and its first pass behind a verify step has more rows.**  The
+session tells such a plan that count (``options["pass_tokens"]``, tokens per sequence), and an adapter asks its entry for
+both row counts wherever it asks for one (``_run_rows``): the claim of the row, the first use and the compile stage.  A
+model's plan names no such count and nothing changes for it.
 
 ``fe.swiglu_fp4_decode`` calls ``cudnn.SwigluFp4Decode``, the merged gate / up multiply of an MLP on the packed 4-bit codes
 of both operands with ``SiLU(gate) * up`` and the 4-bit quantisation of the result in its epilogue
@@ -176,6 +202,9 @@ SOURCE_FILES = (
     "attention_gate/frost/gate_quant_decode.py",
     "attention_gate/frost/kernel/gate_quant_decode_config.py",
     "attention_gate/frost/kernel/gate_quant_decode_f16.py",
+    "attention_gate/frost/gate_row_quant_decode.py",
+    "attention_gate/frost/kernel/gate_row_quant_decode_config.py",
+    "attention_gate/frost/kernel/gate_row_quant_decode_f16.py",
     "attention_prepare/frost/prepare_decode.py",
     "attention_prepare/frost/kernel/prepare_decode_config.py",
     "attention_prepare/frost/kernel/prepare_decode_f16.py",
@@ -183,6 +212,9 @@ SOURCE_FILES = (
     "norm/frost/add_norm_quant_decode.py",
     "norm/frost/kernel/add_norm_quant_decode_config.py",
     "norm/frost/kernel/add_norm_quant_decode_f16.py",
+    "norm/frost/norm_pair_quant_decode.py",
+    "norm/frost/kernel/norm_pair_quant_decode_config.py",
+    "norm/frost/kernel/norm_pair_quant_decode_f16.py",
     "gemm/frost/projection_decode/fp8_projection_decode.py",
     "gemm/frost/projection_decode/kernel/fp8_projection_decode_config.py",
     "gemm/frost/projection_decode/kernel/fp8_projection_decode_e4m3.py",
@@ -228,13 +260,18 @@ GATE_FORM_FIELDS = ("THREADS", "PDL_RELEASE")
 NORM_FORM_ARGUMENTS = {"ADD": "add", "BF16_OUT": "bf16", "QUANT": "quant", "STORE_RESIDUAL": "store_residual", "PDL": "pdl", "PDL_RELEASE": "pdl_release"}
 NORM_FORM_REQUIRED = ("ADD", "BF16_OUT", "QUANT")
 #: the quantisation of a consumer's operand (``providers.Quant.fmt``) -> the entry's name for the codes that serve it
-NORM_QUANT = {"fp8": "e4m3_static", "nvfp4": "nvfp4"}
+NORM_QUANT = {"fp8": "e4m3_static", "nvfp4": "nvfp4", "fp8_row": "e4m3_row"}
+#: the codes the entry writes from a static scale it is handed; ``"e4m3_row"`` forms each row's scale from the row
+NORM_STATIC = ("e4m3_static", "nvfp4")
 #: the fields of the form of ``cudnn.Fp8ProjectionDecode`` a provider row may name, by how the adapter passes them: the
 #: constructor arguments (``SPLIT_K`` is a numerics attribute of the entry, the other two its launch knobs), the fields of
 #: its performance form (``form=ProjectionForm(...)``, passed as a whole: the entry then never takes its own pick) and the
 #: weight's shape (``geometry=ProjectionGeometry(...)``), which a row names per call site.  A row names at least the split,
 #: the weight tile, the ring depth and the shape: the entry is called on an explicit kernel, never on a default
-PROJECTION_ARGUMENTS = {"SPLIT_K": "split_k", "PDL": "pdl", "PDL_RELEASE": "pdl_release"}
+PROJECTION_ARGUMENTS = {"SPLIT_K": "split_k", "SCALE_FORM": "scale_form", "PDL": "pdl", "PDL_RELEASE": "pdl_release"}
+#: the value of ``SCALE_FORM`` under which the entry reads one scale per weight row and one per row of the step; a row
+#: that does not name the field is the entry's default, one scale element per call
+PER_CHANNEL_ROW = "per_channel_row"
 PROJECTION_FORM_FIELDS = ("MMA_M", "STAGES", "TMEM_COLS", "TOKEN_TILE", "PREWAIT_WEIGHTS", "HOLD_TMEM")
 PROJECTION_GEOMETRY = ("OUT_FEATURES", "IN_FEATURES")
 PROJECTION_REQUIRED = ("SPLIT_K", "MMA_M", "STAGES", *PROJECTION_GEOMETRY)
@@ -363,6 +400,13 @@ class EntryBlock(BlockBase):
         """What the entry's launch facts are asked with for a run of ``rows`` rows: the row count.  An adapter whose entry
         states its launch per step shape says which shape that is."""
         return (rows,)
+
+    def _run_rows(self, sequences: int, tokens: int) -> tuple:
+        """The row counts the calls of this block have in a run of ``sequences`` x ``tokens``: that product, and -- for a
+        block of a drafter's plan, which is resolved at one row per sequence -- the rows of the first pass behind a verify
+        step, which the session names (``options["pass_tokens"]`` tokens per sequence).  The smaller count first."""
+        counts = {sequences * tokens, sequences * int(self.options.get("pass_tokens") or tokens)}
+        return tuple(sorted(counts))
 
     #: the device types on which the plan makes the entry's first use: a kernel can be built for a CUDA device only (a host
     #: test names its own device here to run the step on a stand-in entry)
@@ -1038,6 +1082,194 @@ class AttentionGateQuantDecodeBlock(EntryBlock):
         return ScaledTensor(out.view(torch.uint8), float(quant.scale))
 
 
+class _RowScaledBlock(EntryBlock):
+    """What the adapters of the two entries share that take bf16 rows and write, per row, 8-bit codes and the fp32 scale they
+    formed from the row (``cudnn.NormPairQuantDecode``, ``cudnn.AttentionGateRowQuantDecode``): a form of the two launch
+    knobs, one entry instance per device and width, one compiled kernel for every row count, output buffers of the call's
+    own.  A subclass names the entry, its constructor's geometry (``_geometry``), the width of a row of codes
+    (``_code_width``) and the scratch operands of a first launch (``_inputs``)."""
+
+    first_version = "1.36.0"
+    per_row = (0, 1)
+    _twin = None
+
+    def _geometry(self) -> tuple:
+        raise NotImplementedError
+
+    def _code_width(self) -> int:
+        raise NotImplementedError
+
+    def _inputs(self, rows: int, device) -> tuple:
+        raise NotImplementedError
+
+    def _arguments(self) -> dict:
+        """The constructor arguments the row's form stands for.  A field this adapter cannot pass is a wrong table."""
+        unknown = [name for name, _ in self.row.form if name not in FORM_ARGUMENTS]
+        if unknown:
+            raise ValueError(
+                f"provider row {self.row.key}: its form names {', '.join(unknown)}; this adapter passes {', '.join(FORM_ARGUMENTS)} to {self.entry}"
+            )
+        return {FORM_ARGUMENTS[name]: value for name, value in self.row.form}
+
+    def check_support(self, sequences: int, tokens: int) -> None:
+        self._check_package()
+        self._arguments()
+        if self.facts.total_bytes and "device" in self.options:
+            for rows in self._run_rows(sequences, tokens):  # the first use follows the memory sentence
+                self._check_claim(self._build(self.options["device"]), rows)
+
+    def _unmet(self) -> bool:
+        """Beyond the part's target: on compute capability 10.7 the entry's page asks for a CuTe DSL whose compiler is CUDA 13.4
+        or later (the CUDA 12 flavour lists the target and cannot assemble it)."""
+        if super()._unmet():
+            return True
+        if tuple(self.facts.cc) != (10, 7):
+            return False
+        from cutlass.base_dsl.version_info import CUDA_VERSION  # the compiler the installed CuTe DSL bound
+
+        return (int(CUDA_VERSION.major), int(CUDA_VERSION.minor)) < (13, 4)
+
+    def _build(self, device, site: str = ""):  # one form per row: the call site is not read
+        import torch
+
+        device = torch.device(device)
+        key = (self.name, str(device), self._geometry(), tuple(self.row.form))
+        if key not in _ENTRIES:
+            try:
+                _ENTRIES[key] = getattr(self._cudnn(), self.name)(device, *self._geometry(), **self._arguments())
+            except (NotImplementedError, TypeError, ValueError) as error:  # the entry declines the width or the form the table hands it
+                raise ValueError(f"the provider table is wrong: {self.entry} declines the geometry or the form of the row of {self.row.key}: {error}") from None
+        return _ENTRIES[key]
+
+    def _outputs(self, rows: int, device) -> dict:
+        """This call's own buffers: the codes of its rows and one fp32 scale per row.  Never the entry's, which are one set
+        per row count and are overwritten by its next call."""
+        import torch
+
+        return {
+            "codes": torch.empty((rows, self._code_width()), dtype=torch.float8_e4m3fn, device=device),
+            "scales": torch.empty((rows, 1), dtype=torch.float32, device=device),
+        }
+
+    def first_use(self, sequences: int, tokens: int) -> None:
+        """While the run is planned, on a real CUDA device: build the entry's kernel (one for every row count; the build
+        takes no operand).  Declines as ``EntryBlock.first_use``."""
+        import torch
+
+        if not self.facts.total_bytes or "device" not in self.options:  # a plan on stated device facts builds nothing
+            return
+        if torch.device(self.options["device"]).type not in self.first_use_devices:
+            return
+        try:
+            self._build(self.options["device"]).compile()
+        except NotImplementedError as error:
+            if self._unmet():
+                raise
+            raise ValueError(self._declined(error, "its first use")) from None
+
+    def compile(self, sequences: int, tokens: int) -> None:
+        import torch
+
+        device = torch.device(self.options.get("device", "cuda"))
+        entry = self._build(device)
+        for rows in self._run_rows(sequences, tokens):  # one kernel, whatever the row count: its first launch at each count of the run
+            try:
+                entry.compile()  # built while the run was planned (``first_use``): the entry finds its kernel
+                entry(*self._inputs(rows, device), **self._outputs(rows, device))  # the first launch, before the first step
+            except NotImplementedError as error:  # after the plan nothing skips: the sentence says whose the decline is
+                raise RuntimeError(self._declined(error, "its first launch")) from error
+
+    def compared(self, out):
+        """What a check compares of a call: the codes, and behind them the scales of their rows."""
+        from . import torch_ref
+
+        return torch_ref.with_row_scales(out)
+
+    def _launch(self, quant, *operands):
+        """One call: the entry's launch on ``operands`` (bf16 rows first) into buffers of the call's own -> the codes with the
+        fp32 scale of each row.  A quantisation other than the per-row 8-bit one is not this entry's: a ``ValueError``."""
+        import torch
+
+        if quant is None or quant.fmt != "fp8_row":
+            asked = "no quantised operand" if quant is None else f"{quant.fmt!r}"
+            raise ValueError(f"{self.entry} writes 8-bit codes with one scale per row, formed from the row; this block is asked for {asked}")
+        device, rows = operands[0].device, int(operands[0].shape[0])
+        entry = self._build(device)
+        self._served = (entry, rows)  # what the call log of a traced step reads back (``serving``)
+        try:
+            codes, scales = entry(*operands, **self._outputs(rows, device))
+        except NotImplementedError as error:
+            raise RuntimeError(f"{self.entry} declined the operands of this step: {error}") from error
+        return ScaledTensor(codes.view(torch.uint8), scales.view(-1))
+
+
+class NormPairQuantDecodeBlock(_RowScaledBlock):
+    """``cudnn.NormPairQuantDecode``: per row the RMSNorm of the embedding half and of the hidden half, each with its own
+    weight and rounded once to bf16, side by side -- the embedding half first -- and the 8-bit codes of the pair under ONE
+    scale formed from the row; one launch per call."""
+
+    name = "NormPairQuantDecode"
+    what = "the norm pair + quantise decode step"
+    kernels = (Kernel("norm_pair_quant", "cuDNN FE", "exact", launches=1, shape="entry"),)  # one launch per call of the block
+
+    def _geometry(self) -> tuple:
+        return (self.model.geometry.hidden, self.model.norm_eps)
+
+    def _code_width(self) -> int:
+        return 2 * self.model.geometry.hidden
+
+    def _inputs(self, rows: int, device) -> tuple:
+        import torch
+
+        hidden = self.model.geometry.hidden
+        half, weight = torch.zeros((rows, hidden), dtype=torch.bfloat16, device=device), torch.zeros(hidden, dtype=torch.bfloat16, device=device)
+        return half, torch.zeros_like(half), weight, torch.zeros_like(weight)
+
+    def twin(self, reference):
+        """The reference block this adapter is compared with: the two norms at the kernel's rounding points."""
+        from . import torch_ref
+
+        if self._twin is None:
+            self._twin = torch_ref.PreFcNormQuantizeBracket(reference.row, self.model, self.facts, self.options)
+        return self._twin
+
+    def __call__(self, embedding, hidden, weight_embedding, weight_hidden, quant):
+        return self._launch(quant, embedding, hidden, weight_embedding, weight_hidden)
+
+
+class AttentionGateRowQuantDecodeBlock(_RowScaledBlock):
+    """``cudnn.AttentionGateRowQuantDecode``: per element ``bf16(attn * sigmoid(gate))``, then per row the 8-bit codes under a
+    scale formed from the row; one launch per call.  Not ``cudnn.AttentionGateQuantDecode`` (a quotient, a static scale)."""
+
+    name = "AttentionGateRowQuantDecode"
+    what = "the attention gate + row quantise decode step"
+    kernels = (Kernel("gate_row_quant", "cuDNN FE", "exact", launches=1, shape="entry"),)  # one launch per call of the block
+
+    def _geometry(self) -> tuple:
+        g = self.model.geometry
+        return (g.attn_heads * g.attn_head_dim,)
+
+    def _code_width(self) -> int:
+        return self._geometry()[0]
+
+    def _inputs(self, rows: int, device) -> tuple:
+        import torch
+
+        attn = torch.zeros((rows, self._code_width()), dtype=torch.bfloat16, device=device)
+        return attn, torch.zeros_like(attn)
+
+    def twin(self, reference):
+        """The reference block this adapter is compared with: the product in fp64 with the margin of the entry's contract."""
+        from . import torch_ref
+
+        if self._twin is None:
+            self._twin = torch_ref.GateRowQuantizeBracket(reference.row, self.model, self.facts, self.options)
+        return self._twin
+
+    def __call__(self, o, gate, quant):
+        return self._launch(quant, o, gate)
+
+
 class AddNormQuantDecodeBlock(EntryBlock):
     """``cudnn.AddNormQuantDecode``: per row ``y = bf16(v * rsqrt(mean(v^2) + eps) * (1 + weight))`` with ``v = branch +
     residual`` (the residual updated in place) or ``v = branch`` (the residual stream started from it), and the codes of
@@ -1072,7 +1304,8 @@ class AddNormQuantDecodeBlock(EntryBlock):
             self._arguments(site)
         if self.facts.total_bytes and "device" in self.options:
             for site in self._sites():  # the first use, where the entry gates the toolchain, follows the memory sentence
-                self._check_claim(self._build(self.options["device"], site), sequences * tokens)
+                for rows in self._run_rows(sequences, tokens):
+                    self._check_claim(self._build(self.options["device"], site), rows)
 
     def _unmet(self) -> bool:
         """Beyond the part's target: on compute capability 10.7 the entry's page asks for a CuTe DSL whose compiler is CUDA 13.4
@@ -1131,7 +1364,16 @@ class AddNormQuantDecodeBlock(EntryBlock):
         elif form.get("QUANT") == "nvfp4":
             outputs["codes"] = torch.empty((rows, hidden // 2), dtype=torch.uint8, device=device)
             outputs["scales"] = torch.empty((-(-rows // TILE_ROWS) * TILE_ROWS, hidden // BLOCK), dtype=torch.float8_e4m3fn, device=device)
+        elif form.get("QUANT") == "e4m3_row":  # the codes of every row and the fp32 scale the kernel forms from it
+            outputs["codes"] = torch.empty((rows, hidden), dtype=torch.float8_e4m3fn, device=device)
+            outputs["scales"] = torch.empty((rows, 1), dtype=torch.float32, device=device)
         return outputs
+
+    def compared(self, out):
+        """What a check compares of a call: its result, with the scales of a row-scaled operand behind its codes."""
+        from . import torch_ref
+
+        return torch_ref.with_row_scales(out)
 
     def twin(self, reference):
         """The reference block this adapter is compared with: the norm at the kernel's rounding points, writing what the
@@ -1163,17 +1405,18 @@ class AddNormQuantDecodeBlock(EntryBlock):
     def compile(self, sequences: int, tokens: int) -> None:
         import torch
 
-        device, rows, hidden = torch.device(self.options.get("device", "cuda")), sequences * tokens, self.model.geometry.hidden
+        device, hidden = torch.device(self.options.get("device", "cuda")), self.model.geometry.hidden
         for site in self._sites():
             entry, form = self._build(device, site), dict(self.row.site_form(site))
-            x = torch.zeros((rows, hidden), dtype=torch.bfloat16, device=device)
-            residual = torch.zeros_like(x) if form.get("ADD") or form.get("STORE_RESIDUAL") else None
-            scale = self._scale(1.0, device) if form.get("QUANT") else None
-            try:
-                entry.compile()  # built while the run was planned (``first_use``): the entry finds its kernel
-                entry(x, residual, torch.zeros(hidden, dtype=torch.bfloat16, device=device), scale, **self._outputs(form, rows, device))
-            except NotImplementedError as error:  # after the plan nothing skips: the sentence says whose the decline is
-                raise RuntimeError(self._declined(error, "its first launch")) from error
+            scale = self._scale(1.0, device) if form.get("QUANT") in NORM_STATIC else None
+            for rows in self._run_rows(sequences, tokens):  # one kernel per form, whatever the row count: its first launch at each
+                x = torch.zeros((rows, hidden), dtype=torch.bfloat16, device=device)
+                residual = torch.zeros_like(x) if form.get("ADD") or form.get("STORE_RESIDUAL") else None
+                try:
+                    entry.compile()  # built while the run was planned (``first_use``): the entry finds its kernel
+                    entry(x, residual, torch.zeros(hidden, dtype=torch.bfloat16, device=device), scale, **self._outputs(form, rows, device))
+                except NotImplementedError as error:  # after the plan nothing skips: the sentence says whose the decline is
+                    raise RuntimeError(self._declined(error, "its first launch")) from error
 
     def launch_facts(self, rows: int, site: str = "") -> Facts:
         """The answers of the entry instance of ``site`` for ``rows``: the symbol of the kernel of that form (one per form,
@@ -1193,7 +1436,9 @@ class AddNormQuantDecodeBlock(EntryBlock):
         rows, device, where = int(branch.shape[0]), branch.device, f" at {site}" if site else ""
         self._served, self._site = (entry, rows), site  # what the call log of a traced step reads back (``serving``)
         if quant is not None and quant.fmt not in NORM_QUANT:
-            raise ValueError(f"cudnn.AddNormQuantDecode writes static 8-bit or 4-bit codes; this block is asked for {quant.fmt!r}")
+            raise ValueError(
+                f"cudnn.AddNormQuantDecode writes 8-bit codes (a static scale, or one per row) or 4-bit codes; this block is asked for {quant.fmt!r}"
+            )
         if (form["QUANT"] is None) != (quant is None) or (quant is not None and NORM_QUANT[quant.fmt] != form["QUANT"]):
             asked = "no quantised operand" if quant is None else f"a {quant.fmt} operand"
             writes = f"{form['QUANT']} codes" if form["QUANT"] is not None else "no codes"
@@ -1207,7 +1452,7 @@ class AddNormQuantDecodeBlock(EntryBlock):
         if starts:
             residual = torch.empty_like(branch)  # the stream starts here: the kernel writes the branch into it
         scale = None
-        if form["QUANT"] is not None:
+        if form["QUANT"] in NORM_STATIC:  # a row-scaled form is handed none: the kernel forms each row's scale from the row
             scale = self._scale(quant.scale, device, reciprocal=form["QUANT"] == "nvfp4")
         try:
             out, codes, scales = entry(branch, residual, weight, scale, **self._outputs(form, rows, device))
@@ -1215,6 +1460,8 @@ class AddNormQuantDecodeBlock(EntryBlock):
             raise RuntimeError(f"cudnn.AddNormQuantDecode declined the operands of this step: {error}") from error
         if form["QUANT"] == "e4m3_static":
             q = ScaledTensor(codes.view(torch.uint8), float(quant.scale))
+        elif form["QUANT"] == "e4m3_row":
+            q = ScaledTensor(codes.view(torch.uint8), scales.view(-1))  # one fp32 scale per row, as the kernel wrote them
         elif form["QUANT"] == "nvfp4":
             q = TiledBlockScaledTensor(codes, scales.view(torch.uint8), float(quant.scale))
         else:  # the form ends at the bf16 rows: no quantised operand
@@ -1370,6 +1617,10 @@ class Fp8ProjectionDecodeBlock(EntryBlock):
     _scales = None  # (activation scale, weight scale, device) -> the one-element fp32 tensor the kernel reads: built once per pair
     _site = ""  # of the last call
 
+    def _per_row(self) -> bool:
+        """Whether the row names the entry's scale form of one scale per weight row and one per row of the step."""
+        return dict(self.row.form).get("SCALE_FORM") == PER_CHANNEL_ROW
+
     def _arguments(self, site: str) -> dict:
         """The constructor arguments the form of ``site`` stands for.  A field this adapter cannot pass, or a form that
         leaves the split, the weight tile, the ring depth or the weight's shape to the entry, is a wrong table."""
@@ -1400,14 +1651,16 @@ class Fp8ProjectionDecodeBlock(EntryBlock):
         # a merge rule gives one scale per row is the family's to say, per call site (``scale_per_row``): a weight that is
         # one stored tensor has one scale under every rule.  A family that does not say is asked for the default rule
         per_row = getattr(self.model, "scale_per_row", None)
-        if rule != "largest_scale" and (not callable(per_row) or any(per_row(site, rule) for site in self._named())):
+        # ... and a row of the per-channel-row form reads the scale of every weight row: no merge rule is asked of it
+        if not self._per_row() and rule != "largest_scale" and (not callable(per_row) or any(per_row(site, rule) for site in self._named())):
             raise NotImplementedError(
                 f"cudnn.Fp8ProjectionDecode takes one scale per weight; the merge rule {rule!r} keeps one per weight row: load with the merge "
                 f'rule "largest_scale", or select another declared row of the block with --provider'
             )
         if self.facts.total_bytes and "device" in self.options:
             for site in self._sites():  # the first use, where the entry gates the toolchain, follows the memory sentence
-                self._check_claim(self._build(self.options["device"], site), sequences * tokens)
+                for rows in self._run_rows(sequences, tokens):
+                    self._check_claim(self._build(self.options["device"], site), rows)
 
     def _unmet(self) -> bool:
         """Beyond the part's target: the entry's page asks for a CuTe DSL that has the layer its kernel is written on."""
@@ -1474,46 +1727,71 @@ class Fp8ProjectionDecodeBlock(EntryBlock):
         if torch.device(self.options["device"]).type not in self.first_use_devices:
             return
         for site in self._sites():
-            try:
-                self._build(self.options["device"], site).compile(sequences * tokens)
-            except NotImplementedError as error:
-                if self._unmet():
-                    raise
-                raise ValueError(self._declined(error, "its first use")) from None
+            for rows in self._run_rows(sequences, tokens):  # the row count is part of the kernel: one build per count of the run
+                try:
+                    self._build(self.options["device"], site).compile(rows)
+                except NotImplementedError as error:
+                    if self._unmet():
+                        raise
+                    raise ValueError(self._declined(error, "its first use")) from None
 
     def compile(self, sequences: int, tokens: int) -> None:
         import torch
 
-        device, rows = torch.device(self.options.get("device", "cuda")), sequences * tokens
+        device = torch.device(self.options.get("device", "cuda"))
         for site in self._sites():
             entry, fields = self._build(device, site), dict(self.row.site_form(site))
             n, k = (fields[name] for name in PROJECTION_GEOMETRY)
             weight = torch.zeros((n, k), dtype=torch.uint8, device=device).view(torch.float8_e4m3fn)
-            activation = torch.zeros((rows, k), dtype=torch.uint8, device=device).view(torch.float8_e4m3fn)
-            out = torch.empty((rows, n), dtype=torch.bfloat16, device=device)
-            try:
-                entry.compile(rows)  # built while the run was planned (``first_use``): the entry finds its kernel
-                entry(weight, activation, self._scale(1.0, 1.0, device), out)  # the first launch of the compiled kernel, before the first step
-            except NotImplementedError as error:  # after the plan nothing skips: the sentence says whose the decline is
-                raise RuntimeError(self._declined(error, "its first launch")) from error
+            for rows in self._run_rows(sequences, tokens):  # the row count is part of the kernel: its first launch at each count of the run
+                activation = torch.zeros((rows, k), dtype=torch.uint8, device=device).view(torch.float8_e4m3fn)
+                out = torch.empty((rows, n), dtype=torch.bfloat16, device=device)
+                scale = self._scale(1.0, 1.0, device)
+                if self._per_row():  # one scale per weight row, one per row of the step
+                    scale = (torch.ones(n, dtype=torch.float32, device=device), torch.ones(rows, dtype=torch.float32, device=device))
+                try:
+                    entry.compile(rows)  # built while the run was planned (``first_use``): the entry finds its kernel
+                    entry(weight, activation, scale, out)  # the first launch of the compiled kernel, before the first step
+                except NotImplementedError as error:  # after the plan nothing skips: the sentence says whose the decline is
+                    raise RuntimeError(self._declined(error, "its first launch")) from error
+
+    def _row_scales(self, qx, stored) -> tuple:
+        """The two scale vectors of a call in the per-channel-row form, as the device holds them: the weight's fp32 scale per
+        row (the loader's) and the operand's per row of the step (the block in front formed them).  A weight or an operand
+        with ONE scale is the other form's: a ``ValueError`` that names which."""
+        import torch
+
+        weight_rows = isinstance(stored, ScaledTensor) and isinstance(stored.scale, torch.Tensor)
+        operand_rows = isinstance(qx, ScaledTensor) and isinstance(qx.scale, torch.Tensor)
+        if not weight_rows or not operand_rows:
+            which = "weight" if not weight_rows else "operand"
+            raise ValueError(
+                f"provider row {self.row.key}: its form is SCALE_FORM {PER_CHANNEL_ROW!r}, one scale per weight row and one per row of the step; "
+                f"the {which} of this call has no scale per row"
+            )
+        return stored.scale, qx.scale
 
     def __call__(self, qx, weight, site=""):
         import torch
 
         stored = getattr(weight, "stored", None)
-        if not isinstance(stored, ScaledTensor) or isinstance(stored.scale, torch.Tensor):
+        if self._per_row():
+            scale = self._row_scales(qx, stored)
+        elif not isinstance(stored, ScaledTensor) or isinstance(stored.scale, torch.Tensor):
             has = "one scale per weight row" if isinstance(stored, ScaledTensor) else "no stored 8-bit codes"
             raise ValueError(
                 f"cudnn.Fp8ProjectionDecode multiplies on the stored 8-bit weight with its one scale; the weight of this call has {has}: "
                 "the weights of this session were loaded for another plan (plan every session of a run before the first load: Session.plan_table)"
             )
-        if not isinstance(qx, ScaledTensor):
-            raise ValueError(f"cudnn.Fp8ProjectionDecode multiplies static 8-bit codes; this block is handed {type(qx).__name__}")
+        elif not isinstance(qx, ScaledTensor) or isinstance(qx.scale, torch.Tensor):
+            has = "one scale per row" if isinstance(qx, ScaledTensor) else type(qx).__name__
+            raise ValueError(f"cudnn.Fp8ProjectionDecode multiplies static 8-bit codes; this block is handed {has}")
         device, rows = qx.codes.device, int(qx.codes.shape[0])
         entry = self._build(device, site)
         self._served, self._site = (entry, rows), site  # what the call log of a traced step reads back (``serving``)
         out = torch.empty((rows, stored.codes.shape[0]), dtype=torch.bfloat16, device=device)  # this call's own
-        scale = self._scale(qx.scale, stored.scale, device)
+        if not self._per_row():
+            scale = self._scale(qx.scale, stored.scale, device)
         try:
             entry(stored.codes.view(torch.float8_e4m3fn), qx.codes.view(torch.float8_e4m3fn), scale, out)
         except NotImplementedError as error:

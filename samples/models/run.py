@@ -117,8 +117,10 @@ One request, one sequence.  The prompt goes through decode steps, each but the f
 every step is the drafter's passes, one verify step of the drafted tokens behind the token kept last, and ONE host
 read, after which the loop of this program (``_speculate``) counts the drafted tokens the model would have chosen itself
 and keeps them.  Every token after the first is a greedy token of a verify step; the drafter decides how many tokens a
-step keeps, never which.  Every block of the drafter is a reference chain in every stack (its embedding lookup is
-PyTorch's gather): such a run states no speed and prints no rate, and the performance mode, ``--no-capture`` and
+step keeps, never which.  Every block of the drafter has a reference chain in every stack (its embedding lookup is
+PyTorch's gather); in the stacks ``native`` and ``fe-entries`` on compute capability 10.0 nine of the 18 block calls of
+a pass run on kernels of cuDNN Frontend, each judged against its reference chain by the run's checks, and the others
+on their chains.  Such a run states no speed and prints no rate, and the performance mode, ``--no-capture`` and
 ``--dump-census`` are refused beside it.
 
 The stack of the model's blocks is ``native`` unless ``--stack`` names another, as in a plain run: the verify step and
@@ -682,6 +684,21 @@ def _plain_run(args) -> int:
     return 0 if passed else 1
 
 
+def _drafter_line(session) -> str:
+    """The line of a run with draft tokens that says what served the drafter's passes, from the drafter's plan: how many of
+    the block calls of a pass ran on a provider and were judged against their reference chains by the run's checks, and
+    how many on the reference chains themselves, which nothing is compared with."""
+    calls = session.drafter.calls()
+    served = {name: calls[name] for name, block in session.draft_plan.items() if block.provider != "PyTorch"}
+    if not served:
+        return "the drafter ran on reference blocks: none of its blocks was compared with a provider (no provider serves them yet)"
+    on_kernels, of = sum(served.values()), sum(calls.values())
+    return (
+        f"the drafter ran {on_kernels} of the {of} block calls of a pass on kernels of cuDNN Frontend ({', '.join(served)}), each compared with its "
+        f"reference block by the checks above; the other {of - on_kernels} ran on reference blocks, which no provider serves yet"
+    )
+
+
 def _speculate(session, text, rule, prompt, sampling, forced=None, sink=None):
     """One prompt through the loop of speculative decoding, the traced pass and the report.  Returns ``(the new tokens, the
     count every step kept, the count every step was scheduled to keep -- None on the drafter's own proposals)``.
@@ -917,7 +934,10 @@ def _draft_run(args) -> int:
         check_kernels=args.check_kernels,
     )
     # the plain session loads: it is handed the checkpoint.  It makes the token stream of a seeded run and is what every run is compared with
-    plain = Session(model, text, checkpoint=checkpoint, record_steps=1 if real else None, **common)
+    # ... on the model's rows alone: a --provider that names a block of the drafter selects a row of the drafter's plan, which the
+    # session with the drafter resolves
+    of_model = {block: key for block, key in overrides.items() if block not in drafter.provider_table}
+    plain = Session(model, text, checkpoint=checkpoint, record_steps=1 if real else None, **{**common, "overrides": of_model})
     recorded = max(DRAFT_CHECKED_PROMPT_STEPS, DRAFT_TRACED_STEPS) if real else None
     session = Session(model, text, share=plain, draft_tokens=drafted, drafter=drafter, record_steps=recorded, **common)
     if args.stack != "reference":  # said before a phase that prints nothing, outside its timed interval
@@ -1023,7 +1043,7 @@ def _draft_run(args) -> int:
             _say(f"{DRAFT_TAG} token ids and kept counts of {len(dumped)} prompt(s) written to {os.path.basename(args.dump_tokens)}")
     weights = "checkpoint weights, greedy decoding" if real else "seeded weights: the output is not language"
     _say(f"{DRAFT_TAG} {weights}; ids hash {digest.hexdigest()[:12]}")
-    _say(f"{DRAFT_TAG} the drafter ran on reference blocks: none of its blocks was compared with a provider (no provider serves them yet)")
+    _say(f"{DRAFT_TAG} {_drafter_line(session)}")
     verdict = _verdict(args.stack, passed, judged, unobserved)
     if unwritten:  # the run is done and its verdict stands, but what was asked for is not there
         _say(f"{DRAFT_TAG} ERROR {'; '.join(unwritten)} (the run itself: {verdict})")

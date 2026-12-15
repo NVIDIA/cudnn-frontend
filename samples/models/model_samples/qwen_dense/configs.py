@@ -38,10 +38,13 @@ linear-attention call is the FP8 projection entry's in a verify step, in a split
 agreement.
 
 The checkpoint's drafter has a table of its own, ``DRAFTER_PROVIDERS``: one row per block of its draft pass, in every
-stack, at any row count.  Every block of it is a reference chain -- no kernel serves a drafter here yet -- and its
+stack, at any row count.  Nine of the 18 calls of a pass have a kernel row above their reference chain in the two checked
+stacks on compute capability 10.0 (the norm pair, the five multiplies, the two norm + quantise calls, the gate: the
+entries that take or form one scale per row); every other block of it is a reference chain, and its
 embedding lookup is PyTorch's gather.  A pass calls its multiply at five sites and its norm at two
-(``DRAFT_PROJECTION_SITES``, ``DRAFT_NORM_SITES``: the names ``QwenDenseDrafter.sites()`` hands the blocks); the rows
-name no form for them, because a reference chain is called in none.
+(``DRAFT_PROJECTION_SITES``, ``DRAFT_NORM_SITES``: the names ``QwenDenseDrafter.sites()`` hands the blocks); a kernel row
+names the form of its entry at each of them (``DRAFT_PROJECTION_FORMS``, ``DRAFT_NORM_FORMS``), and a reference chain
+names none, because it is called in none.
 """
 
 from __future__ import annotations
@@ -551,17 +554,105 @@ DRAFT_NORM_SITES = (
     ("mlp", (("ADD", True),)),
 )
 
-#: the blocks of one pass of the checkpoint's drafter.  Every row serves every stack, every GPU class and any row count:
-#: the first pass of a step behind a verify step runs at sequences x tokens rows and every other pass at one row per
-#: sequence, on the same rows of this table
+#: the kernel of the drafter's multiply at each call site, stated whole and never left to the entry's pick: the weight's
+#: shape, the split (a numerics attribute: each of the five is one served byte class of the entry's per-channel-row scale
+#: form), the weight rows per thread block and the depth of the operand ring -- the entry's own table for 1 to 32 rows
+DRAFT_PROJECTION_FORMS = (
+    ("fc", (("OUT_FEATURES", 5120), ("IN_FEATURES", 10240), ("SPLIT_K", 2), ("MMA_M", 64), ("STAGES", 11))),
+    ("qkv", (("OUT_FEATURES", 14336), ("IN_FEATURES", 5120), ("SPLIT_K", 1), ("MMA_M", 128), ("STAGES", 8))),
+    ("o", (("OUT_FEATURES", 5120), ("IN_FEATURES", 6144), ("SPLIT_K", 2), ("MMA_M", 64), ("STAGES", 11))),
+    ("gate_up", (("OUT_FEATURES", 34816), ("IN_FEATURES", 5120), ("SPLIT_K", 4), ("MMA_M", 64), ("STAGES", 7))),
+    ("down", (("OUT_FEATURES", 5120), ("IN_FEATURES", 17408), ("SPLIT_K", 2), ("MMA_M", 64), ("STAGES", 11))),
+)
+#: the forms the add + RMSNorm + quantise kernel is called in by the drafter, by call site: the residual mode (the layer's
+#: input norm starts the residual stream of the pass from its rows, the norm in front of the MLP adds to it in place) and
+#: what it writes -- 8-bit codes with one scale per row, formed from the row, and no bf16 rows: the multiply behind each
+#: reads the codes and the scales
+DRAFT_NORM_FORMS = (
+    ("input", (("ADD", False), ("STORE_RESIDUAL", True), ("BF16_OUT", False), ("QUANT", "e4m3_row"))),
+    ("mlp", (("ADD", True), ("STORE_RESIDUAL", False), ("BF16_OUT", False), ("QUANT", "e4m3_row"))),
+)
+#: the launch form of a drafter's kernel: an ordinary launch.  Its neighbours in a pass are reference chains, which wait for
+#: nothing and release nothing; neither knob changes a byte
+DRAFT_LAUNCH = (("PDL", False), ("PDL_RELEASE", False))
+#: the published widths the drafter's kernels serve: its hidden width, its MLP and its attention heads.  A checkpoint of
+#: the family with another width keeps the block on the reference chain below its kernel row
+DRAFT_WIDTHS = (("hidden", 5120), ("mlp", 17408), ("attn_heads", 24), ("attn_head_dim", 256), ("attn_kv_heads", 4))
+
+#: the blocks of one pass of the checkpoint's drafter.  The last row of every block serves every stack, every GPU class
+#: and any row count: the first pass of a step behind a verify step runs at sequences x tokens rows and every other pass at
+#: one row per sequence, on the same rows of this table.  Four blocks -- nine of the 18 calls of a pass -- have a kernel
+#: row above it for the two checked stacks on compute capability 10.0 (the class these rows were run on; kept as it is
+#: until a row is run on another): the two norms in front of the first multiply, the five multiplies, the two norm +
+#: quantise calls and the gate.  A pass whose rows a kernel row does not serve is on the chain below it
 DRAFTER_PROVIDERS = {
     "draft.embedding": [ProviderRow(*ANY, "torch.index_select", EVERY, serves="any")],
-    "draft.pre_fc_norm": [ProviderRow(*ANY, "torch_ref.pre_fc_norm_quantize", EVERY, serves="any", fallback="reference chain")],
-    "draft.projection": [ProviderRow(*ANY, "torch_ref.linear", EVERY, serves="any", fallback="reference chain")],
-    "draft.norm_quantize": [ProviderRow(*ANY, "torch_ref.add_norm_quantize", EVERY, serves="any", fallback="reference chain")],
+    "draft.pre_fc_norm": [
+        ProviderRow(
+            ("cc10.0",),
+            (1, 1024),
+            (1, None),
+            "fe.norm_pair_quant_decode",
+            CHECKED_STACKS,
+            serves="rows 1-1,024, hidden 5120",
+            band="norm_row_fp8",
+            form=DRAFT_LAUNCH,
+            rows=(1, 1024),
+            widths=DRAFT_WIDTHS,
+        ),
+        ProviderRow(*ANY, "torch_ref.pre_fc_norm_quantize", EVERY, serves="any", fallback="reference chain"),
+    ],
+    "draft.projection": [
+        ProviderRow(
+            ("cc10.0",),
+            (1, 32),
+            (1, None),
+            "fe.fp8_projection_decode",
+            CHECKED_STACKS,
+            serves="rows 1-32, the drafter's five weights, a scale per weight row and per row of the step",
+            band="bf16_rounding",
+            # the entry's other scale form: the weight's fp32 scale per row and the operand's per row of the step are both
+            # read on the device; the tensor memory is released late, which is the one release this scale form takes
+            form=(("SCALE_FORM", "per_channel_row"), ("TMEM_COLS", 32), ("PREWAIT_WEIGHTS", True), ("HOLD_TMEM", True), *DRAFT_LAUNCH),
+            rows=(1, 32),
+            sites=DRAFT_PROJECTION_FORMS,
+            widths=DRAFT_WIDTHS,
+        ),
+        ProviderRow(*ANY, "torch_ref.linear", EVERY, serves="any", fallback="reference chain"),
+    ],
+    "draft.norm_quantize": [
+        ProviderRow(
+            ("cc10.0",),
+            (1, 1024),
+            (1, None),
+            "fe.add_norm_quant_decode",
+            CHECKED_STACKS,
+            serves="rows 1-1,024, hidden 5120",
+            band="norm_row_fp8",
+            form=DRAFT_LAUNCH,
+            rows=(1, 1024),
+            sites=DRAFT_NORM_FORMS,
+            widths=DRAFT_WIDTHS,
+        ),
+        ProviderRow(*ANY, "torch_ref.add_norm_quantize", EVERY, serves="any", fallback="reference chain"),
+    ],
     "draft.attention.prepare": [ProviderRow(*ANY, "torch_ref.attention_prepare", EVERY, serves="any", fallback="reference chain")],
     "draft.attention.core": [ProviderRow(*ANY, "torch_ref.attention", EVERY, serves="any", fallback="reference chain over a plain cache of the drafter's own")],
-    "draft.gate_quantize": [ProviderRow(*ANY, "torch_ref.gate_row_quantize", EVERY, serves="any", fallback="reference chain")],
+    "draft.gate_quantize": [
+        ProviderRow(
+            ("cc10.0",),
+            (1, 160),
+            (1, None),
+            "fe.attention_gate_row_quant_decode",
+            CHECKED_STACKS,
+            serves="rows 1-160, width 6144",
+            band="gate_row_fp8",
+            form=DRAFT_LAUNCH,
+            rows=(1, 160),
+            widths=DRAFT_WIDTHS,
+        ),
+        ProviderRow(*ANY, "torch_ref.gate_row_quantize", EVERY, serves="any", fallback="reference chain"),
+    ],
     "draft.silu_mul": [ProviderRow(*ANY, "torch_ref.silu_mul", EVERY, serves="any", fallback="reference chain")],
     "draft.activation_quantize": [ProviderRow(*ANY, "torch_ref.quantize", EVERY, serves="any", fallback="reference chain")],
     "draft.final_norm": [ProviderRow(*ANY, "torch_ref.add_norm_quantize", EVERY, serves="any", fallback="reference chain")],
