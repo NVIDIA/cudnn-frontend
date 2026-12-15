@@ -35,8 +35,7 @@ UNWRITTEN = -(1 << 30)  # what a device case leaves in the prologue's tables in 
 
 class Family(NamedTuple):
     """One prefill family: its kernel and forward-host modules, the host's compile cache and run function, its chunk size,
-    the sequence length of the device cell (a partial last wave of 4 x 48 tiles on every supported part, admitted by the
-    cost model) and the extra ``build_cfg`` flags of its level build."""
+    the sequence length of the device cell (see ``cell_sequences``) and the extra ``build_cfg`` flags of its level build."""
 
     prefill: str
     host: str
@@ -127,6 +126,18 @@ def facts(variant, sequences, chunks, heads=48, heads_key=48, sms=152, **changes
         expand_num=family.expand,
     )
     return engine.LevelFacts(**dict(base, **changes))
+
+
+def cell_sequences(variant, sms):
+    """The device cell's sequence count: the fewest sequences, from 4, of ``cell_tokens`` tokens on 48 heads that the
+    admission takes on a part of ``sms`` SMs.  A fixed count is under one wave on a part with more SMs than its tiles,
+    which the admission refuses for its shape."""
+    prefill, _ = modules(variant)
+    family = FAMILIES[variant]
+    chunks = family.cell_tokens * family.expand // family.b_t
+    admitted = [n for n in range(4, 17) if engine.level_plan_refusal(prefill, facts(variant, n, chunks, sms=sms)) is None]
+    assert admitted, f"no {variant} cell of 4 to 16 sequences is admitted on {sms} SMs"
+    return admitted[0]
 
 
 ADMITTED = {
@@ -268,19 +279,17 @@ def in_place(backend, case, packed, **kw):
 @pytest.mark.L0
 @pytest.mark.parametrize("frost", list(FAMILIES), indirect=True)
 def test_levelled_plan_keeps_the_uncut_plans_bytes(frost, request):
-    """The family's cell in place (4 sequences on 48 heads: a partial last wave the cost model admits on every supported
-    part).  The levelled build is made and the prologue writes the levelled table -- both tables as the host form has them
+    """The family's cell in place (``cell_sequences`` sequences on 48 heads: a partial last wave the cost model admits on
+    this part).  The levelled build is made and the prologue writes the levelled table -- both tables as the host form has them
     -- every level word a row sets reads the lanes of compute group 1 behind the launch in the first bank, any other bank
     (the exact launch of a steep pair) is untouched, and output and final state are bitwise the uncut plan's (the two-buffer
     call under ``batch_invariant``, which refuses the levelled table and the tail) and agree with the fp64 reference."""
     backend, built, regions = frost
     variant = request.node.callspec.params["frost"]
-    prefill, _ = modules(variant)
     family = FAMILIES[variant]
     sms = multiprocessor_count(current_device())
     chunks = family.cell_tokens * family.expand // family.b_t
-    case = make_case(variant, torch.bfloat16, seq_lens=[family.cell_tokens] * 4, H=48, lo=0.9)
-    assert engine.level_plan_refusal(prefill, facts(variant, 4, chunks, sms=sms)) is None, "the cell is admitted on every supported part"
+    case = make_case(variant, torch.bfloat16, seq_lens=[family.cell_tokens] * cell_sequences(variant, sms), H=48, lo=0.9)
     packed = random_state(case)
     o_off, fs_off = run_fwd(backend, case, initial_state=packed.clone(), output_final_state=True, batch_invariant=True)
     torch.cuda.synchronize()
@@ -314,7 +323,7 @@ def test_uneven_chunk_counts_take_the_uncut_table(frost, request):
     variant = request.node.callspec.params["frost"]
     family = FAMILIES[variant]
     tokens = family.cell_tokens
-    lengths = [tokens + 1, tokens - 1, tokens, tokens]
+    lengths = [tokens + 1, tokens - 1] + [tokens] * (cell_sequences(variant, multiprocessor_count(current_device())) - 2)
     case = make_case(variant, torch.bfloat16, seq_lens=lengths, H=48, lo=0.9)
     packed = random_state(case)
     o_off, fs_off = run_fwd(backend, case, initial_state=packed.clone(), output_final_state=True, batch_invariant=True)
@@ -352,7 +361,8 @@ def test_two_state_buffers_run_the_uncut_build(frost, request):
     backend, built, regions = frost
     variant = request.node.callspec.params["frost"]
     family = FAMILIES[variant]
-    case = make_case(variant, torch.bfloat16, seq_lens=[family.cell_tokens] * 4, H=48, lo=0.9)
+    sequences = cell_sequences(variant, multiprocessor_count(current_device()))
+    case = make_case(variant, torch.bfloat16, seq_lens=[family.cell_tokens] * sequences, H=48, lo=0.9)
     packed = random_state(case)
 
     def forward(two_buffers):
