@@ -786,9 +786,11 @@ def _try_causal_conv1d_se_dense(x: Tensor, weight: Tensor, bias: Optional[Tensor
     qualified = dense.DENSE_CAPABILITIES if dense._tuned(x, weight, bias, activation) else QUALIFIED_CAPABILITIES
     if torch.cuda.get_device_capability(x.device) not in qualified:
         return None
+    # SE's adapters do not check operand shapes; a malformed bias must not reach the kernels.
+    _validate_causal_conv1d_sequence_contract(x, weight, bias, None, None, None, False, None)
     try:
         result = dense.dense_causal_conv1d(x, weight, bias, activation)
-    except (NotImplementedError, ValueError, TypeError):
+    except (ImportError, NotImplementedError, ValueError, TypeError):
         return None
     _record_causal_conv1d_route("se")
     return result

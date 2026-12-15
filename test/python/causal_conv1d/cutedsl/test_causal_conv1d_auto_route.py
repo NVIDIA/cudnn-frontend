@@ -111,11 +111,103 @@ def test_inference_stays_native_when_se_declines(case):
     weight = torch.randn((channels, 4), device="cuda", dtype=weight_dtype, generator=generator) * 0.25
     assert not _se_admits(x, weight, cu_seqlens=cu_seqlens)
 
+    arch = importlib.import_module("cudnn._causal_conv1d_arch")
+    if not arch.is_functional_arch(torch.cuda.get_device_capability()):
+        # Without a native kernel these calls have no route at all.
+        with pytest.raises(NotImplementedError), torch.no_grad():
+            causal_conv1d(x, weight, None, "silu", cu_seqlens=cu_seqlens)
+        return
     with torch.no_grad():
         output = causal_conv1d(x, weight, None, "silu", cu_seqlens=cu_seqlens)
     assert _route() in ("native-inference", "generic-cudnn")
     expected, _ = _reference(x, weight, None, cu_seqlens, None)
     torch.testing.assert_close(output.float(), expected, atol=3e-2, rtol=3e-2)
+
+
+class _LaunchSentinel(Exception):
+    """Raised by a stubbed SE launch: reaching a kernel means a check was skipped."""
+
+
+def _refuse_launch(*args, **kwargs):
+    raise _LaunchSentinel
+
+
+@pytest.mark.parametrize("bias_shape", ["short", "oversized", "rank-two"])
+@pytest.mark.parametrize("layout", ["tuned-bf16-channel-last", "general-fp32-ncw"])
+def test_dense_route_rejects_malformed_bias_before_launch(monkeypatch, layout, bias_shape):
+    from cudnn.ops import causal_conv1d
+
+    dense = importlib.import_module("cudnn.causal_conv1d_se.dense")
+    monkeypatch.setattr(dense, "_launch", _refuse_launch)
+    monkeypatch.setattr(dense, "launch", _refuse_launch)
+    generator = torch.Generator(device="cuda").manual_seed(20261220)
+    channels = 264
+    if layout.startswith("tuned"):
+        dtype = torch.bfloat16
+        x = _channel_last(2, channels, 64, dtype, generator)
+    else:
+        dtype = torch.float32
+        x = torch.randn((2, channels, 64), device="cuda", dtype=dtype, generator=generator)
+    weight = torch.randn((channels, 4), device="cuda", dtype=dtype, generator=generator)
+    shape = {"short": (8,), "oversized": (channels + 8,), "rank-two": (channels, 1)}[bias_shape]
+    bias = torch.randn(shape, device="cuda", dtype=dtype, generator=generator)
+
+    with pytest.raises(ValueError, match="bias"), torch.no_grad():
+        causal_conv1d(x, weight, bias, "silu")
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["tuned-bf16", "general-fp16"])
+def test_dense_se_backward_realigns_an_offset_gradient(monkeypatch, dtype):
+    from cudnn.ops import causal_conv1d
+
+    dense = importlib.import_module("cudnn.causal_conv1d_se.dense")
+    generator = torch.Generator(device="cuda").manual_seed(20261221)
+    batch, channels, tokens = 1, 264, 96
+    x = _channel_last(batch, channels, tokens, dtype, generator).detach().requires_grad_()
+    weight = (torch.randn((channels, 4), device="cuda", dtype=dtype, generator=generator) * 0.25).requires_grad_()
+    bias = (torch.randn((channels,), device="cuda", dtype=dtype, generator=generator) * 0.25).requires_grad_()
+    if not _se_dense_qualified(x, weight, bias):
+        pytest.skip("dense SE is not qualified on this GPU")
+    # A contiguous channel-last gradient that starts one element past an aligned address.
+    storage = torch.randn((batch * tokens * channels + 1,), device="cuda", dtype=dtype, generator=generator) * 0.25
+    offset_dy = storage[1:].view(batch, tokens, channels).transpose(1, 2)
+    aligned_dy = offset_dy.transpose(1, 2).clone().transpose(1, 2)
+    assert offset_dy.data_ptr() % 16 and not aligned_dy.data_ptr() % 16
+
+    addresses = []
+    private_launch, public_launch = dense._launch, dense.launch
+
+    def record(tensors):
+        addresses.extend(t.data_ptr() % 16 for t in tensors if isinstance(t, torch.Tensor))
+
+    def spy_private(kind, tensors):
+        record(tensors)
+        return private_launch(kind, tensors)
+
+    def spy_public(entry, symbol, digest, tensors, constants):
+        record(tensors)
+        return public_launch(entry, symbol, digest, tensors, constants)
+
+    monkeypatch.setattr(dense, "_launch", spy_private)
+    monkeypatch.setattr(dense, "launch", spy_public)
+    previous = torch.are_deterministic_algorithms_enabled()
+    torch.use_deterministic_algorithms(False)
+    gradients = {}
+    try:
+        for name, dy in (("aligned", aligned_dy), ("offset", offset_dy)):
+            for tensor in (x, weight, bias):
+                tensor.grad = None
+            output = causal_conv1d(x, weight, bias, "silu")
+            assert _route() == "se"
+            output.backward(dy)
+            gradients[name] = [tensor.grad.clone() for tensor in (x, weight, bias)]
+    finally:
+        torch.use_deterministic_algorithms(previous)
+
+    assert addresses and not any(addresses)
+    torch.testing.assert_close(gradients["offset"][0], gradients["aligned"][0], atol=0, rtol=0)
+    for offset, aligned in zip(gradients["offset"][1:], gradients["aligned"][1:]):
+        torch.testing.assert_close(offset.float(), aligned.float(), atol=1e-2, rtol=1e-2)
 
 
 def _dense_reference_gradients(x, weight, bias, dy):
