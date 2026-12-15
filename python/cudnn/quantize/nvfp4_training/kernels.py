@@ -23,6 +23,7 @@ from .primitives import (
     ld_u32_relaxed_gpu_addr,
     max_abs_bf16x2,
     max_abs_f16x2,
+    NVFP4_INVERSE_SPLIT,
     pack_e2m1_16_rn,
     pack_e2m1_16_sr,
     philox4x32_7,
@@ -66,6 +67,41 @@ def _compute_scale_and_inv(amax: Float32, encode: Float32):
     return scale_e4m3, inv
 
 
+@cute.jit
+def _split_encode(encode: Float32):
+    """Split large encode scales (> 0x1.fffffep+118) into (pre_scale, eff_enc) so eff_enc * rcp(scale) never clamps."""
+    split = encode > Float32(NVFP4_INVERSE_SPLIT)
+    pre_scale = cutlass.select_(split, Float32(512.0), Float32(1.0))
+    eff_enc = cutlass.select_(split, encode * Float32(1.0 / 512.0), encode)
+    return pre_scale, eff_enc
+
+
+@cute.jit
+def _compute_scale_and_inv_split(amax: Float32, encode: Float32, eff_enc: Float32):
+    """Compute E4M3 block scale and matching FP32 reciprocal using split scaling above NVFP4_INVERSE_SPLIT."""
+    split = encode > Float32(NVFP4_INVERSE_SPLIT)
+    scaled = cutlass.select_(
+        split,
+        ((amax * Float32(512.0)) * eff_enc) * cute.arch.rcp_approx(Float32(6.0)),
+        (amax * encode) * cute.arch.rcp_approx(Float32(6.0)),
+    )
+    scale_e4m3 = cute.math.min(scaled, Float32(448.0)).to(cutlass.Float8E4M3FN)
+    widened = scale_e4m3.to(Float32)
+    inv = Float32(0.0)
+    if widened > Float32(0.0):
+        inv = cute.math.min(eff_enc * cute.arch.rcp_approx(widened), Float32(3.402823466e38))
+    return scale_e4m3, inv
+
+
+@cute.jit
+def _prescale_16(values, pre_scale: Float32):
+    """Multiply a 16-element FP32 register vector by `pre_scale` (1.0 in normal range, 512.0 above NVFP4_INVERSE_SPLIT)."""
+    out = cute.make_rmem_tensor((16,), Float32)
+    for i in cutlass.range_constexpr(0, 16, 2):
+        out[i], out[i + 1] = cute.arch.mul_packed_f32x2((values[i], values[i + 1]), (pre_scale, pre_scale), rnd="rn", ftz=False)
+    return out
+
+
 class _FastAmaxScaleKernel:
     """Single-kernel zero-memset 4x-unrolled hardware BF16x2/FP16x2 amax -> [encode_scale, decode_scale]."""
 
@@ -83,7 +119,6 @@ class _FastAmaxScaleKernel:
         warp = tid >> 5
         sm = cutlass.memory.SmemAllocator().allocate_tensor(Uint32, cute.make_layout(self.WARPS), byte_alignment=16)
 
-        best_f32 = Float32(0.0)
         step = Int64(cute.arch.grid_dim()[0]) * Int64(self.THREADS)
         step2 = step + step
         step3 = step2 + step
@@ -282,6 +317,7 @@ class _Nvfp4RowwiseQuantKernel:
         total = Int64(m_rows) * Int64(k_groups)
         step = Int64(cute.arch.grid_dim()[0]) * Int64(256)
         encode = encode_scale[0]
+        pre_scale, eff_enc = _split_encode(encode)
         k_g64 = Int64(k_groups)
         k_gp64 = Int64(k_groups_pad)
 
@@ -304,15 +340,16 @@ class _Nvfp4RowwiseQuantKernel:
             else:
                 amax = raw_amax_16(raw, self.in_dtype)
 
-            scale_e4m3, inv = _compute_scale_and_inv(amax, encode)
+            scale_e4m3, inv = _compute_scale_and_inv_split(amax, encode, eff_enc)
+            pvals = _prescale_16(vals, pre_scale)
 
             if cutlass.const_expr(self.sr):
                 c0 = (gid & Int64(0xFFFFFFFF)).to(Uint32)
                 c1 = (gid >> Int64(32)).to(Uint32)
                 r0, r1, r2, r3 = philox4x32_7(c0, c1, rng_offset, Uint32(0), rng_seed, 0xA5A55A5A)
-                word = pack_e2m1_16_sr(vals, inv, r0, r1, r2, r3)
+                word = pack_e2m1_16_sr(pvals, inv, r0, r1, r2, r3)
             else:
-                word = pack_e2m1_16_rn(vals, inv)
+                word = pack_e2m1_16_rn(pvals, inv)
 
             packed[gid] = word
             if cutlass.const_expr(self.swizzle_scales):
@@ -392,6 +429,7 @@ class _Nvfp4DualQuantKernel:
         sm = cutlass.memory.SmemAllocator().allocate_tensor(self.in_dtype, cute.make_layout(128 * 128), byte_alignment=16)
 
         encode = encode_scale[0]
+        pre_scale, eff_enc = _split_encode(encode)
         local_r_base = tid >> 3
         local_g = tid & 7
         k_groups = Int64(k_cols) >> Int64(4)
@@ -444,7 +482,8 @@ class _Nvfp4DualQuantKernel:
                         a2 = max_abs_f16x2(uhi[0], uhi[1])
                         a3 = max_abs_f16x2(uhi[2], uhi[3])
                         amax_r = f16x2_abs_max_to_f32(max_abs_f16x2(max_abs_f16x2(a0, a1), max_abs_f16x2(a2, a3)))
-                    scale_r, inv_r = _compute_scale_and_inv(amax_r, encode)
+                    scale_r, inv_r = _compute_scale_and_inv_split(amax_r, encode, eff_enc)
+                    pvals = _prescale_16(vals, pre_scale)
                     out_r_idx = row * k_groups + grp_k
                     if cutlass.const_expr(self.sr):
                         r0, r1, r2, r3 = philox4x32_7(
@@ -455,9 +494,9 @@ class _Nvfp4DualQuantKernel:
                             rng_seed,
                             0x13579BDF,
                         )
-                        word_r = pack_e2m1_16_sr(vals, inv_r, r0, r1, r2, r3)
+                        word_r = pack_e2m1_16_sr(pvals, inv_r, r0, r1, r2, r3)
                     else:
-                        word_r = pack_e2m1_16_rn(vals, inv_r)
+                        word_r = pack_e2m1_16_rn(pvals, inv_r)
                     row_packed[out_r_idx] = word_r
                     if cutlass.const_expr(self.swizzle_scales):
                         sr_idx = scale_index_f8_128x4(row, grp_k, Int64(k_groups_pad))
@@ -481,7 +520,8 @@ class _Nvfp4DualQuantKernel:
                     if cutlass.const_expr(self.rht_row):
                         rht16_inplace(vals, self.rht_sign_mask)
                     amax_r = cute.math.abs(vals.load()).reduce(cute.ReductionOp.MAX, Float32(0.0), 0)
-                    scale_r, inv_r = _compute_scale_and_inv(amax_r, encode)
+                    scale_r, inv_r = _compute_scale_and_inv_split(amax_r, encode, eff_enc)
+                    pvals = _prescale_16(vals, pre_scale)
                     out_r_idx = row * k_groups + grp_k
                     if cutlass.const_expr(self.sr):
                         r0, r1, r2, r3 = philox4x32_7(
@@ -492,9 +532,9 @@ class _Nvfp4DualQuantKernel:
                             rng_seed,
                             0x13579BDF,
                         )
-                        word_r = pack_e2m1_16_sr(vals, inv_r, r0, r1, r2, r3)
+                        word_r = pack_e2m1_16_sr(pvals, inv_r, r0, r1, r2, r3)
                     else:
-                        word_r = pack_e2m1_16_rn(vals, inv_r)
+                        word_r = pack_e2m1_16_rn(pvals, inv_r)
                     row_packed[out_r_idx] = word_r
                     if cutlass.const_expr(self.swizzle_scales):
                         sr_idx = scale_index_f8_128x4(row, grp_k, Int64(k_groups_pad))
@@ -528,7 +568,8 @@ class _Nvfp4DualQuantKernel:
                     amax_c = cute.math.abs(cvals.load()).reduce(cute.ReductionOp.MAX, Float32(0.0), 0)
                 else:
                     amax_c = raw_amax_16(raw_c, self.in_dtype)
-                scale_c, inv_c = _compute_scale_and_inv(amax_c, encode)
+                scale_c, inv_c = _compute_scale_and_inv_split(amax_c, encode, eff_enc)
+                pcvals = _prescale_16(cvals, pre_scale)
                 out_c_idx = col * m_groups + grp_m
                 if cutlass.const_expr(self.sr):
                     r0, r1, r2, r3 = philox4x32_7(
@@ -539,9 +580,9 @@ class _Nvfp4DualQuantKernel:
                         rng_seed,
                         0x2468ACE0,
                     )
-                    word_c = pack_e2m1_16_sr(cvals, inv_c, r0, r1, r2, r3)
+                    word_c = pack_e2m1_16_sr(pcvals, inv_c, r0, r1, r2, r3)
                 else:
-                    word_c = pack_e2m1_16_rn(cvals, inv_c)
+                    word_c = pack_e2m1_16_rn(pcvals, inv_c)
                 col_packed[out_c_idx] = word_c
                 if cutlass.const_expr(self.swizzle_scales):
                     sc_idx = scale_index_f8_128x4(col, grp_m, Int64(m_groups_pad))
@@ -625,6 +666,7 @@ class _Nvfp4Weight2DQuantKernel:
         sm_inv = alloc.allocate_tensor(Float32, cute.make_layout(64), byte_alignment=16)
 
         encode = encode_scale[0]
+        pre_scale, eff_enc = _split_encode(encode)
         k_groups = Int64(k_cols) >> Int64(4)
         n_groups = Int64(n_rows) >> Int64(4)
         col_load = kb * Int64(128) + Int64(c8 * 8)
@@ -700,7 +742,7 @@ class _Nvfp4Weight2DQuantKernel:
         amax_val = cute.math.max(amax_val, cute.arch.shuffle_sync_bfly(amax_val, offset=16, mask=-1, mask_and_clamp=31))
         if sub_r == 0 and (c8 & 1) == 0:
             blk_id = warp * 8 + (c8 >> 1)
-            s2d, inv2d = _compute_scale_and_inv(amax_val, encode)
+            s2d, inv2d = _compute_scale_and_inv_split(amax_val, encode, eff_enc)
             sm_scale[blk_id] = s2d
             sm_inv[blk_id] = inv2d
         cute.arch.sync_threads()
@@ -736,7 +778,7 @@ class _Nvfp4Weight2DQuantKernel:
                         for j in cutlass.range_constexpr(4):
                             vals[q * 4 + j] = raw_q[j]
                 inv_2d = sm_inv[r_blk * 8 + local_g]
-                word_w = pack_e2m1_16_rn(vals, inv_2d)
+                word_w = pack_e2m1_16_rn(_prescale_16(vals, pre_scale), inv_2d)
                 if cutlass.const_expr(self.gate_up_interleave):
                     g_or_u = row // half_n
                     r_in_half = row - g_or_u * half_n
@@ -828,7 +870,7 @@ class _Nvfp4Weight2DQuantKernel:
                         raw_c[j] = sm[(r0_sm + j) * 128 + swz_c]
                     cvals = cute.make_rmem_tensor((16,), Float32)
                     cvals.store(raw_c.load().to(Float32))
-                    word_wt = pack_e2m1_16_rn(cvals, inv_t)
+                    word_wt = pack_e2m1_16_rn(_prescale_16(cvals, pre_scale), inv_t)
                     wt_packed[(ex * Int64(k_cols) + col) * n_groups + grp_n] = word_wt
 
             wt_scales_addr = wt_scales.iterator.toint()

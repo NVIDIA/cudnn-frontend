@@ -333,3 +333,63 @@ def test_nvfp4_small_finite_fp32_auto_vs_explicit_scale():
     torch.testing.assert_close(w_auto["scale_tensor"].view(torch.uint8), w_expl["scale_tensor"].view(torch.uint8))
     dq_w = _dequant_nvfp4(w_auto["packed_tensor"], w_auto["scale_tensor"], w_auto["decode_scale"], swizzled=True)
     torch.testing.assert_close(dq_w, x, rtol=1e-3, atol=0.0)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_nvfp4_public_quantizers_lazy_neg_views(dtype):
+    _require_sm100()
+    torch.manual_seed(17)
+    raw = (torch.randn(128, 128, dtype=dtype, device="cuda") * 0.5 + 1.0).contiguous()
+    x_neg = torch._neg_view((-raw).contiguous())
+    assert x_neg.is_neg() and x_neg.is_contiguous() and x_neg.data_ptr() % 16 == 0
+    s_raw = torch.tensor([128.0], dtype=torch.float32, device="cuda")
+    s_neg = torch._neg_view((-s_raw).contiguous())
+    assert s_neg.is_neg() and s_neg.is_contiguous()
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+
+    # Activation rowwise + dual (auto and explicit lazy-neg scale) on non-default stream
+    for return_colwise in (False, True):
+        for sc_ref, sc_neg in ((None, None), (s_raw, s_neg)):
+            ref = cudnn.ops.nvfp4_training_quantize_forward(raw, sc_ref, return_colwise=return_colwise, stream=stream)
+            got = cudnn.ops.nvfp4_training_quantize_forward(x_neg, sc_neg, return_colwise=return_colwise, stream=stream)
+            stream.synchronize()
+            assert torch.equal(got["packed_tensor"].view(torch.uint8), ref["packed_tensor"].view(torch.uint8))
+            assert torch.equal(got["scale_tensor"].view(torch.uint8), ref["scale_tensor"].view(torch.uint8))
+            assert torch.equal(got["encode_scale"].view(torch.uint8), ref["encode_scale"].view(torch.uint8))
+            if return_colwise:
+                assert torch.equal(got["colwise_packed_tensor"].view(torch.uint8), ref["colwise_packed_tensor"].view(torch.uint8))
+                assert torch.equal(got["colwise_scale_tensor"].view(torch.uint8), ref["colwise_scale_tensor"].view(torch.uint8))
+
+    # 2D weight W + W^T (auto and explicit lazy-neg scale)
+    for sc_ref, sc_neg in ((None, None), (s_raw, s_neg)):
+        w_ref = cudnn.ops.nvfp4_weight_2d_quantize_forward(raw, sc_ref, return_transpose=True, stream=stream)
+        w_got = cudnn.ops.nvfp4_weight_2d_quantize_forward(x_neg, sc_neg, return_transpose=True, stream=stream)
+        stream.synchronize()
+        assert torch.equal(w_got["packed_tensor"].view(torch.uint8), w_ref["packed_tensor"].view(torch.uint8))
+        assert torch.equal(w_got["scale_tensor"].view(torch.uint8), w_ref["scale_tensor"].view(torch.uint8))
+        assert torch.equal(w_got["transposed_packed_tensor"].view(torch.uint8), w_ref["transposed_packed_tensor"].view(torch.uint8))
+        assert torch.equal(w_got["transposed_scale_tensor"].view(torch.uint8), w_ref["transposed_scale_tensor"].view(torch.uint8))
+
+
+def test_nvfp4_large_encode_scale_split_no_clamp():
+    """Large encode_scale=2^127 with tiny 2^-126 inputs must quantize to E2M1 6.0 (0x77) and scale 0.34375."""
+    _require_sm100()
+    x = torch.full((128, 128), float(2.0**-126), dtype=torch.float32, device="cuda")
+    enc = torch.tensor([float(2.0**127)], dtype=torch.float32, device="cuda")
+    expected_sf = torch.tensor(0.34375, dtype=torch.float8_e4m3fn, device="cuda").view(torch.uint8).item()
+
+    for return_colwise in (False, True):
+        act = cudnn.ops.nvfp4_training_quantize_forward(x, enc, return_colwise=return_colwise, swizzle_scales=False)
+        assert (act["packed_tensor"].view(torch.uint8) == 0x77).all()
+        assert (act["scale_tensor"].view(torch.uint8) == expected_sf).all()
+        if return_colwise:
+            assert (act["colwise_packed_tensor"].view(torch.uint8) == 0x77).all()
+            assert (act["colwise_scale_tensor"].view(torch.uint8) == expected_sf).all()
+
+    w = cudnn.ops.nvfp4_weight_2d_quantize_forward(x, enc, return_transpose=True, swizzle_scales=False)
+    assert (w["packed_tensor"].view(torch.uint8) == 0x77).all()
+    assert (w["scale_tensor"].view(torch.uint8) == expected_sf).all()
+    assert (w["transposed_packed_tensor"].view(torch.uint8) == 0x77).all()
+    assert (w["transposed_scale_tensor"].view(torch.uint8) == expected_sf).all()

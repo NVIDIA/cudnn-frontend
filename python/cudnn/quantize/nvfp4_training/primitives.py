@@ -11,6 +11,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import Float32, Int64, T, Uint16, Uint32, Uint64, dsl_user_op
 
 DEFAULT_RHT_SIGN_MASK = 0xB4D2
+NVFP4_INVERSE_SPLIT = float.fromhex("0x1.fffffep+118")
 
 
 @dsl_user_op

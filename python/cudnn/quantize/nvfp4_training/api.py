@@ -14,12 +14,12 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 import threading
 from typing import Any
 
 from cuda.bindings import driver as cuda
 
+from cudnn._torch_stream import device_context, record_streams, stream_context
 from cudnn._tupledict import TupleDict
 from cudnn.frost.buffers import cutedsl_requirement_error
 
@@ -81,16 +81,6 @@ def _as_custream(stream: Any) -> cuda.CUstream:
     if hasattr(stream, "cuda_stream"):
         stream = stream.cuda_stream
     return cuda.CUstream(int(stream))
-
-
-def _stream_ctx(device, stream: Any, custream: cuda.CUstream | None):
-    """Order all PyTorch ops on the launch stream when an explicit stream is supplied (Rule 5)."""
-    if custream is None:
-        return nullcontext()
-    torch = _torch()
-    if isinstance(stream, torch.cuda.Stream):
-        return torch.cuda.stream(stream)
-    return torch.cuda.stream(torch.cuda.ExternalStream(int(custream), device=device))
 
 
 def _get_amax_scratch(device, custream: cuda.CUstream | None):
@@ -186,7 +176,7 @@ def nvfp4_training_quantize_forward(
 
     device = input_tensor.device
     arch = _check_sm100_or_newer(device)
-    same_dev = device.index == torch.cuda.current_device()
+    enc_in = None if encode_scale is None else _validate_encode_scale(encode_scale, device)
     use_env = stream is None
     custream = None if use_env else _as_custream(stream)
     sign_mask = int(rht_sign_mask) & 0xFFFF
@@ -203,16 +193,17 @@ def nvfp4_training_quantize_forward(
     seed_u32 = int(rng_seed) & 0xFFFFFFFF
     off_u32 = int(rng_offset) & 0xFFFFFFFF
     km = _kernels()
-    dev_ctx = nullcontext() if same_dev else torch.cuda.device(device)
 
-    with dev_ctx, _stream_ctx(device, stream, custream):
+    with device_context(device), stream_context(stream, device):
+        record_streams((input_tensor, enc_in), stream, device)
+        input_tensor = input_tensor.resolve_neg()
         packed_i64 = torch.empty((total_groups,), device=device, dtype=torch.int64)
         scale_flat = alloc_sf((sf_numel,), device=device, dtype=torch.float8_e4m3fn)
 
         if not return_colwise:
             use_rht = rht if rht_row is None else bool(rht_row)
             grid_x = min(4096, max(1, (total_groups + 255) // 256))
-            if encode_scale is None:
+            if enc_in is None:
                 scratch = _get_amax_scratch(device, custream)
                 scales_out = torch.empty((2,), dtype=torch.float32, device=device)
                 amax_gx = min(640, max(1, (total_groups * 2 + 255) // 256))
@@ -260,7 +251,7 @@ def nvfp4_training_quantize_forward(
                     )
                 enc, dec = scales_out[:1], scales_out[1:]
             else:
-                enc = _validate_encode_scale(encode_scale, device)
+                enc = enc_in.resolve_neg()
                 dec = enc.reciprocal()
                 fn = km.compile_rowwise_quant(
                     torch_dtype=input_tensor.dtype,
@@ -295,7 +286,7 @@ def nvfp4_training_quantize_forward(
         if gy > _CUDA_GRID_YZ_MAX:
             raise ValueError(f"K={k} exceeds CUDA grid.y limit ({_CUDA_GRID_YZ_MAX * 128})")
 
-        if encode_scale is None:
+        if enc_in is None:
             scratch = _get_amax_scratch(device, custream)
             scales_out = torch.empty((2,), dtype=torch.float32, device=device)
             amax_gx = min(640, max(1, (total_groups * 2 + 255) // 256))
@@ -352,7 +343,7 @@ def nvfp4_training_quantize_forward(
                 )
             enc, dec = scales_out[:1], scales_out[1:]
         else:
-            enc = _validate_encode_scale(encode_scale, device)
+            enc = enc_in.resolve_neg()
             dec = enc.reciprocal()
             fn = km.compile_dual_quant(
                 torch_dtype=input_tensor.dtype,
@@ -442,7 +433,7 @@ def nvfp4_weight_2d_quantize_forward(
     swz_wt = swizzle_scales if swizzle_transpose_scales is None else bool(swizzle_transpose_scales)
     device = weight.device
     arch = _check_sm100_or_newer(device)
-    same_dev = device.index == torch.cuda.current_device()
+    enc_in = None if encode_scale is None else _validate_encode_scale(encode_scale, device)
     use_env = stream is None
     custream = None if use_env else _as_custream(stream)
 
@@ -463,15 +454,16 @@ def nvfp4_weight_2d_quantize_forward(
     if gy > _CUDA_GRID_YZ_MAX or e > _CUDA_GRID_YZ_MAX:
         raise ValueError(f"weight shape {(e, n, k)} exceeds CUDA grid y/z limits ({_CUDA_GRID_YZ_MAX})")
     km = _kernels()
-    dev_ctx = nullcontext() if same_dev else torch.cuda.device(device)
 
-    with dev_ctx, _stream_ctx(device, stream, custream):
+    with device_context(device), stream_context(stream, device):
+        record_streams((weight, enc_in), stream, device)
+        weight = weight.resolve_neg()
         w_i64 = torch.empty((total_groups,), device=device, dtype=torch.int64)
         w_sf_flat = alloc_w((e * w_sf_stride_e,), device=device, dtype=torch.float8_e4m3fn)
         wt_i64 = torch.empty((e * k * n_groups,), device=device, dtype=torch.int64) if return_transpose else None
         wt_sf_flat = alloc_wt((e * wt_sf_stride_e,), device=device, dtype=torch.float8_e4m3fn) if return_transpose else None
 
-        if encode_scale is None:
+        if enc_in is None:
             scratch = _get_amax_scratch(device, custream)
             scales_out = torch.empty((2,), dtype=torch.float32, device=device)
             amax_gx = min(640, max(1, (total_groups * 2 + 255) // 256))
@@ -529,7 +521,7 @@ def nvfp4_weight_2d_quantize_forward(
                 )
             enc, dec = scales_out[:1], scales_out[1:]
         else:
-            enc = _validate_encode_scale(encode_scale, device)
+            enc = enc_in.resolve_neg()
             dec = enc.reciprocal()
             fn = km.compile_weight_2d_quant(
                 torch_dtype=weight.dtype,
