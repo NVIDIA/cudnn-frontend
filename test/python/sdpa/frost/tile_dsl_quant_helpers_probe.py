@@ -79,7 +79,7 @@ def frost_quant_helpers_elementwise_probe(src: cute.Tensor, outf: cute.Tensor, o
         outf[4 * n + i] = value
 
 
-frost_quant_helpers_elementwise_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_quant_helpers_elementwise_probe.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -93,7 +93,7 @@ def frost_quant_helpers_chain_probe(amax: cute.Tensor, scale: cute.Tensor, encod
         encode[i] = e
 
 
-frost_quant_helpers_chain_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_quant_helpers_chain_probe.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -114,7 +114,7 @@ def frost_quant_helpers_barrier_probe(src: cute.Tensor, dst: cute.Tensor):
         dst[bid * 32 + lane] = smem[lane]
 
 
-frost_quant_helpers_barrier_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_quant_helpers_barrier_probe.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -141,7 +141,7 @@ def frost_quant_helpers_render_probe(src: cute.Tensor, dst: cute.Tensor, helper:
         dst[tid] = x
 
 
-frost_quant_helpers_render_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_quant_helpers_render_probe.set_name_prefix("cudnn")
 
 
 @cute.jit

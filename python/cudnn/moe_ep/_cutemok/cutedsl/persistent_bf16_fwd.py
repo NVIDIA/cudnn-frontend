@@ -156,8 +156,9 @@ class PersistentBf16CounterLengths:
 
 @dataclass(frozen=True)
 class PersistentBf16State:
-    """The nine output tensors and five counter arrays of one forward; ``y_routed_done`` carries one extra
-    word, the communication task stream's head (_fwd_dynamic_task_stream)."""
+    """The nine output tensors and five counter arrays of one forward; ``y_routed_done`` carries two extra
+    words, the claim-first role / task counter (_claim) and, last, the communication task stream's head
+    (_fwd_dynamic_task_stream)."""
 
     x_routed: object
     gate_shared: object
@@ -394,9 +395,10 @@ def persistent_bf16_counter_lengths(
     *,
     plan: PersistentBf16Plan = PersistentBf16Plan(),
 ) -> PersistentBf16CounterLengths:
-    """Lengths of the five counter arrays.  ``y_routed_done`` has one word after its 128-row blocks:
-    the head of the communication task stream (``_fwd_dynamic_task_stream``), which must not alias
-    the last block the compute waits for when the routed rows reach ``schedule_capacity``."""
+    """Lengths of the five counter arrays.  ``y_routed_done`` has two words after its 128-row blocks: the
+    claim-first role / task counter (``_claim``) and the head of the communication task stream
+    (``_fwd_dynamic_task_stream``, the last word), which must not alias the last block the compute waits for when
+    the routed rows reach ``schedule_capacity``."""
 
     persistent_bf16_output_shapes(num_local_tokens, plan=plan)
     if type(schedule_capacity) is not int or not ROW_ALIGNMENT <= schedule_capacity < 2**31 or schedule_capacity % ROW_ALIGNMENT:
@@ -417,7 +419,8 @@ def persistent_bf16_counter_lengths(
         hidden_row_block_ready=shared_row_blocks + routed_row_blocks,
         x_routed_ready=capacity_minis,
         y_routed_ready=capacity_minis,
-        y_routed_done=schedule_capacity // Y_DONE_ROW_BLOCK + 1,  # + the communication task stream's head
+        # + the claim-first task counter (_claim) and the communication task stream's head (the last word)
+        y_routed_done=schedule_capacity // Y_DONE_ROW_BLOCK + 2,
     )
 
 
@@ -1476,7 +1479,9 @@ def shared_fc1_bf16(workspace, x_shared, shared_gate_weights, shared_up_weights,
     The launch is the megakernel's ``shared_fc1_only`` variant: no communication cluster, no routed task and no
     shared Down.  It takes no schedule, reads no symmetric buffer and waits for no other rank.  The kernel's other
     arguments are placeholders it builds descriptors over: the device's 256 x 256 tile for every routed tensor,
-    the Down weights and ``y_shared``, and one zero word for every schedule tensor and routed counter.
+    the Down weights and ``y_shared``, and one zero word for every schedule tensor and unused routed counter.  The
+    launch's own counters (``hidden_row_block_ready`` and ``y_routed_done``, the claim-first counter) are zeroed
+    per call.
 
     ``x_shared``: the shared expert's input, ``[num_local_tokens, hidden_size]``.  ``swiglu_limit`` and
     ``situ_beta`` as in ``forward_bf16``.  One executor per clamp mode and activation serves every size.  A call
@@ -1513,14 +1518,29 @@ def shared_fc1_bf16(workspace, x_shared, shared_gate_weights, shared_up_weights,
     routed_weight = placeholder.unsqueeze(0)  # [E, N, K] with one expert
     weights = (shared_gate_weights, routed_weight, shared_up_weights, routed_weight, placeholder, routed_weight)
     outputs = tuple(torch.empty(shared_shape, dtype=torch.bfloat16, device=device) for _ in range(3))
-    # One zeroed allocation on the current stream: a word that stands in for every schedule tensor and routed
-    # counter, then, 16-byte aligned as the ABI assumes, hidden_row_block_ready -- the one counter a shared FC1
+    # One zeroed allocation on the current stream, each part 16-byte aligned as the ABI assumes: a word that stands
+    # in for every schedule tensor and unused routed counter; this launch's y_routed_done, whose two words are the
+    # claim-first role / task counter (_claim: every launch claims from zero, so the counter is per call and never
+    # the zero word above) and the unused stream head; then hidden_row_block_ready -- the one counter a shared FC1
     # epilogue arrives on.
-    words = torch.zeros(4 + tokens // HIDDEN_ROW_BLOCK, dtype=torch.int32, device=device)
+    words = torch.zeros(8 + tokens // HIDDEN_ROW_BLOCK, dtype=torch.int32, device=device)
     zero = words[:1]
     schedule = SimpleNamespace(peer_rank=zero, peer_token_idx=zero, num_tokens=zero, tokens_per_expert=zero, valid_tokens_per_expert=zero)
     state = PersistentBf16State(
-        placeholder, outputs[0], placeholder, outputs[1], placeholder, outputs[2], placeholder, placeholder, placeholder, zero, words[4:], zero, zero, zero
+        placeholder,
+        outputs[0],
+        placeholder,
+        outputs[1],
+        placeholder,
+        outputs[2],
+        placeholder,
+        placeholder,
+        placeholder,
+        zero,
+        words[8:],
+        zero,
+        zero,
+        words[4:6],
     )
     task_decode = select_task_decode(plan.num_local_experts)
     key = _persistent_executor_key(
