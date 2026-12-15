@@ -1527,3 +1527,37 @@ def test_sm100_short_thd_pack_first_leaves_split_graphs_alone():
     split = _facts(h_q=24, h_kv=3, s_q=256, s_kv=8192, thd=True, causal=False, bottom_right=False)
     assert heuristics.nonpaged_thd_split_choice(caps, split)[0] > 1
     assert not heuristics._sm100_short_mask_free_thd_pack(caps, split)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("h_q,h_kv", [(40, 8), (48, 8)], ids=["group5", "group6"])
+def test_sm100_long_thd_np2_group_leads_on_the_larger_part_only(h_q, h_kv, monkeypatch):
+    """On a backend from SM100_LONG_THD_NP2_BACKEND_SINCE, a long mask-free THD GQA 5 / 6 graph keys apart and leads FROST on a 152-SM
+    cc 10.0 part, packing first where the group packs. A 148-SM part, cc 10.3, a causal, f16 or short twin, and an older backend keep their
+    previous placement and knob order."""
+    from cudnn.sdpa import placement_table
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    monkeypatch.setattr(cudnn, "backend_version", lambda: heuristics.SM100_LONG_THD_NP2_BACKEND_SINCE)
+
+    row = next(s for s in ENGINE_SPECS if s.name == _SM100)
+    caps = heuristics.sm100_legacy_policy_spec().capabilities
+
+    def f(**over):
+        base = dict(h_q=h_q, h_kv=h_kv, s_q=8192, s_kv=8192 + 37, thd=True, causal=False, bottom_right=False, device_sm_count=152)
+        return _facts(**dict(base, **over))
+
+    big = f()
+    assert placement_table.class_key(_SM100, big)[8] == "gqa_np2_long"
+    assert placement.place(row, big) == placement.LEAD
+    packs = h_q // h_kv == 6
+    assert heuristics._pack_gqa_points(caps, big, 128)[0] is packs
+    for other in (f(device_sm_count=148), f(device_cc=(10, 3))):
+        assert placement.place(row, other) == placement.TRAIL
+        assert heuristics._pack_gqa_points(caps, other, 128)[0] is False
+    for twin in (f(causal=True), f(dtype=cudnn.data_type.HALF), f(s_q=2048)):
+        assert placement_table.class_key(_SM100, twin)[8] != "gqa_np2_long"
+    monkeypatch.setattr(cudnn, "backend_version", lambda: heuristics.SM100_LONG_THD_NP2_BACKEND_SINCE - 100)
+    assert placement_table.class_key(_SM100, big)[8] == "gqa"
+    assert placement.place(row, big) == placement.TRAIL
+    assert heuristics._pack_gqa_points(caps, big, 128)[0] is False

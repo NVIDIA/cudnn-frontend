@@ -81,8 +81,9 @@ def test_entries_are_well_formed_and_name_known_rows():
         assert (
             mask in ("none", "window", "window_narrow", "causal_br", "causal_tl")
             and isinstance(sink, bool)
-            and group in ("mha", "gqa", "gqa_unpacked", "gqa_split", "gqa_body", "gqa_partial", "gqa_long_cache")
+            and group in ("mha", "gqa", "gqa_unpacked", "gqa_split", "gqa_body", "gqa_partial", "gqa_long_cache", "gqa_np2_long")
         )
+        assert group != "gqa_np2_long" or (row, heads, phase, layout, mask) == ("sdpa_fwd_prefill_sm100", (128, 128), "prefill", "thd", "none"), key
         assert mask != "window_narrow" or (row, phase) == ("sdpa_bwd_sm80", "prefill_det"), key  # a row-local key
         assert group != "gqa_body" or (row, layout, phase in ("mtp", "prefill")) == ("sdpa_fwd_prefill_sm120", "paged", True), key
         sm100_window_q1 = (row, phase, layout, mask) == ("sdpa_fwd_prefill_sm100", "q1", "paged", "window")
@@ -364,7 +365,7 @@ def test_sm107_f16_borrows_the_transferred_studies():
 
 @pytest.mark.L0
 @pytest.mark.parametrize("dtype", [cudnn.data_type.BFLOAT16, cudnn.data_type.HALF], ids=["bf16", "f16"])
-def test_small_part_trails_only_below_its_sm_bound(dtype):
+def test_small_part_trails_only_below_its_sm_bound(dtype, monkeypatch):
     """Study h20_d256_q1_20261129: a class in SMALL_PART_TRAILS trails on a part of its cc with fewer SMs than the bound, and answers from its
     entry as before on larger parts and on a graph whose SM count is unknown."""
     for (row, cc), (bound, classes) in pt.SMALL_PART_TRAILS.items():
@@ -372,8 +373,15 @@ def test_small_part_trails_only_below_its_sm_bound(dtype):
             if key[0] != row or key[1] != cc or key[2] != "bf16" or key[3:9] not in classes:
                 continue
             (dims, phase, layout, mask, sink, group), kv = key[3:9], 8192 + (1 if key[9] else 0)
-            assert (phase, mask, sink) == ("q1", "none", False) and group == "gqa", key  # the facts below build this class only
+            assert mask == "none" and not sink and (phase, group) in (("q1", "gqa"), ("prefill", "gqa_np2_long")), key  # built below
             f = dict(b=8, h_q=32, h_kv=2, s_q=1, s_kv=kv, d_qk=dims[0], d_v=dims[1], dtype=dtype, device_cc=cc, has_paged_kv=layout == "paged")
+            if group == "gqa_np2_long":
+                if dtype != cudnn.data_type.BFLOAT16:
+                    continue  # the class is bf16-only; f16 keeps the row's other THD keys
+                from cudnn.sdpa.fwd import heuristics
+
+                monkeypatch.setattr(cudnn, "backend_version", lambda: heuristics.SM100_LONG_THD_NP2_BACKEND_SINCE)  # keyed from it on
+                f.update(b=1, h_q=40, h_kv=8, s_q=8192, thd=True, causal=False)
             assert pt.class_key(row, _facts(**f))[3:10] == key[3:10], key
             assert pt.lookup(row, _facts(**f, device_sm_count=bound - 1)) is False, key
             big = pt.lookup(row, _facts(**f, device_sm_count=bound))

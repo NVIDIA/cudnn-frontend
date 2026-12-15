@@ -311,6 +311,16 @@ def _sm100_thd_split(row: str, facts) -> bool:
     return heuristics.nonpaged_thd_split_choice(heuristics.sm100_legacy_policy_spec().capabilities, facts)[0] > 1
 
 
+def _sm100_long_thd_np2(row: str, facts) -> bool:
+    """A long exact THD prefill with GQA group 5 or 6 on the SM100 row (``heuristics.sm100_long_thd_np2_group``): the backend's lead
+    over FROST there depends on the part, so it keys apart from the row's other THD GQA graphs."""
+    if row != "sdpa_fwd_prefill_sm100":
+        return False
+    from cudnn.sdpa.fwd import heuristics
+
+    return heuristics.sm100_long_thd_np2_group(heuristics.sm100_legacy_policy_spec().capabilities, facts)
+
+
 def _sm107_paged_mha_split(row: str, facts) -> bool:
     """A paged THD MHA prefix the Rubin row splits (``heuristics.paged_thd_split_choice``): a different kernel regime from the unsplit
     graphs sm107_thd_prefill_20261111 fit (d128 split: 0.05-0.85 of the backend), so it keys apart, read from the row's own decision
@@ -493,6 +503,8 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
     else:
         dense_split = phase == "prefill" and mask == "causal_br" and (_sm80_dense_split(row, facts) or _sm100_dense_split(row, facts))
         group = "gqa_split" if _packed_split(row, facts) or dense_split or _sm100_thd_split(row, facts) else "gqa"
+    if group == "gqa" and _sm100_long_thd_np2(row, facts):
+        group = "gqa_np2_long"
     if group == "gqa" and _sm120_paged_body(row, facts):
         group = "gqa_body"
     if group == "gqa" and _sm100_short_window_d192(row, facts):
@@ -977,6 +989,9 @@ SMALL_PART_TRAILS: Dict[Tuple[str, Tuple[int, int]], Tuple[int, FrozenSet[Tuple]
     # GQA trailing ran 0.833 of the FE default before over 12 changed cells (worst 0.930); its entry was fit on 132-SM parts, where it leads.
     # The paged d256 q1 class failed there (worst 1.171) and keeps its entry. H100 PCIe (114 SMs) leads both (same_cc_small_parts_audit).
     ("sdpa_fwd_prefill_sm90", (9, 0)): (100, frozenset({((256, 256), "q1", "dense", "none", False, "gqa")})),
+    # study s21g_gb200_thd_np2_20261214 fit on GB200 (152 SMs); on B200 (148 SMs, s21p_thd_gqa_20261211's runs) the same cells ran up to
+    # 1.06x slower under FROST.
+    ("sdpa_fwd_prefill_sm100", (10, 0)): (150, frozenset({((128, 128), "prefill", "thd", "none", False, "gqa_np2_long")})),
 }
 """Classes (dims, phase, layout, mask, sink, group) that trail on a part of the row's cc with fewer SMs than the bound, whatever the cc's
 entries say: those entries were fit on larger parts."""
@@ -1952,6 +1967,15 @@ TABLE: Dict[Tuple, Entry] = {
         "le", 7.161, "s21p_thd_gqa_20261211", "tiles"
     ),
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "prefill", "thd", "none", False, "gqa", True): Entry("le", 7.161, "s21p_thd_gqa_20261211", "tiles"),
+    # study s21g_gb200_thd_np2_20261214 (GB200 1200 W, 152 SMs, cuDNN 9.29.0.40 and 9.24.0.43; s21p_thd_gqa_20261211's grid, its holdout
+    # scored once): long nonpaged THD mask-free GQA 5 / 6 (`_sm100_long_thd_np2`). Smaller cc 10.0 parts trail (SMALL_PART_TRAILS).
+    # The class exists only on backends from SM100_LONG_THD_NP2_BACKEND_SINCE; on 9.24 FROST was at parity and the rule failed holdout.
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "prefill", "thd", "none", False, "gqa_np2_long", False): Entry(
+        "always", None, "s21g_gb200_thd_np2_20261214"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "prefill", "thd", "none", False, "gqa_np2_long", True): Entry(
+        "always", None, "s21g_gb200_thd_np2_20261214"
+    ),
     # study dense_d128_split_key_bw_20261123: the same split class on B200 and Rubin (`_sm100_dense_split`). B200 is fit on
     # sm100_d128_dense_prefill_cc100_20261121's cells (cuDNN 9.24.0.43), Rubin on the sm107_dense_d128_longkv cells; FROST leads below a
     # cost / tile ceiling on B200 and across Rubin's whole-pack split class. Graphs the row does not split keep the hand rules.
