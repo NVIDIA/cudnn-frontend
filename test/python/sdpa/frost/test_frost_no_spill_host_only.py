@@ -7,8 +7,9 @@ outputs stay bit-identical, so no numerics test sees it; the kernel only runs sl
 for its target in a child process with no GPU (``CUDA_VISIBLE_DEVICES=""``, ``CUTE_DSL_ARCH``) and reads the frames from
 the cubin's ELF (``frost_test_utils.cubin_frames``), so it launches nothing and needs no toolkit binary.
 
-A function may carry a frame only if ``_ALLOWED`` lists it with a reason and a ceiling that holds on every supported DSL.
-A listed kernel that grows past its ceiling fails, and so does any other body that starts to spill.
+A case may carry a frame only if ``_ALLOWED`` lists it with a reason and a ceiling that holds on every supported DSL, and
+the allowance covers one function, the case's kernel. A listed kernel that grows past its ceiling fails, and so does a
+second function or any other body that starts to spill.
 """
 
 import glob
@@ -133,7 +134,7 @@ _CASES = [
 # (target, body, d_qk, d_v) -> (ceiling bytes for stack + local, reason). Ceilings are the largest frame measured on
 # cutlass-dsl 4.8.0, 4.8.1 and 4.9.0 (sm_100a and sm_103a alike); a ceiling above it would hide a regression.
 _ALLOWED = {
-    ("sm_90a", "sm90_bwd", 192, 128): (8, "pre-existing 8 B frame on every supported DSL; not the accumulators"),
+    ("sm_90a", "sm90_bwd", 128, 128): (8, "one 32-bit value spilled on the compute loop's masked-tile branch; not the accumulators"),
     ("sm_100a", "sm100_fwd", 128, 128): (112, "pre-existing: 64-bit values of one role's item loop go to the stack on every supported DSL"),
     ("sm_103a", "sm100_fwd", 128, 128): (112, "pre-existing: 64-bit values of one role's item loop go to the stack on every supported DSL"),
     ("sm_100a", "sm100_fwd", 256, 256): (24, "pre-existing frame on every supported DSL"),
@@ -141,9 +142,9 @@ _ALLOWED = {
     ("sm_120a", "sm120_bwd", 256, 256): (160, "pre-existing register pressure in the d256 KV loop on every supported DSL; it costs time"),
 }
 
-# The DSL's IEEE-division slow path is a called subroutine with a frame of its own; it runs only for operands the fast
-# path cannot divide, never on the steady-state path.
-_LIBDEVICE = re.compile(r"^\$?__internal_\d+_\$__cuda_sm\w+_slowpath")
+# Called subroutines with frames of their own that never run on the steady-state path: the IEEE-division slow path (only
+# for operands the fast path cannot divide) and the tcgen05 guardrail traps (only on a TMEM allocation fault).
+_LIBDEVICE = re.compile(r"^\$?__internal_\d+_\$__cuda_sm\w+_(slowpath|tcgen05_guardrail_trap)")
 
 
 def _frames(tmp_path, case):
@@ -165,7 +166,8 @@ def _frames(tmp_path, case):
     assert cubins, f"{case}: no cubin kept in {dump}"
     frames = {}
     for cubin in cubins:
-        frames.update(cubin_frames(cubin))
+        for fn, frame in cubin_frames(cubin).items():
+            frames[fn] = max(frames.get(fn, (0, 0)), frame, key=sum)
     return frames
 
 
@@ -176,7 +178,9 @@ def test_frost_kernel_has_no_stack_frame(tmp_path, arch, body, d, dv, ratio, dty
         pytest.skip(f"this cutlass-dsl has no {arch}")
     frames = _frames(tmp_path, {"arch": arch, "body": body, "d": d, "dv": dv, "ratio": ratio, "dtype": dtype, "causal": True})
     ceiling, reason = _ALLOWED.get((arch, body, d, dv), (0, ""))
-    over = {fn: f for fn, f in frames.items() if not _LIBDEVICE.match(fn) and sum(f) > ceiling}
+    framed = {fn: f for fn, f in frames.items() if not _LIBDEVICE.match(fn) and sum(f)}
+    kernel = max(framed, key=lambda fn: sum(framed[fn]), default=None)  # the allowance covers this one function only
+    over = {fn: f for fn, f in framed.items() if fn != kernel or sum(f) > ceiling}
     assert not over, (
         f"{arch} {body} d{d}x{dv} {dtype}: (stack, local) bytes above the ceiling {ceiling}"
         f"{' (' + reason + ')' if reason else ''}: {over}. A frame here usually means accumulators spilled; see the module docstring."

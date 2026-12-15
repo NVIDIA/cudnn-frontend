@@ -749,7 +749,8 @@ def cubin_frames(path) -> dict:
     of ``cuobjdump -res-usage``."""
     import struct
 
-    blob = open(path, "rb").read()
+    with open(path, "rb") as f:
+        blob = f.read()
     shoff = struct.unpack_from("<Q", blob, 0x28)[0]
     shentsize, shnum, shstrndx = struct.unpack_from("<HHH", blob, 0x3A)
     heads = [struct.unpack_from("<IIQQQQIIQQ", blob, shoff + i * shentsize) for i in range(shnum)]
