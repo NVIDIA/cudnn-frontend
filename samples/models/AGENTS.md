@@ -327,7 +327,8 @@ does not hold is printed as not known and ignored, so a new name for one of them
     - Detector: `test/python/misc/test_model_samples_prompt.py` holds a pass against decode steps byte for byte on
       the reference stack -- around a page border, at the largest pass, in several parts and in two calls, on both
       cache layouts -- and one wrong loop per line of `tie_out.prompt_checks`; the GPU test holds the same lines on
-      the device and the checks of a run on the sample's stack.
+      the device, a pass of the sample's stack against decode steps of the reference stack byte for byte, and the
+      checks of a run on the sample's stack.
 
 ## Checks, tests and kernels: lessons
 

@@ -1354,7 +1354,9 @@ def run_checks(
                 f"{last} steps replayed: {last} decode; blocks judged at steps {positions_text(judged_at)} behind the prompt (positions "
                 f"{positions_text([fed + step for step in judged_at])}); tokens on the first {steps} steps"
             )
-        lines = [f"checks ({session.sequences} sequence{'s' if session.sequences > 1 else ''}, {said}; behind a prompt of {fed} tokens fed as {parts_text(parts)})"]
+        lines = [
+            f"checks ({session.sequences} sequence{'s' if session.sequences > 1 else ''}, {said}; behind a prompt of {fed} tokens fed as {parts_text(parts)})"
+        ]
     what = "ids and logits" if proposals is None else "ids, logits and the drafter's proposals"
     tail_ok = True
     if replays:  # the record came out of replays: the line says what it holds, and the step's own tail stands under it
@@ -1443,12 +1445,15 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
       ids behind it and their logits.  The last part's row is the first new token.
 
     The integer lines (parts, position) are gated on every stack.  The others are byte for byte, and gated, where
-    both sessions run on the reference stack: a pass's blocks are then the decode step's chains at other row counts,
-    or token by token at the step's own.  On a stack whose decode steps run on kernels the two runs differ by what
-    those kernels round otherwise, and no band is declared for that distance: such a line is REPORTED with its
-    largest distance, gated on finite values alone -- a value that is not finite on either side, or a tensor of
-    another shape, fails it -- and never prints PASS, equal bytes included.  ``Checks.judged`` is the number of lines
-    that were gated byte for byte or by their integers.  Both sessions are left reset.
+    both sides ran reference chains alone: a pass's blocks are then the decode step's chains at other row counts, or
+    token by token at the step's own.  That is so where ``decode`` runs on the reference stack and ``session`` either
+    runs on it too or fed its prompt in passes alone -- every block of a pass is a reference chain on every stack,
+    so a pass of the sample's stack is held to the bytes of decode steps of the reference stack.  Where the decode
+    steps of ``decode``, or a part of one token of ``session``, run on kernels, the two runs differ by what those
+    kernels round otherwise, and no band is declared for that distance: such a line is REPORTED with its largest
+    distance and the reason, gated on finite values alone -- a value that is not finite on either side, or a tensor
+    of another shape, fails it -- and never prints PASS, equal bytes included.  ``Checks.judged`` is the number of
+    lines that were gated byte for byte or by their integers.  Both sessions are left reset.
 
     ``decode`` keeps a row of every step of the prompt (``record_steps``): one whose record is shorter than the prompt
     is refused, since the logits behind a part would then be compared with nothing."""
@@ -1469,7 +1474,13 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
         mine = session.prefill(call)
         theirs = decode.prefill(call)
     record, state, other = session.prompt_record, session.state, decode.state
-    tokens, parts, bytewise = int(record.prompt.shape[1]), list(record.parts), session.stack == REFERENCE and decode.stack == REFERENCE
+    tokens, parts = int(record.prompt.shape[1]), list(record.parts)
+    on_kernels = ""  # what of the two runs ran on kernels: the byte lines are then reported, not gated
+    if decode.stack != REFERENCE:
+        on_kernels = "the decode steps run on kernels"
+    elif session.stack != REFERENCE and any(size == 1 for _, size in parts):
+        on_kernels = "a part of one token is a decode step on kernels"
+    bytewise = not on_kernels
     kinds = session.model.geometry.layer_kinds
     recurrent = [i for i, kind in enumerate(kinds) if kind == "linear_attention"]
     caches = [i for i in range(len(kinds)) if i not in recurrent]
@@ -1484,15 +1495,15 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
         wrong = [where for a, b, where in pairs if not bytes_equal(a, b)]
         if bytewise or misshapen:
             return (False, f"{what} differ{first(misshapen or wrong)}    FAIL") if wrong else (True, f"{what} byte-identical    PASS")
-        # the decode steps ran on kernels and no band is declared for this distance: the line gates finite values alone
+        # one side ran on kernels and no band is declared for this distance: the line gates finite values alone
         astray = [where for a, b, where in pairs if not all(bool(torch.isfinite(t).all()) for t in (a, b) if t.is_floating_point())]
         if astray:
             return False, f"{what} hold a value that is not finite{first(astray)}    FAIL"
         if not wrong:
-            return True, f"{what} byte-identical (not gated: the decode steps run on kernels)    REPORTED"
+            return True, f"{what} byte-identical (not gated: {on_kernels})    REPORTED"
         far = [float((a.double() - b.double()).abs().max()) for a, b, _ in pairs if a.is_floating_point() and a.numel()]
         distance = f"largest distance {max(far):.3g}; " if far else ""
-        return True, f"{what} differ{first(wrong)} ({distance}the decode steps run on kernels)    REPORTED"
+        return True, f"{what} differ{first(wrong)} ({distance}{on_kernels})    REPORTED"
 
     lines = [
         f"prompt passes against decode steps ({session.sequences} sequence{'s' if session.sequences > 1 else ''}, a prompt of {tokens} tokens fed as "
@@ -1550,7 +1561,7 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
         "behind it, their logits)",
     )
     lines.append(f"  first new token   {text}")
-    gated = 2 + (5 if bytewise else 0)  # the integer lines, and on the reference stack the byte lines
+    gated = 2 + (5 if bytewise else 0)  # the integer lines, and where both sides ran reference chains alone the byte lines
     session.reset(fresh=True)
     decode.reset(fresh=True)
     return Checks(lines, parts_ok and position_ok and state_ok and history_ok and cache_ok and hidden_ok and token_ok, gated)

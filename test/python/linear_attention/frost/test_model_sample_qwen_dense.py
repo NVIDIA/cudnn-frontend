@@ -2299,8 +2299,11 @@ common = dict(sequences=SEQUENCES, stack=STACK, device="cuda:0", capacity=TOKENS
 # the session of the route -- on the sample's stack it records its step, as a default run does -- and one that feeds decode steps
 session = model_samples.Session(model, text, prefill="prompt-pass", capture=STACK != "reference", **common)
 decode = model_samples.Session(model, text, share=session, **common)
+# on the sample's stack a third session feeds decode steps on the reference stack: what a pass of this stack is held to, byte for byte
+plain = model_samples.Session(model, text, share=session, **{{**common, "stack": "reference"}}) if STACK != "reference" else None
+others = [decode] if plain is None else [decode, plain]
 try:
-    say(session.plan_table([decode]))
+    say(session.plan_table(others))
     if session.check_kernels:
         say(census.table(session.plan))
 except NotImplementedError as error:
@@ -2308,7 +2311,8 @@ except NotImplementedError as error:
     raise SystemExit(0)
 say(f"[prompt] {{model_samples.check_environment().header()}}")
 session.load()
-decode.load()
+for other in others:
+    other.load()
 say(f"[prompt] {{session.stages.line()}}")
 passed = True
 if STACK == "reference":
@@ -2341,6 +2345,12 @@ else:
 against = tie_out.prompt_checks(session, decode, prompts)
 say(against.text())
 passed = passed and against.ok
+if plain is not None:
+    # the whole pages of the prompt go through passes alone: reference chains on this stack too, so every line is gated
+    pages = TOKENS - TOKENS % session.pass_model.page
+    held = tie_out.prompt_checks(session, plain, [prompt[:pages] for prompt in prompts])
+    say(held.text())
+    passed = passed and held.ok and held.judged == 7
 if STACK != "reference" and passed and unobserved:
     say(f"[prompt] RAN {{STACK}} stack (kernels not observed: {{unobserved}})")
 else:
@@ -2351,16 +2361,17 @@ raise SystemExit(0 if passed else 1)
 
 def _prompt_pass(stack, sequences, tokens, steps=12):
     """A session that feeds its prompt in prompt passes and one that feeds decode steps, on one load, in a fresh interpreter
-    (``PROMPT_PROGRAM``): the run's lines."""
+    (``PROMPT_PROGRAM``): the run's lines.  On another stack than the reference a third session feeds decode steps on
+    the reference stack, and the whole pages of the prompt are compared with it as well."""
     key = f"model sample qwen_dense prompt pass, {sequences} x {tokens} tokens, stack {stack}"
     unobserved = f"RAN {stack} stack (kernels not observed: "
     return _program(PROMPT_PROGRAM, "[prompt]", key, "run with a prompt pass", unobserved, stack=stack, sequences=sequences, tokens=tokens, steps=steps)
 
 
-def _prompt_lines(out):
-    """The lines of the comparison of the two routes in a run's output, by name."""
+def _prompt_lines(out, which=0):
+    """The lines of a comparison of the two routes in a run's output, by name: the first, or the one of index ``which``."""
     lines = out.splitlines()
-    start = next(index for index, line in enumerate(lines) if line.startswith("prompt passes against decode steps ("))
+    start = [index for index, line in enumerate(lines) if line.startswith("prompt passes against decode steps (")][which]
     return lines[start], {line[2:20].strip(): line for line in lines[start + 1 : start + 8]}
 
 
@@ -2393,9 +2404,11 @@ def test_decode_steps_behind_a_prompt_pass_on_the_native_stack_pass_the_checks_o
     page -- and twelve replayed decode steps behind it, on the kernels of the stack.  The run's own checks hold it:
     the replayed steps launched again from Python behind the prompt fed again by its route, every provider block of
     the steps against the reference stack, the tokens, the kernels of the traced steps; the report names the route
-    and the parts.  Side by side with the same prompt through decode steps the integer lines hold -- the parts, the
-    position --; no band is declared for the distance between the chains of a pass and the kernels of the decode
-    steps, so every byte line is reported with its largest distance, never passed, and holds finite values."""
+    and the parts.  Side by side with the same prompt through decode steps of the same stack the integer lines hold
+    -- the parts, the position --; no band is declared for the distance between the chains of a pass and the kernels
+    of the decode steps, so every byte line is reported with its largest distance, never passed, and holds finite
+    values.  The pass itself is held byte for byte: the first 64 tokens of the prompt, one pass of this stack,
+    against 64 decode steps of a session of the reference stack on the same load -- all seven lines gated."""
     _needs_the_library()
     out = _prompt_pass("native", 16, 65)
     lines = out.splitlines()
@@ -2419,8 +2432,19 @@ def test_decode_steps_behind_a_prompt_pass_on_the_native_stack_pass_the_checks_o
         assert compared[name].endswith("the decode steps run on kernels)    REPORTED"), compared[name]
         distance = re.search(r"\(largest distance ([^;]+); ", compared[name])
         assert distance is None or math.isfinite(float(distance.group(1))), compared[name]
+    first, held = _prompt_lines(out, 1)
+    assert first == "prompt passes against decode steps (16 sequences, a prompt of 64 tokens fed as 64 tokens; 2 layers)"
+    for name in ("parts", "position", "recurrent state", "history", "attention cache", "last rows", "first new token"):
+        assert held[name].endswith("    PASS"), held[name]
+    assert all("byte-identical    PASS" in held[name] for name in ("recurrent state", "history", "attention cache", "last rows", "first new token"))
     observed = [line for line in lines if line.startswith("  kernels  ")]
     frost_routing.measured(
         "model sample qwen_dense prompt pass, 16 x 65 tokens, stack native: the kernel check and the two routes side by side",
-        "; ".join([*(line.split("    ")[-1] for line in observed), *(f"{name} {line.rsplit('    ', 1)[-1]}" for name, line in compared.items())]),
+        "; ".join(
+            [
+                *(line.split("    ")[-1] for line in observed),
+                *(f"{name} {line.rsplit('    ', 1)[-1]}" for name, line in compared.items()),
+                "the pass against decode steps of the reference stack: " + ", ".join(f"{name} {line.rsplit('    ', 1)[-1]}" for name, line in held.items()),
+            ]
+        ),
     )

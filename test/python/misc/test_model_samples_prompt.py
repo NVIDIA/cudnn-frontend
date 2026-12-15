@@ -769,6 +769,49 @@ def test_the_byte_lines_are_reported_and_hold_finite_values_where_the_decode_ste
 
 
 @pytest.mark.L0
+def test_a_pass_of_another_stack_is_held_to_the_bytes_of_decode_steps_of_the_reference_stack(monkeypatch):
+    """Every block of a pass is a reference chain on every stack.  So where the decode steps run on the reference stack and
+    the prompt of the session of the route goes through passes alone, the byte lines are gated whatever stack that
+    session is of: all seven lines are judged, and a pass that leaves a row a little off fails its line instead of
+    being reported.  A part of one token is a decode step of the session's own stack: with one, the byte lines are
+    reported again, and the reason is on the line.  (A session of the reference stack stands in for one of a
+    provider stack: the name of its stack is changed behind the load.)"""
+    from model_samples import tie_out
+    from model_samples.qwen_dense import QwenDense
+
+    decode, passes = _pair(2, 140)
+    monkeypatch.setattr(passes, "stack", "native")
+    byte_lines = ["recurrent state", "history", "attention cache", "last rows", "first new token"]
+    prompts = _prompts(2, 128, seed=5)
+    checks = tie_out.prompt_checks(passes, decode, prompts)
+    assert checks.ok and checks.judged == 7 and set(_verdicts(checks).values()) == {"PASS"}, checks.text()
+    assert checks.lines[0].endswith("a prompt of 128 tokens fed as 128 tokens; 3 layers)") and all(
+        "byte-identical    PASS" in _line(checks, name) for name in byte_lines
+    )
+
+    prompt_pass = QwenDense.prompt_pass
+
+    def a_little_off(self, call, weights, state, ids, tokens):
+        out = prompt_pass(self, call, weights, state, ids, tokens)
+        state.pass_hidden.add_(0.25)
+        return out
+
+    monkeypatch.setattr(QwenDense, "prompt_pass", a_little_off)
+    wrong = tie_out.prompt_checks(passes, decode, prompts)
+    monkeypatch.setattr(QwenDense, "prompt_pass", prompt_pass)
+    assert not wrong.ok and [name for name, verdict in _verdicts(wrong).items() if verdict == "FAIL"] == ["last rows"], wrong.text()
+
+    # the same prompt in a call of 127 tokens and a call of one: its last part is a decode step of the session's own stack
+    calls = [[prompt[:127] for prompt in prompts], [prompt[127:] for prompt in prompts]]
+    mixed = tie_out.prompt_checks(passes, decode, calls)
+    verdicts = _verdicts(mixed)
+    assert mixed.ok and mixed.judged == 2 and (verdicts["parts"], verdicts["position"]) == ("PASS", "PASS"), mixed.text()
+    assert mixed.lines[0].endswith("a prompt of 128 tokens fed as 127 tokens + 1 decode step; 3 layers)"), mixed.lines[0]
+    assert [verdicts[name] for name in byte_lines] == ["REPORTED"] * 5
+    assert all("byte-identical (not gated: a part of one token is a decode step on kernels)" in _line(mixed, name) for name in byte_lines)
+
+
+@pytest.mark.L0
 def test_a_chunk_border_off_by_one_fails_the_parts_line(monkeypatch):
     """A prompt in two calls of 30 and 98 tokens whose second call is cut one token behind the page border -- parts of 35 and
     63 where the rule has 34 and 64.  On the reference stack every part leaves the bytes of its tokens, so no byte

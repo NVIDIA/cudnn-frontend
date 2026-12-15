@@ -2155,8 +2155,12 @@ That is the stack `reference`. `last rows` holds the final-norm rows as the stat
 last part's: here a decode step's, a pass's own where the prompt ends in a pass -- and `first new token` holds the row
 of every part against the decode steps' record at the part's last position, so a pass in front of the last part is
 held too. The integer lines (`parts`, `position`) are gated on every stack. The byte lines are gated where both
-sessions run on the stack `reference`. On a stack whose decode steps run on kernels no band is declared for the
-distance: a byte line is `REPORTED` there with its largest distance, never `PASS`, and holds finite values alone -- a
+sides ran reference chains alone: the session on route `decode-step` on the stack `reference`, and the session of the
+route either on that stack too or with a prompt that goes through passes alone. Every block of a pass is a reference
+chain on every stack, so a pass of the stack `native` is held to the bytes of decode steps of the stack `reference`;
+the GPU test does that for a pass of 1,024 rows. Where decode steps run on kernels -- those of the session on route
+`decode-step`, or a part of one token of the session of the route -- no band is declared for the distance: a byte
+line is `REPORTED` there with its largest distance and the reason, never `PASS`, and holds finite values alone -- a
 value that is not finite on either side fails it. The session on route `decode-step` keeps a row of every step of
 the prompt; one whose record is shorter (`record_steps`) is refused by name.
 
