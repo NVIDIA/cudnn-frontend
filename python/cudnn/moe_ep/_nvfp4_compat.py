@@ -48,7 +48,19 @@ def require_nvfp4_cutedsl(what: str, device: torch.device | None = None) -> tupl
     return cc
 
 
-def parse_fused_forward_env_overrides(default_gather_clusters: int | None = None, default_ring_slots: int | None = None) -> dict[str, object]:
+def resolve_default_ring_slots(data_path) -> int | None:
+    """Resolve the default FC1 ring setting from ``MoeEpDataPathConfig`` before env overrides."""
+    if data_path.fc1_ring_slots is None and not data_path.fc1_ring_overlap:
+        return 0
+    return data_path.fc1_ring_slots
+
+
+def parse_fused_forward_env_overrides(
+    default_gather_clusters: int | None = None,
+    default_ring_slots: int | None = None,
+    *,
+    ring_overlap: bool = True,
+) -> dict[str, object]:
     """Parse NVFP4 fused-forward environment overrides locally before collective preflight."""
     gc_raw = os.environ.get("CUDNN_NVFP4_FUSED_GATHER_CLUSTERS")
     gather_clusters = default_gather_clusters if gc_raw is None else int(gc_raw)
@@ -71,6 +83,8 @@ def parse_fused_forward_env_overrides(default_gather_clusters: int | None = None
         ring_blocks = int(ring_raw)
         if ring_blocks < 0:
             raise ValueError(f"CUDNN_NVFP4_FUSED_RING_BLOCKS must be non-negative or 'auto', got {ring_raw!r}")
+    if not ring_overlap and (ring_blocks is None or ring_blocks > 0):
+        raise ValueError("the native FC1 ring executes inside the overlapped MegaMoE kernel (fc1_ring_overlap=False)")
     return {
         "gather_clusters": gather_clusters,
         "combine_dedup": dedup_raw in ("1", "true", "on"),

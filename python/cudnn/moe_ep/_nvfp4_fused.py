@@ -119,7 +119,7 @@ class FastForwardPackX:
                 rounded = cute.math.min(scaled_max, cutlass.Float32(448)).to(cutlass.Float8E4M3FN)
                 scale = rounded.to(cutlass.Float32)
                 inv = cutlass.Float32(0)
-                if amax != 0:
+                if scale != cutlass.Float32(0):
                     inv = cute.arch.rcp_approx(scale * rcp_encode)
                 packed = cute.make_rmem_tensor((16,), cutlass.Float4E2M1FN)
                 packed.store((vals.load() * inv).to(cutlass.Float4E2M1FN))
@@ -714,14 +714,13 @@ class FusedForward:
         self.t, self.h, self.i, self.k = t, h, i, k = state.max_tokens, state.h, state.i, state.k
         topo = state.topology
         self.ep = topo.ep_size
-        self.strict = state.resolved.public_config.validation_mode == "strict"
         self.local_experts = local = topo.experts_per_rank
-        if h % 128 or i % 128 or k > 16:
-            raise ValueError("fused NVFP4 forward requires H and I divisible by 128 and top_k <= 16")
+        if h % 128 or i % 128 or k > 16 or local > 256:
+            raise ValueError("fused NVFP4 forward requires H and I divisible by 128, top_k <= 16, and experts_per_rank <= 256")
         with torch.cuda.device(dev):
             max_clusters = int(cutlass.utils.HardwareInfo().get_max_active_clusters(2))
         from . import _backend
-        from ._nvfp4_compat import parse_fused_forward_env_overrides
+        from ._nvfp4_compat import parse_fused_forward_env_overrides, resolve_default_ring_slots
 
         gather_bytes = self.ep * t * (h // 2 + h // 16)
         if self.ep > 1 and max_clusters >= 16:
@@ -740,8 +739,12 @@ class FusedForward:
         mma_tiler_mnk = (256, mma_n, 256)
         self.recompute_fc1 = bool(state.path.recompute_fc1)
         try:
-            default_ring_slots = 0 if (state.path.fc1_ring_slots is None and not state.path.fc1_ring_overlap) else state.path.fc1_ring_slots
-            env_cfg = parse_fused_forward_env_overrides(default_gather_clusters=default_gather_clusters, default_ring_slots=default_ring_slots)
+            default_ring_slots = resolve_default_ring_slots(state.path)
+            env_cfg = parse_fused_forward_env_overrides(
+                default_gather_clusters=default_gather_clusters,
+                default_ring_slots=default_ring_slots,
+                ring_overlap=state.path.fc1_ring_overlap,
+            )
             gc_val = max(0, min(int(env_cfg["gather_clusters"]), max_clusters - 1))
             launch_clusters = max_clusters - gc_val
             combine_dedup = bool(env_cfg["combine_dedup"]) and self.ep > 1 and mma_n == 256
@@ -889,14 +892,11 @@ class FusedForward:
         self.indices = torch.empty((t, k), dtype=torch.int64, device=dev)
         self.inverse = torch.empty(t * self.ep * k + 1, device=dev, dtype=torch.int32)
         self.norm_ok = torch.ones((), device=dev, dtype=torch.bool)
-        self.check_norm = CheckPeerNorm(self.ep, chunk_offsets[5]) if (self.ep > 1 and self.strict) else None
+        self.check_norm = CheckPeerNorm(self.ep, chunk_offsets[5]) if self.ep > 1 else None
         self.alpha = torch.empty((3, local), device=dev, dtype=torch.float32)
-        # Lazy buffers: allocated only if caller uses logical weights, non-direct output, or fallback route table.
+        # Lazy buffers: allocated only if caller uses logical weights or non-direct output.
         self.native_weights = None
         self.output = None
-        self.row_ids = None
-        self._bound_cache_key = None
-        self._bound_cache_args = None
         self.device = dev
         fp4 = torch.float4_e2m1fn_x2
         base_args = dict(
@@ -955,7 +955,6 @@ class FusedForward:
         # Prepared fast helper kernels.
         self.pack_x = FastForwardPackX(t, h, sf_pitch)
         self.stage_i32 = StageRoutesAndMeta(t, k, local, ids_is_int64=False)
-        self.stage_i64 = None
         self.gather_stream = torch.cuda.Stream(device=dev) if (self.ep > 1 and self.gather_clusters > 0) else None
         self.peer_gather = (
             FastPeerGatherX(
@@ -971,33 +970,15 @@ class FusedForward:
             if self.ep > 1
             else None
         )
-        self.fast_route = (
-            FastRouteTable(self.ep, topo.ep_rank, t, k, topo.ep_rank * local, local, state.rows, chunk_offsets[3], i, dev, zero_saved=not self.recompute_fc1)
-            if local <= 256
-            else None
+        self.fast_route = FastRouteTable(
+            self.ep, topo.ep_rank, t, k, topo.ep_rank * local, local, state.rows, chunk_offsets[3], i, dev, zero_saved=not self.recompute_fc1
         )
-
-    def gather(self, dest, source):
-        if self.ep == 1:
-            dest.copy_(source)
-        else:
-            dist.all_gather_into_tensor(dest, source.contiguous(), group=self.group)
 
     def bind_weights(self, weights, output_tensor):
         from ._types import MoeEpNvfp4FusedForwardWeights
 
         fp4 = torch.float4_e2m1fn_x2
         if isinstance(weights, MoeEpNvfp4FusedForwardWeights):
-            key = (
-                weights.fc1_weight.data_ptr(),
-                weights.fc1_weight_sf.data_ptr(),
-                weights.fc2_weight.data_ptr(),
-                weights.fc2_weight_sf.data_ptr(),
-                output_tensor.data_ptr(),
-                output_tensor.shape,
-            )
-            if self._bound_cache_key == key:
-                return self._bound_cache_args
             args = dict(self.args)
             for name in ("fc1_weight", "fc1_weight_sf", "fc2_weight", "fc2_weight_sf"):
                 value = getattr(weights, name)
@@ -1006,8 +987,6 @@ class FusedForward:
             args["output_activation"] = ct.from_dlpack(output_tensor, assumed_align=self.out_align).mark_layout_dynamic(
                 leading_dim=ct.get_leading_dim(output_tensor)
             )
-            self._bound_cache_key = key
-            self._bound_cache_args = args
             return args
         args = dict(self.args)
         if self.native_weights is None:
@@ -1036,19 +1015,12 @@ class FusedForward:
         ids_in = ids if (ids.is_contiguous() and ids.data_ptr() % ids.element_size() == 0) else ids.clone(memory_format=torch.contiguous_format)
         prob_in = prob if (prob.is_contiguous() and prob.data_ptr() % 4 == 0) else prob.clone(memory_format=torch.contiguous_format)
 
-        if ids_in.dtype == torch.int32:
-            stager = self.stage_i32
-        else:
-            if self.stage_i64 is None:
-                self.stage_i64 = StageRoutesAndMeta(self.t, self.k, state.topology.experts_per_rank, ids_is_int64=True)
-            stager = self.stage_i64
-
         fc31_alpha = weights.fc31_alpha.resolve_neg().contiguous().view(-1)
         fc2_alpha = weights.fc2_alpha.resolve_neg().contiguous().view(-1)
         fc1_norm_const = weights.fc1_norm_const.resolve_neg().contiguous().view(-1)
         input_norm = weights.input_norm.resolve_neg().contiguous().reshape(1)
 
-        stager.launch(
+        self.stage_i32.launch(
             ids_in.view(-1),
             prob_in.view(-1),
             self.indices.view(-1),
@@ -1073,7 +1045,7 @@ class FusedForward:
         if self.check_norm is not None:
             self.norm_slot.copy_(input_norm)
 
-        # One NVLink barrier publishes ids_i32, data, wire_sf, and (in strict mode) norm_slot across all peers.
+        # One NVLink barrier publishes ids_i32, data, wire_sf, and norm_slot across all peers.
         if self.handle is not None:
             self.handle.barrier()
 
@@ -1092,17 +1064,7 @@ class FusedForward:
             record.fc1_a.copy_(self.data)
             record.fc1_sfa.view(torch.uint8).copy_(self.scale.view(torch.uint8))
 
-        if self.fast_route is not None:
-            self.fast_route.run(self.peer_bases, record, self.inverse, stream)
-        else:
-            all_ids = state.gather(self.indices, -1)
-            slots, counts, ends = route_table(all_ids, state.topology.ep_rank * state.topology.experts_per_rank, state.topology.experts_per_rank, state.rows)
-            record.route_slots.copy_(slots)
-            record.valid_route_counts.copy_(counts)
-            record.expert_offsets.copy_(ends)
-            if self.row_ids is None:
-                self.row_ids = torch.arange(state.rows, device=self.device, dtype=torch.int32)
-            self.inverse.scatter_(0, torch.where(slots >= 0, slots, self.inverse.numel() - 1), self.row_ids)
+        self.fast_route.run(self.peer_bases, record, self.inverse, stream)
 
         direct_out = record.output.shape == (self.t, self.h) and record.output.is_contiguous() and record.output.data_ptr() % self.out_align == 0
         if direct_out:
@@ -1127,9 +1089,30 @@ class FusedForward:
     def close(self):
         self.handle = None
         self.arena = None
+        self.data = None
+        self.wire_sf = None
+        self.scale = None
+        self.prob = None
+        self.ids_i32 = None
+        self.norm_slot = None
+        self.peer_bases = None
         self.local = None
         self.tmp = None
+        self.tape = None
+        self.indices = None
+        self.inverse = None
+        self.norm_ok = None
+        self.alpha = None
+        self.native_weights = None
+        self.output = None
+        self.args = None
         self.compiled = None
+        self.pack_x = None
+        self.stage_i32 = None
+        self.peer_gather = None
+        self.fast_route = None
+        self.check_norm = None
+        self.gather_stream = None
 
 
 class Nvfp4ForwardState:
@@ -1157,8 +1140,8 @@ class Nvfp4ForwardState:
         e = self.topology.experts_per_rank
         if self.topology.ep_size not in (1, 8):
             raise ValueError("NVFP4 MegaMoE supports EP1 or one EP8 NVLink domain")
-        if h % 128 or i % 128 or k > 16:
-            raise ValueError("NVFP4 MegaMoE forward requires H and I divisible by 128 and top_k <= 16")
+        if h % 128 or i % 128 or k > 16 or e > 256:
+            raise ValueError("NVFP4 MegaMoE forward requires H and I divisible by 128, top_k <= 16, and experts_per_rank <= 256")
         if self.path.fc1_weight_layout is not MoeEpFc1WeightLayout.GATE_THEN_UP:
             raise ValueError("NVFP4 MegaMoE expects logical gate-then-up weights")
         if self.path.output_format is not MoeFormat.BF16 or self.path.combine_format is not MoeFormat.BF16 or not self.path.apply_topk_in_fc1:
@@ -1198,6 +1181,8 @@ class Nvfp4ForwardState:
             "output": torch.empty((t, h), dtype=torch.bfloat16, device=device),
         }
         self.fused = FusedForward(self)
+        out_shape, out_stride, out_dtype, _ = self.requirements["output"]
+        self.requirements["output"] = (out_shape, out_stride, out_dtype, self.fused.out_align)
 
     def public_requirements(self):
         return dict(self.requirements)
@@ -1278,3 +1263,4 @@ class Nvfp4ForwardState:
             if self.fused is not None:
                 self.fused.close()
                 self.fused = None
+            self.buffers.clear()

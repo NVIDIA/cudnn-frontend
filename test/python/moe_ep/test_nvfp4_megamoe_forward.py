@@ -519,3 +519,44 @@ def test_nvfp4_megamoe_check_peer_norm_p2p():
     checker.run(bases, ok, stream)
     torch.cuda.synchronize()
     assert bool(ok.item()) is False
+
+
+def test_nvfp4_megamoe_forward_review_guards(monkeypatch):
+    """Cover underflowing E4M3 scale (scale==0), ring_overlap=False env guard, odd w1 shape, and NVFP4 autotune decline."""
+    import cudnn.moe_ep._nvfp4_compat as compat_mod
+
+    with monkeypatch.context() as mp:
+        mp.setenv("CUDNN_NVFP4_FUSED_RING_BLOCKS", "32")
+        with pytest.raises(ValueError, match="fc1_ring_overlap"):
+            compat_mod.parse_fused_forward_env_overrides(default_ring_slots=0, ring_overlap=False)
+        mp.setenv("CUDNN_NVFP4_FUSED_RING_BLOCKS", "auto")
+        with pytest.raises(ValueError, match="fc1_ring_overlap"):
+            compat_mod.parse_fused_forward_env_overrides(default_ring_slots=0, ring_overlap=False)
+
+    w1_odd = torch.empty((2, 257, 128), dtype=torch.bfloat16, device="meta")
+    w2_odd = torch.empty((2, 128, 128), dtype=torch.bfloat16, device="meta")
+    with pytest.raises(ValueError, match="expected master weights"):
+        MoeEpNvfp4FusedForwardWeights.from_master_2d(w1_odd, w2_odd)
+
+    _require_sm100()
+    t, e, h, i, k = 16, 4, 256, 256, 2
+    # Tiny nonzero input (1e-4 with input_norm=1.0) underflows E4M3 scale to 0.0; FastForwardPackX must not divide by 0 -> NaN.
+    x_tiny = torch.full((t, h), 1e-4, device="cuda", dtype=torch.bfloat16)
+    x_tiny[:, 0] = 0.0
+    w1 = (torch.randn(e, 2 * i, h, device="cuda", dtype=torch.bfloat16) * 0.1).contiguous()
+    w2 = (torch.randn(e, h, i, device="cuda", dtype=torch.bfloat16) * 0.1).contiguous()
+    topk_idx = torch.zeros((t, k), device="cuda", dtype=torch.int32)
+    topk_weights = torch.full((t, k), 0.5, device="cuda", dtype=torch.float32)
+    fw = MoeEpNvfp4FusedForwardWeights.from_master_2d(
+        w1, w2, input_norm=torch.ones((1,), device="cuda", dtype=torch.float32), fc1_norm_const=torch.ones((e,), device="cuda", dtype=torch.float32)
+    )
+    cfg = _make_config(t=t, e=e, h=h, i=i, k=k)
+    with MoeEp(cfg) as op:
+        with pytest.raises(NotImplementedError, match="NVFP4"):
+            op.autotune_training_forward(x_tiny, topk_idx, topk_weights, forward_weights=fw, candidates=[])
+        reqs = op.prepare_training(device="cuda")
+        out = _alloc_forward_out(reqs, x_tiny.device)
+        y = op.training_forward(x_tiny, topk_idx, topk_weights, weights=fw, out=out)
+        torch.cuda.synchronize()
+        assert torch.isfinite(y).all()
+        assert torch.all(y == 0)

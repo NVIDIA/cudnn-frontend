@@ -800,6 +800,8 @@ class MoeEp:
                     raise RuntimeError("MoeEp is unusable after an autotune runtime failure")
                 if self._training_state is not None:
                     raise RuntimeError(f"autotune_{phase_name} must be called before " "prepare_training()")
+                if resolved.public_config.data_path.compute_format is MoeFormat.NVFP4:
+                    raise NotImplementedError(f"NVFP4 MoeEp does not support autotune_{phase_name}")
                 if phase_name == "training_backward" and (grad_output is None or backward_weights is None):
                     raise TypeError("training backward autotune requires grad_output and " "backward_weights")
                 activation_device = torch.device(activation.device)
@@ -1239,12 +1241,18 @@ class MoeEp:
                 _backend.validate_training_device(resolved, resolved_device)
                 nvfp4_env_sig = None
                 if is_nvfp4:
-                    from ._nvfp4_compat import env_preflight_signature, parse_fused_forward_env_overrides, require_nvfp4_cutedsl
+                    from ._nvfp4_compat import (
+                        env_preflight_signature,
+                        parse_fused_forward_env_overrides,
+                        require_nvfp4_cutedsl,
+                        resolve_default_ring_slots,
+                    )
 
                     require_nvfp4_cutedsl("Blackwell NVFP4 MoE forward", resolved_device)
                     nvfp4_env = parse_fused_forward_env_overrides(
                         default_gather_clusters=None,
-                        default_ring_slots=resolved.public_config.data_path.fc1_ring_slots,
+                        default_ring_slots=resolve_default_ring_slots(resolved.public_config.data_path),
+                        ring_overlap=resolved.public_config.data_path.fc1_ring_overlap,
                     )
                     nvfp4_env_sig = env_preflight_signature(nvfp4_env)
             except BaseException as exc:
