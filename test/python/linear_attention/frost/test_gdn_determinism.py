@@ -94,7 +94,8 @@ def test_state_chain_mixes_zero_and_live_transitions():
 @pytest.mark.L0
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=("bf16", "fp16"))
 @pytest.mark.parametrize("heads_per_key", [2, 4])
-def test_chunk_inverse_dense_shared_key(dtype, heads_per_key):
+@pytest.mark.parametrize("key_width", [64, 128], ids=("d64", "d128"))
+def test_chunk_inverse_dense_shared_key(dtype, heads_per_key, key_width):
     from cudnn.frost.device import current_device
     from cudnn.linear_attention.frost.common.host import tensormap_workspace_bytes
     from cudnn.linear_attention.frost.kernel import gdn_tinv_f16 as kernel
@@ -107,7 +108,7 @@ def test_chunk_inverse_dense_shared_key(dtype, heads_per_key):
     heads = 16
 
     def operands(length):
-        k = torch.randn(length, heads // heads_per_key, 128, device=device, generator=rng)
+        k = torch.randn(length, heads // heads_per_key, key_width, device=device, generator=rng)
         k = torch.nn.functional.normalize(k, dim=-1).to(dtype)
         gate = -0.01 - 0.15 * torch.rand(length, heads, device=device, generator=rng)
         beta = 0.1 + 0.3 * torch.rand(length, heads, device=device, generator=rng)

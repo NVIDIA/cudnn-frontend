@@ -42,7 +42,7 @@ the next row's; the per-batch K descriptors zero-fill the rows past the sequence
 
 For a full single sequence, the standalone caller can let the kernel derive the chunk rows and use its parameter
 tensor maps directly. Each CTA processes eight output heads of one chunk. The two output heads of each pair share
-the key head, so one Gram column block serves both inverses. When four
+the key head, so one Gram column block serves both inverses. For D128, when four
 consecutive output heads share that key head, both compute groups read
 the same Gram block before releasing its accumulator stage.
 
@@ -1489,7 +1489,8 @@ def chunk_gdn_tinv(
         and HO % HK == 0
         and (HO // HK) % 2 == 0
     )
-    pairs_per_gram = 2 if shared_key_gram and (HO // HK) % 4 == 0 else 1
+    # The shorter D64 projection has lower latency with the two-head schedule.
+    pairs_per_gram = 2 if shared_key_gram and DK == 128 and (HO // HK) % 4 == 0 else 1
     cache = get_compiled_cache(
         str(k.dtype),
         str(cu_seqlens.dtype),
