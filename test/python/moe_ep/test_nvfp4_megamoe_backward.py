@@ -1064,3 +1064,41 @@ def test_nvfp4_megamoe_inline_wgrad_minimal_out_bitwise_parity(recompute_fc1):
         torch.testing.assert_close(dp_sm, dp_sf, atol=0, rtol=0)
         torch.testing.assert_close(dw1_sm, dw1_sf, atol=0, rtol=0)
         torch.testing.assert_close(dw2_sm, dw2_sf, atol=0, rtol=0)
+
+
+def test_nvfp4_megamoe_bf16_dx_return_and_zero_atomic_local_reduce():
+    """Verify H >= 1024 uses BF16 TileExchange.dx without flag atomics and matches FP32 reference accurately."""
+    _require_sm100()
+    torch.manual_seed(101)
+    # H = 1024 triggers PeerKernels.local_reduce=True (BF16 dx plane, flag_count=1, vectorized 8-BF16 reduce_all).
+    t, e, h, i, k = 64, 4, 1024, 256, 2
+    x = (torch.randn(t, h, device="cuda", dtype=torch.bfloat16) * 0.5).contiguous()
+    w1 = (torch.randn(e, 2 * i, h, device="cuda", dtype=torch.bfloat16) * 0.08).contiguous()
+    w2 = (torch.randn(e, h, i, device="cuda", dtype=torch.bfloat16) * 0.08).contiguous()
+    dy = (torch.randn(t, h, device="cuda", dtype=torch.bfloat16) * 0.5).contiguous()
+    topk_idx = torch.stack([torch.randperm(e, device="cuda")[:k] for _ in range(t)]).to(torch.int32).contiguous()
+    topk_weights = torch.softmax(torch.randn(t, k, device="cuda", dtype=torch.float32), dim=-1).contiguous()
+    fw, bw = MoeEpNvfp4ForwardWeights.from_master_2d(w1, w2, fused_forward=True)
+
+    cfg = _make_cfg(t=t, e=e, h=h, i=i, k=k, fused_fwd=True, rht_wgrad=True, recompute_fc1=True)
+    with MoeEp(cfg) as op:
+        reqs = op.prepare_training(device="cuda")
+        ex = op._training_state.exchange
+        assert ex.dx.dtype == torch.bfloat16
+        assert ex.flags.numel() == 1
+        rec = _alloc_bundle(reqs, MoeEpTrainingForwardOutputs, x.device)
+        min_bout = MoeEpTrainingBackwardOutputs(
+            grad_activation=torch.empty(reqs["grad_activation"][0], dtype=reqs["grad_activation"][2], device=x.device),
+            dprob=torch.empty(reqs["dprob"][0], dtype=reqs["dprob"][2], device=x.device),
+        )
+        dw1 = torch.empty((e, 2 * i, h), dtype=torch.float32, device=x.device)
+        dw2 = torch.empty((e, h, i), dtype=torch.float32, device=x.device)
+        op.training_forward(x, topk_idx, topk_weights, weights=fw, out=rec)
+        dx, dp, ops = op.training_backward(dy, topk_idx, topk_weights, weights=bw, forward_record=rec, out=min_bout, dw1=dw1, dw2=dw2, forward_weights=fw)
+        assert ops is None
+        torch.cuda.synchronize()
+
+    _, ref_dx, ref_dw1, ref_dw2, ref_dp = _ref_moe_swiglu_autograd(x, w1, w2, topk_idx, topk_weights, dy)
+    for name, got, ref in (("dx", dx, ref_dx), ("dp", dp, ref_dp), ("dw1", dw1, ref_dw1), ("dw2", dw2, ref_dw2)):
+        cos = F.cosine_similarity(got.float().reshape(-1), ref.float().reshape(-1), dim=0).item()
+        assert cos > 0.94, f"H=1024 BF16 dx return {name} cosine too low: {cos:.4f}"

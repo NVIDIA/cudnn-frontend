@@ -18,7 +18,7 @@ from ._nvfp4_schedule import _result
 
 
 class PeerDgradStore:
-    """Store a single-CTA MMA output subtile into FP32 source-order route slots."""
+    """Store a single-CTA MMA output subtile into BF16 source-order route slots."""
 
     def __init__(self, peer_count, slots_per_rank, hidden):
         self.peer_count = peer_count
@@ -36,39 +36,44 @@ class PeerDgradStore:
         col_base = tile[1] * cta_shape[1] + subtile // rows_per_column * n
         div_val = divisor[0]
         has_div = div_val != 1.0
-        for part in cutlass.range_constexpr(m * n // (threads * 4)):
-            element = (part * threads + thread) * 4
+        vec = 8 if (n % 8 == 0 and (m * n) % (threads * 8) == 0) else 4
+        for part in cutlass.range_constexpr(m * n // (threads * vec)):
+            element = (part * threads + thread) * vec
             row, col = element // n, element % n
             slot = slots[row_base + row]
             if slot >= 0:
-                dst = cute.make_ptr(cutlass.Float32, peers[slot // self.slots_per_rank], cute.AddressSpace.gmem)
+                dst = cute.make_ptr(cutlass.BFloat16, peers[slot // self.slots_per_rank], cute.AddressSpace.gmem)
                 offset = (slot % self.slots_per_rank) * self.hidden + col_base + col
-                values = cute.make_rmem_tensor((4,), cutlass.Float32)
-                for j in cutlass.range_constexpr(4):
+                values = cute.make_rmem_tensor((vec,), cutlass.Float32)
+                for j in cutlass.range_constexpr(vec):
                     values[j] = shared[row, col + j, stage]
                 if has_div:
-                    for j in cutlass.range_constexpr(4):
+                    for j in cutlass.range_constexpr(vec):
                         values[j] = div_rn_f32(values[j], div_val)
-                cute.autovec_copy(values, cute.make_tensor((dst + offset).align(16), cute.make_layout(4)))
+                out_bf16 = cute.make_rmem_tensor((vec,), cutlass.BFloat16)
+                out_bf16.store(values.load().to(cutlass.BFloat16))
+                cute.autovec_copy(out_bf16, cute.make_tensor((dst + offset).align(vec * 2), cute.make_layout(vec)))
 
 
 class PeerKernels:
     def __init__(self, tokens, h, k):
         self.tokens, self.h, self.k = tokens, h, k
         self.local_reduce = h >= 1024
+        self.dx_dtype = torch.bfloat16 if self.local_reduce else torch.float32
         self.threads = 128
         self.chunk = 128
         if self.local_reduce:
-            # Aim for two comparable transfers per row. Each iteration of the
-            # vectorized drain covers 512 features; cap its unrolled work.
-            self.chunk = min(4096, max(1024, ((h + 1023) // 1024) * 512))
+            # Aim for two comparable transfers per row, aligned to 1024 features
+            # so vectorized 8-BF16 (16-byte) reductions cover every chunk cleanly.
+            self.chunk = min(4096, max(1024, ((h + 2047) // 2048) * 1024))
         self.chunks = (h + self.chunk - 1) // self.chunk
         # All offsets are in bytes relative to a peer's mapped allocation.
         self.prob = tokens * h * 2
         self.dx = (self.prob + tokens * k * 4 + 15) // 16 * 16
-        self.dp = self.dx + tokens * k * h * 4
+        self.dp = self.dx + tokens * k * h * self.dx_dtype.itemsize
         self.flags = self.dp + tokens * k * 4
-        self.combined = (self.flags + tokens * self.chunks * 4 + 15) // 16 * 16
+        flag_count = 1 if self.local_reduce else tokens * self.chunks
+        self.combined = (self.flags + flag_count * 4 + 15) // 16 * 16
         self.nbytes = self.combined + tokens * h * 2
 
     @cute.kernel
@@ -116,23 +121,22 @@ class PeerKernels:
         if slot >= 0:
             peer = base[slot // (self.tokens * self.k)]
             local = slot % (self.tokens * self.k)
-            ptr = cute.make_ptr(cutlass.Float32, peer + self.dx, cute.AddressSpace.gmem)
             if cutlass.const_expr(self.local_reduce):
-                src = cute.recast_ptr(dx.iterator, dtype=cutlass.Int64)
-                dst = cute.make_ptr(cutlass.Int64, peer + self.dx, cute.AddressSpace.gmem)
-                for part in cutlass.range_constexpr(self.chunk // (2 * self.threads)):
-                    word = chunk * (self.chunk // 2) + part * self.threads + lane
-                    if word < self.h // 2:
-                        value = cute.arch.load(src + row * (self.h // 2) + word, cutlass.Int64)
+                dst_bf16 = cute.make_ptr(cutlass.BFloat16, peer + self.dx, cute.AddressSpace.gmem)
+                for part in cutlass.range_constexpr(self.chunk // (4 * self.threads)):
+                    col = chunk * self.chunk + (part * self.threads + lane) * 4
+                    if col < self.h:
+                        vals = cute.make_rmem_tensor((4,), cutlass.Float32)
+                        cute.autovec_copy(cute.make_tensor((dx.iterator + row * self.h + col).align(16), cute.make_layout(4)), vals)
                         if cutlass.const_expr(divisor is not None):
                             if divisor[0] != 1.0:
-                                pair = cute.make_rmem_tensor((2,), cutlass.Float32)
-                                cute.recast_tensor(pair, cutlass.Int64)[0] = value
-                                for j in cutlass.range_constexpr(2):
-                                    pair[j] = div_rn_f32(pair[j], divisor[0])
-                                value = cute.recast_tensor(pair, cutlass.Int64)[0]
-                        cute.arch.store(dst + local * (self.h // 2) + word, value)
+                                for j in cutlass.range_constexpr(4):
+                                    vals[j] = div_rn_f32(vals[j], divisor[0])
+                        out_bf16 = cute.make_rmem_tensor((4,), cutlass.BFloat16)
+                        out_bf16.store(vals.load().to(cutlass.BFloat16))
+                        cute.autovec_copy(out_bf16, cute.make_tensor((dst_bf16 + local * self.h + col).align(8), cute.make_layout(4)))
             else:
+                ptr = cute.make_ptr(cutlass.Float32, peer + self.dx, cute.AddressSpace.gmem)
                 for part in cutlass.range_constexpr(self.chunk // self.threads):
                     col = chunk * self.chunk + part * self.threads + lane
                     if col < self.h:
@@ -144,18 +148,19 @@ class PeerKernels:
             if chunk == 0 and lane == 0:
                 dprob = cute.make_ptr(cutlass.Float32, peer + self.dp, cute.AddressSpace.gmem)
                 cute.arch.store(dprob + local, dp[row])
-            # Each route has exactly one writer per chunk. The CTA barrier
-            # orders all lanes' payload stores before the lane-0 system RMW.
-            # Its acquire/release chain joins the previous K-1 writers; the
-            # second CTA barrier propagates that acquire to the reading lanes.
-            cute.arch.sync_threads()
-            token = local // self.k
-            if lane == 0:
-                counts = cute.make_ptr(cutlass.Int32, peer + self.flags, cute.AddressSpace.gmem)
-                prior = cute.arch.atomic_add(counts + token * self.chunks + chunk, cutlass.Int32(1), sem="acq_rel", scope="sys")
-                if cutlass.const_expr(not self.local_reduce):
-                    last[0] = (prior == generation[0] * self.k + (self.k - 1)).to(cutlass.Int32)
+            # When local_reduce is True, finish() synchronizes via handle.barrier()
+            # and runs reduce_all directly, so per-chunk NVLink flag atomics are skipped.
             if cutlass.const_expr(not self.local_reduce):
+                # Each route has exactly one writer per chunk. The CTA barrier
+                # orders all lanes' payload stores before the lane-0 system RMW.
+                # Its acquire/release chain joins the previous K-1 writers; the
+                # second CTA barrier propagates that acquire to the reading lanes.
+                cute.arch.sync_threads()
+                token = local // self.k
+                if lane == 0:
+                    counts = cute.make_ptr(cutlass.Int32, peer + self.flags, cute.AddressSpace.gmem)
+                    prior = cute.arch.atomic_add(counts + token * self.chunks + chunk, cutlass.Int32(1), sem="acq_rel", scope="sys")
+                    last[0] = (prior == generation[0] * self.k + (self.k - 1)).to(cutlass.Int32)
                 cute.arch.sync_threads()
                 if last[0] != 0:
                     for part in cutlass.range_constexpr(self.chunk // self.threads):
@@ -180,20 +185,22 @@ class PeerKernels:
             if chunk == 0:
                 dprob = cute.make_ptr(cutlass.Float32, peer + self.dp, cute.AddressSpace.gmem)
                 cute.arch.store(dprob + local, dp[row])
-            # The return stream waits for the entire FC1 grid. Its FP32 peer
-            # stores happen before this cumulative system release.
-            counts = cute.make_ptr(cutlass.Int32, peer + self.flags, cute.AddressSpace.gmem)
-            cute.arch.atomic_add(counts + local // self.k * self.chunks + chunk, cutlass.Int32(1), sem="acq_rel", scope="sys")
+            if cutlass.const_expr(not self.local_reduce):
+                # The return stream waits for the entire FC1 grid. Its peer
+                # stores happen before this cumulative system release.
+                counts = cute.make_ptr(cutlass.Int32, peer + self.flags, cute.AddressSpace.gmem)
+                cute.arch.atomic_add(counts + local // self.k * self.chunks + chunk, cutlass.Int32(1), sem="acq_rel", scope="sys")
 
     signal_return.set_name_prefix("cudnn")
 
     @cute.jit
     def notify(self, base: cute.Tensor, slots: cute.Tensor, dp: cute.Tensor, stream: cuda.CUstream):
-        self.signal_return(base, slots, dp).launch(grid=(slots.shape[0] // 128, self.chunks, 1), block=(128, 1, 1), stream=stream)
+        grid_y = 1 if cutlass.const_expr(self.local_reduce) else self.chunks
+        self.signal_return(base, slots, dp).launch(grid=(slots.shape[0] // 128, grid_y, 1), block=(128, 1, 1), stream=stream)
 
     @cute.kernel
     def reduce_all(self, dx, combined, token_count: cutlass.Int32):
-        """Post-barrier vectorized FP32 -> BF16 top-k combine (zero flags/atomics)."""
+        """Post-barrier vectorized BF16 -> FP32 accumulate -> BF16 top-k combine (zero flags/atomics)."""
         tid = cute.arch.thread_idx()[0]
         entry = cute.arch.block_idx()[0]
         limit = token_count * self.chunks
@@ -202,20 +209,20 @@ class PeerKernels:
             chunk_id = entry % self.chunks
             if cutlass.const_expr(self.tokens * self.k * self.h > 2**31):
                 token = token.to(cutlass.Int64)
-            for part in cutlass.range_constexpr(self.chunk // (4 * self.threads)):
-                col = chunk_id * self.chunk + (part * self.threads + tid) * 4
+            for part in cutlass.range_constexpr(self.chunk // (8 * self.threads)):
+                col = chunk_id * self.chunk + (part * self.threads + tid) * 8
                 if col < self.h:
-                    total = cute.make_rmem_tensor((4,), cutlass.Float32)
+                    total = cute.make_rmem_tensor((8,), cutlass.Float32)
                     total.fill(0.0)
                     for slot in cutlass.range_constexpr(self.k):
                         ptr = dx.iterator + (token * self.k + slot) * self.h + col
-                        vals = cute.make_rmem_tensor((4,), cutlass.Float32)
-                        cute.autovec_copy(cute.make_tensor(ptr.align(16), cute.make_layout(4)), vals)
-                        total.store(total.load() + vals.load())
-                    result = cute.make_rmem_tensor((4,), cutlass.BFloat16)
+                        raw = cute.make_rmem_tensor((8,), cutlass.BFloat16)
+                        cute.autovec_copy(cute.make_tensor(ptr.align(16), cute.make_layout(8)), raw)
+                        total.store(total.load() + raw.load().to(cutlass.Float32))
+                    result = cute.make_rmem_tensor((8,), cutlass.BFloat16)
                     result.store(total.load().to(cutlass.BFloat16))
                     ptr = combined.iterator + token * self.h + col
-                    cute.autovec_copy(result, cute.make_tensor(ptr.align(8), cute.make_layout(4)))
+                    cute.autovec_copy(result, cute.make_tensor(ptr.align(16), cute.make_layout(8)))
             entry += cute.arch.grid_dim()[0]
 
     reduce_all.set_name_prefix("cudnn")
@@ -301,9 +308,9 @@ class TileExchange:
 
         self.dy = view(0, (t, h), torch.bfloat16)
         self.prob = view(kernel.prob, (t, k), torch.float32)
-        self.dx = view(kernel.dx, (t * k, h), torch.float32)
+        self.dx = view(kernel.dx, (t * k, h), kernel.dx_dtype)
         self.dp = view(kernel.dp, (t, k), torch.float32)
-        self.flags = view(kernel.flags, (t * kernel.chunks,), torch.int32)
+        self.flags = view(kernel.flags, (1 if kernel.local_reduce else t * kernel.chunks,), torch.int32)
         self.combined = view(kernel.combined, (t, h), torch.bfloat16)
         self.top_k = k
         self.gen = torch.zeros(1, device=state.device, dtype=torch.int32)
@@ -335,15 +342,14 @@ class TileExchange:
         self.drain = None
         self.combine_all = None
         if kernel.local_reduce:
-            self.done = torch.empty_like(self.flags)
 
             def flat(dtype, length, align=4):
                 return make_fake_compact_tensor(dtype, (length,), stride_order=(0,), assumed_align=align)
 
             self.combine_all = cute.compile(
                 kernel.combine_all,
-                flat(cutlass.Float32, self.dx.numel(), align=16),
-                flat(cutlass.BFloat16, self.combined.numel(), align=8),
+                flat(cutlass.BFloat16, self.dx.numel(), align=16),
+                flat(cutlass.BFloat16, self.combined.numel(), align=16),
                 cutlass.Int32(t),
                 make_fake_stream(use_tvm_ffi_env_stream=False),
                 options="--enable-tvm-ffi",
@@ -395,8 +401,9 @@ class TileExchange:
         self.writer = self.put_stream if overlap else main
         self.dy[: len(dy)].copy_(dy)
         self.prob[: len(prob)].copy_(prob)
-        self.gen.add_(1)
-        torch.mul(self.gen.expand_as(self.flags), self.top_k, out=self.flags)
+        if self.combine_all is None:
+            self.gen.add_(1)
+            torch.mul(self.gen.expand_as(self.flags), self.top_k, out=self.flags)
         if self.handle is not None:
             self.handle.barrier()
         self.start.record(main)
@@ -439,7 +446,7 @@ class TileExchange:
             self.handle.barrier()
         if self.combine_all is not None:
             dst = out.grad_activation
-            direct = dst.is_contiguous() and dst.data_ptr() % 8 == 0 and dst.numel() == self.combined.numel()
+            direct = dst.is_contiguous() and dst.data_ptr() % 16 == 0 and dst.numel() == self.combined.numel()
             self._combine_dst = dst if direct else self.combined
             self._combine_count = count
             try:

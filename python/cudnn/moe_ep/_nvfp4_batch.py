@@ -36,10 +36,12 @@ class WindowDgrad:
         device = state.device
         if peer_store is None:
             self.out = torch.empty((1, rows, n), dtype=torch.float32, device=device).permute(1, 2, 0)
-        else:
+        elif state.exchange.dx.nbytes >= rows * n * 4:
             # The GEMM needs the logical C layout. The custom store owns the
-            # writes, so the local rank's FP32 route plane can back this view.
-            self.out = state.exchange.dx[:rows].view(1, rows, n).permute(1, 2, 0)
+            # writes, so the local rank's symmetric route plane can back this view.
+            self.out = state.exchange.dx.view(torch.uint8).reshape(-1)[: rows * n * 4].view(torch.float32).view(1, rows, n).permute(1, 2, 0)
+        else:
+            self.out = torch.empty((1, rows, n), dtype=torch.float32, device=device).permute(1, 2, 0)
         self.pack = DualPack(
             k,
             rows,
