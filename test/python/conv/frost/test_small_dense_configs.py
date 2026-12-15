@@ -4,10 +4,11 @@
 from dataclasses import replace
 from itertools import product
 import pytest
+from cudnn.conv.frost.small_dense_configs import ADMITTED_CONFIGS
 import cudnn
 from small_dense_test_utils import facts_for, knobs_for
 from conv_family_test_utils import assert_config_roundtrip
-from small_dense_test_utils import ADMITTED_CONFIGS, config_id
+from small_dense_test_utils import config_id
 
 pytestmark = pytest.mark.L0
 

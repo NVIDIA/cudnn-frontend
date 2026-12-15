@@ -3,12 +3,12 @@
 
 from dataclasses import replace
 import pytest
+from cudnn.conv.frost.small_dense_configs import ADMITTED_CONFIGS
 import cudnn
 from small_dense_test_utils import (
     FAMILY,
     facts_for,
     graph_for,
-    ADMITTED_CONFIGS,
     TREE_ROWS16_LOAD4,
     TREE_ROWS16_LOAD8,
     TREE_ROWS8_LOAD8,

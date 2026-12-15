@@ -8,12 +8,12 @@ invariance; automatic selection preserves the sample across batch sizes.
 """
 
 import pytest
+from cudnn.conv.frost.small_dense_configs import ADMITTED_CONFIGS
 import torch
 import cudnn
 from determinism_utils import assert_bitwise, assert_golden, assert_replays, snapshot
 from small_dense_test_utils import DTYPES, bindings, build_small_dense, check, declarations, reference, require_config, small_dense_runtime, workspace
 from small_dense_test_utils import (
-    ADMITTED_CONFIGS,
     config_id,
     TREE_ROWS16_LOAD4,
     TREE_ROWS16_LOAD8,

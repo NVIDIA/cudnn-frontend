@@ -9,7 +9,7 @@ import cudnn
 
 from shared_engine_utils import make_graph
 from conv_family_test_utils import ConvFamilyHarness
-from cudnn.conv.frost.small_dense_configs import ADMITTED_CONFIGS, MODULES, SCHEMA, kernel_spec
+from cudnn.conv.frost.small_dense_configs import MODULES, SCHEMA, kernel_spec
 
 DTYPES = (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16)
 

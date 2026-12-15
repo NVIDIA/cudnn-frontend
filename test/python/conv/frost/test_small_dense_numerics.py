@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
+from cudnn.conv.frost.small_dense_configs import ADMITTED_CONFIGS
 import torch
 from conv_family_test_utils import assert_numerical_patterns
-from small_dense_test_utils import FAMILY, knobs_for, DTYPES, bindings, build_small_dense, check, reference, require_config, small_dense_runtime, workspace
+from small_dense_test_utils import FAMILY, knobs_for, DTYPES, bindings, build_small_dense, reference, require_config, small_dense_runtime, workspace
 from small_dense_test_utils import (
-    ADMITTED_CONFIGS,
     MODULE_CONFIGS,
     config_id,
     TREE_ROWS16_LOAD4,
