@@ -125,7 +125,7 @@ def test_nvfp4_megamoe_forward_ring_and_recompute_bitwise_parity():
     topk_weights = torch.softmax(torch.randn(t, k, device="cuda", dtype=torch.float32), dim=-1).contiguous()
     fw = MoeEpNvfp4FusedForwardWeights.from_master_2d(w1, w2)
 
-    outputs = []
+    records = []
     for ring_slots, recompute_fc1 in ((0, False), (None, False), (4, False), (None, True)):
         cfg = _make_config(t=t, e=e, h=h, i=i, k=k, ring_slots=ring_slots, recompute_fc1=recompute_fc1)
         with MoeEp(cfg) as op:
@@ -138,10 +138,27 @@ def test_nvfp4_megamoe_forward_ring_and_recompute_bitwise_parity():
             else:
                 assert eff_ring == 0
             out = _alloc_forward_out(reqs, x.device)
-            outputs.append(op.training_forward(x, topk_idx, topk_weights, weights=fw, out=out).clone())
+            y_cur = op.training_forward(x, topk_idx, topk_weights, weights=fw, out=out).clone()
             torch.cuda.synchronize()
-    for out_i in outputs[1:]:
-        torch.testing.assert_close(out_i, outputs[0], atol=0, rtol=0)
+            records.append(
+                (
+                    recompute_fc1,
+                    y_cur,
+                    out.route_slots.clone(),
+                    None if out.saved_a is None else out.saved_a.clone(),
+                    None if out.saved_sfa is None else out.saved_sfa.clone(),
+                    None if out.fc1_preact is None else out.fc1_preact.clone(),
+                )
+            )
+    _, y0, slots0, saved_a0, saved_sfa0, preact0 = records[0]
+    valid0 = slots0 >= 0
+    for recompute_fc1, y_i, slots_i, saved_a_i, saved_sfa_i, preact_i in records[1:]:
+        assert torch.equal(y_i.contiguous().view(torch.uint8), y0.contiguous().view(torch.uint8))
+        assert torch.equal(slots_i.contiguous().view(torch.uint8), slots0.contiguous().view(torch.uint8))
+        if not recompute_fc1:
+            assert torch.equal(saved_a_i[valid0].contiguous().view(torch.uint8), saved_a0[valid0].contiguous().view(torch.uint8))
+            assert torch.equal(saved_sfa_i[valid0].contiguous().view(torch.uint8), saved_sfa0[valid0].contiguous().view(torch.uint8))
+            assert torch.equal(preact_i[valid0].contiguous().view(torch.uint8), preact0[valid0].contiguous().view(torch.uint8))
 
 
 def test_nvfp4_megamoe_forward_default_pool_repeated_experts_and_weight_validation():
