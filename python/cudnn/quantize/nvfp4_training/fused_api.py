@@ -39,6 +39,7 @@ if _dsl_error is not None:
 
 _FUSED_KERNELS_MOD: Any = None
 _DSL_COMPILER_FLOORS: dict[tuple[int, int], tuple[int, int]] = {(10, 7): (13, 4)}
+_DEVICE_COMPAT_CACHE: dict[tuple[Any, ...], tuple[int, int]] = {}
 
 
 def _dsl_compiler_version() -> tuple[int, int] | None:
@@ -51,6 +52,11 @@ def _dsl_compiler_version() -> tuple[int, int] | None:
 
 
 def _check_fused_device_and_dsl(device, what: str = "NVFP4 fused training operations") -> tuple[int, int]:
+    dev_idx = device.index
+    compat_key = (dev_idx, _check_sm100_or_newer, cutedsl_requirement_error, cutedsl_arch_requirement_error, _dsl_compiler_version)
+    cached = _DEVICE_COMPAT_CACHE.get(compat_key)
+    if cached is not None:
+        return cached
     cc = _check_sm100_or_newer(device)
     error = cutedsl_requirement_error(what, require_installed=True)
     if error is None:
@@ -65,6 +71,7 @@ def _check_fused_device_and_dsl(device, what: str = "NVFP4 fused training operat
         )
     if error is not None:
         raise RuntimeError(error)
+    _DEVICE_COMPAT_CACHE[compat_key] = cc
     return cc
 
 

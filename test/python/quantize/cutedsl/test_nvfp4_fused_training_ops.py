@@ -587,8 +587,13 @@ def test_nvfp4_fused_ops_input_validation():
     sb_b = cudnn.ops.swiglu_nvfp4_quantize_backward(x_mat, ga_mat, stochastic_rounding=False, stream=s)
     s.synchronize()
     assert torch.equal(r_a["packed_tensor"].view(torch.uint8), r_b["packed_tensor"].view(torch.uint8))
+    assert torch.equal(r_a["scale_tensor"].view(torch.uint8), r_b["scale_tensor"].view(torch.uint8))
     assert torch.equal(s_a["packed_tensor"].view(torch.uint8), s_b["packed_tensor"].view(torch.uint8))
+    assert torch.equal(s_a["scale_tensor"].view(torch.uint8), s_b["scale_tensor"].view(torch.uint8))
     assert torch.equal(sb_a["packed_tensor"].view(torch.uint8), sb_b["packed_tensor"].view(torch.uint8))
+    assert torch.equal(sb_a["scale_tensor"].view(torch.uint8), sb_b["scale_tensor"].view(torch.uint8))
+    assert torch.equal(sb_a["colwise_packed_tensor"].view(torch.uint8), sb_b["colwise_packed_tensor"].view(torch.uint8))
+    assert torch.equal(sb_a["colwise_scale_tensor"].view(torch.uint8), sb_b["colwise_scale_tensor"].view(torch.uint8))
 
 
 def test_nvfp4_fused_ops_sm107_and_dsl_decline(monkeypatch):

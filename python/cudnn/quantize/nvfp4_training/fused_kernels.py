@@ -1047,6 +1047,10 @@ class _SwiGLUBwdNvfp4QuantKernel:
 
 
 _FUSED_CACHE_SYMBOL = "nvfp4_training_fused"
+# Cache immutable (cache_key, kernel_op, fake_args) specs so repeat calls skip
+# rebuilding symbolic CuTe fake tensors before delegating to compile_cached(),
+# which remains the single source of truth for per-device memoization and stats.
+_SPEC_CACHE: dict[tuple, tuple[str, object, tuple]] = {}
 
 
 def _dtype_tag(torch_dtype) -> str:
@@ -1066,47 +1070,50 @@ def compile_rmsnorm_rht_nvfp4(
     arch: tuple[int, int] | None = None,
 ):
     sign_key = rht_sign_mask if rht else 0
-    cache_key = (
-        f"rmsnorm_rht_v2_{_dtype_tag(torch_dtype)}_r{int(rht)}_m{sign_key:x}_sr{int(stochastic_rounding)}"
-        f"_sw{int(swizzle_scales)}_res{int(has_residual)}_rstd{int(return_rstd)}_env{int(use_env_stream)}_a{arch}"
-    )
-    in_dtype = _cutlass_in_dtype(torch_dtype)
-    sym_x = cute.sym_int64(divisibility=16)
-    sym_k = cute.sym_int64(divisibility=16)
-    sym_p = cute.sym_int64()
-    sym_s = cute.sym_int64()
-    sym_m = cute.sym_int64()
-    op = _RmsNormRhtNvfp4QuantKernel(
-        in_dtype=in_dtype,
-        rht=rht,
-        rht_sign_mask=rht_sign_mask,
-        stochastic_rounding=stochastic_rounding,
-        swizzle_scales=swizzle_scales,
-        has_residual=has_residual,
-        return_rstd=return_rstd,
-    )
-    return compile_cached(
-        op,
-        _flat_fake(in_dtype, sym_x, align=16),
-        _flat_fake(in_dtype, sym_k, align=16),
-        _flat_fake(Float32, 1, align=4),
-        _flat_fake(Int64, sym_p, align=8),
-        _flat_fake(cutlass.Float8E4M3FN, sym_s, align=1),
-        _flat_fake(in_dtype, sym_x, align=16) if has_residual else None,
-        _flat_fake(in_dtype, sym_x, align=16) if has_residual else None,
-        _flat_fake(Float32, sym_m, align=4) if return_rstd else None,
-        Int32(0),
-        Int32(0),
-        Int32(0),
-        Float32(1e-5),
-        Uint32(0),
-        Uint32(0),
-        Int32(0),
-        make_fake_stream(use_tvm_ffi_env_stream=use_env_stream),
-        cache_key=cache_key,
-        symbol=_FUSED_CACHE_SYMBOL,
-        options="--enable-tvm-ffi",
-    )
+    spec_key = ("rmsnorm_rht", torch_dtype, rht, sign_key, stochastic_rounding, swizzle_scales, has_residual, return_rstd, use_env_stream, arch)
+    spec = _SPEC_CACHE.get(spec_key)
+    if spec is None:
+        cache_key = (
+            f"rmsnorm_rht_v2_{_dtype_tag(torch_dtype)}_r{int(rht)}_m{sign_key:x}_sr{int(stochastic_rounding)}"
+            f"_sw{int(swizzle_scales)}_res{int(has_residual)}_rstd{int(return_rstd)}_env{int(use_env_stream)}_a{arch}"
+        )
+        in_dtype = _cutlass_in_dtype(torch_dtype)
+        sym_x = cute.sym_int64(divisibility=16)
+        sym_k = cute.sym_int64(divisibility=16)
+        sym_p = cute.sym_int64()
+        sym_s = cute.sym_int64()
+        sym_m = cute.sym_int64()
+        op = _RmsNormRhtNvfp4QuantKernel(
+            in_dtype=in_dtype,
+            rht=rht,
+            rht_sign_mask=rht_sign_mask,
+            stochastic_rounding=stochastic_rounding,
+            swizzle_scales=swizzle_scales,
+            has_residual=has_residual,
+            return_rstd=return_rstd,
+        )
+        fake_args = (
+            _flat_fake(in_dtype, sym_x, align=16),
+            _flat_fake(in_dtype, sym_k, align=16),
+            _flat_fake(Float32, 1, align=4),
+            _flat_fake(Int64, sym_p, align=8),
+            _flat_fake(cutlass.Float8E4M3FN, sym_s, align=1),
+            _flat_fake(in_dtype, sym_x, align=16) if has_residual else None,
+            _flat_fake(in_dtype, sym_x, align=16) if has_residual else None,
+            _flat_fake(Float32, sym_m, align=4) if return_rstd else None,
+            Int32(0),
+            Int32(0),
+            Int32(0),
+            Float32(1e-5),
+            Uint32(0),
+            Uint32(0),
+            Int32(0),
+            make_fake_stream(use_tvm_ffi_env_stream=use_env_stream),
+        )
+        spec = (cache_key, op, fake_args)
+        _SPEC_CACHE[spec_key] = spec
+    cache_key, op, fake_args = spec
+    return compile_cached(op, *fake_args, cache_key=cache_key, symbol=_FUSED_CACHE_SYMBOL, options="--enable-tvm-ffi")
 
 
 def compile_rmsnorm_dual_nvfp4(
@@ -1122,54 +1129,57 @@ def compile_rmsnorm_dual_nvfp4(
     arch: tuple[int, int] | None = None,
 ):
     sign_key = rht_sign_mask if (rht_row or rht_col) else 0
-    cache_key = (
-        f"rmsnorm_dual_v2_{_dtype_tag(torch_dtype)}_rr{int(rht_row)}_rc{int(rht_col)}_m{sign_key:x}"
-        f"_sr{int(stochastic_rounding)}_sw{int(swizzle_scales)}_res{int(has_residual)}_env{int(use_env_stream)}_a{arch}"
-    )
-    in_dtype = _cutlass_in_dtype(torch_dtype)
-    sym_x = cute.sym_int64(divisibility=16)
-    sym_k = cute.sym_int64(divisibility=16)
-    sym_rp = cute.sym_int64()
-    sym_rs = cute.sym_int64()
-    sym_cp = cute.sym_int64()
-    sym_cs = cute.sym_int64()
-    sym_m = cute.sym_int64()
-    op = _RmsNormDualNvfp4QuantKernel(
-        in_dtype=in_dtype,
-        rht_row=rht_row,
-        rht_col=rht_col,
-        rht_sign_mask=rht_sign_mask,
-        stochastic_rounding=stochastic_rounding,
-        swizzle_scales=swizzle_scales,
-        has_residual=has_residual,
-    )
-    return compile_cached(
-        op,
-        _flat_fake(in_dtype, sym_x, align=16),
-        _flat_fake(in_dtype, sym_k, align=16),
-        _flat_fake(Float32, 1, align=4),
-        _flat_fake(Int64, sym_rp, align=8),
-        _flat_fake(cutlass.Float8E4M3FN, sym_rs, align=1),
-        _flat_fake(Int64, sym_cp, align=8),
-        _flat_fake(cutlass.Float8E4M3FN, sym_cs, align=1),
-        _flat_fake(in_dtype, sym_x, align=16) if has_residual else None,
-        _flat_fake(in_dtype, sym_x, align=16) if has_residual else None,
-        _flat_fake(Float32, sym_m, align=4),
-        Int32(0),
-        Int32(0),
-        Int32(0),
-        Int32(0),
-        Float32(1e-5),
-        Uint32(0),
-        Uint32(0),
-        Int32(0),
-        Int32(0),
-        Int32(0),
-        make_fake_stream(use_tvm_ffi_env_stream=use_env_stream),
-        cache_key=cache_key,
-        symbol=_FUSED_CACHE_SYMBOL,
-        options="--enable-tvm-ffi",
-    )
+    spec_key = ("rmsnorm_dual", torch_dtype, rht_row, rht_col, sign_key, stochastic_rounding, swizzle_scales, has_residual, use_env_stream, arch)
+    spec = _SPEC_CACHE.get(spec_key)
+    if spec is None:
+        cache_key = (
+            f"rmsnorm_dual_v2_{_dtype_tag(torch_dtype)}_rr{int(rht_row)}_rc{int(rht_col)}_m{sign_key:x}"
+            f"_sr{int(stochastic_rounding)}_sw{int(swizzle_scales)}_res{int(has_residual)}_env{int(use_env_stream)}_a{arch}"
+        )
+        in_dtype = _cutlass_in_dtype(torch_dtype)
+        sym_x = cute.sym_int64(divisibility=16)
+        sym_k = cute.sym_int64(divisibility=16)
+        sym_rp = cute.sym_int64()
+        sym_rs = cute.sym_int64()
+        sym_cp = cute.sym_int64()
+        sym_cs = cute.sym_int64()
+        sym_m = cute.sym_int64()
+        op = _RmsNormDualNvfp4QuantKernel(
+            in_dtype=in_dtype,
+            rht_row=rht_row,
+            rht_col=rht_col,
+            rht_sign_mask=rht_sign_mask,
+            stochastic_rounding=stochastic_rounding,
+            swizzle_scales=swizzle_scales,
+            has_residual=has_residual,
+        )
+        fake_args = (
+            _flat_fake(in_dtype, sym_x, align=16),
+            _flat_fake(in_dtype, sym_k, align=16),
+            _flat_fake(Float32, 1, align=4),
+            _flat_fake(Int64, sym_rp, align=8),
+            _flat_fake(cutlass.Float8E4M3FN, sym_rs, align=1),
+            _flat_fake(Int64, sym_cp, align=8),
+            _flat_fake(cutlass.Float8E4M3FN, sym_cs, align=1),
+            _flat_fake(in_dtype, sym_x, align=16) if has_residual else None,
+            _flat_fake(in_dtype, sym_x, align=16) if has_residual else None,
+            _flat_fake(Float32, sym_m, align=4),
+            Int32(0),
+            Int32(0),
+            Int32(0),
+            Int32(0),
+            Float32(1e-5),
+            Uint32(0),
+            Uint32(0),
+            Int32(0),
+            Int32(0),
+            Int32(0),
+            make_fake_stream(use_tvm_ffi_env_stream=use_env_stream),
+        )
+        spec = (cache_key, op, fake_args)
+        _SPEC_CACHE[spec_key] = spec
+    cache_key, op, fake_args = spec
+    return compile_cached(op, *fake_args, cache_key=cache_key, symbol=_FUSED_CACHE_SYMBOL, options="--enable-tvm-ffi")
 
 
 def compile_fused_adamw_weight_2d(
@@ -1184,62 +1194,76 @@ def compile_fused_adamw_weight_2d(
     use_env_stream: bool = False,
     arch: tuple[int, int] | None = None,
 ):
-    cache_key = (
-        f"adamw_w2d_v2_{_dtype_tag(grad_torch_dtype)}_tr{int(return_transpose)}_sww{int(swizzle_w_scales)}"
-        f"_swwt{int(swizzle_wt_scales)}_gui{int(gate_up_interleave)}_am{int(collect_amax)}"
-        f"_sf{int(has_step_factors)}_env{int(use_env_stream)}_a{arch}"
+    spec_key = (
+        "adamw_w2d",
+        grad_torch_dtype,
+        return_transpose,
+        swizzle_w_scales,
+        swizzle_wt_scales,
+        gate_up_interleave,
+        collect_amax,
+        has_step_factors,
+        use_env_stream,
+        arch,
     )
-    grad_dtype = _cutlass_in_dtype(grad_torch_dtype)
-    sym_w = cute.sym_int64(divisibility=16)
-    sym_wp = cute.sym_int64()
-    sym_ws = cute.sym_int64()
-    sym_wtp = cute.sym_int64()
-    sym_wts = cute.sym_int64()
-    op = _FusedAdamWNvfp4Weight2DKernel(
-        grad_dtype=grad_dtype,
-        return_transpose=return_transpose,
-        swizzle_w_scales=swizzle_w_scales,
-        swizzle_wt_scales=swizzle_wt_scales,
-        gate_up_interleave=gate_up_interleave,
-        collect_amax=collect_amax,
-        has_step_factors=has_step_factors,
-    )
-    return compile_cached(
-        op,
-        _flat_fake(Float32, sym_w, align=16),
-        _flat_fake(grad_dtype, sym_w, align=16 if grad_dtype == Float32 else 8),
-        _flat_fake(Float32, sym_w, align=16),
-        _flat_fake(Float32, sym_w, align=16),
-        _flat_fake(Float32, 1, align=4),
-        _flat_fake(Int64, sym_wp, align=8),
-        _flat_fake(cutlass.Float8E4M3FN, sym_ws, align=1),
-        _flat_fake(Int64, sym_wtp, align=8) if return_transpose else None,
-        _flat_fake(cutlass.Float8E4M3FN, sym_wts, align=1) if return_transpose else None,
-        _flat_fake(Float32, 1, align=4) if collect_amax else None,
-        _flat_fake(Float32, 2, align=4) if has_step_factors else None,
-        Int32(0),
-        Int32(0),
-        Int32(0),
-        Int32(0),
-        Int64(0),
-        Int64(0),
-        Float32(0.9),
-        Float32(0.1),
-        Float32(0.999),
-        Float32(0.001),
-        Float32(1e-4),
-        Float32(1.0),
-        Float32(1.0),
-        Float32(1e-8),
-        Float32(1.0),
-        Int32(0),
-        Int32(0),
-        Int32(0),
-        make_fake_stream(use_tvm_ffi_env_stream=use_env_stream),
-        cache_key=cache_key,
-        symbol=_FUSED_CACHE_SYMBOL,
-        options="--enable-tvm-ffi",
-    )
+    spec = _SPEC_CACHE.get(spec_key)
+    if spec is None:
+        cache_key = (
+            f"adamw_w2d_v2_{_dtype_tag(grad_torch_dtype)}_tr{int(return_transpose)}_sww{int(swizzle_w_scales)}"
+            f"_swwt{int(swizzle_wt_scales)}_gui{int(gate_up_interleave)}_am{int(collect_amax)}"
+            f"_sf{int(has_step_factors)}_env{int(use_env_stream)}_a{arch}"
+        )
+        grad_dtype = _cutlass_in_dtype(grad_torch_dtype)
+        sym_w = cute.sym_int64(divisibility=16)
+        sym_wp = cute.sym_int64()
+        sym_ws = cute.sym_int64()
+        sym_wtp = cute.sym_int64()
+        sym_wts = cute.sym_int64()
+        op = _FusedAdamWNvfp4Weight2DKernel(
+            grad_dtype=grad_dtype,
+            return_transpose=return_transpose,
+            swizzle_w_scales=swizzle_w_scales,
+            swizzle_wt_scales=swizzle_wt_scales,
+            gate_up_interleave=gate_up_interleave,
+            collect_amax=collect_amax,
+            has_step_factors=has_step_factors,
+        )
+        fake_args = (
+            _flat_fake(Float32, sym_w, align=16),
+            _flat_fake(grad_dtype, sym_w, align=16 if grad_dtype == Float32 else 8),
+            _flat_fake(Float32, sym_w, align=16),
+            _flat_fake(Float32, sym_w, align=16),
+            _flat_fake(Float32, 1, align=4),
+            _flat_fake(Int64, sym_wp, align=8),
+            _flat_fake(cutlass.Float8E4M3FN, sym_ws, align=1),
+            _flat_fake(Int64, sym_wtp, align=8) if return_transpose else None,
+            _flat_fake(cutlass.Float8E4M3FN, sym_wts, align=1) if return_transpose else None,
+            _flat_fake(Float32, 1, align=4) if collect_amax else None,
+            _flat_fake(Float32, 2, align=4) if has_step_factors else None,
+            Int32(0),
+            Int32(0),
+            Int32(0),
+            Int32(0),
+            Int64(0),
+            Int64(0),
+            Float32(0.9),
+            Float32(0.1),
+            Float32(0.999),
+            Float32(0.001),
+            Float32(1e-4),
+            Float32(1.0),
+            Float32(1.0),
+            Float32(1e-8),
+            Float32(1.0),
+            Int32(0),
+            Int32(0),
+            Int32(0),
+            make_fake_stream(use_tvm_ffi_env_stream=use_env_stream),
+        )
+        spec = (cache_key, op, fake_args)
+        _SPEC_CACHE[spec_key] = spec
+    cache_key, op, fake_args = spec
+    return compile_cached(op, *fake_args, cache_key=cache_key, symbol=_FUSED_CACHE_SYMBOL, options="--enable-tvm-ffi")
 
 
 def compile_swiglu_nvfp4(
@@ -1255,45 +1279,48 @@ def compile_swiglu_nvfp4(
     arch: tuple[int, int] | None = None,
 ):
     sign_key = rht_sign_mask if (rht_row or (return_colwise and rht_col)) else 0
-    cache_key = (
-        f"swiglu_fwd_v2_{_dtype_tag(torch_dtype)}_cl{int(has_clamp)}_rr{int(rht_row)}_rc{int(rht_col)}"
-        f"_m{sign_key:x}_col{int(return_colwise)}_sw{int(swizzle_scales)}_env{int(use_env_stream)}_a{arch}"
-    )
-    in_dtype = _cutlass_in_dtype(torch_dtype)
-    sym_x = cute.sym_int64(divisibility=16)
-    sym_rp = cute.sym_int64()
-    sym_rs = cute.sym_int64()
-    sym_cp = cute.sym_int64()
-    sym_cs = cute.sym_int64()
-    op = _SwiGLUNvfp4QuantKernel(
-        in_dtype=in_dtype,
-        has_clamp=has_clamp,
-        rht_row=rht_row,
-        rht_col=rht_col,
-        rht_sign_mask=rht_sign_mask,
-        return_colwise=return_colwise,
-        swizzle_scales=swizzle_scales,
-    )
-    return compile_cached(
-        op,
-        _flat_fake(in_dtype, sym_x, align=16),
-        _flat_fake(Float32, 1, align=4),
-        _flat_fake(Int64, sym_rp, align=8),
-        _flat_fake(cutlass.Float8E4M3FN, sym_rs, align=1),
-        _flat_fake(Int64, sym_cp, align=8) if return_colwise else None,
-        _flat_fake(cutlass.Float8E4M3FN, sym_cs, align=1) if return_colwise else None,
-        Int32(0),
-        Int32(0),
-        Int32(0),
-        Int32(0),
-        Float32(0.0),
-        Int32(0),
-        Int32(0),
-        make_fake_stream(use_tvm_ffi_env_stream=use_env_stream),
-        cache_key=cache_key,
-        symbol=_FUSED_CACHE_SYMBOL,
-        options="--enable-tvm-ffi",
-    )
+    spec_key = ("swiglu_fwd", torch_dtype, has_clamp, rht_row, rht_col, sign_key, return_colwise, swizzle_scales, use_env_stream, arch)
+    spec = _SPEC_CACHE.get(spec_key)
+    if spec is None:
+        cache_key = (
+            f"swiglu_fwd_v2_{_dtype_tag(torch_dtype)}_cl{int(has_clamp)}_rr{int(rht_row)}_rc{int(rht_col)}"
+            f"_m{sign_key:x}_col{int(return_colwise)}_sw{int(swizzle_scales)}_env{int(use_env_stream)}_a{arch}"
+        )
+        in_dtype = _cutlass_in_dtype(torch_dtype)
+        sym_x = cute.sym_int64(divisibility=16)
+        sym_rp = cute.sym_int64()
+        sym_rs = cute.sym_int64()
+        sym_cp = cute.sym_int64()
+        sym_cs = cute.sym_int64()
+        op = _SwiGLUNvfp4QuantKernel(
+            in_dtype=in_dtype,
+            has_clamp=has_clamp,
+            rht_row=rht_row,
+            rht_col=rht_col,
+            rht_sign_mask=rht_sign_mask,
+            return_colwise=return_colwise,
+            swizzle_scales=swizzle_scales,
+        )
+        fake_args = (
+            _flat_fake(in_dtype, sym_x, align=16),
+            _flat_fake(Float32, 1, align=4),
+            _flat_fake(Int64, sym_rp, align=8),
+            _flat_fake(cutlass.Float8E4M3FN, sym_rs, align=1),
+            _flat_fake(Int64, sym_cp, align=8) if return_colwise else None,
+            _flat_fake(cutlass.Float8E4M3FN, sym_cs, align=1) if return_colwise else None,
+            Int32(0),
+            Int32(0),
+            Int32(0),
+            Int32(0),
+            Float32(0.0),
+            Int32(0),
+            Int32(0),
+            make_fake_stream(use_tvm_ffi_env_stream=use_env_stream),
+        )
+        spec = (cache_key, op, fake_args)
+        _SPEC_CACHE[spec_key] = spec
+    cache_key, op, fake_args = spec
+    return compile_cached(op, *fake_args, cache_key=cache_key, symbol=_FUSED_CACHE_SYMBOL, options="--enable-tvm-ffi")
 
 
 def compile_swiglu_bwd_nvfp4(
@@ -1310,48 +1337,63 @@ def compile_swiglu_bwd_nvfp4(
     arch: tuple[int, int] | None = None,
 ):
     sign_key = rht_sign_mask if (rht_row or (return_colwise and rht_col)) else 0
-    cache_key = (
-        f"swiglu_bwd_v2_{_dtype_tag(torch_dtype)}_cl{int(has_clamp)}_sr{int(stochastic_rounding)}"
-        f"_rr{int(rht_row)}_rc{int(rht_col)}_m{sign_key:x}_col{int(return_colwise)}_sw{int(swizzle_scales)}"
-        f"_env{int(use_env_stream)}_a{arch}"
+    spec_key = (
+        "swiglu_bwd",
+        torch_dtype,
+        has_clamp,
+        stochastic_rounding,
+        rht_row,
+        rht_col,
+        sign_key,
+        return_colwise,
+        swizzle_scales,
+        use_env_stream,
+        arch,
     )
-    in_dtype = _cutlass_in_dtype(torch_dtype)
-    sym_gu = cute.sym_int64(divisibility=16)
-    sym_da = cute.sym_int64(divisibility=16)
-    sym_rp = cute.sym_int64()
-    sym_rs = cute.sym_int64()
-    sym_cp = cute.sym_int64()
-    sym_cs = cute.sym_int64()
-    op = _SwiGLUBwdNvfp4QuantKernel(
-        in_dtype=in_dtype,
-        has_clamp=has_clamp,
-        stochastic_rounding=stochastic_rounding,
-        rht_row=rht_row,
-        rht_col=rht_col,
-        rht_sign_mask=rht_sign_mask,
-        return_colwise=return_colwise,
-        swizzle_scales=swizzle_scales,
-    )
-    return compile_cached(
-        op,
-        _flat_fake(in_dtype, sym_gu, align=16),
-        _flat_fake(in_dtype, sym_da, align=16),
-        _flat_fake(Float32, 1, align=4),
-        _flat_fake(Int64, sym_rp, align=8),
-        _flat_fake(cutlass.Float8E4M3FN, sym_rs, align=1),
-        _flat_fake(Int64, sym_cp, align=8) if return_colwise else None,
-        _flat_fake(cutlass.Float8E4M3FN, sym_cs, align=1) if return_colwise else None,
-        Int32(0),
-        Int32(0),
-        Int32(0),
-        Int32(0),
-        Float32(0.0),
-        Uint32(0),
-        Uint32(0),
-        Int32(0),
-        Int32(0),
-        make_fake_stream(use_tvm_ffi_env_stream=use_env_stream),
-        cache_key=cache_key,
-        symbol=_FUSED_CACHE_SYMBOL,
-        options="--enable-tvm-ffi",
-    )
+    spec = _SPEC_CACHE.get(spec_key)
+    if spec is None:
+        cache_key = (
+            f"swiglu_bwd_v2_{_dtype_tag(torch_dtype)}_cl{int(has_clamp)}_sr{int(stochastic_rounding)}"
+            f"_rr{int(rht_row)}_rc{int(rht_col)}_m{sign_key:x}_col{int(return_colwise)}_sw{int(swizzle_scales)}"
+            f"_env{int(use_env_stream)}_a{arch}"
+        )
+        in_dtype = _cutlass_in_dtype(torch_dtype)
+        sym_gu = cute.sym_int64(divisibility=16)
+        sym_da = cute.sym_int64(divisibility=16)
+        sym_rp = cute.sym_int64()
+        sym_rs = cute.sym_int64()
+        sym_cp = cute.sym_int64()
+        sym_cs = cute.sym_int64()
+        op = _SwiGLUBwdNvfp4QuantKernel(
+            in_dtype=in_dtype,
+            has_clamp=has_clamp,
+            stochastic_rounding=stochastic_rounding,
+            rht_row=rht_row,
+            rht_col=rht_col,
+            rht_sign_mask=rht_sign_mask,
+            return_colwise=return_colwise,
+            swizzle_scales=swizzle_scales,
+        )
+        fake_args = (
+            _flat_fake(in_dtype, sym_gu, align=16),
+            _flat_fake(in_dtype, sym_da, align=16),
+            _flat_fake(Float32, 1, align=4),
+            _flat_fake(Int64, sym_rp, align=8),
+            _flat_fake(cutlass.Float8E4M3FN, sym_rs, align=1),
+            _flat_fake(Int64, sym_cp, align=8) if return_colwise else None,
+            _flat_fake(cutlass.Float8E4M3FN, sym_cs, align=1) if return_colwise else None,
+            Int32(0),
+            Int32(0),
+            Int32(0),
+            Int32(0),
+            Float32(0.0),
+            Uint32(0),
+            Uint32(0),
+            Int32(0),
+            Int32(0),
+            make_fake_stream(use_tvm_ffi_env_stream=use_env_stream),
+        )
+        spec = (cache_key, op, fake_args)
+        _SPEC_CACHE[spec_key] = spec
+    cache_key, op, fake_args = spec
+    return compile_cached(op, *fake_args, cache_key=cache_key, symbol=_FUSED_CACHE_SYMBOL, options="--enable-tvm-ffi")
