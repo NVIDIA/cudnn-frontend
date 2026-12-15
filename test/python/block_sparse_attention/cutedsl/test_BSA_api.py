@@ -891,19 +891,20 @@ def test_fp8_sm100_blk64_auto_kv_splits(heads, seqlen_q, topk, expected_splits):
 
 
 @pytest.mark.L0
-def test_fp8_sm100_blk64_auto_split_uses_workspace_fallback(monkeypatch):
+@pytest.mark.parametrize("batch, heads, seqlen_q, expected", [(2, 3, 64, 16), (7, 4, 1024, 16), (8, 4, 1024, 1)])
+def test_fp8_sm100_blk64_auto_split_uses_workspace_fallback(monkeypatch, batch, heads, seqlen_q, expected):
     import_bsa(families=(10, 11), min_cutedsl=(4, 6, 1), feature="this numerical Sage FP8 test")
     interface = importlib.import_module("cudnn.block_sparse_attention._interface")
     monkeypatch.setattr(interface, "_get_device_arch", lambda: 100)
 
-    batch, heads, seqlen_q, seqlen_k, head_dim, topk = 2, 3, 64, 64, 128, 128
+    seqlen_k, head_dim, topk = 8192, 128, 128
     q = torch.empty((batch, heads, seqlen_q, head_dim), device="cuda", dtype=torch.float8_e4m3fn)
     k = torch.empty((batch, heads, seqlen_k, head_dim), device="cuda", dtype=torch.float8_e4m3fn)
     v = torch.empty_like(k)
     q_scale = torch.empty((batch, heads, seqlen_q), device="cuda", dtype=torch.float32)
     k_scale = torch.empty((batch, heads, seqlen_k // 16), device="cuda", dtype=torch.float32)
     v_scale = torch.empty((heads, head_dim), device="cuda", dtype=torch.float32)
-    q2k = torch.zeros((batch, heads, 1, topk), device="cuda", dtype=torch.int32)
+    q2k = torch.arange(topk, device="cuda", dtype=torch.int32).expand(batch, heads, seqlen_q // 64, topk).contiguous()
 
     class WorkspaceFallbackCalled(Exception):
         pass
@@ -911,7 +912,7 @@ def test_fp8_sm100_blk64_auto_split_uses_workspace_fallback(monkeypatch):
     def workspace_fallback(q_arg, value_dim, kv_splits, allow_fallback, output_dtype=None):
         assert q_arg is q
         assert value_dim == head_dim
-        assert kv_splits == 16
+        assert kv_splits == expected
         assert allow_fallback is True
         assert output_dtype is torch.bfloat16
         raise WorkspaceFallbackCalled
