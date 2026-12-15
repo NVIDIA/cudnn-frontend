@@ -117,19 +117,20 @@ One request, one sequence.  The prompt goes through decode steps, each but the f
 every step is the drafter's passes, one verify step of the drafted tokens behind the token kept last, and ONE host
 read, after which the loop of this program (``_speculate``) counts the drafted tokens the model would have chosen itself
 and keeps them.  Every token after the first is a greedy token of a verify step; the drafter decides how many tokens a
-step keeps, never which.  Every block of the drafter is a reference chain in every stack (its embedding lookup is
-PyTorch's gather): such a run states no speed and prints no rate, and the performance mode, ``--no-capture`` and
-``--dump-census`` are refused beside it.
+step keeps, never which.  What serves a block of the drafter is a row of the drafter's own table, printed with the
+plans: on the stacks ``native`` and ``fe-entries`` four blocks of a draft pass -- the attention preparation, the
+per-row 8-bit quantise, the final norm and the head's 4-bit quantise -- are kernels of cuDNN Frontend where the device
+has their rows, and every other block, and every block on the other stacks, is a reference chain (the embedding lookup
+is PyTorch's gather).  The run's checks judge the blocks on kernels against the reference on a line of their own, and
+its last line before the verdict names them.  While blocks of the drafter are reference chains such a run states no
+speed and prints no rate, and the performance mode, ``--no-capture`` and ``--dump-census`` are refused beside it.
 
 The stack of the model's blocks is ``native`` unless ``--stack`` names another, as in a plain run: the verify step and
 the prompt's decode steps on kernels of cuDNN Frontend and of FlashInfer.  A package that stack calls that is not
 installed stops the run before anything is loaded (``[02] ERROR``, one line that names the package, exit code 1); the
 other stacks are for functional validation and are taken by ``--stack`` alone.  A step of speculative decoding is not
 recorded as a launch sequence: blocks of the drafter's passes are reference chains, which a recorded sequence cannot
-hold, so every step of such a run is launched from Python, and a run says so in one line.  On a checked stack three
-blocks of a draft pass are kernels of cuDNN Frontend where the device has their rows (the drafter's table, printed with
-the plans, says which); the run's checks judge them against the reference on a line of their own, and its last line
-before the verdict names them.
+hold, so every step of such a run is launched from Python, and a run says so in one line.
 
 Without a checkpoint it is the reduced seeded model with its seeded drafter.  Seeded weights draft nothing a model
 accepts, so the run schedules: a plain session decodes the token stream first, and the drafted tokens of every step are
@@ -790,21 +791,29 @@ def _check(session, plain, tie_out, produced, scheduled, stream, prompt_tokens, 
     return held and same and checks.ok, checks.judged
 
 
-#: the end of the first line of a run with draft tokens on a stack whose drafter rows are decided by the plan
-DRAFTER_TABLE = "the drafter runs on the rows of its own table"
+#: how the first line of a run with draft tokens ends: on a stack the family checks, where the plan decides the drafter's rows
+#: from its table, and on every other stack, where each of them is a reference chain
+DRAFTER_BY_TABLE = "the drafter runs on the rows of its own table"
+DRAFTER_ON_CHAINS = "the drafter runs on reference blocks"
+#: why a block of the drafter is on its chain: the rows of the drafter's table that serve this run -- its stack, its GPU class,
+#: its widths -- name no kernel for the block.  It says nothing about which kernels exist
+NO_KERNEL_ROW = "the drafter's table names no kernel for them in this run"
 
 
 def _drafter_line(session) -> str:
-    """The line a run with draft tokens ends its report with: which blocks of a draft pass a provider's kernel served -- they
-    are judged against the reference on the checks' line of the drafter's passes -- and that every other block was a
-    reference chain; or, where the plan put every block on its chain, that nothing of the drafter was compared."""
+    """The line a run with draft tokens ends its report with, every block of a draft pass counted once: the blocks a
+    provider's kernel served -- they are judged against the reference on the checks' line of the drafter's passes --, the
+    blocks on reference chains, and what is a call of PyTorch's own (the embedding lookup); or, where the plan put every
+    block on its chain, that nothing of the drafter was compared."""
     served, plan = session.draft_plan.provider_parts(), session.draft_plan
     if not served:
-        return "the drafter ran on reference blocks: none of its blocks was compared with a provider (no provider serves them yet)"
+        return f"the drafter ran on reference blocks: none of its blocks was compared with a provider ({NO_KERNEL_ROW})"
     chains = [label for label, _, _, row, _ in plan.parts() if row.fallback]
+    own = [label for label, _, _, row, _ in plan.parts() if not row.fallback and label not in served]
     return (
         f"the drafter ran {len(served)} of its {len(plan.parts())} blocks on provider kernels ({', '.join(served)}: judged against the reference on "
-        f"the line of the drafter's passes) and {len(chains)} on reference chains (no provider serves them yet)"
+        f"the line of the drafter's passes), {len(chains)} on reference chains ({NO_KERNEL_ROW}) and {len(own)} on PyTorch's own call "
+        f"({', '.join(own)})"
     )
 
 
@@ -890,8 +899,7 @@ def _draft_run(args) -> int:
     what = checkpoint.summary() if real else "reduced model: " + "; ".join((*model.reductions, scheduled))
     # said before the plan: on a stack the family checks, a kernel of the package serves the drafter's blocks that have one, on
     # the GPU classes of its rows -- the drafter's table, printed with the plans, says which; on every other stack none does
-    chains = "the drafter runs on reference blocks"
-    _say(f"{DRAFT_TAG} {model.name} speculative decode | {what} | {DRAFTER_TABLE if args.stack in model.checked_stacks else chains}")
+    _say(f"{DRAFT_TAG} {model.name} speculative decode | {what} | {DRAFTER_BY_TABLE if args.stack in model.checked_stacks else DRAFTER_ON_CHAINS}")
     plural = "s" if drafted > 1 else ""
     _say(f"{DRAFT_TAG} {facts.name} ({facts.class_text}, {facts.sm_count} SMs) | 1 sequence, {drafted} drafted token{plural} a step | stack {args.stack}")
     if real:

@@ -65,7 +65,7 @@ does on a state without a cursor.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Union
 
 import torch
 
@@ -659,7 +659,7 @@ class DecodeState:
         self.greedy: Optional[torch.Tensor] = None
         #: the drafter's own attention cache, built by a session that has a drafter -- a plain cache, or a pool of pages with
         #: tables of its own where a block of the drafter's plans asks for one; it has no position
-        self.draft: Optional[object] = None
+        self.draft: Optional[Union[KvCache, PagedKvCache]] = None
 
     def step_cursor(self) -> Cursor:
         """The cursor of this state (:class:`Cursor`): built at the first call, at position 0, and the same object from

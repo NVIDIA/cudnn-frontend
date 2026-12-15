@@ -1721,7 +1721,9 @@ def test_the_line_in_front_of_the_verdict_is_found_where_a_library_printed_last(
     last line with the run's tag -- and not from the end of standard error, where a library may print behind the
     sample's last line (seen with an interpreter made to print its import times: the sample ended in ``PASS`` and the
     cell that took the second line from the end failed).  Directly in front: no line of the run is skipped."""
-    last = "[02] the drafter ran on reference blocks: none of its blocks was compared with a provider (no provider serves them yet)"
+    last = (
+        "[02] the drafter ran on reference blocks: none of its blocks was compared with a provider (the drafter's table names no kernel for them in this run)"
+    )
     run = ["[02] qwen_dense speculative decode | reduced model", "  ids  ids hash 11bfb9f9bcf5, plain 11bfb9f9bcf5    PASS", last, "[02] PASS"]
     behind = ["a line a library prints when the interpreter exits", "  and its second line"]
     assert _in_front_of_the_verdict(run, "[02] ") == last
@@ -2197,7 +2199,9 @@ def _speculative_run(sample, capsys, arguments, stack="fe-cublas"):
     assert "  replay            ids, logits and the drafter's proposals byte-identical on a second run from a fresh state    PASS" in lines
     judged = [line for line in lines if line.startswith("  blocks  ")]
     assert len(judged) == (3 if served else 2) and all(line.endswith("    PASS") for line in judged), "the prompt's decode steps, the verify steps, the passes"
-    last = "[02] the drafter ran on reference blocks: none of its blocks was compared with a provider (no provider serves them yet)"
+    last = (
+        "[02] the drafter ran on reference blocks: none of its blocks was compared with a provider (the drafter's table names no kernel for them in this run)"
+    )
     if served:  # the blocks of the passes an entry serves: judged against the drafter's plan on the reference stack, each in its band
         inside = "the drafter's passes: 4 of 4 provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS"
         assert judged[2] == f"  blocks            {inside}", judged[2]
@@ -2212,7 +2216,8 @@ def _speculative_run(sample, capsys, arguments, stack="fe-cublas"):
                 assert "gate rows equal; value rows equal; the rest of the pool untouched" in line, line
         last = (
             "[02] the drafter ran 4 of its 13 blocks on provider kernels (draft.attention.prepare, draft.activation_quantize, draft.final_norm, "
-            "draft.head.quantize: judged against the reference on the line of the drafter's passes) and 8 on reference chains (no provider serves them yet)"
+            "draft.head.quantize: judged against the reference on the line of the drafter's passes), 8 on reference chains (the drafter's table names "
+            "no kernel for them in this run) and 1 on PyTorch's own call (draft.embedding)"
         )
     steps = [line for line in lines if line.split()[:1] == ["linear_attention.step"] and "[band: gdn_step]" in line]
     assert len(steps) == 2 and all(line.endswith("[band: gdn_step]  PASS") and "conv history equal; null slot untouched" in line for line in steps)
@@ -2262,11 +2267,12 @@ def test_the_speculative_default_run_is_the_native_stack_launched_from_python(ca
     assert "step recorded" not in out
 
 
-@pytest.mark.L1
+@pytest.mark.L0
 def test_the_speculative_run_on_the_fe_entries_stack_passes_its_kernel_check(capsys):
     """A run with draft tokens (``--draft-tokens 5``) on the stack ``fe-entries``, in a fresh interpreter, both streams
     held: the cuDNN Frontend rows of ``native`` under the verify step and under the prompt's decode steps, the drafter's
-    passes in front of every verify step.  The traced pass holds whole steps behind the replayed prompt, and the kernel
+    passes in front of every verify step.  The stack needs no package beyond cuDNN Frontend and PyTorch, so this is the
+    cell that launches the drafter's entry rows wherever the default level runs on a GPU class of those rows.  The traced pass holds whole steps behind the replayed prompt, and the kernel
     check holds them: the lookups and the entries of the passes and the verify plan's rows one by one -- an entry of the
     first pass at the rows of its call --, the chains of the passes by family; under it the run says that the prompt's decode steps were not observed.  The
     kernel table of the verify plan ends in its count of a step."""
@@ -2290,3 +2296,39 @@ def test_the_speculative_run_on_the_fe_entries_stack_passes_its_kernel_check(cap
     frost_routing.measured(
         "model sample qwen_dense run --draft-tokens 5 --stack fe-entries: the kernel check", "; ".join(line.split("    ")[-1] for line in observed)
     )
+
+
+PAST_THE_FIRST_PAGE = [*DRAFT, "--stack", "fe-entries", "--force-tokens", "80"]
+
+
+@pytest.mark.L1
+def test_a_speculative_run_of_80_new_tokens_moves_the_drafters_cache_past_its_first_page():
+    """``--draft-tokens 5 --stack fe-entries --force-tokens 80``, in a fresh interpreter.  The seeded run with draft tokens of
+    the default length ends at position 57, inside the first page of 64 positions of the drafter's pool: every position
+    and slot row the preparation's entry reads there is a row of page 0.  This run ends at position 110: the passes of
+    its later steps write the second page through the tables of the drafter's own cache, at both row counts of a pass.
+    The two lines that hold the cache and the proposals to the passes written out at one row, and the entry's own line
+    with the rest of the pool, then cover both pages."""
+    if not torch.cuda.is_available():  # decided here, before a child is started
+        pytest.skip("needs a CUDA GPU")
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("the drafter's entry rows claim compute capability 10.x; on another class its cache is a plain one, which has no page")
+    code, out, written = _fresh_interpreter(PAST_THE_FIRST_PAGE, "[02]")
+    lines = out.splitlines()
+    tagged = [line for line in lines if line.startswith("[02] ")]
+    verdict = tagged[-1] if tagged else "no output"
+    frost_routing.measured(_job_key(PAST_THE_FIRST_PAGE), verdict)
+    if verdict.startswith("[02] SKIP"):
+        assert " FAIL" not in out and "[02] ERROR" not in out, out[-6000:]  # a skip never covers a failed check
+        pytest.skip(verdict)
+    assert code == 0 and written == "" and " FAIL" not in out, out[-6000:]
+    assert verdict == "[02] PASS" or verdict.startswith("[02] RAN fe-entries stack (kernels not observed: "), out[-6000:]
+    if verdict == "[02] PASS":  # the kernel check looked: the entry of the drafter's preparation states its page, 64 positions
+        assert any(line.strip().startswith("draft.attention.prepare: cudnn.AttentionPrepareDecode [") and "PAGE_SIZE 64" in line for line in lines)
+    assert "26 prompt tokens + the kept ones = 110; the session's own run ended there    PASS" in out, "past position 63, the last of the first page"
+    for name in ("drafter cache", "draft proposals"):
+        (line,) = [line for line in lines if line.startswith(f"  {name} ")]
+        assert " 24 of 24 steps" in line and line.endswith("    PASS"), line
+    (prepared,) = [line for line in lines if line.split()[:1] == ["draft.attention.prepare"] and "[band: " in line]
+    assert prepared.split()[1:3] == ["145", "calls"], "25 passes over the prompt and five a step"
+    assert prepared.endswith("gate rows equal; value rows equal; the rest of the pool untouched  [band: attention_prepare]  PASS"), prepared

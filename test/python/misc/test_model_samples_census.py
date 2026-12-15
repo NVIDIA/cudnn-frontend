@@ -7705,7 +7705,10 @@ def test_the_speculative_sample_on_native_to_its_last_line(monkeypatch, capsys):
     assert "  acceptance        4 of 4 steps kept the count they were scheduled to keep; every count from 0 to 3 was kept at least once    PASS" in lines
     blocks_lines = [line for line in lines if line.startswith("  blocks  ")]
     assert len(blocks_lines) == 2 and all(line.endswith("    PASS") for line in blocks_lines), "the stand-ins of both kinds of step against the reference"
-    assert lines[-2] == "[02] the drafter ran on reference blocks: none of its blocks was compared with a provider (no provider serves them yet)"
+    assert lines[-2] == (
+        "[02] the drafter ran on reference blocks: none of its blocks was compared with a provider "
+        "(the drafter's table names no kernel for them in this run)"
+    )
     # said before the plan, on a checked stack: the drafter's table decides -- and in this geometry no entry's row of it serves, so the
     # blocks line of the drafter's passes is not printed and the last sentence is the chains'
     assert lines[0].endswith(" | the drafter runs on the rows of its own table") and not any("the drafter's passes: " in line for line in blocks_lines)

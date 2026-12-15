@@ -334,12 +334,22 @@ def test_a_drafter_is_planned_at_both_row_counts_and_a_call_is_served_by_the_pla
     assert launches[2:] == [(1, 96)] * 3, "the warm-up step: three passes behind no verify step, at one row"
     # a run: the prompt's passes at one row; then per step pass 0 at one row behind the prompt and at 4 rows behind a verify step
     del calls[:]
+    served = []  # per block call of a pass: whether the block of the plan of a verify step's rows served it, and whether the other plan's did
+    session.draft_tap = lambda name, index, block, operands: (served.append((block is first[name], block is one[name])), block(*operands))[1]
     out, schedule = _loop(session, prompts, stream)
+    session.draft_tap = None
     assert out[:12] == stream[:12] and set(schedule) == {0, 1, 2, 3}, "the ids are the plain session's; every count was kept"
     launches = [call[1]["x"].shape[0] for call in calls if call[0] == "launch"]
     steps = len(schedule)
     assert launches == [1] * 3 + [1, 1, 1] + [4, 1, 1] * (steps - 1), "3 passes over the prompt, then 3 passes a step: the first at the step's rows"
     assert not any(call[0] == "compile" for call in calls), "nothing is built inside a run"
+    # ... and which plan served: both plans share one entry, so the rows of a launch are the same whichever plan's block made it;
+    # the block object tells them apart.  The body of pass 0 behind a verify step is the plan of that step's rows, every other call the other
+    body, head = session.drafter.body_calls(), session.drafter.calls_per_pass() - session.drafter.body_calls()
+    behind_the_prompt = [False] * (3 * body + 3 * (body + head))  # the passes over the prompt are bodies; then the first step's three passes
+    behind_a_verify_step = [True] * body + [False] * (head + 2 * (body + head))
+    assert [by_first for by_first, _ in served] == behind_the_prompt + behind_a_verify_step * (steps - 1)
+    assert all(by_first != by_one for by_first, by_one in served), "every call is served by a block of exactly one of the two plans"
 
     # two plans that do not agree: the block and both rows are named
     model = _tiny_model()
@@ -561,21 +571,24 @@ def test_the_kernel_check_holds_the_first_pass_to_the_entrys_facts_at_the_rows_o
 def test_a_run_says_which_blocks_of_its_drafter_a_provider_served(monkeypatch):
     """The two sentences of ``run.py --draft-tokens N`` about its drafter.  The first line of a run on a checked stack says
     that the drafter runs on the rows of its own table -- the plan, printed below it, decides them -- and the last line of
-    its report names the blocks a provider's kernel served and counts the chains; where the plan put every block of the
-    drafter on its chain the last line is the sentence of a drafter on reference blocks."""
+    its report counts every block of a pass once -- the blocks a provider's kernel served, by name, the chains, and the
+    lookup that is PyTorch's own call; where the plan put every block of the drafter on its chain the last line is the
+    sentence of a drafter on reference blocks.  A chain is said to have no kernel row in this run, not that no kernel
+    exists."""
     monkeypatch.setattr(sys, "path", list(sys.path))  # the program puts its folder, samples/models, on the path
     spec = importlib.util.spec_from_file_location("model_sample_run_drafter_kernels", MODELS / "run.py")
     sample = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(sample)
-    assert sample.DRAFTER_TABLE == "the drafter runs on the rows of its own table"
+    assert sample.DRAFTER_BY_TABLE == "the drafter runs on the rows of its own table" and sample.DRAFTER_ON_CHAINS == "the drafter runs on reference blocks"
 
     calls = []
     _, session, _, _ = _session(monkeypatch, calls)
     assert sample._drafter_line(session) == (
         "the drafter ran 1 of its 13 blocks on provider kernels (draft.activation_quantize: judged against the reference on the line of the "
-        "drafter's passes) and 11 on reference chains (no provider serves them yet)"
+        "drafter's passes), 11 on reference chains (the drafter's table names no kernel for them in this run) and 1 on PyTorch's own call "
+        "(draft.embedding)"
     )
     _, chains, _, _ = _session(monkeypatch, calls, entries=())
     assert sample._drafter_line(chains) == (
-        "the drafter ran on reference blocks: none of its blocks was compared with a provider (no provider serves them yet)"
+        "the drafter ran on reference blocks: none of its blocks was compared with a provider " "(the drafter's table names no kernel for them in this run)"
     )

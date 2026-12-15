@@ -38,13 +38,14 @@ linear-attention call is the FP8 projection entry's in a verify step, in a split
 agreement.
 
 The checkpoint's drafter has a table of its own, ``DRAFTER_PROVIDERS``: the blocks of its draft pass, each with a
-reference chain that serves every stack at any row count.  Three of them have a kernel of the package in front of the
-chain on the two checked stacks -- the activation quantise (``cudnn.RowQuantizeFp8Decode``), the final norm
-(``cudnn.AddNormQuantDecode``, in the form of the model's final norm) and the head's quantise
-(``cudnn.RowQuantizeFp4Decode``); the embedding lookup is PyTorch's gather; every other block is its chain.  A pass
-calls its multiply at five sites and its norm + quantise at two (``DRAFT_PROJECTION_SITES``, ``DRAFT_NORM_SITES``: the
-names ``QwenDenseDrafter.sites()`` hands the blocks); those rows name no form, because a reference chain is called in
-none.
+reference chain that serves every stack at any row count.  The blocks whose table entry has two rows have a kernel of
+the package in front of the chain on the two checked stacks -- the attention preparation
+(``cudnn.AttentionPrepareDecode``, in the form of the model's row), the activation quantise
+(``cudnn.RowQuantizeFp8Decode``), the final norm (``cudnn.AddNormQuantDecode``, in the form of the model's final norm)
+and the head's quantise (``cudnn.RowQuantizeFp4Decode``); the embedding lookup is PyTorch's gather; every other block
+is its chain.  A pass calls its multiply at five sites and its norm + quantise at two (``DRAFT_PROJECTION_SITES``,
+``DRAFT_NORM_SITES``: the names ``QwenDenseDrafter.sites()`` hands the blocks); those rows name no form, because a
+reference chain is called in none.
 """
 
 from __future__ import annotations
@@ -566,7 +567,8 @@ DRAFT_ACTIVATION_QUANTIZE_FORM = (("WIDTH", 17408), ("PDL", False), ("PDL_RELEAS
 #: session resolves the table once at each and holds the two answers to one another.  A block whose kernel is in the
 #: package has the row of that entry in front, for the classes, stacks and widths the entry was run with here; the row
 #: behind it is the reference chain, which serves every stack, every GPU class and any row count.  The other blocks have
-#: the chain alone
+#: the chain alone.  No row of this table gates batch invariance (``batch_invariant``): a session with a drafter serves one
+#: sequence, so no run compares a sequence alone with the sequence in a batch on these rows
 DRAFTER_PROVIDERS = {
     "draft.embedding": [ProviderRow(*ANY, "torch.index_select", EVERY, serves="any")],
     "draft.pre_fc_norm": [ProviderRow(*ANY, "torch_ref.pre_fc_norm_quantize", EVERY, serves="any", fallback="reference chain")],
@@ -582,7 +584,6 @@ DRAFTER_PROVIDERS = {
             CHECKED_STACKS,
             serves="rows 1-1,024, 24 heads of width 256 on 4 key / value heads, rotary width 64 in the sections 11 + 11 + 10",
             band="attention_prepare",
-            batch_invariant=("cc10.0",),
             # the form of the model's row (``PREPARE_FORM``), so a run builds one kernel for both.  An ordinary launch: the
             # launch in front is the last of the QKV multiply's chain and the launch behind the first of the attention
             # core's chain -- PyTorch's on both sides, without the dependent-launch attribute; the kernel neither waits nor
@@ -597,12 +598,9 @@ DRAFTER_PROVIDERS = {
         ),
         ProviderRow(*ANY, "torch_ref.attention_prepare", EVERY, serves="any", fallback="reference chain"),
     ],
-    # the chain reads the drafter's cache through its accessors: one run of positions per sequence on the two reference
-    # stacks, and on ``native`` and ``fe-entries`` the pool of pages wherever the row above serves
-    "draft.attention.core": [
-        ProviderRow(*ANY, "torch_ref.attention", BOTH, serves="any", fallback="reference chain over a plain cache of the drafter's own"),
-        ProviderRow(*ANY, "torch_ref.attention", CHECKED_STACKS, serves="any", fallback="reference chain over the drafter's own attention cache"),
-    ],
+    # the chain reads the drafter's cache through its accessors, in whichever layout the session built it: one run of
+    # positions per sequence, or the pool of pages wherever the preparation's entry row above serves
+    "draft.attention.core": [ProviderRow(*ANY, "torch_ref.attention", EVERY, serves="any", fallback="reference chain over the drafter's own attention cache")],
     "draft.gate_quantize": [ProviderRow(*ANY, "torch_ref.gate_row_quantize", EVERY, serves="any", fallback="reference chain")],
     "draft.silu_mul": [ProviderRow(*ANY, "torch_ref.silu_mul", EVERY, serves="any", fallback="reference chain")],
     # the 8-bit operand of the down multiply, each row under a scale formed from the row
@@ -615,7 +613,6 @@ DRAFTER_PROVIDERS = {
             CHECKED_STACKS,
             serves="rows 1-1,024, mlp 17408",
             band="bitwise",  # the entry's three fp32 operations are the reference's: the codes and the scales, byte for byte
-            batch_invariant=("cc10.0",),
             # the form of the row (``DRAFT_ACTIVATION_QUANTIZE_FORM``).  Launch order: the launch in front is the last of
             # the SiLU chain's and the launch behind is the first of the down multiply's chain -- PyTorch's, without the
             # dependent-launch attribute on either side.  The kernel therefore neither waits nor releases: a wait would
@@ -639,7 +636,6 @@ DRAFTER_PROVIDERS = {
             CHECKED_STACKS,
             serves="rows 1-1,024, hidden 5120",
             band="add_norm_quant",
-            batch_invariant=("cc10.0",),
             # the form of the row (``DRAFT_FINAL_NORM_FORM``).  Launch order: the launch in front is the last of the down
             # multiply's chain -- PyTorch's, which ends before a waiting kernel reads -- and the kernel waits for it after it
             # has loaded the norm weight, which no launch of a pass writes.  It releases directly behind its own wait.  The
@@ -663,7 +659,6 @@ DRAFTER_PROVIDERS = {
             CHECKED_STACKS,
             serves="rows 1-1,024, hidden 5120",
             band="row_quantize_fp4",
-            batch_invariant=("cc10.0",),
             # the form of the model's head quantise (``HEAD_QUANTIZE_FORM``).  Launch order: the launch in front is the final
             # norm's -- where that row is the entry above it waits and releases directly behind its own wait, so this kernel
             # can start while the norm still runs: it loads its one scale, waits, and only then reads the rows -- and the

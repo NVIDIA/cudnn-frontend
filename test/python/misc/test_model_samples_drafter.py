@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Host-only tests of a checkpoint's drafter (``samples/models/model_samples/qwen_dense/drafter.py``): its loader with the
-8-bit quantisation it applies when it loads (``weights.quantize_fp8_per_channel``), and its draft pass on reference blocks.
+8-bit quantisation it applies when it loads (``weights.quantize_fp8_per_channel``), and its draft pass on its reference chains.
 
 * The quantisation, against the format definition: a quantiser written here from the E4M3 layout (a sign bit, four exponent
   bits with bias 7, three mantissa bits, subnormals, no infinity; nearest value, a tie to the even code, saturating), with
@@ -14,7 +14,8 @@
   head against the bytes of the shard file, read here by the header's offsets and not through the reader under test; the
   8-bit weights and the order of the parts of the merged ones; every drafter the loader declines, by name.
 
-* The draft pass.  Every block of it is a reference chain in every stack, so no tie-out judges it: each new function is
+* The draft pass on its reference chains, the rows every stack has for every block (the blocks an entry of the package
+  serves on a checked stack are in ``test_model_samples_drafter_kernels.py``).  No tie-out judges a chain: each new function is
   held here to a version written from its definition -- the quantiser of a row of a step (a scale per row, a
   multiplication by the reciprocal of the scale), the joint quantiser of the two normed halves in front of the first
   multiply, the gate with one rounding and SiLU x up with two, the token choice over listed rows.  A pass over several
@@ -1903,10 +1904,8 @@ def test_the_drafters_pass_its_counts_its_rows_and_its_memory():
     chains = {block: [row for row in rows if row.fallback] for block, rows in configs.DRAFTER_PROVIDERS.items() if block != "draft.embedding"}
     assert all(row.fallback.startswith("reference chain") and row.serves == "any" for chain in chains.values() for row in chain)
     assert all(rows[block] is chain[-1] and sorted(stack for row in chain for stack in row.stacks) == sorted(configs.EVERY) for block, chain in chains.items())
-    # one chain has two rows, by the cache it reads: the attention core's, a plain cache or the pool the preparation's kernel writes
-    assert {block: [row.stacks for row in chain] for block, chain in chains.items() if len(chain) > 1} == {
-        "draft.attention.core": [configs.BOTH, configs.CHECKED_STACKS]
-    }
+    # every chain is one row: the attention core's too, which reads the drafter's cache through its accessors in either layout
+    assert all(len(chain) == 1 for chain in chains.values())
     # ... and four blocks have one row in front of it: an entry of the package, on the checked stacks and its GPU classes, at the published width
     entries = {block: rows[0] for block, rows in configs.DRAFTER_PROVIDERS.items() if block in chains and not rows[0].fallback}
     attention = (("attn_heads", 24), ("attn_kv_heads", 4), ("attn_head_dim", 256), ("rotary_dim", 64), ("rotary_section", (11, 11, 10)))

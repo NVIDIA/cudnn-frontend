@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The drafter of a dense Qwen 3.5-architecture checkpoint: which tensors it is, what a load makes of them, the rows of the
-model's output head it proposes tokens from, and its draft pass on reference blocks.
+model's output head it proposes tokens from, and its draft pass.
 
 A checkpoint of this family can carry a drafter beside the model: a small network that reads the model's last hidden row
 and the embedding of the last token and proposes the next tokens, which the model then verifies in one step (speculative
@@ -70,10 +70,13 @@ every later pass on the pass's own output row and its own last proposal, one pos
 pass, *operands)`` runs one block, as a family's step takes it; the pass, counted from 0, stands where a step hands
 over the layer.
 
-Every block of a pass is a reference chain in every stack, so nothing judges it against another implementation of
-itself: each function is held to its definition by a host test, each block to its function, and a pass over several
-rows to passes of one row.  The reference blocks multiply on bf16 copies of the five weights and of the listed head
-rows, which a load keeps beside the codes (``load(copies=True)``).
+What serves a block of a pass is a row of the drafter's table (``configs.DRAFTER_PROVIDERS``): a kernel of the package
+where the table has its row for the stack, the device and the widths, else the block's reference chain.  A block on a
+kernel is judged against the drafter's plan on the reference stack by the checks of a run (``tie_out``: the line of
+the drafter's passes).  A block on its chain is judged by nothing against another implementation of itself: each
+function is held to its definition by a host test, each block to its function, and a pass over several rows to passes
+of one row.  The reference blocks multiply on bf16 copies of the five weights and of the listed head rows, which a
+load keeps beside the codes (``load(copies=True)``).
 """
 
 from __future__ import annotations
@@ -82,7 +85,7 @@ import json
 import os
 import zlib
 from dataclasses import dataclass, field, replace
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Union
 
 import torch
 
@@ -220,8 +223,8 @@ class DrafterWeights:
 
 @dataclass
 class QwenDenseDrafter:
-    """The drafter of one model: its tensor list, its draft vocabulary and its load; its draft pass on reference blocks
-    (``state``, ``body``, ``propose``, ``draft``) and what a plan asks of a model (``provider_table``, ``regimes``,
+    """The drafter of one model: its tensor list, its draft vocabulary and its load; its draft pass, on the blocks a plan
+    of its table hands it (``state``, ``body``, ``propose``, ``draft``), and what a plan asks of a model (``provider_table``, ``regimes``,
     ``wiring()``, ``sites()``).  ``describe`` makes it from a described checkpoint, ``seeded`` for the reduced seeded
     model."""
 
@@ -319,7 +322,9 @@ class QwenDenseDrafter:
         return tuple(site for _, site in (*BODY, *HEAD))
 
     # ------------------------------------------------------------------ the draft pass
-    def state(self, sequences: int, capacity: int, device, tokens: int = 1, page: Optional[int] = None, max_model_len: Optional[int] = None):
+    def state(
+        self, sequences: int, capacity: int, device, tokens: int = 1, page: Optional[int] = None, max_model_len: Optional[int] = None
+    ) -> Union[KvCache, PagedKvCache]:
         """The drafter's own attention cache for ``sequences`` sequences of up to ``capacity`` positions, zero.  It has no
         position of its own: every pass is told where its rows stand.
 
@@ -355,7 +360,7 @@ class QwenDenseDrafter:
         g = self.geometry
         return AttentionParams(g.attn_heads, g.attn_kv_heads, g.attn_head_dim, g.rotary_dim, g.rope_theta, weights.q_norm, weights.k_norm)
 
-    def _check_pass(self, cache, hidden, ids, position: int) -> None:
+    def _check_pass(self, cache: Union[KvCache, PagedKvCache], hidden, ids, position: int) -> None:
         """What a pass refuses of its rows: rows that are not a whole number per sequence of the cache or ids that are not
         one per row, then a pass that would write past the cache."""
         sequences, rows = cache.sequences, hidden.shape[0]
@@ -370,7 +375,7 @@ class QwenDenseDrafter:
                 f"the drafter's cache was built for {cache.capacity} positions per sequence; this pass writes {position} to {position + tokens - 1}"
             )
 
-    def _check_step(self, cache, hidden, position: int, kept: int, passes: int) -> None:
+    def _check_step(self, cache: Union[KvCache, PagedKvCache], hidden, position: int, kept: int, passes: int) -> None:
         """What a step refuses in front of its first pass: a ``kept`` that is not a row of a sequence, no pass, and later
         passes that would write past the cache."""
         sequences, capacity = cache.sequences, cache.capacity
@@ -385,7 +390,7 @@ class QwenDenseDrafter:
                 f"{position + kept + passes - 1}"
             )
 
-    def body(self, call, weights: DrafterWeights, cache, hidden, ids, position: int, index: int = 0):
+    def body(self, call, weights: DrafterWeights, cache: Union[KvCache, PagedKvCache], hidden, ids, position: int, index: int = 0):
         """The body of one pass, 15 block calls: ``hidden`` ``[rows, hidden]`` bf16 and ``ids`` ``[rows]`` int32 on the device
         -> the final-norm rows ``[rows, hidden]`` bf16.  The rows stand sequence by sequence, ``rows / sequences`` per
         sequence (the sequences are the cache's); row ``t`` of a sequence reads hidden row ``t`` and the embedding of id
@@ -399,8 +404,9 @@ class QwenDenseDrafter:
         The attention blocks are handed the cache as it is taken by a pass of this pass's rows per sequence
         (``cache.for_pass(rows / sequences)``): how many positions a pass inserts is the pass's, not a property of the
         cache; a pool of pages has the tables of the two row counts it was built for.  ``ValueError`` for rows that are not a
-        whole number per sequence, for ids that are not one per row, and for a pass that would write past the cache.
-        The block calls themselves are ``wiring.draft_pass``."""
+        whole number per sequence, for ids that are not one per row, and for a pass that would write past the cache;
+        and, raised by the cache in front of the first call (``PagedKvCache.for_pass``), for a pool of pages that is
+        handed a pass of a row count it has no tables for.  The block calls themselves are ``wiring.draft_pass``."""
         self._check_pass(cache, hidden, ids, position)
         self._copies(weights)  # behind the two sentences of the pass: rows that do not fit are named first
         return wiring.draft_pass(call, weights, cache, self._attention(weights), hidden, ids, position, index)
@@ -414,7 +420,7 @@ class QwenDenseDrafter:
         self._copies(weights)
         return wiring.draft_head(call, weights, rows, index)
 
-    def draft(self, call, weights: DrafterWeights, cache, hidden, ids, position: int, kept: int, passes: int):
+    def draft(self, call, weights: DrafterWeights, cache: Union[KvCache, PagedKvCache], hidden, ids, position: int, kept: int, passes: int):
         """The ``passes`` passes of one step of speculative decoding -> the proposed tokens ``[sequences, passes]`` int32, on
         the device.
 

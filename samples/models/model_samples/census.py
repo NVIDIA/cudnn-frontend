@@ -534,11 +534,11 @@ def passes(plan, drafter, count: int, first=None) -> List[Site]:
     if first is None or first is plan or not count:
         return sites
     rows = first.sequences * first.tokens
-    for index, wide in enumerate(expected(first, drafter)[: drafter.body_calls()]):
-        if wide.wrong:
-            sites[index] = replace(sites[index], wrong=sites[index].wrong or wide.wrong)
-        elif wide.facts is not None:
-            sites[index] = replace(sites[index], at_rows=((rows, wide.facts),))
+    for index, site in enumerate(expected(first, drafter)[: drafter.body_calls()]):
+        if site.wrong:
+            sites[index] = replace(sites[index], wrong=sites[index].wrong or site.wrong)
+        elif site.facts is not None:
+            sites[index] = replace(sites[index], at_rows=((rows, site.facts),))
     return sites
 
 

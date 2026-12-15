@@ -113,8 +113,6 @@ NOT_PLAIN = {
     "on_demand": "the reference session of a run's checks makes a copy of a weight per call, which a recorded launch sequence cannot hold",
     "device": "a launch sequence is recorded on a CUDA device",
 }
-#: whose attention cache a sentence is about, where it is not the session's own state
-DRAFTERS = "the drafter's"
 
 
 class LaunchGraph:
@@ -651,10 +649,10 @@ class Session:
                 asked.setdefault(page, where)
         if len(asked) > 1:
             (one, first), (other, second) = list(asked.items())[:2]
+            whose, holds = ("the drafter's", "a drafter has one cache") if drafter else ("its", "a session has one state")
             raise ValueError(
-                f"the provider table is wrong: the blocks of one session ask for two layouts of {DRAFTERS if drafter else 'its'} attention cache -- "
-                f"{first} asks for pages of {one} positions, {second} for pages of {other}; "
-                f"{'a drafter has one cache' if drafter else 'a session has one state'}, in one layout"
+                f"the provider table is wrong: the blocks of one session ask for two layouts of {whose} attention cache -- "
+                f"{first} asks for pages of {one} positions, {second} for pages of {other}; {holds}, in one layout"
             )
         return next(iter(asked), None)
 
@@ -1162,8 +1160,8 @@ class Session:
         self._calls += 1
         if isinstance(operands[0], torch.Tensor):
             self._draft_rows = int(operands[0].shape[0])
-        wide = self.draft_first_plan is not None and self._draft_rows == self.sequences * self.tokens
-        block = (self.draft_first_plan if wide else self.draft_plan)[name]
+        first = self.draft_first_plan is not None and self._draft_rows == self.sequences * self.tokens
+        block = (self.draft_first_plan if first else self.draft_plan)[name]
         out = self.draft_tap(name, index, block, operands) if self.draft_tap is not None else block(*operands)
         if self._call_log is not None:  # a traced step: at the rows of the call
             self._rows = self._draft_rows

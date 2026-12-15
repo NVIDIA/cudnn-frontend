@@ -2454,9 +2454,10 @@ def test_a_speculative_step_drafts_verifies_and_keeps_what_the_comparison_says()
     assert said and below == session.draft_plan.table() and above == f"{session.plan.table()}\n{loop.PROMPT_ROWS}\n{session.prefill_plan.table()}"
     assert session.draft_plan not in session._plans() and session._first_used()[-1] is session.draft_plan and session.draft_plan.first_used
     # ... and the same table resolved at the rows of a verify step, for the body of the first pass behind one: first-used with it
-    wide = session.draft_first_plan
-    assert (wide.sequences, wide.tokens, wide.stack) == (1, tokens, "reference") and session._first_used()[-2] is wide and wide.first_used
-    assert [row.key for row in wide.rows.values()] == [row.key for row in session.draft_plan.rows.values()] and wide not in session._plans()
+    first_plan = session.draft_first_plan
+    assert (first_plan.sequences, first_plan.tokens, first_plan.stack) == (1, tokens, "reference")
+    assert session._first_used()[-2] is first_plan and first_plan.first_used and first_plan not in session._plans()
+    assert [row.key for row in first_plan.rows.values()] == [row.key for row in session.draft_plan.rows.values()]
     # the load: the drafter with the model's table, no second copy; a warm-up step that is a whole step
     assert session.draft_weights.embedding is session.weights.embedding and session.draft_weights.copies is not None
     assert session.report().calls_per_step == 28 + drafted * calls, "the block calls of a step: the model's and the drafter's passes"

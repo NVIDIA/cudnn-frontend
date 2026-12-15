@@ -68,9 +68,10 @@ def test_every_block_has_a_provider_row_and_a_title():
 
 def test_the_drafters_plan_its_table_and_its_keys():
     """The drafter of a checkpoint as a model of a plan: its provider table resolved on stated facts in every stack, for any
-    GPU class and any row count; every block with a reference chain but the embedding lookup, and three with an entry of
-    the package in front of it on the checked stacks; the provider keys its pass added to the closed list; its call
-    sites; and the two tables rendered from the data."""
+    GPU class and any row count; every block with a reference chain but the embedding lookup, and the blocks of
+    ``entries`` below with an entry of the package in front of it on the checked stacks; no row gates batch invariance,
+    which no run of one sequence judges; the provider keys its pass added to the closed list; its call sites; and the
+    two tables rendered from the data."""
     from model_samples import providers
     from model_samples.blocks import DeviceFacts, plan
     from model_samples.providers import torch_ref
@@ -127,19 +128,15 @@ def test_the_drafters_plan_its_table_and_its_keys():
     assert dict(configs.DRAFT_NORM_SITES) == {"input": (("ADD", False),), "mlp": (("ADD", True),)}
 
     # the last row of every block: every stack, any GPU class, any row count; a reference chain but the gather, and no form named for a chain.
-    # The attention core's chain is two rows, by the cache it reads: the last one is the checked stacks'
+    # The attention core's chain is one row in every stack: it reads the drafter's cache through its accessors, in either layout
     chain, core = "reference chain", "draft.attention.core"
     entries = {"draft.attention.prepare": "fe.attention_prepare_decode", "draft.activation_quantize": "fe.row_quantize_fp8_decode"}
     entries.update({"draft.final_norm": "fe.add_norm_quant_decode", "draft.head.quantize": "fe.row_quantize_fp4_decode"})
-    assert [(row.key, row.stacks, row.fallback) for row in table[core]] == [
-        ("torch_ref.attention", ("fe-cublas", "reference"), chain + " over a plain cache of the drafter's own"),
-        ("torch_ref.attention", ("native", "fe-entries"), chain + " over the drafter's own attention cache"),
-    ]
     for block, rows in table.items():
-        assert len(rows) == (2 if block in entries or block == core else 1), block
+        assert len(rows) == (2 if block in entries else 1), block
+        assert all(row.batch_invariant == () for row in rows), f"{block}: a session with a drafter serves one sequence, so no run judges a gate here"
         row = rows[-1]
-        stacks = ("native", "fe-entries") if block == core else ("fe-cublas", "reference", "native", "fe-entries")
-        assert row.stacks == stacks and row.classes == ("any",) and row.serves == "any" and row.band == "same"
+        assert row.stacks == ("fe-cublas", "reference", "native", "fe-entries") and row.classes == ("any",) and row.serves == "any" and row.band == "same"
         assert all(row.serves_run(sequences, tokens) for sequences, tokens in ((1, 1), (1, 6), (1, 8), (4, 6), (64, 1), (1000, 100))), block
         assert all(row.serves_class(cc) for cc in ((8, 0), (10, 0), (10, 3), (12, 1))) and row.serves_model(drafter) and row.serves_model(None)
         assert (row.form, row.sites, row.widths) == ((), (), ()), "a reference chain is called in no form: the kernel check has nothing to hold one to"
@@ -195,7 +192,6 @@ def test_the_drafters_plan_its_table_and_its_keys():
             resolved = plan(table, drafter.regimes, DeviceFacts(cc), sequences, tokens, stack, model=drafter, source=drafter.table_source)
             served = entries if stack in configs.CHECKED_STACKS and cc == (10, 0) else {}
             assert {block: row.key for block, row in resolved.rows.items()} == {**keys, **served} and list(resolved) == list(table), (stack, cc)
-            assert resolved.rows[core] is table[core][stack in configs.CHECKED_STACKS], "the chain's row of the stack: it says which cache it reads"
             assert resolved.provider_parts() == list(served), "what a provider's kernel serves: neither a chain nor the gather"
             assert all(block.provider == ("cuDNN FE" if name in served else "PyTorch") and block.row is resolved.rows[name] for name, block in resolved.items())
             assert [kernel.id for kernel in resolved["draft.embedding"].kernels] == ["embedding_gather"]
@@ -226,10 +222,7 @@ def test_the_drafters_plan_its_table_and_its_keys():
         tables[stack] = text[1:]
     assert tables["fe-cublas"] == tables["reference"] and tables["native"] == tables["fe-entries"] != tables["reference"]
     differ = [a.split()[0] for a, b in zip(tables["native"], tables["reference"]) if a.split() != b.split()]  # the columns are as wide as their text
-    moved = ["draft.attention.prepare", core, *list(entries)[1:]]
-    assert (
-        differ[:-1] == moved and len(differ) == 6
-    ), "the four blocks, the chain that reads the cache one of them writes, and the line of the count by provider"
+    assert differ[:-1] == list(entries) and len(differ) == 5, "the four blocks and the line of the count by provider"
     lines = {line.split()[0]: line for line in tables["native"][1:14]}
     assert lines["draft.activation_quantize"].split()[1:4] == ["1", "cuDNN", "FE"] and "cudnn.RowQuantizeFp8Decode" in lines["draft.activation_quantize"]
     served = lines["draft.activation_quantize"].split("cudnn.RowQuantizeFp8Decode")[1].split()  # the columns are as wide as their widest text
@@ -241,7 +234,7 @@ def test_the_drafters_plan_its_table_and_its_keys():
         and "cudnn.AttentionPrepareDecode" in lines["draft.attention.prepare"]
     )
     reference = {line.split()[0]: line for line in tables["reference"][1:14]}
-    assert reference[core].endswith("fallback: reference chain over a plain cache of the drafter's own")
+    assert reference[core].split() == lines[core].split(), "one row of the chain in every stack"
     assert lines["draft.embedding"].split() == ["draft.embedding", "1", "PyTorch", "torch.index_select", "any", "none"]
     with pytest.raises(ValueError, match="unknown stack 'fast'"):
         plan(table, drafter.regimes, DeviceFacts((10, 0)), 1, 1, "fast", model=drafter)

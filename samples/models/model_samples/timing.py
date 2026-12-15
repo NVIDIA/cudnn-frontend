@@ -286,7 +286,7 @@ class Report:
         ``drafter``: such a session has a drafter, so its steps are whole steps of speculative decoding.  Its report then
         has the acceptance lines (from ``accepted``: the count every step kept; ``scheduled``: some step verified drafted
         tokens of its caller's, so nothing was measured), the bytes of such a step (``bytes`` at the step's tokens and
-        ``pass_bytes``, a draft pass's), and says why no rate is printed while the drafter runs on reference blocks."""
+        ``pass_bytes``, a draft pass's), and says why no rate is printed while blocks of the drafter run on reference chains."""
         self.tag, self.reduced, self.tokens, self.draft_tokens = tag, reduced, tokens, draft_tokens
         self.drafter = drafter
         self.accepted: List[int] = []  # of every step: the drafted tokens it kept
