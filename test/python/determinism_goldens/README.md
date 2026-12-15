@@ -12188,3 +12188,39 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_gold
 ```
 
 Record goldens with `CUDNN_DETERMINISM_RECORD=<dir>` in place of `CUDNN_DETERMINISM_GOLDENS`.
+
+## SE packed backward gradient layout: re-recorded goldens (2026-12-15 UTC)
+
+Packed SE backward with contiguous tokens now copies a broadcast, column-major or offset output gradient into row-major
+storage before the kernels run. `test_causal_conv1d_packed_goldens.py` feeds its gradient column-major, so three of its
+15 cases had recorded the runtime-stride backward: FP16 `tiled-silu` (dX and dW), FP32 `tiled-identity` (dX) and FP32
+`tiled-silu` (dX). They now run the tiled backward. Every other output of those three cases, the other 12 packed cases
+and the four persistent and tuned cases keep their bytes.
+
+The November records were written under driver API 13.4 (B200, B300) and 13.6 (SM107). The GPUs used here report
+13.5, which changes the record key. Each GPU therefore ran a control first: the head before this change recorded all
+19 cases, and every input and output hash equals the November record. The driver changes the key and not the bytes.
+The change was then recorded into a new directory and compared strictly in a separate process.
+
+| GPU | Runtime key | Compiler | Control against November | This change against November | Strict replay |
+| --- | --- | --- | --- | --- | --- |
+| B300 SXM6 AC (SM103, 148 SMs) | `bc7ccc301f7dd083` | CUDA 13.4 | 19 of 19 identical | 16 identical, 3 changed | 19 passed |
+| B300 SXM6 AC (SM103, 148 SMs) | `bc7ccc301f7dd083` | CUDA 12.9 | 19 of 19 identical | 16 identical, 3 changed | 19 passed |
+| B200 (SM100, 148 SMs) | `b58be37aa3a70e9d` | CUDA 13.4 | 19 of 19 identical | 16 identical, 3 changed | 19 passed |
+| B200 (SM100, 148 SMs) | `b58be37aa3a70e9d` | CUDA 12.9 | 19 of 19 identical | 16 identical, 3 changed | 19 passed |
+| SM107 (216 SMs) | `e08f5f6aa9925baf` | CUDA 13.4 | 19 of 19 identical | 16 identical, 3 changed | 19 passed |
+
+All lanes ran driver 620.70.10, cuDNN 9.29.0, PyTorch 2.14.1+cu130, CuTe DSL 4.8.0 and TVM-FFI 0.1.15.post2; SM107
+preloads the CUDA 13.6 runtime as in November. The same allocations passed the 11 new gradient-layout tests in each
+lane and the packed private and public suites with the CUDA 13.4 compiler (206 passed on each GPU).
+
+Ninety-five records are added under the three new keys, 19 per GPU and compiler. The 15 superseded records are removed
+from the November keys; the other 80 November records stay. Other GPUs have no packed golden.
+
+From `test/python`, with the intended compiler environment:
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  python -m pytest -n0 -q -rs -m L0 -k golden causal_conv1d/cutedsl/test_causal_conv1d_packed_goldens.py \
+  causal_conv1d/cutedsl/test_causal_conv1d_se_persistent.py
+```
