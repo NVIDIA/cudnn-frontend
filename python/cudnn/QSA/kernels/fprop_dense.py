@@ -32,7 +32,7 @@ TILE_M, TILE_N, HEAD_DIM = 128, 64, 256
 TPC, WPC, WARP, WG = 2, 4, 32, 128
 GROUP = 2
 KV_STAGES, S_STAGES, P_STAGES, O_STAGES = 2, 2, 2, 1
-NEG_BIG = Float32(-3.0e38)
+NEG_INF = Float32(-3.4028235e38)
 TMEM_COLS = 512
 TMEM_S_OFF, TMEM_P_OFF, TMEM_O_OFF = 0, 128, 256
 
@@ -70,17 +70,6 @@ def _dense_bars():
     )
 
 
-@cute.jit
-def _load_mask_words(mBitsF: cute.Tensor, base: Int64, word_off: Int32, aligned_v4):
-    idx = base + Int64(word_off)
-    w0, w1, w2, w3 = Int32(0), Int32(0), Int32(0), Int32(0)
-    if aligned_v4:
-        w0, w1, w2, w3 = ld_global_v4(Int64(mBitsF.iterator.toint()) + idx * Int64(4), Int32)
-    else:
-        w0, w1, w2, w3 = mBitsF[idx], mBitsF[idx + Int64(1)], mBitsF[idx + Int64(2)], mBitsF[idx + Int64(3)]
-    return (w0, w1, w2, w3)
-
-
 @cute.kernel
 def frost_qsa_fprop_dense(
     q_desc: cutlass.GridConstant[tmap.TensorMap],
@@ -88,7 +77,7 @@ def frost_qsa_fprop_dense(
     v_desc: cutlass.GridConstant[tmap.TensorMap],
     o_desc: cutlass.GridConstant[tmap.TensorMap],
     o32_desc: cutlass.GridConstant[tmap.TensorMap],
-    mBitsF: cute.Tensor,  # flat (T*nw,) int32
+    mBitsF: cute.Tensor,  # flat (T*nw,) int32, 16-byte aligned with nw % 4 == 0
     mRanges: cute.Tensor,  # (n_tiles, 2) int32
     mMode: cute.Tensor,  # (n_tiles,) int32
     mOrder: cute.Tensor,  # (n_tiles,) int32
@@ -103,10 +92,10 @@ def frost_qsa_fprop_dense(
     head, slot, _ = cute.arch.block_idx()
     if cutlass.const_expr(use_pdl):
         cute.arch.griddepcontrol_wait()
-    tile = Int32(mOrder[slot])
+    tile = mOrder[slot]
     if mMode[tile] == 0:
-        head_kv = Int32(head) // Int32(h_r)
-        tidx = Int32(cute.arch.thread_idx()[0])
+        head_kv = head // h_r
+        tidx, _, _ = cute.arch.thread_idx()
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         wg_idx = cute.arch.make_warp_uniform(tidx // WG)
         wg_tidx = tidx % WG
@@ -117,11 +106,11 @@ def frost_qsa_fprop_dense(
         mma_warp_pv_id = 3
         softmax_wg_id = 1
 
-        t0 = tile * Int32(TILE_M)
-        k_begin = Int32(mRanges[tile, 0])
-        n_chunks = Int32(mRanges[tile, 1])
-        n_tiles = n_chunks * Int32(TPC)
-        tile0 = k_begin // Int32(TILE_N)
+        t0 = tile * TILE_M
+        k_begin = mRanges[tile, 0]
+        n_chunks = mRanges[tile, 1]
+        n_tiles = n_chunks * TPC
+        tile0 = k_begin // TILE_N
 
         # Contiguous 128 KiB at 1024 B alignment so the epilogue reuses it for 96 KiB SW128B TMA staging.
         qk_smem = cutlass.Array(mma_dtype, (TILE_M + KV_STAGES * TILE_N) * HEAD_DIM, alignment=1024, space=cutlass.AddressSpace.smem)
@@ -246,7 +235,7 @@ def frost_qsa_fprop_dense(
                 kind=nvvm.Tcgen05MMAKind.F16,
             )
             v_state, p_state, o_state = PipelineState.start(), PipelineState.start(), PipelineState.start()
-            for step in cutlass.range(n_tiles // Int32(GROUP), unroll=1):
+            for step in cutlass.range(n_tiles // GROUP, unroll=1):
                 bars.o_empty[o_state.idx].wait(o_state.phase ^ 1)
                 for g in cutlass.range_constexpr(GROUP):
                     bars.v_full[v_state.idx].wait(v_state.phase)
@@ -271,20 +260,19 @@ def frost_qsa_fprop_dense(
 
         elif wg_idx == softmax_wg_id:
             row = t0 + wg_tidx
-            row_safe = cute.math.min(row, t_total - Int32(1))
-            bits_base = Int64(row_safe) * Int64(nw)
-            aligned_v4 = (nw & Int32(3)) == Int32(0)
+            row_safe = cute.math.min(row, t_total - 1)
+            bits_addr = Int64(mBitsF.iterator.toint()) + Int64(row_safe) * Int64(nw) * Int64(4)
 
-            prev_max = NEG_BIG
+            prev_max = NEG_INF
             row_sum = Float32(0.0)
             s_state, p_state, o_state = PipelineState.start(), PipelineState.start(), PipelineState.start()
 
-            w_cur = _load_mask_words(mBitsF, bits_base, Int32(0), aligned_v4)
+            w_cur = ld_global_v4(bits_addr, Int32)
 
             for ch in cutlass.range(n_chunks, unroll=1):
                 w_next = w_cur
-                if ch + Int32(1) < n_chunks:
-                    w_next = _load_mask_words(mBitsF, bits_base, (ch + Int32(1)) * Int32(WPC), aligned_v4)
+                if ch + 1 < n_chunks:
+                    w_next = ld_global_v4(bits_addr + Int64((ch + 1) * WPC * 4), Int32)
 
                 slots = []
                 for g in cutlass.range_constexpr(GROUP):
@@ -301,11 +289,10 @@ def frost_qsa_fprop_dense(
                     slots.append(apply_mask_words(s_scaled, words, mask_value=float("-inf"), n_cols=TILE_N))
 
                 new_max = cute.math.max(prev_max, cute.math.max(row_max_reduction(slots[0]), row_max_reduction(slots[1])))
-                m_use = cute.math.max(new_max, NEG_BIG)
 
                 psum = Float32(0.0)
                 for g in cutlass.range_constexpr(GROUP):
-                    p_vec = cute.math.exp2(slots[g] - m_use, fastmath=True)
+                    p_vec = cute.math.exp2(slots[g] - new_max, fastmath=True)
                     pair_sum = row_reduction_pair(p_vec)
                     psum = psum + pair_sum[0] + pair_sum[1]
                     p_half = p_vec.to(mma_dtype)
@@ -319,7 +306,7 @@ def frost_qsa_fprop_dense(
 
                 corr = Float32(1.0)
                 if ch > 0:
-                    corr = cute.math.exp2(prev_max - m_use, fastmath=True)
+                    corr = cute.math.exp2(prev_max - new_max, fastmath=True)
                     bars.o_full[o_state.idx].wait(o_state.phase)
                     nvvm.tcgen05_fence(nvvm.Tcgen05Fence.AFTER_THREAD_SYNC)
                     if Uint32(cute.arch.vote_ballot_sync(corr != Float32(1.0))) != Uint32(0):
@@ -333,7 +320,7 @@ def frost_qsa_fprop_dense(
                     bars.o_empty[o_state.idx].arrive()
                     o_state = advance(o_state, O_STAGES)
 
-                prev_max = m_use
+                prev_max = new_max
                 row_sum = row_sum * corr + psum
                 w_cur = w_next
 
