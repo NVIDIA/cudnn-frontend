@@ -39,7 +39,7 @@ CASES = (
     ("bwd", "sdpa_bwd_sm107_d256_f16_4x1", (107,), 256, ""),
     ("bwd", "sdpa_bwd_sm107_d512", (107,), 512, ""),
     ("bwd", "sdpa_bwd_sm120_f16_two_subgroup", (120,), 128, "-0"),
-    ("bwd", "sdpa_bwd_sm89_f16_d64", (89,), 64, ""),
+    ("bwd", "sdpa_bwd_sm89", (89,), 64, ""),
     ("bwd", "sdpa_bwd_sm80_f16_two_subgroup", (80,), 128, ""),
 )
 
@@ -215,7 +215,8 @@ def test_runtime_scale_changes_between_executes(direction, engine, sms, d, refus
         if scale != 0.0:
             gs, ps, os_, _ = case.graph(scale, stats)
             got_static = _run(gs, ps, os_, _build(gs, engine))
-            for name in got:
+            # THD dQ accumulates across KV tiles with unordered FP32 atomics: checked against the reference above.
+            for name in (n for n in got if not (direction == "bwd" and n == "dq")):
                 assert torch.equal(
                     got[name].view(torch.uint8), got_static[name].view(torch.uint8)
                 ), f"{engine} scale {scale}: {name} differs from the static plan"
