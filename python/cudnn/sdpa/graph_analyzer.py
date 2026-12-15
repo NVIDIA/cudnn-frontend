@@ -1697,15 +1697,48 @@ def _safe_uid(t: Any) -> Optional[int]:
 def read_runtime_scale_buffer(buf, name: str = "attn_scale") -> float:
     """The host FP32 scalar (as read_runtime_scale) handed to a tensor-resolved plan (a CPU tensor, a host number or a host
     address), without a sync."""
+    return _checked_runtime_scalar(_runtime_scalar_value(buf, name), name)
+
+
+def _runtime_scalar_value(buf, name: str) -> float:
     if isinstance(buf, int) and not isinstance(buf, bool):
-        value = ctypes.c_float.from_address(buf).value  # a variant-pack int is an address
-    elif isinstance(buf, numbers.Real):
-        value = float(buf)
-    elif getattr(getattr(buf, "device", None), "type", "cpu") != "cpu":
+        return ctypes.c_float.from_address(buf).value  # a variant-pack int is an address
+    if isinstance(buf, numbers.Real):
+        return float(buf)
+    if getattr(getattr(buf, "device", None), "type", "cpu") != "cpu":
         raise ValueError(f"cudnn.sdpa: {name} must be bound as a host FP32 scalar (pass-by-value); got a device buffer")
-    else:
-        value = float(buf.reshape(-1)[0]) if hasattr(buf, "reshape") else float(buf)
-    return _checked_runtime_scalar(value, name)
+    return float(buf.reshape(-1)[0]) if hasattr(buf, "reshape") else float(buf)
+
+
+def positive_scale_refusal(scale: float, why: str) -> ValueError:
+    """The error every plan, FROST or backend, raises at execute for a runtime attn_scale it needs to be positive."""
+    return ValueError(f"runtime attn_scale = {scale}: this plan needs a positive attn_scale ({why}); bind attn_scale as a constant or choose another plan")
+
+
+def backend_scale_refusal(graph, uid_to_data: dict) -> Optional[ValueError]:
+    """The ValueError for a backend execute that failed with BAD_PARAM on an SDPA graph whose bound runtime attn_scale
+    the engine cannot serve (<= 0 or not finite), so a backend plan refuses it as a FROST plan does; None otherwise.
+    Backend engines that fold the scale into the softmax reject such a scale at execute."""
+    node = _single_sdpa_node(graph)
+    if node is None:
+        return None
+    t = node.params.get("attn_scale")
+    if t is None:
+        t = node.inputs.get("attn_scale")
+    if t is None or isinstance(t, (int, float)) or isinstance(getattr(t, "pass_by_value", None), (int, float)):
+        return None
+    buf = uid_to_data.get(t.uid)
+    if buf is None:
+        return None
+    try:
+        value = _runtime_scalar_value(buf, "attn_scale")
+    except ValueError:
+        return None  # a malformed binding: the backend's own error stands
+    try:
+        _checked_runtime_scalar(value, "attn_scale")
+    except ValueError as e:
+        return e
+    return positive_scale_refusal(value, "a backend engine that folds it into the softmax") if not value > 0 else None
 
 
 def resolve_variant_pack(variant_pack: dict, binding: SdpaBinding) -> dict:

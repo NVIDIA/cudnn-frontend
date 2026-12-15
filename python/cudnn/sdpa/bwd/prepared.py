@@ -13,7 +13,7 @@ import math
 
 from cudnn.frost.compiled_cache import positional_entry
 from cudnn.sdpa.fwd.prepared import _native_pack_from_facts, facts_of_roles
-from cudnn.sdpa.graph_analyzer import read_runtime_scale
+from cudnn.sdpa.graph_analyzer import positive_scale_refusal, read_runtime_scale
 
 ROLES = ("q", "k", "v", "o", "do", "stats", "dq", "dk", "dv", "seq_q", "seq_kv", "sink", "dsink", "bias", "dbias")
 ATTRIBUTES = ("q", "k", "v", "o", "do", "stats", "dq", "dk", "dv", "seq_len_q", "seq_len_kv", "sink_token", "dsink", "bias", "dbias")
@@ -327,10 +327,7 @@ class PreparedBwdLaunch:
                 self._scale_index = pack.index_of(self._scale_uid)
         scale = None if self._scale_uid is None else read_runtime_scale(pack, self._scale_index)
         if scale is not None and scale <= 0 and self._scale_refusal is not None:
-            raise ValueError(
-                f"runtime attn_scale = {scale}: this plan needs a positive attn_scale ({self._scale_refusal}); "
-                "bind attn_scale as a constant or choose another plan"
-            )
+            raise positive_scale_refusal(scale, self._scale_refusal)
         if self._native is not None:
             if self._native_indices is None:
                 indices = dict(zip(self._roles, self._indices))
