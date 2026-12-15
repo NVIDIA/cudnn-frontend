@@ -8,11 +8,104 @@ import torch
 from determinism_utils import assert_bitwise, snapshot
 from linear_attention.determinism import LinearAttentionDeterminism
 from linear_attention.reference_kda import kda_reference
-from linear_attention.test_la import FWD_TOL, assert_rms_close, frost_la_unavailable, l2norm_ref
+from linear_attention.test_la import (
+    FWD_TOL,
+    assert_rms_close,
+    frost_la_unavailable,
+    l2norm_ref,
+)
 
 
 class TestKDA(LinearAttentionDeterminism):
     variant = "kda"
+
+
+@pytest.mark.L0
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16), ids=("bf16", "fp16"))
+def test_seeded_one_wave_prologue_rebind(dtype, monkeypatch):
+    reason = frost_la_unavailable()
+    if reason:
+        pytest.skip(reason)
+    from cudnn.linear_attention.frost.kernel import kda_chain_forward_f16 as chain
+    from cudnn.linear_attention.ops import kda
+
+    tokens, heads, width = 2517, 24, 128
+    generator = torch.Generator(device="cuda").manual_seed(5728)
+    shape = (tokens, heads, width)
+    q, k, v, gate = [torch.randn(shape, dtype=dtype, device="cuda", generator=generator) for _ in range(4)]
+    beta = torch.rand((tokens, heads), dtype=torch.float32, device="cuda", generator=generator)
+    initial = (
+        torch.randn(
+            (1, heads, width, width),
+            dtype=torch.float32,
+            device="cuda",
+            generator=generator,
+        )
+        * 0.05
+    )
+    cu = torch.tensor([0, tokens], dtype=torch.int64, device="cuda")
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+
+    def run():
+        return kda.kimi_delta_attention(
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            cu,
+            initial_state=initial,
+            output_final_state=True,
+            plan_name="kda_frost",
+            safe_gate=True,
+            gate_lower_bound=-5.0,
+            use_qk_l2norm_in_kernel=True,
+        )
+
+    shape_fits = chain.single_wave_chain_shape
+    exercised = []
+
+    def record_shape(*args):
+        fits = shape_fits(*args)
+        exercised.append(fits)
+        return fits
+
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.stream(stream), monkeypatch.context() as direct:
+            direct.setattr(kda, "fprop_cache", {})
+            direct.setattr(chain, "single_wave_chain_shape", record_shape)
+            run()
+            with torch.cuda.graph(graph, stream=stream):
+                captured, captured_state = run()
+        assert exercised and all(exercised)
+
+        with torch.cuda.stream(stream), monkeypatch.context() as ordinary:
+            ordinary.setattr(kda, "fprop_cache", {})
+            ordinary.setattr(chain, "single_wave_chain_shape", lambda *args: False)
+            for start, end in (
+                (0, tokens),
+                (16, tokens - 17),
+                (0, 97),
+                (32, 32),
+                (0, tokens),
+            ):
+                cu.copy_(torch.tensor((start, end), dtype=cu.dtype, device=cu.device))
+                captured.fill_(float("nan"))
+                captured_state.fill_(float("nan"))
+                graph.replay()
+                expected, expected_state = run()
+                assert_bitwise(
+                    {"output": captured[start:end], "state": captured_state},
+                    {"output": expected[start:end], "state": expected_state},
+                    f"seeded KDA extent [{start}, {end})",
+                )
+    finally:
+        stream.synchronize()
+        graph.reset()
 
 
 @pytest.mark.L0

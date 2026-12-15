@@ -653,6 +653,9 @@ for replay, batch-invariance, and stress-test results.
   cost rule have additional FP16 and BF16 forward and backward replay
   coverage with `batch_invariant=False`, including state and gate gradients.
   This replay coverage is unverified on SM103 and SM107.
+  On SM100, seeded FP16 and BF16 KDA chains that fit one wave can build
+  their piece tables directly. Replay tests cover output and final-state
+  bytes for full, shortened, shifted, empty, and restored extents.
   The seedless GDN-2 prefill can write the piece tables directly when one
   sequence's pieces and heads fit in one scheduling wave. Each summary and
   prefill CTA consumes one item. The state chain skips a transition product

@@ -4425,6 +4425,21 @@ With the B200 environment and commands above, use `-m L0` for the GDN-2 and
 Mamba-2 test files and for the KDA gate rebind and level-plan tests.
 SM103 and SM107 replays of these kernel changes are unverified.
 
+### Seeded KDA one-wave prologue — B200, 2026-12-15
+
+On B200 SM100 (148 SMs), Frontend 1.36.0, cuDNN 9.28, CUDA 13.5,
+PyTorch `2.15.0a0+fd23299d96.nv26.11`, and CuTe DSL 4.8.0, both FP16 and
+BF16 cases matched the ordinary piece-table path byte for byte. The tests
+use 2,517 tokens, 24 heads, an FP32 initial state and int64 packed offsets.
+One capture replays the complete, shifted, shortened, empty, and restored
+extents and compares the active output and final state. SM103 and SM107
+replays are unverified.
+
+```bash
+python -m pytest -m L0 -q -rs \
+  linear_attention/frost/test_kda_determinism.py::test_seeded_one_wave_prologue_rebind
+```
+
 ### Mamba-2 one-wave prefill and discarded piece-exit state — B200, 2026-12-15
 
 The seedless BF16 8,192-token prefill builds direct piece tables, runs one
