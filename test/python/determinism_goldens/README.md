@@ -1413,6 +1413,26 @@ row at the largest M. No goldens changed. SM107 remains unverified for this path
 CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -n0 -q -rs gemm/batch_invariant/
 ```
 
+### SM90 per-tensor FP8 batch-invariant matmul (2026-12-14 PT)
+
+`batch_invariant_gemm` runs per-tensor scaled E4M3 and E5M2 on SM90 with the BF16 class's wgmma body and a K-major
+weight. Each 128-element K tile's wgmma chain starts from zero and is added to the FP32 accumulator with `add.rn`; the
+scale product, read on the device at launch, multiplies the sum before the BF16/FP16 conversion. On an H100 SXM
+(132 SMs, 700 W) with cuDNN 9.29.0, CuTe DSL 4.8.0 and PyTorch 2.14.1+cu130, the batch-invariant suite reported
+**38 passed, 83 skipped**, then the four FP8 goldens were recorded and pass against an independent FP64 reference.
+The FP8 cases cover replay, the FP64 reference on exact inputs, training rows repacked and repeated, rows across batch
+sizes 1 to 300 on a K-split router weight (N=128, K=8192) and an unsplit weight, CUDA-graph replay after an in-place
+scale update, native cuDNN gradients, and warm stress of the refilled stage (0 wrong of 3000 warm and 3000 poisoned
+launches; the control failed 200 of 200). H200 and parley's H100 NVL timing are unverified; the NVL part passed the
+FP64 reference.
+
+Outside the suite, a sweep forced each of 8 tiles (64 or 128 weight rows by 16 to 128 tokens) plus the default at
+M = 1 to 2048 on 4 weight shapes in both formats: 504 launches, every row byte-equal to the same row at M = 2048.
+
+```sh
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -n0 -q -rs gemm/batch_invariant/
+```
+
 ### SM90 BF16 batch-invariant matmul (2026-12-10 PT)
 
 `batch_invariant_gemm` runs the BF16 class on SM90 with a wgmma body: the chunk count comes from the weight shape,
