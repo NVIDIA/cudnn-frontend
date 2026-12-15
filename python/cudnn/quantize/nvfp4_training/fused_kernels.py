@@ -15,6 +15,7 @@ from cutlass import cute
 from cutlass.cute.runtime import make_fake_stream
 from cutlass.cutlass_dsl import Float32, Int32, Int64, Uint32
 
+from cudnn._cutlass_compat import SmemAllocator
 from cudnn.frost.compiled_cache import compile_cached
 
 from .kernels import _compute_scale_and_inv, _cutlass_in_dtype, _flat_fake
@@ -84,7 +85,7 @@ class _RmsNormRhtNvfp4QuantKernel:
         inv_k = Float32(1.0) / k_cols.to(Float32)
         cache_in_smem = k_cols <= Int32(self.SMEM_CAP)
 
-        alloc = cutlass.memory.SmemAllocator()
+        alloc = SmemAllocator()
         sm_sum = alloc.allocate_tensor(Float32, cute.make_layout(self.WARPS), byte_alignment=16)
         sm_x = alloc.allocate_tensor(self.in_dtype, cute.make_layout(self.SMEM_CAP), byte_alignment=16)
 
@@ -251,7 +252,7 @@ class _RmsNormDualNvfp4QuantKernel:
         row = Int64(cute.arch.block_idx()[0])
         k_groups = Int64(k_cols) >> Int64(4)
         inv_k = Float32(1.0) / k_cols.to(Float32)
-        sm_sum = cutlass.memory.SmemAllocator().allocate_tensor(Float32, cute.make_layout(self.WARPS), byte_alignment=16)
+        sm_sum = SmemAllocator().allocate_tensor(Float32, cute.make_layout(self.WARPS), byte_alignment=16)
 
         while row < Int64(m_rows):
             sq = Float32(0.0)
@@ -311,7 +312,7 @@ class _RmsNormDualNvfp4QuantKernel:
         m_groups = (Int64(m_rows) + Int64(15)) >> Int64(4)
         encode = encode_scale[0]
 
-        sm = cutlass.memory.SmemAllocator().allocate_tensor(Float32, cute.make_layout(64 * 72), byte_alignment=16)
+        sm = SmemAllocator().allocate_tensor(Float32, cute.make_layout(64 * 72), byte_alignment=16)
 
         local_r = tid // 4
         local_g = tid % 4
@@ -495,7 +496,7 @@ class _FusedAdamWNvfp4Weight2DKernel:
         kb = cute.arch.block_idx()[1]
         ex = Int64(cute.arch.block_idx()[2])
 
-        alloc = cutlass.memory.SmemAllocator()
+        alloc = SmemAllocator()
         sm = alloc.allocate_tensor(Float32, cute.make_layout(64 * 72), byte_alignment=16)
         sm_amax = alloc.allocate_tensor(Float32, cute.make_layout(16 * 17), byte_alignment=16)
         sm_blk_amax = alloc.allocate_tensor(Float32, cute.make_layout(16), byte_alignment=16) if cutlass.const_expr(self.collect_amax) else None
@@ -728,7 +729,7 @@ class _SwiGLUNvfp4QuantKernel:
         m_groups = (Int64(m_rows) + Int64(15)) >> Int64(4)
         encode = encode_scale[0]
 
-        alloc = cutlass.memory.SmemAllocator()
+        alloc = SmemAllocator()
         sm = alloc.allocate_tensor(Float32, cute.make_layout(16 * 132), byte_alignment=16) if cutlass.const_expr(self.return_colwise) else None
 
         av = cute.make_rmem_tensor((16,), Float32)
@@ -863,7 +864,7 @@ class _SwiGLUBwdNvfp4QuantKernel:
         m_groups = (Int64(m_rows) + Int64(15)) >> Int64(4)
         encode = encode_scale[0]
 
-        alloc = cutlass.memory.SmemAllocator()
+        alloc = SmemAllocator()
         sm_dg = alloc.allocate_tensor(Float32, cute.make_layout(16 * 132), byte_alignment=16) if cutlass.const_expr(self.return_colwise) else None
         sm_du = alloc.allocate_tensor(Float32, cute.make_layout(16 * 132), byte_alignment=16) if cutlass.const_expr(self.return_colwise) else None
 
@@ -1057,6 +1058,12 @@ def _dtype_tag(torch_dtype) -> str:
     return str(torch_dtype).rsplit(".", 1)[-1]
 
 
+def _compile_options(arch: tuple[int, int] | None) -> str:
+    if arch is not None:
+        return f"--enable-tvm-ffi --gpu-arch=sm_{arch[0]}{arch[1]}a"
+    return "--enable-tvm-ffi"
+
+
 def compile_rmsnorm_rht_nvfp4(
     *,
     torch_dtype,
@@ -1113,7 +1120,7 @@ def compile_rmsnorm_rht_nvfp4(
         spec = (cache_key, op, fake_args)
         _SPEC_CACHE[spec_key] = spec
     cache_key, op, fake_args = spec
-    return compile_cached(op, *fake_args, cache_key=cache_key, symbol=_FUSED_CACHE_SYMBOL, options="--enable-tvm-ffi")
+    return compile_cached(op, *fake_args, cache_key=cache_key, symbol=_FUSED_CACHE_SYMBOL, options=_compile_options(arch))
 
 
 def compile_rmsnorm_dual_nvfp4(
@@ -1179,7 +1186,7 @@ def compile_rmsnorm_dual_nvfp4(
         spec = (cache_key, op, fake_args)
         _SPEC_CACHE[spec_key] = spec
     cache_key, op, fake_args = spec
-    return compile_cached(op, *fake_args, cache_key=cache_key, symbol=_FUSED_CACHE_SYMBOL, options="--enable-tvm-ffi")
+    return compile_cached(op, *fake_args, cache_key=cache_key, symbol=_FUSED_CACHE_SYMBOL, options=_compile_options(arch))
 
 
 def compile_fused_adamw_weight_2d(
@@ -1264,7 +1271,7 @@ def compile_fused_adamw_weight_2d(
         spec = (cache_key, op, fake_args)
         _SPEC_CACHE[spec_key] = spec
     cache_key, op, fake_args = spec
-    return compile_cached(op, *fake_args, cache_key=cache_key, symbol=_FUSED_CACHE_SYMBOL, options="--enable-tvm-ffi")
+    return compile_cached(op, *fake_args, cache_key=cache_key, symbol=_FUSED_CACHE_SYMBOL, options=_compile_options(arch))
 
 
 def compile_swiglu_nvfp4(
@@ -1322,7 +1329,7 @@ def compile_swiglu_nvfp4(
         spec = (cache_key, op, fake_args)
         _SPEC_CACHE[spec_key] = spec
     cache_key, op, fake_args = spec
-    return compile_cached(op, *fake_args, cache_key=cache_key, symbol=_FUSED_CACHE_SYMBOL, options="--enable-tvm-ffi")
+    return compile_cached(op, *fake_args, cache_key=cache_key, symbol=_FUSED_CACHE_SYMBOL, options=_compile_options(arch))
 
 
 def compile_swiglu_bwd_nvfp4(
@@ -1399,4 +1406,4 @@ def compile_swiglu_bwd_nvfp4(
         spec = (cache_key, op, fake_args)
         _SPEC_CACHE[spec_key] = spec
     cache_key, op, fake_args = spec
-    return compile_cached(op, *fake_args, cache_key=cache_key, symbol=_FUSED_CACHE_SYMBOL, options="--enable-tvm-ffi")
+    return compile_cached(op, *fake_args, cache_key=cache_key, symbol=_FUSED_CACHE_SYMBOL, options=_compile_options(arch))

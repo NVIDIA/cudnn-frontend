@@ -285,6 +285,7 @@ def rmsnorm_rht_nvfp4_quantize_forward(
                 off_u32,
                 min(4096, m),
             )
+            record_streams((input_tensor, weight, residual, enc), stream, device)
             fn(*args) if use_env else fn(*args, custream)
             out_fields: dict[str, Any] = {
                 "packed_tensor": _view_packed_from_i64(packed_i64, (m, k // 2)),
@@ -346,6 +347,7 @@ def rmsnorm_rht_nvfp4_quantize_forward(
             (m + 63) // 64,
             tile_gy,
         )
+        record_streams((input_tensor, weight, residual, enc), stream, device)
         fn(*args) if use_env else fn(*args, custream)
 
     out_fields = {
@@ -457,6 +459,7 @@ def swiglu_nvfp4_quantize_forward(
             m_groups,
             gy,
         )
+        record_streams((gate_up, enc), stream, device)
         fn(*args) if use_env else fn(*args, custream)
 
     out_fields: dict[str, Any] = {
@@ -575,6 +578,7 @@ def swiglu_nvfp4_quantize_backward(
             m_groups,
             gy,
         )
+        record_streams((gate_up, grad_act, enc), stream, device)
         fn(*args) if use_env else fn(*args, custream)
 
     out_fields: dict[str, Any] = {
@@ -854,6 +858,22 @@ def nvfp4_adamw_step_forward(
             gx,
             gy,
             e,
+        )
+        record_streams(
+            (
+                weight,
+                grad,
+                exp_avg,
+                exp_avg_sq,
+                enc,
+                out_w_packed,
+                out_w_scales,
+                out_wt_packed if return_transpose else None,
+                out_wt_scales if return_transpose else None,
+                out_amax if collect_amax else None,
+            ),
+            stream,
+            device,
         )
         fn(*args) if use_env else fn(*args, custream)
 
