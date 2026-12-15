@@ -556,6 +556,12 @@ def test_nvfp4_fused_ops_input_validation():
         cudnn.ops.nvfp4_adamw_step_forward(wf, gf, mf, neg_w, enc)
     with pytest.raises(ValueError, match="lazy-negative"):
         cudnn.ops.nvfp4_adamw_step_forward(wf, gf, mf, vf, enc, out_amax=neg_amax)
+    neg_w_sf = torch._neg_view(torch.ones((128, 4), device="cuda", dtype=torch.float8_e4m3fn))
+    assert neg_w_sf.is_neg() and neg_w_sf.is_contiguous()
+    with pytest.raises(ValueError, match="lazy-negative"):
+        cudnn.ops.nvfp4_adamw_step_forward(wf, gf, mf, vf, enc, out_w_scales=neg_w_sf)
+    with pytest.raises(ValueError, match="lazy-negative"):
+        cudnn.ops.nvfp4_adamw_step_forward(wf, gf, mf, vf, enc, out_wt_scales=neg_w_sf)
 
     w_a, m_a, v_a = wf.clone(), mf.clone(), vf.clone()
     w_b, m_b, v_b = wf.clone(), mf.clone(), vf.clone()
@@ -565,15 +571,24 @@ def test_nvfp4_fused_ops_input_validation():
     assert torch.equal(out_a["packed_tensor"].view(torch.uint8), out_b["packed_tensor"].view(torch.uint8))
     assert torch.equal(out_a["scale_tensor"].view(torch.uint8), out_b["scale_tensor"].view(torch.uint8))
 
+    # Explicit-stream materialization of lazy-negative inputs must happen inside the requested stream (Rule 5)
     x_neg = torch._neg_view(torch.randn((32, 32), device="cuda", dtype=torch.float32))
     rw_neg = torch._neg_view(torch.ones((32,), device="cuda", dtype=torch.float32))
-    assert x_neg.is_neg() and x_neg.is_contiguous() and rw_neg.is_neg() and rw_neg.is_contiguous()
-    r_a = cudnn.ops.rmsnorm_rht_nvfp4_quantize_forward(x_neg, rw_neg, rht=False)
-    r_b = cudnn.ops.rmsnorm_rht_nvfp4_quantize_forward(x_neg.clone(), rw_neg.clone(), rht=False)
+    ga_neg = torch._neg_view(torch.randn((32, 16), device="cuda", dtype=torch.float32))
+    x_mat, rw_mat, ga_mat = x_neg.clone(), rw_neg.clone(), ga_neg.clone()
+    assert x_neg.is_neg() and x_neg.is_contiguous() and rw_neg.is_neg() and rw_neg.is_contiguous() and ga_neg.is_neg()
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    r_a = cudnn.ops.rmsnorm_rht_nvfp4_quantize_forward(x_neg, rw_neg, rht=False, stream=s)
+    r_b = cudnn.ops.rmsnorm_rht_nvfp4_quantize_forward(x_mat, rw_mat, rht=False, stream=s)
+    s_a = cudnn.ops.swiglu_nvfp4_quantize_forward(x_neg, stream=s)
+    s_b = cudnn.ops.swiglu_nvfp4_quantize_forward(x_mat, stream=s)
+    sb_a = cudnn.ops.swiglu_nvfp4_quantize_backward(x_neg, ga_neg, stochastic_rounding=False, stream=s)
+    sb_b = cudnn.ops.swiglu_nvfp4_quantize_backward(x_mat, ga_mat, stochastic_rounding=False, stream=s)
+    s.synchronize()
     assert torch.equal(r_a["packed_tensor"].view(torch.uint8), r_b["packed_tensor"].view(torch.uint8))
-    s_a = cudnn.ops.swiglu_nvfp4_quantize_forward(x_neg)
-    s_b = cudnn.ops.swiglu_nvfp4_quantize_forward(x_neg.clone())
     assert torch.equal(s_a["packed_tensor"].view(torch.uint8), s_b["packed_tensor"].view(torch.uint8))
+    assert torch.equal(sb_a["packed_tensor"].view(torch.uint8), sb_b["packed_tensor"].view(torch.uint8))
 
 
 def test_nvfp4_fused_ops_sm107_and_dsl_decline(monkeypatch):

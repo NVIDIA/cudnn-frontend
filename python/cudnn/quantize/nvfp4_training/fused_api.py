@@ -97,7 +97,6 @@ def _validate_cuda_2d(tensor, *, name: str, torch, device=None, dtype=None):
         raise ValueError(f"{name} must be C-contiguous")
     if tensor.data_ptr() % 16 != 0:
         raise ValueError(f"{name} pointer must be 16-byte aligned; got 0x{tensor.data_ptr():x}")
-    return tensor.resolve_neg()
 
 
 def _validate_out_packed(buf, *, name: str, expected_shape: tuple[int, ...], device, torch):
@@ -154,6 +153,8 @@ def _validate_out_scales(buf, *, name: str, expected_shape: tuple[int, ...], dev
         raise ValueError(f"{name} must have shape {expected_shape}; got {tuple(buf.shape)}")
     if not buf.is_contiguous():
         raise ValueError(f"{name} must be C-contiguous")
+    if buf.is_neg():
+        raise ValueError(f"{name} must not be a lazy-negative view")
     flat = buf.view(torch.float8_e4m3fn).view(-1)
     if needs_pad_zero:
         flat.zero_()
@@ -186,7 +187,7 @@ def rmsnorm_rht_nvfp4_quantize_forward(
     the caller passes ``encode_scale`` derived from the previous step's amax).
     """
     torch = _torch()
-    input_tensor = _validate_cuda_2d(input_tensor, name="input_tensor", torch=torch)
+    _validate_cuda_2d(input_tensor, name="input_tensor", torch=torch)
     device = input_tensor.device
     m, k = input_tensor.shape
     if m <= 0 or k <= 0 or k % 16 != 0:
@@ -198,11 +199,10 @@ def rmsnorm_rht_nvfp4_quantize_forward(
         raise ValueError(f"weight must be a {input_tensor.dtype} tensor on {device}")
     if weight.shape != (k,) or not weight.is_contiguous() or weight.data_ptr() % 16 != 0:
         raise ValueError(f"weight must be contiguous 16-byte-aligned shape ({k},); got {tuple(weight.shape)}")
-    weight = weight.resolve_neg()
 
     has_residual = residual is not None
     if has_residual:
-        residual = _validate_cuda_2d(residual, name="residual", torch=torch, device=device, dtype=input_tensor.dtype)
+        _validate_cuda_2d(residual, name="residual", torch=torch, device=device, dtype=input_tensor.dtype)
         if residual.shape != input_tensor.shape:
             raise ValueError(f"residual must match input shape {tuple(input_tensor.shape)}; got {tuple(residual.shape)}")
 
@@ -222,6 +222,10 @@ def rmsnorm_rht_nvfp4_quantize_forward(
     km = _fused_kernels()
 
     with device_context(device), stream_context(stream, device):
+        input_tensor = input_tensor.resolve_neg()
+        weight = weight.resolve_neg()
+        if has_residual:
+            residual = residual.resolve_neg()
         enc = torch.ones((1,), dtype=torch.float32, device=device) if encode_scale is None else _validate_encode_scale(encode_scale, device).resolve_neg()
         dec = enc.reciprocal()
         packed_i64 = torch.empty((m * k_groups,), device=device, dtype=torch.int64)
@@ -356,7 +360,7 @@ def swiglu_nvfp4_quantize_forward(
     (or pass a caller-supplied ``encode_scale`` for delayed scaling).
     """
     torch = _torch()
-    gate_up = _validate_cuda_2d(gate_up, name="gate_up", torch=torch)
+    _validate_cuda_2d(gate_up, name="gate_up", torch=torch)
     m, two_i = gate_up.shape
     if m <= 0 or two_i <= 0 or two_i % 32 != 0:
         raise ValueError(f"swiglu_nvfp4_quantize_forward requires M > 0 and 2I > 0 divisible by 32; got {(m, two_i)}")
@@ -393,6 +397,7 @@ def swiglu_nvfp4_quantize_forward(
     km = _fused_kernels()
 
     with device_context(device), stream_context(stream, device):
+        gate_up = gate_up.resolve_neg()
         enc = torch.ones((1,), dtype=torch.float32, device=device) if encode_scale is None else _validate_encode_scale(encode_scale, device).resolve_neg()
         dec = enc.reciprocal()
         row_i64 = torch.empty((m * i_groups,), device=device, dtype=torch.int64)
@@ -459,12 +464,12 @@ def swiglu_nvfp4_quantize_backward(
 ) -> TupleDict:
     """Fused SM100+ SwiGLU backward ``([M, 2I], [M, I]) -> dGU [M, 2I]`` directly into NVFP4 with SR & RHT."""
     torch = _torch()
-    gate_up = _validate_cuda_2d(gate_up, name="gate_up", torch=torch)
+    _validate_cuda_2d(gate_up, name="gate_up", torch=torch)
     m, two_i = gate_up.shape
     if m <= 0 or two_i <= 0 or two_i % 32 != 0:
         raise ValueError(f"swiglu_nvfp4_quantize_backward requires M > 0 and 2I > 0 divisible by 32; got {(m, two_i)}")
     inner = two_i // 2
-    grad_act = _validate_cuda_2d(grad_act, name="grad_act", torch=torch, device=gate_up.device, dtype=gate_up.dtype)
+    _validate_cuda_2d(grad_act, name="grad_act", torch=torch, device=gate_up.device, dtype=gate_up.dtype)
     if grad_act.shape != (m, inner):
         raise ValueError(f"grad_act must have shape ({m}, {inner}); got {tuple(grad_act.shape)}")
     if clamp_limit is not None and float(clamp_limit) <= 0.0:
@@ -501,6 +506,8 @@ def swiglu_nvfp4_quantize_backward(
     km = _fused_kernels()
 
     with device_context(device), stream_context(stream, device):
+        gate_up = gate_up.resolve_neg()
+        grad_act = grad_act.resolve_neg()
         enc = torch.ones((1,), dtype=torch.float32, device=device) if encode_scale is None else _validate_encode_scale(encode_scale, device).resolve_neg()
         dec = enc.reciprocal()
         row_i64 = torch.empty((m * dgu_groups,), device=device, dtype=torch.int64)
