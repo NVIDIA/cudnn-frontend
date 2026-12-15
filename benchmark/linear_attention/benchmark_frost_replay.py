@@ -79,7 +79,8 @@ MAMBA_CASES = {
     "mamba2-backward-fp16": MambaCase(4, 2048, 64, 8, -1.0, backward=True, dtype=torch.float16),
 }
 GDN_INVERSE_CASES = {"gdn-inverse-4096": False, "gdn-inverse-4096-dense": True}
-RISK_CASES = tuple(case for case in (*MAMBA_CASES, *KDA_CASES, *GDN2_CASES, *GDN_INVERSE_CASES) if case not in CASES)
+MAMBA_SUMMARY_BWD_CASES = {f"mamba2-adjoint-summary-{length}": length for length in (513, 1537)}
+RISK_CASES = tuple(case for case in (*MAMBA_CASES, *MAMBA_SUMMARY_BWD_CASES, *KDA_CASES, *GDN2_CASES, *GDN_INVERSE_CASES) if case not in CASES)
 ALL_CASES = (*CASES, *RISK_CASES)
 
 
@@ -230,6 +231,29 @@ def case_inputs(case, seed=SEED):
                 **dense_options,
             )
             return dict(tinv=tinv)
+
+        return inputs, run
+
+    if case in MAMBA_SUMMARY_BWD_CASES:
+        from cudnn.linear_attention.ops.mamba2 import mamba2_summary_bwd
+
+        batch, heads, groups = 4, 18, 2
+        length = MAMBA_SUMMARY_BWD_CASES[case]
+        tokens = batch * length
+        rng = torch.Generator(device="cuda").manual_seed(seed)
+
+        def sample(shape):
+            return torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=rng) / 8
+
+        q = sample((tokens, groups, 128))
+        dy = sample((tokens, heads, 64))
+        a = -torch.ones(heads, device="cuda", dtype=torch.float32)
+        dt = torch.rand((tokens, heads), device="cuda", dtype=torch.float32, generator=rng) * 3 - 5
+        seed_state = sample((batch, heads, 64, 128)).float()
+        inputs = dict(dy=dy, dt=dt, A=a, C=q, cu_seqlens=offsets(batch, length), d_final_state=seed_state)
+
+        def run():
+            return dict(d_initial_state=mamba2_summary_bwd(**inputs, plan_name="mamba2_summary_frost"))
 
         return inputs, run
 
