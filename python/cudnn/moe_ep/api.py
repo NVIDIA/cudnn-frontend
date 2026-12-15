@@ -1204,16 +1204,18 @@ class MoeEp:
 
         ``device`` defaults to the current CUDA device. No weights are retained.
         Stable symmetric input and final-output buffers are available through
-        :meth:`training_symmetric_buffers` (for ``MoeFormat.NVFP4``, only ``output``
-        is exposed as a symmetric buffer).
+        :meth:`training_symmetric_buffers` (for ``MoeFormat.NVFP4``, ``output``,
+        ``grad_activation``, ``backward_input``, and ``dprob`` are exposed as
+        symmetric buffers).
 
         For ``MoeFormat.MXFP8``, set ``enable_combine_wgrad=True`` on every EP rank
         to prepare the fused backward entry on Rubin. For ``MoeFormat.NVFP4``,
-        ``nvfp4_fused_forward=True`` and ``fc1_weight_layout=GATE_THEN_UP`` are
-        required on an SM100-family GPU (``enable_combine_wgrad=True`` raises
-        ``ValueError``), and NVFP4 environment overrides are validated symmetrically
-        across ranks during preflight. The prepared mode is fixed for the lifetime
-        of the training instance.
+        ``fc1_weight_layout=GATE_THEN_UP`` is required on an SM100-family GPU
+        (``enable_combine_wgrad=True`` raises ``ValueError``), supporting both the
+        fused MegaMoE forward path (``nvfp4_fused_forward=True``) and the unfused
+        path (``nvfp4_fused_forward=False``); NVFP4 environment overrides are
+        validated symmetrically across ranks during preflight. The prepared mode is
+        fixed for the lifetime of the training instance.
 
         All training work for this instance must execute sequentially on one
         CUDA stream. This contract is documented but not checked at runtime.

@@ -996,7 +996,7 @@ def test_nvfp4_megamoe_inline_wgrad_minimal_out_bitwise_parity(recompute_fc1):
             (dw1_ref, dw1_def),
             (dw2_ref, dw2_def),
         ):
-            torch.testing.assert_close(a, b, atol=0, rtol=0)
+            assert torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
 
         # Also verify CUDA Graph capture + replay with minimal out
         dw1_cg = torch.empty_like(dw1_ref)
@@ -1022,10 +1022,10 @@ def test_nvfp4_megamoe_inline_wgrad_minimal_out_bitwise_parity(recompute_fc1):
             dw2_cg.zero_()
             graph.replay()
             torch.cuda.synchronize()
-            torch.testing.assert_close(dx_cg, dx_def, atol=0, rtol=0)
-            torch.testing.assert_close(dp_cg, dp_def, atol=0, rtol=0)
-            torch.testing.assert_close(dw1_cg, dw1_def, atol=0, rtol=0)
-            torch.testing.assert_close(dw2_cg, dw2_def, atol=0, rtol=0)
+            assert torch.equal(dx_cg.contiguous().view(torch.uint8), dx_def.contiguous().view(torch.uint8))
+            assert torch.equal(dp_cg.contiguous().view(torch.uint8), dp_def.contiguous().view(torch.uint8))
+            assert torch.equal(dw1_cg.contiguous().view(torch.uint8), dw1_def.contiguous().view(torch.uint8))
+            assert torch.equal(dw2_cg.contiguous().view(torch.uint8), dw2_def.contiguous().view(torch.uint8))
         finally:
             graph.reset()
 
@@ -1061,10 +1061,10 @@ def test_nvfp4_megamoe_inline_wgrad_minimal_out_bitwise_parity(recompute_fc1):
         )
         assert ops_sm is None
         torch.cuda.synchronize()
-        torch.testing.assert_close(dx_sm, dx_sf, atol=0, rtol=0)
-        torch.testing.assert_close(dp_sm, dp_sf, atol=0, rtol=0)
-        torch.testing.assert_close(dw1_sm, dw1_sf, atol=0, rtol=0)
-        torch.testing.assert_close(dw2_sm, dw2_sf, atol=0, rtol=0)
+        assert torch.equal(dx_sm.contiguous().view(torch.uint8), dx_sf.contiguous().view(torch.uint8))
+        assert torch.equal(dp_sm.contiguous().view(torch.uint8), dp_sf.contiguous().view(torch.uint8))
+        assert torch.equal(dw1_sm.contiguous().view(torch.uint8), dw1_sf.contiguous().view(torch.uint8))
+        assert torch.equal(dw2_sm.contiguous().view(torch.uint8), dw2_sf.contiguous().view(torch.uint8))
 
 
 def test_nvfp4_megamoe_bf16_dx_return_and_zero_atomic_local_reduce():

@@ -320,6 +320,8 @@ class Nvfp4Training:
         if self.bounded_groups:
             self.routes = WindowRoutes(self.read_window)
         self.dgrad_divisors = torch.ones(2, dtype=torch.float32, device=device)
+        self._div_ok = torch.empty((), dtype=torch.bool, device=device)
+        self._div_pos = torch.empty((), dtype=torch.bool, device=device)
         self.remaining_tiles = torch.empty_like(self.live_tiles)
         self.more_tiles = torch.empty((), dtype=torch.bool, device=device)
         # Eager uses the same device-side route count without a D2H read. The
@@ -763,10 +765,18 @@ class Nvfp4Training:
         self.write_window.bind(exec_out)
         if w1_norm_t:
             torch.mul(weights.w1_norm.reshape(()), self.path.dgu_norm, out=self.dgrad_divisors[0])
+            torch.gt(self.dgrad_divisors[0], 0.0, out=self._div_ok)
+            torch.le(self.dgrad_divisors[0], 3.4028234663852886e38, out=self._div_pos)
+            self._div_ok.logical_and_(self._div_pos)
+            torch._assert_async(self._div_ok, "NVFP4 w1_norm * dgu_norm must be finite positive FP32")
         else:
             self.dgrad_divisors[0].fill_(divisor1)
         if w2_norm_t:
             torch.mul(weights.w2_norm.reshape(()), self.path.dy_norm, out=self.dgrad_divisors[1])
+            torch.gt(self.dgrad_divisors[1], 0.0, out=self._div_ok)
+            torch.le(self.dgrad_divisors[1], 3.4028234663852886e38, out=self._div_pos)
+            self._div_ok.logical_and_(self._div_pos)
+            torch._assert_async(self._div_ok, "NVFP4 w2_norm * dy_norm must be finite positive FP32")
         else:
             self.dgrad_divisors[1].fill_(divisor2)
         if capturing:
