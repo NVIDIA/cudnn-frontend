@@ -14,7 +14,8 @@ import torch
 from cudnn import cpp_launcher
 from cudnn.frost.device import current_device, multiprocessor_count
 from cudnn.linear_attention.frost import engine
-from cudnn.linear_attention.frost.common import split_k
+from cudnn.linear_attention.frost.common import piece_chain, split_k
+from cudnn.linear_attention.frost.common.tail import choose_tail
 from linear_attention.test_la import (
     FWD_TOL,
     STATE_TOL,
@@ -35,7 +36,7 @@ UNWRITTEN = -(1 << 30)  # what a device case leaves in the prologue's tables in 
 
 class Family(NamedTuple):
     """One prefill family: its kernel and forward-host modules, the host's compile cache and run function, its chunk size,
-    the sequence length of the device cell (see ``cell_sequences``) and the extra ``build_cfg`` flags of its level build."""
+    the longest sequence length of the device cell (see ``cell``) and the extra ``build_cfg`` flags of its level build."""
 
     prefill: str
     host: str
@@ -128,16 +129,26 @@ def facts(variant, sequences, chunks, heads=48, heads_key=48, sms=152, **changes
     return engine.LevelFacts(**dict(base, **changes))
 
 
-def cell_sequences(variant, sms):
-    """The device cell's sequence count: the fewest sequences, from 4, of ``cell_tokens`` tokens on 48 heads that the
-    admission takes on a part of ``sms`` SMs.  A fixed count is under one wave on a part with more SMs than its tiles,
-    which the admission refuses for its shape."""
+def cell(variant, sms):
+    """The device cell ``(sequences, tokens)`` on 48 heads for a part of ``sms`` SMs: the fewest sequences from 4, then the
+    most tokens from ``cell_tokens`` down to half of it, that the admission takes with the plan around it uncut -- no
+    length-rule chain under ``batch_invariant``, no chain group, and admitted against the chain tail too.  A fixed cell is
+    under one wave on a part with more SMs than its tiles, which the admission refuses for its shape."""
     prefill, _ = modules(variant)
     family = FAMILIES[variant]
-    chunks = family.cell_tokens * family.expand // family.b_t
-    admitted = [n for n in range(4, 17) if engine.level_plan_refusal(prefill, facts(variant, n, chunks, sms=sms)) is None]
-    assert admitted, f"no {variant} cell of 4 to 16 sequences is admitted on {sms} SMs"
-    return admitted[0]
+    dim_v = 64 if variant == "mamba2" else 128
+    for sequences in range(4, 17):
+        for tokens in range(family.cell_tokens, family.cell_tokens // 2 - 1, -family.b_t):
+            rows, chunks = sequences * tokens, tokens * family.expand // family.b_t
+            shape = dict(heads_out=48, num_sm=sms, total_tokens=rows)
+            run = dict(shape, num_seqs=sequences, b_t=family.b_t, cadence_tokens=0, expand_num=family.expand)
+            if piece_chain.choose_pieces(**run, batch_invariant=True)[0] or piece_chain.ragged_pieces(**shape):
+                continue
+            tail = choose_tail(**run, dim_v=dim_v)
+            tail_pieces = tail.pieces if tail is not None and not tail.dv_split else 0
+            if engine.level_plan_refusal(prefill, facts(variant, sequences, chunks, sms=sms, tail_pieces=tail_pieces)) is None:
+                return sequences, tokens
+    pytest.fail(f"no {variant} cell of 4 to 16 sequences is admitted on {sms} SMs")
 
 
 ADMITTED = {
@@ -279,8 +290,7 @@ def in_place(backend, case, packed, **kw):
 @pytest.mark.L0
 @pytest.mark.parametrize("frost", list(FAMILIES), indirect=True)
 def test_levelled_plan_keeps_the_uncut_plans_bytes(frost, request):
-    """The family's cell in place (``cell_sequences`` sequences on 48 heads: a partial last wave the cost model admits on
-    this part).  The levelled build is made and the prologue writes the levelled table -- both tables as the host form has them
+    """The family's cell in place (``cell``: a partial last wave the cost model admits on this part).  The levelled build is made and the prologue writes the levelled table -- both tables as the host form has them
     -- every level word a row sets reads the lanes of compute group 1 behind the launch in the first bank, any other bank
     (the exact launch of a steep pair) is untouched, and output and final state are bitwise the uncut plan's (the two-buffer
     call under ``batch_invariant``, which refuses the levelled table and the tail) and agree with the fp64 reference."""
@@ -288,8 +298,9 @@ def test_levelled_plan_keeps_the_uncut_plans_bytes(frost, request):
     variant = request.node.callspec.params["frost"]
     family = FAMILIES[variant]
     sms = multiprocessor_count(current_device())
-    chunks = family.cell_tokens * family.expand // family.b_t
-    case = make_case(variant, torch.bfloat16, seq_lens=[family.cell_tokens] * cell_sequences(variant, sms), H=48, lo=0.9)
+    sequences, tokens = cell(variant, sms)
+    chunks = tokens * family.expand // family.b_t
+    case = make_case(variant, torch.bfloat16, seq_lens=[tokens] * sequences, H=48, lo=0.9)
     packed = random_state(case)
     o_off, fs_off = run_fwd(backend, case, initial_state=packed.clone(), output_final_state=True, batch_invariant=True)
     torch.cuda.synchronize()
@@ -322,8 +333,8 @@ def test_uneven_chunk_counts_take_the_uncut_table(frost, request):
     backend, built, regions = frost
     variant = request.node.callspec.params["frost"]
     family = FAMILIES[variant]
-    tokens = family.cell_tokens
-    lengths = [tokens + 1, tokens - 1] + [tokens] * (cell_sequences(variant, multiprocessor_count(current_device())) - 2)
+    sequences, tokens = cell(variant, multiprocessor_count(current_device()))
+    lengths = [tokens + 1, tokens - 1] + [tokens] * (sequences - 2)
     case = make_case(variant, torch.bfloat16, seq_lens=lengths, H=48, lo=0.9)
     packed = random_state(case)
     o_off, fs_off = run_fwd(backend, case, initial_state=packed.clone(), output_final_state=True, batch_invariant=True)
@@ -360,9 +371,8 @@ def test_two_state_buffers_run_the_uncut_build(frost, request):
     uncut build's bytes."""
     backend, built, regions = frost
     variant = request.node.callspec.params["frost"]
-    family = FAMILIES[variant]
-    sequences = cell_sequences(variant, multiprocessor_count(current_device()))
-    case = make_case(variant, torch.bfloat16, seq_lens=[family.cell_tokens] * sequences, H=48, lo=0.9)
+    sequences, tokens = cell(variant, multiprocessor_count(current_device()))
+    case = make_case(variant, torch.bfloat16, seq_lens=[tokens] * sequences, H=48, lo=0.9)
     packed = random_state(case)
 
     def forward(two_buffers):
