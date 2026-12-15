@@ -33,6 +33,8 @@ def test_cli_target_reference_and_gradient_parity(real_heads, deterministic, wit
     indices = torch.arange(topk, device="cuda", dtype=torch.int32).expand(rows, -1).clone()
     lengths = torch.tensor([topk, 131, 1, 0], dtype=torch.int32, device="cuda")
     indices.masked_fill_(torch.arange(topk, device="cuda") >= lengths[:, None], -1)
+    indices[0, 5] = 2**30
+    indices[1, 70] = kv_rows
     out, lse = ref_sparse_attention_forward(q, kv, sink, indices, topk_length=lengths, softmax_scale=scale)
     out = out[..., :512].contiguous()
     lse[:, real_heads:] = float("inf")
@@ -47,11 +49,11 @@ def test_cli_target_reference_and_gradient_parity(real_heads, deterministic, wit
         return_cli_target=True,
         cli_target_head_count=real_heads,
     )
-    safe_indices = indices.clamp_min(0).long()
+    safe_indices = indices.clamp(0, kv_rows - 1).long()
     scores = torch.einsum("qhd,qkd->qhk", q[:, :real_heads].float(), kv[safe_indices].float()) * scale
     normalizer = torch.logaddexp(lse[:, :real_heads], sink[None, :real_heads])
     probabilities = torch.exp(scores - normalizer[..., None])
-    probabilities.masked_fill_(indices[:, None] < 0, 0)
+    probabilities.masked_fill_(((indices < 0) | (indices >= kv_rows))[:, None], 0)
     expected = probabilities.mean(1)
     torch.testing.assert_close(result["cli_target"], expected, atol=2e-4, rtol=2e-2)
     for name in ("dq", "dkv", "d_sink"):
