@@ -271,6 +271,7 @@ class TestR0ReferenceOracle:
         assert "reference_math" not in adapter, "te_adapter must not use the oracle to fabricate expected values"
         assert not hasattr(rm, "merge_te_fidelity")
 
+    @pytest.mark.host_only(80)
     @pytest.mark.L0
     def test_analytic_merge_is_not_the_expected_for_r1(self) -> None:
         """Guard the plan's rule: the logsumexp formula is a cross-check only."""
@@ -524,6 +525,7 @@ class TestR1TeFidelity:
         assert torch.isneginf(reference.lse).all()
         assert torch.equal(reference.out, torch.zeros_like(reference.out))
 
+    @pytest.mark.host_only(80)
     @pytest.mark.L0
     def test_te_helpers_are_transcribed_not_simplified(self) -> None:
         """The LSE correction must be the max/log1p form, not ``logaddexp`` or a
@@ -743,6 +745,7 @@ def _lane_source() -> str:
     return pathlib.Path(_HERE, "cp_numerics", "actual_attention.py").read_text()
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.L0
 def test_r2_lane_uses_te_supported_mask_types() -> None:
     """The lane must not ask TE for the ``arbitrary`` mask type.
@@ -761,6 +764,7 @@ def test_r2_lane_uses_te_supported_mask_types() -> None:
     assert "mask = drop.view(" not in source, "the lane expresses the mask through the mask type, not a built mask"
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.L0
 def test_r2_lane_records_and_requires_the_fused_backend() -> None:
     """A passing number is not evidence of WHICH kernel produced it.
@@ -785,6 +789,7 @@ def test_r2_lane_records_and_requires_the_fused_backend() -> None:
     assert "str(flash_backend)" in source and "int(flash_backend)" not in source
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.L0
 def test_r2_lane_keeps_the_fixture_row_axis() -> None:
     """Each partial covers the FULL local query axis of its step.
@@ -799,6 +804,7 @@ def test_r2_lane_keeps_the_fixture_row_axis() -> None:
     assert "q_rows_kept" not in source
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.L0
 def test_r2_lane_is_syntactically_importable_without_a_gpu() -> None:
     """The module must parse and expose its entry point even on a CPU-only box."""

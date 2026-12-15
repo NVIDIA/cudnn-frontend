@@ -17,6 +17,7 @@ from cudnn.sdpa.bwd.kernels.sm100.d128_mxfp8.common import _G
 from cudnn.sdpa.bwd.kernels.sm100.d128_mxfp8.prep import prep_kernel
 from cudnn.sdpa.bwd.kernels.sm100.d128_mxfp8.dkdv import dkdv_kernel
 from cudnn.sdpa.bwd.kernels.sm100.d128_mxfp8.dq import dq_kernel
+from cudnn.frost.pdl import graph_pdl_default
 
 
 def _rows_map(addr, dtype, itemsize, box_x, l2, heads, g):
@@ -56,10 +57,10 @@ def chain_host(q: Int64, k: Int64, v: Int64, o: Int64, do: Int64, stats: Int64, 
     tdq = _rows_map(dq, cutlass.BFloat16, 2, 64, tmap.TensorMapL2Promotion.none, g.nhq, g)
     dkdv_kernel(tq, tdo, tdot, tqt, tdk, tdv, k, v, sf_q, sf_do, sf_do_t, sf_q_t, sf_k, sf_v, ws + Int64(4 * rows), ws + Int64(8 * rows),
                 amax_dk, amax_dv, g, ks, cl).launch(grid=(kv_grid, 1, 1), block=(_G.A_NTHREADS, 1, 1), cluster=(cl, 1, 1), smem=_G.SMEM_A,
-                                                    stream=stream, use_pdl=True)  # fmt: skip
+                                                    stream=stream, use_pdl=graph_pdl_default())  # fmt: skip
     lse = ws + Int64(12 * rows) if cutlass.const_expr(g.tail) else stats
     dq_kernel(tk, tv, tkt, tq, tdo, tdq, sf_q, sf_do, sf_k, sf_v, sf_k_t, lse, ws, ws + Int64(16 * rows), amax_dq, g, Int32(0)).launch(
-        grid=(dq_clusters * 2, 1, 1), block=(_G.P_NTHREADS, 1, 1), cluster=(2, 1, 1), smem=_G.SMEM_P, stream=stream, use_pdl=True
+        grid=(dq_clusters * 2, 1, 1), block=(_G.P_NTHREADS, 1, 1), cluster=(2, 1, 1), smem=_G.SMEM_P, stream=stream, use_pdl=graph_pdl_default()
     )
 
 

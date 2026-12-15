@@ -106,11 +106,36 @@ def test_rectangular_backward_replay_and_rebind(monkeypatch, dt, sq, sk, hk, cau
         (256, 192, 257, 385, 1, True, False, None, True),
         (224, 192, 257, 385, 2, True, True, None, False),
         (200, 192, 256, 512, 4, False, False, 128, False),
+        (128, 128, 257, 385, 2, True, False, None, False),
+        (96, 96, 256, 512, 4, False, False, None, False),
+        (64, 64, 257, 385, 1, True, True, None, False),
+        (32, 32, 512, 512, 2, True, False, None, True),
+        (8, 8, 257, 513, 4, True, False, 128, False),
+        (160, 160, 257, 385, 2, True, False, None, True),
+        (128, 96, 256, 512, 4, False, False, None, False),
+        (64, 32, 257, 385, 1, True, False, None, False),
     ],
-    ids=["d192-dense", "d192-gqa-br", "d192-mqa-window", "d192-det", "d256x192-dense", "d256x192-mqa-det", "d224x192-gqa-br", "d200x192-window"],
+    ids=[
+        "d192-dense",
+        "d192-gqa-br",
+        "d192-mqa-window",
+        "d192-det",
+        "d256x192-dense",
+        "d256x192-mqa-det",
+        "d224x192-gqa-br",
+        "d200x192-window",
+        "d128-gqa",
+        "d96-dense",
+        "d64-mqa-br",
+        "d32-gqa-det",
+        "d8-window",
+        "d160-gqa-det",
+        "d128x96-dense",
+        "d64x32-mqa",
+    ],
 )
 def test_head_pair_envelope_replay_and_rebind(monkeypatch, dt, d, dv, sq, sk, hk, causal, br, left, deterministic):
-    """Dense head pairs under (256, 256) with D_V in {192, 256} run the (256, 256) body over real-width tensor maps."""
+    """Dense head pairs under (256, 256) run the (256, 256) body over real-width tensor maps."""
     check_backward_replay_and_rebind(monkeypatch, dt, sq, sk, hk, causal, br, left, None, d=d, dv=dv, deterministic=deterministic)
 
 
@@ -261,15 +286,22 @@ def check_backward_replay_and_rebind(
     [
         (192, 128, False, True),
         (192, 128, True, True),
-        (128, 128, False, False),
+        (128, 128, False, True),
+        (128, 128, True, True),
         (192, 192, False, True),
-        (192, 192, True, False),
+        (192, 192, True, True),
         (256, 192, False, True),
         (224, 192, False, True),
-        (160, 160, False, False),
-        (256, 160, False, False),
-        (192, 136, False, False),
-        (256, 128, False, False),
+        (160, 160, False, True),
+        (256, 160, False, True),
+        (192, 136, False, True),
+        (256, 128, False, True),
+        (64, 64, False, True),
+        (64, 64, True, True),
+        (8, 8, False, True),
+        (64, 32, False, True),
+        (64, 128, False, False),
+        (60, 60, False, False),
         (264, 264, False, False),
         (256, 256, False, True),
     ],
@@ -279,6 +311,34 @@ def test_exact_head_pair_admission(monkeypatch, d, dv, thd, served):
 
     reason = _decline_reason(monkeypatch, d=d, d_v=dv, thd=thd)
     assert (reason is None) == served, reason
+
+
+@pytest.mark.parametrize(
+    "d,h_kv,dtype,native_first",
+    [
+        (64, 2, "BFLOAT16", True),
+        (128, 2, "HALF", True),
+        (128, 1, "BFLOAT16", True),
+        (128, 1, "HALF", False),
+        (64, 1, "BFLOAT16", False),
+        (96, 2, "BFLOAT16", False),
+    ],
+    ids=["d64-mha", "d128-mha-fp16", "d128-mqa-bf16", "d128-mqa-fp16", "d64-mqa", "d96-mha"],
+)
+def test_envelope_pair_lists_after_the_rows_native_to_it(monkeypatch, d, h_kv, dtype, native_first):
+    """The (256, 256) body serves a smaller dense pair last: the rows native to that pair, when one accepts the graph,
+    stay ahead of it."""
+    import cudnn
+    from cudnn.sdpa.bwd import engines, heuristics
+    from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
+
+    monkeypatch.setattr(engines, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.0")))
+    facts = SdpaGraphFacts(is_backward=True, b=2, h_q=2, h_kv=h_kv, s_q=256, s_kv=256, d_qk=d, d_v=d, dtype=getattr(cudnn.data_type, dtype), device_cc=(10, 0))
+    offered = {spec.name: 20_000 + i for i, spec in enumerate(engines.ENGINE_SPECS)}
+    name_of = {engine_id: name for name, engine_id in offered.items()}
+    plans = [name_of[plan.engine_id] for plan in heuristics.recommend("A", facts, offered)]
+    assert plans[-1] == _ENGINE and plans.count(_ENGINE) == 1
+    assert (len(plans) > 1) == native_first, plans
 
 
 @pytest.mark.parametrize("profile,thd,dqk,dv", [(2, False, 192, 128), (1, False, 128, 128), (1, False, 256, 128)])

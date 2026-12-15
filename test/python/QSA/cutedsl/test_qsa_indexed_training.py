@@ -19,8 +19,8 @@ pytestmark = pytest.mark.L0
 
 @pytest.fixture(autouse=True)
 def indexed_supported_device():
-    if torch.cuda.is_available() and torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
-        pytest.skip("Indexed QSA requires SM100, SM103 or SM107")
+    if torch.cuda.is_available() and torch.cuda.get_device_capability() not in ((9, 0), (10, 0), (10, 3), (10, 7)):
+        pytest.skip("Indexed QSA requires SM90, SM100, SM103 or SM107")
 
 
 def indices_for(inputs):
@@ -55,12 +55,12 @@ def test_indexed_packed_reference(supported_gpu, lengths):
     check_case(inputs, indices_for(inputs))
 
 
-@pytest.mark.parametrize("hq", [12, 6])
+@pytest.mark.parametrize("hq,hkv", [(12, 1), (6, 1), (8, 1), (16, 2)])
 @pytest.mark.parametrize("lengths", [(3, 5, 7), (2049,)])
-def test_indexed_fp16(supported_gpu, lengths, hq):
+def test_indexed_fp16(supported_gpu, lengths, hq, hkv):
     """BF16 and FP16 calls of one shape alternate in one process, so each must build its own plan."""
     for dtype in (torch.bfloat16, torch.float16, torch.bfloat16):
-        inputs = make_inputs(lengths, hq, 1, empty=True, all_selected=True, dtype=dtype)
+        inputs = make_inputs(lengths, hq, hkv, empty=True, all_selected=True, dtype=dtype)
         out, grads = check_case(inputs, indices_for(inputs))
         assert all(tensor.dtype == dtype for tensor in (out["out"], *grads))
 
@@ -187,7 +187,7 @@ def canonical_inputs(supported_gpu):
     from cudnn.QSA import _backward as engine
     from QSA.cutedsl.qsa_index_list_reference import make_inputs as canonical
 
-    if engine.dsl_cuda_major() < 13:
+    if torch.cuda.get_device_capability() != (9, 0) and engine.dsl_cuda_major() < 13:
         pytest.skip("12Q/1KV QSA backward requires the CUDA 13 DSL compiler")
     return canonical
 
@@ -208,10 +208,11 @@ def _canonical_call(inputs, **kwargs):
 
 
 @pytest.mark.parametrize("total, bounds", [(4099, None), (32769, None), (32769, [0, 3, 3, 32769])])
-def test_public_causal_topk_uses_native_saved_state(canonical_inputs, total, bounds):
+@pytest.mark.parametrize("h_q,h_kv", [(12, 1), (8, 1), (16, 2)])
+def test_public_causal_topk_uses_native_saved_state(canonical_inputs, total, bounds, h_q, h_kv):
     from QSA.cutedsl.qsa_index_list_reference import reference_backward, assert_grads_close
 
-    inputs = canonical_inputs(total, 71, h_kv=1, cu_seqlens=bounds, width=2052, saved_output_dtype=torch.float32)
+    inputs = canonical_inputs(total, 71, h_q=h_q, h_kv=h_kv, cu_seqlens=bounds, width=2052, saved_output_dtype=torch.float32)
     # Use saved state from the actual public forward, not a private test-only path.
     out = qsa_indexed_forward(inputs["q"], inputs["k"], inputs["v"], inputs["topk_idxs"])
     inputs["out"], inputs["lse"] = out["out_fp32"], out["lse"]
@@ -272,21 +273,24 @@ def test_indexed_execute_on_a_sparse_plan_uses_only_caller_storage(canonical_inp
 # all lie behind the shard; six query heads per KV head (one box per query in the dense kernel), two KV heads, FP16, and
 # general selection, which takes packed documents as one sequence without cu_seqlens.
 QUERIES_BEHIND_KEYS = [
-    pytest.param([0, 4099], 1026, 12, 1, torch.bfloat16, "causal_topk", id="single-dense-q0-off-grid"),
-    pytest.param([0, 24005], 4003, 12, 1, torch.bfloat16, "causal_topk", id="single-dense-and-sparse"),
-    pytest.param([0, 24005], 3000, 12, 1, torch.bfloat16, "causal_topk", id="single-sparse-only"),
-    pytest.param([0, 3499, 7000, 21000], 17497, 12, 1, torch.bfloat16, "causal_topk", id="packed-dense-mid-document"),
-    pytest.param([0, 3, 2054, 24583], 17500, 12, 1, torch.bfloat16, "causal_topk", id="packed-sparse-mid-document"),
-    pytest.param([0, 22600, 30000], 7000, 12, 1, torch.bfloat16, "causal_topk", id="packed-sparse-document-before-q0"),
-    pytest.param([0, 4099], 1026, 6, 1, torch.bfloat16, "causal_topk", id="q6-kv1-single-dense-q0-off-grid"),
-    pytest.param([0, 3, 2054, 24583], 17500, 24, 2, torch.bfloat16, "causal_topk", id="q24-kv2-packed-sparse-mid-document"),
-    pytest.param([0, 3499, 7000, 21000], 17497, 12, 1, torch.float16, "causal_topk", id="fp16-packed-dense-mid-document"),
-    pytest.param([0, 3499, 7000, 21000], 17497, 12, 1, torch.bfloat16, "general", id="general-packed-dense-mid-document"),
+    pytest.param([0, 4099], 1026, 12, 1, torch.bfloat16, "causal_topk", False, id="single-dense-q0-off-grid"),
+    pytest.param([0, 24005], 4003, 12, 1, torch.bfloat16, "causal_topk", False, id="single-dense-and-sparse"),
+    pytest.param([0, 24005], 3000, 12, 1, torch.bfloat16, "causal_topk", False, id="single-sparse-only"),
+    pytest.param([0, 3499, 7000, 21000], 17497, 12, 1, torch.bfloat16, "causal_topk", False, id="packed-dense-mid-document"),
+    pytest.param([0, 3, 2054, 24583], 17500, 12, 1, torch.bfloat16, "causal_topk", False, id="packed-sparse-mid-document"),
+    pytest.param([0, 22600, 30000], 7000, 12, 1, torch.bfloat16, "causal_topk", False, id="packed-sparse-document-before-q0"),
+    pytest.param([0, 4099], 1026, 6, 1, torch.bfloat16, "causal_topk", False, id="q6-kv1-single-dense-q0-off-grid"),
+    pytest.param([0, 4099], 1026, 8, 1, torch.bfloat16, "causal_topk", True, id="q8-kv1-single-dense-q0-off-grid-det"),
+    pytest.param([0, 24005], 4003, 16, 2, torch.bfloat16, "causal_topk", True, id="q16-kv2-single-dense-and-sparse-det"),
+    pytest.param([0, 24005], 3000, 8, 1, torch.float16, "causal_topk", True, id="q8-kv1-fp16-single-sparse-only-det"),
+    pytest.param([0, 3, 2054, 24583], 17500, 24, 2, torch.bfloat16, "causal_topk", False, id="q24-kv2-packed-sparse-mid-document"),
+    pytest.param([0, 3499, 7000, 21000], 17497, 12, 1, torch.float16, "causal_topk", False, id="fp16-packed-dense-mid-document"),
+    pytest.param([0, 3499, 7000, 21000], 17497, 12, 1, torch.bfloat16, "general", False, id="general-packed-dense-mid-document"),
 ]
 
 
-@pytest.mark.parametrize("bounds, queries, h_q, h_kv, dtype, selection_mode", QUERIES_BEHIND_KEYS)
-def test_queries_behind_keys_match_padded_rows_and_reference(canonical_inputs, bounds, queries, h_q, h_kv, dtype, selection_mode):
+@pytest.mark.parametrize("bounds, queries, h_q, h_kv, dtype, selection_mode, deterministic", QUERIES_BEHIND_KEYS)
+def test_queries_behind_keys_match_padded_rows_and_reference(canonical_inputs, bounds, queries, h_q, h_kv, dtype, selection_mode, deterministic):
     """The forward and backward of Tq < Tk against the fp32 reference and against the call that puts the queries behind
     Q0 zero rows without ids, zero upstream gradient and +inf LSE. A key before the first query's document gets zero."""
     from QSA.cutedsl.qsa_index_list_reference import assert_grads_close, queries_behind_keys, reference_backward, reference_forward
@@ -301,10 +305,10 @@ def test_queries_behind_keys_match_padded_rows_and_reference(canonical_inputs, b
         out_fp32 = torch.empty(q[q0:].shape, dtype=torch.float32, device=q.device)
         lse = torch.empty((h_q, queries), dtype=torch.float32, device=q.device)
         with pytest.raises(NotImplementedError, match="more K/V rows than queries"):
-            qsa_indexed_backward(dout[q0:], q[q0:], k, v, out_fp32, lse, indices[q0:], **options)
+            qsa_indexed_backward(dout[q0:], q[q0:], k, v, out_fp32, lse, indices[q0:], deterministic=deterministic, **options)
         return
     out = qsa_indexed_forward(q[q0:], k, v, indices[q0:])
-    grads = qsa_indexed_backward(dout[q0:], q[q0:], k, v, out["out_fp32"], out["lse"], indices[q0:], **options)
+    grads = qsa_indexed_backward(dout[q0:], q[q0:], k, v, out["out_fp32"], out["lse"], indices[q0:], deterministic=deterministic, **options)
     assert all(tensor.dtype == dtype for tensor in (out["out"], *grads))
     assert grads["dk"].shape == k.shape and grads["dv"].shape == v.shape
 
@@ -313,7 +317,7 @@ def test_queries_behind_keys_match_padded_rows_and_reference(canonical_inputs, b
     padded = qsa_indexed_forward(padded_q, k, v, padded_indices)
     padded_lse = torch.cat((torch.full_like(padded["lse"][:, :q0], torch.inf), padded["lse"][:, q0:]), dim=1).contiguous()
     padded_dout = torch.cat((torch.zeros_like(dout[:q0]), dout[q0:]))
-    padded_grads = qsa_indexed_backward(padded_dout, padded_q, k, v, padded["out_fp32"], padded_lse, padded_indices, **options)
+    padded_grads = qsa_indexed_backward(padded_dout, padded_q, k, v, padded["out_fp32"], padded_lse, padded_indices, deterministic=deterministic, **options)
 
     expected_out, expected_lse = reference_forward(q[q0:], k, v, indices[q0:], torch.float32)
     assert_grads_close("out_fp32", out["out_fp32"], expected_out)

@@ -16,7 +16,7 @@ _GRAD_DTYPES = (torch.float8_e4m3fn, torch.bfloat16, torch.float16)
 
 
 class SdpaBwdDslSm100D128Fp8(SdpaBwdDsl):
-    """Dense MHA ``sdpa_fp8_backward`` at d = 128 with top-left causal or unmasked attention."""
+    """``sdpa_fp8_backward`` at d = 128 with top-left causal or unmasked attention: dense, or packed THD on the FP8 pair."""
 
     _NAME = "sdpa_bwd_sm100_d128_fp8"
 
@@ -97,6 +97,10 @@ class SdpaBwdDslSm100D128Fp8(SdpaBwdDsl):
         self._implementation = None
 
     def check_support(self):
+        if self.thd:
+            from .prepared_sm100_d128_fp8 import check_support_thd
+
+            return check_support_thd(self)
         from cudnn.frost.buffers import CUTEDSL_MIN_VERSION, cutedsl_arch_requirement_error, cutedsl_state, cutedsl_too_old
         from cudnn.frost.device import compute_capability, resolve_device
         from .prepared import ROLES, _same_geometry
@@ -175,14 +179,16 @@ class SdpaBwdDslSm100D128Fp8(SdpaBwdDsl):
         return True
 
     def compile(self):
-        from .prepared_sm100_d128_fp8 import compile_plan
+        from .prepared_sm100_d128_fp8 import compile_plan, compile_plan_thd
 
         self._ensure_support_checked()
-        self._prepared = compile_plan(self)
+        self._prepared = compile_plan_thd(self) if self.thd else compile_plan(self)
         self._compiled_kernel = self._prepared.artifact
 
     def scratch_workspace_bytes(self):
         self._ensure_support_checked()
+        if self.thd:
+            return self._thd_workspace_bytes
         if d128_fp8_on_pair(self.head_dim_qk, self.window_size_left, self.deterministic):
             from .kernels.sm100.prepared_d192_fp8_host import workspace_layout as pair_workspace_layout
 
@@ -216,6 +222,8 @@ class SdpaBwdDslSm100D128Fp8(SdpaBwdDsl):
 
         if self._prepared is None:
             raise RuntimeError(f"{self._NAME}: compile the plan before execute")
+        if self.thd:
+            raise NotImplementedError(f"{self._NAME}: packed THD executes through the graph API")
         tensors = dict(zip(ROLES_FP8_D128[:9], (q_tensor, k_tensor, v_tensor, o_tensor, do_tensor, stats_tensor, dq_tensor, dk_tensor, dv_tensor)))
         for name in ROLES_FP8_D128[9:]:
             value = optional.pop(name, None)

@@ -12,5 +12,5 @@ SM107_TEMPLATE_TAG = "sdpa_bwd_sm107_main_2x2"
 
 
 def sm100_head_pair_envelope(d_qk: int, d_v: int) -> bool:
-    """Dense pairs using D256 geometry with real-width tensor maps; smaller V tails are unqualified."""
-    return (d_qk, d_v) != (256, 256) and d_v in (192, 256) and d_v <= d_qk <= 256 and d_qk % 8 == 0
+    """Pairs below (256, 256) that compute on the D256 geometry with real-width tensor maps."""
+    return (d_qk, d_v) != (256, 256) and d_v % 8 == 0 and 8 <= d_v <= d_qk <= 256 and d_qk % 8 == 0

@@ -83,7 +83,7 @@ from launch_records import assert_facts_equal_the_launch  # noqa: E402
 pytestmark = [pytest.mark.L0]
 
 ROWS = (1, 2, 3, 6, 8, 64, 129, 1024)
-SYMBOL = "cudnn_kernel_frost_row_quantize_fp4_"
+SYMBOL = "cudnn_kernel_cutlass_frost_row_quantize_fp4_"
 THREADS = WIDTH // BLOCK
 
 
@@ -957,6 +957,7 @@ def _assert_arm_sites(ops, lines, wait, release, what):
     assert ("griddepcontrol.launch_dependents" in ops) == release, what
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize("arch, cc", (("sm_100a", (10, 0)), ("sm_103a", (10, 3)), ("sm_107a", (10, 7)), ("sm_120a", None)))
 def test_rendering_pins_the_convention(arch, cc, tmp_path):
     """Trace-compile the kernel for a target on this box (fake tensors with symbolic extents: no device needed) under the three

@@ -365,7 +365,7 @@ class SdpaBwdDslSm100D128(SdpaBwdDsl):
         if self._prepared is None:
             raise RuntimeError(f"{self._NAME}: compile the plan before execute")
         if self.thd:
-            from .prepared_sm100_d128_thd import execute_standalone
+            from .thd_plan import execute_standalone
 
             execute_standalone(
                 self,

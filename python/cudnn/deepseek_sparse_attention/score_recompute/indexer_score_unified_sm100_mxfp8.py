@@ -265,7 +265,7 @@ class IndexerScoreUnifiedSm100Mxfp8(BlockScaledScoreSm100Mixin, IndexerScoreSm10
         mDenom = self._rows_first(mDenom, is_varlen, 2)
 
         batch_size = cute.size(mCuSeqlensQ.shape[0]) - 1 if const_expr(is_varlen) else cute.size(mQ.shape[3])
-        tile_sched_params, grid_dim = self._tile_scheduler(seqlen_q_static, batch_size)
+        tile_sched_params, grid_dim = self._tile_scheduler(seqlen_q_static, batch_size, ops["seqlen_q"] if const_expr(is_varlen) else None)
         # Launch signature keeps Q/K scales explicit so the same unified object
         # can serve forward score-only and backward score+LSE dispatches.
         self.kernel(
@@ -534,8 +534,10 @@ class IndexerScoreUnifiedSm100Mxfp8(BlockScaledScoreSm100Mixin, IndexerScoreSm10
                 q_scale_m_block = Int32(0)
                 k_scale_n_block = Int32(0)
                 KV_producer_state = make_pipeline_state(PipelineUserType.Producer, self.NUM_SPLIT_STAGES)
+                seq_hint = Int32(0)
                 while work_tile.is_valid_tile:
-                    valid, m_block, seqlen, batch_idx, q_causal_offset = self._tile_info(work_tile, SeqlenInfoCls, mQCausalOffsets)
+                    valid, m_block, seqlen, batch_idx, q_causal_offset = self._tile_info(work_tile, SeqlenInfoCls, mQCausalOffsets, seq_hint)
+                    seq_hint = batch_idx
                     scale_l_idx, scale_batch_idx, q_scale_m_block, k_scale_n_block = self._scale_offsets(
                         batch_idx, scale_batch_idx, q_scale_m_block, k_scale_n_block, mCuSeqlensQScalePadded, mCuSeqlensKScalePadded
                     )
@@ -607,8 +609,10 @@ class IndexerScoreUnifiedSm100Mxfp8(BlockScaledScoreSm100Mixin, IndexerScoreSm10
                 KV_sf_state = make_pipeline_state(PipelineUserType.Consumer, self.NUM_SPLIT_STAGES)
                 sf_ctr = Int32(0)
                 sf_empty_bits = Int32((1 << self.NUM_SF_STAGES) - 1)
+                seq_hint = Int32(0)
                 while work_tile.is_valid_tile:
-                    valid, m_block, seqlen, batch_idx, q_causal_offset = self._tile_info(work_tile, SeqlenInfoCls, mQCausalOffsets)
+                    valid, m_block, seqlen, batch_idx, q_causal_offset = self._tile_info(work_tile, SeqlenInfoCls, mQCausalOffsets, seq_hint)
+                    seq_hint = batch_idx
                     if valid:
                         num_n_blocks = self._dense_compute_n_blocks(m_block, seqlen.seqlen_q, seqlen.seqlen_k, q_causal_offset)
                         num_splits = cute.ceil_div(num_n_blocks, SPLIT)
@@ -645,8 +649,10 @@ class IndexerScoreUnifiedSm100Mxfp8(BlockScaledScoreSm100Mixin, IndexerScoreSm10
                 t_empty_bits = Int32((1 << SPLIT) - 1)
                 tSrK = tiled_mma_qk.make_fragment_A(sK)
                 tSrQ = tiled_mma_qk.make_fragment_B(sQ)
+                seq_hint = Int32(0)
                 while work_tile.is_valid_tile:
-                    valid, m_block, seqlen, batch_idx, q_causal_offset = self._tile_info(work_tile, SeqlenInfoCls, mQCausalOffsets)
+                    valid, m_block, seqlen, batch_idx, q_causal_offset = self._tile_info(work_tile, SeqlenInfoCls, mQCausalOffsets, seq_hint)
+                    seq_hint = batch_idx
                     if valid:
                         num_n_blocks = self._dense_compute_n_blocks(m_block, seqlen.seqlen_q, seqlen.seqlen_k, q_causal_offset)
                         num_splits = cute.ceil_div(num_n_blocks, SPLIT)
@@ -772,8 +778,10 @@ class IndexerScoreUnifiedSm100Mxfp8(BlockScaledScoreSm100Mixin, IndexerScoreSm10
         tSrS_shape = thr_tmem_load.partition_D(cute.make_identity_tensor(tStS_ref.shape)).shape
         kv_offset = tScS[0][0]
         rW = cute.make_rmem_tensor((cols,), Float32)
+        seq_hint = Int32(0)
         while work_tile.is_valid_tile:
-            valid, m_block, seqlen, batch_idx, q_causal_offset = self._tile_info(work_tile, SeqlenInfoCls, mQCausalOffsets)
+            valid, m_block, seqlen, batch_idx, q_causal_offset = self._tile_info(work_tile, SeqlenInfoCls, mQCausalOffsets, seq_hint)
+            seq_hint = batch_idx
             if valid:
                 num_n_blocks = self._dense_compute_n_blocks(m_block, seqlen.seqlen_q, seqlen.seqlen_k, q_causal_offset)
                 num_splits = cute.ceil_div(num_n_blocks, SPLIT)

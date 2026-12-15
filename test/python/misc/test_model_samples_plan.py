@@ -396,8 +396,21 @@ def test_every_count_of_a_run_is_planned_before_the_first_load(monkeypatch):
         run(1, 4)
 
 
-def _sample_main(monkeypatch, capsys, arguments, cc=(10, 0), free=80 * GIB, environment=None, script="00_decode.py"):
-    """``main()`` of a sample script on stated device facts, up to its first load: no GPU is touched and nothing is loaded.
+def _draft(arguments=()) -> list:
+    """The arguments of a run with draft tokens: ``--draft-tokens 5`` in front of ``arguments`` -- unless they bring a
+    client's object (``--speculative-config``), which selects that kind of run itself, with the count it names."""
+    return list(arguments) if "--speculative-config" in arguments else ["--draft-tokens", "5", *arguments]
+
+
+#: what a run on a provider stack says before it plans, per kind of run: an entry builds its kernel for what that kind runs
+BUILDS = (
+    "{tag} planning: on a GPU an entry of this stack builds its kernel for each {each} now, before anything is loaded (what it needs of the "
+    "installed toolchain is asked here; a first build prints nothing while it runs)"
+)
+
+
+def _sample_main(monkeypatch, capsys, arguments, cc=(10, 0), free=80 * GIB, environment=None):
+    """``main()`` of the sample's program on stated device facts, up to its first load: no GPU is touched and nothing is loaded.
     Returns ``(exit code, printed text)``; raises ``AssertionError("reached a load")`` when the run gets that far."""
     import importlib.util
 
@@ -416,7 +429,7 @@ def _sample_main(monkeypatch, capsys, arguments, cc=(10, 0), free=80 * GIB, envi
     monkeypatch.setattr(model_samples, "check_environment", environment or matching)
     monkeypatch.setattr(model_samples.Session, "load", no_load)
     paths = list(sys.path)
-    spec = importlib.util.spec_from_file_location(f"model_sample_qwen_dense_{script[:2]}_on_stated_facts", MODELS / "qwen_dense" / script)
+    spec = importlib.util.spec_from_file_location("model_sample_run_on_stated_facts", MODELS / "run.py")
     module = importlib.util.module_from_spec(spec)
     try:
         spec.loader.exec_module(module)
@@ -456,6 +469,9 @@ def test_the_sample_declines_before_its_first_load_and_checks_the_gpu_before_the
         _sample_main(monkeypatch, capsys, [], cc=(12, 0), free=8 * GIB)
     out = capsys.readouterr().err
     assert f"this stack needs about 6.9 GiB on this GPU for 1 and 4 sequences, one count after the other, {checks}; 8.0 GiB are free" in out
+    # said once, before the tables, in the words of a plain run: a kernel for each sequence count
+    assert [line for line in out.splitlines() if " planning: on a GPU " in line] == [BUILDS.format(tag="[00]", each="sequence count")]
+    assert out.index(" planning: on a GPU ") < out.index("served by (decided before the load")
     assert "[00] cuDNN Frontend 1.33.0 (editable checkout, source hash 0123456789ab; distribution 1.33.0)" in out and "SKIP" not in out
 
 
@@ -884,14 +900,14 @@ def _line(checks, start):
     return next(line for line in checks.lines if line.strip().startswith(start))
 
 
-def _sample_script(monkeypatch, script="00_decode.py"):
-    """A sample script as a module, for its own functions; what loading it changes in the process leaves with the test."""
+def _sample_script(monkeypatch):
+    """The sample's program as a module, for its own functions; what loading it changes in the process leaves with the test."""
     import importlib.util
     import os
 
-    monkeypatch.setattr(sys, "path", list(sys.path))  # the script puts samples/models on the path
+    monkeypatch.setattr(sys, "path", list(sys.path))  # the program puts its folder, samples/models, on the path
     monkeypatch.setenv("KINETO_LOG_LEVEL", os.environ.get("KINETO_LOG_LEVEL", "6"))  # and sets a default for the profiler's log level
-    spec = importlib.util.spec_from_file_location(f"model_sample_qwen_dense_{script[:2]}_functions", MODELS / "qwen_dense" / script)
+    spec = importlib.util.spec_from_file_location("model_sample_run_functions", MODELS / "run.py")
     sample = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(sample)
     return sample
@@ -1325,20 +1341,19 @@ def test_one_session_with_two_plans_keeps_the_forms_both_read_and_counts_one_sta
     assert asked(with_prompt) == asked(two_sessions), "one reserve and one more state in both runs"
 
 
-# --------------------------------------------------------------------------- the speculative script: its plan, its verdict, its help
-
-SPECULATIVE_SCRIPT = "02_speculative_decode.py"
+# --------------------------------------------------------------------------- a run with draft tokens: its plan, its verdict, its help
 
 
-def test_the_speculative_script_plans_every_kind_of_step_before_its_first_load(monkeypatch, capsys):
-    """``main()`` of ``02_speculative_decode.py`` on stated device facts, up to its first load.  The plain plan, the verify
+def test_a_run_with_draft_tokens_plans_every_kind_of_step_before_its_first_load(monkeypatch, capsys):
+    """``main()`` of the program with draft tokens (``--draft-tokens 5``, or a client's object) on stated device facts, up
+    to its first load.  The plain plan, the verify
     plan, the prompt's decode plan and the drafter's are printed with ONE memory sentence, the drafter in it, behind the
     line that says what a prompt and a step are; a count of drafted tokens no verify row of the stack holds is declined
     by that row's sentence -- a ``SKIP``, before any load; so is a GPU with less free memory than the sentence asks for."""
     from model_samples import EnvironmentMismatch, loop
 
     def run(*arguments, **facts):
-        return _sample_main(monkeypatch, capsys, list(arguments), script=SPECULATIVE_SCRIPT, **facts)
+        return _sample_main(monkeypatch, capsys, _draft(arguments), **facts)
 
     with pytest.raises(AssertionError, match="reached a load"):
         run()
@@ -1352,10 +1367,13 @@ def test_the_speculative_script_plans_every_kind_of_step_before_its_first_load(m
     assert loop.PROMPT_ROWS in lines and loop.DRAFTER_ROWS.format(calls=18) in lines
     kinds = "a plain session of 1 sequence and a session of 1 sequence x 6 tokens behind its prompt with its drafter, one after the other"
     assert said.count("this stack needs about ") == 1 and f" GiB on this GPU for {kinds}; 80.0 GiB are free" in said, "one memory sentence for the run"
-    assert "[02] --speculative-config (the default): read: method" in said
+    assert '[02] --draft-tokens 5: read: method "mtp", num_speculative_tokens 5, use_local_argmax_reduction true.' in lines, "the flag's own count, key by key"
     assert "[02] draft vocabulary seeded list (seed 0): 3,880 ids of the model's 15,520, in ascending order" in said
     reductions = "acceptance is scheduled, not measured: the drafted tokens of every step are replaced by the plain run's tokens for 0, 1, .., 5 "
     assert reductions + "positions in turn and by another token behind them | the drafter runs on reference blocks" in lines[0]
+    # said once, before the tables, in the words of a run with draft tokens: a kernel for each kind of step
+    assert [line for line in lines if " planning: on a GPU " in line] == [BUILDS.format(tag="[02]", each="kind of step")]
+    assert lines.index(BUILDS.format(tag="[02]", each="kind of step")) < first
     # eight drafted tokens are nine tokens per sequence: no verify row of a provider stack holds them
     eight = '{"method": "mtp", "num_speculative_tokens": 8, "use_local_argmax_reduction": true}'
     code, out = run("--speculative-config", eight)  # the seeded default of new tokens follows the schedule: 38 here, said in the stop rule
@@ -1398,21 +1416,20 @@ def test_the_speculative_script_plans_every_kind_of_step_before_its_first_load(m
     capsys.readouterr()
 
 
-def test_both_scripts_end_in_the_same_verdict(monkeypatch):
-    """The last line of a run is one function per script, and the two answer alike over every input: a failed check is
-    ``FAIL`` on every stack -- the speculative script compares on the reference stack too --, then the reference stack's
+def test_both_kinds_of_run_end_in_the_same_verdict(monkeypatch):
+    """The last line of a run is one function for both kinds of run, each under its own tag: a failed check is
+    ``FAIL`` on every stack -- a run with draft tokens compares on the reference stack too --, then the reference stack's
     ``RAN``, kernels that could not be observed, and ``PASS`` only where provider blocks were judged."""
-    plain, speculative = _sample_script(monkeypatch), _sample_script(monkeypatch, SPECULATIVE_SCRIPT)
-    assert (plain.TAG, speculative.TAG) == ("[00]", "[02]")
+    sample = _sample_script(monkeypatch)
+    assert (sample.TAG, sample.DRAFT_TAG) == ("[00]", "[02]")
     reason = "the profiler failed (no tracing library)"
     said = {}
-    for stack in plain.STACKS:
+    for stack in sample.STACKS:
         for passed in (True, False):
             for judged in (0, 6):
                 for unobserved in ("", reason):
-                    answer = plain._verdict(stack, passed, judged, unobserved)
-                    assert speculative._verdict(stack, passed, judged, unobserved) == answer, (stack, passed, judged, unobserved)
-                    said[(stack, passed, judged, bool(unobserved))] = answer
+                    said[(stack, passed, judged, bool(unobserved))] = sample._verdict(stack, passed, judged, unobserved)
+    assert len(said) == 32, "every stack, held or failed, judged or not, observed or not"
     assert all(answer == "FAIL" for (_, passed, _, _), answer in said.items() if not passed), "a failed check, whatever else is true"
     assert {answer for (stack, passed, _, _), answer in said.items() if passed and stack == "reference"} == {"RAN reference stack (no provider checked)"}
     assert said[("native", True, 6, True)] == f"RAN native stack (kernels not observed: {reason})" == said[("native", True, 0, True)]
@@ -1421,14 +1438,14 @@ def test_both_scripts_end_in_the_same_verdict(monkeypatch):
     assert len(answers) == 5, "PASS, FAIL and three kinds of RAN: SKIP and ERROR are printed by main()"
 
 
-def test_the_speculative_scripts_help_states_the_memory_the_tree_computes(monkeypatch):
-    """The memory figures of the help text of ``02_speculative_decode.py``, per stack and GPU class, are the one memory
-    sentence of its run at the published widths on stated facts: a plain session and a session with the drafter (65,536
+def test_the_help_states_the_memory_of_a_run_with_draft_tokens_as_the_tree_computes_it(monkeypatch):
+    """The memory figures the help text states for a run with draft tokens, per stack and GPU class, are the one memory
+    sentence of such a run at the published widths on stated facts: a plain session and a session with the drafter (65,536
     listed ids) at the default context length."""
     from model_samples import Session, TextIO, blocks
     from model_samples.qwen_dense import QwenDense, QwenDenseDrafter
 
-    sample = _sample_script(monkeypatch, SPECULATIVE_SCRIPT)
+    sample = _sample_script(monkeypatch)
     model = QwenDense()
     text, drafter = TextIO.synthetic(model.geometry.vocab), QwenDenseDrafter.seeded(model, rows=65536)
 
@@ -1446,8 +1463,8 @@ def test_the_speculative_scripts_help_states_the_memory_the_tree_computes(monkey
     said = (
         f"about {cublas[0]} GiB of free GPU memory on the stack fe-cublas (about {cublas[3]} GiB on compute capability 12.x), on the stack fe-entries for "
         f"about {entries[0]} GiB on compute capability 10.0, about {entries[1]} GiB on the other 10.x classes and about {entries[3]} GiB elsewhere, and on "
-        f"the stack native, whose library rows need FlashInfer and its kernel-binary package (00_decode.py --help has the command), for about {native[0]} GiB and about "
-        f"{native[1]} GiB there"
+        f"the stack native, whose library rows need FlashInfer and its kernel-binary package, for about {native[0]} GiB on compute capability 10.0 and about "
+        f"{native[1]} GiB on the other 10.x classes: the model as a plain run holds it"
     )
     assert said in " ".join(sample.EPILOG.split()) and "a list of 65,536 ids and the default context length" in " ".join(sample.EPILOG.split())
 
@@ -2877,15 +2894,15 @@ def test_what_a_recorded_sequence_holds_is_held_against_the_plan(monkeypatch):
         site("token_choice", "pytorch", "PyTorch", relation="host"),
     ]
     norm, step, multiply = (
-        "cudnn_kernel_frost_add_rms_norm_quant_h64",
-        "cudnn_kernel_frost_gdn_decode_fused_Cfg",
+        "cudnn_kernel_cutlass_frost_add_rms_norm_quant_h64",
+        "cudnn_kernel_cutlass_frost_gdn_decode_fused_Cfg",
         "kernel_cutlass_kernel_flashinfergemmkernelsdense_blockscaled_gemm_sm100X",
     )
     own = "_ZN2at6native29vectorized_elementwise_kernelILi2E"  # a kernel of PyTorch's, as a node names it
     nodes = [("kernel", own), ("kernel", norm), ("kernel", step), ("kernel", norm), ("kernel", multiply), ("fill", ""), ("kernel", own), ("kernel", own)]
     tail = [("copy", ""), ("kernel", own), ("kernel", own), ("kernel", own)]
     counts, sentences = census.recorded_launches(nodes + tail, sites, copies=1, updates=3)
-    assert sentences == [] and counts == {"launches": 12, "held": 4, "lookup": 1, "token_choice": 3, "copies": 1, "updates": 3}
+    assert sentences == [] and counts == {"launches": 12, "held": 4, "lookup": 1, "recording_only": 0, "token_choice": 3, "copies": 1, "updates": 3}
     missing = [node for node in nodes if node[1] != step] + tail
     assert census.recorded_launches(missing, sites)[1] == ["the recorded sequence holds 0 launches of gdn_decode_fused, the plan 1"]
     twice = nodes + [("kernel", norm)] + tail
@@ -2914,6 +2931,144 @@ def test_what_a_recorded_sequence_holds_is_held_against_the_plan(monkeypatch):
             == "the recorded step does not hold the launches of the plan: the recorded sequence holds 0 launches of gdn_decode_fused, the plan 1"
         )
         assert session.recorded is None and graphs.built[-1].released and session.python_reason == ""
+
+
+def test_what_only_a_recording_holds_is_counted_by_name_when_the_step_is_recorded(monkeypatch):
+    """``census.recorded_launches`` with a row that states what only a recording holds, on the recorded step of the dense
+    sample's default run as the CUDA runtime stated its 27 nodes on a compute-capability-10.0 GPU (the names of the
+    entries' and the libraries' kernels cut to their heads, PyTorch's as the runtime spells them, mangled).  Node 3 is
+    the fill of the fused step's reader tickets.  Stated, it is counted by its name and held to the stated count: the
+    27 launches are the 19 of the blocks, the lookup, the fill, 2 of the token choice, the copy and 3 updates.  Not
+    stated, it is one more launch in the remainder of the token choice -- which is how a recording came to hold a
+    launch that nobody named.  A stated fill that is missing or there twice fails with its sentence, a fill of another
+    type is not that fill, two rows that state the same kernel are counted together, and a session that records a
+    sequence that fails keeps none.  The line a run prints names the fill with its count, in both of its forms: a
+    launch of the recorded step that the same step launched from Python does not have."""
+    from model_samples import census
+    from model_samples.providers import fe
+
+    multiply = (
+        "_ZN7cutlass13device_kernelINS_4gemm6kernel13GemmUniversalIN4cute5tupleIJiiiiEEENS1_10collective13CollectiveMmaINS1_35MainloopSm100TmaUmmaWarpSpecialized"
+        "ILi13ELi2ELi4ENS5_IJNS4_1CILi1EEESB_SB_EEENS_4arch5Sm100EEENS5_IJNSA_ILi64EEESG_NSA_ILi128EEEEEENS_12float_e4m3_tE"
+    )
+    norm, splitk = "cudnn_kernel_cutlass_frost_add_rms_norm_quant_h5120", "kernel_cutlass_kernel_flashinfergemmkernelsdense_blockscaled_gemm_sm100_splitk"
+    swiglu, projection = "cudnn_kernel_cutlass_frost_swiglu_fp4_dec_h5120", "cudnn_kernel_cutlass_frost_fp8_projection_decode_n16384k5120"
+    step = [  # (block, layer, the kernel's id, who compiled it, its name in a node): the wiring of the two-layer model on the stack native
+        (
+            "embedding",
+            -1,
+            "embedding_gather",
+            "PyTorch",
+            "_ZN2at6native44_GLOBAL__N__b23ef953_11_Indexing_cu_89862edb21indexSelectSmallIndexIN3c108BFloat16EijLi2ELi2ELin2EEE",
+        ),
+        ("add_norm_quantize", 0, "add_norm_quant", "cuDNN FE", norm),
+        ("projection.fp8.in", 0, "fp8_projection", "cuDNN FE", projection),
+        ("linear_attention.step", 0, "gdn_decode_fused", "cuDNN FE", "cudnn_kernel_cutlass_frost_gdn_decode_fused_Cfg"),
+        ("projection.fp8.out", 0, "cublaslt_fp8_gemm", "FlashInfer", multiply),
+        ("add_norm_quantize", 0, "add_norm_quant", "cuDNN FE", norm),
+        ("mlp.gate_up", 0, "swiglu_fp4", "cuDNN FE", swiglu),
+        ("mlp.down", 0, "fi_mm_fp4", "FlashInfer", splitk),
+        ("add_norm_quantize", 1, "add_norm_quant", "cuDNN FE", norm),
+        ("projection.fp8.in", 1, "fp8_projection", "cuDNN FE", projection),
+        ("attention.prepare", 1, "attention_prepare", "cuDNN FE", "cudnn_kernel_cutlass_frost_attn_prep_h24"),
+        ("attention.core", 1, "fi_decode_attention", "FlashInfer", "fmhaSm100fKernel_QkvBfloat16OBfloat16H256PagedKvCausalP64MultiCtas"),
+        ("attention.gate_quantize", 1, "gate_quant", "cuDNN FE", "cudnn_kernel_cutlass_frost_attention_gate_quant_Cfg"),
+        ("projection.fp8.out", 1, "cublaslt_fp8_gemm", "FlashInfer", multiply),
+        ("add_norm_quantize", 1, "add_norm_quant", "cuDNN FE", norm),
+        ("mlp.gate_up", 1, "swiglu_fp4", "cuDNN FE", swiglu),
+        ("mlp.down", 1, "fi_mm_fp4", "FlashInfer", splitk),
+        ("add_norm_quantize", 2, "add_norm_quant", "cuDNN FE", norm),
+        ("output_head.quantize", -1, "row_quantize_fp4", "cuDNN FE", "cudnn_kernel_cutlass_frost_row_quantize_fp4_w5120"),
+        (
+            "output_head",
+            -1,
+            "fi_mm_fp4",
+            "FlashInfer",
+            "kernel_cutlass_kernel_flashinfergemmkernelsdense_blockscaled_gemm_sm100Sm100BlockScaledPersistentDenseGemmKernel",
+        ),
+    ]
+    filled = "_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_11FillFunctorIiEESt5arrayIPcLm1EELb0EEEviT0_T1_"  # node 3 of that recording
+    add = "_ZN2at6native29vectorized_elementwise_kernelILi2ENS0_21CUDAFunctorOnSelf_addIlEESt5arrayIPcLm2EELb0EEEviT0_T1_"
+    chosen = [
+        ("kernel", "_ZN2at6native13reduce_kernelILi512ELi1ENS0_8ReduceOpIN3c108BFloat16ENS0_9ArgMaxOpsIfEEjlLi4ELi4EEEEEvT1_"),
+        (
+            "kernel",
+            "_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel_cudaERNS_18TensorIteratorBaseEENKUlvE1_clEvENKUlvE1_clEvEUliE_St5arrayIPcLm2EE",
+        ),
+    ]
+    tail = [("copy", ""), ("kernel", add), ("kernel", add), ("kernel", add.replace("ILi2E", "ILi4E").replace("addIlE", "addIiE"))]
+    blocks = [("kernel", name) for *_, name in step]
+    nodes = [*blocks[:3], ("kernel", filled), *blocks[3:], *chosen, *tail]
+    what = "the fill of the reader tickets of cudnn.GdnDecodeFused"
+    fill = census.RecordingOnly(what, fe.TICKET_FILL, ("cudnn.GdnDecodeFused", 1, 512), 1)
+
+    def sites(stated=(fill,), also=()):
+        recording = {"gdn_decode_fused": stated, "gate_quant": also}  # ``also``: what the call of a second entry states
+        made = [
+            census.Site(block, layer, (census.Kernel(kernel_id, origin, "exact", 1),), recording=recording.get(kernel_id, ()))
+            for block, layer, kernel_id, origin, _ in step
+        ]
+        return [*made, census.Site("token_choice", -1, (census.Kernel("pytorch", "PyTorch", "host"),))]
+
+    held = {"launches": 27, "held": 19, "lookup": 1, "recording_only": 1, "token_choice": 2, "copies": 1, "updates": 3}
+    assert len(nodes) == 27 and census.recorded_launches(nodes, sites()) == (held, [])
+    assert census.recorded_launches(nodes, sites(()))[0] == {**held, "recording_only": 0, "token_choice": 3}, "not stated: it hides in the token choice"
+    missing, twice = [node for node in nodes if node[1] != filled], [*nodes[:3], ("kernel", filled), *nodes[3:]]
+    assert census.recorded_launches(missing, sites())[1] == [f"the recorded sequence holds 0 launches of {what}, the plan's rows state 1 for a recording"]
+    assert census.recorded_launches(twice, sites())[1] == [f"the recorded sequence holds 2 launches of {what}, the plan's rows state 1 for a recording"]
+    other = [(kind, name.replace("FillFunctorIiE", "FillFunctorIfE")) for kind, name in nodes]  # a fill of a float tensor is another kernel
+    assert census.recorded_launches(other, sites())[1] == [f"the recorded sequence holds 0 launches of {what}, the plan's rows state 1 for a recording"]
+    bare = [*nodes[:21], *tail]  # the blocks, the fill and the step's own tail, and no launch of the token choice
+    assert census.recorded_launches(bare, sites())[1] == [
+        "the recorded sequence holds 25 launches and the plan's blocks, what only a recording holds, the copy of the chosen ids and the position updates "
+        "are 25: none is left for the token choice"
+    ]
+    # two entries that state the same kernel under their own names: its launches are counted once, for both together
+    other = fill._replace(what=what.replace("GdnDecodeFused", "GdnVerifyFused"), scratch=("cudnn.GdnVerifyFused", 2, 512))
+    assert census.recorded_launches(twice, sites(also=(other,))) == ({**held, "launches": 28, "recording_only": 2}, [])
+    assert census.recorded_launches(nodes, sites(also=(other,)))[1] == [
+        f"the recorded sequence holds 1 launch of {what} and {other.what}, the plan's rows state 2 for a recording"
+    ]
+    # through a session: the fill is held when the step is recorded, and the line of the run names it
+    with _recording(monkeypatch) as (session, graphs):
+        monkeypatch.setattr(census, "expected", lambda plan, model, rows=None: sites())
+        session.reset(fresh=True)
+        graphs.stated = nodes
+        assert session.record_step() == "" and session.recorded.launches == held and session.recorded.only == ((what, 1),)
+        assert session.recorded.text() == (
+            "step recorded: 27 launches, as the CUDA runtime states the recorded sequence -- 19 of the plan's block launches held kernel by kernel, the lookup, "
+            f"1 that only a recording holds ({what}), 2 of the token choice, 1 copy of the chosen ids and 3 position updates -- replayed once per token"
+        )
+        session.reset(fresh=True)
+        graphs.stated = None  # an installation that does not state the sequence: the plan's count, and the fill the rows state
+        assert session.record_step() == "" and session.recorded.launches is None
+        assert session.recorded.text() == (
+            f"step recorded: by the plan 20 launches of its blocks and 1 that only a recording holds ({what}), then the token choice, "
+            "1 copy of the chosen ids and 3 position updates (this installation does not state what the recorded sequence holds); replayed once per token"
+        )
+        for wrong, count in ((missing, 0), (twice, 2)):
+            session.reset(fresh=True)
+            graphs.stated = wrong
+            with pytest.raises(ValueError) as raised:
+                session.record_step()
+            assert str(raised.value) == (
+                f"the recorded step does not hold the launches of the plan: the recorded sequence holds {count} launch{'es' if count != 1 else ''} of {what}, "
+                "the plan's rows state 1 for a recording"
+            )
+            assert session.recorded is None and graphs.built[-1].released
+        # a plan no row of which states such a launch: the line a run printed before, word for word
+        monkeypatch.setattr(census, "expected", lambda plan, model, rows=None: sites(()))
+        session.reset(fresh=True)
+        graphs.stated = missing
+        assert (
+            session.record_step() == ""
+            and session.recorded.only == ()
+            and session.recorded.text()
+            == (
+                "step recorded: 26 launches, as the CUDA runtime states the recorded sequence -- 19 of the plan's block launches held kernel by kernel, the lookup, "
+                "2 of the token choice, 1 copy of the chosen ids and 3 position updates -- replayed once per token"
+            )
+        )
 
 
 def test_the_checks_of_a_replayed_run_launch_its_steps_again_from_python(monkeypatch):
@@ -3032,7 +3187,7 @@ def test_the_report_of_a_replayed_run_and_how_far_its_recomputation_reaches(monk
     step line names the replay with the launches of the recorded sequence -- or the recorded step, where the
     installation states none --, the traced pass prints two GPU-busy figures with their launches and nothing set
     against the period, and no note says what bounds a step.  A run launched from Python prints the lines it printed.
-    And the decode script's own arithmetic: how many steps a replayed checkpoint run records and recomputes."""
+    And a plain run's own arithmetic: how many steps a replayed checkpoint run records and recomputes."""
     from model_samples.timing import Report, Trace
 
     def report(replayed, launches=None, tail=True):
@@ -3706,7 +3861,7 @@ NATIVE_KERNELS = {
 
 
 def _stated_plan(layers=64, stack="native", tokens=1, cc=(10, 0), sms=148, sequences=1, overrides=None, table=None):
-    """``(plan, model)`` of ``stack`` on stated device facts, at the maximum length the scripts default to."""
+    """``(plan, model)`` of ``stack`` on stated device facts, at the maximum length a run defaults to."""
     from model_samples.blocks import DeviceFacts, plan
     from model_samples.qwen_dense import QwenDense
 

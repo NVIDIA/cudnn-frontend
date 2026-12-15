@@ -1646,6 +1646,57 @@ def _allocate_stateless_training_outputs(requirements, device, symmetric_buffers
     return forward, backward
 
 
+def _run_stateless_training_step(op, args, grad_output, native_weights, outputs):
+    """Launch from fixed caller buffers so the same step can be captured."""
+    activation, _, _, topk_idx, topk_weights = args
+    native_forward, native_backward = native_weights
+    forward, backward = outputs
+    y = op.training_forward(activation, topk_idx, topk_weights, weights=native_forward, out=forward)
+    dx, dprob, operands = op.training_backward(
+        grad_output,
+        topk_idx,
+        topk_weights,
+        weights=native_backward,
+        fc1_preact=forward.fc1_preact,
+        fc1_a=forward.fc1_a,
+        fc1_sfa=forward.fc1_sfa,
+        valid_route_counts=forward.valid_route_counts,
+        expert_offsets=forward.expert_offsets,
+        out=backward,
+    )
+    return y, dx, dprob, operands
+
+
+def _training_replay_tensors(y, dx, operands, wgrads):
+    """Select initialized payload rows and logical scale bytes for replay checks."""
+    tensors = {
+        "output": y,
+        "grad_activation": dx,
+        "valid_route_counts": operands.valid_route_counts,
+        "expert_offsets": operands.expert_offsets,
+        "grad_fc1_weight": wgrads[0],
+        "grad_fc2_weight": wgrads[1],
+    }
+    ends = operands.expert_offsets.tolist()
+    counts = operands.valid_route_counts.tolist()
+    for name in ("fc1_a", "fc1_b", "fc2_a", "fc2_b"):
+        data = getattr(operands, name)
+        scale_name = f"{name[:3]}_sf{name[-1]}"
+        scale = getattr(operands, scale_name).view(torch.uint8).reshape(-1)
+        non_k = data.shape[1]
+        padded_non_k = _round_up(non_k, 128)
+        begin = 0
+        for expert, (end, count) in enumerate(zip(ends, counts)):
+            assert 0 <= count <= end - begin
+            if count:
+                packed = scale.narrow(0, padded_non_k * begin // 32, padded_non_k * (end - begin) // 32)
+                logical = _unpack_wgrad_scale_part_bytes(packed, non_k, (end - begin) // 32)
+                tensors[f"{name}.{expert}"] = data[begin : begin + count].view(torch.uint8)
+                tensors[f"{scale_name}.{expert}"] = logical[:, : (count + 31) // 32]
+            begin = end
+    return tensors
+
+
 def _fixed_training_reference(
     args,
     grad_output,
@@ -1654,6 +1705,7 @@ def _fixed_training_reference(
     gate_up_clamp,
     ep_group=None,
     num_experts=None,
+    quantized_router_grad=False,
     **config_overrides,
 ):
     """Run the standalone oracle for EP1 or a distributed EP group."""
@@ -1691,6 +1743,7 @@ def _fixed_training_reference(
         fc1_c,
         route_metadata,
         wgrad_forward_stash=forward_stash,
+        quantized_router_grad=quantized_router_grad,
     )
     return (
         output,

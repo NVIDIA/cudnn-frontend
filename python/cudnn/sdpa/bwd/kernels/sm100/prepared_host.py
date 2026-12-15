@@ -13,7 +13,7 @@ from cudnn.frost.compiled_cache import compile_cached
 from cudnn.frost.tile_dsl.tma import st_global_v4
 from cudnn.sdpa.bwd.kernels.bprop_chain_common import dkv_reduce_host, dot_do_o_host, dot_do_o_thd_origins_host
 from cudnn.sdpa.bwd.kernels.bprop_thd_reduce import dkv_reduce_thd_origins_host
-from cudnn.sdpa.bwd.kernels.sm120.prepared_host import _scratch, _view
+from cudnn.sdpa.bwd.kernels.sm120.prepared_host import _scratch_aligned as _scratch, _view
 from cudnn.sdpa.bwd.kernels.thd_helpers import thd_bwd_setup_host
 
 
@@ -55,7 +55,7 @@ def _zero_workspace(first: cute.Tensor, second: cute.Tensor):
         i += cutlass.Int64(blocks) * 256
 
 
-_zero_workspace.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_zero_workspace.set_name_prefix("cudnn")
 
 
 @cute.jit

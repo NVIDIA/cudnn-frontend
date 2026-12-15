@@ -17,6 +17,9 @@ def graph_origin_specs(facts):
     specs = []
     for row, name in enumerate(PORTS):
         tensor = getattr(facts, name + "_t")
+        if name == "stats" and tensor is None:
+            # Score side outputs share Stats' declared layout and offsets; a score-only graph's origin row is theirs.
+            tensor = next((t for t in (facts.score_max_t, facts.score_sum_exp_t) if t is not None), None)
         offset = getattr(tensor, "ragged_offset", None) if tensor is not None else None
         if offset is None:
             specs.append(None)

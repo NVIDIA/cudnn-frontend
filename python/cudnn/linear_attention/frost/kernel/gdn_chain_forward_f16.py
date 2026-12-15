@@ -506,7 +506,7 @@ def build_chain_forward(
     fold_rows = chain_rows_per_cta(DV, DK, 1, gate.shape[1], num_sm) if fold_update is not None else 0
     l2norm_k_slots = family_slots(l2norm_k, expand_num, 3) if l2norm_k is not None else 1
     l2norm_k_expand_num = int(l2norm_k.shape[1]) if l2norm_k is not None and len(l2norm_k.shape) == 4 else 1
-    key = (
+    disk_key = (
         str(q.dtype),
         str(state_x.dtype),
         str(final_state.dtype) if final_state is not None else "none",
@@ -517,7 +517,6 @@ def build_chain_forward(
         str(beta.dtype),
         seed_name,
         composed is not None,
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -552,6 +551,7 @@ def build_chain_forward(
         l2norm_k_expand_num,
         bool(l2norm_skip_k),
     )
+    key = (*disk_key, int(device))
     if compile_host is not None or key not in chain_forward_cache:
         tinv_cfg, summary_cfg, prefill_cfg = build_configs(
             io_dtype,
@@ -676,7 +676,7 @@ def build_chain_forward(
             from_dlpack(l2norm_inv_q, assumed_align=16).mark_layout_dynamic(leading_dim=1) if l2norm_inv_q is not None else None,
             from_dlpack(l2norm_inv_k, assumed_align=16).mark_layout_dynamic(leading_dim=1) if l2norm_inv_k is not None else None,
             float(l2norm_eps),
-            cache_key=repr((__name__, key)),
+            cache_key=repr((__name__, disk_key)),
             symbol="frost_la_gdn_chain_forward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
@@ -1061,7 +1061,7 @@ def build_chain_summary(
     beta_slots = family_slots(beta, expand_num, 2)
     l2norm_k_slots = family_slots(l2norm_k, expand_num, 3) if l2norm_k is not None else 1
     l2norm_k_expand_num = int(l2norm_k.shape[1]) if l2norm_k is not None and len(l2norm_k.shape) == 4 else 1
-    key = (
+    disk_key = (
         str(k.dtype),
         str(cu_seqlens.dtype),
         str(gate.dtype),
@@ -1071,7 +1071,6 @@ def build_chain_summary(
         seed_name,
         tail_name,
         summary_name,
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -1099,6 +1098,7 @@ def build_chain_summary(
         l2norm_k_slots,
         l2norm_k_expand_num,
     )
+    key = (*disk_key, int(device))
     if compile_host is not None or key not in chain_summary_cache:
         tinv_cfg = gdn_tinv_f16.build_cfg(
             io_dtype,
@@ -1190,7 +1190,7 @@ def build_chain_summary(
             l2norm_k_expand_num,
             from_dlpack(l2norm_k, assumed_align=16).mark_layout_dynamic(leading_dim=len(l2norm_k.shape) - 1) if l2norm_k is not None else None,
             float(l2norm_eps),
-            cache_key=repr((__name__, key)),
+            cache_key=repr((__name__, disk_key)),
             symbol="frost_la_gdn_chain_summary_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )

@@ -29,6 +29,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from cudnn._cutlass_compat import LayoutEnum, SmemAllocator, TmemAllocator
+from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 from cutlass.cute.nvgpu import cpasync, tcgen05
 import cutlass.pipeline as pipeline
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
@@ -554,11 +555,10 @@ class BlockScaledMoEGroupedGemmWgradDenseKernel(BlockScaledMoEGroupedGemmWgradKe
         if cutlass.const_expr(self._trigger_after_wait):
             cute.arch.griddepcontrol_launch_dependents()
 
-        # TMEM: epilogue warp 0 allocates, and the MMA and epilogue warps wait at this one site: the allocation
-        # barrier is aligned, so every warp must reach it at the same instruction.
+        # TMEM: epilogue warp 0 allocates, and the MMA and epilogue warps wait at this one site.
         tmem.allocate(self.num_tmem_alloc_cols)
         if warp_idx <= self.mma_warp_id:
-            tmem.wait_for_alloc()
+            named_barrier_sync_unaligned(tmem_alloc_barrier.barrier_id, tmem_alloc_barrier.num_threads)
 
         # =================================================================
         # Scheduler warp
