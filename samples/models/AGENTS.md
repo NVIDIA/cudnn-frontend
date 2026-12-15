@@ -6,6 +6,11 @@ and a self-check against a plain-PyTorch reference. Start with [README.md](READM
 [../../AGENTS.md](../../AGENTS.md). Host tests in `test/python/misc/test_model_samples_*.py` hold sentences of this file
 verbatim: run them after editing it.
 
+The program is three files by role -- `run.py`, the entry point and the phases of a run; `run_options.py`, its flags, help
+text and refusals between flags; `run_report.py`, what a run prints and writes beside its phases -- and at module level each
+imports the standard library and the modules beside it, never `cudnn`, PyTorch or the helper layer (a host test loads the
+program in a fresh interpreter and holds it).
+
 ## The tripwire
 
 A model sample has no socket, no request queue and no admission of work while a step runs. The set of sequences is fixed
@@ -15,7 +20,7 @@ only together with a kernel, with the reference chain of a block that a kernel i
 entry. A library's own tuner may choose among that library's kernels for a call a row names; the choice is printed with
 the kernel check and is never a row. A change that needs any of these does not belong in a model sample.
 
-Also out: a `generate()` method on the helper layer (the loop is in the script), stop strings, constrained output, logit
+Also out: a `generate()` method on the helper layer (the loop is in the program), stop strings, constrained output, logit
 processors, tool-call parsing of the output, automatic choice of a stack or a route. A field of a request body that asks
 for one of them is a row of the table of rule 18 and is refused there by name, never served in part. A field that table
 does not hold is printed as not known and ignored, so a new name for one of them goes into the table.
@@ -57,7 +62,7 @@ does not hold is printed as not known and ignored, so a new name for one of them
      -- a sample switches the provider's own download off before its first use, and a binary that is not on the machine
      is named with the fix: a `SKIP` where a package or a directory is there and does not hold it, the stop of rule 1
      where no package of the binaries is installed.
-6. **The sample's stack is `native`.** It is the default of every script, with a checkpoint and without one, and its
+6. **The sample's stack is `native`.** It is the default of every run, plain or with draft tokens, with a checkpoint and without one, and its
    plain decode step is recorded once and replayed (rule 20); never chosen by what is installed, and never replaced:
    a missing package of it stops the run (rule 1). `native` is every block on a kernel that works on the stored
    weights. Every other stack is for functional validation, runs only where `--stack` names it, is launched from
@@ -112,7 +117,8 @@ does not hold is printed as not known and ignored, so a new name for one of them
      weights`: fails by block and layer). An adapter never writes into its weight.
    - A row that is a reference chain or a multiply over a dequantised copy carries a `fallback` reason. A row no test of
      this repository runs prints `unverified in CI`.
-9. **A default run is a test.** A GPU test loads each sample's default run by path and records its verdict in the job log;
+9. **A default run is a test.** A GPU test loads the program by path, makes the plain default run and the seeded run with
+   draft tokens, and records each verdict in the job log;
    a required run that skips is uncovered, not passing. Host-only behaviour is tested under `test/python/misc/`.
 10. **The reference accumulates in fp64** and keeps every intermediate cast of the chain it models
     ([../../test/AGENTS.md](../../test/AGENTS.md): "fp32 operands and TF32 references"). The report prints its precision.
@@ -196,8 +202,8 @@ does not hold is printed as not known and ignored, so a new name for one of them
     one text: with several sequence counts the first count writes it and later counts report whether their sequence 0
     matched. No run line goes to standard output even when standard error is closed (`print` with no stream writes to
     standard output). The GPU test of a default run holds both streams, in this process and in a fresh interpreter.
-18. **A request body is answered field by field, beside the script.** A sample that takes the request body of a chat
-    client parses it in one module beside the family's scripts (`serving_options.py`), as data: fields read, fields stated or
+18. **A request body is answered field by field, beside the program.** A sample that takes the request body of a chat
+    client parses it in one module beside the program (`serving_options.py`), as data: fields read, fields stated or
     unused, and for every output-changing field the values at which it changes nothing.
     - Such a field at another value is an `ERROR` naming the field, value, reason and what is accepted. An unknown field is
       printed and ignored; nothing is dropped silently or decoded otherwise than the table says.
@@ -225,7 +231,7 @@ does not hold is printed as not known and ignored, so a new name for one of them
     The screen is rendered from the data the report file holds and from nothing else, at no more than 110 characters a
     line; a line of it that would be longer breaks at a separator or between two words. An ordinary run prints nothing
     of the mode and does not import the mode's module: the mode is a branch of its own in the
-    script, and a pull request that touches the loop, the census, the checks or the timing shows the area's plain runs
+    program, and a pull request that touches the loop, the census, the checks or the timing shows the area's plain runs
     line by line against the tree it started from (`test/python/misc/test_model_samples_perf.py`).
     The GPU is observed through the driver's `nvidia-smi` tool in child processes, with no package added, and never by
     a call of the timing process inside a request: the sampler is started in front of the warm-up request and its
@@ -271,6 +277,32 @@ does not hold is printed as not known and ignored, so a new name for one of them
       holds initialises it, and the entry's adapter states that launch (`recording_only`).
     - A test that keeps a session with a recorded step releases it (`Session.close`): a sequence the collector
       destroys inside a later recording invalidates that recording.
+21. **The wiring file calls blocks and takes views.** A family's `wiring.py` is how its layers are called: every block
+    call of every pass, in order, one call a line with the dtype and shape of what it hands back at the published
+    widths -- a step of the model (`layer`, `head`, `step`) and the drafter's passes (`draft_pass`, `draft_head`,
+    `draft`) -- and the same order as data (`STEP_LAYER`, `DRAFT_BODY`, `DRAFT_HEAD`, `step_calls`): the lists
+    `wiring()` and `sites()` are made from, for a plan and the kernel check. A new block call, call site or pass goes
+    into that file and its lists, not into a class or the program; the model's `sites()` and `calls()` name a step's
+    call sites and count its calls per block with code of their own, and follow in the same change.
+    - In the file: `call(block, layer, *operands)` and the unpacking of what it hands back; a view by host integers
+      (a slice, `unflatten`, a row select, a cache as the view a pass works on); a row count read from a shape;
+      arithmetic on host integers (a position, the rows per sequence); the loop over layers or passes; a branch on a
+      layer's kind or on whether a residual stream exists yet; and the one `torch.stack` that puts the proposals of a
+      step's passes side by side.
+    - Not in the file: a value read back from the device, a branch on a tensor value, arithmetic on a tensor or a
+      copy of one; a refusal or a check of an argument; the state's books; geometry, the tensor list, the load; a
+      kernel, library or stack name (which kernel serves a block is a row of `configs.py`); the loop over steps, the
+      recorded step, the checks, the report.
+    - What a pass refuses and what it leaves on the state belong to the class that calls the wiring
+      (`QwenDense.step`; `QwenDenseDrafter.body`, `propose`, `draft`). Every refusal stands in front of the first
+      call, so a refused pass ran no block; an operand that is not a tensor of the pass (the attention operands of
+      the drafter's layer) is built there once and handed in.
+    - Detector: `test/python/misc/test_model_samples_wiring.py` runs the functions on recording stand-ins for the
+      blocks and holds the calls -- block, layer, call site, order -- to the lists and to `wiring()`, `sites()` and
+      `calls()`, the operand flow call by call, and what is applied to a tensor: every tensor of a run raises for any
+      torch function but a row count, a view -- held to stand in the memory of its source -- and that `stack`. A new
+      function of the file gets its run there. A refusal, a kernel name and geometry in the file raise nothing
+      there: a review holds them.
 
 ## Checks, tests and kernels: lessons
 
@@ -308,8 +340,9 @@ Each item below once let a wrong provider or a wrong text pass every test; the h
   through); the stand-in keeps the library's defaults and records what it is handed.
 - A number pinned in a test moves with the table: derive it from the plan where possible, else list it among what a new
   row changes.
-- A README call or command block is run as written by a host test; a section names only flags a script of the folder
-  has; a README block showing a run's output is rendered from the printing code; say under a shown call what it reads
+- A README call is run as written by a host test. A command block of a page and the flags a section names are held by
+  the page's reviewer: each command is given to the program's own parser, and a section names only flags the program
+  has. A README block showing a run's output is rendered from the printing code; say under a shown call what it reads
   beyond what it prints.
 
 **Kernel check and census**
@@ -496,20 +529,22 @@ A session that is handed the drafter runs the whole step of speculative decoding
 - The names beside a snippet are run as the text says they may be. In the README loop a session that was not handed the checkpoint drew seeded weights, and the drafter's with them, without a word (it now refuses the drafter of a checkpoint by name). The README loop runs as written in a test.
 - Shared weights are described at the session that loaded them: the load now follows `share=` to its end (`Session._weights_owner`) and draws a seeded drafter from the seed its checkpoint records.
 
-## What building the speculative script taught
+## What building the run with draft tokens taught
 
-`02_speculative_decode.py` runs the speculative step for one request: its own loop, the speculative
+A run with draft tokens (`run.py --draft-tokens N`; a script of its own when it was built) runs the speculative step
+for one request: its own loop, the speculative
 configuration key by key, the comparison with decode steps and the checks of every run.
 
 - A configuration that selects what is launched has no class "printed and ignored". Unknown keys are `ERROR`; keys that
   are read must be named (a key left to a default selects another launch set); a refused key's value is not printed.
-- A script that compares where another checks nothing needs the verdict's order. A failed line is `FAIL` on every stack,
-  in both scripts; one host test holds both `_verdict` functions to each other and to the README table.
-- What the library's comparison cannot see, the script holds itself. It compares the ids of both arms, with three wrong
+- A run that compares where another checks nothing needs the verdict's order. A failed line is `FAIL` on every stack,
+  in both kinds of run; one host test holds the one `_verdict` function over every input, and the README table of the
+  verdicts is held against it by the page's reviewer.
+- What the library's comparison cannot see, the run holds itself. It compares the ids of both arms, with three wrong
   loops run through `main()` on host and device.
 - A default follows what it is the default of. A scheduled run needs enough new tokens to keep every count once: 17 at five drafted tokens, 38 at eight. The default follows the schedule; a typed count is still held.
-- A flag that is declared in order to be refused is still a string of the script. Tests ask each script whether it takes
-  the flag.
+- A flag that one kind of run refuses is still a flag of the program. Tests ask the program whether it takes the flag
+  alone and beside `--draft-tokens`.
 - A refusal belongs where the object is built. `Session` refuses a checkpoint's drafter without a checkpoint and a
   drafter of other widths, before a plan.
 - A stand-in that rounds otherwise is not given the product's band. The test says which line fails at the default.
@@ -534,7 +569,7 @@ Three blocks of `native` are library multiplies; the stack calls FlashInfer for 
   `if __name__ == "__main__":` guard.
 - When a stack gains rows, every dated README run of it is of another row set: name the rows it selected.
 - A figure of a greedy run on a checkpoint is a figure of a row set as well. A library multiply is inside the reference band but not the replaced multiply's bytes: with the three library rows the plain run of the default prompt was another text, and the speculative loop kept 3.27 tokens a step where it had kept 3.22 on the cuDNN Frontend rows. Such a figure is stated per row set that ran, each with its versions; it is never carried over.
-- A row a stack gains is a row of every script that plans the stack. The speculative script arrived while `native` had no library row. When the rows of a stack change, every script of the family is run on that stack again, and what it says of the stack is read.
+- A row a stack gains is a row of every kind of run that plans the stack. The run with draft tokens arrived while `native` had no library row. When the rows of a stack change, every kind of run of the family is made on that stack again, and what it says of the stack is read.
 
 ## What the attention preparation's row taught
 

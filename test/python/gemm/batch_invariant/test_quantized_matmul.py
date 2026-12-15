@@ -210,3 +210,43 @@ def test_quantized_pipeline_refill(gemm_device, fmt):
         ),
         validation=stress_validation(gemm_device, cluster=cluster_size),
     )
+
+
+TMEM_WAIT_PROBE = """
+import sys
+
+import torch
+
+from gemm.batch_invariant.quantized_matmul import build_quantized, make_case
+
+build_quantized(make_case(sys.argv[1], "cuda", m=64, n=256, k=512, batch=1), torch.bfloat16)()
+torch.cuda.synchronize()
+"""
+
+
+@pytest.mark.parametrize("fmt", ["mxfp8", "groupwise"], ids=["blockscaled", "blockwise_fp8"])
+def test_tmem_alloc_wait_is_a_subset_barrier(gemm_device, fmt, tmp_path):
+    """The TMA warp skips the TMEM-allocation wait, so only the unaligned ``barrier.sync`` may name that barrier: the aligned
+    ``bar.sync`` promises that every thread of the CTA executes it.
+
+    Compiled in a fresh process, so no cache skips the compile."""
+    import os
+    import re
+    import subprocess
+    import sys
+
+    from cudnn.gemm.batch_invariant._quantized.operands import BAR_TMEM_ALLOC
+
+    env = dict(
+        os.environ,
+        CUDNN_FRONTEND_DISABLE_COMPILED_CACHE="1",
+        CUTE_DSL_DISABLE_FILE_CACHING="1",
+        CUTE_DSL_KEEP="ptx",
+        CUTE_DSL_DUMP_DIR=str(tmp_path),
+        PYTHONPATH=os.pathsep.join(sys.path),
+    )
+    proc = subprocess.run([sys.executable, "-c", TMEM_WAIT_PROBE, fmt], env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr[-4000:]
+    ptx = "".join(path.read_text() for path in tmp_path.rglob("*.ptx"))
+    forms = re.findall(rf"^\s*(?:@!?%\w+\s+)?(bar\.sync|barrier\.sync(?:\.aligned)?)\s+{BAR_TMEM_ALLOC}\s*,", ptx, re.M)
+    assert forms and set(forms) == {"barrier.sync"}, forms

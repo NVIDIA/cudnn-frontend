@@ -97,6 +97,8 @@ def frost_qsa_compact(
     mode,
 ):
     tid = cute.arch.thread_idx()[0]
+    if cutlass.const_expr(mode is None):
+        cute.arch.griddepcontrol_launch_dependents()
     rows_per_warp = cutlass.const_expr(8 if mode is not None else 1)
     row0 = cute.arch.block_idx()[0] * (4 * rows_per_warp) + tid // 32
     lane = tid % 32

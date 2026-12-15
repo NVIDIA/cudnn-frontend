@@ -10,6 +10,17 @@ import torch
 from cudnn._torch_stream import record_streams, stream_context
 from cudnn._tupledict import TupleDict
 
+_SCORE_CTAS_PER_SM = 32
+
+
+def _score_grid_y(device, max_q, heads, batch):
+    """Key-tile CTAs per token tile: just enough to fill the GPU, so each CTA keeps its queries in registers across many key tiles."""
+    from cudnn._device import device_info
+
+    token_tiles = -(-max_q // max(1, 16 // heads)) * min(batch, 65535)
+    target = device_info(device.index if device.index is not None else torch.cuda.current_device()).sm_count * _SCORE_CTAS_PER_SM
+    return max(1, -(-target // max(1, token_tiles)))
+
 
 def select(
     q,
@@ -88,7 +99,7 @@ def select(
             dtype = {torch.bfloat16: cutlass.BFloat16, torch.float16: cutlass.Float16, torch.float8_e4m3fn: cutlass.Float8E4M3FN}[q.dtype]
             wdtype = None if weights is None else (cutlass.BFloat16 if weights.dtype == torch.bfloat16 else cutlass.Float32)
             launch_stream = cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream)
-            compile_score(heads, dtype, wdtype, pos is not None)(
+            compile_score(heads, dtype, wdtype, pos is not None, k.data_ptr() % 16 == 0)(
                 q,
                 k,
                 weights,
@@ -99,6 +110,7 @@ def select(
                 float(scale),
                 ratio,
                 max_q,
+                _score_grid_y(q.device, max_q, heads, batch),
                 launch_stream,
             )
             if scores_only:

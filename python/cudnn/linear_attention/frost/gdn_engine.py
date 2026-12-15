@@ -10,8 +10,6 @@ from __future__ import annotations
 
 import math
 from operator import itemgetter
-from typing import NamedTuple, Tuple
-
 import cudnn
 from cudnn import cpp_launcher
 from cudnn.engines.base import BaseEngine, CompiledPlan, require_stream
@@ -21,7 +19,7 @@ from cudnn.frost.device import compute_capability, current_device, multiprocesso
 from cudnn.frost.workspace import WorkspaceLayout, carve_plan
 from ..graph_analyzer import analyze, qk_l2norm_eps
 from .common.context import backward_context, forward_apply_context, forward_context
-from .engine import FrostLaPlan, context_gate, frost_la_gate, summary_support_gates
+from .engine import FrostLaPlan, LevelFacts, context_gate, frost_la_gate, level_plan_refusal, summary_support_gates
 
 TMA_PORTS = frozenset({"q", "k", "v", "O", "dO", "dQ", "dK", "dV", "state_checkpoints", "initial_state", "final_state"})
 
@@ -105,77 +103,6 @@ def gdn_support_gates(engine: str, facts) -> None:
         raise NotImplementedError(
             f"{engine}: 'state_checkpoints' must be {' or '.join(str(w) for w in checkpoint_dtypes)}, got {facts.state_checkpoints_out_dtype}"
         )
-
-
-class LevelFacts(NamedTuple):
-    """What decides whether a forward plan takes the prefill kernel's levelled table (``level_plan_refusal``)."""
-
-    io_name: str
-    dim_k: int
-    dim_v: int
-    heads_out: int
-    heads_key: int
-    num_seqs: int
-    rows: int  # token rows of the batch
-    b_t: int
-    num_sm: int
-    compute_capability: Tuple[int, int]  # of the part the plan is built for
-    expand_num: int = 1
-    gdn: bool = True
-    scheme: str = "uncut"  # "uncut", or the scheme the plan chose in its place: chain, dv_split, warmup
-    batch_invariant: bool = False
-    tail: bool = False
-    ragged_pieces: bool = False
-    state_in_place: bool = True  # one fp32 state table is the seed and receives the final state
-    folded_seed: bool = False  # preceding summaries or a composed initial state
-    checkpoints: bool = False
-
-
-def level_plan_refusal(kernel_module, facts: LevelFacts):
-    """Why a forward plan keeps the uncut table, or ``None`` where it takes the levelled one.  The levelled table cuts a
-    (sequence, head) tile at a share border and runs it as two items that hand the fp32 state over through its stored
-    row, so it needs: the kernel's level build at this geometry; a GDN plan that is the uncut one with nothing in front
-    of or behind the prefill (no chain group, value-width split, cut table or ragged pieces); a schedule that may
-    depend on the batch; one fp32 state table as seed and final state, with no folded seed; no checkpoint (a checkpoint
-    row belongs to one item); no sub-token expansion; a total that divides into sequences of one length (the prologue
-    checks the lengths themselves); value heads in whole groups per key head; a shape the table can be laid out for; and
-    a cell that was measured (``LEVEL_MEASURED_CELLS``).  A tail -- the plan's last partial wave as a launch of its own
-    -- keeps a batch no line names on the uncut table; at a measured cell the levelled table runs the whole batch in
-    the tail's place."""
-    from .common.host import get_dtype
-    from .common.split_k import level_plan_shape
-
-    if not kernel_module.level_plan_form(get_dtype(facts.io_name), facts.dim_k, facts.dim_v):
-        return "level_plan_form"
-    if not facts.gdn or facts.scheme != "uncut":
-        return "scheme"
-    if facts.batch_invariant:
-        return "batch_invariant"
-    if facts.ragged_pieces:
-        return "tail"
-    if not facts.state_in_place or facts.folded_seed:
-        return "state"
-    if facts.checkpoints:
-        return "checkpoints"
-    if facts.expand_num != 1:
-        return "expand_num"
-    if facts.num_seqs < 1 or facts.rows % facts.num_seqs != 0:
-        return "lengths"
-    if facts.heads_key < 1 or facts.heads_out % facts.heads_key != 0:
-        return "heads"
-    group = facts.heads_out // facts.heads_key
-    n_tiles = facts.num_seqs * facts.heads_out
-    chunks = -(-(facts.rows // facts.num_seqs) // facts.b_t)
-    cell = kernel_module.LevelCell(
-        tuple(facts.compute_capability), facts.num_sm, facts.io_name, facts.dim_k, facts.dim_v, facts.heads_key, facts.heads_out, facts.num_seqs, chunks
-    )
-    if facts.tail and not kernel_module.level_plan_listed(cell):
-        return "tail"
-    if not level_plan_shape(n_tiles, chunks, facts.num_sm, facts.heads_out, group):
-        return "shape"
-    if not kernel_module.level_plan_cell(cell):
-        return "cell"
-    return None
 
 
 class GdnFrostEngine(BaseEngine):
@@ -347,7 +274,7 @@ class CompiledGdn:
             chain_tail = self.tail is not None and not self.tail.dv_split
             if chain_tail and chain_by_cost and not chain_pays(pieces=self.tail.pieces, num_seqs=B, total_tokens=self.q_rows, tail=True):
                 self.tail = None
-        # The levelled table (level_plan_refusal); everything else keeps the plan above.  A measured cell's levelled table
+        # The levelled table (level_plan_refusal); everything else keeps the plan above.  Where the levelled table is taken it
         # runs the whole batch: it ranks above the tail, which is dropped there.
         if self.call_invariant and (self.chain or self.dv_split or self.split or self.tail is not None or self.ragged_pieces):
             raise ValueError(f"{self.plan_name}: call_invariant runs one uncut item per sequence and head (batch_invariant, no chain of pieces)")
@@ -366,10 +293,9 @@ class CompiledGdn:
                 num_sm=self.num_sm,
                 compute_capability=compute_capability(self.device),
                 expand_num=self.expand_num,
-                gdn=node.node_type.name == "GDN",
                 scheme="chain" if self.chain else "dv_split" if self.dv_split else "warmup" if self.split else "uncut",
                 batch_invariant=self.batch_invariant,
-                tail=self.tail is not None,
+                tail_pieces=self.tail.pieces if self.tail is not None and not self.tail.dv_split else 0,
                 ragged_pieces=bool(self.ragged_pieces),
                 state_in_place=bool(
                     self.overwrite_initial_state
@@ -379,6 +305,7 @@ class CompiledGdn:
                 ),
                 folded_seed="preceding_state_update" in node.inputs or "composed_initial_state" in node.inputs,
                 checkpoints=bool(self.checkpoint or self.has_state_checkpoints),
+                context=bool(node.params.get("output_context", False)),
             ),
         )
         self.level_plan = self.level_refusal is None
@@ -397,31 +324,6 @@ class CompiledGdn:
         if self.output_context:
             from .kernel import gdn_tinv_f16 as tinv_module
 
-            cell_refusal = level_plan_refusal(
-                kernel_module,
-                LevelFacts(
-                    io_name=self.io_name,
-                    dim_k=K,
-                    dim_v=V,
-                    heads_out=HO,
-                    heads_key=HK,
-                    num_seqs=B,
-                    rows=self.q_rows,
-                    b_t=self.b_t,
-                    num_sm=self.num_sm,
-                    compute_capability=compute_capability(self.device),
-                    expand_num=self.expand_num,
-                    gdn=node.node_type.name == "GDN",
-                    scheme="uncut",
-                    batch_invariant=False,
-                    tail=True,
-                    ragged_pieces=False,
-                    state_in_place=True,
-                    folded_seed=False,
-                    checkpoints=False,
-                ),
-            )
-            level_cell = cell_refusal is None
             self.context = forward_apply_context(
                 self.plan_name,
                 normalized_rows=True,
@@ -442,7 +344,7 @@ class CompiledGdn:
                 use_qk_l2norm=self.use_qk_l2norm,
                 tinv_rows=tinv_module.tinv_rows,
                 has_preceding=has_preceding,
-                save_piece_states=not level_cell,
+                save_piece_states=True,
             )
             self.context_size = self.context.size
             self.has_context = self.context_size > 0
@@ -1288,34 +1190,8 @@ class CompiledGdnBwd:
         self.context = None
         has_preceding = "preceding_state_update" in node.inputs or "composed_initial_state" in node.inputs
         if self.context_from_forward:
-            from .kernel import gdn_prefill_f16 as prefill_module
             from .kernel import gdn_tinv_f16 as tinv_module
 
-            cell_refusal = level_plan_refusal(
-                prefill_module,
-                LevelFacts(
-                    io_name=self.io_name,
-                    dim_k=K,
-                    dim_v=V,
-                    heads_out=HO,
-                    heads_key=HK,
-                    num_seqs=B,
-                    rows=self.q_rows,
-                    b_t=self.b_t,
-                    num_sm=self.num_sm,
-                    compute_capability=compute_capability(self.device),
-                    expand_num=self.expand_num,
-                    gdn=node.node_type.name == "GDN_BWD",
-                    scheme="uncut",
-                    batch_invariant=False,
-                    tail=True,
-                    ragged_pieces=False,
-                    state_in_place=True,
-                    folded_seed=False,
-                    checkpoints=False,
-                ),
-            )
-            level_cell = cell_refusal is None
             self.context = forward_apply_context(
                 self.plan_name,
                 normalized_rows=True,
@@ -1336,7 +1212,7 @@ class CompiledGdnBwd:
                 use_qk_l2norm=self.use_qk_l2norm,
                 tinv_rows=tinv_module.tinv_rows,
                 has_preceding=has_preceding,
-                save_piece_states=not level_cell,
+                save_piece_states=True,
             )
         elif self.has_context:
             from .kernel import gdn_tinv_f16 as tinv_module
