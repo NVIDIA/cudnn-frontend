@@ -9,6 +9,7 @@ from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 from cuda.bindings import driver as cuda
 import torch
 
+from cudnn._cutlass_compat import AddressSpace
 from ._nvfp4 import mma_operand
 from ._nvfp4_pack import _forward_scale, _gate_values
 from ._nvfp4_peer import PeerKernels
@@ -91,7 +92,7 @@ class ForwardPack:
                 addr = peers[token // self.tokens]
                 vals.fill(0.0)
                 if slot >= 0:
-                    x = cute.make_ptr(cutlass.BFloat16, addr, cute.AddressSpace.gmem)
+                    x = cute.make_ptr(cutlass.BFloat16, addr, AddressSpace.gmem)
                     src = x + (token % self.tokens) * self.h + block * 16
                     raw = cute.make_rmem_tensor((16,), cutlass.BFloat16)
                     cute.autovec_copy(cute.make_tensor(src.align(16), cute.make_layout(16)), raw)
@@ -99,7 +100,7 @@ class ForwardPack:
                 if block == 0:
                     p = cutlass.Float32(0)
                     if slot >= 0:
-                        pptr = cute.make_ptr(cutlass.Float32, addr + self.tokens * self.h * 2, cute.AddressSpace.gmem)
+                        pptr = cute.make_ptr(cutlass.Float32, addr + self.tokens * self.h * 2, AddressSpace.gmem)
                         p = cute.arch.load(pptr + source % (self.tokens * self.k), cutlass.Float32)
                     prob[row] = p
                 encode = norm[0]
@@ -160,7 +161,7 @@ class ForwardReturn:
             row = at // words
             slot = slots[cutlass.Int64(base) * 256 + row]
             if slot >= 0:
-                ptr = cute.make_ptr(cutlass.BFloat16, peers[slot // self.slots] + self.dx_offset, cute.AddressSpace.gmem)
+                ptr = cute.make_ptr(cutlass.BFloat16, peers[slot // self.slots] + self.dx_offset, AddressSpace.gmem)
                 scale = alpha[owners[row // 256]]
                 raw = cute.make_rmem_tensor((4,), cutlass.Float32)
                 result = cute.make_rmem_tensor((4,), cutlass.BFloat16)

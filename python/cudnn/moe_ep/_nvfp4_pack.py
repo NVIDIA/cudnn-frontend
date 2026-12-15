@@ -9,7 +9,7 @@ from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 from cuda.bindings import driver as cuda
 import torch
 
-from cudnn._cutlass_compat import SmemAllocator
+from cudnn._cutlass_compat import AddressSpace, SmemAllocator
 from cudnn.frost.tile_dsl.pointwise import div_rn_f32, opaque_f32_bits
 from cudnn.quantize.nvfp4_training.primitives import pack_e2m1_16_sr, philox4x32_7, rht16_inplace
 
@@ -377,7 +377,7 @@ class SwiGLUBackward:
         valid_row = slots[row] >= cutlass.Int64(0)
         if cutlass.const_expr(self.bound):
             start = (base[0] + offset) * 256 * 2 * self.width
-            ptr = cute.make_ptr(cutlass.Float32, pre[self.field], cute.AddressSpace.gmem) + start
+            ptr = cute.make_ptr(cutlass.Float32, pre[self.field], AddressSpace.gmem) + start
             preact = cute.make_tensor(ptr, cute.make_layout((self.rows, 2 * self.width), stride=(2 * self.width, 1)))
         else:
             preact = pre
@@ -622,7 +622,7 @@ class DualPack:
         if cutlass.const_expr(self.local_pre):
             pre_ptr = pre.iterator + row * self.width
         else:
-            pre_ptr = cute.make_ptr(cutlass.Float32, pre[self.pre_field], cute.AddressSpace.gmem)
+            pre_ptr = cute.make_ptr(cutlass.Float32, pre[self.pre_field], AddressSpace.gmem)
             pre_ptr = pre_ptr + (tile_base * 256 + row) * self.width
         pitch = 260
         sm = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_layout(2 * 16 * pitch), byte_alignment=16)
@@ -735,8 +735,8 @@ class DualPack:
             scale_u8 = scale.bitcast(cutlass.Uint8)
             data_addr = table[self.data_field]
             if data_addr != cutlass.Int64(0):
-                data = cute.make_ptr(cutlass.Int64, data_addr, cute.AddressSpace.gmem)
-                scales = cute.make_ptr(cutlass.Uint8, table[self.scale_field], cute.AddressSpace.gmem)
+                data = cute.make_ptr(cutlass.Int64, data_addr, AddressSpace.gmem)
+                scales = cute.make_ptr(cutlass.Uint8, table[self.scale_field], AddressSpace.gmem)
                 cute.arch.store(data + at, packed)
                 cute.arch.store(scales + at, scale_u8)
             if cutlass.const_expr(self.fused_grouped_out):
@@ -774,8 +774,8 @@ class DualPack:
                     at_a = (g_tile * inner + ch) * 16 + rb % 16
                     fc2_a_addr = table[self.fc2_a_field]
                     if fc2_a_addr != cutlass.Int64(0):
-                        fc2_a_ptr = cute.make_ptr(cutlass.Int64, fc2_a_addr, cute.AddressSpace.gmem)
-                        fc2_sfa_ptr = cute.make_ptr(cutlass.Uint8, table[self.fc2_sfa_field], cute.AddressSpace.gmem)
+                        fc2_a_ptr = cute.make_ptr(cutlass.Int64, fc2_a_addr, AddressSpace.gmem)
+                        fc2_sfa_ptr = cute.make_ptr(cutlass.Uint8, table[self.fc2_sfa_field], AddressSpace.gmem)
                         cute.arch.store(fc2_a_ptr + at_a, a_packed)
                         cute.arch.store(fc2_sfa_ptr + at_a, a_scale_u8)
                     if cutlass.const_expr(self.fused_grouped_a):
@@ -991,11 +991,11 @@ class DualPack:
                         if slot >= 0:
                             token = slot // self.top_k
                             peer = x[token // self.tokens]
-                            ptr = cute.make_ptr(cutlass.BFloat16, peer, cute.AddressSpace.gmem)
+                            ptr = cute.make_ptr(cutlass.BFloat16, peer, AddressSpace.gmem)
                             src = ptr + token % self.tokens * self.width + col
                             cute.autovec_copy(cute.make_tensor(src.align(16), cute.make_layout(16)), raw)
                             if col == 0:
-                                prob_ptr = cute.make_ptr(cutlass.Float32, peer + self.tokens * self.width * 2, cute.AddressSpace.gmem)
+                                prob_ptr = cute.make_ptr(cutlass.Float32, peer + self.tokens * self.width * 2, AddressSpace.gmem)
                                 p = cute.arch.load(prob_ptr + slot % (self.top_k * self.tokens), cutlass.Float32)
                         if col == 0:
                             prob[row] = p
@@ -1033,8 +1033,8 @@ class DualPack:
                     )
                     scale_u8 = scale.bitcast(cutlass.Uint8)
                     if data_addr != cutlass.Int64(0):
-                        data = cute.make_ptr(cutlass.Int64, data_addr, cute.AddressSpace.gmem)
-                        scales = cute.make_ptr(cutlass.Uint8, scale_addr, cute.AddressSpace.gmem)
+                        data = cute.make_ptr(cutlass.Int64, data_addr, AddressSpace.gmem)
+                        scales = cute.make_ptr(cutlass.Uint8, scale_addr, AddressSpace.gmem)
                         cute.arch.store(data + at, packed)
                         cute.arch.store(scales + at, scale_u8)
                     if cutlass.const_expr(self.fused_grouped_out):
@@ -1077,11 +1077,11 @@ class DualPack:
                         if slot >= 0:
                             token = slot // self.top_k
                             peer = x[token // self.tokens]
-                            ptr = cute.make_ptr(cutlass.BFloat16, peer, cute.AddressSpace.gmem)
+                            ptr = cute.make_ptr(cutlass.BFloat16, peer, AddressSpace.gmem)
                             src = ptr + token % self.tokens * self.width + col
                             cute.autovec_copy(cute.make_tensor(src.align(16), cute.make_layout(16)), raw)
                             if col == 0:
-                                prob_ptr = cute.make_ptr(cutlass.Float32, peer + self.tokens * self.width * 2, cute.AddressSpace.gmem)
+                                prob_ptr = cute.make_ptr(cutlass.Float32, peer + self.tokens * self.width * 2, AddressSpace.gmem)
                                 p = cute.arch.load(prob_ptr + slot % (self.top_k * self.tokens), cutlass.Float32)
                         if col == 0:
                             prob[row] = p
@@ -1122,8 +1122,8 @@ class DualPack:
                     scale_u8 = scale.bitcast(cutlass.Uint8)
                     data_addr = table[self.data_field]
                     if data_addr != cutlass.Int64(0):
-                        data = cute.make_ptr(cutlass.Int64, data_addr, cute.AddressSpace.gmem)
-                        scales = cute.make_ptr(cutlass.Uint8, table[self.scale_field], cute.AddressSpace.gmem)
+                        data = cute.make_ptr(cutlass.Int64, data_addr, AddressSpace.gmem)
+                        scales = cute.make_ptr(cutlass.Uint8, table[self.scale_field], AddressSpace.gmem)
                         cute.arch.store(data + at, packed)
                         cute.arch.store(scales + at, scale_u8)
                     if cutlass.const_expr(self.fused_grouped_out):
@@ -1416,8 +1416,8 @@ class GatherSwizzleX:
         gid = cute.arch.block_idx()[0] * 256 + cute.arch.thread_idx()[0]
         total = self.rows * self.groups
         step = cute.arch.grid_dim()[0] * 256
-        src_x = cute.make_ptr(cutlass.Int64, src_ptrs[0], cute.AddressSpace.gmem)
-        src_sf = cute.make_ptr(cutlass.Uint8, src_ptrs[1], cute.AddressSpace.gmem)
+        src_x = cute.make_ptr(cutlass.Int64, src_ptrs[0], AddressSpace.gmem)
+        src_sf = cute.make_ptr(cutlass.Uint8, src_ptrs[1], AddressSpace.gmem)
         base_row = (base[0] + cutlass.Int64(tile_offset)) * cutlass.Int64(256)
         while gid < total:
             row = gid // self.groups
@@ -1537,8 +1537,8 @@ class RecomputePreScaleAndPackA:
                     vals[j] = sm[j * 132 + tid]
                 packed, scale = _encode_block(vals, norm[0], rht=self.rht_wgrad, rht_sign_mask=self.rht_sign_mask)
                 at = ((tile_base + tile_idx) * self.inner + ch) * 16 + rb % 16
-                fc2_a_ptr = cute.make_ptr(cutlass.Int64, table[self.fc2_a_field], cute.AddressSpace.gmem)
-                fc2_sfa_ptr = cute.make_ptr(cutlass.Uint8, table[self.fc2_sfa_field], cute.AddressSpace.gmem)
+                fc2_a_ptr = cute.make_ptr(cutlass.Int64, table[self.fc2_a_field], AddressSpace.gmem)
+                fc2_sfa_ptr = cute.make_ptr(cutlass.Uint8, table[self.fc2_sfa_field], AddressSpace.gmem)
                 cute.arch.store(fc2_a_ptr + at, packed)
                 cute.arch.store(fc2_sfa_ptr + at, scale.bitcast(cutlass.Uint8))
 

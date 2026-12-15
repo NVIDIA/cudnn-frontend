@@ -13,7 +13,7 @@ from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 from cuda.bindings import driver as cuda
 import torch
 
-from cudnn._cutlass_compat import SmemAllocator
+from cudnn._cutlass_compat import AddressSpace, SmemAllocator
 from cudnn.frost.tile_dsl.pointwise import div_rn_f32
 from ._nvfp4_schedule import _result
 
@@ -43,7 +43,7 @@ class PeerDgradStore:
             row, col = element // n, element % n
             slot = slots[row_base + row]
             if slot >= 0:
-                dst = cute.make_ptr(cutlass.BFloat16, peers[slot // self.slots_per_rank], cute.AddressSpace.gmem)
+                dst = cute.make_ptr(cutlass.BFloat16, peers[slot // self.slots_per_rank], AddressSpace.gmem)
                 offset = (slot % self.slots_per_rank) * self.hidden + col_base + col
                 values = cute.make_rmem_tensor((vec,), cutlass.Float32)
                 for j in cutlass.range_constexpr(vec):
@@ -91,7 +91,7 @@ class PeerKernels:
                     value = cutlass.Int64(0)
                     if slot >= 0:
                         token = slot // self.k
-                        src = cute.make_ptr(cutlass.Int64, base[token // self.tokens], cute.AddressSpace.gmem)
+                        src = cute.make_ptr(cutlass.Int64, base[token // self.tokens], AddressSpace.gmem)
                         value = cute.arch.load(src + (token % self.tokens) * (self.h // 4) + word, cutlass.Int64)
                     cute.arch.store(dst + row * (self.h // 4) + word, value)
         else:
@@ -101,13 +101,13 @@ class PeerKernels:
                     val = cutlass.BFloat16(0.0)
                     if slot >= 0:
                         token = slot // self.k
-                        ptr = cute.make_ptr(cutlass.BFloat16, base[token // self.tokens], cute.AddressSpace.gmem)
+                        ptr = cute.make_ptr(cutlass.BFloat16, base[token // self.tokens], AddressSpace.gmem)
                         val = cute.make_tensor(ptr, cute.make_layout(self.tokens * self.h))[(token % self.tokens) * self.h + col]
                     y[row, col] = val
         if chunk == 0 and lane == 0:
             prob = cutlass.Float32(0)
             if slot >= 0:
-                ptr = cute.make_ptr(cutlass.Float32, base[slot // (self.tokens * self.k)] + self.prob, cute.AddressSpace.gmem)
+                ptr = cute.make_ptr(cutlass.Float32, base[slot // (self.tokens * self.k)] + self.prob, AddressSpace.gmem)
                 prob = cute.arch.load(ptr + slot % (self.tokens * self.k), cutlass.Float32)
             p[row] = prob
 
@@ -123,7 +123,7 @@ class PeerKernels:
             peer = base[slot // (self.tokens * self.k)]
             local = slot % (self.tokens * self.k)
             if cutlass.const_expr(self.local_reduce):
-                dst_bf16 = cute.make_ptr(cutlass.BFloat16, peer + self.dx, cute.AddressSpace.gmem)
+                dst_bf16 = cute.make_ptr(cutlass.BFloat16, peer + self.dx, AddressSpace.gmem)
                 for part in cutlass.range_constexpr(self.chunk // (4 * self.threads)):
                     col = chunk * self.chunk + (part * self.threads + lane) * 4
                     if col < self.h:
@@ -137,7 +137,7 @@ class PeerKernels:
                         out_bf16.store(vals.load().to(cutlass.BFloat16))
                         cute.autovec_copy(out_bf16, cute.make_tensor((dst_bf16 + local * self.h + col).align(8), cute.make_layout(4)))
             else:
-                ptr = cute.make_ptr(cutlass.Float32, peer + self.dx, cute.AddressSpace.gmem)
+                ptr = cute.make_ptr(cutlass.Float32, peer + self.dx, AddressSpace.gmem)
                 for part in cutlass.range_constexpr(self.chunk // self.threads):
                     col = chunk * self.chunk + part * self.threads + lane
                     if col < self.h:
@@ -147,7 +147,7 @@ class PeerKernels:
                                 value = div_rn_f32(value, divisor[0])
                         cute.arch.store(ptr + local * self.h + col, value)
             if chunk == 0 and lane == 0:
-                dprob = cute.make_ptr(cutlass.Float32, peer + self.dp, cute.AddressSpace.gmem)
+                dprob = cute.make_ptr(cutlass.Float32, peer + self.dp, AddressSpace.gmem)
                 cute.arch.store(dprob + local, dp[row])
             # When local_reduce is True, finish() synchronizes via handle.barrier()
             # and runs reduce_all directly, so per-chunk NVLink flag atomics are skipped.
@@ -159,7 +159,7 @@ class PeerKernels:
                 cute.arch.sync_threads()
                 token = local // self.k
                 if lane == 0:
-                    counts = cute.make_ptr(cutlass.Int32, peer + self.flags, cute.AddressSpace.gmem)
+                    counts = cute.make_ptr(cutlass.Int32, peer + self.flags, AddressSpace.gmem)
                     prior = cute.arch.atomic_add(counts + token * self.chunks + chunk, cutlass.Int32(1), sem="acq_rel", scope="sys")
                     last[0] = (prior == generation[0] * self.k + (self.k - 1)).to(cutlass.Int32)
                 cute.arch.sync_threads()
@@ -170,7 +170,7 @@ class PeerKernels:
                             total = cutlass.Float32(0)
                             for k in cutlass.range_constexpr(self.k):
                                 total += cute.arch.load(ptr + (token * self.k + k) * self.h + col, cutlass.Float32)
-                            combined = cute.make_ptr(cutlass.Uint16, peer + self.combined, cute.AddressSpace.gmem)
+                            combined = cute.make_ptr(cutlass.Uint16, peer + self.combined, AddressSpace.gmem)
                             cute.arch.store(combined + token * self.h + col, total.to(cutlass.BFloat16).bitcast(cutlass.Uint16))
 
     publish.set_name_prefix("cudnn")
@@ -182,7 +182,7 @@ class PeerKernels:
         if slot >= 0:
             peer = base[slot // (self.tokens * self.k)]
             local = slot % (self.tokens * self.k)
-            dprob = cute.make_ptr(cutlass.Float32, peer + self.dp, cute.AddressSpace.gmem)
+            dprob = cute.make_ptr(cutlass.Float32, peer + self.dp, AddressSpace.gmem)
             cute.arch.store(dprob + local, dp[row])
 
     signal_return.set_name_prefix("cudnn")

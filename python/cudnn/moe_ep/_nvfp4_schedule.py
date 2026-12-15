@@ -13,6 +13,7 @@ from cutlass import cute
 from cuda.bindings import driver as cuda
 import torch
 
+from cudnn._cutlass_compat import AddressSpace
 from cudnn._torch_stream import as_torch_stream
 
 
@@ -173,8 +174,8 @@ class WindowBindings:
         if ext_addr != cutlass.Int64(0):
             size = words[field]
             count = size * n
-            big = cute.make_ptr(cutlass.Int64, ext_addr, cute.AddressSpace.gmem) + base[0] * size
-            small = cute.make_ptr(cutlass.Int64, local[field], cute.AddressSpace.gmem)
+            big = cute.make_ptr(cutlass.Int64, ext_addr, AddressSpace.gmem) + base[0] * size
+            small = cute.make_ptr(cutlass.Int64, local[field], AddressSpace.gmem)
             large_view = cute.make_tensor(big, cute.make_layout(count))
             small_view = cute.make_tensor(small, cute.make_layout(count))
             at = cutlass.Int64(cta) * 256 + cute.arch.thread_idx()[0]
@@ -235,7 +236,7 @@ class WindowRoutes:
         slot = cutlass.Int64(-1)
         expert = cutlass.Int64(0)
         if absolute < bounds[1]:
-            src = cute.make_ptr(cutlass.Int64, pointers[self.slot_field], cute.AddressSpace.gmem)
+            src = cute.make_ptr(cutlass.Int64, pointers[self.slot_field], AddressSpace.gmem)
             slot = cute.arch.load(src + absolute * 256 + lane, cutlass.Int64)
             if lane == 0:
                 expert = owners[absolute]
