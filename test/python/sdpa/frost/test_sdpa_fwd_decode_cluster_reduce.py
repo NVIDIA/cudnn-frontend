@@ -889,13 +889,57 @@ def test_fp8_row_declines_a_request_outside_the_form(overrides, knobs, reason):
     assert engines.mismatch(caps, f, dataclasses.replace(request, cluster_reduce=None)) is None
 
 
-def test_fp8_row_admits_the_form_and_the_rule_never_marks_it():
-    """An explicit record inside the form is admitted; the heuristics never add the knob to an FP8 swap-AB set."""
+def test_fp8_row_admits_an_explicit_record_of_the_form():
     caps = SPECS[fp8_swap_ab.NAME].capabilities
     for split in range(2, 9):
         assert engines.mismatch(caps, fp8_facts(), _fp8_request(split_kv=split)) is None
-    for b in (1, 4, 32):
-        for s_kv in (512, 4096, 32768):
-            f = fp8_facts(b=b, s_kv=s_kv)
-            assert not heur.fused_selected(f, _fp8_request(cluster_reduce=None), fp8_swap_ab.NAME)
-            assert not any(k.cluster_reduce for name, k in _plans(f) if name == fp8_swap_ab.NAME)
+
+
+FP8_GRID = [
+    (b, s_kv, sm, heads, dtype)
+    for heads in ((8, 1), (32, 4), (64, 8))
+    for sm in (148, 152)
+    for b in (1, 2, 4, 8, 16, 32, 64)
+    for s_kv in (512, 4096, 32768)
+    for dtype in (cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2)
+]
+
+
+def _fp8_grid_facts(b, s_kv, sm, heads, dtype):
+    return fp8_facts(b=b, s_kv=s_kv, heads=heads, dtype=dtype, device_sm_count=sm)
+
+
+def test_fp8_rule_marks_only_admitted_sets_and_keeps_their_split(monkeypatch):
+    """A marked FP8 swap-AB set is one the row admits with the knob, within its part's unit row; clearing the knob gives the
+    unmarked list exactly (the split, so the summation order, is the set's own)."""
+    caps = SPECS[fp8_swap_ab.NAME].capabilities
+    marked, seen = {}, set()
+    for cell in FP8_GRID:
+        f = _fp8_grid_facts(*cell)
+        plans = _plans(f)
+        for name, knobs in plans:
+            if knobs.cluster_reduce and name == fp8_swap_ab.NAME:
+                assert engines.mismatch(caps, f, knobs) is None, cell
+                assert 0 < f.b * f.h_kv <= heur.FUSED_FP8_SWAP_AB_UNIT_BOUND[(f.device_sm_count, knobs.split_kv)], cell
+                seen.add((f.device_sm_count, knobs.split_kv))
+                marked[cell] = plans
+    assert seen and all(sm == 148 for sm, _ in seen), seen
+    monkeypatch.setattr(heur, "fused_selected", lambda *_: False)
+    for cell, plans in marked.items():
+        cleared = [(name, dataclasses.replace(k, cluster_reduce=None)) for name, k in plans]
+        assert cleared == _plans(_fp8_grid_facts(*cell)), cell
+
+
+def test_fp8_rule_follows_the_recorded_rows(monkeypatch):
+    """A set at a row's unit count is marked, one unit more is not; another part, an Amax output or a removed row keeps the two
+    launches."""
+    for (sm, split), units in heur.FUSED_FP8_SWAP_AB_UNIT_BOUND.items():
+        k = _fp8_request(split_kv=split, cluster_reduce=None)
+        sel = [heur.fused_selected(fp8_facts(b=b, device_sm_count=sm), k, fp8_swap_ab.NAME) for b in (1, units, units + 1)]
+        assert sel == [True, True, False], (sm, split)
+        assert not heur.fused_selected(fp8_facts(b=1, device_sm_count=152), k, fp8_swap_ab.NAME)
+        assert not heur.fused_selected(fp8_facts(b=1, cc=(10, 3), device_sm_count=sm), k, fp8_swap_ab.NAME)
+        assert not heur.fused_selected(fp8_facts(b=1, device_sm_count=sm, amax_o_t=object()), k, fp8_swap_ab.NAME)
+    monkeypatch.setattr(heur, "FUSED_FP8_SWAP_AB_UNIT_BOUND", {})
+    for cell in FP8_GRID[::7]:
+        assert all(not k.cluster_reduce for name, k in _plans(_fp8_grid_facts(*cell)) if name == fp8_swap_ab.NAME), cell

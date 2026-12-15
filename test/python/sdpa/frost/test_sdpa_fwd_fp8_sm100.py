@@ -1289,6 +1289,7 @@ def _run_thd(
     d=128,
     d_qk=None,
     d_v=None,
+    sink_max=False,
 ):
     """THD/varlen: packed [T,H,D] Q/K/V/O + per-operand ragged_offset + per-batch
     lengths (or their cu prefix-sum form).
@@ -1468,7 +1469,7 @@ def _run_thd(
             ref_kw["swa_window"] = swa_window
         if sink is not None:
             ref_kw["sinks"] = sink.flatten()
-        ob, lse_b = _ref(qb, kb, vb, dq, dk, dv, in_key, scale=scale, return_stats=True, **ref_kw)
+        ob, lse_b = _ref(qb, kb, vb, dq, dk, dv, in_key, scale=scale, return_stats=True, sink_max=sink_max, **ref_kw)
         o_ref[cu_q[b] : cu_q[b + 1]] = ob.squeeze(0).permute(1, 0, 2)
         if stats:
             lse_ref[cu_q[b] : cu_q[b + 1]] = lse_b.squeeze(0).T
@@ -1567,7 +1568,11 @@ def test_fp8_d192_d128_wide_swa_boundary_thd():
 @pytest.mark.L0
 @torch_fork_set_rng(seed=0)
 def test_fp8_d192_d128_thd_features():
-    """D192 THD composition: cu lengths, zero KV, sink, Stats, and poisoned tail."""
+    """D192 THD composition: cu lengths, zero KV, sink, Stats, and poisoned tail.
+
+    Every sequence's keys fit one KV tile. The SM100 kernel seeds the row max with the sink, so its reference casts
+    P the same way (``sink_max``); the SM107 kernel folds the sink in after the P cast, which is the default
+    reference. The two round P on different grids, up to one E5M2 step per value."""
     scale = 1.0 / math.sqrt(192)
     sink = torch.randn(1, 8, 1, 1, dtype=torch.float32, device="cuda")
     out, o_ref, a_o, a_o_ref, lse, lse_ref = _run_thd(
@@ -1585,6 +1590,7 @@ def test_fp8_d192_d128_thd_features():
         declare_totals=True,
         d_qk=192,
         d_v=128,
+        sink_max=_D128_ARCH == "sm100",
     )
     _check(out, o_ref, torch.float16, "e5m2", a_o, a_o_ref)
     torch.testing.assert_close(lse, lse_ref, atol=5e-2, rtol=3e-2, equal_nan=False)

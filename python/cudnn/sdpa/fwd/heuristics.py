@@ -4963,6 +4963,35 @@ def _fused_single_q_selected(facts, knobs: SdpaFwdKnobs) -> bool:
     return bool(getattr(cudnn._pybind_module._SdpaDenseBinder, "supports_fused_split_paged", False))
 
 
+# The D128 FP8 swap-AB tile's form, keyed (SM count, split): the most grid units (one cluster of `split` CTAs each, a unit
+# per batch and KV head) up to which every measured cell has the form ahead of the two launches. Past it a chunk that ended
+# holds its SM until its cluster's slowest chunk ends. A part without a row keeps the two launches.
+FUSED_FP8_SWAP_AB_UNIT_BOUND: Dict[Tuple[int, int], int] = {
+    (148, 2): 64,
+    (148, 4): 32,
+    (148, 8): 8,
+}
+
+
+def _fused_fp8_swap_ab_selected(facts, knobs: SdpaFwdKnobs) -> bool:
+    """:func:`fused_selected` for a listed set of the SM100 D128 FP8 swap-AB tile: its contract's admission of the form, and at
+    most :data:`FUSED_FP8_SWAP_AB_UNIT_BOUND` units for the part and the set's split."""
+    from dataclasses import replace
+
+    from .kernels.sm100.d128_fp8_swap_ab.contract import mismatch
+
+    split = int(knobs.split_kv or 1)
+    sm_count = int(facts.device_sm_count or 0)
+    if split < 2 or sm_count <= 0 or not facts.h_kv or not knobs.pack_gqa:
+        return False
+    if mismatch(facts, replace(knobs, cluster_reduce=True)) is not None:
+        return False
+    units = int(facts.b) * int(facts.h_kv)
+    if units > FUSED_FP8_SWAP_AB_UNIT_BOUND.get((sm_count, split), 0):
+        return False
+    return bool(getattr(cudnn._pybind_module._SdpaDenseBinder, "supports_fused_split_fp8", False))
+
+
 def fused_selected(facts, knobs: SdpaFwdKnobs, implementation: Optional[str] = None) -> bool:
     """Whether a LISTED knob set of the SM100 D256 swap-AB engine reduces its split inside the launch (``CLUSTER_K_REDUCE``).
     ``implementation`` (the set's resolved geometry) routes the D128 single-Q tile's sets to :func:`_fused_single_q_selected`.
@@ -4983,7 +5012,7 @@ def fused_selected(facts, knobs: SdpaFwdKnobs, implementation: Optional[str] = N
     if implementation == SINGLE_Q:
         return _fused_single_q_selected(facts, knobs)
     if implementation == FP8_SWAP_AB:
-        return False  # the FP8 swap-AB tile reduces in the launch by an explicit CLUSTER_K_REDUCE knob only
+        return _fused_fp8_swap_ab_selected(facts, knobs)
     split = int(knobs.split_kv or 1)
     sm_count = int(facts.device_sm_count or 0)
     if split < 2 or sm_count <= 0 or knobs.tile_m is None or not (knobs.pack_gqa and facts.h_kv):
