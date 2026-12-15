@@ -18,7 +18,7 @@ import cutlass.utils
 from cutlass.cute.nvgpu import OperandMajorMode
 from cuda.bindings import driver as cuda
 
-from cudnn._cutlass_compat import SmemAllocator
+from cudnn._cutlass_compat import AddressSpace, SmemAllocator
 from ._math import NVFP4_INVERSE_SPLIT
 from ._trt_blackwell.api import ProblemDesc, ImplDesc
 from ._trt_blackwell.quant_def import CombineFormat
@@ -254,7 +254,7 @@ class FastPeerGatherX:
                 cute.arch.mbarrier_wait(mbars.iterator + s, phase)
                 c_task = bid + consume * gdim
                 _, dst_addr, c_bytes = self._tma_task_desc(c_task, peer_bases, dst_data_addr, dst_sf_addr)
-                dst_ptr = cute.make_ptr(cutlass.Uint8, dst_addr, cute.AddressSpace.gmem, assumed_align=16)
+                dst_ptr = cute.make_ptr(cutlass.Uint8, dst_addr, AddressSpace.gmem, assumed_align=16)
                 cp_async_bulk_s2g_evict_first(dst_ptr, bufs.iterator + s * cutlass.Int32(self.CHUNK_BYTES), c_bytes)
                 cute.arch.cp_async_bulk_commit_group()
 
@@ -285,7 +285,7 @@ class FastPeerGatherX:
                     src_w_ptr = cute.make_ptr(
                         cutlass.Int64,
                         src_sf_u8 + cutlass.Int64(row) * self.sf_pitch + cutlass.Int64(col_w) * 8,
-                        cute.AddressSpace.gmem,
+                        AddressSpace.gmem,
                         assumed_align=8,
                     )
                     dst_sf_i64[dst_sf_base + w] = cute.arch.load(src_w_ptr, cutlass.Int64)
@@ -505,7 +505,7 @@ class FastRouteTable:
             if slot < end:
                 peer = slot // self.rank_slots
                 off = slot - peer * self.rank_slots
-                src_ptr = cute.make_ptr(cutlass.Int32, peer_bases[peer] + self.ids_off, cute.AddressSpace.gmem)
+                src_ptr = cute.make_ptr(cutlass.Int32, peer_bases[peer] + self.ids_off, AddressSpace.gmem)
                 raw_id = cute.arch.load(src_ptr + off, cutlass.Int32)
                 all_ids[slot] = raw_id
                 e = raw_id - self.first
@@ -698,11 +698,11 @@ class CheckPeerNorm:
 
     @cute.kernel
     def kernel(self, peer_bases, ok):
-        ref_ptr = cute.make_ptr(cutlass.Float32, peer_bases[0] + cutlass.Int64(self.norm_off), cute.AddressSpace.gmem)
+        ref_ptr = cute.make_ptr(cutlass.Float32, peer_bases[0] + cutlass.Int64(self.norm_off), AddressSpace.gmem)
         ref = cute.arch.load(ref_ptr, cutlass.Float32)
         same = cutlass.Uint8(1)
         for r in cutlass.range_constexpr(1, self.ep):
-            p = cute.make_ptr(cutlass.Float32, peer_bases[r] + cutlass.Int64(self.norm_off), cute.AddressSpace.gmem)
+            p = cute.make_ptr(cutlass.Float32, peer_bases[r] + cutlass.Int64(self.norm_off), AddressSpace.gmem)
             if cute.arch.load(p, cutlass.Float32) != ref:
                 same = cutlass.Uint8(0)
         ok[0] = same
@@ -925,7 +925,7 @@ class FusedForward:
         }
 
         def ptr(v):
-            return cute.runtime.make_ptr(cutlass.Uint8, v.data_ptr(), cute.AddressSpace.gmem, assumed_align=128)
+            return cute.runtime.make_ptr(cutlass.Uint8, v.data_ptr(), AddressSpace.gmem, assumed_align=128)
 
         self.args.update(
             local_workspace=ptr(self.local),

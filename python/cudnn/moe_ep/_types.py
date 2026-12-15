@@ -508,8 +508,8 @@ class MoeEpNvfp4FusedForwardWeights:
         q2 = nvfp4_weight_2d_quantize_forward(w2, enc2, return_transpose=False, swizzle_scales=True, gate_up_interleave=False)
         in_norm = torch.ones((1,), dtype=torch.float32, device=dev) if input_norm is None else input_norm.to(device=dev, dtype=torch.float32).reshape(1)
         a1_norm = torch.ones((e,), dtype=torch.float32, device=dev) if fc1_norm_const is None else fc1_norm_const.to(device=dev, dtype=torch.float32).reshape(e)
-        fc31_alpha = (1.0 / (in_norm * q1["encode_scale"])).expand(e).contiguous().to(torch.float32)
-        fc2_alpha = (1.0 / (a1_norm * q2["encode_scale"])).to(torch.float32)
+        fc31_alpha = (q1["decode_scale"] / in_norm).expand(e).contiguous().to(torch.float32)
+        fc2_alpha = (q2["decode_scale"] / a1_norm).to(torch.float32)
         return cls(
             q1["packed_tensor"].view(torch.uint8),
             q1["scale_tensor"].view(e, -1),
