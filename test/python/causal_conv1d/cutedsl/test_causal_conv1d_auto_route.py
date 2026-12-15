@@ -307,6 +307,11 @@ def test_dense_training_keeps_native_backward_where_native_streams(case):
         torch.testing.assert_close(actual.double(), reference, atol=2e-1, rtol=5e-2)
 
 
+def _same_bytes(actual, expected):
+    """Bitwise equality: ``torch.equal`` on floats treats +0 and -0 as equal."""
+    return actual.dtype == expected.dtype and torch.equal(actual.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8))
+
+
 def _training_run(x, weight, cu_seqlens, dy):
     from cudnn.ops import causal_conv1d
 
@@ -343,9 +348,41 @@ def test_native_trained_calls_take_their_forward_from_se(monkeypatch, case):
     assert route == "se-forward-native-backward"
     assert native_route == "native-autograd"
     for actual, expected in zip(gradients, native_gradients):
-        assert torch.equal(actual, expected)
+        assert _same_bytes(actual, expected)
     expected_output, _ = _reference(x.detach(), weight.detach(), None, cu_seqlens, None)
     torch.testing.assert_close(output.float(), expected_output, atol=3e-2, rtol=3e-2)
+
+
+def test_se_forward_output_takes_an_in_place_residual():
+    from cudnn.ops import causal_conv1d
+
+    semantic = _semantic()
+    generator = torch.Generator(device="cuda").manual_seed(20261218)
+    channels = 264
+    x = _channel_last(1, channels, 64, torch.bfloat16, generator).detach().requires_grad_()
+    weight = (torch.randn((channels, 4), device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25).requires_grad_()
+    residual = _channel_last(1, channels, 64, torch.bfloat16, generator)
+    dy = _channel_last(1, channels, 64, torch.bfloat16, generator)
+    cu_seqlens = torch.tensor((0, 20, 64), device="cuda", dtype=torch.int32)
+    if not semantic._can_route_causal_conv1d_bulk(x, weight, None, cu_seqlens, "silu"):
+        pytest.skip("the native route does not admit this call on this GPU")
+    if not _se_admits(x, weight, cu_seqlens=cu_seqlens):
+        pytest.skip("SE does not admit this forward on this GPU")
+    previous = torch.are_deterministic_algorithms_enabled()
+    torch.use_deterministic_algorithms(True)
+    try:
+        in_place = causal_conv1d(x, weight, None, "silu", cu_seqlens=cu_seqlens)
+        assert _route() == "se-forward-native-backward"
+        in_place.add_(residual)
+        in_place_gradients = torch.autograd.grad(in_place, (x, weight), dy)
+        out_of_place = causal_conv1d(x, weight, None, "silu", cu_seqlens=cu_seqlens) + residual
+        out_of_place_gradients = torch.autograd.grad(out_of_place, (x, weight), dy)
+    finally:
+        torch.use_deterministic_algorithms(previous)
+
+    assert _same_bytes(in_place.detach(), out_of_place.detach())
+    for actual, expected in zip(in_place_gradients, out_of_place_gradients):
+        assert _same_bytes(actual, expected)
 
 
 def test_native_trained_call_keeps_native_forward_when_se_declines():

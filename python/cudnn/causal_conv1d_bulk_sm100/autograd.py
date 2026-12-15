@@ -80,7 +80,10 @@ class _CausalConv1dBulkAutogradFunction(torch.autograd.Function):
         ctx.backend = backend
         if output_final_state:
             return result["output_tensor"], result["final_state_tensor"]
-        return result if forward_output is not None else result["output_tensor"]
+        if forward_output is not None:
+            # An input returned as-is becomes a custom-function view, which refuses in-place ops such as a residual add_.
+            return forward_output.detach()
+        return result["output_tensor"]
 
     @staticmethod
     def backward(ctx, dy: torch.Tensor, d_final_state: torch.Tensor | None = None):
