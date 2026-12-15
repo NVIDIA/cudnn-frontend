@@ -3380,8 +3380,8 @@ TABLE: Dict[Tuple, Entry] = {
     # study sm90_bwd_grad_20261215 (refit of every sm90 backward entry on develop 473b09d4f2: the sm90_bwd_20261211 cases, legs and fit,
     # re-timed on H100 SXM 80GB and H200 SXM against cuDNN 9.24.0.43 and 9.30.0.26; bf16 dense BSHD squares, d64 / d128 / d192x128 / d256,
     # mask-free and top-left causal, default and deterministic, MHA and GQA groups 2-16; 640 train and 256 holdout cells, one rule per
-    # class held on both boards against both builds, holdout scored once, then the nightly rows re-timed). Forty-four class sides ship;
-    # every other sm90 backward class trails the backend.
+    # class held on both boards against both builds, holdout scored once, then the nightly rows re-timed). Forty-four class sides ship, and the
+    # two sm90_bwd_20261211 deterministic causal d128 MHA sides below are kept; every other sm90 backward class trails the backend.
     ("sdpa_bwd_sm90", (9, 0), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "gqa", False): Entry("le", 30.792, "sm90_bwd_grad_20261215", "cost"),
     ("sdpa_bwd_sm90", (9, 0), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "gqa", True): Entry("le", 11.501, "sm90_bwd_grad_20261215", "kv"),
     ("sdpa_bwd_sm90", (9, 0), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "mha", False): Entry("le", 34.5, "sm90_bwd_grad_20261215", "cost"),
@@ -3432,4 +3432,9 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_bwd_sm90", (9, 0), "bf16", (64, 64), "prefill_det", "dense", "none", False, "gqa", True): Entry("ge", 25.017, "sm90_bwd_grad_20261215", "cost"),
     ("sdpa_bwd_sm90", (9, 0), "bf16", (64, 64), "prefill_det", "dense", "none", False, "mha", False): Entry("always", None, "sm90_bwd_grad_20261215"),
     ("sdpa_bwd_sm90", (9, 0), "bf16", (64, 64), "prefill_det", "dense", "none", False, "mha", True): Entry("always", None, "sm90_bwd_grad_20261215"),
+    # study sm90_bwd_20261211, kept: deterministic causal d128 MHA. The sm90_bwd_grad_20261215 refit dropped this class only because its
+    # off-tile rule failed that study's holdout; these incumbent rules still hold on sm90_bwd_grad_20261215's cells on both boards against
+    # both builds, so they stay as they are (not a new fit).
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (128, 128), "prefill_det", "dense", "causal_br", False, "mha", False): Entry("le", 30.5, "sm90_bwd_20261211", "cost"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (128, 128), "prefill_det", "dense", "causal_br", False, "mha", True): Entry("le", 28.506, "sm90_bwd_20261211", "cost"),
 }
