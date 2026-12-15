@@ -255,6 +255,13 @@ def _refuse_grad(operands) -> None:
                 raise NotImplementedError(f"{NAME} is forward only: {name} requires grad; call it under torch.no_grad() or detach the operand")
 
 
+def _refuse_out_grad(out) -> None:
+    import torch
+
+    if isinstance(out, torch.Tensor) and out.requires_grad and torch.is_grad_enabled():
+        raise NotImplementedError(f"{NAME}: out is written in place and cannot require grad")
+
+
 _served = set()  # (device index, head count) whose part and DSL passed the gates
 
 
@@ -405,8 +412,9 @@ def stateless_function():
                 return out
 
             @staticmethod
-            @torch.autograd.function.once_differentiable
             def backward(ctx, d_out):
+                if torch.is_grad_enabled():  # create_graph: the gradients would carry no graph of their own
+                    raise NotImplementedError(f"{NAME}: the backward of a stateless call is differentiable once; create_graph=True is not served")
                 x, cu_seqlens, *weights = ctx.saved_tensors
                 with torch.enable_grad(), torch.autocast(device_type=x.device.type, enabled=False):
                     leaves = [t.detach().requires_grad_(True) for t in (x, *weights)]
@@ -465,6 +473,8 @@ class GdpBlockFused:
         if state is None and out is None and isinstance(x, torch.Tensor) and x.dim() == 2:
             out = torch.empty(x.shape[0], self.out_channels, dtype=torch.bfloat16, device=x.device)
         operands = (x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out)
+        if state is None:
+            _refuse_out_grad(out)
         check_support(self.heads, *operands, device=self.device)
         msg = _dsl_error(torch.cuda.get_device_capability(self.device))
         if msg is not None:
@@ -519,19 +529,32 @@ class GdpBlockFused:
                 return block_call(*operands, self.heads, self.device_index)
         import torch
 
-        if out is None and isinstance(x, torch.Tensor) and x.dim() == 2:
+        if out is None:
+            if not isinstance(x, torch.Tensor):
+                raise TypeError(f"{NAME}: x must be a torch.Tensor, got {type(x).__name__}")
+            if x.dim() != 2:
+                raise ValueError(f"{NAME}: x must be [tokens, {self.row_channels}]; got {tuple(x.shape)}")
             out = torch.empty(x.shape[0], self.out_channels, dtype=torch.bfloat16, device=x.device)
         operands = (x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out)
         if any(operand is not None for operand in operands[7:11]):
             check_binding(self.heads, *operands, device=self.device)  # some slot operands without the others: declined by name
         differentiated = torch.is_grad_enabled() and any(isinstance(t, torch.Tensor) and t.requires_grad for t in operands[:6])
-        if isinstance(out, torch.Tensor) and out.requires_grad and torch.is_grad_enabled():
-            raise NotImplementedError(f"{NAME}: out is written in place and cannot require grad")
+        _refuse_out_grad(out)
         if self.device_index < 0:
             check_support(self.heads, *operands, device=self.device)
             raise NotImplementedError(f"{NAME} serves CUDA tensors only; the entry was built for {self.device}")
         with device_context(self.device_index):
             if differentiated:
                 check_binding(self.heads, *operands, device=self.device)  # in front of the graph: a declined call records nothing
-                return stateless_function().apply(out, *operands[:6], self.heads, self.device_index)
-            return stateless_call(*operands[:6], out, self.heads, self.device_index)
+                try:
+                    return stateless_function().apply(out, *operands[:6], self.heads, self.device_index)
+                except RuntimeError as error:
+                    if "view" not in str(error):
+                        raise
+                    raise NotImplementedError(
+                        f"{NAME}: out is a view autograd cannot write through (made under no_grad or inference mode, or by split, chunk or unbind); "
+                        f"its rows may hold the call's output. Pass a tensor that owns its rows, or leave out to the call"
+                    ) from error
+            stateless_call(*operands[:6], out, self.heads, self.device_index)
+            torch.autograd.graph.increment_version(out)  # a graph that saved out's earlier rows sees the write
+            return out

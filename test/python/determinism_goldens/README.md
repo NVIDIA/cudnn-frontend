@@ -43,6 +43,25 @@ cases are host checks of the typed declines. No golden is recorded for this entr
 The runs loaded this change's Python sources over the compiled 1.35.0 package. Not covered: the backward
 (unsupported), a sequence past 8192 tokens.
 
+Stateless call (2026-12-15), the same file, 92 cases: `test_a_stateless_call_returns_the_bytes_of_the_calls_on_slots`
+(6 and 24 heads): a 400-token sequence without slot operands against the prefill of a slot and against one-token calls,
+a packed call of nine sequences of 1 to 400 tokens with int64 offsets and a call with an empty sequence against each
+sequence alone, and no byte of a slot buffer written. `test_a_stateless_call_with_offsets_that_do_not_partition_the_rows_is_refused`
+(every row NaN). `test_a_stateless_call_with_grad_keeps_the_bytes_and_returns_the_torch_model_gradients` (8 heads, the
+first call of that head count): the bytes with grad enabled are the bytes without, also through an `out` that is a
+view, and the gradients are those of the fp32 torch model seeded at the kernels' output, within 0.1 % of the largest
+entry (the default recurrence's backward does not repeat its bytes); a second derivative, an `out` that requires grad
+and the backward of a refused call are declined.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B300 (SM103) | cuDNN 9.26.0, Torch 2.15.0+cu134, CuTe DSL 4.8.0 (CUDA 13.4) | `pytest -m L0 linear_attention/frost/test_gdp_block_fused.py` | 92 passed |
+| B200 (SM100) | same | same | 92 passed |
+| R100 (SM107, 216 SMs) | same | same | 92 passed |
+
+These runs loaded this change's Python sources over a 1.36.0 package built from `develop`. Not covered: a replay or
+batch-invariance statement for the gradients, a stateless call of more than 4096 sequences.
+
 ### SDPA backward with a runtime (pass-by-value) attn_scale (2026-12-14 PT)
 
 `sdpa/frost/test_sdpa_bwd_dsl_sm120.py::test_sdpa_bwd_dsl_sm120_runtime_scale_matches_static` runs the deterministic fused

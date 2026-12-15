@@ -142,7 +142,7 @@ arbitrary user callbacks.
 | `<op>_summary_forward_jax`, `<op>_summary_backward_jax` of KDA, GDN, GDN-2, GDP and Mamba-2 | fprop (state and state-gradient summaries) | BF16; FP32 states and transitions | Unsupported | SM100: Supported with `batch_invariant=True`; SM103: Unverified | Unverified |
 | `GdnDecodeFused` (fused GDN decode step) | fprop (inference step) | BF16 in; FP8 E4M3 and BF16 out; FP32 state | Unsupported | Supported | Supported |
 | `GdnVerifyFused` (fused GDN MTP-verify step) | fprop (inference step) | BF16 in; FP8 E4M3 and BF16 out; FP32 state | Unsupported | Replay only | Replay only |
-| `GdpBlockFused` (fused GDP block: convolution, gates, the `call_invariant` recurrence on `open_chunk` slots, output norm) | fprop (inference; prefill and decode) | BF16 in / out; FP32 gate parameters and state | Unsupported | Supported; a sequence cut into calls at any tokens, one token per call included, also returns the one call's bytes | Supported; same statement |
+| `GdpBlockFused` (fused GDP block: convolution, gates, the `call_invariant` recurrence on `open_chunk` slots, output norm) | fprop (inference: prefill and decode on slots; the stateless call of whole sequences returns the same bytes) | BF16 in / out; FP32 gate parameters and state | Unsupported | Supported; a sequence cut into calls at any tokens, one token per call included, also returns the one call's bytes | Supported; same statement |
 | `cudnn.ops.causal_conv1d_update`, width four | fprop (inference step) | FP16 inputs, output, and state with FP32 accumulation | Supported (GH200, tested configurations) | Unverified | Unsupported |
 | `SharedExpertDecode` (shared-expert decode pair) | fprop (inference step) | BF16 in / out; FP32 accumulate | Unsupported | Supported | Supported |
 | `MoeEp.__call__` (expert-parallel MoE inference) | fprop | MXFP8 activation and weights; BF16 or MXFP8 combine; BF16 out | Unsupported | Unsupported | Unverified |
@@ -730,7 +730,10 @@ for replay, batch-invariance, and stress-test results.
   one call from position 0, in a packed call, in a chunked prefill and in
   one-token decode calls, at every run length of the prep kernel. Verified on
   cc 10.0, cc 10.3 and cc 10.7 (a 208-SM part) at 6 and 24 heads; SM90 and
-  SM120 are declined by type. Backward is unsupported.
+  SM120 are declined by type. The stateless call (no slot operands, whole
+  sequences) returns those bytes as well. Its backward takes its gradients
+  through fp32 torch and the default `gated_delta_product`, which carry no
+  batch-invariance or replay statement; a call on slots has no backward.
   See the [fused GDP block page](linear_attention/gdp_block_fused.md) and the
   [qualification record](../../test/python/determinism_goldens/README.md#fused-gdp-block-2026-12-14).
 - Shared-expert decode pair (`SharedExpertDecode`): no determinism switch; the

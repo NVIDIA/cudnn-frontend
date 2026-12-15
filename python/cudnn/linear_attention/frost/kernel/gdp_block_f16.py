@@ -565,7 +565,8 @@ FLAT = ("q", "k", "v", "gate", "beta", "o", "out", "conv_weight", "norm_weight")
 def views(buffers, names):
     placed = []
     for name in names:
-        tensor = buffers[name].reshape(-1) if name in FLAT else buffers[name]
+        tensor = buffers[name].detach()  # an operand that requires grad is not exported as it is
+        tensor = tensor.reshape(-1) if name in FLAT else tensor
         placed.append(from_dlpack(tensor, assumed_align=16 if name in ALIGNED else int(tensor.element_size())).mark_layout_dynamic())
     return placed
 
@@ -592,7 +593,7 @@ def build_block(buffers, *, heads, device, stream, stateless=False):
 
 
 def placed(buffers, names):
-    return (buffers[name].reshape(-1) if name in FLAT else buffers[name] for name in names)
+    return (buffers[name].detach().reshape(-1) if name in FLAT else buffers[name].detach() for name in names)
 
 
 def prep_run(total: int) -> int:

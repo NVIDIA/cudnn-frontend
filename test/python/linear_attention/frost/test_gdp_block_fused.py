@@ -320,8 +320,8 @@ def test_a_stateless_call_with_grad_keeps_the_bytes_and_returns_the_torch_model_
         return float((a.float() - b.float()).abs().max()) <= 1e-3 * float(b.float().abs().max())
 
     leaves = [t.clone().requires_grad_(True) for t in (x, *model.weights)]
-    model.block.compile(leaves[0], cu, *leaves[1:])
     out = model.block(leaves[0], cu, *leaves[1:])
+    model.block.compile(leaves[0], cu, *leaves[1:])
     with torch.no_grad():
         plain = model.block(x, cu, *model.weights)
     assert out.requires_grad and bits_equal(out.detach(), plain)
@@ -337,27 +337,64 @@ def test_a_stateless_call_with_grad_keeps_the_bytes_and_returns_the_torch_model_
         assert close(leaf.grad, grad), name  # the default recurrence's backward does not repeat its bytes
     # only the operands that require grad get one; a caller's ``out`` that is a view carries the graph
     only = [x.clone().requires_grad_(True), model.weights[0], model.weights[1].clone().requires_grad_(True), model.weights[2], model.weights[3]]
-    wide = torch.zeros(x.shape[0] + 8, heads * V, dtype=torch.bfloat16, device=device)
-    again = model.block(only[0], cu, *only[1:], out=wide[: x.shape[0]])
-    assert bits_equal(again.detach(), plain) and bits_equal(wide[: x.shape[0]].detach(), plain) and not bool(wide[x.shape[0] :].any())
-    loss_of(again).backward()
-    assert close(only[0].grad, leaves[0].grad) and close(only[2].grad, leaves[2].grad)
+    wide = torch.zeros(x.shape[0] + 16, heads * V, dtype=torch.bfloat16, device=device)
+    again = model.block(only[0], cu, *only[1:], out=wide[8 : 8 + x.shape[0]])
+    assert bits_equal(again.detach(), plain) and bits_equal(wide[8 : 8 + x.shape[0]].detach(), plain)
+    assert not bool(wide[:8].any()) and not bool(wide[8 + x.shape[0] :].any())
+    with torch.autocast("cuda", dtype=torch.bfloat16):  # the backward keeps its fp32 inside autocast
+        loss_of(wide[8 : 8 + x.shape[0]]).backward()  # and through the buffer the view belongs to
+    assert close(only[0].grad, leaves[0].grad) and close(only[2].grad, leaves[2].grad) and only[1].grad is None
     with torch.no_grad():
         base = float(loss_of(plain))
         a_log = model.weights[1] - 0.05 * leaves[2].grad / leaves[2].grad.abs().max()
         dt_bias = model.weights[2] - 0.05 * leaves[3].grad / leaves[3].grad.abs().max()
         assert float(loss_of(model.block(x, cu, model.weights[0], a_log, dt_bias, model.weights[3]))) < base
-    # declines: a second derivative, an ``out`` that requires grad, the backward of a refused call
+    # declines: a second derivative, an ``out`` that requires grad or that autograd cannot write through, a refused call
     twice = [t.clone().requires_grad_(True) for t in (x, *model.weights)]
-    (first,) = torch.autograd.grad(model.block(twice[0], cu, *twice[1:]).float().sum(), twice[2], create_graph=True)
-    with pytest.raises(RuntimeError):
-        first.sum().backward()
+    with pytest.raises(NotImplementedError, match="create_graph"):
+        torch.autograd.grad(model.block(twice[0], cu, *twice[1:]).float().square().sum(), twice[2], create_graph=True)
     with pytest.raises(NotImplementedError, match="out"):
         model.block(twice[0], cu, *twice[1:], out=torch.zeros_like(plain).requires_grad_(True))
+    with pytest.raises(NotImplementedError, match="out"):
+        model.block.compile(twice[0], cu, *twice[1:], out=torch.zeros_like(plain).requires_grad_(True))
+    with torch.no_grad():
+        made_without_grad = torch.zeros(x.shape[0] + 8, heads * V, dtype=torch.bfloat16, device=device)[: x.shape[0]]
+    with pytest.raises(NotImplementedError, match="view"):
+        model.block(twice[0], cu, *twice[1:], out=made_without_grad)
     refused = model.block(twice[0], torch.tensor([0, 12, 19], dtype=torch.int32, device=device), *twice[1:])
     assert bool(torch.isnan(refused.float()).all())
     with pytest.raises(ValueError, match="cu_seqlens"):
         refused.float().sum().backward()
+    # a stateless call without grad still tells a graph that saved out's earlier rows
+    buffer = torch.ones_like(plain)
+    scale = torch.ones((), device=device, requires_grad=True)
+    stale = (buffer * scale.to(torch.bfloat16)).sum()  # the product saves ``buffer`` for its backward
+    model.block(x, cu, *model.weights, out=buffer)
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        stale.backward()
+
+
+@pytest.mark.parametrize("slots", (False, True))
+def test_a_first_call_without_grad_takes_operands_that_require_grad(slots):
+    """Under ``torch.no_grad()`` a parameter that requires grad is an operand like any other, on the first call of a head
+    count (the one that compiles) as on the later ones."""
+    device = served_device()
+    heads = 12 if slots else 10
+    model = Model(heads, 1, device)
+    x = model.rows(40, 4)
+    weights = [torch.nn.Parameter(t.clone()) for t in model.weights]
+    cu = torch.tensor([0, 40], dtype=torch.int32, device=device)
+    kw = {}
+    if slots:
+        kw = dict(
+            state=model.state, open_chunk=model.open_chunk, conv_state=model.conv_state,
+            state_indices=torch.zeros(1, dtype=torch.int32, device=device), positions=torch.zeros(1, dtype=torch.int64, device=device),
+            out=torch.empty(40, heads * V, dtype=torch.bfloat16, device=device),
+        )  # fmt: skip
+    with torch.no_grad():
+        got = model.block(x, cu, *weights, **kw)
+        want = model.stateless(x, [40])
+    assert not got.requires_grad and bits_equal(got, want)
 
 
 def test_a_call_with_some_slot_operands_is_declined():
