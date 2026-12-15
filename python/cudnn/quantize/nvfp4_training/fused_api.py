@@ -206,9 +206,54 @@ def rmsnorm_rht_nvfp4_quantize_forward(
 ) -> TupleDict:
     """Fused SM100+ RMSNorm (+ optional residual add and ``rstd``) + optional 16-pt RHT + NVFP4 quantization.
 
-    When ``encode_scale`` is ``None``, defaults to a unit global scale ``1.0``
-    (suitable for normalized unit-variance activations or delayed scaling where
-    the caller passes ``encode_scale`` derived from the previous step's amax).
+    Eliminates intermediate unquantized HBM round-trips by computing RMSNorm (with optional
+    pre-norm residual addition ``h = input_tensor + residual``), applying an optional 16-point
+    Random Hadamard Transform, and writing NVFP4 payloads and block scales directly.
+
+    Args:
+        input_tensor: C-contiguous, 16-byte-aligned 2D CUDA tensor ``[M, K]`` with ``M > 0``,
+            ``K > 0`` divisible by 16, and dtype ``bfloat16``, ``float16``, or ``float32``.
+            Lazy-negative views are materialized on the launch stream.
+        weight: C-contiguous, 16-byte-aligned 1D CUDA tensor ``[K]`` matching ``input_tensor``'s
+            dtype and device.
+        encode_scale: Optional 1-element FP32 CUDA global scale (for delayed scaling). When
+            ``None``, defaults to ``1.0``.
+        eps: Non-negative finite variance epsilon (default ``1e-6``).
+        rht: Default enable flag for 16-point RHT (default ``True``); overridden per axis by
+            ``rht_row`` / ``rht_col``.
+        rht_sign_mask: 16-bit sign mask for the 16-point RHT (default ``0xB4D2``). Ignored and
+            canonicalized in compile keys when RHT is inactive on all enabled outputs.
+        stochastic_rounding: Enable hardware stochastic rounding via Philox4x32-7 (default
+            ``False``). Repeated calls with identical coordinates and ``(rng_seed, rng_offset)``
+            (including CUDA Graph replays) reuse the same draws; advance ``rng_seed`` or
+            ``rng_offset`` across steps for fresh rounding noise.
+        rng_seed: 32-bit Philox seed (default ``0``).
+        rng_offset: 32-bit Philox offset (default ``0``).
+        swizzle_scales: Emit SM100 ``F8_128x4`` padded/swizzled scales when ``True`` (default)
+            or row-major linear scales when ``False``.
+        return_colwise: Also emit transposed column-wise NVFP4 outputs (requires
+            ``ceil(K / 64) <= 65535``; default ``False``).
+        return_rstd: Also return FP32 reciprocal standard deviation ``[M]`` (default ``False``).
+        rht_row: Optional override for row-wise RHT (defaults to ``rht``).
+        rht_col: Optional override for column-wise RHT (defaults to ``rht``).
+        residual: Optional C-contiguous, 16-byte-aligned 2D CUDA tensor ``[M, K]`` matching
+            ``input_tensor``'s dtype and device; adds ``input_tensor + residual`` before RMSNorm
+            and returns the sum as ``residual_output``.
+        stream: Optional CUDA stream (``torch.cuda.Stream``, ``CUstream``, or integer handle;
+            ``None`` uses the current PyTorch CUDA stream). Execution is zero-D2H-sync and
+            CUDA-Graph capturable once compiled.
+
+    Returns:
+        ``TupleDict`` with keys (in order): ``packed_tensor`` (``[M, K // 2]``,
+        ``float4_e2m1fn_x2`` or ``uint8``), ``scale_tensor`` (``[round_up(M, 128),
+        round_up(K // 16, 4)]`` if swizzled else ``[M, K // 16]``, ``float8_e4m3fn``),
+        ``encode_scale`` (``[1]``, ``float32``), ``decode_scale`` (``[1]``, ``float32``),
+        plus ``colwise_packed_tensor`` (``[K, ceil(M / 16) * 8]``) and ``colwise_scale_tensor``
+        (``[round_up(K, 128), round_up(ceil(M / 16), 4)]`` if swizzled else ``[K, ceil(M / 16)]``)
+        when ``return_colwise=True``, ``rstd`` (``[M]``, ``float32``) when ``return_rstd=True``,
+        and ``residual_output`` (``[M, K]``, input dtype) when ``residual`` is provided.
+
+    Requires an SM100+ Blackwell GPU, ``nvidia-cutlass-dsl >= 4.8.0``, and CUDA >= 13.4 on SM107.
     """
     torch = _torch()
     _validate_cuda_2d(input_tensor, name="input_tensor", torch=torch)
@@ -250,19 +295,7 @@ def rmsnorm_rht_nvfp4_quantize_forward(
     km = _fused_kernels()
 
     with device_context(device), stream_context(stream, device):
-        enc = _validate_encode_scale(encode_scale, device) if encode_scale is not None else None
-        record_streams((input_tensor, weight, residual, enc), stream, device)
-        input_tensor = _resolve_neg_on_stream(input_tensor, stream, device)
-        weight = _resolve_neg_on_stream(weight, stream, device)
-        if has_residual:
-            residual = _resolve_neg_on_stream(residual, stream, device)
-        enc = torch.ones((1,), dtype=torch.float32, device=device) if enc is None else _resolve_neg_on_stream(enc, stream, device)
-        dec = enc.reciprocal()
-        packed_i64 = torch.empty((m * k_groups,), device=device, dtype=torch.int64)
-        scale_flat = alloc_sf((sf_shape[0] * sf_shape[1],), device=device, dtype=torch.float8_e4m3fn)
-        out_res = torch.empty_like(input_tensor) if has_residual else None
-        rstd_out = torch.empty((m,), device=device, dtype=torch.float32) if return_rstd else None
-
+        enc_in = _validate_encode_scale(encode_scale, device) if encode_scale is not None else None
         if not return_colwise:
             use_rht = rht if rht_row is None else bool(rht_row)
             fn = km.compile_rmsnorm_rht_nvfp4(
@@ -276,6 +309,17 @@ def rmsnorm_rht_nvfp4_quantize_forward(
                 use_env_stream=use_env,
                 arch=arch,
             )
+            record_streams((input_tensor, weight, residual, enc_in), stream, device)
+            input_tensor = _resolve_neg_on_stream(input_tensor, stream, device)
+            weight = _resolve_neg_on_stream(weight, stream, device)
+            if has_residual:
+                residual = _resolve_neg_on_stream(residual, stream, device)
+            enc = torch.ones((1,), dtype=torch.float32, device=device) if enc_in is None else _resolve_neg_on_stream(enc_in, stream, device)
+            dec = enc.reciprocal()
+            packed_i64 = torch.empty((m * k_groups,), device=device, dtype=torch.int64)
+            scale_flat = alloc_sf((sf_shape[0] * sf_shape[1],), device=device, dtype=torch.float8_e4m3fn)
+            out_res = torch.empty_like(input_tensor) if has_residual else None
+            rstd_out = torch.empty((m,), device=device, dtype=torch.float32) if return_rstd else None
             args = (
                 input_tensor.view(-1),
                 weight.view(-1),
@@ -308,15 +352,6 @@ def rmsnorm_rht_nvfp4_quantize_forward(
 
         use_rht_row = rht if rht_row is None else bool(rht_row)
         use_rht_col = rht if rht_col is None else bool(rht_col)
-        m_groups = (m + 15) // 16
-        k_pad = _round_up(k, 128) if swizzle_scales else k
-        m_groups_pad = _round_up(m_groups, 4) if swizzle_scales else m_groups
-        csf_shape = (k_pad, m_groups_pad) if swizzle_scales else (k, m_groups)
-        alloc_csf = torch.empty if (not swizzle_scales or (k_pad == k and m_groups_pad == m_groups)) else torch.zeros
-        col_i64 = torch.empty((k * m_groups,), device=device, dtype=torch.int64)
-        col_sf_flat = alloc_csf((csf_shape[0] * csf_shape[1],), device=device, dtype=torch.float8_e4m3fn)
-        rstd_buf = rstd_out if return_rstd else torch.empty((m,), device=device, dtype=torch.float32)
-
         fn = km.compile_rmsnorm_dual_nvfp4(
             torch_dtype=input_tensor.dtype,
             rht_row=use_rht_row,
@@ -328,6 +363,26 @@ def rmsnorm_rht_nvfp4_quantize_forward(
             use_env_stream=use_env,
             arch=arch,
         )
+        record_streams((input_tensor, weight, residual, enc_in), stream, device)
+        input_tensor = _resolve_neg_on_stream(input_tensor, stream, device)
+        weight = _resolve_neg_on_stream(weight, stream, device)
+        if has_residual:
+            residual = _resolve_neg_on_stream(residual, stream, device)
+        enc = torch.ones((1,), dtype=torch.float32, device=device) if enc_in is None else _resolve_neg_on_stream(enc_in, stream, device)
+        dec = enc.reciprocal()
+        packed_i64 = torch.empty((m * k_groups,), device=device, dtype=torch.int64)
+        scale_flat = alloc_sf((sf_shape[0] * sf_shape[1],), device=device, dtype=torch.float8_e4m3fn)
+        out_res = torch.empty_like(input_tensor) if has_residual else None
+        rstd_out = torch.empty((m,), device=device, dtype=torch.float32) if return_rstd else None
+
+        m_groups = (m + 15) // 16
+        k_pad = _round_up(k, 128) if swizzle_scales else k
+        m_groups_pad = _round_up(m_groups, 4) if swizzle_scales else m_groups
+        csf_shape = (k_pad, m_groups_pad) if swizzle_scales else (k, m_groups)
+        alloc_csf = torch.empty if (not swizzle_scales or (k_pad == k and m_groups_pad == m_groups)) else torch.zeros
+        col_i64 = torch.empty((k * m_groups,), device=device, dtype=torch.int64)
+        col_sf_flat = alloc_csf((csf_shape[0] * csf_shape[1],), device=device, dtype=torch.float8_e4m3fn)
+        rstd_buf = rstd_out if return_rstd else torch.empty((m,), device=device, dtype=torch.float32)
         args = (
             input_tensor.view(-1),
             weight.view(-1),
@@ -382,8 +437,34 @@ def swiglu_nvfp4_quantize_forward(
 ) -> TupleDict:
     """Fused SM100+ SwiGLU forward ``[M, 2I] -> [M, I]`` directly into rowwise (+ optional colwise) NVFP4.
 
-    When ``encode_scale`` is ``None``, defaults to unit global scale ``1.0``
-    (or pass a caller-supplied ``encode_scale`` for delayed scaling).
+    Args:
+        gate_up: C-contiguous, 16-byte-aligned 2D CUDA tensor ``[M, 2I]`` (first ``I`` columns
+            gate, last ``I`` columns up) with ``M > 0``, ``2I > 0`` divisible by 32,
+            ``ceil(I / 128) <= 65535``, and dtype ``bfloat16``, ``float16``, or ``float32``.
+            Lazy-negative views are materialized on the launch stream.
+        encode_scale: Optional 1-element FP32 CUDA global scale; defaults to ``1.0`` when ``None``.
+        clamp_limit: Optional positive finite clamp limit ``L`` capping ``gate <= L`` and clamping
+            ``up`` to ``[-L, +L]`` before ``silu(gate) * up``.
+        rht: Default enable flag for 16-point RHT (default ``False``); overridden per axis by
+            ``rht_row`` / ``rht_col``.
+        rht_sign_mask: 16-bit RHT sign mask (default ``0xB4D2``); canonicalized when RHT is off.
+        return_colwise: Also emit transposed column-wise NVFP4 outputs (default ``False``).
+        swizzle_scales: Emit SM100 ``F8_128x4`` padded/swizzled scales when ``True`` (default)
+            or linear scales when ``False``.
+        rht_row: Optional override for row-wise RHT (defaults to ``rht``).
+        rht_col: Optional override for column-wise RHT (defaults to ``rht``).
+        stream: Optional CUDA stream (``None`` uses the current PyTorch CUDA stream). Zero D2H
+            sync and CUDA-Graph capturable once compiled.
+
+    Returns:
+        ``TupleDict`` with keys (in order): ``packed_tensor`` (``[M, I // 2]``), ``scale_tensor``
+        (``[round_up(M, 128), round_up(I // 16, 4)]`` if swizzled else ``[M, I // 16]``,
+        ``float8_e4m3fn``), ``encode_scale`` (``[1]``, ``float32``), ``decode_scale`` (``[1]``,
+        ``float32``), plus ``colwise_packed_tensor`` (``[I, ceil(M / 16) * 8]``) and
+        ``colwise_scale_tensor`` (``[round_up(I, 128), round_up(ceil(M / 16), 4)]`` if swizzled
+        else ``[I, ceil(M / 16)]``) when ``return_colwise=True``.
+
+    Requires an SM100+ Blackwell GPU, ``nvidia-cutlass-dsl >= 4.8.0``, and CUDA >= 13.4 on SM107.
     """
     torch = _torch()
     _validate_cuda_2d(gate_up, name="gate_up", torch=torch)
@@ -494,7 +575,44 @@ def swiglu_nvfp4_quantize_backward(
     swizzle_scales: bool = True,
     stream=None,
 ) -> TupleDict:
-    """Fused SM100+ SwiGLU backward ``([M, 2I], [M, I]) -> dGU [M, 2I]`` directly into NVFP4 with SR & RHT."""
+    """Fused SM100+ SwiGLU backward ``([M, 2I], [M, I]) -> dGU [M, 2I]`` directly into NVFP4 with SR & RHT.
+
+    Args:
+        gate_up: C-contiguous, 16-byte-aligned 2D CUDA tensor ``[M, 2I]`` with ``M > 0``,
+            ``2I > 0`` divisible by 32, ``ceil(I / 128) <= 65535``, and dtype ``bfloat16``,
+            ``float16``, or ``float32``. Lazy-negative views are materialized on the launch stream.
+        grad_act: C-contiguous, 16-byte-aligned 2D CUDA tensor ``[M, I]`` matching ``gate_up``'s
+            dtype and device.
+        encode_scale: Optional 1-element FP32 CUDA global scale; defaults to ``1.0`` when ``None``.
+        clamp_limit: Optional positive finite clamp limit ``L`` matching forward; uses strict
+            inequalities (``gate > L``, ``up > L``, ``up < -L``) so clamp endpoints remain active.
+        stochastic_rounding: Enable hardware stochastic rounding via Philox4x32-7 (default
+            ``True``). Repeated calls with identical ``(rng_seed, rng_offset)`` (including CUDA
+            Graph replays) reuse the same draws; advance ``rng_seed`` or ``rng_offset`` per step.
+        rht: Default enable flag for 16-point RHT (default ``False``); overridden per axis by
+            ``rht_row`` / ``rht_col``.
+        rht_row: Optional override for row-wise RHT (defaults to ``rht``).
+        rht_col: Optional override for column-wise RHT (defaults to ``rht``).
+        rht_sign_mask: 16-bit RHT sign mask (default ``0xB4D2``); canonicalized when RHT is off.
+        return_colwise: Also emit transposed column-wise NVFP4 outputs for WGrad (default ``True``).
+        rng_seed: 32-bit Philox seed (default ``0``).
+        rng_offset: 32-bit Philox offset (default ``0``).
+        swizzle_scales: Emit SM100 ``F8_128x4`` padded/swizzled scales when ``True`` (default)
+            or linear scales when ``False``.
+        stream: Optional CUDA stream (``None`` uses the current PyTorch CUDA stream). Zero D2H
+            sync and CUDA-Graph capturable once compiled.
+
+    Returns:
+        ``TupleDict`` with keys (in order): ``packed_tensor`` (``[M, I]`` packed FP4 for
+        ``[M, 2I]``), ``scale_tensor`` (``[round_up(M, 128), round_up(2I // 16, 4)]`` if swizzled
+        else ``[M, 2I // 16]``, ``float8_e4m3fn``), ``encode_scale`` (``[1]``, ``float32``),
+        ``decode_scale`` (``[1]``, ``float32``), plus ``colwise_packed_tensor``
+        (``[2I, ceil(M / 16) * 8]``) and ``colwise_scale_tensor`` (``[round_up(2I, 128),
+        round_up(ceil(M / 16), 4)]`` if swizzled else ``[2I, ceil(M / 16)]``) when
+        ``return_colwise=True``.
+
+    Requires an SM100+ Blackwell GPU, ``nvidia-cutlass-dsl >= 4.8.0``, and CUDA >= 13.4 on SM107.
+    """
     torch = _torch()
     _validate_cuda_2d(gate_up, name="gate_up", torch=torch)
     m, two_i = gate_up.shape
@@ -623,13 +741,69 @@ def nvfp4_adamw_step_forward(
     out_amax=None,
     stream=None,
 ) -> TupleDict:
-    """Single-pass fused FP32 AdamW update + 2D 16x16 NVFP4 weight quantization (``W``, ``W^T``, ``next_amax``).
+    """Single-pass fused FP32 decoupled AdamW step + 2D 16x16 block-scaled NVFP4 weight quantization.
 
-    Updates ``weight``, ``exp_avg``, and ``exp_avg_sq`` in-place and emits
-    bitwise-consistent 2D 16x16 block-scaled NVFP4 ``W`` and ``W^T`` in one HBM
-    pass. Optional ``out_*`` buffers and a 1-element CUDA tensor ``step``
-    (maintained and incremented by the caller to ``>= 1`` on each step)
-    enable zero-allocation CUDA Graph replay with dynamic bias correction.
+    Updates ``weight``, ``exp_avg``, and ``exp_avg_sq`` in place and quantizes the updated
+    master weights directly into bitwise-consistent ``W`` and optional ``W^T`` NVFP4 buffers
+    while optionally recording the updated weight ``next_amax`` for delayed scaling.
+
+    Args:
+        weight: C-contiguous, 16-byte-aligned non-negative-view FP32 CUDA tensor of shape
+            ``[N, K]`` or ``[E, N, K]`` with ``E > 0``, ``N > 0``, ``K > 0`` divisible by 16
+            (``N`` divisible by 32 when ``gate_up_interleave=True``), ``ceil(K / 64) <= 65535``,
+            and ``E <= 65535``. Mutated in place.
+        grad: C-contiguous CUDA tensor matching ``weight.shape`` and device, dtype ``float32``
+            (16-byte aligned) or ``bfloat16``/``float16`` (8-byte aligned). Lazy-negative views
+            are materialized on the launch stream.
+        exp_avg: C-contiguous, 16-byte-aligned non-negative-view FP32 CUDA tensor matching
+            ``weight``. Mutated in place.
+        exp_avg_sq: C-contiguous, 16-byte-aligned non-negative-view FP32 CUDA tensor matching
+            ``weight``. Mutated in place.
+        encode_scale: 1-element FP32 CUDA global scale tensor.
+        lr: Finite learning rate (default ``1e-4``; ``bool`` rejected).
+        beta1: Finite first-moment decay in ``[0, 1)`` (default ``0.9``).
+        beta2: Finite second-moment decay in ``[0, 1)`` (default ``0.999``).
+        eps: Non-negative finite denominator epsilon (default ``1e-8``).
+        weight_decay: Finite decoupled weight decay (default ``0.01``).
+        step: Finite scalar ``>= 1`` (non-``bool``) or 1-element real numeric CUDA tensor
+            (validated asynchronously via ``torch._assert_async(step >= 1)`` for CUDA-Graph
+            replay with dynamic bias correction; default ``1``).
+        grad_scale: Finite gradient multiplier (default ``1.0``).
+        return_transpose: Also emit ``W^T`` packed weights and scales (default ``False``).
+        swizzle_scales: Emit SM100 ``F8_128x4`` padded/swizzled scales for ``W`` (default ``True``).
+        swizzle_transpose_scales: Optional override for ``W^T`` scale swizzling (defaults to
+            ``swizzle_scales``).
+        gate_up_interleave: Interleave 16-row gate/up blocks along ``N`` (requires ``N % 32 == 0``;
+            default ``False``).
+        collect_amax: Record post-update ``max(|W|)`` into ``next_amax`` (default ``True``).
+        out_w_packed: Optional caller-owned C-contiguous, 8-byte-aligned non-negative-view
+            ``uint8``/``float4_e2m1fn_x2`` buffer of exact shape ``[N, K // 2]`` (or
+            ``[E, N, K // 2]``).
+        out_w_scales: Optional caller-owned C-contiguous non-negative-view ``float8_e4m3fn``/
+            ``uint8`` buffer of exact shape ``[N_pad, K_groups_pad]`` (or ``[E, ...]``); swizzle
+            padding is zero-filled on the launch stream before launch.
+        out_wt_packed: Optional caller-owned ``W^T`` packed buffer (exact shape ``[K, N // 2]``
+            or ``[E, K, N // 2]``); ignored without mutation when ``return_transpose=False``.
+        out_wt_scales: Optional caller-owned ``W^T`` scale buffer; ignored when
+            ``return_transpose=False``.
+        out_amax: Optional caller-owned 1-element FP32 CUDA buffer for ``next_amax`` (zeroed
+            before launch); ignored without mutation when ``collect_amax=False``.
+        stream: Optional CUDA stream (``None`` uses the current PyTorch CUDA stream). Zero D2H
+            sync and CUDA-Graph capturable once compiled.
+
+    Aliasing & Mutation:
+        All writable buffers (``weight``, ``exp_avg``, ``exp_avg_sq``, and active ``out_*``) must
+        be pairwise non-overlapping and disjoint from read-only inputs (``grad``, ``encode_scale``,
+        ``step``); rejected before compilation or mutation. Autograd tensor versions are bumped
+        only for actually mutated buffers.
+
+    Returns:
+        ``TupleDict`` with keys (in order): ``packed_tensor``, ``scale_tensor``, ``encode_scale``,
+        ``decode_scale``, plus ``transposed_packed_tensor`` and ``transposed_scale_tensor`` when
+        ``return_transpose=True``, and ``next_amax`` (``[1]``, ``float32``) when
+        ``collect_amax=True``.
+
+    Requires an SM100+ Blackwell GPU, ``nvidia-cutlass-dsl >= 4.8.0``, and CUDA >= 13.4 on SM107.
     """
     torch = _torch()
     for name, t in (("weight", weight), ("exp_avg", exp_avg), ("exp_avg_sq", exp_avg_sq)):
