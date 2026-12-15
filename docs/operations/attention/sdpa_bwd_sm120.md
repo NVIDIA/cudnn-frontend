@@ -302,7 +302,8 @@ only the unused relay operand remains in the kernel ABI.
   envelope. Rectangular pairs are supported: `d_qk >= d_v` (MLA, e.g. 192/128) on its own geometry, and `d_v > d_qk`
   on the equal geometry of the value width.
   Graphs with `d_qk` or `d_v` above 256 (`d_qk <= 576`, `d_v <= 512`, in either
-  order), dense or THD, run the two-subgroup kernel on 16 x 16 tiles.
+  order), dense or THD, run the two-subgroup kernel on 16 x 16 tiles, without a bias, `dBias`, sink or
+  `dSink_token` operand.
 - `attn_scale`: any finite value, zero and negative included. A scale of zero or below compiles its own kernel
   variant: a plan compiled for a positive scale raises `ValueError` for a `scale_softmax <= 0` passed to `execute()`.
 - Masks: none, causal (top-left or bottom-right), right-band-widened causal
