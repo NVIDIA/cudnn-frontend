@@ -2121,6 +2121,18 @@ class CompiledKdaSummary:
             transition=transition,
         )
         if self.chain_launch is None:
+            chain_rows = self.chain_rows_per_cta(self.dim_v, self.dim_k, self.num_seqs, self.n_heads_out, self.num_sm)
+            items = self.num_seqs * self.n_heads_out
+            # A single sequence gives each head the same piece count. A
+            # packed batch can have a short wave even when its grid is large.
+            if (
+                self.num_seqs == 1
+                and self.dim_v == self.dim_k == 128
+                and transition is not None
+                and 6 * items <= self.num_sm < 8 * items
+                and compute_capability(self.device) == (10, 0)
+            ):
+                chain_rows = 24
             self.chain_launch = self.build_chain_summary(
                 **buffers,
                 pieces=self.pieces,
@@ -2135,7 +2147,7 @@ class CompiledKdaSummary:
                 use_qk_l2norm=self.use_qk_l2norm,
                 use_beta_sigmoid=self.use_beta_sigmoid,
                 allow_neg_eigval=self.allow_neg_eigval,
-                chain_rows=self.chain_rows_per_cta(self.dim_v, self.dim_k, self.num_seqs, self.n_heads_out, self.num_sm),
+                chain_rows=chain_rows,
                 device=self.device,
                 num_sm=self.num_sm,
                 stream=stream,

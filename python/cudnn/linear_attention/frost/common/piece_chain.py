@@ -581,6 +581,15 @@ def check_published_entries(mM, heads, head, count, tidx, slice_id):
     return shared_flag[0] != cutlass.Int32(0)
 
 
+@cute.jit
+def state_chain_partial_ptr(sPart, sM, offset, k_warp, base, stride: cutlass.Constexpr[int]):
+    # Half of the partial slabs fit over the consumed M matrix.
+    ptr = sPart.data_ptr((k_warp % 2) * stride + offset)
+    if k_warp < 2:
+        ptr = sM.data_ptr(base + k_warp * stride + offset)
+    return ptr
+
+
 @cute.kernel
 def frost_state_chain(
     heads_out: cutlass.Int32,
@@ -611,6 +620,7 @@ def frost_state_chain(
     head_phase: cutlass.Int32 = 0,
     skip_zero_transition: cutlass.Constexpr[bool] = False,
     published_guard: cutlass.Constexpr[bool] = False,
+    reuse_m: cutlass.Constexpr[bool] = False,
 ):
     """CTA ``(seq, h, c)`` chains rows ``[c * rows, (c + 1) * rows)`` of the state and, under ``emit_summary``, the matching
     rows of the running M product.  Eight warps (two row groups times four k slices, lane ``l`` owning ``K / 32`` columns);
@@ -689,7 +699,10 @@ def frost_state_chain(
     sWalk = cutlass.Array(cutlass.Float32, rows * K, space=cutlass.AddressSpace.smem, alignment=16)
     if cutlass.const_expr(emit_summary):
         sProduct = cutlass.Array(cutlass.Float32, product_rows * K, space=cutlass.AddressSpace.smem, alignment=16)
-    sPart = cutlass.Array(cutlass.Float32, CHAIN_K_WARPS * part_rows * K, space=cutlass.AddressSpace.smem, alignment=16)
+    partial_slabs = cutlass.const_expr(2 if reuse_m else CHAIN_K_WARPS)
+    sPart = cutlass.Array(cutlass.Float32, partial_slabs * part_rows * K, space=cutlass.AddressSpace.smem, alignment=16)
+    if cutlass.const_expr(reuse_m):
+        sFirst = cutlass.Array(cutlass.Float32, CHAIN_WARPS * K, space=cutlass.AddressSpace.smem, alignment=16)
     sM = cutlass.Array(cutlass.Float32, CHAIN_M_BUFFERS * m_words, space=cutlass.AddressSpace.smem, alignment=128)
     acc = cutlass.Array(cutlass.Float32, walk_group_rows * cols_per_lane)
     acc_product = cutlass.Array(cutlass.Float32, max(1, product_group_rows) * cols_per_lane)
@@ -776,6 +789,8 @@ def frost_state_chain(
                 seed_row = row_group * cutlass.Int32(walk_group_rows) + k_warp * cutlass.Int32(walk_own_rows) + cutlass.Int32(rr)
                 if cutlass.const_expr(has_seed):
                     seed_state_row = row0 + seed_row
+                    if cutlass.const_expr(reuse_m):
+                        seed_state_row = cutlass.min(seed_state_row, cutlass.Int32(V - 1))
                     seed_offset = (
                         cutlass.Int64(seed_seq) * cutlass.Int64(mSeed.stride[0])
                         + cutlass.Int64(h) * cutlass.Int64(mSeed.stride[1])
@@ -861,6 +876,8 @@ def frost_state_chain(
                     x_slot_bytes = cutlass.Int64(mX.stride[0]) * cutlass.Int64(mX.element_type.width // 8)
                 for rr in cutlass.range_constexpr(walk_own_rows):
                     row = row0 + row_group * cutlass.Int32(walk_group_rows) + k_warp * cutlass.Int32(walk_own_rows) + cutlass.Int32(rr)
+                    if cutlass.const_expr(reuse_m):
+                        row = cutlass.min(row, cutlass.Int32(V - 1))
                     h_row_addrs.append(
                         mH.iterator.toint()
                         + (cutlass.Int64(state_h) * cutlass.Int64(mH.stride[1]) + cutlass.Int64(row) * cutlass.Int64(mH.stride[2]) + cutlass.Int64(col0))
@@ -1046,10 +1063,19 @@ def frost_state_chain(
                                                 )
 
                     # ---- slice partials ------------------------------------------------------------------
+                    if cutlass.const_expr(reuse_m):
+                        # Every loaded M register contributes to this partial.
+                        # Publish it before allowing any warp to overwrite M.
+                        first_ptr = sFirst.data_ptr((k_warp * CHAIN_ROW_GROUPS + row_group) * K + col0)
+                        st_shared_v4(first_ptr, [acc[c] for c in range(4)], cutlass.Float32)
+                        nvvm.barrier_cta_sync()
                     if cutlass.const_expr(walk_state):
-                        for r in cutlass.range_constexpr(walk_group_rows):
+                        for r in cutlass.range_constexpr(1 if reuse_m else 0, walk_group_rows):
                             op_row = row_group * cutlass.Int32(walk_group_rows) + cutlass.Int32(r)
-                            part_ptr = sPart.data_ptr((k_warp * cutlass.Int32(part_rows) + op_row) * K + col0)
+                            if cutlass.const_expr(reuse_m):
+                                part_ptr = state_chain_partial_ptr(sPart, sM, op_row * K + col0, k_warp, buf_words, part_rows * K)
+                            else:
+                                part_ptr = sPart.data_ptr((k_warp * cutlass.Int32(part_rows) + op_row) * K + col0)
                             part_vals = [acc[r * cols_per_lane + c] for c in range(cols_per_lane)]
                             if cutlass.const_expr(cols_per_lane == 2):
                                 st_shared_v2(part_ptr, part_vals, cutlass.Float32)
@@ -1059,7 +1085,10 @@ def frost_state_chain(
                     if cutlass.const_expr(emit_summary):
                         for r in cutlass.range_constexpr(product_group_rows):
                             op_row = row_group * cutlass.Int32(product_group_rows) + cutlass.Int32(r)
-                            part_ptr = sPart.data_ptr((k_warp * cutlass.Int32(part_rows) + cutlass.Int32(rows) + op_row) * K + col0)
+                            if cutlass.const_expr(reuse_m):
+                                part_ptr = state_chain_partial_ptr(sPart, sM, (cutlass.Int32(rows) + op_row) * K + col0, k_warp, buf_words, part_rows * K)
+                            else:
+                                part_ptr = sPart.data_ptr((k_warp * cutlass.Int32(part_rows) + cutlass.Int32(rows) + op_row) * K + col0)
                             part_vals = [acc_product[r * cols_per_lane + c] for c in range(cols_per_lane)]
                             if cutlass.const_expr(cols_per_lane == 2):
                                 st_shared_v2(part_ptr, part_vals, cutlass.Float32)
@@ -1075,7 +1104,13 @@ def frost_state_chain(
                         total = [piece_h[rr * cols_per_lane + c] for c in range(cols_per_lane)]
                         if do_product:
                             for w2 in cutlass.range_constexpr(CHAIN_K_WARPS):
-                                part_ptr = sPart.data_ptr((cutlass.Int32(w2 * part_rows) + op_row) * K + col0)
+                                if cutlass.const_expr(reuse_m):
+                                    part_ptr = state_chain_partial_ptr(sPart, sM, op_row * K + col0, cutlass.Int32(w2), buf_words, part_rows * K)
+                                    if cutlass.const_expr(rr == 0):
+                                        if k_warp == 0:
+                                            part_ptr = sFirst.data_ptr((w2 * CHAIN_ROW_GROUPS + row_group) * K + col0)
+                                else:
+                                    part_ptr = sPart.data_ptr((cutlass.Int32(w2 * part_rows) + op_row) * K + col0)
                                 if cutlass.const_expr(cols_per_lane == 2):
                                     part = list(ld_shared_v2(part_ptr, cutlass.Float32))
                                 else:
@@ -1102,7 +1137,12 @@ def frost_state_chain(
                         op_row = row_group * cutlass.Int32(product_group_rows) + k_warp * cutlass.Int32(product_own_rows) + cutlass.Int32(rr)
                         total = [cutlass.Float32(0.0) for c in range(cols_per_lane)]
                         for w2 in cutlass.range_constexpr(CHAIN_K_WARPS):
-                            part_ptr = sPart.data_ptr((cutlass.Int32(w2 * part_rows) + cutlass.Int32(rows) + op_row) * K + col0)
+                            if cutlass.const_expr(reuse_m):
+                                part_ptr = state_chain_partial_ptr(
+                                    sPart, sM, (cutlass.Int32(rows) + op_row) * K + col0, cutlass.Int32(w2), buf_words, part_rows * K
+                                )
+                            else:
+                                part_ptr = sPart.data_ptr((cutlass.Int32(w2 * part_rows) + cutlass.Int32(rows) + op_row) * K + col0)
                             if cutlass.const_expr(cols_per_lane == 2):
                                 part = list(ld_shared_v2(part_ptr, cutlass.Float32))
                             else:
@@ -1117,6 +1157,10 @@ def frost_state_chain(
                         else:
                             for q in cutlass.range_constexpr(cols_per_lane // 4):
                                 st_shared_v4(product_ptr + 4 * q, total[4 * q : 4 * q + 4], cutlass.Float32)
+                if cutlass.const_expr(reuse_m):
+                    # Order this warp's partial accesses before the next async
+                    # copy into the old M buffer, including accesses by peers.
+                    nvvm.fence_proxy("async.shared", space="cta")
                 nvvm.barrier_cta_sync()
                 i = i + cutlass.Int32(1)
 
@@ -1137,55 +1181,57 @@ def frost_state_chain(
             if cutlass.const_expr(has_tail):
                 for rr in cutlass.range_constexpr(walk_own_rows):
                     out_row = row0 + row_group * cutlass.Int32(walk_group_rows) + k_warp * cutlass.Int32(walk_own_rows) + cutlass.Int32(rr)
-                    tail_offset = (
-                        cutlass.Int64(seq) * cutlass.Int64(mTail.stride[0])
-                        + cutlass.Int64(h) * cutlass.Int64(mTail.stride[1])
-                        + cutlass.Int64(out_row) * cutlass.Int64(mTail.stride[2])
-                        + cutlass.Int64(col0)
-                    )
-                    tail_iter = mTail.iterator
-                    tail_addr = tail_iter.toint() + tail_offset * cutlass.Int64(mTail.element_type.width // 8)
-                    tail_vals = [cur[rr * cols_per_lane + c] for c in range(cols_per_lane)]
-                    if cutlass.const_expr(mTail.element_type == cutlass.Float32):
-                        if cutlass.const_expr(cols_per_lane == 2):
-                            st_global_v2(tail_addr, tail_vals, cutlass.Float32)
+                    if cutlass.const_expr(not reuse_m) or out_row < cutlass.Int32(V):
+                        tail_offset = (
+                            cutlass.Int64(seq) * cutlass.Int64(mTail.stride[0])
+                            + cutlass.Int64(h) * cutlass.Int64(mTail.stride[1])
+                            + cutlass.Int64(out_row) * cutlass.Int64(mTail.stride[2])
+                            + cutlass.Int64(col0)
+                        )
+                        tail_iter = mTail.iterator
+                        tail_addr = tail_iter.toint() + tail_offset * cutlass.Int64(mTail.element_type.width // 8)
+                        tail_vals = [cur[rr * cols_per_lane + c] for c in range(cols_per_lane)]
+                        if cutlass.const_expr(mTail.element_type == cutlass.Float32):
+                            if cutlass.const_expr(cols_per_lane == 2):
+                                st_global_v2(tail_addr, tail_vals, cutlass.Float32)
+                            else:
+                                for q in cutlass.range_constexpr(cols_per_lane // 4):
+                                    st_global_v4(tail_addr + cutlass.Int64(16 * q), tail_vals[4 * q : 4 * q + 4], cutlass.Float32)
                         else:
-                            for q in cutlass.range_constexpr(cols_per_lane // 4):
-                                st_global_v4(tail_addr + cutlass.Int64(16 * q), tail_vals[4 * q : 4 * q + 4], cutlass.Float32)
-                    else:
-                        tail_words = [fp32_to_fp16(tail_vals[2 * p], tail_vals[2 * p + 1], dtype=mTail.element_type) for p in range(cols_per_lane // 2)]
-                        if cutlass.const_expr(cols_per_lane == 2):
-                            st_global(tail_addr, tail_words[0], cutlass.Int32)
-                        elif cutlass.const_expr(cols_per_lane == 4):
-                            st_global_v2(tail_addr, tail_words, cutlass.Int32)
-                        else:
-                            for q in cutlass.range_constexpr(cols_per_lane // 8):
-                                st_global_v4(tail_addr + cutlass.Int64(16 * q), tail_words[4 * q : 4 * q + 4], cutlass.Int32)
+                            tail_words = [fp32_to_fp16(tail_vals[2 * p], tail_vals[2 * p + 1], dtype=mTail.element_type) for p in range(cols_per_lane // 2)]
+                            if cutlass.const_expr(cols_per_lane == 2):
+                                st_global(tail_addr, tail_words[0], cutlass.Int32)
+                            elif cutlass.const_expr(cols_per_lane == 4):
+                                st_global_v2(tail_addr, tail_words, cutlass.Int32)
+                            else:
+                                for q in cutlass.range_constexpr(cols_per_lane // 8):
+                                    st_global_v4(tail_addr + cutlass.Int64(16 * q), tail_words[4 * q : 4 * q + 4], cutlass.Int32)
             if cutlass.const_expr(emit_summary):
                 for rr in cutlass.range_constexpr(product_own_rows):
                     out_row = product_row0 + row_group * cutlass.Int32(product_group_rows) + k_warp * cutlass.Int32(product_own_rows) + cutlass.Int32(rr)
-                    summary_m_addr = mSummaryM.iterator.toint() + (
-                        ((cutlass.Int64(seq) * cutlass.Int64(HO) + cutlass.Int64(h)) * cutlass.Int64(K) + cutlass.Int64(out_row)) * cutlass.Int64(K)
-                        + cutlass.Int64(col0)
-                    ) * cutlass.Int64(mSummaryM.element_type.width // 8)
-                    summary_vals = [cur_product[rr * cols_per_lane + c] for c in range(cols_per_lane)]
-                    if cutlass.const_expr(mSummaryM.element_type == cutlass.Float32):
-                        if cutlass.const_expr(cols_per_lane == 2):
-                            st_global_v2(summary_m_addr, summary_vals, cutlass.Float32)
+                    if cutlass.const_expr(not reuse_m) or out_row < cutlass.Int32(K):
+                        summary_m_addr = mSummaryM.iterator.toint() + (
+                            ((cutlass.Int64(seq) * cutlass.Int64(HO) + cutlass.Int64(h)) * cutlass.Int64(K) + cutlass.Int64(out_row)) * cutlass.Int64(K)
+                            + cutlass.Int64(col0)
+                        ) * cutlass.Int64(mSummaryM.element_type.width // 8)
+                        summary_vals = [cur_product[rr * cols_per_lane + c] for c in range(cols_per_lane)]
+                        if cutlass.const_expr(mSummaryM.element_type == cutlass.Float32):
+                            if cutlass.const_expr(cols_per_lane == 2):
+                                st_global_v2(summary_m_addr, summary_vals, cutlass.Float32)
+                            else:
+                                for q in cutlass.range_constexpr(cols_per_lane // 4):
+                                    st_global_v4(summary_m_addr + cutlass.Int64(16 * q), summary_vals[4 * q : 4 * q + 4], cutlass.Float32)
                         else:
-                            for q in cutlass.range_constexpr(cols_per_lane // 4):
-                                st_global_v4(summary_m_addr + cutlass.Int64(16 * q), summary_vals[4 * q : 4 * q + 4], cutlass.Float32)
-                    else:
-                        summary_words = [
-                            fp32_to_fp16(summary_vals[2 * p], summary_vals[2 * p + 1], dtype=mSummaryM.element_type) for p in range(cols_per_lane // 2)
-                        ]
-                        if cutlass.const_expr(cols_per_lane == 2):
-                            st_global(summary_m_addr, summary_words[0], cutlass.Int32)
-                        elif cutlass.const_expr(cols_per_lane == 4):
-                            st_global_v2(summary_m_addr, summary_words, cutlass.Int32)
-                        else:
-                            for q in cutlass.range_constexpr(cols_per_lane // 8):
-                                st_global_v4(summary_m_addr + cutlass.Int64(16 * q), summary_words[4 * q : 4 * q + 4], cutlass.Int32)
+                            summary_words = [
+                                fp32_to_fp16(summary_vals[2 * p], summary_vals[2 * p + 1], dtype=mSummaryM.element_type) for p in range(cols_per_lane // 2)
+                            ]
+                            if cutlass.const_expr(cols_per_lane == 2):
+                                st_global(summary_m_addr, summary_words[0], cutlass.Int32)
+                            elif cutlass.const_expr(cols_per_lane == 4):
+                                st_global_v2(summary_m_addr, summary_words, cutlass.Int32)
+                            else:
+                                for q in cutlass.range_constexpr(cols_per_lane // 8):
+                                    st_global_v4(summary_m_addr + cutlass.Int64(16 * q), summary_words[4 * q : 4 * q + 4], cutlass.Int32)
 
 
 @cute.jit
@@ -1219,8 +1265,23 @@ def launch_state_chain(
     head_phase: cutlass.Int32 = 0,
     skip_zero_transition: cutlass.Constexpr[bool] = False,
     published_guard: cutlass.Constexpr[bool] = False,
+    reuse_m: cutlass.Constexpr[bool] = False,
 ) -> None:
-    slices = cutlass.const_expr(dim_v // rows)
+    if cutlass.const_expr(reuse_m):
+        # The DSL expands each preceding term four times in a Boolean chain.
+        # Independent compile-time checks keep the validation linear.
+        assert cutlass.const_expr(dim_v == dim_k == 128)
+        assert cutlass.const_expr(dim_k // CHAIN_LANES == 4)
+        assert cutlass.const_expr(rows == 24)
+        assert cutlass.const_expr(not reverse)
+        assert cutlass.const_expr(not transpose)
+        assert cutlass.const_expr(has_tail)
+        assert cutlass.const_expr(emit_summary)
+        assert cutlass.const_expr(not emit_states)
+        assert cutlass.const_expr(not skip_zero_transition)
+        assert cutlass.const_expr(mX is None)
+        assert cutlass.const_expr(mComposed is None)
+    slices = cutlass.const_expr((dim_v + rows - 1) // rows if reuse_m else dim_v // rows)
     grid = (num_seqs, heads_out // head_divisor, slices)
     if cutlass.const_expr(first_head_lo is not None):
         grid = (num_seqs * (heads_out // head_divisor) - first_head_lo, 1, slices)
@@ -1253,6 +1314,7 @@ def launch_state_chain(
         head_phase,
         skip_zero_transition,
         published_guard,
+        reuse_m,
     ).launch(grid=grid, block=(CHAIN_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL)
 
 

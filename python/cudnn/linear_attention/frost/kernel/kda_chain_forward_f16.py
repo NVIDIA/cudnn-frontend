@@ -893,6 +893,7 @@ def chain_summary_host(
         stream,
         mTailEnable=tail_enable,
         first_head_lo=head_floor,
+        reuse_m=cutlass.const_expr(chain_rows == 24 and dim_k == 128 and dim_v == 128 and emit_summary and not tail),
     )
 
 

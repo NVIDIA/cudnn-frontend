@@ -251,3 +251,91 @@ def test_zero_entry_state_chain_warm_stress():
             reference=dict(state=reference, tail=state),
         )
     )
+
+
+def test_summary_chain_partial_row_reuse_warm_stress():
+    reason = frost_la_unavailable()
+    if reason:
+        pytest.skip(reason)
+
+    import cuda.bindings.driver as cuda
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import from_dlpack
+    from cudnn.frost.device import compute_capability, current_device, multiprocessor_count
+    from cudnn.linear_attention.frost.common.piece_chain import build_state_chain, launch_state_chain, run_state_chain
+    from warm_stress import StressCase, assert_warm_stress
+
+    device = current_device()
+    heads, width, pieces = 24, 128, 6
+    if compute_capability(device) != (10, 0) or multiprocessor_count(device) < 6 * heads:
+        pytest.skip("The summary row-slice schedule requires a 144-CTA SM100 wave")
+
+    rng = torch.Generator(device="cuda").manual_seed(3582)
+    h = torch.randn((pieces, heads, width, width), device="cuda", generator=rng) / 16
+    m = torch.randn(h.shape, device="cuda", generator=rng) / 256 + torch.eye(width, device="cuda") / 2
+    seed = torch.randn((1, heads, width, width), device="cuda", generator=rng) / 16
+    counts = torch.tensor((0, pieces * heads), device="cuda", dtype=torch.int32)
+    active_elements = seed.numel()
+    padded_elements = active_elements + 16 * width
+    tail_storage = torch.full((padded_elements,), 17.0, device="cuda")
+    product_storage = torch.full_like(tail_storage, 17.0)
+    tail = tail_storage[:active_elements].view_as(seed)
+    product = product_storage[:active_elements].view_as(seed)
+    reference = {"tail": torch.empty_like(seed), "product": torch.empty_like(seed)}
+    baseline = build_state_chain(
+        heads_out=heads,
+        dim_v=width,
+        dim_k=width,
+        pieces=pieces,
+        rows_per_cta=16,
+        reverse=False,
+        transpose=False,
+        has_seed=True,
+        has_tail=True,
+        emit_summary=True,
+        emit_states=False,
+        filled_only=True,
+        device=device,
+        opt_level=3,
+    )
+    stream = torch.cuda.current_stream()
+    run_state_chain(baseline, 1, h, m, None, seed, reference["tail"], reference["product"], stream.cuda_stream, main_rows=counts)
+
+    expected_tail = seed.double()
+    expected_product = torch.eye(width, device="cuda", dtype=torch.float64)
+    for lhs, rhs in zip(h, m, strict=True):
+        expected_tail = expected_tail @ rhs.double() + lhs.double()
+        expected_product = expected_product @ rhs.double()
+    torch.testing.assert_close(reference["tail"], expected_tail.float(), rtol=3e-5, atol=3e-7)
+    torch.testing.assert_close(reference["product"], expected_product.float().unsqueeze(0), rtol=3e-5, atol=3e-7)
+
+    arguments = (h, m, None, seed, tail, product, counts, None, None)
+    sample = tuple(from_dlpack(tensor) if tensor is not None else None for tensor in arguments)
+    handle = cuda.CUstream(stream.cuda_stream)
+    compiled = cute.compile(
+        launch_state_chain,
+        cutlass.Int32(heads),
+        width,
+        width,
+        24,
+        cutlass.Int32(pieces),
+        False,
+        False,
+        True,
+        True,
+        True,
+        False,
+        cutlass.Int32(1),
+        *sample,
+        handle,
+        reuse_m=True,
+        options="--enable-tvm-ffi --opt-level 3",
+    )
+
+    def run():
+        compiled(heads, pieces, 1, *arguments, handle)
+
+    assert_warm_stress(StressCase("KDA summary partial row tile", run, {"tail": tail, "product": product}, 6 * heads, pieces - 2, reference))
+    assert (tail_storage[active_elements:] == 17).all()
+    assert (product_storage[active_elements:] == 17).all()

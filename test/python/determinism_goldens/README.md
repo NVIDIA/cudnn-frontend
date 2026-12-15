@@ -4444,6 +4444,23 @@ python -m pytest -m L0 -q -rs \
   linear_attention/frost/test_kda_determinism.py::test_seeded_one_wave_prologue_rebind
 ```
 
+### KDA summary partial-row state chain
+
+The SM100 warm stress test uses a seeded six-piece recurrence with 24 heads.
+Its final CTA per head stores eight of its 24 rows. Both the final state and
+transition match the 16-row chain byte for byte after repeated M-stage
+refills, and separate FP64 recurrence checks validate the reference. Sentinel
+buffers check the bounds of both outputs.
+
+On B200 SM100 with CuTe DSL 4.8.0, both cold launches, all 3,000 warm
+launches and all 3,000 poisoned launches passed. The unsafe shared-memory
+control failed on all 200 launches.
+
+```bash
+python -m pytest -m L0 -q -rs \
+  linear_attention/frost/test_kda_state_reuse.py::test_summary_chain_partial_row_reuse_warm_stress
+```
+
 ### Mamba-2 one-wave prefill and discarded piece-exit state — B200, 2026-12-15
 
 The seedless BF16 8,192-token prefill builds direct piece tables, runs one
