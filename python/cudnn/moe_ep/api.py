@@ -1203,11 +1203,16 @@ class MoeEp:
 
         ``device`` defaults to the current CUDA device. No weights are retained.
         Stable symmetric input and final-output buffers are available through
-        :meth:`training_symmetric_buffers`.
+        :meth:`training_symmetric_buffers` (for ``MoeFormat.NVFP4``, only ``output``
+        is exposed as a symmetric buffer).
 
-        Set ``enable_combine_wgrad=True`` on every EP rank to prepare the
-        fused backward entry on Rubin. The prepared mode is fixed for the
-        lifetime of the training instance.
+        For ``MoeFormat.MXFP8``, set ``enable_combine_wgrad=True`` on every EP rank
+        to prepare the fused backward entry on Rubin. For ``MoeFormat.NVFP4``,
+        ``nvfp4_fused_forward=True`` and ``fc1_weight_layout=GATE_THEN_UP`` are
+        required on an SM100-family GPU (``enable_combine_wgrad=True`` raises
+        ``ValueError``), and NVFP4 environment overrides are validated symmetrically
+        across ranks during preflight. The prepared mode is fixed for the lifetime
+        of the training instance.
 
         All training work for this instance must execute sequentially on one
         CUDA stream. This contract is documented but not checked at runtime.
@@ -1366,7 +1371,14 @@ class MoeEp:
         weights: MoeEpNativeForwardWeights | MoeEpNativeDiscreteForwardWeights | MoeEpNvfp4ForwardWeights | MoeEpNvfp4FusedForwardWeights,
         out: MoeEpTrainingForwardOutputs,
     ) -> torch.Tensor:
-        """Run forward sequentially on this instance's training CUDA stream."""
+        """Run forward sequentially on this instance's training CUDA stream.
+
+        For ``MoeFormat.NVFP4``, ``activation`` must be a BF16 CUDA tensor ``(T, H)``,
+        ``weights`` must be :class:`MoeEpNvfp4FusedForwardWeights` or logical
+        :class:`MoeEpNvfp4ForwardWeights`, and ``out`` must supply all buffers listed by
+        :meth:`prepare_training` (with ``fc1_preact``, ``saved_a``, and ``saved_sfa``
+        set to ``None`` when ``recompute_fc1=True``). Returns ``out.output[:T]``.
+        """
 
         with self._lifecycle_lock:
             self._require_training_prepared()

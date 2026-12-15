@@ -91,7 +91,31 @@ class MoeEpParallelConfig:
 
 @dataclass(frozen=True, kw_only=True)
 class MoeEpDataPathConfig:
-    """Formats, top-k placement, FC1 source layout, and clamp semantics."""
+    """Formats, top-k placement, FC1 source layout, clamp, and NVFP4 MegaMoE options.
+
+    Attributes:
+        output_format: Output activation format (default ``MoeFormat.BF16``).
+        combine_format: Combine reduction format (default ``MoeFormat.BF16``).
+        apply_topk_in_fc1: Apply top-k routing probabilities inside FC1 (default ``True``).
+        fc1_weight_layout: Logical FC1 weight layout (``GATE_THEN_UP`` for NVFP4;
+            ``GATE_UP_INTERLEAVED_32`` for MXFP8 training).
+        gate_up_clamp: Optional positive finite SwiGLU clamp limit.
+        compute_format: Compute quantization format (``MoeFormat.MXFP8`` default, or
+            ``MoeFormat.NVFP4`` for SM100-family NVFP4 MegaMoE).
+        nvfp4_fused_forward: Enable the fused TRT-derived SM100 NVFP4 MegaMoE forward
+            (requires ``compute_format=MoeFormat.NVFP4``).
+        fc1_ring_slots: Bounded FC1 ring size in token blocks for fused NVFP4 forward.
+            ``None`` (default) auto-enables ``max(32, min_ring + 8)`` whenever
+            ``fc1_ring_overlap=True`` and the ring shrinks intermediate pools; ``0``
+            disables the ring; a positive integer requests at least that many slots
+            (requires ``compute_format=MoeFormat.NVFP4``, ``nvfp4_fused_forward=True``,
+            and ``fc1_ring_overlap=True``).
+        fc1_ring_overlap: Allow overlapped FC1/FC2 phase scheduling inside fused NVFP4
+            forward (default ``True``; setting ``False`` disables the FC1 ring).
+        recompute_fc1: Omit saved FC1 preactivations and post-SwiGLU activations from the
+            forward record to reduce saved-activation memory (requires
+            ``nvfp4_fused_forward=True``).
+    """
 
     output_format: MoeFormat = MoeFormat.BF16
     combine_format: MoeFormat = MoeFormat.BF16

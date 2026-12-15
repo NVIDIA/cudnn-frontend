@@ -573,3 +573,27 @@ def test_nvfp4_megamoe_forward_review_guards(monkeypatch):
         y_huge = op.training_forward(x_huge_norm, topk_idx, topk_weights, weights=fw_huge_norm, out=out)
         torch.cuda.synchronize()
         assert torch.isfinite(y_huge).all()
+
+    # 6. from_master_2d rejects CPU tensors, zero-extent shapes, and invalid norm shapes before GPU work.
+    with pytest.raises(ValueError, match="CUDA device"):
+        MoeEpNvfp4FusedForwardWeights.from_master_2d(w1.cpu(), w2.cpu())
+    with pytest.raises(ValueError, match="invalid TRT-native NVFP4"):
+        MoeEpNvfp4FusedForwardWeights.from_master_2d(
+            torch.empty((0, 2 * i, h), device="cuda", dtype=torch.bfloat16),
+            torch.empty((0, h, i), device="cuda", dtype=torch.bfloat16),
+        )
+    with pytest.raises(ValueError, match="input_norm"):
+        MoeEpNvfp4FusedForwardWeights.from_master_2d(w1, w2, input_norm=torch.ones((2,), device="cuda", dtype=torch.float32))
+    with pytest.raises(ValueError, match="fc1_norm_const"):
+        MoeEpNvfp4FusedForwardWeights.from_master_2d(w1, w2, fc1_norm_const=torch.ones((e + 1,), device="cuda", dtype=torch.float32))
+
+    # 7. recompute_fc1=True rejects non-None fc1_preact / saved_a / saved_sfa in out.
+    cfg_recomp = _make_config(t=t, e=e, h=h, i=i, k=k, recompute_fc1=True)
+    with MoeEp(cfg_recomp) as op_r:
+        reqs_r = op_r.prepare_training(device="cuda")
+        out_r = _alloc_forward_out(reqs_r, x_tiny.device)
+        dummy = torch.empty((1,), device="cuda", dtype=torch.float32)
+        for field_name in ("fc1_preact", "saved_a", "saved_sfa"):
+            bad_out = MoeEpTrainingForwardOutputs(**{**{k2: getattr(out_r, k2) for k2 in out_r.__dataclass_fields__}, field_name: dummy})
+            with pytest.raises(ValueError, match=f"out.{field_name} must be None"):
+                op_r.training_forward(x_tiny, topk_idx, topk_weights, weights=fw, out=bad_out)

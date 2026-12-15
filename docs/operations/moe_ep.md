@@ -937,27 +937,37 @@ scale execution weights.
 
 ### NVFP4 MegaMoE training contract (SM100 family)
 
-When `MoeEpDataPathConfig(compute_format=MoeFormat.NVFP4, nvfp4_fused_forward=True, ...)`
+When `MoeEpDataPathConfig(compute_format=MoeFormat.NVFP4, nvfp4_fused_forward=True, fc1_weight_layout=MoeEpFc1WeightLayout.GATE_THEN_UP, ...)`
 is prepared via `prepare_training(device=...)` on an SM100-family GPU (compute
 capability `10.x`, with CuTe DSL compiler ≥ CUDA 13.4 on SM107):
 
 - **Inputs**: `activation` must be a BF16 `torch.Tensor` of shape `(T, H)` with
-  `H` and `I` divisible by 128 and `top_k <= 16` (misaligned contiguous views
-  are safely staged); `topk_idx` is contiguous `int32` `(T, K)` and
-  `topk_weights` is contiguous `float32` `(T, K)`.
+  `H` and `I` divisible by 128, `top_k <= 16`, and `experts_per_rank <= 256`
+  (misaligned contiguous views are safely staged); `topk_idx` is contiguous
+  `int32` `(T, K)` and `topk_weights` is contiguous `float32` `(T, K)`.
 - **Forward weight packs**: accepts either `MoeEpNvfp4FusedForwardWeights`
   (TRT-native 16-row gate/up interleaved payload with SM100 `F8_128x4` swizzled
   scales, constructed via `from_master_2d`, `from_logical`, or `from_trtllm`) or
   logical K-packed (`axis=2`) `MoeEpNvfp4ForwardWeights` (`fc1` `[E_local, 2I, H]`,
   `fc2` `[E_local, H, I]`, `MoeFormat.NVFP4`), colocated on the prepared device.
+- **Forward output bundle**: `prepare_training()` returns contracts for
+  `output`, `fc1_a`, `fc1_sfa`, `route_slots`, `valid_route_counts`,
+  `expert_offsets`, and `activation_norms`, plus `fc1_preact`, `saved_a`, and
+  `saved_sfa` when `recompute_fc1=False`. When `recompute_fc1=True`, those three
+  buffers are omitted from requirements and must be `None` in `out`.
 - **FC1 ring & recomputation**: `fc1_ring_slots=None` (the default) automatically
   enables the bounded FC1 ring (`max(32, min_ring + 8)` token blocks) whenever
-  `nvfp4_fused_forward=True` and the ring shrinks the worst-case intermediate
-  pools; pass `fc1_ring_slots=0` to explicitly disable the ring or a positive
-  integer to request a minimum ring size. `fc1_ring_slots > 0` and
-  `recompute_fc1=True` both require `nvfp4_fused_forward=True`. When
-  `recompute_fc1=True`, `prepare_training()` omits `fc1_preact`, `saved_a`, and
-  `saved_sfa` from the required forward bundle.
+  `nvfp4_fused_forward=True`, `fc1_ring_overlap=True`, and the ring shrinks the
+  worst-case intermediate pools; pass `fc1_ring_slots=0` to explicitly disable
+  the ring or a positive integer to request a minimum ring size. Setting
+  `fc1_ring_overlap=False` disables the ring when `fc1_ring_slots=None` and
+  rejects `fc1_ring_slots > 0` or non-zero `CUDNN_NVFP4_FUSED_RING_BLOCKS`.
+  `recompute_fc1=True` requires `nvfp4_fused_forward=True`.
+- **Unsupported entry points**: `prepare_training(enable_combine_wgrad=True)`
+  raises `ValueError`; inference (`forward`, `autotune_inference`),
+  `autotune_training_forward`, `autotune_training_backward`,
+  `training_backward`, and `training_wgrad` raise `NotImplementedError` in the
+  forward-only NVFP4 backend.
 - **EP1 / EP8 collectives**: EP1 or a single EP8 NVLink domain is supported;
   environment overrides (`CUDNN_NVFP4_FUSED_GATHER_CLUSTERS`,
   `CUDNN_NVFP4_FUSED_COMBINE_DEDUP`, `CUDNN_NVFP4_FUSED_HINT`,

@@ -1251,7 +1251,11 @@ class Nvfp4ForwardState:
             validate_expert_ids=self.resolved.public_config.validation_mode == "strict",
         )
         req_keys = ("output", "fc1_a", "fc1_sfa", "route_slots", "valid_route_counts", "expert_offsets", "activation_norms")
-        if not self.recompute_fc1:
+        if self.recompute_fc1:
+            for unused in ("fc1_preact", "saved_a", "saved_sfa"):
+                if getattr(out, unused) is not None:
+                    raise ValueError(f"out.{unused} must be None when recompute_fc1=True")
+        else:
             req_keys = (*req_keys, "fc1_preact", "saved_a", "saved_sfa")
         req_sub = {k: self.requirements[k] for k in req_keys}
         _validate_named_buffers({k: getattr(out, k) for k in req_keys}, req_sub, device=self.device)
