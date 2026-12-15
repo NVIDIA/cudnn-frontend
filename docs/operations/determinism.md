@@ -70,6 +70,11 @@ same kind.
 The block-sparse attention (BSA) APIs `block_sparse_attention_forward`,
 `block_sparse_attention_backward` and `block_sparse_attention_backward_metadata`
 are in `cudnn.ops`; their rows cover the blk64 kernels (`sparse_block_size=64`).
+On SM120 (cc 12.0), the BF16 blk64 forward with `kv_splits=4` supports
+bitwise replay and batch invariance of O and LSE at a fixed split count
+for the tested configurations. Different split counts can round differently.
+SM120 BSA backward is unsupported.
+
 `MoeEp` (expert-parallel MoE, `cudnn.MoeEp`) has an inference entry (`__call__`)
 and stateless training entries (`training_forward`, `training_backward`,
 `training_wgrad`).
@@ -92,6 +97,7 @@ arbitrary user callbacks.
 | `ops.nvfp4_qdq_forward`, `ops.nvfp4_qdq_grouped_forward` | fprop | BF16 and FP16 inputs/outputs (1x16 standard NVFP4 and Four Over Six MAE/MSE, E4M3 max 256/448, exact and FP16 error; optional FP32 amax) | Unsupported | Supported on SM100 and SM103 for the tested configurations | Unverified at runtime (compiles for `sm_107a`) |
 | `ops.batch_invariant_moe_bf16_forward`, `ops.batch_invariant_moe_fp8_per_tensor_forward`, `ops.batch_invariant_moe_fp4_forward` | fprop | BF16, per-tensor E4M3, NVFP4 (per-token and static intermediate), MXFP4 and MXFP4 weights with MXFP8 activations. BF16 output. | Unsupported | Replay and batch invariance supported for tested SM100 configurations, including slot-order combine at `top_k=3`. SM103 unverified | Unverified |
 | `ops.batch_invariant_recurrent_kda_forward`, `ops.batch_invariant_recurrent_kda_extend_forward`, `ops.batch_invariant_recurrent_kda_verify_forward`, `ops.accept_batch_invariant_recurrent_kda_tokens`, `ops.reset_batch_invariant_recurrent_kda_state` ([usage](/operations/LinearAttention/batch_invariant_recurrent_kda), [GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/linear_attention/batch_invariant_recurrent_kda.md)) | fprop | BF16 Q/K/V/G/beta, FP32 `A_log` and `dt_bias` (fused L2-norm, bounded sigmoid gate and beta sigmoid, head dim 128), BF16 output, FP32 boundary state pool `[slots, H, 128, 128]`, optional stateless BF16/FP32 16-token `state_checkpoints` | Unsupported | Supported on SM100 for the tested configurations (prefill, chunked prefill, decode, open-chunk extend, speculative verify/accept, and stateless checkpoints). SM103 unverified | Unverified |
+| `ops.batch_invariant_gated_delta_net_forward` (`gdn.bf16.c64`, pooled prefill / span / decode and stateless `train_states`; [usage](/operations/LinearAttention/batch_invariant_gated_delta_net), [GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/linear_attention/batch_invariant_gated_delta_net.md)) | fprop; bprop unsupported | BF16 Q/K/V (`head_dim=128`, `HV % HQ == 0`, in-kernel Q/K L2-norm), FP32 log-domain `g` and `beta`, BF16 output, FP32 64-token boundary state pool and `train_states` | Unsupported | Supported on SM100 for the tested configurations (replay, batch/slot invariance, prefill/span/decode equivalence, and stage hand-back warm stress). SM103 unverified | Unverified |
 | `Conv3dRawSm100`, `Conv3dRmsNormSiluSm100`, `Conv3dRmsNormSiluPadSm100`, `Conv3dBiasResidualPadSm100`, `CausalConv3dWithCacheSm100` and their wrappers | fprop | BF16; FP32 with `allow_tf32=True` | Unsupported | Supported on SM100 | Unsupported |
 | `RmsNormSiluPadSm100` and its wrapper | fprop | BF16, FP32 | Unsupported | Supported on SM100 | Unsupported |
 | `graph.conv_wgrad` pinned to `frost_conv_wgrad` | wgrad | Matching FP16/BF16/FP32 (TF32)/FP8 E4M3/E5M2 inputs; independently any of those five dW types; FP32 accumulation | Unsupported | SM100: Replay only (fixed configuration); SM103: Unverified | Unsupported |
@@ -215,7 +221,7 @@ arbitrary user callbacks.
 | FROST SM100 D128 single-Q paged decode packing a whole GQA group that does not divide the 128-row tile (fixed split count and packing; a windowed launch below one wave compiles the divisor form) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | Unsupported for this lowering | Supported (SM100, tested configurations, including batches across the one-wave boundary); SM103 unverified | Unverified for this lowering |
 | FROST SM100 D256 swap-AB paged decode with 2 to 8 KV chunks, reduced by the separate pass or inside the launch (`CLUSTER_K_REDUCE=1`; fixed packing and split count) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | Unsupported for this engine | Supported (SM100, tested configurations); SM103 unverified, and `CLUSTER_K_REDUCE=1` is declined there | Unsupported for this engine |
 | FROST SM100 D128 single-Q paged decode with 2 to 8 KV chunks reduced inside the launch (`CLUSTER_K_REDUCE=1`, graph API; fixed packing and split count) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | Unsupported for this engine | Supported (SM100 148 SMs, tested configurations); other SM counts unverified; SM103 declined | Unsupported for this engine |
-| FROST SM100 D128 per-tensor FP8 swap-AB paged decode with 2 to 8 KV chunks reduced inside the launch (`CLUSTER_K_REDUCE=1`, explicit knob record only; fixed packing and split count) | fprop | E4M3 or E5M2 Q/K/V; FP16/BF16 O; FP32 Stats; no Amax | Unsupported for this engine | Supported (SM100 68 SMs, tested configurations); other SM counts unverified; SM103 declined | Unsupported for this engine |
+| FROST SM100 D128 per-tensor FP8 swap-AB paged decode with 2 to 8 KV chunks reduced inside the launch (`CLUSTER_K_REDUCE=1`, default on 148-SM parts within a unit bound, else an explicit knob record; fixed packing and split count) | fprop | E4M3 or E5M2 Q/K/V; FP16/BF16 O; FP32 Stats; no Amax | Unsupported for this engine | Supported (SM100 68 SMs, tested configurations); other SM counts unverified; SM103 declined | Unsupported for this engine |
 | `pygraph.sdpa_fp8`, FROST SM90 forward (`sdpa_fwd_sm90_d128_fp8`, D64, D128 and D256; KV tile 64 or 128 at D256; THD, per-sequence lengths and dense-Q paged K/V at D128) | fprop | E4M3/E5M2 Q/K/V, FP32 tensor scales; FP16/BF16 or FP8 O | Supported (tested configurations: replay of O, Stats and Amax_O bytes, including D64 and D256 replays over 4173 keys at every D256 KV tile, paged replays at pages of 8 to 512 tokens, and batch invariance at D256) | Unsupported for this engine | Unsupported for this engine |
 | `pygraph.sdpa_fp8`, FROST D512 paged KV with dense Q | fprop | E4M3/E5M2 Q/K/V, FP32 tensor scales; FP16/BF16 or FP8 O | Unsupported | Supported (SM100, tested configurations); SM103 unverified | Supported (tested configurations) |
 | `pygraph.sdpa_fp8`, FROST D128 paged decode with at most eight live query rows per packed unit, or sixteen on SM100 (cc 10.0) when G divides 16 (fixed packing and split count) | fprop | E4M3/E5M2 Q/K/V, FP32 tensor scales; FP16/BF16 or FP8 O | Unsupported for this lowering | SM100: Supported (tested configurations; sixteen-column units: [report](../../test/python/determinism_goldens/README.md#sm100-paged-d128-fp8-swap-ab-with-sixteen-live-columns-2026-12-09-pt)); SM103: Supported (tested D128 paged configurations, existing lowering) | Unsupported for this lowering |
@@ -329,8 +335,9 @@ it and an explicit record is unverified. See the
 [coverage record](../../test/python/determinism_goldens/README.md#sm100-d128-single-q-in-launch-reduction-2026-12-11-pt).
 
 The SM100 D128 per-tensor FP8 swap-AB decode tile has the same in-launch form,
-for FP16/BF16 O without Amax, through an explicit knob record only: the
-heuristics never add it. In the tested configurations (2, 4 and 8 chunks;
+for FP16/BF16 O without Amax. The default plan takes it on 148-SM parts for
+2, 4 and 8 chunks up to 64, 32 and 8 units (batch x KV heads), at the split
+it chose; elsewhere it is an explicit knob record. In the tested configurations (2, 4 and 8 chunks;
 head ratios 8/1, 8/8, 16/2 and 32/4; pages of 16 and 64 and a dense cache;
 live lengths including 0 and 1) both forms store identical O and Stats bytes,
 and at a fixed split count a sequence keeps its bytes alone, among 8 and among

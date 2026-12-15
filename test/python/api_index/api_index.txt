@@ -1655,6 +1655,7 @@ cudnn.ops.SimplifiedSparseAttentionMetadata.all_query_rows_valid
 cudnn.ops.SimplifiedSparseAttentionMetadata.fuse_boundary_ops
 cudnn.ops.accept_batch_invariant_recurrent_kda_tokens
 cudnn.ops.b2b_causal_conv1d
+cudnn.ops.batch_invariant_gated_delta_net_forward
 cudnn.ops.batch_invariant_moe_bf16_forward
 cudnn.ops.batch_invariant_moe_fp4_forward
 cudnn.ops.batch_invariant_moe_fp8_per_tensor_forward
