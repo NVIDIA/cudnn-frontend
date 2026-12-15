@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
 
-"""Measure public FROST linear attention with one operation per CUDA Graph replay."""
+"""Measure FROST linear attention with one operation per CUDA Graph replay."""
 
 import argparse
 from dataclasses import dataclass
@@ -51,6 +51,11 @@ KDA_CASES = {
     **{f"kda-{tokens}-{gate}-h24": DeltaCase(tokens, 24, gate) for tokens in (2516, 2517) for gate in ("strong", "weak", "mixed")},
     "kda-2048-strong-h24-seeded": DeltaCase(2048, 24, "strong", seeded=True),
     "kda-2048-strong-h24-fp16-seeded": DeltaCase(2048, 24, "strong", dtype=torch.float16, seeded=True),
+    **{
+        f"kda-2048-{gate}-{precision}-seeded": DeltaCase(2048, 12, gate, dtype=dtype, seeded=True)
+        for gate in ("strong", "weak")
+        for precision, dtype in (("bf16", torch.bfloat16), ("fp16", torch.float16))
+    },
 }
 GDN2_CASES = {
     **{f"gdn2-{tokens}-{gate}": DeltaCase(tokens, 16, gate) for tokens in (2048, 8192) for gate in GATE_MODES},
@@ -73,7 +78,8 @@ MAMBA_CASES = {
     "mamba2-backward-partial": MambaCase(4, 2047, 64, 8, -1.0, backward=True),
     "mamba2-backward-fp16": MambaCase(4, 2048, 64, 8, -1.0, backward=True, dtype=torch.float16),
 }
-RISK_CASES = tuple(case for case in (*MAMBA_CASES, *KDA_CASES, *GDN2_CASES) if case not in CASES)
+GDN_INVERSE_CASES = {"gdn-inverse-4096": False, "gdn-inverse-4096-dense": True}
+RISK_CASES = tuple(case for case in (*MAMBA_CASES, *KDA_CASES, *GDN2_CASES, *GDN_INVERSE_CASES) if case not in CASES)
 ALL_CASES = (*CASES, *RISK_CASES)
 
 
@@ -99,6 +105,7 @@ def measure(run, warmup, samples):
         with torch.cuda.stream(stream):
             eager = run()
             stream.synchronize()
+            eager_records = tensor_records(eager, require_finite=True)
             with torch.cuda.graph(graph, stream=stream):
                 captured = run()
             events = [(torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)) for _ in range(samples)]
@@ -114,7 +121,7 @@ def measure(run, warmup, samples):
             stream.synchronize()
             elapsed = [begin.elapsed_time(end) * 1_000 for begin, end in events]
             outputs = tensor_records(captured, require_finite=True)
-            if outputs != tensor_records(eager, require_finite=True):
+            if outputs != eager_records:
                 raise ValueError("captured outputs differ from eager output bytes")
         return {
             "warmup_replays": warmup,
@@ -188,6 +195,41 @@ def case_inputs(case, seed=SEED):
                 plan_name="gdn2_frost",
             )
             return dict(output=output, final_state=final_state)
+
+        return inputs, run
+
+    if case in GDN_INVERSE_CASES:
+        from cudnn.frost.device import current_device
+        from cudnn.linear_attention.frost.common.host import tensormap_workspace_bytes
+        from cudnn.linear_attention.frost.kernel import gdn_tinv_f16 as inverse
+
+        tokens, heads, key_heads, width = 4096, 16, 4, 128
+        k = torch.nn.functional.normalize(normal((tokens, key_heads, width), 1.0, torch.float32), dim=-1).to(torch.bfloat16)
+        gate = (-0.01 - 0.15 * torch.rand((tokens, heads), generator=generator)).cuda()
+        beta = (0.1 + 0.3 * torch.rand((tokens, heads), generator=generator)).cuda()
+        inputs = dict(k=k, gate=gate, beta=beta, cu_seqlens=offsets(1, tokens))
+        rows = inverse.tinv_rows(tokens, 1)
+        block = inverse.CFG.B_T
+        device = current_device()
+        tinv = torch.full((rows, heads, block, block), -7, dtype=k.dtype, device=device)
+        workspace = torch.empty(tensormap_workspace_bytes(inverse, 1, 1) // 8, dtype=torch.int64, device=device)
+        row_table = torch.empty((rows, 4), dtype=torch.int32, device=device)
+        row_count = torch.empty((1,), dtype=torch.int32, device=device)
+        dense_options = {"dense_full_sequence": True} if GDN_INVERSE_CASES[case] else {}
+
+        def run():
+            inverse.chunk_gdn_tinv(
+                **inputs,
+                tinv=tinv,
+                log_gate=True,
+                workspace=workspace,
+                row_table=row_table,
+                row_count=row_count,
+                device=device,
+                stream=torch.cuda.current_stream(device).cuda_stream,
+                **dense_options,
+            )
+            return dict(tinv=tinv)
 
         return inputs, run
 
