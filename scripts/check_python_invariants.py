@@ -625,14 +625,26 @@ def lean_shortcut_errors(root: Path) -> list:
     lean_dirs = sorted(root.glob("test/python/**/lean"))
     errors = []
     for lean_dir in lean_dirs:
+        axioms_path = lean_dir / "Axioms.lean"
+        allow_native_decide = set()
+        if axioms_path.exists():
+            axioms_text = axioms_path.read_text(encoding="utf-8")
+            # `Axioms.lean` explicitly enumerates any named theorems allowed to use `native_decide` (`BIK.<name>`).
+            allow_native_decide = set(re.findall(r"``(?:[A-Za-z0-9_]+\.)*([A-Za-z0-9_]+)", axioms_text))
         for path in sorted(p for p in lean_dir.rglob("*.lean") if ".lake" not in p.parts):
             if path.name == "Axioms.lean":
                 continue
             text = path.read_text(encoding="utf-8")
             text = re.sub(r"/-.*?-/", " ", text, flags=re.DOTALL)
             text = re.sub(r"--[^\n]*", " ", text)
-            for m in re.finditer(r"\b(sorry|admit|native_decide)\b", text):
+            for m in re.finditer(r"\b(sorry|admit)\b", text):
                 errors.append(f"{path.as_posix()}: forbidden Lean proof shortcut {m.group(1)!r}")
+            for m in re.finditer(r"\bnative_decide\b", text):
+                prefix = text[: m.start()]
+                theorems = re.findall(r"\btheorem\s+([A-Za-z0-9_']+)", prefix)
+                thm = theorems[-1] if theorems else None
+                if thm not in allow_native_decide:
+                    errors.append(f"{path.as_posix()}: forbidden Lean proof shortcut 'native_decide' (theorem {thm!r} not allowlisted in Axioms.lean)")
     return errors
 
 
