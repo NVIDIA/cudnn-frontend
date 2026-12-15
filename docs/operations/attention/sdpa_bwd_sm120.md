@@ -303,7 +303,8 @@ only the unused relay operand remains in the kernel ABI.
   on the equal geometry of the value width.
   Graphs with `d_qk` or `d_v` above 256 (`d_qk <= 576`, `d_v <= 512`, in either
   order), dense or THD, run the two-subgroup kernel on 16 x 16 tiles.
-- `attn_scale`: any finite value, zero and negative included.
+- `attn_scale`: any finite value, zero and negative included. A scale of zero or below compiles its own kernel
+  variant: a plan compiled for a positive scale raises `ValueError` for a `scale_softmax <= 0` passed to `execute()`.
 - Masks: none, causal (top-left or bottom-right), right-band-widened causal
   (`diagonal_band_right_bound` > 0, the causal diagonal shifted right by a
   compile-time R), sliding window (left-window offset, with or without

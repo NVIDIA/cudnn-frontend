@@ -963,15 +963,16 @@ a two-subgroup row; each joins the existing parametrized suite of its body.
   D256, the body's flavor tiles, on `sdpa_bwd_sm90_f16_two_subgroup` and
   `sdpa_bwd_sm100_f16_two_subgroup`, which serve every pair up to D256 on
   cc 9.0, 10.0, 10.3 and 10.7.
-- `sdpa_bwd_sm120_f16_fused` serves `attn_scale <= 0`, and packed graphs up to
-  D256 on `sdpa_bwd_sm120_f16_two_subgroup` serve `D_V > D_QK`, sliding windows
-  and `attn_scale <= 0`. The fused kernel multiplies a positive scale as before, so
-  its replay and golden cases are unchanged. The negative-scale and zero-scale
-  arms of the fused kernel take no golden:
-  `test_sdpa_bwd_dsl_sm120_deterministic_bitwise_nonpositive_scale` replays a
-  causal D64 graph three times at each under a deterministic request, compares
-  dQ / dK / dV bytes and checks the first run against the reference gradients;
-  `test_sdpa_bwd_dsl_sm120_nonpositive_scale` checks the default route's values.
+- Packed graphs up to D256 on `sdpa_bwd_sm120_f16_two_subgroup` serve
+  `D_V > D_QK`, sliding windows and `attn_scale <= 0`.
+  `sdpa_bwd_sm120_f16_fused` serves `attn_scale <= 0` on its mask-after-exp2
+  variant; its negative-scale replay is in the SM120 fused backward section at
+  the top of this report. The zero-scale arm takes no golden:
+  `test_sdpa_bwd_dsl_sm120_deterministic_bitwise_zero_scale` replays a causal
+  D64 graph three times under a deterministic request, compares dQ / dK / dV
+  bytes and checks the first run against the reference gradients;
+  `test_sdpa_bwd_dsl_sm120_nonpositive_scale` checks the default route's values
+  at a zero scale, and at a negative one on a partial last key tile and at D256.
 - Packed graphs up to D256 on `sdpa_bwd_sm120_f16_two_subgroup` take a
   deterministic request (they declined it before): the ordered dQ route of the
   shared SM80 body, as on the cc 8.6 / 8.9 rows.

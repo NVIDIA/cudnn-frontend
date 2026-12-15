@@ -979,20 +979,31 @@ def test_sdpa_bwd_dsl_sm120_large_d_wrapper(mask: str, head_dim: int):
     torch.testing.assert_close(out["dv_tensor"].float(), dv_ref.float(), **tol)
 
 
-_MASKED_SCORE_CASES = [("causal_tl", 512, 512), ("causal_br", 192, 320), ("tail", 320, 320), ("swa", 512, 512), ("padded", 512, 512)]
-_MASKED_SCORE_IDS = ["causal", "causal-bottom-right", "partial-tail-tile", "left-window", "key-padding"]
+_MASKED_SCORE_CASES = {
+    "causal": ("causal_tl", 512, 512),
+    "causal-bottom-right": ("causal_br", 192, 320),
+    "partial-tail-tile": ("tail", 320, 320),
+    "key-padding": ("padded", 512, 512),
+}
+_NONPOSITIVE_SCALE_CASES = [
+    (-0.1, 64, "partial-tail-tile"),
+    (-0.1, 256, "causal-bottom-right"),
+    (0.0, 64, "partial-tail-tile"),
+    (0.0, 256, "causal"),
+    (0.0, 256, "key-padding"),
+]
 
 
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "scale,head_dim,mask,s_q,s_kv",
-    [(-0.1, d, *case) for d in (64, 256) for case in _MASKED_SCORE_CASES] + [(0.0, d, *_MASKED_SCORE_CASES[i]) for d, i in ((64, 2), (256, 0), (256, 4))],
-    ids=[f"negative-d{d}-{name}" for d in (64, 256) for name in _MASKED_SCORE_IDS]
-    + [f"zero-d{d}-{_MASKED_SCORE_IDS[i]}" for d, i in ((64, 2), (256, 0), (256, 4))],
+    [(scale, d, *_MASKED_SCORE_CASES[name]) for scale, d, name in _NONPOSITIVE_SCALE_CASES],
+    ids=[f"{'zero' if scale == 0.0 else 'negative'}-d{d}-{name}" for scale, d, name in _NONPOSITIVE_SCALE_CASES],
 )
 @torch_fork_set_rng(seed=13)
 def test_sdpa_bwd_dsl_sm120_nonpositive_scale(scale: float, head_dim: int, mask: str, s_q: int, s_kv: int):
-    """attn_scale <= 0 wherever a score is masked: the diagonal, a partial last key tile, a left window, key padding."""
+    """A zero attn_scale under a mask, and a negative one on a partial last key tile and at D256: a masked score stays
+    excluded. test_sdpa_bwd_dsl_sm120_negative_scale_masked holds the negative scale's other masks."""
 
     _require_dsl()
     from cudnn.sdpa.bwd.api_dsl import sdpa_bwd_wrapper_dsl_sm120
@@ -1002,9 +1013,7 @@ def test_sdpa_bwd_dsl_sm120_nonpositive_scale(scale: float, head_dim: int, mask:
     k = _bhsd(batch, heads, s_kv, head_dim, dtype)
     v = _bhsd(batch, heads, s_kv, head_dim, dtype)
     do = _bhsd(batch, heads, s_q, head_dim, dtype)
-    masks = dict(is_causal=mask in ("causal_tl", "causal_br", "swa"), causal_bottom_right=mask == "causal_br")
-    if mask == "swa":
-        masks["window_size_left"] = 64
+    masks = dict(is_causal=mask in ("causal_tl", "causal_br"), causal_bottom_right=mask == "causal_br")
     kv_lens = [s_kv, s_kv - 193] if mask == "padded" else None
     padding = ([s_q] * batch, kv_lens) if kv_lens is not None else None
     o, stats, dq_ref, dk_ref, dv_ref, _ = _ref_bwd(q, k, v, do, scale=scale, padding=padding, **masks)
@@ -1311,7 +1320,7 @@ def _run_bitwise_case(
     head_dim = case_kwargs.pop("head_dim", 64)
     head_dim_v = case_kwargs.pop("head_dim_v", head_dim)
     h_kv = case_kwargs.pop("h_kv", heads)
-    scale = case_kwargs.pop("scale", scale_mult / math.sqrt(head_dim))
+    scale = scale_mult / math.sqrt(head_dim)
     q = _bhsd(batch, heads, s_q, head_dim, dtype)
     k = _bhsd(batch, h_kv, s_kv, head_dim, dtype)
     v = _bhsd(batch, h_kv, s_kv, head_dim_v, dtype)
@@ -1394,12 +1403,12 @@ def test_sdpa_bwd_dsl_sm120_deterministic_bitwise(head_dim: int, mask: str):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("scale", [-0.1, 0.0], ids=["negative", "zero"])
 @torch_fork_set_rng(seed=13)
-def test_sdpa_bwd_dsl_sm120_deterministic_bitwise_nonpositive_scale(scale: float):
-    """Repeated deterministic runs at attn_scale <= 0, with masked scores, return identical bytes and the reference gradients."""
+def test_sdpa_bwd_dsl_sm120_deterministic_bitwise_zero_scale():
+    """Repeated deterministic runs at a zero attn_scale, with masked scores, return identical bytes and the reference
+    gradients."""
 
-    _run_bitwise_case(head_dim=64, is_causal=True, scale=scale, check_reference=True)
+    _run_bitwise_case(head_dim=64, is_causal=True, scale_mult=0.0, check_reference=True)
 
 
 @pytest.mark.L0
