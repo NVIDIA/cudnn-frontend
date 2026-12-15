@@ -18,6 +18,8 @@ import cutlass.utils
 from cutlass.cute.nvgpu import OperandMajorMode
 from cuda.bindings import driver as cuda
 
+from cudnn._cutlass_compat import SmemAllocator
+from ._math import NVFP4_INVERSE_SPLIT
 from ._trt_blackwell.api import ProblemDesc, ImplDesc
 from ._trt_blackwell.quant_def import CombineFormat
 from ._trt_blackwell.communication.nvlink_domain.symmetric_buffer import SymmetricBufferHost
@@ -102,7 +104,6 @@ class FastForwardPackX:
         job = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
         encode = norm[0]
         rcp6 = cute.arch.rcp_approx(cutlass.Float32(6.0))
-        rcp_encode = cute.arch.rcp_approx(encode)
         while job < self.total_groups:
             row = job // self.groups
             block = job % self.groups
@@ -120,7 +121,11 @@ class FastForwardPackX:
                 scale = rounded.to(cutlass.Float32)
                 inv = cutlass.Float32(0)
                 if scale != cutlass.Float32(0):
-                    inv = cute.arch.rcp_approx(scale * rcp_encode)
+                    if encode > cutlass.Float32(NVFP4_INVERSE_SPLIT):
+                        vals.store(vals.load() * cutlass.Float32(512.0))
+                        inv = (encode * cutlass.Float32(1.0 / 512.0)) * cute.arch.rcp_approx(scale)
+                    else:
+                        inv = encode * cute.arch.rcp_approx(scale)
                 packed = cute.make_rmem_tensor((16,), cutlass.Float4E2M1FN)
                 packed.store((vals.load() * inv).to(cutlass.Float4E2M1FN))
                 word = cute.recast_tensor(packed, cutlass.Int64)[0]
@@ -219,7 +224,7 @@ class FastPeerGatherX:
         bid = cute.arch.block_idx()[0]
         tid = cute.arch.thread_idx()[0]
         gdim = cute.arch.grid_dim()[0]
-        smem = cutlass.memory.SmemAllocator()
+        smem = SmemAllocator()
         bufs = smem.allocate_tensor(cutlass.Uint8, cute.make_layout(self.STAGES * self.CHUNK_BYTES), byte_alignment=128)
         mbars = smem.allocate_tensor(cutlass.Int64, cute.make_layout(self.STAGES), byte_alignment=8)
 
@@ -483,7 +488,7 @@ class FastRouteTable:
         lane = tid % 32
         lane_mask = (cutlass.Int32(1) << lane) - cutlass.Int32(1)
         chunk = cute.arch.block_idx()[0] * self.warps_per_cta + warp
-        smem = cutlass.memory.SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_layout(self.warps_per_cta * self.local), byte_alignment=16)
+        smem = SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_layout(self.warps_per_cta * self.local), byte_alignment=16)
         wbase = warp * self.local
         i = lane
         while i < self.local:
@@ -527,26 +532,30 @@ class FastRouteTable:
 
     @cute.kernel
     def scan_chunks_kernel(self, block_hist, block_off, counts):
-        # One CTA per local expert performs a parallel Hillis-Steele exclusive scan over n_chunks (<= 256).
+        # One CTA per local expert performs a parallel Hillis-Steele exclusive scan over n_chunks (<= 256)
+        # using ping-pong SMEM buffers so each load is consumed into a disjoint SMEM store before sync_threads.
         e = cute.arch.block_idx()[0]
         tid = cute.arch.thread_idx()[0]
-        smem = cutlass.memory.SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_layout(self.n_chunks), byte_alignment=16)
+        smem = SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_layout(2 * self.n_chunks), byte_alignment=16)
         val = block_hist[e * self.n_chunks + tid]
-        smem[tid] = val
+        cur = val
+        src_off = cutlass.Int32(0)
+        dst_off = cutlass.Int32(self.n_chunks)
+        smem[src_off + tid] = cur
         cute.arch.sync_threads()
         step = cutlass.Int32(1)
         while step < self.n_chunks:
-            add = cutlass.Int32(0)
             if tid >= step:
-                add = smem[tid - step]
+                cur = cur + smem[src_off + tid - step]
+            smem[dst_off + tid] = cur
             cute.arch.sync_threads()
-            smem[tid] = smem[tid] + add
-            cute.arch.sync_threads()
+            tmp = src_off
+            src_off = dst_off
+            dst_off = tmp
             step = step * 2
-        inclusive = smem[tid]
-        block_off[e * self.n_chunks + tid] = inclusive - val
+        block_off[e * self.n_chunks + tid] = cur - val
         if tid == self.n_chunks - 1:
-            counts[e] = inclusive.to(cutlass.Int64)
+            counts[e] = cur.to(cutlass.Int64)
 
     scan_chunks_kernel.set_name_prefix("cudnn")
 
@@ -580,7 +589,7 @@ class FastRouteTable:
         lane = tid % 32
         lane_mask = (cutlass.Int32(1) << lane) - cutlass.Int32(1)
         chunk = bid * self.warps_per_cta + warp
-        smem = cutlass.memory.SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_layout(self.warps_per_cta * self.local), byte_alignment=16)
+        smem = SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_layout(self.warps_per_cta * self.local), byte_alignment=16)
         wbase = warp * self.local
         i = lane
         while i < self.local:
@@ -1053,19 +1062,6 @@ class FusedForward:
             self.check_norm.run(self.peer_bases, self.norm_ok, stream)
             torch._assert_async(self.norm_ok, "TRT NVFP4 forward requires one checkpoint input scale across EP")
 
-        # Launch non-blocking P2P NVLink pull of saved input payload & scales on reserved SMs (zero NCCL / zero gang-sync).
-        gstream = self.gather_stream if self.gather_stream is not None else main
-        if self.peer_gather is not None:
-            if gstream is not main:
-                gstream.wait_stream(main)
-            with torch.cuda.stream(gstream):
-                self.peer_gather.run(self.peer_bases, record.fc1_a, record.fc1_sfa, cuda.CUstream(gstream.cuda_stream))
-        else:
-            record.fc1_a.copy_(self.data)
-            record.fc1_sfa.view(torch.uint8).copy_(self.scale.view(torch.uint8))
-
-        self.fast_route.run(self.peer_bases, record, self.inverse, stream)
-
         direct_out = record.output.shape == (self.t, self.h) and record.output.is_contiguous() and record.output.data_ptr() % self.out_align == 0
         if direct_out:
             out_target = record.output
@@ -1074,13 +1070,30 @@ class FusedForward:
                 self.output = torch.empty((self.t, self.h), dtype=torch.bfloat16, device=self.device)
             out_target = self.output
         args = self.bind_weights(weights, out_target)
-        self.compiled(**args, stream=stream)
 
-        if self.peer_gather is not None and gstream is not main:
-            main.wait_stream(gstream)
-            if self.handle is not None:
-                # Ensure all peers finished reading our self.data/wire_sf before a back-to-back next forward overwrites them.
-                self.handle.barrier()
+        # Launch non-blocking P2P NVLink pull of saved input payload & scales on reserved SMs (zero NCCL / zero gang-sync).
+        gstream = self.gather_stream if self.gather_stream is not None else main
+        gather_async = self.peer_gather is not None and gstream is not main
+        if self.peer_gather is not None:
+            if gather_async:
+                gstream.wait_stream(main)
+                record.fc1_a.record_stream(gstream)
+                record.fc1_sfa.record_stream(gstream)
+            with torch.cuda.stream(gstream):
+                self.peer_gather.run(self.peer_bases, record.fc1_a, record.fc1_sfa, cuda.CUstream(gstream.cuda_stream))
+        else:
+            record.fc1_a.copy_(self.data)
+            record.fc1_sfa.view(torch.uint8).copy_(self.scale.view(torch.uint8))
+
+        try:
+            self.fast_route.run(self.peer_bases, record, self.inverse, stream)
+            self.compiled(**args, stream=stream)
+        finally:
+            if gather_async:
+                main.wait_stream(gstream)
+        if gather_async and self.handle is not None:
+            # Ensure all peers finished reading our self.data/wire_sf before a back-to-back next forward overwrites them.
+            self.handle.barrier()
 
         if not direct_out:
             record.output[:n].copy_(self.output[:n])

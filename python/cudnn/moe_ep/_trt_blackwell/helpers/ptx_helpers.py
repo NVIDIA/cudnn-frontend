@@ -723,7 +723,7 @@ def match_any_sync_all(value: Int32, *, loc=None, ip=None) -> Int32:
             [value.ir_value()],
             "match.any.sync.b32 $0, $1, 0xffffffff;",
             "=r,r",
-            has_side_effects=False,
+            has_side_effects=True,
             asm_dialect=0,
             loc=loc,
             ip=ip,

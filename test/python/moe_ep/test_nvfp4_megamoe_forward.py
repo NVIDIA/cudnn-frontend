@@ -560,3 +560,16 @@ def test_nvfp4_megamoe_forward_review_guards(monkeypatch):
         torch.cuda.synchronize()
         assert torch.isfinite(y).all()
         assert torch.all(y == 0)
+
+        # 5. Large valid input_norm (> NVFP4_INVERSE_SPLIT, e.g. 1e38) must not produce NaN via rcp_approx underflow.
+        x_huge_norm = torch.full((t, h), 1e-35, device="cuda", dtype=torch.bfloat16)
+        x_huge_norm[:, 0] = 0.0
+        fw_huge_norm = MoeEpNvfp4FusedForwardWeights.from_master_2d(
+            w1,
+            w2,
+            input_norm=torch.tensor([1e38], device="cuda", dtype=torch.float32),
+            fc1_norm_const=torch.ones((e,), device="cuda", dtype=torch.float32),
+        )
+        y_huge = op.training_forward(x_huge_norm, topk_idx, topk_weights, weights=fw_huge_norm, out=out)
+        torch.cuda.synchronize()
+        assert torch.isfinite(y_huge).all()
