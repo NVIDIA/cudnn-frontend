@@ -16,6 +16,7 @@ from small_dense_test_utils import (
     VECTORIZED_ROWS32_LOAD8,
     SPLIT16_LOAD1,
     SPLIT8_LOAD2,
+    POINTWISE_ROWS16_LOAD4,
 )
 
 
@@ -61,6 +62,21 @@ def test_spatial_filter_and_stride(monkeypatch, cudnn_handle, small_dense_runtim
 @pytest.mark.parametrize("geometry", [dict(ci=65, co=25), dict(ci=511, co=159, r=3, stride=2, pad=1, n=1)])
 def test_scalar_channel_tails(monkeypatch, cudnn_handle, small_dense_runtime, config, dtype, geometry):
     run_case(monkeypatch, cudnn_handle, config, dtype, **geometry)
+
+
+@pytest.mark.parametrize("config", [pytest.param(SPLIT16_LOAD1, marks=pytest.mark.L0), pytest.param(SPLIT8_LOAD2, marks=pytest.mark.L1)], ids=config_id)
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_split_k_odd_channels(monkeypatch, cudnn_handle, small_dense_runtime, config, dtype):
+    # Odd Ci selects scalar loads for both image and weight tiles.
+    run_case(monkeypatch, cudnn_handle, config, dtype, n=2, h=7, w=9, ci=65, co=24, r=3, pad=1)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("config,r,pad", [(TREE_ROWS16_LOAD4, 3, 1), (POINTWISE_ROWS16_LOAD4, 1, 0)], ids=["tree_3x3", "pointwise_1x1"])
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_reduction_tail_masks(monkeypatch, cudnn_handle, small_dense_runtime, config, dtype, r, pad):
+    # Ci is vector-aligned, but the reduction ends inside the final load tile.
+    run_case(monkeypatch, cudnn_handle, config, dtype, n=2, h=7, w=9, ci=72, co=24, r=r, pad=pad)
 
 
 @pytest.mark.L0
