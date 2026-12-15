@@ -69,6 +69,8 @@ class KdaCuTilePlan(CompiledPlan):
         ]
         if node.params.get("use_beta_sigmoid", False):
             regions.append(("beta_sig", layout.add(total * HV * 4), f32, (total, HV)))
+        if node.params.get("safe_gate", False) and to_buffer_dtype(g.get_data_type()) != f32:
+            regions.append(("g_cast", layout.add(total * HV * K * 4), f32, (total, HV, K)))
         if self.is_bwd:
             regions.append(("o", layout.add(total * HV * V * isz), io, (total, HV, V)))
         if l2norm:
