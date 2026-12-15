@@ -572,8 +572,37 @@ DRAFTER_PROVIDERS = {
     "draft.pre_fc_norm": [ProviderRow(*ANY, "torch_ref.pre_fc_norm_quantize", EVERY, serves="any", fallback="reference chain")],
     "draft.projection": [ProviderRow(*ANY, "torch_ref.linear", EVERY, serves="any", fallback="reference chain")],
     "draft.norm_quantize": [ProviderRow(*ANY, "torch_ref.add_norm_quantize", EVERY, serves="any", fallback="reference chain")],
-    "draft.attention.prepare": [ProviderRow(*ANY, "torch_ref.attention_prepare", EVERY, serves="any", fallback="reference chain")],
-    "draft.attention.core": [ProviderRow(*ANY, "torch_ref.attention", EVERY, serves="any", fallback="reference chain over a plain cache of the drafter's own")],
+    # the queries and gates of a pass's rows, and their keys and values into the drafter's own cache
+    "draft.attention.prepare": [
+        ProviderRow(
+            ("cc10.x",),  # the classes of the row; the entry has run on a device of compute capability 10.0
+            (1, 1024),
+            (1, None),
+            "fe.attention_prepare_decode",
+            CHECKED_STACKS,
+            serves="rows 1-1,024, 24 heads of width 256 on 4 key / value heads, rotary width 64 in the sections 11 + 11 + 10",
+            band="attention_prepare",
+            batch_invariant=("cc10.0",),
+            # the form of the model's row (``PREPARE_FORM``), so a run builds one kernel for both.  An ordinary launch: the
+            # launch in front is the last of the QKV multiply's chain and the launch behind the first of the attention
+            # core's chain -- PyTorch's on both sides, without the dependent-launch attribute; the kernel neither waits nor
+            # releases.  The entry writes a pool of pages, so a session whose drafter's plans have this row builds the
+            # drafter's cache as one (the adapter says so: ``cache_page``), with tables of its own for the two row counts
+            # of a pass
+            form=PREPARE_FORM,
+            rows=(1, 1024),
+            # the widths the entry serves and the rotary sections the row's form names.  A drafter of other widths keeps the
+            # block on the reference chain below, on a plain cache
+            widths=(("attn_heads", 24), ("attn_kv_heads", 4), ("attn_head_dim", 256), ("rotary_dim", 64), ("rotary_section", (11, 11, 10))),
+        ),
+        ProviderRow(*ANY, "torch_ref.attention_prepare", EVERY, serves="any", fallback="reference chain"),
+    ],
+    # the chain reads the drafter's cache through its accessors: one run of positions per sequence on the two reference
+    # stacks, and on ``native`` and ``fe-entries`` the pool of pages wherever the row above serves
+    "draft.attention.core": [
+        ProviderRow(*ANY, "torch_ref.attention", BOTH, serves="any", fallback="reference chain over a plain cache of the drafter's own"),
+        ProviderRow(*ANY, "torch_ref.attention", CHECKED_STACKS, serves="any", fallback="reference chain over the drafter's own attention cache"),
+    ],
     "draft.gate_quantize": [ProviderRow(*ANY, "torch_ref.gate_row_quantize", EVERY, serves="any", fallback="reference chain")],
     "draft.silu_mul": [ProviderRow(*ANY, "torch_ref.silu_mul", EVERY, serves="any", fallback="reference chain")],
     # the 8-bit operand of the down multiply, each row under a scale formed from the row

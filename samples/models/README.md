@@ -42,7 +42,7 @@ step of the plain sample is recorded once and replayed without Python between it
 every block from Python, as the checks' own passes, the traced steps and the speculative sample do. Speculative decoding
 has its first pieces: the loader of the checkpoint's drafter
 (its tensors, its rows of the output head, its 8-bit weights); the drafter's draft pass, reached
-from the library (`QwenDenseDrafter.body`, `propose`, `draft`: three of its blocks kernels of cuDNN Frontend on the
+from the library (`QwenDenseDrafter.body`, `propose`, `draft`: four of its blocks kernels of cuDNN Frontend on the
 checked stacks, every other block a reference chain in every stack, its embedding lookup PyTorch's gather); and the verify step -- the step that feeds every sequence
 the token it kept last and the tokens drafted behind it at once, on `cudnn.GdnVerifyFused` with a recurrent state per
 token (`Session(tokens=T)`, `Session.verify`; reached from the helper layer and held against the decode steps of the same

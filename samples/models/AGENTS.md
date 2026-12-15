@@ -501,8 +501,9 @@ The checkpoint's drafter got its draft pass on reference blocks first (`QwenDens
 
 ## What moving the drafter's first blocks onto kernels taught
 
-Three blocks of a draft pass are entries of the package on the checked stacks (`configs.DRAFTER_PROVIDERS`: the per-row
-8-bit quantise, the final norm, the head's 4-bit quantise; the key `fe.row_quantize_fp8_decode` is new).
+Four blocks of a draft pass are entries of the package on the checked stacks (`configs.DRAFTER_PROVIDERS`: the attention
+preparation, the per-row 8-bit quantise, the final norm, the head's 4-bit quantise; the key
+`fe.row_quantize_fp8_decode` is new).
 
 - A pass has two row counts, so the drafter has two plans: one row per sequence, and the rows of a verify step for the
   body of the first pass behind one. One table, resolved twice and held to itself; each entry makes its first launch at
@@ -521,6 +522,16 @@ Three blocks of a draft pass are entries of the package on the checked stacks (`
   is the model's final-norm kernel, and nothing is built twice.
 - What a run says of its drafter is read from its plan, not written beside it: the header names the table, the last
   line names the blocks a provider served and counts the chains.
+- The drafter's cache has the layout the blocks of the DRAFTER's plans ask for (`Session.cache_page(drafter=True)`),
+  never the state's: a kernel that writes a pool gets a pool of the drafter's own, with tables of its own for the two
+  row counts of a pass. The wiring asks the cache how a pass of N rows per sequence takes it (`cache.for_pass`) and
+  builds no cache object itself; a pool refuses a row count it has no tables for.
+- Whatever reads the drafter's cache outside a block goes through the accessors (`keys`, `values`, `tensors`): the
+  lines that write the passes out a second time, the snapshot, the memory sentence (`cache_bytes`, held to the bytes
+  of the cache that was built). A read of `cache.k` holds on one layout alone.
+- The lines that write the passes out at one row hold bytes only over blocks that give the same bytes at any row
+  count. The preparation's kernel and the chain do; a kernel that states no such equality between its row counts
+  needs those lines run at the session's launch shape first.
 
 ## What the speculative step taught
 

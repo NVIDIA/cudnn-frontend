@@ -1890,19 +1890,28 @@ def test_a_session_loads_the_drafter_of_the_checkpoint_its_weights_were_read_fro
 
 def test_the_drafters_pass_its_counts_its_rows_and_its_memory():
     """The draft pass from the code: the calls of a pass and its call sites, every block with a reference chain for every
-    stack but the lookup and three of them with a kernel of the package in front of it, the drafter knows no session, the
+    stack but the lookup and four of them with a kernel of the package in front of it, the drafter knows no session, the
     constants of the row quantiser, and what a load and its cache hold at the published widths."""
     from model_samples import providers, weights
     from model_samples.qwen_dense import QwenDense, QwenDenseDrafter, configs
     from model_samples.qwen_dense.drafter import BODY, HEAD
 
     assert all(callable(getattr(QwenDenseDrafter, name)) for name in ("body", "propose", "draft", "state", "memory_bytes", "sites"))
-    # from the table: the last row of every block is a reference chain in every stack, but the lookup's, which is the gather
+    # from the table: the last row of every block is a reference chain, and its chain rows serve every stack between them --
+    # but the lookup's, which is the gather
     rows = {block: rows[-1] for block, rows in configs.DRAFTER_PROVIDERS.items()}
-    assert all(row.fallback.startswith("reference chain") and row.stacks == configs.EVERY for block, row in rows.items() if block != "draft.embedding")
-    # ... and three blocks have one row in front of it: an entry of the package, on the checked stacks and its GPU classes, at the published width
-    entries = {block: rows[0] for block, rows in configs.DRAFTER_PROVIDERS.items() if len(rows) > 1}
+    chains = {block: [row for row in rows if row.fallback] for block, rows in configs.DRAFTER_PROVIDERS.items() if block != "draft.embedding"}
+    assert all(row.fallback.startswith("reference chain") and row.serves == "any" for chain in chains.values() for row in chain)
+    assert all(rows[block] is chain[-1] and sorted(stack for row in chain for stack in row.stacks) == sorted(configs.EVERY) for block, chain in chains.items())
+    # one chain has two rows, by the cache it reads: the attention core's, a plain cache or the pool the preparation's kernel writes
+    assert {block: [row.stacks for row in chain] for block, chain in chains.items() if len(chain) > 1} == {
+        "draft.attention.core": [configs.BOTH, configs.CHECKED_STACKS]
+    }
+    # ... and four blocks have one row in front of it: an entry of the package, on the checked stacks and its GPU classes, at the published width
+    entries = {block: rows[0] for block, rows in configs.DRAFTER_PROVIDERS.items() if block in chains and not rows[0].fallback}
+    attention = (("attn_heads", 24), ("attn_kv_heads", 4), ("attn_head_dim", 256), ("rotary_dim", 64), ("rotary_section", (11, 11, 10)))
     assert {block: (row.key, row.band, row.widths) for block, row in entries.items()} == {
+        "draft.attention.prepare": ("fe.attention_prepare_decode", "attention_prepare", attention),
         "draft.activation_quantize": ("fe.row_quantize_fp8_decode", "bitwise", (("mlp", 17408),)),
         "draft.final_norm": ("fe.add_norm_quant_decode", "add_norm_quant", (("hidden", 5120),)),
         "draft.head.quantize": ("fe.row_quantize_fp4_decode", "row_quantize_fp4", (("hidden", 5120),)),
@@ -1913,6 +1922,7 @@ def test_the_drafters_pass_its_counts_its_rows_and_its_memory():
     model_norm = configs.PROVIDERS["add_norm_quantize"][0]
     assert entries["draft.final_norm"].form == model_norm.site_form("output_head") == configs.DRAFT_FINAL_NORM_FORM
     assert entries["draft.head.quantize"].form == configs.PROVIDERS["output_head.quantize"][0].form == configs.HEAD_QUANTIZE_FORM
+    assert entries["draft.attention.prepare"].form == configs.PROVIDERS["attention.prepare"][0].form == configs.PREPARE_FORM
     assert entries["draft.activation_quantize"].form == (("WIDTH", 17408), ("PDL", False), ("PDL_RELEASE", False))
     assert (rows["draft.embedding"].key, rows["draft.embedding"].fallback) == ("torch.index_select", "") and not hasattr(QwenDenseDrafter, "checked_stacks")
     # a session takes the drafter and hands its passes the rows of its own state; the drafter knows no session

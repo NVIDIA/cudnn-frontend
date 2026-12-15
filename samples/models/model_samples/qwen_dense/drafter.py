@@ -60,7 +60,9 @@ Every 8-bit operand of a pass is quantised per row of the step, at a scale forme
 and the scale of the weight's row.  The first multiply reads the embedding of a token and a hidden row side by side;
 its result is the residual stream of the pass, which the layer's input norm reads without an add.  The attention layer
 has a cache of the drafter's own (``state``): a pass writes its keys and values at the positions of its rows and is told
-where they stand; the cache has no position.  The model's caches and state are never written by a pass.
+where they stand; the cache has no position.  It is a plain cache, or -- where a block that serves the pass writes or
+reads a pool of pages -- a pool of the drafter's own with its own tables, in the layout of the model's attention
+caches.  The model's caches and state are never written by a pass.
 
 ``draft`` is the passes of one step of speculative decoding: the first pass over the rows it is handed -- the final-norm
 rows of the model's last step and the token that follows each -- then the row of the last kept token, the head, and
@@ -85,7 +87,7 @@ from typing import Dict, List, Optional, Tuple
 import torch
 
 from ..providers import AttentionParams, Quant
-from ..state import KvCache
+from ..state import KvCache, PagedKvCache, PageTable
 from ..weights import BLOCK, BlockScaledTensor, Dequantized, ScaledTensor, TensorSpec, dequantize, quantize_fp8_per_channel
 from . import configs, wiring  # the module of the block calls; the method ``QwenDenseDrafter.wiring()`` is its order as data
 from .model import BRANCH_GAIN, Geometry
@@ -317,15 +319,28 @@ class QwenDenseDrafter:
         return tuple(site for _, site in (*BODY, *HEAD))
 
     # ------------------------------------------------------------------ the draft pass
-    def state(self, sequences: int, capacity: int, device) -> KvCache:
-        """The drafter's own attention cache for ``sequences`` sequences of up to ``capacity`` positions: keys and values
-        ``[sequences, kv_heads, capacity, head_dim]`` bf16, zero.  It has no position of its own: every pass is told
-        where its rows stand."""
+    def state(self, sequences: int, capacity: int, device, tokens: int = 1, page: Optional[int] = None, max_model_len: Optional[int] = None):
+        """The drafter's own attention cache for ``sequences`` sequences of up to ``capacity`` positions, zero.  It has no
+        position of its own: every pass is told where its rows stand.
+
+        Without ``page`` a plain cache: keys and values ``[sequences, kv_heads, capacity, head_dim]`` bf16
+        (``state.KvCache``).  With ``page``, the positions of a page, one pool of pages (``state.PagedKvCache``) with tables
+        of its own -- the cos / sin table of the drafter's rotary width and the position and slot rows of the two row
+        counts a pass can have: ``tokens`` per sequence, the rows of the first pass behind a verify step of that many
+        tokens, and one; with ``max_model_len``, the page table and the lengths of that maximum length too.  ``ValueError``
+        for a count below one, and what ``state.PageTable.build`` refuses of its integers."""
         if sequences < 1 or capacity < 1:
             raise ValueError(f"a drafter's cache needs at least one sequence and one position; got sequences={sequences}, capacity={capacity}")
-        g = self.geometry
-        shape = (sequences, g.attn_kv_heads, capacity, g.attn_head_dim)
-        return KvCache(torch.zeros(shape, dtype=torch.bfloat16, device=device), torch.zeros(shape, dtype=torch.bfloat16, device=device))
+        if tokens < 1:
+            raise ValueError(f"a pass of the drafter has at least one row per sequence; got tokens={tokens}")
+        g, bf16 = self.geometry, dict(dtype=torch.bfloat16, device=device)
+        if page is None:
+            shape = (sequences, g.attn_kv_heads, capacity, g.attn_head_dim)
+            return KvCache(torch.zeros(shape, **bf16), torch.zeros(shape, **bf16))
+        pages = -(-capacity // page)
+        cos_sin = PageTable.rotary(capacity, g.rotary_dim, g.rope_theta, device)
+        table = PageTable.build(sequences, tokens, capacity, page, pages, cos_sin, device, max_model_len)
+        return PagedKvCache(torch.zeros((sequences * pages, g.attn_kv_heads, page, 2 * g.attn_head_dim), **bf16), pages, table, tokens)
 
     def _copies(self, weights: DrafterWeights) -> Dict[str, Dequantized]:
         if weights.copies is None:
@@ -340,25 +355,25 @@ class QwenDenseDrafter:
         g = self.geometry
         return AttentionParams(g.attn_heads, g.attn_kv_heads, g.attn_head_dim, g.rotary_dim, g.rope_theta, weights.q_norm, weights.k_norm)
 
-    def _check_pass(self, cache: KvCache, hidden, ids, position: int) -> None:
+    def _check_pass(self, cache, hidden, ids, position: int) -> None:
         """What a pass refuses of its rows: rows that are not a whole number per sequence of the cache or ids that are not
         one per row, then a pass that would write past the cache."""
-        sequences, rows = cache.k.shape[0], hidden.shape[0]
+        sequences, rows = cache.sequences, hidden.shape[0]
         if rows < sequences or rows % sequences or ids.shape[0] != rows:
             raise ValueError(
                 f"a draft pass takes a whole number of rows per sequence of its cache ({sequences}) and one id per row; "
                 f"got {rows} hidden rows and {ids.shape[0]} ids"
             )
         tokens = rows // sequences
-        if position < 0 or position + tokens > cache.k.shape[2]:
+        if position < 0 or position + tokens > cache.capacity:
             raise ValueError(
-                f"the drafter's cache was built for {cache.k.shape[2]} positions per sequence; this pass writes {position} to {position + tokens - 1}"
+                f"the drafter's cache was built for {cache.capacity} positions per sequence; this pass writes {position} to {position + tokens - 1}"
             )
 
-    def _check_step(self, cache: KvCache, hidden, position: int, kept: int, passes: int) -> None:
+    def _check_step(self, cache, hidden, position: int, kept: int, passes: int) -> None:
         """What a step refuses in front of its first pass: a ``kept`` that is not a row of a sequence, no pass, and later
         passes that would write past the cache."""
-        sequences, capacity = cache.k.shape[0], cache.k.shape[2]
+        sequences, capacity = cache.sequences, cache.capacity
         tokens = hidden.shape[0] // sequences  # fewer rows than sequences: none to keep, and the first pass says what it takes
         if isinstance(kept, bool) or not isinstance(kept, int) or not 0 <= kept < max(tokens, 1):
             raise ValueError(f"a draft step continues from one of the {tokens} rows per sequence it is handed, 0 to {tokens - 1}; got kept={kept!r}")
@@ -370,7 +385,7 @@ class QwenDenseDrafter:
                 f"{position + kept + passes - 1}"
             )
 
-    def body(self, call, weights: DrafterWeights, cache: KvCache, hidden, ids, position: int, index: int = 0):
+    def body(self, call, weights: DrafterWeights, cache, hidden, ids, position: int, index: int = 0):
         """The body of one pass, 15 block calls: ``hidden`` ``[rows, hidden]`` bf16 and ``ids`` ``[rows]`` int32 on the device
         -> the final-norm rows ``[rows, hidden]`` bf16.  The rows stand sequence by sequence, ``rows / sequences`` per
         sequence (the sequences are the cache's); row ``t`` of a sequence reads hidden row ``t`` and the embedding of id
@@ -381,8 +396,9 @@ class QwenDenseDrafter:
         The attention of a row reads every position of its sequence from 0 to its own.  A position in front that no
         pass wrote holds the zeros the cache starts with and is read as that: nothing refuses it.
 
-        The attention blocks are handed the cache as a view of their own (``KvCache(k, v, rows / sequences)``): how many
-        positions a pass inserts is the pass's, not a property of the cache.  ``ValueError`` for rows that are not a
+        The attention blocks are handed the cache as it is taken by a pass of this pass's rows per sequence
+        (``cache.for_pass(rows / sequences)``): how many positions a pass inserts is the pass's, not a property of the
+        cache; a pool of pages has the tables of the two row counts it was built for.  ``ValueError`` for rows that are not a
         whole number per sequence, for ids that are not one per row, and for a pass that would write past the cache.
         The block calls themselves are ``wiring.draft_pass``."""
         self._check_pass(cache, hidden, ids, position)
@@ -398,7 +414,7 @@ class QwenDenseDrafter:
         self._copies(weights)
         return wiring.draft_head(call, weights, rows, index)
 
-    def draft(self, call, weights: DrafterWeights, cache: KvCache, hidden, ids, position: int, kept: int, passes: int):
+    def draft(self, call, weights: DrafterWeights, cache, hidden, ids, position: int, kept: int, passes: int):
         """The ``passes`` passes of one step of speculative decoding -> the proposed tokens ``[sequences, passes]`` int32, on
         the device.
 
@@ -478,14 +494,33 @@ class QwenDenseDrafter:
         weights = sum(2 * specs[OWN + part + ".weight"].numel for _, parts in MULTIPLIES for part in parts)
         return {"weights": weights, "head": 2 * len(self.vocabulary.ids) * self.geometry.hidden}
 
-    def memory_bytes(self, sequences: int, capacity: int, copies: bool = True) -> int:
+    def memory_bytes(
+        self, sequences: int, capacity: int, copies: bool = True, tokens: int = 1, page: Optional[int] = None, max_model_len: Optional[int] = None
+    ) -> int:
         """What a loaded drafter and its cache hold on the device besides the model's embedding table, in bytes: what the
         load holds (``load_bytes``), the bf16 copies of a load with ``copies`` (``copy_bytes``), and the cache of
-        ``sequences`` sequences of ``capacity`` positions (keys and values, 2 bytes per element).  No working memory:
+        ``sequences`` sequences of ``capacity`` positions (``cache_bytes``, with its three keywords).  No working memory:
         a run that states what it needs adds its own allowance."""
-        g = self.geometry
-        cache = 2 * sequences * g.attn_kv_heads * capacity * g.attn_head_dim * 2
+        cache = self.cache_bytes(sequences, capacity, tokens, page, max_model_len)
         return sum(self.load_bytes().values()) + (sum(self.copy_bytes().values()) if copies else 0) + cache
+
+    def cache_bytes(self, sequences: int, capacity: int, tokens: int = 1, page: Optional[int] = None, max_model_len: Optional[int] = None) -> int:
+        """Bytes of the cache ``state`` builds from the same arguments: arithmetic, not a measurement.  A plain cache holds
+        keys and values, 2 bytes per element.  A pool of pages holds the capacity rounded up to whole pages and its
+        tables -- the arithmetic the model states for the tables of its own paged caches (``state_bytes``): 2 bytes per
+        position and rotary element, 32 bytes per row for every position a pass of ``tokens`` rows per sequence can
+        start at and again for a pass of one, and with ``max_model_len`` the page table and the lengths, 4 bytes an
+        entry."""
+        g = self.geometry
+        if page is None:
+            return 2 * sequences * g.attn_kv_heads * capacity * g.attn_head_dim * 2
+        pages, counts = -(-capacity // page), sorted({tokens, 1})
+        held = sequences * pages * g.attn_kv_heads * page * 2 * g.attn_head_dim * 2 + capacity * g.rotary_dim * 2
+        held += sum(max(capacity - each + 1, 0) * sequences * each * 32 for each in counts)
+        if max_model_len is not None:
+            held += (sequences + 1) * (-(-max(pages, -(-max_model_len // page)) // 4) * 4) * 4
+            held += sum(max(capacity - each + 1, 0) * (-(-sequences // 4) * 4) * 4 for each in counts)
+        return held
 
     def working_bytes(self) -> int:
         """What a pass on reference blocks needs on the device beyond what is held, in bytes: an allowance, not a bound.  A

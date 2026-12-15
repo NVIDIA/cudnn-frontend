@@ -113,6 +113,8 @@ NOT_PLAIN = {
     "on_demand": "the reference session of a run's checks makes a copy of a weight per call, which a recorded launch sequence cannot hold",
     "device": "a launch sequence is recorded on a CUDA device",
 }
+#: whose attention cache a sentence is about, where it is not the session's own state
+DRAFTERS = "the drafter's"
 
 
 class LaunchGraph:
@@ -627,15 +629,16 @@ class Session:
                     layouts.setdefault(name, layout)
         return layouts
 
-    def cache_page(self) -> Optional[int]:
+    def cache_page(self, drafter: bool = False) -> Optional[int]:
         """The positions of a page of this session's attention cache, or ``None`` for the plain cache: what the blocks of its
         plans ask for (``Block.cache_page``) -- of its step's plan and, where it has one, of its prompt's.  A session has
         ONE state, so two blocks that name two pages are a ``ValueError``, a wrong table, named with their plans -- as is a
         page that is no whole number of positions from 1; a block that names none reads either layout.  Two sessions on
-        one load share weights, never a state: each is built in the layout its own plans ask for.  The drafter's plan is
-        not asked: its cache is the drafter's own."""
+        one load share weights, never a state: each is built in the layout its own plans ask for.  The drafter's plans
+        are not asked for the state's layout: its cache is the drafter's own, and ``drafter`` asks the same question of
+        that cache and of the drafter's plans alone."""
         asked = {}  # page -> the first block that asks for it, with its plan
-        for plan, _ in self._kinds():
+        for plan, _ in self._draft_kinds() if drafter else self._kinds():
             for label, _, _, _, block in plan.parts():
                 page = getattr(block, "cache_page", None)
                 if page is None:
@@ -649,22 +652,24 @@ class Session:
         if len(asked) > 1:
             (one, first), (other, second) = list(asked.items())[:2]
             raise ValueError(
-                "the provider table is wrong: the blocks of one session ask for two layouts of its attention cache -- "
-                f"{first} asks for pages of {one} positions, {second} for pages of {other}; a session has one state, in one layout"
+                f"the provider table is wrong: the blocks of one session ask for two layouts of {DRAFTERS if drafter else 'its'} attention cache -- "
+                f"{first} asks for pages of {one} positions, {second} for pages of {other}; "
+                f"{'a drafter has one cache' if drafter else 'a session has one state'}, in one layout"
             )
         return next(iter(asked), None)
 
-    def attended_tables(self) -> bool:
+    def attended_tables(self, drafter: bool = False) -> bool:
         """Whether a block of this session's plans reads its attention cache through the state's page table and lengths
         (``Block.attended_tables``): of its step's plan and, where it has one, of its prompt's, every part of a block
         that several rows serve included.  The state is then built with both, for the run's maximum length
         (``max_model_len``).  They are tables of a pool of pages: such a block in a session whose blocks ask for no
-        paged cache is a ``ValueError``, a wrong table, named with its plan."""
-        for plan, _ in self._kinds():
+        paged cache is a ``ValueError``, a wrong table, named with its plan.  ``drafter``: the same of the drafter's plans
+        and the drafter's cache."""
+        for plan, _ in self._draft_kinds() if drafter else self._kinds():
             for label, _, _, _, block in plan.parts():
                 if not getattr(block, "attended_tables", False):
                     continue
-                if self.cache_page() is None:
+                if self.cache_page(drafter) is None:
                     where = f"{label} in the plan of {plan.sequences} sequence{'s' if plan.sequences > 1 else ''}{plan.tokens_text()}"
                     raise ValueError(
                         f"the provider table is wrong: {where} reads the page table and the lengths of a paged attention cache, "
@@ -673,13 +678,19 @@ class Session:
                 return True
         return False
 
-    def _paged(self) -> dict:
+    def _paged(self, drafter: bool = False) -> dict:
         """The layout of this session's attention cache as keywords of its state and of a family's memory arithmetic: the
         page, where a block of its plans asks for a paged cache, and with it the run's maximum length where a block
         reads the page table and the lengths (a family whose states are plain is never asked).  Both wrong tables of
-        that layout are named here (``cache_page``, ``attended_tables``)."""
-        page, tables = self.cache_page(), self.attended_tables()
+        that layout are named here (``cache_page``, ``attended_tables``).  ``drafter``: the layout of the drafter's own
+        cache, as the blocks of the drafter's plans ask for it."""
+        page, tables = self.cache_page(drafter), self.attended_tables(drafter)
         return {} if page is None else {"page": page, **({"max_model_len": self.max_model_len} if tables else {})}
+
+    def draft_cache(self):
+        """A zero cache of the drafter's own for this session's sequences: as many positions as the model's, in the layout
+        the blocks of the drafter's plans ask for, with the tables of the two row counts a pass of this session has."""
+        return self.drafter.state(self.sequences, self.capacity, self.device, tokens=self.tokens, **self._paged(drafter=True))
 
     def _kept(self) -> dict:
         """What the plans of the run ask the family's loader to keep, as its keyword arguments: nothing for a run whose every
@@ -819,7 +830,7 @@ class Session:
         of a pass on reference blocks (``working_bytes``)."""
         if self.drafter is None:
             return 0
-        return self.drafter.memory_bytes(self.sequences, self.capacity) + self.drafter.working_bytes()
+        return self.drafter.memory_bytes(self.sequences, self.capacity, tokens=self.tokens, **self._paged(drafter=True)) + self.drafter.working_bytes()
 
     def _recorded_bytes(self) -> int:
         """What this session's recorded step adds to the need of a run, in bytes; 0 for a session that records none
@@ -947,7 +958,7 @@ class Session:
         shapes = self.model.state_shapes()
         state = DecodeState(self.model.geometry.layer_kinds, self.sequences, self.capacity, shapes, self.device, self.tokens, **self._paged())
         if self.drafter is not None:  # the drafter's own cache: as many positions as the model's
-            state.draft = self.drafter.state(self.sequences, self.capacity, self.device)
+            state.draft = self.draft_cache()
         return state
 
     def _record(self, steps: int) -> Record:

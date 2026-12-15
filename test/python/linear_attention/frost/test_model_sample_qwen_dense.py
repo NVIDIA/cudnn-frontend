@@ -77,10 +77,11 @@ streams held; it launches two forms no other L0 cell launches -- the fused verif
 0 of a state of six tokens per sequence, both in the form of the default stack -- and records what their first launches
 took.  The L1 cell is the same run on the stack ``fe-entries`` in a fresh interpreter: its kernel check holds whole steps,
 the lookups of the drafter's passes and the verify plan's rows.  On a checked stack, on a device of the classes of their
-rows, three blocks of a draft pass are entries of the package -- the activation quantise, the final norm, the head's
-quantise -- and every such run holds them: the drafter's table names them, the checks judge them on a line of their own
-against the drafter's plan on the reference stack, and the kernel check holds their launches at the rows of each call.
-Every other block of a pass is a reference chain.
+rows, four blocks of a draft pass are entries of the package -- the attention preparation, which writes a pool of pages of
+the drafter's own, the activation quantise, the final norm, the head's quantise -- and every such run holds them: the
+drafter's table names them, the checks judge them on a line of their own against the drafter's plan on the reference
+stack, and the kernel check holds their launches at the rows of each call.  Every other block of a pass is a reference
+chain.
 
 The attention preparation's cell runs 80 plain steps of the stack ``fe-entries`` at two sequences, across the first page
 boundary of the attention cache, and holds the pool its entry wrote against a plain cache that the entry's twin fills
@@ -2131,7 +2132,7 @@ def _speculative_run(sample, capsys, arguments, stack="fe-cublas"):
     assert code == 0 and (verdict == "[02] PASS" or verdict.startswith(f"[02] RAN {stack} stack (kernels not observed: ")), out[-6000:]
     assert " FAIL" not in out and "distribution" in versions and "source hash" in versions
     # before the load: the reductions, the configuration key by key, the seeded list, what a prompt and a step are
-    # the drafter: on a checked stack its table decides, and on a device of the entries' classes three of its blocks are an entry's
+    # the drafter: on a checked stack its table decides, and on a device of the entries' classes four of its blocks are an entry's
     checked = stack in ("native", "fe-entries")
     header = _header(lines, "[02] ")
     said = " | the drafter runs on the rows of its own table" if checked else " | the drafter runs on reference blocks"
@@ -2149,6 +2150,7 @@ def _speculative_run(sample, capsys, arguments, stack="fe-cublas"):
     )
     assert all(line in lines[:load] for line in before), [line for line in before if line not in lines[:load]]
     entries = {
+        "draft.attention.prepare": "cudnn.AttentionPrepareDecode",
         "draft.activation_quantize": "cudnn.RowQuantizeFp8Decode",
         "draft.final_norm": "cudnn.AddNormQuantDecode",
         "draft.head.quantize": "cudnn.RowQuantizeFp4Decode",
@@ -2197,17 +2199,20 @@ def _speculative_run(sample, capsys, arguments, stack="fe-cublas"):
     assert len(judged) == (3 if served else 2) and all(line.endswith("    PASS") for line in judged), "the prompt's decode steps, the verify steps, the passes"
     last = "[02] the drafter ran on reference blocks: none of its blocks was compared with a provider (no provider serves them yet)"
     if served:  # the blocks of the passes an entry serves: judged against the drafter's plan on the reference stack, each in its band
-        inside = "the drafter's passes: 3 of 3 provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS"
+        inside = "the drafter's passes: 4 of 4 provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS"
         assert judged[2] == f"  blocks            {inside}", judged[2]
-        bands = {"draft.activation_quantize": "bitwise", "draft.final_norm": "add_norm_quant", "draft.head.quantize": "row_quantize_fp4"}
+        bands = {"draft.attention.prepare": "attention_prepare", "draft.activation_quantize": "bitwise"}
+        bands.update({"draft.final_norm": "add_norm_quant", "draft.head.quantize": "row_quantize_fp4"})
         for block, band in bands.items():
             (line,) = [line for line in lines if line.split()[:1] == [block] and "[band: " in line]
             assert line.endswith(f"[band: {band}]  PASS"), line
             if band == "bitwise":
                 assert " bytes, 0 of them not the reference's  [band: bitwise]" in line, line
+            if band == "attention_prepare":  # the pool the kernel wrote is the drafter's own: the rows of the call, and nothing else of it
+                assert "gate rows equal; value rows equal; the rest of the pool untouched" in line, line
         last = (
-            "[02] the drafter ran 3 of its 13 blocks on provider kernels (draft.activation_quantize, draft.final_norm, draft.head.quantize: judged "
-            "against the reference on the line of the drafter's passes) and 9 on reference chains (no provider serves them yet)"
+            "[02] the drafter ran 4 of its 13 blocks on provider kernels (draft.attention.prepare, draft.activation_quantize, draft.final_norm, "
+            "draft.head.quantize: judged against the reference on the line of the drafter's passes) and 8 on reference chains (no provider serves them yet)"
         )
     steps = [line for line in lines if line.split()[:1] == ["linear_attention.step"] and "[band: gdn_step]" in line]
     assert len(steps) == 2 and all(line.endswith("[band: gdn_step]  PASS") and "conv history equal; null slot untouched" in line for line in steps)

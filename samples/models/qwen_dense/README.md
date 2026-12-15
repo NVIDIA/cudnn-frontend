@@ -1177,7 +1177,7 @@ with open("draft_vocab.json", "w") as f:
 
 **The draft pass.** A loaded drafter runs its pass on reference blocks -- plain PyTorch with fp64 accumulation, as
 every block of the model that has no kernel yet -- in every stack (`QwenDenseDrafter.body`, `propose`, `draft`), but
-for three blocks that are kernels of cuDNN Frontend on the two checked stacks (the table below). One
+for four blocks that are kernels of cuDNN Frontend on the two checked stacks (the table below). One
 pass is 18 block calls. The body is 15 of them: the embedding of a token and a hidden row of the model -- the row the
 model's output head reads, behind its final norm -- are each normed and laid side by side, the embedding half first;
 one multiply makes of them the residual stream of the pass; one attention layer with its MLP follows, at the model's
@@ -1242,8 +1242,8 @@ model's last step left -- and runs these passes in front of every verify step (`
 | RMSNorm of the embedding rows and of the hidden rows + one quantisation per row over both | 1 | `torch_ref.pre_fc_norm_quantize` | torch_ref.pre_fc_norm_quantize, fallback: reference chain |
 | 8-bit multiply, a scale per weight row and per row of the step | 5 | `torch_ref.linear` | torch_ref.linear, fallback: reference chain |
 | (residual add +) RMSNorm + quantise per row | 2 | `torch_ref.add_norm_quantize` | torch_ref.add_norm_quantize, fallback: reference chain |
-| attention preparation | 1 | `torch_ref.attention_prepare` | torch_ref.attention_prepare, fallback: reference chain |
-| attention core | 1 | `torch_ref.attention` | torch_ref.attention, fallback: reference chain over a plain cache of the drafter's own |
+| attention preparation | 1 | `fe.attention_prepare_decode` | cudnn.AttentionPrepareDecode [POSITIONS 3d, SECTION (11, 11, 10), PAGE_SIZE 64, POSITION_DTYPE int64, SLOT_DTYPE int64, PDL False, PDL_RELEASE False] |
+| attention core | 1 | `torch_ref.attention` | torch_ref.attention, fallback: reference chain over the drafter's own attention cache |
 | gate + quantise per row | 1 | `torch_ref.gate_row_quantize` | torch_ref.gate_row_quantize, fallback: reference chain |
 | SiLU x up | 1 | `torch_ref.silu_mul` | torch_ref.silu_mul, fallback: reference chain |
 | quantise per row | 1 | `fe.row_quantize_fp8_decode` | cudnn.RowQuantizeFp8Decode [WIDTH 17408, PDL False, PDL_RELEASE False] |
@@ -1252,12 +1252,16 @@ model's last step left -- and runs these passes in front of every verify step (`
 | output head over the listed rows | 1 | `torch_ref.linear` | torch_ref.linear, fallback: reference chain |
 | token choice over the listed rows | 1 | `torch.argmax+lookup` | torch.argmax + the token id of the chosen row, fallback: reference chain |
 
-This is the table of the stacks `native` and `fe-entries` on compute capability 10.x at the published widths: three
-blocks are entries of the package there, at 1 to 1,024 rows -- the quantisation of the MLP's product, each row under
-its own scale (`cudnn.RowQuantizeFp8Decode`); the final norm, in the form of the model's final norm, so a run builds
-one kernel for both (`cudnn.AddNormQuantDecode`); and the 4-bit operand of the head (`cudnn.RowQuantizeFp4Decode`, in
-the form of the model's). On every other stack, GPU class and width those three are reference chains too
-(`torch_ref.quantize`, `torch_ref.add_norm_quantize`, `torch_ref.quantize`), and the chain rows serve any row count.
+This is the table of the stacks `native` and `fe-entries` on compute capability 10.x at the published widths: four
+blocks are entries of the package there, at 1 to 1,024 rows -- the attention preparation, in the form of the model's,
+so a run builds one kernel for both (`cudnn.AttentionPrepareDecode`); the quantisation of the MLP's product, each row
+under its own scale (`cudnn.RowQuantizeFp8Decode`); the final norm, in the form of the model's final norm
+(`cudnn.AddNormQuantDecode`); and the 4-bit operand of the head (`cudnn.RowQuantizeFp4Decode`, in the form of the
+model's). The preparation's kernel writes a pool of pages, so the drafter's cache is one there -- a pool of its own,
+with its own position and slot tables for the two row counts of a pass -- and the attention core's chain reads that
+pool through the cache's accessors. On every other stack, GPU class and width those four are reference chains too
+(`torch_ref.attention_prepare`, `torch_ref.quantize`, `torch_ref.add_norm_quantize`, `torch_ref.quantize`) on a plain
+cache, and the chain rows serve any row count.
 A session resolves the table twice -- at one row per sequence and at the rows of a verify step, where the body of the
 first pass behind such a step runs -- and holds the two answers to one another: one row serves a block at both row
 counts, each entry makes its first launch at both before the first step, and a call is served by the plan of its
@@ -1277,13 +1281,18 @@ the kernels that are to serve these blocks (`configs.DRAFT_PROJECTION_SITES`, `c
 | (residual add +) RMSNorm + quantise per row | `mlp` | the branch is added to the residual stream first |
 
 `drafter.state(sequences, capacity, device)` is the cache: keys and values per position, zero at the start of a
-prompt set, with no position of its own. The attention of a row reads every position of its sequence from 0 to its
+prompt set, with no position of its own. With `page=` it is a pool of pages of that many positions with tables of
+its own (`tokens=`: the rows per sequence of the first pass behind a verify step), which a session builds where a
+block of the drafter's plans asks for one; a pass takes either layout at its own rows per sequence
+(`cache.for_pass(rows / sequences)`), and a pool refuses a row count it has no tables for. The attention of a row
+reads every position of its sequence from 0 to its
 own, so a position in front that no pass wrote is read as those zeros and nothing refuses it: filling the cache over
 a prompt, one body pass per position, is the caller's. A session with the drafter does it in `prefill`. A step
 whose passes would write past the cache is refused before its first pass. With the copies and that cache,
 `drafter.memory_bytes(sequences, capacity)` is what a loaded drafter holds on the device besides the model's
 embedding table: 2.00 GiB at the published widths
-with 65,536 ids, one sequence and 2,051 positions. A pass on a load without its copies is an error that names
+with 65,536 ids, one sequence and 2,051 positions (a pool of pages holds whole pages and its tables, about 1 MB more
+there: `cache_bytes`). A pass on a load without its copies is an error that names
 `copies=True`.
 
 **What holds the pass.** Every block of it is its own reference chain, so the tie-out of a run judges none of them.
@@ -1366,9 +1375,9 @@ not.
 - With a cache of 194 positions the loaded drafter held 2,135,219,200 bytes, which is `memory_bytes(1, 194)`.
 
 **What is not here.** The drafter has a draft pass reached from the library
-(`QwenDenseDrafter.body`, `propose`, `draft`): three of its blocks are kernels of the package on the checked stacks,
+(`QwenDenseDrafter.body`, `propose`, `draft`): four of its blocks are kernels of the package on the checked stacks,
 every other block is a reference chain in every stack, and its embedding lookup is PyTorch's gather. A session that is handed the drafter runs its passes (`Session.speculate`, in the next
-section); a run with draft tokens takes the list as `--draft-vocab FILE`, the loader as `draft_vocab=`. No kernel serves one of the drafter's five multiplies, its two norm + quantise calls, its attention, its gate, its head or its token choice yet, and none has read these 8-bit weights. The loader and the pass have run on the CPU and on one GPU class, compute capability 10.0; a class they have not
+section); a run with draft tokens takes the list as `--draft-vocab FILE`, the loader as `draft_vocab=`. No kernel serves one of the drafter's five multiplies, its two norm + quantise calls, its attention core, its gate, its head or its token choice yet, and none has read these 8-bit weights. The loader and the pass have run on the CPU and on one GPU class, compute capability 10.0; a class they have not
 run on is uncovered, not passing. And the 8-bit weights are held to the rule above, not to the weights another
 implementation makes of the same checkpoint: no such comparison is part of this repository.
 

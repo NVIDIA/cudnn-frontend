@@ -3089,7 +3089,10 @@ def test_the_memory_sentence_with_the_drafter(monkeypatch):
             return session, plain.plan_table([session]).splitlines()[-1].strip()
 
         session, said = sentence(drafter=drafter)
-        assert session._drafter_bytes() == drafter.memory_bytes(1, 2051) + drafter.working_bytes() == 3568888832
+        # the drafter's cache is a pool of pages where the attention preparation of its passes is the entry's: whole pages, and its own tables
+        paged = {} if stack == "fe-cublas" else {"tokens": 6, "page": 64}
+        assert session._drafter_bytes() == drafter.memory_bytes(1, 2051, **paged) + drafter.working_bytes() == 3568888832 + (970848 if paged else 0)
+        assert drafter.cache_bytes(1, 2051, **paged) == (33 * 4 * 64 * 2 * 256 * 2 + 2051 * 64 * 2 + (2051 + 2046 * 6) * 32 if paged else cache)
         kinds = "a plain session of 1 sequence and a session of 1 sequence x 6 tokens behind its prompt"
         assert said.startswith(f"this stack needs about {with_drafter} GiB on this GPU for {kinds} with its drafter, one after the other")
         _, bare = sentence()

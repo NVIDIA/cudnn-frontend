@@ -249,10 +249,11 @@ def _on_chains(model):
     return {block: [replace(next(row for row in rows if "reference" in row.stacks), stack=configs.EVERY)] for block, rows in model.provider_table.items()}
 
 
-def _session(monkeypatch, calls, drafted=3, new=12, prompt=4, defect="", entries=("draft.activation_quantize",)):
+def _session(monkeypatch, calls, drafted=3, new=12, prompt=4, defect="", entries=("draft.activation_quantize",), page=None):
     """A plain session and a session with a drafter on its weights -- the stack ``native`` on the CPU, the tiny geometry,
     the model's blocks on their chains and the blocks ``entries`` of the drafter on the stand-in entry -- both loaded;
-    the prompt; the plain run's new tokens."""
+    the prompt; the plain run's new tokens.  ``page``: the attention preparation of the drafter's plans asks for a cache
+    in pages of that many positions, as the adapter of a kernel that writes a pool does."""
     import cudnn
 
     from model_samples import Session, TextIO
@@ -269,6 +270,9 @@ def _session(monkeypatch, calls, drafted=3, new=12, prompt=4, defect="", entries
     common = dict(sequences=1, stack="native", device="cpu", capacity=prompt + new + drafted)
     plain = Session(model, text, **common)
     session = Session(model, text, share=plain, draft_tokens=drafted, drafter=drafter, **common)
+    if page is not None:
+        for plan, _ in session._draft_kinds():
+            plan["draft.attention.prepare"].cache_page = page
     plain.plan_table([session])
     plain.load()
     session.load()
@@ -406,6 +410,83 @@ def test_a_drafter_on_chains_alone_has_no_line_of_its_own_in_the_checks(monkeypa
     checks = tie_out.run_checks(session, prompt_tokens=4)
     assert checks.ok, checks.text()
     assert not any("the drafter's passes" in line for line in checks.lines) and len([line for line in checks.lines if line.startswith("  blocks  ")]) == 2
+
+
+def test_the_drafters_cache_is_a_pool_of_pages_where_a_block_of_its_plans_asks_for_one(monkeypatch):
+    """A session whose drafter's plans hold a block that asks for a paged cache builds the DRAFTER's cache as a pool of
+    pages with tables of its own -- for the rows of a verify step and for one row -- and leaves the model's state as its
+    own plans ask.  A pass takes the pool at its row count; the run's ids, the drafter's proposals and what its cache
+    holds are those of the same run on a plain cache; the two lines that write the passes out a second time hold on the
+    pool; the memory sentence counts whole pages and the tables; a pass of a third row count, and two blocks that ask
+    for two pages, are named."""
+    from model_samples import tie_out
+    from model_samples.state import KvCache, PagedKvCache
+
+    bf16, runs = torch.bfloat16, {}
+    for page in (None, 4):
+        plain, session, prompts, stream = _session(monkeypatch, [], entries=(), page=page)
+        out, schedule = _loop(session, prompts, stream)
+        assert out[:12] == stream[:12] and set(schedule) == {0, 1, 2, 3}
+        runs[page] = (plain, session, session.record.proposals[: len(schedule)].clone(), schedule)
+    (_, flat, flat_drafts, _), (plain, session, drafts, schedule) = runs[None], runs[4]
+    cache, g = session.state.draft, session.drafter.geometry
+    assert isinstance(flat.state.draft, KvCache) and flat.cache_page(drafter=True) is None and flat._paged(drafter=True) == {}
+    assert isinstance(cache, PagedKvCache) and session.cache_page(drafter=True) == 4 and session._paged(drafter=True) == {"page": 4}
+    assert session.cache_page() is None and all(isinstance(layer, KvCache) for layer in session.state.layers[1::2]), "the model's state is its own plans'"
+    pages = -(-session.capacity // 4)
+    assert (cache.page, cache.pages, cache.tokens, cache.sequences, cache.capacity) == (4, pages, 4, 1, session.capacity)
+    assert tuple(cache.pool.shape) == (pages, g.attn_kv_heads, 4, 2 * g.attn_head_dim) and cache.table.blocks is None
+    assert (cache.table.tokens, cache.table.first_token().tokens) == (4, 1) and cache.table is not session.state.table
+    # the same run on either layout: the proposals, and every position the passes wrote, read through the accessors
+    assert torch.equal(drafts, flat_drafts) and schedule == runs[None][3]
+    held = session.state.position
+    assert bytes(cache.keys(held, bf16).contiguous().view(torch.uint8).flatten().tolist()) == bytes(
+        flat.state.draft.keys(held, bf16).contiguous().view(torch.uint8).flatten().tolist()
+    )
+    assert torch.equal(cache.values(held, bf16), flat.state.draft.values(held, bf16)) and cache.keys(held, bf16).abs().sum() > 0
+
+    # a pass takes the cache at its rows per sequence: the pool itself at the rows of a verify step, its token-0 form at one
+    assert cache.for_pass(4) is cache and (cache.for_pass(1).tokens, cache.for_pass(1).pool is cache.pool) == (1, True)
+    assert cache.for_pass(1).table is cache.table.first_token() and flat.state.draft.for_pass(4).k is flat.state.draft.k
+    assert (flat.state.draft.for_pass(4).tokens, flat.state.draft.sequences, flat.state.draft.capacity) == (4, 1, session.capacity)
+    sentence = "^this attention cache has the position and slot tables of passes of 4 tokens per sequence and of 1; a pass of 2 was handed it$"
+    with pytest.raises(ValueError, match=sentence):
+        cache.for_pass(2)
+    with pytest.raises(ValueError, match=sentence):
+        hidden = torch.zeros((2, g.hidden), dtype=bf16)
+        session.drafter.body(session._draft_call, session.draft_weights, cache, hidden, torch.zeros(2, dtype=torch.int32), 0)
+    with pytest.raises(ValueError, match=rf"^the drafter's cache was built for {session.capacity} positions per sequence; this pass writes"):
+        session.drafter.body(session._draft_call, session.draft_weights, cache, hidden[:1], torch.zeros(1, dtype=torch.int32), session.capacity)
+
+    # the state's own book-keeping reaches the pool: a snapshot, a clear, a restore
+    snap = session.state.snapshot()
+    session.state.clear()
+    assert not cache.pool.any()
+    session.state.restore(snap)  # the position and the kept count with it: the checks below replay the record
+    assert torch.equal(cache.pool, snap["draft"][0]) and cache.pool.any()
+
+    # the passes written out a second time, at one row per position, on a pool of the same layout
+    checks = tie_out.speculative_checks(session, plain, schedule)
+    lines = {line.split("  ")[1].strip(): line for line in checks.lines if line.startswith(("  drafter cache", "  draft proposals"))}
+    steps = len(schedule)
+    assert lines["drafter cache"].startswith(f"  drafter cache     after the passes of {steps} of {steps} steps") and lines["drafter cache"].endswith("PASS")
+    assert f"in {steps} of {steps} steps" in lines["draft proposals"] and lines["draft proposals"].endswith("PASS"), checks.text()
+
+    # the arithmetic of the memory sentence is the cache that was built: whole pages, and the tables of both row counts
+    drafter, capacity = session.drafter, session.capacity
+    built = cache.pool.numel() * 2 + cache.table.bytes()
+    assert drafter.cache_bytes(1, capacity, tokens=4, page=4) == built != drafter.cache_bytes(1, capacity)
+    assert drafter.cache_bytes(1, capacity) == sum(t.numel() * 2 for t in flat.state.draft.tensors())
+    assert session._drafter_bytes() - flat._drafter_bytes() == built - drafter.cache_bytes(1, capacity)
+    listed = drafter.state(2, 9, "cpu", tokens=3, page=4, max_model_len=40)  # with the tables of a kernel that reads the pool through a page table
+    assert listed.table.blocks is not None and drafter.cache_bytes(2, 9, tokens=3, page=4, max_model_len=40) == listed.pool.numel() * 2 + listed.table.bytes()
+    with pytest.raises(ValueError, match="^a pass of the drafter has at least one row per sequence; got tokens=0$"):
+        drafter.state(1, 9, "cpu", tokens=0, page=4)
+
+    # two blocks of the drafter's plans that ask for two pages: a wrong table, named with the cache it is about
+    session.draft_plan["draft.attention.core"].cache_page = 8
+    with pytest.raises(ValueError, match="ask for two layouts of the drafter's attention cache -- .* a drafter has one cache, in one layout$"):
+        session.cache_page(drafter=True)
 
 
 def test_the_kernel_check_holds_the_first_pass_to_the_entrys_facts_at_the_rows_of_the_call(monkeypatch):

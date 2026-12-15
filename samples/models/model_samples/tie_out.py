@@ -1599,7 +1599,7 @@ class _Shadow:
 
     def __init__(self, session: Session):
         self.drafter, self.weights, self.call, self.passes = session.drafter, session.draft_weights, session._draft_call, session.draft_tokens
-        self.cache = session.drafter.state(session.sequences, session.capacity, session.device)
+        self.cache = session.draft_cache()  # in the layout of the session's: the blocks of its plans are handed either
         self.tokens: List[torch.Tensor] = []  # the kept token of every position, [sequences] each
         self.rows: List[torch.Tensor] = []  # the model's final-norm row of every kept position, [sequences, hidden] each
         self.done = 0  # the positions whose pass has run
@@ -1630,8 +1630,9 @@ class _Shadow:
         """After the passes of a step on both sides: the session's cache up to the last kept position against this one's, and
         the proposals the session's own run recorded for the step against this one's."""
         mine, theirs = session.state.draft, self.cache
-        upto = self.done  # positions 0 .. Q - 1: what the first pass of the step and the prompt's passes wrote from the model's rows
-        self.cache_steps += int(bytes_equal((mine.k[:, :, :upto], mine.v[:, :, :upto]), (theirs.k[:, :, :upto], theirs.v[:, :, :upto])))
+        upto, bf16 = self.done, torch.bfloat16  # positions 0 .. Q - 1: what the first pass of the step and the prompt's passes wrote from the model's rows
+        held = [(cache.keys(upto, bf16), cache.values(upto, bf16)) for cache in (mine, theirs)]  # through the accessors: either layout
+        self.cache_steps += int(bytes_equal(*held))
         self.proposal_steps += int(torch.equal(recorded, proposals))
 
 

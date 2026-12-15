@@ -126,26 +126,31 @@ def test_the_drafters_plan_its_table_and_its_keys():
     assert merged == {"fc": (5120, 10240), "qkv": (14336, 5120), "o": (5120, 6144), "gate_up": (34816, 5120), "down": (5120, 17408)}
     assert dict(configs.DRAFT_NORM_SITES) == {"input": (("ADD", False),), "mlp": (("ADD", True),)}
 
-    # the last row of every block: every stack, any GPU class, any row count; a reference chain but the gather, and no form named for a chain
-    chain = "reference chain"
-    entries = {"draft.activation_quantize": "fe.row_quantize_fp8_decode", "draft.final_norm": "fe.add_norm_quant_decode"}
-    entries["draft.head.quantize"] = "fe.row_quantize_fp4_decode"
+    # the last row of every block: every stack, any GPU class, any row count; a reference chain but the gather, and no form named for a chain.
+    # The attention core's chain is two rows, by the cache it reads: the last one is the checked stacks'
+    chain, core = "reference chain", "draft.attention.core"
+    entries = {"draft.attention.prepare": "fe.attention_prepare_decode", "draft.activation_quantize": "fe.row_quantize_fp8_decode"}
+    entries.update({"draft.final_norm": "fe.add_norm_quant_decode", "draft.head.quantize": "fe.row_quantize_fp4_decode"})
+    assert [(row.key, row.stacks, row.fallback) for row in table[core]] == [
+        ("torch_ref.attention", ("fe-cublas", "reference"), chain + " over a plain cache of the drafter's own"),
+        ("torch_ref.attention", ("native", "fe-entries"), chain + " over the drafter's own attention cache"),
+    ]
     for block, rows in table.items():
-        assert len(rows) == (2 if block in entries else 1), block
+        assert len(rows) == (2 if block in entries or block == core else 1), block
         row = rows[-1]
-        assert row.stacks == ("fe-cublas", "reference", "native", "fe-entries") and row.classes == ("any",) and row.serves == "any" and row.band == "same"
+        stacks = ("native", "fe-entries") if block == core else ("fe-cublas", "reference", "native", "fe-entries")
+        assert row.stacks == stacks and row.classes == ("any",) and row.serves == "any" and row.band == "same"
         assert all(row.serves_run(sequences, tokens) for sequences, tokens in ((1, 1), (1, 6), (1, 8), (4, 6), (64, 1), (1000, 100))), block
         assert all(row.serves_class(cc) for cc in ((8, 0), (10, 0), (10, 3), (12, 1))) and row.serves_model(drafter) and row.serves_model(None)
         assert (row.form, row.sites, row.widths) == ((), (), ()), "a reference chain is called in no form: the kernel check has nothing to hold one to"
-        assert row.fallback == (
-            "" if block == "draft.embedding" else chain + " over a plain cache of the drafter's own" if block == "draft.attention.core" else chain
-        )
-    # the row in front of it, for the three blocks that have one: an entry of the package on the two checked stacks, on its GPU classes, at
+        assert row.fallback == ("" if block == "draft.embedding" else chain + " over the drafter's own attention cache" if block == core else chain)
+    # the row in front of it, for the four blocks that have one: an entry of the package on the two checked stacks, on its GPU classes, at
     # 1 to 1,024 rows and the published width, in a form the kernel check holds it to
     for block, key in entries.items():
         row = table[block][0]
         assert (row.key, row.stacks, row.classes, row.rows, row.fallback) == (key, ("native", "fe-entries"), ("cc10.x",), (1, 1024), ""), block
-        assert row.form and len(row.widths) == 1 and row.band != "same" and row.serves_model(drafter) and not row.serves_model(None), block
+        assert row.form and len(row.widths) == (5 if block == "draft.attention.prepare" else 1) and row.band != "same", block
+        assert row.serves_model(drafter) and not row.serves_model(None), block
         assert (
             all(row.serves_run(1, tokens) for tokens in (1, 6, 8))
             and row.serves_class((10, 0))
@@ -182,7 +187,7 @@ def test_the_drafters_plan_its_table_and_its_keys():
     assert set(providers.KEYS) == used_by_the_model | set(new) | only, "no key that no table names"
     assert all(providers.ENTRY_NAMES[key] == key for key in new[1:]) and providers.ENTRY_NAMES[new[0]] == "torch.argmax + the token id of the chosen row"
 
-    # a dry plan in every stack: the chains everywhere but on a checked stack on a GPU class of the entries' rows, where the three blocks
+    # a dry plan in every stack: the chains everywhere but on a checked stack on a GPU class of the entries' rows, where the four blocks
     # are the entries' -- at one row per sequence and at the rows of a verify step alike; the same table but for the stack's name and those rows
     tables = {}
     for stack in ("fe-cublas", "native", "fe-entries", "reference"):
@@ -190,6 +195,7 @@ def test_the_drafters_plan_its_table_and_its_keys():
             resolved = plan(table, drafter.regimes, DeviceFacts(cc), sequences, tokens, stack, model=drafter, source=drafter.table_source)
             served = entries if stack in configs.CHECKED_STACKS and cc == (10, 0) else {}
             assert {block: row.key for block, row in resolved.rows.items()} == {**keys, **served} and list(resolved) == list(table), (stack, cc)
+            assert resolved.rows[core] is table[core][stack in configs.CHECKED_STACKS], "the chain's row of the stack: it says which cache it reads"
             assert resolved.provider_parts() == list(served), "what a provider's kernel serves: neither a chain nor the gather"
             assert all(block.provider == ("cuDNN FE" if name in served else "PyTorch") and block.row is resolved.rows[name] for name, block in resolved.items())
             assert [kernel.id for kernel in resolved["draft.embedding"].kernels] == ["embedding_gather"]
@@ -200,6 +206,7 @@ def test_the_drafters_plan_its_table_and_its_keys():
             )
             assert {name: [(kernel.id, kernel.relation, kernel.shape) for kernel in resolved[name].kernels] for name in served} == (
                 {
+                    "draft.attention.prepare": [("attention_prepare", "exact", "entry")],
                     "draft.activation_quantize": [("row_quantize_fp8", "exact", "entry")],
                     "draft.final_norm": [("add_norm_quant", "exact", "entry")],
                     "draft.head.quantize": [("row_quantize_fp4", "exact", "entry")],
@@ -211,7 +218,7 @@ def test_the_drafters_plan_its_table_and_its_keys():
         assert text[0] == f"served by (decided before the load from model_samples/qwen_dense/configs.py; stack {stack}, 1 sequence, cc 10.0)"
         checked = stack in configs.CHECKED_STACKS
         by_provider = (
-            "  by provider: cuDNN FE 3 | fallbacks 9 (PyTorch chains 9) | PyTorch 1"
+            "  by provider: cuDNN FE 4 | fallbacks 8 (PyTorch chains 8) | PyTorch 1"
             if checked
             else "  by provider: fallbacks 12 (PyTorch chains 12) | PyTorch 1"
         )
@@ -219,13 +226,22 @@ def test_the_drafters_plan_its_table_and_its_keys():
         tables[stack] = text[1:]
     assert tables["fe-cublas"] == tables["reference"] and tables["native"] == tables["fe-entries"] != tables["reference"]
     differ = [a.split()[0] for a, b in zip(tables["native"], tables["reference"]) if a.split() != b.split()]  # the columns are as wide as their text
-    assert differ[:3] == list(entries) and len(differ) == 4, "the three blocks, and the line of the count by provider"
+    moved = ["draft.attention.prepare", core, *list(entries)[1:]]
+    assert (
+        differ[:-1] == moved and len(differ) == 6
+    ), "the four blocks, the chain that reads the cache one of them writes, and the line of the count by provider"
     lines = {line.split()[0]: line for line in tables["native"][1:14]}
     assert lines["draft.activation_quantize"].split()[1:4] == ["1", "cuDNN", "FE"] and "cudnn.RowQuantizeFp8Decode" in lines["draft.activation_quantize"]
-    assert lines["draft.activation_quantize"].endswith("rows 1-1,024, mlp 17408    none"), "what the row serves; no figure is measured for it"
+    served = lines["draft.activation_quantize"].split("cudnn.RowQuantizeFp8Decode")[1].split()  # the columns are as wide as their widest text
+    assert served == ["rows", "1-1,024,", "mlp", "17408", "none"], "what the row serves; no figure is measured for it"
     assert "cudnn.AddNormQuantDecode" in lines["draft.final_norm"] and "cudnn.RowQuantizeFp4Decode" in lines["draft.head.quantize"]
     assert lines["draft.projection"].split()[1:4] == ["5", "PyTorch", "torch_ref.linear"] and lines["draft.norm_quantize"].split()[1] == "2"
-    assert lines["draft.attention.core"].endswith("fallback: reference chain over a plain cache of the drafter's own")
+    assert (
+        lines[core].endswith("fallback: reference chain over the drafter's own attention cache")
+        and "cudnn.AttentionPrepareDecode" in lines["draft.attention.prepare"]
+    )
+    reference = {line.split()[0]: line for line in tables["reference"][1:14]}
+    assert reference[core].endswith("fallback: reference chain over a plain cache of the drafter's own")
     assert lines["draft.embedding"].split() == ["draft.embedding", "1", "PyTorch", "torch.index_select", "any", "none"]
     with pytest.raises(ValueError, match="unknown stack 'fast'"):
         plan(table, drafter.regimes, DeviceFacts((10, 0)), 1, 1, "fast", model=drafter)
