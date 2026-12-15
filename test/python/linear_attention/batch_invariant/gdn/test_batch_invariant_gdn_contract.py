@@ -30,7 +30,6 @@ from cudnn.linear_attention.batch_invariant.gdn import (
 )
 from cudnn.linear_attention.batch_invariant.gdn.pool import BatchInvariantUnsupportedError, get_pool
 
-from init_order_schedules import settled_records  # noqa: F401  (pytest fixture)
 from .conftest import make_gdn_inputs
 
 D = spec.HEAD_DIM
@@ -93,24 +92,27 @@ def test_dsl_and_arch_gates_decline_before_compilation(gdn_device):
     """Rule 7 detector: fresh subprocesses decline unsupported DSL, unknown/old SM107 compiler, missing DSL target,
     and unsupported GPU architecture before importing any GDN kernel module."""
     pkg_root = str(Path(cudnn.__file__).resolve().parents[1])
+    src_cudnn = str(Path(__file__).resolve().parents[5] / "python" / "cudnn")
     probe = """
 import importlib, os, pkgutil, sys
-pkg_root, case = sys.argv[1], sys.argv[2]
+pkg_root, src_cudnn, case = sys.argv[1], sys.argv[2], sys.argv[3]
 sys.path.insert(0, pkg_root)
 for m in pkgutil.iter_modules():
     if m.name.startswith("__editable___nvidia_cudnn_frontend_"):
         importlib.import_module(m.name).MAPPING["cudnn"] = os.path.join(pkg_root, "cudnn")
 
 import pytest, torch, cudnn
+if os.path.isdir(src_cudnn) and src_cudnn not in cudnn.__path__:
+    cudnn.__path__.insert(0, src_cudnn)
 import cudnn.frost.buffers as buffers
 from cudnn.quantize.batch_invariant import api as quant_api
 
-KERNEL_MODS = (
+KERNEL_MODULES = (
     "cudnn.linear_attention.batch_invariant.gdn.prefill_bt64",
     "cudnn.linear_attention.batch_invariant.gdn.step_kernel",
     "cudnn.linear_attention.batch_invariant.gdn.qk_l2norm",
 )
-assert not any(m in sys.modules for m in KERNEL_MODS)
+assert not any(m in sys.modules for m in KERNEL_MODULES)
 
 q = torch.zeros(4, 4, 128, device="cuda", dtype=torch.bfloat16)
 v = torch.zeros(4, 8, 128, device="cuda", dtype=torch.bfloat16)
@@ -145,10 +147,10 @@ elif case == "sm90_arch":
 else:
     raise AssertionError(case)
 
-assert not any(m in sys.modules for m in KERNEL_MODS), [m for m in KERNEL_MODS if m in sys.modules]
+assert not any(m in sys.modules for m in KERNEL_MODULES), [m for m in KERNEL_MODULES if m in sys.modules]
 """
     for case in ("old_dsl", "sm107_missing_target", "sm107_old_compiler", "sm107_unknown_compiler", "sm90_arch"):
-        run = subprocess.run([sys.executable, "-c", probe, pkg_root, case], capture_output=True, text=True, timeout=120)
+        run = subprocess.run([sys.executable, "-c", probe, pkg_root, src_cudnn, case], capture_output=True, text=True, timeout=120)
         assert run.returncode == 0, f"{case} failed:\nstdout={run.stdout}\nstderr={run.stderr}"
 
 
@@ -479,25 +481,37 @@ def test_pending_tail_wrong_prefix_and_capture_guards(gdn_device):
     span2_pool[1] = s0
     span2_slots = _i32([0, 1], gdn_device)
     span2_pre = _i32([0, 0], gdn_device)
-    span2_in = tuple(torch.cat([t[:2], t[:2]]).contiguous() for t in x)
-    span2_out = torch.empty(4, HV, D, dtype=torch.bfloat16, device=gdn_device)
-    # Warm the CPU-only [0, 2, 4] span on cap_stream so `_INDEX` holds an entry for it before capture
+    span2_in = tuple(torch.cat([t[:32], t[:32]]).contiguous() for t in x)
+    span2_out = torch.empty(64, HV, D, dtype=torch.bfloat16, device=gdn_device)
+    # Warm the CPU-only [0, 32, 64] span on cap_stream so `_INDEX` holds an entry for it before capture
+    cap_stream.wait_stream(torch.cuda.current_stream(gdn_device))
     with torch.cuda.stream(cap_stream):
         cudnn.ops.batch_invariant_gated_delta_net_forward(
-            *span2_in, initial_state=span2_pool, state_indices=span2_slots, cu_seqlens_cpu=[0, 2, 4], prefix_lens=span2_pre, output=span2_out
+            *span2_in, initial_state=span2_pool, state_indices=span2_slots, cu_seqlens_cpu=[0, 32, 64], prefix_lens=span2_pre, output=span2_out
         )
     cap_stream.synchronize()
     graph_cpu_only = torch.cuda.CUDAGraph()
     try:
         with pytest.raises(BatchInvariantUnsupportedError, match="without a device cu_seqlens"), torch.cuda.graph(graph_cpu_only, stream=cap_stream):
             cudnn.ops.batch_invariant_gated_delta_net_forward(
-                *span2_in, initial_state=span2_pool, state_indices=span2_slots, cu_seqlens_cpu=[0, 2, 4], prefix_lens=span2_pre, output=span2_out
+                *span2_in, initial_state=span2_pool, state_indices=span2_slots, cu_seqlens_cpu=[0, 32, 64], prefix_lens=span2_pre, output=span2_out
             )
     finally:
         graph_cpu_only.reset()
 
-    # Paired `cu_seqlens` + `cu_seqlens_cpu` captures and replays cleanly using caller-owned `cu_seqlens`
-    cu_paired = _i32([0, 2, 4], gdn_device)
+    # Device-only `cu_seqlens=[0, 32, 64]` (T == 64 >= CHUNK) without `cu_seqlens_cpu` is cleanly rejected before `.tolist()` during capture
+    cu_paired = _i32([0, 32, 64], gdn_device)
+    torch.cuda.synchronize(gdn_device)
+    graph_no_mirror = torch.cuda.CUDAGraph()
+    try:
+        with pytest.raises(BatchInvariantUnsupportedError, match="without cu_seqlens_cpu"), torch.cuda.graph(graph_no_mirror, stream=cap_stream):
+            cudnn.ops.batch_invariant_gated_delta_net_forward(
+                *span2_in, initial_state=span2_pool, state_indices=span2_slots, cu_seqlens=cu_paired, prefix_lens=span2_pre, output=span2_out
+            )
+    finally:
+        graph_no_mirror.reset()
+
+    # Paired `cu_seqlens` + `cu_seqlens_cpu` at T == 64 captures without host sync, and replay overwrites NaN-poisoned output!
     span2_pool[0] = s0
     span2_pool[1] = s0
     torch.cuda.synchronize(gdn_device)
@@ -505,19 +519,25 @@ def test_pending_tail_wrong_prefix_and_capture_guards(gdn_device):
     try:
         cap_stream.wait_stream(torch.cuda.current_stream(gdn_device))
         with torch.cuda.graph(graph_paired, stream=cap_stream):
-            cudnn.ops.batch_invariant_gated_delta_net_forward(
-                *span2_in,
-                initial_state=span2_pool,
-                state_indices=span2_slots,
-                cu_seqlens=cu_paired,
-                cu_seqlens_cpu=[0, 2, 4],
-                prefix_lens=span2_pre,
-                output=span2_out,
-            )
+            prev_sync = torch.cuda.get_sync_debug_mode()
+            torch.cuda.set_sync_debug_mode("error")
+            try:
+                cudnn.ops.batch_invariant_gated_delta_net_forward(
+                    *span2_in,
+                    initial_state=span2_pool,
+                    state_indices=span2_slots,
+                    cu_seqlens=cu_paired,
+                    cu_seqlens_cpu=[0, 32, 64],
+                    prefix_lens=span2_pre,
+                    output=span2_out,
+                )
+            finally:
+                torch.cuda.set_sync_debug_mode(prev_sync)
         torch.cuda.current_stream(gdn_device).wait_stream(cap_stream)
+        span2_out.fill_(float("nan"))
         graph_paired.replay()
         torch.cuda.synchronize(gdn_device)
-        assert torch.equal(span2_out[:2], ref[:2]) and torch.equal(span2_out[2:], ref[:2])
+        assert torch.equal(span2_out[:32], ref[:32]) and torch.equal(span2_out[32:], ref[:32])
     finally:
         graph_paired.reset()
 
@@ -1045,9 +1065,10 @@ def test_no_deprecation_warnings_and_ptx_pins():
 def test_compiled_cache_reloads_artifacts_in_fresh_process(gdn_device, tmp_path):
     """Rule 4 detector: populate compiled_cache in child 1, reload with refuse_compiles() and memo=0 in child 2."""
     pkg_root = str(Path(cudnn.__file__).resolve().parents[1])
+    src_cudnn = str(Path(__file__).resolve().parents[5] / "python" / "cudnn")
     child_code = """
 import importlib, os, pkgutil, sys
-pkg_root, cache_dir, phase = sys.argv[1], sys.argv[2], sys.argv[3]
+pkg_root, src_cudnn, cache_dir, phase = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 sys.path.insert(0, pkg_root)
 for m in pkgutil.iter_modules():
     if m.name.startswith("__editable___nvidia_cudnn_frontend_"):
@@ -1055,8 +1076,11 @@ for m in pkgutil.iter_modules():
 
 os.environ["CUDNN_FRONTEND_COMPILED_CACHE"] = cache_dir
 os.environ["CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO"] = "0"
+os.environ.pop("CUDNN_FRONTEND_DISABLE_COMPILED_CACHE", None)
 
 import torch, cudnn
+if os.path.isdir(src_cudnn) and src_cudnn not in cudnn.__path__:
+    cudnn.__path__.insert(0, src_cudnn)
 from cudnn.frost import compiled_cache
 
 torch.manual_seed(0)
@@ -1090,7 +1114,7 @@ else:
 """
     for phase in ("populate", "reload"):
         run = subprocess.run(
-            [sys.executable, "-c", child_code, pkg_root, str(tmp_path), phase],
+            [sys.executable, "-c", child_code, pkg_root, src_cudnn, str(tmp_path), phase],
             capture_output=True,
             text=True,
             timeout=300,

@@ -532,15 +532,18 @@ def test_cuda_graph_capture_allocates_nothing_and_never_synchronizes(gdn_device,
             load(1)
             cap_stream.wait_stream(torch.cuda.current_stream(gdn_device))
             with torch.cuda.graph(graph, stream=cap_stream):
+                alloc_cap = torch.cuda.memory_stats(gdn_device)["allocation.all.allocated"]
                 prev_sync = torch.cuda.get_sync_debug_mode()
                 torch.cuda.set_sync_debug_mode("error")
                 try:
                     run_step()
                 finally:
                     torch.cuda.set_sync_debug_mode(prev_sync)
+                assert torch.cuda.memory_stats(gdn_device)["allocation.all.allocated"] == alloc_cap
             torch.cuda.current_stream(gdn_device).wait_stream(cap_stream)
             for c in range(1, calls):
                 load(c)
+                out.fill_(float("nan"))
                 graph.replay()
                 for i in range(B):
                     assert_bitwise(
@@ -582,16 +585,19 @@ def test_cuda_graph_capture_allocates_nothing_and_never_synchronizes(gdn_device,
         graph = torch.cuda.CUDAGraph()
         try:
             cap_stream.wait_stream(torch.cuda.current_stream(gdn_device))
-            alloc_cap = torch.cuda.memory_stats(gdn_device)["allocation.all.allocated"]
             with torch.cuda.graph(graph, stream=cap_stream):
+                # Measure inside `torch.cuda.graph(...)`: on PyTorch <= 2.13, `CUDAGraph.capture_begin` itself
+                # allocates two internal `CUDAGeneratorState` extragraph tensors (`seed_extragraph`, `offset_extragraph`).
+                alloc_cap = torch.cuda.memory_stats(gdn_device)["allocation.all.allocated"]
                 prev_sync = torch.cuda.get_sync_debug_mode()
                 torch.cuda.set_sync_debug_mode("error")
                 try:
                     cudnn.ops.batch_invariant_gated_delta_net_forward(*tok2, initial_state=pool, output=out2)
                 finally:
                     torch.cuda.set_sync_debug_mode(prev_sync)
-            assert torch.cuda.memory_stats(gdn_device)["allocation.all.allocated"] == alloc_cap
+                assert torch.cuda.memory_stats(gdn_device)["allocation.all.allocated"] == alloc_cap
             torch.cuda.current_stream(gdn_device).wait_stream(cap_stream)
+            out2.fill_(float("nan"))
             graph.replay()
             assert_bitwise({"out": out2}, {"out": ref[:2]}, "no-prefix default-slot span replay")
         finally:
@@ -631,6 +637,7 @@ def test_cuda_graph_capture_allocates_nothing_and_never_synchronizes(gdn_device,
         pre_i64.fill_(T)
         cap_stream.wait_stream(torch.cuda.current_stream(gdn_device))
         with torch.cuda.graph(graph, stream=cap_stream):
+            alloc_cap = torch.cuda.memory_stats(gdn_device)["allocation.all.allocated"]
             prev_sync = torch.cuda.get_sync_debug_mode()
             torch.cuda.set_sync_debug_mode("error")
             try:
@@ -639,7 +646,9 @@ def test_cuda_graph_capture_allocates_nothing_and_never_synchronizes(gdn_device,
                 )
             finally:
                 torch.cuda.set_sync_debug_mode(prev_sync)
+            assert torch.cuda.memory_stats(gdn_device)["allocation.all.allocated"] == alloc_cap
         torch.cuda.current_stream(gdn_device).wait_stream(cap_stream)
+        out.fill_(float("nan"))
         graph.replay()
         assert_bitwise({"s0": out[:T], "s1": out[T:]}, {"s0": refs[0][T : 2 * T], "s1": refs[1][T : 2 * T]}, "int64 span replay")
         # Mutate slots in place to swap sequences [2, 0] and restart from boundary (prefix=0)
@@ -649,6 +658,7 @@ def test_cuda_graph_capture_allocates_nothing_and_never_synchronizes(gdn_device,
         pre_i64.zero_()
         for j, buf in enumerate(bufs):
             buf.copy_(torch.cat([seqs[1][0][j][:T], seqs[0][0][j][:T]]))
+        out.fill_(float("nan"))
         graph.replay()
         assert_bitwise({"s1": out[:T], "s0": out[T:]}, {"s1": refs[1][:T], "s0": refs[0][:T]}, "int64 span swapped-slot replay")
     finally:

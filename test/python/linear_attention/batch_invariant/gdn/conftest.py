@@ -9,6 +9,9 @@ import pytest
 import torch
 
 from cudnn.linear_attention.batch_invariant.gdn import spec
+from init_order_schedules import settled_records  # noqa: F401  (pytest fixture)
+
+__all__ = ["fp64_gdn_reference", "gdn_device", "make_gdn_inputs", "settled_records"]
 
 
 @pytest.fixture

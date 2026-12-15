@@ -474,6 +474,12 @@ def batch_invariant_gated_delta_net_forward(
     # fewer than 64 tokens in the call, or per sequence by the host offsets: the step kernel alone, nothing read back
     offs = cpu_offs
     if offs is None and (T >= CHUNK or cu_seqlens is None):
+        if cu_seqlens is not None and capturing(dev):
+            raise unsupported(
+                CLASS,
+                "a non-decode call of 64 or more tokens inside a CUDA graph capture without cu_seqlens_cpu",
+                "matching host sequence offsets in cu_seqlens_cpu",
+            )
         offs = _host_offsets(cu_seqlens, None, T, integers_only=True)
 
     if offs is None or uses_step_kernel(max(b - a for a, b in zip(offs, offs[1:], strict=False))):
