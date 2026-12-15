@@ -1317,7 +1317,7 @@ def test_physical_origin_rejects_invalid_storage(rows):
 # [.., 2|3, H, D] K/V or QKV records, token-major Stats. Each case runs EVERY offered plan with the opt-in FROST rows
 # on (exec_sdpa_every_plan): a wrong row behind a non-default plan is still reachable through autotuning or a pin.
 _TE_LENS = ([33, 65, 17], [47, 147, 80])
-_TE_LAYOUT_IDS = ["sbhd", "bshd_bs2hd", "sbhd_sb2hd", "bshd_bsh2d", "sbhd_sbh2d", "bs3hd", "sb3hd", "bsh3d", "sbh3d", "thd", "thd_t2hd", "thd_t3hd", "thd_th2d", "th3d"]
+_TE_LAYOUT_IDS = ["bshd", "sbhd", "bshd_bs2hd", "sbhd_sb2hd", "bshd_bsh2d", "sbhd_sbh2d", "bs3hd", "sb3hd", "bsh3d", "sbh3d", "thd", "thd_t2hd", "thd_t3hd", "thd_th2d", "th3d"]
 
 
 def _te_ragged(layout):
@@ -1508,8 +1508,8 @@ def test_sdpa_te_thd_head_dims_L1(dtype, d_qk, d_v, h_q, h_kv, mask, train, requ
 @pytest.mark.L1
 @pytest.mark.parametrize("train", [False, True], ids=["fwd", "bwd"])
 @pytest.mark.parametrize("scale", ["const", "runtime"])
-@pytest.mark.parametrize("layout", ["bshd_bs2hd", "sbhd_sb2hd", "bs3hd", "bsh3d"])
-@pytest.mark.parametrize("d", [64, 256, 512])
+@pytest.mark.parametrize("layout", ["bshd", "sbhd", "bshd_bs2hd", "sbhd_sb2hd", "bs3hd", "bsh3d"])
+@pytest.mark.parametrize("d", [64, 128, 256, 512])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=_FP16_IDS.get)
 def test_sdpa_te_dense_head_dims_L1(dtype, d, layout, scale, train, request, cudnn_handle, monkeypatch):
     """TE's dense graphs on interleaved records across head dims, bound as TE binds them (natural shape)."""
