@@ -91,6 +91,33 @@ def test_bias_precedes_residual_cancellation(monkeypatch, cudnn_handle, small_de
     torch.testing.assert_close(actual.cpu().float(), expected, atol=0, rtol=0)
 
 
+@pytest.mark.L0
+@pytest.mark.parametrize("config", MODULE_CONFIGS, ids=config_id)
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("auxiliary", [("bias",), ("residual",), ("bias", "residual")], ids=["bias", "residual", "bias_residual"])
+@pytest.mark.parametrize("relu", [False, True], ids=["linear", "relu"])
+def test_auxiliary_nonfinite(monkeypatch, cudnn_handle, small_dense_runtime, config, dtype, auxiliary, relu):
+    require_config(config)
+    suffix = auxiliary + (("relu",) if relu else ())
+    graph = build_small_dense(monkeypatch, handle=cudnn_handle, config=config, dtype=dtype, suffix=suffix)
+    pack, _ = bindings(graph, pattern="zeros")
+    by_name = {tensor.name: value for tensor, value in pack.items()}
+    by_name["image"].fill_(0.125)
+    by_name["weight"].fill_(0.25)
+    # Disjoint channels distinguish each auxiliary input, with finite controls
+    # alongside NaN and both infinity signs. The convolution is exactly eight.
+    for index, name in enumerate(auxiliary):
+        value = by_name[name]
+        specials = value.new_tensor([float("nan"), float("inf"), -float("inf"), -16, 2])
+        value[:, index * 5 : (index + 1) * 5] = specials.reshape(1, 5, 1, 1)
+    expected = reference(graph, pack)
+    actual = list(pack.values())[-1]
+    # A finite sentinel cannot masquerade as an expected NaN if a store is lost.
+    actual.fill_(-123)
+    graph.execute(pack, workspace(graph), handle=cudnn_handle)
+    torch.testing.assert_close(actual.cpu().float(), expected, atol=0, rtol=0, equal_nan=True)
+
+
 @pytest.mark.L1
 @pytest.mark.parametrize("config", [DIRECT_ROWS16_BLOCK64, SPLIT16_LOAD1], ids=config_id)
 def test_unequal_spatial_padding(monkeypatch, cudnn_handle, small_dense_runtime, config):

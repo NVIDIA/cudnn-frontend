@@ -645,7 +645,9 @@ for replay, batch-invariance, and stress-test results.
 - Small-spatial dense convolution: select `conv_small_dense` (FROST convolution
   slot 2) with complete kernel and tuning-knob records and opt-in enabled. There is no separate
   determinism switch. FP16/BF16 forward supports the ordered optional bias,
-  residual and ReLU suffix with FP32 intermediates. Replay and batch comparisons
+  residual and ReLU suffix with FP32 intermediates. ReLU propagates NaN from
+  bias or residual inputs. Nonfinite numerical checks verify NaN locations and
+  infinity signs without asserting NaN payload bytes. Finite-input replay and batch comparisons
   pin the same configuration; different reduction configurations need not return
   identical bytes. Recipe selection and placement use per-sample geometry and
   are independent of N within the supported batch range. Retuning may change

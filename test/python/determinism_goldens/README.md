@@ -290,6 +290,41 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_gold
   python -m pytest -n0 -m L0 conv/frost/test_small_dense_determinism.py -q -rs
 ```
 
+The propagating-ReLU revision (2026-12-15) retains all finite golden bytes.
+`test_small_dense_numerics.py::test_auxiliary_nonfinite` adds one graph-path
+case per module and dtype for bias, residual and both, with and without ReLU.
+Disjoint channels check NaN, positive/negative infinity and finite controls
+against an independent CPU reference; these numerical checks do not assert
+NaN payload equality. The unchanged kernels failed all 30 ReLU cases while
+all 30 linear controls passed; the corrected kernels passed all 60 on SM100.
+
+Strict requalification used the runtime versions and SM counts above, with
+recording disabled and the existing repository goldens required:
+
+| Target | Determinism passed / failed / skipped | Focused suite passed / failed / skipped |
+| --- | --- | --- |
+| SM100 | 42 / 0 / 0 | 534 / 0 / 0 |
+| SM107 | 42 / 0 / 0 | 534 / 0 / 0 |
+| SM90 | 10 / 0 / 32 | 266 / 0 / 268 |
+
+The focused suite includes 60 nonfinite cases on SM100/107 and 12 on SM90;
+SM90 skips the 48 cases belonging to unsupported native modules. All skips
+in the table are architecture restrictions. SM103 remains unverified for
+this revision; backward remains unsupported. Commands from `test/python`:
+
+```bash
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+export CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens"
+python -m pytest -n0 -m 'L0 or L1' -q -rs conv/frost/test_small_dense_determinism.py
+python -m pytest -n0 -m 'L0 or L1' -q -rs conv/frost/test_small_dense_*.py
+```
+
+Memcheck, racecheck and synccheck each passed all 44 configuration/dtype/suffix
+cells (88 numerical launches) on SM100/107 and all eight cells (16 launches)
+on SM90, without findings or skips. Good-memory controls passed; invalid-write
+controls exited with the requested error code. Native source hashes matched
+before and after each run.
+
 ### Fused NVFP4 QDQ forward (2026-12-08)
 
 `cudnn.ops.nvfp4_qdq_forward` and `cudnn.ops.nvfp4_qdq_grouped_forward` (`python/cudnn/quantize/nvfp4_qdq/cutedsl/kernels.py`, forward-only — no backward op). Every 1x16 block is owned independently by one thread, and the internal FP32 amax reduction (`amax=None` / `amaxes=None`) folds magnitudes with NaN-propagating unsigned integer max atomics and canonicalizes NaN payloads to `0x7FC00000`.

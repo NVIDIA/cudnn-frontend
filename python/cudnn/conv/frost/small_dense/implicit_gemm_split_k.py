@@ -57,7 +57,7 @@ def finalize(
             if cutlass.const_expr(SIDE_SCALE != 0):
                 acc += side[i]
             if cutlass.const_expr(RELU):
-                acc = cute.arch.fmax(acc, cutlass.Float32(0))
+                acc = cute.math.max(acc, cutlass.Float32(0), propagate_nan=True)
             out[i] = acc.to(Y.element_type).bitcast(cutlass.Int16)
         if cutlass.const_expr(V == 1):
             prims.store_ext(out[0], Y.iterator.raw_ptr() + pos)

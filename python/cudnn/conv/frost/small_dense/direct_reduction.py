@@ -95,7 +95,7 @@ def direct_reduce(
         if cutlass.const_expr(SIDE_SCALE != 0):
             val += p.load_ext(SIDE.iterator.raw_ptr() + out, dtype=cutlass.Int16).bitcast(Y.element_type).to(cutlass.Float32)
         if cutlass.const_expr(RELU):
-            val = cute.arch.fmax(val, cutlass.Float32(0.0))
+            val = cute.math.max(val, cutlass.Float32(0.0), propagate_nan=True)
         p.store_ext(val.to(Y.element_type).bitcast(cutlass.Int16), yp + out)
 
 

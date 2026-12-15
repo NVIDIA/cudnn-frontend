@@ -125,7 +125,7 @@ def direct_reduce(
     if cutlass.const_expr(SIDE_SCALE != 0):
         val += side_value
     if cutlass.const_expr(RELU):
-        val = cute.arch.fmax(val, cutlass.Float32(0.0))
+        val = cute.math.max(val, cutlass.Float32(0.0), propagate_nan=True)
     bits = val.to(Y.element_type).bitcast(cutlass.Int16)
     p.inline_ptx(
         "{ .reg .pred p;setp.ne.u32 p,{$r2},0;@p st.global.b16 [{$r0}],{$r1}; }",
