@@ -542,7 +542,7 @@ def gdn_prompt(x, z, hidden, slot_ids, p, slots, tokens: int, eps: float, acc) -
     return ScaledTensor(torch.stack(codes, dim=1).flatten(0, 1), p.out_scale_value)
 
 
-def attention_block(q, in_proj: Dequantized, p, out_quant, out_proj: Dequantized, cache, position: int, tokens: int, eps: float, acc) -> torch.Tensor:
+def attention_prompt(q, in_proj: Dequantized, p, out_quant, out_proj: Dequantized, cache, position: int, tokens: int, eps: float, acc) -> torch.Tensor:
     """An attention layer of a prompt pass, from its 8-bit operand to its branch ``[rows, hidden]`` bf16: the in-projection
     (:func:`linear`); token by token the preparation and the core at the decode step's own shapes -- token ``t`` of every
     sequence is prepared, inserted at ``position + t`` and attends to the cache up to there, its own position included
@@ -855,11 +855,11 @@ class GdnPrompt(_Reference):
         return gdn_prompt(x, z, hidden, slot_ids, params, slots, tokens, self.eps, self.acc)
 
 
-class AttentionBlock(_Reference):
+class AttentionPrompt(_Reference):
     """An attention layer of a prompt pass: the chains of its five decode blocks, the two in the middle token by token."""
 
     kernels = PYTORCH_CHAIN_WITH_MULTIPLY
     state_args = (5,)
 
     def __call__(self, q, in_proj, params, out_quant, out_proj, cache, position, tokens):
-        return attention_block(q, in_proj, params, out_quant, out_proj, cache, position, tokens, self.eps, self.acc)
+        return attention_prompt(q, in_proj, params, out_quant, out_proj, cache, position, tokens, self.eps, self.acc)

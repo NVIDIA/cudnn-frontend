@@ -306,7 +306,7 @@ does not hold is printed as not known and ignored, so a new name for one of them
 
 22. **A prompt pass leaves what its tokens leave as decode steps.** `Session(prefill="prompt-pass")` feeds a prompt in
     passes -- a chunk of every sequence at once (`QwenDense.prompt_pass`, the calls `wiring.prompt_layer` and
-    `wiring.prompt_pass`, the order as data `PROMPT_LAYER`) -- and the decode steps behind it are the session's own,
+    `wiring.prompt_pass`, the order as data `PROMPT_LAYER`, `pass_calls`) -- and the decode steps behind it are the session's own,
     unchanged. A pass is a pass of rule 21: its calls go into the wiring file, its refusals and the state's books
     into the class.
     - A pass has a provider table of its own (`PROMPT_PROVIDERS`) and a plan per chunk size; the plan of the full

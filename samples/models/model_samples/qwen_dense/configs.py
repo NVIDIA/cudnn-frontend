@@ -581,12 +581,12 @@ DRAFTER_PROVIDERS = {
 #: ``ATTENTION_PAGE`` positions, ``ATTENTION_PAGE * (PASS_ROWS // (ATTENTION_PAGE * sequences))`` tokens per sequence at
 #: most -- 1,024 at one sequence, 256 at four, 64 at sixteen, and no pass above sixteen
 PASS_ROWS = 1024
-PASS = (("any",), (1, None), (1, None))  # the classes, sequences and tokens of a row of a pass; its rows are a range of their own
+PASS_RANGE = (("any",), (1, None), (1, None))  # the classes, sequences and tokens of a row of a pass; its rows are a range of their own
 
 
 def _pass_row(key: str, how: str = "reference chain") -> ProviderRow:
     """A row of a prompt pass: the reference chain ``key`` in every stack, at up to ``PASS_ROWS`` rows."""
-    return ProviderRow(*PASS, key, EVERY, serves=f"up to {PASS_ROWS:,} rows", fallback=how, rows=(1, PASS_ROWS))
+    return ProviderRow(*PASS_RANGE, key, EVERY, serves=f"up to {PASS_ROWS:,} rows", fallback=how, rows=(1, PASS_ROWS))
 
 
 #: the blocks of one prompt pass, in the order a pass over the published layers first calls them.  Every row serves every stack and every GPU class: a reference
@@ -601,7 +601,7 @@ PROMPT_PROVIDERS = {
     "projection.fp8.out": [_pass_row("torch_ref.linear")],
     "mlp.gate_up": [_pass_row("torch_ref.linear+torch_ref.silu_mul_quantize")],
     "mlp.down": [_pass_row("torch_ref.linear")],
-    "attention.block": [_pass_row("torch_ref.attention_block", "reference chain, its preparation and core token by token")],
+    "attention.prompt": [_pass_row("torch_ref.attention_prompt", "reference chain, its preparation and core token by token")],
     "output_head.quantize": [_pass_row("torch_ref.quantize")],
     "output_head": [_pass_row("torch_ref.linear")],
     "token_choice": [ProviderRow(*ANY, "torch.argmax", EVERY, serves="any")],
@@ -661,7 +661,7 @@ PROMPT_BLOCK_TITLES = {
     "projection.fp8.out": "8-bit out-projection (linear attention)",
     "mlp.gate_up": BLOCK_TITLES["mlp.gate_up"],
     "mlp.down": BLOCK_TITLES["mlp.down"],
-    "attention.block": "attention layer over the tokens of a pass: in-projection, preparation, core, gate + quantise, out-projection",
+    "attention.prompt": "attention layer over the tokens of a pass: in-projection, preparation, core, gate + quantise, out-projection",
     "output_head.quantize": BLOCK_TITLES["output_head.quantize"],
     "output_head": BLOCK_TITLES["output_head"],
     "token_choice": BLOCK_TITLES["token_choice"],

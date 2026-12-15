@@ -2106,7 +2106,7 @@ is a reference chain today, in every stack**, and its row says so:
 | 8-bit out-projection (linear attention) | 48 | `torch_ref.linear` | torch_ref.linear, fallback: reference chain |
 | MLP gate / up + SiLU x up + quantise | 64 | `torch_ref.linear+torch_ref.silu_mul_quantize` | torch_ref.linear + torch_ref.silu_mul_quantize, fallback: reference chain |
 | MLP down | 64 | `torch_ref.linear` | torch_ref.linear, fallback: reference chain |
-| attention layer over the tokens of a pass: in-projection, preparation, core, gate + quantise, out-projection | 16 | `torch_ref.attention_block` | torch_ref.attention_block, fallback: reference chain, its preparation and core token by token |
+| attention layer over the tokens of a pass: in-projection, preparation, core, gate + quantise, out-projection | 16 | `torch_ref.attention_prompt` | torch_ref.attention_prompt, fallback: reference chain, its preparation and core token by token |
 | 4-bit quantise of the output head's operand | 1 | `torch_ref.quantize` | torch_ref.quantize, fallback: reference chain |
 | output head | 1 | `torch_ref.linear` | torch_ref.linear, fallback: reference chain |
 | token choice | 1 | `torch.argmax` | torch.argmax |

@@ -162,7 +162,7 @@ def test_the_drafters_plan_its_table_and_its_keys():
     used_by_the_model = {row.key for rows in configs.PROVIDERS.values() for row in rows}
     assert used_by_the_model & set(new) == {"torch_ref.quantize"}, "one key of the pass is a row of the model too: the reference chain of the head's quantise"
     used_by_a_prompt_pass = {row.key for rows in configs.PROMPT_PROVIDERS.values() for row in rows}
-    assert used_by_a_prompt_pass - used_by_the_model == {"torch_ref.gdn_prompt", "torch_ref.attention_block"}, "the two blocks a pass has and a step has not"
+    assert used_by_a_prompt_pass - used_by_the_model == {"torch_ref.gdn_prompt", "torch_ref.attention_prompt"}, "the two blocks a pass has and a step has not"
     assert set(providers.KEYS) == used_by_the_model | set(new) | used_by_a_prompt_pass, "no key that no table names"
     assert all(providers.ENTRY_NAMES[key] == key for key in new[1:]) and providers.ENTRY_NAMES[new[0]] == "torch.argmax + the token id of the chosen row"
 

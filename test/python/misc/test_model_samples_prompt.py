@@ -230,7 +230,7 @@ def test_the_chunks_of_a_prompt():
     from model_samples import loop
     from model_samples.qwen_dense import configs
 
-    chunk = _tiny_model().prompt().chunk
+    chunk = _tiny_model().pass_model().chunk
     assert (configs.PASS_ROWS, configs.ATTENTION_PAGE) == (1024, PAGE)
     assert [chunk(n) for n in (1, 2, 3, 4, 5, 8, 15, 16, 17, 64)] == [1024, 512, 320, 256, 192, 128, 64, 64, 0, 0]
     assert all(chunk(n) % PAGE == 0 and n * chunk(n) <= 1024 for n in range(1, 40))
@@ -258,7 +258,7 @@ def test_the_chunks_of_a_prompt():
 # ---------------------------------------------------------------------- the plan of a pass
 @pytest.mark.L0
 def test_the_prompt_plan_its_table_and_its_keys():
-    """The prompt pass of a model as a plan sees it (``QwenDense.prompt()``): a provider table of its own, resolved on stated
+    """The prompt pass of a model as a plan sees it (``QwenDense.pass_model()``): a provider table of its own, resolved on stated
     facts in every stack and for every GPU class to the same rows; every block a reference chain but the lookup and
     the token choice, named as one on its row; the two provider keys a pass added to the closed list; 421 block calls
     at the published 64 layers, where a decode step has 485; the rows of every call; and the table rendered from the
@@ -269,7 +269,7 @@ def test_the_prompt_plan_its_table_and_its_keys():
     from model_samples.qwen_dense import PromptPass, QwenDense, configs, wiring
 
     model = QwenDense()
-    passes = model.prompt()
+    passes = model.pass_model()
     table = configs.PROMPT_PROVIDERS
     assert isinstance(passes, PromptPass) and passes.provider_table is table and passes.regimes is configs.REGIMES
     assert passes.table_source == "model_samples/qwen_dense/configs.py" and not hasattr(passes, "checked_stacks")
@@ -283,7 +283,7 @@ def test_the_prompt_plan_its_table_and_its_keys():
         "projection.fp8.out": (48,),
         "mlp.gate_up": (64,),
         "mlp.down": (64,),
-        "attention.block": (16,),
+        "attention.prompt": (16,),
         "output_head.quantize": (1,),
         "output_head": (1,),
         "token_choice": (1,),
@@ -291,9 +291,9 @@ def test_the_prompt_plan_its_table_and_its_keys():
     assert passes.calls_per_pass() == len(passes.wiring()) == len(passes.sites()) == 421 and model.calls_per_step() == 485
     assert passes.calls_text() == {block: str(count[0]) for block, count in passes.calls().items()}
     assert list(table) == list(dict.fromkeys(block for block, _ in passes.wiring())) == list(configs.PROMPT_BLOCK_TITLES), "one row per block, in pass order"
-    assert set(table) - set(configs.PROVIDERS) == {"linear_attention.prompt", "attention.block"}
+    assert set(table) - set(configs.PROVIDERS) == {"linear_attention.prompt", "attention.prompt"}
     assert set(configs.PROVIDERS) == set(configs.BLOCK_TITLES) == set(model.calls()), "the step's table, titles and calls as they were"
-    assert passes.wiring() == wiring.step_calls(model.geometry.layer_kinds, wiring.PROMPT_LAYER)
+    assert passes.wiring() == wiring.pass_calls(model.geometry.layer_kinds)
     # the call sites are a step's names; the rows of a call: all rows of the pass, and one per sequence for the head
     sited = list(zip(passes.wiring(), passes.sites()))
     assert [site for call, site in sited if call == ("add_norm_quantize", 0)] == ["linear_attention.first", "mlp"]
@@ -315,7 +315,7 @@ def test_the_prompt_plan_its_table_and_its_keys():
         "projection.fp8.out": "torch_ref.linear",
         "mlp.gate_up": "torch_ref.linear+torch_ref.silu_mul_quantize",
         "mlp.down": "torch_ref.linear",
-        "attention.block": "torch_ref.attention_block",
+        "attention.prompt": "torch_ref.attention_prompt",
         "output_head.quantize": "torch_ref.quantize",
         "output_head": "torch_ref.linear",
         "token_choice": "torch.argmax",
@@ -332,12 +332,12 @@ def test_the_prompt_plan_its_table_and_its_keys():
             assert row.serves == "up to 1,024 rows" and row.fallback.startswith("reference chain") and row.rows == (1, 1024)
             assert row.serves_run(1, 1024) and row.serves_run(16, 64) and row.serves_run(1, 2) and not row.serves_run(1, 1025) and not row.serves_run(17, 64)
     assert table["linear_attention.prompt"][0].fallback == "reference chain, the decode step's token by token"
-    assert table["attention.block"][0].fallback == "reference chain, its preparation and core token by token"
-    new = ("torch_ref.gdn_prompt", "torch_ref.attention_block")
+    assert table["attention.prompt"][0].fallback == "reference chain, its preparation and core token by token"
+    new = ("torch_ref.gdn_prompt", "torch_ref.attention_prompt")
     assert all(key in providers.KEYS and providers.ENTRY_NAMES[key] == key for key in new)
-    assert [providers.factories()[key] for key in new] == [torch_ref.GdnPrompt, torch_ref.AttentionBlock]
+    assert [providers.factories()[key] for key in new] == [torch_ref.GdnPrompt, torch_ref.AttentionPrompt]
     assert not {row.key for rows in configs.PROVIDERS.values() for row in rows} & set(new), "no row of a step names a key of a pass"
-    assert torch_ref.GdnPrompt.state_args == torch_ref.AttentionBlock.state_args == (5,), "the operand of each that is the layer's state"
+    assert torch_ref.GdnPrompt.state_args == torch_ref.AttentionPrompt.state_args == (5,), "the operand of each that is the layer's state"
 
     # a dry plan in every stack: the same rows and, but for the stack's name, the same table
     tables = {}
@@ -358,7 +358,7 @@ def test_the_prompt_plan_its_table_and_its_keys():
     lines = {line.split()[0]: line for line in tables["native"][1:12]}
     assert lines["add_norm_quantize"].split()[1:4] == ["129", "PyTorch", "torch_ref.add_norm_quantize"]
     assert lines["linear_attention.prompt"].endswith("up to 1,024 rows  fallback: reference chain, the decode step's token by token")
-    assert lines["attention.block"].split()[1:4] == ["16", "PyTorch", "torch_ref.attention_block"]
+    assert lines["attention.prompt"].split()[1:4] == ["16", "PyTorch", "torch_ref.attention_prompt"]
     assert lines["embedding"].split() == ["embedding", "1", "PyTorch", "torch.index_select", "any", "none"]
     # a pass of more rows than a row serves is a decline of the plan, by the block's name
     with pytest.raises(NotImplementedError, match="add_norm_quantize"):
@@ -417,7 +417,7 @@ def test_the_reference_chains_of_a_pass_are_decode_steps_token_by_token():
     w = weights.layers[1]
     q = torch_ref.quantize(rows(model.geometry.hidden).float(), w.in_quant)
     at_once, by_step = states(), states()
-    branch = torch_ref.attention_block(q, w.in_proj, w.attn, w.out_quant, w.out_proj, at_once.layers[1], start, tokens, eps, acc)
+    branch = torch_ref.attention_prompt(q, w.in_proj, w.attn, w.out_quant, w.out_proj, at_once.layers[1], start, tokens, eps, acc)
     row = torch_ref.linear(q, w.in_proj, acc).unflatten(0, (sequences, tokens))
     attended, gates = [], []
     for t in range(tokens):
@@ -538,7 +538,7 @@ def test_a_prompt_fed_in_two_calls():
     decode, once = _pair(2, 140)
     theirs = _left(decode, decode.prefill(whole))
     alone = _left(once, once.prefill(whole))
-    assert once.prompt_record.parts == [(0, 128)] and once.prompt_rows() == 2 == int(once.prompt_record.inputs.shape[0])
+    assert once.prompt_record.parts == [(0, 128)] and once.prompt_record_rows() == 2 == int(once.prompt_record.inputs.shape[0])
     for cut, parts in ((30, [(0, 30), (30, 34), (64, 64)]), (64, [(0, 64), (64, 64)]), (127, [(0, 127), (127, 1)])):
         _, twice = _pair(2, 140)
         head = twice.prefill([prompt[:cut] for prompt in whole])
@@ -931,7 +931,7 @@ def test_a_traced_pass_feeds_the_prompt_by_the_route(monkeypatch):
     traced = session.traced
     calls = session.model.calls_per_step()
     assert [len(log) for log in traced.call_log] == [calls] * 4 and traced.missing == "a stand-in ran the steps"
-    assert not any(call.block in ("linear_attention.prompt", "attention.block") for log in traced.call_log for call in log)
+    assert not any(call.block in ("linear_attention.prompt", "attention.prompt") for log in traced.call_log for call in log)
     assert session.state is state and session.record is record and session.prompt_record is prompt
     assert (prompt.count, prompt.parts) == held[:2] and _same(prompt.logits[:2], held[2]) and state.position == 70
     own = tie_out.run_checks(session, prompt_tokens=65)
@@ -967,7 +967,7 @@ def test_what_the_route_refuses():
     assert Session(model, text, sequences=16, **common).pass_chunk == PAGE and Session(model, text, **common).pass_chunk == 1024
 
     class WithoutAPass(QwenDense):
-        prompt = None
+        pass_model = None
 
     with pytest.raises(ValueError, match="which this family of models does not have; route decode-step feeds any prompt"):
         Session(_tiny_model(cls=WithoutAPass), text, **common)
@@ -1053,7 +1053,8 @@ def test_the_table_and_the_memory_arithmetic_of_a_session_with_a_pass(monkeypatc
         "served by (decided before the load from model_samples/qwen_dense/configs.py; stack reference, 2 sequences x 512 tokens per sequence, cc 0.0)"
     )
     assert len(chunk) == len(step) + 1 + 15 and table[-2] == "  by provider: fallbacks 8 (PyTorch chains 8) | PyTorch 2"
-    assert (passes.pass_chunk, passes.prompt_rows(), list(passes.pass_plans)) == (512, 2, [512]) and decode.pass_model is None and decode.pass_plans == {}
+    assert (passes.pass_chunk, passes.prompt_record_rows(), list(passes.pass_plans)) == (512, 2, [512])
+    assert decode.pass_model is None and decode.pass_plans == {}
     assert passes.pass_plans[512] in passes._plans() and [tokens for _, tokens in passes._kinds()] == [512, 1]
     passes.prefill(_prompts(2, 70))
     assert list(passes.pass_plans) == [512, 70] and passes.pass_plan(70) is passes.pass_plans[70], "a part of another size: its plan at its first pass"
@@ -1083,7 +1084,7 @@ def test_the_table_and_the_memory_arithmetic_of_a_session_with_a_pass(monkeypatc
             assert session.plan_table().splitlines()[-1].strip() == "sentence"
             needs[stack, route], sessions[stack, route] = asked[0], session
     routed = sessions["reference", ROUTE]
-    assert (routed.pass_chunk, routed.prompt_rows()) == (256, 4)
+    assert (routed.pass_chunk, routed.prompt_record_rows()) == (256, 4)
     assert needs["reference", ROUTE] - needs["reference", "decode-step"] == routed._pass_bytes() == full.prompt_record_bytes(4, 4) + full.pass_bytes(4, 256)
     # a provider stack: the record three times (the run's, the checks' copy, one reference stack's), one pass, and the bf16
     # copies of the weights a step keeps on their stored format alone -- the reference chains of a pass multiply on copies

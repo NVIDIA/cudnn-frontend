@@ -7,10 +7,10 @@ the block calls of every pass, in order, and the same order as data.
 The functions of the file run here on recording stand-ins for the blocks.  A stand-in computes nothing: it hands back
 fresh tensors, as many as the block has results, and keeps the call with its operands.
 
-* The calls -- block, layer or pass, call site, order -- against the lists of the file (``step_calls``, ``STEP_LAYER``,
-  ``PROMPT_LAYER``, ``DRAFT_BODY``, ``DRAFT_HEAD``) and against what the model, its prompt pass and the drafter hand a
-  plan and the kernel check (``wiring()``, ``sites()``, ``calls()``), for layer orders from one layer of either kind to
-  the published 64.
+* The calls -- block, layer or pass, call site, order -- against the lists of the file (``step_calls``, ``pass_calls``,
+  ``STEP_LAYER``, ``PROMPT_LAYER``, ``DRAFT_BODY``, ``DRAFT_HEAD``) and against what the model, its prompt pass and the
+  drafter hand a plan and the kernel check (``wiring()``, ``sites()``, ``calls()``), for layer orders from one layer of
+  either kind to the published 64.
 * The operand flow, written here from the architecture: which result feeds which call, by identity, and where a function
   takes a view, that it is a view of the result it is taken from.
 * What a function of the file does with a tensor.  Every tensor of a run is of a class that notes each torch function
@@ -364,7 +364,7 @@ def _hold_prompt(calls, weights, states, slots, position, ids, tokens):
             _same(out.operands, (mixer.results, w.out_proj, "linear_attention.out"), f"{at}, the out-projection")
             mixed = out.results
         else:  # one block from the layer's 8-bit operand to its branch, on its cache from the pass's position on
-            block = made("attention.block", i)
+            block = made("attention.prompt", i)
             _same(block.operands, (norm.results[0], w.in_proj, w.attn, w.out_quant, w.out_proj, states[i], position, tokens), f"{at}, the attention block")
             mixed = block.results
         post = made("add_norm_quantize", i)
@@ -551,18 +551,18 @@ def test_a_layer_kind_outside_the_two_is_listed_as_an_attention_layer():
 @pytest.mark.parametrize("order", ORDERS, ids=_order_id)
 def test_the_calls_of_a_prompt_pass_are_the_lists_of_the_file(order):
     """``wiring.prompt_pass`` on stand-in blocks, for the same layer orders: the calls it makes -- block and layer, in order
-    -- are ``step_calls`` of the order with the layers of a pass (``PROMPT_LAYER``) and the ``wiring()`` of the model's
+    -- are ``pass_calls`` of the order (the layers of a pass, ``PROMPT_LAYER``) and the ``wiring()`` of the model's
     prompt pass; a linear-attention layer is seven calls, an attention layer five; the call sites are a step's names;
     and every block is called as often as the pass's table of calls says.  The step's own list is what it was."""
     from model_samples.qwen_dense import Geometry, QwenDense, wiring
 
     kinds = _kinds(order)
     model = QwenDense(Geometry(layer_kinds=kinds))
-    passes = model.prompt()
+    passes = model.pass_model()
     run = _pass(kinds)
     made = [(call.block, call.layer) for call in run.blocks.calls]
-    assert made == list(wiring.step_calls(kinds, wiring.PROMPT_LAYER)) == list(passes.wiring())
-    assert wiring.step_calls(kinds) == wiring.step_calls(kinds, wiring.STEP_LAYER) == model.wiring(), "the default: the layers of a step"
+    assert made == list(wiring.pass_calls(kinds)) == list(passes.wiring())
+    assert wiring.step_calls(kinds) == model.wiring() != passes.wiring(), "the step's own list"
     for i, kind in enumerate(kinds):
         assert tuple(block for block, layer in made if layer == i) == wiring.PROMPT_LAYER[kind], f"layer {i} ({kind})"
     assert set(wiring.PROMPT_LAYER) == {LA, FA} and (len(wiring.PROMPT_LAYER[LA]), len(wiring.PROMPT_LAYER[FA])) == (7, 5)
@@ -761,7 +761,7 @@ def test_the_models_prompt_pass_hands_the_wiring_the_layers_of_token_0_and_moves
 
     def hold(made, state, layers, position, tokens):
         calls, ids, next_ids, logits = made
-        assert [(call.block, call.layer) for call in calls] == list(model.prompt().wiring())
+        assert [(call.block, call.layer) for call in calls] == list(model.pass_model().wiring())
         chosen, logit_rows, normed = _hold_prompt(calls, weights, layers, state.slot_ids, position, ids, tokens)
         assert next_ids is chosen and logits is logit_rows and state.greedy is chosen
         last = normed.reshape(state.sequences, tokens, -1)[:, -1]

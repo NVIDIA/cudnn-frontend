@@ -483,7 +483,7 @@ class Session:
                 )
         passes = None  # the prompt pass of the model as a plan sees it, for a session that feeds its prompt in passes
         if prefill == PROMPT_PASS:  # what the route does not serve, said here: before anything is planned
-            if getattr(model, "prompt", None) is None:
+            if getattr(model, "pass_model", None) is None:
                 raise ValueError(
                     f"route {PROMPT_PASS} feeds a prompt in prompt passes, which this family of models does not have; route decode-step feeds any prompt"
                 )
@@ -497,7 +497,7 @@ class Session:
                     f"route {PROMPT_PASS} feeds the prompt of a session of decode steps; a session of {tokens} tokens per sequence feeds no prompt "
                     "(its steps are verify steps)"
                 )
-            passes = model.prompt()
+            passes = model.pass_model()
             if not passes.chunk(int(sequences)):
                 raise ValueError(
                     f"route {PROMPT_PASS} feeds a prompt in whole pages of {passes.page} positions, at {passes.max_rows:,} rows a pass at most: it serves "
@@ -579,7 +579,7 @@ class Session:
             plan.first_use()
         return plan
 
-    def prompt_rows(self) -> int:
+    def prompt_record_rows(self) -> int:
         """The rows of the record of a prompt that is fed in passes: the parts a prompt of the run's maximum length has in one
         ``prefill`` call, and one more for a prompt fed in two calls (a later call that needs more is given them in
         front of its first part)."""
@@ -587,14 +587,14 @@ class Session:
 
     def _pass_bytes(self, references: int = 1) -> int:
         """What feeding its prompt in passes adds to the need of a run, in bytes; 0 on route ``decode-step``.  The family's
-        arithmetic: the record of the prompt's parts (``prompt_rows`` rows) -- the session's own, and for its checks
-        their copy of it and that of every reference stack they replay; a session of the reference stack runs no
-        checks -- and the working memory of one full pass on reference chains.  The bf16 copies those chains read
+        arithmetic: the record of the prompt's parts (``prompt_record_rows`` rows) -- the session's own, and for its
+        checks their copy of it and that of every reference stack they replay; a session of the reference stack runs
+        no checks -- and the working memory of one full pass on reference chains.  The bf16 copies those chains read
         are counted with the weights: the plan of a pass is one of the session's plans (``_plans``)."""
         if self.pass_model is None:
             return 0
         records = 1 if self.stack == REFERENCE else 2 + references
-        return records * self.model.prompt_record_bytes(self.sequences, self.prompt_rows()) + self.model.pass_bytes(self.sequences, self.pass_chunk)
+        return records * self.model.prompt_record_bytes(self.sequences, self.prompt_record_rows()) + self.model.pass_bytes(self.sequences, self.pass_chunk)
 
     def _resolve(self, tokens: int, model=None, overrides: Optional[dict] = None, **more) -> blocks.Plan:
         """A plan of ``model`` (default: the session's model, with the session's overrides) at ``tokens`` tokens per sequence."""
@@ -924,7 +924,7 @@ class Session:
         if self.draft_plan is not None:
             table = f"{table}\n{DRAFTER_ROWS.format(calls=self.drafter.calls_per_pass())}\n{self.draft_plan.table()}"
         if self.pass_model is not None:
-            line = PASS_TABLE.format(tokens=self.pass_chunk, calls=self.pass_model.calls_per_pass(), rows=self.prompt_rows())
+            line = PASS_TABLE.format(tokens=self.pass_chunk, calls=self.pass_model.calls_per_pass(), rows=self.prompt_record_rows())
             table = f"{table}\n{line}\n{self.pass_plans[self.pass_chunk].table()}"
         return table
 
@@ -1052,10 +1052,10 @@ class Session:
 
     def _prompt_record(self, steps: int) -> Optional[Record]:
         """An empty record of the prompt's decode steps, one row per sequence, for a session built with ``draft_tokens=``;
-        for a session that feeds its prompt in passes, an empty record of the prompt's PARTS (``prompt_rows`` rows, or
-        none where ``steps`` is 0: a request that keeps nothing for the checks)."""
+        for a session that feeds its prompt in passes, an empty record of the prompt's PARTS (``prompt_record_rows``
+        rows, or none where ``steps`` is 0: a request that keeps nothing for the checks)."""
         if self.pass_model is not None:
-            return Record(self.prompt_rows() if steps else 0, self.sequences, self.model.geometry.vocab, self.device)
+            return Record(self.prompt_record_rows() if steps else 0, self.sequences, self.model.geometry.vocab, self.device)
         return Record(steps, self.sequences, self.model.geometry.vocab, self.device) if self.draft_tokens is not None else None
 
     # ------------------------------------------------------------------ the recorded step

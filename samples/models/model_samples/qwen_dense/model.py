@@ -60,7 +60,7 @@ block                    operands                                          resul
 ======================== ================================================= ============================================
 linear_attention.prompt  x, z, normed hidden, slot ids, params, slots, C   8-bit ``[rows, 6144]``; every sequence's state
                                                                            and history moved on by ``C`` tokens
-attention.block          8-bit operand, in-projection weight, params,      ``[rows, hidden]`` bf16: the layer's branch;
+attention.prompt         8-bit operand, in-projection weight, params,      ``[rows, hidden]`` bf16: the layer's branch;
                          ``Quant``, out-projection weight, cache,          ``C`` positions per sequence inserted in the
                          position, C                                       cache
 ======================== ================================================= ============================================
@@ -68,7 +68,7 @@ attention.block          8-bit operand, in-projection weight, params,      ``[ro
 The head runs on the last row of every sequence alone.  A pass leaves on the state what ``C`` decode steps over the
 same tokens leave -- recurrent states and histories in the slots of the sequences, the cache rows of its positions, the
 position, the final-norm row and the next id of every sequence -- and its blocks are rows of a table of their own
-(``configs.PROMPT_PROVIDERS``; ``QwenDense.prompt()`` is the pass as a plan resolves it).
+(``configs.PROMPT_PROVIDERS``; ``QwenDense.pass_model()`` is the pass as a plan resolves it).
 
 ``QwenDense.reduced()`` keeps every layer width of the published model and reduces the depth and the vocabulary; every
 reduction is listed in ``reductions`` and printed by a sample.  ``QwenDense.describe(checkpoint)`` takes the geometry from
@@ -278,7 +278,7 @@ class PromptPass:
             "projection.fp8.out": (la,),
             "mlp.gate_up": (n,),
             "mlp.down": (n,),
-            "attention.block": (n - la,),
+            "attention.prompt": (n - la,),
             "output_head.quantize": (1,),
             "output_head": (1,),
             "token_choice": (1,),
@@ -292,7 +292,7 @@ class PromptPass:
 
     def wiring(self) -> Tuple[Tuple[str, int], ...]:
         """The block calls of one pass in the order ``wiring.prompt_pass`` makes them, as ``(block, layer)``."""
-        return wiring.step_calls(self.geometry.layer_kinds, wiring.PROMPT_LAYER)
+        return wiring.pass_calls(self.geometry.layer_kinds)
 
     def sites(self) -> Tuple[str, ...]:
         """The call site of every call of ``wiring()``, by the names a step's calls have (``QwenDense.sites``)."""
@@ -467,7 +467,7 @@ class QwenDense:
     def calls_text(self) -> Dict[str, str]:
         return {block: " / ".join(str(c) for c in count) for block, count in self.calls().items()}
 
-    def prompt(self) -> PromptPass:
+    def pass_model(self) -> PromptPass:
         """The prompt pass of this model as a plan resolves it: its table, calls, call sites and rows (:class:`PromptPass`)."""
         return PromptPass(self)
 

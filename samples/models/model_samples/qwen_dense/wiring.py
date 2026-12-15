@@ -106,7 +106,7 @@ def prompt_layer(call, i, w, state, slots, position, tokens, branch, residual):
         mixed = call("linear_attention.prompt", i, x, z, normed, slots, w.gdn, state, tokens)  # 8-bit [rows, 6144]; the state moves on
         branch = call("projection.fp8.out", i, mixed, w.out_proj, OUT_PROJECTION_SITES[w.kind])  # bf16 [rows, 5120]
     else:  # the fourth
-        branch = call("attention.block", i, q, w.in_proj, w.attn, w.out_quant, w.out_proj, state, position, tokens)  # bf16 [rows, 5120]; writes the cache
+        branch = call("attention.prompt", i, q, w.in_proj, w.attn, w.out_quant, w.out_proj, state, position, tokens)  # bf16 [rows, 5120]; writes the cache
     q, _, residual = call("add_norm_quantize", i, branch, residual, w.post_norm, w.mlp_quant, "mlp")  # 4-bit [rows, 5120]
     q = call("mlp.gate_up", i, q, w.gate_up, w.down_quant)  # 4-bit [rows, 17408]
     return call("mlp.down", i, q, w.down), residual  # bf16 [rows, 5120]
@@ -185,7 +185,7 @@ STEP_LAYER = {
 #: the blocks ``prompt_layer`` calls for a layer of each kind
 PROMPT_LAYER = {
     "linear_attention": ("add_norm_quantize", "projection.fp8.in", "linear_attention.prompt", "projection.fp8.out", *MLP),
-    "full_attention": ("add_norm_quantize", "attention.block", *MLP),
+    "full_attention": ("add_norm_quantize", "attention.prompt", *MLP),
 }
 #: the block calls of one draft pass, each with its call site (``""`` for a block that is called once): the body, then the head
 DRAFT_BODY = (
@@ -208,14 +208,23 @@ DRAFT_BODY = (
 DRAFT_HEAD = (("draft.head.quantize", ""), ("draft.head", ""), ("draft.token_choice", ""))
 
 
-def step_calls(kinds, per_kind=STEP_LAYER):
-    """``(block, layer)`` of every call of ``step`` over layers of ``kinds``, in order -- with ``per_kind=PROMPT_LAYER``, of
-    ``prompt_pass``, whose calls in front of and behind the layers are the step's.  A block outside the layers has layer
-    -1; the last norm is the call after the last layer.  A kind that is neither of the two is listed as an attention
-    layer, the branch ``layer`` takes for it; it has no call site, so ``layer`` itself and the model's ``sites()`` raise
-    ``KeyError``."""
+def _calls(kinds, per_kind):
     calls = [("embedding", -1)]
     for i, kind in enumerate(kinds):
         calls += [(block, i) for block in per_kind.get(kind, per_kind["full_attention"])]
     calls += [("add_norm_quantize", len(kinds)), ("output_head.quantize", -1), ("output_head", -1), ("token_choice", -1)]
     return tuple(calls)
+
+
+def step_calls(kinds):
+    """``(block, layer)`` of every call of ``step`` over layers of ``kinds``, in order.  A block outside the layers has layer
+    -1; the last norm is the call after the last layer.  A kind that is neither of the two is listed as an attention
+    layer, the branch ``layer`` takes for it; it has no call site, so ``layer`` itself and the model's ``sites()`` raise
+    ``KeyError``."""
+    return _calls(kinds, STEP_LAYER)
+
+
+def pass_calls(kinds):
+    """``(block, layer)`` of every call of ``prompt_pass`` over layers of ``kinds``, in order: the layers are those of a pass
+    (``PROMPT_LAYER``), the calls in front of and behind them the step's."""
+    return _calls(kinds, PROMPT_LAYER)
