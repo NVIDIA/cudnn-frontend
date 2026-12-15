@@ -569,17 +569,14 @@ class Session:
         """The plan of a prompt pass of ``tokens`` tokens per sequence: one per chunk size this session has met.  The full
         chunk's is resolved with the session's own plan (``resolve``), so its table is printed and its declines come
         before the load; another size -- the last part of a prompt, the first part of a prompt fed in several calls
-        -- is resolved at its first pass, where its blocks make their first use and compile what they compile, as a
-        stage of its own.  The overrides of the session are the model's and select no row of a pass."""
+        -- is resolved at its first pass, where its blocks make their first use.  Every block of a pass is a
+        reference chain, which compiles nothing.  The overrides of the session are the model's and select no row of
+        a pass."""
         plan = self.pass_plans.get(tokens)
         if plan is None:
             self.resolve()
             plan = self.pass_plans[tokens] = self._resolve(tokens, self.pass_model, {})
             plan.first_use()
-            for name, block in plan.items():
-                if getattr(block, "compiles", False):
-                    with self.stages.stage(f"compile and first launch {name} ({self.sequences * tokens} rows of a prompt pass)"):
-                        block.compile(self.sequences, tokens)
         return plan
 
     def prompt_rows(self) -> int:
@@ -1247,26 +1244,20 @@ class Session:
     # ------------------------------------------------------------------ a prompt fed in passes
     def _pass_call(self, name: str, layer: int, *operands):
         """One block call of a prompt pass, served by the plan of the pass that is running.  Not handed to ``tap``: every
-        block of a pass is a reference chain, and the tap of a run's checks is built on the plans of its steps.  A
-        traced call is logged at the rows of the call -- the head of a pass runs on one row per sequence (a
-        quantised operand follows a call at its row count)."""
+        block of a pass is a reference chain, and the tap of a run's checks is built on the plans of its steps.  No
+        call of a pass is logged: a traced pass feeds its prompt in front of its window."""
         self._calls += 1
         block = self._running[name]
         if self.on_demand is not None:  # the reference of a run's checks: a bf16 copy for this call where the load kept none
             operands = self.on_demand.operands(operands)
-        out = block(*operands)
-        if self._call_log is not None:
-            if isinstance(operands[0], torch.Tensor):
-                self._rows = int(operands[0].shape[0])
-            self._call_log.append(census.Call(name, layer, self._rows, *block.serving()))
-        return out
+        return block(*operands)
 
     def _pass(self, ids: torch.Tensor, tokens: int) -> torch.Tensor:
         """One prompt pass on the session's state: ``ids`` ``[sequences x tokens]``, sequence by sequence -> the ids behind the
         last token of every sequence.  The plan is the pass's own for that chunk size; the row of the part goes into
         the prompt record: the ids of its last token, the logits and the ids behind it."""
         self._fits(tokens)
-        self._running, self._rows = self.pass_plan(tokens), self.sequences * tokens
+        self._running = self.pass_plan(tokens)
         next_ids, logits = self.model.prompt_pass(self._pass_call, self.weights, self.state, ids, tokens)
         self.prompt_record.add(ids.view(self.sequences, tokens)[:, -1], logits, next_ids)
         return next_ids
