@@ -950,10 +950,14 @@ capability `10.x`, with CuTe DSL compiler ≥ CUDA 13.4 on SM107):
   scales, constructed via `from_master_2d`, `from_logical`, or `from_trtllm`) or
   logical K-packed (`axis=2`) `MoeEpNvfp4ForwardWeights` (`fc1` `[E_local, 2I, H]`,
   `fc2` `[E_local, H, I]`, `MoeFormat.NVFP4`), colocated on the prepared device.
-- **FC1 ring & recomputation**: `fc1_ring_slots > 0` and `recompute_fc1=True`
-  both require `nvfp4_fused_forward=True`. When `recompute_fc1=True`,
-  `prepare_training()` omits `fc1_preact`, `saved_a`, and `saved_sfa` from the
-  required forward bundle.
+- **FC1 ring & recomputation**: `fc1_ring_slots=None` (the default) automatically
+  enables the bounded FC1 ring (`max(32, min_ring + 8)` token blocks) whenever
+  `nvfp4_fused_forward=True` and the ring shrinks the worst-case intermediate
+  pools; pass `fc1_ring_slots=0` to explicitly disable the ring or a positive
+  integer to request a minimum ring size. `fc1_ring_slots > 0` and
+  `recompute_fc1=True` both require `nvfp4_fused_forward=True`. When
+  `recompute_fc1=True`, `prepare_training()` omits `fc1_preact`, `saved_a`, and
+  `saved_sfa` from the required forward bundle.
 - **EP1 / EP8 collectives**: EP1 or a single EP8 NVLink domain is supported;
   environment overrides (`CUDNN_NVFP4_FUSED_GATHER_CLUSTERS`,
   `CUDNN_NVFP4_FUSED_COMBINE_DEDUP`, `CUDNN_NVFP4_FUSED_HINT`,

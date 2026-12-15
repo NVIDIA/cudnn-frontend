@@ -100,7 +100,7 @@ class MoeEpDataPathConfig:
     gate_up_clamp: float | None = None
     compute_format: MoeFormat = MoeFormat.MXFP8
     nvfp4_fused_forward: bool = False
-    fc1_ring_slots: int = 0
+    fc1_ring_slots: int | None = None
     fc1_ring_overlap: bool = True
     recompute_fc1: bool = False
 
@@ -111,8 +111,8 @@ class MoeEpDataPathConfig:
             raise ValueError("nvfp4_fused_forward must be a bool")
         if self.nvfp4_fused_forward and self.compute_format is not MoeFormat.NVFP4:
             raise ValueError("nvfp4_fused_forward requires compute_format=MoeFormat.NVFP4")
-        if type(self.fc1_ring_slots) is not int or self.fc1_ring_slots < 0:
-            raise ValueError("fc1_ring_slots must be a non-negative integer")
+        if self.fc1_ring_slots is not None and (type(self.fc1_ring_slots) is not int or self.fc1_ring_slots < 0):
+            raise ValueError("fc1_ring_slots must be None or a non-negative integer")
         if type(self.fc1_ring_overlap) is not bool:
             raise TypeError("fc1_ring_overlap must be a bool")
         if self.nvfp4_fused_forward and self.fc1_ring_slots and not self.fc1_ring_overlap:

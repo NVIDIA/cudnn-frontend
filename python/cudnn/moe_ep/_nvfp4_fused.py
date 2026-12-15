@@ -22,7 +22,7 @@ from ._trt_blackwell.api import ProblemDesc, ImplDesc
 from ._trt_blackwell.quant_def import CombineFormat
 from ._trt_blackwell.communication.nvlink_domain.symmetric_buffer import SymmetricBufferHost
 from ._trt_blackwell.helpers.ptx_helpers import cp_async_bulk_s2g_evict_first, match_any_sync_all, tma_load_1d
-from ._trt_blackwell.helpers.utils import ceil_div, round_up
+from ._trt_blackwell.helpers.utils import ceil_div, ring_token_blocks_in_effect, round_up
 from ._trt_blackwell.kernel_src.schedulers.fc12_scheduler import (
     minimum_phase_interleave_hint,
     minimum_phase_interleave_ring_token_blocks,
@@ -705,7 +705,8 @@ class FusedForward:
         mma_tiler_mnk = (256, mma_n, 256)
         self.recompute_fc1 = bool(state.path.recompute_fc1)
         try:
-            env_cfg = parse_fused_forward_env_overrides(default_gather_clusters=default_gather_clusters, default_ring_slots=state.path.fc1_ring_slots)
+            default_ring_slots = 0 if (state.path.fc1_ring_slots is None and not state.path.fc1_ring_overlap) else state.path.fc1_ring_slots
+            env_cfg = parse_fused_forward_env_overrides(default_gather_clusters=default_gather_clusters, default_ring_slots=default_ring_slots)
             gc_val = max(0, min(int(env_cfg["gather_clusters"]), max_clusters - 1))
             launch_clusters = max_clusters - gc_val
             combine_dedup = bool(env_cfg["combine_dedup"]) and self.ep > 1 and mma_n == 256
@@ -721,8 +722,8 @@ class FusedForward:
                 phase_hint = None
             else:
                 phase_hint = max(int(hint_val), min_hint)
-            requested_ring = int(env_cfg["ring_blocks"])
-            if requested_ring > 0:
+            requested_ring = env_cfg["ring_blocks"]
+            if requested_ring is None or int(requested_ring) > 0:
                 eff_hint = min_hint if phase_hint is None else phase_hint
                 min_ring = minimum_phase_interleave_ring_token_blocks(
                     blocks_fc1=blocks_fc1,
@@ -730,7 +731,22 @@ class FusedForward:
                     launch_cluster_cnt_merge_as_preferred=launch_clusters,
                     hint=eff_hint,
                 )
-                ring_token_blocks = max(requested_ring, min_ring)
+                if requested_ring is None:
+                    # Auto-size ring with 8-block headroom (min 32 blocks) to avoid wrap stalls and improve L2 locality;
+                    # auto-disable when the bounded ring would not shrink the worst-case token/SF pools.
+                    auto_candidate = max(32, min_ring + 8)
+                    in_effect = ring_token_blocks_in_effect(
+                        auto_candidate,
+                        tokens_per_block=mma_n,
+                        source_tokens=self.ep * t,
+                        local_experts=local,
+                        topk=k,
+                        token_padding_block=64,
+                        sf_padding_block=128,
+                    )
+                    ring_token_blocks = in_effect if in_effect > 0 else None
+                else:
+                    ring_token_blocks = max(int(requested_ring), min_ring)
         except BaseException as exc:
             parse_error = exc
         effective_env = (gc_val, combine_dedup, phase_hint, ring_token_blocks)

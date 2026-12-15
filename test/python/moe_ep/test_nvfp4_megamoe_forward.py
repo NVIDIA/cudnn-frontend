@@ -62,7 +62,7 @@ def _ref_moe_swiglu(x, w1, w2, topk_idx, topk_weights, clamp_limit=None):
     return out
 
 
-def _make_config(*, t=64, e=4, h=256, i=256, k=2, ring_slots=0, recompute_fc1=False, clamp=None, validation_mode="strict"):
+def _make_config(*, t=64, e=4, h=256, i=256, k=2, ring_slots=None, recompute_fc1=False, clamp=None, validation_mode="strict"):
     p_rows = ((t * k + e * 256 + 255) // 256) * 256
     return MoeEpConfig(
         model=MoeEpModelConfig(num_experts=e, hidden_size=h, intermediate_size=i, top_k=k),
@@ -78,7 +78,7 @@ def _make_config(*, t=64, e=4, h=256, i=256, k=2, ring_slots=0, recompute_fc1=Fa
     )
 
 
-@pytest.mark.parametrize("ring_slots", [0, 4])
+@pytest.mark.parametrize("ring_slots", [None, 0, 4])
 @pytest.mark.parametrize("recompute_fc1", [False, True])
 def test_nvfp4_megamoe_forward_accuracy_and_ring(ring_slots, recompute_fc1):
     _require_sm100()
@@ -96,6 +96,9 @@ def test_nvfp4_megamoe_forward_accuracy_and_ring(ring_slots, recompute_fc1):
     cfg = _make_config(t=t, e=e, h=h, i=i, k=k, ring_slots=ring_slots, recompute_fc1=recompute_fc1)
     with MoeEp(cfg) as op:
         reqs = op.prepare_training(device="cuda")
+        if ring_slots is None:
+            # Small shapes auto-disable the ring so worst-case pools are never inflated.
+            assert op._training_state.fused.kernel.ring_token_blocks == 0
         if recompute_fc1:
             assert "fc1_preact" not in reqs and "saved_a" not in reqs
         else:
@@ -113,8 +116,8 @@ def test_nvfp4_megamoe_forward_accuracy_and_ring(ring_slots, recompute_fc1):
 def test_nvfp4_megamoe_forward_ring_and_recompute_bitwise_parity():
     _require_sm100()
     torch.manual_seed(19)
-    # T=2048, E=4, H=4096, I=2048, K=4 -> 8192 routed tokens (mma_n=256); min_ring~21 blocks (5376 rows < 8192) actively wraps!
-    t, e, h, i, k = 2048, 4, 4096, 2048, 4
+    # T=3072, E=4, H=4096, I=2048, K=4 -> 12288 routed tokens (mma_n=256); auto ring (max(32, min_ring+8)) actively wraps!
+    t, e, h, i, k = 3072, 4, 4096, 2048, 4
     x = (torch.randn(t, h, device="cuda", dtype=torch.bfloat16) * 0.5).contiguous()
     w1 = (torch.randn(e, 2 * i, h, device="cuda", dtype=torch.bfloat16) * 0.1).contiguous()
     w2 = (torch.randn(e, h, i, device="cuda", dtype=torch.bfloat16) * 0.1).contiguous()
@@ -123,20 +126,22 @@ def test_nvfp4_megamoe_forward_ring_and_recompute_bitwise_parity():
     fw = MoeEpNvfp4FusedForwardWeights.from_master_2d(w1, w2)
 
     outputs = []
-    for ring_slots, recompute_fc1 in ((0, False), (4, False), (4, True)):
+    for ring_slots, recompute_fc1 in ((0, False), (None, False), (4, False), (None, True)):
         cfg = _make_config(t=t, e=e, h=h, i=i, k=k, ring_slots=ring_slots, recompute_fc1=recompute_fc1)
         with MoeEp(cfg) as op:
             reqs = op.prepare_training(device="cuda")
             eff_ring = op._training_state.fused.kernel.ring_token_blocks
-            if ring_slots > 0:
+            if ring_slots is None or ring_slots > 0:
                 assert eff_ring > 0 and eff_ring * 256 < t * k, f"expected wrapping ring_token_blocks, got {eff_ring}"
+                if ring_slots is None:
+                    assert eff_ring >= 32
             else:
                 assert eff_ring == 0
             out = _alloc_forward_out(reqs, x.device)
             outputs.append(op.training_forward(x, topk_idx, topk_weights, weights=fw, out=out).clone())
             torch.cuda.synchronize()
-    torch.testing.assert_close(outputs[1], outputs[0], atol=0, rtol=0)
-    torch.testing.assert_close(outputs[2], outputs[0], atol=0, rtol=0)
+    for out_i in outputs[1:]:
+        torch.testing.assert_close(out_i, outputs[0], atol=0, rtol=0)
 
 
 def test_nvfp4_megamoe_forward_default_pool_repeated_experts_and_weight_validation():
@@ -385,17 +390,23 @@ def test_nvfp4_megamoe_forward_config_validation(monkeypatch):
         with pytest.raises(RuntimeError, match="CUDA 13.4"):
             MoeEpNvfp4FusedForwardWeights.from_master_2d(w1_m, w2_m)
 
-    # Preflight signature must distinguish unset vs empty vs numeric HINT and distinct RING_BLOCKS
+    # Preflight signature must distinguish unset vs empty vs numeric HINT and distinct RING_BLOCKS (auto/0/N)
     with monkeypatch.context() as mp:
         mp.delenv("CUDNN_NVFP4_FUSED_HINT", raising=False)
         mp.delenv("CUDNN_NVFP4_FUSED_RING_BLOCKS", raising=False)
-        sig_unset = compat_mod.env_preflight_signature(compat_mod.parse_fused_forward_env_overrides())
+        sig_auto = compat_mod.env_preflight_signature(compat_mod.parse_fused_forward_env_overrides(default_ring_slots=None))
+        sig_off = compat_mod.env_preflight_signature(compat_mod.parse_fused_forward_env_overrides(default_ring_slots=0))
         mp.setenv("CUDNN_NVFP4_FUSED_HINT", "")
         sig_empty = compat_mod.env_preflight_signature(compat_mod.parse_fused_forward_env_overrides())
         mp.setenv("CUDNN_NVFP4_FUSED_HINT", "7")
         mp.setenv("CUDNN_NVFP4_FUSED_RING_BLOCKS", "4")
         sig_num = compat_mod.env_preflight_signature(compat_mod.parse_fused_forward_env_overrides())
-        assert sig_unset != sig_empty and sig_empty != sig_num and sig_unset != sig_num
+        assert len({sig_auto, sig_off, sig_empty, sig_num}) == 4
+        mp.setenv("CUDNN_NVFP4_FUSED_RING_BLOCKS", "auto")
+        assert compat_mod.parse_fused_forward_env_overrides(default_ring_slots=0)["ring_blocks"] is None
+        mp.setenv("CUDNN_NVFP4_FUSED_RING_BLOCKS", "-1")
+        with pytest.raises(ValueError, match="CUDNN_NVFP4_FUSED_RING_BLOCKS"):
+            compat_mod.parse_fused_forward_env_overrides()
 
     # Malformed env override must fail inside preflight before collectives
     with monkeypatch.context() as mp:
