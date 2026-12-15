@@ -4360,6 +4360,8 @@ specialization is unverified.
 
 ### FROST recurrent attention review follow-up — B200, 2026-12-15
 
+These results describe the earlier draft head `c9577b78`.
+
 The 8,192-token Mamba-2 forward test compares a private carry with a forward
 that exports its piece-entry states. The output and all input gradients match
 byte for byte. The same test on `a95867bd` differed in 54,266 bytes of the
@@ -4402,6 +4404,26 @@ CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
 ```
 
 SM103 and SM107 runs of these changes are unverified.
+
+### FROST recurrent attention kernel regression checks — B200, 2026-12-15
+
+The GDN-2 one-wave replay test compares the direct and ordinary piece tables
+for BF16 at 2,048 tokens and 16 or 17 heads, and at 8,192 tokens and 16 heads.
+The forward outputs match byte for byte with strong, weak, mixed and sparsely
+strong gates, including shorter, shifted and empty packed extents. The test
+restores the original inputs within the same capture and checks the original
+output bytes.
+
+The Mamba-2 replay checks compare the scalar chain with private and exported
+piece-entry states, including strong, weak and near-identity decays. The
+output and gradients match byte for byte. The BF16 KDA gate change regression
+checks replay with both decisions using coalesced state I/O. The previous
+GDN-2 goldens remain the strict controls for the ordinary forward and backward
+plans.
+
+With the B200 environment and commands above, use `-m L0` for the GDN-2 and
+Mamba-2 test files and for the KDA gate rebind and level-plan tests.
+SM103 and SM107 replays of these kernel changes are unverified.
 
 ### SM90 GDN engine (`gdn_hopper_cuda`) — beta in fp32, 2026-11-13 (UTC)
 

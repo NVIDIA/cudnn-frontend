@@ -2033,7 +2033,7 @@ def compute1_warp_group(
             if owns_final:
                 # ---- final state store: TMEM -> GMEM ---------------------------------
                 # Publish guarded extrema from the same registers as the FP32 stores.
-                if cutlass.const_expr(cfg.state_io_coalesced and mState_out.element_type == cutlass.Float32 and not cfg.publish_entry_extrema):
+                if cutlass.const_expr(cfg.state_io_coalesced and mState_out.element_type == cutlass.Float32):
                     final_rows_h = [
                         (
                             mState_out.iterator
@@ -2041,7 +2041,7 @@ def compute1_warp_group(
                         ).raw_ptr()
                         for g in range(len(xfer_co_off_h))
                     ]
-                    coalesced_state_from_tmem(
+                    h_min, h_max = coalesced_state_from_tmem(
                         row_lo_addr + state_col_id_h,
                         xfer_base,
                         xfer_co_off_h,
@@ -2052,7 +2052,11 @@ def compute1_warp_group(
                         32,
                         cfg.state_dtype.width // 8,
                         mState_out.element_type,
+                        track_maximum=cfg.publish_entry_extrema,
+                        track_minimum=cfg.publish_entry_extrema,
                     )
+                    if cutlass.const_expr(cfg.publish_entry_extrema):
+                        smallest_h, largest_h = h_min, h_max
                 else:
                     state_vw = 16 // (mState_out.element_type.width // 8)
                     state_dst = (mState_out.iterator + mState_out.layout((batch_idx, head_o // cfg.state_head_divisor, value_dim + v_offset, 0))).raw_ptr()
@@ -2062,11 +2066,6 @@ def compute1_warp_group(
                             nvvm.make_tmem_ptr(row_lo_addr + state_col_id_h + key_block_start, cutlass.Float32),
                             num=32,
                         )
-                        if cutlass.const_expr(cfg.publish_entry_extrema):
-                            for j in cutlass.range_constexpr(32):
-                                bits = loaded[j].bitcast(cutlass.Uint32) & cutlass.Uint32(0x7FFFFFFF)
-                                largest_h = cutlass.max(largest_h, bits)
-                                smallest_h = cutlass.min(smallest_h, bits)
                         for g in cutlass.range_constexpr(32 // state_vw):
                             if row_valid_h:
                                 (state_dst + key_block_start + g * state_vw).store(
@@ -2078,7 +2077,7 @@ def compute1_warp_group(
                                 )
 
                 # ---- final state store: TMEM -> GMEM ---------------------------------
-                if cutlass.const_expr(cfg.state_io_coalesced and mTransition.element_type == cutlass.Float32 and not cfg.publish_entry_extrema):
+                if cutlass.const_expr(cfg.state_io_coalesced and mTransition.element_type == cutlass.Float32):
                     final_rows_m = [
                         (
                             mTransition.iterator
@@ -2087,7 +2086,7 @@ def compute1_warp_group(
                         for g in range(len(xfer_co_off_m))
                     ]
                     if store_tile_m:
-                        coalesced_state_from_tmem(
+                        _, m_max = coalesced_state_from_tmem(
                             row_lo_addr + state_col_id_m,
                             xfer_base,
                             xfer_co_off_m,
@@ -2098,7 +2097,10 @@ def compute1_warp_group(
                             32,
                             cfg.state_dtype.width // 8,
                             mTransition.element_type,
+                            track_maximum=cfg.publish_entry_extrema,
                         )
+                        if cutlass.const_expr(cfg.publish_entry_extrema):
+                            largest_m = m_max
                 else:
                     state_vw = 16 // (mTransition.element_type.width // 8)
                     state_dst = (mTransition.iterator + mTransition.layout((batch_idx, head_o // cfg.state_head_divisor, key_dim + m_offset, 0))).raw_ptr()
@@ -2108,10 +2110,6 @@ def compute1_warp_group(
                             nvvm.make_tmem_ptr(row_lo_addr + state_col_id_m + key_block_start, cutlass.Float32),
                             num=32,
                         )
-                        if cutlass.const_expr(cfg.publish_entry_extrema):
-                            for j in cutlass.range_constexpr(32):
-                                bits = loaded[j].bitcast(cutlass.Uint32) & cutlass.Uint32(0x7FFFFFFF)
-                                largest_m = cutlass.max(largest_m, bits)
                         for g in cutlass.range_constexpr(32 // state_vw):
                             if row_store_m:
                                 (state_dst + key_block_start + g * state_vw).store(

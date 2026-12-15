@@ -198,7 +198,7 @@ class CompiledKda:
             piece_table_layout,
             ragged_pieces,
         )
-        from .kernel.kda_chain_forward_f16 import CHAIN_FORWARD_BUFFERS, build_chain_forward, run_chain_forward
+        from .kernel.kda_chain_forward_f16 import CHAIN_FORWARD_BUFFERS, build_chain_forward, guarded_chain_shape, run_chain_forward
         from .kernel.kda_uncut_forward_f16 import RAGGED_BUFFERS, TAIL_BUFFERS, build_uncut_forward, run_uncut_forward
         from .common.split_k import WORK_ITEM_FIELDS, level_scheduler_words
         from .common.tail import GATE_WORDS, choose_tail
@@ -229,6 +229,7 @@ class CompiledKda:
         self.gate_lower_bound = float(gate_lower_bound) if gate_lower_bound is not None else kernel_module.DEFAULT_GATE_LOWER_BOUND
         self.has_final_state = "final_state" in node.outputs
         self.has_state_checkpoints = "state_checkpoints" in node.outputs
+        self.output_context = bool(node.params.get("output_context", False))
         self.checkpoint = int(node.params.get("checkpoint_every_n_tokens", 0) or 0)
         self.checkpoint_after_block = bool(node.params.get("checkpoint_after_block", False))
         self.batch_invariant = bool(node.params.get("batch_invariant", False))
@@ -236,6 +237,8 @@ class CompiledKda:
         self.cu_name = "int32" if node.inputs["cu_seqlens"].get_data_type().name == "INT32" else "int64"
 
         q, v, g = node.inputs["q"], node.inputs["v"], node.inputs["g"]
+        self.io_name = "float16" if q.get_data_type().name == "HALF" else "bfloat16"
+        has_preceding = "preceding_state_update" in node.inputs or "composed_initial_state" in node.inputs
         self.b_t = kernel_module.CFG.B_T
         total = q.dim[0]
         HO = g.dim[1]
@@ -260,8 +263,22 @@ class CompiledKda:
             and total <= LENGTH_RULE_PIECE_TOKENS
             and not self.batch_invariant
             and not self.has_state_checkpoints
-            and not node.params.get("output_context", False)
+            and not self.output_context
         )
+        # The split crossover models the full state walk. Keep the chain when
+        # it can use the guarded entries instead.
+        if compare_uncut and not (self.has_final_state or node.inputs.get("initial_state") is not None or has_preceding):
+            compare_uncut = not guarded_chain_shape(
+                pieces=self.pieces,
+                num_seqs=B,
+                heads_out=HO,
+                num_sm=self.num_sm,
+                dim_k=K,
+                dim_v=V,
+                io_name=self.io_name,
+                safe_gate=self.safe_gate,
+                use_qk_l2norm=self.use_qk_l2norm,
+            )
         dv_split = (
             not self.batch_invariant
             and (not self.pieces or compare_uncut)
@@ -306,7 +323,6 @@ class CompiledKda:
             if self.tail is not None and self.tail.batch_base == 0 and ("preceding_state_update" in node.inputs or "composed_initial_state" in node.inputs):
                 self.tail = None
         self.tail_prep = self.tail is not None and self.tail.dv_split and self.tail.tiles <= int(PREP_TILE_FRACTION * self.num_sm)
-        self.io_name = "float16" if q.get_data_type().name == "HALF" else "bfloat16"
         HK = node.inputs["k"].dim[1]
         self.level_group = HO // HK if HK and HO % HK == 0 else 1
         self.level_refusal = level_plan_refusal(
@@ -334,17 +350,15 @@ class CompiledKda:
                 ),
                 folded_seed="preceding_state_update" in node.inputs or "composed_initial_state" in node.inputs,
                 checkpoints=bool(self.checkpoint or self.has_state_checkpoints),
-                context=bool(node.params.get("output_context", False)),
+                context=self.output_context,
             ),
         )
         self.level_plan = self.level_refusal is None
         if self.level_plan:
             self.tail = None
             self.tail_prep = False
-        self.output_context = bool(node.params.get("output_context", False))
         self.has_context = False
         self.context_size = 0
-        has_preceding = "preceding_state_update" in node.inputs or "composed_initial_state" in node.inputs
         if self.output_context:
             self.context = forward_apply_context(
                 self.plan_name,

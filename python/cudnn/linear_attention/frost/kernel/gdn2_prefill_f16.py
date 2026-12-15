@@ -142,7 +142,6 @@ from ..common.steep_decay import (
     store_steep_beta,
 )
 from ..common.thd import TENSOR_MAP_QWORDS, emit_checkpoint_seq_descs, emit_seq_descs
-from .gdn2_overlap_guard import HEADS as OVERLAP_HEADS, build_overlap_table, store_incoming_carry
 from .gdn2_prefill_config import CFG
 
 from cudnn.frost.tile_dsl.barrier import (
@@ -330,6 +329,8 @@ def scheduler_publish_next(cfg, bars, sScheduler, mScheduler, scheduler_state, n
     """TMA-LDG-warp side: pull the next tile off the global ticket, publish it.  Level plan: the slot holds the ticket
     itself, and a row that continues a cut tile is held back (``level_hold``) in front of the arrive that releases the
     consumers."""
+    if cutlass.const_expr(cfg.single_wave):
+        return cutlass.Int32(num_ctas), scheduler_state
     bars.mb_scheduler_done[scheduler_state.idx].wait(scheduler_state.phase)
     if elect_one:
         fetched = steep_ticket(cfg, mScheduler)
@@ -360,6 +361,8 @@ def scheduler_publish_next(cfg, bars, sScheduler, mScheduler, scheduler_state, n
 @cute.jit
 def scheduler_next_tile(cfg, bars, sScheduler, scheduler_state, elect_one, rz):
     """Consumer side: read the TMA-LDG warp's published next tile."""
+    if cutlass.const_expr(cfg.single_wave):
+        return cutlass.Int32(cute.arch.grid_dim()[0]), scheduler_state
     bars.mb_scheduler_ready[scheduler_state.idx].wait(scheduler_state.phase)
     next_tile = sScheduler[scheduler_state.idx]
     consume_then_arrive(bars.mb_scheduler_done[scheduler_state.idx], next_tile, rz)
@@ -1157,7 +1160,6 @@ def compute0_warp_group(
     lane_idx,
     warp_idx,
     mQ,
-    mState_out,
     mA_log,
     mDt_bias,
     sK_inv_raw,
@@ -1470,11 +1472,6 @@ def compute0_warp_group(
                     l_state_vecs = []
                     for b in cutlass.range_constexpr(dk_halves):
                         l_state_vecs.append(nvvm.tcgen05_ld("32x32b", nvvm.make_tmem_ptr(row_lo_addr + state_col_id + b * 32, cutlass.Float32), num=32))
-                    if cutlass.const_expr(cfg.capture_incoming_carry):
-                        if chunk_idx == write_start and write_start > 0:
-                            row = cg0_local_warp * cfg.threads_per_warp + lane_idx
-                            for b in cutlass.range_constexpr(dk_halves):
-                                store_incoming_carry(mState_out, tile_idx // OVERLAP_HEADS, head_o, row, b * 32, l_state_vecs[b], 32)
                     l_packed_blocks = []
                     for b in cutlass.range_constexpr(dk_halves):
                         l_packed = cutlass.Array(cutlass.Int32, 16, alignment=16)
@@ -2046,18 +2043,6 @@ def compute1_warp_group(
                 state_vecs = []
                 for i in cutlass.range_constexpr(state_blocks_per_half, cfg.d_k // 16):
                     state_vecs.append(nvvm.tcgen05_ld("32x32b", nvvm.make_tmem_ptr(row_lo_addr + state_col_id + i * 16, cutlass.Float32), num=16))
-                if cutlass.const_expr(cfg.capture_incoming_carry):
-                    if chunk_idx == write_start and write_start > 0:
-                        for i in cutlass.range_constexpr(state_blocks_per_half, cfg.d_k // 16):
-                            store_incoming_carry(
-                                mState_out,
-                                tile_idx // OVERLAP_HEADS,
-                                head_o,
-                                state_gmem_row,
-                                i * 16,
-                                state_vecs[i - state_blocks_per_half],
-                                16,
-                            )
             else:
                 state_right = nvvm.tcgen05_ld("16x256b", nvvm.make_tmem_ptr(row_lo_addr + state_col_id + cfg.d_k // 2, cutlass.Float32), num=cfg.d_k // 16)
             bars.mb_o_tmastg_done[drain_o_stage].wait(drain_o_parity)
@@ -2654,7 +2639,6 @@ def frost_gdn2_prefill_prologue(
     mLevelOrder: Optional[cute.Tensor] = None,
     level_group: cutlass.Constexpr[int] = 1,
     mPoolRows: Optional[cute.Tensor] = None,
-    overlap_tokens: cutlass.Constexpr[int] = 0,
 ) -> None:
     """Two-CTA prologue. Block 0 synthesizes and LPT-orders the uncut work-item table and zeroes the
     scheduler rings via :func:`order_body`; block 1 builds the per-batch
@@ -2679,9 +2663,7 @@ def frost_gdn2_prefill_prologue(
             n_items = cutlass.Int32(mItemLimit[1])
         if cutlass.const_expr(mTailEnable is not None):
             n_items = n_items if cutlass.Int32(mTailEnable[0]) != cutlass.Int32(0) else cutlass.Int32(0)
-        if cutlass.const_expr(overlap_tokens):
-            build_overlap_table(overlap_tokens, tidx, cu_seqlens, gate, mWorkItems, mCount, mScheduler)
-        elif cutlass.const_expr(level_blocks > 0):
+        if cutlass.const_expr(level_blocks > 0):
             sVerdict = cutlass.Array(cutlass.Int32, 1, space=cutlass.AddressSpace.smem, alignment=8)
             level_order_body(
                 b_t,
@@ -2810,7 +2792,6 @@ def prologue(
     level_order: Optional[cute.Tensor] = None,
     level_group: cutlass.Constexpr[int] = 1,
     level_pool_rows: Optional[cute.Tensor] = None,
-    overlap_tokens: cutlass.Constexpr[int] = 0,
 ):
     """One-launch prologue. Synthesizes and LPT-orders the uncut work items and builds the 8
     per-batch TMA-descriptor arrays (q, k, v, gate, beta, w, o,
@@ -2921,7 +2902,6 @@ def prologue(
         level_order,
         level_group,
         level_pool_rows,
-        overlap_tokens,
     ).launch(grid=(3 if cutlass.const_expr(level_blocks > 0) else 2, 1, 1), block=(ORDER_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL)
 
 
@@ -3187,9 +3167,10 @@ def frost_gdn2_prefill(
             for stage in cutlass.range_constexpr(cfg.smem_o_stages):
                 bars.mb_o_tmastg_ready[stage].init()
                 bars.mb_o_tmastg_done[stage].init()
-            for stage in cutlass.range_constexpr(cfg.scheduler_stages):
-                bars.mb_scheduler_ready[stage].init()
-                bars.mb_scheduler_done[stage].init()
+            if cutlass.const_expr(not cfg.single_wave):
+                for stage in cutlass.range_constexpr(cfg.scheduler_stages):
+                    bars.mb_scheduler_ready[stage].init()
+                    bars.mb_scheduler_done[stage].init()
             if cutlass.const_expr(cfg.enable_checkpoints):
                 for stage in cutlass.range_constexpr(cfg.smem_checkpoint_stages):
                     bars.mb_checkpoint_tmastg_ready[stage].init()
@@ -3298,7 +3279,6 @@ def frost_gdn2_prefill(
             lane_idx,
             warp_idx,
             mQ,
-            mState_out,
             mA_log,
             mDt_bias,
             sK_inv_raw,
@@ -3386,6 +3366,7 @@ class Gdn2PrefillCfg:
     state_live_lanes: int = 32
     level_plan: bool = False
     level_group: int = 1
+    single_wave: bool = False
     scheduler_stages: int = CFG.SMEM_SCHEDULER_STAGES
 
     compute_group_0_warp_ids: tuple[int, ...] = CFG.COMPUTE_GROUP_0_WARP_IDS
@@ -3459,7 +3440,6 @@ class Gdn2PrefillCfg:
     tma_w_bytes: int = 0
     intermediate_cosize: int = 0
     steep_mode: int = STEEP_FAST  # common/steep_decay.py: STEEP_OFF / STEEP_FAST / STEEP_EXACT
-    capture_incoming_carry: bool = False
     steep_scan_cosize: int = 0
     steep_last_cosize: int = 0
     steep_norm_cosize: int = 0
@@ -3492,6 +3472,7 @@ def build_cfg(
     has_composed: bool = False,
     level_plan: bool = False,
     level_group: int = 1,
+    single_wave: bool = False,
 ) -> Gdn2PrefillCfg:
     """Build the per-compile ``Gdn2PrefillCfg`` (io_dtype in {Float16, BFloat16});
     fills the derived TMEM column offsets and SMEM buffer cosizes.  ``tiles_per_head`` > 1 runs every gate head as
@@ -3518,6 +3499,7 @@ def build_cfg(
         tiles_per_head=tiles_per_head,
         level_plan=bool(level_plan),
         level_group=int(level_group) if level_plan else 1,
+        single_wave=bool(single_wave),
     )
     cfg.checkpoint_dtype = io_dtype if checkpoint_dtype is None else checkpoint_dtype
     cfg.checkpoint_after_block = bool(enable_checkpoints and checkpoint_after_block)

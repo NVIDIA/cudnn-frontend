@@ -310,11 +310,14 @@ class CompiledMamba2:
                 ("main_count", off_piece_table + table.main_count, "int32", (1,)),
                 ("summary_count", off_piece_table + table.summary_count, "int32", (1,)),
                 ("work_items_summary", layout.add(table.item_rows * WORK_ITEM_FIELDS * 4), "int32", (table.item_rows, WORK_ITEM_FIELDS)),
-                ("state_h", layout.add(self.num_pieces * HO * V * K * 4), "float32", (self.num_pieces, HO, V, K)),
             ]
+            state_shape = (self.num_pieces, HO, V, K)
+            off_state_h = layout.add(self.num_pieces * HO * V * K * 4)
+            regions.append(("state_h", off_state_h, "float32", state_shape))
             if not self.output_piece_states:
                 regions.append(("transition", layout.add(self.num_pieces * HO * 4), "float32", (self.num_pieces, HO)))
-                regions.append(("state_x", layout.add(self.num_pieces * HO * V * K * 4), "float32", (self.num_pieces, HO, V, K)))
+                # Each scalar-chain CTA loads its summary rows before replacing them with piece-entry states.
+                regions.append(("state_x", off_state_h, "float32", state_shape))
             # one 16-byte state vector per thread per slot: the chain prefetches every slot's vector before its walk
             self.chain_rows = 4 * CHAIN_THREADS // K
         else:

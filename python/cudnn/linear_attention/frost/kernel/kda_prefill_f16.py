@@ -1935,23 +1935,34 @@ def compute1_warp_group(
                     seed_row = batch_idx
                     if cutlass.const_expr(mSeedIndices is not None):
                         seed_row = cutlass.Int32(mSeedIndices[batch_idx])
+                    coalesced_seed = cfg.state_io_coalesced and cfg.state_table and mState_init.element_type == cutlass.Float32
                     if cutlass.const_expr(cfg.state_table):
-                        seed_vw = 16 // (mState_init.element_type.width // 8)
-                        seed_src = (mState_init.iterator + mState_init.layout((seed_row, head_o // cfg.state_head_divisor, value_dim + v_offset, 0))).raw_ptr()
-                        if cutlass.const_expr(mGuardedH is not None):
-                            heads = cutlass.Int64(mGuardWords.shape[1])
-                            pieces = cutlass.Int64(mGuardWords.shape[0])
-                            guard = mGuardWords.iterator.raw_ptr() + (pieces - 1) * heads * 16384 + pieces * heads * 4 * 3
-                            if (guard + head_o).load() == cutlass.Float32(1.0):
-                                if batch_idx > 0:
-                                    previous = batch_idx - cutlass.Int32(1)
-                                    seed_src = (mGuardedH.iterator + mGuardedH.layout((previous, head_o, value_dim + v_offset, 0))).raw_ptr()
-                                else:
-                                    seed_src = guard + ((heads + 3) // 4) * 4
-                    # Guarded heads can read a shared zero row or the previous H slot.
-                    coalesced_seed = cfg.state_io_coalesced and cfg.state_table and mState_init.element_type == cutlass.Float32 and mGuardedH is None
-                    if cutlass.const_expr(coalesced_seed):
-                        gState_init = mState_init[seed_row, head_o // cfg.state_head_divisor, None, None]
+                        if cutlass.const_expr(coalesced_seed):
+                            gState_init = mState_init[seed_row, head_o // cfg.state_head_divisor, None, None]
+                            if cutlass.const_expr(mGuardedH is not None):
+                                heads = cutlass.Int64(mGuardWords.shape[1])
+                                pieces = cutlass.Int64(mGuardWords.shape[0])
+                                guard = mGuardWords.iterator + (pieces - 1) * heads * 16384 + pieces * heads * 4 * 3
+                                seed_base = gState_init.iterator.toint()
+                                seed_stride = cutlass.Int64(gState_init.stride[0])
+                                if (guard.raw_ptr() + head_o).load() == cutlass.Float32(1.0):
+                                    if batch_idx > 0:
+                                        previous = batch_idx - cutlass.Int32(1)
+                                        seed_base = (mGuardedH.iterator + mGuardedH.layout((previous, head_o, 0, 0))).toint()
+                                        seed_stride = cutlass.Int64(mGuardedH.stride[2])
+                                    else:
+                                        # All state rows read the same zero row on the first piece.
+                                        seed_base = (guard + ((heads + 3) // 4) * 4).toint()
+                                        seed_stride = cutlass.Int64(0)
+                                gState_init = cute.make_tensor(
+                                    cute.make_ptr(cutlass.Float32, seed_base, cute.AddressSpace.gmem, assumed_align=16),
+                                    cute.make_layout((cfg.d_v, cfg.d_k), stride=(seed_stride, 1)),
+                                )
+                        else:
+                            seed_vw = 16 // (mState_init.element_type.width // 8)
+                            seed_src = (
+                                mState_init.iterator + mState_init.layout((seed_row, head_o // cfg.state_head_divisor, value_dim + v_offset, 0))
+                            ).raw_ptr()
                     if cutlass.const_expr(cfg.level_plan):
                         seed_dst = cutlass.Int32(mWorkItems[tile_idx, WORK_ITEM_FINAL_DST])
                         if cutlass.const_expr(mFinalIndices is not None):

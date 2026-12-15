@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
 
 """
 Chunked Gated Delta Net 2 (GDN-2) piece-chain prologue for SM100 / SM103 / SM107 (Cutlass primitives): the one launch that
@@ -31,11 +32,16 @@ import cutlass.experimental.primitives as nvvm
 from cudnn.frost.tile_dsl.barrier import wait_on_dependent_grids
 
 from ..common.piece_chain import CHAIN_MIN_PIECES, piece_table_body
-from ..common.split_k import ORDER_CAPACITY, ORDER_ELEMENTS, ORDER_THREADS, expanded_cu_seqlen, gen_interval_items, order_body
+from ..common.split_k import ORDER_CAPACITY, ORDER_ELEMENTS, ORDER_THREADS, expanded_cu_seqlen, gen_interval_items, order_body, single_wave_tables
 from . import gdn2_bprop_f16, gdn2_bprop_summary_f16, gdn2_prefill_f16, gdn2_recompute_f16, gdn2_summary_f16
 from cudnn.frost.pdl import graph_pdl_default
 
 USE_PDL = graph_pdl_default()
+SINGLE_WAVE_THREADS = (5 + 8) * 32  # The summary and prefill descriptor arrays each use one warp per array.
+
+
+def single_wave_fits(pieces, heads, num_sm):
+    return int(pieces) * int(heads) <= min(int(num_sm), SINGLE_WAVE_THREADS)
 
 
 @cute.kernel
@@ -107,6 +113,7 @@ def frost_gdn2_chain_prologue(
     tail_enable: Optional[cute.Tensor] = None,
     m_count: Optional[cute.Tensor] = None,
     summary_skip: cutlass.Constexpr[int] = 0,
+    single_wave: cutlass.Constexpr[bool] = False,
 ) -> None:
     if cutlass.const_expr(USE_PDL):
         wait_on_dependent_grids()
@@ -121,82 +128,78 @@ def frost_gdn2_chain_prologue(
     if cutlass.const_expr(tail_enable is not None):
         enabled = cutlass.Int32(tail_enable[0]) != cutlass.Int32(0)
     if enabled:
-        # ---- piece table -----------------------------------------------------------------
-        piece_table_body(
-            ORDER_THREADS,
-            pieces,
-            unit_chunks,
-            b_t,
-            1,
-            length_rule,
-            heads_out,
-            tidx,
-            num_seqs,
-            cu_seqlens,
-            cu_pieces,
-            main_rows,
-            summary_rows,
-            summary_skip,
-            CHAIN_MIN_PIECES if cutlass.const_expr(tail and length_rule) else 2,
-        )
-        if tidx == cutlass.Int32(0):
-            main_count[0] = cutlass.Int32(main_rows[num_seqs]) - first_head_lo * (cutlass.Int32(main_rows[1]) // n_heads_out)
-            summary_count[0] = cutlass.Int32(summary_rows[num_seqs]) - first_head_lo * (cutlass.Int32(summary_rows[1]) // n_heads_out)
-        nvvm.barrier_cta_sync()
-        if cutlass.const_expr(m_count is not None):
-            # ---- M item count ------------------------------------------------------------
-            sMiddle = cutlass.Array(cutlass.Int32, 1, space=cutlass.AddressSpace.smem, alignment=4)
-            if tidx == cutlass.Int32(0):
-                sMiddle[0] = cutlass.Int32(0)
-            nvvm.barrier_cta_sync()
-            middle_b = tidx
-            while middle_b < num_seqs:
-                if cutlass.Int32(main_rows[middle_b + 1]) - cutlass.Int32(main_rows[middle_b]) > cutlass.Int32(2) * n_heads_out:
-                    sMiddle[0] = cutlass.Int32(1)
-                middle_b = middle_b + cutlass.Int32(ORDER_THREADS)
-            nvvm.barrier_cta_sync()
-            if tidx == cutlass.Int32(0):
-                m_count[0] = cutlass.Int32(summary_count[0]) if sMiddle[0] != cutlass.Int32(0) else cutlass.Int32(0)
-            nvvm.barrier_cta_sync()
         n_pieces = cutlass.Int32(cu_pieces.shape[0]) - cutlass.Int32(1)
-        n_items = n_heads_out * n_pieces
-        if cutlass.const_expr(tail and seed_row_base is not None):
+        if cutlass.const_expr(single_wave):
+            single_wave_tables(
+                SINGLE_WAVE_THREADS,
+                pieces,
+                unit_chunks,
+                b_t,
+                n_heads_out,
+                tidx,
+                cu_seqlens,
+                cu_pieces,
+                main_rows,
+                summary_rows,
+                main_count,
+                summary_count,
+                work_items,
+                work_items_summary,
+                scheduler,
+            )
+        else:
+            # ---- piece table -----------------------------------------------------------------
+            piece_table_body(
+                ORDER_THREADS,
+                pieces,
+                unit_chunks,
+                b_t,
+                1,
+                length_rule,
+                heads_out,
+                tidx,
+                num_seqs,
+                cu_seqlens,
+                cu_pieces,
+                main_rows,
+                summary_rows,
+                summary_skip,
+                CHAIN_MIN_PIECES if cutlass.const_expr(tail and length_rule) else 2,
+            )
             if tidx == cutlass.Int32(0):
-                seed_rows = cutlass.Int32(0)
-                seed_b = cutlass.Int32(0)
-                while seed_b < batch_base:
-                    seed_len = expanded_cu_seqlen(1, cu_full, seed_b + 1) - expanded_cu_seqlen(1, cu_full, seed_b)
-                    seed_rows = seed_rows + (seed_len + seed_every_n - cutlass.Int32(1)) // seed_every_n
-                    seed_b = seed_b + cutlass.Int32(1)
-                seed_row_base[0] = seed_rows
-
-        # ---- work-item tables --------------------------------------------------------
-        sKey = cutlass.Array(cutlass.Int32, ORDER_CAPACITY, space=cutlass.AddressSpace.smem, alignment=16)
-        sIdx = cutlass.Array(cutlass.Int32, ORDER_CAPACITY, space=cutlass.AddressSpace.smem, alignment=16)
-        sSpread = cutlass.Array(cutlass.Int32, 2, space=cutlass.AddressSpace.smem, alignment=8)
-        order_body(
-            False,
-            b_t,
-            ORDER_THREADS,
-            ORDER_ELEMENTS,
-            tidx,
-            n_heads_out,
-            n_items,
-            cu_pieces,
-            None,
-            main_count,
-            work_items,
-            scheduler,
-            sKey,
-            sIdx,
-            sSpread,
-            num_ctas=num_ctas,
-            chain=True,
-            mRowBase=main_rows,
-            first_head_lo=head_floor,
-        )
-        if cutlass.const_expr(work_items_summary is not None):
+                main_count[0] = cutlass.Int32(main_rows[num_seqs]) - first_head_lo * (cutlass.Int32(main_rows[1]) // n_heads_out)
+                summary_count[0] = cutlass.Int32(summary_rows[num_seqs]) - first_head_lo * (cutlass.Int32(summary_rows[1]) // n_heads_out)
             nvvm.barrier_cta_sync()
+            if cutlass.const_expr(m_count is not None):
+                # ---- M item count ------------------------------------------------------------
+                sMiddle = cutlass.Array(cutlass.Int32, 1, space=cutlass.AddressSpace.smem, alignment=4)
+                if tidx == cutlass.Int32(0):
+                    sMiddle[0] = cutlass.Int32(0)
+                nvvm.barrier_cta_sync()
+                middle_b = tidx
+                while middle_b < num_seqs:
+                    if cutlass.Int32(main_rows[middle_b + 1]) - cutlass.Int32(main_rows[middle_b]) > cutlass.Int32(2) * n_heads_out:
+                        sMiddle[0] = cutlass.Int32(1)
+                    middle_b = middle_b + cutlass.Int32(ORDER_THREADS)
+                nvvm.barrier_cta_sync()
+                if tidx == cutlass.Int32(0):
+                    m_count[0] = cutlass.Int32(summary_count[0]) if sMiddle[0] != cutlass.Int32(0) else cutlass.Int32(0)
+                nvvm.barrier_cta_sync()
+            n_items = n_heads_out * n_pieces
+            if cutlass.const_expr(tail and seed_row_base is not None):
+                if tidx == cutlass.Int32(0):
+                    seed_rows = cutlass.Int32(0)
+                    seed_b = cutlass.Int32(0)
+                    while seed_b < batch_base:
+                        seed_len = expanded_cu_seqlen(1, cu_full, seed_b + 1) - expanded_cu_seqlen(1, cu_full, seed_b)
+                        seed_rows = seed_rows + (seed_len + seed_every_n - cutlass.Int32(1)) // seed_every_n
+                        seed_b = seed_b + cutlass.Int32(1)
+                    seed_row_base[0] = seed_rows
+
+            # ---- work-item tables --------------------------------------------------------
+            sKey = cutlass.Array(cutlass.Int32, ORDER_CAPACITY, space=cutlass.AddressSpace.smem, alignment=16)
+            sIdx = cutlass.Array(cutlass.Int32, ORDER_CAPACITY, space=cutlass.AddressSpace.smem, alignment=16)
+            sSpread = cutlass.Array(cutlass.Int32, 2, space=cutlass.AddressSpace.smem, alignment=8)
             order_body(
                 False,
                 b_t,
@@ -207,34 +210,57 @@ def frost_gdn2_chain_prologue(
                 n_items,
                 cu_pieces,
                 None,
-                summary_count,
-                work_items_summary,
-                None,
+                main_count,
+                work_items,
+                scheduler,
                 sKey,
                 sIdx,
                 sSpread,
                 num_ctas=num_ctas,
                 chain=True,
-                mRowBase=summary_rows,
-                mSlotRows=main_rows,
+                mRowBase=main_rows,
                 first_head_lo=head_floor,
-                first_slot=int(summary_skip < 0),
             )
-        if cutlass.const_expr(series_items is not None):
-            gen_interval_items(
-                b_t,
-                ORDER_THREADS,
-                tidx,
-                n_heads_out,
-                n_items,
-                series_span_chunks,
-                cu_pieces,
-                series_count,
-                series_items,
-                None,
-                first_head_lo=head_floor,
-                first_head_slots=cutlass.Int32(main_rows[1]) // n_heads_out if cutlass.const_expr(tail) else None,
-            )
+            if cutlass.const_expr(work_items_summary is not None):
+                nvvm.barrier_cta_sync()
+                order_body(
+                    False,
+                    b_t,
+                    ORDER_THREADS,
+                    ORDER_ELEMENTS,
+                    tidx,
+                    n_heads_out,
+                    n_items,
+                    cu_pieces,
+                    None,
+                    summary_count,
+                    work_items_summary,
+                    None,
+                    sKey,
+                    sIdx,
+                    sSpread,
+                    num_ctas=num_ctas,
+                    chain=True,
+                    mRowBase=summary_rows,
+                    mSlotRows=main_rows,
+                    first_head_lo=head_floor,
+                    first_slot=int(summary_skip < 0),
+                )
+            if cutlass.const_expr(series_items is not None):
+                gen_interval_items(
+                    b_t,
+                    ORDER_THREADS,
+                    tidx,
+                    n_heads_out,
+                    n_items,
+                    series_span_chunks,
+                    cu_pieces,
+                    series_count,
+                    series_items,
+                    None,
+                    first_head_lo=head_floor,
+                    first_head_slots=cutlass.Int32(main_rows[1]) // n_heads_out if cutlass.const_expr(tail) else None,
+                )
         # ---- descriptor arrays -------------------------------------------------------
         checkpoint_row_base = None
         if cutlass.const_expr(tail and checkpoints is not None):
@@ -312,7 +338,7 @@ def frost_gdn2_chain_prologue(
             )
         if cutlass.const_expr(prefill_words is not None):
             gdn2_prefill_f16.build_descs_body(
-                widx - cutlass.Int32(18),
+                widx - cutlass.Int32(5 if single_wave else 18),
                 base_q,
                 base_k,
                 base_v,
@@ -460,6 +486,7 @@ def chain_prologue(
     tail_enable=None,
     m_count=None,
     summary_skip: cutlass.Constexpr[int] = 0,
+    single_wave: cutlass.Constexpr[bool] = False,
 ) -> None:
     swizzle_128b = tma.TensorMapSwizzle.s128b
     head_floor = cutlass.Int32(0)
@@ -643,7 +670,8 @@ def chain_prologue(
         tail_enable,
         m_count,
         summary_skip,
-    ).launch(grid=(1, 1, 1), block=(ORDER_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL)
+        single_wave,
+    ).launch(grid=(1, 1, 1), block=(SINGLE_WAVE_THREADS if single_wave else ORDER_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL)
 
 
 frost_gdn2_chain_prologue.set_name_prefix("cudnn", remove_cutlass_symbol=False)

@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
 #
 # This kernel is derived from cuDNN, NVIDIA Corporation.
 #
@@ -1061,8 +1060,6 @@ def compute1_warp_group(
     sCumsumlog,
     sBeta,
     mState_init,
-    mCarryTransition,
-    mCarryPeaks,
     mComposed,
     mState_out,
     mSeedIndices,
@@ -1144,76 +1141,22 @@ def compute1_warp_group(
                     gState_init = mState_init[None, None, head_o, seed_row]
                 seed_state = cutlass.Boolean(True) if cutlass.const_expr(cfg.level_plan) else compute_start == 0
                 if seed_state:
-                    if cutlass.const_expr(mCarryTransition is not None):
-                        values = cutlass.Array(cutlass.Float32, cfg.d_v)
-                        if seed_row > 0:
-                            last_piece = seed_row - cutlass.Int32(1)
-                            bound = cutlass.Float32(0.0)
-                            piece = cutlass.Int32(0)
-                            while piece < last_piece:
-                                peak = cutlass.Uint32(0)
-                                for w in cutlass.range_constexpr(4):
-                                    peak = cutlass.max(peak, mCarryPeaks[piece, head_o, w].bitcast(cutlass.Uint32))
-                                decay = cute.math.exp2(mCarryTransition[piece, head_o], fastmath=True)
-                                bound, _ = ffma2(decay, decay, bound, bound, peak.bitcast(cutlass.Float32), peak.bitcast(cutlass.Float32))
-                                bound_bits = bound.bitcast(cutlass.Uint32)
-                                if bound_bits < cutlass.Uint32(0x7F800000):
-                                    bound = (bound_bits + cutlass.Uint32(1)).bitcast(cutlass.Float32)
-                                piece = piece + cutlass.Int32(1)
-                            last_decay = cute.math.exp2(mCarryTransition[last_piece, head_o], fastmath=True)
-                            failed = bound.bitcast(cutlass.Uint32) >= cutlass.Uint32(0x7F800000)
-                            for p in cutlass.range_constexpr(cfg.d_v // 2):
-                                v = 2 * p + v_offset
-                                h0 = mState_init[v, cg1_tidx, head_o, last_piece]
-                                h1 = mState_init[v + 1, cg1_tidx, head_o, last_piece]
-                                upper0, upper1 = ffma2(last_decay, last_decay, bound, bound, h0, h1)
-                                lower0, lower1 = ffma2(last_decay, last_decay, -bound, -bound, h0, h1)
-                                failed = failed or upper0.bitcast(cutlass.Uint32) != h0.bitcast(cutlass.Uint32)
-                                failed = failed or upper1.bitcast(cutlass.Uint32) != h1.bitcast(cutlass.Uint32)
-                                failed = failed or lower0.bitcast(cutlass.Uint32) != h0.bitcast(cutlass.Uint32)
-                                failed = failed or lower1.bitcast(cutlass.Uint32) != h1.bitcast(cutlass.Uint32)
-                                failed = failed or (h0.bitcast(cutlass.Uint32) & cutlass.Uint32(0x7FFFFFFF)) >= cutlass.Uint32(0x7F800000)
-                                failed = failed or (h1.bitcast(cutlass.Uint32) & cutlass.Uint32(0x7FFFFFFF)) >= cutlass.Uint32(0x7F800000)
-                                values[2 * p], values[2 * p + 1] = h0, h1
-                            if cute.arch.vote_ballot_sync(failed) != cutlass.Uint32(0):
-                                for i in cutlass.range_constexpr(cfg.d_v):
-                                    values[i] = cutlass.Float32(0.0)
-                                piece = cutlass.Int32(0)
-                                while piece < seed_row:
-                                    decay = cute.math.exp2(mCarryTransition[piece, head_o], fastmath=True)
-                                    for p in cutlass.range_constexpr(cfg.d_v // 2):
-                                        v = 2 * p + v_offset
-                                        h0 = mState_init[v, cg1_tidx, head_o, piece]
-                                        h1 = mState_init[v + 1, cg1_tidx, head_o, piece]
-                                        values[2 * p], values[2 * p + 1] = ffma2(decay, decay, values[2 * p], values[2 * p + 1], h0, h1)
-                                    piece = piece + cutlass.Int32(1)
-                        else:
-                            for i in cutlass.range_constexpr(cfg.d_v):
-                                values[i] = cutlass.Float32(0.0)
-                        for i in cutlass.range_constexpr(num_ldtms):
-                            words = tuple(values[i * ldtm_width + t] for t in range(ldtm_width))
-                            nvvm.tcgen05_st(
-                                "32x32b",
-                                nvvm.make_tmem_ptr(row_lo_addr + tmem_state_col + i * ldtm_width, cutlass.Float32),
-                                cutlass.Vector.from_elements(words, cutlass.Float32),
-                            )
-                    else:
-                        for i in cutlass.range_constexpr(num_ldtms):
-                            words = []
-                            for t in cutlass.range_constexpr(ldtm_width):
-                                if cutlass.const_expr(cfg.state_table):
-                                    value = gState_init[i * ldtm_width + t + v_offset, cg1_tidx].to(cfg.acc_dtype)
-                                else:
-                                    value = cutlass.Float32(0.0)
-                                if cutlass.const_expr(cfg.has_composed):
-                                    composed_value = gComposed[i * ldtm_width + t + v_offset, cg1_tidx].to(cfg.acc_dtype)
-                                    value = composed_value if is_boundary else value
-                                words.append(value)
-                            nvvm.tcgen05_st(
-                                "32x32b",
-                                nvvm.make_tmem_ptr(row_lo_addr + tmem_state_col + i * ldtm_width, cutlass.Float32),
-                                cutlass.Vector.from_elements(tuple(words), cutlass.Float32),
-                            )
+                    for i in cutlass.range_constexpr(num_ldtms):
+                        words = []
+                        for t in cutlass.range_constexpr(ldtm_width):
+                            if cutlass.const_expr(cfg.state_table):
+                                value = gState_init[i * ldtm_width + t + v_offset, cg1_tidx].to(cfg.acc_dtype)
+                            else:
+                                value = cutlass.Float32(0.0)
+                            if cutlass.const_expr(cfg.has_composed):
+                                composed_value = gComposed[i * ldtm_width + t + v_offset, cg1_tidx].to(cfg.acc_dtype)
+                                value = composed_value if is_boundary else value
+                            words.append(value)
+                        nvvm.tcgen05_st(
+                            "32x32b",
+                            nvvm.make_tmem_ptr(row_lo_addr + tmem_state_col + i * ldtm_width, cutlass.Float32),
+                            cutlass.Vector.from_elements(tuple(words), cutlass.Float32),
+                        )
                     nvvm.tcgen05_wait("store")
                 else:
                     for i in cutlass.range_constexpr(num_ldtms):
@@ -1658,8 +1601,6 @@ def frost_mamba2_prefill(
     mD: Optional[cute.Tensor],
     cu_seqlens: cute.Tensor,
     mState_init: Optional[cute.Tensor],
-    mCarryTransition: Optional[cute.Tensor],
-    mCarryPeaks: Optional[cute.Tensor],
     mComposed: Optional[cute.Tensor],
     mState_out: Optional[cute.Tensor],
     mSeedIndices: Optional[cute.Tensor],
@@ -1913,8 +1854,6 @@ def frost_mamba2_prefill(
             sCumsumlog=sCumsumlog,
             sBeta=sBeta,
             mState_init=mState_init,
-            mCarryTransition=mCarryTransition,
-            mCarryPeaks=mCarryPeaks,
             mComposed=mComposed,
             mState_out=mState_out,
             mSeedIndices=mSeedIndices,
@@ -2578,8 +2517,6 @@ def host(
     tensormap_workspace: cute.Tensor,
     stream: cuda.CUstream,
     level_order: Optional[cute.Tensor] = None,
-    carry_transition: Optional[cute.Tensor] = None,
-    carry_peaks: Optional[cute.Tensor] = None,
 ):
     batch_size = cu_seqlens.shape[0] - 1
     heads_out = cutlass.Int32(gate.shape[1])
@@ -2658,8 +2595,6 @@ def host(
         d,
         cu_seqlens,
         state_in,
-        carry_transition,
-        carry_peaks,
         composed,
         state_out,
         seed_indices,

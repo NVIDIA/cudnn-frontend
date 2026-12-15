@@ -29,13 +29,14 @@ import cutlass.experimental.primitives as nvvm
 
 from cudnn.frost.tile_dsl.barrier import wait_on_dependent_grids
 
-from ..common.piece_chain import CHAIN_MIN_PIECES, chunks_per_slot, piece_span, piece_table_body
+from ..common.piece_chain import CHAIN_MIN_PIECES, piece_table_body
 from ..common.gate_bwd import exit_base_table_body, exit_slot_table_body
-from ..common.split_k import ORDER_CAPACITY, ORDER_ELEMENTS, ORDER_THREADS, expanded_cu_seqlen, order_body, write_item
+from ..common.split_k import ORDER_CAPACITY, ORDER_ELEMENTS, ORDER_THREADS, expanded_cu_seqlen, order_body, single_wave_tables
 from . import mamba2_bprop_f16, mamba2_prefill_f16
 from cudnn.frost.pdl import graph_pdl_default
 
 USE_PDL = graph_pdl_default()
+SINGLE_WAVE_THREADS = 256
 
 
 @cute.kernel
@@ -107,38 +108,23 @@ def frost_mamba2_chain_prologue(
         enabled = cutlass.Int32(tail_enable[0]) != cutlass.Int32(0)
     if enabled:
         if cutlass.const_expr(short_single_sequence):
-            # One sequence, with at least one CTA per head and piece.
-            seq_start = cutlass.Int32(cu_seqlens[0])
-            seq_end = cutlass.Int32(cu_seqlens[1])
-            length = seq_end - seq_start
-            total_chunks = cute.ceil_div(length, b_t)
-            span_chunks = chunks_per_slot(unit_chunks, total_chunks, pieces)
-            span, last = piece_span(pieces, unit_chunks, b_t, 1, length_rule, length, span_chunks)
-            main_size = (last + cutlass.Int32(1)) * n_heads_out
-            summary_size = last * n_heads_out
-            if tidx == 0:
-                main_count[0] = main_size
-                summary_count[0] = summary_size
-                main_rows[0] = cutlass.Int32(0)
-                main_rows[1] = main_size
-                summary_rows[0] = cutlass.Int32(0)
-                summary_rows[1] = summary_size
-            if tidx < scheduler.shape[0]:
-                scheduler[tidx] = cutlass.Int32(0)
-            index = tidx
-            while index < cu_pieces.shape[0]:
-                offset = cutlass.Int64(index) * span
-                cu_pieces[index] = seq_start + cutlass.min(offset, cutlass.Int64(length)).to(cutlass.Int32)
-                index = index + cutlass.Int32(256)
-            nvvm.barrier_cta_sync()
-            index = tidx
-            while index < main_size:
-                write_item(False, b_t, n_heads_out, cu_pieces, None, work_items, index, index, chain=True, mRowBase=main_rows)
-                if index < summary_size:
-                    write_item(
-                        False, b_t, n_heads_out, cu_pieces, None, work_items_summary, index, index, chain=True, mRowBase=summary_rows, mSlotRows=main_rows
-                    )
-                index = index + cutlass.Int32(256)
+            single_wave_tables(
+                SINGLE_WAVE_THREADS,
+                pieces,
+                unit_chunks,
+                b_t,
+                n_heads_out,
+                tidx,
+                cu_seqlens,
+                cu_pieces,
+                main_rows,
+                summary_rows,
+                main_count,
+                summary_count,
+                work_items,
+                work_items_summary,
+                scheduler,
+            )
             n_pieces = cutlass.Int32(cu_pieces.shape[0]) - cutlass.Int32(1)
         else:
             # ---- piece table -----------------------------------------------------------------
@@ -466,7 +452,7 @@ def chain_prologue(
         seed_row_base,
         tail_enable,
         short_single_sequence,
-    ).launch(grid=(1, 1, 1), block=(256 if short_single_sequence else ORDER_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL)
+    ).launch(grid=(1, 1, 1), block=(SINGLE_WAVE_THREADS if short_single_sequence else ORDER_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL)
 
 
 frost_mamba2_chain_prologue.set_name_prefix("cudnn", remove_cutlass_symbol=False)

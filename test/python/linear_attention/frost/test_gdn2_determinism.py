@@ -7,22 +7,22 @@ import torch
 
 from determinism_utils import assert_bitwise, snapshot
 from linear_attention.determinism import LinearAttentionDeterminism, sequences
-from linear_attention.test_la import FWD_TOL, LEAF_NAMES, assert_rms_close
+from linear_attention.test_la import LEAF_NAMES
 
 
 class TestGDN2(LinearAttentionDeterminism):
     variant = "gdn2"
 
     @pytest.mark.L0
-    @pytest.mark.parametrize("length", (2048, 8192), ids=("bf16_2048", "bf16_8192"))
-    def test_exact_overlap_replays_with_changed_inputs(self, length, monkeypatch):
-        from cudnn.linear_attention.frost.kernel import gdn2_overlap_guard as guard
+    @pytest.mark.parametrize(("length", "heads"), ((2048, 16), (2048, 17), (8192, 16)), ids=("bf16_2048_h16", "bf16_2048_h17", "bf16_8192_h16"))
+    def test_one_wave_piece_chain_replays_with_changed_inputs(self, length, heads, monkeypatch):
+        from cudnn.linear_attention.frost.kernel import gdn2_chain_forward_f16 as chain, gdn2_chain_prologue_f16 as prologue
         from cudnn.linear_attention.ops.common import execute_graph, make_execution_resources, select_plan, torch_dtype_to_cudnn
         from cudnn.linear_attention.ops.gdn2 import build_fprop_graph
 
-        if torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count < guard.OVERLAP_ROWS:
-            pytest.skip("the overlap schedule requires one SM per work item")
-        heads, width = guard.HEADS, guard.STATE_WIDTH
+        if torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count < 144:
+            pytest.skip("these prefill shapes need a 144-item wave to select the piece chain")
+        width, chunk = 128, 16
         (sample,) = sequences(self.variant, (length,), heads=heads, key_dim=width, value_dim=width)
         inputs = {name: sample[name] for name in LEAF_NAMES[self.variant]}
         gate = inputs["g"]
@@ -31,7 +31,7 @@ class TestGDN2(LinearAttentionDeterminism):
         inputs["cu"] = cu
         io_dtype = torch_dtype_to_cudnn(inputs["q"].dtype)
 
-        def build_forward(*, batch_invariant=False):
+        def build_forward():
             graph, ports = build_fprop_graph(
                 total=length,
                 N=1,
@@ -48,7 +48,7 @@ class TestGDN2(LinearAttentionDeterminism):
                 scale=width**-0.5,
                 output_final_state=False,
                 use_qk_l2norm=True,
-                batch_invariant=batch_invariant,
+                batch_invariant=False,
                 safe_gate=True,
                 gate_lower_bound=-5.0,
                 checkpoint=0,
@@ -64,46 +64,47 @@ class TestGDN2(LinearAttentionDeterminism):
             def launch():
                 execute_graph(graph, bindings, workspace, handle)
 
-            plan = graph._compiled_plans[graph._plan_index].compiled
-            return launch, output, workspace, plan
+            assert graph._compiled_plans[graph._plan_index].compiled.chain
+            return launch, output
 
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            forward, captured, workspace, plan = build_forward()
-            assert plan.overlap_tokens == length
-            # Build a stock plan with the same graph attributes and tensor bindings.
-            with monkeypatch.context() as patch:
-                patch.setattr(guard, "OVERLAP_ROWS", plan.num_sm + 1)
-                stock, stock_output, _, stock_plan = build_forward()
-            assert stock_plan.chain and stock_plan.overlap_tokens == 0
-            full_history, history_output, _, _ = build_forward(batch_invariant=True)
+        specializations = []
+        compile_cached = chain.compile_cached
 
-            counters = {
-                name: workspace[offset : offset + 4].view(torch.int32)
-                for name, offset, _, _ in plan.workspace_regions
-                if name in ("overlap_work_count", "overlap_retry", "main_count")
-            }
-            unchanged = snapshot({name: tensor for name, tensor in inputs.items() if name not in ("g", "cu")})
+        def record_compile(host, *args, **kwargs):
+            if host is chain.chain_forward_host:
+                specializations.append(kwargs["single_wave"])
+            return compile_cached(host, *args, **kwargs)
+
+        with torch.cuda.stream(stream), monkeypatch.context() as patch:
+            patch.setattr(chain, "chain_forward_cache", {})
+            patch.setattr(chain, "compile_cached", record_compile)
+            forward, captured = build_forward()
             forward()
+            # Keep the same plan selection and compile the generic piece table.
+            stock, stock_output = build_forward()
+            patch.setattr(prologue, "SINGLE_WAVE_THREADS", 0)
             stock()
-            full_history()
+            unchanged = snapshot({name: tensor for name, tensor in inputs.items() if name not in ("g", "cu")})
+        assert specializations == [True, False]
         stream.synchronize()
         graph = torch.cuda.CUDAGraph()
         variants = (
-            ("strong", 0, length, guard.OVERLAP_ROWS, 0),
-            ("weak", 0, length, 0, 1),
-            ("mixed", 0, length, 0, 1),
-            ("unsampled", 0, length, guard.OVERLAP_ROWS, 1),
-            ("short", 0, length - guard.BT, 0, 1),
-            ("shifted", guard.BT, length - guard.BT, 0, 1),
-            ("restored", 0, length, guard.OVERLAP_ROWS, 0),
+            ("strong", 0, length),
+            ("weak", 0, length),
+            ("mixed", 0, length),
+            ("unsampled", 0, length),
+            ("short", 0, length - chunk),
+            ("shifted", chunk, length - chunk),
+            ("empty", chunk, chunk),
+            ("restored", 0, length),
         )
         try:
             with torch.cuda.graph(graph, stream=stream):
                 forward()
             first = None
-            for draw, start, end, overlap_count, retry in variants:
+            for draw, start, end in variants:
                 with torch.cuda.stream(stream):
                     cu.copy_(torch.tensor((start, end), dtype=cu.dtype, device=cu.device))
                     gate.fill_(-2.0)
@@ -115,23 +116,11 @@ class TestGDN2(LinearAttentionDeterminism):
                         gate[:: length // 8, :, :4].zero_()
                     live_inputs = snapshot({"g": gate, "cu": cu})
                     captured.fill_(2.0)
-                    for word in counters.values():
-                        word.fill_(-1)
+                    stock_output.fill_(2.0)
                     graph.replay()
                     stock()
-                    if not retry:
-                        full_history()
                 stream.synchronize()
-                assert counters["overlap_work_count"].item() == overlap_count, draw
-                assert counters["overlap_retry"].item() == retry, draw
-                main_count = counters["main_count"].item()
-                if retry:
-                    assert main_count > 0, draw
-                    assert_bitwise({"out": captured[start:end]}, {"out": stock_output[start:end]}, draw)
-                else:
-                    assert main_count == 0, draw
-                    assert_bitwise({"out": captured[start:end]}, {"out": history_output[start:end]}, draw)
-                    assert_rms_close(draw, captured[start:end], stock_output[start:end], FWD_TOL[captured.dtype])
+                assert_bitwise(snapshot({"out": captured}), {"out": stock_output}, draw)
                 assert bool((captured[:start] == 2.0).all() & (captured[end:] == 2.0).all()), draw
                 assert_bitwise({"g": gate, "cu": cu}, live_inputs, draw)
                 if draw == "strong":

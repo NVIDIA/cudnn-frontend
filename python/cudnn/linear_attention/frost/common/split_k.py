@@ -85,6 +85,7 @@ from cudnn.frost.tile_dsl.handover import acquired_zero, poll_then_acquire, rele
 from cudnn.frost.tile_dsl.pointwise import opaque_f32_zero, softplus
 
 from .host import get_dtype
+from .piece_chain import chunks_per_slot, piece_span
 from .thd import SEQ_PLAN_STORE
 from .tail import gate_body
 from cudnn.frost.device import current_device
@@ -1076,6 +1077,56 @@ def write_piece_item(mWorkItems, dst, slot, head_idx, row_start, row_end, num_ch
     mWorkItems[dst, 7] = row_end
     mWorkItems[dst, WORK_ITEM_FINAL_DST] = final_dst
     mWorkItems[dst, WORK_ITEM_DSTATE_DST] = dstate_dst
+
+
+@cute.jit
+def single_wave_tables(
+    n_threads: cutlass.Constexpr[int],
+    pieces,
+    unit_chunks: cutlass.Constexpr[int],
+    b_t: cutlass.Constexpr[int],
+    heads,
+    tidx,
+    offsets,
+    cuts,
+    main_rows,
+    summary_rows,
+    main_count,
+    summary_count,
+    work_items,
+    work_items_summary,
+    scheduler,
+):
+    """Write a single sequence's two one-wave tables without sorting."""
+    start = cutlass.Int32(offsets[0])
+    length = cutlass.Int32(offsets[1]) - start
+    chunks = cute.ceil_div(length, b_t)
+    span_chunks = chunks_per_slot(unit_chunks, chunks, pieces)
+    span_tokens, last = piece_span(pieces, unit_chunks, b_t, 1, False, length, span_chunks)
+    for i in cutlass.range(tidx, cuts.shape[0], n_threads, unroll=1):
+        cuts[i] = start + cutlass.min(cutlass.Int64(i) * span_tokens, cutlass.Int64(length)).to(cutlass.Int32)
+    if tidx == 0:
+        main_rows[0] = cutlass.Int32(0)
+        main_rows[1] = (last + 1) * heads
+        summary_rows[0] = cutlass.Int32(0)
+        summary_rows[1] = last * heads
+        main_count[0] = (last + 1) * heads
+        summary_count[0] = last * heads
+    for i in cutlass.range(tidx, scheduler.shape[0], n_threads, unroll=1):
+        scheduler[i] = cutlass.Int32(0)
+    if tidx < (last + 1) * heads:
+        slot = tidx // heads
+        head = tidx % heads
+        row_start = start + cutlass.min(cutlass.Int64(slot) * span_tokens, cutlass.Int64(length)).to(cutlass.Int32)
+        row_end = start + cutlass.min(cutlass.Int64(slot + 1) * span_tokens, cutlass.Int64(length)).to(cutlass.Int32)
+        row_chunks = cute.ceil_div(row_end - row_start, b_t)
+        first = cutlass.Int32(0) if slot == 0 else cutlass.Int32(-1)
+        final = cutlass.Int32(0) if slot == last else cutlass.Int32(-1)
+        write_piece_item(work_items, tidx, slot, head, row_start, row_end, row_chunks, final, first)
+        if slot < last:
+            final = cutlass.Int32(0) if slot == last - 1 else cutlass.Int32(-1)
+            write_piece_item(work_items_summary, tidx, slot, head, row_start, row_end, row_chunks, final, first)
+    nvvm.barrier_cta_sync()
 
 
 @cute.jit

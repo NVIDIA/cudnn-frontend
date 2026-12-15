@@ -5,9 +5,11 @@
 """Measure public FROST linear attention with one operation per CUDA Graph replay."""
 
 import argparse
+from dataclasses import dataclass
 import hashlib
 import importlib.metadata
 import json
+import math
 import statistics
 
 import torch
@@ -21,6 +23,58 @@ CASES = (
     "kda-4095-mixed",
     *(f"gdn2-{length}-{gate}" for length in (2048, 8192) for gate in GATE_MODES),
 )
+
+
+@dataclass(frozen=True)
+class DeltaCase:
+    tokens: int
+    heads: int
+    gate: str
+    dtype: torch.dtype = torch.bfloat16
+    seeded: bool = False
+
+
+@dataclass(frozen=True)
+class MambaCase:
+    batch: int
+    tokens: int
+    heads: int
+    groups: int
+    dt: float
+    backward: bool = False
+    context: bool = False
+    dtype: torch.dtype = torch.bfloat16
+
+
+KDA_CASES = {
+    **{f"kda-{tokens}-{gate}": DeltaCase(tokens, 12, gate) for tokens in (2048, 4095, 8192) for gate in ("strong", "weak", "mixed")},
+    **{f"kda-{tokens}-{gate}-h24": DeltaCase(tokens, 24, gate) for tokens in (2516, 2517) for gate in ("strong", "weak", "mixed")},
+    "kda-2048-strong-h24-seeded": DeltaCase(2048, 24, "strong", seeded=True),
+    "kda-2048-strong-h24-fp16-seeded": DeltaCase(2048, 24, "strong", dtype=torch.float16, seeded=True),
+}
+GDN2_CASES = {
+    **{f"gdn2-{tokens}-{gate}": DeltaCase(tokens, 16, gate) for tokens in (2048, 8192) for gate in GATE_MODES},
+    **{f"gdn2-{tokens}-{gate}": DeltaCase(tokens, 16, gate) for tokens in (2047, 2049, 8191, 8193) for gate in ("strong", "unsampled")},
+    **{f"gdn2-{tokens}-strong-h{heads}": DeltaCase(tokens, heads, "strong") for tokens in (2048, 8192) for heads in (15, 17)},
+    **{f"gdn2-{tokens}-strong-fp16": DeltaCase(tokens, 16, "strong", dtype=torch.float16) for tokens in (2048, 8192)},
+    **{f"gdn2-{tokens}-strong-seeded": DeltaCase(tokens, 16, "strong", seeded=True) for tokens in (2048, 8192)},
+    "gdn2-2048-strong-h24-seeded": DeltaCase(2048, 24, "strong", seeded=True),
+    "gdn2-2048-strong-h24-fp16-seeded": DeltaCase(2048, 24, "strong", dtype=torch.float16, seeded=True),
+}
+MAMBA_CASES = {
+    "mamba2-forward": MambaCase(1, 8192, 16, 2, 2.0),
+    "mamba2-backward": MambaCase(4, 2048, 64, 8, -1.0, backward=True),
+    "mamba2-forward-weak": MambaCase(1, 8192, 16, 2, -8.0),
+    "mamba2-forward-context": MambaCase(1, 8192, 16, 2, 2.0, context=True),
+    "mamba2-forward-context-weak": MambaCase(1, 8192, 16, 2, -8.0, context=True),
+    "mamba2-forward-long-low-heads": MambaCase(1, 16384, 8, 2, 2.0),
+    "mamba2-forward-long-low-heads-weak": MambaCase(1, 16384, 8, 2, -8.0),
+    "mamba2-forward-long-low-heads-context": MambaCase(1, 16384, 8, 2, 2.0, context=True),
+    "mamba2-backward-partial": MambaCase(4, 2047, 64, 8, -1.0, backward=True),
+    "mamba2-backward-fp16": MambaCase(4, 2048, 64, 8, -1.0, backward=True, dtype=torch.float16),
+}
+RISK_CASES = tuple(case for case in (*MAMBA_CASES, *KDA_CASES, *GDN2_CASES) if case not in CASES)
+ALL_CASES = (*CASES, *RISK_CASES)
 
 
 def tensor_records(tensors, *, require_finite=False):
@@ -62,57 +116,71 @@ def measure(run, warmup, samples):
             outputs = tensor_records(captured, require_finite=True)
             if outputs != tensor_records(eager, require_finite=True):
                 raise ValueError("captured outputs differ from eager output bytes")
-        return {"warmup_replays": warmup, "sample_count": samples, "median_us": statistics.median(elapsed), "samples_us": elapsed, "outputs": outputs}
+        return {
+            "warmup_replays": warmup,
+            "sample_count": samples,
+            "median_us": statistics.median(elapsed),
+            "p95_us": sorted(elapsed)[math.ceil(0.95 * samples) - 1],
+            "samples_us": elapsed,
+            "outputs": outputs,
+        }
     finally:
         stream.synchronize()
         graph.reset()
 
 
-def case_inputs(case):
-    generator = torch.Generator().manual_seed(SEED)
+def case_inputs(case, seed=SEED):
+    generator = torch.Generator().manual_seed(seed)
 
-    def normal(shape, scale):
-        return (torch.randn(shape, generator=generator, dtype=torch.float32) * scale).to(torch.bfloat16).cuda()
+    def normal(shape, scale, dtype=torch.bfloat16):
+        return (torch.randn(shape, generator=generator, dtype=torch.float32) * scale).to(dtype).cuda()
 
     def offsets(batch, length):
         return (torch.arange(batch + 1, dtype=torch.int32) * length).cuda()
 
-    if case.startswith("kda-"):
+    if case in KDA_CASES:
         from cudnn.linear_attention.ops import kimi_delta_attention
 
-        _, length, gate_mode = case.split("-")
-        length = int(length)
-        shape = (length, 12, 128)
-        q, k, v = [normal(shape, 1.0) for _ in range(3)]
-        g = torch.randn(shape, generator=generator, dtype=torch.float32).to(torch.bfloat16)
-        if gate_mode == "mixed":
+        cfg = KDA_CASES[case]
+        shape = (cfg.tokens, cfg.heads, 128)
+        q, k, v = [normal(shape, 1.0, cfg.dtype) for _ in range(3)]
+        g = torch.randn(shape, generator=generator, dtype=torch.float32).to(cfg.dtype)
+        if cfg.gate == "mixed":
             g[:, ::2].fill_(-12.0)
+        if cfg.gate == "weak":
+            g.fill_(-12.0)
         beta = torch.rand(shape[:2], generator=generator, dtype=torch.float32).cuda()
-        inputs = dict(q=q, k=k, v=v, g=g.cuda(), beta=beta, cu_seqlens=offsets(1, length))
+        inputs = dict(q=q, k=k, v=v, g=g.cuda(), beta=beta, cu_seqlens=offsets(1, cfg.tokens))
+        if cfg.seeded:
+            inputs["initial_state"] = normal((1, cfg.heads, 128, 128), 0.05, torch.float32)
 
         def run():
-            output, final_state = kimi_delta_attention(**inputs, use_qk_l2norm_in_kernel=True, safe_gate=True, gate_lower_bound=-5.0, plan_name="kda_frost")
+            output, final_state = kimi_delta_attention(
+                **inputs, output_final_state=cfg.seeded, use_qk_l2norm_in_kernel=True, safe_gate=True, gate_lower_bound=-5.0, plan_name="kda_frost"
+            )
             return dict(output=output, final_state=final_state)
 
         return inputs, run
 
-    if case.startswith("gdn2-"):
+    if case in GDN2_CASES:
         from cudnn.linear_attention.ops import gated_delta_net_v2
 
-        _, length, gate_mode = case.split("-")
-        length = int(length)
-        shape = (length, 16, 128)
-        q, k, v, beta = [normal(shape, 1.0) for _ in range(4)]
-        w = torch.rand(shape, generator=generator).to(torch.bfloat16).cuda()
-        g = torch.full(shape, -2.0 if gate_mode == "strong" else -8.0, dtype=torch.float32)
-        if gate_mode == "unsampled":
-            # The admission hint samples these entries. The rest of the gate retains the weak decay.
-            g[:: length // 8, :, :4].zero_()
-        inputs = dict(q=q, k=k, v=v, g=g.cuda(), beta=beta, w=w, cu_seqlens=offsets(1, length))
+        cfg = GDN2_CASES[case]
+        shape = (cfg.tokens, cfg.heads, 128)
+        q, k, v, beta = [normal(shape, 1.0, cfg.dtype) for _ in range(4)]
+        w = torch.rand(shape, generator=generator).to(cfg.dtype).cuda()
+        g = torch.full(shape, -2.0 if cfg.gate == "strong" else -8.0, dtype=torch.float32)
+        if cfg.gate == "unsampled":
+            # Keep most gates weak while the overlap hint's sampled entries are strong.
+            g[:: cfg.tokens // 8, :, :4].zero_()
+        inputs = dict(q=q, k=k, v=v, g=g.cuda(), beta=beta, w=w, cu_seqlens=offsets(1, cfg.tokens))
+        if cfg.seeded:
+            inputs["initial_state"] = normal((1, cfg.heads, 128, 128), 0.05, torch.float32)
 
         def run():
             output, final_state = gated_delta_net_v2(
                 **inputs,
+                output_final_state=cfg.seeded,
                 use_qk_l2norm_in_kernel=True,
                 use_beta_sigmoid_in_kernel=True,
                 safe_gate=True,
@@ -125,22 +193,23 @@ def case_inputs(case):
 
     from cudnn.linear_attention.ops import mamba2
 
-    forward = case == "mamba2-forward"
-    batch, length, heads, groups = (1, 8192, 16, 2) if forward else (4, 2048, 64, 8)
-    total = batch * length
-    x = normal((total, heads, 64), 0.125)
-    b, c = [normal((total, groups, 128), 0.125) for _ in range(2)]
-    dt = torch.full((total, heads), 2.0 if forward else -1.0, dtype=torch.float32, device="cuda")
-    a = torch.full((heads,), -1.0 if forward else -0.75, dtype=torch.float32, device="cuda")
-    inputs = dict(x=x, dt=dt, A=a, B=b, C=c, cu_seqlens=offsets(batch, length))
-    if forward:
+    cfg = MAMBA_CASES[case]
+    total = cfg.batch * cfg.tokens
+    x = normal((total, cfg.heads, 64), 0.125, cfg.dtype)
+    b, c = [normal((total, cfg.groups, 128), 0.125, cfg.dtype) for _ in range(2)]
+    dt = torch.full((total, cfg.heads), cfg.dt, dtype=torch.float32, device="cuda")
+    a = torch.full((cfg.heads,), -0.75 if cfg.backward else -1.0, dtype=torch.float32, device="cuda")
+    inputs = dict(x=x, dt=dt, A=a, B=b, C=c, cu_seqlens=offsets(cfg.batch, cfg.tokens))
+    if not cfg.backward:
 
         def run():
-            y, final_state = mamba2(**inputs, plan_name="mamba2_frost")
+            y, final_state, *context = mamba2(**inputs, output_context=cfg.context, plan_name="mamba2_frost")
+            if cfg.context and not context[0].numel():
+                raise ValueError("Mamba-2 did not produce the requested context")
             return dict(y=y, final_state=final_state)
 
     else:
-        inputs["dy"] = normal(x.shape, 0.125)
+        inputs["dy"] = normal(x.shape, 0.125, cfg.dtype)
 
         def run():
             outputs = torch.ops.cudnn.mamba2_bwd(**inputs, plan_name="mamba2_frost")
@@ -152,19 +221,26 @@ def case_inputs(case):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=CASES, action="append", help="select one or more cases, defaults to all")
+    parser.add_argument("--case", choices=ALL_CASES, action="append", help="select one or more named cases")
+    parser.add_argument("--matrix", choices=("baseline", "risk", "all"), default="baseline", help="select a suite when --case is omitted")
+    parser.add_argument("--list-cases", action="store_true", help="list cases in the selected suite and exit")
+    parser.add_argument("--seed", type=int, default=SEED, help="seed for all input generators")
     parser.add_argument("--warmup", type=int, default=5, help="untimed graph replays per case")
     parser.add_argument("--samples", type=int, default=20, help="timed graph replays per case")
     args = parser.parse_args()
     if args.warmup < 0 or args.samples < 1:
         parser.error("warmup must be nonnegative and samples must be positive")
+    cases = args.case or {"baseline": CASES, "risk": RISK_CASES, "all": ALL_CASES}[args.matrix]
+    if args.list_cases:
+        print(*cases, sep="\n")
+        return
 
     import cudnn
 
     device = torch.cuda.get_device_properties(torch.cuda.current_device())
     metadata = {
         "instrument": "CUDA Graph events, one replay per sample",
-        "seed": SEED,
+        "seed": args.seed,
         "cudnn_python": cudnn.__file__,
         "cudnn_backend": cudnn.backend_version(),
         "torch": torch.__version__,
@@ -176,8 +252,8 @@ def main():
         "sm_count": device.multi_processor_count,
     }
     print(json.dumps(metadata, sort_keys=True), flush=True)
-    for case in args.case or CASES:
-        inputs, run = case_inputs(case)
+    for case in cases:
+        inputs, run = case_inputs(case, args.seed)
         before = tensor_records(inputs)
         result = measure(run, args.warmup, args.samples)
         if tensor_records(inputs) != before:

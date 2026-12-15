@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Optimized with ADAPT (https://gitlab-master.nvidia.com/gkwasniewski/adapt)
 
 """Coalesced state I/O between global memory and tensor memory through a per-warp shared-memory scratch, shared by the
 FROST linear-attention kernels whose state lives in tensor memory with one lane per state row (the form of the chunked GDN
@@ -141,17 +142,29 @@ def coalesced_state_from_tmem(
     elem_bytes: cutlass.Constexpr[int],
     dtype,
     free_bars=None,
+    track_maximum: cutlass.Constexpr[bool] = False,
+    track_minimum: cutlass.Constexpr[bool] = False,
 ):
     """One tcgen05.ld per round of ``round_cols`` columns, converted to ``dtype``, then through the warp's scratch into
     the coalesced order and out: per exchange every lane puts its row's pieces and takes the piece of each of its global
     stores (``scratch_put``, ``scratch_take``: the warp synchronises behind either), 32 // P rows x 16 P bytes per store
     instruction to ``gmem_rows[g]`` at column ``gmem_col`` of the exchange.  ``free_bars``, where the seed copy takes the
     fp32 state region over inside this store: every lane arrives ``mb_state_free`` behind the last round's tcgen05.ld
-    (complete: tcgen05.wait::ld) and the stores of its first words."""
+    (complete: tcgen05.wait::ld) and the stores of its first words. The optional extrema return each lane's minimum and
+    maximum magnitudes in the original FP32 words, with signs removed so unsigned comparisons preserve magnitude order."""
     cols = cutlass.const_expr(STATE_XFER_COLS[elem_bytes])
     piece_elems = cutlass.const_expr(STATE_XFER_PIECE_BYTES // elem_bytes)
+    minimum = cutlass.Uint32(0x7F800000)
+    maximum = cutlass.Uint32(0)
     for i in cutlass.range_constexpr(num_rounds):
         state_vec = nvvm.tcgen05_ld("32x32b", nvvm.make_tmem_ptr(tmem_state_addr + i * round_cols, cutlass.Float32), num=32)
+        if cutlass.const_expr(track_maximum or track_minimum):
+            for col in cutlass.range_constexpr(round_cols):
+                magnitude = state_vec[col].bitcast(cutlass.Uint32) & cutlass.Uint32(0x7FFFFFFF)
+                if cutlass.const_expr(track_minimum):
+                    minimum = cutlass.min(minimum, magnitude)
+                if cutlass.const_expr(track_maximum):
+                    maximum = cutlass.max(maximum, magnitude)
         for x in cutlass.range_constexpr(round_cols // cols):
             scratch_put(
                 xfer_base,
@@ -169,3 +182,4 @@ def coalesced_state_from_tmem(
             store_pieces = scratch_take(xfer_base, xfer_co_off, piece_elems)
             for g in cutlass.range_constexpr(len(xfer_co_off)):
                 (gmem_rows[g] + (i * round_cols + x * cols) + gmem_col).store(store_pieces[g], alignment=16)
+    return minimum, maximum

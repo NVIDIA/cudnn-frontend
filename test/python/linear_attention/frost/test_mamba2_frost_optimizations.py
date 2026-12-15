@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from determinism_utils import assert_bitwise, snapshot
+from launch_records import kernel_records
 from linear_attention.reference_mamba2 import mamba2_reference
 from linear_attention.test_la import BWD_TOL, CUDNN_DTYPE, FWD_TOL, assert_rms_close, frost_la_unavailable
 from sdpa.frost.frost_test_utils import cuda_launch_names
@@ -20,7 +21,7 @@ def require_frost_mamba2():
         pytest.skip(reason)
 
 
-def test_mamba2_local_carry_preserves_forward_context():
+def test_mamba2_direct_piece_table_preserves_forward_context():
     from cudnn.linear_attention.ops import mamba2
 
     tokens, heads, groups = 8192, 16, 2
@@ -42,20 +43,20 @@ def test_mamba2_local_carry_preserves_forward_context():
     plain = forward()[0]
     y, _, context = forward(output_context=True)
     assert context.numel() > 0
-    assert_bitwise(snapshot({"y": plain}), snapshot({"y": y}), "local carry versus saved-state chain")
+    assert_bitwise(snapshot({"y": plain}), snapshot({"y": y}), "private state chain versus saved-state chain")
     assert_bitwise(snapshot(gradients(y)), snapshot(gradients(plain)), "backward with and without the saved-state chain")
 
     with torch.no_grad():
-        launches = cuda_launch_names(forward, lambda: forward(output_context=True))
-        assert launches is not None and all(launches), "could not observe the CUDA kernels for the two forward paths"
-        local, saved = launches
-        assert all(any("frost_mamba2_prefill" in name and "prologue" not in name for name in arm) for arm in launches), launches
-        assert not any("frost_scalar_state_chain" in name for name in local), local
-        assert any("frost_scalar_state_chain" in name for name in saved), saved
+        for run, block in ((forward, 256), (lambda: forward(output_context=True), 1024)):
+            launches = kernel_records(run)
+            prologues = [record for record in launches if "frost_mamba2_chain_prologue" in record.name]
+            assert [record.block for record in prologues] == [(block, 1, 1)], launches
+            assert sum("frost_scalar_state_chain" in record.name for record in launches) == 1, launches
+            assert any("frost_mamba2_prefill" in record.name and "prologue" not in record.name for record in launches), launches
 
         # One head and a few value channels retain the complete history and every key channel.
         ref, _ = mamba2_reference(c[None, :, :1], b[None, :, :1], x[None, :, :1, :4], dt[None, :, :1], A=a[:1], scale=1.0)
-        assert_rms_close("local carry FP64 reference", plain[:, :1, :4], ref[0], FWD_TOL[x.dtype])
+        assert_rms_close("private state chain FP64 reference", plain[:, :1, :4], ref[0], FWD_TOL[x.dtype])
 
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
@@ -65,12 +66,13 @@ def test_mamba2_local_carry_preserves_forward_context():
                 forward()
                 with torch.cuda.graph(graph, stream=stream):
                     captured = forward()[0]
-                for raw_dt in (2.0, -5.0, 2.0):
+                for raw_dt, decay in ((2.0, -1.0), (-5.0, -1.0), (-5.0, -1.0e-6), (2.0, -1.0)):
                     dt.fill_(raw_dt)
+                    a.fill_(decay)
                     want = snapshot({"y": forward(output_context=True)[0]})
                     captured.fill_(torch.nan)
                     graph.replay()
-                    assert_bitwise(snapshot({"y": captured}), want, f"local carry CUDA Graph replay at dt={raw_dt}")
+                    assert_bitwise(snapshot({"y": captured}), want, f"private state chain CUDA Graph replay at dt={raw_dt}, A={decay}")
         finally:
             stream.synchronize()
             graph.reset()

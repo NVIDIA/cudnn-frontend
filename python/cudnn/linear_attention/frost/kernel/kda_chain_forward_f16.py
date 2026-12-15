@@ -363,6 +363,20 @@ def build_configs(io_dtype, state_dtype, gate_dtype, *, store_final_state, enabl
     return summary_cfg, prefill_cfg
 
 
+def guarded_chain_shape(*, pieces, num_seqs, heads_out, num_sm, dim_k, dim_v, io_name, safe_gate, use_qk_l2norm):
+    """Whether the shape and arithmetic support guarded private piece entries."""
+    # The synopsis and zero row fit in the final M slot for at most 32 pieces.
+    return (
+        num_seqs == 1
+        and 2 <= pieces <= 32
+        and pieces * heads_out <= min(num_sm, kda_chain_prologue_f16.SINGLE_WAVE_THREADS)
+        and dim_k == dim_v == 128
+        and io_name == "bfloat16"
+        and safe_gate
+        and use_qk_l2norm
+    )
+
+
 def build_chain_forward(
     *,
     q,
@@ -443,24 +457,27 @@ def build_chain_forward(
     seed_name = dtype_name(seed.dtype) if has_seed else "float32"
     gate_scale_log2 = float(gate_lower_bound) * kda_summary_f16.LOG2_E
     fold_rows = chain_rows_per_cta(DV, DK, 1, gate.shape[1], num_sm) if fold_buffers[0] is not None else 0
-    # The last M slot is unused by this private, seedless forward chain.
-    # The synopsis and its common zero row fit there for at most 32 pieces.
+    # Only this private, seedless forward chain leaves the last M slot unused.
     guarded_entries = (
         private_piece_states
-        and num_seqs == 1
         and state_head_divisor == 1
         and not (tail or length_rule or has_seed or tail_enable is not None)
         and composed is None
         and fold_buffers[0] is None
         and checkpoints is None
         and final_state is None
-        and 2 <= pieces <= 32
-        and pieces * heads_out <= min(num_sm, kda_chain_prologue_f16.SINGLE_WAVE_THREADS)
-        and DK == DV == 128
-        and dtype_name(q.dtype) == "bfloat16"
         and dtype_name(state_x.dtype) == dtype_name(state_m.dtype) == "float32"
-        and safe_gate
-        and use_qk_l2norm
+        and guarded_chain_shape(
+            pieces=pieces,
+            num_seqs=num_seqs,
+            heads_out=heads_out,
+            num_sm=num_sm,
+            dim_k=DK,
+            dim_v=DV,
+            io_name=dtype_name(q.dtype),
+            safe_gate=safe_gate,
+            use_qk_l2norm=use_qk_l2norm,
+        )
     )
     disk_key = (
         str(q.dtype),

@@ -23,7 +23,6 @@ once per call instead of twice.  A buffer that two hosts read through different 
 per type: the prologue marks beta at 16 bytes and the prefill at 4; the prologue and prefill otherwise mark the same
 buffers as the standalone prefill wrapper does."""
 
-from dataclasses import replace
 from typing import Optional
 
 import cuda.bindings.driver as cuda
@@ -40,7 +39,6 @@ from ..common.host import get_dtype
 from ..common.piece_chain import DV_SPLIT_TILES, chain_rows_per_cta, dtype_name, launch_state_chain
 from ..common.state_snapshot import snapshot_states
 from . import gdn2_chain_forward_f16, gdn2_prefill_f16, gdn2_prep_f16, gdn2_prep_prefill_f16, gdn2_recompute_f16, gdn2_summary_f16
-from .gdn2_overlap_guard import check_boundary_carry
 
 TAIL_BUFFERS = (
     "cu_pieces",
@@ -196,7 +194,6 @@ def uncut_forward_host(
     ragged_work_count: Optional[cute.Tensor] = None,
     ragged_scheduler: Optional[cute.Tensor] = None,
     ragged_workspace: Optional[cute.Tensor] = None,
-    overlap_tokens: cutlass.Constexpr[int] = 0,
 ) -> None:
     if cutlass.const_expr(fold_update is not None):
         launch_state_chain(
@@ -322,14 +319,10 @@ def uncut_forward_host(
             level_order=level_order,
             level_group=prefill_cfg.level_group,
             level_pool_rows=seed_indices if cutlass.const_expr(prefill_cfg.level_plan) else None,
-            overlap_tokens=overlap_tokens,
         )
     prefill_host = gdn2_prep_prefill_f16.host if cutlass.const_expr(prep) else gdn2_prefill_f16.host
-    launch_config = prefill_cfg
-    if cutlass.const_expr(overlap_tokens):
-        launch_config = replace(prefill_cfg, capture_incoming_carry=True)
     prefill_host(
-        launch_config,
+        prefill_cfg,
         q,
         k,
         v,
@@ -354,8 +347,6 @@ def uncut_forward_host(
         stream,
         *((level_order,) if cutlass.const_expr(not prep) else ()),
     )
-    if cutlass.const_expr(overlap_tokens):
-        check_boundary_carry(state_out, work_count, stream)
     if cutlass.const_expr(tail_summary_cfg is not None):
         gdn2_chain_forward_f16.chain_forward_host(
             tail_unit_chunks,
@@ -587,7 +578,6 @@ def build_uncut_forward(
     level_group=1,
     level_order=None,
     compile_host=None,
-    overlap_tokens=0,
 ):
     """Compile (cached per static config: dtypes, heads, dims, gate flags and bound, the d_v split, state and checkpoint
     presence, device) the uncut forward launch over the buffers of one plan.  The placeholders repeat the marks of the
@@ -658,7 +648,6 @@ def build_uncut_forward(
         fold_rows,
         (int(ragged_pieces), int(ragged_unit_chunks), int(ragged_chain_rows)),
         (True, int(level_group)) if level_plan else False,
-        int(overlap_tokens),
     )
     key = (*disk_key, int(device))
     if compile_host is not None or key not in uncut_forward_cache:
@@ -935,7 +924,6 @@ def build_uncut_forward(
             *tail_constexprs,
             *tail_placeholders,
             *ragged_placeholders,
-            overlap_tokens=int(overlap_tokens),
             cache_key=repr((__name__, disk_key)),
             symbol="frost_la_gdn2_uncut_forward_f16",
             options="--enable-tvm-ffi --opt-level 2",

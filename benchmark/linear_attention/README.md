@@ -112,9 +112,9 @@ Every variant, except Mamba-2, applies the q/k L2 normalization; pass `--no_qk_l
 
 The decay gates are all ones (alpha = 1, log gate 0) for every variant and backend, so the measured schedule does not depend on the input draw; kda and gdn2 feed the raw safe-gate logit of that gate, whose in-kernel `lower_bound * sigmoid` transform reproduces alpha = 1 exactly in fp32. The write strengths (beta, and w for GDN-2) stay random.  Mamba-2 feeds a raw dt of -30 (A = -1, zero dt_bias): softplus makes dt vanish, so its decay exp(A dt) is 1 in fp32 as well.
 
-### FROST GDN-2 overlap and Mamba-2 carry replay
+### FROST recurrent attention replay
 
-`benchmark_frost_replay.py` times seedless BF16 cases. It measures KDA prefill
+The default `benchmark_frost_replay.py` suite times seedless BF16 cases. It measures KDA prefill
 with 12 heads and 128 key and value channels at 2,048 tokens and at 4,095
 tokens with mixed head decay and a partial final tile. It measures GDN-2
 prefill at 2,048 and 8,192 tokens with 16 heads, 128 key and value channels, and
@@ -133,12 +133,41 @@ python benchmark/linear_attention/benchmark_frost_replay.py --warmup 5 --samples
 ```
 
 Each JSON line for a case contains the warmup count, individual CUDA-event
-samples, median in microseconds, and SHA-256 hashes of the tensor bytes. The
+samples, median and p95 in microseconds, and SHA-256 hashes of the tensor bytes. The
 script excludes input generation, compilation, capture, and correctness checks
 from timing. It checks that captured and eager output bytes match on each build
 and that inputs remain unchanged. Compare output hashes between builds as a
 separate check. Pass `--case` repeatedly to select a subset, for example
 `--case gdn2-8192-unsampled --case mamba2-backward`.
+
+The optional risk suite exercises these additional dispatch and input regimes.
+
+- **Mamba-2.** Weak decay and saved forward context at 8,192 tokens, a long
+  16,384-token forward chain with 8 heads, and backward controls using FP16 or
+  a partial final tile. Context cases time the export and hash the forward
+  outputs. The Mamba-2 regression tests check the backward use of the opaque
+  context.
+- **KDA.** Strong, weak, and mixed head decay for 12-head chains and for
+  24-head chains at 2,516 and 2,517 tokens. The neighboring lengths check that
+  guarded BF16 inputs retain the chain across the shape-only value-split
+  crossover on a 148-SM B200. The seeded 24-head cases exercise BF16 and FP16
+  prepared value-split dispatch with a final state.
+- **GDN-2.** Lengths near 2,048 and 8,192 tokens, 15 and 17 heads beside the
+  16-head case, FP16 and seeded cases, and seeded 24-head cases with value-split
+  geometry. The weak-decay cases include an input whose slow channels a sparse
+  gate sample can miss. Compare each gate distribution separately to detect
+  data-dependent latency changes.
+
+```bash
+python benchmark/linear_attention/benchmark_frost_replay.py --matrix risk --list-cases
+python benchmark/linear_attention/benchmark_frost_replay.py \
+  --case kda-2516-weak-h24 --case kda-2517-weak-h24 \
+  --case gdn2-2048-weak --case gdn2-2048-unsampled \
+  --case mamba2-forward-long-low-heads-weak --warmup 5 --samples 30
+```
+
+Use `--matrix all` to include the default and additional cases. Use the same
+`--seed` in every arm when repeating a comparison on different input draws.
 
 ### Packed-ragged KDA schedule
 

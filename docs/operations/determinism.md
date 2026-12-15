@@ -653,15 +653,13 @@ for replay, batch-invariance, and stress-test results.
   cost rule have additional FP16 and BF16 forward and backward replay
   coverage with `batch_invariant=False`, including state and gate gradients.
   This replay coverage is unverified on SM103 and SM107.
-  On SM100, the seedless BF16 GDN-2 prefill for one 2,048- or 8,192-token
-  sequence with 16 heads and 128 key and value channels also has
-  `batch_invariant=False` forward replay coverage. The overlap schedule uses
-  the computed outputs when its finite FP32 boundary states match bit for bit.
-  A carry mismatch or a different device sequence extent uses the standard
-  piece-chain plan. A sample of slow-decay gates can also select that plan before
-  computing the overlap. Coverage includes changing gates and sequence extents
-  within one CUDA Graph. This schedule's replay coverage is unverified on SM103
-  and SM107.
+  The seedless GDN-2 prefill can write the piece tables directly when one
+  sequence's pieces and heads fit in one scheduling wave. Each summary and
+  prefill CTA consumes one item. The state chain skips a transition product
+  only when its full matrix is zero and the incoming FP32 state is finite.
+  SM100 replay coverage for this specialization includes changed gates and
+  shorter, shifted, and empty device extents within one CUDA Graph. SM103 and
+  SM107 replay coverage is unverified.
   On SM100, BF16 GDN, GDP, KDA and GDN-2 summary chains preserve the FP32
   terminal state and transition bytes when omitting the private per-piece
   state writes. The measured comparisons cover forward and backward
@@ -696,11 +694,14 @@ for replay, batch-invariance, and stress-test results.
   The BF16 KDA seedless forward chain on SM100 also replays bitwise across
   changing per-head gate strengths. Coverage includes a partial final tile
   with some heads using the shortcut and others using the ordinary recurrence.
+  Both decisions use coalesced FP32 state I/O.
   SM103 and SM107 replay are unverified for this path.
-  Mamba-2 can fold the carry into a seedless BF16 prefill when the piece-entry
-  states are private. Exported forward context retains the FP32 piece-entry
-  states consumed by backward. The grouped BF16 backward path can pair the
-  query and key folds for aligned, disjoint output storage. These paths use
+  Mamba-2 writes the tables directly for eligible seedless BF16 single-sequence
+  prefills that fit in one scheduling wave. The scalar chain computes each FP32
+  piece-entry state once. It reuses the private summary storage for those states.
+  Exported forward context retains separate FP32 storage for backward. The
+  grouped BF16 backward path can pair the query and key folds for aligned,
+  disjoint output storage. These optimizations have SM100 replay coverage with
   `batch_invariant=False`. Replay on SM103 and SM107 is unverified.
   KDA's packed workspace uses a shape-only bound on the number of piece slots;
   it preserves the per-sequence split rule and arithmetic. Compact-workspace

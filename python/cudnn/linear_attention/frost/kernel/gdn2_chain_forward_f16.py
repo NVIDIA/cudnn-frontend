@@ -150,6 +150,7 @@ def chain_forward_host(
     fold_composed: Optional[cute.Tensor] = None,
     state_head_divisor: cutlass.Constexpr[int] = 1,
     state_wave_counts: Optional[cute.Tensor] = None,
+    single_wave: cutlass.Constexpr[bool] = False,
 ) -> None:
     if cutlass.const_expr(fold_update is not None):
         launch_state_chain(
@@ -244,6 +245,7 @@ def chain_forward_host(
         batch_base=batch_base,
         tail_enable=tail_enable,
         summary_skip=1,
+        single_wave=single_wave,
     )
     for state_phase in cutlass.range(state_head_divisor):
         active_main_count = main_count
@@ -312,6 +314,7 @@ def chain_forward_host(
             first_head_lo=first_head_lo,
             head_divisor=state_head_divisor,
             head_phase=state_phase,
+            skip_zero_transition=single_wave,
         )
         gdn2_prefill_f16.host(
             prefill_cfg,
@@ -419,6 +422,13 @@ def build_chain_forward(
     gate_scale_log2 = float(gate_lower_bound) * gdn2_summary_f16.LOG2_E
     fold_update, fold_transition, fold_seed, fold_composed = lead_buffers
     fold_rows = chain_rows_per_cta(DV, DK, 1, gate.shape[1], num_sm) if fold_update is not None else 0
+    single_wave = (
+        num_seqs == 1
+        and not (tail or length_rule or has_seed)
+        and state_head_divisor == 1
+        and gdn2_chain_prologue_f16.single_wave_fits(pieces, HO, num_sm)
+        and all(buffer is None for buffer in (composed, seed_indices, final_indices, final_state, checkpoints, tail_enable, *lead_buffers))
+    )
     disk_key = (
         str(q.dtype),
         str(state_x.dtype),
@@ -457,6 +467,7 @@ def build_chain_forward(
         tuple(str(buffer.dtype) if buffer is not None else None for buffer in lead_buffers),
         fold_rows,
         int(state_head_divisor),
+        single_wave,
     )
     key = (*disk_key, int(device))
     if compile_host is not None or key not in chain_forward_cache:
@@ -474,6 +485,7 @@ def build_chain_forward(
             d_k=DK,
             d_v=DV,
             log_gate=log_gate,
+            single_wave=single_wave,
         )
         prefill_cfg = gdn2_prefill_f16.build_cfg(
             io_dtype,
@@ -494,6 +506,7 @@ def build_chain_forward(
             d_k=DK,
             d_v=DV,
             log_gate=log_gate,
+            single_wave=single_wave,
         )
         summary_cfg.state_head_divisor = prefill_cfg.state_head_divisor = state_head_divisor
 
@@ -578,6 +591,7 @@ def build_chain_forward(
             *fold_placeholders,
             int(state_head_divisor),
             from_dlpack(state_wave_counts, assumed_align=4).mark_layout_dynamic() if state_wave_counts is not None else None,
+            single_wave=single_wave,
             cache_key=repr((__name__, disk_key)),
             symbol="frost_la_gdn2_chain_forward_f16",
             options="--enable-tvm-ffi --opt-level 2",

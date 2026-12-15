@@ -154,7 +154,7 @@ class CompiledGdn2:
         from cuda.bindings.driver import CUstream
 
         from .kernel.gdn2_chain_forward_f16 import CHAIN_FORWARD_BUFFERS, build_chain_forward, run_chain_forward
-        from .kernel.gdn2_overlap_guard import CUTS, OVERLAP_ROWS, RETRY_WORD
+        from .kernel.gdn2_chain_prologue_f16 import single_wave_fits
         from .kernel.gdn2_uncut_forward_f16 import RAGGED_BUFFERS, TAIL_BUFFERS, build_uncut_forward, run_uncut_forward
         from .common.split_k import WORK_ITEM_FIELDS, level_scheduler_words
         from .common.tail import GATE_WORDS, choose_tail
@@ -234,43 +234,28 @@ class CompiledGdn2:
                 uncut=compare_uncut,
             )
         )
+        direct_chain = (
+            compare_uncut
+            and single_wave_fits(self.pieces, HO, self.num_sm)
+            and not (self.has_final_state or self.has_state_checkpoints)
+            and all(name not in node.inputs for name in ("initial_state", "state_indices", "composed_initial_state", "preceding_state_update"))
+        )
         if (
             compare_uncut
             and dv_split
+            and not direct_chain
             and not chain_pays(pieces=self.pieces, num_seqs=B, total_tokens=total, split=True, fixed_tokens=DELTA_PREFILL_CHAIN_FIXED_TOKENS)
         ):
             self.pieces = 0
-        overlap = (
-            compare_uncut
-            and self.pieces > 0
-            and (HO, K, V) == (16, 128, 128)
-            and total in (2048, 8192)
-            and self.b_t == 16
-            and self.num_sm >= OVERLAP_ROWS
-            and q.get_data_type().name == "BFLOAT16"
-            and self.safe_gate
-            and self.use_qk_l2norm
-            and self.gate_lower_bound == -5.0
-            and not self.has_final_state
-            and not self.has_state_checkpoints
-            and not {"initial_state", "composed_initial_state", "preceding_state_update", "state_indices"}.intersection(node.inputs)
-        )
-        self.overlap_tokens = 0
         self.chain = self.pieces > 0
         self.dv_split = not self.chain and dv_split
         self.tiles_per_head = DV_SPLIT_TILES if self.dv_split else 1
         self.prep = self.dv_split and B * HO <= int(PREP_TILE_FRACTION * self.num_sm)
         self.tail = None
         self.ragged_pieces = 0
-        if (
-            not overlap
-            and not self.chain
-            and not self.batch_invariant
-            and "preceding_state_update" not in node.inputs
-            and "composed_initial_state" not in node.inputs
-        ):
+        if not self.chain and not self.batch_invariant and "preceding_state_update" not in node.inputs and "composed_initial_state" not in node.inputs:
             self.ragged_pieces = ragged_pieces(heads_out=HO, num_sm=self.num_sm, total_tokens=total)
-        if not overlap and not self.chain and not self.dv_split and not self.batch_invariant:
+        if not self.chain and not self.dv_split and not self.batch_invariant:
             self.tail = choose_tail(
                 num_seqs=B,
                 heads_out=HO,
@@ -405,20 +390,6 @@ class CompiledGdn2:
                 regions.append(("state_m", layout.add(self.num_pieces * state_heads * K * K * 4), "float32", (self.num_pieces, state_heads, K, K)))
             if not self.output_piece_states:
                 regions.append(("state_x", off_state_hx, "float32", state_shape))
-            if overlap and self.state_head_divisor == 1 and self.num_pieces >= CUTS and not self.output_piece_transitions and not self.output_piece_states:
-                self.overlap_tokens = total
-                carry_shape = (2 * CUTS, HO, V, K)
-                overlap_counts = layout.add(4 * (RETRY_WORD + 1), align=16)
-                overlap_words = tensormap_workspace_bytes(kernel_module, B) // 8
-                regions += [
-                    ("overlap_scheduler", layout.add(8), "int32", (2,)),
-                    ("overlap_work_items", layout.add(OVERLAP_ROWS * WORK_ITEM_FIELDS * 4), "int32", (OVERLAP_ROWS, WORK_ITEM_FIELDS)),
-                    ("overlap_work_count", overlap_counts, "int32", (RETRY_WORD + 1,)),
-                    ("overlap_retry", overlap_counts + 4 * RETRY_WORD, "int32", (1,)),
-                    ("overlap_tensormaps", layout.add(overlap_words * 8, align=128), "int64", (overlap_words,)),
-                    # The comparison finishes before the stock summary can use H and M.
-                    ("overlap_carry", off_state_hx, "float32", carry_shape),
-                ]
         else:
             scheduler_words = level_scheduler_words(self.num_sm, 1 if self.steep_mode == STEEP_OFF else 2) if self.level_plan else 2
             regions.append(("scheduler", layout.add(4 * scheduler_words), "int32", (scheduler_words,)))
@@ -682,7 +653,7 @@ class CompiledGdn2:
     def run(self, views, workspace, stream, context=None) -> None:
         composed = views[self.index_composed] if self.index_composed is not None else None
         q = views[self.index_q]
-        if self.chain and not self.overlap_tokens and self.chain_launch is not None:
+        if self.chain and self.chain_launch is not None:
             carved = workspace.carve(self.carve)
             context_views = context.carve(self.context.carve) if self.has_context else ()
             merged = (*views, *carved, *context_views, None)
@@ -724,7 +695,7 @@ class CompiledGdn2:
             state0 if fold else None,
             composed if fold else None,
         )
-        if self.chain and not self.overlap_tokens:
+        if self.chain:
             self.run_chain(
                 q,
                 k,
@@ -761,14 +732,14 @@ class CompiledGdn2:
             cu_seqlens=cu,
             state_in=state0,
             composed=composed,
-            state_out=region.get("overlap_carry", final_state),
+            state_out=final_state,
             seed_indices=state_indices,
             final_indices=state_indices,
             checkpoints=state_checkpoints if self.has_state_checkpoints else None,
-            work_items=region.get("overlap_work_items", region.get("work_items")),
-            work_count=region.get("overlap_work_count", region.get("work_count")),
-            scheduler=region.get("overlap_scheduler", region.get("scheduler")),
-            workspace=region.get("overlap_tensormaps", region["tensormaps"]),
+            work_items=region["work_items"],
+            work_count=region["work_count"],
+            scheduler=region["scheduler"],
+            workspace=region["tensormaps"],
             prep_k_decay=region.get("prep_k_decay"),
             prep_q_decay=region.get("prep_q_decay"),
             prep_t=region.get("prep_t"),
@@ -797,7 +768,6 @@ class CompiledGdn2:
         if launch is None:
             launch = self.build_uncut_forward(
                 **buffers,
-                overlap_tokens=self.overlap_tokens,
                 ragged_pieces=self.ragged_pieces,
                 ragged_unit_chunks=self.unit_chunks if self.ragged_pieces else 0,
                 ragged_chain_rows=self.chain_rows_per_cta(v.shape[2], q.shape[2], self.num_seqs, self.n_heads_out, self.num_sm) if self.ragged_pieces else 0,
@@ -833,28 +803,6 @@ class CompiledGdn2:
             else:
                 self.two_buffer_launch = launch
         self.run_uncut_forward(*launch, **buffers, checkpoint_every_n_tokens=checkpoint, scale=self.scale, stream=stream)
-        if self.overlap_tokens:
-            self.run_chain(
-                q,
-                k,
-                v,
-                g,
-                beta,
-                w,
-                cu,
-                state0,
-                composed,
-                o,
-                final_state,
-                state_checkpoints,
-                a_log,
-                dt_bias,
-                state_indices,
-                region,
-                stream,
-                lead_buffers,
-                tail_enable=region["overlap_retry"],
-            )
 
     def run_chain(
         self,
@@ -876,7 +824,6 @@ class CompiledGdn2:
         region,
         stream,
         lead_buffers,
-        tail_enable=None,
     ) -> None:
         """Chain prologue, fused H and M summaries, fp32 state chain seeded with initial_state, prefill over the pieces seeded
         with X, all four launched from one compiled host (kernel/gdn2_chain_forward_f16.py); the checkpoint series keeps its
@@ -916,7 +863,6 @@ class CompiledGdn2:
             checkpoints=state_checkpoints if self.has_state_checkpoints else None,
             lead_buffers=lead_buffers,
             state_wave_counts=region.get("state_wave_counts"),
-            tail_enable=tail_enable,
         )
         checkpoint = self.checkpoint if self.has_state_checkpoints else 0
         if self.chain_launch is None:

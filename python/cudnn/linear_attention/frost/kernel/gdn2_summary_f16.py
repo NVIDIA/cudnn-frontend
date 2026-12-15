@@ -274,6 +274,8 @@ def make_bars(cfg) -> Gdn2SummaryBars:
 @cute.jit
 def scheduler_publish_next(cfg, bars, sScheduler, mScheduler, scheduler_state, num_ctas, elect_one):
     """TMA-LDG-warp side: pull the next tile off the global ticket, publish it."""
+    if cutlass.const_expr(cfg.single_wave):
+        return cutlass.Int32(num_ctas), scheduler_state
     bars.mb_scheduler_done[scheduler_state.idx].wait(scheduler_state.phase)
     if elect_one:
         fetched = steep_ticket(cfg, mScheduler)
@@ -288,6 +290,8 @@ def scheduler_publish_next(cfg, bars, sScheduler, mScheduler, scheduler_state, n
 @cute.jit
 def scheduler_next_tile(cfg, bars, sScheduler, scheduler_state, elect_one, rz):
     """Consumer side: read the TMA-LDG warp's published next tile."""
+    if cutlass.const_expr(cfg.single_wave):
+        return cutlass.Int32(cute.arch.grid_dim()[0]), scheduler_state
     bars.mb_scheduler_ready[scheduler_state.idx].wait(scheduler_state.phase)
     next_tile = sScheduler[scheduler_state.idx]
     consume_then_arrive(bars.mb_scheduler_done[scheduler_state.idx], next_tile, rz)
@@ -2345,7 +2349,7 @@ def frost_gdn2_summary(
                 bars.mb_qk_scale_ready[stage].init()
             for stage in cutlass.range_constexpr(cfg.smem_decay_stages):
                 bars.mb_k_decay_inv_cg0_ready[stage].init()
-    elif warp_idx == cfg.register_mma_twin_warp_id:
+    elif cutlass.const_expr(not cfg.single_wave) and warp_idx == cfg.register_mma_twin_warp_id:
         if elect_one:
             for stage in cutlass.range_constexpr(cfg.scheduler_stages):
                 bars.mb_scheduler_ready[stage].init()
@@ -2513,6 +2517,7 @@ class Gdn2SummaryCfg:
     state_io_coalesced: bool = False
     tiles_per_head: int = 1
     d_m: int = 0
+    single_wave: bool = False
     scheduler_stages: int = CFG.SMEM_SCHEDULER_STAGES
 
     compute_group_0_warp_ids: tuple[int, ...] = CFG.COMPUTE_GROUP_0_WARP_IDS
@@ -2603,6 +2608,7 @@ def build_cfg(
     state_table: bool | None = None,
     has_composed: bool = False,
     tiles_per_head: int = 1,
+    single_wave: bool = False,
 ) -> Gdn2SummaryCfg:
     """Build the per-compile ``Gdn2SummaryCfg`` (io_dtype in {Float16, BFloat16}); fills the derived TMEM column offsets and SMEM cosizes."""
     cfg = Gdn2SummaryCfg(
@@ -2623,6 +2629,7 @@ def build_cfg(
         d_v=d_v,
         tiles_per_head=tiles_per_head,
         d_m=d_v if tiles_per_head > 1 and d_k == tiles_per_head * d_v else d_k,
+        single_wave=bool(single_wave),
     )
     if cfg.d_k not in STATE_DIMS or cfg.d_v not in STATE_DIMS:
         raise ValueError(f"the fused GDN-2 summary serves DK, DV in {STATE_DIMS}, got DK={cfg.d_k} DV={cfg.d_v}")
