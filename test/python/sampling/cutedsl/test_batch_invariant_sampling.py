@@ -38,9 +38,7 @@ DT = [torch.bfloat16, torch.float16, torch.float32]
 NS = [64, 1000, 4097, 32000]
 N_BIG = 152064
 SM_COUNTS = [148, 152, 204, 224]  # B200 / B300 (SM100 / SM103), Rubin (SM107) parts
-_supported = torch.cuda.is_available() and bi.is_supported_device(
-    torch.device("cuda"), LSE_ROW_ARCHS
-)
+_supported = torch.cuda.is_available() and bi.is_supported_device(torch.device("cuda"), LSE_ROW_ARCHS)
 needs_device = pytest.mark.skipif(
     not _supported,
     reason="needs a CUDA device of SM100 / SM103 / SM107 with the CuTe DSL",
@@ -94,22 +92,14 @@ def run_all(x, temp=None, ids=None, config=None, enable_pdl=None, full=False):
     (``logprobs``) and log-sum-exp (``lse``)."""
     if ids is None:
         ids = ids_for(x)
-    out = {
-        "probs": flashinfer.sampling.softmax(x, temp, enable_pdl, batch_invariant=True)
-    }
-    out["logp"], out["lse2"] = flashinfer.sampling.log_probs(
-        x, ids, temp, return_lse=True, enable_pdl=enable_pdl
-    )
+    out = {"probs": flashinfer.sampling.softmax(x, temp, enable_pdl, batch_invariant=True)}
+    out["logp"], out["lse2"] = flashinfer.sampling.log_probs(x, ids, temp, return_lse=True, enable_pdl=enable_pdl)
     if config is not None:
         out["probs"] = softmax_batch_invariant(x, temp, enable_pdl, config=config)
-        out["logp"], out["lse2"] = log_probs_batch_invariant(
-            x, ids, temp, enable_pdl, return_lse=True, config=config
-        )
+        out["logp"], out["lse2"] = log_probs_batch_invariant(x, ids, temp, enable_pdl, return_lse=True, config=config)
     if full:
         pdl = bool(enable_pdl)
-        out["logprobs"] = lse_row(
-            S.LOG_SOFTMAX, x, temp, enable_pdl=pdl, config=config
-        )["logprobs"]
+        out["logprobs"] = lse_row(S.LOG_SOFTMAX, x, temp, enable_pdl=pdl, config=config)["logprobs"]
         out["lse"] = lse_row(S.LSE, x, temp, enable_pdl=pdl, config=config)["lse"]
     return out
 
@@ -137,34 +127,15 @@ def check_ref(got, x, temp=None, ids=None, rows=None):
 def test_fingerprints_are_pinned():
     """The receipts: one specification per (vocabulary, input dtype, temperature form); the two entries run one class;
     the hash is structural over the term DAG (``sterm.fingerprint_dag``)."""
-    assert (
-        bi.class_name("softmax") == "lse.row"
-        and bi.class_name("log_probs") == "lse.row"
-    )
-    assert (
-        bi.fingerprint("softmax", N=300, dtype="bf16", temperature=False)
-        == "lse-row-89aa36214ccfeb63"
-    )
-    assert (
-        bi.fingerprint("softmax", N=300, dtype=torch.bfloat16, temperature=True)
-        == "lse-row-02dd3fe1ed41200e"
-    )
-    assert (
-        bi.fingerprint("log_probs", N=300, dtype="f32", temperature=False)
-        == "lse-row-209c8fa9070f30ed"
-    )
-    assert bi.fingerprint("log_probs", N=300, dtype="bf16", temperature=False) == (
-        bi.fingerprint("softmax", N=300, dtype="bf16", temperature=False)
-    )
+    assert bi.class_name("softmax") == "lse.row" and bi.class_name("log_probs") == "lse.row"
+    assert bi.fingerprint("softmax", N=300, dtype="bf16", temperature=False) == "lse-row-89aa36214ccfeb63"
+    assert bi.fingerprint("softmax", N=300, dtype=torch.bfloat16, temperature=True) == "lse-row-02dd3fe1ed41200e"
+    assert bi.fingerprint("log_probs", N=300, dtype="f32", temperature=False) == "lse-row-209c8fa9070f30ed"
+    assert bi.fingerprint("log_probs", N=300, dtype="bf16", temperature=False) == (bi.fingerprint("softmax", N=300, dtype="bf16", temperature=False))
     # the 16-bit log-softmax output member (log_softmax(..., out_dtype=<the input dtype>)): its own receipt per input
     # format and temperature form; the fp32 row's receipt is the class fingerprint, unchanged; at f32 the conversion is the
     # identity and the receipt the plain one; another dtype is refused
-    assert (
-        bi.fingerprint(
-            "log_softmax", N=300, dtype="bf16", temperature=False, out_dtype="bf16"
-        )
-        == "lse-row-aaa8b78ac92ebc0f"
-    )
+    assert bi.fingerprint("log_softmax", N=300, dtype="bf16", temperature=False, out_dtype="bf16") == "lse-row-aaa8b78ac92ebc0f"
     assert (
         bi.fingerprint(
             "log_softmax",
@@ -175,34 +146,22 @@ def test_fingerprints_are_pinned():
         )
         == "lse-row-743ba80ecd3dcd41"
     )
-    assert (
-        bi.fingerprint(
-            "log_softmax", N=300, dtype="bf16", temperature=True, out_dtype="bf16"
-        )
-        == "lse-row-7c1eccd36b16bf4b"
+    assert bi.fingerprint("log_softmax", N=300, dtype="bf16", temperature=True, out_dtype="bf16") == "lse-row-7c1eccd36b16bf4b"
+    assert bi.fingerprint("log_softmax", N=300, dtype="bf16", temperature=False, out_dtype="f32") == bi.fingerprint(
+        "log_softmax", N=300, dtype="bf16", temperature=False
     )
-    assert bi.fingerprint(
-        "log_softmax", N=300, dtype="bf16", temperature=False, out_dtype="f32"
-    ) == bi.fingerprint("log_softmax", N=300, dtype="bf16", temperature=False)
-    assert bi.fingerprint(
-        "log_softmax", N=300, dtype="f32", temperature=False, out_dtype="f32"
-    ) == bi.fingerprint("softmax", N=300, dtype="f32", temperature=False)
-    assert S.spec_fingerprint(300, "f32", logprobs_cvt=True) == S.spec_fingerprint(
-        300, "f32"
+    assert bi.fingerprint("log_softmax", N=300, dtype="f32", temperature=False, out_dtype="f32") == bi.fingerprint(
+        "softmax", N=300, dtype="f32", temperature=False
     )
+    assert S.spec_fingerprint(300, "f32", logprobs_cvt=True) == S.spec_fingerprint(300, "f32")
     assert S.LOG_SOFTMAX_CVT.name == "lc" and S.LOG_SOFTMAX_CVT.row_output
     with pytest.raises(ValueError):
-        bi.fingerprint(
-            "log_softmax", N=300, dtype="bf16", temperature=False, out_dtype="f16"
-        )
+        bi.fingerprint("log_softmax", N=300, dtype="bf16", temperature=False, out_dtype="f16")
     with pytest.raises(ValueError):
         S.Mode(logprobs_cvt=True)
     assert S.spec_fingerprint(301, "bf16") != S.spec_fingerprint(300, "bf16")
     # the hash is linear in the term DAG: a production vocabulary is a receipt, not a cost
-    assert (
-        bi.fingerprint("log_probs", N=32000, dtype="bf16", temperature=False)
-        == "lse-row-c5477bcc11e0e90c"
-    )
+    assert bi.fingerprint("log_probs", N=32000, dtype="bf16", temperature=False) == "lse-row-c5477bcc11e0e90c"
     with pytest.raises(TypeError):
         bi.fingerprint("softmax", N=300)
 
@@ -299,16 +258,11 @@ def test_long_row_rule_picks_are_the_sweeps_and_constant_in_the_rows():
                                 M,
                                 sm,
                             )
-    assert (
-        C.TP_LONG_SCALAR_NARROW_KP == C.TP_LONG_SCALAR_KP_MIN == 1024
-        and C.TP_LONG_KP_MIN_RUBIN == 512
-    )
+    assert C.TP_LONG_SCALAR_NARROW_KP == C.TP_LONG_SCALAR_KP_MIN == 1024 and C.TP_LONG_KP_MIN_RUBIN == 512
     # the two-pass picks under 1024 blocks are the pre-campaign dispatcher's on both part classes
     for sm in (148, 204):
         for (N, eb), want in rubin_scalar.items():
-            if (
-                (N, eb) != (65536, 2) or sm == 204
-            ):  # (the B200 rule of the shorter rows: T256_R1_V4_RR at 65536 x 16-bit)
+            if (N, eb) != (65536, 2) or sm == 204:  # (the B200 rule of the shorter rows: T256_R1_V4_RR at 65536 x 16-bit)
                 assert C.default_config(N, 4096, eb, sm, False).describe() == want, (
                     N,
                     eb,
@@ -320,23 +274,11 @@ def test_long_row_rule_picks_are_the_sweeps_and_constant_in_the_rows():
     for sm in (148, 152):
         for N in (262208, 524288):
             assert C.padded_blocks(N) == 2048
-            assert (
-                C.default_config(N, 4096, 4, sm, True).describe() == "T128_R1_V4_RR_C16"
-            )
-            assert (
-                C.default_config(N, 4096, 4, sm, False).describe()
-                == "T128_R1_V1_RR_C16"
-            )
-            assert (
-                C.default_config(N, 4096, 2, sm, True).describe() == "T128_R1_V8_RR_C8"
-            )
-        assert (
-            C.default_config(262209, 4096, 4, sm, True).describe()
-            == "T128_R1_V1_RR_C16"
-        )
-    assert (
-        C.default_config(262208, 4096, 4, 204, False).describe() == "T128_R1_V4_RR_C16"
-    )
+            assert C.default_config(N, 4096, 4, sm, True).describe() == "T128_R1_V4_RR_C16"
+            assert C.default_config(N, 4096, 4, sm, False).describe() == "T128_R1_V1_RR_C16"
+            assert C.default_config(N, 4096, 2, sm, True).describe() == "T128_R1_V8_RR_C8"
+        assert C.default_config(262209, 4096, 4, sm, True).describe() == "T128_R1_V1_RR_C16"
+    assert C.default_config(262208, 4096, 4, 204, False).describe() == "T128_R1_V4_RR_C16"
     assert 152 < C.B200_FAMILY_SM_MAX <= 204
     # rows under TP_LONG_KP_MIN blocks and the latency regime keep the earlier rules: no re-reading cluster is picked there
     for sm in (148, 212):
@@ -360,9 +302,7 @@ def test_long_row_rule_picks_are_the_sweeps_and_constant_in_the_rows():
                     sm,
                     c.describe(),
                 )
-    assert C.default_config(151936, 64, 4, 148, True) == C.default_config(
-        151936, 64, 4, 204, True
-    )
+    assert C.default_config(151936, 64, 4, 148, True) == C.default_config(151936, 64, 4, 204, True)
 
 
 @pytest.mark.parametrize("N", [4096, 4097, 19008])
@@ -404,14 +344,10 @@ def test_group_form_is_the_member_tree(N):
                                 st, start = canon.init_state(
                                     p,
                                     sp.alg,
-                                    lambda k_, red=red, p=p, coords=coords: red.leaf(
-                                        sp.alg, p.leaf_index(coords, k_)
-                                    ),
+                                    lambda k_, red=red, p=p, coords=coords: red.leaf(sp.alg, p.leaf_index(coords, k_)),
                                 )
                                 for i in range(start, n_reg):
-                                    st = canon.apply_step(
-                                        p, p.steps[i], st, None, sp.alg
-                                    )
+                                    st = canon.apply_step(p, p.steps[i], st, None, sp.alg)
                                 parts = [
                                     _grp_reduce(
                                         p,
@@ -426,9 +362,7 @@ def test_group_form_is_the_member_tree(N):
                                     )
                                     for g in range(n)
                                 ]
-                                assert (
-                                    _grp_combine(p, sp.alg, parts, n) is st[p.final_key]
-                                ), (cfg.describe(), G, c, w, lane)
+                                assert _grp_combine(p, sp.alg, parts, n) is st[p.final_key], (cfg.describe(), G, c, w, lane)
     assert seen
 
 
@@ -442,18 +376,11 @@ def test_group_blocks_live_ctas_and_mixed_width_pieces():
                 kpw = cfg.blocks_per_warp(N)
                 for row_output in (True, False):
                     G = C.group_blocks(cfg, N, eb, row_output)
-                    assert G == 0 or (
-                        cfg.stage == "reread"
-                        and kpw % G == 0
-                        and kpw // G >= 2
-                        and G & (G - 1) == 0
-                    ), (
+                    assert G == 0 or (cfg.stage == "reread" and kpw % G == 0 and kpw // G >= 2 and G & (G - 1) == 0), (
                         cfg.describe(),
                         G,
                     )
-                    assert (G != 0) == (
-                        cfg.stage == "reread" and kpw >= C.GROUP_MIN_BLOCKS
-                    ), cfg.describe()
+                    assert (G != 0) == (cfg.stage == "reread" and kpw >= C.GROUP_MIN_BLOCKS), cfg.describe()
                 if cfg.cluster > 1:
                     live = cfg.live_ctas(N)
                     assert cfg.cluster // 2 < live <= cfg.cluster, (
@@ -461,18 +388,10 @@ def test_group_blocks_live_ctas_and_mixed_width_pieces():
                         N,
                         live,
                     )
-                    assert all(
-                        min(cfg.owned_blocks(N, 0, c)) >= C.num_blocks(N)
-                        for c in range(live, cfg.cluster)
-                    )
+                    assert all(min(cfg.owned_blocks(N, 0, c)) >= C.num_blocks(N) for c in range(live, cfg.cluster))
                     assert min(cfg.owned_blocks(N, 0, live - 1)) < C.num_blocks(N)
-        if (
-            N >= 19008
-        ):  # the re-reading cluster members are in the space of every long row
-            assert any(
-                c.stage == "reread" and c.cluster in C.CLUSTERS
-                for c in C.lse_valid_configs(N, 4)
-            ), N
+        if N >= 19008:  # the re-reading cluster members are in the space of every long row
+            assert any(c.stage == "reread" and c.cluster in C.CLUSTERS for c in C.lse_valid_configs(N, 4)), N
     # the two-pass cluster members take 16 loads per group (8 blocks of 4-element vectors, 16 of 8-element ones), the
     # narrow-vector members 8 blocks; the re-reading cluster members also exist at vector width 1 (within the bound on a
     # thread's loads per pass)
@@ -480,31 +399,19 @@ def test_group_blocks_live_ctas_and_mixed_width_pieces():
     assert C.group_blocks(C.LSEConfig(128, 1, 4, "reread", 8), 151936, 4, False) == 8
     assert C.group_blocks(C.LSEConfig(128, 1, 1, "reread", 8), 151936, 4, False) == 8
     for N, eb in ((151936, 4), (151936, 2), (128256, 4)):
-        rrc = [
-            c
-            for c in C.lse_valid_configs(N, eb)
-            if c.stage == "reread" and c.cluster > 1
-        ]
+        rrc = [c for c in C.lse_valid_configs(N, eb) if c.stage == "reread" and c.cluster > 1]
         narrow = {(c.threads_per_row, c.cluster) for c in rrc if c.vec_elems == 1}
-        assert narrow and narrow <= {
-            (c.threads_per_row, c.cluster) for c in rrc if c.vec_elems > 1
-        }, (N, eb)
+        assert narrow and narrow <= {(c.threads_per_row, c.cluster) for c in rrc if c.vec_elems > 1}, (N, eb)
         assert (128, 8) in narrow, (N, eb)
-    assert C.LSEConfig(128, 1, 4, "reread", 4) not in C.lse_valid_configs(
-        128256, 2
-    )  # no half-vector re-reading clusters
+    assert C.LSEConfig(128, 1, 4, "reread", 4) not in C.lse_valid_configs(128256, 2)  # no half-vector re-reading clusters
     assert C.LSEConfig(128, 1, 2, "reread", 8) not in C.lse_valid_configs(128256, 4)
     assert C.MIX_MAX == C.GROUP_NARROW_VEC == 4
     for a in range(C.MIX_MAX):
         ps = C.mix_pieces(a)
-        assert [o for o, _ in ps] == [
-            sum(n for _, n in ps[:i]) for i in range(len(ps))
-        ] and sum(n for _, n in ps) == C.V
+        assert [o for o, _ in ps] == [sum(n for _, n in ps[:i]) for i in range(len(ps))] and sum(n for _, n in ps) == C.V
         for o, n in ps:
             assert n in (1, 2, 4) and (a + o) % n == 0
-            assert (
-                n == C.MIX_MAX or (a + o) % (2 * n) or o + 2 * n > C.V
-            )  # no larger aligned piece fits there
+            assert n == C.MIX_MAX or (a + o) % (2 * n) or o + 2 * n > C.V  # no larger aligned piece fits there
     assert [len(C.mix_pieces(a)) for a in range(4)] == [2, 4, 3, 4]
 
 
@@ -518,11 +425,7 @@ def _every_valid_config(N, eb):
                 for stage in ("regs", "reread", "smem"):
                     for cl in (1,) + C.CLUSTERS:
                         cfg = C.LSEConfig(T, rows, vec, stage, cl)
-                        if (
-                            vec <= C.max_vec_elems(N, eb)
-                            and cfg.is_valid(N)
-                            and (stage != "smem" or cfg.smem_stage_ok(N, eb))
-                        ):
+                        if vec <= C.max_vec_elems(N, eb) and cfg.is_valid(N) and (stage != "smem" or cfg.smem_stage_ok(N, eb)):
                             out.append(cfg)
     return out
 
@@ -536,10 +439,7 @@ def test_group_form_of_configs_outside_the_enumerated_space():
     cfg = C.LSEConfig(32, 1, 4, "reread")  # fp32, N = 512: a share of two blocks
     assert cfg.is_valid(512) and cfg not in C.lse_valid_configs(512, 4)
     assert cfg.blocks_per_warp(512) == 2
-    assert (
-        C.group_blocks(cfg, 512, 4, True) == 0
-        and C.group_blocks(cfg, 512, 4, False) == 0
-    )
+    assert C.group_blocks(cfg, 512, 4, True) == 0 and C.group_blocks(cfg, 512, 4, False) == 0
     with pytest.raises(ValueError):
         C.grouped_placement(cfg, 512, 1)
     seen, small = set(), 0
@@ -554,9 +454,7 @@ def test_group_form_of_configs_outside_the_enumerated_space():
                 kpw = cfg.blocks_per_warp(N)
                 for row_output in (True, False):
                     G = C.group_blocks(cfg, N, eb, row_output)
-                    assert (G != 0) == (
-                        cfg.stage == "reread" and kpw >= C.GROUP_MIN_BLOCKS
-                    ), (
+                    assert (G != 0) == (cfg.stage == "reread" and kpw >= C.GROUP_MIN_BLOCKS), (
                         cfg.describe(),
                         N,
                         G,
@@ -564,9 +462,7 @@ def test_group_form_of_configs_outside_the_enumerated_space():
                     if not G:
                         small += cfg.stage == "reread"
                         continue
-                    assert (
-                        G >= 2 and G & (G - 1) == 0 and kpw % G == 0 and kpw // G >= 2
-                    )
+                    assert G >= 2 and G & (G - 1) == 0 and kpw % G == 0 and kpw // G >= 2
                     key = (N, cfg.threads_per_row, cfg.rows_per_cta, cfg.cluster, G)
                     if key in seen:
                         continue
@@ -592,13 +488,8 @@ def test_max_threads_bounds_every_member_of_the_lse_space():
             for cap in (64, 128, 256, 512, 1024):
                 got = C.lse_valid_configs(N, eb, max_threads=cap)
                 assert got == [c for c in full if c.num_threads <= cap], (N, eb, cap)
-    assert any(
-        c.num_threads == 512 and c.stage == "reread" and c.cluster > 1
-        for c in C.lse_valid_configs(151936, 4)
-    )
-    assert not any(
-        c.num_threads > 256 for c in C.lse_valid_configs(151936, 4, max_threads=256)
-    )
+    assert any(c.num_threads == 512 and c.stage == "reread" and c.cluster > 1 for c in C.lse_valid_configs(151936, 4))
+    assert not any(c.num_threads > 256 for c in C.lse_valid_configs(151936, 4, max_threads=256))
 
 
 def test_b200_odd_rows_under_the_long_row_rule():
@@ -630,9 +521,7 @@ def test_b200_odd_rows_under_the_long_row_rule():
                 assert C.padded_blocks(N) < C.B200_V1_KP_MIN
                 for M in (256, 4096):
                     for ro in (True, False):
-                        assert C.default_config(N, M, eb, sm, ro) == C.default_config(
-                            N, M, eb, 204, ro
-                        ), (N, M, eb, sm, ro)
+                        assert C.default_config(N, M, eb, sm, ro) == C.default_config(N, M, eb, 204, ro), (N, M, eb, sm, ro)
 
 
 def test_shared_default_config_is_the_rule_without_the_lse_only_rules():
@@ -681,9 +570,7 @@ def test_shared_default_config_is_the_rule_without_the_lse_only_rules():
                 )
     lse = C.default_config(151936, 4096, 4, 148, True)
     assert lse.stage == "reread" and lse.cluster > 1
-    assert lse not in set(C.all_valid_configs(151936, 4)) and lse in set(
-        C.lse_valid_configs(151936, 4)
-    )
+    assert lse not in set(C.all_valid_configs(151936, 4)) and lse in set(C.lse_valid_configs(151936, 4))
 
 
 def test_unsupported_inputs_raise_before_any_kernel():
@@ -694,9 +581,7 @@ def test_unsupported_inputs_raise_before_any_kernel():
         log_probs_batch_invariant(x, torch.zeros(4, dtype=torch.int64))
     # batch_invariant=False routes to the same entry today (no ValueError on the flag): the device check comes next
     with pytest.raises(ValueError, match="CUDA tensor"):
-        flashinfer.sampling.log_probs(
-            x, torch.zeros(4, dtype=torch.int64), batch_invariant=False
-        )
+        flashinfer.sampling.log_probs(x, torch.zeros(4, dtype=torch.int64), batch_invariant=False)
     with pytest.raises(ValueError, match="CUDA tensor"):
         flashinfer.sampling.log_softmax(x, batch_invariant=False)
 
@@ -734,9 +619,7 @@ def test_symbolic_oracle(dtype, N):
             assert same(ref[k], ex[k]), f"vectorised model {k} != symbolic spec"
         assert same(got["probs"], ex["probs"]) and same(got["logp"], ex["logp"])
         assert same(got["lse2"], ex["lse"])
-        if (
-            dtype != torch.float32
-        ):  # the 16-bit log-softmax output member against the symbolic spec
+        if dtype != torch.float32:  # the 16-bit log-softmax output member against the symbolic spec
             lp16 = flashinfer.sampling.log_softmax(x, temp, out_dtype=dtype)
             assert same(lp16, ex["logprobs_cvt"]), "GPU logprobs_cvt != symbolic spec"
 
@@ -782,12 +665,7 @@ def _reread_members(N, dtype):
     cluster -- plus the 128-thread ones at two rows per CTA (tail rows)."""
     cfgs = C.lse_valid_configs(N, dtype.itemsize)
     ref = next(c for c in cfgs if c.stage == "regs" and c.cluster == 1)
-    rr = [
-        c
-        for c in cfgs
-        if c.stage == "reread"
-        and (c.rows_per_cta == 1 or (c.rows_per_cta == 2 and c.threads_per_row == 128))
-    ]
+    rr = [c for c in cfgs if c.stage == "reread" and (c.rows_per_cta == 1 or (c.rows_per_cta == 2 and c.threads_per_row == 128))]
     return ref, rr
 
 
@@ -819,25 +697,17 @@ def test_group_and_mixed_width_forms(dtype, N):
 
     want = outs(ref, x)
     model = R.lse_reference(x, temps, ids)
-    assert (
-        same(want[0], model["probs"])
-        and same(want[1], model["logprobs"])
-        and same(want[2], model["logp"])
-    )
+    assert same(want[0], model["probs"]) and same(want[1], model["logprobs"]) and same(want[2], model["logp"])
     for c in rr:
         got = outs(c, x)
-        assert all(same(a, b) for a, b in zip(got, want, strict=True)), (
-            f"{c.describe()} differs from {ref.describe()} (N={N}, {dtype})"
-        )
+        assert all(same(a, b) for a, b in zip(got, want, strict=True)), f"{c.describe()} differs from {ref.describe()} (N={N}, {dtype})"
     for off in (1, 2, 3):
         base = torch.full((M, N + 8), float("nan"), dtype=dtype, device="cuda")
         base[:, off : off + N] = x
         xv = base[:, off : off + N]
         for c in rr[off::4]:
             got = outs(c, xv)
-            assert all(same(a, b) for a, b in zip(got, want, strict=True)), (
-                f"{c.describe()} differs on a view at column offset {off} (N={N}, {dtype})"
-            )
+            assert all(same(a, b) for a, b in zip(got, want, strict=True)), f"{c.describe()} differs on a view at column offset {off} (N={N}, {dtype})"
 
 
 #: Trainer vocabularies whose fp32 throughput picks are re-reading clusters: an odd one (one-element vectors, 593 blocks:
@@ -854,15 +724,8 @@ def test_dispatched_trainer_shape_cluster_picks(N):
     odd vocabulary's four alignment classes) against a register-kept member and the exact model, every output bit for
     bit; then through the dispatcher's own path at 256 rows with each SM count (several waves of the launched grid)."""
     dtype, eb = torch.float32, 4
-    picks = {
-        C.default_config(N, M, eb, sm, ro)
-        for sm in (148, 204)
-        for M in (1024, 4096)
-        for ro in (True, False)
-    }
-    assert all(c.stage == "reread" and c.cluster > 1 for c in picks), [
-        c.describe() for c in picks
-    ]
+    picks = {C.default_config(N, M, eb, sm, ro) for sm in (148, 204) for M in (1024, 4096) for ro in (True, False)}
+    assert all(c.stage == "reread" and c.cluster > 1 for c in picks), [c.describe() for c in picks]
     assert all(c.live_ctas(N) < c.cluster for c in picks)
     if N == 262208:
         assert {(c.cluster, c.live_ctas(N)) for c in picks} == {(16, 9)}
@@ -880,16 +743,10 @@ def test_dispatched_trainer_shape_cluster_picks(N):
 
     want = outs(x, ids, temps, config=ref)
     model = R.lse_reference(x, temps, ids)
-    assert (
-        same(want[0], model["probs"])
-        and same(want[1], model["logp"])
-        and same(want[2], model["lse"])
-    )
+    assert same(want[0], model["probs"]) and same(want[1], model["logp"]) and same(want[2], model["lse"])
     for c in sorted(picks, key=lambda c: c.describe()):
         got = outs(x, ids, temps, config=c)
-        assert all(same(a, b) for a, b in zip(got, want, strict=True)), (
-            f"{c.describe()} differs from {ref.describe()} (N={N})"
-        )
+        assert all(same(a, b) for a, b in zip(got, want, strict=True)), f"{c.describe()} differs from {ref.describe()} (N={N})"
     rows = 256
     rep = -(-rows // M)
     xb = x.repeat(rep, 1)[:rows].contiguous()
@@ -899,9 +756,7 @@ def test_dispatched_trainer_shape_cluster_picks(N):
         assert C.default_config(N, rows, eb, sm, True) in picks
         assert C.default_config(N, rows, eb, sm, False) in picks
         got = outs(xb, idb, tb, sm_count=sm)
-        assert all(same(a, b) for a, b in zip(got, wantb, strict=True)), (
-            f"the dispatched path at {rows} rows differs (N={N}, sm_count={sm})"
-        )
+        assert all(same(a, b) for a, b in zip(got, wantb, strict=True)), f"the dispatched path at {rows} rows differs (N={N}, sm_count={sm})"
 
 
 #: Vocabularies whose valid re-reading configs include thread shares of 2 and 4 blocks -- OUTSIDE the enumerated space (a
@@ -945,22 +800,14 @@ def test_reread_configs_outside_the_enumerated_space(dtype):
                 softmax_batch_invariant(x, temps, config=c),
                 log_softmax_batch_invariant(x, temps, config=c),
             ]
-            o += list(
-                log_probs_batch_invariant(x, ids, temps, return_lse=True, config=c)
-            )
+            o += list(log_probs_batch_invariant(x, ids, temps, return_lse=True, config=c))
             if dtype != torch.float32:
-                o.append(
-                    log_softmax_batch_invariant(x, temps, out_dtype=dtype, config=c)
-                )
+                o.append(log_softmax_batch_invariant(x, temps, out_dtype=dtype, config=c))
             return o
 
         want = outs(None)
         model = R.lse_reference(x, temps, ids)
-        assert (
-            same(want[0], model["probs"])
-            and same(want[1], model["logprobs"])
-            and same(want[2], model["logp"])
-        )
+        assert same(want[0], model["probs"]) and same(want[1], model["logprobs"]) and same(want[2], model["logp"])
         for c in cfgs:
             G = C.group_blocks(c, N, dtype.itemsize, True)
             assert G in (0, 2), (c.describe(), N, G)
@@ -968,9 +815,7 @@ def test_reread_configs_outside_the_enumerated_space(dtype):
             grouped += G == 2
             dead += c.cluster > 1 and c.live_ctas(N) < c.cluster
             got = outs(c)
-            assert all(same(a, b) for a, b in zip(got, want, strict=True)), (
-                f"{c.describe()} differs from the dispatcher's pick (N={N}, {dtype})"
-            )
+            assert all(same(a, b) for a, b in zip(got, want, strict=True)), f"{c.describe()} differs from the dispatcher's pick (N={N}, {dtype})"
     assert plain and grouped and dead
 
 
@@ -1002,9 +847,7 @@ def test_batch_invariance(dtype, N):
     for i in (0, 17, 63):
         one = run_all(xb[i : i + 1].clone(), ids=ids[i : i + 1])
         for k in full:
-            assert same(one[k][0], full[k][i]), (
-                f"{k}: row {i} differs between M=1 and M=64"
-            )
+            assert same(one[k][0], full[k][i]), f"{k}: row {i} differs between M=1 and M=64"
     xo = logits(13, N, dtype, seed=5)
     xo[4] = xb[17]
     io = ids_for(xo, seed=7)
@@ -1078,9 +921,7 @@ def test_temperature_forms():
     with pytest.raises(ValueError):
         softmax_batch_invariant(x, torch.ones(5, device="cuda"))
     with pytest.raises(ValueError):
-        flashinfer.sampling.softmax(
-            x, torch.ones(5, device="cuda"), batch_invariant=True
-        )
+        flashinfer.sampling.softmax(x, torch.ones(5, device="cuda"), batch_invariant=True)
 
 
 @needs_device
@@ -1103,9 +944,7 @@ def test_shared_dataflow_of_the_entries():
     # the log-softmax entry is the class's row; K ids per row are the row gathered K times (one launch), NaN per id
     assert same(flashinfer.sampling.log_softmax(x, temps), lp_row)
     # batch_invariant=False (the default) is the operator's regular kernel for these entries, today the same class
-    assert same(
-        flashinfer.sampling.log_softmax(x, temps, batch_invariant=False), lp_row
-    )
+    assert same(flashinfer.sampling.log_softmax(x, temps, batch_invariant=False), lp_row)
     assert same(flashinfer.sampling.log_probs(x, ids, temps, batch_invariant=False), lp)
     assert same(flashinfer.sampling.log_softmax(x, temps), lp_row)
     ar = torch.arange(16, device="cuda")
@@ -1120,22 +959,14 @@ def test_shared_dataflow_of_the_entries():
     assert same(flashinfer.sampling.log_probs(x, ids40.to(torch.int32), temps), lp40)
     assert same(flashinfer.sampling.log_probs(x, ids[:, None], temps), lp[:, None])
     # softmax in fp32 is the fp32 input's class: the probabilities before the output conversion
-    p32 = flashinfer.sampling.softmax(
-        x, temps, batch_invariant=True, out_dtype=torch.float32
-    )
-    assert p32.dtype == torch.float32 and same(
-        p32, flashinfer.sampling.softmax(x.float(), temps, batch_invariant=True)
-    )
+    p32 = flashinfer.sampling.softmax(x, temps, batch_invariant=True, out_dtype=torch.float32)
+    assert p32.dtype == torch.float32 and same(p32, flashinfer.sampling.softmax(x.float(), temps, batch_invariant=True))
     assert same(
-        flashinfer.sampling.softmax(
-            x, temps, batch_invariant=True, out_dtype=torch.bfloat16
-        ),
+        flashinfer.sampling.softmax(x, temps, batch_invariant=True, out_dtype=torch.bfloat16),
         flashinfer.sampling.softmax(x, temps, batch_invariant=True),
     )
     with pytest.raises(bi.BatchInvariantUnsupportedError):
-        flashinfer.sampling.softmax(
-            x, temps, batch_invariant=True, out_dtype=torch.float16
-        )
+        flashinfer.sampling.softmax(x, temps, batch_invariant=True, out_dtype=torch.float16)
     with pytest.raises(ValueError):
         flashinfer.sampling.softmax(x, temps, out_dtype=torch.float32)
 
@@ -1151,17 +982,13 @@ def test_masked_nan_and_infinite_rows():
     x[3, 7] = float("inf")
     got = run_all(x, full=True)
     ref = R.lse_reference(x, None, ids_for(x))
-    assert same(got["probs"][0], ref["probs"][0]) and bool(
-        (got["probs"][0, 10:] == 0).all()
-    )
+    assert same(got["probs"][0], ref["probs"][0]) and bool((got["probs"][0, 10:] == 0).all())
     assert same(got["lse"][0], ref["lse"][0])
     assert same(got["logprobs"][0, :10], ref["logprobs"][0, :10])
     assert bool(torch.isinf(got["logprobs"][0, 10:]).all())
     for r in (1, 2, 3):
         assert bool(torch.isnan(got["probs"][r]).all())
-        assert bool(torch.isnan(got["lse"][r])) and bool(
-            torch.isnan(got["logprobs"][r]).all()
-        )
+        assert bool(torch.isnan(got["lse"][r])) and bool(torch.isnan(got["logprobs"][r]).all())
 
 
 @needs_device
@@ -1206,9 +1033,7 @@ def test_shapes_views_and_empty_batches():
         log_probs_batch_invariant(x, ids8),
         log_probs_batch_invariant(x.contiguous(), ids8),
     )
-    xo = logits(8, N + 8, torch.bfloat16)[
-        :, :N
-    ]  # an odd pad: a 16-byte-aligned stride still, in place
+    xo = logits(8, N + 8, torch.bfloat16)[:, :N]  # an odd pad: a 16-byte-aligned stride still, in place
     assert same(softmax_batch_invariant(xo), softmax_batch_invariant(xo.contiguous()))
     x3 = logits(6, N, torch.bfloat16).view(2, 3, N)
     ids3 = torch.zeros(2, 3, dtype=torch.long, device="cuda")
@@ -1221,21 +1046,15 @@ def test_shapes_views_and_empty_batches():
     ids3k = torch.randint(0, N, (2, 3, 5), device="cuda")
     lp3k = log_probs_batch_invariant(x3, ids3k)
     assert lp3k.shape == (2, 3, 5)
-    assert same(
-        lp3k.view(6, 5), log_probs_batch_invariant(x3.view(6, N), ids3k.view(6, 5))
-    )
+    assert same(lp3k.view(6, 5), log_probs_batch_invariant(x3.view(6, N), ids3k.view(6, 5)))
     assert flashinfer.sampling.log_softmax(x3).shape == (2, 3, N)
     with pytest.raises(ValueError):
         log_probs_batch_invariant(x3, ids3.view(6))
     with pytest.raises(ValueError):
-        log_probs_batch_invariant(
-            x3, torch.zeros(2, 3, 0, dtype=torch.long, device="cuda")
-        )
+        log_probs_batch_invariant(x3, torch.zeros(2, 3, 0, dtype=torch.long, device="cuda"))
     x0 = torch.empty(0, N, device="cuda", dtype=torch.bfloat16)
     assert softmax_batch_invariant(x0).shape == (0, N)
-    lp0, lse0 = log_probs_batch_invariant(
-        x0, torch.empty(0, dtype=torch.long, device="cuda"), return_lse=True
-    )
+    lp0, lse0 = log_probs_batch_invariant(x0, torch.empty(0, dtype=torch.long, device="cuda"), return_lse=True)
     assert lp0.shape == (0,) and lse0.shape == (0,)
     for dt in (torch.float64, torch.int32):
         with pytest.raises(bi.BatchInvariantUnsupportedError, match="lse.row"):
@@ -1279,25 +1098,19 @@ def test_sanity_against_torch(dtype):
         atol=5e-3 if dtype != torch.float32 else 1e-5,
     )
     lpt = torch.log_softmax(xs, dim=-1)
-    assert torch.allclose(
-        lp, lpt[torch.arange(8, device="cuda"), ids], rtol=1e-5, atol=2e-5
-    )
+    assert torch.allclose(lp, lpt[torch.arange(8, device="cuda"), ids], rtol=1e-5, atol=2e-5)
     assert torch.allclose(lse, torch.logsumexp(xs, dim=-1), rtol=1e-6, atol=2e-5)
     # the 16-bit output member: torch's RNE conversion of the class's fp32 row, bit for bit; close to torch's row
     lpf = flashinfer.sampling.log_softmax(x, temps, batch_invariant=True)
     if dtype != torch.float32:
-        lp16 = flashinfer.sampling.log_softmax(
-            x, temps, batch_invariant=True, out_dtype=dtype
-        )
+        lp16 = flashinfer.sampling.log_softmax(x, temps, batch_invariant=True, out_dtype=dtype)
         assert lp16.dtype == dtype and same(lp16, lpf.to(dtype))
         assert torch.allclose(lp16.float(), lpt, rtol=2e-2, atol=2e-2)
         other = torch.float16 if dtype == torch.bfloat16 else torch.bfloat16
         with pytest.raises(bi.BatchInvariantUnsupportedError, match="out_dtype"):
             flashinfer.sampling.log_softmax(x, temps, out_dtype=other)
     else:
-        assert same(
-            flashinfer.sampling.log_softmax(x, temps, out_dtype=torch.float32), lpf
-        )
+        assert same(flashinfer.sampling.log_softmax(x, temps, out_dtype=torch.float32), lpf)
         with pytest.raises(bi.BatchInvariantUnsupportedError, match="out_dtype"):
             flashinfer.sampling.log_softmax(x, temps, out_dtype=torch.bfloat16)
 
@@ -1316,18 +1129,14 @@ def test_log_softmax_16bit_output_member(dtype, N):
     x = logits(M, N, dtype)
     temps = (torch.rand(M, device="cuda") * 1.5 + 0.25).to(dtype)
     for temp in (None, 0.37, temps):
-        got = flashinfer.sampling.log_softmax(
-            x, temp, batch_invariant=True, out_dtype=dtype
-        )
+        got = flashinfer.sampling.log_softmax(x, temp, batch_invariant=True, out_dtype=dtype)
         ref = R.lse_reference(x, temp)
         assert same(got, ref["logprobs_cvt"]), f"temperature {temp!r}"
         assert same(
             got,
             flashinfer.sampling.log_softmax(x, temp, batch_invariant=True).to(dtype),
         )
-    ref16 = flashinfer.sampling.log_softmax(
-        x, temps, batch_invariant=True, out_dtype=dtype
-    )
+    ref16 = flashinfer.sampling.log_softmax(x, temps, batch_invariant=True, out_dtype=dtype)
     for cfg in _config_sample(4097, dtype):  # one member of each kind
         got = log_softmax_batch_invariant(x, temps, out_dtype=dtype, config=cfg)
         assert same(got, ref16), f"config {cfg.describe()} differs"
@@ -1361,17 +1170,12 @@ def test_preallocated_outputs():
     assert same(buf32, ref_l)
     ref_l16 = flashinfer.sampling.log_softmax(x, temps, out_dtype=torch.bfloat16)
     buf16 = torch.empty_like(x)
-    assert (
-        flashinfer.sampling.log_softmax(x, temps, out_dtype=torch.bfloat16, out=buf16)
-        is buf16
-    )
+    assert flashinfer.sampling.log_softmax(x, temps, out_dtype=torch.bfloat16, out=buf16) is buf16
     assert same(buf16, ref_l16)
     ref_t, ref_lse = flashinfer.sampling.log_probs(x, ids, temps, return_lse=True)
     lpb = torch.empty(M, dtype=torch.float32, device="cuda")
     lseb = torch.empty(M, dtype=torch.float32, device="cuda")
-    t2, l2 = flashinfer.sampling.log_probs(
-        x, ids, temps, return_lse=True, out=lpb, lse_out=lseb
-    )
+    t2, l2 = flashinfer.sampling.log_probs(x, ids, temps, return_lse=True, out=lpb, lse_out=lseb)
     assert t2 is lpb and l2 is lseb and same(lpb, ref_t) and same(lseb, ref_lse)
     ids2 = torch.stack([ids, (ids + 1) % N], dim=-1)  # K ids per row
     lpk = torch.empty(M, 2, dtype=torch.float32, device="cuda")
@@ -1381,19 +1185,13 @@ def test_preallocated_outputs():
     with pytest.raises(ValueError, match="dtype"):
         flashinfer.sampling.softmax(x, batch_invariant=True, out=buf32)
     with pytest.raises(ValueError, match="shape"):
-        flashinfer.sampling.log_softmax(
-            x, out=torch.empty(M + 1, N, dtype=torch.float32, device="cuda")
-        )
+        flashinfer.sampling.log_softmax(x, out=torch.empty(M + 1, N, dtype=torch.float32, device="cuda"))
     with pytest.raises(ValueError, match="contiguous"):
-        flashinfer.sampling.log_softmax(
-            x, out=torch.empty(M, 2 * N, dtype=torch.float32, device="cuda")[:, ::2]
-        )
+        flashinfer.sampling.log_softmax(x, out=torch.empty(M, 2 * N, dtype=torch.float32, device="cuda")[:, ::2])
     with pytest.raises(ValueError, match="aligned"):
         flashinfer.sampling.log_softmax(
             x,
-            out=torch.empty(M * N + 1, dtype=torch.float32, device="cuda")[1:].view(
-                M, N
-            ),
+            out=torch.empty(M * N + 1, dtype=torch.float32, device="cuda")[1:].view(M, N),
         )
     with pytest.raises(ValueError, match="shape"):
         flashinfer.sampling.log_probs(x, ids, temps, out=lpk)
@@ -1485,9 +1283,7 @@ def test_overlap_check_is_skipped_without_buffers():
     view's the largest offset plus one, and the partial overlap is refused."""
     from flashinfer.batch_invariant import support as bi_support
 
-    bi_support.check_no_overlap(
-        [("out", None), ("lse_out", None)], [("logits", object()), ("ids", object())]
-    )
+    bi_support.check_no_overlap([("out", None), ("lse_out", None)], [("logits", object()), ("ids", object())])
     x = torch.empty(4, 8)
     assert bi_support.byte_range(x) == (x.data_ptr(), x.data_ptr() + 32 * 4)
     v = x[:, ::2]
@@ -1510,9 +1306,7 @@ def test_space_members_are_bounded_in_loads_per_thread():
             space = C.lse_valid_configs(N, eb)
             assert space, (N, eb)
             for cfg in space:
-                assert (
-                    cfg.elems_per_thread(N) // cfg.vec_elems <= C.LOADS_PER_THREAD_MAX
-                ), (
+                assert cfg.elems_per_thread(N) // cfg.vec_elems <= C.LOADS_PER_THREAD_MAX, (
                     N,
                     eb,
                     cfg.describe(),
@@ -1559,12 +1353,7 @@ def test_configuration_agreement_large_odd_vocabulary():
         key=lambda c: c.elems_per_thread(N) // c.vec_elems,
     )
     assert heaviest.elems_per_thread(N) // heaviest.vec_elems == C.LOADS_PER_THREAD_MAX
-    picks = {
-        C.default_config(N, M, 2, sm, ro)
-        for M in (1, 4096)
-        for sm in SM_COUNTS
-        for ro in (True, False)
-    }
+    picks = {C.default_config(N, M, 2, sm, ro) for M in (1, 4096) for sm in SM_COUNTS for ro in (True, False)}
     cluster = next(c for c in space if c.cluster > 1)
     for cfg in sorted(picks | {heaviest, cluster}, key=lambda c: c.describe()):
         g2 = run_all(x, ids=ids, config=cfg)
@@ -1592,13 +1381,9 @@ def test_strided_views_are_copied():
         assert v.stride(-1) != 1
         c = v.contiguous()
         assert same(softmax_batch_invariant(v), softmax_batch_invariant(c))
-        assert same(
-            flashinfer.sampling.log_softmax(v), flashinfer.sampling.log_softmax(c)
-        )
+        assert same(flashinfer.sampling.log_softmax(v), flashinfer.sampling.log_softmax(c))
         ids = torch.randint(0, N, v.shape[:-1], device="cuda")
-        assert same(
-            log_probs_batch_invariant(v, ids), log_probs_batch_invariant(c, ids)
-        )
+        assert same(log_probs_batch_invariant(v, ids), log_probs_batch_invariant(c, ids))
 
 
 @needs_device
@@ -1614,9 +1399,7 @@ def test_per_row_temperature_shapes_through_the_public_entries():
     lp_flat = flashinfer.sampling.log_softmax(x3.view(6, N), t6)
     g_flat = flashinfer.sampling.log_probs(x3.view(6, N), ids3.view(6), t6)
     for t in (t6.view(2, 3), t6, t6.cpu(), t6.view(2, 3).cpu()):
-        assert same(
-            flashinfer.sampling.softmax(x3, t, batch_invariant=True).view(6, N), p_flat
-        )
+        assert same(flashinfer.sampling.softmax(x3, t, batch_invariant=True).view(6, N), p_flat)
         assert same(flashinfer.sampling.log_softmax(x3, t).view(6, N), lp_flat)
         assert same(flashinfer.sampling.log_probs(x3, ids3, t).view(6), g_flat)
     t0 = torch.tensor(0.7, device="cuda")
@@ -1625,9 +1408,7 @@ def test_per_row_temperature_shapes_through_the_public_entries():
         flashinfer.sampling.softmax(x3, 0.7, batch_invariant=True),
     )
     with pytest.raises(ValueError):
-        flashinfer.sampling.softmax(
-            x3, torch.ones(2, device="cuda"), batch_invariant=True
-        )
+        flashinfer.sampling.softmax(x3, torch.ones(2, device="cuda"), batch_invariant=True)
     with pytest.raises(ValueError):
         flashinfer.sampling.log_probs(x3, ids3, torch.ones(3, device="cuda"))
 

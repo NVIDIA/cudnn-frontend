@@ -114,9 +114,7 @@ def evaluate(
         elif op == "ex2" or op.startswith("op:"):
             fn = syms.get(op)
             if fn is None:
-                raise NotImplementedError(
-                    f"no CPU model for the opaque primitive {op!r}; bind syms[{op!r}] to a device-produced function"
-                )
+                raise NotImplementedError(f"no CPU model for the opaque primitive {op!r}; bind syms[{op!r}] to a device-produced function")
             v = fn(memo[A[0].uid])
         elif op == "cvt_out":
             fmt = {"f32": fp32.F32, "bf16": fp32.BF16, "f16": fp32.F16}[A[1]]
@@ -154,9 +152,7 @@ def fingerprint_dag(t: Term) -> str:
         kids = [memo[a.uid] if isinstance(a, Term) else f"#{a!r}" for a in cur.args]
         if cur.op in ("add", "mul", "fmaxc"):
             kids = sorted(kids)
-        memo[cur.uid] = hashlib.sha256(
-            (cur.op + "(" + ",".join(kids) + ")").encode()
-        ).hexdigest()
+        memo[cur.uid] = hashlib.sha256((cur.op + "(" + ",".join(kids) + ")").encode()).hexdigest()
     return memo[t.uid][:16]
 
 
@@ -193,11 +189,7 @@ def sexpr(t: Term) -> str:
         if op == "x":
             out = f"(x {A[1]})"
         elif op == "const":
-            out = (
-                f"(const {A[0]!r})"
-                if isinstance(A[0], str)
-                else f"(const {float(A[0])!r})"
-            )
+            out = f"(const {A[0]!r})" if isinstance(A[0], str) else f"(const {float(A[0])!r})"
         elif op == "sym":
             out = f"(sym {A[0]})"
         elif op in ("add", "mul"):

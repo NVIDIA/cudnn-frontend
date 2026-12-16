@@ -28,9 +28,7 @@ class _TableKernel:
 
     @cute.jit
     def __call__(self, mX: cute.Tensor, mY: cute.Tensor, n: Int32, stream):
-        self.kernel(mX, mY, n).launch(
-            grid=[cute.ceil_div(n, THREADS), 1, 1], block=[THREADS, 1, 1], stream=stream
-        )
+        self.kernel(mX, mY, n).launch(grid=[cute.ceil_div(n, THREADS), 1, 1], block=[THREADS, 1, 1], stream=stream)
 
     @cute.kernel
     def kernel(self, mX: cute.Tensor, mY: cute.Tensor, n: Int32):
@@ -48,12 +46,8 @@ class _TableKernel:
 def _table_kernel(which: str):
     def compile_fn():
         f32 = cutlass.Float32
-        x_fake = cute.runtime.make_fake_tensor(
-            f32, (cute.sym_int(32),), (1,), assumed_align=16
-        )
-        y_fake = cute.runtime.make_fake_tensor(
-            f32, (cute.sym_int(32),), (1,), assumed_align=16
-        )
+        x_fake = cute.runtime.make_fake_tensor(f32, (cute.sym_int(32),), (1,), assumed_align=16)
+        y_fake = cute.runtime.make_fake_tensor(f32, (cute.sym_int(32),), (1,), assumed_align=16)
         stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
         return cute.compile(
             _TableKernel(which),

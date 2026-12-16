@@ -54,9 +54,7 @@ from .spec import (
 
 NEG_INF = float("-inf")
 NAN = float("nan")
-LSE_MODULE = (
-    "batch_invariant_sampling_lse"  # the on-disk cache module of every lse.row kernel
-)
+LSE_MODULE = "batch_invariant_sampling_lse"  # the on-disk cache module of every lse.row kernel
 
 
 @cute.jit
@@ -75,16 +73,12 @@ def _predicate(tXcX: cute.Tensor, M: Int64, N: Int32) -> cute.Tensor:
     )
     for rest_v in cutlass.range_constexpr(tXpX.shape[0]):
         for rest_k in cutlass.range_constexpr(tXpX.shape[2]):
-            tXpX[rest_v, 0, rest_k] = cute.elem_less(
-                tXcX[(0, rest_v), 0, rest_k], (M, N)
-            )
+            tXpX[rest_v, 0, rest_k] = cute.elem_less(tXcX[(0, rest_v), 0, rest_k], (M, N))
     return tXpX
 
 
 @cute.jit
-def _predicate_cols(
-    tXcX: cute.Tensor, row_ok, lim: Int32, vec: cutlass.Constexpr
-) -> cute.Tensor:
+def _predicate_cols(tXcX: cute.Tensor, row_ok, lim: Int32, vec: cutlass.Constexpr) -> cute.Tensor:
     """The per-vector predicate of one block from two per-thread scalars: ``row_ok`` (the thread's row is within ``M``) and
     ``lim = N - col0`` (``col0`` the column of the thread's first element of the block). Vector ``v`` covers the columns
     ``col0 + v vec .. col0 + v vec + vec - 1`` and is present when ``v vec < lim``: ``N`` is a multiple of ``vec`` (the API's
@@ -116,9 +110,7 @@ def _select(cond, a, b):
 
 
 @dsl_user_op
-def _map_shared_rank(
-    smem_ptr: cute.Pointer, peer_rank: Int32, *, loc=None, ip=None
-) -> Int32:
+def _map_shared_rank(smem_ptr: cute.Pointer, peer_rank: Int32, *, loc=None, ip=None) -> Int32:
     """``mapa.shared::cluster``: the address of ``smem_ptr`` in the peer CTA's shared memory (a move of bits)."""
     return Int32(
         llvm.inline_asm(
@@ -151,16 +143,12 @@ def _ld_shared_cluster_f32(addr: Int32, *, loc=None, ip=None) -> Float32:
 
 
 def _tiled_copy(mT, bits, tv_layout, tiler_mn, vtid):
-    atom = cute.make_copy_atom(
-        cute.nvgpu.CopyUniversalOp(), mT.element_type, num_bits_per_copy=bits
-    )
+    atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), mT.element_type, num_bits_per_copy=bits)
     return cute.make_tiled_copy(atom, tv_layout, tiler_mn).get_slice(vtid), atom
 
 
 def _piece_atom(dtype, n):
-    return cute.make_copy_atom(
-        cute.nvgpu.CopyUniversalOp(), dtype, num_bits_per_copy=n * dtype.width
-    )
+    return cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), dtype, num_bits_per_copy=n * dtype.width)
 
 
 def _piece_load(gX, dtype, pieces):
@@ -172,9 +160,7 @@ def _piece_load(gX, dtype, pieces):
     vals = [None] * V
     for off, n in pieces:
         src = cute.make_tensor(
-            cute.make_ptr(
-                dtype, addr + off * eb, cute.AddressSpace.gmem, assumed_align=n * eb
-            ),
+            cute.make_ptr(dtype, addr + off * eb, cute.AddressSpace.gmem, assumed_align=n * eb),
             cute.make_layout(n),
         )
         f = cute.make_rmem_tensor(cute.make_layout(n), dtype)
@@ -190,9 +176,7 @@ def _piece_store(gY, dtype, pieces, ys):
     addr = gY.iterator.toint()
     for off, n in pieces:
         dst = cute.make_tensor(
-            cute.make_ptr(
-                dtype, addr + off * eb, cute.AddressSpace.gmem, assumed_align=n * eb
-            ),
+            cute.make_ptr(dtype, addr + off * eb, cute.AddressSpace.gmem, assumed_align=n * eb),
             cute.make_layout(n),
         )
         f = cute.make_rmem_tensor(cute.make_layout(n), dtype)
@@ -266,9 +250,7 @@ class _RowLoader:
         if self.row_ok is None:
             return _predicate(tXcX, self.M, self.N)
         lim = self.N - (self.k_global(kk) * BLOCK + self.coords["lane"] * V)
-        return _predicate_cols(
-            tXcX, self.row_ok, lim, vec if vec is not None else self.k.vec
-        )
+        return _predicate_cols(tXcX, self.row_ok, lim, vec if vec is not None else self.k.vec)
 
     def key_for_block(self, kk):
         key = [0] * self.plan.n_reg
@@ -292,12 +274,8 @@ class _RowLoader:
             kg = self.k_global(kk)
             cX = cute.local_tile(self.idX, self.tiler_mn, (self.rg, kg))
             pred = self.predicate(kk, self.thr_async.partition_S(cX))
-            gT = self.thr_async.partition_S(
-                cute.local_tile(self.mX, self.tiler_mn, (self.rg, kg))
-            )
-            dT = self.thr_async.partition_D(
-                cute.local_tile(self.smem_x, self.tiler_mn, (0, kg - self.cta_base))
-            )
+            gT = self.thr_async.partition_S(cute.local_tile(self.mX, self.tiler_mn, (self.rg, kg)))
+            dT = self.thr_async.partition_D(cute.local_tile(self.smem_x, self.tiler_mn, (0, kg - self.cta_base)))
             cute.copy(self.atom_async, gT, dT, pred=pred)
             pending_ops += 1
             if pending_ops == ops_per_group:
@@ -328,30 +306,20 @@ class _RowLoader:
             if not self._staged:
                 self._stage_all()
             pred = self.predicate(kk, self.thr_async.partition_S(cX))
-            gT = self.thr_async.partition_S(
-                cute.local_tile(self.mX, self.tiler_mn, (self.rg, kg))
-            )
-            dT = self.thr_async.partition_D(
-                cute.local_tile(self.smem_x, self.tiler_mn, (0, kg - self.cta_base))
-            )
+            gT = self.thr_async.partition_S(cute.local_tile(self.mX, self.tiler_mn, (self.rg, kg)))
+            dT = self.thr_async.partition_D(cute.local_tile(self.smem_x, self.tiler_mn, (0, kg - self.cta_base)))
             fx = cute.make_fragment_like(gT)
             cute.autovec_copy(dT, fx)
-        elif (
-            self.pieces is not None
-        ):  # a full group: aligned pieces, no predicate and no fill
+        elif self.pieces is not None:  # a full group: aligned pieces, no predicate and no fill
             pred = None
             fx = _piece_load(
-                self.thr_x.partition_S(
-                    cute.local_tile(self.mX, self.tiler_mn, (self.rg, kg))
-                ),
+                self.thr_x.partition_S(cute.local_tile(self.mX, self.tiler_mn, (self.rg, kg))),
                 self.mX.element_type,
                 self.pieces,
             )
         else:
             pred = self.predicate(kk, self.thr_x.partition_S(cX))
-            gX = self.thr_x.partition_S(
-                cute.local_tile(self.mX, self.tiler_mn, (self.rg, kg))
-            )
+            gX = self.thr_x.partition_S(cute.local_tile(self.mX, self.tiler_mn, (self.rg, kg)))
             fx = cute.make_fragment_like(gX)
             fx.fill(self.mX.element_type(NEG_INF))
             cute.copy(self.atom_x, gX, fx, pred=pred)
@@ -367,9 +335,7 @@ class _RowLoader:
         return v
 
     def max_leaf(self, key):
-        return self.x(
-            key[self.ri_block] if self.ri_block is not None else 0, key[self.ri_elem]
-        )
+        return self.x(key[self.ri_block] if self.ri_block is not None else 0, key[self.ri_elem])
 
     def sum_leaf(self, key):
         fp = CuteF32
@@ -426,9 +392,7 @@ class _CutePeers(canon.Peers):
             sib_ids = list(range(step.radix))
         else:
             my = (self.warp_id // step.warp_stride) % step.radix
-            sib_ids = [
-                self.warp_id + (s - my) * step.warp_stride for s in range(step.radix)
-            ]
+            sib_ids = [self.warp_id + (s - my) * step.warp_stride for s in range(step.radix)]
         out = {k: [None] * step.radix for k in state}
         for e, k in enumerate(keys):
             out[k] = [self.xbuf[self.group, e, sid, self.lane_id] for sid in sib_ids]
@@ -448,19 +412,12 @@ class _CutePeers(canon.Peers):
             sib_ids = list(range(step.radix))
         else:
             my = (self.cta_rank // step.warp_stride) % step.radix
-            sib_ids = [
-                self.cta_rank + (s - my) * step.warp_stride for s in range(step.radix)
-            ]
+            sib_ids = [self.cta_rank + (s - my) * step.warp_stride for s in range(step.radix)]
         # a sibling rank at or beyond the live count was not launched: read rank 0 instead (it always exists) and take the
         # identity -- exactly the partial a CTA of absent leaves publishes (max: -inf; sum: +0)
-        assert self.c_live is None or all(isinstance(sid, int) for sid in sib_ids), (
-            "the live-CTA launch needs the one-factor cluster step"
-        )
+        assert self.c_live is None or all(isinstance(sid, int) for sid in sib_ids), "the live-CTA launch needs the one-factor cluster step"
         maybe = [self.c_live is not None and sid >= self.c_min for sid in sib_ids]
-        present = [
-            (Int32(sid) < self.c_live) if mb else None
-            for sid, mb in zip(sib_ids, maybe, strict=True)
-        ]
+        present = [(Int32(sid) < self.c_live) if mb else None for sid, mb in zip(sib_ids, maybe, strict=True)]
         bases = [
             _map_shared_rank(
                 self.cbuf.iterator,
@@ -472,9 +429,7 @@ class _CutePeers(canon.Peers):
         for e, k in enumerate(keys):
             off = cute.crd2idx((self.group, e, self.lane_id), self.cbuf.layout) * 4
             out[k] = [
-                _select(pr, _ld_shared_cluster_f32(b + off), Float32(self.ident))
-                if mb
-                else _ld_shared_cluster_f32(b + off)
+                _select(pr, _ld_shared_cluster_f32(b + off), Float32(self.ident)) if mb else _ld_shared_cluster_f32(b + off)
                 for b, mb, pr in zip(bases, maybe, present, strict=True)
             ]
         return out
@@ -503,11 +458,7 @@ def _n_reg_steps(plan) -> int:
 def _grp_reduce(plan, fp, leaf, G):
     """Plain Python (traced): one group's slice of the grouped plan -- its leaves (block by block), the elem fold, the block
     digit's first register factor. The group index is the loader's (a device value); the slice's key carries 0 there."""
-    assert (
-        plan.steps[0].digit == "elem"
-        and plan.steps[1].digit == "block"
-        and plan.steps[1].radix == G
-    )
+    assert plan.steps[0].digit == "elem" and plan.steps[1].digit == "block" and plan.steps[1].radix == G
     state = {}
     for kk in range(G):
         for e in range(V):
@@ -520,14 +471,8 @@ def _grp_reduce(plan, fp, leaf, G):
 
 def _grp_combine(plan, fp, parts, n):
     """Plain Python (traced): the block digit's second register factor over the groups' partials -> the thread's partial."""
-    assert (
-        plan.steps[2].digit == "block"
-        and plan.steps[2].level == "reg"
-        and plan.steps[2].radix == n
-    )
-    state = canon.apply_step(
-        plan, plan.steps[2], {(None, None, j): parts[j] for j in range(n)}, None, fp
-    )
+    assert plan.steps[2].digit == "block" and plan.steps[2].level == "reg" and plan.steps[2].radix == n
+    state = canon.apply_step(plan, plan.steps[2], {(None, None, j): parts[j] for j in range(n)}, None, fp)
     return state[plan.final_key]
 
 
@@ -577,9 +522,7 @@ def _grp_partial(
     if cutlass.const_expr(fast):
         loader.pieces = mix_pieces(mix) if mix is not None else vec_pieces(k.vec)
     loader.nm, loader.c = nm, c
-    return _grp_reduce(
-        plan, fp, loader.max_leaf if which == 0 else loader.sum_leaf, k.grp
-    )
+    return _grp_reduce(plan, fp, loader.max_leaf if which == 0 else loader.sum_leaf, k.grp)
 
 
 @cute.jit
@@ -1181,9 +1124,7 @@ class LSERowKernel:
         temp_rows: bool,
         k_slots: int = 1,
     ):
-        N = (
-            Kp * BLOCK
-        )  # a representative N of this bucket: everything below depends on N only via Kp
+        N = Kp * BLOCK  # a representative N of this bucket: everything below depends on N only via Kp
         cfg.validate(N)
         self.dtype, self.N, self.Kp, self.cfg, self.mode = dtype, N, Kp, cfg, mode
         self.temp_rows = temp_rows
@@ -1192,11 +1133,7 @@ class LSERowKernel:
         assert k_slots == 1 or (k_slots > 0 and k_slots % LANES == 0), k_slots
         self.k_slots = k_slots
         # the converted row outputs: the softmax in the input dtype, the 16-bit log-softmax member
-        self.out_dtype = (
-            dtype
-            if ((mode.probs and not mode.probs_f32) or mode.logprobs_cvt)
-            else Float32
-        )
+        self.out_dtype = dtype if ((mode.probs and not mode.probs_f32) or mode.logprobs_cvt) else Float32
         pl = cfg.placement(N)
         self.plan_max = canon.plan(max_reduction(N, None), pl)
         self.plan_sum = canon.plan(sum_reduction(N, None), pl)
@@ -1221,18 +1158,12 @@ class LSERowKernel:
         # they always did: their kernels are untouched)
         self.live = cfg.cluster > 1 and cfg.stage == "reread"
         warp_steps = [i for i, s in enumerate(self.plan_max.steps) if s.level == "warp"]
-        self.n_entries = max(
-            (len(self.plan_max.keys_at(i)) for i in warp_steps), default=0
-        )
+        self.n_entries = max((len(self.plan_max.keys_at(i)) for i in warp_steps), default=0)
         cta_steps = [i for i, s in enumerate(self.plan_max.steps) if s.level == "cta"]
-        self.n_entries_cta = max(
-            (len(self.plan_max.keys_at(i)) for i in cta_steps), default=0
-        )
+        self.n_entries_cta = max((len(self.plan_max.keys_at(i)) for i in cta_steps), default=0)
         self.elem_bytes = dtype.width // 8
         if cfg.stage == "smem":
-            assert cfg.smem_stage_ok(N, self.elem_bytes), (
-                "smem staging needs 16-byte vectors, aligned rows and a tile under budget"
-            )
+            assert cfg.smem_stage_ok(N, self.elem_bytes), "smem staging needs 16-byte vectors, aligned rows and a tile under budget"
         # the output's vector: the same element ownership, at most 16 bytes per copy
         self.vec_out = min(self.vec, max(1, 128 // self.out_dtype.width))
 
@@ -1358,9 +1289,7 @@ class LSERowKernel:
         coords = {"lane": t, "warp": w, "cta": c_rank, "grid": 0}
         row = rg.to(Int64) * rows + row_in_cta
         row_ok = row < M
-        row_c = _select(
-            row_ok, row, M - 1
-        )  # an in-bounds row index for the per-row scalar loads of tail rows
+        row_c = _select(row_ok, row, M - 1)  # an in-bounds row index for the per-row scalar loads of tail rows
 
         # ---- smem: the staged tile, the cross-warp exchange, the cross-CTA exchange ----------------------------------
         smem = cutlass.utils.SmemAllocator()
@@ -1368,9 +1297,7 @@ class LSERowKernel:
         if cutlass.const_expr(self.cfg.stage == "smem"):
             smem_x = smem.allocate_tensor(
                 mX.element_type,
-                cute.make_ordered_layout(
-                    (rows, self.cfg.blocks_per_cta(self.N) * BLOCK), order=(1, 0)
-                ),
+                cute.make_ordered_layout((rows, self.cfg.blocks_per_cta(self.N) * BLOCK), order=(1, 0)),
                 byte_alignment=16,
             )
         if cutlass.const_expr(W > 1):
@@ -1396,9 +1323,7 @@ class LSERowKernel:
                 mX.element_type,
                 num_bits_per_copy=in_bits,
             )
-            thr_async = cute.make_tiled_copy(atom_async, tv_layout, tiler_mn).get_slice(
-                vtid
-            )
+            thr_async = cute.make_tiled_copy(atom_async, tv_layout, tiler_mn).get_slice(vtid)
         idX = cute.make_identity_tensor(mX.shape)
 
         # ---- the scale ---------------------------------------------------------------------------------------------
@@ -1435,9 +1360,7 @@ class LSERowKernel:
             c_live if self.live else None,
             self.C // 2 + 1,
         )
-        peers.ident = (
-            NEG_INF  # the max pass's identity (a sibling CTA that was not launched)
-        )
+        peers.ident = NEG_INF  # the max pass's identity (a sibling CTA that was not launched)
         if cutlass.const_expr(self.grp):
             # The re-reading members run the GROUP FORM: the thread's share of `kpw` blocks as `ngrp` groups of `grp` blocks
             # in a runtime loop, each group -- warp-uniformly, so without divergence --
@@ -1453,9 +1376,7 @@ class LSERowKernel:
             cls_x = Int32(0)
             if cutlass.const_expr(self.mix):
                 # the row's alignment class: the thread's run starts a multiple of 8 elements into the row, so every lane agrees
-                ax = thr_x.partition_S(
-                    cute.local_tile(mX, tiler_mn, (rg, first_blk))
-                ).iterator.toint()
+                ax = thr_x.partition_S(cute.local_tile(mX, tiler_mn, (rg, first_blk))).iterator.toint()
                 cls_x = ((ax // self.elem_bytes) & 3).to(Int32)
             parts_m = cute.make_rmem_tensor(cute.make_layout(self.ngrp), Float32)
             for g in cutlass.range(self.ngrp, unroll=1):
@@ -1484,11 +1405,7 @@ class LSERowKernel:
                 )
             m = canon.run(
                 self.plan_max,
-                {
-                    self.plan_max.final_key: _grp_combine(
-                        self.plan_max_g, fp, parts_m, self.ngrp
-                    )
-                },
+                {self.plan_max.final_key: _grp_combine(self.plan_max_g, fp, parts_m, self.ngrp)},
                 _n_reg_steps(self.plan_max),
                 peers,
                 fp,
@@ -1529,11 +1446,7 @@ class LSERowKernel:
                 )
             s = canon.run(
                 self.plan_sum,
-                {
-                    self.plan_sum.final_key: _grp_combine(
-                        self.plan_sum_g, fp, parts_s, self.ngrp
-                    )
-                },
+                {self.plan_sum.final_key: _grp_combine(self.plan_sum_g, fp, parts_s, self.ngrp)},
                 _n_reg_steps(self.plan_sum),
                 peers,
                 fp,
@@ -1589,18 +1502,14 @@ class LSERowKernel:
 
         # ===== pass 3: the row outputs ======================================================================================
         if cutlass.const_expr(self.mode.row_output):
-            thr_y, atom_y = _tiled_copy(
-                mY, self.vec_out * mY.element_type.width, tv_layout_out, tiler_mn, vtid
-            )
+            thr_y, atom_y = _tiled_copy(mY, self.vec_out * mY.element_type.width, tv_layout_out, tiler_mn, vtid)
             inv_s = inv_sum(fp, s) if cutlass.const_expr(self.mode.probs) else None
             nlg = fp.neg(lg2s) if cutlass.const_expr(self.mode.logprobs) else None
             if cutlass.const_expr(self.grp):
                 cls_y = Int32(0)
                 if cutlass.const_expr(self.mix):
                     # the mixed-width pieces serve the loads and the stores of a block: both rows must share the class
-                    ay = thr_y.partition_S(
-                        cute.local_tile(mY, tiler_mn, (rg, first_blk))
-                    ).iterator.toint()
+                    ay = thr_y.partition_S(cute.local_tile(mY, tiler_mn, (rg, first_blk))).iterator.toint()
                     ay_cls = ((ay // (mY.element_type.width // 8)) & 3).to(Int32)
                     cls_y = _select(ay_cls == cls_x, cls_x, Int32(4))
                 for g in cutlass.range(self.ngrp, unroll=1):
@@ -1636,9 +1545,7 @@ class LSERowKernel:
                     pred_y = loader.predicate(kk, thr_y.partition_S(cY), self.vec_out)
                     gY = thr_y.partition_S(cute.local_tile(mY, tiler_mn, (rg, kg)))
                     fy = cute.make_fragment_like(gY)
-                    _row_outputs(
-                        self, loader, kk, fy, nm, c, inv_s, nlg, mY.element_type, fp
-                    )
+                    _row_outputs(self, loader, kk, fy, nm, c, inv_s, nlg, mY.element_type, fp)
                     cute.copy(atom_y, fy, gY, pred=pred_y)
 
         peers.finish()
@@ -1670,8 +1577,7 @@ def kernel_name(
 ) -> str:
     # PDL is a runtime launch argument (enable_pdl is accepted and ignored): not in the name
     return jit.sanitize_symbol_name(
-        f"lse_{mode.name}_{dtype_str}_Kp{Kp}_{cfg.describe()}_{'trow' if temp_rows else 'tconst'}"
-        + (f"_k{k_slots}" if k_slots != 1 else "")
+        f"lse_{mode.name}_{dtype_str}_Kp{Kp}_{cfg.describe()}_{'trow' if temp_rows else 'tconst'}" + (f"_k{k_slots}" if k_slots != 1 else "")
     )
 
 
@@ -1699,9 +1605,7 @@ def get_compiled_kernel(
 ):
     """The compiled kernel serving vocabulary ``N``: one per (dtype, Kp bucket, config, mode, temperature form, id slots);
     ``N``, ``M``, ``K``, the row stride and PDL are runtime arguments (``enable_pdl`` is accepted and ignored)."""
-    return _compile_bucket(
-        *_key(dtype_str, N, cfg, mode, temp_rows, enable_pdl, k_slots)
-    )
+    return _compile_bucket(*_key(dtype_str, N, cfg, mode, temp_rows, enable_pdl, k_slots))
 
 
 def precompile(
@@ -1753,14 +1657,10 @@ def _spec(
         def vector(dt, align):
             # every per-row vector has its own size symbol: the FFI entry then checks ndim / dtype only, so the
             # unused ones may be small dummies
-            return cute.runtime.make_fake_tensor(
-                dt, (cute.sym_int(32),), (1,), assumed_align=align
-            )
+            return cute.runtime.make_fake_tensor(dt, (cute.sym_int(32),), (1,), assumed_align=align)
 
         # the row output shares the input's shape symbols when it is written; otherwise it is a dummy of any shape
-        y_shape = (
-            (sym_m, sym_n) if mode.row_output else (cute.sym_int(64), cute.sym_int(32))
-        )
+        y_shape = (sym_m, sym_n) if mode.row_output else (cute.sym_int(64), cute.sym_int(32))
 
         def ids(dt, align):
             # the token ids and their log-probabilities: (rows, K) with their own size symbols (dummies when unused)

@@ -87,12 +87,8 @@ def lse_reference(
     rows = list(range(M)) if rows is None else list(rows)
     cs = _scales(temperature, M)
     xf = x.to(torch.float32)
-    ids = (
-        token_ids.detach().cpu().reshape(-1).tolist() if token_ids is not None else None
-    )
-    out: Dict[str, list] = {
-        k: [] for k in ("m", "s", "lse", "logp", "probs", "logprobs", "logprobs_cvt")
-    }
+    ids = token_ids.detach().cpu().reshape(-1).tolist() if token_ids is not None else None
+    out: Dict[str, list] = {k: [] for k in ("m", "s", "lse", "logp", "probs", "logprobs", "logprobs_cvt")}
     for r in rows:
         xr = xf[r]
         m = row_max(xr)
@@ -123,23 +119,10 @@ def lse_reference(
         out["probs"].append(p)
         out["logprobs"].append(lp)
         out["logprobs_cvt"].append(lp.to(x.dtype))
-    res = {
-        k: torch.tensor(out[k], dtype=torch.float64).to(torch.float32)
-        for k in ("m", "s", "lse", "logp")
-    }
-    res["probs"] = (
-        torch.stack(out["probs"]) if out["probs"] else torch.empty(0, N, dtype=x.dtype)
-    )
-    res["logprobs"] = (
-        torch.stack(out["logprobs"])
-        if out["logprobs"]
-        else torch.empty(0, N, dtype=torch.float32)
-    )
-    res["logprobs_cvt"] = (
-        torch.stack(out["logprobs_cvt"])
-        if out["logprobs_cvt"]
-        else torch.empty(0, N, dtype=x.dtype)
-    )
+    res = {k: torch.tensor(out[k], dtype=torch.float64).to(torch.float32) for k in ("m", "s", "lse", "logp")}
+    res["probs"] = torch.stack(out["probs"]) if out["probs"] else torch.empty(0, N, dtype=x.dtype)
+    res["logprobs"] = torch.stack(out["logprobs"]) if out["logprobs"] else torch.empty(0, N, dtype=torch.float32)
+    res["logprobs_cvt"] = torch.stack(out["logprobs_cvt"]) if out["logprobs_cvt"] else torch.empty(0, N, dtype=x.dtype)
     return res
 
 
@@ -168,9 +151,7 @@ def exact_rows(
     in_fmt = _FMT[x.dtype]
     spec = LSESpec(N, in_fmt=in_fmt, temperature=temperature is not None)
     xf = x.to(torch.float32).double()
-    ids = (
-        token_ids.detach().cpu().reshape(-1).tolist() if token_ids is not None else None
-    )
+    ids = token_ids.detach().cpu().reshape(-1).tolist() if token_ids is not None else None
     ts = None
     if temperature is not None:
         ts = (
@@ -181,17 +162,11 @@ def exact_rows(
         if len(ts) == 1 and M != 1:
             ts = ts * M
         assert len(ts) == M, (len(ts), M)
-    out: Dict[str, list] = {
-        k: [] for k in ("m", "s", "lse", "logp", "probs", "logprobs", "logprobs_cvt")
-    }
+    out: Dict[str, list] = {k: [] for k in ("m", "s", "lse", "logp", "probs", "logprobs", "logprobs_cvt")}
     for r in rows:
         xr = xf[r].tolist()
         terms = spec.outputs(r)
-        want = (
-            list(terms["probs"])
-            + list(terms["logprobs"])
-            + [terms["m"], terms["s"], terms["lse"]]
-        )
+        want = list(terms["probs"]) + list(terms["logprobs"]) + [terms["m"], terms["s"], terms["lse"]]
         if ids is not None and 0 <= ids[r] < N:
             want.append(spec.logp(r, ids[r]))
         ex2_tab: Dict[int, float] = {}
@@ -213,9 +188,7 @@ def exact_rows(
         ex2_tab.update(
             zip(
                 miss_e.keys(),
-                ex2_device(
-                    torch.tensor(list(miss_e.values()), dtype=torch.float32)
-                ).tolist(),
+                ex2_device(torch.tensor(list(miss_e.values()), dtype=torch.float32)).tolist(),
                 strict=True,
             )
         )
@@ -225,9 +198,7 @@ def exact_rows(
         lg2_tab.update(
             zip(
                 miss_l.keys(),
-                lg2_device(
-                    torch.tensor(list(miss_l.values()), dtype=torch.float32)
-                ).tolist(),
+                lg2_device(torch.tensor(list(miss_l.values()), dtype=torch.float32)).tolist(),
                 strict=True,
             )
         )
@@ -235,32 +206,15 @@ def exact_rows(
         vals = run(miss_e, miss_l)
         assert not miss_e and not miss_l
         out["probs"].append(torch.tensor(vals[:N], dtype=torch.float64).to(x.dtype))
-        out["logprobs"].append(
-            torch.tensor(vals[N : 2 * N], dtype=torch.float64).to(torch.float32)
-        )
+        out["logprobs"].append(torch.tensor(vals[N : 2 * N], dtype=torch.float64).to(torch.float32))
         # the 16-bit member: the exact fp32 row converted once (RNE) to the input dtype
-        out["logprobs_cvt"].append(
-            torch.tensor(vals[N : 2 * N], dtype=torch.float64).to(x.dtype)
-        )
+        out["logprobs_cvt"].append(torch.tensor(vals[N : 2 * N], dtype=torch.float64).to(x.dtype))
         out["m"].append(vals[2 * N])
         out["s"].append(vals[2 * N + 1])
         out["lse"].append(vals[2 * N + 2])
         out["logp"].append(vals[2 * N + 3] if len(vals) > 2 * N + 3 else float("nan"))
-    res = {
-        k: torch.tensor(out[k], dtype=torch.float64).to(torch.float32)
-        for k in ("m", "s", "lse", "logp")
-    }
-    res["probs"] = (
-        torch.stack(out["probs"]) if out["probs"] else torch.empty(0, N, dtype=x.dtype)
-    )
-    res["logprobs"] = (
-        torch.stack(out["logprobs"])
-        if out["logprobs"]
-        else torch.empty(0, N, dtype=torch.float32)
-    )
-    res["logprobs_cvt"] = (
-        torch.stack(out["logprobs_cvt"])
-        if out["logprobs_cvt"]
-        else torch.empty(0, N, dtype=x.dtype)
-    )
+    res = {k: torch.tensor(out[k], dtype=torch.float64).to(torch.float32) for k in ("m", "s", "lse", "logp")}
+    res["probs"] = torch.stack(out["probs"]) if out["probs"] else torch.empty(0, N, dtype=x.dtype)
+    res["logprobs"] = torch.stack(out["logprobs"]) if out["logprobs"] else torch.empty(0, N, dtype=torch.float32)
+    res["logprobs_cvt"] = torch.stack(out["logprobs_cvt"]) if out["logprobs_cvt"] else torch.empty(0, N, dtype=x.dtype)
     return res

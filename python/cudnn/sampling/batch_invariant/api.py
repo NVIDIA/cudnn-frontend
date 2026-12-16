@@ -75,17 +75,13 @@ def _rows(t: torch.Tensor, N: int, name: str) -> torch.Tensor:
     try:
         t2 = t.view(-1, N)
     except RuntimeError:
-        raise ValueError(
-            f"{name} of shape {tuple(t.shape)} cannot be viewed as (rows, {N}) without a copy"
-        ) from None
+        raise ValueError(f"{name} of shape {tuple(t.shape)} cannot be viewed as (rows, {N}) without a copy") from None
     if t2.stride(-1) != 1:
         raise ValueError(f"{name} must have a unit stride along the vocabulary")
     return t2
 
 
-def _temperature(
-    temperature, M: int, lead: Tuple[int, ...], device
-) -> Tuple[Optional[torch.Tensor], float]:
+def _temperature(temperature, M: int, lead: Tuple[int, ...], device) -> Tuple[Optional[torch.Tensor], float]:
     """``(per-row f32 tensor | None, host scale c)``. A scalar is rounded to binary32 and ``c = div(LOG2E, T)`` is formed
     on the host with the device's ``div.rn``; a tensor of shape ``(M,)`` or ``lead`` (the logits' leading dimensions) is
     widened / rounded (RNE) to f32 and the kernel forms ``c`` per row. The tensor's values are not validated (a device
@@ -114,15 +110,11 @@ def _temperature(
         elif tuple(t.shape) == tuple(lead):
             t = t.reshape(M)
         if t.shape != (M,):
-            raise ValueError(
-                f"temperature must have one value per row: shape ({M},) or {tuple(lead)}; got shape {tuple(temperature.shape)}"
-            )
+            raise ValueError(f"temperature must have one value per row: shape ({M},) or {tuple(lead)}; got shape {tuple(temperature.shape)}")
         return t.contiguous(), 0.0
     T = float(temperature)
     if not (T > 0.0) or not math.isfinite(T):
-        raise ValueError(
-            f"temperature must be a positive finite number; got {temperature!r}"
-        )
+        raise ValueError(f"temperature must be a positive finite number; got {temperature!r}")
     return None, scale_value(T)
 
 
@@ -131,9 +123,7 @@ def check_input(
     name: str,
     cls: str,
     archs,
-    vocab_hint: str = (
-        f"every vocabulary up to {VOCAB_COVERED} has a configuration; beyond it the row's alignment decides"
-    ),
+    vocab_hint: str = (f"every vocabulary up to {VOCAB_COVERED} has a configuration; beyond it the row's alignment decides"),
 ) -> int:
     """The device, dtype, rank and vocabulary checks shared by the mode's sampling entries (the row class, the draw,
     the support): ``BatchInvariantUnsupportedError`` naming ``cls`` on a miss; returns the vocabulary ``N``."""
@@ -141,14 +131,10 @@ def check_input(
     if x.dtype not in _DTYPE_STR:
         raise unsupported(cls, f"{name} dtype {x.dtype}", f"bf16, f16 or fp32 {name}")
     if x.dim() < 1:
-        raise unsupported(
-            cls, f"a {x.dim()}-D input", f"{name} of shape (..., vocabulary)"
-        )
+        raise unsupported(cls, f"a {x.dim()}-D input", f"{name} of shape (..., vocabulary)")
     N = int(x.shape[-1])
     if not (0 < N < MAX_VOCAB):
-        raise unsupported(
-            cls, f"a vocabulary of {N}", f"0 < vocabulary < 2^31 ({vocab_hint})"
-        )
+        raise unsupported(cls, f"a vocabulary of {N}", f"0 < vocabulary < 2^31 ({vocab_hint})")
     return N
 
 
@@ -208,12 +194,8 @@ def lse_row(
                 sm_count or device_sm_count(logits.device),
                 row_output=mode.row_output,
             )
-        except (
-            ValueError
-        ) as e:  # an empty configuration space: a long odd row beyond VOCAB_COVERED
-            raise unsupported(
-                CLASS, str(e), f"vocabularies up to {VOCAB_COVERED}"
-            ) from None
+        except ValueError as e:  # an empty configuration space: a long odd row beyond VOCAB_COVERED
+            raise unsupported(CLASS, str(e), f"vocabularies up to {VOCAB_COVERED}") from None
     else:
         config.validate(N, elem_bytes)
     if config.vec_elems > max_vec_elems(N, elem_bytes):
@@ -224,32 +206,16 @@ def lse_row(
     yb = lb = pb = None  # the caller-owned buffers, when given
     y = _dummy2(dev, torch.float32)
     if mode.row_output:
-        row_dtype = (
-            logits.dtype
-            if ((mode.probs and not mode.probs_f32) or mode.logprobs_cvt)
-            else torch.float32
-        )
+        row_dtype = logits.dtype if ((mode.probs and not mode.probs_f32) or mode.logprobs_cvt) else torch.float32
         yb = out_buffer(out, "out", tuple(logits.shape), row_dtype, logits, 16)
-        y = (
-            yb.view(M, N)
-            if yb is not None
-            else torch.empty((M, N), dtype=row_dtype, device=dev)
-        )
-        res["probs" if mode.probs else "logprobs"] = (
-            yb if yb is not None else y.view(*lead, N)
-        )
+        y = yb.view(M, N) if yb is not None else torch.empty((M, N), dtype=row_dtype, device=dev)
+        res["probs" if mode.probs else "logprobs"] = yb if yb is not None else y.view(*lead, N)
     elif out is not None:
-        raise ValueError(
-            "out is the row output's buffer: this mode writes no row output"
-        )
+        raise ValueError("out is the row output's buffer: this mode writes no row output")
     lse_t = _dummy(dev, torch.float32)
     if mode.lse:
         lb = out_buffer(lse_out, "lse_out", tuple(lead), torch.float32, logits, 4)
-        lse_t = (
-            lb.view(-1)
-            if lb is not None
-            else torch.empty(M, dtype=torch.float32, device=dev)
-        )
+        lse_t = lb.view(-1) if lb is not None else torch.empty(M, dtype=torch.float32, device=dev)
         res["lse"] = lb if lb is not None else lse_t.view(lead)
     elif lse_out is not None:
         raise ValueError("lse_out needs return_lse=True")
@@ -260,22 +226,15 @@ def lse_row(
         if token_ids is None:
             raise ValueError("token_ids are required for the log-probability output")
         if token_ids.dtype not in (torch.int32, torch.int64):
-            raise unsupported(
-                CLASS, f"token_ids of dtype {token_ids.dtype}", "int32 or int64 ids"
-            )
+            raise unsupported(CLASS, f"token_ids of dtype {token_ids.dtype}", "int32 or int64 ids")
         lead_t = tuple(lead)
         if tuple(token_ids.shape) == lead_t:
             multi = False
-        elif (
-            token_ids.dim() == len(lead_t) + 1
-            and tuple(token_ids.shape[:-1]) == lead_t
-            and token_ids.shape[-1] > 0
-        ):
+        elif token_ids.dim() == len(lead_t) + 1 and tuple(token_ids.shape[:-1]) == lead_t and token_ids.shape[-1] > 0:
             multi, K = True, int(token_ids.shape[-1])
         else:
             raise ValueError(
-                f"token_ids must have one id per row (shape {lead_t}) or K >= 1 ids per row (shape {lead_t + ('K',)}); "
-                f"got {tuple(token_ids.shape)}"
+                f"token_ids must have one id per row (shape {lead_t}) or K >= 1 ids per row (shape {lead_t + ('K',)}); " f"got {tuple(token_ids.shape)}"
             )
         tok = token_ids.to(device=dev, dtype=torch.int64).reshape(M, K).contiguous()
         pb = out_buffer(
@@ -286,20 +245,10 @@ def lse_row(
             logits,
             4,
         )
-        logp_t = (
-            pb.view(M, K)
-            if pb is not None
-            else torch.empty((M, K), dtype=torch.float32, device=dev)
-        )
-        res["logp"] = (
-            pb
-            if pb is not None
-            else (logp_t.view(*lead, K) if multi else logp_t.view(lead))
-        )
+        logp_t = pb.view(M, K) if pb is not None else torch.empty((M, K), dtype=torch.float32, device=dev)
+        res["logp"] = pb if pb is not None else (logp_t.view(*lead, K) if multi else logp_t.view(lead))
     elif logp_out is not None:
-        raise ValueError(
-            "logp_out is the token log-probabilities' buffer: this mode writes none"
-        )
+        raise ValueError("logp_out is the token log-probabilities' buffer: this mode writes none")
     # an output may not overlap another output or an input, except the row output aliasing the logits exactly (in
     # place: every thread writes the elements it read, after reading them). Not with a token gather in the same launch:
     # the token's logit may lie in a peer CTA's share, already overwritten by its row output (the public entries never
@@ -471,9 +420,7 @@ def log_probs_batch_invariant(
     never falls back."""
     if top_k is not None or top_p is not None or min_p is not None:
         if return_lse or lse_out is not None:
-            raise ValueError(
-                "return_lse is the full row's statistic: call log_probs without the filters for it"
-            )
+            raise ValueError("return_lse is the full row's statistic: call log_probs without the filters for it")
         from .draw_support_api import kept_log_probs
 
         return kept_log_probs(

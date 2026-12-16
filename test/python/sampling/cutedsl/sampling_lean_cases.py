@@ -42,9 +42,7 @@ from . import spec as sspec
 from . import sterm as term
 from . import stream
 
-LEAN_DIR = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lean"
-)
+LEAN_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lean")
 CASES_PATH = os.path.join(LEAN_DIR, "BIKernels", "SamplingCases.lean")
 
 #: The vocabularies: one slot, one block, a partial block, two blocks (a warp exchange, a cluster of 2), four blocks
@@ -148,14 +146,7 @@ def lse_cases() -> Tuple[Dict, ...]:
                 T=cfg.threads_per_row,
                 C=cfg.cluster,
                 name=cfg.describe(),
-                ps="["
-                + ", ".join(
-                    "["
-                    + ", ".join(lean_factor(f.radix, f.level) for f in pl.of(name))
-                    + "]"
-                    for name in ("block", "lane")
-                )
-                + "]",
+                ps="[" + ", ".join("[" + ", ".join(lean_factor(f.radix, f.level) for f in pl.of(name)) + "]" for name in ("block", "lane")) + "]",
                 maxkernel=term.sexpr(m_k),
                 maxspec=term.sexpr(m_spec),
                 with_sum=N in SUM_NS,
@@ -164,9 +155,7 @@ def lse_cases() -> Tuple[Dict, ...]:
                 nm_k, c = sp.alg.neg(m_k), sp.c()
                 red_s = sspec.sum_reduction(
                     N,
-                    lambda fp, i, nm_k=nm_k, c=c: sspec.weight(
-                        fp, sspec.shifted(fp, sp.leaf(0, i), nm_k, c)
-                    ),
+                    lambda fp, i, nm_k=nm_k, c=c: sspec.weight(fp, sspec.shifted(fp, sp.leaf(0, i), nm_k, c)),
                 )
                 s_k = canon.trace(canon.plan(red_s, pl), sp.alg)[(0, 0, 0)]
                 case.update(sumkernel=term.sexpr(s_k), sumspec=term.sexpr(s_spec))
@@ -204,9 +193,7 @@ def lse_out_cases() -> Tuple[Dict, ...]:
 def draw_probe(N: int) -> List[int]:
     """The probe elements of a vocabulary: the first, the end of the first slot, the first two of the second slot, the
     ends of the first block, the first elements of lane 1 (a lane-bit node), the last."""
-    return sorted(
-        {0, 7, 8, 9, 255, 256, 257, 8 * 32, 8 * 32 + 9, N - 1} & set(range(N))
-    )
+    return sorted({0, 7, 8, 9, 255, 256, 257, 8 * 32, 8 * 32 + 9, N - 1} & set(range(N)))
 
 
 @functools.lru_cache(maxsize=None)
@@ -260,13 +247,8 @@ def support_cases() -> Tuple[Dict, ...]:
         def pat_of(v):
             return SS.INF_PATTERN if v == float("inf") else SS.f32_pattern(v)
 
-        ks = [
-            (k, pat_of(SR.top_k_threshold(w, k))) for k in SUPPORT_KS + [N // 2, N - 1]
-        ]
-        ps = [
-            (SS.fixed_target(pv), pat_of(SR.top_p_threshold(w, pv, S)))
-            for pv in SUPPORT_PS
-        ]
+        ks = [(k, pat_of(SR.top_k_threshold(w, k))) for k in SUPPORT_KS + [N // 2, N - 1]]
+        ps = [(SS.fixed_target(pv), pat_of(SR.top_p_threshold(w, pv, S))) for pv in SUPPORT_PS]
         keep = SR.support_row(w, N, SS.Filters(top_k=N // 3))["mask"].tolist()  # type: ignore[attr-defined]
         kb = ssched.padded_blocks(N).bit_length() - 1
         kept_idx = [i for i, b in enumerate(keep) if b]
@@ -289,10 +271,7 @@ def support_cases() -> Tuple[Dict, ...]:
 
 def stream_cases() -> Tuple[Tuple[int, int, int, Tuple[int, int, int, int]], ...]:
     """``(seed, offset, block, words)`` of :data:`STREAM_KEYS`, the keys as their unsigned 64-bit patterns."""
-    return tuple(
-        (s & stream.MASK64, o & stream.MASK64, n, stream.block(s, o, n))
-        for s, o, n in STREAM_KEYS
-    )
+    return tuple((s & stream.MASK64, o & stream.MASK64, n, stream.block(s, o, n)) for s, o, n in STREAM_KEYS)
 
 
 def render() -> str:
@@ -326,51 +305,34 @@ def render() -> str:
         if N in SUM_NS:
             sref = f"lsePy{N}_s"
             sdefs[N] = (sref, c0["sumspec"])
-            L.append(
-                f"def {sref} : String := {_with_refs(c0['sumspec'], [(c0['maxspec'], mref)])}"
-            )
+            L.append(f"def {sref} : String := {_with_refs(c0['sumspec'], [(c0['maxspec'], mref)])}")
     for i, c in enumerate(lcs):
         N, kb = c["N"], c["kb"]
         mref, m_sx = mdefs[N]
         assert c["maxspec"] == m_sx, (N, c["name"])
-        L.append(
-            f"def lsePl{i} : List (List Factor) := {c['ps']}  -- N={N} {c['name']}"
-        )
-        L.append(
-            f"theorem lse{i}_ok : PlacementOK [{kb}, 5] lsePl{i} := by decide +kernel"
-        )
+        L.append(f"def lsePl{i} : List (List Factor) := {c['ps']}  -- N={N} {c['name']}")
+        L.append(f"theorem lse{i}_ok : PlacementOK [{kb}, 5] lsePl{i} := by decide +kernel")
         if N in PIN_NS:
             rhs = mref if c["maxkernel"] == m_sx else lean_str(c["maxkernel"])
             L.append(
                 f"theorem lse{i}_max_kernel : osexpr (Sampling.kernelMax {N} {kb} lseRow lsePl{i} (zeroCoords (flatten lsePl{i}))) = {rhs} := by decide +kernel"
             )
-            L.append(
-                f"theorem lse{i}_max_spec : osexpr (Sampling.specMax {N} {kb} lseRow) = {mref} := by decide +kernel"
-            )
+            L.append(f"theorem lse{i}_max_spec : osexpr (Sampling.specMax {N} {kb} lseRow) = {mref} := by decide +kernel")
         if N in PIN_SUM_NS:
             sref, s_sx = sdefs[N]
             assert c["sumspec"] == s_sx
-            rhs = (
-                sref
-                if c["sumkernel"] == s_sx
-                else _with_refs(c["sumkernel"], [(m_sx, mref)])
-            )
+            rhs = sref if c["sumkernel"] == s_sx else _with_refs(c["sumkernel"], [(m_sx, mref)])
             L.append(
                 f"theorem lse{i}_sum_kernel : osexpr (Sampling.kernelSumOfMax {N} {kb} lseRow none lsePl{i} (zeroCoords (flatten lsePl{i}))) = {rhs} := by decide +kernel"
             )
-            L.append(
-                f"theorem lse{i}_sum_spec : osexpr (Sampling.specSumOfMax {N} {kb} lseRow none) = {sref} := by decide +kernel"
-            )
+            L.append(f"theorem lse{i}_sum_spec : osexpr (Sampling.specSumOfMax {N} {kb} lseRow none) = {sref} := by decide +kernel")
         L.append(
             f'theorem lse{i}_inv : Sampling.OutputsEquiv (Sampling.kernelOutputs "bf16" {N} {kb} lseRow none lsePl{i} (zeroCoords (flatten lsePl{i}))) (Sampling.specOutputs "bf16" {N} {kb} lseRow none) :='
         )
         L.append(f"  Sampling.lse_end_to_end _ _ _ _ _ _ _ lse{i}_ok (coordsOK_zero _)")
     L.append(
         "def lseCases : List (Nat × Nat × String × Bool × List (List Factor)) := ["
-        + ", ".join(
-            f'({c["N"]}, {c["kb"]}, "{c["name"]}", {"true" if c["with_sum"] else "false"}, lsePl{i})'
-            for i, c in enumerate(lcs)
-        )
+        + ", ".join(f'({c["N"]}, {c["kb"]}, "{c["name"]}", {"true" if c["with_sum"] else "false"}, lsePl{i})' for i, c in enumerate(lcs))
         + "]"
     )
     for c in los:
@@ -382,28 +344,14 @@ def render() -> str:
         T = 'some (Term.sym "T")' if c["temp"] else "none"
         tag = f"lse{N}_{'T' if c['temp'] else 'noT'}"
         refs = [(s_sx, sref), (m_sx, mref)] if not c["temp"] else [(m_sx, mref)]
-        L.append(
-            f'theorem {tag}_probs0 : osexpr (Sampling.specProb "bf16" {N} {kb} lseRow ({T}) 0) = {_with_refs(c["probs0"], refs)} := by decide +kernel'
-        )
+        L.append(f'theorem {tag}_probs0 : osexpr (Sampling.specProb "bf16" {N} {kb} lseRow ({T}) 0) = {_with_refs(c["probs0"], refs)} := by decide +kernel')
         L.append(
             f'theorem {tag}_probsL : osexpr (Sampling.specProb "bf16" {N} {kb} lseRow ({T}) {N - 1}) = {_with_refs(c["probsL"], refs)} := by decide +kernel'
         )
-        L.append(
-            f'theorem {tag}_logp0 : osexpr (Sampling.specLogp "bf16" {N} {kb} lseRow ({T}) 0) = {_with_refs(c["logp0"], refs)} := by decide +kernel'
-        )
-        L.append(
-            f'theorem {tag}_logp0c : osexpr (Sampling.specLogpCvt "bf16" {N} {kb} lseRow ({T}) 0) = {_with_refs(c["logp0c"], refs)} := by decide +kernel'
-        )
-        L.append(
-            f'theorem {tag}_lse : osexpr (Sampling.specLse "bf16" {N} {kb} lseRow ({T})) = {_with_refs(c["lse"], refs)} := by decide +kernel'
-        )
-    L.append(
-        "def lseOutCases : List (Nat × Nat × Bool) := ["
-        + ", ".join(
-            f"({c['N']}, {c['kb']}, {'true' if c['temp'] else 'false'})" for c in los
-        )
-        + "]"
-    )
+        L.append(f'theorem {tag}_logp0 : osexpr (Sampling.specLogp "bf16" {N} {kb} lseRow ({T}) 0) = {_with_refs(c["logp0"], refs)} := by decide +kernel')
+        L.append(f'theorem {tag}_logp0c : osexpr (Sampling.specLogpCvt "bf16" {N} {kb} lseRow ({T}) 0) = {_with_refs(c["logp0c"], refs)} := by decide +kernel')
+        L.append(f'theorem {tag}_lse : osexpr (Sampling.specLse "bf16" {N} {kb} lseRow ({T})) = {_with_refs(c["lse"], refs)} := by decide +kernel')
+    L.append("def lseOutCases : List (Nat × Nat × Bool) := [" + ", ".join(f"({c['N']}, {c['kb']}, {'true' if c['temp'] else 'false'})" for c in los) + "]")
     # ---- the draw (Draw.lean vs sampling/draw_spec.py)
     L.append("")
     L.append(
@@ -420,22 +368,15 @@ def render() -> str:
         L.append(f"def {tref} : String := {lean_str(c['total'])}")
         if N not in DRAW_PIN_NS:
             continue
-        L.append(
-            f"theorem draw{N}_total : osexpr (Draw.total {N} {kb} drawRow) = {tref} := by decide +kernel"
-        )
+        L.append(f"theorem draw{N}_total : osexpr (Draw.total {N} {kb} drawRow) = {tref} := by decide +kernel")
         L.append(
             f"theorem draw{N}_threshold : osexpr (Draw.threshold {N} {kb} drawRow) = {_with_refs(c['threshold'], [(c['total'], tref)])} := by decide +kernel"
         )
         for i, sx in c["prefixes"].items():
-            L.append(
-                f"theorem draw{N}_p{i} : osexpr (Draw.prefixIncl {N} {kb} drawRow {i}) = {lean_str(sx)} := by decide +kernel"
-            )
+            L.append(f"theorem draw{N}_p{i} : osexpr (Draw.prefixIncl {N} {kb} drawRow {i}) = {lean_str(sx)} := by decide +kernel")
     L.append(
         "def drawCases : List (Nat × Nat × List Nat) := ["
-        + ", ".join(
-            f"({c['N']}, {c['kb']}, [{', '.join(str(i) for i in c['prefixes'])}])"
-            for c in dcs
-        )
+        + ", ".join(f"({c['N']}, {c['kb']}, [{', '.join(str(i) for i in c['prefixes'])}])" for c in dcs)
         + "]"
     )
     # ---- the support class (SupportRow.lean vs sampling/support_spec.py)
@@ -449,43 +390,23 @@ def render() -> str:
     sucs = support_cases()
     for c in sucs:
         N = c["N"]
-        L.append(
-            f"def supPats{N} : List Nat := [{', '.join(str(p) for p in c['pats'])}]"
-        )
-        L.append(
-            f"def supQ{N} : List (Nat × Nat) := [{', '.join(f'({p}, {m})' for p, m in c['q'])}]"
-        )
+        L.append(f"def supPats{N} : List Nat := [{', '.join(str(p) for p in c['pats'])}]")
+        L.append(f"def supQ{N} : List (Nat × Nat) := [{', '.join(f'({p}, {m})' for p, m in c['q'])}]")
         L.append(f"def supQf{N} : Nat → Nat := fun p => (List.lookup p supQ{N}).getD 0")
-        L.append(
-            f"def supKs{N} : List Nat := [{', '.join(str(k) for k, _ in c['ks'])}]"
-        )
-        L.append(
-            f"def supTs{N} : List Nat := [{', '.join(str(tgt) for tgt, _ in c['ps'])}]"
-        )
-        L.append(
-            f"def supKeep{N} : List Nat := [{', '.join(str(i) for i in c['keep'])}]"
-        )
+        L.append(f"def supKs{N} : List Nat := [{', '.join(str(k) for k, _ in c['ks'])}]")
+        L.append(f"def supTs{N} : List Nat := [{', '.join(str(tgt) for tgt, _ in c['ps'])}]")
+        L.append(f"def supKeep{N} : List Nat := [{', '.join(str(i) for i in c['keep'])}]")
         if N in SUPPORT_PIN_NS:
             for k, pt in c["ks"]:
-                L.append(
-                    f"theorem sup{N}_k{k} : SupportRow.topK supPats{N} {k} = {pt} := by decide +kernel"
-                )
+                L.append(f"theorem sup{N}_k{k} : SupportRow.topK supPats{N} {k} = {pt} := by decide +kernel")
             for i, (tgt, pt) in enumerate(c["ps"]):
-                L.append(
-                    f"theorem sup{N}_p{i} : SupportRow.topP supPats{N} supQf{N} {tgt} = {pt} := by decide +kernel"
-                )
-    L.append(
-        "def supCase : Nat → List Nat × (Nat → Nat) × List Nat × List Nat × List Nat"
-    )
+                L.append(f"theorem sup{N}_p{i} : SupportRow.topP supPats{N} supQf{N} {tgt} = {pt} := by decide +kernel")
+    L.append("def supCase : Nat → List Nat × (Nat → Nat) × List Nat × List Nat × List Nat")
     for c in sucs:
         N = c["N"]
         L.append(f"  | {N} => (supPats{N}, supQf{N}, supKs{N}, supTs{N}, supKeep{N})")
     L.append("  | _ => ([], fun _ => 0, [], [], [])")
-    L.append(
-        "def supportCases : List (Nat × Nat) := ["
-        + ", ".join(f"({c['N']}, {c['kb']})" for c in sucs)
-        + "]"
-    )
+    L.append("def supportCases : List (Nat × Nat) := [" + ", ".join(f"({c['N']}, {c['kb']})" for c in sucs) + "]")
     # ---- the stream (Stream.lean vs sampling/stream.py)
     L.append("")
     L.append(
@@ -494,14 +415,8 @@ def render() -> str:
     )
     scs = stream_cases()
     for i, (s, o, n, w) in enumerate(scs):
-        L.append(
-            f"theorem stream{i} : Stream.block {s} {o} {n} = ⟨{w[0]}, {w[1]}, {w[2]}, {w[3]}⟩ := by decide"
-        )
-    L.append(
-        "def streamCases : List (UInt64 × UInt64 × UInt64) := ["
-        + ", ".join(f"({s}, {o}, {n})" for s, o, n, _ in scs)
-        + "]"
-    )
+        L.append(f"theorem stream{i} : Stream.block {s} {o} {n} = ⟨{w[0]}, {w[1]}, {w[2]}, {w[3]}⟩ := by decide")
+    L.append("def streamCases : List (UInt64 × UInt64 × UInt64) := [" + ", ".join(f"({s}, {o}, {n})" for s, o, n, _ in scs) + "]")
     L.append("end BIK")
     return "\n".join(L) + "\n"
 

@@ -242,9 +242,7 @@ class LSESpec:
     def sum_reduction(self, row: int) -> Reduction:
         a = self.alg
         nm, c = a.neg(self.m(row)), self.c()
-        return sum_reduction(
-            self.N, lambda fp, i: weight(fp, shifted(fp, self.leaf(row, i), nm, c))
-        )
+        return sum_reduction(self.N, lambda fp, i: weight(fp, shifted(fp, self.leaf(row, i), nm, c)))
 
     def s(self, row: int) -> Term:
         return self.sum_reduction(row).canonical(self.alg)
@@ -278,9 +276,7 @@ class LSESpec:
         }
 
 
-def spec_fingerprint(
-    N: int, in_fmt: str = "bf16", temperature: bool = False, logprobs_cvt: bool = False
-) -> str:
+def spec_fingerprint(N: int, in_fmt: str = "bf16", temperature: bool = False, logprobs_cvt: bool = False) -> str:
     """Identifier of the numerical specification for vocabulary ``N``: a structural hash (``sterm.fingerprint_dag``,
     linear in the term DAG, so computable at every vocabulary) of the two reductions, the first and last probability (the
     last exercises the padding), the log-softmax element and the ``lse`` of row 0. With ``logprobs_cvt`` the log-softmax
@@ -288,11 +284,7 @@ def spec_fingerprint(
     ``in_fmt = "f32"`` the conversion is the identity and the receipt the plain one."""
     spec = LSESpec(N, in_fmt=in_fmt, temperature=temperature)
     outs = spec.outputs(0)
-    lp0 = (
-        outs["logprobs_cvt"][0]
-        if (logprobs_cvt and in_fmt != "f32")
-        else outs["logprobs"][0]
-    )
+    lp0 = outs["logprobs_cvt"][0] if (logprobs_cvt and in_fmt != "f32") else outs["logprobs"][0]
     parts = [
         fingerprint(outs["m"]),
         fingerprint(outs["s"]),

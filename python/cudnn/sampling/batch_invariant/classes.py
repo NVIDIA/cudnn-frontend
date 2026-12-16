@@ -76,33 +76,25 @@ def _log_softmax_fingerprint(N: int, dtype, temperature, out_dtype=None) -> str:
         if out_fmt == in_fmt and in_fmt != "f32":
             cvt = True
         elif out_fmt != "f32":
-            raise ValueError(
-                f"out_dtype {out_dtype!r}: the input dtype (the 16-bit output member) or f32 (the fp32 row)"
-            )
+            raise ValueError(f"out_dtype {out_dtype!r}: the input dtype (the 16-bit output member) or f32 (the fp32 row)")
     return spec_fingerprint(int(N), in_fmt, bool(temperature), logprobs_cvt=cvt)
 
 
-def _draw_fingerprint(
-    N: int, dtype, from_logits: bool = False, temperature: bool = False
-) -> str:
+def _draw_fingerprint(N: int, dtype, from_logits: bool = False, temperature: bool = False) -> str:
     from .draw_spec import spec_fingerprint
 
     in_fmt = _in_fmt(dtype)
     return spec_fingerprint(int(N), bool(from_logits), in_fmt, bool(temperature))
 
 
-def _support_fingerprint(
-    N: int, dtype, filters, from_logits: bool, temperature: bool = False
-) -> str:
+def _support_fingerprint(N: int, dtype, filters, from_logits: bool, temperature: bool = False) -> str:
     """The support class's fingerprint (``support_spec.py``): the filter set, the selection rules, the vocabulary
     (the sum tree the kept mass is read from), the weight form (with or without a temperature in the scale) and the
     output format. The class has no registry entry of its own: the truncated samplers' and ``log_probs``' receipts join
     it (the operators' renormalisation entries keep their own kernels; a flag there is deferred)."""
     from .support_spec import spec_fingerprint
 
-    return spec_fingerprint(
-        filters, int(N), bool(from_logits), _in_fmt(dtype), bool(temperature)
-    )
+    return spec_fingerprint(filters, int(N), bool(from_logits), _in_fmt(dtype), bool(temperature))
 
 
 def _log_probs_fingerprint(
@@ -131,16 +123,11 @@ def _log_probs_fingerprint(
     return f"{base}+{_support_fingerprint(N, dtype, filters, True, bool(temperature))}"
 
 
-def _draw_support_fingerprint(
-    N: int, dtype, filters, from_logits: bool, temperature: bool = False
-) -> str:
+def _draw_support_fingerprint(N: int, dtype, filters, from_logits: bool, temperature: bool = False) -> str:
     """The truncated samplers' receipt: the draw class's fingerprint (the tree the kept mass and the prefixes are read
     from) joined with the support class's (the kept set); no class of its own. For logits both halves embed the scale
     ``c``, so a temperature in the scale is another receipt."""
-    return (
-        f"{_draw_fingerprint(N, dtype, from_logits, temperature)}+"
-        f"{_support_fingerprint(N, dtype, filters, from_logits, temperature)}"
-    )
+    return f"{_draw_fingerprint(N, dtype, from_logits, temperature)}+" f"{_support_fingerprint(N, dtype, filters, from_logits, temperature)}"
 
 
 def _top_k_sampling_fingerprint(N: int, dtype) -> str:
@@ -161,19 +148,13 @@ def _min_p_sampling_fingerprint(N: int, dtype) -> str:
     return _draw_support_fingerprint(N, dtype, Filters(min_p=0.0), False)
 
 
-def _top_k_top_p_sampling_probs_fingerprint(
-    N: int, dtype, filter_apply_order: str = "top_k_first"
-) -> str:
+def _top_k_top_p_sampling_probs_fingerprint(N: int, dtype, filter_apply_order: str = "top_k_first") -> str:
     from .support_spec import Filters
 
-    return _draw_support_fingerprint(
-        N, dtype, Filters(top_k=1, top_p=1.0, order=filter_apply_order), False
-    )
+    return _draw_support_fingerprint(N, dtype, Filters(top_k=1, top_p=1.0, order=filter_apply_order), False)
 
 
-def _top_k_top_p_sampling_logits_fingerprint(
-    N: int, dtype, filter_apply_order: str = "top_k_first", temperature: bool = False
-) -> str:
+def _top_k_top_p_sampling_logits_fingerprint(N: int, dtype, filter_apply_order: str = "top_k_first", temperature: bool = False) -> str:
     from .support_spec import Filters
 
     return _draw_support_fingerprint(
@@ -205,12 +186,8 @@ def register(classes: Dict[str, Any], class_info: Any) -> None:
     ``temperature`` enters the scale; ``log_probs`` optionally the filters (``top_k`` / ``top_p`` / ``min_p`` /
     ``filter_apply_order``: the kept-set log-probability's joined receipt)."""
     dims = ("N", "dtype", "temperature")
-    classes["softmax"] = class_info(
-        "lse.row", dims, _lse_row_fingerprint, ("out_dtype",)
-    )
-    classes["log_softmax"] = class_info(
-        "lse.row", dims, _log_softmax_fingerprint, ("out_dtype",)
-    )
+    classes["softmax"] = class_info("lse.row", dims, _lse_row_fingerprint, ("out_dtype",))
+    classes["log_softmax"] = class_info("lse.row", dims, _log_softmax_fingerprint, ("out_dtype",))
     classes["log_probs"] = class_info(
         "lse.row",
         dims,
@@ -220,25 +197,15 @@ def register(classes: Dict[str, Any], class_info: Any) -> None:
     # the inverse-CDF draw (draw_api.py): one class with two weight forms (the given probabilities / the lse.row weights
     # of the logits, with or without a temperature in the scale), hence the fingerprints per vocabulary; the input dtype
     # enters nothing
-    classes["sampling_from_probs"] = class_info(
-        "sample.icdf.v1", ("N", "dtype"), _draw_probs_fingerprint
-    )
-    classes["sampling_from_logits"] = class_info(
-        "sample.icdf.v1", ("N", "dtype"), _draw_logits_fingerprint, ("temperature",)
-    )
+    classes["sampling_from_probs"] = class_info("sample.icdf.v1", ("N", "dtype"), _draw_probs_fingerprint)
+    classes["sampling_from_logits"] = class_info("sample.icdf.v1", ("N", "dtype"), _draw_logits_fingerprint, ("temperature",))
     # the truncated samplers (draw_support_api.py): the support class's kept set, then the draw class over it -- the
     # fingerprint joins the two (the filter set per entry, the order a dimension of the top-k + top-p entries); the dtype
     # is validated and enters nothing (both constituents widen a 16-bit input exactly and convert no output)
     joined = "sample.icdf.v1+support.row.v1"
-    classes["top_k_sampling_from_probs"] = class_info(
-        joined, ("N", "dtype"), _top_k_sampling_fingerprint
-    )
-    classes["top_p_sampling_from_probs"] = class_info(
-        joined, ("N", "dtype"), _top_p_sampling_fingerprint
-    )
-    classes["min_p_sampling_from_probs"] = class_info(
-        joined, ("N", "dtype"), _min_p_sampling_fingerprint
-    )
+    classes["top_k_sampling_from_probs"] = class_info(joined, ("N", "dtype"), _top_k_sampling_fingerprint)
+    classes["top_p_sampling_from_probs"] = class_info(joined, ("N", "dtype"), _top_p_sampling_fingerprint)
+    classes["min_p_sampling_from_probs"] = class_info(joined, ("N", "dtype"), _min_p_sampling_fingerprint)
     classes["top_k_top_p_sampling_from_probs"] = class_info(
         joined,
         ("N", "dtype"),

@@ -42,9 +42,7 @@ def register_self_served(class_prefix: str, operator: str) -> None:
     _SELF_SERVED[class_prefix] = operator
 
 
-def unsupported(
-    class_name: str, what: str, limit: str
-) -> BatchInvariantUnsupportedError:
+def unsupported(class_name: str, what: str, limit: str) -> BatchInvariantUnsupportedError:
     for prefix, operator in _SELF_SERVED.items():
         if class_name == prefix or class_name.startswith((prefix + ".", prefix + "_")):
             return BatchInvariantUnsupportedError(
@@ -89,9 +87,7 @@ def is_supported_device(device: torch.device, archs: Iterable[Tuple[int, int]]) 
     return is_cute_dsl_available() and is_cute_dsl_arch_supported(*cc)
 
 
-def check_device(
-    device: torch.device, class_name: str, archs: Iterable[Tuple[int, int]]
-) -> Tuple[int, int]:
+def check_device(device: torch.device, class_name: str, archs: Iterable[Tuple[int, int]]) -> Tuple[int, int]:
     """The compute capability of ``device``, or :class:`BatchInvariantUnsupportedError` naming the limit; ``archs`` are
     the compute capabilities the class ``class_name`` supports.
 
@@ -104,9 +100,7 @@ def check_device(
 
 
 @functools.lru_cache(maxsize=None)
-def _check_device_arch(
-    device: torch.device, class_name: str, archs: Tuple[Tuple[int, int], ...]
-) -> Tuple[int, int]:
+def _check_device_arch(device: torch.device, class_name: str, archs: Tuple[Tuple[int, int], ...]) -> Tuple[int, int]:
     """Validate an operand device before selecting the implementation for its architecture."""
     if device.type != "cuda":
         raise unsupported(
@@ -127,9 +121,7 @@ def _check_device_arch(
 
 
 @functools.lru_cache(maxsize=None)
-def _check_device_cached(
-    device: torch.device, class_name: str, archs: Tuple[Tuple[int, int], ...]
-) -> Tuple[int, int]:
+def _check_device_cached(device: torch.device, class_name: str, archs: Tuple[Tuple[int, int], ...]) -> Tuple[int, int]:
     cc = _check_device_arch(device, class_name, archs)
     from ..cute_dsl.availability import (
         is_cute_dsl_arch_supported,
@@ -176,9 +168,7 @@ def out_buffer(
     if not t.is_contiguous():
         raise ValueError(f"{name} must be contiguous")
     if t.data_ptr() % align:
-        raise ValueError(
-            f"{name} must be {align}-byte aligned (its storage offset is not)"
-        )
+        raise ValueError(f"{name} must be {align}-byte aligned (its storage offset is not)")
     return t
 
 
@@ -191,9 +181,7 @@ def byte_range(t: torch.Tensor) -> Tuple[int, int]:
         return (start, start)
     if t.is_contiguous():
         return (start, start + numel * t.element_size())
-    extent = 1 + sum(
-        (n - 1) * s for n, s in zip(t.shape, t.stride(), strict=True) if n > 1
-    )
+    extent = 1 + sum((n - 1) * s for n, s in zip(t.shape, t.stride(), strict=True) if n > 1)
     return (start, start + extent * t.element_size())
 
 
@@ -215,17 +203,13 @@ def check_no_overlap(outputs, inputs, in_place=()):
     for i, (n, r) in enumerate(outs):
         for m, q in outs[i + 1 :]:
             if overlap(r, q):
-                raise ValueError(
-                    f"{n} and {m} overlap in memory: the outputs need distinct buffers"
-                )
+                raise ValueError(f"{n} and {m} overlap in memory: the outputs need distinct buffers")
         for m, q in ins:
             if overlap(r, q):
                 if (n, m) in in_place and r == q:
                     continue
                 how = " without aliasing it exactly" if (n, m) in in_place else ""
-                raise ValueError(
-                    f"{n} overlaps {m} in memory{how}: an output buffer may not overlap an input"
-                )
+                raise ValueError(f"{n} overlaps {m} in memory{how}: an output buffer may not overlap an input")
 
 
 _scratch: dict = {}

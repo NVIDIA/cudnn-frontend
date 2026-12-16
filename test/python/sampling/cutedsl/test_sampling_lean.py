@@ -21,30 +21,22 @@ import pytest
 from flashinfer.batch_invariant.sampling import lean_cases
 
 LAKE = shutil.which("lake") or os.path.expanduser("~/.elan/bin/lake")
-needs_lake = pytest.mark.skipif(
-    not os.path.exists(LAKE), reason="Lean toolchain (elan / lake) not installed"
-)
+needs_lake = pytest.mark.skipif(not os.path.exists(LAKE), reason="Lean toolchain (elan / lake) not installed")
 
 
 def test_generated_cases_are_current():
     with open(lean_cases.CASES_PATH) as f:
         committed = f.read()
-    assert committed == lean_cases.render(), (
-        "regenerate with: python -m flashinfer.batch_invariant.sampling.lean_cases"
-    )
+    assert committed == lean_cases.render(), "regenerate with: python -m flashinfer.batch_invariant.sampling.lean_cases"
     cases = lean_cases.lse_cases()
     assert len(cases) >= 10
     assert {c["C"] for c in cases} >= {1, 2, 4}  # single-CTA and cluster placements
     assert len(lean_cases.lse_out_cases()) == 2 * len(lean_cases.SUM_NS)
     assert len(lean_cases.draw_cases()) == len(lean_cases.DRAW_NS) == 4
-    assert all(
-        len(c["prefixes"]) >= 2 for c in lean_cases.draw_cases()
-    )  # N = 8: elements 0 and 7
+    assert all(len(c["prefixes"]) >= 2 for c in lean_cases.draw_cases())  # N = 8: elements 0 and 7
     assert len(lean_cases.stream_cases()) == len(lean_cases.STREAM_KEYS) >= 6
     assert len(lean_cases.support_cases()) == len(lean_cases.SUPPORT_NS) == 2
-    assert all(
-        len(c["ks"]) == 6 and len(c["ps"]) == 6 for c in lean_cases.support_cases()
-    )
+    assert all(len(c["ks"]) == 6 and len(c["ps"]) == 6 for c in lean_cases.support_cases())
     assert "sorry" not in committed and "native_decide" not in committed
 
 
