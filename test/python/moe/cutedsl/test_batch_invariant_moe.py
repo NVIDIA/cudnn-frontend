@@ -3,6 +3,7 @@
 
 """Forward-only routed experts. The rollout API has no gradient entry."""
 
+import functools
 import re
 import warnings
 from pathlib import Path
@@ -51,17 +52,13 @@ def prepare(r, w1, w2, identity=False):
     kw = dict(hidden_states_scale_global=2.0, intermediate_scale_global=1.0) if r == "fp8_per_tensor" else {}
     if r == "nvfp4_static":
         kw.update(intermediate="static", intermediate_scales=torch.full((w1.shape[0],), 448.0, device=w1.device))
-    return cudnn.ops.prepare_batch_invariant_moe_weights(
-        w1, w2, recipe="nvfp4" if r == "nvfp4_static" else r, gated=not identity, activation="identity" if identity else None, **kw
+    return cudnn.ops.moe_prepare_weights(
+        w1, w2, batch_invariant=True, recipe="nvfp4" if r == "nvfp4_static" else r, gated=not identity, activation="identity" if identity else None, **kw
     )
 
 
 def forward(r):
-    if r == "bf16":
-        return cudnn.ops.batch_invariant_moe_bf16_forward
-    if r == "fp8_per_tensor":
-        return cudnn.ops.batch_invariant_moe_fp8_per_tensor_forward
-    return cudnn.ops.batch_invariant_moe_fp4_forward
+    return functools.partial(cudnn.ops.moe_forward, batch_invariant=True)
 
 
 @pytest.mark.L0
@@ -300,14 +297,14 @@ def test_nvfp4_global_scales():
     # and preserves the other experts through their own global scales.
     peak = 448.0 * 6
     fc2_scales = torch.tensor([peak, peak, peak / 4, peak / 8], device=x.device)
-    w = cudnn.ops.prepare_batch_invariant_moe_weights(w1, w2, global_scales=(peak, fc2_scales), **kwargs)
+    w = cudnn.ops.moe_prepare_weights(w1, w2, batch_invariant=True, global_scales=(peak, fc2_scales), **kwargs)
     y = forward("nvfp4")(x[:experts], w, ids, scores)
     factors = x.new_tensor([1, 1, 4, 8])[:, None]
     assert_bitwise(y, {"output": x[:experts] * factors})
 
     for invalid in (fc2_scales, (peak,), (peak, fc2_scales, peak)):
         with pytest.raises(ValueError, match="global_scales"):
-            cudnn.ops.prepare_batch_invariant_moe_weights(w1, w2, global_scales=invalid, **kwargs)
+            cudnn.ops.moe_prepare_weights(w1, w2, batch_invariant=True, global_scales=invalid, **kwargs)
 
 
 @pytest.mark.L0
@@ -325,8 +322,8 @@ def test_fp8_weight_calibration_bounded_memory():
         torch.cuda.reset_peak_memory_stats()
         base = torch.cuda.memory_allocated()
         with torch.enable_grad():
-            packed = cudnn.ops.prepare_batch_invariant_moe_weights(
-                p1, p2, recipe="fp8_per_tensor", hidden_states_scale_global=2.0, intermediate_scale_global=1.5
+            packed = cudnn.ops.moe_prepare_weights(
+                p1, p2, batch_invariant=True, recipe="fp8_per_tensor", hidden_states_scale_global=2.0, intermediate_scale_global=1.5
             )
         retained = torch.cuda.memory_allocated() - base
         temp_overhead = torch.cuda.max_memory_allocated() - base - retained
@@ -341,8 +338,8 @@ def test_fp8_weight_calibration_bounded_memory():
     assert temp_32 < 4 * 1024 * 1024 and (temp_32 - temp_8) < 2 * 1024 * 1024, (temp_8, temp_32)
 
     for e in (0, 1, 7, 31):
-        single = cudnn.ops.prepare_batch_invariant_moe_weights(
-            fc1[e : e + 1], fc2[e : e + 1], recipe="fp8_per_tensor", hidden_states_scale_global=2.0, intermediate_scale_global=1.5
+        single = cudnn.ops.moe_prepare_weights(
+            fc1[e : e + 1], fc2[e : e + 1], batch_invariant=True, recipe="fp8_per_tensor", hidden_states_scale_global=2.0, intermediate_scale_global=1.5
         )
         assert_bitwise(
             {"w1q": packed_32.w1q[e], "w2q": packed_32.w2q[e], "s_w1": packed_32.s_w1[e : e + 1], "s_w2": packed_32.s_w2[e : e + 1]},
@@ -440,16 +437,28 @@ def test_routing_and_input_validation(monkeypatch):
     assert_bitwise({"row0": nan_out[:1]}, {"row0": twin_out}, "NaN logit skipped")
     assert torch.isnan(nan_out[1]).all()
 
-    # Cross-recipe option rejection in prepare_batch_invariant_moe_weights.
+    # Cross-recipe option rejection in moe_prepare_weights.
     with pytest.raises(ValueError, match="fp8_per_tensor"):
-        cudnn.ops.prepare_batch_invariant_moe_weights(w1, w2, recipe="bf16", hidden_states_scale_global=1.0)
+        cudnn.ops.moe_prepare_weights(w1, w2, batch_invariant=True, recipe="bf16", hidden_states_scale_global=1.0)
     with pytest.raises(ValueError, match="nvfp4"):
-        cudnn.ops.prepare_batch_invariant_moe_weights(w1, w2, recipe="mxfp4", intermediate="static")
+        cudnn.ops.moe_prepare_weights(w1, w2, batch_invariant=True, recipe="mxfp4", intermediate="static")
     with pytest.raises(ValueError, match="FP4"):
-        cudnn.ops.prepare_batch_invariant_moe_weights(w1, w2, recipe="bf16", device=x.device)
+        cudnn.ops.moe_prepare_weights(w1, w2, batch_invariant=True, recipe="bf16", device=x.device)
+
+    # batch_invariant=True is required, and an option of another recipe is rejected.
+    with pytest.raises(ValueError, match="batch_invariant=True"):
+        cudnn.ops.moe_prepare_weights(w1, w2, recipe="bf16")
+    with pytest.raises(ValueError, match="batch_invariant=True"):
+        cudnn.ops.moe_forward(x, w, ids, scales)
+    with pytest.raises(TypeError, match="moe_prepare_weights"):
+        fn(x, (w1, w2), ids, scales)
+    with pytest.raises(ValueError, match="FP4"):
+        fn(x, w, ids, scales, sf_layout="linear")
 
     # Misaligned / non-contiguous FP4 and MXFP8 activation packs.
     w_mxfp4 = prepare("mxfp4", w1, w2)
+    with pytest.raises(ValueError, match="bf16"):
+        forward("mxfp4")(x, w_mxfp4, ids, scales, finalize=False)
     pack4 = cudnn.ops.mxfp4_quantize_forward(x[:8], sf_layout="128x4")
     with pytest.raises(TypeError, match="2-D 128x4"):
         forward("mxfp4")((pack4["fp4"], pack4["sf"].reshape(64, 8)), w_mxfp4, ids[:8], scales[:8], sf_layout="128x4")
@@ -466,14 +475,14 @@ def test_routing_and_input_validation(monkeypatch):
 
     monkeypatch.setattr(qapi, "cutedsl_requirement_error", lambda what, floor=None: f"{what} requires CuTe DSL >= 99.0.0")
     with pytest.raises(ImportError, match="99.0.0"):
-        cudnn.ops.prepare_batch_invariant_moe_weights(w1, w2, recipe="bf16")
+        cudnn.ops.moe_prepare_weights(w1, w2, batch_invariant=True, recipe="bf16")
     monkeypatch.undo()
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (10, 7))
     monkeypatch.setattr(qapi, "cutedsl_arch_requirement_error", lambda cc: None)
     monkeypatch.setattr(qapi, "_dsl_compiler_version", lambda: (12, 9))
     with pytest.raises(ImportError, match="13.4"):
-        cudnn.ops.prepare_batch_invariant_moe_weights(w1, w2, recipe="bf16")
+        cudnn.ops.moe_prepare_weights(w1, w2, batch_invariant=True, recipe="bf16")
 
 
 @pytest.mark.L0
