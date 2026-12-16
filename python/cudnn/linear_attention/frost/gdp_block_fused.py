@@ -562,6 +562,21 @@ class GdpBlockFused:
     def _saved_rows(self, saved, operands) -> tuple:
         return check_saved(self.heads, saved, operands[:6], operands[11], self.device)
 
+    def _saved_fields(self, saved, operands) -> tuple:
+        """The record's buffers; the full checks when the entry has no launcher or a flag its signature does not hold is set."""
+        import torch
+
+        if type(saved) is GdpBlockSaved and self.device_index >= 0:
+            rows = (saved.q, saved.k, saved.v, saved.gate, saved.beta, saved.core)
+            try:
+                flagged = any(map(self._is_neg, rows)) or (torch.is_grad_enabled() and any(t.requires_grad for t in rows))
+            except (TypeError, AttributeError):
+                flagged = True  # a field that is no tensor
+            if not flagged:
+                return rows
+        check_binding(self.heads, *operands, device=self.device)
+        return self._saved_rows(saved, operands)
+
     def _bump_rows(self, rows) -> None:
         import torch
 
@@ -684,9 +699,8 @@ class GdpBlockFused:
         differentiated = torch.is_grad_enabled() and any(isinstance(t, torch.Tensor) and t.requires_grad for t in operands[:6])
         _refuse_out_grad(out)
         rows = ()
-        if saved is not None:  # on every call: a replayed signature holds neither the grad flag nor the lazy negative bit
-            check_binding(self.heads, *operands, device=self.device)
-            rows = self._saved_rows(saved, operands)
+        if saved is not None:
+            rows = self._saved_fields(saved, operands)
         if self.device_index < 0:
             check_support(self.heads, *operands, device=self.device)
             raise NotImplementedError(f"{NAME} serves CUDA tensors only; the entry was built for {self.device}")
