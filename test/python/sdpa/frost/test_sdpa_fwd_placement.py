@@ -1493,9 +1493,8 @@ def _native_d128_split_binding() -> bool:
 
 @pytest.mark.L0
 @pytest.mark.parametrize("cc,sms,s_q", [((10, 0), 148, 768), ((10, 3), 148, 768), ((10, 3), 152, 768), ((10, 3), 152, 800)])
-def test_sm100_thd_split_keeps_its_lead_past_the_small_launch_entry(cc, sms, s_q):
-    """A nonpaged THD GQA graph the SM100 row splits over KV keys apart from the unsplit small-launch table class and keeps the
-    split lead, even where the unsplit twin of the same launch trails."""
+def test_sm100_thd_split_keeps_its_lead_apart_from_the_packed_class(cc, sms, s_q):
+    """A nonpaged THD GQA graph the SM100 row splits over KV keys apart from the unsplit packed class and keeps the split lead."""
     from cudnn.sdpa import placement_table
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
@@ -1513,7 +1512,7 @@ def test_sm100_thd_split_keeps_its_lead_past_the_small_launch_entry(cc, sms, s_q
     unsplit = f(s_kv=2048)
     assert heuristics.nonpaged_thd_split_choice(heuristics.sm100_legacy_policy_spec().capabilities, unsplit)[0] == 1
     assert placement_table.class_key(_SM100, unsplit)[8] == "gqa"
-    assert placement.place(row, unsplit) == placement.TRAIL
+    assert placement.place(row, unsplit) == placement.LEAD
 
 
 @pytest.mark.L0
@@ -1533,13 +1532,77 @@ def test_sm100_short_thd_pack_first_requires_plain_attention(cc, feature):
 
 
 @pytest.mark.L0
-def test_sm100_short_thd_pack_first_leaves_split_graphs_alone():
-    """PACK_GQA-first for short mask-free THD GQA applies to unsplit graphs only."""
+def test_sm100_thd_pack_first_leaves_split_graphs_alone():
+    """PACK_GQA-first for mask-free THD GQA applies to unsplit graphs only, at any length."""
     caps = heuristics.sm100_legacy_policy_spec().capabilities
-    short = _facts(h_q=24, h_kv=3, s_q=256, s_kv=1024, thd=True, causal=False, bottom_right=False)
-    assert heuristics._sm100_short_mask_free_thd_pack(caps, short)
+    for s_q in (256, 16384):
+        assert heuristics._sm100_mask_free_thd_pack(caps, _facts(h_q=24, h_kv=3, s_q=s_q, s_kv=s_q, thd=True, causal=False, bottom_right=False))
     if not _native_d128_split_binding():
         pytest.skip("this backend binding does not offer the native nonpaged split")
     split = _facts(h_q=24, h_kv=3, s_q=256, s_kv=8192, thd=True, causal=False, bottom_right=False)
     assert heuristics.nonpaged_thd_split_choice(caps, split)[0] > 1
-    assert not heuristics._sm100_short_mask_free_thd_pack(caps, split)
+    assert not heuristics._sm100_mask_free_thd_pack(caps, split)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("bounded", [False, True])
+def test_sm100_thd_mask_free_gqa_places_by_packability_not_length(cc, bounded):
+    """Mask-free nonpaged THD GQA on SM100: a group the row packs (whole or in part) leads with a packed plan first from S 512
+    up, exact or under a declared envelope; a group it cannot pack keys `gqa_unpacked` and trails."""
+    from cudnn.sdpa import placement_table
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    row = next(s for s in ENGINE_SPECS if s.name == _SM100)
+
+    def f(h_q, s):
+        return _facts(h_q=h_q, h_kv=8, s_q=s, s_kv=s, b=4, thd=True, causal=False, bottom_right=False, device_cc=cc, shape_overrides=bounded)
+
+    for s in (512, 4096, 65536):
+        for h_q in (32, 48, 64):
+            x = f(h_q, s)
+            if heuristics.nonpaged_thd_split_choice(heuristics.sm100_legacy_policy_spec().capabilities, x)[0] > 1:
+                continue
+            assert placement_table.class_key(_SM100, x)[8] == "gqa"
+            assert placement.place(row, x) == placement.LEAD
+            assert heuristics._pack_gqa_points(heuristics.sm100_legacy_policy_spec().capabilities, x, 128)[0] is True
+        unpackable = f(40, s)
+        assert placement_table.class_key(_SM100, unpackable)[8] == "gqa_unpacked"
+        assert placement.place(row, unpackable) == placement.TRAIL
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("s_q", [8, 25, 26, 128, 2048])
+def test_sm100_thd_mask_free_class_follows_the_first_candidates_packing(cc, s_q):
+    """The class reads the row's first FROST candidate: a group 5 graph whose short Q fits one tile (where single-Q could pack
+    the whole group) still runs an unpacked multi-Q first, so it keys `gqa_unpacked`, and no unpacked FROST plan leads."""
+    from cudnn.sdpa import placement_table
+    from cudnn.engines.manifest import MANIFEST
+
+    offered = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()
+    x = _facts(b=32, h_q=40, h_kv=8, s_q=s_q, s_kv=2048, thd=True, causal=False, bottom_right=False, device_cc=cc)
+    plans = heuristics.propose("A", x, offered)
+    first = next(p for p in plans if not is_backend_block(p))
+    if first.knobs.pack_gqa is not True:
+        assert placement_table.class_key(_SM100, x)[8] != "gqa"
+        assert is_backend_block(plans[0])
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
+def test_sm100_thd_mask_free_bounded_short_q_keeps_its_own_phase(cc):
+    """A declared envelope of at most 128 query rows keys `prefill_short_q`, which the packed study did not time: it keeps the
+    backend, while 129 rows lead like any longer envelope."""
+    from cudnn.sdpa import placement_table
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    row = next(s for s in ENGINE_SPECS if s.name == _SM100)
+
+    def f(s):
+        return _facts(b=4, h_q=32, h_kv=8, s_q=s, s_kv=s, thd=True, causal=False, bottom_right=False, device_cc=cc, shape_overrides=True)
+
+    assert placement_table.class_key(_SM100, f(128))[4] == "prefill_short_q"
+    assert placement.place(row, f(128)) == placement.TRAIL
+    assert placement_table.class_key(_SM100, f(129))[4] == "prefill"
+    assert placement.place(row, f(129)) == placement.LEAD

@@ -2812,13 +2812,10 @@ def _prefer_thd_pack_gqa(caps: Capabilities, facts) -> bool:
     )
 
 
-SM100_MASK_FREE_THD_PACK_MAX_S_Q = 512
-
-
-def _sm100_short_mask_free_thd_pack(caps: Capabilities, facts) -> bool:
-    """Nonpaged mask-free THD d128 bf16 GQA prefill on the SM100 half row whose longest sequence is at most
-    SM100_MASK_FREE_THD_PACK_MAX_S_Q tokens: packing leads. Longer sequences keep unpacked first (no measured gain), and a graph the
-    native split serves keeps its own order."""
+def _sm100_mask_free_thd_pack(caps: Capabilities, facts) -> bool:
+    """Nonpaged mask-free THD d128 bf16 GQA prefill on the SM100 half row: packing leads at every length (unpacked loses on short
+    multi-sequence batches and only matches it on long ones), so a declared envelope gets the same order as exact lengths. A
+    graph the native split serves keeps its own order."""
     return (
         _sm100_f16(caps, facts)
         and facts.dtype == cudnn.data_type.BFLOAT16
@@ -2830,7 +2827,6 @@ def _sm100_short_mask_free_thd_pack(caps: Capabilities, facts) -> bool:
         and not (facts.right_band_widening or facts.has_sink)
         and not facts.has_epilogue_gate
         and not _thd_decode_leg(caps, facts)
-        and facts.s_q <= SM100_MASK_FREE_THD_PACK_MAX_S_Q
         and nonpaged_thd_split_choice(caps, facts)[0] <= 1
     )
 
@@ -2892,7 +2888,7 @@ def _pack_gqa_points(caps: Capabilities, facts, tile_m: int, cga: Optional[int] 
         # Other envelope widths, exact D256 included, keep their order (unmeasured as a default).
         packed_shape = _selected_d_shape(caps, facts, SdpaFwdKnobs(pack_gqa=True, split_kv=split_kv, cga=cga))
         measured = (facts.d_qk, facts.d_v) in ((192, 192), (512, 512)) and _rubin_paged_thd_pack(facts, packed_shape, split_kv, cga)
-        prefer = _prefer_thd_pack_gqa(caps, facts) or measured or _sm100_short_mask_free_thd_pack(caps, facts)
+        prefer = _prefer_thd_pack_gqa(caps, facts) or measured or _sm100_mask_free_thd_pack(caps, facts)
         return (True, False) if prefer else (False, True)
     tile_q = _pack_gqa_tile_q(caps, facts, tile_m, cga)
     if caps.sm_lo == 90 and caps.sm_hi == 90:
