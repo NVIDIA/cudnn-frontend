@@ -3542,7 +3542,8 @@ def test_a_replay_that_does_not_follow_a_replay_is_handed_the_run_by_the_hosts_a
         recorded, state = self.recorded, self.state
         calls.append(self.record.count)
         if len(calls) == 1 or (recorded.cursor.position == state.position and recorded.chosen and state.greedy is recorded.next_ids):
-            return hand_over(self)
+            hand_over(self)
+            return
         skipped.append(self.record.count)
         recorded.cursor.position = state.position  # the account alone: the replay then sets nothing either
 

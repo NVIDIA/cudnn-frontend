@@ -190,8 +190,7 @@ def _mode(monkeypatch, tmp_path, drafted=3, steps=12, requests=2, warmup=4, redu
     """One run of the mode behind a checked request, on the CPU: ``(outcome, the lines it said, the events of the session,
     the report file's path)``.  The checked request is made here as the program makes it, with the loop of the mode.
     ``more``: further arguments of the mode's ``run``; ``said=`` is the list that takes the lines."""
-    import model_samples
-    from model_samples import blocks, perf, perf_draft, sampling
+    from model_samples import Environment, blocks, perf, perf_draft, sampling
 
     session, prompt, stream, forced = _session(drafted, steps + 1, reduced=reduced)
     forced = forced if scheduled else None
@@ -216,7 +215,7 @@ def _mode(monkeypatch, tmp_path, drafted=3, steps=12, requests=2, warmup=4, redu
     monkeypatch.setattr(session, "trace", trace)
     monkeypatch.setattr(perf_draft, "request", request)
     facts = blocks.DeviceFacts((10, 0), "stated device", 148, 180 * GIB, 80 * GIB)
-    environment = model_samples.Environment("1.36.0", "1.36.0", True, "0123456789ab", "2.13.0", "4.8.0")
+    environment = Environment("1.36.0", "1.36.0", True, "0123456789ab", "2.13.0", "4.8.0")
     report = tmp_path / name
     outcome = perf_draft.run(
         session,

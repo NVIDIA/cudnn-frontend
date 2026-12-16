@@ -3178,7 +3178,8 @@ def test_the_memory_sentence_with_the_drafter(monkeypatch):
         # ... and where the library multiplies on the listed head rows (native) the load keeps their block scales a second time, in its layout
         laid_out = {"layouts": ("head",)} if stack == "native" else {}
         tables = (2 * 36 * 4 + (2051 + 2046) * 4 * 4) if stack == "native" else 0  # 33 pages in whole fours for two rows; a length per start, in fours
-        assert tables in (0, 65840) and drafter.layout_bytes("head") == 65536 * 320 == 20971520, "the page table and the lengths; a scale byte per block of 16"
+        # (65,536 rows x 320 blocks of 16 = 20,971,520 scale bytes)
+        assert tables in (0, 65840) and drafter.layout_bytes("head") == 20971520, "the page table and the lengths; a scale byte per block of 16"
         added = (970848 if paged else 0) + tables + (20971520 if laid_out else 0)
         assert session._drafter_bytes() == drafter.memory_bytes(1, 2051, **paged, **laid_out) + drafter.working_bytes() == 3568888832 + added
         assert drafter.cache_bytes(1, 2051, **paged) == (33 * 4 * 64 * 2 * 256 * 2 + 2051 * 64 * 2 + (2051 + 2046 * 6) * 32 + tables if paged else cache)
