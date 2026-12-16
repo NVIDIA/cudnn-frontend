@@ -1045,9 +1045,6 @@ def test_the_samples_flags_say_what_they_apply_to_and_none_is_ignored_in_silence
         "pip install -r samples/models/requirements.txt",
         "The checkpoint is your own download (nothing is fetched)",
         "compute capability 10.x or 12.x",
-        "about 28 GiB of free GPU memory on compute capability 10.0, 10.3 and 10.7: a weight its kernels multiply is kept on its stored format",
-        "fe-entries, about 37 GiB on compute capability 10.0, 10.3 and 10.7, about 57 GiB elsewhere",
-        "fe-cublas, which holds a bf16 copy of every weight, about 57 GiB",
         "a run without them stops with an ERROR that names the package",
         "samples/models/qwen_dense/README.md",
         "--sequences N[,N...]",
@@ -1439,6 +1436,39 @@ def test_both_kinds_of_run_end_in_the_same_verdict(monkeypatch):
     assert len(answers) == 5, "PASS, FAIL and three kinds of RAN: SKIP and ERROR are printed by main()"
 
 
+def test_the_help_states_the_memory_of_a_plain_checkpoint_run_as_the_tree_computes_it(monkeypatch):
+    """The memory figures the help text states for a plain run of the 27B checkpoint, per stack and GPU class, are the memory
+    sentence of such a run at the published widths on stated facts (one sequence, the default context length), and the classes
+    it names for the stored 8-bit in-projections are the classes of that block's first row."""
+    from model_samples import Session, TextIO, blocks
+    from model_samples.qwen_dense import QwenDense, configs
+
+    sample = _sample_script(monkeypatch)
+    model = QwenDense()
+    text = TextIO.synthetic(model.geometry.vocab)
+
+    def asked(stack, cc):
+        monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls(cc, "stated device", 148, 0, 200 * GIB)))
+        session = Session(model, text, sequences=1, stack=stack, device="cuda:0", capacity=sample.serving_options.MAX_MODEL_LEN)
+        return round(float(session.plan_table().splitlines()[-1].split("needs about ", 1)[1].split(" GiB", 1)[0]))
+
+    named = [name[2:] for name in configs.PROVIDERS["projection.fp8.in"][0].classes]  # ("cc10.0", ...) -> "10.0", ...
+    classes = f"compute capability {', '.join(named[:-1])} and {named[-1]}"
+    stored = [tuple(int(part) for part in name.split(".")) for name in named]
+    native, entries, cublas = ({cc: asked(stack, cc) for cc in (*stored, (12, 0))} for stack in ("native", "fe-entries", "fe-cublas"))
+    for figures in (native, entries, cublas):
+        assert len({figures[cc] for cc in stored}) == 1, "one figure for the classes of the row"
+    assert native[stored[0]] < entries[stored[0]] < cublas[stored[0]], "every weight kept on its stored format is a copy less"
+    assert entries[(12, 0)] == cublas[(12, 0)], "on compute capability 12.x the stack fe-entries plans as fe-cublas"
+    said = " ".join(sample.EPILOG.split())
+    for part in (
+        f"about {native[stored[0]]} GiB of free GPU memory on {classes}: a weight its kernels multiply is kept on its stored format",
+        f"fe-entries, about {entries[stored[0]]} GiB on {classes} and about {entries[(12, 0)]} GiB on compute capability 12.x",
+        f"fe-cublas, which holds a bf16 copy of every weight, about {cublas[stored[0]]} GiB (about {cublas[(12, 0)]} GiB on compute capability 12.x)",
+    ):
+        assert part in said, part
+
+
 def test_the_help_states_the_memory_of_a_run_with_draft_tokens_as_the_tree_computes_it(monkeypatch):
     """The memory figures the help text states for a run with draft tokens, per stack and GPU class, are the one memory
     sentence of such a run at the published widths on stated facts: a plain session and a session with the drafter (65,536
@@ -1464,9 +1494,9 @@ def test_the_help_states_the_memory_of_a_run_with_draft_tokens_as_the_tree_compu
     assert (cublas, entries, native) == ([61, 61, 61, 64], [44, 44, 44, 64], [33, 33, 33, 64])
     said = (
         f"about {cublas[0]} GiB of free GPU memory on the stack fe-cublas (about {cublas[3]} GiB on compute capability 12.x), on the stack fe-entries for "
-        f"about {entries[0]} GiB on compute capability 10.0, 10.3 and 10.7 and about {entries[3]} GiB elsewhere, and on the stack native, whose library "
-        f"rows need FlashInfer and its kernel-binary package, for about {native[0]} GiB on compute capability 10.0, 10.3 and 10.7: the model as a plain "
-        f"run holds it"
+        f"about {entries[0]} GiB on compute capability 10.0, 10.3 and 10.7 and about {entries[3]} GiB on compute capability 12.x, and on the stack native, "
+        f"whose library rows need FlashInfer and its kernel-binary package, for about {native[0]} GiB on compute capability 10.0, 10.3 and 10.7: the model "
+        f"as a plain run holds it"
     )
     assert said in " ".join(sample.EPILOG.split()) and "a list of 65,536 ids and the default context length" in " ".join(sample.EPILOG.split())
 
@@ -3928,9 +3958,9 @@ def test_the_plan_of_a_step_stack_by_stack():
         "attention.gate_quantize",
         "output_head.quantize",
     )
-    for block in gated:  # the classes their forms ran on: 2 or more sequences gate them
+    for block in gated:  # the classes each row gates on, which are not every class its form has run on: 2 or more sequences gate them
         classes = ("cc10.0", "cc10.3", "cc10.7") if block == "projection.fp8.in" else ("cc10.0",)
-        assert plan.rows[block].batch_invariant == classes, f"{block}: batch invariance of its native row is a gate on the classes its form ran on"
+        assert plan.rows[block].batch_invariant == classes, f"{block}: the classes on which batch invariance of its native row is a gate"
     assert set(gated) | set(configs.LIBRARY_ROWS) | {"embedding", "token_choice"} == set(plan), "every block is named above"
     # the kernel of every block, one each; a step of several tokens per sequence has one kernel the decode step has not
     exact = {name: [kernel.id for kernel in block.kernels if kernel.relation == "exact"] for name, block in plan.items()}

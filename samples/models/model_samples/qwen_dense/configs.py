@@ -365,7 +365,7 @@ PROVIDERS = {
             serves="rows 1-65,535",
             measured=("cc 10.0, 1 row",),
             band="gdn_step",
-            batch_invariant=("cc10.0",),  # the class this form has run on; the row above lists what its form has
+            batch_invariant=("cc10.0",),  # the class this form is gated on (it has run on 10.3 and 10.7 too: printed); the row above lists its form's
             # the form of these stacks: the entry's own pick per rows, launched as a dependent of its predecessor (it waits
             # for it only before it reads the in-projection's rows) and releasing its successor at entry.  The launch before
             # it must not write this layer's state: in this stack that launch is the in-projection's
