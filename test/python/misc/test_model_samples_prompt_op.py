@@ -171,8 +171,8 @@ def _pair(sequences, capacity, stack="fe-cublas", kernels=False, **more):
     """Two sessions of the tiny model on one load, on the CPU: one feeds its prompt through decode steps of the reference
     stack, the other in prompt passes whose linear-attention layers run on the row of the operation.  A session of the
     reference stack stands in for one of a provider stack: the name of its stack is changed behind the load
-    (``stack``) -- the name alone, which selects the hook of a held pass; the plan of its decode step stays the
-    reference chains'.  ``kernels``: the decode step of the second session is put on provider rows
+    (``stack``) -- the name alone, which no check reads: the hook of a checked pass and the byte gate are given by
+    the plans, and the plan of its decode step stays the reference chains'.  ``kernels``: the decode step of the second session is put on provider rows
     (``_on_provider_rows``), which is what the byte gate of a comparison reads.  -> ``(decode, passes)``, loaded; to
     be used inside ``_the_operation_is``, whose stand-in the row calls."""
     from model_samples import Session, TextIO
@@ -546,8 +546,8 @@ def test_the_checks_of_a_pass_with_the_row():
     result going on: the ids behind every part, the logits by the rule of a run's token line, the distance of the
     recurrent states, printed --; and no kernel line unless asked for.  With a part of one token the byte lines are
     gated by the plan of the session's decode step, never by the name of its stack: gated where that step runs
-    reference chains, reported where it is on provider rows.  A session of the reference stack has no kernel row and
-    prints the seven lines alone."""
+    reference chains, reported where it is on provider rows.  The same session under the name of the reference
+    stack prints the same lines: the row is its plan's, and the hook is given by the plan."""
     from model_samples import tie_out
 
     calls = []
@@ -596,10 +596,60 @@ def test_the_checks_of_a_pass_with_the_row():
         # ... while a prompt of that session that goes through passes alone is gated: all seven lines, the row judged beside them
         whole = tie_out.prompt_checks(on_rows, steps, prompts)
         assert whole.ok and whole.judged == 7 and set(_verdicts(whole).values()) == {"PASS"}, whole.text()
-        # the same session as one of the reference stack: no hook, no further line
+        # the same session under the name of the reference stack: the row is still its plan's, so the pass is held and the row judged
         passes.stack = "reference"
-        plain = tie_out.prompt_checks(passes, decode, prompts)
-        assert plain.ok and list(_verdicts(plain)) == ["parts", "position", *BYTE_LINES], plain.text()
+        named = tie_out.prompt_checks(passes, decode, prompts)
+        assert named.ok and named.text() == checks.text(), named.text()
+
+
+def test_the_hook_of_a_held_pass_is_given_by_the_plan_and_not_by_the_name_of_the_stack():
+    """Which pass is fed under the hook is read from its plan -- the row that serves each block call -- and never from the
+    name of the session's stack.  A session whose passes run the row prints the same lines under the name of a
+    provider stack and under the name ``reference``: with one row a sixty-fourth larger, inside the band, both pass
+    with the row judged.  (Without the hook such a pass is held to decode steps on the row's own results, and a
+    distance inside the band fails the byte lines.)"""
+    from model_samples import tie_out
+
+    def inside(rows, pool, slots):  # the first row of every call a sixty-fourth larger: far inside the band of a call
+        rows = rows.clone()
+        rows[0] = rows[0] * (1.0 + 1.0 / 64.0)
+        return rows
+
+    texts = {}
+    for name in ("fe-cublas", "reference"):
+        with _the_operation_is(_recurrence(spoil=inside)):
+            decode, passes = _pair(2, 80, stack=name)
+            checks = tie_out.prompt_checks(passes, decode, _prompts(2, 70))
+        verdicts = _verdicts(checks)
+        assert passes.stack == name and checks.ok and checks.judged == 7, checks.text()
+        assert list(verdicts) == ["parts", "position", *BYTE_LINES, "blocks of a pass", "hand-over"] and set(verdicts.values()) == {"PASS"}
+        judged = next(line for line in checks.lines if line.startswith(f"    {BLOCK} "))
+        ratio = float(judged.split("rows in front of the gated norm: rms ratio ", 1)[1].split(" ", 1)[0])
+        assert 0.0 < ratio < tie_out.GDN_OP_BAND and judged.endswith("[band: gdn_prompt_op]  PASS"), judged
+        texts[name] = checks.text()
+    assert texts["fe-cublas"] == texts["reference"]
+
+
+def test_the_checks_of_a_run_judge_the_row_whatever_the_stack_is_called():
+    """The passes a run's checks feed again run under the hook by their plan too: a row that writes the null slot of the pool
+    fails the block's line, and the run, under the name of a provider stack and under the name ``reference``.  (Without
+    the hook nothing judges the row there: both sides of the run's checks feed the same passes.)"""
+    from model_samples import tie_out
+
+    def run(name, spoil=None, steps=4, tokens=70):
+        with _the_operation_is(_recurrence(spoil=spoil)):
+            _, session = _pair(2, tokens + steps + 2, stack=name)
+            ids = session.prefill(_prompts(2, tokens))
+            for _ in range(steps):
+                ids = session.step(ids)
+            return tie_out.run_checks(session, prompt_tokens=tokens)
+
+    null_slot = DEFECTS["a write to the null slot"][0]
+    for name in ("fe-cublas", "reference"):
+        exact, wrong = run(name), run(name, null_slot)
+        assert exact.ok and sum(line.startswith(f"    {BLOCK} ") and line.endswith("[band: gdn_prompt_op]  PASS") for line in exact.lines) == 1, exact.text()
+        failed = [line for line in wrong.lines if line.startswith(f"    {BLOCK} ") and line.endswith("[band: gdn_prompt_op]  FAIL")]
+        assert not wrong.ok and len(failed) == 1 and "every other slot WRITTEN" in failed[0], wrong.text()
 
 
 BLOCK_DEFECTS = {

@@ -279,7 +279,7 @@ import torch
 
 from . import census
 from .blocks import GIB, call_site, scoped
-from .loop import PROMPT_PASS, REFERENCE, Session, parts_text
+from .loop import PROMPT_PASS, Session, parts_text
 from .sampling import accepted, margin
 from .timing import trace_steps
 from .weights import OnDemand
@@ -860,9 +860,12 @@ def _judge_prompt_op(stats: BlockStats, out, ref, state, ref_state, twin, layer:
 
 
 class PassTap:
-    """The hook of a checked prompt pass (``Session.pass_tap``).  A block call of a pass whose block is a kernel row -- its
-    twin is another block than itself -- is made twice from the same state, by the block and by its twin, and judged
-    in the band of its row (``BlockTap._judge``).  ``forced`` says what the pass goes on with:
+    """The hook of a checked prompt pass (``Session.pass_tap``).  A block call of a pass whose row is a kernel row -- the
+    plan of the pass that is running serves the block with a row that has a band of its own against the block's
+    chain -- is made twice from the same state, by the block and by its twin, and judged in the band of that row
+    (``BlockTap._judge``).  Which calls those are is read from the plan of every pass, never from the name of the
+    session's stack: every session can be handed the hook, and one whose passes are chains alone is judged nowhere.
+    ``forced`` says what the pass goes on with:
 
     * ``"provider"`` -- the block's own output and state, as in the run: the pass is the run's pass, and every call of
       a kernel row in it is judged from the state the pass itself left (teacher-forced);
@@ -870,9 +873,9 @@ class PassTap:
       held to reference decode steps byte for byte, while the kernel row is still called, and judged, at every layer
       -- from the chain's own state.
 
-    ``reference(tokens)`` is the plan of a pass of that chunk size on the reference stack.  A block that is its own twin
-    (a reference chain) is called as it is and counted nowhere.  One sequence alone is not run here: no row of a
-    pass names a class on which its entry is batch-invariant."""
+    ``reference(tokens)`` is the plan of a pass of that chunk size on the reference stack.  A block on its chain's row, or
+    on PyTorch's own (band ``same``), is called as it is and counted nowhere.  One sequence alone is not run here:
+    no row of a pass names a class on which its entry is batch-invariant."""
 
     def __init__(self, session, reference, forced: str = "provider", on_demand=None):
         if forced not in ("provider", "reference"):
@@ -886,10 +889,10 @@ class PassTap:
     def __call__(self, name, layer, block, operands):
         self.calls += 1
         plan = self.session._running
-        ref = block.twin(self.reference(plan.tokens)[name])
-        if type(ref) is type(block):
-            return block(*operands)
         row = plan.rows[name]
+        if row.band == "same":  # the plan serves this block with its chain
+            return block(*operands)
+        ref = block.twin(self.reference(plan.tokens)[name])
         stats = self.stats.setdefault(name, BlockStats(row.band))
         self.rows[name], self.blocks[name] = row, block
         stats.calls += 1
@@ -1592,7 +1595,7 @@ def run_checks(
     if session.drafter is not None and session.draft_plan.provider_parts():
         draft_tap = BlockTap(session.draft_plan, session.draft_reference_plan(), cost)
     # the passes of a routed run, fed again: a kernel row of a pass is judged there against its twin, from the state the pass left
-    pass_tap = PassTap(session, reference.pass_plan, "provider", cost) if routed and session.stack != REFERENCE else None
+    pass_tap = PassTap(session, reference.pass_plan, "provider", cost) if routed else None  # every session: the hook reads the plan of each pass
     session.reset(fresh=True)
     try:
         own = None  # of a replayed run: the ids the step in front chose, as this pass computed them
@@ -1962,8 +1965,9 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
         )
     session.reset(fresh=True)
     decode.reset(fresh=True)
-    # a pass with a kernel row is held with the reference's results going on: judged at every call, and a pass of chains behind it
-    held = PassTap(session, session.reference_pass_plan, "reference") if session.stack != REFERENCE else None
+    # a pass with a kernel row is held with the reference's results going on: judged at every call, and a pass of chains behind it.
+    # Every session is fed under the hook, whatever its stack is called: which calls are a kernel row's is read from the plan of each pass
+    held = PassTap(session, session.reference_pass_plan, "reference")
     session.pass_tap = held
     try:
         for call in calls:
@@ -2011,7 +2015,7 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     gated = 2 + (0 if on_kernels else 5)  # the integer lines, and where both sides ran reference chains alone the byte lines
     ok = parts_ok and position_ok and left_ok and token_ok
     status, unobserved = "", ""
-    if held is not None and held.stats:  # a kernel row served a block of the passes: its band, the pass as the run makes it, its kernels
+    if held.stats:  # a kernel row served a block of the passes: its band, the pass as the run makes it, its kernels
         inside = sum(stats.ok for stats in held.stats.values())
         blocks_ok = inside == len(held.stats)
         lines.append(
