@@ -290,9 +290,10 @@ def test_attention_warm_stress():
 @pytest.mark.gpu_exclusive
 @pytest.mark.xdist_group(name="gpu_exclusive")
 def test_attention_gather_warm_stress():
-    """The gather tiles' ring entries are refilled once the epilogue released them, and a tile buffer's statistics once
-    the epilogue read them (Rule 11): 24k tokens whose neighbours barely share blocks give each gather CTA hundreds of
-    tiles per launch."""
+    """The gather tiles' ring entries are refilled once the epilogue released them, a statistics buffer once the
+    epilogue read it, the O buffer once the epilogue loaded it, and a combine stage once every warp of its half stored
+    the outputs it computed from the stage (Rule 11): 24k tokens whose neighbours barely share blocks give each CTA
+    hundreds of gather tiles and combine tokens per launch."""
     from warm_stress import StressCase, assert_warm_stress
 
     inp = _Attention.inputs(SEED, docs=[24576], **DIVERTED)
