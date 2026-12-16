@@ -514,7 +514,10 @@ def test_shared_default_config_is_the_rule_without_the_lse_only_rules():
 @pytest.mark.L0
 def test_unsupported_inputs_raise_before_any_kernel():
     """A CPU tensor is outside the class (the error names it); the public ops serve ``batch_invariant=True`` only: any
-    other value, the default included, raises first, before the device check."""
+    other value, the default included, raises first, before the device check. More rows than one launch covers are
+    outside the class: the kernel launches ``ceil(M / rows per CTA)`` row groups of its launched cluster along grid X,
+    with no grid-stride loop, and CUDA's grid X stops at ``2^31 - 1`` (checked on the host, no tensor of that many
+    rows)."""
     x = torch.zeros(4, 64, dtype=torch.bfloat16)
     ids = torch.zeros(4, dtype=torch.int64)
     with pytest.raises(BatchInvariantUnsupportedError, match="lse.row"):
@@ -536,6 +539,20 @@ def test_unsupported_inputs_raise_before_any_kernel():
         cudnn.ops.log_softmax_forward(x, batch_invariant=True)
     with pytest.raises(BatchInvariantUnsupportedError, match="lse.row"):
         cudnn.ops.log_probs_forward(x, ids, batch_invariant=True)
+    with pytest.raises(BatchInvariantUnsupportedError, match=r"2\^31 - 1"):
+        sapi.check_launch_grid(C.default_config(1, 2**32 + 1, 2, 148, row_output=True), 2**32 + 1, 1)  # the review's case
+    multi_row = next(c for c in C.lse_valid_configs(64, 2) if c.rows_per_cta > 1)
+    for cfg, N in (
+        (C.default_config(1, 1, 2, 148, True), 1),
+        (multi_row, 64),
+        (C.default_config(4097, 64, 2, 148, True), 4097),
+        (C.default_config(151936, 4096, 2, 148, True), 151936),
+    ):
+        launched = cfg.live_ctas(N) if cfg.cluster > 1 and cfg.stage == "reread" else cfg.cluster
+        top = (2**31 - 1) // launched * cfg.rows_per_cta  # the most rows one launch covers
+        sapi.check_launch_grid(cfg, top, N)
+        with pytest.raises(BatchInvariantUnsupportedError, match=r"2\^31 - 1"):
+            sapi.check_launch_grid(cfg, top + 1, N)
 
 
 @pytest.fixture
@@ -1094,7 +1111,8 @@ def test_determinism_graph_replay_and_pdl(sampling_device):
 @pytest.mark.L0
 def test_shapes_views_and_empty_batches(sampling_device):
     """3-D logits, a view into a wider tensor (read in place when its row stride is 16-byte aligned, copied otherwise:
-    a placement), the output shapes and dtypes, K ids per row in 3-D, M = 0."""
+    a placement), the output shapes and dtypes, K ids per row in 3-D, M = 0, and more rows than one launch covers
+    (a zero-stride view of ``2^32 + 1`` rows) refused before any allocation."""
     N = 4096
     x = logits(8, 2 * N, torch.bfloat16)[:, :N]
     assert same(softmax_batch_invariant(x), softmax_batch_invariant(x.contiguous()))
@@ -1126,6 +1144,11 @@ def test_shapes_views_and_empty_batches(sampling_device):
     for dt in (torch.float64, torch.int32):
         with pytest.raises(BatchInvariantUnsupportedError, match="lse.row"):
             softmax_batch_invariant(torch.zeros(2, N, device="cuda", dtype=dt))
+    huge = torch.zeros(1, 1, device="cuda", dtype=torch.bfloat16).expand(2**32 + 1, 1)
+    allocations = torch.cuda.memory_stats()["allocation.all.allocated"]
+    with pytest.raises(BatchInvariantUnsupportedError, match=r"2\^31 - 1"):
+        softmax_batch_invariant(huge)
+    assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocations
 
 
 @pytest.mark.L0

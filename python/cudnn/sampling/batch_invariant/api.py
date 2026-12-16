@@ -63,6 +63,7 @@ CLASS = "lse.row"
 #: The compute capabilities the class is stated and tested for: SM100 (B200), SM103 (B300), SM107 (Rubin).
 LSE_ROW_ARCHS = ((10, 0), (10, 3), (10, 7))
 MAX_VOCAB = 1 << 31
+MAX_GRID_X = (1 << 31) - 1  # CUDA's limit on a launch's grid X
 _DTYPE_STR = {torch.bfloat16: "bf16", torch.float16: "f16", torch.float32: "f32"}
 _TEMPERATURE_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
 
@@ -140,6 +141,21 @@ def _check_logits(logits: torch.Tensor) -> int:
     return check_input(logits, "logits", CLASS, LSE_ROW_ARCHS)
 
 
+def check_launch_grid(config: LSEConfig, M: int, N: int) -> None:
+    """Refuse ``M`` rows that one launch of ``config`` cannot cover (:class:`BatchInvariantUnsupportedError`): the kernel
+    launches ``ceil(M / rows_per_cta)`` row groups of ``live_ctas(N)`` CTAs (a re-reading cluster) or ``cluster`` CTAs
+    along grid X, with no grid-stride loop, and CUDA's grid X stops at ``2^31 - 1`` (the DSL narrows a larger one to 32
+    bits: a launch that fails, or one that silently drops rows). Host arithmetic only."""
+    launched = config.live_ctas(N) if config.cluster > 1 and config.stage == "reread" else config.cluster
+    grid_x = -(-M // config.rows_per_cta) * launched
+    if grid_x > MAX_GRID_X:
+        raise unsupported(
+            CLASS,
+            f"{M} rows with the configuration {config.describe()} (a grid of {grid_x} CTAs along X)",
+            "CUDA's grid-X limit of 2^31 - 1 CTAs (one launch, no grid-stride loop)",
+        )
+
+
 def _aligned_rows(x2: torch.Tensor, align: int) -> torch.Tensor:
     """The row view the kernel's vector loads accept: a base aligned to ``align`` bytes and a row stride that is a
     multiple of it (a view into a wider tensor or an under-aligned storage offset is copied: a placement, not numerics)."""
@@ -183,16 +199,8 @@ def lse_row(
         [("logits", logits), ("temperature", temperature), ("token_ids", token_ids)],
         in_place=() if mode.logp else (("out", "logits"),),
     )
-    logits = logits.resolve_neg()  # a negative view by its logical values (itself when the bit is clear)
     lead = logits.shape[:-1]
-    try:
-        x2 = _rows(logits, N, "logits")
-    except ValueError:
-        # not viewable as rows with a unit stride along the vocabulary (a strided column view, a non-contiguous
-        # leading layout): copied first, a placement
-        x2 = logits.reshape(-1, N).contiguous()
-    M = x2.shape[0]
-    temp_t, c = _temperature(temperature, M, tuple(lead), logits.device)
+    M = math.prod(lead)
     elem_bytes = logits.element_size()
     if config is None:
         try:
@@ -209,6 +217,15 @@ def lse_row(
         config.validate(N, elem_bytes)
     if config.vec_elems > max_vec_elems(N, elem_bytes):
         raise ValueError("config vector width exceeds the row alignment")
+    check_launch_grid(config, M, N)  # before any copy or allocation
+    logits = logits.resolve_neg()  # a negative view by its logical values (itself when the bit is clear)
+    try:
+        x2 = _rows(logits, N, "logits")
+    except ValueError:
+        # not viewable as rows with a unit stride along the vocabulary (a strided column view, a non-contiguous
+        # leading layout): copied first, a placement
+        x2 = logits.reshape(-1, N).contiguous()
+    temp_t, c = _temperature(temperature, M, tuple(lead), logits.device)
     x2 = _aligned_rows(x2, config.vec_elems * elem_bytes)
     dev = logits.device
     res: Dict[str, torch.Tensor] = {}
@@ -468,9 +485,11 @@ def softmax_forward(
 
     Args:
         logits: ``(..., N)`` bf16, fp16 or fp32 CUDA tensor, ``0 < N < 2^31`` (every ``N`` up to ``2^21`` is served; beyond
-            it the row's alignment decides). Rows that cannot be viewed as ``(rows, N)`` with a unit stride, and rows
-            whose base address or row stride is not a multiple of the kernel's vector bytes, are copied first; pass a
-            contiguous tensor (or a row view with a 16-byte aligned row stride) to avoid the copy.
+            it the row's alignment decides). The rows must fit one launch: its CTAs (one per row or group of rows, times
+            the CTAs a row spans: up to 16 for long rows) are at most CUDA's grid-X limit of ``2^31 - 1``. Rows that
+            cannot be viewed as ``(rows, N)`` with a unit stride, and rows whose base address or row stride is not a
+            multiple of the kernel's vector bytes, are copied first; pass a contiguous tensor (or a row view with a 16-byte
+            aligned row stride) to avoid the copy.
         temperature: ``None``, a positive finite scalar, or a per-row tensor (f16 / bf16 / f32 / f64, shape
             ``logits.shape[:-1]``, ``(rows,)``, 0-d or one element) whose values must be positive and finite (they are not
             checked: ``0`` gives a NaN row). A tensor that is not fp32, contiguous, ``(rows,)`` and on the logits' device
@@ -490,7 +509,8 @@ def softmax_forward(
 
     Raises:
         BatchInvariantUnsupportedError: an input outside the class (``batch_invariant`` not ``True``, a non-CUDA
-            tensor, an unsupported dtype or ``out_dtype``, an empty vocabulary); a ``ValueError``.
+            tensor, an unsupported dtype or ``out_dtype``, an empty vocabulary, more rows than one launch covers); a
+            ``ValueError``.
         ValueError: an ``out`` buffer of another device, dtype or shape, non-contiguous, under-aligned, requiring grad,
             an inference tensor outside ``torch.inference_mode()``, a negative view, or overlapping an input as passed,
             the temperature tensor included (other than ``out`` being ``logits`` itself); a scalar temperature that is
