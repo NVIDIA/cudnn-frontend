@@ -2638,8 +2638,8 @@ def test_a_run_on_route_prompt_pass_holds_its_passes_against_decode_steps_in_its
     first new token, every byte line gated, at both counts.  The table of a pass is printed for both counts and says
     of every block that it is a reference chain."""
     _needs_the_library()
-    cc100 = tuple(torch.cuda.get_device_capability()) == (10, 0)
-    out = _run(None, capsys, ROUTED, "native", NATIVE_CC100 if cc100 else NATIVE, unobserved=True)
+    all_kernels = _in_projection_class()  # compute capability 10.0, 10.3 and 10.7: the in-projection on its entry, and with it every row of the stack
+    out = _run(None, capsys, ROUTED, "native", NATIVE_ALL_KERNELS if all_kernels else NATIVE, unobserved=True)
     held = _routed_asserts(out.splitlines(), (1, 4), "native")
     frost_routing.measured(
         "model sample qwen_dense run --prompt-route prompt-pass: the pass check",
