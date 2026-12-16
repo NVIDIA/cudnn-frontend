@@ -3674,11 +3674,11 @@ def _host(
     thd_origin_ptrs=None,
     thd_origin_specs: cutlass.Constexpr = None,
     o_scale: Optional[cutlass.Float32] = None,
-    stream: _cuda_driver.CUstream = None,
     sf_k_ptr: Optional[cute.Pointer] = None,
     sf_v_ptr: Optional[cute.Pointer] = None,
     sf_k_strides=None,
     sf_v_strides=None,
+    stream: _cuda_driver.CUstream = None,
 ) -> None:
     """The plain host entry: :func:`_host_chain` without a kv_mask. ``sf_*`` (NVFP4 K/V): the block scales' pointers and
     (batch-or-page, seq-or-row, head) element strides."""
