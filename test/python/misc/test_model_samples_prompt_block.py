@@ -428,7 +428,8 @@ BAND = "attention_block_extend"
 
 def test_the_attention_layer_of_a_pass_has_the_blocks_rows_where_the_block_has_run():
     """The attention layer of a prompt pass has two rows of ``cudnn.GatedAttentionBlockFwd`` in front of its reference chain:
-    one sequence at 2 to 1,024 tokens and four sequences at 2 to 256, on compute capability 10.0, in the two stacks
+    one sequence at 2 tokens to the rows of a pass and four sequences at 2 to a quarter of them each (``PASS_ROWS`` of
+    the family's configuration; no length is written here), on compute capability 10.0, in the two stacks
     whose rows are kernels on the stored formats, at the published widths.  Every other shape, class, stack and width
     resolves to the chain.  The adapter says on stated facts what a plan and a load read from it: the entry, its
     kernels as census entries (eight launches a call, each held by the head of its name, in front of the pattern
@@ -445,7 +446,8 @@ def test_the_attention_layer_of_a_pass_has_the_blocks_rows_where_the_block_has_r
     assert providers.ENTRY_NAMES[BLOCK_KEY] == BLOCK_ENTRY and providers.factories()[BLOCK_KEY] is fe.GatedAttentionBlockExtendBlock
     assert BAND in tie_out.BANDS and "0.999" in tie_out.BANDS[BAND] and "0.02" in tie_out.BANDS[BAND]
     assert configs.BLOCK_WIDTHS == (("hidden", 5120), ("attn_heads", 24), ("attn_kv_heads", 4), ("attn_head_dim", 256), ("rotary_dim", 64))
-    for row, sequences, tokens in ((one, 1, 1024), (four, 4, 256)):
+    longest = {1: configs.PASS_ROWS, 4: configs.PASS_ROWS // 4}  # a full pass at either sequence count
+    for row, sequences, tokens in ((one, 1, longest[1]), (four, 4, longest[4])):
         assert (row.classes, row.stacks, row.band, row.fallback, row.widths) == (("cc10.0",), ("native", "fe-entries"), BAND, "", configs.BLOCK_WIDTHS)
         assert (
             row.serves_run(sequences, 2)
@@ -464,7 +466,7 @@ def test_the_attention_layer_of_a_pass_has_the_blocks_rows_where_the_block_has_r
         return resolved.rows["attention.prompt"].key, resolved["attention.prompt"]
 
     for stack in ("native", "fe-entries"):
-        for sequences, tokens in ((1, 2), (1, 64), (1, 65), (1, 1024), (4, 2), (4, 65), (4, 256)):
+        for sequences, tokens in ((1, 2), (1, 64), (1, 65), (1, longest[1]), (4, 2), (4, 65), (4, longest[4])):
             key, block = served((10, 0), sequences, tokens, stack)
             assert key == BLOCK_KEY and type(block) is fe.GatedAttentionBlockExtendBlock, (stack, sequences, tokens)
         for cc, sequences, tokens in (
@@ -481,7 +483,7 @@ def test_the_attention_layer_of_a_pass_has_the_blocks_rows_where_the_block_has_r
     assert served((10, 0), 1, 65, "native", QwenDense.reduced())[0] == BLOCK_KEY, "the published widths at fewer layers"
     assert served((10, 0), 1, 65, "native", _tiny_model())[0] == CHAIN_KEY, "other widths: the chain"
 
-    _, block = served((10, 0), 4, 256, "native")
+    _, block = served((10, 0), 4, longest[4], "native")
     assert (block.entry, block.provider, block.compiles, block.captures) == (BLOCK_ENTRY, "cuDNN FE", True, False)
     assert (block.cache_page, block.attended_tables, block.state_args, block.stored_weights) == (64, True, (5,), False)
     assert list(block.stored_operands) == [IN_AT_ATTENTION, OUT_AT_ATTENTION] and block.stored_operands[OUT_AT_ATTENTION] is None
@@ -492,8 +494,8 @@ def test_the_attention_layer_of_a_pass_has_the_blocks_rows_where_the_block_has_r
     assert all((k.origin, k.relation, k.shape) == ("cuDNN FE", "exact", "") for k in block.kernels), "held by name: the block states no launch shape"
     ids = [family for family, _ in census.FAMILIES]
     assert all(ids.index(k.id) < ids.index("cudnn_fe") for k in block.kernels), "in front of the pattern of a kernel that no entry names"
-    assert block.launch_facts(1024) is None and block.serving() == (BLOCK_ENTRY, ())
-    block.first_use(4, 256)
+    assert block.launch_facts(longest[1]) is None and block.serving() == (BLOCK_ENTRY, ())
+    block.first_use(4, longest[4])
     assert not fe._BLOCKS, "a plan on stated facts declares nothing"
     with pytest.raises(ValueError, match=r"claims a call of 1 token per sequence; the block's EXTEND form starts at 2$"):
         block.check_support(4, 1)

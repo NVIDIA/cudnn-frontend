@@ -2706,13 +2706,16 @@ def test_the_attention_block_serves_the_prompt_passes_of_one_sequence_on_the_nat
 
 
 @pytest.mark.L0
-def test_the_attention_block_serves_the_prompt_passes_of_four_sequences_on_the_native_stack():
-    """Four sequences on the sample's stack: prompts of 65 tokens, of 256 (the longest pass of four sequences: 1,024 rows)
-    and of 30 + 100 in two calls -- passes of 30, 34 and 66 tokens.  The rows of a call stand sequence by sequence,
-    and every sequence has its own pages; the lines are those of the cell of one sequence, but for the kernels: the
-    block's eight launches of the traced pass are held alone, in order and with no kernel between them."""
+def test_the_attention_block_serves_the_prompt_passes_of_four_sequences_on_the_native_stack(sample):
+    """Four sequences on the sample's stack: prompts of 65 tokens, of the longest pass of four sequences (every row a
+    pass has: ``PASS_ROWS`` of the family's configuration, 256 tokens per sequence today) and of 30 + 100 in two calls
+    -- passes of 30, 34 and 66 tokens.  The rows of a call stand sequence by sequence, and every sequence has its own
+    pages; the lines are those of the cell of one sequence, but for the kernels: the block's eight launches of the
+    traced pass are held alone, in order and with no kernel between them."""
+    from model_samples.qwen_dense import configs  # on the path while the fixture holds the program
+
     _needs_the_library()
-    prompts = [[65], [256], [30, 100]]
+    prompts = [[65], [configs.PASS_ROWS // 4], [30, 100]]
     out = _block_pass("native", 4, prompts)
     served = _block_lines(out, 4, prompts, "native")
     frost_routing.measured(
@@ -2722,16 +2725,19 @@ def test_the_attention_block_serves_the_prompt_passes_of_four_sequences_on_the_n
 
 
 @pytest.mark.L0
-def test_the_attention_block_serves_the_longest_prompt_pass_of_one_sequence():
-    """One sequence, a prompt of 1,024 tokens: the longest pass, one call of the block over sixteen pages.  The cosines,
-    the pool rows, the 8-bit operand, the ids and the hand-over gate as everywhere."""
+def test_the_attention_block_serves_the_longest_prompt_pass_of_one_sequence(sample):
+    """One sequence, a prompt of as many tokens as a pass has rows (``PASS_ROWS`` of the family's configuration: 1,024
+    today, sixteen pages): the longest pass, one call of the block over all its pages.  The cosines, the pool rows, the
+    8-bit operand, the ids and the hand-over gate as everywhere."""
+    from model_samples.qwen_dense import configs  # on the path while the fixture holds the program
+
     _needs_the_library()
-    prompts = [[1024]]
+    prompts = [[configs.PASS_ROWS]]
     out = _block_pass("native", 1, prompts)
     served = _block_lines(out, 1, prompts, "native")
     assert all(", 1 call: " in line for line in served), served
     frost_routing.measured(
-        "model sample qwen_dense prompt pass on the gated attention block, 1 x 1,024 tokens, stack native: the block against the layer's chain",
+        f"model sample qwen_dense prompt pass on the gated attention block, 1 x {configs.PASS_ROWS:,} tokens, stack native: the block against the layer's chain",
         served[0].split(": ", 1)[1],
     )
 
