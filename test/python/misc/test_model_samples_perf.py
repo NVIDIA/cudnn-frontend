@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Host-only tests of the performance mode of the model samples (``samples/models/model_samples/perf.py``; ``--perf`` of
-``samples/models/qwen_dense/00_decode.py``).
+``samples/models/run.py``).
 
 * every statistic on constructed time stamps: the time per output token, the rate, the nearest-rank percentiles, the run's
   value as the median over its timed requests, the time to first token, and the step and the loop's host time at the
@@ -56,7 +56,7 @@ pytest.importorskip("cudnn")
 pytestmark = [pytest.mark.L0]
 
 MODELS = Path(__file__).resolve().parents[3] / "samples" / "models"
-SCRIPT = MODELS / "qwen_dense" / "00_decode.py"
+SCRIPT = MODELS / "run.py"  # the sample's program
 GIB = 1024**3
 # kernel names as the profiler reports them (heads of the names of one traced default run; a name is matched by its head)
 SYMBOL = (
@@ -895,6 +895,15 @@ def _gpu_side(data, busy=80.0, term=True, host=40.0, stretch=5.0, why="", mean=4
     return data
 
 
+def _step_block(lines):
+    """The ``step`` block of a screen: the ``step`` line and the lines under it, up to the next line that has a label.
+    Where a figure must not stand under the ``step`` line, a test looks for its text here and not on the whole screen:
+    the lines above the block print the timings of the run the data was taken from, which can read as any figure."""
+    at = lines.index(_line(lines, "step  "))
+    under = next(index for index in range(at + 1, len(lines)) if not lines[index].startswith(" "))
+    return lines[at:under]
+
+
 def test_orientation_stands_in_the_rate_line():
     """While a run is orientation the class is on line 2 with every reason and inside the rate line; a reduced model prints
     no rate and prefixes every time; a controlled run -- every condition handed in as met -- prints neither."""
@@ -1603,10 +1612,13 @@ def test_step_equation_only_where_the_remainder_exceeds_gpu_busy():
         "                      (GPU busy from 51 traced steps, positions 58 to 108; median 240.000 ms;",
         "                      tracing lengthens a step by 5.0 %)",
     ]
-    assert not any(
-        line.startswith("note ") or "launch overhead 127" in line or "127.000" in line or "estimate" in line for line in bound
+    block = _step_block(bound)  # a bare figure is looked for under ``step``: the lines above print a run's own timings
+    assert not any(line.startswith("note ") or "launch overhead 127" in line or "estimate" in line for line in bound) and not any(
+        "127.000" in line for line in block
     ), "the remainder is in the file, not on the screen"
-    assert not any("remainders" in line or "125.000" in line for line in bound), "nor its median: no figure of it under a sentence that says not resolved"
+    assert not any("remainders" in line for line in bound) and not any(
+        "125.000" in line for line in block
+    ), "nor its median: no figure of it under a sentence that says not resolved"
     unresolved = _gpu_side(_checkpoint_form(), busy=240.0, term=False)["statistics"]["launch_overhead"]
     assert bound[at + 5].startswith("with draft tokens ") and (unresolved["remainder_ms"], unresolved["median"]) == (127.0, 125.0), "both are in the file"
     unformed = perf.screen(_gpu_side(_checkpoint_form(), stretch=None))
@@ -1819,9 +1831,11 @@ def test_one_stalled_step_moves_the_mean_and_not_the_median():
     for middle in (-3.5, 3.5, 125.0):  # whatever the file's median is, below zero or above: it is not printed under that sentence
         held = _gpu_side(_checkpoint_form(), busy=240.0, term=False, middle=middle)
         bound = perf.screen(held)
-        at = bound.index("                      launch overhead and host together: not resolved by this method")
-        assert bound[at + 1] == "                      (GPU busy from 51 traced steps, positions 58 to 108; median 240.000 ms;"
-        assert not any("remainders" in line or f"{abs(middle):.3f}" in line for line in bound) and held["statistics"]["launch_overhead"]["median"] == middle
+        block = _step_block(bound)  # the figure is looked for under ``step``: the lines above print a run's own timings
+        at = block.index("                      launch overhead and host together: not resolved by this method")
+        assert block[at + 1] == "                      (GPU busy from 51 traced steps, positions 58 to 108; median 240.000 ms;"
+        assert not any("remainders" in line for line in bound) and not any(f"{abs(middle):.3f}" in line for line in block)
+        assert held["statistics"]["launch_overhead"]["median"] == middle
     wide = _gpu_side(_data(), busy=123456.789, host=1234.567, mean=987654.321)  # a reduced model, six-digit values: no line wider than the screen
     assert max(len(line) for line in perf.screen(wide)) <= perf.WIDTH and sum("per-step remainders" in line for line in perf.screen(wide)) == 1
     wide = _gpu_side(_data(), busy=654321.789, term=False, host=1234.567, mean=987654.321)  # the same where the rest is not resolved: no such line
@@ -2319,10 +2333,10 @@ def test_dump_census_schema_3(monkeypatch, capsys, tmp_path):
 
 # ---------------------------------------------------------------------------------------------- the flags and main()
 def _sample_script(monkeypatch):
-    """The sample script as a module, for its own functions; what loading it changes in the process leaves with the test."""
-    monkeypatch.setattr(sys, "path", list(sys.path))  # the script puts samples/models and its own folder on the path
+    """The sample's program as a module, for its own functions; what loading it changes in the process leaves with the test."""
+    monkeypatch.setattr(sys, "path", list(sys.path))  # the program puts its folder, samples/models, on the path
     monkeypatch.setenv("KINETO_LOG_LEVEL", os.environ.get("KINETO_LOG_LEVEL", "6"))  # and sets a default for the profiler's log level
-    spec = importlib.util.spec_from_file_location("model_sample_qwen_dense_00_decode_perf", SCRIPT)
+    spec = importlib.util.spec_from_file_location("model_sample_run_perf", SCRIPT)
     sample = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(sample)
     return sample

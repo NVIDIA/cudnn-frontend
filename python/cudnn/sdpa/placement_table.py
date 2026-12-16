@@ -311,6 +311,20 @@ def _sm100_thd_split(row: str, facts) -> bool:
     return heuristics.nonpaged_thd_split_choice(heuristics.sm100_legacy_policy_spec().capabilities, facts)[0] > 1
 
 
+def _sm100_thd_unpacked(row: str, facts) -> bool:
+    """A nonpaged THD GQA graph whose first FROST candidate on the SM100 row does not pack the group. Packed multi-Q leads its
+    class at every length, while unpacked plans depend on the live lengths, which a declared envelope hides. The class reads
+    the row's own first candidate, so it cannot disagree with the plan the entry promotes."""
+    if row != "sdpa_fwd_prefill_sm100" or not facts.thd or facts.has_paged_kv:
+        return False
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.fwd import heuristics
+
+    offered = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()
+    plans = heuristics.recommend("A", facts, offered)
+    return not plans or getattr(plans[0].knobs, "pack_gqa", None) is not True
+
+
 def _sm107_paged_mha_split(row: str, facts) -> bool:
     """A paged THD MHA prefix the Rubin row splits (``heuristics.paged_thd_split_choice``): a different kernel regime from the unsplit
     graphs sm107_thd_prefill_20261111 fit (d128 split: 0.05-0.85 of the backend), so it keys apart, read from the row's own decision
@@ -493,6 +507,8 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
     else:
         dense_split = phase == "prefill" and mask == "causal_br" and (_sm80_dense_split(row, facts) or _sm100_dense_split(row, facts))
         group = "gqa_split" if _packed_split(row, facts) or dense_split or _sm100_thd_split(row, facts) else "gqa"
+    if group == "gqa" and _sm100_thd_unpacked(row, facts):
+        group = "gqa_unpacked"
     if group == "gqa" and _sm120_paged_body(row, facts):
         group = "gqa_body"
     if group == "gqa" and _sm100_short_window_d192(row, facts):
@@ -601,8 +617,8 @@ PART_TRANSFERS: Dict[Tuple[int, int], Tuple[Tuple[int, int], FrozenSet[str]]] = 
     # every twin passes, 278 changed verdicts at 0.130-0.153 of cc 10.3's default, worst 0.456.
     # sm100_d576_paged_v2_20261117 after its own check (B300 SXM6 AC 1100 W, cuDNN 9.24.0.43, FE 680f1ace7; all 264 of its B200 cells):
     # every twin passes, 261 changed verdicts at 0.225-0.230 of cc 10.3's default, worst 1.088.
-    # s21p_thd_gqa_20261211 after its own check (B300 SXM6 1100 W, cuDNN 9.24.0.43 and 9.30.0.26; its 96-cell holdout, scored once):
-    # 5 changed verdicts per backend at 0.744-0.841 of cc 10.3's default, worst 0.890.
+    # s21_thd_gqa_packed_20261215 after its own check (B300 SXM6 1100 W, cuDNN 9.30): every packable THD cell at geomean 0.929 of the
+    # backend, worst 1.068.
     (10, 3): (
         (10, 0),
         frozenset(
@@ -617,7 +633,7 @@ PART_TRANSFERS: Dict[Tuple[int, int], Tuple[Tuple[int, int], FrozenSet[str]]] = 
                 "sm100_paged_d64_d256_prefill_20261111",
                 "sm100_d576_prefill_20261117",
                 "sm100_d576_paged_v2_20261117",
-                "s21p_thd_gqa_20261211",
+                "s21_thd_gqa_packed_20261215",
             }
         ),
     ),
@@ -1946,12 +1962,32 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "gqa_split", True): Entry(
         "le", 7.377, "sm80_dense_d128_split_key_v2_20261122", "tiles"
     ),
-    # study s21p_thd_gqa_20261211 (B200 1000 W and B300 SXM6 1100 W, cuDNN 9.24.0.43 and 9.30.0.26): nonpaged THD mask-free GQA, up to
-    # about one wave of packed tiles
+    # study s21_thd_gqa_packed_20261215 (GB200 cuDNN 9.24 / 9.29, B200 1000 W 9.24 / 9.30, B300 SXM6 1100 W 9.30): nonpaged THD
+    # mask-free GQA whose first FROST candidate packs leads at every length, exact or under a declared envelope. Graphs whose first
+    # candidate runs unpacked key `gqa_unpacked` and keep the backend. A declared envelope of at most 128 query rows keys
+    # `prefill_short_q`, which this study did not time.
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "prefill", "thd", "none", False, "gqa", False): Entry(
-        "le", 7.161, "s21p_thd_gqa_20261211", "tiles"
+        "always", None, "s21_thd_gqa_packed_20261215"
     ),
-    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "prefill", "thd", "none", False, "gqa", True): Entry("le", 7.161, "s21p_thd_gqa_20261211", "tiles"),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "prefill", "thd", "none", False, "gqa", True): Entry("always", None, "s21_thd_gqa_packed_20261215"),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "prefill", "thd_ragged", "none", False, "gqa", False): Entry(
+        "always", None, "s21_thd_gqa_packed_20261215"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "prefill", "thd_ragged", "none", False, "gqa", True): Entry(
+        "always", None, "s21_thd_gqa_packed_20261215"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "prefill", "thd_bounded", "none", False, "gqa", False): Entry(
+        "always", None, "s21_thd_gqa_packed_20261215"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "prefill", "thd_bounded", "none", False, "gqa", True): Entry(
+        "always", None, "s21_thd_gqa_packed_20261215"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "prefill", "thd_ragged_bounded", "none", False, "gqa", False): Entry(
+        "always", None, "s21_thd_gqa_packed_20261215"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "prefill", "thd_ragged_bounded", "none", False, "gqa", True): Entry(
+        "always", None, "s21_thd_gqa_packed_20261215"
+    ),
     # study dense_d128_split_key_bw_20261123: the same split class on B200 and Rubin (`_sm100_dense_split`). B200 is fit on
     # sm100_d128_dense_prefill_cc100_20261121's cells (cuDNN 9.24.0.43), Rubin on the sm107_dense_d128_longkv cells; FROST leads below a
     # cost / tile ceiling on B200 and across Rubin's whole-pack split class. Graphs the row does not split keep the hand rules.
@@ -3419,4 +3455,11 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_bwd_sm90", (9, 0), "bf16", (64, 64), "prefill", "dense", "none", False, "gqa", True): Entry("le", 9.502, "sm90_bwd_20261211", "kv"),
     ("sdpa_bwd_sm90", (9, 0), "bf16", (64, 64), "prefill_det", "dense", "none", False, "gqa", False): Entry("ge", 7.161, "sm90_bwd_20261211", "tiles"),
     ("sdpa_bwd_sm90", (9, 0), "bf16", (64, 64), "prefill_det", "dense", "none", False, "gqa", True): Entry("ge", 25.017, "sm90_bwd_20261211", "cost"),
+    # study sm90_bwd_det_20261213 (pre-registered placement of the deterministic request on the nightly shapes: H100 SXM 80GB and
+    # H200 SXM, cuDNN 9.24.0.43 and 9.30.0.26; bf16 dense BSHD squares, top-left causal and mask-free, deterministic, MHA and GQA,
+    # repeated legs; one rule per class held on both boards against both builds, a fresh holdout scored once, then the nightly rows
+    # re-timed with graph replay). Causal d192x128 MHA ships. Causal d128 GQA passed but is held back: a small-work counter-example
+    # (b 1-2, 16/4 heads, 2048 keys) runs FROST 1.07-1.87x slower than the backend on H100 NVL. No other class changes.
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (192, 128), "prefill_det", "dense", "causal_br", False, "mha", False): Entry("always", None, "sm90_bwd_det_20261213"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (192, 128), "prefill_det", "dense", "causal_br", False, "mha", True): Entry("always", None, "sm90_bwd_det_20261213"),
 }

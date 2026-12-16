@@ -69,6 +69,8 @@ def host(
     table_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64]],
     thd_origin_ptrs: Optional[tuple] = None,
     thd_origin_specs: cutlass.Constexpr = None,
+    # Passed to kernel_host only when set: a body without programmatic-dependent-launch sites never sees the keyword.
+    use_pdl: cutlass.Constexpr[bool] = False,
     # In-launch split reduction (the native binder fills these only for a fused split plan): the caller's final O / Stats.
     final_o_ptr: Optional[cute.Pointer] = None,
     final_lse_ptr: Optional[cute.Pointer] = None,
@@ -164,6 +166,8 @@ def host(
         )
     if cutlass.const_expr(partial_slot):
         kernel_kwargs.update(o_partial_f32=o_partial_f32)
+    if cutlass.const_expr(use_pdl):
+        kernel_kwargs.update(use_pdl=True)
     if cutlass.const_expr(paged):
         kernel_kwargs.update(block_table_tensor=block_table_tensor, block_table_v_tensor=block_table_v_tensor, paged_hnd_prepared=paged_hnd)
     if cutlass.const_expr(final_o_ptr is not None):
@@ -212,6 +216,7 @@ def compile_host(
     sfo_geometry=None,
     amax_prescaled=False,
     thd_origin_specs=None,
+    use_pdl=False,
     cluster_combine=False,
     has_final_lse=False,
 ):
@@ -296,6 +301,7 @@ def compile_host(
             else None
         ),
         thd_origin_specs=thd_origin_specs,
+        use_pdl=bool(use_pdl),
         final_o_ptr=P(output_dtype, 2) if cluster_combine else None,
         final_lse_ptr=P(cutlass.Float32, 4) if cluster_combine and has_final_lse else None,
         final_o_strides=i64_3,

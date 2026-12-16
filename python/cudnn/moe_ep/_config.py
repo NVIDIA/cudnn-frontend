@@ -100,6 +100,8 @@ class MoeEpDataPathConfig:
         fc1_weight_layout: Logical FC1 weight layout (``GATE_THEN_UP`` for NVFP4;
             ``GATE_UP_INTERLEAVED_32`` for MXFP8 training).
         gate_up_clamp: Optional positive finite SwiGLU clamp limit.
+        operand_format: MXFP8 operand format (``MoeFormat.MXFP8`` E4M3 default, or
+            ``MoeFormat.MXFP8_E5M2``; only used when ``compute_format=MoeFormat.MXFP8``).
         compute_format: Compute quantization format (``MoeFormat.MXFP8`` default, or
             ``MoeFormat.NVFP4`` for SM100-family NVFP4 MegaMoE).
         nvfp4_fused_forward: Enable the fused TRT-derived SM100 NVFP4 MegaMoE forward
@@ -122,6 +124,7 @@ class MoeEpDataPathConfig:
     apply_topk_in_fc1: bool = True
     fc1_weight_layout: MoeEpFc1WeightLayout = MoeEpFc1WeightLayout.GATE_THEN_UP
     gate_up_clamp: float | None = None
+    operand_format: MoeFormat = MoeFormat.MXFP8
     compute_format: MoeFormat = MoeFormat.MXFP8
     nvfp4_fused_forward: bool = False
     fc1_ring_slots: int | None = None
@@ -149,10 +152,16 @@ class MoeEpDataPathConfig:
             raise TypeError("recompute_fc1 must be a bool")
         if self.recompute_fc1 and not self.nvfp4_fused_forward:
             raise ValueError("recompute_fc1 requires nvfp4_fused_forward=True")
-        for name in ("output_format", "combine_format"):
+        for name in ("operand_format", "output_format", "combine_format"):
             value = getattr(self, name)
             if not isinstance(value, MoeFormat):
                 raise TypeError(f"{name} must be a MoeFormat, got {type(value).__name__}")
+        if not self.operand_format._is_mxfp8:
+            raise ValueError("operand_format must be MXFP8 or MXFP8_E5M2")
+        if self.compute_format is MoeFormat.NVFP4 and self.operand_format is not MoeFormat.MXFP8:
+            raise ValueError("operand_format=MXFP8_E5M2 is not supported with compute_format=MoeFormat.NVFP4")
+        if MoeFormat.MXFP8_E5M2 in (self.combine_format, self.output_format):
+            raise ValueError("MXFP8_E5M2 is supported only as an operand_format")
         if not isinstance(self.apply_topk_in_fc1, bool):
             raise ValueError("apply_topk_in_fc1 must be a bool")
         if not isinstance(self.fc1_weight_layout, MoeEpFc1WeightLayout):
@@ -172,7 +181,13 @@ class MoeEpDataPathConfig:
 
 @dataclass(frozen=True, kw_only=True)
 class MoeEpConfig:
-    """Complete public semantic configuration for one :class:`MoeEp`."""
+    """Complete public semantic configuration for one :class:`MoeEp`.
+
+    Enable ``batch_invariant`` for bitwise-matched BF16 output across rollout
+    and training forward on SM100, SM103 or SM107. Both phases must use the
+    same GPU architecture, expert weights, activation and ordered routes for
+    the token being compared.
+    """
 
     model: MoeEpModelConfig
     parallel: MoeEpParallelConfig = field(default_factory=MoeEpParallelConfig)
@@ -182,6 +197,7 @@ class MoeEpConfig:
     training_backward_tuning: MoeEpTuningConfig = field(default_factory=MoeEpTuningConfig)
     training_weight_storage_mode: MoeEpNativeWeightStorageMode = MoeEpNativeWeightStorageMode.CONTIGUOUS
     validation_mode: Literal["strict", "trusted"] = "strict"
+    batch_invariant: bool = False
 
     def __post_init__(self) -> None:
         for name, expected in (
@@ -201,8 +217,15 @@ class MoeEpConfig:
                 raise TypeError(f"{name} must be a {expected.__name__}, " f"got {type(value).__name__}")
         if self.validation_mode not in ("strict", "trusted"):
             raise ValueError("validation_mode must be 'strict' or 'trusted', " f"got {self.validation_mode!r}")
+        if not isinstance(self.batch_invariant, bool):
+            raise ValueError("batch_invariant must be a bool")
         model = self.model
         data_path = self.data_path
+        if data_path.operand_format is MoeFormat.MXFP8_E5M2:
+            if not self.batch_invariant:
+                raise ValueError("operand_format=MXFP8_E5M2 requires batch_invariant=True")
+            if data_path.combine_format is not MoeFormat.BF16 or data_path.output_format is not MoeFormat.BF16:
+                raise ValueError("operand_format=MXFP8_E5M2 requires BF16 combine_format and output_format")
         for name, fmt in (
             ("output_format", data_path.output_format),
             ("combine_format", data_path.combine_format),

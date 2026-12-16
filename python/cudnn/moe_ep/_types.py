@@ -20,7 +20,20 @@ class MoeFormat(str, Enum):
 
     BF16 = "bf16"
     MXFP8 = "mxfp8"
+    MXFP8_E5M2 = "mxfp8_e5m2"
     NVFP4 = "nvfp4"
+
+    @property
+    def _is_mxfp8(self) -> bool:
+        return self in (MoeFormat.MXFP8, MoeFormat.MXFP8_E5M2)
+
+    @property
+    def _mxfp8_dtype(self) -> torch.dtype:
+        if self is MoeFormat.MXFP8:
+            return torch.float8_e4m3fn
+        if self is MoeFormat.MXFP8_E5M2:
+            return torch.float8_e5m2
+        raise ValueError(f"{self.value} is not an MXFP8 operand format")
 
 
 def parse_format(value: Union[MoeFormat, str]) -> MoeFormat:
@@ -56,8 +69,8 @@ def _block_scaled_representation(
     if fmt is MoeFormat.BF16:
         raise ValueError("BlockScaledTensor only represents mxfp8 or nvfp4")
     logical_extent = logical_shape[axis]
-    block_size = 32 if fmt is MoeFormat.MXFP8 else 16
-    payload_extent = logical_extent if fmt is MoeFormat.MXFP8 else ceil_div(logical_extent, 2)
+    block_size = 32 if fmt._is_mxfp8 else 16
+    payload_extent = logical_extent if fmt._is_mxfp8 else ceil_div(logical_extent, 2)
     data_shape = list(logical_shape)
     data_shape[axis] = payload_extent
     scale_shape = list(logical_shape)
@@ -66,11 +79,11 @@ def _block_scaled_representation(
     e4m3_dtype = getattr(torch, "float8_e4m3fn", None)
     if e4m3_dtype is None:
         raise RuntimeError("this PyTorch build does not provide torch.float8_e4m3fn")
-    if fmt is MoeFormat.MXFP8:
+    if fmt._is_mxfp8:
         scale_dtype = getattr(torch, "float8_e8m0fnu", None)
         if scale_dtype is None:
             raise RuntimeError("this PyTorch build does not provide torch.float8_e8m0fnu")
-        data_dtype = e4m3_dtype
+        data_dtype = fmt._mxfp8_dtype
     else:
         data_dtype = torch.uint8
         scale_dtype = e4m3_dtype
@@ -142,7 +155,7 @@ class BlockScaledTensor:
 
     @property
     def block_size(self) -> int:
-        return 32 if self.format is MoeFormat.MXFP8 else 16
+        return 32 if self.format._is_mxfp8 else 16
 
     def dequantize(self, dtype: torch.dtype = torch.float32) -> torch.Tensor:
         """Decode the logical, unswizzled block-scaled representation."""
@@ -154,7 +167,7 @@ class BlockScaledTensor:
             dim=-1,
         )[..., :logical_extent]
 
-        if self.format is MoeFormat.MXFP8:
+        if self.format._is_mxfp8:
             values = self.data.movedim(self.axis, -1).float()
         else:
             packed = self.data.movedim(self.axis, -1)
@@ -286,8 +299,11 @@ class MoeEpNativeDiscreteWeight:
     payload_ptrs: torch.Tensor
     scale_ptrs: torch.Tensor
     layout_id: Union[MoeEpNativeWeightLayout, str]
+    operand_format: MoeFormat = MoeFormat.MXFP8
 
     def __post_init__(self) -> None:
+        if not isinstance(self.operand_format, MoeFormat) or not self.operand_format._is_mxfp8:
+            raise ValueError("operand_format must be MXFP8 or MXFP8_E5M2")
         if not isinstance(self.payload_ptrs, torch.Tensor):
             raise TypeError("payload_ptrs must be a torch.Tensor, " f"got {type(self.payload_ptrs).__name__}")
         if not isinstance(self.scale_ptrs, torch.Tensor):
