@@ -2265,7 +2265,7 @@ def test_key_mask_with_a_sliding_window(d):
 
 
 # A right bound past every key: the window's left edge on a bottom-right anchor, with no causal edge.
-_PAST_EVERY_KEY = 1 << 20
+_PAST_EVERY_KEY = 1 << 30
 
 
 def _causal_tree_key_mask(n, r):

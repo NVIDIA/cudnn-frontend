@@ -556,6 +556,11 @@ engine 20572 at D64 / D128 also over THD (ragged) queries, and any other graph t
 silently unmasked. Under THD queries the mask keeps its padded $(B, 1, S_q, W)$ form, with $S_q$ the declared maximum query
 length: row $(b, s)$ is request $b$'s query token $s$, and the rows past a request's length are never read.
 
+A key set that reaches keys after its query (no causal edge) together with a sliding window is the band with
+`diagonal_alignment=BOTTOM_RIGHT`, the window as `diagonal_band_left_bound` and a `diagonal_band_right_bound` past every key:
+the bottom-right anchor puts the window at each query's own position, a bottom-right anchor needs a right bound, and one past
+every key masks nothing.
+
 #### Score side outputs (`score_max`, `score_sum_exp`)
 
 The two optional ports expose the operands the softmax statistics are built from, per query row and in natural units:
