@@ -182,19 +182,24 @@ _HOST_DEVICE_TYPES = ("cpu", 1)  # torch's name, the DLPack kDLCPU code
 
 def _producer_device(data, ptr: int) -> Tuple[int, int]:
     """The DLPack ``(device_type, device_id)`` a caller's buffer at ``ptr`` reports, ``(-1, -1)`` when it says nothing:
-    its ``device`` when that names CUDA or the host, else its ``__dlpack_device__()``. A producer with only a
-    ``__cuda_array_interface__`` holds CUDA storage by the protocol, on the device the runtime records for ``ptr``.
-    Only a buffer that names the host is host storage: any other device spelling defers to the protocols."""
+    its ``device`` when that names CUDA with an ordinal, or the host, else its ``__dlpack_device__()``. A producer
+    with only a ``__cuda_array_interface__``, or a ``device`` naming CUDA without an ordinal, holds CUDA storage on the
+    device the runtime records for ``ptr``. Only a buffer that names the host is host storage: any other device
+    spelling defers to the protocols."""
     device = getattr(data, "device", None)
     kind = getattr(device, "type", None)
     if kind in _CUDA_DEVICE_TYPES:
-        return 2, int(getattr(device, "index", None) or 0)
-    if kind in _HOST_DEVICE_TYPES:
+        index = getattr(device, "index", None)
+        if isinstance(index, numbers.Integral) and not isinstance(index, bool):
+            return 2, int(index)
+    elif kind in _HOST_DEVICE_TYPES:
         return 1, 0
     dlpack_device = getattr(data, "__dlpack_device__", None)
     if callable(dlpack_device):
         device_type, device_id = dlpack_device()
         return int(device_type), int(device_id)
+    if kind in _CUDA_DEVICE_TYPES:
+        return 2, pointer_device(ptr)
     if getattr(data, "__cuda_array_interface__", None) is not None:
         return 2, pointer_device(ptr)
     return _UNKNOWN_DEVICE

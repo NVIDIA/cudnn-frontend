@@ -292,6 +292,17 @@ class _NumericDevice:
         return _export(self.storage, stream)
 
 
+class _CudaKindWithoutOrdinal(_OpaqueTensorLike):
+    """:class:`_OpaqueTensorLike` whose ``device`` names CUDA (``kind``) without an ordinal (``index`` absent or None),
+    with ``__dlpack_device__()`` naming ``claimed`` when it is not None."""
+
+    def __init__(self, tensor, kind, index, claimed):
+        super().__init__(tensor)
+        self.device = types.SimpleNamespace(type=kind) if index == "absent" else types.SimpleNamespace(type=kind, index=None)
+        if claimed is not None:
+            self.__dlpack_device__ = lambda: (2, claimed)
+
+
 def _bare_address(tensor):
     return tensor.data_ptr()
 
@@ -336,6 +347,25 @@ def test_a_buffer_without_device_metadata_is_read_on_the_host_only_from_host_mem
     pack[y].zero_()
     graph.execute({**pack, scalar: producer(host_scalar)})
     assert_bitwise({"y": pack[y]}, {"y": exact(x, zero_centered_weight(w, "fp32"))[0]}, "a host scalar without device metadata")
+
+
+@pytest.mark.parametrize("index", ["absent", "none"])
+@pytest.mark.parametrize("kind", ["cuda", 2], ids=["cuda", "kDLCUDA"])
+def test_a_cuda_device_without_an_ordinal_defers_to_the_protocol_or_the_runtime(bi_device, kind, index):
+    """A buffer whose ``device`` names CUDA without an ordinal is on the device its ``__dlpack_device__()`` names (one
+    the plan is not for is rejected before launch), else the device the runtime records for its pointer (it computes
+    the class); never on GPU 0 by default."""
+    from determinism_utils import assert_bitwise
+
+    x = adversarial(8, 1024, torch.float16, 7, bi_device)
+    w = centered_weight(1024, torch.float16, 8, bi_device)
+    graph, (xt, y, _, _, pack) = _zero_centered_graph(x, w, one="host")
+    graph.build([cudnn.heur_mode.A])
+    claimed = bi_device.index + 1
+    with pytest.raises(ValueError, match=f"must be on CUDA device {bi_device.index}"):
+        graph.execute({**pack, xt: _CudaKindWithoutOrdinal(x, kind, index, claimed)})
+    graph.execute({**pack, xt: _CudaKindWithoutOrdinal(x, kind, index, None)})
+    assert_bitwise({"y": pack[y]}, {"y": exact(x, zero_centered_weight(w, "fp32"))[0]}, "the device the runtime records")
 
 
 @pytest.mark.parametrize("producer", PRODUCERS[:4], ids=PRODUCER_IDS[:4])
