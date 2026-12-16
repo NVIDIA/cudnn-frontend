@@ -92,6 +92,7 @@ def test_sm120_native_graph_envelopes_fresh_storage_and_replay(dq, dv, split, dt
     _graph(False, dq, 65, dtype, monkeypatch, request, splits=split, d_v=dv, prefill=True, cc=sm120_cc)
 
 
+@pytest.mark.gpu_exclusive
 @pytest.mark.parametrize("dq,dv", [(48, 80), (248, 256), (264, 384)])
 @pytest.mark.parametrize("split", [1, 4])
 def test_sm120_native_physical_output_stride_above_int32(dq, dv, split, monkeypatch, request, sm120_cc):

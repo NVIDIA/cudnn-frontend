@@ -672,12 +672,14 @@ def test_forward_kernel_tuning_public_contract_and_phase_scope():
 
 
 @pytest.mark.L0
-def test_dgrad_profile_versions_kernel_fingerprint_metadata():
+def test_kernel_fingerprint_distinguishes_blackwell_targets():
     from cudnn.moe_ep._megamoe_backend.mxfp8._fingerprint import (
         FINGERPRINT_SCHEMA_VERSION,
+        kernel_identity_sha256,
     )
 
-    assert FINGERPRINT_SCHEMA_VERSION == 3
+    assert FINGERPRINT_SCHEMA_VERSION == 4
+    assert kernel_identity_sha256({"architecture": [10, 0]}) != kernel_identity_sha256({"architecture": [10, 3]})
 
 
 @pytest.mark.L0
@@ -1406,8 +1408,8 @@ def test_plain_tensor_staging_matches_logical_mxfp8_quantization():
 
 @pytest.mark.L0
 def test_inference_activation_scale_uses_unpadded_prefix(monkeypatch):
-    import cudnn.moe_ep._megamoe_backend.mxfp8._adapter as adapter_module
     from cudnn import MoeEp
+    from cudnn.moe_ep._megamoe_backend.mxfp8._config import Mxfp8KernelConfig
     from cudnn.moe_ep._megamoe_backend._workspace import (
         WorkspaceRequirements,
         padded_mxfp8_scale_columns,
@@ -1422,6 +1424,7 @@ def test_inference_activation_scale_uses_unpadded_prefix(monkeypatch):
     assert padded_mxfp8_scale_columns(640) == 32
 
     with MoeEp(_moe_ep_config(**_forward_config())) as op:
+        config = Mxfp8KernelConfig.for_inference(op._execution_state.resolved_config, launch_cluster_count=1)
         requirements = WorkspaceRequirements.for_mxfp8(
             op._execution_state.resolved_config,
             kernel_local_workspace_bytes=128,
@@ -1449,21 +1452,9 @@ def test_inference_activation_scale_uses_unpadded_prefix(monkeypatch):
     }
     request = SimpleNamespace(
         token_count=1,
-        activation=object(),
+        activation=quantize_mxfp8(torch.zeros((1, hidden))),
         topk_idx=torch.zeros((1, top_k), dtype=torch.int32),
         topk_weights=torch.ones((1, top_k), dtype=torch.float32),
-    )
-    staged_activation = SimpleNamespace(
-        data=torch.zeros((1, hidden), dtype=torch.float8_e4m3fn),
-        scale=torch.zeros((1, hidden // 32), dtype=torch.float8_e8m0fnu),
-    )
-    config = SimpleNamespace(
-        max_tokens_per_rank=capacity,
-        hidden=hidden,
-        top_k=top_k,
-        generate_c=False,
-        enable_col_quant=False,
-        combine_format="bf16",
     )
     resources = SimpleNamespace(
         workspace=SimpleNamespace(symmetric=symmetric, local=local),
@@ -1472,7 +1463,6 @@ def test_inference_activation_scale_uses_unpadded_prefix(monkeypatch):
     from cudnn import MoeEpFc1WeightLayout
 
     adapter = Mxfp8InputAdapter(MoeEpFc1WeightLayout.GATE_THEN_UP)
-    monkeypatch.setattr(adapter_module, "_as_mxfp8", lambda _: staged_activation)
     monkeypatch.setattr(adapter, "_prepare_weights", lambda *_: weights)
 
     launch = adapter.stage(
@@ -1581,6 +1571,114 @@ def test_reference_mxfp8_inputs_bf16_combine_matches_naive(
 
 
 # Host-side EP topology and runtime bootstrap.
+
+
+@pytest.mark.L0
+def test_e5m2_operand_format_contract():
+    from cudnn import MoeFormat as PublicFormat
+    from cudnn.moe_ep._config import resolve_moe_ep_config
+    from cudnn.moe_ep._megamoe_backend.mxfp8._config import Mxfp8KernelConfig
+
+    base = _moe_ep_config(**_forward_config())
+    e5_data_path = replace(base.data_path, operand_format=PublicFormat.MXFP8_E5M2)
+    with pytest.raises(ValueError, match="batch_invariant=True"):
+        replace(base, data_path=e5_data_path)
+    with pytest.raises(ValueError, match="BF16 combine_format"):
+        replace(base, data_path=replace(e5_data_path, combine_format=PublicFormat.MXFP8), batch_invariant=True)
+    for field in ("combine_format", "output_format"):
+        with pytest.raises(ValueError, match="only as an operand_format"):
+            replace(base.data_path, **{field: PublicFormat.MXFP8_E5M2})
+
+    e4 = resolve_moe_ep_config(replace(base, batch_invariant=True))
+    e5_public = replace(base, data_path=e5_data_path, batch_invariant=True)
+    e5 = resolve_moe_ep_config(e5_public)
+    # Rollout can select E5M2 independently of an unused training backward profile.
+    rolling = replace(e5_public, training_backward_tuning=replace(base.training_backward_tuning, dgrad_optimization="rolling"))
+    assert Mxfp8KernelConfig.for_inference(resolve_moe_ep_config(rolling), launch_cluster_count=1) == Mxfp8KernelConfig.for_inference(
+        e5, launch_cluster_count=1
+    )
+    for build in (Mxfp8KernelConfig.for_inference, Mxfp8KernelConfig.for_training_forward, Mxfp8KernelConfig.for_training_backward):
+        old = build(e4, launch_cluster_count=1)
+        new = build(e5, launch_cluster_count=1)
+        assert new.effective_config()["operand_format"] == "mxfp8_e5m2"
+        assert old.compile_key(torch.device("cuda:0"), (10, 7), ()) != new.compile_key(torch.device("cuda:0"), (10, 7), ())
+
+
+@pytest.mark.L0
+def test_batch_invariant_forward_kernel_selection():
+    from cudnn import MoeEp, MoeEpTuningConfig
+    from cudnn.moe_ep._config import resolve_moe_ep_config
+    from cudnn.moe_ep._megamoe_backend._capability import validate_config
+    from cudnn.moe_ep._megamoe_backend.mxfp8._config import Mxfp8KernelConfig
+
+    base = _moe_ep_config(**_forward_config())
+    assert base.batch_invariant is False
+    with pytest.raises(ValueError, match="batch_invariant"):
+        replace(base, batch_invariant=1)
+    exact = replace(base, batch_invariant=True, training_forward_tuning=MoeEpTuningConfig(epi_flag_batch=(4, 2)))
+    with MoeEp(exact) as op:
+        assert op.batch_invariant is True
+
+    ordinary = resolve_moe_ep_config(base)
+    resolved = resolve_moe_ep_config(exact)
+    validate_config(resolved)
+    compile_args = (torch.device("cuda:0"), (10, 7), ())
+    for make_config in (Mxfp8KernelConfig.for_inference, Mxfp8KernelConfig.for_training_forward):
+        cfg = make_config(resolved, launch_cluster_count=64)
+        assert cfg.effective_config()["batch_invariant"] is True
+        assert cfg.group_hint == cfg.launch_cluster_count
+        assert cfg.compile_key(*compile_args) != replace(cfg, batch_invariant=False).compile_key(*compile_args)
+    assert Mxfp8KernelConfig.for_training_backward(resolved, launch_cluster_count=64) == Mxfp8KernelConfig.for_training_backward(
+        ordinary, launch_cluster_count=64
+    )
+
+    hint = replace(exact, inference_tuning=MoeEpTuningConfig(group_hint=64))
+    assert Mxfp8KernelConfig.for_inference(resolve_moe_ep_config(hint), launch_cluster_count=64).group_hint == 64
+    with pytest.raises(ValueError, match="batch_invariant requires group_hint"):
+        Mxfp8KernelConfig.for_inference(resolve_moe_ep_config(hint), launch_cluster_count=32)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "overrides,field",
+    [
+        ({"combine_format": "mxfp8"}, "combine_format"),
+        ({"token_padding_size": 256}, "token_padding_size"),
+        ({"sf_padding_size": 256}, "sf_padding_size"),
+        ({"max_tokens_per_rank": 129, "physical_recv_pool_rows": 256}, "physical_recv_pool_rows"),
+    ],
+)
+def test_batch_invariant_rejects_incompatible_data_path(overrides, field):
+    from cudnn.moe_ep._config import resolve_moe_ep_config
+    from cudnn.moe_ep._megamoe_backend._capability import validate_config
+
+    public = _moe_ep_config(**_forward_config(**overrides))
+    validate_config(resolve_moe_ep_config(public))
+    with pytest.raises((ValueError, NotImplementedError), match=field):
+        validate_config(resolve_moe_ep_config(replace(public, batch_invariant=True)))
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("phase", ["inference_tuning", "training_forward_tuning"])
+@pytest.mark.parametrize(
+    "knob,value",
+    [
+        ("scheduling", "atomic"),
+        ("mixed_cga", True),
+        ("token_back_mode", "standalone_warps"),
+        ("token_in_flag_batch", 2),
+        ("fc2_bulk_store", "auto"),
+        ("epi_flag_batch", (2, 2)),
+    ],
+)
+def test_batch_invariant_rejects_incompatible_forward_tuning(phase, knob, value):
+    from cudnn import MoeEpTuningConfig
+    from cudnn.moe_ep._config import resolve_moe_ep_config
+    from cudnn.moe_ep._megamoe_backend._capability import validate_config
+
+    public = _moe_ep_config(**_forward_config(**{phase: MoeEpTuningConfig(**{knob: value})}))
+    with pytest.raises(NotImplementedError, match=rf"{phase}\.{knob}"):
+        validate_config(resolve_moe_ep_config(replace(public, batch_invariant=True)))
 
 
 @pytest.mark.L0
@@ -1783,6 +1881,25 @@ def test_megamoe_architecture_declines_unsupported_devices(capability):
 
     with pytest.raises(NotImplementedError, match=r"Blackwell SM100 \(compute capability 10\.0\) or Rubin SM107"):
         architecture_for(capability)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3), (10, 7), (9, 0), (12, 0)])
+def test_batch_invariant_device_admission(capability):
+    from cudnn.moe_ep._megamoe_backend.mxfp8._arch import architecture_for, inference_architecture_for
+
+    if capability not in ((10, 0), (10, 3), (10, 7)):
+        with pytest.raises(NotImplementedError, match="compute capability"):
+            inference_architecture_for(capability, batch_invariant=True)
+        return
+
+    training = architecture_for(capability, batch_invariant=True)
+    assert training.compute_capability == capability
+    assert training.supports_inference
+    assert inference_architecture_for(capability, batch_invariant=True) == training
+    if capability != (10, 7):
+        with pytest.raises(NotImplementedError, match="Blackwell|10.3"):
+            inference_architecture_for(capability)
 
 
 @pytest.mark.L0
