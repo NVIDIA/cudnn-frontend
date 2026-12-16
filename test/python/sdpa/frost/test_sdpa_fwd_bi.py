@@ -2305,8 +2305,9 @@ def test_key_set_with_a_window_under_a_wide_band(d, mask):
     # every segment ends at its request's length, so each row sees its whole request
     tails = [(0, n0 - 1, n0), (1, n1 - 1, n1), (2, n2 - 1, n2), (3, 0, 1)]
     verify = [(0, n0 - 5, n0), (1, n1 - 2, n1), (2, n2 - 6, n2)]
+    earlier = [(0, p, p + 1) for p in (0, 199, 511, 512)] + [(1, 300, 301), (2, 37, 38)] if mask == "causal_tree" else []
     if d == 256:
-        reference = _dense(reqs, tails + verify, d, dtype, sink=sink, page=64, key_mask=key_mask, **band).launch()
+        reference = _dense(reqs, tails + verify + earlier, d, dtype, sink=sink, page=64, key_mask=key_mask, **band).launch()
     else:
         for label, segments, page in (("prefill", _full(reqs), None), ("paged decode", tails, 16)):
             unmasked = _dense(reqs, segments, d, dtype, page=page, **band).launch()
@@ -2325,7 +2326,7 @@ def test_key_set_with_a_window_under_a_wide_band(d, mask):
     if d != 256:
         phases["prefill over paged K/V, NaN before the window"] = (_full(reqs), 16)
     if mask == "causal_tree":
-        phases["paged decode at earlier positions"] = ([(0, p, p + 1) for p in (0, 199, 511, 512)] + [(1, 300, 301), (2, 37, 38)], 16)
+        phases["paged decode at earlier positions"] = (earlier, 16)
         if d != 256:
             phases["chunked prefill"] = ([(0, 0, 300), (0, 300, 512), (0, 512, 700), (0, 700, n0)], None)
     for label, (segments, page) in phases.items():
