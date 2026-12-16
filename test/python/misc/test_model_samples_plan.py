@@ -2847,11 +2847,11 @@ def test_the_first_replay_behind_a_prompt_pass_sets_the_cursor(monkeypatch):
         assert all(_same(logits, session.record.logits[index]) for index, logits in enumerate(replayed)), "a replay of the pass computes the run's step"
         assert session.state is state and state.position == 76 and session.prompt_record.parts == [(0, 70)]
         assert all(_same(a, b) for mine, theirs in zip(state.standing(), standing) for a, b in zip(mine, theirs)), "the run's own state is put back"
-    # a part of one token is a replay: 16 sequences feed 65 tokens as one pass of a page and one decode step
+    # a part of one token is a replay: 16 sequences feed 65 tokens, in passes of 1,024 rows, as one pass of a page and one decode step
     with _recording(monkeypatch, sequences=16, capture=False) as (eager, _):
         prompts = _prompts(eager, 65)
         want = _decoded(eager, prompts, 3)
-    with _recording(monkeypatch, sequences=16, prefill="prompt-pass") as (session, graphs):
+    with _recording(monkeypatch, sequences=16, prefill="prompt-pass", pass_rows=1024) as (session, graphs):
         (graph,), cursor = graphs.built, session.recorded.cursor
         got = _decoded(session, prompts, 3)
         assert session.prompt_record.parts == [(0, 64), (64, 1)] and graph.replays == 1 + 3 and cursor.position == 68 and cursor.holds()

@@ -1,0 +1,606 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Host-only tests of the largest prompt pass of the model sample (``samples/models``): a pass has up to 8,192 rows, so a
+prompt of one sequence of 8,192 tokens is ONE pass (``Session(prefill="prompt-pass")``).
+
+A pass of that size is held in two forms, both exact on the reference stack:
+
+* against the decode steps of its tokens (``tie_out.prompt_checks``) -- the form every pass of up to 1,024 rows is held
+  in, here once at 8,192 rows on the small geometry of these tests, where 8,192 decode steps are affordable;
+* against the same prompt fed in smaller passes (``tie_out.pass_size_checks``): one pass of 8,192 rows against eight
+  passes of 1,024 rows, byte for byte on every line.  It is the form a pass is held in where the decode steps of its
+  tokens cost too much -- the published layers --, and it sees what depends on the size of a pass.
+
+The cells:
+
+* the rows of a pass, the tokens per sequence they leave for 1 to 128 sequences, the parts of a long prompt, and a
+  session built for smaller passes (``Session(pass_rows=)``);
+* one pass of 8,192 rows against 8,192 decode steps;
+* one pass of 8,192 rows against eight passes of 1,024 rows, at one sequence and at four, with the decode steps behind
+  the prompt and the first-token line;
+* a pass that is wrong at the larger size alone fails the line that sees it and no other; an error both sizes share is
+  what the first form sees;
+* where a block of a pass, or a part of one token, runs on a kernel the byte lines are reported, never passed;
+* what is refused: 8,193 rows at one sequence and at several, more than 128 sequences, a ``pass_rows`` that is no
+  number of rows, a comparison of two sizes that are not two sizes;
+* the memory arithmetic of a pass of 8,192 rows.
+
+No GPU, no weights on disk, no profiler."""
+
+import contextlib
+import dataclasses
+import sys
+from pathlib import Path
+
+import pytest
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("cudnn")
+
+MODELS = Path(__file__).resolve().parents[3] / "samples" / "models"
+LA, FA = "linear_attention", "full_attention"
+PAGE = 64  # positions of a page of a paged attention cache
+ROUTE = "prompt-pass"
+ROWS = 8192  # of a pass at most
+GATED_ROWS = 1024  # up to them a pass is held to the decode steps of its tokens wherever the sample runs
+BYTE_LINES = ["recurrent state", "history", "attention cache", "last rows", "first new token"]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def helper_layer():
+    """``samples/models`` on ``sys.path`` for this module only: the path and every ``model_samples`` module leave with it."""
+    sys.path.insert(0, str(MODELS))
+    yield
+    sys.path.remove(str(MODELS))
+    for name in [n for n in sys.modules if n == "model_samples" or n.startswith("model_samples.")]:
+        del sys.modules[name]
+
+
+def _tiny_model(kinds=(LA, FA)):
+    from model_samples.qwen_dense import Geometry, QwenDense
+
+    geometry = Geometry(
+        layer_kinds=kinds,
+        hidden=64,
+        vocab=272,
+        mlp=96,
+        la_key_heads=1,
+        la_value_heads=2,
+        la_head_dim=8,
+        attn_heads=4,
+        attn_kv_heads=2,
+        attn_head_dim=8,
+        rotary_dim=4,
+    )
+    return QwenDense(geometry, reductions=("tiny geometry",))
+
+
+@contextlib.contextmanager
+def _a_block_asks_for_a_page(page=PAGE, key="torch_ref.attention_prepare"):
+    """Inside: a plan that is resolved serves the block of ``key`` with a stand-in that runs the reference chain under another
+    type, asks for an attention cache in pages of ``page`` positions and says that it reads the state's page table and
+    lengths -- what the adapter of a kernel on a paged pool states."""
+    from model_samples import providers
+
+    registry = providers.factories
+    served = registry()[key]
+
+    class AsksForAPage(served):
+        cache_page = page
+        attended_tables = True
+
+    providers.factories = lambda: dict(registry(), **{key: AsksForAPage})
+    try:
+        yield AsksForAPage
+    finally:
+        providers.factories = registry
+
+
+def _sessions(sequences, capacity, rows=None, smaller=GATED_ROWS, paged=False):
+    """Three sessions of the tiny model on one load, the reference stack on the CPU: one feeds its prompt through decode
+    steps, one in prompt passes of the family's size (of ``rows`` rows at most where given), one in passes of
+    ``smaller`` rows at most (``None``: no third session).  ``paged``: the attention caches of the sessions of the
+    route are paged, with their tables; the first one's stays plain.  -> ``(decode, larger, lesser)``, loaded."""
+    from model_samples import Session, TextIO
+
+    model = _tiny_model()
+    text = TextIO.synthetic(model.geometry.vocab)
+    common = dict(sequences=sequences, stack="reference", device="cpu", capacity=capacity)
+    decode = Session(model, text, **common)
+    larger = Session(model, text, share=decode, prefill=ROUTE, **common, **({} if rows is None else {"pass_rows": rows}))
+    lesser = None if smaller is None else Session(model, text, share=decode, prefill=ROUTE, pass_rows=smaller, **common)
+    routed = [larger] if lesser is None else [larger, lesser]
+    if paged:
+        with _a_block_asks_for_a_page():
+            for session in routed:
+                session.resolve()
+    decode.plan_table(routed)
+    for session in (decode, *routed):
+        session.load()
+    return decode, larger, lesser
+
+
+def _prompts(sequences, tokens, seed=1, vocab=272):
+    generator = torch.Generator().manual_seed(seed)
+    return [torch.randint(0, vocab, (tokens,), generator=generator) for _ in range(sequences)]
+
+
+def _same(a, b) -> bool:
+    return a.shape == b.shape and a.dtype == b.dtype and torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
+
+
+def _line(checks, name):
+    """The line ``name`` of a comparison; nothing where it prints none."""
+    return next((line for line in checks.lines if line.startswith(f"  {name} ")), "")
+
+
+def _verdicts(checks):
+    """Line name -> the verdict the line ends in, for every line of a comparison behind its first."""
+    return {line[2:20].strip(): line.rsplit("    ", 1)[-1] for line in checks.lines[1:] if line.startswith("  ") and not line.startswith("    ")}
+
+
+def _failing(checks):
+    return [name for name, verdict in _verdicts(checks).items() if verdict == "FAIL"]
+
+
+# ---------------------------------------------------------------------- the rows of a pass
+@pytest.mark.L0
+def test_the_rows_of_a_pass_and_the_parts_of_a_long_prompt():
+    """A pass has 8,192 rows at most -- sequences x tokens per sequence -- in whole pages of the attention cache: 8,192
+    tokens at one sequence, 4,096 at two, 2,048 at four, 512 at sixteen, one page at 128, and no pass above 128
+    sequences.  A prompt of 8,192 tokens of one sequence is one part; one token more is that pass and a decode step.
+    A session built with ``pass_rows`` feeds in smaller passes by the same rule; the family's number stays what it
+    is, and ``pass_rows`` is a whole number of rows from one page to it, on route ``prompt-pass`` alone."""
+    from model_samples import Session, TextIO, loop
+    from model_samples.qwen_dense import QwenDense, configs
+
+    full = QwenDense()
+    passes = full.pass_model()
+    assert (configs.PASS_ROWS, configs.ATTENTION_PAGE, passes.max_rows, passes.page) == (ROWS, PAGE, ROWS, PAGE)
+    assert [passes.chunk(n) for n in (1, 2, 3, 4, 8, 16, 127, 128, 129)] == [8192, 4096, 2688, 2048, 1024, 512, 64, 64, 0]
+    assert all(n * passes.chunk(n) <= ROWS and passes.chunk(n) % PAGE == 0 for n in range(1, 200))
+    row = configs.PROMPT_PROVIDERS["linear_attention.prompt"][0]
+    assert (row.key, row.rows, row.serves) == ("torch_ref.gdn_prompt", (1, ROWS), "up to 8,192 rows")
+
+    # the parts of a long prompt: full chunks from a page border on, then what is left
+    assert loop.prompt_chunks(0, 8192, 8192, PAGE) == [(0, 8192)]
+    assert loop.prompt_chunks(0, 8193, 8192, PAGE) == [(0, 8192), (8192, 1)]
+    assert loop.prompt_chunks(0, 8194, 8192, PAGE) == [(0, 8192), (8192, 2)]
+    assert loop.prompt_chunks(0, 20000, 8192, PAGE) == [(0, 8192), (8192, 8192), (16384, 3616)]
+    assert loop.prompt_chunks(100, 8192, 8192, PAGE) == [(100, 28), (128, 8164)]
+    assert loop.prompt_chunks(0, 8192, 4096, PAGE) == [(0, 4096), (4096, 4096)]
+
+    # a session: the family's rows, or fewer where it was built for fewer
+    tiny = _tiny_model()
+    text = TextIO.synthetic(tiny.geometry.vocab)
+    common = dict(stack="reference", device="cpu", capacity=80, prefill=ROUTE)
+    assert [Session(tiny, text, sequences=n, **common).pass_chunk for n in (1, 2, 4, 16, 128)] == [8192, 4096, 2048, 512, 64]
+    assert [Session(tiny, text, sequences=n, pass_rows=GATED_ROWS, **common).pass_chunk for n in (1, 4, 16)] == [1024, 256, 64]
+    assert [Session(tiny, text, sequences=1, pass_rows=n, **common).pass_chunk for n in (64, 127, 128, 8191, 8192)] == [64, 64, 128, 8128, 8192]
+    session = Session(tiny, text, sequences=1, pass_rows=GATED_ROWS, **common)
+    assert (session.pass_model.max_rows, tiny.pass_model().max_rows, configs.PASS_ROWS) == (GATED_ROWS, ROWS, ROWS), "a view of its own: the family's stays"
+    small = tiny.pass_model(GATED_ROWS)
+    assert [small.chunk(n) for n in (1, 2, 16, 17)] == [1024, 512, 64, 0] and small.model is tiny
+
+    # pass_rows is a whole number of rows from one page to the family's, on the route alone, and leaves a page for every sequence
+    for wrong in (0, -64, 63, 8193, 16384, True, 1024.0, "1024"):
+        with pytest.raises(ValueError, match="at most and one page of 64 positions at least: pass_rows is a whole number from 64 to 8,192; got "):
+            Session(tiny, text, sequences=1, pass_rows=wrong, **common)
+    with pytest.raises(
+        ValueError, match="pass_rows is the rows of a prompt pass at most: it comes with route prompt-pass; got pass_rows=1024 on route decode-step"
+    ):
+        Session(tiny, text, sequences=1, stack="reference", device="cpu", capacity=80, pass_rows=GATED_ROWS)
+    with pytest.raises(
+        ValueError, match=r"at 8,192 rows a pass at most: it serves 1 to 128 sequences; got sequences=129 \(route decode-step feeds any number\)"
+    ):
+        Session(tiny, text, sequences=129, **common)
+    with pytest.raises(ValueError, match="at 1,024 rows a pass at most: it serves 1 to 16 sequences; got sequences=17"):
+        Session(tiny, text, sequences=17, pass_rows=GATED_ROWS, **common)
+    with pytest.raises(ValueError, match="at 64 rows a pass at most: it serves 1 to 1 sequences; got sequences=2"):
+        Session(tiny, text, sequences=2, pass_rows=PAGE, **common)
+
+
+# ---------------------------------------------------------------------- the first form at 8,192 rows
+@pytest.mark.L0
+def test_one_pass_of_8192_rows_leaves_what_8192_decode_steps_leave():
+    """The form every pass of up to 1,024 rows is held in, once at the largest pass: a prompt of 8,192 tokens of one
+    sequence fed as ONE pass of 8,192 rows against the same prompt fed through 8,192 decode steps, two sessions of
+    the reference stack on one load, the pass on a paged attention cache.  All seven lines are byte for byte: the
+    positions beyond 1,024 -- the pages, the rotary angles, the history, the recurrent state -- are what 8,192 decode
+    steps leave."""
+    from model_samples import tie_out
+
+    decode, larger, _ = _sessions(1, ROWS + 4, smaller=None, paged=True)
+    assert (larger.pass_chunk, type(larger.state.layers[1]).__name__, type(decode.state.layers[1]).__name__) == (ROWS, "PagedKvCache", "KvCache")
+    checks = tie_out.prompt_checks(larger, decode, _prompts(1, ROWS, seed=ROWS))
+    assert checks.ok and checks.judged == 7 and set(_verdicts(checks).values()) == {"PASS"}, checks.text()
+    assert checks.lines[0] == "prompt passes against decode steps (1 sequence, a prompt of 8192 tokens fed as 8,192 tokens; 2 layers)"
+    assert "the pass's state stands at 8192, the decode steps' at 8192, behind 8192 tokens" in _line(checks, "position")
+    assert "the rows of positions 0 to 8191 of 1 attention layer, and every row behind them, byte-identical" in _line(checks, "attention cache")
+
+
+# ---------------------------------------------------------------------- the second form: against smaller passes
+CELLS = [
+    # sequences, tokens, a paged cache, the rows of the smaller passes, the parts of the larger and of the smaller side
+    (1, 8192, True, 1024, "8,192 tokens against 8 x 1,024 tokens"),
+    (4, 2048, False, 1024, "2,048 tokens against 8 x 256 tokens"),
+]
+MORE_CELLS = [
+    (2, 4096, True, 1024, "4,096 tokens against 8 x 512 tokens"),
+    (16, 512, False, 1024, "512 tokens against 8 x 64 tokens"),
+    (1, 8192, False, 64, "8,192 tokens against 128 x 64 tokens"),
+    (1, 8193, True, 1024, "8,192 tokens + 1 decode step against 8 x 1,024 tokens + 1 decode step"),
+    (1, 8200, False, 4096, "8,192 + 8 tokens against 2 x 4,096 + 8 tokens"),
+]
+
+
+def _cell_id(value):
+    return str(value) if isinstance(value, (int, bool)) else ""
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("sequences, tokens, paged, smaller, fed", CELLS, ids=_cell_id)
+def test_one_pass_of_8192_rows_leaves_what_smaller_passes_leave(sequences, tokens, paged, smaller, fed):
+    """A prompt fed as one pass of 8,192 rows against the same prompt fed in eight passes of an eighth of its rows, two
+    sessions of the route on one load: 8,192 tokens of one sequence on a paged cache, and four sequences of 2,048
+    tokens on a plain one.  Every line is byte for byte and gated: the position, the recurrent states, the history,
+    the attention caches, the final-norm rows, and the ids and logits behind every part end the two sides share --
+    the last one, behind the prompt.  Three decode steps behind the prompt choose the same ids from the same logits,
+    and the first-token line names the one pass."""
+    larger, lesser = _a_pass_against_smaller_passes(sequences, tokens, paged, smaller, fed)
+    prompts = _prompts(sequences, tokens, seed=tokens)
+    ids, other = larger.prefill(prompts), lesser.prefill(prompts)
+    assert larger.prompt_record.parts == [(0, tokens)] and larger.prompt_record.count == 1
+    assert lesser.prompt_record.parts == [(index * (tokens // 8), tokens // 8) for index in range(8)]
+    line = larger.report().text().splitlines()[1]
+    assert f"prefill route: prompt pass, {tokens} tokens as {tokens:,} tokens; not a time to first token of record (" in line
+    for step in range(3):
+        ids, other = larger.step(ids), lesser.step(other)
+        assert larger.read(ids) == lesser.read(other)
+        assert _same(larger.record.logits[step], lesser.record.logits[step])
+    assert larger.state.position == lesser.state.position == tokens + 3
+    assert all(_same(x, y) for layer, other_layer in zip(larger.state.standing(), lesser.state.standing()) for x, y in zip(layer, other_layer))
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("sequences, tokens, paged, smaller, fed", MORE_CELLS, ids=_cell_id)
+def test_a_large_pass_leaves_what_smaller_passes_leave_at_other_sizes(sequences, tokens, paged, smaller, fed):
+    """The sweep behind the cells above: two sequences of 4,096 tokens and sixteen of 512, one pass against 128 passes of one
+    page, a prompt one token longer than a pass (a pass and a decode step on either side), and a prompt whose last
+    part is a pass of eight tokens against two passes of 4,096 rows."""
+    _a_pass_against_smaller_passes(sequences, tokens, paged, smaller, fed)
+
+
+def _a_pass_against_smaller_passes(sequences, tokens, paged, smaller, fed):
+    from model_samples import tie_out
+
+    _, larger, lesser = _sessions(sequences, tokens + 4, smaller=smaller, paged=paged)
+    assert larger.pass_chunk * sequences == ROWS and lesser.pass_chunk * sequences == smaller
+    assert type(larger.state.layers[1]).__name__ == type(lesser.state.layers[1]).__name__ == ("PagedKvCache" if paged else "KvCache")
+    checks = tie_out.pass_size_checks(larger, lesser, _prompts(sequences, tokens, seed=tokens))
+    assert checks.ok and checks.judged == 7 and set(_verdicts(checks).values()) == {"PASS"}, checks.text()
+    assert checks.lines[0] == (
+        f"prompt passes against smaller prompt passes ({sequences} sequence{'s' if sequences > 1 else ''}, a prompt of {tokens} tokens fed as {fed}; "
+        "2 layers)"
+    )
+    assert all("byte-identical    PASS" in _line(checks, name) for name in BYTE_LINES), checks.text()
+    assert f"at up to {larger.pass_chunk:,} and up to {lesser.pass_chunk:,} tokens per sequence a pass, from host integers" in _line(checks, "parts")
+    assert (larger.state.position, lesser.state.position, larger.prompt_record.count, lesser.prompt_record.count) == (0, 0, 0, 0), "both left reset"
+    return larger, lesser
+
+
+# ---------------------------------------------------------------------- a pass that is wrong at the larger size
+def _not_handed_over(state, before):
+    for layer, kept in zip(state.layers, before):
+        if hasattr(layer, "conv_storage"):
+            layer.state.copy_(kept[0])  # the pass ran on the pool and its recurrent states were not written back
+
+
+def _history_of_the_wrong_rows(state, before):
+    for layer in state.layers:
+        if hasattr(layer, "conv_storage"):
+            layer.conv_storage[:, :3] = layer.conv_storage[:, :3].roll(1, dims=1)  # the three taps, of rows one off
+
+
+def _rows_past_a_buffer(state, before):
+    for layer in state.layers:
+        if not hasattr(layer, "conv_storage"):
+            layer.k[:, :, 2 * PAGE :] = 0  # a buffer of the pass ended at 128 rows: the rows behind it never reached the cache
+            layer.v[:, :, 2 * PAGE :] = 0
+
+
+WRONG_AT_SIZE = {
+    "the recurrent state is not handed over": (_not_handed_over, "recurrent state"),
+    "the position is not moved": (lambda state, before: setattr(state, "position", 0), "position"),
+    "the history of the wrong rows": (_history_of_the_wrong_rows, "history"),
+    "the rows past a buffer are missing": (_rows_past_a_buffer, "attention cache"),
+    "the final-norm rows of another token": (lambda state, before: state.pass_hidden.copy_(state.pass_hidden.roll(1, dims=1)), "last rows"),
+}
+
+
+def _wrong_above(prompt_pass, rows, spoil):
+    """``prompt_pass`` with a defect in every pass of more than ``rows`` rows: ``spoil(state, the layers' tensors before)``."""
+
+    def wrong(self, call, weights, state, ids, tokens):
+        before = [tuple(t.clone() for t in layer.tensors()) for layer in state.layers]
+        out = prompt_pass(self, call, weights, state, ids, tokens)
+        if ids.numel() > rows:
+            spoil(state, before)
+        return out
+
+    return wrong
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("defect", list(WRONG_AT_SIZE))
+def test_a_pass_that_is_wrong_at_the_larger_size_fails_the_line_that_sees_it(monkeypatch, defect):
+    """A pass that is right up to 64 rows and leaves one thing wrong above them -- what a limit that was not lifted with the
+    rows of a pass looks like --, on a prompt of 200 tokens fed as one pass against four smaller ones: the recurrent
+    states not handed over, the position not moved, the history of the wrong rows, the rows behind a buffer's end
+    missing from the cache, the final-norm rows of another token.  The comparison of the two sizes fails -- on the
+    line of that item, and on no other line."""
+    from model_samples import tie_out
+    from model_samples.qwen_dense import QwenDense
+
+    spoil, failing = WRONG_AT_SIZE[defect]
+    _, larger, lesser = _sessions(1, 210, rows=256, smaller=PAGE)
+    prompts = _prompts(1, 200)
+    right = tie_out.pass_size_checks(larger, lesser, prompts)
+    assert right.ok and right.lines[0].endswith("a prompt of 200 tokens fed as 200 tokens against 3 x 64 + 8 tokens; 2 layers)"), right.text()
+    monkeypatch.setattr(QwenDense, "prompt_pass", _wrong_above(QwenDense.prompt_pass, PAGE, spoil))
+    checks = tie_out.pass_size_checks(larger, lesser, prompts)
+    verdicts = _verdicts(checks)
+    assert not checks.ok and _failing(checks) == [failing], checks.text()
+    assert all(verdict == "PASS" for name, verdict in verdicts.items() if name != failing), checks.text()
+
+
+@pytest.mark.L0
+def test_a_row_of_a_part_that_is_wrong_at_the_larger_size_fails_the_first_new_token(monkeypatch):
+    """Two sequences of 200 tokens, one pass against four.  A larger pass that hands back the logits of another sequence, or
+    ids the head did not choose, leaves everything behind the prompt right: ``first new token`` -- the ids ``prefill``
+    returned, the ids the state keeps and the row of every part end both sides share -- is the only line that sees
+    it.  A prompt whose larger passes end where no smaller pass ends but behind the prompt shares that one row."""
+    from model_samples import tie_out
+    from model_samples.qwen_dense import QwenDense
+
+    _, larger, lesser = _sessions(2, 210, rows=512, smaller=2 * PAGE)
+    prompts = _prompts(2, 200)
+    prompt_pass = QwenDense.prompt_pass
+
+    def other_logits(self, call, weights, state, ids, tokens):
+        next_ids, logits = prompt_pass(self, call, weights, state, ids, tokens)
+        return (next_ids, logits.roll(1, dims=0)) if tokens > PAGE else (next_ids, logits)
+
+    def other_ids(self, call, weights, state, ids, tokens):
+        next_ids, logits = prompt_pass(self, call, weights, state, ids, tokens)
+        return (next_ids + 1, logits) if tokens > PAGE else (next_ids, logits)
+
+    for wrong, where in ((other_logits, "the logits behind the part that ends at position 199"), (other_ids, "the ids prefill returned")):
+        monkeypatch.setattr(QwenDense, "prompt_pass", wrong)
+        checks = tie_out.pass_size_checks(larger, lesser, prompts)
+        assert not checks.ok and _failing(checks) == ["first new token"], checks.text()
+        assert _line(checks, "first new token").endswith(f"differ at {where}    FAIL"), checks.text()
+    monkeypatch.setattr(QwenDense, "prompt_pass", prompt_pass)
+    checks = tie_out.pass_size_checks(larger, lesser, prompts)
+    assert checks.ok and "the row of every part end both sides share, 1 of 1 (" in _line(checks, "first new token"), checks.text()
+
+    # two calls of 30 and 170 tokens: the larger side's parts end at 63 and 199, the smaller side's at 63, 127, 191 and 199
+    calls = [[prompt[:30] for prompt in prompts], [prompt[30:] for prompt in prompts]]
+    checks = tie_out.pass_size_checks(larger, lesser, calls)
+    assert checks.ok and checks.lines[0].endswith("fed as 30 + 34 + 136 tokens against 30 + 34 + 2 x 64 + 8 tokens; 2 layers)"), checks.text()
+    assert "the parts of both sides are those of the route's rule for 2 calls, at up to 256 and up to 64 tokens" in _line(checks, "parts")
+    assert "the row of every part end both sides share, 3 of 3 (" in _line(checks, "first new token"), checks.text()
+
+
+@pytest.mark.L0
+def test_an_error_both_sizes_share_is_what_the_decode_steps_see(monkeypatch):
+    """What the comparison of two sizes cannot see: a pass that is wrong in the same way at every size.  A pass that leaves
+    the final-norm row of the token in front of its last one does so at 200 rows and at 8, so the two sizes agree
+    byte for byte -- and the comparison against decode steps at the smaller size fails ``last rows``.  That is why a
+    pass of up to 1,024 rows stays held to the decode steps of its tokens, and a larger pass to passes of that size."""
+    from model_samples import tie_out
+    from model_samples.qwen_dense import QwenDense
+
+    decode, larger, lesser = _sessions(1, 210, rows=256, smaller=PAGE)
+    prompts = _prompts(1, 200)
+    spoil = WRONG_AT_SIZE["the final-norm rows of another token"][0]
+    monkeypatch.setattr(QwenDense, "prompt_pass", _wrong_above(QwenDense.prompt_pass, 0, spoil))
+    sizes = tie_out.pass_size_checks(larger, lesser, prompts)
+    assert sizes.ok and set(_verdicts(sizes).values()) == {"PASS"}, sizes.text()
+    steps = tie_out.prompt_checks(lesser, decode, prompts)
+    assert not steps.ok and _failing(steps) == ["last rows"], steps.text()
+
+
+@pytest.mark.L0
+def test_a_border_of_the_larger_passes_off_by_one_fails_the_parts_line(monkeypatch):
+    """A larger side that cuts a prompt of 300 tokens at 255 where its rule has 256.  On the reference stack every part
+    leaves the bytes of its tokens, so no byte line can see it: the ``parts`` line holds the parts of either side
+    against the rule written out a second time, and fails alone."""
+    from model_samples import loop, tie_out
+
+    _, larger, lesser = _sessions(1, 310, rows=256, smaller=PAGE)
+    prompts = _prompts(1, 300, seed=3)
+    cut = loop.prompt_chunks
+    monkeypatch.setattr(
+        loop, "prompt_chunks", lambda position, tokens, chunk, page: [(0, 255), (255, 45)] if chunk == 256 else cut(position, tokens, chunk, page)
+    )
+    checks = tie_out.pass_size_checks(larger, lesser, prompts)
+    assert not checks.ok and _failing(checks) == ["parts"] and "fed as 255 + 45 tokens against 4 x 64 + 44 tokens" in checks.lines[0], checks.text()
+    monkeypatch.setattr(loop, "prompt_chunks", cut)
+    assert tie_out.pass_size_checks(larger, lesser, prompts).ok
+
+
+# ---------------------------------------------------------------------- where a pass runs on kernels
+@pytest.mark.L0
+def test_the_byte_lines_are_reported_where_a_pass_runs_on_a_kernel(monkeypatch):
+    """The byte lines are gated where both sides ran reference chains alone, read from the rows of their pass plans.  With a
+    block of a pass on a kernel no band is declared here for the distance between two pass sizes: every byte line is
+    ``REPORTED`` with the block and its key -- equal bytes included, a finite distance included -- and never prints
+    ``PASS``; a value that is not finite fails its line.  The integer lines stay gated.  (A row of the plans of a
+    session of the reference stack is given a kernel's key behind the load.)"""
+    from model_samples import tie_out
+    from model_samples.qwen_dense import QwenDense
+
+    _, larger, lesser = _sessions(1, 210, rows=256, smaller=PAGE)
+    prompts = _prompts(1, 200)
+    assert tie_out.pass_size_checks(larger, lesser, prompts).judged == 7  # also: the plans of the parts of this prompt exist
+    for plan in larger.pass_plans.values():
+        monkeypatch.setitem(plan.rows, "linear_attention.prompt", dataclasses.replace(plan.rows["linear_attention.prompt"], key="cudnn.gdn.prompt"))
+    reason = "linear_attention.prompt of a pass runs on cudnn.gdn.prompt"
+    checks = tie_out.pass_size_checks(larger, lesser, prompts)
+    verdicts = _verdicts(checks)
+    assert checks.ok and checks.judged == 2 and (verdicts["parts"], verdicts["position"]) == ("PASS", "PASS"), checks.text()
+    assert [verdicts[name] for name in BYTE_LINES] == ["REPORTED"] * 5, "a line that cannot fail on a finite value never prints PASS"
+    assert all(f"byte-identical (not gated: {reason})" in _line(checks, name) for name in BYTE_LINES), checks.text()
+
+    prompt_pass = QwenDense.prompt_pass
+
+    def planted(spoil):
+        monkeypatch.setattr(QwenDense, "prompt_pass", _wrong_above(prompt_pass, PAGE, lambda state, before: spoil(state)))
+        made = tie_out.pass_size_checks(larger, lesser, prompts)
+        monkeypatch.setattr(QwenDense, "prompt_pass", prompt_pass)
+        return made, _verdicts(made)
+
+    off, verdicts = planted(lambda state: state.pass_hidden.add_(0.25))
+    assert off.ok and off.judged == 2 and verdicts["last rows"] == "REPORTED", off.text()
+    assert "the final-norm row of every sequence differ (largest distance 0.2" in _line(off, "last rows") and f"; {reason})" in _line(off, "last rows")
+
+    def nan_in_the_state(state):
+        state.layers[0].state[1, 0, 0, 0] = float("nan")
+
+    def infinite_last_row(state):
+        state.pass_hidden[0, 3] = float("inf")
+
+    for spoil, failing in ((nan_in_the_state, "recurrent state"), (infinite_last_row, "last rows")):
+        astray, verdicts = planted(spoil)
+        assert not astray.ok and _failing(astray) == [failing] and "hold a value that is not finite" in _line(astray, failing), astray.text()
+
+
+@pytest.mark.L0
+def test_the_byte_lines_are_reported_where_a_part_of_one_token_is_a_decode_step_on_kernels(monkeypatch):
+    """Every block of a pass is a reference chain on every stack, so two sessions of a provider stack whose prompt goes
+    through passes alone are held byte for byte: seven gated lines.  A part of one token is a decode step of the
+    session's own stack: with one on either side the byte lines are reported, and the reason is on the line.  (Two
+    sessions of the reference stack stand in for a provider stack: the name the comparison holds for the reference
+    stack is changed for the call.)"""
+    from model_samples import tie_out
+
+    _, larger, lesser = _sessions(1, 210, rows=256, smaller=PAGE)
+    monkeypatch.setattr(tie_out, "REFERENCE", "a stack whose decode steps run on kernels")
+    checks = tie_out.pass_size_checks(larger, lesser, _prompts(1, 200))
+    assert checks.ok and checks.judged == 7 and set(_verdicts(checks).values()) == {"PASS"}, checks.text()
+    mixed = tie_out.pass_size_checks(larger, lesser, _prompts(1, 193))  # the smaller side: three passes of a page and one token
+    verdicts = _verdicts(mixed)
+    assert mixed.ok and mixed.judged == 2 and (verdicts["parts"], verdicts["position"]) == ("PASS", "PASS"), mixed.text()
+    assert mixed.lines[0].endswith("fed as 193 tokens against 3 x 64 tokens + 1 decode step; 2 layers)"), mixed.lines[0]
+    assert [verdicts[name] for name in BYTE_LINES] == ["REPORTED"] * 5
+    assert all("byte-identical (not gated: a part of one token is a decode step on kernels)" in _line(mixed, name) for name in BYTE_LINES)
+
+
+# ---------------------------------------------------------------------- what is refused
+@pytest.mark.L0
+def test_what_is_refused_beyond_8192_rows():
+    """Each refusal is a ``ValueError`` that names what is asked, in front of the first block call.  The pass itself
+    (``QwenDense.prompt_pass``): 8,193 rows at one sequence, and one token per sequence too many at 2, 16 and 128
+    sequences.  A plan of a pass of more rows declines by name.  ``prefill``: a prompt of 8,192 tokens past the
+    capacity of its session.  The comparison of two sizes: a session that feeds decode steps, sessions that do not
+    share a load, a second side whose passes are not the smaller ones."""
+    from model_samples import Session, TextIO, tie_out
+    from model_samples.blocks import DeviceFacts, plan
+    from model_samples.qwen_dense import configs
+    from model_samples.state import DecodeState
+
+    model = _tiny_model()
+    text = TextIO.synthetic(model.geometry.vocab)
+    decode, larger, _ = _sessions(1, 80, smaller=None)
+    made = []
+
+    def call(*arguments):
+        made.append(arguments)
+        raise AssertionError("a refused pass calls no block")
+
+    for sequences, tokens in ((1, 8193), (2, 4097), (16, 513), (128, 65)):
+        state = DecodeState(model.geometry.layer_kinds, sequences, 16, model.state_shapes(), "cpu")
+        sentence = f"a prompt pass has 8,192 rows at most; {sequences} sequence{'s' if sequences > 1 else ''} x {tokens} tokens per sequence are {sequences * tokens:,}"
+        with pytest.raises(ValueError, match=sentence):
+            model.prompt_pass(call, larger.weights, state, torch.zeros(sequences * tokens, dtype=torch.int32), tokens)
+        assert made == [] and state.position == 0 and state.pass_hidden is None, (sequences, tokens)
+
+    # the plan of a pass: its rows end at 8,192, and a pass of more declines in front of the load
+    passes = model.pass_model()
+    table = configs.PROMPT_PROVIDERS
+    assert plan(table, passes.regimes, DeviceFacts((10, 0)), 1, ROWS, "native", model=passes) is not None
+    for sequences, tokens in ((1, 8193), (2, 4097), (128, 65)):
+        with pytest.raises(NotImplementedError):
+            plan(table, passes.regimes, DeviceFacts((10, 0)), sequences, tokens, "native", model=passes)
+
+    # a prompt past the capacity: nothing is fed
+    with pytest.raises(ValueError, match="the session was built for 80 positions per sequence; build it with a larger capacity"):
+        larger.prefill(_prompts(1, ROWS))
+    assert larger.state.position == 0 and larger.prompt_record.prompt is None
+
+    # the comparison of two sizes
+    decode, larger, lesser = _sessions(1, 80)
+    prompts = _prompts(1, 70)
+    with pytest.raises(ValueError, match="pass_size_checks compares two sessions on route prompt-pass"):
+        tie_out.pass_size_checks(larger, decode, prompts)
+    alone = Session(model, text, sequences=1, stack="reference", device="cpu", capacity=80, prefill=ROUTE, pass_rows=GATED_ROWS)
+    with pytest.raises(ValueError, match=r"pass_size_checks compares two sessions of the same sequences on one load \(share=\), both loaded"):
+        tie_out.pass_size_checks(larger, alone, prompts)
+    for first, second in ((lesser, larger), (larger, larger)):
+        with pytest.raises(ValueError, match="pass_size_checks holds the passes of a session to SMALLER passes"):
+            tie_out.pass_size_checks(first, second, prompts)
+    assert (decode.state.position, larger.state.position, lesser.state.position) == (0, 0, 0), "refused in front of the first call"
+
+
+# ---------------------------------------------------------------------- the memory of a pass of 8,192 rows
+@pytest.mark.L0
+def test_the_memory_arithmetic_of_a_pass_of_8192_rows(monkeypatch):
+    """The allowance of a pass on reference chains (``QwenDense.pass_bytes``) counts the widest reference multiply at the
+    larger of its two moments.  Up to 1,024 rows it is what it was -- the MLP down's weight chunk in its loop, about
+    1.2 GiB --; from about 1,700 rows on the last line of the gate / up is more: the sums, their scaled copy and the
+    bf16 result beside the operand, about 7.3 GiB at 8,192 rows where the loop's terms alone give 5.3 GiB.  It grows
+    with the rows, is one number for 8,192 rows however they split into sequences, and the need of a run of one
+    sequence carries it with a record of three rows at a context of 8,449 positions."""
+    import model_samples
+    from model_samples import blocks, loop
+    from model_samples.qwen_dense import QwenDense
+
+    full = QwenDense()
+    g = full.geometry
+    assert (g.hidden, g.mlp) == (5120, 17408)
+    GiB = float(1 << 30)
+
+    def moments(rows):
+        gate_up = (8 * 8192 * g.hidden + 8 * rows * 8192 + 16 * rows * g.mlp + 10 * rows * g.hidden, 10 * rows * g.hidden + 36 * rows * g.mlp)
+        down = (8 * g.hidden * g.mlp + 8 * rows * g.hidden + 8 * rows * g.hidden + 10 * rows * g.mlp, 10 * rows * g.mlp + 18 * rows * g.hidden)
+        return gate_up, down, 20 * rows * g.hidden + 5 * rows * g.mlp
+
+    gate_up, down, held = moments(ROWS)
+    assert gate_up[1] > gate_up[0] and gate_up[1] > max(down), "at 8,192 rows: the last line of the gate / up"
+    assert full.pass_bytes(1, 8192) == int(1.1 * (gate_up[1] + held))
+    assert 7.2 < full.pass_bytes(1, 8192) / GiB < 7.35 and 5.2 < 1.1 * (max(gate_up[0], down[0]) + held) / GiB < 5.3
+    assert full.pass_bytes(1, 8192) == full.pass_bytes(2, 4096) == full.pass_bytes(4, 2048) == full.pass_bytes(16, 512) == full.pass_bytes(128, 64)
+    gate_up, down, held = moments(GATED_ROWS)
+    assert down[0] > max(down[1], *gate_up) and full.pass_bytes(1, 1024) == int(1.1 * (down[0] + held)), "at 1,024 rows: the down's weight chunk"
+    assert 1.1 < full.pass_bytes(1, 1024) / GiB < 1.3
+    crossing = next(rows for rows in range(PAGE, ROWS + 1, PAGE) if moments(rows)[0][1] > moments(rows)[1][0])
+    assert 1600 < crossing <= 1728, "the rows from which the last line of the gate / up is the most"
+    sizes = [full.pass_bytes(1, rows) for rows in (2, 64, 1024, 1664, 1728, 2048, 4096, 8192)]
+    assert sizes == sorted(sizes) and len(set(sizes)) == len(sizes)
+
+    # through the sentence, on stated facts of a GPU: one sequence, a context an 8,192-token prompt and 256 new tokens fit in
+    monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
+    text = model_samples.TextIO.synthetic(g.vocab)
+    needs, sessions = {}, {}
+    for route in loop.PREFILL_ROUTES:
+        asked = []
+        monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more, asked=asked: asked.append(need) or "sentence")
+        session = model_samples.Session(full, text, sequences=1, stack="reference", device="cuda:0", capacity=8449, prefill=route)
+        assert session.plan_table().splitlines()[-1].strip() == "sentence"
+        needs[route], sessions[route] = asked[0], session
+    routed = sessions[ROUTE]
+    assert (routed.pass_chunk, routed.prompt_record_rows()) == (ROWS, 3)
+    assert needs[ROUTE] - needs["decode-step"] == routed._pass_bytes() == full.prompt_record_bytes(1, 3) + full.pass_bytes(1, ROWS)
+    assert "prompt passes of up to 8,192 tokens per sequence" in routed.plan_table() and "1 sequence x 8192 tokens per sequence" in routed.plan_table()

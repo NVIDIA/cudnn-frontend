@@ -2296,8 +2296,9 @@ text = model_samples.TextIO.synthetic(model.geometry.vocab)
 generator = torch.Generator().manual_seed(0)
 prompts = [torch.randint(0, model.geometry.vocab, (TOKENS,), generator=generator, dtype=torch.int32) for _ in range(SEQUENCES)]
 common = dict(sequences=SEQUENCES, stack=STACK, device="cuda:0", capacity=TOKENS + STEPS + 2)
-# the session of the route -- on the sample's stack it records its step, as a default run does -- and one that feeds decode steps
-session = model_samples.Session(model, text, prefill="prompt-pass", capture=STACK != "reference", **common)
+# the session of the route, in passes of 1,024 rows at most: up to them a pass is held to the decode steps of its tokens -- on the
+# sample's stack it records its step, as a default run does -- and one that feeds decode steps
+session = model_samples.Session(model, text, prefill="prompt-pass", pass_rows=1024, capture=STACK != "reference", **common)
 decode = model_samples.Session(model, text, share=session, **common)
 # on the sample's stack a third session feeds decode steps on the reference stack: what a pass of this stack is held to, byte for byte
 plain = model_samples.Session(model, text, share=session, **{{**common, "stack": "reference"}}) if STACK != "reference" else None

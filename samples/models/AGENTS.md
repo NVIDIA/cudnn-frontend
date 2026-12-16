@@ -313,9 +313,10 @@ does not hold is printed as not known and ignored, so a new name for one of them
       resolved with the session's, printed under the step's table and counted in the memory sentence. A block of a
       pass that no kernel serves is a reference chain and its row says `fallback: reference chain`: a kernel row
       comes with its band, its twin and its line in the checks, never as a silent replacement.
-    - The parts of a prompt are a rule (`loop.prompt_chunks`): whole pages of the attention cache, at most 1,024 rows
-      a pass, a part of one token a decode step. What the rule does not serve is refused by name where the session
-      is built, never fed by another route without a line.
+    - The parts of a prompt are a rule (`loop.prompt_chunks`): whole pages of the attention cache, at most 8,192 rows
+      a pass (`configs.PASS_ROWS`, the one number; fewer for a session built with `pass_rows`), a part of one token a
+      decode step. What the rule does not serve is refused by name where the session is built, never fed by another
+      route without a line.
     - A pass writes what its decode steps write -- states and histories in the slots of the sequences, the cache
       rows of its positions, the position, the final-norm row of the last token and the chosen ids -- and leaves the
       cursor of a recorded step alone (rule 20).
@@ -324,11 +325,18 @@ does not hold is printed as not known and ignored, so a new name for one of them
       a reader of `record` that assumes it starts at position 0 refuses such a session by name
       (`tie_out.Stream.of`, `perf.run`). The run's own checks feed both sides by the route, so they hold no pass
       against decode steps and say so under `tokens`: `tie_out.prompt_checks` does.
+    - A pass is held to the decode steps of its tokens up to 1,024 rows, and a larger pass to passes of that size
+      (`tie_out.pass_size_checks`), byte for byte where both sides ran reference chains alone. A change that raises
+      the rows of a pass, or adds a buffer or an index sized by them, keeps both forms and the one direct cell of the
+      largest pass against its decode steps; a block of a pass on a kernel turns the byte lines of both forms to
+      `REPORTED` until its band is on its own line -- never a wider tolerance.
     - Detector: `test/python/misc/test_model_samples_prompt.py` holds a pass against decode steps byte for byte on
       the reference stack -- around a page border, at the largest pass, in several parts and in two calls, on both
       cache layouts -- and one wrong loop per line of `tie_out.prompt_checks`; the GPU test holds the same lines on
       the device, a pass of the sample's stack against decode steps of the reference stack byte for byte, and the
-      checks of a run on the sample's stack.
+      checks of a run on the sample's stack. `test/python/misc/test_model_samples_prompt_rows.py` holds the largest
+      pass -- against its decode steps, against eight passes of 1,024 rows, a defect above a size per line, and every
+      refusal beyond 8,192 rows --, and its GPU test the same pass on the device.
 
 ## Checks, tests and kernels: lessons
 

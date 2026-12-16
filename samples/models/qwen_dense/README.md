@@ -2070,13 +2070,17 @@ behind it unchanged. The program has no flag for the route yet: `run.py` feeds e
 run says so on its `first token` line.
 
 **The parts of a prompt.** A `prefill` call is cut into parts (`loop.prompt_chunks`). A full chunk is whole pages of the
-attention cache (64 positions) at 1,024 rows a pass at most: `64 * floor(1024 / (64 * sequences))` tokens per sequence --
-1,024 at one sequence, 256 at four, 64 at sixteen. A call that starts on a page border is full chunks and then the rest; a
+attention cache (64 positions) at 8,192 rows a pass at most (`configs.PASS_ROWS`): `64 * floor(8192 / (64 * sequences))`
+tokens per sequence -- 8,192 at one sequence, 2,048 at four, 512 at sixteen, 64 at 128. So a prompt of one sequence of up
+to 8,192 tokens is ONE pass. A call that starts on a page border is full chunks and then the rest; a
 call that starts off a border -- the second call of a prompt fed in two -- first runs to the next border, so every border
 behind that part is one the same prompt has in one call. A part of two tokens or more is ONE pass; a part of one token is
-a decode step of the session's own plan (a replay, where the session replays its step). Above sixteen sequences a single
+a decode step of the session's own plan (a replay, where the session replays its step). Above 128 sequences a single
 page of every sequence is more rows than a pass has, and the route is refused by name: route `decode-step` feeds any
-number of sequences.
+number of sequences. A session can be built for smaller passes -- `Session(..., pass_rows=1024)`, a whole number of rows
+from one page to the 8,192 of the family -- and feeds by the same rule then: for a GPU that does not hold the working
+memory of a full pass, and for the checks below. A prompt of 8,192 tokens needs a session of 8,192 positions and the
+new tokens behind them (`capacity`).
 
 **What a pass leaves** (`QwenDense.prompt_pass`; the block calls are `wiring.prompt_pass`):
 
@@ -2121,8 +2125,9 @@ check holds that distance to a band yet: the comparison below reports its larges
 weights. The plan of a pass is one of the session's plans, so the load of a session with a pass keeps a bf16 copy of
 every weight a pass multiplies on -- also of those the decode step reads on their stored format alone -- and the memory
 sentence counts them: about 51 GiB more for the published 64 layers. It also counts the record of the prompt's parts and
-the working memory of one pass (about 1.2 GiB at 1,024 rows: the widest reference multiply holds a chunk of its weight in
-fp64). A run that does not fit is a SKIP with its estimate, before anything is allocated.
+the working memory of one full pass: about 7.3 GiB at 8,192 rows, where the widest reference multiply holds its sums in
+fp64, their scaled copy and its result beside its operand, and about 1.2 GiB at 1,024 rows, where a chunk of its weight
+in fp64 is the most. A run that does not fit is a SKIP with its estimate, before anything is allocated.
 
 **The prompt record.** The session keeps the whole prompt, the tokens of every `prefill` call, the parts it was fed in and
 one row per part -- the ids of the part's last token, the logits and the ids behind it (`Session.prompt_record`); its
@@ -2164,9 +2169,36 @@ line is `REPORTED` there with its largest distance and the reason, never `PASS`,
 value that is not finite on either side fails it. The session on route `decode-step` keeps a row of every step of
 the prompt; one whose record is shorter (`record_steps`) is refused by name.
 
-**What is refused**, each by a `ValueError` that names it, in front of the first block call: more than sixteen sequences;
+**A pass of more than 1,024 rows.** The decode steps of its tokens are what a pass is held to up to 1,024 rows: the
+cells of `prompt_checks` feed passes of that size at most (`pass_rows=1024`). At 8,192 rows of the published layers the
+decode steps of one comparison take hours, so a larger pass is held in a second form,
+`tie_out.pass_size_checks(session, smaller, prompts)`: two sessions of the route on one load, the same prompt from a
+fresh state, one in passes of its own size and one in smaller passes, on the lines of the comparison above:
+
+```
+prompt passes against smaller prompt passes (1 sequence, a prompt of 8192 tokens fed as 8,192 tokens against 8 x 1,024 tokens; 2 layers)
+  parts             the parts of both sides are those of the route's rule for 1 call, at up to 8,192 and up to 1,024 tokens per sequence a pass, from host integers    PASS
+  position          the larger passes' state stands at 8192, the smaller passes' at 8192, behind 8192 tokens    PASS
+  recurrent state   the states of 1 linear-attention layer, the null slot included, byte-identical    PASS
+  history           the three history taps of every sequence byte-identical    PASS
+  attention cache   the rows of positions 0 to 8191 of 1 attention layer, and every row behind them, byte-identical    PASS
+  last rows         the final-norm row of every sequence byte-identical    PASS
+  first new token   the ids behind the prompt and the row of every part end both sides share, 1 of 1 (the ids of its last token, the ids behind it, their logits) byte-identical    PASS
+```
+
+The eight passes of 1,024 rows are held to the decode steps of their tokens part by part, and the one pass to those
+eight. What this form sees is everything that depends on the SIZE of a pass: a row-wise chain whose rows depend on the
+row count, a buffer or an index that ends below the pass, the hand-over between two passes, the row of a part. What it
+cannot see is an error both sizes share beyond position 1,024; for that the pass of 8,192 rows is held to 8,192 decode
+steps directly where they are affordable -- in the host tests at a tiny geometry, and in a GPU test at two layers of the
+published widths -- and not at the published 64 layers. The byte lines are gated where both sides ran reference chains
+alone, read from the rows of their pass plans: with a block of a pass on a kernel, or a part of one token as a decode
+step on kernels, a byte line is `REPORTED` with the reason, never `PASS`.
+
+**What is refused**, each by a `ValueError` that names it, in front of the first block call: more than 128 sequences;
+a `pass_rows` that is no whole number from one page to 8,192 rows, or one on route `decode-step`;
 a session with draft tokens (the drafter's cache of a prompt is filled behind every decode step of it); a session of
-several tokens per sequence; a pass of fewer than two tokens, of more than 1,024 rows, or behind a verify step; a
+several tokens per sequence; a pass of fewer than two tokens, of more than 8,192 rows, or behind a verify step; a
 prompt behind the first step; a token stream of such a run and the performance mode on such a session
 (`tie_out.Stream.of`, `perf.run`: its record starts behind the prompt).
 

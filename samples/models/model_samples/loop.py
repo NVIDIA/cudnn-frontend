@@ -398,6 +398,7 @@ class Session:
         drafter=None,
         max_model_len: Optional[int] = None,
         capture: bool = False,
+        pass_rows: Optional[int] = None,
     ):
         """``capacity`` is the number of positions (prompt + new tokens) a sequence may reach.  ``checkpoint`` defaults to the
         model's seeded weights.  ``share`` reuses another session's loaded weights (the reference session of the tie-out).
@@ -429,7 +430,11 @@ class Session:
         (``prefill``, ``step``).  It is recorded where the plan says it can be (``recordable``); a session whose step
         cannot be, or whose recording the installation declines, launches every step from Python as a session without
         the flag does, and says why (``python_reason``).  Under replay the tensor ``prefill`` and ``step`` return is
-        the session's ids buffer: the next step reads the ids it is fed from it and writes the next ids into it."""
+        the session's ids buffer: the next step reads the ids it is fed from it and writes the next ids into it.
+        ``pass_rows``, on route ``prompt-pass`` alone: the rows of a pass at most for this session, a whole number from one
+        page of the attention cache to the family's (which it is where the word is left out).  A smaller number feeds
+        the prompt in smaller passes by the same rule -- for a GPU that does not hold the working memory of a full
+        pass, and for a check that holds a pass of one size against passes of another (``tie_out.pass_size_checks``)."""
         if sampling is not GREEDY:
             raise ValueError("this stack chooses tokens greedily; pass sampling=GREEDY")
         if on_demand is not None and (share is None or stack != REFERENCE):
@@ -439,6 +444,10 @@ class Session:
             )
         if prefill not in PREFILL_ROUTES:
             raise ValueError(f"prefill route must be one of {PREFILL_ROUTES}; got {prefill!r}")
+        if pass_rows is not None and prefill != PROMPT_PASS:
+            raise ValueError(
+                f"pass_rows is the rows of a prompt pass at most: it comes with route {PROMPT_PASS}; got pass_rows={pass_rows!r} on route {prefill}"
+            )
         if sequences < 1:
             raise ValueError(f"a session needs at least one sequence; got {sequences}")
         if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 1:
@@ -497,7 +506,7 @@ class Session:
                     f"route {PROMPT_PASS} feeds the prompt of a session of decode steps; a session of {tokens} tokens per sequence feeds no prompt "
                     "(its steps are verify steps)"
                 )
-            passes = model.pass_model()
+            passes = model.pass_model(pass_rows)
             if not passes.chunk(int(sequences)):
                 raise ValueError(
                     f"route {PROMPT_PASS} feeds a prompt in whole pages of {passes.page} positions, at {passes.max_rows:,} rows a pass at most: it serves "

@@ -1,0 +1,294 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""GPU cells of the largest prompt pass of the model sample (``samples/models``): a pass has up to 8,192 rows, so a prompt
+of one sequence of 8,192 tokens is ONE pass (``Session(prefill="prompt-pass")``).  The host tests of that pass are
+``test/python/misc/test_model_samples_prompt_rows.py``; here it runs on the device, at the published layer widths.
+
+Every cell is a small program in a fresh interpreter (the helper of ``test_model_sample_qwen_dense``), on seeded
+weights, two layers:
+
+* **the reference stack** -- one pass of 8,192 rows against the same prompt in eight passes of 1,024 rows
+  (``tie_out.pass_size_checks``): every line byte for byte on the device.  A pass of up to 1,024 rows is held to the
+  decode steps of its tokens (the prompt-pass cells of ``test_model_sample_qwen_dense``), so the eight passes are, and
+  the one pass is held to them.  The measured peak of the pass is inside the allowance the memory sentence counts for
+  it, and what is refused beyond 8,192 rows is refused on the device as on the host.
+* **the sample's stack** -- the same prompt as one pass, twelve decode steps on the kernels of the stack behind it under
+  the run's own checks, and the pass against the eight smaller ones: every block of a pass is a reference chain on
+  this stack too, so all seven lines are gated byte for byte.
+* **against decode steps** (``L1``) -- the pass of 8,192 rows held directly to 8,192 decode steps of the reference stack
+  on the same load, the form the smaller passes are held in; and four sequences of 2,048 tokens against eight passes
+  of 256.
+
+Every cell prints its run's lines to the test's captured output (``-rP`` shows them for a passing cell): the measured
+peak and the seconds of a pass are read there.  They are functional figures, not a time to first token of record."""
+
+import pytest
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("cudnn")
+
+import frost_routing  # noqa: E402
+from linear_attention.frost import test_model_sample_qwen_dense as area  # noqa: E402
+
+LINES = ("parts", "position", "recurrent state", "history", "attention cache", "last rows", "first new token")
+BYTE_LINES = LINES[2:]
+
+ROWS_PROGRAM = """
+import faulthandler, sys, time
+faulthandler.dump_traceback_later({deadline}, exit=True)
+sys.path.insert(0, {package_root!r})
+import cudnn
+assert cudnn.__file__ == {cudnn_file!r}, f'the child imported another cudnn: {{cudnn.__file__}}'
+import torch
+sys.path.insert(0, {models!r})
+import model_samples
+from model_samples import census, tie_out
+from model_samples.blocks import DeviceFacts, plan
+from model_samples.qwen_dense import QwenDense, configs
+from model_samples.state import DecodeState
+
+STACK, SEQUENCES, TOKENS, STEPS, SMALLER, DIRECT = {stack!r}, {sequences}, {tokens}, {steps}, {smaller}, {direct}
+
+
+def say(text):
+    print(text, file=sys.stderr, flush=True)
+
+
+def hold(name, held, text):
+    say(f"[rows] {{name}}: {{text}}    {{'PASS' if held else 'FAIL'}}")
+    return bool(held)
+
+
+def refused(what, sentence, ask, kinds=(ValueError,)):
+    try:
+        ask()
+    except kinds as error:
+        return hold("refused", sentence in str(error), f"{{what}}: {{str(error)[:150]}}")
+    return hold("refused", False, f"{{what}}: it was not refused")
+
+
+model = QwenDense.reduced()
+text = model_samples.TextIO.synthetic(model.geometry.vocab)
+generator = torch.Generator().manual_seed(0)
+prompts = [torch.randint(0, model.geometry.vocab, (TOKENS,), generator=generator, dtype=torch.int32) for _ in range(SEQUENCES)]
+common = dict(sequences=SEQUENCES, stack=STACK, device="cuda:0", capacity=TOKENS + STEPS + 2)
+# the session of the route at the family's rows -- on the sample's stack it records its step, as a default run does --, one that
+# feeds the same prompt in passes of SMALLER rows at most and, where the pass is held to them directly, one that feeds decode steps
+session = model_samples.Session(model, text, prefill="prompt-pass", capture=STACK != "reference", **common)
+lesser = model_samples.Session(model, text, share=session, prefill="prompt-pass", pass_rows=SMALLER, **common)
+decode = model_samples.Session(model, text, share=session, **common) if DIRECT else None
+others = [lesser] if decode is None else [lesser, decode]
+try:
+    say(session.plan_table(others))
+    if session.check_kernels:
+        say(census.table(session.plan))
+except NotImplementedError as error:
+    say(f"[rows] SKIP {{error}}")
+    raise SystemExit(0)
+say(f"[rows] {{model_samples.check_environment().header()}}")
+session.load()
+for other in others:
+    other.load()
+say(f"[rows] {{session.stages.line()}}")
+rows = SEQUENCES * session.pass_chunk
+passed = hold("rows of a pass", rows == configs.PASS_ROWS and session.pass_chunk == TOKENS, f"{{SEQUENCES}} x {{session.pass_chunk}} tokens per sequence are {{rows}} rows")
+unobserved = ""
+if STACK == "reference":
+    # the working memory of the pass against the family's allowance: what PyTorch held at most, beyond what it held in front
+    torch.cuda.synchronize()
+    held = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    start = time.perf_counter()
+    session.prefill(prompts)
+    torch.cuda.synchronize()
+    seconds = time.perf_counter() - start
+    peak = torch.cuda.max_memory_allocated() - held
+    fed = session.prompt_record.parts
+    allowance = model.pass_bytes(SEQUENCES, fed[0][1])
+    text_ = f"a pass of {{SEQUENCES * fed[0][1]}} rows took {{peak / 2**20:.0f}} MiB beyond what was held; the family's allowance is {{allowance / 2**20:.0f}} MiB"
+    passed = hold("memory of a pass", fed == [(0, TOKENS)] and 0 < peak <= allowance, text_) and passed
+    say(f"[rows] seconds of a pass: {{seconds:.1f}} s for one pass of {{rows}} rows launched from Python (a functional figure, no time to first token of record)")
+    say(session.report().text().splitlines()[1])
+else:
+    # a run: the prompt as one pass, the decode steps behind it, the traced steps, the report and the session's own checks
+    ids = session.prefill(prompts)
+    session.read(ids)
+    for _ in range(STEPS):
+        ids = session.step(ids)
+        session.read(ids)
+    session.read_tail()
+    session.trace(16)
+    say(session.report().text())
+    own = tie_out.run_checks(session, prompt_tokens=TOKENS)
+    say(own.text())
+    passed = own.ok and passed
+    unobserved = own.unobserved
+# the pass against smaller passes, both fed from a fresh state: every block of a pass is a reference chain, so every line is gated
+sizes = tie_out.pass_size_checks(session, lesser, prompts)
+say(sizes.text())
+passed = passed and sizes.ok and sizes.judged == 7
+if decode is not None:
+    # ... and against the decode steps of its tokens
+    against = tie_out.prompt_checks(session, decode, prompts)
+    say(against.text())
+    passed = passed and against.ok and against.judged == 7
+# what is refused beyond the rows of a pass, in front of the first block call
+made = []
+
+
+def call(*arguments):
+    made.append(arguments)
+    raise AssertionError("a refused pass calls no block")
+
+
+for sequences, tokens in ((1, 8193), (2, 4097), (16, 513), (128, 65)):
+    state = DecodeState(model.geometry.layer_kinds, sequences, 16, model.state_shapes(), "cuda:0")
+    ids = torch.zeros(sequences * tokens, dtype=torch.int32, device="cuda:0")
+    sentence = f"a prompt pass has 8,192 rows at most; {{sequences}} sequence{{'s' if sequences > 1 else ''}} x {{tokens}} tokens per sequence are {{sequences * tokens:,}}"
+    passed = refused(f"a pass of {{sequences}} x {{tokens}} rows", sentence, lambda: model.prompt_pass(call, session.weights, state, ids, tokens)) and passed
+    passed = hold("refused", made == [] and state.position == 0 and state.pass_hidden is None, f"a pass of {{sequences}} x {{tokens}} rows called no block and moved nothing") and passed
+passed = (
+    refused(
+        "a session of 129 sequences",
+        "at 8,192 rows a pass at most: it serves 1 to 128 sequences; got sequences=129",
+        lambda: model_samples.Session(model, text, prefill="prompt-pass", sequences=129, stack=STACK, device="cuda:0", capacity=80),
+    )
+    and passed
+)
+view = model.pass_model()
+passed = (
+    refused(
+        "the plan of a pass of 1 x 8193 rows",
+        "",
+        lambda: plan(configs.PROMPT_PROVIDERS, view.regimes, DeviceFacts.probe("cuda:0"), 1, 8193, STACK, model=view),
+        (NotImplementedError,),
+    )
+    and passed
+)
+if STACK != "reference" and passed and unobserved:
+    say(f"[rows] RAN {{STACK}} stack (kernels not observed: {{unobserved}})")
+else:
+    say("[rows] PASS" if passed else "[rows] FAIL")
+raise SystemExit(0 if passed else 1)
+"""
+
+
+def _largest_pass(stack, sequences, tokens, steps=12, smaller=1024, direct=False):
+    """A session that feeds its prompt as one pass of 8,192 rows and one that feeds it in passes of ``smaller`` rows, on one
+    load, in a fresh interpreter (``ROWS_PROGRAM``): the run's lines.  ``direct``: a third session feeds decode steps,
+    and the pass is held to them as well."""
+    key = f"model sample qwen_dense prompt pass of 8,192 rows, {sequences} x {tokens} tokens, stack {stack}{', against decode steps' if direct else ''}"
+    unobserved = f"RAN {stack} stack (kernels not observed: "
+    fields = dict(stack=stack, sequences=sequences, tokens=tokens, steps=steps, smaller=smaller, direct=direct)
+    out = area._program(ROWS_PROGRAM, "[rows]", key, "run with a prompt pass of 8,192 rows", unobserved, **fields)
+    print(out)  # the run's lines, in the test's captured output
+    return out
+
+
+def _compared(out, first):
+    """The lines of the comparison whose first line starts with ``first`` in a run's output: that line, and the seven by name."""
+    lines = out.splitlines()
+    start = next(index for index, line in enumerate(lines) if line.startswith(first))
+    return lines[start], {line[2:20].strip(): line for line in lines[start + 1 : start + 8]}
+
+
+def _held_byte_for_byte(out, first, header):
+    found, lines = _compared(out, first)
+    assert found == header, found
+    assert list(lines) == list(LINES), list(lines)
+    for name in LINES:
+        assert lines[name].endswith("    PASS"), lines[name]
+    assert all("byte-identical    PASS" in lines[name] for name in BYTE_LINES), [lines[name] for name in BYTE_LINES]
+    return lines
+
+
+def _refusals(out):
+    lines = [line for line in out.splitlines() if line.startswith("[rows] refused: ")]
+    assert len(lines) == 10 and all(line.endswith("    PASS") for line in lines), lines
+    assert sum("a prompt pass has 8,192 rows at most; " in line for line in lines) == 4
+    assert any("a pass of 1 x 8193 rows: a prompt pass has 8,192 rows at most; 1 sequence x 8193 tokens per sequence are 8,193" in line for line in lines)
+    assert any("it serves 1 to 128 sequences; got sequences=129" in line for line in lines)
+
+
+@pytest.mark.L0
+def test_one_pass_of_8192_rows_on_the_reference_stack_leaves_the_bytes_of_eight_passes_of_1024_rows():
+    """One sequence of 8,192 tokens on the reference stack, on the GPU: the prompt is ONE pass of 8,192 rows, and in a second
+    session on the same load eight passes of 1,024 rows.  What the one pass leaves is what the eight leave, byte for
+    byte, line by line: the parts, the position, the recurrent states, the history, the attention caches, the
+    final-norm rows, and the row behind the prompt with the first new token.  The working memory of the pass is
+    inside the allowance the memory sentence counts for it; 8,193 rows at one sequence, a token too many at 2, 16 and
+    128 sequences, 129 sequences and the plan of a larger pass are refused on the device."""
+    out = _largest_pass("reference", 1, 8192)
+    header = "prompt passes against smaller prompt passes (1 sequence, a prompt of 8192 tokens fed as 8,192 tokens against 8 x 1,024 tokens; 2 layers)"
+    lines = _held_byte_for_byte(out, "prompt passes against smaller prompt passes (", header)
+    assert "at up to 8,192 and up to 1,024 tokens per sequence a pass, from host integers" in lines["parts"]
+    assert "the row of every part end both sides share, 1 of 1 (" in lines["first new token"]
+    assert "the prompt of this session goes through prompt passes of up to 8,192 tokens per sequence, " in out
+    assert "stack reference, 1 sequence x 8192 tokens per sequence" in out, "the table of a pass under the table of the step"
+    assert any(line.startswith("first token ") and "prefill route: prompt pass, 8192 tokens as 8,192 tokens; not a time" in line for line in out.splitlines())
+    assert "[rows] rows of a pass: 1 x 8192 tokens per sequence are 8192 rows    PASS" in out
+    memory = [line for line in out.splitlines() if line.startswith("[rows] memory of a pass: a pass of 8192 rows took ")]
+    assert len(memory) == 1 and memory[0].endswith("    PASS"), memory
+    seconds = [line for line in out.splitlines() if line.startswith("[rows] seconds of a pass: ")]
+    assert len(seconds) == 1, seconds
+    _refusals(out)
+    key = "model sample qwen_dense prompt pass of 8,192 rows, 1 x 8192 tokens, stack reference"
+    frost_routing.measured(f"{key}: memory", memory[0].split(": ", 1)[1])
+    frost_routing.measured(f"{key}: seconds", seconds[0].split(": ", 1)[1])
+
+
+@pytest.mark.L0
+def test_decode_steps_behind_a_pass_of_8192_rows_on_the_native_stack_pass_the_checks_of_the_run():
+    """The sample's stack with a prompt of one sequence of 8,192 tokens: ONE pass of 8,192 rows on reference chains, and
+    twelve decode steps behind it on the kernels of the stack -- replays of the recorded step, on a cache of 8,192
+    positions.  The run's own checks hold the steps: the replayed steps launched again from Python behind the prompt
+    fed again by its route, every provider block of the steps against the reference stack, the tokens, the kernels of
+    the traced steps; the report names the route and the one part.  The pass itself is held byte for byte against
+    the same prompt in eight passes of 1,024 rows of a second session of this stack: every block of a pass is a
+    reference chain here too and no part is a decode step, so all seven lines are gated."""
+    area._needs_the_library()
+    out = _largest_pass("native", 1, 8192)
+    lines = out.splitlines()
+    assert "the prompt of this session goes through prompt passes of up to 8,192 tokens per sequence, " in out
+    assert "stack native, 1 sequence x 8192 tokens per sequence" in out, "the table of a pass under the table of the step"
+    assert any(line.startswith("first token ") and "prefill route: prompt pass, 8192 tokens as 8,192 tokens; not a time" in line for line in lines)
+    checks = [line for line in lines if line.startswith("checks (1 sequence, ")]
+    assert checks == ["checks (1 sequence, 12 steps: 12 decode; behind a prompt of 8192 tokens fed as 8,192 tokens)"], checks
+    recorded = [line for line in lines if line.startswith("  recorded step  ") or line.startswith("  replay  ")]
+    assert len(recorded) == 1 and recorded[0].endswith("    PASS"), recorded
+    if recorded[0].startswith("  recorded step  "):  # the step was recorded and replayed: the recomputation stands behind the prompt
+        assert "the replayed steps at positions 8192-8203 (behind a prompt of 8192 tokens fed in prompt passes, " in recorded[0]
+    assert sum(line.startswith("  tokens  ") and line.endswith("    PASS") for line in lines) == 1
+    header = "prompt passes against smaller prompt passes (1 sequence, a prompt of 8192 tokens fed as 8,192 tokens against 8 x 1,024 tokens; 2 layers)"
+    compared = _held_byte_for_byte(out, "prompt passes against smaller prompt passes (", header)
+    _refusals(out)
+    observed = [line for line in lines if line.startswith("  kernels  ")]
+    frost_routing.measured(
+        "model sample qwen_dense prompt pass of 8,192 rows, 1 x 8192 tokens, stack native: the kernel check and the pass against smaller passes",
+        "; ".join([*(line.split("    ")[-1] for line in observed), *(f"{name} {line.rsplit('    ', 1)[-1]}" for name, line in compared.items())]),
+    )
+
+
+@pytest.mark.L1
+def test_one_pass_of_8192_rows_on_the_reference_stack_leaves_the_bytes_of_8192_decode_steps():
+    """The form the smaller passes are held in, once at the largest pass on the device: one sequence of 8,192 tokens as ONE
+    pass against 8,192 decode steps of a session of the reference stack on the same load, every line byte for byte --
+    and against the eight passes of 1,024 rows beside it."""
+    out = _largest_pass("reference", 1, 8192, direct=True)
+    _held_byte_for_byte(
+        out, "prompt passes against decode steps (", "prompt passes against decode steps (1 sequence, a prompt of 8192 tokens fed as 8,192 tokens; 2 layers)"
+    )
+    header = "prompt passes against smaller prompt passes (1 sequence, a prompt of 8192 tokens fed as 8,192 tokens against 8 x 1,024 tokens; 2 layers)"
+    _held_byte_for_byte(out, "prompt passes against smaller prompt passes (", header)
+
+
+@pytest.mark.L1
+def test_one_pass_of_four_sequences_of_2048_tokens_leaves_the_bytes_of_eight_passes_of_256():
+    """Four sequences of 2,048 tokens on the reference stack: one pass of 8,192 rows against eight passes of 1,024 rows -- 256
+    tokens per sequence --, every line byte for byte, the peak of the pass inside the same allowance."""
+    out = _largest_pass("reference", 4, 2048)
+    header = "prompt passes against smaller prompt passes (4 sequences, a prompt of 2048 tokens fed as 2,048 tokens against 8 x 256 tokens; 2 layers)"
+    _held_byte_for_byte(out, "prompt passes against smaller prompt passes (", header)
+    memory = [line for line in out.splitlines() if line.startswith("[rows] memory of a pass: a pass of 8192 rows took ")]
+    assert len(memory) == 1 and memory[0].endswith("    PASS"), memory

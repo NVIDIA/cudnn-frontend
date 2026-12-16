@@ -38,6 +38,7 @@ MODELS = Path(__file__).resolve().parents[3] / "samples" / "models"
 LA, FA = "linear_attention", "full_attention"
 PAGE = 64  # positions of a page of a paged attention cache
 ROUTE = "prompt-pass"
+GATED_ROWS = 1024  # the rows of a pass at most in the cells of this module: up to them a pass is held to the decode steps of its tokens
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -95,9 +96,11 @@ def _pair(sequences, capacity, paged=False, model=None, decode_keeps=None, **mor
     """Two sessions of the tiny model on one load, the reference stack on the CPU: one feeds its prompt through decode
     steps, the other in prompt passes.  ``paged``: the attention cache of the second is paged, with its tables (the
     preparation of its decode step asks for pages); the first one's stays plain.  ``decode_keeps``: the steps the
-    first one records (default: every step).  -> ``(decode, passes)``, loaded."""
+    first one records (default: every step).  The second feeds in passes of ``GATED_ROWS`` rows at most unless ``more``
+    names another ``pass_rows``.  -> ``(decode, passes)``, loaded."""
     from model_samples import Session, TextIO
 
+    more.setdefault("pass_rows", GATED_ROWS)
     model = _tiny_model() if model is None else model
     text = TextIO.synthetic(model.geometry.vocab)
     common = dict(sequences=sequences, stack="reference", device="cpu", capacity=capacity)
@@ -222,8 +225,9 @@ def test_a_row_of_a_reference_chain_does_not_depend_on_the_rows_beside_it():
 @pytest.mark.L0
 def test_the_chunks_of_a_prompt():
     """``loop.prompt_chunks``: the parts a ``prefill`` call is fed in, ``(position, tokens)`` in order.  A full chunk is whole
-    pages of the attention cache at 1,024 rows a pass at most (``PromptPass.chunk``): 1,024 tokens at one sequence, 256
-    at four, 64 at sixteen, none above.  A call that starts on a page border is full chunks and then the rest; one
+    pages of the attention cache at 8,192 rows a pass at most (``PromptPass.chunk``): 8,192 tokens at one sequence, 2,048
+    at four, 512 at sixteen, 64 at 128, none above -- and by the same rule at the rows of a session that feeds in smaller
+    passes (1,024: 1,024 tokens at one sequence, 64 at sixteen).  A call that starts on a page border is full chunks and then the rest; one
     that starts off a border -- the second call of a prompt -- first runs to the next border, or to its own end, so
     every border behind that part is one the same prompt has in one call.  A part of one token is a decode step, and
     the text of the parts says so."""
@@ -231,7 +235,10 @@ def test_the_chunks_of_a_prompt():
     from model_samples.qwen_dense import configs
 
     chunk = _tiny_model().pass_model().chunk
-    assert (configs.PASS_ROWS, configs.ATTENTION_PAGE) == (1024, PAGE)
+    assert (configs.PASS_ROWS, configs.ATTENTION_PAGE) == (8192, PAGE)
+    assert [chunk(n) for n in (1, 2, 3, 4, 5, 8, 15, 16, 17, 64, 128, 129)] == [8192, 4096, 2688, 2048, 1600, 1024, 512, 512, 448, 128, 64, 0]
+    assert all(chunk(n) % PAGE == 0 and n * chunk(n) <= 8192 for n in range(1, 140))
+    chunk = _tiny_model().pass_model(GATED_ROWS).chunk  # of a session that feeds in smaller passes
     assert [chunk(n) for n in (1, 2, 3, 4, 5, 8, 15, 16, 17, 64)] == [1024, 512, 320, 256, 192, 128, 64, 64, 0, 0]
     assert all(chunk(n) % PAGE == 0 and n * chunk(n) <= 1024 for n in range(1, 40))
     cut = loop.prompt_chunks
@@ -273,7 +280,7 @@ def test_the_prompt_plan_its_table_and_its_keys():
     table = configs.PROMPT_PROVIDERS
     assert isinstance(passes, PromptPass) and passes.provider_table is table and passes.regimes is configs.REGIMES
     assert passes.table_source == "model_samples/qwen_dense/configs.py" and not hasattr(passes, "checked_stacks")
-    assert passes.geometry is model.geometry and passes.norm_eps == model.norm_eps and (passes.max_rows, passes.page) == (1024, PAGE)
+    assert passes.geometry is model.geometry and passes.norm_eps == model.norm_eps and (passes.max_rows, passes.page) == (8192, PAGE)
     # the calls: 421 a pass at the published layers, block by block; a step's are untouched
     assert passes.calls() == {
         "embedding": (1,),
@@ -306,7 +313,7 @@ def test_the_prompt_plan_its_table_and_its_keys():
     assert len(rows) == 421 and rows[:-3] == (1024,) * 418 and rows[-3:] == (4, 4, 4)
     assert [block for block, _ in passes.wiring()[-3:]] == ["output_head.quantize", "output_head", "token_choice"]
 
-    # every row: every stack, any GPU class; a reference chain at up to 1,024 rows, named as one
+    # every row: every stack, any GPU class; a reference chain at up to 8,192 rows, named as one
     keys = {
         "embedding": "torch.index_select",
         "add_norm_quantize": "torch_ref.add_norm_quantize",
@@ -329,8 +336,8 @@ def test_the_prompt_plan_its_table_and_its_keys():
         if block in ("embedding", "token_choice"):
             assert (row.serves, row.fallback) == ("any", "")
         else:
-            assert row.serves == "up to 1,024 rows" and row.fallback.startswith("reference chain") and row.rows == (1, 1024)
-            assert row.serves_run(1, 1024) and row.serves_run(16, 64) and row.serves_run(1, 2) and not row.serves_run(1, 1025) and not row.serves_run(17, 64)
+            assert row.serves == "up to 8,192 rows" and row.fallback.startswith("reference chain") and row.rows == (1, 8192)
+            assert row.serves_run(1, 8192) and row.serves_run(16, 512) and row.serves_run(1, 2) and not row.serves_run(1, 8193) and not row.serves_run(129, 64)
     assert table["linear_attention.prompt"][0].fallback == "reference chain, the decode step's token by token"
     assert table["attention.prompt"][0].fallback == "reference chain, its preparation and core token by token"
     new = ("torch_ref.gdn_prompt", "torch_ref.attention_prompt")
@@ -357,12 +364,12 @@ def test_the_prompt_plan_its_table_and_its_keys():
     assert tables["fe-cublas"] == tables["native"] == tables["fe-entries"] == tables["reference"]
     lines = {line.split()[0]: line for line in tables["native"][1:12]}
     assert lines["add_norm_quantize"].split()[1:4] == ["129", "PyTorch", "torch_ref.add_norm_quantize"]
-    assert lines["linear_attention.prompt"].endswith("up to 1,024 rows  fallback: reference chain, the decode step's token by token")
+    assert lines["linear_attention.prompt"].endswith("up to 8,192 rows  fallback: reference chain, the decode step's token by token")
     assert lines["attention.prompt"].split()[1:4] == ["16", "PyTorch", "torch_ref.attention_prompt"]
     assert lines["embedding"].split() == ["embedding", "1", "PyTorch", "torch.index_select", "any", "none"]
     # a pass of more rows than a row serves is a decline of the plan, by the block's name
     with pytest.raises(NotImplementedError, match="add_norm_quantize"):
-        plan(table, passes.regimes, DeviceFacts((10, 0)), 4, 257, "native", model=passes)
+        plan(table, passes.regimes, DeviceFacts((10, 0)), 4, 2049, "native", model=passes)
 
     # the README's table of a pass is rendered from this data, the same in every stack and class
     rendered = configs.readme_table(passes.calls_text(), "native", table=table, titles=configs.PROMPT_BLOCK_TITLES, per="pass (64 layers)")
@@ -1000,14 +1007,22 @@ def test_what_the_route_refuses():
     text = TextIO.synthetic(model.geometry.vocab)
     common = dict(stack="reference", device="cpu", capacity=80, prefill=ROUTE)
     built = {
-        "17 sequences": (dict(sequences=17), r"it serves 1 to 16 sequences; got sequences=17 \(route decode-step feeds any number\)"),
+        "129 sequences": (dict(sequences=129), r"it serves 1 to 128 sequences; got sequences=129 \(route decode-step feeds any number\)"),
+        "17 sequences in smaller passes": (
+            dict(sequences=17, pass_rows=GATED_ROWS),
+            r"at 1,024 rows a pass at most: it serves 1 to 16 sequences; got sequences=17",
+        ),
         "draft tokens": (dict(draft_tokens=2), "route prompt-pass is not built for a session with draft tokens"),
         "several tokens per sequence": (dict(tokens=3), "a session of 3 tokens per sequence feeds no prompt"),
     }
     for what, (more, sentence) in built.items():
         with pytest.raises(ValueError, match=sentence):
             Session(model, text, **common, **more)
-    assert Session(model, text, sequences=16, **common).pass_chunk == PAGE and Session(model, text, **common).pass_chunk == 1024
+    assert Session(model, text, sequences=16, **common).pass_chunk == 8 * PAGE and Session(model, text, **common).pass_chunk == 8192
+    assert (
+        Session(model, text, sequences=16, pass_rows=GATED_ROWS, **common).pass_chunk == PAGE
+        and Session(model, text, pass_rows=GATED_ROWS, **common).pass_chunk == 1024
+    )
 
     class WithoutAPass(QwenDense):
         pass_model = None
@@ -1052,8 +1067,8 @@ def test_what_the_route_refuses():
         "one token": ((state, ids[:2], 1), r"a prompt pass feeds two tokens per sequence or more \(a chunk of one token is a decode step"),
         "no whole number of tokens": ((state, ids[:2], True), "got tokens=True"),
         "more rows than a pass has": (
-            (state, torch.zeros(1026, dtype=torch.int32), 513),
-            "a prompt pass has 1,024 rows at most; 2 sequences x 513 tokens per sequence are 1,026",
+            (state, torch.zeros(8194, dtype=torch.int32), 4097),
+            "a prompt pass has 8,192 rows at most; 2 sequences x 4097 tokens per sequence are 8,194",
         ),
         "ids of other rows": ((state, ids[:7], 4), r"feeds 8 ids, sequence by sequence; got \(7,\)"),
         "ids of two axes": ((state, ids.view(2, 4), 4), r"got \(2, 4\)"),
@@ -1111,7 +1126,7 @@ def test_the_table_and_the_memory_arithmetic_of_a_session_with_a_pass(monkeypatc
     gate_up = 8 * 8192 * g.hidden + 8 * rows * 8192 + 16 * rows * g.mlp + 10 * rows * g.hidden
     down = 8 * g.hidden * g.mlp + 8 * rows * g.hidden + 8 * rows * g.hidden + 10 * rows * g.mlp
     assert down > gate_up and full.pass_bytes(4, 256) == full.pass_bytes(1, 1024) == int(1.1 * (down + 20 * rows * g.hidden + 5 * rows * g.mlp))
-    assert 1.1 * (1 << 30) < full.pass_bytes(1, 1024) < 1.3 * (1 << 30), "about 1.2 GiB for the largest pass on reference chains"
+    assert 1.1 * (1 << 30) < full.pass_bytes(1, 1024) < 1.3 * (1 << 30), "about 1.2 GiB for a pass of 1,024 rows on reference chains"
     assert full.pass_bytes(1, 2) < full.pass_bytes(1, 64) < full.pass_bytes(16, 64) and full.pass_bytes(1, 2) > 8 * g.hidden * g.mlp
     assert decode._pass_bytes() == 0 and passes._pass_bytes() == passes.model.prompt_record_bytes(2, 2) + passes.model.pass_bytes(2, 512)
 
@@ -1123,7 +1138,8 @@ def test_the_table_and_the_memory_arithmetic_of_a_session_with_a_pass(monkeypatc
         for route in loop.PREFILL_ROUTES:
             asked = []
             monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more, asked=asked: asked.append(need) or "sentence")
-            session = model_samples.Session(full, text, sequences=4, stack=stack, device="cuda:0", capacity=600, prefill=route)
+            sized = {"pass_rows": GATED_ROWS} if route == ROUTE else {}  # passes of 1,024 rows: 256 tokens at four sequences
+            session = model_samples.Session(full, text, sequences=4, stack=stack, device="cuda:0", capacity=600, prefill=route, **sized)
             assert session.plan_table().splitlines()[-1].strip() == "sentence"
             needs[stack, route], sessions[stack, route] = asked[0], session
     routed = sessions["reference", ROUTE]
