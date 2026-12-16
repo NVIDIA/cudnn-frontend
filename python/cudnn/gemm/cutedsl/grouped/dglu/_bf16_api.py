@@ -97,6 +97,9 @@ class GroupedGemmDgluBf16API(APIBase):
         streaming_signal_capacity: Optional[int] = None,
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
+        producer_is_pdl_primary: bool = False,
+        situ_beta1: float = 4.0,
+        situ_beta2: float = 25.0,
     ) -> None:
         if acc_dtype is None:
             acc_dtype = cutlass.Float32
@@ -181,6 +184,8 @@ class GroupedGemmDgluBf16API(APIBase):
         self.m_aligned = m_aligned
         self.glu_layout = validate_glu_layout(glu_layout)
         self.act_func = act_func
+        self.situ_beta1 = float(situ_beta1)
+        self.situ_beta2 = float(situ_beta2)
         self.geglu_alpha = float(geglu_alpha)
         self.glu_clamp_max = float(glu_clamp_max)
         self.glu_clamp_min = float(glu_clamp_min)
@@ -197,6 +202,7 @@ class GroupedGemmDgluBf16API(APIBase):
             streaming_signal_capacity=streaming_signal_capacity,
             use_pdl=use_pdl,
             launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
+            producer_is_pdl_primary=producer_is_pdl_primary,
         )
         self.streaming_workspace_bytes = (
             None
@@ -379,8 +385,14 @@ class GroupedGemmDgluBf16API(APIBase):
             raise ValueError(f"m_aligned must be 256, got {self.m_aligned}")
         if tensor_m % 256 != 0:
             raise ValueError(f"sample_a M dimension must be 256-aligned, got {tensor_m}")
-        if self.act_func not in ("dswiglu", "dgeglu"):
-            raise ValueError(f"act_func must be 'dswiglu' or 'dgeglu', got {self.act_func}")
+        if self.act_func not in ("dswiglu", "dgeglu", "dsituglu"):
+            raise ValueError(f"act_func must be 'dswiglu', 'dgeglu', or 'dsituglu', got {self.act_func}")
+        if self.act_func == "dsituglu":
+            for name, value in (("situ_beta1", self.situ_beta1), ("situ_beta2", self.situ_beta2)):
+                if not math.isfinite(value) or value <= 0.0:
+                    raise ValueError(f"{name} must be finite and positive, got {value}")
+            if self._framework != "torch":
+                raise NotImplementedError("BF16 dsituglu requires torch tensors")
         if self.act_func == "dgeglu" and (
             not all(math.isfinite(value) for value in (self.geglu_alpha, self.glu_clamp_min, self.glu_clamp_max))
             or self.geglu_alpha <= 0
@@ -420,11 +432,15 @@ class GroupedGemmDgluBf16API(APIBase):
             raise RuntimeError("CUDA is not available")
         major, minor = get_compute_capability()
         capability = major * 10 + minor
+        if self.act_func == "dsituglu" and (major, minor) not in ((10, 0), (10, 3)):
+            raise NotImplementedError(f"BF16 dsituglu requires SM100/SM103, found SM{capability}")
         if self.glu_layout == "gate_then_up":
             if (major, minor) not in ((10, 0), (10, 3), (10, 7)) or self._framework != "torch":
                 raise NotImplementedError("gate_then_up BF16 dGLU requires torch tensors on SM100/103/107")
-            if self.act_func != "dswiglu" or self.c_desc.dtype != cutlass.BFloat16 or self.d_row_desc.dtype != cutlass.BFloat16:
-                raise NotImplementedError("gate_then_up BF16 dGLU requires dswiglu with BF16 C/D")
+            if (major, minor) == (10, 7) and self.act_func != "dswiglu":
+                raise NotImplementedError("gate_then_up BF16 dGLU on SM107 currently supports dswiglu only")
+            if self.c_desc.dtype != cutlass.BFloat16 or self.d_row_desc.dtype != cutlass.BFloat16:
+                raise NotImplementedError("gate_then_up BF16 dGLU requires BF16 C/D")
             if self.c_desc.shape[1] % 256 != 0:
                 raise ValueError("gate_then_up BF16 dGLU requires each gate/up branch N divisible by 128")
         if not has_tcgen05(major):
@@ -444,6 +460,8 @@ class GroupedGemmDgluBf16API(APIBase):
                 weight_mode=self.weight_mode,
                 use_dynamic_sched=self.use_dynamic_sched,
                 act_func=self.act_func,
+                situ_beta1=self.situ_beta1,
+                situ_beta2=self.situ_beta2,
                 geglu_alpha=self.geglu_alpha,
                 glu_clamp_max=self.glu_clamp_max,
                 glu_clamp_min=self.glu_clamp_min,

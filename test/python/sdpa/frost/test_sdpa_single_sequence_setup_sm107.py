@@ -50,7 +50,24 @@ def test_single_sequence_physical_origins(dim, dtype_name, cga, packed, monkeypa
         (128, "bfloat16", 1, True, 64),
     ],
 )
-def test_single_sequence_batch_bytes(dim, dtype_name, cga, packed, tile_n, engine_name="sdpa_fwd_sm107_d128_multi_q", paged=False, splits=1):
+def test_single_sequence_batch_bytes(
+    dim,
+    dtype_name,
+    cga,
+    packed,
+    tile_n,
+    engine_name="sdpa_fwd_sm107_d128_multi_q",
+    paged=False,
+    splits=1,
+    device_split=False,
+    kv_len=257,
+    declared_batch=None,
+    device_orders=None,
+    bottom_right=False,
+    declared_total=None,
+):
+    """``device_split``: the kernel picks the split count from each launch's live lengths (SPLIT_KV_RUNTIME), so a sequence's
+    bytes follow its batch; replay, the reference and untouched padding are checked, batch invariance and the golden are not."""
     import cudnn
     from cudnn.engines.manifest import family_for
 
@@ -60,22 +77,23 @@ def test_single_sequence_batch_bytes(dim, dtype_name, cga, packed, tile_n, engin
     rng = torch.Generator().manual_seed(871931)
     source = {
         name: (torch.randn(4, count, heads, dim, generator=rng) * 0.3).to(dtype).cuda()
-        for name, count, heads in (("q", 129, h), ("k", 257, hk), ("v", 257, hk))
+        for name, count, heads in (("q", 129, h), ("k", kv_len, hk), ("v", kv_len, hk))
     }
-    page, pages_per_sequence = 16, 17
+    page = 16
+    pages_per_sequence = -(-kv_len // page)
     if paged:
         for name in ("k", "v"):
             storage = torch.full((4 * pages_per_sequence + 1, page, hk, dim), 17.0, dtype=dtype, device="cuda")
             for sequence in range(4):
-                storage[sequence * pages_per_sequence : (sequence + 1) * pages_per_sequence].view(-1, hk, dim)[:257].copy_(source[name][sequence])
+                storage[sequence * pages_per_sequence : (sequence + 1) * pages_per_sequence].view(-1, hk, dim)[:kv_len].copy_(source[name][sequence])
             source[name + "_pages"] = storage.transpose(1, 2)
     preserved = snapshot(source)
-    qlens, klens = [129, 17, 0, 1], [257, 33, 0, 0]
+    qlens, klens = [129, 17, 0, 1], [kv_len, 33, 0, 0]
     plans = {}
     # Split workspace scales with the declared token capacity. Keep an
     # oversized envelope while bounding the test allocation. Both paths
     # execute runtime B1/B3/B5/B129 through one plan.
-    declared_batch = 256 if splits > 1 else 4096
+    declared_batch = declared_batch or (256 if splits > 1 else 4096)
 
     def run(order):
         b = len(order)
@@ -124,8 +142,9 @@ def test_single_sequence_batch_bytes(dim, dtype_name, cga, packed, tile_n, engin
                 use_padding_mask=True,
                 seq_len_q=nodes["ql"],
                 seq_len_kv=nodes["kl"],
-                use_causal_mask=True,
-                **({"max_total_seq_len_q": declared_batch * max(qlens)} if splits > 1 else {}),
+                use_causal_mask=not bottom_right,
+                use_causal_mask_bottom_right=bottom_right,
+                **({"max_total_seq_len_q": declared_total or declared_batch * max(qlens)} if splits > 1 else {}),
                 **paged_options,
             )
             nodes["o"].set_output(True).set_dim(values["o"].shape).set_stride(values["o"].stride()).set_ragged_offset(nodes["off_o"])
@@ -149,6 +168,7 @@ def test_single_sequence_batch_bytes(dim, dtype_name, cga, packed, tile_n, engin
                     cudnn.knob_type.PACK_GQA: int(packed),
                     cudnn.knob_type.SPLIT_KV: splits,
                     cudnn.knob_type.TILE_N: tile_n,
+                    **({cudnn.knob_type.SPLIT_KV_RUNTIME: 1} if device_split else {}),
                 },
             )
             graph.select_plan(0)
@@ -169,7 +189,16 @@ def test_single_sequence_batch_bytes(dim, dtype_name, cga, packed, tile_n, engin
             plans["shared"] = graph, nodes
         graph, nodes = plans["shared"]
         pack = {nodes[name]: value for name, value in values.items()}
-        ws = torch.empty(max(1, graph.get_workspace_size()), device="cuda", dtype=torch.uint8)
+        size = max(1, graph.get_workspace_size())
+        # A guard after the reserved workspace catches a write past it (e.g. a partial slab beyond its reservation).
+        guarded = torch.full((2 * size + (1 << 20),), 0x5A, device="cuda", dtype=torch.uint8)
+        ws = guarded[:size]
+
+        def check_guard(where):
+            torch.cuda.synchronize()
+            spill = int((guarded[size:] != 0x5A).sum())
+            assert not spill, f"{where} (order {order[:12]}, workspace {size} B): {spill} bytes written past the reserved workspace"
+
         shapes = {name: list(value.shape) for name, value in values.items()}
         strides = {name: list(value.stride()) for name, value in values.items()}
         shapes["stats"] = [b, h, capacity, 1]
@@ -180,6 +209,7 @@ def test_single_sequence_batch_bytes(dim, dtype_name, cga, packed, tile_n, engin
             override_strides=[strides[name] for name in values],
         )
         graph.execute(pack, ws, **overrides)
+        check_guard("execute")
         expected_bytes = snapshot({name: values[name] for name in ("o", "stats")}, allowed_inf={"stats": -torch.inf})
         capture = torch.cuda.CUDAGraph()
         try:
@@ -189,7 +219,7 @@ def test_single_sequence_batch_bytes(dim, dtype_name, cga, packed, tile_n, engin
             values["stats"].fill_(-29)
             ws.fill_(255)
             capture.replay()
-            torch.cuda.synchronize()
+            check_guard("replay")
             assert_bitwise({name: values[name] for name in expected_bytes}, expected_bytes, "poisoned-workspace replay")
         finally:
             capture.reset()
@@ -204,7 +234,7 @@ def test_single_sequence_batch_bytes(dim, dtype_name, cga, packed, tile_n, engin
             k = source["k"][sequence, :nk].cpu().double().repeat_interleave(h // hk, 1).transpose(0, 1)
             v = source["v"][sequence, :nk].cpu().double().repeat_interleave(h // hk, 1).transpose(0, 1)
             scores = (q @ k.transpose(-1, -2)) * dim**-0.5
-            scores.masked_fill_(torch.arange(nk)[None, :] > torch.arange(nq)[:, None], -torch.inf)
+            scores.masked_fill_(torch.arange(nk)[None, :] > torch.arange(nq)[:, None] + (nk - nq if bottom_right else 0), -torch.inf)
             reference = (scores.softmax(-1).nan_to_num() @ v).transpose(0, 1)
             stats = scores.logsumexp(-1).T
             actual_o, actual_stats = flat["o"][os : os + nq], values["stats"][ls : ls + nq]
@@ -220,6 +250,11 @@ def test_single_sequence_batch_bytes(dim, dtype_name, cga, packed, tile_n, engin
         return {name: torch.cat(parts) for name, parts in result.items()}
 
     alone = assert_replays(lambda: run([0]), repeats=3, allowed_inf={"stats": -torch.inf})
+    if device_split:
+        for order in device_orders or ([1, 0, 2], [0, 1, 0, 2, 3], [1] * 64 + [0] + [2] * 64):
+            run(order)
+        assert_bitwise(run([0]), alone, "single sequence after multi-sequence bindings")
+        return
     for order in ([1, 0, 2], [2, 1, 0], [0, 1, 0, 2, 3], [1] * 64 + [0] + [2] * 64):
         actual = snapshot(run(order), allowed_inf={"stats": -torch.inf})
         offset = 0

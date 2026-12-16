@@ -1355,11 +1355,27 @@ class CompositeSDPABackwardNode : public NodeCRTP<CompositeSDPABackwardNode> {
             "SDPA backward with ragged offsets and a sink token requires cuDNN 9.26.0 or newer "
             "(older versions hit an out-of-bounds read in the compute_dot_do_o pre-pass).");
 
+        // cuDNN 9.26.0 up to (not including) 9.30.0 reads a padded (non-ragged) Stats at the ragged batch offset of Q/O
+        // in the dSink reduction, so dSink is wrong for every sequence whose ragged offset is nonzero while dQ/dK/dV stay
+        // right. Offsets are device data, so even B == 1 is declined: its first offset need not be zero.
+        auto const& dsink_token = attributes.outputs.find(output_names::DSINK_TOKEN);
+        bool const has_dsink    = (dsink_token != attributes.outputs.end() && dsink_token->second != nullptr);
+        bool const is_ragged_q_o = attributes.inputs.at(input_names::Q)->get_ragged_offset() ||
+                                   attributes.inputs.at(input_names::O)->get_ragged_offset() ||
+                                   attributes.inputs.at(input_names::dO)->get_ragged_offset();
+        RETURN_CUDNN_FRONTEND_ERROR_IF(
+            has_dsink && is_ragged_q_o && !attributes.inputs.at(input_names::Stats)->get_ragged_offset() &&
+                detail::get_backend_version() >= 92600 && detail::get_backend_version() < 93000,
+            error_code_t::GRAPH_NOT_SUPPORTED,
+            "SDPA backward with ragged Q/O, a padded Stats and a dSink_token output returns a wrong dSink on cuDNN "
+            "9.26.0 to 9.29.x for every sequence whose ragged offset is nonzero. Upgrade to cuDNN 9.30.0, declare Stats ragged, or "
+            "omit dSink_token and reduce dSink = -sum(exp(sink - Stats) * rowsum(O * dO)) over the valid tokens.");
+
         CHECK_CUDNN_FRONTEND_ERROR(context.populate_sm_version_from_device());
         int32_t const sm_version = context.get_sm_version();
         int32_t const prop_major = sm_version / 10;
 
-        if (prop_major == 9) { 
+        if (prop_major == 9) {
             // validate basic dimension requirements
 
             if ((detail::get_backend_version() >= 91100) && (detail::get_backend_version() < 91300)) {

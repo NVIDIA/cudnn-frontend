@@ -11,6 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 
 import cudnn
+from cudnn._api import cudnn_api
 from .jax_runtime import make_call
 
 
@@ -83,7 +84,7 @@ def _build_plan(specs, scale, causal, window, deterministic, backward, has_dbias
     graph.deselect_engines([engine.name for engine in graph._candidate_engines()])
     graph.check_support()
     graph.build_plans()
-    return make_call(graph, inputs, outputs)
+    return make_call(graph, inputs, outputs, "sdpa_backward" if backward else "sdpa_forward")
 
 
 def _prepare(
@@ -144,6 +145,7 @@ def _prepare(
     return (q, k, v, bias, *lengths), scale, window, device
 
 
+@cudnn_api(stability="experimental")
 def sdpa_forward_jax(
     query,
     key,
@@ -182,6 +184,7 @@ def sdpa_forward_jax(
     return output, stats
 
 
+@cudnn_api(stability="experimental")
 def sdpa_backward_jax(
     query,
     key,

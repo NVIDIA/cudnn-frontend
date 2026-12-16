@@ -378,50 +378,62 @@ It is intended for high-overlap workloads; the device-side partition still
 runs when a pair falls back to ordinary work. H16 `topk_max <= 256` and H32
 `topk_max <= 128` accept the mode but compile the ordinary backend directly.
 
-With the default `deterministic=False`, the H128 specialization keeps the five tensor-core products in one
+With the default `deterministic=False`, the H128/D512 specialization keeps the five tensor-core products in one
 two-CTA main kernel. It publishes FP32 O-dot-dO and folded-LSE statistics to the
-caller-provided scratch workspace, converts the FP32 dKV workspace to the public BF16
-output, and completes dSink with a separate FP32 reduction kernel. The helper
-launches do not change the two-CTA topology of the core computation.
+caller-provided scratch workspace, writes the accumulated dKV in the requested output dtype, and completes dSink with a separate FP32 reduction kernel. The helper
+launches do not change the two-CTA topology of the core computation. With
+FP32 output, multiple queries, at least 64 KV rows per query, and Top-K
+128, 512 or 2048, it clears and accumulates into the output itself. Only
+the LSE/OdO statistics need scratch space.
 
-The H128/D576 specialization applies the same two-CTA topology to the MLA
-layout (`head_dim = 576`, `head_dim_v = 512`). Its compiled sequence
-with `deterministic=False` initializes the FP32 dKV workspace and the dSink output on the launch stream,
-accumulates dKV in that workspace, and converts it to the public BF16 output
-with a helper kernel. With the default `deterministic=False`, short query
-batches split each query's top-k range across otherwise idle two-SM clusters;
-the split count is fixed when the plan is compiled.
+The H96/H128 D576 specializations apply the same two-CTA topology to the MLA
+layout (`head_dim = 576`, `head_dim_v = 512`). The compiled sequence
+with `deterministic=False` normally accumulates into an FP32 workspace. A
+helper writes BF16 by default or FP32 into a caller-supplied FP32 `dkv`.
+For FP32 output with multiple queries and at least 64 KV rows per query,
+the main kernel accumulates directly into the caller’s output at Top-K 128
+and 512 for both head counts, and at Top-K 2048 for H96. Only
+the LSE/OdO statistics need scratch space. Both paths clear the accumulator
+and dSink on the launch stream before use. For BF16 output at Top-K 128, 512,
+or 2048 under the same query-density condition, the main kernel accumulates
+in public column order in FP32 scratch; the final kernel rounds once to BF16.
+Short query batches split each query's top-k range across otherwise idle
+two-SM clusters. The plan fixes the split count at compile time.
 
 On SM90, `deterministic=True` and the default
 `deterministic_dkv_mode='records'` use conflict-rank dKV storage for
 H16/H32/H64/H96/H128. A setup kernel builds an immutable 128-bit
-query-selection bitmap and four zero-initialized ticket words for every
-referenced `(query wave, M64 head tile, KV row)`. Each query computes its stable
-conflict rank by popcounting lower query ordinals. Ranks zero through three
-accumulate into four separate dense FP32 planes. Higher ranks reuse plane zero
-after all lower plane-zero writers for that row publish monotonically increasing
-release tickets. On a resident 128-CTA wave, D512 uses four independent column groups
-and D576 uses two, so adjacent overflow ranks can pipeline disjoint columns
-instead of serializing the complete row update. A multi-launch schedule keeps
-one ticket per row because its phases are already stream ordered. Ranks one
-through three require no ticket because their planes are disjoint. A prepared
-plan reads the device SM count once and divides each wave into cooperative
-power-of-two phases with at most one CTA per SM. Cooperative launch guarantees
-that every writer a CTA can wait for is resident; same-stream phase order
-carries completed tickets across launches. The selected phase count is compiled
-into the plan and is not queried during execution or CUDA Graph replay.
-Head tiles and later waves remain stream ordered, and
-the postprocess kernel combines the four planes in fixed order. One warp per
-head computes `d_sink` with a fixed strided-lane/tree reduction order.
-Duplicate valid top-k indices within one query row remain outside this
-deterministic contract.
+query-selection bitmap for every referenced `(128-query wave, KV row)` and
+writes each query's valid rows in ascending order to the workspace; a second
+pass counts, for every KV row and wave, the queries of earlier waves that
+select the row. The queries that select a KV row are ranked in query order.
+Rank `r` accumulates into dense FP32 plane `r % 4` after rank `r - 4`
+publishes the row's ticket on that plane, so each plane chains a quarter of the
+row's queries; a query's M64 head tiles follow each other on its plane. Each
+row keeps one ticket per column phase, so a later rank starts a phase as soon as
+the earlier rank publishes it. The plan uses `min(4, 2048 / top-k)` phases,
+at least one. One launch covers every query and head tile, and each CTA
+claims the next `(query, head tile)` item from a counter, so every writer it
+can wait for is already running or done; this needs no co-residency and no
+cooperative launch. Every CTA walks its rows in ascending order, so a writer
+reaches a shared row after the lower-ranked writers that started before it.
+The first writer on each plane stores its row instead of adding, so only the
+plane tails are zeroed; a query that selects a row more than once adds every
+copy into a row the setup kernel zeroes. The postprocess kernel combines, in
+fixed order, the planes a row's ranks reached. One warp per head computes
+`d_sink` with a fixed strided-lane/tree reduction order. A duplicate valid
+top-k index publishes its row only after the query's last copy. With
+`cli_target`, rows keep slot order, every plane is zeroed, and duplicate valid
+top-k indices within one query row remain outside this deterministic contract.
 
 The conflict-rank dKV allocation is
 `4 * (K64 + mask_rows) * D32 * sizeof(float)`, where
 `K64 = round_up(total_S_kv, 64)`, `D32 = round_up(D, 32)`, and
-`mask_rows = ceil(2 * ceil(total_S_q / 128) * ceil(H / 64) * K64 / D32)`.
-The factor two stores the immutable bitmap and four 32-bit column-phase ticket
-words; both groups are striped across the four planes.
+`mask_rows = ceil((W * K64 + (W + 1) * K64 / 4 + 4 * K64 + 4) / D32)` with
+`W = ceil(total_S_q / 128)`. Plane `p` stores, for KV rows `p (mod 4)`, the
+bitmaps, the earlier-wave counts and the total count, then four 32-bit
+column-phase tickets per KV row for its own rank chain; plane zero ends with the
+claim counter.
 
 An explicit `deterministic_relay_cluster_size=C`, for
 `C in {4, 8, 16, 32, 64}`, selects the previous `'shards'` cluster relay even
@@ -435,7 +447,8 @@ same row, and the postprocess combines `128 / C` planes. Its allocation is
 `(128 / C) * (K64 + mask_rows) * D32 * sizeof(float)`, with
 `mask_rows = ceil(ceil(total_S_q / 128) * ceil(H / 64) *
 (K64 / (mask_bits / C)) * (mask_bits / 32) / D32)` and `mask_bits` equal to
-64 for C64 and 32 otherwise.
+64 for C64 and 32 otherwise. Both deterministic layouts also hold the sorted
+rows, `total_S_q * topk_max * sizeof(int32)` bytes after the dKV allocation.
 The caller-owned workspace is cleared and the masks are rebuilt on every
 execution, so changing `topk_idxs` or `topk_length` between launches is safe.
 After one eager execution populates the SM90 concrete-tensor compile caches,
@@ -863,6 +876,14 @@ result = DSA.sparse_attention_backward_wrapper(
 )
 dq, dkv, d_sink = result["dq"], result["dkv"], result["d_sink"]
 ```
+
+For D512 and D576 inputs on SM100-family GPUs, pass
+`dkv=torch.empty_like(kv, dtype=torch.float32)` to write the accumulated
+gradient directly in FP32 across the supported head counts and Top-K widths.
+Omitting `dkv` returns the KV dtype (BF16 for BF16 inputs). For prepared execution,
+pass the FP32 buffer as `sample_dkv` at construction and bind an FP32 output
+with the same shape as KV on each execution. The dedicated H96/H128 D576
+two-CTA plans require 16-byte-aligned dKV buffers for both output dtypes.
 
 ### 3. Indexer Forward (score-only)
 

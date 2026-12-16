@@ -15,6 +15,8 @@ import uuid
 import jax
 import numpy as np
 
+from cudnn._api import kernel_range_name
+
 _TARGET = "cudnn_sdpa_" + uuid.uuid4().hex
 
 
@@ -72,14 +74,14 @@ def _library():
                 raise RuntimeError("cuDNN JAX bridge build failed:\n" + result.stderr)
             os.replace(temporary, path)
     library = ctypes.CDLL(str(path))
-    library.cudnn_jax_prepare.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+    library.cudnn_jax_prepare.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
     library.cudnn_jax_prepare.restype = ctypes.c_int64
     library.cudnn_jax_error.restype = ctypes.c_char_p
     jax.ffi.register_ffi_target(_TARGET, jax.ffi.pycapsule(library.cudnn_jax_execute), platform="CUDA")
     return library
 
 
-def make_call(graph, inputs, outputs):
+def make_call(graph, inputs, outputs, label):
     """Bind fixed descriptors. The last XLA output owns the workspace."""
     if graph.selected_engine is not None:
         raise NotImplementedError("This JAX bridge does not yet export frontend kernel plans")
@@ -88,7 +90,8 @@ def make_call(graph, inputs, outputs):
     uids = np.asarray([t.get_uid() for t, _ in descriptors], np.int64)
     sizes = np.asarray([np.prod(s.shape) * np.dtype(s.dtype).itemsize for _, s in descriptors], np.int64)
     blob = graph.serialize(as_bytes=True)
-    plan = library.cudnn_jax_prepare(blob, len(blob), uids.ctypes.data, sizes.ctypes.data, len(uids))
+    name = kernel_range_name(label)
+    plan = library.cudnn_jax_prepare(blob, len(blob), uids.ctypes.data, sizes.ctypes.data, len(uids), name and name.encode())
     if not plan:
         raise RuntimeError(library.cudnn_jax_error().decode())
     results = [s for _, s in outputs] + [jax.ShapeDtypeStruct((max(1, graph.get_workspace_size()),), np.uint8)]

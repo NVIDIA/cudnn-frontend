@@ -1477,7 +1477,9 @@ def test_ragged_q_leg_predicate_and_heuristics():
     assert engines.mismatch(caps, mtp, K(cga=2, split_kv=1)) is None
 
 
-def _thd_decode_graph(*, dtype, offset_dtype, hnd, q_lens, kv_lens, H=16, KH=2, P=16, max_pages=20, stats=True, out_cap=None, empty_outputs=False):
+def _thd_decode_graph(
+    *, dtype, offset_dtype, hnd, q_lens, kv_lens, H=16, KH=2, P=16, max_pages=20, stats=True, out_cap=None, empty_outputs=False, token_outer_pool=False
+):
     """Build + run the FlashInfer-shaped ragged paged graph at S_q(max) == 1 and check
     it end to end: routing (decode tile, split, PackGQA, prepared launch), a
     zero-length sequence whose rows are never written, per-sequence numerics
@@ -1486,7 +1488,9 @@ def _thd_decode_graph(*, dtype, offset_dtype, hnd, q_lens, kv_lens, H=16, KH=2, 
     ``out_cap``: the O / Stats buffers hold this many packed tokens (default T + 3,
     a poisoned tail past the packed total); a capacity BELOW T checks that the
     combine's stores are bounded by it.  ``empty_outputs``: zero-element O / Stats
-    producers -- the THD contract launches nothing for them."""
+    producers -- the THD contract launches nothing for them.  ``token_outer_pool``: the
+    pools are stored (page_size, n_pages, H_kv, D), TE's SBHD cache, which the dense
+    binder this leg launches with accepts."""
     import cudnn
     import cudnn.sdpa  # noqa: F401
     from cudnn.sdpa.fwd.prepared import PreparedDenseLaunch
@@ -1500,6 +1504,8 @@ def _thd_decode_graph(*, dtype, offset_dtype, hnd, q_lens, kv_lens, H=16, KH=2, 
     scale = 1.0 / math.sqrt(d)
     k_pool, v_pool, bt = _pools(B, KH, d, P, max_pages, hnd, dtype, seed=3)
     k_c, v_c = (k_pool, v_pool) if hnd else (k_pool.permute(0, 2, 1, 3), v_pool.permute(0, 2, 1, 3))
+    if token_outer_pool:
+        k_c, v_c = (x.permute(2, 0, 1, 3).contiguous().permute(1, 2, 0, 3) for x in (k_c, v_c))
     bt4 = bt.view(B, 1, max_pages, 1)
     gen = torch.Generator(device=dev).manual_seed(11)
     # Packed (T, H, d) storage with a poisoned tail past the last token: the leg must
@@ -1635,6 +1641,17 @@ def test_graph_thd_paged_decode_rides_the_ragged_q_leg(hnd, offsets):
 
     dt = cudnn.data_type.INT32 if offsets == "int32" else cudnn.data_type.INT64
     _thd_decode_graph(dtype=torch.bfloat16, offset_dtype=dt, hnd=hnd, q_lens=[1, 1, 0, 1, 1], kv_lens=[300, 77, 129, 16, 1])
+
+
+@pytest.mark.L0
+def test_graph_thd_paged_decode_takes_a_token_outer_pool():
+    """The ragged-Q decode leg launches through the dense binder, which binds a pool stored (page_size, n_pages, H_kv, D);
+    admission keeps this plan although the native THD binder (every other THD plan) would refuse that pool."""
+    import cudnn
+
+    _thd_decode_graph(
+        dtype=torch.bfloat16, offset_dtype=cudnn.data_type.INT32, hnd=False, q_lens=[1, 1, 0, 1, 1], kv_lens=[300, 77, 129, 16, 1], token_outer_pool=True
+    )
 
 
 @pytest.mark.L0
@@ -1828,3 +1845,122 @@ def test_adapter_decode_tile_cuda_graph_replay_no_host_sync():
                 torch.testing.assert_close(lse[b][live], ref_lse[live], atol=5e-3, rtol=0)
     finally:
         g.reset()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("split", [1, 4])
+def test_decode_tile_pdl_waits_behind_an_early_releasing_writer(split):
+    """The d128 single-Q decode tile's programmatic-dependent-launch form reads no Q / K / V in front of its wait. Q, K
+    and V share one buffer that a predecessor writes after releasing its dependents first (``pdl_dependent_copy.
+    EarlyReleaseWriter``: one thread block, many passes, only the last leaves the written bytes), so the attention kernel
+    may start while its operands hold other bytes. The PDL plan (and, split, its PDL combine) must store the plain plan's
+    O and Stats bytes, eager and under CUDA graph replay. A control without a wait must see the early start first; where
+    it does not reproduce, the cell skips (a coverage gap, not a pass)."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+    from pdl_dependent_copy import DependentCopy, EarlyReleaseWriter
+
+    dev = torch.device("cuda")
+    b, h, kh, s_kv = 4, 8, 2, 512
+    sizes = (b * h * D, b * s_kv * kh * D, b * s_kv * kh * D)
+    gen = torch.Generator(device="cpu").manual_seed(29)
+    values = (torch.randn(sum(sizes), generator=gen) * 0.5).to(torch.bfloat16)
+    new_bytes = values.view(torch.uint8).to(dev)
+    stale = torch.zeros_like(new_bytes)
+    buf = stale.clone()
+    flat = buf.view(torch.bfloat16)
+    q = flat[: sizes[0]].view(b, 1, h, D).transpose(1, 2)
+    k = flat[sizes[0] : sizes[0] + sizes[1]].view(b, s_kv, kh, D).transpose(1, 2)
+    v = flat[sizes[0] + sizes[1] :].view(b, s_kv, kh, D).transpose(1, 2)
+    o = torch.empty(b, 1, h, D, device=dev, dtype=torch.bfloat16).transpose(1, 2)
+    lse = torch.empty(b, h, 1, device=dev)
+
+    def plan(pdl):
+        api = SdpaFwdDslSm100(sample_q=q, sample_k=k, sample_v=v, sample_o=o, sample_lse=lse, split_kv=split, use_pdl=pdl)
+        assert api.check_support()
+        api.compile()
+        assert api.kernel_template == "decode_d128_f16", api.kernel_template
+        return api, torch.empty(max(api.scratch_workspace_bytes(), 1), dtype=torch.uint8, device=dev)
+
+    plain, pdl = plan(False), plan(True)
+
+    def attend(p):
+        p[0].execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, lse_tensor=lse, workspace=p[1])
+
+    buf.copy_(new_bytes)
+    attend(plain)
+    torch.cuda.synchronize()
+    want = (o.clone(), lse.clone())
+
+    writer, unwaited = EarlyReleaseWriter(dev, passes=2), DependentCopy(dev, wait=False)
+    tail = 4096
+    seen = torch.zeros(tail, dtype=torch.uint8, device=dev)
+
+    def control():
+        writer(new_bytes, buf)
+        unwaited(buf[-tail:], seen)
+
+    def runs(run, check):
+        hits = 0
+        for _ in range(4):
+            buf.copy_(stale)
+            seen.zero_()
+            o.fill_(float("nan"))
+            lse.fill_(float("nan"))
+            torch.cuda.synchronize()
+            run()
+            torch.cuda.synchronize()
+            assert torch.equal(buf, new_bytes), "the writer leaves the written bytes"
+            hits += check()
+        return hits
+
+    def replayed(body):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            body()
+        return graph.replay
+
+    control()
+    torch.cuda.synchronize()
+    early = runs(control, lambda: int(not torch.equal(seen, new_bytes[-tail:])))
+    early += runs(replayed(control), lambda: int(not torch.equal(seen, new_bytes[-tail:])))
+    if early == 0:
+        pytest.skip("a dependent without a wait never started early on this device (a coverage gap, not a pass)")
+
+    def chain():
+        writer(new_bytes, buf)
+        attend(pdl)
+
+    def same():
+        assert torch.equal(o.view(torch.int16), want[0].view(torch.int16)), "O bytes differ from the plain plan's"
+        assert torch.equal(lse.view(torch.int32), want[1].view(torch.int32)), "Stats bytes differ from the plain plan's"
+        return 0
+
+    runs(chain, same)
+    runs(replayed(chain), same)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("pdl", [False, True])
+def test_packed_thd_split_declines_a_requested_pdl_form(pdl):
+    """The packed THD split hosts carry no programmatic-dependent-launch form, so a plan that requests one is declined at
+    its compile key instead of launching the serial form."""
+    from types import SimpleNamespace
+
+    from cudnn.api_base import APIBase
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+
+    plan = SimpleNamespace(
+        packed_thd_split=True,
+        paged=False,
+        use_pdl=pdl,
+        lse_desc=object(),
+        thd_stats_head_major=True,
+        flavor=(128, 128),
+        has_sink=False,
+        _not_implemented_error_if=lambda cond, msg: APIBase._not_implemented_error_if(None, cond, msg),
+    )
+    if pdl:
+        with pytest.raises(NotImplementedError, match="use_pdl"):
+            SdpaFwdDslSm100._explicit_compile_kwargs(plan)
+    else:
+        assert "use_pdl" not in SdpaFwdDslSm100._explicit_compile_kwargs(plan)

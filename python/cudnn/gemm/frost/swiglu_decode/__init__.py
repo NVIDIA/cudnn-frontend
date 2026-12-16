@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """cudnn.gemm.frost.swiglu_decode: the gate / up product of an FP4 MLP for decode rows with SiLU(gate) x up and the FP4 re-quantisation
-in one launch, ``SwigluFp4Decode`` (block-scaled FP4 weight x FP4 activation -> FP4 codes with E4M3 block scales, 1 .. 64 rows, the
-weight stream issued ahead of the dependent-launch wait; SM100-class parts).  Lazy exports: nothing here imports torch or the CuTe DSL
-at import time."""
+in one launch, ``SwigluFp4Decode`` (block-scaled FP4 weight x FP4 activation -> FP4 codes with E4M3 block scales, 1 .. 64 rows as one
+token tile and up to 8,192 rows as several, the weight stream issued ahead of the dependent-launch wait; SM100-class parts).  Lazy
+exports: nothing here imports torch or the CuTe DSL at import time."""
 
 from typing import Any
 

@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import importlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 
@@ -21,12 +21,19 @@ class MegaMoeArchitecture:
     # The forward kernel takes ``schedule_mode`` (``phase_interleave``) and the
     # mixed-CGA fallback/preferred cluster split.
     supports_forward_schedule_options: bool
+    supports_backward_transport_options: bool
     # The forward kernel stages FC2 bulk stores only for a quantized (MXFP8) combine.
     forward_bulk_store_requires_quantized_combine: bool
     # A vendored MXFP8 WGrad kernel serves ``MoeEp.training_wgrad``.
     supports_training_wgrad: bool
     forward_kernel: tuple[str, str]
     backward_kernel: tuple[str, str]
+
+    @property
+    def uses_blackwell_dgrad(self) -> bool:
+        """SM100 and SM103 share a dGLU kernel with its own schedule selectors."""
+
+        return self.backward_kernel == BLACKWELL_SM100.backward_kernel
 
     @property
     def cute_dsl_arch_spellings(self) -> tuple[str, str]:
@@ -54,6 +61,15 @@ class MegaMoeArchitecture:
         if self.forward_bulk_store_requires_quantized_combine and tuning.fc2_bulk_store != "off" and combine_format == "bf16":
             raise NotImplementedError(f"MoeEp MegaMoE {name}.fc2_bulk_store requires combine_format='mxfp8' on {self.name}, got 'bf16'")
 
+    def validate_backward_tuning(self, tuning: Any) -> None:
+        """Check backward transport modes outside the existing Blackwell presets."""
+        if self.supports_backward_transport_options:
+            return
+        if tuning.token_back_mode != "epi_warps":
+            raise NotImplementedError(f"MoeEp training_backward_tuning.token_back_mode={tuning.token_back_mode!r} is not supported on {self.name}")
+        if tuning._effective_input_dedup_mode == "rank" and tuning.dgrad_optimization != "ds3_ep4_pattern":
+            raise NotImplementedError(f"MoeEp training_backward_tuning.input_dedup_mode='rank' requires the DS3 preset on {self.name}")
+
 
 def _import_kernel_class(module: str, name: str) -> Any:
     """Import a vendored kernel class only when a kernel is prepared."""
@@ -70,6 +86,7 @@ BLACKWELL_SM100 = MegaMoeArchitecture(
     cute_dsl_arch="sm_100a",
     supports_inference=False,
     supports_forward_schedule_options=False,
+    supports_backward_transport_options=False,
     forward_bulk_store_requires_quantized_combine=True,
     supports_training_wgrad=False,
     forward_kernel=(
@@ -87,6 +104,7 @@ RUBIN_SM107 = MegaMoeArchitecture(
     cute_dsl_arch="sm_107a",
     supports_inference=True,
     supports_forward_schedule_options=True,
+    supports_backward_transport_options=True,
     forward_bulk_store_requires_quantized_combine=False,
     supports_training_wgrad=True,
     forward_kernel=(
@@ -100,29 +118,37 @@ RUBIN_SM107 = MegaMoeArchitecture(
 )
 _ARCHITECTURES = {architecture.compute_capability: architecture for architecture in (BLACKWELL_SM100, RUBIN_SM107)}
 
+# Batch-invariant rollout executes the same forward kernel as training.
+_BATCH_INVARIANT_ARCHITECTURES = {
+    (10, 0): replace(BLACKWELL_SM100, supports_inference=True),
+    (10, 3): replace(BLACKWELL_SM100, name="Blackwell SM103", compute_capability=(10, 3), cute_dsl_arch="sm_103a", supports_inference=True),
+    (10, 7): RUBIN_SM107,
+}
+
 
 def _describe(architecture: MegaMoeArchitecture) -> str:
     major, minor = architecture.compute_capability
     return f"{architecture.name} (compute capability {major}.{minor})"
 
 
-def architecture_for(compute_capability: tuple[int, int]) -> MegaMoeArchitecture:
+def architecture_for(compute_capability: tuple[int, int], *, batch_invariant: bool = False) -> MegaMoeArchitecture:
     """Return the kernel architecture for a device, or decline it."""
 
     major, minor = compute_capability
-    architecture = _ARCHITECTURES.get((major, minor))
+    architectures = _BATCH_INVARIANT_ARCHITECTURES if batch_invariant else _ARCHITECTURES
+    architecture = architectures.get((major, minor))
     if architecture is None:
-        supported = " or ".join(_describe(candidate) for candidate in _ARCHITECTURES.values())
+        supported = " or ".join(_describe(candidate) for candidate in architectures.values())
         raise NotImplementedError(f"MoeEp MegaMoE backend requires {supported}; " f"found compute capability {major}.{minor}")
     return architecture
 
 
-def inference_architecture_for(compute_capability: tuple[int, int]) -> MegaMoeArchitecture:
+def inference_architecture_for(compute_capability: tuple[int, int], *, batch_invariant: bool = False) -> MegaMoeArchitecture:
     """Return the kernel architecture for an inference device, or decline it."""
 
-    architecture = architecture_for(compute_capability)
+    architecture = architecture_for(compute_capability, batch_invariant=batch_invariant)
     if not architecture.supports_inference:
-        raise NotImplementedError(f"MoeEp MegaMoE inference is not supported on {architecture.name}; " "that architecture supports training only")
+        raise NotImplementedError(f"MoeEp MegaMoE inference is not supported on {architecture.name} without batch_invariant=True")
     return architecture
 
 

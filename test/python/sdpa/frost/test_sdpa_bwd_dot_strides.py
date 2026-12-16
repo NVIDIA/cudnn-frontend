@@ -157,6 +157,7 @@ def test_backward_dot_physical_layout(dim, dtype, layout, origin):
     check(reference)
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L1
 @pytest.mark.parametrize("arch", ["sm_100a", "sm_103a", "sm_107a", "sm_110a", "sm_120a"])
 @pytest.mark.parametrize("alignment", [16, 2])
@@ -167,6 +168,6 @@ def test_backward_dot_other_arch_lowering(arch, alignment, layout, tmp_path):
     pitch = 257 if layout == "compact" else 384
     _compile((2, 257, 4, 256), [(pitch * 1024, 1024, 256, 1)] * 2, torch.bfloat16, 256, alignment, arch, tmp_path)
     ptx = "\n".join(path.read_text() for path in tmp_path.rglob("*.ptx"))
-    assert ptx and "cudnn_kernel_dot_do_o_kernel" in ptx
+    assert ptx and "cudnn_kernel_cutlass_dot_do_o_kernel" in ptx
     vector_load = re.search(r"ld\.global(?:\.[a-z0-9]+)*\.v4\.b32", ptx)
     assert bool(vector_load) == (alignment == 16)

@@ -6,6 +6,8 @@ import dataclasses
 
 import pytest
 
+from sdpa.ci_mode import use_cpu_reference
+
 
 @pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
 @pytest.mark.parametrize("cga", [1, 2])
@@ -91,5 +93,5 @@ def test_origins_rebind_and_replay(dim, dtype_name, pool_layout, stats_layout, c
         sink=sink,
         tile_n=64,
         sched_policy=policy,
-        cpu_reference=True,
+        cpu_reference=use_cpu_reference(),
     )

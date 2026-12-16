@@ -60,6 +60,7 @@ def check_dense_paged_rebind_capture(
     head_dim=128,
     q_tokens=None,
     heads=None,
+    broadcast_single_key=False,
 ):
     import cudnn
     from cudnn.engines.manifest import family_for
@@ -224,7 +225,9 @@ def check_dense_paged_rebind_capture(
                 scores.masked_fill_(torch.arange(nk, device=ref_device)[None, :] > bound, -torch.inf)
                 if paged:
                     scores = torch.cat([scores, t["sink"].reshape(hq, 1, 1).to(ref_device).double().expand(hq, sq, 1)], -1)
-                expected = scores.softmax(-1)[..., :nk] @ v
+                probs = scores.softmax(-1)[..., :nk]
+                # A single live key is a broadcast product. Avoid dispatching a GPU batched GEMM for it.
+                expected = probs * v if nk == 1 and broadcast_single_key else probs @ v
                 torch.testing.assert_close(t["o"][batch].to(ref_device).double(), expected, atol=0.003, rtol=0.02)
                 torch.testing.assert_close(t["stats"][batch].to(ref_device).double(), scores.logsumexp(-1, keepdim=True), atol=0.0006, rtol=0)
 

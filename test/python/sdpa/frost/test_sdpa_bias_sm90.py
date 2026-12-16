@@ -594,8 +594,10 @@ def test_sm90_bias_template_refuses_unserved_legs(change):
     config_sm90.validate_params(dataclasses.replace(config_sm90.TemplateParams(), has_bias=True), flavor=config_sm90.D128_FLAVOR)
     with pytest.raises(ValueError, match="FP32 additive bias"):
         config_sm90.validate_params(dataclasses.replace(config_sm90.TemplateParams(), has_bias=True, bias_fp32=True), flavor=config_sm90.D128_FLAVOR)
-    # The D128 template refuses these legs by its own table first (config_sm90.D128_NOT_SERVED).
-    with pytest.raises(ValueError, match="^SM90 D128 does not serve "):
+    # The D128 template refuses its own unserved features first (config_sm90.D128_NOT_SERVED); it serves THD, so a
+    # THD bias leg reaches the shared bias rule.
+    d128_refusal = "additive bias is dense" if change.get("thd_varlen") else "^SM90 D128 does not serve "
+    with pytest.raises(ValueError, match=d128_refusal):
         config_sm90.validate_params(dataclasses.replace(config_sm90.TemplateParams(), has_bias=True, **change), flavor=config_sm90.D128_FLAVOR)
     claim = dict(has_bias=True, causal=True, intra_wg_overlap=True, persistent=True, causal_claim=config_sm90.D128_CLAIM_NATURAL)
     with pytest.raises(ValueError, match="claim counter"):

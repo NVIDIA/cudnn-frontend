@@ -119,6 +119,7 @@ def test_owned_three_wg_refilled_stages(monkeypatch, dtype):
     assert_warm_stress(StressCase(f"SM90 owned three-WG {dtype}", launch, physical, thread_blocks=384, refills_per_launch=8), warm=3000, poisoned=3000)
 
 
+@pytest.mark.host_only(90)
 def test_owned_d128_claim_release_rendering(monkeypatch, tmp_path):
     import test_sdpa_fwd_d128_sm90 as dedicated_main
 

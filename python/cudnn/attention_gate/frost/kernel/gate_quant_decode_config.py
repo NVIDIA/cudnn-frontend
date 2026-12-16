@@ -22,8 +22,9 @@ its own (attn, gate) pair and ``scale``.  The knobs are performance-only and bit
   dependents) issues its ``griddepcontrol.wait`` before it reads ``out`` and before it writes ``attn``, ``gate`` or ``scale``.  Without such a
   grid on the stream the trigger is inert.
 
-Limits (the host entry declines the rest by name): ``rows`` in 1 .. ``MAX_ROWS``; ``width`` a positive multiple of ``VEC`` up to ``MAX_WIDTH``
-(the widest slab the suite runs on a device; the index arithmetic itself reaches ``ELEMENT_LIMIT`` elements).
+Limits (the host entry declines the rest by name): ``rows`` in 1 .. ``MAX_ROWS`` (the rows of one prompt of 8192 tokens, a row per token: a
+decode step's row counts and a prompt's are served by the one compiled kernel); ``width`` a positive multiple of ``VEC`` up to ``MAX_WIDTH``
+(``MAX_ROWS x MAX_WIDTH`` is the largest slab the suite runs on a device; the index arithmetic itself reaches ``ELEMENT_LIMIT`` elements).
 """
 
 from dataclasses import dataclass
@@ -32,13 +33,13 @@ from typing import Optional, Tuple
 NAME = "gate_quant_decode"
 
 VEC = 8  # elements per thread: one 128-bit load of each bf16 operand, eight one-byte stores of the E4M3 codes
-MAX_ROWS = 160  # the served row ceiling per call (decode and verify step row counts; a taller slab is unmeasured)
+MAX_ROWS = 8192  # the served row ceiling per call: one prompt of 8192 tokens, a row per token (the suite launches a slab that tall)
 SERVED_THREADS = (128, 256)
 DEFAULT_THREADS = 256
 #: the element index ``(block x THREADS + thread) x VEC`` is a signed 32-bit value compared with ``N``: the last CTA's largest index is
 #: below ``N + VEC x THREADS``, so ``N <= 2^31 - VEC x max(THREADS)`` keeps every index representable for every served thread count.
 ELEMENT_LIMIT = 2**31 - VEC * max(SERVED_THREADS)
-#: the widest row the suite runs on a device (160 x 32768 elements = 2,560 CTAs of 256 threads); far inside ``ELEMENT_LIMIT``.
+#: the widest row the suite runs on a device (8192 x 32768 elements = 131,072 CTAs of 256 threads); inside ``ELEMENT_LIMIT``.
 MAX_WIDTH = 32768
 
 #: ``(cc_lo, cc_hi, max_elements, THREADS)``, first match wins; ``cc`` as ``10 x major + minor``.  DATA: a row is added with its measured table.
@@ -82,9 +83,7 @@ def validate_rows(rows: int) -> int:
     if rows < 1:
         raise ValueError(f"{NAME}: a call holds at least one row; got {rows}")
     if rows > MAX_ROWS:
-        raise NotImplementedError(
-            f"{NAME} serves at most {MAX_ROWS} rows per call (decode and verify step row counts; a taller slab is unmeasured); got {rows}"
-        )
+        raise NotImplementedError(f"{NAME} serves at most {MAX_ROWS} rows per call (a longer prompt is several calls); got {rows}")
     return rows
 
 
