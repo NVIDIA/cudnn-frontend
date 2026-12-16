@@ -2824,6 +2824,7 @@ def _sm100_mask_free_thd_pack(caps: Capabilities, facts) -> bool:
         and not facts.has_paged_kv
         and not facts.causal
         and facts.window_left is None
+        and not (facts.right_band_widening or facts.has_sink)
         and not facts.has_epilogue_gate
         and not _thd_decode_leg(caps, facts)
         and nonpaged_thd_split_choice(caps, facts)[0] <= 1

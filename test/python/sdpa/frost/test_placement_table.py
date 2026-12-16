@@ -121,6 +121,31 @@ def test_unmeasured_features_never_reach_the_table(monkeypatch, feature):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("tail", [0, 1], ids=["aligned", "off-tile"])
+def test_sm103_underfilled_thd_gqa_does_not_borrow_the_prefill_entry(monkeypatch, tail):
+    """Changing just the cache can leave query tiles unchanged while taking a graph outside the transfer."""
+
+    def graph(q, kv, **over):
+        cfg = dict(b=1, h_q=12, h_kv=4, d_qk=128, d_v=128, thd=True, has_paged_kv=False, s_q=q, s_kv=kv - tail, device_cc=(10, 3), device_sm_count=148)
+        return _facts(**dict(cfg, **over))
+
+    source = graph(512, 1024, device_cc=(10, 0))
+    monkeypatch.setattr(pt, "PART_TRANSFERS", {(10, 3): ((10, 0), frozenset({"synthetic"}))})
+    _install(monkeypatch, {pt.class_key(ROW, source): pt.Entry("always", None, "synthetic")})
+    short, long = graph(512, 1024), graph(512, 32768)
+    assert pt.log2_tiles(short) == pt.log2_tiles(long)
+    assert pt.lookup(ROW, short) is True
+    assert pt.lookup(ROW, long) is None
+    assert pt.lookup(ROW, graph(5, 32768)) is None
+    assert pt.lookup(ROW, graph(512, 32768, device_cc=(10, 0))) is True
+    assert pt.lookup(ROW, graph(512, 32768, device_sm_count=152)) is True
+    # At the same query size the longer cache can justify the backend at a higher launch count.
+    assert pt.lookup(ROW, graph(768, 4608, h_q=20)) is True
+    assert pt.lookup(ROW, graph(768, 12288, h_q=20)) is None
+    assert pt.lookup(ROW, graph(824, 12288, h_q=20)) is True
+
+
+@pytest.mark.L0
 def test_bounded_declaration_is_its_own_class(monkeypatch):
     """A bounded declaration (``shape_overrides``) serves every live shape up to the declared one, so an exact graph's entry
     never answers it: its class differs only in the layout."""

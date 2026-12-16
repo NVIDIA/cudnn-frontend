@@ -301,6 +301,18 @@ def _packed_split(row: str, facts) -> bool:
     return heuristics.sm100_paged_packed_split_choice(caps, facts) > 1
 
 
+def _sm103_thd_short_q_long_kv(facts) -> bool:
+    """Separate underfilled, unsplit THD launches from the near-square prefill study transferred to SM103.
+
+    The packed query tile count is independent of the cache length. Count 256-row query groups per head
+    as a proxy for parallel work. Longer caches amortize the backend's extra setup over more keys.
+    """
+    if facts.device_cc != (10, 3) or facts.device_sm_count != 148 or not (4096 <= facts.s_kv <= 32768 and facts.s_kv > 2 * facts.s_q):
+        return False
+    groups = facts.b * facts.h_q * -(-facts.s_q // 256)
+    return groups * (4 if facts.s_kv < 8192 else 2) <= facts.device_sm_count
+
+
 def _sm100_thd_split(row: str, facts) -> bool:
     """A nonpaged THD graph the SM100 row splits over KV (``heuristics.nonpaged_thd_split_choice``): the split single-Q body, not the
     unsplit multi-Q the row's THD prefill entries were fit on, so it keys apart and the row's split rule places it."""
@@ -519,6 +531,16 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
         group = "gqa_partial"
     if group == "gqa" and phase == "prefill_thd":
         group = _sm107_paged_thd_pack_regime(row, facts) or group
+    if (
+        row == "sdpa_fwd_prefill_sm100"
+        and dtype == "bf16"
+        and (facts.d_qk, facts.d_v) == (128, 128)
+        and (phase, layout, mask, group) == ("prefill", "thd", "none", "gqa")
+        and not facts.has_sink
+        and _sm103_thd_short_q_long_kv(facts)
+    ):
+        # Native split graphs already key as gqa_split. Leave this class to the pre-table order.
+        phase = "prefill_short_q_long_kv"
     # Off the 128-key tile dense KV cannot split and paged KV measures differently near the boundary: its own class, which
     # an on-tile study never answers.
     kv_off_tile = facts.s_kv % 128 != 0

@@ -1516,6 +1516,22 @@ def test_sm100_thd_split_keeps_its_lead_apart_from_the_packed_class(cc, sms, s_q
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
+@pytest.mark.parametrize(
+    "feature", [pytest.param(dict(right_band_widening=True, right_bound=64), id="right-band"), pytest.param(dict(has_sink=True), id="sink")]
+)
+def test_sm100_short_thd_pack_first_requires_plain_attention(cc, feature):
+    """A backend-first graph can still run its first FROST proposal on fallback."""
+
+    def first_pack(**extra):
+        facts = _facts(h_q=32, h_kv=4, s_q=256, s_kv=256, thd=True, causal=False, bottom_right=False, device_cc=cc, **extra)
+        return next(p.knobs.pack_gqa for p in heuristics.propose("A", facts, _OFFERED) if p.knobs is not None)
+
+    assert first_pack() is True
+    assert first_pack(**feature) is False
+
+
+@pytest.mark.L0
 def test_sm100_thd_pack_first_leaves_split_graphs_alone():
     """PACK_GQA-first for mask-free THD GQA applies to unsplit graphs only, at any length."""
     caps = heuristics.sm100_legacy_policy_spec().capabilities
