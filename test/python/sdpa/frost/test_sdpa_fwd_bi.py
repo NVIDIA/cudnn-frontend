@@ -1569,6 +1569,35 @@ def test_fp8_kv_raw_slots_under_warm_stress(d):
 
 
 @pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="the swap-AB persistent walk is the SM100 / SM103 class's")
+@pytest.mark.parametrize("d, kv_dtype", [(128, None), (256, None), (256, torch.float8_e4m3fn)], ids=["d128", "d256", "d256-e4m3_kv"])
+def test_swap_ab_walk_rows_match_fused_over_unbalanced_lengths(d, kv_dtype):
+    """The persistent walk's CTAs find their shares of the launch's chunks by scanning the requests 32 at a time, so over
+    more than 32 requests whose lengths differ by orders of magnitude, most ending in a partial chunk, a share starts in a
+    later block of requests and mid-way through a request's chunks. Every row stores the fused plan's bits."""
+    from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab.batch_invariant import PERSIST_CTAS_PER_SM
+
+    if kv_dtype is not None and d not in FP8_KV_DIMS:
+        pytest.skip("the swap-AB placement takes FP8 K/V at D256")
+    dtype = torch.bfloat16
+    sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    lengths = (6100, 1, 513, 64, 2049, 1500, 777, 4097, 129, 3000) * 12
+    # More chunks than the walk has CTAs, so its shares cut inside requests.
+    assert H_KV * sum(-(-n // 512) for n in lengths) > PERSIST_CTAS_PER_SM * sms
+    reqs = _problem(dtype, d, lengths=lengths, kv_dtype=kv_dtype)
+    run = _dense(reqs, [(r, n - 1, n) for r, n in enumerate(lengths)], d, dtype, page=64)
+    swap = {}
+    for plan in run.plans:
+        name = run.g.get_plan_name_at_index(plan)
+        knobs = run.g.get_engine_and_knobs_at_index(plan)[1]
+        if name.startswith(SWAP) and knobs.get(cudnn.knob_type.PACK_GQA, 0):
+            swap.setdefault(knobs.get(cudnn.knob_type.KV_CHUNK_SPLIT, 0), plan)
+    assert {0, 2} <= set(swap), [run.g.get_plan_name_at_index(p) for p in run.plans]
+    fused = run.launch(swap[0])
+    _assert_rows_equal(fused, run.launch(swap[2]), f"persistent walk against {run.g.get_plan_name_at_index(swap[0])}")
+
+
+@pytest.mark.L0
 @pytest.mark.gpu_exclusive
 @pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.parametrize("walk", ["fused", "persistent"])

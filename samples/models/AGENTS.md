@@ -107,6 +107,8 @@ does not hold is printed as not known and ignored, so a new name for one of them
    - Declare a band before the run, never from the run's own measurement; the family declares its logits band
      (`logits_band_units` in `configs.py`). Where no band passes two correct stacks and fails a wrong one, declare `None`:
      the line prints `REPORTED`, gated on finite values only. A line that cannot fail on a finite value never prints `PASS`.
+   - A byte-for-byte line asks for finite values too, in front of its `PASS`: the same NaN on both sides is equal bytes. A
+     tensor one side does not hold fails the line that compares it; it does not stop the comparison.
    - An adapter launches its entry and nothing else. Conversions a fallback consumer needs (a gather out of the kernel's
      scale layout, a quantisation) are launched by that consumer when it reads the operand (`weights.dequantize`). An
      operand that reaches a kernel in a layout it does not read is converted by that kernel's adapter, with its own launch.
@@ -347,9 +349,15 @@ does not hold is printed as not known and ignored, so a new name for one of them
       cursor of a recorded step alone (rule 20).
     - The session keeps its prompt, its parts and one row per part (`prompt_record`); its `record` holds the steps
       behind the prompt. Everything that feeds a run again feeds the prompt by the route, in the recorded parts, and
-      a reader of `record` that assumes it starts at position 0 refuses such a session by name
-      (`tie_out.Stream.of`, `perf.run`). The run's own checks feed both sides by the route, so they hold no pass
-      against decode steps and say so under `tokens`: `tie_out.prompt_checks` does.
+      a reader of `record` that assumes it starts at position 0 either refuses such a session by name
+      (`tie_out.Stream.of`) or counts from behind the prompt (`perf.run`: its judged positions are timed positions).
+      The run's own checks feed both sides by the route, so they hold no pass against decode steps and say so under
+      `tokens`. The pass check does (`tie_out.pass_checks`: a session of decode steps of the reference stack on the
+      run's load, held by `tie_out.prompt_checks`), and every run of the program on the route counts it into its
+      last line, on the reference stack too. What that comparison gates byte for byte is read from the plans the
+      two sessions resolved (`Session.step_kernels`: a row whose band is not `same`), never from the name of a
+      stack. A check of a route whose other side takes the same route holds nothing
+      of it: a route gets a check whose other side does not, in the run's own verdict, before it gets a flag.
     - A pass is held to the decode steps of its tokens up to 1,024 rows, and a larger pass to passes of that size
       (`tie_out.pass_size_checks`), byte for byte where both sides ran reference chains alone. A change that raises
       the rows of a pass, or adds a buffer or an index sized by them, keeps both forms at level L0: on the host the
@@ -358,14 +366,26 @@ does not hold is printed as not known and ignored, so a new name for one of them
       sizes at one sequence. A block of a pass on a kernel turns the byte lines of both forms to `REPORTED` until
       its band is on its own line and the ids behind the prompt are gated on a line apart from their logits --
       never a wider tolerance.
+    - The route of a run is its flag's (`--prompt-route`, default `decode-step`): a run never picks one by the
+      length of its prompt or by what is installed, and the default changes only with a timed comparison of
+      record. What a run says of a prefill kernel -- before the load, on the first-token line of the performance
+      mode (which also counts the passes that fed the prompt), in its report file -- is read from the plan of the
+      pass (`Session.pass_blocks`,
+      `loop.pass_blocks_text`), never written as a constant: a kernel row of a pass changes those sentences with
+      the table. While a block of a pass is on a fallback row -- a reference chain, a library call over a copy --
+      a time on the route is no figure of record, and the run says so (`perf.PASS_FALLBACK_ROWS`): the first
+      kernel row of a pass does not end that, the last fallback row does.
     - Detector: `test/python/misc/test_model_samples_prompt.py` holds a pass against decode steps byte for byte on
       the reference stack -- around a page border, at a pass of 1,024 rows, in several parts and in two calls, on both
       cache layouts -- and one wrong loop per line of `tie_out.prompt_checks`; the GPU test holds the same lines on
       the device, a pass of the sample's stack against decode steps of the reference stack byte for byte, and the
-      checks of a run on the sample's stack. `test/python/misc/test_model_samples_prompt_rows.py` holds the largest
-      pass -- against its decode steps, against eight passes of 1,024 rows, a defect above a size per line, and every
-      refusal beyond 8,192 rows --, and its GPU test (`test_model_sample_qwen_dense_prompt_rows.py`) the same pass on
-      the device. The kernel row: `test/python/misc/test_model_samples_prompt_op.py` runs
+      checks of a run on the sample's stack. `test/python/misc/test_model_samples_prompt_route.py` holds the flag,
+      the pass check and the verdict: one planted defect of a pass per line, each ending `main()` in `FAIL` on
+      the line of its item, and the wrong routes, each failing by name; the GPU test runs the program on the
+      route. `test/python/misc/test_model_samples_prompt_rows.py` holds the largest pass -- against its decode
+      steps, against eight passes of 1,024 rows, a defect above a size per line, and every refusal beyond 8,192
+      rows --, and its GPU test (`test_model_sample_qwen_dense_prompt_rows.py`) the same pass on the device.
+      The kernel row: `test/python/misc/test_model_samples_prompt_op.py` runs
       the adapter over a stand-in for the operation -- the reference recurrence on the operands it is handed, so the
       pass must leave the chain's bytes -- with one defect per gated thing of the band and per sentence of the
       kernel check; `test/python/linear_attention/frost/test_model_sample_prompt_op.py` runs the operation itself.
@@ -927,6 +947,15 @@ A prompt pass feeds a chunk of every sequence at once and is held to the decode 
   above. The GPU test holds the measured peak of the largest pass against it.
 - A pass on reference chains makes the load keep a bf16 copy of every weight it multiplies on. That is the price of
   the route on a provider stack until its kernel rows land, and the memory sentence counts it.
+- The checks of a run fed both of their sides by the route, so a pass that handed over nothing passed every line of
+  them. The flag for the route came only behind a check whose other side feeds decode steps, counted into the run's
+  own last line and seen failing on a planted defect per line -- on the reference stack as well, where a plain run
+  checks nothing else.
+- A bound on what a check holds is part of its first line and of a test that pins what the bounded check does not see:
+  the pass check of a checkpoint run holds the first 64 prompt tokens and says `the first 64 of N`. A bound that is
+  a cost bound gets a flag that lifts it (`--pass-check-tokens`), so that a run of record can be held whole.
+- "This sample has no prefill kernel" was a constant in three files. A sentence about what the code does not have is
+  formed from the plan, so that the first kernel row of a pass changes it without an edit.
 
 ## What the operation's row of a prompt pass taught
 

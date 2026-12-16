@@ -1867,10 +1867,13 @@ def _tmaldg_warp_group(
                 first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     if cutlass.const_expr(LOW_BIT_KV):
-        # Stop the converters: an empty raw K slot whose command word reads 0.
+        # Stop the converters: an empty raw K slot whose command word reads 0. The arriving lane is the only writer: the
+        # arrive's release orders that lane's own stores before the converters' read, not the other lanes'.
         mb_raw_empty[raw_state.idx].wait(raw_state.phase)
-        raw_cmd[raw_state.idx] = cutlass.Int32(0)
-        mb_kv_copy[raw_state.idx].arrive(n_bytes=0, pred=nvvm.elect_sync())
+        elect = nvvm.elect_sync()
+        if elect:
+            raw_cmd[raw_state.idx] = cutlass.Int32(0)
+        mb_kv_copy[raw_state.idx].arrive(n_bytes=0, pred=elect)
 
 
 # === TMA-STG warp ===
