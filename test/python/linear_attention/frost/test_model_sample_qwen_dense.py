@@ -109,11 +109,13 @@ device -- the prompt ends in a pass, so the final-norm rows and the first new to
 measured peak of a pass against the allowance of the memory sentence; and on the sample's stack the decode steps
 behind such a prompt -- replays of the recorded step -- under the run's own checks.
 
-A cell that runs the program in this process shares the process with every later cell of its worker.  A run that
-raises -- out of memory beside another worker's cell, say -- stays alive in the frames of its traceback, which pytest
-keeps for its report and behind it until the next test that runs: its weights and states would stay on the GPU while
-later cells are planned against what is free.  Such a cell goes through ``_in_this_process``, which clears those
-frames where the failure is raised and hands PyTorch's cached blocks back to the driver; a host case holds it.
+A cell that runs the program in this process shares the process with every later cell of its worker.  The sessions
+of a run sit in reference cycles, so their weights and states stay allocated behind ``main()`` until the collector
+next runs; and a run that raises -- out of memory beside another worker's cell, say -- stays alive in the frames of
+its traceback as well, which pytest keeps for its report and behind it until the next test that runs.  Either would
+stay on the GPU while later cells are planned against what is free.  Such a cell goes through ``_in_this_process``,
+which clears those frames where a failure is raised, collects the cycles on both ways out and hands PyTorch's cached
+blocks back to the driver; a host case holds it.
 
 Every line of a run is read from standard error, which is not the sample's alone: a library may print there first, and
 behind the run's last line.  A cell that reads the header of a run finds it by the run's tag (``_header``), and
@@ -222,12 +224,14 @@ def _job_key(arguments) -> str:
 def _in_this_process(sample, capsys, arguments):
     """``sample.main(arguments)`` in this process -> ``(exit code, the run's lines, what the run wrote to standard output)``.
 
-    A run that raises leaves nothing of itself on the GPU.  Its sessions are locals of the frames of its traceback, and
-    pytest keeps that traceback -- for the report, and behind it as ``sys.last_traceback`` until the next test that
-    runs --, so the weights and states of a run that ran out of memory beside another worker's cell would stay allocated in
-    this worker while later cells are planned against what is free.  The frames of the failure and of every failure it
-    was raised from are cleared here, where it is raised, and PyTorch's cached blocks go back to the driver; the failure
-    itself is raised as it was, with its lines."""
+    A run leaves nothing of itself on the GPU, whether it returns or raises.  The sessions of a run sit in reference
+    cycles: when ``main()`` is left, nothing frees their weights and states until the collector next runs, and the cache
+    release of a test's teardown does not reach memory that is still allocated.  A run that raises is held a second
+    time: its sessions are locals of the frames of its traceback, and pytest keeps that traceback -- for the report,
+    and behind it as ``sys.last_traceback`` until the next test that runs.  Either way the memory would stay allocated
+    in this worker while later cells are planned against what is free.  So the frames of a failure and of every failure
+    it was raised from are cleared where it is raised, the cycles are collected on both ways out, and PyTorch's cached
+    blocks go back to the driver; a failure is raised as it was, with its lines."""
     try:
         code = sample.main(arguments)
     except BaseException as failure:
@@ -236,14 +240,15 @@ def _in_this_process(sample, capsys, arguments):
             seen.add(id(chain))
             traceback.clear_frames(chain.__traceback__)
             chain = chain.__cause__ or chain.__context__
-        gc.collect()  # what the cleared frames held in a reference cycle
+        raise
+    finally:
+        gc.collect()  # the sessions of the run, and what the cleared frames held
         if torch.cuda.is_available() and torch.cuda.is_initialized():
-            try:  # a context the failure left unusable is reported by the crash guard of conftest.py: what is raised here is the run's failure
+            try:  # a context a failure left unusable is reported by the crash guard of conftest.py: what is raised here is the run's failure
                 torch.cuda.synchronize()  # before the cache is released (test/AGENTS.md, "Memory and parallel workers")
                 torch.cuda.empty_cache()
             except RuntimeError:
                 pass
-        raise
     captured = capsys.readouterr()
     return code, captured.err, captured.out  # the run's lines; and standard output, which is for generated text
 
@@ -1773,14 +1778,16 @@ def test_the_line_in_front_of_the_verdict_is_found_where_a_library_printed_last(
 
 
 @pytest.mark.L0
-def test_a_run_that_raises_in_this_process_leaves_nothing_of_itself_behind(capsys):
-    """A host case, no GPU.  A run in this process that raises -- here from a failure raised two calls down -- is raised as
-    it was, and while the test still holds that failure with its traceback, as pytest does behind a failed cell, what the
-    run held is gone: the object a frame of the run held, and the one a frame of the failure it was raised from held.
-    A run that returns hands back its exit code and both streams."""
+def test_a_run_in_this_process_leaves_nothing_of_itself_behind(capsys):
+    """A host case, no GPU, with the collector switched off so that nothing but the helper frees a cycle.  What a run
+    holds sits in a reference cycle, as its sessions do.  A run that returns hands back its exit code and both streams,
+    and what it held is gone.  A run that raises -- here from a failure raised two calls down -- is raised as it was, and
+    while the test still holds that failure with its traceback, as pytest does behind a failed cell, what the run held
+    is gone as well: the object a frame of the run held, and the one a frame of the failure it was raised from held."""
 
     class Held:  # what a run holds while it runs: a session, and through it weights and states on the GPU
-        pass
+        def __init__(self):
+            self.plan = [self]  # a session's plan knows its session
 
     kept = []
 
@@ -1792,22 +1799,30 @@ def test_a_run_that_raises_in_this_process_leaves_nothing_of_itself_behind(capsy
     class Program:
         @staticmethod
         def main(arguments):
+            session = Held()
+            kept.append(weakref.ref(session))
             if arguments == ["--returns"]:
                 print("[00] PASS", file=sys.stderr)
                 print("generated text")
                 return 0
-            session = Held()
-            kept.append(weakref.ref(session))
             try:
                 load(session)
             except MemoryError as inner:
                 raise RuntimeError("the run died") from inner
 
-    with pytest.raises(RuntimeError, match="the run died") as failure:
-        _in_this_process(Program, capsys, [])
-    assert isinstance(failure.value.__cause__, MemoryError) and failure.traceback, "the failure is raised as it was, with the one it was raised from"
-    assert len(kept) == 2 and [held() for held in kept] == [None, None], "nothing the run held is alive behind its failure"
-    assert _in_this_process(Program, capsys, ["--returns"]) == (0, "[00] PASS\n", "generated text\n")
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        assert _in_this_process(Program, capsys, ["--returns"]) == (0, "[00] PASS\n", "generated text\n")
+        assert len(kept) == 1 and kept[0]() is None, "nothing the run held is alive behind a run that returned"
+        del kept[:]
+        with pytest.raises(RuntimeError, match="the run died") as failure:
+            _in_this_process(Program, capsys, [])
+        assert isinstance(failure.value.__cause__, MemoryError) and failure.traceback, "the failure is raised as it was, with the one it was raised from"
+        assert len(kept) == 2 and [held() for held in kept] == [None, None], "nothing the run held is alive behind its failure"
+    finally:
+        if collecting:
+            gc.enable()
 
 
 PAGED_PROGRAM = """
