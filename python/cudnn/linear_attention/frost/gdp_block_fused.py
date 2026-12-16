@@ -49,6 +49,7 @@ it carries a backward whose gradients are those of :func:`torch_block`.  ``saved
 """
 
 import dataclasses
+import threading
 from typing import Optional, Tuple
 
 from cudnn._torch_stream import device_context  # imports no framework at module level
@@ -351,6 +352,21 @@ def _refuse_out_grad(out) -> None:
 
 
 _served = set()  # (device index, head count) whose part and DSL passed the gates
+_phase = threading.local()  # .at: "checks" while a launched call runs its checks, "launch" from its first launch on
+
+
+def _wrote() -> bool:
+    """Whether the call that just raised may have written an operand: False only when its checks declined it."""
+    return getattr(_phase, "at", None) != "checks"
+
+
+def _bump_each(rows) -> None:
+    """Move the autograd version of every tensor of ``rows`` that has one."""
+    import torch
+
+    for t in rows:
+        if isinstance(t, torch.Tensor) and not t.is_inference():
+            torch.autograd.graph.increment_version(t)
 
 
 @cpp_launched
@@ -364,6 +380,7 @@ def block_call(
     from cudnn.linear_attention.ops.gdp import run_gdp_fwd
     from cudnn.linear_attention.ops.gdp_open_chunk import check_open_chunk
 
+    _phase.at = "checks"
     device = torch.device("cuda", device_index) if device_index >= 0 else torch.device("cpu")
     operands = (x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out)
     tokens, _ = check_binding(heads, *operands, device=device)
@@ -390,6 +407,7 @@ def block_call(
     check_open_chunk(open_chunk, positions, *rows, state, state_indices, STEPS, False, (("cu_seqlens", cu_seqlens),))
     stream = torch.cuda.current_stream(device).cuda_stream
     compiled = kernels.build_block(buffers, heads=heads, device=device_index, stream=stream)
+    _phase.at = "launch"
     kernels.run_pre(compiled, buffers, heads=heads, stream=stream)  # also the offsets everything behind it reads
     # what gated_delta_product(..., call_invariant=True, state_indices=, open_chunk=, positions=) runs under its custom op
     buffers["o"] = run_gdp_fwd(
@@ -411,6 +429,7 @@ def stateless_call(
 
     from cudnn.linear_attention.ops.gdp import run_gdp_fwd
 
+    _phase.at = "checks"
     device = torch.device("cuda", device_index) if device_index >= 0 else torch.device("cpu")
     operands = (x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, None, None, None, None, None, out)
     tokens, _ = check_binding(heads, *operands, device=device)
@@ -428,6 +447,7 @@ def stateless_call(
     buffers = stateless_buffers(x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, out, heads, tokens, device, rows)
     stream = torch.cuda.current_stream(device).cuda_stream
     compiled = kernels.build_block(buffers, heads=heads, device=device_index, stream=stream, stateless=True)
+    _phase.at = "launch"
     kernels.run_pre(compiled, buffers, heads=heads, stream=stream, stateless=True)
     buffers["o"] = run_gdp_fwd(
         q=buffers["q"], k=buffers["k"], v=buffers["v"], g=buffers["gate"], beta=buffers["beta"], cu_seqlens=buffers["cu_safe"],
@@ -500,7 +520,14 @@ def stateless_function():
                 ctx.heads = heads
                 ctx.mark_dirty(out)  # the first input: a view's history is rebased through it
                 read = [t.detach() for t in (x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight)]
-                stateless_call(*read, out, heads, device_index, *saved)
+                _phase.at = None
+                try:
+                    stateless_call(*read, out, heads, device_index, *saved)
+                except BaseException:
+                    if _wrote():
+                        _bump_each((out, *saved))
+                    raise
+                _bump_each(saved)  # in front of the saved inputs' versions: a field may share its counter with one
                 return out
 
             @staticmethod
@@ -576,13 +603,6 @@ class GdpBlockFused:
                 return rows
         check_binding(self.heads, *operands, device=self.device)
         return self._saved_rows(saved, operands)
-
-    def _bump_rows(self, rows) -> None:
-        import torch
-
-        for t in rows:
-            if isinstance(t, torch.Tensor) and not t.is_inference():
-                self._bump(t)
 
     def compile(
         self,
@@ -676,15 +696,19 @@ class GdpBlockFused:
             if self.device_index < 0:  # the typed declines without the launcher, which needs a CUDA device for its key
                 check_support(self.heads, *operands, device=self.device)
                 raise NotImplementedError(f"{NAME} serves CUDA tensors only; the entry was built for {self.device}")
+            written = (out, state, open_chunk, conv_state)
+            _phase.at = None
             try:
                 with device_context(self.device_index):
                     block_call(*operands, self.heads, self.device_index)
-            finally:  # a graph that saved a written buffer's earlier bytes sees the write, also when the launcher replays the call
-                written = (out, state, open_chunk, conv_state)
-                try:
-                    self._bump(written)
-                except (RuntimeError, TypeError):  # a torch that takes one tensor, an inference tensor, or an operand that is no tensor
-                    self._bump_rows(written)
+            except BaseException:
+                if _wrote():  # a call its checks declined wrote nothing: graphs that saved these buffers stay valid
+                    _bump_each(written)
+                raise
+            try:  # a graph that saved a written buffer's earlier bytes sees the write, also when the launcher replays the call
+                self._bump(written)
+            except (RuntimeError, TypeError):  # a torch that takes one tensor, or an inference tensor
+                _bump_each(written)
             return out
         import torch
 
@@ -708,10 +732,7 @@ class GdpBlockFused:
                 if out.is_inference() and not torch.is_inference_mode_enabled():
                     raise NotImplementedError(f"{NAME}: out is an inference tensor, which a call that records a graph cannot write outside inference mode")
                 try:
-                    try:
-                        return stateless_function().apply(out, *operands[:6], self.heads, self.device_index, rows)
-                    finally:
-                        self._bump_rows(rows)
+                    return stateless_function().apply(out, *operands[:6], self.heads, self.device_index, rows)
                 except NotImplementedError:
                     raise
                 except RuntimeError as error:
@@ -721,8 +742,12 @@ class GdpBlockFused:
                         f"{NAME}: out is a view autograd cannot write through (made under no_grad, or by split, chunk or unbind); "
                         f"its rows may hold the call's output. Pass a tensor that owns its rows, or leave out to the call"
                     ) from error
+            _phase.at = None
             try:
                 stateless_call(*operands[:6], out, self.heads, self.device_index, *rows)
-            finally:
-                self._bump_rows((out, *rows))  # a graph that saved a written buffer's earlier rows sees the write
+            except BaseException:
+                if _wrote():
+                    _bump_each((out, *rows))
+                raise
+            _bump_each((out, *rows))  # a graph that saved a written buffer's earlier rows sees the write
             return out
