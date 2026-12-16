@@ -136,7 +136,7 @@ def test_capabilities_match_what_is_implemented():
     assert not c.tile_ms and not c.tile_ns, "fixed geometry: no tile axis, the heuristics list {} as the complete record"
     assert c.deterministic
     assert not c.padded, "padded is deferred: claim it together with its accept test here and the tracker line"
-    assert c.sink and c.dsink and c.dsink_pass, "sink / dSink through the shared dSink pass"
+    assert c.sink and c.dsink and c.dsink_pass == "always", "sink / dSink through the shared dSink pass"
     for never in (
         "dropout",
         "score_mod",

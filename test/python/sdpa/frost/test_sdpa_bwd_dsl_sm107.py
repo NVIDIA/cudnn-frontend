@@ -249,7 +249,7 @@ def test_capabilities_match_what_is_implemented():
     assert not c.decode, "prefill bodies: a 128-row q tile per iteration; s_q == 1 is out of scope"
     assert c.layouts == frozenset({"bshd"})
     assert not c.tile_ms and not c.tile_ns, "fixed geometry: no tile axis, the heuristics list {} as the complete record"
-    assert c.sink and c.dsink and c.dsink_pass, "sink / dSink through the shared dSink pass"
+    assert c.sink and c.dsink and c.dsink_pass == "always", "sink / dSink through the shared dSink pass"
     assert c.deterministic, "dense graphs: replay and batch isolation in test_sdpa_bwd_d256_implementation_determinism.py"
     # Not a deferral the kernel arm could lift alone: a graph padding mask carries seq_len_q AND seq_len_kv (the frontend
     # requires both -- test_padding_mask_graph_always_carries_seq_len_q) and no body threads a per-batch Q length, so the graph

@@ -1343,11 +1343,11 @@ Gaps:
 ## Attention sinks in the FROST backward
 
 Every FROST backward row that takes `sink_token` / `dSink_token` (the SM80 and SM89 bodies, 20634, 20607, 20629,
-20632, 20633 and 20610) computes dSink in one fixed-order pass after its main kernels
+20632, 20633 and 20610) computes dSink under `use_deterministic_algorithm` in one fixed-order pass after its main kernels
 ([support](../../python/cudnn/sdpa/frost/support/README.md#attention-sinks-in-the-backward)). dQ / dK / dV keep the
-row's own guarantees. dSink stores the same bytes on every launch with the same inputs, with or without
-`use_deterministic_algorithm`. It sums over every sequence, so it is not batch invariant. Before this pass the SM80 and
-SM89 chains added dSink with one atomic per batch and head: an A100 probe (B=8, cuDNN 9.30.0.26) gave 16 different dSink
+row's own guarantees. dSink then stores the same bytes on every launch with the same inputs. It sums over every
+sequence, so it is not batch invariant. Without the flag the SM90 / SM100 / SM107 rows still use the pass, and the SM80
+and SM89 chains add dSink with one atomic per batch and head, which does not repeat: an A100 probe (B=8, cuDNN 9.30.0.26) gave 16 different dSink
 byte patterns in 20 launches of `sdpa_bwd_sm80_f16_two_subgroup` with the deterministic flag set.
 [`test_sdpa_bwd_dsink_repeat.py`](../../test/python/sdpa/frost/test_sdpa_bwd_dsink_repeat.py) runs every FROST plan on
 dense BSHD and on packed THD with gaps of garbage between sequences, at D128 and D256: dSink within a relative 1e-2 of

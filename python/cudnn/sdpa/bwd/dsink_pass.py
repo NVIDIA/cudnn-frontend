@@ -14,6 +14,8 @@ from types import SimpleNamespace
 from .prepared import BwdLaunchSpec, Operand, PreparedBwdLaunch
 
 ROLES = ("o", "do", "stats", "sink", "dsink", "seq_q", "ragged_o", "ragged_do", "ragged_stats")
+# The partials grid is (chunks, H_q): H_q rides grid.y.
+MAX_HEADS = 65535
 ATTRIBUTES = ("o", "do", "stats", "sink_token", "dsink", "seq_len_q", "ragged_o", "ragged_do", "ragged_stats")
 _WORKSPACE_ALIGNMENT = 256
 
@@ -24,6 +26,34 @@ def _span(shape, strides):
 
 def _dtype_name(torch_dtype) -> str:
     return str(torch_dtype).split(".")[-1]
+
+
+def uses_pass(capabilities, facts) -> bool:
+    """Whether a row lowers this graph's sink / dSink through the pass (``Capabilities.dsink_pass``)."""
+    mode = capabilities.dsink_pass
+    return bool(facts.has_sink) and (mode == "always" or (mode == "deterministic" and bool(facts.deterministic)))
+
+
+def port_mismatch(facts):
+    """Why the pass cannot serve this graph's sink / dSink ports (None = served). The analyzer checks sink_token's shape
+    and dtype; the pass also writes one FP32 per query head through dSink's head stride."""
+    import cudnn
+
+    h = int(facts.h_q)
+    if h > MAX_HEADS:
+        return f"the dSink pass serves H_q <= {MAX_HEADS}; got {h}"
+    if facts.has_sink and h > 1 and int(facts.sink_t.get_stride()[1]) < 0:
+        return "sink_token needs a non-negative head stride"
+    if not facts.has_dsink:
+        return None
+    t = facts.dsink_t
+    if tuple(t.get_dim()) != (1, h, 1, 1):
+        return f"dSink_token must be (1, H_q, 1, 1); got {tuple(t.get_dim())}"
+    if t.get_data_type() != cudnn.data_type.FLOAT:
+        return f"dSink_token must be float32; got {t.get_data_type()}"
+    if h > 1 and int(t.get_stride()[1]) <= 0:
+        return "dSink_token needs a positive head stride (one FP32 per query head)"
+    return None
 
 
 class SinkGradLaunch:
@@ -45,8 +75,12 @@ class SinkGradLaunch:
         return self.main.reads_runtime_scale
 
     def execute(self, pack, workspace_ptr, stream, stream_int):
+        # Bind the pass first, against the whole caller workspace: a bad sink / dSink binding is refused before the
+        # main chain writes any gradient, and no pass operand may sit in the main chain's scratch.
+        whole = (workspace_ptr, self.offset + self.sink_pass.spec.workspace_bytes)
+        frame = self.sink_pass.bind(pack, workspace_ptr + self.offset, stream_int, workspace_guard=whole)
         self.main.execute(pack, workspace_ptr, stream, stream_int)
-        self.sink_pass.execute(pack, workspace_ptr + self.offset, stream, stream_int)
+        self.sink_pass.spec.fn(*frame)
 
 
 def build_launch(facts, ports, stats_geom, ragged, main, main_workspace_bytes, device_index):

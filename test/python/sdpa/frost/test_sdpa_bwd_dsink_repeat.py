@@ -25,6 +25,7 @@ DENSE_LENS = (320, 320, 320)
 THD_LENS = (300, 1, 129)
 GAP = 7
 GARBAGE = 1.0e4
+IO = cudnn.data_type.BFLOAT16
 
 
 def _io(dtype):
@@ -157,3 +158,107 @@ def test_frost_dsink_repeats_and_matches_fp64(kind, d):
         err = (first["dsink"].view(H_Q).double() - case.dsink).abs().max().item() / scale
         assert err < 1e-2, f"SM{_SM} {kind} D{d} {name}: dSink relative error {err:.3g}"
         assert_bitwise(assert_replays(lambda: case.run(g, p, vp), repeats=4), first, f"SM{_SM} {kind} D{d} {name}")
+
+
+def _admission_graph(h=H_Q, h_kv=H_KV, s=256, d=128, dsink=None):
+    """A dense causal deterministic sink backward, declared only (no data); ``dsink`` = (dim, stride, cudnn dtype)."""
+    g = cudnn.pygraph(io_data_type=IO, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    port = lambda hh: g.tensor(dim=[2, hh, s, d], stride=[s * hh * d, d, hh * d, 1], data_type=IO)
+    q, k, v, o, do = port(h), port(h_kv), port(h_kv), port(h), port(h)
+    stats = g.tensor(dim=[2, h, s, 1], stride=[h * s, s, 1, 1], data_type=cudnn.data_type.FLOAT)
+    sink = g.tensor(dim=[1, h, 1, 1], stride=[h, 1, 1, 1], data_type=cudnn.data_type.FLOAT)
+    dim, stride, dt = dsink or ([1, h, 1, 1], [h, 1, 1, 1], cudnn.data_type.FLOAT)
+    ds = g.tensor(dim=dim, stride=stride, data_type=dt)
+    grads = g.sdpa_backward(
+        q=q, k=k, v=v, o=o, dO=do, stats=stats, attn_scale=d**-0.5, use_causal_mask=True, sink_token=sink, dSink_token=ds, use_deterministic_algorithm=True
+    )
+    for t, hh in zip(grads, (h, h_kv, h_kv)):
+        t.set_output(True).set_data_type(IO).set_dim([2, hh, s, d]).set_stride([s * hh * d, d, hh * d, 1])
+    ds.set_output(True)
+    return g
+
+
+_MALFORMED = {
+    "scalar": ([1, 1, 1, 1], [1, 1, 1, 1], cudnn.data_type.FLOAT),
+    "zero_head_stride": ([1, H_Q, 1, 1], [1, 0, 1, 1], cudnn.data_type.FLOAT),
+    "bf16": ([1, H_Q, 1, 1], [H_Q, 1, 1, 1], cudnn.data_type.BFLOAT16),
+}
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("kind", sorted(_MALFORMED))
+def test_pass_rows_decline_malformed_dsink(kind, monkeypatch):
+    """Every row that lowers dSink through the pass declines a dSink it cannot write one FP32 per query head into, on
+    each row's own arch; a well-formed twin is admitted by the same row."""
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.bwd.engines import ENGINE_SPECS, mismatch
+
+    checked = []
+    for spec in ENGINE_SPECS:
+        if not spec.capabilities.dsink_pass:
+            continue
+        lo = spec.capabilities.sm_lo
+        monkeypatch.setattr(ga, "_device_cc", lambda lo=lo: (lo // 10, lo % 10))
+        for d in (128, 256):
+            if mismatch(spec.capabilities, ga.analyze(_admission_graph(d=d))) is not None:
+                continue
+            reason = mismatch(spec.capabilities, ga.analyze(_admission_graph(d=d, dsink=_MALFORMED[kind])))
+            assert reason is not None and "dsink" in reason.lower(), (spec.name, d, reason)
+            checked.append((spec.name, d))
+    assert len(checked) >= 3, checked
+
+
+@pytest.mark.L0
+def test_pass_rows_decline_heads_past_grid_y(monkeypatch):
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.bwd.dsink_pass import MAX_HEADS, port_mismatch
+    from cudnn.sdpa.bwd.engines import ENGINE_SPECS, mismatch
+
+    for spec in ENGINE_SPECS:
+        if not spec.capabilities.dsink_pass:
+            continue
+        lo = spec.capabilities.sm_lo
+        monkeypatch.setattr(ga, "_device_cc", lambda lo=lo: (lo // 10, lo % 10))
+        facts = ga.analyze(_admission_graph(h=MAX_HEADS + 1, h_kv=MAX_HEADS + 1, s=64, d=64))
+        assert str(MAX_HEADS) in port_mismatch(facts)
+        assert mismatch(spec.capabilities, facts) is not None, spec.name
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("bad", ["short_dsink", "sink_in_workspace"])
+def test_composite_refuses_bad_sink_binding_before_writing(bad):
+    """The pass's binding is checked against the whole caller workspace before the row's chain writes a gradient."""
+    case = _Case("dense", 128, torch.bfloat16)
+    g, p, vp = case.graph()
+    frost = [i for i in range(len(g.plans)) if is_python_engine(g.plans[i].engine_id)]
+    plans = []
+    for i in frost:
+        try:
+            g.select_plan(i)
+            g.check_support()
+            g.build_plans()
+            plans.append(i)
+        except cudnn.cudnnGraphNotSupportedError:
+            continue
+    if not plans:
+        pytest.skip(f"no FROST deterministic sink backward plan on SM{_SM}")
+    for i in plans:
+        g.select_plan(i)
+        g.build_plans()
+        ws = torch.zeros(max(g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+        canary = {n: torch.full((case.rows, h, case.d), 7.0, dtype=case.dtype, device="cuda") for n, h in (("dq", H_Q), ("dk", H_KV), ("dv", H_KV))}
+        sink = case.sink.view(1, H_Q, 1, 1)
+        dsink = torch.full((1, H_Q, 1, 1), 7.0, device="cuda")
+        if bad == "short_dsink":
+            dsink = torch.full((H_Q // 2,), 7.0, device="cuda")
+        else:
+            sink = ws[: 4 * H_Q].view(torch.float32).view(1, H_Q, 1, 1)
+            sink.copy_(case.sink.view(1, H_Q, 1, 1))
+        pack = dict(vp)
+        pack.update({p[n]: case.t[n] for n, _ in case._ports()})
+        pack.update({p["stats"]: case.stats, p["sink"]: sink, p["dsink"]: dsink, **{p[n]: t for n, t in canary.items()}})
+        with pytest.raises(ValueError, match="dsink|sink"):
+            g.execute(pack, ws)
+        torch.cuda.synchronize()
+        for n, t in canary.items():
+            assert bool((t == 7.0).all()), f"{g.get_plan_name_at_index(i)}: {n} written before the refusal"

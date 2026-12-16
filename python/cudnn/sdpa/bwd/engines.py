@@ -454,9 +454,11 @@ class Capabilities:
     # A ``bias`` row that reads the bias through its declared strides: ``(1|B, 1|H_q, S_q, S_kv)``, a stride-0 batch /
     # head / query axis broadcasting.  False = the compact ``(1|B, H_q, S_q, S_kv)`` bias.
     bias_strided: bool = False
-    # sink / dSink served by the shared fixed-order pass after the row's launch (``bwd/dsink_pass.py``); the row's adapter is
-    # built without the sink ports, which its main kernels do not need (Stats carry the sink). Set with ``sink`` and ``dsink``.
-    dsink_pass: bool = False
+    # dSink from the shared fixed-order pass after the row's launch (``bwd/dsink_pass.py``); the row's adapter is then built
+    # without the sink ports, which its main kernels do not need (Stats carry the sink). Set with ``sink`` and ``dsink``.
+    # "always": the row's kernels take no sink. "deterministic": the row's own dSink is not fixed-order, so the pass
+    # replaces it only under ``use_deterministic_algorithm``.
+    dsink_pass: str = ""
 
     def __post_init__(self) -> None:
         """Single normalization layer: legacy mask flags -> canonical band set."""
@@ -733,6 +735,12 @@ def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", r
 
     if facts.has_dsink and not facts.has_sink:
         return "dSink_token output requires a sink_token input"
+    if capabilities.dsink_pass and facts.has_sink:
+        from .dsink_pass import port_mismatch, uses_pass
+
+        reason = port_mismatch(facts) if uses_pass(capabilities, facts) else None
+        if reason is not None:
+            return reason
     if facts.s_q == 1 and not capabilities.decode:
         return "s_q == 1 (decode) is out of scope for the prefill kernels"
     if band_facts.anchor == band.ANCHOR_BOTTOM_RIGHT and not band_facts.has_diagonal:
@@ -1089,7 +1097,9 @@ def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any =
     stats_token_major, stats_head_stride = thd_facts["thd_stats_token_major"], thd_facts["thd_stats_head_stride"]
     # Sink ports: geometry straight from the IR tensors (fp32 (1, H_q, 1, 1)).
     # Under ``dsink_pass`` the adapter never sees the sink ports; the pass reads them after the row's launch.
-    sink_pass = spec.capabilities.dsink_pass and facts.has_sink
+    from .dsink_pass import uses_pass
+
+    sink_pass = uses_pass(spec.capabilities, facts)
     sink_geom = (tuple(facts.sink_t.get_dim()), tuple(facts.sink_t.get_stride())) if facts.has_sink and not sink_pass else None
     dsink_geom = (tuple(facts.dsink_t.get_dim()), tuple(facts.dsink_t.get_stride())) if facts.has_dsink and not sink_pass else None
     bias_geom = (tuple(facts.bias_t.get_dim()), tuple(facts.bias_t.get_stride())) if facts.has_bias else None
@@ -1362,7 +1372,7 @@ def _sm80_spec() -> EngineSpec:
             deterministic=True,  # ordered dQ KV-tile reduction
             dbias=True,
             dsink=True,
-            dsink_pass=True,  # the chain's own dSink adds per (batch, head) atomically
+            dsink_pass="deterministic",  # the chain's own dSink adds per (batch, head) atomically
             bias=True,
             right_band_widening=True,
             seq_q_trim=False,
@@ -1944,7 +1954,7 @@ def _sm107_spec() -> EngineSpec:
             deterministic=True,  # dense only: _sm107_half_mismatch declines a deterministic THD graph
             sink=True,
             dsink=True,
-            dsink_pass=True,
+            dsink_pass="always",
         ),
         lower=partial(lower_dsl_bwd, api_type=_SM107),
     )
@@ -2432,7 +2442,7 @@ def _sm100_d256_spec() -> EngineSpec:
             bias_strided=True,
             sink=True,
             dsink=True,
-            dsink_pass=True,
+            dsink_pass="always",
         ),
         lower=partial(lower_dsl_bwd, api_type=_SM100_D256),
     )
@@ -2468,7 +2478,7 @@ def _sm107_d192_spec() -> EngineSpec:
             layouts=frozenset({"bshd"}),
             sink=True,
             dsink=True,
-            dsink_pass=True,
+            dsink_pass="always",
         ),
         lower=partial(lower_dsl_bwd, api_type=_SM107_D192_2X2),
     )
@@ -2732,7 +2742,7 @@ def _sm100_d128_pair_spec() -> EngineSpec:
         sm_extra=frozenset(),
         sink=True,
         dsink=True,
-        dsink_pass=True,
+        dsink_pass="always",
         thd=False,
         thd_declared_totals=False,
         thd_ragged_offsets=False,
@@ -2796,7 +2806,7 @@ def _sm90_spec() -> EngineSpec:
             gqa=True,
             sink=True,
             dsink=True,
-            dsink_pass=True,
+            dsink_pass="always",
             # Masks select after the exponential, so any finite scale (zero and negative included) is served.
             zero_scale=True,
             declaration_check=_sm90_declaration_mismatch,
