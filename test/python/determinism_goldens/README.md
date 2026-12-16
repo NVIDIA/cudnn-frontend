@@ -31,12 +31,14 @@ plan doing so fails. Packed THD with a sink skips below cuDNN 9.26, and packed T
 | B300 (SM103, 1100 W) | cuDNN 9.30.0.26, same | same | 12 passed, 12 xfailed (dSink on engines 5 / 7) |
 | DRIVE P2021 (SM100, 68 SMs) | cuDNN 9.30.0.26, same | same | 12 passed, 12 xfailed |
 | GB10 (SM121, CI) | cuDNN 9.29, CuTe DSL 4.9.0 | CI lane `python/sdpa/frost` | D64 / D128 dense: 4 passed, 4 xfailed; the 8 THD cells had no plan (now skipped as a named gap) |
+| GB300 (SM103, CI) | cuDNN 9.29, CuTe DSL 4.9.0 | CI lane `python/sdpa/frost` (JUnit) | 12 passed, 12 xfailed (dSink on engine 5) |
+| VR NVL72 (SM107, CI) | cuDNN 9.29, CuTe DSL 4.9.0 | CI lane `python/sdpa/frost` (JUnit) | 8 passed, 8 xfailed (dSink on engines 17 / 7), 8 skipped (D256: not in the SM107 class) |
 
 Plans exercised: SM90 `sdpa_bwd_sm90` (dense, no sink) and backend engines 6 and 7; SM100 / SM103
 `sdpa_bwd_sm100_d128_pair` (dense D64 / D128, no sink), `sdpa_bwd_sm100_d256` (dense and THD at all three widths, no
 sink) and backend engines 5 and 7.
 
-Not covered: SM107 (no Rubin host was free; the CI lane runs it), goldens, general batch invariance of the backward
+Not covered: the plans SM107 ran (CI logs only outcomes), goldens, general batch invariance of the backward
 (not promised), empty sequences, paged K/V, windows and FP8.
 
 ### SM100/SM103 D128 MXFP8 backward, runtime attn_scale (2026-12-15 PT)
