@@ -14639,3 +14639,33 @@ the column scales to an independent reference and checks replay and layout equiv
 a 384-column problem with a zero-row expert and mixed probabilities. It also checks h under
 zero upstream gradient and dprob under changed routing weights. SM103 and general batch
 invariance remain unverified.
+
+### Independent BF16 grouped work (2026-12-16)
+
+On GB200 SM100 with PyTorch 2.14.0a0+4fdf77b940.nv26.08, CUDA 13.4, cuDNN 9.25 and CuTe DSL 4.8.0,
+the following L0 checks passed for independent dense work. Each selector was run from `test/python`
+under `python -m pytest -m L0`. The deterministic scalar dGeGLU case includes exact FP32 products
+at a BF16 midpoint and clamped gate and up edges. The shared dGLU checks compare D bytes,
+leave a dprob canary untouched and verify that dependent consumers join the delayed predecessor.
+SM103 and other architectures remain unverified.
+
+| Files under `gemm/cutedsl/` | Selection | Passed |
+|---|---|---:|
+| `test_grouped_gemm_streaming_signal.py` and `test_grouped_gemm_streaming_signal_determinism.py` | `-k 'caller_initialized_scheduler or elected_exit_join'` | 15 |
+| `test_grouped_gemm_dglu_bf16_determinism.py` | `-k 'shared_nodprob or elected_exit_join'` | 8 |
+| `test_grouped_gemm_wgrad_pdl.py` | `-k elected_exit_join` | 3 |
+| `test_grouped_gemm_scheduler_counter.py` | Existing MXFP8 external counter regressions | 20 |
+
+### Single-expert MXFP8 training and BF16 external counter replay (2026-12-16)
+
+On GB200 SM100, PyTorch 2.14.0a0+4fdf77b940.nv26.08, CUDA 13.4, cuDNN 9.25 and CuTe DSL 4.8.0,
+`python -m pytest -m L0 gemm/cutedsl/test_grouped_gemm_shared_mxfp8.py` passed 7 tests, including
+strict golden comparison for runtime `178b80a87a320105`. The two new goldens cover the additional MXFP8
+column activation and scale outputs for clamped dGeGLU and dSiTU. The 512 × 256 fixture checks both
+payloads against independent FP64 quantization and repeats the launch before recording or comparison.
+The single-expert test exercises both forward layers, dGLU, dX and both weight gradients with no
+routing weights. Weight-gradient checks use an FP64 reference on the decoded column operands and
+bound the FP32 summation error relative to the sum of absolute products.
+
+The streaming signal selector above also passed the new GLU counter rebinding and graph-reset test,
+bringing its count to 16. SM103 remains unverified.

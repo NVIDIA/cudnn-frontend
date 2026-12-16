@@ -577,6 +577,78 @@ def test_signal_slot_release_warm_stress():
 
 
 @pytest.mark.L0
+def test_caller_initialized_scheduler_contract():
+    """Only an explicitly caller-initialized dense dynamic launch may omit its reset helper."""
+    import cutlass
+    from cudnn.gemm.cutedsl.grouped.moe_streaming_output_chunk_tile_scheduler import StreamingOutputNotifyConfig, StreamingOutputNotifyMode
+    from cudnn.gemm.cutedsl.grouped.moe_utils import MoEWeightMode
+
+    plain_class, _ = kernel_classes()
+    common = dict(
+        acc_dtype=cutlass.Float32,
+        use_2cta_instrs=True,
+        mma_tiler_mn=(256, 256),
+        cluster_shape_mn=(2, 1),
+        vectorized_f32=True,
+        generate_c=True,
+        enable_bias=False,
+        expert_cnt=EXPERTS,
+    )
+    for invalid in ({}, {"use_dynamic_sched": True, "weight_mode": MoEWeightMode.DISCRETE}, {"use_dynamic_sched": True, "streaming_signal_capacity": 4}):
+        with pytest.raises(ValueError, match="caller_initialized_scheduler requires"):
+            plain_class(**common, caller_initialized_scheduler=True, **invalid)
+    notify = StreamingOutputNotifyConfig(StreamingOutputNotifyMode.N_CHUNK, 256, 4, clusters_beside_consumer=1)
+    with pytest.raises(ValueError, match="caller_reset=True"):
+        plain_class(**common, use_dynamic_sched=True, caller_initialized_scheduler=True, streaming_output_notify=notify)
+    # Preserve the original guard: the default dense helper cannot be the asynchronous predecessor.
+    with pytest.raises(ValueError, match="helper_kernel"):
+        plain_class(**common, use_dynamic_sched=True, use_pdl=True)
+    notify.caller_reset = True
+    for output in (None, notify):
+        stock = plain_class(**common, use_dynamic_sched=True, streaming_output_notify=output)
+        for use_pdl in (False, True):
+            caller = plain_class(**common, use_dynamic_sched=True, streaming_output_notify=output, use_pdl=use_pdl, caller_initialized_scheduler=True)
+            assert caller.get_workspace_bytes() == stock.get_workspace_bytes()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("glu", [False, True], ids=["plain", "glu"])
+def test_elected_exit_join_contract(glu):
+    """Only independent static dense kernels can release all but their first cluster at exit."""
+    import cutlass
+    from cudnn.gemm.cutedsl.grouped.moe_utils import MoEWeightMode
+
+    stock = make_kernel(glu, use_pdl=True)
+    assert not stock.pdl_elected_exit_join
+    with pytest.raises(ValueError, match="pdl_elected_exit_join requires"):
+        type(stock)(
+            acc_dtype=cutlass.Float32,
+            use_2cta_instrs=True,
+            mma_tiler_mn=(256, 256),
+            cluster_shape_mn=(2, 1),
+            vectorized_f32=True,
+            generate_c=True,
+            enable_bias=False,
+            expert_cnt=EXPERTS,
+            weight_mode=MoEWeightMode.DISCRETE,
+            use_pdl=True,
+            pdl_elected_exit_join=True,
+        )
+    for invalid in (
+        {"use_pdl": False},
+        {"use_pdl": True, "use_dynamic_sched": True},
+        {"use_pdl": True, "use_dynamic_sched": True, "streaming_signal_capacity": 4},
+    ):
+        with pytest.raises(ValueError, match="pdl_elected_exit_join requires"):
+            make_kernel(glu, pdl_elected_exit_join=True, **invalid)
+    for entry_release in (False, True):
+        selected = make_kernel(glu, use_pdl=True, pdl_elected_exit_join=True, launch_pdl_dependents_at_entry=entry_release)
+        assert selected.pdl_elected_exit_join
+        assert selected.pdl_release_at_entry == entry_release
+        assert selected.get_workspace_bytes() == stock.get_workspace_bytes()
+
+
+@pytest.mark.L0
 def test_streaming_options_reject_invalid():
     from cudnn.gemm.cutedsl.grouped.moe_streaming_output_chunk_tile_scheduler import StreamingOutputNotifyConfig, StreamingOutputNotifyMode
 

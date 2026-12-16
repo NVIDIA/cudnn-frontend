@@ -340,8 +340,53 @@ out = grouped_gemm_glu_wrapper_sm100(
 
 | Option | Effect | Use |
 |---|---|---|
-| `use_pdl=True` | The GEMM launches as the programmatic dependent of the kernel before it on the stream, so it can start before that kernel ends; at exit every thread waits for that grid (`griddepcontrol.wait`). With `N_CHUNK` and its own reset, that kernel is the reset, and the wait moves to entry (see §3, Reset). It is rejected whenever the GEMM call enqueues its helper kernel right before the GEMM (discrete weights, or the dynamic scheduler with neither `streaming_signal_capacity` nor a caller's `scheduler_counter`), other than that own reset: the GEMM reads what the helper writes (B descriptors, the claim counter) before its exit wait. The constructor rejects what it can tell; the dependence on `scheduler_counter` is rejected at trace time. | The GEMM runs beside its producer on one stream (`streaming_signal_capacity`), or `N_CHUNK` with its own reset. |
+| `use_pdl=True` | The GEMM launches as the programmatic dependent of the kernel before it on the stream, so it can start before that kernel ends; by default every thread waits for that grid at exit (`griddepcontrol.wait`). With `N_CHUNK` and its own reset, that kernel is the reset, and the wait moves to entry (see §3, Reset). It is rejected whenever the GEMM call enqueues its helper kernel right before the GEMM (discrete weights, or the dynamic scheduler with neither `streaming_signal_capacity` nor a caller's `scheduler_counter`), other than that own reset: the GEMM reads what the helper writes (B descriptors, the claim counter) before its exit wait. The constructor rejects what it can tell; the dependence on `scheduler_counter` is rejected at trace time. | The GEMM runs beside its producer on one stream (`streaming_signal_capacity`), or `N_CHUNK` with its own reset. |
 | `launch_pdl_dependents_at_entry=True` (plain, GLU, block-scaled quant and dGLU kernels) | The GEMM lets its own dependent launch at entry. With `streaming_signal_capacity` it does so once each CTA's claims have ended instead: a kernel that lets its dependents launch must not then wait on a grid that may still need SMs, and before its last claim the GEMM waits on the producer. `producer_is_pdl_primary=True` keeps the release at entry; set it only when the producer is the GEMM's PDL primary on the same stream, so every producer CTA is resident or done before the GEMM launches. | A second GEMM on the same counter, an `N_CHUNK` consumer, or the next GEMM of a chain takes the SMs this grid leaves. |
+
+### Local BF16 work with independent operands
+
+For direct dense BF16 grouped kernels, `pdl_elected_exit_join=True` keeps the first complete cluster in
+the exit wait. Other clusters retire after all their output stores and scheduler handoffs are complete.
+The grid may finish only after its predecessor finishes. This optimization is restricted to work whose
+inputs, counters and descriptor storage are all ready **before** the PDL chain. It provides no data
+dependency at the point of the initial operand reads.
+
+| Direct kernel | Supported elected join |
+|---|---|
+| Plain GEMM | Static scheduling without input signals or output notifications |
+| GLU | Static scheduling or dynamic tile claims with one dense expert and a caller-initialized scheduler |
+| dGLU | Static scheduling with deterministic dprob, no dbias and no streaming input |
+| Weight gradient | Dense Tensor2D overwrite, atomic tile claims with a caller-owned counter and `trigger_then_wait_at_exit` |
+
+The direct plain and GLU BF16 kernels also accept `caller_initialized_scheduler=True` with dense
+dynamic scheduling and no streaming input. The caller zeroes the first int32 of the workspace before
+every invocation, including every graph replay. Use separate counters for concurrent invocations.
+This suppresses the helper launch that would otherwise reset the counter between the producer and
+the dependent GEMM. For GLU the caller owns a single dense expert. For plain GEMM with output
+notification, also use `caller_reset=True` and initialize the notification buffers before the chain.
+
+For one local BF16 dSwiGLU or dGeGLU expert without a trainable routing weight, use the direct
+dGLU kernel with `generate_dprob=False` and static deterministic scheduling. Pass unit probabilities.
+The dprob argument can be `None` or an unused placeholder. The kernel omits the reduction and stores.
+For MXFP8, the existing block-scaled interface can omit both the input probabilities and their gradients.
+Its optional columnwise activation then supplies unweighted activations for the second weight gradient.
+
+#### Shared FC1 and FC2 between a push and a reduction
+
+Consider a single stream with the launch order `push → shared FC1 → shared FC2 → reduction`.
+The two GEMMs have different dependencies. FC1 reads local input that is already available.
+FC2 reads the activation that FC1 writes.
+
+| GEMM | Launch mode | Required ordering |
+|---|---|---|
+| Shared FC1 (GLU) | `use_pdl=True`, `pdl_elected_exit_join=True` | May execute alongside push. Its grid joins push before completing. |
+| Shared FC2 (plain) | `use_pdl=False`, `launch_pdl_dependents_at_entry=True` | Waits for all FC1 stores. At entry each CTA can release the independent reduction. |
+
+For FC1 with dynamic tile claims, initialize the scheduler counter before push.
+Use static scheduling for FC2. Launch the reduction as a programmatic dependent only
+when it reads independent data. It must still check that pushed data is ready and join
+FC2 before a downstream consumer combines the two outputs. The SM budget and actual
+overlap depend on the caller and the device.
 
 ## 6. Sketches
 

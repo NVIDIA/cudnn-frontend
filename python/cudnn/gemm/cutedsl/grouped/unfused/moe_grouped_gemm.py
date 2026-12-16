@@ -83,13 +83,22 @@ class MoEGroupedGemmBf16Kernel:
     :param device_layout: With ``streaming_signal_capacity``: the producer writes ``padded_offsets`` while this kernel runs,
         and the scheduler waits for them. ``padded_offsets`` must then be ``layout[1:E+1]`` of an ``E + 1`` int32
         buffer that the caller sets to -1 before the producer starts (``layout[0]`` is read too).
-    :param use_pdl: Launch as the programmatic dependent of the kernel before it on the stream; every thread waits
-        for that grid before it exits. With ``N_CHUNK`` and its own reset (not ``caller_reset``), that grid is the
+    :param use_pdl: Launch as the programmatic dependent of the kernel before it on the stream; by default every
+        thread waits for that grid before it exits (``pdl_elected_exit_join`` can restrict that wait). With ``N_CHUNK`` and its own reset (not ``caller_reset``), that grid is the
         reset, and every thread waits for it at entry instead, before any signal[] update or dependent launch.
     :param launch_pdl_dependents_at_entry: Let this kernel's own programmatic dependent launch at its entry; with
         ``streaming_signal_capacity``, after each CTA's last claim instead (``pdl_release_placement``).
     :param producer_is_pdl_primary: With ``streaming_signal_capacity`` and ``launch_pdl_dependents_at_entry``: the producer
         is this GEMM's programmatic primary on the same stream, so the release stays at entry (``pdl_release_placement``).
+    :param caller_initialized_scheduler: Dense dynamic scheduling only, without a streaming input scheduler: omit the
+        claim-counter reset helper. Before each call, the caller must set the first int32 of the workspace to zero;
+        with output notification it must also use ``caller_reset=True`` and initialize the notification state. All
+        initialization and GEMM inputs must be ready before the whole PDL chain, not produced by its immediate
+        predecessor: ``use_pdl`` waits for that predecessor only at exit. Workspace size and tile math are unchanged.
+    :param pdl_elected_exit_join: Static dense scheduling with ``use_pdl=True`` only: the first cluster waits for
+        the programmatic predecessor at exit; other clusters retire after their existing output stores complete.
+        All operands must be ready before the PDL chain. This preserves the whole-grid completion dependency while
+        releasing other clusters' resources. No streaming input scheduler or output notification is allowed.
     """
 
     FIX_PAD_SIZE = 256
@@ -151,6 +160,8 @@ class MoEGroupedGemmBf16Kernel:
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
         producer_is_pdl_primary: bool = False,
+        pdl_elected_exit_join: bool = False,
+        caller_initialized_scheduler: bool = False,
     ):
         mma_tile_m = mma_tiler_mn[0]
         if self.FIX_PAD_SIZE % mma_tile_m != 0:
@@ -233,13 +244,24 @@ class MoEGroupedGemmBf16Kernel:
             raise ValueError("streaming_output_notify requires use_dynamic_sched=True")
         if self.use_streaming_signal_sched or self.streaming_output_notify.enabled:
             check_dynamic_sched_cluster_shape(use_2cta_instrs, cluster_shape_mn)
-        launches_helper = weight_mode == MoEWeightMode.DISCRETE or (use_dynamic_sched and not self.use_streaming_signal_sched)
+        if pdl_elected_exit_join and (not use_pdl or weight_mode != MoEWeightMode.DENSE or use_dynamic_sched or self.streaming_output_notify.enabled):
+            raise ValueError("pdl_elected_exit_join requires use_pdl=True, DENSE static scheduling, and no streaming input or output")
+        self.pdl_elected_exit_join = pdl_elected_exit_join
         own_n_chunk_reset = self.streaming_output_notify.enabled and not self.streaming_output_notify.caller_reset
-        if use_pdl and launches_helper and not own_n_chunk_reset:
+        if caller_initialized_scheduler:
+            if weight_mode != MoEWeightMode.DENSE or not use_dynamic_sched or self.use_streaming_signal_sched:
+                raise ValueError("caller_initialized_scheduler requires DENSE weights, use_dynamic_sched=True, and no streaming_signal_capacity")
+            if own_n_chunk_reset:
+                raise ValueError("caller_initialized_scheduler with output notification requires caller_reset=True")
+        self.caller_initialized_scheduler = caller_initialized_scheduler
+        self.launches_helper = weight_mode == MoEWeightMode.DISCRETE or (
+            use_dynamic_sched and not self.use_streaming_signal_sched and not caller_initialized_scheduler
+        )
+        if use_pdl and self.launches_helper and not own_n_chunk_reset:
             raise ValueError(
                 "use_pdl=True: the host launch puts helper_kernel (discrete B descriptors, dynamic claim counter reset) "
                 "right before this kernel, so the helper would be its programmatic primary, which it waits for only at exit. "
-                "Use use_pdl with streaming_signal_capacity, or with N_CHUNK and its own reset."
+                "Use use_pdl with streaming_signal_capacity, N_CHUNK and its own reset, or caller_initialized_scheduler=True."
             )
 
     # ------------------------------------------------------------------
@@ -611,8 +633,7 @@ class MoEGroupedGemmBf16Kernel:
         )
 
         # ---- Helper kernel: TMA desc init (discrete) + sched counter reset (dynamic) ----
-        _need_helper = cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE or (self.use_dynamic_sched and not self.use_streaming_signal_sched))
-        if cutlass.const_expr(_need_helper):
+        if cutlass.const_expr(self.launches_helper):
             _helper_grid_x = self.expert_cnt if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else 1
             _helper_args = (
                 b_from_call_arg if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else cute.make_ptr(cutlass.Int64, 0, AddressSpace.gmem),
@@ -1468,7 +1489,13 @@ class MoEGroupedGemmBf16Kernel:
             scheduler.internal_finalize()
         # Work after this kernel on the stream must also follow the grid this launch overlapped.
         if cutlass.const_expr(self.use_pdl):
-            cute.arch.griddepcontrol_wait()
+            if cutlass.const_expr(self.pdl_elected_exit_join):
+                # A complete cluster stays alive until the predecessor finishes. Other static clusters have
+                # no cross-cluster state to join, and their TMA stores have already completed above.
+                if bidx < self.cluster_shape_mn[0] and bidy < self.cluster_shape_mn[1] and bidz == 0:
+                    cute.arch.griddepcontrol_wait()
+            else:
+                cute.arch.griddepcontrol_wait()
 
     kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 
