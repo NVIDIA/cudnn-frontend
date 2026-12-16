@@ -6857,7 +6857,7 @@ skips with the entry's own decline).  No kernel of this entry was launched in th
 ### FP8 projection for decode rows: replay and batch invariance at every row count, goldens per byte class and token tile
 
 `gemm/frost/projection_decode/test_fp8_projection_decode_determinism.py` pins `cudnn.Fp8ProjectionDecode` (an FP8 E4M3 weight times FP8
-E4M3 activations to bf16, 1 .. 32 rows, one launch) at its seven served byte classes: `ProjectionGeometry(4608, 8192)` at `split_k` 4 and
+E4M3 activations to bf16, one launch; the goldens cover 1 .. 32 rows) at its seven served byte classes: `ProjectionGeometry(4608, 8192)` at `split_k` 4 and
 at `split_k` 2, `ProjectionGeometry(8192, 2048)` at `split_k` 2 and -- since 2026-11-13 -- `ProjectionGeometry(5120, 6144)` at `split_k`
 4 and at `split_k` 2, `ProjectionGeometry(16384, 5120)` and `ProjectionGeometry(14336, 5120)` at `split_k` 1 (one K slice per weight
 tile: no cluster reduction).  The records of 2026-11-11 below are of the first three classes, 227 cases at the time.  Forward only: the
@@ -6865,8 +6865,10 @@ entry is an inference step with no backward entry point, so there is no backward
 one result (`out`, bf16); the independent fp64 reference of the E4M3 operands is a separate check under a per-element bound (half a bf16
 unit plus the fp32 accumulation term; the utilities module beside the suite), and operands whose partial sums are exact in fp32 are
 compared byte for byte with the host in `test_fp8_projection_decode.py`.  The kernel is specialised on the row count -- one rendering per
-row count -- so replay and batch invariance have one case per served row count, not a sampled set.  Operands come from a CPU generator,
-so an operand set has the same bytes on every device.
+row count -- so replay and batch invariance have one case per row count 1 .. 32, not a sampled set.  A call of more than 32 rows (a grid of
+32-row token tiles in one further rendering, up to 8,192 rows) has no golden: one case replays such grids and compares every row with its
+bytes in a call of one token tile, at sampled row counts.  Operands come from a CPU generator, so an operand set has the same bytes on
+every device.
 
 | Test method | Level | Parameters and purpose | Cases |
 | --- | --- | --- | ---: |
@@ -7439,7 +7441,7 @@ images per target and flavour.  The PTX text of the two flavours is identical ap
 
 `gemm/frost/swiglu_decode/test_swiglu_fp4_decode_determinism.py` pins `cudnn.SwigluFp4Decode` (the gate / up product of a block-scaled
 FP4 MLP with SiLU(gate) x up and the FP4 re-quantization of the result: FP4 E2M1 weight and activation with E4M3 block scales, two fp32
-scalars, FP4 E2M1 `out` with E4M3 block scales; 1 .. 64 rows, one launch) at its two served geometries, `SwigluGeometry(5120, 17408)`
+scalars, FP4 E2M1 `out` with E4M3 block scales; one launch; the goldens cover 1 .. 64 rows) at its two served geometries, `SwigluGeometry(5120, 17408)`
 and `SwigluGeometry(5120, 128)`.  Forward only: the entry is an inference step with no backward entry point, so there is no backward
 case.  Every comparison is raw bytes over the entry's two results: the packed codes `out`, the live rows' block scales gathered from
 their positions in the 128 x 4 scale layout and -- where one call is compared with itself -- the whole caller-owned scale band, whose
@@ -7448,7 +7450,9 @@ operands is a separate check under a derived bound (an interval of admissible by
 utilities module beside the suite), and operands whose every intermediate is exact are compared byte for byte with a host-built
 expectation in `test_swiglu_fp4_decode.py`.  The kernel has no split and no reduction across rows.  One compiled kernel per token
 tile (8 / 16 / 32 / 64 tokens) serves every row count the tile holds, so replay has one case per token tile and launch arm, and batch
-invariance one case per served row count.  Operands come from a CPU generator, so an operand set has the same bytes on every device;
+invariance one case per row count 1 .. 64.  A call of more than 64 rows (several 64-token tiles, up to 8,192 rows) has no golden: one
+case replays such calls and compares every row with its bytes in a call of one token tile, at sampled row counts.  Operands come from a
+CPU generator, so an operand set has the same bytes on every device;
 the activation set alternates ordinary rows with an all-zero row, a row with one large value per block, a row of tiny values, a
 saturating row and a row with all-zero blocks, so every batch holds rows that take the zero rule and rows that saturate.
 
