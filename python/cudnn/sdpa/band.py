@@ -65,6 +65,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
+from cudnn.frost.tile_dsl.constants import MASK_BOUND_LIMIT
+
 # --- right-bound modes ------------------------------------------------------
 RIGHT_UNBOUNDED = "unbounded"
 RIGHT_CAUSAL = "causal"
@@ -120,7 +122,7 @@ REASON_LEFT_WINDOW = REASON_LEFT[LEFT_WINDOW]
 REASON_ANCHOR_WITHOUT_DIAGONAL = "bottom-right alignment requires a causal upper bound (plain or right-widened)"
 
 # The kernels add every band bound to Int32 token coordinates; a bound at or past this limit can wrap.
-BOUND_LIMIT = 1 << 30
+BOUND_LIMIT = MASK_BOUND_LIMIT
 
 
 def bound_limit_reason(band: "BandFacts") -> Optional[str]:
