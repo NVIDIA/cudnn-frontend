@@ -1451,6 +1451,16 @@ def attn_scale_in_range(value: float) -> bool:
     return math.isfinite(scale) and math.isfinite(ctypes.c_float(scale * _LOG2E_F32).value)
 
 
+_FLT_MIN_NORMAL = 2.0**-126
+
+
+def attn_scale_positive_in_fp32(value: float) -> bool:
+    """Whether a kernel compiled for a positive scale may take ``value``: it must narrow to a normal FP32 number, since
+    zero or a flushed subnormal turns a masked -inf logit into NaN. With log2(e) > 1, ``value * log2(e)`` is then
+    normal too."""
+    return ctypes.c_float(value).value >= _FLT_MIN_NORMAL
+
+
 def _checked_runtime_scalar(value: float, name: str) -> float:
     if name == "attn_scale":
         if not attn_scale_in_range(value):
