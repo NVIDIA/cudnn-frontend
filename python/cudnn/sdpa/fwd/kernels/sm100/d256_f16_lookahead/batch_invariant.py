@@ -68,6 +68,9 @@ def mismatch(facts, knobs):
         if knobs.cga not in (None, 2) or knobs.cluster_reduce:
             return "the batch-invariant lookahead placement runs the CTA pair"
         if knobs.kv_chunk_split:
+            # One chunk has nothing to split and, split, no merged-O slots to fold into: the build would refuse it.
+            if chunk_count(facts) < 2:
+                return "KV_CHUNK_SPLIT needs at least two absolute 512-key chunks"
             if knobs.kv_chunk_split == 2 and not walk_domain(facts, knobs.pack_gqa):
                 return "KV_CHUNK_SPLIT=2 walks consecutive chunks per CTA pair where the one-chunk split overfills a wave of pairs, on a known SM count"
             if not split_domain(facts):

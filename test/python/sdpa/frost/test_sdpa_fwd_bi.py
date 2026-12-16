@@ -1490,8 +1490,12 @@ def test_split_fixup_on_both_sides_of_the_warp_fold(d, chunks):
 @pytest.mark.parametrize("kv", ["bf16", "e4m3", "nvfp4"])
 def test_d256_lookahead_split_matches_the_fused_rows(kv):
     """D256 decode and multi-token decode on the lookahead pair offer its chunk split (one absolute chunk per CTA pair,
-    then the ordered fixup) for half, FP8 and NVFP4 K / V, the decode batch also its walk (consecutive chunks per CTA pair,
-    each stored raw, chunks a row never reaches at the init state), and every plan stores the dense prefill's rows."""
+    then the ordered fixup) for half, FP8 and NVFP4 K / V, and its walk (consecutive chunks per CTA pair, each stored raw,
+    chunks a row never reaches at the init state) exactly where the one-chunk split overfills a wave of pairs on this
+    device or partition; every plan stores the dense prefill's rows."""
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd.kernels.sm100.d256_f16_lookahead import batch_invariant as lookahead
+
     d, dtype = 256, torch.bfloat16
     if kv == "nvfp4":
         reqs = _nvfp4_problem(d, lengths=LENGTHS_D256)
@@ -1517,9 +1521,38 @@ def test_d256_lookahead_split_matches_the_fused_rows(kv):
             for p in run.plans
             if run.g.get_plan_name_at_index(p).startswith(LOOKAHEAD)
         }
-        assert ({1, 2} if label == "decode" else {1}) <= modes, (label, [run.g.get_plan_name_at_index(p) for p in run.plans])
+        facts = run.g._facts_for(ga.analyze)
+        walks = any(lookahead.walk_domain(facts, pack) for pack in (True, False))
+        assert modes - {0} == ({1, 2} if walks else {1}), (label, facts.device_sm_count, [run.g.get_plan_name_at_index(p) for p in run.plans])
         for plan in run.plans:
             _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(256 not in NVFP4_KV_DIMS, reason="the D256 lookahead pair's chunk split: SM100 / SM103")
+@pytest.mark.parametrize("s_kv", [512, 513])
+def test_d256_lookahead_chunk_split_needs_two_chunks(s_kv):
+    """A pinned KV_CHUNK_SPLIT=1 on the lookahead pair builds over two or more absolute 512-key chunks; over one chunk the
+    placement's admission declines it with its own reason (the template would otherwise refuse a split with no slots)."""
+    from cudnn.engines.manifest import family_for
+
+    d, bf16 = 256, cudnn.data_type.BFLOAT16
+    g = _graph(torch.bfloat16)
+    q = g.tensor(dim=[1, H_Q, 1, d], stride=[H_Q * d, d, H_Q * d, 1], data_type=bf16)
+    k, v = (g.tensor(dim=[1, H_KV, s_kv, d], stride=[H_KV * s_kv * d, s_kv * d, d, 1], data_type=bf16) for _ in range(2))
+    o, st = g.sdpa(q=q, k=k, v=v, generate_stats=True, attn_scale=d**-0.5)
+    o.set_output(True).set_dim([1, H_Q, 1, d]).set_stride([H_Q * d, d, H_Q * d, 1])
+    st.set_output(True).set_dim([1, H_Q, 1, 1]).set_stride([H_Q, 1, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
+    g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plan(family_for(g).offered_ids(g)[LOOKAHEAD], {cudnn.knob_type.KV_CHUNK_SPLIT: 1})
+    g.check_support()
+    if s_kv > 512:
+        g.build_plans()
+        return
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="KV_CHUNK_SPLIT needs at least two absolute 512-key chunks"):
+        g.build_plans()
 
 
 @pytest.mark.L0
