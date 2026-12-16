@@ -140,11 +140,41 @@ def _the_operation_is(operation, form=(), unmet=False, gate=None, codes=None):
         providers.factories = registry
 
 
-def _pair(sequences, capacity, stack="fe-cublas", **more):
+def _on_provider_rows(session):
+    """The decode step of ``session`` -- not yet planned -- on provider rows, as ``test_model_samples_prompt.py`` plants it:
+    a plan of the model's table for a stated device whose providers are stand-ins that run the reference's own
+    arithmetic under another type.  Its plan names kernels and a library over copies, with their bands; its bytes are
+    the reference chain's on any host."""
+    from model_samples import blocks
+    from model_samples.providers import factories, torch_ref
+
+    class Step(torch_ref.GdnDecodeStep):
+        pass
+
+    class Multiply(torch_ref.Linear):
+        def __call__(self, qx, weight, site=""):  # the in-projection is handed its call site; a multiply over a copy ignores it
+            return super().__call__(qx, weight)
+
+    class GateUp(torch_ref.GateUp):
+        pass
+
+    stand_ins = {"fe.gdn_decode_fused": Step, "cublas.bf16_dequantized": Multiply, "cublas.bf16_dequantized+torch_ref.silu_mul_quantize": GateUp}
+    model = session.model
+    facts = blocks.DeviceFacts((10, 0), "stated device", 148, 0, 0)
+    options = {"reference_precision": session.reference_precision, "device": "cpu"}
+    session.plan = blocks.plan(
+        model.provider_table, model.regimes, facts, session.sequences, model=model, options=options, factories=dict(factories(), **stand_ins)
+    )
+
+
+def _pair(sequences, capacity, stack="fe-cublas", kernels=False, **more):
     """Two sessions of the tiny model on one load, on the CPU: one feeds its prompt through decode steps of the reference
     stack, the other in prompt passes whose linear-attention layers run on the row of the operation.  A session of the
     reference stack stands in for one of a provider stack: the name of its stack is changed behind the load
-    (``stack``).  -> ``(decode, passes)``, loaded; to be used inside ``_the_operation_is``, whose stand-in the row calls."""
+    (``stack``) -- the name alone, which selects the hook of a held pass; the plan of its decode step stays the
+    reference chains'.  ``kernels``: the decode step of the second session is put on provider rows
+    (``_on_provider_rows``), which is what the byte gate of a comparison reads.  -> ``(decode, passes)``, loaded; to
+    be used inside ``_the_operation_is``, whose stand-in the row calls."""
     from model_samples import Session, TextIO
 
     model = _tiny_model()
@@ -152,6 +182,8 @@ def _pair(sequences, capacity, stack="fe-cublas", **more):
     common = dict(sequences=sequences, stack="reference", device="cpu", capacity=capacity)
     decode = Session(model, text, **common)
     passes = Session(model, text, share=decode, prefill=ROUTE, overrides={BLOCK: KEY}, **common, **more)
+    if kernels:
+        _on_provider_rows(passes)
     decode.plan_table([passes])
     decode.load()
     passes.load()
@@ -511,8 +543,10 @@ def test_the_checks_of_a_pass_with_the_row():
     is gated against decode steps of the reference stack and passes.  Three things follow them: ``blocks of a pass``
     with the block's line and the band's text; ``hand-over`` -- the same prompt as the run feeds it, the row's own
     result going on: the ids behind every part, the logits by the rule of a run's token line, the distance of the
-    recurrent states, printed --; and no kernel line unless asked for.  A session of the reference stack has no
-    kernel row and prints the seven lines alone."""
+    recurrent states, printed --; and no kernel line unless asked for.  With a part of one token the byte lines are
+    gated by the plan of the session's decode step, never by the name of its stack: gated where that step runs
+    reference chains, reported where it is on provider rows.  A session of the reference stack has no kernel row and
+    prints the seven lines alone."""
     from model_samples import tie_out
 
     calls = []
@@ -542,11 +576,25 @@ def test_the_checks_of_a_pass_with_the_row():
         assert "the ids behind 1 of 1 parts equal; " in handed and "recurrent states: rms ratio 0.00e+00 at the worst layer" in handed
         assert "printed and not gated: no band is declared for it (the state a kernel row leaves is judged in the band of its block, above)" in handed
         assert (passes.state.position, decode.state.position, passes.pass_tap) == (0, 0, None), "both sessions reset, the hook taken off"
-        # a prompt in parts, the last of them a decode step of the session's own stack: the byte lines are reported, the row still judged
-        mixed = tie_out.prompt_checks(passes, decode, [[prompt[:127] for prompt in prompts], [prompt[127:] for prompt in prompts]])
+        # a prompt in parts, the last of them a decode step of the session's own.  What gates the byte lines is the plan of that step and
+        # not the name of the stack (``Session.step_kernels``): this session's step runs reference chains, so the lines stay gated
+        in_two = [[prompt[:127] for prompt in prompts], [prompt[127:] for prompt in prompts]]
+        mixed = tie_out.prompt_checks(passes, decode, in_two)
+        verdicts = _verdicts(mixed)
+        assert passes.stack == "fe-cublas" and passes.step_kernels() == []
+        assert mixed.ok and mixed.judged == 7 and [verdicts[name] for name in BYTE_LINES] == ["PASS"] * 5, mixed.text()
+        assert verdicts["blocks of a pass"] == "PASS" and "the ids behind 2 of 2 parts equal; " in _line(mixed, "hand-over")
+        # ... and with that decode step on provider rows the byte lines are reported, the row still judged
+        steps, on_rows = _pair(2, 140, kernels=True)
+        assert len(on_rows.step_kernels()) == 6 and steps.step_kernels() == []
+        mixed = tie_out.prompt_checks(on_rows, steps, in_two)
         verdicts = _verdicts(mixed)
         assert mixed.ok and mixed.judged == 2 and [verdicts[name] for name in BYTE_LINES] == ["REPORTED"] * 5, mixed.text()
+        assert all("(not gated: a part of one token is a decode step on kernels)" in _line(mixed, name) for name in BYTE_LINES)
         assert verdicts["blocks of a pass"] == "PASS" and "the ids behind 2 of 2 parts equal; " in _line(mixed, "hand-over")
+        # ... while a prompt of that session that goes through passes alone is gated: all seven lines, the row judged beside them
+        whole = tie_out.prompt_checks(on_rows, steps, prompts)
+        assert whole.ok and whole.judged == 7 and set(_verdicts(whole).values()) == {"PASS"}, whole.text()
         # the same session as one of the reference stack: no hook, no further line
         passes.stack = "reference"
         plain = tie_out.prompt_checks(passes, decode, prompts)
