@@ -32,21 +32,22 @@ serves"); a run without them stops with an ERROR that names the package.  The de
 needs a GPU of compute capability 10.x or 12.x.
 With --model: pip install -r samples/models/requirements.txt first.  The checkpoint is your own download (nothing is
 fetched); the 27B checkpoint needs 22 GB of disk and, on the stack native, about 28 GiB of free GPU memory on compute
-capability 10.0 and about 32 GiB on the other 10.x classes: a weight its kernels multiply is kept on its stored format,
-without a bf16 copy.  The functional-validation stacks, by --stack alone: fe-entries, about 37 GiB on compute capability
-10.0, about 41 GiB on the other 10.x classes, about 57 GiB elsewhere; fe-cublas, which holds a bf16 copy of every
-weight, about 57 GiB.
+capability 10.0, 10.3 and 10.7: a weight its kernels multiply is kept on its stored format, without a bf16 copy.  The
+functional-validation stacks, by --stack alone: fe-entries, about 37 GiB on compute capability 10.0, 10.3 and 10.7 and
+about 60 GiB on compute capability 12.x; fe-cublas, which holds a bf16 copy of every weight, about 57 GiB (about 60 GiB
+on compute capability 12.x).
 With draft tokens (--draft-tokens N, or --speculative-config JSON for a client's object): one request; its verify step is
 recorded and replayed, the drafter's passes are launched from Python.  With --model it needs a draft vocabulary
 (--draft-vocab FILE):
     python samples/models/run.py --model DIR --draft-tokens 5 --draft-vocab FILE --prompt TEXT
 With the 27B checkpoint, a list of 65,536 ids and the default context length a run asks for about 61 GiB of free GPU
 memory on the stack fe-cublas (about 64 GiB on compute capability 12.x), on the stack fe-entries for about 44 GiB on
-compute capability 10.0, about 48 GiB on the other 10.x classes and about 64 GiB elsewhere, and on the stack native,
-whose library rows need FlashInfer and its kernel-binary package, for about 33 GiB on compute capability 10.0 and about
-37 GiB on the other 10.x classes: the model as a plain run holds it, a state of six tokens per sequence, and the drafter
-with the bf16 copies its reference blocks multiply on.  Only compute capability 10.0 has run with draft tokens: the
-figures of the other classes are the plan's, and no run was made there.
+compute capability 10.0, 10.3 and 10.7 and about 64 GiB on compute capability 12.x, and on the stack native, whose
+library rows need FlashInfer and its kernel-binary package, for about 33 GiB on compute capability 10.0, 10.3 and 10.7:
+the model as a
+plain run holds it, a state of six tokens per sequence, and the drafter with the bf16 copies its reference blocks
+multiply on.  Only compute capability 10.0 has run with draft tokens: the figures of the other classes are the plan's,
+and no run was made there.
 The generated text goes to standard output; every other line of a run goes to standard error.
 The checkpoint, the memory, the checks, a request body field by field, what a run with draft tokens proves per stack,
 the speculative configuration key by key and every flag: samples/models/qwen_dense/README.md
@@ -138,9 +139,10 @@ def _arguments(argv):
         "rows; fe-cublas, cuDNN Frontend's fused step + cuBLAS over bf16 copies + PyTorch; reference, every block in PyTorch, on any CUDA "
         "GPU, nothing checked.  Never chosen by what is installed.  With draft tokens it is the stack of the MODEL's blocks, in the verify "
         "step and in the prompt's decode steps, and it selects the rows of the drafter's own table: on native and fe-entries a block of a "
-        "draft pass that has a kernel of cuDNN Frontend runs on it where the GPU has its row, every other block of the drafter is a "
-        "reference chain, and the printed table says which.  On native a run with draft tokens records its verify step and the decode step "
-        "of its prompt and replays them; the drafter's passes are launched from Python, and the run says so with their count",
+        "draft pass that has a kernel of cuDNN Frontend runs on it where the GPU has its row and the row serves the row counts of the run, "
+        "every other block of the drafter is a reference chain, and the printed table says which.  On native a run with draft tokens records "
+        "its verify step and the decode step of its prompt and replays them; the drafter's passes are launched from Python, and the run says "
+        "so with their count",
     )
     parser.add_argument(
         "--no-capture",
@@ -154,7 +156,7 @@ def _arguments(argv):
         default=[],
         metavar="BLOCK=KEY",
         help="select one declared provider row of a block (an unknown block or key prints the declared ones); with draft tokens a row of a "
-        "block of the model, in both kinds of its steps: the row of a block of the drafter follows the stack and the GPU alone",
+        "block of the model, in both kinds of its steps, or of a block of the drafter (draft.<block>), in its passes",
     )
     parser.add_argument("--reference-precision", default="fp64", choices=("fp64", "ieee-fp32"), help="accumulation of the reference blocks (default fp64)")
     parser.add_argument(
@@ -273,8 +275,6 @@ def _draft_arguments(parser, args) -> None:
         )
     if args.dump_census is not None:
         parser.error("--dump-census: not with draft tokens; a plain run writes the launch records of a decode step")
-    if any(pair.startswith("draft.") for pair in args.provider):
-        parser.error("--provider selects a row of a block of the model; the row of a block of the drafter follows the stack and the GPU, as its table has them")
     if args.check_kernels and args.stack == "reference":
         parser.error("--check-kernels is for a provider stack; --stack reference checks no kernel")
     if args.model is None and args.draft_vocab is not None:

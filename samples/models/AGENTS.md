@@ -313,6 +313,32 @@ does not hold is printed as not known and ignored, so a new name for one of them
       function of the file gets its run there. A refusal, a kernel name and geometry in the file raise nothing
       there: a review holds them.
 
+22. **A prompt pass leaves what its tokens leave as decode steps.** `Session(prefill="prompt-pass")` feeds a prompt in
+    passes -- a chunk of every sequence at once (`QwenDense.prompt_pass`, the calls `wiring.prompt_layer` and
+    `wiring.prompt_pass`, the order as data `PROMPT_LAYER`, `pass_calls`) -- and the decode steps behind it are the session's own,
+    unchanged. A pass is a pass of rule 21: its calls go into the wiring file, its refusals and the state's books
+    into the class.
+    - A pass has a provider table of its own (`PROMPT_PROVIDERS`) and a plan per chunk size; the full chunk's is
+      resolved with the session's, printed under the step's table and counted in the memory sentence. A block of a
+      pass that no kernel serves is a reference chain and its row says `fallback: reference chain`: a kernel row
+      comes with its band, its twin and its line in the checks, never as a silent replacement.
+    - The parts of a prompt are a rule (`loop.prompt_chunks`): whole pages of the attention cache, at most 1,024 rows
+      a pass, a part of one token a decode step. What the rule does not serve is refused by name where the session
+      is built, never fed by another route without a line.
+    - A pass writes what its decode steps write -- states and histories in the slots of the sequences, the cache
+      rows of its positions, the position, the final-norm row of the last token and the chosen ids -- and leaves the
+      cursor of a recorded step alone (rule 20).
+    - The session keeps its prompt, its parts and one row per part (`prompt_record`); its `record` holds the steps
+      behind the prompt. Everything that feeds a run again feeds the prompt by the route, in the recorded parts, and
+      a reader of `record` that assumes it starts at position 0 refuses such a session by name
+      (`tie_out.Stream.of`, `perf.run`). The run's own checks feed both sides by the route, so they hold no pass
+      against decode steps and say so under `tokens`: `tie_out.prompt_checks` does.
+    - Detector: `test/python/misc/test_model_samples_prompt.py` holds a pass against decode steps byte for byte on
+      the reference stack -- around a page border, at the largest pass, in several parts and in two calls, on both
+      cache layouts -- and one wrong loop per line of `tie_out.prompt_checks`; the GPU test holds the same lines on
+      the device, a pass of the sample's stack against decode steps of the reference stack byte for byte, and the
+      checks of a run on the sample's stack.
+
 ## Checks, tests and kernels: lessons
 
 Each item below once let a wrong provider or a wrong text pass every test; the host tests now hold the defect.
@@ -558,6 +584,30 @@ preparation, the per-row 8-bit quantise, the final norm, the head's 4-bit quanti
   what a library launches there. Detector:
   `test_a_drafter_on_chains_alone_owns_what_cublas_launches_for_a_reference_multiply` (`test_model_samples_verify.py`).
 
+## What the drafter's row-scaled kernel rows taught
+
+Four more blocks of a draft pass are entries of the package on compute capability 10.0, the ones that take or form one
+scale per row: the norm pair, the five multiplies in front of the head, the norm + quantise, the gate (the keys `fe.norm_pair_quant_decode`,
+`fe.fp8_projection_decode` in its form `per_channel_row`, `fe.add_norm_quant_decode` in its form `e4m3_row`,
+`fe.attention_gate_row_quant_decode`; `configs.DRAFTER_PROVIDERS`, the bands `norm_row_fp8`, `gate_row_fp8` and
+`bf16_rounding_row`).
+
+- A code is only comparable under its scale. An entry that forms a scale per row and stores codes cannot be judged code by code against a twin's codes: one row maximum that rounds the other way gives another scale and every code of the row moves. Judge the scale against the rule on the row maxima the bracket admits, and the codes under the scale the kernel stored.
+- A kernel that is compiled per row count has another symbol per count, a row-wise kernel another grid: the sites of the first pass carry the facts of both, and the kernel check picks by the rows of the logged call.
+- One row per block, whatever the pass: where the wide pass exceeds a kernel row, put the block on its chain in every pass (`Session._one_row`: the plan of one row per sequence is resolved again with the row of the wide plan). A block that changes its provider between two passes of one step has two bands and two entries in every report.
+- A kernel row names the class it has been run on, not the class its entry would accept.
+- The sentence that names a format in a decline changes when the entry gains a format: search the tests for the old sentence before the run does.
+- A line that says nothing was compared belongs to a check that could compare something. A tap on a plan of reference chains alone is not built, and prints nothing.
+- Two calls of a pass that fail the same way are one sentence of the kernel check: count failures in `Comparison.failures`, sentences in `sentences()`.
+- A stand-in entry for a host test computes the entry's function, with the entry's own argument names: a stand-in that read the geometry by other names than the entry's passed until the adapter was run through it.
+- When a block gains its first kernel row, search every text for the sentence that said it had none: the header of a run, `--help`, the reason a step is not recorded, the rate line, the folder tables (the module table and "What is verified where" among them), the module docstrings, the dated runs of the READMEs, and the two pages outside this folder that describe the sample, `docs/model-samples.mdx` and `samples/README.md`. Detector: `git grep -il <the block's word> -- docs samples llms.txt` lists every file to read. A sentence printed before a plan exists makes no claim about the plan.
+- "Ran" is read from the calls a run's passes made, not from the plan. The session keeps the blocks of the drafter's plan its passes called behind the load (`Session.draft_called`; the warm-up step is not a request's), the last line of a run says "ran" of those alone, and where no pass ran it says what the plan selected. Detector: the host test of the two sentences feeds a prompt of one token and a prompt alone.
+- "Judged" is read from what the checks judged, not from the plan. The tap hands back the blocks it judged (`Checks.drafter_judged`), the last line of a run says "judged" of those alone, and a block the plan serves on a provider with no judged call fails the run where a pass ran it in front of a step the checks held: the body of a pass in front of a prompt step, the whole pass in front of a verify step. A rule that asks for a judged call asks only about what was called. Detector: the host test of a request that ends at its first new token, with the head's quantise on an entry's row.
+- A band's floor follows the scale of what it judges. Rows that each carry a scale are judged row by row (`bf16_rounding_row`): one floor per call judges a small row by its largest neighbour, and a row of zeros passed there.
+- A block on its chain is there for one of two reasons, and the line that reports it says which: the run selected the chain where the table has a kernel row, or the rows of the table that serve the run name no kernel for it.
+- A refusal of a block name lists every table the name could be in: a session with a drafter answers a misspelt name with the blocks of both.
+- The last row count a row claims is run too: one cell of a pass at 1,024 rows, the blocks with a narrower row on their chains.
+
 ## What the speculative step taught
 
 A session that is handed the drafter runs the whole step of speculative decoding (`Session(drafter=)`,
@@ -732,6 +782,25 @@ The 4-bit operand of the output head is a block of the wiring, `output_head.quan
 - An exact cell is stated against the exact quotient with ties to the even code, written out in the test, never against
   a twin's low code: at a tie a bracket holds two codes.
 - A block more in the wiring moves every stack's tables and its count of block calls.
+
+## What the prompt pass taught
+
+A prompt pass feeds a chunk of every sequence at once and is held to the decode steps of its tokens (rule 22).
+
+- Before a pass called a reference chain at more rows than a step does, a probe held that the chain gives a row the
+  bytes it has in a call of its own -- with a control chain that reads the rows beside a row and must come out as
+  differing. A probe without such a control proves nothing when it passes.
+- On the reference stack every partition of a prompt leaves the same bytes, so no byte line can see a chunk border that
+  is off by one: the parts are held against the rule written out a second time, from host integers, on a line of
+  their own.
+- A record that starts behind the prompt changes what every reader of it may assume. Each reader was named and either
+  taught the route or made to refuse it: the checks, the traced pass, the replayed steps of the traced pass -- which
+  ran from position 0 on a zero state until they were fed the prompt too -- and the token stream of the verify check.
+- An allowance for working memory is arithmetic on the terms that were measured, block by block, not a guess: the
+  widest multiply of a pass on reference chains is the MLP's down, whose whole weight is one chunk in fp64, not the
+  gate / up that has the larger result. The GPU test holds the measured peak of the largest pass against it.
+- A pass on reference chains makes the load keep a bf16 copy of every weight it multiplies on. That is the price of
+  the route on a provider stack until its kernel rows land, and the memory sentence counts it.
 
 ## What recording the verify step taught
 
