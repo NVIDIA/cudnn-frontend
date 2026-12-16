@@ -4583,7 +4583,8 @@ def _sm107_bi_decode_specs():
     return (
         EngineSpec(
             _sm107_bi_swap_owner.NAME,
-            replace(sm100_swap, implementation=_sm107_bi_swap_owner.NAME, **rubin),
+            # FP8 K/V at D256 runs the lookahead placement on SM107; this body's converter warps are verified on SM100 only.
+            replace(sm100_swap, implementation=_sm107_bi_swap_owner.NAME, mixed_fp8_kv_d_shapes=frozenset(), kv_descales=frozenset(), **rubin),
             partial(_sm107_bi_swap_owner.lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs),
         ),
         EngineSpec(

@@ -2187,3 +2187,60 @@ def test_bi_d128_decode_over_warp_gathered_pages_leads_swap_ab(device_cc, page):
         for s_kv in (8192, 32768):
             plans = _bi_plans(b=b, h_q=32, h_kv=8, s_kv=s_kv, d_qk=128, d_v=128, page_size=page, causal=False, bottom_right=False, device_cc=device_cc)
             assert plans and plans[0][0] == "sdpa_fwd_sm100_bi_swap", (b, s_kv, plans[:2])
+
+
+def _bi_paged_d256_decode_graph(kv_dtype):
+    """A host graph of one BF16 decode row over 1024 paged keys (page 64) at D256, 8/2 heads, under the BATCH_INVARIANT note;
+    FP8 K/V carry per-tensor descales."""
+    import cudnn
+
+    io, fp32, i32 = cudnn.data_type.BFLOAT16, cudnn.data_type.FLOAT, cudnn.data_type.INT32
+    g = cudnn.pygraph(io_data_type=io, intermediate_data_type=fp32, compute_data_type=fp32)
+    hq, hk, d, page, s_kv = 8, 2, 256, 64, 1024
+    q = g.tensor(dim=(1, hq, 1, d), stride=(hq * d, d, hq * d, 1), data_type=io)
+    k, v = (g.tensor(dim=(s_kv // page, hk, page, d), stride=(hk * page * d, d, hk * d, 1), data_type=kv_dtype) for _ in range(2))
+    kt, vt = (g.tensor(dim=(1, 1, s_kv // page, 1), stride=(s_kv // page, s_kv // page, 1, 1), data_type=i32) for _ in range(2))
+    ql, kl = (g.tensor(dim=(1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=i32) for _ in range(2))
+    descales = {}
+    if kv_dtype not in (io, cudnn.data_type.HALF):
+        descales = {n: g.tensor(dim=(1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=fp32, is_pass_by_value=True) for n in ("descale_k", "descale_v")}
+    o, st = g.sdpa(
+        q=q,
+        k=k,
+        v=v,
+        generate_stats=True,
+        attn_scale=d**-0.5,
+        use_causal_mask_bottom_right=True,
+        use_padding_mask=True,
+        seq_len_q=ql,
+        seq_len_kv=kl,
+        paged_attention_k_table=kt,
+        paged_attention_v_table=vt,
+        paged_attention_max_seq_len_kv=s_kv,
+        **descales,
+    )
+    o.set_output(True).set_dim((1, hq, 1, d)).set_stride((hq * d, d, hq * d, 1)).set_data_type(io)
+    st.set_output(True).set_data_type(fp32)
+    g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    return g
+
+
+@pytest.mark.parametrize("kv", ["FP8_E4M3", "FP8_E5M2"])
+@pytest.mark.parametrize("row,device_cc,admits", [("sdpa_fwd_sm100_bi_swap", (10, 0), True), ("sdpa_fwd_sm107_bi_swap", (10, 7), False)])
+def test_bi_swap_fp8_d256_admission_ignores_the_cga_spelling(row, device_cc, admits, kv, monkeypatch):
+    """The swap-AB decode tile is one CTA, so an omitted TILE_CGA_M and an explicit 1 name the same plan and admission answers
+    both alike, fused, split and walked. SM107 serves FP8 K/V at D256 on its lookahead placement only; its half K/V twin
+    still runs swap-AB."""
+    import cudnn
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd import engines
+
+    monkeypatch.setattr(ga, "_device_cc", lambda: device_cc)
+    spec = next(s for s in engines.ENGINE_SPECS if s.name == row)
+    forms = {"fused": {}, "split": dict(split_kv=2, kv_chunk_split=1), "walk": dict(split_kv=2, kv_chunk_split=2)}
+    for dtype, expected in ((getattr(cudnn.data_type, kv), admits), (cudnn.data_type.BFLOAT16, True)):
+        g = _bi_paged_d256_decode_graph(dtype)
+        for form, kw in forms.items():
+            for cga in (None, 1):
+                _, why = engines.analyze_for(spec, g, SdpaFwdKnobs(tile_m=16, cga=cga, **kw))
+                assert (why is None) == expected, (dtype, form, cga, why)
