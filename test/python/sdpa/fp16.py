@@ -1465,12 +1465,10 @@ def _nonpositive_scale(cfg):
 
 _SM10X = ((10, 0), (10, 3))
 
-# The first backend whose scale-folding engines reject attn_scale <= 0 (NVBug 7197634): NOT_SUPPORTED at build for a
-# constant scale, BAD_PARAM at execute for a runtime one. Below it they compute NaN. None: no released backend has it yet.
-BACKEND_REJECTS_NONPOSITIVE_SCALE = None
-
-
 def _backend_folds_nonpositive_scale():
+    """Below this backend version, its scale-folding engines compute NaN for attn_scale <= 0 instead of rejecting it."""
+    from cudnn.sdpa.graph_analyzer import BACKEND_REJECTS_NONPOSITIVE_SCALE
+
     return BACKEND_REJECTS_NONPOSITIVE_SCALE is None or cudnn.backend_version() < BACKEND_REJECTS_NONPOSITIVE_SCALE
 
 

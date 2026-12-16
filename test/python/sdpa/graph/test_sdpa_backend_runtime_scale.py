@@ -3,19 +3,22 @@
 
 """A backend plan refuses a runtime attn_scale it cannot serve with the ValueError a FROST plan raises for it."""
 
+import ctypes
+
 import pytest
 import torch
 
 import cudnn
+import cudnn.sdpa.graph_analyzer as ga
 from cudnn.engines.engine_ids import is_python_engine
-from sdpa.fp16 import BACKEND_REJECTS_NONPOSITIVE_SCALE
 
 B, H, S, D = 1, 2, 128, 64
-BAD_PARAM = "cudnnBackendExecute failed with message: , and code: CUDNN_STATUS_BAD_PARAM"
+# The text plans.h gives cudnnBackendExecute failing with BAD_PARAM.
+EXECUTE_BAD_PARAM = "execute(handle, plan->get_raw_desc(), variant_pack_descriptor.get_ptr()) failed with message: , and code: CUDNN_STATUS_BAD_PARAM"
 
 
 def _graph():
-    """A causal BF16 forward with a pass-by-value attn_scale, its plans built; the variant pack less the scale."""
+    """A causal BF16 forward with a pass-by-value attn_scale, every plan built; the variant pack less the scale."""
     torch.manual_seed(0)
     q, k, v = (torch.randn(B, H, S, D, device="cuda", dtype=torch.bfloat16) for _ in range(3))
     o = torch.empty_like(q)
@@ -40,37 +43,82 @@ def _run(g, pack, scale, value, index):
     g.execute_plan_at_index({**pack, scale: value}, ws, index=index)
 
 
+class _ExecuteFails:
+    """The lowered graph with every backend execute entry point raising ``message``."""
+
+    def __init__(self, lowered, message):
+        self._lowered, self._message = lowered, message
+
+    def __getattr__(self, name):
+        if name.startswith("_execute"):
+
+            def fail(*args, **kwargs):
+                raise RuntimeError(self._message)
+
+            return fail
+        return getattr(self._lowered, name)
+
+
+def _host(value):
+    return torch.full((1, 1, 1, 1), value, dtype=torch.float32)
+
+
 @pytest.mark.L0
-def test_backend_bad_param_on_a_nonpositive_runtime_scale_is_the_frost_refusal(monkeypatch):
+def test_backend_execute_rejecting_the_runtime_scale_is_the_frost_refusal(monkeypatch):
     g, pack, scale, backend = _graph()
+    index = backend[0]
+    monkeypatch.setattr(g, "_lowered_graph", _ExecuteFails(g._lowered_graph, EXECUTE_BAD_PARAM))
 
-    def bad_param(*args, **kwargs):
-        raise RuntimeError(BAD_PARAM)
+    # Translation is off until the backend version that rejects the scale is known.
+    monkeypatch.setattr(ga, "BACKEND_REJECTS_NONPOSITIVE_SCALE", None)
+    with pytest.raises(RuntimeError, match="BAD_PARAM"):
+        _run(g, pack, scale, _host(-0.125), index)
 
-    monkeypatch.setattr(g, "_execute_backend", bad_param)
+    monkeypatch.setattr(ga, "BACKEND_REJECTS_NONPOSITIVE_SCALE", cudnn.backend_version())
     for value in (-0.125, 0.0):
         with pytest.raises(ValueError, match="needs a positive attn_scale") as caught:
-            _run(g, pack, scale, torch.full((1, 1, 1, 1), value), backend[0])
+            _run(g, pack, scale, _host(value), index)
         assert isinstance(caught.value.__cause__, RuntimeError)
     with pytest.raises(ValueError, match="finite"):
-        _run(g, pack, scale, torch.full((1, 1, 1, 1), float("inf")), backend[0])
-    # A served scale, or a scale the refusal cannot read, keeps the backend's own error.
-    for value in (torch.full((1, 1, 1, 1), 0.125), torch.full((1, 1, 1, 1), -0.125, device="cuda")):
+        _run(g, pack, scale, _host(float("inf")), index)
+
+    # A served scale, or a binding not known to be host FP32 storage, keeps the backend's own error: the frontend
+    # never dereferences an address that may name device memory.
+    host = _host(-0.125)
+    for value in (_host(0.125), _host(-0.125).cuda(), host.data_ptr()):
         with pytest.raises(RuntimeError, match="BAD_PARAM"):
-            _run(g, pack, scale, value, backend[0])
+            _run(g, pack, scale, value, index)
+    assert ctypes.c_float.from_address(host.data_ptr()).value == -0.125
+
+
+@pytest.mark.L0
+def test_other_backend_failures_keep_their_error(monkeypatch):
+    g, pack, scale, backend = _graph()
+    monkeypatch.setattr(ga, "BACKEND_REJECTS_NONPOSITIVE_SCALE", cudnn.backend_version())
+    monkeypatch.setattr(g, "_lowered_graph", _ExecuteFails(g._lowered_graph, "create_variant_pack failed, and code: CUDNN_STATUS_BAD_PARAM"))
+    with pytest.raises(RuntimeError, match="create_variant_pack"):
+        _run(g, pack, scale, _host(-0.125), backend[0])
 
 
 @pytest.mark.L0
 @pytest.mark.skipif(
-    BACKEND_REJECTS_NONPOSITIVE_SCALE is None or cudnn.backend_version() < BACKEND_REJECTS_NONPOSITIVE_SCALE,
-    reason="the backend's scale-folding engines accept attn_scale <= 0 below this version (NVBug 7197634)",
+    ga.BACKEND_REJECTS_NONPOSITIVE_SCALE is None or cudnn.backend_version() < ga.BACKEND_REJECTS_NONPOSITIVE_SCALE,
+    reason="below this backend version the scale-folding engines do not reject attn_scale <= 0",
 )
 @pytest.mark.parametrize("value", [-0.125, 0.0])
 def test_every_backend_plan_serves_or_refuses_a_nonpositive_runtime_scale(value):
     g, pack, scale, backend = _graph()
+    q, k, v, o = pack.values()
+    logits = (q.float() @ k.float().transpose(-1, -2)) * value
+    logits = logits.masked_fill(torch.ones(S, S, dtype=torch.bool, device="cuda").triu(1), float("-inf"))
+    ref = logits.softmax(-1) @ v.float()
     for index in backend:
+        o.fill_(float("nan"))
         try:
-            _run(g, pack, scale, torch.full((1, 1, 1, 1), value), index)
+            _run(g, pack, scale, _host(value), index)
         except ValueError as e:
             assert "needs a positive attn_scale" in str(e), f"plan {index}: {e}"
+            continue
         torch.cuda.synchronize()
+        err = (o.float() - ref).abs().max().item()
+        assert torch.isfinite(o).all() and err <= 0.02 * ref.abs().max().item() + 2e-3, f"plan {index}: max error {err:.3e}"

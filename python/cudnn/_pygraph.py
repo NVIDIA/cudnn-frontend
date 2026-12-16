@@ -2723,28 +2723,6 @@ class pygraph:
                 plan.execute(self, uid_to_data, ctx)
             return
 
-        try:
-            self._execute_backend(
-                tensor_dict, workspace, handle, override_uids, override_shapes, override_strides, tensor_uids, index, context, uid_to_data, ordered, overriding
-            )
-        except RuntimeError as e:
-            # A backend engine that folds attn_scale into the softmax rejects a runtime scale <= 0 at execute (BAD_PARAM);
-            # it refuses with the ValueError a FROST plan raises for the same scale.
-            if "BAD_PARAM" in str(e):
-                from .sdpa.graph_analyzer import backend_scale_refusal
-
-                bound = uid_to_data
-                if ordered:
-                    bound = dict(self._data_bindings)
-                    bound.update(zip(tensor_uids, tensor_dict))
-                refusal = backend_scale_refusal(self, bound)
-                if refusal is not None:
-                    raise refusal from e
-            raise
-
-    def _execute_backend(
-        self, tensor_dict, workspace, handle, override_uids, override_shapes, override_strides, tensor_uids, index, context, uid_to_data, ordered, overriding
-    ):
         if context is not None:
             raise ValueError("the backend's plans take no context (get_context_size() is 0); pass context= only to a python plan that reports one")
         variant_pack = None if ordered or overriding else self._normalize(uid_to_data, workspace)
@@ -2761,28 +2739,36 @@ class pygraph:
                 raise ValueError("The graph has no operand layout for ordered execution")
             if self._unrecorded_scalar_uids:
                 self._reject_unrecorded_scalar_keys(tensor_uids)
-            result = self._lowered_graph._execute_ordered(
-                schema,
-                tensor_dict,
-                tensor_uids,
-                self._data_bindings,
-                workspace,
-                override_uids,
-                override_shapes,
-                override_strides,
-                exec_handle or 0,
-                -1 if cpp_index is None else cpp_index,
-            )
+            try:
+                result = self._lowered_graph._execute_ordered(
+                    schema,
+                    tensor_dict,
+                    tensor_uids,
+                    self._data_bindings,
+                    workspace,
+                    override_uids,
+                    override_shapes,
+                    override_strides,
+                    exec_handle or 0,
+                    -1 if cpp_index is None else cpp_index,
+                )
+            except RuntimeError as e:
+                self._raise_backend_scale_refusal(e, uid_to_data, tensor_dict, tensor_uids)
+                raise
             if result is None:
                 return
             variant_pack = self._finish_ordered(schema, result, workspace, override_uids)
-            self._lowered_graph._execute_ordered_pack(
-                variant_pack.native,
-                variant_pack.workspace,
-                exec_handle or 0,
-                -1 if cpp_index is None else cpp_index,
-                variant_pack.workspace_bytes,
-            )
+            try:
+                self._lowered_graph._execute_ordered_pack(
+                    variant_pack.native,
+                    variant_pack.workspace,
+                    exec_handle or 0,
+                    -1 if cpp_index is None else cpp_index,
+                    variant_pack.workspace_bytes,
+                )
+            except RuntimeError as e:
+                self._raise_backend_scale_refusal(e, uid_to_data, tensor_dict, tensor_uids)
+                raise
             return
 
         # C++ turns a uid map into sorted pointers anyway (graph_interface.h,
@@ -2791,22 +2777,43 @@ class pygraph:
         # dict build here, one map copy in pybind, and one hash lookup per
         # operand there.
         if variant_pack is not None:
-            self._lowered_graph._execute_with_raw_ptrs(
-                variant_pack.address,
-                len(variant_pack),
-                variant_pack.workspace,
-                exec_handle or 0,
-                -1 if cpp_index is None else cpp_index,
-                variant_pack.workspace_bytes,
-            )
+            try:
+                self._lowered_graph._execute_with_raw_ptrs(
+                    variant_pack.address,
+                    len(variant_pack),
+                    variant_pack.workspace,
+                    exec_handle or 0,
+                    -1 if cpp_index is None else cpp_index,
+                    variant_pack.workspace_bytes,
+                )
+            except RuntimeError as e:
+                self._raise_backend_scale_refusal(e, uid_to_data, tensor_dict, tensor_uids)
+                raise
             return
 
         var_pack, _ = self._native_var_pack(uid_to_data, None)
         ws_ptr, ws_bytes = self._workspace_extent(workspace)
-        if cpp_index is not None:
-            self._lowered_graph._execute_plan_at_index(var_pack, ws_ptr, cpp_index, exec_handle, override_uids, override_shapes, override_strides, ws_bytes)
-            return
-        self._lowered_graph._execute(var_pack, ws_ptr, exec_handle, override_uids, override_shapes, override_strides, ws_bytes)
+        try:
+            if cpp_index is not None:
+                self._lowered_graph._execute_plan_at_index(var_pack, ws_ptr, cpp_index, exec_handle, override_uids, override_shapes, override_strides, ws_bytes)
+            else:
+                self._lowered_graph._execute(var_pack, ws_ptr, exec_handle, override_uids, override_shapes, override_strides, ws_bytes)
+        except RuntimeError as e:
+            self._raise_backend_scale_refusal(e, uid_to_data, tensor_dict, tensor_uids)
+            raise
+
+    def _raise_backend_scale_refusal(self, error, uid_to_data, tensor_dict, tensor_uids):
+        """Raise the ValueError a FROST plan raises when ``error`` is the backend rejecting the bound runtime attn_scale
+        at execute; return otherwise, and the caller re-raises ``error``."""
+        from .sdpa.graph_analyzer import backend_scale_refusal
+
+        bound = uid_to_data
+        if bound is None:
+            bound = dict(self._data_bindings)
+            bound.update(zip(tensor_uids, tensor_dict))
+        refusal = backend_scale_refusal(self, bound, error)
+        if refusal is not None:
+            raise refusal from error
 
     def _variant_pack_uids(self) -> Optional[List[int]]:
         """The graph's caller-filled variant_pack, ASCENDING by uid.
