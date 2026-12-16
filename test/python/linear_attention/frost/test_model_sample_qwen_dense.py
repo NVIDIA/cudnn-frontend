@@ -152,15 +152,17 @@ FE_CUBLAS = "by provider: cuDNN FE 1 | fallbacks 9 (cuBLAS over copies 4, PyTorc
 #: quantise (compute capability 10.x) five more blocks are cuDNN Frontend's: four reference chains and one multiply over a copy
 #: fewer are fallbacks
 FE_ENTRIES = "by provider: cuDNN FE 6 | fallbacks 4 (cuBLAS over copies 3, PyTorch chains 1) | PyTorch 2"
-#: the classes the row of the FP8 projection entry names: the classes its form has run on, at both weight shapes and every row count
+#: the classes the row of the FP8 projection entry names: the classes its form has run on, at both weight shapes and every row count.
+#: A list of this module's own, on purpose not read from the row: on a class the row names and this list does not, the cells of
+#: the default runs fail at their by-provider line until they have run there and the class is added here
 IN_PROJECTION_CLASSES = ((10, 0), (10, 3), (10, 7))
 #: on those classes the in-projection is the FP8 projection entry's as well; the out-projection stays a multiply over a copy
-FE_ENTRIES_CC100 = "by provider: cuDNN FE 7 | fallbacks 4 (cuBLAS over copies 3, PyTorch chains 1) | PyTorch 2"
+FE_ENTRIES_IN_PROJECTION = "by provider: cuDNN FE 7 | fallbacks 4 (cuBLAS over copies 3, PyTorch chains 1) | PyTorch 2"
 #: the stack native on compute capability 10.x: the three multiplies and the attention core FlashInfer serves are no fallbacks,
 #: and no lane of this repository runs them
 NATIVE = "by provider: cuDNN FE 6 | FlashInfer 4 | fallbacks 1 (cuBLAS over copies 1) | PyTorch 2 | unverified in CI: 4"
 #: ... and on the classes of the in-projection's row no block of the stack is on a fallback row
-NATIVE_CC100 = "by provider: cuDNN FE 7 | FlashInfer 4 | PyTorch 2 | unverified in CI: 4"
+NATIVE_ALL_KERNELS = "by provider: cuDNN FE 7 | FlashInfer 4 | PyTorch 2 | unverified in CI: 4"
 
 
 def _in_projection_class() -> bool:
@@ -359,7 +361,7 @@ def test_default_run_on_the_fe_entries_stack_passes_its_own_checks_and_its_kerne
         pytest.skip("needs a CUDA GPU")
     gate = torch.cuda.get_device_capability()[0] == 10  # the gate entry and the norm entry serve compute capability 10.x
     projection = _in_projection_class()  # the classes the row of the FP8 projection entry names
-    by_provider = FE_ENTRIES_CC100 if projection else (FE_ENTRIES if gate else FE_CUBLAS)
+    by_provider = FE_ENTRIES_IN_PROJECTION if projection else (FE_ENTRIES if gate else FE_CUBLAS)
     out = _run(None, capsys, ["--stack", "fe-entries"], "fe-entries", by_provider, unobserved=True)
     assert "2 of 64 layers (1 linear-attention + 1 attention)" in out and "stack fe-entries" in out
     assert "cudnn.GdnDecodeFused [PDL True, PDL_RELEASE True]" in out, "the fused step in the form of the stack's row"
@@ -617,12 +619,12 @@ def test_default_run_on_the_native_stack_with_its_library_rows(capsys):
     names the kernel the library launched, at both sequence counts.
     Skipped where the library is absent, and by the sample's own line where a kernel binary is."""
     _needs_the_library()
-    cc100 = _in_projection_class()  # compute capability 10.0, 10.3 and 10.7: the in-projection on its entry, and with it every row of the stack
-    out = _run(None, capsys, [], "native", NATIVE_CC100 if cc100 else NATIVE, unobserved=True)  # no flag: the sample's stack is the default
+    all_kernels = _in_projection_class()  # compute capability 10.0, 10.3 and 10.7: the in-projection on its entry, and with it every row of the stack
+    out = _run(None, capsys, [], "native", NATIVE_ALL_KERNELS if all_kernels else NATIVE, unobserved=True)  # no flag: the sample's stack is the default
     assert (
         "| stack native\n" in out and out.count("[00] planning: first use of FlashInfer ") == 1
     ), "the library's first use is announced once, while the run plans"
-    if cc100:  # every row of the stack is a kernel here: the step is recorded once per sequence count and replayed
+    if all_kernels:  # every row of the stack is a kernel here: the step is recorded once per sequence count and replayed
         recorded = [line for line in out.splitlines() if line.startswith("[00] step recorded: ")]
         assert len(recorded) == 2 and all(
             line.endswith("replayed once per token (--no-capture launches every block from Python)") for line in recorded
@@ -667,7 +669,7 @@ def test_default_run_on_the_native_stack_with_its_library_rows(capsys):
     assert len(down) == 2, "one launch per MLP at both sequence counts, outside any tuning context"
     kept, count = (
         ("projection.fp8.in, projection.fp8.out, mlp.gate_up, mlp.down, output_head", 9)
-        if cc100
+        if all_kernels
         else ("projection.fp8.out, mlp.gate_up, mlp.down, output_head", 7)
     )
     made = [line for line in out.splitlines() if line.startswith("  on demand ")]
@@ -676,12 +678,12 @@ def test_default_run_on_the_native_stack_with_its_library_rows(capsys):
     ), "no bf16 copy of a multiply's weight"
     held = [line for line in out.splitlines() if line.startswith("  stored weights ")]
     assert len(held) == 2 and all(line.startswith(f"  stored weights    {count} of {count} weights") and line.endswith("    PASS") for line in held)
-    if cc100:  # every row of the stack serves this class: no block call of a step is on a fallback row
+    if all_kernels:  # every row of the stack serves this class: no block call of a step is on a fallback row
         counted = "  per step: 20 launches on 12 exact rows, checked one by one in the wiring order; the launches of 0 fallback calls "
         assert sum(line.startswith(counted) for line in out.splitlines()) == 2, "the count of a step under the kernel table, at both sequence counts"
     observed = [line for line in out.splitlines() if line.startswith("  kernels  ")]
     if len(observed) == 2 and all(line.endswith("    PASS") for line in observed):  # the kernels of the traced steps were observed
-        if cc100:  # ... and the replayed steps of the traced pass against them
+        if all_kernels:  # ... and the replayed steps of the traced pass against them
             again = [line for line in out.splitlines() if line.strip().startswith("the recorded step: 2 replayed steps launch the ")]
             assert len(again) == 2 and all(line.endswith("position updates    PASS") for line in again), again
         launched = [line.strip().split(": ", 1)[0] for line in out.splitlines() if "; the library launched " in line]
