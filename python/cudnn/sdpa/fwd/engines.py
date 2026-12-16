@@ -4119,8 +4119,10 @@ def _sm100_d256_specs():
         kv_mask=False,
         batch_invariant=True,
         dynamic_scale=False,  # batch-invariant rows keep a build-time attn_scale
-        # FP8 K/V widened exactly in the load warp, with per-tensor descales (descale_v multiplies O before its rounding).
+        # FP8 and NVFP4 K/V widened exactly in the load and store warps, with per-tensor descales (descale_v multiplies O
+        # before its rounding).
         mixed_fp8_kv_d_shapes=frozenset({(256, 256)}),
+        nvfp4_kv_d_shapes=frozenset({(256, 256)}),
         kv_descales=frozenset({"tensor"}),
     )
     return (
