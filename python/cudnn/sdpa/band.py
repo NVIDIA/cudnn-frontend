@@ -65,8 +65,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
-from cudnn.frost.tile_dsl.constants import MASK_BOUND_LIMIT
-
 # --- right-bound modes ------------------------------------------------------
 RIGHT_UNBOUNDED = "unbounded"
 RIGHT_CAUSAL = "causal"
@@ -121,15 +119,15 @@ REASON_LEFT = {mode: feature_reason(label) for mode, label in LABEL_LEFT.items()
 REASON_LEFT_WINDOW = REASON_LEFT[LEFT_WINDOW]
 REASON_ANCHOR_WITHOUT_DIAGONAL = "bottom-right alignment requires a causal upper bound (plain or right-widened)"
 
-# The kernels add every band bound to Int32 token coordinates; a bound at or past this limit can wrap.
-BOUND_LIMIT = MASK_BOUND_LIMIT
-
 
 def bound_limit_reason(band: "BandFacts") -> Optional[str]:
-    """The decline for a band bound the kernels' Int32 band arithmetic cannot hold, or None."""
-    if band.right_bound is not None and band.right_bound >= BOUND_LIMIT:
+    """The decline for a band bound the kernels' Int32 band arithmetic cannot hold (``MASK_BOUND_LIMIT``), or None."""
+    # Imported here: loading this module must not load the tile_dsl package (core/test_import_boundaries.py).
+    from cudnn.frost.tile_dsl.constants import MASK_BOUND_LIMIT
+
+    if band.right_bound is not None and band.right_bound >= MASK_BOUND_LIMIT:
         return f"diagonal_band_right_bound ({band.right_bound}) must be < 2**30"
-    if band.left_window is not None and band.left_window >= BOUND_LIMIT:
+    if band.left_window is not None and band.left_window >= MASK_BOUND_LIMIT:
         return f"diagonal_band_left_bound ({band.left_window + 1}) must be <= 2**30"
     return None
 

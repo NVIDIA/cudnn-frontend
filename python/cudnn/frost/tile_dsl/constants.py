@@ -9,7 +9,7 @@ MASK_CAUSAL = 1 << 1
 MASK_SWA = 1 << 2
 
 # The kernels add every band bound to Int32 token coordinates; a bound at or past this limit can wrap. The graph
-# analyzer's band admission (cudnn.sdpa.band.BOUND_LIMIT) reads it from here.
+# analyzer's band admission (cudnn.sdpa.band.bound_limit_reason) reads it from here.
 MASK_BOUND_LIMIT = 1 << 30
 
 SCHED_NATURAL = 0
