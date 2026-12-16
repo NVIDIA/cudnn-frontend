@@ -7087,7 +7087,8 @@ one of `6451c9d94a2d4210/`.  Functional runs, nothing timed; one in-process pyte
 executions and the reference).  The 6 records were inspected and copied: the runtime block is the part's; shapes and dtypes; the
 operand hashes and the result hashes equal those of the cc 10.0 files of `c84dd9abaee769b4/` and of the cc 10.7 files of
 `1876a517df93de39/` in 6 of 6 files -- at these two classes the kernel writes the same bytes on the three classes, at all three
-token tiles.  Not run on cc 10.3 on this runtime: the first three classes (their cc 10.3 set is the one of `6451c9d94a2d4210/`),
+token tiles.  On the tree that carries the 6 files: `CUDNN_DETERMINISM_GOLDENS=$PWD/determinism_goldens pytest <suite> <two>` -> 150
+passed, 0 skipped (the 6 `test_golden` cases compare).  Not run on cc 10.3 on this runtime: the first three classes (their cc 10.3 set is the one of `6451c9d94a2d4210/`),
 the per-channel-row classes of these geometries, `ProjectionGeometry(5120, 6144)`, the DSL's CUDA 12.9 compiler flavor.
 
 ### Add + RMSNorm + quantize decode step: replay, batch invariance and goldens per numerical path and residual mode

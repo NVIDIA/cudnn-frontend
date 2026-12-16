@@ -438,7 +438,7 @@ The scale the kernel reads is the fp32 product of the operand's static scale and
 on the host once per layer. The row claims compute capability 10.0, 10.3 and 10.7 and 1 to 32 rows -- the classes its form
 has run on, a limit that is kept as it is until the row is run on another class. On 10.0 it has run at 1, 4, 9, 16, 17
 and 32 rows (the run table below); on 10.3 and 10.7 the entry ran in the row's form at every row count from 1 to 32 and both
-weight shapes, and on 10.7 this sample at 1 and 4 sequences ("What ran on compute capability 10.7" below). On every other
+weight shapes, and this sample at 1 and 4 sequences ("What ran on compute capability 10.3 and 10.7" below). On every other
 class and from 33 rows the block stays on its multiply over a copy
 (`fallback: bf16 copy of 8-bit weights`), as it does for a checkpoint of the family whose layer widths give other
 weight shapes, and with a weight merged at one scale per row (`merge_rule="own_scale"` of a session) the plan declines
@@ -446,14 +446,15 @@ the row by name: the entry reads one scale per weight. The 8-bit out-projection 
 library multiply serves it. In a step of several tokens per sequence the out-projection of a
 linear-attention layer is this entry's as well, on rows of its own (the section "The verify step").
 
-**What ran on compute capability 10.7** (2026-12-15; a VR200-class part with 212 SMs, an aarch64 host; PyTorch 2.14.0,
-CuTe DSL 4.8.0 compiling with CUDA 13.4; correctness only, nothing timed). First the entry alone, in the form of this
+**What ran on compute capability 10.3 and 10.7** (2026-12-15; a GB300 with 152 SMs and a VR200-class part with 212 SMs,
+aarch64 hosts; PyTorch 2.14.0, CuTe DSL 4.8.0 compiling with CUDA 13.4; correctness only, nothing timed). The same on
+each of the two. First the entry alone, in the form of this
 row, at both weight shapes and every row count from 1 to 32: every launch inside the entry's bound against its fp64
 reference, three launches of a call the same bytes, the bytes of the entry's own pick, and a row alone the bytes it
 has in a batch; then the entry's own suites at the two weight shapes (274 cases), with a golden set recorded on that
 part whose hashes are those of the set of compute capability 10.0. Then this sample, at 1 and 4 sequences: the
 default run and `--stack fe-entries` end in `[00] PASS` with the in-projection on its entry -- inside its band, equal
-between one sequence alone and the sequence among 4 (a gate on this class), the kernel check on the entry's symbol and
+between one sequence alone and the sequence among 4 (a gate on these classes), the kernel check on the entry's symbol and
 launch shape at both call sites -- and on the stack `native` no block is on a fallback row, so the step is recorded
 and replayed there as on 10.0. The 27B checkpoint ran on the stack `native` as well: the plan asked for about
 28.2 GiB, the recorded step held 484 launches on exact rows, `[00] PASS`.
@@ -945,7 +946,7 @@ accumulation precision has. The stack has not run on another GPU class.
 
 | you need | |
 |---|---|
-| GPU | compute capability 10.x or 12.x **and**, for the 27B checkpoint, about 28 GiB of free memory on the sample's stack `native` on compute capability 10.0, 10.3 and 10.7; on the functional-validation stack `fe-cublas`, about 57 GiB (about 60 GiB on compute capability 12.x, where the first launch of the fused step takes about 3 GiB more): in practice a data-center Blackwell GPU. A 32 GB card prints the memory sentence and exits 0. The checkpoint has run on compute capability 10.0 and 10.7 on the stack `native`, and on 10.0 and 10.3 on the stack `fe-cublas` |
+| GPU | compute capability 10.x or 12.x **and**, for the 27B checkpoint, about 28 GiB of free memory on the sample's stack `native` on compute capability 10.0, 10.3 and 10.7; on the functional-validation stack `fe-cublas`, about 57 GiB (about 60 GiB on compute capability 12.x, where the first launch of the fused step takes about 3 GiB more): in practice a data-center Blackwell GPU. A 32 GB card prints the memory sentence and exits 0. The checkpoint has run on compute capability 10.0, 10.3 and 10.7 on the stack `native`, and on 10.0 and 10.3 on the stack `fe-cublas` |
 | disk | 22 GB for the checkpoint |
 | packages | `pip install -r samples/models/requirements.txt`; on compute capability 10.x also the two packages of the sample's stack ("The rows a library serves") |
 | time | on the stack `fe-cublas`, launched from Python: about two and a half minutes for the default prompt with 256 new tokens (the seconds are below) |
@@ -2372,25 +2373,27 @@ validated on compute capability 10.0 and 12.0 (`docs/operations/linear_attention
 | compute capability | what has run on it: the seeded run on the stack `fe-cublas`, the default run until the stack `native` became it, unless a stack is named |
 |---|---|
 | 10.0 (data-center Blackwell, for example a GB200) | `[00] PASS`, verified at 1 and 4 sequences; batch invariance of the fused step gated and equal; the checkpoint run of the section above. With `--check-kernels`: `[00] PASS` at 1 and 4 sequences, the only class the kernel check has run on. The stacks `native` and `fe-entries`: `[00] PASS` at 1 and 4 sequences and with the checkpoint, batch invariance of the fused step, of the gate entry, of the norm entry, of the projection entry and of the fused gate / up entry gated and equal. The default run -- the stack `native`, its step recorded and replayed -- `[00] PASS` at 1 and 4 sequences and with the checkpoint (2026-11-24) |
-| 10.3 (for example a GB300) | `[00] PASS`, verified at 1 and 4 sequences; batch invariance of the fused step gated and equal; a checkpoint run before the one of the section above. The default run, on the stack `native`, has not run on this class |
+| 10.3 (for example a GB300) | `[00] PASS`, verified at 1 and 4 sequences; batch invariance of the fused step gated and equal; a checkpoint run before the one of the section above. The stacks `native` and `fe-entries` (2026-12-15, with the in-projection on its entry): `[00] PASS` at 1 and 4 sequences, batch invariance of the projection entry gated and equal and printed for every other block, every block equal. The default run -- the stack `native`, its step recorded and replayed -- `[00] PASS` at 1 and 4 sequences and with the checkpoint |
 | 10.7 (a VR200-class part) | `[00] PASS`; batch invariance of the fused step is printed on this class (`REPORTED`), not gated: every block was equal in the runs so far. The stacks `native` and `fe-entries` (2026-12-15, with the in-projection on its entry): `[00] PASS` at 1 and 4 sequences, batch invariance of the projection entry gated and equal and printed for every other block, every block equal. The default run -- the stack `native`, its step recorded and replayed -- `[00] PASS` at 1 and 4 sequences and with the checkpoint |
 | 12.0 (for example an RTX 5090) | `[00] PASS`, verified at 1 and 4 sequences; batch invariance of the fused step gated and equal. The checkpoint does not fit a 32 GB card: on one, the sample printed the memory sentence (about 59.7 GiB needed) and exited 0. The default run, on the stack `native`, has not run on this class |
 | any other | `[00] SKIP`, by design. `--stack reference` runs the reduced model there on PyTorch alone, with the whole report, and ends in `[00] RAN reference stack (no provider checked)`: nothing is verified (seen on compute capability 8.0) |
 
 A class the current checks have not run on is uncovered, not passing. That holds for the stacks `native` and
-`fe-entries` on every class but 10.0 and 10.7: the gate entry, the norm entry, the projection entry, the fused gate / up entry
+`fe-entries` on every class but 10.0, 10.3 and 10.7: the gate entry, the norm entry, the projection entry, the fused gate / up entry
 and the attention preparation entry inside this sample, the fused step in its wait + release form, and the kernel
-patterns of the check have run on 10.0 and, in the runs of 2026-12-15 of the row above, on 10.7, where the batch
-invariance of every entry but the projection entry is printed and not gated. The norm entry admits every compute
+patterns of the check have run on 10.0 and, in the runs of 2026-12-15 of the rows above, on 10.3 and 10.7, where the batch
+invariance of every entry but the projection entry is printed and not gated. What ran on 10.3 and 10.7 is this sample --
+its bands, its kernel check, its batch-invariance lines --, not the suites of every entry it calls. The norm entry admits every compute
 capability 10.x; its own page lists 10.3 and 10.7 as not run on a device. So does the page of the fused gate / up
 entry, whose rows here claim every 10.x class as the entry does: on 10.3 and 10.7 the rows, the weight in the kernel's
-row order and the memory sentence of that plan are unverified. The row of the attention preparation entry claims every
+row order and the memory sentence of that plan are held by this sample's runs alone. The row of the attention preparation entry claims every
 10.x class in the same way, and its entry's page lists 10.3 and 10.7 as not run on a device: there the row, the paged
-cache of its plan and the reads of the attention core on that cache are unverified. The rows of the projection entry for
-the
-out-projection of a verify step claim 10.3 and 10.7 as well, in the split of their rows there, and are as unverified: the entry's page lists that weight shape as not run on those classes. The four rows a library serves claim
-every 10.x class too and have run on 10.0 alone: on 10.3 and 10.7 the rows are unrun, and which kernel the library picks there for either multiply or for the attention core has not been seen. So has the build of the entries' kernels while
-a run is
+cache of its plan and the reads of the attention core on that cache are held by this sample's runs alone. The rows of the
+projection entry for the out-projection of a verify step claim 10.3 and 10.7 as well, in the split of their rows there, and
+are unverified: the entry's page lists that weight shape as not run on those classes. The four rows a library serves claim
+every 10.x class too: beyond 10.0 they have run on 10.3 and 10.7 alone, in the same runs, where the kernel check names the
+kernel the library launched for either multiply and for the attention core; on another 10.x class the rows are unrun. Not
+seen so far is the build of the entries' kernels while a run is
 planned: what a plan prints on a GPU for which the installed CuTe DSL cannot build (a `SKIP` in the entry's own words) is
 held by a host test over a stand-in entry and was seen on a real GPU only with the entry's own toolchain question made to
 decline, not on such an installation.
