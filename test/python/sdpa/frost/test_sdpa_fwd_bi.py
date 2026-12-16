@@ -38,7 +38,7 @@ THD_SPLIT_LABELS = {"THD-Q paged decode", "THD-Q paged multi-token decode"} if T
 HAS_SPLIT = _SM in (90, 100, 103, 107)
 # Head dims whose paged decode is also checked across every plan and batch composition: the quadrant placement's D64 and
 # the swap-AB placement's own width.
-DECODE_PLAN_DIMS = {100: (64, 256), 103: (64, 256)}.get(_SM, ())
+DECODE_PLAN_DIMS = {100: (64, 256), 103: (64, 256), 107: (64, 256)}.get(_SM, ())
 # The SM100 / SM103 class's quadrant placement (D64 decode-shaped units of at most 32 live rows).
 # The class's decode placements on the SM100 / SM103 and SM107 rows.
 QUAD = f"{BI}_quad"
@@ -1373,12 +1373,13 @@ def test_note_declines_what_the_class_does_not_serve(case):
 @pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103, 107), reason="the SM100 class's split launch, also behind the SM107 class")
 @pytest.mark.parametrize("batch", [1000, 1024])
-def test_explicit_chunk_split_respects_the_launch_grid(batch):
+@pytest.mark.parametrize("engine, d", [(BI, 128), (QUAD, 64)], ids=["single-q", "quad"])
+def test_explicit_chunk_split_respects_the_launch_grid(batch, engine, d):
     """KV_CHUNK_SPLIT=1 alone (no SPLIT_KV) is checked at the chunk count it launches: a natural-order paged decode over
     65 chunks fits gridDim.z at batch 1000 (65,000 planes) and is declined at batch 1024 (66,560)."""
     from cudnn.engines.manifest import family_for
 
-    d, page, pages = 128, 64, 520
+    page, pages = 64, 520
     g = _graph(torch.bfloat16)
     q = g.tensor(dim=[batch, H_Q, 1, d], stride=[H_Q * d, d, H_Q * d, 1], data_type=cudnn.data_type.BFLOAT16)
     k, v = (g.tensor(dim=[4, H_KV, page, d], stride=[H_KV * page * d, page * d, d, 1], data_type=cudnn.data_type.BFLOAT16) for _ in range(2))
@@ -1403,7 +1404,7 @@ def test_explicit_chunk_split_respects_the_launch_grid(batch):
     g.validate()
     g.build_operation_graph()
     knobs = {cudnn.knob_type.KV_CHUNK_SPLIT: 1, cudnn.knob_type.SCHED_POLICY: 0}
-    engine = family_for(g).offered_ids(g)[BI]
+    engine = family_for(g).offered_ids(g)[engine]
     # A pinned record is admitted when its plan builds.
     g.create_execution_plan(engine, knobs)
     g.check_support()
