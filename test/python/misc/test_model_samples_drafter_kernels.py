@@ -12,7 +12,8 @@ table is an entry's.
   two answers are held to one another, every block makes its first launch at both row counts before the first step, and
   a call of a pass is served by the plan of its rows.
 * The checks: the blocks of the passes that a provider serves are judged against the drafter's own plan on the reference
-  stack, on a line of their own; a stand-in that writes one code or one scale wrong fails that line.
+  stack, on a line of their own; a stand-in that writes one code or one scale wrong fails that line.  A request that
+  ends at its first new token ran the head of no pass, and its checks ask for no judged call of the head's blocks.
 * The kernel check: the body of the first pass of a step has two row counts -- one row per sequence behind the prompt,
   the rows of a verify step behind one -- and a traced call is held to the entry's facts at the rows it logged.
 
@@ -149,6 +150,35 @@ def _entry(calls, defect=""):
             return codes, scales
 
     return RowQuantize
+
+
+def _head_entry(calls):
+    """A stand-in for ``cudnn.RowQuantizeFp4Decode`` on the CPU, at any width: the constructor and the stated facts of the
+    stand-in above, under the 4-bit kernel's name, and its launches written into ``calls`` under ``"head launch"``.  A
+    call runs the kernel's rule in fp32 -- per block of sixteen elements the scale ``e4m3(scale * (largest * fp32(1 / 6)))``,
+    the codes under the reciprocal of that scale, the sign kept on a zero -- into the outputs it is handed: the packed
+    codes of the rows, and their block-scale bytes at their places of the 128 x 4 layout."""
+    from model_samples.weights import BLOCK, _e2m1, _e4m3, _e4m3_values, tile_scale_index
+
+    class RowQuantizeFp4(_entry(calls)):
+        def kernel_symbols_for(self, rows):
+            return (_symbol(self.built).replace("row_quantize_fp8", "row_quantize_fp4"),)
+
+        def __call__(self, x, scale, codes=None, scales=None):
+            calls.append(("head launch", dict(x=x, scale=scale, codes=codes, scales=scales)))
+            if x.dtype != torch.bfloat16 or tuple(x.shape[1:]) != (self.built["width"],) or scale.dtype != torch.float32 or scale.numel() != 1:
+                raise ValueError(f"x must be bf16 [rows, {self.built['width']}] and scale one fp32 element")
+            blocks = x.float().unflatten(-1, (-1, BLOCK))
+            stored = _e4m3(scale * (blocks.abs().amax(-1) * torch.tensor(0x3E2AAAAB, dtype=torch.int32).view(torch.float32)))
+            value = _e4m3_values(stored)
+            live = value != 0
+            encode = torch.where(live, 1.0 / (torch.where(live, value, torch.ones_like(value)) * (1.0 / scale)), torch.zeros_like(value))
+            nibbles = _e2m1(blocks * encode.unsqueeze(-1), signed_zero=True).flatten(-2)
+            codes[: x.shape[0]] = nibbles[..., 0::2] | (nibbles[..., 1::2] << 4)
+            scales.view(torch.uint8).view(-1)[tile_scale_index(x.shape[0], stored.shape[-1], "cpu")] = stored
+            return codes, scales
+
+    return RowQuantizeFp4
 
 
 def test_the_per_row_quantise_entrys_adapter_over_a_stand_in_entry(monkeypatch):
@@ -451,6 +481,64 @@ def test_a_drafter_on_chains_alone_has_no_line_of_its_own_in_the_checks(monkeypa
     checks = tie_out.run_checks(session, prompt_tokens=4)
     assert checks.ok, checks.text()
     assert not any("the drafter's passes" in line for line in checks.lines) and len([line for line in checks.lines if line.startswith("  blocks  ")]) == 2
+
+
+def test_the_checks_of_a_request_that_ends_at_its_first_new_token_ask_no_call_of_the_head(monkeypatch):
+    """The checks of a run ask for a judged call of every block of the drafter's plan that a provider serves -- of the blocks
+    a pass ran in front of a step they held.  The body of a pass runs in front of every prompt step but the first and in
+    front of every verify step, its head in front of a verify step alone.  A drafter with one block of the body and the
+    head's quantise on entries' rows (stand-ins), in a session on the CPU.  A request that ends at its first new token
+    ran the body over its prompt and the head of no pass: its checks judge the body's block, ask nothing about the
+    head's, and hold.  The checks of a run that made steps judge both.  With the passes run untapped the first fail by
+    the body's block alone and the second by both: the rule is not relaxed for a block a pass ran."""
+    import cudnn
+
+    from model_samples import tie_out
+
+    calls, both = [], ("draft.activation_quantize", "draft.head.quantize")
+    monkeypatch.setattr(cudnn, "RowQuantizeFp4Decode", _head_entry(calls), raising=False)
+    _, session, prompts, stream = _session(monkeypatch, calls, entries=both)
+    assert [name for name, row in session.draft_plan.rows.items() if row.band != "same"] == list(both)
+    assert session.draft_plan.rows["draft.head.quantize"].band == "row_quantize_fp4"
+    of_the_passes = "  blocks            the drafter's passes: "
+    inside = "provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS"
+    unjudged = "was judged against its reference block, and the drafter's plan serves"
+
+    def checked(whole):
+        """One request on the session -- to its first new token, or a whole run -- and its checks: what they say of the passes."""
+        session.reset(fresh=True)
+        del calls[:]
+        if whole:
+            _loop(session, prompts, stream)
+        else:
+            session.read(session.prefill(prompts))
+        steps, launched = session.record.count, [what for what, _ in calls]  # of the request alone: the checks replay it behind this line
+        checks = tie_out.run_checks(session, prompt_tokens=4)
+        return checks, steps, launched, [line[len(of_the_passes) :] for line in checks.lines if line.startswith(of_the_passes)]
+
+    # the request ends at its first new token: three passes over the prompt, each a body, and no head
+    ended, steps, launched, said = checked(whole=False)
+    assert steps == 0 and launched == ["launch"] * 3, "no step behind the prompt, and no launch of the head's entry"
+    assert ended.ok and ended.drafter_judged == both[:1] and said == [f"1 of 1 {inside}"], ended.text()
+    assert not any(line.endswith("    FAIL") for line in ended.lines), ended.text()
+    # a run that made steps behind its prompt: every pass in front of a verify step has a head, and both blocks are judged
+    run, steps, launched, said = checked(whole=True)
+    assert steps > 0 and "head launch" in launched
+    assert run.ok and run.drafter_judged == both and said == [f"2 of 2 {inside}"], run.text()
+
+    # the passes run untapped: a block a pass ran in front of a held step is owed a judged call, and no other block is
+    class Untapped(tie_out.BlockTap):
+        def __call__(self, name, layer, block, operands):
+            if self.plan is session.draft_plan:
+                return block(*operands)
+            return super().__call__(name, layer, block, operands)
+
+    monkeypatch.setattr(tie_out, "BlockTap", Untapped)
+    ended, _, _, said = checked(whole=False)
+    assert not ended.ok and ended.drafter_judged == (), ended.text()
+    assert said[1:] == [f"no call of draft.activation_quantize {unjudged} it on a provider    FAIL"], ended.text()
+    run, _, _, said = checked(whole=True)
+    assert not run.ok and said[1:] == [f"no call of {', '.join(both)} {unjudged} them on a provider    FAIL"], run.text()
 
 
 def test_the_drafters_cache_is_a_pool_of_pages_where_a_block_of_its_plans_asks_for_one(monkeypatch):

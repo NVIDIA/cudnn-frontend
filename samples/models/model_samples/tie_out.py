@@ -1478,12 +1478,19 @@ def run_checks(
         blocks_ok, judged, lines = blocks_ok and held, judged + count, lines + block_lines
     # what the drafter's plan serves on a provider, against what a call of was judged: the two are read apart, from the plan
     # and from the tap, so that a pass that ran untapped fails here and no line of a run says its blocks were compared.  A
-    # pass runs in front of every prompt step but the first and in front of every verify step: where the check held no such
-    # step there was nothing to judge, which the line above reports
+    # block is owed a judged call where a pass ran it in front of a step the check held: the body of a pass runs in front of
+    # every prompt step but the first and in front of every verify step, its head in front of a verify step alone -- a
+    # request that ended at its first new token ran the head of no pass.  Where the check held no such step there was
+    # nothing to judge, which the line above reports
     drafter_judged = draft_tap.judged() if draft_tap is not None else ()
     on_providers = [name for name, row in session.draft_plan.rows.items() if row.band != "same"] if session.drafter is not None else []
-    unjudged = [name for name in on_providers if name not in drafter_judged]
-    if unjudged and (judged_prompt > 1 or steps > 0):
+    owed = []  # the blocks of a pass, in its wiring order: all of them behind a verify step, the body's behind prompt steps alone
+    if on_providers and (judged_prompt > 1 or steps > 0):
+        owed = [block for block, _ in session.drafter.wiring()]
+        if not steps:
+            owed = owed[: session.drafter.body_calls()]
+    unjudged = [name for name in on_providers if name in owed and name not in drafter_judged]
+    if unjudged:
         lines.append(
             f"  blocks            the drafter's passes: no call of {', '.join(unjudged)} was judged against its reference block, and the drafter's plan "
             f"serves {'it' if len(unjudged) == 1 else 'them'} on a provider    FAIL"
