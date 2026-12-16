@@ -6,10 +6,10 @@ union walk for key-outer gather tiles.
 
 One planner CTA per (window, KV head) holds its 16 groups' union schedules in shared memory and applies the rule:
 
-* A union block is a candidate of its group when at most 2 of the group's tokens selected it and it lies before the
+* A union block is a candidate of its group when at most 3 of the group's tokens selected it and it lies before the
   own block of the group's first token, so all its keys are visible to every token of the group, and that token sees
-  at least 48 blocks (position 6144): below that a group's union is a large part of what it can see, and the union
-  walk is the cheaper schedule.
+  at least 24 blocks (position 3072): below that a group's union is a large part of what it can see, and the union
+  walk is the cheaper schedule. The planner counts a block's tokens per group in 2 bits, so the limit is at most 3.
 * In a segment of at least 8 windows every candidate is diverted: a gather tile takes up to 8 pairs of its block from
   any window of the chunk, so a pair costs a fraction of a union step. In a shorter segment the window counts, per
   candidate block, the groups where it is a candidate (``users``) and their tokens that selected it (``n``), and
@@ -43,11 +43,11 @@ from cutlass.experimental import primitives as prims
 from .common import _TILE, _TOKENS, _WINDOW_GROUPS, _WINDOW_TOKENS
 from .schedule import _COUNT_WORD, _MASK_BITS, _MEMBERS, _SLOTS
 
-_MAX_USERS = 2
+_MAX_USERS = 3
 
 
 # A group's blocks are candidates only once its first token sees this many blocks (module docstring).
-_MIN_BOUND = 48
+_MIN_BOUND = 24
 
 
 _MIN_DIVERTED = 2

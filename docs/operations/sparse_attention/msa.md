@@ -75,9 +75,9 @@ KV head `r` serves query heads `r * G` to `(r + 1) * G - 1`, with
 Attention walks each group of 8 consecutive tokens over the union of the blocks
 they selected, so a block that several of them share loads once. When
 neighbouring tokens barely share their selections, that union grows to many
-blocks per group; a block that at most 2 of a group's tokens selected is then
-computed key-outer instead (for tokens that see at least 48 blocks, positions
-6144 and up; in a segment of at most 896 query tokens, only when many groups of
+blocks per group; a block that at most 3 of a group's tokens selected is then
+computed key-outer instead (for tokens that see at least 24 blocks, positions
+3072 and up; in a segment of at most 896 query tokens, only when many groups of
 its 128-token window selected it): one tile per block and up to 8 of the
 (token, block) pairs that selected it, each pair's partial result (its
 output as 8-bit values with a BF16 step per 32 columns, and its sum of
@@ -89,7 +89,7 @@ token's bits can depend on the other tokens of its 128-token window.
 Attention scratch: about 24 KB per 128 tokens (and per segment) and KV head for
 the schedule, and the partial-result pool, which serves the windows in chunks:
 about 4.4 MB per KV head for each window of a chunk, at most one window per 9
-query tokens and at most 1 GiB. A pack of at most 6144 keys or of fewer than 9
+query tokens and at most 1 GiB. A pack of at most 3072 keys or of fewer than 9
 query tokens needs no pool. The key-outer pass is one cooperative launch with a
 thread block on every SM the device reports, so it cannot run in a context
 limited to fewer SMs (a green context).

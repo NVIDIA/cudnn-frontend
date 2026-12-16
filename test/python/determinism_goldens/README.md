@@ -4,6 +4,32 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### MiniMax Sparse Attention forward, 8-bit partials and routing (2026-12-16)
+
+Four arithmetic changes on the key-outer path: a diverted pair's partial result is stored as 8-bit values with a BF16
+step per 32 columns (it was BF16); the merge's rank update is an explicit `fma.rn.f32`, so its bytes no longer depend
+on which product the compiler contracts; a segment of at least 8 windows (897 query tokens) diverts every candidate
+block, while a window keeps its diversions only when they move at least 128 pairs; and a block is a candidate when at
+most 3 of its group's tokens selected it (was 2), from the 24th block on (was the 48th). The gather's issue warpgroup
+now takes back its registers only after the epilogue holds its own (an intermittent hang). The gather's QK and PV issue
+from separate warps, the merge streams partial results through bulk-copy rings and the index phase unrolls its loops;
+none of these changes arithmetic. The attention reference check follows cuDNN's attention tests: `out` within
+`atol = rtol = 2e-2` of the FP32 reference on N(0, 1) operands, `lse` within 1e-3, dead rows exactly zero.
+
+Only the diverted golden changes (its `out` and `lse`): re-recorded on B200 and B300. The other three goldens
+re-record byte-identical. Every diverted case of `test_msa_sparse_attention.py` passes the reference check above.
+
+| Check | Cases | Coverage |
+| --- | ---: | --- |
+| Golden, diverted | 1 | As in the 2026-12-10 section; the long document now diverts every candidate block (packed segment) |
+| Routing oracle | 2 new | A block one token of its window selected stays in the union of a 7-window segment and is diverted in an 8-window one; a window with fewer than 128 diverted pairs keeps them |
+
+| Selection | cc 10.0 (B200) | cc 10.3 (B300) |
+| --- | --- | --- |
+| The strict goldens check (MSA cases) | **4 passed** | **4 passed** |
+| The MSA tests plus `core/test_import_boundaries.py` and `core/frost/test_frost_kernel_name_prefix.py` (L0), DSL 4.8.1 cu13 | **218 passed** | **218 passed** |
+| The same tests (L1), DSL 4.8.1 cu13 | **33 passed** | **33 passed** |
+
 ### MiniMax Sparse Attention forward, robustness fixes (2026-12-10)
 
 The attention's block table and block list changed form, the gather epilogue releases a tile buffer after its pool

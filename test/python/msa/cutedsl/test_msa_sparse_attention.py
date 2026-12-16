@@ -143,8 +143,8 @@ def test_many_chunks_match_reference(monkeypatch):
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "layout",
-    [dict(docs=[2000, 2000, 2000]), dict(cp_docs=[[32768, [[32760, 32768]]]])],
-    ids=["at_most_6144_keys", "fewer_than_9_queries"],
+    [dict(docs=[1000, 1000, 1000]), dict(cp_docs=[[32768, [[32760, 32768]]]])],
+    ids=["at_most_3072_keys", "fewer_than_9_queries"],
 )
 def test_packs_that_cannot_divert_allocate_no_pool(layout):
     """Such a pack allocates the schedule's scratch only (under 5 MB here), not the partial-result pool (about 18 MB

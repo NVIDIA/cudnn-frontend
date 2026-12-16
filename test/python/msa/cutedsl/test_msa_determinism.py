@@ -123,9 +123,9 @@ class _TopK:
 OPS = [pytest.param(_Attention, id="attention-fprop"), pytest.param(_Indexer, id="indexer-fprop"), pytest.param(_TopK, id="top_k-fprop")]
 
 # Selections that neighbouring tokens barely share: the attention moves most of these blocks from its query-outer walk
-# to key-outer gather tiles and merges their partial results (from position 6144 on). Each such case asserts through
+# to key-outer gather tiles and merges their partial results (from position 3072 on). Each such case asserts through
 # the routing oracle that it diverts. Document 1 of DIVERTED_DOCS is the long one; the CP document's last fragment
-# starts past position 6144.
+# starts past position 3072.
 DIVERTED = dict(pattern="random")
 DIVERTED_DOCS = [700, 11000, 129, 3000]
 DIVERTED_CP_DOCS = [[12000, [[1, 130], [6000, 6001], [9000, 12000]]]]
