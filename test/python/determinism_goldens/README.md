@@ -8559,6 +8559,63 @@ Known gaps, stated rather than tolerated:
 - These layouts have no golden records; their bits depend on the plan, and
   for D576 on the SM count.
 
+#### H96 and H128 single-launch forward on SM107 (2026-12-16)
+
+Tested `f341a33e7` on SM107 (208 SMs), driver 620.70.10 (API 13050),
+PyTorch 2.14.0a0+b2c75dd062.nv26.09, CUDA 13.4, cuDNN 9.26, CuTe DSL 4.8.0
+and TVM FFI 0.1.14. Run from `test/python` with the checkout on `PYTHONPATH`.
+
+```sh
+export CUDNN_TEST_NO_ISOLATION=1 CUBLAS_WORKSPACE_CONFIG=:4096:8 OMP_NUM_THREADS=4
+dsa=deepseek_sparse_attention/cutedsl
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  python -m pytest "$dsa/test_DSA_determinism.py" -m L0 -v -rs --disable-warnings
+python -m pytest "$dsa/test_DSA_sparse_attention_forward.py" "$dsa/test_DSA_sparse_attention_backward.py" \
+  -m 'L0 or L1' -k 'd576_refill or h96_index_refill or singleton_output or head128_long_prefix' -v -rs --disable-warnings
+```
+
+The strict L0 run collected 123 cases. **73 passed, 50 skipped, 0 failed**
+in 39.78 s. SM107 uses shard storage, so 45 SM100/SM103 conflict-rank
+cases skipped. The five existing backward skips cover H128 D512 BF16
+batch invariance and H64 Q129/Q257 and H128 Q74/Q75 query boundaries.
+H96 and H128 passed FP16 and BF16 forward replay, reference and batch
+checks at D512 and D576, including all eight indexer prefix cases.
+
+The four BF16 golden records for `6a1e57dc6b07e546` passed replay and
+independent reference checks before recording in a separate directory.
+Every input and output hash matched the B200 and B300 records listed
+below. A separate strict run verified all four records.
+
+The second run passed 11 cases in 19.50 s. Only the SM100/SM103 H96
+two-CTA backward index refill skipped. H64, H96 and H128 passed both
+single-query output cache orders. All six long-prefix cases matched
+H96 to the first 96 H128 heads byte for byte. At 215 queries and Top-K
+512, H96 and H128 D576 each matched cold launches across 3,000 warm and
+3,000 poisoned launches. The two-CTA control reproduced 200/200 times.
+
+A separate diagnostic used the suite's `sequences`, `pack`, `run` and
+`piece` helpers for the five skipped BF16 D512 shapes plus H96/H128
+D576 Top-K 64 in FP16 and BF16. All nine shapes passed the reference
+and four fixed-layout replays. The first 17 queries ran alone, packed
+with the remaining queries in each order and duplicated, with only
+the target's upstream gradient active. Forward, dQ and dSink bytes
+agreed throughout. The maximum number of differing dKV bytes for
+the first sequence across those packings was as follows.
+
+| Shape | Total queries | Differing dKV bytes |
+| --- | --- | ---: |
+| H96 D576 BF16 | 20 | 2 |
+| H96 D576 FP16 | 20 | 21 |
+| H128 D576 BF16 and FP16 | 20 | 0 |
+| H128 D512 BF16 | 20 | 0 |
+| H128 D512 BF16 | 74 and 75 | 11 |
+| H64 D512 BF16 | 129 and 257 | 2 |
+
+The H96 D576 differences appeared when reversing the two sequences.
+The L0 batch check for this shape compares dKV to the numerical
+reference and checks the invariant outputs byte for byte. All existing
+skips remain in place.
+
 #### H96 and H128 single-launch forward on SM100 (2026-12-16)
 
 Tested `64541b0c2` on NVIDIA B200 (SM100, 148 SMs), driver 620.70.10
