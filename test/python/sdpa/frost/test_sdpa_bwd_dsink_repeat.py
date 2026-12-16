@@ -135,7 +135,10 @@ class _Case:
 @pytest.mark.parametrize("kind", ["dense", "thd"])
 def test_frost_dsink_repeats_and_matches_fp64(kind, d):
     case = _Case(kind, d, torch.bfloat16)
-    g, p, vp = case.graph()
+    try:
+        g, p, vp = case.graph()
+    except cudnn.cudnnGraphNotSupportedError:
+        pytest.skip(f"no deterministic sink backward plan on SM{_SM} for {kind} D{d}")
     plans = []
     for i in range(len(g.plans)):
         if not is_python_engine(g.plans[i].engine_id):
@@ -229,7 +232,10 @@ def test_pass_rows_decline_heads_past_grid_y(monkeypatch):
 def test_composite_refuses_bad_sink_binding_before_writing(bad):
     """The pass's binding is checked against the whole caller workspace before the row's chain writes a gradient."""
     case = _Case("dense", 128, torch.bfloat16)
-    g, p, vp = case.graph()
+    try:
+        g, p, vp = case.graph()
+    except cudnn.cudnnGraphNotSupportedError:
+        pytest.skip(f"no deterministic sink backward plan on SM{_SM}")
     frost = [i for i in range(len(g.plans)) if is_python_engine(g.plans[i].engine_id)]
     plans = []
     for i in frost:
