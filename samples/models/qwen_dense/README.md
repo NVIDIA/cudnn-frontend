@@ -1849,8 +1849,10 @@ above, by the driver of those runs. In `fe-entries`, the attention core, the att
 layers' out-projection and the MLP's down multiply, which `native` runs on the library's kernels. A recorded verify
 step: only the plain decode step is recorded and replayed. A verify step of more than eight tokens per sequence, of more than 16 sequences, or of more than 4 at six tokens
 and more: declined by name. The verify step
-has run on compute capability 10.0 only; every other class is uncovered, not passing -- the rows of the
-out-projection on compute capability 10.3 and 10.7 among them.
+has run on compute capability 10.0 and, in the GPU cells of this repository's tests (2026-12-15: steps of 6, 12 and
+24 rows on the stack `fe-entries`), on 10.3 and 10.7; every other class is uncovered, not passing. On 10.3 and 10.7
+the batch-invariance check does not gate the rows of the out-projection, and the entry's page lists their weight
+shape as unverified there.
 
 ## Speculative decoding
 
