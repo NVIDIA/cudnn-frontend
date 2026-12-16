@@ -4,7 +4,7 @@
 
 import pytest
 import torch
-from test_causal_conv1d_packed import reference
+from test_causal_conv1d_packed import _dsl, reference
 
 
 @pytest.mark.L0
@@ -12,6 +12,7 @@ from test_causal_conv1d_packed import reference
 @pytest.mark.parametrize("silu", [False, True])
 @pytest.mark.parametrize("with_history", [False, True])
 def test_decode_graph_replays_packed_boundaries(dtype, silu, with_history):
+    _dsl()
     from functools import partial
     from cudnn.ops import causal_conv1d as _causal_conv1d
 
