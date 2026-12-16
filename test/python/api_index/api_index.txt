@@ -1654,15 +1654,7 @@ cudnn.ops.LmHeadLogprobPlan.get_workspace_size
 cudnn.ops.SimplifiedSparseAttentionMetadata
 cudnn.ops.SimplifiedSparseAttentionMetadata.all_query_rows_valid
 cudnn.ops.SimplifiedSparseAttentionMetadata.fuse_boundary_ops
-cudnn.ops.accept_batch_invariant_recurrent_kda_tokens
 cudnn.ops.b2b_causal_conv1d
-cudnn.ops.batch_invariant_gated_delta_net_forward
-cudnn.ops.batch_invariant_moe_bf16_forward
-cudnn.ops.batch_invariant_moe_fp4_forward
-cudnn.ops.batch_invariant_moe_fp8_per_tensor_forward
-cudnn.ops.batch_invariant_recurrent_kda_extend_forward
-cudnn.ops.batch_invariant_recurrent_kda_forward
-cudnn.ops.batch_invariant_recurrent_kda_verify_forward
 cudnn.ops.block_sparse_attention_backward
 cudnn.ops.block_sparse_attention_backward_jax
 cudnn.ops.block_sparse_attention_backward_metadata
@@ -1717,6 +1709,7 @@ cudnn.ops.dsa_sparse_forward
 cudnn.ops.dsa_sparse_workspace_size
 cudnn.ops.fft_causal_conv1d
 cudnn.ops.gated_delta_net_backward_jax
+cudnn.ops.gated_delta_net_forward
 cudnn.ops.gated_delta_net_forward_jax
 cudnn.ops.gated_delta_net_summary_backward_jax
 cudnn.ops.gated_delta_net_summary_forward_jax
@@ -1745,10 +1738,15 @@ cudnn.ops.hstu_lmsd_backward
 cudnn.ops.hstu_lmsd_backward_jax
 cudnn.ops.hstu_lmsd_forward
 cudnn.ops.hstu_lmsd_forward_jax
+cudnn.ops.kimi_delta_attention_accept_tokens
 cudnn.ops.kimi_delta_attention_backward_jax
+cudnn.ops.kimi_delta_attention_extend_forward
+cudnn.ops.kimi_delta_attention_forward
 cudnn.ops.kimi_delta_attention_forward_jax
+cudnn.ops.kimi_delta_attention_reset_state
 cudnn.ops.kimi_delta_attention_summary_backward_jax
 cudnn.ops.kimi_delta_attention_summary_forward_jax
+cudnn.ops.kimi_delta_attention_verify_forward
 cudnn.ops.kpage_prepare_layout
 cudnn.ops.layer_norm_forward_jax
 cudnn.ops.lm_head_logprob_backward_jax
@@ -1773,6 +1771,8 @@ cudnn.ops.mhc.pre_mix_backward_jax
 cudnn.ops.mhc.pre_mix_forward
 cudnn.ops.mhc.pre_mix_forward_jax
 cudnn.ops.mhc.workspace_size
+cudnn.ops.moe_forward
+cudnn.ops.moe_prepare_weights
 cudnn.ops.mxfp4_quantize_forward
 cudnn.ops.mxfp8_quantize_forward
 cudnn.ops.nsa
@@ -1788,7 +1788,6 @@ cudnn.ops.nvfp4_block_scale_quantize_forward
 cudnn.ops.nvfp4_qdq_forward
 cudnn.ops.nvfp4_qdq_grouped_forward
 cudnn.ops.nvfp4_quantize_forward
-cudnn.ops.prepare_batch_invariant_moe_weights
 cudnn.ops.prepare_mok_training
 cudnn.ops.qsa_backward
 cudnn.ops.qsa_forward
@@ -1800,7 +1799,6 @@ cudnn.ops.qsa_select_forward
 cudnn.ops.quantize_mok_weights
 cudnn.ops.ragged_grouped_gemm_backward
 cudnn.ops.ragged_grouped_gemm_forward
-cudnn.ops.reset_batch_invariant_recurrent_kda_state
 cudnn.ops.rms_norm_forward_jax
 cudnn.ops.sdpa_backward_jax
 cudnn.ops.sdpa_forward_jax

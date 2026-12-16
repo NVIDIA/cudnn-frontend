@@ -4,7 +4,7 @@
 #
 # Adapted from FlashInfer's flashinfer/batch_invariant/gdn/spec.py (2cc98cb7b792).
 
-"""The GDN class ``gdn.bf16.c64`` behind :func:`cudnn.ops.batch_invariant_gated_delta_net_forward`: its constants,
+"""The GDN class ``gdn.bf16.c64`` behind :func:`cudnn.ops.gated_delta_net_forward`: its constants,
 the chunk arithmetic of a call and the fingerprint.
 
 The class's term is the non-CP SM100 / SM103 / SM107 chunked GDN prefill (the chunk-64 CuTe-DSL kernel of
