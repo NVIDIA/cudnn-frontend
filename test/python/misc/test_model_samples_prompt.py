@@ -306,6 +306,79 @@ def test_the_chunks_of_a_prompt():
     assert loop.PREFILL_ROUTES == ("decode-step", ROUTE) and loop.PROMPT_PASS == ROUTE
 
 
+# ---------------------------------------------------------------------- the step's kernel rows as rows of a pass
+@pytest.mark.L0
+def test_the_kernel_rows_of_a_step_as_rows_of_a_pass():
+    """How a kernel row of a pass is written from the decode step's table (``configs._step_rows``): the step's row in
+    every field but the ones a pass states for itself -- compute capability 10.0 alone, every pass, no record and no
+    batch-invariance gate of the step -- and no fallback row of the step.  Every row keeps its own range of rows: the
+    rows of the gate / up entry stay one per token tile, a part is the row's of its tile, and behind the last tile, on
+    another GPU class and in the two reference stacks it is the chain's.  A last row count other than the step's is
+    asked for by name and refused where a block has several kernel rows, as is a row left without a row count."""
+    from model_samples.blocks import DeviceFacts, select_row
+    from model_samples.qwen_dense import QwenDense, configs
+
+    step, most = configs.PROVIDERS, configs.PASS_ROWS
+    head = dict(first=1, tokens=(1, None))  # the head of a pass is called on one row per sequence
+    asked = {
+        "add_norm_quantize": dict(last=most),
+        "projection.fp8.in": {},
+        "projection.fp8.out": dict(keep=lambda row: row.key == "flashinfer.bmm_fp8"),
+        "mlp.gate_up": {},
+        "mlp.down": {},
+        "output_head.quantize": dict(head, sequences=(1, 1)),
+        "output_head": head,
+    }
+    for block, how in asked.items():
+        rows = configs._step_rows(block, **how)
+        kernels = [row for row in step[block] if not row.fallback and how.get("keep", lambda row: True)(row)]
+        assert rows and len(rows) == len(kernels), block
+        for row, of_step in zip(rows, kernels):
+            # the step's row in key, stack, band, form, call sites and widths, and in whether a test of this repository runs it
+            stated = {name: getattr(of_step, name) for name in ("classes", "sequences", "tokens", "rows", "serves", "measured", "batch_invariant")}
+            assert dataclasses.replace(row, **stated) == of_step, block
+            assert (row.classes, row.sequences, row.tokens) == (("cc10.0",), how.get("sequences", (1, None)), how.get("tokens", (2, None))), block
+            assert (row.measured, row.batch_invariant, row.fallback) == ((), (), ""), block
+            assert row.rows == (max(how.get("first", 2), of_step.rows[0]), min(how.get("last") or of_step.rows[1] or most, most)), block
+            assert row.serves.startswith(f"rows {row.rows[0]:,}-{row.rows[1]:,}"), block
+
+    # one kernel row and a last row count of its own: every row count of a pass
+    (norm,) = configs._step_rows("add_norm_quantize", last=most)
+    assert norm.rows == (2, most) and norm.serves == f"rows 2-{most:,}" and norm.sites == configs.NORM_FORMS
+    assert norm.serves_run(1, most) and norm.serves_run(4, most // 4) and not norm.serves_run(1, most + 1)
+    # one row per token tile, each in its own range: no row count is two rows'
+    tiles = configs._step_rows("mlp.gate_up")
+    assert [(row.rows, dict(row.form)["TOKEN_TILE"]) for row in tiles] == [((max(2, low), high), tile) for low, high, tile in configs.GATE_UP_TILES]
+    assert all(row.rows[1] + 1 == behind.rows[0] for row, behind in zip(tiles, tiles[1:]))
+    widest = tiles[-1].rows[1]
+    assert [row.serves for row in tiles] == [f"rows {row.rows[0]}-{row.rows[1]} of 2-{widest}" for row in tiles]
+    # one sequence alone: the row says so, and holds no other count
+    (quantise,) = configs._step_rows("output_head.quantize", **asked["output_head.quantize"])
+    assert quantise.rows == step["output_head.quantize"][0].rows and quantise.serves.endswith(", sequences 1")
+    assert quantise.serves_run(1, 1) and not quantise.serves_run(2, 1)
+
+    # the rows above the block's chain, as a table of a pass holds them: which row a part is
+    passes = QwenDense().pass_model()
+    chain = configs.PROMPT_PROVIDERS["mlp.gate_up"][-1]
+
+    def selected(tokens, sequences=1, stack="native", cc=(10, 0)):
+        return select_row("mlp.gate_up", [*tiles, chain], DeviceFacts(cc), sequences, tokens, stack, None, passes)
+
+    for stack in configs.CHECKED_STACKS:
+        assert [selected(tokens, stack=stack) for row in tiles for tokens in row.rows] == [row for row in tiles for _ in row.rows], stack
+    assert selected(widest // 4, sequences=4) is tiles[-1], "the rows of a pass are its sequences x its tokens per sequence"
+    assert selected(widest + 1) is chain and selected(most) is chain
+    assert all(selected(8, stack=stack) is chain for stack in configs.BOTH)
+    assert all(selected(8, cc=cc) is chain for cc in ((10, 3), (10, 7), (12, 0), (8, 0)))
+
+    with pytest.raises(ValueError, match=r"mlp\.gate_up.*one kernel row"):
+        configs._step_rows("mlp.gate_up", last=most)
+    with pytest.raises(ValueError, match=r"add_norm_quantize.*one kernel row"):
+        configs._step_rows("add_norm_quantize", last=most, keep=lambda row: False)
+    with pytest.raises(ValueError, match=r"mlp\.gate_up.*without a row count"):
+        configs._step_rows("mlp.gate_up", first=tiles[0].rows[1] + 1)
+
+
 # ---------------------------------------------------------------------- the plan of a pass
 @pytest.mark.L0
 def test_the_prompt_plan_its_table_and_its_keys():
