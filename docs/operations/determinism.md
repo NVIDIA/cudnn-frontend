@@ -54,6 +54,8 @@ quantize decode step, also under `cudnn.attention_gate.frost`) and
 `cudnn.norm.frost`) is a direct-call step entry of the same kind.
 `NormPairQuantDecode` (the norm pair + quantize decode step, also under
 `cudnn.norm.frost`) is a direct-call step entry of the same kind.
+`GatedNormQuantPrefill` (the gated RMSNorm + quantize prefill step, also under
+`cudnn.norm.frost`) is a direct-call step entry of the same kind.
 `SwigluFp4Decode` (the FP4 gate / up product with SwiGLU for decode rows, also
 under `cudnn.gemm`) is a direct-call step entry of the same kind.
 `AttentionPrepareDecode` (the attention preparation decode step, also under
@@ -154,6 +156,7 @@ arbitrary user callbacks.
 | `Fp8ProjectionDecode` with `scale_form="per_channel_row"` (the same projection with one scale per weight row and one per activation row) | fprop (inference step) | FP8 E4M3 in, one FP32 scale per weight row and one per activation row; BF16 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `AddNormQuantDecode` (add + RMSNorm + quantize decode step) | fprop (inference step) | BF16 in; BF16, FP8 E4M3 (a static scale, or one scale per row) or NVFP4 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `NormPairQuantDecode` (two RMSNorms + per-row FP8 quantization of both halves for decode rows) | fprop (inference step) | BF16 in; FP8 E4M3 codes with one FP32 scale per row out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
+| `GatedNormQuantPrefill` (gated RMSNorm per head of 128 + static FP8 quantization for prompt rows) | fprop (inference step) | BF16 in; FP8 E4M3 codes under one static FP32 scale, optionally the BF16 output; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `SwigluFp4Decode` (block-scaled FP4 gate / up product with SwiGLU for decode rows) | fprop (inference step) | FP4 E2M1 in / out with E4M3 block scales; FP32 accumulate; BF16 intermediate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `AttentionPrepareDecode` (attention preparation decode step) | fprop (inference step) | BF16 in and out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `RowQuantizeFp4Decode` (4-bit block-scaled quantization of decode rows) | fprop (inference step) | BF16 in; FP4 E2M1 codes with E4M3 block scales out | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
@@ -908,6 +911,35 @@ for replay, batch-invariance, and stress-test results.
   part's approximate reciprocal square root: equal bytes across GPU
   architectures are not claimed, and a golden recorded on one runtime does
   not qualify another. No backward entry point exists.
+- Gated RMSNorm + quantize prefill step (`GatedNormQuantPrefill`): no
+  determinism switch and no numerics knob. A head's sum of squares is one
+  fixed tree of 128 leaves inside the row's thread block (explicitly rounded
+  squares, a balanced tree over a thread's eight elements, a butterfly over
+  the sixteen lanes of the head); every step behind it is one fixed chain
+  (the mean and `eps` in one fused step, the approximate reciprocal root,
+  three multiplications, the gate's approximate exponential and correctly
+  rounded division, one rounding to bf16, one correctly rounded reciprocal of
+  the static scale, one multiplication and one nearest-even conversion per
+  element); and nothing of another head or row enters a head's lanes. So an
+  element's bytes are a function of its head's values of `o`, its own `z` and
+  weight, `eps` and the scale: by construction a row alone writes the bytes it
+  writes inside a call of up to 16384 rows, at any position and among any
+  neighbours, and the row stride of `o` / `z` and the output set (`bf16`)
+  write the same codes. The bytes are those of the fused decode step
+  (`GdnDecodeFused`) on the same operands, which the suite compares on the
+  device. SM100 is verified on cc 10.0 (148 SMs) with the committed goldens
+  of that one runtime, under the CUDA 13 compiler flavour of CuTe DSL 4.8.0.
+  cc 10.3 and cc 10.7 have not been run, so SM103 and SM107 are unverified:
+  the entry admits compute capability 10.x, the kernel's rendering is checked
+  for the `sm_100a`, `sm_103a` and `sm_107a` targets, and cc 10.7 needs the
+  DSL's CUDA 13 compiler flavour. SM90 and SM120 are declined by type. The
+  status covers finite values: a head of `o` that holds a NaN or an infinity
+  is outside the arithmetic (NaN outputs, or a NaN at the infinity and signed
+  zeros beside it) and leaves every other head and row as it is. The bytes
+  follow the part's approximate reciprocal square
+  root and approximate exponential: equal bytes across GPU architectures are
+  not claimed, and a golden recorded on one runtime does not qualify another.
+  No backward entry point exists.
 - SwiGLU FP4 gate / up product for decode rows (`SwigluFp4Decode`): no
   determinism switch and no numerics knob. The kernel has no split and no
   reduction across rows: an output element is one fp32 chain in ascending K,
