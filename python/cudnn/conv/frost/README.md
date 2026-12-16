@@ -37,6 +37,10 @@ optional default ReLU. Auxiliary operands have the same dtype as the image.
 Observable intermediates, other operation orders, activation attributes and
 mixed precision decline.
 
+Direct and vectorized-direct recipes skip weights at out-of-image taps, so a
+NaN or Inf weight can leave padded-edge outputs finite where other recipes
+and the reference produce NaN. Finite inputs are unaffected.
+
 The size envelope is N=1..8, H/W=4..16, Ci=64..512, Co=4..160, square 1x1 or
 3x3 filters, equal spatial strides of 1 or 2, dilation one and symmetric
 pre/post padding of 0 or 1 per axis. Vector kernels additionally require input

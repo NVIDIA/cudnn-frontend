@@ -17,6 +17,7 @@ from small_dense_test_utils import (
     SPLIT16_LOAD1,
     SPLIT8_LOAD2,
     POINTWISE_ROWS16_LOAD4,
+    POINTWISE_ROWS4_LOAD8,
 )
 
 
@@ -138,3 +139,47 @@ def test_auxiliary_nonfinite(monkeypatch, cudnn_handle, small_dense_runtime, con
 @pytest.mark.parametrize("config", [DIRECT_ROWS16_BLOCK64, SPLIT16_LOAD1], ids=config_id)
 def test_unequal_spatial_padding(monkeypatch, cudnn_handle, small_dense_runtime, config):
     run_case(monkeypatch, cudnn_handle, config, DTYPES[0], r=3, pad=(0, 1))
+
+
+@pytest.mark.parametrize(
+    "config,ci",
+    [
+        pytest.param(
+            config,
+            ci,
+            marks=(pytest.mark.L0 if (config in MODULE_CONFIGS and ci == 64) or (config, ci) == (DIRECT_ROWS16_BLOCK64, 65) else pytest.mark.L1),
+        )
+        for config in ADMITTED_CONFIGS
+        for ci in ((64, 65) if config in (DIRECT_ROWS16_BLOCK64, DIRECT_ROWS32_BLOCK128, DIRECT_ROWS32_BLOCK32) else (64,))
+    ],
+    ids=lambda value: config_id(value) if not isinstance(value, int) else str(value),
+)
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_padded_nonfinite_weights(monkeypatch, cudnn_handle, small_dense_runtime, config, ci, dtype):
+    require_config(config)
+    # Pointwise supports only 1x1 without padding; it is a nonfinite control.
+    pointwise = config in (POINTWISE_ROWS16_LOAD4, POINTWISE_ROWS4_LOAD8)
+    direct = config in (DIRECT_ROWS16_BLOCK64, DIRECT_ROWS32_BLOCK128, DIRECT_ROWS32_BLOCK32, VECTORIZED_ROWS32_LOAD8)
+    graph = build_small_dense(
+        monkeypatch, handle=cudnn_handle, config=config, dtype=dtype, n=1, ci=ci, co=24, h=7, w=7, r=1 if pointwise else 3, pad=0 if pointwise else 1
+    )
+    pack, _ = bindings(graph, pattern="zeros")
+    weight = next(value for tensor, value in pack.items() if tensor.name == "weight")
+    actual = list(pack.values())[-1]
+    scratch = workspace(graph)
+    # Odd channels exercise both scalar halves of a packed reduction step.
+    for channel in ((0, 1) if ci % 2 else (0,)):
+        for special in (1.0, float("nan"), float("inf"), -float("inf")):
+            weight.zero_()
+            weight[0, channel, 0, 0] = special
+            expected = reference(graph, pack)
+            # Zero times a nonfinite weight is NaN even at a padded input tap.
+            assert torch.isnan(expected).sum().item() == (0 if special == 1.0 else 49)
+            documented = expected.clone()
+            if direct:
+                # Only the top row and left column skip this top-left weight.
+                documented[0, 0, 0, :] = 0
+                documented[0, 0, :, 0] = 0
+            actual.fill_(-123)
+            graph.execute(pack, scratch, handle=cudnn_handle)
+            torch.testing.assert_close(actual.cpu().float(), documented, atol=0, rtol=0, equal_nan=True)
