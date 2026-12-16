@@ -363,9 +363,12 @@ does not hold is printed as not known and ignored, so a new name for one of them
       the rows of a pass, or adds a buffer or an index sized by them, keeps both forms at level L0: on the host the
       one direct cell of the largest pass against its decode steps -- the only cell that sees an error both sizes
       share above 1,024 rows -- and the comparison of two sizes at four sequences; on a GPU the comparison of two
-      sizes at one sequence. A block of a pass on a kernel turns the byte lines of both forms to `REPORTED` until
-      its band is on its own line and the ids behind the prompt are gated on a line apart from their logits --
-      never a wider tolerance.
+      sizes at one sequence. A block of a pass on a kernel row with a band of its own is fed under the hook in both
+      forms (`tie_out.PassTap`, the chain's result going on): the row is judged in its band on a line of its own
+      at every call, the byte lines stay gated, and the pass as the run makes it is held on the line `hand-over`
+      -- the row behind the prompt by the rule of a run's token line, the cache rows behind the prompt byte for
+      byte. A block of a pass on a kernel whose row claims the chain's bytes turns the byte lines of the
+      comparison of two sizes to `REPORTED` -- never a wider tolerance.
     - The route of a run is its flag's (`--prompt-route`, default `decode-step`): a run never picks one by the
       length of its prompt or by what is installed, and the default changes only with a timed comparison of
       record. What a run says of a prefill kernel -- before the load, on the first-token line of the performance

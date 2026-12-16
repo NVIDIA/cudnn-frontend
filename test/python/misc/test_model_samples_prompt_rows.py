@@ -514,7 +514,7 @@ def test_the_byte_lines_are_reported_where_a_pass_runs_on_a_kernel(monkeypatch):
 
 @pytest.mark.L0
 def test_the_byte_lines_are_reported_where_a_part_of_one_token_is_a_decode_step_on_kernels():
-    """Every block of a pass is a reference chain on every stack, so a session of a provider stack whose prompt goes
+    """Every block of a pass of these sessions is a reference chain, so a session of a provider stack whose prompt goes
     through passes alone is held byte for byte: seven gated lines.  A part of one token is a decode step of the
     session's own stack: with one on either side the byte lines are reported, and the reason is on the line.  (The
     decode step of the smaller side is on provider rows served by stand-ins that run the reference's own arithmetic:

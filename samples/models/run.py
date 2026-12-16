@@ -75,8 +75,10 @@ are: the same kernels, the same tokens, a host round trip per block.
 
 ``--prompt-route prompt-pass`` feeds a prompt in prompt passes instead of one decode step per prompt token; the default,
 ``decode-step``, is the run as it always was.  The parts, the limits and the memory of the route are the family's
-(``qwen_dense/README.md``, "The prompt pass").  Every block of a pass is a reference chain in every stack: the route
-states no speed, and on a provider stack the tokens of a run on it can differ from the default route's.  The checks
+(``qwen_dense/README.md``, "The prompt pass").  Every block of a pass is a reference chain but one -- the recurrence
+of a linear-attention layer, which cuDNN Frontend's operation serves on compute capability 10.0 in the provider
+stacks --: the route states no speed, and on a provider stack the tokens of a run on it can differ from the default
+route's.  The checks
 of a run feed both of their sides by the run's route, so a run on this one makes one check more, the pass check
 (``tie_out.pass_checks``): its passes against decode steps of the reference stack, line by line and byte for byte,
 on the whole prompt of the seeded run and on the first 64 prompt tokens of a checkpoint (``--pass-check-tokens N``
@@ -326,7 +328,8 @@ def _decode(session, text, rule, prompts, tie_out, check, checked_steps, sink=No
     route.  Such a run makes one check more, behind them and on every stack -- the reference stack, whose plain run
     checks nothing else, included: the pass check (``tie_out.pass_checks``), its passes against decode steps of the
     reference stack on the whole prompt or on its first ``pass_tokens`` tokens.  Its outcome is part of ``passed``;
-    it judges no provider block -- every block of a pass is a reference chain -- and adds none to the count.
+    it adds no block to the count: a kernel row of a pass is counted where the checks above judge it, in the passes
+    they feed again, and the pass check holds it once more on lines of its own (``blocks of a pass``, ``hand-over``).
 
     Two lines say what comes next before the phases that print nothing for a while (the prompt and the decode loop; the
     checks).  They are printed outside every timed interval, and flushed, so a run through a pipe shows them too."""
