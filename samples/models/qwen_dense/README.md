@@ -2156,7 +2156,8 @@ the line then ends "; no pass of this run called the other 3 blocks of its plan 
 draft.token_choice)"; behind a prompt of one token such a request makes no pass at all, and the line is "the drafter
 made no pass in this run and none of its blocks was called: its plan selected provider kernels for 8 of its 13 blocks
 (...), reference chains for 4 (...) and PyTorch's own call for 1 (draft.embedding)". The warm-up step of the load is
-no request's and is not counted.
+no request's and is not counted. A run of several prompts says both words over all of them: "ran" of a block a pass of
+any prompt called, "judged" of a block a call of which the checks of any prompt judged.
 
 On a checkpoint `position`, `prompt`, `recorded`, `rejected rows`, `drafter cache`, `draft proposals`, replay, the
 blocks and the kernel check are gated as on the seeded model; `tokens` is reported, with the first kept token that

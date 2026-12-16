@@ -815,8 +815,9 @@ def _drafter_line(session, judged=(), called=()) -> str:
     and where none was called the line says what the plan selected and that none of it ran.
 
     ``judged``: the blocks of the drafter's plan a call of which the run's checks held against the reference, on their
-    line of the drafter's passes (``Checks.drafter_judged``).  "Judged" is said of those alone -- it is read from the
-    checks, never from the plan -- and a block on a kernel of which they judged no call is named as that.
+    line of the drafter's passes (``Checks.drafter_judged``; of a run of several prompts, by the checks of any of them,
+    as ``called`` is over its prompts).  "Judged" is said of those alone -- it is read from the checks, never from the
+    plan -- and a block on a kernel of which they judged no call is named as that.
 
     A block is on its chain for one of two reasons, and each is said of the blocks it is true of: the rows of the
     drafter's table that serve this run name no kernel for it (``NO_KERNEL_ROW``), or the table has a kernel row for it
@@ -1045,7 +1046,10 @@ def _draft_run(args) -> int:
         _say(census.stated(session.plan))
 
     passed, judged, digest, dumped, unobserved = True, 0, hashlib.sha256(), [], ""
-    compared = None  # the drafter's blocks the checks of EVERY prompt judged against their reference chains: what the last line says was compared
+    # the drafter's blocks a call of which the checks of a prompt judged against their reference chains: what the last line says was
+    # judged.  Over the prompts of the run, as the blocks its passes called are (``Session.draft_called``): a block that a pass of one
+    # prompt ran and that prompt's checks did not judge fails the run there, by a line of those checks
+    compared = ()
     sink = serving_options.TextSink(args.text_out, streamed=not args.no_stream)
     vocab = model.geometry.vocab
     for index, (prompt, seconds, rule) in enumerate(sets):
@@ -1068,7 +1072,7 @@ def _draft_run(args) -> int:
         produced, kept, scheduled = _speculate(session, text, rule, prompt, sampling, forced, sink)
         ok, blocks_judged, of_drafter = _check(session, plain, tie_out, produced, scheduled, stream, int(prompt.numel()), real)
         passed, judged = passed and ok, judged + blocks_judged
-        compared = of_drafter if compared is None else tuple(name for name in compared if name in of_drafter)
+        compared = tuple(dict.fromkeys((*compared, *of_drafter)))
         if session.check_kernels:
             unobserved = unobserved or session.traced.unobserved
         digest.update(b"".join(int(i).to_bytes(4, "little") for i in produced))
@@ -1103,7 +1107,7 @@ def _draft_run(args) -> int:
             _say(f"{DRAFT_TAG} token ids and kept counts of {len(dumped)} prompt(s) written to {os.path.basename(args.dump_tokens)}")
     weights = "checkpoint weights, greedy decoding" if real else "seeded weights: the output is not language"
     _say(f"{DRAFT_TAG} {weights}; ids hash {digest.hexdigest()[:12]}")
-    _say(f"{DRAFT_TAG} {_drafter_line(session, compared or (), tuple(session.draft_called))}")
+    _say(f"{DRAFT_TAG} {_drafter_line(session, compared, tuple(session.draft_called))}")
     verdict = _verdict(args.stack, passed, judged, unobserved)
     if unwritten:  # the run is done and its verdict stands, but what was asked for is not there
         _say(f"{DRAFT_TAG} ERROR {'; '.join(unwritten)} (the run itself: {verdict})")
