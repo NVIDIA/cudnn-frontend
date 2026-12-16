@@ -11,6 +11,8 @@ import cutlass.experimental.cuda as cuda
 from cutlass import Numeric
 from cutlass.experimental import primitives as prims
 
+from ..tile_config import _fprop_epi_tile_dims
+
 
 def _mma_kind_for_dtype(ab_dtype: Type[Numeric]) -> "prims.Tcgen05MMAKind":
     """Select the tcgen05 MMA kind from the A/B operand dtype.
@@ -118,12 +120,13 @@ def _select_epi_datapath(
     field it needs. ``num_epi_warps`` is the structural epilogue-warp count (the
     kernel uses warps 0-3).
     """
+    subtile_n, c_tile_rows = _fprop_epi_tile_dims(m_per_cta, use_2cta_instrs, c_dtype.width, num_epi_warps=num_epi_warps)
     is_cfgB = m_per_cta == 64 and not use_2cta_instrs
     if is_cfgB and c_dtype.width >= 16:
         return _EpiDatapath(
             store_kind="stmatrix",
-            subtile_n=(128 // c_dtype.width) * 2,
-            c_tile_rows=m_per_cta,
+            subtile_n=subtile_n,
+            c_tile_rows=c_tile_rows,
             ldtm_shape="16x256b" if c_dtype.width == 16 else "16x128b",
             ldtm_repx=2,
             ldtm_offset=0,
@@ -133,8 +136,8 @@ def _select_epi_datapath(
     if is_cfgB and c_dtype.width == 8:
         return _EpiDatapath(
             store_kind="fp8_simt",
-            subtile_n=64,
-            c_tile_rows=m_per_cta,
+            subtile_n=subtile_n,
+            c_tile_rows=c_tile_rows,
             ldtm_shape="16x32bx2",
             ldtm_repx=32,
             ldtm_offset=32,
@@ -144,8 +147,8 @@ def _select_epi_datapath(
     is_cfgC = m_per_cta == 64 and use_2cta_instrs
     return _EpiDatapath(
         store_kind="swizzled",
-        subtile_n=32,
-        c_tile_rows=32 * num_epi_warps,
+        subtile_n=subtile_n,
+        c_tile_rows=c_tile_rows,
         ldtm_shape="32x32b",
         ldtm_repx=32,
         ldtm_offset=0,
