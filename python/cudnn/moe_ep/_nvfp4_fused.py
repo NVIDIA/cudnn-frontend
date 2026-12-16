@@ -1076,27 +1076,40 @@ class FusedForward:
         args = self.bind_weights(weights, out_target)
 
         # Launch non-blocking P2P NVLink pull of saved input payload & scales on reserved SMs (zero NCCL / zero gang-sync).
+        # When recompute_fc1=True, self.compiled does not consume self.inverse or FastRouteTable outputs, so
+        # running FastRouteTable on gstream behind FastPeerGatherX hides all 4 routing kernels behind MegaMoE.
         gstream = self.gather_stream if self.gather_stream is not None else main
         gather_async = self.peer_gather is not None and gstream is not main
-        if self.peer_gather is not None:
-            if gather_async:
-                gstream.wait_stream(main)
-                record.fc1_a.record_stream(gstream)
-                record.fc1_sfa.record_stream(gstream)
-            with torch.cuda.stream(gstream):
-                self.peer_gather.run(self.peer_bases, record.fc1_a, record.fc1_sfa, cuda.CUstream(gstream.cuda_stream))
-        else:
-            record.fc1_a.copy_(self.data)
-            record.fc1_sfa.view(torch.uint8).copy_(self.scale.view(torch.uint8))
-
+        route_async = gather_async and self.recompute_fc1
         try:
-            self.fast_route.run(self.peer_bases, record, self.inverse, stream)
+            if self.peer_gather is not None:
+                if gather_async:
+                    gstream.wait_stream(main)
+                    record.fc1_a.record_stream(gstream)
+                    record.fc1_sfa.record_stream(gstream)
+                    if route_async:
+                        record.valid_route_counts.record_stream(gstream)
+                        record.expert_offsets.record_stream(gstream)
+                        record.route_slots.record_stream(gstream)
+                        if self.inverse is not None:
+                            self.inverse.record_stream(gstream)
+                with torch.cuda.stream(gstream):
+                    g_custream = cuda.CUstream(gstream.cuda_stream)
+                    self.peer_gather.run(self.peer_bases, record.fc1_a, record.fc1_sfa, g_custream)
+                    if route_async:
+                        self.fast_route.run(self.peer_bases, record, self.inverse, g_custream)
+            else:
+                record.fc1_a.copy_(self.data)
+                record.fc1_sfa.view(torch.uint8).copy_(self.scale.view(torch.uint8))
+
+            if not route_async:
+                self.fast_route.run(self.peer_bases, record, self.inverse, stream)
             self.compiled(**args, stream=stream)
         finally:
             if gather_async:
                 main.wait_stream(gstream)
         if gather_async and self.handle is not None:
-            # Ensure all peers finished reading our self.data/wire_sf before a back-to-back next forward overwrites them.
+            # Ensure all peers finished reading our self.data/wire_sf (and ids_i32 when route_async) before a back-to-back next forward overwrites them.
             self.handle.barrier()
 
         if not direct_out:
