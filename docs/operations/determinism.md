@@ -865,8 +865,16 @@ for replay, batch-invariance, and stress-test results.
   entry admits the five classes on cc 10.3 and cc 10.7, where they have not
   been run: their status is Unverified there. Another DSL version and an
   aarch64 host were not run with the form either, and on a runtime other
-  than the recorded one the golden comparison is not covered. No backward
-  entry point exists. SM90 and SM120 are declined by type.
+  than the recorded one the golden comparison is not covered. More than 32
+  rows, up to 8,192, run a grid of 32-row token tiles in one further
+  rendering whose row count is a launch argument. Every thread block of the
+  grid computes one token tile of one K slice as in a call of 32 rows and
+  nothing is reduced across token tiles, so a row's bytes in a grid are its
+  bytes in a call of one token tile. The suites replay such grids and
+  compare every row with a call of one token tile at sampled row counts
+  33 .. 8,192; no golden is recorded for a grid. That comparison and the
+  replay were run at all twelve classes on cc 10.0, cc 10.3 and cc 10.7. No
+  backward entry point exists. SM90 and SM120 are declined by type.
 - Add + RMSNorm + quantize decode step (`AddNormQuantDecode`): no
   determinism switch and no numerics knob. A row's sum of squares is one
   fixed tree whose shape is a function of `hidden` alone (a fused chain over
@@ -961,6 +969,11 @@ for replay, batch-invariance, and stress-test results.
   per token tile serves every row count the tile holds, and replay and batch
   invariance are verified at every row count 1 .. 64 of both served
   geometries (`SwigluGeometry(5120, 17408)`, `SwigluGeometry(5120, 128)`).
+  More than 64 rows, up to 8,192, run several 64-token tiles of the same
+  compiled kernel; a row's bytes there are its bytes in a call of one token
+  tile, which the suites compare at sampled row counts 65 .. 8,192 together
+  with a replay; no golden is recorded for such a call. That comparison and
+  the replay were run at both geometries on cc 10.0, cc 10.3 and cc 10.7.
   Every config field (the token tile, the pre-wait stages, the L2 policy, the
   grid cap, the launch attribute) writes the same bytes. SM100 is verified on
   cc 10.0 (148 SMs) with the committed goldens of that one runtime, under the
