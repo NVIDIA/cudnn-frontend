@@ -237,6 +237,23 @@ for module in ("cudnn.deepseek_sparse_attention.qsa_training",
 """)
 
 
+@pytest.mark.skipif(importlib.util.find_spec("torch") is None, reason="the sampling operations require torch")
+def test_sampling_ops_are_public_through_cudnn_ops_only():
+    """API convention 5: the batch-invariant sampling ops resolve from ``cudnn.ops`` alone; their package exports the
+    receipts and the error class, not a second entry point."""
+    _modules("""
+import cudnn.ops
+import cudnn.sampling.batch_invariant as package
+from cudnn.sampling.batch_invariant import api
+
+for name in ("softmax_forward", "log_softmax_forward", "log_probs_forward"):
+    assert getattr(cudnn.ops, name) is getattr(api, name), name
+    assert name not in package.__all__ and not hasattr(package, name), name
+for name in ("softmax_fingerprint", "log_softmax_fingerprint", "log_probs_fingerprint", "BatchInvariantUnsupportedError"):
+    assert hasattr(package, name), name
+""")
+
+
 @pytest.mark.L0
 @pytest.mark.parametrize("module", ["cudnn.ops", "cudnn.ops.norm", "cudnn.experimental.ops"])
 def test_importing_norm_op_packages_pulls_no_framework(module):

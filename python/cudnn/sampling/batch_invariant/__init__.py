@@ -3,16 +3,14 @@
 
 """Batch-invariant sampling: the row class ``lse.row`` (softmax, log-softmax and token log-probabilities).
 
-Light imports only: the public functions, which need torch, load on first access, and the CuTeDSL kernel on first call
-(after the DSL version gate), so that the specification modules (:mod:`.spec`, :mod:`.sterm`, :mod:`.schedule`,
+Its ops are public through ``cudnn.ops`` alone; this package exports the class's receipts and its error class. Light
+imports only: the exports load on first access (the error class needs torch), and the CuTeDSL kernel on an op's first
+call (after the DSL version gate), so that the specification modules (:mod:`.spec`, :mod:`.sterm`, :mod:`.schedule`,
 :mod:`.classes`) import without a tensor framework or the DSL."""
 
 from importlib import import_module
 
 _EXPORT_MODULES = {
-    "softmax_forward": ".api",
-    "log_softmax_forward": ".api",
-    "log_probs_forward": ".api",
     "softmax_fingerprint": ".classes",
     "log_softmax_fingerprint": ".classes",
     "log_probs_fingerprint": ".classes",
