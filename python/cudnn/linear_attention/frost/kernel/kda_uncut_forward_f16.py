@@ -1047,6 +1047,12 @@ SUMMARY_TAIL_BUFFERS = (
 uncut_summary_cache = {}
 
 
+SUMMARY_PROLOGUE_ONLY = 1
+SUMMARY_RECURRENCE_ONLY = 2
+_CERTIFICATE_PIECES = 7
+_CERTIFICATE_CUT = 94
+
+
 @cute.jit
 def uncut_summary_host(
     io_dtype: cutlass.Constexpr,
@@ -1078,6 +1084,14 @@ def uncut_summary_host(
     prep_row_count: Optional[cute.Tensor],
     stream: cuda.CUstream,
     item_limit_word: Optional[cute.Tensor] = None,
+    proof_phase: cutlass.Int32 = cutlass.Int32(0),
+    proof_offsets: Optional[cute.Tensor] = None,
+    proof_items: Optional[cute.Tensor] = None,
+    proof_counts: Optional[cute.Tensor] = None,
+    parent_offsets: Optional[cute.Tensor] = None,
+    anchor_state: Optional[cute.Tensor] = None,
+    public_state: Optional[cute.Tensor] = None,
+    dense_tokens: cutlass.Constexpr[int] = 0,
     tail_unit_chunks: cutlass.Constexpr[int] = 0,
     tail_chain_rows: cutlass.Constexpr[int] = 0,
     tail_summary_cfg: cutlass.Constexpr = None,
@@ -1169,7 +1183,8 @@ def uncut_summary_host(
             stream,
         )
     if cutlass.const_expr(recompute_cfg is not None):
-        kda_recompute_f16.prologue(
+        if cutlass.const_expr(parent_offsets is None) and proof_phase != cutlass.Int32(SUMMARY_RECURRENCE_ONLY):
+            kda_recompute_f16.prologue(
             io_dtype,
             b_t,
             True,
@@ -1186,8 +1201,17 @@ def uncut_summary_host(
             cutlass.Int32(0),
             cutlass.Int32(0),
             stream,
-        )
-        kda_recompute_f16.host(
+            proof_state=state_out if cutlass.const_expr(proof_offsets is not None) else None,
+            proof_offsets=proof_offsets,
+            proof_items=proof_items,
+            proof_counts=proof_counts,
+            dense_tokens=dense_tokens,
+            anchor_pieces=recompute_cfg.anchor_pieces,
+            proof_heads=recompute_cfg.proof_heads,
+            proof_pieces=recompute_cfg.proof_pieces,
+            )
+        if proof_phase != cutlass.Int32(SUMMARY_PROLOGUE_ONLY):
+            kda_recompute_f16.host(
             recompute_cfg,
             k,
             v,
@@ -1207,7 +1231,10 @@ def uncut_summary_host(
             cutlass.Int32(0),
             cutlass.Int32(0),
             stream,
-        )
+            parent_offsets=parent_offsets,
+            anchor_state=anchor_state,
+            public_state=public_state,
+            )
     if cutlass.const_expr(tail_summary_cfg is not None):
         kda_chain_forward_f16.chain_summary_host(
             tail_unit_chunks,
@@ -1293,6 +1320,13 @@ def build_uncut_summary(
     tail_scalars=(),
     tail_buffers=(),
     compile_host=None,
+    proof_offsets=None,
+    proof_items=None,
+    proof_counts=None,
+    parent_offsets=None,
+    anchor_state=None,
+    public_state=None,
+    dense_tokens=0,
 ):
     """Compile (cached per static config) the uncut summary launch over the buffers of one plan."""
     DK, DV = k.shape[2], v.shape[2]
@@ -1302,6 +1336,8 @@ def build_uncut_summary(
     io_dtype = get_dtype(k.dtype)
     gate_dtype = get_dtype(gate.dtype)
     prep = prep_words is not None
+    proof_one_wave = proof_offsets is not None or parent_offsets is not None
+    certify_exits = parent_offsets is not None and state_in is not None
     disk_key = (
         str(k.dtype),
         str(gate.dtype),
@@ -1324,6 +1360,11 @@ def build_uncut_summary(
         bool(allow_neg_eigval),
         int(tiles_per_head),
         prep,
+        int(dense_tokens),
+        proof_offsets is not None,
+        parent_offsets is not None,
+        anchor_state is not None,
+        public_state is not None,
         item_limit_word is not None,
         (int(tail.unit_chunks), int(tail_chain_rows)) if tail is not None else None,
     )
@@ -1350,8 +1391,21 @@ def build_uncut_summary(
                 max_active_clusters=num_sm,
                 d_k=DK,
                 d_v=DV,
+                proof_raw_stages=4 if proof_one_wave else None,
                 **flags,
             )
+            if proof_offsets is not None:
+                recompute_cfg.proof_chunk = _CERTIFICATE_CUT
+                recompute_cfg.anchor_pieces = 1
+                recompute_cfg.proof_heads = int(gate.shape[1])
+                recompute_cfg.proof_pieces = _CERTIFICATE_PIECES
+            recompute_cfg.publish_anchor = parent_offsets is not None and anchor_state is not None and state_in is None
+            recompute_cfg.certify_exits = certify_exits
+            recompute_cfg.proof_one_wave = proof_one_wave
+            if proof_one_wave:
+                shift = 168 - recompute_cfg.num_regs_compute_group_0
+                recompute_cfg.num_regs_compute_group_0 += shift
+                recompute_cfg.num_regs_compute_group_1 -= 2 * shift
         else:
             summary_cfg = (kda_prep_summary_f16 if prep else kda_summary_f16).build_cfg(
                 io_dtype,
@@ -1440,6 +1494,14 @@ def build_uncut_summary(
             *prep_placeholders,
             cuda.CUstream(int(stream)),
             from_dlpack(item_limit_word, assumed_align=16).mark_layout_dynamic() if item_limit_word is not None else None,
+            cutlass.Int32(0),
+            from_dlpack(proof_offsets, assumed_align=4).mark_layout_dynamic() if proof_offsets is not None else None,
+            from_dlpack(proof_items, assumed_align=16).mark_layout_dynamic() if proof_items is not None else None,
+            from_dlpack(proof_counts, assumed_align=4).mark_layout_dynamic() if proof_counts is not None else None,
+            from_dlpack(parent_offsets, assumed_align=4).mark_layout_dynamic() if parent_offsets is not None else None,
+            from_dlpack(anchor_state, assumed_align=16).mark_layout_dynamic(leading_dim=3) if anchor_state is not None else None,
+            from_dlpack(public_state, assumed_align=16).mark_layout_dynamic(leading_dim=3) if public_state is not None else None,
+            int(dense_tokens),
             *tail_constexprs,
             *tail_placeholders,
             cache_key=repr((__name__, "summary", disk_key)),
@@ -1480,6 +1542,13 @@ def run_uncut_summary(
     item_limit_word=None,
     tail_scalars=(),
     tail_buffers=(),
+    proof_offsets=None,
+    proof_items=None,
+    proof_counts=None,
+    parent_offsets=None,
+    anchor_state=None,
+    public_state=None,
+    proof_phase=0,
 ) -> None:
     """Replay the uncut summary: one crossing into the DSL."""
     cpp_launcher.launch(
@@ -1507,6 +1576,20 @@ def run_uncut_summary(
         prep_row_count,
         cuda.CUstream(int(stream)),
         item_limit_word,
+        proof_phase,
+        proof_offsets,
+        proof_items,
+        proof_counts,
+        parent_offsets,
+        anchor_state,
+        public_state,
         *tail_scalars,
         *tail_buffers,
     )
+
+
+def prepare_dense_uncut_summary(scratch, buffers, reference, *, stream, **compile_args):
+    """Prepare exact recompute for a dense call without runtime offsets."""
+    from .kda_certified_recompute_f16 import PreparedCertifiedRecompute
+
+    return PreparedCertifiedRecompute.prepare(scratch, buffers, reference, stream=stream, **compile_args)

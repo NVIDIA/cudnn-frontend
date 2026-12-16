@@ -19,6 +19,68 @@ from linear_attention.test_la import (
 class TestKDA(LinearAttentionDeterminism):
     variant = "kda"
 
+    @pytest.mark.L0
+    def test_dense_recompute_with_rebound_values(self):
+        from cudnn.frost.device import current_device, multiprocessor_count
+        from cudnn.linear_attention.frost.common.host import tensormap_workspace_bytes
+        from cudnn.linear_attention.frost.common.split_k import WORK_ITEM_FIELDS
+        from cudnn.linear_attention.frost.kernel import kda_recompute_f16, kda_uncut_forward_f16 as summary
+        from cudnn.linear_attention.frost.kernel.kda_certified_recompute_f16 import CertifiedRecomputeWorkspace
+
+        device = current_device()
+        sms = multiprocessor_count(device)
+        if torch.cuda.get_device_capability(device) != (10, 0) or sms < 144:
+            pytest.skip("the dense certified launch requires one 144-item wave on SM100")
+
+        tokens, heads, width = 4096, 24, 128
+        opts = {"device": torch.device("cuda", device)}
+        rng = torch.Generator(device=opts["device"]).manual_seed(2946)
+        k, v, gate = [torch.randn((tokens, heads, width), dtype=torch.bfloat16, generator=rng, **opts) for _ in range(3)]
+        beta = torch.randn((tokens, heads), dtype=torch.bfloat16, generator=rng, **opts)
+        offsets = torch.tensor([0, tokens], dtype=torch.int32, **opts)
+        explicit = torch.tensor([17, 81], dtype=torch.int32, **opts)
+        states = [torch.empty((1, heads, width, width), dtype=torch.float32, **opts) for _ in range(2)]
+        scheduler = torch.empty(2, dtype=torch.int32, **opts)
+        buffers = dict(
+            k=k, v=v, gate=gate, beta=beta, a_log=None, dt_bias=None, cu_seqlens=offsets,
+            state_in=None, state_out=states[0], transition=None,
+            work_items=torch.empty((heads, WORK_ITEM_FIELDS), dtype=torch.int32, **opts),
+            work_count=torch.empty(1, dtype=torch.int32, **opts), scheduler=scheduler, scheduler_all=scheduler,
+            workspace=torch.empty(tensormap_workspace_bytes(kda_recompute_f16, 1) // 8, dtype=torch.int64, **opts),
+        )
+        scratch = torch.empty(CertifiedRecomputeWorkspace("int32").size, dtype=torch.uint8, **opts)
+        stream = torch.cuda.Stream(device=device)
+        stream.wait_stream(torch.cuda.current_stream(device))
+        options = dict(
+            device=device, num_sm=sms, b_t=16, log_gate=True, safe_gate=True, gate_lower_bound=-5.0,
+            use_qk_l2norm=True, use_beta_sigmoid=True, allow_neg_eigval=False, stream=stream.cuda_stream,
+        )
+        with torch.cuda.stream(stream):
+            reference = summary.build_uncut_summary(**buffers, **options)
+            candidate = dict(buffers, state_out=states[1])
+            prepared = summary.prepare_dense_uncut_summary(scratch, candidate, reference, **options)
+            assert prepared is not None
+            graphs = (torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph())
+            try:
+                for graph, bounds in zip(graphs, (offsets, explicit), strict=True):
+                    with torch.cuda.graph(graph, stream=stream):
+                        prepared.run(scratch, dict(candidate, cu_seqlens=bounds), stream=stream.cuda_stream)
+                for raw_gate, nonfinite in ((-2.0, False), (-12.0, False), (-2.0, True), (-2.0, False)):
+                    gate.fill_(raw_gate)
+                    v[0, 0, 0] = float("inf") if nonfinite else 0.125
+                    for graph, bounds in zip(graphs, (offsets, explicit), strict=True):
+                        summary.run_uncut_summary(reference, **dict(buffers, cu_seqlens=bounds), stream=stream.cuda_stream)
+                        expected = {"state": states[0].clone()} if nonfinite else snapshot({"state": states[0]})
+                        for _ in range(2):
+                            scratch.fill_(0x5A)
+                            states[1].fill_(2.0)
+                            graph.replay()
+                            assert_bitwise({"state": states[1]}, expected, f"KDA recompute gate={raw_gate} nonfinite={nonfinite}")
+            finally:
+                stream.synchronize()
+                for graph in graphs:
+                    graph.reset()
+
 
 @pytest.mark.L0
 @pytest.mark.gpu_exclusive

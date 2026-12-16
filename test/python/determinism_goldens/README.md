@@ -4443,6 +4443,20 @@ python -m pytest linear_attention/frost/test_gdn2_determinism.py \
 The optimized dense entry is qualified on SM100. The existing ordinary
 GDN-2 forward and backward goldens continue to cover the public operations.
 
+### KDA dense state recompute on B200
+
+`test_dense_recompute_with_rebound_values` checks the prepared BF16
+4,096-token, 24-head operation against ordered FP32 recompute. It checks
+strong and weak gates, an Inf in the value tensor, and restored inputs.
+The test poisons the caller's workspace and output before each replay.
+A separate capture with shortened explicit offsets checks ordinary
+dispatch and output parity.
+
+```sh
+python -m pytest linear_attention/frost/test_kda_determinism.py \
+  -m L0 -k dense_recompute_with_rebound_values -q -rs
+```
+
 ### Seeded KDA one-wave prologue — B200, 2026-12-15
 
 On B200 SM100 (148 SMs), Frontend 1.36.0, cuDNN 9.28, CUDA 13.5,

@@ -82,7 +82,7 @@ import functools
 from typing import NamedTuple, Optional, Type
 
 import cuda.bindings.driver as cuda_driver
-from cudnn.frost.tile_dsl.consume import consume_then_arrive, release_zero
+from cudnn.frost.tile_dsl.consume import consume_then_arrive, consumed_zero, release_zero
 
 import cutlass
 import cutlass.experimental.cuda as cuda
@@ -90,7 +90,7 @@ import cutlass.experimental.primitives as nvvm
 import cutlass.cute as cute
 from cutlass.cute.runtime import from_dlpack
 
-from ..common.split_k import ORDER_CAPACITY, ORDER_ELEMENTS, ORDER_THREADS, decode_work_item, gen_interval_items, expanded_cu_seqlen, order_body
+from ..common.split_k import ORDER_CAPACITY, ORDER_ELEMENTS, ORDER_THREADS, decode_work_item, gen_interval_items, expanded_cu_seqlen, order_body, write_piece_item
 from ..common.state_io import (
     STATE_XFER_COLS,
     STATE_XFER_PIECES,
@@ -132,7 +132,7 @@ from cudnn.frost.tile_dsl.barrier import (
 from cudnn.frost.tile_dsl.handles import MmaDesc, SmemTile, tma_slice_runtime_desc
 from cudnn.frost.tile_dsl.mma import desc_opaque, mma_step, mma_ts_step
 from cudnn.frost.tile_dsl.swizzle import swizzle_xor_128b, swizzle_xor_32b
-from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_store_commit, tma_store_tile, tma_store_wait, tma_tensormap_acquire
+from cudnn.frost.tile_dsl.tma import ld_global_v4, tma_load_tile, tma_store_commit, tma_store_tile, tma_store_wait, tma_tensormap_acquire
 from cudnn.frost.tile_dsl.pointwise import (
     opaque_i32,
     sigmoid,
@@ -189,6 +189,8 @@ class KdaRecomputeBars(NamedTuple):
 
     mb_scheduler_ready: MBarrier
     mb_scheduler_done: MBarrier
+    mb_proof_decision: MBarrier | None
+    proof_decision: object
 
 
 def make_bars(cfg) -> KdaRecomputeBars:
@@ -202,6 +204,11 @@ def make_bars(cfg) -> KdaRecomputeBars:
 
     # Generic shared-memory readers/writers each return their own credit.
     # TMEM/TMA completion retains its warp-granular contract.
+    restore_done = MBarrier(alloc(cfg.smem_decay_stages), try_wait=True, stages=cfg.smem_decay_stages, init_count=1, producer=Producer.MMA_COMMIT)
+    left_done = right_done = restore_done
+    if cutlass.const_expr(not cfg.proof_one_wave):
+        left_done = MBarrier(alloc(cfg.smem_decay_stages), try_wait=True, stages=cfg.smem_decay_stages, init_count=1, producer=Producer.MMA_COMMIT)
+        right_done = MBarrier(alloc(cfg.smem_decay_stages), try_wait=True, stages=cfg.smem_decay_stages, init_count=1, producer=Producer.MMA_COMMIT)
 
     return KdaRecomputeBars(
         mb_raw_ready=MBarrier(alloc(cfg.smem_raw_stages), try_wait=True, stages=cfg.smem_raw_stages, init_count=1, producer=Producer.TMA_LOAD),
@@ -251,9 +258,9 @@ def make_bars(cfg) -> KdaRecomputeBars:
         mb_decay_register_mma_done=MBarrier(
             alloc(cfg.smem_decay_stages), try_wait=True, stages=cfg.smem_decay_stages, init_count=cfg.threads_per_warp, producer=Producer.THREAD
         ),
-        mb_k_restore_done=MBarrier(alloc(cfg.smem_decay_stages), try_wait=True, stages=cfg.smem_decay_stages, init_count=1, producer=Producer.MMA_COMMIT),
-        mb_state_acc_cg0_done=MBarrier(alloc(cfg.smem_decay_stages), try_wait=True, stages=cfg.smem_decay_stages, init_count=1, producer=Producer.MMA_COMMIT),
-        mb_state_acc_cg1_done=MBarrier(alloc(cfg.smem_decay_stages), try_wait=True, stages=cfg.smem_decay_stages, init_count=1, producer=Producer.MMA_COMMIT),
+        mb_k_restore_done=restore_done,
+        mb_state_acc_cg0_done=left_done,
+        mb_state_acc_cg1_done=right_done,
         mb_tmem_done=MBarrier(alloc(1), try_wait=True, stages=1, init_count=CG1_WARPS * cfg.threads_per_warp, producer=Producer.THREAD),
         mb_checkpoint_tmastg_ready=MBarrier(
             alloc(cfg.smem_checkpoint_stages),
@@ -269,12 +276,84 @@ def make_bars(cfg) -> KdaRecomputeBars:
         mb_scheduler_done=MBarrier(
             alloc(cfg.scheduler_stages), try_wait=True, stages=cfg.scheduler_stages, init_count=15 * cfg.threads_per_warp, producer=Producer.THREAD
         ),
+        mb_proof_decision=(MBarrier(alloc(1), stages=1, try_wait=True, init_count=1, producer=Producer.THREAD) if cfg.proof_chunk else None),
+        proof_decision=(cutlass.Array(cutlass.Int32, 1, space=cutlass.AddressSpace.smem, alignment=4) if cfg.proof_chunk else None),
     )
+
+
+@cute.jit
+def proof_available(bars):
+    bars.mb_proof_decision.wait(0)
+    return bars.proof_decision[0] == cutlass.Int32(1)
+
+
+@cute.jit
+def proof_piece_start(chunks, piece, pieces: cutlass.Constexpr[int]):
+    # The ordered CTA covers the longer prefix while the proof CTAs work.
+    prefix = (chunks * 3) // 16
+    later_start = prefix + ((chunks - prefix) * (piece - 1)) // (pieces - 1)
+    return cutlass.Int32(0) if piece == 0 else later_start
+
+
+@cute.jit
+def publish_proof_decision(cfg, bars, mProofState, head, elect_one):
+    # Read the completion word once. An absent proof cannot delay the reference.
+    if elect_one:
+        address = (mProofState.iterator + mProofState.layout((1, 0, 8, head))).raw_ptr().toint(cutlass.Int64)
+        bars.proof_decision[0] = nvvm.inline_ptx(
+            "ld.acquire.gpu.global.b32 $0, [$1];",
+            write_only_types=[cutlass.Int32], read_only_args=[address],
+        )
+        if cutlass.const_expr(cfg.anchor_pieces):
+            anchor_flag = (mProofState.iterator + mProofState.layout((1, 0, 11, head))).raw_ptr().toint(cutlass.Int64)
+            anchor_match = nvvm.inline_ptx("ld.acquire.gpu.global.b32 $0, [$1];", write_only_types=[cutlass.Int32], read_only_args=[anchor_flag])
+            bars.proof_decision[0] = bars.proof_decision[0] & cutlass.Int32(anchor_match == 8)
+        bars.mb_proof_decision.arrive()
+
+
+@cute.jit
+def copy_proven_state(cfg, state, output, output_slot, head, thread, threads: cutlass.Constexpr[int]):
+    source = (state.iterator + state.layout((0, head, 0, 0))).raw_ptr()
+    dest = (output.iterator + output.layout((output_slot, head, 0, 0))).raw_ptr()
+    for vector in cutlass.range_constexpr((cfg.d_v * cfg.d_k) // (4 * threads)):
+        offset = 4 * (vector * threads + thread)
+        (dest + offset).store((source + offset).load(count=4, alignment=16), alignment=16)
+
+
+
+@cute.jit
+def finish_proof(cfg, table, slot, head, warp, lane, rz):
+    # Each CTA arrives after the complete FP32 output or all four comparisons.
+    # The last CTA acquires every preceding release through this head's counter.
+    nvvm.barrier_cta_sync(4, thread_count=len(cfg.compute_group_1_warp_ids) * cfg.threads_per_warp)
+    if warp == 0:
+        counter = (table.iterator + table.layout((slot, 0, 10, head))).raw_ptr().toint(cutlass.Int64)
+        old = cutlass.Int32(-1)
+        if lane == 0:
+            old = nvvm.inline_ptx(
+                "atom.acq_rel.gpu.global.add.u32 $0, [$1], 1;",
+                write_only_types=[cutlass.Int32], read_only_args=[counter],
+            )
+        old = cute.arch.shuffle_sync(old, 0)
+        if old == slot - 1:
+            # The shuffle carries the winning lane's decision. The warp barrier
+            # makes its acquire visible to the lanes loading the verdicts.
+            nvvm.bar_warp_sync(cute.arch.FULL_MASK)
+            checked_head = head + consumed_zero(old, rz)
+            valid = cutlass.Boolean(True)
+            if lane < (slot - 1) * 4:
+                valid = table[slot, checked_head, lane // 4, lane % 4] == cutlass.Float32(1)
+            passed = nvvm.vote_sync(0xFFFFFFFF, valid, "all")
+            if lane == 0 and passed:
+                signal = (table.iterator + table.layout((slot, 0, 8, head))).raw_ptr().toint(cutlass.Int64)
+                nvvm.inline_ptx("st.release.gpu.global.b32 [$0], $1;", read_only_args=[signal, cutlass.Int32(1)])
 
 
 @cute.jit
 def scheduler_publish_next(cfg, bars, sScheduler, mScheduler, scheduler_state, num_ctas, elect_one):
     """TMA-LDG-warp side: pull the next tile off the global ticket, publish it."""
+    if cutlass.const_expr(cfg.proof_one_wave):
+        return num_ctas, scheduler_state
     bars.mb_scheduler_done[scheduler_state.idx].wait(scheduler_state.phase)
     if elect_one:
         fetched = steep_ticket(cfg, mScheduler)
@@ -289,10 +368,26 @@ def scheduler_publish_next(cfg, bars, sScheduler, mScheduler, scheduler_state, n
 @cute.jit
 def scheduler_next_tile(cfg, bars, sScheduler, scheduler_state, elect_one, rz):
     """Consumer side: read the TMA-LDG warp's published next tile."""
+    if cutlass.const_expr(cfg.proof_one_wave):
+        return cutlass.Int32(cfg.max_active_clusters), scheduler_state
     bars.mb_scheduler_ready[scheduler_state.idx].wait(scheduler_state.phase)
     next_tile = sScheduler[scheduler_state.idx]
     consume_then_arrive(bars.mb_scheduler_done[scheduler_state.idx], next_tile, rz)
     return next_tile, advance(scheduler_state, cfg.scheduler_stages)
+
+
+@cute.jit
+def stage_beta(cfg, mBeta, sBeta_raw, bars, stage, free_phase, lane_idx, chunk_idx, batch_start, batch_seqlen, head):
+    bars.mb_beta_done[stage].wait(free_phase)
+    if lane_idx < cfg.b_t:
+        token_idx = chunk_idx * cfg.b_t + lane_idx
+        beta_value = cutlass.Float32(0.0)
+        if token_idx < batch_seqlen:
+            beta_value = mBeta[batch_start + token_idx, head].to(cutlass.Float32)
+            if cutlass.const_expr(cfg.beta_sigmoid):
+                beta_value = (sigmoid(beta_value) * (2.0 if cfg.allow_neg_eigval else 1.0)).to(mBeta.element_type).to(cutlass.Float32)
+        sBeta_raw[stage * cfg.b_t + lane_idx] = beta_value
+    bars.mb_beta_ready[stage].arrive()
 
 
 @cute.jit
@@ -304,14 +399,16 @@ def epilogue_warp(
     cu_seqlens,
     mWorkItems,
     sScheduler,
+    mBeta,
+    sBeta_raw,
+    lane_idx,
     sCheckpoint_raw,
     desc_checkpoint_base,
     checkpoint_every_n_tokens,
     bars,
     rz,
 ) -> None:
-    """Epilogue warp role (warp 15): persistent scheduler loop issuing the
-    per-chunk checkpoint TMA stores."""
+    """Issue checkpoint stores or stage beta for state-only one-wave plans."""
     elect_one = nvvm.elect_sync()
     nvvm.setmaxregister(cfg.num_regs_other, nvvm.SetMaxRegisterAction.DECREASE)
     if cutlass.const_expr(cfg.enable_checkpoints):
@@ -327,12 +424,31 @@ def epilogue_warp(
             tma_subtile_stride_elems=cfg.d_v * 64,
         )
     checkpoint_ready_index = PipelineState.start(phase=0)
+    beta_stage = PipelineState.start(phase=1)
     scheduler_state = PipelineState.start(phase=0)
     tile_idx = cutlass.Int32(bidx)
     while tile_idx < total_tiles:
         batch_idx, head_idx, batch_start, batch_end, batch_seqlen, batch_num_chunks, write_start, write_end, compute_start, compute_end = decode_work_item(
             cfg, tile_idx, mWorkItems
         )
+        if cutlass.const_expr(cfg.proof_one_wave):
+            trial_length = write_end - compute_start
+            for window in cutlass.range(2 if cfg.proof_chunk else 1, unroll=1):
+                first = cutlass.Int32(0)
+                limit = trial_length
+                if cutlass.const_expr(cfg.proof_chunk):
+                    cut = cutlass.Int32(cfg.proof_chunk)
+                    if window == 0:
+                        limit = cutlass.min(trial_length, cut)
+                    elif trial_length > cut:
+                        first = cut
+                        if proof_available(bars):
+                            limit = cut
+                    else:
+                        first = trial_length
+                for chunk in cutlass.range(compute_start + first, compute_start + limit, unroll=1):
+                    stage_beta(cfg, mBeta, sBeta_raw, bars, beta_stage.idx, beta_stage.phase, lane_idx, chunk, batch_start, batch_seqlen, head_idx)
+                    beta_stage = advance(beta_stage, cfg.smem_raw_stages)
         if cutlass.const_expr(cfg.enable_checkpoints):
             head_o = head_idx
             checkpoint_slot = batch_idx * cutlass.Int32(TENSOR_MAP_QWORDS)
@@ -432,85 +548,104 @@ def register_mma_warp(
             cfg, tile_idx, mWorkItems
         )
         num_chunks_tile = write_end - compute_start
-        for local_chunk_idx in cutlass.range(num_chunks_tile, unroll=1):
-            cum_chunk = cum_chunk_base + local_chunk_idx
-            chunk_count = cutlass.Uint32(cum_chunk)
-            decay_stage = cutlass.Int32(chunk_count % cfg.smem_decay_stages)
-            decay_parity = cutlass.Int32((chunk_count // cfg.smem_decay_stages) % 2)
-            intermediate_stage = cutlass.Int32(chunk_count % cfg.smem_intermediate_stages)
-            intermediate_free_parity = cutlass.Int32(((chunk_count // cfg.smem_intermediate_stages) + 1) % 2)
-            raw_stage = cutlass.Int32(chunk_count % cfg.smem_raw_stages)
-            raw_parity = cutlass.Int32((chunk_count // cfg.smem_raw_stages) % 2)
-            sBeta_ptr = sBeta_raw.data_ptr() + raw_stage * cfg.b_t
-            sK_inv_ptr = sK_inv_raw.data_ptr() + decay_stage * (cfg.b_t * cfg.d_k)
-            sK_decay_ptr = sK_decay_raw.data_ptr() + decay_stage * (cfg.d_k * cfg.b_t)
-            sIntermediate_ptr = sIntermediate_raw.data_ptr() + intermediate_stage * (2 * cfg.b_t * cfg.b_t)
+        trial_length = num_chunks_tile
+        accepted = cutlass.Boolean(False)
+        for window in cutlass.range(2 if cfg.proof_chunk else 1, unroll=1):
+            first = cutlass.Int32(0)
+            limit = trial_length
+            if cutlass.const_expr(cfg.proof_chunk):
+                cut = cutlass.Int32(cfg.proof_chunk)
+                if window == 0:
+                    limit = cutlass.min(trial_length, cut)
+                elif trial_length > cut:
+                    first = cut
+                    accepted = proof_available(bars)
+                    if accepted:
+                        limit = cut
+                else:
+                    first = trial_length
+            for local_chunk_idx in cutlass.range(first, limit, 1, unroll=1):
+                cum_chunk = cum_chunk_base + local_chunk_idx
+                chunk_count = cutlass.Uint32(cum_chunk)
+                decay_stage = cutlass.Int32(chunk_count % cfg.smem_decay_stages)
+                decay_parity = cutlass.Int32((chunk_count // cfg.smem_decay_stages) % 2)
+                intermediate_stage = cutlass.Int32(chunk_count % cfg.smem_intermediate_stages)
+                intermediate_free_parity = cutlass.Int32(((chunk_count // cfg.smem_intermediate_stages) + 1) % 2)
+                raw_stage = cutlass.Int32(chunk_count % cfg.smem_raw_stages)
+                raw_parity = cutlass.Int32((chunk_count // cfg.smem_raw_stages) % 2)
+                sBeta_ptr = sBeta_raw.data_ptr() + raw_stage * cfg.b_t
+                sK_inv_ptr = sK_inv_raw.data_ptr() + decay_stage * (cfg.b_t * cfg.d_k)
+                sK_decay_ptr = sK_decay_raw.data_ptr() + decay_stage * (cfg.d_k * cfg.b_t)
+                sIntermediate_ptr = sIntermediate_raw.data_ptr() + intermediate_stage * (2 * cfg.b_t * cfg.b_t)
 
-            bars.mb_k_decay_inv_cg0_ready[decay_stage].wait(decay_parity)
-            steep_tile_ptr = sSteepTile.data_ptr() + decay_stage * cfg.cg0_warps_per_group
-            steep_tile = steep_tile_mask(cfg, steep_tile_ptr)
+                bars.mb_k_decay_inv_cg0_ready[decay_stage].wait(decay_parity)
+                steep_tile_ptr = sSteepTile.data_ptr() + decay_stage * cfg.cg0_warps_per_group
+                steep_tile = steep_tile_mask(cfg, steep_tile_ptr)
 
-            # ---- KK = K decay @ K inv^T ----------------------------------------------
-            kk_acc = cutlass.Array(cutlass.Float32, 8, alignment=16)
-            for accum_idx in cutlass.range_constexpr(8):
-                kk_acc[accum_idx] = cutlass.Float32(0.0)
+                # ---- KK = K decay @ K inv^T ----------------------------------------------
+                kk_acc = cutlass.Array(cutlass.Float32, 8, alignment=16)
+                for accum_idx in cutlass.range_constexpr(8):
+                    kk_acc[accum_idx] = cutlass.Float32(0.0)
 
-            for i in cutlass.range_constexpr((cfg.d_k // 16)):
-                k_inv_frag = nvvm.ldmatrix(sK_inv_ptr + k_inv_frag_offsets[i % 4] + (i // 4) * (cfg.b_t * 64), 4, nvvm.MMALayout.ROW)
-                k_decay_frag = nvvm.ldmatrix(sK_decay_ptr + k_decay_frag_offsets[i % 4] + (i // 4) * (cfg.b_t * 64), 4, nvvm.MMALayout.ROW)
+                for i in cutlass.range_constexpr((cfg.d_k // 16)):
+                    k_inv_frag = nvvm.ldmatrix(sK_inv_ptr + k_inv_frag_offsets[i % 4] + (i // 4) * (cfg.b_t * 64), 4, nvvm.MMALayout.ROW)
+                    k_decay_frag = nvvm.ldmatrix(sK_decay_ptr + k_decay_frag_offsets[i % 4] + (i // 4) * (cfg.b_t * 64), 4, nvvm.MMALayout.ROW)
 
-                mma_step(
-                    kk_acc,
-                    (k_decay_frag[0], k_decay_frag[1], k_decay_frag[2], k_decay_frag[3]),
-                    (k_inv_frag[0], k_inv_frag[1], k_inv_frag[2], k_inv_frag[3]),
-                    k_step=0,
-                    M=16,
-                    N=16,
-                    ab_dtype=cfg.io_dtype,
+                    mma_step(
+                        kk_acc,
+                        (k_decay_frag[0], k_decay_frag[1], k_decay_frag[2], k_decay_frag[3]),
+                        (k_inv_frag[0], k_inv_frag[1], k_inv_frag[2], k_inv_frag[3]),
+                        k_step=0,
+                        M=16,
+                        N=16,
+                        ab_dtype=cfg.io_dtype,
+                    )
+
+                # ---- steep key channels: exact KK entries (common/steep_decay.py) ------
+                if steep_tile != 0:
+                    add_steep_corrections(cfg, kk_acc, sSteepCorr.data_ptr() + decay_stage * (2 * cfg.b_t * cfg.b_t), lane_idx)
+
+                # ---- L = Beta * tril(KK, -1) ---------------------------------------------
+                bars.mb_beta_ready[raw_stage].wait(raw_parity)
+                row_lo = lane_idx // 4
+                row_hi = row_lo + cutlass.Int32(8)
+                beta_lo = (sBeta_ptr + row_lo).load().to(cutlass.Float32)
+                beta_hi = (sBeta_ptr + row_hi).load().to(cutlass.Float32)
+                l_regs = cutlass.Array(cutlass.Float32, 8, alignment=16)
+                for accum_idx in cutlass.range_constexpr(8):
+                    row_coord = row_hi if cutlass.const_expr(accum_idx % 4 >= 2) else row_lo
+                    col_coord = (accum_idx // 4) * 8 + 2 * (lane_idx % 4)
+                    if cutlass.const_expr(accum_idx % 2 == 1):
+                        col_coord = col_coord + cutlass.Int32(1)
+                    l_regs[accum_idx] = kk_acc[accum_idx] if row_coord > col_coord else cutlass.Float32(0.0)
+                for pair in cutlass.range_constexpr(4):
+                    beta_scale = beta_hi if cutlass.const_expr(pair % 2 == 1) else beta_lo
+                    l_regs[2 * pair], l_regs[2 * pair + 1] = fmul2(l_regs[2 * pair], l_regs[2 * pair + 1], beta_scale, beta_scale)
+
+                # ---- T_inv = (I + L)^-1 --------------------------------------------------
+                tinv_acc = cutlass.Array(cutlass.Float32, 8, alignment=16)
+                invert_unit_lower_16x16_fragments(cfg, l_regs, tinv_acc, lane_idx)
+
+                bars.mb_t_inv_done[intermediate_stage].wait(intermediate_free_parity)
+                nvvm.stmatrix(
+                    sIntermediate_ptr + (cfg.b_t * cfg.b_t) + t_inv_idx,
+                    [
+                        fp32_to_fp16(tinv_acc[0], tinv_acc[1], dtype=cfg.io_dtype),
+                        fp32_to_fp16(tinv_acc[2], tinv_acc[3], dtype=cfg.io_dtype),
+                        fp32_to_fp16(tinv_acc[4], tinv_acc[5], dtype=cfg.io_dtype),
+                        fp32_to_fp16(tinv_acc[6], tinv_acc[7], dtype=cfg.io_dtype),
+                    ],
+                    nvvm.MMALayout.ROW,
+                    shape=nvvm.StoreShape.M8N8,
                 )
-
-            # ---- steep key channels: exact KK entries (common/steep_decay.py) ------
-            if steep_tile != 0:
-                add_steep_corrections(cfg, kk_acc, sSteepCorr.data_ptr() + decay_stage * (2 * cfg.b_t * cfg.b_t), lane_idx)
-
-            # ---- L = Beta * tril(KK, -1) ---------------------------------------------
-            bars.mb_beta_ready[raw_stage].wait(raw_parity)
-            row_lo = lane_idx // 4
-            row_hi = row_lo + cutlass.Int32(8)
-            beta_lo = (sBeta_ptr + row_lo).load().to(cutlass.Float32)
-            beta_hi = (sBeta_ptr + row_hi).load().to(cutlass.Float32)
-            l_regs = cutlass.Array(cutlass.Float32, 8, alignment=16)
-            for accum_idx in cutlass.range_constexpr(8):
-                row_coord = row_hi if cutlass.const_expr(accum_idx % 4 >= 2) else row_lo
-                col_coord = (accum_idx // 4) * 8 + 2 * (lane_idx % 4)
-                if cutlass.const_expr(accum_idx % 2 == 1):
-                    col_coord = col_coord + cutlass.Int32(1)
-                l_regs[accum_idx] = kk_acc[accum_idx] if row_coord > col_coord else cutlass.Float32(0.0)
-            for pair in cutlass.range_constexpr(4):
-                beta_scale = beta_hi if cutlass.const_expr(pair % 2 == 1) else beta_lo
-                l_regs[2 * pair], l_regs[2 * pair + 1] = fmul2(l_regs[2 * pair], l_regs[2 * pair + 1], beta_scale, beta_scale)
-
-            # ---- T_inv = (I + L)^-1 --------------------------------------------------
-            tinv_acc = cutlass.Array(cutlass.Float32, 8, alignment=16)
-            invert_unit_lower_16x16_fragments(cfg, l_regs, tinv_acc, lane_idx)
-
-            bars.mb_t_inv_done[intermediate_stage].wait(intermediate_free_parity)
-            nvvm.stmatrix(
-                sIntermediate_ptr + (cfg.b_t * cfg.b_t) + t_inv_idx,
-                [
-                    fp32_to_fp16(tinv_acc[0], tinv_acc[1], dtype=cfg.io_dtype),
-                    fp32_to_fp16(tinv_acc[2], tinv_acc[3], dtype=cfg.io_dtype),
-                    fp32_to_fp16(tinv_acc[4], tinv_acc[5], dtype=cfg.io_dtype),
-                    fp32_to_fp16(tinv_acc[6], tinv_acc[7], dtype=cfg.io_dtype),
-                ],
-                nvvm.MMALayout.ROW,
-                shape=nvvm.StoreShape.M8N8,
-            )
-            nvvm.fence_proxy("async.shared", space="cta")
-            bars.mb_t_inv_ready[intermediate_stage].arrive()
-            # The stored inverse consumes both beta loads before their shared slot is reused.
-            bars.mb_beta_done[raw_stage].arrive()
-            bars.mb_decay_register_mma_done[decay_stage].arrive()
+                nvvm.fence_proxy("async.shared", space="cta")
+                bars.mb_t_inv_ready[intermediate_stage].arrive()
+                # The stored inverse consumes both beta loads before their shared slot is reused.
+                bars.mb_beta_done[raw_stage].arrive()
+                bars.mb_decay_register_mma_done[decay_stage].arrive()
+        if cutlass.const_expr(cfg.proof_chunk):
+            if accepted:
+                num_chunks_tile = cutlass.Int32(cfg.proof_chunk)
         cum_chunk_base += num_chunks_tile
         tile_idx, scheduler_state = scheduler_next_tile(cfg, bars, sScheduler, scheduler_state, elect_one, rz)
 
@@ -544,7 +679,7 @@ def tcgen05_mma_warp(
     y_input_ptr = nvvm.make_tmem_ptr(tmem_base + cfg.tmem_y_input_offset, cutlass.Int8)
     u_input_ptr = nvvm.make_tmem_ptr(tmem_base + cfg.tmem_u_input_offset, cutlass.Int8)
     state_dst_cg0_ptr = nvvm.make_tmem_ptr(tmem_base + cfg.tmem_state_acc_offset, cutlass.Float32)
-    state_update_n = cutlass.const_expr(cfg.d_k // 2 if cfg.d_k // 2 >= 64 else cfg.d_k)
+    state_update_n = cutlass.const_expr(cfg.d_k // 2 if cfg.d_k // 2 >= 64 and not cfg.proof_one_wave else cfg.d_k)
     state_update_split = cutlass.const_expr(state_update_n < cfg.d_k)
     k_restore_right_bytes = cutlass.const_expr(cfg.b_t * 128)
     state_dst_cg1_ptr = nvvm.make_tmem_ptr(tmem_base + cfg.tmem_state_acc_offset + state_update_n, cutlass.Float32)
@@ -623,80 +758,101 @@ def tcgen05_mma_warp(
         num_chunks_tile = write_end - compute_start
         if cutlass.const_expr(cfg.use_initial_state or cfg.seed_identity):
             seed_state = compute_start == 0
-        for local_chunk_idx in cutlass.range(num_chunks_tile, unroll=1):
-            cum_chunk_base + local_chunk_idx
-            if cutlass.const_expr(cfg.seed_checkpoints):
-                have_state = cutlass.Boolean(True)
-            elif cutlass.const_expr(cfg.use_initial_state or cfg.seed_identity):
-                have_state = local_chunk_idx > 0 or seed_state
-            else:
-                have_state = local_chunk_idx > 0
-            decay_stage = k_decay_ready.idx
-            intermediate_stage = t_inv_ready.idx
-            sK_decay_stage = sK_decay[decay_stage]
-            sK_restore_stage = sK_restore_trans[decay_stage]
-            sIntermediate_stage = sIntermediate[intermediate_stage]
-            desc_k_decay = desc_opaque(sK_decay_stage.desc())
-            desc_k_restore = desc_opaque(sK_restore_stage.desc())
-            if cutlass.const_expr(state_update_split):
-                desc_k_restore_right = desc_k_restore.advance_start_address(k_restore_right_bytes)
-            desc_t_inv = desc_opaque(sIntermediate_stage.shifted((cfg.b_t * cfg.b_t)).desc())
+        trial_length = num_chunks_tile
+        accepted = cutlass.Boolean(False)
+        for window in cutlass.range(2 if cfg.proof_chunk else 1, unroll=1):
+            first = cutlass.Int32(0)
+            limit = trial_length
+            if cutlass.const_expr(cfg.proof_chunk):
+                cut = cutlass.Int32(cfg.proof_chunk)
+                if window == 0:
+                    limit = cutlass.min(trial_length, cut)
+                elif trial_length > cut:
+                    first = cut
+                    accepted = proof_available(bars)
+                    if accepted:
+                        limit = cut
+                else:
+                    first = trial_length
+            for local_chunk_idx in cutlass.range(first, limit, 1, unroll=1):
+                cum_chunk_base + local_chunk_idx
+                if cutlass.const_expr(cfg.seed_checkpoints):
+                    have_state = cutlass.Boolean(True)
+                elif cutlass.const_expr(cfg.use_initial_state or cfg.seed_identity):
+                    have_state = local_chunk_idx > 0 or seed_state
+                else:
+                    have_state = local_chunk_idx > 0
+                decay_stage = k_decay_ready.idx
+                intermediate_stage = t_inv_ready.idx
+                sK_decay_stage = sK_decay[decay_stage]
+                sK_restore_stage = sK_restore_trans[decay_stage]
+                sIntermediate_stage = sIntermediate[intermediate_stage]
+                desc_k_decay = desc_opaque(sK_decay_stage.desc())
+                desc_k_restore = desc_opaque(sK_restore_stage.desc())
+                if cutlass.const_expr(state_update_split):
+                    desc_k_restore_right = desc_k_restore.advance_start_address(k_restore_right_bytes)
+                desc_t_inv = desc_opaque(sIntermediate_stage.shifted((cfg.b_t * cfg.b_t)).desc())
 
-            # ---- k state = state(T) @ K decay^T --------------------------------------
-            bars.mb_k_decay_inv_cg0_ready[decay_stage].wait(k_decay_ready.phase)
-            k_decay_ready = advance(k_decay_ready, cfg.smem_decay_stages)
-            if have_state:
-                bars.mb_state_input_cg0_ready.wait(state_input_cg0_index.phase)
-                state_input_cg0_index = advance(state_input_cg0_index, 1)
+                # ---- k state = state(T) @ K decay^T --------------------------------------
+                bars.mb_k_decay_inv_cg0_ready[decay_stage].wait(k_decay_ready.phase)
+                k_decay_ready = advance(k_decay_ready, cfg.smem_decay_stages)
+                if have_state:
+                    bars.mb_state_input_cg0_ready.wait(state_input_cg0_index.phase)
+                    state_input_cg0_index = advance(state_input_cg0_index, 1)
 
-                for f in cutlass.range_constexpr(bmm_state_k_decay_desc.num_k_steps):
-                    if cutlass.const_expr(f == STATE_K_STEPS_CG0):
-                        bars.mb_state_input_cg1_ready.wait(state_input_cg1_index.phase)
-                        state_input_cg1_index = advance(state_input_cg1_index, 1)
-                    s = f // bmm_state_k_decay_desc.sps_B
-                    k = f - s * bmm_state_k_decay_desc.sps_B
-                    mma_ts_step(
-                        bmm_state_k_decay_desc,
-                        state_input_ptr.subview(s * STATE_A_SEG),
-                        desc_k_decay + s * STATE_B_SEG,
-                        state_k_acc_ptr,
-                        k,
-                        cutlass.Boolean(f > 0),
-                        issue_mma=elect_one,
-                    )
+                    for f in cutlass.range_constexpr(bmm_state_k_decay_desc.num_k_steps):
+                        if cutlass.const_expr(f == STATE_K_STEPS_CG0):
+                            bars.mb_state_input_cg1_ready.wait(state_input_cg1_index.phase)
+                            state_input_cg1_index = advance(state_input_cg1_index, 1)
+                        s = f // bmm_state_k_decay_desc.sps_B
+                        k = f - s * bmm_state_k_decay_desc.sps_B
+                        mma_ts_step(
+                            bmm_state_k_decay_desc,
+                            state_input_ptr.subview(s * STATE_A_SEG),
+                            desc_k_decay + s * STATE_B_SEG,
+                            state_k_acc_ptr,
+                            k,
+                            cutlass.Boolean(f > 0),
+                            issue_mma=elect_one,
+                        )
+
+                    if elect_one:
+                        bars.mb_state_k_acc_ready.arrive(cta_group=1)
 
                 if elect_one:
-                    bars.mb_state_k_acc_ready.arrive(cta_group=1)
+                    bars.mb_decay_tcgen05_done[decay_stage].arrive(cta_group=1)
 
-            if elect_one:
-                bars.mb_decay_tcgen05_done[decay_stage].arrive(cta_group=1)
+                bars.mb_qk_scale_ready[qk_scale_index.idx].wait(qk_scale_index.phase)
 
-            bars.mb_qk_scale_ready[qk_scale_index.idx].wait(qk_scale_index.phase)
+                # ---- U = Y(T) @ T^-1 -----------------------------------------------------
+                bars.mb_t_inv_ready[intermediate_stage].wait(t_inv_ready.phase)
+                bars.mb_y_input_ready.wait(y_input_index.phase)
+                y_input_index = advance(y_input_index, 1)
+                mma_ts_step(bmm_y_t_inv_desc, y_input_ptr, desc_t_inv, u_acc_ptr, 0, cutlass.Boolean(False), issue_mma=elect_one)
+                if elect_one:
+                    bars.mb_t_inv_done[intermediate_stage].arrive(cta_group=1)
+                    bars.mb_u_acc_ready.arrive(cta_group=1)
 
-            # ---- U = Y(T) @ T^-1 -----------------------------------------------------
-            bars.mb_t_inv_ready[intermediate_stage].wait(t_inv_ready.phase)
-            bars.mb_y_input_ready.wait(y_input_index.phase)
-            y_input_index = advance(y_input_index, 1)
-            mma_ts_step(bmm_y_t_inv_desc, y_input_ptr, desc_t_inv, u_acc_ptr, 0, cutlass.Boolean(False), issue_mma=elect_one)
-            if elect_one:
-                bars.mb_t_inv_done[intermediate_stage].arrive(cta_group=1)
-                bars.mb_u_acc_ready.arrive(cta_group=1)
+                # ---- final state += U(T) @ K restore, left then right key half -----------
+                bars.mb_u_input_ready.wait(u_input_index.phase)
+                u_input_index = advance(u_input_index, 1)
+                mma_ts_step(bmm_u_k_restore_desc, u_input_ptr, desc_k_restore, state_dst_cg0_ptr, 0, have_state, issue_mma=elect_one)
+                if cutlass.const_expr(not cfg.proof_one_wave):
+                    if elect_one:
+                        bars.mb_state_acc_cg0_done[decay_stage].arrive(cta_group=1)
+                if cutlass.const_expr(state_update_split):
+                    mma_ts_step(bmm_u_k_restore_desc, u_input_ptr, desc_k_restore_right, state_dst_cg1_ptr, 0, have_state, issue_mma=elect_one)
+                if elect_one:
+                    bars.mb_k_restore_done[decay_stage].arrive(cta_group=1)
+                    if cutlass.const_expr(not cfg.proof_one_wave):
+                        bars.mb_state_acc_cg1_done[decay_stage].arrive(cta_group=1)
 
-            # ---- final state += U(T) @ K restore, left then right key half -----------
-            bars.mb_u_input_ready.wait(u_input_index.phase)
-            u_input_index = advance(u_input_index, 1)
-            mma_ts_step(bmm_u_k_restore_desc, u_input_ptr, desc_k_restore, state_dst_cg0_ptr, 0, have_state, issue_mma=elect_one)
-            if elect_one:
-                bars.mb_state_acc_cg0_done[decay_stage].arrive(cta_group=1)
-            if cutlass.const_expr(state_update_split):
-                mma_ts_step(bmm_u_k_restore_desc, u_input_ptr, desc_k_restore_right, state_dst_cg1_ptr, 0, have_state, issue_mma=elect_one)
-            if elect_one:
-                bars.mb_k_restore_done[decay_stage].arrive(cta_group=1)
-                bars.mb_state_acc_cg1_done[decay_stage].arrive(cta_group=1)
+                t_inv_ready = advance(t_inv_ready, cfg.smem_intermediate_stages)
+                qk_scale_index = advance(qk_scale_index, cfg.qk_scale_ready_stages)
 
-            t_inv_ready = advance(t_inv_ready, cfg.smem_intermediate_stages)
-            qk_scale_index = advance(qk_scale_index, cfg.qk_scale_ready_stages)
-
+        if cutlass.const_expr(cfg.proof_chunk):
+            if accepted:
+                num_chunks_tile = cutlass.Int32(cfg.proof_chunk)
         cum_chunk_base += num_chunks_tile
         tile_idx, scheduler_state = scheduler_next_tile(cfg, bars, sScheduler, scheduler_state, elect_one, rz)
     bars.mb_tmem_done[0].wait(0)
@@ -728,6 +884,8 @@ def tmaldg_warp(
     bars,
     k_ratio,
     v_ratio,
+    mProofState=None,
+    parent_offsets=None,
 ) -> None:
     """TMA-LDG warp role (warp 14): persistent scheduler loop issuing the
     per-chunk K/V/Gate G->S loads."""
@@ -772,6 +930,13 @@ def tmaldg_warp(
         tma_subtile_stride_elems=(cfg.b_t * 32),
     )
     tile_idx = cutlass.Int32(bidx)
+    l2_hint = None
+    if cutlass.const_expr(cfg.proof_chunk):
+        # Keep the ordered recurrence's inputs resident during the parallel proof.
+        l2_hint = nvvm.inline_ptx(
+            "createpolicy.fractional.L2::evict_last.b64 $0, 1.0;",
+            write_only_types=[cutlass.Int64], read_only_args=[],
+        )
     while tile_idx < total_tiles:
         batch_idx, head_idx, batch_start, batch_end, batch_seqlen, batch_num_chunks, write_start, write_end, compute_start, compute_end = decode_work_item(
             cfg, tile_idx, mWorkItems
@@ -780,6 +945,10 @@ def tmaldg_warp(
         head_k = head_idx // k_ratio
         head_v = head_idx // v_ratio
         slot = batch_idx * cutlass.Int32(TENSOR_MAP_QWORDS)
+        token_origin = cutlass.Int32(0)
+        if cutlass.const_expr(parent_offsets is not None):
+            slot = cutlass.Int32(0)
+            token_origin = batch_start - cutlass.Int32(parent_offsets[0])
         desc_k_slot = (desc_k_base + slot).tospace(cutlass.AddressSpace.generic)
         desc_v_slot = (desc_v_base + slot).tospace(cutlass.AddressSpace.generic)
         desc_gate_slot = (desc_gate_base + slot).tospace(cutlass.AddressSpace.generic)
@@ -788,23 +957,40 @@ def tmaldg_warp(
             if cutlass.const_expr(not cfg.v_is_zero):
                 tma_tensormap_acquire(desc_v_slot)
             tma_tensormap_acquire(desc_gate_slot)
-        for chunk_idx in cutlass.range(compute_start, write_end, 1, unroll=1):
-            chunk_start = chunk_idx * cfg.b_t
+        trial_length = write_end - compute_start
+        accepted = cutlass.Boolean(False)
+        for window in cutlass.range(2 if cfg.proof_chunk else 1, unroll=1):
+            first = cutlass.Int32(0)
+            limit = trial_length
+            if cutlass.const_expr(cfg.proof_chunk):
+                cut = cutlass.Int32(cfg.proof_chunk)
+                if window == 0:
+                    limit = cutlass.min(trial_length, cut)
+                elif trial_length > cut:
+                    first = cut
+                    publish_proof_decision(cfg, bars, mProofState, head_o, elect_one)
+                    accepted = proof_available(bars)
+                    if accepted:
+                        limit = cut
+                else:
+                    first = trial_length
+            for chunk_idx in cutlass.range(compute_start + first, compute_start + limit, 1, unroll=1):
+                chunk_start = token_origin + chunk_idx * cfg.b_t
 
-            # ---- K / Gate / V loads: one transaction barrier per stage ---------------
-            bars.mb_raw_done[raw_index.idx].wait(raw_index.phase)
-            if elect_one:
-                bars.mb_raw_ready[raw_index.idx].arrive(n_bytes=cfg.tma_k_bytes + cfg.tma_gate_bytes + (0 if cfg.v_is_zero else cfg.tma_v_bytes))
-            raw_ready_ptr = bars.mb_raw_ready[raw_index.idx].smem_ptr
-            k_slice = tma_slice_runtime_desc(desc_k_slot, cutlass.Int32(0), head_k, chunk_start)
-            tma_load_tile(sK_tma[raw_index.idx], k_slice, raw_ready_ptr, acquire=False)
-            gate_slice = tma_slice_runtime_desc(desc_gate_slot, cutlass.Int32(0), head_o, chunk_start)
-            tma_load_tile(sGate_tma[raw_index.idx], gate_slice, raw_ready_ptr, acquire=False)
-            if cutlass.const_expr(not cfg.v_is_zero):
-                v_slice = tma_slice_runtime_desc(desc_v_slot, cutlass.Int32(0), head_v, chunk_start)
-                tma_load_tile(sV_tma[raw_index.idx], v_slice, raw_ready_ptr, acquire=False)
+                # ---- K / Gate / V loads: one transaction barrier per stage ---------------
+                bars.mb_raw_done[raw_index.idx].wait(raw_index.phase)
+                if elect_one:
+                    bars.mb_raw_ready[raw_index.idx].arrive(n_bytes=cfg.tma_k_bytes + cfg.tma_gate_bytes + (0 if cfg.v_is_zero else cfg.tma_v_bytes))
+                raw_ready_ptr = bars.mb_raw_ready[raw_index.idx].smem_ptr
+                k_slice = tma_slice_runtime_desc(desc_k_slot, cutlass.Int32(0), head_k, chunk_start)
+                tma_load_tile(sK_tma[raw_index.idx], k_slice, raw_ready_ptr, acquire=False, l2_cache_hint=l2_hint)
+                gate_slice = tma_slice_runtime_desc(desc_gate_slot, cutlass.Int32(0), head_o, chunk_start)
+                tma_load_tile(sGate_tma[raw_index.idx], gate_slice, raw_ready_ptr, acquire=False, l2_cache_hint=l2_hint)
+                if cutlass.const_expr(not cfg.v_is_zero):
+                    v_slice = tma_slice_runtime_desc(desc_v_slot, cutlass.Int32(0), head_v, chunk_start)
+                    tma_load_tile(sV_tma[raw_index.idx], v_slice, raw_ready_ptr, acquire=False, l2_cache_hint=l2_hint)
 
-            raw_index = advance(raw_index, cfg.smem_raw_stages)
+                raw_index = advance(raw_index, cfg.smem_raw_stages)
         tile_idx, scheduler_state = scheduler_publish_next(cfg, bars, sScheduler, mScheduler, scheduler_state, num_ctas, elect_one)
 
 
@@ -817,6 +1003,32 @@ def gate_scale(cfg, raw_gate: cutlass.Float32) -> cutlass.Float32:
     if cutlass.const_expr(cfg.log_gate):
         return raw_gate * cutlass.Float32(LOG2_E)
     return cute.math.log2(raw_gate + cutlass.Float32(1e-10), fastmath=True)
+
+
+@cute.jit
+def verify_anchor(output, proposal, head, row, first_col, panels, panel_cols: cutlass.Constexpr[int], elect_one):
+    flag = (output.iterator + output.layout((1, 0, 12, head))).raw_ptr().toint(cutlass.Int64)
+    ready = nvvm.inline_ptx("ld.acquire.gpu.global.b32 $0, [$1];", write_only_types=[cutlass.Int32], read_only_args=[flag])
+    equal = nvvm.vote_sync(cute.arch.FULL_MASK, ready == 1, "all")
+    if equal:
+        expected = (proposal.iterator + proposal.layout((0, head, row, first_col))).raw_ptr().toint(cutlass.Int64)
+        expected += 4 * cutlass.Int64(ready - 1)
+        sample = ld_global_v4(expected, cutlass.Int32)
+        mismatch = cutlass.Int32(0)
+        for word in cutlass.range_constexpr(4):
+            mismatch = mismatch | (panels[0][word].bitcast(cutlass.Int32) ^ sample[word])
+        equal = nvvm.vote_sync(cute.arch.FULL_MASK, mismatch == 0, "all")
+        for panel in cutlass.range_constexpr(len(panels)):
+            if equal:
+                mismatch = cutlass.Int32(0)
+                for group in cutlass.range_constexpr(1 if panel == 0 else 0, panel_cols // 4):
+                    words = ld_global_v4(expected + 4 * (panel * panel_cols + group * 4), cutlass.Int32)
+                    for word in cutlass.range_constexpr(4):
+                        mismatch = mismatch | (panels[panel][4 * group + word].bitcast(cutlass.Int32) ^ words[word])
+                equal = nvvm.vote_sync(cute.arch.FULL_MASK, mismatch == 0, "all")
+    if elect_one:
+        counter = (output.iterator + output.layout((1, 0, 11, head))).raw_ptr().toint(cutlass.Int64)
+        nvvm.inline_ptx("atom.acq_rel.gpu.global.add.u32 _, [$0], $1;", read_only_args=[counter, cutlass.Int32(1 if equal else 256)])
 
 
 @cute.jit
@@ -847,6 +1059,8 @@ def compute0_warp_group(
     sSteepTile,
     sSteepCorr,
     mSteepSlot,
+    mState_out,
+    mAnchorState,
     sTmem_base,
     checkpoint_every_n_tokens,
     bars,
@@ -925,402 +1139,434 @@ def compute0_warp_group(
             if num_chunks_tile > 0:
                 cg0_dt_bias_value = mDt_bias[head_o, channel_dim].to(cutlass.Float32)
         nvvm.barrier_cta_sync(cfg.cg0_tile_entry_barrier_id, thread_count=cfg.cg0_group_count * cfg.cg0_threads_per_group)
-        for local_chunk_idx in cutlass.range(cg0_group_id, num_chunks_tile, cfg.cg0_group_count, unroll=1):
-            chunk_idx = compute_start + local_chunk_idx
-            cum_chunk = cum_chunk_base + local_chunk_idx
-            chunk_count = cutlass.Uint32(cum_chunk)
-            chunk_start = chunk_idx * cfg.b_t
-            decay_stage = cutlass.Int32(chunk_count % cfg.smem_decay_stages)
-            raw_stage = cutlass.Int32(chunk_count % cfg.smem_raw_stages)
-            raw_parity = cutlass.Int32((chunk_count // cfg.smem_raw_stages) % 2)
-            raw_free_parity = cutlass.Int32(((chunk_count // cfg.smem_raw_stages) + 1) % 2)
-            qk_scale_ready_stage = cutlass.Int32(chunk_count % cfg.qk_scale_ready_stages)
-            decay_free_parity = cutlass.Int32(((chunk_count // cfg.smem_decay_stages) + 1) % 2)
-            exchange_stage = cutlass.Int32(chunk_count % cfg.gate_exchange_stages)
-            sK_ptr = sK_raw.data_ptr() + raw_stage * (cfg.d_k * cfg.b_t)
-            sGate_ptr = sGate_load_ptr + raw_stage * cfg.gate_stage_elems
-            sGate_exchange_ptr = sGate_exchange_raw.data_ptr() + exchange_stage * (cfg.d_k * cfg.b_t)
-            sK_inv_ptr = sK_inv_raw.data_ptr() + decay_stage * (cfg.b_t * cfg.d_k)
-            sK_decay_ptr = sK_decay_raw.data_ptr() + decay_stage * (cfg.d_k * cfg.b_t)
-            sK_restore_ptr = sK_restore_raw.data_ptr() + decay_stage * (cfg.d_k * cfg.b_t)
-
-            # ---- Beta scalars --------------------------------------------------------
-            if cg0_local_warp == 0:
-                bars.mb_beta_done[raw_stage].wait(raw_free_parity)
-                if lane_idx < cfg.b_t:
-                    token_idx = chunk_idx * cfg.b_t + lane_idx
-                    beta_value = cutlass.Float32(0.0)
-                    if token_idx < batch_seqlen:
-                        beta_value = mBeta[batch_start + token_idx, head_o].to(cutlass.Float32)
-                        if cutlass.const_expr(cfg.beta_sigmoid):
-                            beta_value = (sigmoid(beta_value) * (2.0 if cfg.allow_neg_eigval else 1.0)).to(mBeta.element_type).to(cutlass.Float32)
-                    sBeta_raw[raw_stage * cfg.b_t + lane_idx] = beta_value
-                bars.mb_beta_ready[raw_stage].arrive()
-            bars.mb_raw_ready[raw_stage].wait(raw_parity)
-
-            row_group_start = cg0_local_warp * (cfg.b_t // cfg.cg0_warps_per_group)
-            lane_row_group = lane_idx // 8
-            lane_in_row_group = lane_idx - lane_row_group * 8
-            decay_row = row_group_start + lane_row_group
-
-            # ---- Gate prefix scan ----------------------------------------------------
-            gate_raw = cutlass.Array(cutlass.Float32, cfg.b_t, alignment=16)
-            if cutlass.const_expr(cfg.gate_dtype == cutlass.Float32):
-                for row in cutlass.range_constexpr(cfg.b_t):
-                    gate_raw[row] = (sGate_ptr + (gate_row_offsets[row % 8] + row * 32)).load()
-            else:
-                for row in cutlass.range_constexpr(cfg.b_t):
-                    gate_raw[row] = (sGate_ptr + (gate_row_offsets[row % 8] + row * 64)).load().to(cutlass.Float32)
-            g_prefix_regs = cutlass.Array(cutlass.Float32, cfg.b_t, alignment=16)
-            if cutlass.const_expr(cfg.safe_gate):
-                for row in cutlass.range_constexpr(cfg.b_t):
-                    g_prefix_regs[row] = gate_scale(cfg, cg0_a_log_exp * (gate_raw[row] + cg0_dt_bias_value))
-            else:
-                for row in cutlass.range_constexpr(cfg.b_t):
-                    g_prefix_regs[row] = gate_scale(cfg, gate_raw[row])
-
-            # ---- ragged tail chunk: padded rows carry no decay -----------------------
-            if chunk_start + cutlass.Int32(cfg.b_t) > batch_seqlen:
-                for row in cutlass.range_constexpr(cfg.b_t):
-                    g_prefix_regs[row] = cutlass.Float32(0.0) if chunk_start + cutlass.Int32(row) >= batch_seqlen else g_prefix_regs[row]
-
-            if cutlass.const_expr(cfg.steep_mode == STEEP_EXACT):
-                for row in cutlass.range_constexpr(cfg.b_t):
-                    gate_raw[row] = g_prefix_regs[row]
-
-            prefix_acc = cutlass.Float32(0.0)
-            for row_pair in cutlass.range_constexpr(cfg.b_t // 2):
-                row0 = row_pair * 2
-                row1 = row0 + 1
-                gate0 = g_prefix_regs[row0]
-                gate1 = g_prefix_regs[row1]
-                prefix0, row_pair_sum = fadd2(prefix_acc, gate0, gate0, gate1)
-                prefix1 = prefix_acc + row_pair_sum
-                g_prefix_regs[row0] = prefix0
-                g_prefix_regs[row1] = prefix1
-                prefix_acc = prefix1
-
-            # ---- exp2(g): stage prefixes + final-token decay -------------------------
-            # Alternate scan words: a mild tile has no final group barrier, so
-            # another warp may start the next scan while this tile still reads them.
-            steep_scan_stage = (local_chunk_idx // cfg.cg0_group_count) % 2
-            steep_scan_ptr = sSteepScan.data_ptr() + (cg0_group_id * 2 + steep_scan_stage) * cfg.cg0_warps_per_group
-            steep_last_ptr = sSteepLast.data_ptr() + cg0_group_id * cfg.d_k
-            encode_gate_exchange(
-                cfg,
-                prefix_acc,
-                sK_ptr,
-                channel_dim,
-                channel_rows,
-                mSteepSlot,
-                lane_idx,
-                cg0_local_warp,
-                gate_raw,
-                g_prefix_regs,
-                steep_scan_ptr,
-                steep_last_ptr,
-            )
-
-            # Raw FP32 gates and prefixes alias, but their lane mappings differ.
-            # Finish every lane's raw loads before any lane overwrites the tile.
-            if cutlass.const_expr(cfg.gate_dtype == cutlass.Float32):
-                nvvm.bar_warp_sync(cute.arch.FULL_MASK)
-            for row_off in cutlass.range_constexpr(store_rows):
-                if cutlass.const_expr(channel_rows < cfg.threads_per_warp):
-                    row = store_row_base + cutlass.Int32(row_off)
-                    value = g_prefix_regs[row_off + cfg.b_t // 2] if lane_idx >= cutlass.Int32(channel_rows) else g_prefix_regs[row_off]
-                    prefix_idx = prefix_seg_base + swizzle_xor_128b(row ^ prefix_segment, row * 32 + prefix_col, elem_bytes=4)
+        trial_length = num_chunks_tile
+        accepted = cutlass.Boolean(False)
+        for window in cutlass.range(2 if cfg.proof_chunk else 1, unroll=1):
+            first = cutlass.Int32(0)
+            limit = trial_length
+            if cutlass.const_expr(cfg.proof_chunk):
+                cut = cutlass.Int32(cfg.proof_chunk)
+                if window == 0:
+                    limit = cutlass.min(trial_length, cut)
+                elif trial_length > cut:
+                    first = cut
+                    accepted = proof_available(bars)
+                    if accepted:
+                        limit = cut
                 else:
-                    value = g_prefix_regs[row_off]
-                    prefix_idx = prefix_row_offsets[row_off % 8] + row_off * 32
-                (sGate_exchange_ptr + prefix_idx).store(value)
-            nvvm.barrier_cta_sync(cfg.cg0_group_sync_barrier_base_id + cg0_group_id, thread_count=cfg.cg0_threads_per_group)
-            bars.mb_gate_exchange_ready[raw_stage].arrive()
-            steep_any = steep_tile_mask(cfg, steep_scan_ptr)
-            steep_bits = cutlass.Int32(0)
-            if steep_any != 0:
-                steep_bits = lane_steep_bits(cfg, steep_scan_ptr, lane_in_row_group, channel_rows)
+                    first = trial_length
+            for local_chunk_idx in cutlass.range(first + cg0_group_id, limit, cfg.cg0_group_count, unroll=1):
+                chunk_idx = compute_start + local_chunk_idx
+                cum_chunk = cum_chunk_base + local_chunk_idx
+                chunk_count = cutlass.Uint32(cum_chunk)
+                chunk_start = chunk_idx * cfg.b_t
+                decay_stage = cutlass.Int32(chunk_count % cfg.smem_decay_stages)
+                raw_stage = cutlass.Int32(chunk_count % cfg.smem_raw_stages)
+                raw_parity = cutlass.Int32((chunk_count // cfg.smem_raw_stages) % 2)
+                raw_free_parity = cutlass.Int32(((chunk_count // cfg.smem_raw_stages) + 1) % 2)
+                qk_scale_ready_stage = cutlass.Int32(chunk_count % cfg.qk_scale_ready_stages)
+                decay_free_parity = cutlass.Int32(((chunk_count // cfg.smem_decay_stages) + 1) % 2)
+                exchange_stage = cutlass.Int32(chunk_count % cfg.gate_exchange_stages)
+                sK_ptr = sK_raw.data_ptr() + raw_stage * (cfg.d_k * cfg.b_t)
+                sGate_ptr = sGate_load_ptr + raw_stage * cfg.gate_stage_elems
+                sGate_exchange_ptr = sGate_exchange_raw.data_ptr() + exchange_stage * (cfg.d_k * cfg.b_t)
+                sK_inv_ptr = sK_inv_raw.data_ptr() + decay_stage * (cfg.b_t * cfg.d_k)
+                sK_decay_ptr = sK_decay_raw.data_ptr() + decay_stage * (cfg.d_k * cfg.b_t)
+                sK_restore_ptr = sK_restore_raw.data_ptr() + decay_stage * (cfg.d_k * cfg.b_t)
 
-            k_inv_pack = cutlass.Array(cutlass.Int32, dk_halves * 4, alignment=16)
-            k_restore_pack = cutlass.Array(cutlass.Int32, dk_halves * 4, alignment=16)
-            raw_k_regs = cutlass.Array(cutlass.Float32, dk_halves * 8, alignment=16)
+                # ---- Beta scalars --------------------------------------------------------
+                if cutlass.const_expr(not cfg.proof_one_wave):
+                    if cg0_local_warp == 0:
+                        stage_beta(cfg, mBeta, sBeta_raw, bars, raw_stage, raw_free_parity, lane_idx, chunk_idx, batch_start, batch_seqlen, head_o)
+                bars.mb_raw_ready[raw_stage].wait(raw_parity)
 
-            # ---- optional K L2-norm + K inv stage ------------------------------------
-            if cutlass.const_expr(cfg.l2norm):
-                kk_lo = opaque_f32_zero()
-                kk_hi = opaque_f32_zero()
-            for dim_half in cutlass.range_constexpr(dk_halves):
-                dim_base = dim_half * 64 + lane_in_row_group * 8
-                reg_base = dim_half * 8
-                f16_segment = dim_base // 64
-                f16_segment_dim = dim_base - f16_segment * 64
-                raw_f16_idx = f16_segment * (cfg.b_t * 64) + decay_row * 64 + swizzle_xor_128b(decay_row, f16_segment_dim, elem_bytes=2)
-                raw_k_frag = (sK_ptr + raw_f16_idx).load(count=8, alignment=16)
-                raw_k_vec_f32 = raw_k_frag.to(cutlass.Float32)
-                for dim_offset in cutlass.range_constexpr(8):
-                    k_val = raw_k_vec_f32[dim_offset]
-                    raw_k_regs[reg_base + dim_offset] = k_val
-                if cutlass.const_expr(cfg.l2norm):
-                    for dim_pair in cutlass.range_constexpr(4):
-                        k_even = raw_k_vec_f32[2 * dim_pair]
-                        k_odd = raw_k_vec_f32[2 * dim_pair + 1]
-                        kk_lo, kk_hi = ffma2(k_even, k_odd, k_even, k_odd, kk_lo, kk_hi)
+                row_group_start = cg0_local_warp * (cfg.b_t // cfg.cg0_warps_per_group)
+                lane_row_group = lane_idx // 8
+                lane_in_row_group = lane_idx - lane_row_group * 8
+                decay_row = row_group_start + lane_row_group
 
-            k_inv_norm = opaque_one
-            if cutlass.const_expr(cfg.l2norm):
-                k_sum_sq = kk_lo + kk_hi
-                k_sum_sq = k_sum_sq + cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, k_sum_sq, 4, 31, kind=nvvm.Shfl.BFLY))
-                k_sum_sq = k_sum_sq + cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, k_sum_sq, 2, 31, kind=nvvm.Shfl.BFLY))
-                k_sum_sq = k_sum_sq + cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, k_sum_sq, 1, 31, kind=nvvm.Shfl.BFLY))
-                k_inv_norm = cute.math.rsqrt(k_sum_sq + cutlass.Float32(L2_NORM_EPS), fastmath=True)
-                if steep_any != 0:
-                    if lane_in_row_group == 0:
-                        (sSteepNorm.data_ptr() + cg0_group_id * cfg.b_t + decay_row).store(k_inv_norm)
+                # ---- Gate prefix scan ----------------------------------------------------
+                gate_raw = cutlass.Array(cutlass.Float32, cfg.b_t, alignment=16)
+                if cutlass.const_expr(cfg.gate_dtype == cutlass.Float32):
+                    for row in cutlass.range_constexpr(cfg.b_t):
+                        gate_raw[row] = (sGate_ptr + (gate_row_offsets[row % 8] + row * 32)).load()
+                else:
+                    for row in cutlass.range_constexpr(cfg.b_t):
+                        gate_raw[row] = (sGate_ptr + (gate_row_offsets[row % 8] + row * 64)).load().to(cutlass.Float32)
+                g_prefix_regs = cutlass.Array(cutlass.Float32, cfg.b_t, alignment=16)
+                if cutlass.const_expr(cfg.safe_gate):
+                    for row in cutlass.range_constexpr(cfg.b_t):
+                        g_prefix_regs[row] = gate_scale(cfg, cg0_a_log_exp * (gate_raw[row] + cg0_dt_bias_value))
+                else:
+                    for row in cutlass.range_constexpr(cfg.b_t):
+                        g_prefix_regs[row] = gate_scale(cfg, gate_raw[row])
 
-            # ---- decay/restore operands: exp2(+-g) applied per key channel -----------
-            exp_g_regs = cutlass.Array(cutlass.Float32, dk_halves * 8, alignment=16)
-            for dim_half in cutlass.range_constexpr(dk_halves):
-                dim_base = dim_half * 64 + lane_in_row_group * 8
-                reg_base = dim_half * 8
-                for f32_group in cutlass.range_constexpr(2):
-                    f32_dim_base = dim_base + f32_group * 4
-                    f32_segment = f32_dim_base // 32
-                    f32_segment_dim = f32_dim_base - f32_segment * 32
-                    g_prefix_idx = f32_segment * (cfg.b_t * 32) + decay_row * 32 + swizzle_xor_128b(decay_row ^ f32_segment, f32_segment_dim, elem_bytes=4)
-                    exp_g_frag = (sGate_exchange_ptr + g_prefix_idx).load(count=4, alignment=16)
-                    f32_reg_base = reg_base + f32_group * 4
-                    for j in cutlass.range_constexpr(4):
-                        exp_g_regs[f32_reg_base + j] = exp_g_frag[j]
+                # ---- ragged tail chunk: padded rows carry no decay -----------------------
+                if chunk_start + cutlass.Int32(cfg.b_t) > batch_seqlen:
+                    for row in cutlass.range_constexpr(cfg.b_t):
+                        g_prefix_regs[row] = cutlass.Float32(0.0) if chunk_start + cutlass.Int32(row) >= batch_seqlen else g_prefix_regs[row]
 
-            for dim_half in cutlass.range_constexpr(dk_halves):
-                dim_base = dim_half * 64 + lane_in_row_group * 8
-                reg_base = dim_half * 8
-
-                # ---- K decay + K inv + K restore operands: K * exp2(+g), K * exp2(-g), K * exp2(g last - g) ----
-                exp_g_last_half = cutlass.Array(cutlass.Float32, 8, alignment=16)
-                for f32_group in cutlass.range_constexpr(2):
-                    f32_dim_base = dim_base + f32_group * 4
-                    f32_segment = f32_dim_base // 32
-                    f32_segment_dim = f32_dim_base - f32_segment * 32
-                    exp_g_last_idx = (
-                        f32_segment * (cfg.b_t * 32) + (cfg.b_t - 1) * 32 + swizzle_xor_128b(cfg.b_t - 1 ^ f32_segment, f32_segment_dim, elem_bytes=4)
-                    )
-                    exp_g_last_frag = (sGate_exchange_ptr + exp_g_last_idx).load(count=4, alignment=16)
-                    for j in cutlass.range_constexpr(4):
-                        exp_g_last_half[f32_group * 4 + j] = exp_g_last_frag[j]
-                k_decay_pack = cutlass.Array(cutlass.Int32, 4, alignment=16)
-                for pair_idx in cutlass.range_constexpr(4):
-                    dim0 = pair_idx * 2
-                    dim1 = dim0 + 1
-                    raw_reg_idx0 = reg_base + dim0
-                    raw_reg_idx1 = reg_base + dim1
-                    exp_g0, exp_neg_g0, exp_g_last0 = row_operand_scales(
-                        cfg,
-                        steep_bits,
-                        raw_reg_idx0,
-                        decay_row,
-                        dim_base + dim0,
-                        exp_g_regs[raw_reg_idx0],
-                        exp_g_last_half[dim0],
-                        sGate_exchange_ptr,
-                        steep_last_ptr,
-                    )
-                    exp_g1, exp_neg_g1, exp_g_last1 = row_operand_scales(
-                        cfg,
-                        steep_bits,
-                        raw_reg_idx1,
-                        decay_row,
-                        dim_base + dim1,
-                        exp_g_regs[raw_reg_idx1],
-                        exp_g_last_half[dim1],
-                        sGate_exchange_ptr,
-                        steep_last_ptr,
-                    )
-                    k_value0, k_value1 = fmul2(raw_k_regs[raw_reg_idx0], raw_k_regs[raw_reg_idx1], k_inv_norm, k_inv_norm)
-                    k_decay0, k_decay1 = fmul2(k_value0, k_value1, exp_g0, exp_g1)
-                    k_decay_pack[pair_idx] = fp32_to_fp16(k_decay0, k_decay1, dtype=cfg.io_dtype)
-                    k_inv0, k_inv1 = fmul2(k_value0, k_value1, exp_neg_g0, exp_neg_g1)
-                    k_inv_pack[dim_half * 4 + pair_idx] = fp32_to_fp16(k_inv0, k_inv1, dtype=cfg.io_dtype)
-                    k_restore0, k_restore1 = fmul2(k_inv0, k_inv1, exp_g_last0, exp_g_last1)
-                    k_restore_pack[dim_half * 4 + pair_idx] = fp32_to_fp16(k_restore0, k_restore1, dtype=cfg.io_dtype)
-
-                k_inv_vec = cutlass.Vector.from_elements(
-                    (
-                        k_inv_pack[dim_half * 4],
-                        k_inv_pack[dim_half * 4 + 1],
-                        k_inv_pack[dim_half * 4 + 2],
-                        k_inv_pack[dim_half * 4 + 3],
-                    ),
-                    cutlass.Int32,
-                ).bitcast(cfg.io_dtype)
-                k_decay_vec = cutlass.Vector.from_elements(
-                    (
-                        k_decay_pack[0],
-                        k_decay_pack[1],
-                        k_decay_pack[2],
-                        k_decay_pack[3],
-                    ),
-                    cutlass.Int32,
-                ).bitcast(cfg.io_dtype)
-                if cutlass.const_expr(dim_half == 0):
-                    bars.mb_decay_register_mma_done[decay_stage].wait(decay_free_parity)
-                    bars.mb_decay_tcgen05_done[decay_stage].wait(decay_free_parity)
-                f16_segment = dim_base // 64
-                f16_segment_dim = dim_base - f16_segment * 64
-                k_inv_swizzled_idx = f16_segment * (cfg.b_t * 64) + decay_row * 64 + swizzle_xor_128b(decay_row, f16_segment_dim, elem_bytes=2)
-                (sK_inv_ptr + k_inv_swizzled_idx).store(k_inv_vec, alignment=16)
-                decay_col = dim_base
-                decay_segment = decay_col // 64
-                decay_swizzled_idx = decay_segment * (cfg.b_t * 64) + swizzle_xor_128b(decay_row, decay_row * 64 + decay_col - decay_segment * 64, elem_bytes=2)
-                (sK_decay_ptr + decay_swizzled_idx).store(k_decay_vec, alignment=16)
-
-            # ---- steep key channels: publish the tile flags, exact KK corrections --------------
-            if cutlass.const_expr(cfg.steep_mode == STEEP_EXACT):
-                if lane_idx == 0:
-                    (sSteepTile.data_ptr() + decay_stage * cfg.cg0_warps_per_group + cg0_local_warp).store((steep_scan_ptr + cg0_local_warp).load())
-            if steep_any == 0:
-                nvvm.fence_proxy("async.shared", space="cta")
                 if cutlass.const_expr(cfg.steep_mode == STEEP_EXACT):
-                    nvvm.bar_warp_sync(cute.arch.FULL_MASK)
-                bars.mb_k_decay_inv_cg0_ready[decay_stage].arrive()
+                    for row in cutlass.range_constexpr(cfg.b_t):
+                        gate_raw[row] = g_prefix_regs[row]
 
-            # ---- K restore operand store ---------------------------------------------
-            bars.mb_k_restore_done[decay_stage].wait(decay_free_parity)
-            for dim_half in cutlass.range_constexpr(dk_halves):
-                dim_base = dim_half * 64 + lane_in_row_group * 8
-                f16_segment = dim_base // 64
-                f16_segment_dim = dim_base - f16_segment * 64
-                k_restore_idx = f16_segment * (cfg.b_t * 64) + decay_row * 64 + swizzle_xor_128b(decay_row, f16_segment_dim, elem_bytes=2)
-                k_restore_vec = cutlass.Vector.from_elements(
-                    (
-                        k_restore_pack[dim_half * 4],
-                        k_restore_pack[dim_half * 4 + 1],
-                        k_restore_pack[dim_half * 4 + 2],
-                        k_restore_pack[dim_half * 4 + 3],
-                    ),
-                    cutlass.Int32,
-                ).bitcast(cfg.io_dtype)
-                (sK_restore_ptr + k_restore_idx).store(k_restore_vec, alignment=16)
-            # ---- steep key channels (common/steep_decay.py): compute exact KK corrections;
-            # a steep tile publishes its K operands here instead of above ----
-            if steep_any != 0:
-                nvvm.barrier_cta_sync(cfg.cg0_group_sync_barrier_base_id + cg0_group_id, thread_count=cfg.cg0_threads_per_group)
-                steep_norm_ptr = None
-                if cutlass.const_expr(cfg.l2norm):
-                    steep_norm_ptr = sSteepNorm.data_ptr() + cg0_group_id * cfg.b_t
-                steep_row_corrections(
+                prefix_acc = cutlass.Float32(0.0)
+                for row_pair in cutlass.range_constexpr(cfg.b_t // 2):
+                    row0 = row_pair * 2
+                    row1 = row0 + 1
+                    gate0 = g_prefix_regs[row0]
+                    gate1 = g_prefix_regs[row1]
+                    prefix0, row_pair_sum = fadd2(prefix_acc, gate0, gate0, gate1)
+                    prefix1 = prefix_acc + row_pair_sum
+                    g_prefix_regs[row0] = prefix0
+                    g_prefix_regs[row1] = prefix1
+                    prefix_acc = prefix1
+
+                # ---- exp2(g): stage prefixes + final-token decay -------------------------
+                # Alternate scan words: a mild tile has no final group barrier, so
+                # another warp may start the next scan while this tile still reads them.
+                steep_scan_stage = (local_chunk_idx // cfg.cg0_group_count) % 2
+                steep_scan_ptr = sSteepScan.data_ptr() + (cg0_group_id * 2 + steep_scan_stage) * cfg.cg0_warps_per_group
+                steep_last_ptr = sSteepLast.data_ptr() + cg0_group_id * cfg.d_k
+                encode_gate_exchange(
                     cfg,
-                    steep_bits,
-                    decay_row,
-                    lane_in_row_group,
-                    k_inv_norm,
-                    k_inv_norm,
-                    sGate_exchange_ptr,
-                    steep_last_ptr,
+                    prefix_acc,
                     sK_ptr,
-                    None,
-                    None,
-                    steep_norm_ptr,
-                    sK_inv_ptr,
-                    sK_decay_ptr,
-                    None,
-                    sSteepCorr.data_ptr() + decay_stage * (2 * cfg.b_t * cfg.b_t),
+                    channel_dim,
+                    channel_rows,
+                    mSteepSlot,
+                    lane_idx,
+                    cg0_local_warp,
+                    gate_raw,
+                    g_prefix_regs,
+                    steep_scan_ptr,
+                    steep_last_ptr,
                 )
-                # Finish reading the per-group scratch before the next chunk can reuse it.
-                # Each correction writer publishes its own stores below.
+
+                # Raw FP32 gates and prefixes alias, but their lane mappings differ.
+                # Finish every lane's raw loads before any lane overwrites the tile.
+                if cutlass.const_expr(cfg.gate_dtype == cutlass.Float32):
+                    nvvm.bar_warp_sync(cute.arch.FULL_MASK)
+                for row_off in cutlass.range_constexpr(store_rows):
+                    if cutlass.const_expr(channel_rows < cfg.threads_per_warp):
+                        row = store_row_base + cutlass.Int32(row_off)
+                        value = g_prefix_regs[row_off + cfg.b_t // 2] if lane_idx >= cutlass.Int32(channel_rows) else g_prefix_regs[row_off]
+                        prefix_idx = prefix_seg_base + swizzle_xor_128b(row ^ prefix_segment, row * 32 + prefix_col, elem_bytes=4)
+                    else:
+                        value = g_prefix_regs[row_off]
+                        prefix_idx = prefix_row_offsets[row_off % 8] + row_off * 32
+                    (sGate_exchange_ptr + prefix_idx).store(value)
                 nvvm.barrier_cta_sync(cfg.cg0_group_sync_barrier_base_id + cg0_group_id, thread_count=cfg.cg0_threads_per_group)
+                bars.mb_gate_exchange_ready[raw_stage].arrive()
+                steep_any = steep_tile_mask(cfg, steep_scan_ptr)
+                steep_bits = cutlass.Int32(0)
+                if steep_any != 0:
+                    steep_bits = lane_steep_bits(cfg, steep_scan_ptr, lane_in_row_group, channel_rows)
+
+                k_inv_pack = cutlass.Array(cutlass.Int32, dk_halves * 4, alignment=16)
+                k_restore_pack = cutlass.Array(cutlass.Int32, dk_halves * 4, alignment=16)
+                raw_k_regs = cutlass.Array(cutlass.Float32, dk_halves * 8, alignment=16)
+
+                # ---- optional K L2-norm + K inv stage ------------------------------------
+                if cutlass.const_expr(cfg.l2norm):
+                    kk_lo = opaque_f32_zero()
+                    kk_hi = opaque_f32_zero()
+                for dim_half in cutlass.range_constexpr(dk_halves):
+                    dim_base = dim_half * 64 + lane_in_row_group * 8
+                    reg_base = dim_half * 8
+                    f16_segment = dim_base // 64
+                    f16_segment_dim = dim_base - f16_segment * 64
+                    raw_f16_idx = f16_segment * (cfg.b_t * 64) + decay_row * 64 + swizzle_xor_128b(decay_row, f16_segment_dim, elem_bytes=2)
+                    raw_k_frag = (sK_ptr + raw_f16_idx).load(count=8, alignment=16)
+                    raw_k_vec_f32 = raw_k_frag.to(cutlass.Float32)
+                    for dim_offset in cutlass.range_constexpr(8):
+                        k_val = raw_k_vec_f32[dim_offset]
+                        raw_k_regs[reg_base + dim_offset] = k_val
+                    if cutlass.const_expr(cfg.l2norm):
+                        for dim_pair in cutlass.range_constexpr(4):
+                            k_even = raw_k_vec_f32[2 * dim_pair]
+                            k_odd = raw_k_vec_f32[2 * dim_pair + 1]
+                            kk_lo, kk_hi = ffma2(k_even, k_odd, k_even, k_odd, kk_lo, kk_hi)
+
+                k_inv_norm = opaque_one
+                if cutlass.const_expr(cfg.l2norm):
+                    k_sum_sq = kk_lo + kk_hi
+                    k_sum_sq = k_sum_sq + cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, k_sum_sq, 4, 31, kind=nvvm.Shfl.BFLY))
+                    k_sum_sq = k_sum_sq + cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, k_sum_sq, 2, 31, kind=nvvm.Shfl.BFLY))
+                    k_sum_sq = k_sum_sq + cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, k_sum_sq, 1, 31, kind=nvvm.Shfl.BFLY))
+                    k_inv_norm = cute.math.rsqrt(k_sum_sq + cutlass.Float32(L2_NORM_EPS), fastmath=True)
+                    if steep_any != 0:
+                        if lane_in_row_group == 0:
+                            (sSteepNorm.data_ptr() + cg0_group_id * cfg.b_t + decay_row).store(k_inv_norm)
+
+                # ---- decay/restore operands: exp2(+-g) applied per key channel -----------
+                exp_g_regs = cutlass.Array(cutlass.Float32, dk_halves * 8, alignment=16)
+                for dim_half in cutlass.range_constexpr(dk_halves):
+                    dim_base = dim_half * 64 + lane_in_row_group * 8
+                    reg_base = dim_half * 8
+                    for f32_group in cutlass.range_constexpr(2):
+                        f32_dim_base = dim_base + f32_group * 4
+                        f32_segment = f32_dim_base // 32
+                        f32_segment_dim = f32_dim_base - f32_segment * 32
+                        g_prefix_idx = f32_segment * (cfg.b_t * 32) + decay_row * 32 + swizzle_xor_128b(decay_row ^ f32_segment, f32_segment_dim, elem_bytes=4)
+                        exp_g_frag = (sGate_exchange_ptr + g_prefix_idx).load(count=4, alignment=16)
+                        f32_reg_base = reg_base + f32_group * 4
+                        for j in cutlass.range_constexpr(4):
+                            exp_g_regs[f32_reg_base + j] = exp_g_frag[j]
+
+                for dim_half in cutlass.range_constexpr(dk_halves):
+                    dim_base = dim_half * 64 + lane_in_row_group * 8
+                    reg_base = dim_half * 8
+
+                    # ---- K decay + K inv + K restore operands: K * exp2(+g), K * exp2(-g), K * exp2(g last - g) ----
+                    exp_g_last_half = cutlass.Array(cutlass.Float32, 8, alignment=16)
+                    for f32_group in cutlass.range_constexpr(2):
+                        f32_dim_base = dim_base + f32_group * 4
+                        f32_segment = f32_dim_base // 32
+                        f32_segment_dim = f32_dim_base - f32_segment * 32
+                        exp_g_last_idx = (
+                            f32_segment * (cfg.b_t * 32) + (cfg.b_t - 1) * 32 + swizzle_xor_128b(cfg.b_t - 1 ^ f32_segment, f32_segment_dim, elem_bytes=4)
+                        )
+                        exp_g_last_frag = (sGate_exchange_ptr + exp_g_last_idx).load(count=4, alignment=16)
+                        for j in cutlass.range_constexpr(4):
+                            exp_g_last_half[f32_group * 4 + j] = exp_g_last_frag[j]
+                    k_decay_pack = cutlass.Array(cutlass.Int32, 4, alignment=16)
+                    for pair_idx in cutlass.range_constexpr(4):
+                        dim0 = pair_idx * 2
+                        dim1 = dim0 + 1
+                        raw_reg_idx0 = reg_base + dim0
+                        raw_reg_idx1 = reg_base + dim1
+                        exp_g0, exp_neg_g0, exp_g_last0 = row_operand_scales(
+                            cfg,
+                            steep_bits,
+                            raw_reg_idx0,
+                            decay_row,
+                            dim_base + dim0,
+                            exp_g_regs[raw_reg_idx0],
+                            exp_g_last_half[dim0],
+                            sGate_exchange_ptr,
+                            steep_last_ptr,
+                        )
+                        exp_g1, exp_neg_g1, exp_g_last1 = row_operand_scales(
+                            cfg,
+                            steep_bits,
+                            raw_reg_idx1,
+                            decay_row,
+                            dim_base + dim1,
+                            exp_g_regs[raw_reg_idx1],
+                            exp_g_last_half[dim1],
+                            sGate_exchange_ptr,
+                            steep_last_ptr,
+                        )
+                        k_value0, k_value1 = fmul2(raw_k_regs[raw_reg_idx0], raw_k_regs[raw_reg_idx1], k_inv_norm, k_inv_norm)
+                        k_decay0, k_decay1 = fmul2(k_value0, k_value1, exp_g0, exp_g1)
+                        k_decay_pack[pair_idx] = fp32_to_fp16(k_decay0, k_decay1, dtype=cfg.io_dtype)
+                        k_inv0, k_inv1 = fmul2(k_value0, k_value1, exp_neg_g0, exp_neg_g1)
+                        k_inv_pack[dim_half * 4 + pair_idx] = fp32_to_fp16(k_inv0, k_inv1, dtype=cfg.io_dtype)
+                        k_restore0, k_restore1 = fmul2(k_inv0, k_inv1, exp_g_last0, exp_g_last1)
+                        k_restore_pack[dim_half * 4 + pair_idx] = fp32_to_fp16(k_restore0, k_restore1, dtype=cfg.io_dtype)
+
+                    k_inv_vec = cutlass.Vector.from_elements(
+                        (
+                            k_inv_pack[dim_half * 4],
+                            k_inv_pack[dim_half * 4 + 1],
+                            k_inv_pack[dim_half * 4 + 2],
+                            k_inv_pack[dim_half * 4 + 3],
+                        ),
+                        cutlass.Int32,
+                    ).bitcast(cfg.io_dtype)
+                    k_decay_vec = cutlass.Vector.from_elements(
+                        (
+                            k_decay_pack[0],
+                            k_decay_pack[1],
+                            k_decay_pack[2],
+                            k_decay_pack[3],
+                        ),
+                        cutlass.Int32,
+                    ).bitcast(cfg.io_dtype)
+                    if cutlass.const_expr(dim_half == 0):
+                        bars.mb_decay_register_mma_done[decay_stage].wait(decay_free_parity)
+                        bars.mb_decay_tcgen05_done[decay_stage].wait(decay_free_parity)
+                    f16_segment = dim_base // 64
+                    f16_segment_dim = dim_base - f16_segment * 64
+                    k_inv_swizzled_idx = f16_segment * (cfg.b_t * 64) + decay_row * 64 + swizzle_xor_128b(decay_row, f16_segment_dim, elem_bytes=2)
+                    (sK_inv_ptr + k_inv_swizzled_idx).store(k_inv_vec, alignment=16)
+                    decay_col = dim_base
+                    decay_segment = decay_col // 64
+                    decay_swizzled_idx = decay_segment * (cfg.b_t * 64) + swizzle_xor_128b(decay_row, decay_row * 64 + decay_col - decay_segment * 64, elem_bytes=2)
+                    (sK_decay_ptr + decay_swizzled_idx).store(k_decay_vec, alignment=16)
+
+                # ---- steep key channels: publish the tile flags, exact KK corrections --------------
+                if cutlass.const_expr(cfg.steep_mode == STEEP_EXACT):
+                    if lane_idx == 0:
+                        (sSteepTile.data_ptr() + decay_stage * cfg.cg0_warps_per_group + cg0_local_warp).store((steep_scan_ptr + cg0_local_warp).load())
+                if steep_any == 0:
+                    nvvm.fence_proxy("async.shared", space="cta")
+                    if cutlass.const_expr(cfg.steep_mode == STEEP_EXACT):
+                        nvvm.bar_warp_sync(cute.arch.FULL_MASK)
+                    bars.mb_k_decay_inv_cg0_ready[decay_stage].arrive()
+
+                # ---- K restore operand store ---------------------------------------------
+                bars.mb_k_restore_done[decay_stage].wait(decay_free_parity)
+                for dim_half in cutlass.range_constexpr(dk_halves):
+                    dim_base = dim_half * 64 + lane_in_row_group * 8
+                    f16_segment = dim_base // 64
+                    f16_segment_dim = dim_base - f16_segment * 64
+                    k_restore_idx = f16_segment * (cfg.b_t * 64) + decay_row * 64 + swizzle_xor_128b(decay_row, f16_segment_dim, elem_bytes=2)
+                    k_restore_vec = cutlass.Vector.from_elements(
+                        (
+                            k_restore_pack[dim_half * 4],
+                            k_restore_pack[dim_half * 4 + 1],
+                            k_restore_pack[dim_half * 4 + 2],
+                            k_restore_pack[dim_half * 4 + 3],
+                        ),
+                        cutlass.Int32,
+                    ).bitcast(cfg.io_dtype)
+                    (sK_restore_ptr + k_restore_idx).store(k_restore_vec, alignment=16)
+                # ---- steep key channels (common/steep_decay.py): compute exact KK corrections;
+                # a steep tile publishes its K operands here instead of above ----
+                if steep_any != 0:
+                    nvvm.barrier_cta_sync(cfg.cg0_group_sync_barrier_base_id + cg0_group_id, thread_count=cfg.cg0_threads_per_group)
+                    steep_norm_ptr = None
+                    if cutlass.const_expr(cfg.l2norm):
+                        steep_norm_ptr = sSteepNorm.data_ptr() + cg0_group_id * cfg.b_t
+                    steep_row_corrections(
+                        cfg,
+                        steep_bits,
+                        decay_row,
+                        lane_in_row_group,
+                        k_inv_norm,
+                        k_inv_norm,
+                        sGate_exchange_ptr,
+                        steep_last_ptr,
+                        sK_ptr,
+                        None,
+                        None,
+                        steep_norm_ptr,
+                        sK_inv_ptr,
+                        sK_decay_ptr,
+                        None,
+                        sSteepCorr.data_ptr() + decay_stage * (2 * cfg.b_t * cfg.b_t),
+                    )
+                    # Finish reading the per-group scratch before the next chunk can reuse it.
+                    # Each correction writer publishes its own stores below.
+                    nvvm.barrier_cta_sync(cfg.cg0_group_sync_barrier_base_id + cg0_group_id, thread_count=cfg.cg0_threads_per_group)
+                    nvvm.fence_proxy("async.shared", space="cta")
+                    if cutlass.const_expr(cfg.steep_mode == STEEP_EXACT):
+                        nvvm.bar_warp_sync(cute.arch.FULL_MASK)
+                    bars.mb_k_decay_inv_cg0_ready[decay_stage].arrive()
                 nvvm.fence_proxy("async.shared", space="cta")
                 if cutlass.const_expr(cfg.steep_mode == STEEP_EXACT):
                     nvvm.bar_warp_sync(cute.arch.FULL_MASK)
-                bars.mb_k_decay_inv_cg0_ready[decay_stage].arrive()
-            nvvm.fence_proxy("async.shared", space="cta")
-            if cutlass.const_expr(cfg.steep_mode == STEEP_EXACT):
-                nvvm.bar_warp_sync(cute.arch.FULL_MASK)
-            bars.mb_qk_scale_ready[qk_scale_ready_stage].arrive()
+                bars.mb_qk_scale_ready[qk_scale_ready_stage].arrive()
 
-            # ---- state stage, left key half: pack, publish, fp32 decay ---------------
-            if cum_chunk > 0:
-                update_count = chunk_count - cutlass.Uint32(1)
-                bars.mb_state_acc_cg0_done[cutlass.Int32(update_count % cfg.smem_decay_stages)].wait(cutlass.Int32((update_count // cfg.smem_decay_stages) % 2))
-            if local_chunk_idx > 0:
-                l_state_vecs = []
-                for b in cutlass.range_constexpr(dk_halves):
-                    l_state_vecs.append(nvvm.tcgen05_ld("32x32b", nvvm.make_tmem_ptr(row_lo_addr + state_col_id + b * 32, cutlass.Float32), num=32))
-                l_packed_blocks = []
-                for b in cutlass.range_constexpr(dk_halves):
-                    l_packed = cutlass.Array(cutlass.Int32, 16, alignment=16)
-                    for packed_col in cutlass.range_constexpr(16):
-                        l_packed[packed_col] = fp32_to_fp16(l_state_vecs[b][2 * packed_col], l_state_vecs[b][2 * packed_col + 1], dtype=cfg.io_dtype)
-                    nvvm.tcgen05_st("32x32b", nvvm.make_tmem_ptr(row_lo_addr + packed_col_id + b * 16, cutlass.Int8), l_packed[0:16])
-                    l_packed_blocks.append(l_packed)
-                nvvm.tcgen05_wait("store")
-                bars.mb_state_input_cg0_ready.arrive()
+                # ---- state stage, left key half: pack, publish, fp32 decay ---------------
+                if cum_chunk > 0:
+                    update_count = chunk_count - cutlass.Uint32(1)
+                    bars.mb_state_acc_cg0_done[cutlass.Int32(update_count % cfg.smem_decay_stages)].wait(cutlass.Int32((update_count // cfg.smem_decay_stages) % 2))
+                if local_chunk_idx > 0:
+                    l_state_vecs = []
+                    for b in cutlass.range_constexpr(dk_halves):
+                        l_state_vecs.append(nvvm.tcgen05_ld("32x32b", nvvm.make_tmem_ptr(row_lo_addr + state_col_id + b * 32, cutlass.Float32), num=32))
+                    if cutlass.const_expr(cfg.anchor_pieces):
+                        if chunk_idx == proof_piece_start(batch_num_chunks, cutlass.Int32(cfg.anchor_pieces + 1), cfg.proof_pieces):
+                            row = cg0_local_warp * cfg.threads_per_warp + lane_idx
+                            verify_anchor(mState_out, mAnchorState, head_o, row, cutlass.Int32(0), l_state_vecs, 32, elect_one)
+                    l_packed_blocks = []
+                    for b in cutlass.range_constexpr(dk_halves):
+                        l_packed = cutlass.Array(cutlass.Int32, 16, alignment=16)
+                        for packed_col in cutlass.range_constexpr(16):
+                            l_packed[packed_col] = fp32_to_fp16(l_state_vecs[b][2 * packed_col], l_state_vecs[b][2 * packed_col + 1], dtype=cfg.io_dtype)
+                        nvvm.tcgen05_st("32x32b", nvvm.make_tmem_ptr(row_lo_addr + packed_col_id + b * 16, cutlass.Int8), l_packed[0:16])
+                        l_packed_blocks.append(l_packed)
+                    nvvm.tcgen05_wait("store")
+                    bars.mb_state_input_cg0_ready.arrive()
 
-                # ---- fp32 decay of the left key half: state *= exp2(g last) ----------
-                for b in cutlass.range_constexpr(dk_halves):
-                    l_scaled = []
-                    for scale_group in cutlass.range_constexpr(8):
-                        scale_dim = b * 32 + scale_group * 4
-                        scale_segment = scale_dim // 32
-                        scale_idx = (
-                            scale_segment * (cfg.b_t * 32)
-                            + (cfg.b_t - 1) * 32
-                            + swizzle_xor_128b(cfg.b_t - 1 ^ scale_segment, scale_dim - scale_segment * 32, elem_bytes=4)
-                        )
-                        l_scale_frag = (sGate_exchange_ptr + scale_idx).load(count=4, alignment=16)
-                        for t in cutlass.range_constexpr(2):
-                            l_s0, l_s1 = fmul2(
-                                l_state_vecs[b][scale_group * 4 + 2 * t],
-                                l_state_vecs[b][scale_group * 4 + 2 * t + 1],
-                                l_scale_frag[2 * t],
-                                l_scale_frag[2 * t + 1],
+                    # ---- fp32 decay of the left key half: state *= exp2(g last) ----------
+                    for b in cutlass.range_constexpr(dk_halves):
+                        l_scaled = []
+                        for scale_group in cutlass.range_constexpr(8):
+                            scale_dim = b * 32 + scale_group * 4
+                            scale_segment = scale_dim // 32
+                            scale_idx = (
+                                scale_segment * (cfg.b_t * 32)
+                                + (cfg.b_t - 1) * 32
+                                + swizzle_xor_128b(cfg.b_t - 1 ^ scale_segment, scale_dim - scale_segment * 32, elem_bytes=4)
                             )
-                            l_scaled += [l_s0, l_s1]
-                    nvvm.tcgen05_st(
-                        "32x32b",
-                        nvvm.make_tmem_ptr(row_lo_addr + state_col_id + b * 32, cutlass.Float32),
-                        cutlass.Vector.from_elements(tuple(l_scaled), cutlass.Float32),
-                    )
-                nvvm.tcgen05_wait("store")
+                            l_scale_frag = (sGate_exchange_ptr + scale_idx).load(count=4, alignment=16)
+                            for t in cutlass.range_constexpr(2):
+                                l_s0, l_s1 = fmul2(
+                                    l_state_vecs[b][scale_group * 4 + 2 * t],
+                                    l_state_vecs[b][scale_group * 4 + 2 * t + 1],
+                                    l_scale_frag[2 * t],
+                                    l_scale_frag[2 * t + 1],
+                                )
+                                l_scaled += [l_s0, l_s1]
+                        nvvm.tcgen05_st(
+                            "32x32b",
+                            nvvm.make_tmem_ptr(row_lo_addr + state_col_id + b * 32, cutlass.Float32),
+                            cutlass.Vector.from_elements(tuple(l_scaled), cutlass.Float32),
+                        )
+                    nvvm.tcgen05_wait("store")
 
-                # ---- checkpoint row, left key half: the packed operand words ---------
-                if cutlass.const_expr(cfg.enable_checkpoints):
-                    checkpoint_row = chunk_idx % checkpoint_chunks == 0
-                    checkpoint_row = checkpoint_row and chunk_idx >= write_start
-                    if checkpoint_row:
-                        checkpoint_row_idx = (
-                            checkpoint_row_base + checkpoint_seed_rows + (chunk_idx - cutlass.Int32(1)) // checkpoint_chunks - checkpoint_lo_quotient
-                        )
-                        checkpoint_row_stage = checkpoint_row_idx % cutlass.Int32(cfg.smem_checkpoint_stages)
-                        bars.mb_checkpoint_tmastg_done[checkpoint_row_stage].wait(
-                            (checkpoint_row_idx // cutlass.Int32(cfg.smem_checkpoint_stages) + cutlass.Int32(1)) % 2
-                        )
-                        checkpoint_row_addr = checkpoint_row_stage * (cfg.d_k * cfg.d_v)
-                        if checkpoint_row_valid:
-                            for b in cutlass.range_constexpr(dk_halves):
-                                for word_group in cutlass.range_constexpr(4):
-                                    dk = b * 32 + word_group * 8
-                                    row_addr = (
-                                        checkpoint_row_addr
-                                        + (dk // 64) * (cfg.d_v * 64)
-                                        + checkpoint_row_dim * 64
-                                        + swizzle_xor_128b(checkpoint_row_dim, dk % 64, elem_bytes=2)
-                                    )
-                                    (sCheckpoint_ptr + row_addr).store(
-                                        cutlass.Vector.from_elements(tuple(l_packed_blocks[b][word_group * 4 + t] for t in range(4)), cutlass.Int32).bitcast(
-                                            cfg.io_dtype
-                                        ),
-                                        alignment=16,
-                                    )
-                        nvvm.fence_proxy("async.shared", space="cta")
-                        bars.mb_checkpoint_tmastg_ready[checkpoint_row_stage].arrive()
-            bars.mb_u_input_ready.arrive()
-            bars.mb_raw_done[raw_stage].arrive()
+                    # ---- checkpoint row, left key half: the packed operand words ---------
+                    if cutlass.const_expr(cfg.enable_checkpoints):
+                        checkpoint_row = chunk_idx % checkpoint_chunks == 0
+                        checkpoint_row = checkpoint_row and chunk_idx >= write_start
+                        if checkpoint_row:
+                            checkpoint_row_idx = (
+                                checkpoint_row_base + checkpoint_seed_rows + (chunk_idx - cutlass.Int32(1)) // checkpoint_chunks - checkpoint_lo_quotient
+                            )
+                            checkpoint_row_stage = checkpoint_row_idx % cutlass.Int32(cfg.smem_checkpoint_stages)
+                            bars.mb_checkpoint_tmastg_done[checkpoint_row_stage].wait(
+                                (checkpoint_row_idx // cutlass.Int32(cfg.smem_checkpoint_stages) + cutlass.Int32(1)) % 2
+                            )
+                            checkpoint_row_addr = checkpoint_row_stage * (cfg.d_k * cfg.d_v)
+                            if checkpoint_row_valid:
+                                for b in cutlass.range_constexpr(dk_halves):
+                                    for word_group in cutlass.range_constexpr(4):
+                                        dk = b * 32 + word_group * 8
+                                        row_addr = (
+                                            checkpoint_row_addr
+                                            + (dk // 64) * (cfg.d_v * 64)
+                                            + checkpoint_row_dim * 64
+                                            + swizzle_xor_128b(checkpoint_row_dim, dk % 64, elem_bytes=2)
+                                        )
+                                        (sCheckpoint_ptr + row_addr).store(
+                                            cutlass.Vector.from_elements(tuple(l_packed_blocks[b][word_group * 4 + t] for t in range(4)), cutlass.Int32).bitcast(
+                                                cfg.io_dtype
+                                            ),
+                                            alignment=16,
+                                        )
+                            nvvm.fence_proxy("async.shared", space="cta")
+                            bars.mb_checkpoint_tmastg_ready[checkpoint_row_stage].arrive()
+                bars.mb_u_input_ready.arrive()
+                bars.mb_raw_done[raw_stage].arrive()
+        if cutlass.const_expr(cfg.proof_chunk):
+            if accepted:
+                num_chunks_tile = cutlass.Int32(cfg.proof_chunk)
         if cutlass.const_expr(cfg.enable_checkpoints):
             if num_chunks_tile > 0:
                 checkpoint_row_base = checkpoint_row_base + checkpoint_seed_rows + (write_end - cutlass.Int32(1)) // checkpoint_chunks - checkpoint_lo_quotient
         cum_chunk_base += num_chunks_tile
         tile_idx, scheduler_state = scheduler_next_tile(cfg, bars, sScheduler, scheduler_state, elect_one, rz)
+
+
+@cute.jit
+def compare_terminal_state(cfg, mState_out, seq, head, row, lane, row_group, state_address, certificate_slot):
+    # Intermediate seeded pieces read the proposed next seed without modifying it.
+    # Every warp certifies its 32 independent value rows, including every FP32 bit.
+    expected = (mState_out.iterator + mState_out.layout((seq, head, row, 0))).raw_ptr().toint(cutlass.Int64)
+    mismatch = cutlass.Int32(0)
+    for start in cutlass.range_constexpr(0, cfg.d_k, 32):
+        state = nvvm.tcgen05_ld("32x32b", nvvm.make_tmem_ptr(state_address + start, cutlass.Float32), num=32)
+        for group in cutlass.range_constexpr(8):
+            words = ld_global_v4(expected + (start + group * 4) * 4, cutlass.Int32)
+            for col in cutlass.range_constexpr(4):
+                mismatch = mismatch | (state[group * 4 + col].bitcast(cutlass.Int32) ^ words[col])
+    same = nvvm.vote_sync(0xFFFFFFFF, mismatch == 0, "all")
+    if lane == 0:
+        mState_out[certificate_slot, head, seq, row_group] = cutlass.Float32(1.0) if same else cutlass.Float32(0.0)
 
 
 @cute.jit
@@ -1336,6 +1582,8 @@ def compute1_warp_group(
     sTmem_base,
     warp_idx,
     mState_out,
+    mAnchorState,
+    mPublicState,
     mState_init,
     mComposed,
     mSeedCheckpoints,
@@ -1845,183 +2093,205 @@ def compute1_warp_group(
                     checkpoint_phase = cutlass.Int32(0)
             raw_index = advance(raw_index, cfg.smem_raw_stages)
 
-        for local_chunk_idx in cutlass.range(1, num_chunks_tile, 1, unroll=1):
-            chunk_idx = compute_start + local_chunk_idx
-            cum_chunk = cum_chunk_base + local_chunk_idx
-            raw_stage = raw_index.idx
-            raw_phase = raw_index.phase
-            sV_ptr = sV_raw.data_ptr() + raw_stage * (cfg.d_v * cfg.b_t)
-            sBeta_ptr = sBeta_raw.data_ptr() + raw_stage * cfg.b_t
-            if cutlass.const_expr(not cfg.v_is_zero):
-                bars.mb_raw_ready[raw_stage].wait(raw_phase)
-            bars.mb_beta_ready[raw_stage].wait(raw_phase)
-            raw_index = advance(raw_index, cfg.smem_raw_stages)
+        trial_length = num_chunks_tile
+        accepted = cutlass.Boolean(False)
+        for window in cutlass.range(2 if cfg.proof_chunk else 1, unroll=1):
+            first = cutlass.Int32(1)
+            limit = trial_length
+            if cutlass.const_expr(cfg.proof_chunk):
+                cut = cutlass.Int32(cfg.proof_chunk)
+                if window == 0:
+                    limit = cutlass.min(trial_length, cut)
+                elif trial_length > cut:
+                    first = cut
+                    accepted = proof_available(bars)
+                    if accepted:
+                        limit = cut
+                else:
+                    first = trial_length
+            for local_chunk_idx in cutlass.range(first, limit, 1, unroll=1):
+                chunk_idx = compute_start + local_chunk_idx
+                cum_chunk = cum_chunk_base + local_chunk_idx
+                raw_stage = raw_index.idx
+                raw_phase = raw_index.phase
+                sV_ptr = sV_raw.data_ptr() + raw_stage * (cfg.d_v * cfg.b_t)
+                sBeta_ptr = sBeta_raw.data_ptr() + raw_stage * cfg.b_t
+                if cutlass.const_expr(not cfg.v_is_zero):
+                    bars.mb_raw_ready[raw_stage].wait(raw_phase)
+                bars.mb_beta_ready[raw_stage].wait(raw_phase)
+                raw_index = advance(raw_index, cfg.smem_raw_stages)
 
-            # ---- state stage, right key half: pack, publish, fp32 decay --------------
-            bars.mb_state_acc_cg1_done[state_update_index.idx].wait(state_update_index.phase)
-            state_update_index = advance(state_update_index, cfg.smem_decay_stages)
-            state_vecs = []
-            for i in cutlass.range_constexpr(state_blocks_per_half, cfg.d_k // 16):
-                state_vecs.append(nvvm.tcgen05_ld("32x32b", nvvm.make_tmem_ptr(row_lo_addr + state_col_id + i * 16, cutlass.Float32), num=16))
+                # ---- state stage, right key half: pack, publish, fp32 decay --------------
+                bars.mb_state_acc_cg1_done[state_update_index.idx].wait(state_update_index.phase)
+                state_update_index = advance(state_update_index, cfg.smem_decay_stages)
+                state_vecs = []
+                for i in cutlass.range_constexpr(state_blocks_per_half, cfg.d_k // 16):
+                    state_vecs.append(nvvm.tcgen05_ld("32x32b", nvvm.make_tmem_ptr(row_lo_addr + state_col_id + i * 16, cutlass.Float32), num=16))
+                if cutlass.const_expr(cfg.anchor_pieces):
+                    if chunk_idx == proof_piece_start(batch_num_chunks, cutlass.Int32(cfg.anchor_pieces + 1), cfg.proof_pieces):
+                        verify_anchor(mState_out, mAnchorState, head_o, value_dim, cutlass.Int32(64), state_vecs, 16, elect_one)
 
-            packed_blocks = []
-            for i in cutlass.range_constexpr(state_blocks_per_half, cfg.d_k // 16):
-                packed_state = cutlass.Array(cutlass.Int32, 8, alignment=16)
-                for packed_col in cutlass.range_constexpr(8):
-                    packed_state[packed_col] = fp32_to_fp16(
-                        state_vecs[i - state_blocks_per_half][2 * packed_col], state_vecs[i - state_blocks_per_half][2 * packed_col + 1], dtype=cfg.io_dtype
-                    )
-                nvvm.tcgen05_st(
-                    "32x32b",
-                    nvvm.make_tmem_ptr(row_lo_addr + packed_col_id + i * 8, cutlass.Int8),
-                    packed_state[0:8],
-                )
-                packed_blocks.append(packed_state)
-
-            # ---- fp32 decay of the right key half: state *= exp2(g last) -------------
-            bars.mb_gate_exchange_ready[raw_stage].wait(raw_phase)
-            sGate_exchange_ptr = sGate_exchange_raw.data_ptr() + (cum_chunk % cfg.gate_exchange_stages) * (cfg.d_k * cfg.b_t)
-            scaled_blocks = []
-            for i in cutlass.range_constexpr(state_blocks_per_half, cfg.d_k // 16):
-                scaled = []
-                for scale_group in cutlass.range_constexpr(4):
-                    scale_dim = i * 16 + scale_group * 4
-                    scale_segment = scale_dim // 32
-                    scale_idx = (
-                        scale_segment * (cfg.b_t * 32)
-                        + (cfg.b_t - 1) * 32
-                        + swizzle_xor_128b(cfg.b_t - 1 ^ scale_segment, scale_dim - scale_segment * 32, elem_bytes=4)
-                    )
-                    scale_frag = (sGate_exchange_ptr + scale_idx).load(count=4, alignment=16)
-                    for t in cutlass.range_constexpr(2):
-                        s0, s1 = fmul2(
-                            state_vecs[i - state_blocks_per_half][scale_group * 4 + 2 * t],
-                            state_vecs[i - state_blocks_per_half][scale_group * 4 + 2 * t + 1],
-                            scale_frag[2 * t],
-                            scale_frag[2 * t + 1],
+                packed_blocks = []
+                for i in cutlass.range_constexpr(state_blocks_per_half, cfg.d_k // 16):
+                    packed_state = cutlass.Array(cutlass.Int32, 8, alignment=16)
+                    for packed_col in cutlass.range_constexpr(8):
+                        packed_state[packed_col] = fp32_to_fp16(
+                            state_vecs[i - state_blocks_per_half][2 * packed_col], state_vecs[i - state_blocks_per_half][2 * packed_col + 1], dtype=cfg.io_dtype
                         )
-                        scaled += [s0, s1]
-                scaled_blocks.append(scaled)
-            nvvm.tcgen05_wait("store")
-            bars.mb_state_input_cg1_ready.arrive()
-            for i in cutlass.range_constexpr(state_blocks_per_half, cfg.d_k // 16):
-                nvvm.tcgen05_st(
-                    "32x32b",
-                    nvvm.make_tmem_ptr(row_lo_addr + state_col_id + i * 16, cutlass.Float32),
-                    cutlass.Vector.from_elements(tuple(scaled_blocks[i - state_blocks_per_half]), cutlass.Float32),
-                )
-
-            # ---- checkpoint row, right key half: the packed operand words ------------
-            if cutlass.const_expr(cfg.enable_checkpoints):
-                checkpoint_row = checkpoint_phase == 0
-                checkpoint_row = checkpoint_row and chunk_idx >= write_start
-                if checkpoint_row:
-                    checkpoint_row_idx = checkpoint_row_count
-                    checkpoint_row_stage = checkpoint_row_idx % cutlass.Int32(cfg.smem_checkpoint_stages)
-                    bars.mb_checkpoint_tmastg_done[checkpoint_row_stage].wait(
-                        (checkpoint_row_idx // cutlass.Int32(cfg.smem_checkpoint_stages) + cutlass.Int32(1)) % 2
+                    nvvm.tcgen05_st(
+                        "32x32b",
+                        nvvm.make_tmem_ptr(row_lo_addr + packed_col_id + i * 8, cutlass.Int8),
+                        packed_state[0:8],
                     )
-                    checkpoint_row_addr = checkpoint_row_stage * (cfg.d_k * cfg.d_v)
-                    if state_row_valid:
-                        for i in cutlass.range_constexpr(state_blocks_per_half, cfg.d_k // 16):
-                            for word_group in cutlass.range_constexpr(2):
-                                dk = i * 16 + word_group * 8
-                                row_addr = (
-                                    checkpoint_row_addr + (dk // 64) * (cfg.d_v * 64) + value_dim * 64 + swizzle_xor_128b(value_dim, dk % 64, elem_bytes=2)
-                                )
-                                (sCheckpoint_ptr + row_addr).store(
-                                    cutlass.Vector.from_elements(
-                                        tuple(packed_blocks[i - state_blocks_per_half][word_group * 4 + t] for t in range(4)), cutlass.Int32
-                                    ).bitcast(cfg.io_dtype),
-                                    alignment=16,
-                                )
-                    nvvm.fence_proxy("async.shared", space="cta")
-                    bars.mb_checkpoint_tmastg_ready[checkpoint_row_stage].arrive()
-                    checkpoint_row_count = checkpoint_row_count + cutlass.Int32(1)
-                checkpoint_phase = checkpoint_phase + cutlass.Int32(1)
-                if checkpoint_phase == checkpoint_chunks:
-                    checkpoint_phase = cutlass.Int32(0)
+                    packed_blocks.append(packed_state)
 
-            # ---- Y stage: Y = Beta * (V - k state) -----------------------------------
-            if cutlass.const_expr(cfg.v_is_zero):
-                zero_word = opaque_i32_zero()
-                raw_v_frag_lo = [zero_word for _ in range(4)]
-                if cutlass.const_expr(cfg.d_v == 128):
-                    raw_v_frag_hi = [zero_word for _ in range(4)]
-            else:
-                raw_v_frag_lo = nvvm.ldmatrix(
-                    sV_ptr + v_swizzle_off_lo,
-                    4,
-                    nvvm.MMALayout.COL,
-                )
-                if cutlass.const_expr(cfg.d_v == 128):
-                    raw_v_frag_hi = nvvm.ldmatrix(
-                        sV_ptr + v_swizzle_off_hi,
+                # ---- fp32 decay of the right key half: state *= exp2(g last) -------------
+                bars.mb_gate_exchange_ready[raw_stage].wait(raw_phase)
+                sGate_exchange_ptr = sGate_exchange_raw.data_ptr() + (cum_chunk % cfg.gate_exchange_stages) * (cfg.d_k * cfg.b_t)
+                scaled_blocks = []
+                for i in cutlass.range_constexpr(state_blocks_per_half, cfg.d_k // 16):
+                    scaled = []
+                    for scale_group in cutlass.range_constexpr(4):
+                        scale_dim = i * 16 + scale_group * 4
+                        scale_segment = scale_dim // 32
+                        scale_idx = (
+                            scale_segment * (cfg.b_t * 32)
+                            + (cfg.b_t - 1) * 32
+                            + swizzle_xor_128b(cfg.b_t - 1 ^ scale_segment, scale_dim - scale_segment * 32, elem_bytes=4)
+                        )
+                        scale_frag = (sGate_exchange_ptr + scale_idx).load(count=4, alignment=16)
+                        for t in cutlass.range_constexpr(2):
+                            s0, s1 = fmul2(
+                                state_vecs[i - state_blocks_per_half][scale_group * 4 + 2 * t],
+                                state_vecs[i - state_blocks_per_half][scale_group * 4 + 2 * t + 1],
+                                scale_frag[2 * t],
+                                scale_frag[2 * t + 1],
+                            )
+                            scaled += [s0, s1]
+                    scaled_blocks.append(scaled)
+                nvvm.tcgen05_wait("store")
+                bars.mb_state_input_cg1_ready.arrive()
+                for i in cutlass.range_constexpr(state_blocks_per_half, cfg.d_k // 16):
+                    nvvm.tcgen05_st(
+                        "32x32b",
+                        nvvm.make_tmem_ptr(row_lo_addr + state_col_id + i * 16, cutlass.Float32),
+                        cutlass.Vector.from_elements(tuple(scaled_blocks[i - state_blocks_per_half]), cutlass.Float32),
+                    )
+
+                # ---- checkpoint row, right key half: the packed operand words ------------
+                if cutlass.const_expr(cfg.enable_checkpoints):
+                    checkpoint_row = checkpoint_phase == 0
+                    checkpoint_row = checkpoint_row and chunk_idx >= write_start
+                    if checkpoint_row:
+                        checkpoint_row_idx = checkpoint_row_count
+                        checkpoint_row_stage = checkpoint_row_idx % cutlass.Int32(cfg.smem_checkpoint_stages)
+                        bars.mb_checkpoint_tmastg_done[checkpoint_row_stage].wait(
+                            (checkpoint_row_idx // cutlass.Int32(cfg.smem_checkpoint_stages) + cutlass.Int32(1)) % 2
+                        )
+                        checkpoint_row_addr = checkpoint_row_stage * (cfg.d_k * cfg.d_v)
+                        if state_row_valid:
+                            for i in cutlass.range_constexpr(state_blocks_per_half, cfg.d_k // 16):
+                                for word_group in cutlass.range_constexpr(2):
+                                    dk = i * 16 + word_group * 8
+                                    row_addr = (
+                                        checkpoint_row_addr + (dk // 64) * (cfg.d_v * 64) + value_dim * 64 + swizzle_xor_128b(value_dim, dk % 64, elem_bytes=2)
+                                    )
+                                    (sCheckpoint_ptr + row_addr).store(
+                                        cutlass.Vector.from_elements(
+                                            tuple(packed_blocks[i - state_blocks_per_half][word_group * 4 + t] for t in range(4)), cutlass.Int32
+                                        ).bitcast(cfg.io_dtype),
+                                        alignment=16,
+                                    )
+                        nvvm.fence_proxy("async.shared", space="cta")
+                        bars.mb_checkpoint_tmastg_ready[checkpoint_row_stage].arrive()
+                        checkpoint_row_count = checkpoint_row_count + cutlass.Int32(1)
+                    checkpoint_phase = checkpoint_phase + cutlass.Int32(1)
+                    if checkpoint_phase == checkpoint_chunks:
+                        checkpoint_phase = cutlass.Int32(0)
+
+                # ---- Y stage: Y = Beta * (V - k state) -----------------------------------
+                if cutlass.const_expr(cfg.v_is_zero):
+                    zero_word = opaque_i32_zero()
+                    raw_v_frag_lo = [zero_word for _ in range(4)]
+                    if cutlass.const_expr(cfg.d_v == 128):
+                        raw_v_frag_hi = [zero_word for _ in range(4)]
+                else:
+                    raw_v_frag_lo = nvvm.ldmatrix(
+                        sV_ptr + v_swizzle_off_lo,
                         4,
                         nvvm.MMALayout.COL,
                     )
+                    if cutlass.const_expr(cfg.d_v == 128):
+                        raw_v_frag_hi = nvvm.ldmatrix(
+                            sV_ptr + v_swizzle_off_hi,
+                            4,
+                            nvvm.MMALayout.COL,
+                        )
 
-            # ---- read k state acc ----------------------------------------------------
-            bars.mb_state_k_acc_ready.wait(state_k_acc_index.phase)
-            state_k_vec_lo = nvvm.tcgen05_ld("16x256b", nvvm.make_tmem_ptr(row_lo_addr + statek_col_id, cutlass.Float32), num=2)
-            if cutlass.const_expr(cfg.d_v == 128):
-                state_k_vec_hi = nvvm.tcgen05_ld("16x256b", nvvm.make_tmem_ptr(row_hi_addr + statek_col_id, cutlass.Float32), num=2)
+                # ---- read k state acc ----------------------------------------------------
+                bars.mb_state_k_acc_ready.wait(state_k_acc_index.phase)
+                state_k_vec_lo = nvvm.tcgen05_ld("16x256b", nvvm.make_tmem_ptr(row_lo_addr + statek_col_id, cutlass.Float32), num=2)
+                if cutlass.const_expr(cfg.d_v == 128):
+                    state_k_vec_hi = nvvm.tcgen05_ld("16x256b", nvvm.make_tmem_ptr(row_hi_addr + statek_col_id, cutlass.Float32), num=2)
 
-            beta_fp32 = cutlass.Array(cutlass.Float32, 8, space=cutlass.AddressSpace.rmem)
-            for reg_idx in cutlass.range_constexpr(4):
-                token0 = ((reg_idx // 2) * 4 + (lane_idx & 3)) * 2
-                beta0 = (sBeta_ptr + token0).load().to(cutlass.Float32)
-                beta1 = (sBeta_ptr + token0 + 1).load().to(cutlass.Float32)
-                beta_fp32[2 * reg_idx], beta_fp32[2 * reg_idx + 1] = beta0, beta1
-            y_input_pack_lo = cutlass.Array(cutlass.Int32, 4, space=cutlass.AddressSpace.rmem)
-            for reg_idx in cutlass.range_constexpr(4):
-                frag_pair = reg_idx * 2
-                state_k_val0, state_k_val1 = state_k_vec_lo[frag_pair], state_k_vec_lo[frag_pair + 1]
-                y_input_pack_lo[reg_idx] = residual_operand(
-                    raw_v_frag_lo[reg_idx], state_k_val0, state_k_val1, beta_fp32[2 * reg_idx], beta_fp32[2 * reg_idx + 1], dtype=cfg.io_dtype
-                )
-
-            y_input_pack_hi = cutlass.Array(cutlass.Int32, 4, space=cutlass.AddressSpace.rmem)
-            if cutlass.const_expr(cfg.d_v == 128):
+                beta_fp32 = cutlass.Array(cutlass.Float32, 8, space=cutlass.AddressSpace.rmem)
+                for reg_idx in cutlass.range_constexpr(4):
+                    token0 = ((reg_idx // 2) * 4 + (lane_idx & 3)) * 2
+                    beta0 = (sBeta_ptr + token0).load().to(cutlass.Float32)
+                    beta1 = (sBeta_ptr + token0 + 1).load().to(cutlass.Float32)
+                    beta_fp32[2 * reg_idx], beta_fp32[2 * reg_idx + 1] = beta0, beta1
+                y_input_pack_lo = cutlass.Array(cutlass.Int32, 4, space=cutlass.AddressSpace.rmem)
                 for reg_idx in cutlass.range_constexpr(4):
                     frag_pair = reg_idx * 2
-                    state_k_val0, state_k_val1 = state_k_vec_hi[frag_pair], state_k_vec_hi[frag_pair + 1]
-                    y_input_pack_hi[reg_idx] = residual_operand(
-                        raw_v_frag_hi[reg_idx], state_k_val0, state_k_val1, beta_fp32[2 * reg_idx], beta_fp32[2 * reg_idx + 1], dtype=cfg.io_dtype
+                    state_k_val0, state_k_val1 = state_k_vec_lo[frag_pair], state_k_vec_lo[frag_pair + 1]
+                    y_input_pack_lo[reg_idx] = residual_operand(
+                        raw_v_frag_lo[reg_idx], state_k_val0, state_k_val1, beta_fp32[2 * reg_idx], beta_fp32[2 * reg_idx + 1], dtype=cfg.io_dtype
                     )
 
-            nvvm.tcgen05_st("16x128b", nvvm.make_tmem_ptr(row_lo_addr + y_input_col_id, cutlass.Int8), y_input_pack_lo[0:4])
-            if cutlass.const_expr(cfg.d_v == 128):
-                nvvm.tcgen05_st("16x128b", nvvm.make_tmem_ptr(row_hi_addr + y_input_col_id, cutlass.Int8), y_input_pack_hi[0:4])
-            nvvm.tcgen05_wait("store")
-            state_k_acc_index = advance(state_k_acc_index, 1)
-            bars.mb_y_input_ready.arrive()
-            bars.mb_beta_done[raw_stage].arrive()
-            bars.mb_raw_done[raw_stage].arrive()
+                y_input_pack_hi = cutlass.Array(cutlass.Int32, 4, space=cutlass.AddressSpace.rmem)
+                if cutlass.const_expr(cfg.d_v == 128):
+                    for reg_idx in cutlass.range_constexpr(4):
+                        frag_pair = reg_idx * 2
+                        state_k_val0, state_k_val1 = state_k_vec_hi[frag_pair], state_k_vec_hi[frag_pair + 1]
+                        y_input_pack_hi[reg_idx] = residual_operand(
+                            raw_v_frag_hi[reg_idx], state_k_val0, state_k_val1, beta_fp32[2 * reg_idx], beta_fp32[2 * reg_idx + 1], dtype=cfg.io_dtype
+                        )
 
-            # ---- U stage: u acc TMEM -> packed b16 U input TMEM ----------------------
-            bars.mb_u_acc_ready.wait(u_acc_index.phase)
-            u_acc_vals = nvvm.tcgen05_ld(
-                "32x32b",
-                nvvm.make_tmem_ptr(u_acc_addr, cutlass.Float32),
-                num=cfg.b_t,
-            )
+                nvvm.tcgen05_st("16x128b", nvvm.make_tmem_ptr(row_lo_addr + y_input_col_id, cutlass.Int8), y_input_pack_lo[0:4])
+                if cutlass.const_expr(cfg.d_v == 128):
+                    nvvm.tcgen05_st("16x128b", nvvm.make_tmem_ptr(row_hi_addr + y_input_col_id, cutlass.Int8), y_input_pack_hi[0:4])
+                nvvm.tcgen05_wait("store")
+                state_k_acc_index = advance(state_k_acc_index, 1)
+                bars.mb_y_input_ready.arrive()
+                bars.mb_beta_done[raw_stage].arrive()
+                bars.mb_raw_done[raw_stage].arrive()
 
-            u_input_pack = cutlass.Array(cutlass.Int32, (cfg.b_t // 2), alignment=16)
-            for packed_col in cutlass.range_constexpr((cfg.b_t // 2)):
-                token0 = packed_col * 2
-                token1 = token0 + 1
-                u_input_pack[packed_col] = fp32_to_fp16(u_acc_vals[token0], u_acc_vals[token1], dtype=cfg.io_dtype)
+                # ---- U stage: u acc TMEM -> packed b16 U input TMEM ----------------------
+                bars.mb_u_acc_ready.wait(u_acc_index.phase)
+                u_acc_vals = nvvm.tcgen05_ld(
+                    "32x32b",
+                    nvvm.make_tmem_ptr(u_acc_addr, cutlass.Float32),
+                    num=cfg.b_t,
+                )
 
-            nvvm.tcgen05_st(
-                "32x32b",
-                nvvm.make_tmem_ptr(u_input_addr, cutlass.Int8),
-                u_input_pack[0 : (cfg.b_t // 2)],
-            )
-            nvvm.tcgen05_wait("store")
-            u_acc_index = advance(u_acc_index, 1)
-            bars.mb_u_input_ready.arrive()
+                u_input_pack = cutlass.Array(cutlass.Int32, (cfg.b_t // 2), alignment=16)
+                for packed_col in cutlass.range_constexpr((cfg.b_t // 2)):
+                    token0 = packed_col * 2
+                    token1 = token0 + 1
+                    u_input_pack[packed_col] = fp32_to_fp16(u_acc_vals[token0], u_acc_vals[token1], dtype=cfg.io_dtype)
 
+                nvvm.tcgen05_st(
+                    "32x32b",
+                    nvvm.make_tmem_ptr(u_input_addr, cutlass.Int8),
+                    u_input_pack[0 : (cfg.b_t // 2)],
+                )
+                nvvm.tcgen05_wait("store")
+                u_acc_index = advance(u_acc_index, 1)
+                bars.mb_u_input_ready.arrive()
+
+        if cutlass.const_expr(cfg.proof_chunk):
+            if accepted:
+                num_chunks_tile = cutlass.Int32(cfg.proof_chunk)
         if num_chunks_tile > 0:
             bars.mb_state_acc_cg1_done[state_update_index.idx].wait(state_update_index.phase)
             state_update_index = advance(state_update_index, cfg.smem_decay_stages)
@@ -2033,44 +2303,70 @@ def compute1_warp_group(
 
         # ---- final state store: TMEM -> GMEM -----------------------------------------
         if cutlass.const_expr(mState_out is not None):
-            if batch_seqlen > 0:
+            output = mPublicState if cutlass.const_expr(mPublicState is not None) else mState_out
+            output_slot = cutlass.Int32(2) if cutlass.const_expr(cfg.proof_chunk and mPublicState is None) else batch_idx
+            if accepted:
+                if cutlass.const_expr(cfg.proof_chunk):
+                    copy_threads = cutlass.const_expr(len(cfg.compute_group_1_warp_ids) * cfg.threads_per_warp)
+                    checked_head = head_o + consumed_zero(bars.proof_decision[0], rz)
+                    copy_proven_state(cfg, mState_out, output, output_slot, checked_head, value_dim, copy_threads)
+            elif batch_seqlen > 0:
                 if owns_final:
-                    if cutlass.const_expr(cfg.state_io_coalesced and mState_out.element_type == cutlass.Float32):
-                        final_rows = [
-                            (mState_out.iterator + mState_out.layout((batch_idx, head_o, xfer_gmem_row + g * xfer_rows, 0))).raw_ptr()
-                            for g in range(len(xfer_co_off))
-                        ]
-                        coalesced_state_from_tmem(
-                            row_lo_addr + state_col_id,
-                            xfer_base,
-                            xfer_co_off,
-                            xfer_row_off,
-                            final_rows,
-                            xfer_gmem_col,
-                            cfg.d_k // 32,
-                            32,
-                            cfg.state_dtype.width // 8,
-                            mState_out.element_type,
+                    compare_exit = cutlass.Boolean(False)
+                    certificate_slot = cutlass.Int32(0)
+                    if cutlass.const_expr(cfg.certify_exits):
+                        certificate_slot = cutlass.Int32(mState_out.shape[0]) - cutlass.Int32(1)
+                        compare_exit = batch_idx + cutlass.Int32(1) < certificate_slot
+                    if compare_exit:
+                        compare_terminal_state(
+                            cfg, mState_out, batch_idx, head_o, value_dim, lane_idx, tmem_subpartition,
+                            row_lo_addr + state_col_id, certificate_slot,
                         )
                     else:
-                        state_vw = 16 // (mState_out.element_type.width // 8)
-                        state_dst = (mState_out.iterator + mState_out.layout((batch_idx, head_o, value_dim, 0))).raw_ptr()
-                        for key_block_start in cutlass.range_constexpr(0, cfg.d_k, 32):
-                            loaded = nvvm.tcgen05_ld(
-                                "32x32b",
-                                nvvm.make_tmem_ptr(row_lo_addr + (tmem_col + cfg.tmem_state_acc_offset + key_block_start), cutlass.Float32),
-                                num=32,
+                        if cutlass.const_expr(cfg.state_io_coalesced and mState_out.element_type == cutlass.Float32):
+                            final_rows = [
+                                (output.iterator + output.layout((output_slot, head_o, xfer_gmem_row + g * xfer_rows, 0))).raw_ptr()
+                                for g in range(len(xfer_co_off))
+                            ]
+                            coalesced_state_from_tmem(
+                                row_lo_addr + state_col_id,
+                                xfer_base,
+                                xfer_co_off,
+                                xfer_row_off,
+                                final_rows,
+                                xfer_gmem_col,
+                                cfg.d_k // 32,
+                                32,
+                                cfg.state_dtype.width // 8,
+                                mState_out.element_type,
                             )
+                        else:
+                            state_vw = 16 // (mState_out.element_type.width // 8)
+                            state_dst = (output.iterator + output.layout((output_slot, head_o, value_dim, 0))).raw_ptr()
+                            for key_block_start in cutlass.range_constexpr(0, cfg.d_k, 32):
+                                loaded = nvvm.tcgen05_ld(
+                                    "32x32b",
+                                    nvvm.make_tmem_ptr(row_lo_addr + (tmem_col + cfg.tmem_state_acc_offset + key_block_start), cutlass.Float32),
+                                    num=32,
+                                )
 
-                            if state_row_valid:
-                                for g in cutlass.range_constexpr(32 // state_vw):
-                                    (state_dst + key_block_start + g * state_vw).store(
-                                        cutlass.Vector.from_elements(
-                                            tuple(loaded[g * state_vw + t].to(mState_out.element_type) for t in range(state_vw)),
-                                            mState_out.element_type,
-                                        ),
-                                        alignment=16,
-                                    )
+                                if state_row_valid:
+                                    for g in cutlass.range_constexpr(32 // state_vw):
+                                        (state_dst + key_block_start + g * state_vw).store(
+                                            cutlass.Vector.from_elements(
+                                                tuple(loaded[g * state_vw + t].to(mState_out.element_type) for t in range(state_vw)),
+                                                mState_out.element_type,
+                                            ),
+                                            alignment=16,
+                                        )
+                    if cutlass.const_expr(cfg.certify_exits):
+                        finish_proof(cfg, mState_out, certificate_slot, head_o, tmem_subpartition, lane_idx, rz)
+                    if cutlass.const_expr(cfg.publish_anchor):
+                        if batch_idx == 0:
+                            nvvm.barrier_cta_sync(4, thread_count=len(cfg.compute_group_1_warp_ids) * cfg.threads_per_warp)
+                            if value_dim == 0:
+                                flag = (mAnchorState.iterator + mAnchorState.layout((1, 0, 12, head_o))).raw_ptr().toint(cutlass.Int64)
+                                nvvm.inline_ptx("st.release.gpu.global.b32 [$0], $1;", read_only_args=[flag, cutlass.Int32(1)])
             else:
                 if state_row_valid:
                     for key_block_start in cutlass.range_constexpr(0, cfg.d_k, 32):
@@ -2083,14 +2379,14 @@ def compute1_warp_group(
                                     pass_val = cutlass.Float32(0.0)
                                 composed_val = mComposed[cutlass.Int32(0), head_o, value_dim, key_dim]
                                 pass_val = composed_val if batch_idx == cutlass.Int32(0) else pass_val
-                                mState_out[batch_idx, head_o, value_dim, key_dim] = pass_val.to(mState_out.element_type)
+                                output[output_slot, head_o, value_dim, key_dim] = pass_val.to(mState_out.element_type)
                             elif cutlass.const_expr(cfg.use_initial_state):
-                                mState_out[batch_idx, head_o, value_dim, key_dim] = mState_init[batch_idx, head_o // cfg.state_head_divisor, value_dim, key_dim]
+                                output[output_slot, head_o, value_dim, key_dim] = mState_init[batch_idx, head_o // cfg.state_head_divisor, value_dim, key_dim]
                             elif cutlass.const_expr(cfg.seed_identity):
                                 diag = cutlass.Float32(1.0) if value_dim == key_dim else cutlass.Float32(0.0)
-                                mState_out[batch_idx, head_o, value_dim, key_dim] = diag.to(mState_out.element_type)
+                                output[output_slot, head_o, value_dim, key_dim] = diag.to(mState_out.element_type)
                             else:
-                                mState_out[batch_idx, head_o, value_dim, key_dim] = cutlass.Float32(0.0).to(mState_out.element_type)
+                                output[output_slot, head_o, value_dim, key_dim] = cutlass.Float32(0.0).to(mState_out.element_type)
         cum_chunk_base += num_chunks_tile
         tile_idx = next_tile
 
@@ -2163,6 +2459,15 @@ def frost_kda_recompute_prologue(
     seed_span_chunks: cutlass.Int32,
     mItemLimit: Optional[cute.Tensor] = None,
     gate_sms: cutlass.Constexpr[int] = 0,
+    num_ctas: cutlass.Constexpr[int] = 0,
+    proof_state: Optional[cute.Tensor] = None,
+    proof_offsets: Optional[cute.Tensor] = None,
+    proof_items: Optional[cute.Tensor] = None,
+    proof_counts: Optional[cute.Tensor] = None,
+    dense_tokens: cutlass.Constexpr[int] = 0,
+    anchor_pieces: cutlass.Constexpr[int] = 0,
+    proof_heads: cutlass.Constexpr[int] = 0,
+    proof_pieces: cutlass.Constexpr[int] = 0,
 ) -> None:
     """Two-CTA prologue. Block 0 owns the item phase: under ``run_order`` this
     kernel is the first work-item-table consumer, so it synthesizes and LPT-orders the uncut table
@@ -2177,7 +2482,46 @@ def frost_kda_recompute_prologue(
     tidx = cutlass.Int32(tidx)
     widx = tidx // cutlass.Int32(32)
     bidx = cutlass.Int32(cute.arch.block_idx()[0])
-    if bidx == cutlass.Int32(0):
+    if cutlass.const_expr(proof_state is not None):
+        heads = cutlass.const_expr(proof_heads)
+        piece_count = cutlass.const_expr(proof_pieces)
+        origin = cutlass.Int32(0)
+        end = cutlass.Int32(dense_tokens)
+        chunks = cute.ceil_div(end, b_t)
+        if bidx < 2:
+            rows = heads * (piece_count - 1 - anchor_pieces)
+            if tidx < rows:
+                piece = tidx // heads
+                head = tidx - piece * heads
+                start_piece = piece + anchor_pieces + bidx
+                c0 = proof_piece_start(chunks, start_piece, piece_count)
+                c1 = proof_piece_start(chunks, start_piece + 1, piece_count)
+                start = origin + b_t * c0
+                stop = end if start_piece + 1 == piece_count else origin + b_t * c1
+                write_piece_item(proof_items[bidx, None, None], tidx, piece, head, start, stop, c1 - c0, piece, piece)
+            if tidx == 0:
+                proof_counts[bidx, 0] = rows
+        elif bidx == 2:
+            if tidx <= piece_count:
+                offset = end if tidx == piece_count else b_t * proof_piece_start(chunks, tidx, piece_count)
+                proof_offsets[tidx] = offset.to(proof_offsets.element_type)
+            if tidx < heads:
+                zero = cutlass.Int32(0)
+                write_piece_item(mWorkItems, tidx, zero, tidx, origin, end, chunks, zero, zero)
+                for row in cutlass.range_constexpr(4 if anchor_pieces else 2):
+                    word = cutlass.const_expr((8, 10, 11, 12)[row])
+                    proof_state[1, 0, word, tidx] = cutlass.Float32(0.0)
+            if tidx == 0:
+                mCount[0] = heads
+        else:
+            # This CTA owns the offsets used by the descriptor builder. The
+            # other three CTAs derive their piece rows from the dense extent.
+            if tidx < 2:
+                cu_seqlens[tidx] = (tidx * dense_tokens).to(cu_seqlens.element_type)
+            nvvm.barrier_cta_sync()
+            build_descs_body(widx, base_k, base_v, base_gate, base_checkpoint, desc_workspace, cu_seqlens,
+                             k, v, gate, state_checkpoints, n_batch, checkpoint_every_n)
+    elif bidx == cutlass.Int32(0):
         if cutlass.const_expr(gen_intervals):
             n_heads_out = cutlass.Int32(gate.shape[1])
             gen_interval_items(
@@ -2218,6 +2562,7 @@ def frost_kda_recompute_prologue(
                 sKey,
                 sIdx,
                 sSpread,
+                num_ctas=num_ctas,
             )
     else:
         build_descs_body(
@@ -2298,6 +2643,15 @@ def prologue(
     stream: cuda_driver.CUstream,
     item_limit_word=None,
     gate_sms: cutlass.Constexpr[int] = 0,
+    num_ctas: cutlass.Constexpr[int] = 0,
+    proof_state: Optional[cute.Tensor] = None,
+    proof_offsets: Optional[cute.Tensor] = None,
+    proof_items: Optional[cute.Tensor] = None,
+    proof_counts: Optional[cute.Tensor] = None,
+    dense_tokens: cutlass.Constexpr[int] = 0,
+    anchor_pieces: cutlass.Constexpr[int] = 0,
+    proof_heads: cutlass.Constexpr[int] = 0,
+    proof_pieces: cutlass.Constexpr[int] = 0,
 ):
     """One-launch prologue: synthesize and LPT-order the uncut work items (when ``run_order``) and
     build the per-batch K/V/Gate/checkpoint TMA-descriptor arrays into
@@ -2326,7 +2680,21 @@ def prologue(
         seed_span_chunks,
         item_limit_word,
         gate_sms,
-    ).launch(grid=(2, 1, 1), block=(ORDER_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL)
+        num_ctas,
+        proof_state,
+        proof_offsets,
+        proof_items,
+        proof_counts,
+        dense_tokens,
+        anchor_pieces,
+        proof_heads,
+        proof_pieces,
+    ).launch(
+        grid=(4 if proof_state is not None else 2, 1, 1),
+        block=(32 * cute.ceil_div(max(96, proof_heads * (proof_pieces - 1 - anchor_pieces)), 32) if proof_state is not None else ORDER_THREADS, 1, 1),
+        stream=stream,
+        use_pdl=USE_PDL,
+    )
 
 
 @cute.jit
@@ -2351,13 +2719,16 @@ def host(
     seed_every_n_tokens: cutlass.Int32,
     stream,
     seed_row_base: cute.Tensor | None = None,
+    parent_offsets: cute.Tensor | None = None,
+    anchor_state: cute.Tensor | None = None,
+    public_state: cute.Tensor | None = None,
 ) -> None:
     heads_out = cutlass.Int32(raw_gate.shape[1])
     k_ratio = cute.FastDivmodDivisorV2(heads_out // cutlass.Int32(k.shape[1]))
     v_ratio = cute.FastDivmodDivisorV2(heads_out // cutlass.Int32(v.shape[1]))
     if cutlass.const_expr(cfg.v_is_zero):
         v_ratio = cute.FastDivmodDivisorV2(cutlass.Int32(1))
-    num_sequences = cu_seqlens.shape[0] - 1
+    num_sequences = (parent_offsets.shape[0] if parent_offsets is not None else cu_seqlens.shape[0]) - 1
 
     # ---- launch ----------------------------------------------------------------------
     grid_shape = (cutlass.min(cutlass.Int32(cfg.max_active_clusters), cutlass.max(cutlass.Int32(work_items.shape[0]), cutlass.Int32(1))), 1, 1)
@@ -2386,6 +2757,9 @@ def host(
             seed_every_n_tokens,
             cutlass.Int32(0),
             seed_row_base,
+            parent_offsets,
+            anchor_state,
+            public_state,
         ).launch(
             grid=grid_shape,
             block=(cfg.threads_per_cta, 1, 1),
@@ -2420,6 +2794,9 @@ def frost_kda_recompute(
     seed_every_n_tokens: cutlass.Int32,
     rz_arg: cutlass.Int32,
     mSeedRowBase: cute.Tensor | None,
+    mParentOffsets: cute.Tensor | None = None,
+    mAnchorState: cute.Tensor | None = None,
+    mPublicState: cute.Tensor | None = None,
 ) -> None:
     """BT=16 KDA recompute (state/checkpoints-only) persistent kernel body: every warp
     role runs a tile-scheduler loop over the tiles."""
@@ -2435,6 +2812,9 @@ def frost_kda_recompute(
     lane_idx = tidx % cfg.threads_per_warp
 
     total_tiles = mCount[0]
+    if cutlass.const_expr(cfg.proof_one_wave):
+        if bidx >= total_tiles:
+            nvvm.exit()
     desc_base_words = tensormap_workspace.iterator.raw_ptr()
     arr_words = n_desc * cutlass.Int32(TENSOR_MAP_QWORDS)
     desc_k_base = desc_base_words
@@ -2531,13 +2911,16 @@ def frost_kda_recompute(
                 bars.mb_beta_done[stage].init()
                 bars.mb_raw_done[stage].init()
                 bars.mb_gate_exchange_ready[stage].init()
+            if cutlass.const_expr(cfg.proof_chunk):
+                bars.mb_proof_decision.init()
     elif warp_idx == cfg.tcgen05_mma_warp_id:
         if elect_one:
             bars.mb_state_k_acc_ready.init()
             bars.mb_u_acc_ready.init()
-            for stage in cutlass.range_constexpr(cfg.smem_decay_stages):
-                bars.mb_state_acc_cg0_done[stage].init()
-                bars.mb_state_acc_cg1_done[stage].init()
+            if cutlass.const_expr(not cfg.proof_one_wave):
+                for stage in cutlass.range_constexpr(cfg.smem_decay_stages):
+                    bars.mb_state_acc_cg0_done[stage].init()
+                    bars.mb_state_acc_cg1_done[stage].init()
             bars.mb_state_input_cg1_ready.init()
             bars.mb_state_input_cg0_ready.init()
             for stage in cutlass.range_constexpr(cfg.smem_decay_stages):
@@ -2565,6 +2948,7 @@ def frost_kda_recompute(
                 for stage in cutlass.range_constexpr(cfg.smem_checkpoint_stages):
                     bars.mb_checkpoint_tmastg_ready[stage].init()
                     bars.mb_checkpoint_tmastg_done[stage].init()
+
     nvvm.fence_mbarrier_init()
     nvvm.barrier_cta_sync(0, thread_count=cfg.threads_per_cta)
 
@@ -2589,6 +2973,8 @@ def frost_kda_recompute(
             bars,
             k_ratio=k_ratio,
             v_ratio=v_ratio,
+            mProofState=mState_out if cutlass.const_expr(cfg.proof_chunk) else None,
+            parent_offsets=mParentOffsets,
         )
     elif warp_idx == cfg.register_mma_warp_id:
         register_mma_warp(
@@ -2634,6 +3020,9 @@ def frost_kda_recompute(
             cu_seqlens,
             mWorkItems,
             sScheduler,
+            mBeta,
+            sBeta_raw,
+            lane_idx,
             sCheckpoint_raw,
             desc_checkpoint_base,
             checkpoint_every_n_tokens,
@@ -2668,6 +3057,8 @@ def frost_kda_recompute(
             sSteepTile,
             sSteepCorr,
             mScheduler,
+            mState_out,
+            mAnchorState,
             sTmem_base,
             checkpoint_every_n_tokens,
             bars,
@@ -2686,6 +3077,8 @@ def frost_kda_recompute(
             sTmem_base,
             warp_idx,
             mState_out,
+            mAnchorState,
+            mPublicState,
             mState_init,
             mComposed,
             mSeedCheckpoints,
@@ -2726,6 +3119,13 @@ class KdaRecomputeCfg:
     max_active_clusters: int
     d_k: int
     d_v: int
+    proof_chunk: int = 0
+    certify_exits: bool = False
+    proof_one_wave: bool = False
+    anchor_pieces: int = 0
+    proof_heads: int = 0
+    proof_pieces: int = 0
+    publish_anchor: bool = False
     state_head_divisor: int = 1
     checkpoint_head_divisor: int = 1
     seed_identity: bool = False
@@ -2819,6 +3219,7 @@ def build_cfg(
     d_v: int,
     state_table: bool | None = None,
     has_composed: bool = False,
+    proof_raw_stages: int | None = None,
 ) -> KdaRecomputeCfg:
     """Build the per-compile ``KdaRecomputeCfg`` (io_dtype in {Float16, BFloat16});
     fills the derived TMEM column offsets and SMEM buffer cosizes."""
@@ -2849,6 +3250,8 @@ def build_cfg(
     if enable_checkpoints:
         cfg.smem_raw_stages = 6
         cfg.smem_checkpoint_stages = 2
+    if proof_raw_stages is not None:
+        cfg.smem_raw_stages = proof_raw_stages
     if cfg.smem_raw_stages % 2 != 0:
         raise ValueError("smem_raw_stages must be even: the CG0 ping-pong groups alias parity waits on odd rings")
     cfg.state_live_lanes = 32 if d_v == 128 else 16

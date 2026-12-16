@@ -80,10 +80,17 @@ MAMBA_CASES = {
 }
 GDN_INVERSE_CASES = {"gdn-inverse-4096": False, "gdn-inverse-4096-dense": True}
 SUMMARY_CASES = ("kda-summary-4096-h24", "gdn-summary-4096-h16")
+RECOMPUTE_CASES = {
+    f"{family}-recompute-4096-{gate}": (family, gate)
+    for family in ("kda", "gdn2") for gate in ("strong", "weak")
+}
+KDA_RAGGED_CASE = "kda-ragged-32k-h24"
 GDP_CASE = "gdp-8192-h16"
 MAMBA_SUMMARY_BWD_CASES = {f"mamba2-adjoint-summary-{length}": length for length in (513, 1537)}
 RISK_CASES = tuple(
-    case for case in (*MAMBA_CASES, *MAMBA_SUMMARY_BWD_CASES, *KDA_CASES, *GDN2_CASES, *GDN_INVERSE_CASES, *SUMMARY_CASES, GDP_CASE) if case not in CASES
+    case for case in (*MAMBA_CASES, *MAMBA_SUMMARY_BWD_CASES, *KDA_CASES, *GDN2_CASES,
+                      *GDN_INVERSE_CASES, *SUMMARY_CASES, *RECOMPUTE_CASES, KDA_RAGGED_CASE, GDP_CASE)
+    if case not in CASES
 )
 ALL_CASES = (*CASES, *RISK_CASES)
 
@@ -149,6 +156,80 @@ def case_inputs(case, seed=SEED):
 
     def offsets(batch, length):
         return (torch.arange(batch + 1, dtype=torch.int32) * length).cuda()
+
+    if case == KDA_RAGGED_CASE:
+        from itertools import accumulate
+
+        from cudnn.linear_attention.ops import kimi_delta_attention
+
+        lengths = (16384, 4096, 4096, 2048, 2048, 1024, 1024, 2048)
+        shape = (sum(lengths), 24, 128)
+        inputs = dict(
+            q=normal(shape, 1.0), k=normal(shape, 1.0), v=normal(shape, 0.5), g=normal(shape, 1.0) - 3,
+            beta=normal(shape[:2], 1.0) - 0.5,
+            cu_seqlens=torch.tensor((0, *accumulate(lengths)), dtype=torch.int32, device="cuda"),
+        )
+
+        def run():
+            output, _ = kimi_delta_attention(
+                **inputs, output_final_state=False, safe_gate=True, gate_lower_bound=-5.0,
+                use_qk_l2norm_in_kernel=True, use_beta_sigmoid_in_kernel=True, plan_name="kda_frost",
+            )
+            return dict(output=output)
+
+        return inputs, run
+
+    if case in RECOMPUTE_CASES:
+        from importlib import import_module
+
+        from cudnn.frost.device import current_device, multiprocessor_count
+        from cudnn.linear_attention.frost.common.host import tensormap_workspace_bytes
+        from cudnn.linear_attention.frost.common.split_k import WORK_ITEM_FIELDS
+
+        family, gate = RECOMPUTE_CASES[case]
+        namespace = "cudnn.linear_attention.frost.kernel"
+        dispatch = import_module(f"{namespace}.{family}_uncut_forward_f16")
+        recompute = import_module(f"{namespace}.{family}_recompute_f16")
+        heads = 24 if family == "kda" else 16
+        shape = (4096, heads, 128)
+        inputs = dict(k=normal(shape, 1.0), v=normal(shape, 0.5), gate=normal(shape, 1.0) - 3, cu_seqlens=offsets(1, shape[0]))
+        inputs["beta"] = normal(shape[:2] if family == "kda" else shape, 1.0) - 0.5
+        if gate == "weak":
+            inputs["gate"].fill_(-12.0)
+        if family == "gdn2":
+            inputs["w"] = (0.05 + 0.9 * torch.rand(shape, generator=generator)).to(torch.bfloat16).cuda()
+        state = torch.empty((1, heads, 128, 128), dtype=torch.float32, device="cuda")
+        scheduler = torch.empty(2, dtype=torch.int32, device="cuda")
+        buffers = dict(
+            inputs, a_log=None, dt_bias=None, state_in=None, state_out=state, transition=None,
+            work_items=torch.empty((heads, WORK_ITEM_FIELDS), dtype=torch.int32, device="cuda"),
+            work_count=torch.empty(1, dtype=torch.int32, device="cuda"), scheduler=scheduler, scheduler_all=scheduler,
+            workspace=torch.empty(tensormap_workspace_bytes(recompute, 1) // 8, dtype=torch.int64, device="cuda"),
+        )
+        device = current_device()
+        stream = torch.cuda.current_stream(device).cuda_stream
+        compile_args = dict(
+            device=device, num_sm=multiprocessor_count(device), b_t=16, log_gate=True, safe_gate=True,
+            gate_lower_bound=-5.0, use_qk_l2norm=True, use_beta_sigmoid=True, allow_neg_eigval=False,
+        )
+        if family == "gdn2":
+            compile_args["beta_guard"] = False
+        reference = dispatch.build_uncut_summary(**buffers, **compile_args, stream=stream)
+        prepared = None
+        if hasattr(dispatch, "prepare_dense_uncut_summary"):
+            certificate = import_module(f"{namespace}.{family}_certified_recompute_f16")
+            scratch = torch.empty(certificate.CertifiedRecomputeWorkspace("int32").size, dtype=torch.uint8, device="cuda")
+            prepared = dispatch.prepare_dense_uncut_summary(scratch, buffers, reference, **compile_args, stream=stream)
+
+        def run():
+            stream = torch.cuda.current_stream(device).cuda_stream
+            if prepared is None:
+                dispatch.run_uncut_summary(reference, **buffers, stream=stream)
+            else:
+                prepared.run(scratch, buffers, stream=stream)
+            return dict(final_state=state)
+
+        return inputs, run
 
     if case in KDA_CASES:
         from cudnn.linear_attention.ops import kimi_delta_attention

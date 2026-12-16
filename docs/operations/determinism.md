@@ -667,6 +667,11 @@ for replay, batch-invariance, and stress-test results.
   an implicit dense 4,096-token sequence with 16 heads and FP32 output
   state. Replays with changed gates preserve the original FP32 state bytes.
   The explicit-offset recompute uses the ordinary launch.
+  The prepared SM100 KDA recompute supports a dense BF16 sequence of 4,096
+  tokens and 24 heads. It checks every FP32 word at the piece boundaries
+  before selecting the proposed state. The ordered recurrence continues
+  when a proof fails or arrives late. Explicit packed offsets use the
+  ordinary launch.
   On SM100, BF16 GDN, GDP, KDA and GDN-2 summary chains preserve the FP32
   terminal state and transition bytes when omitting the private per-piece
   state writes. The measured comparisons cover forward and backward

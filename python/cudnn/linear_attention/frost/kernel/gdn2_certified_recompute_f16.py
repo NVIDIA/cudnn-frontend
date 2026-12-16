@@ -12,34 +12,14 @@ recurrence accepts that result only if its per-head proof is already available
 at the cut. After a miss it continues with the same pipeline and state.
 """
 
-from functools import partial
-from threading import Lock
-from weakref import finalize
-
-from cuda.bindings import driver as cuda
-
-from cudnn.frost.capture import capture_state, is_capturing, relaxed_capture_check
-from cudnn.frost.device import compute_capability, device_context
+from cudnn.frost.capture import is_capturing
+from cudnn.frost.device import compute_capability
 from cudnn.frost.workspace import Workspace, WorkspaceLayout
 
+from ..common.certified_recompute import PreparedRecomputeCapture
 from ..common.host import tensormap_workspace_bytes
 from ..common.split_k import WORK_ITEM_FIELDS
 from . import gdn2_recompute_f16, gdn2_uncut_forward_f16 as dispatch
-
-
-def _checked_cuda(call, *args):
-    status, *values = call(*args)
-    if int(status) != 0:
-        raise RuntimeError(f"GDN2 certified recompute: {call.__name__} failed with {status}")
-    return values[0] if values else None
-
-
-def _release_resources(device, events, side):
-    with device_context(device), relaxed_capture_check(required=False) as can_release:
-        if can_release:
-            for event in events:
-                cuda.cuEventDestroy(event)
-            cuda.cuStreamDestroy(side)
 
 
 class CertifiedRecomputeWorkspace:
@@ -117,7 +97,7 @@ def supports_certified_recompute(buffers, *, device, num_sm, b_t, log_gate, safe
     )
 
 
-class PreparedCertifiedRecompute:
+class PreparedCertifiedRecompute(PreparedRecomputeCapture):
     """Use dedicated capture resources prepared alongside the compiled kernels.
 
     One locked host fork/join transaction protects the events. Concurrent
@@ -132,47 +112,5 @@ class PreparedCertifiedRecompute:
         return cls(scratch, buffers, reference, stream=stream, **compile_args)
 
     def __init__(self, scratch, buffers, reference, *, stream, device, **compile_args):
-        self.device = device
-        self.reference_offsets = buffers["cu_seqlens"]
-        self.scratch_layout = CertifiedRecomputeWorkspace(dispatch.dtype_name(buffers["cu_seqlens"].dtype))
-        self.reference = reference
-        self.lock = Lock()
-        stages = self.scratch_layout.stages(scratch, device, buffers)
-        compile_stage = partial(dispatch.build_uncut_summary, device=device, stream=stream, **compile_args)
-        self.stages = (
-            compile_stage(**stages[0]),
-            compile_stage(**stages[1]),
-            compile_stage(**stages[2], dense_tokens=int(buffers["k"].shape[0])),
-        )
-        events = []
-        with device_context(device):
-            self.side = _checked_cuda(cuda.cuStreamCreate, cuda.CUstream_flags.CU_STREAM_NON_BLOCKING)
-            self._release = finalize(self, _release_resources, device, events, self.side)
-            for _ in range(2):
-                events.append(_checked_cuda(cuda.cuEventCreate, cuda.CUevent_flags.CU_EVENT_DISABLE_TIMING))
-        self.fork, self.join = events
-
-    def run(self, scratch, buffers, *, stream):
-        if buffers["cu_seqlens"] is not self.reference_offsets:
-            dispatch.run_uncut_summary(self.reference, **buffers, stream=stream)
-            return
-        with self.lock:
-            active, graph = capture_state(stream)
-            if active and graph is not None:
-                side_active, side_graph = capture_state(self.side)
-                if not side_active or side_graph == graph:
-                    self._capture(scratch, buffers, stream)
-                    return
-        dispatch.run_uncut_summary(self.reference, **buffers, stream=stream)
-
-    def _capture(self, scratch, buffers, stream):
-        propose, verify, resident = self.scratch_layout.stages(scratch, self.device, buffers)
-        bound = partial(dispatch.run_uncut_summary, self.stages[2], **resident, stream=stream)
-        bound(proof_phase=dispatch.SUMMARY_PROLOGUE_ONLY)
-        _checked_cuda(cuda.cuEventRecord, self.fork, cuda.CUstream(stream))
-        _checked_cuda(cuda.cuStreamWaitEvent, self.side, self.fork, 0)
-        bound(proof_phase=dispatch.SUMMARY_RECURRENCE_ONLY)
-        dispatch.run_uncut_summary(self.stages[0], **propose, stream=self.side)
-        dispatch.run_uncut_summary(self.stages[1], **verify, stream=self.side)
-        _checked_cuda(cuda.cuEventRecord, self.join, self.side)
-        _checked_cuda(cuda.cuStreamWaitEvent, cuda.CUstream(stream), self.join, 0)
+        layout = CertifiedRecomputeWorkspace(dispatch.dtype_name(buffers["cu_seqlens"].dtype))
+        super().__init__(scratch, buffers, reference, layout=layout, dispatch=dispatch, stream=stream, device=device, **compile_args)
