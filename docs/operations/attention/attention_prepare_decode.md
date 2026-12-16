@@ -84,7 +84,7 @@ restored afterwards. There is no workspace; a warm call allocates nothing and re
 
 | operand | dtype | shape | notes |
 | --- | --- | --- | --- |
-| `q`, `gate` | bf16 | `[tokens, HEADS, HEAD_DIM]`, tokens 1 .. 1024 | views: the last axis contiguous, the other two strides whole 16-byte vectors; read only |
+| `q`, `gate` | bf16 | `[tokens, HEADS, HEAD_DIM]`, tokens 1 .. 8192 | views: the last axis contiguous, the other two strides whole 16-byte vectors; read only |
 | `k`, `v` | bf16 | `[tokens, KV_HEADS, HEAD_DIM]` | as `q` |
 | `q_weight`, `k_weight` | bf16 | `[HEAD_DIM]` | the zero-centred norm weights (the kernel applies `1 + weight`); read before the wait under `pdl` |
 | `cos_sin` | bf16 | `[P, ROTARY_DIM]`, contiguous | per position `ROTARY_DIM / 2` cosines, then `ROTARY_DIM / 2` sines |
@@ -147,7 +147,7 @@ written operand with another operand, or a pool's own rows), a
 slot vector longer than the call, an empty call, and everything the paged-pool contract declines about the pools and
 the slot vector (`cudnn.gated_attention_block.cache_write_contract`, with the entry's page size: a pool of another
 page size is named; that contract raises `ValueError` for a non-tensor and for a dtype too); `NotImplementedError` for
-a token count above 1024, a `cos_sin` that is not bf16 (another table dtype is another byte class), an operand that
+a token count above 8192, a `cos_sin` that is not bf16 (another table dtype is another byte class), an operand that
 is not contiguous where the kernel addresses flat, a compute capability outside 10.x, and the CuTe DSL gates (not
 installed, below 4.8.0, without the part's target, or with a compiler that cannot assemble it). The paged-pool
 contract's package imports the CuTe DSL: on a host without the DSL a call that reaches the pool checks gets the typed
@@ -179,7 +179,7 @@ What changes bytes: the geometry (the tree and the divisor), `eps`, the position
 position row an index reads; under underflow also item 5), and the operand values. What never changes a byte: the
 token count, a token's place in the call, the other tokens, the page size and the integer dtypes (they select
 addresses and load widths), `pdl`, `pdl_release`, and who owns an output. A token alone writes the bytes it writes
-inside a call of up to 1024 tokens.
+inside a call of up to 8192 tokens.
 
 Against a PyTorch chain with the same rounding points whose mean and root are evaluated in fp64 (the suite's twin),
 every pass-through element is within one bf16 unit, the unit taken at the larger of the two magnitudes, and every
@@ -221,15 +221,15 @@ argument.
 | `form_for(rows)` | the form as plain data: the nine fields of the entry's config (`GEOMETRY` as a nested `dict`, `EPS`, `POSITIONS`, `SECTION`, `PAGE_SIZE`, `POSITION_DTYPE`, `SLOT_DTYPE`, `PDL`, `PDL_RELEASE`). The compile key is the config alone. A fresh `dict` on every call |
 | `launch_shape_for(rows)` | `(grid, block, shared_memory)`: one thread block per (token, head) over the query and the key / value heads, `HEAD_DIM / 2` threads, one fp32 slot of shared memory per warp -- `((3, 28, 1), (128, 1, 1), 16)` for three tokens. A profiler's kernel record of the launch reads the same three values |
 
-A token count outside 1 .. 1024 is a typed decline (`ValueError` for one that is not a positive `int`,
-`NotImplementedError` past 1024), and none of the three compiles, launches or touches device memory.
+A token count outside 1 .. 8192 is a typed decline (`ValueError` for one that is not a positive `int`,
+`NotImplementedError` past 8192), and none of the three compiles, launches or touches device memory.
 
 ## Support matrix
 
 | question | answer |
 | --- | --- |
 | device | compute capability 10.x; validated on cc 10.0. The kernel's rendering is pinned for the `sm_100a`, `sm_103a` and `sm_107a` targets: cc 10.3 and cc 10.7 are admitted on that basis and have not run on a device, and any other 10.x minor is admitted by the range alone. 9.0 and 12.x are declined by type |
-| tokens | 1 .. 1024 per call (runtime argument); 1025 and up declined by name. A token is 28 thread blocks of 128 threads and sixteen such blocks share an SM, so one scheduling wave holds 84 tokens on a 148-SM part: 1024 tokens are more than twelve waves |
+| tokens | 1 .. 8192 per call (runtime argument); 8193 and up declined by name. The ceiling is one prompt of 8192 tokens: the one compiled kernel serves a decode step's token counts and a prompt's (the caller's rotary table holds a row per position and its pools a row per token). A token is 28 thread blocks of 128 threads and sixteen such blocks share an SM, so one scheduling wave holds 84 tokens on a 148-SM part: 1024 tokens are more than twelve waves, 8192 tokens more than ninety-six. The suite runs 8192 and 8191 tokens in one call against the twin, with the positions of one sequence |
 | geometry | `(24, 4, 256, 64)`, fixed at construction; another geometry is declined by name (each head width is its own sum tree) |
 | forms | two position forms, two page sizes, two integer dtypes each for positions and slots; three launch arms (plain, wait, release + wait) |
 | dtypes | bf16 operands and outputs; a bf16 rotary table; int32 or int64 positions and slots; fp32 arithmetic, rounded once to bf16 per stored value |

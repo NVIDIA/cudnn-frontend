@@ -88,6 +88,8 @@ pytestmark = [pytest.mark.L0]
 
 SYMBOL = "cudnn_kernel_cutlass_frost_attn_prep_"
 TOKENS = (1, 2, 3, 4, 8, 16, 17, 32, 64, 160, 1024)
+#: the largest token count of the cells that run every form, launch arm and replay: more thread blocks than twelve scheduling waves
+WAVE_TOKENS = 1024
 
 
 def _cfg(form=DEFAULT_FORM, arm=(None, None), eps=EPS, geometry=GEOMETRY):
@@ -108,7 +110,7 @@ def test_config_constants_and_tables():
     of ``HEAD_DIM / 2`` threads in four full warps; ONE thread-block barrier that every thread issues once (``issuing_lanes ==
     participants``); ONE shared-memory buffer of an fp32 slot per warp, written once and never refilled; the token ceiling above one
     scheduling wave of every served part; the position row of every rotary index and the kernel's masks of it."""
-    assert (kcfg.PAIR, kcfg.SERVED_GEOMETRIES, kcfg.SERVED_PAGE_SIZES, kcfg.MAX_ROWS, kcfg.SM_THREADS) == (2, ((24, 4, 256, 64),), (64, 16), 1024, 2048)
+    assert (kcfg.PAIR, kcfg.SERVED_GEOMETRIES, kcfg.SERVED_PAGE_SIZES, kcfg.MAX_ROWS, kcfg.SM_THREADS) == (2, ((24, 4, 256, 64),), (64, 16), 8192, 2048)
     assert kcfg.POSITION_FORMS == ("1d", "3d") and kcfg.INT_DTYPES == ("int32", "int64") and kcfg.INT_BYTES == {"int32": 4, "int64": 8}
     cfg = _cfg()
     assert (cfg.HEADS, cfg.KV_HEADS, cfg.HEAD_DIM, cfg.ROTARY_DIM, cfg.HALF, cfg.PROGRAMS) == (24, 4, 256, 64, 32, 28)
@@ -118,7 +120,7 @@ def test_config_constants_and_tables():
     assert len(table) == 1 and table[0]["bytes"] == 4 * cfg.WARPS == 16 and table[0]["elements"] == 4 and table[0]["lane_stride_bytes"] == 4
     assert table[0]["refilled"] is False, "the one buffer is written once and read once: nothing releases it"
     assert cfg.CTAS_PER_SM == 16, "sixteen 128-thread blocks per SM"
-    assert kcfg.MAX_ROWS * cfg.PROGRAMS > cfg.CTAS_PER_SM * 212, "the token ceiling crosses a scheduling wave on a 212-SM part"
+    assert kcfg.MAX_ROWS > WAVE_TOKENS and WAVE_TOKENS * cfg.PROGRAMS > cfg.CTAS_PER_SM * 212, "1024 tokens cross a scheduling wave on a 212-SM part"
     assert cfg.POSITION_ROWS == 3 and _cfg("1d-p64-i64-i64").POSITION_ROWS == 1
     # the position row of a rotary index: under (11, 11, 10) row 1 for r % 3 == 1 (r < 33: all of them), row 2 for r % 3 == 2 and r < 30
     rows = [kcfg.position_row_of(cfg, r) for r in range(HALF)]
@@ -253,8 +255,8 @@ def test_construction_declines_name_the_argument():
     for rows in (1.0, "1", None, True):
         with pytest.raises(TypeError, match="rows must be an int"):
             kcfg.validate_rows(rows)
-    with pytest.raises(NotImplementedError, match="at most 1024 rows"):
-        kcfg.validate_rows(1025)
+    with pytest.raises(NotImplementedError, match="at most 8192 rows"):
+        kcfg.validate_rows(8193)
 
 
 def test_config_declines_a_geometry_the_body_cannot_hold(monkeypatch):
@@ -537,7 +539,7 @@ def _mutations():
         f64,
         lambda o: make_operands(kcfg.MAX_ROWS + 1, f64),
         NotImplementedError,
-        r"serves at most 1024 rows \(tokens\) per call; got 1025",
+        r"serves at most 8192 rows \(tokens\) per call; got 8193",
     )
     m["operands off the entry's device"] = (
         f64,
@@ -700,8 +702,8 @@ def test_compile_and_outputs_decline_a_bad_row_count():
     for call in (k.compile, k.outputs):
         with pytest.raises(ValueError, match="rows must be at least 1"):
             call(0)
-        with pytest.raises(NotImplementedError, match="at most 1024 rows"):
-            call(1025)
+        with pytest.raises(NotImplementedError, match="at most 8192 rows"):
+            call(8193)
         with pytest.raises(TypeError, match="rows must be an int"):
             call(2.0)
     with pytest.raises(NotImplementedError, match="serves CUDA devices only; the entry's device is cpu"):
@@ -844,7 +846,7 @@ def test_compile_key_is_plan_time_only_and_two_keys_are_two_entries():
         keys.add((kcfg.validate_cfg(replace(k.cfg, **change)),))
     assert len(keys) == 9
     assert len({make_entry("cpu", form).key() for form in FORMS}) == len(FORMS)
-    with pytest.raises(NotImplementedError, match="at most 1024 rows"):
+    with pytest.raises(NotImplementedError, match="at most 8192 rows"):
         k.cfg_for(kcfg.MAX_ROWS + 1)
 
 
@@ -877,7 +879,7 @@ def test_launch_arguments_are_addresses_and_byte_strides():
 # ---------------------------------------------------------------------------------------------------------------------------
 @pytest.mark.parametrize("arm, arm_id", list(zip(LAUNCH_ARMS, LAUNCH_ARM_IDS)), ids=LAUNCH_ARM_IDS)
 def test_launch_facts_equal_the_configuration_arithmetic_at_every_row_count(arm, arm_id):
-    """EVERY served token count, 1 .. 1024, per form and launch arm: the launch shape is one thread block per (token, head) over the
+    """EVERY served token count, 1 .. 8192, per form and launch arm: the launch shape is one thread block per (token, head) over the
     24 query and the 4 key / value heads, 128 threads, the kernel's one shared-memory buffer of 16 bytes; the form is the config's
     fields with the geometry as a nested dict -- nothing else, because the compile key is the config alone."""
     for form in FORMS:
@@ -913,12 +915,13 @@ def test_launch_facts_are_plain_fresh_and_decline_an_unserved_row_count():
         for rows in (0, -1):
             with pytest.raises(ValueError, match="rows must be at least 1"):
                 fact(rows)
-        with pytest.raises(NotImplementedError, match="at most 1024 rows.*got 1025"):
-            fact(1025)
+        with pytest.raises(NotImplementedError, match="at most 8192 rows.*got 8193"):
+            fact(8193)
         for rows in (1.0, "1", None, True):
             with pytest.raises(ValueError, match="rows must be an int"):
                 fact(rows)
-        fact(1024)
+        fact(8191)
+        fact(8192)
 
 
 class _CompiledStandIn:
@@ -1318,6 +1321,46 @@ def test_matches_the_twin(form, kind):
     assert moved <= total // 2000, f"{form} {kind}: {moved} of {total} elements are a unit off the twin: more than an approximate root explains"
 
 
+@pytest.mark.parametrize("tokens", (kcfg.MAX_ROWS, kcfg.MAX_ROWS - 1), ids=lambda tokens: f"tokens{tokens}")
+@pytest.mark.parametrize("form", (DEFAULT_FORM, "1d-p16-i64-i32"))
+def test_matches_the_twin_at_the_token_ceiling(form, tokens):
+    """ONE call at the token ceiling and ONE call one token below it, as one prompt holds them: the positions ``0 .. tokens - 1`` of
+    one sequence (a rotary table with a row per position), a distinct slot per token (129 pages of 64 rows, 513 of 16).  The whole
+    call against the PyTorch twin of ``test_matches_the_twin`` -- ``q_out``, ``gate_out``, every pool row a slot names and every pool
+    row none names.  Then the same operands 1024 tokens per call into ONE fresh cache: ``q_out``, ``gate_out`` and the whole cache
+    of the one call are the bytes of those calls, so the token count moved nothing."""
+    dev = _device_or_skip()
+    k = _entry(dev, form)
+    ops = make_operands(tokens, form, dev, seed=7 * tokens, table_rows=kcfg.MAX_ROWS)
+    sequence = torch.arange(tokens, dtype=ops["positions"].dtype, device=dev)
+    ops["positions"] = sequence.expand(3, tokens) if FORMS[form][0] == "3d" else sequence
+    assert k.launch_shape_for(tokens).grid == (tokens, k.cfg.PROGRAMS, 1)
+    outs, whole = _run(k, ops)
+    moved = assert_twin(whole, outs, k.cfg, label=f"{form}: ONE call of {tokens} tokens")
+    total = tokens * (HEADS + KV_HEADS) * D
+    assert moved <= total // 2000, f"{form}: {moved} of {total} elements are a unit off the twin: more than an approximate root explains"
+    cache = canary_cache(*ops["cache"].shape[0:3:2]).to(dev)
+    chunks = []
+    for begin in range(0, tokens, WAVE_TOKENS):
+        end = min(tokens, begin + WAVE_TOKENS)
+        part = bind(
+            dict(
+                {name: ops[name] for name in ("q_weight", "k_weight", "cos_sin")},
+                slab=ops["slab"][begin:end],
+                positions=ops["positions"][..., begin:end],
+                slot_mapping=ops["slot_mapping"][begin:end],
+                cache=cache,
+            ),
+            form,
+        )
+        chunks.append(fresh_outputs(end - begin, dev))
+        k(*call_args(part), **chunks[-1])
+    torch.cuda.synchronize()
+    chunked = dict({name: torch.cat([piece[name] for piece in chunks]) for name in ("q_out", "gate_out")}, cache=cache)
+    _assert_same(dict(outs, cache=whole["cache"]), chunked, f"{form}: ONE call of {tokens} tokens against {len(chunks)} calls of at most {WAVE_TOKENS}")
+    assert len(k.compiled) == 1, "the compiled kernel of every other token count served the ceiling"
+
+
 def test_edge_rows():
     """Finite edge tokens beside random ones: an all-zero token (the root of eps: zero outputs with the operands' signs), negative
     zeros, one dominant element per head row, values whose squares underflow, large magnitudes.  The twin and its band hold; a zero
@@ -1517,7 +1560,7 @@ def test_wait_holds_every_read_behind_a_predecessor_that_released_early():
     import frost_routing
     from pdl_dependent_copy import DependentCopy, EarlyReleaseWriter
 
-    form, tokens = DEFAULT_FORM, kcfg.MAX_ROWS
+    form, tokens = DEFAULT_FORM, WAVE_TOKENS
     buf, ops, new_bytes, new = _packed_step(dev, form, tokens, seed=67)
     stale = buf.clone()
     writer, unwaited = EarlyReleaseWriter(dev), DependentCopy(dev, wait=False)

@@ -3313,13 +3313,13 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 | `linear_attention/batch_invariant/test_batch_invariant_recurrent_kda.py` | `ops.batch_invariant_recurrent_kda_forward`, `ops.batch_invariant_recurrent_kda_extend_forward`, `ops.batch_invariant_recurrent_kda_verify_forward`, `ops.accept_batch_invariant_recurrent_kda_tokens`, `ops.reset_batch_invariant_recurrent_kda_state` | BF16 output rows `[B, T, H, 128]`, FP32 16-token boundary state pool `[slots, H, 128, 128]`, open-chunk side-cache and speculative verify rollback state, stateless BF16/FP32 16-token `state_checkpoints` | Forward only (no backward API; stateless checkpoints support external backward) |
 | `linear_attention/batch_invariant/gdn/test_batch_invariant_gdn_determinism.py` | `ops.batch_invariant_gated_delta_net_forward` | BF16 output rows `[T, HV, 128]`, FP32 64-token boundary state pool `[slots, HV, 128, 128]`, open-chunk side-cache state, stateless FP32 64-token `train_states` | Forward only (no backward API; stateless `train_states` support `gated_delta_net` backward) |
 | `moe/frost/test_shared_expert_decode_determinism.py` | `SharedExpertDecode` (the shared-expert decode kernel pair, `Geometry(HIDDEN, INTERMEDIATE)`) | BF16 output `y`, the inter-launch BF16 `act` and FP32 `gate_part` scratch rows | — (inference-only step kernels; no backward) |
-| `attention_gate/frost/test_gate_quant_decode_determinism.py` | `AttentionGateQuantDecode` (the attention gate + quantize decode step, rows 1 .. 160) | FP8 E4M3 output `out` | — (inference-only step kernel; no backward) |
+| `attention_gate/frost/test_gate_quant_decode_determinism.py` | `AttentionGateQuantDecode` (the attention gate + quantize decode step, rows 1 .. 8192) | FP8 E4M3 output `out` | — (inference-only step kernel; no backward) |
 | `attention_gate/frost/test_gate_row_quant_decode_determinism.py` | `AttentionGateRowQuantDecode` (the attention gate + row quantize decode step, width 6144, rows 1 .. 160) | E4M3 `codes`, one FP32 scale per row (`scales`) | — (inference-only step kernel; no backward) |
 | `gemm/frost/projection_decode/test_fp8_projection_decode_determinism.py` | `Fp8ProjectionDecode` (the FP8 split-K projection for decode rows, `ProjectionGeometry(OUT_FEATURES, IN_FEATURES)` at a fixed `split_k` and a fixed `scale_form`) | BF16 output `out` (the entry's only result) | — (inference-only step kernel; no backward) |
-| `norm/frost/test_add_norm_quant_decode_determinism.py` | `AddNormQuantDecode` (the add + RMSNorm + quantize decode step, hidden 5120, rows 1 .. 1024) | the updated BF16 residual, BF16 output `out`, FP8 E4M3 or packed E2M1 `codes`, the NVFP4 E4M3 block `scales` or the row form's FP32 row `scales` | — (inference-only step kernel; no backward) |
+| `norm/frost/test_add_norm_quant_decode_determinism.py` | `AddNormQuantDecode` (the add + RMSNorm + quantize decode step, hidden 5120, rows 1 .. 8192) | the updated BF16 residual, BF16 output `out`, FP8 E4M3 or packed E2M1 `codes`, the NVFP4 E4M3 block `scales` or the row form's FP32 row `scales` | — (inference-only step kernel; no backward) |
 | `norm/frost/test_norm_pair_quant_decode_determinism.py` | `NormPairQuantDecode` (the norm pair + quantize decode step, hidden 5120 per half, rows 1 .. 1024) | E4M3 `codes` of both halves, one FP32 scale per row (`scales`) | — (inference-only step kernel; no backward) |
-| `attention_prepare/frost/test_attention_prepare_decode_determinism.py` | `AttentionPrepareDecode` (the attention preparation decode step, 24 query and 4 key/value heads of width 256, tokens 1 .. 1024) | BF16 `q_out` and `gate_out`, the K and V rows of the paged cache | — (inference-only step kernel; no backward) |
-| `row_quantize/frost/test_row_quantize_fp4_decode_determinism.py` | `RowQuantizeFp4Decode` (the FP4 row quantization decode step, width 5120, rows 1 .. 1024) | packed E2M1 `codes`, the E4M3 block `scales` in the 128 x 4 layout | — (inference-only step kernel; no backward) |
+| `attention_prepare/frost/test_attention_prepare_decode_determinism.py` | `AttentionPrepareDecode` (the attention preparation decode step, 24 query and 4 key/value heads of width 256, tokens 1 .. 8192) | BF16 `q_out` and `gate_out`, the K and V rows of the paged cache | — (inference-only step kernel; no backward) |
+| `row_quantize/frost/test_row_quantize_fp4_decode_determinism.py` | `RowQuantizeFp4Decode` (the FP4 row quantization decode step, width 5120, rows 1 .. 8192) | packed E2M1 `codes`, the E4M3 block `scales` in the 128 x 4 layout | — (inference-only step kernel; no backward) |
 | `row_quantize/frost/test_row_quantize_fp8_decode_determinism.py` | `RowQuantizeFp8Decode` (the FP8 row quantization decode step, width 5120, 10240 or 17408, rows 1 .. 1024) | E4M3 `codes`, one FP32 scale per row (`scales`) | — (inference-only step kernel; no backward) |
 | `row_argmax/frost/test_row_argmax_decode_determinism.py` | `RowArgmaxDecode` (the row argmax decode step, width 65536, rows 1 .. 1024, without a table or through an int32 / int64 id table) | the INT32 or INT64 result vector `out` (the entry's only result) | — (inference-only step kernel; no backward) |
 | `test_gdn_decode_fused.py` / `test_gdn_verify_fused.py` (the `rank_geometry` cells) | `GdnDecodeFused`, `GdnVerifyFused` (the fused GDN decode / MTP-verify step kernels, per-rank `Geometry`) | FP8 output, BF16 output, SSM state slots, conv-state pool, reader tickets | — (inference-only step kernels; no backward) |
@@ -6675,11 +6675,13 @@ version hashes to another key, and the golden cells skip there.
 
 `attention_gate/frost/test_gate_quant_decode_determinism.py` pins `cudnn.AttentionGateQuantDecode` (the sigmoid output gate of an attention
 block fused with the static E4M3 quantization of the following projection's input: bf16 `attn` / `gate` `[rows, width]`, one fp32 scale,
-E4M3 `out`; rows 1 .. 160, one launch).  Every comparison is raw bytes over the one output `out`; the step has no backward, no state and no
+E4M3 `out`; rows 1 .. 8192, one launch).  Every comparison is raw bytes over the one output `out`; the step has no backward, no state and no
 scratch.  The independent reference is a separate check (`gate_quant_utils.assert_reference`: every byte is the code of one of the two bf16
 values that bracket the fp64 gated value, and of the nearest one outside a 2.5-fp32-unit margin around the bracket's midpoint; then the
 torch model of the rounding chain, bitwise) and gates the goldens.  The kernel has no reduction, so there is no split or association to
-hold fixed across batch layouts; the cells build one operand set and slice or permute it.
+hold fixed across batch layouts; the cells build one operand set and slice or permute it.  The cells run the slabs of a decode step
+(1 .. 160 rows); `test_row_ceiling_replays_and_holds_its_rows` runs ONE call at the row ceiling (the rows of one prompt of 8192 tokens)
+and one row below it.
 
 | Test method | Level | Parameters and purpose | Cases |
 | --- | --- | --- | ---: |
@@ -6691,7 +6693,8 @@ hold fixed across batch layouts; the cells build one operand set and slice or pe
 | `test_duplicated_row_and_neighbour_isolation` | L0 | width 2048 / 6144 / 1032 / 1536 x `THREADS`; a row twice in one call (both copies = alone); the row among 63 redrawn neighbours | 8 |
 | `test_pick_function_moves_no_byte` | L0 | every served thread count vs the default pick; then a pick table that depends on the row count (128 threads up to 8 rows, 256 above): both configs are compiled at plan time, and every row alone writes the bytes it writes inside 2 .. 160 rows on either side of the pick boundary | 1 |
 | `test_inputs_are_unmodified` | L0 | `attn`, `gate`, `scale` bytes before and after twelve launches (caller-owned and entry-owned output, the release arm included) | 1 |
-| `test_one_sixty_to_one_sixty_one_and_the_empty_call_are_typed_declines` | L0 | 161 rows is a `NotImplementedError`, zero rows a `ValueError`; never a launch, never another provider | 1 |
+| `test_row_ceiling_replays_and_holds_its_rows` | L0 | rows 8192 / 8191 at width 6144 (24,576 and 24,573 CTAs of 256 threads: many scheduling waves); three executions of the ONE call into fresh buffers under side-stream contention; the first row, the last row and the rows on both sides of every 1024-row boundary alone vs inside the call; each run of 160 rows as a call of its own vs the same rows of the one call | 2 |
+| `test_one_row_past_the_ceiling_and_the_empty_call_are_typed_declines` | L0 | 8193 rows is a `NotImplementedError`, zero rows a `ValueError`; never a launch, never another provider | 1 |
 | `test_golden` | L0 | width 2048 x 3 rows (scale 0.01) and width 6144 x 19 rows (scale 1.0): three executions, the reference, the three knob arms on the same operands, the saved hashes | 2 |
 
 Golden sets: `attention-gate-quant-decode-w2048-rows3` and `attention-gate-quant-decode-w6144-rows19`, the first goldens of this API,
@@ -6711,7 +6714,7 @@ cc 10.3 record (2026-11-11 UTC): a GB300 (cc 10.3, 152 SMs; aarch64 host, Python
 cuDNN 92400, nvidia-cutlass-dsl 4.8.0 (compiling with CUDA 13.4), tvm-ffi 0.1.15.post1 (the `runtime` block of the goldens in
 `6451c9d94a2d4210/`).  `pytest attention_gate/frost/test_gate_quant_decode.py core/frost/test_frost_kernel_name_prefix.py -q -ra` -> 147
 passed, 0 skipped.  `CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" pytest attention_gate/frost/test_gate_quant_decode_determinism.py
--q -ra` -> 35 passed, 0 skipped (the case counts of the table).  `pytest -m L2 attention_gate/frost/test_gate_quant_decode_census.py -q -s`
+-q -ra` -> 35 passed, 0 skipped (the case counts of the table at that commit: the two row-ceiling cases are later).  `pytest -m L2 attention_gate/frost/test_gate_quant_decode_census.py -q -s`
 -> 1 passed.  Before the set existed the same determinism command without the goldens variable read 33 passed, 2 skipped (both
 `test_golden` cases, "no golden for ..."); the set was then recorded into a new directory, `CUDNN_DETERMINISM_RECORD=<new directory> pytest
 attention_gate/frost/test_gate_quant_decode_determinism.py -q -ra -k golden` -> 2 passed, 33 deselected.
@@ -7057,7 +7060,7 @@ two-device case skips on one device); a DSL version other than 4.8.0; an aarch64
 
 `norm/frost/test_add_norm_quant_decode_determinism.py` pins `cudnn.AddNormQuantDecode` (the residual add, the RMSNorm and the quantization
 of the next projection's input in one launch: bf16 `x` / `residual` `[rows, 5120]`, a bf16 weight, one fp32 scale; bf16 `out`, FP8 E4M3
-or packed E2M1 `codes`, E4M3 block `scales` or fp32 row `scales`; rows 1 .. 1024).  Forward only: the entry is an inference step with
+or packed E2M1 `codes`, E4M3 block `scales` or fp32 row `scales`; rows 1 .. 8192).  Forward only: the entry is an inference step with
 no backward entry point, no gradient and no state, so there is no backward case.  Every comparison is raw bytes over every buffer a
 launch writes: the residual (in / out under the add, out under the store), `out`, `codes` and `scales` (the NVFP4 block scales, the row
 form's row scales).  The suite runs eight of the entry's twenty-one forms, one per numerical path and per residual mode: the add with
@@ -7089,11 +7092,13 @@ goldens.
 | `test_duplicated_row_and_neighbour_isolation` | L0 | form; a row twice in one call (both copies = alone); the row at position 5 among 63 and at position 128 among 159 redrawn neighbours | 8 |
 | `test_inputs_are_unmodified` | L0 | every form x launch arm x rows 1 / 17 / 1024, caller-owned and entry-owned outputs (144 launches): `x`, `weight` and both scales hold their bytes; the residual is bitwise `bf16(x + residual)` under the add and `x` under the store | 1 |
 | `test_crosses_a_scheduling_wave` | L0 | the add with bf16 and E4M3 / NVFP4 codes, and the add's row form; the premise (1024 rows exceed three thread blocks per SM on this part) is asserted first; eight executions at 1024 rows; the rows on both sides of every wave edge alone vs inside | 3 |
-| `test_row_ceiling_is_the_typed_decline` | L0 | 1025 rows is a `NotImplementedError`, zero rows a `ValueError`; never a launch (the residual is untouched), never another provider | 1 |
+| `test_row_ceiling_replays_and_holds_its_rows` | L0 | the add with bf16 and E4M3 / NVFP4 codes and the add's row form x rows 8192 / 8191 (the rows of one prompt of 8192 tokens, and one row below: a pad row in the last scale tile); three executions of the ONE call into fresh buffers under side-stream contention; the first row, the last row and the rows on both sides of every 1024-row boundary alone vs inside the call; each run of 1024 rows as a call of its own vs the same rows of the one call | 6 |
+| `test_row_ceiling_is_the_typed_decline` | L0 | 8193 rows is a `NotImplementedError`, zero rows a `ValueError`; never a launch (the residual is untouched), never another provider | 1 |
 | `test_golden` | L0 | eight cases: three executions, the references, the wait and the wait + release arms on the same operands, the saved hashes of the residual and of every output | 8 |
 
-Collected: 80 cases, all on a device (19 of them on a row form).  Replay executions: `test_replay` 32 x 8 = 256; `test_batch_invariance`
-8 x 3 of the 1024-row call and 8 x 1,024 of a row alone; `test_crosses_a_scheduling_wave` 3 x 8; `test_golden` 8 x 3.
+Collected: 86 cases, all on a device (21 of them on a row form).  Replay executions: `test_replay` 32 x 8 = 256; `test_batch_invariance`
+8 x 3 of the 1024-row call and 8 x 1,024 of a row alone; `test_crosses_a_scheduling_wave` 3 x 8;
+`test_row_ceiling_replays_and_holds_its_rows` 6 x 3; `test_golden` 8 x 3.
 
 Golden sets: `add-norm-quant-decode-h5120-<case>`, eight files in `c84dd9abaee769b4/`.  Six are the first goldens of this API --
 `add-bf16-e4m3-rows3`,
@@ -7110,7 +7115,7 @@ without a residual), recorded later on the same runtime into the same directory 
 
 GPU coverage: cc 10.0 (replay, batch invariance and goldens) for the eight forms of this suite, the two row forms among them.  Every
 record below but the last predates the row form, and its counts are those of the tree it was taken on (61 cases in this suite); the
-last record is the row form's and holds the counts of this tree (80 cases).  cc 10.3 and cc 10.7 have not been run on a device for
+last record is the row form's and holds the counts of its tree (80 cases; the six row-ceiling cases are later).  cc 10.3 and cc 10.7 have not been run on a device for
 any form: the entry admits compute capability 10.x and the status page reads "SM103: Unverified" and, for SM107, "Unverified"; a run
 there skips the eight golden cases (no set for its runtime) -- a coverage gap, not a pass.  cc 9.0 and cc 12.x are declined by type.
 Every run below
@@ -7334,7 +7339,7 @@ differ only in those control instructions.
 `attention_prepare/frost/test_attention_prepare_decode_determinism.py` pins `cudnn.AttentionPrepareDecode` (one launch per decode
 step: the RMSNorm of the query and key rows with their `(1 + weight)` gain, the rotary rotation of their first 64 elements, the copy
 of the gate rows, and the scatter of the prepared key rows and of the value rows into a paged cache through the slot vector; geometry
-24 query heads, 4 key/value heads, head width 256; tokens 1 .. 1024).  Forward only: the entry is an inference step with no backward
+24 query heads, 4 key/value heads, head width 256; tokens 1 .. 8192).  Forward only: the entry is an inference step with no backward
 entry point, no gradient and no state, so there is no backward case.  Every comparison is raw bytes over every buffer a launch writes:
 `q_out`, `gate_out` and the two pools, compared as the whole packed cache (canary rows included) or, across batch layouts, per token
 as the K and V rows its slot names.  The suite runs one form per position form -- three position rows on a 64-row page with int64
@@ -7364,12 +7369,13 @@ bitwise) and gates the goldens.
 | `test_slots_decide_pool_rows_and_nothing_else` | L0 | position form; nine tokens under six slot vectors -- all live (both sides of a page edge, the pool's last row), with negative slots, with a slot at the pool's end and one past it, 4 entries, 1 entry, empty; each replayed three times: `q_out` and `gate_out` are byte-identical in all six, a live token's pool rows are those of the all-live call, every other pool row holds its canary | 2 |
 | `test_inputs_are_unmodified` | L0 | position form x launch arm x tokens 1 / 17 / 1024, caller-owned and entry-owned outputs (36 launches): the slab, the weights, the table, the positions and the slot vector hold their bytes | 1 |
 | `test_crosses_scheduling_waves` | L0 | position form; the premise (the 1024-token grid exceeds one scheduling wave on this part) is asserted first; eight executions at 1024 tokens; the tokens on both sides of every wave edge alone vs inside | 2 |
-| `test_row_ceiling_and_the_empty_call_are_typed_declines` | L0 | 1025 tokens is a `NotImplementedError`, zero tokens a `ValueError`; never a launch (the outputs and the pools are untouched), never another provider | 1 |
+| `test_token_ceiling_replays_and_holds_its_tokens` | L0 | tokens 8192 / 8191 of the default form (the tokens of one prompt, and one below: 229,376 and 229,348 thread blocks); three executions of the ONE call into fresh buffers under side-stream contention; the first token, the last token and the tokens on both sides of every 1024-token boundary alone vs inside the call; each run of 1024 tokens as a call of its own vs the same tokens of the one call (`q_out`, `gate_out` and the pool rows their slots name) | 2 |
+| `test_row_ceiling_and_the_empty_call_are_typed_declines` | L0 | 8193 tokens is a `NotImplementedError`, zero tokens a `ValueError`; never a launch (the outputs and the pools are untouched), never another provider | 1 |
 | `test_golden` | L0 | four cases: three executions, the reference, the wait and the release + wait arms on the same operands, the saved hashes of `q_out`, `gate_out` and the whole packed cache | 4 |
 
-Collected: 39 cases, all on a device.  Replay executions: `test_replay` 20 x 8 = 160; `test_batch_invariance` 2 x 3 of the 1024-token
+Collected: 41 cases, all on a device.  Replay executions: `test_replay` 20 x 8 = 160; `test_batch_invariance` 2 x 3 of the 1024-token
 call and 2 x 1,024 of a token alone; `test_slots_decide_pool_rows_and_nothing_else` 2 x 6 x 3; `test_crosses_scheduling_waves` 2 x 8;
-`test_golden` 4 x 3.
+`test_token_ceiling_replays_and_holds_its_tokens` 2 x 3; `test_golden` 4 x 3.
 
 Golden sets: `attention-prepare-decode-<form>-<slots>-rows9`, four files in `c84dd9abaee769b4/`, the first goldens of this API --
 `3d-p64-i64-i64-full-rows9` and `1d-p16-i64-i32-full-rows9` (nine tokens, one slot per token) and `3d-p64-i64-i64-short-rows9` and
@@ -7539,7 +7545,7 @@ directory the 5 golden cases skip under 4.8.1 -- a coverage gap there, not a pas
 
 `row_quantize/frost/test_row_quantize_fp4_decode_determinism.py` pins `cudnn.RowQuantizeFp4Decode` (the block-scaled FP4 quantization of
 bf16 rows under a global scale in one launch: bf16 `x` `[rows, 5120]`, one fp32 scale; packed E2M1 `codes`, E4M3 block `scales` in the
-128 x 4 layout; rows 1 .. 1024).  Forward only: the entry is an inference step with no backward entry point, no gradient and no state,
+128 x 4 layout; rows 1 .. 8192).  Forward only: the entry is an inference step with no backward entry point, no gradient and no state,
 so there is no backward case.  Every comparison is raw bytes over both buffers a launch writes.  The entry has ONE kernel body; its
 three launch arms write the same bytes and are compared where a case says so.
 
@@ -7564,12 +7570,12 @@ gate the goldens.
 | `test_duplicated_row_and_neighbour_isolation` | L0 | a row twice in one call (both copies = alone); the row at position 5 among 63 and at position 128 among 159 redrawn neighbours | 1 |
 | `test_inputs_are_unmodified` | L0 | launch arm x rows 1 / 17 / 1024, caller-owned and entry-owned outputs (18 launches): `x` and `scale` hold their bytes | 1 |
 | `test_one_element_moves_one_block` | L0 | one element changed (the first and the last element of the first, a middle and the last block; the first, a middle and the last row: 18 changes): the eight code bytes and the one scale byte of its block move, and no other byte of the call | 1 |
-| `test_the_row_ceiling_call` | L0 | eight executions at 1024 rows; rows 0 / 511 / 512 / 1023 and the rows on both sides of every scheduling-wave edge below 1024 (where the part has one) alone vs inside; whether the call crossed a wave is reported in the run's `measured` section, not asserted | 1 |
-| `test_row_ceiling_is_the_typed_decline` | L0 | 1025 rows is a `NotImplementedError`, zero rows a `ValueError`; never a launch (sentinel-filled outputs keep their bytes), never another provider | 1 |
+| `test_the_row_ceiling_call` | L0 | rows 1024 / 8191 / 8192 (8192 = the row ceiling, the rows of one prompt of 8192 tokens); eight executions of the ONE call; rows 0 / 511 / 512, the last row and the rows on both sides of every scheduling-wave edge inside the call (where the part has one) alone vs inside; above 1024 rows each run of 1024 rows as a call of its own vs the same rows of the one call; whether the call crossed a wave is reported in the run's `measured` section, not asserted | 3 |
+| `test_row_ceiling_is_the_typed_decline` | L0 | 8193 rows is a `NotImplementedError`, zero rows a `ValueError`; never a launch (sentinel-filled outputs keep their bytes), never another provider | 1 |
 | `test_golden` | L0 | four cases: three executions, the references, the wait and the wait + release arms on the same operands, the saved hashes of the codes and of the whole scale buffer | 4 |
 
-Collected: 20 cases, all on a device.  Replay executions: `test_replay` 4 x 8 = 32; `test_batch_invariance` 2 x 3 of the 1024-row call
-and 2 x 1,024 of a row alone; `test_the_row_ceiling_call` 8; `test_golden` 4 x 3.
+Collected: 22 cases, all on a device.  Replay executions: `test_replay` 4 x 8 = 32; `test_batch_invariance` 2 x 3 of the 1024-row call
+and 2 x 1,024 of a row alone; `test_the_row_ceiling_call` 3 x 8; `test_golden` 4 x 3.
 
 Golden sets: `row-quantize-fp4-decode-w5120-<case>`, four files in `c84dd9abaee769b4/`, the first goldens of this API -- `random-rows1`
 (one row under a non-power-of-two global scale), `random-rows8` (eight rows under 0.25), `structured-rows130` (two scale bands, under a

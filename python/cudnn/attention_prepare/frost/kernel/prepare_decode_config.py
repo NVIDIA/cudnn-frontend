@@ -53,9 +53,10 @@ POSITION_FORMS: Tuple[str, ...] = ("1d", "3d")
 #: the integer dtypes of ``positions`` and ``slot_mapping``, by name (so that this module imports without torch).
 INT_DTYPES: Tuple[str, ...] = ("int32", "int64")
 INT_BYTES: Dict[str, int] = {"int32": 4, "int64": 8}
-#: the served token ceiling per call.  Above the thread blocks one scheduling wave holds on every served part divided by the
-#: programs of a token (``CTAS_PER_SM`` x the SM count / ``PROGRAMS``), so the suite's largest cell crosses wave boundaries.
-MAX_ROWS = 1024
+#: the served token ceiling per call: one prompt of 8192 tokens, so a decode step's token counts and a prompt's are served by the
+#: one compiled kernel.  Many times the thread blocks one scheduling wave holds on every served part divided by the programs of a
+#: token (``CTAS_PER_SM`` x the SM count / ``PROGRAMS``): the suite's cells from 1024 tokens up cross wave boundaries.
+MAX_ROWS = 8192
 #: threads one SM holds: ``SM_THREADS // THREADS`` thread blocks co-reside.
 SM_THREADS = 2048
 
