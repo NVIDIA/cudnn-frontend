@@ -926,8 +926,7 @@ def test_runtime_attn_scale_keeps_the_additive_arms_sign_on_sm100(d, form):
 
     row = _RUNTIME_SCALE_ARM_ROWS[d]
     caps = {s.name: s.capabilities for s in engines.ENGINE_SPECS}[row]
-    if torch.cuda.get_device_capability() not in caps.dynamic_scale:
-        pytest.skip(f"{row} serves the runtime attn_scale on cc {sorted(caps.dynamic_scale)} only")
+    assert caps.dynamic_scale, f"{row} serves a runtime attn_scale"
     b, h, s, dtype = 1, 2, 256, torch.bfloat16
     q = torch.zeros(b, s, h, d, device="cuda", dtype=dtype).transpose(1, 2)
     k = torch.zeros(b, s, h, d, device="cuda", dtype=dtype).transpose(1, 2)

@@ -252,6 +252,8 @@ def test_importing_norm_op_packages_pulls_no_framework(module):
         "cudnn.quantize.batch_invariant",
         "cudnn.norm.batch_invariant.engine",
         "cudnn.linear_attention.batch_invariant",
+        "cudnn.linear_attention.batch_invariant.gdn",
+        "cudnn.linear_attention.batch_invariant.gdn.spec",
         "cudnn.linear_attention.batch_invariant.kda",
         "cudnn.linear_attention.batch_invariant.kda.spec",
     ],
@@ -419,7 +421,10 @@ g.validate()
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("module", ["cudnn.sdpa.graph_analyzer", "cudnn.conv.frost.fprop_heuristics", "cudnn.conv.frost.wgrad_heuristics"])
+@pytest.mark.parametrize(
+    "module",
+    ["cudnn.sdpa.graph_analyzer", "cudnn.conv.frost.fprop_heuristics", "cudnn.conv.frost.wgrad_heuristics", "cudnn.conv.frost.dgrad_heuristics"],
+)
 def test_classification_and_facts_pull_no_framework(module):
     """The manifest classifies and the analyzer describes; neither lowers."""
     _assert_absent(

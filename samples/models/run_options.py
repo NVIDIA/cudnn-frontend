@@ -1,0 +1,351 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The flags of the model sample's program, ``run.py``: the parser, the ``--help`` text and every refusal between flags.
+
+``run.py`` reads its flags through ``_arguments`` and imports every name of this module, so each is a name of the
+program as well.  A refusal here is a usage error, made before anything is imported: this module imports the standard
+library and ``serving_options``, and never cudnn, PyTorch or the helper layer.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+
+import serving_options  # beside this module: the standard library only
+
+#: the sample's stack, the default of every run; and the stacks an explicit ``--stack`` names, for functional validation
+SAMPLE_STACK = "native"
+VALIDATION_STACKS = ("fe-entries", "fe-cublas", "reference")
+STACKS = (SAMPLE_STACK, *VALIDATION_STACKS)
+DEFAULT_PROMPT = "Why is the sky blue?"
+
+#: the object ``--draft-tokens N`` stands for, as the help text writes it: the default object of a client with N in the place of its count
+DRAFT_OBJECT = json.dumps({**json.loads(serving_options.SPECULATIVE_DEFAULT), "num_speculative_tokens": "N"}).replace('"N"', "N")
+
+EPILOG = """\
+The stack of every run is native unless --stack names another: a plain run records its step once and replays it for
+every token.  On compute capability 10.x its library rows need FlashInfer and its kernel-binary package (pip install -c
+samples/models/constraints-native.txt -r samples/models/requirements-flashinfer.txt; the README: "The rows a library
+serves"); a run without them stops with an ERROR that names the package.  The default run needs no checkpoint; it
+needs a GPU of compute capability 10.x or 12.x.
+With --model: pip install -r samples/models/requirements.txt first.  The checkpoint is your own download (nothing is
+fetched); the 27B checkpoint needs 22 GB of disk and, on the stack native, about 28 GiB of free GPU memory on compute
+capability 10.0, 10.3 and 10.7: a weight its kernels multiply is kept on its stored format, without a bf16 copy.  The
+functional-validation stacks, by --stack alone: fe-entries, about 37 GiB on compute capability 10.0, 10.3 and 10.7 and
+about 60 GiB on compute capability 12.x; fe-cublas, which holds a bf16 copy of every weight, about 57 GiB (about 60 GiB
+on compute capability 12.x).
+With draft tokens (--draft-tokens N, or --speculative-config JSON for a client's object): one request, and every step is
+launched from Python.  With --model it needs a draft vocabulary (--draft-vocab FILE):
+    python samples/models/run.py --model DIR --draft-tokens 5 --draft-vocab FILE --prompt TEXT
+With the 27B checkpoint, a list of 65,536 ids and the default context length a run asks for about 61 GiB of free GPU
+memory on the stack fe-cublas (about 64 GiB on compute capability 12.x), on the stack fe-entries for about 44 GiB on
+compute capability 10.0, 10.3 and 10.7 and about 64 GiB on compute capability 12.x, and on the stack native, whose
+library rows need FlashInfer and its kernel-binary package, for about 33 GiB on compute capability 10.0, 10.3 and 10.7:
+the model as a
+plain run holds it, a state of six tokens per sequence, and the drafter with the bf16 copies its reference blocks
+multiply on.  Only compute capability 10.0 has run with draft tokens: the figures of the other classes are the plan's,
+and no run was made there.
+The generated text goes to standard output; every other line of a run goes to standard error.
+The checkpoint, the memory, the checks, a request body field by field, what a run with draft tokens proves per stack,
+the speculative configuration key by key and every flag: samples/models/qwen_dense/README.md
+"""
+
+
+def _arguments(argv):
+    """The flags of a run and every refusal between them: a usage error, before anything is imported.  Whether the run
+    drafts tokens is decided here, once, by ``--draft-tokens`` and ``--speculative-config`` and by no other flag
+    (``args.drafting``); a flag one of the two kinds of run does not serve is refused in a sentence that names the kind,
+    and each kind keeps the order of its refusals."""
+    parser = argparse.ArgumentParser(
+        description="The dense Qwen model in one process: the reduced seeded model (self-checking), or a checkpoint from local disk.\n"
+        "Plain decoding, or -- with --draft-tokens N -- speculative decoding with the checkpoint's drafter: one request, one sequence.",
+        epilog=EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--model", metavar="DIR", help="a checkpoint directory on local disk; never a hub name, nothing is downloaded")
+    parser.add_argument(
+        "--prompt",
+        action="append",
+        default=[],
+        metavar="TEXT",
+        help=f'with --model: one user message; repeat for several prompts, run one after the other (default "{DEFAULT_PROMPT}")',
+    )
+    parser.add_argument(
+        "--messages",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="with --model: a chat request as JSON, from a file or from standard input (-): a list of messages, or the request body a "
+        "chat client sends (messages, tools, chat_template_kwargs and max_tokens are read; a field that would change the output is "
+        "an error that names it); repeatable",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        "--max-new-tokens",
+        dest="max_new_tokens",
+        type=int,
+        default=None,
+        metavar="N",
+        help="with --model: stop after N new tokens unless the end token comes first (default 256); the limit of a request that names "
+        "none of its own. --max-new-tokens is the same flag",
+    )
+    parser.add_argument(
+        "--max-model-len",
+        type=int,
+        default=serving_options.MAX_MODEL_LEN,
+        metavar="N",
+        help="the positions a prompt and its new tokens share (default %(default)s); a request that asks for more is an error before anything is loaded",
+    )
+    parser.add_argument("--temperature", type=float, default=None, metavar="0", help="accepted at 0 only: token choice is greedy")
+    parser.add_argument("--text-out", metavar="FILE", help="with --model: write the generated text of sequence 0 to FILE instead of standard output")
+    parser.add_argument(
+        "--no-stream",
+        action="store_true",
+        help="with --model: write the text once, after the report of its prompt, instead of piece by piece as it is generated",
+    )
+    parser.add_argument(
+        "--force-tokens",
+        type=int,
+        default=None,
+        metavar="N",
+        help="decode exactly N tokens, ignoring the end token (default without --model: 32; with it: off); with draft tokens the default "
+        "without --model is 32, or as many as the scheduled steps need to keep every count of drafted tokens once",
+    )
+    parser.add_argument(
+        "--sequences",
+        default=None,
+        metavar="N[,N...]",
+        help="sequences per run, fixed before the first step; a list repeats the run per count, and the text of a request is written "
+        "once, with the first count (default 1,4; with --model 1).  With draft tokens accepted at 1 only: such a run serves one request",
+    )
+    parser.add_argument(
+        "--layers",
+        type=int,
+        default=None,
+        metavar="N",
+        help="layers of the reduced model (default 2: one linear-attention + one attention layer); not with --model",
+    )
+    parser.add_argument(
+        "--stack",
+        default=SAMPLE_STACK,
+        choices=STACKS,
+        help="native (default): the sample's stack, every block on a kernel that works on the stored weights (entries of cuDNN Frontend and "
+        "four calls of FlashInfer), its step recorded once and replayed, the kernel check always on; a block no kernel serves on this GPU or "
+        "at this row count is on its fallback row, and a package the stack calls that is not installed stops the run.  The other stacks are "
+        "for functional validation, launched from Python: fe-entries, the cuDNN Frontend rows of native with everything else on fallback "
+        "rows; fe-cublas, cuDNN Frontend's fused step + cuBLAS over bf16 copies + PyTorch; reference, every block in PyTorch, on any CUDA "
+        "GPU, nothing checked.  Never chosen by what is installed.  With draft tokens it is the stack of the MODEL's blocks, in the verify "
+        "step and in the prompt's decode steps, and it selects the rows of the drafter's own table: on native and fe-entries a block of a "
+        "draft pass that has a kernel of cuDNN Frontend runs on it where the GPU has its row, every other block of the drafter is a "
+        "reference chain, and the printed table says which.  Every step of a run with draft tokens is launched from Python",
+    )
+    parser.add_argument(
+        "--no-capture",
+        action="store_true",
+        help="launch every block of every step from Python instead of recording the step once and replaying it: the same kernels and the "
+        "same tokens; not with draft tokens",
+    )
+    parser.add_argument(
+        "--provider",
+        action="append",
+        default=[],
+        metavar="BLOCK=KEY",
+        help="select one declared provider row of a block (an unknown block or key prints the declared ones); with draft tokens a row of a "
+        "block of the model, in both kinds of its steps: the row of a block of the drafter follows the stack and the GPU alone",
+    )
+    parser.add_argument("--reference-precision", default="fp64", choices=("fp64", "ieee-fp32"), help="accumulation of the reference blocks (default fp64)")
+    parser.add_argument(
+        "--dump-tokens", metavar="FILE", help="write the prompt ids and the produced ids as JSON; with draft tokens also the kept count of every step"
+    )
+    parser.add_argument(
+        "--check-kernels",
+        action="store_true",
+        help="also check the kernels: print the kernel table, keep the profiler's record of every launch of the traced steps and hold "
+        "them against the plan (every launch attributed to a block; an entry's kernel by name, order, count and launch shape). "
+        "Where the profiler cannot run the run reports RAN (kernels not observed), never PASS; not with --stack reference; always on "
+        "in the stacks native and fe-entries",
+    )
+    parser.add_argument(
+        "--dump-census",
+        metavar="FILE",
+        help="write the launch records of the traced steps as JSON (kernel, grid, block, shared memory, start and end per launch), for a "
+        "reader outside of the run; implies --check-kernels; not with draft tokens",
+    )
+    _perf_flags(parser)
+    # the three flags of a run with draft tokens under a heading of their own, behind the flags both kinds of run share
+    draft_flags = parser.add_argument_group("a run with draft tokens", "--draft-tokens or --speculative-config makes the run one; no other flag does")
+    draft_flags.add_argument(
+        "--draft-tokens",
+        type=int,
+        default=None,
+        metavar="N",
+        help="draft N tokens a step, a whole number from 1 (5 in the commands of the README), and keep those the model would have chosen "
+        "itself: speculative decoding for one request, every step launched from Python.  With --model the checkpoint's drafter, which needs "
+        "--draft-vocab; without it the reduced seeded model with a seeded drafter, self-checking.  Beside --speculative-config the client's "
+        "object is the one that is read, and the two must name one count",
+    )
+    draft_flags.add_argument(
+        "--speculative-config",
+        default=None,
+        metavar="JSON",
+        help="the speculative configuration of a client, as the text of a JSON object: a run with draft tokens; every key is answered: read, "
+        f"accepted at the value that changes nothing, or an error that names it (--draft-tokens N stands for {DRAFT_OBJECT})",
+    )
+    draft_flags.add_argument(
+        "--draft-vocab",
+        metavar="FILE",
+        help="read only beside one of the two flags above; with --model, required: a JSON list of the token ids the drafter proposes from (the "
+        "family README has a recipe that makes one from the files --dump-tokens writes); the seeded run draws its list from the seed",
+    )
+    args = parser.parse_args(argv)
+    args.drafting = args.draft_tokens is not None or args.speculative_config is not None  # these two flags select the run with draft tokens
+    # the limit of new tokens has two spellings; a sentence about it names the one that was typed
+    args.limit_flag = "--max-new-tokens" if any(word.split("=")[0] == "--max-new-tokens" for word in argv) else "--max-tokens"
+    args.limit_given = args.max_new_tokens is not None
+    if args.drafting:
+        _draft_arguments(parser, args)
+    else:
+        if args.draft_vocab is not None:
+            parser.error("--draft-vocab needs --draft-tokens N or --speculative-config JSON: a plain run has no drafter")
+        args.check_kernels = args.check_kernels or args.dump_census is not None
+        _perf_arguments(parser, args)
+        if args.check_kernels and args.stack == "reference":
+            parser.error("--check-kernels and --dump-census are for a provider stack; --stack reference checks nothing")
+    if args.model is None and (args.prompt or args.messages):
+        parser.error("--prompt and --messages need --model: the seeded model has no language")
+    if args.model is None and (args.text_out is not None or args.no_stream):
+        parser.error("--text-out and --no-stream need --model: the seeded model's output is not language and is written nowhere")
+    if args.model is not None and args.layers is not None:
+        parser.error("--layers is for the reduced model; a checkpoint has the depth it has")
+    makes = "produces" if args.drafting else "decodes"  # the word of each kind of run for what its seeded run does with the count
+    if args.limit_given and args.model is None:  # the seeded run decodes a fixed count: the flag would be ignored
+        parser.error(f"{args.limit_flag} is for --model; the seeded run {makes} --force-tokens N (default 32)")
+    if args.limit_given and args.force_tokens is not None:
+        parser.error(f"--force-tokens N {makes} exactly N tokens; {args.limit_flag} does not apply beside it")
+    if args.temperature is not None and args.temperature != 0:
+        parser.error(f"--temperature {args.temperature:g}: token choice is greedy, the token of the largest logit at every step; only 0 is accepted")
+    if args.messages.count("-") > 1:
+        parser.error(f"--messages - reads one request from standard input; it was given {args.messages.count('-')} times")
+    if args.drafting:
+        args.forced = args.force_tokens is not None  # whether the count was typed: the seeded default follows the schedule
+        try:  # one request: the number that was typed, or 1; a list or a word stays as typed, and the run refuses it by the session's sentence
+            args.sequences = 1 if args.sequences is None else int(args.sequences)
+        except ValueError:
+            pass
+    else:
+        try:
+            args.sequences = [int(n) for n in str(args.sequences or ("1" if args.model else "1,4")).split(",")]
+        except ValueError:
+            parser.error("--sequences takes N or N,N,...")
+    if args.force_tokens is None and args.model is None:
+        args.force_tokens = 32
+    args.max_new_tokens = 256 if args.max_new_tokens is None else args.max_new_tokens
+    if (
+        (not args.drafting and min(args.sequences) < 1)
+        or args.max_new_tokens < 1
+        or args.max_model_len < 1
+        or (args.force_tokens is not None and args.force_tokens < 1)
+        or (args.layers is not None and args.layers < 1)
+    ):
+        counted = "--layers, --max-tokens, --max-model-len and --force-tokens take positive integers"
+        parser.error(counted if args.drafting else f"--sequences, {counted}")  # the sequences of a run with draft tokens are refused by the run
+    args.layers = 2 if args.layers is None else args.layers
+    return args
+
+
+def _draft_arguments(parser, args) -> None:
+    """The flags of a plain run that a run with draft tokens does not serve, and its own against the rest: every refusal
+    is a usage error that names the kind of run, before anything is read or loaded.  Nothing of such a run is recorded,
+    so the flags about a recorded step and its launch records have nothing to act on there."""
+    if args.draft_tokens is not None and args.draft_tokens < 1:
+        parser.error("--draft-tokens takes a whole number from 1: the number of tokens a step drafts")
+    timed = (["--perf"] if args.perf else []) + [flag for flag in PERF_COUNTS if getattr(args, flag[2:].replace("-", "_")) is not None]
+    timed += [flag for flag in ("--perf-report", "--perf-clock-lock") if getattr(args, flag[2:].replace("-", "_")) is not None]
+    if timed:
+        parser.error(
+            f"{', '.join(timed)}: not with draft tokens; the performance mode times the recorded step of a plain run, and a step with draft "
+            "tokens is not recorded"
+        )
+    if args.no_capture:
+        parser.error("--no-capture: not with draft tokens; every step of such a run is launched from Python, and the run says so")
+    if args.dump_census is not None:
+        parser.error("--dump-census: not with draft tokens; a plain run writes the launch records of a decode step")
+    if any(pair.startswith("draft.") for pair in args.provider):
+        parser.error("--provider selects a row of a block of the model; the row of a block of the drafter follows the stack and the GPU, as its table has them")
+    if args.check_kernels and args.stack == "reference":
+        parser.error("--check-kernels is for a provider stack; --stack reference checks no kernel")
+    if args.model is None and args.draft_vocab is not None:
+        parser.error("--draft-vocab needs --model: the seeded run draws its draft vocabulary from the seed")
+
+
+#: the counts of the performance mode: flag -> (default, what it counts)
+PERF_COUNTS = {
+    "--perf-warmup": (32, "forced decode steps of the warm-up request"),
+    "--perf-steps": (256, "timed decode steps of a request, behind its first new token; at the default 257 new tokens and 256 intervals"),
+    "--perf-requests": (3, "timed requests"),
+    "--perf-trace-records": (160_000, "the most launch records the traced request may hold; where the timed steps do not fit, it traces the first that do"),
+}
+
+
+def _perf_flags(parser) -> None:
+    """The flags of the performance mode.  A count that is left out is ``None`` here, so that one given without ``--perf``
+    can be told from a default."""
+    parser.add_argument(
+        "--perf",
+        action="store_true",
+        help="the performance mode: one checked request, a warm-up request, timed requests with nothing but the step inside, then one traced "
+        "request and the kernel check on it; prints the decode performance report and writes a report file. Implies one sequence count, the "
+        "kernel check, forced steps with the end token ignored, and the text written once, after the report; not with --stack reference; "
+        "not with draft tokens",
+    )
+    for flag, (default, what) in PERF_COUNTS.items():
+        parser.add_argument(flag, type=int, default=None, metavar="N", help=f"with --perf: {what} (default {default})")
+    parser.add_argument(
+        "--perf-report",
+        metavar="FILE",
+        help="with --perf: the report file (default report-<UTC time>.json in the current directory); a file that exists, or that another flag of "
+        "the run writes, is an error before the load",
+    )
+    parser.add_argument(
+        "--perf-clock-lock",
+        type=int,
+        default=None,
+        metavar="MHZ",
+        help="with --perf: the SM clock in MHz that an operator fixed outside this sample: a declaration, written into the report and held "
+        "against the clock the run observes. The sample never sets a clock",
+    )
+
+
+def _perf_arguments(parser, args) -> None:
+    """The flags of the performance mode against each other and against the flags of an ordinary run: every refusal is a
+    usage error, before anything is read or loaded.  With ``--perf`` the run decodes the mode's own fixed count (the first
+    new token and ``--perf-steps`` forced steps), at one sequence count, and checks its kernels."""
+    counts = {flag: getattr(args, flag[2:].replace("-", "_")) for flag in PERF_COUNTS}
+    given = [flag for flag, value in counts.items() if value is not None] + (["--perf-report"] if args.perf_report is not None else [])
+    given += ["--perf-clock-lock"] if args.perf_clock_lock is not None else []
+    if not args.perf:
+        if given:
+            parser.error(f"{', '.join(given)}: a flag of the performance mode; it needs --perf")
+        return
+    if args.stack == "reference":
+        parser.error("--perf times a provider stack and holds it against the reference; --stack reference has no provider to time")
+    if args.limit_given or args.force_tokens is not None:
+        parser.error(
+            "--perf decodes a fixed count: the first new token and --perf-steps forced steps behind it, the end token ignored; "
+            f"{args.limit_flag if args.limit_given else '--force-tokens'} does not apply beside it"
+        )
+    if args.sequences is not None and "," in str(args.sequences):
+        parser.error("--perf times one sequence count; --sequences was given a list")
+    if len(args.prompt) + len(args.messages) > 1:
+        parser.error(f"--perf times one prompt; {len(args.prompt) + len(args.messages)} were given (--prompt, --messages)")
+    for flag, (default, _) in PERF_COUNTS.items():
+        setattr(args, flag[2:].replace("-", "_"), default if counts[flag] is None else counts[flag])
+    if args.perf_warmup < 1 or args.perf_steps < 2 or args.perf_requests < 1 or args.perf_trace_records < 1:
+        parser.error("--perf-warmup, --perf-requests and --perf-trace-records take positive integers, --perf-steps an integer from 2")
+    if args.perf_clock_lock is not None and args.perf_clock_lock < 1:
+        parser.error("--perf-clock-lock takes the declared SM clock in MHz, a positive integer")
+    args.sequences = "1" if args.sequences is None else args.sequences  # one count: the seeded default of an ordinary run is a list
+    args.force_tokens = args.perf_steps + 1  # a request: the first new token and that many forced steps
+    args.check_kernels = True  # the kernels of the traced steps are one of the three statements of the report's checks

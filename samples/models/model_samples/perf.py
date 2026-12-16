@@ -83,6 +83,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import census, observe, tie_out
+from .loop import PROMPT_PASS
 from .timing import now, step_facts
 
 SCHEMA = "model-sample-performance/6"
@@ -773,7 +774,7 @@ def write_report(path: str, data: dict) -> str:
 
 @dataclass
 class Outcome:
-    """What ``run`` hands back to the script: whether every check held, the provider blocks judged, why the kernels were not
+    """What ``run`` hands back to the program: whether every check held, the provider blocks judged, why the kernels were not
     observed (``""``: they were), the ids every sequence produced in the checked request, what could not be written, and
     PyTorch's peaks of the whole process in bytes (allocated, reserved), which the mode's own reset would otherwise hide."""
 
@@ -882,10 +883,19 @@ def run(
     the request -- render and tokenize -- and returns one prompt per sequence; ``say`` prints a line of the run;
     ``name`` is the model as the screen names it; ``facts`` the device's; ``environment`` the versions the run stated;
     ``sink`` takes the text of sequence 0 once, behind the report; ``report`` is the report file; ``verdict(passed,
-    judged, unobserved)`` is the script's last line without its tag; ``source`` says where the prompt came from;
-    ``observer`` is the observation of the GPU the caller began before the load (``None``: it begins here)."""
+    judged, unobserved)`` is the run's last line without its tag; ``source`` says where the prompt came from;
+    ``observer`` is the observation of the GPU the caller began before the load (``None``: it begins here).
+
+    A session that feeds its prompt in prompt passes is refused, a ``ValueError`` in front of the first request: its
+    record starts behind its prompt, and the judged positions, the banner and the report of this mode are those of
+    a prompt that goes through the decode step."""
     import torch
 
+    if session.prefill_route == PROMPT_PASS:
+        raise ValueError(
+            f"the performance mode times a prompt that goes through the decode step; this session feeds its prompt on route {PROMPT_PASS}: "
+            "build it on route decode-step"
+        )
     model, device, stages = session.model, session.device, session.stages
     cuda = device.type == "cuda"
     watch = observe.Observer(device) if observer is None else observer

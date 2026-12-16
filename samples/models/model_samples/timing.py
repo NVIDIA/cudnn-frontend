@@ -18,7 +18,8 @@ The **text path** is timed where it runs: **render** = chat messages to prompt t
 produced token, inside the loop, so with whatever the step left in the processor's caches.  With a checkpoint's template and
 tokenizer the first call of a process pays for caches the library builds; the same call repeated is printed beside it.
 The **first token** line states the prefill route: while the prompt goes through the decode step, one step per token, its
-time is not a time to first token of record.
+time is not a time to first token of record.  Of a prompt that was fed in prompt passes the line names the route and the
+parts; while every block of a pass is a reference chain that time is no time to first token of record either.
 
 The GPU side comes from one **traced pass**: the first steps of the run are replayed from a zero state under the PyTorch
 profiler with kernel activity records only (no CPU-side records, so the pass adds little to a step).  A step of this loop
@@ -286,7 +287,7 @@ class Report:
         ``drafter``: such a session has a drafter, so its steps are whole steps of speculative decoding.  Its report then
         has the acceptance lines (from ``accepted``: the count every step kept; ``scheduled``: some step verified drafted
         tokens of its caller's, so nothing was measured), the bytes of such a step (``bytes`` at the step's tokens and
-        ``pass_bytes``, a draft pass's), and says why no rate is printed while the drafter runs on reference blocks."""
+        ``pass_bytes``, a draft pass's), and says why no rate is printed while blocks of the drafter run on reference chains."""
         self.tag, self.reduced, self.tokens, self.draft_tokens = tag, reduced, tokens, draft_tokens
         self.drafter = drafter
         self.accepted: List[int] = []  # of every step: the drafted tokens it kept
@@ -295,6 +296,7 @@ class Report:
         self.text_path: Dict[str, float] = {}
         self.prompt_tokens = 0
         self.prefill_route = "decode step"
+        self.prefill_parts = ""  # of a prompt fed in prompt passes: its parts, as the session names them (``loop.parts_text``)
         self.prefill_seconds = 0.0
         self.clock = StepClock()
         self.calls_per_step = 0
@@ -330,6 +332,11 @@ class Report:
         behind_prompt = self.draft_tokens is not None  # ... unless the session fed its prompt through decode steps in front of them
         if several and not behind_prompt:
             lines.append(f"first token           not stated: a session of {self.tokens} tokens per sequence prefills nothing (its steps are verify steps)")
+        elif self.prefill_parts:  # a prompt fed in prompt passes: the route and the parts, each of two tokens or more one pass
+            lines.append(
+                f"first token           {prefix}prefill route: {self.prefill_route}, {self.prompt_tokens} tokens as {self.prefill_parts}"
+                + f"; not a time to first token of record ({self.prefill_seconds * 1e3:.1f} ms)"
+            )
         else:
             lines.append(
                 f"first token           {prefix}prefill route: {self.prefill_route}, {self.prompt_tokens} tokens x one {'replayed ' if self.replayed else ''}step"
@@ -379,7 +386,7 @@ class Report:
             lines.append(f"traced pass           not available: {self.trace_missing}")
         if self.drafter:
             lines += self.acceptance()
-            lines.append("rate                  not printed while the drafter runs on reference blocks (kept tokens per step: the acceptance line)")
+            lines.append("rate                  not printed while blocks of the drafter run on reference chains (kept tokens per step: the acceptance line)")
         elif behind_prompt:  # no drafter runs: what a step keeps follows the tokens its caller drafted
             lines.append(f"rate                  not printed: the drafted tokens of these steps are their caller's ({self.tokens} tokens per sequence a step)")
         elif several:  # how many tokens a verify step keeps is its caller's: steps per second would not be tokens per second
