@@ -308,6 +308,12 @@ class Report:
         #: that sequence holds as the installation states it (``None``: not stated)
         self.replayed = False
         self.launches: Optional[int] = None
+        #: of a session with a drafter whose verify steps were replays of the recorded verify step: ``(the launches of that
+        #: sequence as the installation states it, or None; the block calls of the drafter's passes, launched from Python
+        #: in every step)``; ``None`` where the whole step was launched from Python
+        self.mixed: Optional[tuple] = None
+        #: ... and whether the decode steps of its prompt were replays of the recorded prompt step
+        self.prompt_replayed = False
 
     def text(self) -> str:
         prefix = "reduced model: " if self.reduced else ""
@@ -338,9 +344,15 @@ class Report:
                 + f"; not a time to first token of record ({self.prefill_seconds * 1e3:.1f} ms)"
             )
         else:
+            replayed = "replayed " if self.replayed or self.prompt_replayed else ""
             lines.append(
-                f"first token           {prefix}prefill route: {self.prefill_route}, {self.prompt_tokens} tokens x one {'replayed ' if self.replayed else ''}step"
-                + (", each but the first behind one pass of the drafter over the position in front of it" if self.drafter else "")
+                f"first token           {prefix}prefill route: {self.prefill_route}, {self.prompt_tokens} tokens x one {replayed}step"
+                + (
+                    f", each but the first behind one pass of the drafter{', launched from Python,' if self.prompt_replayed else ''} "
+                    "over the position in front of it"
+                    if self.drafter
+                    else ""
+                )
                 + f"; not a time to first token of record ({self.prefill_seconds * 1e3:.1f} ms)"
             )
         s = self.clock.summary()
@@ -349,6 +361,13 @@ class Report:
             if self.replayed:  # one launch of the recorded sequence: the block calls of a step are inside it
                 made = (
                     "one replay" + (f" of {self.launches} launches" if self.launches is not None else " of the recorded step") + " and one host read per step"
+                )
+            elif self.mixed is not None:  # the verify step is one launch of its recorded sequence; the drafter's passes are not
+                held, calls = self.mixed
+                made = (
+                    f"the drafter's passes launched from Python ({calls} block calls), then the verify step as one replay"
+                    + (f" of {held} launches" if held is not None else " of the recorded verify step")
+                    + ", and one host read per step"
                 )
             lines.append(
                 f"steps ({len(self.clock.launch)})            {prefix}period {s['period_median']:.3f} ms median / {s['period_mean']:.3f} mean | "
@@ -368,6 +387,15 @@ class Report:
                     f"                      {prefix}{r.steps} of them replayed under the profiler: GPU busy {r.busy:.3f} ms | "
                     f"{r.kernels} kernel launches + {r.copies} copies per step"
                 )
+        elif self.trace is not None and self.mixed is not None:
+            # one GPU-busy figure with its launches, and nothing set against the period: the steps under the profiler were
+            # launched from Python block by block, the run's own verify steps were replays and are not traced
+            t = self.trace
+            lines.append(
+                f"traced pass ({t.steps})      {prefix}the first {t.steps} steps again, launched from Python under the profiler (the run's own verify "
+                f"steps were replays, which are not traced): GPU busy {t.busy:.3f} ms | {t.kernels} kernel launches + {t.copies} copies per step"
+                + (f" | behind the prompt's {self.prompt_tokens} decode steps, replayed untraced" if behind_prompt else "")
+            )
         elif self.trace is not None:
             t = self.trace
             period = s["period_median"] if s is not None else t.period
@@ -432,7 +460,9 @@ class Report:
             bound = f"host-exposed {share:.0%} of the period: the launch path from Python bounds this step, not the GPU"
         else:
             bound = f"GPU busy {1 - share:.0%} of the period: the GPU work of this stack bounds this step, not the launch path"
-        if not self.replayed:  # of a replayed run nothing is said about what bounds a step: the two GPU-busy figures stand beside the period
+        # of a run whose steps, or whose verify steps, were replays nothing is said about what bounds a step: the GPU-busy
+        # figures stand beside the period
+        if not self.replayed and self.mixed is None:
             lines.append(f"note                  {bound}; no floor and no speed-of-light figure is printed")
         lines.extend(self.notes)
         return "\n".join(lines)

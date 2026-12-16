@@ -26,6 +26,7 @@ from cudnn._torch_stream import as_torch_stream
 from cudnn.api_base import APIBase, TensorDesc, TupleDict
 from cudnn._causal_conv1d_arch import (
     FUNCTIONAL_COMPUTE_CAPABILITIES,
+    cutedsl_target_requirement_error,
     is_functional_arch,
     uses_vec8_schedule,
 )
@@ -394,6 +395,8 @@ class CausalConv1dBulkFwdSm100(APIBase):
             f"{compute_capability[0]}.{compute_capability[1]}; supported capabilities are "
             f"{sorted(FUNCTIONAL_COMPUTE_CAPABILITIES)}",
         )
+        target_error = cutedsl_target_requirement_error(compute_capability)
+        self._runtime_error_if(target_error is not None, f"causal_conv1d_bulk_sm100: {target_error}")
         use_vec8_schedule = uses_vec8_schedule(compute_capability, n_channels)
         if not use_vec8_schedule:
             self._value_error_if(
