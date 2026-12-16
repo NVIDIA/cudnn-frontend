@@ -147,6 +147,7 @@ def warmup_forward_host(
     factor_rows: Optional[cute.Tensor] = None,
     factor_row_count: Optional[cute.Tensor] = None,
     seq_plan: Optional[cute.Tensor] = None,
+    train_states: Optional[cute.Tensor] = None,
     tail_unit_chunks: cutlass.Constexpr[int] = 0,
     tail_chain_rows: cutlass.Constexpr[int] = 0,
     tail_tinv_cfg: cutlass.Constexpr = None,
@@ -384,6 +385,7 @@ def warmup_forward_host(
         stream,
         level_order,
         seq_plan,
+        train_states,
     )
     if cutlass.const_expr(tail_summary_cfg is not None):
         gdn_chain_forward_f16.chain_forward_host(
@@ -633,6 +635,7 @@ def build_warmup_forward(
     call_invariant_rows=False,
     factor_buffers=(None,) * 4,
     seq_plan=None,
+    train_states=None,
 ):
     """Compile (cached per static config: dtypes, heads, dims, gate flags, the split-K geometry, the d_v split, state and checkpoint
     presence, device, ``level_plan``, ``call_invariant_rows``, ``seq_plan`` presence) the warmup or uncut forward launch over the buffers of one plan.
@@ -646,13 +649,17 @@ def build_warmup_forward(
     without a tail; the chunk factor then comes from the chunk-factor pass (``gdn_tinv_f16.py``, launched here between the
     prologue and the prefill) through ``factor_buffers``, the plan's ``(tinv, tinv_words, tinv_rows, tinv_row_count)``.
     ``seq_plan``: the int64 ``[N, SEQ_PLAN_FIELDS]`` sequence plan (``common/thd.py``) of a ``call_invariant_rows`` plan;
-    ``cu_seqlens`` then only counts each sequence's tokens and ``gate`` / ``beta`` are packed by it."""
+    ``cu_seqlens`` then only counts each sequence's tokens and ``gate`` / ``beta`` are packed by it.  ``train_states``: the
+    fp32 ``[rows, HO, V, K]`` buffer of a ``call_invariant_rows`` plan from the zero state, which takes the state each block
+    of ``expand_num`` chunks starts from (its presence is in the key)."""
     DK = q.shape[2]
     DV = v.shape[-1]
     if call_invariant_rows and (split or tail is not None or ragged_pieces or level_plan):
         raise ValueError("call_invariant_rows runs one uncut item per sequence and head: no split-K table, tail, chain group or level plan")
     if seq_plan is not None and not call_invariant_rows:
         raise ValueError("a sequence plan needs call_invariant_rows: the chunk factor of every other build reads its rows at cu_seqlens")
+    if train_states is not None and (not call_invariant_rows or seq_plan is not None or state_in is not None or composed is not None):
+        raise ValueError("train_states needs a call_invariant_rows plan from the zero state, without a sequence plan")
     if level_plan and (item_limit_word is not None or tail_enable is not None):
         # the levelled table is written by two CTAs of the prologue: both take the item number from its argument
         raise ValueError("a level plan has no tail: its prologue takes no item-limit word and no tail-enable word")
@@ -745,6 +752,7 @@ def build_warmup_forward(
             else False
         ),
         seq_plan is not None,
+        train_states is not None,
     )
     key = (*disk_key, int(device))
     if compile_host is not None or key not in warmup_forward_cache:
@@ -1071,6 +1079,7 @@ def build_warmup_forward(
             factor_cfg,
             *factor_placeholders,
             from_dlpack(seq_plan, assumed_align=16).mark_layout_dynamic(leading_dim=1) if seq_plan is not None else None,
+            from_dlpack(train_states, assumed_align=16).mark_layout_dynamic(leading_dim=3) if train_states is not None else None,
             *tail_constexprs,
             *tail_placeholders,
             *ragged_constexprs,
@@ -1127,6 +1136,7 @@ def run_warmup_forward(
     level_order=None,
     factor_buffers=(None,) * 4,
     seq_plan=None,
+    train_states=None,
 ) -> None:
     """Replay the warmup or uncut forward: one crossing into the DSL for the table, prologue and prefill launches.  The
     plan validated the contract at build, so nothing here raises."""
@@ -1179,6 +1189,7 @@ def run_warmup_forward(
         float(l2norm_eps),
         *factor_buffers,
         seq_plan,
+        train_states,
         *tail_scalars,
         *tail_buffers,
         *((*ragged_scalars, *ragged_buffers, ragged_enable) if ragged_buffers else ()),
