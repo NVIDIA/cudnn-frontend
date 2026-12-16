@@ -1892,6 +1892,8 @@ def _sched_points(caps: Capabilities, facts, *, d128: bool = False) -> List[Opti
             # (max 1.083x, within run-to-run spread).
             # RTX 5060 Ti / PRO 6000 (cc 12.0) keep the L2-budget rule: LPT_L2 measured even or ahead there.
             primary = SCHED_NATURAL
+        elif tuple(facts.device_cc or ()) == (12, 1) and _sm120_priced_tiles(caps, facts) and facts.d_qk == 128 and 4096 <= facts.s_q == facts.s_kv <= 16384:
+            primary = SCHED_NATURAL
     else:
         primary = SCHED_NATURAL
     order = {SCHED_LPT_L2: (SCHED_LPT, SCHED_NATURAL), SCHED_LPT: (SCHED_LPT_L2, SCHED_NATURAL), SCHED_NATURAL: (SCHED_LPT, SCHED_LPT_L2)}
