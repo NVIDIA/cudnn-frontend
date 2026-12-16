@@ -25,11 +25,27 @@ import cutlass.cute as cute
 import cutlass.experimental.primitives as nvvm
 
 from cudnn.frost.tile_dsl.swizzle import swizzle_xor
+from cudnn.frost.tile_dsl.tma import ld_global_v4
 
 STATE_XFER_ROWS = 32  # rows of one warp's scratch region = the lanes of a warp
 STATE_XFER_PIECE_BYTES = 16  # one global load or store per lane
 STATE_XFER_PIECES = {4: 4, 2: 2, 1: 2}  # 16-byte pieces of one row per exchange, by element bytes: 64 B rows at 4-byte elements, 32 B below
 STATE_XFER_COLS = {4: 16, 2: 16, 1: 32}  # columns of one row per exchange, by element bytes
+
+
+@cute.jit
+def tmem_row_matches(expected, state_address, width: cutlass.Constexpr[int], wait_for_load: cutlass.Constexpr[bool] = False):
+    """Check all FP32 words of the warp's disjoint tensor-memory rows."""
+    mismatch = cutlass.Int32(0)
+    for start in cutlass.range_constexpr(0, width, 32):
+        state = nvvm.tcgen05_ld("32x32b", nvvm.make_tmem_ptr(state_address + start, cutlass.Float32), num=32)
+        if cutlass.const_expr(wait_for_load):
+            nvvm.tcgen05_wait("load")
+        for group in cutlass.range_constexpr(8):
+            words = ld_global_v4(expected + (start + group * 4) * 4, cutlass.Int32)
+            for col in cutlass.range_constexpr(4):
+                mismatch = mismatch | (state[group * 4 + col].bitcast(cutlass.Int32) ^ words[col])
+    return nvvm.vote_sync(0xFFFFFFFF, mismatch == 0, "all")
 
 
 @cute.jit

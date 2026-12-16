@@ -1533,6 +1533,8 @@ SUMMARY_TAIL_BUFFERS = (
 )
 
 uncut_summary_backward_cache = {}
+SUMMARY_BWD_PROLOGUE_ONLY = 1
+SUMMARY_BWD_RECURRENCE_ONLY = 2
 
 
 @cute.jit
@@ -1568,6 +1570,8 @@ def uncut_summary_backward_host(
     transition_words: Optional[cute.Tensor],
     stream: cuda.CUstream,
     item_limit_word: Optional[cute.Tensor] = None,
+    proof_phase: cutlass.Int32 = cutlass.Int32(0),
+    proof_offsets: Optional[cute.Tensor] = None,
     tail_unit_chunks: cutlass.Constexpr[int] = 0,
     tail_chain_rows: cutlass.Constexpr[int] = 0,
     tail_transition_cfg: cutlass.Constexpr = None,
@@ -1597,42 +1601,54 @@ def uncut_summary_backward_host(
     """One compiled launch of the backward summary node without a chain of its own."""
     gate_sms = num_sms if cutlass.const_expr(item_limit_word is not None) else 0
     heads_out = cutlass.Int32(gate.shape[1])
-    gdn2_bprop_summary_f16.prologue(
-        io_dtype,
-        b_t,
-        True,
-        q,
-        k,
-        gate,
-        do,
-        beta,
-        cu_seqlens,
-        work_count,
-        work_items,
-        scheduler_all,
-        workspace,
-        stream,
-        item_limit_word,
-        gate_sms,
-    )
-    gdn2_bprop_summary_f16.host(
-        bprop_summary_cfg,
-        heads_out // cutlass.Int32(q.shape[1]),
-        heads_out // cutlass.Int32(k.shape[1]),
-        a_log,
-        dt_bias,
-        cu_seqlens,
-        dstate0,
-        dstate_in,
-        None,
-        work_items,
-        work_count,
-        scheduler,
-        workspace,
-        dstate_scratch,
-        scale,
-        stream,
-    )
+    run_prologue = cutlass.Boolean(True)
+    run_recurrence = cutlass.Boolean(True)
+    if cutlass.const_expr(bprop_summary_cfg.proof_chunk):
+        run_prologue = proof_phase != cutlass.Int32(SUMMARY_BWD_RECURRENCE_ONLY)
+        run_recurrence = proof_phase != cutlass.Int32(SUMMARY_BWD_PROLOGUE_ONLY)
+    if run_prologue:
+        gdn2_bprop_summary_f16.prologue(
+            io_dtype,
+            b_t,
+            True,
+            q,
+            k,
+            gate,
+            do,
+            beta,
+            cu_seqlens,
+            work_count,
+            work_items,
+            scheduler_all,
+            workspace,
+            stream,
+            item_limit_word,
+            gate_sms,
+            num_ctas=num_sms if cutlass.const_expr(bprop_summary_cfg.split_dstate_input) else 0,
+            skip_empty_prefix=bprop_summary_cfg.skip_empty_prefix,
+            proof_state=dstate_scratch if cutlass.const_expr(bprop_summary_cfg.proof_chunk) else None,
+            proof_signal_slot=bprop_summary_cfg.proof_signal_slot,
+            proof_offsets=proof_offsets,
+        )
+    if run_recurrence:
+        gdn2_bprop_summary_f16.host(
+            bprop_summary_cfg,
+            heads_out // cutlass.Int32(q.shape[1]),
+            heads_out // cutlass.Int32(k.shape[1]),
+            a_log,
+            dt_bias,
+            cu_seqlens,
+            dstate0,
+            dstate_in,
+            None,
+            work_items,
+            work_count,
+            scheduler,
+            workspace,
+            dstate_scratch,
+            scale,
+            stream,
+        )
     if cutlass.const_expr(transition_m is not None):
         gdn2_recompute_f16.prologue(
             io_dtype,
@@ -1796,10 +1812,71 @@ def build_uncut_summary_backward(
     tail_scalars=(),
     tail_buffers=(),
     compile_host=None,
+    publish_reverse_certificate=False,
+    skip_empty_prefix=False,
+    proof_chunk=0,
+    proof_signal_slot=1,
+    publish_resident_certificate=False,
+    split_dstate_input=False,
+    proof_offsets=None,
 ):
     """Compile (cached per static config) the uncut backward summary launch over the buffers of one plan."""
     DK, DV = q.shape[2], do.shape[2]
     HO = gate.shape[1]
+    if publish_reverse_certificate and (
+        tail is not None
+        or transition_m is not None
+        or transition is not None
+        or dstate_in is None
+        or tuple(dstate0.shape) != tuple(dstate_in.shape)
+        or dstate0.shape[0] < 2
+        or DK != 128
+        or DV != 128
+        or get_dtype(dstate0.dtype) != cutlass.Float32
+        or get_dtype(dstate_in.dtype) != cutlass.Float32
+    ):
+        raise ValueError("Reverse certificate requires matched FP32 piece states and a seed for every 128-wide piece")
+    if skip_empty_prefix and (dstate_in is None or cu_seqlens.shape[0] != 2 or tail is not None or transition_m is not None or transition is not None):
+        raise ValueError("Skipping an empty ordered prefix requires one internal seeded continuation without a transition")
+    if proof_chunk and (
+        proof_chunk < 2
+        or proof_chunk % 2 != 0
+        or proof_chunk >= q.shape[0] // b_t
+        or publish_reverse_certificate
+        or dstate_in is not None
+        or cu_seqlens.shape[0] != 2
+        or tail is not None
+        or transition_m is not None
+        or transition is not None
+        or DK != 128
+        or DV != 128
+        or work_items.shape[0] != HO
+        or HO > num_sm
+        or tuple(dstate_scratch.shape[1:]) != (HO, DV, DK)
+        or not 1 <= proof_signal_slot < dstate_scratch.shape[0]
+        or tuple(dstate0.stride()[-2:]) != (DK, 1)
+        or tuple(dstate_scratch.stride()[-2:]) != (DK, 1)
+        or get_dtype(dstate0.dtype) != cutlass.Float32
+        or get_dtype(dstate_scratch.dtype) != cutlass.Float32
+    ):
+        raise ValueError("Reverse proof retirement requires a single seedless 128-wide wave and its proof workspace")
+    if publish_resident_certificate and (
+        not publish_reverse_certificate
+        or not 2 <= dstate0.shape[0] <= 9
+        or cu_seqlens.shape[0] != dstate0.shape[0] + 1
+        or work_items.shape[0] != dstate0.shape[0] * HO
+        or work_items.shape[0] > num_sm
+        or tuple(dstate_scratch.shape) != (dstate0.shape[0] + 1, HO, DV, DK)
+        or tuple(dstate_scratch.stride()[-2:]) != (DK, 1)
+        or get_dtype(dstate_scratch.dtype) != cutlass.Float32
+    ):
+        raise ValueError("Publishing a resident reverse proof requires eight or fewer boundaries and a separate verdict slot")
+    if proof_offsets is not None and (
+        not proof_chunk
+        or tuple(proof_offsets.shape) != (proof_signal_slot + 2,)
+        or dtype_name(proof_offsets.dtype) != dtype_name(cu_seqlens.dtype)
+    ):
+        raise ValueError("Reverse proof piece offsets require the resident proof geometry")
     if not safe_gate:
         a_log = None
         dt_bias = None
@@ -1830,6 +1907,13 @@ def build_uncut_summary_backward(
         bool(beta_guard),
         item_limit_word is not None,
         (int(tail.unit_chunks), int(tail_chain_rows)) if tail is not None else None,
+        bool(publish_reverse_certificate),
+        bool(skip_empty_prefix),
+        int(proof_chunk),
+        int(proof_signal_slot),
+        bool(publish_resident_certificate),
+        bool(split_dstate_input),
+        proof_offsets is not None,
     )
     key = (*disk_key, int(device))
     if compile_host is not None or key not in uncut_summary_backward_cache:
@@ -1847,6 +1931,16 @@ def build_uncut_summary_backward(
         bprop_summary_cfg = gdn2_bprop_summary_f16.build_cfg(
             io_dtype, gate_dtype, use_dstate_in=dstate_in is not None, dstate_table=dstate_in is not None, use_dstate0=True, d_v=DV, **flags
         )
+        bprop_summary_cfg.publish_reverse_certificate = publish_reverse_certificate
+        bprop_summary_cfg.skip_empty_prefix = skip_empty_prefix
+        if (proof_chunk or publish_resident_certificate) and bprop_summary_cfg.steep_mode != gdn2_bprop_summary_f16.STEEP_OFF:
+            raise ValueError("Reverse proof retirement requires a plan whose state scratch is available for the proof")
+        bprop_summary_cfg.proof_chunk = proof_chunk
+        bprop_summary_cfg.proof_signal_slot = proof_signal_slot
+        bprop_summary_cfg.publish_resident_certificate = publish_resident_certificate
+        if split_dstate_input and (DK != 128 or DV != 128 or bprop_summary_cfg.steep_mode != gdn2_bprop_summary_f16.STEEP_OFF):
+            raise ValueError("The split reverse carry uses two 64-column panels of a 128-wide ordinary state")
+        bprop_summary_cfg.split_dstate_input = split_dstate_input
         transition_cfg = gdn2_recompute_f16.build_cfg(
             io_dtype,
             cutlass.Float32,
@@ -1936,9 +2030,11 @@ def build_uncut_summary_backward(
             *transition_placeholders,
             cuda.CUstream(int(stream)),
             from_dlpack(item_limit_word, assumed_align=16).mark_layout_dynamic() if item_limit_word is not None else None,
+            cutlass.Int32(0),
+            from_dlpack(proof_offsets, assumed_align=4).mark_layout_dynamic() if proof_offsets is not None else None,
             *tail_constexprs,
             *tail_placeholders,
-            cache_key=repr((__name__, "summary", disk_key)),
+            cache_key=repr((__name__, "summary_proof_phases", disk_key)),
             symbol="frost_la_gdn2_uncut_summary_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
@@ -1976,6 +2072,8 @@ def run_uncut_summary_backward(
     item_limit_word=None,
     tail_scalars=(),
     tail_buffers=(),
+    proof_phase=0,
+    proof_offsets=None,
 ) -> None:
     """Replay the uncut backward summary: one crossing into the DSL."""
     cpp_launcher.launch(
@@ -2005,9 +2103,18 @@ def run_uncut_summary_backward(
         transition_words,
         cuda.CUstream(int(stream)),
         item_limit_word,
+        proof_phase,
+        proof_offsets,
         *tail_scalars,
         *tail_buffers,
     )
+
+
+def prepare_dense_uncut_summary_backward(scratch, buffers, reference, *, stream, **compile_args):
+    """Prepare a seedless reverse summary from an implicit full-length sequence."""
+    from .gdn2_certified_reverse_f16 import PreparedCertifiedReverse
+
+    return PreparedCertifiedReverse.prepare(scratch, buffers, reference, stream=stream, **compile_args)
 
 
 frost_gdn2_regenerate_prologue.set_name_prefix("cudnn", remove_cutlass_symbol=False)

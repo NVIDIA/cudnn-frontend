@@ -14,6 +14,66 @@ class TestGDN2(LinearAttentionDeterminism):
     variant = "gdn2"
 
     @pytest.mark.L0
+    def test_prepared_reverse_summary_rejects_live_changes(self):
+        from cudnn.frost.device import current_device, multiprocessor_count
+        from cudnn.linear_attention.frost.common.host import tensormap_workspace_bytes
+        from cudnn.linear_attention.frost.common.split_k import WORK_ITEM_FIELDS
+        from cudnn.linear_attention.frost.kernel import gdn2_bprop_summary_f16, gdn2_uncut_backward_f16 as summary
+        from cudnn.linear_attention.frost.kernel.gdn2_certified_reverse_f16 import CertifiedReverseWorkspace
+
+        device = current_device()
+        sms = multiprocessor_count(device)
+        if torch.cuda.get_device_capability(device) != (10, 0) or sms < 144:
+            pytest.skip("the certified reverse summary requires one 144-item wave on SM100")
+
+        tokens, heads, width = 4096, 16, 128
+        (sample,) = sequences("gdn2", (tokens,), heads=heads, key_dim=width, value_dim=width)
+        opts = {"device": sample["q"].device}
+        carrier_shape = (1, heads, width, width)
+        offsets = torch.tensor([0, tokens], dtype=torch.int32, **opts)
+        outputs = [torch.empty(carrier_shape, dtype=torch.float32, **opts) for _ in range(2)]
+        scheduler = torch.empty(2, dtype=torch.int32, **opts)
+        buffers = dict(
+            q=sample["q"], k=sample["k"], do=sample["do"], gate=sample["g"], beta=sample["beta"],
+            a_log=None, dt_bias=None, cu_seqlens=offsets, dstate0=outputs[0], dstate_in=None,
+            work_items=torch.empty((heads, WORK_ITEM_FIELDS), dtype=torch.int32, **opts),
+            work_count=torch.empty(1, dtype=torch.int32, **opts), scheduler=scheduler, scheduler_all=scheduler,
+            workspace=torch.empty(tensormap_workspace_bytes(gdn2_bprop_summary_f16, 1) // 8, dtype=torch.int64, **opts),
+            dstate_scratch=torch.empty(carrier_shape, dtype=torch.float32, **opts), transition=None,
+            transition_m=None, scheduler_transition=None, transition_words=None,
+        )
+        scratch = torch.empty(CertifiedReverseWorkspace("int32").size, dtype=torch.uint8, **opts)
+        stream = torch.cuda.Stream(device=device)
+        stream.wait_stream(torch.cuda.current_stream(device))
+        options = dict(
+            scale=width**-0.5, num_sm=sms, b_t=16, log_gate=True, safe_gate=True, gate_lower_bound=-5.0,
+            use_qk_l2norm=True, use_beta_sigmoid=True, allow_neg_eigval=False, beta_guard=False, transition_rows=1,
+            device=device, stream=stream.cuda_stream,
+        )
+        with torch.cuda.stream(stream):
+            reference = summary.build_uncut_summary_backward(**buffers, **options)
+            candidate = dict(buffers, dstate0=outputs[1])
+            prepared = summary.prepare_dense_uncut_summary_backward(scratch, candidate, reference, **options)
+            assert prepared is not None
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                prepared.run(scratch, candidate, stream=stream.cuda_stream)
+            try:
+                for raw_gate, begin, nonfinite in ((-2.0, 0, False), (-12.0, 0, False), (-2.0, 64, False), (-2.0, 0, True)):
+                    buffers["gate"].fill_(raw_gate)
+                    offsets[0] = begin
+                    if nonfinite:
+                        buffers["do"][-1, 0, 0] = float("inf")
+                    summary.run_uncut_summary_backward(reference, **buffers, scale=options["scale"], stream=stream.cuda_stream)
+                    for _ in range(2):
+                        outputs[1].fill_(2.0)
+                        graph.replay()
+                        assert torch.equal(outputs[0].view(torch.int32), outputs[1].view(torch.int32)), (raw_gate, begin, nonfinite)
+            finally:
+                stream.synchronize()
+                graph.reset()
+
+    @pytest.mark.L0
     def test_dense_recompute_certificate_with_changed_gates(self):
         from cudnn.frost.device import current_device, multiprocessor_count
         from cudnn.linear_attention.frost.common.host import tensormap_workspace_bytes

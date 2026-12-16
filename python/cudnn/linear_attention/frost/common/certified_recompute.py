@@ -29,23 +29,19 @@ def _release_resources(device, events, side):
             cuda.cuStreamDestroy(side)
 
 
-class PreparedRecomputeCapture:
-    """Bind a workspace layout and run three kernels in one fork and join."""
+class PreparedRecurrenceCapture:
+    """Capture a resident recurrence and its independent proof on two streams."""
 
-    def __init__(self, scratch, buffers, reference, *, layout, dispatch, stream, device, **compile_args):
+    def __init__(self, buffers, reference, *, layout, launch, stages, phases, device, resident_on_side=False):
         self.device = device
         self.reference_offsets = buffers["cu_seqlens"]
         self.scratch_layout = layout
-        self.dispatch = dispatch
         self.reference = reference
+        self.launch = launch
+        self.stages = stages
+        self.prologue_phase, self.recurrence_phase = phases
+        self.resident_on_side = resident_on_side
         self.lock = Lock()
-        propose, verify, resident = layout.stages(scratch, device, buffers)
-        compile_stage = partial(dispatch.build_uncut_summary, device=device, stream=stream, **compile_args)
-        self.stages = (
-            compile_stage(**propose),
-            compile_stage(**verify),
-            compile_stage(**resident, dense_tokens=int(buffers["k"].shape[0])),
-        )
         events = []
         with device_context(device):
             self.side = _checked_cuda(cuda.cuStreamCreate, cuda.CUstream_flags.CU_STREAM_NON_BLOCKING)
@@ -63,17 +59,40 @@ class PreparedRecomputeCapture:
                     if not side_active or side_graph == graph:
                         self._capture(scratch, buffers, stream)
                         return
-        self.dispatch.run_uncut_summary(self.reference, **buffers, stream=stream)
+        self.launch(self.reference, **buffers, stream=stream)
 
     def _capture(self, scratch, buffers, stream):
-        dispatch = self.dispatch
         propose, verify, resident = self.scratch_layout.stages(scratch, self.device, buffers)
-        bound = partial(dispatch.run_uncut_summary, self.stages[2], **resident, stream=stream)
-        bound(proof_phase=dispatch.SUMMARY_PROLOGUE_ONLY)
-        _checked_cuda(cuda.cuEventRecord, self.fork, cuda.CUstream(stream))
+        bound = partial(self.launch, self.stages[2], **resident)
+        stream = cuda.CUstream(stream)
+        bound(stream=stream, proof_phase=self.prologue_phase)
+        _checked_cuda(cuda.cuEventRecord, self.fork, stream)
         _checked_cuda(cuda.cuStreamWaitEvent, self.side, self.fork, 0)
-        bound(proof_phase=dispatch.SUMMARY_RECURRENCE_ONLY)
-        dispatch.run_uncut_summary(self.stages[0], **propose, stream=self.side)
-        dispatch.run_uncut_summary(self.stages[1], **verify, stream=self.side)
+        resident_stream, proof_stream = (self.side, stream) if self.resident_on_side else (stream, self.side)
+        bound(stream=resident_stream, proof_phase=self.recurrence_phase)
+        self.launch(self.stages[0], **propose, stream=proof_stream)
+        self.launch(self.stages[1], **verify, stream=proof_stream)
         _checked_cuda(cuda.cuEventRecord, self.join, self.side)
-        _checked_cuda(cuda.cuStreamWaitEvent, cuda.CUstream(stream), self.join, 0)
+        _checked_cuda(cuda.cuStreamWaitEvent, stream, self.join, 0)
+
+
+class PreparedRecomputeCapture(PreparedRecurrenceCapture):
+    """Compile the forward recompute's three bound stages."""
+
+    def __init__(self, scratch, buffers, reference, *, layout, dispatch, stream, device, **compile_args):
+        propose, verify, resident = layout.stages(scratch, device, buffers)
+        compile_stage = partial(dispatch.build_uncut_summary, device=device, stream=stream, **compile_args)
+        stages = (
+            compile_stage(**propose),
+            compile_stage(**verify),
+            compile_stage(**resident, dense_tokens=int(buffers["k"].shape[0])),
+        )
+        super().__init__(
+            buffers,
+            reference,
+            layout=layout,
+            launch=dispatch.run_uncut_summary,
+            stages=stages,
+            phases=(dispatch.SUMMARY_PROLOGUE_ONLY, dispatch.SUMMARY_RECURRENCE_ONLY),
+            device=device,
+        )

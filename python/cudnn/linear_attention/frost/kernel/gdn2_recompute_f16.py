@@ -105,6 +105,7 @@ from ..common.state_io import (
     scratch_put,
     scratch_take,
     state_scratch_maps,
+    tmem_row_matches,
 )
 from ..common.tail import gate_body
 from ..common.host import get_dtype
@@ -136,7 +137,7 @@ from cudnn.frost.tile_dsl.barrier import (
 from cudnn.frost.tile_dsl.handles import MmaDesc, SmemTile, tma_slice_runtime_desc
 from cudnn.frost.tile_dsl.mma import desc_opaque, mma_step, mma_ts_step
 from cudnn.frost.tile_dsl.swizzle import swizzle_xor_128b, swizzle_xor_32b
-from cudnn.frost.tile_dsl.tma import ld_global_v4, tma_load_tile, tma_store_commit, tma_store_tile, tma_store_wait, tma_tensormap_acquire
+from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_store_commit, tma_store_tile, tma_store_wait, tma_tensormap_acquire
 from cudnn.frost.tile_dsl.pointwise import (
     opaque_i32,
     fmul2,
@@ -271,10 +272,10 @@ def proof_available(bars):
 
 
 @cute.jit
-def publish_proof_decision(cfg, bars, mProofState, head, elect_one):
+def publish_proof_decision(cfg, bars, mProofState, head, elect_one, slot=cutlass.Int32(1)):
     # Read the completion word once. An absent proof cannot delay the reference.
     if elect_one:
-        address = (mProofState.iterator + mProofState.layout((1, head, 8, 0))).raw_ptr().toint(cutlass.Int64)
+        address = (mProofState.iterator + mProofState.layout((slot, head, 8, 0))).raw_ptr().toint(cutlass.Int64)
         bars.proof_decision[0] = nvvm.inline_ptx(
             "ld.acquire.gpu.global.b32 $0, [$1];",
             write_only_types=[cutlass.Int32], read_only_args=[address],
@@ -292,7 +293,7 @@ def copy_proven_state(cfg, state, output, output_slot, head, thread, threads: cu
 
 
 @cute.jit
-def finish_proof(cfg, table, slot, head, warp, lane, rz):
+def finish_proof(cfg, table, slot, head, warp, lane, rz, value_tiles: cutlass.Constexpr[int] = 2):
     # Each CTA arrives after the complete FP32 output or all four comparisons.
     # The last CTA acquires every preceding release through this head's counter.
     nvvm.barrier_cta_sync(4, thread_count=len(cfg.compute_group_1_warp_ids) * cfg.threads_per_warp)
@@ -315,7 +316,7 @@ def finish_proof(cfg, table, slot, head, warp, lane, rz):
                 valid = table[slot, checked_head, lane // 4, lane % 4] == cutlass.Float32(1)
             passed = nvvm.vote_sync(0xFFFFFFFF, valid, "all")
             if lane == 0 and passed:
-                for half in cutlass.range_constexpr(2):
+                for half in cutlass.range_constexpr(value_tiles):
                     signal = (table.iterator + table.layout((slot, head, 8 + 64 * half, 0))).raw_ptr().toint(cutlass.Int64)
                     nvvm.inline_ptx("st.release.gpu.global.b32 [$0], $1;", read_only_args=[signal, cutlass.Int32(1)])
 
@@ -1349,14 +1350,7 @@ def compare_terminal_state(cfg, mState_out, seq, head, row, lane, row_group, sta
     # Intermediate seeded pieces read the proposed next seed without modifying it.
     # Every warp certifies its 32 independent value rows, including every FP32 bit.
     expected = (mState_out.iterator + mState_out.layout((seq, head, row, 0))).raw_ptr().toint(cutlass.Int64)
-    mismatch = cutlass.Int32(0)
-    for start in cutlass.range_constexpr(0, cfg.d_k, 32):
-        state = nvvm.tcgen05_ld("32x32b", nvvm.make_tmem_ptr(state_address + start, cutlass.Float32), num=32)
-        for group in cutlass.range_constexpr(8):
-            words = ld_global_v4(expected + (start + group * 4) * 4, cutlass.Int32)
-            for col in cutlass.range_constexpr(4):
-                mismatch = mismatch | (state[group * 4 + col].bitcast(cutlass.Int32) ^ words[col])
-    same = nvvm.vote_sync(0xFFFFFFFF, mismatch == 0, "all")
+    same = tmem_row_matches(expected, state_address, cfg.d_k)
     if lane == 0:
         mState_out[certificate_slot, head, seq, row_group] = cutlass.Float32(1.0) if same else cutlass.Float32(0.0)
 

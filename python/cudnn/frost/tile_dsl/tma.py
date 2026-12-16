@@ -52,7 +52,9 @@ def tma_load_tile(
     mcast_mask=None,
     acquire: cutlass.Constexpr[bool] = True,
     l2_cache_hint=None,
+    issuer=None,
 ):
+    """Issue a loader-warp copy. An explicit issuer must elect one live lane."""
     num_iters = smem_tile.tma_loads_per_tile
     granu_elems = smem_tile.tma_granu_elems
     sub_stride = smem_tile.tma_subtile_stride_elems
@@ -73,7 +75,10 @@ def tma_load_tile(
     for i in cutlass.range_constexpr(num_iters):
         d = coord_d + cutlass.Int32(i * granu_elems)
         smem_chunk = smem_tile.base.subview(i * sub_stride)
-        if nvvm.elect_sync():
+        active_issuer = issuer
+        if cutlass.const_expr(issuer is None):
+            active_issuer = nvvm.elect_sync()
+        if active_issuer:
             coords = [d] + list(outer_coords)
             if cutlass.const_expr(cta_group == 1):
                 nvvm.cp_async_bulk_tensor_shared_cta_global(
