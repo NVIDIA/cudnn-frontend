@@ -89,3 +89,15 @@ def make_cfg_d128_fp8_decode(params: TemplateParams) -> Tuple[CfgD128Fp8Decode, 
         PAGE_SIZE=int(params.page_size),
     )
     return cfg, _tma_iters(cfg)
+
+
+def paged_box_slot(tile, box, tile_n: int, page_size: int):
+    """Block-table slot of row box ``box`` (``min(page_size, tile_n)`` rows) of KV tile ``tile``, for ``tile >= 0``.
+
+    Counted in pages, never in tokens: a read-ahead tile past the last one is valid input, and its token offset
+    ``tile * tile_n`` leaves Int32 when the cache holds close to 2**31 keys. Works on Python ints and on Int32 values."""
+    if page_size <= tile_n:
+        assert tile_n % page_size == 0, (tile_n, page_size)
+        return tile * (tile_n // page_size) + box
+    assert page_size % tile_n == 0, (tile_n, page_size)
+    return tile // (page_size // tile_n)

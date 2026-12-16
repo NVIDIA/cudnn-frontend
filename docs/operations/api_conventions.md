@@ -70,6 +70,9 @@ and `gnn`.
    JAX variant is marked by a `_jax` suffix, and a family is a subpackage of
    `cudnn.ops`. Existing exports are unaffected by these naming rules; this page
    does not define a deprecation or removal schedule.
+6. **Numerical modes are parameters.** Batch invariance is the `batch_invariant=True`
+   keyword of the op, not part of its name: `cudnn.ops.gated_delta_net_forward(..., batch_invariant=True)`,
+   not `cudnn.ops.batch_invariant_gated_delta_net_forward`.
 
 ## Examples
 

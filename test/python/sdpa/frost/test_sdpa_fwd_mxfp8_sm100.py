@@ -51,6 +51,7 @@ from frost_test_utils import (
 
 
 from frost_test_utils import select_engine as _select_engine  # noqa: F401
+from frost_test_utils import _is_plan_for
 from frost_test_utils import mxfp8_engine_names
 
 # Rubin (cc10.7) now has MXFP8 lowerings of its own, so this suite is no longer
@@ -185,6 +186,7 @@ def _run(
     negate_q: bool = False,
     poison_sf_padding: bool = False,
     qkv_float=None,
+    pick=None,
 ):
     """Quantize, build the sdpa_mxfp8 graph, route to the frost engine, execute.
 
@@ -325,7 +327,10 @@ def _run(
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
-    _select_engine(g, mxfp8_engine_names(_ARCH))
+    if pick is None:
+        _select_engine(g, mxfp8_engine_names(_ARCH))
+    else:
+        pick(g)
     g.check_support()
     g.build_plans()
     if not stats:
@@ -693,6 +698,31 @@ def test_mxfp8_d256_masks(in_key, mask):
     )
     _check(O, O_ref, torch.float16, in_key, d_qk=256)
     assert amax.item() > 0.0
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("d", [128, 256])
+@torch_fork_set_rng(seed=0)
+def test_mxfp8_every_offered_plan_executes(d):
+    """Every MXFP8 FROST plan the heuristic lists for a causal GQA graph builds and executes within the reference
+    bound, not only the first: an autotuner times them all (#3597)."""
+    rows = mxfp8_engine_names(_ARCH)
+    offered = []
+
+    def pick(k):
+        def select(g):
+            idx = [i for i in range(len(g.plans)) if _is_plan_for(g.get_plan_name_at_index(i), rows)]
+            offered[:] = [g.get_plan_name_at_index(i) for i in idx]
+            assert idx, f"no MXFP8 FROST plan offered: {[g.get_plan_name_at_index(i) for i in range(len(g.plans))]}"
+            g.select_plan(idx[k])
+
+        return select
+
+    k = 0
+    while k == 0 or k < len(offered):
+        O, O_ref, _ = _run(2, 8, 2, 1024, "e4m3", torch.bfloat16, scale=d**-0.5, sdpa_kwargs=_MASKS["causal"], d_qk=d, d_v=d, pick=pick(k))
+        _check(O, O_ref, torch.bfloat16, "e4m3", d_qk=d)
+        k += 1
 
 
 @pytest.mark.L0

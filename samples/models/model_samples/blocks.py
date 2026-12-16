@@ -361,6 +361,11 @@ class Plan(dict):
                 found += [(scoped(name, site), name, site, row, part) for site, row, part in split]
         return found
 
+    def provider_parts(self) -> list:
+        """The labels of the parts of this plan a provider's kernel serves, in table order: every part that is neither on a
+        fallback row -- a reference chain, a multiply over a copy -- nor a call of PyTorch's own, like the lookup."""
+        return [label for label, _, _, row, block in self.parts() if not row.fallback and block.provider != "PyTorch"]
+
     def recordable(self) -> str:
         """Whether a step of this plan can be recorded once as a launch sequence and replayed for every token: ``""`` where
         every part of it says it can (``Block.captures``), else why not, in one sentence that names the first part, in

@@ -35,6 +35,7 @@ def prep_kernel(
     amax_dk: Int64,
     amax_dv: Int64,
     g: cutlass.Constexpr,
+    ndelta_rt: Float32,  # -attn_scale / 256 of a runtime-scale build (unused otherwise)
 ):
     """8 warps x 4 rows per CTA, 16 lanes per row (16-byte loads), two rows per half-warp, every load issued before
     the first reduction.  Tail builds (S % 256 != 0): rows are the padded workspace rows (S_ALLOC per head); rows >= S
@@ -98,7 +99,10 @@ def prep_kernel(
         if sub == 0:
             row = Int64(row0 + 2 * i) * 4
             nl = _fma_ftz(sts[i], Float32(-LOG2E), Float32(8.0))
-            nd = _mul_ftz(acc, Float32(ndelta_scale))
+            if cutlass.const_expr(g.runtime_scale):
+                nd = _mul_ftz(acc, ndelta_rt)
+            else:
+                nd = _mul_ftz(acc, Float32(ndelta_scale))
             if cutlass.const_expr(tail):
                 ok = oks[i]
                 st_global(delta + row, Float32(_select_f32(ok, acc, Float32(0.0))), Float32)
