@@ -10,6 +10,7 @@ the logsumexp Stats, so only the backward is under test. Skipping M on the dQ/dK
 
 A custom mask must be served on SM100, SM103 and SM107 (cuDNN 9.19+, which the FP8 backward there requires). There
 the custom-mask backward is also checked for byte replay and batch invariance under use_deterministic_algorithm.
+MXFP8 shares the graph but has no masked reference here, so its custom-mask backward must decline.
 """
 
 import pytest
@@ -17,6 +18,7 @@ import torch
 
 import cudnn
 from determinism_utils import assert_bitwise, assert_replays, snapshot
+from sdpa.mxfp8 import generate_graph_bwd
 
 DT = cudnn.data_type
 H, S, D = 2, 256, 128
@@ -209,3 +211,12 @@ def test_fp8_bwd_custom_dropout_replay_and_batch_invariance():
     reordered = snapshot(run3(data, o, stats))
     for pos, i in enumerate((2, 0, 1)):
         assert_bitwise({n: reordered[n][pos : pos + 1] for n in grads}, {n: together[n][i : i + 1] for n in grads}, f"sequence {i} reordered")
+
+
+@pytest.mark.L0
+def test_mxfp8_bwd_custom_dropout_declines():
+    if not _must_serve("custom"):
+        pytest.skip("reaches the custom-mask check on SM100/SM103/SM107 with cuDNN 9.19+")
+    g = generate_graph_bwd(1, H, H, H, S, S, D, D, D**-0.5, False, with_dropout_mask=True)
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="per-tensor FP8"):
+        _build(g)

@@ -366,12 +366,12 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
             "sdpa fp8 backward with a dropout probability is not supported: dQ and dK would be wrong. Pass a custom "
             "dropout mask (SM100/SM103/SM107), or use FP16/BF16 SDPA backward for dropout.");
         // The SM90 FP8 backward kernels mishandle dropout, so a custom mask is admitted only where the backend
-        // computes it correctly.
+        // computes it correctly. MXFP8 shares this graph but is not yet checked against a masked reference.
         RETURN_CUDNN_FRONTEND_ERROR_IF(
-            is_dropout_custom && sm_version != 100 && sm_version != 103 && sm_version != 107,
+            is_dropout_custom && (is_mxfp8_scaling() || (sm_version != 100 && sm_version != 103 && sm_version != 107)),
             error_code_t::GRAPH_NOT_SUPPORTED,
-            "sdpa fp8 backward with a custom dropout mask is supported only on SM100, SM103 and SM107. Use FP16/BF16 "
-            "SDPA backward for dropout.");
+            "sdpa fp8 backward with a custom dropout mask is supported only for per-tensor FP8 on SM100, SM103 and "
+            "SM107. Use FP16/BF16 SDPA backward for dropout.");
 
         // if output data type is half or bfloat16 for any of dq, dk, dv, and version is below 9.13 or is not blackwell, return NOT_SUPPORTED
         RETURN_CUDNN_FRONTEND_ERROR_IF(

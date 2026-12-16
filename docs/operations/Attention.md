@@ -1452,7 +1452,7 @@ Returns:
 #### Limitations
 
 - Requires Hopper (SM90) or newer architecture.
-- Dropout in FP8 backward needs a custom dropout mask (with its scale and inverse scale) and SM100, SM103 or SM107. A dropout probability above 0, or a custom mask on any other architecture, makes `sdpa_fp8_backward` and `sdpa_mxfp8_backward` decline with `GRAPH_NOT_SUPPORTED`.
+- Dropout in FP8 backward needs per-tensor scaling (`sdpa_fp8_backward`), a custom dropout mask (with its scale and inverse scale), and SM100, SM103 or SM107. A dropout probability above 0, a custom mask on any other architecture, or any dropout in `sdpa_mxfp8_backward` declines with `GRAPH_NOT_SUPPORTED`.
 - Only causal masking is supported.
 - Requires explicit scale/descale tensors for all FP8 inputs and outputs.
 
