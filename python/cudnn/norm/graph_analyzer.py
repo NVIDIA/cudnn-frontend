@@ -223,8 +223,9 @@ def rowwise_axes_mismatch(facts: NormGraphFacts) -> Optional[str]:
     return None
 
 
-#: Nodes of a norm graph at most: the norm, a pointwise add before it with the identity that may store its sum, and an
-#: epilogue after Y of a scale (with the reciprocal it may take), two quantizes and an identity of Y.
+#: Nodes of a norm graph at most: the norm, a pointwise add into X with the identity that may store its sum, a scalar
+#: add into the scale, and an epilogue after Y of a scale (with the reciprocal it may take), two quantizes and an
+#: identity of Y.
 _MAX_NODES = 8
 
 
@@ -538,8 +539,8 @@ def _epilogue(facts: NormGraphFacts, nodes: list, norm: Any) -> tuple:
 def _analyze(graph: "cudnn.pygraph") -> Optional[NormGraphFacts]:
     """Describe a norm, its optional add prologue and its optional epilogue.
 
-    The prologue is a scalar add into the scale (a scale of ``1 + gamma``), or, in a forward graph, an add of two
-    tensors into X (a residual add, see ``NormGraphFacts.x_addends``). The epilogue, in a forward LayerNorm/RMSNorm
+    The prologue is a scalar add into the scale (a scale of ``1 + gamma``), an add of two tensors into X in a forward
+    graph (a residual add, see ``NormGraphFacts.x_addends``), or both. The epilogue, in a forward LayerNorm/RMSNorm
     graph, scales, quantizes or copies Y (see :class:`NormEpilogue`).
 
     Mutable graphs are analyzed afresh. The graph lifecycle caches facts after
@@ -562,16 +563,18 @@ def _analyze(graph: "cudnn.pygraph") -> Optional[NormGraphFacts]:
     if epilogue is not None:
         facts = replace(facts, y_epilogue=epilogue)
     others = [n for n in others if not any(n is q for q in quantizers)]
-    stored = None
-    if len(others) == 2:
-        stored = _stored_sum(others, facts.x_t)
-        if stored is None:
-            return None
+    stored = _stored_sum(others, facts.x_t) if len(others) > 1 else None
+    if stored is not None:
         others = [n for n in others if n is not stored[0]]
-    if len(others) > 1:
+    # At most one add into X and one into the scale, each described by _prologue. X has one producer; an add producing
+    # the gamma of the add into the scale comes before it, while the scale is still that add's output, so it is rejected.
+    if len(others) > 2:
         return None
-    facts = _prologue(facts, others[0]) if others else facts
-    if stored is not None and (facts is None or not facts.x_addends):
+    for add in others:
+        facts = _prologue(facts, add)
+        if facts is None:
+            return None
+    if stored is not None and not facts.x_addends:
         return None
     if stored is None:
         return facts
