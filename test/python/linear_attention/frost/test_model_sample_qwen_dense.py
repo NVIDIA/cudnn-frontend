@@ -2461,6 +2461,7 @@ import torch
 sys.path.insert(0, {models!r})
 import model_samples
 from model_samples import tie_out
+from model_samples.loop import parts_text
 from model_samples.qwen_dense import QwenDense
 
 STACK, SEQUENCES, PROMPTS, STEPS, DRAFT, ALONE = {stack!r}, {sequences}, {prompts!r}, {steps}, {draft}, {alone}
@@ -2558,6 +2559,16 @@ for calls in PROMPTS:
             f"{{int((after_pass == wanted).sum())}} of {{wanted.numel()}} are the ids {{DRAFT + 1}} decode steps chose"
         )
         passed = hold(f"hand-over to a step of several tokens, {{SEQUENCES}} x {{name}} tokens", same(kept, stepped_ids) and same(after_pass, after_steps), said) and passed
+# a prompt of one token per sequence: the block's form starts at two tokens, so the route feeds the token as a decode step
+# -- the session's own record of its parts says so -- and chooses the ids the decode-step route chooses
+generator = torch.Generator().manual_seed(1)
+prompts = [torch.randint(0, model.geometry.vocab, (1,), generator=generator, dtype=torch.int32) for _ in range(SEQUENCES)]
+session.reset(fresh=True)
+decode.reset(fresh=True)
+mine, theirs = session.prefill(prompts), decode.prefill(prompts)
+fed_as = [tuple(int(n) for n in part) for part in session.prompt_record.parts]
+said = f"fed as {{parts_text(fed_as)}}, no pass and no call of the block; the ids behind it are those of the decode-step route"
+passed = hold(f"a prompt of one token, {{SEQUENCES}} x 1 token", fed_as == [(0, 1)] and same(mine, theirs), said) and passed
 if ALONE:
     # the decode steps of this run multiply the attention in-projection in the row order the load keeps for the block; a
     # session on a load of its own keeps the checkpoint's order: the same ids, logits and state, byte for byte
@@ -2667,6 +2678,8 @@ def _block_lines(out, sequences, prompts, stack, kernels=True):
     handed = [line for line in lines if line.startswith("[block] hand-over to decode steps, ")]
     twice = [line for line in lines if line.startswith("[block] a second run, ")]
     assert len(handed) == len(twice) == len(prompts) and all(line.endswith("    PASS") for line in handed + twice), handed + twice
+    single = [line for line in lines if line.startswith(f"[block] a prompt of one token, {sequences} x 1 token: fed as 1 decode step, ")]
+    assert len(single) == 1 and single[0].endswith("    PASS"), single
     if kernels and sequences > 1:
         launched = [line for line in lines if line.startswith(f"[block] the block's launches, {sequences} x {sum(prompts[0])} tokens: 8 launches of ")]
         assert len(launched) == 1 and launched[0].endswith("no other kernel between them    PASS"), launched
@@ -2708,14 +2721,15 @@ def test_the_attention_block_serves_the_prompt_passes_of_one_sequence_on_the_nat
 @pytest.mark.L0
 def test_the_attention_block_serves_the_prompt_passes_of_four_sequences_on_the_native_stack(sample):
     """Four sequences on the sample's stack: prompts of 65 tokens, of the longest pass of four sequences (every row a
-    pass has: ``PASS_ROWS`` of the family's configuration, 256 tokens per sequence today) and of 30 + 100 in two calls
-    -- passes of 30, 34 and 66 tokens.  The rows of a call stand sequence by sequence, and every sequence has its own
-    pages; the lines are those of the cell of one sequence, but for the kernels: the block's eight launches of the
-    traced pass are held alone, in order and with no kernel between them."""
+    pass has: ``PASS_ROWS`` of the family's configuration, 256 tokens per sequence today), of 30 + 100 in two calls
+    -- passes of 30, 34 and 66 tokens --, of 64 (one page) and of 2 (the smallest pass).  The rows of a call stand
+    sequence by sequence, and every sequence has its own pages; the lines are those of the cell of one sequence, but
+    for the kernels: the block's eight launches of the traced pass are held alone, in order and with no kernel
+    between them."""
     from model_samples.qwen_dense import configs  # on the path while the fixture holds the program
 
     _needs_the_library()
-    prompts = [[65], [configs.PASS_ROWS // 4], [30, 100]]
+    prompts = [[65], [configs.PASS_ROWS // 4], [30, 100], [64], [2]]
     out = _block_pass("native", 4, prompts)
     served = _block_lines(out, 4, prompts, "native")
     frost_routing.measured(
