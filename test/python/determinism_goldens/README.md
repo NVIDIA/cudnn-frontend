@@ -4425,6 +4425,24 @@ With the B200 environment and commands above, use `-m L0` for the GDN-2 and
 Mamba-2 test files and for the KDA gate rebind and level-plan tests.
 SM103 and SM107 replays of these kernel changes are unverified.
 
+### GDN-2 dense state recompute — B200, 2026-12-16
+
+`test_dense_recompute_certificate_with_changed_gates` passed on B200 SM100
+with driver 620.70.10, cuDNN 9.28 and CuTe DSL 4.8.0 using CUDA 13.4.
+It replays BF16 inputs for one dense 4,096-token sequence and compares the
+FP32 output state byte for byte against the ordinary recompute. It changes
+the gate to the strong and weak controls, restores it, and checks an
+independent capture with explicit shortened offsets. The CUDA Graphs keep
+the same caller output and workspace across replays.
+
+```sh
+python -m pytest linear_attention/frost/test_gdn2_determinism.py \
+  -m L0 -k dense_recompute_certificate -q -rs
+```
+
+The optimized dense entry is qualified on SM100. The existing ordinary
+GDN-2 forward and backward goldens continue to cover the public operations.
+
 ### Seeded KDA one-wave prologue — B200, 2026-12-15
 
 On B200 SM100 (148 SMs), Frontend 1.36.0, cuDNN 9.28, CUDA 13.5,

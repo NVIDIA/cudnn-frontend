@@ -663,6 +663,10 @@ for replay, batch-invariance, and stress-test results.
   SM100 replay coverage for this specialization includes changed gates and
   shorter, shifted, and empty device extents within one CUDA Graph. SM103 and
   SM107 replay coverage is unverified.
+  The SM100 standalone GDN-2 recompute also has a certified BF16 path for
+  an implicit dense 4,096-token sequence with 16 heads and FP32 output
+  state. Replays with changed gates preserve the original FP32 state bytes.
+  The explicit-offset recompute uses the ordinary launch.
   On SM100, BF16 GDN, GDP, KDA and GDN-2 summary chains preserve the FP32
   terminal state and transition bytes when omitting the private per-piece
   state writes. The measured comparisons cover forward and backward

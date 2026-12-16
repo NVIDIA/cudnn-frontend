@@ -1053,6 +1053,13 @@ SUMMARY_TAIL_BUFFERS = (
 
 uncut_summary_cache = {}
 
+# The resident reference checks the proof after this many complete BT16 chunks.
+# An even cut preserves the staggered inverse groups' pipeline phases.
+_CERTIFICATE_CUT = 102
+_CERTIFICATE_PIECES = 8
+SUMMARY_PROLOGUE_ONLY = 1
+SUMMARY_RECURRENCE_ONLY = 2
+
 
 @cute.jit
 def uncut_summary_host(
@@ -1080,6 +1087,13 @@ def uncut_summary_host(
     workspace: cute.Tensor,
     stream: cuda.CUstream,
     item_limit_word: Optional[cute.Tensor] = None,
+    proof_phase: cutlass.Int32 = cutlass.Int32(0),
+    live_piece_offsets: Optional[cute.Tensor] = None,
+    proof_items: Optional[cute.Tensor] = None,
+    proof_counts: Optional[cute.Tensor] = None,
+    parent_offsets: Optional[cute.Tensor] = None,
+    public_state: Optional[cute.Tensor] = None,
+    dense_tokens: cutlass.Constexpr[int] = 0,
     tail_unit_chunks: cutlass.Constexpr[int] = 0,
     tail_chain_rows: cutlass.Constexpr[int] = 0,
     tail_summary_cfg: cutlass.Constexpr = None,
@@ -1146,48 +1160,66 @@ def uncut_summary_host(
             stream,
         )
     if cutlass.const_expr(recompute_cfg is not None):
-        gdn2_recompute_f16.prologue(
-            io_dtype,
-            b_t,
-            True,
-            False,
-            k,
-            v,
-            gate,
-            beta,
-            w,
-            None,
-            cu_seqlens,
-            work_count,
-            work_items,
-            scheduler_all,
-            workspace,
-            cutlass.Int32(0),
-            cutlass.Int32(0),
-            stream,
-        )
-        gdn2_recompute_f16.host(
-            recompute_cfg,
-            k,
-            v,
-            gate,
-            a_log,
-            dt_bias,
-            beta_recompute,
-            w,
-            cu_seqlens,
-            state_in,
-            None,
-            state_out,
-            None,
-            work_items,
-            work_count,
-            scheduler,
-            workspace,
-            cutlass.Int32(0),
-            cutlass.Int32(0),
-            stream,
-        )
+        if cutlass.const_expr(parent_offsets is None):
+            run_prologue = cutlass.Boolean(True)
+            if cutlass.const_expr(live_piece_offsets is not None):
+                run_prologue = proof_phase != cutlass.Int32(SUMMARY_RECURRENCE_ONLY)
+            if run_prologue:
+                gdn2_recompute_f16.prologue(
+                    io_dtype,
+                    b_t,
+                    True,
+                    False,
+                    k,
+                    v,
+                    gate,
+                    beta,
+                    w,
+                    None,
+                    cu_seqlens,
+                    work_count,
+                    work_items,
+                    scheduler_all,
+                    workspace,
+                    cutlass.Int32(0),
+                    cutlass.Int32(0),
+                    stream,
+                    proof_state=state_out if cutlass.const_expr(recompute_cfg.proof_value_split) else None,
+                    direct_items=recompute_cfg.proof_one_wave,
+                    live_piece_offsets=live_piece_offsets,
+                    proof_min_chunks=2 * recompute_cfg.proof_chunk,
+                    proof_items=proof_items,
+                    proof_counts=proof_counts,
+                    dense_tokens=dense_tokens,
+                )
+        run_recurrence = cutlass.Boolean(True)
+        if cutlass.const_expr(live_piece_offsets is not None):
+            run_recurrence = proof_phase != cutlass.Int32(SUMMARY_PROLOGUE_ONLY)
+        if run_recurrence:
+            gdn2_recompute_f16.host(
+                recompute_cfg,
+                k,
+                v,
+                gate,
+                a_log,
+                dt_bias,
+                beta_recompute,
+                w,
+                cu_seqlens,
+                state_in,
+                None,
+                state_out,
+                None,
+                work_items,
+                work_count,
+                scheduler,
+                workspace,
+                cutlass.Int32(0),
+                cutlass.Int32(0),
+                stream,
+                parent_offsets=parent_offsets,
+                public_state=public_state,
+            )
     if cutlass.const_expr(tail_summary_cfg is not None):
         gdn2_chain_forward_f16.chain_summary_host(
             tail_unit_chunks,
@@ -1270,6 +1302,12 @@ def build_uncut_summary(
     tail_scalars=(),
     tail_buffers=(),
     compile_host=None,
+    live_piece_offsets=None,
+    proof_items=None,
+    proof_counts=None,
+    parent_offsets=None,
+    public_state=None,
+    dense_tokens=0,
 ):
     """Compile (cached per static config) the uncut summary launch over the buffers of one plan."""
     DK, DV = k.shape[2], v.shape[2]
@@ -1278,6 +1316,25 @@ def build_uncut_summary(
         dt_bias = None
     io_dtype = get_dtype(k.dtype)
     gate_dtype = get_dtype(gate.dtype)
+    resident = live_piece_offsets is not None
+    proof_piece_sweep = parent_offsets is not None
+    publish_certificate = proof_piece_sweep and state_in is not None
+    if resident or proof_piece_sweep:
+        expected_pieces = _CERTIFICATE_PIECES - 1
+        expected_state_rows = 3 if resident else expected_pieces + int(publish_certificate)
+        if (
+            transition is not None or tail is not None or DK != 128 or DV != 128 or b_t != 16
+            or int(num_sm) < (expected_pieces + 2) * int(gate.shape[1])
+            or get_dtype(state_out.dtype) != cutlass.Float32
+            or tuple(state_out.stride()[-2:]) != (DK, 1)
+            or int(state_out.shape[0]) != expected_state_rows
+            or int(cu_seqlens.shape[0]) != (2 if resident else _CERTIFICATE_PIECES)
+        ):
+            raise ValueError("GDN2 certified recompute requires a single-wave, dense FP32 state")
+    if resident and (
+        state_in is not None or parent_offsets is not None or public_state is None or proof_items is None or proof_counts is None
+    ):
+        raise ValueError("GDN2 certified recompute requires piece metadata and a separate output")
     disk_key = (
         str(k.dtype),
         str(gate.dtype),
@@ -1303,6 +1360,10 @@ def build_uncut_summary(
         int(tiles_per_head),
         item_limit_word is not None,
         (int(tail.unit_chunks), int(tail_chain_rows)) if tail is not None else None,
+        resident,
+        proof_piece_sweep,
+        publish_certificate,
+        int(dense_tokens),
     )
     key = (*disk_key, int(device))
     if compile_host is not None or key not in uncut_summary_cache:
@@ -1327,9 +1388,20 @@ def build_uncut_summary(
                 seed_checkpoints=False,
                 max_active_clusters=num_sm,
                 d_k=DK,
-                d_v=DV,
+                d_v=DV // 2 if resident else DV,
                 **flags,
             )
+            if (resident or proof_piece_sweep) and recompute_cfg.steep_mode != gdn2_recompute_f16.STEEP_OFF:
+                raise ValueError("GDN2 certified recompute requires the standard recurrence")
+            if resident:
+                recompute_cfg.proof_chunk = _CERTIFICATE_CUT
+                recompute_cfg.proof_value_split = True
+                shift = 168 - recompute_cfg.num_regs_compute_group_0
+                recompute_cfg.num_regs_compute_group_0 += shift
+                recompute_cfg.num_regs_compute_group_1 -= 2 * shift
+            recompute_cfg.publish_certificate = publish_certificate
+            recompute_cfg.certify_exits = publish_certificate
+            recompute_cfg.proof_one_wave = resident or proof_piece_sweep
         else:
             summary_cfg = gdn2_summary_f16.build_cfg(
                 io_dtype,
@@ -1407,9 +1479,16 @@ def build_uncut_summary(
             from_dlpack(workspace, assumed_align=128).mark_layout_dynamic(),
             cuda.CUstream(int(stream)),
             from_dlpack(item_limit_word, assumed_align=16).mark_layout_dynamic() if item_limit_word is not None else None,
+            cutlass.Int32(0),
+            from_dlpack(live_piece_offsets, assumed_align=4).mark_layout_dynamic() if live_piece_offsets is not None else None,
+            from_dlpack(proof_items, assumed_align=16).mark_layout_dynamic() if proof_items is not None else None,
+            from_dlpack(proof_counts, assumed_align=4).mark_layout_dynamic() if proof_counts is not None else None,
+            from_dlpack(parent_offsets, assumed_align=4).mark_layout_dynamic() if parent_offsets is not None else None,
+            from_dlpack(public_state, assumed_align=16).mark_layout_dynamic(leading_dim=3) if public_state is not None else None,
+            int(dense_tokens),
             *tail_constexprs,
             *tail_placeholders,
-            cache_key=repr((__name__, "summary", disk_key)),
+            cache_key=repr((__name__, "summary_with_proof_phases", disk_key)),
             symbol="frost_la_gdn2_uncut_summary_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
@@ -1442,6 +1521,12 @@ def run_uncut_summary(
     item_limit_word=None,
     tail_scalars=(),
     tail_buffers=(),
+    live_piece_offsets=None,
+    proof_items=None,
+    proof_counts=None,
+    parent_offsets=None,
+    public_state=None,
+    proof_phase=0,
 ) -> None:
     """Replay the uncut summary: one crossing into the DSL."""
     cpp_launcher.launch(
@@ -1465,6 +1550,23 @@ def run_uncut_summary(
         workspace,
         cuda.CUstream(int(stream)),
         item_limit_word,
+        proof_phase,
+        live_piece_offsets,
+        proof_items,
+        proof_counts,
+        parent_offsets,
+        public_state,
         *tail_scalars,
         *tail_buffers,
     )
+
+
+def prepare_dense_uncut_summary(scratch, buffers, reference, *, stream, **compile_args):
+    """Prepare the certified state-only path for an implicit full-length sequence.
+
+    Use this entry when the operation declares dense storage with no runtime
+    sequence offsets. The standalone summary entry accepts explicit offsets.
+    """
+    from .gdn2_certified_recompute_f16 import PreparedCertifiedRecompute
+
+    return PreparedCertifiedRecompute.prepare(scratch, buffers, reference, stream=stream, **compile_args)
