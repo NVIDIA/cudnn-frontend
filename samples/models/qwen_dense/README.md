@@ -44,7 +44,7 @@ under a heading of their own, and the memory a checkpoint run asks for per stack
 | `--prompt TEXT` | `Why is the sky blue?` with `--model` | one user message, rendered by the checkpoint's chat template; repeat the flag for several prompts, run one after the other in one process |
 | `--messages FILE` | -- | a chat request as JSON, from a file or, with `-`, from standard input (once per run): a list of messages; an object with `messages` and optionally `tools` (JSON tool schemas) and `chat_template_kwargs` (options the checkpoint's template understands); or the whole request body a chat client sends, every field of which is answered ("A request body and its options" below). Repeatable |
 | `--max-tokens N` | `256` | with `--model`: the limit of new tokens of a request that names none of its own: stop after N new tokens unless an end token comes first. `--max-new-tokens N` is the same flag. The limit a request body names rules over it, and a run says so. Without `--model` the flag is an error: the seeded run decodes `--force-tokens` |
-| `--max-model-len N` | `2051` | the positions a prompt and its new tokens share. A limit of new tokens somebody asked for that does not fit beside the prompt, or a prompt that leaves no room, is an `ERROR` before anything is planned or loaded; the default limit of 256 is cut to the room that is left, and the run says so. The default is the context length the runs of this area were made at. A prompt of 8,192 tokens -- the rows of one prompt pass ("The parts of a prompt") -- is run with `--max-model-len 8195` (8,192 + 3) or more: every new token takes a position behind the prompt, and three are left at 8195, so the default limit is cut to 3 and `--perf` fits with `--perf-steps 2` and a warm-up no longer; `8449` holds the 256 timed steps `--perf` decodes by default behind the first new token. The flag bounds a request; the state of a run is sized for the run itself |
+| `--max-model-len N` | `2051` | the positions a prompt and its new tokens share. A limit of new tokens somebody asked for that does not fit beside the prompt, or a prompt that leaves no room, is an `ERROR` before anything is planned or loaded; the default limit of 256 is cut to the room that is left, and the run says so. The default is the context length the runs of this area were made at. A prompt of 8,192 tokens -- as many as one prompt pass has rows ("The parts of a prompt"; the program feeds them through decode steps today) -- runs from `--max-model-len 8193` on, one position for every new token behind the prompt: `8195` (8,192 + 3) leaves three, so the default limit is cut to 3 and `--perf` fits with `--perf-steps 2` and a warm-up no longer; `8449` holds the 256 timed steps `--perf` decodes by default behind the first new token. The flag bounds a request; the state of a run is sized for the run itself |
 | `--temperature 0` | -- | accepted at 0 and nothing else: token choice is greedy |
 | `--force-tokens N` | `32` without `--model`, off with it | decode exactly N tokens per sequence, ignoring the end token; not together with `--max-tokens`; it rules over the limit a request body names, and a run says so |
 | `--text-out FILE` | -- | with `--model`: the generated text of sequence 0 goes to FILE instead of standard output; the file then holds what standard output would have held: one text per prompt, in order, each ending in a line break. An empty name (`--text-out "$OUT"` with the variable unset) is an `ERROR` before anything is planned, as it is for `--dump-tokens` and `--dump-census` |
@@ -2080,8 +2080,8 @@ page of every sequence is more rows than a pass has, and the route is refused by
 number of sequences. A session can be built for smaller passes -- `Session(..., pass_rows=1024)`, a whole number of rows
 from one page to the 8,192 of the family -- and feeds by the same rule then: for a GPU that does not hold the working
 memory of a full pass, and for the checks below. A prompt of 8,192 tokens needs a session of 8,192 positions and the
-new tokens behind them (`capacity`); in the program that is `--max-model-len 8195` or more (the flag table at the top of
-this page).
+new tokens behind them (`capacity`); in the program that is `--max-model-len 8193` at least, `8195` for three new
+tokens (the flag table at the top of this page).
 
 **What a pass leaves** (`QwenDense.prompt_pass`; the block calls are `wiring.prompt_pass`):
 
@@ -2126,9 +2126,11 @@ check holds that distance to a band yet: the comparison below reports its larges
 weights. The plan of a pass is one of the session's plans, so the load of a session with a pass keeps a bf16 copy of
 every weight a pass multiplies on -- also of those the decode step reads on their stored format alone -- and the memory
 sentence counts them: about 51 GiB more for the published 64 layers. It also counts the record of the prompt's parts and
-the working memory of one full pass: about 7.3 GiB at 8,192 rows, where the widest reference multiply holds its sums in
-fp64, their scaled copy and its result beside its operand, and about 1.2 GiB at 1,024 rows, where a chunk of its weight
-in fp64 is the most. A run that does not fit is a SKIP with its estimate, before anything is allocated.
+the working memory of ONE pass, the largest a session of the run can feed -- a full chunk, or as many tokens per
+sequence as the session has positions where those are fewer; the sessions of a run feed one after the other --: about
+7.3 GiB at 8,192 rows, where the widest reference multiply holds its sums in fp64, their scaled copy and its result
+beside its operand, and about 1.2 GiB at 1,024 rows, where a chunk of its weight in fp64 is the most. A run that does
+not fit is a SKIP with its estimate, before anything is allocated.
 
 **The prompt record.** The session keeps the whole prompt, the tokens of every `prefill` call, the parts it was fed in and
 one row per part -- the ids of the part's last token, the logits and the ids behind it (`Session.prompt_record`); its
@@ -2172,7 +2174,7 @@ the prompt; one whose record is shorter (`record_steps`) is refused by name.
 
 **A pass of more than 1,024 rows.** The decode steps of its tokens are what a pass is held to up to 1,024 rows: the
 cells of `prompt_checks` feed passes of that size at most (`pass_rows=1024`). At 8,192 rows of the published layers the
-decode steps of one comparison take hours, so a larger pass is held in a second form,
+decode steps of one comparison cost more than a check can spend, so a larger pass is held in a second form,
 `tie_out.pass_size_checks(session, smaller, prompts)`: two sessions of the route on one load, the same prompt from a
 fresh state, one in passes of its own size and one in smaller passes, on the lines of the comparison above:
 
@@ -2191,12 +2193,15 @@ The eight passes of 1,024 rows are held to the decode steps of their tokens part
 eight. What this form sees is everything that depends on the SIZE of a pass: a row-wise chain whose rows depend on the
 row count, a buffer or an index that ends below the pass, the hand-over between two passes, the row of a part. What it
 cannot see is an error both sizes share beyond position 1,024; for that the pass of 8,192 rows is held to 8,192 decode
-steps directly where they are affordable -- in the host tests at a tiny geometry, and in a GPU test at two layers of the
-published widths -- and not at the published 64 layers. The byte lines are gated where both sides ran reference chains
-alone, read from the rows of their pass plans: with a block of a pass on a kernel, or a part of one token as a decode
-step on kernels, a byte line is `REPORTED` with the reason, never `PASS`.
+steps directly where they are affordable -- in the host tests at a tiny geometry (level L0), and in a GPU test at two
+layers of the published widths (level L1) -- and not at the published 64 layers. The byte lines are gated where both
+sides ran reference chains alone, read from the rows of their pass plans: with a block of a pass on a kernel, or a part
+of one token as a decode step on kernels, a byte line is `REPORTED` with the reason, never `PASS`. A prompt the rule
+cuts into the same parts for both sessions -- one no longer than a pass of the smaller session -- would hold a pass to
+itself: the comparison refuses it by name, in front of the first call.
 
-**What is refused**, each by a `ValueError` that names it, in front of the first block call: more than 128 sequences;
+**What is refused**, each by a `ValueError` that names it, in front of the first block call: more sequences than the
+rows of a pass leave a page each for (128 at 8,192 rows, 16 in a session built with `pass_rows=1024`);
 a `pass_rows` that is no whole number from one page to 8,192 rows, or one on route `decode-step`;
 a session with draft tokens (the drafter's cache of a prompt is filled behind every decode step of it); a session of
 several tokens per sequence; a pass of fewer than two tokens, of more than 8,192 rows, or behind a verify step; a

@@ -327,16 +327,20 @@ does not hold is printed as not known and ignored, so a new name for one of them
       against decode steps and say so under `tokens`: `tie_out.prompt_checks` does.
     - A pass is held to the decode steps of its tokens up to 1,024 rows, and a larger pass to passes of that size
       (`tie_out.pass_size_checks`), byte for byte where both sides ran reference chains alone. A change that raises
-      the rows of a pass, or adds a buffer or an index sized by them, keeps both forms and the one direct cell of the
-      largest pass against its decode steps; a block of a pass on a kernel turns the byte lines of both forms to
-      `REPORTED` until its band is on its own line -- never a wider tolerance.
+      the rows of a pass, or adds a buffer or an index sized by them, keeps both forms at level L0: on the host the
+      one direct cell of the largest pass against its decode steps -- the only cell that sees an error both sizes
+      share above 1,024 rows -- and the comparison of two sizes at four sequences; on a GPU the comparison of two
+      sizes at one sequence. A block of a pass on a kernel turns the byte lines of both forms to `REPORTED` until
+      its band is on its own line and the ids behind the prompt are gated on a line apart from their logits --
+      never a wider tolerance.
     - Detector: `test/python/misc/test_model_samples_prompt.py` holds a pass against decode steps byte for byte on
-      the reference stack -- around a page border, at the largest pass, in several parts and in two calls, on both
+      the reference stack -- around a page border, at a pass of 1,024 rows, in several parts and in two calls, on both
       cache layouts -- and one wrong loop per line of `tie_out.prompt_checks`; the GPU test holds the same lines on
       the device, a pass of the sample's stack against decode steps of the reference stack byte for byte, and the
       checks of a run on the sample's stack. `test/python/misc/test_model_samples_prompt_rows.py` holds the largest
       pass -- against its decode steps, against eight passes of 1,024 rows, a defect above a size per line, and every
-      refusal beyond 8,192 rows --, and its GPU test the same pass on the device.
+      refusal beyond 8,192 rows --, and its GPU test (`test_model_sample_qwen_dense_prompt_rows.py`) the same pass on
+      the device.
 
 ## Checks, tests and kernels: lessons
 
@@ -720,8 +724,10 @@ A prompt pass feeds a chunk of every sequence at once and is held to the decode 
 - A record that starts behind the prompt changes what every reader of it may assume. Each reader was named and either
   taught the route or made to refuse it: the checks, the traced pass, the replayed steps of the traced pass -- which
   ran from position 0 on a zero state until they were fed the prompt too -- and the token stream of the verify check.
-- An allowance for working memory is arithmetic on the terms that were measured, block by block, not a guess: the
-  widest multiply of a pass on reference chains is the MLP's down, whose whole weight is one chunk in fp64, not the
-  gate / up that has the larger result. The GPU test holds the measured peak of the largest pass against it.
+- An allowance for working memory is arithmetic on the terms that were measured, block by block, not a guess, and a
+  multiply has two moments: in its loop a chunk of its weight in fp64 and that chunk's product, at its last line the
+  sums, their scaled copy and the result. The larger one is counted, and which one that is depends on the rows: for
+  a pass on reference chains the MLP down's weight chunk up to about 1,700 rows, the last line of the gate / up
+  above. The GPU test holds the measured peak of the largest pass against it.
 - A pass on reference chains makes the load keep a bf16 copy of every weight it multiplies on. That is the price of
   the route on a provider stack until its kernel rows land, and the memory sentence counts it.
