@@ -282,8 +282,16 @@ class KvLoopBounds(NamedTuple):
     right: object
 
 
-def _div_up(a, b):
-    return (a + cutlass.Int32(b - 1)) // cutlass.Int32(b)
+def _div_up(a, b: int):
+    """ceil(a / b) for a of either sign and a positive Python-int b.
+
+    Never forms ``a + b - 1``, which leaves Int32 for ``a`` near INT32_MAX. A power-of-two ``b`` (every tile and page size)
+    takes shifts and a mask; otherwise floor ``//`` only, since DSL Int32 ``%`` truncates toward zero, unlike ``//``."""
+    if b & (b - 1) == 0:
+        k = b.bit_length() - 1
+        return (a >> k) + (((a & (b - 1)) + (b - 1)) >> k)
+    q = a // b
+    return q + (a - q * b + (b - 1)) // b
 
 
 def swa_kv_lo_tile(anchor_row, window_left: int, tile_n: int):

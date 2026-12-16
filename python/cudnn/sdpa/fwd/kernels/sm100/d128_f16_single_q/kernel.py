@@ -105,6 +105,7 @@ from cutlass.base_dsl.typing import Pointer
 import cutlass
 from cutlass.experimental import primitives as prims
 import cutlass.cute as cute
+from cudnn.frost.tile_dsl.mask import _div_up
 import cuda.bindings.driver as _cuda_driver  # noqa: F401  (cute.compile pulls cuda)
 
 from dataclasses import dataclass, replace
@@ -1619,7 +1620,7 @@ def _tmaldg_warp_group(
     n_pages_b = cutlass.Int32(0)
     first_page_b = cutlass.Int32(0)
     if cutlass.const_expr(PAGED_KV):
-        n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+        n_pages_b = _div_up(eff_seqlen_kv, PAGE_SIZE)
         first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     is_valid_tile = cutlass.Int32(1)
@@ -1863,7 +1864,7 @@ def _tmaldg_warp_group(
             kv_left = bounds_next.left
             kv_right = bounds_next.right
             if cutlass.const_expr(PAGED_KV):
-                n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+                n_pages_b = _div_up(eff_seqlen_kv, PAGE_SIZE)
                 first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     if cutlass.const_expr(LOW_BIT_KV):
@@ -2256,8 +2257,12 @@ def _mma_warp_group(
                 v_row_hi = cutlass.Int32(CFG.TILE_N)
                 if cutlass.const_expr(PAGED_KV):
                     # Rows past the last live page were TMA-OOB zero-filled; only that page's stale rows need zeroing.
-                    v_page_end = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE) * cutlass.Int32(PAGE_SIZE)
-                    v_page_rows = v_page_end - v_tile_lo
+                    # Rows to the end of that page, counted from the tile: the page end itself can pass INT32_MAX.
+                    v_page_rows = (
+                        v_row_lo
+                        + (_div_up(eff_seqlen_kv, PAGE_SIZE) - eff_seqlen_kv // cutlass.Int32(PAGE_SIZE)) * cutlass.Int32(PAGE_SIZE)
+                        - (eff_seqlen_kv - eff_seqlen_kv // cutlass.Int32(PAGE_SIZE) * cutlass.Int32(PAGE_SIZE))
+                    )
                     v_row_hi = cutlass.Int32(arith.select((v_page_rows < v_row_hi).ir_value(), v_page_rows.ir_value(), v_row_hi.ir_value()))
                 if v_row_lo < v_row_hi:
                     _bi_zero_v_tail(sV[kv_state.idx].base, v_row_lo, v_row_hi)
