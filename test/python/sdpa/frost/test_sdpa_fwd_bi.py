@@ -847,8 +847,10 @@ def _check_small_pages_window(d, page):
     per page where it does not gather) under a left band bound: the pages wholly
     before each segment's window hold NaN, and every offered plan stores the bytes the dense K/V rows store. A masked
     key gets P = +0, but 0 * NaN read from such a page would still reach O."""
-    if _SM not in (90, 100, 103):
-        pytest.skip("small pages are served on SM90 and the SM100 / SM103 swap-AB placement")
+    if _SM not in (90, 100, 103, 107):
+        pytest.skip("small pages are served on SM90, SM100 / SM103 and SM107")
+    if d == 256 and _SM == 107:
+        pytest.skip("D256 small pages are the SM100 / SM103 swap-AB placement")
     if d == 512 and _SM != 90:
         pytest.skip("D512 is in the SM90 class only")
     dtype, window = torch.bfloat16, 200
@@ -940,6 +942,22 @@ def test_swap_ab_odd_group_offers_only_buildable_plans(window, monkeypatch):
     assert any(run.g.get_plan_name_at_index(plan).startswith("sdpa_fwd_sm100_bi_swap") for plan in run.plans)
     for plan in run.plans:
         _assert_rows_equal(reference, run.launch(plan), f"plan {run.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103, 107), reason="the D256 lookahead placement of the SM100 / SM103 / SM107 class")
+def test_d256_partial_pack_gqa_builds_and_keeps_the_bits(monkeypatch):
+    """GQA 24/2 (a group of 12, which does not divide the 128-row tile), D256 dense prefill: the lookahead placement packs
+    a partial group of 4, and every offered plan, packed or not, builds and stores the same rows."""
+    monkeypatch.setitem(globals(), "H_Q", 24)
+    dtype, d = torch.bfloat16, 256
+    reqs = _problem(dtype, d, lengths=(300, 128))
+    run = _dense(reqs, _full(reqs), d, dtype)
+    names = [run.g.get_plan_name_at_index(plan) for plan in run.plans]
+    assert any("PACK_GQA=1" in name for name in names), names
+    reference = run.launch(run.plans[0])
+    for plan, name in zip(run.plans, names):
+        _assert_rows_equal(reference, run.launch(plan), f"plan {name}")
 
 
 @pytest.mark.L0
@@ -2771,15 +2789,14 @@ def test_fp8_kv_token_head_scales_phases_agree(d, kv_dtype):
         "multi-token decode over paged K/V": _dense(reqs, [(0, 1020, 1025), (1, 513, 517), (2, 60, 64)], d, dtype, page=8),
     }
     if THD_Q:
-        if _SM in (90, 100, 103):
-            phases.update(
-                {
-                    "THD prefill over ragged K/V": _thd(reqs, _full(reqs), d, dtype),
-                    "THD prefill over ragged K/V at independent origins": _thd(reqs, _full(reqs)[::-1], d, dtype, gaps=(3, 2, 5, 1, 4)),
-                    "chunked THD prefill over ragged K/V": _thd(reqs, [(0, 0, 300), (1, 0, 200), (0, 300, n), (2, 0, 64)], d, dtype),
-                    "THD decode over ragged K/V": _thd(reqs, _paged_decode(reqs), d, dtype),
-                }
-            )
+        phases.update(
+            {
+                "THD prefill over ragged K/V": _thd(reqs, _full(reqs), d, dtype),
+                "THD prefill over ragged K/V at independent origins": _thd(reqs, _full(reqs)[::-1], d, dtype, gaps=(3, 2, 5, 1, 4)),
+                "chunked THD prefill over ragged K/V": _thd(reqs, [(0, 0, 300), (1, 0, 200), (0, 300, n), (2, 0, 64)], d, dtype),
+                "THD decode over ragged K/V": _thd(reqs, _paged_decode(reqs), d, dtype),
+            }
+        )
         phases.update(
             {
                 "THD prefill over paged K/V": _thd(reqs, _full(reqs), d, dtype, page=16),
