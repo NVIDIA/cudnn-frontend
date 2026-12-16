@@ -20,7 +20,12 @@ The engine Router picks the serving plan (FROST OSS kernels or cuDNN-backend
 engines) per configuration — these tests pass on either route.
 """
 
+import json
 import math
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 import torch
@@ -464,3 +469,47 @@ def test_varlen_attn_out_with_an_undeclarable_pitch_falls_back(strides):
     out = torch.empty(T * strides[0] + 64, dtype=torch.bfloat16, device="cuda").as_strided((T, H, D), strides)
     lse = sp._varlen_fwd_out(out, q, k, v, cu, cu, mx, mx, is_causal=True)
     assert torch.equal(out, ref_o) and torch.equal(lse, ref_lse)
+
+
+# Runs in a fresh interpreter where cutlass and tvm_ffi, the CuTe DSL runtime, cannot be imported.
+_WITHOUT_CUTEDSL = """
+import json, sys
+class _NoCuteDsl:
+    def find_spec(self, name, path=None, target=None):
+        if name.split(".")[0] in ("cutlass", "tvm_ffi"):
+            raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+sys.meta_path.insert(0, _NoCuteDsl())
+
+import torch
+import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
+import cudnn.torch as provider
+
+overrides = provider.install_sdpa_overrides()
+torch.manual_seed(0)
+q, k, v = (torch.randn(2, 4, 256, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True) for _ in range(3))
+with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
+    out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+out.backward(torch.ones_like(out))
+grads = [t.grad.float() for t in (q, k, v)]
+ref_q, ref_k, ref_v = (t.detach().float().requires_grad_(True) for t in (q, k, v))
+with sdpa_kernel([SDPBackend.MATH]):
+    ref = F.scaled_dot_product_attention(ref_q, ref_k, ref_v, is_causal=True)
+ref.backward(torch.ones_like(ref))
+overrides.remove()
+pairs = [(out.float(), ref)] + [(g, r.grad) for g, r in zip(grads, (ref_q, ref_k, ref_v))]
+errors = [((a - b).abs().max() / b.abs().max()).item() for a, b in pairs]
+print("@@" + json.dumps({"calls": dict(provider.sdpa_provider.calls), "errors": errors, "cutlass": "cutlass" in sys.modules}))
+"""
+
+
+@pytest.mark.L0
+def test_sdpa_is_served_without_the_cutedsl_runtime():
+    """Without nvidia-cutlass-dsl and apache-tvm-ffi, the cuDNN backend engines serve; FROST declines instead of failing."""
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(Path(cudnn.__file__).parents[1]), os.environ.get("PYTHONPATH", "")]))
+    run = subprocess.run([sys.executable, "-c", _WITHOUT_CUTEDSL], capture_output=True, text=True, env=env)
+    assert run.returncode == 0, run.stderr[-2000:]
+    result = json.loads(next(line for line in run.stdout.splitlines() if line.startswith("@@"))[2:])
+    assert result["calls"]["fwd"] == 1 and result["calls"]["bwd"] == 1, result
+    assert max(result["errors"]) < 2e-2, result  # relative to the largest reference value
+    assert not result["cutlass"], result

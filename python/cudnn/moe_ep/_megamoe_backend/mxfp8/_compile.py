@@ -67,6 +67,8 @@ _PRE_REDUCED_ACTIVATION_SF_REGION = "nvlink.token_comm.pre_reduced_activation_sf
 
 def prepare_environment(
     device: torch.device,
+    *,
+    batch_invariant: bool = False,
 ) -> tuple[tuple[int, int], int]:
     """Query the device environment before constructing a final config."""
 
@@ -75,6 +77,7 @@ def prepare_environment(
         device,
         cluster_size=cluster_size,
         context="forward",
+        batch_invariant=batch_invariant,
     )
 
 
@@ -159,11 +162,10 @@ def prepare_kernel(
 ) -> PreparedMxfp8Kernel:
     """Instantiate the kernel and derive exact allocation requirements."""
 
-    import cutlass
-
     from ..cutedsl_src.quant_def import CombineFormat
+    from ._formats import operand_dtype
 
-    kernel_architecture = architecture_for(architecture)
+    kernel_architecture = architecture_for(architecture, batch_invariant=config.batch_invariant)
     kernel_class = kernel_architecture.forward_kernel_class()
 
     kernel_kwargs = dict(
@@ -182,7 +184,8 @@ def prepare_kernel(
         force_static_sched=config.force_static_sched,
         clc_bundle_size=config.clc_bundle_size,
         num_sched_stages=config.num_sched_stages,
-        ab_dtype=cutlass.Float8E4M3FN,
+        ab_dtype=operand_dtype(config.operand_format),
+        batch_invariant=config.batch_invariant,
         sf_vec_size=config.sf_vec_size,
         world_size=config.world_size,
         # Runtime rank is carried by SymmetricBufferHost. Keeping this

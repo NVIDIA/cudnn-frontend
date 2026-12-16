@@ -49,11 +49,10 @@ The Combine–WGrad export adds the six Python files under
 and local capacity and row-major overlays were carried over byte for byte.
 
 The forward closure also includes `helpers/training_fwd_batch_invariant.py`.
-Upstream's `batch_invariant` and `is_inference` constructor options retain
-their default `False` values in MoeEP. They are not new MoeEP public options;
-the existing forward and training configurations keep selecting their
-established arithmetic and auxiliary outputs. The routing-capacity checks
-now validate the rank and top-k fields as well as the token field.
+MoeEP passes `MoeEpConfig.batch_invariant` to both forward kernels for
+rollout and training. The default is `False`. The frontend configures the
+auxiliary outputs separately for each role. The routing-capacity checks
+validate the rank and top-k fields as well as the token field.
 
 The closure also contains modules that MoeEP never executes; they are
 vendored because the exporter follows their imports:
