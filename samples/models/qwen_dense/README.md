@@ -2238,15 +2238,21 @@ prompt passes against decode steps (16 sequences, a prompt of 65 tokens fed as 6
 That is the stack `reference`. `last rows` holds the final-norm rows as the state keeps them behind the prompt -- the
 last part's: here a decode step's, a pass's own where the prompt ends in a pass -- and `first new token` holds the row
 of every part against the decode steps' record at the part's last position, so a pass in front of the last part is
-held too. The integer lines (`parts`, `position`) are gated on every stack. The byte lines are gated where both
-sides ran reference chains alone: the session on route `decode-step` on the stack `reference`, and the session of the
-route either on that stack too or with a prompt that goes through passes alone. Every block of a pass is a reference
-chain on every stack, so a pass of the stack `native` is held to the bytes of decode steps of the stack `reference`;
-the GPU test does that for a pass of 1,024 rows. Where decode steps run on kernels -- those of the session on route
+held too. `attention cache` holds every row behind the prompt as well, which a pass leaves untouched: with caches of
+one layout every byte of them; with a paged cache against a plain one every position both hold, read position by
+position, and the rest of the paged cache's last page against the zeros of a reset state. The integer lines (`parts`,
+`position`) are gated on every stack. The byte lines are gated where both sides ran reference chains alone, and that
+is read from the plans the two sessions resolved, never from the names of their stacks (`Session.step_kernels`: the
+blocks of a decode step whose row is not the reference chain itself): no block of the decode step of the session on
+route `decode-step` on a kernel, and the session of the route either the same or with a prompt that goes through
+passes alone. A provider stack whose `--provider` overrides put every block on its reference row is gated like the
+stack `reference`. Every block of a pass is a reference chain on every stack, so a pass of the stack `native` is held
+to the bytes of decode steps of the stack `reference`; the GPU test does that for a pass of 1,024 rows. Where decode steps run on kernels -- those of the session on route
 `decode-step`, or a part of one token of the session of the route -- no band is declared for the distance: a byte
 line is `REPORTED` there with its largest distance and the reason, never `PASS`, and holds finite values alone -- a
 value that is not finite on either side fails it. The session on route `decode-step` keeps a row of every step of
-the prompt; one whose record is shorter (`record_steps`) is refused by name.
+the prompt; one whose record is shorter (`record_steps`) is refused by name, and so is one built with draft tokens
+(the rows of its prompt are in another record than the one read here) -- both in front of the first reset.
 
 **A pass of more than 1,024 rows.** The decode steps of its tokens are what a pass is held to up to 1,024 rows: the
 cells of `prompt_checks` feed passes of that size at most (`pass_rows=1024`). At 8,192 rows of the published layers the
