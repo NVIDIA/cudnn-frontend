@@ -515,7 +515,7 @@ class Session:
         self.draft_first_plan: Optional[blocks.Plan] = None
         self.draft_tap = None  # tie_out's hook for the block calls of the drafter's passes, as ``tap`` is for a step's
         #: the blocks of the drafter's plan that a pass of this session called behind its load -- in its requests and in what
-        #: replays them, not in the warm-up step of the load: what a run may say ran, where the plan says what was selected
+        #: replays them, not in the warm-up step of the load: what a run may say ran, where its plan holds what was selected
         self.draft_called: set = set()
         self._draft_rows = int(sequences)  # the rows of the draft call that is running
         self.draft_weights = None
