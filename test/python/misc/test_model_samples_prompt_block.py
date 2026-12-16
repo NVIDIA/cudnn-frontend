@@ -1482,12 +1482,12 @@ def test_the_declaration_a_plan_makes_is_the_one_the_first_pass_calls(monkeypatc
 #: the eight launches of one call of the block, as a trace of a pass on compute capability 10.0 names them (the head of each name)
 BLOCK_LAUNCHES = (
     "cudnn_kernel_cutlass_frost_sm100_matmul_128x256x128_128x256x32_cluster2x1_2ctamma__i64div16___TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass",
-    "cudnn_kernel_frost_qk_norm_rope_tma_tensorptrbf16gmemalign16o242562561_tensorptrbf16_gmem_align16_o_2561_tensorptrbf16_gmem_align16_o_2561",
-    "cudnn_kernel_frost_cache_write_tensorptrbf16gmemalign16o42562561_tensorptrbf16_gmem_align16_o_42562561_tensorptrbf16gmemalign16o464256i64i64i641",
+    "cudnn_kernel_cutlass_frost_qk_norm_rope_tma_tensorptrbf16gmemalign16o242562561_tensorptrbf16_gmem_align16_o_2561_tensorptrbf16_gmem_align16_o_2561",
+    "cudnn_kernel_cutlass_frost_cache_write_tensorptrbf16gmemalign16o42562561_tensorptrbf16_gmem_align16_o_42562561_tensorptrbf16gmemalign16o464256i64i64i641",
     "cudnn_kernel_cutlass_build_thd_meta_o_descs_kernel_tensorptrbf16gmemalign16o1256i64i64i641_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass",
     "cudnn_kernel_cutlass__kernel_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT",
-    "cudnn_kernel_frost_elementwise_gate_tensorptrbf16gmemalign16o242562561_tensorptrbf16_gmem_align16_o_242562561_tensorptrbf16gmemalign16o242562561",
-    "cudnn_kernel_frost_quantize_fp8_tensorptrbf16gmemalign16o242562561_tensorptrf8E4M3FNgmemalign16o242562561_tensorptrf32_gmem_o_11_None_None",
+    "cudnn_kernel_cutlass_frost_elementwise_gate_tensorptrbf16gmemalign16o242562561_tensorptrbf16_gmem_align16_o_242562561_tensorptrbf16gmemalign16o242562561",
+    "cudnn_kernel_cutlass_frost_quantize_fp8_tensorptrbf16gmemalign16o242562561_tensorptrf8E4M3FNgmemalign16o242562561_tensorptrf32_gmem_o_11_None_None",
     "cudnn_kernel_cutlass_frost_sm100_matmul_128x256x128_128x256x32_cluster2x1_2ctamma__i64div16___TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass",
 )
 CHAIN_KERNEL = (
@@ -1495,6 +1495,47 @@ CHAIN_KERNEL = (
 )
 GATHER_KERNEL = "void at::native::(anonymous namespace)::indexSelectLargeIndex<float, int, unsigned int, 2, 2, -2, true>"  # a constructed name of the family
 HOST_READ = "Memcpy DtoH (Device -> Pageable)"
+
+
+#: the kernels of the block that the block's own modules define: the family the census gives the stage, the module under
+#: the package's ``kernels`` folder, the kernel function
+BLOCK_KERNEL_MODULES = (
+    ("attention_block_qk_norm_rope", "qk_norm_rope_tma.py", "frost_qk_norm_rope_tma"),
+    ("attention_block_cache_write", "cache_write.py", "frost_cache_write"),
+    ("attention_block_gate", "elementwise.py", "frost_elementwise_gate"),
+    ("attention_block_quantize_fp8", "quantize.py", "frost_quantize_fp8"),
+)
+
+
+def test_the_census_names_the_blocks_own_kernels_as_their_modules_name_them():
+    """The block states no kernel symbols, so the census holds each of its stages by the head of its kernel's name, and
+    the kernel check of a pass runs only on a GPU the block serves.  This holds the heads on any host.  A symbol starts
+    with the prefix the kernel's module sets, ``_kernel_``, the word ``cutlass`` unless the module drops it, and the name
+    of the kernel function: each is read from the one line of the module that sets the prefix.  That head is in the
+    family the census gives the stage, and it is the head of the launch this module's traces use for the stage.  A
+    module that names its kernel another way fails here by its file.  Seen red on the tree before its commit: four
+    kernels of the block had the word ``cutlass`` back in their symbol, and every cell of a pass on the block failed
+    its kernel check, on the device alone."""
+    import re
+
+    import cudnn.gated_attention_block as package
+    from model_samples import census
+    from model_samples.census import Launch
+
+    def family_of(name):
+        return census.canonical(Launch(name, "kernel", 0.0, 0.5))
+
+    launches = {family_of(name): name for name in BLOCK_LAUNCHES}
+    for family, module, function in BLOCK_KERNEL_MODULES:
+        source = (Path(package.__file__).resolve().parent / "kernels" / module).read_text()
+        lines = re.findall(rf"^{function}\.set_name_prefix\((.*)\)$", source, flags=re.MULTILINE)
+        assert len(lines) == 1, f"{module}: one line sets the symbol prefix of {function}; found {lines}"
+        prefix = re.match(r"""["'](\w+)["']""", lines[0])
+        assert prefix, f"{module}: the symbol prefix of {function} is a literal; the line passes {lines[0]}"
+        head = f"{prefix.group(1)}_kernel_{'' if 'remove_cutlass_symbol=True' in lines[0] else 'cutlass_'}{function}_"
+        read, held = family_of(head + "tensorptrbf16"), launches.get(family, "")
+        assert read == family, f"{module}: a symbol of {function} starts with {head}; the census reads it as {read!r}, not as {family}"
+        assert held.startswith(head), f"the launch of {family} in this module's traces is no symbol of {function} ({head}...): {held!r}"
 
 
 def _traced(sites, change=None):
@@ -1524,8 +1565,9 @@ def test_the_kernels_of_a_pass_are_held_to_its_plan_with_the_blocks_eight_per_at
     attention layers on the block, a pass over the published layers has 16 calls of it: eight launches each, under
     the block's own names, in the block's order, with nothing between them; the lookup's gather; and the kernels of
     the chains around them.  The names of a trace on compute capability 10.0 are the block's census entries.  A call
-    with a kernel missing, with a launch between two of its eight, with its kernels in another order, or a kernel
-    no pattern names, fails the part by its own sentence.  Without kernel activity records the check is NOT
+    with a kernel missing, with a launch between two of its eight, with its kernels in another order, a kernel
+    no pattern names, or one of its eight under a symbol of the package that no family of the block holds, fails
+    the part by its own sentence.  Without kernel activity records the check is NOT
     OBSERVED, never a pass; a session whose prompt goes through decode steps has no traced prompt."""
     from model_samples import Session, TextIO, census, tie_out
     from model_samples.blocks import DeviceFacts, plan
@@ -1578,11 +1620,15 @@ def test_the_kernels_of_a_pass_are_held_to_its_plan_with_the_blocks_eight_per_at
     def unnamed(names):
         names.insert(first, "cudnn_kernel_frost_some_other_stage_0")
 
+    def renamed(names):  # the first call's cache write under another symbol of the package
+        names[first + 2] = "cudnn_kernel_cutlass_frost_some_other_stage_0"
+
     for change, sentence in (
         (missing_one, "attention_block_attention"),
         (one_between, "inside the launches of attention.prompt (layer 3)"),
         (swapped, "the exact launches are not in the wiring order"),
         (unnamed, "launched 'cudnn_kernel_frost_some_other_stage_0' between embedding and attention.prompt (layer 3); no block of the plan launches it"),
+        (renamed, "attention.prompt (layer 3) did not launch attention_block_cache_write"),
     ):
         failed = checked(change)
         assert not failed.ok and failed.kernels == "FAIL" and failed.lines[1].endswith("    FAIL"), change.__name__
