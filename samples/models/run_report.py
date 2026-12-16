@@ -88,12 +88,12 @@ def _launch_line(session, args) -> str:
     return f"launched from Python: {session.python_reason}"
 
 
-def _draft_launch_line(session, stack: str, no_capture: bool = False) -> str:
+def _draft_launch_line(session, stack: str, no_capture: bool = False, mode: bool = False) -> str:
     """The one line a run with draft tokens prints behind its load.  Where the session recorded its verify step: what
     that sequence holds, what the recorded step of its prompt holds -- or why the prompt's steps are launched from
     Python --, and what of every step is launched from Python all the same, with its count of block calls: the
     drafter's passes.  Else that its steps are launched from Python, and why: the stack is one for functional
-    validation, the flag, or the session's own reason."""
+    validation, the flag, the performance mode (``mode``), which records no step, or the session's own reason."""
     if session.recorded is not None:
         drafter, passes = session.drafter, session.draft_tokens
         prompt = (
@@ -114,6 +114,8 @@ def _draft_launch_line(session, stack: str, no_capture: bool = False) -> str:
         )
     if no_capture:
         return "launched from Python: --no-capture"
+    if mode:
+        return "launched from Python: the performance mode with draft tokens records no step, and its report says so"
     return f"launched from Python: {session.python_reason or session.recordable()}"
 
 

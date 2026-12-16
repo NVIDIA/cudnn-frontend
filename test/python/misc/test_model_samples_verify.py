@@ -2508,10 +2508,10 @@ def test_a_speculative_step_drafts_verifies_and_keeps_what_the_comparison_says()
     steps = len(scheduled)
     assert _line(checks, "drafter cache") == (
         f"  drafter cache     after the passes of {steps} of {steps} steps the drafter's cache up to the last kept position is the "
-        "bytes of the passes written out at one row per position    PASS"
+        "bytes of the passes written out a second time at the session's row counts    PASS"
     )
     assert _line(checks, "draft proposals") == (
-        f"  draft proposals   the 5 proposals the run recorded are those of the passes written out at one row, in {steps} of {steps} steps    PASS"
+        f"  draft proposals   the 5 proposals the run recorded are those of the passes written out a second time, in {steps} of {steps} steps    PASS"
     )
     assert [line.split()[0] for line in checks.lines[1:]].count("drafter") == 1 and all("FAIL" not in line for line in checks.lines)
     assert session.record.count == steps and torch.equal(session.record.proposals[:steps], recorded), "the comparison leaves the run's record"
@@ -2714,6 +2714,61 @@ def test_a_wrong_draft_pass_fails_the_line_that_sees_it(monkeypatch, wrong):
         assert "after the passes of 1 of 8 steps" in _line(checks, failing) and scheduled[0] == 0
     failed = [line.split("  ")[1].strip() for line in checks.lines[1:] if line.endswith("    FAIL")]
     assert set(failed) <= {"drafter cache", "draft proposals"}, "no line of the model's step fails: the passes write the drafter's cache alone"
+
+
+def _row_counted_pass(monkeypatch, calls, shadowing):
+    """The body of a draft pass, as the family's wiring calls it, made to give other bytes in a call of several rows a
+    sequence than in a call of one -- what a kernel that states no equality between its row counts may do -- and to write
+    down the rows of every call, with whether the call was made while ``shadowing`` held something."""
+    from model_samples.qwen_dense import wiring
+
+    draft_pass = wiring.draft_pass
+
+    def counted(call, d, cache, params, hidden, ids, position, index=0):
+        rows = hidden.shape[0] // cache.sequences
+        calls.append((bool(shadowing), rows))
+        return draft_pass(call, d, cache, params, hidden.flip(-1) if rows > 1 else hidden, ids, position, index)
+
+    monkeypatch.setattr(wiring, "draft_pass", counted)
+
+
+@pytest.mark.parametrize("written_out", ["at the session's row counts", "at one row a call"])
+def test_the_passes_are_written_out_a_second_time_at_the_sessions_row_counts(monkeypatch, written_out):
+    """The two lines of the drafter's passes hold bytes, and a kernel of the drafter's plan may be another at another row
+    count.  With a pass whose body depends on the rows of its call, the lines pass because the second run launches
+    the first pass behind a verify step as the session does: one call of that step's rows.  The wrong loop -- the second
+    run at one row a call, which drops the rows a step did not keep -- FAILS ``drafter cache``, and its calls show it."""
+    from model_samples import tie_out
+
+    calls, shadowing = [], []
+    _row_counted_pass(monkeypatch, calls, shadowing)
+    plain, session, prompts, stream = _speculative(1, 5, drafter=_seeded_drafter)
+    out, scheduled, _ = _speculative_loop(session, prompts, stream)
+    assert out[:24] == stream[0][:24] and session.record.accepted == scheduled, "the drafts are scheduled: the ids are the plain session's"
+    step, keep = tie_out._Shadow.step, tie_out._Shadow.keep
+
+    def stepping(self, first):
+        shadowing.append(True)
+        try:
+            return step(self, first)
+        finally:
+            shadowing.pop()
+
+    monkeypatch.setattr(tie_out._Shadow, "step", stepping)
+    if written_out == "at one row a call":
+        monkeypatch.setattr(tie_out._Shadow, "keep", lambda self, tokens, hidden, rest=None: keep(self, tokens, hidden))
+    calls.clear()
+    checks = tie_out.speculative_checks(session, plain, scheduled)
+    own, second = ([rows for shadow, rows in calls if shadow is which and rows > 1] for which in (False, True))
+    assert own and set(own) == {6}, "the session's first pass behind a verify step: one call of the step's six rows"
+    if written_out == "at one row a call":
+        assert not second and not checks.ok and _line(checks, "drafter cache").endswith("    FAIL"), checks.text()
+        failed = [line.split("  ")[1].strip() for line in checks.lines[1:] if line.endswith("    FAIL")]
+        assert set(failed) <= {"drafter cache", "draft proposals"}, "no line of the model's step fails"
+    else:
+        assert second == own, "the second run's calls of several rows are the session's, one for one"
+        assert all(_line(checks, name).endswith("    PASS") for name in ("drafter cache", "draft proposals")), checks.text()
+        assert "written out a second time at the session's row counts" in _line(checks, "drafter cache")
 
 
 def test_a_drafted_token_the_caller_emits_reaches_no_line_of_the_comparison():
@@ -3082,8 +3137,9 @@ def test_the_report_of_a_speculative_session():
 def test_the_memory_sentence_with_the_drafter(monkeypatch):
     """The one memory sentence of a run counts the drafter of a session that has one, at the published widths on stated
     facts: what its load holds besides the model's table, the bf16 copies its reference blocks multiply on, its cache,
-    and the working memory of a pass -- on ``native``, whose library rows keep three more weights without a copy, on
-    ``fe-entries`` and on ``fe-cublas``; the sentence names the drafter."""
+    and the working memory of a pass -- on ``native``, whose library rows keep three more weights without a copy and
+    whose drafter has the tables of the library's attention in its cache and the head's block scales a second time in
+    the layout the library multiplies on, on ``fe-entries`` and on ``fe-cublas``; the sentence names the drafter."""
     import inspect
 
     from model_samples import Session, TextIO, blocks
@@ -3116,10 +3172,21 @@ def test_the_memory_sentence_with_the_drafter(monkeypatch):
             return session, plain.plan_table([session]).splitlines()[-1].strip()
 
         session, said = sentence(drafter=drafter)
-        # the drafter's cache is a pool of pages where the attention preparation of its passes is the entry's: whole pages, and its own tables
-        paged = {} if stack == "fe-cublas" else {"tokens": 6, "page": 64}
-        assert session._drafter_bytes() == drafter.memory_bytes(1, 2051, **paged) + drafter.working_bytes() == 3568888832 + (970848 if paged else 0)
-        assert drafter.cache_bytes(1, 2051, **paged) == (33 * 4 * 64 * 2 * 256 * 2 + 2051 * 64 * 2 + (2051 + 2046 * 6) * 32 if paged else cache)
+        # the drafter's cache is a pool of pages where the attention preparation of its passes is the entry's: whole pages, and its own tables;
+        # where the library's attention reads that pool (native) it holds the page table and the lengths of the run's maximum length too
+        paged = {} if stack == "fe-cublas" else {"tokens": 6, "page": 64, **({"max_model_len": 2051} if stack == "native" else {})}
+        # ... and where the library multiplies on the listed head rows (native) the load keeps their block scales a second time, in its layout
+        laid_out = {"layouts": ("head",)} if stack == "native" else {}
+        tables = (2 * 36 * 4 + (2051 + 2046) * 4 * 4) if stack == "native" else 0  # 33 pages in whole fours for two rows; a length per start, in fours
+        # (65,536 rows x 320 blocks of 16 = 20,971,520 scale bytes)
+        assert tables in (0, 65840) and drafter.layout_bytes("head") == 20971520, "the page table and the lengths; a scale byte per block of 16"
+        added = (970848 if paged else 0) + tables + (20971520 if laid_out else 0)
+        assert session._drafter_bytes() == drafter.memory_bytes(1, 2051, **paged, **laid_out) + drafter.working_bytes() == 3568888832 + added
+        assert drafter.cache_bytes(1, 2051, **paged) == (33 * 4 * 64 * 2 * 256 * 2 + 2051 * 64 * 2 + (2051 + 2046 * 6) * 32 + tables if paged else cache)
+        assert (tuple(session._draft_layouts()), session._paged(drafter=True)) == (
+            tuple(laid_out.get("layouts", ())),
+            {k: v for k, v in paged.items() if k != "tokens"},
+        )
         kinds = "a plain session of 1 sequence and a session of 1 sequence x 6 tokens behind its prompt"
         assert said.startswith(f"this stack needs about {with_drafter} GiB on this GPU for {kinds} with its drafter, one after the other")
         _, bare = sentence()
@@ -3257,8 +3324,9 @@ GEMV = "std::enable_if<!(false), void>::type internal::gemvx::kernel<int, int, d
 def test_a_drafter_on_chains_alone_owns_what_cublas_launches_for_a_reference_multiply(cc):
     """The route a run with draft tokens takes on a GPU class that no entry row of the drafter's table claims -- compute
     capability 12.x --, on a checked stack.  The drafter's table names no kernel for its blocks there: every block of a
-    pass but the lookup is its reference chain, the kernel check holds the five lookups one by one, and everything else
-    a pass launches belongs to the families its chains declare, ``pytorch`` and ``cublas``.
+    pass but the lookup is its reference chain or -- SiLU x up and the token choice over the listed rows -- PyTorch's
+    own launches, the kernel check holds the five lookups one by one, and everything else a pass launches belongs to
+    the families those rows declare, ``pytorch`` and ``cublas``.
 
     Which kernel a reference multiply launches is cuBLAS's choice by shape, row count and GPU.  Behind a verify step
     the body of the first pass multiplies at that step's six rows, and on compute capability 12.1 cuBLAS launched
@@ -3278,7 +3346,11 @@ def test_a_drafter_on_chains_alone_owns_what_cublas_launches_for_a_reference_mul
     assert one.provider_parts() == first.provider_parts() == [], "no entry row of the drafter's table claims this class"
     assert [row.key for row in one.rows.values()] == [row.key for row in first.rows.values()], "one row for a block at both row counts"
     chains = tuple(dict.fromkeys(block for block, _ in drafter.wiring() if block != "draft.embedding"))
-    assert len(chains) == 12 and all(one.rows[block].fallback for block in chains) and not one.rows["draft.embedding"].fallback
+    # ten of the twelve are reference chains; the other two are PyTorch's own launches and name no fallback.  The kernel
+    # check holds all twelve by family, so the rows between two lookups are these twelve, and they are called chains below
+    own = [block for block in chains if not one.rows[block].fallback]
+    assert len(chains) == 12 and own == ["draft.silu_mul", "draft.token_choice"] and not one.rows["draft.embedding"].fallback
+    assert {kernel.relation for site in census.expected(one, drafter) for kernel in site.kernels if site.block in own} == {"fallback"}
     passes = census.passes(one, drafter, 5, first=first)
     assert len(passes) == 90 and not any(site.at_rows or site.facts for site in passes), "no entry states a launch for a call of these passes"
     exact = [(site.block, site.layer) for site in passes for kernel in site.kernels if kernel.relation == "exact"]

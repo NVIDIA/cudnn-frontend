@@ -648,7 +648,11 @@ class TokenChoice(_Reference):
 
 class ListedTokenChoice(_Reference):
     """The token choice of a head cut to listed rows, with the lookup of the chosen row's token id: a block of a drafter's
-    pass, which a kernel is to serve -- a reference chain, not the sample's host path."""
+    pass.  Two launches of PyTorch's on the device -- the reduction over a row, then the read of the chosen column's id --
+    on the operands they are handed, with nothing formed on the host: a recorded launch sequence holds them.  It is the
+    twin of the entry that serves a list of its width, and the block itself for a list of any other size."""
+
+    captures = True  # the reduction and the indexed read, on the device
 
     def __call__(self, logits, ids):
         return listed_argmax(logits, ids)
@@ -707,6 +711,11 @@ class QuantizeBracket(_Reference):
 
 
 class SiluMul(_Reference):
+    """``SiLU(gate) * up`` of a drafter's pass: PyTorch's elementwise launches on the two halves of the row it is handed,
+    with the chain's two bf16 roundings and nothing formed on the host: a recorded launch sequence holds them."""
+
+    captures = True  # elementwise launches on the device, at addresses that do not move from step to step
+
     def __call__(self, gate_up):
         return silu_mul(gate_up)
 

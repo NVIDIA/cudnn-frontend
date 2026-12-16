@@ -1105,7 +1105,23 @@ class Session:
         of a pass on reference blocks (``working_bytes``)."""
         if self.drafter is None:
             return 0
-        return self.drafter.memory_bytes(self.sequences, self.capacity, tokens=self.tokens, **self._paged(drafter=True)) + self.drafter.working_bytes()
+        layouts = tuple(self._draft_layouts())
+        more = {"layouts": layouts} if layouts else {}
+        return self.drafter.memory_bytes(self.sequences, self.capacity, tokens=self.tokens, **self._paged(drafter=True), **more) + self.drafter.working_bytes()
+
+    def _draft_layouts(self) -> dict:
+        """The layouts the drafter's load is asked for, by weight: for every weight the drafter says a provider may multiply
+        on in a layout of its entry's own (``laid_out``: the weight and the block of the pass that multiplies by it), the
+        function of that block's adapter (``Block.stored_layout``) where a plan of the drafter has such a block.  Empty
+        without a drafter, for a drafter that names no such weight, and where every plan reads the bf16 copy."""
+        found = {}
+        for weight, name in getattr(self.drafter, "laid_out", {}).items():
+            for plan, _ in self._draft_kinds():
+                block = plan.get(name)
+                layout = getattr(block, "stored_layout", None)
+                if block is not None and getattr(block, "stored_weights", False) and layout is not None:
+                    found.setdefault(weight, layout)
+        return found
 
     def _recorded_bytes(self) -> int:
         """What this session's recorded step adds to the need of a run, in bytes; 0 for a session that records none
@@ -1176,7 +1192,9 @@ class Session:
                 from .weights import Checkpoint
 
                 checkpoint = Checkpoint.synthetic(self.drafter, checkpoint.seed)
-            self.draft_weights = self.drafter.load(checkpoint, self.device, self.stages, embedding=self.weights.embedding)
+            layouts = self._draft_layouts()  # the head's, where a provider multiplies on the listed rows in a layout of its own
+            more = {"layouts": layouts} if layouts else {}
+            self.draft_weights = self.drafter.load(checkpoint, self.device, self.stages, embedding=self.weights.embedding, **more)
         # every kind of step this session runs, then its drafter's passes at their row counts: each block's compile is a stage named with its rows
         for each, tokens in (*self._kinds(), *reversed(self._draft_kinds())):
             for name, block in each.items():
@@ -2035,8 +2053,9 @@ class Session:
         tokens: the passes, the window, the verify step and the pair, ended by the host read of the pair.  The replays
         of a session that recorded its verify step are not traced, and its report prints the GPU-busy figure of the
         traced steps with nothing set against the period of its own.  The sites of such a step are, for
-        every pass, the drafter's wiring with the pass's number in the place of the layer, then the model's.  The passes
-        over the prompt run in front of the window, untraced, with the prompt."""
+        every pass, the drafter's wiring with the pass's number in the place of the layer, then the model's; the window's
+        concatenations are this loop's host path, listed at the last call of the last pass where that call is an exact
+        kernel (``census.passes``).  The passes over the prompt run in front of the window, untraced, with the prompt."""
         if self.on_demand is not None:  # the reference of a run's checks: its calls carry the copies it makes, which no step of a run does
             raise ValueError(
                 "a session that makes bf16 copies of its weights per call (on_demand) is the reference of a run's checks; its steps are not traced"

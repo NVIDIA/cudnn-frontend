@@ -82,10 +82,16 @@ the drafter's own, the activation quantise, the final norm, the head's quantise 
 more, which take or form one scale per row -- the norm pair in front of the first multiply, the five multiplies, the
 norm + quantise, the gate --, and every such run holds them: the drafter's table names them, the checks judge them on a
 line of their own against the drafter's plan on the reference stack, the kernel check holds their launches at the rows
-of each call, and the run's last line says what served the passes.  Every other block of a pass is a reference chain.
+of each call, and the run's last line says what served the passes.  On ``native`` two more are the library's:
+the attention core, its paged decode attention over that pool, and the head, its 4-bit multiply on the listed rows; a
+cell of 80 new tokens moves them past the pool's first page.  The lookup, the product behind the gate / up multiply
+and the token choice of a seeded list are PyTorch's own launches; every other block of a pass is a reference chain.
 One more cell does not run the sample: a small program in a fresh interpreter runs the body of one draft pass through
 the drafter's plans of ``fe-entries`` on drawn operands, at 1 row and at the rows of a wide pass, and judges each of
 those four blocks in the band of its row.
+An L1 cell runs the performance mode with draft tokens (``--draft-tokens 5 --perf``) on the sample's stack in a fresh
+interpreter: the mode's report in its reduced-model form with its three checks, and its file.  It is L1 because the
+mode with draft tokens has been run on compute capability 10.0 alone: a default-level cell runs on every GPU class.
 
 The attention preparation's cell runs 80 plain steps of the stack ``fe-entries`` at two sequences, across the first page
 boundary of the attention cache, and holds the pool its entry wrote against a plain cache that the entry's twin fills
@@ -2802,7 +2808,8 @@ def _speculative_run(sample, capsys, arguments, stack="fe-cublas"):
     assert " FAIL" not in out and "distribution" in versions and "source hash" in versions
     # before the load: the reductions, the configuration key by key, the seeded list, what a prompt and a step are
     # the drafter: on a checked stack its table decides, and on a device of the entries' classes four of its blocks are an entry's,
-    # on compute capability 10.0 the four that take or form one scale per row too
+    # on compute capability 10.0 the four that take or form one scale per row too; on native the attention core and the head are
+    # the library's on top of them
     checked = stack in ("native", "fe-entries")
     header = _header(lines, "[02] ")
     said = " | the drafter runs on the rows of its own table" if checked else " | the drafter runs on reference blocks"
@@ -2819,21 +2826,28 @@ def _speculative_run(sample, capsys, arguments, stack="fe-cublas"):
         "and every pass over the prompt at S rows; every row of this table serves both row counts of this run",
     )
     assert all(line in lines[:load] for line in before), [line for line in before if line not in lines[:load]]
-    entries = {
+    entries = {  # in the table's order; the two rows of the library are rows of native alone
         "draft.pre_fc_norm": "cudnn.NormPairQuantDecode",
         "draft.projection": "cudnn.Fp8ProjectionDecode",
         "draft.norm_quantize": "cudnn.AddNormQuantDecode",
         "draft.attention.prepare": "cudnn.AttentionPrepareDecode",
+        "draft.attention.core": "flashinfer.decode.trtllm_batch_decode_with_kv_cache",
         "draft.gate_quantize": "cudnn.AttentionGateRowQuantDecode",
         "draft.activation_quantize": "cudnn.RowQuantizeFp8Decode",
         "draft.final_norm": "cudnn.AddNormQuantDecode",
         "draft.head.quantize": "cudnn.RowQuantizeFp4Decode",
+        "draft.head": "flashinfer.gemm.mm_fp4",
     }
+    library = ("draft.attention.core", "draft.head")
     table = {line.split()[0]: line for line in lines[:load] if line.split()[:1] and line.split()[0].startswith("draft.")}
     served = [block for block, entry in entries.items() if entry in table[block]]
     on_class, row_scaled = checked and "(cc 10." in device, checked and "(cc 10.0," in device
     wanted = [block for block in entries if on_class and (row_scaled or block not in DRAFTER_KERNEL_BLOCKS)]
+    wanted = [block for block in wanted if stack == "native" or block not in library]
     assert served == wanted, (stack, device, [table[block] for block in entries])
+    # the three blocks without a kernel row for this list: PyTorch's own launches, named as such -- the list of the seeded drafter is
+    # not of the one size the token choice's entry serves
+    assert all("PyTorch" in table[block] and "fallback" not in table[block] for block in ("draft.embedding", "draft.silu_mul", "draft.token_choice"))
     assert "with its drafter, one after the other" in out and out.count("this stack needs about ") == 1, "one memory sentence, the drafter in it"
     # the report, in front of the comparison: the schedule, no rate, the bytes of a step
     against = lines.index(
@@ -2906,30 +2920,31 @@ def _speculative_run(sample, capsys, arguments, stack="fe-cublas"):
         assert judged[2] == f"  blocks            {inside}", judged[2]
         bands = {"draft.attention.prepare": "attention_prepare", "draft.activation_quantize": "bitwise"}
         bands.update({"draft.final_norm": "add_norm_quant", "draft.head.quantize": "row_quantize_fp4"})
+        bands.update({"draft.attention.core": "attention_bf16_weights", "draft.head": "bf16_rounding"})
         bands.update({block: band for block, band in DRAFTER_KERNEL_BLOCKS.items() if block in served})
         for block, band in bands.items():
+            if block not in served:  # a row of the library, on a stack that has none
+                assert not [line for line in lines if line.split()[:1] == [block] and "[band: " in line], block
+                continue
             (line,) = [line for line in lines if line.split()[:1] == [block] and "[band: " in line]
             assert line.endswith(f"[band: {band}]  PASS"), line
             if band == "bitwise":
                 assert " bytes, 0 of them not the reference's  [band: bitwise]" in line, line
             if band == "attention_prepare":  # the pool the kernel wrote is the drafter's own: the rows of the call, and nothing else of it
                 assert "gate rows equal; value rows equal; the rest of the pool untouched" in line, line
+            if band == "attention_bf16_weights":  # the library's kernel over the drafter's own pool: every element inside its bound
+                assert " 0 outside their bound; " in line, line
         # every row-scaled kernel of a pass is compiled and launched once at the load, at the rows of both kinds of pass
         staged = [f"compile and first launch {block} ({rows})" in out for block in DRAFTER_KERNEL_BLOCKS if block in served for rows in ("1 row", "6 rows")]
         assert all(staged), staged
-        last = {
-            4: (
-                "[02] the drafter ran 4 of its 13 blocks on provider kernels (draft.attention.prepare, draft.activation_quantize, draft.final_norm, "
-                "draft.head.quantize: judged against the reference on the line of the drafter's passes), 8 on reference chains (the drafter's table names "
-                "no kernel for them in this run) and 1 on PyTorch's own call (draft.embedding)"
-            ),
-            8: (
-                "[02] the drafter ran 8 of its 13 blocks on provider kernels (draft.pre_fc_norm, draft.projection, draft.norm_quantize, "
-                "draft.attention.prepare, draft.gate_quantize, draft.activation_quantize, draft.final_norm, draft.head.quantize: judged against the "
-                "reference on the line of the drafter's passes), 4 on reference chains (the drafter's table names no kernel for them in this run) and "
-                "1 on PyTorch's own call (draft.embedding)"
-            ),
-        }[count]
+        # the thirteen blocks of a pass: the ones on kernels, the chains -- none where every block with a kernel row is on it -- and three of PyTorch's
+        chains = 10 - count
+        on_chains = f"{chains} on reference chains (the drafter's table names no kernel for them in this run)" if chains else "none on a reference chain"
+        last = (
+            f"[02] the drafter ran {count} of its 13 blocks on provider kernels ({', '.join(served)}: judged against the reference on the line of "
+            f"the drafter's passes), {on_chains} and 3 on PyTorch's own launches, which a recorded step can hold (draft.embedding, draft.silu_mul, "
+            "draft.token_choice)"
+        )
     else:
         assert "the drafter's passes: " not in out
     assert _in_front_of_the_verdict(lines, "[02] ") == last
@@ -3114,6 +3129,124 @@ def test_a_speculative_run_of_80_new_tokens_moves_the_drafters_cache_past_its_fi
     (prepared,) = [line for line in lines if line.split()[:1] == ["draft.attention.prepare"] and "[band: " in line]
     assert prepared.split()[1:3] == ["145", "calls"], "25 passes over the prompt and five a step"
     assert prepared.endswith("gate rows equal; value rows equal; the rest of the pool untouched  [band: attention_prepare]  PASS"), prepared
+
+
+PAST_THE_FIRST_PAGE_ON_NATIVE = [*DRAFT, "--force-tokens", "80"]
+
+
+@pytest.mark.L1
+def test_the_librarys_attention_reads_the_drafters_cache_past_its_first_page():
+    """``--draft-tokens 5 --force-tokens 80`` on the stack ``native``, in a fresh interpreter, where the library is
+    installed.  The attention core of a draft pass is the library's paged decode attention over the drafter's own pool,
+    and the head of a pass its 4-bit multiply on the listed rows.  This run ends at position 110: the later passes read
+    rows of the second page through the drafter's own page table, at both row counts of a pass.  Every call of both
+    blocks is inside its band against the drafter's plan on the reference stack, and the cache and the proposals are
+    the bytes of the passes written out a second time."""
+    _needs_the_library()
+    code, out, written = _fresh_interpreter(PAST_THE_FIRST_PAGE_ON_NATIVE, "[02]")
+    lines = out.splitlines()
+    tagged = [line for line in lines if line.startswith("[02] ")]
+    verdict = tagged[-1] if tagged else "no output"
+    frost_routing.measured(_job_key(PAST_THE_FIRST_PAGE_ON_NATIVE), verdict)
+    if verdict.startswith("[02] SKIP"):
+        assert " FAIL" not in out and "[02] ERROR" not in out, out[-6000:]  # a skip never covers a failed check
+        pytest.skip(verdict)
+    assert code == 0 and written == "" and " FAIL" not in out, out[-6000:]
+    assert verdict == "[02] PASS" or verdict.startswith("[02] RAN native stack (kernels not observed: "), out[-6000:]
+    assert "26 prompt tokens + the kept ones = 110; the session's own run ended there    PASS" in out, "past position 63, the last of the first page"
+    for name in ("drafter cache", "draft proposals"):
+        (line,) = [line for line in lines if line.startswith(f"  {name} ")]
+        assert " 24 of 24 steps" in line and line.endswith("    PASS"), line
+    (core,) = [line for line in lines if line.split()[:1] == ["draft.attention.core"] and "[band: " in line]
+    assert core.split()[1:3] == ["145", "calls"], "25 passes over the prompt and five a step"
+    assert " 0 outside their bound; " in core and core.endswith("[band: attention_bf16_weights]  PASS"), core
+    (head,) = [line for line in lines if line.split()[:1] == ["draft.head"] and "[band: " in line]
+    assert head.split()[1:3] == ["120", "calls"] and head.endswith("[band: bf16_rounding]  PASS"), "five heads a step: a pass over the prompt has none"
+    if verdict == "[02] PASS":  # the kernel check looked: the library's two calls of a pass, each launched once per pass
+        for block, entry in (("draft.attention.core", "flashinfer.decode.trtllm_batch_decode_with_kv_cache"), ("draft.head", "flashinfer.gemm.mm_fp4")):
+            assert any(line.strip().startswith(f"{block}: {entry} [") and "5 launches per step (5 calls x 1 per call)" in line for line in lines), block
+
+
+PERF_DRAFT = [*DRAFT, "--perf", "--perf-steps", "32", "--perf-warmup", "8", "--perf-requests", "2"]
+
+
+def _draft_mode_asserts(out, data, drafted=5):
+    """What a run of the performance mode with draft tokens on the seeded model printed (``out``) and wrote (``data``, its
+    report file): the line before the load, the mode's screen in its reduced-model form with its three checks, and a
+    file of the mode's own schema whose timed and traced requests gave the checked request's tokens."""
+    lines = out.splitlines()
+    tagged = [line for line in lines if line.startswith("[02] ")]
+    unobserved = tagged[-1].startswith("[02] RAN native stack (kernels not observed: ")
+    assert any(line.startswith(f"[02] performance mode with {drafted} draft tokens: one checked request and its checks, ") for line in tagged)
+    screen = lines[lines.index(f"cuDNN Frontend model sample: decode performance report with {drafted} draft tokens") :]
+    screen = screen[: next(index for index, line in enumerate(screen) if line.startswith("[02] "))]
+    assert max(len(line) for line in screen) <= 110, max(screen, key=len)
+    assert screen[1].startswith("record class          orientation, not a number of record: reduced model; ")
+    said = " ".join(line.strip() for line in screen)
+    assert "launched from Python" in said and "no figure of this report is a controlled figure" in said
+    assert "decode rate           not printed for a reduced model: its acceptance is scheduled, not measured" in screen
+    assert not any("tokens/s" in line for line in screen), "a reduced model prints no rate"
+    assert "checks      the checked request, against decode steps of the same tokens and against the reference: PASS" in screen
+    assert "timed requests give the checked request's tokens and kept counts: PASS" in said
+    assert ("kernels, traced steps: NOT OBSERVED (" if unobserved else "kernels, traced steps: PASS") in said
+    assert "plain decode          not run by this mode: --perf without draft tokens reports it, in a run of its own" in screen
+    assert any(line.startswith("report file           report.json ") for line in screen) and not any(line.startswith("text out  ") for line in screen)
+    assert data["schema"] == "model-sample-performance-draft/1" and data["record"]["class"] == "orientation"
+    assert data["record"]["reasons"][0] == "reduced model" and "launched from Python" in data["record"]["reasons"]
+    assert data["record"]["performance_claim_eligible"] is False and data["statistics"]["decode_rate"]["value"] is None
+    protocol = data["protocol"]
+    assert (protocol["draft_tokens"], protocol["new_tokens"], protocol["timed_requests"]) == (drafted, 33, 2)
+    assert (protocol["launch_path"], protocol["acceptance"]) == ("python", "scheduled")
+    made = data["requests"]
+    assert [request["kind"] for request in made] == ["warm-up", "timed", "timed", "traced"]
+    assert {request["ids_sha256"] for request in made[1:]} == {
+        data["checks"]["new_tokens_sha256"]
+    }, "the timed and the traced request: the checked request's ids"
+    assert made[1]["kept"] == made[2]["kept"] == made[3]["kept"] and set(made[1]["kept"]) == set(range(drafted + 1)), "the schedule keeps every count"
+    assert all(entry["definition"] and entry["unit"] for entry in data["statistics"].values()), "a definition and a unit beside every statistic"
+    assert len(data["model"]["drafter_served_by"]) == 13
+
+
+@pytest.mark.L1
+def test_the_performance_mode_with_draft_tokens_of_the_seeded_run_reports_and_writes_its_file(tmp_path):
+    """``--draft-tokens 5 --perf`` on the reduced seeded model and the sample's stack, in a fresh interpreter, where the
+    library the stack calls is installed: the checked request and its checks, a warm-up request, two timed requests of
+    the loop of speculative decoding, the traced request and the kernel check on it.  The run ends in ``[02] PASS`` --
+    or, where the profiler's records cannot be had, in ``RAN native stack (kernels not observed: ...)`` --, prints the
+    mode's report in its reduced-model form (no rate; ``orientation``, with ``reduced model`` and ``launched from
+    Python`` among its reasons) on standard error, leaves standard output empty and writes the report file.  On compute
+    capability 10.0 the file names the rows that served the drafter's attention core and head.  No time of it is held
+    against anything."""
+    import json
+
+    if not torch.cuda.is_available():  # decided here, before a child is started
+        pytest.skip("needs a CUDA GPU")
+    _needs_the_library()
+    report = tmp_path / "report.json"
+    arguments = [*PERF_DRAFT, "--perf-report", str(report)]
+    start = time.perf_counter()
+    code, out, written = _fresh_interpreter(arguments, "[02]")
+    tagged = [line for line in out.splitlines() if line.startswith("[02] ")]
+    verdict = tagged[-1] if tagged else "no output"
+    frost_routing.measured(_job_key(arguments[:-2]), f"{verdict}; {time.perf_counter() - start:.0f} s")
+    if verdict.startswith("[02] SKIP"):
+        assert " FAIL" not in out and "[02] ERROR" not in out, out[-6000:]  # a skip never covers a failed check
+        pytest.skip(verdict)
+    assert code == 0 and " FAIL" not in out, out[-8000:]
+    assert verdict == "[02] PASS" or verdict.startswith("[02] RAN native stack (kernels not observed: "), out[-6000:]
+    assert written == "", f"a seeded run writes nothing to standard output; it holds\n{written[-3000:]}"
+
+    def refuse(constant):
+        raise AssertionError(f"the report file holds {constant}")
+
+    text = report.read_text(encoding="utf-8")
+    data = json.loads(text, parse_constant=refuse)
+    assert str(tmp_path) not in text, "no path in the file"
+    _draft_mode_asserts(out, data)
+    if tuple(torch.cuda.get_device_capability()) == (10, 0):  # the class the library's rows of the drafter serve
+        served = data["model"]["drafter_served_by"]
+        assert (served["draft.attention.core"], served["draft.head"]) == ("flashinfer.decode_attention", "flashinfer.mm_fp4_head"), served
+        assert served["draft.token_choice"] == "torch.argmax+lookup", "the seeded list is smaller than the entry's width"
 
 
 # ---------------------------------------------------------------------- a prompt fed in prompt passes
