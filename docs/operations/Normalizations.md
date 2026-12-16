@@ -347,7 +347,8 @@ Rows are accessed in granules of the largest power-of-two number of elements tha
 bytes of the input; the row strides must be non-negative multiples of the granule, rows of Y must not overlap, the
 address ranges of the outputs must not overlap those of the inputs except [in place](#residual-add--rmsnorm), and X, Y
 and the scale must be aligned to their granule accesses. `INV_VARIANCE` must be a packed FP32 tensor and epsilon a
-pass-by-value FP32 scalar bound at execute. Bias and adaptive scales are not supported. Requesting the note on an
+pass-by-value FP32 scalar bound at execute. Bias and adaptive scales are not supported; a
+[zero-centered scale](#zero-centered-scale) `1 + w` is. Requesting the note on an
 unsupported graph raises `cudnnGraphNotSupportedError` with the engine's reason. To run varying row counts through one
 graph, build it with `is_override_shape_enabled=True` and override the row axes of X, Y and `INV_VARIANCE` at execute. A
 graph whose rows split into heads keeps the head count its declared strides give and varies the tokens, so declare a QK
@@ -415,6 +416,33 @@ h = g.add(a=x, b=residual)  # virtual: the intermediate dtype, FP32
 stored = g.identity(input=h)
 stored.set_output(True).set_data_type(cudnn.data_type.BFLOAT16)
 y, _ = g.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.INFERENCE, input=h, scale=w, bias=None, epsilon=eps)
+y.set_output(True).set_data_type(cudnn.data_type.BFLOAT16)
+g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+g.build()
+g.execute({x: x_buf, residual: r_buf, stored: r_buf, w: w_buf, eps: eps_cpu, y: x_buf}, workspace)
+```
+
+#### Zero-centered scale
+
+The engine also scales by `1 + w`, the zero-centered scale of Gemma models. The scale is the output of `graph.add`,
+computing in FP32, of the weight and a one-element pass-by-value scalar of value 1, in either operand order. Keep it
+virtual and pass it as the RMSNorm scale.
+
+- **Rounding:** the add's output dtype, FP32, BF16 or FP16, is the dtype `1 + w` is rounded to before it scales the
+  row. FP32 rounds `1 + w` once, as `torch` computes `w.float() + 1`.
+- **The scalar:** a `tensor_scalar` of 1 (a `COMPILE_TIME_CONST`, or an FP32 `RUNTIME_PARAM`), or a host FP32 tensor
+  bound at execute. An execute that binds the `RUNTIME_PARAM` or the host tensor must bind 1.
+- **Bits:** Y and `INV_VARIANCE` are those of the same graph with an FP32 scale holding the rounded `1 + w`.
+
+The scale applies to every graph of this section and the following ones: QK-norm views, the residual add in either
+form, the quantizations and a stored copy of Y.
+
+```python
+# h = x + residual in FP32 (stored rounded over the residual), y = rmsnorm(h) * (1 + w), 1 + w in FP32
+one = g.tensor_scalar(1.0, cudnn.scalar_type.RUNTIME_PARAM).set_dim([1, 1]).set_stride([1, 1]).set_data_type(cudnn.data_type.FLOAT)
+gamma = g.add(a=w, b=one)
+gamma.set_data_type(cudnn.data_type.FLOAT)
+y, _ = g.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.INFERENCE, input=h, scale=gamma, bias=None, epsilon=eps)
 y.set_output(True).set_data_type(cudnn.data_type.BFLOAT16)
 g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
 g.build()
@@ -568,6 +596,12 @@ g.build()
 sf_buf = torch.empty(hidden // 128, (rows + 3) // 4 * 4, dtype=torch.float32, device="cuda")  # the padded buffer
 g.execute({x: x_buf, residual: r_buf, stored: r_buf, w: w_buf, eps: eps_cpu, y: y_buf, q: q_buf, sf: sf_buf}, workspace)
 ```
+
+A [Lean model](https://github.com/NVIDIA/cudnn-frontend/blob/develop/test/python/norm/batch_invariant/lean/) proves
+that every placement the kernel admits for a class (cluster size, threads per row, lanes per thread, rows per CTA)
+folds the class's sum of squares in the class order and computes the same block amaxes of a block-scaled output. A
+generated set of classes and placements is checked against the model, and a test keeps that set equal to what the
+Python class and knob space emit. The model proves invariance only, not that the result is correct.
 
 See the [determinism support matrix](https://docs.nvidia.com/cudnn/operations/determinism) and the
 [batch-invariant tests](https://github.com/NVIDIA/cudnn-frontend/blob/develop/test/python/norm/batch_invariant/README.md) for executable graphs.
