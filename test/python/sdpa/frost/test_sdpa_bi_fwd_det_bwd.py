@@ -46,7 +46,7 @@ _BACKEND_DSINK_GAP = "the backend's deterministic backward does not repeat dSink
 def _gap(kind, sink):
     """Why a cell may have no plan. No FROST backward row takes a sink, so a sink runs on the backend alone."""
     if kind == "thd" and _SM in (120, 121):
-        return "packed THD on SM120 / SM121: the FROST THD row declines deterministic mode and the backend has no deterministic THD backward there"
+        return "packed THD on SM120 / SM121: the FROST THD row declines deterministic mode and the backend has no deterministic THD backward there (github.com/NVIDIA/cudnn-frontend/issues/3659)"
     if kind == "thd" and sink and cudnn.backend_version() < 92600:
         return "packed THD with a sink: no FROST backward row takes a sink, and the backend's ragged sink backward needs cuDNN 9.26"
     return None
