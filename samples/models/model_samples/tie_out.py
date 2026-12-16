@@ -1829,6 +1829,28 @@ def _held(pairs, what: str, on_kernels: str) -> Tuple[bool, str]:
     return True, f"{what} differ{first(wrong)} ({distance}{on_kernels})    REPORTED"
 
 
+_CACHE_HALVES = (lambda cache, count: cache.keys(count, torch.bfloat16), lambda cache, count: cache.values(count, torch.bfloat16))
+
+
+def _rows_behind(state, other, layers: Sequence[int], at: int) -> list:
+    """The rows behind a prompt of ``at`` tokens in the attention caches of ``layers``, of one state against another's: pairs for
+    ``_held`` (one side's tensor, the other side's, where).  A feed of the prompt leaves those rows untouched, so the
+    two sides hold the same bytes there whatever served the blocks.  The caches are read position by position, which
+    two layouts (a paged cache against a plain one) allow too: the keys and the values of every position both hold,
+    and what one of them holds past the other's end against the zeros of its own reset state."""
+    both = min([_positions_held(cache) for i in layers for cache in (state.layers[i], other.layers[i])], default=0)
+    pairs = [
+        (half(state.layers[i], both)[:, :, at:], half(other.layers[i], both)[:, :, at:], f"layer {i} (a row behind the prompt)")
+        for i in layers
+        for half in _CACHE_HALVES
+    ]
+    for i, cache in ((i, cache) for i in layers for cache in (state.layers[i], other.layers[i]) if _positions_held(cache) > both):
+        for half in _CACHE_HALVES:
+            past = half(cache, _positions_held(cache))[:, :, both:].clone()
+            pairs.append((past, torch.zeros_like(past), f"layer {i} (a row behind the prompt, past the end of the other cache)"))
+    return pairs
+
+
 def _left_lines(session: Session, state, other, on_kernels: str) -> Tuple[bool, List[str]]:
     """What a prompt leaves on the state of ``session`` against what the same prompt, fed another way, leaves on ``other``: the
     lines **recurrent state**, **history**, **attention cache** and **last rows** of a comparison of two feeds, each
@@ -1853,18 +1875,11 @@ def _left_lines(session: Session, state, other, on_kernels: str) -> Tuple[bool, 
     # caches of two layouts (a paged one against a plain one) have no bytes to compare whole: every position both hold is read position
     # by position, and what one of them holds past the other's end is held to the zeros of its own reset state
     two = [i for i in caches if type(state.layers[i]) is not type(other.layers[i])]
-    both = min([_positions_held(cache) for i in two for cache in (state.layers[i], other.layers[i])], default=0)
-    halves = (lambda c, count: c.keys(count, torch.bfloat16), lambda c, count: c.values(count, torch.bfloat16))
-    read = [(i, half(state.layers[i], both if i in two else at), half(other.layers[i], both if i in two else at)) for i in caches for half in halves]
-    pairs = [(a[:, :, :at], b[:, :, :at], f"layer {i}") for i, a, b in read]
+    pairs = [(half(state.layers[i], at), half(other.layers[i], at), f"layer {i}") for i in caches for half in _CACHE_HALVES]
     pairs += [
         (a, b, f"layer {i} (a row behind the prompt)") for i in caches if i not in two for a, b in zip(state.layers[i].tensors(), other.layers[i].tensors())
     ]
-    pairs += [(a[:, :, at:], b[:, :, at:], f"layer {i} (a row behind the prompt)") for i, a, b in read if i in two]
-    for i, cache in ((i, cache) for i in two for cache in (state.layers[i], other.layers[i]) if _positions_held(cache) > both):
-        for half in halves:
-            past = half(cache, _positions_held(cache))[:, :, both:].clone()
-            pairs.append((past, torch.zeros_like(past), f"layer {i} (a row behind the prompt, past the end of the other cache)"))
+    pairs += _rows_behind(state, other, two, at)
     cache_ok, text = _held(
         pairs, f"the rows of positions 0 to {at - 1} of {len(caches)} attention layer{'s' if len(caches) != 1 else ''}, and every row behind them,", on_kernels
     )
@@ -1940,7 +1955,8 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
       declares no band), with the count of equal ids, and the distance of the recurrent states -- the rms of the
       difference over the rms of the decode steps' state at the worst layer -- which is printed and never gated:
       no band is declared for it, and the line says that the state a kernel row leaves is judged in the band of
-      its block.
+      its block.  The rows behind the prompt of every attention cache are gated byte for byte against the decode
+      steps': this feed leaves them untouched too, whatever serves its blocks, and a write there fails the line.
     * **kernels, a pass** -- with ``kernels``: one pass traced on its own (:func:`pass_kernel_check`).  A failure
       fails the checks; ``Checks.kernels`` and ``Checks.unobserved`` say what was observed."""
     if session.prefill_route != PROMPT_PASS or decode.prefill_route == PROMPT_PASS:
@@ -2043,13 +2059,18 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
             tokens_ok, tokens_text = token_check(logits, ref_logits, ids, ref_ids, None if band_units is None else float(band_units))
             far = max((rms_ratio(state.layers[i].state[slots], other.layers[i].state[slots]), i) for i in recurrent) if recurrent else (0.0, -1)
             finite = all(bool(torch.isfinite(state.layers[i].state).all()) for i in recurrent)
-            handed_ok = tokens_ok and finite
+            # the rows behind the prompt of every attention cache: this feed leaves them untouched too, so they are the decode steps' bytes
+            caches = [i for i in range(len(session.model.geometry.layer_kinds)) if i not in recurrent]
+            written = [where for a, b, where in _rows_behind(state, other, caches, state.position) if a.shape != b.shape or not bytes_equal(a, b)]
+            handed_ok = tokens_ok and finite and not written
             verdict = "REPORTED" if band_units is None and handed_ok else _verdict(handed_ok)
             text = (
                 f"the same prompt as the run feeds it, the kernel rows' own results going on, against the decode steps: the ids behind "
                 f"{int((ids == ref_ids).all(dim=-1).sum())} of {len(parts)} parts equal; {tokens_text}; recurrent states: rms ratio {far[0]:.2e} at the worst "
                 f"layer ({far[1]}), printed and not gated: no band is declared for it (the state a kernel row leaves is judged in the band of its block, above)"
                 + ("" if finite else "; NON-FINITE STATE")
+                + "; attention caches: "
+                + (f"WRITTEN behind the prompt at {written[0]}" if written else "every row behind the prompt byte-identical to the decode steps'")
             )
         else:  # another prompt than the held pass fed: nothing to compare row by row
             handed_ok, verdict = False, "FAIL"

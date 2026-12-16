@@ -728,6 +728,42 @@ def test_the_hand_over_line_is_the_pass_as_the_run_makes_it():
     assert (verdicts["blocks of a pass"], verdicts["hand-over"]) == ("FAIL", "FAIL"), handed
 
 
+def test_a_row_written_behind_the_prompt_when_the_run_feeds_it_fails_the_hand_over_line(monkeypatch):
+    """The hand-over line holds the attention caches behind the prompt too.  The held pass and the feed of the hand-over line
+    are two feeds of one prompt, and the seven lines read the first alone.  A pass that writes a key and a value row
+    behind the prompt only when the run feeds it -- no hook on the session -- passes the seven lines and ``blocks of a
+    pass`` and fails ``hand-over``, which names the layer, and the checks: at the first position behind the prompt
+    and at the last one the cache holds.  Without the write the line says that every row behind the prompt is the
+    decode steps'."""
+    from model_samples import tie_out
+    from model_samples.qwen_dense import QwenDense
+
+    prompt_pass = QwenDense.prompt_pass
+
+    def writes_at(position):
+        def wrong(self, call, weights, state, ids, tokens):
+            out = prompt_pass(self, call, weights, state, ids, tokens)
+            if passes.pass_tap is None:  # the feed of the hand-over line: the prompt as the run feeds it
+                row = torch.full((2, 2, 8), 0.5, dtype=torch.bfloat16)  # one key row and one value row of every sequence
+                passes.state.layers[1].write(position, row, row)
+            return out
+
+        return wrong
+
+    with _the_operation_is(_recurrence()):
+        decode, passes = _pair(2, 80)
+        prompts = _prompts(2, 70)
+        for position in (70, 79):
+            monkeypatch.setattr(QwenDense, "prompt_pass", writes_at(position))
+            made = tie_out.prompt_checks(passes, decode, prompts)
+            monkeypatch.setattr(QwenDense, "prompt_pass", prompt_pass)
+            assert not made.ok and [name for name, verdict in _verdicts(made).items() if verdict == "FAIL"] == ["hand-over"], (position, made.text())
+            assert "; attention caches: WRITTEN behind the prompt at layer 1 (a row behind the prompt)" in _line(made, "hand-over"), (position, made.text())
+        clean = tie_out.prompt_checks(passes, decode, prompts)
+        assert clean.ok and set(_verdicts(clean).values()) == {"PASS"}, clean.text()
+        assert _line(clean, "hand-over").endswith("; attention caches: every row behind the prompt byte-identical to the decode steps'    PASS"), clean.text()
+
+
 def test_the_checks_of_a_run_judge_the_row_in_the_passes_they_feed_again():
     """``tie_out.run_checks`` on a run whose passes run the row: the passes it feeds again run under the hook with the
     row's own result going on, and the row is judged at every call, on ``blocks`` lines of the passes behind those
