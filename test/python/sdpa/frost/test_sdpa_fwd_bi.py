@@ -1559,6 +1559,55 @@ def test_d256_lookahead_chunk_split_needs_two_chunks(s_kv):
 
 
 @pytest.mark.L0
+@pytest.mark.skipif(256 not in NVFP4_KV_DIMS, reason="the D256 lookahead pair's chunk split: SM100 / SM103")
+@pytest.mark.parametrize(
+    "kv, batch, s_kv, admitted",
+    [
+        # 64 chunks per row: the one-chunk split fits gridDim.z at batch 1023 (65472), not at 1024 (65536).
+        ("bf16", 1023, 32768, {1}),
+        ("bf16", 1024, 32768, set()),
+        # 2048 chunks per row: the one-chunk split would put 65536 on gridDim.z; the walk puts 32 x ceil(2048 / walk).
+        ("nvfp4", 32, 1 << 20, {2}),
+    ],
+)
+def test_d256_lookahead_split_admission_reads_its_launch_grid(kv, batch, s_kv, admitted):
+    """Admission judges each KV_CHUNK_SPLIT mode on the lookahead pair by the gridDim.z its SCHED_POLICY=NATURAL launch
+    puts there: batch x chunks for the one-chunk split, batch x ceil(chunks / walk) for the walk. A declined mode inside
+    its domain names the grid, and the heuristics offer exactly the admitted modes. Declarations only: nothing is allocated or built."""
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS, SdpaFwdKnobs, mismatch
+    from cudnn.sdpa.fwd.kernels.sm100.d256_f16_lookahead import batch_invariant as lookahead
+
+    d, h, bf16 = 256, 1, cudnn.data_type.BFLOAT16
+    g, kw = _graph(torch.bfloat16), {}
+    q = g.tensor(dim=[batch, h, 1, d], stride=[h * d, d, h * d, 1], data_type=bf16)
+    kv_type = cudnn.data_type.FP4_E2M1 if kv == "nvfp4" else bf16
+    k, v = (g.tensor(dim=[batch, h, s_kv, d], stride=[h * s_kv * d, s_kv * d, d, 1], data_type=kv_type) for _ in range(2))
+    if kv == "nvfp4":
+        sf = dict(dim=[batch, h, s_kv, d // 16], stride=[h * s_kv * d // 16, s_kv * d // 16, d // 16, 1], data_type=cudnn.data_type.FP8_E4M3)
+        kw.update(_descales(g, {}, _DESCALE), block_descale_k=g.tensor(**sf), block_descale_v=g.tensor(**sf))
+    o, st = g.sdpa(q=q, k=k, v=v, generate_stats=True, attn_scale=d**-0.5, **kw)
+    o.set_output(True).set_dim([batch, h, 1, d]).set_stride([h * d, d, h * d, 1])
+    st.set_output(True).set_dim([batch, h, 1, 1]).set_stride([h, 1, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
+    g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    g.validate()
+    g.build_operation_graph()
+    facts = g._facts_for(ga.analyze)
+    caps = next(sp for sp in ENGINE_SPECS if sp.name == LOOKAHEAD).capabilities
+    why = {mode: mismatch(caps, facts, SdpaFwdKnobs(kv_chunk_split=mode)) for mode in (1, 2)}
+    assert {mode for mode, reason in why.items() if reason is None} == admitted, why
+    for mode in {1, 2} - admitted:
+        if mode == 1 or lookahead.walk_domain(facts, False):
+            assert "gridDim" in why[mode], why
+    g.create_execution_plans([cudnn.heur_mode.A])
+    offered = set()
+    for p in range(len(g.plans)):
+        if g.get_plan_name_at_index(p).startswith(LOOKAHEAD):
+            offered.add(g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0))
+    assert offered - {0} == admitted, offered
+
+
+@pytest.mark.L0
 @pytest.mark.skipif(_SM != 90, reason="the whole-group pack belongs to the SM90 three-WG body")
 @pytest.mark.parametrize("h_q", [10, 12], ids=["g5", "g6"])
 def test_whole_group_pack_matches_the_fused_rows(h_q, monkeypatch):
