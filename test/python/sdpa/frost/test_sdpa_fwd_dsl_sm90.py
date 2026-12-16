@@ -898,6 +898,7 @@ def test_sm90_sequence_lengths_share_one_compiled_artifact(monkeypatch, tmp_path
     from cudnn.sdpa.fwd.kernels.sm90 import prepared_host
 
     monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE", str(tmp_path))
+    monkeypatch.setenv("CUDNN_FRONTEND_DISABLE_COMPILED_CACHE", "0")
     monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "0")
     compiled_cache.clear_memo()
     keys = []
