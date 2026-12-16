@@ -3557,6 +3557,44 @@ def test_a_replayed_verify_step_holds_the_count_it_is_told_to_the_pair_the_sessi
         assert session.state.position == 6 and verify.replays == replays
 
 
+def test_an_edit_of_the_pair_a_caller_was_returned_moves_neither_the_count_nor_the_history(monkeypatch):
+    """``Session.read`` returns its caller a list of its own.  The count ``Session.accept`` holds behind a replayed
+    verify step, and the pairs the checks read (``pairs_read``), are of what the device wrote: a caller that edits the
+    list it was returned -- here so that the greedy rule on the edited window gives another count than the replay
+    kept -- is still refused that other count, the history holds the pair as it was read, and the count of the replay
+    closes the step at the position the device stands at."""
+    from model_samples import sampling
+
+    with _recording(monkeypatch, capacity=24, draft_tokens=2, drafter=True) as (session, graphs):
+        verify, _ = graphs.built
+        session.read(session.prefill([_prompts_of(4)]))
+        pair = session.speculate()
+        ((window, greedy),) = pair.tolist()  # the pair as the device wrote it, read by the test itself
+        kept = sampling.accepted(window, greedy)
+        returned = session.read(pair)
+        assert returned == [[window, greedy]] and verify.replays == 1
+
+        def edit(pairs):  # one drafted token more equals its greedy id -- or, where the replay kept both, the first one no longer does
+            if kept < 2:
+                pairs[0][0][kept + 1] = pairs[0][1][kept]
+            else:
+                pairs[0][0][1] = pairs[0][1][0] + 1
+
+        edit(returned)
+        edited = sampling.accepted(*returned[0])
+        assert edited != kept, "the edited list gives another count by the greedy rule"
+        refused = f"which kept {kept} drafted token{'' if kept == 1 else 's'} by the greedy rule and moved on by that count; got accept={edited}"
+        with pytest.raises(ValueError, match=refused):
+            session.accept(edited)
+        assert session.state.position == 4 and session.record.accepted == [None], "nothing was written, the step is still open"
+        assert session.pairs_read == [[[window, greedy]]], "the history the checks read holds the pair as the device wrote it"
+        edit(session.pairs_read[0])  # the history is a list of its own too: the count is formed from neither
+        with pytest.raises(ValueError, match=refused):
+            session.accept(edited)
+        session.accept(kept)
+        assert session.state.position == 5 + kept == session.recorded.cursor.position and session.record.accepted == [kept]
+
+
 def test_a_run_whose_verify_steps_were_replays_says_what_it_recorded_and_what_it_did_not(monkeypatch):
     """What a session with a drafter that replays its verify step prints: the ONE line behind the load -- what each of
     its two recorded sequences holds, and what stays launched from Python with its count of block calls --; the

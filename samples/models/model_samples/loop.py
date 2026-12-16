@@ -1991,11 +1991,13 @@ class Session:
 
     def read(self, ids: torch.Tensor) -> List[int]:
         """The one host read of a step: the chosen ids, 4 bytes per sequence -- or the pair of a step of speculative decoding
-        (``speculate``), 8 bytes per token of a sequence."""
+        (``speculate``), 8 bytes per token of a sequence.  The list is the caller's own: of the pair of a replayed step
+        the session keeps two copies, one for the count ``accept`` holds and one for the checks, so an edit of what is
+        returned moves neither."""
         tokens = ids.tolist()
         if self._replayed_open and self.state is not None and ids is self.state.pair:  # the pair of a replayed step: kept for ``accept``
-            self._pair_read = tokens
-            self.pairs_read.append(tokens)
+            self._pair_read = [[list(row) for row in sequence] for sequence in tokens]
+            self.pairs_read.append([[list(row) for row in sequence] for sequence in tokens])
         if not self._report.clock.ids and not self._report.clock.launch:
             self._report.prefill_seconds = now() - self._prefill_start
         else:
