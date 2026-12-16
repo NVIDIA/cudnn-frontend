@@ -350,6 +350,27 @@ def test_target_requirement_reads_the_dsl_only_for_sm107(monkeypatch):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("failing", ["cutedsl_arch_requirement_error", "cutedsl_compiler_requirement_error"])
+def test_target_requirement_answers_when_the_dsl_cannot_be_imported(monkeypatch, failing):
+    import cudnn._causal_conv1d_arch as arch
+    import cudnn.frost.buffers as buffers
+
+    def dsl_import(compute_capability):
+        raise ModuleNotFoundError("No module named 'cutlass'")
+
+    monkeypatch.setattr(buffers, "cutedsl_arch_requirement_error", lambda compute_capability: None)
+    monkeypatch.setattr(buffers, "cutedsl_compiler_requirement_error", lambda compute_capability: None)
+    monkeypatch.setattr(buffers, failing, dsl_import)
+
+    reason = arch.cutedsl_target_requirement_error((10, 7))
+    assert reason is not None
+    assert "SM107 requires an importable CuTe DSL" in reason
+    assert "No module named 'cutlass'" in reason
+    # Every other target still asks nothing of the DSL.
+    assert arch.cutedsl_target_requirement_error((10, 3)) is None
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("capability", [(7, 5), (10, 1), (11, 1)])
 def test_support_rejects_unlisted_arch(monkeypatch, capability):
     _, api_class, _ = _load_private_backend()

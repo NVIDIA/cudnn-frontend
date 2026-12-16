@@ -609,6 +609,96 @@ def test_generic_route_keeps_every_other_backend_error(monkeypatch, message):
     assert module._get_causal_conv1d_last_route() is None
 
 
+class _OnDevice(torch.Tensor):
+    """A host tensor that reports a device placement, so the real route check reaches its target gate without a GPU."""
+
+    is_cuda = True
+
+
+def _native_layout_operands():
+    x = torch.randn(1, 5, 8, dtype=torch.bfloat16).as_subclass(_OnDevice).transpose(1, 2)
+    weight = torch.randn(8, 4, dtype=torch.bfloat16).as_subclass(_OnDevice)
+    return x, weight
+
+
+def _device_with_dsl(monkeypatch, module, capability, target_error):
+    """A device of this capability beside a DSL at the version floor; only the target requirement is scripted."""
+
+    import cudnn._causal_conv1d_arch as arch
+    import cudnn.frost.buffers as buffers
+
+    asked = []
+
+    def requirement(compute_capability):
+        asked.append(compute_capability)
+        return target_error
+
+    floor = ".".join(str(part) for part in buffers.CUTEDSL_MIN_VERSION)
+    monkeypatch.setattr(buffers, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", floor)))
+    monkeypatch.setattr(module.torch.cuda, "get_device_capability", lambda device=None: capability)
+    monkeypatch.setattr(arch, "cutedsl_target_requirement_error", requirement)
+    return asked
+
+
+def test_route_check_takes_sm107_only_with_a_dsl_for_its_target(monkeypatch):
+    module = _ops_module()
+    x, weight = _native_layout_operands()
+
+    asked = _device_with_dsl(monkeypatch, module, (10, 7), None)
+    assert module._can_route_causal_conv1d_bulk(x, weight, None, None, "silu") is True
+    assert asked == [(10, 7)]
+
+    asked = _device_with_dsl(monkeypatch, module, (10, 7), "an older compiler")
+    assert module._can_route_causal_conv1d_bulk(x, weight, None, None, "silu") is False
+    assert asked == [(10, 7)]
+
+    # An unlisted target is refused before the DSL is asked about it.
+    asked = _device_with_dsl(monkeypatch, module, (10, 1), None)
+    assert module._can_route_causal_conv1d_bulk(x, weight, None, None, "silu") is False
+    assert asked == []
+
+
+def test_sm107_with_a_dsl_for_its_target_takes_the_native_route(monkeypatch):
+    module = _ops_module()
+    x, weight = _native_layout_operands()
+    _device_with_dsl(monkeypatch, module, (10, 7), None)
+
+    def generic(*args):
+        raise AssertionError("the generic route must not run")
+
+    monkeypatch.setattr(module, "_run_causal_conv1d_bulk_backend", lambda x_btd, native_weight, bias, cu_seqlens: torch.empty_like(x_btd))
+    monkeypatch.setattr(module.torch.ops.cudnn, "causal_conv1d_fwd_primitive", generic)
+
+    output = module.causal_conv1d(x, weight, activation="silu")
+    assert output.shape == x.shape
+    assert module._get_causal_conv1d_last_route() == "native-inference"
+
+
+def test_sm107_without_a_dsl_for_its_target_leaves_the_native_route(monkeypatch):
+    module = _ops_module()
+    x, weight = _native_layout_operands()
+    expected = torch.empty_like(x)
+    _device_with_dsl(monkeypatch, module, (10, 7), "an older compiler")
+
+    def native(*args, **kwargs):
+        raise AssertionError("the native route must not run")
+
+    monkeypatch.setattr(module, "_run_causal_conv1d_bulk_backend", native)
+    monkeypatch.setattr(module.torch.ops.cudnn, "causal_conv1d_fwd_primitive", lambda *args: expected)
+
+    # A plain call uses the library primitive.
+    assert module.causal_conv1d(x, weight, activation="silu") is expected
+    assert module._get_causal_conv1d_last_route() == "generic-cudnn"
+
+    # A stateful or packed call has no other route: it declines.
+    with pytest.raises(NotImplementedError, match="cannot execute this stateful causal_conv1d call"):
+        module.causal_conv1d(x, weight, activation="silu", return_final_states=True)
+    assert module._get_causal_conv1d_last_route() is None
+    with pytest.raises(NotImplementedError, match="cannot execute this cu_seqlens-packed causal_conv1d call"):
+        module.causal_conv1d(x, weight, activation="silu", cu_seqlens=torch.tensor([0, 2, 5], dtype=torch.int32))
+    assert module._get_causal_conv1d_last_route() is None
+
+
 def test_mixed_fp32_weight_declines_explicitly_when_native_layout_is_unavailable(
     monkeypatch,
 ):

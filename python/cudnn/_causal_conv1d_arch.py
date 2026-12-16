@@ -49,13 +49,21 @@ def cutedsl_target_requirement_error(compute_capability: tuple[int, int]) -> Opt
     version floor can lack either, and the failure would otherwise surface
     inside kernel compilation. Every other admitted target keeps its existing
     requirements, and nothing is imported for it.
+
+    Reading the target imports the DSL. A DSL that cannot be imported compiles
+    no target, so that is a reason as well: callers decline or fall back on it
+    exactly as for a DSL without the target, instead of receiving the
+    ``ImportError``.
     """
 
     if tuple(compute_capability) != (10, 7):
         return None
     from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_compiler_requirement_error
 
-    return cutedsl_arch_requirement_error(tuple(compute_capability)) or cutedsl_compiler_requirement_error(tuple(compute_capability))
+    try:
+        return cutedsl_arch_requirement_error(tuple(compute_capability)) or cutedsl_compiler_requirement_error(tuple(compute_capability))
+    except ImportError as error:
+        return f"SM107 requires an importable CuTe DSL to compile for its target; the import failed: {error}"
 
 
 def uses_vec8_schedule(compute_capability: tuple[int, int], n_channels: int) -> bool:
