@@ -2058,8 +2058,8 @@ def test_the_line_before_the_load_of_a_speculative_run_states_a_rule_and_counts(
 
 def test_the_flags_of_a_run_with_draft_tokens_say_what_they_apply_to(tmp_path, monkeypatch, capsys):
     """The flags of a run with draft tokens (``--draft-tokens 5`` here): its defaults, what each applies to and every refusal
-    by its sentence -- a draft vocabulary without a checkpoint, a block of the drafter in ``--provider``, ``--dump-census``,
-    each the usage error; ``--sequences`` other than 1, a list included, one ``ERROR`` line in the session's own sentence,
+    by its sentence -- a draft vocabulary without a checkpoint, ``--dump-census``, each the usage error (a block of the
+    drafter in ``--provider`` is none: it selects a row of the drafter's plan); ``--sequences`` other than 1, a list included, one ``ERROR`` line in the session's own sentence,
     before the plan.  And what selects such a run: a client's object alone does; a draft vocabulary alone is the usage error
     of a plain run, under the program's name."""
     import serving_options
@@ -2075,12 +2075,10 @@ def test_the_flags_of_a_run_with_draft_tokens_say_what_they_apply_to(tmp_path, m
     config = '{"method": "mtp", "num_speculative_tokens": 3, "use_local_argmax_reduction": true}'
     real = sample._arguments(["--model", "d", "--draft-vocab", "ids.json", "--speculative-config", config, "--max-tokens", "8", "--stack", "native"])
     assert (real.draft_vocab, real.speculative_config, real.max_new_tokens, real.force_tokens, real.stack) == ("ids.json", config, 8, None, "native")
+    chosen = sample._arguments(_draft(["--provider", "draft.projection=torch_ref.linear"]))
+    assert chosen.provider == ["draft.projection=torch_ref.linear"], "a row of the drafter is selected like a row of the model: the plan holds it"
     for wrong, sentence in (
         (["--draft-vocab", "ids.json"], "--draft-vocab needs --model: the seeded run draws its draft vocabulary from the seed"),
-        (
-            ["--provider", "draft.head=torch_ref.linear"],
-            "--provider selects a row of a block of the model; the row of a block of the drafter follows the stack and the GPU, as its table has them",
-        ),
         (
             ["--dump-census", "census.json"],
             "--dump-census: not with draft tokens; a plain run writes the launch records of a decode step",
@@ -2108,9 +2106,10 @@ def test_the_flags_of_a_run_with_draft_tokens_say_what_they_apply_to(tmp_path, m
         "with --model, required: a JSON list of the token ids the drafter proposes from",
         "With draft tokens accepted at 1 only: such a run serves one request",
         "it selects the rows of the drafter's own table: on native and fe-entries a block of a draft pass that has a kernel of cuDNN Frontend "
-        "runs on it where the GPU has its row, every other block of the drafter is a reference chain, and the printed table says which.",
+        "runs on it where the GPU has its row and the row serves the row counts of the run, every other block of the drafter is a reference "
+        "chain, and the printed table says which.",
         "speculative decoding with the checkpoint's drafter: one request, one sequence.",
-        "the row of a block of the drafter follows the stack and the GPU alone",
+        "or of a block of the drafter (draft.<block>), in its passes",
         "The generated text goes to standard output; every other line of a run goes to standard error.",
         "samples/models/qwen_dense/README.md",
     ):
@@ -2252,7 +2251,6 @@ def test_a_flag_of_one_kind_of_run_beside_the_other_is_a_usage_error_by_its_sent
 
 CENSUS_NOT_HERE = "--dump-census: not with draft tokens; a plain run writes the launch records of a decode step"
 NOT_RECORDED = "--no-capture: not with draft tokens; every step of such a run is launched from Python, and the run says so"
-DRAFTER_ROW = "--provider selects a row of a block of the model; the row of a block of the drafter follows the stack and the GPU, as its table has them"
 NO_KERNEL = "--check-kernels is for a provider stack; --stack reference checks no kernel"
 SEEDED_LIST = "--draft-vocab needs --model: the seeded run draws its draft vocabulary from the seed"
 
@@ -2260,13 +2258,14 @@ SEEDED_LIST = "--draft-vocab needs --model: the seeded run draws its draft vocab
 @pytest.mark.parametrize(
     "arguments, sentence",
     [
-        # a run with draft tokens: its count, the performance mode, a step that is not recorded, the launch records, a row of the
-        # drafter, the kernel check on the reference stack, a draft vocabulary without a checkpoint -- then what both kinds refuse
+        # a run with draft tokens: its count, the performance mode, a step that is not recorded, the launch records, the kernel check
+        # on the reference stack (a row of the drafter in --provider is no refusal: the next one speaks), a draft vocabulary without a
+        # checkpoint -- then what both kinds refuse
         (["--draft-tokens", "0", "--perf"], FROM_ONE),
         (["--draft-tokens", "5", "--perf", "--no-capture"], f"--perf: {NOT_TIMED}"),
         (["--draft-tokens", "5", "--no-capture", "--dump-census", "census.json"], NOT_RECORDED),
         (["--draft-tokens", "5", "--dump-census", "census.json", "--provider", "draft.head=torch_ref.linear"], CENSUS_NOT_HERE),
-        (["--draft-tokens", "5", "--provider", "draft.head=torch_ref.linear", "--check-kernels", "--stack", "reference"], DRAFTER_ROW),
+        (["--draft-tokens", "5", "--provider", "draft.head=torch_ref.linear", "--check-kernels", "--stack", "reference"], NO_KERNEL),
         (["--draft-tokens", "5", "--check-kernels", "--stack", "reference", "--draft-vocab", "ids.json"], NO_KERNEL),
         (["--draft-tokens", "5", "--draft-vocab", "ids.json", "--prompt", "hi"], SEEDED_LIST),
         (["--draft-tokens", "5", "--prompt", "hi", "--no-stream"], "--prompt and --messages need --model: the seeded model has no language"),

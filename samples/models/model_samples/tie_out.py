@@ -79,7 +79,10 @@ arithmetic of a block, which both runs share.
 
 Bands: ``bf16_rounding`` / ``bf16_unit`` = every element finite and within one bf16 unit of the reference, the unit taken at
 the larger magnitude and not below 2**-8 of the tensor's largest value (a multiply that rounds its unscaled sum to bf16 and the
-scaled result again differs from the once-rounded reference by one unit on a share of its elements); ``gdn_step`` = see below;
+scaled result again differs from the once-rounded reference by one unit on a share of its elements); ``bf16_rounding_row`` =
+the same, row by row of the step -- the unit not below 2**-8 of the ROW's largest value: the band of a multiply whose operand
+carries a scale per row, so that every row is judged as a call of its own and a row far below another one of its call is not
+judged by that one's size; ``gdn_step`` = see below;
 ``gate_fp8`` = see below; ``add_norm_quant`` = see below; ``swiglu_fp4`` = see below; ``attention_prepare`` = see below;
 ``row_quantize_fp4`` = see below; ``same`` = the provider is the reference chain, nothing to compare.
 ``attention_bf16_weights`` = see below: the bound of a stated model, for a library kernel that documents no contract.
@@ -283,6 +286,7 @@ BANDS = {
     "same": "the provider is the reference chain",
     "bitwise": "byte-identical",
     "bf16_rounding": "finite and within one bf16 rounding",
+    "bf16_rounding_row": "finite and within one bf16 rounding, row by row: the unit not below 2**-8 of the largest value of the element's own row",
     "bf16_unit": "finite and within one bf16 unit",
     "gdn_step": (
         f"8-bit bytes: more than {GDN_EQUAL_BYTES:.1%} equal over the run and more than {GDN_CELL_BYTES:.0%} in every cell (layer, sequence, value head); "
@@ -299,6 +303,18 @@ BANDS = {
         f"the normalised value, the nearest one wherever that value is more than {NORM_MARGIN_ULP32:g} fp32 units from their midpoint; 8-bit codes those of "
         "the normed rows the kernel wrote, or of one of the two bf16 values where it wrote codes alone; 4-bit block scales those of a block maximum the "
         "two values admit, 4-bit codes inside the bracket of the kernel's two approximate reciprocals under its own block scale; every value finite"
+    ),
+    "norm_row_fp8": (
+        "against the norm at the kernel's rounding points (the fp64 normalised value and the two bf16 values around it): the residual stream byte for "
+        "byte; every row's scale that of the per-row rule on a row maximum the two values admit; under the kernel's own scale every 8-bit code the code "
+        f"of one of the two values, the nearest one wherever the normalised value is more than {NORM_MARGIN_ULP32:g} fp32 units from their midpoint; "
+        "every code and scale finite"
+    ),
+    "gate_row_fp8": (
+        "against the gate at the kernel's rounding points (attn x sigmoid(gate) in fp64 and the two bf16 values around it): every row's scale that of "
+        "the per-row rule on a row maximum the two values admit; under the kernel's own scale every 8-bit code the code of one of the two values, the "
+        "nearest one wherever the gated value is more than 2 (|gate| + 5) fp32 units from their midpoint (the entry's contract; exactly the zero of "
+        "attn's sign from a gate of -89 down); every code and scale finite"
     ),
     "row_quantize_fp4": (
         "against the quantisation at the kernel's rounding points: every block-scale byte that of e4m3(global x (largest x fp32(1/6))) for the largest "
@@ -353,10 +369,13 @@ def bytes_equal(a, b) -> bool:
     )
 
 
-def bf16_units(out: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
-    """``|out - ref|`` in bf16 units at the larger magnitude of the two (not below 2**-8 of the reference's largest value)."""
+def bf16_units(out: torch.Tensor, ref: torch.Tensor, by_row: bool = False) -> torch.Tensor:
+    """``|out - ref|`` in bf16 units at the larger magnitude of the two (not below 2**-8 of the reference's largest value).
+    ``by_row``: that floor is taken per row of the leading dimension, from the row's own largest value -- every row is
+    judged as a call of its own (the band ``bf16_rounding_row``)."""
     a, r = out.float(), ref.float()
-    floor = (r.abs().amax() * 2.0**-8).clamp_min(torch.finfo(torch.float32).tiny)
+    largest = r.abs().flatten(1).amax(dim=1).reshape(-1, *([1] * (r.dim() - 1))) if by_row and r.dim() > 1 else r.abs().amax()
+    floor = (largest * 2.0**-8).clamp_min(torch.finfo(torch.float32).tiny)
     exponent = torch.frexp(torch.maximum(torch.maximum(a.abs(), r.abs()), floor)).exponent
     return (a - r).abs() / torch.pow(2.0, exponent.float() - 8)  # not torch.exp2: that one is compiled at first use on the GPU
 
@@ -409,7 +428,9 @@ class BlockStats:
     off_nearest: int = 0  # gate_fp8, add_norm_quant: bytes off the nearest value's code although the judged value is beyond the margin
     other_value: int = 0  # add_norm_quant: normed elements that are the other bf16 value around the normalised value (inside the margin)
     not_of_out: int = 0  # add_norm_quant: 8-bit codes that are not those of the normed rows the same call wrote
-    blocks: int = 0  # swiglu_fp4: block scales judged, and those of them that are the byte of the fp64 chain; row_quantize_fp4: of the twin
+    #: swiglu_fp4: block scales judged, and those of them that are the byte of the fp64 chain; row_quantize_fp4: of the twin; norm_row_fp8,
+    #: gate_row_fp8: row scales judged, and those of them that are the scale of the nearest values
+    blocks: int = 0
     blocks_equal: int = 0
     second_codes: int = 0  # row_quantize_fp4: codes that are the second code of their bracket and not its first
     worst_share: float = 0.0  # swiglu_fp4: the largest distance of a code's value from the fp64 value, as a share of its bound
@@ -455,6 +476,13 @@ class BlockStats:
                 f"bf16 value around the normalised value; {self.total_bytes:,} codes and block scales, {loose:,} of them not those of the nearest value; "
                 f"{self.not_of_out:,} 8-bit codes not those of the normed rows of their call; {self.off_nearest:,} off the nearest value more than "
                 f"{NORM_MARGIN_ULP32:g} fp32 units from the midpoint; {self.outside:,} outside{loud}"
+            )
+        if self.band in ROW_SCALED_BANDS:
+            stream = "" if self.state_equal else "residual stream DIFFERS; "
+            return (
+                f"{stream}{self.blocks:,} row scales, {self.blocks - self.blocks_equal:,} of them not that of the nearest values; {self.total_bytes:,} codes, "
+                f"{self.total_bytes - self.equal_bytes:,} of them not those of the nearest value; {self.off_nearest:,} off the nearest value beyond the margin; "
+                f"{self.outside:,} outside{loud}"
             )
         if self.band == "row_quantize_fp4":
             return (
@@ -505,6 +533,7 @@ class BlockTap:
         self.plan, self.reference, self.on_demand = plan, reference, on_demand
         self.stats: Dict[str, BlockStats] = {}
         self.rows: Dict[str, object] = {}  # the provider row behind every entry of ``stats``
+        self.names: Dict[str, str] = {}  # and the name of its block: an entry of a block several rows serve is named by call site
         self.blocks: Dict[str, object] = {}  # and the block: for a block several rows serve, the part of that call site
         self.step = 0  # set by the checked pass before every step
         self.calls = 0  # the block calls this tap was handed: none where no step of its plan ran under the check
@@ -518,6 +547,10 @@ class BlockTap:
         site = call_site(operands)
         row, part = block.of(site)
         return scoped(name, site), row, part
+
+    def judged(self) -> Tuple[str, ...]:
+        """The blocks a call of which this tap judged against the reference: in the order of their first call."""
+        return tuple(dict.fromkeys(self.names[label] for label, stats in self.stats.items() if stats.band != "same" and stats.calls))
 
     @staticmethod
     def _state(block, operands):
@@ -550,7 +583,7 @@ class BlockTap:
         if not independent and not alone:
             return block(*operands)
         stats = self.stats.setdefault(label, BlockStats(row.band if independent else "same"))
-        self.rows[label], self.blocks[label] = row, block
+        self.rows[label], self.blocks[label], self.names[label] = row, block, name
         stats.calls += 1
         holders = self._state(block, operands)
         before = self._save(holders)
@@ -601,6 +634,9 @@ class BlockTap:
             return
         if stats.band == "add_norm_quant":
             _judge_norm(stats, out, ref, twin)
+            return
+        if stats.band in ROW_SCALED_BANDS:
+            _judge_row_scaled(stats, out, ref, twin)
             return
         if stats.band == "row_quantize_fp4":
             _judge_row_quantize(stats, out, ref, twin)
@@ -684,7 +720,7 @@ class BlockTap:
                     stats.total_bytes += o.numel() * o.element_size()
                     stats.equal_bytes += int((o.contiguous().view(torch.uint8) == r.contiguous().view(torch.uint8)).sum()) if alike else 0
                 continue
-            units = bf16_units(o, r)
+            units = bf16_units(o, r, by_row=stats.band == "bf16_rounding_row")
             stats.elements += units.numel()
             stats.off_by_one += int((units >= 0.5).sum())
             stats.worst_units = _largest(stats.worst_units, float(units.amax()))
@@ -751,6 +787,53 @@ def _judge_norm(stats: BlockStats, out, ref, twin) -> None:
         stats.outside += int((~same & ~second).sum())
         stats.off_nearest += int((~same & second & ~loose).sum())
     stats.ok = stats.finite and stats.outside == 0 and stats.off_nearest == 0 and stats.not_of_out == 0 and stats.state_equal
+
+
+#: the bands of a kernel that writes 8-bit codes with one scale per row, formed from the row, behind ONE rounding to bf16
+ROW_SCALED_BANDS = ("norm_row_fp8", "gate_row_fp8")
+
+
+def _judge_row_scaled(stats: BlockStats, out, ref, twin) -> None:
+    """One call of an entry that rounds its rows ONCE to bf16 and writes, per row, the 8-bit codes and the fp32 scale it
+    formed from the row, against its twin (bands ``norm_row_fp8``, ``gate_row_fp8``).  ``out`` / ``ref`` are the compared
+    outputs of the two in the order the twin names (``twin.outputs``: the codes, the row scales and, for a call that
+    updates the residual stream, that stream).  The twin keeps the bf16 bracket of every value; the distance from the
+    midpoint beyond which the kernel's contract names the nearest value is the twin's where it keeps one per element
+    (``twin.limit``: the gate's, which grows with the gate), else the norm's.
+
+    The kernel's bf16 rows are not stored, so the statement is made on what is: a row's scale is the rule's scale of the
+    smallest or of the largest row maximum the bracket admits (the two are equal or adjacent bf16 values), and under the
+    kernel's OWN scale every code is that of the nearest value, or of the other one where the value is inside the margin."""
+    from .providers import torch_ref
+
+    if getattr(twin, "bracket", None) is None:  # a table that names this band for a block whose twin is another chain
+        raise ValueError(f"the band {stats.band} is judged against the block at the kernel's rounding points: the block's twin keeps no bracket")
+    names = tuple(twin.outputs)
+    if len(out) != len(names) or len(ref) != len(names) or out[0].shape != ref[0].shape:
+        stats.outside += 1  # the call wrote other outputs than its twin names: nothing can be compared
+        stats.ok = False
+        return
+    got, want = dict(zip(names, out)), dict(zip(names, ref))
+    nearest, other, margin = twin.bracket
+    limit = getattr(twin, "limit", None)
+    loose = margin <= (NORM_MARGIN_ULP32 if limit is None else limit)  # where the kernel's fp32 value may lie on the other side of the midpoint
+    codes, scales = got["codes"], got["scales"].reshape(-1)
+    a, b = nearest.float().abs(), other.float().abs()
+    low = torch_ref.fp8_row_scale(torch.where(loose, torch.minimum(a, b), a).amax(dim=1))  # of the smallest row maximum the bracket admits
+    high = torch_ref.fp8_row_scale(torch.where(loose, torch.maximum(a, b), a).amax(dim=1))  # ... and of the largest
+    admitted = (scales == low) | (scales == high)
+    of_nearest, of_other = torch_ref.fp8_row_codes(nearest, scales), torch_ref.fp8_row_codes(other, scales)  # under the scales the kernel stored
+    same, second = codes == of_nearest, codes == of_other
+    stats.finite = stats.finite and bool(((codes & 0x7F) != 0x7F).all()) and bool(torch.isfinite(scales).all())  # E4M3 has no infinity
+    stats.blocks += scales.numel()
+    stats.blocks_equal += int((scales == want["scales"].reshape(-1)).sum())
+    stats.total_bytes += codes.numel()
+    stats.equal_bytes += int(same.sum())
+    stats.outside += int((~admitted).sum()) + int((~same & ~second).sum())
+    stats.off_nearest += int((~same & second & ~loose).sum())
+    if "residual" in got:
+        stats.state_equal = stats.state_equal and bytes_equal(got["residual"], want["residual"])
+    stats.ok = stats.finite and stats.outside == 0 and stats.off_nearest == 0 and stats.state_equal
 
 
 def _judge_row_quantize(stats: BlockStats, out, ref, twin) -> None:
@@ -941,6 +1024,9 @@ class Checks:
     recorded: str = ""
     recomputed: int = 0
     end_state: Optional[str] = None
+    #: of a session with a drafter: the blocks of the drafter's plan a call of which was judged against its reference chain.
+    #: What a run says was compared is read from here, never from the plan
+    drafter_judged: Tuple[str, ...] = ()
 
     def text(self) -> str:
         return "\n".join(self.lines)
@@ -1393,6 +1479,26 @@ def run_checks(
     for what, each in taps:
         held, count, block_lines = _block_lines(each, session.reference_precision, what)
         blocks_ok, judged, lines = blocks_ok and held, judged + count, lines + block_lines
+    # what the drafter's plan serves on a provider, against what a call of was judged: the two are read apart, from the plan
+    # and from the tap, so that a pass that ran untapped fails here and no line of a run says its blocks were compared.  A
+    # block is owed a judged call where a pass ran it in front of a step the check held: the body of a pass runs in front of
+    # every prompt step but the first and in front of every verify step, its head in front of a verify step alone -- a
+    # request that ended at its first new token ran the head of no pass.  Where the check held no such step there was
+    # nothing to judge, which the line above reports
+    drafter_judged = draft_tap.judged() if draft_tap is not None else ()
+    on_providers = [name for name, row in session.draft_plan.rows.items() if row.band != "same"] if session.drafter is not None else []
+    owed = []  # the blocks of a pass, in its wiring order: all of them behind a verify step, the body's behind prompt steps alone
+    if on_providers and (judged_prompt > 1 or steps > 0):
+        owed = [block for block, _ in session.drafter.wiring()]
+        if not steps:
+            owed = owed[: session.drafter.body_calls()]
+    unjudged = [name for name in on_providers if name in owed and name not in drafter_judged]
+    if unjudged:
+        lines.append(
+            f"  blocks            the drafter's passes: no call of {', '.join(unjudged)} was judged against its reference block, and the drafter's plan "
+            f"serves {'it' if len(unjudged) == 1 else 'them'} on a provider    FAIL"
+        )
+        blocks_ok = False
     lines.append(f"  tokens            {tokens_text}    {'REPORTED' if band_units is None and tokens_ok else _verdict(tokens_ok)}")
     if routed:  # what the two lines above did not look at, said beside their verdicts
         lines.append(f"    {PASSES_NOT_HELD}")
@@ -1424,7 +1530,7 @@ def run_checks(
     recorded = ""
     if replays:
         recorded = "PASS" if replay_ok and tail_ok else (f"FAIL (first at step {first_wrong})" if not replay_ok else "FAIL (the step's own tail)")
-    return Checks(lines, ok, judged, status, unobserved, cost, tuple(sorted(judged_at or ())), recorded, last if replays else 0, end_state)
+    return Checks(lines, ok, judged, status, unobserved, cost, tuple(sorted(judged_at or ())), recorded, last if replays else 0, end_state, drafter_judged)
 
 
 def _parts_of(calls: Sequence[int], chunk: int, page: int) -> List[tuple]:

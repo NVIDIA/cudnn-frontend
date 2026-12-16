@@ -316,7 +316,9 @@ def test_canonical_ids_of_the_kernel_families_a_sample_launches():
         "gdn_decode_fused",
         "gdn_verify_fused",
         "gate_quant",
+        "gate_row_quant",
         "add_norm_quant",
+        "norm_pair_quant",
         "fp8_projection",
         "swiglu_fp4",
         "attention_prepare",
@@ -4871,7 +4873,9 @@ def test_the_norm_entrys_adapter_over_a_stand_in_entry(monkeypatch):
         with pytest.raises(ValueError) as wrong:
             block(*arguments)
         assert str(wrong.value) == f"provider row fe.add_norm_quant_decode: {sentence}", sentence
-    with pytest.raises(ValueError, match="cudnn.AddNormQuantDecode writes static 8-bit or 4-bit codes; this block is asked for 'int8'"):
+    with pytest.raises(
+        ValueError, match=r"cudnn.AddNormQuantDecode writes 8-bit codes \(a static scale, or one per row\) or 4-bit codes; this block is asked for 'int8'"
+    ):
         block(x, residual, weight, Quant("int8", 1.0), "mlp")
     with pytest.raises(ValueError, match=r"^provider row fe.add_norm_quant_decode: no form for the call site 'mlp.gate'"):
         block(x, residual, weight, four, "mlp.gate")
@@ -9523,7 +9527,7 @@ def test_the_source_hash_covers_what_the_hashed_files_import():
         return closed
 
     listed = fe.SOURCE_FILES
-    assert len(listed) == len(set(listed)) == 49 and all((package / name).is_file() for name in listed), "every file once, and a file of the package"
+    assert len(listed) == len(set(listed)) == 55 and all((package / name).is_file() for name in listed), "every file once, and a file of the package"
     assert fixed_point(listed) == set(listed), f"imported by a hashed file and not hashed: {sorted(fixed_point(listed) - set(listed))}"
     # the rule finds a module that is left out, at the first level and behind it, and a package's own file
     for name in ("frost/capture.py", "_torch_stream.py", "frost/tile_dsl/swizzle.py", "frost/buffers.py", "frost/__init__.py", "_cutlass_helpers/__init__.py"):

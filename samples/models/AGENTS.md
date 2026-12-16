@@ -597,6 +597,30 @@ preparation, the per-row 8-bit quantise, the final norm, the head's 4-bit quanti
   what a library launches there. Detector:
   `test_a_drafter_on_chains_alone_owns_what_cublas_launches_for_a_reference_multiply` (`test_model_samples_verify.py`).
 
+## What the drafter's row-scaled kernel rows taught
+
+Four more blocks of a draft pass are entries of the package on compute capability 10.0, the ones that take or form one
+scale per row: the norm pair, the five multiplies in front of the head, the norm + quantise, the gate (the keys `fe.norm_pair_quant_decode`,
+`fe.fp8_projection_decode` in its form `per_channel_row`, `fe.add_norm_quant_decode` in its form `e4m3_row`,
+`fe.attention_gate_row_quant_decode`; `configs.DRAFTER_PROVIDERS`, the bands `norm_row_fp8`, `gate_row_fp8` and
+`bf16_rounding_row`).
+
+- A code is only comparable under its scale. An entry that forms a scale per row and stores codes cannot be judged code by code against a twin's codes: one row maximum that rounds the other way gives another scale and every code of the row moves. Judge the scale against the rule on the row maxima the bracket admits, and the codes under the scale the kernel stored.
+- A kernel that is compiled per row count has another symbol per count, a row-wise kernel another grid: the sites of the first pass carry the facts of both, and the kernel check picks by the rows of the logged call.
+- One row per block, whatever the pass: where the wide pass exceeds a kernel row, put the block on its chain in every pass (`Session._one_row`: the plan of one row per sequence is resolved again with the row of the wide plan). A block that changes its provider between two passes of one step has two bands and two entries in every report.
+- A kernel row names the class it has been run on, not the class its entry would accept.
+- The sentence that names a format in a decline changes when the entry gains a format: search the tests for the old sentence before the run does.
+- A line that says nothing was compared belongs to a check that could compare something. A tap on a plan of reference chains alone is not built, and prints nothing.
+- Two calls of a pass that fail the same way are one sentence of the kernel check: count failures in `Comparison.failures`, sentences in `sentences()`.
+- A stand-in entry for a host test computes the entry's function, with the entry's own argument names: a stand-in that read the geometry by other names than the entry's passed until the adapter was run through it.
+- When a block gains its first kernel row, search every text for the sentence that said it had none: the header of a run, `--help`, the reason a step is not recorded, the rate line, the folder tables (the module table and "What is verified where" among them), the module docstrings, the dated runs of the READMEs, and the two pages outside this folder that describe the sample, `docs/model-samples.mdx` and `samples/README.md`. Detector: `git grep -il <the block's word> -- docs samples llms.txt` lists every file to read. A sentence printed before a plan exists makes no claim about the plan.
+- "Ran" is read from the calls a run's passes made, not from the plan. The session keeps the blocks of the drafter's plan its passes called behind the load (`Session.draft_called`; the warm-up step is not a request's), the last line of a run says "ran" of those alone, and where no pass ran it says what the plan selected. Detector: the host test of the two sentences feeds a prompt of one token and a prompt alone.
+- "Judged" is read from what the checks judged, not from the plan. The tap hands back the blocks it judged (`Checks.drafter_judged`), the last line of a run says "judged" of those alone, and a block the plan serves on a provider with no judged call fails the run where a pass ran it in front of a step the checks held: the body of a pass in front of a prompt step, the whole pass in front of a verify step. A rule that asks for a judged call asks only about what was called. Detector: the host test of a request that ends at its first new token, with the head's quantise on an entry's row.
+- A band's floor follows the scale of what it judges. Rows that each carry a scale are judged row by row (`bf16_rounding_row`): one floor per call judges a small row by its largest neighbour, and a row of zeros passed there.
+- A block on its chain is there for one of two reasons, and the line that reports it says which: the run selected the chain where the table has a kernel row, or the rows of the table that serve the run name no kernel for it.
+- A refusal of a block name lists every table the name could be in: a session with a drafter answers a misspelt name with the blocks of both.
+- The last row count a row claims is run too: one cell of a pass at 1,024 rows, the blocks with a narrower row on their chains.
+
 ## What the speculative step taught
 
 A session that is handed the drafter runs the whole step of speculative decoding (`Session(drafter=)`,

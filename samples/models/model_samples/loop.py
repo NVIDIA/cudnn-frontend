@@ -104,7 +104,7 @@ PROMPT_ROWS = "the prompt of this session goes through decode steps, one per pro
 #: the line above the drafter's table of a session with a drafter (``{calls}``: the block calls of one pass)
 DRAFTER_ROWS = (
     "the drafter: {calls} block calls a pass; the first pass of a step behind a verify step runs at S x T rows, every other pass "
-    "and every pass over the prompt at S rows; every row of this table serves both row counts"
+    "and every pass over the prompt at S rows; every row of this table serves both row counts of this run"
 )
 #: the line in front of the table of a prompt pass
 PASS_TABLE = (
@@ -532,6 +532,9 @@ class Session:
         # ... and at the rows of a verify step, for the body of the first pass behind one; None: the one plan serves every pass
         self.draft_first_plan: Optional[blocks.Plan] = None
         self.draft_tap = None  # tie_out's hook for the block calls of the drafter's passes, as ``tap`` is for a step's
+        #: the blocks of the drafter's plan that a pass of this session called behind its load -- in its requests and in what
+        #: replays them, not in the warm-up step of the load: what a run may say ran, where its plan holds what was selected
+        self.draft_called: set = set()
         self._draft_rows = int(sequences)  # the rows of the draft call that is running
         self.draft_weights = None
         self.device = torch.device(device)
@@ -581,14 +584,43 @@ class Session:
             self.plan = self._resolve(self.tokens)
         if self.draft_tokens is not None and self.prefill_plan is None:
             self.prefill_plan = self._resolve(1, state_tokens=self.tokens)
-        if self.drafter is not None and self.draft_plan is None:  # the overrides are the model's: none reaches the drafter's table
-            self.draft_plan = self._resolve(1, self.drafter, {})
+        if self.drafter is not None and self.draft_plan is None:  # with the session's overrides that name a block of the drafter's table
+            own = self._overrides(drafter=True)
+            self.draft_plan = self._resolve(1, self.drafter, own)
             if self.tokens > 1:  # the body of the first pass behind a verify step runs at that step's rows
-                self.draft_first_plan = self._resolve(self.tokens, self.drafter, {})
+                self.draft_first_plan = self._resolve(self.tokens, self.drafter, own)
+                self.draft_plan = self._one_row(self.draft_plan, self.draft_first_plan, own)
                 self._one_table(self.draft_plan, self.draft_first_plan)
         if self.pass_model is not None and self.pass_chunk not in self.pass_plans:  # the full chunk's: printed, and a decline of it comes here
             self.pass_plans[self.pass_chunk] = self._resolve(self.pass_chunk, self.pass_model, {})
         return self.plan
+
+    def _one_row(self, one: blocks.Plan, first: blocks.Plan, own: dict) -> blocks.Plan:
+        """The drafter's plan at one row per sequence, with one row per block whatever the pass: a block whose row there does
+        not serve the rows of the first pass behind a verify step (``first``, the plan at ``sequences x tokens`` rows) is
+        served in EVERY pass by the row of its stack that does -- the reference chain below a kernel row.  ``own``: the
+        session's overrides that name a block of the drafter (``--provider draft.projection=torch_ref.linear``: the chain
+        in place of the kernel row), which both plans were resolved with; a row the rows of a pass moved is the stack's
+        own choice, not a selected one."""
+        moved = {name: first.rows[name].key for name in one.rows if first.rows[name] != one.rows[name]}
+        if not moved:
+            return one
+        plan = self._resolve(1, self.drafter, {**own, **moved})
+        plan.overridden = tuple(own)
+        return plan
+
+    def _overrides(self, drafter: bool) -> dict:
+        """The session's overrides that name a block of its drafter's table (``drafter``), or all the others: the first select
+        rows of the drafter's plan, the others rows of the model's plans, where a name no table holds is refused.  A
+        session with a drafter refuses such a name here, with the blocks of both tables: the model's plan would answer a
+        misspelt block of the drafter with the model's blocks alone."""
+        table = self.drafter.provider_table if self.drafter is not None else {}
+        unknown = next((block for block in self.overrides if table and block not in table and block not in self.model.provider_table), None)
+        if unknown is not None:
+            raise ValueError(
+                f"--provider {unknown}=...: no such block; blocks: {', '.join(self.model.provider_table)}; blocks of the drafter: {', '.join(table)}"
+            )
+        return {block: key for block, key in self.overrides.items() if (block in table) == drafter}
 
     @staticmethod
     def _one_table(one: blocks.Plan, first: blocks.Plan) -> None:
@@ -688,7 +720,7 @@ class Session:
             self.sequences,
             tokens,
             self.stack if stack is None else stack,
-            self.overrides if overrides is None else overrides,
+            self._overrides(drafter=False) if overrides is None else overrides,
             model=model,
             options=options,
             source=model.table_source,
@@ -1079,6 +1111,7 @@ class Session:
                 self._calls = 0
                 self._speculative_step(None, 0)
         self._report.calls_per_step = self._calls
+        self.draft_called.clear()  # the warm-up step called every block of the drafter's passes; no request has
         self.reset(fresh=True)
         if self.capture:  # the plan's data decides; the state the first request runs on is recorded here, as a stage of its own
             self.python_reason = self.recordable()
@@ -1409,6 +1442,7 @@ class Session:
         was resolved, and made its first launches, at them.  Handed to ``draft_tap`` where the checks of a run set one --
         a tap of the drafter's own plans, never the step's ``tap``, which is built on the model's."""
         self._calls += 1
+        self.draft_called.add(name)
         if isinstance(operands[0], torch.Tensor):
             self._draft_rows = int(operands[0].shape[0])
         first = self.draft_first_plan is not None and self._draft_rows == self.sequences * self.tokens
@@ -1801,14 +1835,19 @@ class Session:
         row, one recurrent state and three history columns per sequence): a session of several tokens per sequence states
         none, and its report says so, as it does of the first-token line and of the rate (``timing.Report``).  A session
         with a drafter states the bytes of its step -- the verify step's arithmetic at its tokens per sequence and a draft
-        pass's, ``draft_tokens`` times -- and the counts its steps kept (``Report.accepted``; ``Report.scheduled``: some step
-        verified drafted tokens of the caller's), as the record of the run has them."""
+        pass's, ``draft_tokens`` times, each with the weights in the format the blocks of its own plan read -- and the
+        counts its steps kept (``Report.accepted``; ``Report.scheduled``: some step verified drafted tokens of the
+        caller's), as the record of the run has them."""
         if self.drafter is not None and self.state is not None:
             # the weights a block of the verify plan multiplies on the stored format are read there, not as a copy
             stored = tuple(label for label, _, _, _, block in self.plan.parts() if getattr(block, "stored_weights", False))
             read = {"stored": stored} if stored else {}
             self._report.bytes = self.model.bytes_per_step(self.sequences, self.state.position, tokens=self.tokens, **read)
-            self._report.pass_bytes = self.drafter.bytes_per_pass(self.state.position)
+            # ... and so are those a block of the drafter's plan multiplies on it: one row serves a block in every pass of the run
+            # (asked of a drafter only where its plan has such a block)
+            stored = tuple(name for name, block in self.draft_plan.items() if getattr(block, "stored_weights", False))
+            read = {"stored": stored} if stored else {}
+            self._report.pass_bytes = self.drafter.bytes_per_pass(self.state.position, **read)
             self._report.accepted, self._report.scheduled = list(self.record.accepted_all), bool(self.record.forced)
         if hasattr(self.model, "bytes_per_step") and self.state is not None and self.tokens == 1:
             # a block of this session's plan that multiplies on the stored format reads its weight there, not as a copy

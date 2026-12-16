@@ -138,8 +138,9 @@ def _arguments(argv):
         "rows; fe-cublas, cuDNN Frontend's fused step + cuBLAS over bf16 copies + PyTorch; reference, every block in PyTorch, on any CUDA "
         "GPU, nothing checked.  Never chosen by what is installed.  With draft tokens it is the stack of the MODEL's blocks, in the verify "
         "step and in the prompt's decode steps, and it selects the rows of the drafter's own table: on native and fe-entries a block of a "
-        "draft pass that has a kernel of cuDNN Frontend runs on it where the GPU has its row, every other block of the drafter is a "
-        "reference chain, and the printed table says which.  Every step of a run with draft tokens is launched from Python",
+        "draft pass that has a kernel of cuDNN Frontend runs on it where the GPU has its row and the row serves the row counts of the run, "
+        "every other block of the drafter is a reference chain, and the printed table says which.  Every step of a run with draft tokens is "
+        "launched from Python",
     )
     parser.add_argument(
         "--no-capture",
@@ -153,7 +154,7 @@ def _arguments(argv):
         default=[],
         metavar="BLOCK=KEY",
         help="select one declared provider row of a block (an unknown block or key prints the declared ones); with draft tokens a row of a "
-        "block of the model, in both kinds of its steps: the row of a block of the drafter follows the stack and the GPU alone",
+        "block of the model, in both kinds of its steps, or of a block of the drafter (draft.<block>), in its passes",
     )
     parser.add_argument("--reference-precision", default="fp64", choices=("fp64", "ieee-fp32"), help="accumulation of the reference blocks (default fp64)")
     parser.add_argument(
@@ -272,8 +273,6 @@ def _draft_arguments(parser, args) -> None:
         parser.error("--no-capture: not with draft tokens; every step of such a run is launched from Python, and the run says so")
     if args.dump_census is not None:
         parser.error("--dump-census: not with draft tokens; a plain run writes the launch records of a decode step")
-    if any(pair.startswith("draft.") for pair in args.provider):
-        parser.error("--provider selects a row of a block of the model; the row of a block of the drafter follows the stack and the GPU, as its table has them")
     if args.check_kernels and args.stack == "reference":
         parser.error("--check-kernels is for a provider stack; --stack reference checks no kernel")
     if args.model is None and args.draft_vocab is not None:

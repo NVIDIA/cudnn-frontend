@@ -175,7 +175,7 @@ def frost_qsa_select_score_sm90(
         batch += Int64(grid_z)
 
 
-frost_qsa_select_score_sm90.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qsa_select_score_sm90.set_name_prefix("cudnn")
 
 
 @cute.jit

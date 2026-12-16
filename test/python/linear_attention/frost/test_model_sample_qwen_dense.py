@@ -78,10 +78,14 @@ streams held; it launches two forms no other L0 cell launches -- the fused verif
 took.  The L1 cell is the same run on the stack ``fe-entries`` in a fresh interpreter: its kernel check holds whole steps,
 the lookups of the drafter's passes and the verify plan's rows.  On a checked stack, on a device of the classes of their
 rows, four blocks of a draft pass are entries of the package -- the attention preparation, which writes a pool of pages of
-the drafter's own, the activation quantise, the final norm, the head's quantise -- and every such run holds them: the
-drafter's table names them, the checks judge them on a line of their own against the drafter's plan on the reference
-stack, and the kernel check holds their launches at the rows of each call.  Every other block of a pass is a reference
-chain.
+the drafter's own, the activation quantise, the final norm, the head's quantise -- and on compute capability 10.0 four
+more, which take or form one scale per row -- the norm pair in front of the first multiply, the five multiplies, the
+norm + quantise, the gate --, and every such run holds them: the drafter's table names them, the checks judge them on a
+line of their own against the drafter's plan on the reference stack, the kernel check holds their launches at the rows
+of each call, and the run's last line says what served the passes.  Every other block of a pass is a reference chain.
+One more cell does not run the sample: a small program in a fresh interpreter runs the body of one draft pass through
+the drafter's plans of ``fe-entries`` on drawn operands, at 1 row and at the rows of a wide pass, and judges each of
+those four blocks in the band of its row.
 
 The attention preparation's cell runs 80 plain steps of the stack ``fe-entries`` at two sequences, across the first page
 boundary of the attention cache, and holds the pool its entry wrote against a plain cache that the entry's twin fills
@@ -1766,6 +1770,11 @@ def _in_front_of_the_verdict(lines, tag):
     return lines[verdict - 1]
 
 
+#: the line in front of the verdict of a run with draft tokens whose drafter's plan has no kernel row: every stack but the
+#: two checked ones, and those on a GPU class the kernel rows of the drafter's table do not serve
+DRAFTER_ON_CHAINS = (
+    "[02] the drafter ran on reference blocks: none of its blocks was compared with a provider (the drafter's table names no kernel for them in this run)"
+)
 #: what the cells of a run with draft tokens read a run's lines between: a line in front of the run and one behind it, as a
 #: library prints them on standard error at import and at interpreter exit
 NOT_THE_SAMPLES = ("a line on standard error in front of the run: a library's, at import", "a line on standard error behind the run: a library's, at exit")
@@ -1776,7 +1785,7 @@ def test_the_header_of_a_run_is_found_behind_a_line_a_library_printed_first():
     """A run's lines are read from standard error, and standard error is not the sample's alone: a library may print a
     warning there before the sample's first line (seen in a fresh interpreter on one host: the sample ended in ``PASS``
     and the cell that took line 0 for its header failed).  The header is the first line with the run's tag."""
-    header = "[02] qwen_dense speculative decode | reduced model: 2 of 64 layers (1 linear-attention + 1 attention) | the drafter runs on reference blocks"
+    header = "[02] qwen_dense speculative decode | reduced model: 2 of 64 layers (1 linear-attention + 1 attention); acceptance is scheduled, not measured"
     run = [header, "[02] planning: an entry of this stack builds its kernel now", "served by (decided before the load)", "[02] PASS"]
     warning = ["/site-packages/a_library/__init__.py:12: UserWarning: a library says something at import", "  warnings.warn(text)"]
     assert _header(run, "[02] ") == header
@@ -1793,9 +1802,7 @@ def test_the_line_in_front_of_the_verdict_is_found_where_a_library_printed_last(
     last line with the run's tag -- and not from the end of standard error, where a library may print behind the
     sample's last line (seen with an interpreter made to print its import times: the sample ended in ``PASS`` and the
     cell that took the second line from the end failed).  Directly in front: no line of the run is skipped."""
-    last = (
-        "[02] the drafter ran on reference blocks: none of its blocks was compared with a provider (the drafter's table names no kernel for them in this run)"
-    )
+    last = DRAFTER_ON_CHAINS
     run = ["[02] qwen_dense speculative decode | reduced model", "  ids  ids hash 11bfb9f9bcf5, plain 11bfb9f9bcf5    PASS", last, "[02] PASS"]
     behind = ["a line a library prints when the interpreter exits", "  and its second line"]
     assert _in_front_of_the_verdict(run, "[02] ") == last
@@ -2224,6 +2231,152 @@ def test_the_attention_preparations_entry_writes_the_pool_its_twin_would_across_
     )
 
 
+DRAFT_PASS_PROGRAM = """
+import faulthandler, os, sys
+faulthandler.dump_traceback_later({deadline}, exit=True)
+os.environ.setdefault("KINETO_LOG_LEVEL", "6")  # as the sample's program sets it: the profiler's own lines stay off standard error
+sys.path.insert(0, {package_root!r})
+import cudnn
+assert cudnn.__file__ == {cudnn_file!r}, f'the child imported another cudnn: {{cudnn.__file__}}'
+import torch
+sys.path.insert(0, {models!r})
+import model_samples
+from dataclasses import replace
+from model_samples import Checkpoint, blocks, tie_out
+from model_samples.qwen_dense import QwenDense, QwenDenseDrafter, configs
+
+DEVICE, BF16 = "cuda:0", torch.bfloat16
+ROWS, CHAINS = {rows}, {chains!r}  # the rows of the wide pass; the blocks taken from their chains at that count
+BLOCKS = {blocks!r}  # the blocks under test
+failed = []
+
+
+def say(text):
+    print(text, file=sys.stderr, flush=True)
+
+
+def hold(name, held, text):
+    say(f"  {{name:<44}} {{text}}    {{'PASS' if held else 'FAIL'}}")
+    if not held:
+        failed.append(name)
+
+
+def planned(stack, tokens=1, overrides=None):
+    # a plan of the drafter as a session resolves it, at one row per sequence or at the rows of the wide pass, whose calls the
+    # plan of that count serves.  The table is the drafter's with the blocks under test as it has them and every other
+    # block on its row of the reference stack: a run of the sample judges those
+    table = {{
+        name: rows if name in BLOCKS else [replace(next(row for row in rows if "reference" in row.stacks), stack=configs.EVERY)]
+        for name, rows in drafter.provider_table.items()
+    }}
+    options = {{"device": DEVICE, "check_kernels": False, "reference_precision": "fp64"}}
+    return blocks.plan(table, drafter.regimes, DEVICE, 1, tokens, stack, overrides or {{}}, model=drafter, options=options, source=drafter.table_source)
+
+
+def drawn(rows, seed):
+    # hidden rows of four magnitudes, so that the row scales of a pass differ by orders; drawn ids of the model
+    generator = torch.Generator("cpu").manual_seed(seed)
+    size = torch.tensor([1e-3, 0.05, 1.5, 40.0]).repeat(rows)[:rows].reshape(rows, 1)
+    hidden = (torch.randn((rows, drafter.geometry.hidden), generator=generator) * size).to(BF16)
+    ids = torch.randint(0, drafter.geometry.vocab, (rows,), generator=generator, dtype=torch.int32)
+    return hidden.to(DEVICE), ids.to(DEVICE)
+
+
+try:
+    drafter = QwenDenseDrafter.seeded(QwenDense.reduced())
+    weights = drafter.load(Checkpoint.synthetic(drafter, seed=7), DEVICE)
+    plans, reference = {{rows: planned("fe-entries", rows, CHAINS) for rows in sorted({{1, ROWS}})}}, planned("reference")
+    served = {{rows: [name for name, block in plan.items() if block.provider == "cuDNN FE"] for rows, plan in plans.items()}}
+    wanted = [name for name in BLOCKS if name not in CHAINS]
+    said = "; ".join(f"at {{rows}} row(s) {{', '.join(names) or 'no block'}}" for rows, names in served.items())
+    hold("the plans", all(names == wanted for names in served.values()), f"on entries of cuDNN Frontend: {{said}}")
+    for rows, plan in plans.items():
+        for name, block in plan.items():
+            if getattr(block, "compiles", False):
+                block.compile(1, rows)
+    for rows, plan in plans.items():
+        for seed in (3, 5):
+            tap = tie_out.BlockTap(plan, reference)
+            cache = drafter.state(1, rows + 8, DEVICE)
+            hidden, ids = drawn(rows, 100 * seed + rows)
+            out = drafter.body(lambda name, index, *operands: tap(name, index, plan[name], operands), weights, cache, hidden, ids, 3)
+            finite = bool(torch.isfinite(out.float()).all())
+            for name, stats in tap.stats.items():
+                if stats.band != "same":
+                    hold(f"{{rows}} rows, draw {{seed}}: {{name}}", stats.ok and finite, f"{{stats.calls}} calls  {{stats.line()}}  [band: {{stats.band}}]")
+            judged = [name for name, stats in tap.stats.items() if stats.band != "same"]
+            hold(f"{{rows}} rows, draw {{seed}}: the blocks judged", judged == wanted, f"{{len(judged)}} of the {{len(wanted)}} on entries, {{tap.calls}} block calls in the body")
+except NotImplementedError as error:
+    say(f"[draft pass] SKIP {{error}}")
+    raise SystemExit(0)
+say(f"[draft pass] {{model_samples.check_environment().header()}}")
+say("[draft pass] FAIL" if failed else "[draft pass] PASS")
+raise SystemExit(1 if failed else 0)
+"""
+
+
+#: the blocks of a draft pass whose kernel rows take or form one scale per row (compute capability 10.0), each with the band
+#: its calls are judged in
+DRAFTER_KERNEL_BLOCKS = {
+    "draft.pre_fc_norm": "norm_row_fp8",
+    "draft.projection": "bf16_rounding_row",
+    "draft.norm_quantize": "norm_row_fp8",
+    "draft.gate_quantize": "gate_row_fp8",
+}
+
+
+@pytest.mark.parametrize(
+    "rows, chains",
+    [
+        pytest.param(6, {}, marks=pytest.mark.L0, id="6 rows"),
+        pytest.param(32, {}, marks=pytest.mark.L1, id="32 rows"),
+        pytest.param(160, {"draft.projection": "torch_ref.linear"}, marks=pytest.mark.L1, id="160 rows, the multiplies on their chain"),
+        pytest.param(
+            1024,
+            {"draft.projection": "torch_ref.linear", "draft.gate_quantize": "torch_ref.gate_row_quantize"},
+            marks=pytest.mark.L1,
+            id="1024 rows, the multiplies and the gate on their chains",
+        ),
+    ],
+)
+def test_a_draft_pass_on_drawn_operands_is_inside_the_bands_of_its_kernel_rows(rows, chains):
+    """The body of one draft pass through the drafter's plans of the stack ``fe-entries`` on drawn operands
+    (``DRAFT_PASS_PROGRAM``, a fresh interpreter): the nine calls a row-scaled kernel serves -- the pair of norms in front of the
+    first multiply, five multiplies with a scale per weight row and per row of the pass, two norms that quantise per row,
+    the gate -- each judged against its reference chain in the band of its row, the way a run judges a call.  Two draws
+    at one row and two at the rows of a wide pass, with hidden rows of four magnitudes: 6 rows (the first pass behind a
+    verify step of the default run), 32 (the most the multiply's row serves), 160 (the most the gate's row serves;
+    there the multiplies are on their chain, as a session puts them) and 1,024 (the most the rows of the norm pair and
+    of the norm + quantise serve; there the gate is on its chain too).  So every kernel row is launched at the first and
+    at the last row count it claims.  The planted defects that the judge of each band must find are host cases; this
+    cell is the kernels."""
+    if not torch.cuda.is_available():  # decided here, before a child is started
+        pytest.skip("needs a CUDA GPU")
+    if tuple(torch.cuda.get_device_capability()) != (10, 0):
+        pytest.skip("the drafter's kernel rows claim compute capability 10.0")
+    out = _program(
+        DRAFT_PASS_PROGRAM,
+        "[draft pass]",
+        f"model sample qwen_dense: a draft pass on drawn operands, {rows} rows",
+        "run of the draft pass",
+        rows=rows,
+        chains=chains,
+        blocks=list(DRAFTER_KERNEL_BLOCKS),
+    )
+    held = [line for line in out.splitlines() if line.startswith("  ") and line.endswith(("    PASS", "    FAIL"))]
+    on_entries = len(DRAFTER_KERNEL_BLOCKS) - len(chains)
+    assert len(held) == 1 + 4 * (on_entries + 1) and all(line.endswith("    PASS") for line in held), out[-6000:]
+    for block, band in DRAFTER_KERNEL_BLOCKS.items():
+        judged = [line for line in held if f": {block} " in line and f"[band: {band}]" in line]
+        assert len(judged) == (0 if block in chains else 4), f"{block}: two draws at one row and two at {rows}"
+
+
+def _drafter_on_kernels(stack) -> bool:
+    """Whether the kernel rows of the drafter's four row-scaled blocks serve a run on ``stack`` on this GPU: the checked
+    stacks, on the class those rows name (compute capability 10.0)."""
+    return stack in ("native", "fe-entries") and tuple(torch.cuda.get_device_capability()) == (10, 0)
+
+
 def _speculative_run(sample, capsys, arguments, stack="fe-cublas"):
     """Run ``main()`` of the program with draft tokens (``DRAFT`` in front of ``arguments``) and hold what every such run
     prints; with ``sample`` None, run the program in a fresh interpreter instead.  Standard output must stay empty (a
@@ -2252,7 +2405,8 @@ def _speculative_run(sample, capsys, arguments, stack="fe-cublas"):
     assert code == 0 and (verdict == "[02] PASS" or verdict.startswith(f"[02] RAN {stack} stack (kernels not observed: ")), out[-6000:]
     assert " FAIL" not in out and "distribution" in versions and "source hash" in versions
     # before the load: the reductions, the configuration key by key, the seeded list, what a prompt and a step are
-    # the drafter: on a checked stack its table decides, and on a device of the entries' classes four of its blocks are an entry's
+    # the drafter: on a checked stack its table decides, and on a device of the entries' classes four of its blocks are an entry's,
+    # on compute capability 10.0 the four that take or form one scale per row too
     checked = stack in ("native", "fe-entries")
     header = _header(lines, "[02] ")
     said = " | the drafter runs on the rows of its own table" if checked else " | the drafter runs on reference blocks"
@@ -2266,18 +2420,24 @@ def _speculative_run(sample, capsys, arguments, stack="fe-cublas"):
         "verify step of 6 tokens, and keeps 1 to 6 of them",
         "the prompt of this session goes through decode steps, one per prompt token, on these rows:",
         "the drafter: 18 block calls a pass; the first pass of a step behind a verify step runs at S x T rows, every other pass "
-        "and every pass over the prompt at S rows; every row of this table serves both row counts",
+        "and every pass over the prompt at S rows; every row of this table serves both row counts of this run",
     )
     assert all(line in lines[:load] for line in before), [line for line in before if line not in lines[:load]]
     entries = {
+        "draft.pre_fc_norm": "cudnn.NormPairQuantDecode",
+        "draft.projection": "cudnn.Fp8ProjectionDecode",
+        "draft.norm_quantize": "cudnn.AddNormQuantDecode",
         "draft.attention.prepare": "cudnn.AttentionPrepareDecode",
+        "draft.gate_quantize": "cudnn.AttentionGateRowQuantDecode",
         "draft.activation_quantize": "cudnn.RowQuantizeFp8Decode",
         "draft.final_norm": "cudnn.AddNormQuantDecode",
         "draft.head.quantize": "cudnn.RowQuantizeFp4Decode",
     }
     table = {line.split()[0]: line for line in lines[:load] if line.split()[:1] and line.split()[0].startswith("draft.")}
     served = [block for block, entry in entries.items() if entry in table[block]]
-    assert served == (list(entries) if checked and "(cc 10." in device else []), (stack, device, [table[block] for block in entries])
+    on_class, row_scaled = checked and "(cc 10." in device, checked and "(cc 10.0," in device
+    wanted = [block for block in entries if on_class and (row_scaled or block not in DRAFTER_KERNEL_BLOCKS)]
+    assert served == wanted, (stack, device, [table[block] for block in entries])
     assert "with its drafter, one after the other" in out and out.count("this stack needs about ") == 1, "one memory sentence, the drafter in it"
     # the report, in front of the comparison: the schedule, no rate, the bytes of a step
     against = lines.index(
@@ -2317,14 +2477,16 @@ def _speculative_run(sample, capsys, arguments, stack="fe-cublas"):
     assert "  replay            ids, logits and the drafter's proposals byte-identical on a second run from a fresh state    PASS" in lines
     judged = [line for line in lines if line.startswith("  blocks  ")]
     assert len(judged) == (3 if served else 2) and all(line.endswith("    PASS") for line in judged), "the prompt's decode steps, the verify steps, the passes"
-    last = (
-        "[02] the drafter ran on reference blocks: none of its blocks was compared with a provider (the drafter's table names no kernel for them in this run)"
-    )
+    steps = [line for line in lines if line.split()[:1] == ["linear_attention.step"] and "[band: gdn_step]" in line]
+    assert len(steps) == 2 and all(line.endswith("[band: gdn_step]  PASS") and "conv history equal; null slot untouched" in line for line in steps)
+    last = DRAFTER_ON_CHAINS
     if served:  # the blocks of the passes an entry serves: judged against the drafter's plan on the reference stack, each in its band
-        inside = "the drafter's passes: 4 of 4 provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS"
+        count = len(served)
+        inside = f"the drafter's passes: {count} of {count} provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS"
         assert judged[2] == f"  blocks            {inside}", judged[2]
         bands = {"draft.attention.prepare": "attention_prepare", "draft.activation_quantize": "bitwise"}
         bands.update({"draft.final_norm": "add_norm_quant", "draft.head.quantize": "row_quantize_fp4"})
+        bands.update({block: band for block, band in DRAFTER_KERNEL_BLOCKS.items() if block in served})
         for block, band in bands.items():
             (line,) = [line for line in lines if line.split()[:1] == [block] and "[band: " in line]
             assert line.endswith(f"[band: {band}]  PASS"), line
@@ -2332,13 +2494,24 @@ def _speculative_run(sample, capsys, arguments, stack="fe-cublas"):
                 assert " bytes, 0 of them not the reference's  [band: bitwise]" in line, line
             if band == "attention_prepare":  # the pool the kernel wrote is the drafter's own: the rows of the call, and nothing else of it
                 assert "gate rows equal; value rows equal; the rest of the pool untouched" in line, line
-        last = (
-            "[02] the drafter ran 4 of its 13 blocks on provider kernels (draft.attention.prepare, draft.activation_quantize, draft.final_norm, "
-            "draft.head.quantize: judged against the reference on the line of the drafter's passes), 8 on reference chains (the drafter's table names "
-            "no kernel for them in this run) and 1 on PyTorch's own call (draft.embedding)"
-        )
-    steps = [line for line in lines if line.split()[:1] == ["linear_attention.step"] and "[band: gdn_step]" in line]
-    assert len(steps) == 2 and all(line.endswith("[band: gdn_step]  PASS") and "conv history equal; null slot untouched" in line for line in steps)
+        # every row-scaled kernel of a pass is compiled and launched once at the load, at the rows of both kinds of pass
+        staged = [f"compile and first launch {block} ({rows})" in out for block in DRAFTER_KERNEL_BLOCKS if block in served for rows in ("1 row", "6 rows")]
+        assert all(staged), staged
+        last = {
+            4: (
+                "[02] the drafter ran 4 of its 13 blocks on provider kernels (draft.attention.prepare, draft.activation_quantize, draft.final_norm, "
+                "draft.head.quantize: judged against the reference on the line of the drafter's passes), 8 on reference chains (the drafter's table names "
+                "no kernel for them in this run) and 1 on PyTorch's own call (draft.embedding)"
+            ),
+            8: (
+                "[02] the drafter ran 8 of its 13 blocks on provider kernels (draft.pre_fc_norm, draft.projection, draft.norm_quantize, "
+                "draft.attention.prepare, draft.gate_quantize, draft.activation_quantize, draft.final_norm, draft.head.quantize: judged against the "
+                "reference on the line of the drafter's passes), 4 on reference chains (the drafter's table names no kernel for them in this run) and "
+                "1 on PyTorch's own call (draft.embedding)"
+            ),
+        }[count]
+    else:
+        assert "the drafter's passes: " not in out
     assert _in_front_of_the_verdict(lines, "[02] ") == last
     return out
 
@@ -2393,7 +2566,9 @@ def test_the_speculative_run_on_the_fe_entries_stack_passes_its_kernel_check(cap
     cell that launches the drafter's entry rows wherever the default level runs on a GPU class of those rows.  The traced pass holds whole steps behind the replayed prompt, and the kernel
     check holds them: the lookups and the entries of the passes and the verify plan's rows one by one -- an entry of the
     first pass at the rows of its call --, the chains of the passes by family; under it the run says that the prompt's decode steps were not observed.  The
-    kernel table of the verify plan ends in its count of a step."""
+    kernel table of the verify plan ends in its count of a step.  On compute capability 10.0 the nine calls of a pass
+    on the kernels that take or form one scale per row are exact rows too: five launches a step at each of their sites,
+    each held to what its entry states at the rows of the call -- six in the first pass of a step, one in every other."""
     if not torch.cuda.is_available():  # decided here, before a child is started
         pytest.skip("needs a CUDA GPU")
     out = _speculative_run(None, capsys, ["--stack", "fe-entries"], "fe-entries")
@@ -2411,6 +2586,13 @@ def test_the_speculative_run_on_the_fe_entries_stack_passes_its_kernel_check(cap
     # the kernel check is of the verify steps: beside its verdict the run says what it did not look at
     assert "    the prompt's decode steps: 26 replayed in front of the traced window, their kernels not observed (the check is of the verify steps)" in lines
     assert "; the library launched " not in out, "no row of this stack is a library's"
+    if _drafter_on_kernels("fe-entries") and observed[0].endswith("    PASS"):  # the nine row-scaled calls of each of the five passes, on exact rows
+        sites = ["draft.pre_fc_norm", *(f"draft.projection at {site}" for site in ("fc", "qkv", "o", "gate_up", "down"))]
+        sites += ["draft.norm_quantize at input", "draft.norm_quantize at mlp", "draft.gate_quantize"]
+        for site in sites:
+            (line,) = [line for line in lines if line.startswith(f"    {site}: cudnn.")]
+            assert "5 launches per step (5 calls x 1 per call); the entry states grid " in line and "; in a call of 6 rows grid " in line, line
+        assert "85 on exact rows, in the wiring order" in observed[0], "five passes of a lookup and 13 kernel calls, and the verify plan's 15"
     frost_routing.measured(
         "model sample qwen_dense run --draft-tokens 5 --stack fe-entries: the kernel check", "; ".join(line.split("    ")[-1] for line in observed)
     )

@@ -118,12 +118,14 @@ every step is the drafter's passes, one verify step of the drafted tokens behind
 read, after which the loop of this program (``_speculate``) counts the drafted tokens the model would have chosen itself
 and keeps them.  Every token after the first is a greedy token of a verify step; the drafter decides how many tokens a
 step keeps, never which.  What serves a block of the drafter is a row of the drafter's own table, printed with the
-plans: on the stacks ``native`` and ``fe-entries`` four blocks of a draft pass -- the attention preparation, the
-per-row 8-bit quantise, the final norm and the head's 4-bit quantise -- are kernels of cuDNN Frontend where the device
-has their rows, and every other block, and every block on the other stacks, is a reference chain (the embedding lookup
-is PyTorch's gather).  The run's checks judge the blocks on kernels against the reference on a line of their own, and
-its last line before the verdict names them.  While blocks of the drafter are reference chains such a run states no
-speed and prints no rate, and the performance mode, ``--no-capture`` and ``--dump-census`` are refused beside it.
+plans: on the stacks ``native`` and ``fe-entries`` blocks of a draft pass are kernels of cuDNN Frontend where the
+device has their rows -- on compute capability 10.x the attention preparation, the per-row 8-bit quantise, the final
+norm and the head's 4-bit quantise, and on compute capability 10.0 also the pair of norms in front of the first
+multiply, the five multiplies, the two norm + quantise calls and the gate -- and every other block, and every block on
+the other stacks, is a reference chain (the embedding lookup is PyTorch's gather).  The run's checks judge the blocks
+on kernels against the reference on a line of their own, and its last line before the verdict names them.  While
+blocks of the drafter are reference chains such a run states no speed and prints no rate, and the performance mode,
+``--no-capture`` and ``--dump-census`` are refused beside it.
 
 The stack of the model's blocks is ``native`` unless ``--stack`` names another, as in a plain run: the verify step and
 the prompt's decode steps on kernels of cuDNN Frontend and of FlashInfer.  A package that stack calls that is not
@@ -138,8 +140,8 @@ replaced by that stream's tokens for 0, 1, .., N positions in turn and by anothe
 runs every pass; the kept count is the comparison's, never the schedule's).  The run is held against decode steps of the
 same tokens line by line -- the tokens and the greedy rule, the kept state, the position, the prompt byte for byte, the
 rows behind a rejected draft, the drafter's cache and proposals, every count kept -- and then by the checks of every run
-(replay, every provider block of the model, the kernels of the traced steps).  It prints ``[02] PASS``, or ``[02] SKIP
-<requirement>`` with exit code 0 before the first load.
+(replay, every provider block of the model and of the drafter's passes, the kernels of the traced steps).  It prints
+``[02] PASS``, or ``[02] SKIP <requirement>`` with exit code 0 before the first load.
 
 With ``--model DIR`` the session with the drafter alone produces the text, to standard output as it is generated; the
 plain session is fed the prompt and the kept tokens of the first steps afterwards, for the comparison.  The drafter needs
@@ -754,14 +756,16 @@ def _speculate(session, text, rule, prompt, sampling, forced=None, sink=None):
 def _check(session, plain, tie_out, produced, scheduled, stream, prompt_tokens, real):
     """The checks of one prompt: the run against decode steps of the same tokens (``tie_out.speculative_checks``), the ids
     of both arms where a plain run made a stream, and the checks of every run (``tie_out.run_checks``).  Returns ``(held,
-    provider blocks judged)``."""
+    provider blocks judged, the blocks of the drafter's plan a call of which was judged against its reference chain)``."""
     steps = f"the first {DRAFT_TRACED_STEPS} steps" if real else "every step"
     own = f"the first {DRAFT_CHECKED_PROMPT_STEPS} prompt steps and the first {DRAFT_CHECKED_STEPS} steps" if real else "every step"
     also = "; the kernels of the traced steps against the plan" if session.check_kernels else ""
+    # the drafter's blocks on a provider are judged too, under a line of their own: said where its plan has one
+    drafters = " and of the drafter's passes" if any(row.band != "same" for row in session.draft_plan.rows.values()) else ""
     _say(
         f"{DRAFT_TAG} checks on {steps}: the run against decode steps of the same tokens (tokens, kept state, position, prompt, recorded, bytes, "
         f"rejected rows, the drafter's cache and proposals); then on {own} against the {session.reference_precision}-accumulated reference "
-        f"(replay with the drafter's proposals, every provider block of the model, the tokens){also}",
+        f"(replay with the drafter's proposals, every provider block of the model{drafters}, the tokens){also}",
         flush=True,
     )
     if session.record.count:
@@ -788,7 +792,7 @@ def _check(session, plain, tie_out, produced, scheduled, stream, prompt_tokens, 
         max_prompt_steps=DRAFT_CHECKED_PROMPT_STEPS if real else None,
     )
     _say(checks.text())
-    return held and same and checks.ok, checks.judged
+    return held and same and checks.ok, checks.judged, checks.drafter_judged
 
 
 #: how the first line of a run with draft tokens ends: on a stack the family checks, where the plan decides the drafter's rows
@@ -796,24 +800,64 @@ def _check(session, plain, tie_out, produced, scheduled, stream, prompt_tokens, 
 DRAFTER_BY_TABLE = "the drafter runs on the rows of its own table"
 DRAFTER_ON_CHAINS = "the drafter runs on reference blocks"
 #: why a block of the drafter is on its chain: the rows of the drafter's table that serve this run -- its stack, its GPU class,
-#: its widths -- name no kernel for the block.  It says nothing about which kernels exist
+#: its widths, its row counts -- name no kernel for the block.  It says nothing about which kernels exist
 NO_KERNEL_ROW = "the drafter's table names no kernel for them in this run"
 
 
-def _drafter_line(session) -> str:
+def _drafter_line(session, judged=(), called=()) -> str:
     """The line a run with draft tokens ends its report with, every block of a draft pass counted once: the blocks a
-    provider's kernel served -- they are judged against the reference on the checks' line of the drafter's passes --, the
-    blocks on reference chains, and what is a call of PyTorch's own (the embedding lookup); or, where the plan put every
-    block on its chain, that nothing of the drafter was compared."""
-    served, plan = session.draft_plan.provider_parts(), session.draft_plan
+    provider's kernel served, the blocks on reference chains, and what is a call of PyTorch's own (the embedding lookup);
+    or, where the plan put every block on its chain, that nothing of the drafter was compared.
+
+    ``called``: the blocks of the drafter's plan that a pass of the run called (``Session.draft_called``).  "Ran" is said
+    of those alone -- it is read from the calls, never from the plan.  A request that ends at its first new token runs
+    the head of no pass, and behind a prompt of one token no pass at all: the blocks no pass called are named as that,
+    and where none was called the line says what the plan selected and that none of it ran.
+
+    ``judged``: the blocks of the drafter's plan a call of which the run's checks held against the reference, on their
+    line of the drafter's passes (``Checks.drafter_judged``; of a run of several prompts, by the checks of any of them,
+    as ``called`` is over its prompts).  "Judged" is said of those alone -- it is read from the checks, never from the
+    plan -- and a block on a kernel of which they judged no call is named as that.
+
+    A block is on its chain for one of two reasons, and each is said of the blocks it is true of: the rows of the
+    drafter's table that serve this run name no kernel for it (``NO_KERNEL_ROW``), or the table has a kernel row for it
+    and the run selected the chain with ``--provider``."""
+    plan, table = session.draft_plan, session.drafter.provider_table
+    parts = plan.parts()
+    ran = [part for part in parts if part[1] in called]
+    idle = [label for label, name, _, _, _ in parts if name not in called]
+    of = ran or parts  # what the line counts: the blocks a pass called, or -- where no pass ran -- the blocks of the plan
+    on = [(label, name) for label, name, _, row, block in of if not row.fallback and block.provider != "PyTorch"]
+    served = [label for label, _ in on]
+    chains = [label for label, _, _, row, _ in of if row.fallback]
+    chosen = [label for label, name, _, row, _ in of if row.fallback and name in plan.overridden and any(not other.fallback for other in table[name])]
+    unrowed = NO_KERNEL_ROW if not chosen else NO_KERNEL_ROW.replace("for them", "for the others")
+    own = [label for label, _, _, row, _ in of if not row.fallback and label not in served]
+    if not ran:  # the request ended before any pass: what the plan selected, and no word that says it ran
+        why = f"{', '.join(chosen)} selected there with --provider" if chosen else ""
+        why += ("; " if why else "") + unrowed if len(chosen) < len(chains) else ""
+        kernels = f"provider kernels for {len(served)} of its {len(parts)} blocks ({', '.join(served)})" if served else "no provider kernel"
+        return (
+            f"the drafter made no pass in this run and none of its blocks was called: its plan selected {kernels}, "
+            f"reference chains for {len(chains)} ({why}) and PyTorch's own call for {len(own)} ({', '.join(own)})"
+        )
+    # a run that ended before a whole pass -- the passes over a prompt have no head -- called some blocks of the plan and not the others
+    uncalled = f"; no pass of this run called the other {len(idle)} block{'s' if len(idle) > 1 else ''} of its plan ({', '.join(idle)})" if idle else ""
     if not served:
-        return f"the drafter ran on reference blocks: none of its blocks was compared with a provider ({NO_KERNEL_ROW})"
-    chains = [label for label, _, _, row, _ in plan.parts() if row.fallback]
-    own = [label for label, _, _, row, _ in plan.parts() if not row.fallback and label not in served]
+        why = f"this run selected the reference block of {', '.join(chosen)} with --provider" if chosen else ""
+        why += ("; " if why else "") + unrowed if len(chosen) < len(chains) else ""
+        return f"the drafter ran on reference blocks: none of its blocks was compared with a provider ({why}){uncalled}"
+    why = f"{', '.join(chosen)} selected there with --provider" if chosen else ""
+    why += ("; " if why else "") + unrowed if len(chosen) < len(chains) else ""
+    compared, missed = [label for label, name in on if name in judged], [label for label, name in on if name not in judged]
+    held = "judged against the reference on the line of the drafter's passes"
+    if not compared:
+        held = "no call of them was judged against the reference by the checks above"
+    elif missed:
+        held = f"{', '.join(compared)} {held}, no call of {', '.join(missed)} judged there"
     return (
-        f"the drafter ran {len(served)} of its {len(plan.parts())} blocks on provider kernels ({', '.join(served)}: judged against the reference on "
-        f"the line of the drafter's passes), {len(chains)} on reference chains ({NO_KERNEL_ROW}) and {len(own)} on PyTorch's own call "
-        f"({', '.join(own)})"
+        f"the drafter ran {len(served)} of its {len(parts)} blocks on provider kernels ({', '.join(served)}: {held}), "
+        f"{len(chains)} on reference chains ({why}) and {len(own)} on PyTorch's own call ({', '.join(own)}){uncalled}"
     )
 
 
@@ -949,7 +993,10 @@ def _draft_run(args) -> int:
         check_kernels=args.check_kernels,
     )
     # the plain session loads: it is handed the checkpoint.  It makes the token stream of a seeded run and is what every run is compared with
-    plain = Session(model, text, checkpoint=checkpoint, record_steps=1 if real else None, **common)
+    # ... on the model's rows alone: a --provider that names a block of the drafter selects a row of the drafter's plan, which the
+    # session with the drafter resolves; a name neither table holds is that session's to refuse, with the blocks of both tables
+    of_model = {block: key for block, key in overrides.items() if block in model.provider_table}
+    plain = Session(model, text, checkpoint=checkpoint, record_steps=1 if real else None, **{**common, "overrides": of_model})
     recorded = max(DRAFT_CHECKED_PROMPT_STEPS, DRAFT_TRACED_STEPS) if real else None
     session = Session(model, text, share=plain, draft_tokens=drafted, drafter=drafter, record_steps=recorded, **common)
     if args.stack != "reference":  # said before a phase that prints nothing, outside its timed interval
@@ -999,6 +1046,10 @@ def _draft_run(args) -> int:
         _say(census.stated(session.plan))
 
     passed, judged, digest, dumped, unobserved = True, 0, hashlib.sha256(), [], ""
+    # the drafter's blocks a call of which the checks of a prompt judged against their reference chains: what the last line says was
+    # judged.  Over the prompts of the run, as the blocks its passes called are (``Session.draft_called``): a block that a pass of one
+    # prompt ran and that prompt's checks did not judge fails the run there, by a line of those checks
+    compared = ()
     sink = serving_options.TextSink(args.text_out, streamed=not args.no_stream)
     vocab = model.geometry.vocab
     for index, (prompt, seconds, rule) in enumerate(sets):
@@ -1019,8 +1070,9 @@ def _draft_run(args) -> int:
         session.new_report()
         session.report().text_path.update(seconds)
         produced, kept, scheduled = _speculate(session, text, rule, prompt, sampling, forced, sink)
-        ok, blocks_judged = _check(session, plain, tie_out, produced, scheduled, stream, int(prompt.numel()), real)
+        ok, blocks_judged, of_drafter = _check(session, plain, tie_out, produced, scheduled, stream, int(prompt.numel()), real)
         passed, judged = passed and ok, judged + blocks_judged
+        compared = tuple(dict.fromkeys((*compared, *of_drafter)))
         if session.check_kernels:
             unobserved = unobserved or session.traced.unobserved
         digest.update(b"".join(int(i).to_bytes(4, "little") for i in produced))
@@ -1055,7 +1107,7 @@ def _draft_run(args) -> int:
             _say(f"{DRAFT_TAG} token ids and kept counts of {len(dumped)} prompt(s) written to {os.path.basename(args.dump_tokens)}")
     weights = "checkpoint weights, greedy decoding" if real else "seeded weights: the output is not language"
     _say(f"{DRAFT_TAG} {weights}; ids hash {digest.hexdigest()[:12]}")
-    _say(f"{DRAFT_TAG} {_drafter_line(session)}")
+    _say(f"{DRAFT_TAG} {_drafter_line(session, compared, tuple(session.draft_called))}")
     verdict = _verdict(args.stack, passed, judged, unobserved)
     if unwritten:  # the run is done and its verdict stands, but what was asked for is not there
         _say(f"{DRAFT_TAG} ERROR {'; '.join(unwritten)} (the run itself: {verdict})")
