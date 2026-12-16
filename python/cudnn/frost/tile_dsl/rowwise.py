@@ -297,6 +297,31 @@ def block_reduce(value, lane, warp, slots, warps, *, kind, order, index_limit=No
     return _block_max_index(best, index, lane, warp, slots, warps, index_limit, redux)
 
 
+@cute.jit
+def _lane_group_sum_ascending(value, steps: cutlass.Constexpr[int]):
+    for step in cutlass.range_constexpr(steps):
+        value = value + cute.arch.shuffle_sync_bfly(value, offset=1 << step)
+    return value
+
+
+def lane_group_sum_ascending(value, lanes):
+    """The sum of one ``Float32`` per lane over each aligned group of ``lanes`` consecutive lanes of a warp, returned in EVERY
+    lane of the group: ``log2(lanes)`` butterfly steps with the offsets 1, 2, 4, ... (``v = v + shuffle(v, lane ^ offset)``).
+    That is the ASCENDING pairing -- the balanced binary tree over the group's values in lane order -- and the first level of
+    ``block_reduce(..., order="ascending")`` cut at the group.  A reduction that closes inside a warp (the 16 lanes of a
+    half-warp that own one head of a row) needs nothing else: no slot array, no barrier.
+
+    ``lanes`` is a Python int, a power of two in 2 .. 32; anything else is a ``ValueError`` raised before any operation is
+    emitted.  The pairing is part of the bytes: ``tile_dsl.pointwise.lane_group_sum`` pairs in the opposite order (offsets
+    ``lanes / 2 .. 1``) and returns other bits on some groups.
+
+    CALLER OBLIGATIONS: the block is full warps and every thread reaches the call exactly once, under compile-time control flow
+    only (the shuffles use the full-warp mask); no value is a NaN where the result's bits matter."""
+    if isinstance(lanes, bool) or not isinstance(lanes, int) or not 2 <= lanes <= WARP or lanes & (lanes - 1):
+        raise ValueError(f"lane_group_sum_ascending: lanes must be a power of two in 2 .. {WARP}, got {lanes!r}")
+    return _lane_group_sum_ascending(value, lanes.bit_length() - 1)
+
+
 # ---------------------------------------------------------------------------
 # Row helpers: eight 16-bit elements per thread, as one vector.  ``addr`` is the byte address of the vector's first element
 # (``(tensor.iterator + element).toint()``); the vector is 16 bytes for the 16-bit forms and 8 bytes for the E4M3 codes, and

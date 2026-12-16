@@ -24,7 +24,7 @@ repository implements as ``cudnn.frost.tile_dsl.pointwise.nvfp4_block_scale_glob
 writes the same codes and the same block scales for the same bf16 values.  For the conversion of whole 128-row bands with a caller
 workspace and another rounding rule use ``cudnn.ops.nvfp4_block_scale_quantize_forward``.
 
-Served (declined otherwise, by name): ``width`` 5120; ``rows`` 1 .. 1024 (a RUNTIME kernel argument); ``x`` bf16 ``[rows, width]``;
+Served (declined otherwise, by name): ``width`` 5120; ``rows`` 1 .. 8192 (a RUNTIME kernel argument); ``x`` bf16 ``[rows, width]``;
 ``scale`` one fp32 element (0-d or ``[1]``; by contract a finite positive value in ``2**-100 .. 2**100`` -- its value is never read
 on the host, and outside that range the reciprocal chain overflows or flushes); ``codes`` uint8 ``[>= rows, width / 2]`` (two codes
 per byte, the even element in the low nibble); ``scales`` E4M3 ``[>= scale_rows(rows), width / 16]`` in the 128 x 4 scale layout
@@ -321,7 +321,7 @@ class RowQuantizeFp4Decode:
     # ---- the form and the compile key ----
     def cfg_for(self, rows: int) -> Cfg:
         """The config a call of ``rows`` rows runs: the entry's ONE config at every served row count (a row count outside
-        1 .. 1024 raises its typed decline)."""
+        1 .. 8192 raises its typed decline)."""
         validate_rows(rows)
         return self.cfg
 
