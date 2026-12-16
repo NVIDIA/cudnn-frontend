@@ -15,11 +15,12 @@ import cudnn
 from cudnn import cpp_launcher
 from cudnn.engines.base import BaseEngine, CompiledPlan, require_stream
 
-from cudnn.frost.device import current_device, multiprocessor_count
+from cudnn.frost.buffers import data_ptr
+from cudnn.frost.device import compute_capability, current_device, multiprocessor_count
 from cudnn.frost.workspace import WorkspaceLayout, carve_plan
 from ..graph_analyzer import analyze
 from .common.context import forward_apply_context
-from .engine import FrostLaPlan, frost_la_gate, summary_support_gates
+from .engine import FrostLaPlan, LevelFacts, frost_la_gate, level_plan_refusal, summary_support_gates
 
 TMA_PORTS = frozenset({"q", "k", "v", "O", "O_pre", "z", "dO", "dQ", "dK", "dV", "state_checkpoints"})
 
@@ -137,7 +138,7 @@ class CompiledMamba2:
 
     def __init__(self, node, kernel_module):
         from .common.piece_chain import CHAIN_THREADS, LENGTH_RULE_PIECE_TOKENS, choose_pieces, piece_capacity, piece_table_layout, ragged_pieces
-        from .common.split_k import WORK_ITEM_FIELDS, compute_ideal_chunks, max_work_items, split_scratch_rows
+        from .common.split_k import WORK_ITEM_FIELDS, compute_ideal_chunks, level_scheduler_words, max_work_items, split_scratch_rows
         from .common.tail import GATE_WORDS, choose_tail
         from cuda.bindings.driver import CUstream
 
@@ -146,6 +147,7 @@ class CompiledMamba2:
 
         self.node = node
         self.warmup_launch = None
+        self.uncut_launch = None
         self.chain_launch = None
         self.chain_buffer_names = CHAIN_FORWARD_BUFFERS
         self.tail_buffer_names = TAIL_BUFFERS
@@ -214,6 +216,39 @@ class CompiledMamba2:
             and total >= LENGTH_RULE_PIECE_TOKENS  # the split table (plan, scan, walk) costs a short batch more than its cuts save
             and warmup_split_applies(self.dt_softplus, self.dt_min, self.dt_max)
         )
+        HK = node.inputs["k"].dim[1]
+        self.level_group = HO // HK if HK and HO % HK == 0 else 1
+        self.level_refusal = level_plan_refusal(
+            kernel_module,
+            LevelFacts(
+                io_name=self.io_name,
+                dim_k=K,
+                dim_v=V,
+                heads_out=HO,
+                heads_key=HK,
+                num_seqs=B,
+                rows=total,
+                b_t=self.b_t,
+                num_sm=self.num_sm,
+                compute_capability=compute_capability(self.device),
+                scheme="chain" if self.chain else "warmup" if self.split else "uncut",
+                batch_invariant=self.batch_invariant,
+                tail_pieces=self.tail.pieces if self.tail is not None else 0,
+                ragged_pieces=bool(self.ragged_pieces),
+                state_in_place=bool(
+                    self.overwrite_initial_state
+                    and self.has_final_state
+                    and "initial_state" in node.inputs
+                    and node.inputs["initial_state"].get_data_type().name == "FLOAT"
+                ),
+                folded_seed="preceding_state_update" in node.inputs or "composed_initial_state" in node.inputs,
+                checkpoints=bool(self.checkpoint or self.has_state_checkpoints),
+                context=bool(node.params.get("output_context", False)),
+            ),
+        )
+        self.level_plan = self.level_refusal is None
+        if self.level_plan:
+            self.tail = None
 
         self.output_context = bool(node.params.get("output_context", False))
         self.has_context = False
@@ -282,16 +317,19 @@ class CompiledMamba2:
             self.chain_rows = 4 * CHAIN_THREADS // K
         else:
             self.num_pieces = B
-            regions.append(("scheduler", layout.add(8), "int32", (2,)))
+            scheduler_words = level_scheduler_words(self.num_sm) if self.level_plan else 2
+            regions.append(("scheduler", layout.add(4 * scheduler_words), "int32", (scheduler_words,)))
             self.n_tiles = B * HO
             if self.split:
                 self.ideal = compute_ideal_chunks(total, HO, self.num_sm, self.b_t)
                 self.work_item_rows = max_work_items(total, B, HO, self.ideal, self.b_t, self.num_sm)
             else:
                 self.ideal = None
-                self.work_item_rows = self.n_tiles
+                self.work_item_rows = self.n_tiles + (self.num_sm - 1 if self.level_plan else 0)
             regions.append(("work_items", layout.add(self.work_item_rows * WORK_ITEM_FIELDS * 4), "int32", (self.work_item_rows, WORK_ITEM_FIELDS)))
             regions.append(("work_count", layout.add(4), "int32", (1,)))
+            if self.level_plan:
+                regions.append(("level_order", layout.add(self.work_item_rows * 4), "int32", (self.work_item_rows,)))
             if self.tail is not None or self.ragged_pieces:
                 off_gate = layout.add(4 * GATE_WORDS, align=16)
                 regions += [("gate", off_gate, "int32", (GATE_WORDS,)), ("ragged_enable", off_gate + 8, "int32", (1,))]
@@ -525,8 +563,11 @@ class CompiledMamba2:
             ),
             fold_buffers=fold_buffers,
         )
-        if self.warmup_launch is None:
-            self.warmup_launch = self.build_warmup_forward(
+        level_plan = self.level_plan and data_ptr(state0) == data_ptr(final_state)
+        buffers["level_order"] = region.get("level_order") if level_plan else None
+        launch = self.warmup_launch if level_plan == self.level_plan else self.uncut_launch
+        if launch is None:
+            launch = self.build_warmup_forward(
                 **buffers,
                 ragged_pieces=self.ragged_pieces,
                 ragged_unit_chunks=self.unit_chunks if self.ragged_pieces else 0,
@@ -545,9 +586,15 @@ class CompiledMamba2:
                 checkpoint_after_block=self.checkpoint_after_block,
                 device=self.device,
                 stream=stream,
+                level_plan=level_plan,
+                level_group=self.level_group,
             )
+            if level_plan == self.level_plan:
+                self.warmup_launch = launch
+            else:
+                self.uncut_launch = launch
         self.run_warmup_forward(
-            *self.warmup_launch,
+            *launch,
             **buffers,
             checkpoint_every_n_tokens=self.checkpoint,
             dt_min=self.dt_min,

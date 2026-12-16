@@ -617,6 +617,7 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
         tensors = (*op.operands.values(), op.scale, op.rstd, op.eps, op.factor, op.sf, op.sf_linear)
         self._dtypes = {t.uid: _dlpack_code_bits(t.get_data_type()) for t in tensors if t is not None}
         self._launches = {}
+        self._geometries = {}
         self.declared = self._launch(op.layouts)
         # The granule alignments depend on the class and the dtypes only, so every placement of the plan shares them.
         cfg = self.declared.compiled.config
@@ -652,7 +653,7 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
             from .kernel import launch_grid
 
             rows = layouts["X"].rows
-            schedule = schedule_for(self.cls, rows, self.part, self.sm_count)
+            schedule = schedule_for(self.cls, rows, self.part, self.sm_count, pdl=self.op.pdl)
             spans = {what: -(-self.element_bits[what] * lay.span(self.op.hidden) // 8) for what, lay in layouts.items()}
             sf_bytes = _scale_span(rows, self.op.hidden, self.op.quant, self.op.sf_layout) if self.op.sf is not None else 0
             sf_linear_bytes = sf_numel(rows, self.op.hidden, self.op.quant.block, "linear") if self.op.sf_linear is not None else 0
@@ -690,10 +691,25 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
         return cut
 
     def _geometry(self, pack) -> Dict[str, RowLayout]:
-        """The rows of every row operand in this execute: the declaration, or the overridden row axes."""
-        op = self.op
+        """The rows of every row operand in this execute: the declaration, or the overridden row axes. The rows are a
+        function of the overridden operands' uids, shapes and strides alone, so an execute with the overrides of an
+        earlier one takes its rows, and only new overrides are checked and cut into rows (a rejected one is never
+        remembered)."""
         if not pack.overridden:
-            return op.layouts
+            return self.op.layouts
+        native = pack.native
+        key = tuple(sorted((pack.uids[i], tuple(native.shape(i)), tuple(native.stride(i))) for i in pack.overridden))
+        layouts = self._geometries.get(key)
+        if layouts is None:
+            layouts = self._overridden_geometry(pack)
+            if len(self._geometries) >= self.MAX_LAUNCHES:
+                self._geometries.clear()
+            self._geometries[key] = layouts
+        return layouts
+
+    def _overridden_geometry(self, pack) -> Dict[str, RowLayout]:
+        """The rows of every row operand under this execute's overrides, checked."""
+        op = self.op
         if not self.overrides:
             raise ValueError(f"{NAME}: shape overrides require a graph built with is_override_shape_enabled=True")
         for tensor, what in ((op.scale, "scale"), (op.eps, "epsilon"), (op.factor, "scale of the quantized Y")):
@@ -872,7 +888,7 @@ class BatchInvariantRmsNormEngine(BaseEngine):
             raise NotImplementedError(reason)
         from ._schedule import select_schedule
 
-        select_schedule(op.rows, op.hidden, op.in_dtype, device, residual=op.residual, quant=op.quant, fp32_sum=op.fp32_sum)
+        select_schedule(op.rows, op.hidden, op.in_dtype, device, residual=op.residual, quant=op.quant, fp32_sum=op.fp32_sum, pdl=op.pdl)
         return op
 
     def build_plan(self, graph, plan, ctx=None):
@@ -886,9 +902,9 @@ class BatchInvariantRmsNormEngine(BaseEngine):
 
         cls = class_for(op.hidden, op.in_dtype, op.residual, op.quant, op.fp32_sum)
         part, sm_count = part_for(device, cls)
-        schedule = schedule_for(cls, op.rows, part, sm_count)
+        schedule = schedule_for(cls, op.rows, part, sm_count, pdl=op.pdl)
         overrides = bool(graph._cpp_graph_kwargs.get("is_override_shape_enabled"))
-        placements = reachable(cls, part, sm_count) if overrides else {schedule.knobs}
+        placements = reachable(cls, part, sm_count, op.pdl) if overrides else {schedule.knobs}
         kernels = {
             k: compile_config(
                 make_config(

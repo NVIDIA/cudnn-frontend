@@ -6,6 +6,8 @@ engines' dtype gates, and the compiled-plan wrapper their ``build_plan`` returns
 
 from __future__ import annotations
 
+from typing import NamedTuple, Tuple
+
 import cudnn
 from cudnn.engines.base import CompiledPlan, bind_ports
 from cudnn.frost import buffers
@@ -107,6 +109,76 @@ def summary_support_gates(engine: str, facts, graph) -> None:
     d_initial_state = node.outputs.get("d_initial_state")
     if d_final_state is not None and d_initial_state is not None and d_final_state.get_data_type() != d_initial_state.get_data_type():
         raise NotImplementedError(f"{engine}: d_final_state and d_initial_state dtypes must match")
+
+
+class LevelFacts(NamedTuple):
+    """What decides whether a forward plan takes the prefill kernel's levelled table (``level_plan_refusal``)."""
+
+    io_name: str
+    dim_k: int
+    dim_v: int
+    heads_out: int
+    heads_key: int
+    num_seqs: int
+    rows: int  # token rows of the batch
+    b_t: int
+    num_sm: int
+    compute_capability: Tuple[int, int]  # of the part the plan is built for
+    expand_num: int = 1  # GDP's sub-token expansion: the chunks of a token block, which a border never splits
+    scheme: str = "uncut"  # "uncut", or the scheme the plan chose in its place: chain, dv_split, warmup
+    batch_invariant: bool = False
+    tail_pieces: int = 0  # pieces of the chain tail the plan carries (0: no tail, or a value-width tail)
+    ragged_pieces: bool = False
+    state_in_place: bool = True  # one fp32 state table is the seed and receives the final state
+    folded_seed: bool = False  # preceding summaries or a composed initial state
+    checkpoints: bool = False
+    context: bool = False  # the forward leaves a context for the backward of the same tokens
+
+
+def level_plan_refusal(kernel_module, facts: LevelFacts):
+    """Why a forward plan keeps the uncut table, or ``None`` where it takes the levelled one.  The levelled table cuts a
+    (sequence, head) tile at a share border and runs it as two items that hand the fp32 state over through its stored
+    row, so it needs: the kernel's level build at this geometry; a plan that is the uncut one with nothing in front of or
+    behind the prefill (no chain group, value-width split, cut table or ragged pieces); a schedule that may depend on the
+    batch; one fp32 state table as seed and final state, with no folded seed; no checkpoint (a checkpoint row belongs to
+    one item); no context for a backward (its piece and tail tables are those of the plan above); a total that divides
+    into sequences of one length (the prologue checks the lengths themselves); value heads
+    in whole groups per key head; a shape the table can be laid out for, in the expanded chunks of a sub-token expansion
+    (whose token blocks a border never splits); and a cost below the plan the engine would run in its place by the model's margin
+    (``common/split_k.py``: ``level_plan_pays``, a CTA's share of the chunks and the table's overhead against the uncut
+    table or the chain tail).  Where the levelled table is taken it runs the whole batch: a tail -- the plan's last partial wave as a
+    launch of its own -- is dropped there."""
+    from .common.host import get_dtype
+    from .common.split_k import level_plan_pays, level_plan_shape
+
+    if not kernel_module.level_plan_form(get_dtype(facts.io_name), facts.dim_k, facts.dim_v):
+        return "level_plan_form"
+    if facts.scheme != "uncut":
+        return "scheme"
+    if facts.batch_invariant:
+        return "batch_invariant"
+    if facts.ragged_pieces:
+        return "tail"
+    if not facts.state_in_place or facts.folded_seed:
+        return "state"
+    if facts.checkpoints:
+        return "checkpoints"
+    if facts.context:
+        return "context"
+    if facts.expand_num < 1:
+        return "expand_num"
+    if facts.num_seqs < 1 or facts.rows % facts.num_seqs != 0:
+        return "lengths"
+    if facts.heads_key < 1 or facts.heads_out % facts.heads_key != 0:
+        return "heads"
+    group = facts.heads_out // facts.heads_key
+    n_tiles = facts.num_seqs * facts.heads_out
+    chunks = -(-(facts.rows // facts.num_seqs * facts.expand_num) // facts.b_t)
+    if not level_plan_shape(n_tiles, chunks, facts.num_sm, facts.heads_out, group, facts.expand_num):
+        return "shape"
+    if not (kernel_module.LEVEL_TEST and kernel_module.LEVEL_FORCE) and not level_plan_pays(n_tiles, chunks, facts.num_sm, group, facts.b_t, facts.tail_pieces):
+        return "cost"
+    return None
 
 
 def dense_layout_message(plan_name, ports, offender, rule="must have a stride-1 innermost dim (buffers pass straight to the kernel)") -> str:

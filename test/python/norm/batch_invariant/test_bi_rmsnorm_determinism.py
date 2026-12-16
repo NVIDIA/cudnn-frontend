@@ -497,6 +497,37 @@ def test_rejected_overrides_raise(bi_device, case, declared, width, shape, x_str
         )
 
 
+def test_an_execute_takes_rows_from_the_same_override_geometry_only(bi_device):
+    """The rows of an override are remembered by the overridden shapes and strides: after an accepted override, the
+    same shapes at another X row stride read the rows at that stride, the same shapes at a Y row stride the plan
+    cannot honor still raise (every time), and the first override still gives its bytes."""
+    rows, hidden = 32, 4096
+    w = weight(hidden, torch.bfloat16, 74, bi_device)
+    graph, _ = build(adversarial(64, hidden, torch.bfloat16, 73, bi_device), w, override=True)
+    xt, wt, et, yt = (graph.find_tensor(name) for name in ("X", "scale", "epsilon", "rmsnorm::Y"))
+    x = adversarial(rows, hidden, torch.bfloat16, 75, bi_device)
+    wide = torch.zeros(rows, 2 * hidden, dtype=torch.bfloat16, device=bi_device)
+    wide[:, :hidden] = x
+
+    def run(x_buf, x_strides, y_strides=(hidden, 1)):
+        y = torch.empty(rows, hidden, dtype=torch.bfloat16, device=bi_device)
+        graph.execute(
+            {xt: x_buf, wt: w.view(1, -1), et: torch.full((1, 1), EPS), yt: y},
+            override_uids=[xt.get_uid(), yt.get_uid()],
+            override_shapes=[[rows, hidden], [rows, hidden]],
+            override_strides=[list(x_strides), list(y_strides)],
+        )
+        torch.cuda.synchronize()
+        return {"y": y}
+
+    first = run(x, (hidden, 1))
+    assert_bitwise(run(wide, (2 * hidden, 1)), first, "the same shapes at another X row stride")
+    for _ in range(2):
+        with pytest.raises(ValueError, match="Y row stride"):
+            run(x, (hidden, 1), (hidden // 2, 1))
+    assert_bitwise(run(x, (hidden, 1)), first, "the first override again")
+
+
 @pytest.mark.parametrize(
     "case, match",
     [("short inverse RMS", "bytes"), ("X dtype", "declared dtype"), ("FP64 epsilon", "host FP32 scalar")],

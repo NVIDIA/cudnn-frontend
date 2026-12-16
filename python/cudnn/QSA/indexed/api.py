@@ -140,7 +140,10 @@ class _QsaIndexedPlan(APIBase):
                 else:
                     module = "fprop_sm100"
                 self.impl = importlib.import_module(f"cudnn.QSA.kernels.{module}")
-                self._compiled_kernel = self.impl.compile_kernel(dtype, self.hq, self.hkv, self.arch)
+                if module == "fprop_sm100" and self.arch in (100, 103):
+                    self._compiled_kernel = self.impl.compile_kernel(dtype, self.hq, self.hkv, self.arch, use_pdl=True)
+                else:
+                    self._compiled_kernel = self.impl.compile_kernel(dtype, self.hq, self.hkv, self.arch)
             else:
                 from cudnn.QSA import _backward as engine
 

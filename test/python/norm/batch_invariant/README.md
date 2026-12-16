@@ -30,9 +30,9 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/norm/batch_invar
     sharing warps, a cluster row), the codes and scales compared as rows and with an FP64 reference of the decoded
     values.
   - Every placement of the class, including staged prefetch and clusters, at its scheduled grid and at grids small
-    enough that each CTA or cluster walks many row groups; for classes up to 131072 elements (two blocks of the fold,
-    ragged and 2-byte granules, FP32), the first and last placement of each cluster size
-    ([every placement](test_bi_rmsnorm_cluster_placements.py) at L1).
+    enough that each CTA or cluster walks many row groups, without writing past the launch's last row; for classes up
+    to 131072 elements (two blocks of the fold, ragged and 2-byte granules, FP32), the first and last placement of each
+    cluster size ([every placement](test_bi_rmsnorm_cluster_placements.py) at L1).
   - The cluster's exchange of group sums under warm and poisoned launches with two CTAs per SM.
   - Programmatic dependent launch (`enable_pdl`): every graph kind computes the class, and a chain of launches, each
     normalizing the rows the one before wrote in another row order, gives the bytes of the chain without it, eagerly and
@@ -131,5 +131,7 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/norm/batch_invar
   the residual add (three over the FP32 sum), four with a copy of Y and both scale layouts (blocks of 32 with the add,
   the FP32 sum, rows of 10 blocks, and 65536 elements over clusters), and five of the 1x128 FP8 recipe (with the add,
   over the FP32 sum with a copy of Y, two rows per warp, a block per warp, clusters).
+- [Lean model](test_bi_rmsnorm_lean.py) keeps the generated classes and placements in `lean/BIRmsNorm/Cases.lean`
+  current; with `lake` installed it builds the model and checks its axioms.
 
 The [goldens](goldens/) are grouped by the test runtime hash. Each JSON file records its GPU and software versions.
