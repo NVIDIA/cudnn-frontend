@@ -742,6 +742,7 @@ A prompt pass feeds a chunk of every sequence at once and is held to the decode 
   own last line and seen failing on a planted defect per line -- on the reference stack as well, where a plain run
   checks nothing else.
 - A bound on what a check holds is part of its first line and of a test that pins what the bounded check does not see:
-  the pass check of a checkpoint run holds the first 64 prompt tokens and says `the first 64 of N`.
+  the pass check of a checkpoint run holds the first 64 prompt tokens and says `the first 64 of N`. A bound that is
+  a cost bound gets a flag that lifts it (`--pass-check-tokens`), so that a run of record can be held whole.
 - "This sample has no prefill kernel" was a constant in three files. A sentence about what the code does not have is
   formed from the plan, so that the first kernel row of a pass changes it without an edit.

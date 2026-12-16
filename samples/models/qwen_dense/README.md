@@ -2172,12 +2172,13 @@ counted into the run's last line: a pass that leaves one item wrong fails the li
 |---|---|---|
 | the seeded run | the whole prompt | 26 tokens, one pass |
 | a checkpoint | the first 64 prompt tokens, fed as a prompt of their own; the whole prompt where it is shorter | the comparison costs a decode step of the reference stack per held token and sequence; the first line names both counts (`the first 64 of 1,300 prompt tokens`) |
+| any run with `--pass-check-tokens N` | the first N prompt tokens (from 2), fed as a prompt of their own; with `all`, or where the prompt is shorter, the whole prompt | the count is the caller's: the run of record of a long prompt is held whole once, at that cost |
 | a stack whose decode step has a block on a kernel (by its plan, not by its name), held tokens whose last part is one token | the held tokens without the last | that part is a decode step on kernels, behind which no byte is gated; the passes are held byte for byte and the first line says so. Of the run's checks the `tokens` line alone holds that step -- it is fed in front of the steps whose blocks are judged: inside the band the family declares for its logits, and on finite values where it declares none (a checkpoint) |
 | a prompt of one token | nothing: `REPORTED` | it has no pass |
 
-What it does not hold, and who does. The passes behind the first 64 tokens of a checkpoint's prompt, and so the
-hand-over from one pass of such a prompt to the next: the host tests and the GPU cells hold whole prompts of several
-passes, and a host test pins this limit. A
+What it does not hold, and who does. Without `--pass-check-tokens all`, the passes behind the first 64 tokens of a
+checkpoint's prompt, and so the hand-over from one pass of such a prompt to the next: the host tests and the GPU cells
+hold whole prompts of several passes, a host test pins this limit, and the same test holds that the flag lifts it. A
 mix-up between the sequences of a checkpoint run: every sequence of such a run carries the same prompt, so rows of
 another sequence are the same bytes (the prompts of the seeded run differ, and the host tests feed a prompt per
 sequence). The second session's state and its record (two bytes per logit of every held token and sequence) are not

@@ -79,8 +79,8 @@ are: the same kernels, the same tokens, a host round trip per block.
 states no speed, and on a provider stack the tokens of a run on it can differ from the default route's.  The checks
 of a run feed both of their sides by the run's route, so a run on this one makes one check more, the pass check
 (``tie_out.pass_checks``): its passes against decode steps of the reference stack, line by line and byte for byte,
-on the whole prompt of the seeded run and on the first 64 prompt tokens of a checkpoint (the check costs a decode
-step of the reference stack per held token and sequence).
+on the whole prompt of the seeded run and on the first 64 prompt tokens of a checkpoint (``--pass-check-tokens N``
+or ``all`` holds another count: the check costs a decode step of the reference stack per held token and sequence).
 A line of it that fails is the run's ``[00] FAIL``, on the reference stack too.  ``--perf`` on the route times the
 same requests: the time to first token is the route's, and the report names the route, the parts and what serves
 a pass.  Not with draft tokens.
@@ -517,8 +517,10 @@ def _plain_run(args) -> int:
     # not), in an ordinary run and in the performance mode alike
     replayed = args.stack == SAMPLE_STACK and not args.no_capture
     routed = args.prompt_route == PROMPT_PASS  # the prompt in prompt passes; the default feeds it through the decode step
-    # what the pass check of such a run holds (None: the whole prompt): the seeded run's whole prompt, a checkpoint's first tokens
+    # what the pass check of such a run holds (None: the whole prompt): the flag's count, else the seeded run's whole prompt and a checkpoint's first tokens
     pass_tokens = PASS_CHECKED_TOKENS if real else None
+    if args.pass_check_tokens is not None:
+        pass_tokens = None if args.pass_check_tokens == "all" else args.pass_check_tokens
     runs = []  # (session, prompt sets) per sequence count; the later sessions run on the first one's weights
     for index, sequences in enumerate(args.sequences):
         if real:

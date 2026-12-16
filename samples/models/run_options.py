@@ -25,7 +25,7 @@ DEFAULT_PROMPT = "Why is the sky blue?"
 PROMPT_ROUTES = ("decode-step", "prompt-pass")
 PROMPT_PASS = "prompt-pass"
 #: with a checkpoint the pass check of a run on route prompt-pass holds this many prompt tokens, the first ones, fed as a prompt of their
-#: own -- a page of the attention cache: the comparison costs a decode step of the
+#: own -- a page of the attention cache -- unless ``--pass-check-tokens`` names another count: the comparison costs a decode step of the
 #: reference stack per held token and sequence.  The seeded run holds its whole prompt
 PASS_CHECKED_TOKENS = 64
 
@@ -162,8 +162,16 @@ def _arguments(argv):
         choices=PROMPT_ROUTES,
         help="how a prompt reaches its first new token.  decode-step (default): one decode step per prompt token.  prompt-pass: prompt passes over "
         "chunks of every sequence, each block of a pass a reference chain in every stack: the route states no speed, its tokens can differ from the "
-        "default route's on a provider stack, and the run holds its passes against decode steps of the reference stack in its last line"
-        '; see "The prompt pass" in samples/models/qwen_dense/README.md; not with draft tokens',
+        "default route's on a provider stack, and the run holds its passes against decode steps of the reference stack in its last line "
+        '(--pass-check-tokens); see "The prompt pass" in samples/models/qwen_dense/README.md; not with draft tokens',
+    )
+    parser.add_argument(
+        "--pass-check-tokens",
+        default=None,
+        metavar="N|all",
+        help="with --prompt-route prompt-pass: the prompt tokens the pass check holds, the first N (from 2) or all of them (default: the "
+        f"whole prompt of the seeded run, the first {PASS_CHECKED_TOKENS} prompt tokens with --model); the check costs a decode step of the "
+        "reference stack per held token and sequence",
     )
     parser.add_argument(
         "--provider",
@@ -231,6 +239,13 @@ def _arguments(argv):
         _perf_arguments(parser, args)
         if args.check_kernels and args.stack == "reference":
             parser.error("--check-kernels and --dump-census are for a provider stack; --stack reference checks nothing")
+    if args.pass_check_tokens is not None:
+        if args.prompt_route != PROMPT_PASS:
+            parser.error("--pass-check-tokens bounds the pass check, which a run on route prompt-pass makes; it needs --prompt-route prompt-pass")
+        if args.pass_check_tokens != "all":
+            if not args.pass_check_tokens.isdecimal() or int(args.pass_check_tokens) < 2:
+                parser.error(f"--pass-check-tokens {args.pass_check_tokens}: all, or a whole number from 2 (a pass has two tokens or more)")
+            args.pass_check_tokens = int(args.pass_check_tokens)
     if args.model is None and (args.prompt or args.messages):
         parser.error("--prompt and --messages need --model: the seeded model has no language")
     if args.model is None and (args.text_out is not None or args.no_stream):

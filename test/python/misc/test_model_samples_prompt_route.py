@@ -6,8 +6,8 @@ feeds its prompt in prompt passes instead of one decode step per prompt token, a
 
 * the flag: its two routes, the default, its ``--help`` text, and what it refuses, each by its sentence;
 * the pass check (``tie_out.pass_checks``): the passes of a run against decode steps of the reference stack, on the
-  whole prompt or on its first tokens, what it holds on a stack other than the reference stack, and its stated
-  limit;
+  whole prompt or on its first tokens, what it holds on a stack other than the reference stack, its stated limit,
+  and the flag that sets how many prompt tokens a run holds (``--pass-check-tokens``);
 * the verdict: a run on the route counts its pass check into its own last line, on the reference stack too -- a pass
   that leaves one thing wrong fails the line of that item, and the run ends in ``[00] FAIL``;
 * wrong routes, each failing for the reason it names: a run that does not take the route it was asked for, a default
@@ -225,6 +225,14 @@ def test_the_flag_names_two_routes_and_the_default_feeds_decode_steps(monkeypatc
     assert usage([*ROUTED, "--draft-tokens", "2"]) == refused + "one pass of the drafter"
     assert usage([*ROUTED, "--speculative-config", '{"method": "mtp", "num_speculative_tokens": 2}']).startswith(refused)
     assert sample._arguments(["--prompt-route", "decode-step", "--draft-tokens", "2"]).drafting, "the default route, named: the run with draft tokens"
+    # how many prompt tokens the pass check of a run holds: unset (the program's rule), a count from 2, or all of them -- with the route alone
+    assert sample._arguments(ROUTED).pass_check_tokens is None and sample._arguments([]).pass_check_tokens is None
+    assert sample._arguments([*ROUTED, "--pass-check-tokens", "130"]).pass_check_tokens == 130
+    assert sample._arguments([*ROUTED, "--pass-check-tokens", "all"]).pass_check_tokens == "all"
+    needs = "--pass-check-tokens bounds the pass check, which a run on route prompt-pass makes; it needs --prompt-route prompt-pass"
+    assert usage(["--pass-check-tokens", "all"]) == needs and usage(["--prompt-route", "decode-step", "--pass-check-tokens", "64"]) == needs
+    for count in ("1", "0", "-3", "2.5", "many", ""):
+        assert usage([*ROUTED, "--pass-check-tokens", count]) == f"--pass-check-tokens {count}: all, or a whole number from 2 (a pass has two tokens or more)"
 
     with pytest.raises(SystemExit) as stop:
         sample._arguments(["--help"])
@@ -234,8 +242,11 @@ def test_the_flag_names_two_routes_and_the_default_feeds_decode_steps(monkeypatc
         "decode-step (default): one decode step per prompt token.",
         "prompt-pass: prompt passes over chunks of every sequence, each block of a pass a reference chain in every stack: the route states no speed",
         "its tokens can differ from the default route's on a provider stack",
-        "the run holds its passes against decode steps of the reference stack in its last line; see",
+        "the run holds its passes against decode steps of the reference stack in its last line (--pass-check-tokens)",
         'see "The prompt pass" in samples/models/qwen_dense/README.md; not with draft tokens',
+        "--pass-check-tokens N|all",
+        "the prompt tokens the pass check holds, the first N (from 2) or all of them (default: the whole prompt of the seeded run, the first 64 prompt "
+        "tokens with --model); the check costs a decode step of the reference stack per held token and sequence",
         "unless --prompt-route prompt-pass feeds it in prompt passes",
         "A run on that route keeps a bf16 copy of every weight a pass multiplies on beside what its stack holds",
         "about 51 GiB of bf16 copies more on the stack native",
@@ -469,6 +480,37 @@ def test_a_run_on_the_route_counts_its_pass_check_into_its_own_verdict(monkeypat
     assert not [line for line in plain if "pass check" in line or "prompt passes" in line or "prompt pass" in line], "a default run names no pass"
     assert all(f"prefill route: decode step, {tokens} tokens x one step" in line for line in _starting(plain, "first token "))
     assert _starting(plain, "[00] seeded weights: the output is not language; ids hash ") == hashed, "the same tokens by either route"
+
+
+@pytest.mark.L0
+def test_the_flag_sets_how_many_prompt_tokens_the_pass_check_of_a_run_holds(monkeypatch, capsys):
+    """``--pass-check-tokens`` under ``main()``, the seeded run on the reference stack.  Without the flag the seeded run holds its
+    whole prompt; ``all`` and a count past the prompt hold the same; a smaller count holds the first tokens, fed as a
+    prompt of their own.  The line that announces the check and the check's own first line say it in the same
+    words, both counts named."""
+    sample = _sample_on_the_cpu(monkeypatch)
+
+    def held(arguments):
+        code, lines = _run(sample, capsys, [*REFERENCE, *ROUTED, "--sequences", "2", *arguments])
+        assert code == 0 and lines[-1] == "[00] RAN reference stack (no provider checked)", "\n".join(lines[-12:])
+        said, heads = _starting(lines, "[00] pass check: "), _starting(lines, "pass check (")
+        assert len(said) == len(heads) == 1
+        words = heads[0][len("pass check (") :].split("; the passes of stack ", 1)[0]
+        assert said[0] == f"[00] pass check: the prompt's passes against decode steps of the reference stack, a decode step per held prompt token ({words})"
+        tokens = int(_starting(lines, "[00] decoding: ")[0].split("[00] decoding: ", 1)[1].split(" ", 1)[0])
+        return tokens, words, _starting(lines, "prompt passes against decode steps (")[0]
+
+    tokens, words, compared = held([])
+    whole = f"the whole prompt of {tokens} tokens"
+    assert (
+        tokens > 9
+        and words == whole
+        and compared == f"prompt passes against decode steps (2 sequences, a prompt of {tokens} tokens fed as {tokens} tokens; 3 layers)"
+    )
+    assert held(["--pass-check-tokens", "all"])[1:] == (whole, compared) and held(["--pass-check-tokens", str(tokens + 40)])[1:] == (whole, compared)
+    _, words, compared = held(["--pass-check-tokens", "8"])
+    assert words == f"the first 8 of {tokens} prompt tokens, fed as a prompt of their own"
+    assert compared == "prompt passes against decode steps (2 sequences, a prompt of 8 tokens fed as 8 tokens; 3 layers)"
 
 
 def _not_handed_over(state, before):

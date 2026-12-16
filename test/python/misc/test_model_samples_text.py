@@ -1569,8 +1569,9 @@ def test_a_checkpoint_run_on_route_prompt_pass_writes_the_text_of_the_default_ro
     the first-token line names the route, the parts of the prompt and what serves a pass; the run says that its
     prompt goes through prompt passes; behind its report it holds its passes against decode steps of the reference
     stack -- the whole prompt, which is shorter than the bound of a checkpoint run -- and its last line stands on
-    that.  A longer prompt is held on its first 64 tokens, and the line names both counts.
-    A run at several sequence counts names the parts of a prompt per count
+    that.  A longer prompt is held on its first 64 tokens, and the line names both counts; ``--pass-check-tokens
+    all`` holds it whole, and then a pass that is wrong only behind the first page -- which the bounded check does
+    not see -- is the run's ``[00] FAIL``.  A run at several sequence counts names the parts of a prompt per count
     where they differ, before its first load."""
     directory = _checkpoint_directory(tmp_path / "tiny-checkpoint")
     sample = _sample_on_the_cpu(monkeypatch)
@@ -1618,10 +1619,42 @@ def test_a_checkpoint_run_on_route_prompt_pass_writes_the_text_of_the_default_ro
     head = f"pass check (the first 64 of {tokens} prompt tokens, fed as a prompt of their own; the passes of stack reference against decode steps of the reference stack)"
     assert lines[lines.index(head) + 1] == "prompt passes against decode steps (1 sequence, a prompt of 64 tokens fed as 64 tokens; 2 layers)"
 
-    # several sequence counts: the chunk of a pass follows the count, and the line in front of the load names the parts per count
-    from model_samples import loop
-    from model_samples.qwen_dense import configs
+    # --pass-check-tokens: the whole prompt, or another count of its first tokens
+    code = sample.main([*routed, "--pass-check-tokens", "all"])
+    lines = capsys.readouterr().err.splitlines()
+    assert code == 0 and lines[-1] == "[00] RAN reference stack (no provider checked)", "\n".join(lines[-12:])
+    whole = f"pass check (the whole prompt of {tokens} tokens; the passes of stack reference against decode steps of the reference stack)"
+    assert announced + f"(the whole prompt of {tokens} tokens)" in lines
+    assert lines[lines.index(whole) + 1] == f"prompt passes against decode steps (1 sequence, a prompt of {tokens} tokens fed as {tokens} tokens; 2 layers)"
+    code = sample.main([*routed, "--pass-check-tokens", "66"])
+    lines = capsys.readouterr().err.splitlines()
+    assert code == 0 and announced + f"(the first 66 of {tokens} prompt tokens, fed as a prompt of their own)" in lines, "\n".join(lines[-12:])
 
+    # a pass that is wrong behind the first page of the attention cache alone: the bound of a checkpoint run does not see it, the whole prompt does
+    from model_samples import loop
+    from model_samples.qwen_dense import QwenDense, configs
+
+    prompt_pass = QwenDense.prompt_pass
+
+    def wrong_behind_the_first_page(self, call, weights, state, ids, tokens):
+        out = prompt_pass(self, call, weights, state, ids, tokens)
+        if state.position > configs.ATTENTION_PAGE:
+            state.pass_hidden.copy_(state.pass_hidden.roll(1, dims=1))  # the final-norm rows of another token
+        return out
+
+    with monkeypatch.context() as patched:
+        patched.setattr(QwenDense, "prompt_pass", wrong_behind_the_first_page)
+        code = sample.main(routed)
+        bounded = capsys.readouterr().err.splitlines()
+        assert (
+            code == 0 and bounded[-1] == "[00] RAN reference stack (no provider checked)"
+        ), "the stated limit of the bound: 64 tokens are held, and they are right"
+        code = sample.main([*routed, "--pass-check-tokens", "all"])
+        held = capsys.readouterr().err.splitlines()
+    assert code == 1 and held[-1] == "[00] FAIL", "\n".join(held[-14:])
+    assert [line[2:20].strip() for line in held if line.endswith("    FAIL")] == ["last rows"], "the line of the item, and no other"
+
+    # several sequence counts: the chunk of a pass follows the count, and the line in front of the load names the parts per count
     def no_load(self):
         raise AssertionError("reached a load")
 
