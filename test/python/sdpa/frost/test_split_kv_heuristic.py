@@ -571,6 +571,24 @@ def test_bi_swap_split_checks_batch_and_chunks_on_their_own_axes(device_cc, d):
     assert any(k.split_kv == 65535 for k in split_plans(b=1, h_q=1, h_kv=1, s_kv=65535 * 512))
 
 
+@pytest.mark.parametrize("d", [128, 256])
+@pytest.mark.parametrize("batch", [1, 2, 8, 16])
+@pytest.mark.parametrize("s_kv", [1024, 2048, 4096])
+def test_bi_sm107_cluster_fold_leads_within_its_grid_budget(d, batch, s_kv):
+    """On SM107 the swap-AB split folded in its cluster leads a small decode grid from 2 chunks while units x chunks stays
+    within BI_SM107_FOLD_CTAS_PER_SM per SM; past it, a split that still leads runs the two-launch form first."""
+    from cudnn.sdpa.fwd.heuristics import BI_SM107_FOLD_CTAS_PER_SM
+
+    sms, h_kv = 208, 8 if d == 128 else 2
+    plans = _bi_plans(b=batch, h_q=4 * h_kv, h_kv=h_kv, s_kv=s_kv, d_qk=d, d_v=d, page_size=64, device_cc=(10, 7), device_sm_count=sms)
+    name, first = plans[0]
+    units, chunks = batch * h_kv, s_kv // 512
+    if units * chunks <= BI_SM107_FOLD_CTAS_PER_SM * sms and 2 * units <= sms:
+        assert name == "sdpa_fwd_sm107_bi_swap" and first.cluster_reduce and first.split_kv == chunks, plans[:2]
+    else:
+        assert not first.cluster_reduce, plans[:2]
+
+
 @pytest.mark.parametrize("group", [4, 6, 8])
 @pytest.mark.parametrize("batch", [1, 4, 16, 100])
 def test_bi_swap_split_leads_by_its_own_unit_count(group, batch):

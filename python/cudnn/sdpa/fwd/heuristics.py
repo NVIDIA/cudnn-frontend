@@ -5072,6 +5072,9 @@ BI_SWAP_D64_SPLIT_MIN_CHUNKS = 4
 # BI_SM107_SPLIT_WIDE_UNITS units: below that its partials and fixup launch cost more than the shorter walk saves.
 BI_SM107_SPLIT_MIN_CHUNKS = {64: 5, 128: 4, 256: 5}
 BI_SM107_SPLIT_WIDE_UNITS = 32
+# Without the fixup launch the swap-AB split folded in its cluster (CLUSTER_K_REDUCE) leads from 2 chunks while its grid
+# (units x chunks) is at most this many CTAs per SM; at D64 also only over at most BI_SM107_SPLIT_WIDE_UNITS units.
+BI_SM107_FOLD_CTAS_PER_SM = 1.25
 # The decode-optimized class's 2-Q placement leads a dense-Q prefill whose 2-Q grid holds at least this many CTAs per SM
 # for each 512-key chunk it merges through memory.
 BI_2Q_DECODE_CTAS_PER_SM_CHUNK = 6
@@ -5165,6 +5168,7 @@ def _recommend_batch_invariant(kind, facts, offered):
         # The prefill-optimized class has no KV split.
         chunks = owner.chunk_count(facts) if split_domain(facts) and facts.bi_class != "prefill_optimized" else 1
         splits = [False]
+        folds = (True, False)
         if chunks > 1:
             g = facts.h_q // facts.h_kv
             pack_g = 1
@@ -5202,7 +5206,24 @@ def _recommend_batch_invariant(kind, facts, offered):
                 split_leads = (2 * units <= sms and rows_fit) or gathered_split
                 if spec.capabilities.sm_lo == 107:
                     min_chunks = BI_SM107_SPLIT_MIN_CHUNKS.get(facts.d_qk, 4) * (2 if units > BI_SM107_SPLIT_WIDE_UNITS else 1)
-                    split_leads = split_leads and chunks >= min_chunks
+                    fold = SdpaFwdKnobs(
+                        sched_policy=SCHED_NATURAL,
+                        tile_m=tile_m,
+                        tile_n=tile_n,
+                        cga=1,
+                        pack_gqa=packs[0],
+                        split_kv=chunks,
+                        kv_chunk_split=1,
+                        cluster_reduce=True,
+                    )
+                    fold_leads = (
+                        spec.name in swap_names
+                        and units * chunks <= BI_SM107_FOLD_CTAS_PER_SM * sms
+                        and (facts.d_qk > 64 or units <= BI_SM107_SPLIT_WIDE_UNITS)
+                        and mismatch(spec.capabilities, facts, fold) is None
+                    )
+                    split_leads = split_leads and (fold_leads or chunks >= min_chunks)
+                    folds = (True, False) if fold_leads else (False, True)
             else:
                 split_leads = 3 * units <= sms and 4 * chunks >= units
             if split_leads:
@@ -5240,8 +5261,8 @@ def _recommend_batch_invariant(kind, facts, offered):
                     for tm in tile_ms:
                         for cga in cgas:
                             # The swap-AB split folds its chunks inside the launch where the cluster form serves it, ahead of
-                            # the two-launch form (the same bits, without the fixup launch).
-                            for fold in (True, False) if mode == 1 and spec.name in swap_names else (False,):
+                            # the two-launch form (the same bits, without the fixup launch), except past its SM107 grid budget.
+                            for fold in folds if mode == 1 and spec.name in swap_names else (False,):
                                 knobs = SdpaFwdKnobs(
                                     sched_policy=sched,
                                     tile_m=tm,
