@@ -1483,14 +1483,8 @@ def _nonpositive_scale(cfg):
 
 _SM10X = ((10, 0), (10, 3))
 
-# TEMPORARY: the backend engines that compute NaN for attn_scale <= 0 instead of refusing it, and the first backend
-# version that refuses it on every build (9.30.0 builds report one version, fixed or not).
+# TEMPORARY: the backend engines that compute NaN for attn_scale <= 0 on backends without the refusal.
 SCALE_FOLDING_NAN_ENGINES = (5, 7, 9, 10, 17, 18)
-SCALE_FOLDING_NAN_FIXED_IN = 93100
-
-
-def _backend_may_fold_nonpositive_scale():
-    return cudnn.backend_version() < SCALE_FOLDING_NAN_FIXED_IN
 
 def _paged_window_nan(cfg, cc):
     """A served case of test_sdpa_paged_window_recycled_pages_*: the batch-invariant class is served on SM90, and on
@@ -1513,27 +1507,27 @@ KNOWN_ISSUES = [
     ),
     # cuDNN backend: runtime-compiled engines return NaN for attn_scale <= 0 (eng8 is correct). No backend
     # engine serves the d512 backward these graphs use, so that cell never reaches it. Fixed backends refuse the scale
-    # at execute instead, and every 9.30.0 build reports one version, fixed or not: TEMPORARY, below
-    # SCALE_FOLDING_NAN_FIXED_IN accept either outcome; from it the refusal is a plain decline and a mismatch fails.
+    # at execute instead, and no version tells them apart (9.30.0 and 9.31 builds exist both ways): TEMPORARY, accept
+    # either outcome until every tested backend carries the refusal, then drop these entries.
     KnownIssue(
         "NVBug 7197634",
         r"^eng9_",
         r"mismatches",
-        lambda cfg, cc: _backend_may_fold_nonpositive_scale() and cc == (9, 0) and _nonpositive_scale(cfg) and cfg.is_infer and not cfg.is_ragged,
+        lambda cfg, cc: cc == (9, 0) and _nonpositive_scale(cfg) and cfg.is_infer and not cfg.is_ragged,
         or_backend_refusal=True,
     ),
     KnownIssue(
         "NVBug 7197634",
         r"^eng(5|7|10)_",
         r"mismatches",
-        lambda cfg, cc: _backend_may_fold_nonpositive_scale() and cc in _SM10X and _nonpositive_scale(cfg) and (cfg.is_infer or cfg.d_qk <= 256),
+        lambda cfg, cc: cc in _SM10X and _nonpositive_scale(cfg) and (cfg.is_infer or cfg.d_qk <= 256),
         or_backend_refusal=True,
     ),
     KnownIssue(
         "NVBug 7197634",
         r"^eng(10|17|18)_",
         r"mismatches",
-        lambda cfg, cc: _backend_may_fold_nonpositive_scale() and cc == (10, 7) and _nonpositive_scale(cfg) and (cfg.is_infer or cfg.d_qk <= 256),
+        lambda cfg, cc: cc == (10, 7) and _nonpositive_scale(cfg) and (cfg.is_infer or cfg.d_qk <= 256),
         or_backend_refusal=True,
     ),
     # This forward leg ignores the bound THD offsets at head_dim 64.
