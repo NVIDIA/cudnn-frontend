@@ -95,6 +95,7 @@ def test_sm80_bodies_row_lists_last_on_later_parts(monkeypatch, cc):
 
     monkeypatch.setattr(engines, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.0")))
     monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+    monkeypatch.setattr(buffers, "cutedsl_compiler_version", lambda: None)
     monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
     offered = next(f for f in manifest.MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()
     row = offered["sdpa_fwd_prefill_sm80_later_parts"]
@@ -117,6 +118,7 @@ def test_thd_record_without_port_tensors_gets_no_sm80_kernel_row(monkeypatch, cc
 
     monkeypatch.setattr(engines, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.0")))
     monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+    monkeypatch.setattr(buffers, "cutedsl_compiler_version", lambda: None)
     monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
     offered = next(f for f in manifest.MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()
     facts = _facts(device_cc=cc, thd=True, h_kv=2, s_q=512, s_kv=512, d_qk=320, d_v=320, dtype=cudnn.data_type.BFLOAT16, bottom_right=True)
