@@ -5452,6 +5452,8 @@ def recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
 
 def _sm80_later_part_plan(facts, offered: Dict[str, int]) -> List[PlanConfig]:
     """The SM80 bodies compiled for a later part: one fallback entry, after every row written for the part."""
+    if facts.thd and any(t is None for t in (facts.q_t, facts.k_t, facts.v_t, facts.o_t)):
+        return []  # a THD facts record without port tensors (a placement probe) has no layout for this row's admission to read
     for spec in ENGINE_SPECS:
         engine_id = offered.get(spec.name)
         if engine_id is None or spec.name != "sdpa_fwd_prefill_sm80_later_parts":
