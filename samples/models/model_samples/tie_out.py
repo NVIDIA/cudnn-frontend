@@ -1486,18 +1486,22 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     ``decode`` keeps a row of every step of the prompt (``record_steps``): one whose record is shorter than the prompt
     is refused, since the logits behind a part would then be compared with nothing.  ``decode`` is a plain session, one
     token per sequence a step: one built with draft tokens keeps the rows of its prompt in another record than the
-    one read here, and is refused by name.  Every refusal comes in front of the first reset: the sessions stand where
-    they stood."""
+    one read here, one built with ``tokens=`` feeds no prompt, and each is refused by name.  Both refusals come in front
+    of the first reset: the sessions stand where they stood.  What ``prefill`` itself refuses -- prompts of two lengths,
+    a prompt of no token -- is refused behind it: the sessions are reset by then."""
     if session.prefill_route != PROMPT_PASS or decode.prefill_route == PROMPT_PASS:
         raise ValueError(f"prompt_checks compares a session on route {PROMPT_PASS} with a session on route decode-step")
     if decode.sequences != session.sequences or decode.weights is not session.weights or decode.weights is None:
         raise ValueError("prompt_checks compares two sessions of the same sequences on one load (share=), both loaded")
     if decode.tokens != 1 or decode.draft_tokens is not None:
-        raise ValueError(
-            "prompt_checks compares with a plain session on route decode-step, one token per sequence a step; this one is built with draft tokens "
-            f"(draft_tokens={decode.draft_tokens!r}, {decode.tokens} tokens per sequence a step): the rows of its prompt are not in the record this "
-            "comparison reads"
-        )
+        if decode.draft_tokens is not None:
+            built = (
+                f"with draft tokens (draft_tokens={decode.draft_tokens!r}, {decode.tokens} tokens per sequence a step): the rows of its prompt are not in "
+                "the record this comparison reads"
+            )
+        else:
+            built = f"with tokens={decode.tokens} ({decode.tokens} tokens per sequence a step): it feeds no prompt through decode steps"
+        raise ValueError(f"prompt_checks compares with a plain session on route decode-step, one token per sequence a step; this one is built {built}")
     calls = [list(prompts)] if isinstance(prompts[0], torch.Tensor) else [list(call) for call in prompts]
     asked = sum(int(call[0].numel()) for call in calls)
     if decode.record_steps < asked:

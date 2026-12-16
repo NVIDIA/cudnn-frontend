@@ -131,10 +131,11 @@ REFERENCE_ROWS = (
 def _pair(sequences, capacity, paged=False, model=None, decode_keeps=None, decode_more=None, kernels=None, **more):
     """Two sessions of the tiny model on one load, the reference stack on the CPU: one feeds its prompt through decode
     steps, the other in prompt passes.  ``paged``: the attention cache of the second is paged, with its tables (the
-    preparation of its decode step asks for pages); the first one's stays plain.  ``decode_keeps``: the steps the
-    first one records (default: every step).  ``decode_more`` / ``more``: further arguments of the first / the second
-    (another stack, overrides).  ``kernels``: ``"decode"`` or ``"passes"``, the session whose decode step is put on
-    provider rows (``_on_provider_rows``).  -> ``(decode, passes)``, loaded."""
+    preparation of its decode step asks for pages); the first one's stays plain -- with ``"decode"`` the first one's
+    is paged and the second one's stays plain.  ``decode_keeps``: the steps the first one records (default: every
+    step).  ``decode_more`` / ``more``: further arguments of the first / the second (another stack, overrides, another
+    capacity).  ``kernels``: ``"decode"`` or ``"passes"``, the session whose decode step is put on provider rows
+    (``_on_provider_rows``).  -> ``(decode, passes)``, loaded."""
     from model_samples import Session, TextIO
 
     model = _tiny_model() if model is None else model
@@ -146,7 +147,7 @@ def _pair(sequences, capacity, paged=False, model=None, decode_keeps=None, decod
         _on_provider_rows({"decode": decode, "passes": passes}[kernels])
     if paged:
         with _a_block_asks_for_a_page():
-            passes.resolve()
+            (decode if paged == "decode" else passes).resolve()
     decode.plan_table([passes])
     decode.load()
     passes.load()
@@ -655,34 +656,44 @@ def test_the_lines_of_the_cross_route_check():
 
 
 @pytest.mark.L0
-def test_a_row_written_behind_the_prompt_fails_the_cache_line_between_caches_of_two_layouts(monkeypatch):
+@pytest.mark.parametrize(
+    "paged, decode_more, held",
+    [(True, None, (2 * PAGE, 80)), ("decode", None, (80, 2 * PAGE)), (True, {"capacity": 200}, (2 * PAGE, 200))],
+    ids=["pass-paged", "decode-paged", "plain-longer"],
+)
+def test_a_row_written_behind_the_prompt_fails_the_cache_line_between_caches_of_two_layouts(monkeypatch, paged, decode_more, held):
     """A paged cache against a plain one has no bytes to compare whole, and the line still says "every row behind them".  So
-    every position both caches hold is read position by position, and the rest of the paged cache's last page -- past
-    the end of the plain one -- is held to the zeros of a reset state.  A pass that writes a row behind the prompt fails
-    the attention-cache line, and no other, wherever the row lands: at the first position behind the prompt, at the
-    last one both hold, and at the first and the last of what the paged cache alone holds.  A write at the prompt's
-    last position fails it as a row of the prompt."""
+    every position both caches hold is read position by position, and what one of them holds past the end of the other
+    -- the rest of a paged cache's last page, or of a plain cache that is the longer one -- is held to the zeros of a
+    reset state.  A row written behind the prompt fails the attention-cache line, and no other, wherever it lands: at
+    the first position behind the prompt, at the last one both hold, and at the first and the last of what one cache
+    alone holds.  That is so with the cache of the passes paged, with the cache of the decode steps paged, and with a
+    plain cache that holds more positions than the paged one (``held``: the positions the two hold).  A write at the
+    prompt's last position fails the line as a row of the prompt."""
     from model_samples import tie_out
     from model_samples.qwen_dense import QwenDense
 
-    decode, passes = _pair(3, 80, paged=True)
+    decode, passes = _pair(3, 80, paged=paged, decode_more=decode_more)
     prompts = _prompts(3, 70)
     assert tie_out.prompt_checks(passes, decode, prompts).ok
     mine, theirs = passes.state.layers[1], decode.state.layers[1]
-    assert type(mine) is not type(theirs) and (mine.pages * mine.page, theirs.k.shape[2]) == (2 * PAGE, 80), "a paged cache and a plain one"
+    positions = tuple(cache.pages * cache.page if hasattr(cache, "pool") else cache.k.shape[2] for cache in (mine, theirs))
+    assert type(mine) is not type(theirs) and positions == held, "a paged cache and a plain one"
+    both, longest = min(held), max(held)
     prompt_pass = QwenDense.prompt_pass
 
     def writes_at(position):
         def wrong(self, call, weights, state, ids, tokens):
             out = prompt_pass(self, call, weights, state, ids, tokens)
             row = torch.full((3, 2, 8), 0.5, dtype=torch.bfloat16)  # one key row and one value row of every sequence
-            state.layers[1].write(position, row, row)
+            # into the cache that holds the position: that of the passes, and behind its end that of the decode steps, reset by then
+            (state if position < held[0] else decode.state).layers[1].write(position, row, row)
             return out
 
         return wrong
 
     behind, past = "layer 1 (a row behind the prompt)", "layer 1 (a row behind the prompt, past the end of the other cache)"
-    for position, where in ((69, "layer 1"), (70, behind), (79, behind), (80, past), (2 * PAGE - 1, past)):
+    for position, where in ((69, "layer 1"), (70, behind), (both - 1, behind), (both, past), (longest - 1, past)):
         monkeypatch.setattr(QwenDense, "prompt_pass", writes_at(position))
         made = tie_out.prompt_checks(passes, decode, prompts)
         monkeypatch.setattr(QwenDense, "prompt_pass", prompt_pass)
@@ -696,7 +707,8 @@ def test_a_decode_session_built_with_draft_tokens_is_refused_in_front_of_the_fir
     """The comparison reads the record a plain decode session keeps of its steps.  A session built with draft tokens feeds its
     prompt through decode steps too, and keeps their rows in another record: held against it, the first new token
     would fail on rows that were never written.  It is refused by name, in front of the first reset -- both sessions
-    stand where they stood."""
+    stand where they stood.  A session of several tokens a step that has no draft tokens (``tokens=``) feeds no prompt
+    at all: it is refused there too, and the message names what it was built with, not draft tokens."""
     from model_samples import Session, TextIO, tie_out
 
     model = _tiny_model()
@@ -712,6 +724,15 @@ def test_a_decode_session_built_with_draft_tokens_is_refused_in_front_of_the_fir
     with pytest.raises(ValueError, match=r"built with draft tokens \(draft_tokens=1, 2 tokens per sequence a step\)"):
         tie_out.prompt_checks(passes, drafted, prompts)
     assert (passes.state.position, drafted.state.position) == (5, 0), "refused in front of the first reset"
+    several = Session(model, text, tokens=3, **common)
+    routed = Session(model, text, share=several, prefill=ROUTE, **common)
+    several.plan_table([routed])
+    several.load()
+    routed.load()
+    routed.prefill(prompts)
+    with pytest.raises(ValueError, match=r"built with tokens=3 \(3 tokens per sequence a step\): it feeds no prompt through decode steps") as refused:
+        tie_out.prompt_checks(routed, several, prompts)
+    assert "draft" not in str(refused.value) and (routed.state.position, several.state.position) == (5, 0), "refused in front of the first reset"
 
 
 # ---------------------------------------------------------------------- wrong loops
