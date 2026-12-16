@@ -1,5 +1,9 @@
-# Copyright (c) 2026 by FlashInfer team.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Adapted from FlashInfer's flashinfer/batch_invariant/sampling/schedule.py (e9d1911de3dc).
+
 """``lse.row`` config space, ownership maps and placements (the row engine's shape on vocabulary rows).
 
 Pure integer logic shared by the CuTe kernel (trace time), the symbolic tracer and the Lean model. Canonical constants:
@@ -168,10 +172,10 @@ class LSEConfig:
         )
 
     def placement(self, N: int):
-        """This config as a :class:`flashinfer.batch_invariant.canon.Placement` of the row reductions: CTA ``c`` of the
+        """This config as a :class:`cudnn.quantize.batch_invariant.canon.Placement` of the row reductions: CTA ``c`` of the
         cluster owns blocks ``[c Kp / C, (c + 1) Kp / C)`` and warp ``w`` of it ``[w Kp / (W C), (w + 1) Kp / (W C))``
         within (block = reg x warp x cta), lane = lane, elem = reg."""
-        from ..canon import Placement
+        from cudnn.quantize.batch_invariant.canon import Placement
 
         self.validate(N)
         return Placement.make(
@@ -193,8 +197,8 @@ class LSEConfig:
 # ---- the group form of the re-reading members (kernel.py) ---------------------------------------------------------------------
 # A re-reading member runs its thread's share of `blocks_per_warp` blocks as groups of G blocks in a runtime loop (full groups
 # unpredicated, the boundary group predicated, dead groups skipped). G is a property of the member -- never of M or of the
-# part -- chosen on the 2026-12 sweeps of both parts (B200, Rubin NVL8): it sets how many loads a thread has in flight and how
-# many registers the fragments take (8 G for fp32, 4 G for a packed 16-bit vector), i.e. the CTAs an SM holds.
+# part -- chosen on sweeps of both parts (B200, Rubin NVL8): it sets how many loads a thread has in flight and how many
+# registers the fragments take (8 G for fp32, 4 G for a packed 16-bit vector), i.e. the CTAs an SM holds.
 GROUP_NARROW_VEC = 4  # members with a vector under this many elements take the mixed-width form (the register cost of fp32)
 MIX_MAX = GROUP_NARROW_VEC  # elements per piece of the mixed-width form (16 bytes of fp32, 8 bytes of a 16-bit dtype)
 GROUP_MIN_BLOCKS = 4  # blocks per thread from which a re-reading member takes the group form (two groups of two)
@@ -241,8 +245,8 @@ def group_blocks(cfg: "LSEConfig", N: int, elem_bytes: int, row_output: bool, en
         G = 8
     elif cfg.cluster > 1:
         # two passes of a cluster member (its re-reads come from L2: registers, i.e. CTAs per SM, matter more than loads in
-        # flight): 16 loads per group -- 8 blocks of 4-element vectors, 16 of 8-element ones (2026-12-01: the 16-bit picks
-        # +11-17 % on the B200 over 8 blocks, -2 % .. 0 on the Rubin NVL8; 32 loads per group lose on both)
+        # flight): 16 loads per group -- 8 blocks of 4-element vectors, 16 of 8-element ones (the 16-bit picks +11-17 % on the
+        # B200 over 8 blocks, -2 % .. 0 on the Rubin NVL8; 32 loads per group lose on both)
         G = 2 * cfg.vec_elems
     else:  # two passes of a single CTA (its re-reads come from memory): long groups, many loads in flight
         G = 32 if T <= 512 else 8 * (2 if wide else 1)
@@ -252,7 +256,7 @@ def group_blocks(cfg: "LSEConfig", N: int, elem_bytes: int, row_output: bool, en
 def grouped_placement(cfg: "LSEConfig", N: int, G: int):
     """The member's placement with the block digit's register factor split into (G, kpw / G): the same tree (the pairwise
     over a thread's adjacent blocks is the pairwise over its groups of the pairwise within a group), executed as groups."""
-    from ..canon import Placement
+    from cudnn.quantize.batch_invariant.canon import Placement
 
     kpw = cfg.blocks_per_warp(N)
     if not (G >= 2 and kpw % G == 0 and kpw // G >= 2):
@@ -316,7 +320,7 @@ def all_valid_configs(N: int, elem_bytes: int = 2, max_threads: int = 1024) -> L
 
 
 def reread_cluster_configs(N: int, elem_bytes: int = 2) -> List[LSEConfig]:
-    """The re-reading cluster members (2026-12): one row per cluster, every CTA re-reads its own share of the row. A cluster
+    """The re-reading cluster members: one row per cluster, every CTA re-reads its own share of the row. A cluster
     of C CTAs keeps 1 / C of the single-CTA members' rows in flight, so the second and third reads of a row come from L2
     instead of memory; with the group form they lead the register clusters wherever a row is over ~128 KB. Each at the
     row's widest vector and at vector width 1 (the mixed-width form: the same aligned pieces on an aligned row, twice the
@@ -399,7 +403,7 @@ def shared_default_config(N: int, M: int, elem_bytes: int, sm_count: int, row_ou
     return _rule(int(N), int(M), int(elem_bytes), int(sm_count), bool(row_output), True)
 
 
-# The B200-class parts (SM100 and SM103) in the throughput regime (the 2026-12-01 whole-space sweep on the B200 at 256 .. 16384 rows x {49155,
+# The B200-class parts (SM100 and SM103) in the throughput regime (a whole-space sweep on the B200 at 256 .. 16384 rows x {49155,
 # 128256, 131072, 151643, 151936} x bf16 / f32, every member timed, CUPTI kernel time with L2 flushed). The parts disagree
 # physically here, so the rule is keyed by the SM count: the B200's 126 MB L2 holds a wave of re-read rows up to ~256 KB, so its
 # single-CTA re-read forms lead where the Rubin-class picks are register clusters; its unpadded long fp32 rows want the 8-CTA
@@ -411,8 +415,8 @@ def shared_default_config(N: int, M: int, elem_bytes: int, sm_count: int, row_ou
 # The picks do not depend on M within the regime, so a deployment compiles no more kernels.
 # The family is keyed by the SM count, the dispatcher's only part dependence (a forced ``sm_count`` -- another SKU's pick, a
 # green-context partition -- takes the same rule), so every part below the bound takes these rules: the SM100 parts (B200
-# 148, GB200 152) and the SM103 parts (B300 / GB300), whose picks they are too (a B300 run in the review of #10261: the
-# picks 1.8-2.0x over the previous ones, geomean, no cell slower). The Rubin-class parts (SM107) keep the rule below.
+# 148, GB200 152) and the SM103 parts (B300 / GB300), whose picks they are too (a B300 run: the picks 1.8-2.0x over the
+# previous ones, geomean, no cell slower). The Rubin-class parts (SM107) keep the rule below.
 B200_FAMILY_SM_MAX = 180
 B200_RULE_ROW_BYTES_MIN = 128 * 1024  # the sweeps' coverage starts here (shorter rows keep the general rule)
 B200_F32_CLUSTER_MIN = 256 * 1024  # fp32 rows from here take the 128-thread register cluster (the 65536-row sweep: C4 1.2-1.5x over the re-read)
@@ -421,7 +425,7 @@ B200_V1_ELEMS_PER_THREAD = 128  # odd rows: the thread count that gives this man
 B200_V1_KP_MIN = 64  # ... from this many blocks of the padded tree (odd vocabularies over 8192 elements)
 
 
-# The long rows in the throughput regime, both parts (2026-12-01, the candidate sweeps of the group form at 1024 / 4096 rows x
+# The long rows in the throughput regime, both parts (the candidate sweeps of the group form at 1024 / 4096 rows x
 # {32000 .. 262144, the odd 49155 / 151643} x bf16 / f32 on the B200 and the Rubin NVL8): a
 # RE-READING CLUSTER of 128-thread CTAs with about TP_LONG_BLOCKS blocks of the tree per CTA. A cluster of C CTAs keeps 1 / C of
 # the single-CTA forms' rows in flight, so the second and third reads of a row come from L2 instead of memory (a three-read
@@ -436,23 +440,23 @@ B200_V1_KP_MIN = 64  # ... from this many blocks of the padded tree (odd vocabul
 # member of that cluster (the mixed-width form; on an aligned row its loads are the wide member's 16-byte pieces). The rows a
 # wave keeps in flight must fit L2 for the second read to come from it: at 128 KB per CTA the wide member's 48 registers admit
 # 10 CTAs per SM = ~190 MB in flight against the B200's 126 MB L2, the narrow member's 96 registers admit 5 = ~95 MB
-# (2026-12-01, B200, 4096 rows, log_probs: 151936 733 -> 524 us, 262144 1254 -> 900 us, vLLM's kernel 750 / 1300; fewer CTAs
+# (B200, 4096 rows, log_probs: 151936 733 -> 524 us, 262144 1254 -> 900 us, vLLM's kernel 750 / 1300; fewer CTAs
 # per SM than that -- 256 / 512 threads of the narrow form -- lose 1.5-2x). At 512 blocks (64 KB per CTA) the wide member's
 # wave fits and it leads (492 vs 563 us at 128256). The three-pass members show no such step (their outputs double the bytes
 # in flight; the wide member is the best or within noise at all three row lengths), and the Rubin class's 16-CTA clusters
 # keep 64 KB per CTA at these rows (its wide pick within 1.00-1.15 of the best member).
 #   The two-pass members on aligned rows take this rule only from TP_LONG_SCALAR_KP_MIN blocks. Below it a READ-ONCE register
 # cluster exists (512 bytes kept per thread: the earlier rules' pick), and it leads the re-reading cluster up to ~1000-4000
-# rows (FlashInfer entries on the B200, main / branch at 256 / 1024 / 4096 / 16384 rows: fp32 65536 0.87 / 0.79 / 1.01 / 1.10,
+# rows (the entries on the B200, earlier pick / this rule at 256 / 1024 / 4096 / 16384 rows: fp32 65536 0.87 / 0.79 / 1.01 / 1.10,
 # fp32 128256 0.83 / 0.92 / 1.09 / 1.08, bf16 128256 0.86 / 0.97 / 1.12 / 1.28 -- 0.87 / 0.95 / 1.15 on 8-byte vectors; the
-# rule is constant in M, so those rows keep the earlier pick: no cell there changes against the pre-campaign dispatcher).
+# rule is constant in M, so those rows keep the earlier pick).
 #   The single-CTA pick (C <= 2: the 16-bit rows of 256 blocks on the B200 class) takes 8-BYTE vectors there: with an fp32
-# output (log_softmax; softmax as vLLM calls it) the 16-byte member trails the pre-campaign register pick by 5-9 % and the
+# output (log_softmax; softmax as vLLM calls it) the 16-byte member trails the earlier register pick by 5-9 % and the
 # 8-byte one leads it by 10-20 %; with a 16-bit output the 8-byte member ties the register pick (the 16-byte one leads by
 # 8-15 %: the dispatcher does not see the output dtype, so the member that never trails).
 TP_LONG_KP_MIN = 256  # blocks of the padded tree (rows over 32768 elements)
 TP_LONG_KP_MIN_RUBIN = 512  # ... the Rubin class's aligned rows from here: at 256 blocks its earlier picks lead up to ~2000
-#   rows (2026-12-01, Rubin NVL8, fp32 65536 row outputs, main / this rule at 256 / 1024 / 4096 rows: 0.86 / 0.93 / 1.08; the
+#   rows (Rubin NVL8, fp32 65536 row outputs, earlier pick / this rule at 256 / 1024 / 4096 rows: 0.86 / 0.93 / 1.08; the
 #   B200 class gains 1.16-1.5x there at every row count; the odd rows gain 1.5-3x on both)
 TP_LONG_BLOCKS = 64  # blocks per CTA of an fp32 row: 64 KB
 TP_LONG_BLOCKS_NARROW = 128  # ... of a 16-bit row (64 KB again) and of the narrow-vector members (a register per element)
@@ -538,7 +542,7 @@ def _rule_b200_tp(
     if row_output:
         return member(512, short_vec if Kp >= 512 else vec, "reread")
     if Kp >= 512:
-        return None  # 2026-12-01: with the group form the register cluster of the general rule leads it there (1.1-1.25x)
+        return None  # with the group form the register cluster of the general rule leads it there (1.1-1.25x)
     return member(256, short_vec, "reread")
 
 

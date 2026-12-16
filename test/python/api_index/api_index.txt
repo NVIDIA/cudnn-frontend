@@ -1757,6 +1757,8 @@ cudnn.ops.layer_norm_forward_jax
 cudnn.ops.lm_head_logprob_backward_jax
 cudnn.ops.lm_head_logprob_forward_jax
 cudnn.ops.lm_head_logprob_jax
+cudnn.ops.log_probs_forward
+cudnn.ops.log_softmax_forward
 cudnn.ops.mamba2_backward_jax
 cudnn.ops.mamba2_forward_jax
 cudnn.ops.mamba2_summary_backward_jax
@@ -1810,6 +1812,7 @@ cudnn.ops.sdpa_forward_jax
 cudnn.ops.simplified_sparse_attention_forward
 cudnn.ops.simplified_sparse_attention_forward_jax
 cudnn.ops.simplified_sparse_attention_reserve
+cudnn.ops.softmax_forward
 cudnn.ops.swiglu_quantize_backward
 cudnn.ops.swiglu_quantize_forward
 cudnn.ops.zero_centered_rmsnorm_backward

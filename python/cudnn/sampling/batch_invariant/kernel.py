@@ -1,5 +1,9 @@
-# Copyright (c) 2026 by FlashInfer team.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Adapted from FlashInfer's flashinfer/batch_invariant/sampling/kernel.py (e9d1911de3dc).
+
 """The ``lse.row`` CuTe-DSL kernel: one CTA group per row, two canonical passes (max, sum) driven by the canon engine,
 then the requested outputs.
 
@@ -13,7 +17,37 @@ The vocabulary ``N`` is a *runtime* argument: a kernel is compiled per ``Kp`` bu
 every ``N`` of the bucket. Elements beyond ``N`` read as ``-inf`` (the fragments are filled before the predicated
 loads), the identity of both trees (``spec`` digits' ``identity_note``), so the bucket kernel computes the spec of
 every ``N`` it serves. A temperature is either one host-computed ``c`` (scalar / none) or a per-row tensor, from which
-the kernel forms ``c = div(LOG2E, T_row)`` with the same ``div.rn``.
+the kernel forms ``c = div(LOG2E, T_row)`` with the same ``div.rn``. The operands a specialisation does not read (the
+row output of a scalar mode, ``lse``, the token ids and their log-probabilities, the per-row temperatures) are compiled
+out: ``None`` at compile and at launch, read only under the ``const_expr`` of the mode or the temperature form.
+
+Shared memory (one dynamic allocation per CTA) and its releases (``python/cudnn/AGENTS.md`` Rule 11):
+
+========  =====================================  =========================================  ==========================================
+buffer    written                                read                                       released (rewritten / freed) behind
+========  =====================================  =========================================  ==========================================
+smem_x    once per CTA by ``cp.async``           by the thread that copied each element     never refilled: no release site
+          (``stage == "smem"``)                  (every pass)
+xbuf      the cross-warp exchange of each pass   by the row's warps (``ld.shared``) after   the CTA barrier in front of the next
+          (``W > 1``), one word per lane         the publishing CTA barrier                 exchange's stores (barrier 0), which
+                                                                                            follows a store to ``sink`` of the
+                                                                                            release-zero fold of every word this
+                                                                                            thread loaded from ``xbuf`` in the
+                                                                                            previous exchange
+cbuf      the cross-CTA exchange of each pass    by the cluster's CTAs                      the cluster barrier in front of the next
+          (``C > 1``), one word per lane         (``ld.shared::cluster``) after the         exchange's stores and the final one before
+                                                 publishing cluster barrier                 exit: each ``barrier.cluster.arrive``
+                                                                                            follows a store to ``sink`` of the
+                                                                                            release-zero fold of every word this
+                                                                                            thread loaded from a peer's ``cbuf``
+                                                                                            since its previous arrive
+sink      one word per thread (``W > 1`` or      never                                      not a stage: the store only orders the
+          ``C > 1``)                                                                        loads before the barrier or the arrive
+========  =====================================  =========================================  ==========================================
+
+The release-zero is the kernel's last argument (the host passes the literal 0) and its only use is
+``release_zero(rz_arg)``; the folds are integer instructions on the loaded registers' bits, so no floating-point
+operation of the dataflow moves.
 """
 
 from __future__ import annotations
@@ -26,8 +60,16 @@ from cutlass import Float32, Int32, Int64
 from cutlass._mlir.dialects import arith, llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-from .. import canon, jit
-from .cute_ext import CuteF32
+from cudnn._cutlass_compat import AddressSpace, SmemAllocator
+from cudnn.frost.compiled_cache import compile_cached
+from cudnn.frost.device import device_context, resolve_device
+from cudnn.frost.tile_dsl.consume import consumed_zero, release_zero
+from cudnn.linear_attention.batch_invariant.gdn.ptx import st_shared_u32
+from cudnn.quantize.batch_invariant import canon
+from cudnn.quantize.batch_invariant.blocks import compile_options
+from cudnn.quantize.batch_invariant.cute_ext import CuteF32
+from cudnn.quantize.batch_invariant.layout import sanitize_symbol_name
+
 from .schedule import (
     BLOCK,
     LANES,
@@ -54,7 +96,8 @@ from .spec import (
 
 NEG_INF = float("-inf")
 NAN = float("nan")
-LSE_MODULE = "batch_invariant_sampling_lse"  # the on-disk cache module of every lse.row kernel
+LSE_MODULE = "batch_invariant_sampling_lse"  # prefix of the compiled-object cache key of every lse.row kernel
+LSE_SYMBOL = "cudnn_bi_sampling_lse"  # the exported symbol of the cached object
 
 
 @cute.jit
@@ -160,7 +203,7 @@ def _piece_load(gX, dtype, pieces):
     vals = [None] * V
     for off, n in pieces:
         src = cute.make_tensor(
-            cute.make_ptr(dtype, addr + off * eb, cute.AddressSpace.gmem, assumed_align=n * eb),
+            cute.make_ptr(dtype, addr + off * eb, AddressSpace.gmem, assumed_align=n * eb),
             cute.make_layout(n),
         )
         f = cute.make_rmem_tensor(cute.make_layout(n), dtype)
@@ -176,7 +219,7 @@ def _piece_store(gY, dtype, pieces, ys):
     addr = gY.iterator.toint()
     for off, n in pieces:
         dst = cute.make_tensor(
-            cute.make_ptr(dtype, addr + off * eb, cute.AddressSpace.gmem, assumed_align=n * eb),
+            cute.make_ptr(dtype, addr + off * eb, AddressSpace.gmem, assumed_align=n * eb),
             cute.make_layout(n),
         )
         f = cute.make_rmem_tensor(cute.make_layout(n), dtype)
@@ -347,7 +390,14 @@ class _CutePeers(canon.Peers):
     """The hardware peers of one thread: lane shuffles, the cross-warp exchange through this CTA's shared memory and,
     for the cluster members, the cross-CTA exchange through distributed shared memory (every CTA writes its per-lane
     partials to its own ``cbuf``, a cluster barrier (release / acquire) publishes them, every thread reads the
-    siblings' ``cbuf`` through ``mapa`` and combines them in factor order)."""
+    siblings' ``cbuf`` through ``mapa`` and combines them in factor order).
+
+    Every release of an exchange buffer follows the consumption of what this thread loaded from it (Rule 11): the CTA
+    barrier in front of a rewrite of ``xbuf`` follows a store of the release-zero fold of this thread's ``xbuf`` loads to
+    its ``sink`` word, and every cluster arrive after a cross-CTA exchange follows a store of the fold of this thread's
+    remote loads to the same word. Each exchange folds its loads right after loading them, so the fold, not every loaded
+    word, stays live until the release. ``rz`` is the kernel's :func:`release_zero`; ``sink`` / ``sink_slot`` the
+    per-thread word."""
 
     def __init__(
         self,
@@ -359,6 +409,9 @@ class _CutePeers(canon.Peers):
         cta_rank=None,
         c_live=None,
         c_min=0,
+        rz=None,
+        sink=None,
+        sink_slot=None,
     ):
         self.xbuf, self.group, self.warp_id, self.lane_id = (
             xbuf,
@@ -372,6 +425,10 @@ class _CutePeers(canon.Peers):
         self.c_live, self.c_min, self.ident = c_live, c_min, None
         self.n_exchanges = 0
         self.n_cluster_exchanges = 0
+        # what this thread loaded from each exchange buffer since that buffer's last release (the words, or their fold)
+        self.rz, self.sink, self.sink_slot = rz, sink, sink_slot
+        self.xbuf_loaded = []
+        self.cbuf_loaded = []
 
     def shuffle_xor(self, key, value, mask):
         if value is None:
@@ -383,7 +440,14 @@ class _CutePeers(canon.Peers):
             return self._exchange_cluster(step, state)
         keys = [k for k, v in state.items() if v is not None]
         if self.n_exchanges:
-            cute.arch.barrier()  # previous readers must finish before we overwrite
+            # previous readers must finish before we overwrite: a store to this thread's sink word of a zero computed from
+            # every value it loaded from xbuf in the previous exchange cannot issue before those loads returned, and the
+            # CTA barrier cannot pass the store. (A barrier whose ID carries the zero orders them too, but ptxas then
+            # reserves all 16 named barriers, which caps the kernel at 4 CTAs per SM.)
+            assert self.rz is not None and self.sink is not None, "the release of xbuf needs the release-zero and the sink (Rule 11)"
+            st_shared_u32(self.sink.iterator.toint() + self.sink_slot * 4, consumed_zero(self.xbuf_loaded, self.rz))
+            self.xbuf_loaded = []
+            cute.arch.barrier()
         for e, k in enumerate(keys):
             self.xbuf[self.group, e, self.warp_id, self.lane_id] = state[k]
         cute.arch.barrier()
@@ -396,12 +460,24 @@ class _CutePeers(canon.Peers):
         out = {k: [None] * step.radix for k in state}
         for e, k in enumerate(keys):
             out[k] = [self.xbuf[self.group, e, sid, self.lane_id] for sid in sib_ids]
+            self.xbuf_loaded.extend(out[k])
+        # folded now: the release's store reads the fold, and the loaded words need not stay live until it
+        self.xbuf_loaded = [consumed_zero(self.xbuf_loaded, self.rz)]
         return out
+
+    def _cluster_arrive(self):
+        """``barrier.cluster.arrive`` behind a store, to this thread's ``sink`` word, of a zero computed from every word it
+        loaded from a peer's ``cbuf`` since its previous arrive: the store cannot issue before those loads returned, and the
+        arrive (a release) cannot pass the store."""
+        assert self.rz is not None and self.sink is not None, "the release of cbuf needs the release-zero and the sink (Rule 11)"
+        st_shared_u32(self.sink.iterator.toint() + self.sink_slot * 4, consumed_zero(self.cbuf_loaded, self.rz))
+        self.cbuf_loaded = []
+        cute.arch.cluster_arrive()
 
     def _exchange_cluster(self, step, state):
         keys = [k for k, v in state.items() if v is not None]
         if self.n_cluster_exchanges:
-            cute.arch.cluster_arrive()  # the peers' readers of the previous exchange must finish before we overwrite
+            self._cluster_arrive()  # the peers' readers of the previous exchange must finish before we overwrite
             cute.arch.cluster_wait()
         for e, k in enumerate(keys):
             self.cbuf[self.group, e, self.lane_id] = state[k]
@@ -428,23 +504,27 @@ class _CutePeers(canon.Peers):
         out = {k: [None] * step.radix for k in state}
         for e, k in enumerate(keys):
             off = cute.crd2idx((self.group, e, self.lane_id), self.cbuf.layout) * 4
-            out[k] = [
-                _select(pr, _ld_shared_cluster_f32(b + off), Float32(self.ident)) if mb else _ld_shared_cluster_f32(b + off)
-                for b, mb, pr in zip(bases, maybe, present, strict=True)
-            ]
+            vals = []
+            for b, mb, pr in zip(bases, maybe, present, strict=True):
+                v = _ld_shared_cluster_f32(b + off)
+                self.cbuf_loaded.append(v)
+                vals.append(_select(pr, v, Float32(self.ident)) if mb else v)
+            out[k] = vals
+        # folded now: the next arrive's store reads the fold, and the remote words need not stay live until it
+        self.cbuf_loaded = [consumed_zero(self.cbuf_loaded, self.rz)]
         return out
 
     def finish(self):
         """No CTA leaves while a peer may still read its ``cbuf``."""
         if self.n_cluster_exchanges:
-            cute.arch.cluster_arrive()
+            self._cluster_arrive()
             cute.arch.cluster_wait()
 
 
-# PDL is a runtime launch argument of every kernel (2026-11-18): the `griddepcontrol` instructions are always emitted and inert
-# without the attribute. The temperature form STAYS a compile-time variant: folded as a runtime select, the plain kernels
-# inherited the per-row variant's cost (the host scale is a constant-bank operand in the plain kernel; the folded form loads the
-# dummy temperature and divides on the critical path before the sweep): +2-12 % on the plain softmax / log_probs cells on Rubin.
+# PDL is a runtime launch argument of every kernel: the `griddepcontrol` instructions are always emitted and inert without
+# the attribute. The temperature form STAYS a compile-time variant: folded as a runtime select, the plain kernels inherited
+# the per-row variant's cost (the host scale is a constant-bank operand in the plain kernel; the folded form loads the
+# temperature and divides on the critical path before the sweep): +2-12 % on the plain softmax / log_probs cells on Rubin.
 
 
 def _n_reg_steps(plan) -> int:
@@ -1177,6 +1257,8 @@ class LSERowKernel:
         b = self.rows * self.n_entries * self.W * LANES * 4 if self.W > 1 else 0
         if self.C > 1:
             b += self.rows * self.n_entries_cta * LANES * 4
+        if self.W > 1 or self.C > 1:
+            b += self.num_threads * 4  # the sink words of the releases (Rule 11)
         if self.cfg.stage == "smem":
             b += self.cfg.smem_tile_bytes(self.N, self.elem_bytes) + 128
         return b
@@ -1219,6 +1301,7 @@ class LSERowKernel:
             self._tv_layout(self.vec),
             self._tv_layout(self.vec_out),
             (self.rows, BLOCK),
+            Int32(0),  # the release-zero (Rule 11): always 0, and the kernel never learns it
         )
         if cutlass.const_expr(self.live):
             k.launch(
@@ -1264,7 +1347,9 @@ class LSERowKernel:
         tv_layout: cute.Layout,
         tv_layout_out: cute.Layout,
         tiler_mn: cute.Shape,
+        rz_arg: Int32,
     ):
+        rz = release_zero(rz_arg)  # the release-zero argument's only use (Rule 11)
         fp = CuteF32
         bidx, _, _ = cute.arch.block_idx()
         cute.arch.griddepcontrol_wait()  # no effect unless the launch carried the PDL attribute (a runtime launch argument)
@@ -1291,9 +1376,9 @@ class LSERowKernel:
         row_ok = row < M
         row_c = _select(row_ok, row, M - 1)  # an in-bounds row index for the per-row scalar loads of tail rows
 
-        # ---- smem: the staged tile, the cross-warp exchange, the cross-CTA exchange ----------------------------------
-        smem = cutlass.utils.SmemAllocator()
-        xbuf = cbuf = smem_x = None
+        # ---- smem: the staged tile, the cross-warp exchange, the cross-CTA exchange (and the releases' sink) ----------
+        smem = SmemAllocator()
+        xbuf = cbuf = smem_x = sink = None
         if cutlass.const_expr(self.cfg.stage == "smem"):
             smem_x = smem.allocate_tensor(
                 mX.element_type,
@@ -1312,6 +1397,8 @@ class LSERowKernel:
                 cute.make_layout((rows, self.n_entries_cta, LANES)),
                 byte_alignment=16,
             )
+        if cutlass.const_expr(W > 1 or self.C > 1):
+            sink = smem.allocate_tensor(Int32, cute.make_layout(self.num_threads), byte_alignment=16)
 
         # ---- tiled copies ----------------------------------------------------------------------------------------
         in_bits = self.vec * mX.element_type.width
@@ -1359,6 +1446,9 @@ class LSERowKernel:
             c_rank,
             c_live if self.live else None,
             self.C // 2 + 1,
+            rz=rz,
+            sink=sink,
+            sink_slot=warp_idx * LANES + lane_idx,
         )
         peers.ident = NEG_INF  # the max pass's identity (a sibling CTA that was not launched)
         if cutlass.const_expr(self.grp):
@@ -1551,6 +1641,8 @@ class LSERowKernel:
         peers.finish()
         cute.arch.griddepcontrol_launch_dependents()
 
+    kernel.set_name_prefix("cudnn")
+
 
 def _row_outputs(k, loader, kk, fy, nm, c, inv_s, nlg, out_dtype, fp):
     """The output elements of block ``kk`` (plain Python at trace time): ``z`` recomputed identically from the kept /
@@ -1576,7 +1668,7 @@ def kernel_name(
     k_slots: int = 1,
 ) -> str:
     # PDL is a runtime launch argument (enable_pdl is accepted and ignored): not in the name
-    return jit.sanitize_symbol_name(
+    return sanitize_symbol_name(
         f"lse_{mode.name}_{dtype_str}_Kp{Kp}_{cfg.describe()}_{'trow' if temp_rows else 'tconst'}" + (f"_k{k_slots}" if k_slots != 1 else "")
     )
 
@@ -1602,29 +1694,15 @@ def get_compiled_kernel(
     temp_rows: bool,
     enable_pdl: bool,
     k_slots: int = 1,
+    device=None,
 ):
-    """The compiled kernel serving vocabulary ``N``: one per (dtype, Kp bucket, config, mode, temperature form, id slots);
-    ``N``, ``M``, ``K``, the row stride and PDL are runtime arguments (``enable_pdl`` is accepted and ignored)."""
-    return _compile_bucket(*_key(dtype_str, N, cfg, mode, temp_rows, enable_pdl, k_slots))
-
-
-def precompile(
-    dtype_str: str,
-    N: int,
-    cfg: LSEConfig,
-    mode: Mode,
-    temp_rows: bool,
-    enable_pdl: bool,
-    k_slots: int = 1,
-) -> None:
-    """Compile the kernel serving ``N`` into the on-disk cache without loading it, outside the op family's module lock
-    (:func:`jit.precompile`): what a precompile pool's worker calls. ``get_compiled_kernel`` holds the lock for the whole build
-    (concurrent processes missing the same kernel compile it once), so workers compiling different kernels of one family
-    through it would run serially."""
-    jit.precompile(
-        LSE_MODULE,
-        *_spec(*_key(dtype_str, N, cfg, mode, temp_rows, enable_pdl, k_slots)),
-    )
+    """The compiled kernel serving vocabulary ``N``: one per (dtype, Kp bucket, config, mode, temperature form, id slots,
+    CUDA device); ``N``, ``M``, ``K``, the row stride and PDL are runtime arguments (``enable_pdl`` is accepted and
+    ignored). ``device`` is the CUDA ordinal (or ``torch.device``) the kernel is built for and launched on, the current
+    device when omitted. ``kernel(x, y, lse, ids, logp, temperature, c, M, N, K, pdl)`` with ``None`` in the slots of
+    the outputs and inputs the specialisation compiles out (no row output, no ``lse``, no token ids, no per-row
+    temperatures)."""
+    return _compile_bucket(*_key(dtype_str, N, cfg, mode, temp_rows, enable_pdl, k_slots), resolve_device(device))
 
 
 def _spec(
@@ -1636,13 +1714,14 @@ def _spec(
     enable_pdl: bool,
     k_slots: int = 1,
 ):
-    """The cache object's name and the compile function of one Kp bucket and specialisation."""
-    from ..fp_interface.cute import get_cutlass_dtype
+    """The cache object's name and the compile function of one Kp bucket and specialisation (``compile_fn(device)``,
+    called under that device's context)."""
+    from cudnn.quantize.batch_invariant.fp_interface.cute import get_cutlass_dtype
 
     dtype = get_cutlass_dtype(dtype_str)
     name = kernel_name(mode, dtype_str, Kp, cfg, temp_rows, enable_pdl, k_slots)
 
-    def compile_fn():
+    def compile_fn(device: int):
         obj = LSERowKernel(dtype, Kp, cfg, mode, temp_rows, k_slots)
         sym_m, sym_n = cute.sym_int(64), cute.sym_int(32)
 
@@ -1655,15 +1734,11 @@ def _spec(
             )
 
         def vector(dt, align):
-            # every per-row vector has its own size symbol: the FFI entry then checks ndim / dtype only, so the
-            # unused ones may be small dummies
+            # every per-row vector has its own size symbol: the FFI entry checks ndim / dtype only
             return cute.runtime.make_fake_tensor(dt, (cute.sym_int(32),), (1,), assumed_align=align)
 
-        # the row output shares the input's shape symbols when it is written; otherwise it is a dummy of any shape
-        y_shape = (sym_m, sym_n) if mode.row_output else (cute.sym_int(64), cute.sym_int(32))
-
         def ids(dt, align):
-            # the token ids and their log-probabilities: (rows, K) with their own size symbols (dummies when unused)
+            # the token ids and their log-probabilities: (rows, K) with their own size symbols
             return cute.runtime.make_fake_tensor(
                 dt,
                 (cute.sym_int(64), cute.sym_int(32)),
@@ -1671,16 +1746,17 @@ def _spec(
                 assumed_align=align,
             )
 
+        # the operands this specialisation does not read are compiled out: None here and at every launch (Rule 8, R3)
         args = (
             rows(dtype, cfg.vec_elems, (sym_m, sym_n)),
-            rows(obj.out_dtype, obj.vec_out, y_shape),
-            vector(Float32, 4),
-            ids(Int64, 8),
-            ids(Float32, 4),
-            vector(Float32, 4),
+            rows(obj.out_dtype, obj.vec_out, (sym_m, sym_n)) if mode.row_output else None,
+            vector(Float32, 4) if mode.lse else None,
+            ids(Int64, 8) if mode.logp else None,
+            ids(Float32, 4) if mode.logp else None,
+            vector(Float32, 4) if temp_rows else None,
         )
         stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
-        return cute.compile(
+        return compile_cached(
             obj,
             *args,
             Float32(1.0),
@@ -1689,7 +1765,9 @@ def _spec(
             Int32(1),
             Int32(0),
             stream_fake,
-            options="--enable-tvm-ffi",
+            cache_key=f"{LSE_MODULE}_v1_{name}",
+            symbol=LSE_SYMBOL,
+            options=compile_options(device),
         )
 
     return name, compile_fn
@@ -1697,6 +1775,9 @@ def _spec(
 
 @functools.cache
 def _compile_bucket(*key):
-    """Compile, or load from the cache, the kernel of one compile key (the serving path: the module lock is held for the
-    whole build)."""
-    return jit.build_and_load(LSE_MODULE, *_spec(*key))
+    """Compile, or load from the compiled cache, the kernel of one compile key (its last element the CUDA ordinal): the
+    in-process cache is keyed by the device as well, so a kernel never serves another device's launch."""
+    *spec_key, device = key
+    _, compile_fn = _spec(*spec_key)
+    with device_context(device):
+        return compile_fn(device)

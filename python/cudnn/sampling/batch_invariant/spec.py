@@ -1,9 +1,13 @@
-# Copyright (c) 2026 by FlashInfer team.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Adapted from FlashInfer's flashinfer/batch_invariant/sampling/spec.py (e9d1911de3dc).
+
 """``lse.row``: the canonical log-sum-exp dataflow over a logits row.
 
 Everything numeric lives here once, parameterised by an ``fp`` backend (the symbolic :class:`sterm.TermAlgebra`, the
-exact :mod:`flashinfer.batch_invariant.fp_interface.exact`, the CuTe :class:`cute_ext.CuteF32`): the two row reductions
+exact :mod:`cudnn.quantize.batch_invariant.fp_interface.exact`, the CuTe :class:`cute_ext.CuteF32`): the two row reductions
 and the chains around them.
 
 * ``m = max_j x_j``: the ``fmaxc`` tree over the row (elem fold from ``-inf``, pairwise blocks, pairwise lanes).
@@ -28,8 +32,9 @@ import hashlib
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional
 
-from ..canon import Digit, Reduction
-from ..fp_interface import exact as fp32
+from cudnn.quantize.batch_invariant.canon import Digit, Reduction
+from cudnn.quantize.batch_invariant.fp_interface import exact as fp32
+
 from .schedule import LANES, V, padded_blocks
 from .sterm import Term, TermAlgebra
 from .sterm import fingerprint_dag as fingerprint

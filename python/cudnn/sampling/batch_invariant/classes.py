@@ -1,30 +1,21 @@
-# Copyright (c) 2026 by FlashInfer team.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""The sampling classes' entries of the mode's registry (:data:`flashinfer.batch_invariant.CLASSES`): the class name and
-the fingerprint behind ``fingerprint("softmax", N=, dtype=, temperature=[, out_dtype=])``, ``fingerprint("log_softmax",
-N=, dtype=, temperature=[, out_dtype=])``, ``fingerprint("log_probs", N=, dtype=, temperature=[, top_k=, top_p=, min_p=,
-filter_apply_order=])`` (with a filter the kept-set log-probability: the row class's receipt joined with the support
-class's),
-``fingerprint("sampling_from_probs", N=, dtype=)``, ``fingerprint("sampling_from_logits", N=, dtype=[, temperature=])``,
-and the truncated samplers' ``fingerprint("top_k_sampling_from_probs", N=, dtype=)``,
-``fingerprint("top_p_sampling_from_probs", ...)``, ``fingerprint("min_p_sampling_from_probs", ...)``,
-``fingerprint("top_k_top_p_sampling_from_probs", N=, dtype=[, filter_apply_order=])`` and
-``fingerprint("top_k_top_p_sampling_from_logits", N=, dtype=[, filter_apply_order=, temperature=])``.
+#
+# Adapted from FlashInfer's flashinfer/batch_invariant/sampling/classes.py (e9d1911de3dc).
 
-The first three APIs run one class, ``lse.row``, whose specification is a function of the vocabulary ``N`` (the two row
+"""The receipts of the row class ``lse.row``: :func:`softmax_fingerprint`, :func:`log_softmax_fingerprint` and
+:func:`log_probs_fingerprint` (the fingerprints of ``cudnn.ops.softmax_forward``, ``cudnn.ops.log_softmax_forward`` and
+``cudnn.ops.log_probs_forward`` under ``batch_invariant=True``).
+
+The three APIs run one class, ``lse.row``, whose specification is a function of the vocabulary ``N`` (the two row
 trees), the input dtype (the output conversion of the probabilities; the leaves of a 16-bit input are its exact
 widenings, so ``softmax`` with ``out_dtype=torch.float32`` is the fp32 input's specification) and whether a temperature
-enters the scale (``c = LOG2E`` or ``div(LOG2E, T)``). The two samplers run the draw class ``sample.icdf.v1``
-(``draw_spec.py``): its specification is a function of the vocabulary (the sum tree and the prefix nodes read from it)
-and of whether the weights are the given probabilities or the ``lse.row`` weights of the logits; the input dtype is a
-validated dimension that enters nothing (the leaves of a 16-bit input are its exact widenings and the draw converts no
-output). The five truncated samplers run no class of their own: the kept set is ``support.row.v1`` (``support_spec.py``:
-the filter set and order, the selection rules, the vocabulary's sum tree and the weight form) and the draw over it is
-``sample.icdf.v1``'s reading of the masked tree, so their receipt joins the two fingerprints."""
+enters the scale (``c = LOG2E`` or ``div(LOG2E, T)``). The batch, the configuration the dispatcher picks, the SM count,
+PDL and the layout enter nothing. Two outputs with the same receipt, the same inputs and the same GPU architecture are the
+same bits; a receipt change is a release-note item. Light imports only: torch is imported only to name a ``torch.dtype``."""
 
 from __future__ import annotations
-
-from typing import Any, Dict
 
 _DTYPE_NAMES = {
     "bf16": "bf16",
@@ -80,141 +71,38 @@ def _log_softmax_fingerprint(N: int, dtype, temperature, out_dtype=None) -> str:
     return spec_fingerprint(int(N), in_fmt, bool(temperature), logprobs_cvt=cvt)
 
 
-def _draw_fingerprint(N: int, dtype, from_logits: bool = False, temperature: bool = False) -> str:
-    from .draw_spec import spec_fingerprint
-
-    in_fmt = _in_fmt(dtype)
-    return spec_fingerprint(int(N), bool(from_logits), in_fmt, bool(temperature))
+def _log_probs_fingerprint(N: int, dtype, temperature) -> str:
+    """``log_probs``'s receipt: the row class's (the token's chain is the log-softmax element's, the temperature form)."""
+    return _lse_row_fingerprint(N, dtype, temperature)
 
 
-def _support_fingerprint(N: int, dtype, filters, from_logits: bool, temperature: bool = False) -> str:
-    """The support class's fingerprint (``support_spec.py``): the filter set, the selection rules, the vocabulary
-    (the sum tree the kept mass is read from), the weight form (with or without a temperature in the scale) and the
-    output format. The class has no registry entry of its own: the truncated samplers' and ``log_probs``' receipts join
-    it (the operators' renormalisation entries keep their own kernels; a flag there is deferred)."""
-    from .support_spec import spec_fingerprint
-
-    return spec_fingerprint(filters, int(N), bool(from_logits), _in_fmt(dtype), bool(temperature))
+def _require_dims(op: str, **dims) -> None:
+    # a fixed dimension has no default: one passed as None is as missing as one left out
+    missing = [d for d, v in dims.items() if v is None]
+    if missing:
+        raise TypeError(f"{op} needs the fixed dimensions {missing}")
 
 
-def _log_probs_fingerprint(
-    N: int,
-    dtype,
-    temperature,
-    top_k=None,
-    top_p=None,
-    min_p=None,
-    filter_apply_order: str = "top_k_first",
-) -> str:
-    """``log_probs``'s receipt: the row class's, or with a filter the kept-set log-probability's -- the row class's (the
-    token's chain, the temperature form) joined with the support class's (the filter set and order, the vocabulary's
-    tree); the parameter values move nothing, their presence does."""
-    from .support_spec import Filters
-
-    base = _lse_row_fingerprint(N, dtype, temperature)
-    if top_k is None and top_p is None and min_p is None:
-        return base
-    filters = Filters(
-        top_k=1 if top_k is not None else None,
-        top_p=1.0 if top_p is not None else None,
-        min_p=0.0 if min_p is not None else None,
-        order=filter_apply_order,
-    )
-    return f"{base}+{_support_fingerprint(N, dtype, filters, True, bool(temperature))}"
+def softmax_fingerprint(N: int, dtype, temperature, out_dtype=None) -> str:
+    """The receipt of ``cudnn.ops.softmax_forward(..., batch_invariant=True)`` for vocabulary ``N``, the logits'
+    ``dtype`` (``torch.bfloat16`` / ``torch.float16`` / ``torch.float32`` or ``"bf16"`` / ``"f16"`` / ``"f32"``) and
+    whether a ``temperature`` is given (``bool(temperature)``; its value enters nothing). ``out_dtype=torch.float32`` names
+    the probabilities before the output conversion (the fp32 input's receipt); ``None`` or the input dtype the plain one.
+    Returns ``"lse-row-<16 hex digits>"``."""
+    _require_dims("softmax_fingerprint", N=N, dtype=dtype, temperature=temperature)
+    return _lse_row_fingerprint(N, dtype, temperature, out_dtype)
 
 
-def _draw_support_fingerprint(N: int, dtype, filters, from_logits: bool, temperature: bool = False) -> str:
-    """The truncated samplers' receipt: the draw class's fingerprint (the tree the kept mass and the prefixes are read
-    from) joined with the support class's (the kept set); no class of its own. For logits both halves embed the scale
-    ``c``, so a temperature in the scale is another receipt."""
-    return f"{_draw_fingerprint(N, dtype, from_logits, temperature)}+" f"{_support_fingerprint(N, dtype, filters, from_logits, temperature)}"
+def log_softmax_fingerprint(N: int, dtype, temperature, out_dtype=None) -> str:
+    """The receipt of ``cudnn.ops.log_softmax_forward(..., batch_invariant=True)``: the dimensions of
+    :func:`softmax_fingerprint`; ``out_dtype`` the input's 16-bit dtype names the 16-bit output member (the row
+    converted once to the input dtype, its own receipt), ``None`` or ``torch.float32`` the fp32 row."""
+    _require_dims("log_softmax_fingerprint", N=N, dtype=dtype, temperature=temperature)
+    return _log_softmax_fingerprint(N, dtype, temperature, out_dtype)
 
 
-def _top_k_sampling_fingerprint(N: int, dtype) -> str:
-    from .support_spec import Filters
-
-    return _draw_support_fingerprint(N, dtype, Filters(top_k=1), False)
-
-
-def _top_p_sampling_fingerprint(N: int, dtype) -> str:
-    from .support_spec import Filters
-
-    return _draw_support_fingerprint(N, dtype, Filters(top_p=1.0), False)
-
-
-def _min_p_sampling_fingerprint(N: int, dtype) -> str:
-    from .support_spec import Filters
-
-    return _draw_support_fingerprint(N, dtype, Filters(min_p=0.0), False)
-
-
-def _top_k_top_p_sampling_probs_fingerprint(N: int, dtype, filter_apply_order: str = "top_k_first") -> str:
-    from .support_spec import Filters
-
-    return _draw_support_fingerprint(N, dtype, Filters(top_k=1, top_p=1.0, order=filter_apply_order), False)
-
-
-def _top_k_top_p_sampling_logits_fingerprint(N: int, dtype, filter_apply_order: str = "top_k_first", temperature: bool = False) -> str:
-    from .support_spec import Filters
-
-    return _draw_support_fingerprint(
-        N,
-        dtype,
-        Filters(top_k=1, top_p=1.0, order=filter_apply_order),
-        True,
-        bool(temperature),
-    )
-
-
-def _draw_probs_fingerprint(N: int, dtype) -> str:
-    return _draw_fingerprint(N, dtype, False)
-
-
-def _draw_logits_fingerprint(N: int, dtype, temperature=False) -> str:
-    """The logits form's receipt: the draw over ``lse.row``'s weights, with or without a temperature in the scale."""
-    return _draw_fingerprint(N, dtype, True, bool(temperature))
-
-
-def register(classes: Dict[str, Any], class_info: Any) -> None:
-    """Add the sampling classes to the mode's registry (called by ``flashinfer.batch_invariant`` at import): ``softmax``,
-    ``log_softmax`` and ``log_probs`` take the vocabulary ``N``, the input ``dtype`` and whether a ``temperature`` is
-    given; ``softmax`` optionally ``out_dtype`` (f32: the probabilities before the output conversion), ``log_softmax``
-    optionally ``out_dtype`` (the input's 16-bit dtype: the converted row, the 16-bit output member);
-    ``sampling_from_probs`` and ``sampling_from_logits`` (the draw class) take ``N`` and the input ``dtype``,
-    ``sampling_from_logits`` optionally whether a ``temperature`` enters the scale; the five truncated samplers take ``N``
-    and ``dtype``, the two top-k + top-p ones optionally ``filter_apply_order``, the logits one optionally whether a
-    ``temperature`` enters the scale; ``log_probs`` optionally the filters (``top_k`` / ``top_p`` / ``min_p`` /
-    ``filter_apply_order``: the kept-set log-probability's joined receipt)."""
-    dims = ("N", "dtype", "temperature")
-    classes["softmax"] = class_info("lse.row", dims, _lse_row_fingerprint, ("out_dtype",))
-    classes["log_softmax"] = class_info("lse.row", dims, _log_softmax_fingerprint, ("out_dtype",))
-    classes["log_probs"] = class_info(
-        "lse.row",
-        dims,
-        _log_probs_fingerprint,
-        ("top_k", "top_p", "min_p", "filter_apply_order"),
-    )
-    # the inverse-CDF draw (draw_api.py): one class with two weight forms (the given probabilities / the lse.row weights
-    # of the logits, with or without a temperature in the scale), hence the fingerprints per vocabulary; the input dtype
-    # enters nothing
-    classes["sampling_from_probs"] = class_info("sample.icdf.v1", ("N", "dtype"), _draw_probs_fingerprint)
-    classes["sampling_from_logits"] = class_info("sample.icdf.v1", ("N", "dtype"), _draw_logits_fingerprint, ("temperature",))
-    # the truncated samplers (draw_support_api.py): the support class's kept set, then the draw class over it -- the
-    # fingerprint joins the two (the filter set per entry, the order a dimension of the top-k + top-p entries); the dtype
-    # is validated and enters nothing (both constituents widen a 16-bit input exactly and convert no output)
-    joined = "sample.icdf.v1+support.row.v1"
-    classes["top_k_sampling_from_probs"] = class_info(joined, ("N", "dtype"), _top_k_sampling_fingerprint)
-    classes["top_p_sampling_from_probs"] = class_info(joined, ("N", "dtype"), _top_p_sampling_fingerprint)
-    classes["min_p_sampling_from_probs"] = class_info(joined, ("N", "dtype"), _min_p_sampling_fingerprint)
-    classes["top_k_top_p_sampling_from_probs"] = class_info(
-        joined,
-        ("N", "dtype"),
-        _top_k_top_p_sampling_probs_fingerprint,
-        ("filter_apply_order",),
-    )
-    classes["top_k_top_p_sampling_from_logits"] = class_info(
-        joined,
-        ("N", "dtype"),
-        _top_k_top_p_sampling_logits_fingerprint,
-        ("filter_apply_order", "temperature"),
-    )
+def log_probs_fingerprint(N: int, dtype, temperature) -> str:
+    """The receipt of ``cudnn.ops.log_probs_forward(..., batch_invariant=True)`` (with or without ``return_lse``): the
+    dimensions of :func:`softmax_fingerprint`; the number of token ids per row enters nothing."""
+    _require_dims("log_probs_fingerprint", N=N, dtype=dtype, temperature=temperature)
+    return _log_probs_fingerprint(N, dtype, temperature)

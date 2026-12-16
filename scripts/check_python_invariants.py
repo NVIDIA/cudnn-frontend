@@ -75,6 +75,7 @@ KERNEL_PREFIX_ROOTS = (
     "python/cudnn/gemm/",
     "python/cudnn/moe/batch_invariant/",
     "python/cudnn/linear_attention/batch_invariant/",
+    "python/cudnn/sampling/",
     "python/cudnn/norm/",
     "python/cudnn/sdpa/",
     "python/cudnn/engram/",

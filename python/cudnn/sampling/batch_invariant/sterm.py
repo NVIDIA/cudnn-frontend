@@ -1,13 +1,17 @@
-# Copyright (c) 2026 by FlashInfer team.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Adapted from FlashInfer's flashinfer/batch_invariant/sampling/sterm.py (e9d1911de3dc).
+
 """The sampling class's symbolic terms: the engine's hash-consed terms
-(:mod:`flashinfer.batch_invariant.fp_interface.term`) with the primitives the ``lse.row`` chains use (the rounded ``mul`` /
+(:mod:`cudnn.quantize.batch_invariant.fp_interface.term`) with the primitives the ``lse.row`` chains use (the rounded ``mul`` /
 ``div``, the commutative ``fmaxc`` join of the maximum tree, the exact ``neg``, the opaque ``ex2`` and the named opaque
 ``op("lg2")``, the input leaf ``x`` and the runtime scalar ``sym``), their canonical S-expression (what the Lean model
-prints and the fingerprints hash) and their bit-exact evaluation through :mod:`flashinfer.batch_invariant.fp_interface.exact`
+prints and the fingerprints hash) and their bit-exact evaluation through :mod:`cudnn.quantize.batch_invariant.fp_interface.exact`
 (the two opaque primitives are supplied by the caller: the device tabulates them).
 
-The GEMM classes' algebra stays as it is: this module extends it for the sampling class only, so no other fingerprint
+The engine's shared algebra stays as it is: this module extends it for the sampling class only, so no other fingerprint
 can move."""
 
 from __future__ import annotations
@@ -15,9 +19,9 @@ from __future__ import annotations
 import hashlib
 from typing import Any, Callable, Dict, Optional
 
-from ..fp_interface import exact as fp32
-from ..fp_interface.term import Term
-from ..fp_interface.term import TermAlgebra as _Base
+from cudnn.quantize.batch_invariant.fp_interface import exact as fp32
+from cudnn.quantize.batch_invariant.fp_interface.term import Term
+from cudnn.quantize.batch_invariant.fp_interface.term import TermAlgebra as _Base
 
 __all__ = [
     "Term",

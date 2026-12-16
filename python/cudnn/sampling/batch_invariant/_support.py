@@ -1,146 +1,71 @@
-# Copyright (c) 2026 by FlashInfer team.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""The gates of the batch-invariant mode: the device check of an operator's class and the "unsupported raises" rule.
-Light imports only: the operators import this module on every call with ``batch_invariant=True``."""
+#
+# Adapted from FlashInfer's flashinfer/batch_invariant/support.py (e9d1911de3dc).
+
+"""The gates of the batch-invariant sampling classes: the device and DSL check of a class, the "unsupported raises" rule,
+and the checks of caller-owned output buffers. Imports torch (the entries import it anyway); never the CuTe DSL."""
 
 from __future__ import annotations
 
 import functools
-from typing import Any, Callable, Dict, Iterable, Tuple
+from typing import Iterable, Tuple
 
 import torch
 
-
-class LazyNames:
-    """Names a launch path imports, resolved on first use and kept as attributes: the CuTe-DSL modules stay out of the
-    package's import, and an import statement on the hot path would cost the host at every call. A kept name is bound for
-    the process, so a name another module may rebind (a kernel getter) is kept as its module and read through it."""
-
-    def __init__(self, load: Callable[[], Dict[str, Any]]) -> None:
-        self._load = load
-
-    def __getattr__(self, name: str) -> Any:
-        for k, v in self._load().items():
-            setattr(self, k, v)
-        return object.__getattribute__(self, name)
+from cudnn.quantize.batch_invariant.api import _check_device, _require_cutedsl
 
 
 class BatchInvariantUnsupportedError(ValueError):
     """``batch_invariant=True`` was asked for an input the batch-invariant class does not cover.
 
-    The mode never falls back to a non-invariant kernel: an unsupported shape, dtype, layout, device or architecture
-    raises this error, whose message names the class and the limit."""
-
-
-#: Operators with the same input contract under both flag values, by class-name prefix.
-_SELF_SERVED: Dict[str, str] = {}
-
-
-def register_self_served(class_prefix: str, operator: str) -> None:
-    """Declare ``operator`` as the only path of the classes named ``class_prefix`` (and its ``.``- / ``_``-suffixed
-    variants): their ``unsupported`` errors state the contract instead of advising the regular backends."""
-    _SELF_SERVED[class_prefix] = operator
+    The mode never falls back to a non-invariant kernel: an unsupported shape, dtype, layout or device raises this
+    error, whose message names the class and the limit."""
 
 
 def unsupported(class_name: str, what: str, limit: str) -> BatchInvariantUnsupportedError:
-    for prefix, operator in _SELF_SERVED.items():
-        if class_name == prefix or class_name.startswith((prefix + ".", prefix + "_")):
-            return BatchInvariantUnsupportedError(
-                f"the class `{class_name}` does not support {what}; the limit is {limit}. `{operator}` runs this class "
-                "under both values of batch_invariant: the call must meet the "
-                "class's contract."
-            )
     return BatchInvariantUnsupportedError(
         f"batch_invariant=True: the class `{class_name}` does not support {what}; the limit is {limit}. "
-        "The batch-invariant mode never falls back to another kernel; call without batch_invariant=True to use "
-        "the regular backends."
+        "The batch-invariant mode never falls back to another kernel."
     )
-
-
-def compute_capability(device: torch.device) -> Tuple[int, int]:
-    """The device's compute capability as FlashInfer reports it."""
-    from ..utils import get_compute_capability
-
-    major, minor = get_compute_capability(device)
-    return (int(major), int(minor))
 
 
 def _arch_names(archs: Iterable[Tuple[int, int]]) -> str:
     return " / ".join(f"SM{a}{b}" for a, b in archs)
 
 
-def is_supported_device(device: torch.device, archs: Iterable[Tuple[int, int]]) -> bool:
-    """Whether ``device`` is a CUDA device of one of the compute capabilities ``archs`` that the installed CuTe DSL can
-    target. Each class states its own ``archs``."""
+def check_device(device: torch.device, class_name: str, archs: Iterable[Tuple[int, int]]) -> None:
+    """The class's gates on ``device``, in order: a CUDA device (:class:`BatchInvariantUnsupportedError` otherwise), one
+    of the compute capabilities ``archs`` the class ``class_name`` supports (``NotImplementedError`` naming them
+    otherwise), a CuTe DSL at the floor that can target the part (``ImportError`` naming the version otherwise), and a DSL
+    that builds for this device in this process (``NotImplementedError`` naming the device otherwise: the DSL builds for
+    CUDA device 0 unless ``CUTE_DSL_ARCH`` names the target). Runs before any kernel module is imported. A passing check
+    is cached per (CUDA ordinal, class, archs) for the process, since neither the part nor the installed DSL changes
+    within it; a failing check is not cached and raises again on the next call."""
     if device.type != "cuda":
-        return False
-    from ..utils import get_compute_capability
-
-    cc = get_compute_capability(device)
-    if cc not in tuple(archs):
-        return False
-    from ..cute_dsl.availability import (
-        is_cute_dsl_arch_supported,
-        is_cute_dsl_available,
-    )
-
-    return is_cute_dsl_available() and is_cute_dsl_arch_supported(*cc)
+        raise unsupported(class_name, f"device {device}", f"a CUDA device of architecture {_arch_names(archs)}")
+    _check_device_cached(torch.cuda.current_device() if device.index is None else device.index, class_name, tuple(archs))
 
 
-def check_device(device: torch.device, class_name: str, archs: Iterable[Tuple[int, int]]) -> Tuple[int, int]:
-    """The compute capability of ``device``, or :class:`BatchInvariantUnsupportedError` naming the limit; ``archs`` are
-    the compute capabilities the class ``class_name`` supports.
-
-    Runs on every call with ``batch_invariant=True``; a successful check is cached per (device, class, archs), since
-    neither the device's compute capability nor the installed CuTe DSL changes within a process (a failing check is
-    not cached and raises again on the next call)."""
-    if device.type == "cuda" and device.index is None:
-        device = torch.device("cuda", torch.cuda.current_device())
-    return _check_device_cached(device, class_name, tuple(archs))
+@functools.cache
+def _check_device_cached(index: int, class_name: str, archs: Tuple[Tuple[int, int], ...]) -> None:
+    device = torch.device("cuda", index)
+    _check_device(device, class_name, archs)
+    _require_cutedsl(f"batch-invariant sampling ({class_name})", device)
+    target = _dsl_target_error(index)
+    if target is not None:
+        raise NotImplementedError(f"batch_invariant=True: the class `{class_name}` cannot be built for {device}: {target}")
 
 
-@functools.lru_cache(maxsize=None)
-def _check_device_arch(device: torch.device, class_name: str, archs: Tuple[Tuple[int, int], ...]) -> Tuple[int, int]:
-    """Validate an operand device before selecting the implementation for its architecture."""
-    if device.type != "cuda":
-        raise unsupported(
-            class_name,
-            f"device {device}",
-            f"a CUDA device of architecture {_arch_names(archs)}",
-        )
-    from ..utils import get_compute_capability
+@functools.cache
+def _dsl_target_error(index: int):
+    """FE's check that the CuTe DSL builds for CUDA device ``index`` (None) or why not, cached per ordinal: the DSL fixes
+    its target once per process."""
+    from cudnn.frost.device import device_context, dsl_target_error
 
-    cc = get_compute_capability(device)
-    if cc not in archs:
-        raise unsupported(
-            class_name,
-            f"compute capability {cc[0]}.{cc[1]}",
-            f"the architectures {_arch_names(archs)}",
-        )
-    return cc
-
-
-@functools.lru_cache(maxsize=None)
-def _check_device_cached(device: torch.device, class_name: str, archs: Tuple[Tuple[int, int], ...]) -> Tuple[int, int]:
-    cc = _check_device_arch(device, class_name, archs)
-    from ..cute_dsl.availability import (
-        is_cute_dsl_arch_supported,
-        is_cute_dsl_available,
-    )
-
-    if not is_cute_dsl_available():
-        raise unsupported(
-            class_name,
-            "an environment without the CuTe DSL",
-            "the nvidia-cutlass-dsl package being installed (the kernels are CuTe-DSL kernels)",
-        )
-    if not is_cute_dsl_arch_supported(*cc):
-        raise unsupported(
-            class_name,
-            f"the installed CuTe DSL on compute capability {cc[0]}.{cc[1]}",
-            "a CuTe DSL release that can target this device",
-        )
-    return cc
+    with device_context(index):
+        return dsl_target_error()
 
 
 def out_buffer(
@@ -152,13 +77,21 @@ def out_buffer(
     align: int = 16,
 ):
     """A caller-owned output buffer (an ``out=`` argument): ``None`` passes through; otherwise the tensor is checked and
-    returned as given -- on ``like``'s device, of ``dtype`` and exactly ``shape``, contiguous and ``align``-byte aligned
+    returned as given -- not requiring grad, not an inference tensor outside ``torch.inference_mode()`` (the kernel writes
+    it outside autograd, where PyTorch refuses both in-place updates), not a negative view (its stored values are the
+    negated logical ones), on ``like``'s device, of ``dtype`` and exactly ``shape``, contiguous and ``align``-byte aligned
     (the kernels store through vector copies). A buffer that fails is refused with ``ValueError``, never copied: an
     ``out=`` is written in place or not at all (CUDA graphs and framework-owned structures rely on the address)."""
     if t is None:
         return None
     if not isinstance(t, torch.Tensor):
         raise ValueError(f"{name} must be a tensor, got {type(t).__name__}")
+    if t.requires_grad:
+        raise ValueError(f"{name} requires grad: the kernel writes it outside autograd; pass a buffer that does not require grad")
+    if t.is_inference() and not torch.is_inference_mode_enabled():
+        raise ValueError(f"{name} is an inference tensor and the call is outside torch.inference_mode(), where PyTorch refuses in-place updates to it")
+    if t.is_neg():
+        raise ValueError(f"{name} is a negative view (its stored values are the negated logical ones); pass a plain buffer")
     if t.device != like.device:
         raise ValueError(f"{name} must be on {like.device}, got {t.device}")
     if t.dtype != dtype:
@@ -210,32 +143,3 @@ def check_no_overlap(outputs, inputs, in_place=()):
                     continue
                 how = " without aliasing it exactly" if (n, m) in in_place else ""
                 raise ValueError(f"{n} overlaps {m} in memory{how}: an output buffer may not overlap an input")
-
-
-_scratch: dict = {}
-#: Every eagerly allocated scratch buffer, kept alive for the process (as ``utils._get_cache_buf`` keeps its replaced
-#: buffers in ``_cache_buf_retired``): a kernel captured into a CUDA graph, or still pending on another stream, writes
-#: into the buffer it was given, so a replaced buffer must never return to the allocator (its address would be reused by
-#: an unrelated tensor). The growth is geometric, so the retained total stays under twice the largest cached buffer.
-_scratch_keep: list = []
-
-
-def scratch(device: torch.device, dtype: torch.dtype, n: int) -> torch.Tensor:
-    """A per-device scratch of at least ``n`` elements for a kernel output nobody reads (the draws' validity word, the
-    truncated draw's kept mass when not requested): grown to the largest size seen, so a call allocates nothing in
-    steady state. Its contents are dead writes. An eager buffer is never freed once handed out (``_scratch_keep``): a
-    CUDA graph that captured it, or a kernel still running on another stream, keeps writing to its address after the
-    cache has moved on. Inside a CUDA-graph capture a buffer the cache cannot serve comes from the graph's private pool
-    and is neither cached nor retained: the pool holds it for the graph's lifetime and returns it when the graph is
-    freed, and a block freed inside the capture is reused only in stream order, as every captured temporary is."""
-    key = (device, dtype)
-    t = _scratch.get(key)
-    if t is not None and t.numel() >= n:
-        return t
-    size = max(n, 2 * (t.numel() if t is not None else 0), 1024)
-    fresh = torch.empty(size, dtype=dtype, device=device)
-    if torch.cuda.is_current_stream_capturing():
-        return fresh
-    _scratch_keep.append(fresh)
-    _scratch[key] = fresh
-    return fresh
