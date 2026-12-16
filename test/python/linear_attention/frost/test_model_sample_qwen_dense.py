@@ -3636,8 +3636,19 @@ def test_decode_steps_behind_a_prompt_pass_on_the_native_stack_pass_the_checks_o
 ROUTED = ["--prompt-route", "prompt-pass"]  # what makes a run feed its prompt in prompt passes; the default feeds decode steps
 SEEDED_PROMPT = 26  # the tokens of the seeded prompt: one pass at every sequence count the route serves
 PASS_LINES = ("parts", "position", "recurrent state", "history", "attention cache", "last rows", "first new token")
-PASS_KERNEL_ROW = "fe.gated_delta_net+torch_ref.gdn_chains"  # the provider key of the kernel row of a pass, as the run's table of a pass prints it
-PASS_KERNEL_BLOCK = "linear_attention.prompt"  # ... and the block it serves: the recurrence of a linear-attention layer
+PASS_KERNEL_BLOCK = "linear_attention.prompt"  # the block the kernel row of a pass serves: the recurrence of a linear-attention layer
+PASS_KERNEL_ENTRY = "cudnn.linear_attention.gated_delta_net"  # ... and the entry the run's table of a pass names in the row of that block
+
+
+def _pass_has_the_kernel_row(lines):
+    """Whether a run's table of a pass names the kernel row: the row of the block ``linear_attention.prompt`` whose entry is
+    the operation.  The GPU class and the stack decide it; a test reads it from the run's own lines.  The table prints
+    the entry of a row, never its provider key, so the entry is what is looked for, at the head of a column."""
+    for line in lines:
+        columns = re.split(r"\s{2,}", line.strip())
+        if columns[0] == PASS_KERNEL_BLOCK and any(column.startswith(PASS_KERNEL_ENTRY) for column in columns[1:]):
+            return True
+    return False
 
 
 def _routed_run(arguments, stack, key=None):
@@ -3689,7 +3700,7 @@ def _routed_asserts(lines, counts, stack, layers=2):
     assert len(first) == len(counts) and all(
         f"prefill route: prompt pass, {tokens} tokens as {tokens} tokens; not a time to first token of record" in line for line in first
     ), first
-    with_row = any(PASS_KERNEL_ROW in line for line in lines)  # read from the run's own table of a pass: the GPU class and the stack decide
+    with_row = _pass_has_the_kernel_row(lines)  # read from the run's own table of a pass: the GPU class and the stack decide
     assert not (with_row and stack == "reference"), "the reference stack has no kernel row"
     by_provider = "cuDNN FE + PyTorch 1 | fallbacks 7 (PyTorch chains 7) | PyTorch 2" if with_row else "fallbacks 8 (PyTorch chains 8) | PyTorch 2"
     chains = sum(line.strip() == f"by provider: {by_provider}" for line in lines)
@@ -3724,6 +3735,45 @@ def _routed_asserts(lines, counts, stack, layers=2):
         assert len(checks) == len(counts) and all(line.endswith(f"behind a prompt of {tokens} tokens fed as {tokens} tokens)") for line in checks), checks
         assert sum(line.startswith("    the prompt's passes: fed again by the route ") for line in lines) == len(counts)
     return held
+
+
+@pytest.mark.L0
+def test_the_kernel_row_of_a_pass_is_read_from_the_table_a_plan_prints():
+    """The cells of the route read from a run's own table of a pass whether the recurrence of a pass is on its kernel row, and
+    ask the run's lines for what follows from it.  Without a GPU, on the tables a plan of a pass prints for stated
+    devices: the row is found on compute capability 10.0 on a provider stack, with the count of providers the cells
+    expect under it; it is not found on another class or on the reference stack, where the chain serves.  The table
+    prints the entry of a row and never its provider key: a reader that looks for the key finds the row nowhere, and
+    the cells then ask a run with the row for the lines of a pass of reference chains.  A line that only quotes the
+    entry, and the row of another block, are no row of the recurrence."""
+    paths = list(sys.path)
+    sys.path.insert(0, str(MODELS))
+    try:
+        from model_samples import blocks
+        from model_samples.qwen_dense import QwenDense, configs
+
+        view = QwenDense.reduced().pass_model()
+
+        def table(cc, stack):
+            facts = blocks.DeviceFacts(cc, "stated device", 152, 2**36, 2**36)
+            return blocks.plan(configs.PROMPT_PROVIDERS, view.regimes, facts, 1, SEEDED_PROMPT, stack, model=view).table().splitlines()
+
+        with_row = table((10, 0), "native")
+        chains = [table((10, 3), "native"), table((12, 0), "native"), table((10, 0), "reference")]
+    finally:
+        sys.path[:] = paths
+        for name in [n for n in sys.modules if n == "model_samples" or n.startswith("model_samples.")]:
+            del sys.modules[name]
+    assert _pass_has_the_kernel_row(with_row), with_row
+    assert "  by provider: cuDNN FE + PyTorch 1 | fallbacks 7 (PyTorch chains 7) | PyTorch 2" in with_row, with_row
+    for lines in chains:
+        assert not _pass_has_the_kernel_row(lines) and any(line.startswith(f"  {PASS_KERNEL_BLOCK} ") for line in lines), lines
+    quoting = (
+        f"  hand-over         the results of {PASS_KERNEL_ENTRY} going on    PASS",
+        f"  attention.prompt  1  PyTorch  {PASS_KERNEL_ENTRY}  any  none",
+        f"  {PASS_KERNEL_BLOCK}  1  PyTorch  torch_ref.gdn_prompt  any  fallback: {PASS_KERNEL_ENTRY} serves another class",
+    )
+    assert not any(_pass_has_the_kernel_row([line]) for line in quoting), quoting
 
 
 @pytest.mark.L0
