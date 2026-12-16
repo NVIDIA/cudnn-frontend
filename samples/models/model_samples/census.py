@@ -197,6 +197,13 @@ class Site:
     wrong: str = ""  # why such an entry stated none: a wrong table
     site: str = ""  # the call site, for a block whose entry is called in several forms (``form`` and ``facts`` are this site's)
     recording: Tuple[RecordingOnly, ...] = ()  # what a recording of the step holds for this call beside its kernels
+    # for a call that some steps make at another row count than ``facts`` is stated for: (rows, the entry's facts at them)
+    at_rows: Tuple[Tuple[int, Facts], ...] = ()
+
+    def facts_at(self, rows: Optional[int]) -> Optional[Facts]:
+        """The entry's facts for a call of this site at ``rows`` rows: those stated for that row count where the site names
+        some (``at_rows``), the site's own otherwise -- and for a call whose rows are not known (``None``)."""
+        return next((facts for count, facts in self.at_rows if count == rows), self.facts)
 
     @property
     def name(self) -> str:
@@ -221,6 +228,7 @@ FAMILIES: Tuple[Tuple[str, "re.Pattern"], ...] = (
     ("swiglu_fp4", re.compile(r"^cudnn_kernel_cutlass_frost_swiglu_fp4_dec_")),
     ("attention_prepare", re.compile(r"^cudnn_kernel_cutlass_frost_attn_prep_")),
     ("row_quantize_fp4", re.compile(r"^cudnn_kernel_cutlass_frost_row_quantize_fp4_")),
+    ("row_quantize_fp8", re.compile(r"^cudnn_kernel_cutlass_frost_row_quantize_fp8_")),
     ("cudnn_fe", re.compile(r"^cudnn_kernel_cutlass_frost_")),  # a kernel of cuDNN Frontend that no entry above names: never a family member
     # FlashInfer's multiplies on the stored formats.  The 4-bit multiply launches one of two kernel classes of one module, and
     # the class is in the name, behind what the pattern holds.  The 8-bit multiply is served by the kernel the library
@@ -242,7 +250,11 @@ FAMILIES: Tuple[Tuple[str, "re.Pattern"], ...] = (
     # small-index kernel up to 16 rows, and from 17 the large-index kernel or PyTorch's vectorized gather (seen on a bf16
     # table of 5120 columns with int32 ids)
     ("embedding_gather", re.compile(r"\bat::native::(?:\(anonymous namespace\)::)?(?:indexSelect(?:Small|Large)Index|vectorized_gather_kernel)<")),
-    ("cublas", re.compile(r"cublas|^nvjet_|\bcutlass::Kernel2?<cutlass_|^(?:maxwell|volta|ampere)_\w*gem[mv]", re.IGNORECASE)),
+    # cuBLAS's kernels, by what a name holds of the library: its name (the kernel's own, or a parameter type's), the head of a
+    # cuBLASLt kernel, a CUTLASS multiply of the library, a multiply named by a GPU generation -- and ``dgemm_largek``, the
+    # library's double-precision multiply whose name holds none of these: the fp64 multiply of a reference chain launched it
+    # at six rows on compute capability 12.1 (the first pass of a drafter on reference chains behind a verify step)
+    ("cublas", re.compile(r"cublas|^nvjet_|\bcutlass::Kernel2?<cutlass_|^(?:maxwell|volta|ampere)_\w*gem[mv]|\bdgemm_largek<", re.IGNORECASE)),
     ("pytorch", re.compile(r"\bat::native::|\(anonymous namespace\)::(?:softmax_warp_forward|elementwise_kernel_with_index)<")),
 )
 #: a kernel with an id of its own that is also a member of a family.  Where a plan has an exact row for it, every launch of
@@ -511,12 +523,27 @@ def recorded_launches(nodes: Sequence[Tuple[str, str]], sites: Sequence[Site], c
     }, sentences
 
 
-def passes(plan, drafter, count: int) -> List[Site]:
+def passes(plan, drafter, count: int, first=None) -> List[Site]:
     """The block calls of the ``count`` draft passes of a step of speculative decoding, in the order a step makes them: the
     wiring of one pass (:func:`expected` on the drafter's plan) once per pass, with the pass's number, from 0, in the place
-    of the layer.  The sites of such a step are these and then the model's."""
+    of the layer.  The sites of such a step are these and then the model's.
+
+    ``first``: the drafter's plan at the rows of a verify step.  Behind such a step the body of pass 0 -- its first
+    ``drafter.body_calls()`` calls -- runs at those rows, and behind the prompt at the rows of ``plan``; every other call of
+    a step's passes runs at the rows of ``plan``.  Those sites of pass 0 then carry what the entry states at the rows of
+    ``first`` beside its facts at the rows of ``plan`` (``Site.at_rows``), and a traced call is held to the facts of the
+    rows it logged (:func:`compare`).  An entry that states no launch at those rows is a wrong table there (``wrong``)."""
     one = expected(plan, drafter)
-    return [replace(site, layer=index) for index in range(count) for site in one]
+    sites = [replace(site, layer=index) for index in range(count) for site in one]
+    if first is None or first is plan or not count:
+        return sites
+    rows = first.sequences * first.tokens
+    for index, site in enumerate(expected(first, drafter)[: drafter.body_calls()]):
+        if site.wrong:
+            sites[index] = replace(sites[index], wrong=sites[index].wrong or site.wrong)
+        elif site.facts is not None:
+            sites[index] = replace(sites[index], at_rows=((rows, site.facts),))
+    return sites
 
 
 def form_text(form: Sequence[Tuple[str, object]]) -> str:
@@ -548,18 +575,23 @@ def check_forms(sites: Sequence[Site], call_log: Sequence[Sequence[Call]] = ()) 
     row's form (``Call.form``: what the adapter read from the object it called).  Returns the sentences of what does not
     hold."""
     failures = []
-    for site in {(site.block, site.site): site for site in sites}.values():
+    # one site per row and call site; a site whose calls have two row counts is held at each (a sentence is said once)
+    kinds = {(site.block, site.site): site for site in sites}
+    kinds.update({(site.block, site.site, site.wrong, tuple(rows for rows, _ in site.at_rows)): site for site in sites if site.at_rows or site.wrong})
+    for site in kinds.values():
         if site.wrong:
             failures.append(f"{site.row}: {site.entry} states no launch for this run ({site.wrong}): the provider table is wrong")
         if not site.form and any(kernel.shape == "entry" for kernel in site.kernels):
             failures.append(f"{site.row}: the row names no form; {site.entry} would be called on its own pick")
-        if site.facts is None:
-            continue
-        for name, value in site.form:
-            if name not in site.facts.form:
-                failures.append(f"{site.row}: the row's form names {name}, which the form of {site.entry} does not have")
-            elif site.facts.form[name] != value:
-                failures.append(f"{site.row}: the row's form says {name} {value!r}, {site.entry} states {name} {site.facts.form[name]!r} for this run")
+        for facts in (site.facts, *(facts for _, facts in site.at_rows)):
+            if facts is None:
+                continue
+            for name, value in site.form:
+                if name not in facts.form:
+                    failures.append(f"{site.row}: the row's form names {name}, which the form of {site.entry} does not have")
+                elif facts.form[name] != value:
+                    failures.append(f"{site.row}: the row's form says {name} {value!r}, {site.entry} states {name} {facts.form[name]!r} for this run")
+    failures = list(dict.fromkeys(failures))
     by_site = {}  # (block, layer) -> its first call of a step: where a step's calls are not the wiring's, a call is found by name
     for site in sites:
         by_site.setdefault((site.block, site.layer), site)
@@ -754,13 +786,16 @@ def compare(steps: Sequence[Sequence[Launch]], sites: Sequence[Site], call_log: 
             if kernel.shape != "entry" or site.facts is None:
                 result.served.setdefault(site.row, Counter())[record.name] += 1  # no entry states its symbol: the name is what the row shows
                 continue
-            if record.name not in site.facts.symbols:  # two symbols of one kernel differ late in their text: both are printed whole
-                stated = ", ".join(_short(symbol, 240) for symbol in site.facts.symbols) or "no compiled kernel"
+            # a site whose calls have two row counts: the facts of the rows this step's call logged (its calls are the wiring's)
+            logged = call_log[index][site_index].rows if site.at_rows and index < len(call_log) and calls == wiring else None
+            facts = site.facts_at(logged)
+            if record.name not in facts.symbols:  # two symbols of one kernel differ late in their text: both are printed whole
+                stated = ", ".join(_short(symbol, 240) for symbol in facts.symbols) or "no compiled kernel"
                 fail((index, f"{site.name} launched {_short(record.name, 240)}; {site.entry} names {stated} for this run"))
             elif None in record.shape:
                 result.unobserved = "the profiler's kernel records carry no launch arguments (grid, block, shared memory)"
-            elif record.shape != tuple(site.facts.shape):
-                fail((index, f"{site.name} launched {kernel.id} with {shape_text(record.shape)}; {site.entry} states {shape_text(site.facts.shape)}"))
+            elif record.shape != tuple(facts.shape):
+                fail((index, f"{site.name} launched {kernel.id} with {shape_text(record.shape)}; {site.entry} states {shape_text(facts.shape)}"))
     return result
 
 

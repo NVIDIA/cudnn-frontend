@@ -152,7 +152,7 @@ arbitrary user callbacks.
 | `MoeEp.training_backward_with_wgrad` | bprop and wgrad | MXFP8 E4M3 compute, BF16 or MXFP8 combine, BF16 dW, FP32 dprob | Unsupported | Unsupported | Graph replay repeatability verified for the tested EP1/EP2/EP4 and two-node EP8 cases on DSL 4.8.0 and 4.8.1. FP32 dprob uses a numerical tolerance. Batch invariance is unverified. |
 | `AttentionGateQuantDecode` (attention gate + quantize decode step) | fprop (inference step) | BF16 in; FP8 E4M3 out | Unsupported | SM103: Supported; SM100: Unverified | Supported |
 | `AttentionGateRowQuantDecode` (attention gate + per-row FP8 quantization of decode rows) | fprop (inference step) | BF16 in; FP8 E4M3 codes with one FP32 scale per row out | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
-| `Fp8ProjectionDecode` (FP8 split-K projection for decode rows) | fprop (inference step) | FP8 E4M3 in, one FP32 scale; BF16 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Supported at `ProjectionGeometry(4608, 8192)` and `(8192, 2048)`, Unverified at the other served geometries | Supported at `ProjectionGeometry(4608, 8192)` and `(8192, 2048)`; Unverified at the other served geometries |
+| `Fp8ProjectionDecode` (FP8 split-K projection for decode rows) | fprop (inference step) | FP8 E4M3 in, one FP32 scale; BF16 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Supported at `ProjectionGeometry(4608, 8192)`, `(8192, 2048)`, `(16384, 5120)` and `(14336, 5120)`, Unverified at `(5120, 6144)` | Supported at `ProjectionGeometry(4608, 8192)`, `(8192, 2048)`, `(16384, 5120)` and `(14336, 5120)`; Unverified at `(5120, 6144)` |
 | `Fp8ProjectionDecode` with `scale_form="per_channel_row"` (the same projection with one scale per weight row and one per activation row) | fprop (inference step) | FP8 E4M3 in, one FP32 scale per weight row and one per activation row; BF16 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `AddNormQuantDecode` (add + RMSNorm + quantize decode step) | fprop (inference step) | BF16 in; BF16, FP8 E4M3 (a static scale, or one scale per row) or NVFP4 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `NormPairQuantDecode` (two RMSNorms + per-row FP8 quantization of both halves for decode rows) | fprop (inference step) | BF16 in; FP8 E4M3 codes with one FP32 scale per row out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
@@ -184,6 +184,7 @@ arbitrary user callbacks.
 | `DSA.indexer_forward_wrapper` | fprop | NVFP4 packed E2M1 Q/K; E4M3 scales; BF16 weights | Unsupported | Supported | Supported |
 | `DSA.indexer_forward_wrapper` | fprop | FP8 E4M3 Q/K; FP32 token/head scales; BF16 weights | Supported | Unsupported | Unsupported |
 | `DSA.indexer_top_k_wrapper` with `starts` and `deterministic=True` | fprop | FP32, FP16, BF16 | Supported | Supported | Unverified |
+| `DSA.IndexerTopK` / `DSA.indexer_top_k_wrapper` (`deterministic=True`, `tie_break=0/1/2`, single-CTA fast-path selector) | fprop | FP32, FP16, BF16 | Unverified | SM103 (cu13 DSL): Supported (tested FP32/FP16/BF16 configurations); SM100, SM120, SM121, and cu12 DSL flavor unverified | Unverified |
 | `DSA.indexer_forward_top_k_wrapper` (`deterministic=True`) | fprop | BF16 Q/K; BF16 or FP32 weights | Supported | Supported (cc 10.0 verified; cc 10.3 unverified) | Unverified |
 | `DSA.indexer_forward_top_k_wrapper` (`deterministic=True`) | fprop | FP8 E4M3 Q/K; FP32 token/head scales; BF16 weights | Supported | Unsupported | Unsupported |
 | `DSA.prepare_indexer_forward_top_k` / `IndexerForwardTopKPlan.execute` (`deterministic=True`) | fprop | BF16 Q/K; BF16 or FP32 weights | Supported | Unsupported | Unsupported |
@@ -775,12 +776,16 @@ for replay, batch-invariance, and stress-test results.
 - Attention gate + quantize decode step (`AttentionGateQuantDecode`): no
   determinism switch and no numerics knob. The kernel has no reduction, so a
   row's bytes are a function of its own operand values and of the scale: a
-  row alone equals the same row inside a call of up to 160 rows, at any
+  row alone equals the same row inside a call of up to 8192 rows, at any
   position and among any neighbours. Both knobs (`THREADS`, `PDL_RELEASE`)
   and the thread-count pick write the default's bytes; the release is
   checked with no dependent grid on the stream. SM103 is verified on cc 10.3
   (a GB300, 152 SMs) and SM107 on cc 10.7 (a VR200-class part, 212 SMs),
-  each with its own committed goldens; cc 10.0 has not been run, so SM100 is
+  each with its own committed goldens (calls of 3 and 19 rows). The calls
+  above 160 rows are covered by the suite's row-ceiling cells, which ran on
+  cc 10.0, cc 10.3 and cc 10.7 under runtimes that have no committed set:
+  their bytes are held to the reference, to their replays and to the row
+  alone, not to a golden. cc 10.0 has no golden set, so SM100 is
   unverified (the entry admits compute capability 10.x, and the kernel's
   rendering is pinned for the `sm_100a`, `sm_103a` and `sm_107a` targets).
   SM90 and SM120 are declined by type. The bytes follow the
@@ -832,14 +837,18 @@ for replay, batch-invariance, and stress-test results.
   at split 4 and at split 2, `ProjectionGeometry(16384, 5120)` and
   `ProjectionGeometry(14336, 5120)` at split 1). Another split is another byte
   class and another entry; the status holds per entry. The evidence differs by
-  class. `ProjectionGeometry(4608, 8192)` and `ProjectionGeometry(8192, 2048)`
-  are verified on cc 10.0 (148 SMs), cc 10.3 (a GB300, 152 SMs) and cc 10.7 (a
-  VR200-class part, 212 SMs). The other three geometries are verified on
-  cc 10.0 only: the entry admits them on cc 10.3 and cc 10.7, where they have
-  not been run. Goldens are committed for one cc 10.3 runtime (the first three
-  classes) and for one cc 10.0 runtime (all seven); on any other runtime the
-  status rests on the replay and batch-invariance cells and the golden
-  comparison is not covered. The per-channel-row scale form
+  class. `ProjectionGeometry(4608, 8192)`, `ProjectionGeometry(8192, 2048)`,
+  `ProjectionGeometry(16384, 5120)` and `ProjectionGeometry(14336, 5120)` are
+  verified on cc 10.0 (148 SMs), cc 10.3 (a GB300, 152 SMs) and cc 10.7 (a
+  VR200-class part, 212 SMs). `ProjectionGeometry(5120, 6144)` is verified on
+  cc 10.0 only: the entry admits it on cc 10.3 and cc 10.7, where its replay
+  and batch-invariance cells have not been run. Goldens are committed for one
+  cc 10.0 runtime (all seven classes),
+  for two cc 10.3 runtimes (the first three classes on one, the classes of
+  `ProjectionGeometry(16384, 5120)` and `ProjectionGeometry(14336, 5120)` on
+  the other) and for one cc 10.7 runtime (those two classes); where a runtime
+  has no file of a class the status rests on the replay and batch-invariance
+  cells and the golden comparison is not covered. The per-channel-row scale form
   (`scale_form="per_channel_row"`: one fp32 scale per weight row times one per
   activation row, the product formed first in fp32, then the sum times it) is
   another numerics attribute fixed when the entry is built, and five more
@@ -865,7 +874,7 @@ for replay, batch-invariance, and stress-test results.
   a thread's eight elements, a butterfly over a warp's lanes, a butterfly
   over the warps) -- never of the row count, of the part or of a knob -- and
   nothing of another row enters a row's thread block. A row alone writes the
-  bytes it writes inside a call of up to 1024 rows, at any position and among
+  bytes it writes inside a call of up to 8192 rows, at any position and among
   any neighbours: the residual update, the bf16 output, the codes and the
   row's NVFP4 block scales (a block scale's position in the 128 x 4 scale
   layout follows the row index; its value does not). The per-row FP8 form
@@ -877,7 +886,8 @@ for replay, batch-invariance, and stress-test results.
   with the committed goldens of that one runtime, under both compiler
   flavours of CuTe DSL 4.8.0; the per-row FP8 forms ran there with the
   others, and two of the eight goldens are theirs. cc 10.3 and cc 10.7 have
-  not been run for any form, the per-row FP8 forms included, so
+  no golden set for any form (the suite ran there without the golden
+  comparison, the per-row FP8 forms included), so
   SM103 and SM107 are unverified: the entry admits compute capability 10.x,
   the kernel's rendering is pinned for the `sm_100a`, `sm_103a` and
   `sm_107a` targets, and cc 10.7 needs the DSL's CUDA 13 compiler flavour.
@@ -995,7 +1005,7 @@ for replay, batch-invariance, and stress-test results.
   bytes and its one scale byte -- are a function of its sixteen values and of
   the global scale: one thread owns the whole block, and the kernel has no
   reduction across threads, no barrier and no shared memory. A row alone
-  writes the bytes it writes inside a call of up to 1024 rows, at any position
+  writes the bytes it writes inside a call of up to 8192 rows, at any position
   and among any neighbours: its codes and its block scales (a block scale's
   position in the 128 x 4 scale layout follows the row index; its value does
   not). The launch knobs (`pdl`, `pdl_release`) and the owner of an output
@@ -1003,12 +1013,14 @@ for replay, batch-invariance, and stress-test results.
   committed goldens of that one runtime, recorded under CuTe DSL 4.8.0 and
   checked under both of its compiler flavours; the suites also ran under both
   compiler flavours of CuTe DSL 4.8.1 with the same bytes. cc 10.3 and cc 10.7
-  have not been run, so SM103 and SM107 are unverified: the entry admits
+  have no golden set (the suite ran there without the golden comparison), so
+  SM103 and SM107 are unverified: the entry admits
   compute capability 10.x, the kernel's rendering is pinned for the
   `sm_100a`, `sm_103a` and `sm_107a` targets, and cc 10.7 needs the DSL's CUDA
   13 compiler flavour. SM90 and SM120 are declined by type. The 1024-row call
-  crosses a scheduling wave on a part of at most 170 SMs and no served call
-  does on a 212-SM part; the kernel holds no state between thread blocks. The
+  crosses a scheduling wave on a part of at most 170 SMs and the 8192-row
+  call crosses six to nine on every served part; the kernel holds no state
+  between thread blocks. The
   codes follow the part's approximate reciprocal: the status holds on a fixed
   runtime, equal bytes across GPU architectures are not claimed (a code at an
   exact rounding tie under a block scale that is not a power of two follows
