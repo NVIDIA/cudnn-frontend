@@ -7,6 +7,7 @@ import contextlib
 import os
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import numpy as np
@@ -276,22 +277,36 @@ class _TensorLike(_OpaqueTensorLike):
         return _export(self.storage, stream)
 
 
+class _NumericDevice:
+    """A DLPack producer whose ``device`` spells its kind as the DLPack code (kDLCUDA 2, kDLCPU 1), consistent with its
+    ``__dlpack_device__()`` and capsule."""
+
+    def __init__(self, tensor):
+        self.storage = tensor
+        self.device = types.SimpleNamespace(type=2 if tensor.is_cuda else 1, index=tensor.device.index or 0)
+
+    def __dlpack_device__(self):
+        return self.device.type, self.device.index
+
+    def __dlpack__(self, stream=None):
+        return _export(self.storage, stream)
+
+
 def _bare_address(tensor):
     return tensor.data_ptr()
 
 
-PRODUCERS = [_ArrayInterfaceOnly, _CapsuleOnly, _TensorLike, _OpaqueTensorLike, _bare_address]
-PRODUCER_IDS = ["array-interface", "dlpack-capsule", "tensor-like", "opaque-tensor-like", "bare-address"]
+PRODUCERS = [_ArrayInterfaceOnly, _CapsuleOnly, _TensorLike, _NumericDevice, _OpaqueTensorLike, _bare_address]
+PRODUCER_IDS = ["array-interface", "dlpack-capsule", "tensor-like", "numeric-device", "opaque-tensor-like", "bare-address"]
 
 
 @pytest.mark.parametrize("producer", PRODUCERS, ids=PRODUCER_IDS)
 @pytest.mark.parametrize("what", ["offset", "epsilon"])
 def test_a_buffer_without_device_metadata_is_read_on_the_host_only_from_host_memory(bi_device, monkeypatch, producer, what):
-    """A buffer that names its device by one protocol alone, by none, or a bare address: as X on the device it computes
-    the class; as a host scalar (the offset, epsilon) over CUDA storage it is rejected without being read on the host,
-    and over host memory it is read."""
+    """A buffer that names its device by one protocol alone, as a DLPack code, by none, or a bare address: as X on the
+    device it computes the class; as a host scalar (the offset, epsilon) over CUDA storage it is rejected without being
+    read on the host, and over host memory it is read."""
     import ctypes
-    import types
 
     from cudnn.norm.batch_invariant import engine
 
@@ -323,10 +338,10 @@ def test_a_buffer_without_device_metadata_is_read_on_the_host_only_from_host_mem
     assert_bitwise({"y": pack[y]}, {"y": exact(x, zero_centered_weight(w, "fp32"))[0]}, "a host scalar without device metadata")
 
 
-@pytest.mark.parametrize("producer", [_ArrayInterfaceOnly, _CapsuleOnly, _TensorLike], ids=PRODUCER_IDS[:3])
+@pytest.mark.parametrize("producer", PRODUCERS[:4], ids=PRODUCER_IDS[:4])
 def test_a_buffer_on_another_gpu_named_by_one_protocol_alone_is_rejected(bi_device, producer):
-    """X on another GPU than the plan's, its device named by its array interface or its DLPack capsule alone, is
-    rejected for the device it is on."""
+    """X on another GPU than the plan's, its device named by its array interface, its DLPack capsule alone or as a
+    DLPack code, is rejected for the device it is on."""
     if torch.cuda.device_count() < 2:
         pytest.skip("needs two GPUs")
     other = torch.device("cuda", (bi_device.index + 1) % torch.cuda.device_count())
