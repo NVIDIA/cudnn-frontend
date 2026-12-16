@@ -68,8 +68,10 @@ def test_every_block_has_a_provider_row_and_a_title():
 
 def test_the_drafters_plan_its_table_and_its_keys():
     """The drafter of a checkpoint as a model of a plan: its provider table resolved on stated facts in every stack, for any
-    GPU class and any row count; every block a reference chain but the embedding lookup; the five provider keys its pass
-    added to the closed list; its call sites; and the two tables rendered from the data."""
+    GPU class and any row count; every block with a reference chain but the embedding lookup, and the blocks of
+    ``entries`` below with an entry of the package in front of it on the checked stacks; no row gates batch invariance,
+    which no run of one sequence judges; the provider keys its pass added to the closed list; its call sites; and the
+    two tables rendered from the data."""
     from model_samples import providers
     from model_samples.blocks import DeviceFacts, plan
     from model_samples.providers import torch_ref
@@ -125,19 +127,34 @@ def test_the_drafters_plan_its_table_and_its_keys():
     assert merged == {"fc": (5120, 10240), "qkv": (14336, 5120), "o": (5120, 6144), "gate_up": (34816, 5120), "down": (5120, 17408)}
     assert dict(configs.DRAFT_NORM_SITES) == {"input": (("ADD", False),), "mlp": (("ADD", True),)}
 
-    # every row: every stack, any GPU class, any row count; a reference chain but the gather, and no form named for a chain
-    chain = "reference chain"
+    # the last row of every block: every stack, any GPU class, any row count; a reference chain but the gather, and no form named for a chain.
+    # The attention core's chain is one row in every stack: it reads the drafter's cache through its accessors, in either layout
+    chain, core = "reference chain", "draft.attention.core"
+    entries = {"draft.attention.prepare": "fe.attention_prepare_decode", "draft.activation_quantize": "fe.row_quantize_fp8_decode"}
+    entries.update({"draft.final_norm": "fe.add_norm_quant_decode", "draft.head.quantize": "fe.row_quantize_fp4_decode"})
     for block, rows in table.items():
-        assert len(rows) == 1, block
-        row = rows[0]
+        assert len(rows) == (2 if block in entries else 1), block
+        assert all(row.batch_invariant == () for row in rows), f"{block}: a session with a drafter serves one sequence, so no run judges a gate here"
+        row = rows[-1]
         assert row.stacks == ("fe-cublas", "reference", "native", "fe-entries") and row.classes == ("any",) and row.serves == "any" and row.band == "same"
         assert all(row.serves_run(sequences, tokens) for sequences, tokens in ((1, 1), (1, 6), (1, 8), (4, 6), (64, 1), (1000, 100))), block
         assert all(row.serves_class(cc) for cc in ((8, 0), (10, 0), (10, 3), (12, 1))) and row.serves_model(drafter) and row.serves_model(None)
         assert (row.form, row.sites, row.widths) == ((), (), ()), "a reference chain is called in no form: the kernel check has nothing to hold one to"
-        assert row.fallback == (
-            "" if block == "draft.embedding" else chain + " over a plain cache of the drafter's own" if block == "draft.attention.core" else chain
+        assert row.fallback == ("" if block == "draft.embedding" else chain + " over the drafter's own attention cache" if block == core else chain)
+    # the row in front of it, for the four blocks that have one: an entry of the package on the two checked stacks, on its GPU classes, at
+    # 1 to 1,024 rows and the published width, in a form the kernel check holds it to
+    for block, key in entries.items():
+        row = table[block][0]
+        assert (row.key, row.stacks, row.classes, row.rows, row.fallback) == (key, ("native", "fe-entries"), ("cc10.x",), (1, 1024), ""), block
+        assert row.form and len(row.widths) == (5 if block == "draft.attention.prepare" else 1) and row.band != "same", block
+        assert row.serves_model(drafter) and not row.serves_model(None), block
+        assert (
+            all(row.serves_run(1, tokens) for tokens in (1, 6, 8))
+            and row.serves_class((10, 0))
+            and not row.serves_class((12, 0))
+            and not row.serves_class((8, 0))
         )
-    keys = {block: rows[0].key for block, rows in table.items()}
+    keys = {block: rows[-1].key for block, rows in table.items()}
     assert keys == {
         "draft.embedding": "torch.index_select",
         "draft.pre_fc_norm": "torch_ref.pre_fc_norm_quantize",
@@ -158,33 +175,66 @@ def test_the_drafters_plan_its_table_and_its_keys():
     new = ("torch.argmax+lookup", "torch_ref.pre_fc_norm_quantize", "torch_ref.gate_row_quantize", "torch_ref.silu_mul", "torch_ref.quantize")
     classes = (torch_ref.ListedTokenChoice, torch_ref.PreFcNormQuantize, torch_ref.GateRowQuantize, torch_ref.SiluMul, torch_ref.Quantize)
     assert all(key in providers.KEYS for key in new) and [providers.factories()[key] for key in new] == list(classes)
-    assert len(providers.KEYS) == len(set(providers.KEYS)) == len(providers.factories()) == 28 and set(providers.KEYS) == set(providers.factories())
+    assert len(providers.KEYS) == len(set(providers.KEYS)) == len(providers.factories()) == 29 and set(providers.KEYS) == set(providers.factories())
     used_by_the_model = {row.key for rows in configs.PROVIDERS.values() for row in rows}
     assert used_by_the_model & set(new) == {"torch_ref.quantize"}, "one key of the pass is a row of the model too: the reference chain of the head's quantise"
-    assert set(providers.KEYS) == used_by_the_model | set(new), "no key that no table names"
+    # ... and one entry of the package is a row of the drafter alone: the 8-bit row quantise under a scale per row
+    only = set(entries.values()) - used_by_the_model
+    assert only == {"fe.row_quantize_fp8_decode"} and providers.ENTRY_NAMES["fe.row_quantize_fp8_decode"] == "cudnn.RowQuantizeFp8Decode"
+    assert set(providers.KEYS) == used_by_the_model | set(new) | only, "no key that no table names"
     assert all(providers.ENTRY_NAMES[key] == key for key in new[1:]) and providers.ENTRY_NAMES[new[0]] == "torch.argmax + the token id of the chosen row"
 
-    # a dry plan in every stack: the same rows, the same table but for the stack's name
+    # a dry plan in every stack: the chains everywhere but on a checked stack on a GPU class of the entries' rows, where the four blocks
+    # are the entries' -- at one row per sequence and at the rows of a verify step alike; the same table but for the stack's name and those rows
     tables = {}
     for stack in ("fe-cublas", "native", "fe-entries", "reference"):
-        for cc, sequences, tokens in (((10, 0), 1, 1), ((12, 0), 4, 6), ((8, 0), 1, 1)):
+        for cc, sequences, tokens in (((10, 0), 1, 1), ((10, 0), 1, 6), ((12, 0), 4, 6), ((8, 0), 1, 1)):
             resolved = plan(table, drafter.regimes, DeviceFacts(cc), sequences, tokens, stack, model=drafter, source=drafter.table_source)
-            assert {block: row.key for block, row in resolved.rows.items()} == keys and list(resolved) == list(table), (stack, cc)
-            assert all(block.provider == "PyTorch" and block.row is resolved.rows[name] for name, block in resolved.items())
+            served = entries if stack in configs.CHECKED_STACKS and cc == (10, 0) else {}
+            assert {block: row.key for block, row in resolved.rows.items()} == {**keys, **served} and list(resolved) == list(table), (stack, cc)
+            assert resolved.provider_parts() == list(served), "what a provider's kernel serves: neither a chain nor the gather"
+            assert all(block.provider == ("cuDNN FE" if name in served else "PyTorch") and block.row is resolved.rows[name] for name, block in resolved.items())
             assert [kernel.id for kernel in resolved["draft.embedding"].kernels] == ["embedding_gather"]
             assert all(
                 [kernel.relation for kernel in block.kernels] in (["fallback"], ["fallback", "fallback"])
                 for name, block in resolved.items()
-                if name != "draft.embedding"
+                if name != "draft.embedding" and name not in served
+            )
+            assert {name: [(kernel.id, kernel.relation, kernel.shape) for kernel in resolved[name].kernels] for name in served} == (
+                {
+                    "draft.attention.prepare": [("attention_prepare", "exact", "entry")],
+                    "draft.activation_quantize": [("row_quantize_fp8", "exact", "entry")],
+                    "draft.final_norm": [("add_norm_quant", "exact", "entry")],
+                    "draft.head.quantize": [("row_quantize_fp4", "exact", "entry")],
+                }
+                if served
+                else {}
             )
         text = plan(table, drafter.regimes, DeviceFacts((10, 0)), 1, 1, stack, model=drafter, source=drafter.table_source).table().splitlines()
         assert text[0] == f"served by (decided before the load from model_samples/qwen_dense/configs.py; stack {stack}, 1 sequence, cc 10.0)"
-        assert text[-2] == "  by provider: fallbacks 12 (PyTorch chains 12) | PyTorch 1" and len(text) == 1 + 1 + 13 + 2
+        checked = stack in configs.CHECKED_STACKS
+        by_provider = (
+            "  by provider: cuDNN FE 4 | fallbacks 8 (PyTorch chains 8) | PyTorch 1"
+            if checked
+            else "  by provider: fallbacks 12 (PyTorch chains 12) | PyTorch 1"
+        )
+        assert text[-2] == by_provider and len(text) == 1 + 1 + 13 + 2, text[-2]
         tables[stack] = text[1:]
-    assert tables["fe-cublas"] == tables["native"] == tables["fe-entries"] == tables["reference"]
+    assert tables["fe-cublas"] == tables["reference"] and tables["native"] == tables["fe-entries"] != tables["reference"]
+    differ = [a.split()[0] for a, b in zip(tables["native"], tables["reference"]) if a.split() != b.split()]  # the columns are as wide as their text
+    assert differ[:-1] == list(entries) and len(differ) == 5, "the four blocks and the line of the count by provider"
     lines = {line.split()[0]: line for line in tables["native"][1:14]}
+    assert lines["draft.activation_quantize"].split()[1:4] == ["1", "cuDNN", "FE"] and "cudnn.RowQuantizeFp8Decode" in lines["draft.activation_quantize"]
+    served = lines["draft.activation_quantize"].split("cudnn.RowQuantizeFp8Decode")[1].split()  # the columns are as wide as their widest text
+    assert served == ["rows", "1-1,024,", "mlp", "17408", "none"], "what the row serves; no figure is measured for it"
+    assert "cudnn.AddNormQuantDecode" in lines["draft.final_norm"] and "cudnn.RowQuantizeFp4Decode" in lines["draft.head.quantize"]
     assert lines["draft.projection"].split()[1:4] == ["5", "PyTorch", "torch_ref.linear"] and lines["draft.norm_quantize"].split()[1] == "2"
-    assert lines["draft.attention.core"].endswith("fallback: reference chain over a plain cache of the drafter's own")
+    assert (
+        lines[core].endswith("fallback: reference chain over the drafter's own attention cache")
+        and "cudnn.AttentionPrepareDecode" in lines["draft.attention.prepare"]
+    )
+    reference = {line.split()[0]: line for line in tables["reference"][1:14]}
+    assert reference[core].split() == lines[core].split(), "one row of the chain in every stack"
     assert lines["draft.embedding"].split() == ["draft.embedding", "1", "PyTorch", "torch.index_select", "any", "none"]
     with pytest.raises(ValueError, match="unknown stack 'fast'"):
         plan(table, drafter.regimes, DeviceFacts((10, 0)), 1, 1, "fast", model=drafter)
@@ -193,10 +243,12 @@ def test_the_drafters_plan_its_table_and_its_keys():
     rendered = configs.readme_table(drafter.calls_text(), "native", table=table, titles=configs.DRAFTER_BLOCK_TITLES, per="pass")
     assert rendered.splitlines()[0] == "| block | calls per pass | provider key | entry [form] |" and len(rendered.splitlines()) == 2 + 13
     assert all(
-        rendered == configs.readme_table(drafter.calls_text(), stack, cc, table, configs.DRAFTER_BLOCK_TITLES, "pass")
+        (rendered == configs.readme_table(drafter.calls_text(), stack, cc, table, configs.DRAFTER_BLOCK_TITLES, "pass"))
+        == (cc == (10, 0) and stack in configs.CHECKED_STACKS)
         for stack in configs.EVERY
         for cc in ((10, 0), (12, 0))
-    )
+    ), "the table of the checked stacks on the entries' classes, and the chains' table everywhere else"
+    assert "fe.row_quantize_fp8_decode" in rendered and "cudnn.RowQuantizeFp8Decode [WIDTH 17408, PDL False, PDL_RELEASE False]" in rendered
     assert len(configs.readme_draft_sites().splitlines()) == 2 + 5 + 2
     assert configs.readme_table(QwenDense().calls_text()).splitlines()[0] == "| block | calls per step (64 layers) | provider key | entry [form] |"
     assert configs.readme_table(QwenDense().calls_text()) == configs.readme_table(
@@ -396,8 +448,21 @@ def test_every_count_of_a_run_is_planned_before_the_first_load(monkeypatch):
         run(1, 4)
 
 
-def _sample_main(monkeypatch, capsys, arguments, cc=(10, 0), free=80 * GIB, environment=None, script="00_decode.py"):
-    """``main()`` of a sample script on stated device facts, up to its first load: no GPU is touched and nothing is loaded.
+def _draft(arguments=()) -> list:
+    """The arguments of a run with draft tokens: ``--draft-tokens 5`` in front of ``arguments`` -- unless they bring a
+    client's object (``--speculative-config``), which selects that kind of run itself, with the count it names."""
+    return list(arguments) if "--speculative-config" in arguments else ["--draft-tokens", "5", *arguments]
+
+
+#: what a run on a provider stack says before it plans, per kind of run: an entry builds its kernel for what that kind runs
+BUILDS = (
+    "{tag} planning: on a GPU an entry of this stack builds its kernel for each {each} now, before anything is loaded (what it needs of the "
+    "installed toolchain is asked here; a first build prints nothing while it runs)"
+)
+
+
+def _sample_main(monkeypatch, capsys, arguments, cc=(10, 0), free=80 * GIB, environment=None):
+    """``main()`` of the sample's program on stated device facts, up to its first load: no GPU is touched and nothing is loaded.
     Returns ``(exit code, printed text)``; raises ``AssertionError("reached a load")`` when the run gets that far."""
     import importlib.util
 
@@ -416,7 +481,7 @@ def _sample_main(monkeypatch, capsys, arguments, cc=(10, 0), free=80 * GIB, envi
     monkeypatch.setattr(model_samples, "check_environment", environment or matching)
     monkeypatch.setattr(model_samples.Session, "load", no_load)
     paths = list(sys.path)
-    spec = importlib.util.spec_from_file_location(f"model_sample_qwen_dense_{script[:2]}_on_stated_facts", MODELS / "qwen_dense" / script)
+    spec = importlib.util.spec_from_file_location("model_sample_run_on_stated_facts", MODELS / "run.py")
     module = importlib.util.module_from_spec(spec)
     try:
         spec.loader.exec_module(module)
@@ -456,6 +521,9 @@ def test_the_sample_declines_before_its_first_load_and_checks_the_gpu_before_the
         _sample_main(monkeypatch, capsys, [], cc=(12, 0), free=8 * GIB)
     out = capsys.readouterr().err
     assert f"this stack needs about 6.9 GiB on this GPU for 1 and 4 sequences, one count after the other, {checks}; 8.0 GiB are free" in out
+    # said once, before the tables, in the words of a plain run: a kernel for each sequence count
+    assert [line for line in out.splitlines() if " planning: on a GPU " in line] == [BUILDS.format(tag="[00]", each="sequence count")]
+    assert out.index(" planning: on a GPU ") < out.index("served by (decided before the load")
     assert "[00] cuDNN Frontend 1.33.0 (editable checkout, source hash 0123456789ab; distribution 1.33.0)" in out and "SKIP" not in out
 
 
@@ -884,14 +952,14 @@ def _line(checks, start):
     return next(line for line in checks.lines if line.strip().startswith(start))
 
 
-def _sample_script(monkeypatch, script="00_decode.py"):
-    """A sample script as a module, for its own functions; what loading it changes in the process leaves with the test."""
+def _sample_script(monkeypatch):
+    """The sample's program as a module, for its own functions; what loading it changes in the process leaves with the test."""
     import importlib.util
     import os
 
-    monkeypatch.setattr(sys, "path", list(sys.path))  # the script puts samples/models on the path
+    monkeypatch.setattr(sys, "path", list(sys.path))  # the program puts its folder, samples/models, on the path
     monkeypatch.setenv("KINETO_LOG_LEVEL", os.environ.get("KINETO_LOG_LEVEL", "6"))  # and sets a default for the profiler's log level
-    spec = importlib.util.spec_from_file_location(f"model_sample_qwen_dense_{script[:2]}_functions", MODELS / "qwen_dense" / script)
+    spec = importlib.util.spec_from_file_location("model_sample_run_functions", MODELS / "run.py")
     sample = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(sample)
     return sample
@@ -1325,20 +1393,19 @@ def test_one_session_with_two_plans_keeps_the_forms_both_read_and_counts_one_sta
     assert asked(with_prompt) == asked(two_sessions), "one reserve and one more state in both runs"
 
 
-# --------------------------------------------------------------------------- the speculative script: its plan, its verdict, its help
-
-SPECULATIVE_SCRIPT = "02_speculative_decode.py"
+# --------------------------------------------------------------------------- a run with draft tokens: its plan, its verdict, its help
 
 
-def test_the_speculative_script_plans_every_kind_of_step_before_its_first_load(monkeypatch, capsys):
-    """``main()`` of ``02_speculative_decode.py`` on stated device facts, up to its first load.  The plain plan, the verify
+def test_a_run_with_draft_tokens_plans_every_kind_of_step_before_its_first_load(monkeypatch, capsys):
+    """``main()`` of the program with draft tokens (``--draft-tokens 5``, or a client's object) on stated device facts, up
+    to its first load.  The plain plan, the verify
     plan, the prompt's decode plan and the drafter's are printed with ONE memory sentence, the drafter in it, behind the
     line that says what a prompt and a step are; a count of drafted tokens no verify row of the stack holds is declined
     by that row's sentence -- a ``SKIP``, before any load; so is a GPU with less free memory than the sentence asks for."""
     from model_samples import EnvironmentMismatch, loop
 
     def run(*arguments, **facts):
-        return _sample_main(monkeypatch, capsys, list(arguments), script=SPECULATIVE_SCRIPT, **facts)
+        return _sample_main(monkeypatch, capsys, _draft(arguments), **facts)
 
     with pytest.raises(AssertionError, match="reached a load"):
         run()
@@ -1352,10 +1419,13 @@ def test_the_speculative_script_plans_every_kind_of_step_before_its_first_load(m
     assert loop.PROMPT_ROWS in lines and loop.DRAFTER_ROWS.format(calls=18) in lines
     kinds = "a plain session of 1 sequence and a session of 1 sequence x 6 tokens behind its prompt with its drafter, one after the other"
     assert said.count("this stack needs about ") == 1 and f" GiB on this GPU for {kinds}; 80.0 GiB are free" in said, "one memory sentence for the run"
-    assert "[02] --speculative-config (the default): read: method" in said
+    assert '[02] --draft-tokens 5: read: method "mtp", num_speculative_tokens 5, use_local_argmax_reduction true.' in lines, "the flag's own count, key by key"
     assert "[02] draft vocabulary seeded list (seed 0): 3,880 ids of the model's 15,520, in ascending order" in said
     reductions = "acceptance is scheduled, not measured: the drafted tokens of every step are replaced by the plain run's tokens for 0, 1, .., 5 "
     assert reductions + "positions in turn and by another token behind them | the drafter runs on reference blocks" in lines[0]
+    # said once, before the tables, in the words of a run with draft tokens: a kernel for each kind of step
+    assert [line for line in lines if " planning: on a GPU " in line] == [BUILDS.format(tag="[02]", each="kind of step")]
+    assert lines.index(BUILDS.format(tag="[02]", each="kind of step")) < first
     # eight drafted tokens are nine tokens per sequence: no verify row of a provider stack holds them
     eight = '{"method": "mtp", "num_speculative_tokens": 8, "use_local_argmax_reduction": true}'
     code, out = run("--speculative-config", eight)  # the seeded default of new tokens follows the schedule: 38 here, said in the stop rule
@@ -1398,21 +1468,20 @@ def test_the_speculative_script_plans_every_kind_of_step_before_its_first_load(m
     capsys.readouterr()
 
 
-def test_both_scripts_end_in_the_same_verdict(monkeypatch):
-    """The last line of a run is one function per script, and the two answer alike over every input: a failed check is
-    ``FAIL`` on every stack -- the speculative script compares on the reference stack too --, then the reference stack's
+def test_both_kinds_of_run_end_in_the_same_verdict(monkeypatch):
+    """The last line of a run is one function for both kinds of run, each under its own tag: a failed check is
+    ``FAIL`` on every stack -- a run with draft tokens compares on the reference stack too --, then the reference stack's
     ``RAN``, kernels that could not be observed, and ``PASS`` only where provider blocks were judged."""
-    plain, speculative = _sample_script(monkeypatch), _sample_script(monkeypatch, SPECULATIVE_SCRIPT)
-    assert (plain.TAG, speculative.TAG) == ("[00]", "[02]")
+    sample = _sample_script(monkeypatch)
+    assert (sample.TAG, sample.DRAFT_TAG) == ("[00]", "[02]")
     reason = "the profiler failed (no tracing library)"
     said = {}
-    for stack in plain.STACKS:
+    for stack in sample.STACKS:
         for passed in (True, False):
             for judged in (0, 6):
                 for unobserved in ("", reason):
-                    answer = plain._verdict(stack, passed, judged, unobserved)
-                    assert speculative._verdict(stack, passed, judged, unobserved) == answer, (stack, passed, judged, unobserved)
-                    said[(stack, passed, judged, bool(unobserved))] = answer
+                    said[(stack, passed, judged, bool(unobserved))] = sample._verdict(stack, passed, judged, unobserved)
+    assert len(said) == 32, "every stack, held or failed, judged or not, observed or not"
     assert all(answer == "FAIL" for (_, passed, _, _), answer in said.items() if not passed), "a failed check, whatever else is true"
     assert {answer for (stack, passed, _, _), answer in said.items() if passed and stack == "reference"} == {"RAN reference stack (no provider checked)"}
     assert said[("native", True, 6, True)] == f"RAN native stack (kernels not observed: {reason})" == said[("native", True, 0, True)]
@@ -1421,14 +1490,14 @@ def test_both_scripts_end_in_the_same_verdict(monkeypatch):
     assert len(answers) == 5, "PASS, FAIL and three kinds of RAN: SKIP and ERROR are printed by main()"
 
 
-def test_the_speculative_scripts_help_states_the_memory_the_tree_computes(monkeypatch):
-    """The memory figures of the help text of ``02_speculative_decode.py``, per stack and GPU class, are the one memory
-    sentence of its run at the published widths on stated facts: a plain session and a session with the drafter (65,536
+def test_the_help_states_the_memory_of_a_run_with_draft_tokens_as_the_tree_computes_it(monkeypatch):
+    """The memory figures the help text states for a run with draft tokens, per stack and GPU class, are the one memory
+    sentence of such a run at the published widths on stated facts: a plain session and a session with the drafter (65,536
     listed ids) at the default context length."""
     from model_samples import Session, TextIO, blocks
     from model_samples.qwen_dense import QwenDense, QwenDenseDrafter
 
-    sample = _sample_script(monkeypatch, SPECULATIVE_SCRIPT)
+    sample = _sample_script(monkeypatch)
     model = QwenDense()
     text, drafter = TextIO.synthetic(model.geometry.vocab), QwenDenseDrafter.seeded(model, rows=65536)
 
@@ -1446,8 +1515,8 @@ def test_the_speculative_scripts_help_states_the_memory_the_tree_computes(monkey
     said = (
         f"about {cublas[0]} GiB of free GPU memory on the stack fe-cublas (about {cublas[3]} GiB on compute capability 12.x), on the stack fe-entries for "
         f"about {entries[0]} GiB on compute capability 10.0, about {entries[1]} GiB on the other 10.x classes and about {entries[3]} GiB elsewhere, and on "
-        f"the stack native, whose library rows need FlashInfer and its kernel-binary package (00_decode.py --help has the command), for about {native[0]} GiB and about "
-        f"{native[1]} GiB there"
+        f"the stack native, whose library rows need FlashInfer and its kernel-binary package, for about {native[0]} GiB on compute capability 10.0 and about "
+        f"{native[1]} GiB on the other 10.x classes: the model as a plain run holds it"
     )
     assert said in " ".join(sample.EPILOG.split()) and "a list of 65,536 ids and the default context length" in " ".join(sample.EPILOG.split())
 
@@ -3170,7 +3239,7 @@ def test_the_report_of_a_replayed_run_and_how_far_its_recomputation_reaches(monk
     step line names the replay with the launches of the recorded sequence -- or the recorded step, where the
     installation states none --, the traced pass prints two GPU-busy figures with their launches and nothing set
     against the period, and no note says what bounds a step.  A run launched from Python prints the lines it printed.
-    And the decode script's own arithmetic: how many steps a replayed checkpoint run records and recomputes."""
+    And a plain run's own arithmetic: how many steps a replayed checkpoint run records and recomputes."""
     from model_samples.timing import Report, Trace
 
     def report(replayed, launches=None, tail=True):
@@ -3844,7 +3913,7 @@ NATIVE_KERNELS = {
 
 
 def _stated_plan(layers=64, stack="native", tokens=1, cc=(10, 0), sms=148, sequences=1, overrides=None, table=None):
-    """``(plan, model)`` of ``stack`` on stated device facts, at the maximum length the scripts default to."""
+    """``(plan, model)`` of ``stack`` on stated device facts, at the maximum length a run defaults to."""
     from model_samples.blocks import DeviceFacts, plan
     from model_samples.qwen_dense import QwenDense
 

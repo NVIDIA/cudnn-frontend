@@ -465,6 +465,40 @@ def test_block_sum_is_the_documented_tree(order, warp_counts):
     assert bool(torch.isfinite(swapped).all())
 
 
+def test_lane_group_sum_ascending_refuses_a_group_that_is_not_a_power_of_two():
+    """``lanes`` is a Python int, a power of two in 2 .. 32: anything else is a ``ValueError`` before any operation is emitted."""
+    rowwise = _rowwise()
+    for bad in (0, 1, 3, 12, 48, 64, 16.0, "16", True, None):
+        with pytest.raises(ValueError, match=r"lanes must be a power of two in 2 \.\. 32"):
+            rowwise.lane_group_sum_ascending(None, bad)
+
+
+@requires_blackwell
+@pytest.mark.parametrize("lanes", (2, 4, 8, 16, 32))
+def test_lane_group_sum_ascending_is_the_documented_tree(lanes):
+    """``lane_group_sum_ascending(x, lanes)`` on one warp per row: what EVERY lane holds equals, bit for bit, the host replay of
+    the butterfly with the offsets 1, 2, 4, ... below ``lanes`` (IEEE fp32 additions); every lane of an aligned group holds one
+    value and two groups of a warp hold their own; rows of ``-0`` return ``-0``; and from four lanes on the replay of the
+    opposite pairing (offsets ``lanes / 2 .. 1``) differs on at least one group, so the cell can tell the two orders apart."""
+    probe = _probe()
+    rows = 384
+    gen = torch.Generator(device="cpu").manual_seed(64 + lanes)
+    x = _wide(gen, (rows, WARP))
+    x[:2] = -0.0
+    offsets = tuple(1 << step for step in range(lanes.bit_length() - 1))
+    want = _butterfly(x, offsets)
+    got = probe.run_lane_group_sum(x.contiguous().to(_device()), lanes).cpu()
+    bad = _bits(got) != _bits(want)
+    assert not bool(bad.any()), f"{lanes} lanes: {int(bad.any(dim=1).sum())} rows are not the documented tree ({_first_bad_row(bad)})"
+    groups = _bits(want).view(rows, WARP // lanes, lanes)
+    assert bool((groups == groups[..., :1]).all()), "every lane of a group holds the group's total"
+    assert bool((_bits(want[:2]) == _bits(torch.full((2, WARP), -0.0))).all()), "a group of -0 sums to -0"
+    if lanes < WARP:
+        assert bool((groups[2:, 0, 0] != groups[2:, 1, 0]).any()), "two groups of a warp hold their own totals"
+    if lanes >= 4:
+        assert bool((_bits(_butterfly(x, offsets[::-1])) != _bits(want)).any()), f"{lanes} lanes: the cell cannot tell the opposite pairing apart"
+
+
 @requires_blackwell
 def test_block_sum_pair_is_two_block_sums():
     """``block_reduce(kind="sum_pair", order="ascending")`` at every warp count of the ascending sum cell, each row class of
