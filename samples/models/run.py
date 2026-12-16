@@ -122,8 +122,9 @@ plans: on the stacks ``native`` and ``fe-entries`` four blocks of a draft pass -
 per-row 8-bit quantise, the final norm and the head's 4-bit quantise -- are kernels of cuDNN Frontend where the device
 has their rows, and so is the token choice of a draft vocabulary of 65,536 ids; on ``native`` the attention core and
 the head are calls of the library that stack calls.  The embedding lookup, SiLU x up and the token choice of a list of
-another size are PyTorch's own launches, and every other block, and every block on the other stacks, is a reference
-chain.  The run's checks judge the blocks on kernels against the reference on a line of their own, and its last line
+another size are PyTorch's own launches in every stack; every other block is a reference chain, and on the other
+stacks so is every block but the lookup, SiLU x up and the token choice, which are PyTorch's own launches there too.
+The run's checks judge the blocks on kernels against the reference on a line of their own, and its last line
 before the verdict names them.  An ordinary run with draft tokens prints no rate, and ``--no-capture`` and
 ``--dump-census`` are refused beside it.  ``--perf`` beside it is the
 performance mode at that count of draft tokens (``model_samples/perf_draft.py``): the decode rate of the loop, in a
