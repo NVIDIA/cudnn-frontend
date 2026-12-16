@@ -616,7 +616,7 @@ sixteen columns.
 
 | GPU | Runtime | Result |
 |---|---|---|
-| DRIVE P2021 (cc 10.0, 68 SMs) | cuDNN 9.30.0.22, Torch 2.14.1+cu130, CuTeDSL 4.8.0 | 3 passed; both classes 28 passed, 6 skipped (every golden check: no golden for this runtime) |
+| cc 10.0 part (68 SMs) | cuDNN 9.30.0.22, Torch 2.14.1+cu130, CuTeDSL 4.8.0 | 3 passed; both classes 28 passed, 6 skipped (every golden check: no golden for this runtime) |
 
 - **Checked:** fixed-input replay (4 repeats); batch insertion, reordering, duplication and a 513-row batch with the target
   row in the middle; ragged and empty query/KV lengths; retained CUDA Graph capture with poisoned V, O and workspace, then
@@ -759,6 +759,20 @@ with every length zero) found no write outside the live rows and no compute-sani
 them, `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py` passed on a cc 10.0 part (148 SMs, PyTorch 2.13.0+cu130,
 cuDNN 9.28.1, CuTe DSL 4.8.1): **177 passed, 22 skipped** (other architectures' members, and the two D256 paged-decode
 goldens with no record for this environment). SM103 unverified.
+
+At D256 the lookahead pair (engine 20574) serves `key_mask` over dense, padded and THD Q. The key-mask cases run at D64,
+D128 and D256: a causal-pattern mask stores the causal bytes; hashed key-set masks over every phase and plan, CUDA Graph
+replay and a keyless row store the dense prefill's bytes (D256 prefill on 20574, decode on 20573); THD rows store the dense
+padded rows' bytes; the 200-key window composition now runs every phase at D256, prefill and chunked prefill included; FP8
+K/V is declined at D128 and D256. An unmasked D256 plan compiles to the same PTX as before (dense, THD and paged plans,
+byte-identical). `test_key_mask_thd_dead_units_store_nothing` at D256 under compute-sanitizer: initcheck 0 errors, memcheck
+no memory error (one CUDA API warning from PyTorch's own kernel recompilation).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| cc 10.0 part (68 SMs) | cuDNN 9.30.0.26, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py -k key_mask` | 20 passed, 1 skipped (the no-engine case with the note, which the BI rows serve here) |
+| cc 10.0 part (68 SMs) | same | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py` | 220 passed, 31 skipped |
+| B300 SXM6 AC (cc 10.3, 148 SMs) | driver 580.126.09, cuDNN 9.30.0.26, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -n 8 -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py` | 220 passed, 31 skipped |
 
 With pages of 1, 2 and 4 keys on engine 20572 (D128: the TMA-LDG warp gathers K / V with `cp.async`),
 `test_small_pages_keep_the_page16_rows` also runs verify-width steps and chunked prefill at D128. Every plan at pages 1, 2,
