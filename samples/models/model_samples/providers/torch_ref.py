@@ -897,11 +897,12 @@ class GdnPromptRecurrence(_Reference):
     recurrence alone returns: the twin of an adapter that runs the recurrence of a whole pass in one call of such a
     kernel between the chain's own conv, beta / alpha projection and gated norm (``cudnn.linear_attention.gated_delta_net``).
     That kernel accumulates the state of every token in its own precision and order where the chain rounds it to fp32
-    token by token, so no bracket of two values holds its distance; its documented band is an rms ratio against the
-    recurrence in the run's accumulation precision.  This block is not a row of any table.  It returns the bytes of
-    the reference chain (``gdn_prompt``) and keeps of the last call ``rows``: the rows ``S q`` of every token in front
-    of the gated norm, ``[rows, V, D]`` bf16 in the pass's row order -- what the band of such a kernel is judged with
-    (``tie_out``: ``gdn_prompt_op``) -- and ``slot_ids``, the slots of the pool the call addressed."""
+    token by token, so no bracket of two values holds its distance; the band its own tests hold it to is an rms ratio
+    against the recurrence in the run's accumulation precision.  This block is not a row of any table.  It returns the
+    bytes of the reference chain (``gdn_prompt``) and keeps of the last call ``rows``: the rows ``S q`` of every token
+    in front of the gated norm, ``[rows, V, D]`` bf16 in the pass's row order -- what the band of such a kernel is
+    judged with (``tie_out``: ``gdn_prompt_op``) --, ``slot_ids``, the slots of the pool the call addressed, and the
+    gate rows and the parameters the chain behind the recurrence read (``codes_of``)."""
 
     entry = "torch_ref.gdn_prompt with its rows in front of the gated norm"
     kernels = PYTORCH_CHAIN_WITH_MULTIPLY
@@ -909,15 +910,25 @@ class GdnPromptRecurrence(_Reference):
     state_args = (5,)
     rows = None
     slot_ids = None
+    gate = None  # of the last call: the gate rows ``z`` and the layer's parameters, as the chain behind the recurrence read them
+    params = None
 
     def __call__(self, x, z, hidden, slot_ids, params, slots, tokens):
         kept: list = []
         out = gdn_prompt(x, z, hidden, slot_ids, params, slots, tokens, self.eps, self.acc, kept)
         self.rows, self.slot_ids = torch.stack(kept, dim=1).flatten(0, 1), slot_ids
+        self.gate, self.params = z, params
         return out
 
     def compared(self, out):
         return (self.rows, out.codes)
+
+    def codes_of(self, rows) -> torch.Tensor:
+        """The 8-bit codes the chain behind the recurrence makes of ``rows`` -- ``[rows, V, D]``, the rows another
+        recurrence returned for the tokens of the last call -- with that call's gate rows and parameters: the chain's
+        own gated norm and quantisation (:func:`gdn_norm_quantize`), which is row-wise.  What a block that runs that
+        chain behind a kernel of the recurrence must return, byte for byte."""
+        return gdn_norm_quantize(rows, self.gate, self.params, self.eps, self.acc).codes
 
 
 class AttentionPrompt(_Reference):

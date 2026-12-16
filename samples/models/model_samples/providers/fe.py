@@ -130,10 +130,15 @@ per sequence, the session's pool in the decode slot layout (slot 0 the null slot
 with the slot ids, and the layer's ``A_log`` and ``dt_bias`` -- so the operation's engine plans from the whole shape
 and writes the state of every sequence into its slot, where the fused decode step and the verify step read it next.
 A row may name ONE field of a form, ``PLAN``, which is passed as the operation's own ``plan_name=``; the default row
-names none, so a run never pins a plan.  The operation states no launch: its kernels are the engine's plan for the
-call (``census``: an ``engine`` entry -- held by name, printed, never counted).  The operation accumulates the state
-over the tokens of a call in its own order, so the adapter names its twin: the reference chain of a pass, which keeps
-the rows in front of the gated norm (``torch_ref.GdnPromptRecurrence``; band ``gdn_prompt_op``).
+names none, so a run never pins a plan, and a plan of the operation that its own ranking does not put first is one
+value in one row.  A plan the installation does not offer is a SKIP in the operation's words only where the operation
+takes the same operands in its default form; any other decline is an ERROR -- then the operands are this adapter's.
+The operation states no launch: its kernels are the engine's plan for the call (``census``: an ``engine`` entry --
+held by name, printed, never counted).  The operation accumulates the state over the tokens of a call in its own
+order, so the adapter names its twin: the reference chain of a pass, which keeps the rows in front of the gated norm
+and makes the chain's codes of handed rows (``torch_ref.GdnPromptRecurrence``; band ``gdn_prompt_op``).  The key names
+both parts of the block; ``torch_ref.gdn_chains`` in it stands for the three functions of the chain around the call
+and is no name of ``torch_ref`` itself.
 
 A provider row says in which form its entry is called (``row.form``: fields of the entry's own form, under the entry's names).
 An adapter passes exactly those to the entry and nothing else that fixes the kernel, so the row is the whole statement;
@@ -745,9 +750,10 @@ class GatedDeltaNetPromptBlock(BlockBase):
         """While the run is planned, on a real CUDA device: one call of the block on scratch operands of the pass's shape.
         The operation builds the kernels of its plan for that shape there and gates the installed toolchain, so its
         decline comes before the load: a ``NotImplementedError`` (a SKIP, in the operation's own words) where the
-        installation does not meet a requirement this adapter can name (``_unmet``) or the operation offers no plan of
-        the name the row passes; a ``ValueError`` (an ERROR) for any other decline -- then the operands are this
-        adapter's.  Made after the memory sentence has held (``Plan.first_use``)."""
+        installation does not meet a requirement this adapter can name (``_unmet``), or where the row names a field
+        and the operation takes the same operands without it (``_default_form_serves``: it then declines what the row
+        passes -- no plan of that name here); a ``ValueError`` (an ERROR) for any other decline -- then the operands
+        are this adapter's, whatever the row names.  Made after the memory sentence has held (``Plan.first_use``)."""
         import torch
 
         if not self.facts.total_bytes or "device" not in self.options:  # a plan on stated device facts launches nothing
@@ -760,10 +766,26 @@ class GatedDeltaNetPromptBlock(BlockBase):
             declined = error.__cause__
             if not isinstance(declined, self._declines()):
                 raise
-            if self._unmet() or self.row.form:
-                named = f" (the row passes {form_of(self.row.form)})" if self.row.form else ""
-                raise NotImplementedError(f"{self.entry.split(' ')[0]} declines this installation at its first use{named}: {declined}") from None
-            raise ValueError(f"{self.entry.split(' ')[0]} declined the operands this adapter built for its first use: {declined}") from None
+            name = self.entry.split(" ")[0]
+            if self._unmet():
+                raise NotImplementedError(f"{name} declines this installation at its first use: {declined}") from None
+            if self.row.form and self._default_form_serves(sequences, tokens):
+                raise NotImplementedError(f"{name} declines what the row passes at its first use ({form_of(self.row.form)}): {declined}") from None
+            raise ValueError(f"{name} declined the operands this adapter built for its first use: {declined}") from None
+
+    def _default_form_serves(self, sequences: int, tokens: int) -> bool:
+        """Whether the operation takes the scratch operands of the pass's shape in its default form -- the row's form left
+        out.  It then declined what the row names, not the operands."""
+        import dataclasses
+
+        plain = type(self)(dataclasses.replace(self.row, form=()), self.model, self.facts, self.options)
+        try:
+            plain(*plain._scratch(sequences, tokens))
+        except RuntimeError as error:
+            if not isinstance(error.__cause__, self._declines()):
+                raise
+            return False
+        return True
 
     def _recurrence(self, q, k, v, g, beta, cu_seqlens, pool, slot_ids, a_log, dt_bias):
         """The one place this adapter reaches cuDNN Frontend: the public operation in the form of a prompt with a state pool

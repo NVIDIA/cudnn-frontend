@@ -607,10 +607,9 @@ PROMPT_PROVIDERS = {
         # form: the row names no field, so the operation's own ranking serves the call and a later default of it reaches
         # the sample with no change here (``PLAN`` is the one field a row may name: the operation's ``plan_name``).  The
         # conv, the beta / alpha projection and the gated norm + quantise around the call are the reference chain's.
-        # The classes and the head counts are those this sample ran the operation at (the published model's); elsewhere
-        # the chain below serves
+        # The head counts are the published model's; elsewhere the chain below serves
         ProviderRow(
-            ("cc10.x",),
+            ("cc10.0",),  # the class the row has run on: kept as it is until the row is run on another class (the operation's own range is wider)
             (1, None),
             (2, None),
             "fe.gated_delta_net+torch_ref.gdn_chains",

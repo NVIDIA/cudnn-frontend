@@ -247,16 +247,22 @@ operands (``test/python/linear_attention/test_la.py``: ``FWD_TOL``, ``STATE_TOL`
 of the reference, under 2e-2 -- for the rows the call returns, and for the state it leaves in the slots of the call's
 sequences -- here against the reference chain run token by token from the same state.  It is the operation's band and
 no tolerance of this sample: ``GDN_OP_BAND`` moves only with those tests.  Around it the line holds byte for byte what
-that band says nothing about: every slot of the pool the call did not address, the null slot included, and the conv
-history, which the adapter's own chain writes.  The share of equal 8-bit bytes behind the gated norm is printed, not
-gated.
+that band says nothing about: every slot of the pool the call did not address, the null slot included; the conv
+history, which the adapter's own chain writes; and the 8-bit codes the block returns, which are those the chain's own
+gated norm and quantisation make of the rows the block's recurrence returned -- that part of the block is the chain,
+so it has the chain's bytes on the block's own rows.  The share of bytes equal to the chain's own codes is printed,
+not gated: the two stand on rows that differ inside the band.
 
 What the band tolerates: the operation accumulates the state over the tokens of a call in its own order and precision,
 where the chain rounds it to fp32 token by token.  What it still catches: a value that is not finite; an error in the
 layout of an operand -- exchanged gates, the rows of one sequence at the slot of another -- which moves the ratio to
-order one; a write to a slot of no sequence; a history that is not the chain's.  What it cannot see: one wrong row among
-many, which an average hides.  The hand-over line of ``prompt_checks`` stands beside it for that: the ids and the logits
-behind every part of the prompt, as the pass of the run leaves them, against decode steps.
+order one; a write to a slot of no sequence; a history that is not the chain's; a code that is not the chain's of the
+block's rows.  What it cannot see: the ratio is an average over a call -- the form of the operation's own tests --, so
+one value head of one sequence, or one row among many, can be wrong under it.  The line therefore prints beside it the
+largest ratio of one (sequence, value head) of a call, for its rows and for its state, and of one single row: printed,
+not gated, since no band is declared for a cell.  The hand-over line of ``prompt_checks`` is another feed and no
+finer band: the pass as the run makes it, the row's own results going on layer after layer, by the rule of the run's
+token line.
 """
 
 from __future__ import annotations
@@ -348,8 +354,10 @@ BANDS = {
     "gdn_prompt_op": (
         "against the reference chain token by token from the same state, in every call: the rms of the difference of the rows in front of the gated "
         f"norm under {GDN_OP_BAND:g} of the rms of the chain's rows, and of the state in the slots of the call's sequences under {GDN_OP_BAND:g} of the "
-        "rms of the chain's state there (the operation's own band for bf16 operands); every value finite; every other slot of the pool, the null slot "
-        "included, and the conv history bitwise; the share of equal 8-bit bytes behind the gated norm printed, not gated"
+        "rms of the chain's state there (the band the operation's own tests hold it to for bf16 operands: a ratio over the whole call); every value "
+        "finite; every other slot of the pool, the null slot included, and the conv history bitwise; the 8-bit codes behind the gated norm bitwise those "
+        "the chain makes of the block's own rows; printed, not gated: the share of bytes equal to the chain's own codes, and the largest ratio of one "
+        "(sequence, value head) and of one row"
     ),
 }
 
@@ -448,6 +456,11 @@ class BlockStats:
     #: largest distance of an element from the chain as a share of its bound)
     worst_at: Tuple[float, float] = (0.0, 0.0)
     rows_rms: float = 0.0  # gdn_prompt_op: the rms ratio of the rows in front of the gated norm at the worst call (``state_rms``: of the state)
+    #: gdn_prompt_op, printed and never gated: the largest rms ratio of one (sequence, value head) of a call -- of its rows over the call's tokens, and
+    #: of its state -- and of one single row, each with the place it was found at
+    cell_rows_rms: Tuple[float, str] = (0.0, "")
+    cell_state_rms: Tuple[float, str] = (0.0, "")
+    row_rms: Tuple[float, str] = (0.0, "")
     cells: Dict[int, _Cells] = field(default_factory=dict)
     cell_bytes: Dict[int, Tuple[float, str]] = field(default_factory=dict)  # layer -> (the smallest share of a cell, which cell)
     cell_state: Dict[int, Tuple[float, str]] = field(default_factory=dict)
@@ -510,10 +523,19 @@ class BlockStats:
                 f"the cache {'untouched' if self.state_equal else 'WRITTEN'}{loud}"
             )
         if self.band == "gdn_prompt_op":
+            codes = (
+                "the chain's of the block's own rows, byte for byte"
+                if not self.not_of_out
+                else f"NOT THE CHAIN'S OF THE BLOCK'S OWN ROWS in {self.not_of_out} bytes"
+            )
+            (rows, rows_at), (state, state_at), (row, row_at) = self.cell_rows_rms, self.cell_state_rms, self.row_rms
             return (
                 f"rows in front of the gated norm: rms ratio {self.rows_rms:.2e} at the worst call; state in the slots of the sequences: rms ratio "
                 f"{self.state_rms:.2e} at the worst call; every other slot {'untouched' if self.null_equal else 'WRITTEN'}; conv history "
-                f"{'equal' if self.conv_equal else 'DIFFERS'}; {self.equal_bytes / max(self.total_bytes, 1):.3%} of 8-bit bytes equal (printed, not gated){loud}"
+                f"{'equal' if self.conv_equal else 'DIFFERS'}; the codes behind the gated norm {codes}; "
+                f"{self.equal_bytes / max(self.total_bytes, 1):.3%} of 8-bit bytes equal to the chain's own codes (printed, not gated); the largest ratio of "
+                f"one (sequence, value head): rows {rows:.2e} ({rows_at or 'no call'}), state {state:.2e} ({state_at or 'no call'}); of one row: {row:.2e} "
+                f"({row_at or 'no call'}) (printed, not gated){loud}"
             )
         share = self.off_by_one / max(self.elements, 1)
         state = "" if self.state_equal else "; STATE DIFFERS"
@@ -654,7 +676,7 @@ class BlockTap:
             stats.ok = stats.ok and stats.state_equal
             return
         if stats.band == "gdn_prompt_op":
-            _judge_prompt_op(stats, out, ref, state, ref_state, twin)
+            _judge_prompt_op(stats, out, ref, state, ref_state, twin, layer)
             return
         if stats.band == "gdn_step":
             codes, ref_codes = out[0], ref[0]
@@ -723,24 +745,53 @@ class BlockTap:
         stats.ok = stats.ok and stats.finite and stats.state_equal
 
 
-def _judge_prompt_op(stats: BlockStats, out, ref, state, ref_state, twin) -> None:
+def _worst_ratio(out: torch.Tensor, ref: torch.Tensor, keep: int) -> Tuple[float, Tuple[int, ...]]:
+    """The largest rms ratio among the cells of the first ``keep`` axes of ``out`` / ``ref`` -- per cell the rms of the
+    difference over the rms of the reference, each over the cell's other axes, accumulated in fp64 -- and the index of
+    that cell.  A ratio that is not a number is the largest."""
+    cells = ref.shape[:keep]
+    a, r = out.double().flatten(keep).flatten(0, keep - 1), ref.double().flatten(keep).flatten(0, keep - 1)
+    ratio = (a - r).square().mean(-1).sqrt() / r.square().mean(-1).sqrt().clamp_min(1e-12)
+    bad = torch.isnan(ratio)
+    flat = int(bad.nonzero()[0]) if bool(bad.any()) else int(ratio.argmax())
+    worst, index = float(ratio[flat]), []
+    for size in reversed(cells):
+        index.append(flat % size)
+        flat //= size
+    return worst, tuple(reversed(index))
+
+
+def _worse(so_far: Tuple[float, str], value: float, where: str) -> Tuple[float, str]:
+    """``(value, where)`` where it is the first one, the larger ratio or not a number, else ``so_far``: a NaN, once seen,
+    stays."""
+    if so_far[1] and (math.isnan(so_far[0]) or (not math.isnan(value) and value <= so_far[0])):
+        return so_far
+    return value, where
+
+
+def _judge_prompt_op(stats: BlockStats, out, ref, state, ref_state, twin, layer: int = 0) -> None:
     """One call of the recurrence of a prompt pass on cuDNN Frontend's operation against the reference chain token by token
     (band ``gdn_prompt_op``): ``out`` / ``ref`` are ``(the rows in front of the gated norm, the 8-bit codes behind it)`` of
     the two, ``state`` / ``ref_state`` what each left in the pool and the history, ``twin`` the chain -- it keeps the
-    slots its call addressed.  The ratios are those of the worst call so far; a ratio that is not a number is outside."""
-    if getattr(twin, "slot_ids", None) is None:  # a table that names this band for a block whose twin is another chain
+    slots its call addressed and makes the codes of handed rows (``codes_of``).  The ratios are those of the worst
+    call so far; a ratio that is not a number is outside.  The block's codes are held byte for byte to the codes the
+    chain makes of the BLOCK'S rows: what the block returns is then held, where the band of the rows holds an average.
+    The ratios of one (sequence, value head) and of one row are kept for the line and gate nothing."""
+    if getattr(twin, "slot_ids", None) is None or not hasattr(twin, "codes_of"):  # a table that names this band for a block whose twin is another chain
         raise ValueError(
             "the band gdn_prompt_op is judged against the chain that keeps the rows in front of its gated norm and the slots of its call: "
             "the block's twin keeps neither"
         )
     (rows, codes), (ref_rows, ref_codes) = out, ref
     (recurrent, conv), (ref_recurrent, ref_conv) = state[0], ref_state[0]
+    slots = twin.slot_ids.long()
     live = torch.zeros(recurrent.shape[0], dtype=torch.bool, device=recurrent.device)
-    live[twin.slot_ids.long()] = True
+    live[slots] = True
     stats.rows_rms = _largest(stats.rows_rms, rms_ratio(rows, ref_rows))
     stats.state_rms = _largest(stats.state_rms, rms_ratio(recurrent[live], ref_recurrent[live]))
     stats.equal_bytes += int((codes == ref_codes).sum())
     stats.total_bytes += codes.numel()
+    stats.not_of_out += int((codes != twin.codes_of(rows)).sum())  # the chain's own function on the rows the block's recurrence returned
     stats.null_equal = stats.null_equal and bytes_equal(recurrent[~live], ref_recurrent[~live])
     stats.conv_equal = stats.conv_equal and bytes_equal(conv, ref_conv)
     stats.finite = (
@@ -749,8 +800,18 @@ def _judge_prompt_op(stats: BlockStats, out, ref, state, ref_state, twin) -> Non
         and bool(torch.isfinite(recurrent).all())
         and bool(((codes & 0x7F) != 0x7F).all())  # E4M3 has no infinity; these two codes are its NaN
     )
+    # printed, never gated: one (sequence, value head) of the call -- its rows over the call's tokens, its state -- and one row
+    sequences = int(slots.shape[0])
+    worst, (s, h) = _worst_ratio(rows.unflatten(0, (sequences, -1)).transpose(1, 2), ref_rows.unflatten(0, (sequences, -1)).transpose(1, 2), 2)
+    stats.cell_rows_rms = _worse(stats.cell_rows_rms, worst, f"layer {layer}, sequence {s}, value head {h}")
+    worst, (s, h) = _worst_ratio(recurrent[slots], ref_recurrent[slots], 2)
+    stats.cell_state_rms = _worse(stats.cell_state_rms, worst, f"layer {layer}, sequence {s}, value head {h}")
+    worst, (row,) = _worst_ratio(rows, ref_rows, 1)
+    stats.row_rms = _worse(stats.row_rms, worst, f"layer {layer}, row {row}")
     # ``<``: False for a ratio that is not a number
-    stats.ok = stats.finite and stats.rows_rms < GDN_OP_BAND and stats.state_rms < GDN_OP_BAND and stats.null_equal and stats.conv_equal
+    stats.ok = (
+        stats.finite and stats.rows_rms < GDN_OP_BAND and stats.state_rms < GDN_OP_BAND and stats.null_equal and stats.conv_equal and stats.not_of_out == 0
+    )
 
 
 class PassTap:
@@ -799,11 +860,6 @@ class PassTap:
             return ref_out
         BlockTap._load(holders, after)
         return out
-
-
-def kernel_rows(plan) -> List[str]:
-    """The blocks of ``plan`` that a kernel row serves: those whose row names another band than the reference chain's own."""
-    return [name for name, row in plan.rows.items() if row.band != "same"]
 
 
 class _CallMarks:
@@ -1650,8 +1706,8 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     ``decode`` keeps a row of every step of the prompt (``record_steps``): one whose record is shorter than the prompt
     is refused, since the logits behind a part would then be compared with nothing.
 
-    **Where a kernel row serves a block of a pass** (``kernel_rows``: the recurrence of a linear-attention layer on cuDNN
-    Frontend's operation) the seven lines above are of a HELD pass: the prompt is fed under :class:`PassTap` with the
+    **Where a kernel row serves a block of a pass** (a row above the block's chain: the recurrence of a linear-attention
+    layer on cuDNN Frontend's operation) the seven lines above are of a HELD pass: the prompt is fed under :class:`PassTap` with the
     reference's results going on, so the kernel row is called, and judged, at every layer -- from the chain's own
     state -- and every other call of the pass computes what a pass of reference chains computes: the byte lines keep
     their gate.  Three more lines follow:
@@ -1663,7 +1719,8 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
       the family's band, the ids equal wherever the reference's margin decides them; reported where the family
       declares no band), with the count of equal ids, and the distance of the recurrent states -- the rms of the
       difference over the rms of the decode steps' state at the worst layer -- which is printed and never gated:
-      no band is declared for it.
+      no band is declared for it, and the line says that the state a kernel row leaves is judged in the band of
+      its block.
     * **kernels, a pass** -- with ``kernels``: one pass traced on its own (:func:`pass_kernel_check`).  A failure
       fails the checks; ``Checks.kernels`` and ``Checks.unobserved`` say what was observed."""
     if session.prefill_route != PROMPT_PASS or decode.prefill_route == PROMPT_PASS:
@@ -1811,7 +1868,8 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
             text = (
                 f"the same prompt as the run feeds it, the kernel rows' own results going on, against the decode steps: the ids behind "
                 f"{int((ids == ref_ids).all(dim=-1).sum())} of {len(parts)} parts equal; {tokens_text}; recurrent states: rms ratio {far[0]:.2e} at the worst "
-                f"layer ({far[1]}), printed and not gated: no band is declared for it" + ("" if finite else "; NON-FINITE STATE")
+                f"layer ({far[1]}), printed and not gated: no band is declared for it (the state a kernel row leaves is judged in the band of its block, above)"
+                + ("" if finite else "; NON-FINITE STATE")
             )
         else:  # another prompt than the held pass fed: nothing to compare row by row
             handed_ok, verdict = False, "FAIL"

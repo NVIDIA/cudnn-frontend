@@ -10,28 +10,33 @@ heads, 48 value heads of 128), on the stack of cuDNN Frontend's entries (``fe-en
 Every cell is a small program in a fresh interpreter (the helper of ``test_model_sample_qwen_dense``), on seeded
 weights:
 
-* **a pass, at one sequence and at four** -- prompts at the edges of what a pass is: two tokens per sequence, the smallest
-  pass; 64 and 65 tokens, a whole number of the operation's chunks and one token past it; the longest pass, which
-  the run reads from the sample's configuration (``PASS_ROWS`` rows: no number of this module); a prompt in two calls,
-  the second pass from the state the first left; and one token, which is no pass (a decode step: the row is not
-  called).  Each prompt goes through ``tie_out.prompt_checks`` against decode steps of
-  the reference stack on the same load: the seven lines of the held pass byte for byte -- every other call of the
-  pass computes what a pass of reference chains computes --, the operation at every layer and part inside the band
-  of its row against the chain (``blocks of a pass``), the pass as the run makes it against the decode steps
-  (``hand-over``: the ids behind every part by the rule of the run's token line; the distance of the recurrent
-  states printed, never gated), and one traced pass whose every linear-attention call launched kernels of the
-  operation's engine (``kernels, a pass``: named and counted, never pinned).
+* **a pass, at one sequence and at four** -- prompts at the edges of what a pass is.  L0 holds one case per path: at one
+  sequence two tokens, the smallest pass; 65 tokens, one token past a whole number of the operation's chunks; the
+  longest pass, which the run reads from the sample's configuration (``PASS_ROWS`` rows: no number of this module);
+  and one token, which is no pass (a decode step: the row is not called); at four sequences 65 tokens and a prompt
+  in two calls, the second pass from the state the first left.  L1 holds the other lengths: 64 tokens, a whole
+  number of chunks, at one sequence; two tokens, 64 tokens and the longest pass at four.  Each prompt goes through
+  ``tie_out.prompt_checks`` against decode steps of the reference stack on the same load: the seven lines of the
+  held pass byte for byte -- every other call of the pass computes what a pass of reference chains computes --, the
+  operation at every layer and part inside the band of its row against the chain and the codes the block returns
+  byte for byte the chain's of the block's own rows (``blocks of a pass``), the pass as the run makes it against
+  the decode steps (``hand-over``: the ids behind every part equal; the distance of the recurrent states printed,
+  never gated), and one traced pass whose every linear-attention call launched kernels of the operation's engine
+  (``kernels, a pass``: named and counted, never pinned).
 * **the hand-over** -- a pass, decode steps behind it under the run's own checks, and the same pass on a state of several
   tokens per sequence with decode steps and ONE verify step behind it: the fused decode step and the fused verify
   step read the state the operation wrote.  Their ids and logits are held to the reference route's -- decode steps
   and a verify step on reference chains, fed the same tokens -- by the rule of the run's token line; the same
   route with the pass on reference chains is printed beside it for scale.
 
-The cells run where the row serves: compute capability 10.x with the CuTe DSL the operation's engine needs.  Elsewhere
-they skip by name -- uncovered there, not passing.  Every cell prints its run's lines to the test's captured output
-(``-rP`` shows them for a passing cell): the distances, the counts of equal ids and the kernels of a run are read
-there.  Where the profiler gives no records the kernel check of a pass says so and the cell holds the rest; records
-that could not be cut into the calls of a pass fail the cell -- that is the check's own defect, not the profiler's."""
+The cells run where the row serves: the run reads that from the sample's own table -- the GPU class, the stack and the
+head counts the row claims -- and with the CuTe DSL the operation's engine needs.  Elsewhere they skip by the run's own
+line -- uncovered there, not passing.  What a passing cell shows goes to the routing record (``frost_routing.measured``):
+per case the ratios of the band, the largest ratio of one (sequence, value head) and of one row (printed by the run,
+gated nowhere), the count of parts whose ids are equal and the verdict of the kernel check.  Where the profiler gives
+no records the kernel check of a pass says so, the cell holds the rest and its record reads ``NOT OBSERVED`` -- uncovered
+there, as in the other GPU cells of the sample; records that could not be cut into the calls of a pass fail the cell:
+that is the check's own defect, not the profiler's."""
 
 import re
 
@@ -43,8 +48,6 @@ pytest.importorskip("cudnn")
 import frost_routing  # noqa: E402
 from linear_attention.frost import test_model_sample_qwen_dense as area  # noqa: E402
 
-pytestmark = [pytest.mark.L0]
-
 BLOCK = "linear_attention.prompt"
 KEY = "fe.gated_delta_net+torch_ref.gdn_chains"
 ENTRY = "cudnn.linear_attention.gated_delta_net"
@@ -54,12 +57,22 @@ LAYERS = 4  # the last four layers of the published order: three linear-attentio
 RECURRENT = 3  # ... the linear-attention layers among them: the calls of the operation in a pass
 
 
-def _needs_the_row():
-    """Skips by name where the row of the operation does not serve: no GPU, or another class than the row claims."""
-    if not torch.cuda.is_available():  # decided here, before a child is started
-        pytest.skip("needs a CUDA GPU")
-    if torch.cuda.get_device_capability()[0] != 10:
-        pytest.skip("the row of the operation claims compute capability 10.x: on this class the reference chain serves a pass (uncovered here, not passing)")
+#: in a program, behind the plan of the pass: a run whose pass is not on the row of the operation ends in the sample's own
+#: SKIP, which names what the row claims -- read from the table, so the cells follow the row and name no class of their own
+ROW_OR_SKIP = """
+served = of_pass.rows[{block!r}]
+if served.key != {key!r}:
+    declared = next(row for row in model.pass_model().provider_table[{block!r}] if row.key == {key!r})
+    say(
+        f"{tag} SKIP the row of the operation claims {{declared.classes_text()}}, the stacks {{', '.join(declared.stacks)}} and "
+        f"{{declared.widths_text()}}: the pass of this run is on {{served.key}} (uncovered here, not passing)"
+    )
+    raise SystemExit(0)
+"""
+
+
+def _row_or_skip(tag):
+    return ROW_OR_SKIP.format(block=BLOCK, key=KEY, tag=tag)
 
 
 PASS_PROGRAM = """
@@ -101,6 +114,7 @@ try:
 except NotImplementedError as error:
     say(f"[op] SKIP {{error}}")
     raise SystemExit(0)
+{row_or_skip}
 say(f"[op] {{model_samples.check_environment().header()}}")
 say(f"[op] the row of {{BLOCK}}: {{of_pass.rows[BLOCK].key}}, band {{of_pass.rows[BLOCK].band}}, form {{tuple(of_pass.rows[BLOCK].form)}}")
 session.load()
@@ -126,15 +140,13 @@ raise SystemExit(0 if passed else 1)
 """
 
 
-def _passes(sequences, cases, layers=LAYERS):
+def _passes(sequences, cases, layers=LAYERS, which=""):
     """Prompts of ``cases`` -- each a list of the tokens per sequence of its ``prefill`` calls -- through prompt passes on the
     stack ``fe-entries`` and through decode steps of the reference stack, on one load, in a fresh interpreter
-    (``PASS_PROGRAM``): the run's lines."""
-    _needs_the_row()
-    key = f"model sample qwen_dense prompt pass on the operation, {sequences} sequence{'s' if sequences > 1 else ''}, stack fe-entries"
-    return area._program(
-        PASS_PROGRAM, "[op]", key, "run of prompt passes on the operation", sequences=sequences, cases=cases, layers=layers, block=BLOCK, longest=LONGEST
-    )
+    (``PASS_PROGRAM``): the run's lines.  ``which`` names the run in the routing record beside its sequences."""
+    key = f"model sample qwen_dense prompt pass on the operation, {sequences} sequence{'s' if sequences > 1 else ''}{which}, stack fe-entries"
+    fields = dict(sequences=sequences, cases=cases, layers=layers, block=BLOCK, longest=LONGEST, row_or_skip=_row_or_skip("[op]"))
+    return area._program(PASS_PROGRAM, "[op]", key, "run of prompt passes on the operation", **fields)
 
 
 def _resolved(out, cases):
@@ -173,17 +185,24 @@ def _a_pass_holds(out, sequences, calls, parts, layers=LAYERS, recurrent=RECURRE
     assert len(judged) == 1 and judged[0].endswith("[band: gdn_prompt_op]  PASS"), judged
     assert int(judged[0].split()[1]) == recurrent * count, f"one call of the operation a linear-attention layer and part: {judged[0]}"
     assert "; every other slot untouched; conv history equal; " in judged[0], judged[0]
+    assert "; the codes behind the gated norm the chain's of the block's own rows, byte for byte; " in judged[0], "what the block returns is held"
     ratios = [float(value) for value in re.findall(r"rms ratio ([0-9.e+-]+)", judged[0])]
     assert len(ratios) == 2 and all(
         0.0 <= ratio < 2e-2 for ratio in ratios
     ), f"the rows and the state inside the operation's band, as the line prints them: {judged[0]}"
-    # the pass as the run makes it: the ids behind every part by the rule of the run's token line
+    # one (sequence, value head) and one row, which the ratio of a call averages over: printed by the run, gated nowhere, kept in the record
+    cells = re.search(
+        r"the largest ratio of one \(sequence, value head\): rows ([0-9.e+-]+) \(.*?\), state ([0-9.e+-]+) \(.*?\); of one row: ([0-9.e+-]+) \(", judged[0]
+    )
+    assert cells, judged[0]
+    # the pass as the run makes it: the ids behind every part equal (no token of these seeded cases is a near-tie), the logits in the family's band
     handed = named["hand-over"]
     assert handed.endswith("    PASS"), handed
     equal = re.search(r"the ids behind (\d+) of (\d+) parts equal; ", handed)
-    assert equal and int(equal.group(2)) == count, handed
+    assert equal and int(equal.group(1)) == int(equal.group(2)) == count, handed
     assert "printed and not gated: no band is declared for it" in handed, "the distance of the recurrent states is printed, never gated"
-    # one traced pass: every call of the operation launched kernels of its engine
+    # one traced pass: every call of the operation launched kernels of its engine.  Without the profiler's records the line says so and the
+    # record of the cell reads NOT OBSERVED, as in the other GPU cells of the sample: uncovered there, not passing
     kernels = [line for line in body if line.startswith("  kernels, a pass   ")]
     assert len(kernels) == 1 and kernels[0].endswith(("    PASS", "    NOT OBSERVED")), kernels
     assert "the records show " not in kernels[0], f"the records of the traced pass were not cut into its calls: {kernels[0]}"
@@ -191,7 +210,11 @@ def _a_pass_holds(out, sequences, calls, parts, layers=LAYERS, recurrent=RECURRE
         assert f"; {recurrent} of {recurrent} calls of an operation with an engine of its own launched its kernels" in kernels[0], kernels[0]
         launched = [line for line in body if line.startswith(f"    {BLOCK} (layer") and f": {ENTRY} launched " in line]
         assert launched and all(line.endswith(" of cuDNN Frontend a call (printed, not gated)") for line in launched), launched
-    return f"{parts}: ids behind {equal.group(1)} of {equal.group(2)} parts equal; rms ratios {ratios[0]:.2e} (rows), {ratios[1]:.2e} (state); {kernels[0].rsplit('    ', 1)[-1]}"
+    return (
+        f"{parts}: ids behind {equal.group(1)} of {equal.group(2)} parts equal; rms ratios {ratios[0]:.2e} (rows), {ratios[1]:.2e} (state); of one "
+        f"(sequence, value head) {float(cells.group(1)):.2e} (rows), {float(cells.group(2)):.2e} (state), of one row {float(cells.group(3)):.2e} (printed, "
+        f"not gated); kernels of a pass {kernels[0].rsplit('    ', 1)[-1]}"
+    )
 
 
 def _one_token_is_a_decode_step(out, sequences):
@@ -206,29 +229,49 @@ def _one_token_is_a_decode_step(out, sequences):
     assert "blocks of a pass" not in named and "hand-over" not in named and not any(line.startswith("  kernels, a pass") for line in body)
 
 
+def _kept(out, sequences, cases):
+    """What every case of a run shows, for the routing record: a prompt in one call is one pass, a prompt in two calls of
+    equal size two passes, a prompt of one token a decode step."""
+    kept = []
+    for calls in _resolved(out, cases):
+        if calls == [1]:
+            _one_token_is_a_decode_step(out, sequences)
+        elif len(calls) == 1:
+            kept.append(_a_pass_holds(out, sequences, calls, f"{calls[0]:,} tokens"))
+        else:
+            assert len(set(calls)) == 1, calls
+            kept.append(_a_pass_holds(out, sequences, calls, f"{len(calls)} x {calls[0]:,} tokens"))
+    return "; ".join(kept)
+
+
+@pytest.mark.L0
 def test_a_prompt_pass_of_one_sequence_runs_its_recurrence_on_the_operation():
-    """One sequence: prompts of 2, 64 and 65 tokens and of the longest pass the configuration admits -- each one pass --
-    and of one token, a decode step.  Three linear-attention layers: three calls of the operation a pass."""
-    cases = [[2], [64], [65], [LONGEST], [1]]
+    """One sequence, one case per path: a prompt of 2 tokens, the smallest pass; of 65, one token past a whole number of the
+    operation's chunks; of the longest pass the configuration admits -- each one pass --; and of one token, a decode
+    step.  Three linear-attention layers: three calls of the operation a pass."""
+    cases = [[2], [65], [LONGEST], [1]]
     out = _passes(1, cases)
-    cases = _resolved(out, cases)
     assert f"the row of {BLOCK}: {KEY}, band gdn_prompt_op, form ()" in out, "the default form: the row carries no field of the operation"
-    print(out)  # the run's lines, for a reader of the captured output (-rP)
-    kept = [_a_pass_holds(out, 1, calls, f"{calls[0]:,} tokens") for calls in cases[:-1]]
-    _one_token_is_a_decode_step(out, 1)
-    frost_routing.measured("model sample qwen_dense prompt pass on the operation, 1 sequence: the passes", "; ".join(kept))
+    frost_routing.measured("model sample qwen_dense prompt pass on the operation, 1 sequence: the passes", _kept(out, 1, cases))
 
 
+@pytest.mark.L0
 def test_a_prompt_pass_of_four_sequences_runs_its_recurrence_on_the_operation():
-    """Four sequences: prompts of 2, 64 and 65 tokens and of the longest pass at four sequences -- each one pass -- and a
-    prompt in two calls of 64 tokens: two passes, the second from the state and the history the first left in the slots."""
-    cases = [[2], [64], [65], [LONGEST], [64, 64]]
+    """Four sequences: a prompt of 65 tokens, one pass, and a prompt in two calls of 64 tokens: two passes, the second from
+    the state and the history the first left in the slots."""
+    cases = [[65], [64, 64]]
     out = _passes(4, cases)
-    cases = _resolved(out, cases)
-    print(out)  # the run's lines, for a reader of the captured output (-rP)
-    kept = [_a_pass_holds(out, 4, calls, f"{calls[0]:,} tokens") for calls in cases[:-1]]
-    kept.append(_a_pass_holds(out, 4, [64, 64], "2 x 64 tokens"))
-    frost_routing.measured("model sample qwen_dense prompt pass on the operation, 4 sequences: the passes", "; ".join(kept))
+    frost_routing.measured("model sample qwen_dense prompt pass on the operation, 4 sequences: the passes", _kept(out, 4, cases))
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("sequences, cases", [(1, [[64]]), (4, [[2], [64], [LONGEST]])], ids=["1 sequence", "4 sequences"])
+def test_the_other_lengths_of_a_prompt_pass_on_the_operation(sequences, cases):
+    """The lengths L0 leaves out: 64 tokens, a whole number of the operation's chunks, at one sequence; 2 and 64 tokens
+    and the longest pass at four sequences.  Each is one pass."""
+    out = _passes(sequences, cases, which=", the other lengths")
+    record = f"model sample qwen_dense prompt pass on the operation, {sequences} sequence{'s' if sequences > 1 else ''}: the other lengths"
+    frost_routing.measured(record, _kept(out, sequences, cases))
 
 
 HAND_OVER_PROGRAM = """
@@ -268,10 +311,12 @@ verify = model_samples.Session(model, text, draft_tokens=TOKENS - 1, stack="fe-e
 plain = model_samples.Session(model, text, draft_tokens=TOKENS - 1, stack="reference", share=session, **common)
 try:
     say(session.plan_table([verify, plain]))
-    say(census.table(session.pass_plan(PASS)))
+    of_pass = session.pass_plan(PASS)
+    say(census.table(of_pass))
 except NotImplementedError as error:
     say(f"[hand-over] SKIP {{error}}")
     raise SystemExit(0)
+{row_or_skip}
 say(f"[hand-over] {{model_samples.check_environment().header()}}")
 session.load()
 verify.load()
@@ -349,18 +394,17 @@ raise SystemExit(0 if passed else 1)
 """
 
 
+@pytest.mark.L0
 def test_the_decode_and_the_verify_step_behind_a_pass_read_the_state_the_operation_wrote():
     """One sequence, a prompt of 65 tokens in one pass on the operation -- one token past a whole number of its chunks and
     past the first page of the attention cache.  The run: twelve decode steps behind the pass under the run's own
     checks, which judge the row in the pass they feed again and trace that pass on its own.  The hand-over: the same
     pass on a state of six tokens per sequence, three decode steps and one verify step of six tokens behind it,
     against the reference route fed the same tokens."""
-    _needs_the_row()
     sequences, tokens, run, steps, window = 1, 65, 12, 3, 6
     key = "model sample qwen_dense prompt pass on the operation: decode steps and a verify step behind it, stack fe-entries"
-    fields = dict(sequences=sequences, tokens=tokens, run=run, steps=steps, window=window, layers=LAYERS)
+    fields = dict(sequences=sequences, tokens=tokens, run=run, steps=steps, window=window, layers=LAYERS, row_or_skip=_row_or_skip("[hand-over]"))
     out = area._program(HAND_OVER_PROGRAM, "[hand-over]", key, "run of a pass, decode steps and a verify step", **fields)
-    print(out)  # the run's lines, for a reader of the captured output (-rP)
     lines = out.splitlines()
     # the run's own checks: the steps behind the pass, the row judged in the pass fed again, the pass traced on its own
     assert f"checks (1 sequence, {run} steps: {run} decode; behind a prompt of {tokens} tokens fed as {tokens} tokens)" in lines
@@ -372,6 +416,7 @@ def test_the_decode_and_the_verify_step_behind_a_pass_read_the_state_the_operati
     ), blocks
     judged = [line for line in lines if line.split()[:1] == [BLOCK] and "[band: gdn_prompt_op]" in line]
     assert len(judged) == 1 and judged[0].endswith("[band: gdn_prompt_op]  PASS") and int(judged[0].split()[1]) == RECURRENT, judged
+    assert "; the codes behind the gated norm the chain's of the block's own rows, byte for byte; " in judged[0], judged[0]
     assert f"    the prompt's passes: {tokens} tokens fed as {tokens} tokens in front of the traced window, their kernels not observed" in lines
     kernels = [line for line in lines if line.startswith("  kernels, a pass   ")]
     assert len(kernels) == 1 and kernels[0].endswith(("    PASS", "    NOT OBSERVED")), kernels

@@ -435,8 +435,15 @@ class TracedPass:
         return cls(sites, calls, tail=list(rest))
 
     def launched(self, index: int) -> Counter:
-        """Of call ``index``: the names of the cuDNN Frontend kernels it launched, with their counts."""
+        """Of call ``index``: the names of the cuDNN Frontend kernels it launched, with their counts -- the engine's own and
+        what the engine launches around them: what the lines of :meth:`details` print."""
         return Counter(record.name for record in self.calls[index] if record.kind != COPY and canonical(record) in ENGINE_IDS)
+
+    def engine_launches(self, index: int) -> int:
+        """Of call ``index``: its launches of the kernels of its block's ``engine`` entries -- what the verdict asks at least
+        one of (:meth:`judge`), so the first line counts a call by them and not by any kernel of cuDNN Frontend."""
+        engine = {kernel.id for kernel in self.sites[index].kernels if kernel.relation == "engine"}
+        return sum(record.kind != COPY and canonical(record) in engine for record in self.calls[index])
 
     def judge(self) -> Tuple[str, List[str]]:
         """``(PASS | FAIL | NOT OBSERVED, sentences)``: one sentence per call that does not hold, by its name."""
@@ -485,7 +492,7 @@ class TracedPass:
         launches = sum(sum(record.kind != COPY for record in call) for call in self.calls)
         text = f"of a prompt pass: {len(self.calls)} block calls with {launches} launches, each call's held to the row of its block by name"
         if engines:
-            served = sum(bool(self.launched(index)) for index in engines)
+            served = sum(bool(self.engine_launches(index)) for index in engines)
             text += f"; {served} of {len(engines)} calls of an operation with an engine of its own launched its kernels"
         behind = sum(record.kind != COPY and not COPY_NODE.match(record.name) for record in self.tail)
         if behind:
