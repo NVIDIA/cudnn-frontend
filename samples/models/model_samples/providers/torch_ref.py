@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Every block of a model in plain PyTorch: the reference of the tie-out, and the provider of the blocks that have no kernel yet
--- among them every block of a drafter's pass.
+-- among them every block of a drafter's pass that no kernel row serves.
 
 The functions keep the quantisation rules and every intermediate cast of the kernels on the stored formats (a norm output,
 a SiLU, a gate, the conv taps and the core output of the linear-attention step are each rounded to bf16 where those round them), and they
