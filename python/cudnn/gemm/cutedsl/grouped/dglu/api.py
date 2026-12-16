@@ -1897,6 +1897,7 @@ def grouped_gemm_dglu_wrapper_sm100(
     use_pdl: bool = False,
     launch_pdl_dependents_at_entry: bool = False,
     compact_sfa_sf_warp: bool = False,
+    producer_is_pdl_primary: bool = False,
 ) -> TupleDict:
     """Dispatch grouped GEMM dGLU once from an immutable normalized call.
 
@@ -2075,7 +2076,7 @@ def _check_sm90_dglu_arguments(args: dict) -> None:
         raise ValueError("vector_f32=True is not supported on SM90")
     if args["use_single_group_runtime_offsets"]:
         raise ValueError("use_single_group_runtime_offsets=True is not supported on SM90")
-    for name in ("streaming_signal_capacity", "streaming_signal_workspace", "use_pdl", "launch_pdl_dependents_at_entry", "compact_sfa_sf_warp"):
+    for name in ("streaming_signal_capacity", "streaming_signal_workspace", "use_pdl", "launch_pdl_dependents_at_entry", "compact_sfa_sf_warp", "producer_is_pdl_primary"):
         if args[name] not in (None, False):
             raise ValueError(f"{name} is not supported on SM90")
 

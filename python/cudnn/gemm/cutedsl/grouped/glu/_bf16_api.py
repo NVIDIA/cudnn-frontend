@@ -376,7 +376,7 @@ class GroupedGemmGluBf16API(APIBase):
             generate_c=self.generate_c,
             glu_layout=self.glu_layout,
             **self._schedule_kwargs(),
-            situ_beta1=self.situ_beta1,
+            **({} if self._is_sm90 else {"situ_beta1": self.situ_beta1}),
         )
 
         hardware_info = cutlass.utils.HardwareInfo()
@@ -458,11 +458,17 @@ class GroupedGemmGluBf16API(APIBase):
             max_active_clusters=max_active_clusters,
             stream=fake_stream,
             linear_offset=cutlass.Float32(0.0),
-            geglu_alpha=cutlass.Float32(1.702),
-            glu_clamp_max=cutlass.Float32(7.0),
-            glu_clamp_min=cutlass.Float32(-7.0),
-            situ_beta1=cutlass.Float32(self.situ_beta1),
-            situ_beta2=cutlass.Float32(25.0),
+            **(
+                {}
+                if self._is_sm90
+                else dict(
+                    geglu_alpha=cutlass.Float32(1.702),
+                    glu_clamp_max=cutlass.Float32(7.0),
+                    glu_clamp_min=cutlass.Float32(-7.0),
+                    situ_beta1=cutlass.Float32(self.situ_beta1),
+                    situ_beta2=cutlass.Float32(25.0),
+                )
+            ),
             options="--enable-tvm-ffi",
         )
 
@@ -508,11 +514,17 @@ class GroupedGemmGluBf16API(APIBase):
                 bias_tensor,
                 kernel_stream(stream),
                 cutlass.Float32(linear_offset),
-                cutlass.Float32(geglu_alpha),
-                cutlass.Float32(glu_clamp_max),
-                cutlass.Float32(glu_clamp_min),
-                cutlass.Float32(situ_beta1),
-                cutlass.Float32(situ_beta2),
+                *(
+                    ()
+                    if self._is_sm90
+                    else (
+                        cutlass.Float32(geglu_alpha),
+                        cutlass.Float32(glu_clamp_max),
+                        cutlass.Float32(glu_clamp_min),
+                        cutlass.Float32(situ_beta1),
+                        cutlass.Float32(situ_beta2),
+                    )
+                ),
             )
 
         self._compiled_kernel = tensor_api
