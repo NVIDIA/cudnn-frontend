@@ -525,6 +525,56 @@ def test_the_token_grid_rendering_holds_the_tensor_memory_under_every_given_form
             kcfg.resolve_form(C_IN4, past, Form(), kcfg.part_readings(233472, 232448, 152))
 
 
+# values of ``Form.HOLD_TMEM`` that are not a ``bool``: two strings (a non-empty one is truthy, ``"False"`` too), None, three numbers
+MALFORMED_HOLD_TMEM = ("False", "", None, 0, 1, 1.0)
+
+
+@pytest.mark.parametrize("value", MALFORMED_HOLD_TMEM, ids=repr)
+def test_a_tensor_memory_release_that_is_not_a_bool_is_declined_at_construction(value):
+    """Host-only, through the constructor.  ``Form.HOLD_TMEM`` reaches the validator as given, never converted: a value that is not a
+    ``bool`` is a ``ValueError`` at construction that names the field and the value, at a one-wave class, at a class run as written
+    and in the per-channel-row form -- so no entry exists whose renderings hold a truth value read out of it.  Regression: the
+    resolution once converted the field, and ``Form(HOLD_TMEM="False")`` built an entry that released LATE at every row count."""
+    for numerics in (C_IN4, C_5K4, C_34K4R):
+        with pytest.raises(ValueError, match="HOLD_TMEM must be a bool, got ") as declined:
+            build("cpu", numerics, form=Form(MMA_M=64, STAGES=4, HOLD_TMEM=value))
+        text = str(declined.value)
+        assert "the form cannot be served at 1 rows" in text and text.endswith(f"got {value!r}"), text
+
+
+@pytest.mark.parametrize("value", MALFORMED_HOLD_TMEM, ids=repr)
+def test_a_tensor_memory_release_that_is_not_a_bool_is_declined_at_one_token_tile_and_in_the_token_grid(value):
+    """Host-only, the resolution of one row count and its validation (what the constructor runs per rendering).  At one token tile
+    (1 and 32 rows) AND in the token grid (33 and 8,192 rows) the rendering holds the given value itself, and the validator declines
+    it by the field's name: the grid's own late release replaces a ``bool`` only, so it never hides a malformed field."""
+    reading = kcfg.part_readings(SM100_READING["smem_per_sm"], SM100_READING["smem_optin"], SM100_READING["sm_count"])
+    for rows in (1, 32, 33, 8192):
+        cfg = kcfg.resolve_form(C_IN4, rows, Form(MMA_M=64, STAGES=4, HOLD_TMEM=value), reading)
+        assert cfg.HOLD_TMEM is value and cfg.TOKEN_GRID == (rows > 32), (rows, cfg)
+        with pytest.raises(ValueError, match="HOLD_TMEM must be a bool, got ") as declined:
+            kcfg.validate_cfg(cfg)
+        assert str(declined.value).endswith(f"got {value!r}"), (rows, str(declined.value))
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_a_bool_tensor_memory_release_is_taken_as_given_at_one_token_tile_and_late_in_the_token_grid(value):
+    """Host-only, through the constructor.  A ``bool`` is accepted: every one-tile rendering holds the form's own value (the object
+    itself, 1 .. 32 rows) and the token-grid rendering holds True whichever it is -- the grid's own late release, the one thing it
+    does with the field.  The two forms therefore differ in their one-tile renderings and share the token grid's."""
+    for numerics in (C_IN4, C_OUT2, C_5K4, C_16K1):
+        k = build("cpu", numerics, form=Form(MMA_M=64, STAGES=4, HOLD_TMEM=value))
+        assert all(k.cfg_for(rows).HOLD_TMEM is value for rows in range(1, 33)), cid(numerics)
+        assert all(k.cfg_for(rows).HOLD_TMEM is True and k.cfg_for(rows).TOKEN_GRID for rows in (33, 64, 8192)), cid(numerics)
+        assert k.form_for(1)["HOLD_TMEM"] is value and k.form_for(33)["HOLD_TMEM"] is True
+        other = build("cpu", numerics, form=Form(MMA_M=64, STAGES=4, HOLD_TMEM=not value))
+        assert k.grid_cfg == other.grid_cfg and k.cfg_for(32) != other.cfg_for(32), cid(numerics)
+    # the per-channel-row form ships the late release only: its one-tile renderings decline False by name, and True builds
+    with pytest.raises(ValueError, match="HOLD_TMEM=True, got HOLD_TMEM=False"):
+        build("cpu", C_34K4R, form=Form(MMA_M=64, STAGES=4, HOLD_TMEM=False))
+    held = build("cpu", C_34K4R, form=Form(MMA_M=64, STAGES=4, HOLD_TMEM=True))
+    assert all(held.cfg_for(rows).HOLD_TMEM is True for rows in (1, 32, 33, 8192))
+
+
 def test_served_classes_decline_every_other_pair_by_name():
     assert kcfg.check_numerics(G_IN) == C_IN4 and kcfg.check_numerics(G_IN, 2) == C_IN2 and kcfg.check_numerics(G_OUT) == C_OUT2
     for geometry, split in ((G_IN, 1), (G_OUT, 1), (G_OUT, 4)):  # legal cuts of the K tiles, never validated

@@ -561,9 +561,13 @@ PICKS: Dict[Numerics, Tuple[Tuple[int, int, int, int], ...]] = {
 def resolve_form(numerics: Numerics, rows: int, form: Form, readings: Dict[str, int], pdl: bool = False, pdl_release: bool = False) -> Cfg:
     """``form`` as the rendering of ``rows`` on a part (the token tile and the tensor-memory columns resolved), NOT validated.  Above
     ``ONE_TILE_ROWS`` rows it is the token-grid rendering -- ``ROWS = GRID_ROWS``, the 32-row tile, the late tensor-memory release --
-    and the same one for every such row count."""
+    and the same one for every such row count.
+
+    ``form.HOLD_TMEM`` reaches the rendering AS GIVEN, never converted, so that :func:`validate_cfg` declines a value that is not a
+    ``bool`` at every row count; the token grid replaces a ``bool`` of either value by its own late release and nothing else."""
     token_tile = token_tile_for(rows, form.TOKEN_TILE)
     token_grid = rows > ONE_TILE_ROWS
+    hold_tmem = True if token_grid and isinstance(form.HOLD_TMEM, bool) else form.HOLD_TMEM
     return Cfg(
         GEOM=numerics.GEOM,
         SPLIT_K=numerics.SPLIT_K,
@@ -573,7 +577,7 @@ def resolve_form(numerics: Numerics, rows: int, form: Form, readings: Dict[str, 
         TOKEN_TILE=token_tile,
         TMEM_COLS=form.TMEM_COLS if form.TMEM_COLS else tmem_cols_for(token_tile),
         PREWAIT_WEIGHTS=form.PREWAIT_WEIGHTS,
-        HOLD_TMEM=bool(form.HOLD_TMEM) or token_grid,
+        HOLD_TMEM=hold_tmem,
         PDL=pdl,
         PDL_RELEASE=pdl_release,
         SCALE_FORM=numerics.SCALE_FORM,
