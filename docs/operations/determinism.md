@@ -91,6 +91,7 @@ arbitrary user callbacks.
 | Scaled `pygraph.matmul` with numerical note `BATCH_INVARIANT` | fprop | Per-tensor E4M3/E5M2, groupwise E4M3, MXFP8, NVFP4, MXFP4, MXFP8 × MXFP4. FP16/BF16 output. [MXFP8 split-K coverage](../../test/python/determinism_goldens/README.md#mxfp8-batch-invariant-split-k-2026-12-01) | Per-tensor E4M3/E5M2 with a K-major weight: supported on H100 for the tested configurations; bits not specified to match SM100+. Other formats unsupported | Supported on SM100 for the tested configurations. SM103 unverified | Supported for the tested configurations |
 | `pygraph.rmsnorm` with numerical note `BATCH_INVARIANT`, over packed or strided rows, QK-norm head views included, optionally with `enable_pdl` ([layouts](/operations/Normalizations#batch-invariant-forward), [GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/Normalizations.md#batch-invariant-forward)) | fprop | FP32, FP16 or BF16 input, scale and output; FP32 arithmetic and inverse RMS | Unsupported | Supported on SM100 and SM103 for the tested configurations; with `enable_pdl`, SM100 only (SM103 unverified) | Supported for the tested configurations; with `enable_pdl` unverified |
 | `pygraph.add` into `pygraph.rmsnorm` with numerical note `BATCH_INVARIANT` (residual add + RMSNorm, in place included; the sum stored and normalized rounded, or normalized in FP32 and stored by a `pygraph.identity`; [usage](/operations/Normalizations#residual-add--rmsnorm), [GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/Normalizations.md#residual-add--rmsnorm)) | fprop | FP32, FP16 or BF16 addends, sum, scale and output; sum written rounded to the input dtype, normalized rounded or in FP32; FP32 arithmetic and inverse RMS | Unsupported | Supported on SM100 for the tested configurations. SM103 unverified | Unverified |
+| `pygraph.add` of the weight and a one-element scalar 1 as the scale of `pygraph.rmsnorm` with numerical note `BATCH_INVARIANT` (zero-centered scale `1 + w`, on every graph of the `pygraph.rmsnorm` rows: QK-norm views, the residual add, the quantizations; [usage](/operations/Normalizations#zero-centered-scale), [GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/Normalizations.md#zero-centered-scale)) | fprop | FP32, FP16 or BF16 weight; `1 + w` rounded to the add's FP32, FP16 or BF16 output; otherwise as the row of the graph it scales | Unsupported | Supported on SM100 for the tested configurations. SM103 unverified | Unverified |
 | `pygraph.rmsnorm`, with or without the residual add, then `pygraph.mul` or `pygraph.div` by a one-element FP32 scale (or `pygraph.mul` by its `pygraph.reciprocal`) into an FP8 output, optionally beside a `pygraph.identity` copy of the virtual Y, with numerical note `BATCH_INVARIANT` (RMSNorm + FP8 quantization; [usage](/operations/Normalizations#rmsnorm--fp8-quantization), [GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/Normalizations.md#rmsnorm--fp8-quantization)) | fprop | FP32, FP16 or BF16 input and scale; Y rounded to its declared dtype (FP32 when virtual under an FP32 intermediate type); E4M3 or E5M2 codes; an FP32, FP16 or BF16 copy of Y | Unsupported | Supported on SM100 for the tested configurations. SM103 unverified | Unverified |
 | `pygraph.rmsnorm`, with or without the residual add, then `pygraph.block_scale_quantize` of Y along its last axis (NVFP4 over blocks of 16 or 32 with an optional `global_scale` input; two quantizes, one per scale layout, writing the codes once), optionally beside a `pygraph.identity` copy of the virtual Y, with numerical note `BATCH_INVARIANT` ([usage](/operations/Normalizations#rmsnorm--block-scaled-quantization-nvfp4-mxfp4-mxfp8), [GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/Normalizations.md#rmsnorm--block-scaled-quantization-nvfp4-mxfp4-mxfp8)) | fprop | FP32, FP16 or BF16 input and scale; NVFP4 (E2M1 codes, E4M3 scales of 16 or 32), MXFP4 and MXFP8 (E2M1 or E4M3 codes, UE8M0 scales of 32), the bytes of `ops.nvfp4_quantize_forward` / `ops.mxfp4_quantize_forward` / `ops.mxfp8_quantize_forward` over Y (over blocks of 32: the NVFP4 chain per 32 elements); linear, 128x4 or both scale layouts; an FP32, FP16 or BF16 copy of Y | Unsupported | Supported on SM100 for the tested configurations. SM103 unverified | Unverified |
 | `pygraph.rmsnorm`, with or without the residual add (the FP32 sum included), then `pygraph.block_scale_quantize` of Y with `block_size=128` to FP8_E4M3 codes and FLOAT scales, with numerical note `BATCH_INVARIANT` (1x128 FP8; [usage](/operations/Normalizations#rmsnorm--1x128-fp8-quantization), [GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/Normalizations.md#rmsnorm--1x128-fp8-quantization)) | fprop | FP32, FP16 or BF16 input and scale; Y rounded to its declared dtype, also an output or a `pygraph.identity` copy of the virtual Y; E4M3 codes, one FP32 scale per 128 elements, by row or by column (columns padded to 4 rows) | Unsupported | Supported on SM100 for the tested configurations. SM103 unverified | Unverified |
@@ -142,7 +143,7 @@ arbitrary user callbacks.
 | `<op>_summary_forward_jax`, `<op>_summary_backward_jax` of KDA, GDN, GDN-2, GDP and Mamba-2 | fprop (state and state-gradient summaries) | BF16; FP32 states and transitions | Unsupported | SM100: Supported with `batch_invariant=True`; SM103: Unverified | Unverified |
 | `GdnDecodeFused` (fused GDN decode step) | fprop (inference step) | BF16 in; FP8 E4M3 and BF16 out; FP32 state | Unsupported | Supported | Supported |
 | `GdnVerifyFused` (fused GDN MTP-verify step) | fprop (inference step) | BF16 in; FP8 E4M3 and BF16 out; FP32 state | Unsupported | Replay only | Replay only |
-| `cudnn.ops.causal_conv1d_update`, width four | fprop (inference step) | FP16 inputs, output, and state with FP32 accumulation | Supported (GH200, tested configurations) | Unverified | Unsupported |
+| `cudnn.ops.causal_conv1d_update`, width four | fprop (inference step) | FP16 inputs, output, and state with FP32 accumulation | Supported (GH200, tested configurations) | Unverified | Unverified |
 | `SharedExpertDecode` (shared-expert decode pair) | fprop (inference step) | BF16 in / out; FP32 accumulate | Unsupported | Supported | Supported |
 | `MoeEp.__call__` and `MoeEp.training_forward`, `batch_invariant=True` | fprop | MXFP8 E4M3 or E5M2 operands, BF16 combine and main output | Unsupported | SM100 supported at EP1, SM103 unverified on the current snapshot | Supported at EP1, EP2 and EP4 for the tested configurations |
 | `MoeEp.__call__` (expert-parallel MoE inference), default mode | fprop | MXFP8 activation and weights; BF16 or MXFP8 combine; BF16 out | Unsupported | Unsupported | Unverified |
@@ -864,8 +865,16 @@ for replay, batch-invariance, and stress-test results.
   entry admits the five classes on cc 10.3 and cc 10.7, where they have not
   been run: their status is Unverified there. Another DSL version and an
   aarch64 host were not run with the form either, and on a runtime other
-  than the recorded one the golden comparison is not covered. No backward
-  entry point exists. SM90 and SM120 are declined by type.
+  than the recorded one the golden comparison is not covered. More than 32
+  rows, up to 8,192, run a grid of 32-row token tiles in one further
+  rendering whose row count is a launch argument. Every thread block of the
+  grid computes one token tile of one K slice as in a call of 32 rows and
+  nothing is reduced across token tiles, so a row's bytes in a grid are its
+  bytes in a call of one token tile. The suites replay such grids and
+  compare every row with a call of one token tile at sampled row counts
+  33 .. 8,192; no golden is recorded for a grid. That comparison and the
+  replay were run at all twelve classes on cc 10.0, cc 10.3 and cc 10.7. No
+  backward entry point exists. SM90 and SM120 are declined by type.
 - Add + RMSNorm + quantize decode step (`AddNormQuantDecode`): no
   determinism switch and no numerics knob. A row's sum of squares is one
   fixed tree whose shape is a function of `hidden` alone (a fused chain over
@@ -960,6 +969,11 @@ for replay, batch-invariance, and stress-test results.
   per token tile serves every row count the tile holds, and replay and batch
   invariance are verified at every row count 1 .. 64 of both served
   geometries (`SwigluGeometry(5120, 17408)`, `SwigluGeometry(5120, 128)`).
+  More than 64 rows, up to 8,192, run several 64-token tiles of the same
+  compiled kernel; a row's bytes there are its bytes in a call of one token
+  tile, which the suites compare at sampled row counts 65 .. 8,192 together
+  with a replay; no golden is recorded for such a call. That comparison and
+  the replay were run at both geometries on cc 10.0, cc 10.3 and cc 10.7.
   Every config field (the token tile, the pre-wait stages, the L2 policy, the
   grid cap, the launch attribute) writes the same bytes. SM100 is verified on
   cc 10.0 (148 SMs) with the committed goldens of that one runtime, under the
