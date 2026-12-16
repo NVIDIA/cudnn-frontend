@@ -73,6 +73,8 @@ def _decline_reason(b=1, hq=8, hkv=2, s=1024, scale=1 / math.sqrt(128), **kw):
         dict(declare_amax=("dQ",)),
         dict(use_deterministic_algorithm=True),
         dict(scale=2.0**12),
+        dict(runtime_scale=True),
+        dict(runtime_scale=True, use_causal_mask=True, declare_amax=True),
     ],
     ids=[
         "gqa",
@@ -89,6 +91,8 @@ def _decline_reason(b=1, hq=8, hkv=2, s=1024, scale=1 / math.sqrt(128), **kw):
         "amax-dq",
         "deterministic",
         "scale-max",
+        "runtime-scale",
+        "runtime-scale-causal-amax",
     ],
 )
 def test_admits(kw):

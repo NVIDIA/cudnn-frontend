@@ -417,11 +417,14 @@ claims the next `(query, head tile)` item from a counter, so every writer it
 can wait for is already running or done; this needs no co-residency and no
 cooperative launch. Every CTA walks its rows in ascending order, so a writer
 reaches a shared row after the lower-ranked writers that started before it.
-The postprocess kernel combines the four planes in fixed order. One warp per
-head computes `d_sink` with a fixed strided-lane/tree reduction order.
-A duplicate valid top-k index publishes its row only after the query's last
-copy. With `cli_target`, rows keep slot order and duplicate valid top-k indices
-within one query row remain outside this deterministic contract.
+The first writer on each plane stores its row instead of adding, so only the
+plane tails are zeroed; a query that selects a row more than once adds every
+copy into a row the setup kernel zeroes. The postprocess kernel combines, in
+fixed order, the planes a row's ranks reached. One warp per head computes
+`d_sink` with a fixed strided-lane/tree reduction order. A duplicate valid
+top-k index publishes its row only after the query's last copy. With
+`cli_target`, rows keep slot order, every plane is zeroed, and duplicate valid
+top-k indices within one query row remain outside this deterministic contract.
 
 The conflict-rank dKV allocation is
 `4 * (K64 + mask_rows) * D32 * sizeof(float)`, where

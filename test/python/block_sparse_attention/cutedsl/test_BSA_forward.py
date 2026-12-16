@@ -35,10 +35,12 @@ with_block_size = pytest.mark.parametrize("block_size", (64, 128), ids=("blk64",
 FORWARD_FAMILIES = (9, 10, 11, 12)
 
 
-def _has_kv_splits(block_size: int) -> bool:
-    """kv_splits is exposed by the SM90 forward and the SM100/SM110 blk64 forward."""
-    major = torch.cuda.get_device_capability()[0]
-    return major == 9 or (major in (10, 11) and block_size == 64)
+def _test_kv_splits(block_size: int) -> int:
+    """Choose a supported explicit split count for the BF16 forward."""
+    major, minor = torch.cuda.get_device_capability()
+    if (major, minor) == (12, 0) and block_size == 64:
+        return 4
+    return 2 if major == 9 or (major in (10, 11) and block_size == 64) else 1
 
 
 # ---- every architecture
@@ -48,7 +50,7 @@ def _has_kv_splits(block_size: int) -> bool:
 @with_block_size
 @torch_fork_set_rng(seed=0)
 def test_fixed_blocks(block_size):
-    """A fixed count over full KV blocks; with kv_splits=2 where the kernel exposes it, in the same output layout."""
+    """A fixed count over full KV blocks, including split-KV in the same output layout where supported."""
     ops = import_bsa(families=FORWARD_FAMILIES)
     batch, heads, seqlen_q, seqlen_k, dim = 1, 2, 2 * block_size, 4 * block_size, 128
     q = torch.randn((batch, heads, seqlen_q, dim), device="cuda", dtype=torch.bfloat16)
@@ -61,13 +63,48 @@ def test_fixed_blocks(block_size):
     result = ops.block_sparse_attention_forward(q, k, v, q2k, block_sparse_num, block_sizes, sparse_block_size=block_size)
     torch.testing.assert_close(result["o_tensor"].float(), o_ref, atol=3e-2, rtol=3e-2)
     torch.testing.assert_close(result["lse_tensor"], lse_ref, atol=2e-3, rtol=2e-3)
-    if not _has_kv_splits(block_size):
+    splits = _test_kv_splits(block_size)
+    if splits == 1:
         return
-    split = ops.block_sparse_attention_forward(q, k, v, q2k, block_sparse_num, block_sizes, sparse_block_size=block_size, kv_splits=2)
+    split = ops.block_sparse_attention_forward(q, k, v, q2k, block_sparse_num, block_sizes, sparse_block_size=block_size, kv_splits=splits)
     torch.testing.assert_close(split["o_tensor"].float(), o_ref, atol=3e-2, rtol=3e-2)
     torch.testing.assert_close(split["lse_tensor"], lse_ref, atol=2e-3, rtol=2e-3)
     for name in ("o_tensor", "lse_tensor"):
         assert split[name].is_contiguous() and split[name].stride() == result[name].stride()
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=7415)
+def test_sm120_blk64_cluster_gqa(monkeypatch):
+    """Uneven live lists, empty splits, a partial query tile and physical KV tail in both layouts."""
+    ops = import_bsa(archs=(120,), min_cutedsl=(4, 8, 0))
+    interface = importlib.import_module("cudnn.block_sparse_attention._interface")
+    monkeypatch.setattr(interface.bsa_attn_fwd, "compile_cache", {})
+    q, k, v = [torch.randn(1, heads, length, 128, device="cuda", dtype=torch.bfloat16) for heads, length in ((2, 99), (1, 529), (1, 529))]
+    indices = torch.arange(8, -1, -1, device="cuda", dtype=torch.int32).expand(1, 2, 2, 9).contiguous()
+    counts = torch.tensor([[[1, 3], [5, 9]]], device="cuda", dtype=torch.int32)
+    sizes = torch.tensor([64] * 8 + [17], device="cuda", dtype=torch.int32)
+    mask = block_sparse_mask(indices, 0, sizes, 99, 529, 64, counts)
+    ref, lse = attention_reference(q, k.expand(-1, 2, -1, -1), v.expand(-1, 2, -1, -1), mask)
+    ops.block_sparse_attention_forward(q, k, v, indices, block_sizes=sizes, q2k_block_nums=counts)
+    for layout in ("bhsd", "bshd"):
+        tensors = (q, k, v) if layout == "bhsd" else tuple(t.transpose(1, 2).contiguous() for t in (q, k, v))
+        result = ops.block_sparse_attention_forward(*tensors, indices, block_sizes=sizes, q2k_block_nums=counts, layout=layout, kv_splits=4)
+        out = result["o_tensor"]
+        if layout == "bhsd":
+            assert len(interface.bsa_attn_fwd.compile_cache) == 2
+        torch.testing.assert_close((out if layout == "bhsd" else out.transpose(1, 2)).float(), ref, atol=3e-2, rtol=3e-2)
+        torch.testing.assert_close(result["lse_tensor"], lse, atol=2e-3, rtol=2e-3)
+
+
+@pytest.mark.L0
+def test_sm120_cluster_rejects_unsupported_modes():
+    ops = import_bsa(archs=(120,), min_cutedsl=(4, 8, 0))
+    indices = torch.zeros(1, 1, 1, 1, device="cuda", dtype=torch.int32)
+    for dtype, block, splits in ((torch.float16, 64, 4), (torch.bfloat16, 128, 4), (torch.bfloat16, 64, 2), (torch.bfloat16, 64, "auto")):
+        q = torch.zeros(1, 1, block, 128, device="cuda", dtype=dtype)
+        with pytest.raises(NotImplementedError, match="SM120 split-KV"):
+            ops.block_sparse_attention_forward(q, q, q, indices, 1, sparse_block_size=block, kv_splits=splits)
 
 
 @pytest.mark.L0

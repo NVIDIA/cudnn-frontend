@@ -15,7 +15,7 @@ from cudnn.deepseek_sparse_attention.utils.runtime import (
     resolve_stream,
 )
 from cudnn.deepseek_sparse_attention.utils.tensor_conversion import to_cute_tensor
-from cudnn.frost.buffers import memset_zero_async
+from cudnn.frost.buffers import fill_word_strided_async, memset_zero_async
 
 from .dsa_bwd_sm90 import (
     _FlashAttentionDSABackwardDSinkSm90,
@@ -307,7 +307,12 @@ def flash_attn_bwd_sm90(
         memset_zero_async(cli_target.data_ptr(), cli_target.numel() * cli_target.element_size(), int(current_stream))
     # Deterministic planes include trailing packed relay masks. The mask
     # builder and main kernel share them only through the caller workspace.
-    memset_zero_async(dkv_accum.data_ptr(), dkv_accum.numel() * dkv_accum.element_size(), int(current_stream))
+    if conflict_rank and sort_rows:
+        # Each plane's first writer of a row stores it, and the postprocess skips planes a row's writers never reached.
+        tails = dkv_accum[0, :, seqlen_k_rounded * head_dim_rounded :]
+        fill_word_strided_async(tails.data_ptr(), tails.shape, tails.stride(), tails.element_size(), 0, int(current_stream))
+    else:
+        memset_zero_async(dkv_accum.data_ptr(), dkv_accum.numel() * dkv_accum.element_size(), int(current_stream))
     if not deterministic:
         memset_zero_async(d_sink.data_ptr(), d_sink.numel() * d_sink.element_size(), int(current_stream))
 
@@ -568,6 +573,7 @@ def flash_attn_bwd_sm90(
         num_threads_post,
         N_hdim_chunks,
         num_dkv_shards,
+        conflict_rank,
     )
     if compile_key_post not in flash_attn_bwd_sm90.compile_cache_post:
         dkv_accum_tensor = to_cute_tensor(dkv_accum, fully_dynamic=True)
@@ -581,11 +587,14 @@ def flash_attn_bwd_sm90(
             num_threads=num_threads_post,
             N_hdim_chunks=N_hdim_chunks,
             num_dkv_shards=num_dkv_shards,
+            conflict_rank=conflict_rank,
         )
         flash_attn_bwd_sm90.compile_cache_post[compile_key_post] = cute.compile(
             postprocess,
             dkv_accum_tensor,
             dkv_tensor,
+            cutlass.Int32(0),
+            cutlass.Int32(0),
             cutlass.Int32(0),
             current_stream,
             options="--enable-tvm-ffi",
@@ -594,6 +603,8 @@ def flash_attn_bwd_sm90(
         dkv_accum,
         dkv4,
         seqlen_k,
+        num_relay_waves,
+        seqlen_k_rounded,
         current_stream,
     )
 

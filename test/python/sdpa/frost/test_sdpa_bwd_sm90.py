@@ -568,6 +568,35 @@ def test_three_launches_without_allocation_or_sync():
         assert expected in name, names[0]
 
 
+@requires_hopper
+def test_sequence_lengths_share_one_compiled_artifact(monkeypatch):
+    """Two sequence lengths build one artifact: the extents, strides and workspace offsets are runtime arguments. An extension
+    whose binder cannot frame them gets the artifact specialized on S (its own key) with the same raw bits."""
+    from cudnn import _pybind_module
+    from cudnn.sdpa.bwd.kernels.sm90 import prepared_host
+
+    keys = []
+    compile_cached = prepared_host.compile_cached
+    monkeypatch.setattr(prepared_host, "compile_cached", lambda *a, **k: keys.append(k["cache_key"]) or compile_cached(*a, **k))
+    runs = [_case(torch.bfloat16, 128, True, 2, 3, 3, s, s) for s in (500, 700)]
+    assert len(keys) == 2 and keys[0] == keys[1], "a new sequence length recompiled the chain"
+
+    binder = _pybind_module._SdpaBwdBinder
+
+    class OlderBinder:  # an extension built before runtime_ints: same binder, no capability
+        supports_zero_workspace = True
+
+        def __new__(cls, spec, declared):
+            return binder(spec, declared)
+
+    monkeypatch.setattr(_pybind_module, "_SdpaBwdBinder", OlderBinder)
+    static = _case(torch.bfloat16, 128, True, 2, 3, 3, 700, 700)
+    assert keys[2] != keys[1]
+    for name in ("dq", "dk", "dv"):
+        got, want = runs[1].tensors[name], static.tensors[name]
+        assert torch.equal(got.contiguous().view(torch.uint8), want.contiguous().view(torch.uint8)), f"{name} differs from the S-specialized artifact"
+
+
 def test_group_split_choice():
     """The split divides the head ratio, leaves MHA alone and splits an under-filled GQA grid."""
     from cudnn.sdpa.bwd.d128_contract import relay_group_splits

@@ -41,10 +41,12 @@ HAS_SPLIT = _SM in (90, 100, 103, 107)
 DECODE_PLAN_DIMS = {100: (64, 256), 103: (64, 256)}.get(_SM, ())
 # The SM100 / SM103 class's quadrant placement (D64 decode-shaped units of at most 32 live rows).
 QUAD = "sdpa_fwd_sm100_bi_quad"
+# Its swap-AB decode placement (paged decode units of at most 16 live rows).
+SWAP = "sdpa_fwd_sm100_bi_swap"
 # Its D128 prefill placement on the 2-Q body.
 MULTI_Q = "sdpa_fwd_sm100_bi_multi_q"
 # Head dims whose class takes FP8 K/V (widened exactly into the half KV ring; the caller folds the scales).
-# SM100 / SM103 also take per-tensor FP8 K/V at D256 (the lookahead placement).
+# SM100 / SM103 also take per-tensor FP8 K/V at D256 (the lookahead placement, and the swap-AB placement for paged decode).
 FP8_KV_DIMS = {90: (64, 128), 100: (64, 128, 256), 103: (64, 128, 256), 107: (64, 128)}.get(_SM, ())
 # NVFP4 K/V and per-(token, KV head) FP8 scales: the SM100 / SM103 class only (the Rubin row takes per-tensor FP8).
 LOW_BIT_EXT_DIMS = (64, 128) if _SM in (100, 103) else ()
@@ -880,15 +882,19 @@ def test_small_pages_skip_pages_before_the_window_sweep(d, page):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("page", [16, 1])
-@pytest.mark.parametrize("d", [64, 128, 256])
-def test_swap_ab_sixteen_live_rows(d, page):
+@pytest.mark.parametrize(
+    "d, page, kv_dtype",
+    [(64, 16, None), (64, 1, None), (128, 16, None), (128, 1, None), (256, 16, None), (256, 1, None), (256, 16, torch.float8_e4m3fn)],
+    ids=["64-16", "64-1", "128-16", "128-1", "256-16", "256-1", "256-16-e4m3_kv"],
+)
+def test_swap_ab_sixteen_live_rows(d, page, kv_dtype):
     """Units of 9 to 16 live query rows (multi-token decode unpacked, and packed GQA groups) run the swap-AB placement's
-    16-column tile and store the bytes every other plan stores for the same rows at page 16, also under CUDA graph replay."""
+    16-column tile and store the bytes every other plan stores for the same rows at page 16, also under CUDA graph replay.
+    FP8 K/V at D256 runs the same tile behind its converter warps."""
     if _SM not in (100, 103):
         pytest.skip("the swap-AB decode placement is SM100 / SM103")
     dtype = torch.bfloat16
-    reqs = _problem(dtype, d, lengths=_lengths_for(d))
+    reqs = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=kv_dtype)
     n = reqs[0][0].shape[0]
     steps = {
         # S_q 16 / 12 / 9 / 1: unpacked units of up to 16 rows.
@@ -1401,17 +1407,20 @@ def test_explicit_chunk_split_respects_the_launch_grid(batch):
 
 @pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103), reason="the swap-AB decode placement is SM100 / SM103")
-@pytest.mark.parametrize("d", [64, 128, 256])
+@pytest.mark.parametrize("d, kv", [(64, "half"), (128, "half"), (256, "half"), (256, "e4m3")])
 @pytest.mark.parametrize("h_q, s_q", [(6, 2), (6, 1), (10, 1), (12, 1)], ids=["g3_s2", "g3_s1", "g5_s1", "g6_s1"])
-def test_every_advertised_decode_plan_builds(d, h_q, s_q):
+def test_every_advertised_decode_plan_builds(d, kv, h_q, s_q):
     """Every plan the note advertises for a dense-Q paged decode step builds, whatever the GQA group: a group the
-    placement's 16-row tile cannot pack is offered unpacked only."""
+    placement's 16-row tile cannot pack is offered unpacked only. FP8 K/V at D256 too (the swap-AB converter forms)."""
     if d != 128 and d not in EXTRA_DIMS + DECODE_PLAN_DIMS:
         pytest.skip(f"head dim {d} is outside this arch's class")
+    if kv != "half" and d not in FP8_KV_DIMS:
+        pytest.skip(f"the class takes FP8 K/V at D{d} on SM100 / SM103 only")
+    kv_type = cudnn.data_type.HALF if kv == "half" else cudnn.data_type.FP8_E4M3
     batch, page, pages = 2, 64, 16
     g = _graph(torch.float16)
     q = g.tensor(dim=[batch, h_q, s_q, d], stride=[h_q * s_q * d, s_q * d, d, 1], data_type=cudnn.data_type.HALF)
-    k, v = (g.tensor(dim=[batch * pages, H_KV, page, d], stride=[H_KV * page * d, page * d, d, 1], data_type=cudnn.data_type.HALF) for _ in range(2))
+    k, v = (g.tensor(dim=[batch * pages, H_KV, page, d], stride=[H_KV * page * d, page * d, d, 1], data_type=kv_type) for _ in range(2))
     tables = [g.tensor(dim=[batch, 1, pages, 1], stride=[pages, pages, 1, 1], data_type=cudnn.data_type.INT32) for _ in range(2)]
     ql, kl = (g.tensor(dim=[batch, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT32) for _ in range(2))
     paging = dict(paged_attention_k_table=tables[0], paged_attention_v_table=tables[1], paged_attention_max_seq_len_kv=pages * page)
@@ -1557,6 +1566,81 @@ def test_fp8_kv_raw_slots_under_warm_stress(d):
         **extra,
     )
     warm_stress.assert_warm_stress(case, validation=validation)
+
+
+@pytest.mark.L0
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
+@pytest.mark.parametrize("walk", ["fused", "persistent"])
+def test_fp8_kv_swap_raw_slots_under_warm_stress(walk):
+    """FP8 K/V on the swap-AB decode placement: its converter warps hand each raw slot back to the TMA warp's refill right
+    after widening it (AGENTS.md Rule 11). A paged decode over many units stores the same O and Stats bytes across warm
+    launches and behind a shared-memory poison, on the fused plan and on the persistent walk (whose raw ring runs across
+    segments); the reference is the half rows over the widened K/V on the plan of the same knobs."""
+    import warm_stress
+    from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab.batch_invariant import PERSIST_CTAS_PER_SM
+
+    if _SM not in (100, 103) or 256 not in FP8_KV_DIMS:
+        pytest.skip("the swap-AB placement takes FP8 K/V at D256 on SM100 / SM103")
+    dtype, d = torch.bfloat16, 256
+    sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    reqs = _problem(dtype, d, lengths=(700,) * sms, kv_dtype=torch.float8_e4m3fn)
+    decode = [(r, 699, 700) for r in range(len(reqs))]
+    run = _dense(reqs, decode, d, dtype, page=64)
+    split = 0 if walk == "fused" else 2
+    plan = next(
+        (
+            p
+            for p in run.plans
+            if run.g.get_plan_name_at_index(p).startswith(SWAP) and run.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == split
+        ),
+        None,
+    )
+    assert plan is not None, f"no swap-AB plan with KV_CHUNK_SPLIT={split}"
+    name = run.g.get_plan_name_at_index(plan)
+    packed = run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.PACK_GQA, 0)
+    groups = H_KV if packed else H_Q
+    run.g.select_plan(plan)
+    run.g.build_plans()
+    run.ws = torch.empty(max(run.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    half = _dense([(q, k.to(dtype), v.to(dtype)) for q, k, v in reqs], decode, d, dtype, page=64)
+    half.g.select_plan(next(p for p in half.plans if half.g.get_plan_name_at_index(p) == name))
+    half.g.build_plans()
+    half.ws = torch.empty(max(half.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    for out in ("o", "stats"):
+        half.out[out].view(torch.uint8).fill_(warm_stress.SENTINEL_BYTE)
+    half.g.execute(half.vp, half.ws)
+    torch.cuda.synchronize()
+    # A unit (head group, request) refills two raw half slots for each of its tiles' K and V; the fused grid is the units, the
+    # walk's a fixed grid of PERSIST_CTAS_PER_SM CTAs per SM.
+    refills = sum(4 * groups * -(-q.shape[0] // 128) for q, _, _ in reqs)
+    case = warm_stress.StressCase(
+        name=f"BI FP8 K/V swap-AB raw slots (D256 paged decode, {walk})",
+        launch=lambda: run.g.execute(run.vp, run.ws),
+        outputs={"o": run.out["o"], "stats": run.out["stats"]},
+        thread_blocks=groups * len(reqs) if walk == "fused" else PERSIST_CTAS_PER_SM * sms,
+        refills_per_launch=refills,
+        reference={out: half.out[out].clone() for out in ("o", "stats")},
+    )
+    warm_stress.assert_warm_stress(case)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103) or 256 not in FP8_KV_DIMS, reason="the swap-AB placement takes FP8 K/V at D256 on SM100 / SM103")
+@pytest.mark.parametrize("form", ["key_mask", "page2"])
+def test_fp8_kv_swap_declines_key_mask_and_gathered_pages(form):
+    """FP8 K/V decode the swap-AB converters cannot serve declines with the placement's reason instead of reading FP8
+    bytes as half: a key_mask (its plans bind without the descales) and pages below 8 keys (the gather stage copies half
+    rows). The lookahead pair declines both too, so the graph has no plan."""
+    dtype, d = torch.bfloat16, 256
+    reqs = _problem(dtype, d, lengths=(600, 130), kv_dtype=torch.float8_e4m3fn)
+    decode = [(0, 599, 600), (1, 129, 130)]
+    if form == "key_mask":
+        kw, token = dict(page=64, key_mask=_causal_key_mask), "key_mask on the batch-invariant swap-AB placement"
+    else:
+        kw, token = dict(page=2), "pages below 8 keys are gathered for FP16 / BF16 K/V only"
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match=token):
+        _dense(reqs, decode, d, dtype, **kw)
 
 
 @pytest.mark.L0
@@ -1979,9 +2063,10 @@ def test_fp8_kv_descales_phases_plans_and_rebind(kv_dtype):
 @pytest.mark.skipif(256 not in FP8_KV_DIMS, reason="the class takes FP8 K/V at D256 on SM100 / SM103")
 @pytest.mark.parametrize("dtype, kv_dtype", [(torch.bfloat16, torch.float8_e4m3fn), (torch.float16, torch.float8_e5m2)], ids=["bf16-e4m3", "fp16-e5m2"])
 def test_fp8_kv_d256_phases_plans_and_descales(dtype, kv_dtype):
-    """FP8 K/V at D256 (the lookahead placement): every phase stores the reference layout's rows and stays within
-    tolerance of FP64, and the rows are those of half K/V holding the widened values (the widening is exact); every
-    offered plan, a repeat and every plan with descales store the descaled reference rows."""
+    """FP8 K/V at D256 (the lookahead placement, and the swap-AB placement for decode: fused, one chunk per CTA and the
+    persistent walk): every phase stores the reference layout's rows and stays within tolerance of FP64, and the rows are
+    those of half K/V holding the widened values (the widening is exact); every offered plan, a repeat and every plan with
+    descales store the descaled reference rows."""
     d = 256
     _check_phases(dtype, d, kv_dtype=kv_dtype)
     reqs = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=kv_dtype)
@@ -2006,6 +2091,11 @@ def test_fp8_kv_d256_phases_plans_and_descales(dtype, kv_dtype):
     ):
         for plan in run.plans:
             _assert_rows_equal(scaled, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
+    # The decode step leads with the swap-AB placement's FP8 forms: fused, one chunk per CTA, and the persistent walk.
+    splits = {
+        run.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) for p in run.plans if run.g.get_plan_name_at_index(p).startswith(SWAP)
+    }
+    assert run.g.get_plan_name_at_index(run.plans[0]).startswith(SWAP) and {0, 1, 2} <= splits, splits
 
 
 @pytest.mark.L0
@@ -2768,11 +2858,11 @@ def test_fp8_kv_token_head_scales_phases_agree(d, kv_dtype):
         "multi-token decode over paged K/V": _dense(reqs, [(0, 1020, 1025), (1, 513, 517), (2, 60, 64)], d, dtype, page=8),
     }
     if THD_Q:
-        if _SM in (100, 103):
+        if _SM in (90, 100, 103):
             phases.update(
                 {
                     "THD prefill over ragged K/V": _thd(reqs, _full(reqs), d, dtype),
-                    "THD prefill over ragged K/V at independent origins": _thd(reqs, _full(reqs)[::-1], d, dtype, gaps=(3, 5, 2, 1, 4)),
+                    "THD prefill over ragged K/V at independent origins": _thd(reqs, _full(reqs)[::-1], d, dtype, gaps=(3, 2, 5, 1, 4)),
                     "chunked THD prefill over ragged K/V": _thd(reqs, [(0, 0, 300), (1, 0, 200), (0, 300, n), (2, 0, 64)], d, dtype),
                     "THD decode over ragged K/V": _thd(reqs, _paged_decode(reqs), d, dtype),
                 }
@@ -2791,16 +2881,7 @@ def test_fp8_kv_token_head_scales_phases_agree(d, kv_dtype):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(_SM != 90 or not THD_Q, reason="SM90's class takes FP8 K/V and THD queries; SM100 / SM103 serve ragged K/V scales")
-def test_fp8_kv_token_head_scales_ragged_kv_refused():
-    """SM90 addresses per-key scales through the page table or the dense (batch, row) view: ragged K / V are refused."""
-    reqs = _th_problem(128)
-    with pytest.raises(Exception, match="descale_k / descale_v"):
-        _thd(reqs, _full(reqs), 128, torch.bfloat16)
-
-
-@pytest.mark.L0
-@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM100 / SM103")
+@pytest.mark.skipif(128 not in TH_KV_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM90 / SM100 / SM103")
 @pytest.mark.parametrize("case", ["own_offsets", "no_offsets"])
 def test_fp8_kv_token_head_scales_ragged_kv_need_kv_offsets(case, monkeypatch):
     """Over ragged K / V the scales sit at K's / V's token rows, so each must carry its port's ragged offset tensor: a scale
@@ -2819,7 +2900,23 @@ def test_fp8_kv_token_head_scales_ragged_kv_need_kv_offsets(case, monkeypatch):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM100 / SM103")
+@pytest.mark.skipif(_SM != 90, reason="the SM90 stand-alone adapter")
+@pytest.mark.parametrize("thd", [False, True], ids=["dense", "ragged"])
+def test_fp8_kv_token_head_scales_sm90_standalone_declined(thd):
+    """The SM90 stand-alone execute() binds no per-key K / V scales, so its support check declines them before compiling:
+    only the graph, which binds them, admits the plan."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
+
+    q, o = (torch.empty(1, 8, 64, 128, dtype=torch.bfloat16, device="cuda") for _ in range(2))
+    k, v = (torch.empty(1, 2, 64, 128, device="cuda").to(torch.float8_e4m3fn) for _ in range(2))
+    kw = dict(thd=True, cu_seq_q_lens=True, cu_seq_kv_lens=True) if thd else {}
+    api = SdpaFwdDslSm90(q, k, v, o, batch_invariant=True, kv_scale_th=True, **kw)
+    with pytest.raises(NotImplementedError, match="graph API"):
+        api.check_support()
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in TH_KV_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM90 / SM100 / SM103")
 @pytest.mark.parametrize("port", [0, 1], ids=["descale_k", "descale_v"])
 def test_fp8_kv_token_head_scales_ragged_kv_undersized_refused(port):
     """A ragged scale buffer holding fewer tokens than its K / V buffer is refused at execute: the kernel reads scales at
@@ -2834,7 +2931,7 @@ def test_fp8_kv_token_head_scales_ragged_kv_undersized_refused(port):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM100 / SM103")
+@pytest.mark.skipif(128 not in TH_KV_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM90 / SM100 / SM103")
 def test_fp8_kv_token_head_scales_ragged_kv_bound_stride_refused():
     """K / V declared with twice their row as token stride but bound compact are refused at execute: the scale rows follow
     the declared token units, which the bound buffer no longer has, and its scales would be counted on the wrong rows."""
@@ -2845,7 +2942,7 @@ def test_fp8_kv_token_head_scales_ragged_kv_bound_stride_refused():
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM100 / SM103")
+@pytest.mark.skipif(128 not in TH_KV_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM90 / SM100 / SM103")
 def test_fp8_kv_token_head_scales_ragged_kv_singleton_axis_pitch_refused():
     """A (B, H, 1, D) K view whose token stride is twice the declared one is refused at execute: its sequence axis is
     one, but the binder still addresses several rows of the buffer by that stride, and the scales by the declared one."""
@@ -3192,6 +3289,78 @@ def test_swap_ab_decode_launches_with_pdl(tmp_path, monkeypatch, opt_out):
         findings = [f"{fn}: {line}" for text in dump.ptx.values() for fn, line in s1_violations(text)]
         findings += [f"{fn}: spins at {label}" for text in dump.ptx.values() for fn, label in s3_violations(text)]
         assert not findings, f"page {page}:\n" + "\n".join(findings)
+
+
+_ONE_PLAN_PDL_PROBE = """
+import os
+os.environ["CUDNN_FRONTEND_ENABLE_FROST_ENGINES"] = "1"
+import re
+import sys
+import torch
+import cudnn
+import test_sdpa_fwd_bi as t
+
+engine, d, page = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+own = re.compile(re.escape(engine) + "(?![A-Za-z0-9_])")
+
+
+def one_plan(g, bi=True):
+    # Build one plan of the engine, split when one is offered (attention + ordered fixup), so the dump holds only its kernels.
+    g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A])
+    g.check_support()
+    names = [(i, g.get_plan_name_at_index(i)) for i in range(len(g.plans))]
+    mine = [(i, name) for i, name in names if own.match(name)]
+    assert mine, [name for _, name in names]
+    plan = next((i for i, name in mine if "KV_CHUNK_SPLIT=1" in name), mine[0][0])
+    g.select_plan(plan)
+    g.build_plans()
+    return [plan]
+
+
+t._plans = one_plan
+dtype = torch.bfloat16
+segments = [(r, n - 1, n) for r, n in enumerate(t.LENGTHS)]
+run = t._dense(t._problem(dtype, d), segments, d, dtype, page=page)
+for plan in run.plans:
+    run.launch(plan)
+torch.cuda.synchronize()
+"""
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("opt_out", [False, True], ids=["pdl", "opt-out"])
+@pytest.mark.parametrize("engine, d", [("sdpa_fwd_sm100_bi", 128), ("sdpa_fwd_sm100_bi_quad", 64)], ids=["single-q", "quad"])
+def test_single_q_decode_launches_with_pdl(tmp_path, monkeypatch, engine, d, opt_out):
+    """The single-Q and quad BI decode placements launch every kernel with PDL, each waiting before its global reads;
+    ``CUDNN_FRONTEND_DISABLE_PDL`` launches them plain."""
+    if _SM not in (100, 103):
+        pytest.skip("the single-Q / quad BI placements are SM100 / SM103")
+    import pathlib
+    import re
+
+    from pdl_hazards import _bodies, dump_ptx, s1_violations, s3_violations
+
+    entry = re.compile(r"\.entry\s+([A-Za-z_$][\w$]*)")
+    if opt_out:
+        monkeypatch.setenv("CUDNN_FRONTEND_DISABLE_PDL", "1")
+    else:
+        monkeypatch.delenv("CUDNN_FRONTEND_DISABLE_PDL", raising=False)
+    here = pathlib.Path(__file__).resolve().parent
+    dump = dump_ptx(tmp_path, _ONE_PLAN_PDL_PROBE, engine, d, 16, paths=[here, here.parent.parent])
+    if opt_out:
+        assert dump.launches and not any(dump.launches.values()), dump.launches
+        return
+    assert dump.launches and all(dump.launches.values()), dump.launches
+    kernels = {name: lines for text in dump.ptx.values() for name, lines in _bodies(text) if name in set(entry.findall(text))}
+    assert kernels, sorted(dump.ptx)
+    unwaited = sorted(name for name, lines in kernels.items() if not any("griddepcontrol.wait" in ln for ln in lines))
+    assert not unwaited, unwaited
+    findings = [f"{fn}: {line}" for text in dump.ptx.values() for fn, line in s1_violations(text)]
+    findings += [f"{fn}: spins at {label}" for text in dump.ptx.values() for fn, label in s3_violations(text)]
+    assert not findings, "\n".join(findings)
 
 
 @pytest.mark.L0

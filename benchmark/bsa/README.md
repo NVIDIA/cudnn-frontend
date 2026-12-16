@@ -3,9 +3,48 @@
 | Script | What it measures |
 | --- | --- |
 | `benchmark_sm90_blk128.py` | SM90: native blk128 vs. the same sparse graph expressed in blk64 |
+| `benchmark_sm120_blk64.py` | SM120: BF16 blk64 forward with matched uniform and variable KV budgets |
 | `benchmark_sm120_blk128.py` | SM120: native blk128 BF16 forward |
 | `benchmark_sm120_fp8_blk128.py` | SM120: FP8 blk64 vs blk128, or blk128 per-16-token vs per-token K scaling |
 | `benchmark_sm100_kpage.py` | SM100/SM103 and SM90: blk128 BSA with and without `kpage` on layouts from open-source video sparse-attention systems |
+
+## SM120 BF16 blk64 forward
+
+Use this benchmark to compare query-row lengths at a fixed number of selected
+KV blocks. Requires SM120, CUDA-enabled PyTorch and CuTe DSL >= 4.8.0.
+Run on an idle device with the intended cuDNN Frontend installation.
+
+```bash
+for n in 8192 16384 32768 65536; do
+  python benchmark/bsa/benchmark_sm120_blk64.py --sequence "$n" --heads 8 \
+    --densities 0.05 0.10 0.20 0.50 1.0 --warmup 10 --repeats 51
+done
+```
+
+Each run uses BF16 BHSD [1, heads, sequence, 128] and 64-token blocks.
+For N blocks, the requested density is rounded to a whole number of blocks
+per row. Each pattern spends the same total budget per head. All use the
+same padded index table, with the first `--prefix-blocks` KV blocks (default
+2) followed by a strided permutation of the video blocks.
+
+| Pattern | Query rows |
+| --- | --- |
+| `uniform` | Equal counts for every row |
+| `prefix` | Fully connected prefix, remaining budget divided evenly among video rows |
+| `variable` | Alternating shorter and longer rows without a dense prefix |
+| `long-tail` | Dense prefix, variable video rows and extra full video rows when the budget allows |
+
+Select a subset with `--patterns`. The sequence must be a multiple of 64.
+Allow enough budget for each non-dense row to read the prefix and at least
+one video block. At full density all patterns coincide. These are synthetic
+masks, not model traces.
+
+The script checks sampled output and log-sum-exp against FP32 PyTorch before
+timing. It reports median CUDA event time, median absolute deviation (MAD)
+and mean wall time per call to `ops.block_sparse_attention_forward`. Mask
+construction, compilation and validation are outside the timed region.
+Effective TFLOP/s counts QK and PV only, using
+`4 * 128 * 64² * heads * sum(row_counts)` FLOPs for the shared row counts.
 
 ## SM120 per-token FP8 Q/K
 
