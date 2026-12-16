@@ -173,6 +173,9 @@ def _observed_span(data) -> Optional[int]:
     return 1 + sum((int(size) - 1) * int(stride) for size, stride in zip(shape, strides))
 
 
+_UNKNOWN_DEVICE = (-1, -1)
+
+
 def _producer_device(data, ptr: int) -> Tuple[int, int]:
     """The DLPack ``(device_type, device_id)`` a caller's buffer at ``ptr`` reports, ``(-1, -1)`` when it says nothing:
     its ``device`` (any device but CUDA is the host), else its ``__dlpack_device__()``. A producer with only a
@@ -186,7 +189,7 @@ def _producer_device(data, ptr: int) -> Tuple[int, int]:
         return int(device_type), int(device_id)
     if getattr(data, "__cuda_array_interface__", None) is not None:
         return 2, pointer_device(ptr)
-    return -1, -1
+    return _UNKNOWN_DEVICE
 
 
 def _producer_itemsize(data, declared_data_type) -> int:
@@ -2868,11 +2871,10 @@ class pygraph:
                 continue
             if type(data) is int:
                 from_graph.append(i)
-            ptr, tensor = self._describe(data, order[i])
+            ptr, tensor, (dev_type, dev_id) = self._describe(data, order[i])
             span = _observed_span(data)
             if span is not None:
                 span *= _producer_itemsize(data, tensor.data_type)
-            dev_type, dev_id = (-1, -1) if type(data) is int else _producer_device(data, ptr)
             native.set_operand(
                 i,
                 ptr,
@@ -2889,7 +2891,7 @@ class pygraph:
     def _workspace_extent_fallback(self, workspace):
         if type(workspace) is int:
             return workspace, None  # A raw address carries no observed capacity.
-        workspace_ptr, workspace_tensor = self._describe(workspace, -1)
+        workspace_ptr, workspace_tensor, _ = self._describe(workspace, -1)
         if not _is_dense(workspace_tensor.dim, workspace_tensor.stride):
             raise ValueError(f"the workspace buffer must be contiguous; got dim {tuple(workspace_tensor.dim)} stride {tuple(workspace_tensor.stride)}")
         return workspace_ptr, _byte_size(workspace_tensor)
@@ -3036,7 +3038,9 @@ class pygraph:
         return layout
 
     def _describe(self, data: Any, uid: int):
-        """``(pointer, Tensor)`` for one caller buffer.
+        """``(pointer, Tensor, device)`` for one caller buffer. ``device`` is the DLPack ``(device_type, device_id)``
+        the buffer reports (:func:`_producer_device`), else the one its DLPack capsule records; ``(-1, -1)`` for a bare
+        address or a buffer that says nothing.
 
         The Tensor carries the buffer's OWN dim/stride/data_type, which need
         not match what the graph declared. ``_normalize`` then re-describes a
@@ -3063,17 +3067,18 @@ class pygraph:
         if type(data) is int:  # bare device address
             declared = self._tensor_by_uid.get(uid)
             if declared is None or not declared.dim:
-                return data, Tensor(uid=uid)
+                return data, Tensor(uid=uid), _UNKNOWN_DEVICE
             # The slot speaks storage slots (fp4: two elements per slot), like
             # every other description in the pack.
             storage = storage_geometry(declared.dim, declared.stride, declared.data_type)
             dim, stride = storage if storage is not None else (tuple(declared.dim), tuple(declared.stride))
-            return data, describing_tensor(uid, tuple(dim), tuple(stride), declared.data_type)
+            return data, describing_tensor(uid, tuple(dim), tuple(stride), declared.data_type), _UNKNOWN_DEVICE
         dim = getattr(data, "shape", None)
 
         # torch: pointer from data_ptr(), strides from stride() in ELEMENTS
         if dim is not None and hasattr(data, "data_ptr") and callable(getattr(data, "stride", None)):
-            return data.data_ptr(), describing_tensor(uid, tuple(dim), tuple(data.stride()), _buffer_dtype_to_cudnn(data.dtype))
+            ptr = data.data_ptr()
+            return ptr, describing_tensor(uid, tuple(dim), tuple(data.stride()), _buffer_dtype_to_cudnn(data.dtype)), _producer_device(data, ptr)
 
         # cupy / numba: pointer from .data.ptr, strides from .strides in BYTES
         ptr = getattr(getattr(data, "data", None), "ptr", None)
@@ -3081,7 +3086,7 @@ class pygraph:
             itemsize = data.dtype.itemsize
             strides = getattr(data, "strides", None)
             stride = tuple(s // itemsize for s in strides) if strides else _row_major_stride(dim)
-            return int(ptr), describing_tensor(uid, tuple(dim), stride, _buffer_dtype_to_cudnn(data.dtype))
+            return int(ptr), describing_tensor(uid, tuple(dim), stride, _buffer_dtype_to_cudnn(data.dtype)), _producer_device(data, int(ptr))
 
         # jax and bare DLPack producers: one capsule read, which is also the
         # only reader that gets cupy's byte strides right without knowing it is
@@ -3095,10 +3100,16 @@ class pygraph:
 
         geometry = _dlpack_geometry(data)
         if geometry is None:  # neither __dlpack__ nor __cuda_array_interface__
-            return self._device_pointer(data), Tensor(uid=uid, dim=tuple(dim) if dim is not None else [])
-        ptr, dims, strides, name, _device = geometry
+            ptr = self._device_pointer(data)
+            return ptr, Tensor(uid=uid, dim=tuple(dim) if dim is not None else []), _producer_device(data, ptr)
+        ptr, dims, strides = geometry.ptr, geometry.shape, geometry.strides
+        # A producer with only __dlpack__ says where it lives in the capsule this read consumed.
+        device = _producer_device(data, ptr)
+        if device == _UNKNOWN_DEVICE:
+            device = (geometry.device_type, geometry.device_id)
         # data_type is None for a dtype with no cuDNN enum (fp4 and friends)
-        return ptr, describing_tensor(uid, tuple(dims), tuple(strides) if strides else _row_major_stride(dims), _buffer_dtype_to_cudnn(name))
+        tensor = describing_tensor(uid, tuple(dims), tuple(strides) if strides else _row_major_stride(dims), _buffer_dtype_to_cudnn(geometry.dtype))
+        return ptr, tensor, device
 
     @staticmethod
     def _device_pointer(data: Any) -> int:

@@ -815,12 +815,12 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
     def _check_offset(self, pack) -> None:
         """The offset of a zero-centered scale read at execute is 1, the value the class adds to the weight: the bound
         value, or the declared value of a ``RUNTIME_PARAM`` the execute leaves unbound (1, the only one the analyzer
-        admits)."""
+        admits). A bound buffer is a binding even when it is empty."""
         one = self.op.one
         if one is None:
             return
         index = pack.index_of_uid.get(one.uid)
-        if one.pass_by_value is not None and (index is None or not pack.native.pointer(index)):
+        if one.pass_by_value is not None and (index is None or not pack.native.is_filled(index)):
             return
         if self._host_scalar(pack, one, "the offset of the zero-centered scale") != 1.0:
             raise ValueError(f"{NAME}: a zero-centered scale requires an offset of 1")

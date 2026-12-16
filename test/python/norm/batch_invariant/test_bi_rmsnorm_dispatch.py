@@ -183,7 +183,7 @@ def _zero_centered_graph(x, w, *, residual=None, add_dtype=cudnn.data_type.FLOAT
 def test_a_zero_centered_offset_must_be_1(bi_device, one, swap):
     """A 1 declared as a ``COMPILE_TIME_CONST`` or a ``RUNTIME_PARAM``, or bound at execute, in either operand order,
     computes the class over ``1 + w``. An offset an execute may set is read at every execute, bound by tensor, by UID
-    or in order: another value, or another dtype, raises."""
+    or in order: another value, another dtype, or an empty buffer, raises."""
     from determinism_utils import assert_bitwise
 
     x = adversarial(8, 1024, torch.bfloat16, 7, bi_device)
@@ -196,7 +196,12 @@ def test_a_zero_centered_offset_must_be_1(bi_device, one, swap):
     assert_bitwise({"y": pack[y]}, expected, "offset of 1")
     if offset is None:
         return
-    for value, error in ((torch.full((1, 1), 2.0), "offset of 1"), (torch.ones((1, 1), dtype=torch.float64), "host FP32 scalar")):
+    rejected = (
+        (torch.full((1, 1), 2.0), "offset of 1"),
+        (torch.ones((1, 1), dtype=torch.float64), "host FP32 scalar"),
+        (torch.empty((1, 0)), "host FP32 scalar"),
+    )
+    for value, error in rejected:
         with pytest.raises(ValueError, match=error):
             graph.execute({**pack, offset: value})
         with pytest.raises(ValueError, match=error):
@@ -217,10 +222,22 @@ class _ArrayInterfaceOnly:
         self.storage = tensor
 
 
+class _CapsuleOnly:
+    """A buffer described by its ``__dlpack__`` capsule alone: no ``device``, ``__dlpack_device__`` or array interface."""
+
+    def __init__(self, tensor):
+        self.storage = tensor
+
+    def __dlpack__(self, stream=None):
+        return self.storage.__dlpack__(stream=stream)
+
+
+@pytest.mark.parametrize("producer", [_ArrayInterfaceOnly, _CapsuleOnly], ids=["array-interface", "dlpack-capsule"])
 @pytest.mark.parametrize("what", ["offset", "epsilon"])
-def test_cuda_storage_known_by_its_array_interface_alone_keeps_its_device(bi_device, monkeypatch, what):
-    """A buffer that only a ``__cuda_array_interface__`` describes is CUDA storage on the device that holds it: as X it
-    computes the class, and as a host scalar (the offset, epsilon) it is rejected without being read on the host."""
+def test_cuda_storage_known_by_one_protocol_alone_keeps_its_device(bi_device, monkeypatch, producer, what):
+    """A buffer that only a ``__cuda_array_interface__`` or only a DLPack capsule describes is CUDA storage on the
+    device that holds it: as X it computes the class, and as a host scalar (the offset, epsilon) it is rejected without
+    being read on the host."""
     import ctypes
     import types
 
@@ -233,8 +250,8 @@ def test_cuda_storage_known_by_its_array_interface_alone_keeps_its_device(bi_dev
     graph, (xt, y, et, offset, pack) = _zero_centered_graph(x, w, one="host")
     graph.build([cudnn.heur_mode.A])
     assert graph.selected_engine.name == "batch_invariant_rmsnorm"
-    graph.execute({**pack, xt: _ArrayInterfaceOnly(x)})
-    assert_bitwise({"y": pack[y]}, {"y": exact(x, zero_centered_weight(w, "fp32"))[0]}, "an X known by its array interface")
+    graph.execute({**pack, xt: producer(x)})
+    assert_bitwise({"y": pack[y]}, {"y": exact(x, zero_centered_weight(w, "fp32"))[0]}, "an X known by one protocol")
 
     device_scalar = torch.ones((1, 1), device=bi_device)
 
@@ -245,7 +262,7 @@ def test_cuda_storage_known_by_its_array_interface_alone_keeps_its_device(bi_dev
     monkeypatch.setattr(engine, "ctypes", types.SimpleNamespace(c_float=types.SimpleNamespace(from_address=host_read)))
     scalar = {"offset": offset, "epsilon": et}[what]
     with pytest.raises(ValueError, match="host FP32 scalar"):
-        graph.execute({**pack, scalar: _ArrayInterfaceOnly(device_scalar)})
+        graph.execute({**pack, scalar: producer(device_scalar)})
 
 
 @pytest.mark.parametrize("case", ["fp64-sum", "fp16-offset", "offset-of-2", "offset-added-twice"])
