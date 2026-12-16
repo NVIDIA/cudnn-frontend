@@ -122,10 +122,9 @@ def my_op_forward(x, *, out=None):
 - Ranges are on when an NVTX tool such as Nsight Systems is attached.
   `CUDNN_FRONTEND_NVTX=1` forces them on and `0` off. When they are off,
   `cudnn_api` returns the function unchanged.
-- The ranges use PyTorch's NVTX binding when PyTorch is loaded, otherwise the
-  `nvtx` package when it is installed. Without either, no range is emitted and
+- The ranges use the `nvtx` package when it is installed, otherwise PyTorch's
+  NVTX binding when PyTorch is loaded. Without either, no range is emitted and
   nothing fails.
-- A JAX op emits no API range while JAX is tracing it (`jax.jit`, `jax.grad`,
-  `jax.vmap`): that call records the op and launches nothing. Mark the launch in
-  the native call that XLA executes, as `python/cudnn/sdpa/jax_ffi.cc` does; it
-  then appears on every execution.
+- A JAX op emits no range while JAX is tracing it (`jax.jit`, `jax.grad`,
+  `jax.vmap`): that call records the op and launches nothing. A jitted JAX call
+  therefore carries no range; an eager call carries the API range.
