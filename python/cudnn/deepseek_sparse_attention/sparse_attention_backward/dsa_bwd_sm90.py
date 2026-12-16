@@ -499,7 +499,7 @@ class _FlashAttentionDSABackwardPreprocessSm90:
                             lse_log2 = lse_max_log2 + cute.math.log2(sum_exp2)
                     gLSElog2[tidx] = lse_log2
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 class _FlashAttentionDSABackwardDSinkSm90:
@@ -548,7 +548,7 @@ class _FlashAttentionDSABackwardDSinkSm90:
         if tidx == 0:
             mdSink[head_idx] = acc
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 class _FlashAttentionDSABackwardRelayMasksSm90:
@@ -680,7 +680,7 @@ class _FlashAttentionDSABackwardRelayMasksSm90:
                     mask_ptr = self._mask_word_ptr(mdKVaccum, query_idx, head_tile, kv_row, batch_idx, num_waves, padded_seqlen_kv)
                     cute.arch.atomic_or(mask_ptr.llvm_ptr, bit, sem="relaxed", scope="gpu")
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     @cute.kernel
     def count_kernel(self, mdKVaccum: cute.Tensor, num_waves: Int32, padded_seqlen_kv: Int32):
@@ -698,7 +698,7 @@ class _FlashAttentionDSABackwardRelayMasksSm90:
                     total += Uint32(cute.arch.popc(cute.arch.load(bitmap + word, Uint32)))
             cute.arch.store(_rank_count_ptr(tail, num_waves, kv_row, num_waves, padded_seqlen_kv), total)
 
-    count_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    count_kernel.set_name_prefix("cudnn")
 
 
 class FlashAttentionDSABackwardSm90:
@@ -1428,7 +1428,7 @@ class FlashAttentionDSABackwardSm90:
                 TileSchedulerCls,
             )
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def _relay_mask_word_ptr(
@@ -3295,7 +3295,7 @@ class _FlashAttentionDSABackwardPostprocessSm90:
                 val = sdKV[local_row, col]
                 mdKV_cur[kv_row, chunk_k * self.hdim_chunk + col] = val
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 __all__ = [
