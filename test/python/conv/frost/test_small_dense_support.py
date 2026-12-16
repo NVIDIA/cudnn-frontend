@@ -74,7 +74,7 @@ def test_noncompact_layout_declines(name):
 def test_ordered_suffix_is_admitted(suffix):
     from cudnn.conv.frost.small_dense_configs import require_supported
 
-    require_supported(facts_for(suffix=suffix))
+    require_supported(replace(facts_for(suffix=suffix), device_cc=(10, 0)))
 
 
 def test_half_intermediate_declines():
