@@ -849,8 +849,6 @@ def _check_small_pages_window(d, page):
     key gets P = +0, but 0 * NaN read from such a page would still reach O."""
     if _SM not in (90, 100, 103, 107):
         pytest.skip("small pages are served on SM90, SM100 / SM103 and SM107")
-    if d == 256 and _SM == 107:
-        pytest.skip("D256 small pages are the SM100 / SM103 swap-AB placement")
     if d == 512 and _SM != 90:
         pytest.skip("D512 is in the SM90 class only")
     dtype, window = torch.bfloat16, 200
