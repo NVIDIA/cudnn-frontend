@@ -59,9 +59,10 @@ the drafter's passes, one verify step and one host read, and the caller says aft
 many drafted tokens it keeps. A run with draft tokens, `run.py --draft-tokens N`, runs that step for one request: without
 a checkpoint on the seeded model with its seeded drafter and scheduled drafts, self-checking against decode steps of the
 same tokens; with `--model`, a draft vocabulary and a speculative configuration as a JSON
-object, text out and the tokens a step kept. While blocks of a draft pass are reference chains -- every block but
-the four named above and the lookup -- the sample prints no
-rate. The destination is a runnable
+object, text out and the tokens a step kept. An ordinary run with draft tokens prints no rate while blocks of a draft
+pass are reference chains -- on compute capability 10.x four of its thirteen blocks on `native` and six on
+`fe-entries`, ten wherever no kernel row serves; `--perf` beside `--draft-tokens N` reports the rate of a
+checkpoint's loop, as an orientation figure ("With draft tokens" below). The destination is a runnable
 performance reference. Until a sample reaches it, its
 README says what the sample measures and what it does not, and no README here carries a performance table: numbers are
 published through the formal mode of the `benchmark/` folder.
@@ -179,7 +180,7 @@ stack and no plan on stated device facts imports it.
 | `sampling.py` | greedy token choice on the GPU; how many drafted tokens a verify step keeps by the greedy rule, from its host read (`accepted`: the smallest count of the set of sequences) |
 | `timing.py` | host timestamps, stage lines, the traced pass (GPU busy, idle, launches per step from kernel activity records; on request the launch records themselves), the report's text |
 | `tie_out.py` | bands, judged per output; the replay check, the per-block check of every provider block against the reference block or its twin, the token check, batch invariance; the reference's own copies of the weights a run keeps on their stored format alone, the check that their stored bytes are those of the load, and what the copies cost; the line of the kernel check; a session that verifies behind its prompt against decode steps of the same tokens (`speculative_checks`: tokens, kept state, position, prompt, recorded, bytes, rejected rows, acceptance; for a session with a drafter also `drafter cache` and `draft proposals`, against the drafter's passes written out a second time at one row per call) and the drafted tokens of a scheduled step (`forced_drafts`) |
-| `<family>/` | what is specific to a model: geometry, layer order, the block wiring (`wiring.py`: every block call of every pass, in order, one call a line), the provider table and the regime table as data; the drafter of a checkpoint (`drafter.py`): its loader -- its tensor list, the rows of the output head at a draft vocabulary's ids, its 8-bit weights, the bf16 copies its reference blocks multiply on -- and its draft pass with a provider table of its own (`DRAFTER_PROVIDERS`: 18 block calls a pass, every block a reference chain but the embedding lookup; `body`, `propose`, and `draft`, the passes of one step of speculative decoding, on a cache of the drafter's own) |
+| `<family>/` | what is specific to a model: geometry, layer order, the block wiring (`wiring.py`: every block call of every pass, in order, one call a line), the provider table and the regime table as data; the drafter of a checkpoint (`drafter.py`): its loader -- its tensor list, the rows of the output head at a draft vocabulary's ids, its 8-bit weights, the bf16 copies its reference blocks multiply on -- and its draft pass with a provider table of its own (`DRAFTER_PROVIDERS`: 18 block calls a pass over thirteen blocks, each with a last row that serves every stack -- a reference chain, or PyTorch's own launches for the embedding lookup, SiLU x up and the token choice -- and, for seven of them, a kernel row in front of it: five entries of cuDNN Frontend on the checked stacks, two calls of FlashInfer on `native`; `body`, `propose`, and `draft`, the passes of one step of speculative decoding, on a cache of the drafter's own) |
 
 The request body of a chat client, and the option names the program takes for one, are not read in the helper layer.
 They are parsed beside the program (`serving_options.py`), which hands

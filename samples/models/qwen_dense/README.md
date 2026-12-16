@@ -1704,8 +1704,8 @@ the default prompt of 58 tokens through
 kept token 13; replay, the blocks of both kinds of step and the kernel check passed, with 370 of the 484 block calls of a verify step on kernels. The sentence asked for about 40.0 GiB, PyTorch reserved 38.9 GiB and the device grew by
 39.0 GiB, the GPU otherwise empty.
 
-**The speculative step.** `Session.speculate` runs one step of speculative decoding: the drafter's passes on
-reference blocks, one verify step, one host read. It is the step of a run with draft tokens, and is reached from
+**The speculative step.** `Session.speculate` runs one step of speculative decoding: the drafter's passes, one
+verify step, one host read. It is the step of a run with draft tokens, and is reached from
 the library too. The drafter's
 cache is filled by one pass of the drafter per prompt position, at one row. 
 
@@ -1741,7 +1741,8 @@ whole run, the drafter in it; `session.plan_table()` prints the session's own th
 stands alone as well, without `share=`: it then loads the model itself. The loop reads the device once per step.
 `drafter=` needs `draft_tokens=`, and a session with a drafter serves one sequence: one request, as the drafter rows
 are for. On `native` the four library rows serve the decode steps of the prompt and the verify step of such a
-session as they serve a plain run, and the drafter's passes call none of them: on compute capability 10.x the session
+session as they serve a plain run, and the drafter's passes call two of them, the attention core's and the output
+head's (the section "The checkpoint's drafter"): on compute capability 10.x the session
 needs FlashInfer at a validated version, and without it `plan_table` declines before anything is loaded, by the
 sentence of the section "The rows a library serves"; `fe-entries` runs the same session on the cuDNN Frontend rows.
 
@@ -1947,7 +1948,7 @@ python samples/models/run.py --model /data/Qwen3.8-27B-NVFP4 \
 | you need | |
 |---|---|
 | for the default run | this checkout and a GPU of compute capability 10.x or 12.x: no checkpoint. The stack is `native`, as for a plain run |
-| for the stack `native` on compute capability 10.x | FlashInfer at a validated version (the section "The rows a library serves"): the verify step and the decode steps call its multiplies on the stored weights. Without it the run stops before anything is loaded with `[02] ERROR the stack native cannot run:` and the package's name, exit code 1; `--stack fe-entries`, a functional-validation stack, runs the cuDNN Frontend rows without the package |
+| for the stack `native` on compute capability 10.x | FlashInfer at a validated version (the section "The rows a library serves"): the verify step and the decode steps call its multiplies on the stored weights, and the drafter's passes its attention and its 4-bit multiply. Without it the run stops before anything is loaded with `[02] ERROR the stack native cannot run:` and the package's name, exit code 1; `--stack fe-entries`, a functional-validation stack, runs the cuDNN Frontend rows without the package |
 | with `--model` | the packages of `samples/models/requirements.txt`, the checkpoint on local disk (22 GB), and a draft vocabulary: a JSON list of token ids, `--draft-vocab FILE`. The recipe of the section "The checkpoint's drafter" makes one from the files `--dump-tokens` writes, of either kind of run. Without a list the run ends in one `ERROR` line that names that recipe |
 | GPU memory with the 27B checkpoint | with a list of 65,536 ids and the default context length a run asks for about 61 GiB free on the stack `fe-cublas` (about 64 GiB on compute capability 12.x); on the stack `fe-entries` for about 44 GiB on compute capability 10.0, 10.3 and 10.7 and about 64 GiB on compute capability 12.x; on the stack `native`, whose library rows need FlashInfer and its kernel-binary package (the section "The rows a library serves"), for about 33 GiB on those three classes. That is the model as a plain run holds it, a state of six tokens per sequence, and the drafter with the bf16 copies its reference blocks multiply on. These are arithmetic on stated facts; the runs at the end of this section measured compute capability 10.0 |
 

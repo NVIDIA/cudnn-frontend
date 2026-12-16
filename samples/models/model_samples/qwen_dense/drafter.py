@@ -70,8 +70,9 @@ every later pass on the pass's own output row and its own last proposal, one pos
 pass, *operands)`` runs one block, as a family's step takes it; the pass, counted from 0, stands where a step hands
 over the layer.
 
-What serves a block of a pass is a row of the drafter's table (``configs.DRAFTER_PROVIDERS``): a kernel of the package
-where the table has its row for the stack, the device and the widths, else the block's reference chain.  A block on a
+What serves a block of a pass is a row of the drafter's table (``configs.DRAFTER_PROVIDERS``): a kernel of the package,
+or on ``native`` a call of the library that stack calls, where the table has its row for the stack, the device and the
+widths, else the block's last row -- its reference chain, or PyTorch's own launches.  A block on a
 kernel is judged against the drafter's plan on the reference stack by the checks of a run (``tie_out``: the line of
 the drafter's passes).  A block on its chain is judged by nothing against another implementation of itself: each
 function is held to its definition by a host test, each block to its function, and a pass over several rows to passes

@@ -501,9 +501,9 @@ The checkpoint's drafter got its draft pass on reference blocks first (`QwenDens
 
 ## What moving the drafter's first blocks onto kernels taught
 
-Four blocks of a draft pass are entries of the package on the checked stacks (`configs.DRAFTER_PROVIDERS`: the attention
-preparation, the per-row 8-bit quantise, the final norm, the head's 4-bit quantise; the key
-`fe.row_quantize_fp8_decode` is new). The detectors are host tests of
+The first four blocks of a draft pass on kernels are entries of the package on the checked stacks
+(`configs.DRAFTER_PROVIDERS`: the attention preparation, the per-row 8-bit quantise, the final norm, the head's 4-bit
+quantise; the key `fe.row_quantize_fp8_decode` is new). The detectors are host tests of
 `test/python/misc/test_model_samples_drafter_kernels.py` unless another file is named.
 
 - A pass has two row counts, so the drafter has two plans: one row per sequence, and the rows of a verify step for the
