@@ -543,6 +543,96 @@ def test_bi_d128_unsplit_partial_wave_leads_by_cache_length(device_cc, s_kv):
     assert full[0][0] == "sdpa_fwd_sm100_bi_swap", full[:2]
 
 
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 7)])
+@pytest.mark.parametrize("d", [64, 128, 256])
+def test_bi_swap_split_checks_batch_and_chunks_on_their_own_axes(device_cc, d):
+    """The swap-AB split launches batch on gridDim.y and its chunks on gridDim.z: 1024 x 65 chunks is offered, while a
+    65536-chunk split is not (65535 chunks still is)."""
+    from dataclasses import replace
+
+    from cudnn import data_type
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    swap = "sdpa_fwd_sm100_bi_swap" if device_cc != (10, 7) else "sdpa_fwd_sm107_bi_swap"
+    caps = next(s.capabilities for s in ENGINE_SPECS if s.name == swap)
+
+    def split_plans(**kw):
+        plans = _bi_plans(d_qk=d, d_v=d, device_cc=device_cc, page_size=64, **kw)
+        return [k for name, k in plans if name.endswith("_bi_swap") and k.kv_chunk_split == 1]
+
+    wide = split_plans(b=4, h_q=8, h_kv=2, s_kv=65 * 512)
+    assert wide, d
+    facts = dict(s_q=1, s_kv=65 * 512, b=1024, h_q=8, h_kv=2, d_qk=d, d_v=d, dtype=data_type.BFLOAT16, causal=True, bottom_right=True)
+    facts.update(has_paged_kv=True, page_size=64, padded=True, wants_stats=True, batch_invariant=True, device_sm_count=B200_SMS, device_cc=device_cc)
+    assert mismatch(caps, ga.SdpaGraphFacts(**facts), replace(wide[0], split_kv=65)) is None
+    over = split_plans(b=1, h_q=1, h_kv=1, s_kv=65536 * 512)
+    assert all(k.split_kv <= 65535 for k in over), [k.split_kv for k in over]
+    assert any(k.split_kv == 65535 for k in split_plans(b=1, h_q=1, h_kv=1, s_kv=65535 * 512))
+
+
+@pytest.mark.parametrize("d", [128, 256])
+@pytest.mark.parametrize("batch", [1, 2, 8, 16])
+@pytest.mark.parametrize("s_kv", [1024, 2048, 4096])
+def test_bi_sm107_cluster_fold_leads_within_its_grid_budget(d, batch, s_kv):
+    """On SM107 the swap-AB split folded in its cluster leads a small decode grid from 2 chunks while units x chunks stays
+    within BI_SM107_FOLD_CTAS_PER_SM per SM; past it, a split that still leads runs the two-launch form first."""
+    from cudnn.sdpa.fwd.heuristics import BI_SM107_FOLD_CTAS_PER_SM
+
+    sms, h_kv = 208, 8 if d == 128 else 2
+    plans = _bi_plans(b=batch, h_q=4 * h_kv, h_kv=h_kv, s_kv=s_kv, d_qk=d, d_v=d, page_size=64, device_cc=(10, 7), device_sm_count=sms)
+    name, first = plans[0]
+    units, chunks = batch * h_kv, s_kv // 512
+    if units * chunks <= BI_SM107_FOLD_CTAS_PER_SM * sms and 2 * units <= sms:
+        assert name == "sdpa_fwd_sm107_bi_swap" and first.cluster_reduce and first.split_kv == chunks, plans[:2]
+    else:
+        assert not first.cluster_reduce, plans[:2]
+
+
+@pytest.mark.parametrize("d", [64, 128, 256])
+@pytest.mark.parametrize("batch", [1, 2, 8, 16])
+@pytest.mark.parametrize("s_kv", [1024, 2048, 4096])
+@pytest.mark.parametrize("sms", [148, 152])
+def test_bi_sm100_cluster_fold_leads_within_its_cluster_bound(d, batch, s_kv, sms):
+    """On SM100 the swap-AB split folded in its cluster comes before the two-launch form only over at most
+    BI_FOLD_CLUSTER_BOUND units for its part and chunk count; past it, or on a part without a row, the two-launch form
+    comes first and the fold stays offered behind it, for the first packing offered."""
+    from cudnn.sdpa.fwd.heuristics import BI_FOLD_CLUSTER_BOUND
+
+    h_kv = 8 if d == 128 else 2
+    plans = _bi_plans(b=batch, h_q=4 * h_kv, h_kv=h_kv, s_kv=s_kv, d_qk=d, d_v=d, page_size=64, device_cc=(10, 0), device_sm_count=sms)
+    split = [k for name, k in plans if name == "sdpa_fwd_sm100_bi_swap" and k.kv_chunk_split == 1]
+    assert split, plans
+    folds = [bool(k.cluster_reduce) for k in split if k.pack_gqa == split[0].pack_gqa]
+    units, chunks = batch * h_kv, s_kv // 512
+    leads = units <= BI_FOLD_CLUSTER_BOUND.get((sms, chunks), 0)
+    assert folds == [leads, not leads], split
+
+
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 7)])
+def test_bi_swap_persistent_walk_stays_in_32_bit_indexes(device_cc):
+    """The persistent walk's dead-slot loop multiplies head groups x dead chunks x box rows in Int32: at 1024 query heads
+    and a 262145-chunk capacity neither packing offers it, while a realistic long-KV decode still does."""
+    from cudnn import data_type
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    walk = "sdpa_fwd_sm100_bi_swap" if device_cc != (10, 7) else "sdpa_fwd_sm107_bi_swap"
+    caps = next(s.capabilities for s in ENGINE_SPECS if s.name == walk)
+    huge = dict(b=1, h_q=1024, h_kv=64, d_qk=64, d_v=64, device_cc=device_cc, page_size=128, s_kv=262145 * 512)
+    persistent = [k for name, k in _bi_plans(**huge) if name == walk and k.kv_chunk_split == 2]
+    assert not persistent, persistent
+    facts = dict(s_q=1, s_kv=262145 * 512, b=1, h_q=1024, h_kv=64, d_qk=64, d_v=64, dtype=data_type.BFLOAT16, causal=True, bottom_right=True)
+    facts.update(has_paged_kv=True, page_size=128, padded=True, wants_stats=True, batch_invariant=True, device_sm_count=B200_SMS, device_cc=device_cc)
+    for pack in (0, 1):
+        knobs = SdpaFwdKnobs(sched_policy=0, tile_m=16, tile_n=128, cga=1, pack_gqa=pack, split_kv=262145, kv_chunk_split=2)
+        assert "32-bit" in (mismatch(caps, ga.SdpaGraphFacts(**facts), knobs) or ""), pack
+    realistic = dict(b=64, h_q=64, h_kv=8, d_qk=128, d_v=128, device_cc=device_cc, page_size=64, s_kv=128 * 1024)
+    facts.update(b=64, h_q=64, h_kv=8, d_qk=128, d_v=128, s_kv=128 * 1024, page_size=64)
+    knobs = SdpaFwdKnobs(sched_policy=0, tile_m=16, tile_n=128, cga=1, pack_gqa=1, split_kv=256, kv_chunk_split=2)
+    assert "32-bit" not in (mismatch(caps, ga.SdpaGraphFacts(**facts), knobs) or ""), realistic
+
+
 @pytest.mark.parametrize("group", [4, 6, 8])
 @pytest.mark.parametrize("batch", [1, 4, 16, 100])
 def test_bi_swap_split_leads_by_its_own_unit_count(group, batch):
@@ -798,6 +888,8 @@ def test_split_domains_match_the_wired_lowerings():
         "sdpa_fwd_sm100_bi_quad",
         "sdpa_fwd_sm100_bi_swap",
         "sdpa_fwd_sm107_bi",
+        "sdpa_fwd_sm107_bi_quad",
+        "sdpa_fwd_sm107_bi_swap",
         "sdpa_fwd_prefill_sm100",
         "sdpa_fwd_sm100_d128_multi_q",
         "sdpa_fwd_sm100_d64_quadrant",
@@ -2139,3 +2231,61 @@ def test_bi_d128_decode_over_warp_gathered_pages_leads_swap_ab(device_cc, page):
         for s_kv in (8192, 32768):
             plans = _bi_plans(b=b, h_q=32, h_kv=8, s_kv=s_kv, d_qk=128, d_v=128, page_size=page, causal=False, bottom_right=False, device_cc=device_cc)
             assert plans and plans[0][0] == "sdpa_fwd_sm100_bi_swap", (b, s_kv, plans[:2])
+
+
+def _bi_paged_d256_decode_graph(kv_dtype):
+    """A host graph of one BF16 decode row over 1024 paged keys (page 64) at D256, 8/2 heads, under the BATCH_INVARIANT note;
+    FP8 K/V carry per-tensor descales."""
+    import cudnn
+
+    io, fp32, i32 = cudnn.data_type.BFLOAT16, cudnn.data_type.FLOAT, cudnn.data_type.INT32
+    g = cudnn.pygraph(io_data_type=io, intermediate_data_type=fp32, compute_data_type=fp32)
+    hq, hk, d, page, s_kv = 8, 2, 256, 64, 1024
+    q = g.tensor(dim=(1, hq, 1, d), stride=(hq * d, d, hq * d, 1), data_type=io)
+    k, v = (g.tensor(dim=(s_kv // page, hk, page, d), stride=(hk * page * d, d, hk * d, 1), data_type=kv_dtype) for _ in range(2))
+    kt, vt = (g.tensor(dim=(1, 1, s_kv // page, 1), stride=(s_kv // page, s_kv // page, 1, 1), data_type=i32) for _ in range(2))
+    ql, kl = (g.tensor(dim=(1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=i32) for _ in range(2))
+    descales = {}
+    if kv_dtype not in (io, cudnn.data_type.HALF):
+        descales = {n: g.tensor(dim=(1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=fp32, is_pass_by_value=True) for n in ("descale_k", "descale_v")}
+    o, st = g.sdpa(
+        q=q,
+        k=k,
+        v=v,
+        generate_stats=True,
+        attn_scale=d**-0.5,
+        use_causal_mask_bottom_right=True,
+        use_padding_mask=True,
+        seq_len_q=ql,
+        seq_len_kv=kl,
+        paged_attention_k_table=kt,
+        paged_attention_v_table=vt,
+        paged_attention_max_seq_len_kv=s_kv,
+        **descales,
+    )
+    o.set_output(True).set_dim((1, hq, 1, d)).set_stride((hq * d, d, hq * d, 1)).set_data_type(io)
+    st.set_output(True).set_data_type(fp32)
+    g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    return g
+
+
+@pytest.mark.parametrize("kv", ["FP8_E4M3", "FP8_E5M2"])
+@pytest.mark.parametrize("row,device_cc,admits", [("sdpa_fwd_sm100_bi_swap", (10, 0), True), ("sdpa_fwd_sm107_bi_swap", (10, 7), False)])
+def test_bi_swap_fp8_d256_admission_ignores_the_cga_spelling(row, device_cc, admits, kv, monkeypatch):
+    """The swap-AB decode tile is one CTA, so an omitted TILE_CGA_M and an explicit 1 name the same plan and admission answers
+    both alike, fused, split and walked. SM107 serves FP8 K/V at D256 on its lookahead placement only; its half K/V twin
+    still runs swap-AB."""
+    import cudnn
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd import engines
+
+    monkeypatch.setattr(ga, "_device_cc", lambda: device_cc)
+    monkeypatch.setattr(ga, "_device_sm_count", lambda: B200_SMS)
+    spec = next(s for s in engines.ENGINE_SPECS if s.name == row)
+    forms = {"fused": {}, "split": dict(split_kv=2, kv_chunk_split=1), "walk": dict(split_kv=2, kv_chunk_split=2)}
+    for dtype, expected in ((getattr(cudnn.data_type, kv), admits), (cudnn.data_type.BFLOAT16, True)):
+        g = _bi_paged_d256_decode_graph(dtype)
+        for form, kw in forms.items():
+            for cga in (None, 1):
+                _, why = engines.analyze_for(spec, g, SdpaFwdKnobs(tile_m=16, cga=cga, **kw))
+                assert (why is None) == expected, (dtype, form, cga, why)

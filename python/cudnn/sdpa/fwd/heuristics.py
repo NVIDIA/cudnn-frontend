@@ -5060,6 +5060,17 @@ BI_GATHER_SPLIT_MAX_UNITS = 512
 BI_SWAP_D64_SPLIT_CTAS_PER_SM = 2
 # Below this many chunks that lead also needs the swap-AB grid's early programmatic-dependent release.
 BI_SWAP_D64_SPLIT_MIN_CHUNKS = 4
+# On the SM107 rows a decode split leads only from BI_SM107_SPLIT_MIN_CHUNKS[head dim] chunks, twice that over more than
+# BI_SM107_SPLIT_WIDE_UNITS units: below that its partials and fixup launch cost more than the shorter walk saves.
+BI_SM107_SPLIT_MIN_CHUNKS = {64: 5, 128: 4, 256: 5}
+BI_SM107_SPLIT_WIDE_UNITS = 32
+# Without the fixup launch the swap-AB split folded in its cluster (CLUSTER_K_REDUCE) leads from 2 chunks while its grid
+# (units x chunks) is at most this many CTAs per SM; at D64 also only over at most BI_SM107_SPLIT_WIDE_UNITS units.
+BI_SM107_FOLD_CTAS_PER_SM = 1.25
+# Elsewhere the fold leads the two-launch form over at most this many units (clusters of `chunks` CTAs), keyed (SM count,
+# chunks): the measured cells. Past them its clusters no longer fit together and wait a wave; a part or chunk count without
+# a row runs the two-launch form first.
+BI_FOLD_CLUSTER_BOUND: Dict[Tuple[int, int], int] = {(148, 2): 64, (148, 4): 64, (148, 8): 8}
 # The decode-optimized class's 2-Q placement leads a dense-Q prefill whose 2-Q grid holds at least this many CTAs per SM
 # for each 512-key chunk it merges through memory.
 BI_2Q_DECODE_CTAS_PER_SM_CHUNK = 6
@@ -5101,8 +5112,14 @@ def _recommend_batch_invariant(kind, facts, offered):
     from .kernels.sm100.d256_f16_lookahead import batch_invariant as _sm100_bi_lookahead
     from .kernels.sm100.d128_f16_multi_q import batch_invariant as _sm100_bi_multi_q
     from .kernels.sm107.shared_f16_single_q import batch_invariant as _sm107_bi
+    from .kernels.sm107.shared_d256_f16_lookahead import batch_invariant as _sm107_bi_lookahead
+    from .kernels.sm107.shared_f16_single_q import batch_invariant_quad as _sm107_bi_quad
+    from .kernels.sm107.shared_f16_swap_ab import batch_invariant as _sm107_bi_swap
     from .kernels.sm120.f16_general import batch_invariant as _sm120_bi
 
+    # The Rubin rows run the SM100 bodies and take the SM100 rows' placement rules.
+    single_q = (_sm100_bi, _sm107_bi)
+    swap_names = (_sm100_bi_swap.NAME, _sm107_bi_swap.NAME)
     # Per class owner: (tile rows, tile keys, the split placement's domain).
     owners = {
         _sm90_bi.NAME: (_sm90_bi, 64, 64, _sm90_bi.split_domain),
@@ -5112,6 +5129,9 @@ def _recommend_batch_invariant(kind, facts, offered):
         _sm100_bi_lookahead.NAME: (_sm100_bi_lookahead, _sm100_bi_lookahead.QUERY_TILE, 128, _sm100_bi_lookahead.split_domain),
         _sm100_bi_multi_q.NAME: (_sm100_bi_multi_q, _sm100_bi_multi_q.QUERY_TILE, 128, _sm100_bi_multi_q.split_domain),
         _sm107_bi.NAME: (_sm107_bi, 128, 128, _sm107_bi.split_domain),
+        _sm107_bi_lookahead.NAME: (_sm107_bi_lookahead, _sm107_bi_lookahead.QUERY_TILE, 128, _sm107_bi_lookahead.split_domain),
+        _sm107_bi_quad.NAME: (_sm107_bi_quad, 128, 128, _sm107_bi_quad.split_domain),
+        _sm107_bi_swap.NAME: (_sm107_bi_swap, _sm107_bi_swap.QUERY_TILE, 128, _sm107_bi_swap.split_domain),
         _sm120_bi.NAME: (_sm120_bi, 128, _sm120_bi.TILE_KEYS, _sm120_bi.split_domain),
     }
     decode_2q = bi_2q_decode_leads(facts)
@@ -5144,6 +5164,7 @@ def _recommend_batch_invariant(kind, facts, offered):
         # The prefill-optimized class has no KV split.
         chunks = owner.chunk_count(facts) if split_domain(facts) and facts.bi_class != "prefill_optimized" else 1
         splits = [False]
+        folds = (True, False)
         if chunks > 1:
             g = facts.h_q // facts.h_kv
             pack_g = 1
@@ -5152,7 +5173,7 @@ def _recommend_batch_invariant(kind, facts, offered):
             if packs[0] and mismatch(spec.capabilities, facts, SdpaFwdKnobs(pack_gqa=True)) is None:
                 # The launched group: the swap-AB placement packs a KV head's whole group into one unit, the SM90 body its
                 # launched group (whole on its MTP band), the 128-row bodies a divisor of the tile.
-                if spec.name == _sm100_bi_swap.NAME:
+                if spec.name in swap_names:
                     pack_g = g
                 elif owner is _sm90_bi:
                     pack_g = sm90_pack_group(g, sm90_packs_whole_group(facts), tile_m)
@@ -5170,15 +5191,37 @@ def _recommend_batch_invariant(kind, facts, offered):
                 # The gather warps copy every key one page at a time, so a gathered unit is latency-bound: more CTAs per
                 # unit hide it even past half the SMs once the cache spans enough chunks, within the split workspace budget.
                 # D256 is outside it: its partials are twice as wide, and its gathered split measured slower at pages 2 / 4.
-                gathered = spec.name == _sm100_bi_swap.NAME and facts.page_size in BI_GATHER_PAGES and facts.d_qk <= 128
+                gathered = spec.name in swap_names and facts.page_size in BI_GATHER_PAGES and facts.d_qk <= 128
                 gathered_split = chunks >= BI_GATHER_SPLIT_MIN_CHUNKS and units <= BI_GATHER_SPLIT_MAX_UNITS
                 gathered_split = gathered and gathered_split and bi_split_partial_bytes(facts, chunks) <= BI_SPLIT_ALTERNATIVE_BYTES
-                rows_fit = owner is not _sm100_bi or units * facts.s_q * pack_g <= BI_SPLIT_ROWS_PER_CHUNK * chunks
+                rows_fit = owner not in single_q or units * facts.s_q * pack_g <= BI_SPLIT_ROWS_PER_CHUNK * chunks
                 # A grid of more than a quarter of the SMs runs its split in several waves; there each split CTA's fixed cost
                 # outweighs the shorter walk once a unit holds more live rows than BI_SPLIT_WAVE_ROWS and the cache has chunks.
-                if owner is _sm100_bi and BI_SPLIT_WAVE_UNITS_DIV * units > sms:
+                if owner in single_q and BI_SPLIT_WAVE_UNITS_DIV * units > sms:
                     rows_fit = rows_fit and facts.s_q * pack_g <= max(BI_SPLIT_WAVE_ROWS, chunks)
                 split_leads = (2 * units <= sms and rows_fit) or gathered_split
+                if spec.capabilities.sm_lo == 107:
+                    min_chunks = BI_SM107_SPLIT_MIN_CHUNKS.get(facts.d_qk, 4) * (2 if units > BI_SM107_SPLIT_WIDE_UNITS else 1)
+                    fold = SdpaFwdKnobs(
+                        sched_policy=SCHED_NATURAL,
+                        tile_m=tile_m,
+                        tile_n=tile_n,
+                        cga=1,
+                        pack_gqa=packs[0],
+                        split_kv=chunks,
+                        kv_chunk_split=1,
+                        cluster_reduce=True,
+                    )
+                    fold_leads = (
+                        spec.name in swap_names
+                        and units * chunks <= BI_SM107_FOLD_CTAS_PER_SM * sms
+                        and (facts.d_qk > 64 or units <= BI_SM107_SPLIT_WIDE_UNITS)
+                        and mismatch(spec.capabilities, facts, fold) is None
+                    )
+                    split_leads = split_leads and (fold_leads or chunks >= min_chunks)
+                    folds = (True, False) if fold_leads else (False, True)
+                elif units > BI_FOLD_CLUSTER_BOUND.get((sms, chunks), 0):
+                    folds = (False, True)
             else:
                 split_leads = 3 * units <= sms and 4 * chunks >= units
             if split_leads:
@@ -5187,7 +5230,7 @@ def _recommend_batch_invariant(kind, facts, offered):
                 splits = [False, True]
         # KV_CHUNK_SPLIT modes: 0 fused, 1 one chunk per CTA, 2 the persistent walk (swap-AB only, beside or ahead of 1).
         modes = [1 if split else 0 for split in splits]
-        if 1 in modes and spec.name == _sm100_bi_swap.NAME and _sm100_bi_swap.persistent_domain(facts):
+        if 1 in modes and spec.name in swap_names and _sm100_bi_swap.persistent_domain(facts):
             # Where the one-chunk-per-CTA split already leads, its envelope grid fits the SMs and the walk follows it.
             # A top-left causal row reaches only its first chunks, so the walk would add partials without shortening it.
             reachable = _sm100_bi_swap.reachable_chunks(facts)
@@ -5195,7 +5238,7 @@ def _recommend_batch_invariant(kind, facts, offered):
             modes = [2] + modes if persist_leads else [m for mode in modes for m in ((1, 2) if mode == 1 else (mode,))]
         # The SM100 D128 single-Q body leads a query shorter than its tile unpacked when the unpacked grid (one unit per
         # query head) still fits the SMs: packing then only removes CTAs.
-        if owner is _sm100_bi and packs == [True, False] and facts.s_q < tile_m and facts.d_qk == facts.d_v == 128:
+        if owner in single_q and packs == [True, False] and facts.s_q < tile_m and facts.d_qk == facts.d_v == 128:
             launched = facts.b * facts.h_q * -(-facts.s_q // tile_m) * (chunks if splits[0] else 1)
             if launched <= (facts.device_sm_count or 132):
                 packs = [False, True]
@@ -5209,23 +5252,27 @@ def _recommend_batch_invariant(kind, facts, offered):
             # The query tile does not reach the SM120 class's bits; it leads with the general prefill row's choice.
             tile_ms = [64, 128] if _sm120_prefers_tile_m_64(facts) else [128, 64]
         # The 2-Q placement leads with the CTA pair, as its non-BI body does at D128.
-        cgas = [2, 1] if spec.name == _sm100_bi_multi_q.NAME else [2] if spec.name == _sm100_bi_lookahead.NAME else [1]
+        cgas = [2, 1] if spec.name == _sm100_bi_multi_q.NAME else [2] if spec.name in (_sm100_bi_lookahead.NAME, _sm107_bi_lookahead.NAME) else [1]
         for mode in modes:
             for pack in packs:
                 for sched in scheds:
                     for tm in tile_ms:
                         for cga in cgas:
-                            knobs = SdpaFwdKnobs(
-                                sched_policy=sched,
-                                tile_m=tm,
-                                tile_n=tile_n,
-                                cga=cga,
-                                pack_gqa=pack,
-                                split_kv=chunks if mode else 1,
-                                kv_chunk_split=mode or None,
-                            )
-                            if mismatch(spec.capabilities, facts, knobs) is None:
-                                out.append(PlanConfig(engine_id, knobs))
+                            # The swap-AB split folds its chunks inside the launch where the cluster form serves it, ahead of
+                            # the two-launch form (the same bits, without the fixup launch), except past its grid budget.
+                            for fold in folds if mode == 1 and spec.name in swap_names else (False,):
+                                knobs = SdpaFwdKnobs(
+                                    sched_policy=sched,
+                                    tile_m=tm,
+                                    tile_n=tile_n,
+                                    cga=cga,
+                                    pack_gqa=pack,
+                                    split_kv=chunks if mode else 1,
+                                    kv_chunk_split=mode or None,
+                                    cluster_reduce=fold or None,
+                                )
+                                if mismatch(spec.capabilities, facts, knobs) is None:
+                                    out.append(PlanConfig(engine_id, knobs))
     # A D64 decode-shaped unit leads with the quadrant placement: the single-Q body has one warp exponentiate every live
     # row, and the quadrant placement spreads those exponentials over the four softmax warps. Elsewhere the swap-AB
     # placement, which exponentiates and merges only the live rows, leads when a KV head's packed rows fit one unit and
@@ -5235,12 +5282,12 @@ def _recommend_batch_invariant(kind, facts, offered):
     # over pages its warps gather one at a time it streams slower than the swap-AB placement, which keeps the lead. Where the
     # persistent walk leads the swap-AB plans it spreads every unit's live chunks over the SMs, so the exception lapses: the
     # placement cannot see the request lengths, and on a skewed batch the unsplit single-Q grid waits on its longest one.
-    swap_id = offered.get(_sm100_bi_swap.NAME)
-    quad_id = offered.get(_sm100_bi_quad.NAME)
+    swap_ids = {offered.get(name) for name in swap_names} - {None}
+    quad_ids = {offered.get(name) for name in (_sm100_bi_quad.NAME, _sm107_bi_quad.NAME)} - {None}
     # The engines' order is decided on the fused / one-chunk-per-CTA plans; the walk leads only within the swap-AB plans.
-    lead = next((plan for plan in out if plan.engine_id == swap_id and plan.knobs.kv_chunk_split != 2), None)
+    lead = next((plan for plan in out if plan.engine_id in swap_ids and plan.knobs.kv_chunk_split != 2), None)
     swap_units = facts.b * (facts.h_kv if lead is not None and lead.knobs.pack_gqa else facts.h_q)
-    walk_leads = next((plan.knobs.kv_chunk_split == 2 for plan in out if plan.engine_id == swap_id), False)
+    walk_leads = next((plan.knobs.kv_chunk_split == 2 for plan in out if plan.engine_id in swap_ids), False)
     d128_long_partial_wave = (
         facts.d_qk == 128
         and not walk_leads
@@ -5252,7 +5299,7 @@ def _recommend_batch_invariant(kind, facts, offered):
     # Only a quadrant plan that keeps the GQA group leads: unpacked, it streams each KV head once per query head, which
     # loses to the packed single-Q plan once the group's rows pass the quadrant's 32.
     def quad_grouped(plan):
-        return plan.engine_id == quad_id and (facts.h_q == facts.h_kv or bool(plan.knobs.pack_gqa))
+        return plan.engine_id in quad_ids and (facts.h_q == facts.h_kv or bool(plan.knobs.pack_gqa))
 
     # A short D64 split decode under cross-call PDL: the swap-AB split grid starts beside the previous call and walks only live
     # rows, which beats the quadrant placement while that grid stays within a couple of waves.
@@ -5284,9 +5331,9 @@ def _recommend_batch_invariant(kind, facts, offered):
     multi_q_id = offered.get(_sm100_bi_multi_q.NAME)
 
     def rank(plan):
-        if plan.engine_id == quad_id:
+        if plan.engine_id in quad_ids:
             return 0 if quad_leads and quad_grouped(plan) else (2 if quad_grouped(plan) else 3)
-        if plan.engine_id == swap_id:
+        if plan.engine_id in swap_ids:
             return 1 if swap_leads else 3
         if plan.engine_id == multi_q_id:
             return 1.5 if facts.bi_class == "prefill_optimized" or decode_2q else 2.5

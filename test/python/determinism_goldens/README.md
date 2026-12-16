@@ -843,6 +843,32 @@ Engine 20577 (`sdpa_fwd_sm107_bi`) passed the same suite on a Rubin part (cc 10.
 9.30 nightly, CuTe DSL 4.8.0): 12 passed, with D256 and D512 skipped as outside the class. The 16-configuration byte
 hash matched the B200 / B300 values.
 
+With `key_mask` (dense, paged and THD Q), pages of 1, 2 and 4 keys, NVFP4 K/V and per-(token, KV head) FP8 scales admitted
+on engine 20577, and D256 served by engine 20584 (`sdpa_fwd_sm107_bi_lookahead`, the SM100 lookahead placement on the
+shared lookahead body), `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py -n 6` passed on a Rubin part (cc 10.7,
+216 SMs, PyTorch 2.14.1+cu130, cuDNN 9.29.0, CuTe DSL 4.8.0) on 2026-12-15: **142 passed, 103 skipped** (other
+architectures' members; D256 `key_mask` and D256 pages below 8 keys, which are SM100 / SM103 swap-AB placements). A
+CPU-seeded probe over 16 configurations (`key_mask` dense / paged / THD, pages 1 / 2 / 4, NVFP4 dense and swizzled
+paged, per-key E4M3 / E5M2 scales, D256 dense / THD / paged decode / E4M3 K/V with descales, two controls) stored one
+O + Stats byte hash per configuration across every offered plan, and each hash equals the SM100 one (DRIVE P2021,
+cc 10.0, 68 SMs).
+
+With the SM100 swap-AB and quad decode placements on engines 20585 (`sdpa_fwd_sm107_bi_swap`) and 20586
+(`sdpa_fwd_sm107_bi_quad`), the SM107 chunk-split crossover, and the D64 / D256 all-plan decode tests enabled on SM107,
+the same command passed on the same Rubin configuration on 2026-12-15: **188 passed, 60 skipped**. The 16-configuration
+probe again stored one hash per configuration across every offered plan, equal to the SM100 hash in all 16.
+
+With the swap-AB split folded inside one cluster launch (`CLUSTER_K_REDUCE=1` on engines 20573 and 20585),
+`test_cluster_fold_matches_the_fixup_split` stores the fused plan's bytes under the folded and the two-launch split (D64,
+D128 and D256; with and without a sink; decode and multi-token rows; short and empty KV). On 2026-12-15 the BI suite
+passed on an SM100 part (DRIVE P2021, cc 10.0, 68 SMs, functional): **224 passed, 30 skipped**, and the non-BI swap-AB
+suites (`test_sdpa_fwd_decode_d256_sm100.py`, `test_sdpa_fwd_decode_live_columns_sm100.py`,
+`test_sdpa_fwd_decode_cluster_reduce.py`, `test_sdpa_cluster_split_binding.py`, `test_sdpa_fwd_split_kv_sm100.py`):
+**517 passed, 5 skipped**. On a Rubin part (cc 10.7, 208 SMs, cuDNN 9.29.0, CuTe DSL 4.8.0) the BI suite passed
+(**194 passed, 60 skipped**), the 16-configuration probe stored the SM100 hash in all 16, and a probe over seven decode
+configurations (D64 / D128 / D256, sink, base-2 Stats, a padded query row, 2 to 8 chunks) stored one O + Stats hash
+across every plan, folded ones included, with no NaN.
+
 The D256 chunk moved from 2048 to 512 keys (the D64 / D128 chunk), which changes D256 rows' bits once. With it, the BI
 suite with `test_sdpa_fwd_decode_d256_sm100.py` and `test_sdpa_fwd_decode_live_columns_sm100.py` passed on a B300 SXM6
 AC (driver 620.70.10, cuDNN 9.24.0): **149 passed, 75 skipped**, including the FP64 reference bounds and decode ==
