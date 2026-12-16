@@ -2196,7 +2196,15 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         return "KV_CHUNK_SPLIT (an absolute KV chunk split) is a placement of the batch-invariant rows; this engine has no such form"
     if knobs is not None and knobs.kv_chunk_split and knobs.split_kv is None:
         # The launch checks below must see the split count lower() launches: the graph's absolute chunk count.
-        for owner in (_sm90_bi_owner, _sm100_bi_owner, _sm100_bi_swap_owner, _sm107_bi_owner, _sm107_bi_swap_owner):
+        for owner in (
+            _sm90_bi_owner,
+            _sm100_bi_owner,
+            _sm100_bi_quad_owner,
+            _sm100_bi_swap_owner,
+            _sm107_bi_owner,
+            _sm107_bi_quad_owner,
+            _sm107_bi_swap_owner,
+        ):
             if capabilities.implementation == owner.NAME and owner.split_domain(facts):
                 knobs = replace(knobs, split_kv=owner.chunk_count(facts))
     if knobs is not None and knobs.cluster_reduce and True not in capabilities.cluster_reduces:
