@@ -11,9 +11,10 @@
 #   Copyright 2023-2026 FlashInfer community (https://flashinfer.ai/)
 
 """The FP8 split-K projection for decode rows: ``out[t, n] = bf16(scale * sum_k activation[t, k] * weight[n, k])`` for a weight
-``[N, K]`` and an activation ``[rows, K]`` of E4M3 values, one fp32 ``scale`` and a bf16 ``out`` ``[rows, N]``, ``rows`` 1 .. 32; fp32
-accumulation on the tcgen05 FP8 MMA.  Config and knobs in ``fp8_projection_decode_config.py``, the host entry in
-``projection_decode/fp8_projection_decode.py``.
+``[N, K]`` and an activation ``[rows, K]`` of E4M3 values, one fp32 ``scale`` and a bf16 ``out`` ``[rows, N]``; fp32 accumulation on
+the tcgen05 FP8 MMA.  ``rows`` 1 .. 32 is ONE token tile, with a rendering per row count; more rows, up to the config's ``MAX_ROWS``,
+are a GRID OF 32-ROW TOKEN TILES in the same launch, served by one rendering whose row count is a launch argument (TOKEN GRID below).
+Config and knobs in ``fp8_projection_decode_config.py``, the host entry in ``projection_decode/fp8_projection_decode.py``.
 
 TWO SCALE FORMS (``Cfg.SCALE_FORM``, a numerics attribute; one rendering holds one of them).  ``per_tensor``: ``scale`` is ONE fp32
 element.  ``per_channel_row``: ``scale[t, n] = fp32(weight_scale[n] * activation_scale[t])`` from two fp32 vectors, ``weight_scale``
@@ -24,8 +25,9 @@ per-tensor rendering is the kernel it was before the second form existed.
 DERIVED from FlashInfer's cluster split-K dense GEMM (the file header names the source and its licence).  Changes: (1) E4M3 operands,
 carried across the launch as bytes and recast in the host function, on the FP8 MMA (the source: bf16 / fp16); (2) the epilogue multiplies
 the fp32 sum by one fp32 scalar and casts to bf16 once (the source: an optional bias add and the cast); the bias operand, its barrier and
-its load are gone; (3) static shapes: ``N``, ``K`` and the output rows are trace-time constants, the activation rows stay symbolic so
-that a one-row activation keeps a 2-D tensor map (the source: fully dynamic layouts); (4) the launch reserves the shared memory the
+its load are gone; (3) static shapes: ``N``, ``K`` and -- in a one-tile rendering -- the output rows are trace-time constants, the
+activation rows stay symbolic so that a one-row activation keeps a 2-D tensor map (the source: fully dynamic layouts; the token-grid
+rendering keeps the source's symbolic output rows); (4) the launch reserves the shared memory the
 configuration uses (the source: the whole per-CTA capacity); (5) the tensor-memory allocation is the configuration's ``TMEM_COLS`` (the
 source: 256 columns), so that every CTA the launcher places on an SM also gets its columns; (6) a control arm in which the weight loader
 waits for the predecessor too (``PREWAIT_WEIGHTS`` off; the source never waits on the weight loader); (7) the dependent-launch wait and
@@ -37,9 +39,19 @@ the source's own configuration validation and autotune list, its batched views, 
 
 COORDINATES.  Kernel M = the weight rows ``N`` (``MMA_M`` 64 or 128 per CTA), kernel N = the token rows (one token tile of 8 / 16 / 32
 per CTA; rows past ``rows`` are outside the activation's tensor map and load as zeros), kernel K = ``K`` in 128-element K tiles.  Grid
-``(N / MMA_M, SPLIT_K, 1)`` with clusters ``(1, SPLIT_K, 1)``: the CTAs of a cluster are the K slices of one weight-row tile, rank ``r``
-walks the K tiles ``r T .. (r + 1) T - 1`` with ``T = K / 128 / SPLIT_K``.  256 threads: warp 0 streams the weight K tiles, warp 1 the
-activation K tiles, warp 2 issues the MMAs, warp 3 idles, warps 4-7 are the epilogue.
+``(N / MMA_M, SPLIT_K x token tiles, 1)`` with clusters ``(1, SPLIT_K, 1)``: the CTAs of a cluster are the K slices of one weight-row
+tile of one token tile, rank ``r`` walks the K tiles ``r T .. (r + 1) T - 1`` with ``T = K / 128 / SPLIT_K``.  256 threads: warp 0
+streams the weight K tiles, warp 1 the activation K tiles, warp 2 issues the MMAs, warp 3 idles, warps 4-7 are the epilogue.
+
+TOKEN GRID.  The token-tile index of a CTA is ``block y / SPLIT_K`` (inherited from the source, which tiles both output axes): its
+activation box, its output tile and, in the per-channel-row form, its scale coordinates are those of rows ``32 i .. 32 i + 31``.  A
+one-tile rendering always launches token tile 0 alone.  The token-grid rendering (``Cfg.TOKEN_GRID``) declares the output's row extent
+and the ``activation_scale`` extent symbolic, so ``ceil(rows / 32)`` token tiles are launched for the ``rows`` of the call and the
+output store is predicated on the run-time row bound: the last tile of a row count that is not a multiple of 32 loads zeros past the
+activation and stores nothing past the output.  Token tiles share NO state: a cluster is one token tile, every barrier, ring, mailbox
+and tensor-memory column belongs to one CTA or one cluster, and the only cross-CTA writes are the mailbox stores inside a cluster.
+The barrier table and the buffer table below therefore hold per CTA exactly as written, for any number of token tiles; what a token
+grid changes is that the launch always takes more than one wave, hence the late tensor-memory release (TENSOR MEMORY).
 
 THE FIXED ACCUMULATION ORDER (what the bytes are a function of).  Per output element ``(t, n)``:
 
@@ -56,9 +68,10 @@ THE FIXED ACCUMULATION ORDER (what the bytes are a function of).  Per output ele
 ``SPLIT_K`` sets the number of slice sums and adds: a numerics attribute.  ``MMA_M``, ``STAGES``, ``TMEM_COLS``, the token tile,
 ``PREWAIT_WEIGHTS``, ``PDL`` and ``PDL_RELEASE`` move no addition.  Why a row's bytes do not depend on the other rows: a token occupies
 one column of the accumulator tile, the MMA computes a column from that column of the activation operand alone, the rows past ``rows`` are
-zeros that are never stored, and the grid, the K partition and every reduction depend on the geometry and ``SPLIT_K`` only.  That the
-tensor core rounds a column's contraction the same in every column and for every token-tile width is a PREMISE; the batch-invariance
-tests (a row alone against the same row among 2 .. 32, across the three token tiles) are its tripwire.
+zeros that are never stored, and the K partition and every reduction depend on the geometry and ``SPLIT_K`` only (a token grid adds
+CTAs, each of which computes its own 32 rows the way a 32-row call does).  That the tensor core rounds a column's contraction the same
+in every column and for every token-tile width is a PREMISE; the batch-invariance tests (a row alone against the same row among
+2 .. 32, across the three token tiles, and the rows of a token grid against the same rows in one-tile calls) are its tripwire.
 
 BARRIER TABLE (all ``cta_group::1``; ``SUM(issuing lanes) == init`` on every path):
 
@@ -127,7 +140,9 @@ declines a form whose shared-memory co-residency times ``TMEM_COLS`` exceeds the
 pick of the one-wave classes) the epilogue releases the columns right after ``tcgen05.ld`` + ``tcgen05.wait``, so the deallocation
 overlaps rank 0's wait for its peers while the loaded registers are still unread; ``HOLD_TMEM`` (the pick of every other class, whose
 grids can take more than one wave, so that the freed columns can go to another CTA of the same launch) releases them only after the
-last use of those registers, at the price of a deallocation that starts after the output store.  The per-channel-row form ships that
+last use of those registers, at the price of a deallocation that starts after the output store.  The token-grid rendering of EVERY
+class ships the late order only (the config declines the early one there, by name): its grid is ``token tiles`` times the one-tile
+grid and always takes more than one wave.  The per-channel-row form ships that
 late order ONLY (the config declines ``HOLD_TMEM`` off there, by name): released by each epilogue thread's phase-1 arrive, the last
 instruction of the role; the last consumption of the loaded registers is in front of it on every rank -- the remote stores on ranks
 >= 1; the mailbox adds, the two scale loads and multiplies, the cast and the output store on rank 0 -- so the anchor is a store of a
@@ -252,7 +267,8 @@ def _store_shared_remote_v4(
 
 
 class Fp8ProjectionDecodeKernel:
-    """One rendering of the kernel for a ``Cfg`` (its geometry, split, row count and form are trace-time constants).  A ``Cfg`` the
+    """One rendering of the kernel for a ``Cfg`` (its geometry, split and form are trace-time constants; so is its row count, except in
+    the token-grid rendering, where the count is a launch argument).  A ``Cfg`` the
     config's validator declines is declined here by the same name, before anything is traced: no caller of :func:`compile_kernel`
     renders a form the host entry does not serve (the early tensor-memory release or the 128-row weight tile at a split above one in
     the per-channel-row scale form among them)."""
@@ -323,7 +339,8 @@ class Fp8ProjectionDecodeKernel:
             if cutlass.const_expr(self.per_channel_row)
             else self.frost_fp8_projection_decode(a, b, c, alpha)
         )
-        # Grid y is the K slice (the cluster rank) of the one token tile.
+        # Grid y is the K slice (the cluster rank) of each token tile: one tile in a one-tile rendering, whose output row extent is a
+        # trace-time constant of at most one tile; ceil(rows / token tile) tiles in the token-grid rendering, whose extent is run-time.
         kernel.launch(
             grid=(
                 cute.ceil_div(c.layout.shape[0], self.cta_m),
@@ -716,10 +733,14 @@ def launch(
 def compile_kernel(cfg: Cfg):
     """Trace-compile one rendering (no operands: storage-free declarations).  The caller pins the CUDA device and ran the DSL gate.
     The three scale slots are declared per the rendering's scale form -- the one fp32 element, or the ``[N]`` and ``[rows]`` vectors
-    -- and are ``None`` where the form has no such operand (:func:`launch_args` hands the same slots at launch)."""
+    -- and are ``None`` where the form has no such operand (:func:`launch_args` hands the same slots at launch).  A one-tile rendering
+    declares its row count (the output's and the ``activation_scale``'s extent); the token-grid rendering declares both symbolic
+    (:func:`token_grid_launch_args` hands them at launch)."""
     fake = cute.runtime.make_fake_compact_tensor
     kernel = Fp8ProjectionDecodeKernel(cfg)
     per_channel_row = kernel.per_channel_row
+    rows = cute.sym_int32() if cfg.TOKEN_GRID else cfg.ROWS
+    scale_rows = cute.sym_int32() if cfg.TOKEN_GRID else cfg.ROWS
     # Keep the singleton row axis in the activation tensor map: a static one-row
     # activation folds into a 1-D tensor map although the shared-memory box is 2-D.
     return cute_ext.compile(
@@ -727,23 +748,41 @@ def compile_kernel(cfg: Cfg):
         kernel,
         fake(cutlass.Uint8, (cfg.N, cfg.K), stride_order=(1, 0), assumed_align=OPERAND_ALIGN_BYTES),
         fake(cutlass.Uint8, (cute.sym_int32(), cfg.K), stride_order=(1, 0), assumed_align=OPERAND_ALIGN_BYTES),
-        fake(cutlass.BFloat16, (cfg.ROWS, cfg.N), stride_order=(1, 0), assumed_align=OPERAND_ALIGN_BYTES),
+        fake(cutlass.BFloat16, (rows, cfg.N), stride_order=(1, 0), assumed_align=OPERAND_ALIGN_BYTES),
         None if per_channel_row else fake(cutlass.Float32, (1,), assumed_align=SCALE_ALIGN_BYTES),
         fake(cutlass.Float32, (cfg.N,), assumed_align=SCALE_ALIGN_BYTES) if per_channel_row else None,
-        fake(cutlass.Float32, (cfg.ROWS,), assumed_align=SCALE_ALIGN_BYTES) if per_channel_row else None,
+        fake(cutlass.Float32, (scale_rows,), assumed_align=SCALE_ALIGN_BYTES) if per_channel_row else None,
         make_fake_stream(),
     )
 
 
 def launch_args(weight_u8, activation_u8, out, scale, weight_scale, activation_scale):
-    """The DSL views of one launch's operands (byte views of the two E4M3 tensors, ``out``, then the three scale slots: the one-element
-    ``scale`` of the per-tensor form, the ``[N]`` ``weight_scale`` and the ``[rows]`` ``activation_scale`` of the per-channel-row form):
-    host objects only, no device work.  A slot the rendering's form does not have is passed as ``None`` and stays ``None``.  The
-    activation's row extent is the compiled entry's one symbolic dimension."""
+    """The DSL views of one launch's operands for a ONE-TILE rendering (byte views of the two E4M3 tensors, ``out``, then the three
+    scale slots: the one-element ``scale`` of the per-tensor form, the ``[N]`` ``weight_scale`` and the ``[rows]`` ``activation_scale``
+    of the per-channel-row form): host objects only, no device work.  A slot the rendering's form does not have is passed as ``None``
+    and stays ``None``.  The activation's row extent is the compiled entry's one symbolic dimension."""
     scales = (scale, weight_scale, activation_scale)
     return (
         from_dlpack(weight_u8.detach(), assumed_align=OPERAND_ALIGN_BYTES),
         from_dlpack(activation_u8.detach(), assumed_align=OPERAND_ALIGN_BYTES).mark_compact_shape_dynamic(mode=0, stride_order=(0, 1)),
         from_dlpack(out.detach(), assumed_align=OPERAND_ALIGN_BYTES),
         *(None if t is None else from_dlpack(t.detach(), assumed_align=SCALE_ALIGN_BYTES) for t in scales),
+    )
+
+
+def token_grid_launch_args(weight_u8, activation_u8, out, scale, weight_scale, activation_scale):
+    """:func:`launch_args` for the TOKEN-GRID rendering: the same views in the same slots, with the row extents of ``out`` and of
+    ``activation_scale`` handed as run-time values beside the activation's -- the three extents that rendering declares symbolic."""
+    weight_view, activation_view, out_view, scale_view, weight_scale_view, activation_scale_view = launch_args(
+        weight_u8, activation_u8, out, scale, weight_scale, activation_scale
+    )
+    if activation_scale_view is not None:
+        activation_scale_view = activation_scale_view.mark_compact_shape_dynamic(mode=0)
+    return (
+        weight_view,
+        activation_view,
+        out_view.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1)),
+        scale_view,
+        weight_scale_view,
+        activation_scale_view,
     )
