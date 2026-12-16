@@ -8559,6 +8559,63 @@ Known gaps, stated rather than tolerated:
 - These layouts have no golden records; their bits depend on the plan, and
   for D576 on the SM count.
 
+#### H96 and H128 single-launch forward on SM100 (2026-12-16)
+
+Tested `64541b0c2` on NVIDIA B200 (SM100, 148 SMs), driver 620.70.10
+(API 13050), PyTorch 2.14.0a0+b2c75dd062.nv26.09, CUDA 13.4, cuDNN 9.26,
+CuTe DSL 4.8.0 and TVM FFI 0.1.14. Run from `test/python` with the checkout
+on `PYTHONPATH`.
+
+```sh
+export CUDNN_TEST_NO_ISOLATION=1 CUBLAS_WORKSPACE_CONFIG=:4096:8 OMP_NUM_THREADS=4
+dsa=deepseek_sparse_attention/cutedsl
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  python -m pytest "$dsa/test_DSA_determinism.py" -m L0 -v -rs --disable-warnings
+python -m pytest "$dsa/test_DSA_sparse_attention_forward.py" "$dsa/test_DSA_sparse_attention_backward.py" \
+  -m 'L0 or L1' -k 'd576_refill or h96_index_refill or singleton_output' -v -rs --disable-warnings
+```
+
+The strict L0 run collected 123 cases. **118 passed, 5 skipped, 0 failed**
+in 199.61 s. All 45 deterministic dKV layout cases passed. All eight FP16
+and BF16 prefix cases passed replay, numerical reference and batch checks
+for H96 and H128 at D512 and D576. The five existing backward skips cover
+H128 D512 BF16 batch invariance and the H64 Q129/Q257 and H128 Q74/Q75
+query boundaries.
+
+The four BF16 goldens for runtime `dc394e91a3a77a98` passed replay and
+independent reference checks before recording in a separate directory.
+All input and output hashes match the B300 records for H64 D512 forward
+and backward (`7a727a3958771fbc`) and H96 D512 and H128 D576 forward
+(`0372e77c1e6eeedd`). The strict run verified all four records.
+
+The second run passed all six cases in 23.80 s. H64, H96 and H128 each
+accepted single-query outputs in both cache orders. H96 and H128 D576
+forward and the H96 D576 backward index refill each had zero differences
+across 3,000 warm and 3,000 poisoned launches. The backward case also
+matched the exact gradient reference. The two-CTA control reproduced
+200/200 times.
+
+A separate diagnostic used the suite's `sequences`, `pack`, `run` and
+`piece` helpers to check all outputs on the five skipped shapes and H96
+D576 at Top-K 64. For each shape, four fixed-layout replays agreed. The
+first 17 queries ran alone and with the remaining queries, in both orders
+and duplicated, with only the target's upstream gradient active. All
+forward and dQ bytes agreed. The largest differing byte counts for that
+target across the three packings were as follows.
+
+| Shape | Total queries | dKV | dSink |
+| --- | ---: | ---: | ---: |
+| H96 D576 BF16 | 20 | 2 | 0 |
+| H96 D576 FP16 | 20 | 21 | 0 |
+| H128 D512 BF16 | 20 | 8 | 87 |
+| H128 D512 BF16 | 74 | 8 | 87 |
+| H128 D512 BF16 | 75 | 9 | 0 |
+| H64 D512 BF16 | 129 | 2 | 0 |
+| H64 D512 BF16 | 257 | 0 | 0 |
+
+The single Q257 observation leaves its existing skip in place. The
+backward guarantee remains repeatability for a fixed batch layout.
+
 #### H96 and H128 single-launch forward on SM103 (2026-12-16)
 
 Source based on `0b13307c0`, B300 SXM6 AC (148 SMs), driver 620.70.10,
