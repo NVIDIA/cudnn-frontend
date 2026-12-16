@@ -4,13 +4,15 @@ These experimental `cudnn.ops` entry points accept PyTorch tensors and execute r
 
 For fixed sequence inputs and initial state, every BF16 output row `[B, T, HV, 128]` and every FP32 boundary state `[slots, HV, 128, 128]` at a multiple of 16 tokens matches a single-sequence BT = 16 chunked prefill bit for bit, independent of batch size, neighbor sequences, batch order, or state-pool slot index.
 
+The three forward functions require `batch_invariant=True`: `cudnn.linear_attention.kimi_delta_attention` serves the other Kimi Delta Attention paths.
+
 | `cudnn.ops` function | Purpose |
 | --- | --- |
-| `batch_invariant_recurrent_kda_forward` | Stateful pool prefill / decode / speculative verify (`initial_state` updated in place), or stateless whole-sequence forward (`initial_state=None`, optional `checkpoint_every_n_tokens=16`) |
-| `batch_invariant_recurrent_kda_extend_forward` | Append `T` tokens `[N, T, HV, 128]` to each slot's open chunk (single launch when `T < 32`) |
-| `batch_invariant_recurrent_kda_verify_forward` | Multi-token speculative verify of `[N, T, HV, 128]` (`1 <= T <= 16`) with rollback record |
-| `accept_batch_invariant_recurrent_kda_tokens` | Settle pending speculative verify on each slot keeping `num_accepted_tokens[i]` rows |
-| `reset_batch_invariant_recurrent_kda_state` | Reset recycled slots to chunk boundaries (required after a request shorter than 16 tokens when the initial state shares the same leading 8 FP32 values per head) |
+| `kimi_delta_attention_forward` | Stateful pool prefill / decode / speculative verify (`initial_state` updated in place), or stateless whole-sequence forward (`initial_state=None`, optional `checkpoint_every_n_tokens=16`) |
+| `kimi_delta_attention_extend_forward` | Append `T` tokens `[N, T, HV, 128]` to each slot's open chunk (single launch when `T < 32`) |
+| `kimi_delta_attention_verify_forward` | Multi-token speculative verify of `[N, T, HV, 128]` (`1 <= T <= 16`) with rollback record |
+| `kimi_delta_attention_accept_tokens` | Settle pending speculative verify on each slot keeping `num_accepted_tokens[i]` rows |
+| `kimi_delta_attention_reset_state` | Reset recycled slots to chunk boundaries (required after a request shorter than 16 tokens when the initial state shares the same leading 8 FP32 values per head) |
 
 ## Fused numerical contract
 
@@ -39,8 +41,9 @@ beta = torch.randn(1, 21, H, device="cuda", dtype=torch.bfloat16)
 slots = torch.tensor([2], device="cuda", dtype=torch.int32)
 cu = torch.tensor([0, 21], device="cuda", dtype=torch.int64)
 
-prefill_out, _ = cudnn.ops.batch_invariant_recurrent_kda_forward(
+prefill_out, _ = cudnn.ops.kimi_delta_attention_forward(
     q, k, v, g, beta,
+    batch_invariant=True,
     A_log=A_log,
     dt_bias=dt_bias,
     lower_bound=-5.0,
@@ -51,8 +54,9 @@ prefill_out, _ = cudnn.ops.batch_invariant_recurrent_kda_forward(
 )
 
 # Single-token decode step (CUDA-graph capturable after one eager warmup call)
-step_out, _ = cudnn.ops.batch_invariant_recurrent_kda_forward(
+step_out, _ = cudnn.ops.kimi_delta_attention_forward(
     q[:, :1], k[:, :1], v[:, :1], g[:, :1], beta[:, :1],
+    batch_invariant=True,
     A_log=A_log,
     dt_bias=dt_bias,
     lower_bound=-5.0,
