@@ -4517,6 +4517,7 @@ def _sm107_bi_lookahead_spec():
         pack_gqa_d_shapes=sm100.pack_gqa_d_shapes,
         pack_gqa_partial_d_shapes=sm100.pack_gqa_partial_d_shapes,
         thd_pack_gqa_d_shapes=sm100.thd_pack_gqa_d_shapes,
+        attn_scale_prefolded_d_shapes=sm100.attn_scale_prefolded_d_shapes,  # the SM100 body does not wire a pre-folded scale
         split_kv_supported=False,
         split_d_shapes=frozenset(),
         cgas=sm100.cgas,

@@ -3295,8 +3295,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             # Partial PackGQA (the largest divisor of the group that divides the
             # tile) is wired in SM100 d128 / d256 half and the qualified Rubin
             # native and paged D128 routes. Other legs retain whole-group admission.
+            # The SM107 batch-invariant class runs the SM100 bodies.
             _partial = (
-                (not self._fp8 and self._device_cc != (10, 7) and self.flavor in _SM100_PARTIAL_PACK_GQA_FLAVORS)
+                (not self._fp8 and (self._device_cc != (10, 7) or self.batch_invariant) and self.flavor in _SM100_PARTIAL_PACK_GQA_FLAVORS)
                 or self._rubin_native_d512_leg()
                 or self._rubin_native_small_half_dense_paged_leg()
                 or self._rubin_native_d192_multi_q_leg()
