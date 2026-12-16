@@ -1320,6 +1320,34 @@ def test_a_call_of_a_token_grid_hands_the_row_extents_at_launch(monkeypatch):
         assert args[6].data_ptr() == host["activation_scale"].data_ptr() and args[6].tolist() == [float(t) for t in range(rows)]
 
 
+def test_the_launch_views_of_both_renderings_are_six_slots():
+    """Host-only, the kernel module's own view functions over CPU tensors (nothing is compiled or launched; skipped where the DSL
+    gate declines).  ``launch_args`` (the one-tile renderings) and ``token_grid_launch_args`` (the token grid) each return SIX
+    slots in the order of their parameters: the views of the weight, the activation and ``out``, then the three scale slots --
+    a view where the scale form has the operand, ``None`` where it has not.  Every view keeps its operand's shape."""
+    msg = entry.dsl_error()
+    if msg is not None:
+        pytest.skip(msg)
+    from cudnn.gemm.frost.projection_decode.kernel import fp8_projection_decode_e4m3 as kernel
+
+    rows, out_features, in_features = 40, 128, 256  # the views read no geometry: small stand-in operands
+    operands = (
+        torch.zeros(out_features, in_features, dtype=torch.uint8),
+        torch.zeros(rows, in_features, dtype=torch.uint8),
+        torch.zeros(rows, out_features, dtype=torch.bfloat16),
+    )
+    per_tensor = (torch.ones(1), None, None)
+    per_channel_row_scales = (None, torch.ones(out_features), torch.ones(rows))
+    for scales in (per_tensor, per_channel_row_scales):
+        for views in (kernel.launch_args, kernel.token_grid_launch_args):
+            slots = views(*operands, *scales)
+            assert isinstance(slots, tuple) and len(slots) == 6, (views.__name__, len(slots))
+            assert all(slot is not None for slot in slots[:3]), views.__name__
+            assert [slot is None for slot in slots[3:]] == [scale is None for scale in scales], views.__name__
+            given = (*operands, *scales)
+            assert [tuple(slot.shape) for slot in slots if slot is not None] == [tuple(t.shape) for t in given if t is not None], views.__name__
+
+
 @pytest.mark.parametrize("numerics", (C_IN4, C_34K4R), ids=cid)
 def test_an_unserved_cuda_part_declines_at_construction_by_name(monkeypatch, numerics):
     for cc in ((12, 0), (9, 0), (8, 0)):

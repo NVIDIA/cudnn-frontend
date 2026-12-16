@@ -773,9 +773,11 @@ def launch_args(weight_u8, activation_u8, out, scale, weight_scale, activation_s
 def token_grid_launch_args(weight_u8, activation_u8, out, scale, weight_scale, activation_scale):
     """:func:`launch_args` for the TOKEN-GRID rendering: the same views in the same slots, with the row extents of ``out`` and of
     ``activation_scale`` handed as run-time values beside the activation's -- the three extents that rendering declares symbolic."""
-    weight_view, activation_view, out_view, scale_view, weight_scale_view, activation_scale_view = launch_args(
-        weight_u8, activation_u8, out, scale, weight_scale, activation_scale
-    )
+    # Six slots, in the order of the parameters: the three operand views, then the three scale slots (``None`` where the form has no
+    # such operand).  Each half is named by its own statement, so the count of either is checked where it is read.
+    views = launch_args(weight_u8, activation_u8, out, scale, weight_scale, activation_scale)
+    weight_view, activation_view, out_view = views[:3]
+    scale_view, weight_scale_view, activation_scale_view = views[3:]
     if activation_scale_view is not None:
         activation_scale_view = activation_scale_view.mark_compact_shape_dynamic(mode=0)
     return (
