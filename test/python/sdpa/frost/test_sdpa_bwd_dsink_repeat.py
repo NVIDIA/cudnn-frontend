@@ -138,7 +138,7 @@ def test_frost_dsink_repeats_and_matches_fp64(kind, d):
     try:
         g, p, vp = case.graph()
     except cudnn.cudnnGraphNotSupportedError:
-        pytest.skip(f"no deterministic sink backward plan on SM{_SM} for {kind} D{d}")
+        pytest.skip(f"no deterministic sink backward plan on SM{_SM} for {kind} D{d}" + (" (GitHub #3659)" if kind == "thd" and _SM // 10 == 12 else ""))
     plans = []
     for i in range(len(g.plans)):
         if not is_python_engine(g.plans[i].engine_id):
