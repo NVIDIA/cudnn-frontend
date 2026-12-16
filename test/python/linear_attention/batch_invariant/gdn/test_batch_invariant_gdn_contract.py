@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import warnings
+import weakref
 
 import pytest
 import torch
@@ -878,8 +879,10 @@ def test_side_stream_pool_allocation_is_ordered_by_init_order(gdn_device, settle
         cudnn.ops.batch_invariant_gated_delta_net_forward(*tok_dec, initial_state=transient_pool, state_indices=slot0, output=out_b)
         done_b.record(stream_b)
     transient_pool.record_stream(stream_b)
+    side_state = weakref.ref(gdn_pool.get_pool(transient_pool, HQ))
     del transient_pool
-    gc.collect()
+    # Released by refcount, inside the delay; a full gc.collect() in a long-lived worker can outlast it.
+    assert side_state() is None, "the GdnPool outlived its public pool"
     assert not done_b.query(), "sleep on stream_b was too short to test pending cross-stream lifetime"
 
     # Allocate and fill matching-size buffers on stream_a while stream_b is still pending: without record_stream on
