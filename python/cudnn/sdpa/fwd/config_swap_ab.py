@@ -140,9 +140,9 @@ def _validate_cfg_d256_decode(cfg: CfgD256Decode, q_tiles: Tuple[int, ...] = _D2
         (
             not cfg.PAGED_KV
             or (cfg.PAGE_SIZE >= 8 and cfg.PAGE_SIZE % 8 == 0 and (128 % cfg.PAGE_SIZE == 0 or cfg.PAGE_SIZE % 128 == 0))
-            or (cfg.PAGE_SIZE in BI_GATHER_PAGES and getattr(cfg, "GATHER_WARPS", 0) > 0),
+            or (cfg.PAGE_SIZE in BI_GATHER_PAGES and (getattr(cfg, "GATHER_WARPS", 0) > 0 or getattr(cfg, "DTYPE_KV", -1) in (DTYPE_E4M3, DTYPE_E5M2))),
             "d256 decode: page_size must be a positive multiple of 8 that divides the 128-row tile or is a multiple of it "
-            "(pages of 1 / 2 / 4 keys: the gather body only)",
+            "(pages of 1 / 2 / 4 keys: the gather body, or FP8 K/V copied by the TMA warp)",
         ),
         (
             getattr(cfg, "GATHER_WARPS", 0) == 0 or (cfg.PAGED_KV and cfg.PAGE_SIZE in BI_GATHER_PAGES),
@@ -165,7 +165,7 @@ def _validate_cfg_d256_decode(cfg: CfgD256Decode, q_tiles: Tuple[int, ...] = _D2
                 and getattr(cfg, "GATHER_WARPS", 0) == 0
                 and not getattr(cfg, "KEY_MASK", 0)
             ),
-            "d256 decode: FP8 K/V is the batch-invariant D256 tile with its converter warps and half-tile raw slots, no gather or key mask",
+            "d256 decode: FP8 K/V is the batch-invariant D256 tile with its converter warps and half-tile raw slots, no gather warps or key mask",
         ),
     )
     for ok, msg in checks:
@@ -188,7 +188,8 @@ def _bi_fields(params: TemplateParams, head_dim: int) -> dict:
 
     if head_dim not in (128, 256) or params.decode_q_tile != 16 or not params.paged_kv or getattr(params, "decode_live_columns", 0) not in (8, 16):
         raise ValueError("swap-AB batch-invariant: the D128 envelope or D256, 16-row tile, 8 or 16 live columns over paged K/V")
-    gather = _BI_GATHER_WARPS if int(params.page_size) in BI_GATHER_PAGES else 0
+    # FP8 K/V's small pages are copied by the TMA warp into the raw slots (kernel RAW_GATHER), not by gather warps.
+    gather = _BI_GATHER_WARPS if int(params.page_size) in BI_GATHER_PAGES and not fp8 else 0
     # The persistent walk (KV_CHUNK_SPLIT=2): a split launch, one token unit (decode / MTP), no window, no gather body, no
     # key mask; batch_invariant.mismatch admits only that.
     ctas = int(getattr(params, "decode_bi_persist_ctas", 0))
@@ -197,8 +198,8 @@ def _bi_fields(params: TemplateParams, head_dim: int) -> dict:
     persist = ctas > 0
     fp8_fields = {}
     if fp8:
-        if head_dim != 256 or gather or params.key_mask:
-            raise ValueError("swap-AB batch-invariant: FP8 K/V at D256 over TMA pages (8 keys or more), without key mask")
+        if head_dim != 256 or params.key_mask:
+            raise ValueError("swap-AB batch-invariant: FP8 K/V at D256, without key mask")
         fp8_fields = dict(
             DTYPE_KV=int(params.dtype_kv),
             O_SCALE=int(params.o_scale),

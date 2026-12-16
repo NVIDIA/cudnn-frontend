@@ -1772,12 +1772,14 @@ def test_nvfp4_kv_scale_slabs_under_warm_stress():
 @pytest.mark.L0
 @pytest.mark.gpu_exclusive
 @pytest.mark.xdist_group(name="gpu_exclusive")
+@pytest.mark.parametrize("page", [64, 2])
 @pytest.mark.parametrize("walk", ["fused", "persistent"])
-def test_fp8_kv_swap_raw_slots_under_warm_stress(walk):
+def test_fp8_kv_swap_raw_slots_under_warm_stress(walk, page):
     """FP8 K/V on the swap-AB decode placement: its converter warps hand each raw slot back to the TMA warp's refill right
-    after widening it (AGENTS.md Rule 11). A paged decode over many units stores the same O and Stats bytes across warm
-    launches and behind a shared-memory poison, on the fused plan and on the persistent walk (whose raw ring runs across
-    segments); the reference is the half rows over the widened K/V on the plan of the same knobs."""
+    after widening it (AGENTS.md Rule 11): a TMA refill at page 64, a cp.async refill at page 2. A paged decode over many
+    units stores the same O and Stats bytes across warm launches and behind a shared-memory poison, on the fused plan and
+    on the persistent walk (whose raw ring runs across segments); the reference is the half rows over the widened K/V on
+    the plan of the same knobs."""
     import warm_stress
     from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab.batch_invariant import PERSIST_CTAS_PER_SM
 
@@ -1787,7 +1789,7 @@ def test_fp8_kv_swap_raw_slots_under_warm_stress(walk):
     sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
     reqs = _problem(dtype, d, lengths=(700,) * sms, kv_dtype=torch.float8_e4m3fn)
     decode = [(r, 699, 700) for r in range(len(reqs))]
-    run = _dense(reqs, decode, d, dtype, page=64)
+    run = _dense(reqs, decode, d, dtype, page=page)
     split = 0 if walk == "fused" else 2
     plan = next(
         (
@@ -1816,7 +1818,7 @@ def test_fp8_kv_swap_raw_slots_under_warm_stress(walk):
     # walk's a fixed grid of PERSIST_CTAS_PER_SM CTAs per SM.
     refills = sum(4 * groups * -(-q.shape[0] // 128) for q, _, _ in reqs)
     case = warm_stress.StressCase(
-        name=f"BI FP8 K/V swap-AB raw slots (D256 paged decode, {walk})",
+        name=f"BI FP8 K/V swap-AB raw slots (D256 paged decode, page {page}, {walk})",
         launch=lambda: run.g.execute(run.vp, run.ws),
         outputs={"o": run.out["o"], "stats": run.out["stats"]},
         thread_blocks=groups * len(reqs) if walk == "fused" else PERSIST_CTAS_PER_SM * sms,
@@ -1828,20 +1830,51 @@ def test_fp8_kv_swap_raw_slots_under_warm_stress(walk):
 
 @pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103) or 256 not in FP8_KV_DIMS, reason="the swap-AB placement takes FP8 K/V at D256 on SM100 / SM103")
-@pytest.mark.parametrize("form", ["key_mask", "page2"])
-def test_fp8_kv_swap_declines_key_mask_and_gathered_pages(form):
-    """FP8 K/V decode the swap-AB converters cannot serve declines with the placement's reason instead of reading FP8
-    bytes as half: a key_mask (its plans bind without the descales) and pages below 8 keys (the gather stage copies half
-    rows). The lookahead pair declines both too, so the graph has no plan."""
+def test_fp8_kv_swap_declines_key_mask():
+    """FP8 K/V decode with a key_mask declines with the swap-AB placement's reason instead of reading FP8 bytes as half
+    (its key_mask plans bind without the descales). The lookahead pair declines it too, so the graph has no plan."""
     dtype, d = torch.bfloat16, 256
     reqs = _problem(dtype, d, lengths=(600, 130), kv_dtype=torch.float8_e4m3fn)
     decode = [(0, 599, 600), (1, 129, 130)]
-    if form == "key_mask":
-        kw, token = dict(page=64, key_mask=_causal_key_mask), "key_mask on the batch-invariant swap-AB placement"
-    else:
-        kw, token = dict(page=2), "pages below 8 keys are gathered for FP16 / BF16 K/V only"
-    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match=token):
-        _dense(reqs, decode, d, dtype, **kw)
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="key_mask on the batch-invariant swap-AB placement"):
+        _dense(reqs, decode, d, dtype, page=64, key_mask=_causal_key_mask)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103) or 256 not in FP8_KV_DIMS, reason="the swap-AB placement takes FP8 K/V at D256 on SM100 / SM103")
+@pytest.mark.parametrize("page", [1, 2, 4])
+def test_fp8_kv_d256_small_pages_keep_the_page16_rows(page):
+    """Per-tensor FP8 K/V at D256 over pools of 1, 2 and 4 keys per page (the swap-AB TMA warp copies each raw half slot
+    with cp.async) store the bytes the same rows store at page 16, with descales, under every offered plan (fused, one
+    chunk per CTA and the persistent walk) and CUDA graph replay, for decode and multi-token decode."""
+    dtype, d = torch.bfloat16, 256
+    reqs = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=torch.float8_e4m3fn)
+    n = reqs[0][0].shape[0]
+    steps = {
+        "decode": [(0, p, p + 1) for p in (0, 511, 512, n - 1)] + [(1, 516, 517), (3, 0, 1)],
+        "multi-token decode": [(0, n - 4, n), (1, 513, 517), (2, 60, 64)],
+    }
+    splits = set()
+    for phase, segments in steps.items():
+        reference = _dense(reqs, segments, d, dtype, page=16, descale=_DESCALE).launch()
+        small = _dense(reqs, segments, d, dtype, page=page, descale=_DESCALE)
+        assert small.plans, f"{phase}: no plan at page {page}"
+        for plan in small.plans:
+            name = small.g.get_plan_name_at_index(plan)
+            assert name.startswith(SWAP), name
+            splits.add(small.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0))
+            _assert_rows_equal(reference, small.launch(plan), f"{phase}, page {page}, plan {name}")
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            small.launch()
+            cuda_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(cuda_graph, stream=stream):
+                small.g.execute(small.vp, small.ws)
+        small.out["o"].fill_(float("nan"))
+        cuda_graph.replay()
+        torch.cuda.synchronize()
+        _assert_rows_equal(reference, small.rows(), f"{phase}, page {page}, CUDA graph replay")
+    assert splits == {0, 1, 2}, splits
 
 
 @pytest.mark.L0

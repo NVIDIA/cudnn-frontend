@@ -36,10 +36,16 @@ def chunk_count(facts) -> int:
 PERSIST_CTAS_PER_SM = 4
 
 
+def gather_warps(facts) -> bool:
+    """Whether gather warps copy this graph's K / V pages (pages below 8 keys, FP16 / BF16 K/V). FP8 K/V's small pages are
+    copied by the TMA warp into its raw slots, so every walk keeps its form."""
+    return _class.warp_gathered(facts) and facts.kv_dtype not in (data_type.FP8_E4M3, data_type.FP8_E5M2)
+
+
 def persistent_domain(facts) -> bool:
     """Whether the persistent live-chunk walk (KV_CHUNK_SPLIT=2) serves the graph: a split launch (at least two chunks),
     a fixed grid from the SM count, and an in-kernel walk with no window, key-mask or warp-gathered page form."""
-    return bool(facts.device_sm_count) and chunk_count(facts) > 1 and facts.window_left is None and not facts.has_key_mask and not _class.warp_gathered(facts)
+    return bool(facts.device_sm_count) and chunk_count(facts) > 1 and facts.window_left is None and not facts.has_key_mask and not gather_warps(facts)
 
 
 def reachable_chunks(facts) -> int:
@@ -75,12 +81,9 @@ def mismatch(facts, knobs):
     if facts.thd or not facts.has_paged_kv:
         return "the batch-invariant swap-AB placement serves dense queries over paged K/V"
     if facts.kv_dtype in (data_type.FP8_E4M3, data_type.FP8_E5M2):
-        # FP8 K/V's converter warps widen the TMA-loaded raw tiles; the gather stage copies half rows and the key_mask
-        # plans bind without the descales.
+        # The key_mask plans bind without the descales.
         if facts.has_key_mask:
             return "key_mask on the batch-invariant swap-AB placement serves FP16 / BF16 K/V"
-        if _class.warp_gathered(facts):
-            return "pages below 8 keys are gathered for FP16 / BF16 K/V only"
     if facts.softmax_precision is not None:
         if facts.softmax_precision != data_type.FLOAT:
             return "the batch-invariant class computes the softmax in FP32"
