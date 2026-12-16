@@ -18,9 +18,10 @@
 from __future__ import annotations
 
 import math
+from contextlib import nullcontext
 from typing import Any
 
-from cudnn._torch_stream import device_context, record_streams, stream_context
+from cudnn._torch_stream import _raw_current_stream, device_context, record_streams, stream_context
 from cudnn._tupledict import TupleDict
 from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error
 
@@ -41,6 +42,38 @@ from .api import (  # noqa: E402
 _FUSED_KERNELS_MOD: Any = None
 _DSL_COMPILER_FLOORS: dict[tuple[int, int], tuple[int, int]] = {(10, 7): (13, 4)}
 _DEVICE_COMPAT_CACHE: dict[tuple[Any, ...], tuple[int, int]] = {}
+_DEFAULT_STREAM_CACHE: dict[int, Any] = {}
+
+
+def _fast_record_streams(tensors, stream, device, torch) -> None:
+    """Fast path for Rule R1 stream recording when stream is None (current torch stream).
+
+    Caches the immutable default_stream(dev_idx) wrapper so calls on the default stream
+    skip building fresh torch.cuda.Stream objects (~3.4-6.8 us) while still calling
+    tensor.record_stream() on every active CUDA input tensor.
+    """
+    if stream is not None:
+        record_streams(tensors, stream, device)
+        return
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    raw = _raw_current_stream(torch, dev_idx)
+    if raw == 2:
+        record_streams(tensors, stream, device)
+        return
+    if raw is not None and raw in (0, 1):
+        consumer = _DEFAULT_STREAM_CACHE.get(dev_idx)
+        if consumer is None:
+            consumer = torch.cuda.default_stream(dev_idx)
+            _DEFAULT_STREAM_CACHE[dev_idx] = consumer
+    else:
+        consumer = torch.cuda.current_stream(dev_idx)
+    for tensor in tensors:
+        if tensor is not None and tensor.is_cuda:
+            tensor.record_stream(consumer)
+
+
+def _fast_stream_ctx(stream, device):
+    return nullcontext() if stream is None else stream_context(stream, device)
 
 
 def _dsl_compiler_version() -> tuple[int, int] | None:
@@ -282,6 +315,7 @@ def rmsnorm_rht_nvfp4_quantize_forward(
             raise ValueError(f"residual must match input shape {tuple(input_tensor.shape)}; got {tuple(residual.shape)}")
 
     arch = _check_fused_device_and_dsl(device, "rmsnorm_rht_nvfp4_quantize_forward")
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     use_env = stream is None
     custream = None if use_env else _as_custream(stream)
     sign_mask = int(rht_sign_mask) & 0xFFFF
@@ -296,11 +330,12 @@ def rmsnorm_rht_nvfp4_quantize_forward(
 
     km = _fused_kernels()
 
-    with device_context(device), stream_context(stream, device):
+    with device_context(device), _fast_stream_ctx(stream, device):
         enc_in = _validate_encode_scale(encode_scale, device) if encode_scale is not None else None
+        has_enc = enc_in is not None
         if not return_colwise:
             use_rht = rht if rht_row is None else bool(rht_row)
-            fn = km.compile_rmsnorm_rht_nvfp4(
+            _owner, fn = km.compile_rmsnorm_rht_nvfp4(
                 torch_dtype=input_tensor.dtype,
                 rht=use_rht,
                 rht_sign_mask=sign_mask,
@@ -308,16 +343,18 @@ def rmsnorm_rht_nvfp4_quantize_forward(
                 swizzle_scales=swizzle_scales,
                 has_residual=has_residual,
                 return_rstd=return_rstd,
+                has_encode_scale=has_enc,
                 use_env_stream=use_env,
                 arch=arch,
+                dev_idx=dev_idx,
             )
-            record_streams((input_tensor, weight, residual, enc_in), stream, device)
+            _fast_record_streams((input_tensor, weight, residual, enc_in), stream, device, torch)
             input_tensor = _resolve_neg_on_stream(input_tensor, stream, device)
             weight = _resolve_neg_on_stream(weight, stream, device)
             if has_residual:
                 residual = _resolve_neg_on_stream(residual, stream, device)
-            enc = torch.ones((1,), dtype=torch.float32, device=device) if enc_in is None else _resolve_neg_on_stream(enc_in, stream, device)
-            dec = enc.reciprocal()
+            enc = _resolve_neg_on_stream(enc_in, stream, device) if has_enc else torch.empty((1,), dtype=torch.float32, device=device)
+            dec = torch.empty((1,), dtype=torch.float32, device=device)
             packed_i64 = torch.empty((m * k_groups,), device=device, dtype=torch.int64)
             scale_flat = alloc_sf((sf_shape[0] * sf_shape[1],), device=device, dtype=torch.float8_e4m3fn)
             out_res = torch.empty_like(input_tensor) if has_residual else None
@@ -326,6 +363,7 @@ def rmsnorm_rht_nvfp4_quantize_forward(
                 input_tensor.view(-1),
                 weight.view(-1),
                 enc,
+                dec,
                 packed_i64,
                 scale_flat,
                 residual.view(-1) if has_residual else None,
@@ -354,7 +392,7 @@ def rmsnorm_rht_nvfp4_quantize_forward(
 
         use_rht_row = rht if rht_row is None else bool(rht_row)
         use_rht_col = rht if rht_col is None else bool(rht_col)
-        fn = km.compile_rmsnorm_dual_nvfp4(
+        _owner, fn = km.compile_rmsnorm_dual_nvfp4(
             torch_dtype=input_tensor.dtype,
             rht_row=use_rht_row,
             rht_col=use_rht_col,
@@ -362,16 +400,18 @@ def rmsnorm_rht_nvfp4_quantize_forward(
             stochastic_rounding=stochastic_rounding,
             swizzle_scales=swizzle_scales,
             has_residual=has_residual,
+            has_encode_scale=has_enc,
             use_env_stream=use_env,
             arch=arch,
+            dev_idx=dev_idx,
         )
-        record_streams((input_tensor, weight, residual, enc_in), stream, device)
+        _fast_record_streams((input_tensor, weight, residual, enc_in), stream, device, torch)
         input_tensor = _resolve_neg_on_stream(input_tensor, stream, device)
         weight = _resolve_neg_on_stream(weight, stream, device)
         if has_residual:
             residual = _resolve_neg_on_stream(residual, stream, device)
-        enc = torch.ones((1,), dtype=torch.float32, device=device) if enc_in is None else _resolve_neg_on_stream(enc_in, stream, device)
-        dec = enc.reciprocal()
+        enc = _resolve_neg_on_stream(enc_in, stream, device) if has_enc else torch.empty((1,), dtype=torch.float32, device=device)
+        dec = torch.empty((1,), dtype=torch.float32, device=device)
         packed_i64 = torch.empty((m * k_groups,), device=device, dtype=torch.int64)
         scale_flat = alloc_sf((sf_shape[0] * sf_shape[1],), device=device, dtype=torch.float8_e4m3fn)
         out_res = torch.empty_like(input_tensor) if has_residual else None
@@ -389,6 +429,7 @@ def rmsnorm_rht_nvfp4_quantize_forward(
             input_tensor.view(-1),
             weight.view(-1),
             enc,
+            dec,
             packed_i64,
             scale_flat,
             col_i64,
@@ -487,6 +528,7 @@ def swiglu_nvfp4_quantize_forward(
 
     device = gate_up.device
     arch = _check_fused_device_and_dsl(device, "swiglu_nvfp4_quantize_forward")
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     use_env = stream is None
     custream = None if use_env else _as_custream(stream)
     sign_mask = int(rht_sign_mask) & 0xFFFF
@@ -509,9 +551,10 @@ def swiglu_nvfp4_quantize_forward(
     use_rht_col = rht if rht_col is None else bool(rht_col)
     km = _fused_kernels()
 
-    with device_context(device), stream_context(stream, device):
+    with device_context(device), _fast_stream_ctx(stream, device):
         enc_in = _validate_encode_scale(encode_scale, device) if encode_scale is not None else None
-        fn = km.compile_swiglu_nvfp4(
+        has_enc = enc_in is not None
+        _owner, fn = km.compile_swiglu_nvfp4(
             torch_dtype=gate_up.dtype,
             has_clamp=has_clamp,
             rht_row=use_rht_row,
@@ -519,13 +562,15 @@ def swiglu_nvfp4_quantize_forward(
             rht_sign_mask=sign_mask,
             return_colwise=return_colwise,
             swizzle_scales=swizzle_scales,
+            has_encode_scale=has_enc,
             use_env_stream=use_env,
             arch=arch,
+            dev_idx=dev_idx,
         )
-        record_streams((gate_up, enc_in), stream, device)
+        _fast_record_streams((gate_up, enc_in), stream, device, torch)
         gate_up = _resolve_neg_on_stream(gate_up, stream, device)
-        enc = torch.ones((1,), dtype=torch.float32, device=device) if enc_in is None else _resolve_neg_on_stream(enc_in, stream, device)
-        dec = enc.reciprocal()
+        enc = _resolve_neg_on_stream(enc_in, stream, device) if has_enc else torch.empty((1,), dtype=torch.float32, device=device)
+        dec = torch.empty((1,), dtype=torch.float32, device=device)
         row_i64 = torch.empty((m * i_groups,), device=device, dtype=torch.int64)
         row_sf_flat = alloc_sf((sf_shape[0] * sf_shape[1],), device=device, dtype=torch.float8_e4m3fn)
         col_i64 = torch.empty((inner * m_groups,), device=device, dtype=torch.int64) if return_colwise else None
@@ -534,6 +579,7 @@ def swiglu_nvfp4_quantize_forward(
         args = (
             gate_up.view(-1),
             enc,
+            dec,
             row_i64,
             row_sf_flat,
             col_i64,
@@ -543,7 +589,7 @@ def swiglu_nvfp4_quantize_forward(
             m_groups_pad,
             i_groups_pad,
             clamp_val,
-            m_groups,
+            (m + 63) // 64,
             gy,
         )
         fn(*args) if use_env else fn(*args, custream)
@@ -638,6 +684,7 @@ def swiglu_nvfp4_quantize_backward(
 
     device = gate_up.device
     arch = _check_fused_device_and_dsl(device, "swiglu_nvfp4_quantize_backward")
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     use_env = stream is None
     custream = None if use_env else _as_custream(stream)
     sign_mask = int(rht_sign_mask) & 0xFFFF
@@ -662,9 +709,10 @@ def swiglu_nvfp4_quantize_backward(
     use_rht_col = rht if rht_col is None else bool(rht_col)
     km = _fused_kernels()
 
-    with device_context(device), stream_context(stream, device):
+    with device_context(device), _fast_stream_ctx(stream, device):
         enc_in = _validate_encode_scale(encode_scale, device) if encode_scale is not None else None
-        fn = km.compile_swiglu_bwd_nvfp4(
+        has_enc = enc_in is not None
+        _owner, fn = km.compile_swiglu_bwd_nvfp4(
             torch_dtype=gate_up.dtype,
             has_clamp=has_clamp,
             stochastic_rounding=stochastic_rounding,
@@ -673,14 +721,16 @@ def swiglu_nvfp4_quantize_backward(
             rht_sign_mask=sign_mask,
             return_colwise=return_colwise,
             swizzle_scales=swizzle_scales,
+            has_encode_scale=has_enc,
             use_env_stream=use_env,
             arch=arch,
+            dev_idx=dev_idx,
         )
-        record_streams((gate_up, grad_act, enc_in), stream, device)
+        _fast_record_streams((gate_up, grad_act, enc_in), stream, device, torch)
         gate_up = _resolve_neg_on_stream(gate_up, stream, device)
         grad_act = _resolve_neg_on_stream(grad_act, stream, device)
-        enc = torch.ones((1,), dtype=torch.float32, device=device) if enc_in is None else _resolve_neg_on_stream(enc_in, stream, device)
-        dec = enc.reciprocal()
+        enc = _resolve_neg_on_stream(enc_in, stream, device) if has_enc else torch.empty((1,), dtype=torch.float32, device=device)
+        dec = torch.empty((1,), dtype=torch.float32, device=device)
         row_i64 = torch.empty((m * dgu_groups,), device=device, dtype=torch.int64)
         row_sf_flat = alloc_sf((sf_shape[0] * sf_shape[1],), device=device, dtype=torch.float8_e4m3fn)
         col_i64 = torch.empty((two_i * m_groups,), device=device, dtype=torch.int64) if return_colwise else None
@@ -690,6 +740,7 @@ def swiglu_nvfp4_quantize_backward(
             gate_up.view(-1),
             grad_act.view(-1),
             enc,
+            dec,
             row_i64,
             row_sf_flat,
             col_i64,
@@ -701,7 +752,7 @@ def swiglu_nvfp4_quantize_backward(
             clamp_val,
             seed_u32,
             off_u32,
-            m_groups,
+            (m + 63) // 64,
             gy,
         )
         fn(*args) if use_env else fn(*args, custream)
@@ -769,8 +820,9 @@ def nvfp4_adamw_step_forward(
         eps: Non-negative finite denominator epsilon (default ``1e-8``).
         weight_decay: Finite decoupled weight decay (default ``0.01``).
         step: Finite scalar ``>= 1`` (non-``bool``) or 1-element real numeric CUDA tensor
-            (validated asynchronously via ``torch._assert_async(isfinite(step) & (step >= 1))`` for CUDA-Graph
-            replay with dynamic bias correction; default ``1``).
+            (validated asynchronously — in-kernel for ``int32``/``int64`` step tensors and via
+            ``torch._assert_async(isfinite(step) & (step >= 1))`` for other real dtypes — for
+            CUDA-Graph replay with dynamic bias correction; default ``1``).
         grad_scale: Finite gradient multiplier (default ``1.0``).
         return_transpose: Also emit ``W^T`` packed weights and scales (default ``True``).
         swizzle_scales: Emit SM100 ``F8_128x4`` padded/swizzled scales for ``W`` (default ``True``).
@@ -904,7 +956,8 @@ def nvfp4_adamw_step_forward(
 
     km = _fused_kernels()
 
-    with device_context(device), stream_context(stream, device):
+    with device_context(device), _fast_stream_ctx(stream, device):
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
         enc = _validate_encode_scale(encode_scale, device)
 
         # Validate shapes/dtypes and check read/write aliasing BEFORE zeroing any caller-owned buffer.
@@ -945,20 +998,29 @@ def nvfp4_adamw_step_forward(
             ],
             writable_buffers,
         )
+        if not step_is_tensor:
+            step_mode = "scalar"
+        elif step.dtype == torch.int64:
+            step_mode = "i64"
+        elif step.dtype == torch.int32:
+            step_mode = "i32"
+        else:
+            step_mode = "factors"
         # Compile BEFORE recording or mutating any caller-owned buffers so a JIT /
         # cache-miss failure leaves caller buffers untouched and version-consistent.
-        fn = km.compile_fused_adamw_weight_2d(
+        _owner, fn = km.compile_fused_adamw_weight_2d(
             grad_torch_dtype=grad.dtype,
             return_transpose=return_transpose,
             swizzle_w_scales=swizzle_scales,
             swizzle_wt_scales=swz_wt,
             gate_up_interleave=gate_up_interleave,
             collect_amax=collect_amax,
-            has_step_factors=step_is_tensor,
+            step_mode=step_mode,
             use_env_stream=use_env,
             arch=arch,
+            dev_idx=dev_idx,
         )
-        record_streams(
+        _fast_record_streams(
             (
                 weight,
                 grad,
@@ -974,21 +1036,24 @@ def nvfp4_adamw_step_forward(
             ),
             stream,
             device,
+            torch,
         )
         grad = _resolve_neg_on_stream(grad, stream, device)
         enc = _resolve_neg_on_stream(enc, stream, device)
         if step_is_tensor:
             step = _resolve_neg_on_stream(step, stream, device)
 
-        dec = enc.reciprocal()
+        dec = torch.empty((1,), dtype=torch.float32, device=device)
 
-        step_factors = None
-        if step_is_tensor:
+        step_buf = None
+        if step_mode in ("i64", "i32"):
+            step_buf = step.reshape(1)
+        elif step_mode == "factors":
             s64 = step.reshape(1).to(torch.float64)
             torch._assert_async((torch.isfinite(s64) & (s64 >= 1.0)).all(), "nvfp4_adamw_step_forward requires finite step >= 1")
             bc1_t = (1.0 - torch.pow(beta1_f, s64)) if beta1_f > 0.0 else torch.ones_like(s64)
             bc2_t = (1.0 - torch.pow(beta2_f, s64)) if beta2_f > 0.0 else torch.ones_like(s64)
-            step_factors = torch.cat(((lr_f / bc1_t).to(torch.float32), (1.0 / bc2_t).to(torch.float32)))
+            step_buf = torch.cat(((lr_f / bc1_t).to(torch.float32), (1.0 / bc2_t).to(torch.float32)))
 
         if out_w_packed is None:
             w_i64 = torch.empty((e * n * k_groups,), device=device, dtype=torch.int64)
@@ -1041,12 +1106,13 @@ def nvfp4_adamw_step_forward(
             exp_avg.view(-1),
             exp_avg_sq.view(-1),
             enc,
+            dec,
             w_i64,
             w_sf_flat,
             wt_i64_arg,
             wt_sf_flat_arg,
             amax_buf,
-            step_factors,
+            step_buf,
             n,
             k,
             n_groups_pad,
@@ -1062,6 +1128,9 @@ def nvfp4_adamw_step_forward(
             float(wd_factor),
             eps_f,
             grad_scale_f,
+            lr_f,
+            beta1_f,
+            beta2_f,
             gx,
             gy,
             e,

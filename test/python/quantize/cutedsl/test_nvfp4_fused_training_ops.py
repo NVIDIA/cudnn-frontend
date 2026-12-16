@@ -419,6 +419,15 @@ def test_nvfp4_fused_ops_explicit_stream_cuda_graph_and_zero_sync():
     torch.testing.assert_close(w_g, torch.full_like(w_g, 8.0), atol=1e-4, rtol=1e-4)
     assert math.isfinite(out_amax.item()) and out_amax.item() > 0.0
 
+    # int32 device step tensor must match scalar step identically (fused in-kernel FP64 bias correction)
+    w_i32 = torch.full((k, k), 10.0, device="cuda", dtype=torch.float32)
+    m_i32 = torch.zeros_like(w_i32)
+    v_i32 = torch.zeros_like(w_i32)
+    for step_idx in (1, 2):
+        step_t32 = torch.tensor([step_idx], device="cuda", dtype=torch.int32)
+        cudnn.ops.nvfp4_adamw_step_forward(w_i32, g_g, m_i32, v_i32, enc, lr=1.0, beta1=0.9, beta2=0.999, eps=1e-8, weight_decay=0.0, step=step_t32)
+    torch.testing.assert_close(w_i32, w_e, atol=1e-5, rtol=1e-5)
+
 
 def test_rmsnorm_persistent_grid_over_4096_rows():
     _require_sm100()
