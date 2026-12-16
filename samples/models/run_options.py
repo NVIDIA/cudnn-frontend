@@ -136,9 +136,10 @@ def _arguments(argv):
         "for functional validation, launched from Python: fe-entries, the cuDNN Frontend rows of native with everything else on fallback "
         "rows; fe-cublas, cuDNN Frontend's fused step + cuBLAS over bf16 copies + PyTorch; reference, every block in PyTorch, on any CUDA "
         "GPU, nothing checked.  Never chosen by what is installed.  With draft tokens it is the stack of the MODEL's blocks, in the verify "
-        "step and in the prompt's decode steps, and of the drafter's blocks: nine of the 18 block calls of a draft pass are on entries of "
-        "cuDNN Frontend in native and fe-entries on compute capability 10.0, every other one is a reference chain in every stack.  Every "
-        "step of a run with draft tokens is launched from Python",
+        "step and in the prompt's decode steps, and it selects the rows of the drafter's own table: on native and fe-entries a block of a "
+        "draft pass that has a kernel of cuDNN Frontend runs on it where the GPU has its row and the row serves the row counts of the run, "
+        "every other block of the drafter is a reference chain, and the printed table says which.  Every step of a run with draft tokens is "
+        "launched from Python",
     )
     parser.add_argument(
         "--no-capture",

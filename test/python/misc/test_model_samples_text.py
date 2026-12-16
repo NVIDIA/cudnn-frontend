@@ -2105,7 +2105,10 @@ def test_the_flags_of_a_run_with_draft_tokens_say_what_they_apply_to(tmp_path, m
         "--draft-vocab FILE",
         "with --model, required: a JSON list of the token ids the drafter proposes from",
         "With draft tokens accepted at 1 only: such a run serves one request",
-        "nine of the 18 block calls of a draft pass are on entries of cuDNN Frontend in native and fe-entries on compute capability 10.0",
+        "it selects the rows of the drafter's own table: on native and fe-entries a block of a draft pass that has a kernel of cuDNN Frontend "
+        "runs on it where the GPU has its row and the row serves the row counts of the run, every other block of the drafter is a reference "
+        "chain, and the printed table says which.",
+        "speculative decoding with the checkpoint's drafter: one request, one sequence.",
         "or of a block of the drafter (draft.<block>), in its passes",
         "The generated text goes to standard output; every other line of a run goes to standard error.",
         "samples/models/qwen_dense/README.md",
@@ -2748,11 +2751,7 @@ def test_the_speculative_sample_runs_to_its_last_line_on_the_cpu(tmp_path, monke
     load = next(index for index, line in enumerate(lines) if line.startswith("[02] stage "))
     table = next(index for index, line in enumerate(lines) if line.startswith("served by (decided before the load"))
     assert lines.index(said) < lines.index(listed) < lines.index(before) < table < load
-    assert lines[0].startswith("[02] qwen_dense speculative decode | checkpoint tiny-checkpoint (local): ") and lines[0].split("manifest hash ")[1].isalnum()
-    assert (
-        "the drafter" not in lines[0] and "reference blocks" not in lines[0]
-    ), "what serves the drafter's passes is the plan's to say: the header has no plan yet"
-    assert "1 sequence, 3 drafted tokens a step | stack reference" in lines[1]
+    assert lines[0].endswith(" | the drafter runs on reference blocks") and "1 sequence, 3 drafted tokens a step | stack reference" in lines[1]
     assert any(line.startswith("[02] --messages body.json: a chat request body. Read: messages (1), max_completion_tokens 20.") for line in lines)
     assert any(
         line.startswith("[02] greedy decoding: the token of the largest logit at every step; the checkpoint's own generation settings") for line in lines
@@ -2769,10 +2768,7 @@ def test_the_speculative_sample_runs_to_its_last_line_on_the_cpu(tmp_path, monke
     mean = f"kept tokens per step {1 + sum(kept) / steps:.2f} of 4 (1 + accepted drafted tokens / steps), {steps} steps; kept "
     assert lines[report].startswith("acceptance            " + mean) and lines[report + 1].startswith("                      accepted per draft: 1: ")
     assert report < against and "scheduled, not measured" not in err
-    assert (
-        "rate                  not printed while block calls of the drafter's passes run on reference blocks (kept tokens per step: the acceptance line)"
-        in lines
-    )
+    assert "rate                  not printed while blocks of the drafter run on reference chains (kept tokens per step: the acceptance line)" in lines
     assert any(line.startswith("bytes per step        model ") and " + drafter 3 x " in line for line in lines[:against])
     text_out = _lines(err, "text out ")
     ended = "ended at the end token" if ids[-1] == WORDS else f"stopped after {len(ids)} tokens"
@@ -2803,11 +2799,9 @@ def test_the_speculative_sample_runs_to_its_last_line_on_the_cpu(tmp_path, monke
     scale = next(line for line in lines if line.startswith("  tokens ") and "greedy tokens equal to the reference stack's; " in line)
     assert "for scale, the reference stack with ieee-fp32 accumulation is " in scale, "a checkpoint run prints a second reference"
     assert lines[-3].startswith("[02] checkpoint weights, greedy decoding; ids hash ")
-    # the four blocks with a kernel row are named: the row does not serve this run; "no provider serves" is said of the others alone
     assert lines[-2] == (
-        "[02] the drafter ran on reference blocks: none of its blocks was compared with a provider (the kernel rows of draft.pre_fc_norm, "
-        "draft.projection, draft.norm_quantize, draft.gate_quantize do not serve this run's stack, GPU class or row counts; no provider serves "
-        "the others yet)"
+        "[02] the drafter ran on reference blocks: none of its blocks was compared with a provider "
+        "(the drafter's table names no kernel for them in this run)"
     )
     assert "[02] token ids and kept counts of 1 prompt(s) written to ids.json" in lines
 

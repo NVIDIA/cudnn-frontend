@@ -480,7 +480,7 @@ A session built with `draft_tokens=` feeds its prompt through decode steps and r
 
 ## What building the drafter's pass taught
 
-The checkpoint's drafter has a reference chain for every block of its draft pass (`QwenDenseDrafter.body`, `propose`, `draft`; the table
+The checkpoint's drafter got its draft pass on reference blocks first (`QwenDenseDrafter.body`, `propose`, `draft`; the table
 `configs.DRAFTER_PROVIDERS`; the keys `torch_ref.pre_fc_norm_quantize`, `torch_ref.gate_row_quantize`,
 `torch_ref.silu_mul`, `torch_ref.quantize`, `torch.argmax+lookup`).
 
@@ -499,25 +499,75 @@ The checkpoint's drafter has a reference chain for every block of its draft pass
 - An arm that takes an input away has to take it away. On the checkpoint the pass's first proposal was the model's token at 167 of 207 positions. With the two halves in front of the first multiply exchanged it was 0, with the hidden row replaced by zeros 8 -- and with the hidden row of the position before, 108: a one-position shift is a cost measurement, not a collapse. Run the arm before holding a figure against it.
 - Where a load is shown, say what it keeps for today's blocks (bf16 copies) and name the argument that leaves them out.
 
-## What the drafter's first kernel rows taught
+## What moving the drafter's first blocks onto kernels taught
 
-Nine of the 18 block calls of a draft pass are on four entries of cuDNN Frontend (the keys `fe.norm_pair_quant_decode`,
+Four blocks of a draft pass are entries of the package on the checked stacks (`configs.DRAFTER_PROVIDERS`: the attention
+preparation, the per-row 8-bit quantise, the final norm, the head's 4-bit quantise; the key
+`fe.row_quantize_fp8_decode` is new). The detectors are host tests of
+`test/python/misc/test_model_samples_drafter_kernels.py` unless another file is named.
+
+- A pass has two row counts, so the drafter has two plans: one row per sequence, and the rows of a verify step for the
+  body of the first pass behind one. One table, resolved twice and held to itself; each entry makes its first launch at
+  both row counts before the first step; a call is served by the plan of its rows (`Session._draft_call`). A new row
+  count of a pass is a new plan. Two plans that share an entry launch the same kernel at the same rows: hold which
+  plan served a call on the block object, never on the launch. Detector:
+  `test_a_drafter_is_planned_at_both_row_counts_and_a_call_is_served_by_the_plan_of_its_rows`.
+- The kernel check holds an entry to the rows of the call, not of the step (`census.passes(first=)`, `Site.at_rows`).
+  Detector: `test_the_kernel_check_holds_the_first_pass_to_the_entrys_facts_at_the_rows_of_the_call`.
+- The drafter's provider blocks are judged against the drafter's own plan on the reference stack
+  (`Session.draft_reference_plan`), on a line of their own. A quantised operand whose scales the kernel forms is
+  compared through a twin that hands over codes and scales (`torch_ref.QuantizePerRow`), and a band of bytes counts
+  bytes. Detector: `test_the_checks_judge_the_drafters_provider_blocks_on_a_line_of_their_own` (a wrong code, a
+  wrong scale).
+- A row of the drafter's that reuses a model row's form, field for field, reuses its kernel. A row states no gate
+  that no run evaluates: a session with a drafter serves one sequence, so no row of the drafter's table names a class
+  under `batch_invariant`. Detector: `test_the_drafters_plan_its_table_and_its_keys` (`test_model_samples_plan.py`).
+- What a run says of its drafter is read from its plan: the header names the table; the last line counts every block
+  once and says of a chain that the table names no kernel for it in this run, never that none exists. When a row
+  moves a block onto a kernel, read the parser's help, its usage errors and the tests that hold them: a sentence a
+  test holds word for word stays green when it has become false. Detector:
+  `test_a_run_says_which_blocks_of_its_drafter_a_provider_served`; for the sentences,
+  `git grep -n "in every stack" -- samples docs test/python/misc`.
+- The drafter's cache has the layout the blocks of the DRAFTER's plans ask for (`Session.cache_page(drafter=True)`),
+  with tables for the two row counts of a pass. The wiring asks the cache how a pass takes it (`cache.for_pass`), and
+  whatever reads the cache outside a block goes through the accessors (`keys`, `values`, `tensors`; `cache_bytes` for
+  the memory sentence). Detector: `test_the_drafters_cache_is_a_pool_of_pages_where_a_block_of_its_plans_asks_for_one`.
+- The lines that write the passes out at one row hold bytes only over blocks that give the same bytes at any row
+  count. The preparation's kernel and the chain do; a kernel that states no such equality between its row counts
+  needs those lines run at the session's launch shape first.
+- A run that stays inside the first page of a pool holds nothing of the second: the default run with draft tokens
+  ends at position 57 of pages of 64. Detector: the GPU cell
+  `test_a_speculative_run_of_80_new_tokens_moves_the_drafters_cache_past_its_first_page`.
+- On a GPU class no entry row of the drafter's table claims, a pass is chains alone, and a reference multiply launches
+  what cuBLAS chooses there by shape and row count. At the six rows of a verify step on compute capability 12.1 one
+  launched `dgemm_largek`, whose name holds nothing of the library's: the check failed it by name, on the first class
+  where a default-level cell took that route. The family's pattern names it (`census.FAMILIES`), so the launch belongs
+  to the chains' rows and is printed like every kernel a library chose; between two exact rows it still fails. A cell
+  that moves to the default level runs on every GPU class the tests run on: build its route on a stated device of a
+  class its table has no kernel row for, on constructed records. A device of another class remains the only proof of
+  what a library launches there. Detector:
+  `test_a_drafter_on_chains_alone_owns_what_cublas_launches_for_a_reference_multiply` (`test_model_samples_verify.py`).
+
+## What the drafter's row-scaled kernel rows taught
+
+Four more blocks of a draft pass are entries of the package on compute capability 10.0, the ones that take or form one
+scale per row: the norm pair, the five multiplies in front of the head, the norm + quantise, the gate (the keys `fe.norm_pair_quant_decode`,
 `fe.fp8_projection_decode` in its form `per_channel_row`, `fe.add_norm_quant_decode` in its form `e4m3_row`,
 `fe.attention_gate_row_quant_decode`; `configs.DRAFTER_PROVIDERS`, the bands `norm_row_fp8`, `gate_row_fp8` and
 `bf16_rounding_row`).
 
 - A code is only comparable under its scale. An entry that forms a scale per row and stores codes cannot be judged code by code against a twin's codes: one row maximum that rounds the other way gives another scale and every code of the row moves. Judge the scale against the rule on the row maxima the bracket admits, and the codes under the scale the kernel stored.
-- A plan has one row count; a drafter's passes have two (S x T behind a verify step, S everywhere else). Tell the plan the other count (`pass_tokens`) and let an entry claim, build and compile for both. A kernel that is compiled per row count has another symbol per count, a row-wise kernel another grid: the sites of the first pass carry the facts of both, and the kernel check picks by the rows of the logged call.
-- One row per block, whatever the pass: where the wide pass exceeds a kernel row, put the block on its chain in every pass. A block that changes its provider between two passes of one step has two bands and two entries in every report.
+- A kernel that is compiled per row count has another symbol per count, a row-wise kernel another grid: the sites of the first pass carry the facts of both, and the kernel check picks by the rows of the logged call.
+- One row per block, whatever the pass: where the wide pass exceeds a kernel row, put the block on its chain in every pass (`Session._one_row`: the plan of one row per sequence is resolved again with the row of the wide plan). A block that changes its provider between two passes of one step has two bands and two entries in every report.
 - A kernel row names the class it has been run on, not the class its entry would accept.
 - The sentence that names a format in a decline changes when the entry gains a format: search the tests for the old sentence before the run does.
 - A line that says nothing was compared belongs to a check that could compare something. A tap on a plan of reference chains alone is not built, and prints nothing.
 - Two calls of a pass that fail the same way are one sentence of the kernel check: count failures in `Comparison.failures`, sentences in `sentences()`.
 - A stand-in entry for a host test computes the entry's function, with the entry's own argument names: a stand-in that read the geometry by other names than the entry's passed until the adapter was run through it.
 - When a block gains its first kernel row, search every text for the sentence that said it had none: the header of a run, `--help`, the reason a step is not recorded, the rate line, the folder tables (the module table and "What is verified where" among them), the module docstrings, the dated runs of the READMEs, and the two pages outside this folder that describe the sample, `docs/model-samples.mdx` and `samples/README.md`. Detector: `git grep -il <the block's word> -- docs samples llms.txt` lists every file to read. A sentence printed before a plan exists makes no claim about the plan.
-- "Compared" is read from what the checks judged, not from the plan. The tap hands back the blocks it judged (`Checks.drafter_judged`), the last line of a run says "compared" of those alone, and a block the plan serves on a provider with no judged call fails the run.
+- "Judged" is read from what the checks judged, not from the plan. The tap hands back the blocks it judged (`Checks.drafter_judged`), the last line of a run says "judged" of those alone, and a block the plan serves on a provider with no judged call fails the run.
 - A band's floor follows the scale of what it judges. Rows that each carry a scale are judged row by row (`bf16_rounding_row`): one floor per call judges a small row by its largest neighbour, and a row of zeros passed there.
-- A block on its reference block is there for one of three reasons, and the line that reports it says which: the run selected it, its kernel row does not serve the run, or no provider has a row for it.
+- A block on its chain is there for one of two reasons, and the line that reports it says which: the run selected the chain where the table has a kernel row, or the rows of the table that serve the run name no kernel for it.
 - A refusal of a block name lists every table the name could be in: a session with a drafter answers a misspelt name with the blocks of both.
 - The last row count a row claims is run too: one cell of a pass at 1,024 rows, the blocks with a narrower row on their chains.
 
