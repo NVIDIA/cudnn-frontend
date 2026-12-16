@@ -65,6 +65,7 @@ CLASS = "lse.row"
 LSE_ROW_ARCHS = ((10, 0), (10, 3), (10, 7))
 MAX_VOCAB = 1 << 31
 MAX_GRID_X = (1 << 31) - 1  # CUDA's limit on a launch's grid X
+MAX_IDS_PER_ROW = 1024  # token ids per row: the kernel unrolls one gather per 32 ids, one compiled kernel per multiple of 32
 _DTYPE_STR = {torch.bfloat16: "bf16", torch.float16: "f16", torch.float32: "f32"}
 _TEMPERATURE_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
 
@@ -197,14 +198,12 @@ def lse_row(
     fp32 for ``probs_f32``), ``"logprobs"`` (the log-softmax row, fp32, or in the input dtype for ``logprobs_cvt``),
     ``"lse"`` (fp32 per row) and ``"logp"`` (fp32:
     the log-probability of ``token_ids``, one id per row of shape ``logits.shape[:-1]`` or ``K`` ids per row of shape
-    ``logits.shape[:-1] + (K,)``, NaN for an id outside ``[0, N)``). Bitwise identical for every ``config`` in
-    :func:`schedule.lse_valid_configs`, every batch composition and every ``sm_count``. ``out`` (the row output),
+    ``logits.shape[:-1] + (K,)``, ``K <= MAX_IDS_PER_ROW``, NaN for an id outside ``[0, N)``). Bitwise identical for
+    every ``config`` in :func:`schedule.lse_valid_configs`, every batch composition and every ``sm_count``. ``out`` (the row output),
     ``lse_out`` and ``logp_out`` are caller-owned buffers written in place and returned as given (``_support.out_buffer``:
     the output dtype and shape, contiguous, the row output 16-byte aligned); without them the outputs are allocated.
     ``enable_pdl`` launches with programmatic dependent launch (off under ``CUDNN_FRONTEND_DISABLE_PDL=1``)."""
     N = _check_logits(logits)
-    from .kernel import get_compiled_kernel, k_slots_for  # after the DSL gate (Rule 7)
-
     # an output may not overlap another output or an input, except the row output aliasing the logits exactly (in
     # place: every thread writes the elements it read, after reading them). Not with a token gather in the same launch:
     # the token's logit may lie in a peer CTA's share, already overwritten by its row output (the public entries never
@@ -277,6 +276,13 @@ def lse_row(
             raise ValueError(
                 f"token_ids must have one id per row (shape {lead_t}) or K >= 1 ids per row (shape {lead_t + ('K',)}); " f"got {tuple(token_ids.shape)}"
             )
+        if K > MAX_IDS_PER_ROW:
+            raise unsupported(
+                CLASS,
+                f"{K} token ids per row",
+                f"{MAX_IDS_PER_ROW} ids per row (one compiled kernel per multiple of 32 ids); split a longer list across calls: "
+                "an id's log-probability does not depend on the other ids",
+            )
         tok = token_ids.resolve_neg().to(device=dev, dtype=torch.int64).reshape(M, K).contiguous()
         pb = out_buffer(
             logp_out,
@@ -292,6 +298,8 @@ def lse_row(
         raise ValueError("logp_out is the token log-probabilities' buffer: this mode writes none")
     if M == 0:  # no rows: nothing to launch; the outputs keep their documented shapes
         return res
+    from .kernel import get_compiled_kernel, k_slots_for  # after the DSL gate (Rule 7) and every check of the call
+
     pdl = bool(enable_pdl) and graph_pdl_default()
     kernel = get_compiled_kernel(
         _DTYPE_STR[logits.dtype],
@@ -598,8 +606,10 @@ def log_probs_forward(
     Args:
         logits, temperature, batch_invariant, enable_pdl: as for :func:`softmax_forward`.
         token_ids: int32 or int64 ids on any device, shape ``logits.shape[:-1]`` (one id per row) or
-            ``logits.shape[:-1] + (K,)`` with ``K >= 1``. Ids that are not a contiguous int64 tensor on the logits'
-            device are converted first; pass that form to avoid the copy.
+            ``logits.shape[:-1] + (K,)`` with ``1 <= K <= 1024`` (each multiple of 32 ids up to 1024 compiles its own
+            kernel; split a longer list across calls: an id's log-probability does not depend on the other ids). Ids
+            that are not a contiguous int64 tensor on the logits' device are converted first; pass that form to avoid the
+            copy.
         return_lse: also return the row's log-sum-exp.
         out: optional caller-owned fp32 buffer of the ids' shape, contiguous, 4-byte aligned and not requiring grad,
             written in place and returned; it may not overlap an input.
@@ -611,7 +621,8 @@ def log_probs_forward(
         shape.
 
     Raises:
-        BatchInvariantUnsupportedError, NotImplementedError, ImportError: as for :func:`softmax_forward`.
+        BatchInvariantUnsupportedError: as for :func:`softmax_forward`; more than 1024 ids per row.
+        NotImplementedError, ImportError: as for :func:`softmax_forward`.
         ValueError: as for :func:`softmax_forward`, for ``out`` and ``lse_out`` alike (which may not overlap each other
             either); ``lse_out`` without ``return_lse=True``; token ids of another shape.
     """

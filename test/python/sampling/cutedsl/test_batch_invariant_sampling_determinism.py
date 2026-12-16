@@ -405,10 +405,16 @@ def _assert_parity(flashinfer, dtype, N, M, seed):
 @pytest.mark.parametrize("dname", ["bf16", "f16", "f32"])
 def test_matches_flashinfer_batch_invariant_bitwise(sampling_device, dname):
     """Every output of the three ops equals FlashInfer's ``softmax`` / ``log_softmax`` / ``log_probs`` with
-    ``batch_invariant=True`` byte for byte (odd vocabulary, every temperature form, one and ``K`` ids per row), the
-    receipts are FlashInfer's, and so are the dispatcher's picks."""
+    ``batch_invariant=True`` byte for byte (odd vocabulary, every temperature form, one, ``K`` and the most ids per row
+    the class serves), the receipts are FlashInfer's, and so are the dispatcher's picks."""
+    from cudnn.sampling.batch_invariant.api import MAX_IDS_PER_ROW
+
     flashinfer, fbi = _flashinfer()
     _assert_parity(flashinfer, DTYPES[dname], 4097, 5, seed=70)
+    x = logits(5, 4097, DTYPES[dname], seed=71)
+    ids_max = randint(4097, (5, MAX_IDS_PER_ROW), seed=72)
+    ours = cudnn.ops.log_probs_forward(x, ids_max, 0.37, batch_invariant=True)["log_probs"]
+    assert_bitwise({"token_log_probs_max": ours}, {"token_log_probs_max": flashinfer.sampling.log_probs(x, ids_max, 0.37, batch_invariant=True)}, "K max")
     assert_fingerprints_match(fbi, 4097, DTYPES[dname])
     assert_dispatcher_matches(DTYPES[dname].itemsize)
 

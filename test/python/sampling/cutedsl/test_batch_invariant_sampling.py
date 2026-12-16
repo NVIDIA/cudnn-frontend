@@ -1012,9 +1012,10 @@ def test_temperature_forms(sampling_device):
 
 
 @pytest.mark.L0
-def test_shared_dataflow_of_the_entries(sampling_device):
+def test_shared_dataflow_of_the_entries(sampling_device, monkeypatch):
     """R4 by construction: ``log_probs`` is the gathered log-softmax row of the class, its ``lse`` is the class's
-    log-sum-exp, and an id outside the vocabulary gives NaN."""
+    log-sum-exp, and an id outside the vocabulary gives NaN. Up to ``MAX_IDS_PER_ROW`` ids per row (one compiled kernel
+    per multiple of 32 ids); more are refused before the kernel module is imported."""
     x = logits(16, 8192, torch.bfloat16)
     ids = ids_for(x)
     temps = uniform(16, 0.3, 1.3, seed=17)
@@ -1046,6 +1047,12 @@ def test_shared_dataflow_of_the_entries(sampling_device):
     lp40 = log_probs(x, ids40, temps)
     assert lp40.shape == (16, 40) and same(lp40, lp_row[ar[:, None], ids40])
     assert same(log_probs(x, ids40.to(torch.int32), temps), lp40)
+    ids_max = randint(8192, (16, sapi.MAX_IDS_PER_ROW), seed=19)
+    assert same(log_probs(x, ids_max, temps), lp_row[ar[:, None], ids_max])
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "cudnn.sampling.batch_invariant.kernel", None)  # an import of the kernel now fails
+        with pytest.raises(BatchInvariantUnsupportedError, match="ids per row"):
+            log_probs(x, randint(8192, (16, sapi.MAX_IDS_PER_ROW + 1), seed=20), temps)
     assert same(log_probs(x, ids[:, None], temps), lp[:, None])
     # softmax in fp32 is the fp32 input's class: the probabilities before the output conversion
     p32 = softmax(x, temps, out_dtype=torch.float32)
