@@ -2111,7 +2111,10 @@ this run's prompts and of this draft-vocabulary list; it is not comparable with 
 with a figure of another stack: a greedy run follows the first token its stack chooses otherwise (this section's last
 runs have three). The rate line reads "not printed while blocks of the drafter run on reference chains (kept tokens per step: the
 acceptance line)": a draft pass multiplies in fp64 on copies, and a rate of such a loop would be read as a speed. The
-`bytes per step` line is the verify step's arithmetic at six tokens per sequence and a draft pass's, five times. The
+`bytes per step` line is the verify step's arithmetic at six tokens per sequence and a draft pass's, five times. A
+draft pass is charged its weights as the blocks of the drafter's plan read them: where the kernel row serves the five
+multiplies they read the stored 8-bit codes and the fp32 row scales, half the bytes of the bf16 copies a reference
+chain reads, and the head reads the copy of its listed rows. The
 `text out` line says how many tokens came out in how many steps. The report is printed before the checks.
 
 **What a run proves, per stack.** The default run proves the loop on the seeded model and says per stack what it

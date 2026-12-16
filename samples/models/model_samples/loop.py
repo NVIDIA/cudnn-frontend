@@ -1787,14 +1787,19 @@ class Session:
         row, one recurrent state and three history columns per sequence): a session of several tokens per sequence states
         none, and its report says so, as it does of the first-token line and of the rate (``timing.Report``).  A session
         with a drafter states the bytes of its step -- the verify step's arithmetic at its tokens per sequence and a draft
-        pass's, ``draft_tokens`` times -- and the counts its steps kept (``Report.accepted``; ``Report.scheduled``: some step
-        verified drafted tokens of the caller's), as the record of the run has them."""
+        pass's, ``draft_tokens`` times, each with the weights in the format the blocks of its own plan read -- and the
+        counts its steps kept (``Report.accepted``; ``Report.scheduled``: some step verified drafted tokens of the
+        caller's), as the record of the run has them."""
         if self.drafter is not None and self.state is not None:
             # the weights a block of the verify plan multiplies on the stored format are read there, not as a copy
             stored = tuple(label for label, _, _, _, block in self.plan.parts() if getattr(block, "stored_weights", False))
             read = {"stored": stored} if stored else {}
             self._report.bytes = self.model.bytes_per_step(self.sequences, self.state.position, tokens=self.tokens, **read)
-            self._report.pass_bytes = self.drafter.bytes_per_pass(self.state.position)
+            # ... and so are those a block of the drafter's plan multiplies on it: one row serves a block in every pass of the run
+            # (asked of a drafter only where its plan has such a block)
+            stored = tuple(name for name, block in self.draft_plan.items() if getattr(block, "stored_weights", False))
+            read = {"stored": stored} if stored else {}
+            self._report.pass_bytes = self.drafter.bytes_per_pass(self.state.position, **read)
             self._report.accepted, self._report.scheduled = list(self.record.accepted_all), bool(self.record.forced)
         if hasattr(self.model, "bytes_per_step") and self.state is not None and self.tokens == 1:
             # a block of this session's plan that multiplies on the stored format reads its weight there, not as a copy

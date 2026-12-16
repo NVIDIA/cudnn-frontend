@@ -1491,6 +1491,47 @@ def test_the_plans_of_a_sessions_drafter_serve_every_pass_with_one_row_per_block
     assert "every row of this table serves both row counts of this run" in loop.DRAFTER_ROWS
 
 
+def test_the_bytes_of_a_draft_pass_in_a_report_follow_the_format_its_multiply_reads(monkeypatch):
+    """The ``bytes per step`` line of a run with draft tokens charges a draft pass the bytes its blocks read.  Where the
+    drafter's plan serves the five multiplies on the kernel row, which multiplies on the stored 8-bit codes and the fp32
+    row scales, the report is handed those bytes for the five weights and not their bf16 copies -- about half; the head
+    stays on the copy of its listed rows.  Where the multiply is on its chain -- another stack, a first pass of more
+    rows than the kernel row serves, a run that selected the chain -- the copies are counted, as before."""
+    from model_samples import Session, TextIO
+    from model_samples.qwen_dense import QwenDense, QwenDenseDrafter
+
+    _stand_ins(monkeypatch)
+    model = QwenDense.reduced()
+    drafter = QwenDenseDrafter.seeded(model)
+    model.provider_table = _on_chains(model)  # the model's plans of a checked stack, resolved on the CPU
+    text = TextIO.synthetic(model.geometry.vocab)
+    _on_stated_facts(monkeypatch)
+    held, copied = drafter.load_bytes(), drafter.copy_bytes()
+    assert copied["weights"] == 2 * (held["weights"] - 4 * 64512), "a copy: two bytes per element; the codes: one, and an fp32 scale per weight row"
+
+    def reported(draft_tokens=5, stack="native", position=7, **overrides):
+        session = Session(model, text, draft_tokens=draft_tokens, drafter=drafter, stack=stack, device="cpu", overrides=overrides)
+        session.resolve()
+        # the arithmetic of a report reads where the session stands and what its record kept: stated here, nothing is loaded or run
+        session.state, session.record = SimpleNamespace(position=position), session._record(0)
+        return session, session.report()
+
+    session, report = reported()
+    assert session.draft_plan["draft.projection"].stored_weights and not session.draft_plan["draft.head"].stored_weights
+    assert report.pass_bytes == drafter.bytes_per_pass(7, stored=("draft.projection",))
+    copies = drafter.bytes_per_pass(7)
+    assert report.pass_bytes["weights"] == copies["weights"] and copies["copies"] - report.pass_bytes["copies"] == copied["weights"] - held["weights"]
+    moved = report.bytes["copies"] + report.bytes["state"]
+    line = next(line for line in report.text().splitlines() if line.startswith("bytes per step "))
+    assert line.endswith(
+        f"+ drafter 5 x {copies['weights'] / 1e9:.2f} GB; this stack moves {(moved + 5 * report.pass_bytes['copies']) / 1e9:.2f} GB (arithmetic, not a measurement)"
+    )
+    # the multiply on its chain reads the copies: the stack's own choice at the rows of a wide first pass, a selected chain, another stack
+    for chain in (dict(draft_tokens=32), dict(stack="fe-cublas"), {"draft.projection": "torch_ref.linear"}):
+        session, report = reported(**chain)
+        assert not session.draft_plan["draft.projection"].stored_weights and report.pass_bytes == copies, chain
+
+
 def test_the_last_line_of_a_run_says_what_served_the_drafter_and_what_the_run_selected(monkeypatch):
     """The line of a run with draft tokens that says what served the drafter's passes is read from the drafter's plan: the
     blocks on provider kernels, the blocks on reference chains, and PyTorch's own call.  A block is on its chain for one

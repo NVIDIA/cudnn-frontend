@@ -86,7 +86,7 @@ import json
 import os
 import zlib
 from dataclasses import dataclass, field, replace
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 
@@ -122,6 +122,9 @@ NORMS = (
     ("post_norm", "layers.0.post_attention_layernorm"),
     ("final_norm", "norm"),
 )
+#: the blocks of a pass that multiply on a weight of the drafter's load, each with what it reads there (a key of ``load_bytes``
+#: and of ``copy_bytes``): the five weights, and the listed head rows
+WEIGHT_READS = {"draft.projection": "weights", "draft.head": "head"}
 #: the weight rows a reference multiply converts to fp64 at a time (``torch_ref.linear``): what a pass's working memory follows
 REFERENCE_CHUNK = 8192
 READS = "it reads a drafter stored in bf16, whose multiplies it quantises to 8 bits when it loads"
@@ -542,15 +545,24 @@ class QwenDenseDrafter:
             chunks.append(min(REFERENCE_CHUNK, sum(shape[0] for shape in shapes)) * shapes[0][1])
         return 2 * 8 * max(chunks)
 
-    def bytes_per_pass(self, positions: int = 0) -> Dict[str, int]:
+    def bytes_per_pass(self, positions: int = 0, stored: Sequence[str] = ()) -> Dict[str, int]:
         """What one pass at one row reads, in bytes: arithmetic on the tensor list, not a measurement.  ``weights``: the five
         weights, the norm weights and the listed head rows in the formats a load holds them (``load_bytes``), one row of
         the model's embedding table, and the cache up to ``positions`` positions (keys and values); ``copies``: the same
-        with the five weights and the head rows as the bf16 copies the reference blocks multiply on (``copy_bytes``) --
-        what a pass moves while its blocks are reference chains."""
-        g, held = self.geometry, self.load_bytes()
+        as the blocks of a pass read it -- the five weights and the head rows as the bf16 copies the reference blocks
+        multiply on (``copy_bytes``), but the weight of a block of ``stored`` in the format the load holds: the blocks of
+        the drafter's plan whose provider multiplies on the stored format (``Block.stored_weights``), named by block
+        (``WEIGHT_READS``: ``draft.projection`` reads the five weights, ``draft.head`` the listed head rows).  With no
+        such block it is what a pass moves while its blocks are reference chains.  A ``ValueError`` names a block of
+        ``stored`` that multiplies on no weight of the load."""
+        unknown = [name for name in stored if name not in WEIGHT_READS]
+        if unknown:
+            raise ValueError(f"{', '.join(unknown)} multiplies on no weight of the drafter's load; the blocks that do: {', '.join(WEIGHT_READS)}")
+        g, held, copied = self.geometry, self.load_bytes(), self.copy_bytes()
+        on_stored = {WEIGHT_READS[name] for name in stored}
         row = 2 * g.hidden + 2 * g.attn_kv_heads * positions * g.attn_head_dim * 2
-        return {"weights": sum(held.values()) + row, "copies": sum(self.copy_bytes().values()) + held["norms"] + row}
+        read = sum(held[part] if part in on_stored else count for part, count in copied.items())
+        return {"weights": sum(held.values()) + row, "copies": read + held["norms"] + row}
 
     def manifest_text(self) -> str:
         """The manifest as a run prints it: no path, a file by its own name."""

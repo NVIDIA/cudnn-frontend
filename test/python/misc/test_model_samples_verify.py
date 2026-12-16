@@ -3060,6 +3060,18 @@ def test_the_report_of_a_speculative_session():
         and alone["copies"] - alone["weights"] == 849346560 + 671088640 - 424931328 - 189005824
     )
     assert behind["weights"] - alone["weights"] == behind["copies"] - alone["copies"] == 2051 * position
+    # ... and where a block of the pass multiplies on the stored format, its weight is read there: the five multiplies on their 8-bit codes
+    # and fp32 row scales (half the bytes of their copies), the head still on the copy of its listed rows
+    assert drafter.bytes_per_pass(stored=()) == alone and drafter.bytes_per_pass(2051, stored=()) == behind
+    on_codes = drafter.bytes_per_pass(stored=("draft.projection",))
+    assert on_codes["weights"] == alone["weights"] and alone["copies"] - on_codes["copies"] == 849346560 - 424931328 == 424415232
+    assert on_codes["copies"] == 424931328 + 671088640 + drafter.load_bytes()["norms"] + 2 * g.hidden == 1096082432
+    every = drafter.bytes_per_pass(2051, stored=("draft.projection", "draft.head"))
+    assert every["copies"] == every["weights"] == behind["weights"], "every weight on its stored format: what the load holds"
+    with pytest.raises(
+        ValueError, match=r"^draft\.silu_mul multiplies on no weight of the drafter's load; the blocks that do: draft\.projection, draft\.head$"
+    ):
+        drafter.bytes_per_pass(stored=("draft.projection", "draft.silu_mul"))
     # the steps of the acceptance lines are the run's, not the record's: a session that records three steps and runs eight reports eight
     _, short, prompts, stream = _speculative(1, 5, drafter=_seeded_drafter, record_steps=3)
     _, scheduled, _ = _speculative_loop(short, prompts, stream)
