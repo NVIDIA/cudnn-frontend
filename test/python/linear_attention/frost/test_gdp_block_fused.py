@@ -554,6 +554,92 @@ def test_a_replayed_stateless_call_declines_a_saved_record_it_cannot_write():
         saved_graph.backward()
 
 
+def test_a_saved_field_may_share_a_version_counter_with_an_input_of_a_call_with_grad():
+    """``x`` and fields of the record as disjoint views of one tensor share its version counter: the call's bump of the
+    fields comes in front of the versions autograd keeps of its inputs, so the backward runs."""
+    device = served_device()
+    model = Model(6, 1, device)
+    x = model.rows(30, 6)
+    cu = torch.tensor([0, 30], dtype=torch.int32, device=device)
+    with torch.no_grad():
+        apart = saved_record(6, 30, device)
+        want = model.block(x, cu, *model.weights, saved=apart).clone()
+    grads = []
+    for shared in (False, True):
+        saved = saved_record(6, 30, device)
+        rows = x.clone()
+        if shared:
+            flat = torch.zeros(x.numel() + saved.q.numel() + saved.core.numel(), dtype=torch.bfloat16, device=device)
+            rows = flat[: x.numel()].view(x.shape).copy_(x)
+            q = flat[x.numel() : x.numel() + saved.q.numel()].view(saved.q.shape)
+            saved = entry.dataclasses.replace(saved, q=q, core=flat[x.numel() + saved.q.numel() :].view(saved.core.shape))
+            assert rows._version == q._version  # one counter
+        weights = [*model.weights[:3], model.weights[3].clone().requires_grad_()]
+        out = model.block(rows, cu, *weights, saved=saved)
+        assert bits_equal(out.detach(), want) and bits_equal(rows, x), shared
+        for name in entry.SAVED_NAMES:
+            assert bits_equal(getattr(saved, name), getattr(apart, name)), (shared, name)
+        out.float().sum().backward()
+        grads.append(weights[3].grad.float())
+    assert bool(torch.isfinite(grads[0]).all()) and float((grads[0] - grads[1]).abs().max()) <= 1e-3 * float(grads[0].abs().max())
+
+
+def test_a_call_declined_in_front_of_its_first_launch_bumps_no_version(monkeypatch):
+    """A graph that saved a buffer stays valid through a call its checks decline (nothing was written); a failure
+    behind the first launch still moves the versions of what the call may have written."""
+    from cudnn.linear_attention.frost.kernel import gdp_block_f16 as kernels
+
+    device = served_device()
+    model = Model(6, 2, device)
+    x = model.rows(30, 6)
+    cu = torch.tensor([0, 30], dtype=torch.int32, device=device)
+    index = torch.zeros(1, dtype=torch.int32, device=device)
+    slots = dict(state=model.state, open_chunk=model.open_chunk, conv_state=model.conv_state)
+
+    def versions(*tensors):
+        return [t._version for t in tensors]
+
+    short = saved_record(6, 29, device, fill=1)
+    earlier = (short.gate * torch.ones((), device=device, requires_grad=True)).sum()
+    out = torch.zeros(30, 6 * V, dtype=torch.bfloat16, device=device)
+    fields = [getattr(short, name) for name in entry.SAVED_NAMES]
+    before = versions(out, *fields)
+    for grad in (False, True):
+        with pytest.raises(ValueError, match="saved.q must be"):
+            model.block(x.clone().requires_grad_(grad), cu, *model.weights, out=out, saved=short)
+    assert versions(out, *fields) == before
+    earlier.backward()  # the graph on the record's gate is intact
+    written = (out, model.state, model.open_chunk, model.conv_state)
+    before = versions(*written)
+    with pytest.raises(TypeError, match="open_chunk is missing"), torch.no_grad():
+        model.block(x, cu, *model.weights, **{**slots, "open_chunk": None}, state_indices=index, positions=index, out=out)
+    with pytest.raises(ValueError, match="state must be"), torch.no_grad():
+        model.block(x, cu, *model.weights, **{**slots, "state": model.state[:, :, :, :-1]}, state_indices=index, positions=index, out=out)
+    with pytest.raises(ValueError, match="out must be"), torch.no_grad():
+        model.block(x, cu, *model.weights, out=out[:29])
+    assert versions(*written) == before
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("the post launch failed")
+
+    monkeypatch.setattr(kernels, "run_post", broken)
+    rows = model.rows(33, 7)  # a row count no earlier call had: the launcher runs the call's Python
+    cu = torch.tensor([0, 33], dtype=torch.int32, device=device)
+    record = saved_record(6, 33, device)
+    out = torch.zeros(33, 6 * V, dtype=torch.bfloat16, device=device)
+    fields = [getattr(record, name) for name in entry.SAVED_NAMES]
+    for grad in (False, True):
+        before = versions(out, *fields)
+        with pytest.raises(RuntimeError, match="the post launch failed"):
+            model.block(rows.clone().requires_grad_(grad), cu, *model.weights, out=out, saved=record)
+        assert all(now > was for now, was in zip(versions(out, *fields), before)), grad
+    written = (out, model.state, model.open_chunk, model.conv_state)
+    before = versions(*written)
+    with pytest.raises(RuntimeError, match="the post launch failed"), torch.no_grad():
+        model.block(rows, cu, *model.weights, **slots, state_indices=index, positions=index, out=out)
+    assert all(now > was for now, was in zip(versions(*written), before))
+
+
 def test_a_stateless_call_with_offsets_that_do_not_partition_the_rows_is_refused():
     device = served_device()
     model = Model(6, 1, device)
