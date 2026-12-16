@@ -817,8 +817,8 @@ def _validate_cfg_d512(cfg: CfgBwdD512) -> None:
         #
         # An EMPTY kv range (which bottom-right and SWA both admit) needs no
         # special path here: every ring except the per-tile operand one is
-        # per-kv-iteration, so a zero-trip loop fires nothing, and
-        # `_residual_depth(0, stages)` is 0. The three conditions that make that
+        # per-kv-iteration, so a zero-trip loop fires nothing, and the exit
+        # drains walk the whole ring at each slot's last-release parity. The three conditions that make that
         # safe all hold -- all four CTAs derive IDENTICAL bounds (they are keyed
         # on the cluster's q span), `read_tile_id_arrive` sits ABOVE the kv loop,
         # and the cast/xfer buffers are not aliased into the operand slab.
