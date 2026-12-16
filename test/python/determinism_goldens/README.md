@@ -20,7 +20,7 @@ every plan the backward offers:
   Q / K / V / dO is redrawn.
 
 With a sink, a backend plan whose dSink moves between launches (within a relative 1e-5) makes the cell xfail; a FROST
-plan doing so fails. Packed THD with a sink skips below cuDNN 9.26, where no plan exists.
+plan doing so fails. Packed THD with a sink skips below cuDNN 9.26, and packed THD skips on SM120 / SM121, where no plan exists.
 
 | GPU | Runtime | Command (from `test/python`) | Result |
 | --- | --- | --- | --- |
@@ -30,6 +30,7 @@ plan doing so fails. Packed THD with a sink skips below cuDNN 9.26, where no pla
 | B200 | cuDNN 9.24.0.43, same | same | 12 passed, 6 xfailed, 6 skipped (THD + sink) |
 | B300 (SM103, 1100 W) | cuDNN 9.30.0.26, same | same | 12 passed, 12 xfailed (dSink on engines 5 / 7) |
 | DRIVE P2021 (SM100, 68 SMs) | cuDNN 9.30.0.26, same | same | 12 passed, 12 xfailed |
+| GB10 (SM121, CI) | cuDNN 9.29, CuTe DSL 4.9.0 | CI lane `python/sdpa/frost` | D64 / D128 dense: 4 passed, 4 xfailed; the 8 THD cells had no plan (now skipped as a named gap) |
 
 Plans exercised: SM90 `sdpa_bwd_sm90` (dense, no sink) and backend engines 6 and 7; SM100 / SM103
 `sdpa_bwd_sm100_d128_pair` (dense D64 / D128, no sink), `sdpa_bwd_sm100_d256` (dense and THD at all three widths, no

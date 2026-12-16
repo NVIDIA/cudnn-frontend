@@ -1335,6 +1335,9 @@ Gaps:
   (cuDNN 9.30.0.26) gave 20 different dSink byte patterns, within a relative 1e-6 of its magnitude. The sink cells
   xfail on this. Packed THD with a sink has no plan below cuDNN 9.26.
 - **SM90 packed THD.** `sdpa_bwd_sm90` serves dense graphs only, so packed THD runs on backend engine 6, which passes.
+- **SM120 / SM121 packed THD.** No plan: the FROST THD row declines deterministic mode and the backend has no
+  deterministic THD backward on SM8x / SM12x. Dense cells pass on GB10 (cc 12.1, cuDNN 9.29), the sink cells xfail on
+  dSink.
 - **SM107** is unverified here; the SM107 class serves D64 and D128 only.
 
 ## SM90 D512-body additive-bias forward
