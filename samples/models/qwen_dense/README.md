@@ -2125,7 +2125,7 @@ tokens to a quarter of those rows each: 256 today) runs every attention layer on
 EXTEND form with 8-bit projections and bf16 attention (provider key `fe.gated_attention_block_extend`): ONE call per
 attention layer over the whole chunk, from the 8-bit operand of the in-projection to the layer's branch. The table of
 such a pass names the block in the layer's row
-(`attention.prompt ... cuDNN FE  cudnn.GatedAttentionBlockFwd  1 sequence x 2-1,024 tokens, ... pages of 64`) and
+(`attention.prompt ... cuDNN FE  cudnn.GatedAttentionBlockFwd [thd True, ...]  1 sequence x 2-1,024 tokens, ... pages of 64`) and
 counts it under `cuDNN FE`. The rows' upper ends are read from `PASS_ROWS`, not written beside it: whoever changes the
 rows of a pass changes what these rows claim, and runs the block's cells -- which take their longest prompt from the
 same name -- at the new length first. Every other shape, stack and class keeps the reference chain: the other sequence
@@ -2140,13 +2140,18 @@ counts, the stacks `fe-cublas` and `reference`, and every class the block's call
 | gate, 8-bit cast, out-projection | the gate on bf16 rows, the cast at the layer's static scale, the out-projection on its stored codes |
 
 A call is eight launches, in that order -- the multiply, the norm and rotation, the cache write, the attention's setup,
-the attention, the gate, the cast and the multiply again -- with nothing launched between them. The block is declared
-for the exact shape of a call (`sequences x tokens` rows, no pad row) on the session's own pool and page table, once
-per shape: the full chunk's declaration is made and compiled while the run is planned, before the load, and the
-declaration of any other chunk size at the first pass of that size (minutes on the first run of a machine, nothing on a
-later one). The scales of a layer are the block's four per-tensor scalars, written in front of a call whose scales
-are not those of the call before it. At one sequence the cos / sin rows and the slots are views of the state's tables;
-at four they are copied sequence by sequence into buffers of the declaration, one launch each.
+the attention, the gate, the cast and the multiply again -- with nothing launched between them. The block is called in
+the form its row names (`thd True, cu_seqlens True, kv_source paged, paged_kv_page_size 64, quant bf16_attention`: the
+adapter passes exactly these) and declared for the exact shape of a call (`sequences x tokens` rows, no pad row) on
+the session's own pool and page table, once per shape. The full chunk's declaration is made and compiled while the run
+is planned, before the load, in the layout the session's state will have -- the pages of its capacity, the page-table
+row of the run's maximum length -- so the first pass of a full chunk calls the declaration its plan made; the load
+launches it once where a full chunk fits the pages a sequence owns. The declaration of any other chunk size is made at
+the first pass of that size (minutes on the first run of a machine, nothing on a later one). The scales of a layer are
+the block's four per-tensor scalars, written in front of a call whose scales are not those of the call before it; a
+model with several attention layers shares one declaration among them. At one sequence the cos / sin rows and the
+slots are views of the state's tables; at four they are copied sequence by sequence into buffers of the declaration,
+one launch each.
 
 The block is not the layer's reference chain at other rounding points alone -- its attention runs over the chunk at
 once -- so its call is held to a **band** against the chain kept stage by stage (`tie_out`, band
@@ -2162,9 +2167,19 @@ once -- so its call is held to a **band** against the chain kept stage by stage 
 Printed with the line and not gated: how far the rows the block wrote and its 8-bit codes are from the chain's own
 bytes -- the block rounds its keys, values and gated output at other points than the chain -- and the distance of the
 gated output element by element, counted against 0.02 below magnitude 2 and from it on. That is the bar of the block's
-own tests against their twin, which rounds where the block rounds. Against this sample's chain it has not held in every
-run: one element of 798,687 was three bf16 values away (-1.28125 against -1.2578125, a row of six keys), where the
-largest distance of the other runs was two. So the number is asserted nowhere in the sample.
+own tests against their twin, which rounds where the block rounds. **Against this sample's chain it is not held element
+by element**, and the distance grows with the data: on seeded weights single elements in a million lie beyond 0.02
+(0.0234); on the published checkpoint, over the 16 attention layers of a prompt of 58 tokens, 178 of 5,686,445
+elements below magnitude 2 did, the largest 0.1016 away, and 1,136 of 15,187 from that magnitude on, the largest 0.25
+-- with every cosine at 0.9998 or above. So the number is asserted nowhere in the sample, and a call on another
+layer's scales or norm weights can stay inside the cosine.
+
+What no line of the band holds is held where it can be held byte for byte, without a GPU
+(`test/python/misc/test_model_samples_prompt_block.py`, on a block that records its calls): the operands the adapter
+hands the block for a layer are that layer's -- its stored codes, its norm weights, its four scales in effect at the
+call --, the cos / sin rows are the state's rows of the call's positions, and the slots, the page table and the
+lengths are those of the call. Two items of the block's contract are judged nowhere in this sample and rest on the
+block's own tests: that a prompt leaves the same rows whatever chunks it is fed in, and whatever the page of the pool.
 
 **What the route costs on a provider stack today.** The reference chains of a pass multiply on bf16 copies of the
 weights. The plan of a pass is one of the session's plans, so the load of a session with a pass keeps a bf16 copy of
@@ -2224,7 +2239,7 @@ the same call (`tie_out.PassTap`), and prints the band under it:
 
 ```
   next token        the ids behind the prompt and behind each of its 1 part are those of the decode steps    PASS
-  block of a pass   attention.prompt on cudnn.GatedAttentionBlockFwd, 1 call: branch cosine >= 0.999875, gated output cosine >= 0.999989; 399,339 gated elements below magnitude 2, largest distance 0.015625; ...    PASS
+  block of a pass   attention.prompt on cudnn.GatedAttentionBlockFwd, 1 call: branch cosine >= 0.999875, gated output cosine >= 0.999989; 399,339 gated elements below magnitude 2, 0 of them beyond 0.02, largest distance 0.015625; ...    PASS
     band: against the reference chain of the layer, per call: the branch and the gated attention output of every sequence at a cosine above 0.999; ...
 ```
 

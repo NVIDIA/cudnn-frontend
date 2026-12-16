@@ -607,6 +607,7 @@ class Session:
             "check_kernels": self.check_kernels,
             "merge_rule": self.merge_rule,
             "max_model_len": self.max_model_len,
+            "capacity": self.capacity,  # with the maximum length, the layout of the state a block is handed: its pool and its page table
             **more,
         }
         facts = self.device if self.device.type == "cuda" else blocks.DeviceFacts((0, 0), "cpu")

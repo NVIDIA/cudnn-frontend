@@ -282,6 +282,10 @@ PREPARE_ARGUMENTS = {
     "PDL": "pdl",
     "PDL_RELEASE": "pdl_release",
 }
+#: the fields of the form of ``cudnn.GatedAttentionBlockFwd`` a provider row names, under the block's own names: the layout
+#: of its rows, of its lengths and of its attention cache, the page of that cache, and the precision -- the constructor of
+#: the block's ``QuantSpec`` that takes a layer's four scales.  A row names every one of them
+BLOCK_ARGUMENTS = ("thd", "cu_seqlens", "kv_source", "paged_kv_page_size", "quant")
 #: a field of the form of ``cudnn.RowQuantizeFp4Decode`` a provider row names -> the constructor argument that sets it.  A row
 #: names all three: the row width, and the two launch knobs each by itself -- the release is never left to follow the wait
 ROW_QUANTIZE_ARGUMENTS = {"WIDTH": "width", "PDL": "pdl", "PDL_RELEASE": "pdl_release"}
@@ -997,13 +1001,25 @@ class AttentionPrepareDecodeBlock(EntryBlock):
         return q_out, gate_out.view(rows, -1)  # the tensors the entry wrote: the gates as the rows the gate block reads
 
 
-#: the declarations of ``cudnn.GatedAttentionBlockFwd`` of the process, one per (device, widths, sequences, tokens per
-#: sequence, layout of the pool and of the page table): each with the workspace, the constant row starts and the buffers
-#: of the operands the adapter forms per call.  A declaration compiles once, and every session shares it
+#: the declarations of ``cudnn.GatedAttentionBlockFwd`` of the process, one per (device ordinal, form, widths, sequences,
+#: tokens per sequence, layout of the pool and of the page table): each with the workspace, the constant row starts and
+#: the buffers of the operands the adapter forms per call.  A declaration compiles once, and every session shares it
 _BLOCKS: dict = {}
 
 
-class GatedAttentionBlockExtendBlock(EntryBlock):
+def _ordinal(device) -> tuple:
+    """A device as the key of a cache of the process: its type and its ordinal -- of ``cuda`` without one, the current
+    device's, so ``cuda`` and ``cuda:0`` are one key."""
+    import torch
+
+    device = torch.device(device)
+    index = device.index
+    if index is None and device.type == "cuda":
+        index = torch.cuda.current_device()
+    return device.type, index
+
+
+class GatedAttentionExtendBlock(EntryBlock):
     """``cudnn.GatedAttentionBlockFwd`` in its EXTEND form with 8-bit projections and bf16 attention: an attention layer of
     a prompt pass in ONE call, from the 8-bit operand of its in-projection to its branch ``[rows, hidden]`` bf16 -- the
     in-projection on the stored codes, the norm and the rotation of queries and keys, the keys and values of the chunk
@@ -1012,10 +1028,13 @@ class GatedAttentionBlockExtendBlock(EntryBlock):
     by sequence, ``tokens`` per sequence; behind it the pool holds ``tokens`` positions more per sequence, where the
     decode step's preparation and attention read them next.
 
-    The block is declared for the exact shape of a call -- ``sequences x tokens`` rows, no pad row -- on the session's
-    own pool and page table, once per shape and layout (``_BLOCKS``); a plan makes the declaration and compiles it
-    on scratch operands of the run's layout before the load (``first_use``).  The scales of a layer are the block's
-    four per-tensor scalars, written before every call (``update_quant_scales``: three fills on the launch stream).
+    The block is called in the form its row names (``BLOCK_ARGUMENTS``) and declared for the exact shape of a call --
+    ``sequences x tokens`` rows, no pad row -- on the session's own pool and page table, once per shape and layout
+    (``_BLOCKS``); a plan makes the declaration and compiles it before the load, on scratch operands in the layout
+    the session's state will have: the pages of its capacity and the page-table row of the run's maximum length
+    (``first_use``, ``_layout``), so the first pass finds the declaration its plan made.  The scales of a layer are
+    the block's four per-tensor scalars, written before every call (``update_quant_scales``: three fills on the
+    launch stream).
 
     What the adapter hands the block beside the tensors of the call: the in-projection in the block's band order,
     which the load keeps for it (``stored_operands``), and the out-projection's stored codes; per layer the two norm
@@ -1031,14 +1050,14 @@ class GatedAttentionBlockExtendBlock(EntryBlock):
     #: attention's setup, the attention, the gate, the 8-bit cast, the out-projection (the multiply's kernel a second time).
     #: Held by name and place: the block states no symbols and no launch shape, and nothing is launched between the eight
     kernels = (
-        Kernel("block_fp8_matmul", "cuDNN FE", "exact", launches=1),
-        Kernel("block_qk_norm_rope", "cuDNN FE", "exact", launches=1),
-        Kernel("block_cache_write", "cuDNN FE", "exact", launches=1),
-        Kernel("block_attention_setup", "cuDNN FE", "exact", launches=1),
-        Kernel("block_attention", "cuDNN FE", "exact", launches=1),
-        Kernel("block_gate", "cuDNN FE", "exact", launches=1),
-        Kernel("block_quantize_fp8", "cuDNN FE", "exact", launches=1),
-        Kernel("block_fp8_matmul", "cuDNN FE", "exact", launches=1),
+        Kernel("attention_block_fp8_matmul", "cuDNN FE", "exact", launches=1),
+        Kernel("attention_block_qk_norm_rope", "cuDNN FE", "exact", launches=1),
+        Kernel("attention_block_cache_write", "cuDNN FE", "exact", launches=1),
+        Kernel("attention_block_attention_setup", "cuDNN FE", "exact", launches=1),
+        Kernel("attention_block_attention", "cuDNN FE", "exact", launches=1),
+        Kernel("attention_block_gate", "cuDNN FE", "exact", launches=1),
+        Kernel("attention_block_quantize_fp8", "cuDNN FE", "exact", launches=1),
+        Kernel("attention_block_fp8_matmul", "cuDNN FE", "exact", launches=1),
     )
     first_version = "1.36.0"
     cache_page = 64  # the block writes and reads a pool of pages of that many positions
@@ -1079,7 +1098,39 @@ class GatedAttentionBlockExtendBlock(EntryBlock):
         if installed is None or not serves_floor(installed, DSL_FLOOR):
             raise NotImplementedError(f"{self.entry} needs nvidia-cutlass-dsl >= {floor}; this is {installed or 'not installed'}")
 
+    def _arguments(self) -> dict:
+        """The form the row names, as the block's constructor takes it.  A field this adapter cannot pass, a form that
+        leaves one of them to the block's own default, and a page other than the one this adapter tells the session to
+        build its state in are wrong tables."""
+        form = dict(self.row.form)
+        unknown = [name for name in form if name not in BLOCK_ARGUMENTS]
+        missing = [name for name in BLOCK_ARGUMENTS if name not in form]
+        if unknown or missing:
+            what = f"names {', '.join(unknown)}" if unknown else f"does not name {', '.join(missing)}"
+            raise ValueError(
+                f"provider row {self.row.key}: its form {what}; this adapter passes {', '.join(BLOCK_ARGUMENTS)} to {self.entry}, "
+                "and never leaves one of them to the block's own default"
+            )
+        if form["paged_kv_page_size"] != self.cache_page:
+            raise ValueError(
+                f"provider row {self.row.key}: its form says paged_kv_page_size {form['paged_kv_page_size']!r}; this adapter has the session build "
+                f"its attention cache in pages of {self.cache_page} positions"
+            )
+        return form
+
+    def _quant(self, scales: tuple):
+        """The block's precision for a layer's four scales: the constructor of its ``QuantSpec`` the row's form names."""
+        from cudnn.gated_attention_block import QuantSpec
+
+        make = getattr(QuantSpec, str(self._arguments()["quant"]), None)
+        if make is None:
+            raise ValueError(
+                f"provider row {self.row.key}: its form says quant {self._arguments()['quant']!r}, which is no constructor of the block's QuantSpec"
+            )
+        return make(*scales)
+
     def check_support(self, sequences: int, tokens: int) -> None:
+        self._arguments()
         self._check_package()
         if tokens < 2:
             raise ValueError(
@@ -1096,20 +1147,32 @@ class GatedAttentionBlockExtendBlock(EntryBlock):
         return self._twin
 
     def serving(self):
-        return self.entry, ()
+        """What served the last call: the fields of the row's form as the declaration that was called states them -- read
+        from that object, never from the row.  Before the first call nothing has served."""
+        import torch
+
+        if self._last is None:
+            return self.entry, ()
+        block = self._last.block
+        stated = {name: getattr(block, name, None) for name in BLOCK_ARGUMENTS}
+        held = stated["quant"]  # the QuantSpec of the declaration: its attention dtype says which constructor makes it
+        stated["quant"] = "bf16_attention" if getattr(held, "attention_dtype", None) is torch.bfloat16 else type(held).__name__
+        return self.entry, tuple(stated.items())
 
     def launch_facts(self, rows: int, site: str = ""):
         return None  # the block states no launch facts: its kernels are held by name
 
     # ------------------------------------------------------------------ the declaration
     def _layout(self, sequences: int, tokens: int) -> tuple:
-        """``(pages a sequence owns, entries of a page-table row)`` of the state a session of this run builds for ``tokens``
-        tokens per sequence at most: the pages of the run's maximum length (``options["max_model_len"]``)."""
+        """``(pages a sequence owns, entries of a page-table row)`` of the state the session of this plan builds, by the
+        state's own two rules (``state.PageTable``): the pages of the session's capacity (``options["capacity"]``) and
+        the page-table row of the run's maximum length (``options["max_model_len"]``).  A plan no session made states
+        neither: the layout of a state of ``tokens`` positions."""
         from ..state import PageTable
 
-        length = int(self.options.get("max_model_len") or tokens)
-        pages = -(-length // self.cache_page)
-        return pages, PageTable.width(self.cache_page, pages, length)
+        capacity = int(self.options.get("capacity") or self.options.get("max_model_len") or tokens)
+        pages = PageTable.pages(self.cache_page, capacity)
+        return pages, PageTable.width(self.cache_page, pages, int(self.options.get("max_model_len") or capacity))
 
     def _declared(self, device, sequences: int, tokens: int, k_pool, v_pool, blocks, scales: tuple):
         """The declaration for ``sequences x tokens`` rows on a pool and a page table of this layout, compiled; built at
@@ -1117,8 +1180,10 @@ class GatedAttentionBlockExtendBlock(EntryBlock):
         import torch
 
         g = self.model.geometry
+        form = self._arguments()
         key = (
-            str(device),
+            _ordinal(device),
+            tuple(form.items()),
             (g.hidden, g.attn_heads, g.attn_kv_heads, g.attn_head_dim, g.rotary_dim, float(getattr(self.model, "norm_eps", 1e-6))),
             sequences,
             tokens,
@@ -1130,7 +1195,7 @@ class GatedAttentionBlockExtendBlock(EntryBlock):
             return made
         from types import SimpleNamespace
 
-        from cudnn.gated_attention_block import GatedAttentionBlockFwd, QuantSpec
+        from cudnn.gated_attention_block import GatedAttentionBlockFwd
 
         rows, bf16 = sequences * tokens, dict(dtype=torch.bfloat16, device=device)
         codes = dict(dtype=torch.float8_e4m3fn, device=device)
@@ -1149,17 +1214,13 @@ class GatedAttentionBlockExtendBlock(EntryBlock):
         block = GatedAttentionBlockFwd(
             *samples,
             attention_block_geometry(self.model),
-            thd=True,
             num_sequences=sequences,
             max_seq_len=rows,
-            cu_seqlens=True,
             token_capacity=rows,
-            paged_kv_page_size=self.cache_page,
-            kv_source="paged",
             sample_k_cache=k_pool,
             sample_v_cache=v_pool,
             sample_block_table=blocks,
-            quant=QuantSpec.bf16_attention(*scales),
+            **{**form, "quant": self._quant(scales)},  # the form the row names, and nothing else that fixes the block's kernels
         )
         block.check_support()
         block.compile()
@@ -1238,6 +1299,10 @@ class GatedAttentionBlockExtendBlock(EntryBlock):
     def compile(self, sequences: int, tokens: int) -> None:
         try:
             made, operands, tables = self._scratch(sequences, tokens)  # declared while the run was planned (``first_use``): found, not built
+            if tokens > self._layout(sequences, tokens)[0] * self.cache_page:
+                # a chunk longer than the pages a sequence of this session owns: the session refuses it past its capacity, so
+                # no pass calls this declaration, and a launch of it would hand the block slots and lengths past its pool
+                return
             made.block.execute(*operands, **tables)  # a launch of the compiled kernels at the run's shape, before the first pass
             made.scales = None
         except NotImplementedError as error:  # after the plan nothing skips: the sentence says whose the decline is
@@ -1280,8 +1345,6 @@ class GatedAttentionBlockExtendBlock(EntryBlock):
     def __call__(self, q, in_proj, params, out_quant, out_proj, cache, position, tokens):
         import torch
 
-        from cudnn.gated_attention_block import QuantSpec
-
         other = "the weights of this session were loaded for another plan (plan every session of a run before the first load: Session.plan_table)"
         if not isinstance(cache, PagedKvCache) or cache.page != self.cache_page or cache.table.blocks is None:
             has = (
@@ -1316,7 +1379,7 @@ class GatedAttentionBlockExtendBlock(EntryBlock):
         except NotImplementedError as error:
             raise RuntimeError(self._declined(error, "the declaration of this call")) from error
         if made.scales != scales:  # another layer's: three fills on the launch stream, in front of the block's kernels
-            made.block.update_quant_scales(QuantSpec.bf16_attention(*scales))
+            made.block.update_quant_scales(self._quant(scales))
             made.scales = scales
         cos, sin = self._rotary_rows(table)
         if sequences == 1:  # the rows of the tables as they are: views

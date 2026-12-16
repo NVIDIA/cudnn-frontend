@@ -320,13 +320,13 @@ def test_canonical_ids_of_the_kernel_families_a_sample_launches():
         "cublaslt_fp8_gemm",
         "fi_decode_attention",
         # the stages of one call of the gated attention block (a prompt pass's attention layer)
-        "block_fp8_matmul",
-        "block_qk_norm_rope",
-        "block_cache_write",
-        "block_attention_setup",
-        "block_attention",
-        "block_gate",
-        "block_quantize_fp8",
+        "attention_block_fp8_matmul",
+        "attention_block_qk_norm_rope",
+        "attention_block_cache_write",
+        "attention_block_attention_setup",
+        "attention_block_attention",
+        "attention_block_gate",
+        "attention_block_quantize_fp8",
     } and judged <= set(named), "a pattern of its own each"
     # the library's kernels: both classes of its 4-bit multiply under one id; for its 8-bit multiply the cuBLASLt kernel of
     # 8-bit operands and the library's own CUTLASS multiply (a mangled name), each in front of the family it would fall to

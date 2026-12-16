@@ -597,6 +597,12 @@ def _pass_row(key: str, how: str = "reference chain") -> ProviderRow:
 BLOCK_WIDTHS = (("hidden", 5120), ("attn_heads", 24), ("attn_kv_heads", 4), ("attn_head_dim", 256), ("rotary_dim", 64))
 
 
+#: the form ``cudnn.GatedAttentionBlockFwd`` is called in, under the block's own names: token rows of several sequences
+#: with their row starts, the attention cache a pool of pages of ``ATTENTION_PAGE`` positions read through a page table
+#: (the block's EXTEND form), 8-bit projections around a bf16 attention (the constructor of the block's ``QuantSpec``)
+BLOCK_FORM = (("thd", True), ("cu_seqlens", True), ("kv_source", "paged"), ("paged_kv_page_size", ATTENTION_PAGE), ("quant", "bf16_attention"))
+
+
 def _block_row(sequences: int, tokens: int) -> ProviderRow:
     """A row of the attention layer of a prompt pass on ``cudnn.GatedAttentionBlockFwd``: its EXTEND form with 8-bit
     projections and bf16 attention, one call per attention layer over a chunk of ``2`` to ``tokens`` tokens of each of
@@ -613,6 +619,7 @@ def _block_row(sequences: int, tokens: int) -> ProviderRow:
             f"pages of {ATTENTION_PAGE}"
         ),
         band="attention_block_extend",
+        form=BLOCK_FORM,
         rows=(2, PASS_ROWS),
         widths=BLOCK_WIDTHS,
     )

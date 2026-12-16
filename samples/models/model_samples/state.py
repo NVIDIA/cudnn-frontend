@@ -168,6 +168,11 @@ class PageTable:
         return torch.stack([torch.cat(rope_cos_sin(position, rotary_dim, theta, device)) for position in range(capacity)])
 
     @staticmethod
+    def pages(page: int, capacity: int) -> int:
+        """The pages a sequence owns where none are stated: as many as hold ``capacity`` positions."""
+        return -(-int(capacity) // page)
+
+    @staticmethod
     def width(page: int, pages: int, max_model_len: int) -> int:
         """The entries of one sequence's row of the page table: the pages that hold ``max_model_len`` positions, or the
         sequence's own ``pages`` where those are more, rounded up to a multiple of four."""
@@ -582,7 +587,7 @@ class DecodeState:
                 raise ValueError(
                     f"the page of an attention cache is a whole number of positions from 1, and a sequence owns a whole number of pages; got page={page!r}, pages={pages!r}"
                 )
-            pages = -(-int(capacity) // page) if pages is None else pages
+            pages = PageTable.pages(page, capacity) if pages is None else pages
         self.sequences, self.capacity, self.position, self.tokens = int(sequences), int(capacity), 0, int(tokens)
         self.device = torch.device(device)
         self.page, self.pages = page, pages

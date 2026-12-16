@@ -285,8 +285,8 @@ ATTENTION_SPACINGS = 1.0
 #: with every line and gating nothing: the distance of a gated element against ``BLOCK_ABSOLUTE`` where the chain's
 #: magnitude is below ``BLOCK_SCOPE`` (the one pair of bf16 neighbours across it, ``BLOCK_ACROSS`` apart, counted with the
 #: elements from ``BLOCK_SCOPE`` on).  That is the scope and the bar of the block's own tests against THEIR twin, which
-#: rounds where the block rounds; this sample's chain rounds its keys elsewhere, and a run of this band has had one
-#: element in 798,687 three bf16 values away at magnitude 1.3 on a row of six keys.  The bar is asserted nowhere here
+#: rounds where the block rounds; this sample's chain rounds its keys elsewhere and is not within that bar element by
+#: element (the family README).  The bar is asserted nowhere here
 BLOCK_COSINE = 0.999
 BLOCK_ABSOLUTE = 2e-2
 BLOCK_SCOPE = 2.0

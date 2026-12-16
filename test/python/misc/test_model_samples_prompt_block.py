@@ -24,6 +24,10 @@ The row of the block and what holds its call:
 * a call is held to its band -- one planted defect per gated item, the printed items never gated;
 * a checked pass of a session whose block a kernel serves is held to its twin on the operands and the state of the
   call, and the ids behind the prompt to the decode steps' (a stand-in kernel: the chain with one rounding moved);
+  ids that differ fail the comparison, and the pass goes on with the block's cache, never the twin's;
+* what the adapter hands the block, on a block that records its calls: the form of the row, and per call the
+  operands, the rows of the state's tables and the scales of the layer it is called for, at two attention layers;
+  the declaration a plan makes is the one the first pass calls, in the layout of the session's state;
 * the kernels of a pass are held to its plan, the block's eight per attention layer by name, count and place, on
   constructed launch records with one planted defect per rule.
 
@@ -306,13 +310,14 @@ def _on_the_kept_order(seen):
     return make
 
 
-def _pair(model, sequences, capacity, **stand_ins):
+def _pair(model, sequences, capacity, session=None, **stand_ins):
     """Two sessions of the reference stack on one load, on the CPU: one feeds its prompt through decode steps, the other in
-    prompt passes; the plans of both are resolved with ``stand_ins`` in place.  -> ``(decode, passes)``, loaded."""
+    prompt passes; the plans of both are resolved with ``stand_ins`` in place.  ``session``: further keywords of both
+    sessions.  -> ``(decode, passes)``, loaded."""
     from model_samples import Session, TextIO
 
     text = TextIO.synthetic(model.geometry.vocab)
-    common = dict(sequences=sequences, stack="reference", device="cpu", capacity=capacity)
+    common = dict(sequences=sequences, stack="reference", device="cpu", capacity=capacity, **(session or {}))
     decode = Session(model, text, **common)
     passes = Session(model, text, share=decode, prefill=ROUTE, **common)
     with _served_by(**stand_ins):
@@ -443,7 +448,7 @@ def test_the_attention_layer_of_a_pass_has_the_blocks_rows_where_the_block_has_r
     table = configs.PROMPT_PROVIDERS
     one, four, chain = table["attention.prompt"]
     assert (one.key, four.key, chain.key) == (BLOCK_KEY, BLOCK_KEY, CHAIN_KEY)
-    assert providers.ENTRY_NAMES[BLOCK_KEY] == BLOCK_ENTRY and providers.factories()[BLOCK_KEY] is fe.GatedAttentionBlockExtendBlock
+    assert providers.ENTRY_NAMES[BLOCK_KEY] == BLOCK_ENTRY and providers.factories()[BLOCK_KEY] is fe.GatedAttentionExtendBlock
     assert BAND in tie_out.BANDS and "0.999" in tie_out.BANDS[BAND] and "0.02" in tie_out.BANDS[BAND]
     assert configs.BLOCK_WIDTHS == (("hidden", 5120), ("attn_heads", 24), ("attn_kv_heads", 4), ("attn_head_dim", 256), ("rotary_dim", 64))
     longest = {1: configs.PASS_ROWS, 4: configs.PASS_ROWS // 4}  # a full pass at either sequence count
@@ -468,7 +473,7 @@ def test_the_attention_layer_of_a_pass_has_the_blocks_rows_where_the_block_has_r
     for stack in ("native", "fe-entries"):
         for sequences, tokens in ((1, 2), (1, 64), (1, 65), (1, longest[1]), (4, 2), (4, 65), (4, longest[4])):
             key, block = served((10, 0), sequences, tokens, stack)
-            assert key == BLOCK_KEY and type(block) is fe.GatedAttentionBlockExtendBlock, (stack, sequences, tokens)
+            assert key == BLOCK_KEY and type(block) is fe.GatedAttentionExtendBlock, (stack, sequences, tokens)
         for cc, sequences, tokens in (
             ((10, 0), 2, 64),
             ((10, 0), 8, 128),
@@ -488,8 +493,16 @@ def test_the_attention_layer_of_a_pass_has_the_blocks_rows_where_the_block_has_r
     assert (block.cache_page, block.attended_tables, block.state_args, block.stored_weights) == (64, True, (5,), False)
     assert list(block.stored_operands) == [IN_AT_ATTENTION, OUT_AT_ATTENTION] and block.stored_operands[OUT_AT_ATTENTION] is None
     assert callable(block.stored_operands[IN_AT_ATTENTION]), "the in-projection in the band order, the out-projection as the checkpoint has it"
-    launched = ["block_fp8_matmul", "block_qk_norm_rope", "block_cache_write", "block_attention_setup", "block_attention", "block_gate", "block_quantize_fp8"]
-    assert [k.id for k in block.kernels] == [*launched, "block_fp8_matmul"], "in launch order: the multiply's kernel first and last"
+    launched = [
+        "attention_block_fp8_matmul",
+        "attention_block_qk_norm_rope",
+        "attention_block_cache_write",
+        "attention_block_attention_setup",
+        "attention_block_attention",
+        "attention_block_gate",
+        "attention_block_quantize_fp8",
+    ]
+    assert [k.id for k in block.kernels] == [*launched, "attention_block_fp8_matmul"], "in launch order: the multiply's kernel first and last"
     assert all(k.launches == 1 for k in block.kernels)
     assert all((k.origin, k.relation, k.shape) == ("cuDNN FE", "exact", "") for k in block.kernels), "held by name: the block states no launch shape"
     ids = [family for family, _ in census.FAMILIES]
@@ -688,12 +701,14 @@ def test_a_call_of_the_block_is_held_to_its_band():
 
 
 # ---------------------------------------------------------------------- a checked pass
-def _a_kernel_of_the_layer(model, spoil=None):
+def _a_kernel_of_the_layer(model, spoil=None, marked=None):
     """A stand-in for the block of an attention layer of a pass: the layer's chain under another type that says what the
     adapter of the block says -- the stored weights it multiplies on, the pool of pages and the tables it reads, its
     twin (the chain kept stage by stage) -- and hands the tie-out the five tensors the adapter hands it: the branch,
     the gated output, its codes, and the key and value rows of the call's positions as the pool holds them.
-    ``spoil(branch)`` changes the branch it returns."""
+    ``spoil(branch)`` changes the branch it returns.  ``marked``: a list; the stand-in then leaves one value element of
+    the first row it wrote one bf16 place off the chain's -- rows that are its own, bit for bit -- and adds, per
+    call, ``(position, the pool as the call found it, the pool as it left it)``."""
     from model_samples.providers import fe, torch_ref
 
     def make(served):
@@ -710,9 +725,13 @@ def _a_kernel_of_the_layer(model, spoil=None):
                 return self._stages
 
             def __call__(self, q, in_proj, params, out_quant, out_proj, cache, position, tokens):
+                found = cache.tensors()[0].clone() if marked is not None else None
                 out, terms = torch_ref.attention_prompt_stages(q, in_proj, params, out_quant, out_proj, cache, position, tokens, self.eps, self.acc)
                 pool, width = cache.tensors()[0], self.model.geometry.attn_head_dim
                 pages = pool.shape[0] // terms.sequences
+                if marked is not None:
+                    pool[position // 64, 0, position % 64, -1:].view(torch.int16).bitwise_xor_(1)
+                    marked.append((position, found, pool.clone()))
                 at = torch.tensor([(s * pages + (position + t) // 64, (position + t) % 64) for s in range(terms.sequences) for t in range(tokens)])
                 rows = pool[at[:, 0], :, at[:, 1]]
                 self._last = (terms.gated, terms.codes, rows[..., :width].clone(), rows[..., width:].clone())
@@ -727,7 +746,7 @@ def _a_kernel_of_the_layer(model, spoil=None):
 
 
 @contextlib.contextmanager
-def _routed_pair(model, sequences, capacity, spoil=None):
+def _routed_pair(model, sequences, capacity, spoil=None, marked=None):
     """Inside: ``_pair`` with the attention layer of a pass served by the stand-in of the block, on a row under the block's
     band, as the block's own rows carry it.  The stand-in stays in place for the plans a pass resolves at its first
     use (a chunk of another size than the full one)."""
@@ -738,20 +757,23 @@ def _routed_pair(model, sequences, capacity, spoil=None):
     table, rows = configs.PROMPT_PROVIDERS, configs.PROMPT_PROVIDERS["attention.prompt"]
     table["attention.prompt"] = [dataclasses.replace(rows[-1], band=BAND)]
     try:
-        with _served_by(torch_ref__attention_prompt=_a_kernel_of_the_layer(model, spoil)):
+        with _served_by(torch_ref__attention_prompt=_a_kernel_of_the_layer(model, spoil, marked)):
             yield _pair(model, sequences, capacity)
     finally:
         table["attention.prompt"] = rows
 
 
-def test_a_checked_pass_holds_a_block_that_a_kernel_serves_to_its_twin():
+def test_a_checked_pass_holds_a_block_that_a_kernel_serves_to_its_twin(monkeypatch):
     """A comparison of the two routes hands every call of a pass to a tap of its own (``Session.pass_tap``).  A block that
     is the reference chain runs as it is; a block that names a twin runs, then its twin from the same state, and is
-    judged by the band of its row, call by call -- the block's results are what the pass goes on with.  The byte
-    lines are then reported, because a pass ran on a kernel, and two kinds of line gate in their place: the ids
-    behind the prompt and behind every part against the decode steps', and one line per such block.  A block
-    outside its band fails the comparison by its own line; a comparison without such a block has neither line."""
+    judged by the band of its row, call by call -- the block's results are what the pass goes on with: the cache its
+    next call finds is the one it left, bit for bit, never the twin's.  The byte lines are then reported, because a
+    pass ran on a kernel, and two kinds of line gate in their place: the ids behind the prompt and behind every part
+    against the decode steps', and one line per such block.  A block outside its band fails the comparison by its
+    own line, ids that are not the decode steps' fail it by theirs; a comparison without such a block has neither
+    line."""
     from model_samples import tie_out
+    from model_samples.qwen_dense import QwenDense
 
     model = _tiny_model()
     prompts = _prompts(2, 70)
@@ -797,11 +819,298 @@ def test_a_checked_pass_holds_a_block_that_a_kernel_serves_to_its_twin():
     lines = {line[2:20].strip(): line for line in checks.lines[1:] if not line.startswith("    ")}
     assert not checks.ok and lines["block of a pass"].endswith("    FAIL") and "branch cosine >= -1.000000" in lines["block of a pass"]
 
+    # ids that are not the decode steps': the line of the ids fails, and with it the comparison -- the block's line holds
+    prompt_pass = QwenDense.prompt_pass
+
+    def other_ids(self, call, weights, state, ids, tokens):
+        next_ids, logits = prompt_pass(self, call, weights, state, ids, tokens)
+        return next_ids + 1, logits  # ids the head did not choose
+
+    with _routed_pair(model, 2, 80) as (decode, passes):
+        monkeypatch.setattr(QwenDense, "prompt_pass", other_ids)
+        checks = tie_out.prompt_checks(passes, decode, calls)
+        monkeypatch.setattr(QwenDense, "prompt_pass", prompt_pass)
+    lines = {line[2:20].strip(): line for line in checks.lines[1:] if not line.startswith("    ")}
+    differ = "  next token        the ids behind the prompt and behind each of its 3 parts differ at the ids prefill returned    FAIL"
+    assert not checks.ok and lines["next token"] == differ and lines["block of a pass"].endswith("    PASS"), checks.text()
+
+    # the pass goes on with the BLOCK's cache: a block whose rows are not the chain's, bit for bit, finds at its next call
+    # the pool it left -- the twin ran from the same state in between, and what the twin wrote is gone
+    marked = []
+    with _routed_pair(model, 2, 80, marked=marked) as (decode, passes):
+        checks = tie_out.prompt_checks(passes, decode, calls)
+    lines = {line[2:20].strip(): line for line in checks.lines[1:] if not line.startswith("    ")}
+    assert (
+        lines["block of a pass"].endswith("    PASS")
+        and "the pool rows of a call those its attention read; the rest of the pool untouched; " in lines["block of a pass"]
+    )
+    assert " of the value elements (at most 1.00) and " in lines["block of a pass"], "the block's rows are one bf16 place off the chain's"
+    assert [position for position, _, _ in marked] == [0, 40, 64], "one checked feed of the prompt: three calls of the block"
+    assert all(not _same(found, left) for _, found, left in marked)
+    assert all(_same(found, left) for (_, _, left), (_, found, _) in zip(marked, marked[1:])), "each call finds the pool the call before it left"
+
     # without such a block: the lines of the comparison as they were, every one gated on the reference stack
     decode, passes = _pair(model, 2, 80)
     checks = tie_out.prompt_checks(passes, decode, calls)
     assert checks.ok and checks.judged == 7 and not any("next token" in line or "block of a pass" in line for line in checks.lines)
     assert all(line.endswith("    PASS") for line in checks.lines[1:])
+
+
+# ---------------------------------------------------------------------- what the adapter hands the block
+class _RecordedBlock:
+    """A stand-in for ``cudnn.GatedAttentionBlockFwd`` that launches nothing.  It keeps how it was declared and how often it
+    was compiled and, of every call, copies of the operands and tables it was handed, the address and shape of the two
+    halves of the pool, and the four scales it holds at that call -- the declaration's, or those of the last
+    ``update_quant_scales``."""
+
+    def __init__(self, *samples, **declared):
+        self.samples, self.declared, self.compiled, self.calls = samples, declared, 0, []
+        for name in ("thd", "cu_seqlens", "kv_source", "paged_kv_page_size", "quant"):
+            setattr(self, name, declared[name])
+
+    def check_support(self):
+        return None
+
+    def compile(self):
+        self.compiled += 1
+
+    def get_workspace_size(self):
+        return 64
+
+    def update_quant_scales(self, spec):
+        self.quant = spec
+
+    def execute(self, *operands, **tables):
+        spec = self.quant
+        self.calls.append(
+            SimpleNamespace(
+                operands=[tensor.clone() for tensor in operands],
+                tables={name: tensor.clone() for name, tensor in tables.items() if name not in ("k_cache", "v_cache")},
+                pools=tuple((tables[name].data_ptr(), tuple(tables[name].shape)) for name in ("k_cache", "v_cache")),
+                scales=(spec.descale_h, spec.descale_w_qkvg, spec.descale_w_o, spec.scale_o),
+            )
+        )
+
+
+def _on_a_recorded_block(seen):
+    """A stand-in for the adapter of the block: the adapter itself as a plan on a real device has it -- it declares the block
+    while the run is planned and launches it at the load -- on the installation as it is.  A call is the adapter's own,
+    on the recorded block, and then the layer's chain, so the pass goes on.  ``seen`` gets, per call, what the adapter
+    was handed and what it handed the block."""
+    import dataclasses
+
+    def make(served):
+        class OnARecordedBlock(served):
+            first_use_devices = ("cpu",)
+
+            def __init__(self, row, model, facts, options):
+                super().__init__(row, model, dataclasses.replace(facts, total_bytes=1), options)
+
+            def _check_package(self):
+                return None  # the installed packages are not this test's
+
+            def __call__(self, q, in_proj, params, out_quant, out_proj, cache, position, tokens):
+                super().__call__(q, in_proj, params, out_quant, out_proj, cache, position, tokens)
+                seen.append(
+                    SimpleNamespace(
+                        adapter=self, declared=self._last.block, call=self._last.block.calls[-1], q=q, cache=cache, position=position, tokens=tokens
+                    )
+                )
+                return self.twin(None)(q, in_proj, params, out_quant, out_proj, cache, position, tokens)
+
+        return OnARecordedBlock
+
+    return make
+
+
+@contextlib.contextmanager
+def _adapter_pair(monkeypatch, model, sequences, capacity, seen, **session):
+    """Inside: ``_pair`` with the attention layer of a pass served by the adapter of the block on a recorded block
+    (``_on_a_recorded_block``), on the block's own row -- its form and its band -- for every class, stack, shape and
+    width, and with no declaration of an earlier test.  -> ``(decode, passes, the declarations of the process)``."""
+    import dataclasses
+
+    import cudnn.gated_attention_block as package
+    from model_samples.providers import fe
+    from model_samples.qwen_dense import configs
+
+    table, rows = configs.PROMPT_PROVIDERS, configs.PROMPT_PROVIDERS["attention.prompt"]
+    everywhere = dataclasses.replace(rows[0], classes=("any",), sequences=(1, None), tokens=(2, None), stack=configs.EVERY, widths=())
+    table["attention.prompt"] = [everywhere, rows[-1]]
+    monkeypatch.setattr(package, "GatedAttentionBlockFwd", _RecordedBlock)
+    monkeypatch.setattr(fe, "_BLOCKS", {})
+    try:
+        with _served_by(fe__gated_attention_block_extend=_on_a_recorded_block(seen)):
+            yield (*_pair(model, sequences, capacity, session=session), fe._BLOCKS)
+    finally:
+        table["attention.prompt"] = rows
+
+
+@pytest.mark.parametrize("sequences", [1, 2])
+def test_the_adapter_hands_the_block_the_rows_and_the_parameters_of_the_layer_it_is_called_for(monkeypatch, sequences):
+    """What the adapter hands ``cudnn.GatedAttentionBlockFwd``, held without a GPU on a block that records its calls: a model
+    with two attention layers, a prompt in two calls -- passes of 40, 24 and 6 tokens per sequence, at positions 0, 40
+    and 64 -- at one sequence and at two.  The block is declared in the form its row names, once per chunk size, and
+    every call is handed, by this test's own arithmetic on host integers and on the weights of the load: the 8-bit
+    operand; the stored codes of THAT layer's two projections, the in-projection in the band order; that layer's two
+    norm weights as ``1 + w``; the cos / sin rows of the state's table at the call's positions, their halves side by
+    side; the slots of those positions in the sequence's own pages, the page table, the positions every sequence
+    holds behind the chunk and the row starts; the two halves of that layer's pool; and it holds that layer's four
+    scales when it is called.  A layer never runs on the parameters of the other one, a token never on the rotary
+    row of its neighbour: no band holds either, so both are held here, byte for byte."""
+    from model_samples.providers import fe
+    from model_samples.qwen_dense import configs
+
+    model, capacity, seen = _tiny_model((FA, LA, FA)), 140, []
+    g, page = model.geometry, 64
+    pages = -(-capacity // page)  # a sequence's own pages; the page-table row holds the run's maximum length, here the capacity
+    width = -(-pages // 4) * 4
+    prompts = _prompts(sequences, 70)
+    with _adapter_pair(monkeypatch, model, sequences, capacity, seen) as (decode, passes, declarations):
+        assert [key[3:5] for key in declarations] == [(sequences, passes.pass_chunk)], "the plan declared the full chunk"
+        for call in ([p[:40] for p in prompts], [p[40:] for p in prompts]):
+            passes.prefill(call)
+        layers, state, cos_sin = passes.weights.layers, passes.state, passes.state.table.cos_sin
+        attention = [index for index, kind in enumerate(g.layer_kinds) if kind == FA]
+        assert attention == [0, 2] and [(one.position, one.tokens) for one in seen] == [(0, 40), (0, 40), (40, 24), (40, 24), (64, 6), (64, 6)]
+        # two layers that differ in every parameter the block is handed: the test can tell them apart
+        first, second = (layers[index] for index in attention)
+        assert not _same(first.in_proj.stored.codes, second.in_proj.stored.codes) and not _same(first.out_proj.stored.codes, second.out_proj.stored.codes)
+        assert not _same(first.attn.q_norm, second.attn.q_norm) and not _same(first.attn.k_norm, second.attn.k_norm)
+        assert first.in_proj.stored.scale != second.in_proj.stored.scale and first.out_proj.stored.scale != second.out_proj.stored.scale
+        half = cos_sin.shape[1] // 2
+        assert not _same(cos_sin[0], cos_sin[1]) and cos_sin.shape == (capacity, g.rotary_dim)
+        for number, one in enumerate(seen):
+            layer, position, tokens = attention[number % 2], one.position, one.tokens
+            weights, rows, handed = layers[layer], sequences * tokens, one.call
+            h, w_in, q_norm, k_norm, cos, sin, w_out, out, workspace = handed.operands
+            assert h.dtype == w_in.dtype == w_out.dtype == torch.float8_e4m3fn and _same(h.view(torch.uint8), one.q.codes.view(torch.uint8))
+            assert _same(w_in.view(torch.uint8), weights.in_proj.stored.codes.view(torch.uint8)), (number, "the in-projection of the layer, in the band order")
+            assert _same(w_out.view(torch.uint8), weights.out_proj.stored.codes.view(torch.uint8)), (number, "the out-projection of the layer")
+            assert _same(q_norm, (1.0 + weights.attn.q_norm.float()).to(torch.bfloat16)) and _same(
+                k_norm, (1.0 + weights.attn.k_norm.float()).to(torch.bfloat16)
+            ), number
+            at = [position + token for _ in range(sequences) for token in range(tokens)]  # the rows stand sequence by sequence
+            assert _same(cos, torch.cat([cos_sin[at, :half], cos_sin[at, :half]], dim=1)) and _same(
+                sin, torch.cat([cos_sin[at, half:], cos_sin[at, half:]], dim=1)
+            ), number
+            assert out.shape == (rows, g.hidden) and out.dtype == torch.bfloat16 and workspace.shape == (64,)
+            slots = [sequence * pages * page + position + token for sequence in range(sequences) for token in range(tokens)]
+            assert handed.tables["slot_mapping"].tolist() == slots and handed.tables["slot_mapping"].dtype == torch.int64
+            assert handed.tables["block_table"].tolist() == [
+                [sequence * pages + min(column, pages - 1) for column in range(width)] for sequence in range(sequences)
+            ]
+            assert handed.tables["kv_lens"].tolist() == [position + tokens] * sequences and handed.tables["kv_lens"].dtype == torch.int32
+            assert handed.tables["seq_lens"].tolist() == [sequence * tokens for sequence in range(sequences + 1)]
+            pool = state.layers[layer].pool
+            in_bytes = g.attn_head_dim * pool.element_size()
+            shape = (sequences * pages, g.attn_kv_heads, page, g.attn_head_dim)
+            assert handed.pools == ((pool.data_ptr(), shape), (pool.data_ptr() + in_bytes, shape)), (number, "the two halves of the layer's own pool")
+            reciprocal = float(torch.ones(1, dtype=torch.float32) / torch.tensor([float(weights.out_quant.scale)], dtype=torch.float32))
+            scales = (float(one.q.scale), float(weights.in_proj.stored.scale), float(weights.out_proj.stored.scale), reciprocal)
+            assert handed.scales == scales, (number, "the four scales of the layer, in effect at the call")
+            # the declaration that was called: the form of the row and the shape of the call, on the state's pool and page table
+            declared = one.declared.declared
+            assert {name: declared[name] for name in ("thd", "cu_seqlens", "kv_source", "paged_kv_page_size")} == dict(configs.BLOCK_FORM[:4])
+            assert declared["quant"].attention_dtype == torch.bfloat16 and dict(configs.BLOCK_FORM)["quant"] == "bf16_attention"
+            assert (declared["num_sequences"], declared["max_seq_len"], declared["token_capacity"]) == (sequences, rows, rows)
+            assert tuple(declared["sample_k_cache"].shape) == tuple(declared["sample_v_cache"].shape) == shape
+            assert tuple(declared["sample_block_table"].shape) == (sequences, width)
+            geometry = one.declared.samples[8]
+            assert (geometry.d_model, geometry.h_q, geometry.h_kv, geometry.d_head, geometry.rope_dim) == (
+                g.hidden,
+                g.attn_heads,
+                g.attn_kv_heads,
+                g.attn_head_dim,
+                g.rotary_dim,
+            )
+            assert one.adapter.serving() == (BLOCK_ENTRY, configs.BLOCK_FORM), "as the declaration that was called states it"
+        # one declaration per chunk size, compiled once, shared by the two layers: the scales are written, the block is not declared anew
+        assert [key[3:5] for key in declarations] == [(sequences, tokens) for tokens in (passes.pass_chunk, 40, 24, 6)]
+        assert all(made.block.compiled == 1 for made in declarations.values())
+        assert [len(made.block.calls) for made in declarations.values()] == [0, 2, 2, 2], "the full chunk is longer than the state: never launched"
+        assert all(key[0] == ("cpu", None) and key[1] == configs.BLOCK_FORM for key in declarations)
+
+
+def test_the_form_of_the_block_is_the_rows_and_its_declarations_are_kept_by_device_ordinal(monkeypatch):
+    """The row of the block names the form the block is called in, under the block's own names, and the adapter passes
+    exactly those: a row that names another field, leaves one to the block's default, names another page than the
+    session's cache is built in, or a precision the block's spec has no constructor for, is a wrong table, named
+    while the run is planned.  The declarations of a process are kept by device ordinal: ``cuda`` is the current
+    device's."""
+    import dataclasses
+
+    from model_samples.blocks import DeviceFacts
+    from model_samples.providers import fe
+    from model_samples.qwen_dense import QwenDense, configs
+
+    row = configs.PROMPT_PROVIDERS["attention.prompt"][0]
+    assert (
+        row.form
+        == configs.BLOCK_FORM
+        == (("thd", True), ("cu_seqlens", True), ("kv_source", "paged"), ("paged_kv_page_size", configs.ATTENTION_PAGE), ("quant", "bf16_attention"))
+    )
+    assert tuple(name for name, _ in row.form) == fe.BLOCK_ARGUMENTS and configs.PROMPT_PROVIDERS["attention.prompt"][1].form == row.form
+    passes = QwenDense().pass_model()
+
+    def adapter(form):
+        return fe.GatedAttentionExtendBlock(dataclasses.replace(row, form=form), passes, DeviceFacts((10, 0)), {})
+
+    assert adapter(row.form)._arguments() == dict(row.form)
+    wrong = (
+        (
+            (*row.form, ("use_pdl", True)),
+            r"its form names use_pdl; this adapter passes thd, cu_seqlens, kv_source, paged_kv_page_size, quant to cudnn\.GatedAttentionBlockFwd",
+        ),
+        (row.form[:2], r"its form does not name kv_source, paged_kv_page_size, quant; this adapter passes "),
+        (
+            (*row.form[:3], ("paged_kv_page_size", 32), row.form[4]),
+            r"its form says paged_kv_page_size 32; this adapter has the session build its attention cache in pages of 64 positions$",
+        ),
+    )
+    for form, sentence in wrong:
+        with pytest.raises(ValueError, match=r"^provider row fe\.gated_attention_block_extend: " + sentence):
+            adapter(form).check_support(1, 64)
+    with pytest.raises(ValueError, match=r"its form says quant 'fp4_attention', which is no constructor of the block's QuantSpec$"):
+        adapter((*row.form[:4], ("quant", "fp4_attention")))._quant((1.0, 1.0, 1.0, 1.0))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    assert fe._ordinal("cuda") == fe._ordinal("cuda:1") == fe._ordinal(torch.device("cuda", 1)) == ("cuda", 1)
+    assert fe._ordinal("cuda:0") == ("cuda", 0) and fe._ordinal("cpu") == ("cpu", None)
+
+
+def test_the_declaration_a_plan_makes_is_the_one_the_first_pass_calls(monkeypatch):
+    """A plan declares the block for the full chunk on scratch operands in the layout the session's state will have: the
+    pages of the session's CAPACITY and the page-table row of the run's MAXIMUM LENGTH.  With a maximum length that
+    needs more pages than the capacity, the first pass of a full chunk finds the declaration the plan made and
+    compiled -- one declaration, compiled once, never a second one inside the first pass.  The launch of the load
+    stays inside the scratch pool and its page table, and is left out where the full chunk is longer than the pages
+    a sequence owns: no pass calls that declaration, and its slots and lengths would lie past the pool."""
+    model, seen = _tiny_model(), []
+    g, page = model.geometry, 64
+    # sixteen sequences: a full chunk of one page.  100 positions are two pages; a maximum length of 400 is seven
+    with _adapter_pair(monkeypatch, model, 16, 100, seen, max_model_len=400) as (decode, passes, declarations):
+        assert (passes.pass_chunk, passes.capacity, passes.max_model_len, passes.state.pages) == (64, 100, 400, 2)
+        assert len(declarations) == 1
+        (made,) = declarations.values()
+        declared, scratch = made.block.declared, made.block.calls
+        assert made.block.compiled == 1 and len(scratch) == 1, "declared and compiled by the plan, launched once by the load"
+        assert tuple(declared["sample_k_cache"].shape) == (16 * 2, g.attn_kv_heads, page, g.attn_head_dim) and tuple(declared["sample_block_table"].shape) == (
+            16,
+            8,
+        )
+        assert int(scratch[0].tables["slot_mapping"].max()) < 16 * 2 * page and int(scratch[0].tables["kv_lens"].max()) <= 2 * page
+        assert int(scratch[0].tables["block_table"].max()) < 16 * 2 and not seen
+        passes.prefill(_prompts(16, 64))
+        assert (
+            len(seen) == 1 and seen[0].declared is made.block and len(declarations) == 1 and made.block.compiled == 1
+        ), "the first pass calls the plan's declaration"
+        pool, blocks = passes.state.layers[1].pool, passes.state.table.first_token().blocks[:16]
+        assert tuple(pool.shape[:3]) == tuple(declared["sample_k_cache"].shape[:3]) and tuple(blocks.shape) == tuple(declared["sample_block_table"].shape)
+    # a full chunk longer than the pages a sequence owns (one sequence: the rows of a pass): declared and compiled, never launched
+    seen = []
+    with _adapter_pair(monkeypatch, model, 1, 100, seen) as (decode, passes, declarations):
+        (made,) = declarations.values()
+        assert passes.pass_chunk > passes.state.pages * page and made.block.compiled == 1 and made.block.calls == []
 
 
 # ---------------------------------------------------------------------- the kernels of a prompt's passes
@@ -858,8 +1167,16 @@ def test_the_kernels_of_a_pass_are_held_to_its_plan_with_the_blocks_eight_per_at
     from model_samples.qwen_dense import QwenDense, configs
 
     ids = [family for family, pattern in ((next(family for family, pattern in census.FAMILIES if pattern.search(name)), None) for name in BLOCK_LAUNCHES)]
-    wanted = ["block_fp8_matmul", "block_qk_norm_rope", "block_cache_write", "block_attention_setup", "block_attention", "block_gate", "block_quantize_fp8"]
-    assert ids == [*wanted, "block_fp8_matmul"], "every launch of a call is a census entry of the block, by the head of its name"
+    wanted = [
+        "attention_block_fp8_matmul",
+        "attention_block_qk_norm_rope",
+        "attention_block_cache_write",
+        "attention_block_attention_setup",
+        "attention_block_attention",
+        "attention_block_gate",
+        "attention_block_quantize_fp8",
+    ]
+    assert ids == [*wanted, "attention_block_fp8_matmul"], "every launch of a call is a census entry of the block, by the head of its name"
 
     model = QwenDense()
     passes = model.pass_model()
@@ -897,7 +1214,7 @@ def test_the_kernels_of_a_pass_are_held_to_its_plan_with_the_blocks_eight_per_at
         names.insert(first, "cudnn_kernel_frost_some_other_stage_0")
 
     for change, sentence in (
-        (missing_one, "block_attention"),
+        (missing_one, "attention_block_attention"),
         (one_between, "inside the launches of attention.prompt (layer 3)"),
         (swapped, "the exact launches are not in the wiring order"),
         (unnamed, "launched 'cudnn_kernel_frost_some_other_stage_0' between embedding and attention.prompt (layer 3); no block of the plan launches it"),

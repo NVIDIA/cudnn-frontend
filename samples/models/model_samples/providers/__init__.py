@@ -27,8 +27,9 @@ entry reads or writes the attention cache as a pool of pages says so (``cache_pa
 in that layout, and the adapter takes the pool's two halves and the rows of the state's tables from the cache it is handed
 (``state.PagedKvCache.at``), never from the position.  An adapter whose kernel READS such a pool through a page table
 says so as well (``attended_tables``): the session then builds its state with the page table and the lengths of the
-run's maximum length -- the constant every block is handed in its options (``max_model_len``) -- and the adapter takes
-its rows of both from the cache (``state.PagedKvCache.attended``).  An adapter whose call a recorded launch sequence
+run's maximum length -- the constant every block is handed in its options (``max_model_len``), beside the session's
+capacity (``capacity``): the two numbers the layout of that state follows from -- and the adapter takes its rows of
+both from the cache (``state.PagedKvCache.attended``).  An adapter whose call a recorded launch sequence
 can hold says so (``captures``): a plan every block of which says it can have its step recorded once and replayed.  An
 adapter whose entry issues launches inside a recording that a step launched from Python does not have -- the
 initialisation of scratch the entry keeps per recording -- states them (``recording_only(rows)``,
@@ -291,7 +292,7 @@ def factories() -> Dict[str, Callable]:
         "fe.gdn_decode_fused": fe.GdnDecodeFusedBlock,
         "fe.gdn_verify_fused": fe.GdnVerifyFusedBlock,
         "fe.attention_prepare_decode": fe.AttentionPrepareDecodeBlock,
-        "fe.gated_attention_block_extend": fe.GatedAttentionBlockExtendBlock,
+        "fe.gated_attention_block_extend": fe.GatedAttentionExtendBlock,
         "fe.attention_gate_quant_decode": fe.AttentionGateQuantDecodeBlock,
         "fe.add_norm_quant_decode": fe.AddNormQuantDecodeBlock,
         "fe.fp8_projection_decode": fe.Fp8ProjectionDecodeBlock,
