@@ -2158,7 +2158,9 @@ def test_the_flags_of_a_run_with_draft_tokens_say_what_they_apply_to(tmp_path, m
 
 #: a client's object that drafts three tokens a step: another count than the 5 of ``_draft``
 THREE = '{"method": "mtp", "num_speculative_tokens": 3, "use_local_argmax_reduction": true}'
-NOT_TIMED = "not with draft tokens; the performance mode times the recorded step of a plain run, and a step with draft tokens is not recorded"
+NEEDS_PERF = "a flag of the performance mode; it needs --perf"
+TRACE_RECORDS = "--perf-trace-records: not with draft tokens; the traced request of such a run is held to its first recorded steps"
+NO_PROVIDER_TO_TIME = "--perf times a provider stack and holds it against the reference; --stack reference has no provider to time"
 NEEDS_DRAFT_TOKENS = "--draft-vocab needs --draft-tokens N or --speculative-config JSON: a plain run has no drafter"
 FROM_ONE = "--draft-tokens takes a whole number from 1: the number of tokens a step drafts"
 
@@ -2210,11 +2212,11 @@ def test_the_flags_say_which_kind_of_run_it_is(monkeypatch, capsys):
             ["--speculative-config", THREE, "--no-capture"],
             "--no-capture: not with draft tokens; every step of such a run is launched from Python, and the run says so",
         ),
-        (["--draft-tokens", "5", "--perf"], f"--perf: {NOT_TIMED}"),
-        (["--speculative-config", THREE, "--perf"], f"--perf: {NOT_TIMED}"),
-        (["--draft-tokens", "5", "--perf-steps", "8"], f"--perf-steps: {NOT_TIMED}"),  # without --perf: the sentence of this kind of run
-        (["--draft-tokens", "5", "--perf-report", "report.txt", "--perf", "--perf-warmup", "2"], f"--perf, --perf-warmup, --perf-report: {NOT_TIMED}"),
-        (["--draft-tokens", "5", "--perf-clock-lock", "2000"], f"--perf-clock-lock: {NOT_TIMED}"),
+        (["--draft-tokens", "5", "--perf", "--perf-trace-records", "100"], TRACE_RECORDS),
+        (["--speculative-config", THREE, "--perf", "--stack", "reference"], NO_PROVIDER_TO_TIME),
+        (["--draft-tokens", "5", "--perf-steps", "8"], f"--perf-steps: {NEEDS_PERF}"),  # without --perf: the sentence of both kinds of run
+        (["--draft-tokens", "5", "--perf-report", "report.txt", "--perf-warmup", "2"], f"--perf-warmup, --perf-report: {NEEDS_PERF}"),
+        (["--draft-tokens", "5", "--perf-clock-lock", "2000"], f"--perf-clock-lock: {NEEDS_PERF}"),
         (["--draft-tokens", "0"], FROM_ONE),
         (["--draft-tokens", "-2"], FROM_ONE),
         (["--draft-tokens", "0", "--speculative-config", THREE], FROM_ONE),
@@ -2226,20 +2228,21 @@ def test_the_flags_say_which_kind_of_run_it_is(monkeypatch, capsys):
         "dump-census-beside-an-object",
         "no-capture",
         "no-capture-beside-an-object",
-        "perf",
-        "perf-beside-an-object",
+        "perf-trace-records",
+        "perf-on-the-reference-stack-beside-an-object",
         "perf-steps-without-perf",
-        "perf-and-two-of-its-flags",
-        "perf-clock-lock",
+        "two-perf-flags-without-perf",
+        "perf-clock-lock-without-perf",
         "draft-tokens-0",
         "draft-tokens-below-0",
         "draft-tokens-0-beside-an-object",
     ],
 )
 def test_a_flag_of_one_kind_of_run_beside_the_other_is_a_usage_error_by_its_sentence(arguments, sentence, monkeypatch, capsys):
-    """What the two kinds of run refuse of each other: a draft vocabulary without draft tokens; the launch records, a
-    run that is not recorded and the performance mode -- ``--perf`` and every flag of it, named as they were given -- with
-    draft tokens; and a count of draft tokens below 1.  Each is the usage error, exit code 2, under the program's name,
+    """What the two kinds of run refuse of each other: a draft vocabulary without draft tokens; the launch records and a
+    run that is not recorded with draft tokens; of the performance mode, which a run with draft tokens takes, the flag
+    it does not take there, the reference stack, and a flag of the mode without ``--perf`` -- named as they were given;
+    and a count of draft tokens below 1.  Each is the usage error, exit code 2, under the program's name,
     before anything is imported: the sentence is the last thing standard error holds, behind the usage block."""
     sample = _sample_script(monkeypatch)
     monkeypatch.setattr(sys, "argv", ["run.py"])  # the program's name in a usage error is its file's
@@ -2263,7 +2266,7 @@ SEEDED_LIST = "--draft-vocab needs --model: the seeded run draws its draft vocab
         # a run with draft tokens: its count, the performance mode, a step that is not recorded, the launch records, a row of the
         # drafter, the kernel check on the reference stack, a draft vocabulary without a checkpoint -- then what both kinds refuse
         (["--draft-tokens", "0", "--perf"], FROM_ONE),
-        (["--draft-tokens", "5", "--perf", "--no-capture"], f"--perf: {NOT_TIMED}"),
+        (["--draft-tokens", "5", "--perf", "--perf-trace-records", "9", "--no-capture"], TRACE_RECORDS),
         (["--draft-tokens", "5", "--no-capture", "--dump-census", "census.json"], NOT_RECORDED),
         (["--draft-tokens", "5", "--dump-census", "census.json", "--provider", "draft.head=torch_ref.linear"], CENSUS_NOT_HERE),
         (["--draft-tokens", "5", "--provider", "draft.head=torch_ref.linear", "--check-kernels", "--stack", "reference"], DRAFTER_ROW),
@@ -2288,7 +2291,7 @@ SEEDED_LIST = "--draft-vocab needs --model: the seeded run draws its draft vocab
     ],
     ids=[
         "count-before-perf",
-        "perf-before-no-capture",
+        "perf-trace-records-before-no-capture",
         "no-capture-before-dump-census",
         "dump-census-before-a-drafter-row",
         "a-drafter-row-before-check-kernels",
@@ -2675,7 +2678,8 @@ def test_one_help_text_holds_both_kinds_of_run_and_names_no_other_program(monkey
         "samples/models/qwen_dense/README.md",
     ):
         assert part in shown, part
-    assert shown.count("; not with draft tokens") == 3, "--no-capture, --dump-census and --perf"
+    assert shown.count("; not with draft tokens") == 2, "--no-capture and --dump-census"
+    assert "With --draft-tokens N: the decode rate at N draft tokens, every step launched from Python (the report says so)" in shown, "--perf serves both kinds"
     assert sorted(set(re.findall(r"[\w/.-]+\.py\b", out))) == [
         "run.py",
         "samples/models/run.py",

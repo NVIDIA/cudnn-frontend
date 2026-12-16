@@ -68,10 +68,11 @@ def test_every_block_has_a_provider_row_and_a_title():
 
 def test_the_drafters_plan_its_table_and_its_keys():
     """The drafter of a checkpoint as a model of a plan: its provider table resolved on stated facts in every stack, for any
-    GPU class and any row count; every block with a reference chain but the embedding lookup, and the blocks of
-    ``entries`` below with an entry of the package in front of it on the checked stacks; no row gates batch invariance,
-    which no run of one sequence judges; the provider keys its pass added to the closed list; its call sites; and the
-    two tables rendered from the data."""
+    GPU class and any row count; every block with a last row for every stack -- a reference chain, or PyTorch's own
+    launches for the lookup, SiLU x up and the token choice --, the blocks of ``entries`` below with an entry of the
+    package in front of it on the checked stacks (the token choice's for a list of 65,536 ids alone) and the blocks of
+    ``library`` with a library call on ``native``; no row gates batch invariance, which no run of one sequence judges;
+    the provider keys its pass added to the closed list; its call sites; and the two tables rendered from the data."""
     from model_samples import providers
     from model_samples.blocks import DeviceFacts, plan
     from model_samples.providers import torch_ref
@@ -127,33 +128,50 @@ def test_the_drafters_plan_its_table_and_its_keys():
     assert merged == {"fc": (5120, 10240), "qkv": (14336, 5120), "o": (5120, 6144), "gate_up": (34816, 5120), "down": (5120, 17408)}
     assert dict(configs.DRAFT_NORM_SITES) == {"input": (("ADD", False),), "mlp": (("ADD", True),)}
 
-    # the last row of every block: every stack, any GPU class, any row count; a reference chain but the gather, and no form named for a chain.
+    # the last row of every block: every stack, any GPU class, any row count, no form named; a reference chain -- but the gather, SiLU x up and
+    # the token choice, which are PyTorch's own launches with nothing formed on the host and name no fallback.
     # The attention core's chain is one row in every stack: it reads the drafter's cache through its accessors, in either layout
     chain, core = "reference chain", "draft.attention.core"
+    own = ("draft.embedding", "draft.silu_mul", "draft.token_choice")
     entries = {"draft.attention.prepare": "fe.attention_prepare_decode", "draft.activation_quantize": "fe.row_quantize_fp8_decode"}
     entries.update({"draft.final_norm": "fe.add_norm_quant_decode", "draft.head.quantize": "fe.row_quantize_fp4_decode"})
+    choice = {"draft.token_choice": "fe.row_argmax_decode"}  # the entry of one list size: 65,536 ids
+    library = {core: "flashinfer.decode_attention", "draft.head": "flashinfer.mm_fp4_head"}  # the library's calls, on native alone
     for block, rows in table.items():
-        assert len(rows) == (2 if block in entries else 1), block
+        assert len(rows) == (2 if block in {**entries, **choice, **library} else 1), block
         assert all(row.batch_invariant == () for row in rows), f"{block}: a session with a drafter serves one sequence, so no run judges a gate here"
         row = rows[-1]
         assert row.stacks == ("fe-cublas", "reference", "native", "fe-entries") and row.classes == ("any",) and row.serves == "any" and row.band == "same"
         assert all(row.serves_run(sequences, tokens) for sequences, tokens in ((1, 1), (1, 6), (1, 8), (4, 6), (64, 1), (1000, 100))), block
         assert all(row.serves_class(cc) for cc in ((8, 0), (10, 0), (10, 3), (12, 1))) and row.serves_model(drafter) and row.serves_model(None)
         assert (row.form, row.sites, row.widths) == ((), (), ()), "a reference chain is called in no form: the kernel check has nothing to hold one to"
-        assert row.fallback == ("" if block == "draft.embedding" else chain + " over the drafter's own attention cache" if block == core else chain)
-    # the row in front of it, for the four blocks that have one: an entry of the package on the two checked stacks, on its GPU classes, at
+        assert row.fallback == ("" if block in own else chain + " over the drafter's own attention cache" if block == core else chain)
+    # the row in front of it, for the five blocks that have an entry of the package: on the two checked stacks, on its GPU classes, at
     # 1 to 1,024 rows and the published width, in a form the kernel check holds it to
-    for block, key in entries.items():
+    wide = QwenDenseDrafter.seeded(QwenDense(), rows=65536)  # a drafter whose list is the one size the token choice's entry serves
+    for block, key in {**entries, **choice}.items():
         row = table[block][0]
         assert (row.key, row.stacks, row.classes, row.rows, row.fallback) == (key, ("native", "fe-entries"), ("cc10.x",), (1, 1024), ""), block
         assert row.form and len(row.widths) == (5 if block == "draft.attention.prepare" else 1) and row.band != "same", block
-        assert row.serves_model(drafter) and not row.serves_model(None), block
+        assert row.serves_model(wide) and not row.serves_model(None), block
+        assert row.serves_model(drafter) == (block in entries), "the token choice's entry serves a list of 65,536 ids, and this drafter lists another count"
         assert (
             all(row.serves_run(1, tokens) for tokens in (1, 6, 8))
             and row.serves_class((10, 0))
             and not row.serves_class((12, 0))
             and not row.serves_class((8, 0))
         )
+    # the width of that row is the drafter's own and no layer's: read from the model where its geometry has no such field
+    listed = table["draft.token_choice"][0]
+    assert (listed.widths, drafter.listed_ids, wide.listed_ids) == ((("listed_ids", 65536),), len(drafter.vocabulary.ids), 65536)
+    assert (listed.widths_text(), listed.widths_text(drafter), listed.widths_text(wide)) == ("listed_ids 65536", f"listed_ids {drafter.listed_ids}", "")
+    with pytest.raises(NotImplementedError, match=f"cudnn.RowArgmaxDecode serves listed_ids 65536; this model has listed_ids {drafter.listed_ids}"):
+        plan(table, drafter.regimes, DeviceFacts((10, 0)), 1, 1, "native", model=drafter, overrides={"draft.token_choice": "fe.row_argmax_decode"})
+    # ... and for the two blocks a library call serves: the row of the model's block, on native alone and unverified in this repository's lanes
+    for block, key in library.items():
+        row = table[block][0]
+        assert (row.key, row.stacks, row.classes, row.fallback, row.ci) == (key, ("native",), ("cc10.x",), "", False), block
+        assert row.rows == ((1, 1024) if block == core else (1, None)) and row.form and row.band != "same" and row.serves_model(drafter), block
     keys = {block: rows[-1].key for block, rows in table.items()}
     assert keys == {
         "draft.embedding": "torch.index_select",
@@ -175,67 +193,96 @@ def test_the_drafters_plan_its_table_and_its_keys():
     new = ("torch.argmax+lookup", "torch_ref.pre_fc_norm_quantize", "torch_ref.gate_row_quantize", "torch_ref.silu_mul", "torch_ref.quantize")
     classes = (torch_ref.ListedTokenChoice, torch_ref.PreFcNormQuantize, torch_ref.GateRowQuantize, torch_ref.SiluMul, torch_ref.Quantize)
     assert all(key in providers.KEYS for key in new) and [providers.factories()[key] for key in new] == list(classes)
-    assert len(providers.KEYS) == len(set(providers.KEYS)) == len(providers.factories()) == 29 and set(providers.KEYS) == set(providers.factories())
+    assert len(providers.KEYS) == len(set(providers.KEYS)) == len(providers.factories()) == 30 and set(providers.KEYS) == set(providers.factories())
     used_by_the_model = {row.key for rows in configs.PROVIDERS.values() for row in rows}
     assert used_by_the_model & set(new) == {"torch_ref.quantize"}, "one key of the pass is a row of the model too: the reference chain of the head's quantise"
-    # ... and one entry of the package is a row of the drafter alone: the 8-bit row quantise under a scale per row
-    only = set(entries.values()) - used_by_the_model
-    assert only == {"fe.row_quantize_fp8_decode"} and providers.ENTRY_NAMES["fe.row_quantize_fp8_decode"] == "cudnn.RowQuantizeFp8Decode"
+    # ... and two entries of the package are rows of the drafter alone: the 8-bit row quantise under a scale per row, and the row argmax
+    only = set({**entries, **choice}.values()) - used_by_the_model
+    assert only == {"fe.row_quantize_fp8_decode", "fe.row_argmax_decode"}
+    assert (
+        providers.ENTRY_NAMES["fe.row_quantize_fp8_decode"] == "cudnn.RowQuantizeFp8Decode"
+        and providers.ENTRY_NAMES["fe.row_argmax_decode"] == "cudnn.RowArgmaxDecode"
+    )
+    assert set(library.values()) <= used_by_the_model, "the library's two calls are rows of the model as well"
     assert set(providers.KEYS) == used_by_the_model | set(new) | only, "no key that no table names"
     assert all(providers.ENTRY_NAMES[key] == key for key in new[1:]) and providers.ENTRY_NAMES[new[0]] == "torch.argmax + the token id of the chosen row"
+    # the two blocks that stay PyTorch's launches say that a recorded step can hold them; a reference chain does not
+    held = {name: providers.factories()[row.key](row, drafter, DeviceFacts((10, 0)), {}).captures for name, rows in table.items() for row in rows[-1:]}
+    assert [name for name, captures in held.items() if captures] == list(own)
 
-    # a dry plan in every stack: the chains everywhere but on a checked stack on a GPU class of the entries' rows, where the four blocks
-    # are the entries' -- at one row per sequence and at the rows of a verify step alike; the same table but for the stack's name and those rows
+    # a dry plan in every stack: the last rows everywhere but on a checked stack on a GPU class of the entries' rows, where the four blocks
+    # are the entries' -- at one row per sequence and at the rows of a verify step alike -- and on native the two blocks of the library's calls
+    # too; a drafter of 65,536 ids has the token choice on its entry there as well
+    kernels = {
+        "draft.attention.prepare": [("attention_prepare", "exact", "entry")],
+        "draft.attention.core": [("fi_decode_attention", "exact", "")],
+        "draft.activation_quantize": [("row_quantize_fp8", "exact", "entry")],
+        "draft.final_norm": [("add_norm_quant", "exact", "entry")],
+        "draft.head.quantize": [("row_quantize_fp4", "exact", "entry")],
+        "draft.head": [("fi_mm_fp4", "exact", "")],
+        "draft.token_choice": [("row_argmax", "exact", "entry")],
+    }
     tables = {}
     for stack in ("fe-cublas", "native", "fe-entries", "reference"):
-        for cc, sequences, tokens in (((10, 0), 1, 1), ((10, 0), 1, 6), ((12, 0), 4, 6), ((8, 0), 1, 1)):
-            resolved = plan(table, drafter.regimes, DeviceFacts(cc), sequences, tokens, stack, model=drafter, source=drafter.table_source)
-            served = entries if stack in configs.CHECKED_STACKS and cc == (10, 0) else {}
-            assert {block: row.key for block, row in resolved.rows.items()} == {**keys, **served} and list(resolved) == list(table), (stack, cc)
-            assert resolved.provider_parts() == list(served), "what a provider's kernel serves: neither a chain nor the gather"
-            assert all(block.provider == ("cuDNN FE" if name in served else "PyTorch") and block.row is resolved.rows[name] for name, block in resolved.items())
-            assert [kernel.id for kernel in resolved["draft.embedding"].kernels] == ["embedding_gather"]
-            assert all(
-                [kernel.relation for kernel in block.kernels] in (["fallback"], ["fallback", "fallback"])
-                for name, block in resolved.items()
-                if name != "draft.embedding" and name not in served
-            )
-            assert {name: [(kernel.id, kernel.relation, kernel.shape) for kernel in resolved[name].kernels] for name in served} == (
-                {
-                    "draft.attention.prepare": [("attention_prepare", "exact", "entry")],
-                    "draft.activation_quantize": [("row_quantize_fp8", "exact", "entry")],
-                    "draft.final_norm": [("add_norm_quant", "exact", "entry")],
-                    "draft.head.quantize": [("row_quantize_fp4", "exact", "entry")],
-                }
-                if served
-                else {}
-            )
+        for model in (drafter, wide):
+            for cc, sequences, tokens in (((10, 0), 1, 1), ((10, 0), 1, 6), ((12, 0), 4, 6), ((8, 0), 1, 1)):
+                resolved = plan(table, model.regimes, DeviceFacts(cc), sequences, tokens, stack, model=model, source=model.table_source)
+                on_class = stack in configs.CHECKED_STACKS and cc == (10, 0)
+                served = {**entries, **(choice if model is wide else {})} if on_class else {}
+                served = {**served, **(library if on_class and stack == "native" else {})}
+                served = {block: served[block] for block in table if block in served}  # in table order
+                assert {block: row.key for block, row in resolved.rows.items()} == {**keys, **served} and list(resolved) == list(table), (stack, cc)
+                assert resolved.provider_parts() == list(served), "what a provider's kernel serves: neither a chain nor one of PyTorch's own launches"
+                providers_of = {name: "FlashInfer" if name in library else "cuDNN FE" for name in served}
+                assert all(block.provider == providers_of.get(name, "PyTorch") and block.row is resolved.rows[name] for name, block in resolved.items())
+                assert [kernel.id for kernel in resolved["draft.embedding"].kernels] == ["embedding_gather"]
+                assert all(
+                    [kernel.relation for kernel in block.kernels] in (["fallback"], ["fallback", "fallback"])
+                    for name, block in resolved.items()
+                    if name != "draft.embedding" and name not in served
+                )
+                found = {name: [(kernel.id, kernel.relation, kernel.shape) for kernel in resolved[name].kernels] for name in served}
+                assert found == {name: kernels[name] for name in served}
+                # no step of a pass can be recorded yet: its first reference chain says why, by name
+                assert resolved.recordable() == (
+                    "draft.pre_fc_norm is on a fallback row of this stack (reference chain), which a recorded launch sequence cannot hold"
+                )
         text = plan(table, drafter.regimes, DeviceFacts((10, 0)), 1, 1, stack, model=drafter, source=drafter.table_source).table().splitlines()
         assert text[0] == f"served by (decided before the load from model_samples/qwen_dense/configs.py; stack {stack}, 1 sequence, cc 10.0)"
-        checked = stack in configs.CHECKED_STACKS
-        by_provider = (
-            "  by provider: cuDNN FE 4 | fallbacks 8 (PyTorch chains 8) | PyTorch 1"
-            if checked
-            else "  by provider: fallbacks 12 (PyTorch chains 12) | PyTorch 1"
-        )
+        by_provider = {
+            "native": "  by provider: cuDNN FE 4 | FlashInfer 2 | fallbacks 4 (PyTorch chains 4) | PyTorch 3 | unverified in CI: 2",
+            "fe-entries": "  by provider: cuDNN FE 4 | fallbacks 6 (PyTorch chains 6) | PyTorch 3",
+        }.get(stack, "  by provider: fallbacks 10 (PyTorch chains 10) | PyTorch 3")
         assert text[-2] == by_provider and len(text) == 1 + 1 + 13 + 2, text[-2]
         tables[stack] = text[1:]
-    assert tables["fe-cublas"] == tables["reference"] and tables["native"] == tables["fe-entries"] != tables["reference"]
-    differ = [a.split()[0] for a, b in zip(tables["native"], tables["reference"]) if a.split() != b.split()]  # the columns are as wide as their text
+    assert tables["fe-cublas"] == tables["reference"] and tables["native"] != tables["fe-entries"] != tables["reference"]
+    differ = [a.split()[0] for a, b in zip(tables["fe-entries"], tables["reference"]) if a.split() != b.split()]  # the columns are as wide as their text
     assert differ[:-1] == list(entries) and len(differ) == 5, "the four blocks and the line of the count by provider"
+    differ = [a.split()[0] for a, b in zip(tables["native"], tables["fe-entries"]) if a.split() != b.split()]
+    assert differ[:-1] == list(library) and len(differ) == 3, "on native the two blocks of the library's calls as well, and the line of the count"
     lines = {line.split()[0]: line for line in tables["native"][1:14]}
     assert lines["draft.activation_quantize"].split()[1:4] == ["1", "cuDNN", "FE"] and "cudnn.RowQuantizeFp8Decode" in lines["draft.activation_quantize"]
     served = lines["draft.activation_quantize"].split("cudnn.RowQuantizeFp8Decode")[1].split()  # the columns are as wide as their widest text
     assert served == ["rows", "1-1,024,", "mlp", "17408", "none"], "what the row serves; no figure is measured for it"
     assert "cudnn.AddNormQuantDecode" in lines["draft.final_norm"] and "cudnn.RowQuantizeFp4Decode" in lines["draft.head.quantize"]
     assert lines["draft.projection"].split()[1:4] == ["5", "PyTorch", "torch_ref.linear"] and lines["draft.norm_quantize"].split()[1] == "2"
-    assert (
-        lines[core].endswith("fallback: reference chain over the drafter's own attention cache")
-        and "cudnn.AttentionPrepareDecode" in lines["draft.attention.prepare"]
+    assert "cudnn.AttentionPrepareDecode" in lines["draft.attention.prepare"]
+    # the library's two calls on native, each printed as unverified in CI; on every other stack the chain's row, one row in every stack
+    assert lines[core].split()[1:4] == ["1", "FlashInfer", "flashinfer.decode.trtllm_batch_decode_with_kv_cache"] and lines[core].endswith(
+        "none; unverified in CI"
     )
+    assert lines["draft.head"].split()[1:4] == ["1", "FlashInfer", "flashinfer.gemm.mm_fp4"] and lines["draft.head"].endswith("none; unverified in CI")
     reference = {line.split()[0]: line for line in tables["reference"][1:14]}
-    assert reference[core].split() == lines[core].split(), "one row of the chain in every stack"
+    checked = {line.split()[0]: line for line in tables["fe-entries"][1:14]}
+    assert reference[core].endswith("fallback: reference chain over the drafter's own attention cache") and reference[core].split() == checked[core].split()
     assert lines["draft.embedding"].split() == ["draft.embedding", "1", "PyTorch", "torch.index_select", "any", "none"]
+    # PyTorch's own launches are printed as what they are in every stack: no fallback
+    for name, entry in (("draft.silu_mul", ["torch_ref.silu_mul"]), ("draft.token_choice", "torch.argmax + the token id of the chosen row".split())):
+        assert all(of[name].split() == [name, "1", "PyTorch", *entry, "any", "none"] for of in (lines, checked, reference)), name
+    wide_text = plan(table, wide.regimes, DeviceFacts((10, 0)), 1, 1, "native", model=wide, source=wide.table_source).table().splitlines()
+    assert wide_text[-2] == "  by provider: cuDNN FE 5 | FlashInfer 2 | fallbacks 4 (PyTorch chains 4) | PyTorch 2 | unverified in CI: 2"
+    choice_line = next(line for line in wide_text if line.split()[0] == "draft.token_choice")
+    assert "cudnn.RowArgmaxDecode" in choice_line and "rows 1-1,024, a draft vocabulary of 65,536 ids" in choice_line
     with pytest.raises(ValueError, match="unknown stack 'fast'"):
         plan(table, drafter.regimes, DeviceFacts((10, 0)), 1, 1, "fast", model=drafter)
 
@@ -244,10 +291,12 @@ def test_the_drafters_plan_its_table_and_its_keys():
     assert rendered.splitlines()[0] == "| block | calls per pass | provider key | entry [form] |" and len(rendered.splitlines()) == 2 + 13
     assert all(
         (rendered == configs.readme_table(drafter.calls_text(), stack, cc, table, configs.DRAFTER_BLOCK_TITLES, "pass"))
-        == (cc == (10, 0) and stack in configs.CHECKED_STACKS)
+        == (cc == (10, 0) and stack == "native")
         for stack in configs.EVERY
         for cc in ((10, 0), (12, 0))
-    ), "the table of the checked stacks on the entries' classes, and the chains' table everywhere else"
+    ), "the table of native on the rows' classes: the entries' rows and the library's two calls"
+    entries_alone = configs.readme_table(drafter.calls_text(), "fe-entries", (10, 0), table, configs.DRAFTER_BLOCK_TITLES, "pass")
+    assert "flashinfer" in rendered and "flashinfer" not in entries_alone and "cudnn.AttentionPrepareDecode" in entries_alone
     assert "fe.row_quantize_fp8_decode" in rendered and "cudnn.RowQuantizeFp8Decode [WIDTH 17408, PDL False, PDL_RELEASE False]" in rendered
     assert len(configs.readme_draft_sites().splitlines()) == 2 + 5 + 2
     assert configs.readme_table(QwenDense().calls_text()).splitlines()[0] == "| block | calls per step (64 layers) | provider key | entry [form] |"
@@ -2493,8 +2542,9 @@ def test_the_cursor_holds_the_rows_of_one_position_at_fixed_addresses():
 def test_a_plan_says_whether_its_step_can_be_recorded():
     """``Plan.recordable()``: whether a step of the plan can be recorded once as a launch sequence and replayed, from the
     adapters' own data (``Block.captures``) and before anything is built.  The adapters that say yes are the closed
-    list's adapters to an entry and to a library call, the lookup and the token choice; every reference chain and
-    every multiply over a copy says no.  On compute capability 10.0 the stack ``native`` has no block that says no, at
+    list's adapters to an entry and to a library call, the lookup, the token choice -- the model's and the one over a
+    drafter's listed rows -- and a drafter's SiLU x up: launches of PyTorch's own with nothing formed on the host; every
+    reference chain and every multiply over a copy says no.  On compute capability 10.0 the stack ``native`` has no block that says no, at
     two layers and at the published depth; every other stack names its first block that cannot, with the reason of
     its row; and ``native`` itself names one where a block of it falls to a fallback row (a row count past its rows,
     a class its library rows do not serve).  A block whose calls several rows serve answers part by part."""
@@ -2502,7 +2552,8 @@ def test_a_plan_says_whether_its_step_can_be_recorded():
     from model_samples.qwen_dense import QwenDense
 
     yes = {key for key, factory in providers.factories().items() if getattr(factory, "captures", False)}
-    assert yes == {key for key in providers.KEYS if key.startswith(("fe.", "flashinfer."))} | {"torch.index_select", "torch.argmax"}
+    own = {"torch.index_select", "torch.argmax", "torch.argmax+lookup", "torch_ref.silu_mul"}  # PyTorch's own launches, nothing formed on the host
+    assert yes == {key for key in providers.KEYS if key.startswith(("fe.", "flashinfer."))} | own
     assert providers.BlockBase.captures is False and blocks.BySite.captures is False, "an adapter that does not say so cannot be recorded"
     cannot = "which a recorded launch sequence cannot hold"
     for layers in (2, 64):

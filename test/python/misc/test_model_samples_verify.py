@@ -3070,8 +3070,9 @@ def test_the_report_of_a_speculative_session():
 def test_the_memory_sentence_with_the_drafter(monkeypatch):
     """The one memory sentence of a run counts the drafter of a session that has one, at the published widths on stated
     facts: what its load holds besides the model's table, the bf16 copies its reference blocks multiply on, its cache,
-    and the working memory of a pass -- on ``native``, whose library rows keep three more weights without a copy, on
-    ``fe-entries`` and on ``fe-cublas``; the sentence names the drafter."""
+    and the working memory of a pass -- on ``native``, whose library rows keep three more weights without a copy and
+    whose drafter has the tables of the library's attention in its cache and the head's block scales a second time in
+    the layout the library multiplies on, on ``fe-entries`` and on ``fe-cublas``; the sentence names the drafter."""
     import inspect
 
     from model_samples import Session, TextIO, blocks
@@ -3104,10 +3105,20 @@ def test_the_memory_sentence_with_the_drafter(monkeypatch):
             return session, plain.plan_table([session]).splitlines()[-1].strip()
 
         session, said = sentence(drafter=drafter)
-        # the drafter's cache is a pool of pages where the attention preparation of its passes is the entry's: whole pages, and its own tables
-        paged = {} if stack == "fe-cublas" else {"tokens": 6, "page": 64}
-        assert session._drafter_bytes() == drafter.memory_bytes(1, 2051, **paged) + drafter.working_bytes() == 3568888832 + (970848 if paged else 0)
-        assert drafter.cache_bytes(1, 2051, **paged) == (33 * 4 * 64 * 2 * 256 * 2 + 2051 * 64 * 2 + (2051 + 2046 * 6) * 32 if paged else cache)
+        # the drafter's cache is a pool of pages where the attention preparation of its passes is the entry's: whole pages, and its own tables;
+        # where the library's attention reads that pool (native) it holds the page table and the lengths of the run's maximum length too
+        paged = {} if stack == "fe-cublas" else {"tokens": 6, "page": 64, **({"max_model_len": 2051} if stack == "native" else {})}
+        # ... and where the library multiplies on the listed head rows (native) the load keeps their block scales a second time, in its layout
+        laid_out = {"layouts": ("head",)} if stack == "native" else {}
+        tables = (2 * 36 * 4 + (2051 + 2046) * 4 * 4) if stack == "native" else 0  # 33 pages in whole fours for two rows; a length per start, in fours
+        assert tables in (0, 65840) and drafter.layout_bytes("head") == 65536 * 320 == 20971520, "the page table and the lengths; a scale byte per block of 16"
+        added = (970848 if paged else 0) + tables + (20971520 if laid_out else 0)
+        assert session._drafter_bytes() == drafter.memory_bytes(1, 2051, **paged, **laid_out) + drafter.working_bytes() == 3568888832 + added
+        assert drafter.cache_bytes(1, 2051, **paged) == (33 * 4 * 64 * 2 * 256 * 2 + 2051 * 64 * 2 + (2051 + 2046 * 6) * 32 + tables if paged else cache)
+        assert (tuple(session._draft_layouts()), session._paged(drafter=True)) == (
+            tuple(laid_out.get("layouts", ())),
+            {k: v for k, v in paged.items() if k != "tokens"},
+        )
         kinds = "a plain session of 1 sequence and a session of 1 sequence x 6 tokens behind its prompt"
         assert said.startswith(f"this stack needs about {with_drafter} GiB on this GPU for {kinds} with its drafter, one after the other")
         _, bare = sentence()

@@ -8,17 +8,21 @@ table is an entry's.
 * The adapter (``providers.fe.RowQuantizeFp8DecodeBlock``): the row's form is the entry's whole config, the width is the
   one field of the model's geometry the row names, a call converts nothing and writes buffers of its own, and what it
   hands on is the reference's bytes -- the codes and the scales.  Every wrong table is named.
+* The adapter of the token choice (``providers.fe.RowArgmaxDecodeBlock``): the row's form is the one width the entry is
+  built with, the width is the size of the drafter's list, a call hands the entry the logits and the id table as they
+  are and a vector of its own in the table's dtype, and what it returns is the reference's bytes.  Every wrong table is
+  named, and so is a list of a size the entry declines.
 * The session: the drafter's table is resolved once at one row per sequence and once at the rows of a verify step, the
   two answers are held to one another, every block makes its first launch at both row counts before the first step, and
   a call of a pass is served by the plan of its rows.
 * The checks: the blocks of the passes that a provider serves are judged against the drafter's own plan on the reference
-  stack, on a line of their own; a stand-in that writes one code or one scale wrong fails that line.
+  stack, on a line of their own; a stand-in that writes one code, one scale or one token id wrong fails that line.
 * The kernel check: the body of the first pass of a step has two row counts -- one row per sequence behind the prompt,
   the rows of a verify step behind one -- and a traced call is held to the entry's facts at the rows it logged.
 
 * The program: what a run with draft tokens says of its drafter, before the plan and behind the run.
 
-The stand-in runs the entry's rule on the CPU.  No GPU, no weights, no checkpoint."""
+The stand-ins run their entry's rule on the CPU.  No GPU, no weights, no checkpoint."""
 
 import importlib.util
 import sys
@@ -226,16 +230,186 @@ def test_the_per_row_quantise_entrys_adapter_over_a_stand_in_entry(monkeypatch):
         fe.RowQuantizeFp8DecodeBlock(replace(row, rows=(1, 1025)), drafter, real, options).check_support(1025, 1)
 
 
+def _argmax_entry(calls, defect="", served=None):
+    """A stand-in for ``cudnn.RowArgmaxDecode`` on the CPU, with the entry's signature: built with a device and a width (any
+    width, or the widths ``served`` alone -- another is declined as the entry declines it), it states the entry's facts and
+    writes its builds and its launches into ``calls`` (a launch: the operands it was handed, by name).  A build compiles
+    one kernel per kind of id table; a symbol names the width and the kind.  A call writes, per row, the id the table holds
+    for the lowest column of the row's largest value -- found here without an argmax -- into the vector it is handed.
+    ``defect="id"`` makes every call write the id of the next column for its first row."""
+
+    class RowArgmax:
+        limit = 1024
+        kinds = {None: "none", torch.int32: "int32", torch.int64: "int64"}
+
+        def __init__(self, device, width):
+            if served is not None and width not in served:
+                raise NotImplementedError(f"this stand-in serves width {', '.join(str(w) for w in served)}; got width {width}")
+            self.built, self.compiled = dict(device=str(device), width=width), []
+
+        def compile(self, rows=None):
+            calls.append(("compile", rows))
+            self.compiled += [kind for kind in self.kinds.values() if kind not in self.compiled]
+
+        def kernel_symbols_for(self, rows):
+            return tuple(f"cudnn_kernel_cutlass_frost_row_argmax_w{self.built['width']}_{kind}_0" for kind in self.compiled)
+
+        def form_for(self, rows):
+            return dict(WIDTH=self.built["width"])
+
+        def launch_shape_for(self, rows):
+            if not 1 <= rows <= self.limit:
+                raise NotImplementedError(f"this stand-in serves 1 to {self.limit} rows per call; got {rows}")
+            return ((rows, 1, 1), (1024, 1, 1), 256)
+
+        def __call__(self, x, ids=None, out=None):
+            width = self.built["width"]
+            calls.append(("launch", dict(x=x, ids=ids, out=out)))
+            if x.dtype != torch.bfloat16 or tuple(x.shape[1:]) != (width,):
+                raise ValueError(f"x must be bf16 [rows, {width}]")
+            if ids.dtype not in self.kinds or tuple(ids.shape) != (width,) or out.dtype != ids.dtype or tuple(out.shape) != (x.shape[0],):
+                raise TypeError("ids must be int32 or int64 [width] and out [rows] in the table's dtype")
+            if self.kinds[ids.dtype] not in self.compiled:
+                self.compiled.append(self.kinds[ids.dtype])
+            values = x.float()
+            columns = torch.arange(width).expand_as(values)
+            lowest = torch.where(values == values.amax(dim=1, keepdim=True), columns, width).amin(dim=1)
+            if defect == "id":
+                lowest[0] = (lowest[0] + 1) % width
+            out.copy_(ids[lowest])
+            return out
+
+    return RowArgmax
+
+
+def test_the_row_argmax_entrys_adapter_over_a_stand_in_entry(monkeypatch):
+    """``fe.row_argmax_decode`` over a stand-in entry.  The row's form is the one argument the entry is built with beside its
+    device: the width, which is the size of the drafter's list -- the one width of the model the row names, and no field
+    of a layer.  A call converts nothing: the logits and the id table are the tensors it was handed, and the result is a
+    vector of the call's own in the table's dtype -- the reference's bytes, where a row holds its largest value twice
+    and where it is all zeros too.  The comparison is the reference chain's own.  A wrong table is named; a list of a
+    size the entry declines is a wrong table, by the entry's own sentence; a row count it declines is one too."""
+    import cudnn
+
+    from model_samples import census, providers
+    from model_samples.blocks import DeviceFacts
+    from model_samples.providers import fe, torch_ref
+    from model_samples.qwen_dense import QwenDense, QwenDenseDrafter, configs
+
+    calls = []
+    monkeypatch.setattr(cudnn, "RowArgmaxDecode", _argmax_entry(calls, served=(65536,)), raising=False)
+    monkeypatch.setattr(fe, "_ENTRIES", {})
+    drafter = QwenDenseDrafter.seeded(QwenDense(), rows=65536)  # the published widths, stated: nothing of the model is drawn
+    row, chain_row = configs.DRAFTER_PROVIDERS["draft.token_choice"]
+    assert (row.key, providers.ENTRY_NAMES[row.key], providers.factories()[row.key]) == (
+        "fe.row_argmax_decode",
+        "cudnn.RowArgmaxDecode",
+        fe.RowArgmaxDecodeBlock,
+    )
+    assert (row.widths, row.form, row.band, row.rows) == ((("listed_ids", 65536),), (("WIDTH", 65536),), "bitwise", (1, 1024))
+    stated = DeviceFacts((10, 0), "stated device", 148, 0, 0)
+    options = {"device": "cpu", "check_kernels": True}
+    block = fe.RowArgmaxDecodeBlock(row, drafter, stated, options)
+    block.check_support(1, 6)
+    assert fe._ENTRIES == {} and block.serving() == ("cudnn.RowArgmaxDecode", ()), "on stated facts nothing is built; before a call nothing has served"
+    assert block.kernels == (census.Kernel("row_argmax", "cuDNN FE", "exact", launches=1, shape="entry"),)
+    assert block.state_args == () and not block.stored_weights and block.entry == "cudnn.RowArgmaxDecode"
+    assert block.first_version == "1.34.0" and block.compiles and block.captures, "a call is one launch: a recorded sequence can hold it"
+    facts = block.launch_facts(1)
+    (built,) = fe._ENTRIES.values()
+    assert built.built == dict(device="cpu", width=65536), "the device and the width: the entry has no other argument"
+    assert facts.form == dict(row.form) == {"WIDTH": 65536} and facts.shape == ((1, 1, 1), (1024, 1, 1), 256)
+    assert facts.symbols == () and calls == [], "nothing is compiled before the entry is asked to"
+    block.compile(1, 6)
+    assert [call[0] for call in calls] == ["compile", "launch"] and calls[0][1] is None, "the build takes no operand; then one launch at the run's rows"
+    first = calls[1][1]
+    assert tuple(first["x"].shape) == (6, 65536) and first["ids"].dtype == first["out"].dtype == torch.int32 and tuple(first["out"].shape) == (6,)
+    facts = block.launch_facts(6)
+    assert facts.shape == ((6, 1, 1), (1024, 1, 1), 256) and len(fe._ENTRIES) == 1, "one instance, whatever the row count"
+    assert facts.symbols == tuple(
+        f"cudnn_kernel_cutlass_frost_row_argmax_w65536_{kind}_0" for kind in ("none", "int32", "int64")
+    ), "one kernel per kind of table"
+    assert {census.canonical(census.Launch(symbol, "kernel", 0.0, 1.0)) for symbol in facts.symbols} == {
+        "row_argmax"
+    }, "the kernel's family, by the head of its symbol"
+
+    generator = torch.Generator().manual_seed(11)
+    x = (torch.randn((6, 65536), generator=generator) * 3).to(torch.bfloat16)
+    x[1, 70], x[1, 40000] = 99.0, 99.0  # the largest value twice: the lower column
+    x[2] = 0  # a row of zeros: its first column
+    x[3, 65535] = 77.0  # the last column
+    x[4, 0], x[4, 9] = -0.0, 0.0  # the two zeros are one value
+    x[4, 1:9], x[4, 10:] = -1.0, -1.0
+    for dtype in (torch.int32, torch.int64):
+        ids = torch.tensor(drafter.vocabulary.ids, dtype=dtype)
+        out = block(x, ids)
+        kind, handed = calls[-1]
+        assert kind == "launch" and handed["x"] is x and handed["ids"] is ids, "the logits and the table are the tensors it was handed: no copy, no cast"
+        assert out is handed["out"] and out.dtype == dtype and tuple(out.shape) == (6,), "a vector of the call's own, in the table's dtype"
+        reference = torch_ref.listed_argmax(x, ids)
+        assert reference.dtype == dtype and torch.equal(out, reference), "the reference's bytes"
+        assert out.tolist()[1:5] == [drafter.vocabulary.ids[column] for column in (70, 0, 65535, 0)]
+        again = block(x, ids)
+        assert again.data_ptr() != out.data_ptr() and torch.equal(again, out), "a vector of each call's own: the next call does not overwrite it"
+    assert block.serving() == ("cudnn.RowArgmaxDecode #1", row.form), "the instance that was called, and the row's fields as it states them"
+
+    # the comparison is the reference chain's own: the row's fallback is the block the entry is held to, and its band is bytes
+    chain = torch_ref.ListedTokenChoice(chain_row, drafter, stated, options)
+    assert block.twin(chain) is chain and chain.captures and chain_row.key == "torch.argmax+lookup" and not chain_row.fallback
+    ids = torch.tensor(drafter.vocabulary.ids, dtype=torch.int32)
+    mine, theirs = block.compared(block(x, ids)), chain.compared(chain(x, ids))
+    assert torch.equal(mine, theirs) and mine.dtype == torch.int32
+
+    # a wrong table: a form that leaves the width to the entry, a field this adapter cannot pass, a width that is not the list's, a row
+    # that names no width, several, or one the model does not have
+    for changed, said in (
+        (dict(form=()), "its form does not name WIDTH; this adapter passes WIDTH to cudnn.RowArgmaxDecode and nothing else"),
+        (dict(form=(*row.form, ("THREADS", 1024))), "its form names THREADS; this adapter passes WIDTH to cudnn.RowArgmaxDecode and nothing else"),
+        (dict(form=(("WIDTH", 4096),)), "its form names WIDTH 4096; the rows this block reduces have the width listed_ids of the model, 65536"),
+        (dict(widths=()), "it names 0 widths of the model; this adapter reduces rows of one width and reads which from the row"),
+        (dict(widths=(("listed_ids", 65536), ("hidden", 5120))), "it names 2 widths of the model"),
+        (dict(widths=(("listed", 65536),)), "it names the width listed, which the model of this plan does not have"),
+    ):
+        with pytest.raises(ValueError) as wrong:
+            fe.RowArgmaxDecodeBlock(replace(row, **changed), drafter, stated, options).check_support(1, 1)
+        assert str(wrong.value).startswith("provider row fe.row_argmax_decode: ") and said in str(wrong.value), changed
+    # on a real device the row's claim is held while the run is planned: a list of a size the entry declines is a wrong table, in the
+    # entry's own words, and so is a row count it declines
+    real = DeviceFacts((10, 0), "stated device", 148, 180 * 2**30, 80 * 2**30)
+    short = QwenDenseDrafter.seeded(QwenDense(), rows=4096)
+    assert not row.serves_model(short) and row.serves_model(drafter), "the family's own table does not hand the entry this list"
+    moved = replace(row, widths=(("listed_ids", 4096),), form=(("WIDTH", 4096),))
+    with pytest.raises(ValueError) as declined:
+        fe.RowArgmaxDecodeBlock(moved, short, real, options).check_support(1, 1)
+    assert str(declined.value) == (
+        "the provider table is wrong: cudnn.RowArgmaxDecode declines the width of the row of fe.row_argmax_decode: "
+        "this stand-in serves width 65536; got width 4096"
+    )
+    with pytest.raises(
+        ValueError, match=r"^the provider table is wrong: the row of fe.row_argmax_decode claims this run \(1025 rows on compute capability 10.0\)"
+    ):
+        fe.RowArgmaxDecodeBlock(replace(row, rows=(1, 1025)), drafter, real, options).check_support(1025, 1)
+    # the first use, while a run is planned on a device of the entry's: the build alone, with no operand
+    held = fe.RowArgmaxDecodeBlock(row, drafter, real, options)
+    held.first_use(1, 6)
+    before = len(calls)
+    monkeypatch.setattr(fe.RowArgmaxDecodeBlock, "first_use_devices", ("cpu",))
+    held.first_use(1, 6)
+    assert calls[before:] == [("compile", None)], "on another device nothing is built; on the entry's the build, and no launch"
+
+
 def _served_table(model, entries=("draft.activation_quantize",)):
     """The drafter's table with the entry row of every block of ``entries`` moved to this model's widths and to every GPU
-    class, so a plan on the CPU takes it on a checked stack: the row an entry serves, in the tiny geometry."""
+    class, so a plan on the CPU takes it on a checked stack: the row an entry serves, in the tiny geometry.  ``model``:
+    the drafter, where a row names a width that is the drafter's own (the size of its list)."""
+    from model_samples.blocks import width_of
     from model_samples.qwen_dense import configs
 
     table = dict(configs.DRAFTER_PROVIDERS)
     for name in entries:
         row = table[name][0]
         ((field, _),) = row.widths
-        width = getattr(model.geometry, field)
+        width = width_of(model, field)
         form = tuple((key, width if key == "WIDTH" else value) for key, value in row.form)
         table[name] = [replace(row, classes=("any",), widths=((field, width),), form=form), *table[name][1:]]
     return table
@@ -261,11 +435,12 @@ def _session(monkeypatch, calls, drafted=3, new=12, prompt=4, defect="", entries
     from model_samples.qwen_dense import QwenDenseDrafter
 
     monkeypatch.setattr(cudnn, "RowQuantizeFp8Decode", _entry(calls, defect), raising=False)
+    monkeypatch.setattr(cudnn, "RowArgmaxDecode", _argmax_entry(calls, defect), raising=False)
     monkeypatch.setattr(fe, "_ENTRIES", {})
     model = _tiny_model()
     model.provider_table = _on_chains(model)
     drafter = QwenDenseDrafter.seeded(model)
-    drafter.provider_table = _served_table(model, entries)
+    drafter.provider_table = _served_table(drafter, entries)
     text = TextIO.synthetic(model.geometry.vocab)
     common = dict(sequences=1, stack="native", device="cpu", capacity=prompt + new + drafted)
     plain = Session(model, text, **common)
@@ -403,6 +578,43 @@ def test_the_checks_judge_the_drafters_provider_blocks_on_a_line_of_their_own(mo
     # what the blocks are judged against: the drafter's own table on the reference stack, where every block is its chain
     reference = session.draft_reference_plan()
     assert (reference.stack, reference.sequences, reference.tokens, reference.provider_parts()) == ("reference", 1, 1, [])
+
+
+@pytest.mark.parametrize("defect", ["", "id"])
+def test_the_checks_judge_the_drafters_token_choice_by_the_bytes_of_its_ids(monkeypatch, defect):
+    """The same checks where the row of the token choice is an entry's: every call of it is judged against the drafter's
+    plan on the reference stack -- the reduction over a row and the read of the chosen column's id, as PyTorch launches
+    them -- by the bytes of the ids it returns.  A stand-in that returns the id of the next column for one row of every
+    call fails that line and the run's checks."""
+    from model_samples import tie_out
+
+    calls = []
+    plain, session, prompts, stream = _session(monkeypatch, calls, defect=defect, entries=("draft.token_choice",))
+    for plan in (session.draft_plan, session.draft_first_plan):
+        assert [type(plan[name]).__name__ for name in plan.provider_parts()] == ["RowArgmaxDecodeBlock"], plan.provider_parts()
+    first = len(calls)  # in front of the loop: the builds and the first launches, at both row counts
+    _, schedule = _loop(session, prompts, stream)
+    launched = [handed for kind, handed in calls[first:] if kind == "launch"]
+    listed = session.drafter.listed_ids
+    assert launched and all(tuple(handed["x"].shape[1:]) == (listed,) and handed["out"].dtype == handed["ids"].dtype for handed in launched)
+    checks = tie_out.run_checks(session, prompt_tokens=4)
+    lines = [line for line in checks.lines if line.startswith("  blocks  ")]
+    assert len(lines) == 3 and lines[2].startswith("  blocks            the drafter's passes: "), checks.text()
+    judged = next(line for line in checks.lines if line.strip().startswith("draft.token_choice"))
+    at = checks.lines.index(lines[2])
+    assert checks.lines[at + 1] == judged and checks.lines[at + 2] == f"    band bitwise: {tie_out.BANDS['bitwise']}"
+    passes = 3 * len(schedule)  # one token choice ends each pass of a step, at one row; a pass over the prompt has no head
+    assert judged.split()[1:3] == [str(passes), "calls"] and f"  {passes * 4:,} bytes, " in judged and "[band: bitwise]" in judged, judged
+    assert len(launched) == passes, "the run itself made as many launches of the entry"
+    inside = "provider blocks inside their bands against the fp64-accumulated reference, teacher-forced"
+    if defect:
+        # another id in every call: one byte of it or more
+        assert judged.endswith(" of them not the reference's  [band: bitwise]  FAIL"), judged
+        assert passes <= int(judged.split(" bytes, ")[1].split()[0]) <= 4 * passes, judged
+        assert not checks.ok and lines[2].endswith(f"0 of 1 {inside}    FAIL"), checks.text()
+    else:
+        assert checks.ok, checks.text()
+        assert f" bytes, 0 of them not the reference's  [band: bitwise]  PASS" in judged and lines[2].endswith(f"1 of 1 {inside}    PASS"), judged
 
 
 def test_a_drafter_on_chains_alone_has_no_line_of_its_own_in_the_checks(monkeypatch):
@@ -572,7 +784,8 @@ def test_a_run_says_which_blocks_of_its_drafter_a_provider_served(monkeypatch):
     """The two sentences of ``run.py --draft-tokens N`` about its drafter.  The first line of a run on a checked stack says
     that the drafter runs on the rows of its own table -- the plan, printed below it, decides them -- and the last line of
     its report counts every block of a pass once -- the blocks a provider's kernel served, by name, the chains, and the
-    lookup that is PyTorch's own call; where the plan put every block of the drafter on its chain the last line is the
+    blocks that are PyTorch's own launches, which a recorded step can hold (the lookup, SiLU x up, and the token choice
+    over a list no entry serves), by name; where the plan put every block of the drafter on its chain the last line is the
     sentence of a drafter on reference blocks.  A chain is said to have no kernel row in this run, not that no kernel
     exists."""
     monkeypatch.setattr(sys, "path", list(sys.path))  # the program puts its folder, samples/models, on the path
@@ -585,8 +798,8 @@ def test_a_run_says_which_blocks_of_its_drafter_a_provider_served(monkeypatch):
     _, session, _, _ = _session(monkeypatch, calls)
     assert sample._drafter_line(session) == (
         "the drafter ran 1 of its 13 blocks on provider kernels (draft.activation_quantize: judged against the reference on the line of the "
-        "drafter's passes), 11 on reference chains (the drafter's table names no kernel for them in this run) and 1 on PyTorch's own call "
-        "(draft.embedding)"
+        "drafter's passes), 9 on reference chains (the drafter's table names no kernel for them in this run) and 3 on PyTorch's own launches, "
+        "which a recorded step can hold (draft.embedding, draft.silu_mul, draft.token_choice)"
     )
     _, chains, _, _ = _session(monkeypatch, calls, entries=())
     assert sample._drafter_line(chains) == (

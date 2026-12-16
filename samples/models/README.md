@@ -44,8 +44,10 @@ step of the plain sample is recorded once and replayed without Python between it
 every block from Python, as the checks' own passes, the traced steps and the speculative sample do. Speculative decoding
 has its first pieces: the loader of the checkpoint's drafter
 (its tensors, its rows of the output head, its 8-bit weights); the drafter's draft pass, reached
-from the library (`QwenDenseDrafter.body`, `propose`, `draft`: four of its blocks kernels of cuDNN Frontend on the
-checked stacks, every other block a reference chain in every stack, its embedding lookup PyTorch's gather); and the verify step -- the step that feeds every sequence
+from the library (`QwenDenseDrafter.body`, `propose`, `draft`: on the checked stacks four of its blocks are kernels
+of cuDNN Frontend and the token choice of a draft vocabulary of 65,536 ids is one more, on `native` its attention
+core and its head are calls of FlashInfer, three blocks are PyTorch's own launches, and every other block is a
+reference chain); and the verify step -- the step that feeds every sequence
 the token it kept last and the tokens drafted behind it at once, on `cudnn.GdnVerifyFused` with a recurrent state per
 token (`Session(tokens=T)`, `Session.verify`; reached from the helper layer and held against the decode steps of the same
 tokens). On compute capability 10.0, at one sequence of six tokens, seven entries -- `cudnn.GdnVerifyFused` in place of
@@ -306,8 +308,9 @@ state in the same bytes and the stored weights still hold the bytes of their loa
 are the plan's. A statement that does not hold prints its `FAIL`, the rate line says why no rate is printed, and the
 run ends in `[00] FAIL`; kernels that could not be observed are `NOT OBSERVED` with the reason, the run keeps its
 rate as `orientation` with the reason `kernels not observed`, and it ends in
-`[00] RAN <stack> stack (kernels not observed: <reason>)`. The line `with draft tokens` says `not run by this script`:
-a run of the performance mode decodes without a drafter. A report holds no speed-up, no baseline and no figure of another GPU class.
+`[00] RAN <stack> stack (kernels not observed: <reason>)`. The line `with draft tokens` says that a plain run does
+not time it: `--perf` with `--draft-tokens N` reports that rate, in a run of its own ("With draft tokens" below). A
+report holds no speed-up, no baseline and no figure of another GPU class.
 
 **The `GPU` lines and the record class.** Another process on the GPU is the reason `shared GPU`. A process list the
 run could not read, or in which it did not find itself, or beside a device memory in use that its own does not
@@ -380,7 +383,7 @@ step                  ...  ms; mean ... = GPU busy ... + launch overhead ... + h
                       median of the per-step remainders: ... ms (launch overhead is their mean)
                       (GPU busy from ... traced steps, positions ... to ...; median ... ms;
                       tracing lengthens a step by ... %)
-with draft tokens     not run by this script (plain decode)
+with draft tokens     not timed by a plain run: --perf with --draft-tokens N times it, in a run of its own
 memory                weights ... GiB | state and cache ... GiB | peak reserved ... GiB  (GiB = 2^30 bytes)
 note                  launch overhead (an estimate) ... % of the mean step = ... us per block call: time in
                       this sample's call path from Python, not kernel time
@@ -410,6 +413,84 @@ report file           report-<UTC time>.json (every number, its definition, the 
 Without `--model` the same protocol runs on the reduced seeded model: every time then carries `reduced model:`, no
 rate is printed, and the text is written nowhere. The GPU test of this area runs that form.
 
+### With draft tokens
+
+`--perf` beside `--draft-tokens N` (or `--speculative-config JSON`) is the mode for the loop of speculative decoding
+at that count of draft tokens: one request, one prompt, greedy verification. One run reports one count; the report of
+decode without a drafter is a plain run's, and a run prints neither a speed-up nor the other run's figure.
+
+```bash
+# The decode rate with 1, 3 and 5 draft tokens: three runs, three report files. The plain rate is the command above.
+python samples/models/run.py --model /data/Qwen3.8-27B-NVFP4 --draft-tokens 1 --draft-vocab draft_vocab.json --perf
+python samples/models/run.py --model /data/Qwen3.8-27B-NVFP4 --draft-tokens 3 --draft-vocab draft_vocab.json --perf
+python samples/models/run.py --model /data/Qwen3.8-27B-NVFP4 --draft-tokens 5 --draft-vocab draft_vocab.json --perf
+```
+
+**What it runs, in this order.** The checked request: the request of an ordinary run with draft tokens and every
+check of such a run but the kernel check, with no profiler pass. A warm-up request and the timed requests, each from
+the state zeroed in place, with nothing but the loop inside -- per step the drafter's passes, one verify step, ONE
+host read, the host's count of the kept tokens -- and no recorder, no call log, no profiler, no text. Then the traced
+request: the request once more with the recorder on, its first steps under the profiler -- the first profiler pass
+of the process, behind the last timed request -- and the kernel check on them. Then the checks after: every timed
+request and the traced request produced the checked request's token ids and kept the same count at every step, and
+the stored weights still hold the bytes of their load.
+
+**The protocol.** A request is the prompt, its first new token and `--perf-steps` new tokens behind it, the end
+token ignored (default 256: 257 new tokens); `--perf-warmup` bounds the warm-up request the same way,
+`--perf-requests` is the number of timed requests, `--perf-report` and `--perf-clock-lock` are those of the plain
+mode. `--perf-trace-records`, `--stack reference`, `--force-tokens`, a limit flag and a second prompt do not apply
+and are usage errors by their own sentences; a flag of the mode without `--perf` is one too.
+
+**The rate.** The decode rate of a request is its new tokens behind the first divided by the time from the host
+read of the first new token to the host read of its last step; the run's rate is formed from the median of that time
+per token over the timed requests. It is never formed from a step: a step yields between one new token and one more
+than the count of draft tokens, and the screen prints the step-to-step interval and the new tokens per step beside
+the rate. The time to first token is from the request handed to the session to the first new token on the host --
+the prompt's decode steps, each but the first behind one pass of the drafter.
+
+**What a run calls itself.** Every step of a run with draft tokens is launched from Python: the drafter's passes and
+the verify step are not one recorded launch sequence, so the time between two host reads holds the interpreter's
+path between the launches. The run says so three times -- in the line it prints before the load, on the screen's
+`launch path` line, and as the reason `launched from Python` of its record class -- and its record class is
+`orientation` until such a step is recorded and replayed; the file holds `"performance_claim_eligible": false`. The
+other reasons are the plain mode's (a fallback row in a plan of the run, a check that did not hold, kernels that
+were not observed, another process on the GPU, the clocks). A check that does not hold prints no rate and ends the
+run in `[02] FAIL`; kernels that could not be observed end it in
+`[02] RAN <stack> stack (kernels not observed: <reason>)`.
+
+```text
+cuDNN Frontend model sample: decode performance report with 5 draft tokens
+record class          orientation, not a number of record: launched from Python; ...
+launch path           every step is launched from Python -- the drafter's passes and the verify step are not
+                      one recorded launch sequence -- so the time between two host reads holds the
+                      interpreter's path between the launches: no figure of this report is a controlled figure
+scope       the loop of speculative decoding of one process: no request queue, no scheduler, no network
+model       ..., 64 layers | 1 sequence | greedy verification of the drafted tokens
+drafter     qwen_dense drafter, 18 block calls a pass; draft vocabulary ...
+GPU         ..., compute capability ..., ... SMs | other compute processes: ...
+            clocks observed: ... | host load ... on ... cores
+protocol    warm-up ... new tokens | timed 257 new tokens x 3 requests, end token ignored
+            launched from Python, not captured
+checks      the checked request, against decode steps of the same tokens and against the reference: PASS
+            timed requests give the checked request's tokens and kept counts: PASS
+            kernels, traced steps: PASS
+
+decode rate (orientation)   ...  tokens/s with 5 draft tokens   (... ms per token; 3 requests within ... %)
+                      step-to-step interval: median ..., p90 ..., p99 ... ms
+                      new tokens per step: ... (... of 5 drafted tokens kept, measured)
+time to first token   ...  ms for a ...-token prompt (... decode steps, each but the first behind one pass of
+                      the drafter)
+plain decode          not run by this mode: --perf without draft tokens reports it, in a run of its own
+
+report file           report-<UTC time>.json (every number, its definition, the protocol, the environment)
+```
+
+The file has a schema of its own, `model-sample-performance-draft/1`: the record class and its reasons, the model
+and which row served each block of the drafter, the environment, the protocol, the three statements of the checks,
+every statistic with its definition and unit, the observation of the GPU, and per request its stamps relative to its
+start, the count every step kept and a hash of its ids. Without `--model` the run is the seeded one: its acceptance
+is scheduled, not measured, so it prints no rate, and every time carries `reduced model:`.
+
 ## What is verified where
 
 | what | by | where |
@@ -423,7 +504,9 @@ rate is printed, and the text is written nowhere. The GPU test of this area runs
 | what a run holds of a weight, without a GPU: per multiply block the stored tensor the loader keeps when asked (8-bit codes with their scale; packed 4-bit codes with their block scales and global scale), bit for bit what the bf16 copy is made from, and the bytes the family states for each form against what a load holds; which forms the plans of a run ask for (a follower on a fallback row keeps the copy); a weight kept in the row order its provider multiplies on: the layout asked of the provider, the same bytes in that order and in no other stored form, the checksum taken of them, the copy made from them bit for bit the copy of the checkpoint's order, a layout without its stored weight named; a session on weights that were loaded for another plan, in both directions, and on a stored weight in another row order than its block multiplies on: an error that names the block before its first step; the reference's copies made for one call -- every check line equal to the same run with its copies kept, the copies counted, the run's weights untouched, a wrong element still failing its band; each such copy gone when its call returns (weak references to the tensors, through the checked pass and through the reference's own passes); a block that writes into its stored weight -- every block line holds, because its reference moved with it, and the run fails on the weight by block and layer, before the checks or during them, where the same block in a run with its copies fails its band; the checksum behind that on stated tensors (one byte, two rows exchanged, two bytes exchanged along a row, a scale); the maker of such copies refused for every session but the reference of the checks, which is not traced; and, with a test's own blocks on the stored format on every multiply (two provider rows multiply on a stored weight today, the in-projection's and the gate / up step's), a run without a copy of any multiplied weight through all its checks, with its memory sentence and its bytes of a step | `test/python/misc/test_model_samples_census.py` | any host, level L0 |
 | the loader of a checkpoint's drafter without a GPU: the 8-bit quantisation with one scale per row against a quantiser written from the format's definition, bytes and scales -- a row of zeros, a row at the smallest scale, quotients exactly between two codes, and two elements that a multiplication by the reciprocal of the scale would code differently; the draft vocabulary (each id once, in ascending order, inside the model's vocabulary, with what was dropped counted) and every file its reader refuses; the family README's call of the loader and its recipe for a draft vocabulary, run as they are written; a checkpoint directory with a drafter, generated in the test: the manifest from the headers alone, the rows of the head against the bytes of the shard file read by the header's offsets, the 8-bit weights and the order of the parts of the merged ones, what a load reads; every drafter the loader declines, by name; two tensor lists bound to one checkpoint. And the functions and reference chains of the drafter's draft pass, each held to its definition, since a block on its chain is judged by nothing else: the quantiser of a row of a step against a quantiser written from the format's definition (a row of zeros at the smallest scale, a product that saturates, two rows of two magnitudes, and the two elements that a division by the scale would code differently); the joint quantiser of the two normed halves, their order and their one scale; the gate with one rounding and SiLU x up with two against their formulas, element by element, with the model's own chains byte for byte what they were; the token choice over equal columns; a pass over 2 and over 6 rows of a sequence against that many passes of one row, rows and cache byte for byte, at one sequence and at two; through a recording stand-in for the blocks, what every pass of a step is handed for every kept count; every block of the drafter's plan, as the plan builds it, against the function it stands for, and one pass through the plan's blocks against the same pass written out from the functions; every block of a pass over two sequences through the tap of the tie-out, each sequence alone; the family README's draft step, run as it is written; the model's stored forms and the drafter with its copies loaded together from a checkpoint generated in the test, with `memory_bytes()` against what is held | `test/python/misc/test_model_samples_drafter.py` | any host, level L0; the checkpoint tests skip visibly without `safetensors` |
 | a session with a drafter without a GPU, the seeded drafter of a tiny model on the CPU: the step through `speculate` with scheduled drafted tokens (the ids of the plain session, every count kept, the drafter's own proposals recorded) and on the drafter's own proposals; every line of the comparison with the two of the drafter; replay with the proposals; eight wrong passes, each failing the line that sees it; a second prompt set and a restored snapshot; the refusals; the kernel check of such a step on constructed records (the gathers, a copy between two exact rows, two host reads, a launch in another shape than the entry states at the model's site); the report's acceptance lines and bytes; the memory sentence with the drafter at the published widths | `test/python/misc/test_model_samples_verify.py` | any host, level L0 |
-| the kernels under a drafter's pass, without a GPU: the adapter of the per-row 8-bit row quantise entry over a stand-in of it -- the row's form as the entry's whole config, the width as the one field of the geometry its row names, buffers of the call's own, the reference's bytes for the codes and the scales, every wrong table by name; a session whose drafter has an entry's row -- the table resolved at one row per sequence and at the rows of a verify step and the two held to one another, the first launches at both row counts before the first step, a call served by the plan of its rows; the checks' line of the drafter's passes, and a stand-in that writes one code or one scale wrong failing it; the kernel check holding the first pass to the entry's facts at the rows of the call; the two sentences a run says of its drafter | `test/python/misc/test_model_samples_drafter_kernels.py` | any host, level L0 |
+| the kernels under a drafter's pass, without a GPU: the adapter of the per-row 8-bit row quantise entry over a stand-in of it -- the row's form as the entry's whole config, the width as the one field of the geometry its row names, buffers of the call's own, the reference's bytes for the codes and the scales, every wrong table by name; a session whose drafter has an entry's row -- the table resolved at one row per sequence and at the rows of a verify step and the two held to one another, the first launches at both row counts before the first step, a call served by the plan of its rows; the checks' line of the drafter's passes, and a stand-in that writes one code or one scale wrong failing it; the kernel check holding the first pass to the entry's facts at the rows of the call; the two sentences a run says of its drafter; the adapter of the row argmax entry over a stand-in of it -- the width as the size of the drafter's list, the logits and the id table handed over as they are, a vector of the call's own in the table's dtype, the reference's bytes with the largest value twice in a row, every wrong table by name, a list of a size the entry declines -- and a stand-in that returns one wrong id failing the token choice's line of the checks | `test/python/misc/test_model_samples_drafter_kernels.py` | any host, level L0 |
+| the performance mode with draft tokens, without a GPU: a request of the loop on a clock that counts -- the prompt, the first new token, then per step one `speculate`, one host read, the host's count and `accept`, with every stamp where its definition says and the tokens behind the request's count not emitted; the statistics on requests written out (the rate from the time per new token, never from a step); through a session with a seeded drafter on the CPU: no profiler pass before the last timed request, the screen at no more than 110 characters with its `launch path` line and the record class `orientation`, no rate for a reduced model and a rate under `(orientation)` otherwise, the file as strict JSON of its own schema with a definition beside every statistic and no path; a timed request, and the traced request, that keeps one drafted token too many: no rate, and the run does not pass; the flags of the mode beside draft tokens and every refusal by its sentence | `test/python/misc/test_model_samples_perf_draft.py` | any host, level L0 |
+| the program in the performance mode with draft tokens, without a GPU: `main()` on stand-in providers and a stand-in profiler to `[02] PASS` -- the mode's line before the load, the checked request without a traced pass, the kernel check once and behind the traced request, the report and its file; a launch more in the traced steps (`[02] FAIL`, no rate); no profiler (`RAN`, never `PASS`); a report file that exists (one `ERROR` before the load) | `test/python/misc/test_model_samples_census.py` | any host, level L0 |
 | the performance mode without a GPU: every statistic on constructed time stamps (the time per output token, the rate, the nearest-rank percentiles, the run's value as the median over its timed requests, the time to first token, the step and the loop's host time at the traced positions); the GPU side on constructed launch records (GPU busy as the union of a step's intervals with an overlapped stretch counted once, the step taken apart and the rule for printing launch overhead as a term, tracing's stretch, the rows of the per-kernel table by the place in the wiring on stated sites and on the family's own plans of `native` and `fe-entries`, the rows of the blocks a library serves and of what a block launches beside its kernel, blocks on fallback or host entries that share a row, the rows against GPU busy, a record without a row, whole-microsecond stamps, the launch records of `--dump-census` with their start and end); the judged positions from the request and the family's page; the record class from its conditions; through a session on the CPU with stand-in providers and a stand-in profiler: no profiler pass before the last timed request, nothing but the step inside a timed request, the reference checks at the judged positions, the three statements of the `checks` lines, a timed request that computes other tokens, traced steps that launch another kernel, kernels that cannot be observed, a check that fails before anything is timed; the screen in every form at no more than 110 characters a line; the report file (strict JSON, a definition beside every statistic, no path, never written over, its schema, and a file of another schema refused in one sentence that names both); the `kernels` lines on the family's own tables; every refusal of the flags before the load; `main()` with `--perf` to its last line, also where a statement of the checks does not hold; an ordinary run that prints what it printed and does not import the mode's module; every stamp of a timed request at its event, with the device synchronised between the zeroing of the state and the request; each number of the screen against the field of the file its label names; and the public text of the mode -- the sentences of this page's section, of the family's flag table, of the guide's rule and of the program's own text, each asserted beside the behaviour it states, with this page's words, its `stage` row and its example of the report against the code | `test/python/misc/test_model_samples_perf.py` | any host, level L0 |
 | the observation of the GPU by the performance mode, without a GPU: on constructed samples the cut by the bounds of a request with every figure of a request, the own-process test behind `none seen`, the memory rule, every form of the clock line with a declared lock above and below the observed clock, and what each observation does to the record class; through a stand-in for the driver's tool, written by the test: a reading, a tool that is missing, fails, hangs or answers something else (`not observed` with a reason of the closed list, no path), the sampler's child process with its two loops, which end with their pipe, also where the tool does not end when it is asked to or, on Linux, the child that keeps them is killed; through a session on the CPU: every call of the observer against the stamps of the requests, the reading before the load in `main()`, the declared lock in the header, on the screen and in the file, every form of the `GPU` lines at no more than 110 characters, and an ordinary run that asks no driver | `test/python/misc/test_model_samples_perf.py` | any host, level L0 |
 | a run with draft tokens without a GPU: the speculative configuration key by key -- one case per key of its three tables: a key that is read held to what is accepted and required, a neutral key at its value and at `null`, a refused key by name with its reason, and a key no table holds; the flags of such a run and every refusal by its sentence, a plain run's flags among them; which flags make a run one with draft tokens; the line it prints before the load; its `main()` on the CPU to its last line on a checkpoint directory with a drafter that is generated in the test, a request body from a file and from standard input -- standard output the text alone, the tokens and the kept counts those of the library's loop; three wrong loops through `main()`, each failing its line; on stated facts the four plans and the one memory sentence before the load, and a count of drafted tokens no row holds as a `SKIP`; the last line of both kinds of run over every input against the table of last lines; the memory figures of its help text; on stand-in providers the stack `native` to its last line: `PASS`, `FAIL`, and `RAN` without a profiler; the two refusals of a drafter that is not the session's own; a snapshot behind a step that kept drafted tokens; the README's recipe on the files of both kinds of run; what loading the program and reading its flags imports | `test_model_samples_text.py`, `test_model_samples_plan.py`, `test_model_samples_census.py`, `test_model_samples_verify.py`, `test_model_samples_drafter.py` under `test/python/misc/` | any host, level L0; the checkpoint tests skip visibly without `jinja2`, `tokenizers` or `safetensors` |

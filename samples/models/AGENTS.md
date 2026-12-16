@@ -548,6 +548,53 @@ preparation, the per-row 8-bit quantise, the final norm, the head's 4-bit quanti
   what a library launches there. Detector:
   `test_a_drafter_on_chains_alone_owns_what_cublas_launches_for_a_reference_multiply` (`test_model_samples_verify.py`).
 
+## What moving the drafter's attention core, head and token choice onto kernels taught
+
+On `native` the attention core of a draft pass is the library's paged decode attention over the drafter's own pool and
+its head the library's 4-bit multiply on the listed rows; on both checked stacks the token choice of a list of 65,536
+ids is `cudnn.RowArgmaxDecode` (`configs.DRAFTER_PROVIDERS`; the key `fe.row_argmax_decode` is new). The detectors are
+host tests of `test/python/misc/test_model_samples_drafter_kernels.py` unless another file is named.
+
+- A width can be the model's own and no layer's -- the size of a drafter's list. A row names it like a field of the
+  geometry (`widths=(("listed_ids", 65536),)`) and `blocks.width_of` reads either. An entry that serves one width gets
+  a row that claims that width alone; what runs at every other width is the next row of the table, and the plan
+  prints which. Never widen a row past what its entry was validated at to make a default run reach it. Detector:
+  `test_the_row_argmax_entrys_adapter_over_a_stand_in_entry`, `test_the_drafters_plan_its_table_and_its_keys`
+  (`test_model_samples_plan.py`).
+- A row that claims a width the reduced model cannot have is reached by no seeded run: the reduced vocabulary is
+  smaller than the list. Its first launch on a device is a checkpoint run; hold the adapter on the host over a
+  stand-in of the entry -- the operands as handed, the bytes of the reference with a tie in a row, every wrong table
+  -- and say in the record which run reached the kernel.
+- A block that is PyTorch's own launches is not a reference chain. Its row names no `fallback`, its block says
+  `captures = True`, and the run's last line counts it apart ("on PyTorch's own launches, which a recorded step can
+  hold"). A fallback row says a kernel is owed; an own-launch row is a decision, and a count that mixes the two hides
+  which blocks still keep a step from being recorded. Detector:
+  `test_a_run_says_which_blocks_of_its_drafter_a_provider_served`, `test_a_plan_says_whether_its_step_can_be_recorded`
+  (`test_model_samples_plan.py`).
+- A weight a kernel reads in another layout is a second stored layout of the load, and the family declares it
+  (`QwenDenseDrafter.laid_out`: weight -> block). The session asks the plan whether that block reads a stored layout
+  (`Session._draft_layouts`), the load builds it beside the copy the reference multiplies on, the memory sentence
+  counts it (`memory_bytes(layouts=)`, `layout_bytes`), and a load without copies refuses it. The session names no
+  block and no weight of a family. Detector: `test_the_drafters_pass_its_counts_its_rows_and_its_memory`
+  (`test_model_samples_drafter.py`), `test_the_memory_sentence_with_the_drafter` (`test_model_samples_verify.py`).
+- An entry that returns a vector of its own -- one per row count, written again by its next call -- is handed a
+  vector of the call's: the checks keep the results of several calls, and a traced step reads them after the launch
+  behind it. The adapter allocates it in the id table's dtype and initialises nothing.
+- An entry that compiles one kernel per kind of operand is built whole while the run is planned (`first_use` calls
+  its `compile()`), so no step compiles; the kernel check takes any of the symbols the entry states. A new kernel
+  family gets its pattern in `census.FAMILIES` ahead of the catch-all of the package, or its launches are attributed
+  and never checked. Detector: `test_canonical_ids_of_the_kernel_families_a_sample_launches`
+  (`test_model_samples_census.py`).
+- The lines that write the passes out a second time run at the session's launch shape. A library's kernel states no
+  equality between its row counts, so the first pass behind a verify step is one call at that step's rows in the
+  second run too (`tie_out._Shadow`); the sentences say "at the session's row counts", not "at one row".
+- A library row of the drafter reuses the adapter of the model's row and nothing else of the model: the cache it
+  reads is the drafter's pool with the drafter's page table, and the shape of the head is the list's
+  (`MmFp4HeadBlock._shape` reads `listed_ids` where the model has it). Read every `self.model.geometry.vocab` of an
+  adapter before a second model uses it.
+- The default run stays inside the first page of the drafter's pool; the library's kernel reads the second page in the
+  GPU cell `test_the_librarys_attention_reads_the_drafters_cache_past_its_first_page`.
+
 ## What the speculative step taught
 
 A session that is handed the drafter runs the whole step of speculative decoding (`Session(drafter=)`,
@@ -598,6 +645,41 @@ configuration key by key, the comparison with decode steps and the checks of eve
 - A refusal belongs where the object is built. `Session` refuses a checkpoint's drafter without a checkpoint and a
   drafter of other widths, before a plan.
 - A stand-in that rounds otherwise is not given the product's band. The test says which line fails at the default.
+
+## What the performance mode with draft tokens taught
+
+`run.py --perf --draft-tokens N` reports the decode rate of the loop of speculative decoding at one count of draft
+tokens (`model_samples/perf_draft.py`; schema `model-sample-performance-draft/1`). The detectors are host tests of
+`test/python/misc/test_model_samples_perf_draft.py` unless another file is named.
+
+- A second mode is a second module. The plain mode's file, statistics and schema are untouched but for the one line
+  that used to say the mode does not run with draft tokens; the new mode reads the plain mode's helpers (`perf.Protocol`,
+  `record_class`, `summary`, `write_report`, the wrapping of the screen) and `observe`, and writes a file of its own
+  schema. Two modes in one file would have made one schema carry fields the other never fills.
+- No profiler pass stands in front of a timed request. The checked request of the mode is the ordinary request
+  without its traced pass (`_speculate(traced=False)`), its checks leave the kernels to the mode
+  (`run_checks(kernels=tie_out.DEFERRED)`), and the mode traces a request of its own behind the last timed one and
+  makes the kernel check there. Detector:
+  `test_no_profiler_before_the_last_timed_request_and_the_run_says_its_steps_are_launched_from_python`.
+- A rate is formed from the time per new token, never from a step: a step yields one new token to one more than
+  the count of draft tokens, so the reciprocal of a step is no rate. The screen prints both, each under its name.
+  Detector: `test_the_rate_is_formed_from_the_time_per_new_token_and_never_from_a_step`.
+- A run that is launched from Python says so and never calls itself controlled: in the line before the load, on a
+  line of the screen, and as a reason of the record class, which the file states with
+  `performance_claim_eligible: false`. The reason leaves when a step is recorded and replayed, not before; a reduced
+  model prints no rate at all, because its acceptance is scheduled.
+- A count the mode fixes is not raised by a default of the ordinary run. The seeded run raises its count of new
+  tokens to what its schedule needs; with `--perf` the count is the one that was typed, and a count below the
+  schedule's is an `ERROR` that names `--perf-steps`. Otherwise the checked request and the timed requests would be
+  two requests.
+- The mode's own check is of what a timed request computed: its token ids and the count every step kept against
+  the checked request's. A defect in the host's count of one step of one timed request fails the run and prints no
+  rate. Detector: `test_a_timed_request_that_does_not_give_the_checked_requests_tokens_prints_no_rate`.
+- Render the screen in a test with the longest prefix a line can carry. The step line was 113 characters with
+  `reduced model:` in it and 98 without; the host test that renders the reduced form found it.
+- A test of `main()` in the mode asks nothing of the machine it runs on: the observation's tool is replaced by a name
+  no machine has, or the report holds the processes of the test host's GPU. Detector:
+  `test_the_performance_mode_with_draft_tokens_to_its_last_line` (`test_model_samples_census.py`).
 
 ## What the rows a library serves taught
 

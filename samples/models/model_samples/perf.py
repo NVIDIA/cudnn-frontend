@@ -653,7 +653,7 @@ def screen(data: dict, unwritten: str = "") -> List[str]:
     route = f"({prompt} decode steps: this sample has no prefill kernel)"
     lines += _wrapped("time to first token", f"{prefix}{stats['time_to_first_token']['value']:.1f}  ms for a {prompt}-token prompt {route}")
     lines += _step_lines(stats, traced, prefix)
-    lines += ["with draft tokens     not run by this script (plain decode)"]
+    lines += ["with draft tokens     not timed by a plain run: --perf with --draft-tokens N times it, in a run of its own"]
     peak = "peak reserved not observed" if memory["peak_reserved_gib"] is None else f"peak reserved {memory['peak_reserved_gib']:.1f} GiB"
     held = [f"weights {memory['weights_gib']:.1f} GiB", f"state and cache {memory['state_gib']:.2f} GiB", f"{peak}  (GiB = 2^30 bytes)"]
     lines += _packed("memory", held)

@@ -80,8 +80,10 @@ the lookups of the drafter's passes and the verify plan's rows.  On a checked st
 rows, four blocks of a draft pass are entries of the package -- the attention preparation, which writes a pool of pages of
 the drafter's own, the activation quantise, the final norm, the head's quantise -- and every such run holds them: the
 drafter's table names them, the checks judge them on a line of their own against the drafter's plan on the reference
-stack, and the kernel check holds their launches at the rows of each call.  Every other block of a pass is a reference
-chain.
+stack, and the kernel check holds their launches at the rows of each call.  On ``native`` two more are the library's:
+the attention core, its paged decode attention over that pool, and the head, its 4-bit multiply on the listed rows; a
+cell of 80 new tokens moves them past the pool's first page.  The lookup, the product behind the gate / up multiply
+and the token choice of a seeded list are PyTorch's own launches; every other block of a pass is a reference chain.
 
 The attention preparation's cell runs 80 plain steps of the stack ``fe-entries`` at two sequences, across the first page
 boundary of the attention cache, and holds the pool its entry wrote against a plain cache that the entry's twin fills
@@ -2157,7 +2159,8 @@ def _speculative_run(sample, capsys, arguments, stack="fe-cublas"):
     assert code == 0 and (verdict == "[02] PASS" or verdict.startswith(f"[02] RAN {stack} stack (kernels not observed: ")), out[-6000:]
     assert " FAIL" not in out and "distribution" in versions and "source hash" in versions
     # before the load: the reductions, the configuration key by key, the seeded list, what a prompt and a step are
-    # the drafter: on a checked stack its table decides, and on a device of the entries' classes four of its blocks are an entry's
+    # the drafter: on a checked stack its table decides, and on a device of the entries' classes four of its blocks are an entry's;
+    # on native the attention core and the head are the library's on top of them
     checked = stack in ("native", "fe-entries")
     header = _header(lines, "[02] ")
     said = " | the drafter runs on the rows of its own table" if checked else " | the drafter runs on reference blocks"
@@ -2174,15 +2177,22 @@ def _speculative_run(sample, capsys, arguments, stack="fe-cublas"):
         "and every pass over the prompt at S rows; every row of this table serves both row counts",
     )
     assert all(line in lines[:load] for line in before), [line for line in before if line not in lines[:load]]
-    entries = {
+    entries = {  # in the table's order; the two rows of the library are rows of native alone
         "draft.attention.prepare": "cudnn.AttentionPrepareDecode",
+        "draft.attention.core": "flashinfer.decode.trtllm_batch_decode_with_kv_cache",
         "draft.activation_quantize": "cudnn.RowQuantizeFp8Decode",
         "draft.final_norm": "cudnn.AddNormQuantDecode",
         "draft.head.quantize": "cudnn.RowQuantizeFp4Decode",
+        "draft.head": "flashinfer.gemm.mm_fp4",
     }
+    library = ("draft.attention.core", "draft.head")
     table = {line.split()[0]: line for line in lines[:load] if line.split()[:1] and line.split()[0].startswith("draft.")}
     served = [block for block, entry in entries.items() if entry in table[block]]
-    assert served == (list(entries) if checked and "(cc 10." in device else []), (stack, device, [table[block] for block in entries])
+    planned = [block for block in entries if checked and "(cc 10." in device and (stack == "native" or block not in library)]
+    assert served == planned, (stack, device, [table[block] for block in entries])
+    # the three blocks without a kernel row for this list: PyTorch's own launches, named as such -- the list of the seeded drafter is
+    # not of the one size the token choice's entry serves
+    assert all("PyTorch" in table[block] and "fallback" not in table[block] for block in ("draft.embedding", "draft.silu_mul", "draft.token_choice"))
     assert "with its drafter, one after the other" in out and out.count("this stack needs about ") == 1, "one memory sentence, the drafter in it"
     # the report, in front of the comparison: the schedule, no rate, the bytes of a step
     against = lines.index(
@@ -2226,21 +2236,28 @@ def _speculative_run(sample, capsys, arguments, stack="fe-cublas"):
         "[02] the drafter ran on reference blocks: none of its blocks was compared with a provider (the drafter's table names no kernel for them in this run)"
     )
     if served:  # the blocks of the passes an entry serves: judged against the drafter's plan on the reference stack, each in its band
-        inside = "the drafter's passes: 4 of 4 provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS"
+        count = len(served)
+        inside = f"the drafter's passes: {count} of {count} provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS"
         assert judged[2] == f"  blocks            {inside}", judged[2]
         bands = {"draft.attention.prepare": "attention_prepare", "draft.activation_quantize": "bitwise"}
         bands.update({"draft.final_norm": "add_norm_quant", "draft.head.quantize": "row_quantize_fp4"})
+        bands.update({"draft.attention.core": "attention_bf16_weights", "draft.head": "bf16_rounding"})
         for block, band in bands.items():
+            if block not in served:  # a row of the library, on a stack that has none
+                assert not [line for line in lines if line.split()[:1] == [block] and "[band: " in line], block
+                continue
             (line,) = [line for line in lines if line.split()[:1] == [block] and "[band: " in line]
             assert line.endswith(f"[band: {band}]  PASS"), line
             if band == "bitwise":
                 assert " bytes, 0 of them not the reference's  [band: bitwise]" in line, line
             if band == "attention_prepare":  # the pool the kernel wrote is the drafter's own: the rows of the call, and nothing else of it
                 assert "gate rows equal; value rows equal; the rest of the pool untouched" in line, line
+            if band == "attention_bf16_weights":  # the library's kernel over the drafter's own pool: every element inside its bound
+                assert " 0 outside their bound; " in line, line
         last = (
-            "[02] the drafter ran 4 of its 13 blocks on provider kernels (draft.attention.prepare, draft.activation_quantize, draft.final_norm, "
-            "draft.head.quantize: judged against the reference on the line of the drafter's passes), 8 on reference chains (the drafter's table names "
-            "no kernel for them in this run) and 1 on PyTorch's own call (draft.embedding)"
+            f"[02] the drafter ran {count} of its 13 blocks on provider kernels ({', '.join(served)}: judged against the reference on the line of "
+            f"the drafter's passes), {10 - count} on reference chains (the drafter's table names no kernel for them in this run) and 3 on PyTorch's "
+            "own launches, which a recorded step can hold (draft.embedding, draft.silu_mul, draft.token_choice)"
         )
     steps = [line for line in lines if line.split()[:1] == ["linear_attention.step"] and "[band: gdn_step]" in line]
     assert len(steps) == 2 and all(line.endswith("[band: gdn_step]  PASS") and "conv history equal; null slot untouched" in line for line in steps)
@@ -2355,3 +2372,39 @@ def test_a_speculative_run_of_80_new_tokens_moves_the_drafters_cache_past_its_fi
     (prepared,) = [line for line in lines if line.split()[:1] == ["draft.attention.prepare"] and "[band: " in line]
     assert prepared.split()[1:3] == ["145", "calls"], "25 passes over the prompt and five a step"
     assert prepared.endswith("gate rows equal; value rows equal; the rest of the pool untouched  [band: attention_prepare]  PASS"), prepared
+
+
+PAST_THE_FIRST_PAGE_ON_NATIVE = [*DRAFT, "--force-tokens", "80"]
+
+
+@pytest.mark.L1
+def test_the_librarys_attention_reads_the_drafters_cache_past_its_first_page():
+    """``--draft-tokens 5 --force-tokens 80`` on the stack ``native``, in a fresh interpreter, where the library is
+    installed.  The attention core of a draft pass is the library's paged decode attention over the drafter's own pool,
+    and the head of a pass its 4-bit multiply on the listed rows.  This run ends at position 110: the later passes read
+    rows of the second page through the drafter's own page table, at both row counts of a pass.  Every call of both
+    blocks is inside its band against the drafter's plan on the reference stack, and the cache and the proposals are
+    the bytes of the passes written out a second time."""
+    _needs_the_library()
+    code, out, written = _fresh_interpreter(PAST_THE_FIRST_PAGE_ON_NATIVE, "[02]")
+    lines = out.splitlines()
+    tagged = [line for line in lines if line.startswith("[02] ")]
+    verdict = tagged[-1] if tagged else "no output"
+    frost_routing.measured(_job_key(PAST_THE_FIRST_PAGE_ON_NATIVE), verdict)
+    if verdict.startswith("[02] SKIP"):
+        assert " FAIL" not in out and "[02] ERROR" not in out, out[-6000:]  # a skip never covers a failed check
+        pytest.skip(verdict)
+    assert code == 0 and written == "" and " FAIL" not in out, out[-6000:]
+    assert verdict == "[02] PASS" or verdict.startswith("[02] RAN native stack (kernels not observed: "), out[-6000:]
+    assert "26 prompt tokens + the kept ones = 110; the session's own run ended there    PASS" in out, "past position 63, the last of the first page"
+    for name in ("drafter cache", "draft proposals"):
+        (line,) = [line for line in lines if line.startswith(f"  {name} ")]
+        assert " 24 of 24 steps" in line and line.endswith("    PASS"), line
+    (core,) = [line for line in lines if line.split()[:1] == ["draft.attention.core"] and "[band: " in line]
+    assert core.split()[1:3] == ["145", "calls"], "25 passes over the prompt and five a step"
+    assert " 0 outside their bound; " in core and core.endswith("[band: attention_bf16_weights]  PASS"), core
+    (head,) = [line for line in lines if line.split()[:1] == ["draft.head"] and "[band: " in line]
+    assert head.split()[1:3] == ["120", "calls"] and head.endswith("[band: bf16_rounding]  PASS"), "five heads a step: a pass over the prompt has none"
+    if verdict == "[02] PASS":  # the kernel check looked: the library's two calls of a pass, each launched once per pass
+        for block, entry in (("draft.attention.core", "flashinfer.decode.trtllm_batch_decode_with_kv_cache"), ("draft.head", "flashinfer.gemm.mm_fp4")):
+            assert any(line.strip().startswith(f"{block}: {entry} [") and "5 launches per step (5 calls x 1 per call)" in line for line in lines), block

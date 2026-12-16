@@ -258,16 +258,36 @@ def _arguments(argv):
 def _draft_arguments(parser, args) -> None:
     """The flags of a plain run that a run with draft tokens does not serve, and its own against the rest: every refusal
     is a usage error that names the kind of run, before anything is read or loaded.  Nothing of such a run is recorded,
-    so the flags about a recorded step and its launch records have nothing to act on there."""
+    so the flags about a recorded step and its launch records have nothing to act on there.  With ``--perf`` the run is
+    the performance mode at its count of draft tokens: it produces the mode's own fixed count (the first new token and
+    ``--perf-steps`` new tokens behind it) and checks its kernels."""
     if args.draft_tokens is not None and args.draft_tokens < 1:
         parser.error("--draft-tokens takes a whole number from 1: the number of tokens a step drafts")
-    timed = (["--perf"] if args.perf else []) + [flag for flag in PERF_COUNTS if getattr(args, flag[2:].replace("-", "_")) is not None]
-    timed += [flag for flag in ("--perf-report", "--perf-clock-lock") if getattr(args, flag[2:].replace("-", "_")) is not None]
-    if timed:
-        parser.error(
-            f"{', '.join(timed)}: not with draft tokens; the performance mode times the recorded step of a plain run, and a step with draft "
-            "tokens is not recorded"
-        )
+    counts = {flag: getattr(args, flag[2:].replace("-", "_")) for flag in PERF_COUNTS}
+    given = [flag for flag, value in counts.items() if value is not None]
+    given += [flag for flag in ("--perf-report", "--perf-clock-lock") if getattr(args, flag[2:].replace("-", "_")) is not None]
+    if given and not args.perf:
+        parser.error(f"{', '.join(given)}: a flag of the performance mode; it needs --perf")
+    if args.perf:
+        if counts["--perf-trace-records"] is not None:
+            parser.error("--perf-trace-records: not with draft tokens; the traced request of such a run is held to its first recorded steps")
+        if args.stack == "reference":
+            parser.error("--perf times a provider stack and holds it against the reference; --stack reference has no provider to time")
+        if args.limit_given or args.force_tokens is not None:
+            parser.error(
+                "--perf produces a fixed count: the first new token and --perf-steps new tokens behind it, the end token ignored; "
+                f"{args.limit_flag if args.limit_given else '--force-tokens'} does not apply beside it"
+            )
+        if len(args.prompt) + len(args.messages) > 1:
+            parser.error(f"--perf times one prompt; {len(args.prompt) + len(args.messages)} were given (--prompt, --messages)")
+        for flag, (default, _) in PERF_COUNTS.items():
+            setattr(args, flag[2:].replace("-", "_"), default if counts[flag] is None else counts[flag])
+        if args.perf_warmup < 1 or args.perf_steps < 2 or args.perf_requests < 1:
+            parser.error("--perf-warmup and --perf-requests take positive integers, --perf-steps an integer from 2")
+        if args.perf_clock_lock is not None and args.perf_clock_lock < 1:
+            parser.error("--perf-clock-lock takes the declared SM clock in MHz, a positive integer")
+        args.force_tokens = args.perf_steps + 1  # a request: the first new token and that many new tokens behind it
+        args.check_kernels = True  # the kernels of the traced steps are one of the statements of the report's checks
     if args.no_capture:
         parser.error("--no-capture: not with draft tokens; every step of such a run is launched from Python, and the run says so")
     if args.dump_census is not None:
@@ -297,8 +317,9 @@ def _perf_flags(parser) -> None:
         action="store_true",
         help="the performance mode: one checked request, a warm-up request, timed requests with nothing but the step inside, then one traced "
         "request and the kernel check on it; prints the decode performance report and writes a report file. Implies one sequence count, the "
-        "kernel check, forced steps with the end token ignored, and the text written once, after the report; not with --stack reference; "
-        "not with draft tokens",
+        "kernel check, forced steps with the end token ignored, and the text written once, after the report; not with --stack reference. "
+        "With --draft-tokens N: the decode rate at N draft tokens, every step launched from Python (the report says so); --perf-steps then "
+        "counts the new tokens of a request behind its first",
     )
     for flag, (default, what) in PERF_COUNTS.items():
         parser.add_argument(flag, type=int, default=None, metavar="N", help=f"with --perf: {what} (default {default})")
