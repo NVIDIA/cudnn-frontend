@@ -1487,10 +1487,10 @@ def test_split_fixup_on_both_sides_of_the_warp_fold(d, chunks):
 
 @pytest.mark.L0
 @pytest.mark.skipif(256 not in NVFP4_KV_DIMS, reason="the D256 lookahead pair's chunk split: SM100 / SM103")
-@pytest.mark.parametrize("kv", ["bf16", "e4m3", "nvfp4"])
+@pytest.mark.parametrize("kv", ["bf16", "e4m3", "e4m3_token_head", "nvfp4"])
 def test_d256_lookahead_split_matches_the_fused_rows(kv):
     """D256 decode and multi-token decode on the lookahead pair offer its chunk split (one absolute chunk per CTA pair,
-    then the ordered fixup) for half, FP8 and NVFP4 K / V, the decode batch also its walk (consecutive chunks per CTA pair,
+    then the ordered fixup) for half, FP8 (per-tensor or per-key scales) and NVFP4 K / V, the decode batch also its walk (consecutive chunks per CTA pair,
     each stored raw, chunks a row never reaches at the init state), and every plan stores the dense prefill's rows."""
     d, dtype = 256, torch.bfloat16
     if kv == "nvfp4":
@@ -1500,7 +1500,10 @@ def test_d256_lookahead_split_matches_the_fused_rows(kv):
             return _nvfp4_dense(reqs, segments, d, **kw)
 
     else:
-        reqs = _problem(dtype, d, lengths=LENGTHS_D256, kv_dtype=torch.float8_e4m3fn if kv == "e4m3" else None)
+        if kv == "e4m3_token_head":
+            reqs = _th_problem(d, lengths=LENGTHS_D256)
+        else:
+            reqs = _problem(dtype, d, lengths=LENGTHS_D256, kv_dtype=torch.float8_e4m3fn if kv == "e4m3" else None)
 
         def make(segments, **kw):
             return _dense(reqs, segments, d, dtype, **kw)
