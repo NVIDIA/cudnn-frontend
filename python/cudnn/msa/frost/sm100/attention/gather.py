@@ -991,7 +991,7 @@ def divert(
         prims.tcgen05_dealloc(base.as_ptr(Float32), _TMEM_COLUMNS, group=prims.CTAGroup.CTA_1)
 
 
-divert.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+divert.set_name_prefix("cudnn")
 
 
 # ---------------------------------------------------------------------------------------------------------------------

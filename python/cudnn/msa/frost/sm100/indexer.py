@@ -272,7 +272,7 @@ def _prep_kernel(
     cute.arch.griddepcontrol_launch_dependents()
 
 
-_prep_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_prep_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -551,7 +551,7 @@ def _main_kernel(
         prims.tcgen05_dealloc(prims.make_tmem_ptr(tmem_addr, Float32), TMEM_COLS, group="cta_1")
 
 
-_main_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_main_kernel.set_name_prefix("cudnn")
 
 
 SCAN_V = 16  # buckets per thread per chunk
@@ -622,7 +622,7 @@ def _scan_kernel(cnt: cute.Tensor, poff: cute.Tensor, toff: cute.Tensor, nbkt: I
     cute.arch.griddepcontrol_launch_dependents()
 
 
-_scan_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_scan_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -678,7 +678,7 @@ def _scatter_kernel(
     cute.arch.griddepcontrol_launch_dependents()
 
 
-_scatter_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_scatter_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -894,7 +894,7 @@ def _rescore_kernel(
         prims.tcgen05_dealloc(prims.make_tmem_ptr(tmem_addr, Float32), RS_ACC * BLK, group="cta_1")
 
 
-_rescore_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_rescore_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -925,7 +925,7 @@ def _combine_kernel(rowpos: cute.Tensor, stats: cute.Tensor, out_lse: cute.Tenso
         out_lse[row] = lse
 
 
-_combine_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_combine_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

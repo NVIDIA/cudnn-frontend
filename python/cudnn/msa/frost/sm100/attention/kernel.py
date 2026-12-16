@@ -147,7 +147,7 @@ def _plan(
             cute.arch.atomic_add(counters + CHUNK_COUNTERS * (window // chunk_windows) + PAIR_TOTAL, pairs)
 
 
-_plan.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_plan.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -250,7 +250,7 @@ def _attention(
             prims.tcgen05_dealloc(base.as_ptr(Float32), _TMEM_COLS, group=prims.CTAGroup.CTA_1)
 
 
-_attention.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_attention.set_name_prefix("cudnn")
 
 
 @cute.jit

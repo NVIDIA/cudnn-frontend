@@ -433,7 +433,7 @@ def _top_k_kernel(
                 out0 = out0 + out_head_stride * _ROWS
 
 
-_top_k_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_top_k_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
