@@ -660,6 +660,10 @@ class DecodeState:
         #: the drafter's own attention cache, built by a session that has a drafter -- a plain cache, or a pool of pages with
         #: tables of its own where a block of the drafter's plans asks for one; it has no position
         self.draft: Optional[Union[KvCache, PagedKvCache]] = None
+        #: behind a prompt pass: the final-norm row of the last token of every sequence ``[sequences, hidden]`` bf16, one
+        #: buffer of the state that every pass writes by one copy (``hidden`` is then this tensor); ``None`` until a
+        #: session that feeds its prompt in passes, or the first pass, makes it
+        self.pass_hidden: Optional[torch.Tensor] = None
 
     def step_cursor(self) -> Cursor:
         """The cursor of this state (:class:`Cursor`): built at the first call, at position 0, and the same object from

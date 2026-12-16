@@ -531,6 +531,30 @@ def gdn_verify_step(x, z, hidden, table: TokenSlots, p, slots, eps: float, acc, 
     return ScaledTensor(torch.stack(codes, dim=1).flatten(0, 1), p.out_scale_value)
 
 
+def gdn_prompt(x, z, hidden, slot_ids, p, slots, tokens: int, eps: float, acc) -> ScaledTensor:
+    """The linear-attention layer of a prompt pass: ``tokens`` decode steps (:func:`gdn_decode_step`) per sequence in one
+    call, on rows that are sequence by sequence.  Token ``t`` of every sequence is one decode step at the decode step's
+    own shapes -- one row per sequence, the slots ``slot_ids`` -- on the pool itself, so the state and the history of
+    every sequence move on in its slot, token by token, and stand behind the call where ``tokens`` decode steps over the
+    same rows leave them.  Returns the 8-bit output ``[rows, V * D]`` in the pass's row order."""
+    xs, zs, hs = (rows.unflatten(0, (-1, tokens)) for rows in (x, z, hidden))
+    codes = [gdn_decode_step(xs[:, t], zs[:, t], hs[:, t], slot_ids, p, slots, eps, acc).codes for t in range(tokens)]
+    return ScaledTensor(torch.stack(codes, dim=1).flatten(0, 1), p.out_scale_value)
+
+
+def attention_prompt(q, in_proj: Dequantized, p, out_quant, out_proj: Dequantized, cache, position: int, tokens: int, eps: float, acc) -> torch.Tensor:
+    """An attention layer of a prompt pass, from its 8-bit operand to its branch ``[rows, hidden]`` bf16: the in-projection
+    (:func:`linear`); token by token the preparation and the core at the decode step's own shapes -- token ``t`` of every
+    sequence is prepared, inserted at ``position + t`` and attends to the cache up to there, its own position included
+    and no later one (:func:`attention_prepare_tokens`, :func:`attention_tokens`) --; the gate with its static 8-bit
+    quantisation (:func:`gate_quantize`); the out-projection.  Behind the call the cache holds ``tokens`` positions more
+    per sequence, the rows that many decode steps insert."""
+    row = linear(q, in_proj, acc)
+    qh, gate = attention_prepare_tokens(row, cache, position, tokens, p, eps, acc)
+    attended = attention_tokens(qh, cache, position, tokens, acc)
+    return linear(gate_quantize(attended, gate, out_quant), out_proj, acc)
+
+
 class _Reference(BlockBase):
     """A block served by this module.  ``eps`` is the model's norm epsilon; ``acc`` the accumulation dtype of the run.  Its
     census entry is the family of PyTorch's own kernels; a chain that multiplies (``matmul``, ``einsum``) adds cuBLAS's."""
@@ -836,3 +860,24 @@ class GdnDecodeStep(_Reference):
             return gdn_verify_step(x, z, hidden, slot_ids, params, slots, self.eps, self.acc, pool)
         self.tokens = 1
         return gdn_decode_step(x, z, hidden, slot_ids, params, slots, self.eps, self.acc)
+
+
+class GdnPrompt(_Reference):
+    """The linear-attention layer of a prompt pass: the decode step's chain, token by token, on the slots of the sequences."""
+
+    kernels = PYTORCH_CHAIN_WITH_MULTIPLY
+    per_row = (0, 1, 2)
+    state_args = (5,)
+
+    def __call__(self, x, z, hidden, slot_ids, params, slots, tokens):
+        return gdn_prompt(x, z, hidden, slot_ids, params, slots, tokens, self.eps, self.acc)
+
+
+class AttentionPrompt(_Reference):
+    """An attention layer of a prompt pass: the chains of its five decode blocks, the two in the middle token by token."""
+
+    kernels = PYTORCH_CHAIN_WITH_MULTIPLY
+    state_args = (5,)
+
+    def __call__(self, q, in_proj, params, out_quant, out_proj, cache, position, tokens):
+        return attention_prompt(q, in_proj, params, out_quant, out_proj, cache, position, tokens, self.eps, self.acc)

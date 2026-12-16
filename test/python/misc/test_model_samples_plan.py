@@ -175,13 +175,15 @@ def test_the_drafters_plan_its_table_and_its_keys():
     new = ("torch.argmax+lookup", "torch_ref.pre_fc_norm_quantize", "torch_ref.gate_row_quantize", "torch_ref.silu_mul", "torch_ref.quantize")
     classes = (torch_ref.ListedTokenChoice, torch_ref.PreFcNormQuantize, torch_ref.GateRowQuantize, torch_ref.SiluMul, torch_ref.Quantize)
     assert all(key in providers.KEYS for key in new) and [providers.factories()[key] for key in new] == list(classes)
-    assert len(providers.KEYS) == len(set(providers.KEYS)) == len(providers.factories()) == 29 and set(providers.KEYS) == set(providers.factories())
+    assert len(providers.KEYS) == len(set(providers.KEYS)) == len(providers.factories()) == 31 and set(providers.KEYS) == set(providers.factories())
     used_by_the_model = {row.key for rows in configs.PROVIDERS.values() for row in rows}
     assert used_by_the_model & set(new) == {"torch_ref.quantize"}, "one key of the pass is a row of the model too: the reference chain of the head's quantise"
     # ... and one entry of the package is a row of the drafter alone: the 8-bit row quantise under a scale per row
     only = set(entries.values()) - used_by_the_model
     assert only == {"fe.row_quantize_fp8_decode"} and providers.ENTRY_NAMES["fe.row_quantize_fp8_decode"] == "cudnn.RowQuantizeFp8Decode"
-    assert set(providers.KEYS) == used_by_the_model | set(new) | only, "no key that no table names"
+    used_by_a_prompt_pass = {row.key for rows in configs.PROMPT_PROVIDERS.values() for row in rows}
+    assert used_by_a_prompt_pass - used_by_the_model == {"torch_ref.gdn_prompt", "torch_ref.attention_prompt"}, "the two blocks a pass has and a step has not"
+    assert set(providers.KEYS) == used_by_the_model | set(new) | only | used_by_a_prompt_pass, "no key that no table names"
     assert all(providers.ENTRY_NAMES[key] == key for key in new[1:]) and providers.ENTRY_NAMES[new[0]] == "torch.argmax + the token id of the chosen row"
 
     # a dry plan in every stack: the chains everywhere but on a checked stack on a GPU class of the entries' rows, where the four blocks
@@ -2858,6 +2860,93 @@ def test_the_cursor_follows_the_states_position_in_front_of_every_replay(monkeyp
         assert cursor.position == position + 3 and session.state.position == 0
         again = _decoded(session, prompts, 12)
         assert again[0] == want[0] and cursor.position == 72
+
+
+def test_the_first_replay_behind_a_prompt_pass_sets_the_cursor(monkeypatch):
+    """A session that records its step and feeds its prompt in prompt passes.  A pass is launched from Python and leaves
+    the cursor of the recorded step alone -- the ids buffer, the position rows and the host integer that says where
+    they stand --, so the first replay behind it finds the cursor at another position than the state's and sets its
+    rows from the tables: the stand-in's preparation holds them at the position of every step.  The request is then
+    the request of a session that feeds decode steps from Python, byte for byte, and its checks recompute the
+    replayed steps behind the prompt fed again by its route.  A part of one token is a replay, at the position the
+    pass in front of it left.  A cursor whose host integer was moved to the state's position by hand, its rows not
+    set, is a wrong loop: the first replay reads the rows of position 0, and the preparation that holds them says so."""
+    from model_samples import loop, tie_out
+
+    def rows(cursor):
+        return [t.clone() for t in (cursor.ids, cursor.positions, cursor.slots, cursor.lengths)]
+
+    with _recording(monkeypatch, sequences=2, capture=False) as (eager, _):
+        prompts = _prompts(eager, 70)
+        want = _decoded(eager, prompts, 6)
+    with _recording(monkeypatch, sequences=2, prefill="prompt-pass") as (session, graphs):
+        (graph,), cursor = graphs.built, session.recorded.cursor
+        before = rows(cursor)
+        ids = session.prefill(prompts)
+        assert session.prompt_record.parts == [(0, 70)] and graph.replays == 0, "a pass is launched from Python"
+        assert (cursor.position, session.state.position) == (0, 70) and all(_same(a, b) for a, b in zip(rows(cursor), before)), "the cursor is left alone"
+        chosen = [session.read(ids)]
+        for _ in range(6):
+            ids = session.step(ids)
+            assert cursor.position == session.state.position and cursor.holds()
+            chosen.append(session.read(ids))
+        assert chosen == want[0] and _same(session.record.logits[:6], want[1][70:]) and (graph.replays, session.record.count) == (6, 6)
+        assert all(_same(a, b) for mine, theirs in zip(session.state.standing(), want[2]) for a, b in zip(mine, theirs)), "what the state stands on"
+        assert session.read_tail() == (True, True, 76)
+        checks = tie_out.run_checks(session, prompt_tokens=70)
+        assert checks.ok and checks.lines[0] == "checks (2 sequences, 6 steps: 6 decode; behind a prompt of 70 tokens fed as 70 tokens)", checks.text()
+        assert checks.lines[1] == (
+            "  recorded step     the replayed steps at positions 70-75 (behind a prompt of 70 tokens fed in prompt passes, 6 steps that feed on their own "
+            "token) launched again from Python from a fresh state: ids and logits byte-identical    PASS"
+        )
+        assert checks.lines[2].endswith("the position rows stood at position 76, where the request left the state    PASS")
+        assert tie_out.recomputed_text(70, 0, 64, 60).startswith(
+            "the replayed steps at positions 60-129 (behind a prompt of 60 tokens fed in prompt passes, 70 steps that feed on their own token, across "
+            "the page boundary at position 64)"
+        )
+        assert "(behind a prompt of 64 tokens fed in prompt passes, 1 step that feeds on its own token, across the page boundary at position 64)" in (
+            tie_out.recomputed_text(1, 0, 64, 64)
+        )
+        # the checks left a fresh state, which has no sequence yet: the first replay behind the pass records one, at position 70
+        assert session.recorded is None and len(graphs.built) == 1
+        again = _decoded(session, prompts, 6)
+        assert again[0] == want[0] and _same(again[1], want[1][70:]) and len(graphs.built) == 2 and graphs.built[1].replays == 6
+        # the traced pass of such a run: the steps behind the prompt launched from Python, then the first of them once more as replays
+        # on the run's own state -- behind the prompt fed there again by the route, at the positions of the steps they are held against
+        positions, replayed, state = [], [], session.state
+        standing = [tuple(t.clone() for t in layer) for layer in state.standing()]
+
+        def stand_in(step, count, device=None, records=None, tail=0):
+            for index in range(count + tail):
+                step(index)
+                positions.append(session.state.position)
+                if index >= count:
+                    replayed.append(session.recorded.logits.clone())
+            return None, "a stand-in ran the steps"
+
+        monkeypatch.setattr(loop, "trace_steps", stand_in)
+        session.trace(4)
+        tail = min(loop.REPLAYED_TRACED, 4)
+        assert tail and positions == [71, 72, 73, 74] + [71 + index for index in range(tail)], "both behind the prompt"
+        assert all(_same(logits, session.record.logits[index]) for index, logits in enumerate(replayed)), "a replay of the pass computes the run's step"
+        assert session.state is state and state.position == 76 and session.prompt_record.parts == [(0, 70)]
+        assert all(_same(a, b) for mine, theirs in zip(state.standing(), standing) for a, b in zip(mine, theirs)), "the run's own state is put back"
+    # a part of one token is a replay: 16 sequences feed 65 tokens as one pass of a page and one decode step
+    with _recording(monkeypatch, sequences=16, capture=False) as (eager, _):
+        prompts = _prompts(eager, 65)
+        want = _decoded(eager, prompts, 3)
+    with _recording(monkeypatch, sequences=16, prefill="prompt-pass") as (session, graphs):
+        (graph,), cursor = graphs.built, session.recorded.cursor
+        got = _decoded(session, prompts, 3)
+        assert session.prompt_record.parts == [(0, 64), (64, 1)] and graph.replays == 1 + 3 and cursor.position == 68 and cursor.holds()
+        assert got[0] == want[0] and _same(got[1], want[1][65:]) and _same(session.prompt_record.logits[1], want[1][64])
+        assert all(_same(a, b) for mine, theirs in zip(got[2], want[2]) for a, b in zip(mine, theirs))
+    # the wrong loop: the account of the cursor moved by hand in front of the first replay
+    with _recording(monkeypatch, sequences=2, prefill="prompt-pass") as (session, graphs):
+        ids = session.prefill(_prompts(session, 70))
+        session.recorded.cursor.position = session.state.position
+        with pytest.raises(AssertionError, match="the position rows at 70"):
+            session.step(ids)
 
 
 def test_a_recorded_step_is_replayed_on_its_own_state_alone(monkeypatch):
