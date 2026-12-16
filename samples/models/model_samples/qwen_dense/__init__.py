@@ -3,7 +3,7 @@
 
 """The dense Qwen 3.5-architecture family: ``QwenDense`` (geometry, layer order, load, step and prompt pass) and its provider
 tables; ``PromptPass``, the prompt pass of a model as a plan resolves it; ``QwenDenseDrafter``, the loader of a
-checkpoint's drafter and its draft pass on reference blocks; ``wiring``, the block calls of every pass in order."""
+checkpoint's drafter, its draft pass and its provider table; ``wiring``, the block calls of every pass in order."""
 
 from .drafter import QwenDenseDrafter
 from .model import Geometry, PromptPass, QwenDense

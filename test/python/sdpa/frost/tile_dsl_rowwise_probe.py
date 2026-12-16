@@ -19,6 +19,10 @@ thread (so a cell sees every lane).
 * ``frost_rowwise_max_index_probe``: ``block_reduce((x, index), ..., kind="max_index", order=None, index_limit=...)`` with the
   index read from a second tensor.
 
+LANE-GROUP PROBE: ``frost_rowwise_lane_group_sum_probe`` -- one warp per row, one value per lane,
+``lane_group_sum_ascending(x, lanes)`` stored by every lane.  No barrier and no shared memory: the reduction closes inside the
+warp.
+
 BARRIER TABLE (each reduction probe): the thread-block barrier inside ``block_reduce`` -- named barrier 0, participants = the
 launch's ``32 x warps`` threads, every thread issues it once (the probe reaches the call unconditionally), so the issuing lanes
 equal the participant count and the barrier completes once per launch.  No mbarrier, no election.
@@ -53,7 +57,7 @@ from cutlass.cute.runtime import from_dlpack, make_fake_stream
 
 from cudnn.frost.tile_dsl import rowwise
 from cudnn.frost.tile_dsl.pointwise import div_full_f32, div_rn_f32, ex2_approx_f32, min_xorsign_abs_f32, rsqrt_approx_ftz_f32
-from cudnn.frost.tile_dsl.rowwise import WARP, block_reduce, slot_words
+from cudnn.frost.tile_dsl.rowwise import WARP, block_reduce, lane_group_sum_ascending, slot_words
 from cudnn.frost.tile_dsl.rowwise import fp8_dynamic_row_scale, row_load8, row_store8_bf16, row_store8_e4m3, row_store16_e2m1
 
 THREADS = 256  # the element-wise probes
@@ -153,6 +157,22 @@ def frost_rowwise_max_index_probe(
 
 
 frost_rowwise_max_index_probe.set_name_prefix("cudnn")
+
+
+@cute.kernel
+def frost_rowwise_lane_group_sum_probe(x: cute.Tensor, y: cute.Tensor, lanes: cutlass.Constexpr[int]):
+    tid, _, _ = cute.arch.thread_idx()
+    row, _, _ = cute.arch.block_idx()
+    i = row * WARP + tid
+    y[i] = lane_group_sum_ascending(x[i], lanes)
+
+
+frost_rowwise_lane_group_sum_probe.set_name_prefix("cudnn")
+
+
+@cute.jit
+def _launch_lane_group_sum(x: cute.Tensor, y: cute.Tensor, lanes: cutlass.Constexpr[int], rows: cutlass.Int32, stream: cuda.CUstream):
+    frost_rowwise_lane_group_sum_probe(x, y, lanes).launch(grid=(rows, 1, 1), block=(WARP, 1, 1), stream=stream)
 
 
 @cute.jit
@@ -291,6 +311,14 @@ def run_sum(x, warps, order, *, swapped=False):
     """The block total as EVERY thread holds it: ``[rows, 32 * warps]`` fp32 for ``x`` of that shape (contiguous, CUDA)."""
     y = torch.full_like(x, float("nan"))
     _run("sum", _launch_sum, (x.view(-1), y.view(-1)), (warps, order, swapped), x.shape[0])
+    return y
+
+
+def run_lane_group_sum(x, lanes):
+    """The total of each aligned group of ``lanes`` lanes as EVERY lane of the group holds it: ``[rows, 32]`` fp32 for ``x`` of
+    that shape (contiguous, CUDA)."""
+    y = torch.full_like(x, float("nan"))
+    _run("lane_group_sum", _launch_lane_group_sum, (x.view(-1), y.view(-1)), (lanes,), x.shape[0])
     return y
 
 

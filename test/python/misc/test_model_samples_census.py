@@ -111,6 +111,9 @@ NVJET = "nvjet_sm100_tst_64x8_64x16_2x1_v_bz_splitK_TNT"
 SPLIT_K = "void cublasLt::splitKreduce_kernel<32, 16, int, float, __nv_bfloat16, float, __nv_bfloat16, false, float, __nv_bfloat16, __nv_bfloat16, true>(...)"
 GEMV = "std::enable_if<!(false), void>::type internal::gemvx::kernel<int, int, double, double, double, double, false, true, cublasGemvParamsEx<int, ...> >(...)"
 GEMM_FP64 = "void cutlass::Kernel2<cutlass_80_tensorop_d884gemm_32x64_16x4_nn_align1>(cutlass_80_tensorop_d884gemm_32x64_16x4_nn_align1::Params)"
+#: cuBLAS's double-precision multiply as a run on compute capability 12.1 reported it (the head of its name): the kernel the
+#: fp64 multiply of a reference chain launched at six rows there, and the one name of these that holds nothing of the library's
+DGEMM_LARGE_K = "void dgemm_largek<true, false, 6, 3, 4, 5, 2, 66>(double*, double const*, double const*, int, ...)"
 HOST_READ = "Memcpy DtoH (Device -> Pageable)"
 COPY_IN = "Memcpy HtoD (Pageable -> Device)"
 # the kernels of FlashInfer's multiplies on the stored formats, as runs on compute capability 10.0 with 148 SMs reported them: the
@@ -279,12 +282,15 @@ def test_canonical_ids_of_the_kernel_families_a_sample_launches():
         SPLIT_K,
         GEMV,
         GEMM_FP64,
+        DGEMM_LARGE_K,
         "nvjet_sm120_tst_128x8_64x12_4x1_v_bz_TNT",
         "void gemmk1_kernel<float, 256, 5, false, cublasGemmk1Params<float> >(...)",
         "ampere_sgemm_64x64_nn",
     ):
         assert kernel(name) == "cublas", name
     assert kernel("some_other_library_kernel<float>") == "", "a kernel no pattern names has no id: the check names it"
+    for name in ("void some_dgemm_largek<true, false>(double*)", "void dgemm_largekernel<true, false>(double*)"):
+        assert kernel(name) == "", "a name that only resembles the library's double-precision multiply is not it"
     # the library's multiplies on the stored formats: the two classes of the 4-bit one and no other kernel of that library;
     # for the 8-bit one a cuBLASLt kernel of 8-bit operands, or the library's own CUTLASS multiply -- the SM100 mainloop on
     # E4M3 operands, as its mangled name carries them -- and no other CUTLASS multiply
@@ -315,6 +321,7 @@ def test_canonical_ids_of_the_kernel_families_a_sample_launches():
         "swiglu_fp4",
         "attention_prepare",
         "row_quantize_fp4",
+        "row_quantize_fp8",
         "embedding_gather",
         "fi_mm_fp4",
         "cublaslt_fp8_gemm",
@@ -325,8 +332,11 @@ def test_canonical_ids_of_the_kernel_families_a_sample_launches():
     assert kernel(FI_SPLIT_K) == kernel(FI_PERSISTENT) == "fi_mm_fp4" and kernel(NVJET_FP8) == kernel(FI_CUTLASS_FP8) == "cublaslt_fp8_gemm"
     assert kernel("nvjet_sm103_qqtst_64x8_64x16_2x1_v_bz_splitK_TNT") == "cublaslt_fp8_gemm" and kernel(NVJET) == "cublas", "8-bit operands alone"
     assert named.index("cublaslt_fp8_gemm") < named.index("cublas") and census.FAMILY_OF["cublaslt_fp8_gemm"] == "cublas"
-    for kernel_id in ("gdn_decode_fused", "gdn_verify_fused", "gate_quant", "add_norm_quant", "fp8_projection", "swiglu_fp4", "row_quantize_fp4"):
+    ours = ("gdn_decode_fused", "gdn_verify_fused", "gate_quant", "add_norm_quant", "fp8_projection", "swiglu_fp4", "row_quantize_fp4", "row_quantize_fp8")
+    for kernel_id in ours:
         assert named.index(kernel_id) < named.index("cudnn_fe"), f"{kernel_id}: in front of the catch-all"
+    # the two row quantisers are two kernels: the per-row 8-bit one, by the head of its symbol, is never the 4-bit one's member
+    assert kernel("cudnn_kernel_cutlass_frost_row_quantize_fp8_CfgWIDTH17408_PDLFalse_0") == "row_quantize_fp8"
     with pytest.raises(ValueError, match="an exact kernel states its launches per call"):
         census.Kernel("k", "PyTorch", "exact")
     with pytest.raises(ValueError, match="only an exact kernel states"):
@@ -7701,7 +7711,13 @@ def test_the_speculative_sample_on_native_to_its_last_line(monkeypatch, capsys):
     assert "  acceptance        4 of 4 steps kept the count they were scheduled to keep; every count from 0 to 3 was kept at least once    PASS" in lines
     blocks_lines = [line for line in lines if line.startswith("  blocks  ")]
     assert len(blocks_lines) == 2 and all(line.endswith("    PASS") for line in blocks_lines), "the stand-ins of both kinds of step against the reference"
-    assert lines[-2] == "[02] the drafter ran on reference blocks: none of its blocks was compared with a provider (no provider serves them yet)"
+    assert lines[-2] == (
+        "[02] the drafter ran on reference blocks: none of its blocks was compared with a provider "
+        "(the drafter's table names no kernel for them in this run)"
+    )
+    # said before the plan, on a checked stack: the drafter's table decides -- and in this geometry no entry's row of it serves, so the
+    # blocks line of the drafter's passes is not printed and the last sentence is the chains'
+    assert lines[0].endswith(" | the drafter runs on the rows of its own table") and not any("the drafter's passes: " in line for line in blocks_lines)
     assert not any(line.startswith("kernels, planned") and "1 sequence, cc" in line for line in lines), "the kernel table is the verify plan's alone"
 
     # one launch more in front of the in-projection of the verify step, between two exact rows: the kernel check fails the run
@@ -9475,7 +9491,7 @@ def test_the_source_hash_covers_what_the_hashed_files_import():
         return closed
 
     listed = fe.SOURCE_FILES
-    assert len(listed) == len(set(listed)) == 46 and all((package / name).is_file() for name in listed), "every file once, and a file of the package"
+    assert len(listed) == len(set(listed)) == 49 and all((package / name).is_file() for name in listed), "every file once, and a file of the package"
     assert fixed_point(listed) == set(listed), f"imported by a hashed file and not hashed: {sorted(fixed_point(listed) - set(listed))}"
     # the rule finds a module that is left out, at the first level and behind it, and a package's own file
     for name in ("frost/capture.py", "_torch_stream.py", "frost/tile_dsl/swizzle.py", "frost/buffers.py", "frost/__init__.py", "_cutlass_helpers/__init__.py"):
