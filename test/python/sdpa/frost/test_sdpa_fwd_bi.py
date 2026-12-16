@@ -781,6 +781,25 @@ def test_decode_bits_do_not_depend_on_the_table_capacity():
     assert split_seen or not HAS_SPLIT
 
 
+@pytest.mark.L1
+@pytest.mark.parametrize("page", [8, 32, 64, 256])
+def test_swap_ab_last_tile_dead_rows_every_plan(page):
+    """The swap-AB placement zeroes the last 128-key tile's dead V rows only through the partial page's end (later pages
+    load as TMA-OOB zeros; a page of a whole tile or more keeps every dead row). The pool past each length is NaN, and the
+    lengths leave 1, a page -1, a page +1 and 127 live keys in the last tile: every plan keeps the fused rows."""
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d)
+    decode = [(0, 895 + t, 896 + t) for t in sorted({1, page - 1, page + 1, 127} & set(range(1, 128)))]
+    base = _dense(reqs, decode, d, dtype, page=page)
+    if not any("_bi_swap" in base.g.get_plan_name_at_index(plan) for plan in base.plans):
+        pytest.skip("no swap-AB decode plan on this arch")
+    reference = base.launch()
+    exact = _reference(reqs, d)
+    assert _worst((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items()) < 2e-2
+    for plan in base.plans:
+        _assert_rows_equal(reference, base.launch(plan), f"page {page}, plan {base.g.get_plan_name_at_index(plan)}")
+
+
 @pytest.mark.L0
 @pytest.mark.parametrize("page", [1, 2, 4])
 @pytest.mark.parametrize("d", [64, 128, 256, 512])

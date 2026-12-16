@@ -1540,11 +1540,16 @@ def _bi_mma_warp_group(
 @cute.jit
 def _bi_zero_v_tail(v_slot_base, row_lo):
     """Zero key rows ``[row_lo, TILE_N)`` of one V slot: whole 128 B rows of every 64-column subtile (the swizzle only
-    permutes granules inside a row), then make the generic-proxy stores visible to the MMA."""
+    permutes granules inside a row), then make the generic-proxy stores visible to the MMA. A box-loaded paged tile stops at
+    the partial page's end: the rows past it are pages past the batch's last live page, which load as TMA-OOB zeros. This
+    one warp's loop sits on the last PV MMA's path, so its cost is linear in the rows it stores."""
     lane = cute.arch.thread_idx()[0] % cutlass.Int32(32)
     zero = cutlass.Int32(0)
     row_granules = CFG.V_SWZ_BYTES // 16
-    rows = cutlass.Int32(TILE_N) - row_lo
+    row_hi = cutlass.Int32(TILE_N)
+    if cutlass.const_expr(PAGED_KV and not GATHER and PAGE_SIZE < TILE_N and TILE_N % PAGE_SIZE == 0):
+        row_hi = (row_lo + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE) * cutlass.Int32(PAGE_SIZE)
+    rows = row_hi - row_lo
     per_sub = rows * cutlass.Int32(row_granules)
     for g in cutlass.range(lane, per_sub * cutlass.Int32(TILE_O // GRANU_ELEMS), 32, unroll=1):
         sub = g // per_sub
