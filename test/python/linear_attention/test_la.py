@@ -5621,7 +5621,8 @@ def test_gdp_train_states_version_moves_only_for_a_call_that_wrote(backend):
                     train_fwd(case, states)
             else:
                 train_fwd(case, states)
-            assert states._version > versions[0], f"a call that wrote did not move the buffer's version (custom op {through})"
+            moved = states._version - versions[0]
+            assert moved >= 1 and (through or moved == 1), f"a call that wrote moved the buffer's version by {moved} (custom op {through})"
             assert [t._version for t in watched[1:]] == versions[1:], "a call moved an operand's version"
     loss = (states * weight).sum()
     train_fwd(case, states)

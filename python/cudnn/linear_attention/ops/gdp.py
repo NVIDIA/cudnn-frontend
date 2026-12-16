@@ -466,7 +466,7 @@ def run_gdp_fwd(
     device, overlapping no operand: the caller checks that).  ``train_states`` is the caller's fp32 state series of a
     stateless ``call_invariant`` call (:func:`gated_delta_product`), written by the forward's launch.
     """
-    if train_states is not None:
+    if train_states is not None and _train_phase.at is None:  # never back from "launch": verify mode runs the body twice
         _train_phase.at = "checks"
     total, H, K = q.shape
     n = int(num_householder)
@@ -731,13 +731,19 @@ def run_gdp_fwd(
     return o, final_state, state_checkpoints, composed, context_out
 
 
-_train_phase = threading.local()  # .at: "checks" while a train_states call runs its checks, "launch" from its launch on
+class TrainPhase(threading.local):
+    """Where a ``train_states`` call is on this thread: ``"checks"`` while its checks run, ``"launch"`` from its launch on."""
+
+    at = None
+
+
+_train_phase = TrainPhase()
 
 
 def train_states_call_failed(train_states) -> None:
     """After a :func:`run_gdp_fwd` call with ``train_states`` raised: a failure behind the checks moves the buffer's
     version, a call the checks declined wrote nothing and moves none."""
-    if getattr(_train_phase, "at", None) != "checks" and not train_states.is_inference():
+    if _train_phase.at != "checks" and not train_states.is_inference():
         torch.autograd.graph.increment_version(train_states)
 
 
@@ -2016,13 +2022,13 @@ def gated_delta_product(
             qk_l2norm_eps=qk_l2norm_eps,
             call_invariant=True,
         )
+        steps, scale = int(num_householder), float(scale)
         if eager_dispatch((*tensors, train_states)):
             _train_phase.at = None
             try:
                 o, final_state = run_gdp_fwd(
-                    q=q, k=k, v=v, g=g, beta=beta, cu_seqlens=cu_seqlens, num_householder=int(num_householder), scale=float(scale),
-                    train_states=train_states, **options,
-                )[:2]  # fmt: skip
+                    q=q, k=k, v=v, g=g, beta=beta, cu_seqlens=cu_seqlens, num_householder=steps, scale=scale, train_states=train_states, **options
+                )[:2]
             except BaseException:
                 train_states_call_failed(train_states)
                 raise
@@ -2031,8 +2037,8 @@ def gated_delta_product(
             return o, final_state
         plain = all(type(t) in (torch.Tensor, torch.nn.Parameter) for t in (*tensors, train_states) if t is not None)
         if plain and v.dim() >= 2 and cu_seqlens.dim() == 1:  # torch moves a mutated argument's version in front of the op's body
-            check_train_states(train_states, q, max(q.shape[1], v.shape[-2]), cu_seqlens.shape[0] - 1, num_householder, (), tuple(zip(OPERAND_NAMES, tensors)))
-        return torch.ops.cudnn.gated_delta_product_fwd_train_states(q, k, v, g, beta, cu_seqlens, int(num_householder), float(scale), train_states, **options)
+            check_train_states(train_states, q, max(q.shape[1], v.shape[-2]), cu_seqlens.shape[0] - 1, steps, (), tuple(zip(OPERAND_NAMES, tensors)))
+        return torch.ops.cudnn.gated_delta_product_fwd_train_states(q, k, v, g, beta, cu_seqlens, steps, scale, train_states, **options)
     if state_indices is not None and initial_state is None:
         raise ValueError("gated_delta_product: state_indices selects rows of the initial_state pool, so initial_state is required")
     if positions is not None and open_chunk is None:

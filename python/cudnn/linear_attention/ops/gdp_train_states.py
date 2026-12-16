@@ -55,7 +55,7 @@ def refuse_train_states_flags(train_states, operands) -> None:
                 if t is not None and t.requires_grad:
                     grad = t
                     break
-        except AttributeError:  # a non-tensor operand: the op's own checks refuse it
+        except AttributeError:  # a non-tensor operand fails in the op's own checks
             pass
         if grad is not None:
             name = OPERAND_NAMES[[id(x) for x in operands].index(id(grad))]
