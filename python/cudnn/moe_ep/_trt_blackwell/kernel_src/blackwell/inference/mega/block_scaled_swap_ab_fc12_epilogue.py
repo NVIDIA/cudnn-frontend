@@ -2159,9 +2159,11 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
         if cutlass.const_expr(self.optional_epi_args.training_ptrs is not None):
             rows0 = self.training_row(work_tile_info, subtile_idx, self.lane_idx)
             rows1 = self.training_row(work_tile_info, subtile_idx, self.lane_idx + 32)
+            training_rows = (rows0, rows1)
         else:
             rows0 = None
             rows1 = None
+            training_rows = None
         # Per-token activation scale, with the expert alpha folded in once per lane so the
         # activation's dequant multiply stays a single packed FMUL per register pair.
         #   second half (token 32..63): activated after its transpose, one token per lane -> the
@@ -2289,6 +2291,7 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
             intermediate_output_size=cute.size(fc1_output, 1),
             fc1_output_sf=fc1_output_sf,
             subtile_idx=subtile_idx,
+            training_rows=training_rows,
         )
 
         # Step 3: TMASTG
@@ -2515,6 +2518,7 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
         intermediate_output_size: cutlass.Int32,
         fc1_output_sf: cute.Tensor,  # MoE domain (token_this_rank, intermediate_down, 1)
         subtile_idx: cutlass.Int32,
+        training_rows: Optional[Tuple[cutlass.Int32, cutlass.Int32]] = None,
     ):
         # ``two_token`` are the two post-swiglu, transposed token rmem tensors; each lane holds one
         # token's 16 intermediate-output values. half 0 -> token (lane), half 1 -> (lane+32).
@@ -2613,7 +2617,11 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
                     payload_base = self.optional_epi_args.training_ptrs[2]
                     scales_base = self.optional_epi_args.training_ptrs[3]
                     for half in cutlass.range_constexpr(2):
-                        row = self.training_row(work_tile_info, subtile_idx, self.lane_idx + 32 * half)
+                        row = (
+                            training_rows[half]
+                            if cutlass.const_expr(training_rows is not None)
+                            else self.training_row(work_tile_info, subtile_idx, self.lane_idx + 32 * half)
+                        )
                         if row >= 0:
                             group = cutlass.Int64(row) * groups_per_row + group_col
                             stg_b64_l2_evict_first(payload_base + group * 8, packed[half])
@@ -2622,7 +2630,11 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
                     payload = cute.make_ptr(cutlass.Int64, self.optional_epi_args.training_ptrs[2], cute.AddressSpace.gmem)
                     scales = cute.make_ptr(cutlass.Uint8, self.optional_epi_args.training_ptrs[3], cute.AddressSpace.gmem)
                     for half in cutlass.range_constexpr(2):
-                        row = self.training_row(work_tile_info, subtile_idx, self.lane_idx + 32 * half)
+                        row = (
+                            training_rows[half]
+                            if cutlass.const_expr(training_rows is not None)
+                            else self.training_row(work_tile_info, subtile_idx, self.lane_idx + 32 * half)
+                        )
                         if row >= 0:
                             group = cutlass.Int64(row) * groups_per_row + group_col
                             cute.arch.store(payload + group, packed[half])
