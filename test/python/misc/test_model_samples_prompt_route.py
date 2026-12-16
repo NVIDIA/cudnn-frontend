@@ -6,14 +6,16 @@ feeds its prompt in prompt passes instead of one decode step per prompt token, a
 
 * the flag: its two routes, the default, its ``--help`` text, and what it refuses, each by its sentence;
 * the pass check (``tie_out.pass_checks``): the passes of a run against decode steps of the reference stack, on the
-  whole prompt or on its first tokens, what it holds on a stack other than the reference stack, and its stated limit;
+  whole prompt or on its first tokens, what it holds on a stack other than the reference stack, and its stated
+  limit;
 * the verdict: a run on the route counts its pass check into its own last line, on the reference stack too -- a pass
   that leaves one thing wrong fails the line of that item, and the run ends in ``[00] FAIL``;
 * wrong routes, each failing for the reason it names: a run that does not take the route it was asked for, a default
   run that takes the other one, a routed run that feeds its prompt in other parts than the route's rule, and a pass
   check whose decode side is fed by the route;
 * the sentences: what a run says of its prompt before the load and beside its first-token time follows the plan of
-  the pass, and the performance mode names the route in its protocol line and judges timed positions.
+  the pass -- what a kernel serves, what a library call over a copy, what a reference chain -- and so does the class
+  of its record; the performance mode names the route in its protocol line and judges timed positions.
 
 No GPU, no weights on disk, no profiler."""
 
@@ -71,6 +73,8 @@ def _tiny_model(kinds=(LA, FA, LA)):
     return QwenDense(geometry, reductions=("tiny geometry",))
 
 
+# The test modules of this area are self-contained -- none imports another, each carries its tiny model and its helpers -- so the two
+# below are this module's copies of the ones in test_model_samples_prompt.py.
 #: overrides that put every block of a decode step of a provider stack on its reference row
 REFERENCE_ROWS = (
     "projection.fp8.in=torch_ref.linear",
@@ -228,16 +232,17 @@ def test_the_flag_names_two_routes_and_the_default_feeds_decode_steps(monkeypatc
     assert stop.value.code == 0 and "--prompt-route{decode-step,prompt-pass}" in text
     for sentence in (
         "decode-step (default): one decode step per prompt token.",
-        "prompt-pass: the prompt in prompt passes, each one pass over a chunk of every sequence",
-        "whole pages of the attention cache, as many as the rows of a pass hold",
-        "The table of the run states the rows of a pass; a count of sequences the route does not serve is an ERROR that names the counts it does.",
-        "Every block of a pass is a reference chain in every stack: the route states no speed",
-        "holds its passes against decode steps of the reference stack (the pass check: the whole prompt of the seeded run, the first 64 prompt tokens with --model)",
-        "counts that into its last line, on every stack; not with draft tokens",
+        "prompt-pass: prompt passes over chunks of every sequence, each block of a pass a reference chain in every stack: the route states no speed",
+        "its tokens can differ from the default route's on a provider stack",
+        "the run holds its passes against decode steps of the reference stack in its last line; see",
+        'see "The prompt pass" in samples/models/qwen_dense/README.md; not with draft tokens',
         "unless --prompt-route prompt-pass feeds it in prompt passes",
+        "A run on that route keeps a bf16 copy of every weight a pass multiplies on beside what its stack holds",
+        "about 51 GiB of bf16 copies more on the stack native",
     ):
         assert "".join(sentence.split()) in text, sentence
-    assert sample.PASS_CHECKED_TOKENS == 64 == PAGE, "the count the help text names is the program's"
+    assert (MODELS / "qwen_dense" / "README.md").read_text().count("\n## The prompt pass\n") == 1, "the section the help text points at"
+    assert sample.PASS_CHECKED_TOKENS == run_options.PASS_CHECKED_TOKENS == 64 == PAGE, "the count the help text names is the program's"
     # the rows of a pass and the sequences the route serves are the model's limits: the help text and the program's own words name no number of them
     from model_samples.qwen_dense import configs
 
@@ -264,6 +269,39 @@ def test_what_the_route_does_not_serve_is_an_error_line_before_the_plan(monkeypa
     assert code == 1 and f"got sequences={2 * most}" in lines[-1] and not any(line.startswith("served by ") for line in lines)
 
 
+@pytest.mark.L0
+def test_only_a_refusal_of_the_route_is_printed_under_the_flag(monkeypatch, capsys):
+    """What route ``prompt-pass`` does not serve is refused by a type of its own (``loop.RouteRefused``, a ``ValueError``), and
+    that is what the program prints as ``[00] ERROR --prompt-route prompt-pass: ...``.  Another ``ValueError`` of the
+    session's constructor is no limit of the route and is not printed as one: with the flag it leaves the program
+    as it does without."""
+    from model_samples import Session, TextIO, loop
+    from model_samples.qwen_dense import configs
+
+    model = _tiny_model()
+    text = TextIO.synthetic(model.geometry.vocab)
+    most = configs.PASS_ROWS // configs.ATTENTION_PAGE
+    assert issubclass(loop.RouteRefused, ValueError)
+    with pytest.raises(loop.RouteRefused, match=f"^route prompt-pass feeds a prompt in whole pages .* got sequences={most + 1} "):
+        Session(model, text, sequences=most + 1, stack="reference", device="cpu", capacity=80, prefill=ROUTE)
+    with pytest.raises(ValueError) as other:
+        Session(model, text, sequences=1, stack="reference", device="cpu", capacity=80, prefill="chunks")
+    assert not isinstance(other.value, loop.RouteRefused), "a route that does not exist is no limit of route prompt-pass"
+
+    sample = _sample_on_the_cpu(monkeypatch, loads=False)
+    model_samples = importlib.import_module("model_samples")
+
+    def refuses(model, text, **options):
+        raise ValueError("a session that cannot be built, for a reason of its own")
+
+    monkeypatch.setattr(model_samples, "Session", refuses)
+    for arguments in (ROUTED, []):
+        capsys.readouterr()
+        with pytest.raises(ValueError, match="^a session that cannot be built, for a reason of its own$"):
+            sample.main([*REFERENCE, *arguments])
+        assert "ERROR --prompt-route" not in capsys.readouterr().err, "not printed as a refusal of the route"
+
+
 # ---------------------------------------------------------------------- the pass check
 @pytest.mark.L0
 def test_the_pass_check_holds_the_passes_of_a_run_against_decode_steps_of_the_reference_stack():
@@ -279,7 +317,7 @@ def test_the_pass_check_holds_the_passes_of_a_run_against_decode_steps_of_the_re
     assert checks.ok and checks.judged == 7 and _verdicts(checks.lines) == dict.fromkeys(LINES, "PASS"), checks.text()
     assert checks.lines[0] == "pass check (the whole prompt of 70 tokens; the passes of stack reference against decode steps of the reference stack)"
     assert checks.lines[1] == "prompt passes against decode steps (2 sequences, a prompt of 70 tokens fed as 70 tokens; 3 layers)"
-    assert len(checks.lines) == 9 and checks.on_demand.copies == 0, "the load of a session of the route keeps every copy a decode step reads"
+    assert len(checks.lines) == 9 and session.uncopied_weights() == (), "the load of a session of the route keeps every copy a decode step reads"
     assert (session.state.position, session.record.count, session.prompt_record.count) == (0, 0, 0), "the check leaves the session reset"
 
     bounded = tie_out.pass_checks(session, prompts, max_tokens=64)
@@ -290,6 +328,7 @@ def test_the_pass_check_holds_the_passes_of_a_run_against_decode_steps_of_the_re
 
     one = tie_out.pass_checks(session, _prompts(2, 1))
     assert one.ok and one.judged == 0 and len(one.lines) == 2, one.text()
+    assert one.lines[0] == "pass check (the whole prompt of 1 token; the passes of stack reference against decode steps of the reference stack)"
     assert one.lines[1] == "  passes            a prompt of one token is a decode step: no pass was fed and none is held    REPORTED"
     assert session.state.position == 0 and session.prompt_record.prompt is None, "nothing was fed"
 
@@ -306,7 +345,7 @@ def test_the_pass_check_of_a_provider_stack_gates_every_byte_line(monkeypatch):
     """Where the decode step of the session is on kernels -- by its plan, not by the name of its stack -- a part of one token
     is a decode step on kernels, and behind such a step the comparison of the two routes gates no byte.  The pass
     check then holds the prompt without that token: the passes alone, every line gated -- never ``REPORTED`` -- and
-    the line says which token was left to the checks of the run's steps.  A pass that leaves a row a little off
+    the line says which token was left to the ``tokens`` line of the run's checks.  A pass that leaves a row a little off
     fails its line there.  Where the step runs reference chains alone the token stays in: on the reference stack,
     and on a provider stack whose overrides put every block of the step on its reference row.  (The provider rows
     are served by stand-ins that run the reference's own arithmetic.)"""
@@ -314,14 +353,18 @@ def test_the_pass_check_of_a_provider_stack_gates_every_byte_line(monkeypatch):
     from model_samples.qwen_dense import QwenDense
 
     native = _routed(16, 70, stack="fe-cublas", kernels=True)
-    assert len(native.step_kernels()) == 6 and native.pass_kernels() == []
+    assert len(native.step_kernels()) == 6 and native.pass_blocks()["kernels"] == native.pass_blocks()["copies"] == []
     prompts = _prompts(16, 65)
     checks = tie_out.pass_checks(native, prompts)
     assert checks.ok and checks.judged == 7 and _verdicts(checks.lines) == dict.fromkeys(LINES, "PASS"), checks.text()
     assert checks.lines[0] == (
-        "pass check (the whole prompt of 65 tokens, without token 64: a part of one token, a decode step of stack fe-cublas that the checks of the run's "
-        "steps hold; the passes of stack fe-cublas against decode steps of the reference stack)"
+        "pass check (the whole prompt of 65 tokens, without token 64: a part of one token, a decode step of stack fe-cublas that the tokens line of the "
+        "run's checks holds; the passes of stack fe-cublas against decode steps of the reference stack)"
     )
+    # the words of that line are the ones a run announces the check with, and the rule of the last part is the route's own parts
+    assert tie_out.pass_held(native, 65) == (64, checks.lines[0][len("pass check (") :].split("; the passes of stack ", 1)[0])
+    assert tie_out.pass_held(native, 65, 64) == (64, "the first 64 of 65 prompt tokens, fed as a prompt of their own"), "a bound on a page border drops nothing"
+    assert tie_out.pass_held(native, 130, 65)[0] == 64 and tie_out.pass_held(native, 1) == (1, "the whole prompt of 1 token")
     assert checks.lines[1] == "prompt passes against decode steps (16 sequences, a prompt of 64 tokens fed as 64 tokens; 3 layers)"
     assert not any(line.endswith("REPORTED") for line in checks.lines), "a line that cannot fail on a finite value is not what the verdict counts"
 
@@ -400,7 +443,11 @@ def test_a_run_on_the_route_counts_its_pass_check_into_its_own_verdict(monkeypat
     said = _starting(lines, "[00] pass check: ")
     assert (
         said
-        == [f"[00] pass check: the prompt's passes against decode steps of the reference stack, a decode step per held prompt token (the whole prompt)"] * 2
+        == [
+            "[00] pass check: the prompt's passes against decode steps of the reference stack, a decode step per held prompt token "
+            f"(the whole prompt of {tokens} tokens)"
+        ]
+        * 2
     )
     heads = _starting(lines, "pass check (")
     assert heads == [f"pass check (the whole prompt of {tokens} tokens; the passes of stack reference against decode steps of the reference stack)"] * 2
@@ -600,7 +647,7 @@ def test_a_run_that_takes_another_route_than_it_was_asked_for_fails_by_name(monk
     """Wrong routes under ``main()``, each failing for the reason it names.  A run reads its route off its session: with the
     flag it makes prompt passes, says so twice and checks them; without it it makes none.  A program that drops the
     flag on the way to its session feeds decode steps under ``--prompt-route prompt-pass``, and one that forces the
-    route feeds passes in a default run: each is caught as another route than the one asked for."""
+    route feeds passes in a default run: each is read as the route it took, which is not the one it was asked for."""
     from model_samples.qwen_dense import QwenDense
 
     calls, prompt_pass = [], QwenDense.prompt_pass
@@ -625,15 +672,11 @@ def test_a_run_that_takes_another_route_than_it_was_asked_for_fails_by_name(monk
     # the flag dropped on the way to the session: decode steps under --prompt-route prompt-pass
     with monkeypatch.context() as patched:
         patched.setattr(model_samples, "Session", lambda model, text, **options: session(model, text, **dict(options, prefill="decode-step")))
-        taken = route(ROUTED)
-        with pytest.raises(AssertionError, match="asked for route prompt-pass, the run took route decode-step"):
-            assert taken == ROUTE, f"asked for route {ROUTE}, the run took route {taken}"
+        assert route(ROUTED) == "decode-step", "what this harness reads off a run that was asked for the route and did not take it"
     # the route forced: prompt passes in a default run
     with monkeypatch.context() as patched:
         patched.setattr(model_samples, "Session", lambda model, text, **options: session(model, text, **dict(options, prefill=ROUTE)))
-        taken = route([])
-        with pytest.raises(AssertionError, match="asked for route decode-step, the run took route prompt-pass"):
-            assert taken == "decode-step", f"asked for route decode-step, the run took route {taken}"
+        assert route([]) == ROUTE, "and off a default run that took it"
 
 
 @pytest.mark.L0
@@ -676,10 +719,12 @@ def test_what_a_run_says_of_a_prefill_kernel_follows_the_plan_of_the_pass(monkey
     """The first-token line before the load, by route, and where its words about a prefill kernel come from.  On route
     ``decode-step`` it counts decode steps and says that this route has no prefill kernel.  On route ``prompt-pass`` it
     names the parts of every prompt and what serves the blocks of a pass, read from the plan of the pass
-    (``Session.pass_kernels``): every block a reference chain today; a row of a pass that a kernel serves changes the
-    sentence without a change of it."""
+    (``Session.pass_blocks``): every block a reference chain today.  A row of a pass that leaves its chain changes
+    the sentence without a change of it -- and not what the sentence is for: one kernel row beside chains, or a
+    library call over a copy, leaves blocks of the pass on fallback rows, and the class of the run's record stays
+    ``orientation`` until the last of them is gone."""
     import serving_options
-    from model_samples import loop
+    from model_samples import loop, perf
     from model_samples.qwen_dense import configs
 
     line = serving_options.first_token_line([("the default prompt", 58), ("--prompt 2", 1300)])
@@ -689,7 +734,11 @@ def test_what_a_run_says_of_a_prefill_kernel_follows_the_plan_of_the_pass(monkey
         "No text is written until then; the first token line of the report has the time"
     )
     session = _routed(1, 80)
-    assert session.pass_kernels() == [] and loop.pass_blocks_text([]) == "every block of a pass is a reference chain: no prefill kernel"
+    plan = session.pass_plans[session.pass_chunk]
+    labels = [part[0] for part in plan.parts() if part[3].fallback]  # the blocks of a pass a kernel is planned for: each on its reference chain
+    chains = session.pass_blocks()
+    assert chains == {"kernels": [], "copies": [], "chains": labels} and len(labels) >= 3 and loop.pass_fallbacks(chains) == labels
+    assert loop.pass_blocks_text(chains) == "every block of a pass is a reference chain: no prefill kernel"
     chunk = session.pass_chunk  # of one sequence: the most rows a pass of this model takes, in whole pages -- the model's limit, no number of this test
     assert chunk == configs.ATTENTION_PAGE * (configs.PASS_ROWS // configs.ATTENTION_PAGE) and session.pass_model.page == configs.ATTENTION_PAGE
     lengths = (58, chunk + 276, chunk + 1, 8 * chunk)
@@ -702,23 +751,56 @@ def test_what_a_run_says_of_a_prefill_kernel_follows_the_plan_of_the_pass(monkey
     assert loop.fed_text(*loop.fed_counts(loop.prompt_chunks(0, 1, chunk, configs.ATTENTION_PAGE))) == "1 decode step"
     routed = serving_options.first_token_line(
         [("the default prompt", 58, parts[0]), ("--prompt 2", lengths[1], parts[1]), ("--prompt 3", lengths[2], parts[2])],
-        loop.pass_blocks_text(session.pass_kernels()),
+        loop.pass_blocks_text(chains),
     )
     assert routed == (
         "first token: a prompt goes through prompt passes (--prompt-route prompt-pass), a part of two tokens or more as one pass: 58 tokens of the "
         f"default prompt as 58 tokens; {lengths[1]:,} of --prompt 2 as {chunk:,} + 276 tokens; {lengths[2]:,} of --prompt 3 as {chunk:,} tokens + 1 decode "
         "step; every block of a pass is a reference chain: no prefill kernel. No text is written until then; the first token line of the report has the time"
     )
-    # a row of a pass that a kernel serves: the same code says so
-    plan = session.pass_plans[session.pass_chunk]
-    label = next(part[0] for part in plan.parts() if part[3].fallback)
-    kernel = SimpleNamespace(provider="cuDNN FE")  # what serves that row instead of its chain
-    for row in (dict(fallback="", band="gdn_step"), dict(fallback="bf16 copy of 8-bit weights", band="bf16_rounding")):  # a kernel; a library over a copy
-        served = [(*part[:3], dataclasses.replace(part[3], **row), kernel) if part[0] == label else part for part in plan.parts()]
-        monkeypatch.setattr(plan, "parts", lambda served=served: served, raising=False)
-        assert session.pass_kernels() == [label], row
-        assert loop.pass_blocks_text(session.pass_kernels()) == f"of a pass a kernel serves {label}: the table of the pass has every row"
-    assert loop.Session.pass_kernels(_decode_session()) == [], "a session on route decode-step has no pass"
+    # a session on route decode-step has no pass: no blocks of one, no parts, no table
+    decode = _decode_session()
+    assert decode.pass_blocks() is None and loop.pass_fallbacks(None) == [] and decode.prompt_parts(70) == [] and decode.pass_table() == ""
+    assert session.prompt_parts(lengths[2]) == chunks[2] and session.pass_table().startswith("the prompt of this session goes through prompt passes of up to ")
+    # a row of a pass that leaves its chain: the same code names, block by block, what serves it -- a kernel, a library call over a
+    # copy of the weights, a reference chain -- and which blocks are still on a fallback row: while there is one, a time is no figure of record
+    first, second, rest = labels[0], labels[1], labels[2:]
+    a_kernel, a_copy = dict(fallback="", band="gdn_step"), dict(fallback="bf16 copy of 8-bit weights", band="bf16_rounding")
+    kernel = SimpleNamespace(provider="cuDNN FE")  # what serves such a row instead of its chain
+    parts = plan.parts()
+
+    def served(rows):
+        """The blocks of the pass where the rows of ``rows`` (label -> the fields of its row) serve their blocks."""
+        changed = [(*part[:3], dataclasses.replace(part[3], **rows[part[0]]), kernel) if part[0] in rows else part for part in parts]
+        monkeypatch.setattr(plan, "parts", lambda: changed, raising=False)
+        return session.pass_blocks()
+
+    one = served({first: a_kernel})
+    assert one == {"kernels": [first], "copies": [], "chains": [second, *rest]} and loop.pass_fallbacks(one) == [
+        second,
+        *rest,
+    ], "one kernel row, the rest chains"
+    assert loop.pass_blocks_text(one) == f"of a pass a kernel serves {first}; a reference chain serves {', '.join([second, *rest])}"
+    copy = served({first: a_copy})
+    assert (
+        copy == {"kernels": [], "copies": [first], "chains": [second, *rest]} and loop.pass_fallbacks(copy) == labels
+    ), "a library call over a copy is no kernel"
+    said = (
+        f"of a pass no kernel serves a block; a library call over a copy of the weights serves {first}; a reference chain serves {', '.join([second, *rest])}"
+    )
+    assert loop.pass_blocks_text(copy) == said
+    mixed = served({first: a_kernel, second: a_copy})
+    assert mixed == {"kernels": [first], "copies": [second], "chains": rest} and loop.pass_fallbacks(mixed) == [second, *rest]
+    said = f"of a pass a kernel serves {first}; a library call over a copy of the weights serves {second}; a reference chain serves {', '.join(rest)}"
+    assert loop.pass_blocks_text(mixed) == said
+    every = served(dict.fromkeys(labels, a_kernel))
+    assert (
+        every == {"kernels": labels, "copies": [], "chains": []} and loop.pass_fallbacks(every) == []
+    ), "a kernel row for every block: no fallback row is left"
+    assert loop.pass_blocks_text(every) == f"of a pass a kernel serves {', '.join(labels)}"
+    # the class of a run's record follows the same blocks: orientation, by a reason of its own, until the last block of a pass leaves its fallback row
+    for blocks, reasons in ((chains, [perf.PASS_FALLBACK_ROWS]), (one, [perf.PASS_FALLBACK_ROWS]), (copy, [perf.PASS_FALLBACK_ROWS]), (every, []), (None, [])):
+        assert perf.record_class(False, False, True, "", "", (), perf.passes_reason(blocks))[1] == reasons, blocks
 
 
 def _decode_session():
@@ -734,7 +816,7 @@ def test_the_performance_mode_names_the_route_and_judges_timed_positions():
     route ``prompt-pass`` a pass is none of them, a part of one token is one, and the line names the parts.  The
     judged positions of a request whose prompt is fed in passes are timed positions -- no position of the prompt is
     a decode step of it.  One definition of the time to first token names both routes and no kernel.  The record
-    class of a run whose passes are reference chains is ``orientation``, by a reason of its own."""
+    class of a run with a block of a pass on a fallback row is ``orientation``, by a reason of its own."""
     from model_samples import loop, perf
 
     protocol = perf.Protocol(warmup=4, steps=8, requests=2)
@@ -767,4 +849,4 @@ def test_the_performance_mode_names_the_route_and_judges_timed_positions():
         in definition
     )
     assert perf.record_class(False, False, True, "", "", ()) == (perf.CONTROLLED, [])
-    assert perf.record_class(False, False, True, "", "", (), perf.PASSES_ON_CHAINS) == (perf.ORIENTATION, ["prompt passes on reference chains"])
+    assert perf.record_class(False, False, True, "", "", (), perf.PASS_FALLBACK_ROWS) == (perf.ORIENTATION, ["blocks of a prompt pass on fallback rows"])

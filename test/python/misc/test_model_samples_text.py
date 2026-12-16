@@ -1569,7 +1569,9 @@ def test_a_checkpoint_run_on_route_prompt_pass_writes_the_text_of_the_default_ro
     the first-token line names the route, the parts of the prompt and what serves a pass; the run says that its
     prompt goes through prompt passes; behind its report it holds its passes against decode steps of the reference
     stack -- the whole prompt, which is shorter than the bound of a checkpoint run -- and its last line stands on
-    that.  A longer prompt is held on its first 64 tokens, and the line names both counts."""
+    that.  A longer prompt is held on its first 64 tokens, and the line names both counts.
+    A run at several sequence counts names the parts of a prompt per count
+    where they differ, before its first load."""
     directory = _checkpoint_directory(tmp_path / "tiny-checkpoint")
     sample = _sample_on_the_cpu(monkeypatch)
     body = {"messages": [{"role": "user", "content": "w3 w1 w4 w1 w5"}], "max_tokens": 6}
@@ -1595,7 +1597,9 @@ def test_a_checkpoint_run_on_route_prompt_pass_writes_the_text_of_the_default_ro
     assert any(
         line.startswith("first token ") and "prefill route: prompt pass, 5 tokens as 5 tokens; not a time to first token of record" in line for line in lines
     )
-    said = "[00] pass check: the prompt's passes against decode steps of the reference stack, a decode step per held prompt token (the whole prompt)"
+    said = (
+        "[00] pass check: the prompt's passes against decode steps of the reference stack, a decode step per held prompt token (the whole prompt of 5 tokens)"
+    )
     head = "pass check (the whole prompt of 5 tokens; the passes of stack reference against decode steps of the reference stack)"
     at = lines.index(head)
     assert lines.index(said) == at - 1 and lines[at + 1] == "prompt passes against decode steps (1 sequence, a prompt of 5 tokens fed as 5 tokens; 2 layers)"
@@ -1603,17 +1607,38 @@ def test_a_checkpoint_run_on_route_prompt_pass_writes_the_text_of_the_default_ro
 
     # a prompt longer than the bound of a checkpoint run: held on its first 64 tokens
     long = " ".join(f"w{1 + index % 7}" for index in range(70))
-    code = sample.main(["--model", str(directory), "--stack", "reference", "--prompt", long, "--max-tokens", "2", "--prompt-route", "prompt-pass"])
+    routed = ["--model", str(directory), "--stack", "reference", "--prompt", long, "--max-tokens", "2", "--prompt-route", "prompt-pass"]
+    announced = "[00] pass check: the prompt's passes against decode steps of the reference stack, a decode step per held prompt token "
+    code = sample.main(routed)
     lines = capsys.readouterr().err.splitlines()
     assert code == 0 and lines[-1] == "[00] RAN reference stack (no provider checked)", "\n".join(lines[-12:])
     tokens = int(next(line for line in lines if line.startswith("[00] decoding: ")).split("[00] decoding: ", 1)[1].split(" ", 1)[0])
     assert tokens > 64
-    assert (
-        f"[00] pass check: the prompt's passes against decode steps of the reference stack, a decode step per held prompt token (the first 64 of its {tokens} tokens)"
-        in lines
-    )
+    assert announced + f"(the first 64 of {tokens} prompt tokens, fed as a prompt of their own)" in lines
     head = f"pass check (the first 64 of {tokens} prompt tokens, fed as a prompt of their own; the passes of stack reference against decode steps of the reference stack)"
     assert lines[lines.index(head) + 1] == "prompt passes against decode steps (1 sequence, a prompt of 64 tokens fed as 64 tokens; 2 layers)"
+
+    # several sequence counts: the chunk of a pass follows the count, and the line in front of the load names the parts per count
+    from model_samples import loop
+    from model_samples.qwen_dense import configs
+
+    def no_load(self):
+        raise AssertionError("reached a load")
+
+    page, rows = configs.ATTENTION_PAGE, configs.PASS_ROWS
+    most = rows // page  # the sequences a pass of one page each has rows for: the model's limit, no number of this test
+    with monkeypatch.context() as patched:
+        patched.setattr(loop.Session, "load", no_load)
+        with pytest.raises(AssertionError, match="reached a load"):
+            sample.main([*routed, "--sequences", f"1,{most}"])
+        both = next(line for line in capsys.readouterr().err.splitlines() if line.startswith("[00] first token: "))
+        with pytest.raises(AssertionError, match="reached a load"):
+            sample.main([*routed, "--sequences", "1,2"])
+        same = next(line for line in capsys.readouterr().err.splitlines() if line.startswith("[00] first token: "))
+    parts = {count: loop.parts_text(loop.prompt_chunks(0, tokens, page * (rows // (page * count)), page)) for count in (1, 2, most)}
+    assert parts[1] == parts[2] == f"{tokens} tokens" and parts[most] == f"{page} + {tokens - page} tokens", parts
+    assert f" as {parts[1]} at 1 sequence, {parts[most]} at {most} sequences; every block of a pass is a reference chain: no prefill kernel. " in both
+    assert f" as {tokens} tokens; every block of a pass is a reference chain: no prefill kernel. " in same, "one term where every count feeds the same parts"
 
 
 def test_a_request_gets_one_text_whatever_the_sequence_counts_and_no_line_of_a_run_reaches_standard_output(tmp_path, monkeypatch, capsys):

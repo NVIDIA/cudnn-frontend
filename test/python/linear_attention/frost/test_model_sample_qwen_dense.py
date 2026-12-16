@@ -497,7 +497,7 @@ def test_the_performance_mode_of_the_seeded_run_reports_and_writes_its_file(stac
         raise AssertionError(f"the report file holds {constant}")
 
     data = json.loads(report.read_text(encoding="utf-8"), parse_constant=refuse)
-    assert data["schema"] == "model-sample-performance/6" and data["record"]["class"] == "orientation" and data["checks"]["last_line"] == verdict
+    assert data["schema"] == "model-sample-performance/7" and data["record"]["class"] == "orientation" and data["checks"]["last_line"] == verdict
     assert data["protocol"]["stack"] == stack and str(tmp_path) not in report.read_text(encoding="utf-8"), "no path in the file"
     requests = data["raw"]["requests"]
     assert [request["kind"] for request in requests] == ["checked", "warm-up", "timed", "timed", "traced", *(["traced replay"] if replayed else [])]
@@ -2507,7 +2507,7 @@ def _routed_asserts(lines, counts, stack, layers=2):
     assert chains >= len(counts), "under the table of a pass, at every count: each of its blocks is a reference chain or a plain PyTorch call"
     said = [line for line in lines if line.startswith("[00] pass check: ")]
     assert said == [
-        "[00] pass check: the prompt's passes against decode steps of the reference stack, a decode step per held prompt token (the whole prompt)"
+        f"[00] pass check: the prompt's passes against decode steps of the reference stack, a decode step per held prompt token (the whole prompt of {tokens} tokens)"
     ] * len(counts), said
     for sequences in counts:
         chunk = page * (rows // (page * sequences))  # the rule of the route, from the model's limits
@@ -2602,6 +2602,7 @@ def test_a_pass_that_hands_over_no_recurrent_state_fails_the_verdict_of_a_run_on
     key = "model sample qwen_dense run --prompt-route prompt-pass --sequences 4, a pass that hands over no recurrent state"
     frost_routing.measured(key, f"{verdict}; {time.perf_counter() - start:.0f} s")
     if verdict.startswith("[00] SKIP"):
+        assert " FAIL" not in done.stderr and "[00] ERROR" not in done.stderr, done.stderr[-6000:]  # a skip never covers a failed check
         pytest.skip(verdict)
     assert done.returncode == 1 and verdict == "[00] FAIL" and done.stdout == "", done.stderr[-8000:]
     failed = [line for line in lines if line.endswith("    FAIL")]
@@ -2614,22 +2615,25 @@ def test_a_pass_that_hands_over_no_recurrent_state_fails_the_verdict_of_a_run_on
 
 
 @pytest.mark.L1
-@pytest.mark.parametrize("stack, sequences", [("native", "16"), ("fe-entries", "1,4"), ("reference", "1,4")])
-def test_runs_on_route_prompt_pass_at_other_counts_and_on_the_other_stacks(stack, sequences):
-    """The sweep of the routed run, in a fresh interpreter: sixteen sequences on the sample's stack -- the largest count the
-    route serves, one pass of 416 rows --, and 1 and 4 sequences on the cuDNN Frontend rows alone and on the reference
-    stack.  Every count holds its passes against decode steps of the reference stack, every line gated; a provider
-    stack ends in ``PASS`` (or, without the profiler's records, in its ``RAN`` line), the reference stack in ``RAN
-    reference stack``: it checks no provider, and its pass check is what its last line stands on."""
+@pytest.mark.parametrize("stack, sequences, layers", [("native", "16", 2), ("fe-entries", "1,4", 4), ("reference", "1,4", 2)])
+def test_runs_on_route_prompt_pass_at_other_counts_and_on_the_other_stacks(stack, sequences, layers):
+    """The sweep of the routed run, in a fresh interpreter: several sequences on the sample's stack, and 1 and 4 sequences on
+    the cuDNN Frontend rows alone and on the reference stack.  The run on the cuDNN Frontend rows has four layers,
+    three of them linear-attention layers: a pass that leaves the state or the history of another layer of the same
+    kind is seen there, which a model of one layer of a kind cannot show.  Every count holds its passes against
+    decode steps of the reference stack, every line gated; a provider stack ends in ``PASS`` (or, without the
+    profiler's records, in its ``RAN`` line), the reference stack in ``RAN reference stack``: it checks no provider,
+    and its pass check is what its last line stands on."""
     if not torch.cuda.is_available():  # decided here, before a child is started
         pytest.skip("needs a CUDA GPU")
     if stack == "native":
         _needs_the_library()
     named = [] if stack == "native" else ["--stack", stack]
+    named += ["--layers", str(layers)] if layers != 2 else []
     code, lines, verdict = _routed_run([*named, *ROUTED, "--sequences", sequences], stack)
     expected = ("[00] RAN reference stack (no provider checked)",) if stack == "reference" else ("[00] PASS", f"[00] RAN {stack} stack (kernels not observed: ")
     assert code == 0 and verdict.startswith(expected) and not any(line.endswith("    FAIL") for line in lines), "\n".join(lines[-60:])
-    _routed_asserts(lines, tuple(int(count) for count in sequences.split(",")), stack)
+    _routed_asserts(lines, tuple(int(count) for count in sequences.split(",")), stack, layers)
 
 
 @pytest.mark.L1
@@ -2662,9 +2666,11 @@ def test_the_performance_mode_on_route_prompt_pass_names_the_route_on_its_first_
     assert "            the prompt's passes against decode steps of the reference stack: PASS" in screen
     data = json.loads(report.read_text())
     prompt = data["protocol"]["prompt"]
-    assert (prompt["tokens"], prompt["route"], prompt["parts"], prompt["pass_kernels"]) == (tokens, "prompt-pass", f"{tokens} tokens", [])
+    assert (prompt["tokens"], prompt["route"], prompt["parts"]) == (tokens, "prompt-pass", f"{tokens} tokens")
+    blocks = prompt["pass_blocks"]
+    assert blocks["kernels"] == blocks["copies"] == [] and len(blocks["chains"]) == 8, "the blocks of a pass by what serves them: reference chains"
     assert (prompt["passes"], prompt["decode_steps"]) == (1, 0), "one pass fed the prompt: what a row of a chart reads"
-    assert data["record"]["class"] == "orientation" and "prompt passes on reference chains" in data["record"]["reasons"]
-    assert data["record"]["performance_claim_eligible"] is False and data["checks"]["passes"]["verdict"] == "PASS"
+    assert data["record"]["class"] == "orientation" and "blocks of a prompt pass on fallback rows" in data["record"]["reasons"]
+    assert data["record"]["performance_claim_eligible"] is False and (data["checks"]["passes"]["verdict"], data["checks"]["passes"]["judged"]) == ("PASS", 7)
     assert min(judged["position"] for judged in data["checks"]["judged_positions"]) == tokens, "no position of the prompt is a decode step of a request"
     assert data["statistics"]["time_to_first_token"]["value"] > 0 and data["protocol"]["first_timed_position"] == tokens

@@ -229,8 +229,9 @@ anything is loaded:
 [00] first token: a prompt goes through the decode step, one step per prompt token (--prompt-route decode-step, the default: no prefill kernel on this route): 58 decode steps before the first new token of the default prompt, as long as 58 new tokens take. No text is written until then; the first token line of the report has the time
 ```
 
-With `--prompt-route prompt-pass` the second line names the parts of every prompt and what serves the blocks of a pass,
-read from the plan of the pass ("The prompt pass" below):
+With `--prompt-route prompt-pass` the second line names the parts of every prompt -- per sequence count, where the counts
+of a run feed other parts -- and what serves the blocks of a pass, read from the plan of the pass ("The prompt pass"
+below):
 
 ```text
 [00] first token: a prompt goes through prompt passes (--prompt-route prompt-pass), a part of two tokens or more as one pass: 58 tokens of the default prompt as 58 tokens; every block of a pass is a reference chain: no prefill kernel. No text is written until then; the first token line of the report has the time
@@ -2086,6 +2087,12 @@ The default does not change by itself: a run never picks a route by the length o
 Every block of a pass is a reference chain today, so the route is there to be checked, not to be fast: it states no
 speed, and a run on it keeps a bf16 copy of every weight a pass multiplies on ("What the route costs" below).
 
+On a provider stack the two routes need not write the same text. A pass leaves behind the prompt the bytes of decode
+steps of the reference stack; the decode steps of a provider stack leave what its kernels round, inside their bands.
+Measured on a GPU of compute capability 10.0 with the 27B checkpoint, the default prompt and the stack `native`: the
+first 13 generated tokens are the same by both routes and the 14th differs. On the stack `reference` the two routes
+give the same tokens.
+
 **The parts of a prompt.** A `prefill` call is cut into parts (`loop.prompt_chunks`). A full chunk is whole pages of the
 attention cache (64 positions) at 1,024 rows a pass at most: `64 * floor(1024 / (64 * sequences))` tokens per sequence --
 1,024 at one sequence, 256 at four, 64 at sixteen. A call that starts on a page border is full chunks and then the rest; a
@@ -2165,16 +2172,19 @@ counted into the run's last line: a pass that leaves one item wrong fails the li
 |---|---|---|
 | the seeded run | the whole prompt | 26 tokens, one pass |
 | a checkpoint | the first 64 prompt tokens, fed as a prompt of their own; the whole prompt where it is shorter | the comparison costs a decode step of the reference stack per held token and sequence; the first line names both counts (`the first 64 of 1,300 prompt tokens`) |
-| a stack whose decode step has a block on a kernel (by its plan, not by its name), a prompt whose last part is one token | the prompt without that token | that part is a decode step on kernels, behind which no byte is gated; the passes are held byte for byte, the step is one of the steps `run_checks` holds, and the first line says so |
+| a stack whose decode step has a block on a kernel (by its plan, not by its name), held tokens whose last part is one token | the held tokens without the last | that part is a decode step on kernels, behind which no byte is gated; the passes are held byte for byte and the first line says so. Of the run's checks the `tokens` line alone holds that step -- it is fed in front of the steps whose blocks are judged: inside the band the family declares for its logits, and on finite values where it declares none (a checkpoint) |
 | a prompt of one token | nothing: `REPORTED` | it has no pass |
 
-What it does not hold, and who does: the passes behind the first 64 tokens of a checkpoint's prompt, and so the
-hand-over from one pass of such a prompt to the next -- the host tests and the GPU cells hold whole prompts of several
-passes, and a host test pins this limit. The second session's state and its record (two bytes per logit of every held
-token and sequence) are not in the memory sentence.
+What it does not hold, and who does. The passes behind the first 64 tokens of a checkpoint's prompt, and so the
+hand-over from one pass of such a prompt to the next: the host tests and the GPU cells hold whole prompts of several
+passes, and a host test pins this limit. A
+mix-up between the sequences of a checkpoint run: every sequence of such a run carries the same prompt, so rows of
+another sequence are the same bytes (the prompts of the seeded run differ, and the host tests feed a prompt per
+sequence). The second session's state and its record (two bytes per logit of every held token and sequence) are not
+in the memory sentence.
 
 ```
-[00] pass check: the prompt's passes against decode steps of the reference stack, a decode step per held prompt token (the whole prompt)
+[00] pass check: the prompt's passes against decode steps of the reference stack, a decode step per held prompt token (the whole prompt of 26 tokens)
 pass check (the whole prompt of 26 tokens; the passes of stack native against decode steps of the reference stack)
 prompt passes against decode steps (4 sequences, a prompt of 26 tokens fed as 26 tokens; 2 layers)
   parts             the parts are those of the route's rule for 1 call, from host integers    PASS
@@ -2233,9 +2243,12 @@ prompt); a pass check of a session on route `decode-step`. The program prints th
 so the time to first token is the route's; the definition of the statistic is the one of every run. The judged
 positions are timed positions (the first 16, a page boundary, the last two), the pass check runs behind the checks of
 the checked request, and the report names the route, the tokens of the prompt, how many passes fed them, the parts and
-what serves a pass (`route prompt-pass: 1 pass, 26 tokens; ...`; the file: `protocol.prompt.passes`, `decode_steps`) --
-words read from the plan of the pass, so they change with the table. While every block of a pass is a reference chain the run is of class
-`orientation` (`prompt passes on reference chains`) and its line ends in `not a time to first token of record`.
+what serves a pass (`route prompt-pass: 1 pass, 26 tokens; ...`; the file: `protocol.prompt.passes`, `decode_steps`,
+`pass_blocks`) -- words read from the plan of the pass, so they change with the table: block by block, what a kernel
+serves, what a library call over a copy of the weights and what a reference chain. While a block of a pass is on a
+fallback row -- a reference chain, a library call over a copy -- the run is of class `orientation` (`blocks of a prompt
+pass on fallback rows`) and its line ends in `not a time to first token of record`: one kernel row beside chains
+does not make that time a figure of record.
 
 **What is not here.** A kernel under any block of a pass, and so a time to first token of record. The block check of a
 pass and the kernel check of its launches: both come with the first kernel row. A pass in a recorded sequence. The

@@ -84,7 +84,7 @@ what ``reset`` clears.
 
 from __future__ import annotations
 
-from typing import List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -131,6 +131,13 @@ NOT_PLAIN = {
     "on_demand": "the reference session of a run's checks makes a copy of a weight per call, which a recorded launch sequence cannot hold",
     "device": "a launch sequence is recorded on a CUDA device",
 }
+
+
+class RouteRefused(ValueError):
+    """What route ``prompt-pass`` does not serve, refused where a session is built and before anything is planned: a family
+    without a prompt pass, a session with draft tokens or of several tokens per sequence, a count of sequences whose
+    page no longer fits the rows of a pass.  A ``ValueError`` of its own type: a caller that names the route in front
+    of the sentence catches this, and no other refusal of the constructor."""
 
 
 def prompt_chunks(position: int, tokens: int, chunk: int, page: int) -> List[tuple]:
@@ -185,18 +192,45 @@ def fed_text(passes: int, steps: int) -> str:
 def off_reference(plan) -> List[str]:
     """The parts of ``plan`` that are not the reference chain itself, as its table labels them: a row whose band against the
     reference block is not ``same`` -- a kernel, or a library call over a copy of the weights on a fallback row of its
-    stack.  A comparison that gates bytes, and a sentence about what serves a block, read this off the plan that ran."""
+    stack.  A comparison that gates bytes reads this off the plan that ran."""
     return [label for label, _, _, row, _ in plan.parts() if row.band != "same"]
 
 
-def pass_blocks_text(kernels: Sequence[str]) -> str:
-    """What serves the blocks of a prompt pass, as a run says it beside a first-token time.  ``kernels``: the blocks of a
-    pass that a kernel serves (``Session.pass_kernels``).  The sentence follows the plan of the pass and is no
-    constant: with none it says that every block of a pass is a reference chain, and so that the route has no prefill
-    kernel; with some it names them."""
-    if not kernels:
+def served_by(plan) -> Dict[str, List[str]]:
+    """The parts of ``plan`` by what serves them, as its table labels them.  ``kernels``: a row of its own, off the reference
+    chain and with no ``fallback`` reason.  ``copies``: a fallback row off the reference chain, a library call over a
+    copy of the weights.  ``chains``: a fallback row that is the reference chain itself.  A part in none of the three
+    is a plain PyTorch call for which no kernel is planned (the lookup, the token choice).  A sentence about what
+    serves a block, and whether a time is a figure of record, read this off the plan that ran."""
+    found: Dict[str, List[str]] = {"kernels": [], "copies": [], "chains": []}
+    for label, _, _, row, _ in plan.parts():
+        if row.band != "same":
+            found["copies" if row.fallback else "kernels"].append(label)
+        elif row.fallback:
+            found["chains"].append(label)
+    return found
+
+
+def pass_blocks_text(blocks: Dict[str, List[str]]) -> str:
+    """What serves the blocks of a prompt pass, as a run says it beside a first-token time.  ``blocks``: the blocks of a
+    pass by what serves them (``Session.pass_blocks``).  The sentence follows the plan of the pass and is no
+    constant: while every block is a reference chain it says so, and that the route has no prefill kernel; from the
+    first row that is not, it names block by block what a kernel serves, what a library call over a copy and what
+    a reference chain."""
+    kernels, copies, chains = blocks["kernels"], blocks["copies"], blocks["chains"]
+    if not kernels and not copies:
         return "every block of a pass is a reference chain: no prefill kernel"
-    return f"of a pass a kernel serves {', '.join(kernels)}: the table of the pass has every row"
+    said = [f"a kernel serves {', '.join(kernels)}" if kernels else "no kernel serves a block"]
+    said += [f"a library call over a copy of the weights serves {', '.join(copies)}"] if copies else []
+    said += [f"a reference chain serves {', '.join(chains)}"] if chains else []
+    return "of a pass " + "; ".join(said)
+
+
+def pass_fallbacks(blocks: Optional[Dict[str, List[str]]]) -> List[str]:
+    """The blocks of a prompt pass on a fallback row -- a library call over a copy, a reference chain -- among ``blocks``
+    (``Session.pass_blocks``; ``None``: no pass).  While there is one, a time on route ``prompt-pass`` is no figure
+    of record."""
+    return [] if not blocks else [*blocks["copies"], *blocks["chains"]]
 
 
 class LaunchGraph:
@@ -516,22 +550,22 @@ class Session:
         passes = None  # the prompt pass of the model as a plan sees it, for a session that feeds its prompt in passes
         if prefill == PROMPT_PASS:  # what the route does not serve, said here: before anything is planned
             if getattr(model, "pass_model", None) is None:
-                raise ValueError(
+                raise RouteRefused(
                     f"route {PROMPT_PASS} feeds a prompt in prompt passes, which this family of models does not have; route decode-step feeds any prompt"
                 )
             if draft_tokens is not None:
-                raise ValueError(
+                raise RouteRefused(
                     f"route {PROMPT_PASS} is not built for a session with draft tokens: the drafter's cache of a prompt is filled behind every "
                     "decode step of it; such a session feeds its prompt on route decode-step"
                 )
             if tokens != 1:
-                raise ValueError(
+                raise RouteRefused(
                     f"route {PROMPT_PASS} feeds the prompt of a session of decode steps; a session of {tokens} tokens per sequence feeds no prompt "
                     "(its steps are verify steps)"
                 )
             passes = model.pass_model()
             if not passes.chunk(int(sequences)):
-                raise ValueError(
+                raise RouteRefused(
                     f"route {PROMPT_PASS} feeds a prompt in whole pages of {passes.page} positions, at {passes.max_rows:,} rows a pass at most: it serves "
                     f"1 to {passes.max_rows // passes.page} sequences; got sequences={sequences} (route decode-step feeds any number)"
                 )
@@ -621,22 +655,30 @@ class Session:
         line = PASS_TABLE.format(tokens=self.pass_chunk, calls=self.pass_model.calls_per_pass(), rows=self.prompt_record_rows())
         return f"{line}\n{self.pass_plans[self.pass_chunk].table()}"
 
-    def pass_kernels(self) -> List[str]:
-        """The blocks of this session's prompt pass that a kernel serves, as the table of the pass labels them: the parts of
-        the full chunk's plan that are not the reference chain itself (``off_reference``; a library call over a copy
-        of the weights is one of them).  Empty while every block of a pass is a reference chain, and on route
-        ``decode-step``.  What a run says of a prefill kernel is read here, from the plan (``pass_blocks_text``)."""
+    def pass_blocks(self) -> Optional[Dict[str, List[str]]]:
+        """The blocks of this session's prompt pass by what serves them, as the table of the pass labels them (``served_by`` on
+        the full chunk's plan): ``kernels``, ``copies`` -- a library call over a copy of the weights -- and ``chains``,
+        the reference chains.  ``None`` on route ``decode-step``, which has no pass.  What a run says of a prefill
+        kernel is read here, from the plan (``pass_blocks_text``, ``pass_fallbacks``)."""
+        if self.pass_model is None:
+            return None
+        self.resolve()
+        return served_by(self.pass_plans[self.pass_chunk])
+
+    def prompt_parts(self, tokens: int) -> List[tuple]:
+        """The parts a prompt of ``tokens`` tokens per sequence is fed in by this session, from position 0 in one ``prefill``
+        call (``prompt_chunks`` at the session's full chunk): ``[]`` on route ``decode-step``."""
         if self.pass_model is None:
             return []
-        self.resolve()
-        return off_reference(self.pass_plans[self.pass_chunk])
+        return prompt_chunks(0, int(tokens), self.pass_chunk, self.pass_model.page)
 
     def step_kernels(self) -> List[str]:
         """The blocks of the decode step that feeds a prompt token of this session -- every prompt token on route
-        ``decode-step``, a part of one token on route ``prompt-pass`` -- that a kernel serves, as the table of the step
-        labels them: the parts of that step's plan that are not the reference chain itself (``off_reference``).
-        Empty where the step runs reference chains alone, whatever the stack is called and whatever was overridden: a
-        comparison that gates bytes asks here what ran, and not the name of the stack."""
+        ``decode-step``, a part of one token on route ``prompt-pass`` -- that are not the reference chain itself, as
+        the table of the step labels them (``off_reference``): a kernel, or a library call over a copy of the weights,
+        whose kernels round at other points than the chain.  Empty where the step runs reference chains alone,
+        whatever the stack is called and whatever was overridden: a comparison that gates bytes asks here what
+        ran, and not the name of the stack."""
         self.resolve()
         return off_reference(self.plan if self.prefill_plan is None else self.prefill_plan)
 

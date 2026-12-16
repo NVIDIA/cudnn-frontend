@@ -24,6 +24,10 @@ DEFAULT_PROMPT = "Why is the sky blue?"
 #: ``loop.PREFILL_ROUTES``); and the route that feeds a prompt in prompt passes
 PROMPT_ROUTES = ("decode-step", "prompt-pass")
 PROMPT_PASS = "prompt-pass"
+#: with a checkpoint the pass check of a run on route prompt-pass holds this many prompt tokens, the first ones, fed as a prompt of their
+#: own -- a page of the attention cache: the comparison costs a decode step of the
+#: reference stack per held token and sequence.  The seeded run holds its whole prompt
+PASS_CHECKED_TOKENS = 64
 
 #: the object ``--draft-tokens N`` stands for, as the help text writes it: the default object of a client with N in the place of its count
 DRAFT_OBJECT = json.dumps({**json.loads(serving_options.SPECULATIVE_DEFAULT), "num_speculative_tokens": "N"}).replace('"N"', "N")
@@ -41,11 +45,8 @@ without a bf16 copy.  The functional-validation stacks, by --stack alone: fe-ent
 10.0, about 41 GiB on the other 10.x classes, about 57 GiB elsewhere; fe-cublas, which holds a bf16 copy of every
 weight, about 57 GiB.
 A prompt goes through the decode step, one step per prompt token, unless --prompt-route prompt-pass feeds it in prompt
-passes: one pass over a chunk of every sequence (the table of such a run states the rows of a pass and the tokens per
-sequence; a count of sequences the route does not serve is an ERROR that names the counts it does).  Every block of a
-pass is a reference chain in every stack, so the route states no speed, and a run on it keeps a bf16 copy of every
-weight a pass multiplies on beside what its stack holds (with the 27B checkpoint about 51 GiB more on the stack
-native); the run holds its passes against decode steps of the reference stack and counts that into its last line.
+passes.  A run on that route keeps a bf16 copy of every weight a pass multiplies on beside what its stack holds: with
+the 27B checkpoint about 51 GiB of bf16 copies more on the stack native.
 With draft tokens (--draft-tokens N, or --speculative-config JSON for a client's object): one request, and every step is
 launched from Python.  With --model it needs a draft vocabulary (--draft-vocab FILE):
     python samples/models/run.py --model DIR --draft-tokens 5 --draft-vocab FILE --prompt TEXT
@@ -159,13 +160,10 @@ def _arguments(argv):
         "--prompt-route",
         default=PROMPT_ROUTES[0],
         choices=PROMPT_ROUTES,
-        help="how a prompt reaches its first new token.  decode-step (default): one decode step per prompt token.  prompt-pass: the prompt "
-        "in prompt passes, each one pass over a chunk of every sequence -- whole pages of the attention cache, as many as the rows of a pass "
-        "hold; what is left of the prompt is one more pass, or a decode step where it is one token.  The table of the run states the rows "
-        "of a pass; a count of sequences the route does not serve is an ERROR that names the counts it does.  Every block of a pass is a "
-        "reference chain in every stack: the route states no speed, and its run keeps a bf16 copy of every weight a pass multiplies on.  "
-        "Such a run holds its passes against decode steps of the reference stack (the pass check: the whole prompt of the seeded run, the "
-        "first 64 prompt tokens with --model) and counts that into its last line, on every stack; not with draft tokens",
+        help="how a prompt reaches its first new token.  decode-step (default): one decode step per prompt token.  prompt-pass: prompt passes over "
+        "chunks of every sequence, each block of a pass a reference chain in every stack: the route states no speed, its tokens can differ from the "
+        "default route's on a provider stack, and the run holds its passes against decode steps of the reference stack in its last line"
+        '; see "The prompt pass" in samples/models/qwen_dense/README.md; not with draft tokens',
     )
     parser.add_argument(
         "--provider",

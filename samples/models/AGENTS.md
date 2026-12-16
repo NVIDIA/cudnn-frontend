@@ -336,10 +336,11 @@ does not hold is printed as not known and ignored, so a new name for one of them
       length of its prompt or by what is installed, and the default changes only with a timed comparison of
       record. What a run says of a prefill kernel -- before the load, on the first-token line of the performance
       mode (which also counts the passes that fed the prompt), in its report file -- is read from the plan of the
-      pass (`Session.pass_kernels`,
+      pass (`Session.pass_blocks`,
       `loop.pass_blocks_text`), never written as a constant: a kernel row of a pass changes those sentences with
-      the table. While every block of a pass is a reference chain a time on the route is no figure of record, and
-      the run says so (`perf.PASSES_ON_CHAINS`).
+      the table. While a block of a pass is on a fallback row -- a reference chain, a library call over a copy --
+      a time on the route is no figure of record, and the run says so (`perf.PASS_FALLBACK_ROWS`): the first
+      kernel row of a pass does not end that, the last fallback row does.
     - Detector: `test/python/misc/test_model_samples_prompt.py` holds a pass against decode steps byte for byte on
       the reference stack -- around a page border, at the largest pass, in several parts and in two calls, on both
       cache layouts -- and one wrong loop per line of `tie_out.prompt_checks`; the GPU test holds the same lines on

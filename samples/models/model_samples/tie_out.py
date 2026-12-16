@@ -1603,34 +1603,50 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     return Checks(lines, parts_ok and position_ok and state_ok and history_ok and cache_ok and hidden_ok and token_ok, gated)
 
 
+def pass_held(session: Session, tokens: int, max_tokens: Optional[int] = None) -> Tuple[int, str]:
+    """``(held, what)``: how many tokens of a prompt of ``tokens`` tokens per sequence the pass check of ``session`` holds, and
+    the words that say so -- those of the check's first line, and of the line of a run that announces the check.  The
+    whole prompt, or its first ``max_tokens`` tokens fed as a prompt of their own.  Where the last part of what is
+    held is one token (the route's own parts: ``Session.prompt_parts``) and a block of the session's decode step is
+    not the reference chain itself -- by the plan it resolved (``Session.step_kernels``), not by the name of its
+    stack -- the prompt is held without that token: such a part is a decode step on kernels, behind which
+    ``prompt_checks`` gates no byte."""
+    held = tokens if max_tokens is None else min(tokens, int(max_tokens))
+    what = f"the first {held:,} of {tokens:,} prompt tokens, fed as a prompt of their own"
+    if held == tokens:
+        what = f"the whole prompt of {tokens:,} token{'s' if tokens != 1 else ''}"
+    if held > 1 and session.prompt_parts(held)[-1][1] == 1 and session.step_kernels():
+        held -= 1
+        what += f", without token {held}: a part of one token, a decode step of stack {session.stack} that the tokens line of the run's checks holds"
+    return held, what
+
+
 def pass_checks(session: Session, prompts: Sequence[torch.Tensor], max_tokens: Optional[int] = None) -> Checks:
     """The prompt passes of a run against decode steps of the reference stack, for the run's own verdict.  ``session`` is the
     run's session on route ``prompt-pass``, loaded; ``prompts`` the prompt it was fed, one per sequence.  ``run_checks``
     feeds both of its sides by the route and so holds no pass against decode steps (``PASSES_NOT_HELD``); this is the
     check of a run that does.  A session of the reference stack on route ``decode-step`` is built here on the run's
-    load (``share=``; of a weight the load kept without a bf16 copy it reads one per call), recording a row of every
-    prompt token, and ``prompt_checks`` feeds both from a fresh state: its lines come back under one line that says
-    what was held.  It runs on every stack, the reference stack included: the passes of that stack are held to its
-    own decode steps.  Leaves the session reset; the session it built goes with the call.
+    load (``share=``: the load of a session of the route keeps the bf16 copy of every weight a decode step of the
+    reference stack reads), recording a row of every held prompt token, and ``prompt_checks`` feeds both from a
+    fresh state: its lines come back under one line that says what was held.  It runs on every stack, the reference
+    stack included: the passes of that stack are held to its own decode steps.  Leaves the session reset; the
+    session it built goes with the call.
 
-    What is held: the whole prompt, or its first ``max_tokens`` tokens fed as a prompt of their own (a decode step of
-    the reference stack per prompt token and sequence is what the comparison costs, so a run of a deep model bounds
-    it; the line names both counts).  On a stack other than the reference stack a last part of one token is a decode
-    step on kernels, behind which ``prompt_checks`` gates no byte: the prompt is then held without that token -- its
-    passes, byte for byte -- and the line says so; that step is one of the steps ``run_checks`` holds.  A prompt of
-    one token has no pass: nothing is fed, one line says so, and ``Checks.judged`` is 0."""
+    What is held (``pass_held``): the whole prompt, or its first ``max_tokens`` tokens fed as a prompt of their own (a
+    decode step of the reference stack per held token and sequence is what the comparison costs, so a run of a deep
+    model bounds it; the line names both counts).  Where a block of the session's decode step is not the reference
+    chain itself -- by its plan, not by the name of its stack -- a last part of one token is a decode step on
+    kernels, behind which ``prompt_checks`` gates no byte: the prompt is then held without that token -- its
+    passes, byte for byte -- and the line says so.  That step is fed in front of the steps whose blocks
+    ``run_checks`` judges, so of the run's checks the ``tokens`` line alone holds it: inside the band the family
+    declares for its logits, and on finite values where it declares none.  A prompt of one token has no pass:
+    nothing is fed, one line says so, and ``Checks.judged`` is 0."""
     if session.prefill_route != PROMPT_PASS:
         raise ValueError(f"pass_checks holds the prompt passes of a session on route {PROMPT_PASS}; this session feeds its prompt on route decode-step")
-    tokens = int(prompts[0].numel())
-    held = tokens if max_tokens is None else min(tokens, int(max_tokens))
-    what = f"the whole prompt of {tokens:,} tokens" if held == tokens else f"the first {held:,} of {tokens:,} prompt tokens, fed as a prompt of their own"
-    if held > 1 and held % session.pass_chunk == 1 and session.step_kernels():  # by the plan the session resolved, not by the name of its stack
-        held -= 1
-        what += f", without token {held}: a part of one token, a decode step of stack {session.stack} that the checks of the run's steps hold"
+    held, what = pass_held(session, int(prompts[0].numel()), max_tokens)
     head = f"pass check ({what}; the passes of stack {session.stack} against decode steps of the reference stack)"
     if held < 2:
         return Checks([head, "  passes            a prompt of one token is a decode step: no pass was fed and none is held    REPORTED"], True, 0)
-    cost = OnDemand()  # the decode steps' bf16 copies of the weights the load kept none of: one per call
     decode = Session(
         session.model,
         session.text,
@@ -1641,14 +1657,10 @@ def pass_checks(session: Session, prompts: Sequence[torch.Tensor], max_tokens: O
         capacity=session.capacity,
         share=session,
         record_steps=held,
-        on_demand=cost,
     )
     decode.load()
     checks = prompt_checks(session, decode, [prompt[:held] for prompt in prompts])
-    lines = [head, *checks.lines]
-    if cost.copies:  # what the comparison cost beyond the run: said only where a copy was made on demand
-        lines.append(on_demand_line(cost, getattr(session.weights, "uncopied", ())))
-    return Checks(lines, checks.ok, checks.judged, on_demand=cost)
+    return Checks([head, *checks.lines], checks.ok, checks.judged)
 
 
 @dataclass
