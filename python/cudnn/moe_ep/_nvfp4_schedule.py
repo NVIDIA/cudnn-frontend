@@ -99,7 +99,7 @@ class RouteConditions:
         self._release.atexit = False
 
     @contextmanager
-    def while_true(self, predicate):
+    def _conditional(self, predicate, cond_type):
         parent = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
         _, _, graph, _, _, _ = _result(cuda.cuStreamGetCaptureInfo(parent))
         (handle,) = _result(cuda.cuGraphConditionalHandleCreate(graph, self.context, 0, 0))
@@ -115,7 +115,7 @@ class RouteConditions:
         params.type = cuda.CUgraphNodeType.CU_GRAPH_NODE_TYPE_CONDITIONAL
         params.conditional.ctx = self.context
         params.conditional.handle = handle
-        params.conditional.type = cuda.CUgraphConditionalNodeType.CU_GRAPH_COND_TYPE_WHILE
+        params.conditional.type = cond_type
         params.conditional.size = 1
         (node,) = _result(cuda.cuGraphAddNode(graph, deps, edges, count, params))
         _result(
@@ -131,6 +131,16 @@ class RouteConditions:
                 yield set_condition
         finally:
             _result(cuda.cuStreamEndCapture(self.raw_stream))
+
+    @contextmanager
+    def while_true(self, predicate):
+        with self._conditional(predicate, cuda.CUgraphConditionalNodeType.CU_GRAPH_COND_TYPE_WHILE) as set_condition:
+            yield set_condition
+
+    @contextmanager
+    def if_true(self, predicate):
+        with self._conditional(predicate, cuda.CUgraphConditionalNodeType.CU_GRAPH_COND_TYPE_IF) as set_condition:
+            yield set_condition
 
     def close(self):
         self._release()

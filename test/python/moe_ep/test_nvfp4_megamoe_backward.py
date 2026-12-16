@@ -790,6 +790,8 @@ def test_nvfp4_megamoe_recompute_fc1_scalar_fallback_under_empty_cache_pressure(
 
 def test_nvfp4_megamoe_paired_from_master_2d_sm107_decline(monkeypatch):
     """Rule 7: paired MoeEpNvfp4ForwardWeights.from_master_2d declines SM107 + CUDA < 13.4 before JIT."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
     import cudnn.moe_ep._nvfp4_compat as compat_mod
 
     with monkeypatch.context() as mp:
@@ -797,8 +799,8 @@ def test_nvfp4_megamoe_paired_from_master_2d_sm107_decline(monkeypatch):
         mp.setattr(compat_mod, "cutedsl_arch_requirement_error", lambda cc: None)
         mp.setattr(torch.cuda, "get_device_capability", lambda dev: (10, 7))
         mp.setattr(compat_mod, "_dsl_compiler_version", lambda: (12, 9))
-        w1_m = torch.empty((2, 256, 128), dtype=torch.bfloat16, device="meta")
-        w2_m = torch.empty((2, 128, 128), dtype=torch.bfloat16, device="meta")
+        w1_m = torch.empty((2, 256, 128), dtype=torch.bfloat16, device="cuda")
+        w2_m = torch.empty((2, 128, 128), dtype=torch.bfloat16, device="cuda")
         with pytest.raises(RuntimeError, match="CUDA 13.4"):
             MoeEpNvfp4ForwardWeights.from_master_2d(w1_m, w2_m, fused_forward=True)
 
@@ -1201,3 +1203,399 @@ def test_nvfp4_megamoe_backward_review_guards():
             with torch.cuda.graph(graph2):
                 op.training_backward(dy, topk_idx, topk_weights, weights=bw, forward_record=rec, out=min_bout, dw1=dw1, dw2=dw2)
         graph2.reset()
+
+
+@pytest.mark.parametrize("recompute_fc1", [True, False])
+def test_nvfp4_megamoe_per_window_wgrad_parity_and_capture(recompute_fc1):
+    """Per-window GroupedWgrad matches split training_wgrad across skewed multi-window routing, balanced single-window routing, empty experts, accumulate, dynamic eager pointers, and CUDA Graphs."""
+    _require_sm100()
+    torch.manual_seed(1234)
+    # T=4096, E=32, K=2 => expected_tiles=48, window=48 < tiles=64 => windowed_wgrad=True.
+    t, e, h, i, k = 4096, 32, 512, 256, 2
+    cfg = _make_cfg(t=t, e=e, h=h, i=i, k=k, fused_fwd=True, sr=False, rht_wgrad=False, recompute_fc1=recompute_fc1, validation_mode="trusted")
+    dev = torch.device("cuda")
+    x = torch.randn((t, h), device=dev, dtype=torch.bfloat16) * 0.2
+    dy = torch.randn((t, h), device=dev, dtype=torch.bfloat16) * 0.2
+    # Skewed routing with a straddling expert: experts 0..28 get 1 route each (29 tiles: 0..29),
+    # expert 29 gets 4096 routes (16 tiles: 29..45), expert 30 gets 4067 routes (16 tiles: 45..61,
+    # straddling the window=48 boundary!), and expert 31 is empty => live_tiles = 61 > window (48).
+    topk_idx = torch.zeros((t, k), device=dev, dtype=torch.int32)
+    topk_idx[:, 0] = 29
+    topk_idx[:, 1] = 30
+    for tok in range(29):
+        topk_idx[tok, 1] = tok
+    topk_weights = torch.softmax(torch.randn((t, k), device=dev, dtype=torch.float32), dim=-1)
+    # Exact-boundary routing: experts 2..17 get 1 route each (16 tiles), experts 0 & 1 share remaining
+    # routes (16 + 16 = 32 tiles), experts 18..31 empty => live_tiles == 48 == window (exact boundary).
+    bal_idx = torch.zeros((t, k), device=dev, dtype=torch.int32)
+    bal_idx[:, 0] = 0
+    bal_idx[:, 1] = 1
+    for tok in range(16):
+        bal_idx[tok, 1] = tok + 2
+    w1 = torch.randn((e, 2 * i, h), device=dev, dtype=torch.bfloat16) * 0.05
+    w2 = torch.randn((e, h, i), device=dev, dtype=torch.bfloat16) * 0.05
+    fw, bw = MoeEpNvfp4ForwardWeights.from_master_2d(w1, w2, fused_forward=True)
+
+    with MoeEp(cfg) as op:
+        reqs = op.prepare_training(device="cuda")
+        state = op._training_state
+        assert state.windowed_wgrad is True
+        assert state.grouped[0].a.rows == state.wgrad_slot_tiles * 256
+        assert state.grouped[0].a.rows < state.rows
+
+        rec = _alloc_bundle(reqs, MoeEpTrainingForwardOutputs, dev)
+        rec_bal = _alloc_bundle(reqs, MoeEpTrainingForwardOutputs, dev)
+        full_bout = _alloc_bundle(reqs, MoeEpTrainingBackwardOutputs, dev)
+        min_bout = MoeEpTrainingBackwardOutputs(
+            grad_activation=torch.empty(reqs["grad_activation"][0], dtype=reqs["grad_activation"][2], device=dev),
+            dprob=torch.empty(reqs["dprob"][0], dtype=reqs["dprob"][2], device=dev),
+        )
+        op.training_forward(x, topk_idx, topk_weights, weights=fw, out=rec)
+        # Verify expert 30 strictly straddles the window boundary (e_start < window < e_end).
+        e30_start = int(rec.expert_offsets[29].item()) // 256
+        e30_end = int(rec.expert_offsets[30].item()) // 256
+        assert e30_start < state.wgrad_slot_tiles < e30_end
+        op.training_forward(x, bal_idx, topk_weights, weights=fw, out=rec_bal)
+        assert int(rec_bal.expert_offsets[-1].item()) // 256 == state.wgrad_slot_tiles
+
+        # 1. Split training_backward + training_wgrad (chunked over wgrad_slot_tiles).
+        dx_split, dp_split, operands = op.training_backward(
+            dy, topk_idx, topk_weights, weights=bw, forward_record=rec, out=full_bout, forward_weights=fw if recompute_fc1 else None
+        )
+        assert operands is not None
+        dw1_split = torch.full((e, 2 * i, h), float("nan"), dtype=torch.float32, device=dev)
+        dw2_split = torch.full((e, h, i), float("nan"), dtype=torch.float32, device=dev)
+        op.training_wgrad(operands, dw1=dw1_split, dw2=dw2_split, accumulate=False)
+
+        # 2. Inline multi-window WGrad into NaN-poisoned buffers (verifies empty expert 31 gets exact 0.0).
+        dw1_inline = torch.full((e, 2 * i, h), float("nan"), dtype=torch.float32, device=dev)
+        dw2_inline = torch.full((e, h, i), float("nan"), dtype=torch.float32, device=dev)
+        dx_inline, dp_inline, ops_inline = op.training_backward(
+            dy,
+            topk_idx,
+            topk_weights,
+            weights=bw,
+            forward_record=rec,
+            out=min_bout,
+            dw1=dw1_inline,
+            dw2=dw2_inline,
+            forward_weights=fw if recompute_fc1 else None,
+        )
+        assert ops_inline is None
+        assert torch.equal(dx_inline, dx_split)
+        assert torch.equal(dp_inline, dp_split)
+        torch.testing.assert_close(dw1_inline, dw1_split, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(dw2_inline, dw2_split, rtol=1e-5, atol=1e-5)
+        assert torch.all(dw1_inline[31:] == 0.0)
+        assert torch.all(dw2_inline[31:] == 0.0)
+
+        # 2b. CUDA Graph capture + replay of split training_wgrad (chunked while_true path) before reusing full_bout.
+        dw1_wg_graph = torch.full_like(dw1_inline, float("nan"))
+        dw2_wg_graph = torch.full_like(dw2_inline, float("nan"))
+        gw = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(gw):
+            op.training_wgrad(operands, dw1=dw1_wg_graph, dw2=dw2_wg_graph, accumulate=False)
+        dw1_wg_graph.fill_(float("nan"))
+        dw2_wg_graph.fill_(float("nan"))
+        gw.replay()
+        torch.testing.assert_close(dw1_wg_graph, dw1_split, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(dw2_wg_graph, dw2_split, rtol=1e-5, atol=1e-5)
+        gw.reset()
+
+        # 2c. Single-window fast path (live_tiles <= window) parity in both eager and CUDA Graph.
+        _, _, ops_bal = op.training_backward(
+            dy, bal_idx, topk_weights, weights=bw, forward_record=rec_bal, out=full_bout, forward_weights=fw if recompute_fc1 else None
+        )
+        dw1_bal_split = torch.full_like(dw1_inline, float("nan"))
+        dw2_bal_split = torch.full_like(dw2_inline, float("nan"))
+        op.training_wgrad(ops_bal, dw1=dw1_bal_split, dw2=dw2_bal_split, accumulate=False)
+        dw1_bal_inline = torch.full_like(dw1_inline, float("nan"))
+        dw2_bal_inline = torch.full_like(dw2_inline, float("nan"))
+        op.training_backward(
+            dy,
+            bal_idx,
+            topk_weights,
+            weights=bw,
+            forward_record=rec_bal,
+            out=min_bout,
+            dw1=dw1_bal_inline,
+            dw2=dw2_bal_inline,
+            forward_weights=fw if recompute_fc1 else None,
+        )
+        torch.testing.assert_close(dw1_bal_inline, dw1_bal_split, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(dw2_bal_inline, dw2_bal_split, rtol=1e-5, atol=1e-5)
+        dw1_bal_cg = torch.full_like(dw1_inline, float("nan"))
+        dw2_bal_cg = torch.full_like(dw2_inline, float("nan"))
+        g_bal = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_bal):
+            op.training_backward(
+                dy,
+                bal_idx,
+                topk_weights,
+                weights=bw,
+                forward_record=rec_bal,
+                out=min_bout,
+                dw1=dw1_bal_cg,
+                dw2=dw2_bal_cg,
+                forward_weights=fw if recompute_fc1 else None,
+            )
+        dw1_bal_cg.fill_(float("nan"))
+        dw2_bal_cg.fill_(float("nan"))
+        g_bal.replay()
+        torch.testing.assert_close(dw1_bal_cg, dw1_bal_split, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(dw2_bal_cg, dw2_bal_split, rtol=1e-5, atol=1e-5)
+        g_bal.reset()
+
+        # 3. Dynamic eager dw1/dw2 address rebinding (fresh buffers, no recapture bug) + accumulate_wgrad=True.
+        dw1_dyn = torch.zeros_like(dw1_inline)
+        dw2_dyn = torch.zeros_like(dw2_inline)
+        op.training_backward(
+            dy,
+            topk_idx,
+            topk_weights,
+            weights=bw,
+            forward_record=rec,
+            out=min_bout,
+            dw1=dw1_dyn,
+            dw2=dw2_dyn,
+            accumulate_wgrad=False,
+            forward_weights=fw if recompute_fc1 else None,
+        )
+        op.training_backward(
+            dy,
+            topk_idx,
+            topk_weights,
+            weights=bw,
+            forward_record=rec,
+            out=min_bout,
+            dw1=dw1_dyn,
+            dw2=dw2_dyn,
+            accumulate_wgrad=True,
+            forward_weights=fw if recompute_fc1 else None,
+        )
+        torch.testing.assert_close(dw1_dyn, 2.0 * dw1_inline, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(dw2_dyn, 2.0 * dw2_inline, rtol=1e-5, atol=1e-5)
+
+        # 4. CUDA Graph capture + replay with changed dy at stable address.
+        dw1_graph = torch.full_like(dw1_inline, float("nan"))
+        dw2_graph = torch.full_like(dw2_inline, float("nan"))
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            op.training_backward(
+                dy,
+                topk_idx,
+                topk_weights,
+                weights=bw,
+                forward_record=rec,
+                out=min_bout,
+                dw1=dw1_graph,
+                dw2=dw2_graph,
+                forward_weights=fw if recompute_fc1 else None,
+            )
+        dy.mul_(0.5)
+        dw1_graph.fill_(float("nan"))
+        dw2_graph.fill_(float("nan"))
+        g.replay()
+        dw1_ref = torch.empty_like(dw1_inline)
+        dw2_ref = torch.empty_like(dw2_inline)
+        op.training_backward(
+            dy,
+            topk_idx,
+            topk_weights,
+            weights=bw,
+            forward_record=rec,
+            out=min_bout,
+            dw1=dw1_ref,
+            dw2=dw2_ref,
+            forward_weights=fw if recompute_fc1 else None,
+        )
+        torch.testing.assert_close(dw1_graph, dw1_ref, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(dw2_graph, dw2_ref, rtol=1e-5, atol=1e-5)
+        assert torch.all(dw1_graph[31:] == 0.0)
+        assert torch.all(dw2_graph[31:] == 0.0)
+        g.reset()
+
+        # 5. overlap=False parity (all side streams collapsed to main).
+        dw1_no_ov = torch.full_like(dw1_inline, float("nan"))
+        dw2_no_ov = torch.full_like(dw2_inline, float("nan"))
+        op.training_backward(
+            dy,
+            topk_idx,
+            topk_weights,
+            weights=bw,
+            forward_record=rec,
+            out=min_bout,
+            overlap=False,
+            dw1=dw1_no_ov,
+            dw2=dw2_no_ov,
+            forward_weights=fw if recompute_fc1 else None,
+        )
+        torch.testing.assert_close(dw1_no_ov, dw1_ref, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(dw2_no_ov, dw2_ref, rtol=1e-5, atol=1e-5)
+
+        # 6. Empty-rank (live_tiles == 0) overwrite zeroes NaN buffers and accumulate preserves seeded buffers.
+        empty_rec = replace(
+            rec,
+            expert_offsets=torch.zeros_like(rec.expert_offsets),
+            valid_route_counts=torch.zeros_like(rec.valid_route_counts),
+        )
+        dw1_empty = torch.full_like(dw1_inline, float("nan"))
+        dw2_empty = torch.full_like(dw2_inline, float("nan"))
+        op.training_backward(
+            dy,
+            topk_idx,
+            topk_weights,
+            weights=bw,
+            forward_record=empty_rec,
+            out=min_bout,
+            dw1=dw1_empty,
+            dw2=dw2_empty,
+            accumulate_wgrad=False,
+            forward_weights=fw if recompute_fc1 else None,
+        )
+        assert torch.all(dw1_empty == 0.0)
+        assert torch.all(dw2_empty == 0.0)
+        dw1_seed = torch.full_like(dw1_inline, 3.25)
+        dw2_seed = torch.full_like(dw2_inline, -1.5)
+        op.training_backward(
+            dy,
+            topk_idx,
+            topk_weights,
+            weights=bw,
+            forward_record=empty_rec,
+            out=min_bout,
+            dw1=dw1_seed,
+            dw2=dw2_seed,
+            accumulate_wgrad=True,
+            forward_weights=fw if recompute_fc1 else None,
+        )
+        assert torch.all(dw1_seed == 3.25)
+        assert torch.all(dw2_seed == -1.5)
+
+        # 7. Zero-sync Rule 3 verification under set_sync_debug_mode("error") on warm eager
+        #    training_backward (single-window AND multi-window straddling) and eager training_wgrad.
+        _, _, ops_zero = op.training_backward(
+            dy, topk_idx, topk_weights, weights=bw, forward_record=rec, out=full_bout, forward_weights=fw if recompute_fc1 else None
+        )
+        dw1_zs = torch.empty_like(dw1_inline)
+        dw2_zs = torch.empty_like(dw2_inline)
+        op.training_backward(
+            dy,
+            topk_idx,
+            topk_weights,
+            weights=bw,
+            forward_record=rec,
+            out=min_bout,
+            dw1=dw1_zs,
+            dw2=dw2_zs,
+            forward_weights=fw if recompute_fc1 else None,
+        )
+        op.training_wgrad(ops_zero, dw1=dw1_zs, dw2=dw2_zs, accumulate=False)
+        torch.cuda.synchronize()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            op.training_backward(
+                dy,
+                topk_idx,
+                topk_weights,
+                weights=bw,
+                forward_record=rec,
+                out=min_bout,
+                dw1=dw1_zs,
+                dw2=dw2_zs,
+                forward_weights=fw if recompute_fc1 else None,
+            )
+            op.training_backward(
+                dy,
+                bal_idx,
+                topk_weights,
+                weights=bw,
+                forward_record=rec_bal,
+                out=min_bout,
+                dw1=dw1_zs,
+                dw2=dw2_zs,
+                forward_weights=fw if recompute_fc1 else None,
+            )
+            op.training_wgrad(ops_zero, dw1=dw1_zs, dw2=dw2_zs, accumulate=False)
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+        torch.cuda.synchronize()
+        torch.testing.assert_close(dw1_zs, dw1_ref, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(dw2_zs, dw2_ref, rtol=1e-5, atol=1e-5)
+
+        # 8. Async LRU eviction stress: >8 distinct (dw1, dw2) pairs back-to-back without synchronize()
+        #    verifies event-guarded graph retirement never tears down an in-flight CUDAGraph.
+        lru_pairs = [(torch.empty_like(dw1_inline), torch.empty_like(dw2_inline)) for _ in range(11)]
+        for g1, g2 in lru_pairs:
+            op.training_backward(
+                dy,
+                topk_idx,
+                topk_weights,
+                weights=bw,
+                forward_record=rec,
+                out=min_bout,
+                dw1=g1,
+                dw2=g2,
+                forward_weights=fw if recompute_fc1 else None,
+            )
+        torch.cuda.synchronize()
+        for g1, g2 in lru_pairs:
+            torch.testing.assert_close(g1, dw1_ref, rtol=1e-5, atol=1e-5)
+            torch.testing.assert_close(g2, dw2_ref, rtol=1e-5, atol=1e-5)
+
+
+def test_nvfp4_megamoe_per_window_wgrad_sr_rht_parity():
+    """Per-window WGrad with stochastic rounding + RHT matches split training_wgrad under fixed Philox seed."""
+    _require_sm100()
+    torch.manual_seed(5678)
+    t, e, h, i, k = 4096, 32, 512, 256, 2
+    cfg = _make_cfg(t=t, e=e, h=h, i=i, k=k, fused_fwd=True, sr=True, rht_wgrad=True, recompute_fc1=True)
+    dev = torch.device("cuda")
+    x = torch.randn((t, h), device=dev, dtype=torch.bfloat16) * 0.2
+    dy = torch.randn((t, h), device=dev, dtype=torch.bfloat16) * 0.2
+    topk_idx = torch.zeros((t, k), device=dev, dtype=torch.int32)
+    topk_idx[:, 0] = 0
+    topk_idx[:, 1] = 1
+    for tok in range(29):
+        topk_idx[tok, 1] = tok + 2
+    topk_weights = torch.softmax(torch.randn((t, k), device=dev, dtype=torch.float32), dim=-1)
+    w1 = torch.randn((e, 2 * i, h), device=dev, dtype=torch.bfloat16) * 0.05
+    w2 = torch.randn((e, h, i), device=dev, dtype=torch.bfloat16) * 0.05
+    fw, bw = MoeEpNvfp4ForwardWeights.from_master_2d(w1, w2, fused_forward=True)
+
+    with MoeEp(cfg) as op:
+        reqs = op.prepare_training(device="cuda")
+        assert op._training_state.windowed_wgrad is True
+        rec = _alloc_bundle(reqs, MoeEpTrainingForwardOutputs, dev)
+        full_bout = _alloc_bundle(reqs, MoeEpTrainingBackwardOutputs, dev)
+        min_bout = MoeEpTrainingBackwardOutputs(
+            grad_activation=torch.empty(reqs["grad_activation"][0], dtype=reqs["grad_activation"][2], device=dev),
+            dprob=torch.empty(reqs["dprob"][0], dtype=reqs["dprob"][2], device=dev),
+        )
+        op.training_forward(x, topk_idx, topk_weights, weights=fw, out=rec)
+        dx_split, dp_split, operands = op.training_backward(
+            dy, topk_idx, topk_weights, weights=bw, forward_record=rec, out=full_bout, rng_seed=77, rng_offset=13, forward_weights=fw
+        )
+        dw1_split = torch.empty((e, 2 * i, h), dtype=torch.float32, device=dev)
+        dw2_split = torch.empty((e, h, i), dtype=torch.float32, device=dev)
+        op.training_wgrad(operands, dw1=dw1_split, dw2=dw2_split, accumulate=False)
+
+        dw1_inline = torch.empty_like(dw1_split)
+        dw2_inline = torch.empty_like(dw2_split)
+        dx_inline, dp_inline, _ = op.training_backward(
+            dy,
+            topk_idx,
+            topk_weights,
+            weights=bw,
+            forward_record=rec,
+            out=min_bout,
+            dw1=dw1_inline,
+            dw2=dw2_inline,
+            rng_seed=77,
+            rng_offset=13,
+            forward_weights=fw,
+        )
+        assert torch.equal(dx_inline, dx_split)
+        assert torch.equal(dp_inline, dp_split)
+        torch.testing.assert_close(dw1_inline, dw1_split, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(dw2_inline, dw2_split, rtol=1e-5, atol=1e-5)

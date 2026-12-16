@@ -60,6 +60,7 @@ class WindowDgrad:
             local_pre=local_pre,
             fused_grouped_a=fused_grouped_a,
             fused_grouped_out=fused_grouped_out,
+            windowed_grouped=state.windowed_wgrad,
         )
 
     def run(self, x, norm, bank, experts, table, base, offset, mma_ready=None, dest=None, rng_state=None, *, grouped_a=None, group_ends=None):
@@ -200,6 +201,7 @@ class BackwardWindow:
         groups = width // t
         base = state.bounds if state.bounded_groups else state.run_base
         rng_state = state.rng_state
+        g_ends = state.window_ends if state.windowed_wgrad else (state.group_ends if (state.fused_recomp_grouped or state.fused_grouped_out) else None)
 
         def receive(group):
             buffer = group % 2
@@ -225,7 +227,7 @@ class BackwardWindow:
                     rng_state=rng_state,
                     grouped_a=state.grouped[1].a if state.fused_grouped_out else None,
                     experts=experts[group * t : (group + 1) * t] if state.fused_grouped_out else None,
-                    group_ends=state.group_ends if state.fused_grouped_out else None,
+                    group_ends=g_ends if state.fused_grouped_out else None,
                 )
             self.received[buffer].record(reader)
 
@@ -257,7 +259,7 @@ class BackwardWindow:
                     self.mma_ready[buffer],
                     rng_state=rng_state,
                     grouped_a=state.grouped[1].a if state.fused_grouped_out else None,
-                    group_ends=state.group_ends if state.fused_grouped_out else None,
+                    group_ends=g_ends if state.fused_grouped_out else None,
                 )
             else:
                 da = self.fc2.multiply(banks[1], e, self.mma_ready[buffer], packed=self.packed[buffer], route=route)
@@ -324,7 +326,7 @@ class BackwardWindow:
                     interleaved_pre=fc1_interleaved,
                     grouped_b=state.grouped[1].b if state.fused_recomp_grouped else None,
                     grouped_a=state.grouped[0].a if state.fused_grouped_out else None,
-                    group_ends=state.group_ends if (state.fused_recomp_grouped or state.fused_grouped_out) else None,
+                    group_ends=g_ends,
                 )
                 if self.notify is not None:
                     route = (*route, (self.dx_peers, slots_g, divisors[:1]))
@@ -346,7 +348,7 @@ class BackwardWindow:
                     dest=self.dx[buffer],
                     rng_state=rng_state,
                     grouped_a=state.grouped[0].a if state.fused_grouped_out else None,
-                    group_ends=state.group_ends if state.fused_grouped_out else None,
+                    group_ends=g_ends if state.fused_grouped_out else None,
                 )
             self.ready[buffer].record(main)
             writer.wait_event(self.ready[buffer])

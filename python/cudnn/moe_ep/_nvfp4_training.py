@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import fields
+from weakref import finalize
 
 from cuda.bindings import driver as cuda
 import torch
@@ -133,6 +135,30 @@ class Nvfp4Training:
         routes_per_rank = t * k
         long_return = routes_per_rank >= 262144 or (routes_per_rank >= 512 * TILE and routes_per_rank // e >= 16 * TILE)
         self.long_recv_overlap = self.bounded_groups and self.topology.ep_size == 8 and long_return and h >= 6144 and i >= 3072
+        # A long EP8 batch amortizes direct peer stores from the FC1 epilogue.
+        # Top-6 V4 has fewer routes than top-8 at the same context length.
+        # At 512+ tiles, a dense expert (16+ tiles on average) amortizes
+        # the 64-tile direct-store group; medium batches use 32-tile groups,
+        # and compact batches (<= 48 expected tiles) use 16-tile groups so
+        # DualPack.receive overlaps with dgrad across >= 2 groups.
+        self.group_tiles = 64 if long_return else (16 if expected_tiles <= 48 else 32)
+        if self.bounded_groups:
+            # Expert padding adds roughly half a tile per local expert under
+            # balanced routing. Under EP > 1, add a small variance margin so
+            # straggler ranks still complete in a single window without tail WGrad.
+            group = self.group_tiles
+            ep_margin = max(8, e // 6) if self.topology.ep_size > 1 else 0
+            self.window = min(1024, max(group, ((expected_tiles + ep_margin + group - 1) // group) * group))
+            self.window_widths = (self.window, group) if self.window > group else (group,)
+        else:
+            self.window = 64 if large_batch else 32 if tiles >= 32 else min(16, tiles)
+            self.window_widths = (self.window, *(n for n in (32, 16, 4, 1) if n < self.window))
+        # Size GroupedWgrad operand storage to one outer window (instead of the
+        # full worst-case EP receive pool). Balanced routing completes in a single
+        # window using the fast DENSE WGrad path; skewed routing that exceeds one
+        # window flushes and accumulates window-by-window with zero extra VRAM.
+        self.wgrad_slot_tiles = self.window
+        self.windowed_wgrad = self.bounded_groups and (self.window < tiles)
         comm_sms = 12 if self.long_recv_overlap else (4 if self.topology.ep_size > 1 else 0)
         self.gemms = {
             shape: TileGemm(*shape, device, communication_sms=comm_sms) for shape in sorted({(TILE, 2 * i, h), (TILE, h, i), (TILE, i, h), (TILE, h, 2 * i)})
@@ -151,10 +177,37 @@ class Nvfp4Training:
             self.recomp_fc1_gemm.prepare_dgrad(e, 2 * i, h, device)
         self.recomp_x_ptrs = torch.empty(2, dtype=torch.int64, device=device) if self.recompute_fc1 else None
 
-        from ._nvfp4_wgrad import GroupedWgrad
+        from ._nvfp4_wgrad import GroupedWgrad, WindowEnds
 
         self.group_ends = torch.zeros(e, dtype=torch.int32, device=device)
-        self.grouped = [GroupedWgrad(m, n, p, e, self.group_ends, device, t * k // e, norm) for (m, n), norm in zip(((2 * i, h), (h, i)), wgrad_norms)]
+        if self.windowed_wgrad:
+            self.window_ends_op = WindowEnds(e, device)
+            self.window_ends = torch.zeros(e, dtype=torch.int32, device=device)
+            self.slot_base = torch.zeros(1, dtype=torch.int64, device=device)
+            self.repack_x_ptrs = torch.zeros(6, dtype=torch.int64, device=device)
+            self.repack_a_ptrs = None if self.recompute_fc1 else torch.zeros(6, dtype=torch.int64, device=device)
+            wgrad_rows = self.wgrad_slot_tiles * TILE
+        else:
+            self.window_ends_op = None
+            self.window_ends = None
+            self.slot_base = None
+            self.repack_x_ptrs = None
+            self.repack_a_ptrs = None
+            wgrad_rows = p
+        self.grouped = [
+            GroupedWgrad(
+                m,
+                n,
+                wgrad_rows,
+                e,
+                self.group_ends,
+                device,
+                t * k // e,
+                norm,
+                windowed=self.windowed_wgrad,
+            )
+            for (m, n), norm in zip(((2 * i, h), (h, i)), wgrad_norms)
+        ]
         from ._nvfp4_pack import GatherSwizzleX, PackTile, RepackSaved, SwiGLUBackward, SwiGLUForward
 
         self.rng_state = torch.zeros(2, dtype=torch.int32, device=device)
@@ -168,6 +221,7 @@ class Nvfp4Training:
             rht_wgrad=self.path.rht_wgrad,
             rht_sign_mask=self.path.rht_sign_mask,
             fused_grouped=True,
+            indirect_ptrs=self.windowed_wgrad,
         )
         self.repack_a = (
             None
@@ -179,6 +233,7 @@ class Nvfp4Training:
                 rht_wgrad=self.path.rht_wgrad,
                 rht_sign_mask=self.path.rht_sign_mask,
                 fused_grouped=True,
+                indirect_ptrs=self.windowed_wgrad,
             )
         )
         self.tile_recomp_gather = GatherSwizzleX(h, TILE, device, indirect_k=k if self.compact_fc1_a else 0) if self.recompute_fc1 else None
@@ -234,7 +289,14 @@ class Nvfp4Training:
             dim: (torch.empty((TILE, dim // 2), dtype=torch.uint8, device=device), torch.empty((TILE, dim // 16), dtype=torch.float8_e4m3fn, device=device))
             for dim in (h, 2 * i)
         }
-        self.weight_stream = torch.cuda.Stream(device=device)
+        from ._nvfp4_schedule import acquire_non_pool_stream, release_non_pool_stream
+
+        self._weight_raw_stream, self.weight_stream = acquire_non_pool_stream(device)
+        self._release_weight_stream = finalize(self, release_non_pool_stream, device, self._weight_raw_stream)
+        self._release_weight_stream.atexit = False
+        self._capture_raw_stream, self._capture_stream = acquire_non_pool_stream(device)
+        self._release_capture_stream = finalize(self, release_non_pool_stream, device, self._capture_raw_stream)
+        self._release_capture_stream.atexit = False
         self.weight_join = torch.cuda.Event()
         self.weight_done = torch.cuda.Event(enable_timing=True)
         self.dx_ready = torch.cuda.Event(enable_timing=True)
@@ -264,13 +326,6 @@ class Nvfp4Training:
         self.conditions = RouteConditions(device)
         from ._nvfp4_batch import BackwardWindow
 
-        # A long EP8 batch amortizes direct peer stores from the FC1 epilogue.
-        # Top-6 V4 has fewer routes than top-8 at the same context length.
-        # At 512+ tiles, a dense expert (16+ tiles on average) amortizes
-        # the 64-tile direct-store group; medium batches use 32-tile groups,
-        # and compact batches (<= 48 expected tiles) use 16-tile groups so
-        # DualPack.receive overlaps with dgrad across >= 2 groups.
-        self.group_tiles = 64 if long_return else (16 if expected_tiles <= 48 else 32)
         fc1_tiler, fc1_cluster = TileGemm.select_dgrad_tiler(h, 2 * i, self.group_tiles, peer_store=True)
         self.direct_return = (
             self.bounded_groups
@@ -281,19 +336,11 @@ class Nvfp4Training:
             and self.group_tiles * TILE <= t * k
         )
         if self.bounded_groups:
-            # Expert padding adds roughly half a tile per local expert under
-            # balanced routing. Only the captured group count uses this estimate.
-            expected_tiles = t * k // TILE + e // 2
-            group = self.group_tiles
-            self.window = min(1024, max(group, ((expected_tiles + group - 1) // group) * group))
-            self.window_widths = (self.window, group) if self.window > group else (group,)
-            batch_sizes = dict.fromkeys(self.window_widths, group)
+            batch_sizes = dict.fromkeys(self.window_widths, self.group_tiles)
             fallback = 1
             self.bounds = torch.empty(2, dtype=torch.int64, device=device)
             self.run_base, self.live_tiles = self.bounds.unbind()
         else:
-            self.window = 64 if large_batch else 32 if tiles >= 32 else min(16, tiles)
-            self.window_widths = (self.window, *(n for n in (32, 16, 4, 1) if n < self.window))
             batch_sizes = {n: min(n // 2, 16 if large_batch else 8) for n in self.window_widths if n % 2 == 0}
             fallback = max(n for n in self.window_widths if n % 2)
             self.window_ids = torch.arange(self.window, device=device)
@@ -324,54 +371,267 @@ class Nvfp4Training:
         self._div_pos = torch.empty((), dtype=torch.bool, device=device)
         self.remaining_tiles = torch.empty_like(self.live_tiles)
         self.more_tiles = torch.empty((), dtype=torch.bool, device=device)
+        self._always_true = torch.ones((), dtype=torch.bool, device=device)
+        self._has_tail = torch.empty((), dtype=torch.bool, device=device)
+        self._single_window = torch.empty((), dtype=torch.bool, device=device)
         # Eager uses the same device-side route count without a D2H read. The
         # prepared graphs bind caller-owned records through pointer tables.
-        self.eager_graphs = {}
-        eager_banks = tuple(self.gemms[TILE, n, kk].fallback_weights.view(torch.float4_e2m1fn_x2).permute(1, 2, 0) for n, kk in ((h, 2 * i), (i, h)))
-        recomp_bank = self.recomp_fc1_gemm.fallback_weights.view(torch.float4_e2m1fn_x2).permute(1, 2, 0) if self.recompute_fc1 else None
-        recomp_sf = self.recomp_fc1_gemm.expert_sf if self.recompute_fc1 else None
+        self.eager_graphs = OrderedDict()
+        self.eager_wgrad_graphs = OrderedDict()
+        self.eager_deferred_wgrad_graphs = OrderedDict()
+        self._retired_graphs = []
+        self._eager_graph_limit = 8
+        self._eager_banks = tuple(self.gemms[TILE, n, kk].fallback_weights.view(torch.float4_e2m1fn_x2).permute(1, 2, 0) for n, kk in ((h, 2 * i), (i, h)))
+        self._recomp_bank = self.recomp_fc1_gemm.fallback_weights.view(torch.float4_e2m1fn_x2).permute(1, 2, 0) if self.recompute_fc1 else None
+        self._recomp_sf = self.recomp_fc1_gemm.expert_sf if self.recompute_fc1 else None
         interleave_modes = ((False, True) if self.fused is not None else (False,)) if self.recompute_fc1 else (False,)
-        capture_stream = torch.cuda.Stream(device=device)
-        capture_stream.wait_stream(torch.cuda.current_stream(device))
+        self._capture_stream.wait_stream(torch.cuda.current_stream(device))
+        # Pre-capture non-inline eager graphs during prepare_training(); inline
+        # windowed-WGrad eager graphs are keyed by (dw1, dw2) pointers (LRU-bounded)
+        # and captured before exchange.begin() so eager uses the fast DENSE WGrad path.
         for overlap in (False, True):
             for fc1_interleaved in interleave_modes:
-                graph = torch.cuda.CUDAGraph()
-                # torch.cuda.graph.__enter__ synchronizes the whole device. Explicit
-                # capture preserves setup ordering without waiting for unrelated work.
-                with torch.cuda.stream(capture_stream):
-                    graph.capture_begin()
-                    try:
-                        self._live_windows(
-                            eager_banks,
-                            overlap,
-                            fc1_fwd_bank=recomp_bank,
-                            fc1_fwd_sf=recomp_sf,
-                            fc1_interleaved=fc1_interleaved,
-                        )
-                    finally:
-                        graph.capture_end()
-                self.eager_graphs[(overlap, fc1_interleaved)] = graph
+                self._capture_eager_graph(overlap, fc1_interleaved, "none", None, None)
+
+    def _reap_retired_graphs(self):
+        if not self._retired_graphs:
+            return
+        still_busy = []
+        for graph, done_event in self._retired_graphs:
+            if done_event.query():
+                graph.reset()
+            else:
+                still_busy.append((graph, done_event))
+        self._retired_graphs = still_busy
+
+    def _retire_graph(self, entry):
+        graph, done_event = entry
+        self._reap_retired_graphs()
+        if done_event.query():
+            graph.reset()
+        else:
+            self._retired_graphs.append((graph, done_event))
+
+    def _capture_eager_graph(self, overlap: bool, fc1_interleaved: bool, wgrad_mode: str, dw1, dw2):
+        dw_key = (0, 0) if dw1 is None else (dw1.data_ptr(), dw2.data_ptr())
+        key = (overlap, fc1_interleaved, wgrad_mode, dw_key[0], dw_key[1])
+        entry = self.eager_graphs.get(key)
+        if entry is not None:
+            self.eager_graphs.move_to_end(key)
+            return entry
+        self._reap_retired_graphs()
+        graph = torch.cuda.CUDAGraph()
+        done_event = torch.cuda.Event()
+        # torch.cuda.graph.__enter__ synchronizes the whole device. Explicit
+        # thread-local capture preserves setup ordering without blocking unrelated threads.
+        with torch.cuda.stream(self._capture_stream):
+            graph.capture_begin(capture_error_mode="thread_local")
+            try:
+                self._live_windows(
+                    self._eager_banks,
+                    overlap,
+                    fc1_fwd_bank=self._recomp_bank,
+                    fc1_fwd_sf=self._recomp_sf,
+                    fc1_interleaved=fc1_interleaved,
+                    dw1=dw1,
+                    dw2=dw2,
+                    run_wgrad=wgrad_mode != "none",
+                    accum_init=wgrad_mode == "accum",
+                )
+            finally:
+                graph.capture_end()
+        entry = (graph, done_event)
+        self.eager_graphs[key] = entry
+        if wgrad_mode != "none":
+            inline_keys = [k for k in self.eager_graphs if k[2] != "none"]
+            while len(inline_keys) > self._eager_graph_limit:
+                evict = inline_keys.pop(0)
+                self._retire_graph(self.eager_graphs.pop(evict))
+        return entry
+
+    def _capture_eager_wgrad_graph(self, wgrad_mode: str, dw1, dw2):
+        key = (wgrad_mode, dw1.data_ptr(), dw2.data_ptr())
+        entry = self.eager_wgrad_graphs.get(key)
+        if entry is not None:
+            self.eager_wgrad_graphs.move_to_end(key)
+            return entry
+        self._reap_retired_graphs()
+        graph = torch.cuda.CUDAGraph()
+        done_event = torch.cuda.Event()
+        with torch.cuda.stream(self._capture_stream):
+            graph.capture_begin(capture_error_mode="thread_local")
+            try:
+                with self.conditions.if_true(self._single_window):
+                    self._run_window_wgrad(dw1, dw2, accumulate=wgrad_mode == "accum")
+            finally:
+                graph.capture_end()
+        entry = (graph, done_event)
+        self.eager_wgrad_graphs[key] = entry
+        while len(self.eager_wgrad_graphs) > self._eager_graph_limit:
+            _, old = self.eager_wgrad_graphs.popitem(last=False)
+            self._retire_graph(old)
+        return entry
+
+    def _capture_eager_deferred_wgrad_graph(self, accumulate: bool, dw1, dw2):
+        key = (bool(accumulate), dw1.data_ptr(), dw2.data_ptr())
+        entry = self.eager_deferred_wgrad_graphs.get(key)
+        if entry is not None:
+            self.eager_deferred_wgrad_graphs.move_to_end(key)
+            return entry
+        self._reap_retired_graphs()
+        graph = torch.cuda.CUDAGraph()
+        done_event = torch.cuda.Event()
+        with torch.cuda.stream(self._capture_stream):
+            graph.capture_begin(capture_error_mode="thread_local")
+            try:
+                self._run_deferred_wgrad_loop(dw1, dw2, accumulate=accumulate)
+            finally:
+                graph.capture_end()
+        entry = (graph, done_event)
+        self.eager_deferred_wgrad_graphs[key] = entry
+        while len(self.eager_deferred_wgrad_graphs) > self._eager_graph_limit:
+            _, old = self.eager_deferred_wgrad_graphs.popitem(last=False)
+            self._retire_graph(old)
+        return entry
+
+    def _run_window_wgrad(self, dw1, dw2, *, accumulate: bool):
+        self.grouped[1].run(dw2, None, None, self.tile_experts, self.window_ends, accumulate=accumulate, skip_a_bind=True)
+        self.grouped[0].run(dw1, None, None, self.tile_experts, self.window_ends, accumulate=accumulate, skip_a_bind=True)
+
+    def _bind_repack_ptrs(self, record, exec_out, write_public: bool):
+        self.repack_x_ptrs[0].fill_(record.fc1_a.data_ptr())
+        self.repack_x_ptrs[1].fill_(record.fc1_sfa.data_ptr())
+        self.repack_x_ptrs[2].fill_(exec_out.fc1_wgrad_a.data_ptr() if write_public else 0)
+        self.repack_x_ptrs[3].fill_(exec_out.fc1_wgrad_sfa.data_ptr() if write_public else 0)
+        self.repack_x_ptrs[4].fill_(record.activation_norms.data_ptr())
+        self.repack_x_ptrs[5].fill_(record.route_slots.data_ptr() if self.compact_fc1_a else 0)
+        if self.repack_a_ptrs is not None:
+            self.repack_a_ptrs[0].fill_(record.saved_a.data_ptr())
+            self.repack_a_ptrs[1].fill_(record.saved_sfa.data_ptr())
+            self.repack_a_ptrs[2].fill_(exec_out.fc2_a.data_ptr() if write_public else 0)
+            self.repack_a_ptrs[3].fill_(exec_out.fc2_sfa.data_ptr() if write_public else 0)
+            self.repack_a_ptrs[4].fill_(record.activation_norms.data_ptr())
+            self.repack_a_ptrs[5].fill_(record.route_slots.data_ptr() if self.compact_fc1_a else 0)
 
     def close(self):
         with torch.cuda.device(self.device):
-            self.eager_graphs.clear()
+            for cache in (self.eager_graphs, self.eager_wgrad_graphs, self.eager_deferred_wgrad_graphs):
+                for graph, done_event in cache.values():
+                    if not done_event.query():
+                        done_event.synchronize()
+                    graph.reset()
+                cache.clear()
+            for graph, done_event in self._retired_graphs:
+                if not done_event.query():
+                    done_event.synchronize()
+                graph.reset()
+            self._retired_graphs.clear()
             self._inline_fallback_wgrad = None
+            self._release_weight_stream()
+            self._release_capture_stream()
             self.conditions.close()
             self.exchange.close()
             if self.fused is not None:
                 self.fused.close()
                 self.fused = None
 
-    def _live_windows(self, banks, overlap, *, fc1_fwd_bank=None, fc1_fwd_sf=None, fc1_interleaved=False):
+    def _run_repack_window(self, cur, width: int, overlap: bool):
+        repack_stream = self.weight_stream if overlap else cur
+        if overlap:
+            repack_stream.wait_stream(cur)
+        with torch.cuda.stream(repack_stream):
+            self.repack_x.run_window(
+                self.repack_x_ptrs,
+                self.tile_experts,
+                self.norm[self.path.x_wgrad_norm],
+                self.live_tiles,
+                self.slot_base,
+                width,
+                grouped_dst=self.grouped[0].b,
+                ends=self.window_ends,
+            )
+            if not self.recompute_fc1:
+                self.repack_a.run_window(
+                    self.repack_a_ptrs,
+                    self.tile_experts,
+                    self.norm[self.path.a_wgrad_norm],
+                    self.live_tiles,
+                    self.slot_base,
+                    width,
+                    grouped_dst=self.grouped[1].b,
+                    ends=self.window_ends,
+                )
+        return repack_stream
+
+    def _live_windows(
+        self,
+        banks,
+        overlap,
+        *,
+        fc1_fwd_bank=None,
+        fc1_fwd_sf=None,
+        fc1_interleaved=False,
+        dw1=None,
+        dw2=None,
+        run_wgrad=False,
+        accum_init=False,
+    ):
         record = MoeEpTrainingForwardOutputs(**self.window_inputs)
         out = MoeEpTrainingBackwardOutputs(**self.window_outputs, grad_activation=self.buffers["grad_activation"])
         self.run_base.zero_()
+        if self.windowed_wgrad:
+            first_w = self.window_widths[0]
+            torch.gt(self.live_tiles, first_w, out=self._has_tail)
+            torch.logical_not(self._has_tail, out=self._single_window)
+            # Peel Window 0 inside an IF child graph so side streams (reader/writer/worker)
+            # exit capture cleanly before any subsequent IF/WHILE child graphs reuse them.
+            # When live_tiles <= first_w (100% of balanced routing), Window 0 leaves all live
+            # operands in self.grouped and the caller launches a single fast WGrad on worker
+            # overlapping exchange.finish().
+            with self.conditions.if_true(self._always_true):
+                cur = torch.cuda.current_stream()
+                self.window_ends_op.run(self.group_ends, self.bounds, 0, first_w, self.slot_base, self.window_ends)
+                repack_stream = self._run_repack_window(cur, first_w, overlap)
+                self.routes.fn(
+                    self.read_window.external,
+                    self.tile_experts,
+                    self.bounds,
+                    record.route_slots,
+                    self.window_experts,
+                    first_w,
+                    cuda.CUstream(cur.cuda_stream),
+                )
+                self.batches[first_w].run(
+                    self,
+                    record,
+                    self.dgrad_divisors,
+                    banks,
+                    overlap,
+                    self.window_experts,
+                    first_w,
+                    fc1_fwd_bank=fc1_fwd_bank,
+                    fc1_fwd_sf=fc1_fwd_sf,
+                    fc1_interleaved=fc1_interleaved,
+                )
+                if overlap:
+                    cur.wait_stream(repack_stream)
+                self.run_base.add_(first_w)
+            if run_wgrad:
+                # Skewed routing (live_tiles > first_w): flush Window 0 before tail windows
+                # reuse the single-window GroupedOperand buffers. Skipped on balanced routing.
+                with self.conditions.if_true(self._has_tail):
+                    self._run_window_wgrad(dw1, dw2, accumulate=accum_init)
         for n in self.window_widths:
             # Include the final partial group only if it contains a live tile.
             threshold = n - self.group_tiles + 1 if self.bounded_groups else n
             torch.sub(self.live_tiles, self.run_base, out=self.remaining_tiles)
             torch.ge(self.remaining_tiles, threshold, out=self.more_tiles)
             with self.conditions.while_true(self.more_tiles) as update_condition:
+                cur = torch.cuda.current_stream()
+                repack_stream = None
+                if self.windowed_wgrad:
+                    self.window_ends_op.run(self.group_ends, self.bounds, 0, n, self.slot_base, self.window_ends)
+                    repack_stream = self._run_repack_window(cur, n, overlap)
                 if self.bounded_groups:
                     self.routes.fn(
                         self.read_window.external,
@@ -380,7 +640,7 @@ class Nvfp4Training:
                         record.route_slots,
                         self.window_experts,
                         n,
-                        cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+                        cuda.CUstream(cur.cuda_stream),
                     )
                 else:
                     self.read_window.copy(self.run_base, n, fields=1 if (n in self.batches or self.recompute_fc1) else None)
@@ -416,6 +676,10 @@ class Nvfp4Training:
                         fc1_interleaved=fc1_interleaved,
                     )
                     self.write_window.copy(self.run_base, n)
+                if repack_stream is not None and overlap:
+                    cur.wait_stream(repack_stream)
+                if self.windowed_wgrad and run_wgrad:
+                    self._run_window_wgrad(dw1, dw2, accumulate=True)
                 self.run_base.add_(n)
                 torch.sub(self.live_tiles, self.run_base, out=self.remaining_tiles)
                 torch.ge(self.remaining_tiles, threshold, out=self.more_tiles)
@@ -710,6 +974,17 @@ class Nvfp4Training:
             self.recomp_fc1_norm.copy_(record.activation_norms[:, 1])
             self.recomp_x_ptrs[0].fill_(record.fc1_a.data_ptr())
             self.recomp_x_ptrs[1].fill_(record.fc1_sfa.data_ptr())
+        # Prepare/lookup eager graphs BEFORE exchange.begin() so any first-time
+        # thread-local capture for a new (dw1, dw2) pointer completes prior to EP8 peer barriers.
+        eager_main_entry = None
+        eager_wgrad_entry = None
+        if not capturing:
+            wgrad_mode = "none" if (not self.windowed_wgrad or dw1 is None) else ("accum" if accumulate_wgrad else "overwrite")
+            eager_main_entry = self._capture_eager_graph(
+                overlap, fc1_interleaved, wgrad_mode, dw1 if wgrad_mode != "none" else None, dw2 if wgrad_mode != "none" else None
+            )
+            if self.windowed_wgrad and dw1 is not None:
+                eager_wgrad_entry = self._capture_eager_wgrad_graph(wgrad_mode, dw1, dw2)
         exchange.begin(dy, prob, overlap)
         torch.searchsorted(record.expert_offsets, self.tile_starts, right=True, out=self.tile_experts)
         torch.div(record.expert_offsets[-1], TILE, rounding_mode="floor", out=self.live_tiles)
@@ -730,37 +1005,40 @@ class Nvfp4Training:
                 **self._inline_fallback_wgrad,
             )
         write_public_wgrad = exec_out.fc1_wgrad_a is not None
-        worker.wait_stream(main)
-        with torch.cuda.stream(worker):
-            self.repack_x.run(
-                record.fc1_a,
-                record.fc1_sfa,
-                exec_out.fc1_wgrad_a if write_public_wgrad else self._dummy_i64,
-                exec_out.fc1_wgrad_sfa if write_public_wgrad else self._dummy_u8,
-                record.activation_norms,
-                self.tile_experts,
-                self.norm[self.path.x_wgrad_norm],
-                self.live_tiles,
-                record.route_slots if self.compact_fc1_a else None,
-                grouped_dst=self.grouped[0].b,
-                ends=self.group_ends,
-                write_public=write_public_wgrad,
-            )
-            if not self.recompute_fc1:
-                self.repack_a.run(
-                    record.saved_a,
-                    record.saved_sfa,
-                    exec_out.fc2_a if write_public_wgrad else self._dummy_i64,
-                    exec_out.fc2_sfa if write_public_wgrad else self._dummy_u8,
+        if self.windowed_wgrad:
+            self._bind_repack_ptrs(record, exec_out, write_public_wgrad)
+        else:
+            worker.wait_stream(main)
+            with torch.cuda.stream(worker):
+                self.repack_x.run(
+                    record.fc1_a,
+                    record.fc1_sfa,
+                    exec_out.fc1_wgrad_a if write_public_wgrad else self._dummy_i64,
+                    exec_out.fc1_wgrad_sfa if write_public_wgrad else self._dummy_u8,
                     record.activation_norms,
                     self.tile_experts,
-                    self.norm[self.path.a_wgrad_norm],
+                    self.norm[self.path.x_wgrad_norm],
                     self.live_tiles,
                     record.route_slots if self.compact_fc1_a else None,
-                    grouped_dst=self.grouped[1].b,
+                    grouped_dst=self.grouped[0].b,
                     ends=self.group_ends,
                     write_public=write_public_wgrad,
                 )
+                if not self.recompute_fc1:
+                    self.repack_a.run(
+                        record.saved_a,
+                        record.saved_sfa,
+                        exec_out.fc2_a if write_public_wgrad else self._dummy_i64,
+                        exec_out.fc2_sfa if write_public_wgrad else self._dummy_u8,
+                        record.activation_norms,
+                        self.tile_experts,
+                        self.norm[self.path.a_wgrad_norm],
+                        self.live_tiles,
+                        record.route_slots if self.compact_fc1_a else None,
+                        grouped_dst=self.grouped[1].b,
+                        ends=self.group_ends,
+                        write_public=write_public_wgrad,
+                    )
         self.read_window.bind(record)
         self.write_window.bind(exec_out)
         if w1_norm_t:
@@ -786,25 +1064,40 @@ class Nvfp4Training:
                 fc1_fwd_bank=fc1_fwd_bank,
                 fc1_fwd_sf=fc1_fwd_sf,
                 fc1_interleaved=fc1_interleaved,
+                dw1=dw1,
+                dw2=dw2,
+                run_wgrad=self.windowed_wgrad and dw1 is not None,
+                accum_init=accumulate_wgrad,
             )
         else:
-            self.eager_graphs[(overlap, fc1_interleaved)].replay()
+            eager_main_graph, eager_main_done = eager_main_entry
+            eager_main_graph.replay()
+            eager_main_done.record(main)
         exchange.reader = exchange.writer = main
         if dw1 is not None:
             worker.wait_stream(main)
             with torch.cuda.stream(worker):
-                if self.recompute_fc1 and not self.fused_recomp_grouped:
-                    self.grouped[1].b.bind(exec_out.fc2_a, exec_out.fc2_sfa, self.tile_experts, self.group_ends)
-                self._grouped_wgrad(
-                    exec_out.fc1_b,
-                    exec_out.fc1_sfb,
-                    exec_out.fc2_b,
-                    exec_out.fc2_sfb,
-                    dw1,
-                    dw2,
-                    accumulate=accumulate_wgrad,
-                    skip_a_bind=self.fused_grouped_out,
-                )
+                if self.windowed_wgrad:
+                    if capturing:
+                        with self.conditions.if_true(self._single_window):
+                            self._run_window_wgrad(dw1, dw2, accumulate=accumulate_wgrad)
+                    else:
+                        eager_wgrad_graph, eager_wgrad_done = eager_wgrad_entry
+                        eager_wgrad_graph.replay()
+                        eager_wgrad_done.record(worker)
+                else:
+                    if self.recompute_fc1 and not self.fused_recomp_grouped:
+                        self.grouped[1].b.bind(exec_out.fc2_a, exec_out.fc2_sfa, self.tile_experts, self.group_ends)
+                    self._grouped_wgrad(
+                        exec_out.fc1_b,
+                        exec_out.fc1_sfb,
+                        exec_out.fc2_b,
+                        exec_out.fc2_sfb,
+                        dw1,
+                        dw2,
+                        accumulate=accumulate_wgrad,
+                        skip_a_bind=self.fused_grouped_out,
+                    )
                 self.weight_done.record(worker)
                 self.weight_join.record(worker)
         exchange.finish(out, count)
@@ -812,7 +1105,7 @@ class Nvfp4Training:
         self.dx_ready.record(main)
         if dw1 is not None:
             main.wait_event(self.weight_join)
-        else:
+        elif not self.windowed_wgrad:
             main.wait_stream(worker)
         if inline_only:
             return grad_x, grad_p, None
@@ -941,17 +1234,55 @@ class Nvfp4Training:
         _validate_named_buffers(tensors, req, device=self.device)
         return tensors
 
+    def _run_deferred_wgrad_loop(self, dw1, dw2, *, accumulate: bool):
+        chunk = self.wgrad_slot_tiles
+        self.run_base.zero_()
+
+        def run_chunk(accum_flag: bool):
+            self.window_ends_op.run(self.group_ends, self.bounds, 0, chunk, self.slot_base, self.window_ends)
+            self.grouped[1].b.bind_bound(self.tile_experts, self.window_ends, tile_base=self.slot_base)
+            self.grouped[0].b.bind_bound(self.tile_experts, self.window_ends, tile_base=self.slot_base)
+            self.grouped[1].run(
+                dw2, None, None, self.tile_experts, self.window_ends, accumulate=accum_flag, skip_a_bind=False, use_bound_a=True, tile_base=self.slot_base
+            )
+            self.grouped[0].run(
+                dw1, None, None, self.tile_experts, self.window_ends, accumulate=accum_flag, skip_a_bind=False, use_bound_a=True, tile_base=self.slot_base
+            )
+
+        run_chunk(accumulate)
+        self.run_base.add_(chunk)
+        torch.lt(self.run_base, self.live_tiles, out=self.more_tiles)
+        with self.conditions.while_true(self.more_tiles) as update_condition:
+            run_chunk(True)
+            self.run_base.add_(chunk)
+            torch.lt(self.run_base, self.live_tiles, out=self.more_tiles)
+            update_condition()
+
     @torch.no_grad()
     def wgrad(self, bundle, dw1, dw2, *, accumulate: bool = False):
         tensors = self.validate_wgrad_operands(bundle)
         self.check_gradients(dw1, dw2)
         validate_training_non_aliasing(dict(tensors, dw1=dw1, dw2=dw2))
-        if accumulate:
+        if accumulate or self.windowed_wgrad:
             for g_op in self.grouped:
                 g_op.prepare_accumulate()
         torch.searchsorted(bundle.expert_offsets, self.tile_starts, right=True, out=self.tile_experts)
-        self._bind_saved_wgrad(bundle.expert_offsets, bundle.fc1_a, bundle.fc1_sfa, bundle.fc2_a, bundle.fc2_sfa)
-        self._grouped_wgrad(bundle.fc1_b, bundle.fc1_sfb, bundle.fc2_b, bundle.fc2_sfb, dw1, dw2, accumulate=accumulate)
+        if not self.windowed_wgrad:
+            self._bind_saved_wgrad(bundle.expert_offsets, bundle.fc1_a, bundle.fc1_sfa, bundle.fc2_a, bundle.fc2_sfa)
+            self._grouped_wgrad(bundle.fc1_b, bundle.fc1_sfb, bundle.fc2_b, bundle.fc2_sfb, dw1, dw2, accumulate=accumulate)
+            return
+        self.group_ends.copy_(bundle.expert_offsets)
+        torch.div(bundle.expert_offsets[-1], TILE, rounding_mode="floor", out=self.live_tiles)
+        self.grouped[1].b.bind_ptrs(bundle.fc2_a, bundle.fc2_sfa)
+        self.grouped[0].b.bind_ptrs(bundle.fc1_a, bundle.fc1_sfa)
+        self.grouped[1].a.bind_ptrs(bundle.fc2_b, bundle.fc2_sfb)
+        self.grouped[0].a.bind_ptrs(bundle.fc1_b, bundle.fc1_sfb)
+        if torch.cuda.is_current_stream_capturing():
+            self._run_deferred_wgrad_loop(dw1, dw2, accumulate=accumulate)
+        else:
+            graph, done_event = self._capture_eager_deferred_wgrad_graph(accumulate, dw1, dw2)
+            graph.replay()
+            done_event.record(torch.cuda.current_stream())
 
     def _bind_saved_wgrad(self, ends, x, sx, a, sa):
         # X/A depend only on this microbatch's forward record. Prepare the
