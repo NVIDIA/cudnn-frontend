@@ -1710,11 +1710,16 @@ def positive_scale_refusal(scale: float, why: str) -> ValueError:
 
 
 # The first backend version whose scale-folding engines reject attn_scale <= 0 or non-finite: NOT_SUPPORTED at build for
-# a constant scale, BAD_PARAM at execute for a runtime one; older backends return NaN. None until a release carries it.
-BACKEND_REJECTS_NONPOSITIVE_SCALE: Optional[int] = None
+# a constant scale, a refusal at execute for a runtime one; older backends return NaN. Every 9.30.0 build reports this
+# version, the earlier ones without the refusal, so the gate admits them and the exact refusal text below decides.
+BACKEND_REJECTS_NONPOSITIVE_SCALE: Optional[int] = 93000
 
-# cudnnBackendExecute itself failing with BAD_PARAM (plans.h formats every execute overload this way).
-_BACKEND_EXECUTE_BAD_PARAM = ("variant_pack_descriptor.get_ptr()) failed", "CUDNN_STATUS_BAD_PARAM")
+# cudnnBackendExecute refusing the scale: plans.h's execute text around the backend's own message and status. A
+# descriptor finalize failing with BAD_PARAM, or any other execute failure, keeps its error.
+BACKEND_SCALE_REFUSAL_PREFIX = (
+    "execute(handle, plan->get_raw_desc(), variant_pack_descriptor.get_ptr()) failed with message: SDPA requires a finite, positive attention scale"
+)
+_BACKEND_SCALE_REFUSAL_SUFFIX = ", and code: CUDNN_STATUS_BAD_PARAM_OUT_OF_BOUND"
 
 
 def backend_scale_refusal(graph, bound: dict, error: BaseException) -> Optional[ValueError]:
@@ -1723,7 +1728,7 @@ def backend_scale_refusal(graph, bound: dict, error: BaseException) -> Optional[
     if BACKEND_REJECTS_NONPOSITIVE_SCALE is None or cudnn.backend_version() < BACKEND_REJECTS_NONPOSITIVE_SCALE:
         return None
     text = str(error)
-    if not all(marker in text for marker in _BACKEND_EXECUTE_BAD_PARAM):
+    if not (text.startswith(BACKEND_SCALE_REFUSAL_PREFIX) and text.endswith(_BACKEND_SCALE_REFUSAL_SUFFIX)):
         return None
     node = _single_sdpa_node(graph)
     if node is None:
