@@ -68,7 +68,7 @@ from .sm100_common import (
     _check_tile_config,
     _mma_kind_for_dtype,
     _select_ab_stages,
-    _select_wide_epi_datapath,
+    _select_epi_datapath,
     _to_tensor_map_swizzle,
 )
 
@@ -460,7 +460,7 @@ class _DgradKernel:
             k_tile,
             ab_dtype.width,
         )
-        self.epi_datapath = _select_wide_epi_datapath(config, c_dtype)
+        self.epi_datapath = _select_epi_datapath(config.cta_tile_m, config.use_2cta_instrs)
         self.ab_stages = _select_ab_stages(
             self.a_stage_bytes,
             self.b_layout,
@@ -594,7 +594,7 @@ def compile(
         k_tile,
         ab_dtype.width,
     )
-    epi_datapath = _select_wide_epi_datapath(config, c_dtype)
+    epi_datapath = _select_epi_datapath(config.cta_tile_m, config.use_2cta_instrs)
     ab_stages = _select_ab_stages(a_stage_bytes, b_layout, epi_datapath, c_dtype, smem_capacity_bytes, stages, op_name="frost_conv_dgrad")
     return _compile_cached(device, target, ab_dtype, c_dtype, config, epilogue, epilogue_attrs, smem_capacity_bytes, ab_stages, aux_dtype)
 

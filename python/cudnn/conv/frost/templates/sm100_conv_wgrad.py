@@ -49,7 +49,7 @@ and the 2-stage TMEM accumulator (acc_full/acc_empty), so the MMA of tile i+1
 runs while the epilogue of tile i drains; epilogue slots release TMEM
 immediately after tcgen05.ld and register consumption, before SMEM staging and
 TMA stores. Producer and MMA warps release registers to the epilogue warps via
-setmaxnreg so 64-column x64 LDTM subtiles fit in registers, and each epilogue
+setmaxnreg so LDTM subtiles fit in registers, and each epilogue
 warp stages and TMA-stores its own M slice without intra-loop CTA barriers.
 
 Coverage: test/python/conv/frost/test_frost_conv_wgrad.py (numerics against an
@@ -108,7 +108,7 @@ from .sm100_common import (
     _check_tile_config,
     _mma_kind_for_dtype,
     _select_ab_stages,
-    _select_wide_epi_datapath as _select_wgrad_epi_datapath,
+    _select_epi_datapath,
     _to_tensor_map_swizzle,
 )
 
@@ -549,7 +549,7 @@ class _WgradKernel:
         # One descriptor for the epilogue datapath: staging width, LDTM form,
         # store kind and the epilogue warp split. The device SMEM sizing and the
         # host dW descriptor both read it, so they cannot drift.
-        self.epi_datapath = _select_wgrad_epi_datapath(config, c_dtype)
+        self.epi_datapath = _select_epi_datapath(config.cta_tile_m, config.use_2cta_instrs)
         self.ab_stages = _select_ab_stages(
             self.a_layout,
             self.b_layout,
@@ -679,7 +679,7 @@ def compile(
         ab_dtype.width,
         minimum_tma_box_bytes=_MAX_SWIZZLE_BYTES,
     )
-    epi_datapath = _select_wgrad_epi_datapath(config, c_dtype)
+    epi_datapath = _select_epi_datapath(config.cta_tile_m, config.use_2cta_instrs)
     ab_stages = _select_ab_stages(a_layout, b_layout, epi_datapath, c_dtype, smem_capacity_bytes, stages)
     return _compile_cached(device, target, ab_dtype, c_dtype, config, epilogue, epilogue_attrs, smem_capacity_bytes, ab_stages)
 

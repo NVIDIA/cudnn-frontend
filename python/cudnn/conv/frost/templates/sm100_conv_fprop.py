@@ -187,7 +187,7 @@ def _kernel(
     # for subtile_n / c_tile_rows (see _select_epi_datapath); deriving the SMEM
     # byte size here from the same descriptor keeps this site, the device
     # epilogue, and the host C descriptor byte-for-byte consistent.
-    _epi = _select_epi_datapath(_m_per_cta, mma_tiler[1], use_2cta_instrs, c_dtype, num_epi_warps=len(epilogue_warp_ids))
+    _epi = _select_epi_datapath(_m_per_cta, use_2cta_instrs, num_epi_warps=len(epilogue_warp_ids))
     _epi_subtile_n = _epi.subtile_n
     _c_tile_rows = _epi.c_tile_rows
     _c_stage_bytes = _c_tile_rows * _epi_subtile_n * (c_dtype.width // 8)
@@ -1131,7 +1131,7 @@ class _PersistentConvSetup:
 
     def _check_epilogue_tile(self, c_dtype: Type[Numeric]) -> None:
         """Require every epilogue warp band to contain whole store subtiles."""
-        epi = _select_epi_datapath(self.tile_config.cta_tile_m, self.tile_config.cta_tile_n, self.use_2cta_instrs, c_dtype)
+        epi = _select_epi_datapath(self.tile_config.cta_tile_m, self.use_2cta_instrs)
         n_per_warp_band = self.tile_config.cta_tile_n // epi.warp_n_count
         if n_per_warp_band < epi.subtile_n or n_per_warp_band % epi.subtile_n:
             raise testing.CantImplementError(
@@ -1144,7 +1144,7 @@ class _PersistentConvSetup:
         k_tile = self.tile_config.cta_tile_k(ab_dtype.width)
         m_per_cta = self.tile_config.cta_tile_m
         n_per_cta = self.tile_config.cta_tile_n // self.tile_config.cta_group
-        epi = _select_epi_datapath(m_per_cta, self.tile_config.cta_tile_n, self.use_2cta_instrs, c_dtype)
+        epi = _select_epi_datapath(m_per_cta, self.use_2cta_instrs)
         a_bytes_per_stage = m_per_cta * k_tile * (ab_dtype.width // 8)
         b_bytes_per_stage = n_per_cta * k_tile * (ab_dtype.width // 8)
         c_bytes_per_stage = epi.c_tile_rows * epi.subtile_n * (c_dtype.width // 8)
@@ -1341,7 +1341,7 @@ class _FpropKernel:
         # below; reading it from _select_epi_datapath (the same source the device
         # epilogue and SMEM sizing use) is what keeps channels_per_pixel and the
         # store_swizzled width in lockstep.
-        subtile_n = _select_epi_datapath(mma_tiler_per_cta_m, p.mma_tiler[1], p.use_2cta_instrs, p.c_dtype).subtile_n
+        subtile_n = _select_epi_datapath(mma_tiler_per_cta_m, p.use_2cta_instrs).subtile_n
 
         # Activation A: NDHWC raw, im2col descriptor.
         # stride_order=(4,3,2,1,0): C innermost, then W, H, D, N outermost.

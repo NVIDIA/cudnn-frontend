@@ -3,7 +3,7 @@
 
 """Shared SM100 convolution MMA, swizzle, operand layout, and epilogue datapath helpers."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Type
 
 import cutlass
@@ -47,7 +47,6 @@ _NON_EPI_REG_COUNT = 64
 _EPI_REG_COUNT = 232
 
 # Epilogue staging constants
-_WIDE_SUBTILE_N = 64
 _HALF_ROW_LANES = 16
 _CHANNEL_HALVES = 2
 
@@ -114,12 +113,12 @@ def _to_tensor_map_swizzle(swizzle: "cutlass.Swizzle") -> "cuda.TensorMapSwizzle
 class _EpiDatapath:
     """Single source of truth for the epilogue (TMEM->RMEM->SMEM) datapath.
 
-    Resolves ``(m_per_cta, cta_tile_n, use_2cta_instrs, c_dtype)`` into the
-    concrete LDTM shape, subtile width, and epilogue-warp split; every path
-    writes SMEM via ``store_swizzled``. The four decision sites (device SMEM
-    sizing, device epilogue, host attribute setup, host C-descriptor) all read
-    this descriptor instead of recomputing the same predicate chain, so a stale
-    copy can no longer silently transpose or drop the C store.
+    Resolves ``(m_per_cta, use_2cta_instrs)`` into the concrete LDTM shape,
+    32-column subtile width, and epilogue-warp split; every path writes SMEM
+    via ``store_swizzled``. The four decision sites (device SMEM sizing, device
+    epilogue, host attribute setup, host C-descriptor) all read this descriptor
+    instead of recomputing the same predicate chain, so a stale copy can no
+    longer silently transpose or drop the C store.
 
       - cfgB (M==64, 1cta)       : 16x32bx2 (half-row split), warp (4, 1)
       - cfgC (M==64, 2cta)       : 32x32b, warp (2, 2)
@@ -141,38 +140,38 @@ class _EpiDatapath:
 
 def _select_epi_datapath(
     m_per_cta: int,
-    cta_tile_n: int,
     use_2cta_instrs: bool,
-    c_dtype: Type[Numeric],
     *,
     num_epi_warps: int = 4,
 ) -> _EpiDatapath:
-    """Resolve the epilogue datapath descriptor from the tile/dtype config.
+    """Resolve the epilogue datapath descriptor from the tile config.
 
     Every field is a Python constant resolved here, so each caller just reads the
     field it needs. ``num_epi_warps`` is the structural epilogue-warp count (the
     kernel uses warps 0-3).
     """
+    subtile_n = 32
+    is_cfgC = m_per_cta == 64 and use_2cta_instrs
+    warp_m_count = 2 if is_cfgC else num_epi_warps
+    warp_n_count = num_epi_warps // warp_m_count
     if m_per_cta == 64 and not use_2cta_instrs:
-        subtile_n = 64 if c_dtype.width <= 16 and cta_tile_n % 64 == 0 else 32
         return _EpiDatapath(
             subtile_n=subtile_n,
             c_tile_rows=m_per_cta,
             ldtm_shape="16x32bx2",
             ldtm_repx=subtile_n // 2,
             ldtm_offset=subtile_n // 2,
-            warp_m_count=num_epi_warps,
-            warp_n_count=1,
+            warp_m_count=warp_m_count,
+            warp_n_count=warp_n_count,
         )
-    is_cfgC = m_per_cta == 64 and use_2cta_instrs
     return _EpiDatapath(
-        subtile_n=32,
+        subtile_n=subtile_n,
         c_tile_rows=32 * num_epi_warps,
         ldtm_shape="32x32b",
-        ldtm_repx=32,
+        ldtm_repx=subtile_n,
         ldtm_offset=None,
-        warp_m_count=2 if is_cfgC else num_epi_warps,
-        warp_n_count=2 if is_cfgC else 1,
+        warp_m_count=warp_m_count,
+        warp_n_count=warp_n_count,
     )
 
 
@@ -260,14 +259,6 @@ class MNMajorOperandLayout:
         return (_MMA_INST_K_BYTES * _BITS_PER_BYTE // self.bits) * self.tma_box_bytes
 
 
-def _select_wide_epi_datapath(config: ConvTileConfig, output_dtype: Type[Numeric]) -> _EpiDatapath:
-    """Upgrade the swizzled epilogue to 64-column subtiles when dtype and TILE_N allow."""
-    epi_datapath = _select_epi_datapath(config.cta_tile_m, config.cta_tile_n, config.use_2cta_instrs, output_dtype)
-    if not epi_datapath.use_half_row_split and output_dtype.width <= 16 and config.cta_tile_n % (epi_datapath.warp_n_count * _WIDE_SUBTILE_N) == 0:
-        return replace(epi_datapath, subtile_n=_WIDE_SUBTILE_N, ldtm_repx=_WIDE_SUBTILE_N)
-    return epi_datapath
-
-
 def _check_tile_config(
     config: ConvTileConfig,
     output_dtype: Type[Numeric],
@@ -282,7 +273,7 @@ def _check_tile_config(
         else:
             allowed = ", ".join(f"{v}-" for v in valid_k_bytes[:-1]) + f", or {valid_k_bytes[-1]}-byte"
         raise ValueError(f"{op_name} requires {allowed} reduction stages")
-    epi_datapath = _select_wide_epi_datapath(config, output_dtype)
+    epi_datapath = _select_epi_datapath(config.cta_tile_m, config.use_2cta_instrs)
     n_band_width = epi_datapath.warp_n_count * epi_datapath.subtile_n
     if config.cta_tile_n % n_band_width:
         raise ValueError(f"{op_name}: TILE_N must be divisible by {n_band_width} for this epilogue datapath")

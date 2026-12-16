@@ -455,10 +455,10 @@ def test_frost_wgrad_binding_rejection(monkeypatch, role, field):
 @pytest.mark.host_only(100)
 def test_frost_wgrad_release_rendering(tmp_path):
     ptx = dump_compiled_ptx(tmp_path, "cudnn.conv.frost.templates.sm100_conv_wgrad")
-    assert_release_dependence(ptx, sites=1, words=64)
+    assert_release_dependence(ptx, sites=1, words=32)
     assert "setmaxnreg.dec.sync.aligned.u32" in ptx
     assert "setmaxnreg.inc.sync.aligned.u32" in ptx
-    assert "tcgen05.ld.sync.aligned.32x32b.x64.b32" in ptx
+    assert "tcgen05.ld.sync.aligned.32x32b.x32.b32" in ptx
     # Epilogue barrier 2 is used only once (at kernel exit before TMEM dealloc), never inside the subtile loop.
     assert ptx.count("barrier.sync \t2, 128;") == 1
 
@@ -677,19 +677,17 @@ def test_frost_wgrad_operand_descriptor_swizzles():
             assert layout.stage_bytes >= channels * 128
             assert layout.stride_bytes == (512 if bits == 32 else 8 * layout.tma_box_bytes)
 
-    from cudnn.conv.frost.templates.sm100_conv_wgrad import _WgradKernel, _select_wgrad_epi_datapath
+    from cudnn.conv.frost.templates.sm100_common import _select_epi_datapath
+    from cudnn.conv.frost.templates.sm100_conv_wgrad import _WgradKernel
     from cudnn.conv.frost.tile_config import ConvTileConfig
     import cutlass
 
-    assert _select_wgrad_epi_datapath(ConvTileConfig(128, 256, 128, 2), cutlass.BFloat16).subtile_n == 64
-    assert _select_wgrad_epi_datapath(ConvTileConfig(128, 256, 128, 2), cutlass.Float32).subtile_n == 32
-    assert _select_wgrad_epi_datapath(ConvTileConfig(128, 96, 128, 1), cutlass.BFloat16).subtile_n == 32
-    cfgb_bf16 = _select_wgrad_epi_datapath(ConvTileConfig(64, 256, 128, 1), cutlass.BFloat16)
-    assert (cfgb_bf16.subtile_n, cfgb_bf16.ldtm_shape, cfgb_bf16.ldtm_repx, cfgb_bf16.ldtm_offset) == (64, "16x32bx2", 32, 32)
-    cfgb_fp32 = _select_wgrad_epi_datapath(ConvTileConfig(64, 256, 128, 1), cutlass.Float32)
-    assert (cfgb_fp32.subtile_n, cfgb_fp32.ldtm_shape, cfgb_fp32.ldtm_repx, cfgb_fp32.ldtm_offset) == (32, "16x32bx2", 16, 16)
-    cfgb_fp8_n32 = _select_wgrad_epi_datapath(ConvTileConfig(64, 32, 128, 1), cutlass.Float8E4M3FN)
-    assert (cfgb_fp8_n32.subtile_n, cfgb_fp8_n32.ldtm_shape, cfgb_fp8_n32.ldtm_repx, cfgb_fp8_n32.ldtm_offset) == (32, "16x32bx2", 16, 16)
+    cfga = _select_epi_datapath(128, True)
+    assert (cfga.subtile_n, cfga.ldtm_shape, cfga.ldtm_repx, cfga.ldtm_offset, cfga.warp_m_count, cfga.warp_n_count) == (32, "32x32b", 32, None, 4, 1)
+    cfgc = _select_epi_datapath(64, True)
+    assert (cfgc.subtile_n, cfgc.ldtm_shape, cfgc.ldtm_repx, cfgc.ldtm_offset, cfgc.warp_m_count, cfgc.warp_n_count) == (32, "32x32b", 32, None, 2, 2)
+    cfgb = _select_epi_datapath(64, False)
+    assert (cfgb.subtile_n, cfgb.ldtm_shape, cfgb.ldtm_repx, cfgb.ldtm_offset, cfgb.warp_m_count, cfgb.warp_n_count) == (32, "16x32bx2", 16, 16, 4, 1)
     smem_cap = 227 * 1024
     assert _WgradKernel(ConvTileConfig(128, 128, 128, 1), cutlass.BFloat16, cutlass.BFloat16, "identity", (), smem_cap).ab_stages == 6
     assert _WgradKernel(ConvTileConfig(128, 256, 128, 2), cutlass.BFloat16, cutlass.BFloat16, "identity", (), smem_cap).ab_stages == 6

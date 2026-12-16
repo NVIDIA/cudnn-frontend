@@ -405,10 +405,10 @@ def test_frost_dgrad_binding_rejection(monkeypatch, role, field):
 @pytest.mark.host_only(100)
 def test_frost_dgrad_release_rendering(tmp_path):
     ptx = dump_compiled_ptx(tmp_path, "cudnn.conv.frost.templates.sm100_conv_dgrad")
-    assert_release_dependence(ptx, sites=1, words=64)
+    assert_release_dependence(ptx, sites=1, words=32)
     assert "setmaxnreg.dec.sync.aligned.u32" in ptx
     assert "setmaxnreg.inc.sync.aligned.u32" in ptx
-    assert "tcgen05.ld.sync.aligned.32x32b.x64.b32" in ptx
+    assert "tcgen05.ld.sync.aligned.32x32b.x32.b32" in ptx
     # Epilogue barrier 2 is used only once (at kernel exit before TMEM dealloc), never inside the subtile loop.
     assert ptx.count("barrier.sync \t2, 128;") == 1
 
@@ -697,12 +697,12 @@ def test_frost_dgrad_backward_epilogues(monkeypatch, epilogue):
 @pytest.mark.parametrize(
     "m,n,group,out_dtype",
     [
-        (128, 128, 1, torch.bfloat16),  # swizzled 32x32b (subtile_n=64)
+        (128, 128, 1, torch.bfloat16),  # swizzled 32x32b (subtile_n=32)
         (128, 96, 1, torch.float32),  # swizzled 32x32b (subtile_n=32)
         (64, 128, 2, torch.bfloat16),  # cfgC (2, 2) warp split
-        (64, 64, 1, torch.bfloat16),  # cfgB 16x32bx2 (subtile_n=64)
+        (64, 64, 1, torch.bfloat16),  # cfgB 16x32bx2 (subtile_n=32)
         (64, 64, 1, torch.float32),  # cfgB 16x32bx2 (subtile_n=32)
-        (64, 64, 1, torch.float8_e4m3fn),  # cfgB 16x32bx2 (subtile_n=64)
+        (64, 64, 1, torch.float8_e4m3fn),  # cfgB 16x32bx2 (subtile_n=32)
     ],
 )
 @pytest.mark.parametrize("aux_dtype", DTYPES, ids=lambda dt: "aux-" + str(dt).removeprefix("torch."))

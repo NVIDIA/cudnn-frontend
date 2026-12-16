@@ -99,7 +99,7 @@ from .sm100_common import (
     _c_smem_swizzle,
     _mma_kind_for_dtype,
     _select_ab_stages,
-    _select_wide_epi_datapath as _select_wgrad_epi_datapath,
+    _select_epi_datapath,
     _to_tensor_map_swizzle,
 )
 from .sm100_conv_wgrad import check_config
@@ -551,7 +551,7 @@ class _SplitKWgradKernel:
         )
         # Kernel 1 always stages and TMA-stores FP32 partials; Kernel 2 applies
         # the unary epilogue and converts to c_dtype.
-        self.epi_datapath = _select_wgrad_epi_datapath(config, cutlass.Float32)
+        self.epi_datapath = _select_epi_datapath(config.cta_tile_m, config.use_2cta_instrs)
         self.ab_stages = _select_ab_stages(
             self.a_layout,
             self.b_layout,
@@ -708,7 +708,7 @@ def compile(
         ab_dtype.width,
         minimum_tma_box_bytes=_MAX_SWIZZLE_BYTES,
     )
-    epi_datapath = _select_wgrad_epi_datapath(config, cutlass.Float32)
+    epi_datapath = _select_epi_datapath(config.cta_tile_m, config.use_2cta_instrs)
     ab_stages = _select_ab_stages(a_layout, b_layout, epi_datapath, cutlass.Float32, smem_capacity_bytes, stages)
     return _compile_cached(device, target, ab_dtype, c_dtype, config, epilogue, epilogue_attrs, smem_capacity_bytes, ab_stages, split_k_slices)
 
