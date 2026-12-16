@@ -457,6 +457,7 @@ class GdpBlockFused:
 
         self.device = resolve_device(device)
         self._is_neg = torch.Tensor.is_neg
+        self._bump = torch.autograd.graph.increment_version
         self.device_index: int = self.device.index if self.device.type == "cuda" else -1
         self.heads: int = validate_heads(heads)
         self.batch_invariant = True
@@ -558,7 +559,13 @@ class GdpBlockFused:
                 check_support(self.heads, *operands, device=self.device)
                 raise NotImplementedError(f"{NAME} serves CUDA tensors only; the entry was built for {self.device}")
             with device_context(self.device_index):
-                return block_call(*operands, self.heads, self.device_index)
+                block_call(*operands, self.heads, self.device_index)
+            written = (out, state, open_chunk, conv_state)
+            try:  # a graph that saved a written buffer's earlier bytes sees the write, on replayed calls too
+                self._bump(written)
+            except RuntimeError:  # an inference tensor has no version
+                self._bump([t for t in written if not t.is_inference()])
+            return out
         import torch
 
         if out is None:

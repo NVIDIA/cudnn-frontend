@@ -612,6 +612,67 @@ def test_a_strongly_negative_gate_input_keeps_its_decay():
         assert torch.allclose(buffers["gate"], want, rtol=2e-2, atol=1e-6), (a_log, shifted, buffers["gate"][0], want[0])
 
 
+def test_the_gate_keeps_the_source_rounding_above_the_cancelled_tail():
+    """Both sides of the transition: where ``1 + e^x`` is still above one in fp32 the gate is that of ``log(1 + e^x)``
+    in fp32 (the rounding of the implementation this block's bytes follow, far from ``log1p`` there), and just below
+    it is that of ``e^x``."""
+    device = served_device()
+    model = Model(6, 1, device)
+    from cudnn.linear_attention.frost.kernel import gdp_block_f16 as kernels
+
+    for shifted, tail in ((-16.0, False), (-16.625, False), (-16.75, True), (-17.0, True)):
+        model.weights[1] = torch.full((6,), -shifted, device=device)
+        x = model.rows(4, 2)
+        x[:, -6:] = shifted - float(model.weights[2][0])
+        buffers, compiled, stream = stage_buffers(model, x, [4], [0], [0])
+        kernels.run_pre(compiled, buffers, heads=6, stream=stream)
+        xa = x[:, -6:].float() + model.weights[2]
+        grown = xa.exp()
+        assert bool(((1 + grown) == 1).all()) == tail, shifted
+        want = (-model.weights[1].exp() * (grown if tail else (1 + grown).log())).exp()
+        assert torch.allclose(buffers["gate"], want, rtol=1e-3, atol=1e-6), (shifted, buffers["gate"][0], want[0])
+        by_log1p = (-model.weights[1].exp() * torch.log1p(grown)).exp()
+        assert tail == torch.allclose(buffers["gate"], by_log1p, rtol=2e-2), shifted
+
+
+@pytest.mark.parametrize("warm", (False, True))
+def test_a_slot_call_tells_a_graph_that_saved_its_buffers(warm):
+    """``out`` and the slot buffers do not require grad, yet a graph may have saved them: a slot call bumps their
+    versions, on a replayed call as on the first, so the backward of such a graph raises instead of reading new bytes."""
+    device = served_device()
+    model = Model(6, 1, device)
+    x = model.rows(30, 8)
+    if warm:
+        for _ in range(20):
+            model.call(x, [30], [0], [0])
+    out = torch.ones(30, 6 * V, dtype=torch.bfloat16, device=device)
+    model.state.fill_(1.0)
+    model.conv_state.fill_(1.0)
+    scale = torch.ones((), device=device, requires_grad=True)
+    graphs = dict(out=(out * scale.to(torch.bfloat16)).sum(), state=(model.state * scale).sum(), conv_state=(model.conv_state * scale.to(torch.bfloat16)).sum())
+    before = model.open_chunk._version
+    model.block(
+        x, torch.tensor([0, 30], dtype=torch.int32, device=device), *model.weights,
+        state=model.state, open_chunk=model.open_chunk, conv_state=model.conv_state,
+        state_indices=torch.zeros(1, dtype=torch.int32, device=device), positions=torch.zeros(1, dtype=torch.int64, device=device), out=out,
+    )  # fmt: skip
+    assert model.open_chunk._version > before
+    for name, graph in graphs.items():
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            graph.backward()
+    with torch.inference_mode():
+        made = [t.clone() for t in (model.state, model.open_chunk, model.conv_state, out)]
+        want = out.clone()
+    for context in (torch.inference_mode(), torch.no_grad()):
+        with context:
+            got = model.block(
+                x, torch.tensor([0, 30], dtype=torch.int32, device=device), *model.weights,
+                state=made[0], open_chunk=made[1], conv_state=made[2],
+                state_indices=torch.zeros(1, dtype=torch.int32, device=device), positions=torch.zeros(1, dtype=torch.int64, device=device), out=made[3],
+            )  # fmt: skip
+            assert bits_equal(got, want)
+
+
 def test_a_warmed_call_declines_a_lazy_negative_view():
     device = served_device()
     model = Model(6, 1, device)

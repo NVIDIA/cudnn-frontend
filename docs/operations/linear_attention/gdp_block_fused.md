@@ -100,6 +100,8 @@ The recurrence's guards apply to the block's output. A position that does not ma
 
 `cu_seqlens` is read on the device, so the host does not check it. The block's first kernel does: when the offsets do not partition the call's rows (they must start at 0, be sorted and end at the row count), the call is refused on the device. Every row of `out` is NaN, no sequence consumes a row and nothing is read or written outside the operands. A slot named at its own position keeps every byte, so its sequence can go on with a later call. The positions of the call are still applied as for a call of empty sequences: a sequence at position 0 restarts its slot, and a wrong position or a slot named twice leaves that slot refused until a call at position 0.
 
+A call bumps the autograd version of `out`, `state`, `open_chunk` and `conv_state` (inference tensors have none), on a replayed call too, so the backward of a graph that saved one of them before the call raises instead of reading the new bytes.
+
 No slot is written before the host checks of the block and of the recurrence's slot operands pass, so a call that one of these checks refuses leaves `state`, `open_chunk` and `conv_state` as they were.
 
 ## How a call runs
