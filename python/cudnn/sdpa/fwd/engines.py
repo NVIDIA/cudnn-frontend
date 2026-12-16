@@ -1677,6 +1677,10 @@ def launch_grid_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts",
             return f"the swap-AB placement launches batch={facts.b} on gridDim.y and {split} KV chunks on gridDim.z, past the CUDA limit of {_GRID_YZ_MAX}"
         if split > 1 and max(heads, facts.b) > _GRID_YZ_MAX:
             return f"the ordered fixup launches heads={heads} and batch={facts.b} on gridDim.y/z, past the CUDA limit of {_GRID_YZ_MAX}"
+        # The persistent walk counts its items, dead (m, l) slots and Stats planes in Int32. Each head group holds a live
+        # (head, token) row and at most 64 box rows, so this product bounds all three.
+        if knobs.kv_chunk_split == 2 and heads * max(facts.s_q, 1) * split * max(64, 2 * facts.b) >= 2**31:
+            return f"the persistent walk indexes heads={heads} x S_q={facts.s_q} x {split} KV chunks x batch={facts.b} past the 32-bit range"
         return None
     if max(batch, heads) <= _GRID_YZ_MAX:
         return None

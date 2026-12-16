@@ -589,6 +589,30 @@ def test_bi_sm107_cluster_fold_leads_within_its_grid_budget(d, batch, s_kv):
         assert not first.cluster_reduce, plans[:2]
 
 
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 7)])
+def test_bi_swap_persistent_walk_stays_in_32_bit_indexes(device_cc):
+    """The persistent walk's dead-slot loop multiplies head groups x dead chunks x box rows in Int32: at 1024 query heads
+    and a 262145-chunk capacity neither packing offers it, while a realistic long-KV decode still does."""
+    from cudnn import data_type
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    walk = "sdpa_fwd_sm100_bi_swap" if device_cc != (10, 7) else "sdpa_fwd_sm107_bi_swap"
+    caps = next(s.capabilities for s in ENGINE_SPECS if s.name == walk)
+    huge = dict(b=1, h_q=1024, h_kv=64, d_qk=64, d_v=64, device_cc=device_cc, page_size=128, s_kv=262145 * 512)
+    persistent = [k for name, k in _bi_plans(**huge) if name == walk and k.kv_chunk_split == 2]
+    assert not persistent, persistent
+    facts = dict(s_q=1, s_kv=262145 * 512, b=1, h_q=1024, h_kv=64, d_qk=64, d_v=64, dtype=data_type.BFLOAT16, causal=True, bottom_right=True)
+    facts.update(has_paged_kv=True, page_size=128, padded=True, wants_stats=True, batch_invariant=True, device_sm_count=B200_SMS, device_cc=device_cc)
+    for pack in (0, 1):
+        knobs = SdpaFwdKnobs(sched_policy=0, tile_m=16, tile_n=128, cga=1, pack_gqa=pack, split_kv=262145, kv_chunk_split=2)
+        assert "32-bit" in (mismatch(caps, ga.SdpaGraphFacts(**facts), knobs) or ""), pack
+    realistic = dict(b=64, h_q=64, h_kv=8, d_qk=128, d_v=128, device_cc=device_cc, page_size=64, s_kv=128 * 1024)
+    facts.update(b=64, h_q=64, h_kv=8, d_qk=128, d_v=128, s_kv=128 * 1024, page_size=64)
+    knobs = SdpaFwdKnobs(sched_policy=0, tile_m=16, tile_n=128, cga=1, pack_gqa=1, split_kv=256, kv_chunk_split=2)
+    assert "32-bit" not in (mismatch(caps, ga.SdpaGraphFacts(**facts), knobs) or ""), realistic
+
+
 @pytest.mark.parametrize("group", [4, 6, 8])
 @pytest.mark.parametrize("batch", [1, 4, 16, 100])
 def test_bi_swap_split_leads_by_its_own_unit_count(group, batch):
