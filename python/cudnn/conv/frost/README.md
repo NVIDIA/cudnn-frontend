@@ -7,6 +7,13 @@
 adds plain 2D depthwise convolution in slot 1 of the same engine family.
 Enable available engines with `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1`.
 
+Dense convolution needs 16-byte channel rows: C must be a multiple of 8 for
+FP16/BF16 input, 4 for FP32 and 16 for FP8, and K likewise for the output
+dtype. C need not fill the 128-byte mainloop
+channel tile. TMA zero-fills the rest of a partial final tile, and such graphs
+compile a separate channel-tail artifact. BF16 C96 with K96 or K192 stays
+limited to its qualified causal geometry.
+
 ## Depthwise support
 
 `conv_depthwise` uses FP32 accumulation with FP16 or BF16 input, weight and
@@ -93,8 +100,8 @@ the engine's `selector` attribute; add its append-only manifest slot when a real
 kernel is ready. `fprop_heuristics.propose` transports offered configurations and
 one cuDNN marker. Depthwise placement follows the measured size rules above.
 A fitted configuration alone does not qualify a shape to lead cuDNN. Dense ranking builds on
-upstream's hook, keeping its BF16 C96 backend-first rule unchanged
-and its ordinary dense preference.
+upstream's hook. Channel tails, including BF16 C96, stay behind cuDNN;
+channel counts that fill whole mainloop tiles keep the ordinary dense preference.
 FE owns mode assembly, filtering and deduplication across modes.
 
 Configuration records are immutable and use the existing public

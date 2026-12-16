@@ -19,7 +19,9 @@ pytestmark = pytest.mark.L0
 def test_legacy_default_stays_ahead_of_cudnn_even_when_2d_declines():
     from cudnn.conv.frost.fprop_heuristics import propose
 
-    facts = SimpleNamespace(image=SimpleNamespace(dim=(1, 64, 2, 7, 9)), output=None)
+    # Dense placement depends on whether C fills whole mainloop tiles, which
+    # depends on the input dtype; BF16 C64 is one whole tile.
+    facts = SimpleNamespace(image=SimpleNamespace(dim=(1, 64, 2, 7, 9), data_type=cudnn.data_type.BFLOAT16), output=None)
     for kind in ("A", "FALLBACK"):
         assert propose(kind, facts, {"frost_conv_fprop": FROST_CONV_FPROP_ID_BASE}) == [PlanConfig(FROST_CONV_FPROP_ID_BASE)]
     assert propose("A", facts, {}) == []
