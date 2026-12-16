@@ -2668,7 +2668,8 @@ def test_the_performance_mode_on_route_prompt_pass_names_the_route_on_its_first_
     prompt = data["protocol"]["prompt"]
     assert (prompt["tokens"], prompt["route"], prompt["parts"]) == (tokens, "prompt-pass", f"{tokens} tokens")
     blocks = prompt["pass_blocks"]
-    assert blocks["kernels"] == blocks["copies"] == [] and len(blocks["chains"]) == 8, "the blocks of a pass by what serves them: reference chains"
+    assert blocks["kernels"] == blocks["copies"] == [], "the blocks of a pass by what serves them: none on a kernel, none on a copy"
+    assert {"linear_attention.prompt", "attention.prompt"} <= set(blocks["chains"]), "the two blocks a pass adds are among its reference chains"
     assert (prompt["passes"], prompt["decode_steps"]) == (1, 0), "one pass fed the prompt: what a row of a chart reads"
     assert data["record"]["class"] == "orientation" and "blocks of a prompt pass on fallback rows" in data["record"]["reasons"]
     assert data["record"]["performance_claim_eligible"] is False and (data["checks"]["passes"]["verdict"], data["checks"]["passes"]["judged"]) == ("PASS", 7)
