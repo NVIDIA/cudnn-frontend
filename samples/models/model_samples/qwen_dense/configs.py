@@ -850,11 +850,12 @@ DRAFTER_PROVIDERS = {
     ],
 }
 
-#: the rows of a prompt pass at most (sequences x tokens per sequence): the largest row count at which every row-wise block
-#: of a pass is one call.  With the page of the attention cache it gives the chunks a prompt is fed in: whole pages of
-#: ``ATTENTION_PAGE`` positions, ``ATTENTION_PAGE * (PASS_ROWS // (ATTENTION_PAGE * sequences))`` tokens per sequence at
-#: most -- 1,024 at one sequence, 256 at four, 64 at sixteen, and no pass above sixteen
-PASS_ROWS = 1024
+#: the rows of a prompt pass at most (sequences x tokens per sequence): the largest pass the reference chains of a pass are
+#: held at -- a prompt of 8,192 tokens of one sequence is ONE pass.  With the page of the attention cache it gives the chunks
+#: a prompt is fed in: whole pages of ``ATTENTION_PAGE`` positions, ``ATTENTION_PAGE * (PASS_ROWS // (ATTENTION_PAGE *
+#: sequences))`` tokens per sequence at most -- 8,192 at one sequence, 2,048 at four, 512 at sixteen, 64 at 128, and no pass
+#: above 128 sequences.  A session may feed in smaller passes (``Session(pass_rows=)``), never in larger ones
+PASS_ROWS = 8192
 PASS_RANGE = (("any",), (1, None), (1, None))  # the classes, sequences and tokens of a row of a pass; its rows are a range of their own
 
 

@@ -476,6 +476,7 @@ class Session:
         drafter=None,
         max_model_len: Optional[int] = None,
         capture: bool = False,
+        pass_rows: Optional[int] = None,
     ):
         """``capacity`` is the number of positions (prompt + new tokens) a sequence may reach.  ``checkpoint`` defaults to the
         model's seeded weights.  ``share`` reuses another session's loaded weights (the reference session of the tie-out).
@@ -508,6 +509,10 @@ class Session:
         cannot be, or whose recording the installation declines, launches every step from Python as a session without
         the flag does, and says why (``python_reason``).  Under replay the tensor ``prefill`` and ``step`` return is
         the session's ids buffer: the next step reads the ids it is fed from it and writes the next ids into it.
+        ``pass_rows``, on route ``prompt-pass`` alone: the rows of a pass at most for this session, a whole number from one
+        page of the attention cache to the family's (which it is where the word is left out).  A smaller number feeds
+        the prompt in smaller passes by the same rule -- for a GPU that does not hold the working memory of a full
+        pass, and for a check that holds a pass of one size against passes of another (``tie_out.pass_size_checks``).
 
         On a session with a drafter ``capture`` records two launch sequences: the verify step, replayed once per step of
         ``speculate`` behind the drafter's passes -- which are launched from Python, block call by block call --, and the
@@ -524,6 +529,10 @@ class Session:
             )
         if prefill not in PREFILL_ROUTES:
             raise ValueError(f"prefill route must be one of {PREFILL_ROUTES}; got {prefill!r}")
+        if pass_rows is not None and prefill != PROMPT_PASS:
+            raise ValueError(
+                f"pass_rows is the rows of a prompt pass at most: it comes with route {PROMPT_PASS}; got pass_rows={pass_rows!r} on route {prefill}"
+            )
         if sequences < 1:
             raise ValueError(f"a session needs at least one sequence; got {sequences}")
         if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 1:
@@ -582,14 +591,16 @@ class Session:
                     f"route {PROMPT_PASS} feeds the prompt of a session of decode steps; a session of {tokens} tokens per sequence feeds no prompt "
                     "(its steps are verify steps)"
                 )
-            passes = model.pass_model()
+            passes = model.pass_model(pass_rows)
             if not passes.chunk(int(sequences)):
+                most = passes.max_rows // passes.page  # sequences: each gets a page of a pass at least
                 raise ValueError(
                     f"route {PROMPT_PASS} feeds a prompt in whole pages of {passes.page} positions, at {passes.max_rows:,} rows a pass at most: it serves "
-                    f"1 to {passes.max_rows // passes.page} sequences; got sequences={sequences} (route decode-step feeds any number)"
+                    f"{'1 sequence' if most == 1 else f'1 to {most} sequences'}; got sequences={sequences} (route decode-step feeds any number)"
                 )
         self.model, self.text, self.sequences, self.stack, self.prefill_route = model, text, int(sequences), stack, prefill
         self.pass_model = passes
+        self.pass_rows = passes.max_rows if passes is not None else 0  # of a pass of this session at most: the family's, or what it was built with
         self.pass_chunk = passes.chunk(self.sequences) if passes is not None else 0  # the tokens per sequence of a full chunk
         self.pass_plans: dict = {}  # tokens per sequence of a chunk -> the plan of a pass of that size, for every size met
         self.tokens = tokens  # per sequence, of a step of this session's plan
@@ -758,15 +769,28 @@ class Session:
         return -(-self.max_model_len // self.pass_chunk) + 1
 
     def _pass_bytes(self, references: int = 1) -> int:
-        """What feeding its prompt in passes adds to the need of a run, in bytes; 0 on route ``decode-step``.  The family's
-        arithmetic: the record of the prompt's parts (``prompt_record_rows`` rows) -- the session's own, and for its
-        checks their copy of it and that of every reference stack they replay; a session of the reference stack runs
-        no checks -- and the working memory of one full pass on reference chains.  The bf16 copies those chains read
-        are counted with the weights: the plan of a pass is one of the session's plans (``_plans``)."""
+        """What feeding its prompt in passes adds to the need of a run of this session alone, in bytes; 0 on route
+        ``decode-step``.  The family's arithmetic: the record of the prompt's parts (``_pass_record_bytes``) and the
+        working memory of one pass on reference chains (``_pass_work_bytes``).  The bf16 copies those chains read are
+        counted with the weights: the plan of a pass is one of the session's plans (``_plans``)."""
+        return self._pass_record_bytes(references) + self._pass_work_bytes()
+
+    def _pass_record_bytes(self, references: int = 1) -> int:
+        """The record of the prompt's parts (``prompt_record_rows`` rows), in bytes; 0 on route ``decode-step``: the session's own,
+        and for its checks their copy of it and that of every reference stack they replay; a session of the reference
+        stack runs no checks."""
         if self.pass_model is None:
             return 0
         records = 1 if self.stack == REFERENCE else 2 + references
-        return records * self.model.prompt_record_bytes(self.sequences, self.prompt_record_rows()) + self.model.pass_bytes(self.sequences, self.pass_chunk)
+        return records * self.model.prompt_record_bytes(self.sequences, self.prompt_record_rows())
+
+    def _pass_work_bytes(self) -> int:
+        """The working memory of the largest pass this session can feed, on reference chains, in bytes; 0 on route
+        ``decode-step``: a full chunk, or as many tokens per sequence as the session has positions where those are
+        fewer.  A pass frees it when it returns, so the sessions of a run, which feed one after the other, share one."""
+        if self.pass_model is None:
+            return 0
+        return self.model.pass_bytes(self.sequences, min(self.pass_chunk, self.capacity))
 
     def _resolve(self, tokens: int, model=None, overrides: Optional[dict] = None, stack: Optional[str] = None, **more) -> blocks.Plan:
         """A plan of ``model`` (default: the session's model, with the session's overrides) at ``tokens`` tokens per sequence,
@@ -1049,7 +1073,9 @@ class Session:
             need += sum(session.model.state_bytes(session.sequences, session.capacity, **session._per_token(), **session._paged()) for session in later)
             need += sum(session._drafter_bytes() for session in (self, *later))
             need += sum(session._recorded_bytes() for session in (self, *later))  # what a recorded step keeps in a pool of its own
-            need += sum(session._pass_bytes(references) for session in (self, *later))  # ... and a prompt fed in passes: its record, one pass
+            # ... and a prompt fed in passes: the record of every session, and ONE pass -- the largest any of them can feed
+            need += sum(session._pass_record_bytes(references) for session in (self, *later))
+            need += max(session._pass_work_bytes() for session in (self, *later))
             # one state per session: a session that feeds its prompt through decode steps runs them on the state of its verify
             # steps, so it is counted once.  Nothing is added for its second plan either: what a first launch of the fused step
             # reserves outside the pool is reserved once in a process, and the sentence carries it once (``Plan.memory``)

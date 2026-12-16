@@ -322,9 +322,10 @@ does not hold is printed as not known and ignored, so a new name for one of them
       resolved with the session's, printed under the step's table and counted in the memory sentence. A block of a
       pass that no kernel serves is a reference chain and its row says `fallback: reference chain`: a kernel row
       comes with its band, its twin and its line in the checks, never as a silent replacement.
-    - The parts of a prompt are a rule (`loop.prompt_chunks`): whole pages of the attention cache, at most 1,024 rows
-      a pass, a part of one token a decode step. What the rule does not serve is refused by name where the session
-      is built, never fed by another route without a line.
+    - The parts of a prompt are a rule (`loop.prompt_chunks`): whole pages of the attention cache, at most 8,192 rows
+      a pass (`configs.PASS_ROWS`, the one number; fewer for a session built with `pass_rows`), a part of one token a
+      decode step. What the rule does not serve is refused by name where the session is built, never fed by another
+      route without a line.
     - A pass writes what its decode steps write -- states and histories in the slots of the sequences, the cache
       rows of its positions, the position, the final-norm row of the last token and the chosen ids -- and leaves the
       cursor of a recorded step alone (rule 20).
@@ -333,11 +334,22 @@ does not hold is printed as not known and ignored, so a new name for one of them
       a reader of `record` that assumes it starts at position 0 refuses such a session by name
       (`tie_out.Stream.of`, `perf.run`). The run's own checks feed both sides by the route, so they hold no pass
       against decode steps and say so under `tokens`: `tie_out.prompt_checks` does.
+    - A pass is held to the decode steps of its tokens up to 1,024 rows, and a larger pass to passes of that size
+      (`tie_out.pass_size_checks`), byte for byte where both sides ran reference chains alone. A change that raises
+      the rows of a pass, or adds a buffer or an index sized by them, keeps both forms at level L0: on the host the
+      one direct cell of the largest pass against its decode steps -- the only cell that sees an error both sizes
+      share above 1,024 rows -- and the comparison of two sizes at four sequences; on a GPU the comparison of two
+      sizes at one sequence. A block of a pass on a kernel turns the byte lines of both forms to `REPORTED` until
+      its band is on its own line and the ids behind the prompt are gated on a line apart from their logits --
+      never a wider tolerance.
     - Detector: `test/python/misc/test_model_samples_prompt.py` holds a pass against decode steps byte for byte on
-      the reference stack -- around a page border, at the largest pass, in several parts and in two calls, on both
+      the reference stack -- around a page border, at a pass of 1,024 rows, in several parts and in two calls, on both
       cache layouts -- and one wrong loop per line of `tie_out.prompt_checks`; the GPU test holds the same lines on
       the device, a pass of the sample's stack against decode steps of the reference stack byte for byte, and the
-      checks of a run on the sample's stack.
+      checks of a run on the sample's stack. `test/python/misc/test_model_samples_prompt_rows.py` holds the largest
+      pass -- against its decode steps, against eight passes of 1,024 rows, a defect above a size per line, and every
+      refusal beyond 8,192 rows --, and its GPU test (`test_model_sample_qwen_dense_prompt_rows.py`) the same pass on
+      the device.
 
 ## Checks, tests and kernels: lessons
 
@@ -427,6 +439,17 @@ Each item below once let a wrong provider or a wrong text pass every test; the h
 - Hold "one copy at a time" with weak references in a host test; the GPU cell holds PyTorch's peak below the memory
   sentence. Measure the memory sentence against a run whenever what a stack holds changes; on reduced models it is an
   estimate in both directions; do not fit a term to one run. Say GiB where the divisor is 2^30.
+- The memory sentence reads what is free once, when the run is planned. Runs planned side by side on one GPU -- the
+  workers of one test run -- read the same free memory and are all let through; the one that allocates last runs out
+  of memory behind its plan, where nothing skips. Seen on a GPU of 16 GiB shared by four workers: three cells let
+  through within seconds asked for 9.3, 11.1 and 5.0 GiB. A GPU test whose sentence leaves no room for a second cell
+  on the smallest GPU of the tests takes the GPU alone (`gpu_exclusive`, the cells of the largest prompt pass).
+- A test that runs the program in its own process frees the run before it goes on (`_in_this_process` of the GPU
+  test, with a host case). The sessions of a run sit in reference cycles: behind `main()` their weights and states
+  stay allocated until the collector next runs -- 1.7 GiB behind a plain run and 3.0 GiB behind one with draft tokens
+  on the stack `reference` at two layers -- and a teardown that releases PyTorch's cache does not reach them. A run
+  that raised is held a second time, in the frames of the traceback pytest keeps. Later cells are planned against
+  what is left.
 - An option for one caller is refused for every other (the copy maker on a checked session).
 - A missing form fails where the plan is: the session's load names block and form before compile or step.
 - State a byte formula for both stored and copy forms (stored formats are not one byte per element). The text of the cost
@@ -878,9 +901,11 @@ A prompt pass feeds a chunk of every sequence at once and is held to the decode 
 - A record that starts behind the prompt changes what every reader of it may assume. Each reader was named and either
   taught the route or made to refuse it: the checks, the traced pass, the replayed steps of the traced pass -- which
   ran from position 0 on a zero state until they were fed the prompt too -- and the token stream of the verify check.
-- An allowance for working memory is arithmetic on the terms that were measured, block by block, not a guess: the
-  widest multiply of a pass on reference chains is the MLP's down, whose whole weight is one chunk in fp64, not the
-  gate / up that has the larger result. The GPU test holds the measured peak of the largest pass against it.
+- An allowance for working memory is arithmetic on the terms that were measured, block by block, not a guess, and a
+  multiply has two moments: in its loop a chunk of its weight in fp64 and that chunk's product, at its last line the
+  sums, their scaled copy and the result. The larger one is counted, and which one that is depends on the rows: for
+  a pass on reference chains the MLP down's weight chunk up to about 1,700 rows, the last line of the gate / up
+  above. The GPU test holds the measured peak of the largest pass against it.
 - A pass on reference chains makes the load keep a bf16 copy of every weight it multiplies on. That is the price of
   the route on a provider stack until its kernel rows land, and the memory sentence counts it.
 
