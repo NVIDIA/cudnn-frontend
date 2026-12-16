@@ -51,6 +51,7 @@ TF32_WIDEN_TMEM_WIDE_MIN_MK = 3 * 2**18
 TF32_WIDEN_TMEM_NARROW_N = 64
 TF32_WIDEN_TMEM_NARROW_K = 4096
 TF32_WIDEN_TMEM_NARROW_MIN_MK = 2**23
+TF32_WIDEN_TMEM_WIDE_TILE_MAX_MN = 2**20
 TF32_WIDEN_KERNEL_NARROW_N = 256
 TF32_WIDEN_KERNEL_NARROW_M = 1024
 TF32_WIDEN_KERNEL_NARROW_MIN_MK = 2**21
@@ -207,7 +208,9 @@ def _tf32_candidates(m, n, k, b_major, chunks, widen):
     """The tf32 records that can run the widen ``widen`` ("" for an FP32 activation or the cast pass)."""
     candidates = [knobs for knobs in knob_product(cta_chunks=chunks > 1, in_fmt="tf32") if can_implement(knobs, m, n, k, b_major, chunks, "tf32")]
     if widen == "tmem":
-        return [c for c in candidates if widen_tmem_ok(c, k, b_major, chunks)]
+        # a 192-wide tile wins only on a one-chunk K or a small grid; elsewhere the cost model ranks it ahead of the faster 128-wide one
+        wide_ok = chunks == 1 or m * n <= TF32_WIDEN_TMEM_WIDE_TILE_MAX_MN
+        return [c for c in candidates if widen_tmem_ok(c, k, b_major, chunks) and (c.tile_n <= 128 or wide_ok)]
     if widen == "kernel":
         return [c for c in candidates if widen_ok(c, k, b_major, chunks)]
     return [c for c in candidates if not c.k_block]

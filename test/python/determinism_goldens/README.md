@@ -1394,7 +1394,8 @@ remains unverified.
 
 A BF16 activation against an FP32 weight can now be widened in tensor memory: converter
 warps read the BF16 tile from a 64-byte-swizzled landing ring, widen it exactly and store it
-with `tcgen05.st`; the MMA reads A from tensor memory (1-CTA and 2-CTA). The widen is exact,
+with `tcgen05.st`; the MMA reads A from tensor memory (1-CTA instruction only, so the converter's
+CTA-scoped arrive and the MMA share a CTA). The widen is exact,
 so every placement (`A_WIDEN` 0 cast pass, 1 shared memory, 2 tensor memory) gives the FP32
 activation's bytes; the schedule picks one by M and N. No existing bits change and no
 goldens were added.
@@ -1417,6 +1418,13 @@ record for this runtime hash. SM107 is unverified.
 ```sh
 CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -q -m L0 -rs gemm/batch_invariant core/test_knob_vocabulary.py
 ```
+
+Update 2026-12-15 PT: the tensor-memory widen runs the 1-CTA instruction only, so its CTA-scoped
+handoff never crosses CTAs. Bits are unchanged (every placement still gives the FP32 activation's
+bytes). On the SM100 DRIVE P2021, cuDNN 9.29, CuTe DSL 4.8.0, `-m "L0 or L1" -k "tf32 or widen or tmem"` over
+`test_matmul_determinism.py`, `test_dispatch.py` and `test_tf32_widen_near_best.py` ran **18 passed**. The
+tensor-memory landing-ring warm stress had 0 wrong in 3,000 warm and 3,000 poisoned launches; its
+unsafe control failed 200 of 200. SM103 and SM107 are unverified for this change.
 
 ### FP32-weight (TF32) batch-invariant matmul (2026-12-10 PT)
 

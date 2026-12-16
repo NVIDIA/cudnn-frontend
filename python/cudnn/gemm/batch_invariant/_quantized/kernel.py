@@ -114,8 +114,8 @@ class BlockGemm:
         self.a_tmem = widen_tmem
         group = 2 if knobs.use_2cta_instrs else 1
         if widen_tmem:
-            # each CTA lands and widens its own 128 rows (the pair's halves of a 256-row tile on the 2-CTA instruction)
-            assert widen_a and knobs.tile_m == 128 * group and knobs.cluster_shape_mn == (group, 1) and knobs.cluster_k == 1, knobs
+            # 1-CTA only: the converter's CTA-scoped arrive must reach an MMA in the same CTA (see widen_tmem_ok)
+            assert widen_a and not knobs.use_2cta_instrs and knobs.tile_m == 128 and knobs.cluster_shape_mn == (1, 1) and knobs.cluster_k == 1, knobs
         self.landing_rows = (a_box_rows or knobs.tile_m // group) if self.widened else 0
         assert not cta_chunks or knobs.cta_chunks, knobs
         self.cta_chunks = cta_chunks
@@ -373,7 +373,7 @@ class BlockGemm:
         ab_producer, ab_consumer = ab_pipeline.make_participants()
         ab_observer = a32_producer = a32_consumer = land_producer = land_consumer = None
         if cutlass.const_expr(self.a_tmem):
-            # this CTA's A rows: TMA -> converter, local barriers (in the 2-CTA pair the shared ring signals the leader only)
+            # this CTA's A rows: TMA -> converter, local barriers
             land_producer, land_consumer = pipeline.PipelineTmaAsync.create(
                 barrier_storage=storage.land_mbar_ptr.data_ptr(),
                 num_stages=st.num_ab_stage,
@@ -390,7 +390,7 @@ class BlockGemm:
             a32_producer, a32_consumer = pipeline.PipelineAsyncUmma.create(
                 barrier_storage=storage.a32_mbar_ptr.data_ptr(),
                 num_stages=st.a_tmem_stages if self.a_tmem else st.num_ab_stage,
-                # both CTAs' converters arrive on the leader's full barrier
+                # every converter thread arrives on the full barrier (1-CTA: widen_ok and widen_tmem_ok exclude the 2-CTA instruction)
                 producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 32 * len(CONVERT_WARPS) * atom_thr_size),
                 consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
                 cta_layout_vmnk=cluster_layout_vmnk,

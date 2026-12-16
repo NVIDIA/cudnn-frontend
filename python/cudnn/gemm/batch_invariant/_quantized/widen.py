@@ -27,9 +27,9 @@ def tcgen05_fence_after_thread_sync(*, loc=None, ip=None):
 
 def acquire_tmem_a(a_consumer):
     """The MMA side of the TMEM A hand-off: wait for the stage, then ``tcgen05.fence::after_thread_sync`` before the
-    ``tcgen05.mma`` that reads it. Each converter thread (in both CTAs of a pair) has completed its ``tcgen05.st``
-    (``tcgen05.wait::st``) and fenced it before its arrive, so the stage is in tensor memory before the phase flips. The
-    arrive is CTA-scoped, as in ``PipelineAsyncUmma``."""
+    ``tcgen05.mma`` that reads it. Each converter thread has completed its ``tcgen05.st`` (``tcgen05.wait::st``) and fenced
+    it before its arrive, so the stage is in tensor memory before the phase flips. The converter and the MMA share a CTA
+    (the TMEM widen runs the 1-CTA instruction only), so the CTA-scoped arrive of ``PipelineAsyncUmma`` is the release."""
     handle = a_consumer.wait_and_advance()
     tcgen05_fence_after_thread_sync()
     return handle
@@ -129,9 +129,8 @@ def widen_loop_tmem(
             cute.copy(tiled_copy, wide, dst)
             cute.arch.fence_view_async_tmem_store()  # the tcgen05.st complete before the MMA is signalled
             tcgen05_fence_before_thread_sync()
-            # CTA-scoped arrive on purpose; do not widen it to cluster scope. It matches CUTLASS's 2-SM mixed-input
-            # transform-into-TMEM path (sm100_mma_warpspecialized_mixed_input.hpp). Cluster-scoped release variants
-            # cost 1.8-3.5x on this loop; a 2-SM stress run with this arrive showed 0 wrong rows.
+            # CTA-scoped is enough only because the MMA runs in this CTA. A 2-CTA TMEM widen would need a cluster-scope
+            # release here (on SM100 a GPU-scope membar per arrive, 1.8-3.5x on this loop); widen_tmem_ok excludes it.
             handle.commit()  # arrives on the leader CTA's barrier
         tile_sched.advance_to_next_work()
         work_tile = tile_sched.get_current_work()
