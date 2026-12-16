@@ -571,12 +571,27 @@ def test_a_port_declared_off_the_kernel_geometry_is_declined_at_build(backward, 
 
 
 @requires_hopper
+@pytest.mark.parametrize("cutile_offers", [False, True], ids=["hopper_only", "cutile_offers_it"])
 @pytest.mark.L0
-def test_grouped_value_heads_backward_is_declined(launches):
-    """The backward kernels need equal head counts: a grouped gradient must not reach them."""
+def test_grouped_value_heads_backward_is_declined(launches, monkeypatch, cutile_offers):
+    """The backward kernels need equal head counts: a grouped gradient must not reach them. A pinned request that was
+    refused is refused again on retry, even where another provider offers the graph."""
+    other_builds = []
+    if cutile_offers:  # cuTile's availability stubbed; its build is a tripwire, never run
+        from cudnn.linear_attention.cutile.gdn_engine import GdnCuTileEngine
+
+        def tripwire(*_args, **_kwargs):
+            other_builds.append(True)
+            raise RuntimeError("a gdn_hopper_cuda pin reached the cuTile build")
+
+        monkeypatch.setattr(GdnCuTileEngine, "check_support", lambda self, graph: None)
+        monkeypatch.setattr(GdnCuTileEngine, "build_plan", tripwire)
+    refused = r"gdn_hopper_cuda: .*backward kernels need equal|no gdn_hopper_cuda plan for this graph \(offered: \['gdn_cutile'\]\)"
     tensors, _, cu, d_out = make_grouped_case([512], 2, 4)
-    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="gdn_hopper_cuda: .*backward kernels need equal"):
-        run_engine(tensors, cu, d_out)
+    for _ in range(2):
+        with pytest.raises(cudnn.cudnnGraphNotSupportedError, match=refused):
+            run_engine(tensors, cu, d_out)
+    assert not other_builds, "a retry of the refused pin built another provider's plan"
     assert ("bwd", True) not in launches, "the equal-head backward kernels were launched on grouped value heads"
 
 
