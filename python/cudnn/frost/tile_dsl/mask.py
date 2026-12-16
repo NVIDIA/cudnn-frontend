@@ -294,6 +294,14 @@ def _div_up(a, b: int):
     return q + (a - q * b + (b - 1)) // b
 
 
+def _floor_divmod(a, b: int):
+    """(floor(a / b), a - b * floor(a / b)) for a of either sign and a positive Python-int b; the remainder is in [0, b)."""
+    if b & (b - 1) == 0:
+        return a >> (b.bit_length() - 1), a & (b - 1)
+    q = a // b
+    return q, a - q * b
+
+
 def swa_kv_lo_tile(anchor_row, window_left: int, tile_n: int):
     """First KV tile a left window of ``window_left`` keeps for ``anchor_row``
     (the q row plus the bottom-right diagonal); 0 while the window still
@@ -344,9 +352,13 @@ def compute_kv_loop_bounds(
         causal_diag = seq_kv_len - seqlen_q
     else:
         causal_diag = cutlass.Int32(0)
+    if cutlass.const_expr(mask_flags & (MASK_CAUSAL | MASK_SWA)):
+        # The diagonal's tile and in-tile offset. Constant offsets (tile end, band widths) go on the offset only:
+        # q_row + diag + cga_tile_m can leave Int32 when S_kv is close to INT32_MAX.
+        diag_tile, diag_rem = _floor_divmod(q_row_coord + causal_diag, tile_n)
 
     if cutlass.const_expr(mask_flags & MASK_CAUSAL):
-        kv_hi_caus = _div_up(q_row_coord + cutlass.Int32(cga_tile_m + window_right) + causal_diag, tile_n)
+        kv_hi_caus = diag_tile + _div_up(diag_rem + cutlass.Int32(cga_tile_m + window_right), tile_n)
         right = cute.math.min(right, kv_hi_caus)
 
     if cutlass.const_expr(mask_flags & MASK_SWA):
@@ -367,22 +379,14 @@ def compute_kv_loop_bounds(
         )
         unmasked_hi = cute.math.min(unmasked_hi, lo_pad)
     if cutlass.const_expr(mask_flags & MASK_CAUSAL):
-        lo_caus = (q_row_coord + cutlass.Int32(window_right) + causal_diag) // cutlass.Int32(tile_n)
+        lo_caus = diag_tile + (diag_rem + cutlass.Int32(window_right)) // cutlass.Int32(tile_n)
         unmasked_hi = cute.math.min(unmasked_hi, lo_caus)
     unmasked_hi = cute.math.max(unmasked_hi, left)
 
     unmasked_lo = left
     if cutlass.const_expr(mask_flags & MASK_SWA):
-        anchor = q_row_coord + causal_diag + cutlass.Int32(cga_tile_m - 1 - window_left)
-        swa_unmasked_lo = _div_up(anchor, tile_n)
-        cond = anchor > cutlass.Int32(0)
-        swa_unmasked_lo = cutlass.Int32(
-            arith.select(
-                cond.ir_value(),
-                swa_unmasked_lo.ir_value(),
-                cutlass.Int32(0).ir_value(),
-            )
-        )
+        # ceil((q_row + diag + cga_tile_m - 1 - window_left) / tile_n), clamped at 0 by the max below.
+        swa_unmasked_lo = diag_tile + _div_up(diag_rem + cutlass.Int32(cga_tile_m - 1 - window_left), tile_n)
         unmasked_lo = cute.math.max(unmasked_lo, swa_unmasked_lo)
 
     unmasked_lo = cute.math.min(unmasked_lo, unmasked_hi)
