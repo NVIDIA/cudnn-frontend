@@ -3589,7 +3589,7 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 | `TestQSAIndexedQueriesBehindKeys` | `qsa_indexed_forward`, `qsa_indexed_backward` with K/V longer than Q | output, FP32 output, LSE | dQ, dK, dV |
 | CSA compressor focused cases | `CSA.csa_compressor_forward_wrapper`, `CSA.csa_compressor_backward_wrapper` | BF16 pooled output, including exact-zero capacity rows | BF16 dKV/dScore, FP32 dAPE |
 | `TestDSA` | `sparse_attention_forward_wrapper`, `sparse_attention_backward_wrapper` | output, max logits, LSE, optional indexer LSE | dQ, dKV, dSink |
-| `TestDSADeterministicDKV` | `sparse_attention_backward_wrapper` dKV layouts (`deterministic_dkv_mode`, SM100/SM103) | output, max logits, LSE (H128 D576: reference inputs) | dQ, dKV, dSink |
+| `TestDSADeterministicDKV` | `sparse_attention_backward_wrapper` dKV layouts (`deterministic_dkv_mode`, SM100/SM103) | output, max logits, LSE | dQ, dKV, dSink |
 | `TestDSAIndexerForward` | `indexer_forward_wrapper` | dense scores | — |
 | `TestDSAIndexerBackward` | `indexer_backward_wrapper`, `dense_indexer_backward_wrapper` | — | dIndexerQ, dWeights, dIndexerK, mutated score buffers |
 | `TestDSAIndexerFP8` | `indexer_forward_wrapper` | FP32 scores; SM90 FP32 LSE | — (no backward API for FP8/MXFP8/NVFP4 inputs) |
@@ -8438,18 +8438,18 @@ out_fp32, LSE and deterministic dQ/dK/dV bytes before and after the change. On `
 fail, because K/V longer than Q is rejected, and so do the new K/V row checks of `test_indexed_contract_rejection`.
 SM100 is unverified. SM107 rejects K/V longer than Q.
 
-### DSA: 101 cases
+### DSA: 104 cases
 
 The suite lives in `deepseek_sparse_attention/cutedsl/test_DSA_determinism.py`:
-56 `TestDSA` cases and 45 `TestDSADeterministicDKV` cases.
+59 `TestDSA` cases and 45 `TestDSADeterministicDKV` cases.
 Each `TestDSA` case checks all returned forward tensors. Backward uses deterministic
 execution and checks dQ, the shared K/V latent gradient dKV, and dSink.
 The three `(heads, QK dimension, Top-K)` layouts are `(64,512,64)`,
 `(64,576,64)`, and `(128,512,128)`; `(96,576,64)` and `(128,576,64)` run
-forward only. SM100 H96 forward launches the H64 kernel on heads [0, 64) and
-[32, 96), and H128 D576 forward on [0, 64) and [64, 128); their backward is
-not in this suite. The 576-wide path uses all QK dimensions
-but only the first 512 KV dimensions for values.
+forward only in this table. SM100 H96 forward uses two overlapping H64
+windows. H128 D576 uses a single two-CTA kernel and feeds its output and LSE
+to the deterministic dKV cases below. Only the first 512 KV dimensions
+contribute to values.
 
 | Test method | Level | Parameters and purpose | Cases |
 | --- | --- | --- | ---: |
@@ -8458,7 +8458,8 @@ but only the first 512 KV dimensions for values.
 | `test_selection` | L0 | fprop/bprop × ragged lengths, invalid indices, empty rows, Top-K 65 tail, indexer prefix 512; replay, reference, batch checks | 10 |
 | `test_query_boundary` | L0 | fprop/bprop × H64 with 128/129/257 queries and H128 with 74/75 queries; four replays then batch checks | 10 |
 | `test_neighbor_isolation` | L0 | fprop/bprop; change neighboring Q/KV values and Top-K selection while keeping the target fixed | 2 |
-| `test_golden` | L0 | fprop/bprop; query lengths 3, 2; Top-K 16; three executions, reference, saved hashes | 2 |
+| `test_h128_d576_prefix` | L0 | FP16/BF16 forward, Top-K 513 with prefix 512, including indexer LSE in replay, reference and batch checks | 2 |
+| `test_golden` | L0 | H64 D512 fprop/bprop and H128 D576 fprop, query lengths 3 and 2, Top-K 16, three executions, reference and saved hashes | 3 |
 
 Packing shifts valid Top-K indices by the sequence's KV offset. Negative and
 out-of-bounds indices stay invalid; they must not name a neighboring KV row.
@@ -8526,9 +8527,8 @@ out-of-range indices. Duplicate selections repeat a quarter of every row's slots
 and make every query select its sequence's KV row 0 Top-K / 32 times; they
 replay the larger sequence alone, so that row is shared by every query of a
 wave. Duplicates are inside the contract of every conflict-rank layout; no
-shard case uses them. H128 D576 has no public forward kernel: its sequences
-carry reference forward results as fixed backward inputs, so these cases
-compare no forward results.
+shard case uses them. Every layout checks the public forward outputs before
+comparing the corresponding backward results.
 
 Known gaps, stated rather than tolerated:
 
@@ -8558,6 +8558,53 @@ Known gaps, stated rather than tolerated:
   `test_DSA_sparse_attention_backward.py` cover several of these paths.
 - These layouts have no golden records; their bits depend on the plan, and
   for D576 on the SM count.
+
+#### H128 D576 single-launch forward on SM103 (2026-12-16)
+
+Source based on `dfb1538c2`, B300 SXM6 AC (148 SMs), driver 620.70.10,
+PyTorch 2.14.0a0+b2c75dd062.nv26.09, CUDA 13.4, cuDNN 9.26, CuTe DSL
+4.8.0, TVM FFI 0.1.14. Run from `test/python` with the checkout on
+`PYTHONPATH`. SM100 and SM107 were unavailable.
+
+```sh
+export CUDNN_TEST_NO_ISOLATION=1 CUBLAS_WORKSPACE_CONFIG=:4096:8 OMP_NUM_THREADS=4
+export CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens"
+dsa=deepseek_sparse_attention/cutedsl
+python -m pytest -q -rs --disable-warnings "$dsa/test_DSA_determinism.py" -m L0 -k 'h128 and d576 and not golden'
+python -m pytest -q -rs --disable-warnings "$dsa/test_DSA_sparse_attention_forward.py" \
+  "$dsa/test_DSA_determinism.py::TestDSA::test_golden[h128-d576-fprop]" "$dsa/test_DSA_training.py" \
+  -m 'L0 or L1 or L2' -k 'sparse_attention_forward or golden or (native_training and 128 and 576)'
+```
+
+Before moving cluster initialization ahead of TMEM allocation, 14 determinism
+cases and 131 forward, training and golden cases passed with CUDA 13.4. The new
+`0372e77c1e6eeedd/dsa-h128-d576-fprop.json` records the two-CTA reduction
+order after replay and independent reference checks. Its hashes are
+separate from the H64 baselines. The BF16 Q/K tail stress case used
+155 queries and Top-K 512. All four outputs matched cold launches across
+3,000 warm and 3,000 shared-memory poison launches. The two-CTA control
+reproduced 200/200 times.
+
+Racecheck reported a barrier hazard at TMEM allocation on both the original
+D512 kernel and the D576 specialization. The following runs check the shared
+initialization order after moving the existing cluster wait before allocation.
+
+```sh
+fwd="$dsa/test_DSA_sparse_attention_forward.py"
+det="$dsa/test_DSA_determinism.py"
+python -m pytest -q -rs --disable-warnings "$fwd" "$det" "$dsa/test_DSA_training.py" -m 'L0 or L1 or L2' \
+  -k 'head128 or (h128 and (d576 or not bprop)) or (matches_gather_reference and 128) or (native_training and 128 and 576) or (indexer_lse and 128) or (128 and threshold_rescale)'
+compute-sanitizer --tool racecheck --error-exitcode 89 --kernel-name kns=dsa_fwd_sm100_head128 \
+  python -m pytest -q -rs --disable-warnings "$fwd" -m L2 -k 'executes_all_frozen_instances and H128 and indexer0'
+# With the CuTe DSL CUDA 12.9 compiler on the same PyTorch CUDA 13.4 build
+CUTE_DSL_NO_CACHE=1 python -m pytest -q -rs --disable-warnings "$fwd" "$det" -m 'L0 or L1 or L2' \
+  -k '(h128 and d576 and not bprop and not golden) or (matches_gather_reference and 128) or head128_long_prefix or (executes_all_frozen_instances and H128)'
+```
+
+The CUDA 13.4 run passed 52 cases including the strict golden check.
+Racecheck passed both H128 cases (D512 and D576) with zero hazards.
+The CUDA 12.9 compiler run passed 27 cases. Both compiler runs repeated
+the 3,000 warm and 3,000 poisoned launches with zero byte differences.
 
 #### D576 index reuse on SM103 (2026-12-16)
 

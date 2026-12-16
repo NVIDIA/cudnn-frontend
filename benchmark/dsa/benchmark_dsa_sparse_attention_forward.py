@@ -53,11 +53,6 @@ def validate_args(args):
         raise ValueError("warmup must be nonnegative and repeat must be positive")
     if args.indexer_topk > args.topk:
         raise ValueError(f"indexer_topk ({args.indexer_topk}) must not exceed topk ({args.topk})")
-    if args.heads == 128:
-        if args.head_dim != 512:
-            raise ValueError("H128 supports only head_dim=512")
-        if args.indexer_topk == 2048:
-            raise ValueError("H128 supports indexer_topk only in {0, 512, 1024}")
 
 
 def make_inputs(args, device):

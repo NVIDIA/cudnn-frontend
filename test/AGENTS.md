@@ -227,6 +227,8 @@ torch 2.14 changed `clamp`'s backward exactly on the limit. State the kernel's c
 
 ### Sanitizer diagnostic controls
 
+For SM100-family H128 sparse prefill, run the D512 and D576 cases of `test_DSA_sparse_attention_forward_executes_all_frozen_instances` under Racecheck. Check that both CTAs complete pipeline initialization before TMEM allocation if the allocator warp reports a barrier hazard.
+
 For SM100/SM103 D576 backward, run `test_DSA_sparse_attention_backward_sm100_h96_native_boundaries` with `-m "L0 or L1"` under Racecheck. Include the unsplit case to cover index slot reuse during KV loads as well as the split path's prefetch reads.
 
 Keep `--dump-kernel-launches` out of the pass/fail sanitizer run: some builds count dump records in `ERROR SUMMARY`. Verify with a valid-memory control and a known-bad canary. Run racecheck for scratch reuse (sparse metadata, cross-warp reductions, paged rings, V-scale tails).
@@ -239,7 +241,7 @@ A read past a caller tensor's end usually lands in a neighbouring allocation and
 - Name parameter IDs with direction, dtype and shape; report collected cases separately from replay executions. Cover tile/routing boundaries, grouped-head reductions, duplicate sequences, changed neighbors and isolated upstream-gradient sources.
 - Backward batch checks slice fixed upstream gradients with the inputs; never a batch-mean loss. Validate with all gradients.
 - GDP expands K/V/beta by `num_householder`; Q/G stay on the token axis. QSA packing shifts token and block metadata and keeps each sequence's selection mask.
-- DSA: shift valid Top-K indices by the KV offset, keep invalid ones invalid; use unique active indices except in cases pinned to an SM100/SM103 conflict-rank dKV layout (assert that layout). dKV is not batch invariant once a batch spans several waves: compare forward, dQ and generic dSink and name the gap. H128 D576 has no public forward kernel; feed reference forward results. Isolate the target's upstream gradient for the shared sink gradient; check signed infinity sentinels before byte comparison.
+- DSA: shift valid Top-K indices by the KV offset, keep invalid ones invalid; use unique active indices except in cases pinned to an SM100/SM103 conflict-rank dKV layout (assert that layout). dKV is not batch invariant once a batch spans several waves: compare forward, dQ and generic dSink and name the gap. Feed the public forward outputs to H128 D576 backward (detector: `test_DSA_determinism.py -k h128-d576`). Isolate the target's upstream gradient for the shared sink gradient; check signed infinity sentinels before byte comparison.
 - DSA indexer backward: restore mutated score buffers, keep `loss_coeff / query_count` and `grad_loss` fixed, compare all three gradients and scores, test BF16/FP32 dK separately, remap Top-K IDs and keep negative padding. Cover large TopK with more than twice as many query rows as producer planes; poison workspace/outputs; use `assert_bitwise_runs` (`test_DSA_indexer_backward_deterministic_topk2048_boundary`, L1).
 - Split batch-invariance fixtures reserve total-Q capacity for inserted/duplicated sequences and keep `max_total_seq_len_q`; head-major Stats controls need storage for `H * head_stride`.
 - API-by-dtype/GPU support goes in [the status page](../docs/operations/determinism.md); counts, commands, runtimes and diagnostics go in [the test report](python/determinism_goldens/README.md).

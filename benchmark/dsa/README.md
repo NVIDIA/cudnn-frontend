@@ -279,8 +279,8 @@ do not establish full-indexer performance.
 ### Sparse Attention Forward
 
 `benchmark_dsa_sparse_attention_forward.py` benchmarks the public SM100
-`cudnn.DSA.sparse_attention_forward_wrapper` API for H64/D512 or D576 and the
-H128/D512 small-top-k Prefill kernel. The default shape is the H64 production
+`cudnn.DSA.sparse_attention_forward_wrapper` API for H64 and H128 with
+D512 or D576. The default shape is the H64 production
 anchor `S_q=4096, S_kv=5120, K=640, indexer_topk=512`.
 
 Two cuDNN Frontend timings are reported:
@@ -305,6 +305,7 @@ Run the default H64/D512 case or select another frozen specialization:
 python benchmark_dsa_sparse_attention_forward.py
 python benchmark_dsa_sparse_attention_forward.py --heads 64 --head-dim 576 --topk 640 --indexer-topk 512
 python benchmark_dsa_sparse_attention_forward.py --heads 128 --head-dim 512 --topk 1152 --indexer-topk 1024
+python benchmark_dsa_sparse_attention_forward.py --heads 128 --head-dim 576 --topk 2048 --indexer-topk 0 --no-attn-sink
 ```
 
 Common options are `--seqlen-q`, `--seqlen-kv`, `--heads`, `--head-dim`,

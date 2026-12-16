@@ -5,10 +5,10 @@
 # Modifications are licensed under Apache-2.0. Pre-existing code retains
 # its MIT terms; see LICENSING.md and THIRD_PARTY_LICENSES.txt.
 
-"""SM100 2-CTA sparse-prefill forward kernel for H=128 and D=512.
+"""SM100 2-CTA sparse-prefill forward kernel for H=128, D_qk=512/576 and D_v=512.
 
 The implementation uses a 2-SM topology: a ``(2, 1, 1)``
-cluster, a CLC persistent outer loop, a four-stage 64x256 half-KV ring, and
+cluster, a CLC persistent outer loop, a staged 64x256 half-KV ring, and
 cooperative TMEM allocation. Sparse KV uses the SM100 2-D TMA gather4 opcode
 through a narrow low-level bridge while retaining compiler-owned tensor maps.
 
@@ -90,11 +90,10 @@ def _ldg_indices_256(
     return tuple(Int32(llvm.extractvalue(T.i32(), out, [i])) for i in range(8))
 
 
-class SparseAttentionForwardSm100Head128SmallTopKPrefill:
-    """Small-topk Prefill specialization for H=128, D=512."""
+class SparseAttentionForwardSm100Head128:
+    """Two CTAs share one sparse KV gather across all 128 query heads."""
 
     H_Q = 128
-    D_QK = 512
     D_V = 512
     B_TOPK = 64
     HALF_H = 64
@@ -103,7 +102,6 @@ class SparseAttentionForwardSm100Head128SmallTopKPrefill:
     NUM_THREADS = 512
     NUM_WARPS = 16
     WARPGROUP_SIZE = 128
-    NUM_KV_STAGES = 4
     TMEM_COLUMNS = 512
     TMEM_O_OFFSET = 0
     TMEM_Q_OFFSET = 256
@@ -123,10 +121,15 @@ class SparseAttentionForwardSm100Head128SmallTopKPrefill:
         d_qk: int = 512,
         indexer_topk: int = 0,
     ):
-        if d_qk != self.D_QK:
-            raise ValueError("head128 small-topk Prefill only instantiates D_QK=512")
-        if indexer_topk not in (0, 512, 1024):
-            raise ValueError("indexer_topk must be one of 0, 512, or 1024")
+        if d_qk not in (512, 576):
+            raise ValueError("head128 Prefill requires D_QK=512 or 576")
+        if indexer_topk not in (0, 512, 1024, 2048) or (d_qk == 512 and indexer_topk == 2048):
+            raise ValueError(f"Unsupported head128 indexer_topk={indexer_topk} for D_QK={d_qk}")
+
+        self.d_qk = d_qk
+        self.tail_dim = d_qk - self.D_V
+        # One fewer KV stage leaves room for a persistent Q tail and one K tail per stage.
+        self.num_kv_stages = 3 if self.tail_dim else 4
 
         self.indexer_topk = indexer_topk
         self.indexer_tile = indexer_topk // self.B_TOPK - 1 if indexer_topk else -1
@@ -206,6 +209,28 @@ class SparseAttentionForwardSm100Head128SmallTopKPrefill:
             (128, 64, 16),
         )
 
+        tail_mma = tail_a = tail_b = None
+        if const_expr(self.tail_dim):
+            # Append the QK-only channels to the first score partial, leaving the PV layout intact.
+            tail_mma = cute.make_tiled_mma(
+                cute.make_mma_atom(
+                    tcgen05.MmaF16BF16Op(
+                        self.element_dtype,
+                        Float32,
+                        (128, 128, 16),
+                        tcgen05.CtaGroup.TWO,
+                        tcgen05.OperandSource.SMEM,
+                        OperandMajorMode.K,
+                        OperandMajorMode.K,
+                    )
+                ),
+                cute.make_layout((1, 1, 1)),
+                (128, 64, 16),
+            )
+            tail_tiler = (self.H_Q, self.B_TOPK, 64)
+            tail_a = sm100_utils.make_smem_layout_a(tail_mma, tail_tiler, self.element_dtype, 1)
+            tail_b = sm100_utils.make_smem_layout_b(tail_mma, tail_tiler, self.element_dtype, self.num_kv_stages)
+
         # Use the public-API spelling of the output tiled MMA.
         pv_op = tcgen05.MmaF16BF16Op(
             self.element_dtype,
@@ -226,7 +251,7 @@ class SparseAttentionForwardSm100Head128SmallTopKPrefill:
         cluster_layout_vmnk = cute.tiled_divide(cute.make_layout(self.cluster_shape_mnk), (qk_mma.thr_id.shape,))
         q_layout = sm100_utils.make_smem_layout_a(
             qk_mma,
-            (self.H_Q, self.B_TOPK, self.D_QK),
+            (self.H_Q, self.B_TOPK, self.D_V),
             self.element_dtype,
             1,
         )
@@ -235,14 +260,14 @@ class SparseAttentionForwardSm100Head128SmallTopKPrefill:
         # D order while the SMEM layout materializes physical stages
         # [0, 4, 1, 5, 2, 6, 3, 7] for the following 2-CTA S2T copy.  Both
         # CTAs issue the group-2 TMA at their respective 64-head coordinate;
-        # hardware credits their combined 128 KiB transaction to CTA0.
+        # hardware credits both transfers and any Q tail to CTA0.
         tq = cute.size(q.shape[0])
         q_tma_tiler = (self.QK_K_TILE, self.HALF_H, 2, self.HALF_D // self.QK_K_TILE)
         q_tma = cute.make_tensor(
             q.iterator,
             cute.make_layout(
                 (self.QK_K_TILE, self.H_Q, 2, self.HALF_D // self.QK_K_TILE, tq),
-                stride=(1, self.D_QK, self.HALF_D, self.QK_K_TILE, self.H_Q * self.D_QK),
+                stride=(1, self.d_qk, self.HALF_D, self.QK_K_TILE, self.H_Q * self.d_qk),
             ),
         )
         q_tma_smem_layout = cute.make_composed_layout(
@@ -260,6 +285,13 @@ class SparseAttentionForwardSm100Head128SmallTopKPrefill:
             q_tma_tiler,
         )
         q_tma_bytes = cute.size_in_bytes(self.element_dtype, q_tma_smem_layout)
+
+        tail_q = tail_atom = tail_layout = None
+        if const_expr(self.tail_dim):
+            tail_q = cute.make_tensor(q.iterator + self.D_V, cute.make_layout((64, self.H_Q, tq), stride=(1, self.d_qk, self.H_Q * self.d_qk)))
+            tail_layout = cute.make_composed_layout(tail_a.inner, 0, cute.make_layout((64, self.HALF_H), stride=(1, 64)))
+            tail_atom, tail_q = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.TWO), tail_q, tail_layout, (64, self.HALF_H))
+            q_tma_bytes += cute.size_in_bytes(self.element_dtype, tail_layout)
 
         # The per-CTA 64x512 16-bit output tile uses the same physical
         # shared-memory allocation as Q. The public TMA
@@ -298,8 +330,8 @@ class SparseAttentionForwardSm100Head128SmallTopKPrefill:
         kv_descriptor_tensor = cute.make_tensor(
             kv.iterator,
             cute.make_layout(
-                (self.D_QK, cute.size(kv.shape[0])),
-                stride=(1, self.D_QK),
+                (self.d_qk, cute.size(kv.shape[0])),
+                stride=(1, self.d_qk),
             ),
         )
         kv_descriptor_smem_layout = cute.make_composed_layout(
@@ -313,13 +345,13 @@ class SparseAttentionForwardSm100Head128SmallTopKPrefill:
             kv_descriptor_smem_layout,
             (64, 1),
         )
-        kv_tma_bytes = self.B_TOPK * self.D_QK * (self.element_dtype.width // 8)
+        kv_tma_bytes = self.B_TOPK * (self.D_V + 2 * self.tail_dim) * (self.element_dtype.width // 8)
         # UTCCP consumes four paired 128-d tiles. This view groups the physical
         # 64-d Q stages according to the 2-SM TMA map.
         q_s2t_outer = cute.make_layout(((self.HALF_H, 16), 1, 8, 4), stride=((64, 1), 0, 16, 8192))
-        k_layout = sm100_utils.make_smem_layout_b(qk_mma, qk_tiler, self.element_dtype, self.NUM_KV_STAGES)
+        k_layout = sm100_utils.make_smem_layout_b(qk_mma, qk_tiler, self.element_dtype, self.num_kv_stages)
         p_layout = sm100_utils.make_smem_layout_a(pv_mma, pv_tiler, self.element_dtype, 1)
-        v_layout = sm100_utils.make_smem_layout_b(pv_mma, pv_tiler, self.element_dtype, self.NUM_KV_STAGES)
+        v_layout = sm100_utils.make_smem_layout_b(pv_mma, pv_tiler, self.element_dtype, self.num_kv_stages)
         if const_expr(cute.cosize(k_layout) != cute.cosize(v_layout)):
             raise RuntimeError("K-major and permuted V-major ring views must alias exactly")
 
@@ -330,7 +362,10 @@ class SparseAttentionForwardSm100Head128SmallTopKPrefill:
             stride=(32 * (self.B_TOPK // 2), 32 * 4, 4, 1),
         )
         row_layout = cute.make_layout((self.HALF_H,), stride=(1,))
-        valid_layout = cute.make_layout((self.B_TOPK // 8, self.NUM_KV_STAGES), stride=(1, self.B_TOPK // 8))
+        valid_layout = cute.make_layout((self.B_TOPK // 8, self.num_kv_stages), stride=(1, self.B_TOPK // 8))
+
+        kv_elements = cute.cosize(k_layout) + self.num_kv_stages * self.B_TOPK * self.tail_dim
+        q_tail_elements = self.HALF_H * self.tail_dim
 
         @cute.struct
         class SharedStorage:
@@ -340,18 +375,19 @@ class SparseAttentionForwardSm100Head128SmallTopKPrefill:
             tq_mbar: cute.struct.MemRange[Int64, 2]
             tout_mbar: cute.struct.MemRange[Int64, 2]
             out_scale_mbar: cute.struct.MemRange[Int64, 2]
-            kv_mbar: cute.struct.MemRange[Int64, 2 * self.NUM_KV_STAGES]
-            valid_mbar: cute.struct.MemRange[Int64, 2 * self.NUM_KV_STAGES]
+            kv_mbar: cute.struct.MemRange[Int64, 2 * self.num_kv_stages]
+            valid_mbar: cute.struct.MemRange[Int64, 2 * self.num_kv_stages]
             clc_mbar: cute.struct.MemRange[Int64, 2]
             clc_response: cute.struct.MemRange[Int32, 4]
             tmem_dealloc_mbar: Int64
             tmem_holding_buf: Int32
             sQ: cute.struct.Align[cute.struct.MemRange[self.element_dtype, cute.cosize(q_layout)], 1024]
-            sKV: cute.struct.Align[cute.struct.MemRange[self.element_dtype, cute.cosize(k_layout)], 1024]
+            sKV: cute.struct.Align[cute.struct.MemRange[self.element_dtype, kv_elements], 1024]
+            sQtail: cute.struct.Align[cute.struct.MemRange[self.element_dtype, q_tail_elements], 1024]
             sP: cute.struct.Align[cute.struct.MemRange[self.element_dtype, cute.cosize(p_layout)], 1024]
             sPExchange: cute.struct.Align[cute.struct.MemRange[Float32, cute.cosize(p_exchange_layout)], 16]
             sRowMax: cute.struct.Align[cute.struct.MemRange[Float32, self.WARPGROUP_SIZE], 16]
-            sValid: cute.struct.Align[cute.struct.MemRange[Uint8, (self.B_TOPK // 8) * self.NUM_KV_STAGES], 16]
+            sValid: cute.struct.Align[cute.struct.MemRange[Uint8, (self.B_TOPK // 8) * self.num_kv_stages], 16]
             sOutScale: cute.struct.Align[cute.struct.MemRange[Float32, self.HALF_H], 16]
             q_load_mbar: cute.struct.MemRange[Int64, 1]
 
@@ -363,6 +399,12 @@ class SparseAttentionForwardSm100Head128SmallTopKPrefill:
 
         self.kernel(
             q_tma,
+            tail_q,
+            tail_atom,
+            tail_layout,
+            tail_mma,
+            tail_a,
+            tail_b,
             kv,
             indices,
             out_tma,
@@ -404,6 +446,12 @@ class SparseAttentionForwardSm100Head128SmallTopKPrefill:
     def kernel(
         self,
         q_tma: cute.Tensor,
+        tail_q: Optional[cute.Tensor],
+        tail_atom: Optional[cute.CopyAtom],
+        tail_layout: Optional[cute.ComposedLayout],
+        tail_mma: Optional[cute.TiledMma],
+        tail_a: Optional[cute.ComposedLayout],
+        tail_b: Optional[cute.ComposedLayout],
         kv: cute.Tensor,
         indices: cute.Tensor,
         out_tma: cute.Tensor,
@@ -468,7 +516,7 @@ class SparseAttentionForwardSm100Head128SmallTopKPrefill:
         sValid = storage.sValid.get_tensor(valid_layout)
         sValid_words = cute.make_tensor(
             cute.recast_ptr(storage.sValid.data_ptr(), dtype=Uint32),
-            cute.make_layout((self.B_TOPK // 32, self.NUM_KV_STAGES), stride=(1, self.B_TOPK // 32)),
+            cute.make_layout((self.B_TOPK // 32, self.num_kv_stages), stride=(1, self.B_TOPK // 32)),
         )
         sOutScale = storage.sOutScale.get_tensor(row_layout)
 
@@ -528,11 +576,11 @@ class SparseAttentionForwardSm100Head128SmallTopKPrefill:
             defer_sync=True,
         ).make_participants()
         # One elected producer lane per CTA drives the ring.  CTA0 expects the
-        # combined 64x512 16-bit transaction count; group-2 gathers in both CTAs
+        # combined transaction count including both K tails; group-2 gathers in both CTAs
         # credit that full barrier.  PV multicasts the empty signal only after
         # it has consumed the aliased K/V stage.
         kv_producer, kv_consumer = pipeline.PipelineTmaUmma.create(
-            num_stages=self.NUM_KV_STAGES,
+            num_stages=self.num_kv_stages,
             producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
             consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
             tx_count=kv_tma_bytes,
@@ -546,7 +594,7 @@ class SparseAttentionForwardSm100Head128SmallTopKPrefill:
         # All softmax threads consume the mask before that stage can be
         # reused, independently of the much larger TMA KV transaction ring.
         valid_producer, valid_consumer = pipeline.PipelineAsync.create(
-            num_stages=self.NUM_KV_STAGES,
+            num_stages=self.num_kv_stages,
             producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, self.B_TOPK // 8),
             consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, self.WARPGROUP_SIZE),
             barrier_storage=storage.valid_mbar.data_ptr(),
@@ -565,11 +613,6 @@ class SparseAttentionForwardSm100Head128SmallTopKPrefill:
         clc_consumer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.num_clc_stages)
         clc_producer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.ProducerConsumer, self.num_clc_stages)
 
-        # Use CUTLASS's canonical 2-CTA allocator/deallocator protocol.  CUDA
-        # 13.2 racecheck currently attributes the hardware allocator-result
-        # write and its post-NamedBarrier read as a RAW hazard in this helper's
-        # shared holding buffer; memcheck and synccheck are clean, and the same
-        # protocol is used by the repository's 2-CTA SM100 SDPA kernel.
         tmem = TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=self.tmem_alloc_barrier,
@@ -577,6 +620,13 @@ class SparseAttentionForwardSm100Head128SmallTopKPrefill:
             is_two_cta=True,
             two_cta_tmem_dealloc_mbar_ptr=storage.tmem_dealloc_mbar.ptr,
         )
+        # Both CTAs must finish barrier initialization before the allocator warp
+        # uses the cluster-wide TMEM allocation protocol.
+        _initialize_q_load_mbarrier(tidx, q_load_mbar_ptr)
+        pipeline.pipeline_init_arrive(cluster_shape_mn=cluster_layout_vmnk, is_relaxed=True)
+        cute.arch.sync_threads()
+        pipeline.pipeline_init_wait(cluster_shape_mn=cluster_layout_vmnk)
+
         tmem.allocate(self.TMEM_COLUMNS)
         tmem.wait_for_alloc()
         tmem_ptr = tmem.retrieve_ptr(Float32)
@@ -584,6 +634,13 @@ class SparseAttentionForwardSm100Head128SmallTopKPrefill:
         qk_thr_mma = qk_mma.get_slice(cta_rank)
         pv_thr_mma = pv_mma.get_slice(cta_rank)
         tKrK = qk_thr_mma.make_fragment_B(sK_mma)
+        if const_expr(self.tail_dim):
+            tail_thr = tail_mma.get_slice(cta_rank)
+            tail_sA = storage.sQtail.get_tensor(tail_a.outer, swizzle=tail_a.inner)
+            tail_sB = cute.make_tensor(cute.recast_ptr(sKV_base_ptr + cute.cosize(k_layout), tail_b.inner), tail_b.outer)
+            tail_rA = tail_thr.make_fragment_A(tail_sA)
+            tail_rB = tail_thr.make_fragment_B(tail_sB)
+            tail_sQ = storage.sQtail.get_tensor(tail_layout.outer, swizzle=tail_layout.inner)
         qk_acc_shape = qk_thr_mma.partition_shape_C((self.H_Q, self.B_TOPK))
         tStS_fragment = qk_thr_mma.make_fragment_C(qk_acc_shape)
         tStS = cute.make_tensor(tmem_ptr + self.TMEM_P_OFFSET, tStS_fragment.layout)
@@ -611,10 +668,6 @@ class SparseAttentionForwardSm100Head128SmallTopKPrefill:
             cpasync.prefetch_descriptor(tma_atom_o)
         if warp_idx == Int32(self.WG_KV * 4):
             cpasync.prefetch_descriptor(tma_atom_kv)
-        _initialize_q_load_mbarrier(tidx, q_load_mbar_ptr)
-        pipeline.pipeline_init_arrive(cluster_shape_mn=cluster_layout_vmnk, is_relaxed=True)
-        cute.arch.sync_threads()
-        pipeline.pipeline_init_wait(cluster_shape_mn=cluster_layout_vmnk)
 
         # Seed the persistent O-completion ring with one empty token per CTA.
         # Advance the sole MMA producer by the same logical token so its first
@@ -666,6 +719,10 @@ class SparseAttentionForwardSm100Head128SmallTopKPrefill:
                         for kphase in cutlass.range(cute.size(tK, mode=[2]), unroll_full=True):
                             cute.gemm(qk_mma, tStS, tQtQ[None, None, kphase], tK[None, None, kphase], tStS)
                             qk_mma.set(tcgen05.Field.ACCUMULATE, True)
+                        if const_expr(self.tail_dim):
+                            tail_mma.set(tcgen05.Field.ACCUMULATE, True)
+                            for phase in cutlass.range_constexpr(self.tail_dim // 16):
+                                cute.gemm(tail_mma, tStS, tail_rA[None, None, phase, 0], tail_rB[None, None, phase, stage], tStS)
                         qk_handle.commit()
                         if tile_idx == num_tiles - Int32(1):
                             # The final QK is the last consumer of persistent
@@ -736,12 +793,17 @@ class SparseAttentionForwardSm100Head128SmallTopKPrefill:
                             cute.arch.mbarrier_arrive_and_expect_tx(q_load_mbar_ptr, 2 * q_tma_bytes)
                     q_load_barrier = cute.arch.map_dsmem_ptr(q_load_mbar_ptr, Int32(0))
                     load_q(tma_bar_ptr=q_load_barrier)
+                    if const_expr(self.tail_dim):
+                        # Both CTAs must wait for the last QK before replacing its SMEM operand.
+                        cute.arch.mbarrier_wait(tq_empty_mbar_ptr, q_load_phase ^ Int32(1))
+                        gTail = cute.local_tile(tail_q, (64, self.HALF_H), (0, cta_rank, query_idx))
+                        load_tail, _, _ = copy_utils.tma_get_copy_fn(tail_atom, 0, cute.make_layout(1), gTail, tail_sQ, single_stage=True)
+                        load_tail(tma_bar_ptr=q_load_barrier)
                     if is_cluster_leader:
                         cute.arch.mbarrier_wait(q_load_mbar_ptr, q_load_phase)
-                        q_load_phase ^= Int32(1)
                         tq_handle = tq_producer.acquire_and_advance()
                         tcgen05_fence_after_thread_sync()
-                        for q_tile in cutlass.range_constexpr(self.D_QK // (2 * self.QK_K_TILE)):
+                        for q_tile in cutlass.range_constexpr(self.D_V // (2 * self.QK_K_TILE)):
                             for subtile in cutlass.range_constexpr(4):
                                 dst_phase = q_tile * 4 + subtile
                                 cute.copy(
@@ -750,6 +812,7 @@ class SparseAttentionForwardSm100Head128SmallTopKPrefill:
                                     q_s2t_dst[None, None, None, dst_phase],
                                 )
                         tq_handle.commit()
+                    q_load_phase ^= Int32(1)
 
                 if previous_query_idx >= Int32(0):
                     scale_handle = out_scale_consumer.wait_and_advance()
@@ -886,7 +949,7 @@ class SparseAttentionForwardSm100Head128SmallTopKPrefill:
             num_tiles = num_tiles if num_tiles > Int32(0) else Int32(1)
 
             # Four independent role loops implement the source software
-            # pipeline.  WG1 may gather four KV tiles ahead; warp 8 issues
+            # pipeline.  WG1 may fill the KV ring ahead; warp 8 issues
             # QK(k) before PV(k-1); WG3 consumes scores and publishes P.  The
             # only query-wide synchronization is after all roles drain.
             if warp_idx == Int32(self.WG_MMA * 4 + 1):
@@ -925,9 +988,9 @@ class SparseAttentionForwardSm100Head128SmallTopKPrefill:
                         index_slot = tile_idx * Int32(self.B_TOPK) + local_warp * Int32(8)
                         index_lo = _ldg_indices_256(indices, query_idx, index_slot, True)
                         index_hi = _ldg_indices_256(indices, query_idx, index_slot + Int32(self.B_TOPK // 2), True)
-                        empty_phase = Int32(1) ^ ((kv_handle.count // Int32(self.NUM_KV_STAGES)) & Int32(1))
+                        empty_phase = Int32(1) ^ ((kv_handle.count // Int32(self.num_kv_stages)) & Int32(1))
                         cute.arch.mbarrier_wait(
-                            kv_mbar_ptr + Int32(self.NUM_KV_STAGES) + kv_prod_stage,
+                            kv_mbar_ptr + Int32(self.num_kv_stages) + kv_prod_stage,
                             empty_phase,
                         )
                         if is_cluster_leader and local_warp == Int32(0):
@@ -1184,6 +1247,14 @@ class SparseAttentionForwardSm100Head128SmallTopKPrefill:
                     row1,
                     row2,
                     row3,
+                )
+
+            if const_expr(self.tail_dim):
+                # The two N halves are added after QK. CTA 1 reads beyond D_qk for a
+                # zero partial. Its zero-fill still counts toward the shared TMA barrier.
+                tail_offset = Int32(self.num_kv_stages * self.B_TOPK * self.HALF_D) + stage * Int32(self.B_TOPK * 64) + row_base * Int32(64)
+                tma_gather4_cta2_cta0_mbar(
+                    tma_atom_kv, sKV_base_ptr + cute.assume(tail_offset, divby=64), mbar_ptr, Int32(self.D_V) + cta_rank * Int32(64), row0, row1, row2, row3
                 )
 
     @cute.jit
@@ -1517,4 +1588,4 @@ class SparseAttentionForwardSm100Head128SmallTopKPrefill:
                 cute.autovec_copy(r_out_vectors[None, vector], s_out_vectors[None, vector_base + Int32(vector)])
 
 
-__all__ = ["SparseAttentionForwardSm100Head128SmallTopKPrefill"]
+__all__ = ["SparseAttentionForwardSm100Head128"]
