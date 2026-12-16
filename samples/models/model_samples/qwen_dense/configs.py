@@ -68,6 +68,8 @@ run, between the chain's own conv, beta / alpha projection and gated norm; an ov
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from ..blocks import GIB, ProviderRow, Regime
 from ..census import form_text
 
@@ -866,6 +868,48 @@ PASS_RANGE = (("any",), (1, None), (1, None))  # the classes, sequences and toke
 def _pass_row(key: str, how: str = "reference chain") -> ProviderRow:
     """A row of a prompt pass: the reference chain ``key`` in every stack, at up to ``PASS_ROWS`` rows."""
     return ProviderRow(*PASS_RANGE, key, EVERY, serves=f"up to {PASS_ROWS:,} rows", fallback=how, rows=(1, PASS_ROWS))
+
+
+def _step_rows(block: str, last=None, first: int = 2, sequences=(1, None), tokens=(2, None), classes=("cc10.0",), keep=lambda row: True) -> list[ProviderRow]:
+    """The decode step's kernel rows of ``block`` as rows of a prompt pass, in the step's order: each is its row of
+    ``PROVIDERS`` in key, stack, band, form, call sites and widths, so a pass calls the entry as the step does and is held
+    to the step's band.  A fallback row of the step is no row of a pass: the chain of a pass is :func:`_pass_row`'s.
+
+    What a row of a pass states for itself: the GPU ``classes`` it has run on at the rows of a pass, its ``sequences`` and
+    ``tokens`` per sequence (the defaults: every pass, which has two tokens per sequence or more) and its rows.  Every row
+    keeps ITS OWN range, from ``first`` and to ``PASS_ROWS`` at most -- a plan takes the first row that holds the run and
+    does not ask the next one when that row's entry declines, so the rows of a block with one row per token tile must not
+    overlap.  ``last``: the last row count of the row, where the entry serves another count of rows than its row of the
+    step claims; only for a block with ONE kernel row.  ``keep``: which kernel rows of the step a pass takes.  No record
+    of the step is one of a pass, and no row of a pass is gated on batch invariance.  ``ValueError`` for a wrong table:
+    ``last`` where the block has not exactly one kernel row, and a row that is left without a row count."""
+    kept = [row for row in PROVIDERS[block] if not row.fallback and keep(row)]
+    if last is not None and len(kept) != 1:
+        raise ValueError(f"{block}: a last row count is for a block with exactly one kernel row, found {len(kept)}")
+    spans = [(max(first, row.rows[0]), min(last or row.rows[1] or PASS_ROWS, PASS_ROWS)) for row in kept]
+    few, most = sequences
+    among = "" if (few, most) == (1, None) else f", sequences {few:,}" + ("" if most == few else " or more" if most is None else f"-{most:,}")
+    rows = []
+    for row, (low, high) in zip(kept, spans):
+        if low > high:
+            raise ValueError(f"{block}: the row of {row.key} ends at {high:,} rows and is left without a row count where a pass row starts at {low:,}")
+        # as the step's rows say it: one row of several of an entry names the range of all of them, so a decline says what
+        # the entry serves in a pass, not one range of it
+        entry = [span for other, span in zip(kept, spans) if other.key == row.key]
+        whole = f" of {min(start for start, _ in entry):,}-{max(end for _, end in entry):,}" if len(entry) > 1 else ""
+        rows.append(
+            replace(
+                row,
+                classes=tuple(classes),
+                sequences=(few, most),
+                tokens=tuple(tokens),
+                rows=(low, high),
+                serves=f"rows {low:,}-{high:,}{whole}{among}",
+                measured=(),
+                batch_invariant=(),
+            )
+        )
+    return rows
 
 
 #: the blocks of one prompt pass, in the order a pass over the published layers first calls them.  Every block has a row that serves every stack and every
