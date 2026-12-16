@@ -1,8 +1,8 @@
 # Batch-invariant Gated Delta Net forward
 
-**Experimental.** `cudnn.ops.batch_invariant_gated_delta_net_forward` runs the batch-invariant Gated Delta Net forward class `gdn.bf16.c64` on PyTorch tensors across SM100, SM103 and SM107 GPUs. Every sequence's output rows and 64-token FP32 boundary states equal those of the non-CP chunk-64 GDN prefill kernel with in-kernel Q/K L2 normalization (`eps = 1e-6`), log-domain decay gates `g`, and update gates `beta`. Decode and multi-token span calls compute row `p` from the last 64-token boundary state and the open-chunk rows cached beside the pool, issuing identical tensor-core folds and explicitly rounded scalar operations so prefill, chunked prefill, multi-token spans and single-token decode produce identical bytes regardless of batch size, sequence ordering, neighbor contents or pool slot assignment.
+**Experimental.** `cudnn.ops.gated_delta_net_forward(..., batch_invariant=True)` runs the batch-invariant Gated Delta Net forward class `gdn.bf16.c64` on PyTorch tensors across SM100, SM103 and SM107 GPUs. Every sequence's output rows and 64-token FP32 boundary states equal those of the non-CP chunk-64 GDN prefill kernel with in-kernel Q/K L2 normalization (`eps = 1e-6`), log-domain decay gates `g`, and update gates `beta`. Decode and multi-token span calls compute row `p` from the last 64-token boundary state and the open-chunk rows cached beside the pool, issuing identical tensor-core folds and explicitly rounded scalar operations so prefill, chunked prefill, multi-token spans and single-token decode produce identical bytes regardless of batch size, sequence ordering, neighbor contents or pool slot assignment.
 
-The numerical contract and output bytes match FlashInfer's `chunk_gated_delta_rule(..., batch_invariant=True)`. Requires CuTe DSL 4.8.0 or newer; SM107 also requires a DSL bound to a CUDA 13.4 or newer compiler. Host-visible argument, layout, device, and memory-overlap errors raise `BatchInvariantUnsupportedError` (a `ValueError` subclass) or `ImportError` / `NotImplementedError` before any kernel launches; device-only invalid slot indices, duplicate slots within a decode/span batch, or mismatched open-chunk counts on the host-read-free decode and `< 64`-token span paths write `NaN` rows for those sequences while leaving the pool untouched. Nothing falls back.
+The numerical contract and output bytes match FlashInfer's `chunk_gated_delta_rule(..., batch_invariant=True)`. Requires CuTe DSL 4.8.0 or newer; SM107 also requires a DSL bound to a CUDA 13.4 or newer compiler. Host-visible argument, layout, device, and memory-overlap errors raise `BatchInvariantUnsupportedError` (a `ValueError` subclass) or `ImportError` / `NotImplementedError` before any kernel launches; device-only invalid slot indices, duplicate slots within a decode/span batch, or mismatched open-chunk counts on the host-read-free decode and `< 64`-token span paths write `NaN` rows for those sequences while leaving the pool untouched. Nothing falls back. `batch_invariant=True` is required: `cudnn.linear_attention.gated_delta_net` serves the other Gated Delta Net paths.
 
 ## Usage
 
@@ -25,8 +25,9 @@ v = torch.randn(100, HV, D, device="cuda", dtype=torch.bfloat16)
 g = -torch.nn.functional.softplus(torch.randn(100, HV, device="cuda") - 6.0)
 beta = torch.sigmoid(torch.randn(100, HV, device="cuda"))
 
-prefill = cudnn.ops.batch_invariant_gated_delta_net_forward(
+prefill = cudnn.ops.gated_delta_net_forward(
     q, k, v, g, beta,
+    batch_invariant=True,
     initial_state=pool,
     state_indices=slots,
     cu_seqlens=torch.tensor([0, 100], device="cuda", dtype=torch.int32),
@@ -40,8 +41,9 @@ v1 = torch.randn(1, HV, D, device="cuda", dtype=torch.bfloat16)
 g1 = -torch.nn.functional.softplus(torch.randn(1, HV, device="cuda") - 6.0)
 b1 = torch.sigmoid(torch.randn(1, HV, device="cuda"))
 
-step = cudnn.ops.batch_invariant_gated_delta_net_forward(
+step = cudnn.ops.gated_delta_net_forward(
     q1, k1, v1, g1, b1,
+    batch_invariant=True,
     initial_state=pool,
     state_indices=slots,
 )
@@ -64,8 +66,9 @@ seq_lens = [65, 130]
 cu = torch.tensor([0, 65, 195], device="cuda", dtype=torch.int32)
 states = torch.empty(training_state_slots(seq_lens), HV, D, D, device="cuda", dtype=torch.float32)
 
-res = cudnn.ops.batch_invariant_gated_delta_net_forward(
+res = cudnn.ops.gated_delta_net_forward(
     q_train, k_train, v_train, g_train, beta_train,
+    batch_invariant=True,
     cu_seqlens=cu,
     train_states=states,
 )
