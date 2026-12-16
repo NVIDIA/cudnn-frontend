@@ -943,7 +943,7 @@ def test_orientation_stands_in_the_rate_line():
     rate = _line(lines, "decode rate")
     assert rate.startswith("decode rate (orientation)   2.5  tokens/s per sequence   (") and " ms per token; 2 requests within " in rate
     assert not any(line.startswith("decode rate   ") for line in lines) and not any("reduced model:" in line for line in lines)
-    assert "with draft tokens     not run by this script (plain decode)" in lines
+    assert "with draft tokens     not timed by a plain run: --perf with --draft-tokens N times it, in a run of its own" in lines
     reduced = perf.screen(_data())
     assert "decode rate           not printed for a reduced model" in reduced and not any("tokens/s" in line for line in reduced)
     assert reduced[1] == "record class          orientation, not a number of record: reduced model; fallback rows present;"
