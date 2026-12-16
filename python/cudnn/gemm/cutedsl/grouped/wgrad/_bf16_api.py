@@ -313,11 +313,11 @@ class GroupedGemmWgradBf16API(APIBase):
         if self._is_sm90:
             # The SM90 kernel has no PDL and no readiness wait. It always claims tiles from its own per-call atomic counter, so
             # atomic_counter_claim is accepted either way.
+            if self.pdl_mode != "wait_at_start" or self.producer_is_pdl_primary or self.scheduler_counter_desc is not None:
+                raise ValueError("pdl_mode, producer_is_pdl_primary and sample_scheduler_counter are not supported by the SM90 wgrad kernel")
             for name in ("use_pdl", "launch_pdl_dependents_at_entry", "streaming_signal_rows"):
                 if getattr(self, name):
                     raise ValueError(f"{name} is not supported by the SM90 wgrad kernel")
-            if self.pdl_mode != "wait_at_start" or self.producer_is_pdl_primary or self.scheduler_counter_desc is not None:
-                raise ValueError("pdl_mode, producer_is_pdl_primary and sample_scheduler_counter are not supported by the SM90 wgrad kernel")
 
         # Per-expert token counts are device data (Rule 3); can_implement gets a split with the right total.
         groups = [tokens_sum] + [0] * (self.expert_cnt - 1)
