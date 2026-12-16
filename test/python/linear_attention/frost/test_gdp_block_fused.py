@@ -643,8 +643,12 @@ def test_a_slot_call_tells_a_graph_that_saved_its_buffers(warm):
     model = Model(6, 1, device)
     x = model.rows(30, 8)
     if warm:
+        from cudnn import cpp_launcher
+
         for _ in range(20):
             model.call(x, [30], [0], [0])
+        if cpp_launcher.ENABLED and not cpp_launcher.VERIFY:
+            assert any(type(state) is not int for state in entry.block_call.recordings.values())  # the next call replays
     out = torch.ones(30, 6 * V, dtype=torch.bfloat16, device=device)
     model.state.fill_(1.0)
     model.conv_state.fill_(1.0)

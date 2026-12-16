@@ -558,13 +558,17 @@ class GdpBlockFused:
             if self.device_index < 0:  # the typed declines without the launcher, which needs a CUDA device for its key
                 check_support(self.heads, *operands, device=self.device)
                 raise NotImplementedError(f"{NAME} serves CUDA tensors only; the entry was built for {self.device}")
-            with device_context(self.device_index):
-                block_call(*operands, self.heads, self.device_index)
-            written = (out, state, open_chunk, conv_state)
-            try:  # a graph that saved a written buffer's earlier bytes sees the write, on replayed calls too
-                self._bump(written)
-            except RuntimeError:  # an inference tensor has no version
-                self._bump([t for t in written if not t.is_inference()])
+            try:
+                with device_context(self.device_index):
+                    block_call(*operands, self.heads, self.device_index)
+            finally:  # a graph that saved a written buffer's earlier bytes sees the write, also when the launcher replays the call
+                written = (out, state, open_chunk, conv_state)
+                try:
+                    self._bump(written)
+                except (RuntimeError, TypeError):  # a torch that takes one tensor, or refuses an inference tensor
+                    for t in written:
+                        if not t.is_inference():
+                            self._bump(t)
             return out
         import torch
 
