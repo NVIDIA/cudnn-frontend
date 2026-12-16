@@ -37,7 +37,7 @@ not the entry's and an integer tensor of the other dtype are declined by name; a
 The slot vector's LENGTH is a run-time argument.
 
 Served (declined otherwise, by name): geometry ``(HEADS, KV_HEADS, HEAD_DIM, ROTARY_DIM)`` = ``(24, 4, 256, 64)``; ``page_size`` 64
-or 16; tokens 1 .. 8192 (a RUNTIME kernel argument); ``q`` / ``gate`` ``[tokens, HEADS, D]`` and ``k`` / ``v`` ``[tokens, KV_HEADS,
+or 16; tokens 1 .. 1024 (a RUNTIME kernel argument); ``q`` / ``gate`` ``[tokens, HEADS, D]`` and ``k`` / ``v`` ``[tokens, KV_HEADS,
 D]`` bf16 views with ``D`` contiguous and the other two strides whole 16-byte vectors (four views of one projection slab bind as
 they are); ``q_weight`` / ``k_weight`` bf16 ``[D]``; ``cos_sin`` bf16 ``[P, ROTARY_DIM]`` contiguous (per position ``HALF``
 cosines, then ``HALF`` sines); ``positions`` of the entry's ``position_dtype``: ``[tokens]`` (``"1d"``) or ``[3, tokens]`` with a
@@ -551,7 +551,7 @@ class AttentionPrepareDecode:
     # ---- the form and the compile key ----
     def cfg_for(self, rows: int) -> Cfg:
         """The config a call of ``rows`` tokens runs: the entry's ONE config at every served token count (a count outside
-        1 .. 8192 raises its typed decline)."""
+        1 .. 1024 raises its typed decline)."""
         validate_rows(rows)
         return self.cfg
 

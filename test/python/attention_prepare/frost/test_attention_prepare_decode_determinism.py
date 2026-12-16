@@ -57,12 +57,9 @@ from cudnn.attention_prepare.frost.kernel import prepare_decode_config as kcfg  
 pytestmark = [pytest.mark.L0]
 
 MAX_ROWS = kcfg.MAX_ROWS
-#: the token count of the replay, batch-invariance and wave cells whose every token also runs alone: more thread blocks than twelve
-#: scheduling waves hold
-WAVE_TOKENS = 1024
 ONE_ROW_FORM = "1d-p16-i64-i32"
 DETERMINISM_FORMS = (DEFAULT_FORM, ONE_ROW_FORM)
-#: the token counts a batch-invariance cell runs as ONE call besides its 1024 tokens
+#: the token counts a batch-invariance cell runs as ONE call besides the token ceiling
 INSIDE = (2, 3, 8, 16, 17, 32, 64, 160)
 ROW_OPERANDS = ("slab", "positions", "slot_mapping")
 
@@ -130,7 +127,7 @@ def check_reference(k, ops, got, label):
     return assert_twin(written, dict(q_out=got["q_out"].view(BF16), gate_out=got["gate_out"].view(BF16)), k.cfg, label=label)
 
 
-@pytest.mark.parametrize("tokens", (1, 17, 160, WAVE_TOKENS), ids=lambda tokens: f"tokens{tokens}")
+@pytest.mark.parametrize("tokens", (1, 17, 160, MAX_ROWS), ids=lambda tokens: f"tokens{tokens}")
 @pytest.mark.parametrize("form", sorted(FORMS))
 def test_replay(form, tokens):
     """Eight executions into fresh buffers under side-stream contention: every byte of ``q_out``, of ``gate_out`` and of the whole
@@ -179,18 +176,18 @@ def test_batch_invariance(form):
     thread blocks, the scheduling wave they run in and the place of its rows in the outputs."""
     dev = _device_or_skip()
     k = make_entry(dev, form)
-    ops = make_operands(WAVE_TOKENS, form, dev, seed=300, kind="structured")
+    ops = make_operands(MAX_ROWS, form, dev, seed=300, kind="structured")
     slots = ops["slot_mapping"].tolist()
     replayed = assert_replays(lambda: run(k, ops), repeats=3)
-    check_reference(k, ops, replayed, f"batch invariance {form}: the {WAVE_TOKENS}-token call")
+    check_reference(k, ops, replayed, f"batch invariance {form}: the {MAX_ROWS}-token call")
     full = per_token(replayed, slots, k.cfg.PAGE_SIZE)
-    singles = [tokens_of(k, take(ops, [t])) for t in range(WAVE_TOKENS)]
+    singles = [tokens_of(k, take(ops, [t])) for t in range(MAX_ROWS)]
     alone = {name: torch.cat([one[name] for one in singles]) for name in full}
-    assert_bitwise(alone, full, f"{form}: every token alone vs inside {WAVE_TOKENS} tokens")
+    assert_bitwise(alone, full, f"{form}: every token alone vs inside {MAX_ROWS} tokens")
     for inside in INSIDE:
         batch = tokens_of(k, take(ops, range(inside)))
         assert_bitwise(batch, {name: t[:inside] for name, t in alone.items()}, f"{form}: the first {inside} tokens as one call vs each token alone")
-    reverse = list(range(WAVE_TOKENS - 1, -1, -1))
+    reverse = list(range(MAX_ROWS - 1, -1, -1))
     flipped = tokens_of(k, take(ops, reverse))
     assert_bitwise({name: t.flip(0) for name, t in flipped.items()}, alone, f"{form}: the reversed call")
 
@@ -284,12 +281,12 @@ def test_inputs_are_unmodified():
     dev = _device_or_skip()
     launches = 0
     for form in DETERMINISM_FORMS:
-        ops = make_operands(WAVE_TOKENS, form, dev, seed=88, kind="structured")
+        ops = make_operands(MAX_ROWS, form, dev, seed=88, kind="structured")
         names = ("slab", "q_weight", "k_weight", "cos_sin", "positions", "slot_mapping")
         before = {name: ops[name].clone() for name in names}
         for arm in LAUNCH_ARMS:
             k = make_entry(dev, form, arm)
-            for tokens in (1, 17, WAVE_TOKENS):
+            for tokens in (1, 17, MAX_ROWS):
                 part = take(ops, range(tokens))
                 part_before = {name: part[name].clone() for name in ROW_OPERANDS}
                 run(k, part)
@@ -305,16 +302,16 @@ def test_inputs_are_unmodified():
 
 @pytest.mark.parametrize("form", DETERMINISM_FORMS)
 def test_crosses_scheduling_waves(form):
-    """1024 tokens are more thread blocks than one scheduling wave holds on this part (``CTAS_PER_SM`` blocks of 128 threads per
+    """The token ceiling is more thread blocks than one scheduling wave holds on this part (``CTAS_PER_SM`` blocks of 128 threads per
     SM, 28 blocks per token): asserted first, because a part on which it did not hold would not run this cell's premise.  Then eight
     executions of the 1024-token call under side-stream contention, and the tokens on both sides of every wave edge alone against
     the same tokens inside the call."""
     dev = _device_or_skip()
     k = make_entry(dev, form)
     wave = k.cfg.CTAS_PER_SM * torch.cuda.get_device_properties(dev).multi_processor_count
-    blocks = WAVE_TOKENS * k.cfg.PROGRAMS
+    blocks = MAX_ROWS * k.cfg.PROGRAMS
     assert blocks > wave, f"{blocks} thread blocks do not cross a scheduling wave of {wave} on this part: the cell's premise does not hold"
-    ops = make_operands(WAVE_TOKENS, form, dev, seed=900)
+    ops = make_operands(MAX_ROWS, form, dev, seed=900)
     slots = ops["slot_mapping"].tolist()
     full = per_token(assert_replays(lambda: run(k, ops), repeats=8), slots, k.cfg.PAGE_SIZE)
     edges = sorted(
@@ -322,35 +319,13 @@ def test_crosses_scheduling_waves(form):
             t
             for edge in range(0, blocks + 1, wave)
             for t in (edge // k.cfg.PROGRAMS - 1, edge // k.cfg.PROGRAMS, edge // k.cfg.PROGRAMS + 1)
-            if 0 <= t < WAVE_TOKENS
+            if 0 <= t < MAX_ROWS
         }
-        | {WAVE_TOKENS - 1}
+        | {MAX_ROWS - 1}
     )
     singles = [tokens_of(k, take(ops, [t])) for t in edges]
     alone = {name: torch.cat([one[name] for one in singles]) for name in full}
-    assert_bitwise(alone, pick(full, edges), f"{form}: the tokens at the wave edges ({wave} thread blocks per wave) alone vs inside {WAVE_TOKENS} tokens")
-
-
-@pytest.mark.parametrize("tokens", (MAX_ROWS, MAX_ROWS - 1), ids=lambda tokens: f"tokens{tokens}")
-def test_token_ceiling_replays_and_holds_its_tokens(tokens):
-    """ONE call at the token ceiling and one token below it (229,376 and 229,348 thread blocks: many scheduling waves).  Three
-    executions into fresh buffers under side-stream contention write one set of bytes.  Then the first token, the last token and
-    the tokens on both sides of every 1024-token boundary alone (one-token calls), and each run of 1024 tokens as a call of its
-    own, against the same tokens inside the one call: their ``q_out`` and ``gate_out`` rows and the pool rows their slots name.
-    With the batch-invariance cell (every token alone against every token inside 1024) that is every token of the one call
-    against the token alone."""
-    dev = _device_or_skip()
-    k = make_entry(dev)
-    ops = make_operands(tokens, DEFAULT_FORM, dev, seed=700 + tokens)
-    slots = ops["slot_mapping"].tolist()
-    full = per_token(assert_replays(lambda: run(k, ops), repeats=3), slots, k.cfg.PAGE_SIZE)
-    edges = sorted({t for edge in range(0, tokens + 1, WAVE_TOKENS) for t in (edge - 1, edge, edge + 1) if 0 <= t < tokens} | {tokens - 1})
-    singles = [tokens_of(k, take(ops, [t])) for t in edges]
-    alone = {name: torch.cat([one[name] for one in singles]) for name in full}
-    assert_bitwise(alone, pick(full, edges), f"the tokens at the 1024-token boundaries alone vs inside {tokens} tokens")
-    runs = [tokens_of(k, take(ops, range(begin, min(tokens, begin + WAVE_TOKENS)))) for begin in range(0, tokens, WAVE_TOKENS)]
-    chunked = {name: torch.cat([one[name] for one in runs]) for name in full}
-    assert_bitwise(chunked, full, f"calls of at most {WAVE_TOKENS} tokens vs ONE call of {tokens} tokens")
+    assert_bitwise(alone, pick(full, edges), f"{form}: the tokens at the wave edges ({wave} thread blocks per wave) alone vs inside {MAX_ROWS} tokens")
 
 
 def test_row_ceiling_and_the_empty_call_are_typed_declines():

@@ -3318,7 +3318,7 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 | `gemm/frost/projection_decode/test_fp8_projection_decode_determinism.py` | `Fp8ProjectionDecode` (the FP8 split-K projection for decode rows, `ProjectionGeometry(OUT_FEATURES, IN_FEATURES)` at a fixed `split_k` and a fixed `scale_form`) | BF16 output `out` (the entry's only result) | — (inference-only step kernel; no backward) |
 | `norm/frost/test_add_norm_quant_decode_determinism.py` | `AddNormQuantDecode` (the add + RMSNorm + quantize decode step, hidden 5120, rows 1 .. 8192) | the updated BF16 residual, BF16 output `out`, FP8 E4M3 or packed E2M1 `codes`, the NVFP4 E4M3 block `scales` or the row form's FP32 row `scales` | — (inference-only step kernel; no backward) |
 | `norm/frost/test_norm_pair_quant_decode_determinism.py` | `NormPairQuantDecode` (the norm pair + quantize decode step, hidden 5120 per half, rows 1 .. 1024) | E4M3 `codes` of both halves, one FP32 scale per row (`scales`) | — (inference-only step kernel; no backward) |
-| `attention_prepare/frost/test_attention_prepare_decode_determinism.py` | `AttentionPrepareDecode` (the attention preparation decode step, 24 query and 4 key/value heads of width 256, tokens 1 .. 8192) | BF16 `q_out` and `gate_out`, the K and V rows of the paged cache | — (inference-only step kernel; no backward) |
+| `attention_prepare/frost/test_attention_prepare_decode_determinism.py` | `AttentionPrepareDecode` (the attention preparation decode step, 24 query and 4 key/value heads of width 256, tokens 1 .. 1024) | BF16 `q_out` and `gate_out`, the K and V rows of the paged cache | — (inference-only step kernel; no backward) |
 | `row_quantize/frost/test_row_quantize_fp4_decode_determinism.py` | `RowQuantizeFp4Decode` (the FP4 row quantization decode step, width 5120, rows 1 .. 8192) | packed E2M1 `codes`, the E4M3 block `scales` in the 128 x 4 layout | — (inference-only step kernel; no backward) |
 | `row_quantize/frost/test_row_quantize_fp8_decode_determinism.py` | `RowQuantizeFp8Decode` (the FP8 row quantization decode step, width 5120, 10240 or 17408, rows 1 .. 1024) | E4M3 `codes`, one FP32 scale per row (`scales`) | — (inference-only step kernel; no backward) |
 | `row_argmax/frost/test_row_argmax_decode_determinism.py` | `RowArgmaxDecode` (the row argmax decode step, width 65536, rows 1 .. 1024, without a table or through an int32 / int64 id table) | the INT32 or INT64 result vector `out` (the entry's only result) | — (inference-only step kernel; no backward) |
@@ -7386,7 +7386,7 @@ differ only in those control instructions.
 `attention_prepare/frost/test_attention_prepare_decode_determinism.py` pins `cudnn.AttentionPrepareDecode` (one launch per decode
 step: the RMSNorm of the query and key rows with their `(1 + weight)` gain, the rotary rotation of their first 64 elements, the copy
 of the gate rows, and the scatter of the prepared key rows and of the value rows into a paged cache through the slot vector; geometry
-24 query heads, 4 key/value heads, head width 256; tokens 1 .. 8192).  Forward only: the entry is an inference step with no backward
+24 query heads, 4 key/value heads, head width 256; tokens 1 .. 1024).  Forward only: the entry is an inference step with no backward
 entry point, no gradient and no state, so there is no backward case.  Every comparison is raw bytes over every buffer a launch writes:
 `q_out`, `gate_out` and the two pools, compared as the whole packed cache (canary rows included) or, across batch layouts, per token
 as the K and V rows its slot names.  The suite runs one form per position form -- three position rows on a 64-row page with int64
@@ -7416,13 +7416,12 @@ bitwise) and gates the goldens.
 | `test_slots_decide_pool_rows_and_nothing_else` | L0 | position form; nine tokens under six slot vectors -- all live (both sides of a page edge, the pool's last row), with negative slots, with a slot at the pool's end and one past it, 4 entries, 1 entry, empty; each replayed three times: `q_out` and `gate_out` are byte-identical in all six, a live token's pool rows are those of the all-live call, every other pool row holds its canary | 2 |
 | `test_inputs_are_unmodified` | L0 | position form x launch arm x tokens 1 / 17 / 1024, caller-owned and entry-owned outputs (36 launches): the slab, the weights, the table, the positions and the slot vector hold their bytes | 1 |
 | `test_crosses_scheduling_waves` | L0 | position form; the premise (the 1024-token grid exceeds one scheduling wave on this part) is asserted first; eight executions at 1024 tokens; the tokens on both sides of every wave edge alone vs inside | 2 |
-| `test_token_ceiling_replays_and_holds_its_tokens` | L0 | tokens 8192 / 8191 of the default form (the tokens of one prompt, and one below: 229,376 and 229,348 thread blocks); three executions of the ONE call into fresh buffers under side-stream contention; the first token, the last token and the tokens on both sides of every 1024-token boundary alone vs inside the call; each run of 1024 tokens as a call of its own vs the same tokens of the one call (`q_out`, `gate_out` and the pool rows their slots name) | 2 |
-| `test_row_ceiling_and_the_empty_call_are_typed_declines` | L0 | 8193 tokens is a `NotImplementedError`, zero tokens a `ValueError`; never a launch (the outputs and the pools are untouched), never another provider | 1 |
+| `test_row_ceiling_and_the_empty_call_are_typed_declines` | L0 | 1025 tokens is a `NotImplementedError`, zero tokens a `ValueError`; never a launch (the outputs and the pools are untouched), never another provider | 1 |
 | `test_golden` | L0 | four cases: three executions, the reference, the wait and the release + wait arms on the same operands, the saved hashes of `q_out`, `gate_out` and the whole packed cache | 4 |
 
-Collected: 41 cases, all on a device.  Replay executions: `test_replay` 20 x 8 = 160; `test_batch_invariance` 2 x 3 of the 1024-token
+Collected: 39 cases, all on a device.  Replay executions: `test_replay` 20 x 8 = 160; `test_batch_invariance` 2 x 3 of the 1024-token
 call and 2 x 1,024 of a token alone; `test_slots_decide_pool_rows_and_nothing_else` 2 x 6 x 3; `test_crosses_scheduling_waves` 2 x 8;
-`test_token_ceiling_replays_and_holds_its_tokens` 2 x 3; `test_golden` 4 x 3.
+`test_golden` 4 x 3.
 
 Golden sets: `attention-prepare-decode-<form>-<slots>-rows9`, four files in `c84dd9abaee769b4/`, the first goldens of this API --
 `3d-p64-i64-i64-full-rows9` and `1d-p16-i64-i32-full-rows9` (nine tokens, one slot per token) and `3d-p64-i64-i64-short-rows9` and
@@ -7435,8 +7434,7 @@ for every arm.  The prepared values follow the part's approximate division and r
 this runtime, not a claim across GPU architectures.  A new set is owed with a stated reason when the sum tree or the rounding chain
 changes.
 
-GPU coverage: cc 10.0 (replay, batch invariance and goldens).  cc 10.3 and cc 10.7 have no golden set
-(their first device runs are in the row-ceiling record at the end of this section): the entry admits
+GPU coverage: cc 10.0 (replay, batch invariance and goldens).  cc 10.3 and cc 10.7 have not been run on a device: the entry admits
 compute capability 10.x and the status page reads "SM103: Unverified" and, for SM107, "Unverified"; a run there skips the four golden
 cases (no set for its runtime) -- a coverage gap, not a pass.  cc 9.0 and cc 12.x are declined by type.  Every run below is one
 pytest run per command on one visible device, from `test/python`; `<suite>` =
@@ -7488,26 +7486,6 @@ forms x two page sizes x two position dtypes x two slot dtypes x three launch ar
 `sm_107a` with the CUDA 13.4 compiler and for `sm_100a` and `sm_103a` with the CUDA 12.9 compiler: 240 renderings, 48 distinct
 images per target and flavour.  The PTX text of the two flavours is identical apart from its `.version` line in 48 of 48 forms for
 `sm_100a` and in 48 of 48 for `sm_103a`.
-
-Token-ceiling change, run record (2026-12-16 UTC).  A later commit raises the served token ceiling from 1024 to 8192 (one prompt of 8192
-tokens).  It changes the host limit only: the kernel source and its pinned renderings are unchanged, and the four golden files are
-unchanged (their cases are calls of 9 tokens).  `<suite>` gains `test_token_ceiling_replays_and_holds_its_tokens` (2 cases; 41 in all):
-ONE call of 8192 and of 8191 tokens, three executions under side-stream contention, then the first token, the last token and the tokens
-on both sides of every 1024-token boundary alone and each run of 1024 tokens as a call of its own against the same tokens inside the one
-call.  `<module>` gains `test_matches_the_twin_at_the_token_ceiling` (4 cases; 166 in all): the positions of one sequence with a
-distinct slot per token, the whole call against the PyTorch twin and against the same operands 1024 tokens per call into one fresh
-cache.  Every run below is one in-process pytest session from `test/python` of a clean tree at that commit on one visible device, the
-goldens strict and the test memory gate armed (`CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" CUDNN_TEST_SHARED_GPU=1`), with
-cuDNN 92700 and nvidia-cutlass-dsl 4.8.0; these are correctness runs, and no timing was taken.
-- cc 10.0, the part and runtime of the committed set (148 SMs; x86 host, Python 3.10, torch 2.13.0+cu130): `<suite>` -> 41 passed, 0
-  skipped against the unchanged four files; the four token-ceiling cases of `<module>` and its typed-decline case -> 5 passed.
-- cc 10.0 (a GB200, 152 SMs; aarch64 host, Python 3.12, torch 2.14.0+cu130) and cc 10.7 (a VR200-class part, 212 SMs; the same
-  software), `pytest attention_prepare/frost -m L0 -q -ra` on each: `<suite>` 37 passed and its four golden cases not compared;
-  `<module>` 165 passed, 1 skipped (the two-device case).
-- cc 10.3 (a GB300, 152 SMs; the same software), both modules whole: `<suite>` 37 passed and its four golden cases not
-  compared; `<module>` 165 passed, 1 skipped (the two-device case).
-A golden case "not compared" stops at "no golden for ..." under the strict variable: no set of this suite is committed for the runtime
-key of that part -- a coverage gap, not a pass and not a byte difference.  cc 10.3 and cc 10.7 stay unverified on the status page.
 
 ### SwiGLU FP4 gate / up product for decode rows: replay and batch invariance at every row count, goldens per token tile
 

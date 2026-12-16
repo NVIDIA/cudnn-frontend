@@ -939,7 +939,7 @@ for replay, batch-invariance, and stress-test results.
   offsets 16, 8, 4, 2, 1, a butterfly over the four warp sums) -- never of
   the token count, of the part or of a knob -- and nothing of another token
   or head enters a head row's thread block. A token alone writes the bytes it
-  writes inside a call of up to 8192 tokens, at any place and among any
+  writes inside a call of up to 1024 tokens, at any place and among any
   neighbours: its `q_out` and `gate_out` rows and the K and V pool rows of its
   slot. Which pool rows a call writes follows the slot vector (a negative
   slot, a slot at or past the pools' capacity and a token past the vector's
@@ -950,8 +950,7 @@ for replay, batch-invariance, and stress-test results.
   a call that breaks it has two thread blocks writing one pool row, and the
   status does not cover it. SM100 is verified on cc 10.0 (148 SMs) with the
   committed goldens of that one runtime, under both compiler flavours of
-  CuTe DSL 4.8.0. cc 10.3 and cc 10.7 have no golden set (the suite ran
-  there without the golden comparison), so SM103 and SM107
+  CuTe DSL 4.8.0. cc 10.3 and cc 10.7 have not been run, so SM103 and SM107
   are unverified: the entry admits compute capability 10.x, the kernel's
   rendering is pinned for the `sm_100a`, `sm_103a` and `sm_107a` targets,
   and cc 10.7 needs the DSL's CUDA 13 compiler flavour. SM90 and SM120 are

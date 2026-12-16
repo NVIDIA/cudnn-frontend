@@ -1613,8 +1613,9 @@ def test_matches_the_reference(form, kind):
 
 @pytest.fixture(scope="module")
 def ceiling_operands():
-    """One random operand set of ``MAX_ROWS`` rows per device and, per residual function, the fp64 bracket of each of its slabs of
-    ``WAVE_ROWS`` rows: built by the first cell that asks and dropped when the module's cells are through."""
+    """One operand set of ``MAX_ROWS`` rows of ONE operand kind at a time and, per residual function, the fp64 bracket of each of its
+    slabs of ``WAVE_ROWS`` rows: built by the first cell of a kind that asks, dropped when a cell of the other kind asks (the cells
+    run kind by kind) and when the module's cells are through."""
     cache = {}
     yield cache
     cache.clear()
@@ -1634,20 +1635,25 @@ def _logical(got, quant, rows):
 
 
 @pytest.mark.parametrize("form", sorted(FORMS))
-def test_matches_the_reference_at_the_row_ceiling(form, ceiling_operands):
+@pytest.mark.parametrize("kind", ("random", "structured"))
+def test_matches_the_reference_at_the_row_ceiling(form, kind, ceiling_operands):
     """ONE call of every form at the row ceiling and ONE call one row below it (8192 rows: 64 whole scale tiles and the last served
-    element index; 8191 rows: the last scale tile a partial one; either is many scheduling waves), random operands.  The 8192-row call
-    is held to the references of ``test_matches_the_reference``, slab by slab of 1024 rows (the references are row-wise, and a slab is
-    the operand count they run at there).  It is then compared with the entry called on the same operands 1024 rows at a time: every
-    byte of the residual and of every output is equal, so the row count moved nothing.  The 8191-row call writes, on its rows, the
-    bytes of the 8192-row call, and its last slab -- 1023 rows, with the pad row of its scale tile -- is held to the references by
-    itself.  A form that does not write the bf16 value is checked against its twin form's, as at the smaller row counts."""
+    element index; 8191 rows: the last scale tile a partial one; either is many scheduling waves), on random and on structured
+    operands (the kinds of ``test_matches_the_reference``: every structured row carries large entries, zero blocks, sign runs and
+    negative zeros, so every slab of the call holds them).  The 8192-row call is held to the references of
+    ``test_matches_the_reference``, slab by slab of 1024 rows (the references are row-wise, and a slab is the operand count they run
+    at there; as there, the count off the true nearest is bounded on random operands only).  It is then compared with the entry
+    called on the same operands 1024 rows at a time: every byte of the residual and of every output is equal, so the row count moved
+    nothing.  The 8191-row call writes, on its rows, the bytes of the 8192-row call, and its last slab -- 1023 rows, with the pad row
+    of its scale tile -- is held to the references by itself.  A form that does not write the bf16 value is checked against its twin
+    form's, as at the smaller row counts."""
     dev = _device_or_skip()
     add, store, bf16, quant = FORMS[form]
     rows, below = kcfg.MAX_ROWS, kcfg.MAX_ROWS - 1
     assert rows % WAVE_ROWS == 0 and below % kcfg.SF_TILE_ROWS == kcfg.SF_TILE_ROWS - 1, "whole slabs; one row below the ceiling leaves a pad row"
-    if "operands" not in ceiling_operands:
-        ceiling_operands["operands"] = make_operands(rows, HIDDEN, dev, seed=29)
+    if ceiling_operands.get("kind") != kind:
+        ceiling_operands.clear()
+        ceiling_operands.update(kind=kind, operands=make_operands(rows, HIDDEN, dev, seed=29, kind=kind))
     x, res0, w = ceiling_operands["operands"]
     if ("bracket", add) not in ceiling_operands:
         ceiling_operands[("bracket", add)] = [y_bracket(x[b : b + WAVE_ROWS], res0[b : b + WAVE_ROWS], w, add) for b in range(0, rows, WAVE_ROWS)]
@@ -1660,13 +1666,13 @@ def test_matches_the_reference_at_the_row_ceiling(form, ceiling_operands):
     y = None
     if twin is not None:
         ref = _snap(twin, x, res0, w, scale)
-        _assert_same(whole, ref, f"{form} rows {rows}: against the form that also writes bf16", names=list(whole))
+        _assert_same(whole, ref, f"{form} {kind} rows {rows}: against the form that also writes bf16", names=list(whole))
         y = ref["out"]
     for index, begin in enumerate(range(0, rows, WAVE_ROWS)):
         end = begin + WAVE_ROWS
-        label = f"{form} rows {begin} .. {end - 1} of ONE call of {rows} rows"
+        label = f"{form} {kind} rows {begin} .. {end - 1} of ONE call of {rows} rows"
         if twin is not None:
-            assert_y(y[begin:end], x[begin:end], res0[begin:end], w, add, share_bound=True, label=label + " (twin)", bracket=brackets[index])
+            assert_y(y[begin:end], x[begin:end], res0[begin:end], w, add, share_bound=kind == "random", label=label + " (twin)", bracket=brackets[index])
         assert_reference(
             form,
             _slab(whole, quant, begin, end),
@@ -1675,18 +1681,18 @@ def test_matches_the_reference_at_the_row_ceiling(form, ceiling_operands):
             w,
             scale,
             y=None if y is None else y[begin:end],
-            share_bound=True,
+            share_bound=kind == "random",
             label=label,
             bracket=brackets[index],
         )
     # the same operands, 1024 rows per call: the bytes of the one call
     pieces = [_logical(_snap(k, x[b : b + WAVE_ROWS], res0[b : b + WAVE_ROWS], w, scale), quant, WAVE_ROWS) for b in range(0, rows, WAVE_ROWS)]
     chunked = {name: torch.cat([piece[name] for piece in pieces]) for name in whole}
-    _assert_same(_logical(whole, quant, rows), chunked, f"{form}: ONE call of {rows} rows against {len(pieces)} calls of {WAVE_ROWS} rows")
+    _assert_same(_logical(whole, quant, rows), chunked, f"{form} {kind}: ONE call of {rows} rows against {len(pieces)} calls of {WAVE_ROWS} rows")
     # one row below the ceiling: the bytes of the 8192-row call on its rows, and its last slab against the references by itself
     lower = _snap(k, x[:below], res0[:below], w, scale)
     want = {name: t[:below] for name, t in _logical(whole, quant, rows).items()}
-    _assert_same(_logical(lower, quant, below), want, f"{form}: ONE call of {below} rows against its rows inside the call of {rows} rows")
+    _assert_same(_logical(lower, quant, below), want, f"{form} {kind}: ONE call of {below} rows against its rows inside the call of {rows} rows")
     begin = rows - WAVE_ROWS
     assert_reference(
         form,
@@ -1696,7 +1702,7 @@ def test_matches_the_reference_at_the_row_ceiling(form, ceiling_operands):
         w,
         scale,
         y=None if y is None else y[begin:below],
-        label=f"{form} rows {begin} .. {below - 1} of ONE call of {below} rows",
+        label=f"{form} {kind} rows {begin} .. {below - 1} of ONE call of {below} rows",
         bracket=tuple(t[: below - begin] for t in brackets[-1]),
     )
     assert len(k.compiled) == 1, "the compiled kernel of every other row count served the ceiling"
