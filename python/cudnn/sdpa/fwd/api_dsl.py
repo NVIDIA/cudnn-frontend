@@ -4349,6 +4349,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 d_v=int(self.head_dim_v),
                 gathered=bool(self.paged) and int(self.paged_page_size or 0) in BI_GATHER_PAGES,
                 o_matches_qkv=self.o_desc.dtype == self.q_desc.dtype,
+                low_bit_kv=self._low_bit_kv,
+                o_scale=self.o_scale,
             )
         elif selected is not None and getattr(selected, "implementation", None) == fp8_swap_ab.NAME:
             reason = fp8_swap_ab.cluster_reduce_decline(

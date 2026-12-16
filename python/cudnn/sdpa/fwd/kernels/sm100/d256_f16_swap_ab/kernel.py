@@ -3680,6 +3680,8 @@ def cluster_combine_supported(d_qk: int, d_v: int) -> bool:
             and 0 < d_v <= CFG.TILE_O
             and d_v % 32 == 0
             and CFG.DTYPE_O == CFG.DTYPE_QKV
+            and not MIXED_FP8_KV  # _bi_fold_quad applies no descale_v
+            and not O_SCALE
         )
     return bool(
         2 <= SPLIT_KV <= _FOLD_MAX_SPLITS

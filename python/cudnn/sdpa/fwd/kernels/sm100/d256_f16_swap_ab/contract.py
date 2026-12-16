@@ -28,7 +28,7 @@ BI_FOLD_SPLITS = (2, 8)
 BI_FOLD_VERIFIED_CCS = ((10, 0), (10, 7))
 
 
-def bi_cluster_fold_decline(*, device_cc, split_kv, kv_chunk_split, d_v, gathered, o_matches_qkv=True):
+def bi_cluster_fold_decline(*, device_cc, split_kv, kv_chunk_split, d_v, gathered, o_matches_qkv=True, low_bit_kv=False, o_scale=False):
     """Why ``CLUSTER_K_REDUCE=1`` is not served on the batch-invariant swap-AB placement, or None. Read by the class's rows
     (``batch_invariant.placement_mismatch``), the standalone adapter and the heuristics' proposal."""
     lo, hi = BI_FOLD_SPLITS
@@ -44,6 +44,9 @@ def bi_cluster_fold_decline(*, device_cc, split_kv, kv_chunk_split, d_v, gathere
         return "CLUSTER_K_REDUCE=1 on the batch-invariant class keeps the ordered fixup over gathered pages (1, 2 or 4 keys)"
     if not o_matches_qkv:
         return "CLUSTER_K_REDUCE=1 stores O in the Q/K/V half type"
+    if low_bit_kv or o_scale:
+        # The fold rounds acc * inv with no descale_v; FP8 K/V keep the scaled fixup.
+        return "CLUSTER_K_REDUCE=1 on the batch-invariant class folds half K/V without descale_v; FP8 K/V keep the two-launch split"
     return None
 
 

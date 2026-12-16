@@ -128,6 +128,8 @@ def cluster_fold_decline(facts, knobs):
         kv_chunk_split=knobs.kv_chunk_split or 0,
         d_v=facts.d_v,
         gathered=bool(facts.has_paged_kv) and facts.page_size in BI_GATHER_PAGES,
+        low_bit_kv=not facts.uniform_dtype,
+        o_scale=facts.kv_descale_v_t is not None,
     )
 
 
