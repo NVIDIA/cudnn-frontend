@@ -25,12 +25,14 @@ orientation values of single runs, each launched from Python). Both run on the s
 stack, `native`, unless `--stack` names another: it runs every block on a kernel that works on the stored weights, and
 the plain decode records its step once as a launch sequence and replays it for every token. Seven are entries of
 cuDNN Frontend: the fused linear-attention step, the residual add + RMSNorm + quantise in its five forms, the 8-bit
-in-projection (on compute capability 10.0), the fused 4-bit gate / up step of the MLP, the attention preparation, which
+in-projection (on compute capability 10.0, 10.3 and 10.7), the fused 4-bit gate / up step of the MLP, the attention
+preparation, which
 writes the attention cache as a pool of pages, the attention gate + quantise and the 4-bit quantise in front of the
 output head (on compute capability 10.x). Four are calls of a library, FlashInfer, on compute capability 10.x: the
 MLP's down multiply and the output head on the 4-bit format, the out-projections on the 8-bit one, and the paged decode
-attention over the pool of pages the attention preparation writes. On compute capability 10.0 at 148 SMs, the class
-that ran, a step of the 64-layer model is 484 launches on these kernels (cuDNN Frontend 338, FlashInfer 145, PyTorch's
+attention over the pool of pages the attention preparation writes. On compute capability 10.0 at 148 SMs, 10.3 at
+152 SMs and 10.7 at 212 SMs, the classes that ran, a step of the 64-layer model is 484 launches on these kernels
+(cuDNN Frontend 338, FlashInfer 145, PyTorch's
 gather 1) and no block is on a fallback row. Every block is checked against the reference, every launch of the traced
 steps against the plan, and an entry's kernel by its name, its order, its count and the launch shape the entry itself
 states; which of its kernels the library launches for a call is the library's choice, and a run prints it.
@@ -106,7 +108,7 @@ python samples/models/run.py --stack fe-entries    # a functional-validation sta
 python samples/models/run.py --prompt-route prompt-pass   # the prompt in prompt passes instead of decode steps: reference chains today, no speed stated
 
 # A checkpoint is your own download: the samples fetch nothing. 22 GB of disk; a GPU of compute capability 10.x with
-# about 28 GiB free on 10.0 (qwen_dense/README.md has the details).
+# about 28 GiB free on 10.0, 10.3 and 10.7 (qwen_dense/README.md has the details).
 pip install -r samples/models/requirements.txt     # tokenizers, jinja2, safetensors: only for a checkpoint; brings the hf command
 hf download nvidia/Qwen3.8-27B-NVFP4 --local-dir /data/Qwen3.8-27B-NVFP4
 python samples/models/run.py --model /data/Qwen3.8-27B-NVFP4 --prompt "Why is the sky blue?" --max-tokens 256

@@ -40,10 +40,10 @@ serves"); a run without them stops with an ERROR that names the package.  The de
 needs a GPU of compute capability 10.x or 12.x.
 With --model: pip install -r samples/models/requirements.txt first.  The checkpoint is your own download (nothing is
 fetched); the 27B checkpoint needs 22 GB of disk and, on the stack native, about 28 GiB of free GPU memory on compute
-capability 10.0 and about 32 GiB on the other 10.x classes: a weight its kernels multiply is kept on its stored format,
-without a bf16 copy.  The functional-validation stacks, by --stack alone: fe-entries, about 37 GiB on compute capability
-10.0, about 41 GiB on the other 10.x classes, about 57 GiB elsewhere; fe-cublas, which holds a bf16 copy of every
-weight, about 57 GiB.
+capability 10.0, 10.3 and 10.7: a weight its kernels multiply is kept on its stored format, without a bf16 copy.  The
+functional-validation stacks, by --stack alone: fe-entries, about 37 GiB on compute capability 10.0, 10.3 and 10.7 and
+about 60 GiB on compute capability 12.x; fe-cublas, which holds a bf16 copy of every weight, about 57 GiB (about 60 GiB
+on compute capability 12.x).
 A prompt goes through the decode step, one step per prompt token, unless --prompt-route prompt-pass feeds it in prompt
 passes.  A run on that route keeps a bf16 copy of every weight a pass multiplies on beside what its stack holds: with
 the 27B checkpoint about 51 GiB of bf16 copies more on the stack native.
@@ -52,11 +52,12 @@ launched from Python.  With --model it needs a draft vocabulary (--draft-vocab F
     python samples/models/run.py --model DIR --draft-tokens 5 --draft-vocab FILE --prompt TEXT
 With the 27B checkpoint, a list of 65,536 ids and the default context length a run asks for about 61 GiB of free GPU
 memory on the stack fe-cublas (about 64 GiB on compute capability 12.x), on the stack fe-entries for about 44 GiB on
-compute capability 10.0, about 48 GiB on the other 10.x classes and about 64 GiB elsewhere, and on the stack native,
-whose library rows need FlashInfer and its kernel-binary package, for about 33 GiB on compute capability 10.0 and about
-37 GiB on the other 10.x classes: the model as a plain run holds it, a state of six tokens per sequence, and the drafter
-with the bf16 copies its reference blocks multiply on.  Only compute capability 10.0 has run with draft tokens: the
-figures of the other classes are the plan's, and no run was made there.
+compute capability 10.0, 10.3 and 10.7 and about 64 GiB on compute capability 12.x, and on the stack native, whose
+library rows need FlashInfer and its kernel-binary package, for about 33 GiB on compute capability 10.0, 10.3 and 10.7:
+the model as a
+plain run holds it, a state of six tokens per sequence, and the drafter with the bf16 copies its reference blocks
+multiply on.  Only compute capability 10.0 has run with draft tokens: the figures of the other classes are the plan's,
+and no run was made there.
 The generated text goes to standard output; every other line of a run goes to standard error.
 The checkpoint, the memory, the checks, a request body field by field, what a run with draft tokens proves per stack,
 the speculative configuration key by key and every flag: samples/models/qwen_dense/README.md
