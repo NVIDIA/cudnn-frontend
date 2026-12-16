@@ -76,13 +76,37 @@ def part_for(device: int, cls: RmsNormClass, knobs: Optional[Knobs] = None) -> t
     return part, info.sm_count
 
 
-def grid_for(knobs: Knobs, cls: RmsNormClass, rows: int, part: Part, sm_count: int) -> int:
+def grid_for(knobs: Knobs, cls: RmsNormClass, rows: int, part: Part, sm_count: int, ctas: Optional[int] = None) -> int:
     """Clusters of the launch (CTAs, for one-CTA placements): one per row group; a persistent placement caps them at
-    the CTAs the device holds at once."""
+    the CTAs the device holds at once, by the occupancy estimate and, given ``ctas``, the CTAs per SM of the compiled
+    kernel (:func:`compiled_ctas`), by those too, so that no CTA of the launch waits for another to finish. A
+    ``one_wave`` placement takes every row group, which the estimate holds."""
     groups = -(-rows // knobs.rows_per_cta)
-    if not knobs.persistent:
+    if not knobs.persistent or knobs.one_wave:
         return groups
-    return max(1, min(groups, resident_grid(knobs, cls, part, sm_count)))
+    cap = resident_grid(knobs, cls, part, sm_count)
+    if ctas is not None:
+        cap = min(cap, ctas * sm_count // knobs.cluster)
+    return max(1, min(groups, cap))
+
+
+def compiled_ctas(compiled, knobs: Knobs, cls: RmsNormClass, device: int) -> Optional[int]:
+    """CTAs of a compiled placement's kernel that one SM of ``device`` holds at once, by the driver's occupancy query at
+    the placement's shared memory: the estimate's own limits at the kernel's registers. None without the kernel's
+    device image (the compiled cache disabled), or when the driver cannot answer, which a warning reports."""
+    from cudnn._device import kernel_occupancy
+    from cudnn.frost.compiled_cache import device_binary
+
+    from ._heuristic import shared_bytes
+
+    binary = device_binary(compiled.launch)
+    if binary is None:
+        return None
+    try:
+        return kernel_occupancy(binary, device, knobs.cta_threads, shared_bytes(knobs, cls))
+    except RuntimeError as exc:
+        logger.warning("batch_invariant_rmsnorm could not query the occupancy of its kernel on device %d: %s", device, exc)
+        return None
 
 
 def schedule_for(cls: RmsNormClass, rows: int, part: Part, sm_count: int, knobs: Optional[Knobs] = None, pdl: bool = False) -> Schedule:
@@ -113,15 +137,17 @@ def select_schedule(
     quant: Optional[QuantEpilogue] = None,
     fp32_sum: bool = False,
     pdl: bool = False,
+    zero_centered: str = "",
 ) -> Schedule:
     """The schedule of one launch shape on ``device``; ``residual`` normalizes the sum of two rows (unrounded with
-    ``fp32_sum``), ``quant`` encodes Y, and ``pdl`` launches with programmatic dependent launch.
+    ``fp32_sum``), ``quant`` encodes Y, ``pdl`` launches with programmatic dependent launch, and ``zero_centered``
+    scales by ``1 + w`` rounded to that dtype.
 
     ``knobs`` pins a placement; any well-formed one gives the same bits.
     """
     if rows <= 0 or rows >= 2**31:
         raise NotImplementedError("batch_invariant_rmsnorm requires a positive int32 row count")
-    cls = class_for(hidden, in_dtype, residual, quant, fp32_sum)
+    cls = class_for(hidden, in_dtype, residual, quant, fp32_sum, zero_centered)
     return schedule_for(cls, rows, *part_for(device, cls, knobs), knobs, pdl)
 
 

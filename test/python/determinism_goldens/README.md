@@ -958,6 +958,62 @@ Measured on GB300 (SM103), CUDA 13.5, PyTorch 2.15.0a0, CuTe DSL 4.8.0, on `0e21
 rejected). On SM100 the 9 replay and int32 equality cases pass (independent review run, same kernels and tests). On
 Rubin (SM107) the file passes. SM100 dtype rejections are unverified.
 
+### Batch-invariant RMSNorm: zero-centered scale (2026-12-14)
+
+Under the `BATCH_INVARIANT` note, the rmsnorm scale may be `pygraph.add` of the weight and a one-element pass-by-value
+1: a graph constant, or a host FP32 tensor bound at execute. The add's output dtype, FP32, FP16 or BF16, is the
+rounding of `1 + w`. A row's bytes are those of the class without it over the FP32 weight `rd(add.rn(w, 1))`. Tests
+draw the weight near zero, with exponents down to 2^-30 and exact 0 and -1: the FP32 add rounds for the smallest values,
+and the three roundings give different bytes.
+
+**SM100 results** (148 SMs, driver 590.47; on `631709bad` plus this change; cuDNN 9.28.1, CuTe DSL 4.8.1, PyTorch
+2.13.0+cu130, TVM-FFI 0.1.13.post3):
+- L0 of the [batch-invariant RMSNorm suite](../norm/batch_invariant/README.md), goldens compared strictly: 876 cases,
+  89 of them new. 872 passed; 4 skipped where the backend itself rejects the graph without the note, as before.
+- L1: 146 cases, 12 of them new. All passed.
+- The norm graph suites, the import boundaries and the batch-invariant quantizers: 1781 passed. 33 skipped: goldens of
+  other runtimes, two GPUs, SM89, a `--repro` case, 16-bit-only FlashInfer quantizers.
+- GB200 (152 SMs, the same software), before the persistent-grid cap: the 103 zero-centered and staging cases of L0
+  and L1 passed. The 4 goldens were skipped there: they exist for the runtime above only. With the cap, the benchmark
+  sweep's batch-invariance check (a sample of rows run alone against the full batch) passed in all 1467 cells.
+- SM103 and SM107 were not run.
+
+Coverage:
+
+- **Replays and the exact model:** every graph kind once under an FP32-rounded scale (RMSNorm, both residual adds, FP8
+  `div`, NVFP4, MXFP4, MXFP8, NVFP4 over 32 with both layouts and a BF16 copy of Y, 1x128 FP8), plus an FP64
+  reference. Also RMSNorm rounded to BF16 and to FP16 (granules of 8 and of one element), and in FP32 over an FP32
+  weight, FP16 rows and granules of one and two elements; and the residual add of the FP32 sum under `enable_pdl`. L1
+  adds each residual add under each quantization.
+- **Batch invariance:** each of those graphs under reordered, duplicated and truncated rows and changed neighbours.
+  RMSNorm also against training, and RMSNorm and the residual add of the FP32 sum through row-count overrides.
+- **Placements:** staged, row-group (several tokens and heads), one-element-granule and NVFP4 placements at their
+  grids and at grids of 1 and 7.
+- **Graph shapes:** QK-norm query and key heads, packed and heads-major.
+- **The offset:**
+  - a graph constant or a tensor bound at execute, in either operand order, computes the class; a bound 2.0 and a
+    bound FP64 tensor are rejected;
+  - declined: an FP64 sum, an FP16 host offset, a constant 2.0, and an offset added twice.
+- **Routing:** a residual add with a zero-centered scale defers to plan selection under the note. Without the note
+  it keeps the classic validation, whose backend rejection is the same as on `631709bad`.
+- **FlashInfer 0.7.6:**
+  - `gemma_rmsnorm` (2-D, and QK views of 8 and 32 heads of 128 and 256): within 1 BF16 ulp, at least 99.998% of
+    elements equal;
+  - `gemma_fused_add_rmsnorm`: Y within 1 ulp, at least 99.993% equal; the sum is equal.
+  - Measured over H = 512 to 16384 and 1 to 16384 rows, on SM100 and on GB200.
+- **Goldens:** 4 new [goldens](../norm/batch_invariant/goldens/) at H=4096, inference and training, for RMSNorm and
+  the residual add of the FP32 sum. Their inverse RMS and stored sum equal the goldens without the scale; only Y
+  differs. All 54 goldens of this runtime passed strict comparison.
+
+**Persistent grid:** a persistent launch's grid is now capped at the CTAs per SM the driver's occupancy query reports
+for the compiled kernel. Bits are unchanged: every placement and grid test above ran with it. The new L0 cases check
+that the cap equals min(estimate, occupancy), that the grid follows the query down to one CTA per SM, and that the
+estimate stays when no device image is at hand.
+
+**Kernel code:** the 24 configurations of a GB200 sweep sample compile to the same SASS on `631709bad` and with this
+change. Their zero-centered builds add 8 to 32 instructions. Register counts change by at most 5, with no local memory
+and the QK-norm kernels still at 32.
+
 ### Batch-invariant RMSNorm: PDL, the FP32 sum, a copy of Y, both scale layouts, NVFP4 over 32, 1x128 FP8 (2026-12-09)
 
 Under the `BATCH_INVARIANT` note: `pygraph.rmsnorm(..., enable_pdl=True)`; the residual add with its sum kept virtual
@@ -7169,7 +7225,7 @@ skips with the entry's own decline).  No kernel of this entry was launched in th
 ### FP8 projection for decode rows: replay and batch invariance at every row count, goldens per byte class and token tile
 
 `gemm/frost/projection_decode/test_fp8_projection_decode_determinism.py` pins `cudnn.Fp8ProjectionDecode` (an FP8 E4M3 weight times FP8
-E4M3 activations to bf16, 1 .. 32 rows, one launch) at its seven served byte classes: `ProjectionGeometry(4608, 8192)` at `split_k` 4 and
+E4M3 activations to bf16, one launch; the goldens cover 1 .. 32 rows) at its seven served byte classes: `ProjectionGeometry(4608, 8192)` at `split_k` 4 and
 at `split_k` 2, `ProjectionGeometry(8192, 2048)` at `split_k` 2 and -- since 2026-11-13 -- `ProjectionGeometry(5120, 6144)` at `split_k`
 4 and at `split_k` 2, `ProjectionGeometry(16384, 5120)` and `ProjectionGeometry(14336, 5120)` at `split_k` 1 (one K slice per weight
 tile: no cluster reduction).  The records of 2026-11-11 below are of the first three classes, 227 cases at the time.  Forward only: the
@@ -7177,8 +7233,10 @@ entry is an inference step with no backward entry point, so there is no backward
 one result (`out`, bf16); the independent fp64 reference of the E4M3 operands is a separate check under a per-element bound (half a bf16
 unit plus the fp32 accumulation term; the utilities module beside the suite), and operands whose partial sums are exact in fp32 are
 compared byte for byte with the host in `test_fp8_projection_decode.py`.  The kernel is specialised on the row count -- one rendering per
-row count -- so replay and batch invariance have one case per served row count, not a sampled set.  Operands come from a CPU generator,
-so an operand set has the same bytes on every device.
+row count -- so replay and batch invariance have one case per row count 1 .. 32, not a sampled set.  A call of more than 32 rows (a grid of
+32-row token tiles in one further rendering, up to 8,192 rows) has no golden: one case replays such grids and compares every row with its
+bytes in a call of one token tile, at sampled row counts.  Operands come from a CPU generator, so an operand set has the same bytes on
+every device.
 
 | Test method | Level | Parameters and purpose | Cases |
 | --- | --- | --- | ---: |
@@ -7190,12 +7248,16 @@ so an operand set has the same bytes on every device.
 | `test_pick_arms_cover_other_ring_depths_at_every_class` | L0 | host only: the arms of the next case hold at least two ring depths other than the pick's per class, none names a split, each validates on the reference part; a class that runs its table row as written has its early-release twin, both weight tiles and both fixed depths at every row count | 1 |
 | `test_pick_is_byte_neutral` | L0 | class; for every row count 1 .. 32, this part's pick against the form the pick returns on modelled parts (148, 212 and 64 SMs; 100 KB of shared memory per SM) and against every band of the pick's table, each run as the entry's `form`; a class that runs its table row as written also against its fixed arms (rings of two and of four stages, the other weight tile) and, through the band of its one row, against its early-release twin | 7 |
 | `test_inputs_are_not_modified` | L0 | class; every operand holds its bytes after six launches (the row-alone form and both sides of each token-tile boundary) | 7 |
-| `test_thirty_two_to_thirty_three_rows_is_the_typed_decline` | L0 | the row ceiling is a `NotImplementedError` at the launch and at the plan-time compile, never another provider | 1 |
+| `test_past_the_served_rows_is_the_typed_decline` | L0 | 8,193 rows, one past the served 8,192, are a `NotImplementedError` at the launch and at the plan-time compile, never another provider (33 rows are served: a token grid) | 1 |
+| `test_a_token_grid_replays_and_keeps_each_rows_bytes` | L0 | class; 33 / 100 / 257 rows in one call (a grid of 32-row token tiles; at 33 rows the second tile holds one row); three executions each; every row equals the same row launched alone; the reversed batch of 257 rows; the fp64 reference under its bound at every count | 7 |
 | `test_golden` | L0 | class x rows 3 / 12 / 20; three executions on a fresh entry, the reference, the saved hashes (`fp8-projection-decode-n<OUT>-k<IN>-split<S>-tile<T>`) | 21 |
 
-Collected: 527 cases (526 on a device, 1 host-only).  Replay executions: `test_replay` 224 x 8 = 1,792; `test_batch_invariance` 217 x 3 of
-the batch, 217 x 2 of the permuted batches and 7 x 32 of a row alone; `test_golden` 21 x 3.  At the three classes of the 2026-11-11
-records: 227 cases (226 on a device, 1 host-only) -- 96, 9, 93, 9, 3, 1, 3, 3, 1 and 9 in the order of the table; `test_replay` 96 x 8 =
+Collected: 534 cases (533 on a device, 1 host-only).  Replay executions: `test_replay` 224 x 8 = 1,792; `test_batch_invariance` 217 x 3 of
+the batch, 217 x 2 of the permuted batches and 7 x 32 of a row alone; `test_a_token_grid_replays_and_keeps_each_rows_bytes` 7 x 3 at each
+of its three row counts; `test_golden` 21 x 3.  The dated records below were taken while a call served at most 32 rows: they have no
+token-grid case, and their decline case is `test_thirty_two_to_thirty_three_rows_is_the_typed_decline` (33 rows, the row count that is a
+token grid now), so their suite totals are 527 at seven classes and 902 at twelve.  At the three classes of the 2026-11-11
+records: 227 cases (226 on a device, 1 host-only) -- 96, 9, 93, 9, 3, 1, 3, 3, 1 and 9 in the order of the table without its token-grid row; `test_replay` 96 x 8 =
 768; `test_batch_invariance` 93 x 3 of the batch, 93 x 2 of the permuted batches and 3 x 32 of a row alone; `test_golden` 9 x 3.
 
 The remaining performance knobs (the 128-row weight tile, ring depths from two stages up, 64 / 128 tensor-memory columns, a token tile
@@ -7206,7 +7268,11 @@ and the release of the successor) are bitwise with the default in `test_fp8_proj
 per case, plainly and behind another kernel), the warm stress of the four classes that run their table row as written behind the GPU's
 positive control (`test_warm_stress_of_the_classes_run_as_written`: 16 cases of 1,024 back-to-back launches and 1,024 launches behind a
 launch that overwrites every SM's shared memory, every output byte compared after every launch) and the cell that prints, without
-asserting, how many elements differ between split 4 and split 2 -- two byte classes, each replayed bitwise.
+asserting, how many elements differ between split 4 and split 2 -- two byte classes, each replayed bitwise.  The row counts of a
+token grid up to the ceiling are in that module as well: `test_a_token_grid_writes_the_bytes_of_the_one_tile_calls` (class; 33 / 64 /
+65 / 1,000 / 8,191 / 8,192 rows of one call, byte for byte against the same rows in calls of at most 32 rows; 12 cases at the twelve
+classes) and `test_a_token_grid_matches_the_fp64_reference_within_the_bound` (class x two operand kinds; 8,191 and 8,192 rows against
+the fp64 reference under the bound of the class's scale form; 24 cases).
 
 Golden sets, one file per byte class and token tile, each recorded after the replay, batch-invariance and reference cases passed:
 9 files of the first three classes, recorded on cc 10.3 into the directory of the runtime that already holds the shared-expert decode
@@ -7334,11 +7400,12 @@ product formed first in fp32) adds five byte classes to the suite: `ProjectionGe
 `ProjectionGeometry(14336, 5120)` at `split_k` 1, `ProjectionGeometry(5120, 6144)` at `split_k` 2, `ProjectionGeometry(34816, 5120)` at
 `split_k` 4 and `ProjectionGeometry(5120, 17408)` at `split_k` 2 (case ids end in `-chanrow`; two of them share geometry and split with
 a per-tensor class and are other byte classes).  The table and the records above count the seven per-tensor classes.  With all
-twelve the suite collects 902 cases (901 on a device, 1 host-only): `test_replay` 384, `test_replay_on_a_fresh_entry_and_fresh_operands`
+twelve the suite collects 914 cases (913 on a device, 1 host-only): `test_replay` 384, `test_replay_on_a_fresh_entry_and_fresh_operands`
 36, `test_batch_invariance` 372, `test_inserting_or_removing_a_row_keeps_the_other_rows_bytes` 36,
 `test_duplicated_row_and_redrawn_neighbours` 12, `test_pick_arms_cover_other_ring_depths_at_every_class` 1, `test_pick_is_byte_neutral`
-12, `test_inputs_are_not_modified` 12, `test_thirty_two_to_thirty_three_rows_is_the_typed_decline` 1, `test_golden` 36 -- the five new
-classes are 375 of them (160, 15, 155, 15, 5, 0, 5, 5, 0 and 15).  In that form a row's scale is a function of the row's own bytes, so
+12, `test_inputs_are_not_modified` 12, `test_past_the_served_rows_is_the_typed_decline` 1,
+`test_a_token_grid_replays_and_keeps_each_rows_bytes` 12, `test_golden` 36 -- the five new
+classes are 380 of them (160, 15, 155, 15, 5, 0, 5, 5, 0, 5 and 15).  In that form a row's scale is a function of the row's own bytes, so
 a row brings its scale wherever a cell places it (alone, in a batch, permuted, inserted); the fp64 reference takes the per-element
 scale product under the form's own bound (one more fp32 rounding than the per-tensor bound, stated for normal-range products); and
 the form ships the late tensor-memory release only, so `test_pick_is_byte_neutral` compares its arms with that one order, without an
@@ -7924,7 +7991,7 @@ images per target and flavour.  The PTX text of the two flavours is identical ap
 
 `gemm/frost/swiglu_decode/test_swiglu_fp4_decode_determinism.py` pins `cudnn.SwigluFp4Decode` (the gate / up product of a block-scaled
 FP4 MLP with SiLU(gate) x up and the FP4 re-quantization of the result: FP4 E2M1 weight and activation with E4M3 block scales, two fp32
-scalars, FP4 E2M1 `out` with E4M3 block scales; 1 .. 64 rows, one launch) at its two served geometries, `SwigluGeometry(5120, 17408)`
+scalars, FP4 E2M1 `out` with E4M3 block scales; one launch; the goldens cover 1 .. 64 rows) at its two served geometries, `SwigluGeometry(5120, 17408)`
 and `SwigluGeometry(5120, 128)`.  Forward only: the entry is an inference step with no backward entry point, so there is no backward
 case.  Every comparison is raw bytes over the entry's two results: the packed codes `out`, the live rows' block scales gathered from
 their positions in the 128 x 4 scale layout and -- where one call is compared with itself -- the whole caller-owned scale band, whose
@@ -7933,7 +8000,9 @@ operands is a separate check under a derived bound (an interval of admissible by
 utilities module beside the suite), and operands whose every intermediate is exact are compared byte for byte with a host-built
 expectation in `test_swiglu_fp4_decode.py`.  The kernel has no split and no reduction across rows.  One compiled kernel per token
 tile (8 / 16 / 32 / 64 tokens) serves every row count the tile holds, so replay has one case per token tile and launch arm, and batch
-invariance one case per served row count.  Operands come from a CPU generator, so an operand set has the same bytes on every device;
+invariance one case per row count 1 .. 64.  A call of more than 64 rows (several 64-token tiles, up to 8,192 rows) has no golden: one
+case replays such calls and compares every row with its bytes in a call of one token tile, at sampled row counts.  Operands come from a
+CPU generator, so an operand set has the same bytes on every device;
 the activation set alternates ordinary rows with an all-zero row, a row with one large value per block, a row of tiny values, a
 saturating row and a row with all-zero blocks, so every batch holds rows that take the zero rule and rows that saturate.
 
@@ -7948,18 +8017,27 @@ saturating row and a row with all-zero blocks, so every batch holds rows that ta
 | `test_duplicated_row_and_neighbour_isolation` | L0 | geometry; a row twice in one batch (both copies = alone); the other rows redrawn around it -- another draw, raw random codes and scales, rows whose scale bytes hold NaN codes -- at the head, middle and tail of 8-, 16-, 32- and 64-row batches | 2 |
 | `test_token_tile_pick_is_byte_neutral` | L0 | geometry; every row count 1 .. 64 on every token tile that holds it, against the narrowest (56 comparisons over the six tile pairs) | 2 |
 | `test_inputs_are_unmodified` | L0 | geometry; every operand holds its bytes after 24 launches (both sides of each token-tile boundary; the launch attribute; a grid cap that refills the staging ring) | 2 |
-| `test_sixty_four_to_sixty_five_rows_is_the_typed_decline` | L0 | the row ceiling is a `NotImplementedError` at the launch and at the plan-time compile, never another provider; the declined call writes nothing | 1 |
+| `test_past_the_served_rows_is_the_typed_decline` | L0 | 8,193 rows, one past the served 8,192, are a `NotImplementedError` at the launch and at the plan-time compile, never another provider; the declined call writes nothing (65 rows are served: two 64-token tiles) | 1 |
+| `test_a_token_grid_replays_and_keeps_each_rows_bytes` | L0 | geometry; 65 / 129 / 300 rows in one call (at 65 rows the second token tile holds one row; 129 rows reach a second scale-atom band); three executions each, the sentinel outside the live rows; the codes and block scales of every row equal those of the same row launched alone; the reversed batch of 300 rows; the fp64 reference under its bound at every count | 2 |
 | `test_golden` | L0 | default geometry x rows 3 / 12 / 20 / 40 (one per token tile) and the small geometry x rows 20; three executions on a fresh entry, the reference, the saved hashes (`swiglu-fp4-decode-h<HIDDEN>-i<INTERMEDIATE>-tile<T>`) | 5 |
 
-Collected: 182 cases, all on a device.  Replay executions: `test_replay` 20 x 8, `test_replay_across_scheduling_boundaries` 6 x 8,
-`test_batch_invariance` 126 x 3 of the batch, 126 x 2 of the permuted batches and 2 x 64 of a row alone; `test_golden` 5 x 3.
+Collected: 184 cases, all on a device.  Replay executions: `test_replay` 20 x 8, `test_replay_across_scheduling_boundaries` 6 x 8,
+`test_batch_invariance` 126 x 3 of the batch, 126 x 2 of the permuted batches and 2 x 64 of a row alone;
+`test_a_token_grid_replays_and_keeps_each_rows_bytes` 2 x 3 at each of its three row counts; `test_golden` 5 x 3.  The dated records
+below were taken while a call served at most 64 rows: they have no token-grid case, and their decline case is
+`test_sixty_four_to_sixty_five_rows_is_the_typed_decline` (65 rows, the row count that is a token grid now), so their suite total is 182.
 
 The remaining performance knobs (no pre-wait stages, the default L2 policy of the weight stream, a grid cap of one block, of a partial
 wave, of the part's SM count and of twice that, the launch attribute) are bitwise with the default in `test_swiglu_fp4_decode.py`
 (`test_form_and_knob_arms_write_the_default_bytes`, 12 arms at 14 row counts each), which also holds the CUDA-graph replay against
 eager, the chain with a dependent launch that waits behind the entry and copies its outputs
 (`test_dependent_that_waits_reads_the_eager_bytes`, eager and captured) and the warm-launch stress with byte references on three shapes
-that refill the staging ring inside a launch (600 warm and 600 poisoned launches per shape).
+that refill the staging ring inside a launch (600 warm and 600 poisoned launches per shape) and on three token grids (200, 129 and 300
+rows; 300 and 300 launches); in both, the codes and the whole scale band are read in the caller's two output tensors after every launch.
+The row counts of a token grid up to the ceiling are in that module as well: `test_a_token_grid_writes_the_bytes_of_the_one_tile_calls`
+(geometry; 65 / 127 / 128 / 129 / 1,000 / 8,191 / 8,192 rows of one call, codes and block scales byte for byte against the same rows in
+calls of at most 64 rows; 2 cases) and `test_a_token_grid_matches_the_fp64_reference_within_the_bound` (geometry x two operand kinds;
+8,192 and 8,191 rows against the fp64 reference under its bound; 4 cases).
 
 Golden sets: 5 files -- one per token tile at the default geometry and one at the small geometry -- recorded on cc 10.0 into
 `c84dd9abaee769b4/`, after the replay, batch-invariance and reference cases passed.  A new set is owed with a stated reason when the
