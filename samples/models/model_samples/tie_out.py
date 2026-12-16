@@ -783,8 +783,10 @@ class PassTap(BlockTap):
     """The hook of a checked prompt pass: a block of the pass that names a twin -- one a kernel serves -- runs, then its twin
     from the same state, and the block's results are restored before they are returned; a block that is the reference
     chain itself runs as it is.  No batch invariance is asked of a block of a pass.  ``stats`` is keyed by the block.
-    ``wrote`` keeps, per judged call, the layer, the state the call updates, and copies of what the call found there and
-    of what it left: the comparison holds the end of the prompt to them (``prompt_checks``)."""
+    ``wrote`` keeps, per judged call that writes a pool of pages, the layer, the cache, and ONE copy of the rows the
+    call's positions name, as the call left them: the comparison holds the end of the prompt to them, every byte
+    (``_left_lines``).  The whole-cache copies a call is judged with are dropped when it returns: a checked prompt keeps
+    its own rows once per attention layer, whatever the capacity of the session."""
 
     def __init__(self, on_demand=None):
         super().__init__(None, None, on_demand)
@@ -809,8 +811,27 @@ class PassTap(BlockTap):
         ref_out = ref(*(operands if self.on_demand is None else self.on_demand.operands(operands)))
         self._judge(stats, compared, _tensors(ref.compared(ref_out)), after, self._save(holders), layer, ref)
         self._load(holders, after)
-        self.wrote.append((layer, holders, before, after))
+        terms = getattr(ref, "terms", None)  # the twin keeps the position, the tokens per sequence and the sequences of the call
+        for holder in holders if terms is not None else ():
+            for number, pool in enumerate(_tensors(holder)):
+                if hasattr(holder, "keys") and pool.dim() == 4:  # the attention cache of the layer, a pool of pages: a position is written once
+                    index = _pool_rows(pool, terms)
+                    self.wrote.append((layer, holder, number, index, pool[index[:, 0], :, index[:, 1]].clone()))
         return out
+
+
+def _pool_rows(pool: torch.Tensor, terms) -> torch.Tensor:
+    """Where the rows of one call of a block of a pass lie in a pool of pages: ``[rows, 2]``, the page and the row of that page
+    of every row of the call, in the call's order.  Formed from host integers -- the position, the tokens per sequence
+    and the sequences the twin keeps of the call; sequence ``i`` owns the pages ``i * pages .. (i + 1) * pages - 1`` --
+    and from no table and no accessor of the cache."""
+    page, pages = int(pool.shape[2]), int(pool.shape[0]) // terms.sequences
+    at = [
+        (sequence * pages + (terms.position + token) // page, (terms.position + token) % page)
+        for sequence in range(terms.sequences)
+        for token in range(terms.tokens)
+    ]
+    return torch.tensor(at, dtype=torch.long, device=pool.device)
 
 
 def _judge_block_extend(stats: BlockStats, out, ref, state, ref_state, twin) -> None:
@@ -861,9 +882,7 @@ def _judge_block_extend(stats: BlockStats, out, ref, state, ref_state, twin) -> 
     # the cache: the rows of the call's positions, and every other byte of the pool
     pool, ref_pool = pools
     page, width = int(pool.shape[2]), int(pool.shape[-1]) // 2
-    pages = int(pool.shape[0]) // sequences  # of one sequence: sequence i owns the pages i * pages .. (i + 1) * pages - 1
-    at = [(sequence * pages + (terms.position + token) // page, (terms.position + token) % page) for sequence in range(sequences) for token in range(tokens)]
-    index = torch.tensor(at, dtype=torch.long, device=pool.device)  # the row of the pool of every row of the call, in the call's order
+    index = _pool_rows(pool, terms)  # the row of the pool of every row of the call, in the call's order
     written, ref_written = pool[index[:, 0], :, index[:, 1]], ref_pool[index[:, 0], :, index[:, 1]]  # [rows, key / value heads, 2 * head width]
     stats.pool_equal = stats.pool_equal and bytes_equal(written[..., :width], keys) and bytes_equal(written[..., width:], values)
     other = torch.ones((int(pool.shape[0]), page), dtype=torch.bool, device=pool.device)
@@ -1774,20 +1793,17 @@ def _left_lines(session: Session, state, other, on_kernels: str, tap=None) -> Tu
             past = half(cache, _positions_held(cache))[:, :, both:].clone()
             pairs.append((past, torch.zeros_like(past), f"layer {i} (a row behind the prompt, past the end of the other cache)"))
     # a pass ran a block on a kernel: the line is reported, and two kinds of byte of the pass's own cache are still gated, which no
-    # rounding moves -- a row behind the prompt is the zeros of the reset state, and what a judged call wrote is what the cache holds
+    # rounding moves -- a row behind the prompt is the zeros of the reset state, and the rows of a judged call's positions are, byte
+    # for byte, what the call left there (a byte it wrote with the value it found is held like every other)
     held = []
     if tap is not None and tap.stats:
         for i in caches:
             for half in halves:
                 behind = half(state.layers[i], _positions_held(state.layers[i]))[:, :, at:].clone()
                 held.append((behind, torch.zeros_like(behind), f"layer {i} (a row behind the prompt)"))
-        for layer, holders, before, after in tap.wrote:
-            for holder, found, left in zip(holders, before, after):
-                if not hasattr(holder, "keys"):  # the attention cache of the layer: a position is written once
-                    continue
-                for now, was, then in ((t.contiguous().view(torch.uint8) for t in three) for three in zip(_tensors(holder), found, left)):
-                    written = was != then  # the bytes the call changed
-                    held.append((now[written], then[written], f"layer {layer} (a row a pass wrote, no longer as its block left it)"))
+        for layer, holder, number, index, left in tap.wrote:
+            now = _tensors(holder)[number][index[:, 0], :, index[:, 1]]
+            held.append((now, left, f"layer {layer} (a row a pass wrote, no longer as its block left it)"))
     cache_ok, text = _held(
         pairs,
         f"the rows of positions 0 to {at - 1} of {len(caches)} attention layer{'s' if len(caches) != 1 else ''}, and every row behind them,",
@@ -1849,8 +1865,8 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     chose, whatever ``decode`` runs on -- and one line per such block, **block of a pass**: every call of it against its
     twin, from the same state, by the band of its row (``PassTap``).  The **attention cache** line is reported there too
     and still fails on the bytes of the pass's own cache that no rounding moves: a row behind the prompt that is not
-    the zeros of the reset state, wherever it lies, and a byte that a judged call wrote and the cache no longer
-    holds at the end of the prompt.  A row that a part of one token wrote is held by neither.
+    the zeros of the reset state, wherever it lies, and a row of a judged call's positions that is not, byte for
+    byte, what the call left there, at the end of the prompt.  A row that a part of one token wrote is held by neither.
 
     ``decode`` keeps a row of every step of the prompt (``record_steps``): one whose record is shorter than the prompt
     is refused, since the logits behind a part would then be compared with nothing.  ``decode`` is a plain session, one

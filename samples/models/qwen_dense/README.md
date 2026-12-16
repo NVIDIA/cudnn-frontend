@@ -2590,8 +2590,10 @@ the same call (`tie_out.PassTap`), and prints the band under it:
 
 The `attention cache` line is `REPORTED` there like the other byte lines, and still fails on the bytes of the pass's own
 cache that no rounding moves: a row behind the prompt that is not the zeros of the reset state -- up to the last row of
-the last page --, and a byte that a call of the block wrote and that the cache no longer holds at the end of the
-prompt. A row that a part of one token wrote is held by neither.
+the last page --, and a row of a call's positions that is not, byte for byte, what the block left there, at the end of
+the prompt: also a byte the block left as it found it. For that the comparison keeps one copy of the rows of every
+judged call -- the prompt's rows once per attention layer, 4,096 bytes a position at the published widths, 32 MiB a
+layer at 8,192 tokens -- and no copy of the cache. A row that a part of one token wrote is held by neither.
 
 `tie_out.pass_kernel_check(session, prompts)` is the kernel check of a pass: it feeds the prompt once more with the
 profiler on, launched from Python, and holds the kernels of every part to the plan of that part in wiring order -- of

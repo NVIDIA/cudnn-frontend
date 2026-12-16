@@ -925,6 +925,79 @@ def test_a_checked_pass_on_a_kernel_still_holds_the_bytes_of_its_cache_that_no_r
     assert not checks.ok and lines["attention cache"] == behind_the_prompt, lines["attention cache"]
 
 
+def test_a_checked_pass_holds_every_byte_of_the_rows_its_block_wrote_and_keeps_them_once(monkeypatch):
+    """The rows a judged call wrote are held byte for byte at the end of the prompt, also where the call left a byte as it
+    found it: a block writes zero bytes over the zeros of the reset state, and such a byte, moved behind the pass,
+    fails the line of the attention cache like every other byte of the row.  What the tap keeps for that is one copy
+    of the rows of each call's positions -- the prompt's rows once per attention layer, formed by index from host
+    integers -- and no copy of the pool: a checked prompt costs its own rows, whatever the session's capacity."""
+    from model_samples import tie_out
+    from model_samples.qwen_dense import QwenDense
+
+    model = _tiny_model()
+    g = model.geometry
+    prompts = _prompts(2, 70)
+    calls = [[p[:40] for p in prompts], [p[40:] for p in prompts]]  # passes of 40, 24 and 6 tokens per sequence
+    prompt_pass = QwenDense.prompt_pass
+    taps = []
+
+    class Kept(tie_out.PassTap):
+        def __init__(self, *arguments):
+            super().__init__(*arguments)
+            taps.append(self)
+
+    monkeypatch.setattr(tie_out, "PassTap", Kept)
+    of_the_prompt = (
+        "  attention cache   the rows of positions 0 to 69 of 1 attention layer, and every row behind them, differ at layer 1 "
+        "(a row a pass wrote, no longer as its block left it)    FAIL"
+    )
+
+    def checked(move):
+        """The comparison of ``calls`` with a pass that, behind its last part, moves one byte of the pool (``move(pool)``)."""
+        seen = []
+
+        def moves_a_byte(self, call, weights, state, ids, tokens):
+            out = prompt_pass(self, call, weights, state, ids, tokens)
+            seen.append(tokens)
+            if move is not None and len(seen) == 3:
+                move(state.layers[1].tensors()[0])
+            return out
+
+        with _routed_pair(model, 2, 200) as (decode, passes):
+            monkeypatch.setattr(QwenDense, "prompt_pass", moves_a_byte)
+            checks = tie_out.prompt_checks(passes, decode, calls)
+            monkeypatch.setattr(QwenDense, "prompt_pass", prompt_pass)
+            pool = tuple(passes.state.layers[1].tensors()[0].shape)
+        return {line[2:20].strip(): line for line in checks.lines[1:] if not line.startswith("    ")}, checks, pool
+
+    # nothing moved: the line is reported, and the tap kept the rows of the three calls once -- 2 x (40 + 24 + 6) rows of the pool
+    lines, checks, pool = checked(None)
+    assert checks.ok and lines["attention cache"].endswith("byte-identical (not gated: a pass runs on a kernel)    REPORTED")
+    row = (g.attn_kv_heads, 2 * g.attn_head_dim)
+    kept = [(layer, number, tuple(index.shape), tuple(rows.shape)) for layer, _, number, index, rows in taps[-1].wrote]
+    assert kept == [(1, 0, (2 * tokens, 2), (2 * tokens, *row)) for tokens in (40, 24, 6)], kept
+    assert pool == (2 * 4, g.attn_kv_heads, 64, 2 * g.attn_head_dim), "a pool of four pages a sequence: 200 positions"
+    held = sum(rows.numel() for *_, rows in taps[-1].wrote)
+    assert held == 2 * 70 * row[0] * row[1] and 3 * held < pool[0] * pool[1] * pool[2] * pool[3], "the prompt's rows once, far less than the pool"
+    assert all(isinstance(t, torch.Tensor) and t.numel() <= held for entry in taps[-1].wrote for t in entry[3:]), "no copy of the pool is kept"
+
+    # a byte the block wrote with the value it found: a zero byte of a row of the prompt (the pool starts as zeros)
+    found = []
+
+    def a_zero_byte(pool):
+        page = pool[0].view(torch.uint8)  # the first page of sequence 0: its positions 0 to 63, every one a row of the prompt
+        zeros = (page == 0).nonzero()
+        found.append(int(zeros.shape[0]))
+        if zeros.shape[0]:
+            head, row, byte = (int(n) for n in zeros[0])
+            page[head, row, byte] = 1
+
+    lines, checks, _ = checked(a_zero_byte)
+    assert found and found[0] > 0, "the block left at least one byte of those rows as the reset state had it"
+    assert not checks.ok and lines["attention cache"] == of_the_prompt, lines["attention cache"]
+    assert lines["block of a pass"].endswith("    PASS") and lines["next token"].endswith("    PASS"), "each call was inside its band; the byte moved behind it"
+
+
 # ---------------------------------------------------------------------- what the adapter hands the block
 class _RecordedBlock:
     """A stand-in for ``cudnn.GatedAttentionBlockFwd`` that launches nothing.  It keeps how it was declared and how often it
