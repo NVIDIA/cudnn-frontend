@@ -86,11 +86,11 @@ def _reference(q, k, v, do, sink, scale):
 
 
 class _Case:
-    def __init__(self, kind, d, dtype):
+    def __init__(self, kind, d, dtype, lens=None, gap=GAP):
         self.kind, self.d, self.dtype = kind, d, dtype
-        self.lens = THD_LENS if kind == "thd" else DENSE_LENS
+        self.lens = lens if lens is not None else (THD_LENS if kind == "thd" else DENSE_LENS)
         self.b, self.s = len(self.lens), max(self.lens)
-        gap = GAP if kind == "thd" else 0
+        gap = gap if kind == "thd" else 0
         self.starts = [sum(self.lens[:i]) + i * gap for i in range(self.b)]
         self.rows = self.starts[-1] + self.lens[-1] + gap if kind == "thd" else self.b * self.s
         if kind == "dense":
@@ -295,8 +295,10 @@ def test_composite_refuses_bad_sink_binding_before_writing(bad):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("role,ragged", [("dq", False), ("dk", False), ("dv", False), ("dbias", False), ("dq", True)])
-def test_composite_dsink_gradient_overlap_before_launch(role, ragged, monkeypatch):
+@pytest.mark.parametrize(
+    "role,ragged,sink_head_stride", [("dq", False, 8), ("dk", False, 8), ("dv", False, 8), ("dbias", False, 8), ("dq", True, 8), ("dq", False, 2)]
+)
+def test_composite_dsink_gradient_overlap_before_launch(role, ragged, sink_head_stride, monkeypatch):
     from types import SimpleNamespace
 
     from cudnn.frost import compiled_cache
@@ -319,11 +321,11 @@ def test_composite_dsink_gradient_overlap_before_launch(role, ragged, monkeypatc
 
     dim, stride = (1, 2, 2, 8), (32, 16, 8, 1)
     stats_dim, stats_stride = (1, 2, 2, 1), (4, 2, 1, 1)
-    sink_dim, sink_stride = (1, 2, 1, 1), (16, 8, 1, 1)
+    sink_dim, sink_stride = (1, 2, 1, 1), (2 * sink_head_stride, sink_head_stride, 1, 1)
     facts = SimpleNamespace(b=1, h_q=2, s_q=2, d_v=8, thd=ragged, dtype=IO, padded=ragged, max_total_seq_len_q=2)
     facts.o_t, facts.do_t = tensor(dim, stride), tensor(dim, stride)
     facts.stats_t = tensor(stats_dim, stats_stride, cudnn.data_type.FLOAT)
-    facts.sink_t = tensor(sink_dim, sink_stride, cudnn.data_type.FLOAT)
+    facts.sink_t = tensor(sink_dim, (16, 8, 1, 1), cudnn.data_type.FLOAT)
     facts.dsink_t = tensor(sink_dim, sink_stride, cudnn.data_type.FLOAT)
     # Pitched gradients have one 16-byte row run in each 32-byte period.
     facts.dq_t, facts.dk_t, facts.dv_t = (tensor(dim, (64, 32, 16, 1)) for _ in range(3))
@@ -332,6 +334,15 @@ def test_composite_dsink_gradient_overlap_before_launch(role, ragged, monkeypatc
         facts.seq_q_t = tensor((1,), (1,), cudnn.data_type.INT32)
         facts.dq_t.ragged_offset = object()
     main = SimpleNamespace(execute=lambda *args: calls.append("main"))
+    if ragged:
+        from cudnn.sdpa.bwd.prepared import Operand
+
+        uid = facts.dq_t.get_uid()
+        # The prepared operand reaches beyond the graph rectangle at device-resident origins.
+        rectangular_span = buffers[uid].span
+        physical = Operand("bfloat16", (1, 2, 3, 8), (96, 48, 16, 1), 88, 16, 2, min_span=1)
+        main.spec = SimpleNamespace(roles=("dq",), operands=(physical,))
+        buffers[uid] = buffers[uid]._replace(span=physical.span, shape=(physical.span,), strides=(1,))
     launch, _ = dsink_pass.build_launch(facts, {"o": (dim, stride), "dO": (dim, stride)}, (stats_dim, stats_stride), {}, main, 256, 0)
     pack = SimpleNamespace(native=cudnn._pybind_module.VariantPackNative(len(buffers)), index_of=lambda uid: uid, overridden=())
     for uid, f in buffers.items():
@@ -352,7 +363,7 @@ def test_composite_dsink_gradient_overlap_before_launch(role, ragged, monkeypatc
         execute(gradient.ptr + 16)  # dSink's strided words fit in the gradient's row gaps
         assert calls == ["main", "sink"]
         calls.clear()
-    invalid = [gradient.ptr, end - 4, gradient.ptr - 32]
+    invalid = [gradient.ptr, end - 4, gradient.ptr - 4 * sink_head_stride]
     if ragged:
         invalid.append(gradient.ptr + 16)  # ragged origins can place rows in the apparent gaps
     for ptr in invalid:
@@ -361,3 +372,44 @@ def test_composite_dsink_gradient_overlap_before_launch(role, ragged, monkeypatc
         assert not calls, "overlap must be refused before the main chain or pass launches"
     execute(end)
     assert calls == ["main", "sink"]
+    if ragged:
+        # Exercise the unknown-span observation used for raw pointers. The first byte past the graph rectangle
+        # is still within the main operand's physical capacity, including for the pass's scratch guard.
+        calls.clear()
+        uid = facts.dq_t.get_uid()
+        rectangular_end = gradient.ptr + 2 * rectangular_span
+        _set_native_fact(pack.native, uid, gradient._replace(dtype="", device=(-1, -1), span=-1, shape=(), strides=()))
+        with pytest.raises(ValueError, match="dsink overlaps dq"):
+            execute(rectangular_end)
+        assert not calls
+        _set_native_fact(pack.native, dsink_uid, buffers[dsink_uid])
+        with pytest.raises(ValueError, match="workspace overlaps dq"):
+            launch.execute(pack, rectangular_end - launch.offset, None, 17)
+        assert not calls
+        execute(end)
+        assert calls == ["main", "sink"]
+
+
+@pytest.mark.L0
+def test_composite_dsink_alias_at_last_live_ragged_row(monkeypatch):
+    """Both tensor and raw-pointer bindings must refuse the alias without launching the main chain."""
+    from cudnn.sdpa.bwd.prepared import PreparedBwdLaunch
+
+    case = _Case("thd", 128, torch.bfloat16, lens=(128, 128), gap=1)
+    g, p, vp, plans = _frost_plans(case)
+    outputs = {n: torch.empty((case.rows, h, case.d), dtype=case.dtype, device="cuda") for n, h in (("dq", H_Q), ("dk", H_KV), ("dv", H_KV))}
+    dq = outputs["dq"]
+    last = case.starts[-1] + case.lens[-1] - 1
+    dsink = dq[last].flatten()[: 2 * H_Q].view(torch.float32).view(1, H_Q, 1, 1)
+    pack = dict(vp)
+    pack.update({p[n]: case.t[n] for n, _ in case._ports()})
+    pack.update({p["stats"]: case.stats, p["sink"]: case.sink.view(1, H_Q, 1, 1), p["dsink"]: dsink, **{p[n]: t for n, t in outputs.items()}})
+    monkeypatch.setattr(PreparedBwdLaunch, "execute", lambda *args: pytest.fail("main chain launched before refusing the dSink alias"))
+    for i in plans:
+        g.select_plan(i)
+        g.build_plans()
+        ws = torch.empty(g.get_workspace_size(), dtype=torch.uint8, device="cuda")
+        for binding in (dq, dq.data_ptr()):
+            pack[p["dq"]] = binding
+            with pytest.raises(ValueError, match="dsink overlaps dq"):
+                g.execute(pack, ws)

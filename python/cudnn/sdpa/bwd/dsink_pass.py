@@ -11,7 +11,7 @@ lowering builds the row's adapter without the sink ports and runs :func:`build_l
 import math
 from types import SimpleNamespace
 
-from .prepared import BwdLaunchSpec, Operand, PreparedBwdLaunch, _gradients_overlap
+from .prepared import BwdLaunchSpec, Operand, PreparedBwdLaunch, _address_runs, _gradients_overlap
 
 ROLES = ("o", "do", "stats", "sink", "dsink", "seq_q", "ragged_o", "ragged_do", "ragged_stats")
 # The partials grid is (chunks, H_q): H_q rides grid.y.
@@ -113,11 +113,17 @@ class SinkGradLaunch:
                 raise ValueError(f"sdpa_bwd_dsink_pass: caller workspace overlaps {name}")
             if ragged:
                 # Device-resident origins can move runs away from their declared batch stride.
-                # Only the bound storage extent can establish disjointness without reading them.
+                # Use the observed span, or the main operand's physical capacity if the address has no span.
                 extent = f.span * op.itemsize if f.span >= 0 else extent
                 overlaps = extent > 0 and f.ptr < dsink[0] + dsink[1] and dsink[0] < f.ptr + extent
             else:
                 overlaps = extent > 0 and _gradients_overlap(dsink, (f.ptr, extent, op))
+                if overlaps:
+                    block, period = _address_runs(op)
+                    if period:
+                        delta = (dsink_ptr - f.ptr) % period
+                        # A finite dSink span may fit inside one gradient gap even when the two periods differ.
+                        overlaps = not (block <= delta and delta + dsink[1] <= period)
             if overlaps:
                 raise ValueError(f"sdpa_bwd_dsink_pass: dsink overlaps {name}")
 
@@ -205,5 +211,9 @@ def build_launch(facts, ports, stats_geom, ragged, main, main_workspace_bytes, d
             dtype = ga.to_torch_dtype(t.get_data_type())
             dim, stride = tuple(t.get_dim()), tuple(t.get_stride())
             op = Operand(_dtype_name(dtype), dim, stride, _span(dim, stride), dtype.itemsize, dtype.itemsize)
-            gradients.append((name, t.get_uid(), op, getattr(t, "ragged_offset", None) is not None))
+            ragged_gradient = getattr(t, "ragged_offset", None) is not None
+            if ragged_gradient:
+                # The main operand includes the physical token capacity, including gaps beyond the graph rectangle.
+                op = main.spec.operands[main.spec.roles.index(name)]
+            gradients.append((name, t.get_uid(), op, ragged_gradient))
     return SinkGradLaunch(main, PreparedBwdLaunch(spec, binding), offset, tuple(gradients)), offset + workspace
