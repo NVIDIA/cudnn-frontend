@@ -44,9 +44,11 @@ Not served (typed declines): an odd head count or one outside 2 .. 80, a part ou
 speculative window, the output mask, a quantized output, the backward of a call on slots.
 
 A call without the slot operands is stateless (whole sequences from a zero state, the same bytes); with grad enabled
-it carries a backward whose gradients are those of :func:`torch_block`.
+it carries a backward whose gradients are those of :func:`torch_block`.  ``saved=`` hands such a call a caller-owned
+:class:`GdpBlockSaved`; the kernels write the call's intermediate rows into it in place of their own buffers.
 """
 
+import dataclasses
 from typing import Optional, Tuple
 
 from cudnn._torch_stream import device_context  # imports no framework at module level
@@ -245,6 +247,81 @@ def check_support(heads, *operands, device=None, device_cc=None) -> Tuple[int, i
 
 
 SLOT_NAMES = ("state", "open_chunk", "conv_state", "state_indices", "positions")
+SAVED_NAMES = ("q", "k", "v", "gate", "beta", "core")
+
+
+@dataclasses.dataclass
+class GdpBlockSaved:
+    """The intermediate rows a stateless call writes into caller-owned buffers (``saved=``), for a backward the caller
+    runs.  Append-only.  ``T`` tokens, ``H`` heads; each buffer is contiguous, 16-byte aligned and overlaps nothing.
+
+    ========= ================== ======= ======================================================================
+    field     shape              dtype   rows
+    ========= ================== ======= ======================================================================
+    ``q``     ``[T, H, 128]``    bf16    the normalized query of each token
+    ``k``     ``[3T, H, 128]``   bf16    the normalized keys, three per token in step order
+    ``v``     ``[3T, H, 64]``    bf16    the values, three per token
+    ``gate``  ``[T, H]``         fp32    the decay of each token, in the linear domain
+    ``beta``  ``[3T, H]``        fp32    the write strengths, three per token
+    ``core``  ``[T, H, 64]``     bf16    the recurrence's output, in front of the gated norm
+    ========= ================== ======= ======================================================================
+    """
+
+    q: object
+    k: object
+    v: object
+    gate: object
+    beta: object
+    core: object
+
+
+def saved_shapes(heads: int, tokens: int) -> dict:
+    """``{field: (shape, dtype)}`` of the :class:`GdpBlockSaved` buffers of a call of ``tokens`` rows."""
+    import torch
+
+    bf16, fp32 = torch.bfloat16, torch.float32
+    return dict(
+        q=((tokens, heads, KEY_DIM), bf16), k=((tokens * STEPS, heads, KEY_DIM), bf16), v=((tokens * STEPS, heads, VALUE_DIM), bf16),
+        gate=((tokens, heads), fp32), beta=((tokens * STEPS, heads), fp32), core=((tokens, heads, VALUE_DIM), bf16),
+    )  # fmt: skip
+
+
+def check_saved(heads, saved, operands, out, device) -> tuple:
+    """The checks of a ``saved`` record, run before every launch that writes it; returns its buffers in field order.
+    ``TypeError`` for the record, a non-tensor or a dtype, ``ValueError`` for a device, shape, stride, alignment or an
+    overlap, ``NotImplementedError`` for a buffer that requires grad or carries the lazy negative bit."""
+    import torch
+
+    from cudnn._buffer_utils import check_buffers_disjoint
+
+    if not isinstance(saved, GdpBlockSaved):
+        raise TypeError(f"{NAME}: saved must be a GdpBlockSaved, got {type(saved).__name__}")
+    x = operands[0]
+    if not isinstance(x, torch.Tensor) or x.dim() != 2:
+        raise ValueError(f"{NAME}: x must be [tokens, {row_channels(heads)}]")
+    fields = [(f"saved.{name}", getattr(saved, name)) for name in SAVED_NAMES]
+    want = saved_shapes(heads, int(x.shape[0]))
+    for (name, t), (shape, dtype) in zip(fields, want.values()):
+        if not isinstance(t, torch.Tensor):
+            raise TypeError(f"{NAME}: {name} must be a torch.Tensor, got {type(t).__name__}")
+        if t.dtype != dtype:
+            raise TypeError(f"{NAME}: {name} must be {dtype}, got {t.dtype}")
+        if t.device != device:
+            raise ValueError(f"{NAME}: every operand must live on one device ({device}); {name} is on {t.device}")
+        if tuple(t.shape) != shape:
+            raise ValueError(f"{NAME}: {name} must be {list(shape)} ({heads} heads, {int(x.shape[0])} tokens); got {tuple(t.shape)}")
+        if not t.is_contiguous():
+            raise ValueError(f"{NAME}: {name} must be contiguous; got strides {tuple(t.stride())}")
+        if t.data_ptr() % ALIGN_BYTES:
+            raise ValueError(f"{NAME}: {name} must start at a {ALIGN_BYTES}-byte aligned address, got data_ptr % {ALIGN_BYTES} = {t.data_ptr() % ALIGN_BYTES}")
+        if t.requires_grad and torch.is_grad_enabled():
+            raise NotImplementedError(f"{NAME}: {name} is written in place and cannot require grad")
+    _refuse_lazy_negative(fields)
+    read = [(name, t) for name, t in zip(OPERAND_NAMES, operands) if isinstance(t, torch.Tensor)]
+    check_buffers_disjoint(fields + [("out", out)], read, what=f"the kernels of {NAME}")
+    return tuple(t for _, t in fields)
+
+
 OPERAND_NAMES = ("x", "cu_seqlens", "conv_weight", "A_log", "dt_bias", "norm_weight", "state", "open_chunk", "conv_state", "state_indices", "positions", "out")
 
 
@@ -327,8 +404,11 @@ def block_call(
 
 
 @cpp_launched
-def stateless_call(x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, out, heads: int, device_index: int):
-    """One stateless call of the block (every sequence whole, from a zero state) on the current stream; returns ``out``."""
+def stateless_call(
+    x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, out, heads: int, device_index: int, q=None, k=None, v=None, gate=None, beta=None, core=None
+):
+    """One stateless call of the block (every sequence whole, from a zero state) on the current stream; returns ``out``.
+    ``q`` .. ``core`` are the buffers of a :class:`GdpBlockSaved`, all or none: the kernels write them in place of their own."""
     import torch
 
     from cudnn.linear_attention.ops.gdp import run_gdp_fwd
@@ -344,30 +424,31 @@ def stateless_call(x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, out,
         _served.add((device_index, heads))
     from .kernel import gdp_block_f16 as kernels
 
-    buffers = stateless_buffers(x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, out, heads, tokens, device)
+    rows = None
+    if any(t is not None for t in (q, k, v, gate, beta, core)):
+        rows = check_saved(heads, GdpBlockSaved(q, k, v, gate, beta, core), operands[:6], out, device)
+    buffers = stateless_buffers(x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, out, heads, tokens, device, rows)
     stream = torch.cuda.current_stream(device).cuda_stream
     compiled = kernels.build_block(buffers, heads=heads, device=device_index, stream=stream, stateless=True)
     kernels.run_pre(compiled, buffers, heads=heads, stream=stream, stateless=True)
     buffers["o"] = run_gdp_fwd(
         q=buffers["q"], k=buffers["k"], v=buffers["v"], g=buffers["gate"], beta=buffers["beta"], cu_seqlens=buffers["cu_safe"],
-        num_householder=STEPS, scale=KEY_DIM**-0.5, batch_invariant=True, gate_domain="linear", call_invariant=True,
+        num_householder=STEPS, scale=KEY_DIM**-0.5, batch_invariant=True, gate_domain="linear", call_invariant=True, output=core,
     )[0]  # fmt: skip
     kernels.run_post(compiled, buffers, heads=heads, stream=stream, stateless=True)
     return out
 
 
-def stateless_buffers(x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, out, heads, tokens, device):
-    """The kernels' buffers of a stateless call; the slot operands, which that build never reads, are stand-ins."""
+def stateless_buffers(x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, out, heads, tokens, device, saved=None):
+    """The kernels' buffers of a stateless call; the slot operands, which that build never reads, are stand-ins.
+    ``saved``: the caller's ``(q, k, v, gate, beta, core)`` in place of the call's own rows."""
     import torch
 
-    rows = dict(
-        cu_safe=torch.empty(cu_seqlens.shape[0], dtype=torch.int32, device=device),
-        q=torch.empty(tokens, heads, KEY_DIM, dtype=torch.bfloat16, device=device),
-        k=torch.empty(tokens * STEPS, heads, KEY_DIM, dtype=torch.bfloat16, device=device),
-        v=torch.empty(tokens * STEPS, heads, VALUE_DIM, dtype=torch.bfloat16, device=device),
-        gate=torch.empty(tokens, heads, dtype=torch.float32, device=device),
-        beta=torch.empty(tokens * STEPS, heads, dtype=torch.float32, device=device),
-    )
+    rows = dict(cu_safe=torch.empty(cu_seqlens.shape[0], dtype=torch.int32, device=device))
+    if saved is not None:
+        rows.update(zip(SAVED_NAMES[:5], saved[:5]))
+    else:
+        rows.update((name, torch.empty(shape, dtype=dtype, device=device)) for name, (shape, dtype) in list(saved_shapes(heads, tokens).items())[:5])
     return dict(
         x=x, cu_seqlens=cu_seqlens, conv_weight=conv_weight, a_log=a_log, dt_bias=dt_bias, norm_weight=norm_weight, out=out, o=out,
         positions=rows["cu_safe"], state_indices=rows["cu_safe"], conv_state=rows["q"], state=rows["gate"], **rows,
@@ -416,12 +497,12 @@ def stateless_function():
 
         class StatelessGdpBlock(torch.autograd.Function):
             @staticmethod
-            def forward(ctx, out, x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, heads, device_index):
+            def forward(ctx, out, x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, heads, device_index, saved):
                 ctx.save_for_backward(x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight)
                 ctx.heads = heads
                 ctx.mark_dirty(out)  # the first input: a view's history is rebased through it
                 read = [t.detach() for t in (x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight)]
-                stateless_call(*read, out, heads, device_index)
+                stateless_call(*read, out, heads, device_index, *saved)
                 return out
 
             @staticmethod
@@ -436,7 +517,7 @@ def stateless_function():
                     grads = torch.autograd.grad(model, [leaves[i] for i in wanted], d_out.float(), allow_unused=True)
                 found = dict(zip(wanted, grads))
                 cast = [None if found.get(i) is None else found[i].to(t.dtype).reshape(t.shape) for i, t in enumerate((x, *weights))]
-                return None, cast[0], None, cast[1], cast[2], cast[3], cast[4], None, None
+                return None, cast[0], None, cast[1], cast[2], cast[3], cast[4], None, None, None
 
         _function.append(StatelessGdpBlock)
     return _function[0]
@@ -476,6 +557,18 @@ class GdpBlockFused:
             raise ValueError(f"{NAME}: x must be [tokens, {self.row_channels}]; got {tuple(x.shape)}")
         return torch.empty(x.shape[0], self.out_channels, dtype=torch.bfloat16, device=x.device)
 
+    def saved_shapes(self, tokens: int) -> dict:
+        """``{field: (shape, dtype)}`` of the :class:`GdpBlockSaved` buffers a stateless call of ``tokens`` rows writes."""
+        return saved_shapes(self.heads, int(tokens))
+
+    def _saved_rows(self, saved, operands) -> tuple:
+        return check_saved(self.heads, saved, operands[:6], operands[11], self.device)
+
+    def _bump_rows(self, rows) -> None:
+        for t in rows:
+            if not t.is_inference():
+                self._bump(t)
+
     def compile(
         self,
         x,
@@ -491,6 +584,7 @@ class GdpBlockFused:
         state_indices=None,
         positions=None,
         out=None,
+        saved=None,
     ) -> None:
         """Validate (typed declines, on every call), gate the DSL and compile the block's two launches for the operands'
         dtypes.  Launches nothing and writes no operand; the recurrence compiles on the first call of a shape, as the
@@ -502,6 +596,11 @@ class GdpBlockFused:
         operands = (x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out)
         if state is None:
             _refuse_out_grad(out)
+        if saved is not None:
+            if state is not None:
+                raise NotImplementedError(f"{NAME}: saved is written by a stateless call only; a call on slots keeps no intermediate rows")
+            check_binding(self.heads, *operands, device=self.device)
+            self._saved_rows(saved, operands)
         check_support(self.heads, *operands, device=self.device)
         msg = _dsl_error(torch.cuda.get_device_capability(self.device))
         if msg is not None:
@@ -540,14 +639,18 @@ class GdpBlockFused:
         state_indices=None,
         positions=None,
         out=None,
+        saved=None,
     ):
         """Run the block over the call's rows and return ``out``.  A call in which every sequence holds one token is a
         decode step, any other a prefill; both give a token the same bytes.  ``state``, ``open_chunk`` and
         ``conv_state`` rows of the named slots are updated in place.  Without the five slot operands the call is
         stateless: every sequence is whole and starts from a zero state, nothing is kept, and a token's bytes are those
-        of the calls on slots."""
+        of the calls on slots.  ``saved`` (a stateless call only) is a caller-owned :class:`GdpBlockSaved` whose buffers
+        the same kernels write in place of their own: the call's intermediate rows, for a backward the caller runs."""
         if state is not None:  # a call on slots
             operands = (x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out)
+            if saved is not None:
+                raise NotImplementedError(f"{NAME}: saved is written by a stateless call only; a call on slots keeps no intermediate rows")
             _refuse_grad(operands)  # here as well: a signature's later calls skip the checks of block_call
             try:  # and the lazy negative bit, which the signature does not hold
                 lazy = any(map(self._is_neg, operands))
@@ -580,6 +683,10 @@ class GdpBlockFused:
         _refuse_lazy_negative((name, t) for name, t in zip(OPERAND_NAMES, operands) if isinstance(t, torch.Tensor))
         differentiated = torch.is_grad_enabled() and any(isinstance(t, torch.Tensor) and t.requires_grad for t in operands[:6])
         _refuse_out_grad(out)
+        rows = ()
+        if saved is not None:  # on every call: a replayed signature holds neither the grad flag nor the lazy negative bit
+            check_binding(self.heads, *operands, device=self.device)
+            rows = self._saved_rows(saved, operands)
         if self.device_index < 0:
             check_support(self.heads, *operands, device=self.device)
             raise NotImplementedError(f"{NAME} serves CUDA tensors only; the entry was built for {self.device}")
@@ -589,7 +696,10 @@ class GdpBlockFused:
                 if out.is_inference() and not torch.is_inference_mode_enabled():
                     raise NotImplementedError(f"{NAME}: out is an inference tensor, which a call that records a graph cannot write outside inference mode")
                 try:
-                    return stateless_function().apply(out, *operands[:6], self.heads, self.device_index)
+                    try:
+                        return stateless_function().apply(out, *operands[:6], self.heads, self.device_index, rows)
+                    finally:
+                        self._bump_rows(rows)
                 except NotImplementedError:
                     raise
                 except RuntimeError as error:
@@ -599,7 +709,8 @@ class GdpBlockFused:
                         f"{NAME}: out is a view autograd cannot write through (made under no_grad, or by split, chunk or unbind); "
                         f"its rows may hold the call's output. Pass a tensor that owns its rows, or leave out to the call"
                     ) from error
-            stateless_call(*operands[:6], out, self.heads, self.device_index)
-            if not out.is_inference():
-                torch.autograd.graph.increment_version(out)  # a graph that saved out's earlier rows sees the write
+            try:
+                stateless_call(*operands[:6], out, self.heads, self.device_index, *rows)
+            finally:
+                self._bump_rows((out, *rows))  # a graph that saved a written buffer's earlier rows sees the write
             return out

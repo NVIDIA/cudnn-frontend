@@ -29,6 +29,7 @@ _LAZY_EXPORTS = {
     "GdnVerifyFused": (".gdn_verify_fused", "GdnVerifyFused"),
     "GdnGeometry": (".kernel.gdn_geometry", "Geometry"),
     "GdpBlockFused": (".gdp_block_fused", "GdpBlockFused"),
+    "GdpBlockSaved": (".gdp_block_fused", "GdpBlockSaved"),
 }
 
 

@@ -226,6 +226,101 @@ def test_every_operand_lives_on_the_entry_device_and_a_cpu_call_is_declined():
             host_check(positional, keyword, device="cuda")
 
 
+def saved_record(heads, tokens, device="cpu", fill=None):
+    """A :class:`GdpBlockSaved` of fresh caller buffers, optionally filled."""
+    rows = {name: torch.empty(shape, dtype=dtype, device=device) for name, (shape, dtype) in entry.saved_shapes(heads, tokens).items()}
+    if fill is not None:
+        for t in rows.values():
+            t.fill_(fill)
+    return entry.GdpBlockSaved(**rows)
+
+
+def test_the_saved_record_names_its_buffers():
+    block = entry.GdpBlockFused("cpu", 6)
+    shapes = block.saved_shapes(5)
+    assert tuple(shapes) == entry.SAVED_NAMES == tuple(f.name for f in entry.dataclasses.fields(entry.GdpBlockSaved))
+    assert shapes["q"] == ((5, 6, K), torch.bfloat16) and shapes["k"] == ((15, 6, K), torch.bfloat16) and shapes["v"] == ((15, 6, V), torch.bfloat16)
+    assert shapes["gate"] == ((5, 6), torch.float32) and shapes["beta"] == ((15, 6), torch.float32) and shapes["core"] == ((5, 6, V), torch.bfloat16)
+    assert sum(torch.empty(shape, dtype=dtype).numel() * torch.empty(0, dtype=dtype).element_size() for shape, dtype in shapes.values()) == 1552 * 6 * 5
+    from cudnn.linear_attention import frost
+
+    assert frost.GdpBlockSaved is entry.GdpBlockSaved
+
+
+def saved_mutations():
+    """name -> (change of the record given the call's operands, exception, message)."""
+
+    def swap(field, make):
+        def change(saved, positional, keyword):
+            return entry.dataclasses.replace(saved, **{field: make(getattr(saved, field), positional, keyword)})
+
+        return change
+
+    cases = {"not a record": (lambda saved, positional, keyword: (saved.q, saved.k), TypeError, "saved must be a GdpBlockSaved")}
+    for field in entry.SAVED_NAMES:
+        cases[f"{field} is no tensor"] = (swap(field, lambda t, p, k: None), TypeError, f"saved.{field} must be a torch.Tensor")
+        cases[f"{field} dtype"] = (swap(field, lambda t, p, k: t.double()), TypeError, f"saved.{field} must be torch")
+        cases[f"{field} shape"] = (
+            swap(field, lambda t, p, k: torch.empty((t.shape[0] + 1, *t.shape[1:]), dtype=t.dtype)),
+            ValueError,
+            f"saved.{field} must be \\[",
+        )
+        cases[f"{field} strides"] = (
+            swap(field, lambda t, p, k: torch.empty((*t.shape[:-1], 2 * t.shape[-1]), dtype=t.dtype)[..., ::2]),
+            ValueError,
+            f"saved.{field} must be contiguous",
+        )
+        cases[f"{field} alignment"] = (
+            swap(field, lambda t, p, k: torch.empty(t.numel() + 1, dtype=t.dtype)[1:].view(t.shape)),
+            ValueError,
+            f"saved.{field} must start at a 16-byte aligned",
+        )
+        cases[f"{field} lazy negative"] = (swap(field, lambda t, p, k: torch._neg_view(t)), NotImplementedError, f"saved.{field} without the lazy negative bit")
+        cases[f"{field} requires grad"] = (
+            swap(field, lambda t, p, k: t.requires_grad_()),
+            NotImplementedError,
+            f"saved.{field} is written in place and cannot require grad",
+        )
+    cases["core is out"] = (swap("core", lambda t, p, k: k["out"].view(t.shape)), ValueError, "must not alias")
+    cases["q is a view inside a larger buffer"] = (swap("q", lambda t, p, k: torch.empty(2 * t.numel(), dtype=t.dtype)[: t.numel()].view(t.shape)), None, None)
+    cases["gate overlaps A_log"] = (None, ValueError, "saved.gate must not alias A_log")
+    cases["k overlaps v"] = (None, ValueError, "saved.k must not alias saved.v")
+    return cases
+
+
+@pytest.mark.parametrize("case", sorted(saved_mutations()))
+def test_a_saved_record_is_declined_by_field(case):
+    change, error, message = saved_mutations()[case]
+    heads, tokens = 6, 5
+    positional, keyword = operands(heads, (tokens,))
+    saved = saved_record(heads, tokens)
+    if case == "gate overlaps A_log":
+        pool = torch.empty(tokens * heads + heads)
+        saved.gate = pool[: tokens * heads].view(tokens, heads)
+        positional["A_log"] = pool[tokens * heads - 2 : tokens * heads - 2 + heads].copy_(positional["A_log"])
+    elif case == "k overlaps v":
+        pool = torch.empty(saved.k.numel() + saved.v.numel(), dtype=torch.bfloat16)
+        saved.k = pool[: saved.k.numel()].view(saved.k.shape)
+        saved.v = pool[saved.k.numel() - 64 * heads : saved.k.numel() - 64 * heads + saved.v.numel()].view(saved.v.shape)
+    else:
+        saved = change(saved, positional, keyword)
+    block = entry.GdpBlockFused("cpu", heads)
+    call = dict(out=keyword["out"], saved=saved)
+    if error is None:  # a served record: the call goes on to the device gate
+        error, message = NotImplementedError, "CUDA tensors only"
+    for _ in range(3):
+        with pytest.raises(error, match=message):
+            block(*(positional[n] for n in NAMES), **call)
+    with pytest.raises(error, match=message if message != "CUDA tensors only" else "CUDA tensors only|compute capability"):
+        block.compile(*(positional[n] for n in NAMES), **call)
+
+
+def test_a_call_on_slots_declines_a_saved_record():
+    positional, keyword = operands()
+    with pytest.raises(NotImplementedError, match="saved is written by a stateless call only"):
+        entry.GdpBlockFused("cpu", 6)(*(positional[n] for n in NAMES), **keyword, saved=saved_record(6, 5))
+
+
 # ---- device ----
 
 
@@ -329,6 +424,88 @@ def test_a_stateless_call_returns_the_bytes_of_the_calls_on_slots(heads):
         at += n
     with_empty = model.stateless(torch.cat([x[:5], x[:200]]), [5, 0, 200])
     assert bits_equal(with_empty[:5], whole[:5]) and bits_equal(with_empty[5:], whole[:200])
+
+
+@pytest.mark.parametrize("heads", (6, 24))
+def test_a_stateless_call_writes_its_intermediate_rows_into_the_saved_record(heads):
+    """``saved=``: ``out`` keeps its bytes, the record holds the recurrence's operands and its output (the op run on the
+    record's rows returns ``core``, the stages run apart on a slot hold the same operands), on a first call and on the
+    calls the launcher replays, with and without grad, and every written buffer's version moves."""
+    from cudnn.linear_attention import gated_delta_product
+
+    device = served_device()
+    model = Model(heads, 9, device)
+    lens = [150, 1, 64, 0, 200, 2, 129, 3, 65, 7]
+    x = torch.cat([model.rows(400, 9)[:n] for n in lens])
+    tokens = x.shape[0]
+    cu = torch.tensor([sum(lens[:i]) for i in range(len(lens) + 1)], dtype=torch.int32, device=device)
+    want = model.stateless(x, lens)
+    assert bool(torch.isfinite(want.float()).all())
+    kept = None
+    for call in range(24):
+        saved = saved_record(heads, tokens, device, fill=7) if call % 2 == 0 else saved
+        versions = [getattr(saved, name)._version for name in entry.SAVED_NAMES]
+        out = torch.full_like(want, 3)
+        assert model.block(x, cu, *model.weights, out=out, saved=saved) is out
+        assert bits_equal(out, want), call
+        assert all(getattr(saved, name)._version > was for name, was in zip(entry.SAVED_NAMES, versions)), call
+        rows = [getattr(saved, name) for name in entry.SAVED_NAMES]
+        assert all(bool(torch.isfinite(t.float()).all()) for t in rows), call
+        if kept is None:
+            kept = [t.clone() for t in rows]
+        for name, t, was in zip(entry.SAVED_NAMES, rows, kept):
+            assert bits_equal(t, was), (call, name)
+    from cudnn import cpp_launcher
+
+    if cpp_launcher.ENABLED and not cpp_launcher.VERIFY:
+        assert any(type(state) is not int for state in entry.stateless_call.recordings.values())  # later calls were replayed
+    live = [n for n in lens if n]
+    cu_live = torch.tensor([sum(live[:i]) for i in range(len(live) + 1)], dtype=torch.int32, device=device)
+    core = gated_delta_product(*kept[:5], cu_live, N, scale=K**-0.5, batch_invariant=True, call_invariant=True, gate_domain="linear")
+    assert bits_equal(core[0] if isinstance(core, tuple) else core, kept[5])
+    apart = stages(model, x, live, list(range(len(live))), [0] * len(live))
+    for name, was in zip(entry.SAVED_NAMES[:5], kept):
+        assert bits_equal(apart[name], was), name
+    assert bits_equal(apart["o"], kept[5]) and bits_equal(apart["out"], want)
+    # with grad: the same bytes in out and in the record, and the backward runs
+    leaves = [x.clone().requires_grad_()] + [w.clone().requires_grad_() for w in model.weights]
+    saved = saved_record(heads, tokens, device, fill=7)
+    out = model.block(leaves[0], cu, *leaves[1:], saved=saved)
+    assert out.grad_fn is not None and bits_equal(out.detach(), want)
+    for name, was in zip(entry.SAVED_NAMES, kept):
+        assert bits_equal(getattr(saved, name), was) and not getattr(saved, name).requires_grad, name
+    out.float().sum().backward()
+    assert all(leaf.grad is not None and bool(torch.isfinite(leaf.grad.float()).all()) for leaf in leaves)
+
+
+def test_a_replayed_stateless_call_declines_a_saved_record_it_cannot_write():
+    device = served_device()
+    model = Model(6, 1, device)
+    x = model.rows(30, 6)
+    cu = torch.tensor([0, 30], dtype=torch.int32, device=device)
+    saved = saved_record(6, 30, device)
+    for _ in range(20):
+        want = model.block(x, cu, *model.weights, saved=saved).clone()
+    kept = [getattr(saved, name).clone() for name in entry.SAVED_NAMES]
+    lazy = entry.dataclasses.replace(saved, gate=torch._neg_view(saved.gate))
+    with pytest.raises(NotImplementedError, match="saved.gate without the lazy negative bit"):
+        model.block(x, cu, *model.weights, saved=lazy)
+    wants_grad = entry.dataclasses.replace(saved, core=saved.core.clone().requires_grad_())
+    with pytest.raises(NotImplementedError, match="saved.core is written in place and cannot require grad"):
+        model.block(x, cu, *model.weights, saved=wants_grad)
+    shared = torch.empty(saved.q.numel() + 64, dtype=torch.bfloat16, device=device)
+    overlapping = entry.dataclasses.replace(
+        saved, q=shared[: saved.q.numel()].view(saved.q.shape), core=shared[64 : 64 + saved.core.numel()].view(saved.core.shape)
+    )
+    with pytest.raises(ValueError, match="must not alias"):
+        model.block(x, cu, *model.weights, saved=overlapping)
+    for name, was in zip(entry.SAVED_NAMES, kept):
+        assert bits_equal(getattr(saved, name), was), name
+    assert bits_equal(model.block(x, cu, *model.weights, saved=saved), want)
+    saved_graph = (saved.gate * torch.ones((), device=device, requires_grad=True)).sum()
+    model.block(x, cu, *model.weights, saved=saved)
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        saved_graph.backward()
 
 
 def test_a_stateless_call_with_offsets_that_do_not_partition_the_rows_is_refused():

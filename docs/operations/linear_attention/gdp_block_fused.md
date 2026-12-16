@@ -70,6 +70,28 @@ out = block(x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight)        # wh
 
 With grad enabled and an operand that requires grad, the stateless call returns the same bytes and a backward for `x`, `conv_weight`, `A_log`, `dt_bias` and `norm_weight`. The gradients are those of the block written in fp32 torch around the default `gated_delta_product` (`torch_block` in `python/cudnn/linear_attention/frost/gdp_block_fused.py`), evaluated by that model: the forward values are the kernels', the gradients are taken through arithmetic that rounds differently. The backward runs that model's forward again, reads `cu_seqlens` on the host, and keeps `x` and the parameters alive until then. It is differentiable once: `create_graph=True` is declined, as are an `out` that requires grad, an `out` that is an inference tensor outside inference mode, an `out` that is a view autograd cannot write through (made under `torch.no_grad()`, or by `split`, `chunk` or `unbind`; its rows may then hold the output) and the backward of a call whose offsets were refused. A call on slots stays forward only.
 
+### Saved intermediate rows (`saved=`)
+
+A stateless call takes `saved=`, a caller-owned `GdpBlockSaved` record of six buffers, and the same kernels write the call's intermediate rows into them in place of the buffers the call would allocate: no extra launch, no copy, and `out` keeps its bytes. The record is what a backward the caller runs needs from the forward; the block ships no backward kernel of its own.
+
+```python
+from cudnn.linear_attention.frost import GdpBlockSaved
+
+saved = GdpBlockSaved(**{name: torch.empty(shape, dtype=dtype, device=device) for name, (shape, dtype) in block.saved_shapes(x.shape[0]).items()})
+out = block(x, cu_seqlens, conv_weight, A_log, dt_bias, norm_weight, saved=saved)
+```
+
+| Field | Shape | Dtype | Rows | Bytes per token and head |
+| --- | --- | --- | --- | --- |
+| `q` | `[T, H, 128]` | bf16 | the query of each token, after the convolution, SiLU and L2 normalization | 256 |
+| `k` | `[3T, H, 128]` | bf16 | the keys, three per token in step order, normalized | 768 |
+| `v` | `[3T, H, 64]` | bf16 | the values, three per token | 384 |
+| `gate` | `[T, H]` | fp32 | the decay `exp(-exp(A_log) softplus(a + dt_bias))` of each token | 4 |
+| `beta` | `[3T, H]` | fp32 | the write strengths `sigmoid(b)`, three per token | 12 |
+| `core` | `[T, H, 64]` | bf16 | the recurrence's output, in front of the SiLU gate and the RMS norm | 128 |
+
+That is 1552 bytes per token and head (about 36 KiB per token at 24 heads). `q`, `k`, `v`, `gate` and `beta` are the operands the recurrence read, and `core` is what it returned, so they are the tensors `gated_delta_product`'s backward takes. The fields are append-only. Every buffer is contiguous, starts at a 16-byte aligned address, lives on the entry's device and overlaps no operand, no other field and not `out`; each of these, a wrong shape or dtype, a field that requires grad and a field with the lazy negative bit is a typed decline naming the field, checked on every call. The call bumps the autograd version of each buffer it writes. A call whose offsets are refused leaves NaN rows in `out` and unspecified rows in the record. Not saved: the recurrence's states (the `call_invariant` forward emits no checkpoints) and the convolution output in front of the SiLU. A call on slots declines `saved`.
+
 A stateless call launches `pre` with the offsets check as its only restart work, the op's `call_invariant` forward without slots, and `post` without its state blocks. A sequence may have any length there and runs as one work item per head.
 
 ## Operands
@@ -87,6 +109,7 @@ A stateless call launches `pre` with the offsets check as its only restart work,
 | `state_indices` | `[sequences]` | int32 or int64 | The slot of each sequence. |
 | `positions` | `[sequences]` | int32 or int64 | The tokens each sequence has consumed before this call. |
 | `out` | `[tokens, 64 H]` | bf16 | Written and returned. |
+| `saved` | a `GdpBlockSaved` | | Optional, a stateless call only: caller-owned buffers the call writes its intermediate rows into (see above). |
 
 `state`, `open_chunk`, `conv_state`, `state_indices`, `positions` and `out` are keyword arguments; a call passes all five slot operands or none of them (the stateless call). Every operand is a tensor on the entry's device, and `cu_seqlens`, `state_indices` and `positions` are read on the device: no forward reads a device value on the host.
 
