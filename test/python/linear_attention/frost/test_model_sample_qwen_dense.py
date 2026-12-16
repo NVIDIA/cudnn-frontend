@@ -2964,29 +2964,80 @@ def test_the_speculative_run_on_the_fe_cublas_stack_passes_its_own_checks(sample
 @pytest.mark.L0
 def test_the_speculative_default_run_is_the_native_stack_with_its_verify_step_recorded(capsys):
     """A run with draft tokens that names no stack -- ``--draft-tokens 5`` alone: the stack ``native`` --, in a fresh interpreter, both
-    streams held, where the library the stack calls is installed.  The run records its verify step and the decode step
-    of its prompt and says so in ONE line behind its load, with what each sequence holds and with what it launches
-    from Python all the same -- the drafter's passes, by their count of block calls -- and passes its checks: the
-    record its replays left against the same steps launched from Python, and the lines of the recorded step itself.
-    The same run with ``--no-capture`` launches every block from Python, says so, and gives the same tokens."""
+    streams held, where the library the stack calls is installed.  On the classes on which every row of the stack is a
+    kernel (``IN_PROJECTION_CLASSES``: compute capability 10.0, 10.3 and 10.7) the run records its verify step and the
+    decode step of its prompt and says so in ONE line behind its load, with what each sequence holds and with what it
+    launches from Python all the same -- the drafter's passes, by their count of block calls -- and passes its checks:
+    the record its replays left against the same steps launched from Python, and the lines of the recorded step itself.
+    On any other class of compute capability 10.x a block of the stack is on a fallback row, which a recorded launch
+    sequence cannot hold: the run records nothing, and its ONE line says that it is launched from Python and names
+    that block.  On every class the same run with ``--no-capture`` launches every block from Python, says so, and
+    gives the same tokens."""
     _needs_the_library()
+    recorded = _in_projection_class()  # the split of the plain default run: where no block is on a fallback row the step is recorded
     out = _speculative_run(None, capsys, [], "native")
     lines = out.splitlines()
     assert any(line.startswith("[02] ") and line.endswith("| stack native") for line in lines), "the sample's stack, by default"
-    (told,) = [line for line in lines if line.startswith("[02] verify step recorded: ")]
-    python = (
-        "; launched from Python: the drafter's passes -- 5 of 18 block calls each in front of every verify step (90 block calls a step) and one of 15 "
-        "in front of every prompt token but the first (--no-capture launches every block of every step from Python)"
-    )
-    assert told.endswith(python) and " -- replayed once per step; prompt step recorded: " in told and " -- replayed once per prompt token; " in told, told
-    assert not any(line.startswith("[02] launched from Python: ") for line in lines)
-    assert any(line.startswith("[02] recorded steps, memory in pools of their own: ") for line in lines)
+    told = [line for line in lines if line.startswith("[02] verify step recorded: ")]
+    from_python = [line for line in lines if line.startswith("[02] launched from Python: ")]
+    pools = [line for line in lines if line.startswith("[02] recorded steps, memory in pools of their own: ")]
+    if recorded:
+        assert len(told) == 1 and not from_python and len(pools) == 1, f"a class whose rows record says so in one line: {told + from_python + pools}"
+        python = (
+            "; launched from Python: the drafter's passes -- 5 of 18 block calls each in front of every verify step (90 block calls a step) and one of "
+            "15 in front of every prompt token but the first (--no-capture launches every block of every step from Python)"
+        )
+        assert (
+            told[0].endswith(python) and " -- replayed once per step; prompt step recorded: " in told[0] and " -- replayed once per prompt token; " in told[0]
+        ), told[0]
+    else:
+        assert not told and not pools and len(from_python) == 1, f"a class with a block on a fallback row records nothing: {told + from_python + pools}"
+        assert " is on a fallback row of this stack (" in from_python[0] and from_python[0].endswith("), which a recorded launch sequence cannot hold")
     eager = _speculative_run(None, capsys, ["--no-capture"], "native")
     assert "[02] launched from Python: --no-capture" in eager.splitlines() and "step recorded" not in eager
     hashes = [
         next(line for line in each.splitlines() if line.startswith("[02] seeded weights: the output is not language; ids hash ")) for each in (out, eager)
     ]
     assert hashes[0] == hashes[1], "the tokens of the run whose verify steps were replays are those of the run launched from Python"
+
+
+@pytest.mark.L0
+def test_the_cell_of_the_native_draft_run_asks_a_recorded_step_of_the_classes_whose_rows_record(sample, monkeypatch, capsys):
+    """Which classes the cell above asks a recorded verify step of, without a GPU: on stated device facts.  A run with 5
+    draft tokens records where every row of its verify step (6 tokens per sequence) and of its prompt's decode step is
+    one a recorded launch sequence can hold.  By the sample's own table those are compute capability 10.0, 10.3 and
+    10.7 -- the classes of ``IN_PROJECTION_CLASSES``, which is what the cell reads --, and on another class of 10.x
+    (10.1 stands for one) the in-projection is a multiply over a copy, which the plan names.  The cell is then called
+    on that class with a stand-in for its runner that prints what the program prints there: it holds the one line
+    ``launched from Python`` with the plan's reason; on a class that records, the same lines fail it."""
+    from model_samples import blocks  # on the path while the fixture holds the program
+    from model_samples.qwen_dense import QwenDense
+
+    model = QwenDense.reduced()
+
+    def reason(cc, sms):  # why a run of this class is launched from Python: the verify step's plan first, then the prompt's decode step
+        facts = blocks.DeviceFacts(cc, "stated device", sms, 1 << 37, 1 << 37)
+        plans = [blocks.plan(model.provider_table, model.regimes, facts, 1, tokens, "native", model=model, options={"device": "cpu"}) for tokens in (6, 1)]
+        return plans[0].recordable() or plans[1].recordable()
+
+    classes = (((10, 0), 148), ((10, 3), 152), ((10, 7), 212), ((10, 1), 148))
+    assert [cc for cc, sms in classes if not reason(cc, sms)] == list(IN_PROJECTION_CLASSES), "the classes this module names are the classes that record"
+    why = reason((10, 1), 148)
+    assert why.startswith("projection.fp8.in is on a fallback row of this stack (") and why.endswith("), which a recorded launch sequence cannot hold")
+
+    def runner(_, __, arguments, stack):  # what the program prints of such a run: its header, the one line behind its load, the hash of its ids
+        launched = "--no-capture" if "--no-capture" in arguments else why
+        return (
+            f"[02] stated device | stack {stack}\n[02] launched from Python: {launched}\n[02] seeded weights: the output is not language; ids hash 0123456789ab"
+        )
+
+    monkeypatch.setattr(sys.modules[__name__], "_needs_the_library", lambda: None)
+    monkeypatch.setattr(sys.modules[__name__], "_speculative_run", runner)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (10, 1))
+    test_the_speculative_default_run_is_the_native_stack_with_its_verify_step_recorded(capsys)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (10, 7))
+    with pytest.raises(AssertionError, match="a class whose rows record"):
+        test_the_speculative_default_run_is_the_native_stack_with_its_verify_step_recorded(capsys)
 
 
 @pytest.mark.L0
