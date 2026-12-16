@@ -619,10 +619,10 @@ def test_a_call_declined_in_front_of_its_first_launch_bumps_no_version(monkeypat
         model.block(x, cu, *model.weights, out=out[:29])
     assert versions(*written) == before
 
-    def broken(*args, **kwargs):
+    def fail_post_launch(*args, **kwargs):
         raise RuntimeError("the post launch failed")
 
-    monkeypatch.setattr(kernels, "run_post", broken)
+    monkeypatch.setattr(kernels, "run_post", fail_post_launch)
     rows = model.rows(33, 7)  # a row count no earlier call had: the launcher runs the call's Python
     cu = torch.tensor([0, 33], dtype=torch.int32, device=device)
     record = saved_record(6, 33, device)

@@ -352,7 +352,8 @@ def _refuse_out_grad(out) -> None:
 
 
 _served = set()  # (device index, head count) whose part and DSL passed the gates
-_phase = threading.local()  # .at: "checks" while a launched call runs its checks, "launch" from its first launch on
+# A second pass on copies in verify mode must preserve a possible write from the first pass.
+_phase = threading.local()
 
 
 def _wrote() -> bool:
@@ -380,7 +381,8 @@ def block_call(
     from cudnn.linear_attention.ops.gdp import run_gdp_fwd
     from cudnn.linear_attention.ops.gdp_open_chunk import check_open_chunk
 
-    _phase.at = "checks"
+    if getattr(_phase, "at", None) is None:
+        _phase.at = "checks"
     device = torch.device("cuda", device_index) if device_index >= 0 else torch.device("cpu")
     operands = (x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, state, open_chunk, conv_state, state_indices, positions, out)
     tokens, _ = check_binding(heads, *operands, device=device)
@@ -429,7 +431,8 @@ def stateless_call(
 
     from cudnn.linear_attention.ops.gdp import run_gdp_fwd
 
-    _phase.at = "checks"
+    if getattr(_phase, "at", None) is None:
+        _phase.at = "checks"
     device = torch.device("cuda", device_index) if device_index >= 0 else torch.device("cpu")
     operands = (x, cu_seqlens, conv_weight, a_log, dt_bias, norm_weight, None, None, None, None, None, out)
     tokens, _ = check_binding(heads, *operands, device=device)
