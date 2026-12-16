@@ -1450,6 +1450,13 @@ def pack_gqa_requires_divisible(capabilities: Capabilities, facts: "ga.SdpaGraph
         # The three-WG body (the SM90 policy row and the batch-invariant class pack only through it) packs a whole
         # non-dividing group on its measured MTP band, gcd(G, 64) elsewhere.
         return not sm90_packs_whole_group(facts)
+    if (
+        capabilities.implementation in ("", _small_half_multi_q.NAME)
+        and 100 <= capabilities.sm_lo
+        and capabilities.sm_hi < 107
+        and _sm100_multi_q_packs_whole(facts, knobs)
+    ):
+        return False
     if capabilities.implementation:
         return capabilities.pack_gqa_requires_divisible
     if capabilities.sm_lo != 107:
@@ -1480,6 +1487,19 @@ def pack_gqa_requires_divisible(capabilities: Capabilities, facts: "ga.SdpaGraph
     except ValueError:
         return True
     return getattr(geometry, "pack_gqa_requires_divisible", True)
+
+
+def _sm100_multi_q_packs_whole(facts, knobs: Optional[SdpaFwdKnobs]) -> bool:
+    """The SM100 / SM103 half D128 multi-Q body packs this graph's group whole (``d128_f16_multi_q.contract.packs_whole_group``)."""
+    return (
+        facts.h_kv > 0
+        and facts.h_q % facts.h_kv == 0
+        and not (facts.is_fp8 or facts.is_mxfp8)
+        and 64 < max(facts.d_qk, facts.d_v) <= 128
+        and _small_half_multi_q.packs_whole_group(
+            facts.h_q // facts.h_kv, thd=bool(facts.thd), paged=bool(facts.has_paged_kv), split_kv=(knobs.split_kv if knobs is not None else None) or 1
+        )
+    )
 
 
 def _single_q_packs_whole(facts) -> bool:
