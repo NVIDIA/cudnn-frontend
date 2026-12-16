@@ -1560,18 +1560,27 @@ def _held(pairs, what: str, on_kernels: str) -> Tuple[bool, str]:
     ``(ok, text with its verdict)``.  ``on_kernels`` names what of the two feeds ran on kernels.  Where it names nothing
     both ran reference chains alone and the line is gated byte for byte.  Where it names something no band is declared
     for the distance: the line is gated on shapes and on finite values alone and REPORTED with its largest distance
-    and that reason -- it never prints PASS, equal bytes included."""
+    and that reason -- it never prints PASS, equal bytes included.  On every stack, and in front of every PASS, the
+    line fails where a tensor it compares is not there on one side (it counts as a tensor of another shape), is of
+    another shape, or holds a value that is not finite on either side: the same NaN on both sides is equal bytes and
+    no pass."""
 
     def first(named) -> str:
         return f" at {named[0]}" if named[0] else ""
 
-    misshapen = [where for a, b, where in pairs if a.shape != b.shape]
+    # a tensor one side does not hold at all (a pass that kept none) is of another shape: it fails its line by name
+    misshapen = [where for a, b, where in pairs if a is None or b is None or a.shape != b.shape]
+    if misshapen:
+        return False, f"{what} differ{first(misshapen)}    FAIL"
     wrong = [where for a, b, where in pairs if not bytes_equal(a, b)]
-    if not on_kernels or misshapen:
-        return (False, f"{what} differ{first(misshapen or wrong)}    FAIL") if wrong else (True, f"{what} byte-identical    PASS")
+    if not on_kernels and wrong:
+        return False, f"{what} differ{first(wrong)}    FAIL"
+    # on every stack, in front of every PASS: the same value that is not finite on both sides is equal bytes and no pass
     astray = [where for a, b, where in pairs if not all(bool(torch.isfinite(t).all()) for t in (a, b) if t.is_floating_point())]
     if astray:
         return False, f"{what} hold a value that is not finite{first(astray)}    FAIL"
+    if not on_kernels:
+        return True, f"{what} byte-identical    PASS"
     if not wrong:
         return True, f"{what} byte-identical (not gated: {on_kernels})    REPORTED"
     far = [float((a.double() - b.double()).abs().max()) for a, b, _ in pairs if a.is_floating_point() and a.numel()]
@@ -1667,6 +1676,13 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     of another shape, fails it -- and never prints PASS, equal bytes included.  ``Checks.judged`` is the number of
     lines that were gated byte for byte or by their integers.  Both sessions are left reset.
 
+    On every stack, and in front of every PASS, a line fails by its own name where a tensor it compares is not there on
+    one side (a pass that kept none: it counts as a tensor of another shape), is of another shape, or holds a value
+    that is not finite on either side: the same NaN on both sides is equal bytes and no pass.  The floating-point
+    tensors that gate reads: the states (recurrent state), the taps (history), the keys and values in bf16 and the
+    stored tensors of a cache that are floating point (attention cache), the final-norm rows (last rows) and the
+    logits behind every part (first new token); ids and stored integers are compared by their bytes alone.
+
     ``decode`` keeps a row of every step of the prompt (``record_steps``): one whose record is shorter than the prompt
     is refused, since the logits behind a part would then be compared with nothing.  ``decode`` is a plain session, one
     token per sequence a step: one built with draft tokens keeps the rows of its prompt in another record than the
@@ -1738,6 +1754,66 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     session.reset(fresh=True)
     decode.reset(fresh=True)
     return Checks(lines, parts_ok and position_ok and left_ok and token_ok, gated)
+
+
+def pass_held(session: Session, tokens: int, max_tokens: Optional[int] = None) -> Tuple[int, str]:
+    """``(held, what)``: how many tokens of a prompt of ``tokens`` tokens per sequence the pass check of ``session`` holds, and
+    the words that say so -- those of the check's first line, and of the line of a run that announces the check.  The
+    whole prompt, or its first ``max_tokens`` tokens fed as a prompt of their own.  Where the last part of what is
+    held is one token (the route's own parts: ``Session.prompt_parts``) and a block of the session's decode step is
+    not the reference chain itself -- by the plan it resolved (``Session.step_kernels``), not by the name of its
+    stack -- the prompt is held without that token: such a part is a decode step on kernels, behind which
+    ``prompt_checks`` gates no byte."""
+    held = tokens if max_tokens is None else min(tokens, int(max_tokens))
+    what = f"the first {held:,} of {tokens:,} prompt tokens, fed as a prompt of their own"
+    if held == tokens:
+        what = f"the whole prompt of {tokens:,} token{'s' if tokens != 1 else ''}"
+    if held > 1 and session.prompt_parts(held)[-1][1] == 1 and session.step_kernels():
+        held -= 1
+        what += f", without token {held}: a part of one token, a decode step of stack {session.stack} that the tokens line of the run's checks holds"
+    return held, what
+
+
+def pass_checks(session: Session, prompts: Sequence[torch.Tensor], max_tokens: Optional[int] = None) -> Checks:
+    """The prompt passes of a run against decode steps of the reference stack, for the run's own verdict.  ``session`` is the
+    run's session on route ``prompt-pass``, loaded; ``prompts`` the prompt it was fed, one per sequence.  ``run_checks``
+    feeds both of its sides by the route and so holds no pass against decode steps (``PASSES_NOT_HELD``); this is the
+    check of a run that does.  A session of the reference stack on route ``decode-step`` is built here on the run's
+    load (``share=``: the load of a session of the route keeps the bf16 copy of every weight a decode step of the
+    reference stack reads), recording a row of every held prompt token, and ``prompt_checks`` feeds both from a
+    fresh state: its lines come back under one line that says what was held.  It runs on every stack, the reference
+    stack included: the passes of that stack are held to its own decode steps.  Leaves the session reset; the
+    session it built goes with the call.
+
+    What is held (``pass_held``): the whole prompt, or its first ``max_tokens`` tokens fed as a prompt of their own (a
+    decode step of the reference stack per held token and sequence is what the comparison costs, so a run of a deep
+    model bounds it; the line names both counts).  Where a block of the session's decode step is not the reference
+    chain itself -- by its plan, not by the name of its stack -- a last part of one token is a decode step on
+    kernels, behind which ``prompt_checks`` gates no byte: the prompt is then held without that token -- its
+    passes, byte for byte -- and the line says so.  That step is fed in front of the steps whose blocks
+    ``run_checks`` judges, so of the run's checks the ``tokens`` line alone holds it: inside the band the family
+    declares for its logits, and on finite values where it declares none.  A prompt of one token has no pass:
+    nothing is fed, one line says so, and ``Checks.judged`` is 0."""
+    if session.prefill_route != PROMPT_PASS:
+        raise ValueError(f"pass_checks holds the prompt passes of a session on route {PROMPT_PASS}; this session feeds its prompt on route decode-step")
+    held, what = pass_held(session, int(prompts[0].numel()), max_tokens)
+    head = f"pass check ({what}; the passes of stack {session.stack} against decode steps of the reference stack)"
+    if held < 2:
+        return Checks([head, "  passes            a prompt of one token is a decode step: no pass was fed and none is held    REPORTED"], True, 0)
+    decode = Session(
+        session.model,
+        session.text,
+        session.sequences,
+        stack=REFERENCE,
+        device=session.device,
+        reference_precision=session.reference_precision,
+        capacity=session.capacity,
+        share=session,
+        record_steps=held,
+    )
+    decode.load()
+    checks = prompt_checks(session, decode, [prompt[:held] for prompt in prompts])
+    return Checks([head, *checks.lines], checks.ok, checks.judged)
 
 
 @dataclass

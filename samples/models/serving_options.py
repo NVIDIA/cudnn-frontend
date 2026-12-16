@@ -413,15 +413,26 @@ def greedy_line(defaults: dict) -> str:
     return f"{rule}; the checkpoint's own generation settings ({named} in generation_config.json) are not applied"
 
 
-def first_token_line(prompts: Sequence[tuple]) -> str:
-    """What a prompt costs before the first new token, said before anything is loaded.  ``prompts``: ``(shown, prompt
-    tokens)`` per request.  The line gives what is exact, a count of decode steps; the seconds are the report's."""
+def first_token_line(prompts: Sequence[tuple], passes: str = "") -> str:
+    """What a prompt costs before the first new token, said before anything is loaded.  ``prompts``: per request ``(shown,
+    prompt tokens)`` on route ``decode-step``, and ``(shown, prompt tokens, parts)`` on route ``prompt-pass`` -- the
+    parts the prompt is fed in, as a run prints them (``64 tokens + 1 decode step``).  ``passes`` is given on route
+    ``prompt-pass`` alone: what serves the blocks of a pass, read from the plan of the pass (``every block of a pass is
+    a reference chain: no prefill kernel``), so what the line says of a prefill kernel is read off that table.  The line gives
+    what is exact -- a count of decode steps, or the parts -- and the seconds are the report's."""
     first, rest = prompts[0], prompts[1:]
+    if passes:
+        counts = f"{first[1]:,} tokens of {first[0]} as {first[2]}"
+        counts += "".join(f"; {tokens:,} of {shown} as {parts}" for shown, tokens, parts in rest)
+        return (
+            "first token: a prompt goes through prompt passes (--prompt-route prompt-pass), a part of two tokens or more as one pass: "
+            f"{counts}; {passes}. No text is written until then; the first token line of the report has the time"
+        )
     counts = f"{first[1]:,} decode steps before the first new token of {first[0]}, as long as {first[1]:,} new tokens take"
     counts += "".join(f"; {tokens:,} of {shown}" for shown, tokens in rest)
     return (
-        "first token: a prompt goes through the decode step, one step per prompt token (no stack of this sample has a prefill kernel): "
-        f"{counts}. No text is written until then; the first token line of the report has the time"
+        "first token: a prompt goes through the decode step, one step per prompt token (--prompt-route decode-step, the default: no prefill "
+        f"kernel on this route): {counts}. No text is written until then; the first token line of the report has the time"
     )
 
 

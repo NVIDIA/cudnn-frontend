@@ -20,6 +20,14 @@ SAMPLE_STACK = "native"
 VALIDATION_STACKS = ("fe-entries", "fe-cublas", "reference")
 STACKS = (SAMPLE_STACK, *VALIDATION_STACKS)
 DEFAULT_PROMPT = "Why is the sky blue?"
+#: how a prompt reaches its first new token: the routes ``--prompt-route`` names, the default first (the helper layer's
+#: ``loop.PREFILL_ROUTES``); and the route that feeds a prompt in prompt passes
+PROMPT_ROUTES = ("decode-step", "prompt-pass")
+PROMPT_PASS = "prompt-pass"
+#: with a checkpoint the pass check of a run on route prompt-pass holds this many prompt tokens, the first ones, fed as a prompt of their
+#: own -- a page of the attention cache -- unless ``--pass-check-tokens`` names another count: the comparison costs a decode step of the
+#: reference stack per held token and sequence.  The seeded run holds its whole prompt
+PASS_CHECKED_TOKENS = 64
 
 #: the object ``--draft-tokens N`` stands for, as the help text writes it: the default object of a client with N in the place of its count
 DRAFT_OBJECT = json.dumps({**json.loads(serving_options.SPECULATIVE_DEFAULT), "num_speculative_tokens": "N"}).replace('"N"', "N")
@@ -36,6 +44,9 @@ capability 10.0, 10.3 and 10.7: a weight its kernels multiply is kept on its sto
 functional-validation stacks, by --stack alone: fe-entries, about 37 GiB on compute capability 10.0, 10.3 and 10.7 and
 about 60 GiB on compute capability 12.x; fe-cublas, which holds a bf16 copy of every weight, about 57 GiB (about 60 GiB
 on compute capability 12.x).
+A prompt goes through the decode step, one step per prompt token, unless --prompt-route prompt-pass feeds it in prompt
+passes.  A run on that route keeps a bf16 copy of every weight a pass multiplies on beside what its stack holds: with
+the 27B checkpoint about 51 GiB of bf16 copies more on the stack native.
 With draft tokens (--draft-tokens N, or --speculative-config JSON for a client's object): one request; its verify step is
 recorded and replayed, the drafter's passes are launched from Python.  With --model it needs a draft vocabulary
 (--draft-vocab FILE):
@@ -152,6 +163,23 @@ def _arguments(argv):
         "same tokens; with draft tokens the verify step and the prompt's decode step too",
     )
     parser.add_argument(
+        "--prompt-route",
+        default=PROMPT_ROUTES[0],
+        choices=PROMPT_ROUTES,
+        help="how a prompt reaches its first new token.  decode-step (default): one decode step per prompt token.  prompt-pass: prompt passes over "
+        "chunks of every sequence, each block of a pass a reference chain in every stack: the route states no speed, its tokens can differ from the "
+        "default route's on a provider stack, and the run holds its passes against decode steps of the reference stack in its last line "
+        '(--pass-check-tokens); see "The prompt pass" in samples/models/qwen_dense/README.md; not with draft tokens',
+    )
+    parser.add_argument(
+        "--pass-check-tokens",
+        default=None,
+        metavar="N|all",
+        help="with --prompt-route prompt-pass: the prompt tokens the pass check holds, the first N (from 2) or all of them (default: the "
+        f"whole prompt of the seeded run, the first {PASS_CHECKED_TOKENS} prompt tokens with --model); the check costs a decode step of the "
+        "reference stack per held token and sequence",
+    )
+    parser.add_argument(
         "--provider",
         action="append",
         default=[],
@@ -218,6 +246,13 @@ def _arguments(argv):
         _perf_arguments(parser, args)
         if args.check_kernels and args.stack == "reference":
             parser.error("--check-kernels and --dump-census are for a provider stack; --stack reference checks nothing")
+    if args.pass_check_tokens is not None:
+        if args.prompt_route != PROMPT_PASS:
+            parser.error("--pass-check-tokens bounds the pass check, which a run on route prompt-pass makes; it needs --prompt-route prompt-pass")
+        if args.pass_check_tokens != "all":
+            if not args.pass_check_tokens.isdecimal() or int(args.pass_check_tokens) < 2:
+                parser.error(f"--pass-check-tokens {args.pass_check_tokens}: all, or a whole number from 2 (a pass has two tokens or more)")
+            args.pass_check_tokens = int(args.pass_check_tokens)
     if args.model is None and (args.prompt or args.messages):
         parser.error("--prompt and --messages need --model: the seeded model has no language")
     if args.model is None and (args.text_out is not None or args.no_stream):
@@ -294,6 +329,11 @@ def _draft_arguments(parser, args) -> None:
             parser.error("--perf-clock-lock takes the declared SM clock in MHz, a positive integer")
         args.force_tokens = args.perf_steps + 1  # a request: the first new token and that many new tokens behind it
         args.check_kernels = True  # the kernels of the traced steps are one of the statements of the report's checks
+    if args.prompt_route != PROMPT_ROUTES[0]:
+        parser.error(
+            f"--prompt-route {args.prompt_route}: not with draft tokens; the prompt of such a run goes through the decode step, each step but "
+            "the first behind one pass of the drafter"
+        )
     if args.dump_census is not None:
         parser.error("--dump-census: not with draft tokens; a plain run writes the launch records of a decode step")
     if args.check_kernels and args.stack == "reference":
