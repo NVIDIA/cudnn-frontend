@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import functools
 import math
+import numbers
 from typing import Dict, Optional, Tuple, Union
 
 import torch
@@ -120,7 +121,12 @@ def _temperature(temperature, M: int, lead: Tuple[int, ...], device) -> Tuple[Op
         if t.shape != (M,):
             raise ValueError(f"temperature must have one value per row: shape ({M},) or {tuple(lead)}; got shape {tuple(temperature.shape)}")
         return t.contiguous(), 0.0
-    T = float(temperature)
+    if isinstance(temperature, bool) or not isinstance(temperature, numbers.Real):  # float() would take "0.7" or True
+        raise ValueError(f"temperature must be None, a real number or a tensor; got {type(temperature).__name__}")
+    try:
+        T = float(temperature)
+    except OverflowError:  # an integer beyond the float range
+        raise ValueError("temperature must be a positive finite number; got an integer beyond the float range") from None
     if not (T > 0.0) or not math.isfinite(T):
         raise ValueError(f"temperature must be a positive finite number; got {temperature!r}")
     T32, c = _scalar_f32(T), scale_value(T)
@@ -539,8 +545,9 @@ def softmax_forward(
             ``ValueError``.
         ValueError: an ``out`` buffer of another device, dtype or shape, non-contiguous, under-aligned, requiring grad,
             an inference tensor outside ``torch.inference_mode()``, a negative view, or overlapping an input as passed,
-            the temperature tensor included (other than ``out`` being ``logits`` itself); a scalar temperature that does
-            not round to a positive normal finite FP32 number; a temperature tensor of another shape.
+            the temperature tensor included (other than ``out`` being ``logits`` itself); a temperature that is neither a
+            tensor nor a real number, or a scalar one that does not round to a positive normal finite FP32 number; a
+            temperature tensor of another shape.
         NotImplementedError: a GPU other than SM100, SM103 or SM107, or one the CuTe DSL does not build for in this
             process (a host whose CUDA device 0 has another architecture, unless ``CUTE_DSL_ARCH`` names the GPU's
             target, for example ``sm_100a``).
