@@ -344,6 +344,16 @@ def kernel_occupancy(binary: bytes, device: int, block_threads: int, dynamic_sha
             _ck(*drv.cuLibraryUnload(library))
 
 
+def pointer_device(ptr: int) -> int:
+    """The ordinal of the device whose memory ``ptr`` addresses, by the driver's pointer attribute; -1 when the driver
+    does not know the pointer (null, or host memory it did not allocate)."""
+    drv = _driver()
+    if drv is None or not ptr:
+        return -1
+    err, ordinal = drv.cuPointerGetAttribute(drv.CUpointer_attribute.CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, ptr)
+    return int(ordinal) if int(err) == 0 else -1
+
+
 @functools.lru_cache(maxsize=None)
 def device_info(ordinal: int) -> DeviceInfo:
     """The :class:`DeviceInfo` for a CUDA ordinal — one per ordinal, so a GPU's

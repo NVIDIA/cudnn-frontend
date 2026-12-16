@@ -430,8 +430,8 @@ virtual and pass it as the RMSNorm scale.
 
 - **Rounding:** the add's output dtype, FP32, BF16 or FP16, is the dtype `1 + w` is rounded to before it scales the
   row. FP32 rounds `1 + w` once, as `torch` computes `w.float() + 1`.
-- **The scalar:** a graph constant (`tensor_scalar`), or a host FP32 tensor bound at execute. A bound one must hold 1
-  at every execute.
+- **The scalar:** a `tensor_scalar` of 1 (a `COMPILE_TIME_CONST`, or an FP32 `RUNTIME_PARAM`), or a host FP32 tensor
+  bound at execute. An execute that binds the `RUNTIME_PARAM` or the host tensor must bind 1.
 - **Bits:** Y and `INV_VARIANCE` are those of the same graph with an FP32 scale holding the rounded `1 + w`.
 
 The scale applies to every graph of this section and the following ones: QK-norm views, the residual add in either

@@ -302,8 +302,8 @@ def scale_operand(graph, x, w, zero_centered="", host_one=False, swap=False):
     """The rmsnorm scale of a test graph over X ``x`` and weight ``w``, and the bindings it takes: ``(scale, pack)``.
 
     The scale is the weight, or with ``zero_centered`` (a dtype tag) the virtual sum of the weight and a scalar 1 in
-    that dtype, the 1 a graph constant or, with ``host_one``, a host FP32 tensor bound at execute; ``swap`` adds them
-    in the order ``1 + w``."""
+    that dtype, the 1 (named ``one``) a ``RUNTIME_PARAM`` scalar or, with ``host_one``, a host FP32 tensor bound at
+    execute; ``swap`` adds them in the order ``1 + w``."""
     view = w.view(*([1] * (x.dim() - 1)), -1)
     wt = graph.tensor(name="scale", dim=view.size(), stride=view.stride(), data_type=w.dtype)
     pack = {wt: view}
@@ -315,7 +315,7 @@ def scale_operand(graph, x, w, zero_centered="", host_one=False, swap=False):
         one = graph.tensor_like(one_cpu, name="one")
         pack[one] = one_cpu
     else:
-        one = graph.tensor_scalar(1.0, cudnn.scalar_type.RUNTIME_PARAM).set_dim(ones).set_stride(ones).set_data_type(cudnn.data_type.FLOAT)
+        one = graph.tensor_scalar(1.0, cudnn.scalar_type.RUNTIME_PARAM, name="one").set_dim(ones).set_stride(ones).set_data_type(cudnn.data_type.FLOAT)
     gamma = graph.add(a=one, b=wt, name="zero_centered") if swap else graph.add(a=wt, b=one, name="zero_centered")
     gamma.set_data_type(ZERO_CENTERED[zero_centered]).set_dim(list(view.size())).set_stride(list(view.stride()))
     return gamma, pack

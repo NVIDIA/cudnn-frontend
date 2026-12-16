@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 import cudnn
 from cudnn import _pybind_module
 
-from ._device import device_info, ensure_current_context, execution_context, execution_context_matches
+from ._device import device_info, ensure_current_context, execution_context, execution_context_matches, pointer_device
 from ._handle import Handle, ThreadHandlePool, to_backend_handle
 from ._torch_stream import caller_stream as _current_stream
 from .datatypes import _buffer_dtype_to_cudnn, _dlpack_code_bits, _dlpack_lanes, _torch_to_cudnn_data_type
@@ -171,6 +171,22 @@ def _observed_span(data) -> Optional[int]:
     if n == 0:
         return 0
     return 1 + sum((int(size) - 1) * int(stride) for size, stride in zip(shape, strides))
+
+
+def _producer_device(data, ptr: int) -> Tuple[int, int]:
+    """The DLPack ``(device_type, device_id)`` a caller's buffer at ``ptr`` reports, ``(-1, -1)`` when it says nothing:
+    its ``device`` (any device but CUDA is the host), else its ``__dlpack_device__()``. A producer with only a
+    ``__cuda_array_interface__`` holds CUDA storage by the protocol, on the device the driver records for ``ptr``."""
+    dev = getattr(data, "device", None)
+    if dev is not None and getattr(dev, "type", None) is not None:
+        return (2, int(dev.index or 0)) if dev.type == "cuda" else (1, 0)
+    dlpack_device = getattr(data, "__dlpack_device__", None)
+    if callable(dlpack_device):
+        device_type, device_id = dlpack_device()
+        return int(device_type), int(device_id)
+    if getattr(data, "__cuda_array_interface__", None) is not None:
+        return 2, pointer_device(ptr)
+    return -1, -1
 
 
 def _producer_itemsize(data, declared_data_type) -> int:
@@ -2856,10 +2872,7 @@ class pygraph:
             span = _observed_span(data)
             if span is not None:
                 span *= _producer_itemsize(data, tensor.data_type)
-            dev = getattr(data, "device", None)
-            dev_type, dev_id = (-1, -1)
-            if dev is not None and getattr(dev, "type", None) is not None:
-                dev_type, dev_id = (2, int(dev.index or 0)) if dev.type == "cuda" else (1, 0)
+            dev_type, dev_id = (-1, -1) if type(data) is int else _producer_device(data, ptr)
             native.set_operand(
                 i,
                 ptr,
