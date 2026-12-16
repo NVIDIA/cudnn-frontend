@@ -4127,6 +4127,9 @@ def _sm100_d256_specs():
         # FP8 K/V widened exactly in the load warp, with per-tensor descales (descale_v multiplies O before its rounding).
         mixed_fp8_kv_d_shapes=frozenset({(256, 256)}),
         kv_descales=frozenset({"tensor"}),
+        # The per-row key mask over half K/V, under dense, padded or THD queries.
+        key_mask=True,
+        key_mask_thd=True,
     )
     return (
         EngineSpec(

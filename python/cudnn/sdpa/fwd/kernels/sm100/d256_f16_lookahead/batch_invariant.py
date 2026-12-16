@@ -7,9 +7,12 @@ The class of ``d128_f16_single_q/batch_invariant.py`` at D256: the same per-row 
 decode placement (``d256_f16_swap_ab/batch_invariant.py``) bit for bit -- a ``cta_group::2`` MMA rounds every row as the
 ``cta_group::1`` and role-swapped forms do. Absolute chunks fold from the init state and merge, in order, into a per-SM
 merged-O slot in the caller workspace (the pair's TMEM holds only O_c). Dense, THD or paged layouts; the fused fold only.
+The per-row ``key_mask`` (half K/V) ANDs into every walked tile's mask.
 """
 
 from dataclasses import dataclass, replace
+
+from cudnn import data_type
 
 from ..d128_f16_single_q import batch_invariant as _class
 from ..d256_f16_contract import LOOKAHEAD, D256Geometry
@@ -33,9 +36,9 @@ def mismatch(facts, knobs):
         return "requires an SM100 / SM103 FP16/BF16 forward graph"
     if (facts.d_qk, facts.d_v) != (256, 256):
         return "the batch-invariant lookahead placement serves exact D256"
+    if facts.has_key_mask and facts.kv_dtype not in (data_type.HALF, data_type.BFLOAT16):
+        return "key_mask on the batch-invariant class serves FP16 / BF16 K/V"
     if facts.softmax_precision is not None:
-        from cudnn import data_type
-
         if facts.softmax_precision != data_type.FLOAT:
             return "the batch-invariant class computes the softmax in FP32"
     if facts.scale is not None and not facts.scale > 0:
