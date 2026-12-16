@@ -529,7 +529,7 @@ A session built with `draft_tokens=` feeds its prompt through decode steps and r
 
 ## What building the drafter's pass taught
 
-The checkpoint's drafter has its draft pass on reference blocks (`QwenDenseDrafter.body`, `propose`, `draft`; the table
+The checkpoint's drafter got its draft pass on reference blocks first (`QwenDenseDrafter.body`, `propose`, `draft`; the table
 `configs.DRAFTER_PROVIDERS`; the keys `torch_ref.pre_fc_norm_quantize`, `torch_ref.gate_row_quantize`,
 `torch_ref.silu_mul`, `torch_ref.quantize`, `torch.argmax+lookup`).
 
@@ -547,6 +547,55 @@ The checkpoint's drafter has its draft pass on reference blocks (`QwenDenseDraft
 - A reference row names no form; the drafter's sites are data beside the table until a kernel's row takes them.
 - An arm that takes an input away has to take it away. On the checkpoint the pass's first proposal was the model's token at 167 of 207 positions. With the two halves in front of the first multiply exchanged it was 0, with the hidden row replaced by zeros 8 -- and with the hidden row of the position before, 108: a one-position shift is a cost measurement, not a collapse. Run the arm before holding a figure against it.
 - Where a load is shown, say what it keeps for today's blocks (bf16 copies) and name the argument that leaves them out.
+
+## What moving the drafter's first blocks onto kernels taught
+
+Four blocks of a draft pass are entries of the package on the checked stacks (`configs.DRAFTER_PROVIDERS`: the attention
+preparation, the per-row 8-bit quantise, the final norm, the head's 4-bit quantise; the key
+`fe.row_quantize_fp8_decode` is new). The detectors are host tests of
+`test/python/misc/test_model_samples_drafter_kernels.py` unless another file is named.
+
+- A pass has two row counts, so the drafter has two plans: one row per sequence, and the rows of a verify step for the
+  body of the first pass behind one. One table, resolved twice and held to itself; each entry makes its first launch at
+  both row counts before the first step; a call is served by the plan of its rows (`Session._draft_call`). A new row
+  count of a pass is a new plan. Two plans that share an entry launch the same kernel at the same rows: hold which
+  plan served a call on the block object, never on the launch. Detector:
+  `test_a_drafter_is_planned_at_both_row_counts_and_a_call_is_served_by_the_plan_of_its_rows`.
+- The kernel check holds an entry to the rows of the call, not of the step (`census.passes(first=)`, `Site.at_rows`).
+  Detector: `test_the_kernel_check_holds_the_first_pass_to_the_entrys_facts_at_the_rows_of_the_call`.
+- The drafter's provider blocks are judged against the drafter's own plan on the reference stack
+  (`Session.draft_reference_plan`), on a line of their own. A quantised operand whose scales the kernel forms is
+  compared through a twin that hands over codes and scales (`torch_ref.QuantizePerRow`), and a band of bytes counts
+  bytes. Detector: `test_the_checks_judge_the_drafters_provider_blocks_on_a_line_of_their_own` (a wrong code, a
+  wrong scale).
+- A row of the drafter's that reuses a model row's form, field for field, reuses its kernel. A row states no gate
+  that no run evaluates: a session with a drafter serves one sequence, so no row of the drafter's table names a class
+  under `batch_invariant`. Detector: `test_the_drafters_plan_its_table_and_its_keys` (`test_model_samples_plan.py`).
+- What a run says of its drafter is read from its plan: the header names the table; the last line counts every block
+  once and says of a chain that the table names no kernel for it in this run, never that none exists. When a row
+  moves a block onto a kernel, read the parser's help, its usage errors and the tests that hold them: a sentence a
+  test holds word for word stays green when it has become false. Detector:
+  `test_a_run_says_which_blocks_of_its_drafter_a_provider_served`; for the sentences,
+  `git grep -n "in every stack" -- samples docs test/python/misc`.
+- The drafter's cache has the layout the blocks of the DRAFTER's plans ask for (`Session.cache_page(drafter=True)`),
+  with tables for the two row counts of a pass. The wiring asks the cache how a pass takes it (`cache.for_pass`), and
+  whatever reads the cache outside a block goes through the accessors (`keys`, `values`, `tensors`; `cache_bytes` for
+  the memory sentence). Detector: `test_the_drafters_cache_is_a_pool_of_pages_where_a_block_of_its_plans_asks_for_one`.
+- The lines that write the passes out at one row hold bytes only over blocks that give the same bytes at any row
+  count. The preparation's kernel and the chain do; a kernel that states no such equality between its row counts
+  needs those lines run at the session's launch shape first.
+- A run that stays inside the first page of a pool holds nothing of the second: the default run with draft tokens
+  ends at position 57 of pages of 64. Detector: the GPU cell
+  `test_a_speculative_run_of_80_new_tokens_moves_the_drafters_cache_past_its_first_page`.
+- On a GPU class no entry row of the drafter's table claims, a pass is chains alone, and a reference multiply launches
+  what cuBLAS chooses there by shape and row count. At the six rows of a verify step on compute capability 12.1 one
+  launched `dgemm_largek`, whose name holds nothing of the library's: the check failed it by name, on the first class
+  where a default-level cell took that route. The family's pattern names it (`census.FAMILIES`), so the launch belongs
+  to the chains' rows and is printed like every kernel a library chose; between two exact rows it still fails. A cell
+  that moves to the default level runs on every GPU class the tests run on: build its route on a stated device of a
+  class its table has no kernel row for, on constructed records. A device of another class remains the only proof of
+  what a library launches there. Detector:
+  `test_a_drafter_on_chains_alone_owns_what_cublas_launches_for_a_reference_multiply` (`test_model_samples_verify.py`).
 
 ## What the speculative step taught
 

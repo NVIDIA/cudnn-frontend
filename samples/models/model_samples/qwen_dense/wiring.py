@@ -39,7 +39,6 @@ from __future__ import annotations
 import torch
 
 from ..providers import ROW_QUANT, split_qkvz
-from ..state import KvCache
 
 #: the call sites of the add + norm + quantise block, by what the normed rows feed; ``FIRST`` behind the site of the first
 #: call of a step, which has no residual stream to add to
@@ -132,7 +131,7 @@ def draft_pass(call, d, cache, params, hidden, ids, position, index=0):
     """The body of draft pass ``index``: ``hidden`` ``[rows, 5120]`` bf16 and ``ids`` ``[rows]`` int32 -> the final-norm rows
     ``[rows, 5120]`` bf16.  Row ``t`` of a sequence stands at ``position + t`` of the drafter's ``cache``; ``params``: the
     operands of its attention layer."""
-    view = KvCache(cache.k, cache.v, hidden.shape[0] // cache.k.shape[0])  # how many positions a pass inserts is the pass's
+    view = cache.for_pass(hidden.shape[0] // cache.sequences)  # how many positions a pass inserts is the pass's
     embedded = call("draft.embedding", index, ids, d.embedding)  # bf16 [rows, 5120]
     q = call("draft.pre_fc_norm", index, embedded, hidden, d.pre_fc_norm_embedding, d.pre_fc_norm_hidden, ROW_QUANT)  # 8-bit [rows, 10240]
     stream = call("draft.projection", index, q, d.copies["fc"], "fc")  # bf16 [rows, 5120]: the residual stream of the pass
@@ -163,7 +162,7 @@ def draft(call, d, cache, params, hidden, ids, position, kept, passes):
     """The passes of one step of speculative decoding -> the proposals ``[sequences, passes]`` int32 on the device.  Pass 0
     reads the rows the model's last step left; of its output the row ``kept`` of every sequence goes on -- the row of the
     last token the run kept -- and every later pass reads the pass before it, one position further."""
-    sequences, tokens = cache.k.shape[0], hidden.shape[0] // cache.k.shape[0]
+    sequences, tokens = cache.sequences, hidden.shape[0] // cache.sequences
     row = draft_pass(call, d, cache, params, hidden, ids, position).unflatten(0, (sequences, tokens))[:, kept]  # a view
     drafts = [draft_head(call, d, row)]
     for index in range(1, passes):

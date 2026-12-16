@@ -293,6 +293,32 @@ def test_native_fp8_decode_route_boundaries(sq, group, cga, d, monkeypatch):
     assert loaded[-1].__file__.endswith(("sm100/d128_fp8_multi_q/kernel.py", "sm100/d128_fp8_dual_kv/kernel.py"))
 
 
+@pytest.mark.parametrize("page", [16, 32, 64, 128, 256])
+@pytest.mark.parametrize("split", [1, 4])
+def test_native_fp8_decode_page_chunks(page, split, monkeypatch):
+    """The TMA warp reads paged block-table entries one warp-wide chunk ahead of the loads: caches spanning several
+    chunks (and a partial last one), split ranges starting mid-chunk and a V table distinct from K's."""
+    loaded = _observe_loader(monkeypatch)
+    lens = [9000, 4100, 129, 1]
+    torch.manual_seed(31)
+    paged._run_graph_fp8(
+        4,
+        16,
+        2,
+        128,
+        page,
+        -(-max(lens) // page) + 1,
+        lens,
+        True,
+        out_dt=torch.bfloat16,
+        explicit_split=split,
+        explicit_pack=True,
+        explicit_cga=1,
+        v_table_layout="strided",
+    )
+    _assert_decode(loaded[-1])
+
+
 @pytest.mark.parametrize("swap_ab", [None, 0, 1])
 def test_d64_swap_ab_public_choice(swap_ab, monkeypatch):
     import cudnn
