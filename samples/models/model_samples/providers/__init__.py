@@ -75,6 +75,8 @@ ENTRY_NAMES: Dict[str, str] = {
     "torch_ref.linear": "torch_ref.linear",
     "torch_ref.linear+torch_ref.silu_mul_quantize": "torch_ref.linear + torch_ref.silu_mul_quantize",
     "torch_ref.gdn_decode_step": "torch_ref.gdn_decode_step",
+    "torch_ref.gdn_prompt": "torch_ref.gdn_prompt",
+    "torch_ref.attention_prompt": "torch_ref.attention_prompt",
 }
 KEYS: Tuple[str, ...] = tuple(ENTRY_NAMES)
 
@@ -282,6 +284,8 @@ def factories() -> Dict[str, Callable]:
         "torch_ref.linear": torch_ref.Linear,
         "torch_ref.linear+torch_ref.silu_mul_quantize": torch_ref.GateUp,
         "torch_ref.gdn_decode_step": torch_ref.GdnDecodeStep,
+        "torch_ref.gdn_prompt": torch_ref.GdnPrompt,
+        "torch_ref.attention_prompt": torch_ref.AttentionPrompt,
     }
 
 

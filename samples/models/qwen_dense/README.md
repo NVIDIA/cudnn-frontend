@@ -2229,6 +2229,119 @@ accepted at 1. A rate. A count or a position per sequence. A recorded step: ever
 run's on a checkpoint. Any GPU class but compute capability 10.0: a run with draft tokens has been made there only, and a class it has
 not run on is uncovered, not passing.
 
+## The prompt pass
+
+A session can feed its prompt in **prompt passes** instead of one decode step per token: `Session(..., prefill="prompt-pass")`
+of the helper layer. A pass extends every sequence by a chunk of `C` tokens at once, at `sequences x C` rows, from the
+position the state stands at; what it leaves is what `C` decode steps over the same tokens leave, so `Session.step` goes on
+behind it unchanged. The program has no flag for the route yet: `run.py` feeds every prompt through decode steps, and a
+run says so on its `first token` line.
+
+**The parts of a prompt.** A `prefill` call is cut into parts (`loop.prompt_chunks`). A full chunk is whole pages of the
+attention cache (64 positions) at 1,024 rows a pass at most: `64 * floor(1024 / (64 * sequences))` tokens per sequence --
+1,024 at one sequence, 256 at four, 64 at sixteen. A call that starts on a page border is full chunks and then the rest; a
+call that starts off a border -- the second call of a prompt fed in two -- first runs to the next border, so every border
+behind that part is one the same prompt has in one call. A part of two tokens or more is ONE pass; a part of one token is
+a decode step of the session's own plan (a replay, where the session replays its step). Above sixteen sequences a single
+page of every sequence is more rows than a pass has, and the route is refused by name: route `decode-step` feeds any
+number of sequences.
+
+**What a pass leaves** (`QwenDense.prompt_pass`; the block calls are `wiring.prompt_pass`):
+
+| item | behind a pass |
+|---|---|
+| recurrent state | of every linear-attention layer, in the slot of its sequence: moved on by `C` tokens |
+| history | the three history taps of every sequence: the last three rows the layer was fed |
+| attention cache | the rows of positions `p .. p + C - 1` of every attention layer, in either layout of the cache, read and written by host integers |
+| position | `p + C` |
+| final-norm row | of the LAST token of every sequence, `[sequences, hidden]`, one copy into a buffer the state keeps (`state.pass_hidden`): `state.hidden` behind a pass |
+| next ids | the ids the head chose for the last row of every sequence: `state.greedy`, and what `prefill` returns |
+| cursor of a recorded step | left alone: the first replay behind a pass holds it against the state's position and sets its rows from the tables |
+
+**Who serves each block of a pass.** A pass has a provider table of its own (`configs.PROMPT_PROVIDERS`), printed under the
+table of the step with the line `the prompt of this session goes through prompt passes of up to ... tokens per sequence`.
+Its row-wise blocks are the step's blocks at the rows of the pass; a linear-attention layer is one block for its `C`
+steps and an attention layer one block from its 8-bit operand to its branch; the head runs on the last row of every
+sequence alone. The published 64 layers are 421 block calls a pass where a decode step is 485. **Every block of a pass
+is a reference chain today, in every stack**, and its row says so:
+
+| block | calls per pass (64 layers) | provider key | entry [form] |
+|---|---|---|---|
+| token embedding lookup | 1 | `torch.index_select` | torch.index_select |
+| residual add + RMSNorm + quantise | 129 | `torch_ref.add_norm_quantize` | torch_ref.add_norm_quantize, fallback: reference chain |
+| 8-bit in-projection (linear attention QKVZ) | 48 | `torch_ref.linear` | torch_ref.linear, fallback: reference chain |
+| linear-attention layer over the tokens of a pass | 48 | `torch_ref.gdn_prompt` | torch_ref.gdn_prompt, fallback: reference chain, the decode step's token by token |
+| 8-bit out-projection (linear attention) | 48 | `torch_ref.linear` | torch_ref.linear, fallback: reference chain |
+| MLP gate / up + SiLU x up + quantise | 64 | `torch_ref.linear+torch_ref.silu_mul_quantize` | torch_ref.linear + torch_ref.silu_mul_quantize, fallback: reference chain |
+| MLP down | 64 | `torch_ref.linear` | torch_ref.linear, fallback: reference chain |
+| attention layer over the tokens of a pass: in-projection, preparation, core, gate + quantise, out-projection | 16 | `torch_ref.attention_prompt` | torch_ref.attention_prompt, fallback: reference chain, its preparation and core token by token |
+| 4-bit quantise of the output head's operand | 1 | `torch_ref.quantize` | torch_ref.quantize, fallback: reference chain |
+| output head | 1 | `torch_ref.linear` | torch_ref.linear, fallback: reference chain |
+| token choice | 1 | `torch.argmax` | torch.argmax |
+
+The two blocks a pass has and a step has not run the step's reference chains token by token at the step's own shapes;
+the row-wise chains give a row the bytes it has in a call of its own. So on the stack `reference` a pass leaves, byte
+for byte, what its tokens leave as decode steps. On a provider stack the decode steps behind a pass run on the stack's
+kernels, as they did, and the pass itself on these chains: the two differ by what the kernels round otherwise. No
+check holds that distance to a band yet: the comparison below reports its largest value on every line it cannot gate.
+
+**What the route costs on a provider stack today.** The reference chains of a pass multiply on bf16 copies of the
+weights. The plan of a pass is one of the session's plans, so the load of a session with a pass keeps a bf16 copy of
+every weight a pass multiplies on -- also of those the decode step reads on their stored format alone -- and the memory
+sentence counts them: about 51 GiB more for the published 64 layers. It also counts the record of the prompt's parts and
+the working memory of one pass (about 1.2 GiB at 1,024 rows: the widest reference multiply holds a chunk of its weight in
+fp64). A run that does not fit is a SKIP with its estimate, before anything is allocated.
+
+**The prompt record.** The session keeps the whole prompt, the tokens of every `prefill` call, the parts it was fed in and
+one row per part -- the ids of the part's last token, the logits and the ids behind it (`Session.prompt_record`); its
+`record` holds the steps behind the prompt alone. A prompt fed in several calls is one prompt. A prompt comes before the
+first step.
+
+**The checks.** `tie_out.run_checks` feeds the kept prompt again by the route, in the parts the run fed it in and launched
+from Python -- in its own replay and in the reference stack's, whose session is built on the same route -- and holds the
+row of every part with the steps: the first new token is part of `replay` (of a replayed run: the steps behind the prompt
+are launched again from Python behind it, and the `recorded step` line names their positions). The traced pass feeds the
+prompt the same way in front of its window; the kernels of the prompt's passes are not observed, and the run says so
+beside its kernel verdict. Both sides of these checks ran the same passes, so they do **not** hold a pass against decode
+steps -- a pass that is wrong is wrong alike on both -- and a line under `tokens` says so.
+
+`tie_out.prompt_checks(session, decode, prompts)` is the comparison that does: it holds a session of the route against
+a session that feeds decode steps, on one load, one line per item of the table above:
+
+```
+prompt passes against decode steps (16 sequences, a prompt of 65 tokens fed as 64 tokens + 1 decode step; 2 layers)
+  parts             the parts are those of the route's rule for 1 call, from host integers    PASS
+  position          the pass's state stands at 65, the decode steps' at 65, behind 65 tokens    PASS
+  recurrent state   the states of 1 linear-attention layer, the null slot included, byte-identical    PASS
+  history           the three history taps of every sequence byte-identical    PASS
+  attention cache   the rows of positions 0 to 64 of 1 attention layer, and every row behind them, byte-identical    PASS
+  last rows         the final-norm row of every sequence byte-identical    PASS
+  first new token   the ids behind the prompt and the row of each of its 2 parts (the ids of its last token, the ids behind it, their logits) byte-identical    PASS
+```
+
+That is the stack `reference`. `last rows` holds the final-norm rows as the state keeps them behind the prompt -- the
+last part's: here a decode step's, a pass's own where the prompt ends in a pass -- and `first new token` holds the row
+of every part against the decode steps' record at the part's last position, so a pass in front of the last part is
+held too. The integer lines (`parts`, `position`) are gated on every stack. The byte lines are gated where both
+sides ran reference chains alone: the session on route `decode-step` on the stack `reference`, and the session of the
+route either on that stack too or with a prompt that goes through passes alone. Every block of a pass is a reference
+chain on every stack, so a pass of the stack `native` is held to the bytes of decode steps of the stack `reference`;
+the GPU test does that for a pass of 1,024 rows. Where decode steps run on kernels -- those of the session on route
+`decode-step`, or a part of one token of the session of the route -- no band is declared for the distance: a byte
+line is `REPORTED` there with its largest distance and the reason, never `PASS`, and holds finite values alone -- a
+value that is not finite on either side fails it. The session on route `decode-step` keeps a row of every step of
+the prompt; one whose record is shorter (`record_steps`) is refused by name.
+
+**What is refused**, each by a `ValueError` that names it, in front of the first block call: more than sixteen sequences;
+a session with draft tokens (the drafter's cache of a prompt is filled behind every decode step of it); a session of
+several tokens per sequence; a pass of fewer than two tokens, of more than 1,024 rows, or behind a verify step; a
+prompt behind the first step; a token stream of such a run and the performance mode on such a session
+(`tie_out.Stream.of`, `perf.run`: its record starts behind the prompt).
+
+**What is not here.** A kernel under any block of a pass. A flag of the program for the route, a time to first token
+of record, the performance mode on the route. The block check of a pass and the kernel check of its launches: both
+come with the first kernel row. A pass in a recorded sequence. The route with draft tokens.
+
 ## Who serves each block (stack `fe-cublas`)
 
 | block | calls per step (64 layers) | provider key | entry [form] |
