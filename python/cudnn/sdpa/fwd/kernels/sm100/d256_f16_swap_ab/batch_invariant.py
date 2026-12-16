@@ -7,11 +7,14 @@ The same class as ``d128_f16_single_q/batch_invariant.py`` (the same rows, bit f
 M axis and at most 16 live query rows on N, so a decode step exponentiates and merges only its live rows. Served for
 exact D64 and D128 over paged K/V with dense queries and at most 16 live rows per unit, both on the body's 128-wide head
 envelope (zero K-steps leave the D64 class's scores unchanged), and D256 at the body's native width; fused, or one absolute chunk per CTA (``KV_CHUNK_SPLIT``)
-with the ordered fixup.
+with the ordered fixup, or the persistent live-chunk walk (``KV_CHUNK_SPLIT=2``). At D256 it also takes per-tensor FP8 K/V
+(E4M3 / E5M2, optional per-tensor descales), widened exactly by the body's converter warps, over TMA-loaded pages
+without a key_mask.
 """
 
 from dataclasses import dataclass, replace
 
+from cudnn import data_type
 from ..d128_f16_single_q import batch_invariant as _class
 from cudnn.sdpa.fwd.config_common import decode_tile_packs_whole, pack_gqa_supported
 from ..d256_f16_contract import SWAP_AB, D256Geometry
@@ -78,9 +81,14 @@ def placement_mismatch(facts, knobs):
         return "the batch-invariant swap-AB placement serves exact D64, D128 and D256"
     if facts.thd or not facts.has_paged_kv:
         return "the batch-invariant swap-AB placement serves dense queries over paged K/V"
+    if facts.kv_dtype in (data_type.FP8_E4M3, data_type.FP8_E5M2):
+        # FP8 K/V's converter warps widen the TMA-loaded raw tiles; the gather stage copies half rows and the key_mask
+        # plans bind without the descales.
+        if facts.has_key_mask:
+            return "key_mask on the batch-invariant swap-AB placement serves FP16 / BF16 K/V"
+        if _class.warp_gathered(facts):
+            return "pages below 8 keys are gathered for FP16 / BF16 K/V only"
     if facts.softmax_precision is not None:
-        from cudnn import data_type
-
         if facts.softmax_precision != data_type.FLOAT:
             return "the batch-invariant class computes the softmax in FP32"
     if facts.scale is not None and not facts.scale > 0:

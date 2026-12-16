@@ -536,8 +536,8 @@ scales over ragged K / V are refused.
 there is no separate scaling pass. Descales need a static `attn_scale` (not a tensor, not `attn_scale_prefolded`) and are
 forward only. Every rule in the table is checked in one place, at `validate()`, and a violation is refused with an error
 that names the operand. The cuDNN backend does not take descales on this path. Today the FROST SM100 / SM103 single-Q
-row and the batch-invariant class (engine 20572; at D256 engine 20574, FP8 K/V with per-tensor descales only; on SM107
-engines 20577 and 20584 with the same limits) serve them; see the
+row and the batch-invariant class (engine 20572; at D256 engines 20573 for decode and 20574, FP8 K/V with per-tensor
+descales only; on SM107 engines 20577 and 20584 with the same limits) serve them; see the
 [SM100 support page](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/sm100.md) and the
 [SM107 support page](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/sm107.md).
 

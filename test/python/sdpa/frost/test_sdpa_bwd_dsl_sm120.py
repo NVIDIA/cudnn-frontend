@@ -1231,6 +1231,11 @@ def test_sdpa_bwd_dsl_sm120_deterministic_numeric(mask: str):
     )
 
 
+def _raw_bytes(t):
+    """A tensor's bytes, so +0 and -0 differ (floating ``torch.equal`` treats them as equal)."""
+    return t.contiguous().view(torch.uint8)
+
+
 def _run_bitwise_case(
     n_runs: int = 3, padding: tuple[list[int], list[int]] | None = None, scale_mult: float = 1.0, isolation: bool = False, **case_kwargs
 ) -> None:
@@ -1266,15 +1271,14 @@ def _run_bitwise_case(
     runs = [_run_bwd_graph(q, k, v, o, do, stats, scale=scale, deterministic=True, **case_kwargs) for _ in range(n_runs)]
     dq0, dk0, dv0, _, _ = runs[0]
     for run_i, (dq, dk, dv, _, _) in enumerate(runs[1:], start=1):
-        assert torch.equal(dq, dq0), f"run {run_i}: dQ is not bitwise reproducible"
-        assert torch.equal(dk, dk0), f"run {run_i}: dK is not bitwise reproducible"
-        assert torch.equal(dv, dv0), f"run {run_i}: dV is not bitwise reproducible"
+        for name, got, ref in (("dQ", dq, dq0), ("dK", dk, dk0), ("dV", dv, dv0)):
+            assert torch.equal(_raw_bytes(got), _raw_bytes(ref)), f"run {run_i}: {name} is not bitwise reproducible"
     if isolation:
         do_other = do.clone()
         do_other[1:].normal_()
         dq, dk, dv, _, _ = _run_bwd_graph(q, k, v, o, do_other, stats, scale=scale, deterministic=True, **case_kwargs)
         for name, got, ref in (("dQ", dq, dq0), ("dK", dk, dk0), ("dV", dv, dv0)):
-            assert torch.equal(got[:1], ref[:1]), f"batch 0 {name} changed with batch 1's dO"
+            assert torch.equal(_raw_bytes(got[:1]), _raw_bytes(ref[:1])), f"batch 0 {name} changed with batch 1's dO"
 
 
 @pytest.mark.L0
@@ -2040,8 +2044,9 @@ class TestPreparedSm120Bwd:
 
     @pytest.mark.L0
     def test_standalone_scale_override_matches_the_compiled_sign(self):
-        """A plan compiled for a positive scale refuses a scale_softmax <= 0 override before launch; a plan compiled for a
-        negative scale (the mask-after-exp2 variant) runs a positive override correctly."""
+        """A plan compiled for a positive scale refuses an override that is not a positive normal FP32 number (<= 0, or one
+        that narrows to zero or a subnormal) before launch; a plan compiled for a negative scale (the mask-after-exp2
+        variant) runs a positive override correctly, and so does one compiled for a scale that is zero in FP32."""
         from dataclasses import replace
         from cudnn.sdpa.bwd.api_dsl import SdpaBwdDslSm120
 
@@ -2053,7 +2058,7 @@ class TestPreparedSm120Bwd:
         prepared = positive._prepared
         launches = []
         positive._prepared = replace(prepared, fn=lambda *a: launches.append(a))
-        for scale in (-case.scale, 0.0):
+        for scale in (-case.scale, 0.0, 1e-50, 1e-40):
             with pytest.raises(ValueError, match="scale_softmax"):
                 positive.execute(**args, scale_softmax=scale, workspace=case.workspace)
         assert not launches
@@ -2069,6 +2074,17 @@ class TestPreparedSm120Bwd:
         for name in ("dq", "dk", "dv"):
             case.tensors[name].fill_(float("nan"))
         signed.execute(**args, scale_softmax=case.scale, workspace=case.workspace)
+        _check_prepared_bwd(case)
+
+        tiny = SdpaBwdDslSm120(**{"sample_" + name: value for name, value in case.tensors.items()}, is_causal=True, scale_softmax=1e-50)
+        tiny.check_support()
+        tiny.compile()
+        for name in ("dq", "dk", "dv"):
+            case.tensors[name].fill_(float("nan"))
+        tiny.execute(**args, workspace=case.workspace)
+        for name in ("dq", "dk", "dv"):
+            assert torch.isfinite(case.tensors[name]).all(), f"scale 1e-50 (zero in FP32): {name} is not finite under the causal mask"
+        tiny.execute(**args, scale_softmax=case.scale, workspace=case.workspace)
         _check_prepared_bwd(case)
 
     @pytest.mark.L0
