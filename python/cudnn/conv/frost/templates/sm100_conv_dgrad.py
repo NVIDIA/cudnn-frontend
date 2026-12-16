@@ -237,6 +237,16 @@ def _kernel(
                             t_tilde += 1
             tile_sched.advance_to_next_work()
             work_tile = tile_sched.get_current_work()
+        # The group leader's MMA warp multicasts every stage release into both
+        # CTAs, so stay resident until each stage's final release has landed.
+        if cutlass.const_expr(config.use_2cta_instrs):
+            for _ in cutlass.range_constexpr(ab_stages):
+                while not prims.mbarrier_try_wait_parity(ab_empty_mbar.subview(ab_stage_idx), ab_empty_phase, time_limit=_MBAR_WAIT_TIMEOUT):
+                    pass
+                ab_stage_idx += 1
+                if ab_stage_idx == ab_stages:
+                    ab_stage_idx = 0
+                    ab_empty_phase ^= 1
 
     # =========================== MMA warp ==================================
     elif warp_idx == _MMA_WARP_ID:
