@@ -318,6 +318,15 @@ does not hold is printed as not known and ignored, so a new name for one of them
       resolved with the session's, printed under the step's table and counted in the memory sentence. A block of a
       pass that no kernel serves is a reference chain and its row says `fallback: reference chain`: a kernel row
       comes with its band, its twin and its line in the checks, never as a silent replacement.
+    - A kernel row of a pass claims what its calls have been held at -- the stacks, the class, the sequence counts
+      and the tokens per sequence -- and the reference chain stays behind it as the block's last row. The attention
+      layer's is `fe.gated_attention_block_extend`: the block as the package has it, ONE call per layer over the
+      chunk. Its call is judged against its twin on the operands and the state of the same call (`tie_out.PassTap`,
+      band `attention_block_extend`, the line `block of a pass`), the ids behind the prompt against the decode steps'
+      (`next token`), and its launches by name, count and place against the plan of the pass
+      (`tie_out.pass_kernel_check`). A bar is asserted against the chain it has been held against: the block's own
+      tests hold 0.02 element by element against their twin, this sample's chain rounds elsewhere, and the band
+      prints that distance and gates the cosine. A shape or a class the block has not run on stays on the chain.
     - The parts of a prompt are a rule (`loop.prompt_chunks`): whole pages of the attention cache, at most 1,024 rows
       a pass, a part of one token a decode step. What the rule does not serve is refused by name where the session
       is built, never fed by another route without a line.
@@ -333,7 +342,9 @@ does not hold is printed as not known and ignored, so a new name for one of them
       the reference stack -- around a page border, at the largest pass, in several parts and in two calls, on both
       cache layouts -- and one wrong loop per line of `tie_out.prompt_checks`; the GPU test holds the same lines on
       the device, a pass of the sample's stack against decode steps of the reference stack byte for byte, and the
-      checks of a run on the sample's stack.
+      checks of a run on the sample's stack. `test/python/misc/test_model_samples_prompt_block.py` holds the kernel row of
+      the attention layer: its rows, its twin, one planted defect per gated item of its band and per rule of the
+      kernel check; the attention-block cells of the GPU test hold the block itself, on the device.
 
 ## Checks, tests and kernels: lessons
 
@@ -722,3 +733,12 @@ A prompt pass feeds a chunk of every sequence at once and is held to the decode 
   gate / up that has the larger result. The GPU test holds the measured peak of the largest pass against it.
 - A pass on reference chains makes the load keep a bf16 copy of every weight it multiplies on. That is the price of
   the route on a provider stack until its kernel rows land, and the memory sentence counts it.
+- The first kernel under a pass ended the byte gate at the state: its rows differ from the chain's by rounding, and
+  everything behind them with it. What replaced it is a judgment of the call itself -- the twin on the operands and
+  the state of the same call -- and the one output that must not move, the ids the run goes on with.
+- A block that writes the cache it reads is not held to the chain's cache bytes: the decode steps behind the pass
+  read what the block wrote. Its band holds the rows of the call's positions to what its attention read, bitwise,
+  and every other byte of the pool to untouched; how far the rows are from the chain's is printed.
+- A block declared for the exact shape of a call compiles at the first pass of every new chunk size. The full
+  chunk's declaration is made with the plan, before the load; a prompt in several parts pays for each other size
+  once.

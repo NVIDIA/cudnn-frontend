@@ -259,10 +259,11 @@ def test_the_chunks_of_a_prompt():
 @pytest.mark.L0
 def test_the_prompt_plan_its_table_and_its_keys():
     """The prompt pass of a model as a plan sees it (``QwenDense.pass_model()``): a provider table of its own, resolved on stated
-    facts in every stack and for every GPU class to the same rows; every block a reference chain but the lookup and
-    the token choice, named as one on its row; the two provider keys a pass added to the closed list; 421 block calls
-    at the published 64 layers, where a decode step has 485; the rows of every call; and the table rendered from the
-    data.  The model's own table and its calls are as they were."""
+    facts in every stack and for every GPU class to the same rows but the attention layer's, which has two rows of the
+    block that serves it in front of its chain; every block a reference chain there but the lookup and the token
+    choice, named as one on its row; the two provider keys a pass added to the closed list; 421 block calls at the
+    published 64 layers, where a decode step has 485; the rows of every call; and the table rendered from the data.
+    The model's own table and its calls are as they were."""
     from model_samples import providers
     from model_samples.blocks import DeviceFacts, plan
     from model_samples.providers import torch_ref
@@ -306,7 +307,8 @@ def test_the_prompt_plan_its_table_and_its_keys():
     assert len(rows) == 421 and rows[:-3] == (1024,) * 418 and rows[-3:] == (4, 4, 4)
     assert [block for block, _ in passes.wiring()[-3:]] == ["output_head.quantize", "output_head", "token_choice"]
 
-    # every row: every stack, any GPU class; a reference chain at up to 1,024 rows, named as one
+    # the last row of every block: every stack, any GPU class; a reference chain at up to 1,024 rows, named as one
+    block_key = "fe.gated_attention_block_extend"  # the two rows in front of the attention layer's chain (held in the block's own module)
     keys = {
         "embedding": "torch.index_select",
         "add_norm_quantize": "torch_ref.add_norm_quantize",
@@ -320,8 +322,9 @@ def test_the_prompt_plan_its_table_and_its_keys():
         "output_head": "torch_ref.linear",
         "token_choice": "torch.argmax",
     }
-    assert {block: [row.key for row in rows] for block, rows in table.items()} == {block: [key] for block, key in keys.items()}
-    for block, (row,) in table.items():
+    in_front = {"attention.prompt": [block_key, block_key]}
+    assert {block: [row.key for row in rows] for block, rows in table.items()} == {block: in_front.get(block, []) + [key] for block, key in keys.items()}
+    for block, (*_, row) in table.items():
         assert (
             row.stacks == ("fe-cublas", "reference", "native", "fe-entries") and row.classes == ("any",) and (row.form, row.sites, row.widths) == ((), (), ())
         )
@@ -332,7 +335,7 @@ def test_the_prompt_plan_its_table_and_its_keys():
             assert row.serves == "up to 1,024 rows" and row.fallback.startswith("reference chain") and row.rows == (1, 1024)
             assert row.serves_run(1, 1024) and row.serves_run(16, 64) and row.serves_run(1, 2) and not row.serves_run(1, 1025) and not row.serves_run(17, 64)
     assert table["linear_attention.prompt"][0].fallback == "reference chain, the decode step's token by token"
-    assert table["attention.prompt"][0].fallback == "reference chain, its preparation and core token by token"
+    assert table["attention.prompt"][-1].fallback == "reference chain, its preparation and core token by token"
     new = ("torch_ref.gdn_prompt", "torch_ref.attention_prompt")
     assert all(key in providers.KEYS and providers.ENTRY_NAMES[key] == key for key in new)
     assert [providers.factories()[key] for key in new] == [torch_ref.GdnPrompt, torch_ref.AttentionPrompt]
@@ -344,13 +347,21 @@ def test_the_prompt_plan_its_table_and_its_keys():
     for stack in ("fe-cublas", "native", "fe-entries", "reference"):
         for cc, sequences, tokens in (((10, 0), 1, 1024), ((12, 0), 4, 256), ((8, 0), 16, 64), ((10, 0), 3, 7)):
             resolved = plan(table, passes.regimes, DeviceFacts(cc), sequences, tokens, stack, model=passes, source=passes.table_source)
-            assert {block: row.key for block, row in resolved.rows.items()} == keys and list(resolved) == list(table), (stack, cc)
-            assert all(block.provider == "PyTorch" for block in resolved.values())
-            assert all([k.relation for k in block.kernels] in (["fallback"], ["fallback", "fallback"]) for name, block in resolved.items() if _is_chain(name))
-        text = plan(table, passes.regimes, DeviceFacts((10, 0)), 4, 256, stack, model=passes, source=passes.table_source).table().splitlines()
+            # the attention layer's block rows serve one sequence and four on compute capability 10.0 in two stacks: the first case
+            on_block = (cc, sequences) == ((10, 0), 1) and stack in configs.CHECKED_STACKS
+            chains = dict(keys, **{"attention.prompt": block_key}) if on_block else keys
+            assert {block: row.key for block, row in resolved.rows.items()} == chains and list(resolved) == list(table), (stack, cc)
+            assert all(block.provider == "PyTorch" for name, block in resolved.items() if not (on_block and name == "attention.prompt"))
+            assert all(
+                [k.relation for k in block.kernels] in (["fallback"], ["fallback", "fallback"])
+                for name, block in resolved.items()
+                if _is_chain(name) and not (on_block and name == "attention.prompt")
+            )
+        # the table of a shape no block row serves (eight sequences): the same in every stack
+        text = plan(table, passes.regimes, DeviceFacts((10, 0)), 8, 128, stack, model=passes, source=passes.table_source).table().splitlines()
         assert (
             text[0]
-            == f"served by (decided before the load from model_samples/qwen_dense/configs.py; stack {stack}, 4 sequences x 256 tokens per sequence, cc 10.0)"
+            == f"served by (decided before the load from model_samples/qwen_dense/configs.py; stack {stack}, 8 sequences x 128 tokens per sequence, cc 10.0)"
         )
         assert text[-2] == "  by provider: fallbacks 8 (PyTorch chains 8) | PyTorch 2" and len(text) == 1 + 1 + 11 + 2
         tables[stack] = text[1:]

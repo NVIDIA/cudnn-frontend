@@ -16,6 +16,17 @@ multiply on it as it is kept:
   bytes decode steps on the checkpoint's order leave; two blocks that need two row orders of one weight are a wrong
   table.
 
+The row of the block and what holds its call:
+
+* the attention layer of a pass has the block's rows for the stacks, the class, the sequence counts and the tokens the
+  block has run at, and the reference chain behind them; the adapter states its eight launches and its entry;
+* the block's twin is the layer's reference chain kept stage by stage: its branch and its cache rows are the chain's;
+* a call is held to its band -- one planted defect per gated item, the printed items never gated;
+* a checked pass of a session whose block a kernel serves is held to its twin on the operands and the state of the
+  call, and the ids behind the prompt to the decode steps' (a stand-in kernel: the chain with one rounding moved);
+* the kernels of a pass are held to its plan, the block's eight per attention layer by name, count and place, on
+  constructed launch records with one planted defect per rule.
+
 No GPU, no weights on disk, no profiler."""
 
 import contextlib
@@ -408,3 +419,509 @@ def test_two_row_orders_of_one_weight_are_a_wrong_table():
     assert str(unordered.value) == (
         f"torch_ref.attention_prompt multiplies on the stored weight of {IN_AT_ATTENTION} in its own row order, and the load kept it in the checkpoint's: {OTHER_PLAN}"
     )
+
+
+# ---------------------------------------------------------------------- the block's rows and its adapter, on stated facts
+BLOCK_KEY, CHAIN_KEY, BLOCK_ENTRY = "fe.gated_attention_block_extend", "torch_ref.attention_prompt", "cudnn.GatedAttentionBlockFwd"
+BAND = "attention_block_extend"
+
+
+def test_the_attention_layer_of_a_pass_has_the_blocks_rows_where_the_block_has_run():
+    """The attention layer of a prompt pass has two rows of ``cudnn.GatedAttentionBlockFwd`` in front of its reference chain:
+    one sequence at 2 to 1,024 tokens and four sequences at 2 to 256, on compute capability 10.0, in the two stacks
+    whose rows are kernels on the stored formats, at the published widths.  Every other shape, class, stack and width
+    resolves to the chain.  The adapter says on stated facts what a plan and a load read from it: the entry, its
+    kernels as census entries (eight launches a call, each held by the head of its name, in front of the pattern
+    that catches a kernel no entry names), the stored weights of the layer it multiplies on, the pool of pages and
+    the tables it reads, that a pass is not recorded, and its twin: the layer's chain kept stage by stage."""
+    from model_samples import census, providers, tie_out
+    from model_samples.blocks import DeviceFacts, plan
+    from model_samples.providers import fe, torch_ref
+    from model_samples.qwen_dense import QwenDense, configs
+
+    table = configs.PROMPT_PROVIDERS
+    one, four, chain = table["attention.prompt"]
+    assert (one.key, four.key, chain.key) == (BLOCK_KEY, BLOCK_KEY, CHAIN_KEY)
+    assert providers.ENTRY_NAMES[BLOCK_KEY] == BLOCK_ENTRY and providers.factories()[BLOCK_KEY] is fe.GatedAttentionBlockExtendBlock
+    assert BAND in tie_out.BANDS and "0.999" in tie_out.BANDS[BAND] and "0.02" in tie_out.BANDS[BAND]
+    assert configs.BLOCK_WIDTHS == (("hidden", 5120), ("attn_heads", 24), ("attn_kv_heads", 4), ("attn_head_dim", 256), ("rotary_dim", 64))
+    for row, sequences, tokens in ((one, 1, 1024), (four, 4, 256)):
+        assert (row.classes, row.stacks, row.band, row.fallback, row.widths) == (("cc10.0",), ("native", "fe-entries"), BAND, "", configs.BLOCK_WIDTHS)
+        assert (
+            row.serves_run(sequences, 2)
+            and row.serves_run(sequences, tokens)
+            and not row.serves_run(sequences, 1)
+            and not row.serves_run(sequences, tokens + 1)
+        )
+        assert (
+            not row.serves_run(sequences + 1, 2) and row.serves_class((10, 0)) and not any(row.serves_class(cc) for cc in ((10, 3), (10, 7), (12, 0), (8, 0)))
+        )
+        assert row.serves.startswith(f"{sequences} sequence{'s' if sequences > 1 else ''} x 2-{tokens:,} tokens, ")
+
+    def served(cc, sequences, tokens, stack, model=None):
+        passes = (model or QwenDense()).pass_model()
+        resolved = plan(table, passes.regimes, DeviceFacts(cc), sequences, tokens, stack, model=passes, source=passes.table_source)
+        return resolved.rows["attention.prompt"].key, resolved["attention.prompt"]
+
+    for stack in ("native", "fe-entries"):
+        for sequences, tokens in ((1, 2), (1, 64), (1, 65), (1, 1024), (4, 2), (4, 65), (4, 256)):
+            key, block = served((10, 0), sequences, tokens, stack)
+            assert key == BLOCK_KEY and type(block) is fe.GatedAttentionBlockExtendBlock, (stack, sequences, tokens)
+        for cc, sequences, tokens in (
+            ((10, 0), 2, 64),
+            ((10, 0), 8, 128),
+            ((10, 0), 16, 64),
+            ((10, 3), 1, 65),
+            ((10, 7), 1, 65),
+            ((12, 0), 4, 64),
+            ((8, 0), 1, 65),
+        ):
+            assert served(cc, sequences, tokens, stack)[0] == CHAIN_KEY, (stack, cc, sequences, tokens)
+    assert all(served((10, 0), 1, 65, stack)[0] == CHAIN_KEY for stack in ("reference", "fe-cublas"))
+    assert served((10, 0), 1, 65, "native", QwenDense.reduced())[0] == BLOCK_KEY, "the published widths at fewer layers"
+    assert served((10, 0), 1, 65, "native", _tiny_model())[0] == CHAIN_KEY, "other widths: the chain"
+
+    _, block = served((10, 0), 4, 256, "native")
+    assert (block.entry, block.provider, block.compiles, block.captures) == (BLOCK_ENTRY, "cuDNN FE", True, False)
+    assert (block.cache_page, block.attended_tables, block.state_args, block.stored_weights) == (64, True, (5,), False)
+    assert list(block.stored_operands) == [IN_AT_ATTENTION, OUT_AT_ATTENTION] and block.stored_operands[OUT_AT_ATTENTION] is None
+    assert callable(block.stored_operands[IN_AT_ATTENTION]), "the in-projection in the band order, the out-projection as the checkpoint has it"
+    launched = ["block_fp8_matmul", "block_qk_norm_rope", "block_cache_write", "block_attention_setup", "block_attention", "block_gate", "block_quantize_fp8"]
+    assert [k.id for k in block.kernels] == [*launched, "block_fp8_matmul"], "in launch order: the multiply's kernel first and last"
+    assert all(k.launches == 1 for k in block.kernels)
+    assert all((k.origin, k.relation, k.shape) == ("cuDNN FE", "exact", "") for k in block.kernels), "held by name: the block states no launch shape"
+    ids = [family for family, _ in census.FAMILIES]
+    assert all(ids.index(k.id) < ids.index("cudnn_fe") for k in block.kernels), "in front of the pattern of a kernel that no entry names"
+    assert block.launch_facts(1024) is None and block.serving() == (BLOCK_ENTRY, ())
+    block.first_use(4, 256)
+    assert not fe._BLOCKS, "a plan on stated facts declares nothing"
+    with pytest.raises(ValueError, match=r"claims a call of 1 token per sequence; the block's EXTEND form starts at 2$"):
+        block.check_support(4, 1)
+    twin = block.twin(None)
+    assert type(twin) is torch_ref.AttentionPromptStages and block.twin(None) is twin and twin.state_args == (5,)
+    assert twin.entry == "torch_ref.attention_prompt with its stages" and twin.terms is None
+
+
+def test_the_twin_of_the_block_is_the_layers_chain_kept_stage_by_stage():
+    """The twin the block is judged with is the reference chain of the layer with what it forms on the way: its branch and
+    what it leaves in the cache are the chain's, byte for byte, and it keeps the gated attention output before its
+    8-bit cast, the code bytes of that cast -- the static quantisation of the gated output at the scale it keeps --
+    and the position, the tokens and the sequences of the call."""
+    from model_samples.providers import torch_ref
+    from model_samples.state import DecodeState
+    from model_samples.weights import quantize_fp8
+
+    decode, _ = _pair(_tiny_model(), 3, 40)
+    model, weights = decode.model, decode.weights
+    kinds, eps, acc = model.geometry.layer_kinds, model.norm_eps, torch.float64
+    sequences, tokens, start = 3, 5, 2
+    generator = torch.Generator().manual_seed(11)
+    w = weights.layers[1]
+    hidden = (torch.randn(sequences * tokens, model.geometry.hidden, generator=generator) * 0.5).to(torch.bfloat16)
+    q = torch_ref.quantize(hidden.float(), w.in_quant)
+    chain, staged = (DecodeState(kinds, sequences, 40, model.state_shapes(), "cpu") for _ in range(2))
+    branch = torch_ref.attention_prompt(q, w.in_proj, w.attn, w.out_quant, w.out_proj, chain.layers[1], start, tokens, eps, acc)
+    kept, terms = torch_ref.attention_prompt_stages(q, w.in_proj, w.attn, w.out_quant, w.out_proj, staged.layers[1], start, tokens, eps, acc)
+    assert _same(kept, branch) and bool(branch.float().abs().sum() > 0)
+    assert all(_same(a, b) for a, b in zip(chain.layers[1].tensors(), staged.layers[1].tensors())) and bool(chain.layers[1].tensors()[0].any())
+    g = model.geometry
+    assert tuple(terms.gated.shape) == (sequences * tokens, g.attn_heads * g.attn_head_dim) and terms.gated.dtype == torch.bfloat16
+    assert (terms.position, terms.tokens, terms.sequences, terms.scale) == (start, tokens, sequences, float(w.out_quant.scale))
+    assert terms.codes.dtype == torch.uint8 and _same(terms.codes, quantize_fp8(terms.gated, terms.scale).codes)
+
+
+# ---------------------------------------------------------------------- the band of a call of the block
+def _a_call(sequences=4, tokens=3, position=62, seed=5):
+    """One call of a block of a whole attention layer and its twin's, as the tie-out is handed them: outputs that agree with
+    the chain inside every bar of the band, on a pool of two pages per sequence or more whose rows at the call's
+    positions (they cross a page border) both wrote.  -> a namespace of the judge's arguments."""
+    from model_samples.weights import quantize_fp8
+
+    generator = torch.Generator().manual_seed(seed)
+    rows, heads, width, page, scale = sequences * tokens, 2, 4, 64, 0.05
+    pages = max(2, -(-(position + tokens) // page))
+
+    def bf16(*shape, amplitude=1.0):
+        return ((torch.rand(*shape, generator=generator) * 2 - 1) * amplitude).to(torch.bfloat16)
+
+    ref_gated = bf16(rows, 16)
+    ref_gated[0, :3] = torch.tensor([2.5, -3.0, 2.0], dtype=torch.bfloat16)  # from the scope's magnitude on: printed, never gated
+    gated = (ref_gated.float() + (torch.rand(rows, 16, generator=generator) - 0.5) * 0.01).to(torch.bfloat16)
+    ref_branch = bf16(rows, 10)
+    branch = (ref_branch.float() * 1.001).to(torch.bfloat16)
+    ref_pool = bf16(sequences * pages, heads, page, 2 * width)
+    pool = ref_pool.clone()
+    at = [(s * pages + (position + t) // page, (position + t) % page) for s in range(sequences) for t in range(tokens)]
+    index = torch.tensor(at)
+    pool[index[:, 0], :, index[:, 1]] = bf16(rows, heads, 2 * width)  # the block's rows at the call's positions: its own bytes
+    written = pool[index[:, 0], :, index[:, 1]]
+    terms = SimpleNamespace(gated=ref_gated, codes=quantize_fp8(ref_gated, scale).codes, position=position, tokens=tokens, sequences=sequences, scale=scale)
+    return SimpleNamespace(
+        out=[branch, gated, quantize_fp8(gated, scale).codes, written[..., :width].clone(), written[..., width:].clone()],
+        ref=[ref_branch, ref_gated, terms.codes],
+        pool=pool,
+        ref_pool=ref_pool,
+        twin=SimpleNamespace(terms=terms),
+        index=index,
+    )
+
+
+def _judged(call):
+    from model_samples import tie_out
+
+    stats = tie_out.BlockStats(BAND)
+    stats.calls = 1
+    tie_out.BlockTap._judge(stats, tuple(call.out), tuple(call.ref), [(call.pool,)], [(call.ref_pool,)], 0, call.twin)
+    return stats
+
+
+def test_a_call_of_the_block_is_held_to_its_band():
+    """The band of the block against the layer's chain, item by item (``attention_block_extend``).  A call inside every bar
+    passes, and its line says what was gated and what was printed.  Each gated item fails alone: the cosine of a
+    sequence's branch rows, the cosine of its gated output, a pool row at the call's positions that is not the row
+    the block's attention read, a byte of the pool outside those rows, an 8-bit operand that is not the cast of the
+    block's own gated output, a value that is not finite.  What is printed gates nothing: a gated element farther
+    than 0.02 from the chain's -- counted below magnitude 2 and from it on --, and the block's key and value rows and
+    codes against the chain's bytes.  The gates are the same at every shape."""
+    from model_samples import tie_out
+    from model_samples.weights import quantize_fp8
+
+    assert (tie_out.BLOCK_COSINE, tie_out.BLOCK_ABSOLUTE, tie_out.BLOCK_SCOPE) == (0.999, 2e-2, 2.0)
+    held = _judged(_a_call())
+    assert held.ok and held.finite and held.pool_equal and held.state_equal and held.cast_equal and held.inside_over == 0
+    assert held.cosine > 0.999 and held.gated_cosine > 0.999 and 0 < held.worst_units <= 0.011 and (held.beyond, held.beyond_over) == (3, 0)
+    assert held.elements == 12 * 16 - 3 and held.keys_outside > 0 and held.other_value > 0, "the block's rows are its own bytes: printed"
+    assert held.key_units > 1 and held.value_units > 1 and f"(at most {held.key_units:.2f} bf16 units away)" in held.line()
+    line = held.line()
+    assert (
+        line.startswith("branch cosine >= 1.000000, gated output cosine >= 0.9999")
+        and "; 189 gated elements below magnitude 2, 0 of them beyond 0.02, largest distance 0.0" in line
+    )
+    assert (
+        "; 3 from that magnitude on, 0 of them beyond 0.02, largest 0.0" in line
+        and " (printed, not gated); the pool rows of a call those its attention read; " in line
+    )
+    assert "the rest of the pool untouched; the 8-bit operand the cast of the gated output; against the chain " in line and line.endswith(
+        "another byte (printed, not gated)"
+    )
+    assert f"against {tie_out.BLOCK_ABSOLUTE:g}" in tie_out.BANDS[BAND] and "gates nothing" in tie_out.BANDS[BAND]
+
+    def failed(change, **shape):
+        call = _a_call(**shape)
+        change(call)
+        return _judged(call)
+
+    def far_branch(call):  # one sequence's rows turned away from the chain's
+        call.out[0][3:6] = -call.out[0][3:6]
+
+    def far_gated(call):  # the rows of the last sequence turned around
+        call.out[1][-3:] = call.out[1][-3:].flip(1)
+        call.out[2] = quantize_fp8(call.out[1], call.twin.terms.scale).codes
+
+    def far_element(call):  # below the scope's magnitude, farther than the bar
+        call.out[1][4, 7] = (call.ref[1][4, 7].float() + 0.03).to(torch.bfloat16)
+        call.out[2] = quantize_fp8(call.out[1], call.twin.terms.scale).codes
+
+    def far_large_element(call):  # the chain's magnitude is 2.5 there
+        call.out[1][0, 0] = (call.ref[1][0, 0].float() + 0.06).to(torch.bfloat16)
+        call.out[2] = quantize_fp8(call.out[1], call.twin.terms.scale).codes
+
+    def other_key_row(call):  # the pool holds another row than the attention read
+        call.out[3][5, 1, 2] = -call.out[3][5, 1, 2] - 1
+
+    def other_value_row(call):
+        call.out[4][0, 0, 0] = -call.out[4][0, 0, 0] - 1
+
+    def written_elsewhere(call):  # a row of no position of the call
+        call.pool[1, 0, 7, 3] += 1
+
+    def other_cast(call):
+        call.out[2][2, 5] ^= 1
+
+    def not_finite(call):
+        call.out[0][1, 1] = float("inf")
+
+    for change, flags in (
+        (far_branch, ["cosine"]),
+        (far_gated, ["gated_cosine"]),
+        (other_key_row, ["pool_equal"]),
+        (other_value_row, ["pool_equal"]),
+        (written_elsewhere, ["state_equal"]),
+        (other_cast, ["cast_equal"]),
+        (not_finite, None),  # a value that is not finite spoils the cosine of its rows as well
+    ):
+        stats = failed(change)
+        assert not stats.ok, change.__name__
+        bars = {"cosine": stats.cosine > 0.999, "gated_cosine": stats.gated_cosine > 0.999}
+        bars.update(pool_equal=stats.pool_equal, state_equal=stats.state_equal, cast_equal=stats.cast_equal, finite=stats.finite)
+        assert not stats.finite if flags is None else [name for name, fine in bars.items() if not fine] == flags, change.__name__
+    assert "NOT THOSE ITS ATTENTION READ" in failed(other_key_row).line() and "the rest of the pool WRITTEN" in failed(written_elsewhere).line()
+    assert "NOT THE CAST OF THE GATED OUTPUT" in failed(other_cast).line()
+
+    # one far element moves no cosine: printed with its count, below the scope's magnitude and from it on, and gating nothing
+    printed = failed(far_large_element)
+    assert printed.ok and (printed.beyond, printed.beyond_over) == (3, 1) and printed.beyond_worst > 0.02 and printed.worst_units <= 0.011
+    printed = failed(far_element)
+    assert printed.ok and printed.inside_over == 1 and printed.worst_units > 0.02 and (printed.beyond, printed.beyond_over) == (3, 0)
+    assert (
+        f"; 189 gated elements below magnitude 2, 1 of them beyond 0.02, largest distance {printed.worst_units:.6f}; 3 from that magnitude on, "
+        in printed.line()
+    )
+    # the gates are the same at every shape (two sequences; 600 tokens)
+    for shape in (dict(sequences=2), dict(sequences=1, tokens=600, position=0)):
+        assert failed(far_element, **shape).ok and failed(far_element, **shape).inside_over == 1, shape
+        assert not failed(far_branch, **shape).ok and not failed(other_cast, **shape).ok, shape
+    # a twin that keeps no stages is a wrong table, never a pass
+    call = _a_call()
+    call.twin = SimpleNamespace()
+    with pytest.raises(
+        ValueError,
+        match=r"^the band attention_block_extend is judged against the layer's reference chain kept stage by stage: the block's twin keeps no stages$",
+    ):
+        _judged(call)
+    # other outputs than the five: nothing can be compared, and the call fails
+    call = _a_call()
+    call.out = call.out[:3]
+    assert not _judged(call).ok
+
+
+# ---------------------------------------------------------------------- a checked pass
+def _a_kernel_of_the_layer(model, spoil=None):
+    """A stand-in for the block of an attention layer of a pass: the layer's chain under another type that says what the
+    adapter of the block says -- the stored weights it multiplies on, the pool of pages and the tables it reads, its
+    twin (the chain kept stage by stage) -- and hands the tie-out the five tensors the adapter hands it: the branch,
+    the gated output, its codes, and the key and value rows of the call's positions as the pool holds them.
+    ``spoil(branch)`` changes the branch it returns."""
+    from model_samples.providers import fe, torch_ref
+
+    def make(served):
+        class ServedByAKernel(served):
+            stored_operands = {IN_AT_ATTENTION: lambda merged: fe.attention_band_order(merged, model), OUT_AT_ATTENTION: None}
+            cache_page = 64
+            attended_tables = True
+            _stages = None
+            _last = None
+
+            def twin(self, reference):
+                if self._stages is None:
+                    self._stages = torch_ref.AttentionPromptStages(self.row, self.model, self.facts, self.options)
+                return self._stages
+
+            def __call__(self, q, in_proj, params, out_quant, out_proj, cache, position, tokens):
+                out, terms = torch_ref.attention_prompt_stages(q, in_proj, params, out_quant, out_proj, cache, position, tokens, self.eps, self.acc)
+                pool, width = cache.tensors()[0], self.model.geometry.attn_head_dim
+                pages = pool.shape[0] // terms.sequences
+                at = torch.tensor([(s * pages + (position + t) // 64, (position + t) % 64) for s in range(terms.sequences) for t in range(tokens)])
+                rows = pool[at[:, 0], :, at[:, 1]]
+                self._last = (terms.gated, terms.codes, rows[..., :width].clone(), rows[..., width:].clone())
+                return out if spoil is None else spoil(out)
+
+            def compared(self, out):
+                return (out, *self._last)
+
+        return ServedByAKernel
+
+    return make
+
+
+@contextlib.contextmanager
+def _routed_pair(model, sequences, capacity, spoil=None):
+    """Inside: ``_pair`` with the attention layer of a pass served by the stand-in of the block, on a row under the block's
+    band, as the block's own rows carry it.  The stand-in stays in place for the plans a pass resolves at its first
+    use (a chunk of another size than the full one)."""
+    import dataclasses
+
+    from model_samples.qwen_dense import configs
+
+    table, rows = configs.PROMPT_PROVIDERS, configs.PROMPT_PROVIDERS["attention.prompt"]
+    table["attention.prompt"] = [dataclasses.replace(rows[-1], band=BAND)]
+    try:
+        with _served_by(torch_ref__attention_prompt=_a_kernel_of_the_layer(model, spoil)):
+            yield _pair(model, sequences, capacity)
+    finally:
+        table["attention.prompt"] = rows
+
+
+def test_a_checked_pass_holds_a_block_that_a_kernel_serves_to_its_twin():
+    """A comparison of the two routes hands every call of a pass to a tap of its own (``Session.pass_tap``).  A block that
+    is the reference chain runs as it is; a block that names a twin runs, then its twin from the same state, and is
+    judged by the band of its row, call by call -- the block's results are what the pass goes on with.  The byte
+    lines are then reported, because a pass ran on a kernel, and two kinds of line gate in their place: the ids
+    behind the prompt and behind every part against the decode steps', and one line per such block.  A block
+    outside its band fails the comparison by its own line; a comparison without such a block has neither line."""
+    from model_samples import tie_out
+
+    model = _tiny_model()
+    prompts = _prompts(2, 70)
+    # a prompt in two calls: parts of 40, 24 and 6 tokens per sequence -> three passes, one call of the block each (one attention layer)
+    calls = [[p[:40] for p in prompts], [p[40:] for p in prompts]]
+    with _routed_pair(model, 2, 80) as (decode, passes):
+        assert passes.pass_tap is None
+        checks = tie_out.prompt_checks(passes, decode, calls)
+        assert passes.pass_tap is None, "the tap is the comparison's alone"
+        # the pass went on with the block's own results: the run behind it is the decode steps' run
+        assert _fed(passes, prompts).ids == _fed(decode, prompts).ids
+    lines = {line[2:20].strip(): line for line in checks.lines[1:] if not line.startswith("    ")}
+    assert checks.ok and list(lines) == [
+        "parts",
+        "position",
+        "recurrent state",
+        "history",
+        "attention cache",
+        "last rows",
+        "first new token",
+        "next token",
+        "block of a pass",
+    ]
+    assert checks.lines[0] == "prompt passes against decode steps (2 sequences, a prompt of 70 tokens fed as 40 + 24 + 6 tokens; 3 layers)"
+    for name in ("recurrent state", "history", "attention cache", "last rows", "first new token"):
+        assert lines[name].endswith("byte-identical (not gated: a pass runs on a kernel)    REPORTED"), lines[name]
+    assert lines["next token"] == "  next token        the ids behind the prompt and behind each of its 3 parts are those of the decode steps    PASS"
+    block = lines["block of a pass"]
+    assert block.startswith(
+        "  block of a pass   attention.prompt on torch_ref.attention_prompt, 3 calls: branch cosine >= 1.000000, gated output cosine >= 1.000000; "
+    )
+    assert " gated elements below magnitude 2, 0 of them beyond 0.02, largest distance 0.000000; " in block
+    same_bytes = "against the chain 0.000% of the key elements (at most 0.00 bf16 units away), 0.000% of the value elements (at most 0.00) and 0.000% of the 8-bit codes another byte"
+    assert same_bytes in block and block.endswith("    PASS")
+    assert checks.lines[-1] == f"    band: {tie_out.BANDS[BAND]}" and checks.judged == 4, "the parts, the position, the ids and the block"
+
+    # a block outside its band: its line fails, and with it the comparison
+    def turned(branch):
+        return -branch
+
+    with _routed_pair(model, 2, 80, turned) as (decode, passes):
+        checks = tie_out.prompt_checks(passes, decode, calls)
+    lines = {line[2:20].strip(): line for line in checks.lines[1:] if not line.startswith("    ")}
+    assert not checks.ok and lines["block of a pass"].endswith("    FAIL") and "branch cosine >= -1.000000" in lines["block of a pass"]
+
+    # without such a block: the lines of the comparison as they were, every one gated on the reference stack
+    decode, passes = _pair(model, 2, 80)
+    checks = tie_out.prompt_checks(passes, decode, calls)
+    assert checks.ok and checks.judged == 7 and not any("next token" in line or "block of a pass" in line for line in checks.lines)
+    assert all(line.endswith("    PASS") for line in checks.lines[1:])
+
+
+# ---------------------------------------------------------------------- the kernels of a prompt's passes
+#: the eight launches of one call of the block, as a trace of a pass on compute capability 10.0 names them (the head of each name)
+BLOCK_LAUNCHES = (
+    "cudnn_kernel_cutlass_frost_sm100_matmul_128x256x128_128x256x32_cluster2x1_2ctamma__i64div16___TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass",
+    "cudnn_kernel_frost_qk_norm_rope_tma_tensorptrbf16gmemalign16o242562561_tensorptrbf16_gmem_align16_o_2561_tensorptrbf16_gmem_align16_o_2561",
+    "cudnn_kernel_frost_cache_write_tensorptrbf16gmemalign16o42562561_tensorptrbf16_gmem_align16_o_42562561_tensorptrbf16gmemalign16o464256i64i64i641",
+    "cudnn_kernel_cutlass_build_thd_meta_o_descs_kernel_tensorptrbf16gmemalign16o1256i64i64i641_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass",
+    "cudnn_kernel_cutlass__kernel_TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass_cutlassbase_dsltypingBFloat16_tma_formatTensorMapDataFormatDEFAULT",
+    "cudnn_kernel_frost_elementwise_gate_tensorptrbf16gmemalign16o242562561_tensorptrbf16_gmem_align16_o_242562561_tensorptrbf16gmemalign16o242562561",
+    "cudnn_kernel_frost_quantize_fp8_tensorptrbf16gmemalign16o242562561_tensorptrf8E4M3FNgmemalign16o242562561_tensorptrf32_gmem_o_11_None_None",
+    "cudnn_kernel_cutlass_frost_sm100_matmul_128x256x128_128x256x32_cluster2x1_2ctamma__i64div16___TensorMapswizzleTensorMapSwizzles128b_3_dtypeclass",
+)
+CHAIN_KERNEL = (
+    "void at::native::vectorized_elementwise_kernel<4, at::native::BinaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float> > >"
+)
+GATHER_KERNEL = "void at::native::(anonymous namespace)::indexSelectLargeIndex<float, int, unsigned int, 2, 2, -2, true>"  # a constructed name of the family
+HOST_READ = "Memcpy DtoH (Device -> Pageable)"
+
+
+def _traced(sites, change=None):
+    """The launch records of one part whose plan has ``sites``, as a trace holds them: per call the exact kernels of its
+    block in their order -- the block's eight under their own names -- or a kernel of the chain's family, and the
+    host read behind the part.  ``change(names)`` edits the kernel names before the records are made."""
+    from model_samples.census import Launch
+
+    names = []
+    for site in sites:
+        block = iter(BLOCK_LAUNCHES)
+        for kernel in site.kernels:
+            if kernel.relation != "exact":
+                names.append(CHAIN_KERNEL)
+            elif kernel.id == "embedding_gather":
+                names.append(GATHER_KERNEL)
+            else:
+                names += [next(block) for _ in range(kernel.launches)]
+    if change is not None:
+        change(names)
+    records = [Launch(name, "kernel", float(at), float(at) + 0.5) for at, name in enumerate(names)]
+    return [*records, Launch(HOST_READ, "copy", float(len(names)), float(len(names)) + 0.5, bytes=4)]
+
+
+def test_the_kernels_of_a_pass_are_held_to_its_plan_with_the_blocks_eight_per_attention_layer():
+    """The kernel check of a prompt's passes holds the launch records of every part to the plan that serves it.  With the
+    attention layers on the block, a pass over the published layers has 16 calls of it: eight launches each, under
+    the block's own names, in the block's order, with nothing between them; the lookup's gather; and the kernels of
+    the chains around them.  The names of a trace on compute capability 10.0 are the block's census entries.  A call
+    with a kernel missing, with a launch between two of its eight, with its kernels in another order, or a kernel
+    no pattern names, fails the part by its own sentence.  Without kernel activity records the check is NOT
+    OBSERVED, never a pass; a session whose prompt goes through decode steps has no traced prompt."""
+    from model_samples import Session, TextIO, census, tie_out
+    from model_samples.blocks import DeviceFacts, plan
+    from model_samples.qwen_dense import QwenDense, configs
+
+    ids = [family for family, pattern in ((next(family for family, pattern in census.FAMILIES if pattern.search(name)), None) for name in BLOCK_LAUNCHES)]
+    wanted = ["block_fp8_matmul", "block_qk_norm_rope", "block_cache_write", "block_attention_setup", "block_attention", "block_gate", "block_quantize_fp8"]
+    assert ids == [*wanted, "block_fp8_matmul"], "every launch of a call is a census entry of the block, by the head of its name"
+
+    model = QwenDense()
+    passes = model.pass_model()
+    resolved = plan(configs.PROMPT_PROVIDERS, passes.regimes, DeviceFacts((10, 0)), 1, 65, "native", model=passes, source=passes.table_source)
+    sites = census.expected(resolved, passes, 65)
+    on_block = [site for site in sites if site.block == "attention.prompt"]
+    assert len(sites) == 421 and len(on_block) == 16 and all(site.entry == BLOCK_ENTRY and site.facts is None and not site.wrong for site in on_block)
+
+    def checked(change=None, missing=""):
+        session = SimpleNamespace(sequences=1, stack="native", traced_prompt=None)
+        session.trace_prompt = lambda prompts: setattr(session, "traced_prompt", ([(0, 65)], [sites], [] if missing else _traced(sites, change), missing))
+        return tie_out.pass_kernel_check(session, [torch.zeros(65, dtype=torch.int32)])
+
+    held = checked()
+    assert held.ok and held.kernels == "PASS" and held.judged == 1
+    assert held.lines[0] == "kernels of a prompt fed in passes (1 sequence, a prompt of 65 tokens fed as 65 tokens; stack native)"
+    # here every chain launches one kernel per family it declares: 404 chains, 273 of them with a multiply (two families)
+    assert sum(len(site.kernels) for site in sites if site.block not in ("attention.prompt", "embedding")) == 404 + 273
+    assert held.lines[1] == (
+        "  part 0  positions 0 to 64, a pass of 65 tokens per sequence: 806 kernels, 129 of them the exact launches of its plan, "
+        "in wiring order (torch.index_select 1 x 1 call; cudnn.GatedAttentionBlockFwd 8 x 16 calls); every other one of a family a row at its place declares    PASS"
+    )
+    first = next(at for at, name in enumerate(_traced(sites)) if name.name == BLOCK_LAUNCHES[0])
+
+    def missing_one(names):  # the first call's attention is not launched
+        del names[first + 4]
+
+    def one_between(names):  # a kernel of a chain between the cache write and the attention's setup of the first call
+        names.insert(first + 3, CHAIN_KERNEL)
+
+    def swapped(names):  # the gate in front of the attention
+        names[first + 4], names[first + 5] = names[first + 5], names[first + 4]
+
+    def unnamed(names):
+        names.insert(first, "cudnn_kernel_frost_some_other_stage_0")
+
+    for change, sentence in (
+        (missing_one, "block_attention"),
+        (one_between, "inside the launches of attention.prompt (layer 3)"),
+        (swapped, "the exact launches are not in the wiring order"),
+        (unnamed, "launched 'cudnn_kernel_frost_some_other_stage_0' between embedding and attention.prompt (layer 3); no block of the plan launches it"),
+    ):
+        failed = checked(change)
+        assert not failed.ok and failed.kernels == "FAIL" and failed.lines[1].endswith("    FAIL"), change.__name__
+        assert any(sentence in line for line in failed.lines[2:]), (change.__name__, failed.lines[2:])
+        assert not any(line.startswith("    step ") for line in failed.lines[2:]), "a part is no step: the sentence stands under its part"
+    unobserved = checked(missing="this PyTorch build records no kernel activity")
+    assert unobserved.ok and unobserved.kernels == "NOT OBSERVED" and unobserved.judged == 0
+    assert unobserved.lines[1] == "  kernels  not observed: this PyTorch build records no kernel activity    NOT OBSERVED"
+
+    # on a session: the route's own prompt, from a zero state; the CPU has no kernel activity records
+    tiny = _tiny_model()
+    decode, routed = _pair(tiny, 2, 80)
+    prompts = _prompts(2, 70)
+    routed.prefill(prompts)
+    checks = tie_out.pass_kernel_check(routed, prompts)
+    assert (
+        checks.kernels == "NOT OBSERVED"
+        and checks.lines[0] == "kernels of a prompt fed in passes (2 sequences, a prompt of 70 tokens fed as 70 tokens; stack reference)"
+    )
+    parts, planned, launches, why = routed.traced_prompt
+    assert parts == [(0, 70)] and len(planned) == 1 and len(planned[0]) == len(routed.pass_model.wiring()) and launches == [] and why
+    assert routed.state.position == 0 and routed.prompt_record.prompt is None, "the session is left reset"
+    with pytest.raises(ValueError, match=r"^a traced prompt is fed in prompt passes; this session's prompt goes through route decode-step$"):
+        decode.trace_prompt(prompts)
+    with pytest.raises(ValueError, match=r"^a traced prompt is one prompt per sequence of this session \(2\), all of one non-zero length$"):
+        routed.trace_prompt(prompts[:1])

@@ -285,6 +285,17 @@ class PromptPass:
             "token_choice": (1,),
         }
 
+    def layer_weights(self, block: str) -> Dict[str, str]:
+        """The multiplied weights a block of a whole layer is handed with its call, as a load names them (``<block> at <call
+        site>``): for the block of an attention layer, the layer's two projections.  Empty for every other block: a
+        row-wise block multiplies the weight of its own name."""
+        if block != "attention.prompt":
+            return {}
+        return {
+            "in_proj": scoped("projection.fp8.in", IN_PROJECTION_SITES["full_attention"]),
+            "out_proj": scoped("projection.fp8.out", OUT_PROJECTION_SITES["full_attention"]),
+        }
+
     def calls_per_pass(self) -> int:
         return sum(sum(c) for c in self.calls().values())
 

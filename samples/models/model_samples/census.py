@@ -221,6 +221,17 @@ FAMILIES: Tuple[Tuple[str, "re.Pattern"], ...] = (
     ("swiglu_fp4", re.compile(r"^cudnn_kernel_cutlass_frost_swiglu_fp4_dec_")),
     ("attention_prepare", re.compile(r"^cudnn_kernel_cutlass_frost_attn_prep_")),
     ("row_quantize_fp4", re.compile(r"^cudnn_kernel_cutlass_frost_row_quantize_fp4_")),
+    # the kernels of one call of ``cudnn.GatedAttentionBlockFwd`` in its EXTEND form with 8-bit projections: the block states
+    # no symbols, so each of its stages is held by the head of its kernel's name -- the multiply of the two projections,
+    # the norm and rotation of queries and keys, the write of the chunk's keys and values into the pool, the attention's
+    # setup and the attention, the gate, the 8-bit cast of the gated output
+    ("block_fp8_matmul", re.compile(r"^cudnn_kernel_cutlass_frost_sm\d+_matmul_")),
+    ("block_qk_norm_rope", re.compile(r"^cudnn_kernel_frost_qk_norm_rope_")),
+    ("block_cache_write", re.compile(r"^cudnn_kernel_frost_cache_write_")),
+    ("block_attention_setup", re.compile(r"^cudnn_kernel_cutlass_build_thd_meta_o_descs_")),
+    ("block_attention", re.compile(r"^cudnn_kernel_cutlass__kernel_TensorMapswizzle")),
+    ("block_gate", re.compile(r"^cudnn_kernel_frost_elementwise_gate_")),
+    ("block_quantize_fp8", re.compile(r"^cudnn_kernel_frost_quantize_fp8_")),
     ("cudnn_fe", re.compile(r"^cudnn_kernel_cutlass_frost_")),  # a kernel of cuDNN Frontend that no entry above names: never a family member
     # FlashInfer's multiplies on the stored formats.  The 4-bit multiply launches one of two kernel classes of one module, and
     # the class is in the name, behind what the pattern holds.  The 8-bit multiply is served by the kernel the library

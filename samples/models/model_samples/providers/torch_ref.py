@@ -550,6 +550,23 @@ def attention_prompt(q, in_proj: Dequantized, p, out_quant, out_proj: Dequantize
     return linear(gate_quantize(attended, gate, out_quant), out_proj, acc)
 
 
+def attention_prompt_stages(q, in_proj: Dequantized, p, out_quant, out_proj: Dequantized, cache, position: int, tokens: int, eps: float, acc):
+    """:func:`attention_prompt` with what it forms on the way: ``(branch, terms)``, the branch byte for byte that function's.
+    ``terms`` keeps the gated attention output ``[rows, heads x D]`` bf16 before its 8-bit cast (the expression of
+    :func:`gate_quantize`) and the code bytes of that cast, with the position, the tokens per sequence and the
+    sequences of the call: what a block that serves the whole layer in one call is judged with beside its branch."""
+    from types import SimpleNamespace
+
+    row = linear(q, in_proj, acc)
+    qh, gate = attention_prepare_tokens(row, cache, position, tokens, p, eps, acc)
+    attended = attention_tokens(qh, cache, position, tokens, acc)
+    gated = (attended.float() * torch.sigmoid(gate.float()).to(BF16).float()).to(BF16)
+    codes = quantize(gated, out_quant)
+    terms = SimpleNamespace(gated=gated, codes=codes.codes, position=int(position), tokens=int(tokens), sequences=int(row.shape[0]) // int(tokens))
+    terms.scale = float(out_quant.scale)
+    return linear(codes, out_proj, acc), terms
+
+
 class _Reference(BlockBase):
     """A block served by this module.  ``eps`` is the model's norm epsilon; ``acc`` the accumulation dtype of the run.  Its
     census entry is the family of PyTorch's own kernels; a chain that multiplies (``matmul``, ``einsum``) adds cuBLAS's."""
@@ -858,3 +875,22 @@ class AttentionPrompt(_Reference):
 
     def __call__(self, q, in_proj, params, out_quant, out_proj, cache, position, tokens):
         return attention_prompt(q, in_proj, params, out_quant, out_proj, cache, position, tokens, self.eps, self.acc)
+
+
+class AttentionPromptStages(_Reference):
+    """An attention layer of a prompt pass as the reference chain forms it, kept stage by stage: the twin of a block that
+    serves the whole layer in one call (``cudnn.GatedAttentionBlockFwd``).  The branch is the chain's; ``terms`` holds
+    the gated attention output before its 8-bit cast and the codes of that cast, which the band of such a block is
+    judged with beside the branch and the rows of the cache (``tie_out``: ``attention_block_extend``)."""
+
+    entry = "torch_ref.attention_prompt with its stages"
+    kernels = PYTORCH_CHAIN_WITH_MULTIPLY
+    state_args = (5,)
+    terms = None
+
+    def __call__(self, q, in_proj, params, out_quant, out_proj, cache, position, tokens):
+        out, self.terms = attention_prompt_stages(q, in_proj, params, out_quant, out_proj, cache, position, tokens, self.eps, self.acc)
+        return out
+
+    def compared(self, out):
+        return (out, self.terms.gated, self.terms.codes)

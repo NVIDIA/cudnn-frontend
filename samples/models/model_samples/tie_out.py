@@ -279,6 +279,18 @@ NORM_MARGIN_ULP32 = 20.0
 ATTENTION_BAND_COEFFICIENT = 1.0
 ATTENTION_WEIGHT_TERM = 2.0**-8
 ATTENTION_SPACINGS = 1.0
+#: the bars of an attention layer of a prompt pass on the gated attention block, against the reference chain of the layer
+#: (``attention_block_extend``).  Gated: ``BLOCK_COSINE``, the cosine of a sequence's rows, of the branch and of the gated
+#: attention output -- the bar the block's own tests hold at these widths; it does not move to make a run pass.  Printed
+#: with every line and gating nothing: the distance of a gated element against ``BLOCK_ABSOLUTE`` where the chain's
+#: magnitude is below ``BLOCK_SCOPE`` (the one pair of bf16 neighbours across it, ``BLOCK_ACROSS`` apart, counted with the
+#: elements from ``BLOCK_SCOPE`` on).  That is the scope and the bar of the block's own tests against THEIR twin, which
+#: rounds where the block rounds; this sample's chain rounds its keys elsewhere, and a run of this band has had one
+#: element in 798,687 three bf16 values away at magnitude 1.3 on a row of six keys.  The bar is asserted nowhere here
+BLOCK_COSINE = 0.999
+BLOCK_ABSOLUTE = 2e-2
+BLOCK_SCOPE = 2.0
+BLOCK_ACROSS = 2.0**-7 + 2.0**-6
 BANDS = {
     "same": "the provider is the reference chain",
     "bitwise": "byte-identical",
@@ -322,6 +334,12 @@ BANDS = {
         f"{ATTENTION_SPACINGS:g} spacing of bf16 values at |chain|] -- the bound of a stated model of the kernel's arithmetic (every weight one rounding at "
         "eight significant bits, the divisor one of its own, the output one), declared before any run and never taken from a measured distance; the cache "
         "bitwise"
+    ),
+    "attention_block_extend": (
+        f"against the reference chain of the layer, per call: the branch and the gated attention output of every sequence at a cosine above "
+        f"{BLOCK_COSINE:g}; in the cache, the rows of the call's positions those the block's attention read, bitwise, and every other byte of the "
+        "pool untouched; the 8-bit operand of the out-projection the cast of the block's own gated output, bitwise; every value finite.  The "
+        f"distance of a gated element is printed against {BLOCK_ABSOLUTE:g}, below magnitude {BLOCK_SCOPE:g} and from it on, and gates nothing"
     ),
 }
 
@@ -425,6 +443,22 @@ class BlockStats:
     batch_calls: int = 0
     batch_equal: int = 0
     notes: List[str] = field(default_factory=list)
+    #: attention_block_extend: the smallest cosine of a sequence's rows against the chain, of the branch and of the gated output; the largest
+    #: distance of a gated element below the scope's magnitude (``worst_units``, in the values' own unit) and those of them beyond the
+    #: printed bar (``inside_over``); the gated elements from that magnitude on, those of them beyond the bar and their largest distance;
+    #: whether the pool rows of a call are the rows its attention read and the 8-bit operand the cast of its own gated output; and, printed
+    #: alone, the key and value elements and the 8-bit codes that are not the chain's byte (``keys_outside`` / ``other_value`` / ``second_codes``)
+    #: with the largest distance of a key and of a value element from the chain's, in bf16 units
+    cosine: float = 1.0
+    gated_cosine: float = 1.0
+    inside_over: int = 0
+    beyond: int = 0
+    beyond_over: int = 0
+    beyond_worst: float = 0.0
+    pool_equal: bool = True
+    cast_equal: bool = True
+    key_units: float = 0.0
+    value_units: float = 0.0
 
     def worst_cell(self, of: Dict[int, Tuple[float, str]]) -> Tuple[float, str]:
         return min(of.values(), default=(1.0, "no cell"))
@@ -479,6 +513,18 @@ class BlockStats:
                 f"{self.elements:,} elements, {self.other_value:,} of them not the reference chain's byte; {self.outside:,} outside their bound; the largest "
                 f"distance {self.worst_share:.3f} of its bound, at a chain of {chain:.4g} with a spread of {spread:.4g} (printed, not gated); "
                 f"the cache {'untouched' if self.state_equal else 'WRITTEN'}{loud}"
+            )
+        if self.band == "attention_block_extend":
+            pool = max(self.total_bytes, 1)
+            return (
+                f"branch cosine >= {self.cosine:.6f}, gated output cosine >= {self.gated_cosine:.6f}; {self.elements:,} gated elements below magnitude "
+                f"{BLOCK_SCOPE:g}, {self.inside_over:,} of them beyond {BLOCK_ABSOLUTE:g}, largest distance {self.worst_units:.6f}; {self.beyond:,} from "
+                f"that magnitude on, {self.beyond_over:,} of them beyond {BLOCK_ABSOLUTE:g}, largest {self.beyond_worst:.6f} (printed, not gated); the pool rows of a call "
+                f"{'those its attention read' if self.pool_equal else 'NOT THOSE ITS ATTENTION READ'}; the rest of the pool "
+                f"{'untouched' if self.state_equal else 'WRITTEN'}; the 8-bit operand {'the cast of the gated output' if self.cast_equal else 'NOT THE CAST OF THE GATED OUTPUT'}; "
+                f"against the chain {self.keys_outside / pool:.3%} of the key elements (at most {self.key_units:.2f} bf16 units away), "
+                f"{self.other_value / pool:.3%} of the value elements (at most {self.value_units:.2f}) and "
+                f"{self.second_codes / max(self.blocks, 1):.3%} of the 8-bit codes another byte (printed, not gated){loud}"
             )
         share = self.off_by_one / max(self.elements, 1)
         state = "" if self.state_equal else "; STATE DIFFERS"
@@ -613,6 +659,9 @@ class BlockTap:
         if stats.band == "attention_prepare":
             _judge_prepare(stats, out, ref, state, ref_state, twin)
             return
+        if stats.band == "attention_block_extend":
+            _judge_block_extend(stats, out, ref, state, ref_state, twin)
+            return
         if stats.band == "attention_bf16_weights":
             _judge_attention_core(stats, out, ref, twin)
             stats.state_equal = stats.state_equal and bytes_equal(state, ref_state)  # the call writes nothing: what it reads, byte for byte
@@ -683,6 +732,105 @@ class BlockTap:
             stats.ok = stats.ok and bool((units <= 1.0).all())  # element by element: False for a NaN
         stats.state_equal = stats.state_equal and bytes_equal(state, ref_state)  # no rule of this band for state: byte for byte
         stats.ok = stats.ok and stats.finite and stats.state_equal
+
+
+class PassTap(BlockTap):
+    """The hook of a checked prompt pass: a block of the pass that names a twin -- one a kernel serves -- runs, then its twin
+    from the same state, and the block's results are restored before they are returned; a block that is the reference
+    chain itself runs as it is.  No batch invariance is asked of a block of a pass.  ``stats`` is keyed by the block."""
+
+    def __init__(self, on_demand=None):
+        super().__init__(None, None, on_demand)
+
+    def __call__(self, name, layer, block, operands, plan=None):
+        self.calls += 1
+        twin = getattr(block, "twin", None)
+        ref = twin(None) if twin is not None else None
+        if ref is None:
+            return block(*operands)
+        row = plan.rows[name]
+        stats = self.stats.setdefault(name, BlockStats(row.band))
+        self.rows[name], self.blocks[name] = row, block
+        stats.calls += 1
+        holders = self._state(block, operands)
+        before = self._save(holders)
+        out = block(*operands)
+        compared = tuple(t.clone() for t in _tensors(block.compared(out)))
+        after = self._save(holders)
+        self._load(holders, before)
+        ref_out = ref(*(operands if self.on_demand is None else self.on_demand.operands(operands)))
+        self._judge(stats, compared, _tensors(ref.compared(ref_out)), after, self._save(holders), layer, ref)
+        self._load(holders, after)
+        return out
+
+
+def _judge_block_extend(stats: BlockStats, out, ref, state, ref_state, twin) -> None:
+    """One call of the gated attention block of a prompt pass against its twin (band ``attention_block_extend``): ``out`` is
+    the block's branch, its gated attention output, the code bytes of its 8-bit cast and the key and value rows its
+    attention read; ``ref`` the chain's branch, gated output and codes; ``state`` / ``ref_state`` the pool of the
+    layer's cache as each left it.  The twin keeps the position, the tokens per sequence and the sequences of the
+    call, and the scale of the cast.  The rows of the pool the call's positions name are formed here from host
+    integers, and from no table and no accessor of the cache."""
+    from .providers import torch_ref
+    from .weights import quantize_fp8
+
+    terms = getattr(twin, "terms", None)
+    if terms is None or getattr(terms, "gated", None) is None:  # a table that names this band for a block whose twin is another chain
+        raise ValueError("the band attention_block_extend is judged against the layer's reference chain kept stage by stage: the block's twin keeps no stages")
+    pools = [tensors[0] for tensors in (*state, *ref_state) if len(tensors) == 1 and tensors[0].dim() == 4]
+    shaped = len(out) == 5 and len(ref) == 3 and all(o.shape == r.shape for o, r in zip(out, ref)) and len(pools) == 2 and pools[0].shape == pools[1].shape
+    if not shaped:  # other outputs than the five, or a cache that is no pool of pages: nothing can be compared
+        stats.outside += 1
+        stats.ok = False
+        return
+    (branch, gated, codes, keys, values), (ref_branch, ref_gated, ref_codes) = out, ref
+    sequences, tokens = terms.sequences, terms.tokens
+    stats.finite = stats.finite and all(bool(torch.isfinite(t.float()).all()) for t in (branch, gated, keys, values))
+
+    def cosine(a, b) -> float:
+        return float(torch.nn.functional.cosine_similarity(a.double().flatten(), b.double().flatten(), dim=0))
+
+    for sequence in range(sequences):
+        rows = slice(sequence * tokens, (sequence + 1) * tokens)
+        stats.cosine = min(stats.cosine, cosine(branch[rows], ref_branch[rows]))
+        stats.gated_cosine = min(stats.gated_cosine, cosine(gated[rows], ref_gated[rows]))
+    got, want = gated.float(), ref_gated.float()
+    distance = (got - want).abs()
+    across = (
+        (got.abs() >= BLOCK_SCOPE) & (want.abs() > BLOCK_SCOPE - BLOCK_ABSOLUTE) & (distance <= BLOCK_ACROSS)
+    )  # the chain's bf16 neighbour across the scope
+    beyond = (want.abs() >= BLOCK_SCOPE) | across
+    count = int(beyond.sum())
+    stats.elements += distance.numel() - count
+    stats.beyond += count
+    if count < distance.numel():
+        stats.worst_units = _largest(stats.worst_units, float(distance[~beyond].amax()))
+        stats.inside_over += int((distance[~beyond] > BLOCK_ABSOLUTE).sum())
+    if count:
+        stats.beyond_over += int((distance[beyond] > BLOCK_ABSOLUTE).sum())
+        stats.beyond_worst = _largest(stats.beyond_worst, float(distance[beyond].amax()))
+    # the cache: the rows of the call's positions, and every other byte of the pool
+    pool, ref_pool = pools
+    page, width = int(pool.shape[2]), int(pool.shape[-1]) // 2
+    pages = int(pool.shape[0]) // sequences  # of one sequence: sequence i owns the pages i * pages .. (i + 1) * pages - 1
+    at = [(sequence * pages + (terms.position + token) // page, (terms.position + token) % page) for sequence in range(sequences) for token in range(tokens)]
+    index = torch.tensor(at, dtype=torch.long, device=pool.device)  # the row of the pool of every row of the call, in the call's order
+    written, ref_written = pool[index[:, 0], :, index[:, 1]], ref_pool[index[:, 0], :, index[:, 1]]  # [rows, key / value heads, 2 * head width]
+    stats.pool_equal = stats.pool_equal and bytes_equal(written[..., :width], keys) and bytes_equal(written[..., width:], values)
+    other = torch.ones((int(pool.shape[0]), page), dtype=torch.bool, device=pool.device)
+    other[index[:, 0], index[:, 1]] = False
+    stats.state_equal = stats.state_equal and bytes_equal(pool.transpose(1, 2)[other], ref_pool.transpose(1, 2)[other])
+    stats.cast_equal = stats.cast_equal and bytes_equal(codes, quantize_fp8(gated, terms.scale).codes)
+    # printed alone: how far the block's rows and codes are from the chain's bytes
+    stats.total_bytes += written[..., :width].numel()
+    stats.keys_outside += int((torch_ref._bf16_bits(written[..., :width]) != torch_ref._bf16_bits(ref_written[..., :width])).sum())
+    stats.other_value += int((torch_ref._bf16_bits(written[..., width:]) != torch_ref._bf16_bits(ref_written[..., width:])).sum())
+    stats.key_units = _largest(stats.key_units, float(bf16_units(written[..., :width], ref_written[..., :width]).amax()))
+    stats.value_units = _largest(stats.value_units, float(bf16_units(written[..., width:], ref_written[..., width:]).amax()))
+    stats.blocks += codes.numel()
+    stats.second_codes += int((codes != ref_codes).sum())
+    bars = stats.cosine > BLOCK_COSINE and stats.gated_cosine > BLOCK_COSINE  # False for a NaN
+    stats.ok = stats.ok and stats.finite and bars and stats.pool_equal and stats.state_equal and stats.cast_equal
 
 
 def _judge_norm(stats: BlockStats, out, ref, twin) -> None:
@@ -1455,6 +1603,12 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     of another shape, fails it -- and never prints PASS, equal bytes included.  ``Checks.judged`` is the number of
     lines that were gated byte for byte or by their integers.  Both sessions are left reset.
 
+    Where a pass of ``session`` runs a block on a kernel -- an attention layer on the gated attention block -- the pass
+    is no longer the decode steps' chains, and the byte lines are reported for that reason.  Two kinds of line are
+    gated in their place: **next token** -- the ids behind the prompt and behind every part are those the decode steps
+    chose, whatever ``decode`` runs on -- and one line per such block, **block of a pass**: every call of it against its
+    twin, from the same state, by the band of its row (``PassTap``).
+
     ``decode`` keeps a row of every step of the prompt (``record_steps``): one whose record is shorter than the prompt
     is refused, since the logits behind a part would then be compared with nothing."""
     if session.prefill_route != PROMPT_PASS or decode.prefill_route == PROMPT_PASS:
@@ -1470,14 +1624,20 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
         )
     session.reset(fresh=True)
     decode.reset(fresh=True)
-    for call in calls:
-        mine = session.prefill(call)
-        theirs = decode.prefill(call)
+    tap = session.pass_tap = PassTap(session.on_demand)  # a block of a pass that a kernel serves is held to its twin, call by call
+    try:
+        for call in calls:
+            mine = session.prefill(call)
+            theirs = decode.prefill(call)
+    finally:
+        session.pass_tap = None
     record, state, other = session.prompt_record, session.state, decode.state
     tokens, parts = int(record.prompt.shape[1]), list(record.parts)
     on_kernels = ""  # what of the two runs ran on kernels: the byte lines are then reported, not gated
     if decode.stack != REFERENCE:
         on_kernels = "the decode steps run on kernels"
+    elif tap.stats:
+        on_kernels = "a pass runs on a kernel"
     elif session.stack != REFERENCE and any(size == 1 for _, size in parts):
         on_kernels = "a part of one token is a decode step on kernels"
     bytewise = not on_kernels
@@ -1562,9 +1722,26 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     )
     lines.append(f"  first new token   {text}")
     gated = 2 + (5 if bytewise else 0)  # the integer lines, and where both sides ran reference chains alone the byte lines
+    blocks_ok = True
+    if tap.stats:
+        # a pass ran on a kernel.  The ids are a gate of their own then, whatever the decode steps run on: the tokens behind
+        # the prompt and behind every part of it are those the decode steps chose.  And every such block is held to its band
+        chosen = [(a, b, where) for a, b, where in pairs if not a.is_floating_point()]
+        differing = [where for a, b, where in chosen if not bytes_equal(a, b)]
+        ids_ok = not differing
+        said = f"differ at {differing[0]}" if differing else "are those of the decode steps"
+        lines.append(
+            f"  next token        the ids behind the prompt and behind each of its {len(parts)} part{'s' if len(parts) != 1 else ''} {said}    {_verdict(ids_ok)}"
+        )
+        blocks_ok, gated = ids_ok, gated + 1
+        for name, stats in tap.stats.items():
+            entry = tap.blocks[name].entry
+            lines.append(f"  block of a pass   {name} on {entry}, {stats.calls} call{'s' if stats.calls != 1 else ''}: {stats.line()}    {_verdict(stats.ok)}")
+            lines.append(f"    band: {BANDS[stats.band]}")
+            blocks_ok, gated = blocks_ok and stats.ok, gated + 1
     session.reset(fresh=True)
     decode.reset(fresh=True)
-    return Checks(lines, parts_ok and position_ok and state_ok and history_ok and cache_ok and hidden_ok and token_ok, gated)
+    return Checks(lines, parts_ok and position_ok and state_ok and history_ok and cache_ok and hidden_ok and token_ok and blocks_ok, gated)
 
 
 @dataclass
@@ -1702,6 +1879,56 @@ class _KeptState:
             text += f"; cached keys and values byte-equal in {sum(self.cache_equal.values())} of {len(self.cache_equal)} attention layers"
             text += f", largest distance {self.cache_units:.2f} bf16 units (printed, not gated)" if not all(self.cache_equal.values()) else ""
         return state_ok, text, len(gated), (_verdict(state_ok) if gated or astray else "REPORTED")
+
+
+def pass_kernel_check(session: Session, prompts: Sequence[torch.Tensor]) -> Checks:
+    """The kernels of a prompt fed in prompt passes: ``prompts`` go through ``session`` from a zero state under the profiler
+    (``Session.trace_prompt``), and the launch records of every part are held to the plan that serves the part -- a
+    pass's own plan, or the step's for a part of one token -- by the kernel check's own rules (``census.compare``):
+
+    * the exact launches of the part are those of its plan, in wiring order -- for a block that a kernel serves, every
+      kernel of a call, in the block's order and with nothing between them; an attention layer on
+      ``cudnn.GatedAttentionBlockFwd`` is eight launches, once per attention layer;
+    * every other launch belongs to a family a row at its place declares (the kernels of a reference chain, the copies of
+      a fallback row); a kernel no row declares, and a kernel no pattern names, fail the part by name;
+    * where an entry states its launch, the symbol and the launch shape are the entry's.
+
+    One line per part.  Where the profiler has no kernel activity records the check says why and is NOT OBSERVED: never
+    a pass.  The session is left reset."""
+    session.trace_prompt(list(prompts))
+    parts, sites, launches, missing = session.traced_prompt
+    tokens = sum(size for _, size in parts)
+    lines = [
+        f"kernels of a prompt fed in passes ({session.sequences} sequence{'s' if session.sequences > 1 else ''}, a prompt of {tokens} tokens fed as "
+        f"{parts_text(parts)}; stack {session.stack})"
+    ]
+    if missing:
+        lines.append(f"  kernels  not observed: {missing}    {census.NOT_OBSERVED}")
+        return Checks(lines, True, 0, kernels=census.NOT_OBSERVED, unobserved=missing)
+    steps, rest = census.split_steps(launches)
+    if len(steps) != len(parts):  # a part ends in one host read: another count means that the records are not the parts'
+        lines.append(f"  kernels  the trace holds {len(steps)} host reads for the {len(parts)} parts of the prompt: a part ends in one    FAIL")
+        return Checks(lines, False, 1, kernels=census.FAIL)
+    ok = True
+    for index, ((position, size), planned, records) in enumerate(zip(parts, sites, steps)):
+        found = census.compare([records], planned)
+        exact: Dict[str, List[int]] = {}  # entry -> [calls, launches a call]
+        for site in planned:
+            launched = sum(kernel.launches for kernel in site.kernels if kernel.relation == "exact")
+            if launched:
+                exact.setdefault(site.entry, [0, launched])[0] += 1
+        named = "; ".join(f"{entry} {launches_} x {calls} call{'s' if calls != 1 else ''}" for entry, (calls, launches_) in exact.items()) or "none"
+        what = f"a pass of {size} tokens per sequence" if size > 1 else "a decode step"
+        text = (
+            f"  part {index}  positions {position} to {position + size - 1}, {what}: {found.launches[0]:,} kernels, {found.exact} of them the exact "
+            f"launches of its plan, in wiring order ({named}); every other one of a family a row at its place declares"
+        )
+        if found.unobserved:
+            text += f" ({found.unobserved})"
+        lines.append(f"{text}    {_verdict(found.ok)}")
+        lines += [f"    {sentence.removeprefix('step 0: ')}" for sentence in found.sentences()]  # the part is named on the line above
+        ok = ok and found.ok
+    return Checks(lines, ok, len(parts), kernels=census.PASS if ok else census.FAIL)
 
 
 def verify_checks(session: Session, decode: Session, stream: Optional[Stream] = None) -> Checks:

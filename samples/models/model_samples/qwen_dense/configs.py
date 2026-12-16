@@ -46,8 +46,11 @@ name no form for them, because a reference chain is called in none.
 A prompt pass has a table of its own as well, ``PROMPT_PROVIDERS``: one row per block of the pass (``wiring.prompt_pass``),
 in every stack.  A pass feeds a chunk of a prompt, ``C`` tokens per sequence at once, at up to ``PASS_ROWS`` rows; its
 row-wise blocks are the step's blocks at those rows, a linear-attention layer is one block for its ``C`` steps and an
-attention layer one block from its 8-bit operand to its branch.  Every block of it is a reference chain today, and the
-table says so on every row; the decode steps behind a pass run on the rows of ``PROVIDERS``.
+attention layer one block from its 8-bit operand to its branch.  The attention layer runs on
+``cudnn.GatedAttentionBlockFwd`` where that block has run at the model's widths (``_block_row``: compute capability
+10.0, the stacks ``native`` and ``fe-entries``, one sequence and four); every other block of a pass, and the attention
+layer everywhere else, is a reference chain, and the table says so on its row.  The decode steps behind a pass run on
+the rows of ``PROVIDERS``.
 """
 
 from __future__ import annotations
@@ -589,10 +592,36 @@ def _pass_row(key: str, how: str = "reference chain") -> ProviderRow:
     return ProviderRow(*PASS_RANGE, key, EVERY, serves=f"up to {PASS_ROWS:,} rows", fallback=how, rows=(1, PASS_ROWS))
 
 
-#: the blocks of one prompt pass, in the order a pass over the published layers first calls them.  Every row serves every stack and every GPU class: a reference
-#: chain, named as one in the table a run prints.  The two blocks a pass has and a step has not run the step's chains
-#: token by token at the step's own shapes, so what a pass leaves on the reference stack is what its tokens leave as
-#: decode steps, byte for byte
+#: the widths ``cudnn.GatedAttentionBlockFwd`` serves an attention layer of a prompt pass at: the published model's.  A
+#: checkpoint of the family with other widths keeps the layer on its reference chain
+BLOCK_WIDTHS = (("hidden", 5120), ("attn_heads", 24), ("attn_kv_heads", 4), ("attn_head_dim", 256), ("rotary_dim", 64))
+
+
+def _block_row(sequences: int, tokens: int) -> ProviderRow:
+    """A row of the attention layer of a prompt pass on ``cudnn.GatedAttentionBlockFwd``: its EXTEND form with 8-bit
+    projections and bf16 attention, one call per attention layer over a chunk of ``2`` to ``tokens`` tokens of each of
+    ``sequences`` sequences.  One row per sequence count the block has run at with these widths on this class; every
+    other shape stays on the reference chain below."""
+    return ProviderRow(
+        ("cc10.0",),  # the class the block has run on at these widths and shapes
+        (sequences, sequences),
+        (2, tokens),
+        "fe.gated_attention_block_extend",
+        CHECKED_STACKS,
+        serves=(
+            f"{sequences} sequence{'s' if sequences > 1 else ''} x 2-{tokens:,} tokens, 24 heads of width 256 on 4 key / value heads, rotary width 64, "
+            f"pages of {ATTENTION_PAGE}"
+        ),
+        band="attention_block_extend",
+        rows=(2, PASS_ROWS),
+        widths=BLOCK_WIDTHS,
+    )
+
+
+#: the blocks of one prompt pass, in the order a pass over the published layers first calls them.  The last row of every
+#: block serves every stack and every GPU class: a reference chain, named as one in the table a run prints.  The two
+#: blocks a pass has and a step has not run the step's chains token by token at the step's own shapes, so what a pass
+#: leaves on the reference stack is what its tokens leave as decode steps, byte for byte
 PROMPT_PROVIDERS = {
     "embedding": [ProviderRow(*ANY, "torch.index_select", EVERY, serves="any")],
     "add_norm_quantize": [_pass_row("torch_ref.add_norm_quantize")],
@@ -601,7 +630,14 @@ PROMPT_PROVIDERS = {
     "projection.fp8.out": [_pass_row("torch_ref.linear")],
     "mlp.gate_up": [_pass_row("torch_ref.linear+torch_ref.silu_mul_quantize")],
     "mlp.down": [_pass_row("torch_ref.linear")],
-    "attention.prompt": [_pass_row("torch_ref.attention_prompt", "reference chain, its preparation and core token by token")],
+    # the layer in one call of the block where it has run: a full chunk at one sequence and at four.  The block writes the
+    # chunk's keys and values into the pool of pages the decode step's preparation and attention read next, and multiplies
+    # the in-projection in its own band order: the adapter asks the load for that (``Block.stored_operands``)
+    "attention.prompt": [
+        _block_row(1, PASS_ROWS),
+        _block_row(4, PASS_ROWS // 4),
+        _pass_row("torch_ref.attention_prompt", "reference chain, its preparation and core token by token"),
+    ],
     "output_head.quantize": [_pass_row("torch_ref.quantize")],
     "output_head": [_pass_row("torch_ref.linear")],
     "token_choice": [ProviderRow(*ANY, "torch.argmax", EVERY, serves="any")],

@@ -2448,3 +2448,293 @@ def test_decode_steps_behind_a_prompt_pass_on_the_native_stack_pass_the_checks_o
             ]
         ),
     )
+
+
+# ---------------------------------------------------------------------- the attention layers of a prompt pass on the gated attention block
+BLOCK_PROGRAM = """
+import faulthandler, sys
+faulthandler.dump_traceback_later({deadline}, exit=True)
+sys.path.insert(0, {package_root!r})
+import cudnn
+assert cudnn.__file__ == {cudnn_file!r}, f'the child imported another cudnn: {{cudnn.__file__}}'
+import torch
+sys.path.insert(0, {models!r})
+import model_samples
+from model_samples import tie_out
+from model_samples.qwen_dense import QwenDense
+
+STACK, SEQUENCES, PROMPTS, STEPS, DRAFT, ALONE = {stack!r}, {sequences}, {prompts!r}, {steps}, {draft}, {alone}
+
+
+def say(text):
+    print(text, file=sys.stderr, flush=True)
+
+
+def hold(name, held, text):
+    say(f"[block] {{name}}: {{text}}    {{'PASS' if held else 'FAIL'}}")
+    return bool(held)
+
+
+def same(a, b):
+    return a.shape == b.shape and a.dtype == b.dtype and torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
+
+
+def standing(session):
+    return [t.clone() for layer in session.state.standing() for t in layer] + [session.state.hidden.clone(), session.state.greedy.clone()]
+
+
+model = QwenDense.reduced()
+text = model_samples.TextIO.synthetic(model.geometry.vocab)
+common = dict(sequences=SEQUENCES, device="cuda:0", capacity=max(sum(calls) for calls in PROMPTS) + STEPS + DRAFT + 8)
+# the session of the route, one that feeds decode steps on the same stack -- the route a run is held to -- and one on the reference stack
+session = model_samples.Session(model, text, stack=STACK, prefill="prompt-pass", capture=True, **common)
+decode = model_samples.Session(model, text, stack=STACK, share=session, **common)
+plain = model_samples.Session(model, text, stack="reference", share=session, **common)
+others = [decode, plain]
+if DRAFT:  # two sessions whose steps are of DRAFT + 1 tokens per sequence: one behind a pass, one behind decode steps
+    behind_pass = model_samples.Session(model, text, stack=STACK, draft_tokens=DRAFT, share=session, **common)
+    behind_steps = model_samples.Session(model, text, stack=STACK, draft_tokens=DRAFT, share=session, **common)
+    others += [behind_pass, behind_steps]
+try:
+    say(session.plan_table(others))
+except NotImplementedError as error:
+    say(f"[block] SKIP {{error}}")
+    raise SystemExit(0)
+say(f"[block] {{model_samples.check_environment().header()}}")
+session.load()
+for other in others:
+    other.load()
+passed, unobserved = True, ""
+for calls in PROMPTS:
+    tokens, name = sum(calls), " + ".join(str(n) for n in calls)
+    generator = torch.Generator().manual_seed(tokens)
+    prompts = [torch.randint(0, model.geometry.vocab, (tokens,), generator=generator, dtype=torch.int32) for _ in range(SEQUENCES)]
+    fed = [[prompt[sum(calls[:k]) : sum(calls[: k + 1])] for prompt in prompts] for k in range(len(calls))]
+    handed = fed[0] if len(fed) == 1 else fed
+    # the route against decode steps of the reference stack, then of its own stack: the block's line and the ids
+    for other in (plain, decode):
+        against = tie_out.prompt_checks(session, other, handed)
+        say(against.text())
+        passed = passed and against.ok
+    # what a pass hands over: the same decode steps behind it as behind the decode-step route, id for id
+    session.reset(fresh=True)
+    decode.reset(fresh=True)
+    for call in fed:
+        mine, theirs = session.prefill(call), decode.prefill(call)
+    first = standing(session)
+    routed, stepped = [mine.clone()], [theirs.clone()]
+    for _ in range(STEPS):
+        mine, theirs = session.step(mine), decode.step(theirs)
+        routed.append(mine.clone())
+        stepped.append(theirs.clone())
+    equal = sum(same(a, b) for a, b in zip(routed, stepped))
+    said = f"{{equal}} of {{STEPS + 1}} id rows equal to the decode-step route's (behind the prompt and behind each of {{STEPS}} decode steps)"
+    passed = hold(f"hand-over to decode steps, {{SEQUENCES}} x {{name}} tokens", equal == STEPS + 1, said) and passed
+    # the same prompt a second time from a zero state: the same bytes
+    session.reset(fresh=True)
+    for call in fed:
+        again = session.prefill(call)
+    second = standing(session)
+    twice = same(again, routed[0]) and len(first) == len(second) and all(same(a, b) for a, b in zip(first, second))
+    passed = hold(f"a second run, {{SEQUENCES}} x {{name}} tokens", twice, "the ids, the final-norm rows and the state behind the prompt, byte for byte") and passed
+    if DRAFT and calls is PROMPTS[0] and len(calls) == 1:
+        # a step of DRAFT + 1 tokens per sequence behind the prompt, fed the ids the decode steps chose: behind a pass -- the
+        # route's pass on the state of that session, driven here (the route feeds the prompt of a session of decode steps) --
+        # and behind decode steps
+        ids = torch.stack(prompts).to(session.device)
+        behind_pass.reset(fresh=True)
+        behind_steps.reset(fresh=True)
+        session._running = session.pass_plan(tokens)
+        kept, _ = model.prompt_pass(session._pass_call, behind_pass.weights, behind_pass.state, ids.reshape(-1), tokens)
+        stepped_ids = behind_steps.prefill(prompts)
+        window = torch.stack(stepped[: DRAFT + 1], dim=1).contiguous()
+        after_pass = behind_pass.verify(window).clone()
+        after_steps = behind_steps.verify(window).clone()
+        behind_pass.accept(DRAFT)
+        behind_steps.accept(DRAFT)
+        wanted = torch.stack(stepped[1 : DRAFT + 2], dim=1)
+        said = (
+            f"the ids of a step of {{DRAFT + 1}} tokens per sequence behind a pass are those of the same step behind decode steps; "
+            f"{{int((after_pass == wanted).sum())}} of {{wanted.numel()}} are the ids {{DRAFT + 1}} decode steps chose"
+        )
+        passed = hold(f"hand-over to a step of several tokens, {{SEQUENCES}} x {{name}} tokens", same(kept, stepped_ids) and same(after_pass, after_steps), said) and passed
+if ALONE:
+    # the decode steps of this run multiply the attention in-projection in the row order the load keeps for the block; a
+    # session on a load of its own keeps the checkpoint's order: the same ids, logits and state, byte for byte
+    alone = model_samples.Session(model, text, stack=STACK, capture=False, **common)
+    alone.plan_table()
+    alone.load()
+    kinds = (type(session.weights.layers[-1].in_proj.stored).__name__, type(alone.weights.layers[-1].in_proj.stored).__name__)
+    generator = torch.Generator().manual_seed(1)
+    prompts = [torch.randint(0, model.geometry.vocab, (8,), generator=generator, dtype=torch.int32) for _ in range(SEQUENCES)]
+    runs = []
+    for one in (decode, alone):
+        one.reset(fresh=True)
+        ids = one.prefill(prompts)
+        chosen = [ids.clone()]
+        for _ in range(STEPS):
+            ids = one.step(ids)
+            chosen.append(ids.clone())
+        runs.append((chosen, [logits.clone() for logits in one.record.logits[: one.record.count]], standing(one)))
+    equal = all(len(a) == len(b) and all(same(x, y) for x, y in zip(a, b)) for a, b in zip(*runs))
+    said = f"decode steps on the stored in-projection as {{kinds[0]}} and as {{kinds[1]}}: the ids, the logits and the state, byte for byte"
+    passed = hold("row order of the stored in-projection", equal and kinds == ("BandOrderWeight", "ScaledTensor"), said) and passed
+# the kernels of the first prompt's passes
+generator = torch.Generator().manual_seed(sum(PROMPTS[0]))
+prompts = [torch.randint(0, model.geometry.vocab, (sum(PROMPTS[0]),), generator=generator, dtype=torch.int32) for _ in range(SEQUENCES)]
+kernels = tie_out.pass_kernel_check(session, prompts)
+say(kernels.text())
+passed, unobserved = passed and kernels.ok, kernels.unobserved
+if passed and unobserved:
+    say(f"[block] RAN {{STACK}} stack (kernels not observed: {{unobserved}})")
+else:
+    say("[block] PASS" if passed else "[block] FAIL")
+raise SystemExit(0 if passed else 1)
+"""
+
+
+def _block_pass(stack, sequences, prompts, steps=6, draft=0, alone=False):
+    """A session whose prompt passes run their attention layers on ``cudnn.GatedAttentionBlockFwd``, in a fresh interpreter
+    (``BLOCK_PROGRAM``): the run's lines.  ``prompts``: the prompts to feed, each as the token counts of its ``prefill``
+    calls.  ``draft``: with a step of ``draft + 1`` tokens per sequence behind the first prompt; ``alone``: with decode
+    steps on a load of their own."""
+    key = f"model sample qwen_dense prompt pass on the gated attention block, {sequences} sequences, prompts {prompts}, stack {stack}"
+    unobserved = f"RAN {stack} stack (kernels not observed: "
+    return _program(
+        BLOCK_PROGRAM,
+        "[block]",
+        key,
+        "run with the block in a prompt pass",
+        unobserved,
+        stack=stack,
+        sequences=sequences,
+        prompts=prompts,
+        steps=steps,
+        draft=draft,
+        alone=alone,
+    )
+
+
+def _block_lines(out, sequences, prompts, stack, kernels=True):
+    """What every cell of the block holds of a run's lines: the plan of a pass names the block; per prompt, against decode
+    steps of the reference stack and of the run's own stack, the block's line and the next-token line pass, the
+    integer lines pass and no byte line fails; the hand-over and the second run hold; the kernel check of the first
+    prompt's passes passes with the block's eight launches per attention layer.  -> the block's lines."""
+    lines = out.splitlines()
+    assert any(
+        line.startswith("  attention.prompt ") and " cuDNN FE " in line and " cudnn.GatedAttentionBlockFwd " in line for line in lines
+    ), "the plan of a pass"
+    firsts = [line for line in lines if line.startswith("prompt passes against decode steps (")]
+    assert len(firsts) == 2 * len(prompts), firsts
+    served = [line for line in lines if line.startswith("  block of a pass   attention.prompt on cudnn.GatedAttentionBlockFwd, ")]
+    chosen = [line for line in lines if line.startswith("  next token        the ids behind the prompt and behind each of its ")]
+    assert len(served) == len(chosen) == 2 * len(prompts) and all(line.endswith("    PASS") for line in served + chosen), served + chosen
+    assert all("are those of the decode steps    PASS" in line for line in chosen)
+    for line in served:
+        assert "the pool rows of a call those its attention read; the rest of the pool untouched; the 8-bit operand the cast of the gated output; " in line
+        cosines = [float(value) for value in re.findall(r"cosine >= (-?[0-9.]+)", line)]
+        assert len(cosines) == 2 and min(cosines) > 0.999, line
+    integers = [line for line in lines if line.startswith(("  parts  ", "  position  "))]
+    assert len(integers) == 4 * len(prompts) and all(line.endswith("    PASS") for line in integers), integers
+    reported = [line for line in lines if line.startswith(("  recurrent state", "  history", "  attention cache", "  last rows", "  first new token"))]
+    assert len(reported) == 10 * len(prompts) and all(
+        line.endswith("    REPORTED") for line in reported
+    ), "no band is declared for a byte line: reported, finite"
+    handed = [line for line in lines if line.startswith("[block] hand-over to decode steps, ")]
+    twice = [line for line in lines if line.startswith("[block] a second run, ")]
+    assert len(handed) == len(twice) == len(prompts) and all(line.endswith("    PASS") for line in handed + twice), handed + twice
+    if kernels:
+        first = [line for line in lines if line.startswith("kernels of a prompt fed in passes (")]
+        assert first == [
+            f"kernels of a prompt fed in passes ({sequences} sequence{'s' if sequences > 1 else ''}, a prompt of {sum(prompts[0])} tokens fed as "
+            f"{sum(prompts[0])} tokens; stack {stack})"
+        ], first
+        parts = [line for line in lines if line.startswith("  part 0  positions 0 to ")]
+        assert len(parts) == 1 and parts[0].endswith("    PASS") and "cudnn.GatedAttentionBlockFwd 8 x 1 call" in parts[0], parts
+    return served
+
+
+@pytest.mark.L0
+def test_the_attention_block_serves_the_prompt_passes_of_one_sequence_on_the_native_stack():
+    """One sequence on the sample's stack, the attention layer of every pass in ONE call of ``cudnn.GatedAttentionBlockFwd``
+    at the model's widths, in pages of 64 from position 0: prompts of 2 tokens (the smallest pass), of 64 (one page),
+    of 65 (the first row of the second page) and of 40 + 90 in two calls -- passes of 40, 24 and 66 tokens, the
+    second and third on a cache that holds rows.  Every call of the block is held to the layer's reference chain by
+    the band of its row; the ids behind the prompt and behind each part are those of decode steps, of the reference
+    stack and of the run's own; the decode steps behind the prompt choose the ids they choose behind the decode-step
+    route; a second run leaves the same bytes; the decode steps of the run multiply the in-projection in the row
+    order the load keeps for the block and leave the bytes of a load in the checkpoint's order; and a traced pass
+    launched the block's eight kernels for its attention layer, in order, under their names."""
+    _needs_the_library()
+    prompts = [[65], [2], [64], [40, 90]]
+    out = _block_pass("native", 1, prompts, alone=True)
+    served = _block_lines(out, 1, prompts, "native")
+    assert all(", 1 call: " in line for line in served[:6]) and all(", 3 calls: " in line for line in served[6:]), served
+    order = [line for line in out.splitlines() if line.startswith("[block] row order of the stored in-projection: ")]
+    assert len(order) == 1 and order[0].endswith("    PASS") and "as BandOrderWeight and as ScaledTensor" in order[0], order
+    frost_routing.measured(
+        "model sample qwen_dense prompt pass on the gated attention block, 1 sequence, stack native: the block against the layer's chain",
+        "; ".join(line.split(": ", 1)[1] for line in served[::2]),
+    )
+
+
+@pytest.mark.L0
+def test_the_attention_block_serves_the_prompt_passes_of_four_sequences_on_the_native_stack():
+    """Four sequences on the sample's stack: prompts of 65 tokens, of 256 (the longest pass of four sequences: 1,024 rows)
+    and of 30 + 100 in two calls -- passes of 30, 34 and 66 tokens.  The rows of a call stand sequence by sequence,
+    and every sequence has its own pages; the lines are those of the cell of one sequence."""
+    _needs_the_library()
+    prompts = [[65], [256], [30, 100]]
+    out = _block_pass("native", 4, prompts)
+    served = _block_lines(out, 4, prompts, "native")
+    frost_routing.measured(
+        "model sample qwen_dense prompt pass on the gated attention block, 4 sequences, stack native: the block against the layer's chain",
+        "; ".join(line.split(": ", 1)[1] for line in served[::2]),
+    )
+
+
+@pytest.mark.L0
+def test_the_attention_block_serves_the_longest_prompt_pass_of_one_sequence():
+    """One sequence, a prompt of 1,024 tokens: the longest pass, one call of the block over sixteen pages.  The cosines,
+    the pool rows, the 8-bit operand, the ids and the hand-over gate as everywhere."""
+    _needs_the_library()
+    prompts = [[1024]]
+    out = _block_pass("native", 1, prompts)
+    served = _block_lines(out, 1, prompts, "native")
+    assert all(", 1 call: " in line for line in served), served
+    frost_routing.measured(
+        "model sample qwen_dense prompt pass on the gated attention block, 1 x 1,024 tokens, stack native: the block against the layer's chain",
+        served[0].split(": ", 1)[1],
+    )
+
+
+@pytest.mark.L0
+def test_the_attention_block_hands_a_prompt_over_to_decode_steps_and_to_a_step_of_several_tokens():
+    """What a pass with the block hands over, at one sequence and at four, on the sample's stack: the decode steps behind a
+    prompt of 65 tokens choose the ids they choose behind the decode-step route; and a step of four tokens per
+    sequence behind the pass -- fed the ids those decode steps chose -- returns the ids the same step returns
+    behind the decode-step route.  The route feeds the prompt of a session of decode steps, so the pass in front of
+    the step of several tokens is the route's pass driven on that session's state."""
+    _needs_the_library()
+    for sequences in (1, 4):
+        out = _block_pass("native", sequences, [[65]], steps=6, draft=3)
+        _block_lines(out, sequences, [[65]], "native")
+        several = [line for line in out.splitlines() if line.startswith("[block] hand-over to a step of several tokens, ")]
+        assert len(several) == 1 and several[0].endswith("    PASS"), several
+        frost_routing.measured(
+            f"model sample qwen_dense prompt pass on the gated attention block, {sequences} x 65 tokens, stack native: hand-over", several[0].split(": ", 1)[1]
+        )
+
+
+@pytest.mark.L0
+def test_the_attention_block_serves_the_prompt_passes_of_the_fe_entries_stack():
+    """The stack whose rows are cuDNN Frontend entries alone: one sequence and four, a prompt of 65 tokens and one of
+    40 + 90 in two calls.  The block's rows serve this stack as they serve the sample's."""
+    for sequences in (1, 4):
+        prompts = [[65], [40, 90]]
+        out = _block_pass("fe-entries", sequences, prompts)
+        served = _block_lines(out, sequences, prompts, "fe-entries")
+        frost_routing.measured(
+            f"model sample qwen_dense prompt pass on the gated attention block, {sequences} sequences, stack fe-entries: the block against the layer's chain",
+            "; ".join(line.split(": ", 1)[1] for line in served[::2]),
+        )
