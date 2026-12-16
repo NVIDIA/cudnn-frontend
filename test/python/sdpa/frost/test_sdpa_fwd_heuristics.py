@@ -109,6 +109,27 @@ def test_sm80_bodies_row_lists_last_on_later_parts(monkeypatch, cc):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("cc", [(8, 0), (8, 9), (9, 0), (10, 0), (10, 7), (12, 0)], ids=lambda cc: f"cc{cc[0]}.{cc[1]}")
+def test_thd_record_without_port_tensors_gets_no_sm80_kernel_row(monkeypatch, cc):
+    """A THD facts record built without port tensors has no layout for the SM80 THD rows to check: they decline it
+    with a reason that names the tensor, and ``recommend`` returns without them."""
+    from cudnn.frost import buffers
+
+    monkeypatch.setattr(engines, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.0")))
+    monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
+    offered = next(f for f in manifest.MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()
+    facts = _facts(device_cc=cc, thd=True, h_kv=2, s_q=512, s_kv=512, d_qk=320, d_v=320, dtype=cudnn.data_type.BFLOAT16, bottom_right=True)
+    sm80_thd_rows = {s.name: s for s in engines.ENGINE_SPECS if s.capabilities.sm_lo == s.capabilities.sm_hi == 80 and s.capabilities.phase == "prefill"}
+    assert "sdpa_fwd_prefill_sm80_later_parts" in sm80_thd_rows
+    reasons = {name: engines.mismatch(spec.capabilities, facts, None) for name, spec in sm80_thd_rows.items()}
+    assert all(reasons.values()), reasons
+    assert any("Q tensor" in reason for reason in reasons.values()), reasons
+    ids = {p.engine_id for p in recommend("A", facts, offered)}
+    assert not ids & {offered[name] for name in sm80_thd_rows if name in offered}
+
+
+@pytest.mark.L0
 def test_recommend_emits_multiple_complete_sets_per_engine():
     plans = recommend("A", _facts(), _OFFERED)
     f16 = [p for p in plans if p.engine_id in _HALF_IDS]

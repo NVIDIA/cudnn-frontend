@@ -3081,6 +3081,8 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         for name, tensor in (("Q", facts.q_t), ("K", facts.k_t), ("V", facts.v_t), ("O", facts.o_t)):
             if facts.has_paged_kv and name in ("K", "V"):
                 continue  # Native pool layout/alignment is checked by declaration_check.
+            if tensor is None:  # a facts record built without port tensors (a placement probe, a standalone caller)
+                return f"SM80 THD forward needs the {name} tensor to check its layout"
             reason = forward_thd_layout_mismatch(name, tensor.get_dim(), tensor.get_stride())
             if reason is not None:
                 return reason
@@ -5720,6 +5722,7 @@ def _sm80_later_parts_spec() -> EngineSpec:
         delegated_exact=frozenset(),
         declaration_check=part_and_graph_mismatch,
         dynamic_scale=False,  # a runtime attn_scale stays with the rows written for the part
+        dense_cu_seq_len=False,  # the dense cumulative-length read mode has run on the SM80 row's parts only
     )
     return EngineSpec(name="sdpa_fwd_prefill_sm80_later_parts", capabilities=capabilities, lower=partial(lower_dsl_prefill, api_type=_SM80_LATER_PARTS))
 

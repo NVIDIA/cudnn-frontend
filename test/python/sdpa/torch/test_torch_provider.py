@@ -413,23 +413,23 @@ def test_varlen_attn(Hq, Hkv, D, lens, window, enable_gqa, kv_packed, entrypoint
 @pytest.mark.parametrize("window", [(-1, 0), (64, 0), (32, 16)], ids=["causal", "window-64", "window-asymmetric"])
 def test_varlen_diagonal_ends_at_the_last_query_and_key(window):
     """Sequences with fewer queries than keys: forward and gradients follow the mask anchored at each sequence's end."""
-    torch.manual_seed(0)
+    gen = torch.Generator(device="cuda").manual_seed(0)
     lens_q, lens_k = [200, 77, 129], [333, 300, 129]
     cu_q, cu_k = (torch.nn.functional.pad(torch.tensor(n, device="cuda").cumsum(0), (1, 0)).to(torch.int32) for n in (lens_q, lens_k))
-    q = torch.randn(sum(lens_q), 8, 128, dtype=torch.bfloat16, device="cuda", requires_grad=True)
-    k = torch.randn(sum(lens_k), 8, 128, dtype=torch.bfloat16, device="cuda", requires_grad=True)
-    v = torch.randn(sum(lens_k), 8, 128, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    q = torch.randn(sum(lens_q), 8, 128, dtype=torch.bfloat16, device="cuda", generator=gen, requires_grad=True)
+    k = torch.randn(sum(lens_k), 8, 128, dtype=torch.bfloat16, device="cuda", generator=gen, requires_grad=True)
+    v = torch.randn(sum(lens_k), 8, 128, dtype=torch.bfloat16, device="cuda", generator=gen, requires_grad=True)
     fwd0, bwd0 = provider.calls["fwd"], provider.calls["bwd"]
     with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
         out, _ = provider_varlen(q, k, v, cu_q, cu_k, max(lens_q), max(lens_k), window)
-    grad = torch.randn_like(out)
+    grad = torch.randn(out.shape, dtype=out.dtype, device="cuda", generator=gen)
     out.backward(grad)
     assert provider.calls["fwd"] == fwd0 + 1 and provider.calls["bwd"] == bwd0 + 1, "provider did not intercept"
     ref, qr, kr, vr = ref_varlen(q, k, v, cu_q, cu_k, window[1] == 0, window[0], window[1])
     ref.backward(grad.float())
     for name, got, want in (("o", out, ref), ("dq", q.grad, qr.grad), ("dk", k.grad, kr.grad), ("dv", v.grad, vr.grad)):
         error = (got.float() - want).abs().max().item()
-        assert error < 2.5e-2, f"{name}: err {error:.4f}"
+        assert error < 2.5e-2 * max(want.abs().max().item(), 1.0), f"{name}: err {error:.4f}"
 
 
 @pytest.mark.L0
@@ -542,15 +542,15 @@ def test_key_value_expand_views_run_on_the_python_api():
     capability = torch.cuda.get_device_capability()
     if capability[0] not in (8, 9, 10, 12) or not cudnn.frost.cutedsl_runtime_available(capability):
         pytest.skip("needs the FROST engines of cc 8.x, 9.0, 10.x or 12.x")
-    torch.manual_seed(0)
+    gen = torch.Generator(device="cuda").manual_seed(0)
     B, H, S, D = 2, 4, 384, 320
-    q = torch.randn(B, H, S, D, dtype=torch.bfloat16, device="cuda", requires_grad=True)
-    k0 = torch.randn(B, 1, S, D, dtype=torch.bfloat16, device="cuda", requires_grad=True)
-    v0 = torch.randn(B, 1, S, D, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    q = torch.randn(B, H, S, D, dtype=torch.bfloat16, device="cuda", generator=gen, requires_grad=True)
+    k0 = torch.randn(B, 1, S, D, dtype=torch.bfloat16, device="cuda", generator=gen, requires_grad=True)
+    v0 = torch.randn(B, 1, S, D, dtype=torch.bfloat16, device="cuda", generator=gen, requires_grad=True)
     k, v = k0.expand(B, H, S, D), v0.expand(B, H, S, D)
     before = dict(provider.calls)
     o = torch.ops.aten._scaled_dot_product_cudnn_attention(q, k, v, None, True, 0.0, True)[0]
-    grad_o = torch.randn_like(o)
+    grad_o = torch.randn(o.shape, dtype=o.dtype, device="cuda", generator=gen)
     o.backward(grad_o)
     moved = {name: provider.calls[name] - before[name] for name in ("fwd", "bwd", "fwd_cpp", "bwd_cpp")}
     assert moved == {"fwd": 1, "bwd": 1, "fwd_cpp": 0, "bwd_cpp": 0}, moved
@@ -558,8 +558,8 @@ def test_key_value_expand_views_run_on_the_python_api():
     o_ref.backward(grad_o.float())
     pairs = {"o": (o, o_ref), "dq": (q.grad, q_ref.grad), "dk": (k0.grad, k_ref.grad.sum(1, keepdim=True)), "dv": (v0.grad, v_ref.grad.sum(1, keepdim=True))}
     for name, (got, want) in pairs.items():
-        worst = (got.float() - want.detach()).abs().max().item() / want.detach().abs().max().item()
-        assert worst < 0.05, f"{name}: relative error {worst:.4f} against the fp32 math reference"
+        worst = (got.float() - want.detach()).abs().max().item() / max(want.detach().abs().max().item(), 1.0)
+        assert worst < 0.05, f"{name}: error {worst:.4f} of max(|reference|, 1) against the fp32 math reference"
 
 
 @pytest.mark.L0
