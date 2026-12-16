@@ -1,0 +1,159 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""dSink of every FROST deterministic backward plan: FP64 agreement and bitwise replay.
+
+O and Stats come from an FP64 reference, so no forward engine is involved and every arch with a FROST sink row runs.
+Dense BSHD and packed THD whose sequences sit at ragged offsets with gaps between them; the gaps hold finite garbage
+that would show in dSink if read. dSink sums over every sequence, so it is not batch-isolated; dQ / dK / dV isolation
+is ``test_sdpa_bi_fwd_det_bwd.py``'s.
+"""
+
+import math
+
+import pytest
+import torch
+
+import cudnn
+from cudnn.engines import is_python_engine
+from determinism_utils import assert_bitwise, assert_replays, snapshot
+from frost_test_utils import _SM, requires_dsl
+
+pytestmark = requires_dsl
+
+H_Q, H_KV = 8, 2
+DENSE_LENS = (320, 320, 320)
+THD_LENS = (300, 1, 129)
+GAP = 7
+GARBAGE = 1.0e4
+
+
+def _io(dtype):
+    return cudnn.data_type.BFLOAT16 if dtype == torch.bfloat16 else cudnn.data_type.HALF
+
+
+def _reference(q, k, v, do, sink, scale):
+    """FP64 O, natural-log Stats and dSink of causal GQA attention with a sink over one sequence ([n, h, D])."""
+    n, rep = q.shape[0], H_Q // H_KV
+    s = torch.einsum("qhd,khd->hqk", q.double(), k.double().repeat_interleave(rep, 1)) * scale
+    s = s.masked_fill(torch.ones(n, n, dtype=torch.bool, device="cuda").triu(1), -torch.inf)
+    sk = sink.double().requires_grad_()
+    full = torch.cat([s, sk.view(H_Q, 1, 1).expand(H_Q, n, 1)], -1)
+    stats = torch.logsumexp(full, -1)
+    o = torch.einsum("hqk,khd->qhd", torch.softmax(full, -1)[..., :n], v.double().repeat_interleave(rep, 1))
+    o.backward(do.double())
+    return o, stats.t(), sk.grad
+
+
+class _Case:
+    def __init__(self, kind, d, dtype):
+        self.kind, self.d, self.dtype = kind, d, dtype
+        self.lens = THD_LENS if kind == "thd" else DENSE_LENS
+        self.b, self.s = len(self.lens), max(self.lens)
+        gap = GAP if kind == "thd" else 0
+        self.starts = [sum(self.lens[:i]) + i * gap for i in range(self.b)]
+        self.rows = self.starts[-1] + self.lens[-1] + gap if kind == "thd" else self.b * self.s
+        if kind == "dense":
+            self.starts = [i * self.s for i in range(self.b)]
+        self.scale = 1 / math.sqrt(d)
+        gen = torch.Generator(device="cuda").manual_seed(11)
+        self.sink = torch.linspace(-1.5, 1.5, H_Q, device="cuda")
+        self.t = {name: torch.full((self.rows, h, d), GARBAGE, dtype=dtype, device="cuda") for name, h in self._ports()}
+        self.stats = torch.zeros(self.rows, H_Q, device="cuda") if kind == "thd" else torch.zeros(self.b, H_Q, self.s, device="cuda")
+        self.dsink = torch.zeros(H_Q, dtype=torch.float64, device="cuda")
+        for i, (lo, n) in enumerate(zip(self.starts, self.lens)):
+            q, do = (torch.randn(n, H_Q, d, generator=gen, device="cuda").to(dtype) for _ in range(2))
+            k, v = (torch.randn(n, H_KV, d, generator=gen, device="cuda").to(dtype) for _ in range(2))
+            o, st, ds = _reference(q, k, v, do, self.sink, self.scale)
+            for name, x in (("q", q), ("k", k), ("v", v), ("o", o.to(dtype)), ("do", do)):
+                self.t[name][lo : lo + n] = x
+            if kind == "thd":
+                self.stats[lo : lo + n] = st.float()
+            else:
+                self.stats[i, :, :n] = st.t().float()
+            self.dsink += ds
+
+    @staticmethod
+    def _ports():
+        return (("q", H_Q), ("k", H_KV), ("v", H_KV), ("o", H_Q), ("do", H_Q))
+
+    def graph(self):
+        g = cudnn.pygraph(io_data_type=_io(self.dtype), intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+        vp, offsets, p = {}, {}, {}
+        b, s, d = self.b, self.s, self.d
+
+        def ragged(t, per_token):
+            if self.kind != "thd":
+                return
+            if per_token not in offsets:
+                ro = torch.tensor([*(x * per_token for x in self.starts), self.rows * per_token], dtype=torch.int64, device="cuda").view(-1, 1, 1, 1)
+                offsets[per_token] = g.tensor_like(ro)
+                vp[offsets[per_token]] = ro
+            t.set_ragged_offset(offsets[per_token])
+
+        for name, h in self._ports():
+            p[name] = g.tensor(dim=[b, h, s, d], stride=[s * h * d, d, h * d, 1], data_type=_io(self.dtype))
+            ragged(p[name], h * d)
+        stride = [s * H_Q, 1, H_Q, 1] if self.kind == "thd" else [H_Q * s, s, 1, 1]
+        p["stats"] = g.tensor(dim=[b, H_Q, s, 1], stride=stride, data_type=cudnn.data_type.FLOAT)
+        ragged(p["stats"], H_Q)
+        p["sink"] = g.tensor(dim=[1, H_Q, 1, 1], stride=[H_Q, 1, 1, 1], data_type=cudnn.data_type.FLOAT)
+        p["dsink"] = g.tensor(dim=[1, H_Q, 1, 1], stride=[H_Q, 1, 1, 1], data_type=cudnn.data_type.FLOAT)
+        kw = dict(use_causal_mask=True, sink_token=p["sink"], dSink_token=p["dsink"], use_deterministic_algorithm=True)
+        if self.kind == "thd":
+            for name in ("seq_len_q", "seq_len_kv"):
+                lens = torch.tensor(self.lens, dtype=torch.int32, device="cuda").view(-1, 1, 1, 1)
+                kw[name] = g.tensor_like(lens)
+                vp[kw[name]] = lens
+            kw.update(use_padding_mask=True, max_total_seq_len_q=self.rows, max_total_seq_len_kv=self.rows)
+        grads = g.sdpa_backward(q=p["q"], k=p["k"], v=p["v"], o=p["o"], dO=p["do"], stats=p["stats"], attn_scale=self.scale, **kw)
+        for name, t, h in zip(("dq", "dk", "dv"), grads, (H_Q, H_KV, H_KV)):
+            t.set_output(True).set_data_type(_io(self.dtype)).set_dim([b, h, s, d]).set_stride([s * h * d, d, h * d, 1])
+            ragged(t, h * d)
+            p[name] = t
+        p["dsink"].set_output(True)
+        g.validate()
+        g.build_operation_graph()
+        g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+        return g, p, vp
+
+    def run(self, g, p, vp):
+        out = {name: torch.full((self.rows, h, self.d), float("nan"), dtype=self.dtype, device="cuda") for name, h in (("dq", H_Q), ("dk", H_KV), ("dv", H_KV))}
+        out["dsink"] = torch.full((1, H_Q, 1, 1), float("nan"), device="cuda")
+        pack = dict(vp)
+        pack.update({p[n]: self.t[n] for n, _ in self._ports()})
+        pack.update({p["stats"]: self.stats, p["sink"]: self.sink.view(1, H_Q, 1, 1)})
+        pack.update({p[n]: t for n, t in out.items()})
+        ws = torch.empty(max(g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda").fill_(255)
+        g.execute(pack, ws)
+        torch.cuda.synchronize()
+        return {"dsink": out["dsink"], **{n: torch.cat([out[n][lo : lo + k] for lo, k in zip(self.starts, self.lens)]) for n in ("dq", "dk", "dv")}}
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("d", [128, 256])
+@pytest.mark.parametrize("kind", ["dense", "thd"])
+def test_frost_dsink_repeats_and_matches_fp64(kind, d):
+    case = _Case(kind, d, torch.bfloat16)
+    g, p, vp = case.graph()
+    plans = []
+    for i in range(len(g.plans)):
+        if not is_python_engine(g.plans[i].engine_id):
+            continue
+        try:
+            g.select_plan(i)
+            g.check_support()
+            g.build_plans()
+        except cudnn.cudnnGraphNotSupportedError:
+            continue
+        plans.append(i)
+    if not plans:
+        pytest.skip(f"no FROST deterministic sink backward plan on SM{_SM} for {kind} D{d}")
+    scale = case.dsink.abs().max().item()
+    for i in plans:
+        name = g.get_plan_name_at_index(i)
+        g.select_plan(i)
+        g.build_plans()
+        first = snapshot(case.run(g, p, vp))
+        err = (first["dsink"].view(H_Q).double() - case.dsink).abs().max().item() / scale
+        assert err < 1e-2, f"SM{_SM} {kind} D{d} {name}: dSink relative error {err:.3g}"
+        assert_bitwise(assert_replays(lambda: case.run(g, p, vp), repeats=4), first, f"SM{_SM} {kind} D{d} {name}")

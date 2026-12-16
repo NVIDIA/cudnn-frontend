@@ -249,8 +249,7 @@ def test_capabilities_match_what_is_implemented():
     assert not c.decode, "prefill bodies: a 128-row q tile per iteration; s_q == 1 is out of scope"
     assert c.layouts == frozenset({"bshd"})
     assert not c.tile_ms and not c.tile_ns, "fixed geometry: no tile axis, the heuristics list {} as the complete record"
-    for deferred in ("sink", "dsink"):
-        assert not getattr(c, deferred), f"{deferred} is deferred to PR-2c (plan Q4): claim it together with its accept test here and the tracker line"
+    assert c.sink and c.dsink and c.dsink_pass, "sink / dSink through the shared dSink pass"
     assert c.deterministic, "dense graphs: replay and batch isolation in test_sdpa_bwd_d256_implementation_determinism.py"
     # Not a deferral the kernel arm could lift alone: a graph padding mask carries seq_len_q AND seq_len_kv (the frontend
     # requires both -- test_padding_mask_graph_always_carries_seq_len_q) and no body threads a per-batch Q length, so the graph
@@ -448,9 +447,9 @@ def test_reject_right_band_widening(monkeypatch):
     assert _decline_reason(monkeypatch, diagonal_band_right_bound=64) is not None
 
 
-def test_reject_sink(monkeypatch):
-    """sink + dSink are deferred (plan Q4): the main kernel is sink-agnostic but the dsink reduction is not wired."""
-    assert _decline_reason(monkeypatch, sink=True) is not None
+def test_accept_sink(monkeypatch):
+    """The main kernel is sink-agnostic; the shared dSink pass adds dSink. Numerics: ``test_sdpa_bi_fwd_det_bwd.py``."""
+    assert _decline_reason(monkeypatch, sink=True) is None
 
 
 def test_thd_reads_ragged_offsets(monkeypatch):
