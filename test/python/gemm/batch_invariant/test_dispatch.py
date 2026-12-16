@@ -169,10 +169,10 @@ def test_batch_invariant_note_distinguishes_the_graph_cache_key():
 
 
 def test_batch_invariant_a_widen_knob_round_trips_and_declines(monkeypatch):
-    """A_WIDEN converts at the engine boundary: every value round-trips through the public vocabulary; an unknown value,
-    another knob type, or A_WIDEN on a graph whose activation is not widened is declined."""
+    """A_WIDEN converts at the engine boundary: every value round-trips through the public vocabulary; an unknown value
+    (public or native), another knob type, or A_WIDEN on a graph whose activation is not widened is declined."""
     from cudnn.gemm.batch_invariant import _schedule
-    from cudnn.gemm.batch_invariant.engine import BatchInvariantGemmEngine
+    from cudnn.gemm.batch_invariant.engine import BatchInvariantGemmEngine, GemmKnobs
 
     engine = BatchInvariantGemmEngine()
     assert engine.knobs_to_public(None) == {} and engine.knobs_from_public({}) is None
@@ -182,6 +182,14 @@ def test_batch_invariant_a_widen_knob_round_trips_and_declines(monkeypatch):
     for bad in ({cudnn.knob_type.A_WIDEN: 3}, {cudnn.knob_type.TILE_M: 128}):
         with pytest.raises(NotImplementedError, match="A_WIDEN"):
             engine.knobs_from_public(bad)
+
+    # a native object bypasses from_public: build_plan declines it before reading the graph, scheduling or compiling
+    def _no_build(graph):
+        raise AssertionError("an unknown native widen mode reached the graph")
+
+    monkeypatch.setattr(engine, "_operation", _no_build)
+    with pytest.raises(NotImplementedError, match="A_WIDEN"):
+        engine.build_plan(None, SimpleNamespace(knobs=GemmKnobs(widen="smem")))
     part = _schedule.PART_TABLE["sm_100"]
     monkeypatch.setattr(_schedule, "_hardware", lambda device: (part, part.sm_count, part.l2_bytes, dict(part.capacity)))
     with pytest.raises(NotImplementedError, match="A_WIDEN"):

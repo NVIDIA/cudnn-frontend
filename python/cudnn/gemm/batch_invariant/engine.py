@@ -305,6 +305,9 @@ class BatchInvariantGemmEngine(BaseEngine):
         if isinstance(knobs, dict):  # a replayed public record, not yet converted
             knobs = self.knobs_from_public(knobs)
         widen = knobs.widen if knobs is not None else None
+        # a native GemmKnobs skips from_public; an unknown mode would launch without any widen and read BF16 storage as TF32
+        if widen is not None and widen not in _WIDENS.values():
+            raise NotImplementedError(f"batch_invariant_gemm: A_WIDEN mode must be one of {sorted(_WIDENS.values())}, got {widen!r}")
         op = self._operation(graph)
         if widen is not None and (isinstance(op, ScaledMatmul) or not _widens(op)):
             raise NotImplementedError("batch_invariant_gemm: A_WIDEN applies to an FP32 weight with a BF16 activation only")
