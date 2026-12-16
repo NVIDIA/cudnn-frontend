@@ -5,7 +5,7 @@
 # Modifications are licensed under Apache-2.0. Pre-existing code retains
 # its MIT terms; see LICENSING.md and THIRD_PARTY_LICENSES.txt.
 
-"""SM100 2-CTA sparse-prefill forward kernel for H=128, D_qk=512/576 and D_v=512.
+"""SM100 2-CTA sparse-prefill forward kernel for H=96/128, D_qk=512/576 and D_v=512.
 
 The implementation uses a 2-SM topology: a ``(2, 1, 1)``
 cluster, a CLC persistent outer loop, a staged 64x256 half-KV ring, and
@@ -91,7 +91,7 @@ def _ldg_indices_256(
 
 
 class SparseAttentionForwardSm100Head128:
-    """Two CTAs share one sparse KV gather across all 128 query heads."""
+    """Two CTAs share one sparse KV gather across up to 128 query heads."""
 
     H_Q = 128
     D_V = 512
@@ -123,7 +123,7 @@ class SparseAttentionForwardSm100Head128:
     ):
         if d_qk not in (512, 576):
             raise ValueError("head128 Prefill requires D_QK=512 or 576")
-        if indexer_topk not in (0, 512, 1024, 2048) or (d_qk == 512 and indexer_topk == 2048):
+        if indexer_topk not in (0, 512, 1024, 2048):
             raise ValueError(f"Unsupported head128 indexer_topk={indexer_topk} for D_QK={d_qk}")
 
         self.d_qk = d_qk
@@ -262,12 +262,15 @@ class SparseAttentionForwardSm100Head128:
         # CTAs issue the group-2 TMA at their respective 64-head coordinate;
         # hardware credits both transfers and any Q tail to CTA0.
         tq = cute.size(q.shape[0])
+        # H96 uses the same 128-head MMA tile. The tensor maps zero-fill
+        # Q and discard O for the last 32 heads of the second CTA.
+        heads = cute.size(q.shape[1])
         q_tma_tiler = (self.QK_K_TILE, self.HALF_H, 2, self.HALF_D // self.QK_K_TILE)
         q_tma = cute.make_tensor(
             q.iterator,
             cute.make_layout(
-                (self.QK_K_TILE, self.H_Q, 2, self.HALF_D // self.QK_K_TILE, tq),
-                stride=(1, self.d_qk, self.HALF_D, self.QK_K_TILE, self.H_Q * self.d_qk),
+                (self.QK_K_TILE, heads, 2, self.HALF_D // self.QK_K_TILE, tq),
+                stride=(1, self.d_qk, self.HALF_D, self.QK_K_TILE, heads * self.d_qk),
             ),
         )
         q_tma_smem_layout = cute.make_composed_layout(
@@ -288,7 +291,7 @@ class SparseAttentionForwardSm100Head128:
 
         tail_q = tail_atom = tail_layout = None
         if const_expr(self.tail_dim):
-            tail_q = cute.make_tensor(q.iterator + self.D_V, cute.make_layout((64, self.H_Q, tq), stride=(1, self.d_qk, self.H_Q * self.d_qk)))
+            tail_q = cute.make_tensor(q.iterator + self.D_V, cute.make_layout((64, heads, tq), stride=(1, self.d_qk, heads * self.d_qk)))
             tail_layout = cute.make_composed_layout(tail_a.inner, 0, cute.make_layout((64, self.HALF_H), stride=(1, 64)))
             tail_atom, tail_q = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.TWO), tail_q, tail_layout, (64, self.HALF_H))
             q_tma_bytes += cute.size_in_bytes(self.element_dtype, tail_layout)
@@ -313,8 +316,8 @@ class SparseAttentionForwardSm100Head128:
         out_tma = cute.make_tensor(
             out.iterator,
             cute.make_layout(
-                (64, self.H_Q, self.D_V // 64, tq, 1),
-                stride=(1, self.D_V, 64, self.H_Q * self.D_V, self.H_Q * self.D_V * tq),
+                (64, heads, self.D_V // 64, tq, 1),
+                stride=(1, self.D_V, 64, heads * self.D_V, heads * self.D_V * tq),
             ),
         )
         tma_atom_o, out_tma = cpasync.make_tiled_tma_atom(
@@ -1142,22 +1145,27 @@ class SparseAttentionForwardSm100Head128:
                 local_softmax_warp = thread_in_wg // Int32(32)
                 if local_softmax_warp < Int32(2):
                     scale_handle = out_scale_producer.acquire_and_advance()
-                    self._finalize_stats(
-                        max_logits,
-                        lse,
-                        lse_indexer,
-                        attn_sink,
-                        query_idx,
-                        head_global_base,
-                        softmax_mi,
-                        softmax_li,
-                        softmax_real_max,
-                        softmax_mi_indexer,
-                        softmax_li_indexer,
-                        sOutScale,
-                        scale_handle,
-                        thread_in_wg,
-                    )
+                    if head_global_base + thread_in_wg < cute.size(max_logits.shape[1]):
+                        self._finalize_stats(
+                            max_logits,
+                            lse,
+                            lse_indexer,
+                            attn_sink,
+                            query_idx,
+                            head_global_base,
+                            softmax_mi,
+                            softmax_li,
+                            softmax_real_max,
+                            softmax_mi_indexer,
+                            softmax_li_indexer,
+                            sOutScale,
+                            scale_handle,
+                            thread_in_wg,
+                        )
+                    else:
+                        # Padded heads still participate in the output pipeline.
+                        sOutScale[thread_in_wg] = Float32(0.0)
+                        scale_handle.commit()
 
             clc_pipeline.consumer_wait(clc_consumer_state)
             work_tile = tile_sched.get_current_work()

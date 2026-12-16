@@ -261,18 +261,13 @@ attention sink participates only in the output denominator, not in any stats.
 - **Variants**
   - SM90: `H in {16, 32, 64, 96, 128}`, `D_qk in {512, 576}`, and
     `indexer_topk in {0, 512, 1024, 2048}`
-  - SM100 H64: `D_qk in {512, 576}`, `indexer_topk in {0, 512, 1024, 2048}`
-  - SM100 H96: as H64. It launches the H64 kernel twice, on heads `[0, 64)`
-    and `[32, 96)` of the same tensors, so it does the work of 128 heads;
-    both launches write identical bytes to heads `[32, 64)`.
-  - SM100 H128: the two-CTA kernel serves `D_qk=576` for all four indexer
-    prefixes and `D_qk=512` for `indexer_topk in {0, 512, 1024}`. With
-    `D_qk=576`, the final 64 channels contribute only to QK. The order of
-    accumulation differs from two separate H64 calls, so results can differ
-    in rounding.
-  - SM100 H128 with `D_qk=512` and `indexer_topk=2048` runs the H64 kernel on
-    the disjoint heads `[0, 64)` and `[64, 128)`. Each half matches a separate
-    H64 call byte for byte.
+  - SM100: `H in {64, 96, 128}`, `D_qk in {512, 576}`, and
+    `indexer_topk in {0, 512, 1024, 2048}`. H64 uses a single CTA per query.
+    H96 and H128 share a two-CTA kernel that gathers KV once per query.
+    H96 reads and writes compact 96-head tensors and matches the first 96
+    heads of an H128 call with the same inputs for those heads. The two-CTA
+    reduction order can round differently from separate H64 calls.
+    For `D_qk=576`, the final 64 channels contribute only to QK.
 - **Indexer prefix constraint** — `indexer_topk <= K`. When `topk_length` is
   present, a meaningful `lse_indexer` additionally requires
   `topk_length >= indexer_topk` for that row. Shorter rows retain the SM100

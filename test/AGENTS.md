@@ -227,7 +227,7 @@ torch 2.14 changed `clamp`'s backward exactly on the limit. State the kernel's c
 
 ### Sanitizer diagnostic controls
 
-For SM100-family H128 sparse prefill, run the D512 and D576 cases of `test_DSA_sparse_attention_forward_executes_all_frozen_instances` under Racecheck. Check that both CTAs complete pipeline initialization before TMEM allocation if the allocator warp reports a barrier hazard.
+For SM100-family H96/H128 sparse prefill, run the D512 and D576 cases of `test_DSA_sparse_attention_forward_executes_all_frozen_instances` under Racecheck. Run `test_DSA_sparse_attention_forward_head128_long_prefix` under Memcheck to catch scalar accesses beyond head 95 that the TMA bounds cannot mask. Check that both CTAs complete pipeline initialization before TMEM allocation if the allocator warp reports a barrier hazard.
 
 For SM100/SM103 D576 backward, run `test_DSA_sparse_attention_backward_sm100_h96_native_boundaries` with `-m "L0 or L1"` under Racecheck. Include the unsplit case to cover index slot reuse during KV loads as well as the split path's prefetch reads.
 

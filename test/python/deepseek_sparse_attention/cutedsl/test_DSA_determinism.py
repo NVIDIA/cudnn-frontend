@@ -12,8 +12,14 @@ from deepseek_sparse_attention.cutedsl.dsa_reference import check_ref_dsa_sparse
 
 pytestmark = [pytest.mark.L0, pytest.mark.gpu_exclusive, pytest.mark.xdist_group(name="gpu_exclusive")]
 ALLOWED_INF = {"max_logits": -torch.inf, "lse": torch.inf, "lse_indexer": torch.inf}
-SHAPES = {"h64-d512-k64": (64, 512, 64), "h64-d576-k64": (64, 576, 64), "h128-d512-k128": (128, 512, 128)}
-FPROP_ONLY_SHAPES = {"h96-d576-k64": (96, 576, 64), "h128-d576-k64": (128, 576, 64)}
+SHAPES = {
+    "h64-d512-k64": (64, 512, 64),
+    "h64-d576-k64": (64, 576, 64),
+    "h96-d512-k64": (96, 512, 64),
+    "h96-d576-k64": (96, 576, 64),
+    "h128-d512-k128": (128, 512, 128),
+}
+FPROP_ONLY_SHAPES = {"h128-d576-k64": (128, 576, 64)}
 
 
 def layout_cases():
@@ -170,14 +176,20 @@ def piece(result, samples, index):
     return selected
 
 
-def check_batch(samples, backward, indexer_topk=0, targets=None):
+def check_batch(samples, backward, indexer_topk=0, targets=None, *, invariant_names=None):
     for target in range(len(samples)) if targets is None else targets:
         # Isolate the target's loss because d_sink is shared across sequences.
         expected = run(pack([samples[target]]), backward, indexer_topk)
+        if invariant_names is not None:
+            expected = {name: expected[name] for name in invariant_names}
         for order in (tuple(range(len(samples))), tuple(reversed(range(len(samples)))), (target, target)):
             selected = [samples[index] for index in order]
             position = order.index(target)
-            actual = run(pack(selected, gradient_target=position if backward else None), backward, indexer_topk)
+            inputs = pack(selected, gradient_target=position if backward else None)
+            actual = run(inputs, backward, indexer_topk)
+            if invariant_names is not None:
+                check_reference(inputs, actual, backward, indexer_topk)
+                actual = {name: actual[name] for name in invariant_names}
             assert_bitwise(piece(actual, selected, position), expected, f"batch {order}, sequence {target}")
 
 
@@ -313,7 +325,10 @@ class TestDSA:
     def test_batch_invariance(self, backward, dtype, heads, dim, topk):
         if backward and dtype == torch.bfloat16 and (heads, dim, topk) == (128, 512, 128):
             pytest.skip("skip until fix: DSA H128 BF16 dKV changes with batch layout (PR #2266)")
-        check_batch(sequences(heads=heads, dim=dim, topk=topk, dtype=dtype), backward)
+        # H96 D576 dKV depends on the batch order. Check every gradient against
+        # the reference for each packing and keep byte comparisons for the invariant results.
+        names = GENERIC_BATCH_INVARIANT_RESULTS if backward and (heads, dim) == (96, 576) else None
+        check_batch(sequences(heads=heads, dim=dim, topk=topk, dtype=dtype), backward, invariant_names=names)
 
     @pytest.mark.parametrize("backward", [False, True], ids=["fprop", "bprop"])
     @pytest.mark.parametrize("selection", ["ragged", "invalid", "empty", "tail65", "prefix512"])
@@ -338,13 +353,16 @@ class TestDSA:
         check_batch(samples, backward, targets=(0,))
 
     @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
-    def test_h128_d576_prefix(self, dtype):
+    @pytest.mark.parametrize(
+        "heads,dim,prefix", [(96, 512, 2048), (96, 576, 512), (128, 512, 2048), (128, 576, 512)], ids=["h96-d512", "h96-d576", "h128-d512", "h128-d576"]
+    )
+    def test_two_cta_prefix(self, dtype, heads, dim, prefix):
         """Exercise indexer LSE across K ring refills and a partial final tile."""
-        samples = sequences((5, 3), heads=128, dim=576, topk=513, dtype=dtype)
+        samples = sequences((5, 3), heads=heads, dim=dim, topk=prefix + 1, dtype=dtype)
         inputs = pack(samples)
-        actual = assert_replays(lambda: run(inputs, False, 512), allowed_inf=ALLOWED_INF)
-        check_reference(inputs, actual, False, 512)
-        check_batch(samples, False, 512)
+        actual = assert_replays(lambda: run(inputs, False, prefix), allowed_inf=ALLOWED_INF)
+        check_reference(inputs, actual, False, prefix)
+        check_batch(samples, False, prefix)
 
     @pytest.mark.parametrize("backward", [False, True], ids=["fprop", "bprop"])
     def test_neighbor_isolation(self, backward):
@@ -356,8 +374,8 @@ class TestDSA:
 
     @pytest.mark.parametrize(
         "backward,heads,dim,name",
-        [(False, 64, 512, "fprop"), (True, 64, 512, "bprop"), (False, 128, 576, "h128-d576-fprop")],
-        ids=["fprop", "bprop", "h128-d576-fprop"],
+        [(False, 64, 512, "fprop"), (True, 64, 512, "bprop"), (False, 96, 512, "h96-d512-fprop"), (False, 128, 576, "h128-d576-fprop")],
+        ids=["fprop", "bprop", "h96-d512-fprop", "h128-d576-fprop"],
     )
     def test_golden(self, backward, heads, dim, name):
         inputs = pack(sequences((3, 2), heads=heads, dim=dim, topk=16))
