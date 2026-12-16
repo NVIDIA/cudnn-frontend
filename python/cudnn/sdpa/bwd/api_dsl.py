@@ -38,6 +38,13 @@ from cudnn.sdpa.fwd import config_sm80 as _fwd_config_sm80
 
 from .kernels.sm120.f16_fused.contract import KERNEL_FILE as _SM120_KERNEL_FILE
 
+
+def _positive_in_fp32(scale: float) -> bool:
+    from cudnn.sdpa.graph_analyzer import attn_scale_positive_in_fp32
+
+    return attn_scale_positive_in_fp32(scale)
+
+
 _SM120_DTYPE_QKV_CODE = {
     torch.bfloat16: DTYPE_BF16,
     torch.float16: DTYPE_FP16,
@@ -498,7 +505,7 @@ class SdpaBwdDslSm120(SdpaBwdDsl):
             bias_is_fp32=self.bias_desc is not None and self.bias_desc.dtype == torch.float32,
             dbias_is_fp32=self.dbias_desc is not None and self.dbias_desc.dtype == torch.float32,
             use_pdl=graph_pdl_default(),
-            signed_scale=self.runtime_scale or self.scale_softmax <= 0,
+            signed_scale=self.runtime_scale or not _positive_in_fp32(self.scale_softmax),
         )
         self._signed_scale = params.signed_scale
         self._k_mod = _load_sm120_kernel_module(params)
@@ -594,7 +601,7 @@ class SdpaBwdDslSm120(SdpaBwdDsl):
         if self._compiled_kernel is None:
             raise RuntimeError("SdpaBwdDslSm120 kernel is not compiled")
         # The positive-scale kernel multiplies after the mask: a scale <= 0 would turn a masked -inf into +inf or NaN.
-        if scale_softmax is not None and scale_softmax <= 0 and not self._signed_scale:
+        if scale_softmax is not None and not self._signed_scale and not _positive_in_fp32(scale_softmax):
             raise ValueError(f"scale_softmax = {scale_softmax}: this plan was compiled for a positive scale_softmax; compile it with the scale it runs")
 
         from cudnn.sdpa.fwd.prepared import facts_of_tensor

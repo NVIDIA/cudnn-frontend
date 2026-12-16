@@ -2812,13 +2812,10 @@ def _prefer_thd_pack_gqa(caps: Capabilities, facts) -> bool:
     )
 
 
-SM100_MASK_FREE_THD_PACK_MAX_S_Q = 512
-
-
-def _sm100_short_mask_free_thd_pack(caps: Capabilities, facts) -> bool:
-    """Nonpaged mask-free THD d128 bf16 GQA prefill on the SM100 half row whose longest sequence is at most
-    SM100_MASK_FREE_THD_PACK_MAX_S_Q tokens: packing leads. Longer sequences keep unpacked first (no measured gain), and a graph the
-    native split serves keeps its own order."""
+def _sm100_mask_free_thd_pack(caps: Capabilities, facts) -> bool:
+    """Nonpaged mask-free THD d128 bf16 GQA prefill on the SM100 half row: packing leads at every length (unpacked loses on short
+    multi-sequence batches and only matches it on long ones), so a declared envelope gets the same order as exact lengths. A
+    graph the native split serves keeps its own order."""
     return (
         _sm100_f16(caps, facts)
         and facts.dtype == cudnn.data_type.BFLOAT16
@@ -2829,7 +2826,6 @@ def _sm100_short_mask_free_thd_pack(caps: Capabilities, facts) -> bool:
         and facts.window_left is None
         and not facts.has_epilogue_gate
         and not _thd_decode_leg(caps, facts)
-        and facts.s_q <= SM100_MASK_FREE_THD_PACK_MAX_S_Q
         and nonpaged_thd_split_choice(caps, facts)[0] <= 1
     )
 
@@ -2891,7 +2887,7 @@ def _pack_gqa_points(caps: Capabilities, facts, tile_m: int, cga: Optional[int] 
         # Other envelope widths, exact D256 included, keep their order (unmeasured as a default).
         packed_shape = _selected_d_shape(caps, facts, SdpaFwdKnobs(pack_gqa=True, split_kv=split_kv, cga=cga))
         measured = (facts.d_qk, facts.d_v) in ((192, 192), (512, 512)) and _rubin_paged_thd_pack(facts, packed_shape, split_kv, cga)
-        prefer = _prefer_thd_pack_gqa(caps, facts) or measured or _sm100_short_mask_free_thd_pack(caps, facts)
+        prefer = _prefer_thd_pack_gqa(caps, facts) or measured or _sm100_mask_free_thd_pack(caps, facts)
         return (True, False) if prefer else (False, True)
     tile_q = _pack_gqa_tile_q(caps, facts, tile_m, cga)
     if caps.sm_lo == 90 and caps.sm_hi == 90:
@@ -5201,6 +5197,12 @@ def _recommend_batch_invariant(kind, facts, offered):
             reachable = _sm100_bi_swap.reachable_chunks(facts)
             persist_leads = not splits[0] and units <= BI_PERSIST_LEAD_UNITS_PER_SM * sms and reachable >= BI_PERSIST_LEAD_MIN_CHUNKS
             modes = [2] + modes if persist_leads else [m for mode in modes for m in ((1, 2) if mode == 1 else (mode,))]
+        # The lookahead pair's walk (2) exists only where the one-chunk split overfills a wave of pairs; it fits the same
+        # partials into one wave. It leads the one-chunk split only where the leading pack takes it: an unpacked walk
+        # stays behind a packed split that already fits one wave.
+        if 1 in modes and spec.name == _sm100_bi_lookahead.NAME and any(_sm100_bi_lookahead.walk_domain(facts, p) for p in packs):
+            walk_first = _sm100_bi_lookahead.walk_domain(facts, packs[0])
+            modes = [m for mode in modes for m in (((2, 1) if walk_first else (1, 2)) if mode == 1 else (mode,))]
         # The SM100 D128 single-Q body leads a query shorter than its tile unpacked when the unpacked grid (one unit per
         # query head) still fits the SMs: packing then only removes CTAs.
         if owner is _sm100_bi and packs == [True, False] and facts.s_q < tile_m and facts.d_qk == facts.d_v == 128:

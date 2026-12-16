@@ -2193,7 +2193,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         return "KV_CHUNK_SPLIT (an absolute KV chunk split) is a placement of the batch-invariant rows; this engine has no such form"
     if knobs is not None and knobs.kv_chunk_split and knobs.split_kv is None:
         # The launch checks below must see the split count lower() launches: the graph's absolute chunk count.
-        for owner in (_sm90_bi_owner, _sm100_bi_owner, _sm100_bi_swap_owner):
+        for owner in (_sm90_bi_owner, _sm100_bi_owner, _sm100_bi_swap_owner, _sm100_bi_lookahead_owner):
             if capabilities.implementation == owner.NAME and owner.split_domain(facts):
                 knobs = replace(knobs, split_kv=owner.chunk_count(facts))
     if knobs is not None and knobs.cluster_reduce and True not in capabilities.cluster_reduces:
@@ -3107,7 +3107,8 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             and (facts.d_qk, facts.d_v) == (256, 256)
             and (
                 facts.has_epilogue_gate
-                or (knobs is not None and knobs.cga not in (None, 2))
+                # The batch-invariant swap-AB decode placement widens FP8 K/V in its converter warps, one CTA per unit.
+                or (knobs is not None and knobs.cga not in (None, 2) and capabilities.implementation != _sm100_bi_swap_owner.NAME)
                 # The batch-invariant lookahead placement takes THD and packed queries over FP8 K/V.
                 or (not capabilities.batch_invariant and (facts.thd or (knobs is not None and knobs.pack_gqa)))
             )
@@ -4106,14 +4107,18 @@ def _sm100_d256_specs():
         key_mask=True,
         # The gather stage (kernels/_load_stage.py) loads pages smaller than one TMA box.
         small_pages=frozenset({1, 2, 4}),
+        # FP8 K/V at D256 widened exactly by the converter warps, with per-tensor descales (descale_v multiplies O before its
+        # rounding); _sm100_bi_swap_owner.mismatch declines the gathered pages and key_mask.
+        mixed_fp8_kv_d_shapes=frozenset({(256, 256)}),
+        kv_descales=frozenset({"tensor"}),
     )
-    # The class's D256 prefill placement: the lookahead pair over dense, THD or paged layouts, fused only;
-    # _sm100_bi_lookahead_owner.mismatch holds the rest.
+    # The class's D256 placement on the lookahead pair over dense, THD or paged layouts: fused, or under dense queries one
+    # absolute chunk per CTA pair (KV_CHUNK_SPLIT); _sm100_bi_lookahead_owner.mismatch holds the rest.
     bi_lookahead = replace(
         lookahead,
         implementation=_sm100_bi_lookahead_owner.NAME,
-        split_kv_supported=False,
-        split_d_shapes=frozenset(),
+        split_kv_supported=True,
+        split_d_shapes=frozenset({(256, 256)}),
         zero_scale=False,  # the class needs a positive scale
         bias=False,  # the class's fold carries neither the bias nor the per-key kv_mask
         kv_mask=False,
@@ -5073,6 +5078,9 @@ def _sm100_d256_mxfp8_spec() -> EngineSpec:
         cgas=frozenset({1}),
         cgas_by_d_shape=(),
         split_cgas_by_d_shape=(),
+        # The d256 kernel does not pass qh_per_kh / seqlen_kv to every scheduler decode, which SCHED_LPT_L2 needs.
+        sched_policies=frozenset({SCHED_NATURAL, SCHED_LPT}),
+        sched_policies_by_d_shape=(),
     )
     return EngineSpec(_D256_MXFP8_SINGLE_Q, capabilities, partial(lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs))
 
