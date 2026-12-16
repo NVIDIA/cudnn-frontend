@@ -958,6 +958,62 @@ Measured on GB300 (SM103), CUDA 13.5, PyTorch 2.15.0a0, CuTe DSL 4.8.0, on `0e21
 rejected). On SM100 the 9 replay and int32 equality cases pass (independent review run, same kernels and tests). On
 Rubin (SM107) the file passes. SM100 dtype rejections are unverified.
 
+### Batch-invariant RMSNorm: zero-centered scale (2026-12-14)
+
+Under the `BATCH_INVARIANT` note, the rmsnorm scale may be `pygraph.add` of the weight and a one-element pass-by-value
+1: a graph constant, or a host FP32 tensor bound at execute. The add's output dtype, FP32, FP16 or BF16, is the
+rounding of `1 + w`. A row's bytes are those of the class without it over the FP32 weight `rd(add.rn(w, 1))`. Tests
+draw the weight near zero, with exponents down to 2^-30 and exact 0 and -1: the FP32 add rounds for the smallest values,
+and the three roundings give different bytes.
+
+**SM100 results** (148 SMs, driver 590.47; on `631709bad` plus this change; cuDNN 9.28.1, CuTe DSL 4.8.1, PyTorch
+2.13.0+cu130, TVM-FFI 0.1.13.post3):
+- L0 of the [batch-invariant RMSNorm suite](../norm/batch_invariant/README.md), goldens compared strictly: 876 cases,
+  89 of them new. 872 passed; 4 skipped where the backend itself rejects the graph without the note, as before.
+- L1: 146 cases, 12 of them new. All passed.
+- The norm graph suites, the import boundaries and the batch-invariant quantizers: 1781 passed. 33 skipped: goldens of
+  other runtimes, two GPUs, SM89, a `--repro` case, 16-bit-only FlashInfer quantizers.
+- GB200 (152 SMs, the same software), before the persistent-grid cap: the 103 zero-centered and staging cases of L0
+  and L1 passed. The 4 goldens were skipped there: they exist for the runtime above only. With the cap, the benchmark
+  sweep's batch-invariance check (a sample of rows run alone against the full batch) passed in all 1467 cells.
+- SM103 and SM107 were not run.
+
+Coverage:
+
+- **Replays and the exact model:** every graph kind once under an FP32-rounded scale (RMSNorm, both residual adds, FP8
+  `div`, NVFP4, MXFP4, MXFP8, NVFP4 over 32 with both layouts and a BF16 copy of Y, 1x128 FP8), plus an FP64
+  reference. Also RMSNorm rounded to BF16 and to FP16 (granules of 8 and of one element), and in FP32 over an FP32
+  weight, FP16 rows and granules of one and two elements; and the residual add of the FP32 sum under `enable_pdl`. L1
+  adds each residual add under each quantization.
+- **Batch invariance:** each of those graphs under reordered, duplicated and truncated rows and changed neighbours.
+  RMSNorm also against training, and RMSNorm and the residual add of the FP32 sum through row-count overrides.
+- **Placements:** staged, row-group (several tokens and heads), one-element-granule and NVFP4 placements at their
+  grids and at grids of 1 and 7.
+- **Graph shapes:** QK-norm query and key heads, packed and heads-major.
+- **The offset:**
+  - a graph constant or a tensor bound at execute, in either operand order, computes the class; a bound 2.0 and a
+    bound FP64 tensor are rejected;
+  - declined: an FP64 sum, an FP16 host offset, a constant 2.0, and an offset added twice.
+- **Routing:** a residual add with a zero-centered scale defers to plan selection under the note. Without the note
+  it keeps the classic validation, whose backend rejection is the same as on `631709bad`.
+- **FlashInfer 0.7.6:**
+  - `gemma_rmsnorm` (2-D, and QK views of 8 and 32 heads of 128 and 256): within 1 BF16 ulp, at least 99.998% of
+    elements equal;
+  - `gemma_fused_add_rmsnorm`: Y within 1 ulp, at least 99.993% equal; the sum is equal.
+  - Measured over H = 512 to 16384 and 1 to 16384 rows, on SM100 and on GB200.
+- **Goldens:** 4 new [goldens](../norm/batch_invariant/goldens/) at H=4096, inference and training, for RMSNorm and
+  the residual add of the FP32 sum. Their inverse RMS and stored sum equal the goldens without the scale; only Y
+  differs. All 54 goldens of this runtime passed strict comparison.
+
+**Persistent grid:** a persistent launch's grid is now capped at the CTAs per SM the driver's occupancy query reports
+for the compiled kernel. Bits are unchanged: every placement and grid test above ran with it. The new L0 cases check
+that the cap equals min(estimate, occupancy), that the grid follows the query down to one CTA per SM, and that the
+estimate stays when no device image is at hand.
+
+**Kernel code:** the 24 configurations of a GB200 sweep sample compile to the same SASS on `631709bad` and with this
+change. Their zero-centered builds add 8 to 32 instructions. Register counts change by at most 5, with no local memory
+and the QK-norm kernels still at 32.
+
 ### Batch-invariant RMSNorm: PDL, the FP32 sum, a copy of Y, both scale layouts, NVFP4 over 32, 1x128 FP8 (2026-12-09)
 
 Under the `BATCH_INVARIANT` note: `pygraph.rmsnorm(..., enable_pdl=True)`; the residual add with its sum kept virtual
