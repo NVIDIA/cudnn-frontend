@@ -5,7 +5,7 @@
 # Adapted from FlashInfer's tests/gdn/test_batch_invariant_gdn.py and test_batch_invariant_gdn_stateless.py (2cc98cb7b792).
 
 """L0 determinism, batch-invariance, cross-placement equivalence, FP64 reference, FlashInfer bitwise parity,
-CUDA-Graph capture, warm-stress, and golden tests for ``cudnn.ops.batch_invariant_gated_delta_net_forward``.
+CUDA-Graph capture, warm-stress, and golden tests for ``cudnn.ops.gated_delta_net_forward``.
 
 Forward-only operator (class ``gdn.bf16.c64``); backward is not supported by this API (``train_states`` exports the
 64-token chunk boundary states consumed by ``cudnn.linear_attention.ops.gated_delta_net`` backward).
@@ -58,8 +58,9 @@ def _pool(HV: int, device, slots: int = 6):
 
 def _bi(pool, slots, x, *, cu=None, prefix=None, **kwargs):
     dev = x[0].device
-    res = cudnn.ops.batch_invariant_gated_delta_net_forward(
+    res = cudnn.ops.gated_delta_net_forward(
         *x,
+        batch_invariant=True,
         initial_state=pool,
         state_indices=_i32(slots, dev) if slots is not None else None,
         cu_seqlens=None if cu is None else _i32(cu, dev),
@@ -150,12 +151,12 @@ def test_replay_and_batch_slot_invariance(gdn_device, heads):
     # Reordered, duplicated, and perturbed-neighbor checks on stateless and pool calls.
     stateless_seqs = [seqs[i][0] for i in range(len(lens))]
     stateless_packed = tuple(torch.cat([s[j][:n] for s, n in zip(stateless_seqs, lens, strict=True)]) for j in range(5))
-    stateless_full = cudnn.ops.batch_invariant_gated_delta_net_forward(*stateless_packed, cu_seqlens=_i32(cu, gdn_device))["output"]
+    stateless_full = cudnn.ops.gated_delta_net_forward(*stateless_packed, batch_invariant=True, cu_seqlens=_i32(cu, gdn_device))["output"]
     for order in ([5, 4, 3, 2, 1, 0], [3], [2, 0, 2], [1, 5, 3]):
         sub_lens = [lens[i] for i in order]
         sub_cu = _offsets(sub_lens)
         sub_packed = tuple(torch.cat([stateless_packed[j][cu[i] : cu[i + 1]] for i in order]) for j in range(5))
-        sub_out = cudnn.ops.batch_invariant_gated_delta_net_forward(*sub_packed, cu_seqlens=_i32(sub_cu, gdn_device))["output"]
+        sub_out = cudnn.ops.gated_delta_net_forward(*sub_packed, batch_invariant=True, cu_seqlens=_i32(sub_cu, gdn_device))["output"]
         for pos, orig_idx in enumerate(order):
             assert_bitwise(
                 {"output": sub_out[sub_cu[pos] : sub_cu[pos + 1]]},
@@ -166,7 +167,7 @@ def test_replay_and_batch_slot_invariance(gdn_device, heads):
     # Perturb neighbor sequence 0 with NaN; sequences 1..5 remain bitwise identical.
     perturbed = list(t.clone() for t in stateless_packed)
     perturbed[2][: lens[0]] = float("nan")
-    pert_out = cudnn.ops.batch_invariant_gated_delta_net_forward(*perturbed, cu_seqlens=_i32(cu, gdn_device))["output"]
+    pert_out = cudnn.ops.gated_delta_net_forward(*perturbed, batch_invariant=True, cu_seqlens=_i32(cu, gdn_device))["output"]
     assert_bitwise({"tail": pert_out[cu[1] :]}, {"tail": stateless_full[cu[1] :]}, "neighbor NaN isolation")
 
     # Live pooled batch insertion, removal, and reordering with open tails + 63->64 commit + default slots vs explicit arange.
@@ -280,8 +281,9 @@ def test_crossing_spans_on_large_grid(gdn_device):
     for i in range(B):
         assert_bitwise({"out0": out0[start * i : start * (i + 1)]}, {"out0": refs[i][:start]}, f"seq {i} pre")
 
-    out1 = cudnn.ops.batch_invariant_gated_delta_net_forward(
+    out1 = cudnn.ops.gated_delta_net_forward(
         *cat(start, start + T),
+        batch_invariant=True,
         initial_state=pool,
         state_indices=_i32(slots, gdn_device),
         cu_seqlens=_i32([T * i for i in range(B + 1)], gdn_device),
@@ -317,25 +319,33 @@ def test_matches_independent_fp64_reference(gdn_device):
     custom_scale = 0.23
 
     mha_full = s0_mha[None].clone()
-    out_mha_full = cudnn.ops.batch_invariant_gated_delta_net_forward(qm, km, vm, gm, bm, initial_state=mha_full, scale=custom_scale)["output"]
+    out_mha_full = cudnn.ops.gated_delta_net_forward(qm, km, vm, gm, bm, batch_invariant=True, initial_state=mha_full, scale=custom_scale)["output"]
     ref_mha_out, ref_mha_state = fp64_gdn_reference((qm, km, vm, gm, bm), [72], s0=s0_mha[None].clone(), scale=custom_scale)
     assert ((out_mha_full.double() - ref_mha_out).norm() / ref_mha_out.norm()).item() < 1e-2
     assert ((mha_full.double() - ref_mha_state).norm() / ref_mha_state.norm()).item() < 1e-2
 
     mha_split = s0_mha[None].clone()
-    p0 = cudnn.ops.batch_invariant_gated_delta_net_forward(
-        qm[:60], km[:60], vm[:60], gm[:60], bm[:60], initial_state=mha_split, scale=custom_scale, prefix_lens=_i32([0], gdn_device)
+    p0 = cudnn.ops.gated_delta_net_forward(
+        qm[:60], km[:60], vm[:60], gm[:60], bm[:60], batch_invariant=True, initial_state=mha_split, scale=custom_scale, prefix_lens=_i32([0], gdn_device)
     )["output"]
     # 60..70 crosses the 64-token boundary with 4-byte-offset g and beta
-    p1 = cudnn.ops.batch_invariant_gated_delta_net_forward(
-        qm[60:70], km[60:70], vm[60:70], gm[60:70], bm[60:70], initial_state=mha_split, scale=custom_scale, prefix_lens=_i32([60], gdn_device)
+    p1 = cudnn.ops.gated_delta_net_forward(
+        qm[60:70],
+        km[60:70],
+        vm[60:70],
+        gm[60:70],
+        bm[60:70],
+        batch_invariant=True,
+        initial_state=mha_split,
+        scale=custom_scale,
+        prefix_lens=_i32([60], gdn_device),
     )["output"]
-    p2 = cudnn.ops.batch_invariant_gated_delta_net_forward(qm[70:71], km[70:71], vm[70:71], gm[70:71], bm[70:71], initial_state=mha_split, scale=custom_scale)[
-        "output"
-    ]
-    p3 = cudnn.ops.batch_invariant_gated_delta_net_forward(qm[71:72], km[71:72], vm[71:72], gm[71:72], bm[71:72], initial_state=mha_split, scale=custom_scale)[
-        "output"
-    ]
+    p2 = cudnn.ops.gated_delta_net_forward(
+        qm[70:71], km[70:71], vm[70:71], gm[70:71], bm[70:71], batch_invariant=True, initial_state=mha_split, scale=custom_scale
+    )["output"]
+    p3 = cudnn.ops.gated_delta_net_forward(
+        qm[71:72], km[71:72], vm[71:72], gm[71:72], bm[71:72], batch_invariant=True, initial_state=mha_split, scale=custom_scale
+    )["output"]
     assert_bitwise(
         {"output": torch.cat([p0, p1, p2, p3]), "state": mha_split},
         {"output": out_mha_full, "state": mha_full},
@@ -402,7 +412,7 @@ def test_matches_flashinfer_batch_invariant_bitwise(gdn_device):
         batch_invariant=True,
         train_states=ts_fi,
     )
-    st_cu = cudnn.ops.batch_invariant_gated_delta_net_forward(*packed, cu_seqlens=_i32(cu, gdn_device), train_states=ts_cu)["output"]
+    st_cu = cudnn.ops.gated_delta_net_forward(*packed, batch_invariant=True, cu_seqlens=_i32(cu, gdn_device), train_states=ts_cu)["output"]
     assert_bitwise({"output": st_cu, "train_states": ts_cu}, {"output": st_fi, "train_states": ts_fi}, "stateless + train_states parity")
 
 
@@ -416,9 +426,11 @@ def test_stateless_and_train_states_series(gdn_device):
     states = torch.full((training_state_slots(lens) + 1, HV, D, D), 7.0, device=gdn_device)
     prealloc_out = torch.empty_like(x[2])
     v0 = prealloc_out._version
-    out_with = cudnn.ops.batch_invariant_gated_delta_net_forward(*x, cu_seqlens=_i32(offs, gdn_device), train_states=states, output=prealloc_out)["output"]
+    out_with = cudnn.ops.gated_delta_net_forward(*x, batch_invariant=True, cu_seqlens=_i32(offs, gdn_device), train_states=states, output=prealloc_out)[
+        "output"
+    ]
     assert out_with is prealloc_out and prealloc_out._version == v0 + 1
-    out_plain = cudnn.ops.batch_invariant_gated_delta_net_forward(*x, cu_seqlens=_i32(offs, gdn_device))["output"]
+    out_plain = cudnn.ops.gated_delta_net_forward(*x, batch_invariant=True, cu_seqlens=_i32(offs, gdn_device))["output"]
     assert_bitwise({"output": out_with}, {"output": out_plain}, "train_states leaves output unchanged")
     assert bool((states[-1] == 7.0).all())
 
@@ -441,7 +453,7 @@ def test_stateless_and_train_states_series(gdn_device):
         sub_offs = _offsets(sub_lens)
         sub_packed = tuple(torch.cat([x[j][offs[i] : offs[i + 1]] for i in order]) for j in range(5))
         sub_states = torch.empty(training_state_slots(sub_lens), HV, D, D, device=gdn_device)
-        sub_out = cudnn.ops.batch_invariant_gated_delta_net_forward(*sub_packed, cu_seqlens=_i32(sub_offs, gdn_device), train_states=sub_states)["output"]
+        sub_out = cudnn.ops.gated_delta_net_forward(*sub_packed, batch_invariant=True, cu_seqlens=_i32(sub_offs, gdn_device), train_states=sub_states)["output"]
         sub_rows = training_state_rows(sub_lens)
         for pos, orig_idx in enumerate(order):
             assert_bitwise(
@@ -491,8 +503,9 @@ def test_cuda_graph_capture_allocates_nothing_and_never_synchronizes(gdn_device,
                 prefix.fill_(T * step_idx)
 
         def run_step():
-            cudnn.ops.batch_invariant_gated_delta_net_forward(
+            cudnn.ops.gated_delta_net_forward(
                 *bufs,
+                batch_invariant=True,
                 initial_state=pool,
                 state_indices=slots,
                 cu_seqlens=cu,
@@ -563,7 +576,7 @@ def test_cuda_graph_capture_allocates_nothing_and_never_synchronizes(gdn_device,
         pool = s0[None].clone()
         tok1 = _cut(x, 0, 1)
         out1 = torch.empty_like(tok1[2])
-        cudnn.ops.batch_invariant_gated_delta_net_forward(*tok1, initial_state=pool, output=out1)
+        cudnn.ops.gated_delta_net_forward(*tok1, batch_invariant=True, initial_state=pool, output=out1)
         torch.cuda.synchronize(gdn_device)
 
         # Warm decode with omitted state_indices allocates 0 bytes and never syncs
@@ -571,7 +584,7 @@ def test_cuda_graph_capture_allocates_nothing_and_never_synchronizes(gdn_device,
         prev_sync = torch.cuda.get_sync_debug_mode()
         torch.cuda.set_sync_debug_mode("error")
         try:
-            cudnn.ops.batch_invariant_gated_delta_net_forward(*tok1, initial_state=pool, output=out1)
+            cudnn.ops.gated_delta_net_forward(*tok1, batch_invariant=True, initial_state=pool, output=out1)
         finally:
             torch.cuda.set_sync_debug_mode(prev_sync)
         assert torch.cuda.memory_stats(gdn_device)["allocation.all.allocated"] == alloc0
@@ -592,7 +605,7 @@ def test_cuda_graph_capture_allocates_nothing_and_never_synchronizes(gdn_device,
                 prev_sync = torch.cuda.get_sync_debug_mode()
                 torch.cuda.set_sync_debug_mode("error")
                 try:
-                    cudnn.ops.batch_invariant_gated_delta_net_forward(*tok2, initial_state=pool, output=out2)
+                    cudnn.ops.gated_delta_net_forward(*tok2, batch_invariant=True, initial_state=pool, output=out2)
                 finally:
                     torch.cuda.set_sync_debug_mode(prev_sync)
                 assert torch.cuda.memory_stats(gdn_device)["allocation.all.allocated"] == alloc_cap
@@ -617,14 +630,16 @@ def test_cuda_graph_capture_allocates_nothing_and_never_synchronizes(gdn_device,
     bufs = tuple(torch.cat([x[j][:T] for x, _ in seqs]).contiguous() for j in range(5))
     out = torch.empty((B * T, HV, D), dtype=torch.bfloat16, device=gdn_device)
 
-    cudnn.ops.batch_invariant_gated_delta_net_forward(*bufs, initial_state=pool, state_indices=slots, cu_seqlens=cu_i64, prefix_lens=pre_i64, output=out)
+    cudnn.ops.gated_delta_net_forward(*bufs, batch_invariant=True, initial_state=pool, state_indices=slots, cu_seqlens=cu_i64, prefix_lens=pre_i64, output=out)
     torch.cuda.synchronize(gdn_device)
 
     alloc0 = torch.cuda.memory_stats(gdn_device)["allocation.all.allocated"]
     prev_sync = torch.cuda.get_sync_debug_mode()
     torch.cuda.set_sync_debug_mode("error")
     try:
-        cudnn.ops.batch_invariant_gated_delta_net_forward(*bufs, initial_state=pool, state_indices=slots, cu_seqlens=cu_i64, prefix_lens=pre_i64, output=out)
+        cudnn.ops.gated_delta_net_forward(
+            *bufs, batch_invariant=True, initial_state=pool, state_indices=slots, cu_seqlens=cu_i64, prefix_lens=pre_i64, output=out
+        )
     finally:
         torch.cuda.set_sync_debug_mode(prev_sync)
     assert torch.cuda.memory_stats(gdn_device)["allocation.all.allocated"] == alloc0
@@ -641,8 +656,8 @@ def test_cuda_graph_capture_allocates_nothing_and_never_synchronizes(gdn_device,
             prev_sync = torch.cuda.get_sync_debug_mode()
             torch.cuda.set_sync_debug_mode("error")
             try:
-                cudnn.ops.batch_invariant_gated_delta_net_forward(
-                    *bufs, initial_state=pool, state_indices=slots, cu_seqlens=cu_i64, prefix_lens=pre_i64, output=out
+                cudnn.ops.gated_delta_net_forward(
+                    *bufs, batch_invariant=True, initial_state=pool, state_indices=slots, cu_seqlens=cu_i64, prefix_lens=pre_i64, output=out
                 )
             finally:
                 torch.cuda.set_sync_debug_mode(prev_sync)
@@ -911,7 +926,7 @@ def test_golden(gdn_device, mode):
 
         def run():
             ts = torch.zeros(training_state_slots([65, L - 65]), HV, D, D, device=gdn_device, dtype=torch.float32)
-            res = cudnn.ops.batch_invariant_gated_delta_net_forward(q, k, v, g, beta, cu_seqlens=cu, train_states=ts)
+            res = cudnn.ops.gated_delta_net_forward(q, k, v, g, beta, batch_invariant=True, cu_seqlens=cu, train_states=ts)
             return {"output": res["output"], "train_states": ts}
 
         outputs = assert_replays(run, repeats=4)

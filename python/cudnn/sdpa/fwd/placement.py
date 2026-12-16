@@ -1264,6 +1264,8 @@ def place(spec, facts, knobs=None) -> str:
 
     from .kernels.sm120.d512_f16_paired.contract import NAME as SM120_D512_PAIRED, LEGACY_ROW as SM120_LEGACY_ROW
 
+    if _runtime_scale_behind_backend(spec, facts):
+        return TRAIL
     if _sm107_divisor_lead(spec, facts):
         return LEAD
     from .kernels.sm90.f16_three_wg import contract as sm90_three_wg
@@ -2482,6 +2484,15 @@ def _sm100_paged_mha_prefill(facts) -> bool:
 _SM100_PAGED_D192X128_CLASSES = frozenset(
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (192, 128), "prefill", "paged", "causal_br", False, "gqa", on_tile) for on_tile in (False, True)
 )
+
+
+def _runtime_scale_behind_backend(spec, facts) -> bool:
+    """A runtime attn_scale on the SM100 half D128 multi-Q and D256 lookahead rows: within 1.05x of the backend on
+    TransformerEngine's THD graphs on cc 10.0 only, so the backend leads on cc 10.3."""
+    from .kernels.sm100.d128_f16_multi_q.contract import NAME as SMALL_HALF_MULTI_Q
+    from .kernels.sm100.d256_f16_contract import LOOKAHEAD
+
+    return facts.dynamic_scale and facts.device_cc == (10, 3) and spec.capabilities.implementation in (SMALL_HALF_MULTI_Q, LOOKAHEAD)
 
 
 def _sm100_paged_d192x128_behind_fast_backend(facts) -> bool:
