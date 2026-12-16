@@ -131,5 +131,7 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/norm/batch_invar
   the residual add (three over the FP32 sum), four with a copy of Y and both scale layouts (blocks of 32 with the add,
   the FP32 sum, rows of 10 blocks, and 65536 elements over clusters), and five of the 1x128 FP8 recipe (with the add,
   over the FP32 sum with a copy of Y, two rows per warp, a block per warp, clusters).
+- [Lean model](test_bi_rmsnorm_lean.py) keeps the generated classes and placements in `lean/BIRmsNorm/Cases.lean`
+  current; with `lake` installed it builds the model and checks its axioms.
 
 The [goldens](goldens/) are grouped by the test runtime hash. Each JSON file records its GPU and software versions.

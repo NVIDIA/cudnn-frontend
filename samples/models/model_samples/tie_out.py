@@ -482,6 +482,8 @@ class BlockStats:
             )
         share = self.off_by_one / max(self.elements, 1)
         state = "" if self.state_equal else "; STATE DIFFERS"
+        if self.band == "bitwise":  # a band of bytes: how many of the compared outputs' bytes are not the reference's
+            return f"{self.total_bytes:,} bytes, {self.total_bytes - self.equal_bytes:,} of them not the reference's{state}{loud}"
         return f"largest distance {self.worst_units:.2f} bf16 units; {share:.1%} of elements differ by one unit{state}{loud}"
 
 
@@ -670,11 +672,17 @@ class BlockTap:
                 and stats.null_equal
             )
             return
+        if stats.band == "bitwise" and len(out) != len(ref):  # one side handed the comparison fewer tensors: none may go unjudged
+            stats.ok = False
         for o, r in zip(out, ref):
             if o.is_floating_point():
                 stats.finite = stats.finite and bool(torch.isfinite(o).all())
             if stats.band == "bitwise" or o.dtype != torch.bfloat16:
                 stats.ok = stats.ok and bytes_equal(o, r)
+                if stats.band == "bitwise":  # counted for the line: the bytes of this output, and those that are the reference's
+                    alike = o.shape == r.shape and o.dtype == r.dtype
+                    stats.total_bytes += o.numel() * o.element_size()
+                    stats.equal_bytes += int((o.contiguous().view(torch.uint8) == r.contiguous().view(torch.uint8)).sum()) if alike else 0
                 continue
             units = bf16_units(o, r)
             stats.elements += units.numel()
@@ -1225,22 +1233,29 @@ def run_checks(
 
     tap = BlockTap(session.plan, reference.plan, cost)
     prompt_tap = BlockTap(session.prefill_plan, reference.prefill_plan, cost) if drafted else None
+    # a drafter's passes run in front of the steps they belong to, and their blocks are judged with those steps: against the
+    # drafter's own plan on the reference stack (the reference session has no drafter).  A plan of chains alone is not tapped
+    draft_tap = None
+    if session.drafter is not None and session.draft_plan.provider_parts():
+        draft_tap = BlockTap(session.draft_plan, session.draft_reference_plan(), cost)
     session.reset(fresh=True)
     try:
         for t in range(fed):  # the prompt's decode steps, on the decode plan: the first of them under its block check
             session.tap = prompt_tap if t < judged_prompt else None
+            session.draft_tap = draft_tap if t < judged_prompt else None
             prompt_tap.step = t
             session._feed(prompt[:, t].contiguous())
         own = None  # of a replayed run: the ids the step in front chose, as this pass computed them
         for t in range(last):  # every step again, from Python; the blocks judged at the first ``steps``, or at the judged positions alone
             session.tap = tap if (t < steps if judged_at is None else t in judged_at) else None
+            session.draft_tap = draft_tap if session.tap is not None else None
             tap.step = t
             # a step of a replayed run behind its prompt is launched again as the loop launched it: on the ids the step in front
             # of it chose.  A replayed step that was fed anything else -- an ids buffer that did not hold them -- differs from here on
             feeds = own if replays and own is not None and t >= prompt_tokens else inputs[t]
             own = session._advance(feeds, accepted[t])
     finally:
-        session.tap = None
+        session.tap = session.draft_tap = None
     compared = [(session.record.logits, logits), (session.record.outputs, ids)]
     if replays:  # ... and the ids every step was fed, with the logits and the ids it chose
         compared.append((session.record.inputs, inputs))
@@ -1315,6 +1330,8 @@ def run_checks(
         some = f", the first {judged_prompt} of them judged" if judged_prompt < fed else ""
         lines[0] = lines[0][:-1] + f"; behind a prompt of {fed} decode steps{some})"
         taps = [("the prompt's decode steps: ", prompt_tap), ("the verify steps: ", tap)]
+    if draft_tap is not None:  # the blocks of the passes a provider serves, over the passes of every judged step
+        taps.append(("the drafter's passes: ", draft_tap))
     what = "ids and logits" if proposals is None else "ids, logits and the drafter's proposals"
     tail_ok = True
     if replays:  # the record came out of replays: the line says what it holds, and the step's own tail stands under it
@@ -1582,7 +1599,7 @@ class _Shadow:
 
     def __init__(self, session: Session):
         self.drafter, self.weights, self.call, self.passes = session.drafter, session.draft_weights, session._draft_call, session.draft_tokens
-        self.cache = session.drafter.state(session.sequences, session.capacity, session.device)
+        self.cache = session.draft_cache()  # in the layout of the session's: the blocks of its plans are handed either
         self.tokens: List[torch.Tensor] = []  # the kept token of every position, [sequences] each
         self.rows: List[torch.Tensor] = []  # the model's final-norm row of every kept position, [sequences, hidden] each
         self.done = 0  # the positions whose pass has run
@@ -1613,8 +1630,9 @@ class _Shadow:
         """After the passes of a step on both sides: the session's cache up to the last kept position against this one's, and
         the proposals the session's own run recorded for the step against this one's."""
         mine, theirs = session.state.draft, self.cache
-        upto = self.done  # positions 0 .. Q - 1: what the first pass of the step and the prompt's passes wrote from the model's rows
-        self.cache_steps += int(bytes_equal((mine.k[:, :, :upto], mine.v[:, :, :upto]), (theirs.k[:, :, :upto], theirs.v[:, :, :upto])))
+        upto, bf16 = self.done, torch.bfloat16  # positions 0 .. Q - 1: what the first pass of the step and the prompt's passes wrote from the model's rows
+        held = [(cache.keys(upto, bf16), cache.values(upto, bf16)) for cache in (mine, theirs)]  # through the accessors: either layout
+        self.cache_steps += int(bytes_equal(*held))
         self.proposal_steps += int(torch.equal(recorded, proposals))
 
 
