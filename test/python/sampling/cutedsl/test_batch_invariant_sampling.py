@@ -1002,9 +1002,12 @@ def test_temperature_forms(sampling_device):
     assert same(softmax_batch_invariant(x, 0.5), R.lse_reference(x, 0.5)["probs"])
     with pytest.raises(ValueError):
         softmax_batch_invariant(x, 0.0)
+    xs = x[:, ::2]  # rows with a stride along the vocabulary: copied before the launch
     for T in (1e100, 1e-50, 1e-40):
+        allocations = torch.cuda.memory_stats()["allocation.all.allocated"]
         with pytest.raises(ValueError, match="FP32"):
-            softmax(x, T)
+            softmax(xs, T)
+        assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocations  # refused before any copy
     with pytest.raises(ValueError):
         softmax_batch_invariant(x, torch.ones(5, device="cuda"))
     with pytest.raises(ValueError):
@@ -1015,7 +1018,7 @@ def test_temperature_forms(sampling_device):
 def test_shared_dataflow_of_the_entries(sampling_device, monkeypatch):
     """R4 by construction: ``log_probs`` is the gathered log-softmax row of the class, its ``lse`` is the class's
     log-sum-exp, and an id outside the vocabulary gives NaN. Up to ``MAX_IDS_PER_ROW`` ids per row (one compiled kernel
-    per multiple of 32 ids); more are refused before the kernel module is imported."""
+    per multiple of 32 ids); more are refused before any allocation and before the kernel module is imported."""
     x = logits(16, 8192, torch.bfloat16)
     ids = ids_for(x)
     temps = uniform(16, 0.3, 1.3, seed=17)
@@ -1049,10 +1052,13 @@ def test_shared_dataflow_of_the_entries(sampling_device, monkeypatch):
     assert same(log_probs(x, ids40.to(torch.int32), temps), lp40)
     ids_max = randint(8192, (16, sapi.MAX_IDS_PER_ROW), seed=19)
     assert same(log_probs(x, ids_max, temps), lp_row[ar[:, None], ids_max])
+    ids_over = randint(8192, (16, sapi.MAX_IDS_PER_ROW + 1), seed=20)
     with monkeypatch.context() as patch:
         patch.setitem(sys.modules, "cudnn.sampling.batch_invariant.kernel", None)  # an import of the kernel now fails
+        allocations = torch.cuda.memory_stats()["allocation.all.allocated"]
         with pytest.raises(BatchInvariantUnsupportedError, match="ids per row"):
-            log_probs(x, randint(8192, (16, sapi.MAX_IDS_PER_ROW + 1), seed=20), temps)
+            log_probs(x, ids_over, temps, return_lse=True)
+        assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocations  # refused before any allocation
     assert same(log_probs(x, ids[:, None], temps), lp[:, None])
     # softmax in fp32 is the fp32 input's class: the probabilities before the output conversion
     p32 = softmax(x, temps, out_dtype=torch.float32)

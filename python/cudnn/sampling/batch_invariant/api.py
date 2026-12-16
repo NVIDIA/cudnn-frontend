@@ -232,6 +232,29 @@ def lse_row(
     if config.vec_elems > max_vec_elems(N, elem_bytes):
         raise ValueError("config vector width exceeds the row alignment")
     check_launch_grid(config, M, N)  # before any copy or allocation
+    K = 1
+    if mode.logp:  # the token ids' checks, before any copy or allocation
+        if token_ids is None:
+            raise ValueError("token_ids are required for the log-probability output")
+        if token_ids.dtype not in (torch.int32, torch.int64):
+            raise unsupported(CLASS, f"token_ids of dtype {token_ids.dtype}", "int32 or int64 ids")
+        lead_t = tuple(lead)
+        if tuple(token_ids.shape) == lead_t:
+            multi = False
+        elif token_ids.dim() == len(lead_t) + 1 and tuple(token_ids.shape[:-1]) == lead_t and token_ids.shape[-1] > 0:
+            multi, K = True, int(token_ids.shape[-1])
+        else:
+            raise ValueError(
+                f"token_ids must have one id per row (shape {lead_t}) or K >= 1 ids per row (shape {lead_t + ('K',)}); " f"got {tuple(token_ids.shape)}"
+            )
+        if K > MAX_IDS_PER_ROW:
+            raise unsupported(
+                CLASS,
+                f"{K} token ids per row",
+                f"{MAX_IDS_PER_ROW} ids per row (one compiled kernel per multiple of 32 ids); split a longer list across calls: "
+                "an id's log-probability does not depend on the other ids",
+            )
+    temp_t, c = _temperature(temperature, M, tuple(lead), logits.device)  # a refused scalar: before any copy too
     logits = logits.resolve_neg()  # a negative view by its logical values (itself when the bit is clear)
     try:
         x2 = _rows(logits, N, "logits")
@@ -239,7 +262,6 @@ def lse_row(
         # not viewable as rows with a unit stride along the vocabulary (a strided column view, a non-contiguous
         # leading layout): copied first, a placement
         x2 = logits.reshape(-1, N).contiguous()
-    temp_t, c = _temperature(temperature, M, tuple(lead), logits.device)
     x2 = _aligned_rows(x2, config.vec_elems * elem_bytes)
     dev = logits.device
     res: Dict[str, torch.Tensor] = {}
@@ -261,28 +283,7 @@ def lse_row(
     elif lse_out is not None:
         raise ValueError("lse_out needs return_lse=True")
     logp_t = tok = None
-    K = 1
     if mode.logp:
-        if token_ids is None:
-            raise ValueError("token_ids are required for the log-probability output")
-        if token_ids.dtype not in (torch.int32, torch.int64):
-            raise unsupported(CLASS, f"token_ids of dtype {token_ids.dtype}", "int32 or int64 ids")
-        lead_t = tuple(lead)
-        if tuple(token_ids.shape) == lead_t:
-            multi = False
-        elif token_ids.dim() == len(lead_t) + 1 and tuple(token_ids.shape[:-1]) == lead_t and token_ids.shape[-1] > 0:
-            multi, K = True, int(token_ids.shape[-1])
-        else:
-            raise ValueError(
-                f"token_ids must have one id per row (shape {lead_t}) or K >= 1 ids per row (shape {lead_t + ('K',)}); " f"got {tuple(token_ids.shape)}"
-            )
-        if K > MAX_IDS_PER_ROW:
-            raise unsupported(
-                CLASS,
-                f"{K} token ids per row",
-                f"{MAX_IDS_PER_ROW} ids per row (one compiled kernel per multiple of 32 ids); split a longer list across calls: "
-                "an id's log-probability does not depend on the other ids",
-            )
         tok = token_ids.resolve_neg().to(device=dev, dtype=torch.int64).reshape(M, K).contiguous()
         pb = out_buffer(
             logp_out,
