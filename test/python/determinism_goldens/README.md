@@ -1700,6 +1700,75 @@ reproduced on both devices. Fourteen small quantized forward cases per GPU
 also passed strict [golden comparison](../gemm/batch_invariant/goldens/). SM103 hardware execution
 remains unverified.
 
+### TF32 batch-invariant matmul with a PDL workspace reduction (2026-12-16)
+
+On B200 and DRIVE P2021 (both SM100), the selection below collected and passed
+**35 tests per GPU**. With PDL disabled, **5 tests per GPU** passed. Neither
+run had failures or skips. The source was `1874d4ab4241` plus the workspace
+reduction changes, with cuDNN 9.26.0, CuTe DSL 4.8.1 and PyTorch 2.15.0+cu132.
+This initial run did not cover SM103 or SM107. The SM103 results are recorded below.
+
+The N=520, K=8704 case covers 16 chunks and a partial final output block.
+Replays, sub-batches, reordered and repeated rows matched byte for byte.
+FP32 outputs agreed with an FP64 reference on TF32-rounded inputs to
+`atol=rtol=1e-4`. The FP32 addition order is unchanged. No golden hashes changed.
+The PDL tests force a separate cast, GEMM and workspace reduction, check the
+launch attributes and PTX, and compare output bytes with an early writer and
+a dependent reader in eager execution and cross-stream CUDA graph replay.
+The TF32 pipeline stress test had zero mismatches in 3,000 warm and 3,000
+poisoned launches per GPU. The unsafe control reproduced on both GPUs.
+
+Run from `test/python` on each SM100 GPU.
+
+```sh
+export CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens"
+tests="gemm/batch_invariant/test_matmul_pdl.py gemm/batch_invariant/test_matmul_determinism.py gemm/batch_invariant/test_dispatch.py gemm/batch_invariant/test_quantized_matmul.py"
+filter="tf32 or cluster_fold or dispatch or matmul_pdl or quantized_cluster_split or split-router"
+python -m pytest -q -m L0 --collect-only $tests -k "$filter"
+python -m pytest -q -rs -m L0 $tests -k "$filter"
+CUDNN_FRONTEND_DISABLE_PDL=1 python -m pytest -q -rs gemm/batch_invariant/test_matmul_pdl.py
+```
+
+On H100 NVL (SM90) with the same runtime, **4 tests passed** with no failures
+or skips for BF16 and FP8 users of the shared reduction.
+
+```sh
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -q -rs -m L0 \
+    gemm/batch_invariant/test_matmul_determinism.py gemm/batch_invariant/test_quantized_matmul.py \
+    -k 'four-chunks-bias or split-router'
+```
+
+### TF32 batch-invariant router decode on SM103 (2026-12-16)
+
+The same L0 selection as the workspace reduction above passed **43 tests**
+on B300 (SM103, 148 SMs) with cuDNN 9.26.0, CuTe DSL 4.8.1 and PyTorch
+2.15.0+cu132. With PDL disabled, all **7 tests** in `test_matmul_pdl.py`
+passed. On DRIVE P2021 (SM100), the L0 selection passed **35 tests** and
+skipped the **8** SM103-specific cases. No golden hashes changed.
+
+The router tests use N=512 and K=4352, 4608, 8704 and 9216. They compare
+padded BF16 rows against explicitly widened FP32 inputs, including the last
+row alone, the transitions between placements and the 512/513 boundary.
+A cancellation case distinguishes increasing chunk order from pairwise
+summation. PTX and cross-stream CUDA graph tests cover both fused placements
+and the separate cast with an ordered workspace reduction.
+
+| Operand buffer | Producer | Consumer and reuse |
+| --- | --- | --- |
+| Resident A in shared memory | Epilogue and converter warps | The MMA warp waits at the named barrier after the shared-memory proxy fence. Each block owns one tile and the A stages never wrap. |
+| BF16 A in shared memory | A TMA warp | Converter warps complete the dependent TMEM store before releasing the stage to TMA. |
+| FP32 A in TMEM | Converter warps | Each store completes before the ready signal. The MMA releases the slot after reading it. Both sides fence after acquiring a slot. |
+
+For the TMEM path, disassembly covered the four N tile widths (32, 64, 128
+and 192) with PDL on and off. All 16 or 32 words loaded by four or eight
+`LDS.128` instructions fed the `STTM` stores. The last store and its
+`FENCE.VIEW.ASYNC.T` preceded the first `SYNCS.ARRIVE`. The K=8704 refill
+tests ran 128 blocks at M=128 and 148 blocks at M=512 on 148 SMs. Each
+matched an independent reference in 3,000 warm and 3,000 poisoned launches.
+The unsafe control failed 200 out of 200 launches at three blocks per SM.
+These counts cover the tested grids and do not establish a rate at higher
+occupancy.
+
 ### FP32-weight (TF32) batch-invariant matmul (2026-12-10 PT)
 
 A new class of the dense kernel: an FP32 weight read as TF32 by `tcgen05.mma kind::tf32`
