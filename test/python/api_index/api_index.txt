@@ -39,6 +39,7 @@ cudnn.FlexAttentionFwd
 cudnn.Fp8ProjectionDecode
 cudnn.GatedAttentionBlockBwd
 cudnn.GatedAttentionBlockFwd
+cudnn.GatedNormQuantPrefill
 cudnn.GdnDecodeFused
 cudnn.GdnVerifyFused
 cudnn.GdpBlockFused

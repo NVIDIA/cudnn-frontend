@@ -83,6 +83,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import census, observe, tie_out
+from .loop import PROMPT_PASS
 from .timing import now, step_facts
 
 SCHEMA = "model-sample-performance/6"
@@ -331,7 +332,7 @@ class Request:
         return (self.t_first - self.t_request) * 1e3
 
     def ids_digest(self) -> str:
-        return hashlib.sha256(b"".join(int(token).to_bytes(4, "little") for read in self.ids for token in read)).hexdigest()
+        return hashlib.sha256(id_bytes(token for read in self.ids for token in read)).hexdigest()
 
 
 def nearest_rank(samples: Sequence[float], percent: float) -> float:
@@ -588,6 +589,15 @@ def _packed(label: str, parts: Sequence[str], column: int = 22, joint: str = " |
     return [line for index, row in enumerate(rows) for line in _wrapped("" if index else label, row, column)]
 
 
+#: the two line builders of a screen under their public names: a second mode's screen is built of the same lines
+wrapped, packed = _wrapped, _packed
+
+
+def id_bytes(ids) -> bytes:
+    """The bytes a digest of token ids is formed over: four per id, little-endian, in order."""
+    return b"".join(int(token).to_bytes(4, "little") for token in ids)
+
+
 def _checks_lines(checks: dict) -> List[str]:
     """The two ``checks`` lines: three statements, each with its verdict, none folded into another."""
     lines = _wrapped("checks", f"blocks against the reference at positions {checks['positions_text']}: {checks['blocks']}", 12)
@@ -653,7 +663,7 @@ def screen(data: dict, unwritten: str = "") -> List[str]:
     route = f"({prompt} decode steps: this sample has no prefill kernel)"
     lines += _wrapped("time to first token", f"{prefix}{stats['time_to_first_token']['value']:.1f}  ms for a {prompt}-token prompt {route}")
     lines += _step_lines(stats, traced, prefix)
-    lines += ["with draft tokens     not run by this script (plain decode)"]
+    lines += ["with draft tokens     not timed by a plain run: --perf with --draft-tokens N times it, in a run of its own"]
     peak = "peak reserved not observed" if memory["peak_reserved_gib"] is None else f"peak reserved {memory['peak_reserved_gib']:.1f} GiB"
     held = [f"weights {memory['weights_gib']:.1f} GiB", f"state and cache {memory['state_gib']:.2f} GiB", f"{peak}  (GiB = 2^30 bytes)"]
     lines += _packed("memory", held)
@@ -883,9 +893,18 @@ def run(
     ``name`` is the model as the screen names it; ``facts`` the device's; ``environment`` the versions the run stated;
     ``sink`` takes the text of sequence 0 once, behind the report; ``report`` is the report file; ``verdict(passed,
     judged, unobserved)`` is the run's last line without its tag; ``source`` says where the prompt came from;
-    ``observer`` is the observation of the GPU the caller began before the load (``None``: it begins here)."""
+    ``observer`` is the observation of the GPU the caller began before the load (``None``: it begins here).
+
+    A session that feeds its prompt in prompt passes is refused, a ``ValueError`` in front of the first request: its
+    record starts behind its prompt, and the judged positions, the banner and the report of this mode are those of
+    a prompt that goes through the decode step."""
     import torch
 
+    if session.prefill_route == PROMPT_PASS:
+        raise ValueError(
+            f"the performance mode times a prompt that goes through the decode step; this session feeds its prompt on route {PROMPT_PASS}: "
+            "build it on route decode-step"
+        )
     model, device, stages = session.model, session.device, session.stages
     cuda = device.type == "cuda"
     watch = observe.Observer(device) if observer is None else observer

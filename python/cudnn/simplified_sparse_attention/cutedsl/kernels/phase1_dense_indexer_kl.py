@@ -1165,7 +1165,7 @@ def _fused(
 
 
 # ---------------------------------------------------------------------------
-_fused.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_fused.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -1324,7 +1324,7 @@ def _oracle(
 
 
 # ---------------------------------------------------------------------------
-_oracle.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_oracle.set_name_prefix("cudnn")
 
 
 @cute.jit

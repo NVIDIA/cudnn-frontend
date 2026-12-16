@@ -288,6 +288,9 @@ navigation:
           - page: Norm Pair + Quantize Decode Step (SM100-class)
             path: ../../operations/normalizations/norm_pair_quant_decode.md
             slug: norm_pair_quant_decode
+          - page: Gated RMSNorm + Quantize Prefill Step (SM100-class)
+            path: ../../operations/normalizations/gated_norm_quant_prefill.md
+            slug: gated_norm_quant_prefill
       - section: Pointwise and Reduction
         path: ../../operations/Pointwise.md
         slug: operations/Pointwise

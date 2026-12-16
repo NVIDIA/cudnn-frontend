@@ -412,6 +412,7 @@ _OPTIONAL_DEPENDENCY_INSTALL_HINTS = {
     "Fp8ProjectionDecode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
     "AddNormQuantDecode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
     "NormPairQuantDecode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
+    "GatedNormQuantPrefill": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
     "SwigluFp4Decode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
     "AttentionPrepareDecode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
     "RowQuantizeFp4Decode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
@@ -444,8 +445,9 @@ _LAZY_OPTIONAL_IMPORTS = {
     # of the gated rows, each under its own scale -- E4M3 codes, one fp32 scale per row -- in one launch, SM100-class parts): a direct-call
     # entry like the steps above (also `cudnn.attention_gate.frost.AttentionGateRowQuantDecode`)
     "AttentionGateRowQuantDecode": (".attention_gate.frost.gate_row_quant_decode", "AttentionGateRowQuantDecode"),
-    # the FP8 split-K projection for decode rows (E4M3 x E4M3 -> bf16, 1 .. 32 rows, SM100-class parts): a direct-call entry like the
-    # GDN steps (also `cudnn.gemm.Fp8ProjectionDecode`, with its `ProjectionGeometry` / `ProjectionForm`)
+    # the FP8 split-K projection for decode rows (E4M3 x E4M3 -> bf16, 1 .. 32 rows as one token tile and up to 8,192 rows as a grid of
+    # token tiles, SM100-class parts): a direct-call entry like the GDN steps (also `cudnn.gemm.Fp8ProjectionDecode`, with its
+    # `ProjectionGeometry` / `ProjectionForm`)
     "Fp8ProjectionDecode": (".gemm.frost.projection_decode.fp8_projection_decode", "Fp8ProjectionDecode"),
     # the add + RMSNorm + quantize decode step (the residual add, the RMSNorm and the quantization of the following projection's input --
     # bf16, FP8 E4M3 or NVFP4 -- in one launch, SM100-class parts): a direct-call entry like the steps above (also
@@ -455,9 +457,14 @@ _LAZY_OPTIONAL_IMPORTS = {
     # per row -- E4M3 codes of both halves, one fp32 scale per row -- in one launch, SM100-class parts): a direct-call entry like the
     # steps above (also `cudnn.norm.frost.NormPairQuantDecode`)
     "NormPairQuantDecode": (".norm.frost.norm_pair_quant_decode", "NormPairQuantDecode"),
+    # the gated RMSNorm + quantize prefill step (the gated norm of a linear-attention layer per head of 128 with the static FP8
+    # quantization of its output -- E4M3 codes, optionally the bf16 output beside them -- in one launch at prompt row counts, the bytes
+    # of the fused decode step, SM100-class parts): a direct-call entry like the steps above (also
+    # `cudnn.norm.frost.GatedNormQuantPrefill`)
+    "GatedNormQuantPrefill": (".norm.frost.gated_norm_quant_prefill", "GatedNormQuantPrefill"),
     # the gate / up product of an FP4 MLP for decode rows with SiLU(gate) x up and the FP4 re-quantisation in one launch (block-scaled FP4
-    # in and out, 1 .. 64 rows, SM100-class parts): a direct-call entry like the steps above (also `cudnn.gemm.SwigluFp4Decode`, with
-    # its `SwigluGeometry`)
+    # in and out, 1 .. 64 rows as one token tile and up to 8,192 rows as several, SM100-class parts): a direct-call entry like the steps
+    # above (also `cudnn.gemm.SwigluFp4Decode`, with its `SwigluGeometry`)
     "SwigluFp4Decode": (".gemm.frost.swiglu_decode.swiglu_fp4_decode", "SwigluFp4Decode"),
     # the attention preparation decode step (per token the RMSNorm and the rotation of the query and key head rows, the gate rows copied
     # and the keys and values written into paged pools, in one launch, SM100-class parts): a direct-call entry like the steps above (also
