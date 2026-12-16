@@ -548,6 +548,8 @@ def _ports(t, n, qk_heads, v_heads, **changes):
         pytest.param(False, "'final_state' must be declared", _ports(192, 2, 2, 4, final_state=[2, 2, DIM, DIM]), id="fwd_final_state_at_qk_heads"),
         pytest.param(True, "backward kernels need equal", _ports(192, 2, 2, 4, dO=[192, 4, DIM]), id="bwd_grouped"),
         pytest.param(True, "'dO' must be declared", _ports(192, 2, 2, 2, dO=[192, 4, DIM]), id="bwd_grouped_dO_only"),
+        pytest.param(False, "at least one query head", _ports(192, 2, 0, 4), id="fwd_zero_qk_heads"),
+        pytest.param(True, "at least one query head", _ports(192, 2, 0, 0, dO=[192, 0, DIM]), id="bwd_zero_heads"),
     ],
 )
 @pytest.mark.parametrize("explicit", [False, True], ids=["ranked", "by_engine_id"])

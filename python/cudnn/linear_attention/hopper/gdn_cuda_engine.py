@@ -357,6 +357,8 @@ class GdnHopperCudaEngine(BaseEngine):
             raise NotImplementedError(f"{ENGINE}: head dims must be {HEAD_DIM}, got K={facts.d_qk} V={facts.d_v}")
         if facts.h_q != facts.h_k:
             raise NotImplementedError(f"{ENGINE}: q and k head counts must match (got {facts.h_q}/{facts.h_k})")
+        if facts.h_q <= 0:
+            raise NotImplementedError(f"{ENGINE}: needs at least one query head (got {facts.h_q}/{facts.h_v} q/v heads)")
         if facts.h_v < facts.h_q or facts.h_v % facts.h_q:
             raise NotImplementedError(f"{ENGINE}: value heads must be a whole multiple of query heads (got {facts.h_q}/{facts.h_v})")
         if facts.is_bwd and facts.h_v != facts.h_q:
