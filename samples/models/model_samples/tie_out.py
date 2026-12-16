@@ -2210,7 +2210,8 @@ def pass_size_checks(session: Session, smaller: Session, prompts: Sequence[torch
 
     The integer lines (parts, position) are gated on every stack.  The others are byte for byte, and gated, where
     both sides ran reference chains alone: every block of every pass plan of both sessions is a reference chain or
-    plain PyTorch -- read from the rows of the plans -- and no part of one token ran as a decode step on kernels.
+    plain PyTorch -- read from the rows of the plans -- and no part of one token ran as a decode step on kernels, which
+    is read from the plan of that step and not from the name of a stack (``Session.step_kernels``).
     Where a block of a pass runs on a kernel, or such a decode step does, no band is declared here for the distance
     between two pass sizes: a byte line is then REPORTED with its largest distance and the reason, gated on finite
     values and on shapes alone, and never prints PASS -- a change that moves a block of a pass onto a kernel states
@@ -2244,8 +2245,8 @@ def pass_size_checks(session: Session, smaller: Session, prompts: Sequence[torch
     tokens = int(record.prompt.shape[1])
 
     def on_kernels_of(side: Session, fed) -> str:
-        """What of a side's feed ran on kernels; nothing where it ran reference chains and plain PyTorch alone."""
-        if side.stack != REFERENCE and any(size == 1 for _, size in fed):
+        """What of a side's feed ran on kernels, by the plans it resolved; nothing where it ran reference chains and plain PyTorch alone."""
+        if any(size == 1 for _, size in fed) and side.step_kernels():
             return "a part of one token is a decode step on kernels"
         for plan in side.pass_plans.values():
             for label, _, _, row, _ in plan.parts():

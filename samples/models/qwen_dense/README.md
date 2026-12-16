@@ -2276,9 +2276,11 @@ eight. What this form sees is everything that depends on the SIZE of a pass: a r
 row count, a buffer or an index that ends below the pass, the hand-over between two passes, the row of a part. What it
 cannot see is an error both sizes share beyond position 1,024; for that the pass of 8,192 rows is held to 8,192 decode
 steps directly where they are affordable -- in the host tests at a tiny geometry (level L0), and in a GPU test at two
-layers of the published widths (level L1) -- and not at the published 64 layers. The byte lines are gated where both
-sides ran reference chains alone, read from the rows of their pass plans: with a block of a pass on a kernel, or a part
-of one token as a decode step on kernels, a byte line is `REPORTED` with the reason, never `PASS`. A prompt the rule
+layers of the published widths (level L1) -- and not at the published 64 layers. `attention cache` holds every row
+behind the prompt here too, between a paged and a plain cache as in the comparison above. The byte lines are gated
+where both sides ran reference chains alone, read from the plans of the two sessions and never from the names of
+their stacks: with a block of a pass on a kernel (the rows of their pass plans), or a part of one token as a decode
+step on kernels (`Session.step_kernels`), a byte line is `REPORTED` with the reason, never `PASS`. A prompt the rule
 cuts into the same parts for both sessions -- one no longer than a pass of the smaller session -- would hold a pass to
 itself: the comparison refuses it by name, in front of the first call.
 
