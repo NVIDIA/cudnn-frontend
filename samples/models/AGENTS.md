@@ -538,6 +538,15 @@ preparation, the per-row 8-bit quantise, the final norm, the head's 4-bit quanti
 - A run that stays inside the first page of a pool holds nothing of the second: the default run with draft tokens
   ends at position 57 of pages of 64. Detector: the GPU cell
   `test_a_speculative_run_of_80_new_tokens_moves_the_drafters_cache_past_its_first_page`.
+- On a GPU class no entry row of the drafter's table claims, a pass is chains alone, and a reference multiply launches
+  what cuBLAS chooses there by shape and row count. At the six rows of a verify step on compute capability 12.1 one
+  launched `dgemm_largek`, whose name holds nothing of the library's: the check failed it by name, on the first class
+  where a default-level cell took that route. The family's pattern names it (`census.FAMILIES`), so the launch belongs
+  to the chains' rows and is printed like every kernel a library chose; between two exact rows it still fails. A cell
+  that moves to the default level runs on every GPU class the tests run on: build its route on a stated device of a
+  class its table has no kernel row for, on constructed records. A device of another class remains the only proof of
+  what a library launches there. Detector:
+  `test_a_drafter_on_chains_alone_owns_what_cublas_launches_for_a_reference_multiply` (`test_model_samples_verify.py`).
 
 ## What the speculative step taught
 

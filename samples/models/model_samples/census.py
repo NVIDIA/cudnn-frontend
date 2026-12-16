@@ -250,7 +250,11 @@ FAMILIES: Tuple[Tuple[str, "re.Pattern"], ...] = (
     # small-index kernel up to 16 rows, and from 17 the large-index kernel or PyTorch's vectorized gather (seen on a bf16
     # table of 5120 columns with int32 ids)
     ("embedding_gather", re.compile(r"\bat::native::(?:\(anonymous namespace\)::)?(?:indexSelect(?:Small|Large)Index|vectorized_gather_kernel)<")),
-    ("cublas", re.compile(r"cublas|^nvjet_|\bcutlass::Kernel2?<cutlass_|^(?:maxwell|volta|ampere)_\w*gem[mv]", re.IGNORECASE)),
+    # cuBLAS's kernels, by what a name holds of the library: its name (the kernel's own, or a parameter type's), the head of a
+    # cuBLASLt kernel, a CUTLASS multiply of the library, a multiply named by a GPU generation -- and ``dgemm_largek``, the
+    # library's double-precision multiply whose name holds none of these: the fp64 multiply of a reference chain launched it
+    # at six rows on compute capability 12.1 (the first pass of a drafter on reference chains behind a verify step)
+    ("cublas", re.compile(r"cublas|^nvjet_|\bcutlass::Kernel2?<cutlass_|^(?:maxwell|volta|ampere)_\w*gem[mv]|\bdgemm_largek<", re.IGNORECASE)),
     ("pytorch", re.compile(r"\bat::native::|\(anonymous namespace\)::(?:softmax_warp_forward|elementwise_kernel_with_index)<")),
 )
 #: a kernel with an id of its own that is also a member of a family.  Where a plan has an exact row for it, every launch of

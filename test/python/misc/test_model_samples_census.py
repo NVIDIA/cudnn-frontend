@@ -111,6 +111,9 @@ NVJET = "nvjet_sm100_tst_64x8_64x16_2x1_v_bz_splitK_TNT"
 SPLIT_K = "void cublasLt::splitKreduce_kernel<32, 16, int, float, __nv_bfloat16, float, __nv_bfloat16, false, float, __nv_bfloat16, __nv_bfloat16, true>(...)"
 GEMV = "std::enable_if<!(false), void>::type internal::gemvx::kernel<int, int, double, double, double, double, false, true, cublasGemvParamsEx<int, ...> >(...)"
 GEMM_FP64 = "void cutlass::Kernel2<cutlass_80_tensorop_d884gemm_32x64_16x4_nn_align1>(cutlass_80_tensorop_d884gemm_32x64_16x4_nn_align1::Params)"
+#: cuBLAS's double-precision multiply as a run on compute capability 12.1 reported it (the head of its name): the kernel the
+#: fp64 multiply of a reference chain launched at six rows there, and the one name of these that holds nothing of the library's
+DGEMM_LARGE_K = "void dgemm_largek<true, false, 6, 3, 4, 5, 2, 66>(double*, double const*, double const*, int, ...)"
 HOST_READ = "Memcpy DtoH (Device -> Pageable)"
 COPY_IN = "Memcpy HtoD (Pageable -> Device)"
 # the kernels of FlashInfer's multiplies on the stored formats, as runs on compute capability 10.0 with 148 SMs reported them: the
@@ -279,12 +282,15 @@ def test_canonical_ids_of_the_kernel_families_a_sample_launches():
         SPLIT_K,
         GEMV,
         GEMM_FP64,
+        DGEMM_LARGE_K,
         "nvjet_sm120_tst_128x8_64x12_4x1_v_bz_TNT",
         "void gemmk1_kernel<float, 256, 5, false, cublasGemmk1Params<float> >(...)",
         "ampere_sgemm_64x64_nn",
     ):
         assert kernel(name) == "cublas", name
     assert kernel("some_other_library_kernel<float>") == "", "a kernel no pattern names has no id: the check names it"
+    for name in ("void some_dgemm_largek<true, false>(double*)", "void dgemm_largekernel<true, false>(double*)"):
+        assert kernel(name) == "", "a name that only resembles the library's double-precision multiply is not it"
     # the library's multiplies on the stored formats: the two classes of the 4-bit one and no other kernel of that library;
     # for the 8-bit one a cuBLASLt kernel of 8-bit operands, or the library's own CUTLASS multiply -- the SM100 mainloop on
     # E4M3 operands, as its mangled name carries them -- and no other CUTLASS multiply

@@ -3219,6 +3219,110 @@ def test_the_kernel_check_of_a_speculative_step_on_constructed_records():
     assert isinstance(_speculative_step()[2], Launch) and _speculative_step()[2].kind == "copy"
 
 
+#: the kernel cuBLAS launched for a reference multiply of a drafter's first pass at the six rows of a verify step, as a run
+#: with draft tokens on compute capability 12.1 reported it (the head of its name, as the check prints it): the library's
+#: name is not in it
+DGEMM_LARGE_K = "void dgemm_largek<true, false, 6, 3, 4, 5, 2, 66>(double*, double const*, double const*, int, ...)"
+#: a kernel cuBLAS launches for the same multiplies at one row, as runs reported it: a parameter type carries the library's name
+GEMV = "std::enable_if<!(false), void>::type internal::gemvx::kernel<int, int, double, double, double, double, false, true, cublasGemvParamsEx<int, ...> >(...)"
+
+
+@pytest.mark.parametrize("cc", [(12, 0), (12, 1)], ids=["cc12.0", "cc12.1"])
+def test_a_drafter_on_chains_alone_owns_what_cublas_launches_for_a_reference_multiply(cc):
+    """The route a run with draft tokens takes on a GPU class that no entry row of the drafter's table claims -- compute
+    capability 12.x --, on a checked stack.  The drafter's table names no kernel for its blocks there: every block of a
+    pass but the lookup is its reference chain, the kernel check holds the five lookups one by one, and everything else
+    a pass launches belongs to the families its chains declare, ``pytorch`` and ``cublas``.
+
+    Which kernel a reference multiply launches is cuBLAS's choice by shape, row count and GPU.  Behind a verify step
+    the body of the first pass multiplies at that step's six rows, and on compute capability 12.1 cuBLAS launched
+    ``dgemm_largek`` for one of those multiplies -- a kernel whose name does not carry the library's.  The window is the
+    run's: ten steps, the first behind the prompt, nine behind a verify step.  The check attributes the launch to the
+    rows of the pass that launched it, the drafter's chains, and prints it among the kernels a library chose.  Nothing
+    else of the check moves: the same kernel between two exact rows with no fallback row between them fails as a
+    kernel of the family no row there declares, and a kernel that no pattern names still fails by name, at the same
+    place."""
+    from model_samples import blocks, census
+    from model_samples.census import Call, Launch
+    from model_samples.qwen_dense import QwenDense, QwenDenseDrafter
+
+    drafter = QwenDenseDrafter.seeded(QwenDense.reduced(2))
+    stated = blocks.DeviceFacts(cc, "stated device", 148)
+    one, first = (blocks.plan(drafter.provider_table, drafter.regimes, stated, 1, tokens, "fe-entries", model=drafter) for tokens in (1, 6))
+    assert one.provider_parts() == first.provider_parts() == [], "no entry row of the drafter's table claims this class"
+    assert [row.key for row in one.rows.values()] == [row.key for row in first.rows.values()], "one row for a block at both row counts"
+    chains = tuple(dict.fromkeys(block for block, _ in drafter.wiring() if block != "draft.embedding"))
+    assert len(chains) == 12 and all(one.rows[block].fallback for block in chains) and not one.rows["draft.embedding"].fallback
+    passes = census.passes(one, drafter, 5, first=first)
+    assert len(passes) == 90 and not any(site.at_rows or site.facts for site in passes), "no entry states a launch for a call of these passes"
+    exact = [(site.block, site.layer) for site in passes for kernel in site.kernels if kernel.relation == "exact"]
+    assert exact == [("draft.embedding", index) for index in range(5)], "the lookups are the only launches held one by one"
+    declared = {kernel.id for site in passes[1:18] for kernel in site.kernels}
+    assert declared == {"pytorch", "cublas"}, "what the chains between two lookups declare"
+    multiplies = [site.site for site in passes[:18] if "cublas" in {kernel.id for kernel in site.kernels} and site.block == "draft.projection"]
+    assert multiplies == ["fc", "qkv", "o", "gate_up", "down"], "the five multiplies of a pass's body declare the cuBLAS family"
+    model_sites = _verify_sites()
+    sites = passes + model_sites
+    plain = ((1, 1, 1), (128, 1, 1), 0)
+
+    def step(first_pass=(), model_chain=((ELEMENTWISE, plain),)):
+        """The launch records of one step: per pass the lookup and what its chains launch -- ``first_pass`` among the first
+        pass's --, the window, the model's lookup, ``model_chain`` (what stands between it and the fused verify step),
+        that step, the token choice, the host read."""
+        names = []
+        for index in range(5):
+            names += [(GATHER, plain), (ELEMENTWISE, plain), *(first_pass if index == 0 else ()), (GEMV, plain), (ELEMENTWISE, plain)]
+        names += [(ELEMENTWISE, plain), (GATHER, ((40, 1, 1), (128, 1, 1), 0)), *model_chain, (VERIFY_SYMBOL, VERIFY_SHAPE), (ELEMENTWISE, plain)]
+        records = [Launch(name, "kernel", float(at), at + 0.5, *shape, 32) for at, (name, shape) in enumerate(names)]
+        return records + [Launch(HOST_READ, "copy", float(len(names)), len(names) + 0.5, bytes=48)]
+
+    def log(rows, at=sites):
+        """The call log of a step whose first pass's body ran at ``rows`` rows: every other call of a pass at one row."""
+        body = drafter.body_calls()
+        counts = [rows if place < body else 1 for place in range(len(passes))] + [6] * (len(at) - len(passes))
+        return [Call(site.block, site.layer, count, "cudnn.GdnVerifyFused #1" if site.form else "", tuple(site.form)) for site, count in zip(at, counts)]
+
+    def judged(records, calls, at=sites):
+        traced = census.Traced.of(at, calls, records, len(calls), "", 6)
+        status, lines = traced.judge()
+        return traced, status, lines
+
+    # a step behind the prompt (the first pass at one row), then nine behind a verify step: the multiply of six rows
+    behind_prompt, behind_verify = step(), step(first_pass=[(DGEMM_LARGE_K, plain)])
+    traced, status, lines = judged(behind_prompt + 9 * behind_verify, [log(1), *(log(6) for _ in range(9))])
+    assert (status, lines) == (census.PASS, []), lines
+    result = traced.result
+    assert result.exact == 7 and result.families["cublas"] == [5, *[6] * 9] and result.families["pytorch"] == [13] * 10
+    assert result.picks["cublas"] == {GEMV: 5, DGEMM_LARGE_K: 1}, "the kernels cuBLAS chose, each with the most launches of one step"
+    # the row of the launch: the chains of the drafter's passes, found by their place in the wiring
+    at = next(n for n, record in enumerate(behind_verify) if record.name == DGEMM_LARGE_K)
+    row = result.table[result.attributed[1][at]]
+    assert (row.blocks, row.relation) == (chains, "fallback") and all(index >= 0 for index in result.attributed[1])
+    chosen = [line for line in traced.details() if line.startswith("chosen by a library inside the fallback rows (printed, not gated): cublas: ")]
+    assert len(chosen) == 1 and "void dgemm_largek<true, false, 6, 3, 4, 5, 2, 66>(double*, double con... x 1" in chosen[0], chosen
+    assert "attributed by family to fallback rows and the host path (cublas 5 to 6, pytorch 13)" in traced.summary(), traced.summary()
+
+    # the same kernel where no fallback row stands: between the model's lookup and its fused step, two exact rows
+    bare = passes + [model_sites[0], *model_sites[2:]]
+    assert census.Traced.of(bare, [log(1, bare)], step(model_chain=()), 1, "", 6).judge() == (census.PASS, [])
+    _, status, lines = judged(step(model_chain=[(DGEMM_LARGE_K, plain)]), [log(1, bare)], bare)
+    shown = "'void dgemm_largek<true, false, 6, 3, 4, 5, 2, 66>(double*, double const*, double const*, int,...'"
+    assert (status, lines) == (
+        census.FAIL,
+        [
+            f"step 0: launched {shown} between embedding and linear_attention.step (layer 0): a kernel of the fallback family cublas, "
+            "which no row there declares; nothing may sit between two exact rows"
+        ],
+    ), lines
+    # a kernel that no pattern names, where the multiply's kernel stood: named, as before
+    other = "void some_other_library_kernel<double>(double*, double const*, int)"
+    _, status, lines = judged(behind_prompt + step(first_pass=[(other, plain)]), [log(1), log(6)])
+    assert (status, lines) == (
+        census.FAIL,
+        [f"step 1: launched '{other}' between draft.embedding (layer 0) and draft.embedding (layer 1); no block of the plan launches it"],
+    ), lines
+
+
 def test_the_report_of_a_session_with_a_drafter_prints_no_rate_and_its_acceptance_line():
     """The report of a session with a drafter: no rate while the drafter runs on reference blocks, and the acceptance
     line in its place; the count of a step that accepted the first drafted token."""
