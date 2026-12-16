@@ -1417,8 +1417,9 @@ class Session:
 
         With a drafter a traced step is the step ``speculate`` runs, fed the recorded drafted tokens: the passes, the
         window, the verify step and the pair, ended by the host read of the pair.  The sites of such a step are, for
-        every pass, the drafter's wiring with the pass's number in the place of the layer, then the model's.  The passes
-        over the prompt run in front of the window, untraced, with the prompt."""
+        every pass, the drafter's wiring with the pass's number in the place of the layer, then the model's; the window's
+        concatenations are this loop's host path, listed at the last call of the last pass where that call is an exact
+        kernel (``census.passes``).  The passes over the prompt run in front of the window, untraced, with the prompt."""
         if self.on_demand is not None:  # the reference of a run's checks: its calls carry the copies it makes, which no step of a run does
             raise ValueError(
                 "a session that makes bf16 copies of its weights per call (on_demand) is the reference of a run's checks; its steps are not traced"

@@ -2426,6 +2426,10 @@ chose are printed under the line and are not gated. A family is the kernels its 
 a kernel of cuBLAS whose name holds nothing of the library's is named there by its own: `dgemm_largek`, which the fp64
 multiply of a reference chain launched at six rows on compute capability 12.1, in the first pass behind a verify step
 of a drafter that ran on reference chains. The token choice is the sample's host path: listed, not compared.
+In a run with draft tokens the window of the verify step is the loop's own: behind the last pass it sets the proposals
+side by side and the kept token in front of them, with concatenations of PyTorch's. Where the drafter's token choice is
+a chain, its row declares them; where it is an entry's kernel, they are listed as the loop's host path at the last
+pass's token choice, and behind no earlier pass.
 
 What the check cannot say. A kernel name does not prove a form: a generated symbol is the kernel's name followed by the
 text of its compile-time arguments, cut at a fixed length, so two forms can share a symbol and a launch shape. That is

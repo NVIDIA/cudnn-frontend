@@ -780,6 +780,53 @@ def test_the_kernel_check_holds_the_first_pass_to_the_entrys_facts_at_the_rows_o
     ]
 
 
+def test_the_kernel_check_lists_the_window_behind_a_token_choice_on_an_entry(monkeypatch):
+    """Behind the last pass of a step the loop forms the window of the verify step -- the proposals side by side, then the
+    kept token in front of them: concatenations of PyTorch's own, between the last pass's token choice and the model's
+    lookup.  A token choice on its chain declares PyTorch's kernels there itself.  A token choice on an entry is an exact
+    kernel, and so is the lookup behind it: the site of the LAST pass's token choice then carries the loop's host path, so
+    a step with the window's launches holds -- and the same launch behind an earlier pass is a kernel no row declares."""
+    from model_samples import census
+
+    plain, session, prompts, stream = _session(monkeypatch, [], entries=("draft.activation_quantize", "draft.token_choice"))
+    passes = census.passes(session.draft_plan, session.drafter, 3, first=session.draft_first_plan)
+    choice = [index for index, site in enumerate(passes) if site.block == "draft.token_choice"]
+    assert choice == [17, 35, 53] and session.draft_plan.rows["draft.token_choice"].key == "fe.row_argmax_decode"
+    assert [[kernel.relation for kernel in passes[index].kernels] for index in choice] == [["exact"], ["exact"], ["exact", "host"]]
+    assert passes[53].kernels[1] is census.WINDOW and census.WINDOW == census.Kernel("pytorch", "PyTorch", "host")
+    sites = passes + census.expected(session.plan, session.model)
+    assert sites[54].block == "embedding" and [kernel.relation for kernel in sites[54].kernels] == ["exact"]
+    cat = "void at::native::(anonymous namespace)::CatArrayBatchedCopy_contig<at::native::(anonymous namespace)::OpaqueType<4u>, unsigned int, 2, 64, 64>(...)"
+
+    def step(behind):
+        """The launch records of one step: the exact kernels of every call in wiring order and, behind the calls ``behind``
+        names (site index -> count), that many concatenations."""
+        records = []
+        for index, site in enumerate(sites):
+            for kernel in site.kernels:
+                if kernel.relation == "exact":
+                    name, shape = (site.facts.symbols[0], site.facts.shape) if site.facts is not None else (GATHER, ((1, 1, 1), (128, 1, 1), 0))
+                    records.append(census.Launch(name, "kernel", 0.0, 0.5, *shape, 32))
+            records += [census.Launch(cat, "kernel", 0.0, 0.5, (1, 1, 1), (128, 1, 1), 0, 32)] * behind.get(index, 0)
+        return records
+
+    assert census.check_forms(sites) == []
+    bare, held = census.compare([step({})], sites), census.compare([step({53: 2})], sites)
+    assert bare.ok and held.ok, held.sentences()
+    assert held.launches[0] == bare.launches[0] + 2 and held.families["pytorch"][0] == bare.families["pytorch"][0] + 2
+    early = census.compare([step({17: 1, 53: 2})], sites)
+    assert len(early.failures) == 1 and early.failures[0][1].endswith(
+        " between draft.token_choice (layer 0) and draft.embedding (layer 1): a kernel of the fallback family pytorch, which no row there declares; "
+        "nothing may sit between two exact rows"
+    ), early.sentences()
+
+    # a token choice on its chain: the row's own entry declares the family, and its sites are the row's in every pass
+    chains = _session(monkeypatch, [])[1]
+    on_chain = census.passes(chains.draft_plan, chains.drafter, 3)
+    assert chains.draft_plan.rows["draft.token_choice"].key != "fe.row_argmax_decode"
+    assert [kernel.relation for kernel in on_chain[53].kernels] == ["fallback"] and on_chain[53].kernels == on_chain[17].kernels
+
+
 def test_a_run_says_which_blocks_of_its_drafter_a_provider_served(monkeypatch):
     """The two sentences of ``run.py --draft-tokens N`` about its drafter.  The first line of a run on a checked stack says
     that the drafter runs on the rows of its own table -- the plan, printed below it, decides them -- and the last line of

@@ -594,6 +594,16 @@ host tests of `test/python/misc/test_model_samples_drafter_kernels.py` unless an
   adapter before a second model uses it.
 - The default run stays inside the first page of the drafter's pool; the library's kernel reads the second page in the
   GPU cell `test_the_librarys_attention_reads_the_drafters_cache_past_its_first_page`.
+- The loop launches too. Behind the last pass it forms the window of the verify step -- the proposals side by side,
+  the kept token in front of them -- with concatenations of PyTorch's own, between the last token choice and the
+  model's lookup. While the token choice was a chain, its row declared PyTorch's kernels in that place and no line
+  named them; on an entry both neighbours are exact, and the kernel check failed the first checkpoint run (`nothing
+  may sit between two exact rows`) -- on a device alone, because the seeded list keeps the chain. A row that moves
+  from a chain to an exact kernel takes away the declaration of everything the loop launched under its family: list
+  those launches before the move and declare them as the host path at the site they stand at (`census.WINDOW`,
+  `census.passes`: the last call of the last pass, of no earlier one). Detector:
+  `test_the_kernel_check_lists_the_window_behind_a_token_choice_on_an_entry`; on a device, the checkpoint run with
+  draft tokens.
 
 ## What the speculative step taught
 
