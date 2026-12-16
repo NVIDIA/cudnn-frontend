@@ -8,18 +8,22 @@ table is an entry's.
 * The adapter (``providers.fe.RowQuantizeFp8DecodeBlock``): the row's form is the entry's whole config, the width is the
   one field of the model's geometry the row names, a call converts nothing and writes buffers of its own, and what it
   hands on is the reference's bytes -- the codes and the scales.  Every wrong table is named.
+* The adapter of the token choice (``providers.fe.RowArgmaxDecodeBlock``): the row's form is the one width the entry is
+  built with, the width is the size of the drafter's list, a call hands the entry the logits and the id table as they
+  are and a vector of its own in the table's dtype, and what it returns is the reference's bytes.  Every wrong table is
+  named, and so is a list of a size the entry declines.
 * The session: the drafter's table is resolved once at one row per sequence and once at the rows of a verify step, the
   two answers are held to one another, every block makes its first launch at both row counts before the first step, and
   a call of a pass is served by the plan of its rows.
 * The checks: the blocks of the passes that a provider serves are judged against the drafter's own plan on the reference
-  stack, on a line of their own; a stand-in that writes one code or one scale wrong fails that line.  A request that
+  stack, on a line of their own; a stand-in that writes one code, one scale or one token id wrong fails that line.  A request that
   ends at its first new token ran the head of no pass, and its checks ask for no judged call of the head's blocks.
 * The kernel check: the body of the first pass of a step has two row counts -- one row per sequence behind the prompt,
   the rows of a verify step behind one -- and a traced call is held to the entry's facts at the rows it logged.
 
 * The program: what a run with draft tokens says of its drafter, before the plan and behind the run.
 
-The stand-in runs the entry's rule on the CPU.  No GPU, no weights, no checkpoint.
+The stand-ins run their entry's rule on the CPU.  No GPU, no weights, no checkpoint.
 
 Behind them, the kernel rows that take or form one scale per row, which the two checked stacks serve on compute capability
 10.0 -- the norm pair in front of the first multiply, the five multiplies with a scale per weight row and per row of
@@ -280,16 +284,186 @@ def test_the_per_row_quantise_entrys_adapter_over_a_stand_in_entry(monkeypatch):
         fe.RowQuantizeFp8DecodeBlock(replace(row, rows=(1, 1025)), drafter, real, options).check_support(1025, 1)
 
 
+def _argmax_entry(calls, defect="", served=None):
+    """A stand-in for ``cudnn.RowArgmaxDecode`` on the CPU, with the entry's signature: built with a device and a width (any
+    width, or the widths ``served`` alone -- another is declined as the entry declines it), it states the entry's facts and
+    writes its builds and its launches into ``calls`` (a launch: the operands it was handed, by name).  A build compiles
+    one kernel per kind of id table; a symbol names the width and the kind.  A call writes, per row, the id the table holds
+    for the lowest column of the row's largest value -- found here without an argmax -- into the vector it is handed.
+    ``defect="id"`` makes every call write the id of the next column for its first row."""
+
+    class RowArgmax:
+        limit = 1024
+        kinds = {None: "none", torch.int32: "int32", torch.int64: "int64"}
+
+        def __init__(self, device, width):
+            if served is not None and width not in served:
+                raise NotImplementedError(f"this stand-in serves width {', '.join(str(w) for w in served)}; got width {width}")
+            self.built, self.compiled = dict(device=str(device), width=width), []
+
+        def compile(self, rows=None):
+            calls.append(("compile", rows))
+            self.compiled += [kind for kind in self.kinds.values() if kind not in self.compiled]
+
+        def kernel_symbols_for(self, rows):
+            return tuple(f"cudnn_kernel_cutlass_frost_row_argmax_w{self.built['width']}_{kind}_0" for kind in self.compiled)
+
+        def form_for(self, rows):
+            return dict(WIDTH=self.built["width"])
+
+        def launch_shape_for(self, rows):
+            if not 1 <= rows <= self.limit:
+                raise NotImplementedError(f"this stand-in serves 1 to {self.limit} rows per call; got {rows}")
+            return ((rows, 1, 1), (1024, 1, 1), 256)
+
+        def __call__(self, x, ids=None, out=None):
+            width = self.built["width"]
+            calls.append(("launch", dict(x=x, ids=ids, out=out)))
+            if x.dtype != torch.bfloat16 or tuple(x.shape[1:]) != (width,):
+                raise ValueError(f"x must be bf16 [rows, {width}]")
+            if ids.dtype not in self.kinds or tuple(ids.shape) != (width,) or out.dtype != ids.dtype or tuple(out.shape) != (x.shape[0],):
+                raise TypeError("ids must be int32 or int64 [width] and out [rows] in the table's dtype")
+            if self.kinds[ids.dtype] not in self.compiled:
+                self.compiled.append(self.kinds[ids.dtype])
+            values = x.float()
+            columns = torch.arange(width).expand_as(values)
+            lowest = torch.where(values == values.amax(dim=1, keepdim=True), columns, width).amin(dim=1)
+            if defect == "id":
+                lowest[0] = (lowest[0] + 1) % width
+            out.copy_(ids[lowest])
+            return out
+
+    return RowArgmax
+
+
+def test_the_row_argmax_entrys_adapter_over_a_stand_in_entry(monkeypatch):
+    """``fe.row_argmax_decode`` over a stand-in entry.  The row's form is the one argument the entry is built with beside its
+    device: the width, which is the size of the drafter's list -- the one width of the model the row names, and no field
+    of a layer.  A call converts nothing: the logits and the id table are the tensors it was handed, and the result is a
+    vector of the call's own in the table's dtype -- the reference's bytes, where a row holds its largest value twice
+    and where it is all zeros too.  The comparison is the reference chain's own.  A wrong table is named; a list of a
+    size the entry declines is a wrong table, by the entry's own sentence; a row count it declines is one too."""
+    import cudnn
+
+    from model_samples import census, providers
+    from model_samples.blocks import DeviceFacts
+    from model_samples.providers import fe, torch_ref
+    from model_samples.qwen_dense import QwenDense, QwenDenseDrafter, configs
+
+    calls = []
+    monkeypatch.setattr(cudnn, "RowArgmaxDecode", _argmax_entry(calls, served=(65536,)), raising=False)
+    monkeypatch.setattr(fe, "_ENTRIES", {})
+    drafter = QwenDenseDrafter.seeded(QwenDense(), rows=65536)  # the published widths, stated: nothing of the model is drawn
+    row, chain_row = configs.DRAFTER_PROVIDERS["draft.token_choice"]
+    assert (row.key, providers.ENTRY_NAMES[row.key], providers.factories()[row.key]) == (
+        "fe.row_argmax_decode",
+        "cudnn.RowArgmaxDecode",
+        fe.RowArgmaxDecodeBlock,
+    )
+    assert (row.widths, row.form, row.band, row.rows) == ((("listed_ids", 65536),), (("WIDTH", 65536),), "bitwise", (1, 1024))
+    stated = DeviceFacts((10, 0), "stated device", 148, 0, 0)
+    options = {"device": "cpu", "check_kernels": True}
+    block = fe.RowArgmaxDecodeBlock(row, drafter, stated, options)
+    block.check_support(1, 6)
+    assert fe._ENTRIES == {} and block.serving() == ("cudnn.RowArgmaxDecode", ()), "on stated facts nothing is built; before a call nothing has served"
+    assert block.kernels == (census.Kernel("row_argmax", "cuDNN FE", "exact", launches=1, shape="entry"),)
+    assert block.state_args == () and not block.stored_weights and block.entry == "cudnn.RowArgmaxDecode"
+    assert block.first_version == "1.34.0" and block.compiles and block.captures, "a call is one launch: a recorded sequence can hold it"
+    facts = block.launch_facts(1)
+    (built,) = fe._ENTRIES.values()
+    assert built.built == dict(device="cpu", width=65536), "the device and the width: the entry has no other argument"
+    assert facts.form == dict(row.form) == {"WIDTH": 65536} and facts.shape == ((1, 1, 1), (1024, 1, 1), 256)
+    assert facts.symbols == () and calls == [], "nothing is compiled before the entry is asked to"
+    block.compile(1, 6)
+    assert [call[0] for call in calls] == ["compile", "launch"] and calls[0][1] is None, "the build takes no operand; then one launch at the run's rows"
+    first = calls[1][1]
+    assert tuple(first["x"].shape) == (6, 65536) and first["ids"].dtype == first["out"].dtype == torch.int32 and tuple(first["out"].shape) == (6,)
+    facts = block.launch_facts(6)
+    assert facts.shape == ((6, 1, 1), (1024, 1, 1), 256) and len(fe._ENTRIES) == 1, "one instance, whatever the row count"
+    assert facts.symbols == tuple(
+        f"cudnn_kernel_cutlass_frost_row_argmax_w65536_{kind}_0" for kind in ("none", "int32", "int64")
+    ), "one kernel per kind of table"
+    assert {census.canonical(census.Launch(symbol, "kernel", 0.0, 1.0)) for symbol in facts.symbols} == {
+        "row_argmax"
+    }, "the kernel's family, by the head of its symbol"
+
+    generator = torch.Generator().manual_seed(11)
+    x = (torch.randn((6, 65536), generator=generator) * 3).to(torch.bfloat16)
+    x[1, 70], x[1, 40000] = 99.0, 99.0  # the largest value twice: the lower column
+    x[2] = 0  # a row of zeros: its first column
+    x[3, 65535] = 77.0  # the last column
+    x[4, 0], x[4, 9] = -0.0, 0.0  # the two zeros are one value
+    x[4, 1:9], x[4, 10:] = -1.0, -1.0
+    for dtype in (torch.int32, torch.int64):
+        ids = torch.tensor(drafter.vocabulary.ids, dtype=dtype)
+        out = block(x, ids)
+        kind, handed = calls[-1]
+        assert kind == "launch" and handed["x"] is x and handed["ids"] is ids, "the logits and the table are the tensors it was handed: no copy, no cast"
+        assert out is handed["out"] and out.dtype == dtype and tuple(out.shape) == (6,), "a vector of the call's own, in the table's dtype"
+        reference = torch_ref.listed_argmax(x, ids)
+        assert reference.dtype == dtype and torch.equal(out, reference), "the reference's bytes"
+        assert out.tolist()[1:5] == [drafter.vocabulary.ids[column] for column in (70, 0, 65535, 0)]
+        again = block(x, ids)
+        assert again.data_ptr() != out.data_ptr() and torch.equal(again, out), "a vector of each call's own: the next call does not overwrite it"
+    assert block.serving() == ("cudnn.RowArgmaxDecode #1", row.form), "the instance that was called, and the row's fields as it states them"
+
+    # the comparison is the reference chain's own: the row's fallback is the block the entry is held to, and its band is bytes
+    chain = torch_ref.ListedTokenChoice(chain_row, drafter, stated, options)
+    assert block.twin(chain) is chain and chain.captures and chain_row.key == "torch.argmax+lookup" and not chain_row.fallback
+    ids = torch.tensor(drafter.vocabulary.ids, dtype=torch.int32)
+    mine, theirs = block.compared(block(x, ids)), chain.compared(chain(x, ids))
+    assert torch.equal(mine, theirs) and mine.dtype == torch.int32
+
+    # a wrong table: a form that leaves the width to the entry, a field this adapter cannot pass, a width that is not the list's, a row
+    # that names no width, several, or one the model does not have
+    for changed, said in (
+        (dict(form=()), "its form does not name WIDTH; this adapter passes WIDTH to cudnn.RowArgmaxDecode and nothing else"),
+        (dict(form=(*row.form, ("THREADS", 1024))), "its form names THREADS; this adapter passes WIDTH to cudnn.RowArgmaxDecode and nothing else"),
+        (dict(form=(("WIDTH", 4096),)), "its form names WIDTH 4096; the rows this block reduces have the width listed_ids of the model, 65536"),
+        (dict(widths=()), "it names 0 widths of the model; this adapter reduces rows of one width and reads which from the row"),
+        (dict(widths=(("listed_ids", 65536), ("hidden", 5120))), "it names 2 widths of the model"),
+        (dict(widths=(("listed", 65536),)), "it names the width listed, which the model of this plan does not have"),
+    ):
+        with pytest.raises(ValueError) as wrong:
+            fe.RowArgmaxDecodeBlock(replace(row, **changed), drafter, stated, options).check_support(1, 1)
+        assert str(wrong.value).startswith("provider row fe.row_argmax_decode: ") and said in str(wrong.value), changed
+    # on a real device the row's claim is held while the run is planned: a list of a size the entry declines is a wrong table, in the
+    # entry's own words, and so is a row count it declines
+    real = DeviceFacts((10, 0), "stated device", 148, 180 * 2**30, 80 * 2**30)
+    short = QwenDenseDrafter.seeded(QwenDense(), rows=4096)
+    assert not row.serves_model(short) and row.serves_model(drafter), "the family's own table does not hand the entry this list"
+    moved = replace(row, widths=(("listed_ids", 4096),), form=(("WIDTH", 4096),))
+    with pytest.raises(ValueError) as declined:
+        fe.RowArgmaxDecodeBlock(moved, short, real, options).check_support(1, 1)
+    assert str(declined.value) == (
+        "the provider table is wrong: cudnn.RowArgmaxDecode declines the width of the row of fe.row_argmax_decode: "
+        "this stand-in serves width 65536; got width 4096"
+    )
+    with pytest.raises(
+        ValueError, match=r"^the provider table is wrong: the row of fe.row_argmax_decode claims this run \(1025 rows on compute capability 10.0\)"
+    ):
+        fe.RowArgmaxDecodeBlock(replace(row, rows=(1, 1025)), drafter, real, options).check_support(1025, 1)
+    # the first use, while a run is planned on a device of the entry's: the build alone, with no operand
+    held = fe.RowArgmaxDecodeBlock(row, drafter, real, options)
+    held.first_use(1, 6)
+    before = len(calls)
+    monkeypatch.setattr(fe.RowArgmaxDecodeBlock, "first_use_devices", ("cpu",))
+    held.first_use(1, 6)
+    assert calls[before:] == [("compile", None)], "on another device nothing is built; on the entry's the build, and no launch"
+
+
 def _served_table(model, entries=("draft.activation_quantize",)):
     """The drafter's table with the entry row of every block of ``entries`` moved to this model's widths and to every GPU
-    class, so a plan on the CPU takes it on a checked stack: the row an entry serves, in the tiny geometry."""
+    class, so a plan on the CPU takes it on a checked stack: the row an entry serves, in the tiny geometry.  ``model``:
+    the drafter, where a row names a width that is the drafter's own (the size of its list)."""
+    from model_samples.blocks import width_of
     from model_samples.qwen_dense import configs
 
     table = dict(configs.DRAFTER_PROVIDERS)
     for name in entries:
         row = table[name][0]
         ((field, _),) = row.widths
-        width = getattr(model.geometry, field)
+        width = width_of(model, field)
         form = tuple((key, width if key == "WIDTH" else value) for key, value in row.form)
         table[name] = [replace(row, classes=("any",), widths=((field, width),), form=form), *table[name][1:]]
     return table
@@ -315,11 +489,12 @@ def _session(monkeypatch, calls, drafted=3, new=12, prompt=4, defect="", entries
     from model_samples.qwen_dense import QwenDenseDrafter
 
     monkeypatch.setattr(cudnn, "RowQuantizeFp8Decode", _entry(calls, defect), raising=False)
+    monkeypatch.setattr(cudnn, "RowArgmaxDecode", _argmax_entry(calls, defect), raising=False)
     monkeypatch.setattr(fe, "_ENTRIES", {})
     model = _tiny_model()
     model.provider_table = _on_chains(model)
     drafter = QwenDenseDrafter.seeded(model)
-    drafter.provider_table = _served_table(model, entries)
+    drafter.provider_table = _served_table(drafter, entries)
     text = TextIO.synthetic(model.geometry.vocab)
     common = dict(sequences=1, stack="native", device="cpu", capacity=prompt + new + drafted)
     plain = Session(model, text, **common)
@@ -464,6 +639,43 @@ def test_the_checks_judge_the_drafters_provider_blocks_on_a_line_of_their_own(mo
     # what the blocks are judged against: the drafter's own table on the reference stack, where every block is its chain
     reference = session.draft_reference_plan()
     assert (reference.stack, reference.sequences, reference.tokens, reference.provider_parts()) == ("reference", 1, 1, [])
+
+
+@pytest.mark.parametrize("defect", ["", "id"])
+def test_the_checks_judge_the_drafters_token_choice_by_the_bytes_of_its_ids(monkeypatch, defect):
+    """The same checks where the row of the token choice is an entry's: every call of it is judged against the drafter's
+    plan on the reference stack -- the reduction over a row and the read of the chosen column's id, as PyTorch launches
+    them -- by the bytes of the ids it returns.  A stand-in that returns the id of the next column for one row of every
+    call fails that line and the run's checks."""
+    from model_samples import tie_out
+
+    calls = []
+    plain, session, prompts, stream = _session(monkeypatch, calls, defect=defect, entries=("draft.token_choice",))
+    for plan in (session.draft_plan, session.draft_first_plan):
+        assert [type(plan[name]).__name__ for name in plan.provider_parts()] == ["RowArgmaxDecodeBlock"], plan.provider_parts()
+    first = len(calls)  # in front of the loop: the builds and the first launches, at both row counts
+    _, schedule = _loop(session, prompts, stream)
+    launched = [handed for kind, handed in calls[first:] if kind == "launch"]
+    listed = session.drafter.listed_ids
+    assert launched and all(tuple(handed["x"].shape[1:]) == (listed,) and handed["out"].dtype == handed["ids"].dtype for handed in launched)
+    checks = tie_out.run_checks(session, prompt_tokens=4)
+    lines = [line for line in checks.lines if line.startswith("  blocks  ")]
+    assert len(lines) == 3 and lines[2].startswith("  blocks            the drafter's passes: "), checks.text()
+    judged = next(line for line in checks.lines if line.strip().startswith("draft.token_choice"))
+    at = checks.lines.index(lines[2])
+    assert checks.lines[at + 1] == judged and checks.lines[at + 2] == f"    band bitwise: {tie_out.BANDS['bitwise']}"
+    passes = 3 * len(schedule)  # one token choice ends each pass of a step, at one row; a pass over the prompt has no head
+    assert judged.split()[1:3] == [str(passes), "calls"] and f"  {passes * 4:,} bytes, " in judged and "[band: bitwise]" in judged, judged
+    assert len(launched) == passes, "the run itself made as many launches of the entry"
+    inside = "provider blocks inside their bands against the fp64-accumulated reference, teacher-forced"
+    if defect:
+        # another id in every call: one byte of it or more
+        assert judged.endswith(" of them not the reference's  [band: bitwise]  FAIL"), judged
+        assert passes <= int(judged.split(" bytes, ")[1].split()[0]) <= 4 * passes, judged
+        assert not checks.ok and lines[2].endswith(f"0 of 1 {inside}    FAIL"), checks.text()
+    else:
+        assert checks.ok, checks.text()
+        assert f" bytes, 0 of them not the reference's  [band: bitwise]  PASS" in judged and lines[2].endswith(f"1 of 1 {inside}    PASS"), judged
 
 
 def test_a_drafter_on_chains_alone_has_no_line_of_its_own_in_the_checks(monkeypatch):
@@ -687,11 +899,59 @@ def test_the_kernel_check_holds_the_first_pass_to_the_entrys_facts_at_the_rows_o
     ]
 
 
+def test_the_kernel_check_lists_the_window_behind_a_token_choice_on_an_entry(monkeypatch):
+    """Behind the last pass of a step the loop forms the window of the verify step -- the proposals side by side, then the
+    kept token in front of them: concatenations of PyTorch's own, between the last pass's token choice and the model's
+    lookup.  A token choice on its chain declares PyTorch's kernels there itself.  A token choice on an entry is an exact
+    kernel, and so is the lookup behind it: the site of the LAST pass's token choice then carries the loop's host path, so
+    a step with the window's launches holds -- and the same launch behind an earlier pass is a kernel no row declares."""
+    from model_samples import census
+
+    plain, session, prompts, stream = _session(monkeypatch, [], entries=("draft.activation_quantize", "draft.token_choice"))
+    passes = census.passes(session.draft_plan, session.drafter, 3, first=session.draft_first_plan)
+    choice = [index for index, site in enumerate(passes) if site.block == "draft.token_choice"]
+    assert choice == [17, 35, 53] and session.draft_plan.rows["draft.token_choice"].key == "fe.row_argmax_decode"
+    assert [[kernel.relation for kernel in passes[index].kernels] for index in choice] == [["exact"], ["exact"], ["exact", "host"]]
+    assert passes[53].kernels[1] is census.WINDOW and census.WINDOW == census.Kernel("pytorch", "PyTorch", "host")
+    sites = passes + census.expected(session.plan, session.model)
+    assert sites[54].block == "embedding" and [kernel.relation for kernel in sites[54].kernels] == ["exact"]
+    cat = "void at::native::(anonymous namespace)::CatArrayBatchedCopy_contig<at::native::(anonymous namespace)::OpaqueType<4u>, unsigned int, 2, 64, 64>(...)"
+
+    def step(behind):
+        """The launch records of one step: the exact kernels of every call in wiring order and, behind the calls ``behind``
+        names (site index -> count), that many concatenations."""
+        records = []
+        for index, site in enumerate(sites):
+            for kernel in site.kernels:
+                if kernel.relation == "exact":
+                    name, shape = (site.facts.symbols[0], site.facts.shape) if site.facts is not None else (GATHER, ((1, 1, 1), (128, 1, 1), 0))
+                    records.append(census.Launch(name, "kernel", 0.0, 0.5, *shape, 32))
+            records += [census.Launch(cat, "kernel", 0.0, 0.5, (1, 1, 1), (128, 1, 1), 0, 32)] * behind.get(index, 0)
+        return records
+
+    assert census.check_forms(sites) == []
+    bare, held = census.compare([step({})], sites), census.compare([step({53: 2})], sites)
+    assert bare.ok and held.ok, held.sentences()
+    assert held.launches[0] == bare.launches[0] + 2 and held.families["pytorch"][0] == bare.families["pytorch"][0] + 2
+    early = census.compare([step({17: 1, 53: 2})], sites)
+    assert len(early.failures) == 1 and early.failures[0][1].endswith(
+        " between draft.token_choice (layer 0) and draft.embedding (layer 1): a kernel of the fallback family pytorch, which no row there declares; "
+        "nothing may sit between two exact rows"
+    ), early.sentences()
+
+    # a token choice on its chain: the row's own entry declares the family, and its sites are the row's in every pass
+    chains = _session(monkeypatch, [])[1]
+    on_chain = census.passes(chains.draft_plan, chains.drafter, 3)
+    assert chains.draft_plan.rows["draft.token_choice"].key != "fe.row_argmax_decode"
+    assert [kernel.relation for kernel in on_chain[53].kernels] == ["fallback"] and on_chain[53].kernels == on_chain[17].kernels
+
+
 def test_a_run_says_which_blocks_of_its_drafter_a_provider_served(monkeypatch):
     """The two sentences of ``run.py --draft-tokens N`` about its drafter.  The first line of a run on a checked stack says
     that the drafter runs on the rows of its own table -- the plan, printed below it, decides them -- and the last line of
     its report counts every block of a pass once -- the blocks a provider's kernel served, by name, the chains, and the
-    lookup that is PyTorch's own call; where the plan put every block of the drafter on its chain the last line is the
+    blocks that are PyTorch's own launches, which a recorded step can hold (the lookup, SiLU x up, and the token choice
+    over a list no entry serves), by name; where the plan put every block of the drafter on its chain the last line is the
     sentence of a drafter on reference blocks.  A chain is said to have no kernel row in this run, not that no kernel
     exists."""
     monkeypatch.setattr(sys, "path", list(sys.path))  # the program puts its folder, samples/models, on the path
@@ -705,7 +965,8 @@ def test_a_run_says_which_blocks_of_its_drafter_a_provider_served(monkeypatch):
     judged, unrowed = ("draft.activation_quantize",), "the drafter's table names no kernel for them in this run"
     every = (
         "the drafter ran 1 of its 13 blocks on provider kernels (draft.activation_quantize: judged against the reference on the line of the "
-        f"drafter's passes), 11 on reference chains ({unrowed}) and 1 on PyTorch's own call (draft.embedding)"
+        f"drafter's passes), 9 on reference chains ({unrowed}) and 3 on PyTorch's own launches, which a recorded step can hold (draft.embedding, "
+        "draft.silu_mul, draft.token_choice)"
     )
     assert sample._drafter_line(session, judged, tuple(session.draft_plan)) == every
 
@@ -719,7 +980,8 @@ def test_a_run_says_which_blocks_of_its_drafter_a_provider_served(monkeypatch):
     assert session.draft_called == set() and session.record.count == 0
     nothing = (
         "the drafter made no pass in this run and none of its blocks was called: its plan selected provider kernels for 1 of its 13 blocks "
-        f"(draft.activation_quantize), reference chains for 11 ({unrowed}) and PyTorch's own call for 1 (draft.embedding)"
+        f"(draft.activation_quantize), reference chains for 9 ({unrowed}) and PyTorch's own launches for 3 (draft.embedding, draft.silu_mul, "
+        "draft.token_choice)"
     )
     assert (
         said(()) == nothing == sample._drafter_line(session, judged) and "ran" not in nothing
@@ -731,8 +993,8 @@ def test_a_run_says_which_blocks_of_its_drafter_a_provider_served(monkeypatch):
     assert session.draft_called == set(session.draft_plan) - set(head) and session.record.count == 0
     assert said() == (
         "the drafter ran 1 of its 13 blocks on provider kernels (draft.activation_quantize: judged against the reference on the line of the "
-        f"drafter's passes), 8 on reference chains ({unrowed}) and 1 on PyTorch's own call (draft.embedding); no pass of this run called the other 3 "
-        "blocks of its plan (draft.head.quantize, draft.head, draft.token_choice)"
+        f"drafter's passes), 7 on reference chains ({unrowed}) and 2 on PyTorch's own launches, which a recorded step can hold (draft.embedding, "
+        "draft.silu_mul); no pass of this run called the other 3 blocks of its plan (draft.head.quantize, draft.head, draft.token_choice)"
     )
     # ... and a run with a step behind its prompt called every block: the sentence of a run, as it was
     session.reset(fresh=True)
@@ -746,8 +1008,8 @@ def test_a_run_says_which_blocks_of_its_drafter_a_provider_served(monkeypatch):
         on_chains + "; no pass of this run called the other 3 blocks of its plan (draft.head.quantize, draft.head, draft.token_choice)"
     )
     assert chains.draft_called == set() and sample._drafter_line(chains) == (
-        "the drafter made no pass in this run and none of its blocks was called: its plan selected no provider kernel, reference chains for 12 "
-        f"({unrowed}) and PyTorch's own call for 1 (draft.embedding)"
+        "the drafter made no pass in this run and none of its blocks was called: its plan selected no provider kernel, reference chains for 10 "
+        f"({unrowed}) and PyTorch's own launches for 3 (draft.embedding, draft.silu_mul, draft.token_choice)"
     )
 
 
@@ -1620,9 +1882,11 @@ def test_the_plans_of_a_sessions_drafter_serve_every_pass_with_one_row_per_block
 def test_the_bytes_of_a_draft_pass_in_a_report_follow_the_format_its_multiply_reads(monkeypatch):
     """The ``bytes per step`` line of a run with draft tokens charges a draft pass the bytes its blocks read.  Where the
     drafter's plan serves the five multiplies on the kernel row, which multiplies on the stored 8-bit codes and the fp32
-    row scales, the report is handed those bytes for the five weights and not their bf16 copies -- about half; the head
-    stays on the copy of its listed rows.  Where the multiply is on its chain -- another stack, a first pass of more
-    rows than the kernel row serves, a run that selected the chain -- the copies are counted, as before."""
+    row scales, the report is handed those bytes for the five weights and not their bf16 copies -- about half.  On
+    ``native`` the head is the library's multiply, on the stored 4-bit codes of its listed rows, and is charged those as
+    well; on the other checked stack the head stays on the copy of its listed rows.  Where the multiply is on its chain
+    -- another stack, a first pass of more rows than the kernel row serves, a run that selected the chain -- the copies
+    are counted, as before."""
     from model_samples import Session, TextIO
     from model_samples.qwen_dense import QwenDense, QwenDenseDrafter
 
@@ -1642,20 +1906,27 @@ def test_the_bytes_of_a_draft_pass_in_a_report_follow_the_format_its_multiply_re
         session.state, session.record = SimpleNamespace(position=position), session._record(0)
         return session, session.report()
 
-    session, report = reported()
-    assert session.draft_plan["draft.projection"].stored_weights and not session.draft_plan["draft.head"].stored_weights
-    assert report.pass_bytes == drafter.bytes_per_pass(7, stored=("draft.projection",))
+    session, report = reported()  # native: the five multiplies on the kernel row and the head on the library's multiply
+    assert session.draft_plan["draft.projection"].stored_weights and session.draft_plan["draft.head"].stored_weights
+    assert report.pass_bytes == drafter.bytes_per_pass(7, stored=("draft.projection", "draft.head"))
     copies = drafter.bytes_per_pass(7)
-    assert report.pass_bytes["weights"] == copies["weights"] and copies["copies"] - report.pass_bytes["copies"] == copied["weights"] - held["weights"]
+    saved = copied["weights"] - held["weights"] + copied["head"] - held["head"]
+    assert report.pass_bytes["weights"] == copies["weights"] and copies["copies"] - report.pass_bytes["copies"] == saved
+    entries_alone = reported(stack="fe-entries")  # the other checked stack: the head stays on the copy of its listed rows
+    assert entries_alone[0].draft_plan["draft.projection"].stored_weights and not entries_alone[0].draft_plan["draft.head"].stored_weights
+    assert entries_alone[1].pass_bytes == drafter.bytes_per_pass(7, stored=("draft.projection",))
+    assert copies["copies"] - entries_alone[1].pass_bytes["copies"] == copied["weights"] - held["weights"]
     moved = report.bytes["copies"] + report.bytes["state"]
     line = next(line for line in report.text().splitlines() if line.startswith("bytes per step "))
     assert line.endswith(
         f"+ drafter 5 x {copies['weights'] / 1e9:.2f} GB; this stack moves {(moved + 5 * report.pass_bytes['copies']) / 1e9:.2f} GB (arithmetic, not a measurement)"
     )
     # the multiply on its chain reads the copies: the stack's own choice at the rows of a wide first pass, a selected chain, another stack
+    # (on native the head stays the library's, on its stored codes, whatever the five multiplies run on)
     for chain in (dict(draft_tokens=32), dict(stack="fe-cublas"), {"draft.projection": "torch_ref.linear"}):
         session, report = reported(**chain)
-        assert not session.draft_plan["draft.projection"].stored_weights and report.pass_bytes == copies, chain
+        on_library = ("draft.head",) if chain.get("stack", "native") == "native" else ()
+        assert not session.draft_plan["draft.projection"].stored_weights and report.pass_bytes == drafter.bytes_per_pass(7, stored=on_library), chain
 
 
 def test_the_last_line_of_a_run_says_what_served_the_drafter_and_what_the_run_selected(monkeypatch):
@@ -1679,11 +1950,11 @@ def test_the_last_line_of_a_run_says_what_served_the_drafter_and_what_the_run_se
     text = TextIO.synthetic(model.geometry.vocab)
     _on_stated_facts(monkeypatch)
 
-    def line(stack="native", draft_tokens=3, judged=None, called=None, **overrides):
+    def line(stack="fe-entries", draft_tokens=3, judged=None, called=None, **overrides):
         named = {name.replace("__", "."): key for name, key in overrides.items()}
         session = Session(model, text, draft_tokens=draft_tokens, drafter=drafter, stack=stack, device="cpu", overrides=named)
         session.resolve()
-        on = tuple(name for name, block in session.draft_plan.items() if block.provider == "cuDNN FE")
+        on = tuple(session.draft_plan.provider_parts())
         # a run that made a step behind its prompt called every block of the plan; ``called`` states another run's calls
         return program._drafter_line(session, on if judged is None else judged, tuple(session.draft_plan) if called is None else called)
 
@@ -1692,14 +1963,17 @@ def test_the_last_line_of_a_run_says_what_served_the_drafter_and_what_the_run_se
     every += "draft.final_norm, draft.head.quantize"
     judged = "judged against the reference on the line of the drafter's passes"
     unrowed = "the drafter's table names no kernel for them in this run"
-    own = " and 1 on PyTorch's own call (draft.embedding)"
-    assert line() == f"the drafter ran 8 of its 13 blocks on provider kernels ({every}: {judged}), 4 on reference chains ({unrowed})" + own
+    own = " and 3 on PyTorch's own launches, which a recorded step can hold (draft.embedding, draft.silu_mul, draft.token_choice)"
+    assert line() == f"the drafter ran 8 of its 13 blocks on provider kernels ({every}: {judged}), 2 on reference chains ({unrowed})" + own
+    # on native the attention core and the head are the library's calls: no block the line counts is on a chain, and it says so
+    ten = every.replace("draft.attention.prepare, ", "draft.attention.prepare, draft.attention.core, ") + ", draft.head"
+    assert line("native") == f"the drafter ran 10 of its 13 blocks on provider kernels ({ten}: {judged}), none on a reference chain" + own
     # a kernel row that does not serve the run -- another stack, a first pass of more rows than the row serves -- is a chain of this run
     nowhere = "the drafter ran on reference blocks: none of its blocks was compared with a provider "
     assert line("fe-cublas") == nowhere + f"({unrowed})"
     wide = line(draft_tokens=32)
     assert wide.startswith("the drafter ran 7 of its 13 blocks on provider kernels (draft.pre_fc_norm, draft.norm_quantize, draft.attention.prepare, ")
-    assert wide.endswith(f": {judged}), 5 on reference chains ({unrowed})" + own)
+    assert wide.endswith(f": {judged}), 3 on reference chains ({unrowed})" + own)
     # a block the run put on its chain with --provider is named as selected ...
     chains = {
         "draft__pre_fc_norm": "torch_ref.pre_fc_norm_quantize",
@@ -1710,7 +1984,7 @@ def test_the_last_line_of_a_run_says_what_served_the_drafter_and_what_the_run_se
     others = unrowed.replace("for them", "for the others")
     four = "draft.attention.prepare, draft.activation_quantize, draft.final_norm, draft.head.quantize"
     assert line(**chains) == (
-        f"the drafter ran 4 of its 13 blocks on provider kernels ({four}: {judged}), 8 on reference chains ({scaled} selected there with --provider; {others})"
+        f"the drafter ran 4 of its 13 blocks on provider kernels ({four}: {judged}), 6 on reference chains ({scaled} selected there with --provider; {others})"
         + own
     )
     # ... and so is each of the eight: with every kernel row put aside, nothing of the drafter is on a provider
@@ -1719,7 +1993,7 @@ def test_the_last_line_of_a_run_says_what_served_the_drafter_and_what_the_run_se
     assert line(**chains) == nowhere + f"(this run selected the reference block of {every} with --provider; {others})"
     one = line(draft__projection="torch_ref.linear")
     assert one.startswith("the drafter ran 7 of its 13 blocks on provider kernels (draft.pre_fc_norm, draft.norm_quantize, draft.attention.prepare, ")
-    assert one.endswith(f": {judged}), 5 on reference chains (draft.projection selected there with --provider; {others})" + own)
+    assert one.endswith(f": {judged}), 3 on reference chains (draft.projection selected there with --provider; {others})" + own)
     # ... where the table has a kernel row for it: naming the one row of a block is no reason for anything, and the line is the stack's
     assert line("fe-cublas", draft__silu_mul="torch_ref.silu_mul") == line("fe-cublas")
     assert (
@@ -1727,7 +2001,7 @@ def test_the_last_line_of_a_run_says_what_served_the_drafter_and_what_the_run_se
         == nowhere + f"(this run selected the reference block of draft.projection with --provider; {others})"
     )
     # "judged" follows the checks: said of the blocks they judged a call of, never of a block the plan alone names
-    rest = f", 4 on reference chains ({unrowed})" + own
+    rest = f", 2 on reference chains ({unrowed})" + own
     on = f"the drafter ran 8 of its 13 blocks on provider kernels ({every}: "
     seven = tuple(name for name in every.split(", ") if name != "draft.gate_quantize")
     assert line(judged=seven) == on + f"{', '.join(seven)} {judged}, no call of draft.gate_quantize judged there)" + rest
@@ -1736,18 +2010,184 @@ def test_the_last_line_of_a_run_says_what_served_the_drafter_and_what_the_run_se
     # "ran" follows the calls of the run: where no pass ran the line says what the plan SELECTED, with the reason of every chain, and
     # that none of it was called; the blocks no pass called behind a prompt alone -- the head's -- are named as not called
     selected = "the drafter made no pass in this run and none of its blocks was called: its plan selected "
-    assert line(called=()) == selected + f"provider kernels for 8 of its 13 blocks ({every}), reference chains for 4 ({unrowed})" + own.replace(
-        " and 1 on PyTorch's own call ", " and PyTorch's own call for 1 "
-    )
-    assert line("fe-cublas", called=()) == selected + f"no provider kernel, reference chains for 12 ({unrowed}) and PyTorch's own call for 1 (draft.embedding)"
+    own_selected = " and PyTorch's own launches for 3 (draft.embedding, draft.silu_mul, draft.token_choice)"
+    assert line(called=()) == selected + f"provider kernels for 8 of its 13 blocks ({every}), reference chains for 2 ({unrowed})" + own_selected
+    assert line("native", called=()) == selected + f"provider kernels for 10 of its 13 blocks ({ten}), a reference chain for none" + own_selected
+    assert line("fe-cublas", called=()) == selected + f"no provider kernel, reference chains for 10 ({unrowed})" + own_selected
     assert line(called=(), draft__projection="torch_ref.linear").startswith(selected + "provider kernels for 7 of its 13 blocks (draft.pre_fc_norm, ")
-    assert f", reference chains for 5 (draft.projection selected there with --provider; {others}) and " in line(called=(), draft__projection="torch_ref.linear")
+    assert f", reference chains for 3 (draft.projection selected there with --provider; {others}) and " in line(called=(), draft__projection="torch_ref.linear")
     body = tuple(name for name in every.split(", ") + ["draft.embedding", "draft.attention.core", "draft.silu_mul"] if name != "draft.head.quantize")
     seven = ", ".join(name for name in every.split(", ") if name != "draft.head.quantize")
+    own_body = " and 2 on PyTorch's own launches, which a recorded step can hold (draft.embedding, draft.silu_mul)"
     assert line(called=body, judged=body) == (
-        f"the drafter ran 7 of its 13 blocks on provider kernels ({seven}: {judged}), 2 on reference chains ({unrowed})" + own + "; no pass of this run "
-        "called the other 3 blocks of its plan (draft.head.quantize, draft.head, draft.token_choice)"
+        f"the drafter ran 7 of its 13 blocks on provider kernels ({seven}: {judged}), 1 on reference chains ({unrowed})" + own_body + "; no pass of this "
+        "run called the other 3 blocks of its plan (draft.head.quantize, draft.head, draft.token_choice)"
     )
     assert line(called=tuple(name for name in every.split(", ") + ["draft.embedding", "draft.attention.core", "draft.silu_mul", "draft.head"])).endswith(
-        own + "; no pass of this run called the other 1 block of its plan (draft.token_choice)"
+        own_body + "; no pass of this run called the other 1 block of its plan (draft.token_choice)"
     )
+
+
+# =================================================================================================
+# a draft vocabulary whose count of ids the library's head multiply does not take
+# =================================================================================================
+def test_a_draft_vocabulary_of_ids_off_a_multiple_of_8_keeps_the_head_on_its_reference_multiply(monkeypatch, tmp_path):
+    """The library's 4-bit multiply takes a weight whose row count is a multiple of 8, and the rows of the drafter's head
+    are the ids its draft vocabulary keeps -- each once -- not the entries of its file.  The library's row of
+    ``draft.head`` serves a drafter of such a count alone.  A file of 65,536 entries that names one id twice gives 65,535
+    ids: on ``native`` the head is then the reference multiply and the token choice PyTorch's own launches -- in the
+    plan on every GPU class of the rows, in the printed table and in the last line of a run -- while the list of 65,536
+    distinct ids keeps the library's row and the entry of the token choice.  And a head on such a plan runs: the seeded
+    drafter on a list of 3,879 ids, loaded on the CPU, proposes the tokens its reference plan proposes."""
+    import json
+
+    from model_samples import Checkpoint, Session, TextIO
+    from model_samples.blocks import DeviceFacts, plan
+    from model_samples.qwen_dense import QwenDense, QwenDenseDrafter, configs
+    from model_samples.qwen_dense.drafter import DraftVocab
+
+    model = QwenDense()
+    aligned = list(range(4096, 4096 + 65536))
+    files = {"aligned": aligned, "one id twice": aligned[:-1] + aligned[:1]}  # 65,536 entries each; the second names its first id a second time
+    drafters = {}
+    for name, listed in files.items():
+        path = tmp_path / f"{name.replace(' ', '_')}.json"
+        path.write_text(json.dumps(listed))
+        drafters[name] = replace(QwenDenseDrafter.seeded(model), vocabulary=DraftVocab.read(str(path), model.geometry.vocab))
+    kept, short = drafters["aligned"], drafters["one id twice"]
+    assert (kept.vocabulary.listed, kept.vocabulary.repeated, kept.listed_ids) == (65536, 0, 65536)
+    assert (short.vocabulary.listed, short.vocabulary.repeated, short.listed_ids) == (65536, 1, 65535), "the ids a list keeps, not its entries"
+    head, choice = "draft.head", "draft.token_choice"
+
+    def planned(drafter, stack="native", cc=(10, 0)):
+        return plan(drafter.provider_table, drafter.regimes, DeviceFacts(cc), 1, 1, stack, model=drafter, source=drafter.table_source)
+
+    for cc in ((10, 0), (10, 3), (10, 7)):
+        on_kernels, on_chain = planned(kept, cc=cc), planned(short, cc=cc)
+        assert (on_kernels.rows[head].key, on_kernels.rows[choice].key) == ("flashinfer.mm_fp4_head", "fe.row_argmax_decode"), cc
+        assert (on_chain.rows[head].key, on_chain.rows[head].fallback) == ("torch_ref.linear", "reference chain"), (cc, "65,535 rows: not the library's")
+        assert (on_chain.rows[choice].key, on_chain.rows[choice].fallback) == ("torch.argmax+lookup", ""), "a list of another size: PyTorch's own launches"
+        others = [name for name in on_kernels.rows if name not in (head, choice)]
+        assert [on_chain.rows[name] for name in others] == [on_kernels.rows[name] for name in others], "no other block moves with the list"
+        assert head in on_kernels.provider_parts() and head not in on_chain.provider_parts() and choice not in on_chain.provider_parts()
+        assert planned(short, "fe-entries", cc).rows[head] == planned(kept, "fe-entries", cc).rows[head], "the other stacks never had the library's row"
+    # the row says what it serves, and the width it names is the drafter's own: the count of its ids past a multiple of 8
+    library = kept.provider_table[head][0]
+    assert library.key == "flashinfer.mm_fp4_head" and ("listed_ids_modulo_8", 0) in library.widths and configs.DRAFT_HEAD_IDS_MULTIPLE == 8
+    assert library.serves == "any row count, hidden 5120, a draft vocabulary of a multiple of 8 ids"
+    assert (kept.listed_ids_modulo_8, short.listed_ids_modulo_8) == (0, 7) and library.serves_model(kept) and not library.serves_model(short)
+    # the printed table of the plan: the head on its chain, counted as a fallback
+    text = planned(short).table().splitlines()
+    lines = {line.split()[0]: line for line in text[1:14]}
+    assert lines[head].split()[1:4] == ["1", "PyTorch", "torch_ref.linear"] and lines[head].endswith("fallback: reference chain"), lines[head]
+    assert text[-2] == "  by provider: cuDNN FE 8 | FlashInfer 1 | fallbacks 1 (PyTorch chains 1) | PyTorch 3 | unverified in CI: 1", text[-2]
+    assert planned(kept).table().splitlines()[-2] == "  by provider: cuDNN FE 9 | FlashInfer 2 | PyTorch 2 | unverified in CI: 3"
+
+    # the last line of a run, and the bytes of a pass: the seeded drafter of the reduced model on a list of 3,879 ids, and on its own of 3,880
+    monkeypatch.setattr(sys, "path", list(sys.path))  # the program puts its folder, samples/models, on the path
+    spec = importlib.util.spec_from_file_location("the_program_of_the_unaligned_list", MODELS / "run.py")
+    program = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(program)
+    _stand_ins(monkeypatch)
+    reduced = QwenDense.reduced()
+    reduced.provider_table = _on_chains(reduced)  # the model's plans of a checked stack, resolved on the CPU
+    seeded = QwenDenseDrafter.seeded(reduced, seed=7)
+    odd = replace(seeded, vocabulary=DraftVocab.seeded(reduced.geometry.vocab, rows=3879, seed=7))
+    assert (seeded.listed_ids, odd.listed_ids, odd.listed_ids_modulo_8) == (3880, 3879, 7)
+    _on_stated_facts(monkeypatch)
+    io = TextIO.synthetic(reduced.geometry.vocab)
+
+    def last_line(drafter):
+        session = Session(reduced, io, draft_tokens=3, drafter=drafter, stack="native", device="cpu")
+        session.resolve()
+        return session, program._drafter_line(session, tuple(session.draft_plan.provider_parts()), tuple(session.draft_plan))
+
+    judged = "judged against the reference on the line of the drafter's passes"
+    own = " and 3 on PyTorch's own launches, which a recorded step can hold (draft.embedding, draft.silu_mul, draft.token_choice)"
+    nine = "draft.pre_fc_norm, draft.projection, draft.norm_quantize, draft.attention.prepare, draft.attention.core, draft.gate_quantize, "
+    nine += "draft.activation_quantize, draft.final_norm, draft.head.quantize"
+    session, line = last_line(odd)
+    assert session.draft_plan.rows[head].key == "torch_ref.linear" and not session.draft_plan[head].stored_weights
+    assert line == (
+        f"the drafter ran 9 of its 13 blocks on provider kernels ({nine}: {judged}), 1 on reference chains (the drafter's table names no kernel for "
+        "them in this run)" + own
+    )
+    session, line = last_line(seeded)
+    assert session.draft_plan.rows[head].key == "flashinfer.mm_fp4_head" and session.draft_plan[head].stored_weights
+    assert line == f"the drafter ran 10 of its 13 blocks on provider kernels ({nine}, draft.head: {judged}), none on a reference chain" + own
+
+    # and the head of a pass on such a plan runs, on the CPU: the head's blocks as the table has them, every other block on its reference row
+    weights = odd.load(Checkpoint.synthetic(odd, seed=7), "cpu")
+    table = {
+        name: rows if name in (head, choice) else [replace(next(row for row in rows if "reference" in row.stacks), stack=configs.EVERY)]
+        for name, rows in odd.provider_table.items()
+    }
+    facts = DeviceFacts((10, 0), "stated device", 148, 0, 0)
+    native, reference = (
+        plan(table, odd.regimes, facts, 1, 1, stack, model=odd, options={"device": "cpu"}, source=odd.table_source) for stack in ("native", "reference")
+    )
+    assert (native.rows[head].key, native.rows[choice].key) == ("torch_ref.linear", "torch.argmax+lookup")
+    rows = (torch.randn((2, odd.geometry.hidden), generator=torch.Generator().manual_seed(5)) * 1.5).to(BF16)
+    proposed = odd.propose(lambda name, index, *operands: native[name](*operands), weights, rows)
+    assert tuple(proposed.shape) == (2,) and all(token in odd.vocabulary.ids for token in proposed.tolist())
+    assert proposed.tolist() == odd.propose(lambda name, index, *operands: reference[name](*operands), weights, rows).tolist()
+
+
+def test_the_checks_of_a_request_that_ends_at_its_first_new_token_ask_no_call_of_the_token_choice(monkeypatch):
+    """The rule of the checks that asks for a judged call only of the blocks a pass ran, for the head's block this table
+    serves on an entry of its own: the token choice.  A drafter with one block of the body and the token choice on
+    entries' rows (stand-ins), in a session on the CPU.  A request that ends at its first new token ran the body over
+    its prompt and the head of no pass: its checks judge the body's block, ask nothing about the token choice, and
+    hold.  The checks of a run that made steps judge both.  With the passes run untapped the first fail by the body's
+    block alone and the second by both.  The library's two calls of ``native`` have no stand-in on the CPU; the rule
+    reads the wiring, where the attention core is a call of the body and the head's multiply stands between the
+    head's quantise and the token choice."""
+    from model_samples import tie_out
+
+    calls, both = [], ("draft.activation_quantize", "draft.token_choice")
+    _, session, prompts, stream = _session(monkeypatch, calls, entries=both)
+    assert [name for name, row in session.draft_plan.rows.items() if row.band != "same"] == list(both)
+    assert session.draft_plan.rows["draft.token_choice"].band == "bitwise"
+    wiring = [block for block, _ in session.drafter.wiring()]
+    body, head = wiring[: session.drafter.body_calls()], wiring[session.drafter.body_calls() :]
+    assert head == ["draft.head.quantize", "draft.head", "draft.token_choice"] and "draft.attention.core" in body and not set(head) & set(body)
+    of_the_passes = "  blocks            the drafter's passes: "
+    inside = "provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS"
+    unjudged = "was judged against its reference block, and the drafter's plan serves"
+
+    def checked(whole):
+        """One request on the session -- to its first new token, or a whole run -- and its checks: what they say of the passes."""
+        session.reset(fresh=True)
+        del calls[:]
+        if whole:
+            _loop(session, prompts, stream)
+        else:
+            session.read(session.prefill(prompts))
+        # of the request alone (the checks replay it behind this line): the launches of the two entries, told apart by what they were handed
+        steps, launched = session.record.count, ["choice" if "ids" in handed else "quantise" for what, handed in calls if what == "launch"]
+        checks = tie_out.run_checks(session, prompt_tokens=4)
+        return checks, steps, launched, [line[len(of_the_passes) :] for line in checks.lines if line.startswith(of_the_passes)]
+
+    # the request ends at its first new token: three passes over the prompt, each a body, and no head -- no launch of the token choice
+    ended, steps, launched, said = checked(whole=False)
+    assert steps == 0 and launched == ["quantise"] * 3, launched
+    assert ended.ok and ended.drafter_judged == both[:1] and said == [f"1 of 1 {inside}"], ended.text()
+    assert not any(line.endswith("    FAIL") for line in ended.lines), ended.text()
+    # a run that made steps behind its prompt: every pass in front of a verify step has a head, and both blocks are judged
+    run, steps, launched, said = checked(whole=True)
+    assert steps > 0 and "choice" in launched
+    assert run.ok and run.drafter_judged == both and said == [f"2 of 2 {inside}"], run.text()
+
+    # the passes run untapped: a block a pass ran in front of a held step is owed a judged call, and no other block is
+    class Untapped(tie_out.BlockTap):
+        def __call__(self, name, layer, block, operands):
+            if self.plan is session.draft_plan:
+                return block(*operands)
+            return super().__call__(name, layer, block, operands)
+
+    monkeypatch.setattr(tie_out, "BlockTap", Untapped)
+    ended, _, _, said = checked(whole=False)
+    assert not ended.ok and ended.drafter_judged == (), ended.text()
+    assert said[1:] == [f"no call of draft.activation_quantize {unjudged} it on a provider    FAIL"], ended.text()
+    run, _, _, said = checked(whole=True)
+    assert not run.ok and said[1:] == [f"no call of {', '.join(both)} {unjudged} them on a provider    FAIL"], run.text()

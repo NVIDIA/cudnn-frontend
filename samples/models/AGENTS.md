@@ -244,14 +244,23 @@ does not hold is printed as not known and ignored, so a new name for one of them
     the report keeps no id of another process. A lock is the operator's declaration: it is printed as declared, held
     against the observed clock in both directions, and never set.
 20. **A replayed step is the step, and it is held to the step launched from Python.** Whether a step is recorded is the
-    plan's data (`Block.captures`, `Plan.recordable`), decided before the load; only the plain decode step is. Every
+    plan's data (`Block.captures`, `Plan.recordable`), decided before the load. Two steps are: the plain decode step,
+    and the verify step of a session with a drafter, with the decode step of its prompt. Every
     session prints exactly one line behind its load: that its step is recorded, or that it is launched from Python,
-    with the reason. A recording the installation declines is a net under that data: the session is left as it was,
+    with the reason; a part of a step that stays launched from Python is named in that line with its count. A recording the installation declines is a net under that data: the session is left as it was,
     PyTorch's current stream put back, the reason printed.
     - Nothing a recorded step reads is selected by a host integer: the ids and the position rows stand at fixed
       addresses (`state.Cursor`) and the step's own last launches write them. What a step launched from Python has
       for free is code in front of every replay, each with a host test: the capacity test, the ids the caller handed
       over, the host integer of the cursor against the state's position, the state the sequence was recorded on.
+    - A count a step keeps is device memory before the step is recorded: the recorded verify step forms it by the
+      rule the host applies to its one read, writes the rows the next step reads, and moves on by it. The host
+      records the same count; any other is an error, never a correction.
+    - What a recorded step reads at a fixed address has ONE writer outside a recording, in front of the replay, from
+      the host's account of the run; a reset in place and a restored snapshot write none of it. The writes are
+      counted and the count is a check: a writer that writes every time repairs a wrong tail and hides it.
+    - The step launched from Python reads none of those buffers and runs none of those launches. It is the reference:
+      a tail run by both arms is wrong in both and passes.
     - A replayed step returns the ids buffer its next lookup reads, and the session copies into that buffer any
       other tensor it is handed. What a caller hands back is then fed by construction, however it was changed.
       Never skip that copy on the word that a tensor is unchanged -- that it is the one a step returned, or that
@@ -480,7 +489,8 @@ The verify step feeds several tokens per sequence in one launch sequence (`Sessi
 - Apply a one-token band token by token: the reference starts every token from the state the kernel wrote for the token
   before (`gdn_verify_step(anchor=)`), and a cell is one value head of one sequence over its tokens. Never loosen the band.
 - One token per sequence is the layout of several at `T = 1`; a host test checks the shapes.
-- Keeping tokens launches nothing: the kept count is a host number, the kernel reads a row of a constant table.
+- In a step launched from Python keeping tokens launches nothing: the kept count is a host number, the kernel reads a
+  row of a constant table. A recorded verify step forms the count on the device and writes that row itself (rule 20).
 - Kernel operands start 16-byte aligned: a sequence run alone gets its own slot tensors; kept-count rows pad to four.
 - A decline names the row for the step asked (the block's row for that tokens count, else its last such row).
 - Compare two runs on a block's state only where both fed the same rows; elsewhere print, and a line that gated nothing
@@ -550,9 +560,9 @@ The checkpoint's drafter got its draft pass on reference blocks first (`QwenDens
 
 ## What moving the drafter's first blocks onto kernels taught
 
-Four blocks of a draft pass are entries of the package on the checked stacks (`configs.DRAFTER_PROVIDERS`: the attention
-preparation, the per-row 8-bit quantise, the final norm, the head's 4-bit quantise; the key
-`fe.row_quantize_fp8_decode` is new). The detectors are host tests of
+The first four blocks of a draft pass on kernels are entries of the package on the checked stacks
+(`configs.DRAFTER_PROVIDERS`: the attention preparation, the per-row 8-bit quantise, the final norm, the head's 4-bit
+quantise; the key `fe.row_quantize_fp8_decode` is new). The detectors are host tests of
 `test/python/misc/test_model_samples_drafter_kernels.py` unless another file is named.
 
 - A pass has two row counts, so the drafter has two plans: one row per sequence, and the rows of a verify step for the
@@ -596,6 +606,51 @@ preparation, the per-row 8-bit quantise, the final norm, the head's 4-bit quanti
   class its table has no kernel row for, on constructed records. A device of another class remains the only proof of
   what a library launches there. Detector:
   `test_a_drafter_on_chains_alone_owns_what_cublas_launches_for_a_reference_multiply` (`test_model_samples_verify.py`).
+  Chains there are the rows that name no kernel: ten reference chains, and SiLU x up and the token choice over the
+  listed rows, which are PyTorch's own launches; the check holds all twelve by family.
+
+## What moving the drafter's attention core, head and token choice onto kernels taught
+
+On `native` the attention core of a draft pass is the library's paged decode attention over the drafter's own pool and
+its head the library's 4-bit multiply on the listed rows; on both checked stacks the token choice of a list of 65,536
+ids is `cudnn.RowArgmaxDecode` (`configs.DRAFTER_PROVIDERS`; the key `fe.row_argmax_decode` is new). The detectors are
+host tests of `test/python/misc/test_model_samples_drafter_kernels.py` unless another file is named.
+
+- A width can be the model's own and no layer's -- the size of a drafter's list. A row names it like a field of the
+  geometry (`widths=(("listed_ids", 65536),)`) and `blocks.width_of` reads either. An entry that serves one width gets
+  a row that claims that width alone; never widen a row past what its entry was validated at to make a default run
+  reach it. Detector: `test_the_row_argmax_entrys_adapter_over_a_stand_in_entry`,
+  `test_the_drafters_plan_its_table_and_its_keys` (`test_model_samples_plan.py`).
+- A row no seeded run can reach -- the reduced list is smaller than its width -- is held on the host over a stand-in
+  of its entry and is printed `unverified in CI` (`ci=False`); the record says which run launched its kernel.
+  Detector: the same two tests.
+- A block that is PyTorch's own launches is not a reference chain. Its row names no `fallback`, its block says
+  `captures = True`, and the run's last line counts it apart. The kernel check holds its launches by family, under
+  the relation it calls `fallback`: that word is the check's for the relation, never the row's. Detector:
+  `test_a_run_says_which_blocks_of_its_drafter_a_provider_served`, `test_a_plan_says_whether_its_step_can_be_recorded`
+  (`test_model_samples_plan.py`).
+- A weight a kernel reads in another layout is a second stored layout of the load, and the family declares it
+  (`QwenDenseDrafter.laid_out`). The session asks the plan whether a block reads one (`Session._draft_layouts`), the
+  memory sentence counts it (`layout_bytes`), and a load without copies refuses it; the session names no block and no
+  weight of a family. Detector: `test_the_drafters_pass_its_counts_its_rows_and_its_memory`
+  (`test_model_samples_drafter.py`), `test_the_memory_sentence_with_the_drafter` (`test_model_samples_verify.py`).
+- An entry that returns a vector of its own, written again by its next call, is handed a vector of the call's: the
+  checks keep the results of several calls. Detector: `test_the_row_argmax_entrys_adapter_over_a_stand_in_entry`.
+- An entry that compiles one kernel per kind of operand is built whole while the run is planned (`first_use` calls
+  its `compile()`), so no step compiles. A new kernel family gets its pattern in `census.FAMILIES` ahead of the
+  catch-all of the package. Detector: `test_canonical_ids_of_the_kernel_families_a_sample_launches`
+  (`test_model_samples_census.py`).
+- The lines that write the passes out a second time run at the session's launch shape (`tie_out._Shadow`): a
+  library's kernel states no equality between its row counts. Detector:
+  `test_the_passes_are_written_out_a_second_time_at_the_sessions_row_counts` (`test_model_samples_verify.py`).
+- A library row of the drafter reuses the adapter of the model's row and nothing else of the model. Read every
+  `self.model.geometry.vocab` of an adapter before a second model uses it (`MmFp4HeadBlock._shape`). Detector: the
+  GPU cell `test_the_librarys_attention_reads_the_drafters_cache_past_its_first_page`.
+- A row that moves from a chain to an exact kernel takes away the declaration of everything the loop launched under
+  its family. List those launches before the move and declare them as the host path at the site they stand at
+  (`census.WINDOW`, `census.passes`: the last call of the last pass, of no earlier one). Detector:
+  `test_the_kernel_check_lists_the_window_behind_a_token_choice_on_an_entry`; on a device, a checkpoint run with
+  draft tokens.
 
 ## What the drafter's row-scaled kernel rows taught
 
@@ -633,11 +688,13 @@ A session that is handed the drafter runs the whole step of speculative decoding
   snapshotted and restored with the model's; a cache kept beside the state would have carried the first prompt set into the second, and a stale position reads without error.
 - `verify` on a session with a drafter is refused; the caller-drafted step is `speculate(force=)`.
 - A check that calls the function it checks holds nothing. The second run of the passes never calls `draft`: it writes
-  the passes out at one row per call from its own books; its lines hold what a step hands its passes, not arithmetic.
+  the passes out from its own books, at the row counts the session launches them at (a kernel may be another at
+  another row count: bytes are compared at one launch shape); its lines hold what a step hands its passes, not arithmetic.
 - `drafter cache` and `draft proposals` each catch defects the other misses. Eight wrong passes, each in a loop that still emits the plain session's ids, hold that split in a host test.
 - The window of a step is the session's. An emitted drafted token reaches no comparison line; the run's ids against the
   plain run's do.
-- A traced step is the step the loop runs. It is `speculate`'s own code fed the recorded drafted tokens.
+- A traced step is the step the loop runs, launched from Python: `speculate`'s own code fed the recorded drafted
+  tokens. Where the run's verify steps were replays the traced steps are not, and the report says so.
 - The comparison counts launches of one kernel id without placing them (embedding lookups share an id).
 - An arm that shifts an input is not one that takes it away. On the checkpoint, on the cuDNN Frontend rows, the loop kept 3.22 tokens a step; with zeros in the place of the hidden row 1.04, with the rows of another text 1.05, with the two halves in front of the first multiply exchanged 1.00; with a later pass one position off, 3.25. `draft proposals` is the line that holds later passes' positions.
 - State working memory as arithmetic, then measure: the allowance of a pass is twice the largest such chunk, 1.33 GiB at the published widths (a reference multiply's fp64 chunk). On the checkpoint, on the cuDNN Frontend rows, the run asked for about 43.3 GiB, reserved 40.0 GiB and grew the device by 40.2 GiB, the GPU otherwise empty.
@@ -670,6 +727,42 @@ configuration key by key, the comparison with decode steps and the checks of eve
 - A refusal belongs where the object is built. `Session` refuses a checkpoint's drafter without a checkpoint and a
   drafter of other widths, before a plan.
 - A stand-in that rounds otherwise is not given the product's band. The test says which line fails at the default.
+
+## What the performance mode with draft tokens taught
+
+`run.py --perf --draft-tokens N` reports the decode rate of the loop of speculative decoding at one count of draft
+tokens (`model_samples/perf_draft.py`; schema `model-sample-performance-draft/1`). The detectors are host tests of
+`test/python/misc/test_model_samples_perf_draft.py` unless another file is named.
+
+- A second mode is a second module with a schema of its own. It reads the plain mode's public helpers
+  (`perf.Protocol`, `record_class`, `summary`, `write_report`, `wrapped`, `packed`, `id_bytes`) and `observe`; the
+  plain mode's file, statistics and schema stay as they are, and an ordinary run imports neither module. Detector:
+  `test_the_speculative_sample_on_native_to_its_last_line` (`test_model_samples_census.py`).
+- No profiler pass stands in front of a timed request. The checked request runs without its traced pass
+  (`_speculate(traced=False)`), its checks leave the kernels to the mode (`run_checks(kernels=tie_out.DEFERRED)`),
+  and the mode traces a request of its own behind the last timed one. Detector:
+  `test_no_profiler_before_the_last_timed_request_and_the_run_says_its_steps_are_launched_from_python`.
+- A rate is formed from the time per new token, never from a step: a step yields one new token to one more than
+  the count of draft tokens. The screen prints both, each under its name. Detector:
+  `test_the_rate_is_formed_from_the_time_per_new_token_and_never_from_a_step`.
+- A run that is launched from Python says so and never calls itself controlled: before the load, on the screen, and
+  as a reason of the record class (`performance_claim_eligible: false`). A reduced model prints no rate, because its
+  acceptance is scheduled. Detector: the test of the profiler pass above, and
+  `test_a_model_that_is_not_reduced_prints_its_rate_and_still_calls_itself_orientation`.
+- A count the mode fixes is not raised by a default of the ordinary run. With `--perf` the seeded count is the one
+  that was typed; a count below the schedule's is an `ERROR` that names `--perf-steps` and the count to type.
+  Detector: `test_the_performance_mode_with_draft_tokens_to_its_last_line` (`test_model_samples_census.py`).
+- The mode's own check is of what a timed request computed: its token ids and the count every step kept, against the
+  checked request's. A difference fails the run and prints no rate. Detector:
+  `test_a_timed_request_that_does_not_give_the_checked_requests_tokens_prints_no_rate`.
+- The text of the checked request is written once, behind the report: the loop hands it back
+  (`_speculate(later=)`) and the mode writes it (`run(sink=, text=)`). Detector:
+  `test_a_model_that_is_not_reduced_prints_its_rate_and_still_calls_itself_orientation`, and
+  `test_the_speculative_loop_writes_the_tokens_a_step_kept_and_ends_inside_a_step_at_an_end_token`
+  (`test_model_samples_text.py`).
+- Render the screen in a test with the longest prefix a line can carry (`reduced model:`). A test of `main()` in
+  the mode asks nothing of the machine it runs on: the observation's tool is replaced by a name no machine has.
+  Detector: `test_the_performance_mode_with_draft_tokens_to_its_last_line` (`test_model_samples_census.py`).
 
 ## What the rows a library serves taught
 
@@ -815,3 +908,54 @@ A prompt pass feeds a chunk of every sequence at once and is held to the decode 
   above. The GPU test holds the measured peak of the largest pass against it.
 - A pass on reference chains makes the load keep a bf16 copy of every weight it multiplies on. That is the price of
   the route on a provider stack until its kernel rows land, and the memory sentence counts it.
+
+## What recording the verify step taught
+
+The verify step of a session with a drafter and the decode step of its prompt are recorded launch sequences
+(`loop.py`: `Session.record_step`, `_keep`, `_hand_over`); the drafter's passes stay launched from Python.
+
+Each lesson with the test that fails where it is not kept (`test/python/misc/test_model_samples_plan.py` unless said;
+the device cell is `test_the_recorded_verify_step_is_the_step_launched_from_python_at_every_kept_count` of the GPU
+test, by its line).
+
+- What a recorded step writes for its host is written in front of everything that writes its source: the pair is
+  copied before the keep overwrites the window's token 0. The order is the pass's Python, so a host test holds it.
+  Detector: `test_a_planted_fault_of_the_recorded_verify_step_fails_its_own_line` (the pair written behind the keep
+  fails the pair alone); the device cell's line `fault: pair written behind the keep`.
+- A planted fault needs stand-ins that compute with what they read. A stand-in that asserts the rows it is handed
+  turns every fault into the same error and shows nothing about which line fails. Detector: the same test, whose
+  four faults fail four different sets of lines.
+- Under forced drafts no line of the verify step depends on the drafter. What holds the passes behind a replayed
+  step is their own bytes, pass by pass, through the drafter's tap -- which does not stop the replay. Detector: the
+  device cell's line `mixed`.
+- A walk that holds a recorded verify step makes the orders of kept counts by name -- none behind none, all behind
+  all, none behind all, all behind none -- before it draws (`tie_out.kept_schedule`): a schedule that cycles through
+  the counts, as the forced run of the program does, makes one of them. Detector:
+  `test_a_recorded_speculative_request_is_the_request_launched_from_python` (its first assertion holds the four
+  orders in the schedule).
+- A second request on the same state, steps launched from Python between replays and a restored snapshot are each a
+  cell: a hand-over that serves the first request alone passes every test of one request. Detector:
+  `test_a_replay_that_does_not_follow_a_replay_is_handed_the_run_by_the_hosts_account` (its three cases, each with
+  the hand-over skipped); the device cell's lines `reset`, `from python`, `restored` and the two `fault: hand-over
+  skipped ...`.
+- A hand-over that writes in front of every replay repairs a wrong tail and hides it: its writes are counted, and
+  the count is the check. Detector: `test_a_hand_over_that_writes_every_time_hides_a_wrong_keep_and_fails_its_count`;
+  the run's own third `recorded step` line.
+- The entry of the verify step sizes its reader tickets by its sequences, not by its rows: state what a recording
+  holds from the entry's own arithmetic. Detector:
+  `test_model_samples_census.py::test_the_fused_verify_steps_adapter_states_the_fill_of_its_reader_tickets`.
+- A fault planted in a recorded step keeps the launches the step states. One that drops so many of PyTorch's own
+  that none is left for the token choice never reaches the line it is planted for: the sequence is refused where it
+  is recorded, on a GPU alone -- a host stand-in counts nothing, so the same plant passes there and fails the device
+  cell. Detector: the device cell's line `dropped`.
+- A launch MORE in a recorded sequence, or ONE fewer of PyTorch's own, is not refused where the step is recorded:
+  PyTorch's own launches are counted together, and a surplus one counts as a larger token choice, a missing one as a
+  smaller. Detector: the device cell's line `census`, which holds the token choice of both recorded sequences to its
+  two launches; on the host `test_the_page_says_what_is_refused_where_a_step_is_recorded`.
+- The tail a recorded step leaves is read behind a replay. Behind a last step launched from Python the buffers hold
+  what the last replay left, not the request's end: the parts are then not judged, and the line says so. Detector:
+  `test_the_tail_of_a_recorded_verify_step_is_judged_behind_a_replay_alone`.
+- The window's token 0 is held at every step, not behind the last one alone: the pair the host read of a step starts
+  with the greedy id of the row the step in front kept. Detector:
+  `test_a_run_whose_verify_steps_were_replays_says_what_it_recorded_and_what_it_did_not` (the fourth `recorded step`
+  line fails at the step whose window was changed).
