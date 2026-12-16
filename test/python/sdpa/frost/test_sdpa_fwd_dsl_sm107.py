@@ -3233,8 +3233,8 @@ def test_shared_d256_body_gate_is_wired_through_every_layer():
     assert "epilogue_gate=EPILOGUE_GATE" in src and src.count("issue_gate_load(") == 0  # the issue sites live in the TMA-LDG group
     assert inspect.getsource(mod._tmaldg_warp_group).count("issue_gate_load(sGate, tma_gate, bars.mb_gate_full") == 2, "both arms of the tile loop"
     kparams = inspect.signature(mod._kernel).parameters
-    # the gate descriptor and the origins, then the bias / kv_mask operands appended after them
-    assert list(kparams)[-6:] == ["tma_gate_desc", "thd_origins", "kv_mask_tensor", "inv_scale_softmax", "bias_tensor", "o_scale"]
+    # the gate descriptor and the origins, then the bias / kv_mask operands and the batch-invariant key mask appended after them
+    assert list(kparams)[-7:] == ["tma_gate_desc", "thd_origins", "kv_mask_tensor", "inv_scale_softmax", "bias_tensor", "o_scale", "key_mask"]
     assert kparams["tma_gate_desc"].default is None
     hparams = list(inspect.signature(mod._host).parameters)
     assert hparams[-6:] == ["gate_ptr", "gate_strides", "thd_origin_ptrs", "thd_origin_specs", "o_scale", "stream"]
