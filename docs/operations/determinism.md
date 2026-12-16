@@ -152,7 +152,7 @@ arbitrary user callbacks.
 | `MoeEp.training_backward_with_wgrad` | bprop and wgrad | MXFP8 E4M3 compute, BF16 or MXFP8 combine, BF16 dW, FP32 dprob | Unsupported | Unsupported | Graph replay repeatability verified for the tested EP1/EP2/EP4 and two-node EP8 cases on DSL 4.8.0 and 4.8.1. FP32 dprob uses a numerical tolerance. Batch invariance is unverified. |
 | `AttentionGateQuantDecode` (attention gate + quantize decode step) | fprop (inference step) | BF16 in; FP8 E4M3 out | Unsupported | SM103: Supported; SM100: Unverified | Supported |
 | `AttentionGateRowQuantDecode` (attention gate + per-row FP8 quantization of decode rows) | fprop (inference step) | BF16 in; FP8 E4M3 codes with one FP32 scale per row out | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
-| `Fp8ProjectionDecode` (FP8 split-K projection for decode rows) | fprop (inference step) | FP8 E4M3 in, one FP32 scale; BF16 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Supported at `ProjectionGeometry(4608, 8192)` and `(8192, 2048)`, Unverified at the other served geometries | Supported at `ProjectionGeometry(4608, 8192)` and `(8192, 2048)`; Unverified at the other served geometries |
+| `Fp8ProjectionDecode` (FP8 split-K projection for decode rows) | fprop (inference step) | FP8 E4M3 in, one FP32 scale; BF16 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Supported at `ProjectionGeometry(4608, 8192)`, `(8192, 2048)`, `(16384, 5120)` and `(14336, 5120)`, Unverified at `(5120, 6144)` | Supported at `ProjectionGeometry(4608, 8192)`, `(8192, 2048)`, `(16384, 5120)` and `(14336, 5120)`; Unverified at `(5120, 6144)` |
 | `Fp8ProjectionDecode` with `scale_form="per_channel_row"` (the same projection with one scale per weight row and one per activation row) | fprop (inference step) | FP8 E4M3 in, one FP32 scale per weight row and one per activation row; BF16 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `AddNormQuantDecode` (add + RMSNorm + quantize decode step) | fprop (inference step) | BF16 in; BF16, FP8 E4M3 (a static scale, or one scale per row) or NVFP4 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `NormPairQuantDecode` (two RMSNorms + per-row FP8 quantization of both halves for decode rows) | fprop (inference step) | BF16 in; FP8 E4M3 codes with one FP32 scale per row out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
@@ -834,14 +834,18 @@ for replay, batch-invariance, and stress-test results.
   at split 4 and at split 2, `ProjectionGeometry(16384, 5120)` and
   `ProjectionGeometry(14336, 5120)` at split 1). Another split is another byte
   class and another entry; the status holds per entry. The evidence differs by
-  class. `ProjectionGeometry(4608, 8192)` and `ProjectionGeometry(8192, 2048)`
-  are verified on cc 10.0 (148 SMs), cc 10.3 (a GB300, 152 SMs) and cc 10.7 (a
-  VR200-class part, 212 SMs). The other three geometries are verified on
-  cc 10.0 only: the entry admits them on cc 10.3 and cc 10.7, where they have
-  not been run. Goldens are committed for one cc 10.3 runtime (the first three
-  classes) and for one cc 10.0 runtime (all seven); on any other runtime the
-  status rests on the replay and batch-invariance cells and the golden
-  comparison is not covered. The per-channel-row scale form
+  class. `ProjectionGeometry(4608, 8192)`, `ProjectionGeometry(8192, 2048)`,
+  `ProjectionGeometry(16384, 5120)` and `ProjectionGeometry(14336, 5120)` are
+  verified on cc 10.0 (148 SMs), cc 10.3 (a GB300, 152 SMs) and cc 10.7 (a
+  VR200-class part, 212 SMs). `ProjectionGeometry(5120, 6144)` is verified on
+  cc 10.0 only: the entry admits it on cc 10.3 and cc 10.7, where its replay
+  and batch-invariance cells have not been run. Goldens are committed for one
+  cc 10.0 runtime (all seven classes),
+  for two cc 10.3 runtimes (the first three classes on one, the classes of
+  `ProjectionGeometry(16384, 5120)` and `ProjectionGeometry(14336, 5120)` on
+  the other) and for one cc 10.7 runtime (those two classes); where a runtime
+  has no file of a class the status rests on the replay and batch-invariance
+  cells and the golden comparison is not covered. The per-channel-row scale form
   (`scale_form="per_channel_row"`: one fp32 scale per weight row times one per
   activation row, the product formed first in fp32, then the sum times it) is
   another numerics attribute fixed when the entry is built, and five more
