@@ -99,21 +99,26 @@ def sparse_attention_forward(
         v: bf16 ``[Tk, Hkv, 128]`` values, laid out like ``k``.
         block_ids: int32 ``[Hkv, Tq, 16]``: the blocks each KV head and query token attends to, numbered from the
             start of the token's key range. ``-1`` marks an empty slot anywhere in a row; the order within a row is
-            free; an id appears at most once per row; the token's own block ``pos // block_size`` must be present.
-            Each KV head's ``[Tq, 16]`` rows are dense; the KV-head stride is free.
-        cu_seqlens_q: int32 ``[B + 1]`` offsets of each segment's queries in ``q``.
+            free; an id appears at most once per row; a row that is not all ``-1`` holds the token's own block
+            ``pos // block_size`` (an all ``-1`` row attends to nothing). Each KV head's ``[Tq, 16]`` rows are dense;
+            the KV-head stride is free.
+        cu_seqlens_q: int32 ``[B + 1]`` offsets of each segment's queries in ``q``, from 0 to ``Tq``.
         cu_seqlens_k: int32 ``[B + 1]`` offsets of each segment's keys in ``k`` and ``v``.
         fragment_indices: optional int32 ``[B]``. Segment ``b`` reads keys
             ``k[cu_seqlens_k[fragment_indices[b]] : cu_seqlens_k[b + 1]]``, so the context-parallel fragments of a
-            document share one copy of its keys by pointing at its first segment. Default: segment ``b`` reads
-            ``k[cu_seqlens_k[b] : cu_seqlens_k[b + 1]]``.
+            document share one copy of its keys by pointing at its first segment: ``fragment_indices[b]`` is ``b``, or
+            ``fragment_indices[b - 1]`` for a segment that continues the previous segment's document. Different
+            documents' key ranges do not overlap. Default: segment ``b`` reads ``k[cu_seqlens_k[b] :
+            cu_seqlens_k[b + 1]]``.
         block_size: keys per block; 128.
         softmax_scale: scale of ``q @ k^T`` before the softmax; default ``128 ** -0.5``.
         metadata: a ``SparseAttentionMetadata`` built from these ``block_ids``, ``cu_seqlens_q``, ``cu_seqlens_k``,
             ``fragment_indices`` (the same tensor objects) and the same ``block_size``; reused
             instead of being rebuilt.
-        out: optional contiguous ``[Tq, Hq, 128]`` buffer in ``q``'s dtype to write the output into.
-        lse_out: optional contiguous fp32 ``[Tq, Hq]`` buffer to write the LSE into.
+        out: optional contiguous ``[Tq, Hq, 128]`` buffer in ``q``'s dtype to write the output into; it may not share
+            memory with an input.
+        lse_out: optional contiguous fp32 ``[Tq, Hq]`` buffer to write the LSE into; it may not share memory with an
+            input or ``out``.
         stream: the ``CUstream`` to launch on; default torch's current stream on ``q``'s device.
 
     Returns:
@@ -145,8 +150,9 @@ def sparse_attention_forward(
     scale = check_sparse_attention_inputs(q, k, v, metadata, softmax_scale)
     device = q.device
     tokens, num_q_heads, head_dim = q.shape
-    out = check_output("out", out, q.shape, q.dtype, device)
-    lse_out = check_output("lse_out", lse_out, (tokens, num_q_heads), torch.float32, device)
+    inputs = (q, k, v, metadata.block_ids, metadata.cu_seqlens_q, metadata.cu_seqlens_k, metadata.fragment_indices)
+    out = check_output("out", out, q.shape, q.dtype, device, inputs=inputs)
+    lse_out = check_output("lse_out", lse_out, (tokens, num_q_heads), torch.float32, device, inputs=inputs + (out,))
     _check_runtime("sparse_attention_forward", device)
     from cudnn._device import device_info
 
@@ -182,7 +188,6 @@ def indexer_forward(
     cu_seqlens_k: torch.Tensor,
     *,
     fragment_indices: torch.Tensor | None = None,
-    max_seqlen_k: int | None = None,
     top_k: int = TOP_K,
     block_size: int = BLOCK_SIZE,
     softmax_scale: float | None = None,
@@ -202,15 +207,14 @@ def indexer_forward(
         qi: bf16 ``[Tq, H, 128]`` index queries, contiguous; ``H`` is 1, 2, 4, 8 or 16.
         ki: bf16 ``[Tk, 1, 128]`` index keys, contiguous, shared by the index heads.
         cu_seqlens_q, cu_seqlens_k, fragment_indices: the segments, as in ``sparse_attention_forward``.
-        max_seqlen_k: optional host int, at least every segment's key-range length
-            ``cu_seqlens_k[b + 1] - cu_seqlens_k[fragment_indices[b]]``. It bounds the scratch and the bucket scan;
-            default ``Tk``, which is always enough.
         top_k: selected blocks per token and index head; 16.
         block_size: keys per block; 128.
         softmax_scale: scale of the index scores, positive; default ``128 ** -0.5``.
         block_ids_out: optional contiguous int32 ``[H, Tq, top_k]`` buffer to write the selection into.
         lse_out: optional contiguous fp32 ``[Tq, H]`` buffer to write the LSE into.
         stream: the ``CUstream`` to launch on; default torch's current stream on ``qi``'s device.
+
+    The output buffers may not share memory with an input or with each other.
 
     Returns:
         ``TupleDict`` with, in order:
@@ -226,23 +230,24 @@ def indexer_forward(
             GPU).
         ImportError: an installed CuTe DSL below 4.8.0.
 
-    Inputs must be finite. Synchronization, CUDA-graph capture and determinism are as in ``sparse_attention_forward``.
+    Inputs and the scaled scores must be finite. Synchronization, CUDA-graph capture and determinism are as in
+    ``sparse_attention_forward``.
     """
-    scale, max_seqlen_k = check_indexer_inputs(
+    scale = check_indexer_inputs(
         qi,
         ki,
         cu_seqlens_q,
         cu_seqlens_k,
         fragment_indices,
-        max_seqlen_k=max_seqlen_k,
         top_k=top_k,
         block_size=block_size,
         softmax_scale=softmax_scale,
     )
     device = qi.device
     tokens, num_heads, _ = qi.shape
-    block_ids_out = check_output("block_ids_out", block_ids_out, (num_heads, tokens, top_k), torch.int32, device)
-    lse_out = check_output("lse_out", lse_out, (tokens, num_heads), torch.float32, device)
+    inputs = (qi, ki, cu_seqlens_q, cu_seqlens_k, fragment_indices)
+    block_ids_out = check_output("block_ids_out", block_ids_out, (num_heads, tokens, top_k), torch.int32, device, inputs=inputs)
+    lse_out = check_output("lse_out", lse_out, (tokens, num_heads), torch.float32, device, inputs=inputs + (block_ids_out,))
     _check_runtime("indexer_forward", device)
     from cudnn._device import device_info
 
@@ -259,7 +264,6 @@ def indexer_forward(
             cu_seqlens_q,
             cu_seqlens_k,
             _segments(fragment_indices, cu_seqlens_q, device),
-            max_seqlen_k,
             scale,
             block_ids,
             lse,
@@ -295,7 +299,8 @@ def top_k_forward(
             against it. Without it a too-small ``N`` is not detected and gives undefined results.
         top_k: selected blocks per token and head; 16.
         block_size: keys per block; 128.
-        block_ids_out: optional contiguous int32 ``[H, Tq, top_k]`` buffer to write the selection into.
+        block_ids_out: optional contiguous int32 ``[H, Tq, top_k]`` buffer to write the selection into; it may not
+            share memory with an input.
         stream: the ``CUstream`` to launch on; default torch's current stream on ``block_scores``' device.
 
     Returns:
@@ -321,7 +326,8 @@ def top_k_forward(
     )
     device = block_scores.device
     heads, tokens, _ = block_scores.shape
-    block_ids_out = check_output("block_ids_out", block_ids_out, (heads, tokens, top_k), torch.int32, device)
+    inputs = (block_scores, cu_seqlens_q, cu_seqlens_k, fragment_indices)
+    block_ids_out = check_output("block_ids_out", block_ids_out, (heads, tokens, top_k), torch.int32, device, inputs=inputs)
     _check_runtime("top_k_forward", device)
     from cudnn._device import device_info
 

@@ -81,7 +81,7 @@ def _build(op, impl, case, heads, seed):
         common["softmax_scale"] = inp["softmax_scale"]
         if op == "attention":
             return fingerprint, lambda: msa.sparse_attention_forward(inp["q"], inp["k"], inp["v"], inp["block_ids"], **common)
-        return fingerprint, lambda: msa.indexer_forward(inp["qi"], inp["ki"], **common, max_seqlen_k=inp["max_seqlen_k"])
+        return fingerprint, lambda: msa.indexer_forward(inp["qi"], inp["ki"], **common)
 
     if impl == "nsa":
         return fingerprint, _nsa_selection(op, inp)
@@ -169,11 +169,26 @@ def _nsa_selection(op, inp):
     )
 
 
-def _single_key_ranges(inp):
+def _own_key_ranges(inp):
+    """``inp`` with every segment reading its own copy of its key range, for implementations without context-parallel
+    key sharing. Block ids count from the range's start, so they stay as they are."""
     import torch
 
-    cu_q, cu_k, frag = inp["cu_seqlens_q"], inp["cu_seqlens_k"], inp["fragment_indices"]
-    return torch.equal(cu_q, cu_k) and torch.equal(frag, torch.arange(frag.numel(), device=frag.device, dtype=frag.dtype))
+    cu_k, frag = inp["cu_seqlens_k"], inp["fragment_indices"]
+    if torch.equal(frag, torch.arange(frag.numel(), device=frag.device, dtype=frag.dtype)):
+        return inp
+    ranges = list(zip(cu_k[frag.long()].tolist(), cu_k[1:].tolist()))
+    rows = torch.cat([torch.arange(start, end, device=cu_k.device) for start, end in ranges])
+    lengths = torch.tensor([end - start for start, end in ranges], device=cu_k.device)
+    own_cu_k = torch.nn.functional.pad(torch.cumsum(lengths, 0), (1, 0)).to(torch.int32)
+    identity = torch.arange(frag.numel(), device=frag.device, dtype=frag.dtype)
+    return {**inp, "k": inp["k"][rows].contiguous(), "v": inp["v"][rows].contiguous(), "cu_seqlens_k": own_cu_k, "fragment_indices": identity}
+
+
+def _uniform_short_queries(inp, limit=16):
+    """The query count of every segment when all segments have the same count, at most ``limit``; else None."""
+    lengths = (inp["cu_seqlens_q"][1:] - inp["cu_seqlens_q"][:-1]).unique().tolist()
+    return lengths[0] if len(lengths) == 1 and 0 < lengths[0] <= limit else None
 
 
 def _ascending_ids(block_ids):
@@ -203,8 +218,9 @@ def _own_block_scores(inp):
 def _flashinfer(op, inp):
     """FlashInfer's MSA ops (``flashinfer.msa_ops``, upstream main). Input conversions run before timing:
 
-    - attention: ``msa_sparse_attention`` takes ``block_ids`` ascending with ``-1`` last; it has no context-parallel
-      key sharing, so only cases with ``cu_seqlens_q == cu_seqlens_k`` run.
+    - attention: ``msa_sparse_attention`` takes ``block_ids`` ascending with ``-1`` last. It has no context-parallel
+      key sharing, so each segment gets its own copy of its key range (``_own_key_ranges``). Batches whose segments
+      all have the same query count, at most 16, go to ``msa_sparse_decode_attention``, its decode entry point.
     - top_k: ``msa_topk_select`` takes scores as ``(H, N, T)`` and, on SM100/SM103, one valid-block bound for the whole
       call. Each token's own block is set to ``+inf`` and later blocks to ``-inf`` so the top 16 are the own block
       and the 15 best earlier blocks (a row with fewer than 16 candidates also picks ``-inf`` blocks).
@@ -213,10 +229,22 @@ def _flashinfer(op, inp):
 
     if op == "indexer":
         raise ValueError("flashinfer: no BF16 indexer on SM100/SM103 (its scorer is SM120/SM121-only)")
-    if not _single_key_ranges(inp):
-        raise ValueError("flashinfer: needs cu_seqlens_q == cu_seqlens_k (no context-parallel fragments)")
     if op == "attention":
+        inp = _own_key_ranges(inp)
         q2k = _ascending_ids(inp["block_ids"])
+        decode_queries = _uniform_short_queries(inp)
+        if decode_queries is not None:
+            return lambda: msa_ops.msa_sparse_decode_attention(
+                inp["q"],
+                inp["k"],
+                inp["v"],
+                q2k,
+                cu_seqlens_k=inp["cu_seqlens_k"],
+                seqlen_q=decode_queries,
+                causal=True,
+                softmax_scale=inp["softmax_scale"],
+                return_softmax_lse=True,
+            )
         return lambda: msa_ops.msa_sparse_attention(
             inp["q"],
             inp["k"],
@@ -244,17 +272,21 @@ def _vllm(op, inp):
       LSE.
     - top_k: ``sparse_topk_select`` on the scores of ``_own_block_scores``.
 
-    It has no context-parallel key sharing, so only cases with ``cu_seqlens_q == cu_seqlens_k`` run.
+    It has no context-parallel key sharing: attention gives each segment its own copy of its key range
+    (``_own_key_ranges``), and the indexer, whose plan takes one length per request for queries and keys alike, runs
+    only on cases with ``cu_seqlens_q == cu_seqlens_k``.
     """
     import torch
 
-    if not _single_key_ranges(inp):
-        raise ValueError("vllm: needs cu_seqlens_q == cu_seqlens_k (no context-parallel fragments)")
     from fmha_sm100 import fmha_sm100, fmha_sm100_plan, sparse_topk_select
 
     if op == "top_k":
         max_score = _own_block_scores(inp)
         return lambda: sparse_topk_select(max_score, 16)
+    if op == "attention":
+        inp = _own_key_ranges(inp)
+    elif not torch.equal(inp["cu_seqlens_q"], inp["cu_seqlens_k"]) or _own_key_ranges(inp) is not inp:
+        raise ValueError("vllm: the indexer needs cu_seqlens_q == cu_seqlens_k")
     cu_q, cu_k = inp["cu_seqlens_q"], inp["cu_seqlens_k"]
     lengths = (cu_k[1:] - cu_k[:-1]).cpu()
     max_q, max_k = inp["max_seqlen_q"], inp["max_seqlen_k"]

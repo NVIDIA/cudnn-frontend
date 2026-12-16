@@ -6,19 +6,19 @@
 A diverted pair is one (token, KV head, 128-key block) that the token's window moved out of its union walk
 (``route.py``). A gather tile is one block and up to 8 pairs of it, from any windows of the chunk: an M = 128 tile of 8
 tokens x 16 query heads against the block's keys, every key visible to every row. Each row gets an exact single-block
-softmax and writes a partial result to the pool: O normalized by its own sum (BF16) and its log2 sum-exp. A row's bytes
-do not depend on which tile or CTA computed it. After the union walk has written every row's result over its remaining
-blocks into ``out`` / ``lse``, ``combine`` merges a row's union result and its partials, in that order (partials by
-ascending rank), into ``out`` / ``lse``.
+softmax and writes a partial result to the pool: O normalized by its own sum, as 8-bit values with a BF16 step per 32
+columns, and its log2 sum-exp. A row's bytes do not depend on which tile or CTA computed it. After the union walk has
+written every row's result over its remaining blocks into ``out`` / ``lse``, ``combine`` merges a row's union result
+and its partials in FP32, in that order (partials by ascending rank), into ``out`` / ``lse``.
 
 Windows run in chunks so that one pool serves them all: one cooperative kernel, ``divert``, with one persistent CTA
 per SM, takes every chunk that has diverted pairs (the planner counted them; the others cost nothing) through three
 phases, with a grid sync after the first two:
 
 1. index: a warpgroup per (window, KV head) writes a record per diverted pair (the token, its pool slot) in the
-   window's (block, token) order, and for every block the window diverted a word into a (KV head, bucket, window)
-   table tagged with the chunk: where the block's pairs start and how many there are, and writes each diverted block's
-   key start.
+   window's (block, token) order, and for every block the window diverted an entry of a (KV head, bucket, window)
+   table: the chunk, where the block's pairs start and how many there are; it also writes each diverted block's key
+   start.
 2. gather: each CTA takes (KV head, bucket) items in turn: every pair of that block in the chunk's windows, cut into
    tiles of 8 rows (only an item's last tile is short), so K and V load once per item. Warp roles: 0-3 and 4-7
    softmax of the even and odd tiles, 8-11 epilogue, 12 MMA issue, 13 TMA loads, 14 scheduler (items, and their tiles
@@ -34,8 +34,9 @@ A document's blocks are numbered ``bucket = key_base // 128 + root + block`` (``
 which keeps different documents' blocks apart without reading the offsets on the host.
 
 Pool: per (window of the chunk, KV head) ``MAX_PAIRS`` slots; a token's partials take consecutive slots in rank order
-after those of the window's earlier tokens. Slot ``s`` holds O at ``pool[s * 2048 :]`` chunk-major (``[16 chunks of 8
-dims][16 heads][8]`` BF16) and the log2 sum-exp at ``pool_lse[s * 16 + head]``.
+after those of the window's earlier tokens. Slot ``s`` holds O at ``pool[s * 2048 :]`` chunk-major (``[8 chunks of 16
+columns][16 heads][16]`` bytes, see "8-bit partial results") and per head a record at ``pool_stats[(s * 16 + head) *
+4 :]``: the log2 sum-exp (FP32 bits), the BF16 steps of columns 0-63 and 64-127, an unused word.
 
 Gather shared memory: Q (2 x 32 KB, refilled by TMA after the tile's QK completed), K and V (2 x 32 KB each, refilled
 per item after the previous item's last PV completed), the tile ring (refilled by the scheduler after the epilogue read
@@ -43,26 +44,38 @@ the entry and released it with ``consume_then_arrive``), the softmax statistics 
 epilogue released the buffer). Tensor memory: two (S/P, O) buffers of 128 + 128 columns; ``_O_FREE`` releases a
 buffer's O and statistics after the epilogue read them. Registers: during the gather each warpgroup sets its budget in
 its own branch (``setmaxnreg``): 128 for the softmax, 192 for the epilogue (a row's 128 O values), 64 for the issue
-warps; every warpgroup is back at 128 for the other phases.
+warps, whose registers fund the epilogue's. The issue warpgroup takes them back only after the epilogue holds them
+(``_REGISTER_BARRIER``): its idle warp 15 could otherwise take them first and block the epilogue's increase for good.
+Every warpgroup is back at 128 for the other phases.
 """
 
 import cutlass
 import cutlass.cute as cute
 from cutlass import BFloat16, Float32, Int32, Int64, Uint32
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.experimental import cuda as cuda_exp
 from cutlass.experimental import primitives as prims
 
 from cudnn.frost.tile_dsl.consume import consume_then_arrive, release_zero
-from cudnn.frost.tile_dsl.pointwise import exp2_emul_pair
+from cudnn.frost.tile_dsl.pointwise import abs_max_tree, exp2_emul_pair
 
 from .attend import _O_PACK, _O_PIECE
 from .common import _BOX, _BOX_ELEMS, _GROUP, _LN_2, _TILE, _TOKENS, _WINDOW_GROUPS, _WINDOW_TOKENS, _descriptor, _max3, _pack_bf16, _wait
-from .route import _BASE, _K, _MAX_PAIRS, _PAIR_LIST, _PAIR_TOKEN_SHIFT, _TILE_LIST, nibble_sum, token_offset
+from .route import _BASE, _BLOCK_LIST, _K, _MAX_PAIRS, _PAIR_LIST, _PAIR_TOKEN_SHIFT, nibble_sum, token_offset
 
 MAX_PAIRS = _MAX_PAIRS
 
 
-POOL_ELEMS = _GROUP * _TILE
+# A pool slot: one (token, KV head, block) pair's 16 rows of 128 one-byte values, and per row a record of 4 words.
+POOL_BYTES = _GROUP * _TILE
+
+
+STAT_WORDS = 4
+
+
+# Pool bytes per 16-byte access: 16 columns of one row.
+_BYTE_PACK = 16
 
 
 # A pair record, Int32 words: the token, its pool slot.
@@ -76,17 +89,15 @@ _ENTRY_WORDS = 32
 _ENTRY_TOKENS, _ENTRY_SLOTS = 4, 4 + 8
 
 
-# Block table word: chunk tag << 19 | the block's first pair in the window's pair list << 8 | its pair count (<= 128).
-_TAG_SHIFT, _FIRST_SHIFT = 19, 8
+# Block table entry, Int32 words: the chunk it was written for (plus one; zero before any), then the block's first pair in
+# the window's pair list << 8 | its pair count (<= 128).
+TABLE_WORDS = 2
 
 
 _FLAG_NEW, _FLAG_LAST = 1, 2
 
 
 _RING = 32
-
-
-_BATCH = 8
 
 
 # Windows of one chunk: lanes w and w + 32 of the scheduler warp read their table words.
@@ -98,8 +109,10 @@ _CHUNK_WINDOWS = 64
 _GATHER_ITEMS, PAIR_TOTAL, _COMBINE_ITEMS, CHUNK_COUNTERS = 0, 1, 2, 3
 
 
-# Named barriers of the two combine halves of a CTA (0 is the CTA barrier).
-_HALF_BARRIER = 1
+# Named barriers (0 is the CTA barrier): one per half of the CTA in the combine; in the gather, reached from warp-role
+# branches (so non-aligned), the epilogue warpgroup arrives on ``_REGISTER_BARRIER`` once it holds its registers and the
+# issue warpgroup waits there.
+_HALF_BARRIER, _REGISTER_BARRIER = 1, 3
 
 
 _PAIR_BLOCK_SHIFT = 11
@@ -145,6 +158,83 @@ _TMEM_COLUMNS = 512
 _EMULATED_PAIRS = frozenset(pair for pair in range(32) if pair % 8 in (1, 4, 6))
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# 8-bit partial results
+# ---------------------------------------------------------------------------------------------------------------------
+#
+# A partial row is stored as one byte per column, q = round(x / step) + 128, with one BF16 step per 32 columns: the
+# columns' largest |x| / 127, rounded to BF16, at least 1e-30 (a piece of zeros). The value is (q - 128) * step; the
+# step's rounding keeps |x / step| below 127.5, so q stays in [1, 255]. Adding 1.5 * 2^23 + 128 to x / step leaves the
+# rounded integer in the float's low mantissa byte; the reverse puts a byte under the exponent of 2^23 and subtracts
+# 2^23 + 128 (exact).
+
+
+@dsl_user_op
+def _quantize4(a, b, c, d, factor, *, loc=None, ip=None):
+    """The bytes of ``round(x * factor) + 128`` for ``a, b, c, d`` in one word, ``a`` lowest; ``|x * factor| < 127.5``
+    holds."""
+    return Int32(
+        llvm.inline_asm(
+            Int32.mlir_type,
+            [a.ir_value(), b.ir_value(), c.ir_value(), d.ir_value(), factor.ir_value()],
+            "{\n.reg .b32 x0, x1, x2, x3, lo, hi;\n"
+            "fma.rn.f32 x0, $1, $5, 0f4B400080;\n"
+            "fma.rn.f32 x1, $2, $5, 0f4B400080;\n"
+            "fma.rn.f32 x2, $3, $5, 0f4B400080;\n"
+            "fma.rn.f32 x3, $4, $5, 0f4B400080;\n"
+            "prmt.b32 lo, x0, x1, 0x0040;\n"
+            "prmt.b32 hi, x2, x3, 0x0040;\n"
+            "prmt.b32 $0, lo, hi, 0x5410;\n}",
+            "=r,f,f,f,f,f",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _byte_value(word, index: int, *, loc=None, ip=None):
+    """Byte ``index`` of ``word`` minus 128, as a float."""
+    return Float32(
+        llvm.inline_asm(
+            Float32.mlir_type,
+            [word.ir_value()],
+            f"{{\n.reg .b32 t;\nprmt.b32 t, $1, 0x4B000000, {0x7650 | index:#x};\nsub.f32 $0, t, 0f4B000080;\n}}",
+            "=f,r",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _fma(a, b, c, *, loc=None, ip=None):
+    """``a * b + c`` rounded once; explicit, so that the merge's bytes do not depend on which product the compiler
+    would contract."""
+    return Float32(llvm.inline_asm(Float32.mlir_type, [a.ir_value(), b.ir_value(), c.ir_value()], "fma.rn.f32 $0, $1, $2, $3;", "=f,f,f,f", loc=loc, ip=ip))
+
+
+@dsl_user_op
+def _as_float(word, *, loc=None, ip=None):
+    return Float32(llvm.inline_asm(Float32.mlir_type, [word.ir_value()], "mov.b32 $0, $1;", "=f,r", loc=loc, ip=ip))
+
+
+@dsl_user_op
+def _as_word(value, *, loc=None, ip=None):
+    return Int32(llvm.inline_asm(Int32.mlir_type, [value.ir_value()], "mov.b32 $0, $1;", "=r,f", loc=loc, ip=ip))
+
+
+@cute.jit
+def _bf16_half(word, high: cutlass.Constexpr):
+    """The BF16 in the low (``high`` False) or high half of ``word``, as a float."""
+    result = Float32(0.0)
+    if cutlass.const_expr(high):
+        result = _as_float(word & Int32(-65536))
+    else:
+        result = _as_float(word << 16)
+    return result
+
+
 @cute.jit
 def q_token_map(ptr, total_q, q_heads: cutlass.Constexpr):
     """Q of one token's 16 heads, one 64-dimension half: box ``[64, 16, 1, 1]``."""
@@ -187,12 +277,6 @@ def _meta(metas, window, head, windows, meta_stride: cutlass.Constexpr, meta_off
     return Int32((meta + 0).load()), Int32((meta + 1).load()), Int32((meta + 2).load()), Int32((meta + 4).load())
 
 
-@cute.jit
-def _pair_block(route, tile):
-    first = Int32(Uint32(route[_TILE_LIST + tile]) >> Uint32(4))
-    return Int32(Uint32(route[_PAIR_LIST + first]) >> Uint32(_PAIR_BLOCK_SHIFT))
-
-
 # ---------------------------------------------------------------------------------------------------------------------
 # index
 # ---------------------------------------------------------------------------------------------------------------------
@@ -218,10 +302,10 @@ def _index_window(
     route_stride: cutlass.Constexpr,
 ):
     """128 threads index one (window of the chunk, KV head): a record per diverted pair, and per diverted block its
-    table word and key start."""
+    table entry and key start."""
     window = first_window + local
     route = _route(routes, window, head, windows, route_stride)
-    tiles = Int32(route[0])
+    blocks = Int32(route[0])
     pairs = Int32(route[1])
     first_token, _, key_base, root = _meta(metas, window, head, windows, meta_stride, meta_offset)
     bucket_base = key_base // _TILE + root
@@ -235,30 +319,17 @@ def _index_window(
         vec[0] = first_token + token
         vec[1] = slot_base + token_offset(route, token) + Int32(pair & Uint32(15))
         (records.iterator.raw_ptr() + record_base + Int64(position) * PAIR_WORDS).store(vec.load(vector_size=PAIR_WORDS), alignment=8)
-    # A block's tiles are consecutive in the tile list: the first of each run writes the block's table word.
-    for tile in cutlass.range(tid, tiles, 128):
-        block = _pair_block(route, tile)
-        starts = Int32(1)
-        if tile > 0:
-            starts = Int32(cutlass.select_(_pair_block(route, tile - 1) != block, Int32(1), Int32(0)))
-        if starts != 0:
-            last = tile
-            scanning = Int32(1)
-            while scanning != 0:
-                if last + 1 < tiles:
-                    if _pair_block(route, last + 1) == block:
-                        last = last + 1
-                    else:
-                        scanning = Int32(0)
-                else:
-                    scanning = Int32(0)
-            first = Int32(Uint32(route[_TILE_LIST + tile]) >> Uint32(4))
-            last_word = Uint32(route[_TILE_LIST + last])
-            count = Int32(last_word >> Uint32(4)) + Int32(last_word & Uint32(15)) + 1 - first
-            entry = (Int64(head) * buckets + bucket_base + block) * width + local
-            table[entry] = (tag << _TAG_SHIFT) | (first << _FIRST_SHIFT) | count
-            # Every window and head of the block writes the same key start.
-            records[key_starts + bucket_base + block] = key_base + block * _TILE
+    for run in cutlass.range(tid, blocks, 128):
+        word = Uint32(route[_BLOCK_LIST + run])
+        first = Int32(word >> Uint32(8))
+        block = Int32(Uint32(route[_PAIR_LIST + first]) >> Uint32(_PAIR_BLOCK_SHIFT))
+        cell = cutlass.Array(Int32, TABLE_WORDS)
+        cell[0] = tag
+        cell[1] = Int32(word)
+        cell_word = ((Int64(head) * buckets + bucket_base + block) * width + local) * TABLE_WORDS
+        (table.iterator.raw_ptr() + cell_word).store(cell.load(vector_size=TABLE_WORDS), alignment=8)
+        # Every window and head of the block writes the same key start.
+        records[key_starts + bucket_base + block] = key_base + block * _TILE
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -281,7 +352,6 @@ def _scheduler(ring, windows, bars, records, table, counter, items, buckets, wid
     key_starts = Int64(width) * kv_heads * MAX_PAIRS * PAIR_WORDS
     # The table and the records are rewritten for every chunk by other CTAs of this kernel: volatile loads (L2), never a
     # stale read-only-cache line.
-    sequence = Int32(0)
     tile = Int32(0)
     taking = Int32(1)
     while taking != 0:
@@ -292,18 +362,20 @@ def _scheduler(ring, windows, bars, records, table, counter, items, buckets, wid
         if item >= items:
             taking = Int32(0)
         else:
-            head = item % kv_heads
-            bucket = item // kv_heads
+            # Items run head by head, so the CTAs gather one KV head's query rows at a time, and those stay in L2.
+            head = item // buckets
+            bucket = item % buckets
             row = (Int64(head) * buckets + bucket) * width
             total = Int32(0)
             for part in cutlass.range_constexpr(2):
                 window_local = lane + 32 * part
+                cell_tag = Int32(0)
                 word = Int32(0)
                 if window_local < width:
-                    word = (table.iterator.raw_ptr() + row + window_local).load(is_volatile=True)
-                valid = (word >> _TAG_SHIFT) == tag
-                count = Int32(cutlass.select_(valid, word & 255, Int32(0)))
-                first = (word >> _FIRST_SHIFT) & 2047
+                    cell = (table.iterator.raw_ptr() + (row + window_local) * TABLE_WORDS).load(count=TABLE_WORDS, alignment=8, is_volatile=True)
+                    cell_tag, word = cell[0], cell[1]
+                count = Int32(cutlass.select_(cell_tag == tag, word & 255, Int32(0)))
+                first = word >> 8
                 running = count
                 for step in cutlass.range_constexpr(5):
                     reach = 1 << step
@@ -349,7 +421,7 @@ def _scheduler(ring, windows, bars, records, table, counter, items, buckets, wid
                     entry[_ENTRY_TOKENS + row_token] = token
                     entry[_ENTRY_SLOTS + row_token] = slot
                     if row_token == 0:
-                        flags = (sequence & 3) << 2
+                        flags = Int32(0)
                         if tile_of_item == 0:
                             flags = flags | _FLAG_NEW
                         if tile_of_item == tiles - 1:
@@ -361,8 +433,6 @@ def _scheduler(ring, windows, bars, records, table, counter, items, buckets, wid
                 if lane < batch:
                     prims.mbarrier_arrive(bars.subview(_RING_FULL + (tile + lane) % _RING))
                 tile = tile + batch
-            if total > 0:
-                sequence = sequence + 1
             # The next item's prefix overwrites ``windows``; every lane's searches above are done.
             cute.arch.sync_warp()
     # Two end entries: each softmax warpgroup reads every other entry.
@@ -519,6 +589,13 @@ def _mma(base, sq, sk, sv, ring, bars):
         tile = tile + 1
         if next_count == 0:
             going = Int32(0)
+    # The loads warp waits a buffer's or stage's commit only before refilling it: wait the last two of each here, so the
+    # next chunk initializes idle barriers.
+    for back in cutlass.range_constexpr(2):
+        if tile - 1 - back >= 0:
+            _wait(bars.subview(_Q_EMPTY + ((tile - 1 - back) & 1)), ((tile - 1 - back) >> 1) & 1)
+        if item - back >= 0:
+            _wait(bars.subview(_KV_EMPTY + ((item - back) & 1)), ((item - back) >> 1) & 1)
 
 
 @cute.jit
@@ -598,7 +675,7 @@ def _softmax(base, ring, bars, statistics, tid, warp, scale):
 
 
 @cute.jit
-def _epilogue(base, ring, bars, statistics, pool_words, pool_lse, tid, warp, rz):
+def _epilogue(base, ring, bars, statistics, pool_words, pool_stats, tid, warp, rz):
     row = tid - _EPILOGUE * 32
     row_band = base.row_id + (warp - _EPILOGUE) * 32
     row_token = row // _GROUP
@@ -627,24 +704,34 @@ def _epilogue(base, ring, bars, statistics, pool_words, pool_lse, tid, warp, rz)
                 loaded.append(prims.tcgen05_ld("32x32b", prims.TmemAddr.from_row_col(row_band, column).as_ptr(Float32), num=_O_PIECE))
             prims.tcgen05_wait(prims.Tcgen05Wait.LOAD)
             prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
-            # O is in registers once the wait returns; the statistics are shared-memory loads, which the release has to
-            # read first (Rule 11).
-            consume_then_arrive(bars.subview(_O_FREE + buffer), [peak, mass], rz, pred=prims.elect_sync())
             if row_token < count:
                 slot = Int64(slot_word)
                 inverse = cute.arch.rcp_approx(mass)
-                (pool_lse + slot * _GROUP + head).store(peak + cute.math.log2(mass, fastmath=True))
+                # The row's steps, one per 32 columns (a piece), and its record: log2 sum-exp, the four BF16 steps.
+                steps = []
+                for piece in cutlass.range_constexpr(_TILE // _O_PIECE):
+                    peak_value = abs_max_tree([loaded[piece][item] for item in range(_O_PIECE)])
+                    steps.append(cute.arch.fmax(peak_value * inverse * Float32(1.0 / 127.0), Float32(1e-30)))
+                record = cutlass.Array(Int32, STAT_WORDS)
+                record[0] = _as_word(peak + cute.math.log2(mass, fastmath=True))
+                record[1] = _pack_bf16(steps[0], steps[1])
+                record[2] = _pack_bf16(steps[2], steps[3])
+                record[3] = Int32(0)
+                (pool_stats.raw_ptr() + (slot * _GROUP + head) * STAT_WORDS).store(record.load(vector_size=STAT_WORDS), alignment=16)
                 for piece in cutlass.range_constexpr(_TILE // _O_PIECE):
                     values = loaded[piece]
-                    for chunk in cutlass.range_constexpr(_O_PIECE // _O_PACK):
-                        vec = cutlass.Array(Int32, _O_PACK // 2)
-                        for item in cutlass.range_constexpr(_O_PACK // 2):
-                            index_in_piece = chunk * _O_PACK + item * 2
-                            even, odd = cute.arch.mul_packed_f32x2((values[index_in_piece], values[index_in_piece + 1]), (inverse, inverse))
-                            vec[item] = _pack_bf16(even, odd)
-                        dim_chunk = piece * (_O_PIECE // _O_PACK) + chunk
-                        word = slot * (POOL_ELEMS // 2) + dim_chunk * _GROUP * (_O_PACK // 2) + head * (_O_PACK // 2)
-                        (pool_words.raw_ptr() + word).store(vec.load(vector_size=_O_PACK // 2), alignment=16)
+                    factor = inverse * cute.arch.rcp_approx(_bf16_half(record[1 + piece // 2], piece % 2 == 1))
+                    for chunk in cutlass.range_constexpr(_O_PIECE // _BYTE_PACK):
+                        vec = cutlass.Array(Int32, _BYTE_PACK // 4)
+                        for item in cutlass.range_constexpr(_BYTE_PACK // 4):
+                            first = chunk * _BYTE_PACK + item * 4
+                            vec[item] = _quantize4(values[first], values[first + 1], values[first + 2], values[first + 3], factor)
+                        dim_chunk = piece * (_O_PIECE // _BYTE_PACK) + chunk
+                        word = slot * (POOL_BYTES // 4) + dim_chunk * _GROUP * (_BYTE_PACK // 4) + head * (_BYTE_PACK // 4)
+                        (pool_words.raw_ptr() + word).store(vec.load(vector_size=_BYTE_PACK // 4), alignment=16)
+            # Released behind the row's stores, which read every loaded O register, consuming the statistics read from
+            # shared memory (Rule 11).
+            consume_then_arrive(bars.subview(_O_FREE + buffer), [peak, mass], rz, pred=prims.elect_sync())
             tile = tile + 1
 
 
@@ -673,7 +760,7 @@ def divert(
     table: cute.Tensor,
     counters: cute.Tensor,
     pool: cute.Pointer,
-    pool_lse: cute.Pointer,
+    pool_stats: cute.Pointer,
     output: cute.Pointer,
     lse: cute.Pointer,
     windows: Int32,
@@ -756,7 +843,7 @@ def divert(
             prims.barrier_cta_sync(0)
             items = buckets * kv_heads
             # Each warpgroup sets its register budget inside its own branch, so ptxas compiles every role for that
-            # budget, and restores the uniform budget before the branches join.
+            # budget, and restores the uniform budget before the branches join (module docstring, "Registers").
             group = warp // 4
             if group == _MMA // 4:
                 cute.arch.setmaxregister_decrease(_ISSUE_REGISTERS)
@@ -779,10 +866,12 @@ def divert(
                     _loads(sq, sk, sv, ring, bars, q_map.get_ptr(), k_map.get_ptr(), v_map.get_ptr())
                 elif warp == _MMA:
                     _mma(base, sq, sk, sv, ring, bars)
+                prims.barrier_cta_sync(_REGISTER_BARRIER, thread_count=256)
                 cute.arch.setmaxregister_increase(_UNIFORM_REGISTERS)
             elif group == _EPILOGUE // 4:
                 cute.arch.setmaxregister_increase(_EPILOGUE_REGISTERS)
-                _epilogue(base, ring, bars, statistics, pool_words, pool_lse, tid, warp, rz)
+                prims.barrier_cta_arrive(_REGISTER_BARRIER, 256)
+                _epilogue(base, ring, bars, statistics, pool_words, pool_stats, tid, warp, rz)
                 cute.arch.setmaxregister_decrease(_UNIFORM_REGISTERS)
             else:
                 _softmax(base, ring, bars, statistics, tid, warp, scale)
@@ -806,8 +895,8 @@ def divert(
                     _combine_group(
                         metas,
                         routes,
-                        pool,
-                        pool_lse,
+                        pool_words,
+                        pool_stats,
                         output,
                         output_words,
                         lse,
@@ -844,8 +933,8 @@ _MAX_RANKS = 15
 def _combine_group(
     metas,
     routes,
-    pool,
-    pool_lse,
+    pool_words,
+    pool_stats,
     output,
     output_words,
     lse,
@@ -879,12 +968,16 @@ def _combine_group(
             slot = Int64((local * kv_heads + kv_head) * MAX_PAIRS + Int32(route[_BASE + group]) + nibble_sum(counts & below))
             row = Int64(token) * q_heads + kv_head * _GROUP + head
             union_lse = (lse + row).load() * Float32(_LOG2_E)
-            # Every rank's sum-exp at once; ranks past the row's count read its last partial and get weight 0. The pool
-            # is rewritten for every chunk by other CTAs of this kernel: volatile loads (L2).
+            # Every rank's record at once (sum-exp, steps); ranks past the row's count read its last partial and get
+            # weight 0. The pool is rewritten for every chunk by other CTAs of this kernel: volatile loads (L2).
             weights = cutlass.Array(Float32, _MAX_RANKS)
+            steps = cutlass.Array(Int32, 2 * _MAX_RANKS)
             peak = union_lse
             for rank in cutlass.range_constexpr(_MAX_RANKS):
-                weights[rank] = (pool_lse.raw_ptr() + (slot + cutlass.min(Int32(rank), partials - 1)) * _GROUP + head).load(is_volatile=True)
+                stats_row = (slot + cutlass.min(Int32(rank), partials - 1)) * _GROUP + head
+                record = (pool_stats.raw_ptr() + stats_row * STAT_WORDS).load(count=STAT_WORDS, alignment=16, is_volatile=True)
+                weights[rank] = _as_float(record[0])
+                steps[2 * rank], steps[2 * rank + 1] = record[1], record[2]
                 peak = cute.arch.fmax(peak, weights[rank])
             union_weight = cute.math.exp2(union_lse - peak, fastmath=True)
             total = union_weight
@@ -896,22 +989,32 @@ def _combine_group(
             for rank in cutlass.range_constexpr(_MAX_RANKS):
                 weights[rank] = weights[rank] * inverse
             union_row = output.raw_ptr() + row * _TILE
-            for chunk_pair in cutlass.range(_TILE // _O_PACK // 2):
-                dim_chunk = chunk_pair * 2 + side
-                union = (union_row + dim_chunk * _O_PACK).load(count=_O_PACK, alignment=16)
-                accumulator = cutlass.Array(Float32, _O_PACK)
-                for item in cutlass.range_constexpr(_O_PACK):
-                    accumulator[item] = Float32(union[item]) * union_weight
+            # Iteration ``piece`` covers 16 columns of the piece's 32 (``side``), so its step is the piece's.
+            for piece in cutlass.range(_TILE // _O_PIECE):
+                dim_chunk = piece * 2 + side
+                accumulator = cutlass.Array(Float32, _BYTE_PACK)
+                for half in cutlass.range_constexpr(_BYTE_PACK // _O_PACK):
+                    union = (union_row + dim_chunk * _BYTE_PACK + half * _O_PACK).load(count=_O_PACK, alignment=16)
+                    for item in cutlass.range_constexpr(_O_PACK):
+                        accumulator[half * _O_PACK + item] = Float32(union[item]) * union_weight
                 # Only the row's ranks load (each guard is small enough to predicate, so the loads issue together).
                 for rank in cutlass.range_constexpr(_MAX_RANKS):
                     if Int32(rank) < partials:
-                        source = pool.raw_ptr() + (slot + rank) * POOL_ELEMS + dim_chunk * _GROUP * _O_PACK + head * _O_PACK
-                        values = source.load(count=_O_PACK, alignment=16, is_volatile=True)
-                        for item in cutlass.range_constexpr(_O_PACK):
-                            accumulator[item] = Float32(values[item]) * weights[rank] + accumulator[item]
-                vec = cutlass.Array(Int32, _O_PACK // 2)
-                for item in cutlass.range_constexpr(_O_PACK // 2):
-                    vec[item] = _pack_bf16(accumulator[item * 2], accumulator[item * 2 + 1])
-                (output_words.raw_ptr() + row * (_TILE // 2) + dim_chunk * (_O_PACK // 2)).store(vec.load(vector_size=_O_PACK // 2), alignment=16)
+                        source = pool_words.raw_ptr() + (slot + rank) * (POOL_BYTES // 4) + dim_chunk * _GROUP * (_BYTE_PACK // 4) + head * (_BYTE_PACK // 4)
+                        words = source.load(count=_BYTE_PACK // 4, alignment=16, is_volatile=True)
+                        step_word = Int32(cutlass.select_(piece < 2, steps[2 * rank], steps[2 * rank + 1]))
+                        step = Float32(cutlass.select_(piece % 2 == 0, _bf16_half(step_word, False), _bf16_half(step_word, True)))
+                        weight = weights[rank] * step
+                        for item in cutlass.range_constexpr(_BYTE_PACK):
+                            accumulator[item] = _fma(_byte_value(words[item // 4], item % 4), weight, accumulator[item])
+                for half in cutlass.range_constexpr(_BYTE_PACK // _O_PACK):
+                    vec = cutlass.Array(Int32, _O_PACK // 2)
+                    for item in cutlass.range_constexpr(_O_PACK // 2):
+                        first = half * _O_PACK + item * 2
+                        vec[item] = _pack_bf16(accumulator[first], accumulator[first + 1])
+                    target = output_words.raw_ptr() + row * (_TILE // 2) + dim_chunk * (_BYTE_PACK // 2) + half * (_O_PACK // 2)
+                    target.store(vec.load(vector_size=_O_PACK // 2), alignment=16)
+            # Both halves of the warp read the row's sum-exp above; half 0 rewrites it.
+            cute.arch.sync_warp()
             if side == 0:
                 (lse + row).store((peak + cute.math.log2(total, fastmath=True)) * Float32(_LN_2))

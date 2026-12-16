@@ -42,6 +42,11 @@ def _metadata(**kwargs):
     return msa.SparseAttentionMetadata(kwargs.pop("block_ids"), kwargs.pop("cu_seqlens_q"), kwargs.pop("cu_seqlens_k"), **kwargs)
 
 
+def _aliasing(tensor, shape, dtype):
+    """A ``shape`` x ``dtype`` view of the first bytes of ``tensor``."""
+    return tensor.view(-1).view(dtype)[: torch.Size(shape).numel()].view(shape)
+
+
 def _misaligned(shape, dtype):
     numel = shape[0] * shape[1] * shape[2]
     return torch.zeros(numel + 8, dtype=dtype, device=DEVICE)[1 : 1 + numel].view(shape)
@@ -146,6 +151,8 @@ def test_metadata_rejects(override, error, match):
             lambda a: dict(out=torch.empty(TQ, 2 * HQ, 128, dtype=torch.bfloat16, device=DEVICE)[:, :HQ]), NotImplementedError, "out strides", id="out_strided"
         ),
         pytest.param(lambda a: dict(lse_out=torch.empty(TQ, HQ, device=DEVICE).bfloat16()), ValueError, "lse_out must be torch.float32", id="lse_out_dtype"),
+        pytest.param(lambda a: dict(out=a["q"]), ValueError, "out must not overlap", id="out_is_q"),
+        pytest.param(lambda a: dict(lse_out=_aliasing(a["q"], (TQ, HQ), torch.float32)), ValueError, "lse_out must not overlap", id="lse_out_in_q"),
         pytest.param(lambda a: dict(softmax_scale=float("nan")), ValueError, "softmax_scale must be finite", id="scale_nan"),
         pytest.param(lambda a: dict(metadata=object()), TypeError, "metadata must be a SparseAttentionMetadata", id="metadata_type"),
         pytest.param(
@@ -175,7 +182,6 @@ def _indexer_args():
         ki=torch.zeros(TQ, 1, 128, dtype=torch.bfloat16, device=DEVICE),
         cu_seqlens_q=_offsets(0, TQ),
         cu_seqlens_k=_offsets(0, TQ),
-        max_seqlen_k=TQ,
     )
 
 
@@ -189,9 +195,6 @@ def _indexer_args():
         pytest.param(lambda a: dict(top_k=8), NotImplementedError, "top_k=8", id="top_k_8"),
         pytest.param(lambda a: dict(block_size=256), NotImplementedError, "block_size=256", id="block_size_256"),
         pytest.param(lambda a: dict(cu_seqlens_k=_offsets(0, 128, TQ)), ValueError, "cu_seqlens_k has 3", id="cu_seqlens_count"),
-        pytest.param(lambda a: dict(max_seqlen_k=1.5), TypeError, "max_seqlen_k must be a Python int", id="max_seqlen_float"),
-        pytest.param(lambda a: dict(max_seqlen_k=torch.tensor(TQ)), TypeError, "max_seqlen_k must be a Python int", id="max_seqlen_tensor"),
-        pytest.param(lambda a: dict(max_seqlen_k=-1), ValueError, "max_seqlen_k must be >= 0", id="max_seqlen_negative"),
         pytest.param(
             lambda a: dict(qi=torch.zeros(TQ, 8, 128, dtype=torch.bfloat16, device=DEVICE)[:, :4]), NotImplementedError, "qi strides", id="qi_head_slice"
         ),
@@ -203,6 +206,12 @@ def _indexer_args():
             id="ids_out_shape",
         ),
         pytest.param(lambda a: dict(lse_out=torch.empty(1, device=DEVICE)), ValueError, "lse_out must have shape", id="lse_out_shape"),
+        pytest.param(
+            lambda a: dict(block_ids_out=_aliasing(a["qi"], (4, TQ, 16), torch.int32)),
+            ValueError,
+            "block_ids_out must not overlap",
+            id="ids_out_in_qi",
+        ),
     ],
 )
 def test_indexer_forward_rejects(override, error, match):
@@ -210,6 +219,12 @@ def test_indexer_forward_rejects(override, error, match):
     args.update(override(args))
     with pytest.raises(error, match=match):
         msa.indexer_forward(**args)
+
+
+def _shared_scores_and_ids():
+    """``block_scores`` and ``block_ids_out`` in one allocation."""
+    block_ids_out = torch.empty(4, TQ, 16, dtype=torch.int32, device=DEVICE)
+    return dict(block_scores=_aliasing(block_ids_out, (4, TQ, 2), torch.float32), block_ids_out=block_ids_out)
 
 
 def _top_k_args():
@@ -227,6 +242,9 @@ def _top_k_args():
         pytest.param(lambda a: dict(block_scores=a["block_scores"].bfloat16()), NotImplementedError, "block_scores dtype", id="bf16"),
         pytest.param(lambda a: dict(block_scores=a["block_scores"][0]), ValueError, "block_scores must be", id="scores_2d"),
         pytest.param(lambda a: dict(max_seqlen_k=TQ + 1), ValueError, "block_scores must have N >= ceil", id="too_few_blocks"),
+        pytest.param(lambda a: dict(max_seqlen_k=1.5), TypeError, "max_seqlen_k must be a Python int", id="max_seqlen_float"),
+        pytest.param(lambda a: dict(max_seqlen_k=torch.tensor(TQ)), TypeError, "max_seqlen_k must be a Python int", id="max_seqlen_tensor"),
+        pytest.param(lambda a: dict(max_seqlen_k=-1), ValueError, "max_seqlen_k must be >= 0", id="max_seqlen_negative"),
         pytest.param(
             lambda a: dict(block_scores=a["block_scores"].transpose(0, 2).contiguous().transpose(0, 2)),
             NotImplementedError,
@@ -241,6 +259,7 @@ def _top_k_args():
             id="ids_out_dtype",
         ),
         pytest.param(lambda a: dict(fragment_indices=_offsets(0).long()), ValueError, "fragment_indices must be int32", id="fragment_int64"),
+        pytest.param(lambda a: _shared_scores_and_ids(), ValueError, "block_ids_out must not overlap", id="ids_out_in_scores"),
     ],
 )
 def test_top_k_forward_rejects(override, error, match):

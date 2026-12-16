@@ -9,7 +9,18 @@ import pytest
 import torch
 
 from msa.msa_reference import BLOCK_SIZE, build_layout, generate_block_ids, token_positions
-from msa.msa_routing_reference import ALPHA, BETA, GROUP_TOKENS, MAX_USERS, MIN_BOUND, MIN_DIVERTED, WINDOW_GROUPS, plan_routing
+from msa.msa_routing_reference import (
+    ALPHA,
+    BETA,
+    GROUP_TOKENS,
+    MAX_USERS,
+    MIN_BOUND,
+    MIN_DIVERTED,
+    MIN_WINDOW_PAIRS,
+    PACKED_WINDOWS,
+    WINDOW_GROUPS,
+    plan_routing,
+)
 
 SCALE = 128**-0.5
 
@@ -28,6 +39,7 @@ def _brute_force(ids, cu_q, cu_k, frag, scale):
     for r in range(ids.shape[0]):
         window = 0
         for b in range(len(cu) - 1):
+            packed = math.ceil((cu[b + 1] - cu[b]) / (GROUP_TOKENS * WINDOW_GROUPS)) >= PACKED_WINDOWS
             for t0 in range(cu[b], cu[b + 1], GROUP_TOKENS * WINDOW_GROUPS):
                 t1 = min(t0 + GROUP_TOKENS * WINDOW_GROUPS, cu[b + 1])
                 sel = {t: {i for i in ids[r, t].tolist() if 0 <= i <= int(pos[t]) // BLOCK_SIZE} if pos[t] >= 0 else set() for t in range(t0, t1)}
@@ -43,11 +55,13 @@ def _brute_force(ids, cu_q, cu_k, frag, scale):
                 for (gi, blk), users in cand.items():
                     u, n = stats.get(blk, (0, 0))
                     stats[blk] = (u + 1, n + len(users))
-                chosen = {key for key in cand if 20 * stats[key[1]][0] >= 32 * math.ceil(stats[key[1]][1] / GROUP_TOKENS) + 5 * stats[key[1]][1]}
+                chosen = {key for key in cand if packed or 20 * stats[key[1]][0] >= 32 * math.ceil(stats[key[1]][1] / GROUP_TOKENS) + 5 * stats[key[1]][1]}
                 count = {}
                 for gi, _ in chosen:
                     count[gi] = count.get(gi, 0) + 1
                 chosen = {key for key in chosen if count[key[0]] >= MIN_DIVERTED}
+                if sum(len(cand[key]) for key in chosen) < MIN_WINDOW_PAIRS:
+                    chosen = set()
                 for blk in sorted({blk for _, blk in chosen}):
                     toks = sorted(t for (gi, b2) in chosen if b2 == blk for t in cand[(gi, b2)])
                     for t in toks:
@@ -102,7 +116,44 @@ def test_low_sharing_selections_divert_and_high_sharing_ones_do_not():
         assert not plan_routing(*_inputs(pattern, docs=[16384]), SCALE).tiles, pattern
     for pattern in ("b0p99_local_spread", "b0p99_local_hot4", "random"):
         plan = plan_routing(*_inputs(pattern, docs=[16384]), SCALE)
-        assert plan.tiles and plan.cost() < plan.union_before.sum().item(), pattern
+        assert plan.tiles and plan.union_after.sum() < plan.union_before.sum(), pattern
+
+
+def _lone_blocks(tokens, selecting=None):
+    """One KV head, one fragment of ``tokens`` queries late in a long document: every token selects its own block and
+    15 blocks no other token of its window selects (the first ``selecting`` tokens of each window only, if given)."""
+    keys = 256 * 1024
+    cu_q, cu_k, frag, _, _ = build_layout(cp_docs=[[keys, [[keys - tokens, keys]]]], device="cpu")
+    pos = torch.arange(keys - tokens, keys)
+    ids = torch.full((1, tokens, 16), -1, dtype=torch.int32)
+    ids[0, :, 0] = (pos // BLOCK_SIZE).to(torch.int32)
+    in_window = torch.arange(tokens) % (GROUP_TOKENS * WINDOW_GROUPS)
+    lone = in_window.unsqueeze(1) * 15 + torch.arange(15)
+    chosen = torch.ones(tokens, dtype=torch.bool) if selecting is None else in_window < selecting
+    ids[0, :, 1:] = torch.where(chosen.unsqueeze(1), lone, -1).to(torch.int32)
+    return ids, cu_q, cu_k, frag
+
+
+@pytest.mark.L0
+def test_lone_blocks_divert_only_in_segments_whose_tiles_pack():
+    """A block only one token of the window selected costs a whole tile in a short segment (the tile holds no other
+    window's pairs) and stays in the union; a segment of PACKED_WINDOWS windows diverts it."""
+    window = GROUP_TOKENS * WINDOW_GROUPS
+    short = plan_routing(*_lone_blocks((PACKED_WINDOWS - 1) * window), SCALE)
+    assert not short.tiles
+    long = plan_routing(*_lone_blocks(PACKED_WINDOWS * window), SCALE)
+    assert long.pairs == PACKED_WINDOWS * window * 15
+
+
+@pytest.mark.L0
+def test_windows_with_few_diverted_pairs_keep_them():
+    """A window keeps its diversions only when they move at least MIN_WINDOW_PAIRS pairs."""
+    window = GROUP_TOKENS * WINDOW_GROUPS
+    tokens = -(-MIN_WINDOW_PAIRS // 15)
+    few = plan_routing(*_lone_blocks(PACKED_WINDOWS * window, selecting=tokens - 1), SCALE)
+    assert not few.tiles
+    enough = plan_routing(*_lone_blocks(PACKED_WINDOWS * window, selecting=tokens), SCALE)
+    assert enough.pairs == PACKED_WINDOWS * tokens * 15
 
 
 @pytest.mark.L0

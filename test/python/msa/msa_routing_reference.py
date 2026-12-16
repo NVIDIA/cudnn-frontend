@@ -18,11 +18,12 @@ Definitions, per segment and KV head (``block_ids`` and positions as in ``msa_re
   the own block of the group's first token (``block < pos_first // 128``), so every key of it is visible to every
   token of the group and no token's own block is ever a candidate, and that token sees at least ``MIN_BOUND`` blocks
   (``pos_first // 128 >= MIN_BOUND``).
-* A block is diverted in a window when ``20 * users >= 32 * ceil(n / 8) + 5 * n``, with ``users`` the window's groups
-  where it is a candidate and ``n`` their tokens that selected it: keeping it costs one union step per group, diverting
-  it ``ALPHA = 1.6`` steps per gather tile and ``BETA = 0.25`` steps per partial result written and merged.
-* A group keeps its diversions only when it diverts at least ``MIN_DIVERTED`` blocks; otherwise all its candidates stay
-  in its union.
+* In a segment of at least ``PACKED_WINDOWS`` windows every candidate is diverted. In a shorter one a block is
+  diverted in a window when ``20 * users >= 32 * ceil(n / 8) + 5 * n``, with ``users`` the window's groups where it is
+  a candidate and ``n`` their tokens that selected it: keeping it costs one union step per group, diverting it
+  ``ALPHA = 1.6`` steps per gather tile and ``BETA = 0.25`` steps per partial result written and merged.
+* A group keeps its diversions only when it diverts at least ``MIN_DIVERTED`` blocks, and a window only when its
+  groups' kept diversions move at least ``MIN_WINDOW_PAIRS`` pairs; otherwise the candidates stay in the unions.
 * Tiles list, per window and KV head, the diverted blocks ascending, each with its tokens ascending, at most 8 per
   tile. A token's diverted blocks, ascending, are ranks ``0 .. k - 1`` (``k <= 15``).
 * No block is diverted when ``softmax_scale <= 0``.
@@ -34,13 +35,17 @@ from dataclasses import dataclass, field
 
 import torch
 
+from cudnn.msa.frost.sm100.attention import route as kernel_route
 from msa.msa_reference import BLOCK_SIZE, token_positions
 
 GROUP_TOKENS = 8
 WINDOW_GROUPS = 16
-MAX_USERS = 2
-MIN_BOUND = 48
-MIN_DIVERTED = 2
+# The routing's thresholds and window rule are the kernel's own; the oracle reimplements how they are applied.
+MAX_USERS = kernel_route._MAX_USERS
+MIN_BOUND = kernel_route._MIN_BOUND
+MIN_DIVERTED = kernel_route._MIN_DIVERTED
+PACKED_WINDOWS = kernel_route._PACKED_WINDOWS
+MIN_WINDOW_PAIRS = kernel_route._MIN_WINDOW_PAIRS
 ALPHA = 1.6
 BETA = 0.25
 
@@ -83,9 +88,9 @@ def _segment_groups(cu_seqlens_q: torch.Tensor):
     return out, groups
 
 
-def divert(users: torch.Tensor, n: torch.Tensor) -> torch.Tensor:
-    """The window rule: ``20 * users >= 32 * ceil(n / 8) + 5 * n``."""
-    return 20 * users >= 32 * torch.div(n + GROUP_TOKENS - 1, GROUP_TOKENS, rounding_mode="floor") + 5 * n
+def divert(users: torch.Tensor, n: torch.Tensor, packed: bool) -> torch.Tensor:
+    """The block rule: every candidate in a ``packed`` segment, else ``20 * users >= 32 * ceil(n / 8) + 5 * n``."""
+    return kernel_route._diverts(users, n, packed)
 
 
 @torch.no_grad()
@@ -104,6 +109,7 @@ def plan_routing(
     window_tokens = GROUP_TOKENS * WINDOW_GROUPS
     for r in range(h_kv):
         for q0, q1, group0, window0 in segments:
+            packed = -(-(q1 - q0) // window_tokens) >= PACKED_WINDOWS
             for w, t0 in enumerate(range(q0, q1, window_tokens)):
                 t1 = min(t0 + window_tokens, q1)
                 pos = pos_all[t0:t1]
@@ -127,9 +133,11 @@ def plan_routing(
                 cand = (users_in_group <= MAX_USERS) & (e_blk < bound[e_grp]) & (bound[e_grp] >= MIN_BOUND) & (softmax_scale > 0)
                 users = torch.bincount(e_blk[cand], minlength=span)
                 n = torch.bincount(e_blk[cand], weights=users_in_group[cand].double(), minlength=span).long()
-                chosen = cand & divert(users, n)[e_blk]
+                chosen = cand & divert(users, n, packed)[e_blk]
                 per_group = torch.bincount(e_grp[chosen], minlength=n_local)
                 chosen &= per_group[e_grp] >= MIN_DIVERTED
+                if int(users_in_group[chosen].sum()) < MIN_WINDOW_PAIRS:
+                    chosen &= False
                 union_after[r, g_global] = union_before[r, g_global] - torch.bincount(e_grp[chosen], minlength=n_local)
                 moved = torch.zeros(n_local * span, dtype=torch.bool)
                 moved[entry[chosen]] = True

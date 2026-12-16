@@ -78,7 +78,6 @@ class _Indexer:
             inp["ki"],
             inp["cu_seqlens_q"],
             inp["cu_seqlens_k"],
-            max_seqlen_k=inp["max_seqlen_k"],
             fragment_indices=inp["fragment_indices"],
             softmax_scale=inp["softmax_scale"],
         )
@@ -229,15 +228,17 @@ def test_long_pack_batch_invariance(op, regime):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("op", OPS)
-def test_golden(op):
-    inp = op.inputs(SEED, docs=[300, 129])
+@pytest.mark.parametrize("op, regime", REGIMES)
+def test_golden(op, regime):
+    inp = op.inputs(SEED, docs=[8192] if regime else [300, 129], **regime)
+    if regime:
+        assert _diverted_pairs(inp) > 0
     actual = assert_replays(lambda: op.run(inp), repeats=3)
     op.check_reference(inp, actual)
     tensors = _tensors(inp)
     if "softmax_scale" in inp:
         tensors["softmax_scale"] = torch.tensor(inp["softmax_scale"], dtype=torch.float64)
-    assert_golden(f"msa-{op.name}-fprop", tensors, actual)
+    assert_golden(f"msa-{op.name}-fprop" + ("-diverted" if regime else ""), tensors, actual)
 
 
 @pytest.mark.L0
@@ -256,6 +257,8 @@ def test_attention_chunk_invariance(monkeypatch):
 
 
 @pytest.mark.L0
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 def test_attention_warm_stress():
     """K/V stages of the two-stage ring are refilled about 30 times per CTA (Rule 11)."""
     from warm_stress import StressCase, assert_warm_stress
@@ -279,11 +282,13 @@ def test_attention_warm_stress():
         )
 
     assert_warm_stress(
-        StressCase("MSA attention forward, 4k tokens", launch, {"out": out, "lse": lse}, thread_blocks=4 * (4096 // 8 + 1), refills_per_launch=30)
+        StressCase("MSA attention forward, 4k tokens", launch, {"out": out, "lse": lse}, thread_blocks=4 * (4096 // 128 + 1) * 16, refills_per_launch=30)
     )
 
 
 @pytest.mark.L0
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 def test_attention_gather_warm_stress():
     """The gather tiles' ring entries are refilled once the epilogue released them, and a tile buffer's statistics once
     the epilogue read them (Rule 11): 24k tokens whose neighbours barely share blocks give each gather CTA hundreds of
@@ -323,6 +328,8 @@ def test_attention_gather_warm_stress():
 
 
 @pytest.mark.L0
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 def test_indexer_warm_stress():
     """The three-stage key ring of the scoring kernel is refilled up to about 60 times per work item (Rule 11); 16k
     tokens give more than three work items per SM, the control's geometry."""
@@ -339,7 +346,6 @@ def test_indexer_warm_stress():
             inp["ki"],
             inp["cu_seqlens_q"],
             inp["cu_seqlens_k"],
-            max_seqlen_k=inp["max_seqlen_k"],
             fragment_indices=inp["fragment_indices"],
             softmax_scale=inp["softmax_scale"],
             block_ids_out=block_ids,

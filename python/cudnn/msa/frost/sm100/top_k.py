@@ -16,9 +16,10 @@ One warp per query token; it ranks the token's rows four heads at a time, so the
 * Pass 2 appends the survivors (score ``>= T``, typically about 19) to shared memory in ascending block order. The
   lowest scores are dropped, highest block id first among equal scores, until 15 remain. Every decision compares the
   exact fp32 scores; fp16 only bounds which blocks need comparing.
-* A row with more than 32 survivors (rare) tightens ``T`` from its first 32 survivors and repeats. ``T`` rises strictly
-  and stays at most the 15th best score, so the loop ends; once fewer than 15 blocks beat ``T`` strictly, ``T`` is the
-  15th best score and a last pass emits the selection.
+* A row with more than 32 survivors (rare) tightens ``T`` to the larger of the 15th largest lane maximum and the 15th
+  largest of the first 32 survivors, and repeats. ``T`` rises strictly and stays at most the 15th best score, so the
+  loop ends; once fewer than 15 blocks beat ``T`` strictly, ``T`` is the 15th best score and a last pass emits the
+  selection.
 
 The selection is exact, so a row's output depends only on its own scores: deterministic and independent of the other
 documents in the pack. Tokens are taken last first, as later tokens rank longer rows.
@@ -219,6 +220,7 @@ def _refine_row(row, own: Int32, slots: Int32, bound: Float32, lane: Int32, lowe
         strict = mode == 1
         cute.arch.sync_warp()
         count = Int32(0)
+        peak = Float32(_NEG_INF)
         for slot in cutlass.range(slots):
             block = slot * 32 + lane
             score = _load_or_nan(row, block, own)
@@ -228,6 +230,7 @@ def _refine_row(row, own: Int32, slots: Int32, bound: Float32, lane: Int32, lowe
             if keep:
                 (keys + entry).store(score)
                 (ids + entry).store(block)
+                peak = cute.arch.fmax(peak, score)
             count = count + cute.arch.popc(kept)
         cute.arch.sync_warp()
         if count <= 32 and count >= _PICK:
@@ -237,8 +240,9 @@ def _refine_row(row, own: Int32, slots: Int32, bound: Float32, lane: Int32, lowe
         elif mode == 0:
             mode = Int32(1)
         else:
-            # The 15th largest of the first 32 scores above the bound: a higher bound, still at most the 15th best.
-            bound = _fifteenth((keys + lane).load(), lane)
+            # A higher bound, still at most the 15th best: the larger of the 15th largest lane maximum of the scores
+            # above the bound (15 lanes each hold one at least that high) and the 15th largest of the first 32.
+            bound = cute.arch.fmax(_fifteenth(peak, lane), _fifteenth((keys + lane).load(), lane))
             mode = Int32(0)
     if mode == 2:
         key, block = _load_survivor(keys, ids, count, lane)

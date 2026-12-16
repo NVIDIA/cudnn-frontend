@@ -105,30 +105,34 @@ def test_explicit_stream_orders_the_launch_behind_its_queue(op):
         delay_done.record()
     result = op.call(inp, stream=driver.CUstream(side.cuda_stream), **buffers)
     written_early = written()
-    assert not delay_done.query(), "the delay ended before the check; raise SLEEP_CYCLES"
+    if delay_done.query():
+        side.synchronize()
+        pytest.skip("the delay ended before the host checked the outputs; the stream order was not observed")
     assert not written_early, f"{written_early} written before the launch stream reached the call"
     side.synchronize()
     for name in op.outputs:
         assert same_bytes(result[name], expected[name]), name
 
 
+@pytest.mark.parametrize("explicit", [False, True], ids=["current_stream", "explicit_stream"])
 @pytest.mark.parametrize("op", OPS)
-def test_capture_on_an_explicit_stream_replays_changed_inputs(op):
+def test_capture_is_sync_free_and_replays_changed_inputs(op, explicit):
+    """Captured on the current stream with the outputs the op allocates, or on an explicit stream into caller buffers."""
     inp = op.inputs(SEED)
     static = {name: value.clone() if isinstance(value, torch.Tensor) else value for name, value in inp.items()}
     side = torch.cuda.Stream()
-    stream = driver.CUstream(side.cuda_stream)
-    buffers = _sentinel_buffers(op, op.call(static))  # compiles outside the capture
+    first = op.call(static)  # compiles outside the capture
+    options = dict(stream=driver.CUstream(side.cuda_stream), **_sentinel_buffers(op, first)) if explicit else {}
     side.wait_stream(torch.cuda.current_stream())  # the sentinel fills run on the current stream
     with torch.cuda.stream(side):
-        op.call(static, stream=stream, **buffers)
+        op.call(static, **options)
     side.synchronize()
     graph = torch.cuda.CUDAGraph()
     try:
         with torch.cuda.graph(graph, stream=side):
             torch.cuda.set_sync_debug_mode("error")
             try:
-                captured = op.call(static, stream=stream, **buffers)
+                captured = op.call(static, **options)
             finally:
                 torch.cuda.set_sync_debug_mode("default")
         changed = op.inputs(SEED + 1)

@@ -88,6 +88,12 @@ def _isel(c, a, b):
     return Int32(cutlass.select_(c, a, b))
 
 
+def _bucket_base(key_start, root):
+    """First (document, block) bucket of the document whose keys start at ``key_start`` (``root`` its first segment):
+    documents with disjoint key ranges get disjoint bucket ranges, and ``Tk // 128 + B`` buckets cover a pack."""
+    return key_start // BLK + root
+
+
 def _sorting_network(n):
     """Comparator pairs of Batcher's odd-even merge sort of ``n`` (a power of two) values."""
     pairs = []
@@ -238,7 +244,7 @@ def _prep_kernel(
     # exclusive scan of hist (descending cost order) in place, one warp
     if warp == 0:
         carry = Int32(0)
-        # costs are <= maxb, so hist slots below COST_CAP - 1 - maxb are empty
+        # costs are < maxb (the blocks of Tk keys), so hist slots below COST_CAP - 1 - maxb are empty
         cstart = (cutlass.max(Int32(COST_CAP - 1) - maxb, Int32(0)) // 32) * 32
         for c0 in cutlass.range(cstart, COST_CAP, 32):
             v = hist[c0 + lane]
@@ -279,11 +285,10 @@ def _main_kernel(
     order: cute.Tensor,
     out_ids: cute.Tensor,
     rowpos: cute.Tensor,
-    rowbkt: cute.Tensor,
+    rowroot: cute.Tensor,
     cnt: cute.Tensor,
     pairpos: cute.Tensor,
     tq_total: Int32,
-    maxb: Int32,
     scale: Float32,
     rz_arg: Int32,
     H: cutlass.Constexpr,
@@ -440,6 +445,7 @@ def _main_kernel(
             a = st % ASTAGES
             while not prims.mbarrier_try_wait_parity(acc_full.subview(a), (st // ASTAGES) & 1):
                 pass
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             halves = ()
             for hf in cutlass.range_constexpr(2):
                 b = 2 * st + hf
@@ -475,16 +481,15 @@ def _main_kernel(
             tok = q0 + tok_lo + tok_off
             row = tok * H + head
             ids_base = (head * tq_total + tok) * NSLOT
-            bkt = root * maxb
             for i in cutlass.range_constexpr(NSLOT):
                 out_ids[ids_base + i] = sel[i]
             rowpos[row] = pos
-            rowbkt[row] = bkt
+            rowroot[row] = root
 
         # ---- bucket reservation: CTA-local histogram of selected blocks, one global atomic
         # per (CTA, block); each pair gets its position inside its (root, block) bucket.
         row_g = (q0 + tok_lo + tok_off) * H + head
-        bkt_g = root * maxb
+        bkt_g = _bucket_base(kv0, root)
         # The K ring is idle once the last accumulator was drained (all MMAs, hence all K loads,
         # completed): reuse it as the histogram.
         hist = sK
@@ -624,7 +629,7 @@ _scan_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 def _scatter_kernel(
     out_ids: cute.Tensor,
     rowpos: cute.Tensor,
-    rowbkt: cute.Tensor,
+    rowroot: cute.Tensor,
     cnt: cute.Tensor,
     poff: cute.Tensor,
     toff: cute.Tensor,
@@ -634,7 +639,6 @@ def _scatter_kernel(
     cu_k: cute.Tensor,
     nrows: Int32,
     tq_total: Int32,
-    maxb: Int32,
     H: cutlass.Constexpr,
 ):
     """Place every (row, slot) pair at its reserved position of its (root, block) bucket as
@@ -652,7 +656,8 @@ def _scatter_kernel(
             tok = row // H
             head = row % H
             ids_base = (head * tq_total + tok) * NSLOT
-            bkt = rowbkt[row]
+            kv0 = cu_k[rowroot[row]]
+            bkt = _bucket_base(kv0, rowroot[row])
             nsel = cutlass.min(pos // BLK + 1, Int32(NSLOT))
             for k in cutlass.range_constexpr(NSLOT):
                 if k < nsel:
@@ -665,9 +670,8 @@ def _scatter_kernel(
                         alignment=8,
                     )
                     if pp % TILE_M == 0:
-                        root = bkt // maxb
                         rec = cutlass.Vector.from_elements(
-                            [p, cutlass.min(Int32(TILE_M), cnt[b] - pp), cu_k[root] + blk * BLK, blk],
+                            [p, cutlass.min(Int32(TILE_M), cnt[b] - pp), kv0 + blk * BLK, blk],
                             dtype=Int32,
                         )
                         (ti_ptr + (toff[b] + pp // TILE_M) * 4).store(rec, alignment=16)
@@ -810,6 +814,8 @@ def _rescore_kernel(
                 pass
             while not prims.mbarrier_try_wait_parity(acc_empty.subview(a), ((it // RS_ACC) & 1) ^ 1):
                 pass
+            # The Q rows arrived through cp.async (generic proxy); the MMA reads them through the async proxy.
+            prims.fence_proxy(prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta)
             prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             dq = desc_q_root.advance_start_address(Int64(s * TILE_BYTES))
             dk = desc_k_root.advance_start_address(Int64(s * TILE_BYTES))
@@ -933,7 +939,7 @@ def _indexer_host(
     out_ids: cute.Tensor,
     out_lse: cute.Tensor,
     rowpos: cute.Tensor,
-    rowbkt: cute.Tensor,
+    rowroot: cute.Tensor,
     cnt: cute.Tensor,
     pairpos: cute.Tensor,
     poff: cute.Tensor,
@@ -956,12 +962,12 @@ def _indexer_host(
     tma_k = cuda.create_tensor_map_tiled_from_view(k2d, box_dims=(128, 64), swizzle=cuda.TensorMapSwizzle.s128b, stride_order=(1, 0))
     tma_k2 = cuda.create_tensor_map_tiled_from_view(k2d, box_dims=(256, 64), swizzle=cuda.TensorMapSwizzle.s128b, stride_order=(1, 0))
     _prep_kernel(cu_q, cu_k, frag, order, cnt, nseg, nbkt, maxb, H).launch(grid=(1, 1, 1), block=(PREP_THREADS, 1, 1), stream=stream)
-    _main_kernel(tma_q, tma_k2, cu_q, cu_k, frag, order, out_ids, rowpos, rowbkt, cnt, pairpos, tq_total, maxb, scale, Int32(0), H).launch(
+    _main_kernel(tma_q, tma_k2, cu_q, cu_k, frag, order, out_ids, rowpos, rowroot, cnt, pairpos, tq_total, scale, Int32(0), H).launch(
         grid=(ntile, 1, 1), block=(NTHREADS, 1, 1), stream=stream, use_pdl=True
     )
     _scan_kernel(cnt, poff, toff, nbkt).launch(grid=(1, 1, 1), block=(SCAN_THREADS, 1, 1), stream=stream, use_pdl=True)
     nrow_blocks = (nrows + ROW_THREADS - 1) // ROW_THREADS
-    _scatter_kernel(out_ids, rowpos, rowbkt, cnt, poff, toff, pairpos, pairs, tinfo, cu_k, nrows, tq_total, maxb, H).launch(
+    _scatter_kernel(out_ids, rowpos, rowroot, cnt, poff, toff, pairpos, pairs, tinfo, cu_k, nrows, tq_total, H).launch(
         grid=(nrow_blocks, 1, 1), block=(ROW_THREADS, 1, 1), stream=stream, use_pdl=True
     )
     _rescore_kernel(tma_k, q2d, pairs, toff, tinfo, stats, nbkt, scale, Int32(0)).launch(
@@ -989,7 +995,7 @@ def _compile_args():
         i32(cute.sym_int64()),  # out_ids (flat)
         make_fake_compact_tensor(Float32, (cute.sym_int64(),), assumed_align=4),  # out_lse
         i32(cute.sym_int64()),  # rowpos
-        i32(cute.sym_int64()),  # rowbkt
+        i32(cute.sym_int64()),  # rowroot
         i32(cute.sym_int64()),  # cnt
         i32(cute.sym_int64()),  # pairpos
         i32(cute.sym_int64()),  # poff
@@ -1025,7 +1031,7 @@ def compile_indexer(num_heads, arch):
     )
 
 
-def launch(qi, ki, cu_seqlens_q, cu_seqlens_k, fragment_indices, max_seqlen_k, scale, block_ids, lse, *, arch, num_sms, stream):
+def launch(qi, ki, cu_seqlens_q, cu_seqlens_k, fragment_indices, scale, block_ids, lse, *, arch, num_sms, stream):
     """Run the pipeline on ``stream`` into ``block_ids [H, Tq, 16]`` and ``lse [Tq, H]``.
 
     ``qi``/``ki`` are dense bf16; ``fragment_indices`` is int32 ``[B]`` (identity when the caller has none); the scratch
@@ -1034,13 +1040,19 @@ def launch(qi, ki, cu_seqlens_q, cu_seqlens_k, fragment_indices, max_seqlen_k, s
     import torch
 
     tokens, num_heads, _ = qi.shape
+    total_k = ki.shape[0]
     num_segments = fragment_indices.shape[0]
     if tokens == 0:
         return
+    if total_k == 0:
+        # No key anywhere: every row selects nothing. The tensor maps need a non-empty key extent.
+        block_ids.fill_(-1)
+        lse.fill_(float("-inf"))
+        return
     device = qi.device
     rows = tokens * num_heads
-    max_blocks = max(1, (int(max_seqlen_k) + BLK - 1) // BLK)
-    buckets = num_segments * max_blocks
+    max_blocks = (total_k + BLK - 1) // BLK
+    buckets = total_k // BLK + num_segments
     work_items = (tokens + TILE_M // num_heads - 1) // (TILE_M // num_heads) + num_segments
     max_tiles = rows * NSLOT // TILE_M + buckets + 1
 
@@ -1049,7 +1061,7 @@ def launch(qi, ki, cu_seqlens_q, cu_seqlens_k, fragment_indices, max_seqlen_k, s
     sizes = (2 + 2 * work_items, rows, rows, buckets, rows * NSLOT, buckets + 1, buckets + 1, 4 * max_tiles, 2 * rows * NSLOT, 2 * rows * NSLOT)
     padded = [(n + 3) // 4 * 4 for n in sizes]
     scratch = torch.empty(sum(padded), dtype=torch.int32, device=device)
-    order, rowpos, rowbkt, cnt, pairpos, poff, toff, tinfo, pairs, stats = torch.split(scratch, padded)
+    order, rowpos, rowroot, cnt, pairpos, poff, toff, tinfo, pairs, stats = torch.split(scratch, padded)
 
     compiled = compile_indexer(num_heads, arch)
     compiled(
@@ -1062,7 +1074,7 @@ def launch(qi, ki, cu_seqlens_q, cu_seqlens_k, fragment_indices, max_seqlen_k, s
         block_ids.view(-1),
         lse.view(-1),
         rowpos,
-        rowbkt,
+        rowroot,
         cnt,
         pairpos,
         poff,

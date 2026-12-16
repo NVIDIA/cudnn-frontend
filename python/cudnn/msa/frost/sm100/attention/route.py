@@ -10,10 +10,13 @@ One planner CTA per (window, KV head) holds its 16 groups' union schedules in sh
   own block of the group's first token, so all its keys are visible to every token of the group, and that token sees
   at least 48 blocks (position 6144): below that a group's union is a large part of what it can see, and the union
   walk is the cheaper schedule.
-* The window counts, per candidate block, the groups where it is a candidate (``users``) and their tokens that
-  selected it (``n``), and diverts it when ``20 * users >= 32 * ceil(n / 8) + 5 * n``: one union step per group
-  against 1.6 steps per gather tile of up to 8 tokens and 0.25 per partial result.
-* A group keeps its diversions only when it diverts at least 2 blocks.
+* In a segment of at least 8 windows every candidate is diverted: a gather tile takes up to 8 pairs of its block from
+  any window of the chunk, so a pair costs a fraction of a union step. In a shorter segment the window counts, per
+  candidate block, the groups where it is a candidate (``users``) and their tokens that selected it (``n``), and
+  diverts it when ``20 * users >= 32 * ceil(n / 8) + 5 * n``: one union step per group against 1.6 steps per gather
+  tile, which holds only the window's own pairs (up to 8), and 0.25 per partial result.
+* A group keeps its diversions only when it diverts at least 2 blocks, and a window only when they total at least 128
+  pairs: the few pairs at the edges of shared selections would not pay for the key-outer pass.
 * No block is diverted when the softmax scale is not positive.
 
 The counts are sums, so the decisions do not depend on the order threads add them, and they read only the window's
@@ -21,16 +24,15 @@ own selections. A token's own block is never a candidate, so it diverts at most 
 
 Route area of a (window, KV head), Uint32 words:
 
-* ``0``: tile count; ``1``: pair count.
+* ``0``: diverted-block count; ``1``: pair count.
 * ``_K + g``: group ``g``'s diverted-block counts, 4 bits per token (token ``i`` of the group at bits ``4i``).
-* ``_UNION + g``: group ``g``'s union size after diversion.
 * ``_BASE + g``: the diverted-block counts of the window's tokens before group ``g``, summed: where group ``g``'s
   partial results start among the window's.
 * ``_PAIR_LIST + p``: the diverted pairs ascending by (block, token): ``block << 11 | token << 4 | rank``, with the
   token numbered within the window and the rank the pair's place among the token's diverted blocks, ascending. Only
   the distinct diverted blocks are sorted; a pair's place follows from its block's offset and the kept-token counts
   of the earlier groups.
-* ``_TILE_LIST + t``: tiles ascending, each up to 8 consecutive pairs of one block: ``first pair << 4 | count - 1``.
+* ``_BLOCK_LIST + j``: the diverted blocks ascending, each as its run of the pair list: ``first pair << 8 | count``.
 """
 
 import cutlass
@@ -51,6 +53,14 @@ _MIN_BOUND = 48
 _MIN_DIVERTED = 2
 
 
+# Segments of at least this many windows divert every candidate (module docstring).
+_PACKED_WINDOWS = 8
+
+
+# The fewest pairs a window diverts (module docstring).
+_MIN_WINDOW_PAIRS = _WINDOW_TOKENS
+
+
 # Shared hash table of the window's candidate blocks: at most 16 groups x 128 union records = 2048 keys.
 _TABLE = 4096
 
@@ -68,19 +78,16 @@ _BLOCK_CAPACITY = 2048
 _K = 16
 
 
-_UNION = _K + _WINDOW_GROUPS
-
-
-_BASE = _UNION + _WINDOW_GROUPS
+_BASE = _K + _WINDOW_GROUPS
 
 
 _PAIR_LIST = 64
 
 
-_TILE_LIST = _PAIR_LIST + _MAX_PAIRS
+_BLOCK_LIST = _PAIR_LIST + _MAX_PAIRS
 
 
-ROUTE_STRIDE = _TILE_LIST + _MAX_PAIRS
+ROUTE_STRIDE = _BLOCK_LIST + _MAX_PAIRS
 
 
 _PAIR_BLOCK_SHIFT = 11
@@ -95,9 +102,10 @@ _THREADS = 32 * _WINDOW_GROUPS
 _CHUNKS = _TOKENS * _SLOTS // 32
 
 
-# Shared Int32 words: counters, warp totals of the block scan, then per table slot the (groups, tokens) tally and
-# the kept-token fields (2 bits per group: how many of the group's tokens divert the block).
-_BLOCK_COUNT = 0
+# Shared Int32 words: counters (distinct diverted blocks, the window's diverted pairs), warp totals of the block scan,
+# then per table slot the (groups, tokens) tally and the kept-token fields (2 bits per group: how many of the group's
+# tokens divert the block).
+_BLOCK_COUNT, _WINDOW_PAIRS = 0, 1
 
 
 _K_WORDS = 16
@@ -145,9 +153,22 @@ def _find(keys, block):
     return slot
 
 
-@cute.jit
-def _diverts(users, tokens):
-    return 20 * users >= 32 * ((tokens + _TOKENS - 1) // _TOKENS) + 5 * tokens
+def _diverts(users, tokens, packed):
+    """The block rule (module docstring) for a candidate block, for traced and host values alike; ``packed``: the
+    window's segment has at least ``_PACKED_WINDOWS`` windows."""
+    return packed | (20 * users >= 32 * ((tokens + _TOKENS - 1) // _TOKENS) + 5 * tokens)
+
+
+# The fewest tokens of a window that divert: each diverts at most 15 pairs.
+_MIN_TOKENS = -(-_MIN_WINDOW_PAIRS // (_SLOTS - 1))
+
+
+def diverting_windows(total_q, total_k, windows):
+    """An upper bound of the windows of a pack that can divert pairs, from host-known extents: none when no position
+    reaches the bound (positions lie below ``total_k``), else at most one per ``_MIN_TOKENS`` tokens."""
+    if total_k <= _MIN_BOUND * _TILE:
+        return 0
+    return min(windows, total_q // _MIN_TOKENS)
 
 
 @cute.jit
@@ -194,13 +215,15 @@ def init_routing(keys, shared, tid):
         shared[_FIELDS + item] = Int32(0)
     if tid == 0:
         shared[_BLOCK_COUNT] = Int32(0)
+        shared[_WINDOW_PAIRS] = Int32(0)
 
 
 @cute.jit
-def route_window(schedule, panel, live, keys, shared, blocks, route, first_position, scale, tid):
+def route_window(schedule, panel, live, keys, shared, blocks, route, first_position, packed, scale, tid):
     """The whole CTA routes the window once every warp's group schedule is in shared memory (warp ``g`` owns group
-    ``g``'s ``schedule``) and the caller synchronized. Writes the route area (module docstring) and, for a ``live``
-    group, its union without the diverted blocks into ``panel``, in the same order."""
+    ``g``'s ``schedule``) and the caller synchronized; ``packed``: the window's segment has at least
+    ``_PACKED_WINDOWS`` windows. Writes the route area (module docstring) and, for a ``live`` group, its union without
+    the diverted blocks into ``panel``, in the same order."""
     group, lane = tid // 32, tid % 32
     count = Int32(schedule[_COUNT_WORD])
     bound = cutlass.max(first_position, Int32(0)) // _TILE
@@ -213,9 +236,11 @@ def route_window(schedule, panel, live, keys, shared, blocks, route, first_posit
             _insert(keys, values, block, (1 << 16) | cute.arch.popc(Uint32(members)))
     prims.barrier_cta_sync(0)
 
-    # Decide the group's diversions; keep them only when there are at least two.
+    # Decide the group's diversions; keep them only when there are at least two, and the window's only when they move
+    # enough pairs.
     slots = cutlass.Array(Int32, _CHUNKS)
     total = Int32(0)
+    pairs = Int32(0)
     for chunk in cutlass.range_constexpr(_CHUNKS):
         item = chunk * 32 + lane
         slot = Int32(-1)
@@ -225,11 +250,16 @@ def route_window(schedule, panel, live, keys, shared, blocks, route, first_posit
             if _candidate(block, members, bound, scale):
                 found = _find(keys, block)
                 tally = values[found]
-                if _diverts(tally >> 16, tally & 0xFFFF):
+                if _diverts(tally >> 16, tally & 0xFFFF, packed):
                     slot = found
+                    pairs += Int32(cute.arch.popc(Uint32(members)))
         slots[chunk] = slot
         total += Int32(cute.arch.popc(Uint32(cute.arch.vote_ballot_sync(slot >= 0))))
     keep = total >= _MIN_DIVERTED
+    if keep & (pairs > 0):
+        cute.arch.atomic_add(shared.data_ptr() + _WINDOW_PAIRS, pairs)
+    prims.barrier_cta_sync(0)
+    keep = keep & (shared[_WINDOW_PAIRS] >= _MIN_WINDOW_PAIRS)
     if live:
         lower = (Uint32(1) << Uint32(lane)) - Uint32(1)
         written = Int32(0)
@@ -266,7 +296,6 @@ def route_window(schedule, panel, live, keys, shared, blocks, route, first_posit
         carry = carry + cute.arch.shuffle_sync(running, 31)
     if lane == 0:
         route[_K + group] = carry
-        route[_UNION + group] = Uint32(count - Int32(cutlass.select_(keep, total, Int32(0))))
         shared[_K_WORDS + group] = Int32(carry)
     prims.barrier_cta_sync(0)
     if tid < _WINDOW_GROUPS:
@@ -304,15 +333,14 @@ def route_window(schedule, panel, live, keys, shared, blocks, route, first_posit
                 gap = gap // 2
             span = span * 2
 
-        # Pair and tile offsets of each block: an exclusive scan of (tokens | tiles << 16) over the sorted blocks; each
-        # thread owns 4 consecutive blocks.
+        # Each block's first pair: an exclusive scan of the blocks' token counts in sorted order; each thread owns 4
+        # consecutive blocks.
         per_thread = _BLOCK_CAPACITY // _THREADS
         local = Int32(0)
         for part in cutlass.range_constexpr(per_thread):
             item = tid * per_thread + part
             if item < distinct:
-                block_tokens = _field_sum(Uint32(fields[Int32(blocks[item] & Uint32(_TABLE - 1))]))
-                local += block_tokens | (((block_tokens + _TOKENS - 1) // _TOKENS) << 16)
+                local += _field_sum(Uint32(fields[Int32(blocks[item] & Uint32(_TABLE - 1))]))
         scanned = local
         for step in cutlass.range_constexpr(5):
             reach = 1 << step
@@ -329,15 +357,12 @@ def route_window(schedule, panel, live, keys, shared, blocks, route, first_posit
             if item < distinct:
                 table_slot = Int32(blocks[item] & Uint32(_TABLE - 1))
                 block_tokens = _field_sum(Uint32(fields[table_slot]))
-                first_pair, first_tile = offset & 0xFFFF, offset >> 16
-                values[table_slot] = first_pair
-                for tile in cutlass.range(cute.ceil_div(block_tokens, _TOKENS)):
-                    size_of = cutlass.min(Int32(_TOKENS), block_tokens - tile * _TOKENS)
-                    route[_TILE_LIST + first_tile + tile] = (Uint32(first_pair + tile * _TOKENS) << Uint32(4)) | Uint32(size_of - 1)
-                offset += block_tokens | (cute.ceil_div(block_tokens, _TOKENS) << 16)
+                values[table_slot] = offset
+                route[_BLOCK_LIST + item] = (Uint32(offset) << Uint32(8)) | Uint32(block_tokens)
+                offset += block_tokens
         if tid == _THREADS - 1:
-            route[0] = Uint32(offset >> 16)
-            route[1] = Uint32(offset & 0xFFFF)
+            route[0] = Uint32(distinct)
+            route[1] = Uint32(offset)
         prims.barrier_cta_sync(0)
 
         # Place every pair: its block's first pair, then the earlier groups' tokens, then its place in the group.

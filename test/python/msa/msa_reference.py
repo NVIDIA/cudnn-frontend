@@ -4,8 +4,9 @@
 """FP32 references, checks and synthetic inputs for MiniMax Sparse Attention (MSA).
 
 This module depends on torch only and is self-contained, so it can also be loaded on its own. Inputs follow the
-MiniMax msa_v1 tests by default (N(0, 0.2) operands, MiniMax's selection patterns); ``std=1.0`` gives the vLLM tests'
-operands. The attention check is the FlashAttention-style bound of the vLLM tests; the indexer check is MiniMax's.
+MiniMax msa_v1 tests by default (N(0, 0.2) operands, MiniMax's selection patterns); ``std=1.0`` gives N(0, 1)
+operands. The attention check follows cuDNN's attention tests (element-wise ``atol = rtol = 2e-2`` against the FP32
+reference, meaningful on N(0, 1) operands); the indexer check is MiniMax's.
 
 Packed layout (THD) shared by every function here:
 
@@ -81,14 +82,8 @@ def sparse_attention_forward_reference(
     softmax_scale: float,
     block_size: int = BLOCK_SIZE,
     chunk_tokens: int = _REF_CHUNK_TOKENS,
-    upcast: bool = True,
 ):
-    """MSA attention forward. Returns ``(o [T_q, H_q, D], lse [T_q, H_q] fp32 natural log)``.
-
-    ``upcast`` computes in FP32 and returns FP32 ``o``. Without it the operands stay in ``q.dtype`` through the
-    scaled query, the scores, the softmax and the output, as a plain PyTorch implementation in that dtype would; its
-    error from the FP32 result sets the attention tolerance (:func:`check_sparse_attention_outputs`).
-    """
+    """MSA attention forward in FP32. Returns ``(o [T_q, H_q, D] fp32, lse [T_q, H_q] fp32 natural log)``."""
     t_q, h_q, d = q.shape
     h_kv = k.shape[1]
     if h_q % h_kv != 0:
@@ -98,8 +93,10 @@ def sparse_attention_forward_reference(
     _check_layout(t_q, cu_seqlens_q, cu_seqlens_k, fragment_indices)
     _, kv_start, _, pos = token_positions(cu_seqlens_q, cu_seqlens_k, fragment_indices)
 
-    o = torch.zeros((t_q, h_q, d), dtype=torch.float32 if upcast else q.dtype, device=q.device)
+    o = torch.zeros((t_q, h_q, d), dtype=torch.float32, device=q.device)
     lse = torch.full((t_q, h_q), float("-inf"), dtype=torch.float32, device=q.device)
+    if k.shape[0] == 0:
+        return o, lse  # no key anywhere: every row is empty
     offs = torch.arange(block_size, device=q.device)
     # Chunks never span segments, so a token's arithmetic does not depend on its neighbours in the pack and the
     # reference is itself invariant to document order and batch composition.
@@ -120,46 +117,35 @@ def sparse_attention_forward_reference(
             kk = k[key_abs, r]  # [C, K*BLK, D]
             vv = v[key_abs, r]
             qq = q[start:end, r * group : (r + 1) * group]  # [C, G, D]
-            if upcast:
-                s = torch.einsum("cgd,cnd->cgn", qq.float(), kk.float()) * softmax_scale
-            else:
-                s = torch.einsum("cgd,cnd->cgn", qq * softmax_scale, kk)
+            s = torch.einsum("cgd,cnd->cgn", qq.float(), kk.float()) * softmax_scale
             s = s.masked_fill(~key_ok.unsqueeze(1), float("-inf"))
-            row_lse = torch.logsumexp(s.float(), dim=2)  # [C, G]
+            row_lse = torch.logsumexp(s, dim=2)  # [C, G]
             live = torch.isfinite(row_lse).unsqueeze(2)
-            if upcast:
-                p = torch.exp(s - torch.where(live, row_lse.unsqueeze(2), torch.zeros_like(s)))
-                p = torch.where(live, p, torch.zeros_like(p))
-                o[start:end, r * group : (r + 1) * group] = torch.einsum("cgn,cnd->cgd", p, vv.float())
-            else:
-                p = torch.softmax(torch.where(live, s, torch.zeros_like(s)), dim=2)
-                p = torch.where(live, p, torch.zeros_like(p))
-                o[start:end, r * group : (r + 1) * group] = torch.einsum("cgn,cnd->cgd", p, vv)
+            p = torch.exp(s - torch.where(live, row_lse.unsqueeze(2), torch.zeros_like(s)))
+            p = torch.where(live, p, torch.zeros_like(p))
+            o[start:end, r * group : (r + 1) * group] = torch.einsum("cgn,cnd->cgd", p, vv.float())
             lse[start:end, r * group : (r + 1) * group] = row_lse
     return o, lse
 
 
 def attention_reference(inputs: dict) -> dict:
-    """The references :func:`check_sparse_attention_outputs` takes, for inputs of :func:`generate_attention_inputs`:
-    FP32 ``o`` and ``lse``, and ``o_lowp``, the same computation in the operands' dtype."""
+    """The FP32 references ``o`` and ``lse`` that :func:`check_sparse_attention_outputs` takes, for inputs of
+    :func:`generate_attention_inputs`."""
     args = [inputs[name] for name in ("q", "k", "v", "block_ids", "cu_seqlens_q", "cu_seqlens_k", "fragment_indices", "softmax_scale")]
     o, lse = sparse_attention_forward_reference(*args)
-    o_lowp, _ = sparse_attention_forward_reference(*args, upcast=False)
-    return {"o": o, "o_lowp": o_lowp, "lse": lse}
+    return {"o": o, "lse": lse}
 
 
-def check_sparse_attention_outputs(ref_outputs: dict, user_outputs: dict, *, lse_tol: float = 1e-3) -> dict:
-    """Compare attention outputs with the references of :func:`attention_reference`.
+def check_sparse_attention_outputs(ref_outputs: dict, user_outputs: dict, *, tol: float = 2e-2, lse_tol: float = 1e-3) -> dict:
+    """Compare attention outputs with the FP32 references of :func:`attention_reference`, as cuDNN's attention tests do.
 
-    ``o``: the largest error from the FP32 reference may be at most twice that of the same computation in the
-    operands' dtype, plus an FP32 rounding floor (the FlashAttention / vLLM test bound). The tensor-wide maximum is
-    set by the rows with few keys, whose outputs are largest, so the same bound is also applied to every row's error
-    relative to the row's largest output. Rows without a visible key must be exactly 0. ``lse``:
-    ``|err| <= lse_tol * (1 + |ref|)`` on live rows, and exactly the reference's rows are ``-inf``. The relative L2
-    error of ``o`` is reported, not gated.
+    ``o``: finite, and ``|o - ref| <= tol * (1 + |ref|)`` element-wise (``torch.testing.assert_close`` with
+    ``atol = rtol = tol``); rows without a visible key must be exactly 0. The bound is mostly absolute, so it checks
+    something only on operands whose outputs are not small, such as N(0, 1). ``lse``: ``|err| <= lse_tol * (1 + |ref|)``
+    on live rows, and exactly the reference's rows are ``-inf``. The largest and the relative L2 error of ``o`` are
+    reported.
     """
     ref_o = ref_outputs["o"].float()
-    lowp_o = ref_outputs["o_lowp"].float()
     usr_o = user_outputs["o"].float()
     ref_lse = ref_outputs["lse"].float()
     usr_lse = user_outputs["lse"].float()
@@ -172,23 +158,17 @@ def check_sparse_attention_outputs(ref_outputs: dict, user_outputs: dict, *, lse
         result["o"] = {"passed": False, "metadata": {"message": "o contains NaN or infinity"}}
     else:
         dead = ~torch.isfinite(ref_lse)  # [T, H]
-        kernel_err = _max(usr_o - ref_o)
-        lowp_err = _max(lowp_o - ref_o)
-        floor = 2 * _max((ref_o + 0.3 - 0.3) - ref_o)
-        bound = 2 * lowp_err + floor
-        row_scale = ref_o.abs().amax(dim=2)
-        scaled = ~dead & (row_scale > 0)
-        row_kernel = _max(((usr_o - ref_o).abs().amax(dim=2) / row_scale)[scaled])
-        row_lowp = _max(((lowp_o - ref_o).abs().amax(dim=2) / row_scale)[scaled])
-        row_bound = 2 * row_lowp + 2 * torch.finfo(torch.float32).eps
+        err = (usr_o - ref_o).abs()
+        within = bool((err <= tol * (1 + ref_o.abs())).all())
+        kernel_err = _max(err)
         rel_l2 = ((usr_o - ref_o).norm() / ref_o.norm().clamp(min=1e-12)).item()
         dead_nonzero = int((usr_o.abs().amax(dim=2) > 0)[dead].sum().item()) if dead.any() else 0
         result["o"] = {
-            "passed": bool(kernel_err <= bound and row_kernel <= row_bound and dead_nonzero == 0),
+            "passed": within and dead_nonzero == 0,
             "metadata": {
-                "message": f"max_abs_err={kernel_err:.3e} (<= {bound:.3e} = 2 x {lowp_err:.3e} + {floor:.1e}), "
-                f"max_row_err={row_kernel:.3e} (<= {row_bound:.3e}), rel_l2={rel_l2:.3e}, nonzero_dead_rows={dead_nonzero}",
+                "message": f"max_abs_err={kernel_err:.3e} (atol = rtol = {tol}), rel_l2={rel_l2:.3e}, nonzero_dead_rows={dead_nonzero}",
                 "max_absolute_error": kernel_err,
+                "rel_l2": rel_l2,
             },
         }
 
@@ -435,7 +415,8 @@ def build_layout(docs=None, cp_docs=None, device="cuda"):
     ``docs``: list of document lengths; each document is one segment querying all of its tokens.
     ``cp_docs``: list of ``[doc_len, [[q_begin, q_end], ...]]``; each fragment is a segment querying positions
     ``[q_begin, q_end)`` of the document, the fragments ascending and non-overlapping. The document's keys are
-    stored once, up to its last fragment's end.
+    stored once, up to its last fragment's end. The first fragment may start before the document (``q_begin < 0``):
+    its queries at negative positions see no key.
     """
     q_lens, k_ends, frag = [], [], []
     k_total = 0
@@ -449,9 +430,9 @@ def build_layout(docs=None, cp_docs=None, device="cuda"):
         for doc_len, frags in cp_docs:
             first = len(q_lens)
             doc_start = k_total
-            last_end = 0
+            last_end = min(0, frags[0][0]) if frags else 0
             for q_begin, q_end in frags:
-                if not (0 <= q_begin <= q_end <= doc_len and q_begin >= last_end):
+                if not (q_begin <= q_end <= doc_len and 0 <= q_end and q_begin >= last_end):
                     raise ValueError("fragments must be ascending, non-overlapping and inside the document")
                 frag.append(first)
                 q_lens.append(int(q_end - q_begin))

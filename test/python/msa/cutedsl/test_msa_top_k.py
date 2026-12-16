@@ -29,6 +29,8 @@ CASES = {
     "empty_segments": (4, dict(docs=[0, 3000, 0])),
     "cp_unaligned_fragments": (4, dict(cp_docs=[[10000, [[1, 130], [3000, 3001], [5000, 7777]]], [600, [[0, 0], [0, 600]]]])),
     "spare_blocks": (2, dict(docs=[3000], extra_blocks=5)),
+    "queries_before_keys": (4, dict(cp_docs=[[2500, [[-300, 2500]]], [400, [[-500, 400]]]])),
+    "no_keys": (4, dict(cp_docs=[[0, [[-300, 0]]]])),
     "heads_1": (1, dict(docs=[4000])),
     "heads_16": (16, dict(docs=[4000])),
 }
@@ -48,8 +50,8 @@ def test_top_k_matches_reference(case):
 
 @pytest.mark.L0
 def test_top_k_many_survivors():
-    """Scores within one fp16 step that rise with the block id: every block passes the first bound, and each tightening
-    of it drops only the lowest few, so the kernel's late rows (about 780 earlier blocks) tighten it hundreds of times."""
+    """Scores within one fp16 step that rise with the block id: every block of the late rows (about 780 earlier blocks)
+    passes the first bound, so the selection comes from tightening it."""
     args = _case(2, seed=13, cp_docs=[[100000, [[99000, 100000]]]])
     scores = args["block_scores"]
     blocks = torch.arange(scores.shape[2], device=scores.device, dtype=torch.float64)
@@ -66,31 +68,3 @@ def test_top_k_strided_heads():
     expected = _top_k(args)
     actual = _top_k({**args, "block_scores": token_major.permute(1, 0, 2)})
     assert torch.equal(actual, expected)
-
-
-@pytest.mark.L0
-def test_top_k_capture_and_replay():
-    """Sync-free under capture; a replay on changed scores gives the eager bytes, and repeated calls give equal bytes."""
-    args = _case(4, seed=11, docs=[3000, 700])
-    static = {name: value.clone() if isinstance(value, torch.Tensor) else value for name, value in args.items()}
-    side = torch.cuda.Stream()
-    side.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(side):
-        _top_k(static)
-    torch.cuda.current_stream().wait_stream(side)
-    graph = torch.cuda.CUDAGraph()
-    try:
-        with torch.cuda.graph(graph):
-            torch.cuda.set_sync_debug_mode("error")
-            try:
-                captured = _top_k(static)
-            finally:
-                torch.cuda.set_sync_debug_mode("default")
-        changed = _case(4, seed=12, docs=[3000, 700])
-        static["block_scores"].copy_(changed["block_scores"])
-        graph.replay()
-        eager = _top_k(changed)
-        assert torch.equal(captured, eager)
-        assert torch.equal(_top_k(changed), eager)
-    finally:
-        graph.reset()

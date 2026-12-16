@@ -40,8 +40,10 @@ context-parallel fragments, and it has no indexer counterpart.
 ([flashinfer-ai/flashinfer](https://github.com/flashinfer-ai/flashinfer)),
 importable separately; its first call compiles kernels with `nvcc`. Attention
 calls `msa_sparse_attention` (causal, with LSE) with `block_ids` sorted
-ascending before timing; it has no context-parallel key sharing, so it runs
-only on cases without fragments. Top-k calls `msa_topk_select`, which takes
+ascending before timing, or its decode entry point `msa_sparse_decode_attention`
+when every segment has the same query count of at most 16. It has no
+context-parallel key sharing, so before timing each segment of a case with
+fragments gets its own copy of its key range. Top-k calls `msa_topk_select`, which takes
 the scores as `(H, N, T)` and, on SM100/SM103, one valid-block bound for the
 whole call: each token's own block is set to `+inf` and later blocks to `-inf`
 before timing, so it selects the own block and the 15 best earlier blocks,
@@ -57,7 +59,8 @@ with the plan, which reads the lengths on the host, built once before timing.
 Its block scores match ours, but it forces each request's last block where MSA
 forces each token's own block, and it returns no LSE. Top-k runs
 `sparse_topk_select` on the scores prepared as for `flashinfer`. Like
-`flashinfer`, it runs only on cases without context-parallel fragments. It
+`flashinfer`, its attention gets each segment's own copy of the keys on cases
+with fragments; its indexer runs only where `cu_seqlens_q == cu_seqlens_k`. It
 needs its own environment (it was written against CuTe DSL 4.6.2 and
 `quack-kernels` 0.6.4); `--python vllm=/path/to/python` runs its legs there:
 

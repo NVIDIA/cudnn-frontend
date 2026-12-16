@@ -7,8 +7,11 @@ Tensors are packed (THD) over ``B`` variable-length segments:
 
 - Segment ``b`` owns queries ``q[cu_seqlens_q[b] : cu_seqlens_q[b + 1]]`` and reads keys
   ``k[cu_seqlens_k[fragment_indices[b]] : cu_seqlens_k[b + 1]]``; without ``fragment_indices`` it reads
-  ``k[cu_seqlens_k[b] : cu_seqlens_k[b + 1]]``. Context-parallel fragments of one document point ``fragment_indices``
-  at the document's first segment, so they share one copy of its keys.
+  ``k[cu_seqlens_k[b] : cu_seqlens_k[b + 1]]``. ``cu_seqlens_q`` starts at 0 and ends at ``Tq``: every query belongs
+  to a segment.
+- Context-parallel fragments of one document point ``fragment_indices`` at the document's first segment, so they share
+  one copy of its keys: ``fragment_indices[b]`` is ``b``, or ``fragment_indices[b - 1]`` for a segment that continues
+  the previous segment's document. Different documents' key ranges do not overlap.
 - Queries are bottom-right aligned in their key range: query ``l`` of a segment with ``q_len`` queries and ``kv_len``
   keys sits at position ``pos = kv_len - q_len + l`` and sees keys ``0 .. pos`` of the range. A query with ``pos < 0``
   sees no key.
@@ -156,8 +159,8 @@ class SparseAttentionMetadata:
     """The validated block selection of a ``cudnn.ops.msa.sparse_attention_forward`` call.
 
     ``sparse_attention_forward`` returns it. It can also be built ahead of the call; passing it back as ``metadata=``
-    together with the very tensors it was built from skips validating them again. It holds the tensors by reference:
-    do not modify them while the metadata is in use.
+    together with the very tensors it was built from skips validating them again. It holds the tensors by reference
+    and checks only their host properties (dtype, shape, strides, device): their values may change between calls.
 
     Args:
         block_ids: int32 ``[Hkv, Tq, 16]`` selected blocks per KV head and query token; each KV head's ``[Tq, 16]``
@@ -197,8 +200,20 @@ class SparseAttentionMetadata:
         return self.block_ids.shape[2]
 
 
-def check_output(name, value, shape, dtype, device):
-    """Check a caller-provided output buffer against what the call writes; return it, or None when absent."""
+def _byte_span(tensor):
+    """The ``[first, last)`` device bytes a tensor addresses."""
+    if tensor.numel() == 0:
+        return 0, 0
+    last = sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride()))
+    return tensor.data_ptr(), tensor.data_ptr() + (last + 1) * tensor.element_size()
+
+
+def check_output(name, value, shape, dtype, device, *, inputs=()):
+    """Check a caller-provided output buffer against what the call writes; return it, or None when absent.
+
+    The kernels read the ``inputs`` (tensors or None) after writing parts of the output, so the output may not share
+    memory with any of them.
+    """
     if value is None:
         return None
     tensor = _require_tensor(name, value)
@@ -208,6 +223,12 @@ def check_output(name, value, shape, dtype, device):
     if tuple(tensor.shape) != tuple(shape):
         raise ValueError(f"{name} must have shape {tuple(shape)}, got {tuple(tensor.shape)}")
     _check_layout(name, tensor)
+    first, last = _byte_span(tensor)
+    for other in inputs:
+        if other is not None:
+            other_first, other_last = _byte_span(other)
+            if first < other_last and other_first < last:
+                raise ValueError(f"{name} must not overlap the inputs or the other outputs")
     return tensor
 
 
@@ -264,11 +285,8 @@ def check_sparse_attention_inputs(q, k, v, metadata, softmax_scale):
 _INDEXER_MAX_ROWS = 2**31 // (2 * TOP_K)
 
 
-def check_indexer_inputs(qi, ki, cu_seqlens_q, cu_seqlens_k, fragment_indices, *, max_seqlen_k, top_k, block_size, softmax_scale):
-    """Check the arguments of ``indexer_forward``; return the resolved softmax scale and the key-range bound.
-
-    Without ``max_seqlen_k`` the bound is the packed key count ``Tk``: every segment's key range lies inside ``ki``.
-    """
+def check_indexer_inputs(qi, ki, cu_seqlens_q, cu_seqlens_k, fragment_indices, *, top_k, block_size, softmax_scale):
+    """Check the arguments of ``indexer_forward``; return the resolved softmax scale."""
     device, dtype = _check_primary("qi", qi, INDEX_HEAD_DIM)
     if qi.shape[1] not in INDEX_HEADS:
         raise NotImplementedError(f"qi with {qi.shape[1]} index heads is not supported; supported: {INDEX_HEADS}")
@@ -279,13 +297,12 @@ def check_indexer_inputs(qi, ki, cu_seqlens_q, cu_seqlens_k, fragment_indices, *
     if qi.shape[0] * qi.shape[1] >= _INDEXER_MAX_ROWS:
         raise NotImplementedError(f"qi with {qi.shape[0]} tokens x {qi.shape[1]} heads is not supported; supported: fewer than {_INDEXER_MAX_ROWS} rows")
     _check_ragged(cu_seqlens_q, cu_seqlens_k, fragment_indices, device)
-    max_seqlen_k = ki.shape[0] if max_seqlen_k is None else _host_int("max_seqlen_k", max_seqlen_k, 0)
     _check_top_k(top_k)
     _check_block_size(block_size)
     scale = _resolve_scale(softmax_scale, INDEX_HEAD_DIM)
     if scale <= 0:
         raise ValueError(f"softmax_scale must be positive for the indexer, got {scale}")
-    return scale, max_seqlen_k
+    return scale
 
 
 def check_top_k_inputs(block_scores, cu_seqlens_q, cu_seqlens_k, fragment_indices, *, max_seqlen_k, top_k, block_size):

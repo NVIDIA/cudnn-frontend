@@ -37,7 +37,7 @@ from pathlib import Path
 from cuda.bindings import driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass import BFloat16, Float32, Int32, Int64, Uint32
+from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32
 from cutlass.experimental import cuda as cuda_exp
 from cutlass.experimental import primitives as prims
 
@@ -62,8 +62,8 @@ from .common import (
     _locate,
     _wait,
 )
-from .gather import CHUNK_COUNTERS, GATHER_THREADS, PAIR_TOTAL, MAX_PAIRS, PAIR_WORDS, POOL_ELEMS, block_map, divert, q_token_map
-from .route import _BLOCK_CAPACITY, _TABLE, ROUTE_STRIDE, SHARED_WORDS, init_routing, route_window
+from .gather import CHUNK_COUNTERS, GATHER_THREADS, PAIR_TOTAL, MAX_PAIRS, PAIR_WORDS, POOL_BYTES, STAT_WORDS, TABLE_WORDS, block_map, divert, q_token_map
+from .route import _BLOCK_CAPACITY, _PACKED_WINDOWS, _TABLE, ROUTE_STRIDE, SHARED_WORDS, diverting_windows, init_routing, route_window
 from .schedule import _COUNT_WORD, _MASK_BITS, _MEMBERS, _SLOTS, allocate_union_schedule, write_union_schedule
 
 _SOURCES = ("common.py", "schedule.py", "route.py", "attend.py", "gather.py", "kernel.py")
@@ -119,7 +119,7 @@ def _plan(
     shared = cutlass.Array(Int32, SHARED_WORDS, space=smem, alignment=16)
     blocks = cutlass.Array(Uint32, _BLOCK_CAPACITY, space=smem, alignment=16)
     init_routing(keys, shared, tid)
-    first, end, key_base, first_position, root = _locate(window, cu_q, cu_k, frag, segments)
+    first, end, key_base, first_position, root, start = _locate(window, cu_q, cu_k, frag, segments)
     if tid == 0:
         meta = _panel(scratch, window, 0, head, windows)
         meta[_META] = Uint32(first)
@@ -137,7 +137,8 @@ def _plan(
     prims.barrier_cta_sync(0)
     panel = _panel(scratch, window, slot, head, windows)
     route = _route(routes, window, head, windows)
-    route_window(schedule, panel, token < end, keys, shared, blocks, route, position, scale, tid)
+    packed = (end - start + _WINDOW_TOKENS - 1) // _WINDOW_TOKENS >= _PACKED_WINDOWS
+    route_window(schedule, panel, token < end, keys, shared, blocks, route, position, packed, scale, tid)
     # The window's diverted pairs count toward its chunk's total: a chunk without any skips its gather and combine.
     prims.barrier_cta_sync(0)
     if tid == 0:
@@ -323,7 +324,7 @@ def _divert_host(
     lse: cute.Tensor,
     scratch: cute.Tensor,
     pool: cute.Tensor,
-    pool_lse: cute.Tensor,
+    pool_stats: cute.Tensor,
     records: cute.Tensor,
     table: cute.Tensor,
     counters: cute.Tensor,
@@ -351,7 +352,7 @@ def _divert_host(
         table,
         counters,
         pool.iterator,
-        pool_lse.iterator,
+        pool_stats.iterator,
         out.iterator,
         lse.iterator,
         windows,
@@ -417,10 +418,10 @@ def _divert_args():
         bf16(),  # q, k, v, out
         _flat(Float32, 4),  # lse
         _flat(Int32, 16),  # scratch
-        bf16(),  # pool
-        _flat(Float32, 16),  # pool_lse
+        _flat(Uint8, 16),  # pool
+        _flat(Int32, 16),  # pool records
         _flat(Int32, 16),  # pair records and key starts
-        _flat(Int32, 4),  # block table
+        _flat(Int32, 8),  # block table
         _flat(Int32, 4),  # per-chunk counters, then the grid-sync counter
         Int32(1),
         Int32(1),
@@ -462,7 +463,7 @@ _MAX_CHUNK_WINDOWS = 64
 
 def pool_windows(kv_heads, windows):
     """Windows per chunk: as many as the pool budget holds, at least one."""
-    per_window = kv_heads * MAX_PAIRS * (POOL_ELEMS * 2 + _GROUP * 4)
+    per_window = kv_heads * MAX_PAIRS * (POOL_BYTES + _GROUP * STAT_WORDS * 4)
     return max(1, min(windows, _MAX_CHUNK_WINDOWS, POOL_BUDGET_BYTES // per_window))
 
 
@@ -472,7 +473,8 @@ def launch(q, k, v, block_ids, cu_seqlens_q, cu_seqlens_k, fragment_indices, sca
     Scratch is allocated on the current stream of the current device, which must be ``stream``'s. The planner routes
     every window and counts each chunk's diverted pairs, the union walk writes every row, then ``divert`` takes the
     chunks of ``pool_windows`` windows that have pairs, so that one pool of at most ``POOL_BUDGET_BYTES`` serves them
-    all.
+    all. The pool holds at most the windows that can divert (``diverting_windows``); with none, ``divert`` and its
+    scratch are skipped.
     """
     import torch
 
@@ -488,17 +490,15 @@ def launch(q, k, v, block_ids, cu_seqlens_q, cu_seqlens_k, fragment_indices, sca
     segments = fragment_indices.shape[0]
     windows = total_q // _WINDOW_TOKENS + segments
     buckets = total_k // _TILE + segments
-    chunk = pool_windows(kv_heads, windows)
+    diverting = diverting_windows(total_q, total_k, windows)
+    chunk = pool_windows(kv_heads, diverting) if diverting else windows
     chunks = -(-windows // chunk)
+    table_words = kv_heads * buckets * chunk * TABLE_WORDS if diverting else 0
     device = q.device
     scratch = torch.empty((kv_heads * windows * (_WINDOW_GROUPS * _PANEL_STRIDE + ROUTE_STRIDE),), dtype=torch.int32, device=device)
-    pool = torch.empty((chunk * kv_heads * MAX_PAIRS * POOL_ELEMS,), dtype=torch.bfloat16, device=device)
-    pool_lse = torch.empty((chunk * kv_heads * MAX_PAIRS * _GROUP,), dtype=torch.float32, device=device)
-    # Pair records of the chunk's windows, then the key start of every bucket.
-    records = torch.empty((chunk * kv_heads * MAX_PAIRS * PAIR_WORDS + buckets,), dtype=torch.int32, device=device)
-    # The block table (tagged by chunk), the per-chunk counters and the grid-sync counter start at zero.
-    zeroed = torch.zeros((kv_heads * buckets * chunk + CHUNK_COUNTERS * chunks + 1,), dtype=torch.int32, device=device)
-    table, counters = zeroed[: kv_heads * buckets * chunk], zeroed[kv_heads * buckets * chunk :]
+    # The block table, the per-chunk counters and the grid-sync counter start at zero.
+    zeroed = torch.zeros((table_words + CHUNK_COUNTERS * chunks + 1,), dtype=torch.int32, device=device)
+    table, counters = zeroed[:table_words], zeroed[table_words:]
     plan, union, divert = compile_attention(q_heads, kv_heads, arch)
     kernel_scale = float(scale) * _LOG2_E
     plan(
@@ -518,6 +518,12 @@ def launch(q, k, v, block_ids, cu_seqlens_q, cu_seqlens_k, fragment_indices, sca
     )
     flat_q, flat_k, flat_v, flat_out, flat_lse = q.view(-1), k.view(-1), v.view(-1), out.view(-1), lse.view(-1)
     union(flat_q, flat_k, flat_v, flat_out, flat_lse, scratch, total_q, total_k, segments, kernel_scale, stream)
+    if not diverting:
+        return
+    pool = torch.empty((chunk * kv_heads * MAX_PAIRS * POOL_BYTES,), dtype=torch.uint8, device=device)
+    pool_stats = torch.empty((chunk * kv_heads * MAX_PAIRS * _GROUP * STAT_WORDS,), dtype=torch.int32, device=device)
+    # Pair records of the chunk's windows, then the key start of every bucket.
+    records = torch.empty((chunk * kv_heads * MAX_PAIRS * PAIR_WORDS + buckets,), dtype=torch.int32, device=device)
     divert(
         flat_q,
         flat_k,
@@ -526,7 +532,7 @@ def launch(q, k, v, block_ids, cu_seqlens_q, cu_seqlens_k, fragment_indices, sca
         flat_lse,
         scratch,
         pool,
-        pool_lse,
+        pool_stats,
         records,
         table,
         counters,

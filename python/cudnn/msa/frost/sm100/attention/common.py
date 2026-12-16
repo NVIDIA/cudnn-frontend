@@ -56,8 +56,8 @@ _LN_2 = 0.6931471805599453
 
 @cute.jit
 def _locate(window_idx, cu_q, cu_k, fragments, segments):
-    """(first token, segment end, key base, first position, root segment) of window ``window_idx``; the root is the
-    segment whose keys the window's segment reads (its document's first segment).
+    """(first token, segment end, key base, first position, root segment, segment start) of window ``window_idx``; the
+    root is the segment whose keys the window's segment reads (its document's first segment).
 
     Segment ``b``'s windows are numbered from ``cu_q[b] // 128 + b``, so ``total_q // 128 + segments`` indices cover
     every window without reading the offsets on the host; an index past its segment's last window gets a first token
@@ -76,7 +76,7 @@ def _locate(window_idx, cu_q, cu_k, fragments, segments):
     base = (cu_k + root).load()
     token = start + (window_idx - start // _WINDOW_TOKENS - left) * _WINDOW_TOKENS
     position = (cu_k + left + 1).load() - base - (end - token)
-    return token, end, base, position, root
+    return token, end, base, position, root, start
 
 
 @cute.jit
