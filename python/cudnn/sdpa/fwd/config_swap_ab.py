@@ -91,6 +91,8 @@ class CfgD256DecodeBI(CfgD256Decode):
     O_SCALE: int = 0
     CONVERT_WARPS: int = 0
     RAW_STAGES: int = 0
+    # FP8 K/V over pages of 1 / 2 / 4 keys: warps after the converters that share the TMA warp's raw-slot copies.
+    COPY_WARPS: int = 0
 
 
 @dataclass(frozen=True)
@@ -108,6 +110,7 @@ _BI_GATHER_WARPS = 8
 _BI_FP8_CONVERT_WARPS = 4
 _BI_FP8_RAW_STAGES = 5
 _BI_FP8_STAGES = 2
+_BI_FP8_COPY_WARPS = 3
 
 
 def _validate_cfg_d256_decode(cfg: CfgD256Decode, q_tiles: Tuple[int, ...] = _D256_DECODE_Q_TILES) -> None:
@@ -123,8 +126,8 @@ def _validate_cfg_d256_decode(cfg: CfgD256Decode, q_tiles: Tuple[int, ...] = _D2
         (
             cfg.MMA_WARP_ID == cfg.SOFTMAX_WARPS
             and cfg.TMALDG_WARP_ID == cfg.SOFTMAX_WARPS + 1
-            and cfg.TOTAL_WARPS == cfg.SOFTMAX_WARPS + 2 + getattr(cfg, "GATHER_WARPS", 0) + getattr(cfg, "CONVERT_WARPS", 0),
-            "d256 decode: role layout is softmax warps, then the MMA warp, then the TMA warp, then any gather or converter warps",
+            and cfg.TOTAL_WARPS == cfg.SOFTMAX_WARPS + 2 + getattr(cfg, "GATHER_WARPS", 0) + getattr(cfg, "CONVERT_WARPS", 0) + getattr(cfg, "COPY_WARPS", 0),
+            "d256 decode: role layout is softmax warps, then the MMA warp, then the TMA warp, then any gather or converter and copy warps",
         ),
         (cfg.THREADS_PER_CTA == 32 * cfg.TOTAL_WARPS, "d256 decode: THREADS_PER_CTA must be 32 * TOTAL_WARPS"),
         (cfg.TILE_N == 128, "d256 decode: the KV tile is the 128-lane TMEM layout"),
@@ -206,6 +209,7 @@ def _bi_fields(params: TemplateParams, head_dim: int) -> dict:
             CONVERT_WARPS=_BI_FP8_CONVERT_WARPS,
             RAW_STAGES=_BI_FP8_RAW_STAGES,
             STAGES_KV=_BI_FP8_STAGES,
+            COPY_WARPS=_BI_FP8_COPY_WARPS if int(params.page_size) in BI_GATHER_PAGES else 0,
         )
     return dict(
         BI_CHUNK_TILES=chunk_tiles(head_dim),
@@ -268,7 +272,7 @@ def make_cfg_d256_decode(params: TemplateParams, q_tiles: Tuple[int, ...] = _D25
     if not bi and params.paged_kv and int(params.page_size) in BI_GATHER_PAGES:
         bi = dict(GATHER_WARPS=_BI_GATHER_WARPS)
     gather_warps = bi.get("GATHER_WARPS", 0)
-    extra_warps = gather_warps + bi.get("CONVERT_WARPS", 0)
+    extra_warps = gather_warps + bi.get("CONVERT_WARPS", 0) + bi.get("COPY_WARPS", 0)
     cfg = (CfgD256DecodeBI if params.batch_invariant else CfgD256DecodeGather if gather_warps else CfgD256Decode)(
         TILE_K=decode_head_dim,
         TILE_O=decode_head_dim,

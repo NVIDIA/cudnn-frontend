@@ -327,7 +327,15 @@ FP8_BOX_ROWS = min(KV_BOX_ROWS, HALF_ROWS)
 RAW_GATHER = MIXED_FP8_KV and PAGED_KV and PAGE_SIZE < 8
 RAW_GRANULES = TILE_K // 16
 RAW_KEY_STRIDE = 32 // RAW_GRANULES if MIXED_FP8_KV else 1
+# COPY_WARPS warps after the converters walk the TMA warp's fill order too and take their share of each half's copies
+# (part p of RAW_PARTS: keys RAW_KEY_STRIDE * (p + RAW_PARTS * i) + lane // RAW_GRANULES); the TMA warp keeps Q, the
+# command words and the plain arrive.
+COPY_WARPS = int(getattr(CFG, "COPY_WARPS", 0))
+RAW_PARTS = 1 + COPY_WARPS if RAW_GATHER else 1
 K_TMEM_OFF = 128
+COPY_WARP0 = CONVERT_WARP0 + CONVERT_WARPS
+if COPY_WARPS and not RAW_GATHER:
+    raise ValueError("swap-AB copy warps serve FP8 K/V over pages below one TMA box only")
 if MIXED_FP8_KV:
     TMEM_COLS = 512
 # The TMEM base hand-off: the softmax warps, the MMA warp and (FP8 K/V) the converter warps, which store K into TMEM.
@@ -550,12 +558,17 @@ def _kv_slot(seq, n_tiles):
     return slot, phase
 
 
+def _fp8_part(fp8):
+    """The TMA-role warp's copy part (0: the TMA warp itself), appended to its ``fp8`` tuple under COPY_WARPS."""
+    return fp8[6] if len(fp8) > 6 else cutlass.Int32(0)
+
+
 @cute.jit
 def _bi_fp8_fill(fp8, ld, tma, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, cmd):
     """FP8 K/V: the CTA's ``ld``-th tile load as two half fills (keys [64 h, 64 h + 64)) into raw half slots
     ``(2 ld + h) % RAW_STAGES``. A half slot's previous fill must be widened first (raw empty at that fill's parity). The
     half's command word ``2 cmd + h`` (``cmd`` = 2 * stream index + is_v) is written by the lane that arrives on raw full."""
-    s_raw, raw_cmd, raw_full, raw_empty, _kf, _ke = fp8
+    s_raw, raw_cmd, raw_full, raw_empty, _kf, _ke = fp8[:6]
     bt = cutlass.make_array_view(block_table_tensor)
     last_live = cute.math.max(n_pages_b - cutlass.Int32(1), cutlass.Int32(0))
     if cutlass.const_expr(RAW_GATHER):
@@ -590,10 +603,12 @@ def _bi_fp8_fill(fp8, ld, tma, block_table_tensor, batch_idx, kv_head_idx, n_pag
 def _bi_fp8_gather(fp8, ld, pool, bt, batch_idx, kv_head_idx, n_pages_b, first_page_b, last_live, kv_tile, cmd):
     """_bi_fp8_fill over pages below one TMA box: ``pool`` is the operand's (page, row, H_kv, D) byte pool. Pages outside
     [first_page_b, n_pages_b) copy zero bytes, which zero-fills the granule as the box does."""
-    s_raw, raw_cmd, raw_full, raw_empty, _kf, _ke = fp8
+    s_raw, raw_cmd, raw_full, raw_empty, _kf, _ke = fp8[:6]
+    part = _fp8_part(fp8)
+    lead = part == cutlass.Int32(0)
     lane = cute.arch.lane_idx()
     gran = lane % cutlass.Int32(RAW_GRANULES)
-    key0 = lane // cutlass.Int32(RAW_GRANULES)
+    key0 = lane // cutlass.Int32(RAW_GRANULES) + part * cutlass.Int32(RAW_KEY_STRIDE)
     d0 = gran * cutlass.Int32(16)
     sub = d0 // cutlass.Int32(GRANU_ELEMS)
     col = d0 % cutlass.Int32(GRANU_ELEMS)
@@ -604,17 +619,17 @@ def _bi_fp8_gather(fp8, ld, pool, bt, batch_idx, kv_head_idx, n_pages_b, first_p
         r = hl % cutlass.Int32(RAW_STAGES)
         # Every page id loads before the slot wait and the copies (side-effecting asm would serialize each round trip).
         pages = []
-        for i in cutlass.range_constexpr(HALF_ROWS // RAW_KEY_STRIDE):
-            g = kv_tile * cutlass.Int32(TILE_N) + cutlass.Int32(h * HALF_ROWS + i * RAW_KEY_STRIDE) + key0
+        for i in cutlass.range_constexpr(HALF_ROWS // (RAW_KEY_STRIDE * RAW_PARTS)):
+            g = kv_tile * cutlass.Int32(TILE_N) + cutlass.Int32(h * HALF_ROWS + i * RAW_KEY_STRIDE * RAW_PARTS) + key0
             slot = g // cutlass.Int32(PAGE_SIZE)
             in_range = (slot >= first_page_b) & (slot < n_pages_b)
             pages.append(_select_i32(in_range, cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)]), cutlass.Int32(-1)))
         raw_empty[r].wait(((hl // cutlass.Int32(RAW_STAGES)) & cutlass.Int32(1)) ^ cutlass.Int32(1))
-        elect = nvvm.elect_sync()
+        elect = nvvm.elect_sync() & lead
         if elect:
             raw_cmd[r] = cutlass.Int32(2) * cmd + cutlass.Int32(h)
-        for i in cutlass.range_constexpr(HALF_ROWS // RAW_KEY_STRIDE):
-            key = key0 + cutlass.Int32(i * RAW_KEY_STRIDE)
+        for i in cutlass.range_constexpr(HALF_ROWS // (RAW_KEY_STRIDE * RAW_PARTS)):
+            key = key0 + cutlass.Int32(i * RAW_KEY_STRIDE * RAW_PARTS)
             live = pages[i] >= cutlass.Int32(0)
             row = (key + cutlass.Int32(h * HALF_ROWS)) % cutlass.Int32(PAGE_SIZE)
             src = src0 + (
@@ -630,11 +645,11 @@ def _bi_fp8_gather(fp8, ld, pool, bt, batch_idx, kv_head_idx, n_pages_b, first_p
 def _bi_fp8_stop(fp8, ld):
     """FP8 K/V: end the converters after the CTA's ``ld`` ring loads: the next raw slot completes with no bytes and a command
     word of RAW_STOP, written by the arriving lane."""
-    s_raw, raw_cmd, raw_full, raw_empty, _kf, _ke = fp8
+    s_raw, raw_cmd, raw_full, raw_empty, _kf, _ke = fp8[:6]
     hl = cutlass.Int32(2) * ld
     r = hl % cutlass.Int32(RAW_STAGES)
     raw_empty[r].wait(((hl // cutlass.Int32(RAW_STAGES)) & cutlass.Int32(1)) ^ cutlass.Int32(1))
-    elect = nvvm.elect_sync()
+    elect = nvvm.elect_sync() & (_fp8_part(fp8) == cutlass.Int32(0))
     if elect:
         raw_cmd[r] = cutlass.Int32(RAW_STOP)
     if cutlass.const_expr(RAW_GATHER):
@@ -916,12 +931,15 @@ def _bi_tma_segment(
         first_page_b = swa_first_page(_eq, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     if n_tiles > cutlass.Int32(0):
-        if cutlass.const_expr(BI_PERSIST):
-            # The previous segment's BMM1s must have read the Q buffer before this segment's Q overwrites it.
-            if seg > cutlass.Int32(0):
-                q_empty.wait((seg - cutlass.Int32(1)) & cutlass.Int32(1))
-        bars.mb_q_full.arrive(n_bytes=Q_TX_BYTES, pred=nvvm.elect_sync())
-        tma_load_tile(sQ[0], tma_q(cutlass.Int32(0), q_head_base, tok0, batch_idx), bars.mb_q_full.smem_ptr, cta_group=1)
+        # Copy warps (COPY_WARPS) walk the fills only; Q stays with the TMA warp.
+        q_lead = (_fp8_part(fp8) == cutlass.Int32(0)) if cutlass.const_expr(RAW_PARTS > 1) else True
+        if q_lead:
+            if cutlass.const_expr(BI_PERSIST):
+                # The previous segment's BMM1s must have read the Q buffer before this segment's Q overwrites it.
+                if seg > cutlass.Int32(0):
+                    q_empty.wait((seg - cutlass.Int32(1)) & cutlass.Int32(1))
+            bars.mb_q_full.arrive(n_bytes=Q_TX_BYTES, pred=nvvm.elect_sync())
+            tma_load_tile(sQ[0], tma_q(cutlass.Int32(0), q_head_base, tok0, batch_idx), bars.mb_q_full.smem_ptr, cta_group=1)
 
         # Ring order K(0), K(1), V(0), K(2), V(1), ...: K runs one tile ahead of V, so
         # K(t+2) is issued when V(t-1)'s slot frees (end of iteration t-1) and lands
@@ -1042,8 +1060,11 @@ def _bi_tmaldg_warp_group(
     fp8=None,
     k_pool=None,
     v_pool=None,
+    copy_part=None,
 ):
     tma_q = GmemTileTma(tma_q_desc)
+    if cutlass.const_expr(copy_part is not None):
+        fp8 = tuple(fp8) + (copy_part,)
     if cutlass.const_expr(RAW_GATHER):
         # The byte pools stand in for the K / V maps: _bi_fp8_fill copies their rows (any page layout, by stride).
         tma_k, tma_v = k_pool, v_pool
@@ -2964,7 +2985,7 @@ def _kernel(
         mb_raw_full = MBarrier(
             cutlass.Array(cutlass.Int64, RAW_STAGES, alignment=16, space=cutlass.AddressSpace.smem),
             stages=RAW_STAGES,
-            init_count=1 + (32 if RAW_GATHER else 0),
+            init_count=1 + (32 * RAW_PARTS if RAW_GATHER else 0),
             producer=Producer.TMA_LOAD,
         )
         mb_raw_empty = MBarrier(
@@ -3215,7 +3236,39 @@ def _kernel(
                 GATHER_WARPS,
             )
     elif cutlass.const_expr(BI and MIXED_FP8_KV):
-        if warp_idx >= CONVERT_WARP0:
+        if cutlass.const_expr(COPY_WARPS > 0):
+            if warp_idx >= COPY_WARP0:
+                _bi_tmaldg_warp_group(
+                    tma_q_desc=tma_q_desc,
+                    tma_k_desc=tma_k_desc,
+                    tma_v_desc=tma_v_desc,
+                    sQ=sQ,
+                    sKV=sK,
+                    bars=bars,
+                    seq_kv_lens_tensor=seq_kv_lens_tensor,
+                    seq_q_lens_addr=seq_q_lens_addr,
+                    seqlen_q=seqlen_q,
+                    seqlen_kv=seqlen_kv,
+                    head_idx=head_idx,
+                    batch_idx=batch_idx,
+                    split_idx=split_idx,
+                    tok0=tok0,
+                    block_table_tensor=block_table_tensor,
+                    block_table_v_tensor=block_table_v_tensor,
+                    paged_hnd=paged_hnd,
+                    use_pdl=use_pdl,
+                    n_batch=n_batch,
+                    n_head_groups=n_head_groups,
+                    skip=bi_skip,
+                    q_empty=bi_q_empty if BI_PERSIST else None,
+                    fp8=bi_fp8,
+                    k_pool=k_pool,
+                    v_pool=v_pool,
+                    copy_part=cute.arch.make_warp_uniform(warp_idx - cutlass.Int32(COPY_WARP0 - 1)),
+                )
+            elif warp_idx >= CONVERT_WARP0:
+                _bi_convert_warp_group(sK, bi_fp8, bars, tmem_ptr_i32, skip=bi_skip)
+        elif warp_idx >= CONVERT_WARP0:
             _bi_convert_warp_group(sK, bi_fp8, bars, tmem_ptr_i32, skip=bi_skip)
 
     if cutlass.const_expr(final_o_tensor is not None):
