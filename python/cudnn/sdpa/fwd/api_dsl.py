@@ -5865,9 +5865,18 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         dead-tile tax mirrors the C++ backend's THD grid strategy; callers
         declaring S_q far above their live totals pay it. The over-launch
         test pads this to pin the dead-unit contract."""
-        cga_tile_m = int(self._k_mod.CGA_TILE_M)
         s_q_decl = int(self.q_desc.shape[2])
-        return self.batch_size * ((s_q_decl + cga_tile_m - 1) // cga_tile_m) * self.h_q
+        tokens, heads = self._thd_unit_geometry()
+        return self.batch_size * ((s_q_decl + tokens - 1) // tokens) * heads
+
+    def _thd_unit_geometry(self):
+        """(Q tokens, head units) of one THD work unit: ``(CGA_TILE_M, h_q)``, or the body's packed token cluster and packed
+        heads when it packs a whole group the tile does not divide (``tile // G`` tokens per row-group, dead tail rows). The
+        unpacked count does not bound such a pack (G 3 at 505 tokens: 32 units against 24)."""
+        tokens, per = int(getattr(self._k_mod, "CGA_TOKENS", 0)), int(getattr(self._k_mod, "HEADS_PER_TILE", 1))
+        if tokens > 0 and per > 1 and int(self._k_mod.CFG.TILE_M) % per:
+            return tokens, self.h_q // per
+        return int(self._k_mod.CGA_TILE_M), self.h_q
 
     def _thd_meta_words(self):
         from cudnn.frost.tile_dsl.thd import THD_WORK_META_WORDS
@@ -6026,6 +6035,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             units=units,
             wave_policy=wave_policy,
             wave_geometry=wave_geometry,
+            unit_geometry=None if self._thd_unit_geometry()[0] == int(self._k_mod.CGA_TILE_M) else self._thd_unit_geometry(),
             cga_tile_m=int(self._k_mod.CGA_TILE_M),
             n_q_lens=b + 1 if self.cu_seq_q_lens else b,
             n_kv_lens=b + 1 if self.cu_seq_kv_lens else b,
