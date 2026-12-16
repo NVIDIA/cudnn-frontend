@@ -74,8 +74,9 @@ reaches the library.
 are: the same kernels, the same tokens, a host round trip per block.
 
 ``--prompt-route prompt-pass`` feeds a prompt in prompt passes instead of one decode step per prompt token: one pass over
-a chunk of every sequence -- up to 1,024 rows a pass, in whole pages of 64 positions -- and what is left of the prompt
-as one more pass, or as a decode step where it is one token; 1 to 16 sequences.  The default, ``decode-step``, is the
+a chunk of every sequence -- whole pages of the attention cache, as many as the rows of a pass hold (the model's limits:
+the table of the run states them, and a count of sequences the route does not serve is refused by name) -- and what is
+left of the prompt as one more pass, or as a decode step where it is one token.  The default, ``decode-step``, is the
 run as it always was.  Every block of a pass is a reference chain in every stack: the route states no speed, and its
 run keeps a bf16 copy of every weight a pass multiplies on.  The checks of a run feed both of their sides by the run's
 route, so a run on this one makes one check more, the pass check (``tie_out.pass_checks``): its passes against decode

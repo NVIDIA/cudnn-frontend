@@ -632,15 +632,16 @@ def test_the_mode_on_route_prompt_pass_times_the_route_and_holds_its_passes(monk
     assert "checks      blocks against the reference at positions 26-31: PASS" in screen
     assert "            the prompt's passes against decode steps of the reference stack: PASS" in screen
     first = screen.index(_line(screen, "time to first token   "))
-    said = screen[first] + " " + screen[first + 1].strip()
+    said = " ".join(line.strip() for line in screen[first : first + 3])  # the line and what is wrapped under it
     assert said.startswith("time to first token   reduced model: ") and said.endswith(
-        " ms for a 26-token prompt (route prompt-pass: 26 tokens; every block of a pass is a reference chain: no prefill kernel; "
+        " ms for a 26-token prompt (route prompt-pass: 1 pass, 26 tokens; every block of a pass is a reference chain: no prefill kernel; "
         "not a time to first token of record)"
     ), said
-    assert all(len(line) <= 110 for line in screen[: first + 2])
+    assert all(len(line) <= 110 for line in screen[: first + 3])
     data = json.loads((tmp_path / "routed.json").read_text())
     prompt = data["protocol"]["prompt"]
     assert (prompt["tokens"], prompt["route"], prompt["parts"], prompt["pass_kernels"]) == (26, "prompt-pass", "26 tokens", [])
+    assert (prompt["passes"], prompt["decode_steps"]) == (1, 0), "the tokens of the prompt and how many passes fed them: what a row of a chart reads"
     assert data["record"]["class"] == "orientation" and data["record"]["reasons"][-1] == "prompt passes on reference chains"
     assert [judged["position"] for judged in data["checks"]["judged_positions"]] == [26, 27, 28, 29, 30, 31]
     assert data["checks"]["passes"]["verdict"] == "PASS" and data["checks"]["passes"]["lines"][0].startswith("pass check (the whole prompt of 26 tokens; ")
@@ -2562,7 +2563,10 @@ def test_perf_main_on_cpu(monkeypatch, capsys, tmp_path):
     data = json.loads(written.read_text())
     assert data["checks"]["last_line"] == "[00] PASS" and data["model"]["name"] == "qwen_dense, reduced model" and data["protocol"]["stack"] == "fe-cublas"
     prompt = {"tokens": 26, "sha256": data["protocol"]["prompt"]["sha256"], "source": "the seeded prompt"}
-    assert data["protocol"]["prompt"] == {**prompt, "route": "decode-step", "parts": None, "pass_kernels": None} and data["checks"]["passes"] is None
+    assert (
+        data["protocol"]["prompt"] == {**prompt, "route": "decode-step", "passes": 0, "decode_steps": 26, "parts": None, "pass_kernels": None}
+        and data["checks"]["passes"] is None
+    )
     assert str(tmp_path) not in err and str(tmp_path) not in written.read_text()
     assert "[00] seeded weights: the output is not language; ids hash " in lines[-2] and lines[-3].startswith("[00] GPU memory: PyTorch peak ")
     # the same command again: a second file beside the first, or an ERROR that keeps the first (the name holds the second)

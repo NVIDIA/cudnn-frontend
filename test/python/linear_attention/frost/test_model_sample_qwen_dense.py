@@ -2472,12 +2472,28 @@ def _routed_run(arguments, stack, key=None):
     return code, out.splitlines(), verdict
 
 
+def _pass_limits():
+    """``(rows, page)``: the rows a prompt pass takes at most and the positions of a page of the attention cache, read from the
+    model's configuration.  The helper layer is on the path for the read alone and leaves with it."""
+    paths = list(sys.path)
+    sys.path.insert(0, str(MODELS))
+    try:
+        from model_samples.qwen_dense import configs
+
+        return configs.PASS_ROWS, configs.ATTENTION_PAGE
+    finally:
+        sys.path[:] = paths
+        for name in [n for n in sys.modules if n == "model_samples" or n.startswith("model_samples.")]:
+            del sys.modules[name]
+
+
 def _routed_asserts(lines, counts, stack, layers=2):
     """What every sequence count of a seeded run on route ``prompt-pass`` prints: the route and the parts in front of the
     prompt, the table of a pass with every block of it on a reference chain, the route on the first-token line of the
     report, the checks behind the prompt with what they do not hold, and the pass check -- the whole prompt against
     decode steps of the reference stack, every line gated and held.  Returns the lines of the pass check per count."""
     tokens, held = SEEDED_PROMPT, []
+    rows, page = _pass_limits()
     decoding = [line for line in lines if line.startswith("[00] decoding: ")]
     assert len(decoding) == len(counts) and all(
         line.startswith(f"[00] decoding: {tokens} prompt tokens in prompt passes ({tokens} tokens), then 32 new tokens and a traced pass; ")
@@ -2494,7 +2510,7 @@ def _routed_asserts(lines, counts, stack, layers=2):
         "[00] pass check: the prompt's passes against decode steps of the reference stack, a decode step per held prompt token (the whole prompt)"
     ] * len(counts), said
     for sequences in counts:
-        chunk = 64 * (1024 // (64 * sequences))
+        chunk = page * (rows // (page * sequences))  # the rule of the route, from the model's limits
         of = f"{sequences} sequence{'s' if sequences > 1 else ''}"
         assert any(
             line.startswith(f"the prompt of this session goes through prompt passes of up to {chunk:,} tokens per sequence, ") for line in lines
@@ -2638,15 +2654,16 @@ def test_the_performance_mode_on_route_prompt_pass_names_the_route_on_its_first_
     assert all(line.endswith("    PASS") for line in lines[start + 1 : start + 8]), lines[start : start + 8]
     screen = lines[lines.index("cuDNN Frontend model sample: decode performance report") :]
     at = next(index for index, line in enumerate(screen) if line.startswith("time to first token   "))
-    said = screen[at] + " " + screen[at + 1].strip()
+    said = " ".join(line.strip() for line in screen[at : at + 3])  # the line and what is wrapped under it
     assert said.startswith("time to first token   reduced model: ") and said.endswith(
-        f" ms for a {tokens}-token prompt (route prompt-pass: {tokens} tokens; every block of a pass is a reference chain: no prefill kernel; "
+        f" ms for a {tokens}-token prompt (route prompt-pass: 1 pass, {tokens} tokens; every block of a pass is a reference chain: no prefill kernel; "
         "not a time to first token of record)"
     ), said
     assert "            the prompt's passes against decode steps of the reference stack: PASS" in screen
     data = json.loads(report.read_text())
     prompt = data["protocol"]["prompt"]
     assert (prompt["tokens"], prompt["route"], prompt["parts"], prompt["pass_kernels"]) == (tokens, "prompt-pass", f"{tokens} tokens", [])
+    assert (prompt["passes"], prompt["decode_steps"]) == (1, 0), "one pass fed the prompt: what a row of a chart reads"
     assert data["record"]["class"] == "orientation" and "prompt passes on reference chains" in data["record"]["reasons"]
     assert data["record"]["performance_claim_eligible"] is False and data["checks"]["passes"]["verdict"] == "PASS"
     assert min(judged["position"] for judged in data["checks"]["judged_positions"]) == tokens, "no position of the prompt is a decode step of a request"

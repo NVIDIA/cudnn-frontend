@@ -32,8 +32,9 @@ of the ids, the prompt on the run's route and the first host read.  Everything e
 
 **The prompt's route** is the session's (``Session(prefill=...)``): one decode step per prompt token, or prompt passes.
 The definition of the time to first token is one for both; what is under it is the route, and the file and the screen
-name it (``protocol.prompt``: the route, the parts, the blocks of a pass a kernel serves -- read from the plan of the
-pass, so what a run says of a prefill kernel is what its plan holds).  On route ``prompt-pass`` the record of the
+name it (``protocol.prompt``: the route, the tokens, how many passes and decode steps fed them, the parts, the blocks of
+a pass a kernel serves -- read from the plan of the pass, so what a run says of a prefill kernel is what its plan
+holds).  On route ``prompt-pass`` the record of the
 session holds the steps behind the prompt: the judged positions are then the first timed positions, a page boundary
 and the last two, the positions of the prompt are the passes', and the run holds those against decode steps of the
 reference stack behind its checks (``tie_out.pass_checks``; a line that fails ends the run as a failed check does).
@@ -93,7 +94,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import census, observe, tie_out
-from .loop import PROMPT_PASS, parts_text, pass_blocks_text, prompt_chunks
+from .loop import PROMPT_PASS, fed_counts, fed_text, parts_text, pass_blocks_text, prompt_chunks
 from .timing import now, step_facts
 
 SCHEMA = "model-sample-performance/6"
@@ -148,8 +149,8 @@ DEFINITIONS: Dict[str, Tuple[str, str]] = {
             "Per timed request: from the request being handed to the text path to the first new token's ids on the host -- render, tokenize, the copy of the "
             "ids, the prompt on the run's route (decode-step: one decode step per prompt token; prompt-pass: prompt passes, a part of one token as a decode "
             "step) and the host read. Every timed request feeds its whole prompt on a state zeroed in front of it: nothing of an earlier request's prompt "
-            "is kept (no prefix cache). Of a run: the median over its timed requests. The load is outside it. The file names the route, the parts and the "
-            "blocks of a pass a kernel serves (protocol.prompt)."
+            "is kept (no prefix cache). Of a run: the median over its timed requests. The load is outside it. The file names the route, the tokens of the "
+            "prompt, the passes and decode steps that fed them, the parts and the blocks of a pass a kernel serves (protocol.prompt)."
         ),
     ),
     "step": (
@@ -685,9 +686,10 @@ def screen(data: dict, unwritten: str = "") -> List[str]:
     lines += [" " * 22 + f"token-to-token interval: {prefix}median {interval['median']:.3f}, p90 {interval['p90']:.3f}, p99 {interval['p99']:.3f} ms"]
     prompt = protocol["prompt"]["tokens"]
     route = f"({prompt} decode steps: route decode-step, no prefill kernel)"
-    if protocol["prompt"].get("route") == PROMPT_PASS:  # the route, the parts, and what the plan of a pass says serves its blocks
+    if protocol["prompt"].get("route") == PROMPT_PASS:  # the route, how many passes, the parts, and what the plan of a pass says serves its blocks
         kernels = protocol["prompt"].get("pass_kernels") or []
-        route = f"(route {PROMPT_PASS}: {protocol['prompt']['parts']}; {pass_blocks_text(kernels)}"
+        fed = fed_text(protocol["prompt"]["passes"], protocol["prompt"]["decode_steps"])
+        route = f"(route {PROMPT_PASS}: {fed}, {protocol['prompt']['parts']}; {pass_blocks_text(kernels)}"
         route += ")" if kernels else "; not a time to first token of record)"
     lines += _wrapped("time to first token", f"{prefix}{stats['time_to_first_token']['value']:.1f}  ms for a {prompt}-token prompt {route}")
     lines += _step_lines(stats, traced, prefix)
@@ -1206,6 +1208,8 @@ def run(
                 "sha256": prompt_hash,
                 "source": source,
                 "route": session.prefill_route,
+                "passes": fed_counts(parts)[0] if routed else 0,  # the prompt passes that feed the prompt of a request: none on route decode-step
+                "decode_steps": fed_counts(parts)[1] if routed else prompt_tokens,  # and the decode steps: every token on route decode-step
                 "parts": parts_text(parts) if routed else None,  # of a prompt fed in prompt passes: a part of two tokens or more is one pass
                 "pass_kernels": pass_kernels if routed else None,  # the blocks of a pass a kernel serves, from the plan of the pass
             },

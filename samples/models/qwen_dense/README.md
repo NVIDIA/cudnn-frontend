@@ -2165,7 +2165,7 @@ counted into the run's last line: a pass that leaves one item wrong fails the li
 |---|---|---|
 | the seeded run | the whole prompt | 26 tokens, one pass |
 | a checkpoint | the first 64 prompt tokens, fed as a prompt of their own; the whole prompt where it is shorter | the comparison costs a decode step of the reference stack per held token and sequence; the first line names both counts (`the first 64 of 1,300 prompt tokens`) |
-| a provider stack, a prompt whose last part is one token | the prompt without that token | that part is a decode step on kernels, behind which no byte is gated; the passes are held byte for byte, the step is one of the steps `run_checks` holds, and the first line says so |
+| a stack whose decode step has a block on a kernel (by its plan, not by its name), a prompt whose last part is one token | the prompt without that token | that part is a decode step on kernels, behind which no byte is gated; the passes are held byte for byte, the step is one of the steps `run_checks` holds, and the first line says so |
 | a prompt of one token | nothing: `REPORTED` | it has no pass |
 
 What it does not hold, and who does: the passes behind the first 64 tokens of a checkpoint's prompt, and so the
@@ -2198,15 +2198,21 @@ prompt passes against decode steps (16 sequences, a prompt of 65 tokens fed as 6
 That is the stack `reference`. `last rows` holds the final-norm rows as the state keeps them behind the prompt -- the
 last part's: here a decode step's, a pass's own where the prompt ends in a pass -- and `first new token` holds the row
 of every part against the decode steps' record at the part's last position, so a pass in front of the last part is
-held too. The integer lines (`parts`, `position`) are gated on every stack. The byte lines are gated where both
-sides ran reference chains alone: the session on route `decode-step` on the stack `reference`, and the session of the
-route either on that stack too or with a prompt that goes through passes alone. Every block of a pass is a reference
-chain on every stack, so a pass of the stack `native` is held to the bytes of decode steps of the stack `reference`;
-the GPU test does that for a pass of 1,024 rows. Where decode steps run on kernels -- those of the session on route
+held too. `attention cache` holds every row behind the prompt as well, which a pass leaves untouched: with caches of
+one layout every byte of them; with a paged cache against a plain one every position both hold, read position by
+position, and the rest of the paged cache's last page against the zeros of a reset state. The integer lines (`parts`,
+`position`) are gated on every stack. The byte lines are gated where both sides ran reference chains alone, and that
+is read from the plans the two sessions resolved, never from the names of their stacks (`Session.step_kernels`: the
+blocks of a decode step whose row is not the reference chain itself): no block of the decode step of the session on
+route `decode-step` on a kernel, and the session of the route either the same or with a prompt that goes through
+passes alone. A provider stack whose `--provider` overrides put every block on its reference row is gated like the
+stack `reference`. Every block of a pass is a reference chain on every stack, so a pass of the stack `native` is held
+to the bytes of decode steps of the stack `reference`; the GPU test does that for a pass of the most rows a pass takes. Where decode steps run on kernels -- those of the session on route
 `decode-step`, or a part of one token of the session of the route -- no band is declared for the distance: a byte
 line is `REPORTED` there with its largest distance and the reason, never `PASS`, and holds finite values alone -- a
 value that is not finite on either side fails it. The session on route `decode-step` keeps a row of every step of
-the prompt; one whose record is shorter (`record_steps`) is refused by name.
+the prompt; one whose record is shorter (`record_steps`) is refused by name, and so is one built with draft tokens
+(the rows of its prompt are in another record than the one read here) -- both in front of the first reset.
 
 Equal bytes are not enough for a `PASS`. On every stack a byte line fails, by its own name, where a tensor it
 compares is missing on one side (a pass that kept no chosen ids fails `first new token`, it does not stop the
@@ -2226,8 +2232,9 @@ prompt); a pass check of a session on route `decode-step`. The program prints th
 **The performance mode on the route** (`--perf --prompt-route prompt-pass`). Every request feeds its prompt in passes,
 so the time to first token is the route's; the definition of the statistic is the one of every run. The judged
 positions are timed positions (the first 16, a page boundary, the last two), the pass check runs behind the checks of
-the checked request, and the report names the route, the parts and what serves a pass -- words read from the plan of
-the pass, so they change with the table. While every block of a pass is a reference chain the run is of class
+the checked request, and the report names the route, the tokens of the prompt, how many passes fed them, the parts and
+what serves a pass (`route prompt-pass: 1 pass, 26 tokens; ...`; the file: `protocol.prompt.passes`, `decode_steps`) --
+words read from the plan of the pass, so they change with the table. While every block of a pass is a reference chain the run is of class
 `orientation` (`prompt passes on reference chains`) and its line ends in `not a time to first token of record`.
 
 **What is not here.** A kernel under any block of a pass, and so a time to first token of record. The block check of a

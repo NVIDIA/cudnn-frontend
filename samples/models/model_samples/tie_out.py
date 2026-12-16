@@ -1422,6 +1422,12 @@ def _parts_of(calls: Sequence[int], chunk: int, page: int) -> List[tuple]:
     return parts
 
 
+def _positions_held(cache) -> int:
+    """The positions of one sequence an attention cache has rows for: the capacity of a plain cache, the whole pages of a
+    paged one (its last page may end past the capacity of the session)."""
+    return int(cache.pages * cache.page) if hasattr(cache, "pool") else int(cache.k.shape[2])
+
+
 def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Tensor]) -> Checks:
     """A prompt fed in prompt passes against the same prompt fed through decode steps: ``session`` on route ``prompt-pass``,
     ``decode`` on route ``decode-step``, for the same sequences on one load (``share=``), both loaded.  Both are fed
@@ -1436,8 +1442,11 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     * **recurrent state**, **history** -- of every linear-attention layer: the state in the slot of every sequence, and
       its three history taps (the last three rows the layer was fed); with states of one layout, the whole pool,
       the null slot included.
-    * **attention cache** -- of every attention layer: the rows of the prompt's positions; with caches of one layout,
-      every byte of them (a row behind the prompt is untouched).
+    * **attention cache** -- of every attention layer: the rows of the prompt's positions, and every row behind them, which
+      a pass leaves untouched.  With caches of one layout that is every byte of them.  With caches of two layouts (a
+      paged one against a plain one) every position both hold is read position by position, and what one of them
+      holds past the other's end (the rest of a last page) is held to the zeros of its own reset state: a write
+      behind the prompt fails the line wherever it lands.
     * **last rows** -- the final-norm row of the last token of every sequence, as the state holds it behind the prompt:
       the last part's.  It is a pass's own where the last part is a pass.
     * **first new token** -- the ids behind the prompt, as ``prefill`` returned them and as the state keeps them, and the
@@ -1446,10 +1455,12 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
 
     The integer lines (parts, position) are gated on every stack.  The others are byte for byte, and gated, where
     both sides ran reference chains alone: a pass's blocks are then the decode step's chains at other row counts, or
-    token by token at the step's own.  That is so where ``decode`` runs on the reference stack and ``session`` either
-    runs on it too or fed its prompt in passes alone -- every block of a pass is a reference chain on every stack,
-    so a pass of the sample's stack is held to the bytes of decode steps of the reference stack.  Where the decode
-    steps of ``decode``, or a part of one token of ``session``, run on kernels, the two runs differ by what those
+    token by token at the step's own.  That is read from the plans the two sessions resolved, not from the names of
+    their stacks (``Session.step_kernels``): it is so where no block of the decode step of ``decode`` is on a
+    kernel, and ``session`` either fed its prompt in passes alone or has no block of its own decode step on a kernel
+    -- a provider stack whose overrides put every block on its reference row is gated like the reference stack.
+    A pass is held to the bytes of decode steps whatever serves its blocks.  Where the decode steps of ``decode``, or
+    a part of one token of ``session``, run on kernels, the two runs differ by what those
     kernels round otherwise, and no band is declared for that distance: such a line is REPORTED with its largest
     distance and the reason, gated on finite values alone -- a value that is not finite on either side, or a tensor
     of another shape, fails it -- and never prints PASS, equal bytes included.  ``Checks.judged`` is the number of
@@ -1463,11 +1474,20 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     logits behind every part (first new token); ids and stored integers are compared by their bytes alone.
 
     ``decode`` keeps a row of every step of the prompt (``record_steps``): one whose record is shorter than the prompt
-    is refused, since the logits behind a part would then be compared with nothing."""
+    is refused, since the logits behind a part would then be compared with nothing.  ``decode`` is a plain session, one
+    token per sequence a step: one built with draft tokens keeps the rows of its prompt in another record than the
+    one read here, and is refused by name.  Every refusal comes in front of the first reset: the sessions stand where
+    they stood."""
     if session.prefill_route != PROMPT_PASS or decode.prefill_route == PROMPT_PASS:
         raise ValueError(f"prompt_checks compares a session on route {PROMPT_PASS} with a session on route decode-step")
     if decode.sequences != session.sequences or decode.weights is not session.weights or decode.weights is None:
         raise ValueError("prompt_checks compares two sessions of the same sequences on one load (share=), both loaded")
+    if decode.tokens != 1 or decode.draft_tokens is not None:
+        raise ValueError(
+            "prompt_checks compares with a plain session on route decode-step, one token per sequence a step; this one is built with draft tokens "
+            f"(draft_tokens={decode.draft_tokens!r}, {decode.tokens} tokens per sequence a step): the rows of its prompt are not in the record this "
+            "comparison reads"
+        )
     calls = [list(prompts)] if isinstance(prompts[0], torch.Tensor) else [list(call) for call in prompts]
     asked = sum(int(call[0].numel()) for call in calls)
     if decode.record_steps < asked:
@@ -1482,10 +1502,10 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
         theirs = decode.prefill(call)
     record, state, other = session.prompt_record, session.state, decode.state
     tokens, parts = int(record.prompt.shape[1]), list(record.parts)
-    on_kernels = ""  # what of the two runs ran on kernels: the byte lines are then reported, not gated
-    if decode.stack != REFERENCE:
+    on_kernels = ""  # what of the two runs ran on kernels, by the plans they resolved: the byte lines are then reported, not gated
+    if decode.step_kernels():
         on_kernels = "the decode steps run on kernels"
-    elif session.stack != REFERENCE and any(size == 1 for _, size in parts):
+    elif any(size == 1 for _, size in parts) and session.step_kernels():
         on_kernels = "a part of one token is a decode step on kernels"
     bytewise = not on_kernels
     kinds = session.model.geometry.layer_kinds
@@ -1539,17 +1559,21 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     pairs = [(state.layers[i].conv_storage[1:, :3], other.layers[i].conv_storage[1:, :3], f"layer {i}") for i in recurrent]
     history_ok, text = judged(pairs, "the three history taps of every sequence")
     lines.append(f"  history           {text}")
-    pairs = [
-        (half(state.layers[i]), half(other.layers[i]), f"layer {i}")
-        for i in caches
-        for half in (lambda c: c.keys(at, torch.bfloat16), lambda c: c.values(at, torch.bfloat16))
-    ]
+    # caches of two layouts (a paged one against a plain one) have no bytes to compare whole: every position both hold is read position
+    # by position, and what one of them holds past the other's end is held to the zeros of its own reset state
+    two = [i for i in caches if type(state.layers[i]) is not type(other.layers[i])]
+    both = min([_positions_held(cache) for i in two for cache in (state.layers[i], other.layers[i])], default=0)
+    halves = (lambda c, count: c.keys(count, torch.bfloat16), lambda c, count: c.values(count, torch.bfloat16))
+    read = [(i, half(state.layers[i], both if i in two else at), half(other.layers[i], both if i in two else at)) for i in caches for half in halves]
+    pairs = [(a[:, :, :at], b[:, :, :at], f"layer {i}") for i, a, b in read]
     pairs += [
-        (a, b, f"layer {i} (a row behind the prompt)")
-        for i in caches
-        if type(state.layers[i]) is type(other.layers[i])
-        for a, b in zip(state.layers[i].tensors(), other.layers[i].tensors())
+        (a, b, f"layer {i} (a row behind the prompt)") for i in caches if i not in two for a, b in zip(state.layers[i].tensors(), other.layers[i].tensors())
     ]
+    pairs += [(a[:, :, at:], b[:, :, at:], f"layer {i} (a row behind the prompt)") for i, a, b in read if i in two]
+    for i, cache in ((i, cache) for i in two for cache in (state.layers[i], other.layers[i]) if _positions_held(cache) > both):
+        for half in halves:
+            past = half(cache, _positions_held(cache))[:, :, both:].clone()
+            pairs.append((past, torch.zeros_like(past), f"layer {i} (a row behind the prompt, past the end of the other cache)"))
     cache_ok, text = judged(
         pairs, f"the rows of positions 0 to {at - 1} of {len(caches)} attention layer{'s' if len(caches) != 1 else ''}, and every row behind them,"
     )
@@ -1600,7 +1624,7 @@ def pass_checks(session: Session, prompts: Sequence[torch.Tensor], max_tokens: O
     tokens = int(prompts[0].numel())
     held = tokens if max_tokens is None else min(tokens, int(max_tokens))
     what = f"the whole prompt of {tokens:,} tokens" if held == tokens else f"the first {held:,} of {tokens:,} prompt tokens, fed as a prompt of their own"
-    if session.stack != REFERENCE and held > 1 and held % session.pass_chunk == 1:
+    if held > 1 and held % session.pass_chunk == 1 and session.step_kernels():  # by the plan the session resolved, not by the name of its stack
         held -= 1
         what += f", without token {held}: a part of one token, a decode step of stack {session.stack} that the checks of the run's steps hold"
     head = f"pass check ({what}; the passes of stack {session.stack} against decode steps of the reference stack)"

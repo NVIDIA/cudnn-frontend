@@ -41,10 +41,11 @@ without a bf16 copy.  The functional-validation stacks, by --stack alone: fe-ent
 10.0, about 41 GiB on the other 10.x classes, about 57 GiB elsewhere; fe-cublas, which holds a bf16 copy of every
 weight, about 57 GiB.
 A prompt goes through the decode step, one step per prompt token, unless --prompt-route prompt-pass feeds it in prompt
-passes: one pass over a chunk of every sequence, for 1 to 16 sequences.  Every block of a pass is a reference chain in
-every stack, so the route states no speed, and a run on it keeps a bf16 copy of every weight a pass multiplies on
-beside what its stack holds (with the 27B checkpoint about 51 GiB more on the stack native); the run holds its passes
-against decode steps of the reference stack and counts that into its last line.
+passes: one pass over a chunk of every sequence (the table of such a run states the rows of a pass and the tokens per
+sequence; a count of sequences the route does not serve is an ERROR that names the counts it does).  Every block of a
+pass is a reference chain in every stack, so the route states no speed, and a run on it keeps a bf16 copy of every
+weight a pass multiplies on beside what its stack holds (with the 27B checkpoint about 51 GiB more on the stack
+native); the run holds its passes against decode steps of the reference stack and counts that into its last line.
 With draft tokens (--draft-tokens N, or --speculative-config JSON for a client's object): one request, and every step is
 launched from Python.  With --model it needs a draft vocabulary (--draft-vocab FILE):
     python samples/models/run.py --model DIR --draft-tokens 5 --draft-vocab FILE --prompt TEXT
@@ -159,8 +160,9 @@ def _arguments(argv):
         default=PROMPT_ROUTES[0],
         choices=PROMPT_ROUTES,
         help="how a prompt reaches its first new token.  decode-step (default): one decode step per prompt token.  prompt-pass: the prompt "
-        "in prompt passes, each one pass over a chunk of every sequence -- up to 1,024 rows a pass, in whole pages of 64 positions; what is "
-        "left of the prompt is one more pass, or a decode step where it is one token -- for 1 to 16 sequences.  Every block of a pass is a "
+        "in prompt passes, each one pass over a chunk of every sequence -- whole pages of the attention cache, as many as the rows of a pass "
+        "hold; what is left of the prompt is one more pass, or a decode step where it is one token.  The table of the run states the rows "
+        "of a pass; a count of sequences the route does not serve is an ERROR that names the counts it does.  Every block of a pass is a "
         "reference chain in every stack: the route states no speed, and its run keeps a bf16 copy of every weight a pass multiplies on.  "
         "Such a run holds its passes against decode steps of the reference stack (the pass check: the whole prompt of the seeded run, the "
         "first 64 prompt tokens with --model) and counts that into its last line, on every stack; not with draft tokens",

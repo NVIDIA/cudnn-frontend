@@ -328,12 +328,15 @@ does not hold is printed as not known and ignored, so a new name for one of them
       The run's own checks feed both sides by the route, so they hold no pass against decode steps and say so under
       `tokens`. The pass check does (`tie_out.pass_checks`: a session of decode steps of the reference stack on the
       run's load, held by `tie_out.prompt_checks`), and every run of the program on the route counts it into its
-      last line, on the reference stack too. A check of a route whose other side takes the same route holds nothing
+      last line, on the reference stack too. What that comparison gates byte for byte is read from the plans the
+      two sessions resolved (`Session.step_kernels`: a row whose band is not `same`), never from the name of a
+      stack. A check of a route whose other side takes the same route holds nothing
       of it: a route gets a check whose other side does not, in the run's own verdict, before it gets a flag.
     - The route of a run is its flag's (`--prompt-route`, default `decode-step`): a run never picks one by the
       length of its prompt or by what is installed, and the default changes only with a timed comparison of
       record. What a run says of a prefill kernel -- before the load, on the first-token line of the performance
-      mode, in its report file -- is read from the plan of the pass (`Session.pass_kernels`,
+      mode (which also counts the passes that fed the prompt), in its report file -- is read from the plan of the
+      pass (`Session.pass_kernels`,
       `loop.pass_blocks_text`), never written as a constant: a kernel row of a pass changes those sentences with
       the table. While every block of a pass is a reference chain a time on the route is no figure of record, and
       the run says so (`perf.PASSES_ON_CHAINS`).

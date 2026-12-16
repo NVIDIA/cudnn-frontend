@@ -84,7 +84,7 @@ what ``reset`` clears.
 
 from __future__ import annotations
 
-from typing import List, Optional, Sequence
+from typing import List, Optional, Sequence, Tuple
 
 import torch
 
@@ -165,6 +165,28 @@ def parts_text(parts: Sequence[tuple]) -> str:
     steps = sum(count for tokens, count in terms if tokens == 1)
     text = [" + ".join(passes) + " tokens"] if passes else []
     return " + ".join(text + ([f"{steps} decode step{'s' if steps > 1 else ''}"] if steps else []))
+
+
+def fed_counts(parts: Sequence[tuple]) -> Tuple[int, int]:
+    """``(prompt passes, decode steps)`` that feed a prompt of these parts: a part of two tokens or more is one pass, a part
+    of one token one decode step."""
+    passes = sum(1 for _, tokens in parts if tokens > 1)
+    return passes, len(parts) - passes
+
+
+def fed_text(passes: int, steps: int) -> str:
+    """How many prompt passes and how many decode steps fed a prompt (``fed_counts``): ``1 pass``, ``8 passes``, ``2 passes
+    and 1 decode step``.  What a first-token line says in front of the parts, so that a row of a chart tells a prompt
+    fed in one pass from the same prompt fed in eight."""
+    said = [f"{passes} pass{'es' if passes != 1 else ''}"] if passes else []
+    return " and ".join(said + ([f"{steps} decode step{'s' if steps != 1 else ''}"] if steps else []))
+
+
+def off_reference(plan) -> List[str]:
+    """The parts of ``plan`` that are not the reference chain itself, as its table labels them: a row whose band against the
+    reference block is not ``same`` -- a kernel, or a library call over a copy of the weights on a fallback row of its
+    stack.  A comparison that gates bytes, and a sentence about what serves a block, read this off the plan that ran."""
+    return [label for label, _, _, row, _ in plan.parts() if row.band != "same"]
 
 
 def pass_blocks_text(kernels: Sequence[str]) -> str:
@@ -601,13 +623,22 @@ class Session:
 
     def pass_kernels(self) -> List[str]:
         """The blocks of this session's prompt pass that a kernel serves, as the table of the pass labels them: the parts of
-        the full chunk's plan that are neither on a fallback row nor a plain PyTorch call.  Empty while every block of
-        a pass is a reference chain, and on route ``decode-step``.  What a run says of a prefill kernel is read
-        here, from the plan (``pass_blocks_text``)."""
+        the full chunk's plan that are not the reference chain itself (``off_reference``; a library call over a copy
+        of the weights is one of them).  Empty while every block of a pass is a reference chain, and on route
+        ``decode-step``.  What a run says of a prefill kernel is read here, from the plan (``pass_blocks_text``)."""
         if self.pass_model is None:
             return []
         self.resolve()
-        return [label for label, _, _, row, block in self.pass_plans[self.pass_chunk].parts() if not row.fallback and block.provider != "PyTorch"]
+        return off_reference(self.pass_plans[self.pass_chunk])
+
+    def step_kernels(self) -> List[str]:
+        """The blocks of the decode step that feeds a prompt token of this session -- every prompt token on route
+        ``decode-step``, a part of one token on route ``prompt-pass`` -- that a kernel serves, as the table of the step
+        labels them: the parts of that step's plan that are not the reference chain itself (``off_reference``).
+        Empty where the step runs reference chains alone, whatever the stack is called and whatever was overridden: a
+        comparison that gates bytes asks here what ran, and not the name of the stack."""
+        self.resolve()
+        return off_reference(self.plan if self.prefill_plan is None else self.prefill_plan)
 
     def prompt_record_rows(self) -> int:
         """The rows of the record of a prompt that is fed in passes: the parts a prompt of the run's maximum length has in one
