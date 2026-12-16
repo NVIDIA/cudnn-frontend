@@ -121,25 +121,28 @@ def byte_range(t: torch.Tensor) -> Tuple[int, int]:
 def check_no_overlap(outputs, inputs, in_place=()):
     """An output buffer may overlap neither another output nor any input -- a partial overlap is a corruption (a row's
     values read after another row's store) -- except an output that IS the input it is allowed to replace in place:
-    ``in_place`` lists the ``(output name, input name)`` pairs whose byte ranges must then coincide exactly (the kernel
-    writes every element after the thread that owns it read it). ``outputs`` / ``inputs`` are ``(name, tensor | None)``
-    pairs; a violation raises ``ValueError``. Without an output buffer there is nothing to check and no input is
-    touched: the eager entries that allocate their outputs pay nothing for it."""
-    outs = [(n, byte_range(t)) for n, t in outputs if t is not None]
+    ``in_place`` lists the ``(output name, input name)`` pairs that must then describe the same elements, with the same
+    dtype, shape, strides and start address (the kernel writes every element after the thread that owns it read it;
+    equal byte ranges are not enough: another element mapping over the same bytes stores where other threads still
+    read). ``outputs`` / ``inputs`` are ``(name, value)`` pairs whose tensors are checked (``None``, a Python-number
+    temperature or a non-tensor buffer is skipped: the buffer's own check refuses the latter); a violation raises
+    ``ValueError``. Without an output buffer there is nothing to check and no input is touched: the eager entries that
+    allocate their outputs pay nothing for it."""
+    outs = [(n, t, byte_range(t)) for n, t in outputs if isinstance(t, torch.Tensor)]
     if not outs:
         return
-    ins = [(n, byte_range(t)) for n, t in inputs if t is not None]
+    ins = [(n, t, byte_range(t)) for n, t in inputs if isinstance(t, torch.Tensor)]
 
     def overlap(a, b):
         return a[0] < b[1] and b[0] < a[1]
 
-    for i, (n, r) in enumerate(outs):
-        for m, q in outs[i + 1 :]:
+    for i, (n, t, r) in enumerate(outs):
+        for m, _, q in outs[i + 1 :]:
             if overlap(r, q):
                 raise ValueError(f"{n} and {m} overlap in memory: the outputs need distinct buffers")
-        for m, q in ins:
+        for m, u, q in ins:
             if overlap(r, q):
-                if (n, m) in in_place and r == q:
+                if (n, m) in in_place and (t.dtype, t.shape, t.stride(), t.data_ptr()) == (u.dtype, u.shape, u.stride(), u.data_ptr()):
                     continue
-                how = " without aliasing it exactly" if (n, m) in in_place else ""
+                how = " without aliasing it exactly (the same dtype, shape, strides and start address)" if (n, m) in in_place else ""
                 raise ValueError(f"{n} overlaps {m} in memory{how}: an output buffer may not overlap an input")

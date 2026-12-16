@@ -1298,6 +1298,18 @@ def test_preallocated_outputs(sampling_device):
     big = torch.empty(M + 1, N, dtype=torch.bfloat16, device="cuda")
     with pytest.raises(ValueError, match="overlap"):
         softmax(big[:M], out=big[1:])
+    # the exception needs the logits' own elements: an fp32 view spanning a strided bf16 view's bytes exactly maps other
+    # elements (the review's case: every row differed from the out-of-place call); a temperature read from the output is
+    # refused although its conversion copies it (the next call would read the output as its temperature)
+    Mr, Nr = 257, 65536
+    br = torch.empty(2 * Mr * Nr, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(ValueError, match="overlap"):
+        log_softmax(br.as_strided((Mr, Nr), (2 * Nr + 256, 1)), out=br.view(torch.float32).view(Mr, Nr))
+    yf, yh = torch.empty(M, N, device="cuda"), torch.empty_like(x)
+    with pytest.raises(ValueError, match="overlap"):
+        log_softmax(x, yf[:, 0], out=yf)
+    with pytest.raises(ValueError, match="overlap"):
+        softmax(x, yh[:, 0], out=yh)
     # in place: the row output may be the logits themselves -- every configuration kind gives the out-of-place bits
     # (each thread writes the elements it read, after reading them)
     xb = logits(37, 4097, torch.bfloat16)
@@ -1405,7 +1417,9 @@ def test_in_place_row_output_at_a_large_shape(sampling_device):
 def test_overlap_check_is_skipped_without_buffers():
     """Without an output buffer the overlap check touches no input (the eager entries that allocate their outputs pay no
     host time for it); with one, a contiguous tensor's byte range is its element count times the element size, a strided
-    view's the largest offset plus one, and the partial overlap is refused."""
+    view's the largest offset plus one, and the partial overlap is refused. The in-place exception needs the input's own
+    elements (the same dtype, shape, strides and start address): equal byte ranges with another element mapping are
+    refused."""
     support.check_no_overlap([("out", None), ("lse_out", None)], [("logits", object()), ("ids", object())])
     x = torch.empty(4, 8)
     assert support.byte_range(x) == (x.data_ptr(), x.data_ptr() + 32 * 4)
@@ -1414,6 +1428,12 @@ def test_overlap_check_is_skipped_without_buffers():
     with pytest.raises(ValueError, match="overlap"):
         support.check_no_overlap([("out", v)], [("x", x)])
     support.check_no_overlap([("out", x)], [("x", x)], in_place=(("out", "x"),))
+    b = torch.empty(2 * 5 * 64, dtype=torch.bfloat16)
+    xs, ys = b.as_strided((5, 64), (144, 1)), b.view(torch.float32).view(5, 64)  # the review's layout, scaled down
+    assert support.byte_range(xs) == support.byte_range(ys)
+    for o, i in ((ys, xs), (x.view(torch.int32), x), (x.view(8, 4), x)):
+        with pytest.raises(ValueError, match="overlap"):
+            support.check_no_overlap([("out", o)], [("x", i)], in_place=(("out", "x"),))
 
 
 @pytest.mark.L0

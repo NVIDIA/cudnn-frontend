@@ -174,6 +174,15 @@ def lse_row(
     N = _check_logits(logits)
     from .kernel import get_compiled_kernel, k_slots_for  # after the DSL gate (Rule 7)
 
+    # an output may not overlap another output or an input, except the row output aliasing the logits exactly (in
+    # place: every thread writes the elements it read, after reading them). Not with a token gather in the same launch:
+    # the token's logit may lie in a peer CTA's share, already overwritten by its row output (the public entries never
+    # combine a row output with the gather; the generic entry refuses the alias then)
+    check_no_overlap(  # on the caller's tensors: the conversions below copy, and a copy hides an alias
+        [("out", out), ("lse_out", lse_out), ("logp_out", logp_out)],
+        [("logits", logits), ("temperature", temperature), ("token_ids", token_ids)],
+        in_place=() if mode.logp else (("out", "logits"),),
+    )
     logits = logits.resolve_neg()  # a negative view by its logical values (itself when the bit is clear)
     lead = logits.shape[:-1]
     try:
@@ -249,15 +258,6 @@ def lse_row(
         res["logp"] = pb if pb is not None else (logp_t.view(*lead, K) if multi else logp_t.view(lead))
     elif logp_out is not None:
         raise ValueError("logp_out is the token log-probabilities' buffer: this mode writes none")
-    # an output may not overlap another output or an input, except the row output aliasing the logits exactly (in
-    # place: every thread writes the elements it read, after reading them). Not with a token gather in the same launch:
-    # the token's logit may lie in a peer CTA's share, already overwritten by its row output (the public entries never
-    # combine a row output with the gather; the generic entry refuses the alias then)
-    check_no_overlap(
-        [("out", yb), ("lse_out", lb), ("logp_out", pb)],
-        [("logits", logits), ("temperature", temp_t), ("token_ids", token_ids)],
-        in_place=() if mode.logp else (("out", "logits"),),
-    )
     if M == 0:  # no rows: nothing to launch; the outputs keep their documented shapes
         return res
     pdl = bool(enable_pdl) and graph_pdl_default()
@@ -480,7 +480,8 @@ def softmax_forward(
         out_dtype: ``None`` or ``logits.dtype`` for probabilities in the input dtype; ``torch.float32`` for the
             probabilities before the output conversion (for 16-bit logits these equal the softmax of ``logits.float()``).
         out: optional caller-owned output of the output dtype and ``logits.shape``, contiguous, 16-byte aligned and not
-            requiring grad, written in place and returned; it may be ``logits`` itself (in place), never a partial overlap.
+            requiring grad, written in place and returned; it may be ``logits`` itself (in place: the same dtype, shape,
+            strides and start address) and may overlap no other input.
         enable_pdl: programmatic dependent launch; ``None`` enables it on SM 9.0 and newer (``CUDNN_FRONTEND_DISABLE_PDL=1``
             turns it off).
 
@@ -491,9 +492,9 @@ def softmax_forward(
         BatchInvariantUnsupportedError: an input outside the class (``batch_invariant`` not ``True``, a non-CUDA
             tensor, an unsupported dtype or ``out_dtype``, an empty vocabulary); a ``ValueError``.
         ValueError: an ``out`` buffer of another device, dtype or shape, non-contiguous, under-aligned, requiring grad,
-            an inference tensor outside ``torch.inference_mode()``, a negative view, or overlapping an input (other than
-            ``out`` being ``logits`` itself); a scalar temperature that is not a positive finite number; a temperature
-            tensor of another shape.
+            an inference tensor outside ``torch.inference_mode()``, a negative view, or overlapping an input as passed,
+            the temperature tensor included (other than ``out`` being ``logits`` itself); a scalar temperature that is
+            not a positive finite number; a temperature tensor of another shape.
         NotImplementedError: a GPU other than SM100, SM103 or SM107, or one the CuTe DSL does not build for in this
             process (a host whose CUDA device 0 has another architecture, unless ``CUTE_DSL_ARCH`` names the GPU's
             target, for example ``sm_100a``).
