@@ -5239,17 +5239,21 @@ def _recommend_batch_invariant(kind, facts, offered):
                 for sched in scheds:
                     for tm in tile_ms:
                         for cga in cgas:
-                            knobs = SdpaFwdKnobs(
-                                sched_policy=sched,
-                                tile_m=tm,
-                                tile_n=tile_n,
-                                cga=cga,
-                                pack_gqa=pack,
-                                split_kv=chunks if mode else 1,
-                                kv_chunk_split=mode or None,
-                            )
-                            if mismatch(spec.capabilities, facts, knobs) is None:
-                                out.append(PlanConfig(engine_id, knobs))
+                            # The swap-AB split folds its chunks inside the launch where the cluster form serves it, ahead of
+                            # the two-launch form (the same bits, without the fixup launch).
+                            for fold in (True, False) if mode == 1 and spec.name in swap_names else (False,):
+                                knobs = SdpaFwdKnobs(
+                                    sched_policy=sched,
+                                    tile_m=tm,
+                                    tile_n=tile_n,
+                                    cga=cga,
+                                    pack_gqa=pack,
+                                    split_kv=chunks if mode else 1,
+                                    kv_chunk_split=mode or None,
+                                    cluster_reduce=fold or None,
+                                )
+                                if mismatch(spec.capabilities, facts, knobs) is None:
+                                    out.append(PlanConfig(engine_id, knobs))
     # A D64 decode-shaped unit leads with the quadrant placement: the single-Q body has one warp exponentiate every live
     # row, and the quadrant placement spreads those exponentials over the four softmax warps. Elsewhere the swap-AB
     # placement, which exponentiates and merges only the live rows, leads when a KV head's packed rows fit one unit and

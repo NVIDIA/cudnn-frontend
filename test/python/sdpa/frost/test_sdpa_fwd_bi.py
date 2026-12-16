@@ -1490,6 +1490,31 @@ def test_split_fixup_on_both_sides_of_the_warp_fold(d, chunks):
 
 
 @pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 107), reason="the swap-AB cluster fold is verified on SM100 and SM107")
+@pytest.mark.parametrize("d", [64, 128, 256])
+@pytest.mark.parametrize("sink_value", [None, 2.0], ids=["no_sink", "sink"])
+def test_cluster_fold_matches_the_fixup_split(d, sink_value):
+    """The swap-AB split that folds its chunks inside one cluster launch (CLUSTER_K_REDUCE) stores the bytes of the fused
+    plan and of the two-launch split, for decode and multi-token rows, short and empty KV, with and without a sink."""
+    dtype = torch.bfloat16
+    reqs = _problem(dtype, d, lengths=(4 * 512, 3 * 512 + 7, 600, 5))
+    sink = None if sink_value is None else torch.linspace(-sink_value, sink_value, H_Q, device="cuda")
+    for label, segments in (
+        ("decode", [(0, 2047, 2048), (1, 1542, 1543), (2, 599, 600), (3, 4, 5)]),
+        ("multi-token", [(0, 2044, 2048), (1, 1541, 1543), (2, 599, 600)]),
+    ):
+        run = _dense(reqs, segments, d, dtype, sink=sink, page=64)
+        knobs = {p: run.g.get_engine_and_knobs_at_index(p)[1] for p in run.plans}
+        fold = [p for p, k in knobs.items() if k.get(cudnn.knob_type.CLUSTER_K_REDUCE, 0) == 1]
+        fixup = [p for p, k in knobs.items() if k.get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1 and p not in fold]
+        fused = [p for p in run.plans if p not in fold and p not in fixup]
+        assert fold and fixup and fused, (label, [run.g.get_plan_name_at_index(p) for p in run.plans])
+        reference = run.launch(fused[0])
+        for plan in fold + fixup:
+            _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
 @pytest.mark.skipif(_SM != 90, reason="the whole-group pack belongs to the SM90 three-WG body")
 @pytest.mark.parametrize("h_q", [10, 12], ids=["g5", "g6"])
 def test_whole_group_pack_matches_the_fused_rows(h_q, monkeypatch):
