@@ -187,7 +187,7 @@ def test_form_keywords_are_required_and_validated_by_name():
         entry.GatedNormQuantPrefill("cpu", HEADS, EPS)
     with pytest.raises(TypeError):
         entry.GatedNormQuantPrefill("cpu", HEADS, EPS, bf16=True)
-    positional = ("cpu", HEADS, EPS, True, QUANT)  # the two options are keyword-only
+    positional = ["cpu", HEADS, EPS, True, QUANT]  # the two options are keyword-only
     with pytest.raises(TypeError):
         entry.GatedNormQuantPrefill(*positional)
     for bad in (1, 0, None, "yes"):
