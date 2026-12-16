@@ -5068,6 +5068,10 @@ BI_GATHER_SPLIT_MAX_UNITS = 512
 BI_SWAP_D64_SPLIT_CTAS_PER_SM = 2
 # Below this many chunks that lead also needs the swap-AB grid's early programmatic-dependent release.
 BI_SWAP_D64_SPLIT_MIN_CHUNKS = 4
+# On the SM107 rows a decode split leads only from BI_SM107_SPLIT_MIN_CHUNKS[head dim] chunks, twice that over more than
+# BI_SM107_SPLIT_WIDE_UNITS units: below that its partials and fixup launch cost more than the shorter walk saves.
+BI_SM107_SPLIT_MIN_CHUNKS = {64: 5, 128: 4, 256: 5}
+BI_SM107_SPLIT_WIDE_UNITS = 32
 # The decode-optimized class's 2-Q placement leads a dense-Q prefill whose 2-Q grid holds at least this many CTAs per SM
 # for each 512-key chunk it merges through memory.
 BI_2Q_DECODE_CTAS_PER_SM_CHUNK = 6
@@ -5196,6 +5200,9 @@ def _recommend_batch_invariant(kind, facts, offered):
                 if owner in single_q and BI_SPLIT_WAVE_UNITS_DIV * units > sms:
                     rows_fit = rows_fit and facts.s_q * pack_g <= max(BI_SPLIT_WAVE_ROWS, chunks)
                 split_leads = (2 * units <= sms and rows_fit) or gathered_split
+                if spec.capabilities.sm_lo == 107:
+                    min_chunks = BI_SM107_SPLIT_MIN_CHUNKS.get(facts.d_qk, 4) * (2 if units > BI_SM107_SPLIT_WIDE_UNITS else 1)
+                    split_leads = split_leads and chunks >= min_chunks
             else:
                 split_leads = 3 * units <= sms and 4 * chunks >= units
             if split_leads:
