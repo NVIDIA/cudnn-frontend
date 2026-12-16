@@ -250,7 +250,7 @@ SLOT_NAMES = ("state", "open_chunk", "conv_state", "state_indices", "positions")
 SAVED_NAMES = ("q", "k", "v", "gate", "beta", "core")
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, eq=False)
 class GdpBlockSaved:
     """The intermediate rows a stateless call writes into caller-owned buffers (``saved=``), for a backward the caller
     runs.  Append-only.  ``T`` tokens, ``H`` heads; each buffer is contiguous, 16-byte aligned and overlaps nothing.
@@ -287,7 +287,7 @@ def saved_shapes(heads: int, tokens: int) -> dict:
 
 
 def check_saved(heads, saved, operands, out, device) -> tuple:
-    """The checks of a ``saved`` record, run before every launch that writes it; returns its buffers in field order.
+    """The checks of a ``saved`` record, run by every call the launcher does not replay; returns its buffers in field order.
     ``TypeError`` for the record, a non-tensor or a dtype, ``ValueError`` for a device, shape, stride, alignment or an
     overlap, ``NotImplementedError`` for a buffer that requires grad while grad is enabled or carries the lazy negative bit."""
     import torch
@@ -683,10 +683,8 @@ class GdpBlockFused:
                 written = (out, state, open_chunk, conv_state)
                 try:
                     self._bump(written)
-                except (RuntimeError, TypeError):  # a torch that takes one tensor, or refuses an inference tensor
-                    for t in written:
-                        if not t.is_inference():
-                            self._bump(t)
+                except (RuntimeError, TypeError):  # a torch that takes one tensor, an inference tensor, or an operand that is no tensor
+                    self._bump_rows(written)
             return out
         import torch
 

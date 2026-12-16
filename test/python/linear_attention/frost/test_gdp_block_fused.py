@@ -493,8 +493,13 @@ def test_a_stateless_call_writes_its_intermediate_rows_into_the_saved_record(hea
 def test_a_stateless_call_declines_an_out_that_is_no_tensor_by_name():
     device = served_device()
     model = Model(6, 1, device)
+    cu = torch.tensor([0, 5], dtype=torch.int32, device=device)
     with pytest.raises(TypeError, match="out must be a torch.Tensor"), torch.no_grad():
-        model.block(model.rows(5, 1), torch.tensor([0, 5], dtype=torch.int32, device=device), *model.weights, out=[[0.0]])
+        model.block(model.rows(5, 1), cu, *model.weights, out=[[0.0]])
+    slots = dict(state=model.state, open_chunk=model.open_chunk, conv_state=model.conv_state)
+    index = torch.zeros(1, dtype=torch.int32, device=device)
+    with pytest.raises(TypeError, match="out must be a torch.Tensor"), torch.no_grad():
+        model.block(model.rows(5, 1), cu, *model.weights, **slots, state_indices=index, positions=index, out=[[0.0]])
 
 
 def test_a_replayed_stateless_call_declines_a_saved_record_it_cannot_write():
@@ -503,9 +508,31 @@ def test_a_replayed_stateless_call_declines_a_saved_record_it_cannot_write():
     x = model.rows(30, 6)
     cu = torch.tensor([0, 30], dtype=torch.int32, device=device)
     saved = saved_record(6, 30, device)
+    known = set(getattr(entry.stateless_call, "recordings", ()))
     for _ in range(20):
         want = model.block(x, cu, *model.weights, saved=saved).clone()
+    from cudnn import cpp_launcher
+
+    if cpp_launcher.ENABLED and not cpp_launcher.VERIFY:
+        added = [state for key, state in entry.stateless_call.recordings.items() if key not in known]
+        assert added and all(type(state) is not int for state in added)  # the next calls would be replayed
     kept = [getattr(saved, name).clone() for name in entry.SAVED_NAMES]
+    out = torch.empty_like(want)
+    for label, record, error, message in (
+        (
+            "misaligned",
+            entry.dataclasses.replace(saved, q=torch.empty(saved.q.numel() + 1, dtype=torch.bfloat16, device=device)[1:].view(saved.q.shape)),
+            ValueError,
+            "saved.q must start at a 16-byte aligned",
+        ),
+        ("core is out", entry.dataclasses.replace(saved, core=out.view(saved.core.shape)), ValueError, "saved.core must not alias out"),
+        ("a missing field", entry.dataclasses.replace(saved, v=None), TypeError, "saved.v must be a torch.Tensor"),
+        ("a short record", saved_record(6, 29, device), ValueError, "saved.q must be"),
+    ):
+        with pytest.raises(error, match=message):
+            model.block(x, cu, *model.weights, out=out, saved=record)
+        with pytest.raises(error, match=message):  # and through the graph of a call with grad
+            model.block(x.clone().requires_grad_(), cu, *model.weights, out=torch.empty_like(want) if label != "core is out" else out, saved=record)
     lazy = entry.dataclasses.replace(saved, gate=torch._neg_view(saved.gate))
     with pytest.raises(NotImplementedError, match="saved.gate without the lazy negative bit"):
         model.block(x, cu, *model.weights, saved=lazy)
