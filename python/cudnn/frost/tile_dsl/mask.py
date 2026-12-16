@@ -68,6 +68,7 @@ MASK_WORD_COLS = 32  # columns per keep-word = bits per register
 # the op mask EVERYTHING where the per-cell formula masks nothing.  Enforced at trace time on the
 # Python-int bounds (no instruction); pinned by `test_bits_form_domain_guard`.
 MASK_BOUND_LIMIT = 1 << 30
+_INT32_MAX = 2**31 - 1
 
 
 def keep_below_word(hi_rel, s: int):
@@ -218,9 +219,10 @@ def apply_mask_chunk(
         lo = swa_base - cutlass.Int32(window_left)
     if mask_flags & MASK_CAUSAL:
         q_caus_lim = (q_abs + causal_diag) if bottom_right else q_abs
-        if window_right != 0:
-            q_caus_lim = q_caus_lim + cutlass.Int32(window_right)
-        hi = q_caus_lim + cutlass.Int32(1)
+        # Exclusive edge q + diag + window_right + 1, saturated at INT32_MAX (no kv column reaches it): the plain sum
+        # wraps for the last rows when S_kv is close to INT32_MAX, and a wrapped edge would win the min below.
+        edge = cutlass.Int32(window_right + 1)
+        hi = cute.math.min(q_caus_lim, cutlass.Int32(_INT32_MAX) - edge) + edge
     if mask_flags & MASK_PADDED:
         hi = seq_kv_len if hi is None else cute.math.min(hi, seq_kv_len)
 
