@@ -82,6 +82,9 @@ navigation:
           - page: Pooled DSA
             path: ../../operations/sparse_attention/pooled_dsa.md
             slug: pooled_dsa
+          - page: MiniMax Sparse Attention (MSA)
+            path: ../../operations/sparse_attention/msa.md
+            slug: msa
           - section: Query Sparse Attention (QSA)
             path: ../../operations/sparse_attention/qsa.md
             slug: qsa

@@ -1778,6 +1778,14 @@ cudnn.ops.mhc.pre_mix_forward_jax
 cudnn.ops.mhc.workspace_size
 cudnn.ops.moe_forward
 cudnn.ops.moe_prepare_weights
+cudnn.ops.msa
+cudnn.ops.msa.SparseAttentionMetadata
+cudnn.ops.msa.SparseAttentionMetadata.block_size
+cudnn.ops.msa.SparseAttentionMetadata.fragment_indices
+cudnn.ops.msa.SparseAttentionMetadata.top_k
+cudnn.ops.msa.indexer_forward
+cudnn.ops.msa.sparse_attention_forward
+cudnn.ops.msa.top_k_forward
 cudnn.ops.mxfp4_quantize_forward
 cudnn.ops.mxfp8_quantize_forward
 cudnn.ops.nsa

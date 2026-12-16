@@ -195,6 +195,9 @@ arbitrary user callbacks.
 | `cudnn.ops.dsa.indexer_backward_jax(clip_log=False)` | bprop | BF16 Q/K/weights; FP32 dK | Unverified | Small-case replay verified; general replay and batch invariance unverified | Unverified |
 | `indexer_backward_jax` (packed THD) | bprop | BF16 Q/K/weights and dQ/dWeights; FP32 dK | Unsupported | Small-case dQ/dWeights byte replay verified; general replay/batch invariance unverified; atomic dK has no bitwise guarantee | Unsupported |
 | `DSA.dense_indexer_backward_wrapper` | bprop | BF16 Q/K/weights; BF16 or FP32 dK | Unverified | Not guaranteed | Not guaranteed |
+| `cudnn.ops.msa.sparse_attention_forward` | fprop | BF16 Q/K/V and output; FP32 LSE | Unsupported | Supported (per document; a row's bytes can depend on the other tokens of its 128-token window and on its segment's length) | Unsupported |
+| `cudnn.ops.msa.indexer_forward` | fprop | BF16 index Q/K; INT32 block ids; FP32 LSE | Unsupported | Supported | Unsupported |
+| `cudnn.ops.msa.top_k_forward` | fprop | FP32 block scores; INT32 block ids | Unsupported | Supported | Unsupported |
 | `block_sparse_attention_forward` (blk64, `sparse_block_size=64`) | fprop | BF16 | Supported | Supported (cc 10.3 verified; cc 10.0 unverified) | Unverified |
 | `block_sparse_attention_forward` (blk64, `sparse_block_size=64`) | fprop | FP16 | Supported | Unsupported (the SM100/SM103 blk64 forward serves BF16 only) | Unverified |
 | `block_sparse_attention_backward` (blk64, `sparse_block_size=64`; the default route and, on SM90, the `metadata=` route of `block_sparse_attention_backward_metadata`) | bprop | BF16 | Not guaranteed | Not guaranteed (cc 10.3 measured; cc 10.0 unverified; the prepared route is SM90-only) | Unverified |

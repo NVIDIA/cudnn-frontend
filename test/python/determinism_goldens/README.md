@@ -4,6 +4,120 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### MiniMax Sparse Attention forward, 8-bit partials and routing (2026-12-16)
+
+Four arithmetic changes on the key-outer path: a diverted pair's partial result is stored as 8-bit values with a BF16
+step per 32 columns (it was BF16); the merge's rank update is an explicit `fma.rn.f32`, so its bytes no longer depend
+on which product the compiler contracts; a segment of at least 8 windows (897 query tokens) diverts every candidate
+block, while a window keeps its diversions only when they move at least 128 pairs; and a block is a candidate when at
+most 3 of its group's tokens selected it (was 2), from the 24th block on (was the 48th). The gather's issue warpgroup
+now takes back its registers only after the epilogue holds its own (an intermittent hang). The gather's QK and PV issue
+from separate warps, the merge streams partial results through bulk-copy rings and the index phase unrolls its loops;
+none of these changes arithmetic. The attention reference check follows cuDNN's attention tests: `out` within
+`atol = rtol = 2e-2` of the FP32 reference on N(0, 1) operands, `lse` within 1e-3, dead rows exactly zero.
+
+Only the diverted golden changes (its `out` and `lse`): re-recorded on B200 and B300. The other three goldens
+re-record byte-identical. Every diverted case of `test_msa_sparse_attention.py` passes the reference check above.
+
+| Check | Cases | Coverage |
+| --- | ---: | --- |
+| Golden, diverted | 1 | As in the 2026-12-10 section; the long document now diverts every candidate block (packed segment) |
+| Routing oracle | 2 new | A block one token of its window selected stays in the union of a 7-window segment and is diverted in an 8-window one; a window with fewer than 128 diverted pairs keeps them |
+
+| Selection | cc 10.0 (B200) | cc 10.3 (B300) |
+| --- | --- | --- |
+| The strict goldens check (MSA cases) | **4 passed** | **4 passed** |
+| The MSA tests plus `core/test_import_boundaries.py` and `core/frost/test_frost_kernel_name_prefix.py` (L0), DSL 4.8.1 cu13 | **218 passed** | **218 passed** |
+| The same tests (L1), DSL 4.8.1 cu13 | **33 passed** | **33 passed** |
+
+### MiniMax Sparse Attention forward, robustness fixes (2026-12-10)
+
+The attention's block table and block list changed form, the gather epilogue releases a tile buffer after its pool
+stores, and the gather drains its last commits before the next chunk; the indexer numbers its buckets from each
+document's key start; the top-k refinement uses a tighter bound. None of these changes arithmetic: the three goldens
+re-record byte-identical on B200; the diverted golden's outputs equal the previous kernels' on B200 and B300.
+
+| Check | Cases | Coverage |
+| --- | ---: | --- |
+| Golden, diverted | 1 | 8,192 tokens of uniform `random` selections: the key-outer path, asserted through the routing oracle to divert. Its output bytes equal the previous kernels' on B200 |
+
+Run with these kernels and tests on the parts and software of the 2026-11-26 section, and on a cc 10.0 B100 (148 SMs,
+600 W, driver 595.84.01) where noted:
+
+| Selection | cc 10.0 (B200, B100) | cc 10.3 (B300) |
+| --- | --- | --- |
+| The strict goldens check (all 29 cases) | **29 passed** (B200, driver 590.47) | **29 passed** |
+| The MSA tests plus `core/test_import_boundaries.py` and `core/frost/test_frost_kernel_name_prefix.py` (L0 and L1), DSL 4.8.1 cu13 | **263 passed** (B200, driver 590.47); 259 passed, 4 golden cases skipped (B100, driver 595.84.01: no goldens for that runtime) | **263 passed** |
+| The MSA tests (L0 and L1), DSL 4.8.1 cu12 (CUDA 12.9), cold caches | **215 passed**, 4 golden cases skipped (B100) | **219 passed** |
+| The same as the cu13 row, DSL 4.8.0 cu13, cold caches | **259 passed**, 4 golden cases skipped (B100) | **259 passed**, 4 golden cases skipped (no goldens for DSL 4.8.0) |
+| The MSA tests (L0 and L1), DSL 4.8.0 cu12 (CUDA 12.9), cold caches | **215 passed**, 4 golden cases skipped (B100) | **215 passed**, 4 golden cases skipped (no goldens for DSL 4.8.0) |
+
+### MiniMax Sparse Attention forward, key-outer blocks (2026-11-27)
+
+`sparse_attention_forward` now computes blocks that few tokens of an 8-token group but many groups of a 128-token
+window selected key-outer (for groups from position 6,144 on), merging per-(token, block) partial results into the
+rows. New cases cover that path; each asserts through the routing oracle (`msa/msa_routing_reference.py`) that its
+inputs divert blocks.
+
+| Check | Cases | Coverage |
+| --- | ---: | --- |
+| Batch invariance, diverted | 1 | Uniform `random` selections in a pack of 700, 11,000, 129 and 3,000 tokens plus a 12,000-token document in three fragments (the last from position 9,000), alone, reordered, duplicated, and with the long document's last windows and the late fragment in one pool chunk |
+| Neighbour isolation, diverted | 1 | The 11,000-token document fixed, its neighbours' data replaced, at two positions |
+| Long pack, diverted | 1 | 16k + 3 x 4k + 640 tokens of `random` selections against each document's standalone call |
+| Chunk invariance | 1 | The partial-result pool's chunk patched to 1, 3 and 16 windows: same bytes |
+| Warm refill stress, gather | 1 | 24k `random` tokens: the gather's tile ring refilled about 450 times per CTA per launch; 3,000 warm and 3,000 poisoned launches |
+
+The diverted batch-invariance case was seen failing on a build whose block table ignores the document (blocks of two
+documents in one chunk share items). Goldens are unchanged: the golden inputs divert nothing.
+
+Run with these kernels and tests on the parts and software of the section below:
+
+| Selection | cc 10.0 (B200) | cc 10.3 (B300) |
+| --- | --- | --- |
+| The strict goldens check (all 28 cases) | **28 passed** | **28 passed** |
+| The MSA tests plus `core/test_import_boundaries.py` and `core/frost/test_frost_kernel_name_prefix.py` (L0 and L1), cu13 DSL | **255 passed** | **255 passed** |
+| The MSA tests (L0 and L1) on the cu12 DSL flavor (CUDA 12.9), cold caches | **211 passed** | **211 passed** |
+
+### MiniMax Sparse Attention forward (2026-11-26)
+
+New suite `msa/cutedsl/test_msa_determinism.py` for `cudnn.ops.msa.sparse_attention_forward`,
+`indexer_forward` and `top_k_forward` (forward only; MSA has no backward yet). Every case is L0.
+
+| Check | Cases | Coverage |
+| --- | ---: | --- |
+| Replay | 6 | Eight fresh-buffer replays per op of a ragged pack (129, 2,500, 1 and 700 tokens) and of three context-parallel fragments of one document with unaligned boundaries; inputs unchanged; the independent FP32 reference passes |
+| Batch invariance | 3 | Five documents (four plain, the fragmented one) alone, reordered, duplicated and packed together, per-document bytes compared |
+| Neighbour isolation | 3 | Neighbours' data replaced, target document fixed, at two positions |
+| Dead rows and empty segments | 3 | Empty segments between documents; for attention also padded and dead rows (`out = 0`, `lse = -inf`) |
+| Long pack | 3 | 16k + 3 x 4k + 640 tokens against each document's standalone call |
+| Golden | 3 | One per op after replay and the reference |
+| Warm refill stress | 2 | Attention: 4k tokens, 2,112 thread blocks, the two-stage K/V ring refilled about 30 times per CTA. Indexer: 16k tokens, 513 work items, the three-stage key ring refilled up to about 60 times. 3,000 warm and 3,000 poisoned launches each |
+
+Inputs follow the MiniMax msa_v1 tests: BF16 operands drawn from N(0, 0.2), and attention selections from MiniMax's
+`b0p99_local_hot4` pattern (`test/python/msa/msa_reference.py`). The reference check is the FlashAttention / vLLM
+bound for attention and MiniMax's criterion for the indexer.
+
+Run on a cc 10.0 part with 148 SMs (B200, driver 590.47) and a cc 10.3 part with 72 SMs (B300, driver 595.84.01), both
+reported as `NVIDIA Graphics Device`; CUDA 13.0, PyTorch 2.13.0+cu130, cuDNN 9.20.0, CuTe DSL 4.8.1, TVM FFI 0.1.16;
+kernels at frontend `ef0f3a382`, with this suite:
+
+```bash
+cd test/python
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  python -m pytest msa/cutedsl/test_msa_determinism.py -m L0 -q -rs
+```
+
+| Selection | cc 10.0 (B200) | cc 10.3 (B300) |
+| --- | --- | --- |
+| The strict goldens check above (all 23 cases) | **23 passed** | **23 passed** |
+| The MSA tests plus `core/test_import_boundaries.py` and `core/frost/test_frost_kernel_name_prefix.py` (L0 and L1), cu13 DSL | **232 passed** | **232 passed** |
+| The MSA tests (L0 and L1) on the cu12 DSL flavor (CUDA 12.9), cold caches | **188 passed** | **188 passed** |
+| Warm stress (in the suite) | 0 wrong of 3,000 warm and 3,000 poisoned launches for both kernels; the control failed 200 of 200 launches | same |
+
+Each part's goldens (`097b7d119da5bdbc`, `4a1f5c36a7baafe0`) were recorded into a new directory in a separate run
+before the strict check. They hash different inputs: the generators draw from torch's CUDA Philox, whose layout
+follows the SM count.
+
 ### SM100/SM103 D128 MXFP8 backward, runtime attn_scale (2026-12-15 PT)
 
 `sdpa_bwd_sm100_d128_mxfp8` (20637) now takes a pass-by-value FP32 `attn_scale` as a launch argument of its prep, dK/dV
