@@ -6790,7 +6790,7 @@ CUDNN_TEST_SHARED_GPU=1`), with cuDNN 92700 and nvidia-cutlass-dsl 4.8.0; these 
   compared; `test_gate_quant_decode.py` 182 passed, 1 skipped (the two-device case).
 - cc 10.0 (148 SMs; x86 host, Python 3.10, torch 2.13.0+cu130): the suite 35 passed and its two golden cases not compared (no set was
   ever recorded on cc 10.0); the four row-ceiling cells of `test_gate_quant_decode.py` -> 4 passed.
-A golden case "not compared" stops at "no golden for ..." under the strict variable: no set of this suite is committed for the runtime
+A golden case "not compared" is a failed case under the strict variable ("no golden for ..."): no set of this suite is committed for the runtime
 key of that part -- a coverage gap, not a pass and not a byte difference.  The two committed sets are of an earlier runtime of their
 parts (cuDNN 92400), so no golden was compared in this record: the calls above 160 rows are held to the reference, to their own replays
 and to the row alone.  cc 10.0 stays unverified on the status page.
@@ -7258,20 +7258,21 @@ eight golden files are unchanged (their cases are calls of 2, 3 and 130 rows).  
 `test_row_ceiling_replays_and_holds_its_rows` (6 cases; 86 in all): ONE call of 8192 and of 8191 rows of three forms, three executions
 under side-stream contention, then the first row, the last row and the rows on both sides of every 1024-row boundary alone and each run
 of 1024 rows as a call of its own against the same rows inside the one call.  `<module>` gains
-`test_matches_the_reference_at_the_row_ceiling` (21 cases, one per form; 316 in all): the 8192-row call held to the references slab by
-slab of 1024 rows and compared byte for byte with the entry called 1024 rows at a time, the 8191-row call compared with it on its rows.
+`test_matches_the_reference_at_the_row_ceiling` (42 cases, one per form and operand kind, random and structured; 337 in all): the
+8192-row call held to the references slab by slab of 1024 rows and compared byte for byte with the entry called 1024 rows at a time,
+the 8191-row call compared with it on its rows.
 Every run below is one in-process pytest session from `test/python` of a clean tree at that commit on one visible device, the goldens
 strict and the test memory gate armed (`CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" CUDNN_TEST_SHARED_GPU=1`), with cuDNN 92700
 and nvidia-cutlass-dsl 4.8.0; these are correctness runs, and no timing was taken.
 - cc 10.0, the part and runtime of the committed set (148 SMs; x86 host, Python 3.10, torch 2.13.0+cu130): `<suite>` -> 86 passed, 0
-  skipped against the unchanged eight files; the 21 row-ceiling cases of `<module>` and its typed-decline case -> 22 passed.
+  skipped against the unchanged eight files; the 42 row-ceiling cases of `<module>` and its typed-decline case -> 43 passed.
 - cc 10.0 (a GB200, 152 SMs; aarch64 host, Python 3.12, torch 2.14.0+cu130) and cc 10.7 (a VR200-class part, 212 SMs; the same
-  software), `pytest norm/frost -m L0 -q -ra` on each: `<suite>` 78 passed and its eight golden cases not compared; `<module>` 315
+  software), `pytest norm/frost -m L0 -q -ra` on each: `<suite>` 78 passed and its eight golden cases not compared; `<module>` 336
   passed, 1 skipped (the two-device case).
-- cc 10.3 (a GB300, 152 SMs; the same software), the same command, ended by its time window in the directory's other suite after both
+- cc 10.3 (a GB300, 152 SMs; the same software), the same command before the structured row-ceiling cases were added, ended by its time window in the directory's other suite after both
   modules of this step: `<suite>` 78 passed and its eight golden cases not compared; `<module>` 315 passed, 1 skipped (the two-device
   case).
-A golden case "not compared" stops at "no golden for ..." under the strict variable: no set of this suite is committed for the runtime
+A golden case "not compared" is a failed case under the strict variable ("no golden for ..."): no set of this suite is committed for the runtime
 key of that part -- a coverage gap, not a pass and not a byte difference.  cc 10.3 and cc 10.7 stay unverified on the status page.
 
 ### Norm pair + quantize decode step: replay, batch invariance, locality and goldens
@@ -7760,7 +7761,7 @@ are correctness runs, and no timing was taken.
   145 passed, 1 skipped (the two-device case).
 - cc 10.3 (a GB300, 152 SMs; the same software), both modules whole: `<suite>` 18 passed and its four golden cases not
   compared; `<module>` 145 passed, 1 skipped (the two-device case).
-A golden case "not compared" stops at "no golden for ..." under the strict variable: no set of this suite is committed for the runtime
+A golden case "not compared" is a failed case under the strict variable ("no golden for ..."): no set of this suite is committed for the runtime
 key of that part -- a coverage gap, not a pass and not a byte difference.  cc 10.3 and cc 10.7 stay unverified on the status page.
 
 ### FP8 row quantization decode step: replay, batch invariance, locality and goldens
