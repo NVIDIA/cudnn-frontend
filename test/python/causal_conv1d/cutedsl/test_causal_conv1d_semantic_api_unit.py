@@ -558,6 +558,57 @@ def test_generic_route_is_recorded_only_after_success(monkeypatch):
     assert module._get_causal_conv1d_last_route() is None
 
 
+@pytest.mark.parametrize("status", [3000, 3007, 3009])
+def test_generic_route_declines_a_backend_not_supported_status(monkeypatch, status):
+    module = _ops_module()
+    x = torch.randn(2, 8, 5)
+    weight = torch.randn(8, 3)
+
+    def primitive(*args):
+        raise RuntimeError(f"cudnnCausalConv1dForward failed with status {status}")
+
+    monkeypatch.setattr(module, "_can_route_causal_conv1d_bulk", lambda *args: False)
+    monkeypatch.setattr(module.torch.ops.cudnn, "causal_conv1d_fwd_primitive", primitive)
+    monkeypatch.setattr(module.torch.cuda, "get_device_capability", lambda device=None: (10, 7))
+
+    with pytest.raises(NotImplementedError) as declined:
+        module.causal_conv1d(x, weight)
+    text = str(declined.value)
+    assert "does not support this causal_conv1d call on compute capability 10.7" in text
+    assert f"cudnnCausalConv1dForward returned the not-supported status {status}" in text
+    assert isinstance(declined.value.__cause__, RuntimeError)
+    assert module._get_causal_conv1d_last_route() is None
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "cudnnCausalConv1dForward failed with status 2000",
+        "cudnnCausalConv1dForward failed with status 4000",
+        "cudnnCausalConv1dForward failed with status 5000",
+        "CUDA error: an illegal memory access was encountered",
+        "status 3009",
+    ],
+)
+def test_generic_route_keeps_every_other_backend_error(monkeypatch, message):
+    module = _ops_module()
+    x = torch.randn(2, 8, 5)
+    weight = torch.randn(8, 3)
+
+    def primitive(*args):
+        raise RuntimeError(message)
+
+    monkeypatch.setattr(module, "_can_route_causal_conv1d_bulk", lambda *args: False)
+    monkeypatch.setattr(module.torch.ops.cudnn, "causal_conv1d_fwd_primitive", primitive)
+    monkeypatch.setattr(module.torch.cuda, "get_device_capability", lambda device=None: (10, 7))
+
+    with pytest.raises(RuntimeError) as failed:
+        module.causal_conv1d(x, weight)
+    assert type(failed.value) is RuntimeError
+    assert str(failed.value) == message
+    assert module._get_causal_conv1d_last_route() is None
+
+
 def test_mixed_fp32_weight_declines_explicitly_when_native_layout_is_unavailable(
     monkeypatch,
 ):
