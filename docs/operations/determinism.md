@@ -79,7 +79,7 @@ SM120 BSA backward is unsupported.
 
 `MoeEp` (expert-parallel MoE, `cudnn.MoeEp`) has an inference entry (`__call__`)
 and stateless training entries (`training_forward`, `training_backward`,
-`training_wgrad`).
+`training_wgrad`, `training_backward_with_wgrad`).
 The required settings below apply to this table. The `pygraph.custom_reduction`
 rows describe only the named reducer bodies and consumed graph outputs, not
 arbitrary user callbacks.
@@ -145,11 +145,12 @@ arbitrary user callbacks.
 | `GdpBlockFused` (fused GDP block: convolution, gates, the `call_invariant` recurrence on `open_chunk` slots, output norm) | fprop (inference: prefill and decode on slots; the stateless call of whole sequences returns the same bytes) | BF16 in / out; FP32 gate parameters and state | Unsupported | Supported; a sequence cut into calls at any tokens, one token per call included, also returns the one call's bytes | Supported; same statement |
 | `cudnn.ops.causal_conv1d_update`, width four | fprop (inference step) | FP16 inputs, output, and state with FP32 accumulation | Supported (GH200, tested configurations) | Unverified | Unsupported |
 | `SharedExpertDecode` (shared-expert decode pair) | fprop (inference step) | BF16 in / out; FP32 accumulate | Unsupported | Supported | Supported |
-| `MoeEp.__call__` (expert-parallel MoE inference) | fprop | MXFP8 activation and weights; BF16 or MXFP8 combine; BF16 out | Unsupported | Unsupported | Unverified |
-| `MoeEp.training_forward` | fprop | MXFP8 compute; BF16 or MXFP8 combine; BF16 out | Unsupported | SM100: Unverified; SM103: Unsupported | Unverified |
-| `MoeEp.training_backward` | bprop | MXFP8 compute; FP32 dprob | Unsupported | SM100: Unverified; SM103: Unsupported | Unverified, including standalone combine with rank input deduplication |
-| `MoeEp.training_wgrad` | wgrad | MXFP8 operands; BF16 or FP32 dW | Unsupported | Unsupported | Unverified for the current vendored snapshot. Snapshot `b3417a8e` passed replay, expert invariance and warm stress. |
-| `MoeEp.training_backward_with_wgrad` | bprop and wgrad | MXFP8 compute, BF16 or MXFP8 combine, BF16 dW, FP32 dprob | Unsupported | Unsupported | Graph replay repeatability verified for the tested EP1/EP2/EP4 and two-node EP8 cases on DSL 4.8.0 and 4.8.1. FP32 dprob uses a numerical tolerance. Batch invariance is unverified. |
+| `MoeEp.__call__` and `MoeEp.training_forward`, `batch_invariant=True` | fprop | MXFP8 E4M3 or E5M2 operands, BF16 combine and main output | Unsupported | SM100 supported at EP1, SM103 unverified on the current snapshot | Supported at EP1, EP2 and EP4 for the tested configurations |
+| `MoeEp.__call__` (expert-parallel MoE inference), default mode | fprop | MXFP8 activation and weights; BF16 or MXFP8 combine; BF16 out | Unsupported | Unsupported | Unverified |
+| `MoeEp.training_forward`, default mode | fprop | MXFP8 compute; BF16 or MXFP8 combine; BF16 out | Unsupported | SM100: Unverified; SM103: Unsupported | Unverified |
+| `MoeEp.training_backward` | bprop | MXFP8 compute, FP32 dprob | Unsupported | Unverified (SM103 requires batch-invariant forward) | Unverified, including standalone combine with rank input deduplication |
+| `MoeEp.training_wgrad` | wgrad | MXFP8 E4M3 operands, BF16 or FP32 dW | Unsupported | Unsupported | Supported for the tested configurations. Replay, expert invariance and warm stress passed. |
+| `MoeEp.training_backward_with_wgrad` | bprop and wgrad | MXFP8 E4M3 compute, BF16 or MXFP8 combine, BF16 dW, FP32 dprob | Unsupported | Unsupported | Graph replay repeatability verified for the tested EP1/EP2/EP4 and two-node EP8 cases on DSL 4.8.0 and 4.8.1. FP32 dprob uses a numerical tolerance. Batch invariance is unverified. |
 | `AttentionGateQuantDecode` (attention gate + quantize decode step) | fprop (inference step) | BF16 in; FP8 E4M3 out | Unsupported | SM103: Supported; SM100: Unverified | Supported |
 | `AttentionGateRowQuantDecode` (attention gate + per-row FP8 quantization of decode rows) | fprop (inference step) | BF16 in; FP8 E4M3 codes with one FP32 scale per row out | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `Fp8ProjectionDecode` (FP8 split-K projection for decode rows) | fprop (inference step) | FP8 E4M3 in, one FP32 scale; BF16 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Supported at `ProjectionGeometry(4608, 8192)` and `(8192, 2048)`, Unverified at the other served geometries | Supported at `ProjectionGeometry(4608, 8192)` and `(8192, 2048)`; Unverified at the other served geometries |
@@ -260,7 +261,7 @@ arbitrary user callbacks.
 | `pygraph.sdpa_fp8_backward`, FROST D256 on SM100/103 (20614) | bprop | E4M3/E5M2 payloads and per-tensor scales, E4M3/E5M2/FP16/BF16 gradients | Unsupported | Supported (tested compact BSHD configurations on both GPUs) | Unsupported for this engine at D256 |
 | `pygraph.sdpa_fp8_backward`, FROST exact D512 dense pair | bprop | E4M3 payloads and FP32 tensor scales; E4M3/FP16/BF16 gradients | Unsupported | Supported (SM100, tested configurations); SM103 unverified | Supported (tested configurations) |
 | `pygraph.sdpa_mxfp8_backward`, FROST exact D512 dense pair | bprop | E4M3 payloads and canonical E8M0 block scales; FP16/BF16 gradients | Unsupported | Supported (SM100, tested configurations); SM103 unverified | Supported (tested configurations) |
-| `pygraph.sdpa_mxfp8_backward`, FROST `sdpa_bwd_sm100_d128_mxfp8` (opt-in; D128, BHSD-compact, S_q == S_kv, unmasked or causal, either anchor) | bprop | E4M3 payloads and E8M0 block scales; BF16 `o_f16` / `dO_f16` / gradients; optional FP32 amax | Unsupported | Supported with `use_deterministic_algorithm`, Replay only without it (SM100 and SM103, tested configurations) | Unsupported |
+| `pygraph.sdpa_mxfp8_backward`, FROST `sdpa_bwd_sm100_d128_mxfp8` (opt-in; D128, BHSD-compact, S_q == S_kv, unmasked or causal, either anchor), static or runtime (pass-by-value) `attn_scale` | bprop | E4M3 payloads and E8M0 block scales; BF16 `o_f16` / `dO_f16` / gradients; optional FP32 amax | Unsupported | Supported with `use_deterministic_algorithm`, Replay only without it (SM100 and SM103, tested configurations) | Unsupported |
 | `pygraph.sdpa_mxfp8` with `causal_exclude_own_block=32` | fprop | MXFP8 E4M3 or E5M2 Q/K/V; E8M0 scales; BF16 O, FP32 Stats | Unsupported | Supported (cc 10.0 verified; cc 10.3 unverified) | Unsupported |
 | `grouped_gemm_glu_jax_sm100`, `situglu` | fprop | MXFP8 | Unsupported | Unverified | Unsupported |
 | `grouped_gemm_dglu_jax_sm100`, `dsituglu` | bprop | MXFP8 | Unsupported | Unverified; atomic dprob is not guaranteed | Unsupported |
@@ -749,18 +750,21 @@ for replay, batch-invariance, and stress-test results.
   belong to one cc 10.3 runtime and one cc 10.7 runtime: on cc 10.0 the
   status rests on the replay and batch-invariance cells, and the golden
   comparison is not covered there. SM90 and SM120 are declined by type.
-- Expert-parallel MoE (`MoeEp`): no public deterministic mode. Determinism on
-  snapshot `141e289d` is unverified on SM107 and for training forward and
-  backward on SM100. The capability check declines SM90, SM103 and SM120,
-  along with inference and `training_wgrad` on SM100. In training backward,
-  FP32 atomics make the reduction of per-tile dprob partials order-dependent.
-  Inference, training forward, and training backward route tokens in a fixed
-  sequence through the deterministic token communication component. The
-  functionality tests check
-  that the forward tuning fields write the default tuning's output bytes and
-  that repeated calls do not accumulate. Neither check qualifies replay or
-  batch invariance.
-  `training_wgrad` is the exception: each output tile is reduced by one CTA
+- [Expert-parallel MoE](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/moe_ep.md) matches each token's BF16 main output
+  across rollout and training forward when both instances set
+  `MoeEpConfig(batch_invariant=True)`. Keep the GPU architecture, EP topology,
+  operand format (MXFP8 E4M3 or E5M2), activation, expert weights, ordered
+  expert IDs, routing scores and clamp fixed. Use BF16 combine, static
+  scheduling and enough receive capacity for every route. For BF16 and
+  FP32 inputs, rollout and training quantize the logical activation values,
+  including the sign of a PyTorch negative view. The contract
+  excludes saved training tensors, which depend on the routed rows.
+  SM100 inference and all SM103 execution require this mode.
+
+  Default-mode forward and training backward remain unverified.
+  Training backward uses FP32 atomics to reduce per-tile dprob partials,
+  so their summation order can vary.
+  In `training_wgrad`, each output tile is reduced by one CTA
   over its expert's whole padded segment, with no split-K and no atomics.
   `test_moe_ep_wgrad.py` checks the following on raw bytes, also on a shape
   that spans more than one wave of clusters and up to 16 K tiles per expert:
@@ -772,13 +776,12 @@ for replay, batch-invariance, and stress-test results.
   - a warm and poisoned stress against the grouped WGrad API's bytes.
 
   `accumulate=True` adds to the destination once per element, so its bytes
-  also depend on the destination's prior contents. On the `b3417a8e`
-  snapshot, the bytes match the grouped WGrad API's on the same operands.
+  also depend on the destination's prior contents.
   The forward routing-tail replay cells in `test_moe_ep_determinism.py` cover
   fresh outputs under concurrent work and preservation of the quantized
   inputs. They do not establish batch invariance or backward determinism.
-  These cells and the WGrad suite are unverified on the current snapshot.
-  No golden is recorded.
+  The routing-tail replay and WGrad determinism tests passed on SM107.
+  The forward goldens cover only batch-invariant mode.
 - Attention gate + quantize decode step (`AttentionGateQuantDecode`): no
   determinism switch and no numerics knob. The kernel has no reduction, so a
   row's bytes are a function of its own operand values and of the scale: a
@@ -1289,7 +1292,7 @@ tolerance of an FP64 reference.
 The class differs from the SM90 one and from FlashInfer's batch-invariant attention: bytes are not promised across
 architecture families or across a change of the class. Positive `attn_scale` only; score-scale overflow is outside the
 class. Additive bias, score side outputs, FP8 Q/O and D above 256 are unsupported; the per-row `key_mask` needs dense or
-padded Q, and FP8 or FP4_E2M1 K/V runs at D64 and D128 only; THD queries run the fused fold. Backward graphs do not take the note.
+padded Q; FP4_E2M1 K/V runs at D64 and D128 only, and FP8 K/V at D64, D128 and D256 (per-tensor descales only at D256); THD queries run the fused fold. Backward graphs do not take the note.
 
 `batch_invariant="prefill_optimized"` on `pygraph.sdpa` selects a second class for prefill-only deployments (diffusion
 LMs, scoring): each row folds its absolute 128-key tiles in ascending order in one CTA, with no 512-key chunk boundary
@@ -1615,6 +1618,11 @@ Payloads and scale bytes are fixed across batch comparisons. amax is a
 whole-batch maximum, so it is compared bitwise across replays, not across batch
 changes. Measured on B200 (cc 10.0) and B300 (cc 10.3). The four golden cases write the same
 bytes on both; other cross-runtime bit identity is unverified. Other GPUs are not served.
+
+A pass-by-value `attn_scale` is a launch argument of all three kernels. One plan
+serves every scale in (0, 2^12], and for each value it writes the bytes the plan
+built with that constant writes, amax included
+([record](../../test/python/determinism_goldens/README.md#sm100sm103-d128-mxfp8-backward-runtime-attn_scale-2026-12-15-pt)).
 
 ## SM120 packed backward
 
