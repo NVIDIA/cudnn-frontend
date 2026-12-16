@@ -139,11 +139,12 @@ def _pack_backward_weights(bw: MoeEpNvfp4BackwardWeights, saved: list[torch.Tens
         _pack_bst(bw.w2_transpose, saved),
         pack_norm(bw.w1_norm),
         pack_norm(bw.w2_norm),
+        bw.scales_swizzled,
     )
 
 
 def _unpack_backward_weights(meta, saved_tensors) -> MoeEpNvfp4BackwardWeights:
-    w1_meta, w2_meta, n1_meta, n2_meta = meta
+    w1_meta, w2_meta, n1_meta, n2_meta, scales_swizzled = meta
     return _construct_validated(
         MoeEpNvfp4BackwardWeights,
         {
@@ -151,6 +152,7 @@ def _unpack_backward_weights(meta, saved_tensors) -> MoeEpNvfp4BackwardWeights:
             "w2_transpose": _unpack_bst(w2_meta, saved_tensors),
             "w1_norm": saved_tensors[n1_meta[1]] if n1_meta[0] == "tensor" else n1_meta[1],
             "w2_norm": saved_tensors[n2_meta[1]] if n2_meta[0] == "tensor" else n2_meta[1],
+            "scales_swizzled": scales_swizzled,
         },
     )
 

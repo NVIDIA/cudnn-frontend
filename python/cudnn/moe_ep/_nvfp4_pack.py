@@ -11,7 +11,7 @@ import torch
 
 from cudnn._cutlass_compat import AddressSpace, SmemAllocator
 from cudnn.frost.tile_dsl.pointwise import div_rn_f32, opaque_f32_bits
-from cudnn.quantize.nvfp4_training.primitives import pack_e2m1_16_sr, philox4x32_7, rht16_inplace
+from cudnn.quantize.nvfp4_training.primitives import pack_e2m1_16_sr, philox4x32_7, rht16_inplace, st_global_u32
 
 DEFAULT_RHT_SIGN_MASK = 0xB4D2
 from ._math import NVFP4_INVERSE_SPLIT
@@ -1563,12 +1563,13 @@ class RepackSaved:
 class GatherSwizzleX:
     """Gather saved NVFP4 fc1_a / fc1_sfa for one backward window into contiguous payload + F8_128x4 swizzled scales."""
 
-    def __init__(self, width, rows, device, *, indirect_k: int = 0):
+    def __init__(self, width, rows, device, *, indirect_k: int = 0, masked: bool = False):
         self.width = width
         self.rows = rows
         self.groups = width // 16
         self.sf_blocks = (width + 63) // 64
         self.indirect_k = indirect_k
+        self.masked = masked
         self.payload = torch.empty((rows, width // 2), dtype=torch.uint8, device=device)
         alloc_sf = torch.zeros if width % 64 else torch.empty
         self.sf = alloc_sf((1, rows // 128, self.sf_blocks, 32, 4, 4), dtype=torch.float8_e4m3fn, device=device)
@@ -1590,34 +1591,64 @@ class GatherSwizzleX:
 
     @cute.kernel
     def kernel(self, src_ptrs, slots, dst_x, dst_sf, base, tile_offset: cutlass.Int32):
-        gid = cute.arch.block_idx()[0] * 256 + cute.arch.thread_idx()[0]
-        total = self.rows * self.groups
-        step = cute.arch.grid_dim()[0] * 256
+        tid = cute.arch.thread_idx()[0]
+        live_rows = cutlass.Int32(self.rows)
+        if cutlass.const_expr(self.masked):
+            rem_tiles = (base[1] - (base[0] + cutlass.Int64(tile_offset))).to(cutlass.Int32)
+            if rem_tiles < cutlass.Int32(0):
+                rem_tiles = cutlass.Int32(0)
+            rem_rows = rem_tiles * cutlass.Int32(256)
+            if rem_rows < live_rows:
+                live_rows = rem_rows
+
+        sm_row = SmemAllocator().allocate_tensor(cutlass.Int64, cute.make_layout(1), byte_alignment=8)
         src_x = cute.make_ptr(cutlass.Int64, src_ptrs[0], AddressSpace.gmem)
         src_sf = cute.make_ptr(cutlass.Uint8, src_ptrs[1], AddressSpace.gmem)
+        dst_sf_base = dst_sf.iterator.toint()
         base_row = (base[0] + cutlass.Int64(tile_offset)) * cutlass.Int64(256)
-        while gid < total:
-            row = gid // self.groups
-            grp = gid - row * self.groups
-            slot = slots[row]
-            word = cutlass.Int64(0)
-            scale = cutlass.Float8E4M3FN(0.0)
-            if slot >= cutlass.Int64(0):
-                src_row = (slot // cutlass.Int64(self.indirect_k)) if cutlass.const_expr(self.indirect_k > 0) else (base_row + cutlass.Int64(row))
-                src_idx = src_row * cutlass.Int64(self.groups) + cutlass.Int64(grp)
-                word = cute.arch.load(src_x + src_idx, cutlass.Int64)
-                scale = cute.arch.load(src_sf + src_idx, cutlass.Uint8).bitcast(cutlass.Float8E4M3FN)
-            dst_x[gid] = word
-            sf_block = (row // 128) * self.sf_blocks + grp // 4
-            dst_sf[sf_block * 512 + (row % 32) * 16 + ((row % 128) // 32) * 4 + (grp % 4)] = scale
-            gid += step
+
+        row = cute.arch.block_idx()[0]
+        step = cute.arch.grid_dim()[0]
+        while row < live_rows:
+            if tid == 0:
+                slot = slots[row]
+                src_r = cutlass.Int64(-1)
+                if slot >= cutlass.Int64(0):
+                    src_r = (slot // cutlass.Int64(self.indirect_k)) if cutlass.const_expr(self.indirect_k > 0) else (base_row + cutlass.Int64(row))
+                sm_row[0] = src_r
+            cute.arch.sync_threads()
+            src_row = sm_row[0]
+            dst_row_off = cutlass.Int64(row) * cutlass.Int64(self.groups)
+            sf_row_block = (row // 128) * self.sf_blocks
+            sf_row_sub = (row % 32) * 16 + ((row % 128) // 32) * 4
+
+            g4 = tid
+            while g4 < self.sf_blocks:
+                grp0 = g4 * 4
+                sf_u32 = cutlass.Uint32(0)
+                if src_row >= cutlass.Int64(0):
+                    src_base = src_row * cutlass.Int64(self.groups) + cutlass.Int64(grp0)
+                    for k_sub in cutlass.range_constexpr(4):
+                        if cutlass.const_expr(self.groups % 4 == 0) or grp0 + k_sub < self.groups:
+                            dst_x[dst_row_off + cutlass.Int64(grp0 + k_sub)] = cute.arch.load(src_x + src_base + cutlass.Int64(k_sub), cutlass.Int64)
+                            sb = cute.arch.load(src_sf + src_base + cutlass.Int64(k_sub), cutlass.Uint8).to(cutlass.Uint32)
+                            sf_u32 = sf_u32 | (sb << cutlass.Uint32(k_sub * 8))
+                else:
+                    for k_sub in cutlass.range_constexpr(4):
+                        if cutlass.const_expr(self.groups % 4 == 0) or grp0 + k_sub < self.groups:
+                            dst_x[dst_row_off + cutlass.Int64(grp0 + k_sub)] = cutlass.Int64(0)
+                sf_off = cutlass.Int64((sf_row_block + g4) * 512 + sf_row_sub)
+                st_global_u32(dst_sf_base + sf_off, sf_u32)
+                g4 += 128
+            cute.arch.sync_threads()
+            row += step
 
     kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def __call__(self, src_ptrs, slots, dst_x, dst_sf, base, tile_offset: cutlass.Int32, stream: cuda.CUstream):
-        grid_x = min(1024, (self.rows * self.groups + 255) // 256)
-        self.kernel(src_ptrs, slots, dst_x, dst_sf, base, tile_offset).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
+        grid_x = min(512, self.rows)
+        self.kernel(src_ptrs, slots, dst_x, dst_sf, base, tile_offset).launch(grid=(grid_x, 1, 1), block=(128, 1, 1), stream=stream)
 
     def run(self, src_ptrs, slots, base, tile_offset: int = 0):
         self.fn(

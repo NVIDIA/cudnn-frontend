@@ -68,15 +68,16 @@ class WindowDgrad:
         return self.multiply(bank, experts, mma_ready, dest)
 
     def multiply(self, bank, experts, mma_ready=None, dest=None, packed=None, route=()):
+        bank_data, bank_sf = bank if isinstance(bank, tuple) else (bank, self.gemm.expert_sf)
         payload, sf = (self.pack.payload, self.pack.sf) if packed is None else packed
         out = self.out if dest is None else dest
         if mma_ready is not None:
             mma_ready.record(torch.cuda.current_stream())
         self.direct(
             mma_operand(payload),
-            bank,
+            bank_data,
             sf,
-            self.gemm.expert_sf,
+            bank_sf,
             out,
             self.gemm.amax,
             cuda.CUstream(torch.cuda.current_stream().cuda_stream),
@@ -137,7 +138,7 @@ class BackwardWindow:
         self.recomp_pre_deint = None
         self.recomp_da_scaled = None
         if self.recompute_fc1:
-            self.recomp_gather = GatherSwizzleX(h, rows, device, indirect_k=state.k if state.compact_fc1_a else 0)
+            self.recomp_gather = GatherSwizzleX(h, rows, device, indirect_k=state.k if state.compact_fc1_a else 0, masked=state.bounded_groups)
             self.recomp_gemm = state.recomp_fc1_gemm
             self.recomp_direct = self.recomp_gemm.compile_dgrad(state.topology.experts_per_rank, 2 * i, h, tiles, live=state.bounded_groups)
             self.recomp_pre = torch.empty((1, rows, 2 * i), dtype=torch.float32, device=device).permute(1, 2, 0)

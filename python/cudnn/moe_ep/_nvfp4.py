@@ -161,48 +161,54 @@ class TileGemm:
             options="--enable-tvm-ffi",
         )
 
-    def bind_dgrad(self, weight, *, fixed_address=False):
-        """Bind a bank, staging only for an address-stable eager graph or a view.
+    def bind_dgrad(self, weight, *, fixed_address=False, scales_swizzled=False):
+        """Bind a bank, returning ``(data_bank, sf_tensor)`` with zero-copy when pre-swizzled and aligned.
 
-        The two prebuilt eager WHILE graphs contain TMA descriptors whose base
-        addresses were captured during prepare_training(), before caller weights
-        existed. They cannot consume a newly returned tensor address: eager replay
-        must refresh fallback_weights. An enclosing caller graph instead captures
-        the caller's aligned contiguous address directly. Strided/unaligned views
-        use an explicit prepared staging path in this training convenience API.
+        When ``scales_swizzled=True`` (produced by ``from_master_2d``) and ``fixed_address=False``
+        with 16-byte-aligned contiguous storage, both payload and F8_128x4 scale factors are bound
+        zero-copy directly from the caller's buffers without any 5D permute or HBM staging copy.
         """
         sf = weight.scale.view(torch.uint8)
-        if self.expert_sf_pad is not None:
-            self.expert_sf_pad[:, : sf.shape[1], : sf.shape[2]].copy_(sf)
-            sf = self.expert_sf_pad
         e, rb, kb = self.expert_sf.shape[:3]
-        # Write the TC layout once per complete bank per backward. Replayed
-        # graphs consequently also observe in-place weight and scale changes.
-        if sf.is_contiguous() and sf.storage_offset() % 4 == 0 and sf.data_ptr() % 4 == 0:
-            # The four consecutive K scales are already one Tensor Core word.
-            # Move that word intact when transposing the outer scale axes.
-            # A contiguous singleton expert axis may have any stride. Flatten
-            # before changing itemsize so unused strides do not restrict views.
-            words = sf.view(-1).view(torch.int32).view(e, rb, 4, 32, kb)
-            self.expert_sf.view(torch.int32).squeeze(-1).copy_(words.permute(0, 1, 4, 3, 2))
+        if scales_swizzled:
+            if self.expert_sf_pad is not None:
+                raise ValueError("scales_swizzled=True requires unpadded F8_128x4 shapes (N % 128 == 0 and K % 64 == 0)")
+            if not fixed_address and sf.is_contiguous() and sf.data_ptr() % 16 == 0:
+                bank_sf = sf.view(torch.float8_e4m3fn).view(self.expert_sf.shape)
+            else:
+                self.expert_sf.view(torch.uint8).reshape(e, -1).copy_(sf.reshape(e, -1))
+                bank_sf = self.expert_sf
         else:
-            self.expert_sf.view(torch.uint8).copy_(sf.unflatten(1, (rb, 4, 32)).unflatten(-1, (kb, 4)).permute(0, 1, 4, 3, 2, 5))
+            if self.expert_sf_pad is not None:
+                self.expert_sf_pad[:, : sf.shape[1], : sf.shape[2]].copy_(sf)
+                sf = self.expert_sf_pad
+            # Write the TC layout once per complete bank per backward. Replayed
+            # graphs consequently also observe in-place weight and scale changes.
+            if sf.is_contiguous() and sf.storage_offset() % 4 == 0 and sf.data_ptr() % 4 == 0:
+                # The four consecutive K scales are already one Tensor Core word.
+                # Move that word intact when transposing the outer scale axes.
+                # A contiguous singleton expert axis may have any stride. Flatten
+                # before changing itemsize so unused strides do not restrict views.
+                words = sf.view(-1).view(torch.int32).view(e, rb, 4, 32, kb)
+                self.expert_sf.view(torch.int32).squeeze(-1).copy_(words.permute(0, 1, 4, 3, 2))
+            else:
+                self.expert_sf.view(torch.uint8).copy_(sf.unflatten(1, (rb, 4, 32)).unflatten(-1, (kb, 4)).permute(0, 1, 4, 3, 2, 5))
+            bank_sf = self.expert_sf
         data = weight.data
         if fixed_address or not data.is_contiguous() or data.data_ptr() % 16:
             self.fallback_weights.copy_(data)
             data = self.fallback_weights
-        return data.view(torch.float4_e2m1fn_x2).permute(1, 2, 0)
+        return data.view(torch.float4_e2m1fn_x2).permute(1, 2, 0), bank_sf
 
     def dgrad(self, lhs, bank, expert, ready=None):
         from cuda.bindings import driver as cuda
 
+        bank_data, bank_sf = bank if isinstance(bank, tuple) else (bank, self.expert_sf)
         a, sf = lhs
         self.block_scale(sf, self.padded_a, self.blocked_a)
         if ready is not None:
             ready.record(torch.cuda.current_stream())
-        self.direct(
-            mma_operand(a), bank, self.blocked_a, self.expert_sf, self.output, self.amax, cuda.CUstream(torch.cuda.current_stream().cuda_stream), expert
-        )
+        self.direct(mma_operand(a), bank_data, self.blocked_a, bank_sf, self.output, self.amax, cuda.CUstream(torch.cuda.current_stream().cuda_stream), expert)
         return self.output.squeeze(-1)
 
     @staticmethod

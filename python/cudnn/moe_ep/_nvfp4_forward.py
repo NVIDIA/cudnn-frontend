@@ -236,7 +236,7 @@ class ExpertForward:
             exchange.handle.barrier()
         torch.searchsorted(record.expert_offsets, self.starts, right=True, out=self.owners)
         torch.div(record.expert_offsets[-1], 256, rounding_mode="floor", out=self.bounds[1])
-        bank1, bank2 = self.g1.bind_dgrad(weights.fc1), self.g2.bind_dgrad(weights.fc2)
+        (bank1, sf1), (bank2, sf2) = self.g1.bind_dgrad(weights.fc1), self.g2.bind_dgrad(weights.fc2)
         # CuTe sees storage and strides. Materialize a lazy negative sign on the
         # calling stream so replay observes updates to the checkpoint storage.
         norm1 = weights.input_norm.resolve_neg().view(1)
@@ -256,9 +256,9 @@ class ExpertForward:
             owners = self.owners[base : base + self.tiles]
             route = exchange.ptrs, slots, owners, self.bounds, base
             self.x.launch(*route, self.prob, norm1, None, None, None, *x_record, *x_pack, stream)
-            self.fc1(mma_operand(self.x.data), bank1, self.x.scales, self.g1.expert_sf, self.acc1, self.g1.amax, stream, owners, self.bounds, base)
+            self.fc1(mma_operand(self.x.data), bank1, self.x.scales, sf1, self.acc1, self.g1.amax, stream, owners, self.bounds, base)
             self.act.launch(*route, self.prob, norm2, alpha1, self.acc1.view(-1), record.fc1_preact.view(-1), *a_record, *a_pack, stream)
-            self.fc2(mma_operand(self.act.data), bank2, self.act.scales, self.g2.expert_sf, self.acc2, self.g2.amax, stream, owners, self.bounds, base)
+            self.fc2(mma_operand(self.act.data), bank2, self.act.scales, sf2, self.acc2, self.g2.amax, stream, owners, self.bounds, base)
             self.ret.publish(*route, self.acc2.view(-1), alpha2, stream)
         if exchange.handle is not None:
             exchange.handle.barrier()

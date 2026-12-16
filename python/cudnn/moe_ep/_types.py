@@ -452,7 +452,11 @@ class MoeEpNvfp4ForwardWeights:
         MoeEpNvfp4BackwardWeights)`` when ``fused_forward=True``, or
         ``(MoeEpNvfp4ForwardWeights, MoeEpNvfp4BackwardWeights)`` when
         ``fused_forward=False``, whose ``W`` and ``W^T`` packs are bitwise
-        transpose-consistent.
+        transpose-consistent. When ``fused_forward=True``, ``bw.scales_swizzled`` is
+        ``True`` and ``bw.w1_transpose.scale`` / ``bw.w2_transpose.scale`` are stored
+        directly in Blackwell F8_128x4 swizzled layout (not logical block-scale
+        layout, so ``BlockScaledTensor.dequantize()`` should not be called directly
+        on them).
         """
         if (
             not isinstance(w1, torch.Tensor)
@@ -494,11 +498,13 @@ class MoeEpNvfp4ForwardWeights:
         w1 = w1.resolve_neg()
         w2 = w2.resolve_neg()
         if fused_forward:
-            q1 = nvfp4_weight_2d_quantize_forward(w1, enc1, return_transpose=True, swizzle_scales=True, swizzle_transpose_scales=False, gate_up_interleave=True)
+            swz_t = h % 128 == 0 and i % 128 == 0
+            q1 = nvfp4_weight_2d_quantize_forward(w1, enc1, return_transpose=True, swizzle_scales=True, swizzle_transpose_scales=swz_t, gate_up_interleave=True)
             q2 = nvfp4_weight_2d_quantize_forward(
-                w2, enc2, return_transpose=True, swizzle_scales=True, swizzle_transpose_scales=False, gate_up_interleave=False
+                w2, enc2, return_transpose=True, swizzle_scales=True, swizzle_transpose_scales=swz_t, gate_up_interleave=False
             )
         else:
+            swz_t = False
             q1 = nvfp4_weight_2d_quantize_forward(w1, enc1, return_transpose=True, swizzle_scales=False)
             q2 = nvfp4_weight_2d_quantize_forward(w2, enc2, return_transpose=True, swizzle_scales=False)
         w1_n = w1_n_arg if w1_n_arg is not None else q1["encode_scale"]
@@ -508,7 +514,7 @@ class MoeEpNvfp4ForwardWeights:
 
         w1t_t = BlockScaledTensor(q1["transposed_packed_tensor"].view(torch.uint8), q1["transposed_scale_tensor"], MoeFormat.NVFP4, (e, h, 2 * i))
         w2t_t = BlockScaledTensor(q2["transposed_packed_tensor"].view(torch.uint8), q2["transposed_scale_tensor"], MoeFormat.NVFP4, (e, i, h))
-        bw = MoeEpNvfp4BackwardWeights(w1t_t, w2t_t, w1_n, w2_n)
+        bw = MoeEpNvfp4BackwardWeights(w1t_t, w2t_t, w1_n, w2_n, scales_swizzled=swz_t)
         if fused_forward:
             fw_fused = MoeEpNvfp4FusedForwardWeights(
                 q1["packed_tensor"].view(torch.uint8),
@@ -681,14 +687,23 @@ class MoeEpNvfp4FusedForwardWeights:
 
 @dataclass(frozen=True)
 class MoeEpNvfp4BackwardWeights:
-    """Independent reduction-axis packs made from one version of the logical master weights."""
+    """Independent reduction-axis packs made from one version of the logical master weights.
+
+    When ``scales_swizzled=True`` (produced by ``from_master_2d(..., fused_forward=True)``
+    for 128-aligned ``H`` and ``I``), ``w1_transpose.scale`` and ``w2_transpose.scale``
+    hold Blackwell F8_128x4 swizzled bytes for zero-copy dgrad binding rather than logical
+    block-scale layout (so ``BlockScaledTensor.dequantize()`` is not directly applicable).
+    """
 
     w1_transpose: BlockScaledTensor
     w2_transpose: BlockScaledTensor
     w1_norm: float | torch.Tensor
     w2_norm: float | torch.Tensor
+    scales_swizzled: bool = False
 
     def __post_init__(self):
+        if not isinstance(self.scales_swizzled, bool):
+            raise TypeError("scales_swizzled must be a bool")
         if not isinstance(self.w1_transpose, BlockScaledTensor) or not isinstance(self.w2_transpose, BlockScaledTensor):
             raise TypeError("w1_transpose and w2_transpose must be BlockScaledTensor instances")
         if (

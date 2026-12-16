@@ -298,8 +298,6 @@ class Nvfp4Training:
         self._release_capture_stream = finalize(self, release_non_pool_stream, device, self._capture_raw_stream)
         self._release_capture_stream.atexit = False
         self.weight_join = torch.cuda.Event()
-        self.weight_done = torch.cuda.Event(enable_timing=True)
-        self.dx_ready = torch.cuda.Event(enable_timing=True)
         from ._nvfp4_peer import TileExchange
 
         self.exchange = TileExchange(self)
@@ -381,14 +379,19 @@ class Nvfp4Training:
         self.eager_deferred_wgrad_graphs = OrderedDict()
         self._retired_graphs = []
         self._eager_graph_limit = 8
-        self._eager_banks = tuple(self.gemms[TILE, n, kk].fallback_weights.view(torch.float4_e2m1fn_x2).permute(1, 2, 0) for n, kk in ((h, 2 * i), (i, h)))
+        self._eager_direct_evictions = 0
+        self._eager_banks = tuple(
+            (self.gemms[TILE, n, kk].fallback_weights.view(torch.float4_e2m1fn_x2).permute(1, 2, 0), self.gemms[TILE, n, kk].expert_sf)
+            for n, kk in ((h, 2 * i), (i, h))
+        )
         self._recomp_bank = self.recomp_fc1_gemm.fallback_weights.view(torch.float4_e2m1fn_x2).permute(1, 2, 0) if self.recompute_fc1 else None
         self._recomp_sf = self.recomp_fc1_gemm.expert_sf if self.recompute_fc1 else None
         interleave_modes = ((False, True) if self.fused is not None else (False,)) if self.recompute_fc1 else (False,)
         self._capture_stream.wait_stream(torch.cuda.current_stream(device))
-        # Pre-capture non-inline eager graphs during prepare_training(); inline
-        # windowed-WGrad eager graphs are keyed by (dw1, dw2) pointers (LRU-bounded)
-        # and captured before exchange.begin() so eager uses the fast DENSE WGrad path.
+        # Pre-capture fallback non-inline eager graphs during prepare_training();
+        # inline and direct-weight eager graphs are keyed by pointer tuples
+        # (LRU-bounded) and captured before exchange.begin() so eager avoids
+        # per-step weight copies while using the fast DENSE WGrad path.
         for overlap in (False, True):
             for fc1_interleaved in interleave_modes:
                 self._capture_eager_graph(overlap, fc1_interleaved, "none", None, None)
@@ -412,9 +415,21 @@ class Nvfp4Training:
         else:
             self._retired_graphs.append((graph, done_event))
 
-    def _capture_eager_graph(self, overlap: bool, fc1_interleaved: bool, wgrad_mode: str, dw1, dw2):
+    def _capture_eager_graph(
+        self,
+        overlap: bool,
+        fc1_interleaved: bool,
+        wgrad_mode: str,
+        dw1,
+        dw2,
+        *,
+        banks=None,
+        fc1_fwd_bank=None,
+        fc1_fwd_sf=None,
+        weight_key=None,
+    ):
         dw_key = (0, 0) if dw1 is None else (dw1.data_ptr(), dw2.data_ptr())
-        key = (overlap, fc1_interleaved, wgrad_mode, dw_key[0], dw_key[1])
+        key = (overlap, fc1_interleaved, wgrad_mode, dw_key[0], dw_key[1], weight_key)
         entry = self.eager_graphs.get(key)
         if entry is not None:
             self.eager_graphs.move_to_end(key)
@@ -422,16 +437,19 @@ class Nvfp4Training:
         self._reap_retired_graphs()
         graph = torch.cuda.CUDAGraph()
         done_event = torch.cuda.Event()
+        cap_banks = self._eager_banks if banks is None else banks
+        cap_recomp_bank = self._recomp_bank if fc1_fwd_bank is None else fc1_fwd_bank
+        cap_recomp_sf = self._recomp_sf if fc1_fwd_sf is None else fc1_fwd_sf
         # torch.cuda.graph.__enter__ synchronizes the whole device. Explicit
         # thread-local capture preserves setup ordering without blocking unrelated threads.
         with torch.cuda.stream(self._capture_stream):
             graph.capture_begin(capture_error_mode="thread_local")
             try:
                 self._live_windows(
-                    self._eager_banks,
+                    cap_banks,
                     overlap,
-                    fc1_fwd_bank=self._recomp_bank,
-                    fc1_fwd_sf=self._recomp_sf,
+                    fc1_fwd_bank=cap_recomp_bank,
+                    fc1_fwd_sf=cap_recomp_sf,
                     fc1_interleaved=fc1_interleaved,
                     dw1=dw1,
                     dw2=dw2,
@@ -442,10 +460,12 @@ class Nvfp4Training:
                 graph.capture_end()
         entry = (graph, done_event)
         self.eager_graphs[key] = entry
-        if wgrad_mode != "none":
-            inline_keys = [k for k in self.eager_graphs if k[2] != "none"]
-            while len(inline_keys) > self._eager_graph_limit:
-                evict = inline_keys.pop(0)
+        if wgrad_mode != "none" or weight_key is not None:
+            dynamic_keys = [k for k in self.eager_graphs if k[2] != "none" or k[5] is not None]
+            while len(dynamic_keys) > self._eager_graph_limit:
+                evict = dynamic_keys.pop(0)
+                if evict[5] is not None and evict[5] != weight_key:
+                    self._eager_direct_evictions += 1
                 self._retire_graph(self.eager_graphs.pop(evict))
         return entry
 
@@ -872,21 +892,23 @@ class Nvfp4Training:
         if isinstance(forward_weights, MoeEpNvfp4FusedForwardWeights):
             e = self.topology.experts_per_rank
             fc1_g = self.recomp_fc1_gemm
-            if fixed_address:
-                fc1_g.fallback_weights.copy_(forward_weights.fc1_weight.view(torch.uint8))
-                fc1_g.expert_sf.view(torch.uint8).reshape(e, -1).copy_(forward_weights.fc1_weight_sf.view(torch.uint8))
-                bank = fc1_g.fallback_weights.view(torch.float4_e2m1fn_x2).permute(1, 2, 0)
-                return bank, fc1_g.expert_sf, forward_weights.fc31_alpha, True
-            # Zero-copy TRT-native weight consumption under caller graph capture:
-            # fc1_weight is 16-byte aligned (16-row gate/up interleaved) and
-            # fc1_weight_sf is already F8_128x4 swizzled.
-            bank = forward_weights.fc1_weight.view(torch.float4_e2m1fn_x2).permute(1, 2, 0)
-            sf = forward_weights.fc1_weight_sf.view(torch.float8_e4m3fn).view(e, (2 * self.i) // 128, self.h // 64, 32, 4, 4)
-            return bank, sf, forward_weights.fc31_alpha, True
+            w_t = forward_weights.fc1_weight
+            sf_t = forward_weights.fc1_weight_sf
+            if not fixed_address and w_t.is_contiguous() and w_t.data_ptr() % 16 == 0 and sf_t.is_contiguous() and sf_t.data_ptr() % 16 == 0:
+                # Zero-copy TRT-native weight consumption: fc1_weight is 16-byte
+                # aligned (16-row gate/up interleaved) and fc1_weight_sf is already
+                # F8_128x4 swizzled.
+                bank = w_t.view(torch.float4_e2m1fn_x2).permute(1, 2, 0)
+                sf = sf_t.view(torch.float8_e4m3fn).view(fc1_g.expert_sf.shape)
+                return bank, sf, forward_weights.fc31_alpha, True
+            fc1_g.fallback_weights.copy_(w_t.view(torch.uint8))
+            fc1_g.expert_sf.view(torch.uint8).reshape(e, -1).copy_(sf_t.view(torch.uint8))
+            bank = fc1_g.fallback_weights.view(torch.float4_e2m1fn_x2).permute(1, 2, 0)
+            return bank, fc1_g.expert_sf, forward_weights.fc31_alpha, True
         if isinstance(forward_weights, MoeEpNvfp4ForwardWeights):
             fc1_g = self.recomp_fc1_gemm
-            bank = fc1_g.bind_dgrad(forward_weights.fc1, fixed_address=fixed_address)
-            return bank, fc1_g.expert_sf, forward_weights.fc31_alpha, False
+            bank, sf = fc1_g.bind_dgrad(forward_weights.fc1, fixed_address=fixed_address)
+            return bank, sf, forward_weights.fc31_alpha, False
         raise TypeError("recompute_fc1=True requires forward_weights (MoeEpNvfp4ForwardWeights or MoeEpNvfp4FusedForwardWeights)")
 
     @torch.no_grad()
@@ -962,27 +984,123 @@ class Nvfp4Training:
         main = torch.cuda.current_stream()
         worker = self.weight_stream if overlap else main
         exchange = self.exchange
-        bank2 = self.gemms[TILE, self.i, self.h].bind_dgrad(weights.w2_transpose, fixed_address=not capturing)
-        bank1 = self.gemms[TILE, self.h, 2 * self.i].bind_dgrad(weights.w1_transpose, fixed_address=not capturing)
+        # In eager mode, bind caller weight addresses zero-copy (keying the LRU eager
+        # graph cache on weight pointers) unless repeated evictions indicate a caller
+        # allocating fresh weight buffers every step, or sync-debug mode forbids a new
+        # capture on a cache miss (in which case use the pre-captured fallback graph).
+        wgrad_mode = "none" if (not self.windowed_wgrad or dw1 is None) else ("accum" if accumulate_wgrad else "overwrite")
+        use_fixed_weights = (not capturing) and (self._eager_direct_evictions >= 4)
+        if (not capturing) and (not use_fixed_weights) and torch.cuda.get_sync_debug_mode() != 0:
+            # Avoid triggering a new graph capture under strict zero-sync debug mode
+            # when caller passes freshly allocated weight pointers not yet in the cache.
+            dw_key = (0, 0) if (wgrad_mode == "none" or dw1 is None) else (dw1.data_ptr(), dw2.data_ptr())
+            if self.recompute_fc1 and isinstance(forward_weights, MoeEpNvfp4FusedForwardWeights):
+                f_inter = True
+                w_t = forward_weights.fc1_weight
+                sf_t = forward_weights.fc1_weight_sf
+                if w_t.is_contiguous() and w_t.data_ptr() % 16 == 0 and sf_t.is_contiguous() and sf_t.data_ptr() % 16 == 0:
+                    fc1_ptrs = (w_t.data_ptr(), sf_t.data_ptr())
+                else:
+                    fc1_ptrs = (self.recomp_fc1_gemm.fallback_weights.data_ptr(), self.recomp_fc1_gemm.expert_sf.data_ptr())
+            else:
+                f_inter = False
+                if not self.recompute_fc1:
+                    fc1_ptrs = (0, 0)
+                else:
+                    fc1_d = forward_weights.fc1.data
+                    fc1_d_ptr = fc1_d.data_ptr() if (fc1_d.is_contiguous() and fc1_d.data_ptr() % 16 == 0) else self.recomp_fc1_gemm.fallback_weights.data_ptr()
+                    fc1_ptrs = (fc1_d_ptr, self.recomp_fc1_gemm.expert_sf.data_ptr())
+            g1 = self.gemms[TILE, self.h, 2 * self.i]
+            g2 = self.gemms[TILE, self.i, self.h]
+            w1_d, w1_s = weights.w1_transpose.data, weights.w1_transpose.scale
+            w2_d, w2_s = weights.w2_transpose.data, weights.w2_transpose.scale
+            w1_d_ptr = w1_d.data_ptr() if (w1_d.is_contiguous() and w1_d.data_ptr() % 16 == 0) else g1.fallback_weights.data_ptr()
+            w2_d_ptr = w2_d.data_ptr() if (w2_d.is_contiguous() and w2_d.data_ptr() % 16 == 0) else g2.fallback_weights.data_ptr()
+            w1_sf_ptr = (
+                w1_s.data_ptr()
+                if (weights.scales_swizzled and g1.expert_sf_pad is None and w1_s.is_contiguous() and w1_s.data_ptr() % 16 == 0)
+                else g1.expert_sf.data_ptr()
+            )
+            w2_sf_ptr = (
+                w2_s.data_ptr()
+                if (weights.scales_swizzled and g2.expert_sf_pad is None and w2_s.is_contiguous() and w2_s.data_ptr() % 16 == 0)
+                else g2.expert_sf.data_ptr()
+            )
+            probe_wkey = (w1_d_ptr, w1_sf_ptr, w2_d_ptr, w2_sf_ptr, fc1_ptrs[0], fc1_ptrs[1])
+            fallback_wkey = (
+                g1.fallback_weights.data_ptr(),
+                g1.expert_sf.data_ptr(),
+                g2.fallback_weights.data_ptr(),
+                g2.expert_sf.data_ptr(),
+                0 if not self.recompute_fc1 else self.recomp_fc1_gemm.fallback_weights.data_ptr(),
+                0 if not self.recompute_fc1 else self.recomp_fc1_gemm.expert_sf.data_ptr(),
+            )
+            eff_probe = None if probe_wkey == fallback_wkey else probe_wkey
+            if (overlap, f_inter, wgrad_mode, dw_key[0], dw_key[1], eff_probe) not in self.eager_graphs and (
+                overlap,
+                f_inter,
+                wgrad_mode,
+                dw_key[0],
+                dw_key[1],
+                None,
+            ) in self.eager_graphs:
+                use_fixed_weights = True
+        bank2 = self.gemms[TILE, self.i, self.h].bind_dgrad(weights.w2_transpose, fixed_address=use_fixed_weights, scales_swizzled=weights.scales_swizzled)
+        bank1 = self.gemms[TILE, self.h, 2 * self.i].bind_dgrad(weights.w1_transpose, fixed_address=use_fixed_weights, scales_swizzled=weights.scales_swizzled)
         banks = bank1, bank2
         fc1_fwd_bank = None
         fc1_fwd_sf = None
         fc1_interleaved = False
         if self.recompute_fc1:
-            fc1_fwd_bank, fc1_fwd_sf, fc31_alpha, fc1_interleaved = self._bind_recomp_fc1(forward_weights, fixed_address=not capturing)
+            fc1_fwd_bank, fc1_fwd_sf, fc31_alpha, fc1_interleaved = self._bind_recomp_fc1(forward_weights, fixed_address=use_fixed_weights)
             self.recomp_alpha.copy_(fc31_alpha)
             self.recomp_fc1_norm.copy_(record.activation_norms[:, 1])
             self.recomp_x_ptrs[0].fill_(record.fc1_a.data_ptr())
             self.recomp_x_ptrs[1].fill_(record.fc1_sfa.data_ptr())
         # Prepare/lookup eager graphs BEFORE exchange.begin() so any first-time
-        # thread-local capture for a new (dw1, dw2) pointer completes prior to EP8 peer barriers.
+        # thread-local capture for a new pointer tuple completes prior to EP8 peer barriers.
         eager_main_entry = None
         eager_wgrad_entry = None
         if not capturing:
-            wgrad_mode = "none" if (not self.windowed_wgrad or dw1 is None) else ("accum" if accumulate_wgrad else "overwrite")
-            eager_main_entry = self._capture_eager_graph(
-                overlap, fc1_interleaved, wgrad_mode, dw1 if wgrad_mode != "none" else None, dw2 if wgrad_mode != "none" else None
-            )
+            if use_fixed_weights:
+                eager_main_entry = self._capture_eager_graph(
+                    overlap, fc1_interleaved, wgrad_mode, dw1 if wgrad_mode != "none" else None, dw2 if wgrad_mode != "none" else None
+                )
+            else:
+                g1 = self.gemms[TILE, self.h, 2 * self.i]
+                g2 = self.gemms[TILE, self.i, self.h]
+                weight_key = (
+                    bank1[0].data_ptr(),
+                    bank1[1].data_ptr(),
+                    bank2[0].data_ptr(),
+                    bank2[1].data_ptr(),
+                    0 if fc1_fwd_bank is None else fc1_fwd_bank.data_ptr(),
+                    0 if fc1_fwd_sf is None else fc1_fwd_sf.data_ptr(),
+                )
+                fallback_wkey = (
+                    g1.fallback_weights.data_ptr(),
+                    g1.expert_sf.data_ptr(),
+                    g2.fallback_weights.data_ptr(),
+                    g2.expert_sf.data_ptr(),
+                    0 if not self.recompute_fc1 else self.recomp_fc1_gemm.fallback_weights.data_ptr(),
+                    0 if not self.recompute_fc1 else self.recomp_fc1_gemm.expert_sf.data_ptr(),
+                )
+                if weight_key == fallback_wkey:
+                    eager_main_entry = self._capture_eager_graph(
+                        overlap, fc1_interleaved, wgrad_mode, dw1 if wgrad_mode != "none" else None, dw2 if wgrad_mode != "none" else None
+                    )
+                else:
+                    eager_main_entry = self._capture_eager_graph(
+                        overlap,
+                        fc1_interleaved,
+                        wgrad_mode,
+                        dw1 if wgrad_mode != "none" else None,
+                        dw2 if wgrad_mode != "none" else None,
+                        banks=banks,
+                        fc1_fwd_bank=fc1_fwd_bank,
+                        fc1_fwd_sf=fc1_fwd_sf,
+                        weight_key=weight_key,
+                    )
             if self.windowed_wgrad and dw1 is not None:
                 eager_wgrad_entry = self._capture_eager_wgrad_graph(wgrad_mode, dw1, dw2)
         exchange.begin(dy, prob, overlap)
@@ -1098,11 +1216,9 @@ class Nvfp4Training:
                         accumulate=accumulate_wgrad,
                         skip_a_bind=self.fused_grouped_out,
                     )
-                self.weight_done.record(worker)
                 self.weight_join.record(worker)
         exchange.finish(out, count)
         grad_x, grad_p = out.grad_activation[:count], out.dprob[:count]
-        self.dx_ready.record(main)
         if dw1 is not None:
             main.wait_event(self.weight_join)
         elif not self.windowed_wgrad:

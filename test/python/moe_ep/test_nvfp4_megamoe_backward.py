@@ -1599,3 +1599,68 @@ def test_nvfp4_megamoe_per_window_wgrad_sr_rht_parity():
         assert torch.equal(dp_inline, dp_split)
         torch.testing.assert_close(dw1_inline, dw1_split, rtol=1e-5, atol=1e-5)
         torch.testing.assert_close(dw2_inline, dw2_split, rtol=1e-5, atol=1e-5)
+
+
+def test_nvfp4_megamoe_preswizzled_scales_and_direct_weight_eager_cache():
+    """Verify pre-swizzled backward scales match unswizzled bitwise, reject unaligned shapes, and reuse/fallback eager weight cache."""
+    _require_sm100()
+    torch.manual_seed(91)
+    t, e, h, i, k = 32, 4, 256, 256, 2
+    dev = torch.device("cuda")
+    x = torch.randn((t, h), device=dev, dtype=torch.bfloat16) * 0.5
+    dy = torch.randn((t, h), device=dev, dtype=torch.bfloat16) * 0.5
+    w1 = torch.randn((e, 2 * i, h), device=dev, dtype=torch.bfloat16) * 0.1
+    w2 = torch.randn((e, h, i), device=dev, dtype=torch.bfloat16) * 0.1
+    topk_idx = torch.stack([torch.randperm(e, device=dev)[:k] for _ in range(t)]).to(torch.int32).contiguous()
+    topk_weights = torch.softmax(torch.randn((t, k), device=dev, dtype=torch.float32), dim=-1).contiguous()
+
+    fw_swz, bw_swz = MoeEpNvfp4ForwardWeights.from_master_2d(w1, w2, fused_forward=True)
+    _, bw_lin = MoeEpNvfp4ForwardWeights.from_master_2d(w1, w2, fused_forward=False)
+    assert bw_swz.scales_swizzled is True
+    assert bw_lin.scales_swizzled is False
+
+    cfg = _make_cfg(t=t, e=e, h=h, i=i, k=k, fused_fwd=True, sr=False, rht_wgrad=False, recompute_fc1=True)
+    with MoeEp(cfg) as op:
+        reqs = op.prepare_training(device="cuda")
+        rec = _alloc_bundle(reqs, MoeEpTrainingForwardOutputs, dev)
+        bout = _alloc_bundle(reqs, MoeEpTrainingBackwardOutputs, dev)
+        op.training_forward(x, topk_idx, topk_weights, weights=fw_swz, out=rec)
+
+        dw1_swz = torch.empty((e, 2 * i, h), dtype=torch.float32, device=dev)
+        dw2_swz = torch.empty((e, h, i), dtype=torch.float32, device=dev)
+        dx_swz, dp_swz, _ = op.training_backward(
+            dy, topk_idx, topk_weights, weights=bw_swz, forward_record=rec, out=bout, dw1=dw1_swz, dw2=dw2_swz, forward_weights=fw_swz
+        )
+
+        dw1_lin = torch.empty_like(dw1_swz)
+        dw2_lin = torch.empty_like(dw2_swz)
+        dx_lin, dp_lin, _ = op.training_backward(
+            dy, topk_idx, topk_weights, weights=bw_lin, forward_record=rec, out=bout, dw1=dw1_lin, dw2=dw2_lin, forward_weights=fw_swz
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(dx_swz, dx_lin)
+        assert torch.equal(dp_swz, dp_lin)
+        assert torch.equal(dw1_swz, dw1_lin)
+        assert torch.equal(dw2_swz, dw2_lin)
+
+        # Repeated calls with distinct live weight pointers trigger fallback after >=4 direct-weight evictions without thrashing.
+        state = op._training_state
+        live_weights = [MoeEpNvfp4ForwardWeights.from_master_2d(w1, w2, fused_forward=True) for _ in range(13)]
+        for fw_i, bw_i in live_weights:
+            dx_i, dp_i, _ = op.training_backward(
+                dy, topk_idx, topk_weights, weights=bw_i, forward_record=rec, out=bout, dw1=dw1_swz, dw2=dw2_swz, forward_weights=fw_i
+            )
+        torch.cuda.synchronize()
+        assert state._eager_direct_evictions >= 4
+        assert torch.equal(dx_i, dx_lin)
+        assert torch.equal(dp_i, dp_lin)
+
+        # Unpadded shapes must reject scales_swizzled=True rather than double-swizzling.
+        g_unpad = state.gemms[256, h, 2 * i]
+        orig_pad = g_unpad.expert_sf_pad
+        g_unpad.expert_sf_pad = torch.empty((1,), device=dev, dtype=torch.uint8)
+        try:
+            with pytest.raises(ValueError, match="scales_swizzled=True"):
+                g_unpad.bind_dgrad(bw_swz.w1_transpose, scales_swizzled=True)
+        finally:
+            g_unpad.expert_sf_pad = orig_pad
