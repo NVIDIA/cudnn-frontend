@@ -828,8 +828,9 @@ for replay, batch-invariance, and stress-test results.
   `ProjectionGeometry(16384, 5120)` and `ProjectionGeometry(14336, 5120)` are
   verified on cc 10.0 (148 SMs), cc 10.3 (a GB300, 152 SMs) and cc 10.7 (a
   VR200-class part, 212 SMs). `ProjectionGeometry(5120, 6144)` is verified on
-  cc 10.0 only: the entry admits it on cc 10.3 and cc 10.7, where it has not
-  been run. Goldens are committed for one cc 10.0 runtime (all seven classes),
+  cc 10.0 only: the entry admits it on cc 10.3 and cc 10.7, where its replay
+  and batch-invariance cells have not been run. Goldens are committed for one
+  cc 10.0 runtime (all seven classes),
   for two cc 10.3 runtimes (the first three classes on one, the classes of
   `ProjectionGeometry(16384, 5120)` and `ProjectionGeometry(14336, 5120)` on
   the other) and for one cc 10.7 runtime (those two classes); where a runtime

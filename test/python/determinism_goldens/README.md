@@ -6913,7 +6913,7 @@ GPU coverage.  The first three classes: cc 10.3 (replay, batch invariance, golde
 set of these three classes is committed for a cc 10.7 runtime, so their golden comparison is not covered there) and, since 2026-11-13, cc 10.0 (replay, batch
 invariance, goldens).  The four classes added on 2026-11-13: cc 10.0 (replay, batch invariance, goldens) and, for the two
 classes of `ProjectionGeometry(16384, 5120)` and `ProjectionGeometry(14336, 5120)`, since 2026-12-15 cc 10.3 and cc 10.7 (replay,
-batch invariance, goldens).  The two classes of `ProjectionGeometry(5120, 6144)` were run on neither cc 10.3 nor
+batch invariance, goldens).  The cells of the two classes of `ProjectionGeometry(5120, 6144)` were run on neither cc 10.3 nor
 cc 10.7: there the entry admits them and the status page reads Unverified.  Until 2026-11-13 cc 10.0 had not been run and
 the status page read "SM100: Unverified".  Every run of the 2026-11-11 records is one in-process pytest run per command (`-n 0`, or an
 environment without pytest-xdist), one visible device, with `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1`,
