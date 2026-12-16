@@ -514,6 +514,9 @@ class Session:
         # ... and at the rows of a verify step, for the body of the first pass behind one; None: the one plan serves every pass
         self.draft_first_plan: Optional[blocks.Plan] = None
         self.draft_tap = None  # tie_out's hook for the block calls of the drafter's passes, as ``tap`` is for a step's
+        #: the blocks of the drafter's plan that a pass of this session called behind its load -- in its requests and in what
+        #: replays them, not in the warm-up step of the load: what a run may say ran, where the plan says what was selected
+        self.draft_called: set = set()
         self._draft_rows = int(sequences)  # the rows of the draft call that is running
         self.draft_weights = None
         self.device = torch.device(device)
@@ -1065,6 +1068,7 @@ class Session:
                 self._calls = 0
                 self._speculative_step(None, 0)
         self._report.calls_per_step = self._calls
+        self.draft_called.clear()  # the warm-up step called every block of the drafter's passes; no request has
         self.reset(fresh=True)
         if self.capture:  # the plan's data decides; the state the first request runs on is recorded here, as a stage of its own
             self.python_reason = self.recordable()
@@ -1395,6 +1399,7 @@ class Session:
         was resolved, and made its first launches, at them.  Handed to ``draft_tap`` where the checks of a run set one --
         a tap of the drafter's own plans, never the step's ``tap``, which is built on the model's."""
         self._calls += 1
+        self.draft_called.add(name)
         if isinstance(operands[0], torch.Tensor):
             self._draft_rows = int(operands[0].shape[0])
         first = self.draft_first_plan is not None and self._draft_rows == self.sequences * self.tokens

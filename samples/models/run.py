@@ -804,10 +804,15 @@ DRAFTER_ON_CHAINS = "the drafter runs on reference blocks"
 NO_KERNEL_ROW = "the drafter's table names no kernel for them in this run"
 
 
-def _drafter_line(session, judged=()) -> str:
+def _drafter_line(session, judged=(), called=()) -> str:
     """The line a run with draft tokens ends its report with, every block of a draft pass counted once: the blocks a
     provider's kernel served, the blocks on reference chains, and what is a call of PyTorch's own (the embedding lookup);
     or, where the plan put every block on its chain, that nothing of the drafter was compared.
+
+    ``called``: the blocks of the drafter's plan that a pass of the run called (``Session.draft_called``).  "Ran" is said
+    of those alone -- it is read from the calls, never from the plan.  A request that ends at its first new token runs
+    the head of no pass, and behind a prompt of one token no pass at all: the blocks no pass called are named as that,
+    and where none was called the line says what the plan selected and that none of it ran.
 
     ``judged``: the blocks of the drafter's plan a call of which the run's checks held against the reference, on their
     line of the drafter's passes (``Checks.drafter_judged``).  "Judged" is said of those alone -- it is read from the
@@ -817,15 +822,30 @@ def _drafter_line(session, judged=()) -> str:
     drafter's table that serve this run name no kernel for it (``NO_KERNEL_ROW``), or the table has a kernel row for it
     and the run selected the chain with ``--provider``."""
     plan, table = session.draft_plan, session.drafter.provider_table
-    on = [(label, name) for label, name, _, row, block in plan.parts() if not row.fallback and block.provider != "PyTorch"]
+    parts = plan.parts()
+    ran = [part for part in parts if part[1] in called]
+    idle = [label for label, name, _, _, _ in parts if name not in called]
+    of = ran or parts  # what the line counts: the blocks a pass called, or -- where no pass ran -- the blocks of the plan
+    on = [(label, name) for label, name, _, row, block in of if not row.fallback and block.provider != "PyTorch"]
     served = [label for label, _ in on]
-    chains = [label for label, _, _, row, _ in plan.parts() if row.fallback]
-    chosen = [label for label, name, _, row, _ in plan.parts() if row.fallback and name in plan.overridden and any(not other.fallback for other in table[name])]
+    chains = [label for label, _, _, row, _ in of if row.fallback]
+    chosen = [label for label, name, _, row, _ in of if row.fallback and name in plan.overridden and any(not other.fallback for other in table[name])]
     unrowed = NO_KERNEL_ROW if not chosen else NO_KERNEL_ROW.replace("for them", "for the others")
+    own = [label for label, _, _, row, _ in of if not row.fallback and label not in served]
+    if not ran:  # the request ended before any pass: what the plan selected, and no word that says it ran
+        why = f"{', '.join(chosen)} selected there with --provider" if chosen else ""
+        why += ("; " if why else "") + unrowed if len(chosen) < len(chains) else ""
+        kernels = f"provider kernels for {len(served)} of its {len(parts)} blocks ({', '.join(served)})" if served else "no provider kernel"
+        return (
+            f"the drafter made no pass in this run and none of its blocks was called: its plan selected {kernels}, "
+            f"reference chains for {len(chains)} ({why}) and PyTorch's own call for {len(own)} ({', '.join(own)})"
+        )
+    # a run that ended before a whole pass -- the passes over a prompt have no head -- called some blocks of the plan and not the others
+    uncalled = f"; no pass of this run called the other {len(idle)} block{'s' if len(idle) > 1 else ''} of its plan ({', '.join(idle)})" if idle else ""
     if not served:
         why = f"this run selected the reference block of {', '.join(chosen)} with --provider" if chosen else ""
         why += ("; " if why else "") + unrowed if len(chosen) < len(chains) else ""
-        return f"the drafter ran on reference blocks: none of its blocks was compared with a provider ({why})"
+        return f"the drafter ran on reference blocks: none of its blocks was compared with a provider ({why}){uncalled}"
     why = f"{', '.join(chosen)} selected there with --provider" if chosen else ""
     why += ("; " if why else "") + unrowed if len(chosen) < len(chains) else ""
     compared, missed = [label for label, name in on if name in judged], [label for label, name in on if name not in judged]
@@ -834,10 +854,9 @@ def _drafter_line(session, judged=()) -> str:
         held = "no call of them was judged against the reference by the checks above"
     elif missed:
         held = f"{', '.join(compared)} {held}, no call of {', '.join(missed)} judged there"
-    own = [label for label, _, _, row, _ in plan.parts() if not row.fallback and label not in served]
     return (
-        f"the drafter ran {len(served)} of its {len(plan.parts())} blocks on provider kernels ({', '.join(served)}: {held}), "
-        f"{len(chains)} on reference chains ({why}) and {len(own)} on PyTorch's own call ({', '.join(own)})"
+        f"the drafter ran {len(served)} of its {len(parts)} blocks on provider kernels ({', '.join(served)}: {held}), "
+        f"{len(chains)} on reference chains ({why}) and {len(own)} on PyTorch's own call ({', '.join(own)}){uncalled}"
     )
 
 
@@ -1084,7 +1103,7 @@ def _draft_run(args) -> int:
             _say(f"{DRAFT_TAG} token ids and kept counts of {len(dumped)} prompt(s) written to {os.path.basename(args.dump_tokens)}")
     weights = "checkpoint weights, greedy decoding" if real else "seeded weights: the output is not language"
     _say(f"{DRAFT_TAG} {weights}; ids hash {digest.hexdigest()[:12]}")
-    _say(f"{DRAFT_TAG} {_drafter_line(session, compared or ())}")
+    _say(f"{DRAFT_TAG} {_drafter_line(session, compared or (), tuple(session.draft_called))}")
     verdict = _verdict(args.stack, passed, judged, unobserved)
     if unwritten:  # the run is done and its verdict stands, but what was asked for is not there
         _say(f"{DRAFT_TAG} ERROR {'; '.join(unwritten)} (the run itself: {verdict})")

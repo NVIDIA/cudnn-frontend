@@ -2148,7 +2148,13 @@ itself put on its chain with `--provider draft.<block>=<key>` where the table ha
 there; a block whose kernel row does not serve the run -- the multiply where the first pass of a step has more than 32
 rows -- is a chain of this run like the others. "Judged" is read from the run's checks, not from the plan: it is
 said of the blocks a call of which they judged, and a block on a kernel row of which they judged no call fails the run
-by a line of its own (`blocks  the drafter's passes: no call of ... was judged`).
+by a line of its own (`blocks  the drafter's passes: no call of ... was judged`). "Ran" is read from the calls the
+run's passes made, not from the plan either. A request that ends at its first new token runs the head of no pass, and
+the line then ends "; no pass of this run called the other 3 blocks of its plan (draft.head.quantize, draft.head,
+draft.token_choice)"; behind a prompt of one token such a request makes no pass at all, and the line is "the drafter
+made no pass in this run and none of its blocks was called: its plan selected provider kernels for 8 of its 13 blocks
+(...), reference chains for 4 (...) and PyTorch's own call for 1 (draft.embedding)". The warm-up step of the load is
+no request's and is not counted.
 
 On a checkpoint `position`, `prompt`, `recorded`, `rejected rows`, `drafter cache`, `draft proposals`, replay, the
 blocks and the kernel check are gated as on the seeded model; `tokens` is reported, with the first kept token that

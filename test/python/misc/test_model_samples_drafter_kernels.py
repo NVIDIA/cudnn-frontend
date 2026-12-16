@@ -613,15 +613,53 @@ def test_a_run_says_which_blocks_of_its_drafter_a_provider_served(monkeypatch):
     assert sample.DRAFTER_BY_TABLE == "the drafter runs on the rows of its own table" and sample.DRAFTER_ON_CHAINS == "the drafter runs on reference blocks"
 
     calls = []
-    _, session, _, _ = _session(monkeypatch, calls)
-    assert sample._drafter_line(session, ("draft.activation_quantize",)) == (
+    _, session, prompts, stream = _session(monkeypatch, calls)
+    judged, unrowed = ("draft.activation_quantize",), "the drafter's table names no kernel for them in this run"
+    every = (
         "the drafter ran 1 of its 13 blocks on provider kernels (draft.activation_quantize: judged against the reference on the line of the "
-        "drafter's passes), 11 on reference chains (the drafter's table names no kernel for them in this run) and 1 on PyTorch's own call "
-        "(draft.embedding)"
+        f"drafter's passes), 11 on reference chains ({unrowed}) and 1 on PyTorch's own call (draft.embedding)"
     )
+    assert sample._drafter_line(session, judged, tuple(session.draft_plan)) == every
+
+    # "ran" follows the calls a pass of the run made (``Session.draft_called``), not the plan.  The load's warm-up step called every
+    # block and is no request's; a request that ends at its first new token behind a prompt of one token makes no pass ...
+    def said(judged=judged):
+        return sample._drafter_line(session, judged, tuple(session.draft_called))
+
+    assert session.draft_called == set() and len(session.draft_plan) == 13
+    session.read(session.prefill([prompts[0][:1]]))
+    assert session.draft_called == set() and session.record.count == 0
+    nothing = (
+        "the drafter made no pass in this run and none of its blocks was called: its plan selected provider kernels for 1 of its 13 blocks "
+        f"(draft.activation_quantize), reference chains for 11 ({unrowed}) and PyTorch's own call for 1 (draft.embedding)"
+    )
+    assert (
+        said(()) == nothing == sample._drafter_line(session, judged) and "ran" not in nothing
+    ), "a caller that hands no called block over is told that none ran"
+    # ... behind a longer prompt it makes the passes over the prompt, which have no head: the three blocks of the head are named as not called ...
+    session.reset(fresh=True)
+    session.read(session.prefill(prompts))
+    head = ("draft.head.quantize", "draft.head", "draft.token_choice")
+    assert session.draft_called == set(session.draft_plan) - set(head) and session.record.count == 0
+    assert said() == (
+        "the drafter ran 1 of its 13 blocks on provider kernels (draft.activation_quantize: judged against the reference on the line of the "
+        f"drafter's passes), 8 on reference chains ({unrowed}) and 1 on PyTorch's own call (draft.embedding); no pass of this run called the other 3 "
+        "blocks of its plan (draft.head.quantize, draft.head, draft.token_choice)"
+    )
+    # ... and a run with a step behind its prompt called every block: the sentence of a run, as it was
+    session.reset(fresh=True)
+    _loop(session, prompts, stream)
+    assert session.draft_called == set(session.draft_plan) and said() == every
+
     _, chains, _, _ = _session(monkeypatch, calls, entries=())
-    assert sample._drafter_line(chains) == (
-        "the drafter ran on reference blocks: none of its blocks was compared with a provider " "(the drafter's table names no kernel for them in this run)"
+    on_chains = f"the drafter ran on reference blocks: none of its blocks was compared with a provider ({unrowed})"
+    assert sample._drafter_line(chains, called=tuple(chains.draft_plan)) == on_chains
+    assert sample._drafter_line(chains, called=tuple(name for name in chains.draft_plan if name not in head)) == (
+        on_chains + "; no pass of this run called the other 3 blocks of its plan (draft.head.quantize, draft.head, draft.token_choice)"
+    )
+    assert chains.draft_called == set() and sample._drafter_line(chains) == (
+        "the drafter made no pass in this run and none of its blocks was called: its plan selected no provider kernel, reference chains for 12 "
+        f"({unrowed}) and PyTorch's own call for 1 (draft.embedding)"
     )
 
 
@@ -1553,12 +1591,13 @@ def test_the_last_line_of_a_run_says_what_served_the_drafter_and_what_the_run_se
     text = TextIO.synthetic(model.geometry.vocab)
     _on_stated_facts(monkeypatch)
 
-    def line(stack="native", draft_tokens=3, judged=None, **overrides):
+    def line(stack="native", draft_tokens=3, judged=None, called=None, **overrides):
         named = {name.replace("__", "."): key for name, key in overrides.items()}
         session = Session(model, text, draft_tokens=draft_tokens, drafter=drafter, stack=stack, device="cpu", overrides=named)
         session.resolve()
         on = tuple(name for name, block in session.draft_plan.items() if block.provider == "cuDNN FE")
-        return program._drafter_line(session, on if judged is None else judged)
+        # a run that made a step behind its prompt called every block of the plan; ``called`` states another run's calls
+        return program._drafter_line(session, on if judged is None else judged, tuple(session.draft_plan) if called is None else called)
 
     scaled = ", ".join(ON_KERNELS)
     every = "draft.pre_fc_norm, draft.projection, draft.norm_quantize, draft.attention.prepare, draft.gate_quantize, draft.activation_quantize, "
@@ -1605,4 +1644,22 @@ def test_the_last_line_of_a_run_says_what_served_the_drafter_and_what_the_run_se
     seven = tuple(name for name in every.split(", ") if name != "draft.gate_quantize")
     assert line(judged=seven) == on + f"{', '.join(seven)} {judged}, no call of draft.gate_quantize judged there)" + rest
     assert line(judged=()) == on + "no call of them was judged against the reference by the checks above)" + rest
-    assert program._drafter_line.__defaults__ == ((),), "a caller that hands no judged block over is told that none was judged"
+    assert program._drafter_line.__defaults__ == ((), ()), "a caller that hands no judged and no called block over is told that none was"
+    # "ran" follows the calls of the run: where no pass ran the line says what the plan SELECTED, with the reason of every chain, and
+    # that none of it was called; the blocks no pass called behind a prompt alone -- the head's -- are named as not called
+    selected = "the drafter made no pass in this run and none of its blocks was called: its plan selected "
+    assert line(called=()) == selected + f"provider kernels for 8 of its 13 blocks ({every}), reference chains for 4 ({unrowed})" + own.replace(
+        " and 1 on PyTorch's own call ", " and PyTorch's own call for 1 "
+    )
+    assert line("fe-cublas", called=()) == selected + f"no provider kernel, reference chains for 12 ({unrowed}) and PyTorch's own call for 1 (draft.embedding)"
+    assert line(called=(), draft__projection="torch_ref.linear").startswith(selected + "provider kernels for 7 of its 13 blocks (draft.pre_fc_norm, ")
+    assert f", reference chains for 5 (draft.projection selected there with --provider; {others}) and " in line(called=(), draft__projection="torch_ref.linear")
+    body = tuple(name for name in every.split(", ") + ["draft.embedding", "draft.attention.core", "draft.silu_mul"] if name != "draft.head.quantize")
+    seven = ", ".join(name for name in every.split(", ") if name != "draft.head.quantize")
+    assert line(called=body, judged=body) == (
+        f"the drafter ran 7 of its 13 blocks on provider kernels ({seven}: {judged}), 2 on reference chains ({unrowed})" + own + "; no pass of this run "
+        "called the other 3 blocks of its plan (draft.head.quantize, draft.head, draft.token_choice)"
+    )
+    assert line(called=tuple(name for name in every.split(", ") + ["draft.embedding", "draft.attention.core", "draft.silu_mul", "draft.head"])).endswith(
+        own + "; no pass of this run called the other 1 block of its plan (draft.token_choice)"
+    )
