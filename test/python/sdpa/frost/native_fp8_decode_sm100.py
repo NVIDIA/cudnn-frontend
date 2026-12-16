@@ -330,7 +330,8 @@ def test_d64_swap_ab_public_choice(swap_ab, monkeypatch):
         return_case=True,
         override=True,
     )
-    # Four tokens of G8: an explicit request runs two sixteen-column units; the automatic cc 10.0 route one 32-column unit.
+    # Four tokens of G8: an explicit request pins TILE_M 16, so four one-token units of eight live columns; the automatic cc 10.0
+    # route runs one 32-column unit (two sixteen-column groups).
     tile = 16 if swap_ab == 1 else (_d64_auto_tile(4, 8) or (128,))[0] if swap_ab is None else 128
     expected = "d128_fp8_multi_q/kernel.py" if tile == 128 else "d128_fp8_swap_ab/kernel.py"
     assert loaded[-1].__file__.endswith("sm100/" + expected)

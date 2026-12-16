@@ -1198,8 +1198,11 @@ class SdpaFwdDsl(APIBase):
 
         ``swap_ab`` (APPENDED): explicit per-tensor FP8 implementation for
         SM100 D64 paged or SM100/SM103/SM107 D128 dense decode. 0 = existing
-        prefill, 1 = swap-AB decode with eight live query columns per token
-        unit. Dense D128 requires CGA1 and one unit. None preserves the existing
+        prefill, 1 = swap-AB decode. A token unit has eight live query columns,
+        except paged D64 on cc 10.0 with a group dividing eight: one sixteen-column
+        group, all live, for 9-16 packed rows, and two (a 32-column MMA tile) for
+        17-32 rows unless TILE_M is 16 (``contract.d64_columns``). Dense D128
+        requires CGA1 and one unit. None preserves the existing
         selection. Unsupported requests fail at support checking; the graph
         exposes this performance choice as the existing SWAP_AB knob.
 

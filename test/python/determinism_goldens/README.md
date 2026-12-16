@@ -606,6 +606,28 @@ stride orders other than BSHD-physical storage; an additive (non-boolean)
 KV-mask vector; the one-CTA D192/V128 plan with a bias; cross-runtime byte
 identity. There is no dBias.
 
+### SM100 paged D64 FP8 swap-AB with 16 and 32 MMA columns (2026-12-15 PT)
+
+On cc 10.0, paged per-tensor FP8 D64 decode with 9 to 32 packed rows (G dividing eight) runs one sixteen-column group, all
+live, or two groups in a 32-column MMA tile. The existing goldens `q3-g8-d64` (now the 32-column tile) and `q4-g4-d64` (now
+sixteen live columns) were compared against their committed records in `dbadc732d36612a5`. Their recording runtime (driver API
+13020) no longer exists. The same device now reports 13050, so both IDs were recorded there with develop and with the change
+and compared field by field.
+
+| GPU | Runtime | Result |
+|---|---|---|
+| NVIDIA Graphics Device (cc 10.0, 148 SMs, driver API 13050) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTeDSL 4.8.0, TVM-FFI 0.1.14.post1 | Both IDs: input, O, Stats and Amax hashes identical across the committed record, develop and the change; both record runs pass the FP64 reference. Wide-tile checks: 9 passed |
+
+- **Checked:** `test_wide_d64_swap_ab_replay_batch` (three cases), the D64 Q3 warm refill (592 CTAs, five-slot ring, 256 warm +
+  256 poisoned launches, 0 wrong) and the D128 and dense swap-AB warm-refill controls.
+- **Not run:** the recording runtime itself (driver API 13020); cc 10.3 keeps eight columns. No golden record changed.
+
+```bash
+cd test/python
+CUDNN_DETERMINISM_RECORD=<dir> pytest -m "L0 or L1 or L2" -rA sdpa/frost/test_sdpa_fwd_fp8_sm100.py -k "test_golden and (d64-q3-g8 or d64-q4-g4)"
+pytest -m "L0 or L1 or L2" -rA sdpa/frost/test_sdpa_fwd_fp8_sm100.py -k "warm_refill or wide_d64"
+```
+
 ### SM100 paged D128 FP8 swap-AB with sixteen live columns (2026-12-09 PT)
 
 On cc 10.0 the paged D128 per-tensor FP8 swap-AB body now fills all sixteen MMA columns when a unit packs 9 to 16 query
