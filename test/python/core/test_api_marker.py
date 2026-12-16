@@ -7,18 +7,22 @@ import inspect
 import os
 import subprocess
 import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from cudnn import _api
-from cudnn._api import ApiInfo, api_info, cudnn_api, kernel_range, kernel_range_name
+from cudnn import _api, ops
+from cudnn._api import ApiInfo, api_info, cudnn_api, kernel_range
 
 pytestmark = pytest.mark.L0
 
 
-def sample(q, k, bias=None, *, scale=None):
-    """Sample docstring."""
-    return q, k, bias, scale
+def unmarked():
+    def sample(q, k, bias=None, *, scale=None):
+        """Sample docstring."""
+        return q, k, bias, scale
+
+    return sample
 
 
 @pytest.fixture
@@ -33,19 +37,15 @@ def ranges(monkeypatch):
 @pytest.mark.parametrize("enabled", [False, True])
 def test_marker_keeps_the_function_and_records_stability(monkeypatch, enabled):
     monkeypatch.setattr(_api, "enabled", enabled)
-
-    def fn(q, k, bias=None, *, scale=None):
-        """Sample docstring."""
-        return q, k, bias, scale
-
+    fn = unmarked()
     marked = cudnn_api(stability="stable")(fn)
     assert (marked is fn) == (not enabled)
-    assert api_info(marked) == ApiInfo("cudnn.ops.fn", "stable")
+    assert api_info(marked) == ApiInfo("cudnn.ops.sample", "stable")
     assert (marked.__name__, marked.__qualname__, marked.__doc__, marked.__module__) == (fn.__name__, fn.__qualname__, fn.__doc__, fn.__module__)
     assert inspect.signature(marked) == inspect.signature(fn)
     assert marked(1, 2, scale=3) == (1, 2, None, 3)
     assert api_info(cudnn_api(stability="experimental", name="cudnn.ops.dsa.indexer_forward")(fn)).name == "cudnn.ops.dsa.indexer_forward"
-    assert api_info(sample) is None
+    assert api_info(unmarked()) is None
 
 
 def test_unknown_stability_is_rejected():
@@ -67,15 +67,14 @@ def test_ranges_nest_and_close_on_error(ranges):
     with pytest.raises(RuntimeError, match="launch failed"):
         op(fail=True)
     assert ranges == expected * 2
-    assert kernel_range_name("op_fwd") == "cudnn.kernel.op_fwd"
 
 
 def test_ranges_off_cost_no_nvtx_call(monkeypatch):
     monkeypatch.setattr(_api, "enabled", False)
     monkeypatch.setattr(_api, "push", None)
     monkeypatch.setattr(_api, "bind", lambda: pytest.fail("looked for an NVTX binding while ranges are off"))
+    sample = unmarked()
     assert cudnn_api(stability="experimental")(sample) is sample
-    assert kernel_range_name("op_fwd") is None
 
 
 @pytest.mark.parametrize("requested, attached, expected", [(None, False, False), (None, True, True), ("0", True, False), ("1", False, True)])
@@ -90,48 +89,51 @@ def test_ranges_follow_the_attached_tool_unless_overridden(requested, attached, 
     assert result.stdout.split() == [str(expected), "False", "False"]
 
 
-def test_missing_nvtx_binding_never_fails_a_call(monkeypatch):
+def torch_stub(has_nvtx):
+    torch, binding = ModuleType("torch"), ModuleType("torch._C")
+    if has_nvtx:
+        binding._nvtx = SimpleNamespace(rangePushA=lambda name: None, rangePop=lambda: None)
+    torch._C = binding
+    return {"torch": torch, "torch._C": binding}
+
+
+@pytest.mark.parametrize(
+    "nvtx, torch, source",
+    [(True, None, "nvtx"), (True, True, "nvtx"), (True, False, "nvtx"), (False, True, "torch"), (False, False, None), (False, None, None)],
+)
+def test_binding_is_nvtx_then_torch_and_its_absence_never_fails_a_call(monkeypatch, nvtx, torch, source):
+    package = SimpleNamespace(push_range=lambda name: None, pop_range=lambda: None)
+    monkeypatch.setitem(sys.modules, "nvtx", package if nvtx else None)
+    for name in ("torch", "torch._C", "torch._C._nvtx"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    for name, module in ({} if torch is None else torch_stub(torch)).items():
+        monkeypatch.setitem(sys.modules, name, module)
     monkeypatch.setattr(_api, "enabled", True)
-    monkeypatch.setattr(_api, "push", None)
-    monkeypatch.setattr(_api, "probed_torch", None)
-    monkeypatch.delitem(sys.modules, "torch", raising=False)
-    monkeypatch.setitem(sys.modules, "nvtx", None)
-    marked = cudnn_api(stability="experimental")(sample)
-    assert marked is not sample
+    for name in ("push", "pop", "probed_torch"):
+        monkeypatch.setattr(_api, name, None)
+    marked = cudnn_api(stability="experimental")(unmarked())
     for _ in range(2):
         assert marked(1, 2) == (1, 2, None, None)
         with kernel_range("op_fwd"):
             pass
-    assert _api.push is None
-
-
-def test_binding_comes_from_torch_once_loaded(monkeypatch):
-    torch = pytest.importorskip("torch")
-    if not hasattr(torch._C, "_nvtx"):
-        pytest.skip("this PyTorch build has no NVTX")
-    monkeypatch.setattr(_api, "enabled", True)
-    monkeypatch.setattr(_api, "push", None)
-    monkeypatch.setattr(_api, "pop", None)
-    monkeypatch.setattr(_api, "probed_torch", False)
-    assert cudnn_api(stability="experimental")(sample)(1, 2) == (1, 2, None, None)
-    assert _api.push is torch._C._nvtx.rangePushA
+    expected = {"nvtx": package.push_range, "torch": sys.modules["torch._C"]._nvtx.rangePushA if source == "torch" else None, None: None}[source]
+    assert _api.push is expected
 
 
 def test_jax_tracing_emits_no_api_range(ranges):
     jax = pytest.importorskip("jax")
+    np = pytest.importorskip("numpy")
 
     @cudnn_api(stability="experimental")
     def double_jax(x):
         return x * 2
 
-    x = jax.numpy.ones(3)
+    x = np.ones(3, np.float32)
     double_jax(x)
     assert ranges == [("push", "cudnn.ops.double_jax"), ("pop",)]
     ranges.clear()
-    jitted = jax.jit(double_jax)
-    jitted(x)
-    jax.jit(lambda: double_jax(x))()
-    jax.vmap(double_jax)(x)
+    for traced in (double_jax, jax.jit(double_jax), jax.vmap(double_jax), jax.grad(lambda value: double_jax(value).sum())):
+        jax.make_jaxpr(traced)(x)
     assert ranges == []
 
 
@@ -141,9 +143,7 @@ def test_jax_tracing_emits_no_api_range(ranges):
 )
 def test_first_marked_ops(name, framework):
     pytest.importorskip(framework)
-    import cudnn
-
-    assert api_info(getattr(cudnn.ops, name)) == ApiInfo("cudnn.ops." + name, "experimental")
+    assert api_info(getattr(ops, name)) == ApiInfo("cudnn.ops." + name, "experimental")
 
 
 def test_gqa_attention_marks_each_kernel_launch(ranges):
