@@ -48,8 +48,8 @@ MULTI_Q = "sdpa_fwd_sm100_bi_multi_q"
 FP8_KV_DIMS = {90: (64, 128), 100: (64, 128, 256), 103: (64, 128, 256), 107: (64, 128)}.get(_SM, ())
 # NVFP4 K/V and per-(token, KV head) FP8 scales: the SM100 / SM103 class only (the Rubin row takes per-tensor FP8).
 LOW_BIT_EXT_DIMS = (64, 128) if _SM in (100, 103) else ()
-# Per-(token, KV head) FP8 scales in the class: SM90 / SM100 / SM103.
-TH_KV_DIMS = (64, 128) if _SM in (90, 100, 103) else ()
+# Per-(token, KV head) FP8 scales in the class: SM90 / SM100 / SM103; D256 on the SM100 / SM103 lookahead pair.
+TH_KV_DIMS = (64, 128, 256) if _SM in (100, 103) else (64, 128) if _SM == 90 else ()
 # NVFP4 K/V in the class: SM90 / SM100 / SM103; D256 on the SM100 / SM103 lookahead pair.
 NVFP4_KV_DIMS = (64, 128, 256) if _SM in (100, 103) else (64, 128) if _SM == 90 else ()
 # Low-bit K/V without the note runs on the SM100 / SM103 single-Q row; SM107 has no non-invariant low-bit provider here.
@@ -2691,7 +2691,7 @@ def _low_bit_window_runs(fmt, d, page):
 @pytest.mark.L0
 @pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM90 / SM100 / SM103 / SM107")
 @pytest.mark.parametrize("page", [16, 64])
-@pytest.mark.parametrize("fmt, d", [("fp8", 128), ("fp8_per_key", 128), ("nvfp4", 128), ("nvfp4", 256)])
+@pytest.mark.parametrize("fmt, d", [("fp8", 128), ("fp8_per_key", 128), ("fp8_per_key", 256), ("nvfp4", 128), ("nvfp4", 256)])
 def test_low_bit_kv_skips_pages_before_the_window(fmt, d, page):
     """Low-bit K / V under a left window: the pages wholly before each segment's window hold NaN (codes and scales),
     and every offered plan stores the bytes the dense K / V rows store. A masked key gets P = +0, but 0 * a NaN read
@@ -2754,10 +2754,14 @@ def _th_exact(reqs, d):
 
 @pytest.mark.L0
 @pytest.mark.skipif(128 not in TH_KV_DIMS, reason="the class takes FP8 K/V on SM90 / SM100 / SM103")
-@pytest.mark.parametrize("d,kv_dtype", [(128, torch.float8_e4m3fn), (64, torch.float8_e5m2)], ids=["d128-e4m3", "d64-e5m2"])
+@pytest.mark.parametrize(
+    "d,kv_dtype", [(128, torch.float8_e4m3fn), (64, torch.float8_e5m2), (256, torch.float8_e4m3fn)], ids=["d128-e4m3", "d64-e5m2", "d256-e4m3"]
+)
 def test_fp8_kv_token_head_scales_phases_agree(d, kv_dtype):
     """Per-key K / V scales in the class: every phase, storage form and plan stores the dense prefill's rows bit for bit,
-    within tolerance of FP64 over the scaled K / V."""
+    within tolerance of FP64 over the scaled K / V. Ragged K/V is not served at D256."""
+    if d not in TH_KV_DIMS:
+        pytest.skip(f"the class takes per-key scales at D{d} on SM100 / SM103")
     dtype = torch.bfloat16
     reqs = _th_problem(d, kv_dtype)
     reference = _dense(reqs, _full(reqs), d, dtype).launch()
@@ -2772,7 +2776,7 @@ def test_fp8_kv_token_head_scales_phases_agree(d, kv_dtype):
         "multi-token decode over paged K/V": _dense(reqs, [(0, 1020, 1025), (1, 513, 517), (2, 60, 64)], d, dtype, page=8),
     }
     if THD_Q:
-        if _SM in (90, 100, 103):
+        if _SM in (90, 100, 103) and d != 256:
             phases.update(
                 {
                     "THD prefill over ragged K/V": _thd(reqs, _full(reqs), d, dtype),
@@ -2873,10 +2877,13 @@ def test_fp8_kv_token_head_scales_ragged_kv_singleton_axis_pitch_refused():
 
 @pytest.mark.L0
 @pytest.mark.skipif(128 not in TH_KV_DIMS, reason="the class takes FP8 K/V on SM90 / SM100 / SM103")
-def test_fp8_kv_unit_token_head_scales_keep_the_bits():
+@pytest.mark.parametrize("d", [128, 256])
+def test_fp8_kv_unit_token_head_scales_keep_the_bits(d):
     """Per-key scales of 1 store, plan for plan, the bits of the same FP8 graph without scales (both multiplies are
     identities and the chain is otherwise the FP8 class's)."""
-    dtype, d = torch.bfloat16, 128
+    if d not in TH_KV_DIMS:
+        pytest.skip(f"the class takes per-key scales at D{d} on SM100 / SM103")
+    dtype = torch.bfloat16
     reqs = _th_problem(d, unit=True)
     for label, segments, page in (("dense prefill", _full(reqs), None), ("paged decode", _paged_decode(reqs), 64)):
         plain = _dense([r[:3] for r in reqs], segments, d, dtype, page=page)
