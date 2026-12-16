@@ -65,7 +65,7 @@ does on a state without a cursor.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Union
 
 import torch
 
@@ -95,6 +95,21 @@ class KvCache:
     def first_token(self) -> "KvCache":
         """The same cache as a decode step takes it: one position per sequence and step."""
         return KvCache(self.k, self.v, 1)
+
+    @property
+    def sequences(self) -> int:
+        """The sequences this cache holds."""
+        return int(self.k.shape[0])
+
+    @property
+    def capacity(self) -> int:
+        """The positions a sequence can hold."""
+        return int(self.k.shape[2])
+
+    def for_pass(self, tokens: int) -> "KvCache":
+        """The same cache as a pass that inserts ``tokens`` positions per sequence takes it.  For a cache whose passes do not
+        all insert the same number -- a drafter's: the pass says how many, the cache how it is taken at that count."""
+        return KvCache(self.k, self.v, tokens)
 
     def write(self, position: int, k: torch.Tensor, v: torch.Tensor) -> None:
         """Insert the key and value rows of one token per sequence, ``[sequences, kv_heads, head_dim]`` each, at ``position``."""
@@ -373,6 +388,25 @@ class PagedKvCache:
         """The same pool as a decode step takes it: one position per sequence and step, with the table of one token."""
         return PagedKvCache(self.pool, self.pages, self.table.first_token(), 1, self.first, self.sequences)
 
+    @property
+    def capacity(self) -> int:
+        """The positions a sequence can hold: those its tables were built for -- the rows of the cos / sin table -- which the
+        pages of a sequence hold, with the rest of its last page beyond them."""
+        return int(self.table.cos_sin.shape[0])
+
+    def for_pass(self, tokens: int) -> "PagedKvCache":
+        """The same pool as a pass that inserts ``tokens`` positions per sequence takes it, as :meth:`KvCache.for_pass`: this
+        object at its own tokens per sequence, its token-0 form at one.  A pool has the position and slot rows of those
+        two counts and of no other, so any other count is a ``ValueError`` that names both."""
+        if tokens == self.tokens:
+            return self
+        if tokens == 1:
+            return self.first_token()
+        raise ValueError(
+            f"this attention cache has the position and slot tables of passes of {self.tokens} tokens per sequence and of 1; "
+            f"a pass of {tokens} was handed it"
+        )
+
     def write(self, position: int, k: torch.Tensor, v: torch.Tensor) -> None:
         """Insert the key and value rows of one token per sequence, ``[sequences, kv_heads, head_dim]`` each, at ``position``:
         two views by host integers and two copies, as on the plain cache."""
@@ -623,8 +657,9 @@ class DecodeState:
         #: of the last step: its final-norm rows ``[rows, hidden]`` bf16, by reference, and the ids it chose ``[rows]`` int32
         self.hidden: Optional[torch.Tensor] = None
         self.greedy: Optional[torch.Tensor] = None
-        #: the drafter's own attention cache (``KvCache``), built by a session that has a drafter; it has no position
-        self.draft: Optional[KvCache] = None
+        #: the drafter's own attention cache, built by a session that has a drafter -- a plain cache, or a pool of pages with
+        #: tables of its own where a block of the drafter's plans asks for one; it has no position
+        self.draft: Optional[Union[KvCache, PagedKvCache]] = None
         #: behind a prompt pass: the final-norm row of the last token of every sequence ``[sequences, hidden]`` bf16, one
         #: buffer of the state that every pass writes by one copy (``hidden`` is then this tensor); ``None`` until a
         #: session that feeds its prompt in passes, or the first pass, makes it
