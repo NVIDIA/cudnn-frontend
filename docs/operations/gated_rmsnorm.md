@@ -57,3 +57,7 @@ runtime. CuTeDSL is not used by this operation.
 The deterministic Cake package is copied without changes from
 [miles-ext-kernels, commit f55fb996](https://github.com/radixark/miles-ext-kernels/tree/f55fb99674be5edb0e1f6a0e4d6a911335da86ce/miles_ext_kernels/cake/_vendor/cake_rmsnorm_silu_gate_det_train).
 Its file hashes are recorded in `_cake/_vendor/VENDORED_GATED_RMSNORM.json`.
+
+For inference at prompt row counts with the static FP8 quantization of the output fused in, and the bytes of the
+fused decode step, see the [gated RMSNorm + quantize prefill step](/operations/Normalizations/gated_norm_quant_prefill)
+(`cudnn.GatedNormQuantPrefill`): a direct-call entry with its own sum order, not a form of this operation.

@@ -36,11 +36,11 @@ _FC2_BULK_EPI_WARPS_MAX_STAGES = {MoeFormat.BF16: 4, MoeFormat.MXFP8: 2}
 _FC2_BULK_DISPATCH_MAX_STAGES = 8
 
 
-def _validate_operand(name, tensor) -> None:
+def _validate_operand(name, tensor, operand_format: MoeFormat) -> None:
     if isinstance(tensor, BlockScaledTensor):
-        if tensor.format is MoeFormat.MXFP8:
+        if tensor.format is operand_format:
             return
-        raise NotImplementedError("MoeEp training MegaMoE supports only MXFP8 BlockScaledTensor " f"inputs; {name} has format={tensor.format.value!r}")
+        raise NotImplementedError(f"MoeEp MegaMoE requires {name}.format={operand_format.value!r}, got {tensor.format.value!r}")
     if tensor.dtype not in {
         torch.bfloat16,
         torch.float16,
@@ -49,11 +49,11 @@ def _validate_operand(name, tensor) -> None:
         raise NotImplementedError(f"MoeEp MegaMoE {name} staging supports BF16, FP16, " f"or FP32 plain tensors, got {tensor.dtype}")
 
 
-def _validate_inference_device(device: torch.device) -> None:
+def _validate_inference_device(device: torch.device, *, batch_invariant: bool = False) -> None:
     if device.type != "cuda":
         raise NotImplementedError(f"MoeEp MegaMoE backend requires a CUDA device, got {device}")
 
-    inference_architecture_for(torch.cuda.get_device_capability(device))
+    inference_architecture_for(torch.cuda.get_device_capability(device), batch_invariant=batch_invariant)
 
 
 def _is_cuda_stream_capturing(device: torch.device) -> bool:
@@ -99,10 +99,30 @@ def validate_config(config: ResolvedMoeEpConfig) -> None:
         raise NotImplementedError("MoeEp MegaMoE MXFP8 dispatch currently requires top_k <= 32")
     if not data_path.apply_topk_in_fc1:
         raise NotImplementedError("MoeEp MegaMoE requires apply_topk_in_fc1=True")
+    if config.public_config.batch_invariant:
+        if data_path.combine_format is not MoeFormat.BF16:
+            raise NotImplementedError("batch_invariant requires combine_format='bf16'")
+        if (parallel.token_padding_size, parallel.sf_padding_size) != (128, 128):
+            raise NotImplementedError("batch_invariant requires token_padding_size=128 and sf_padding_size=128")
+        capacity = config.receive_capacity
+        if min(capacity.inference_logical_route_capacity, capacity.training_logical_route_capacity) < capacity.raw_route_count:
+            raise ValueError("batch_invariant requires physical_recv_pool_rows sufficient for every route; use None for the full receive pool")
     for name, tuning in (
         ("inference_tuning", config.public_config.inference_tuning),
         ("training_forward_tuning", config.public_config.training_forward_tuning),
     ):
+        if config.public_config.batch_invariant:
+            for knob, expected in (
+                ("scheduling", "static"),
+                ("mixed_cga", False),
+                ("fc2_bulk_store", "off"),
+                ("token_back_mode", "epi_warps"),
+                ("token_in_flag_batch", 1),
+            ):
+                if getattr(tuning, knob) != expected:
+                    raise NotImplementedError(f"batch_invariant requires {name}.{knob}={expected!r}")
+            if tuning.epi_flag_batch not in ((1, 1), (4, 2)):
+                raise NotImplementedError(f"batch_invariant requires {name}.epi_flag_batch=(1, 1) or (4, 2)")
         if tuning.fc2_bulk_store == "off":
             continue
         if model.hidden_size % _FC2_BULK_HIDDEN_MULTIPLE:
@@ -133,15 +153,14 @@ def validate_request(
 ) -> None:
     """Reject valid requests outside the current MegaMoE input/device family."""
 
-    del config
     for name, tensor in (
         ("activation", request.activation),
         ("fc1_weight", request.fc1_weight),
         ("fc2_weight", request.fc2_weight),
     ):
-        _validate_operand(name, tensor)
+        _validate_operand(name, tensor, config.public_config.data_path.operand_format)
 
-    _validate_inference_device(request.device)
+    _validate_inference_device(request.device, batch_invariant=config.public_config.batch_invariant)
 
 
 __all__ = [

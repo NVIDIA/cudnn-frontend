@@ -2190,7 +2190,7 @@ def test_the_flags_of_a_run_with_draft_tokens_say_what_they_apply_to(tmp_path, m
         (["--draft-vocab", "ids.json"], "--draft-vocab needs --model: the seeded run draws its draft vocabulary from the seed"),
         (
             ["--provider", "draft.head=torch_ref.linear"],
-            "--provider selects a row of a block of the model; a block of the drafter has one row, a reference chain, in every stack",
+            "--provider selects a row of a block of the model; the row of a block of the drafter follows the stack and the GPU, as its table has them",
         ),
         (
             ["--dump-census", "census.json"],
@@ -2218,7 +2218,10 @@ def test_the_flags_of_a_run_with_draft_tokens_say_what_they_apply_to(tmp_path, m
         "--draft-vocab FILE",
         "with --model, required: a JSON list of the token ids the drafter proposes from",
         "With draft tokens accepted at 1 only: such a run serves one request",
-        "The drafter's blocks are reference chains in every stack",
+        "it selects the rows of the drafter's own table: on native and fe-entries a block of a draft pass that has a kernel of cuDNN Frontend "
+        "runs on it where the GPU has its row, every other block of the drafter is a reference chain, and the printed table says which.",
+        "speculative decoding with the checkpoint's drafter: one request, one sequence.",
+        "the row of a block of the drafter follows the stack and the GPU alone",
         "The generated text goes to standard output; every other line of a run goes to standard error.",
         "samples/models/qwen_dense/README.md",
     ):
@@ -2360,7 +2363,7 @@ def test_a_flag_of_one_kind_of_run_beside_the_other_is_a_usage_error_by_its_sent
 
 CENSUS_NOT_HERE = "--dump-census: not with draft tokens; a plain run writes the launch records of a decode step"
 NOT_RECORDED = "--no-capture: not with draft tokens; every step of such a run is launched from Python, and the run says so"
-DRAFTER_ROW = "--provider selects a row of a block of the model; a block of the drafter has one row, a reference chain, in every stack"
+DRAFTER_ROW = "--provider selects a row of a block of the model; the row of a block of the drafter follows the stack and the GPU, as its table has them"
 NO_KERNEL = "--check-kernels is for a provider stack; --stack reference checks no kernel"
 SEEDED_LIST = "--draft-vocab needs --model: the seeded run draws its draft vocabulary from the seed"
 
@@ -2877,7 +2880,7 @@ def test_the_speculative_sample_runs_to_its_last_line_on_the_cpu(tmp_path, monke
     mean = f"kept tokens per step {1 + sum(kept) / steps:.2f} of 4 (1 + accepted drafted tokens / steps), {steps} steps; kept "
     assert lines[report].startswith("acceptance            " + mean) and lines[report + 1].startswith("                      accepted per draft: 1: ")
     assert report < against and "scheduled, not measured" not in err
-    assert "rate                  not printed while the drafter runs on reference blocks (kept tokens per step: the acceptance line)" in lines
+    assert "rate                  not printed while blocks of the drafter run on reference chains (kept tokens per step: the acceptance line)" in lines
     assert any(line.startswith("bytes per step        model ") and " + drafter 3 x " in line for line in lines[:against])
     text_out = _lines(err, "text out ")
     ended = "ended at the end token" if ids[-1] == WORDS else f"stopped after {len(ids)} tokens"
@@ -2908,7 +2911,10 @@ def test_the_speculative_sample_runs_to_its_last_line_on_the_cpu(tmp_path, monke
     scale = next(line for line in lines if line.startswith("  tokens ") and "greedy tokens equal to the reference stack's; " in line)
     assert "for scale, the reference stack with ieee-fp32 accumulation is " in scale, "a checkpoint run prints a second reference"
     assert lines[-3].startswith("[02] checkpoint weights, greedy decoding; ids hash ")
-    assert lines[-2] == "[02] the drafter ran on reference blocks: none of its blocks was compared with a provider (no provider serves them yet)"
+    assert lines[-2] == (
+        "[02] the drafter ran on reference blocks: none of its blocks was compared with a provider "
+        "(the drafter's table names no kernel for them in this run)"
+    )
     assert "[02] token ids and kept counts of 1 prompt(s) written to ids.json" in lines
 
     # the same body on standard input: the same tokens, the same text

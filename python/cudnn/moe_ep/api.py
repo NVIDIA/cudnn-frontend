@@ -134,6 +134,7 @@ def _training_prepare_signature(resolved: ResolvedMoeEpConfig) -> tuple[object, 
     return (
         config.model,
         config.data_path,
+        config.batch_invariant,
         config.validation_mode,
         config.training_weight_storage_mode,
         _training_tuning_key(config.training_forward_tuning),
@@ -203,13 +204,22 @@ class MoeEp:
     exposed through read-only properties. There is no scalar-kwargs
     constructor or post-construction general reconfiguration surface.
 
-    The Rubin training-Mega backend accepts plain BF16/FP32 operands
-    (staged to MXFP8 E4M3) or MXFP8 ``BlockScaledTensor`` operands. Final
+    The MegaMoE backend stages plain BF16/FP32 operands to the selected
+    MXFP8 format. Prequantized ``BlockScaledTensor`` operands must use that
+    same format. The default is E4M3. Select E5M2 with
+    ``MoeEpDataPathConfig(operand_format=MoeFormat.MXFP8_E5M2)`` and
+    ``batch_invariant=True``. Both use one E8M0 scale per 32 values. Final
     output is BF16. ``combine_format`` may be BF16 or MXFP8; forward MXFP8
     combine quantizes each FP32 route accumulator directly before top-k
-    reduction. The Rubin training backend requires
+    reduction. The MegaMoE backend requires
     ``apply_topk_in_fc1=True``.
     Native NVFP4 operands and NVFP4 combine/output are not executable.
+
+    Set ``MoeEpConfig.batch_invariant=True`` on both rollout and training
+    instances to obtain bitwise-identical BF16 output for the same token,
+    ordered routes, routing weights and expert weights across batch sizes.
+    SM100, SM103 and SM107 each use an architecture-specific MXFP8 forward
+    kernel with BF16 combine and a full receive pool.
 
     ``__call__`` is the inference-only forward surface. Training uses
     :meth:`prepare_training`, :meth:`training_forward`, and
@@ -357,6 +367,10 @@ class MoeEp:
     @property
     def training_weight_storage_mode(self) -> MoeEpNativeWeightStorageMode:
         return self.config.training_weight_storage_mode
+
+    @property
+    def batch_invariant(self) -> bool:
+        return self.config.batch_invariant
 
     @property
     def validation_mode(self) -> Literal["strict", "trusted"]:
@@ -1194,7 +1208,7 @@ class MoeEp:
         :meth:`training_symmetric_buffers`.
 
         Set ``enable_combine_wgrad=True`` on every EP rank to prepare the
-        fused backward entry on Rubin. The prepared mode is fixed for the
+        fused backward entry on Rubin with E4M3 operands. The mode is fixed for the
         lifetime of the training instance.
 
         All training work for this instance must execute sequentially on one
@@ -1618,8 +1632,8 @@ class MoeEp:
         padding rows contribute zero. ``accumulate=False`` overwrites ``out``;
         ``accumulate=True`` adds to it. Runs on the current CUDA stream after
         the backward that produced ``operands``. Requires a CUTLASS DSL with
-        Rubin TMA descriptor overrides; other DSL builds raise ``RuntimeError``,
-        as does Blackwell SM100, which has no vendored WGrad kernel.
+        Rubin TMA descriptor overrides and MXFP8 E4M3 operands. Other DSL
+        builds, E5M2 operands and Blackwell devices raise ``RuntimeError``.
         """
 
         with self._lifecycle_lock:
