@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Host-only tests of a checkpoint's drafter (``samples/models/model_samples/qwen_dense/drafter.py``): its loader with the
-8-bit quantisation it applies when it loads (``weights.quantize_fp8_per_channel``), and its draft pass on reference blocks.
+8-bit quantisation it applies when it loads (``weights.quantize_fp8_per_channel``), and its draft pass on its reference chains.
 
 * The quantisation, against the format definition: a quantiser written here from the E4M3 layout (a sign bit, four exponent
   bits with bias 7, three mantissa bits, subnormals, no infinity; nearest value, a tie to the even code, saturating), with
@@ -14,7 +14,8 @@
   head against the bytes of the shard file, read here by the header's offsets and not through the reader under test; the
   8-bit weights and the order of the parts of the merged ones; every drafter the loader declines, by name.
 
-* The draft pass.  Every block of it is a reference chain in every stack, so no tie-out judges it: each new function is
+* The draft pass on its reference chains, the rows every stack has for every block (the blocks an entry of the package
+  serves on a checked stack are in ``test_model_samples_drafter_kernels.py``).  No tie-out judges a chain: each new function is
   held here to a version written from its definition -- the quantiser of a row of a step (a scale per row, a
   multiplication by the reciprocal of the scale), the joint quantiser of the two normed halves in front of the first
   multiply, the gate with one rounding and SiLU x up with two, the token choice over listed rows.  A pass over several
@@ -407,25 +408,28 @@ while len(new) < limit:
 """
 
 
-def _scripts(monkeypatch) -> tuple:
-    """The two scripts of the family as modules, ``(00_decode, 02_speculative_decode)``, for their own functions; what loading
-    them changes in the process leaves with the test."""
-    monkeypatch.setattr(sys, "path", list(sys.path))  # a script puts samples/models and its own folder on the path
+def _program(monkeypatch):
+    """The sample's program (``samples/models/run.py``) as a module, for its own functions; what loading it changes in the
+    process leaves with the test."""
+    monkeypatch.setattr(sys, "path", list(sys.path))  # the program puts its folder, samples/models, on the path
     monkeypatch.setenv("KINETO_LOG_LEVEL", os.environ.get("KINETO_LOG_LEVEL", "6"))  # and sets a default for the profiler's log level
-    loaded = []
-    for script in ("00_decode.py", "02_speculative_decode.py"):
-        spec = importlib.util.spec_from_file_location(f"model_sample_qwen_dense_{script[:2]}_for_the_recipe", MODELS / "qwen_dense" / script)
-        loaded.append(importlib.util.module_from_spec(spec))
-        spec.loader.exec_module(loaded[-1])
-    return tuple(loaded)
+    spec = importlib.util.spec_from_file_location("model_sample_run_for_the_recipe", MODELS / "run.py")
+    sample = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sample)
+    return sample
 
 
-def _takes(script, flag: str) -> bool:
-    """Whether a script takes ``flag`` on a run with a checkpoint: it parses the flag with a value and does not end in its
-    usage error.  A flag that is declared to be refused by a sentence is not taken; neither is one the script does not have."""
+#: the flag that makes a run one with draft tokens, as these tests select that kind of run
+DRAFT = ("--draft-tokens", "5")
+
+
+def _takes(sample, flag: str, *kind) -> bool:
+    """Whether a run of the program takes ``flag`` on a checkpoint -- a plain run, or with ``kind`` (``DRAFT``) a run with
+    draft tokens: it parses the flag with a value and does not end in its usage error.  A flag that kind of run refuses
+    by a sentence is not taken by it; neither is one the program does not have."""
     with contextlib.redirect_stderr(io.StringIO()):
         try:
-            script._arguments(["--model", "d", flag, "value"])
+            sample._arguments(["--model", "d", *kind, flag, "value"])
         except SystemExit:
             return False
     return True
@@ -438,13 +442,13 @@ def test_the_recipe_makes_a_draft_vocabulary_the_loader_reads(tmp_path, monkeypa
     from model_samples.qwen_dense.drafter import RECIPE, DraftVocab
 
     assert "README.md" in RECIPE
-    sample, speculative = _scripts(monkeypatch)
-    # a script that declares a flag to refuse it holds the flag's string as well: each script is asked, with the flag and a
-    # value, whether it ends in its usage error
-    assert all(_takes(sample, flag) or _takes(speculative, flag) for flag in ("--model", "--dump-tokens", "--draft-vocab", "--speculative-config"))
-    assert (_takes(sample, "--draft-vocab"), _takes(speculative, "--draft-vocab")) == (False, True), "declared by both, taken by one"
-    assert (_takes(sample, "--speculative-config"), _takes(speculative, "--speculative-config")) == (False, True)
-    assert (_takes(sample, "--dump-census"), _takes(speculative, "--dump-census")) == (True, False) and not _takes(sample, "--no-such-flag")
+    sample = _program(monkeypatch)
+    # one parser holds every flag, so a flag one kind of run refuses is still a string of the program: each kind of run is
+    # asked, with the flag and a value, whether it ends in its usage error
+    assert all(_takes(sample, flag) or _takes(sample, flag, *DRAFT) for flag in ("--model", "--dump-tokens", "--draft-vocab", "--speculative-config"))
+    assert (_takes(sample, "--draft-vocab"), _takes(sample, "--draft-vocab", *DRAFT)) == (False, True), "read beside draft tokens only: it selects nothing"
+    assert _takes(sample, "--speculative-config") and _takes(sample, "--speculative-config", *DRAFT), "the flag selects the run with draft tokens itself"
+    assert (_takes(sample, "--dump-census"), _takes(sample, "--dump-census", *DRAFT)) == (True, False) and not _takes(sample, "--no-such-flag")
     monkeypatch.chdir(tmp_path)
     one = [{"sequences": 1, "prompt": 0, "prompt_ids": [[248045, 846, 198, 70000]], "ids": [[70000, 70000, 12, 90000, 248046]]}]
     two = [
@@ -470,19 +474,20 @@ def test_the_recipe_makes_a_draft_vocabulary_the_loader_reads(tmp_path, monkeypa
     assert json.loads((tmp_path / "draft_vocab.json").read_text()) == [846, 70000, 248045], "the three ids the dumps hold most often: 3, 5 and 4 times"
 
 
-def test_the_recipe_reads_the_ids_of_both_scripts(tmp_path, monkeypatch):
-    """The recipe, on one file the plain script's ``--dump-tokens`` writer wrote and one the speculative
-    script's wrote: the second holds the kept count of every step beside the same ``prompt_ids`` and ``ids``, and the
-    recipe lists what both runs read and wrote."""
-    sample, speculative = _scripts(monkeypatch)
+def test_the_recipe_reads_the_ids_of_both_kinds_of_run(tmp_path, monkeypatch):
+    """The recipe, on one file the ``--dump-tokens`` writer wrote for a plain run and one it wrote for a run with draft
+    tokens: the second holds the kept count of every step beside the same ``prompt_ids`` and ``ids``, and carries that
+    run's own ``"sample"`` value and its count of drafted tokens; the recipe lists what both runs read and wrote."""
+    sample = _program(monkeypatch)
     monkeypatch.chdir(tmp_path)
     plain = [{"sequences": 1, "prompt": 0, "prompt_ids": [[248045, 846, 198]], "ids": [[70000, 12, 248046]]}]
     drafted = [{"sequences": 1, "prompt": 0, "prompt_ids": [[248045, 9, 198]], "ids": [[70000, 3, 90000, 5, 248046]], "kept": [2, 0]}]
-    assert (sample._dump("ids_1.json", "native", plain), speculative._dump("ids_2.json", "native", drafted, draft_tokens=5)) == ("", "")
+    with_draft_tokens = sample._dump("ids_2.json", "native", drafted, sample=sample.DRAFT_SAMPLE, draft_tokens=5)  # as such a run calls the writer
+    assert (sample._dump("ids_1.json", "native", plain), with_draft_tokens) == ("", "")
     written = json.loads((tmp_path / "ids_2.json").read_text())
     assert (written["sample"], written["draft_tokens"], written["greedy"]) == ("qwen_dense/02_speculative_decode", 5, True)
     assert written["runs"] == drafted and json.loads((tmp_path / "ids_1.json").read_text())["sample"] == "qwen_dense/00_decode"
-    exec(compile(_RECIPE.replace("rows = 65536", "rows = 12"), "the recipe on the files of both scripts", "exec"), {})
+    exec(compile(_RECIPE.replace("rows = 65536", "rows = 12"), "the recipe on the files of both kinds of run", "exec"), {})
     listed = json.loads((tmp_path / "draft_vocab.json").read_text())
     seen = {248045, 846, 198, 70000, 12, 248046, 9, 3, 90000, 5}
     assert set(listed) == seen | {0, 1} and listed == sorted(listed), "the ids both runs read and wrote, then the lowest ids not among them"
@@ -1885,17 +1890,39 @@ def test_a_session_loads_the_drafter_of_the_checkpoint_its_weights_were_read_fro
 
 
 def test_the_drafters_pass_its_counts_its_rows_and_its_memory():
-    """The draft pass from the code: the calls of a pass and its call sites, every block a reference chain but the lookup,
-    the drafter knows no session, the constants of the row quantiser, and what a load and its cache hold at the published
-    widths."""
+    """The draft pass from the code: the calls of a pass and its call sites, every block with a reference chain for every
+    stack but the lookup and four of them with a kernel of the package in front of it, the drafter knows no session, the
+    constants of the row quantiser, and what a load and its cache hold at the published widths."""
     from model_samples import providers, weights
     from model_samples.qwen_dense import QwenDense, QwenDenseDrafter, configs
     from model_samples.qwen_dense.drafter import BODY, HEAD
 
     assert all(callable(getattr(QwenDenseDrafter, name)) for name in ("body", "propose", "draft", "state", "memory_bytes", "sites"))
-    # from the table: every block a reference chain in every stack, but the lookup, which is the gather
-    rows = {block: rows[0] for block, rows in configs.DRAFTER_PROVIDERS.items()}
-    assert all(row.fallback.startswith("reference chain") and row.stacks == configs.EVERY for block, row in rows.items() if block != "draft.embedding")
+    # from the table: the last row of every block is a reference chain, and its chain rows serve every stack between them --
+    # but the lookup's, which is the gather
+    rows = {block: rows[-1] for block, rows in configs.DRAFTER_PROVIDERS.items()}
+    chains = {block: [row for row in rows if row.fallback] for block, rows in configs.DRAFTER_PROVIDERS.items() if block != "draft.embedding"}
+    assert all(row.fallback.startswith("reference chain") and row.serves == "any" for chain in chains.values() for row in chain)
+    assert all(rows[block] is chain[-1] and sorted(stack for row in chain for stack in row.stacks) == sorted(configs.EVERY) for block, chain in chains.items())
+    # every chain is one row: the attention core's too, which reads the drafter's cache through its accessors in either layout
+    assert all(len(chain) == 1 for chain in chains.values())
+    # ... and four blocks have one row in front of it: an entry of the package, on the checked stacks and its GPU classes, at the published width
+    entries = {block: rows[0] for block, rows in configs.DRAFTER_PROVIDERS.items() if block in chains and not rows[0].fallback}
+    attention = (("attn_heads", 24), ("attn_kv_heads", 4), ("attn_head_dim", 256), ("rotary_dim", 64), ("rotary_section", (11, 11, 10)))
+    assert {block: (row.key, row.band, row.widths) for block, row in entries.items()} == {
+        "draft.attention.prepare": ("fe.attention_prepare_decode", "attention_prepare", attention),
+        "draft.activation_quantize": ("fe.row_quantize_fp8_decode", "bitwise", (("mlp", 17408),)),
+        "draft.final_norm": ("fe.add_norm_quant_decode", "add_norm_quant", (("hidden", 5120),)),
+        "draft.head.quantize": ("fe.row_quantize_fp4_decode", "row_quantize_fp4", (("hidden", 5120),)),
+    }
+    assert all(len(rows) <= 2 for rows in configs.DRAFTER_PROVIDERS.values())
+    assert all((row.stacks, row.classes, row.rows, row.fallback) == (configs.CHECKED_STACKS, ("cc10.x",), (1, 1024), "") for row in entries.values())
+    # the final norm is called in the form of the model's own, field for field: one kernel serves both
+    model_norm = configs.PROVIDERS["add_norm_quantize"][0]
+    assert entries["draft.final_norm"].form == model_norm.site_form("output_head") == configs.DRAFT_FINAL_NORM_FORM
+    assert entries["draft.head.quantize"].form == configs.PROVIDERS["output_head.quantize"][0].form == configs.HEAD_QUANTIZE_FORM
+    assert entries["draft.attention.prepare"].form == configs.PROVIDERS["attention.prepare"][0].form == configs.PREPARE_FORM
+    assert entries["draft.activation_quantize"].form == (("WIDTH", 17408), ("PDL", False), ("PDL_RELEASE", False))
     assert (rows["draft.embedding"].key, rows["draft.embedding"].fallback) == ("torch.index_select", "") and not hasattr(QwenDenseDrafter, "checked_stacks")
     # a session takes the drafter and hands its passes the rows of its own state; the drafter knows no session
     assert not any("Session" in name for name in dir(QwenDenseDrafter))

@@ -111,6 +111,9 @@ NVJET = "nvjet_sm100_tst_64x8_64x16_2x1_v_bz_splitK_TNT"
 SPLIT_K = "void cublasLt::splitKreduce_kernel<32, 16, int, float, __nv_bfloat16, float, __nv_bfloat16, false, float, __nv_bfloat16, __nv_bfloat16, true>(...)"
 GEMV = "std::enable_if<!(false), void>::type internal::gemvx::kernel<int, int, double, double, double, double, false, true, cublasGemvParamsEx<int, ...> >(...)"
 GEMM_FP64 = "void cutlass::Kernel2<cutlass_80_tensorop_d884gemm_32x64_16x4_nn_align1>(cutlass_80_tensorop_d884gemm_32x64_16x4_nn_align1::Params)"
+#: cuBLAS's double-precision multiply as a run on compute capability 12.1 reported it (the head of its name): the kernel the
+#: fp64 multiply of a reference chain launched at six rows there, and the one name of these that holds nothing of the library's
+DGEMM_LARGE_K = "void dgemm_largek<true, false, 6, 3, 4, 5, 2, 66>(double*, double const*, double const*, int, ...)"
 HOST_READ = "Memcpy DtoH (Device -> Pageable)"
 COPY_IN = "Memcpy HtoD (Pageable -> Device)"
 # the kernels of FlashInfer's multiplies on the stored formats, as runs on compute capability 10.0 with 148 SMs reported them: the
@@ -146,7 +149,7 @@ VALIDATED_LIBRARY = "0.7.2.post1"
 FI_ATTENTION = "fmhaSm100fKernel_QkvBfloat16OBfloat16H256PagedKvCausalP64MultiCtasKvCgaVarSeqQ8Kv256StaticGroupedSwapsAbForGen"
 FI_ATTENTION_OTHER = "fmhaSm100fKernel_QkvBfloat16OBfloat16H256PagedKvCausalP64MultiCtasKvVarSeqQ8Kv256StaticGroupedSwapsAbForGen"
 ATTENTION_ENTRY = "flashinfer.decode.trtllm_batch_decode_with_kv_cache"
-#: the maximum length the scripts default to
+#: the maximum length a run defaults to
 DEFAULT_LENGTH = 2051
 #: the table of the stand-in library's attention kernel set, as (architecture, kernel): the two kernels its call reads at
 #: a step, one of the same geometry for compute capability 10.0 alone and one for 10.3 alone, and one of another head width
@@ -279,12 +282,15 @@ def test_canonical_ids_of_the_kernel_families_a_sample_launches():
         SPLIT_K,
         GEMV,
         GEMM_FP64,
+        DGEMM_LARGE_K,
         "nvjet_sm120_tst_128x8_64x12_4x1_v_bz_TNT",
         "void gemmk1_kernel<float, 256, 5, false, cublasGemmk1Params<float> >(...)",
         "ampere_sgemm_64x64_nn",
     ):
         assert kernel(name) == "cublas", name
     assert kernel("some_other_library_kernel<float>") == "", "a kernel no pattern names has no id: the check names it"
+    for name in ("void some_dgemm_largek<true, false>(double*)", "void dgemm_largekernel<true, false>(double*)"):
+        assert kernel(name) == "", "a name that only resembles the library's double-precision multiply is not it"
     # the library's multiplies on the stored formats: the two classes of the 4-bit one and no other kernel of that library;
     # for the 8-bit one a cuBLASLt kernel of 8-bit operands, or the library's own CUTLASS multiply -- the SM100 mainloop on
     # E4M3 operands, as its mangled name carries them -- and no other CUTLASS multiply
@@ -315,6 +321,7 @@ def test_canonical_ids_of_the_kernel_families_a_sample_launches():
         "swiglu_fp4",
         "attention_prepare",
         "row_quantize_fp4",
+        "row_quantize_fp8",
         "embedding_gather",
         "fi_mm_fp4",
         "cublaslt_fp8_gemm",
@@ -325,8 +332,11 @@ def test_canonical_ids_of_the_kernel_families_a_sample_launches():
     assert kernel(FI_SPLIT_K) == kernel(FI_PERSISTENT) == "fi_mm_fp4" and kernel(NVJET_FP8) == kernel(FI_CUTLASS_FP8) == "cublaslt_fp8_gemm"
     assert kernel("nvjet_sm103_qqtst_64x8_64x16_2x1_v_bz_splitK_TNT") == "cublaslt_fp8_gemm" and kernel(NVJET) == "cublas", "8-bit operands alone"
     assert named.index("cublaslt_fp8_gemm") < named.index("cublas") and census.FAMILY_OF["cublaslt_fp8_gemm"] == "cublas"
-    for kernel_id in ("gdn_decode_fused", "gdn_verify_fused", "gate_quant", "add_norm_quant", "fp8_projection", "swiglu_fp4", "row_quantize_fp4"):
+    ours = ("gdn_decode_fused", "gdn_verify_fused", "gate_quant", "add_norm_quant", "fp8_projection", "swiglu_fp4", "row_quantize_fp4", "row_quantize_fp8")
+    for kernel_id in ours:
         assert named.index(kernel_id) < named.index("cudnn_fe"), f"{kernel_id}: in front of the catch-all"
+    # the two row quantisers are two kernels: the per-row 8-bit one, by the head of its symbol, is never the 4-bit one's member
+    assert kernel("cudnn_kernel_cutlass_frost_row_quantize_fp8_CfgWIDTH17408_PDLFalse_0") == "row_quantize_fp8"
     with pytest.raises(ValueError, match="an exact kernel states its launches per call"):
         census.Kernel("k", "PyTorch", "exact")
     with pytest.raises(ValueError, match="only an exact kernel states"):
@@ -2490,14 +2500,20 @@ def test_a_call_served_by_another_entry_instance_fails_the_run(monkeypatch):
     assert session.traced.dump()["sites"][3]["served"] == {"PDL": True, "PDL_RELEASE": True}
 
 
+def _draft(arguments=()) -> list:
+    """The arguments of a run with draft tokens: ``--draft-tokens 5`` in front of ``arguments`` -- unless they bring a
+    client's object (``--speculative-config``), which selects that kind of run itself, with the count it names."""
+    return list(arguments) if "--speculative-config" in arguments else ["--draft-tokens", "5", *arguments]
+
+
 def _sample_script(monkeypatch):
-    """The sample script as a module, for its own functions; what loading it changes in the process leaves with the test."""
+    """The sample's program as a module, for its own functions; what loading it changes in the process leaves with the test."""
     import importlib.util
     import os
 
-    monkeypatch.setattr(sys, "path", list(sys.path))  # the script puts samples/models on the path
+    monkeypatch.setattr(sys, "path", list(sys.path))  # the program puts its folder, samples/models, on the path
     monkeypatch.setenv("KINETO_LOG_LEVEL", os.environ.get("KINETO_LOG_LEVEL", "6"))  # and sets a default for the profiler's log level
-    spec = importlib.util.spec_from_file_location("model_sample_qwen_dense_00_decode_census", MODELS / "qwen_dense" / "00_decode.py")
+    spec = importlib.util.spec_from_file_location("model_sample_run_census", MODELS / "run.py")
     sample = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(sample)
     return sample
@@ -2639,8 +2655,8 @@ def test_the_samples_flags_for_the_kernel_check(monkeypatch, capsys):
         sample._writable("--dump-census", "/nowhere/at/all/census.json")
 
 
-def _sample_main(monkeypatch, capsys, arguments, total=0, free=80 * GIB, script="00_decode.py", stacked=True):
-    """``main()`` of a sample script on stated device facts (compute capability 10.0), up to its first load.  ``total``:
+def _sample_main(monkeypatch, capsys, arguments, total=0, free=80 * GIB, stacked=True):
+    """``main()`` of the sample's program on stated device facts (compute capability 10.0), up to its first load.  ``total``:
     the device's memory as a real device reports it; 0 states the facts only, and nothing is asked of an entry.
     A run that names no stack is planned on the validation stack of this module (``_stacked``); ``stacked=False`` hands
     the arguments over as they are: the run of the sample's own default."""
@@ -2659,7 +2675,7 @@ def _sample_main(monkeypatch, capsys, arguments, total=0, free=80 * GIB, script=
     monkeypatch.setattr(model_samples, "check_environment", lambda: model_samples.Environment("1.33.0", "1.33.0", True, "0123456789ab", "2.13.0", "4.8.0"))
     monkeypatch.setattr(model_samples.Session, "load", no_load)
     paths = list(sys.path)
-    spec = importlib.util.spec_from_file_location(f"model_sample_qwen_dense_{script[:2]}_census_main", MODELS / "qwen_dense" / script)
+    spec = importlib.util.spec_from_file_location("model_sample_run_census_main", MODELS / "run.py")
     module = importlib.util.module_from_spec(spec)
     try:
         spec.loader.exec_module(module)
@@ -2699,7 +2715,7 @@ def test_the_kernel_table_is_printed_before_the_load_and_a_decline_is_a_skip(mon
 
 
 def _sample_run(monkeypatch, capsys, arguments, cc=(10, 0), sms=148, **stand_in):
-    """``main()`` of the sample script to its LAST line, on the CPU: stated device facts (compute capability ``cc`` with
+    """``main()`` of a plain run of the sample's program to its LAST line, on the CPU: stated device facts (compute capability ``cc`` with
     ``sms`` SMs), the tiny geometry, and the stand-in providers and stand-in profiler of :func:`_stand_ins` (``stand_in``:
     its options).  Returns ``(exit code, the lines the run printed)``."""
     import importlib.util
@@ -2740,7 +2756,7 @@ def _sample_run(monkeypatch, capsys, arguments, cc=(10, 0), sms=148, **stand_in)
     monkeypatch.setattr(model_samples, "Session", session)
     monkeypatch.setattr(QwenDense, "reduced", classmethod(lambda cls, layers=None: _tiny_model()))
     paths = list(sys.path)
-    spec = importlib.util.spec_from_file_location("model_sample_qwen_dense_00_decode_census_run", MODELS / "qwen_dense" / "00_decode.py")
+    spec = importlib.util.spec_from_file_location("model_sample_run_census_plain_run", MODELS / "run.py")
     module = importlib.util.module_from_spec(spec)
     capsys.readouterr()
     try:
@@ -4460,14 +4476,14 @@ def test_a_run_that_does_not_fit_is_declined_before_an_entry_builds_anything(mon
 
         missing = isinstance(skipped.value, MissingPackage)
         assert missing == (version is None) and getattr(skipped.value, "package", None) == ("flashinfer-python" if missing else None)
-        ended = (1, f"[00] ERROR the stack native cannot run: {declined}") if missing else (0, f"[00] SKIP {declined}")
-        for named in (["--stack", "native"], ["--sequences", "1,4"]):  # by name, and as the default of a run that names no stack
+        # by name, and as the default of a run that names no stack; a plain run, and a run with draft tokens under its own tag
+        for tag, named in (("[00]", ["--stack", "native"]), ("[00]", ["--sequences", "1,4"]), ("[02]", _draft(["--stack", "native"])), ("[02]", _draft())):
+            ended = (1, f"{tag} ERROR the stack native cannot run: {declined}") if missing else (0, f"{tag} SKIP {declined}")
             with monkeypatch.context() as scoped:
                 code, out = _sample_main(scoped, capsys, named, total=180 * GIB, free=80 * GIB, stacked=False)
             assert (code, out.splitlines()[-1]) == ended and "first use of FlashInfer" not in out, out
-            assert (
-                "| stack native" in out and "\n[00] stage " not in out and out.count("[00] ERROR") + out.count("[00] SKIP") == 1
-            ), "one message, nothing loaded"
+            assert "| stack native" in out and f"\n{tag} stage " not in out and out.count(" ERROR ") + out.count(" SKIP ") == 1, "one message, nothing loaded"
+            assert all(line.startswith(tag) for line in out.splitlines() if line.startswith("[")), "every tagged line under the tag of its kind of run"
         del events[:]
         _, table = run("fe-entries", 1, 4)
         assert "FlashInfer" not in table and events == [
@@ -4481,16 +4497,16 @@ def test_a_run_that_does_not_fit_is_declined_before_an_entry_builds_anything(mon
         assert table.count("none; unverified in CI") == 4, table
         gpu.update(total=180 * GIB, free=80 * GIB)
     # ... and with the validated version a sample announces the library's first use while it plans, in one line: the plain
-    # script, and the speculative script, whose plans hold the library's rows three times (one sentence, said once)
+    # run, and the run with draft tokens, whose plans hold the library's rows three times (one sentence, said once)
     monkeypatch.setattr(flashinfer_calls, "installed", lambda: VALIDATED_LIBRARY)
     monkeypatch.setattr(Step, "decline", target)
     monkeypatch.setattr(cudnn.frost, "cutedsl_runtime_available", lambda cc=None: False)
-    for script in ("00_decode.py", "02_speculative_decode.py"):
+    for tag, kind in (("[00]", []), ("[02]", _draft())):
         for stack, said in (("native", 1), ("fe-entries", 0)):
             with monkeypatch.context() as scoped:
-                code, out = _sample_main(scoped, capsys, ["--stack", stack], total=180 * GIB, free=80 * GIB, script=script)
-            line = f"[{script[:2]}] planning: first use of FlashInfer 0.7.2.post1: it builds the kernels"
-            assert code == 0 and sum(each.startswith(line) for each in out.splitlines()) == said, (script, stack, out)
+                code, out = _sample_main(scoped, capsys, [*kind, "--stack", stack], total=180 * GIB, free=80 * GIB)
+            line = f"{tag} planning: first use of FlashInfer 0.7.2.post1: it builds the kernels"
+            assert code == 0 and sum(each.startswith(line) for each in out.splitlines()) == said, (tag, stack, out)
 
 
 # ----------------------------------------------------------------------------------------------- an entry that a step calls in several forms
@@ -7608,9 +7624,9 @@ def test_a_traced_pass_of_speculative_steps_replays_the_prompt_untraced(monkeypa
     assert (status, unobserved) == (census.NOT_OBSERVED, why) and lines[0].endswith(f"not observed: {why}    {census.NOT_OBSERVED}")
 
 
-# ---------------------------------------------------------------- the speculative script on the stack native, to its last line
+# ---------------------------------------------------------------- a run with draft tokens on the stack native, to its last line
 def _speculative_run(monkeypatch, capsys, arguments, **stand_in):
-    """``main()`` of ``02_speculative_decode.py`` to its LAST line, on the CPU: stated device facts (compute capability
+    """``main()`` of the sample's program with draft tokens to its LAST line, on the CPU: stated device facts (compute capability
     10.0), the tiny geometry with its seeded drafter, and the stand-in providers and stand-in profiler of
     :func:`_stand_ins` under every plan of the run -- the plain plan, the verify plan, the prompt's decode plan and the
     drafter's (its lookup is the stand-in of PyTorch's gather, which writes a launch into the log; its chains are the
@@ -7626,7 +7642,7 @@ def _speculative_run(monkeypatch, capsys, arguments, **stand_in):
     stated = blocks.DeviceFacts((10, 0), "stated device", 148, 180 * GIB, 80 * GIB)
     real_session = getattr(model_samples.Session, "real", model_samples.Session)  # of a second run of one test: not the first run's wrapper
 
-    def session(model, text, **options):  # a session of the script on the CPU, every one of its plans on the stated facts and the stand-ins
+    def session(model, text, **options):  # a session of the run on the CPU, every one of its plans on the stated facts and the stand-ins
         made = real_session(model, text, **dict(options, device="cpu"))
 
         def plan(of, tokens, overrides, **more):
@@ -7655,14 +7671,12 @@ def _speculative_run(monkeypatch, capsys, arguments, **stand_in):
     monkeypatch.setattr(model_samples, "Session", session)
     monkeypatch.setattr(QwenDense, "reduced", classmethod(lambda cls, layers=2, vocab=15520: _tiny_model()))
     paths = list(sys.path)
-    spec = importlib.util.spec_from_file_location(
-        "model_sample_qwen_dense_02_speculative_decode_census_run", MODELS / "qwen_dense" / "02_speculative_decode.py"
-    )
+    spec = importlib.util.spec_from_file_location("model_sample_run_census_draft_run", MODELS / "run.py")
     module = importlib.util.module_from_spec(spec)
     capsys.readouterr()
     try:
         spec.loader.exec_module(module)
-        code = module.main(_stacked(["--force-tokens", "24", *arguments]))
+        code = module.main(_draft(_stacked(["--force-tokens", "24", *arguments])))
     finally:
         sys.path[:] = paths
     captured = capsys.readouterr()
@@ -7670,7 +7684,7 @@ def _speculative_run(monkeypatch, capsys, arguments, **stand_in):
 
 
 def test_the_speculative_sample_on_native_to_its_last_line(monkeypatch, capsys):
-    """``main()`` of ``02_speculative_decode.py`` with ``--stack native``, on stand-in providers and the stand-in profiler,
+    """``main()`` of a run with draft tokens with ``--stack native``, on stand-in providers and the stand-in profiler,
     to its last line.  The kernel check runs without a flag, on whole steps -- the lookups of the drafter's passes and
     the verify plan's rows, one by one.
     Launch records that hold: ``[02] PASS``.  A launch more between two exact rows of the verify step: ``[02] FAIL``,
@@ -7697,7 +7711,13 @@ def test_the_speculative_sample_on_native_to_its_last_line(monkeypatch, capsys):
     assert "  acceptance        4 of 4 steps kept the count they were scheduled to keep; every count from 0 to 3 was kept at least once    PASS" in lines
     blocks_lines = [line for line in lines if line.startswith("  blocks  ")]
     assert len(blocks_lines) == 2 and all(line.endswith("    PASS") for line in blocks_lines), "the stand-ins of both kinds of step against the reference"
-    assert lines[-2] == "[02] the drafter ran on reference blocks: none of its blocks was compared with a provider (no provider serves them yet)"
+    assert lines[-2] == (
+        "[02] the drafter ran on reference blocks: none of its blocks was compared with a provider "
+        "(the drafter's table names no kernel for them in this run)"
+    )
+    # said before the plan, on a checked stack: the drafter's table decides -- and in this geometry no entry's row of it serves, so the
+    # blocks line of the drafter's passes is not printed and the last sentence is the chains'
+    assert lines[0].endswith(" | the drafter runs on the rows of its own table") and not any("the drafter's passes: " in line for line in blocks_lines)
     assert not any(line.startswith("kernels, planned") and "1 sequence, cc" in line for line in lines), "the kernel table is the verify plan's alone"
 
     # one launch more in front of the in-projection of the verify step, between two exact rows: the kernel check fails the run
@@ -9471,7 +9491,7 @@ def test_the_source_hash_covers_what_the_hashed_files_import():
         return closed
 
     listed = fe.SOURCE_FILES
-    assert len(listed) == len(set(listed)) == 46 and all((package / name).is_file() for name in listed), "every file once, and a file of the package"
+    assert len(listed) == len(set(listed)) == 49 and all((package / name).is_file() for name in listed), "every file once, and a file of the package"
     assert fixed_point(listed) == set(listed), f"imported by a hashed file and not hashed: {sorted(fixed_point(listed) - set(listed))}"
     # the rule finds a module that is left out, at the first level and behind it, and a package's own file
     for name in ("frost/capture.py", "_torch_stream.py", "frost/tile_dsl/swizzle.py", "frost/buffers.py", "frost/__init__.py", "_cutlass_helpers/__init__.py"):

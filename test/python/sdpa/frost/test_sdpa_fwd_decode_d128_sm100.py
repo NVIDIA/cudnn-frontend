@@ -1477,7 +1477,9 @@ def test_ragged_q_leg_predicate_and_heuristics():
     assert engines.mismatch(caps, mtp, K(cga=2, split_kv=1)) is None
 
 
-def _thd_decode_graph(*, dtype, offset_dtype, hnd, q_lens, kv_lens, H=16, KH=2, P=16, max_pages=20, stats=True, out_cap=None, empty_outputs=False):
+def _thd_decode_graph(
+    *, dtype, offset_dtype, hnd, q_lens, kv_lens, H=16, KH=2, P=16, max_pages=20, stats=True, out_cap=None, empty_outputs=False, token_outer_pool=False
+):
     """Build + run the FlashInfer-shaped ragged paged graph at S_q(max) == 1 and check
     it end to end: routing (decode tile, split, PackGQA, prepared launch), a
     zero-length sequence whose rows are never written, per-sequence numerics
@@ -1486,7 +1488,9 @@ def _thd_decode_graph(*, dtype, offset_dtype, hnd, q_lens, kv_lens, H=16, KH=2, 
     ``out_cap``: the O / Stats buffers hold this many packed tokens (default T + 3,
     a poisoned tail past the packed total); a capacity BELOW T checks that the
     combine's stores are bounded by it.  ``empty_outputs``: zero-element O / Stats
-    producers -- the THD contract launches nothing for them."""
+    producers -- the THD contract launches nothing for them.  ``token_outer_pool``: the
+    pools are stored (page_size, n_pages, H_kv, D), TE's SBHD cache, which the dense
+    binder this leg launches with accepts."""
     import cudnn
     import cudnn.sdpa  # noqa: F401
     from cudnn.sdpa.fwd.prepared import PreparedDenseLaunch
@@ -1500,6 +1504,8 @@ def _thd_decode_graph(*, dtype, offset_dtype, hnd, q_lens, kv_lens, H=16, KH=2, 
     scale = 1.0 / math.sqrt(d)
     k_pool, v_pool, bt = _pools(B, KH, d, P, max_pages, hnd, dtype, seed=3)
     k_c, v_c = (k_pool, v_pool) if hnd else (k_pool.permute(0, 2, 1, 3), v_pool.permute(0, 2, 1, 3))
+    if token_outer_pool:
+        k_c, v_c = (x.permute(2, 0, 1, 3).contiguous().permute(1, 2, 0, 3) for x in (k_c, v_c))
     bt4 = bt.view(B, 1, max_pages, 1)
     gen = torch.Generator(device=dev).manual_seed(11)
     # Packed (T, H, d) storage with a poisoned tail past the last token: the leg must
@@ -1635,6 +1641,17 @@ def test_graph_thd_paged_decode_rides_the_ragged_q_leg(hnd, offsets):
 
     dt = cudnn.data_type.INT32 if offsets == "int32" else cudnn.data_type.INT64
     _thd_decode_graph(dtype=torch.bfloat16, offset_dtype=dt, hnd=hnd, q_lens=[1, 1, 0, 1, 1], kv_lens=[300, 77, 129, 16, 1])
+
+
+@pytest.mark.L0
+def test_graph_thd_paged_decode_takes_a_token_outer_pool():
+    """The ragged-Q decode leg launches through the dense binder, which binds a pool stored (page_size, n_pages, H_kv, D);
+    admission keeps this plan although the native THD binder (every other THD plan) would refuse that pool."""
+    import cudnn
+
+    _thd_decode_graph(
+        dtype=torch.bfloat16, offset_dtype=cudnn.data_type.INT32, hnd=False, q_lens=[1, 1, 0, 1, 1], kv_lens=[300, 77, 129, 16, 1], token_outer_pool=True
+    )
 
 
 @pytest.mark.L0

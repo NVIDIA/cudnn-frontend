@@ -13,6 +13,7 @@ import torch
 
 from ..._config import ResolvedMoeEpConfig
 from ..._math import round_up
+from ..._types import MoeFormat
 from .._workspace import WorkspaceViews
 from ._adapter import _typed_view
 from ._backward_compile import PreparedMxfp8BackwardKernel
@@ -29,6 +30,8 @@ def validate_combine_wgrad(config: ResolvedMoeEpConfig, architecture: tuple[int,
     tuning = public.training_backward_tuning
     if architecture != (10, 7):
         raise NotImplementedError("Combine–WGrad requires a Rubin SM107 device")
+    if public.data_path.operand_format is not MoeFormat.MXFP8:
+        raise NotImplementedError("Combine–WGrad requires MXFP8 E4M3 operands")
     if (tuning.dgrad_optimization, tuning._effective_input_dedup_mode) not in {("baseline", "off"), ("rolling", "rank")}:
         raise NotImplementedError("Combine–WGrad requires baseline + off or rolling + rank backward tuning")
     if tuning.token_back_mode != "epi_warps":

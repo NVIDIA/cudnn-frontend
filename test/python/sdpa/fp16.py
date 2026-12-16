@@ -1402,6 +1402,12 @@ def _bind_as_te(cfg, pack, allocs):
     return bound
 
 
+def _refuses_nonpositive_runtime_scale(cfg, error):
+    """A plan's execute refusing the non-positive runtime attn_scale this case binds."""
+    text = str(error)
+    return bool(getattr(cfg, "runtime_attn_scale", False)) and _nonpositive_scale(cfg) and text.startswith("runtime attn_scale =") and "needs a positive attn_scale" in text
+
+
 def _run_recipe(cfg, request, cudnn_handle, recipe, name):
     """Build and run one plan that passed check_support; return a failure description or None. At build_plans only
     NotImplementedError declines (a python plan whose check_support passed and that then raises
@@ -1430,7 +1436,13 @@ def _run_recipe(cfg, request, cudnn_handle, recipe, name):
         if cfg.te_bind_natural:
             pack = _bind_as_te(cfg, pack, allocs)
         print(f"@@@@ every plan: running {name}", flush=True)
-        execute_graph(graph, pack, allocs, tensors, cudnn_handle, request, label="Forward" if cfg.is_infer else "Backward")
+        try:
+            execute_graph(graph, pack, allocs, tensors, cudnn_handle, request, label="Forward" if cfg.is_infer else "Backward")
+        except ValueError as e:
+            # A positive-only plan cannot see a runtime scale's sign at plan time; its execute refusal is the contract's decline.
+            if _refuses_nonpositive_runtime_scale(cfg, e):
+                return "declined"
+            raise
         compute_and_compare_reference(cfg, allocs, tensors, request.config.getoption("--diffs"))
         return None
     except (pytest.fail.Exception, AssertionError) as e:

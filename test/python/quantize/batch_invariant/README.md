@@ -9,8 +9,9 @@ CUDNN_DETERMINISM_GOLDENS="$PWD/quantize/batch_invariant/goldens" \
 ```
 
 [`test_mx_quantize.py`](test_mx_quantize.py) covers `mxfp8_quantize_forward` and `mxfp4_quantize_forward`, and
-[`test_nvfp4_quantize.py`](test_nvfp4_quantize.py) covers `nvfp4_quantize_forward` per tensor and per token (the global scale
-forms, the per-token scale vector and the per-tensor scale input as well). Both share the cases below:
+[`test_nvfp4_quantize.py`](test_nvfp4_quantize.py) covers `nvfp4_quantize_forward` per tensor and per token across both
+the standard NVFP4 recipe and the exact 4over6 MAE/MSE recipes (`e4m3_max` 448 and 256), including global scale forms,
+cross-stream cached device constants, CUDA Graph replay, the per-token scale vector and the per-tensor scale input. Both share the cases below:
 
 - rows are independent of the batch (replay with concurrent GPU work, reorder and duplicate, a single row, changed neighbours) for each input dtype and scale layout;
 - codes and scale bytes against an independent torch implementation of the recipe ([`quant_reference.py`](quant_reference.py));
@@ -29,5 +30,6 @@ byte for byte what `lean_cases.py` generates from the Python specs and the reduc
 schedule or the engine, regenerate it with `python quantize/batch_invariant/lean_cases.py` from `test/python`. The Lean project and the generator are
 test assets and are not part of the Python package. The L1 case needs the
 Lean toolchain pinned in `lean-toolchain` (`elan`, `lake`) and skips without it: `lake build` checks the proofs and the
-generated cases, `lake exe axioms` checks that no theorem uses `sorry` or an axiom outside Lean's standard three, and
+generated cases, `lake exe axioms` checks that no theorem uses `sorry` or an axiom outside Lean's standard three (plus
+the 24 named `native_decide` 4over6 error-term list theorems in `Axioms.lean`), and
 `lake exe quantconformance` prints the Lean model's terms, which the test compares with the Python S-expressions.
