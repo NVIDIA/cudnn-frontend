@@ -3804,6 +3804,51 @@ def test_what_a_recorded_sequence_holds_is_held_against_the_plan(monkeypatch):
         assert session.recorded is None and graphs.built[-1].released and session.python_reason == ""
 
 
+def test_the_page_says_what_is_refused_where_a_step_is_recorded():
+    """What the family README says a recording refuses is what ``census.recorded_launches`` refuses, on constructed
+    nodes whose token choice is two launches, as on a GPU.  A kernel the plan names that is missing and a sequence
+    with no launch left for the token choice each have their sentence.  ONE launch too few of PyTorch's own -- a
+    position update, the lookup, one of the token choice's two -- has none, and neither has one too many: the count
+    of the token choice is one smaller or one larger.  The page says both, and not that every launch too few is
+    refused."""
+    from model_samples import census
+
+    def site(block, kernel_id, origin, relation="exact"):
+        return census.Site(block, 0, (census.Kernel(kernel_id, origin, relation, 1 if relation == "exact" else None),))
+
+    sites = [
+        site("embedding", "embedding_gather", "PyTorch"),
+        site("add_norm_quantize", "add_norm_quant", "cuDNN FE"),
+        site("linear_attention.step", "gdn_decode_fused", "cuDNN FE"),
+        site("token_choice", "pytorch", "PyTorch", relation="host"),
+    ]
+    norm, step = "cudnn_kernel_cutlass_frost_add_rms_norm_quant_h64", "cudnn_kernel_cutlass_frost_gdn_decode_fused_Cfg"
+    own = ("kernel", "_ZN2at6native29vectorized_elementwise_kernelILi2E")  # a kernel of PyTorch's, as a node names it
+    blocks, choice, tail = [own, ("kernel", norm), ("kernel", step)], [own, own], [("copy", ""), own, own, own]
+
+    def held(nodes):
+        counts, sentences = census.recorded_launches(nodes, sites, copies=1, updates=3)
+        return counts["token_choice"], sentences
+
+    assert held(blocks + choice + tail) == (2, []), "the whole sequence: the lookup, two kernels, a token choice of two, the copy, three updates"
+    # one launch too few of PyTorch's own, wherever it is missing, and one too many: no sentence, another count of the token choice
+    for fewer in (blocks + choice + tail[:-1], blocks[1:] + choice + tail, blocks + choice[:1] + tail):
+        assert held(fewer) == (1, []), "not refused: it reads as a token choice of one launch"
+    assert held(blocks + choice + [own] + tail) == (3, []), "nor is one too many: a token choice of three"
+    # what is refused: a kernel the plan names, and a sequence that leaves the token choice nothing
+    assert held(blocks[:2] + choice + tail)[1] == ["the recorded sequence holds 0 launches of gdn_decode_fused, the plan 1"]
+    (nothing,) = held(blocks + tail)[1]
+    assert nothing.endswith(": none is left for the token choice")
+    page = " ".join((MODELS / "qwen_dense" / "README.md").read_text().split())
+    assert (
+        "Where the step is recorded a sequence is refused that does not hold a kernel the plan names as often as the plan launches it, whose fill of "
+        "the reader tickets is not the stated one, or that leaves no launch for the token choice. One launch too few or too many of PyTorch's own is "
+        "not refused there: it counts as a smaller or a larger token choice, and the GPU test holds the token choice of both recorded sequences to "
+        "its two launches." in page
+    )
+    assert "A launch too few is refused" not in page
+
+
 def test_what_only_a_recording_holds_is_counted_by_name_when_the_step_is_recorded(monkeypatch):
     """``census.recorded_launches`` with a row that states what only a recording holds, on the recorded step of the dense
     sample's default run as the CUDA runtime stated its 27 nodes on a compute-capability-10.0 GPU (the names of the

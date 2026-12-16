@@ -393,9 +393,11 @@ arithmetic from host integers; and what the writer outside the recordings wrote 
 nothing behind it. Each recorded sequence is held against its plan as the decode step's is: the plan's launches
 kernel by kernel, the fill of the fused step's reader tickets (sized by the sequences of the step, stated by the
 adapter), and PyTorch's own launches counted together: the lookup, the stated copies and updates behind the token
-choice, and at least one launch left for the token choice, whose launches no row states. A launch too few is refused
-where the step is recorded; a launch too many of PyTorch's own passes that count as a larger token choice, and the
-GPU test holds the token choice of both recorded sequences to its two launches.
+choice, and at least one launch left for the token choice, whose launches no row states. Where the step is recorded
+a sequence is refused that does not hold a kernel the plan names as often as the plan launches it, whose fill of the
+reader tickets is not the stated one, or that leaves no launch for the token choice. One launch too few or too many
+of PyTorch's own is not refused there: it counts as a smaller or a larger token choice, and the GPU test holds the
+token choice of both recorded sequences to its two launches.
 
 What is not recorded, and says so: more than 5 draft tokens (the recorded verify step serves 1 to 5); a session
 that verifies its caller's drafted tokens without a drafter, and a verify step that is handed its count

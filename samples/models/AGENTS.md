@@ -837,12 +837,14 @@ test, by its line).
 - The entry of the verify step sizes its reader tickets by its sequences, not by its rows: state what a recording
   holds from the entry's own arithmetic. Detector:
   `test_model_samples_census.py::test_the_fused_verify_steps_adapter_states_the_fill_of_its_reader_tickets`.
-- A fault planted in a recorded step keeps the launches the step states. One that drops a launch never reaches the
-  line it is planted for: the sequence is refused where it is recorded, on a GPU alone -- a host stand-in counts
-  nothing, so the same plant passes there and fails the device cell. Detector: the device cell's line `dropped`.
-- A launch MORE in a recorded sequence is not refused where the step is recorded: PyTorch's own launches are counted
-  together, and a surplus one counts as a larger token choice. Detector: the device cell's line `census`, which holds
-  the token choice of both recorded sequences to its two launches.
+- A fault planted in a recorded step keeps the launches the step states. One that drops so many of PyTorch's own
+  that none is left for the token choice never reaches the line it is planted for: the sequence is refused where it
+  is recorded, on a GPU alone -- a host stand-in counts nothing, so the same plant passes there and fails the device
+  cell. Detector: the device cell's line `dropped`.
+- A launch MORE in a recorded sequence, or ONE fewer of PyTorch's own, is not refused where the step is recorded:
+  PyTorch's own launches are counted together, and a surplus one counts as a larger token choice, a missing one as a
+  smaller. Detector: the device cell's line `census`, which holds the token choice of both recorded sequences to its
+  two launches; on the host `test_the_page_says_what_is_refused_where_a_step_is_recorded`.
 - The tail a recorded step leaves is read behind a replay. Behind a last step launched from Python the buffers hold
   what the last replay left, not the request's end: the parts are then not judged, and the line says so. Detector:
   `test_the_tail_of_a_recorded_verify_step_is_judged_behind_a_replay_alone`.
