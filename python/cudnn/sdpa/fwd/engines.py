@@ -5071,6 +5071,9 @@ def _sm100_d256_mxfp8_spec() -> EngineSpec:
         cgas=frozenset({1}),
         cgas_by_d_shape=(),
         split_cgas_by_d_shape=(),
+        # The d256 kernel does not pass qh_per_kh / seqlen_kv to every scheduler decode, which SCHED_LPT_L2 needs.
+        sched_policies=frozenset({SCHED_NATURAL, SCHED_LPT}),
+        sched_policies_by_d_shape=(),
     )
     return EngineSpec(_D256_MXFP8_SINGLE_Q, capabilities, partial(lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs))
 
