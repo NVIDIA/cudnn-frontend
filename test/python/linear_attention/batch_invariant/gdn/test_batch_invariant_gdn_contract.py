@@ -898,6 +898,7 @@ def test_side_stream_pool_allocation_is_ordered_by_init_order(gdn_device, settle
     # gc.collect() takes, so a delay that ran out first is retried with a longer one.
     for delay in (sched.DELAY, 4 * sched.DELAY, 16 * sched.DELAY):
         with torch.cuda.stream(stream_a):
+            out_b.fill_(float("nan"))  # a retry must not pass on the previous attempt's store
             transient_pool = torch.zeros(2, HV, D, D, device=gdn_device)
             transient_pool[0].copy_(s0)
             r_pre = cudnn.ops.gated_delta_net_forward(*tok_pre, batch_invariant=True, initial_state=transient_pool, state_indices=slot0, prefix_lens=pre_zero)[
