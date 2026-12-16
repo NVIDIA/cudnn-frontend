@@ -740,7 +740,9 @@ for replay, batch-invariance, and stress-test results.
   `MoeEpConfig(batch_invariant=True)`. Keep the GPU architecture, EP topology,
   operand format (MXFP8 E4M3 or E5M2), activation, expert weights, ordered
   expert IDs, routing scores and clamp fixed. Use BF16 combine, static
-  scheduling and enough receive capacity for every route. The contract
+  scheduling and enough receive capacity for every route. For BF16 and
+  FP32 inputs, rollout and training quantize the logical activation values,
+  including the sign of a PyTorch negative view. The contract
   excludes saved training tensors, which depend on the routed rows.
   SM100 inference and all SM103 execution require this mode.
 

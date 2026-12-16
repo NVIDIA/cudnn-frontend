@@ -21,9 +21,10 @@ SM107 and Blackwell SM100/SM103.
   consume the resulting operands.
 - Rubin SM107 training backward supports epilogue and standalone combine and
   independent rank input deduplication with the baseline and rolling profiles.
-  Blackwell uses epilogue combine and supports rank deduplication
-  through the DS3 preset. DS3 requires epilogue combine and rank deduplication
-  on both architectures.
+  The DS3 preset requires epilogue combine and rank deduplication.
+- Blackwell backward uses epilogue combine. Rank deduplication requires
+  the DS3 preset on SM100 with the qualified EP4 workload, MXFP8 combine
+  and `batch_invariant=False`. SM103 requires BF16 combine and cannot use DS3.
 - Rank input deduplication requires a full-topology receive pool and fewer
   than `2**22` required padded rows.
 - BF16 output with BF16 or MXFP8 combine

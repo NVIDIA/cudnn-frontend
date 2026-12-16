@@ -104,6 +104,8 @@ def _check_rollout_and_training(rank, world_size, device, group, *, operand_form
         for fmt, activation in activations.items():
             first = snapshot(run(activation))
             assert_bitwise(run(activation), first, f"{fmt} training replay")
+            if world_size == 1 and isinstance(activation, torch.Tensor):
+                assert_bitwise(run(torch._neg_view(-activation)), first, f"{fmt} training negative view")
             expected[fmt] = first["output"]
             assert torch.count_nonzero(expected[fmt]) > 0
             # Compare the independent MXFP8 numerical reference separately from cross-role byte equality.
@@ -142,6 +144,10 @@ def _check_rollout_and_training(rank, world_size, device, group, *, operand_form
                 args = (_select_tokens(activation, rows), fc1, fc2, ids[rows], scores[rows])
                 for _ in range(2):
                     assert_bitwise({"output": rollout(*args)}, {"output": expected[fmt][rows]}, f"{fmt} rows={selection}")
+                if world_size == 1 and len(selection) > 1 and isinstance(activation, torch.Tensor):
+                    view = torch._neg_view(-args[0])
+                    resolved = snapshot({"output": rollout(view.resolve_neg(), *args[1:])})
+                    assert_bitwise({"output": rollout(view, *args[1:])}, resolved, f"{fmt} rollout negative view")
 
         if world_size == 1 and operand_format == "mxfp8_e5m2":
             row = slice(64, 65)

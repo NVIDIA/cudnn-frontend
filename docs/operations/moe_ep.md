@@ -171,9 +171,10 @@ architecture:
 - On Rubin SM107 both use M16 traversal and scaled FP8 conversion and require
   compiling for `sm_107a`, which is the default when `CUTE_DSL_ARCH` is unset.
 - On Blackwell SM100 both keep the portable FP8 conversion and `"rolling"`
-  keeps M1 traversal. `"ds3_ep4_pattern"` is qualified only for the DS3 EP4
-  workload; `prepare_training()` raises `NotImplementedError` for other
-  workloads.
+  keeps M1 traversal. `"ds3_ep4_pattern"` requires the qualified DS3 EP4
+  workload with `combine_format="mxfp8"`. For other workloads,
+  `prepare_training()` raises `NotImplementedError` for this preset.
+- SM103 always requires BF16 combine, so it cannot use `"ds3_ep4_pattern"`.
 
 For example:
 
@@ -927,9 +928,11 @@ new operator preparation; caller-address changes require recapture.
   deduplication with `"baseline"` and `"rolling"`.
 - Blackwell SM100 supports ordinary training. Set `batch_invariant=True`
   for inference on SM100 and for both inference and training on SM103.
-  Both targets use the Blackwell training kernels. Backward uses epilogue
-  combine and supports rank deduplication through the DS3 preset.
-  Other backward transport configurations raise `NotImplementedError`.
+  Both targets use the Blackwell training kernels. Backward requires
+  epilogue combine and defaults to no rank deduplication. Enabling rank
+  deduplication on Blackwell requires the DS3 preset on SM100 with the
+  qualified EP4 workload, MXFP8 combine and `batch_invariant=False`.
+  Unsupported backward transport modes raise `NotImplementedError`.
   Neither target has a vendored WGrad kernel.
 - Other compute capabilities raise `NotImplementedError`.
 - `CUTE_DSL_ARCH` must name the device's target (`sm_107a`, `sm_100a` or

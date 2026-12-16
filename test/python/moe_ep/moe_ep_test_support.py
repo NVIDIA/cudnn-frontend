@@ -70,7 +70,7 @@ __all__ = [
 # Data
 
 
-def make_forward_inputs(device: torch.device):
+def make_forward_inputs(device: torch.device, *, operand_format: str = "mxfp8"):
     """Build one deterministic MXFP8 forward case."""
 
     generator = torch.Generator(device=device).manual_seed(20260811)
@@ -78,6 +78,7 @@ def make_forward_inputs(device: torch.device):
     activation = quantize_mxfp8(
         torch.randn(tokens, hidden, generator=generator, device=device),
         axis=1,
+        operand_format=operand_format,
     )
     fc1_weight = quantize_mxfp8(
         torch.randn(
@@ -89,6 +90,7 @@ def make_forward_inputs(device: torch.device):
         )
         / 8,
         axis=1,
+        operand_format=operand_format,
     )
     fc2_weight = quantize_mxfp8(
         torch.randn(
@@ -100,6 +102,7 @@ def make_forward_inputs(device: torch.device):
         )
         / 8,
         axis=1,
+        operand_format=operand_format,
     )
     topk_idx = torch.tensor(
         [[0, 1], [1, 0], [0, 1], [1, 0], [0, 1]],
@@ -1400,7 +1403,7 @@ def _assert_grouped_wgrads_match_reference(
         )
 
 
-def _reference_backward(config) -> MoeEpReference:
+def _reference_backward(config, *, operand_format="mxfp8") -> MoeEpReference:
     options = dict(config)
     for production_only in (
         "drop_on_overflow",
@@ -1413,8 +1416,8 @@ def _reference_backward(config) -> MoeEpReference:
         "tuning",
     ):
         options.pop(production_only, None)
-    options["intermediate_format"] = "mxfp8"
-    options["backward_operand_format"] = "mxfp8"
+    options["intermediate_format"] = operand_format
+    options["backward_operand_format"] = operand_format
     return MoeEpReference(**options)
 
 
@@ -1438,10 +1441,12 @@ def _fixed_training_weights(args):
         w2_transpose=_quantize_plain_mxfp8(
             dense_fc2.transpose(1, 2).contiguous(),
             axis=1,
+            operand_format=forward.fc2.format,
         ),
         w1_transpose=_quantize_plain_mxfp8(
             dense_fc1.transpose(1, 2).contiguous(),
             axis=1,
+            operand_format=forward.fc1.format,
         ),
     )
     return forward, backward

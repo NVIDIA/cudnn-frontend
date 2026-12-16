@@ -1537,6 +1537,47 @@ shared-memory-poisoned launches matched the independent reference bitwise.
 The unsafe control produced a mismatch in all 200 launches. SM103 and SM107
 remain unverified.
 
+### MoeEp staging and Blackwell EP1 backward (2026-12-16 UTC)
+
+The staging fixes on top of `093679382` were tested with cuDNN 9.29.0,
+PyTorch 2.15.0+cu132, CuTe DSL 4.8.1 (CUDA 13.4 compiler) and TVM FFI
+0.1.15.post2. Both EP1 forward formats matched their existing goldens.
+BF16 and FP32 negative views matched resolved inputs byte for byte across
+rollout and training. For each input and payload dtype pair the stager
+compiled once across 1, 17, 129, 17 and 0 live tokens, including a first
+row with strides (1, 1). The original stager compiled three times and
+failed the negative-view comparison.
+
+| Device | L0 | L1 |
+|---|---|---|
+| SM100 DRIVE P2021, 68 SMs | 48 passed, 2 EP2 cases skipped on one GPU | 1 passed with SM100 as the nondefault device |
+| SM107, 204 SMs | 8 passed | 2 CUDA Graph cases passed |
+
+The new Blackwell EP1 tests compare BF16 dX and FP32 routing gradients to
+an independent E4M3 or E5M2 reference after batch-invariant forward (5 tokens,
+2 experts, H=128, I=256, top-k 2). Replay with a negative view of the same
+upstream gradient checks output, dX and live WGrad operand bytes. FP32 dprob
+uses a numerical tolerance because its reduction uses atomics. Backward
+batch invariance remains unverified. SM103 passed host-side forward and
+backward kernel construction for both formats. No SM103 GPU was available.
+
+From `test/python`, with golden recording disabled:
+
+```bash
+export CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens"
+# SM100
+export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=3
+python -m pytest -n0 -m L0 -q -rs --tb=short moe_ep/test_moe_ep_{forward,backward,batch_invariance}.py \
+  -k "batch_invariant or ds3 or prepared_kernels_stay_on_integrated_upstream_modes or mxfp8_training_input_bypasses_quantization_stager"
+CUDA_VISIBLE_DEVICES=0,3 python -m pytest -n0 -m L1 -q -rs --tb=short moe_ep/test_moe_ep_batch_invariance.py -k heterogeneous_device
+# SM107
+export CUDA_VISIBLE_DEVICES=0
+python -m pytest -n0 -m L0 -q -rs --tb=short moe_ep/test_moe_ep_{batch_invariance,backward,determinism}.py \
+  -k "batch_invariant_activation_staging_bytes or inference_router_tail or (ep1 and batch_invariant_rollout)"
+python -m pytest -n0 -m L1 -q -rs --tb=short moe_ep/test_moe_ep_determinism.py \
+  'moe_ep/test_moe_ep_backward.py::test_discrete_training_forward_backward_and_graph_match_reference[forward-default-baseline]'
+```
+
 ### MoeEp batch-invariant forward on MegaMoE `08f5a3f5` (2026-12-15 PT)
 
 The [rollout and training tests](../moe_ep/test_moe_ep_batch_invariance.py)

@@ -13,8 +13,16 @@ from ..._math import round_up
 from ._launch import _to_cute
 
 
+def _stage_rows(tensor: torch.Tensor, assumed_align: int):
+    # Contiguous singleton dimensions may have arbitrary strides. Keep the same
+    # row-major ABI even when a single token is the first call to compile.
+    if 1 in tensor.shape:
+        tensor = tensor.as_strided(tensor.shape, (tensor.shape[1], 1))
+    return _to_cute(tensor, assumed_align=assumed_align, dynamic_layout=False).mark_compact_shape_dynamic(mode=0, stride_order=(0, 1))
+
+
 class Mxfp8TrainingStager:
-    """Own one compile cache; steady-state staging is allocation-free."""
+    """Reuse one staging kernel across live token counts for each input and output format."""
 
     def __init__(self, hidden: int, top_k: int) -> None:
         self.hidden = int(hidden)
@@ -109,40 +117,27 @@ class Mxfp8TrainingStager:
         if token_count == 0:
             return
 
-        logical_sf_columns = self.hidden // 32
         import cuda.bindings.driver as cuda
 
         stream = torch.cuda.current_stream(source.device)
+        # CuTe reads storage directly. A contiguous PyTorch view can still carry a lazy negation.
         args = (
-            _to_cute(source, assumed_align=source.element_size(), dynamic_layout=False),
-            _to_cute(topk_idx, assumed_align=4, dynamic_layout=False),
-            _to_cute(topk_weights, assumed_align=4, dynamic_layout=False),
-            _to_cute(output[:token_count], dynamic_layout=False),
-            _to_cute(
-                output_sf[:token_count, :logical_sf_columns],
-                assumed_align=4,
-                dynamic_layout=False,
-            ),
-            _to_cute(
-                output_topk_idx[:token_count],
-                assumed_align=4,
-                dynamic_layout=False,
-            ),
-            _to_cute(
-                output_topk_weights[:token_count],
-                assumed_align=4,
-                dynamic_layout=False,
-            ),
+            _stage_rows(source.resolve_neg(), source.element_size()),
+            _stage_rows(topk_idx.resolve_neg(), 4),
+            _stage_rows(topk_weights.resolve_neg(), 4),
+            _stage_rows(output, 16),
+            _stage_rows(output_sf, 4),
+            _stage_rows(output_topk_idx, 4),
+            _stage_rows(output_topk_weights, 4),
             cuda.CUstream(stream.cuda_stream),
         )
         key = (
             source.device.index,
             source.dtype,
             output.dtype,
-            token_count,
             self.hidden,
             self.top_k,
-            tuple(output_sf.stride()),
+            output_sf.shape[1],
         )
         with self._lock:
             compiled = self._compiled.get(key)

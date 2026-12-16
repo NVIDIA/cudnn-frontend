@@ -73,6 +73,7 @@ from cudnn.moe_ep._validation import (
     validate_training_non_aliasing,
 )
 from cudnn.moe_ep.api import _resolve_training_device
+from determinism_utils import assert_bitwise, snapshot
 from moe_ep.moe_ep_distributed_workers import (
     _distributed_backward_worker,
     _distributed_ds3_numerics_worker,
@@ -93,22 +94,28 @@ from moe_ep.moe_ep_test_support import (
     _dense_wgrads_from_operands,
     _fixed_training_reference,
     _fixed_training_weights,
+    _forward_config,
     _grad_output,
     _interleave_fc1_wgrad,
     _join_spawned_with_deadline,
     _make_discrete_training_weights,
     _make_forward_case,
     _moe_ep_config,
+    _mxfp8_test_device,
     _poison_pre_reduced_for_test,
     _poison_training_outputs_for_test,
+    _reference_args,
+    _reference_backward,
     _require_distributed_sm107,
     _require_distributed_training,
     _run_isolated,
+    _run_stateless_training_step,
     _run_training_wgrad,
     _sm107_device,
     _training_abi_prepared,
     _training_config,
     _training_device,
+    _training_operand_replay_tensors,
     _training_prepared_pair,
     make_forward_inputs,
     quantize_mxfp8,
@@ -2030,29 +2037,44 @@ def test_training_weight_staging_uses_singleton_expert_abi_strides():
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("payload_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
 def test_batch_invariant_activation_staging_bytes_and_route_tail(dtype, payload_dtype):
+    from unittest.mock import patch
+
+    import cutlass.cute as cute
     from cudnn.moe_ep._megamoe_backend.mxfp8._training_stage import Mxfp8TrainingStager
-    from moe_ep.moe_ep_test_support import _mxfp8_test_device
 
     device = _mxfp8_test_device(1, architectures=((10, 0), (10, 3), (10, 7)))
-    capacity, hidden, top_k = 5, 128, 2
+    capacity, hidden, top_k = 129, 128, 2
     # Midpoints adjacent to 1 and different binades exercise both ties-to-even directions.
     limit = torch.finfo(payload_dtype).max
     ulp = torch.finfo(payload_dtype).eps
     block = torch.tensor([limit, -limit, 1.0 + ulp / 2, -(1.0 + 1.5 * ulp)], device=device).repeat(8)
-    source = torch.empty(hidden + 1, device=device, dtype=dtype)[1:].view(1, hidden)
+    source = torch.empty(capacity * hidden + 1, device=device, dtype=dtype)[1:].view(capacity, hidden)
     source.copy_(torch.cat((torch.zeros_like(block), block, block * 2, block * 32)))
     assert source.data_ptr() % 16 == source.element_size()
     payload = torch.empty((capacity, hidden), device=device, dtype=payload_dtype)
-    scales = torch.empty((128, 16), device=device, dtype=torch.float8_e8m0fnu)
+    scales = torch.empty((256, 16), device=device, dtype=torch.float8_e8m0fnu)
     ids = torch.ones((capacity, top_k), device=device, dtype=torch.int32)
     scores = torch.ones((capacity, top_k), device=device)
-    Mxfp8TrainingStager(hidden, top_k).stage(source, ids[:1], scores[:1], payload, scales, ids, scores)
-
     expected = torch.cat((torch.zeros_like(block), block.repeat(3))).to(payload.dtype)
-    assert torch.equal(payload[0].view(torch.uint8), expected.view(torch.uint8))
-    assert scales[0, :4].view(torch.uint8).tolist() == [0, 127, 128, 132]
-    assert ids[0].tolist() == [1, 1]
-    assert ids[1:].eq(-1).all()
+    expected_sf = torch.tensor([0, 127, 128, 132], device=device, dtype=torch.uint8)
+    stager = Mxfp8TrainingStager(hidden, top_k)
+    with patch.object(cute, "compile", wraps=cute.compile) as compile_kernel:
+        for count in (1, 17, capacity, 17, 0):
+            ids.fill_(1)
+            payload.view(torch.uint8).fill_(0x42)
+            scales.view(torch.uint8).fill_(0x42)
+            # A single transposed row is contiguous with strides (1, 1).
+            live = source[0, :, None].T if count == 1 else source[:count]
+            live_ids, live_scores = ids[:count], scores[:count]
+            if count == capacity:
+                live_ids, live_scores = torch._neg_view(-live_ids), torch._neg_view(-live_scores)
+            stager.stage(live, live_ids, live_scores, payload, scales, ids, scores)
+            assert torch.equal(payload[:count].view(torch.uint8), expected.view(torch.uint8).expand(count, -1))
+            assert torch.equal(scales[:count, :4].view(torch.uint8), expected_sf.expand(count, -1))
+            assert ids[:count].eq(1).all()
+            assert scores[:count].eq(1).all()
+            assert ids[count:].eq(-1).all()
+        compile_kernel.assert_called_once()
 
 
 @pytest.mark.L0
@@ -2706,6 +2728,40 @@ def test_ds3_prepares_qualified_upstream_kernel(
     assert prepared.kernel.resolved_dgrad_config["schedule_mode"] == "phase_interleave"
     # The mode actually built: an explicit "rank" never falls back to "off".
     assert prepared.kernel.input_dedup_mode == "rank"
+
+
+@pytest.mark.L0
+@pytest.mark.gpu_exclusive
+@pytest.mark.parametrize("operand_format", ["mxfp8", "mxfp8_e5m2"], ids=["e4m3", "e5m2"])
+def test_blackwell_ep1_backward_after_batch_invariant_forward_matches_reference(operand_format):
+    device = _mxfp8_test_device(1, architectures=((10, 0), (10, 3)))
+    args = make_forward_inputs(device, operand_format=operand_format)
+    args = (*args[:4], args[4].float())
+    tokens = args[0].shape[0]
+    grad_output = _grad_output(device, tokens, seed=20260911)
+
+    reference = _reference_backward(_forward_config(generate_c=True), operand_format=operand_format)
+    reference_args = _reference_args(args)
+    expected_y, fc1_c, routes = reference(*reference_args)
+    expected_grads = reference.backward(grad_output, *reference_args[1:], fc1_c, routes, quantized_router_grad=True)
+
+    config = _training_public_config(batch_invariant=True, operand_format=operand_format, max_tokens_per_rank=tokens, physical_recv_pool_rows=None)
+    with MoeEp(config) as op:
+        requirements = op.prepare_training(device=device)
+        source = _fixed_training_weights(args)
+        forward, backward = _allocate_training_weight_staging(source)
+        weights = op.pack_forward_weights(source[0], out=forward), op.pack_backward_weights(source[1], out=backward)
+
+        def run(dy):
+            outputs = _allocate_stateless_training_outputs(requirements, device, op.training_symmetric_buffers())
+            y, dx, dprob, operands = _run_stateless_training_step(op, args, dy, weights, outputs)
+            _assert_matches_reference(y, expected_y)
+            # FP32 dprob uses atomic reductions and is checked numerically on each launch.
+            _assert_backward_matches((dx, dprob), expected_grads, args[3])
+            return {"output": y, "dx": dx, **_training_operand_replay_tensors(operands, ("fc1_a", "fc1_b", "fc2_a", "fc2_b"))}
+
+        first = snapshot(run(grad_output))
+        assert_bitwise(run(torch._neg_view(-grad_output)), first, "Blackwell EP1 training replay with a negative grad_output view")
 
 
 @pytest.mark.L1
