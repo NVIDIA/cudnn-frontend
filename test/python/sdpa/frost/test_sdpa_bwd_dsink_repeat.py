@@ -292,3 +292,72 @@ def test_composite_refuses_bad_sink_binding_before_writing(bad):
         torch.cuda.synchronize()
         for n, t in canary.items():
             assert bool((t == 7.0).all()), f"{g.get_plan_name_at_index(i)}: {n} written before the refusal"
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("role,ragged", [("dq", False), ("dk", False), ("dv", False), ("dbias", False), ("dq", True)])
+def test_composite_dsink_gradient_overlap_before_launch(role, ragged, monkeypatch):
+    from types import SimpleNamespace
+
+    from cudnn.frost import compiled_cache
+    from cudnn.sdpa.bwd import dsink_pass
+    from cudnn.sdpa.bwd.kernels import dsink_pass as kernels
+    from cudnn.sdpa.fwd.prepared import BufferFacts, _set_native_fact
+
+    # Synthetic addresses exercise the real composite builder and pass binder without compiling or launching kernels.
+    calls = []
+    monkeypatch.setattr(kernels, "compile_pass", lambda *args: lambda *frame: calls.append("sink"))
+    monkeypatch.setattr(compiled_cache, "positional_entry", lambda artifact: artifact)
+    buffers = {}
+
+    def tensor(dim, stride, dt=IO):
+        uid = len(buffers)
+        dtype = {cudnn.data_type.FLOAT: torch.float32, cudnn.data_type.INT32: torch.int32, IO: torch.bfloat16}[dt]
+        span = 1 + sum((n - 1) * st for n, st in zip(dim, stride))
+        buffers[uid] = BufferFacts(0x10000 + uid * 0x1000, str(dtype).split(".")[-1], (2, 0), span, (span,), (1,))
+        return SimpleNamespace(get_uid=lambda: uid, get_dim=lambda: dim, get_stride=lambda: stride, get_data_type=lambda: dt)
+
+    dim, stride = (1, 2, 2, 8), (32, 16, 8, 1)
+    stats_dim, stats_stride = (1, 2, 2, 1), (4, 2, 1, 1)
+    sink_dim, sink_stride = (1, 2, 1, 1), (16, 8, 1, 1)
+    facts = SimpleNamespace(b=1, h_q=2, s_q=2, d_v=8, thd=ragged, dtype=IO, padded=ragged, max_total_seq_len_q=2)
+    facts.o_t, facts.do_t = tensor(dim, stride), tensor(dim, stride)
+    facts.stats_t = tensor(stats_dim, stats_stride, cudnn.data_type.FLOAT)
+    facts.sink_t = tensor(sink_dim, sink_stride, cudnn.data_type.FLOAT)
+    facts.dsink_t = tensor(sink_dim, sink_stride, cudnn.data_type.FLOAT)
+    # Pitched gradients have one 16-byte row run in each 32-byte period.
+    facts.dq_t, facts.dk_t, facts.dv_t = (tensor(dim, (64, 32, 16, 1)) for _ in range(3))
+    facts.dbias_t = tensor((1, 2, 2, 2), (8, 4, 2, 1), cudnn.data_type.FLOAT) if role == "dbias" else None
+    if ragged:
+        facts.seq_q_t = tensor((1,), (1,), cudnn.data_type.INT32)
+        facts.dq_t.ragged_offset = object()
+    main = SimpleNamespace(execute=lambda *args: calls.append("main"))
+    launch, _ = dsink_pass.build_launch(facts, {"o": (dim, stride), "dO": (dim, stride)}, (stats_dim, stats_stride), {}, main, 256, 0)
+    pack = SimpleNamespace(native=cudnn._pybind_module.VariantPackNative(len(buffers)), index_of=lambda uid: uid, overridden=())
+    for uid, f in buffers.items():
+        _set_native_fact(pack.native, uid, f)
+
+    dsink_uid = facts.dsink_t.get_uid()
+    gradient = buffers[getattr(facts, role + "_t").get_uid()]
+    end = gradient.ptr + gradient.span * (4 if role == "dbias" else 2)
+
+    def execute(ptr):
+        _set_native_fact(pack.native, dsink_uid, buffers[dsink_uid]._replace(ptr=ptr))
+        launch.execute(pack, 0x100000, None, 17)
+
+    execute(end)  # adjacent, not overlapping
+    assert calls == ["main", "sink"]
+    calls.clear()
+    if role != "dbias" and not ragged:
+        execute(gradient.ptr + 16)  # dSink's strided words fit in the gradient's row gaps
+        assert calls == ["main", "sink"]
+        calls.clear()
+    invalid = [gradient.ptr, end - 4, gradient.ptr - 32]
+    if ragged:
+        invalid.append(gradient.ptr + 16)  # ragged origins can place rows in the apparent gaps
+    for ptr in invalid:
+        with pytest.raises(ValueError, match=f"dsink overlaps {role}"):
+            execute(ptr)
+        assert not calls, "overlap must be refused before the main chain or pass launches"
+    execute(end)
+    assert calls == ["main", "sink"]

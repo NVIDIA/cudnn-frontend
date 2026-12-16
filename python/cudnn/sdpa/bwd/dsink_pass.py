@@ -11,7 +11,7 @@ lowering builds the row's adapter without the sink ports and runs :func:`build_l
 import math
 from types import SimpleNamespace
 
-from .prepared import BwdLaunchSpec, Operand, PreparedBwdLaunch
+from .prepared import BwdLaunchSpec, Operand, PreparedBwdLaunch, _gradients_overlap
 
 ROLES = ("o", "do", "stats", "sink", "dsink", "seq_q", "ragged_o", "ragged_do", "ragged_stats")
 # The partials grid is (chunks, H_q): H_q rides grid.y.
@@ -76,8 +76,10 @@ class SinkGradLaunch:
         self.main = main
         self.sink_pass = sink_pass
         self.offset = offset
-        # (name, uid, declared bytes, itemsize) of dQ / dK / dV, which the main chain writes before the pass reads its scratch.
+        # The main chain writes these outputs before the pass writes dSink and uses its scratch.
         self._gradients = gradients
+        self._dsink_slot = sink_pass.spec.roles.index("dsink")
+        self._dsink_operand = sink_pass.spec.operands[self._dsink_slot]
         self._gradient_indices = None
 
     @property
@@ -93,23 +95,31 @@ class SinkGradLaunch:
         # main chain writes any gradient, and no pass operand may sit in the main chain's scratch.
         whole = (workspace_ptr, self.offset + self.sink_pass.spec.workspace_bytes)
         frame = self.sink_pass.bind(pack, workspace_ptr + self.offset, stream_int, workspace_guard=whole)
-        self._check_gradients(pack, workspace_ptr + self.offset)
+        self._check_gradients(pack, workspace_ptr + self.offset, frame[self._dsink_slot])
         self.main.execute(pack, workspace_ptr, stream, stream_int)
         self.sink_pass.spec.fn(*frame)
 
-    def _check_gradients(self, pack, scratch_ptr):
-        """The main chain guards its own carve; this guards the pass's scratch against dQ / dK / dV."""
+    def _check_gradients(self, pack, scratch_ptr, dsink_ptr):
+        """Guard the pass's scratch and dSink against the main chain's outputs before either launch."""
         from cudnn.sdpa.fwd.prepared import facts_of_roles
 
         scratch_bytes = self.sink_pass.spec.workspace_bytes
-        if scratch_bytes <= 0:
-            return
+        dsink = (dsink_ptr, self._dsink_operand.span * self._dsink_operand.itemsize, self._dsink_operand)
         if self._gradient_indices is None:
             self._gradient_indices = [pack.index_of(uid) for _, uid, _, _ in self._gradients]
-        for (name, _, declared, itemsize), f in zip(self._gradients, facts_of_roles(pack, self._gradient_indices)):
-            extent = min(declared, f.span * itemsize) if f.span >= 0 else declared
-            if f.ptr < scratch_ptr + scratch_bytes and scratch_ptr < f.ptr + extent:
+        for (name, _, op, ragged), f in zip(self._gradients, facts_of_roles(pack, self._gradient_indices)):
+            extent = (min(op.span, f.span) if f.span >= 0 else op.span) * op.itemsize
+            if scratch_bytes > 0 and f.ptr < scratch_ptr + scratch_bytes and scratch_ptr < f.ptr + extent:
                 raise ValueError(f"sdpa_bwd_dsink_pass: caller workspace overlaps {name}")
+            if ragged:
+                # Device-resident origins can move runs away from their declared batch stride.
+                # Only the bound storage extent can establish disjointness without reading them.
+                extent = f.span * op.itemsize if f.span >= 0 else extent
+                overlaps = extent > 0 and f.ptr < dsink[0] + dsink[1] and dsink[0] < f.ptr + extent
+            else:
+                overlaps = extent > 0 and _gradients_overlap(dsink, (f.ptr, extent, op))
+            if overlaps:
+                raise ValueError(f"sdpa_bwd_dsink_pass: dsink overlaps {name}")
 
 
 def build_launch(facts, ports, stats_geom, ragged, main, main_workspace_bytes, device_index):
@@ -190,7 +200,10 @@ def build_launch(facts, ports, stats_geom, ragged, main, main_workspace_bytes, d
     )
     offset = -(-int(main_workspace_bytes) // _WORKSPACE_ALIGNMENT) * _WORKSPACE_ALIGNMENT
     gradients = []
-    for name, t in (("dq", facts.dq_t), ("dk", facts.dk_t), ("dv", facts.dv_t)):
+    for name, t in (("dq", facts.dq_t), ("dk", facts.dk_t), ("dv", facts.dv_t), ("dbias", facts.dbias_t)):
         if t is not None:
-            gradients.append((name, t.get_uid(), _span(t.get_dim(), t.get_stride()) * io.itemsize, io.itemsize))
+            dtype = ga.to_torch_dtype(t.get_data_type())
+            dim, stride = tuple(t.get_dim()), tuple(t.get_stride())
+            op = Operand(_dtype_name(dtype), dim, stride, _span(dim, stride), dtype.itemsize, dtype.itemsize)
+            gradients.append((name, t.get_uid(), op, getattr(t, "ragged_offset", None) is not None))
     return SinkGradLaunch(main, PreparedBwdLaunch(spec, binding), offset, tuple(gradients)), offset + workspace
