@@ -7,17 +7,18 @@
 from importlib import import_module
 
 _EXPORT_MODULES = {
-    "batch_invariant_recurrent_kda_forward": ".kda",
-    "batch_invariant_recurrent_kda_extend_forward": ".kda",
-    "batch_invariant_recurrent_kda_verify_forward": ".kda",
-    "accept_batch_invariant_recurrent_kda_tokens": ".kda",
-    "reset_batch_invariant_recurrent_kda_state": ".kda",
+    "gated_delta_net_forward": ".gdn.api",
+    "kimi_delta_attention_forward": ".kda",
+    "kimi_delta_attention_extend_forward": ".kda",
+    "kimi_delta_attention_verify_forward": ".kda",
+    "kimi_delta_attention_accept_tokens": ".kda",
+    "kimi_delta_attention_reset_state": ".kda",
 }
 
 __all__ = list(_EXPORT_MODULES)
 
 
-def __getattr__(name):
+def __getattr__(name: str):
     if name in _EXPORT_MODULES:
         value = getattr(import_module(_EXPORT_MODULES[name], __name__), name)
         globals()[name] = value

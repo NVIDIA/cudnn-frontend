@@ -167,10 +167,16 @@ def test_runtime_attn_scale_thd_matches_static_on_rubin(scale):
 
 @pytest.mark.L0
 @pytest.mark.parametrize("d,dv", [(128, 128), (192, 128)], ids=["d128", "d192"])
-def test_runtime_attn_scale_is_not_served_on_the_kernel_pair(d, dv):
-    """The pair heads require a finite positive compiled-in scale: the MXFP8 pair row is not offered a runtime scale."""
+def test_runtime_attn_scale_on_the_kernel_pair_is_positive_only(d, dv):
+    """The pair heads compile a finite positive scale: a positive runtime value is bit-identical to the plan of a graph that
+    declares it, and a value <= 0 is refused at execute, naming attn_scale."""
     _require_d256_row()
-    g, *_ = mx100._build_graph(1, 2, 2, 256, 256, d=d, dv=dv, runtime_scale=True)
-    g.create_execution_plans([cudnn.heur_mode.A])
-    names = [g.get_plan_name_at_index(i) for i in range(g.get_execution_plan_count())]
-    assert not any(n.startswith("sdpa_bwd_sm100_mxfp8_pair") for n in names), names
+    case = dict(hq=8, hkv=2, sq=257, skv=256, causal=True, d=d, dv=dv)
+    scale = 0.125  # FP32-exact: the static graph and the runtime tensor carry the same value
+    runtime = mx100._run(scale_value=scale, runtime_scale=True, **case)
+    static = mx100._run(scale_value=scale, **case)
+    for got, ref in zip(_bits(runtime), _bits(static)):
+        torch.testing.assert_close(got, ref, rtol=0, atol=0)
+    for bad in (-scale, 0.0):
+        with pytest.raises(ValueError, match="attn_scale"):
+            mx100._run(scale_value=bad, runtime_scale=True, **case)

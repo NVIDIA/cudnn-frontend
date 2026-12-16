@@ -1430,7 +1430,14 @@ def _run_recipe(cfg, request, cudnn_handle, recipe, name):
         if cfg.te_bind_natural:
             pack = _bind_as_te(cfg, pack, allocs)
         print(f"@@@@ every plan: running {name}", flush=True)
-        execute_graph(graph, pack, allocs, tensors, cudnn_handle, request, label="Forward" if cfg.is_infer else "Backward")
+        try:
+            execute_graph(graph, pack, allocs, tensors, cudnn_handle, request, label="Forward" if cfg.is_infer else "Backward")
+        except ValueError as e:
+            # A plan whose kernel compiles the scale's sign refuses a runtime attn_scale <= 0 at execute, naming it.
+            graph_scale = softmax_scales(cfg)[0]
+            if cfg.runtime_attn_scale and graph_scale is not None and graph_scale <= 0 and "attn_scale" in str(e):
+                return "declined"
+            raise
         compute_and_compare_reference(cfg, allocs, tensors, request.config.getoption("--diffs"))
         return None
     except (pytest.fail.Exception, AssertionError) as e:
