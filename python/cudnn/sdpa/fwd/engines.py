@@ -1670,6 +1670,14 @@ def launch_grid_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts",
     packing factor is per kernel flavor.
     """
     batch, heads = facts.b * (knobs.split_kv or 1), facts.h_q
+    if capabilities.implementation in (_sm100_bi_swap_owner.NAME, _sm107_bi_swap_owner.NAME):
+        # Direct grid (units, B, chunks) (one chunk per CTA); the persistent walk launches flat. The ordered fixup: (S_q, H, B).
+        split = knobs.split_kv or 1
+        if knobs.kv_chunk_split != 2 and max(facts.b, split) > _GRID_YZ_MAX:
+            return f"the swap-AB placement launches batch={facts.b} on gridDim.y and {split} KV chunks on gridDim.z, past the CUDA limit of {_GRID_YZ_MAX}"
+        if split > 1 and max(heads, facts.b) > _GRID_YZ_MAX:
+            return f"the ordered fixup launches heads={heads} and batch={facts.b} on gridDim.y/z, past the CUDA limit of {_GRID_YZ_MAX}"
+        return None
     if max(batch, heads) <= _GRID_YZ_MAX:
         return None
     if capabilities.sm_lo == 90 and facts.thd:
