@@ -5508,8 +5508,13 @@ def test_the_projection_entrys_adapter_over_a_stand_in_entry(monkeypatch):
             assert form["ROWS"] == rows and form["TOKEN_TILE"] == (8 if rows <= 8 else 16 if rows <= 16 else 32), "the token tile follows the rows"
         assert tuple(real.launch_facts(1, site).shape) == PROJECTION_SHAPE[dict(fields)["OUT_FEATURES"]], site
         assert real.launch_facts(1, site).symbols == (), "nothing is compiled on the host"
-        with pytest.raises(NotImplementedError, match=r"serves at most 32 rows per call"):
-            entry.form_for(33)
+        # past the row's range the entry runs its token-grid rendering (not specialised on a row count), which this row does not
+        # claim; past the entry's own ceiling it declines by name
+        grid_form = entry.form_for(33)
+        assert grid_form["ROWS"] == 0 and grid_form["TOKEN_TILE"] == 32 and grid_form["HOLD_TMEM"] is True
+        assert entry.form_for(8192) == grid_form, "one rendering for every row count above one token tile"
+        with pytest.raises(NotImplementedError, match=r"serves at most 8192 rows per call"):
+            entry.form_for(8193)
     other = replace(row, form=tuple(("SPLIT_K", 4) if name == "SPLIT_K" else (name, value) for name, value in row.form))
     with pytest.raises(ValueError) as declined:
         fe.Fp8ProjectionDecodeBlock(other, model, facts, {"device": "cpu"})._build("cpu", "linear_attention.qkvz")
@@ -6776,8 +6781,11 @@ def test_the_gate_up_entrys_adapter_over_a_stand_in_entry(monkeypatch):
             assert all(form[name] == value for name, value in at.form), (at.rows, count)
             assert tuple(real.launch_facts(count).shape) == (SWIGLU_SHAPE if count <= 32 else ((1, 1, 148), (192, 1, 1), 230400)), count
         assert real.launch_facts(at.rows[0]).symbols == (), "nothing is compiled on the host"
-        with pytest.raises(NotImplementedError, match=r"serves at most 64 rows per call"):
-            entry.form_for(65)
+        # past one token tile every instance runs a grid of 64-token tiles, which no row of the table claims; past the entry's own
+        # ceiling it declines by name
+        assert entry.form_for(65)["TOKEN_TILE"] == 64 and entry.form_for(8192) == entry.form_for(65)
+        with pytest.raises(NotImplementedError, match=r"serves at most 8192 rows per call"):
+            entry.form_for(8193)
     first = fe.SwigluFp4DecodeBlock(rows[0], model, facts, options)._build("cpu")
     assert first.form_for(8)["TOKEN_TILE"] == 8 and first.form_for(9)["TOKEN_TILE"] == 16, "the first row's instance past its row's range: another kernel"
     narrow = QwenDense(replace(model.geometry, hidden=4096), ("another hidden width",))
