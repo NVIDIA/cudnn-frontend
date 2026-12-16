@@ -288,17 +288,11 @@ def _div_up(a, b: int):
     """ceil(a / b) for ``a`` above INT32_MIN and a positive Python-int b, as ``-floor(-a / b)``.
 
     Never forms ``a + b - 1``, which leaves Int32 for ``a`` near INT32_MAX; DSL Int32 ``//`` floors (its ``%`` does not).
-    One floor division, a shift for a power-of-two ``b``, and no extra live value: a wider form costs the d256 forward
-    a stack frame."""
+    One floor division, a shift for a power-of-two ``b``, and no extra live value. A Python-int ``a`` stays a trace-time
+    constant."""
+    if isinstance(a, int):
+        return -(-a // b)
     return -((-a) // cutlass.Int32(b))
-
-
-def _floor_divmod(a, b: int):
-    """(floor(a / b), a - b * floor(a / b)) for a of either sign and a positive Python-int b; the remainder is in [0, b)."""
-    if b & (b - 1) == 0:
-        return a >> (b.bit_length() - 1), a & (b - 1)
-    q = a // b
-    return q, a - q * b
 
 
 def swa_kv_lo_tile(anchor_row, window_left: int, tile_n: int):
@@ -351,14 +345,11 @@ def compute_kv_loop_bounds(
         causal_diag = seq_kv_len - seqlen_q
     else:
         causal_diag = cutlass.Int32(0)
-    if cutlass.const_expr(mask_flags & (MASK_CAUSAL | MASK_SWA)):
-        # The diagonal's tile and in-tile offset. Constant offsets (tile end, band widths) go on the offset only:
-        # q_row + diag + cga_tile_m can leave Int32 when S_kv is close to INT32_MAX.
-        diag_tile, diag_rem = _floor_divmod(q_row_coord + causal_diag, tile_n)
-
     if cutlass.const_expr(mask_flags & MASK_CAUSAL):
-        kv_hi_caus = diag_tile + _div_up(diag_rem + cutlass.Int32(cga_tile_m + window_right), tile_n)
-        right = cute.math.min(right, kv_hi_caus)
+        # ceil is monotone, so min(right, ceil((anchor + c) / tile_n)) == ceil((min(anchor, S_kv - c) + c) / tile_n);
+        # the clamp keeps the sum inside Int32 when S_kv is close to INT32_MAX.
+        c_hi = cutlass.Int32(cga_tile_m + window_right)
+        right = _div_up(cute.math.min(q_row_coord + causal_diag, seq_kv_len - c_hi) + c_hi, tile_n)
 
     if cutlass.const_expr(mask_flags & MASK_SWA):
         # The whole band shifts with the diagonal: under BOTTOM_RIGHT the SWA
@@ -378,14 +369,23 @@ def compute_kv_loop_bounds(
         )
         unmasked_hi = cute.math.min(unmasked_hi, lo_pad)
     if cutlass.const_expr(mask_flags & MASK_CAUSAL):
-        lo_caus = diag_tile + (diag_rem + cutlass.Int32(window_right)) // cutlass.Int32(tile_n)
+        caus_edge = q_row_coord + causal_diag
+        if cutlass.const_expr(window_right != 0):
+            # Saturates at INT32_MAX, past every kv column; the min with unmasked_hi <= right absorbs the clamp.
+            caus_edge = cute.math.min(caus_edge, cutlass.Int32(_INT32_MAX - window_right)) + cutlass.Int32(window_right)
+        lo_caus = caus_edge // cutlass.Int32(tile_n)
         unmasked_hi = cute.math.min(unmasked_hi, lo_caus)
     unmasked_hi = cute.math.max(unmasked_hi, left)
 
     unmasked_lo = left
     if cutlass.const_expr(mask_flags & MASK_SWA):
-        # ceil((q_row + diag + cga_tile_m - 1 - window_left) / tile_n), clamped at 0 by the max below.
-        swa_unmasked_lo = diag_tile + _div_up(diag_rem + cutlass.Int32(cga_tile_m - 1 - window_left), tile_n)
+        # ceil((anchor + c) / tile_n), clamped at 0 by the max below and at right by the min after it; clamping the
+        # anchor at S_kv - c first keeps the sum inside Int32 without changing that result.
+        anchor = q_row_coord + causal_diag
+        c_lo = cga_tile_m - 1 - window_left
+        if cutlass.const_expr(c_lo > 0):
+            anchor = cute.math.min(anchor, seq_kv_len - cutlass.Int32(c_lo))
+        swa_unmasked_lo = _div_up(anchor + cutlass.Int32(c_lo), tile_n)
         unmasked_lo = cute.math.max(unmasked_lo, swa_unmasked_lo)
 
     unmasked_lo = cute.math.min(unmasked_lo, unmasked_hi)
