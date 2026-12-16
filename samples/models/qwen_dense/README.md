@@ -1311,7 +1311,8 @@ and the relation `fallback` of its records are the check's words for launches at
 nothing of the row. On every other stack, GPU class and width the
 blocks of the table that a kernel serves are reference chains
 (`torch_ref.attention_prepare`, `torch_ref.attention`, `torch_ref.quantize`, `torch_ref.add_norm_quantize`,
-`torch_ref.quantize`, `torch_ref.linear`) on a plain cache, and the chain rows serve any row count.
+`torch_ref.quantize`, `torch_ref.linear`) on a plain cache and the token choice is PyTorch's launches, and the chain
+rows serve any row count.
 A session resolves the table twice -- at one row per sequence and at the rows of a verify step, where the body of the
 first pass behind such a step runs -- and holds the two answers to one another: one row serves a block at both row
 counts, each entry makes its first launch at both before the first step, and a call is served by the plan of its
@@ -1433,7 +1434,7 @@ not.
 - With a cache of 194 positions the loaded drafter held 2,135,219,200 bytes, which is `memory_bytes(1, 194)`.
 
 **What is not here.** The drafter has a draft pass reached from the library
-(`QwenDenseDrafter.body`, `propose`, `draft`): the blocks of the table above are kernels on the checked stacks, the
+(`QwenDenseDrafter.body`, `propose`, `draft`): the blocks of the table above are kernels on the checked stacks where the table has their row, the
 embedding lookup and SiLU x up are PyTorch's own launches, and every other block is a reference chain in every stack. A session that is handed the drafter runs its passes (`Session.speculate`, in the next
 section); a run with draft tokens takes the list as `--draft-vocab FILE`, the loader as `draft_vocab=`. The drafter's table has no kernel row yet for the pair of norms in front of its first multiply, its five multiplies, its two norm + quantise calls or its gate -- four blocks, each on its reference chain -- nor for SiLU x up, which stays PyTorch's launches, nor for the token choice of a list of another size than 65,536 ids; no kernel has read these 8-bit weights. On `fe-entries` the attention core and the head are reference chains as well. The loader and the pass have run on the CPU and on one GPU class, compute capability 10.0; a class they have not
 run on is uncovered, not passing. And the 8-bit weights are held to the rule above, not to the weights another
@@ -2442,7 +2443,7 @@ multiply of a reference chain launched at six rows on compute capability 12.1, i
 of a drafter that ran on reference chains. The token choice is the sample's host path: listed, not compared.
 In a run with draft tokens the window of the verify step is the loop's own: behind the last pass it sets the proposals
 side by side and the kept token in front of them, with concatenations of PyTorch's. Where the drafter's token choice is
-a chain, its row declares them; where it is an entry's kernel, they are listed as the loop's host path at the last
+PyTorch's launches, its row declares them; where it is an entry's kernel, they are listed as the loop's host path at the last
 pass's token choice, and behind no earlier pass.
 
 What the check cannot say. A kernel name does not prove a form: a generated symbol is the kernel's name followed by the

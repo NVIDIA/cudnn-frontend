@@ -808,7 +808,7 @@ def _check(session, plain, tie_out, produced, scheduled, stream, prompt_tokens, 
 
 
 #: how the first line of a run with draft tokens ends: on a stack the family checks, where the plan decides the drafter's rows
-#: from its table, and on every other stack, where each of them is a reference chain
+#: from its table, and on every other stack, where each of them is a reference chain but the three that are PyTorch's own launches
 DRAFTER_BY_TABLE = "the drafter runs on the rows of its own table"
 DRAFTER_ON_CHAINS = "the drafter runs on reference blocks"
 #: why a block of the drafter is on its chain: the rows of the drafter's table that serve this run -- its stack, its GPU class,
