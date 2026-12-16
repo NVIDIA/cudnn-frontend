@@ -6900,16 +6900,17 @@ Golden sets, one file per byte class and token tile, each recorded after the rep
 9 files of the first three classes, recorded on cc 10.3 into the directory of the runtime that already holds the shared-expert decode
 pair's cc 10.3 set (`6451c9d94a2d4210/`), and 21 files of all seven classes, recorded on cc 10.0 on 2026-11-13 into a new runtime
 directory (`c84dd9abaee769b4/`).  Since 2026-12-15 a third set holds 6 files of the two classes of `ProjectionGeometry(16384, 5120)`
-and `ProjectionGeometry(14336, 5120)`, recorded on cc 10.7 into a new runtime directory (`1876a517df93de39/`), and a fourth set the same 6 files recorded on cc 10.3 into a
-new runtime directory (`19e34709b634fbf0/`; the two records at the end of this section).  A new set is owed with a stated reason when the split, the K tile (128 elements, four K-32
-tensor-core instructions) or the cast changes.  The cc 10.3 runtime of `6451c9d94a2d4210/` therefore has no file for the 12
+and `ProjectionGeometry(14336, 5120)`, recorded on cc 10.7 into a new runtime directory (`1876a517df93de39/`), and a fourth set
+the same 6 files recorded on cc 10.3 into a new runtime directory (`19e34709b634fbf0/`; the two records at the end of this
+section).  A new set is owed with a stated reason when the split, the K tile (128 elements, four K-32 tensor-core instructions)
+or the cast changes.  The cc 10.3 runtime of `6451c9d94a2d4210/` therefore has no file for the 12
 `test_golden` cases of the four classes added on 2026-11-13 (4 classes x rows 3 / 12 / 20): there they skip by default and fail under
 `CUDNN_DETERMINISM_GOLDENS` -- the strict check fails a missing file -- until a set of those classes is recorded on that runtime.  On
 a tree that carries the four classes, the strict command of the cc 10.3 record below reports those 12 cases as failed: missing files,
 not changed bytes.  The 9 cases of the first three classes compare against their unchanged files.
 
 GPU coverage.  The first three classes: cc 10.3 (replay, batch invariance, goldens), cc 10.7 (replay and batch invariance; no golden
-set is committed for a cc 10.7 runtime, so the golden comparison is not covered there) and, since 2026-11-13, cc 10.0 (replay, batch
+set of these three classes is committed for a cc 10.7 runtime, so their golden comparison is not covered there) and, since 2026-11-13, cc 10.0 (replay, batch
 invariance, goldens).  The four classes added on 2026-11-13: cc 10.0 (replay, batch invariance, goldens) and, for the two
 classes of `ProjectionGeometry(16384, 5120)` and `ProjectionGeometry(14336, 5120)`, since 2026-12-15 cc 10.3 and cc 10.7 (replay,
 batch invariance, goldens).  The two classes of `ProjectionGeometry(5120, 6144)` were run on neither cc 10.3 nor
@@ -7088,8 +7089,9 @@ executions and the reference).  The 6 records were inspected and copied: the run
 operand hashes and the result hashes equal those of the cc 10.0 files of `c84dd9abaee769b4/` and of the cc 10.7 files of
 `1876a517df93de39/` in 6 of 6 files -- at these two classes the kernel writes the same bytes on the three classes, at all three
 token tiles.  On the tree that carries the 6 files: `CUDNN_DETERMINISM_GOLDENS=$PWD/determinism_goldens pytest <suite> <two>` -> 150
-passed, 0 skipped (the 6 `test_golden` cases compare).  Not run on cc 10.3 on this runtime: the first three classes (their cc 10.3 set is the one of `6451c9d94a2d4210/`),
-the per-channel-row classes of these geometries, `ProjectionGeometry(5120, 6144)`, the DSL's CUDA 12.9 compiler flavor.
+passed, 0 skipped (the 6 `test_golden` cases compare).  Not run on cc 10.3 on this runtime: the first three classes (their cc 10.3
+set is the one of `6451c9d94a2d4210/`), the per-channel-row classes of these geometries, `ProjectionGeometry(5120, 6144)`, the
+DSL's CUDA 12.9 compiler flavor.
 
 ### Add + RMSNorm + quantize decode step: replay, batch invariance and goldens per numerical path and residual mode
 

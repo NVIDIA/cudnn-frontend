@@ -824,14 +824,17 @@ for replay, batch-invariance, and stress-test results.
   at split 4 and at split 2, `ProjectionGeometry(16384, 5120)` and
   `ProjectionGeometry(14336, 5120)` at split 1). Another split is another byte
   class and another entry; the status holds per entry. The evidence differs by
-  class. `ProjectionGeometry(4608, 8192)` and `ProjectionGeometry(8192, 2048)`
-  are verified on cc 10.0 (148 SMs), cc 10.3 (a GB300, 152 SMs) and cc 10.7 (a
-  VR200-class part, 212 SMs). The other three geometries are verified on
-  cc 10.0 only: the entry admits them on cc 10.3 and cc 10.7, where they have
-  not been run. Goldens are committed for one cc 10.3 runtime (the first three
-  classes) and for one cc 10.0 runtime (all seven); on any other runtime the
-  status rests on the replay and batch-invariance cells and the golden
-  comparison is not covered. The per-channel-row scale form
+  class. `ProjectionGeometry(4608, 8192)`, `ProjectionGeometry(8192, 2048)`,
+  `ProjectionGeometry(16384, 5120)` and `ProjectionGeometry(14336, 5120)` are
+  verified on cc 10.0 (148 SMs), cc 10.3 (a GB300, 152 SMs) and cc 10.7 (a
+  VR200-class part, 212 SMs). `ProjectionGeometry(5120, 6144)` is verified on
+  cc 10.0 only: the entry admits it on cc 10.3 and cc 10.7, where it has not
+  been run. Goldens are committed for one cc 10.0 runtime (all seven classes),
+  for two cc 10.3 runtimes (the first three classes on one, the classes of
+  `ProjectionGeometry(16384, 5120)` and `ProjectionGeometry(14336, 5120)` on
+  the other) and for one cc 10.7 runtime (those two classes); where a runtime
+  has no file of a class the status rests on the replay and batch-invariance
+  cells and the golden comparison is not covered. The per-channel-row scale form
   (`scale_form="per_channel_row"`: one fp32 scale per weight row times one per
   activation row, the product formed first in fp32, then the sum times it) is
   another numerics attribute fixed when the entry is built, and five more
