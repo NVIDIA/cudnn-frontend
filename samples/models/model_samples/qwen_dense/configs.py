@@ -213,8 +213,8 @@ def _verify_out_rows(stack):
             serves=f"rows {first}-{last} of 2-{max(end for group, _, end, *_ in VERIFY_OUT_ROWS if group == classes)} of a step of several tokens per sequence, "
             "the linear-attention layers' weight 5120 x 6144",
             band="bf16_rounding",
-            # the class this geometry of the entry has run on (its determinism row: verified on compute capability 10.0,
-            # admitted and unverified on the other 10.x classes)
+            # the class the entry's determinism row verifies this geometry on (compute capability 10.0; admitted and
+            # unverified on the other 10.x classes, where the verify cells of the tests run it and the gate is not set)
             batch_invariant=tuple(c for c in classes if c == "cc10.0"),
             # the kernel of this call, stated whole and never left to the entry's pick: the K slices and the ring
             # depth of the row range, the weight tile of 64 rows, the token tile of the range, the weight stream issued
