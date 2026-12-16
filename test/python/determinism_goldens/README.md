@@ -404,9 +404,11 @@ Not covered: per-(token, KV head) scales at D256, ragged K/V (declined for NVFP4
 
 Engine 20574 offers `KV_CHUNK_SPLIT=1` under dense or padded Q: one absolute 512-key chunk per CTA pair, stored
 unnormalized (O in FP32, the scaled maximum and the row sum in two Stats planes, the init state for an empty chunk) for
-the class's ordered fixup, the same fixup 20573's splits use. `sdpa/frost/test_sdpa_fwd_bi.py` runs
-`test_d256_lookahead_split_matches_the_fused_rows` (half, FP8 and NVFP4 K/V: decode and multi-token decode offer a
-lookahead split plan, and every plan stores the dense prefill's bytes) and `test_nvfp4_kv_scale_slabs_under_warm_stress`
+the class's ordered fixup, the same fixup 20573's splits use. Where that split overfills a wave of CTA pairs, it also offers
+`KV_CHUNK_SPLIT=2`: each pair walks a run of consecutive chunks and stores each chunk's state as it finishes, so the
+fixup reads the same partials. `sdpa/frost/test_sdpa_fwd_bi.py` runs
+`test_d256_lookahead_split_matches_the_fused_rows` (half, FP8 and NVFP4 K/V: decode offers the one-chunk split and the walk on the
+lookahead pair, multi-token decode the split, and every plan stores the dense prefill's bytes) and `test_nvfp4_kv_scale_slabs_under_warm_stress`
 (a fixed NVFP4 plan refilling its packed and scale slabs 1587 times per launch against the same plan over half K/V
 holding the dequantized values: 0 wrong of 3000 warm and 3000 poisoned launches, cluster-2 control 200 of 200). The
 D256 low-bit tests that iterate every plan (`test_nvfp4_kv_phases_agree[256]`, `test_fp8_kv_d256_phases_plans_and_descales`,
