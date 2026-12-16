@@ -39,7 +39,7 @@ cudnn = pytest.importorskip("cudnn")
 import swiglu_fp4_decode_utils as U  # noqa: E402  (the operand builders, the reference and the device gate)
 from init_order_schedules import on_device, park, pooled, settled_records, spans_of, stand_ins, warm_fills  # noqa: E402, F401  (settled_records is a fixture)
 from launch_records import assert_facts_equal_the_launch  # noqa: E402
-from warm_stress import StressCase, assert_warm_stress, build_launchers, stress_validation  # noqa: E402
+from warm_stress import SENTINEL_BYTE, StressCase, assert_warm_stress, build_launchers, stress_validation, warm_stress  # noqa: E402
 
 from cudnn.frost import init_order  # noqa: E402
 from cudnn.frost.launch_facts import LaunchShape  # noqa: E402
@@ -1398,13 +1398,91 @@ def test_launch_facts_of_a_token_grid_equal_the_profilers_record(geometry, rows,
     assert k.kernel_symbols_for(64) == k.kernel_symbols_for(8192) == (record.name,) and k.kernel_symbols_for(1) == () and len(k.compiled) == 1
 
 
+OPERAND_NAMES = ("weight", "weight_scale", "activation", "activation_scale", "alpha", "out_global_scale")
+
+
+def _stress_case(name, k, ops, out, out_scale, want_out, want_scale_atoms, live, cap, refills):
+    """The warm-stress case of one entry on one set of operands.  The listed outputs are the two tensors the kernel itself writes,
+    never a copy made behind the launch: the harness refills what is listed in front of every launch, so a launch that skips a
+    store leaves the fill where the reference has a byte.  ``want_scale_atoms`` holds the expected scale bytes in atom order; the
+    entry writes the bytes of the live rows only, so every other byte of the scale-atom bands is expected at the harness's fill."""
+    want_scale = want_scale_atoms.clone()
+    want_scale[~live] = SENTINEL_BYTE
+
+    def launch():
+        k(*(ops[operand] for operand in OPERAND_NAMES), out, out_scale)
+
+    return StressCase(
+        name=name,
+        launch=launch,
+        outputs=dict(out=out, out_scale=out_scale),
+        thread_blocks=cap,
+        refills_per_launch=refills,
+        reference=dict(out=want_out, out_scale=want_scale),
+    )
+
+
+class _StandInEntry:
+    """A torch stand-in with the call signature of the entry (no kernel is launched): a call writes the codes and the scale bytes
+    of the live rows at their atom positions, as the entry does; from call ``first`` on it plants ``fault``."""
+
+    def __init__(self, want_out, want_scale_atoms, live, fault, first=3):
+        self.want_out, self.want_scale_atoms, self.live, self.fault, self.first = want_out, want_scale_atoms, live, fault, first
+        self.padding_byte = int((~live).nonzero()[0])
+        self.calls = 0
+
+    def __call__(self, weight, weight_scale, activation, activation_scale, alpha, out_global_scale, out, out_scale):
+        fault = self.fault if self.calls >= self.first else None
+        self.calls += 1
+        out.copy_(self.want_out)
+        if fault != "scale store skipped":
+            out_scale[self.live] = self.want_scale_atoms[self.live]
+        if fault == "padding byte written":
+            out_scale[self.padding_byte] = 0x11
+
+
+@pytest.mark.parametrize("fault", (None, "scale store skipped", "padding byte written"), ids=["clean", "scale-store-skipped", "padding-byte-written"])
+@pytest.mark.parametrize("rows", (20, 129), ids=["one-token-tile", "token-grid"])
+def test_the_stress_case_compares_the_scale_bytes_every_launch_writes(rows, fault):
+    """The stress case of the two warm-stress tests of this module, on a stand-in for the entry: a call that skips the scale store
+    behind good calls, and a call that writes a byte of the padding of the scale-atom bands, are both reported at ``out_scale`` at
+    the launch that did it.  A case that lists a copy of the scale bytes made behind the launch reports neither: the copy reads
+    again what an earlier call left in the caller's buffer.  Any CUDA device serves; the kernel is not involved."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
+    dev = torch.device("cuda", torch.cuda.current_device())
+    geometry = G_DEFAULT
+    live = U.live_mask(rows, geometry, dev)
+    assert bool(live.any()) and not bool(live.all()), "the rows leave padding in their scale-atom bands"
+    gen = torch.Generator().manual_seed(rows)
+    want_out = torch.randint(0, 256, (rows, geometry.INTERMEDIATE // 2), dtype=torch.uint8, generator=gen).to(dev)
+    want_scale = U.to_atoms(torch.randint(1, 255, (rows, geometry.INTERMEDIATE // U.SF_VEC), dtype=torch.uint8, generator=gen).to(dev))
+    out, out_scale = U.new_outputs(geometry, rows, dev)
+    k = _StandInEntry(want_out, want_scale, live, fault)
+    case = _stress_case(f"stand-in rows {rows}", k, dict.fromkeys(OPERAND_NAMES), out, out_scale, want_out, want_scale, live, 2, 2)
+    report = warm_stress(case, warm=8, poisoned=0, flush_mib=0)
+    assert not report.wrong_cold and k.calls == 2 + report.launches, report.text()
+    if fault is None:
+        assert report.failures == 0 and report.launches == 8, report.text()
+        return
+    first = report.first
+    assert report.failures == 1 and (first.block, first.launch, first.output) == ("warm", 1, "out_scale"), report.text()
+    if fault == "scale store skipped":
+        assert first.got == f"{SENTINEL_BYTE:02x}" * 16 and first.differing_bytes > int(live.sum()) // 2, first.text()
+    else:
+        at = 2 * (k.padding_byte % 16)
+        assert first.differing_bytes == 1 and first.byte_offset == k.padding_byte, first.text()
+        assert first.got[at : at + 2] == "11" and first.expected[at : at + 2] == f"{SENTINEL_BYTE:02x}", first.text()
+
+
 @pytest.mark.parametrize("rows, cap", ((200, 8), (129, 2), (300, 148)), ids=["rows200-cap8", "rows129-cap2", "rows300-cap148"])
 def test_warm_launches_of_a_token_grid_keep_writing_the_reference_bytes(rows, cap):
     """The warm stress on token grids of the default geometry: thread blocks that each walk tens to hundreds of work tiles across
     several token tiles and scale-atom bands, so the staging ring and the operand rings are refilled many times inside one launch.
     Warm launches back to back and behind a launch that overwrites every SM's shared memory must keep writing the bytes the same
     rows write in calls of at most 64 rows on the default entry (the independent reference) -- behind the positive control of this
-    GPU; where the control does not reproduce, the cell is skipped as not validated."""
+    GPU; where the control does not reproduce, the cell is skipped as not validated.  The codes and the scale bytes are read in the
+    two tensors the kernel writes, after every launch (:func:`_stress_case`)."""
     dev = U.device_or_skip()
     geometry = G_DEFAULT
     build_launchers(dev)
@@ -1422,30 +1500,8 @@ def test_warm_launches_of_a_token_grid_keep_writing_the_reference_bytes(rows, ca
     refills = sub_tiles // kcfg.stages(form)[1]
     assert refills >= 2, "the shape refills the staging ring inside one launch"
     live = U.live_mask(rows, geometry, dev)
-    live_bytes = torch.empty(int(live.sum()), dtype=torch.uint8, device=dev)
-    want_live = U.to_atoms(want_scale)[live].contiguous()
-
-    def launch():
-        k(
-            sub_ops["weight"],
-            sub_ops["weight_scale"],
-            sub_ops["activation"],
-            sub_ops["activation_scale"],
-            sub_ops["alpha"],
-            sub_ops["out_global_scale"],
-            out,
-            out_scale,
-        )
-        torch.masked_select(out_scale, live, out=live_bytes)
-
-    case = StressCase(
-        name=f"swiglu fp4 decode token grid rows {rows} grid cap {cap}",
-        launch=launch,
-        outputs=dict(out=out, live_scales=live_bytes),
-        thread_blocks=cap,
-        refills_per_launch=refills,
-        reference=dict(out=want_out, live_scales=want_live),
-    )
+    name = f"swiglu fp4 decode token grid rows {rows} grid cap {cap}"
+    case = _stress_case(name, k, sub_ops, out, out_scale, want_out, U.to_atoms(want_scale), live, cap, refills)
     assert_warm_stress(case, validation=stress_validation(dev), warm=300, poisoned=300, budget_s=90.0)
 
 
@@ -1912,7 +1968,8 @@ def test_warm_launches_keep_writing_the_reference_bytes(rows, cap):
     """The staging ring is refilled inside a launch only when one thread block runs more sub-tiles than the ring has stages: a small
     grid cap makes every block run tens of weight tiles.  Warm launches of such a shape, back to back and behind a launch that
     overwrites every SM's shared memory, must keep writing the bytes of the default entry -- whose blocks run at most two weight
-    tiles each, so that no staging stage is refilled inside its launch (the independent reference)."""
+    tiles each, so that no staging stage is refilled inside its launch (the independent reference).  The codes and the scale bytes
+    are read in the two tensors the kernel writes, after every launch (:func:`_stress_case`)."""
     dev = U.device_or_skip()
     geometry = G_DEFAULT
     build_launchers(dev)
@@ -1926,18 +1983,5 @@ def test_warm_launches_keep_writing_the_reference_bytes(rows, cap):
     refills = sub_tiles // kcfg.stages(form)[1]
     assert refills >= 2, "the shape refills the staging ring inside one launch"
     live = U.live_mask(rows, geometry, dev)
-    live_bytes = torch.empty(int(live.sum()), dtype=torch.uint8, device=dev)
-
-    def launch():
-        k(ops["weight"], ops["weight_scale"], ops["activation"], ops["activation_scale"], ops["alpha"], ops["out_global_scale"], out, out_scale)
-        torch.masked_select(out_scale, live, out=live_bytes)
-
-    case = StressCase(
-        name=f"swiglu fp4 decode rows {rows} grid cap {cap}",
-        launch=launch,
-        outputs=dict(out=out, live_scales=live_bytes),
-        thread_blocks=cap,
-        refills_per_launch=refills,
-        reference=dict(out=want_out, live_scales=want_scale[live].contiguous()),
-    )
+    case = _stress_case(f"swiglu fp4 decode rows {rows} grid cap {cap}", k, ops, out, out_scale, want_out, want_scale, live, cap, refills)
     assert_warm_stress(case, validation=stress_validation(dev), warm=600, poisoned=600, budget_s=90.0)
