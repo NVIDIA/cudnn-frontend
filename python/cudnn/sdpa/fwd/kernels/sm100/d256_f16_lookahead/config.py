@@ -263,8 +263,12 @@ def _bi_fields(params: TemplateParams) -> dict:
         return {}
     from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q.batch_invariant import chunk_tiles
 
-    if params.split_kv != 1 or params.epilogue_gate or params.bi_om_slots <= 0:
-        raise ValueError("d256 batch-invariant: the fused fold over a slotted merged-O scratch, no split or gate")
+    # The fused fold merges its chunks through a slotted merged-O scratch; the split runs one absolute chunk per CTA pair
+    # and leaves the merge to the ordered fixup, so it has no slots.
+    fused = params.split_kv == 1 and params.bi_om_slots > 0
+    split = params.split_kv > 1 and params.bi_om_slots == 0 and not params.thd_varlen
+    if params.epilogue_gate or not (fused or split):
+        raise ValueError("d256 batch-invariant: the fused fold over a slotted merged-O scratch, or the dense-Q chunk split; no gate")
     return dict(BI=1, BI_CHUNK_TILES=chunk_tiles(256), BI_OM_SLOTS=int(params.bi_om_slots))
 
 

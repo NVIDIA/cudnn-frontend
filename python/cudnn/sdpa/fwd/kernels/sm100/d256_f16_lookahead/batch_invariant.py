@@ -6,7 +6,8 @@
 The class of ``d128_f16_single_q/batch_invariant.py`` at D256: the same per-row steps, the same rows as the swap-AB
 decode placement (``d256_f16_swap_ab/batch_invariant.py``) bit for bit -- a ``cta_group::2`` MMA rounds every row as the
 ``cta_group::1`` and role-swapped forms do. Absolute chunks fold from the init state and merge, in order, into a per-SM
-merged-O slot in the caller workspace (the pair's TMEM holds only O_c). Dense, THD or paged layouts; the fused fold only.
+merged-O slot in the caller workspace (the pair's TMEM holds only O_c). Dense, THD or paged layouts. Dense or padded queries
+may also split KV by absolute chunk (``KV_CHUNK_SPLIT``): one chunk per CTA pair, stored raw, then the ordered fixup.
 """
 
 from dataclasses import dataclass, replace
@@ -19,7 +20,8 @@ QUERY_TILE = 128
 
 
 def split_domain(facts) -> bool:
-    return False
+    """Whether the split placement (KV_CHUNK_SPLIT) serves the graph: dense or padded queries."""
+    return _class.split_domain(facts)
 
 
 def chunk_count(facts) -> int:
@@ -45,8 +47,15 @@ def mismatch(facts, knobs):
             return "the batch-invariant lookahead placement is the 128-row tile over 128-key tiles"
         if knobs.cga not in (None, 2) or knobs.cluster_reduce:
             return "the batch-invariant lookahead placement runs the CTA pair"
-        if knobs.kv_chunk_split or (knobs.split_kv or 1) != 1:
-            return "the batch-invariant lookahead placement runs the fused fold (no KV split)"
+        if knobs.kv_chunk_split:
+            if knobs.kv_chunk_split != 1:
+                return "the batch-invariant lookahead placement splits one absolute chunk per CTA pair (KV_CHUNK_SPLIT=1)"
+            if not split_domain(facts):
+                return "KV_CHUNK_SPLIT serves dense or padded queries"
+            if knobs.split_kv not in (None, chunk_count(facts)):
+                return "KV_CHUNK_SPLIT runs one CTA pair per absolute 512-key chunk; SPLIT_KV is that count, never tuned"
+        elif (knobs.split_kv or 1) != 1:
+            return "the batch-invariant class splits KV only by absolute chunk (KV_CHUNK_SPLIT=1)"
     return None
 
 
@@ -65,6 +74,9 @@ def lower(spec, facts, knobs, *, lower_impl, knob_type):
     from cudnn._device import device_info
     from cudnn.frost.device import current_device
 
-    knobs = replace(knobs or knob_type(), split_kv=1, kv_chunk_split=None)
-    geometry = Geometry(LOOKAHEAD, QUERY_TILE, om_slots=device_info(current_device()).sm_count)
+    knobs = knobs or knob_type()
+    split = bool(knobs.kv_chunk_split)
+    knobs = replace(knobs, split_kv=chunk_count(facts) if split else 1)
+    # The split merges in the fixup, so it binds no merged-O slots.
+    geometry = Geometry(LOOKAHEAD, QUERY_TILE, om_slots=0 if split else device_info(current_device()).sm_count)
     return lower_impl(spec, facts, geometry.canonical_knobs(knobs), selected_kernel=geometry)

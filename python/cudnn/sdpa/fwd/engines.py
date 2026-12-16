@@ -2193,7 +2193,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         return "KV_CHUNK_SPLIT (an absolute KV chunk split) is a placement of the batch-invariant rows; this engine has no such form"
     if knobs is not None and knobs.kv_chunk_split and knobs.split_kv is None:
         # The launch checks below must see the split count lower() launches: the graph's absolute chunk count.
-        for owner in (_sm90_bi_owner, _sm100_bi_owner, _sm100_bi_swap_owner):
+        for owner in (_sm90_bi_owner, _sm100_bi_owner, _sm100_bi_swap_owner, _sm100_bi_lookahead_owner):
             if capabilities.implementation == owner.NAME and owner.split_domain(facts):
                 knobs = replace(knobs, split_kv=owner.chunk_count(facts))
     if knobs is not None and knobs.cluster_reduce and True not in capabilities.cluster_reduces:
@@ -4107,13 +4107,13 @@ def _sm100_d256_specs():
         # The gather stage (kernels/_load_stage.py) loads pages smaller than one TMA box.
         small_pages=frozenset({1, 2, 4}),
     )
-    # The class's D256 prefill placement: the lookahead pair over dense, THD or paged layouts, fused only;
-    # _sm100_bi_lookahead_owner.mismatch holds the rest.
+    # The class's D256 placement on the lookahead pair over dense, THD or paged layouts: fused, or under dense queries one
+    # absolute chunk per CTA pair (KV_CHUNK_SPLIT); _sm100_bi_lookahead_owner.mismatch holds the rest.
     bi_lookahead = replace(
         lookahead,
         implementation=_sm100_bi_lookahead_owner.NAME,
-        split_kv_supported=False,
-        split_d_shapes=frozenset(),
+        split_kv_supported=True,
+        split_d_shapes=frozenset({(256, 256)}),
         zero_scale=False,  # the class needs a positive scale
         bias=False,  # the class's fold carries neither the bias nor the per-key kv_mask
         kv_mask=False,

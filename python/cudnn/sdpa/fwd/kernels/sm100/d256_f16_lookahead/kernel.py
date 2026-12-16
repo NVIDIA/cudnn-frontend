@@ -337,8 +337,12 @@ SMEM_LAYOUT_GATE = _GG.layout_enum
 BI = bool(CFG.BI)
 BI_CT = int(CFG.BI_CHUNK_TILES)
 BI_LOCK_WORDS = bi_lock_words(CFG.BI_OM_SLOTS) if BI else 0
-if BI and (CFG.CTA_MMA != 2 or CFG.HALF_FUSED_CORR_SPLIT_P or SPLIT_KV != 1 or EPILOGUE_GATE):
-    raise ValueError("d256 batch-invariant: the unfused cga2 fold, no split or gate")
+# The split placement (SPLIT_KV > 1, dense Q): one absolute chunk per CTA pair, stored raw for the ordered fixup
+# (sm90/f16_three_wg/bi_fixup.py) -- O unnormalized, M * c and L in the two Stats planes -- with no merged-O slot.
+BI_SPLIT = BI and SPLIT_KV > 1
+BI_FOLD = BI and not BI_SPLIT
+if BI and (CFG.CTA_MMA != 2 or CFG.HALF_FUSED_CORR_SPLIT_P or EPILOGUE_GATE or (BI_SPLIT and CFG.THD_VARLEN)):
+    raise ValueError("d256 batch-invariant: the unfused cga2 fold, fused or split over dense Q; no gate")
 if LOW_BIT_KV and not BI:
     raise ValueError("d256 lookahead: low-bit K/V is wired for the batch-invariant class only")
 if V_SF_SWIZZLED and not (NVFP4_KV and PAGED_KV):
@@ -2857,7 +2861,7 @@ def _correction_warp_group(
     bi_slot_smem=None,
     o_scale=None,
 ):
-    if cutlass.const_expr(BI):
+    if cutlass.const_expr(BI_FOLD):
         if cute.arch.thread_idx()[0] == cutlass.Int32(CFG.CORR_WARP_BASE * 32):
             bi_slot_smem[0] = _bi_claim_slot(o_partial_f32.iterator.toint())
     nvvm.barrier_cta_sync(barrier_id=2, thread_count=32 * (CFG.CORRECTION_WARPS + 1))
@@ -2893,7 +2897,7 @@ def _correction_warp_group(
 
     O_CHUNK = 16
     N_CHUNKS_O = CFG.TILE_O // O_CHUNK
-    if cutlass.const_expr(BI):
+    if cutlass.const_expr(BI_FOLD):
         bi_slot = bi_slot_smem[0]
         bi_om = (o_partial_f32.iterator + (cutlass.Int32(BI_LOCK_WORDS) + bi_slot * cutlass.Int32(BI_OM_SLOT_FLOATS) + tid_in_wg * cutlass.Int32(4))).toint()
     TMA_O_ITERS_LOCAL = (CFG.TILE_O * CFG.BPE_O) // CFG.O_SWZ_BYTES
@@ -3026,14 +3030,15 @@ def _correction_warp_group(
 
                 bars.mb_stat_empty.arrive()
 
-                if cutlass.const_expr(BI):
+                if cutlass.const_expr(BI_FOLD):
                     # The merge's first loads do not depend on the PV in flight: issue them before its wait.
                     bi_pre = _bi_load_quads(bi_om, 0, BI_GROUP_QUADS, bi_chunk_first & bi_any)
                 bmm2_done_phase_prev = (bmm2_done_phase_pair >> parity_prev_rt) & cutlass.Int32(1)
                 bars.mb_bmm2_done[parity_prev_rt].wait(bmm2_done_phase_prev)
                 bmm2_done_phase_pair = bmm2_done_phase_pair ^ (cutlass.Int32(1) << parity_prev_rt)
 
-                if cutlass.const_expr(BI):
+                if cutlass.const_expr(BI_FOLD):
+                    # (A split's unit is one chunk: no chunk starts inside its walk.)
                     if bi_chunk_first:
                         bi_m, bi_l = _bi_merge_om(bi_om, tmem_base_iter + cutlass.Int32(LAYOUT.O_OFF), bi_m, bi_l, stats_vec[2], stats_vec[1], bi_any, bi_pre)
                         bi_any = cutlass.Boolean(True)
@@ -3092,7 +3097,19 @@ def _correction_warp_group(
         q_row_global = q_super_idx * cutlass.Int32(CFG.TILES_Q * TOKENS_PER_TILE) + (tid_in_wg // cutlass.Int32(HEADS_PER_TILE))
         row_head_idx = head_idx * cutlass.Int32(HEADS_PER_TILE) + (tid_in_wg % cutlass.Int32(HEADS_PER_TILE))
         # Under a KV split the fold moves to the combine pass (split_combine), which adds the sink column exactly once; the partials stay sink-free.
-        if cutlass.const_expr(BI):
+        if cutlass.const_expr(BI_SPLIT):
+            # The chunk's raw state for the ordered fixup: O unnormalized (inv 1), then (M * c, L) in the two Stats planes.
+            # An empty chunk or a trimmed row stores the init state (0, -inf, 0); the fixup adds the sink.
+            row_dead = total_sum <= cutlass.Float32(0.0)
+            if cutlass.const_expr(MAY_BE_EMPTY):
+                row_dead = row_dead | (bounds.right <= bounds.left)
+            if cutlass.const_expr(CFG.SEQ_Q_LENS_PRESENT):
+                _sq_split = cute.make_tensor(cute.make_ptr(cutlass.Int32, seq_q_lens_addr, cute.AddressSpace.gmem, assumed_align=4), cute.make_layout(1 << 24))
+                row_dead = row_dead | (q_row_global >= cutlass.Int32(_sq_split[batch_idx]))
+            inv_sum = cutlass.Float32(1.0)
+            lse_val = cutlass.Float32(arith.select(row_dead.ir_value(), cutlass.Float32(float("-inf")).ir_value(), total_max_scaled.ir_value()))
+            bi_l_store = cutlass.Float32(arith.select(row_dead.ir_value(), cutlass.Float32(0.0).ir_value(), total_sum.ir_value()))
+        elif cutlass.const_expr(BI):
             # The last chunk's merge, then the class's finish (inv, LSE in the plan's base; a sink is one more merge).
             bi_top, bi_a1, bi_a2 = bi_arith.merge_coeffs(bi_m, total_max_scaled)
             bi_fin_l = fp_rn.fma(total_sum, bi_a2, fp_rn.mul(bi_l, bi_a1))
@@ -3128,7 +3145,7 @@ def _correction_warp_group(
             lse_val = cutlass.Float32(arith.select(row_dead.ir_value(), neg_inf_lse.ir_value(), lse_val.ir_value()))
             inv_sum = cutlass.Float32(arith.select(row_dead.ir_value(), cutlass.Float32(0.0).ir_value(), inv_sum.ir_value()))
 
-        if cutlass.const_expr(CFG.SEQ_Q_LENS_PRESENT):
+        if cutlass.const_expr(CFG.SEQ_Q_LENS_PRESENT and not BI_SPLIT):
             # Dense padded-Q trim (cuDNN >= 9.14): q rows >= seq_len_q[b] write
             # O := 0 / LSE := -inf.  Applied AFTER the sink branch on purpose —
             # a trimmed row is dead even with a sink.  Per-batch q lens come in
@@ -3174,11 +3191,14 @@ def _correction_warp_group(
                 # the combine needs.
                 lse_batch = _partial_batch(batch_idx, split_idx, n_batch)
                 lse_arr[lse_batch, row_head_idx, q_row_global] = lse_val
+                if cutlass.const_expr(BI_SPLIT):
+                    # L in the plane B * SPLIT_KV past M * c's.
+                    lse_arr[lse_batch + n_batch * cutlass.Int32(SPLIT_KV), row_head_idx, q_row_global] = bi_l_store
 
         parity_last_rt = cutlass.Int32(0)
         if bounds.right > bounds.left:
             parity_last_rt = (bounds.right - cutlass.Int32(1)) & cutlass.Int32(1)
-        if cutlass.const_expr(BI):
+        if cutlass.const_expr(BI_FOLD):
             bi_next = _bi_load_quads(bi_om, 0, 4, bi_any)
         bmm2_done_phase_last = (bmm2_done_phase_pair >> parity_last_rt) & cutlass.Int32(1)
         bars.mb_bmm2_done[parity_last_rt].wait(bmm2_done_phase_last)
@@ -3317,7 +3337,7 @@ def _correction_warp_group(
         eff_seqlen_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
         bounds = _bounds_for_tile_split(q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE)
 
-    if cutlass.const_expr(BI):
+    if cutlass.const_expr(BI_FOLD):
         # Free the slot once every correction thread's last merged-O access is behind the barrier.
         nvvm.barrier_cta_sync(barrier_id=3, thread_count=32 * CFG.CORRECTION_WARPS)
         if tid_in_wg == cutlass.Int32(0):
@@ -3456,6 +3476,7 @@ def _host_chain(
         block_table_v_ptr=block_table_v_ptr,
         table_strides=table_strides,
         n_pages=n_pages,
+        stats_planes=2 if BI_SPLIT else 1,
     )
     sf_k_tensor = sf_v_tensor = None
     if cutlass.const_expr(NVFP4_KV):
@@ -3466,7 +3487,7 @@ def _host_chain(
         v_tensor = _bshd_view(v_ptr, *rows, problem_size[2], d_v // 2, v_strides, False)
         sf_k_tensor = _bshd_view(sf_k_ptr, *rows, problem_size[2], d_qk // 16, sf_k_strides, False)
         sf_v_tensor = _bshd_view(sf_v_ptr, *rows, problem_size[2], d_v // 16, sf_v_strides, False)
-    if cutlass.const_expr(BI):
+    if cutlass.const_expr(BI_FOLD):
         # The batch-invariant plan binds its merged-O scratch (slot locks, then the slots; caller workspace) in the split's partial slot.
         o_partial_f32 = cute.make_tensor(o_partial_ptr, cute.make_layout(BI_LOCK_WORDS + CFG.BI_OM_SLOTS * BI_OM_SLOT_FLOATS))
     # The fused epilogue gate G over the caller's (batch, seq, head) strides -- the packed [1, T, H_q, D_v] map under THD, like
