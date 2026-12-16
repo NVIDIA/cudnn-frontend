@@ -1469,9 +1469,9 @@ def test_every_plan_matches_the_fused_rows(dtype, sink_value, kv_dtype):
 @pytest.mark.skipif(_SM not in (100, 103, 107), reason="the SM100 class's ascending fixup, also behind the SM107 class")
 @pytest.mark.parametrize("d", [64, 128])
 @pytest.mark.parametrize("chunks", [32, 33])
-def test_split_fixup_on_both_sides_of_the_warp_fold(d, chunks):
-    """The ordered fixup folds up to 32 chunks within a warp and more with the block scan: a one-request decode over 32
-    and over 33 chunks stores the fused plan's bytes under every split plan."""
+def test_split_fixup_across_fold_segments(d, chunks):
+    """The ordered fixup folds 32-chunk segments: a one-request decode over one and over two segments (32 and 33 chunks)
+    stores the fused plan's bytes under every split plan."""
     dtype = torch.bfloat16
     reqs = _problem(dtype, d, lengths=(chunks * 512,))
     run = _dense(reqs, [(0, chunks * 512 - 1, chunks * 512)], d, dtype, page=64)
@@ -3215,6 +3215,44 @@ def test_fixup_pdl_waits_behind_an_early_releasing_split(ascending):
 
     runs(chain, same)
     runs(replayed(chain), same)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103, 107), reason="the SM100 class's ascending fixup, also behind the SM107 class")
+@pytest.mark.parametrize("d, n", [(256, 16), (256, 97), (64, 40)])
+def test_fixup_never_reads_a_dead_slot_after_the_last_live_one(d, n):
+    """The ascending fixup folds each row through its last live slot (L > 0); a later slot's O may never have been stored.
+    Rows with empty slots inside their live chunks (stored zero O), dead slots after them and no live slot at all, over one to
+    four 32-slot segments, store the same O and Stats bytes whether those dead slots hold NaN or zeros, and finite O."""
+    from cudnn.frost.compiled_cache import positional_entry
+    from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg import bi_fixup
+
+    B, H, SQ = 1, 4, 1
+    gen = torch.Generator(device="cpu").manual_seed(7 + n)
+    o_part = torch.randn(B * n, SQ, H, d, generator=gen) * 8
+    ms = torch.randn(B * n, H, SQ, generator=gen) * 4
+    ell = torch.rand(B * n, H, SQ, generator=gen) * 50 + 1
+    after = torch.zeros(B * n, SQ, H, d, dtype=torch.bool)
+    for h, live in enumerate((n, n - 9, 1, 0)):
+        for k in range(n):
+            if k >= live or k % 7 == 3:
+                ms[k, h, 0], ell[k, h, 0] = -float("inf"), 0.0
+                o_part[k, 0, h] = 0.0
+                after[k, 0, h] = k >= live
+    ml = torch.cat([ms.reshape(-1), ell.reshape(-1)]).cuda()
+    fn = positional_entry(bi_fixup.compile_ptr(dtype_o="bf16", d_v=d, has_lse=True, ascending=True))
+    outs = []
+    for dead in (0.0, float("nan")):
+        slab = o_part.masked_fill(after, dead).cuda()
+        o_out = torch.full((B, SQ, H, d), float("nan"), dtype=torch.bfloat16, device="cuda")
+        lse_out = torch.full((B, H, SQ), float("nan"), device="cuda")
+        stream = torch.cuda.current_stream().cuda_stream
+        fn(slab.data_ptr(), ml.data_ptr(), o_out.data_ptr(), lse_out.data_ptr(), (B, H, SQ, d), n, o_out.stride(), lse_out.stride(), stream, None)
+        torch.cuda.synchronize()
+        assert torch.isfinite(o_out.float()).all(), f"dead slots holding {dead}: a never-stored slot reached O"
+        outs.append((o_out.view(torch.int16), lse_out.view(torch.int32)))
+    assert torch.equal(outs[0][0], outs[1][0]), "O bytes depend on a dead slot after the last live one"
+    assert torch.equal(outs[0][1], outs[1][1]), "Stats bytes depend on a dead slot after the last live one"
 
 
 _SWAP_PDL_PROBE = """
