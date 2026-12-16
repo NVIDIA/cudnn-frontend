@@ -216,7 +216,8 @@ class MoeEp:
     combine quantizes each FP32 route accumulator directly before top-k
     reduction. The MegaMoE backend requires
     ``apply_topk_in_fc1=True``.
-    Native NVFP4 operands and NVFP4 combine/output are not executable.
+    Native NVFP4 inference operands and NVFP4 combine/output are not executable;
+    SM100-family NVFP4 MegaMoE training is enabled via ``compute_format=MoeFormat.NVFP4``.
 
     Set ``MoeEpConfig.batch_invariant=True`` on both rollout and training
     instances to obtain bitwise-identical BF16 output for the same token,

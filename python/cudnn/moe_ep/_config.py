@@ -245,6 +245,8 @@ class MoeEpConfig:
             raise ValueError("batch_invariant must be a bool")
         model = self.model
         data_path = self.data_path
+        if self.batch_invariant and data_path.compute_format is MoeFormat.NVFP4:
+            raise ValueError("batch_invariant=True is not supported with compute_format=MoeFormat.NVFP4")
         if data_path.operand_format is MoeFormat.MXFP8_E5M2:
             if not self.batch_invariant:
                 raise ValueError("operand_format=MXFP8_E5M2 requires batch_invariant=True")

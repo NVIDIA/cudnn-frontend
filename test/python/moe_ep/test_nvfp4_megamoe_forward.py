@@ -555,6 +555,17 @@ def test_nvfp4_megamoe_forward_review_guards(monkeypatch):
         with pytest.raises(ValueError, match="fc1_ring_overlap"):
             compat_mod.parse_fused_forward_env_overrides(default_ring_slots=0, ring_overlap=False)
 
+    # Host-only config interaction guards against develop's operand_format / batch_invariant axes.
+    with pytest.raises(ValueError, match="operand_format=MXFP8_E5M2"):
+        MoeEpDataPathConfig(compute_format=MoeFormat.NVFP4, operand_format=MoeFormat.MXFP8_E5M2)
+    with pytest.raises(ValueError, match="batch_invariant=True is not supported with compute_format=MoeFormat.NVFP4"):
+        MoeEpConfig(
+            model=MoeEpModelConfig(num_experts=4, hidden_size=256, intermediate_size=256, top_k=2),
+            parallel=MoeEpParallelConfig(max_tokens_per_rank=16, physical_recv_pool_rows=1280),
+            data_path=MoeEpDataPathConfig(compute_format=MoeFormat.NVFP4, nvfp4_fused_forward=True),
+            batch_invariant=True,
+        )
+
     _require_sm100()
     t, e, h, i, k = 16, 4, 256, 256, 2
     w1_odd = torch.empty((2, 257, 128), dtype=torch.bfloat16, device="cuda")
