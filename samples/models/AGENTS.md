@@ -99,6 +99,11 @@ does not hold is printed as not known and ignored, so a new name for one of them
    - Every band asks for finite values and is judged element by element (`(distance <= limit).all()`; a running `max`
      passes NaN). A share over a run is also held per unit of failure of the kernel (fused step: one value head of one
      sequence), padding (the null slot) excluded from the denominator.
+   - The named exception to both points above is a public operation of cuDNN Frontend whose own tests hold it to an
+     averaged ratio (the rms of the difference over the rms of the reference, over a call): its row is held to that
+     ratio per call under the tests' own number (`gdn_prompt_op`, `tie_out.GDN_OP_BAND`). Its line holds byte for
+     byte everything the ratio says nothing about, prints the largest ratio of one unit of failure beside it, not
+     gated, and the family README says beside the row that the ratio is an average.
    - Declare a band before the run, never from the run's own measurement; the family declares its logits band
      (`logits_band_units` in `configs.py`). Where no band passes two correct stacks and fails a wrong one, declare `None`:
      the line prints `REPORTED`, gated on finite values only. A line that cannot fail on a finite value never prints `PASS`.
@@ -191,7 +196,7 @@ does not hold is printed as not known and ignored, so a new name for one of them
     block, each block inside its band against the reference, the launches of a step against the plan and, in the
     performance mode, its rate. No line of a run, no test and no text of this area compares a sample with another stack
     or states what is held of one. Detector: `git grep -niE 'target[ _](kernel|census|stack)|kernel[ ]identity|claim[e]d|byte-equal[ ]results|declared[ ]stand-in|census[ ]records|served[ ]rate|serving[ ](engine|benchmark)' -- samples/models
-    'test/python/misc/test_model_samples_*.py' test/python/linear_attention/frost/test_model_sample_qwen_dense.py` finds
+    'test/python/misc/test_model_samples_*.py' 'test/python/linear_attention/frost/test_model_sample_*.py'` finds
     nothing (a blank of the pattern is in brackets, so the pattern is no line it finds).
     - What is gated is the sample's own: every block against the reference, the plan, the launches of the traced steps
       against the plan, an entry's kernel by name, order, count and the launch shape the entry itself states, the form a
@@ -316,17 +321,14 @@ does not hold is printed as not known and ignored, so a new name for one of them
       resolved with the session's, printed under the step's table and counted in the memory sentence. A block of a
       pass that no kernel serves is a reference chain and its row says `fallback: reference chain`: a kernel row
       comes with its band, its twin and its line in the checks, never as a silent replacement.
-    - A kernel row of a pass stands above the block's chain and names where it was run (classes, head counts); the
-      chain stays the block's last row and serves everything else. It calls a public entry of cuDNN Frontend as it
-      is, in its default form: a row names a field of the entry only where the table wants another form
-      (`PLAN` -> the operation's `plan_name`), and the sample imports no engine, planner or kernel module. The first
-      such row is the recurrence of a linear-attention layer (`fe.gated_delta_net+torch_ref.gdn_chains`): the
-      operation between the chain's own conv, gates and gated norm, the key naming both.
-    - The checks of a pass with a kernel row (`tie_out.PassTap`): `prompt_checks` holds a pass with the chain's
-      result going on behind every call of the row, so its byte lines keep their gate while the row is judged at
-      every layer; then the same prompt as the run feeds it (`hand-over`), and one traced pass call by call
-      (`pass_kernel_check`). The band is the entry's own documented band, by name, never a distance this sample
-      measured. An override that names a block only a pass has selects its row in the passes, not in the steps.
+    - A kernel row of a pass stands above the block's chain, which stays the block's last row. Claim the GPU classes
+      and head counts the row has run on, no more. Call a public entry of cuDNN Frontend in its default form and
+      import no engine, planner or kernel module; a row names a field of the entry only for another form (`PLAN` ->
+      the operation's `plan_name`). An override that names a block only a pass has selects its row in the passes.
+    - Check a pass with a kernel row twice (`tie_out.PassTap`): held, the chain's result going on behind every call
+      of the row, for the byte lines and the row's band; and as the run feeds it (`hand-over`). Trace one pass call
+      by call (`pass_kernel_check`). The band is the one the entry's own tests hold it to, by name (rule 8), never a
+      distance this sample measured; what the block makes of the entry's result is held byte for byte.
     - The parts of a prompt are a rule (`loop.prompt_chunks`): whole pages of the attention cache, at most 1,024 rows
       a pass, a part of one token a decode step. What the rule does not serve is refused by name where the session
       is built, never fed by another route without a line.
@@ -739,24 +741,22 @@ A prompt pass feeds a chunk of every sequence at once and is held to the decode 
 
 The recurrence of a linear-attention layer of a pass runs on cuDNN Frontend's public operation (rule 22).
 
-- A public operation is called as its page writes it, and looked up where its page says it lives. `cudnn.<subpackage>`
-  is no attribute of `cudnn` until the subpackage is imported: an adapter that looked the operation up by attribute
-  read "not installed" on an installation that has it. Its typed decline is not always a `NotImplementedError`
-  either -- the graph's own "not supported" is a class of its own --, so the adapter names the classes it turns
-  into a SKIP or a named error, and a host test raises each of them.
-- A row that calls an operation is tested on the host over a stand-in that computes the reference's own arithmetic on
-  the operands the adapter hands over. The pass must then leave the chain's bytes, so the layout of every operand,
-  the slots and the hand-over are held byte for byte without a GPU, and a list of defects -- one wrong operand
-  each -- shows that each gated thing of the band can fail. The operation's own arithmetic is the GPU cells' part.
-- One pass cannot be both the run's pass and a pass that keeps its byte gates. The checks feed it twice: held, with the
-  chain's result going on behind every call of the row, for the byte lines and the row's band; and as the run
-  feeds it, for the hand-over line.
-- A pass has no host read, so its launch records have no step borders. The kernel check ends every block call with a
-  read of its own, of a size no block reads, and says so where the trace carries no sizes. What a pass launches
-  outside its block calls is part of the trace too: at several sequences the copy of the last rows into the state
-  is a kernel behind the last call, and a check that expected nothing there observed nothing. Trace a pass at one
-  sequence AND at several before a count of its records is believed.
-- A table function that picks "the row of a decode step" by a token count of one hides a row that serves two tokens or
-  more: the function is handed the tokens it is asked about.
-- A GPU cell keeps its child's lines for a failure message; printed to the test's captured output they are also there
-  for a reader of a passing run (`-rP`), which is where the distances and the kernels of record come from.
+- Look a public operation up where its page says it lives: `cudnn.<subpackage>` is no attribute of `cudnn` until the
+  subpackage is imported. Name the classes of its typed declines -- the graph's own "not supported" is none of
+  `NotImplementedError` -- and raise each of them in a host test.
+- Test a row that calls an operation on the host over a stand-in that computes the reference's arithmetic on the
+  operands the adapter hands over: the pass must then leave the chain's bytes, and a list of defects, one each,
+  shows that every gated thing can fail. The operation's own arithmetic is the GPU cells' part.
+- A band on what a kernel returns does not hold what its block returns. Where the block runs a chain behind the
+  kernel, hold the block's output byte for byte to that chain on the kernel's own result, and plant a defect behind
+  the kernel as well as in it.
+- An averaged ratio hides one unit of failure: print the largest ratio of one unit beside it, with its place, and say
+  that it gates nothing.
+- One pass cannot be both the run's pass and a pass that keeps its byte gates: feed it held, and as the run feeds it.
+- A pass has no host read, so the kernel check ends every block call with a read of its own, of a size no block
+  reads. Trace a pass at one sequence and at several before a count of its records is believed: what a pass
+  launches behind its last block call is part of the trace.
+- Hand a table function the tokens it is asked about: "the row of a decode step" by a token count of one hides a row
+  that serves two tokens or more.
+- What a passing GPU cell must show in a job log goes to the routing record (`frost_routing.measured`), not to its
+  captured output.
