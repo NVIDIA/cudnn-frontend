@@ -2464,7 +2464,7 @@ from model_samples import tie_out
 from model_samples.loop import parts_text
 from model_samples.qwen_dense import QwenDense
 
-STACK, SEQUENCES, PROMPTS, STEPS, DRAFT, ALONE = {stack!r}, {sequences}, {prompts!r}, {steps}, {draft}, {alone}
+STACK, SEQUENCES, PROMPTS, STEPS, DRAFT, ALONE, LAYERS = {stack!r}, {sequences}, {prompts!r}, {steps}, {draft}, {alone}, {layers}
 
 
 def say(text):
@@ -2484,7 +2484,7 @@ def standing(session):
     return [t.clone() for layer in session.state.standing() for t in layer] + [session.state.hidden.clone(), session.state.greedy.clone()]
 
 
-model = QwenDense.reduced()
+model = QwenDense.reduced(LAYERS)
 text = model_samples.TextIO.synthetic(model.geometry.vocab)
 common = dict(sequences=SEQUENCES, device="cuda:0", capacity=max(sum(calls) for calls in PROMPTS) + STEPS + DRAFT + 8)
 # the session of the route, one that feeds decode steps on the same stack -- the route a run is held to -- and one on the reference stack
@@ -2626,12 +2626,13 @@ raise SystemExit(0 if passed else 1)
 """
 
 
-def _block_pass(stack, sequences, prompts, steps=6, draft=0, alone=False):
+def _block_pass(stack, sequences, prompts, steps=6, draft=0, alone=False, layers=2):
     """A session whose prompt passes run their attention layers on ``cudnn.GatedAttentionBlockFwd``, in a fresh interpreter
     (``BLOCK_PROGRAM``): the run's lines.  ``prompts``: the prompts to feed, each as the token counts of its ``prefill``
     calls.  ``draft``: with a step of ``draft + 1`` tokens per sequence behind the first prompt; ``alone``: with decode
-    steps on a load of their own."""
-    key = f"model sample qwen_dense prompt pass on the gated attention block, {sequences} sequences, prompts {prompts}, stack {stack}"
+    steps on a load of their own; ``layers``: the last layers of the published order the model has (two: one attention
+    layer; five: two)."""
+    key = f"model sample qwen_dense prompt pass on the gated attention block, {sequences} sequences, prompts {prompts}, stack {stack}, {layers} layers"
     unobserved = f"RAN {stack} stack (kernels not observed: "
     return _program(
         BLOCK_PROGRAM,
@@ -2645,10 +2646,11 @@ def _block_pass(stack, sequences, prompts, steps=6, draft=0, alone=False):
         steps=steps,
         draft=draft,
         alone=alone,
+        layers=layers,
     )
 
 
-def _block_lines(out, sequences, prompts, stack, kernels=True):
+def _block_lines(out, sequences, prompts, stack, kernels=True, attention_layers=1):
     """What every cell of the block holds of a run's lines: the plan of a pass names the block; per prompt, against decode
     steps of the reference stack and of the run's own stack, the block's line and the next-token line pass, the
     integer lines pass and no byte line fails; the hand-over and the second run hold; the kernels of the first prompt's
@@ -2690,26 +2692,52 @@ def _block_lines(out, sequences, prompts, stack, kernels=True):
             f"{sum(prompts[0]):,} tokens; stack {stack})"  # the one pass as a run prints a part (``loop.parts_text``)
         ], first
         parts = [line for line in lines if line.startswith("  part 0  positions 0 to ")]
-        assert len(parts) == 1 and parts[0].endswith("    PASS") and "cudnn.GatedAttentionBlockFwd 8 x 1 call" in parts[0], parts
+        called = rf"cudnn\.GatedAttentionBlockFwd 8 x {attention_layers} call{'s' if attention_layers > 1 else ''}[;)]"
+        assert len(parts) == 1 and parts[0].endswith("    PASS") and re.search(called, parts[0]), parts
     return served
 
 
+#: the provider key of the gated attention block's rows in the table of a prompt pass
+BLOCK_ROW = "fe.gated_attention_block_extend"
+
+
+def _needs_the_block(stack):
+    """Skips by name where a cell of the gated attention block has no block to hold: no GPU; a GPU class on which no row
+    of the block serves the attention layer of a pass of ``stack`` -- read from the family's table, so the cells follow
+    its rows --, where that layer is its reference chain; and, on the sample's own stack, no library
+    (``_needs_the_library``).  A skipped cell is uncovered, not passing."""
+    from model_samples.qwen_dense import configs  # on the path while the fixture holds the program
+
+    if not torch.cuda.is_available():  # decided here, before a child is started
+        pytest.skip("needs a CUDA GPU")
+    cc = tuple(torch.cuda.get_device_capability())
+    rows = [row for row in configs.PROMPT_PROVIDERS["attention.prompt"] if row.key == BLOCK_ROW and stack in row.stacks]
+    if not any(row.serves_class(cc) for row in rows):
+        claimed = " or ".join(dict.fromkeys(row.classes_text() for row in rows)) or "no GPU class"
+        pytest.skip(
+            f"the rows of cudnn.GatedAttentionBlockFwd in a prompt pass of the stack {stack} claim {claimed}; this device is {cc[0]}.{cc[1]}, "
+            "where the layer is its reference chain: uncovered, not passing"
+        )
+    if stack == "native":
+        _needs_the_library()
+
+
 @pytest.mark.L0
-def test_the_attention_block_serves_the_prompt_passes_of_one_sequence_on_the_native_stack():
+def test_the_attention_block_serves_the_prompt_passes_of_one_sequence_on_the_native_stack(sample):
     """One sequence on the sample's stack, the attention layer of every pass in ONE call of ``cudnn.GatedAttentionBlockFwd``
-    at the model's widths, in pages of 64 from position 0: prompts of 2 tokens (the smallest pass), of 64 (one page),
-    of 65 (the first row of the second page) and of 40 + 90 in two calls -- passes of 40, 24 and 66 tokens, the
-    second and third on a cache that holds rows.  Every call of the block is held to the layer's reference chain by
-    the band of its row; the ids behind the prompt and behind each part are those of decode steps, of the reference
-    stack and of the run's own; the decode steps behind the prompt choose the ids they choose behind the decode-step
-    route; a second run leaves the same bytes; the decode steps of the run multiply the in-projection in the row
-    order the load keeps for the block and leave the bytes of a load in the checkpoint's order; and a traced pass
-    launched the block's eight kernels for its attention layer, in order, under their names."""
-    _needs_the_library()
-    prompts = [[65], [2], [64], [40, 90]]
+    at the model's widths, in pages of 64 from position 0: a prompt of 65 tokens (one pass, into the first row of the
+    second page) and one of 40 + 90 in two calls -- passes of 40, 24 and 66 tokens, the second and third on a cache
+    that holds rows.  Every call of the block is held to the layer's reference chain by the band of its row; the ids
+    behind the prompt and behind each part are those of decode steps, of the reference stack and of the run's own;
+    the decode steps behind the prompt choose the ids they choose behind the decode-step route; a second run leaves
+    the same bytes; the decode steps of the run multiply the in-projection in the row order the load keeps for the
+    block and leave the bytes of a load in the checkpoint's order; and a traced pass launched the block's eight
+    kernels for its attention layer, in order, under their names."""
+    _needs_the_block("native")
+    prompts = [[65], [40, 90]]
     out = _block_pass("native", 1, prompts, alone=True)
     served = _block_lines(out, 1, prompts, "native")
-    assert all(", 1 call: " in line for line in served[:6]) and all(", 3 calls: " in line for line in served[6:]), served
+    assert all(", 1 call: " in line for line in served[:2]) and all(", 3 calls: " in line for line in served[2:]), served
     order = [line for line in out.splitlines() if line.startswith("[block] row order of the stored in-projection: ")]
     assert len(order) == 1 and order[0].endswith("    PASS") and "as BandOrderWeight and as ScaledTensor" in order[0], order
     frost_routing.measured(
@@ -2718,7 +2746,22 @@ def test_the_attention_block_serves_the_prompt_passes_of_one_sequence_on_the_nat
     )
 
 
-@pytest.mark.L0
+@pytest.mark.L1
+def test_the_attention_block_serves_the_smallest_pass_and_a_pass_of_one_page_of_one_sequence(sample):
+    """One sequence on the sample's stack, the other lengths around a page: a prompt of 64 tokens (one page, to its last row)
+    and one of 2 (the smallest pass).  The lines are those of the L0 cell of one sequence."""
+    _needs_the_block("native")
+    prompts = [[64], [2]]
+    out = _block_pass("native", 1, prompts)
+    served = _block_lines(out, 1, prompts, "native")
+    assert all(", 1 call: " in line for line in served), served
+    frost_routing.measured(
+        "model sample qwen_dense prompt pass on the gated attention block, 1 sequence, 2 and 64 tokens, stack native: the block against the layer's chain",
+        "; ".join(line.split(": ", 1)[1] for line in served[::2]),
+    )
+
+
+@pytest.mark.L1
 def test_the_attention_block_serves_the_prompt_passes_of_four_sequences_on_the_native_stack(sample):
     """Four sequences on the sample's stack: prompts of 65 tokens, of the longest pass of four sequences (every row a
     pass has: ``PASS_ROWS`` of the family's configuration, 256 tokens per sequence today), of 30 + 100 in two calls
@@ -2728,7 +2771,7 @@ def test_the_attention_block_serves_the_prompt_passes_of_four_sequences_on_the_n
     between them."""
     from model_samples.qwen_dense import configs  # on the path while the fixture holds the program
 
-    _needs_the_library()
+    _needs_the_block("native")
     prompts = [[65], [configs.PASS_ROWS // 4], [30, 100], [64], [2]]
     out = _block_pass("native", 4, prompts)
     served = _block_lines(out, 4, prompts, "native")
@@ -2745,7 +2788,7 @@ def test_the_attention_block_serves_the_longest_prompt_pass_of_one_sequence(samp
     8-bit operand, the ids and the hand-over gate as everywhere."""
     from model_samples.qwen_dense import configs  # on the path while the fixture holds the program
 
-    _needs_the_library()
+    _needs_the_block("native")
     prompts = [[configs.PASS_ROWS]]
     out = _block_pass("native", 1, prompts)
     served = _block_lines(out, 1, prompts, "native")
@@ -2756,33 +2799,143 @@ def test_the_attention_block_serves_the_longest_prompt_pass_of_one_sequence(samp
     )
 
 
-@pytest.mark.L0
-def test_the_attention_block_hands_a_prompt_over_to_decode_steps_and_to_a_step_of_several_tokens():
-    """What a pass with the block hands over, at one sequence and at four, on the sample's stack: the decode steps behind a
-    prompt of 65 tokens choose the ids they choose behind the decode-step route; and a step of four tokens per
-    sequence behind the pass -- fed the ids those decode steps chose -- returns the ids the same step returns
-    behind the decode-step route.  The route feeds the prompt of a session of decode steps, so the pass in front of
-    the step of several tokens is the route's pass driven on that session's state."""
-    _needs_the_library()
-    for sequences in (1, 4):
-        out = _block_pass("native", sequences, [[65]], steps=6, draft=3)
-        _block_lines(out, sequences, [[65]], "native")
-        several = [line for line in out.splitlines() if line.startswith("[block] hand-over to a step of several tokens, ")]
-        assert len(several) == 1 and several[0].endswith("    PASS"), several
-        frost_routing.measured(
-            f"model sample qwen_dense prompt pass on the gated attention block, {sequences} x 65 tokens, stack native: hand-over", several[0].split(": ", 1)[1]
-        )
+def _hand_over(sequences):
+    """What a pass with the block hands over at ``sequences`` sequences on the sample's stack: the decode steps behind a
+    prompt of 65 tokens choose the ids they choose behind the decode-step route; and a step of four tokens per sequence
+    behind the pass -- fed the ids those decode steps chose -- returns the ids the same step returns behind the
+    decode-step route.  The route feeds the prompt of a session of decode steps, so the pass in front of the step of
+    several tokens is the route's pass driven on that session's state."""
+    out = _block_pass("native", sequences, [[65]], steps=6, draft=3)
+    _block_lines(out, sequences, [[65]], "native")
+    several = [line for line in out.splitlines() if line.startswith("[block] hand-over to a step of several tokens, ")]
+    assert len(several) == 1 and several[0].endswith("    PASS"), several
+    frost_routing.measured(
+        f"model sample qwen_dense prompt pass on the gated attention block, {sequences} x 65 tokens, stack native: hand-over", several[0].split(": ", 1)[1]
+    )
 
 
 @pytest.mark.L0
-def test_the_attention_block_serves_the_prompt_passes_of_the_fe_entries_stack():
-    """The stack whose rows are cuDNN Frontend entries alone: one sequence and four, a prompt of 65 tokens and one of
-    40 + 90 in two calls.  The block's rows serve this stack as they serve the sample's."""
-    for sequences in (1, 4):
-        prompts = [[65], [40, 90]]
+def test_the_attention_block_hands_a_prompt_of_four_sequences_over_to_decode_steps_and_to_a_step_of_several_tokens(sample):
+    """Four sequences on the sample's stack, a prompt of 65 tokens: the rows of a call stand sequence by sequence, every
+    sequence on its own pages, and what the pass hands over holds (``_hand_over``).  The block's eight launches of the
+    traced pass are held alone, in order and with no kernel between them."""
+    _needs_the_block("native")
+    _hand_over(4)
+
+
+@pytest.mark.L1
+def test_the_attention_block_hands_a_prompt_of_one_sequence_over_to_decode_steps_and_to_a_step_of_several_tokens(sample):
+    """The hand-over of the L0 cell of four sequences, at one sequence (``_hand_over``)."""
+    _needs_the_block("native")
+    _hand_over(1)
+
+
+@pytest.mark.L0
+def test_the_attention_block_serves_every_attention_layer_of_a_prompt_pass_with_that_layers_weights(sample):
+    """A model of five layers, two of them attention layers, one sequence on the sample's stack, a prompt of 65 tokens: the
+    block is declared once and called once per attention layer of a pass, each call on that layer's stored weights,
+    norm weights and scales -- written in front of a call whose scales are not those of the call before it.  Both
+    calls are held to their layers' reference chains by the band of the row, the ids and the hand-over as in every
+    cell, and the traced pass launched the block's eight kernels twice: once per attention layer.  What the adapter
+    hands the block for a layer is held byte for byte without a GPU (``test_model_samples_prompt_block.py``)."""
+    _needs_the_block("native")
+    prompts = [[65]]
+    out = _block_pass("native", 1, prompts, layers=5)
+    served = _block_lines(out, 1, prompts, "native", attention_layers=2)
+    assert all(", 2 calls: " in line for line in served), served
+    frost_routing.measured(
+        "model sample qwen_dense prompt pass on the gated attention block, 1 x 65 tokens, two attention layers, stack native: the block against the layers' chains",
+        served[0].split(": ", 1)[1],
+    )
+
+
+@pytest.mark.L0
+def test_the_attention_block_serves_a_prompt_pass_of_the_fe_entries_stack(sample):
+    """The stack whose rows are cuDNN Frontend entries alone, one sequence, a prompt of 65 tokens: the block's rows serve
+    this stack as they serve the sample's, and the decode steps behind the pass are that stack's."""
+    _needs_the_block("fe-entries")
+    prompts = [[65]]
+    out = _block_pass("fe-entries", 1, prompts)
+    served = _block_lines(out, 1, prompts, "fe-entries")
+    frost_routing.measured(
+        "model sample qwen_dense prompt pass on the gated attention block, 1 sequence, stack fe-entries: the block against the layer's chain",
+        "; ".join(line.split(": ", 1)[1] for line in served[::2]),
+    )
+
+
+@pytest.mark.L1
+def test_the_attention_block_serves_the_other_prompt_passes_of_the_fe_entries_stack(sample):
+    """The stack ``fe-entries`` at the other shapes: one sequence with a prompt of 40 + 90 in two calls, and four sequences
+    with a prompt of 65 tokens and one of 40 + 90 in two calls."""
+    _needs_the_block("fe-entries")
+    for sequences, prompts in ((1, [[40, 90]]), (4, [[65], [40, 90]])):
         out = _block_pass("fe-entries", sequences, prompts)
         served = _block_lines(out, sequences, prompts, "fe-entries")
         frost_routing.measured(
-            f"model sample qwen_dense prompt pass on the gated attention block, {sequences} sequences, stack fe-entries: the block against the layer's chain",
+            f"model sample qwen_dense prompt pass on the gated attention block, {sequences} sequences, the other prompts, stack fe-entries: the block against the layer's chain",
             "; ".join(line.split(": ", 1)[1] for line in served[::2]),
         )
+
+
+#: the cells of the gated attention block, each with the stack whose rows it runs on
+BLOCK_CELLS = (
+    (test_the_attention_block_serves_the_prompt_passes_of_one_sequence_on_the_native_stack, "native"),
+    (test_the_attention_block_serves_the_smallest_pass_and_a_pass_of_one_page_of_one_sequence, "native"),
+    (test_the_attention_block_serves_the_prompt_passes_of_four_sequences_on_the_native_stack, "native"),
+    (test_the_attention_block_serves_the_longest_prompt_pass_of_one_sequence, "native"),
+    (test_the_attention_block_hands_a_prompt_of_four_sequences_over_to_decode_steps_and_to_a_step_of_several_tokens, "native"),
+    (test_the_attention_block_hands_a_prompt_of_one_sequence_over_to_decode_steps_and_to_a_step_of_several_tokens, "native"),
+    (test_the_attention_block_serves_every_attention_layer_of_a_prompt_pass_with_that_layers_weights, "native"),
+    (test_the_attention_block_serves_a_prompt_pass_of_the_fe_entries_stack, "fe-entries"),
+    (test_the_attention_block_serves_the_other_prompt_passes_of_the_fe_entries_stack, "fe-entries"),
+)
+
+
+@pytest.mark.L0
+def test_the_cells_of_the_attention_block_run_where_a_row_of_the_block_serves_the_gpu(sample, monkeypatch):
+    """Where the cells of the gated attention block run, without a GPU: every cell is called on stated compute capabilities,
+    with a stand-in for the runner of its program and the library of the sample's stack stated as installed.  A cell
+    reaches its program on the classes on which a row of the block serves the attention layer of a pass of the cell's
+    stack -- read here from the family's table -- and on no other class: there the layer is its reference chain, the
+    cell skips, and the sentence names the classes the rows claim and the device.  A cell of the sample's stack skips
+    where its library is absent, and every cell without a GPU: none fails on a class the rows do not claim."""
+    from model_samples.qwen_dense import configs  # on the path while the fixture holds the program
+
+    def served(cc, stack):
+        return any(row.key == BLOCK_ROW and stack in row.stacks and row.serves_class(cc) for row in configs.PROMPT_PROVIDERS["attention.prompt"])
+
+    class Reached(Exception):
+        pass
+
+    def runner(*_, **__):
+        raise Reached
+
+    def called(cell, cc):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: cc)
+        try:
+            cell(sample)
+        except Reached:
+            return "runs"
+        except pytest.skip.Exception as skipped:
+            return skipped.msg
+
+    find_spec = importlib.util.find_spec
+    monkeypatch.setattr(sys.modules[__name__], "_program", runner)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *more: True if name == "flashinfer" else find_spec(name, *more))
+    classes = [(major, minor) for major in range(7, 14) for minor in range(10)]
+    elsewhere = (
+        "the rows of cudnn.GatedAttentionBlockFwd in a prompt pass of the stack {} claim compute capability 10.0; this device is {}.{}, "
+        "where the layer is its reference chain: uncovered, not passing"
+    )
+    for cell, stack in BLOCK_CELLS:
+        claimed = [cc for cc in classes if served(cc, stack)]
+        assert claimed == [(10, 0)], "the class the block's rows claim on this stack; another class comes with its sentence below"
+        assert [cc for cc in classes if called(cell, cc) == "runs"] == claimed, cell.__name__
+        assert all(called(cell, cc) == elsewhere.format(stack, *cc) for cc in classes if cc not in claimed), cell.__name__
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *more: None if name == "flashinfer" else find_spec(name, *more))
+    for cell, stack in BLOCK_CELLS:
+        absent = called(cell, (10, 0))
+        assert absent == "runs" if stack == "fe-entries" else absent.startswith("the stack native calls FlashInfer, which is not installed here"), cell.__name__
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert all(called(cell, (10, 0)) == "needs a CUDA GPU" for cell, _ in BLOCK_CELLS)
