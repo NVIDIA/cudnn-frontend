@@ -438,8 +438,8 @@ The scale the kernel reads is the fp32 product of the operand's static scale and
 on the host once per layer. The row claims compute capability 10.0, 10.3 and 10.7 and 1 to 32 rows -- the classes its form
 has run on, a limit that is kept as it is until the row is run on another class. On 10.0 it has run at 1, 4, 9, 16, 17
 and 32 rows (the run table below); on 10.3 and 10.7 the entry ran in the row's form at every row count from 1 to 32 and both
-weight shapes, and this sample at 1 and 4 sequences ("What ran on compute capability 10.3 and 10.7" below). On every other
-class and from 33 rows the block stays on its multiply over a copy
+weight shapes, and this sample at 1, 4, 9, 16, 17 and 32 sequences ("What ran on compute capability 10.3 and 10.7" below).
+On every other class and from 33 rows the block stays on its multiply over a copy
 (`fallback: bf16 copy of 8-bit weights`), as it does for a checkpoint of the family whose layer widths give other
 weight shapes, and with a weight merged at one scale per row (`merge_rule="own_scale"` of a session) the plan declines
 the row by name: the entry reads one scale per weight. The 8-bit out-projection is not this row's: in a plain step a
@@ -447,8 +447,9 @@ library multiply serves it. In a step of several tokens per sequence the out-pro
 linear-attention layer is this entry's as well, on rows of its own (the section "The verify step").
 
 **What ran on compute capability 10.3 and 10.7** (2026-12-15; a GB300 with 152 SMs and a VR200-class part with 212 SMs,
-aarch64 hosts; PyTorch 2.14.0, CuTe DSL 4.8.0 compiling with CUDA 13.4; correctness only, nothing timed). The same on
-each of the two. First the entry alone, in the form of this
+aarch64 hosts; cuDNN Frontend 1.36.0 from this checkout, PyTorch 2.14.0, CuTe DSL 4.8.0 compiling with CUDA 13.4 and,
+on the stack `native`, FlashInfer 0.7.2.post1; correctness only, nothing timed). The same on each of the two. First the
+entry alone, with a driver that is not part of this repository, in the form of this
 row, at both weight shapes and every row count from 1 to 32: every launch inside the entry's bound against its fp64
 reference, three launches of a call the same bytes, the bytes of the entry's own pick, and a row alone the bytes it
 has in a batch; then the entry's own suites at the two weight shapes (274 cases), with a golden set recorded on that
@@ -456,7 +457,10 @@ part whose hashes are those of the set of compute capability 10.0. Then this sam
 default run and `--stack fe-entries` end in `[00] PASS` with the in-projection on its entry -- inside its band, equal
 between one sequence alone and the sequence among 4 (a gate on these classes), the kernel check on the entry's symbol and
 launch shape at both call sites -- and on the stack `native` no block is on a fallback row, so the step is recorded
-and replayed there as on 10.0. The 27B checkpoint ran on the stack `native` as well: the plan asked for about
+and replayed there as on 10.0. The default run ended in `[00] PASS` in the same way at 9 and 16 and at 17 and 32
+sequences, the first and the last row count of the entry's 16-row and 32-row token tiles, and the verify cells of this
+repository's tests at 12 and at 24 rows (two and four sequences of six tokens, on the stack `fe-entries`) passed. The
+27B checkpoint ran on the stack `native` as well: the plan asked for about
 28.2 GiB, the recorded step held 484 launches on exact rows, `[00] PASS`.
 
 The MLP's first multiply is one call of `cudnn.SwigluFp4Decode`, one launch: the kernel
@@ -1495,8 +1499,9 @@ The two ranges of compute capability 10.0 are two byte classes of the entry: the
 and of a step of 9 are not the same bytes, by the split of each range. Inside a range the entry writes a
 row's bytes alone as among the others, and the batch-invariance check gates it there on compute capability 10.0 (one
 sequence alone runs on the entry instance of its step's range). The rows of compute capability 10.3 and 10.7 claim
-what the entry admits; the entry's page lists this weight shape as unverified on those classes, and no run of this
-sample has been made there. By provider, a verify plan of `fe-entries` with such a row counts what the decode plan
+what the entry admits; the entry's page lists this weight shape as unverified on those classes, where the rows have
+run in the verify cells of this repository's tests alone (2026-12-15: steps of 6, 12 and 24 rows) and the
+batch-invariance check does not gate them. By provider, a verify plan of `fe-entries` with such a row counts what the decode plan
 counts on compute
 capability 10.0, 10.3 and 10.7 -- cuDNN Frontend 7; fallbacks 4 (cuBLAS over copies 3, PyTorch chains 1) -- because the two 8-bit
 projections count as one kind of block per provider and both providers have one there already. A plan of `native` counts FlashInfer 4
