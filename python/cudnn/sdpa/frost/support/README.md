@@ -71,6 +71,15 @@ Detectors: `test_dsl_target_error_names_a_device_zero_of_another_part` and
 `test_every_row_declines_when_the_dsl_targets_another_part` in
 `test_band_capabilities.py`.
 
+## Forward band bound limit
+
+Every forward FROST row declines `diagonal_band_right_bound >= 2**30` and `diagonal_band_left_bound > 2**30` (the
+offset `window_left` at `2**30` or past it): the kernels add band bounds to Int32 token coordinates, and a bound at
+the limit could wrap. The decline names the parameter. Backward rows and backend plans are unaffected.
+Enforcement: `band.bound_limit_reason`, read by the forward probe in [fwd/engines.py](../../fwd/engines.py).
+Detectors: `test_forward_probe_declines_band_bounds_past_the_mask_arithmetic` in `test_band_capabilities.py` and
+`test_band_bound_past_the_mask_arithmetic_is_declined` in `test_sdpa_fwd_bi.py`.
+
 ## Reading a support page
 
 - **Supported** means an engine serves the stated graph domain, subject to all

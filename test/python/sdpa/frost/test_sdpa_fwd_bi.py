@@ -2298,6 +2298,9 @@ def test_key_set_with_a_window_under_a_wide_band(d, mask):
     dtype, window = torch.bfloat16, 200
     key_mask = {"causal_tree": _causal_tree_key_mask, "image_span": _image_span_key_mask}[mask]
     lengths = _lengths_for(d)
+    if d == 256 and mask == "image_span":
+        # D256 checks decode and verify rows only: request 1 ends inside the span, so its verify row 354 sees key 355
+        lengths = (lengths[0], 356) + tuple(lengths[2:])
     reqs = _problem(dtype, d, lengths)
     n0, n1, n2 = lengths[:3]
     sink = torch.linspace(-0.75, 0.9375, H_Q, device="cuda")
@@ -2315,6 +2318,9 @@ def test_key_set_with_a_window_under_a_wide_band(d, mask):
             for plan in run.plans:
                 _assert_rows_equal(unmasked, run.launch(plan), f"all-keys mask under the wide band, {label}, plan {run.g.get_plan_name_at_index(plan)}")
         reference = _dense(reqs, _full(reqs), d, dtype, sink=sink, key_mask=key_mask, **band).launch()
+    if mask == "image_span":
+        # a causal upper bound must fail the reference check: some reference row sees a key after itself
+        assert any(key_mask(lengths[r], r)[row, row + 1 :].any().item() for r, row in reference), "no reference row sees a later key"
     exact = _reference(reqs, d, sink=sink, window=window, key_mask=key_mask, causal=False)
     assert _worst((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items()) < 2e-2
     assert _worst((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items()) < 1e-4
