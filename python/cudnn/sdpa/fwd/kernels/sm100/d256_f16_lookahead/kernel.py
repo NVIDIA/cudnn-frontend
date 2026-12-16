@@ -2172,7 +2172,19 @@ def _softmax_warp_group(
                 spans = ((bounds.left, bounds.right, True),)
                 # The mask keeps its padded (B, S_q, W) form under every layout (THD: request b's token s); rows past the
                 # request's query length read its last row's words (their results are never stored).
-                key_mask_at = (key_mask, batch_idx, cute.math.max(cute.math.min(q_abs, eff_seqlen_q - cutlass.Int32(1)), cutlass.Int32(0)))
+                if cutlass.const_expr(CFG.THD_VARLEN):
+                    # eff_seqlen_q is the packed capacity unless the diagonal is bottom-right, so the request's own length
+                    # comes from cu_q, read for live units only: a dead unit (batch_idx == n_batch) keeps row 0 of the last request.
+                    km_b = n_batch - cutlass.Int32(1)
+                    km_r = cutlass.Int32(0)
+                    if batch_idx < n_batch:
+                        _cu = cutlass.make_array_view(seq_kv_lens_tensor)
+                        km_s_q = cutlass.Int32(_cu[n_batch + batch_idx + cutlass.Int32(1)]) - cutlass.Int32(_cu[n_batch + batch_idx])
+                        km_b = batch_idx
+                        km_r = cute.math.max(cute.math.min(q_abs, km_s_q - cutlass.Int32(1)), cutlass.Int32(0))
+                    key_mask_at = (key_mask, km_b, km_r)
+                else:
+                    key_mask_at = (key_mask, batch_idx, cute.math.max(cute.math.min(q_abs, eff_seqlen_q - cutlass.Int32(1)), cutlass.Int32(0)))
             elif cutlass.const_expr(CFG.MASK_FLAGS != MASK_NONE):
                 spans = ((bounds.left, bounds.unmasked_lo, True), (bounds.unmasked_lo, bounds.unmasked_hi, False), (bounds.unmasked_hi, bounds.right, True))
             for lo, hi, masked in spans:

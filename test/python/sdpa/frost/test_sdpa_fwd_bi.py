@@ -2338,6 +2338,24 @@ def test_key_mask_thd_dead_units_store_nothing(monkeypatch, d):
 
 @pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103), reason="key_mask is served by the SM100 / SM103 class")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_key_mask_thd_non_causal_partial_tiles(dtype):
+    """Non-causal THD at D256 (also run under compute-sanitizer memcheck): two 65-token requests leave partial query
+    tiles, whose lanes past a request's length read inside the exact (B, 1, S_q, W) mask; the rows store the dense
+    padded rows' bytes."""
+    d = 256
+    reqs = _problem(dtype, d, (65, 65))
+    kw = dict(causal=False, key_mask=_tree_key_mask)
+    reference = _dense(reqs, _full(reqs), d, dtype, **kw).launch()
+    run = _thd(reqs, _full(reqs), d, dtype, **kw)
+    assert run.out["key_mask"].is_contiguous() and run.out["key_mask"].shape[2] == 65
+    for plan in run.plans:
+        assert run.g.get_plan_name_at_index(plan).startswith(BI + "_lookahead[")
+        _assert_rows_equal(reference, run.launch(plan), f"plan {run.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="key_mask is served by the SM100 / SM103 class")
 @pytest.mark.parametrize("d", [128, 256])
 def test_key_mask_declines_fp8_kv(d):
     """key_mask serves half K/V only: an FP8 K/V graph that binds one gets no plan from the note, dense or THD."""

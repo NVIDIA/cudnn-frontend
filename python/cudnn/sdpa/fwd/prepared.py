@@ -1848,6 +1848,14 @@ def _dense_lse(spec: DenseLaunchSpec, lse: Optional[BufferFacts], b: int, s_q: i
     return None, (0, 0, 0)
 
 
+def _fact_overlaps(fact: Optional[BufferFacts], lo: int, hi: int) -> bool:
+    """Whether an operand's bytes meet ``[lo, hi)``; a bare address (span -1) spans its shape and strides."""
+    if fact is None or fact.numel == 0:
+        return False
+    span = fact.span if fact.span >= 0 else 1 + sum((n - 1) * st for n, st in zip(fact.shape, fact.strides, strict=True))
+    return lo < fact.ptr + span * _buffers.DTYPE_ITEMSIZE[fact.dtype] and fact.ptr < hi
+
+
 def _bind_bi_om(spec: DenseLaunchSpec, frame: List[Any], facts: Dict[str, Optional[BufferFacts]], workspace_ptr: int, stream_int: int) -> None:
     """The merged-O scratch of a slotted batch-invariant placement, bound as the native dense binder binds it: the caller
     workspace's leading ``bi_om_bytes`` in ``o_partial_ptr``, its slot locks zeroed on the launch stream before the launch."""
@@ -1857,8 +1865,7 @@ def _bind_bi_om(spec: DenseLaunchSpec, frame: List[Any], facts: Dict[str, Option
         )
     end = workspace_ptr + spec.bi_om_bytes
     for name, f in facts.items():
-        width = _buffers.DTYPE_ITEMSIZE.get(f.dtype) if f is not None else None
-        if width and f.span > 0 and workspace_ptr < f.ptr + f.span * width and f.ptr < end:
+        if _fact_overlaps(f, workspace_ptr, end):
             raise ValueError(f"cudnn.sdpa: the merged-O scratch overlaps {name}")
     frame[spec.index["o_partial_ptr"]] = workspace_ptr
     _buffers.fill_word_async(workspace_ptr, spec.bi_om_lock_words, 0, stream_int)
@@ -2071,10 +2078,7 @@ def bind_dense_split(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFact
         # A batch-invariant split reserves two FP32 Stats planes (m, l) per partial row, as the native binder does.
         workspace_end = workspace_ptr + combine.lse_offset + combine.lse.numel * (8 if getattr(spec, "bi_split", False) else 4)
         for name, fact in facts.items():
-            if fact is None or fact.numel == 0:
-                continue
-            span = fact.span if fact.span >= 0 else 1 + sum((n - 1) * st for n, st in zip(fact.shape, fact.strides, strict=True))
-            if workspace_ptr < fact.ptr + span * _buffers.DTYPE_ITEMSIZE[fact.dtype] and fact.ptr < workspace_end:
+            if _fact_overlaps(fact, workspace_ptr, workspace_end):
                 raise ValueError(f"cudnn.sdpa: split workspace overlaps {name}")
     lse_partial_ptr = workspace_ptr + combine.lse_offset
     partials = dict(facts, o=_split_partial(combine.o, workspace_ptr, spec, batch), lse=_split_partial(combine.lse, lse_partial_ptr, spec, batch))

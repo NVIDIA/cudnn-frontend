@@ -767,6 +767,10 @@ padded rows' bytes; the 200-key window composition now runs every phase at D256,
 K/V is declined at D128 and D256. An unmasked D256 plan compiles to the same PTX as before (dense, THD and paged plans,
 byte-identical). `test_key_mask_thd_dead_units_store_nothing` at D256 under compute-sanitizer: initcheck 0 errors, memcheck
 no memory error (one CUDA API warning from PyTorch's own kernel recompilation).
+`test_key_mask_thd_non_causal_partial_tiles` (FP16 and BF16, two 65-token requests, no causal mask, the mask exactly
+`(2, 1, 65, W)`) stores the dense padded rows' bytes; under compute-sanitizer memcheck with the PyTorch caching allocator
+off, it found 0 errors (a kernel that clamps the mask row by the packed capacity instead of the request's length read 240
+words past the mask).
 
 | GPU | Runtime | Command (from `test/python`) | Result |
 | --- | --- | --- | --- |
