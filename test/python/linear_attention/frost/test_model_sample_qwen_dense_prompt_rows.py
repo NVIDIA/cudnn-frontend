@@ -20,6 +20,14 @@ weights, two layers:
   on the same load, the form the smaller passes are held in; and four sequences of 2,048 tokens against eight passes
   of 256.
 
+Every cell takes the GPU alone (``gpu_exclusive``).  The memory sentence of a cell's run asks for about 11.1 GiB on the
+stack ``reference`` and about 12.1 GiB on the stack ``native``, and it is a reading of what is free when the run is
+planned: a cell of another worker that is planned beside it reads the same free memory, both are let through, and the
+one that allocates later runs out of memory inside its load or its pass.  On a GPU of 16 GiB that the workers of one
+run share, no second cell of a model sample fits beside one of these, so the reading has to last from the plan to the
+last pass.  With the GPU to itself a cell still declines by its own ``SKIP`` where what is free does not hold its run
+-- skipped is uncovered, not passing.  A host case holds the marker on every cell.
+
 Every cell prints its run's lines to the test's captured output (``-rP`` shows them for a passing cell): the measured
 peak and the seconds of a pass are read there.  They are functional figures, not a time to first token of record."""
 
@@ -30,6 +38,9 @@ pytest.importorskip("cudnn")
 
 import frost_routing  # noqa: E402
 from linear_attention.frost import test_model_sample_qwen_dense as area  # noqa: E402
+
+# the GPU alone, from setup to teardown (the protocol lock of conftest.py), and one group where tests are distributed by group
+pytestmark = [pytest.mark.gpu_exclusive, pytest.mark.xdist_group(name="gpu_exclusive")]
 
 LINES = ("parts", "position", "recurrent state", "history", "attention cache", "last rows", "first new token")
 BYTE_LINES = LINES[2:]
@@ -209,6 +220,19 @@ def _refusals(out):
     assert sum("a prompt pass has 8,192 rows at most; " in line for line in lines) == 4
     assert any("a pass of 1 x 8193 rows: a prompt pass has 8,192 rows at most; 1 sequence x 8193 tokens per sequence are 8,193" in line for line in lines)
     assert any("it serves 1 to 128 sequences; got sequences=129" in line for line in lines)
+
+
+@pytest.mark.L0
+def test_every_cell_of_this_module_takes_the_gpu_alone(request):
+    """A host case, no GPU: every cell of this module that the session runs carries ``gpu_exclusive`` and its group, this one
+    included -- a cell added without them would be planned beside another worker's cell and read free memory that is not
+    its own."""
+    cells = [item for item in request.session.items if getattr(item, "module", None) is request.module]
+    assert request.node in cells, "the cells of this module are found among the session's"
+    for item in cells:
+        group = item.get_closest_marker("xdist_group")
+        assert item.get_closest_marker("gpu_exclusive") is not None, f"{item.name} does not take the GPU alone"
+        assert group is not None and group.kwargs == {"name": "gpu_exclusive"}, f"{item.name} is in no group, or in another"
 
 
 @pytest.mark.L0

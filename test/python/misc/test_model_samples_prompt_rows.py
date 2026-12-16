@@ -27,7 +27,8 @@ The cells, one per path at ``L0`` and the other sizes at ``L1``:
 * the checks of a run build their reference session for the rows of a pass the run was built with;
 * what is refused: 8,193 rows at one sequence and at several, more than 128 sequences, a ``pass_rows`` that is no
   number of rows, a comparison of two sizes that are not two sizes or that would feed the same parts;
-* the memory arithmetic of a pass of 8,192 rows, of a session with fewer positions and of two sessions of one run.
+* the memory arithmetic of a pass of 8,192 rows, of a session with fewer positions and of two sessions of one run, and
+  the memory sentence of the GPU cell of that pass on stated facts of a GPU of 16 GiB: let through, and declined by name.
 
 No GPU, no weights on disk, no profiler."""
 
@@ -638,3 +639,47 @@ def test_the_memory_arithmetic_of_a_pass_of_8192_rows(monkeypatch):
             records = first._pass_record_bytes() + second._pass_record_bytes()
     assert passes == (full.pass_bytes(1, ROWS), full.pass_bytes(1, GATED_ROWS)) and records == full.prompt_record_bytes(1, 3) + full.prompt_record_bytes(1, 10)
     assert asked[0] - asked[1] == records + max(passes), "not the sum of the two passes"
+
+
+@pytest.mark.L0
+def test_the_memory_sentence_of_the_largest_pass_on_a_gpu_of_16_gib(monkeypatch):
+    """The run of the GPU cell of the largest pass -- two layers of the published widths, one sequence of 8,192 tokens as ONE
+    pass and, in a second session on the same load, as eight passes of 1,024 rows -- through the memory sentence, on stated
+    facts of a GPU of 16 GiB.  The sentence asks for about 11.1 GiB.  With the GPU to itself the run is let through.
+    Where other processes hold part of the GPU, so that less is free than the run needs, it is declined before anything is
+    loaded, by a ``NotImplementedError`` that names the stack, the need, what is free and what to do; on a GPU that has
+    less in total the sentence says so, and does not ask for memory to be freed.  The sentence reads what is free when the
+    run is planned and nothing later: a reading that two runs planned side by side share lets both through, which is why
+    the GPU cells of this pass take the GPU alone."""
+    import model_samples
+    from model_samples import blocks
+    from model_samples.qwen_dense import QwenDense
+
+    GiB = 1 << 30
+    model = QwenDense.reduced()
+    text = model_samples.TextIO.synthetic(model.geometry.vocab)
+    stated = [16 * GiB, 15 * GiB]  # the GPU in total, and what is free on it when the run is planned
+    monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((12, 0), "stated device", 84, *stated)))
+
+    def planned():
+        common = dict(sequences=1, stack="reference", device="cuda:0", capacity=ROWS + 14)
+        session = model_samples.Session(model, text, prefill=ROUTE, **common)
+        smaller = model_samples.Session(model, text, share=session, prefill=ROUTE, pass_rows=GATED_ROWS, **common)
+        try:
+            return session.plan_table([smaller]).splitlines()[-1].strip(), session, smaller
+        except NotImplementedError as declined:
+            assert session.weights is None and smaller.weights is None, "declined before anything is loaded"
+            return str(declined), session, smaller
+
+    need = "needs about 11.1 GiB on this GPU for 1 and 1 sequences, one count after the other"
+    sentence, session, smaller = planned()
+    assert sentence == f"this stack {need}; 15.0 GiB are free", "the GPU to itself: beside the contexts of idle workers the run fits"
+    assert (session.pass_chunk, smaller.pass_chunk) == (ROWS, GATED_ROWS) and session._pass_work_bytes() == model.pass_bytes(1, ROWS)
+    assert 7.2 < session._pass_work_bytes() / GiB < 7.35, "of the need, the working memory of ONE pass of 8,192 rows"
+    fix = "free memory on this GPU, or select another one with CUDA_VISIBLE_DEVICES"
+    stated[1] = 11 * GiB  # another process holds 5 GiB: just below the need
+    assert planned()[0] == f"stack reference {need}; 11.0 GiB are free: {fix}"
+    stated[1] = GiB // 2  # what two other runs leave once they have allocated
+    assert planned()[0] == f"stack reference {need}; 0.5 GiB are free: {fix}"
+    stated[:] = [8 * GiB, 8 * GiB - (GiB >> 6)]  # a GPU that has less in total than the run needs
+    assert planned()[0] == f"stack reference {need}; this GPU has 8.0 GiB in total: the run does not fit on it (CUDA_VISIBLE_DEVICES selects another GPU)"

@@ -109,11 +109,18 @@ device -- the prompt ends in a pass, so the final-norm rows and the first new to
 measured peak of a pass against the allowance of the memory sentence; and on the sample's stack the decode steps
 behind such a prompt -- replays of the recorded step -- under the run's own checks.
 
+A cell that runs the program in this process shares the process with every later cell of its worker.  A run that
+raises -- out of memory beside another worker's cell, say -- stays alive in the frames of its traceback, which pytest
+keeps for its report and behind it until the next test that runs: its weights and states would stay on the GPU while
+later cells are planned against what is free.  Such a cell goes through ``_in_this_process``, which clears those
+frames where the failure is raised and hands PyTorch's cached blocks back to the driver; a host case holds it.
+
 Every line of a run is read from standard error, which is not the sample's alone: a library may print there first, and
 behind the run's last line.  A cell that reads the header of a run finds it by the run's tag (``_header``), and
 one that reads the line in front of the verdict counts from the verdict (``_in_front_of_the_verdict``); host cases
 hold both, and the cells of a run with draft tokens read every run between two lines that are not the sample's."""
 
+import gc
 import importlib.util
 import math
 import os
@@ -121,6 +128,8 @@ import re
 import subprocess
 import sys
 import time
+import traceback
+import weakref
 from pathlib import Path
 
 import pytest
@@ -210,6 +219,35 @@ def _job_key(arguments) -> str:
     return "model sample qwen_dense run " + (" ".join(arguments) or "(default)")
 
 
+def _in_this_process(sample, capsys, arguments):
+    """``sample.main(arguments)`` in this process -> ``(exit code, the run's lines, what the run wrote to standard output)``.
+
+    A run that raises leaves nothing of itself on the GPU.  Its sessions are locals of the frames of its traceback, and
+    pytest keeps that traceback -- for the report, and behind it as ``sys.last_traceback`` until the next test that
+    runs --, so the weights and states of a run that ran out of memory beside another worker's cell would stay allocated in
+    this worker while later cells are planned against what is free.  The frames of the failure and of every failure it
+    was raised from are cleared here, where it is raised, and PyTorch's cached blocks go back to the driver; the failure
+    itself is raised as it was, with its lines."""
+    try:
+        code = sample.main(arguments)
+    except BaseException as failure:
+        chain, seen = failure, set()
+        while chain is not None and id(chain) not in seen:
+            seen.add(id(chain))
+            traceback.clear_frames(chain.__traceback__)
+            chain = chain.__cause__ or chain.__context__
+        gc.collect()  # what the cleared frames held in a reference cycle
+        if torch.cuda.is_available() and torch.cuda.is_initialized():
+            try:  # a context the failure left unusable is reported by the crash guard of conftest.py: what is raised here is the run's failure
+                torch.cuda.synchronize()  # before the cache is released (test/AGENTS.md, "Memory and parallel workers")
+                torch.cuda.empty_cache()
+            except RuntimeError:
+                pass
+        raise
+    captured = capsys.readouterr()
+    return code, captured.err, captured.out  # the run's lines; and standard output, which is for generated text
+
+
 def _run(sample, capsys, arguments, stack="fe-cublas", by_provider=FE_CUBLAS, unobserved=False):
     """Run the sample's ``main()`` and hold its output; with ``sample`` None, run the program in a fresh interpreter instead.
     ``unobserved`` accepts, beside ``[00] PASS``, the verdict of a run whose kernel check could not look (``RAN <stack> stack
@@ -219,9 +257,7 @@ def _run(sample, capsys, arguments, stack="fe-cublas", by_provider=FE_CUBLAS, un
     if sample is None:
         code, out, written = _fresh_interpreter(arguments)
     else:
-        code = sample.main(arguments)
-        captured = capsys.readouterr()
-        out, written = captured.err, captured.out  # the run's lines; and standard output, which is for generated text
+        code, out, written = _in_this_process(sample, capsys, arguments)
     seconds = time.perf_counter() - start
     # A seeded run has no language: whatever its verdict, standard output stays empty.  A line there -- of the sample, or of
     # a library the stack calls (a kernel build, a log switched to standard output) -- would stand in front of a text that
@@ -1736,6 +1772,44 @@ def test_the_line_in_front_of_the_verdict_is_found_where_a_library_printed_last(
             _in_front_of_the_verdict(nothing_in_front, "[02] ")
 
 
+@pytest.mark.L0
+def test_a_run_that_raises_in_this_process_leaves_nothing_of_itself_behind(capsys):
+    """A host case, no GPU.  A run in this process that raises -- here from a failure raised two calls down -- is raised as
+    it was, and while the test still holds that failure with its traceback, as pytest does behind a failed cell, what the
+    run held is gone: the object a frame of the run held, and the one a frame of the failure it was raised from held.
+    A run that returns hands back its exit code and both streams."""
+
+    class Held:  # what a run holds while it runs: a session, and through it weights and states on the GPU
+        pass
+
+    kept = []
+
+    def load(session):
+        drafter = Held()
+        kept.append(weakref.ref(drafter))
+        raise MemoryError("out of memory while the drafter is loaded")
+
+    class Program:
+        @staticmethod
+        def main(arguments):
+            if arguments == ["--returns"]:
+                print("[00] PASS", file=sys.stderr)
+                print("generated text")
+                return 0
+            session = Held()
+            kept.append(weakref.ref(session))
+            try:
+                load(session)
+            except MemoryError as inner:
+                raise RuntimeError("the run died") from inner
+
+    with pytest.raises(RuntimeError, match="the run died") as failure:
+        _in_this_process(Program, capsys, [])
+    assert isinstance(failure.value.__cause__, MemoryError) and failure.traceback, "the failure is raised as it was, with the one it was raised from"
+    assert len(kept) == 2 and [held() for held in kept] == [None, None], "nothing the run held is alive behind its failure"
+    assert _in_this_process(Program, capsys, ["--returns"]) == (0, "[00] PASS\n", "generated text\n")
+
+
 PAGED_PROGRAM = """
 import faulthandler, sys
 faulthandler.dump_traceback_later({deadline}, exit=True)
@@ -2115,9 +2189,7 @@ def _speculative_run(sample, capsys, arguments, stack="fe-cublas"):
     if sample is None:
         code, out, written = _fresh_interpreter([*DRAFT, *arguments], "[02]")
     else:
-        code = sample.main([*DRAFT, *arguments])
-        captured = capsys.readouterr()
-        out, written = captured.err, captured.out
+        code, out, written = _in_this_process(sample, capsys, [*DRAFT, *arguments])
     seconds = time.perf_counter() - start
     assert written == "", f"a seeded run writes nothing to standard output; it holds\n{written[-3000:]}"
     # Standard error is not the sample's alone: a library may print there in front of the run and behind it.  Every cell

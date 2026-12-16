@@ -430,6 +430,14 @@ Each item below once let a wrong provider or a wrong text pass every test; the h
 - Hold "one copy at a time" with weak references in a host test; the GPU cell holds PyTorch's peak below the memory
   sentence. Measure the memory sentence against a run whenever what a stack holds changes; on reduced models it is an
   estimate in both directions; do not fit a term to one run. Say GiB where the divisor is 2^30.
+- The memory sentence reads what is free once, when the run is planned. Runs planned side by side on one GPU -- the
+  workers of one test run -- read the same free memory and are all let through; the one that allocates last runs out
+  of memory behind its plan, where nothing skips. Seen on a GPU of 16 GiB shared by four workers: three cells let
+  through within seconds asked for 9.3, 11.1 and 5.0 GiB. A GPU test whose sentence leaves no room for a second cell
+  on the smallest GPU of the tests takes the GPU alone (`gpu_exclusive`, the cells of the largest prompt pass), and a
+  test that runs the program in its own process clears the frames of a run that raised: its sessions would stay on
+  the GPU in the traceback pytest keeps while later cells are planned (`_in_this_process` of the GPU test, with a
+  host case).
 - An option for one caller is refused for every other (the copy maker on a checked session).
 - A missing form fails where the plan is: the session's load names block and form before compile or step.
 - State a byte formula for both stored and copy forms (stored formats are not one byte per element). The text of the cost
