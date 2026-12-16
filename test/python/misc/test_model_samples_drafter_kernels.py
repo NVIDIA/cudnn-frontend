@@ -2131,3 +2131,63 @@ def test_a_draft_vocabulary_of_ids_off_a_multiple_of_8_keeps_the_head_on_its_ref
     proposed = odd.propose(lambda name, index, *operands: native[name](*operands), weights, rows)
     assert tuple(proposed.shape) == (2,) and all(token in odd.vocabulary.ids for token in proposed.tolist())
     assert proposed.tolist() == odd.propose(lambda name, index, *operands: reference[name](*operands), weights, rows).tolist()
+
+
+def test_the_checks_of_a_request_that_ends_at_its_first_new_token_ask_no_call_of_the_token_choice(monkeypatch):
+    """The rule of the checks that asks for a judged call only of the blocks a pass ran, for the head's block this table
+    serves on an entry of its own: the token choice.  A drafter with one block of the body and the token choice on
+    entries' rows (stand-ins), in a session on the CPU.  A request that ends at its first new token ran the body over
+    its prompt and the head of no pass: its checks judge the body's block, ask nothing about the token choice, and
+    hold.  The checks of a run that made steps judge both.  With the passes run untapped the first fail by the body's
+    block alone and the second by both.  The library's two calls of ``native`` have no stand-in on the CPU; the rule
+    reads the wiring, where the attention core is a call of the body and the head's multiply stands between the
+    head's quantise and the token choice."""
+    from model_samples import tie_out
+
+    calls, both = [], ("draft.activation_quantize", "draft.token_choice")
+    _, session, prompts, stream = _session(monkeypatch, calls, entries=both)
+    assert [name for name, row in session.draft_plan.rows.items() if row.band != "same"] == list(both)
+    assert session.draft_plan.rows["draft.token_choice"].band == "bitwise"
+    wiring = [block for block, _ in session.drafter.wiring()]
+    body, head = wiring[: session.drafter.body_calls()], wiring[session.drafter.body_calls() :]
+    assert head == ["draft.head.quantize", "draft.head", "draft.token_choice"] and "draft.attention.core" in body and not set(head) & set(body)
+    of_the_passes = "  blocks            the drafter's passes: "
+    inside = "provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS"
+    unjudged = "was judged against its reference block, and the drafter's plan serves"
+
+    def checked(whole):
+        """One request on the session -- to its first new token, or a whole run -- and its checks: what they say of the passes."""
+        session.reset(fresh=True)
+        del calls[:]
+        if whole:
+            _loop(session, prompts, stream)
+        else:
+            session.read(session.prefill(prompts))
+        # of the request alone (the checks replay it behind this line): the launches of the two entries, told apart by what they were handed
+        steps, launched = session.record.count, ["choice" if "ids" in handed else "quantise" for what, handed in calls if what == "launch"]
+        checks = tie_out.run_checks(session, prompt_tokens=4)
+        return checks, steps, launched, [line[len(of_the_passes) :] for line in checks.lines if line.startswith(of_the_passes)]
+
+    # the request ends at its first new token: three passes over the prompt, each a body, and no head -- no launch of the token choice
+    ended, steps, launched, said = checked(whole=False)
+    assert steps == 0 and launched == ["quantise"] * 3, launched
+    assert ended.ok and ended.drafter_judged == both[:1] and said == [f"1 of 1 {inside}"], ended.text()
+    assert not any(line.endswith("    FAIL") for line in ended.lines), ended.text()
+    # a run that made steps behind its prompt: every pass in front of a verify step has a head, and both blocks are judged
+    run, steps, launched, said = checked(whole=True)
+    assert steps > 0 and "choice" in launched
+    assert run.ok and run.drafter_judged == both and said == [f"2 of 2 {inside}"], run.text()
+
+    # the passes run untapped: a block a pass ran in front of a held step is owed a judged call, and no other block is
+    class Untapped(tie_out.BlockTap):
+        def __call__(self, name, layer, block, operands):
+            if self.plan is session.draft_plan:
+                return block(*operands)
+            return super().__call__(name, layer, block, operands)
+
+    monkeypatch.setattr(tie_out, "BlockTap", Untapped)
+    ended, _, _, said = checked(whole=False)
+    assert not ended.ok and ended.drafter_judged == (), ended.text()
+    assert said[1:] == [f"no call of draft.activation_quantize {unjudged} it on a provider    FAIL"], ended.text()
+    run, _, _, said = checked(whole=True)
+    assert not run.ok and said[1:] == [f"no call of {', '.join(both)} {unjudged} them on a provider    FAIL"], run.text()
