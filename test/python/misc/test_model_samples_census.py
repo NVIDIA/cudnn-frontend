@@ -7787,6 +7787,15 @@ def test_the_performance_mode_with_draft_tokens_to_its_last_line(monkeypatch, ca
     code, lines, out = _speculative_run(monkeypatch, capsys, [*mode, "--perf-report", "blind.json"])
     assert code == 1 and lines[-1] == "[02] ERROR --perf-report blind.json: the file exists, and a report file is never written over", lines[-3:]
     assert (tmp_path / "blind.json").read_text() == kept and not any(line.startswith("[02] stage ") for line in lines)
+    # a count below what the seeded schedule needs is not raised by the mode: one ERROR line before the plan, which names the flag
+    # that was typed and the count to type -- the count behind a request's first new token, one fewer than the new tokens
+    short = [*("6" if word == "10" else word for word in mode), "--perf-report", "short.json"]
+    code, lines, out = _speculative_run(monkeypatch, capsys, short)
+    assert code == 1 and lines[-1] == (
+        "[02] ERROR --perf-steps 6: the seeded run schedules its steps to keep 0 to 3 drafted tokens in turn and needs 8 new tokens to keep "
+        "every count once: --perf-steps 7 or more, the count behind a request's first new token"
+    ), lines[-3:]
+    assert not (tmp_path / "short.json").exists() and not any(line.startswith(("[02] stage ", "served by ")) for line in lines)
 
 
 def test_the_speculative_sample_on_native_to_its_last_line(monkeypatch, capsys):
@@ -7806,8 +7815,14 @@ def test_the_speculative_sample_on_native_to_its_last_line(monkeypatch, capsys):
         "--speculative-config",
         '{"method": "mtp", "num_speculative_tokens": 3, "use_local_argmax_reduction": true}',
     ]
+    import importlib
+
+    package = importlib.import_module("model_samples")
+    monkeypatch.delitem(sys.modules, "model_samples.perf_draft", raising=False)  # another test of this module imported it:
+    monkeypatch.delattr(package, "perf_draft", raising=False)  # neither the module nor the package's name for it is there before the run
     code, lines, out = _speculative_run(monkeypatch, capsys, three)
     assert (code, lines[-1], out) == (0, "[02] PASS", ""), lines[-6:]
+    assert "model_samples.perf_draft" not in sys.modules and not hasattr(package, "perf_draft"), "an ordinary run does not import the mode's module"
     (kernels,) = _kernel_lines(lines)
     # ... 13 of them the cuDNN Frontend rows' and the lookup's, five the library rows': two down multiplies, the attention layer's
     # out-projection, the attention core, the head

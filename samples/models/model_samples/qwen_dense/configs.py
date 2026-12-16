@@ -579,8 +579,9 @@ DRAFT_TOKEN_CHOICE_FORM = (("WIDTH", DRAFT_LISTED_IDS),)
 #: block that a library call serves on ``native`` the row of that call; the row behind it serves every stack, every GPU
 #: class and any row count: the reference chain, or -- for the three blocks that are launches of PyTorch's own with
 #: nothing formed on the host (the lookup, SiLU x up, the token choice) -- those launches, which name no fallback
-#: because they are none.  The other blocks have the chain alone.  No row of this table gates batch invariance (``batch_invariant``): a session with a drafter serves one
-#: sequence, so no run compares a sequence alone with the sequence in a batch on these rows
+#: because they are none.  The other blocks have the chain alone.  No row of this table gates batch invariance
+#: (``batch_invariant``): a session with a drafter serves one sequence, so no run compares a sequence alone with the
+#: sequence in a batch on these rows
 DRAFTER_PROVIDERS = {
     "draft.embedding": [ProviderRow(*ANY, "torch.index_select", EVERY, serves="any")],
     "draft.pre_fc_norm": [ProviderRow(*ANY, "torch_ref.pre_fc_norm_quantize", EVERY, serves="any", fallback="reference chain")],
@@ -717,6 +718,9 @@ DRAFTER_PROVIDERS = {
             CHECKED_STACKS,
             serves="rows 1-1,024, a draft vocabulary of 65,536 ids",
             band="bitwise",  # compares and bit copies: the reference's reduction and indexed read, byte for byte
+            # no test of this repository launches this row from the sample: the reduced model's list is smaller than the
+            # row's width, so a checkpoint run is its first launch (the entry's own tests run the entry at this width)
+            ci=False,
             # the form of the row (``DRAFT_TOKEN_CHOICE_FORM``).  Launch order: an ordinary launch -- the entry has no
             # launch knob: the kernel neither waits nor releases.  The launch in front is the head multiply's last (the
             # library's kernel or the chain's, neither of which releases early), so the stream's order is the whole

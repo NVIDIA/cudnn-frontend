@@ -2108,9 +2108,10 @@ def test_the_flags_of_a_run_with_draft_tokens_say_what_they_apply_to(tmp_path, m
         "with --model, required: a JSON list of the token ids the drafter proposes from",
         "With draft tokens accepted at 1 only: such a run serves one request",
         "it selects the rows of the drafter's own table: on native and fe-entries a block of a draft pass that has a kernel of cuDNN Frontend "
-        "runs on it where the GPU has its row, every other block of the drafter is a reference chain, and the printed table says which.",
+        "runs on it where the GPU has its row, on native its attention core and its head are calls of FlashInfer as well, a block the table "
+        "names no kernel for is a reference chain or PyTorch's own launches, and the printed table says which.",
         "speculative decoding with the checkpoint's drafter: one request, one sequence.",
-        "the row of a block of the drafter follows the stack and the GPU alone",
+        "the row of a block of the drafter follows the stack, the GPU and, for its token choice, the size of the draft vocabulary",
         "The generated text goes to standard output; every other line of a run goes to standard error.",
         "samples/models/qwen_dense/README.md",
     ):
@@ -2678,7 +2679,8 @@ def test_one_help_text_holds_both_kinds_of_run_and_names_no_other_program(monkey
         "samples/models/qwen_dense/README.md",
     ):
         assert part in shown, part
-    assert shown.count("; not with draft tokens") == 2, "--no-capture and --dump-census"
+    assert shown.count("; not with draft tokens") == 3, "--no-capture, --dump-census and --perf-trace-records: each flag such a run refuses says so"
+    assert "it traces the first that do; not with draft tokens (default 160000)" in shown
     assert "With --draft-tokens N: the decode rate at N draft tokens, every step launched from Python (the report says so)" in shown, "--perf serves both kinds"
     assert sorted(set(re.findall(r"[\w/.-]+\.py\b", out))) == [
         "run.py",
@@ -3056,3 +3058,14 @@ def test_the_speculative_loop_writes_the_tokens_a_step_kept_and_ends_inside_a_st
     assert limited[0] == stream[:5] and limited[1] == [0, 1, 2]
     said = _lines(capsys.readouterr().err, "text out ")
     assert said == ["text out              5 tokens in 3 steps, stopped after 5 tokens: written to stdout as it was generated"]
+    # the checked request of the performance mode: nothing reaches the sink before the checks and the report -- the loop hands
+    # the text back, the mode writes it once behind its report, and the line says where it will go
+    session.reset(fresh=True)
+    session.new_report()
+    waiting, owed = [], []
+    quiet = serving_options.TextSink(streamed=False, stream=_Recorder(waiting))
+    held = sample._speculate(session, text, StopRule([WORDS], max_new_tokens=5), prompt, sampling, forced, quiet, traced=False, later=owed)
+    assert held[0] == stream[:5] and owed == [text.decode(stream[:5])] and not [event for event in waiting if event[0] == "text"]
+    assert _lines(capsys.readouterr().err, "text out ") == [
+        "text out              5 tokens in 3 steps, stopped after 5 tokens: goes to stdout after the performance report"
+    ]

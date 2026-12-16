@@ -280,9 +280,12 @@ def test_the_drafters_plan_its_table_and_its_keys():
     for name, entry in (("draft.silu_mul", ["torch_ref.silu_mul"]), ("draft.token_choice", "torch.argmax + the token id of the chosen row".split())):
         assert all(of[name].split() == [name, "1", "PyTorch", *entry, "any", "none"] for of in (lines, checked, reference)), name
     wide_text = plan(table, wide.regimes, DeviceFacts((10, 0)), 1, 1, "native", model=wide, source=wide.table_source).table().splitlines()
-    assert wide_text[-2] == "  by provider: cuDNN FE 5 | FlashInfer 2 | fallbacks 4 (PyTorch chains 4) | PyTorch 2 | unverified in CI: 2"
+    # ... and so is the token choice's entry row: the reduced model's list is smaller than its width, so no test of the repository
+    # launches the row from the sample (a checkpoint run is its first launch), and the table says that of it
+    assert wide_text[-2] == "  by provider: cuDNN FE 5 | FlashInfer 2 | fallbacks 4 (PyTorch chains 4) | PyTorch 2 | unverified in CI: 3"
     choice_line = next(line for line in wide_text if line.split()[0] == "draft.token_choice")
     assert "cudnn.RowArgmaxDecode" in choice_line and "rows 1-1,024, a draft vocabulary of 65,536 ids" in choice_line
+    assert choice_line.endswith("none; unverified in CI") and not lines["draft.token_choice"].endswith("unverified in CI"), "the entry row alone"
     with pytest.raises(ValueError, match="unknown stack 'fast'"):
         plan(table, drafter.regimes, DeviceFacts((10, 0)), 1, 1, "fast", model=drafter)
 

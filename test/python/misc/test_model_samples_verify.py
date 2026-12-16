@@ -2716,6 +2716,61 @@ def test_a_wrong_draft_pass_fails_the_line_that_sees_it(monkeypatch, wrong):
     assert set(failed) <= {"drafter cache", "draft proposals"}, "no line of the model's step fails: the passes write the drafter's cache alone"
 
 
+def _row_counted_pass(monkeypatch, calls, shadowing):
+    """The body of a draft pass, as the family's wiring calls it, made to give other bytes in a call of several rows a
+    sequence than in a call of one -- what a kernel that states no equality between its row counts may do -- and to write
+    down the rows of every call, with whether the call was made while ``shadowing`` held something."""
+    from model_samples.qwen_dense import wiring
+
+    draft_pass = wiring.draft_pass
+
+    def counted(call, d, cache, params, hidden, ids, position, index=0):
+        rows = hidden.shape[0] // cache.sequences
+        calls.append((bool(shadowing), rows))
+        return draft_pass(call, d, cache, params, hidden.flip(-1) if rows > 1 else hidden, ids, position, index)
+
+    monkeypatch.setattr(wiring, "draft_pass", counted)
+
+
+@pytest.mark.parametrize("written_out", ["at the session's row counts", "at one row a call"])
+def test_the_passes_are_written_out_a_second_time_at_the_sessions_row_counts(monkeypatch, written_out):
+    """The two lines of the drafter's passes hold bytes, and a kernel of the drafter's plan may be another at another row
+    count.  With a pass whose body depends on the rows of its call, the lines pass because the second run launches
+    the first pass behind a verify step as the session does: one call of that step's rows.  The wrong loop -- the second
+    run at one row a call, which drops the rows a step did not keep -- FAILS ``drafter cache``, and its calls show it."""
+    from model_samples import tie_out
+
+    calls, shadowing = [], []
+    _row_counted_pass(monkeypatch, calls, shadowing)
+    plain, session, prompts, stream = _speculative(1, 5, drafter=_seeded_drafter)
+    out, scheduled, _ = _speculative_loop(session, prompts, stream)
+    assert out[:24] == stream[0][:24] and session.record.accepted == scheduled, "the drafts are scheduled: the ids are the plain session's"
+    step, keep = tie_out._Shadow.step, tie_out._Shadow.keep
+
+    def stepping(self, first):
+        shadowing.append(True)
+        try:
+            return step(self, first)
+        finally:
+            shadowing.pop()
+
+    monkeypatch.setattr(tie_out._Shadow, "step", stepping)
+    if written_out == "at one row a call":
+        monkeypatch.setattr(tie_out._Shadow, "keep", lambda self, tokens, hidden, rest=None: keep(self, tokens, hidden))
+    calls.clear()
+    checks = tie_out.speculative_checks(session, plain, scheduled)
+    own, second = ([rows for shadow, rows in calls if shadow is which and rows > 1] for which in (False, True))
+    assert own and set(own) == {6}, "the session's first pass behind a verify step: one call of the step's six rows"
+    if written_out == "at one row a call":
+        assert not second and not checks.ok and _line(checks, "drafter cache").endswith("    FAIL"), checks.text()
+        failed = [line.split("  ")[1].strip() for line in checks.lines[1:] if line.endswith("    FAIL")]
+        assert set(failed) <= {"drafter cache", "draft proposals"}, "no line of the model's step fails"
+    else:
+        assert second == own, "the second run's calls of several rows are the session's, one for one"
+        assert all(_line(checks, name).endswith("    PASS") for name in ("drafter cache", "draft proposals")), checks.text()
+        assert "written out a second time at the session's row counts" in _line(checks, "drafter cache")
+
+
 def test_a_drafted_token_the_caller_emits_reaches_no_line_of_the_comparison():
     """The window of a step is the session's: it starts with the greedy token the session kept last, whatever its caller
     emitted.  A loop that emits a drafted token where the verify step chose another -- the loop that fails the token

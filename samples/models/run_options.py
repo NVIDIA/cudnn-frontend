@@ -138,8 +138,9 @@ def _arguments(argv):
         "rows; fe-cublas, cuDNN Frontend's fused step + cuBLAS over bf16 copies + PyTorch; reference, every block in PyTorch, on any CUDA "
         "GPU, nothing checked.  Never chosen by what is installed.  With draft tokens it is the stack of the MODEL's blocks, in the verify "
         "step and in the prompt's decode steps, and it selects the rows of the drafter's own table: on native and fe-entries a block of a "
-        "draft pass that has a kernel of cuDNN Frontend runs on it where the GPU has its row, every other block of the drafter is a "
-        "reference chain, and the printed table says which.  Every step of a run with draft tokens is launched from Python",
+        "draft pass that has a kernel of cuDNN Frontend runs on it where the GPU has its row, on native its attention core and its head are "
+        "calls of FlashInfer as well, a block the table names no kernel for is a reference chain or PyTorch's own launches, and the printed "
+        "table says which.  Every step of a run with draft tokens is launched from Python",
     )
     parser.add_argument(
         "--no-capture",
@@ -153,7 +154,8 @@ def _arguments(argv):
         default=[],
         metavar="BLOCK=KEY",
         help="select one declared provider row of a block (an unknown block or key prints the declared ones); with draft tokens a row of a "
-        "block of the model, in both kinds of its steps: the row of a block of the drafter follows the stack and the GPU alone",
+        "block of the model, in both kinds of its steps: the row of a block of the drafter follows the stack, the GPU and, for its token "
+        "choice, the size of the draft vocabulary",
     )
     parser.add_argument("--reference-precision", default="fp64", choices=("fp64", "ieee-fp32"), help="accumulation of the reference blocks (default fp64)")
     parser.add_argument(
@@ -305,7 +307,10 @@ PERF_COUNTS = {
     "--perf-warmup": (32, "forced decode steps of the warm-up request"),
     "--perf-steps": (256, "timed decode steps of a request, behind its first new token; at the default 257 new tokens and 256 intervals"),
     "--perf-requests": (3, "timed requests"),
-    "--perf-trace-records": (160_000, "the most launch records the traced request may hold; where the timed steps do not fit, it traces the first that do"),
+    "--perf-trace-records": (
+        160_000,
+        "the most launch records the traced request may hold; where the timed steps do not fit, it traces the first that do; not with draft tokens",
+    ),
 }
 
 

@@ -155,10 +155,11 @@ def _made(kind, first, tokens, kept, request=0.0):
 
 
 def test_the_rate_is_formed_from_the_time_per_new_token_and_never_from_a_step():
-    """The statistics of two requests written out.  A request of 9 new tokens behind its first in 4 steps over 80 ms has
-    10 ms per new token: the rate is 100 tokens/s, not the 50 a step's 20 ms would give.  The run's value is the median
-    over its requests; the spread is theirs; the steps, the tokens a step yields and the kept counts are pooled; every
-    entry carries its definition and its unit, and a run that prints no rate carries the reason in its place."""
+    """The statistics of two requests written out.  Each has 10 new tokens behind its first in 4 steps: the one over 80 ms,
+    8 ms per new token, the other over 120 ms, 12 ms.  The run's value is the median over its requests, 10 ms: the rate
+    is 100 tokens/s, not the 40 the median step of 25 ms would give.  The spread is the requests'; the steps, the tokens
+    a step yields and the kept counts are pooled; every entry carries its definition and its unit, and a run that prints
+    no rate carries the reason in its place."""
     from model_samples import perf_draft
 
     first = _made("timed", 1.000, [1.020, 1.040, 1.060, 1.080], [1, 2, 3, 0], request=0.5)  # 4 steps, 2 + 3 + 4 + 1 = 10 tokens behind the first
@@ -185,16 +186,17 @@ def test_the_rate_is_formed_from_the_time_per_new_token_and_never_from_a_step():
     assert silent["time_per_output_token"]["value"] == pytest.approx(10.0), "the times stay in the file"
 
 
-def _mode(monkeypatch, tmp_path, drafted=3, steps=12, requests=2, warmup=4, reduced=True, scheduled=True, accepted=None, name="report.json"):
+def _mode(monkeypatch, tmp_path, drafted=3, steps=12, requests=2, warmup=4, reduced=True, scheduled=True, accepted=None, name="report.json", **more):
     """One run of the mode behind a checked request, on the CPU: ``(outcome, the lines it said, the events of the session,
-    the report file's path)``.  The checked request is made here as the program makes it, with the loop of the mode."""
+    the report file's path)``.  The checked request is made here as the program makes it, with the loop of the mode.
+    ``more``: further arguments of the mode's ``run``; ``said=`` is the list that takes the lines."""
     import model_samples
     from model_samples import blocks, perf, perf_draft, sampling
 
     session, prompt, stream, forced = _session(drafted, steps + 1, reduced=reduced)
     forced = forced if scheduled else None
     checked = perf_draft.request(session, prompt, steps + 1, sampling.accepted, forced, "checked")
-    events, said = [], []
+    events, said = [], more.pop("said", [])
     real_reset, real_trace, real_request = session.reset, session.trace, perf_draft.request
 
     def reset(fresh=True, recorded=True):
@@ -233,6 +235,7 @@ def _mode(monkeypatch, tmp_path, drafted=3, steps=12, requests=2, warmup=4, redu
         traced_steps=4,
         real=not reduced,
         source="the seeded prompt",
+        **more,
     )
     return outcome, said, events, report
 
@@ -345,6 +348,29 @@ def test_a_model_that_is_not_reduced_prints_its_rate_and_still_calls_itself_orie
     assert any(line.strip().endswith("drafted tokens kept, measured)") for line in screen)
     assert not any("reduced model" in line for line in screen)
     assert perf_draft.screen(data) == screen
+    # no plain run is made beside a checkpoint's run, so no token of this run is held against one: the report says so
+    at = next(index for index, line in enumerate(screen) if line.startswith("plain decode   "))
+    told = " ".join(" ".join(screen[at : at + 2]).split())
+    assert told == "plain decode " + perf_draft.PLAIN + perf_draft.PLAIN_TOKENS == "plain decode " + data["plain_decode"], told
+    assert told.endswith("in a run of its own, and the tokens of the two runs are not compared: on a checkpoint they may differ")
+    # the text of the checked request of a checkpoint: nothing of it before the report; behind the report's last line one line
+    # that says where it goes, and then the text, once
+    import serving_options
+
+    lines, written = [], []
+
+    class Out:
+        def write(self, text):
+            written.append((len(lines), text))
+
+        def flush(self):
+            pass
+
+    sink = serving_options.TextSink(streamed=False, stream=Out())
+    _mode(monkeypatch, tmp_path, reduced=False, scheduled=False, name="text.json", said=lines, sink=sink, text="the text of the checked request")
+    assert lines[-2].startswith("report file           text.json ")
+    assert lines[-1] == "text out              the 13 new tokens of the checked request: goes to stdout after this report"
+    assert written == [(len(lines), "the text of the checked request\n")], "once, behind the last line of the report"
 
 
 def test_a_timed_request_that_does_not_give_the_checked_requests_tokens_prints_no_rate(monkeypatch, tmp_path):
@@ -408,9 +434,9 @@ def test_the_flags_of_the_mode_with_draft_tokens(monkeypatch, capsys):
     assert (args.drafting, args.draft_tokens, args.perf, args.check_kernels) == (True, 3, True, True)
     assert (args.perf_warmup, args.perf_steps, args.perf_requests, args.force_tokens) == (32, 256, 3, 257)
     args = sample._arguments(
-        ["--draft-tokens", "5", "--perf", "--perf-steps", "64", "--perf-warmup", "16", "--perf-requests", "2", "--perf-clock-lock", "1830"]
+        ["--draft-tokens", "5", "--perf", "--perf-steps", "64", "--perf-warmup", "16", "--perf-requests", "2", "--perf-clock-lock", "2000"]
     )
-    assert (args.perf_warmup, args.perf_steps, args.perf_requests, args.force_tokens, args.perf_clock_lock) == (16, 64, 2, 65, 1830)
+    assert (args.perf_warmup, args.perf_steps, args.perf_requests, args.force_tokens, args.perf_clock_lock) == (16, 64, 2, 65, 2000)
     config = '{"method": "mtp", "num_speculative_tokens": 1, "use_local_argmax_reduction": true}'
     assert sample._arguments(["--speculative-config", config, "--perf", "--perf-report", "one.json"]).perf_report == "one.json"
     assert not sample._arguments(["--draft-tokens", "3"]).perf, "without --perf it is the ordinary run with draft tokens"

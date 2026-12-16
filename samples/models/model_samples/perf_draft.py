@@ -37,6 +37,9 @@ the verify step are not one recorded launch sequence, so the time between two ho
 between the launches.  The mode says so on its screen and in its file, and its record class is ``orientation`` with
 that reason until such a step is recorded and replayed; the other conditions are those of the plain mode
 (``perf.record_class``).  A report holds no speed-up, no baseline, no plain rate and no figure of another GPU class.
+With a checkpoint it says that the tokens of its run are not compared with a plain run's: the verify step and the
+decode step may launch other kernels for a block, so on a checkpoint the two runs' tokens may differ, and the rate
+is the rate of this run's tokens.
 """
 
 from __future__ import annotations
@@ -62,7 +65,12 @@ FROM_PYTHON = (
 NOT_COMPUTED = "the timed requests did not compute the checked request's tokens"
 NOT_THE_PLAN = "the kernels of the traced steps are not the plan's"
 SCHEDULED = "not printed for a reduced model: its acceptance is scheduled, not measured"
+#: what the report says of a plain run: none is made here, and with a checkpoint no token of this run is held against one
+PLAIN = "not run by this mode: --perf without draft tokens reports it, in a run of its own"
+PLAIN_TOKENS = ", and the tokens of the two runs are not compared: on a checkpoint they may differ"
 CLOCK = perf.CLOCK
+#: what the program asks the mode for before the load: the mode's counts, the report file's default name, the observer
+Protocol, default_report_name, Observer = perf.Protocol, perf.default_report_name, observe.Observer
 
 DEFINITIONS = {
     "decode_rate": (
@@ -124,7 +132,7 @@ class Request:
         return (self.t_first - self.t_request) * 1e3
 
     def ids_digest(self) -> str:
-        return hashlib.sha256(b"".join(int(token).to_bytes(4, "little") for token in self.ids)).hexdigest()
+        return hashlib.sha256(perf.id_bytes(self.ids)).hexdigest()
 
 
 def request(session, prompt, limit: int, accepted: Callable, forced=None, kind: str = "timed", clock: Callable[[], float] = now) -> Request:
@@ -182,7 +190,7 @@ def screen(data: dict, unwritten: str = "") -> List[str]:
     found = data.get("schema") if isinstance(data, dict) else None
     if found != SCHEMA:
         raise ValueError(f"a report file of schema {found!r} is not read by this version of the performance mode with draft tokens, which writes {SCHEMA!r}")
-    wrapped, packed = perf._wrapped, perf._packed
+    wrapped, packed = perf.wrapped, perf.packed
     model, gpu, protocol, stats, record = data["model"], data["environment"]["gpu"], data["protocol"], data["statistics"], data["record"]
     drafted = protocol["draft_tokens"]
     prefix = "reduced model: " if model["reduced"] else ""
@@ -216,7 +224,7 @@ def screen(data: dict, unwritten: str = "") -> List[str]:
     prompt = protocol["prompt"]["tokens"]
     route = f"({prompt} decode steps, each but the first behind one pass of the drafter)"
     lines += wrapped("time to first token", f"{prefix}{stats['time_to_first_token']['value']:.1f}  ms for a {prompt}-token prompt {route}")
-    lines += wrapped("plain decode", "not run by this mode: --perf without draft tokens reports it, in a run of its own")
+    lines += wrapped("plain decode", data["plain_decode"])
     if unwritten:
         return lines + [""] + wrapped("report file", f"not written: {unwritten}")
     return lines + [""] + packed("report file", [data["report_file"], "(every number, its definition, the protocol, the environment)"], joint=" ")
@@ -253,13 +261,17 @@ def run(
     real: bool = True,
     source: str = "",
     observer: Optional[observe.Observer] = None,
+    sink=None,
+    text: Optional[str] = None,
 ) -> Outcome:
     """The mode behind the checked request of a run with draft tokens, on its loaded session (the module docstring has the
     phases).  ``prompt`` is the prompt's ids; ``checked`` the new tokens of the checked request and the count every step
     of it kept; ``protocol`` the mode's counts (its steps are the new tokens of a request behind the first); ``accepted``
     the host's count of the kept tokens of a step; ``say`` prints a line of the run; ``held`` and ``judged`` are the
     verdict of the checked request's checks and the provider blocks they judged; ``forced`` the schedule of a seeded
-    run; ``traced_steps`` the steps of the traced pass."""
+    run; ``traced_steps`` the steps of the traced pass.  ``sink`` takes ``text``, the text of the checked request of a
+    checkpoint, once, behind the report: nothing of it is written before the checks and the report (a seeded run has
+    no language and hands none)."""
     import torch
 
     model, device, stages, drafted = session.model, session.device, session.stages, session.draft_tokens
@@ -374,16 +386,18 @@ def run(
             "acceptance": "scheduled" if forced is not None else "measured",
             "clock": CLOCK,
             "in_a_request": watch.in_a_request(),
-            "prompt": {"tokens": int(prompt.numel()), "source": source, "ids_sha256": hashlib.sha256(_bytes(prompt.tolist())).hexdigest()},
+            "prompt": {"tokens": int(prompt.numel()), "source": source, "ids_sha256": hashlib.sha256(perf.id_bytes(prompt.tolist())).hexdigest()},
         },
         "checks": {
             "checked_request": perf.PASS if held else "FAIL (the lines of the checks above name it)",
             "provider_blocks_judged": judged,
             "timed_requests": same,
             "kernels": third,
-            "new_tokens_sha256": hashlib.sha256(_bytes(ids)).hexdigest(),
+            "new_tokens_sha256": hashlib.sha256(perf.id_bytes(ids)).hexdigest(),
         },
         "statistics": statistics_of(timed, drafted, rate_missing),
+        # a seeded run's ids are held to the plain run's of its process (the program's ``ids`` line); a checkpoint's run makes no plain run
+        "plain_decode": PLAIN + (PLAIN_TOKENS if real else ""),
         "memory": {"peak_reserved_gib": None if peak is None else peak / perf.GIB},
         "observation": watched,
         "requests": raw,
@@ -391,8 +405,7 @@ def run(
     unwritten = perf.write_report(report, data)
     say()
     say("\n".join(screen(data, unwritten)))
+    if sink is not None and text is not None:  # the text of the checked request: once, behind the report
+        say("\n".join(perf.wrapped("text out", f"the {len(ids)} new tokens of the checked request: {sink.reported(text)}")), flush=True)
+        sink.write(text + "\n")
     return Outcome(passed, unobserved if status == perf.NOT_OBSERVED else "", unwritten, data)
-
-
-def _bytes(ids: Sequence[int]) -> bytes:
-    return b"".join(int(token).to_bytes(4, "little") for token in ids)

@@ -331,7 +331,7 @@ class Request:
         return (self.t_first - self.t_request) * 1e3
 
     def ids_digest(self) -> str:
-        return hashlib.sha256(b"".join(int(token).to_bytes(4, "little") for read in self.ids for token in read)).hexdigest()
+        return hashlib.sha256(id_bytes(token for read in self.ids for token in read)).hexdigest()
 
 
 def nearest_rank(samples: Sequence[float], percent: float) -> float:
@@ -586,6 +586,15 @@ def _packed(label: str, parts: Sequence[str], column: int = 22, joint: str = " |
         else:
             rows[-1] += (joint if rows[-1] else "") + part
     return [line for index, row in enumerate(rows) for line in _wrapped("" if index else label, row, column)]
+
+
+#: the two line builders of a screen under their public names: a second mode's screen is built of the same lines
+wrapped, packed = _wrapped, _packed
+
+
+def id_bytes(ids) -> bytes:
+    """The bytes a digest of token ids is formed over: four per id, little-endian, in order."""
+    return b"".join(int(token).to_bytes(4, "little") for token in ids)
 
 
 def _checks_lines(checks: dict) -> List[str]:
