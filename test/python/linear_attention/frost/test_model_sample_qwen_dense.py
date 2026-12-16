@@ -2582,9 +2582,31 @@ if ALONE:
 # the kernels of the first prompt's passes
 generator = torch.Generator().manual_seed(sum(PROMPTS[0]))
 prompts = [torch.randint(0, model.geometry.vocab, (sum(PROMPTS[0]),), generator=generator, dtype=torch.int32) for _ in range(SEQUENCES)]
-kernels = tie_out.pass_kernel_check(session, prompts)
-say(kernels.text())
-passed, unobserved = passed and kernels.ok, kernels.unobserved
+if SEQUENCES == 1:  # the whole attribution: every launch of the pass against its plan
+    kernels = tie_out.pass_kernel_check(session, prompts)
+    say(kernels.text())
+    passed, unobserved = passed and kernels.ok, kernels.unobserved
+else:
+    # At several sequences the chain of the linear-attention layer reads its history and its state by slot, token by token,
+    # with gather kernels of the family the embedding's exact row names: the comparison counts them as the embedding's and
+    # cannot place the launches of the pass.  Held here: the block's own launches -- the kernels of a call in the adapter's
+    # order, once per attention layer, no other kernel between the first and the last of a call
+    from model_samples import census
+
+    session.trace_prompt(prompts)
+    parts, _, launches, unobserved = session.traced_prompt
+    if not unobserved:
+        wanted = [kernel.id for kernel in session.pass_plan(parts[0][1])["attention.prompt"].kernels]
+        layers = sum(block == "attention.prompt" for block, _ in session.pass_model.wiring())
+        ids = [kernel_id for kernel_id in map(census.canonical, launches) if kernel_id != census.COPY]
+        at = [n for n, kernel_id in enumerate(ids) if kernel_id in wanted]
+        calls = [at[n : n + len(wanted)] for n in range(0, len(at), len(wanted))]
+        held = [ids[n] for n in at] == wanted * layers and all(call[-1] - call[0] == len(wanted) - 1 for call in calls)
+        said = (
+            f"{{len(at)}} launches of the block's kernels among the {{len(ids):,}} kernels of a pass: {{len(wanted)}} a call in the adapter's order, "
+            f"once per attention layer ({{layers}}), no other kernel between them"
+        )
+        passed = hold(f"the block's launches, {{SEQUENCES}} x {{sum(PROMPTS[0])}} tokens", held, said) and passed
 if passed and unobserved:
     say(f"[block] RAN {{STACK}} stack (kernels not observed: {{unobserved}})")
 else:
@@ -2618,8 +2640,10 @@ def _block_pass(stack, sequences, prompts, steps=6, draft=0, alone=False):
 def _block_lines(out, sequences, prompts, stack, kernels=True):
     """What every cell of the block holds of a run's lines: the plan of a pass names the block; per prompt, against decode
     steps of the reference stack and of the run's own stack, the block's line and the next-token line pass, the
-    integer lines pass and no byte line fails; the hand-over and the second run hold; the kernel check of the first
-    prompt's passes passes with the block's eight launches per attention layer.  -> the block's lines."""
+    integer lines pass and no byte line fails; the hand-over and the second run hold; the kernels of the first prompt's
+    pass: at one sequence the kernel check of the pass, every launch against its plan with the block's eight per
+    attention layer; at several sequences the block's own launches alone (the program says why).  -> the block's
+    lines."""
     lines = out.splitlines()
     assert any(
         line.startswith("  attention.prompt ") and " cuDNN FE " in line and " cudnn.GatedAttentionBlockFwd " in line for line in lines
@@ -2643,7 +2667,10 @@ def _block_lines(out, sequences, prompts, stack, kernels=True):
     handed = [line for line in lines if line.startswith("[block] hand-over to decode steps, ")]
     twice = [line for line in lines if line.startswith("[block] a second run, ")]
     assert len(handed) == len(twice) == len(prompts) and all(line.endswith("    PASS") for line in handed + twice), handed + twice
-    if kernels:
+    if kernels and sequences > 1:
+        launched = [line for line in lines if line.startswith(f"[block] the block's launches, {sequences} x {sum(prompts[0])} tokens: 8 launches of ")]
+        assert len(launched) == 1 and launched[0].endswith("no other kernel between them    PASS"), launched
+    elif kernels:
         first = [line for line in lines if line.startswith("kernels of a prompt fed in passes (")]
         assert first == [
             f"kernels of a prompt fed in passes ({sequences} sequence{'s' if sequences > 1 else ''}, a prompt of {sum(prompts[0])} tokens fed as "
@@ -2682,7 +2709,8 @@ def test_the_attention_block_serves_the_prompt_passes_of_one_sequence_on_the_nat
 def test_the_attention_block_serves_the_prompt_passes_of_four_sequences_on_the_native_stack():
     """Four sequences on the sample's stack: prompts of 65 tokens, of 256 (the longest pass of four sequences: 1,024 rows)
     and of 30 + 100 in two calls -- passes of 30, 34 and 66 tokens.  The rows of a call stand sequence by sequence,
-    and every sequence has its own pages; the lines are those of the cell of one sequence."""
+    and every sequence has its own pages; the lines are those of the cell of one sequence, but for the kernels: the
+    block's eight launches of the traced pass are held alone, in order and with no kernel between them."""
     _needs_the_library()
     prompts = [[65], [256], [30, 100]]
     out = _block_pass("native", 4, prompts)

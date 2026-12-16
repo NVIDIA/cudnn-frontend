@@ -2230,6 +2230,11 @@ profiler on, launched from Python, and holds the kernels of every part to the pl
 a pass the plan of its chunk size, of a part of one token the step's. The exact launches of a kernel row are held by
 name, count and place, the eight of the block per attention layer with nothing between them; every other kernel must be
 of a family a row at its place declares. One line per part, `NOT OBSERVED` where the profiler recorded no kernel.
+It holds a pass of one sequence. At several sequences the chain of the linear-attention layer reads its history and its
+state by slot, token by token, with gather kernels of the family the embedding's exact row names; the comparison
+counts each as a launch of the embedding and fails the part by that sentence. The GPU cells of four sequences
+therefore hold the block's own launches alone -- eight a call, in order, no kernel between them -- and the whole
+attribution of such a pass is uncovered.
 
 **What is refused**, each by a `ValueError` that names it, in front of the first block call: more than sixteen sequences;
 a session with draft tokens (the drafter's cache of a prompt is filled behind every decode step of it); a session of

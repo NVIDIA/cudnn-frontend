@@ -739,6 +739,10 @@ A prompt pass feeds a chunk of every sequence at once and is held to the decode 
 - A block that writes the cache it reads is not held to the chain's cache bytes: the decode steps behind the pass
   read what the block wrote. Its band holds the rows of the call's positions to what its attention read, bitwise,
   and every other byte of the pool to untouched; how far the rows are from the chain's is printed.
+- The kernel check of a pass found what no check had looked at: at several sequences the token-by-token chain of
+  the linear-attention layer launches gathers of the family that is the embedding's exact kernel, and a comparison
+  that finds its exact launches by family cannot place them. It holds a pass of one sequence; at several, the
+  block's own launches are held alone and the rest is uncovered until that chain goes or its gathers are told apart.
 - A block declared for the exact shape of a call compiles at the first pass of every new chunk size. The full
   chunk's declaration is made with the plan, before the load; a prompt in several parts pays for each other size
   once.
