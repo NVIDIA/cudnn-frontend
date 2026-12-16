@@ -1936,10 +1936,16 @@ def test_the_drafters_pass_its_counts_its_rows_and_its_memory():
     # ... and two a library call on ``native``, each the row of the model's block: its key, its form, its band, its widths
     library = {block: row for block, row in front.items() if row.key.startswith("flashinfer.")}
     assert set(front) == set(entries) | set(library) and set(library) == {"draft.attention.core", "draft.head"}
-    for block, of_model, rows_served in (("draft.attention.core", "attention.core", (1, 1024)), ("draft.head", "output_head", (1, None))):
+    # (the head's row names one width more, the drafter's own: a list whose count of ids is a multiple of 8, the rows the multiply takes)
+    of_the_list = ((("listed_ids_modulo_8", 0),), ", a draft vocabulary of a multiple of 8 ids")
+    for block, of_model, rows_served, own in (
+        ("draft.attention.core", "attention.core", (1, 1024), ((), "")),
+        ("draft.head", "output_head", (1, None), of_the_list),
+    ):
         row = library[block]
         model_row = next(each for each in configs.PROVIDERS[of_model] if each.key == row.key and each.tokens[0] <= 1)  # the model's row of the decode step
-        assert (row.key, row.form, row.band, row.widths, row.serves) == (model_row.key, model_row.form, model_row.band, model_row.widths, model_row.serves)
+        assert (row.key, row.form, row.band) == (model_row.key, model_row.form, model_row.band)
+        assert (row.widths, row.serves) == (model_row.widths + own[0], model_row.serves + own[1]), block
         assert (tuple(row.stacks), row.classes, row.rows, row.ci) == (("native",), ("cc10.x",), rows_served, False), block
     assert library["draft.attention.core"].band == "attention_bf16_weights" and library["draft.head"].band == "bf16_rounding"
     # the token choice's entry row: the entry's whole config is its width, the ids a drafter's head is cut to -- the drafter's own width

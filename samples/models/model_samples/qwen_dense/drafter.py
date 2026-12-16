@@ -306,6 +306,13 @@ class QwenDenseDrafter:
         The drafter's own width and no layer's: a provider row that serves one list size names it (``widths``)."""
         return len(self.vocabulary.ids)
 
+    @property
+    def listed_ids_modulo_8(self) -> int:
+        """``listed_ids`` past the last multiple of 8 (``configs.DRAFT_HEAD_IDS_MULTIPLE``): 0 for a list whose rows the
+        library's 4-bit multiply takes as a weight -- the width the library's row of ``draft.head`` names.  It counts the
+        ids the list keeps, not the entries it was given: a list that names one id twice holds one row fewer."""
+        return self.listed_ids % configs.DRAFT_HEAD_IDS_MULTIPLE
+
     def calls(self) -> Dict[str, int]:
         """Calls per pass of every block: five for the multiply, two for the norm + quantise, one for every other block."""
         counts: Dict[str, int] = {}

@@ -1363,7 +1363,10 @@ there. The attention core is the library's paged decode attention over the draft
 page table and lengths, at 1 to 1,024 rows; on `fe-entries` it is the reference chain, which reads the same pool
 through the cache's accessors. The head is the library's 4-bit multiply on the listed rows: the load lays those rows
 out a second time, in the layout that kernel reads (`QwenDenseDrafter.laid_out`, `weights.tile_scales`), and keeps
-the copy the reference chain multiplies on beside it; on `fe-entries` it is the chain.
+the copy the reference chain multiplies on beside it; on `fe-entries` it is the chain. That multiply takes a weight
+whose row count is a multiple of 8, and the rows of the head are the ids the list keeps -- each once, so a list that
+names an id twice holds fewer rows than entries. The row serves a list of such a count (`listed_ids_modulo_8 0`); with
+any other count the head stays on its reference multiply, and the plan's table and the last line of the run say so.
 
 The token choice is `cudnn.RowArgmaxDecode` on both checked stacks for a list of 65,536 ids -- the one width that
 entry serves, and the row names it (`listed_ids 65536`): per row the lowest column of the largest logit and the id

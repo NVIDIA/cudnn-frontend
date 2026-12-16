@@ -2026,3 +2026,108 @@ def test_the_last_line_of_a_run_says_what_served_the_drafter_and_what_the_run_se
     assert line(called=tuple(name for name in every.split(", ") + ["draft.embedding", "draft.attention.core", "draft.silu_mul", "draft.head"])).endswith(
         own_body + "; no pass of this run called the other 1 block of its plan (draft.token_choice)"
     )
+
+
+# =================================================================================================
+# a draft vocabulary whose count of ids the library's head multiply does not take
+# =================================================================================================
+def test_a_draft_vocabulary_of_ids_off_a_multiple_of_8_keeps_the_head_on_its_reference_multiply(monkeypatch, tmp_path):
+    """The library's 4-bit multiply takes a weight whose row count is a multiple of 8, and the rows of the drafter's head
+    are the ids its draft vocabulary keeps -- each once -- not the entries of its file.  The library's row of
+    ``draft.head`` serves a drafter of such a count alone.  A file of 65,536 entries that names one id twice gives 65,535
+    ids: on ``native`` the head is then the reference multiply and the token choice PyTorch's own launches -- in the
+    plan on every GPU class of the rows, in the printed table and in the last line of a run -- while the list of 65,536
+    distinct ids keeps the library's row and the entry of the token choice.  And a head on such a plan runs: the seeded
+    drafter on a list of 3,879 ids, loaded on the CPU, proposes the tokens its reference plan proposes."""
+    import json
+
+    from model_samples import Checkpoint, Session, TextIO
+    from model_samples.blocks import DeviceFacts, plan
+    from model_samples.qwen_dense import QwenDense, QwenDenseDrafter, configs
+    from model_samples.qwen_dense.drafter import DraftVocab
+
+    model = QwenDense()
+    aligned = list(range(4096, 4096 + 65536))
+    files = {"aligned": aligned, "one id twice": aligned[:-1] + aligned[:1]}  # 65,536 entries each; the second names its first id a second time
+    drafters = {}
+    for name, listed in files.items():
+        path = tmp_path / f"{name.replace(' ', '_')}.json"
+        path.write_text(json.dumps(listed))
+        drafters[name] = replace(QwenDenseDrafter.seeded(model), vocabulary=DraftVocab.read(str(path), model.geometry.vocab))
+    kept, short = drafters["aligned"], drafters["one id twice"]
+    assert (kept.vocabulary.listed, kept.vocabulary.repeated, kept.listed_ids) == (65536, 0, 65536)
+    assert (short.vocabulary.listed, short.vocabulary.repeated, short.listed_ids) == (65536, 1, 65535), "the ids a list keeps, not its entries"
+    head, choice = "draft.head", "draft.token_choice"
+
+    def planned(drafter, stack="native", cc=(10, 0)):
+        return plan(drafter.provider_table, drafter.regimes, DeviceFacts(cc), 1, 1, stack, model=drafter, source=drafter.table_source)
+
+    for cc in ((10, 0), (10, 3), (10, 7)):
+        on_kernels, on_chain = planned(kept, cc=cc), planned(short, cc=cc)
+        assert (on_kernels.rows[head].key, on_kernels.rows[choice].key) == ("flashinfer.mm_fp4_head", "fe.row_argmax_decode"), cc
+        assert (on_chain.rows[head].key, on_chain.rows[head].fallback) == ("torch_ref.linear", "reference chain"), (cc, "65,535 rows: not the library's")
+        assert (on_chain.rows[choice].key, on_chain.rows[choice].fallback) == ("torch.argmax+lookup", ""), "a list of another size: PyTorch's own launches"
+        others = [name for name in on_kernels.rows if name not in (head, choice)]
+        assert [on_chain.rows[name] for name in others] == [on_kernels.rows[name] for name in others], "no other block moves with the list"
+        assert head in on_kernels.provider_parts() and head not in on_chain.provider_parts() and choice not in on_chain.provider_parts()
+        assert planned(short, "fe-entries", cc).rows[head] == planned(kept, "fe-entries", cc).rows[head], "the other stacks never had the library's row"
+    # the row says what it serves, and the width it names is the drafter's own: the count of its ids past a multiple of 8
+    library = kept.provider_table[head][0]
+    assert library.key == "flashinfer.mm_fp4_head" and ("listed_ids_modulo_8", 0) in library.widths and configs.DRAFT_HEAD_IDS_MULTIPLE == 8
+    assert library.serves == "any row count, hidden 5120, a draft vocabulary of a multiple of 8 ids"
+    assert (kept.listed_ids_modulo_8, short.listed_ids_modulo_8) == (0, 7) and library.serves_model(kept) and not library.serves_model(short)
+    # the printed table of the plan: the head on its chain, counted as a fallback
+    text = planned(short).table().splitlines()
+    lines = {line.split()[0]: line for line in text[1:14]}
+    assert lines[head].split()[1:4] == ["1", "PyTorch", "torch_ref.linear"] and lines[head].endswith("fallback: reference chain"), lines[head]
+    assert text[-2] == "  by provider: cuDNN FE 8 | FlashInfer 1 | fallbacks 1 (PyTorch chains 1) | PyTorch 3 | unverified in CI: 1", text[-2]
+    assert planned(kept).table().splitlines()[-2] == "  by provider: cuDNN FE 9 | FlashInfer 2 | PyTorch 2 | unverified in CI: 3"
+
+    # the last line of a run, and the bytes of a pass: the seeded drafter of the reduced model on a list of 3,879 ids, and on its own of 3,880
+    monkeypatch.setattr(sys, "path", list(sys.path))  # the program puts its folder, samples/models, on the path
+    spec = importlib.util.spec_from_file_location("the_program_of_the_unaligned_list", MODELS / "run.py")
+    program = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(program)
+    _stand_ins(monkeypatch)
+    reduced = QwenDense.reduced()
+    reduced.provider_table = _on_chains(reduced)  # the model's plans of a checked stack, resolved on the CPU
+    seeded = QwenDenseDrafter.seeded(reduced, seed=7)
+    odd = replace(seeded, vocabulary=DraftVocab.seeded(reduced.geometry.vocab, rows=3879, seed=7))
+    assert (seeded.listed_ids, odd.listed_ids, odd.listed_ids_modulo_8) == (3880, 3879, 7)
+    _on_stated_facts(monkeypatch)
+    io = TextIO.synthetic(reduced.geometry.vocab)
+
+    def last_line(drafter):
+        session = Session(reduced, io, draft_tokens=3, drafter=drafter, stack="native", device="cpu")
+        session.resolve()
+        return session, program._drafter_line(session, tuple(session.draft_plan.provider_parts()), tuple(session.draft_plan))
+
+    judged = "judged against the reference on the line of the drafter's passes"
+    own = " and 3 on PyTorch's own launches, which a recorded step can hold (draft.embedding, draft.silu_mul, draft.token_choice)"
+    nine = "draft.pre_fc_norm, draft.projection, draft.norm_quantize, draft.attention.prepare, draft.attention.core, draft.gate_quantize, "
+    nine += "draft.activation_quantize, draft.final_norm, draft.head.quantize"
+    session, line = last_line(odd)
+    assert session.draft_plan.rows[head].key == "torch_ref.linear" and not session.draft_plan[head].stored_weights
+    assert line == (
+        f"the drafter ran 9 of its 13 blocks on provider kernels ({nine}: {judged}), 1 on reference chains (the drafter's table names no kernel for "
+        "them in this run)" + own
+    )
+    session, line = last_line(seeded)
+    assert session.draft_plan.rows[head].key == "flashinfer.mm_fp4_head" and session.draft_plan[head].stored_weights
+    assert line == f"the drafter ran 10 of its 13 blocks on provider kernels ({nine}, draft.head: {judged}), none on a reference chain" + own
+
+    # and the head of a pass on such a plan runs, on the CPU: the head's blocks as the table has them, every other block on its reference row
+    weights = odd.load(Checkpoint.synthetic(odd, seed=7), "cpu")
+    table = {
+        name: rows if name in (head, choice) else [replace(next(row for row in rows if "reference" in row.stacks), stack=configs.EVERY)]
+        for name, rows in odd.provider_table.items()
+    }
+    facts = DeviceFacts((10, 0), "stated device", 148, 0, 0)
+    native, reference = (
+        plan(table, odd.regimes, facts, 1, 1, stack, model=odd, options={"device": "cpu"}, source=odd.table_source) for stack in ("native", "reference")
+    )
+    assert (native.rows[head].key, native.rows[choice].key) == ("torch_ref.linear", "torch.argmax+lookup")
+    rows = (torch.randn((2, odd.geometry.hidden), generator=torch.Generator().manual_seed(5)) * 1.5).to(BF16)
+    proposed = odd.propose(lambda name, index, *operands: native[name](*operands), weights, rows)
+    assert tuple(proposed.shape) == (2,) and all(token in odd.vocabulary.ids for token in proposed.tolist())
+    assert proposed.tolist() == odd.propose(lambda name, index, *operands: reference[name](*operands), weights, rows).tolist()

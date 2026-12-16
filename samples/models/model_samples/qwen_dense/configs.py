@@ -198,7 +198,7 @@ BMM_FP8_FORM = (("BACKEND", "auto"),)
 DECODE_ATTENTION_FORM = (("KV_LAYOUT", "HND"),)
 
 
-def _library_row(block: str, form, band: str = "bf16_rounding", last=None) -> ProviderRow:
+def _library_row(block: str, form, band: str = "bf16_rounding", last=None, more=(), serving: str = "") -> ProviderRow:
     """The row of ``native`` that serves ``block`` with a library call on the stored weight (:data:`LIBRARY_ROWS`).  Its launch
     order: the library launches its own kernels as dependents of the launch before them (the adapters pass nothing that changes
     it), so behind a launch that releases early -- the fused step or the gate in front of the out-projection, the gate / up
@@ -210,10 +210,12 @@ def _library_row(block: str, form, band: str = "bf16_rounding", last=None) -> Pr
     quantise of its operand, a block of its own: where its entry serves, a launch that releases early, and the head's kernel
     waits before it reads the codes and the block scales; on its reference chain PyTorch's launches, none of which releases
     early.
-    ``band``: the row's band against the reference; ``last``: the last row count the row claims (left out: any)."""
+    ``band``: the row's band against the reference; ``last``: the last row count the row claims (left out: any);
+    ``more``: widths the row names beside the block's own, and ``serving``: what its text says of them."""
     key, serves, widths = LIBRARY_ROWS[block]
+    widths = widths + tuple(more)
     # no test of this repository's own lanes runs a row that needs the library's package: printed as unverified in CI
-    return ProviderRow(("cc10.x",), (1, last), (1, None), key, "native", serves=serves, band=band, ci=False, form=form, rows=(1, last), widths=widths)
+    return ProviderRow(("cc10.x",), (1, last), (1, None), key, "native", serves=serves + serving, band=band, ci=False, form=form, rows=(1, last), widths=widths)
 
 
 def _verify_out_rows(stack):
@@ -606,6 +608,12 @@ DRAFT_ACTIVATION_QUANTIZE_FORM = (("WIDTH", 17408), ("PDL", False), ("PDL_RELEAS
 #: whole config is that width
 DRAFT_LISTED_IDS = 65536
 DRAFT_TOKEN_CHOICE_FORM = (("WIDTH", DRAFT_LISTED_IDS),)
+#: the rows of a weight the library's 4-bit multiply takes: a multiple of this (its CuTe DSL backend, in the validated
+#: version, refuses another count where it is first used).  The rows of the drafter's head are the ids its draft vocabulary
+#: keeps -- each once: fewer than the entries of a list that names an id twice -- so the library's row of ``draft.head``
+#: serves a drafter whose count of ids is such a multiple (``QwenDenseDrafter.listed_ids_modulo_8``: 0), and a list of
+#: any other count keeps the block on its reference multiply
+DRAFT_HEAD_IDS_MULTIPLE = 8
 
 #: the blocks of one pass of the checkpoint's drafter.  The first pass of a step behind a verify step runs at sequences x
 #: tokens rows and every other pass at one row per sequence, and one row of this table serves a block at both row counts: a
@@ -808,8 +816,10 @@ DRAFTER_PROVIDERS = {
         # releases directly behind its own wait where that row is the entry above; the kernel waits before its first load
         # of the codes, the block scales and the weight, and reads its one scalar in front of that wait -- the product of
         # the two global scales, which the adapter forms on the host once per pair of values and no launch writes.  The
-        # launch behind it is the token choice's: the entry's below, an ordinary launch, or PyTorch's
-        _library_row("output_head", MM_FP4_FORM),
+        # launch behind it is the token choice's: the entry's below, an ordinary launch, or PyTorch's.  The row serves
+        # a list whose count of ids is a multiple of 8, the rows that multiply takes in a weight
+        # (``DRAFT_HEAD_IDS_MULTIPLE``); a list of another count keeps the block on the row below
+        _library_row("output_head", MM_FP4_FORM, more=(("listed_ids_modulo_8", 0),), serving=", a draft vocabulary of a multiple of 8 ids"),
         ProviderRow(*ANY, "torch_ref.linear", EVERY, serves="any", fallback="reference chain"),
     ],
     "draft.token_choice": [
