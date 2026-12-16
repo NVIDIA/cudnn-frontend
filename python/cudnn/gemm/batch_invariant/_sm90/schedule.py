@@ -18,21 +18,22 @@ class Sm90Schedule:
     max_active_clusters: int
 
 
-def sm90_schedule(m: int, n: int, k: int, device) -> Sm90Schedule:
+def sm90_schedule(m: int, n: int, k: int, device, in_fmt: str = "bf16") -> Sm90Schedule:
     if min(m, n, k) <= 0 or max(m, n, k) >= 2**31:
         raise NotImplementedError("batch_invariant_gemm requires positive int32 dimensions")
-    chunks = chunks_for(n, k, "bf16")
-    if chunks > 1 and (k % (chunk_unit("bf16") * chunks) or (k // chunks) % 8):
+    chunks = chunks_for(n, k, in_fmt)
+    if chunks > 1 and (k % (chunk_unit(in_fmt) * chunks) or (k // chunks) % 16):
         raise NotImplementedError(f"batch_invariant_gemm: K={k} does not divide into {chunks} chunks")
     sms = device_info(device).sm_count
-    return Sm90Schedule(chunks, pick_tile(m, n, chunks, sms), sms)
+    # the promoted FP8 tile keeps a second accumulator in registers: at most 128 tokens
+    return Sm90Schedule(chunks, pick_tile(m, n, chunks, sms, 256 if in_fmt == "bf16" else 128), sms)
 
 
-def pick_tile(m: int, n: int, chunks: int, sms: int) -> Tile:
-    """Cover the batch with one token tile up to 256, halve it while the grid underfills the GPU, then widen the weight rows
-    once 64-row tiles alone fill it. Any tile gives the same bits."""
+def pick_tile(m: int, n: int, chunks: int, sms: int, max_tokens: int = 256) -> Tile:
+    """Cover the batch with one token tile up to ``max_tokens``, halve it while the grid underfills the GPU, then widen the
+    weight rows once 64-row tiles alone fill it. Any tile gives the same bits."""
     tokens = 16
-    while tokens < min(m, 256):
+    while tokens < min(m, max_tokens):
         tokens *= 2
     floor = 32 if n <= 256 else 128
 

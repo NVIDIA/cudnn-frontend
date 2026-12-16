@@ -26,13 +26,16 @@ What the source does and where:
 * the block-scale fp8 promotion, grouped or per block (`_quantized/blockscale_fp8.py:448-535`);
 * the epilogue chain, in the kernel and in the fixup (`_quantized/arithmetic.py:100-115`, `_quantized/kernel.py:367`,
   `_fixup.py:31-48`);
-* SM90: a register accumulator filled with `+0`, every wgmma accumulating, k-tiles ascending
-  (`_sm90/dense_gemm.py:628-670`), the workspace fixup when split or biased (`_sm90/launch.py:37, 90`).
+* SM90 bf16: a register accumulator filled with `+0`, every wgmma accumulating, k-tiles ascending
+  (`_sm90/dense_gemm.py:648-649, 666-719`), the workspace fixup when split or biased (`_sm90/launch.py:42, 85`).
 
 Not modelled, and covered by the GPU tests instead (`test_batch_invariant_cluster_fold_matches_workspace_and_cta_fold`,
 `test_quantized_cluster_split_matches_workspace`, the rows-and-replays tests): that tile shape, cluster shape, 2-CTA
 pairing, B-reuse, raster, swizzle and the swapped decode records leave each element's step sequence and operand slices
 unchanged. Those knobs choose which CTA computes an element; the per-element term has no slot for them.
+
+Also not modelled: the SM90 per-tensor FP8 path (`promote`, `_sm90/dense_gemm.py:652-664`), where each 128-element
+K tile's wgmma chain starts from `+0` and one `add.rn` folds it into the accumulator, k-tiles ascending.
 -/
 namespace BIGemm
 
@@ -389,9 +392,9 @@ theorem batch_invariance (N K : Nat) (inFmt : InFmt) (fam : Family) {M₁ M₂ :
 
 /-! ## SM90: wgmma with a register accumulator
 
-`accumulators.fill(0.0)` and `ACCUMULATE = True` on every wgmma (`_sm90/dense_gemm.py:628-629`): each chunk partial is
+`accumulators.fill(0.0)` and `ACCUMULATE = True` on every wgmma (`_sm90/dense_gemm.py:648-649`): each chunk partial is
 the `wgmma16` fold from `+0` (no first-step special case). The chunk count is the shared rule at bf16
-(`_sm90/schedule.py:24`); a split or biased plan goes through the workspace fixup (`_sm90/launch.py:37, 90`); the tile
+(`_sm90/schedule.py:24`); a split or biased plan goes through the workspace fixup (`_sm90/launch.py:42, 85`); the tile
 (`pick_tile`, a function of `M`) only places the work. -/
 
 def sm90Fold (C kc : Nat) (biased : Bool) (a : RowData) (b : ColData) : GTerm :=

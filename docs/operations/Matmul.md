@@ -130,6 +130,12 @@ identify the numerical recipe.
 | `mm_fp4` (MXFP4) | E2M1 × E2M1 | E8M0 block scales along K, 32 elements per scale. Optional FP32 output multiplier. |
 | `mm_mxfp8_mxfp4` | E4M3 × E2M1 | E8M0 block scales along K, 32 elements per scale. Optional FP32 output multiplier. |
 
+On SM90 the engine runs per-tensor E4M3 and E5M2 only, with a K-major (`(N, K)`) weight, since wgmma reads 8-bit
+operands K-major. FP8 wgmma accumulates in reduced precision, so each 128-element K block's product starts from zero
+and is added to the FP32 accumulator with round-to-nearest; the scale product then multiplies the sum. As with BF16,
+the SM90 bits are not specified to equal those of SM100, SM103 or SM107. No FlashInfer rollout operation reaches the
+SM90 class: build the same scaled graph for rollout.
+
 All these paths require N divisible by 8. Per-tensor FP8 requires K divisible
 by 16 (and N divisible by 16 for row-major B). Groupwise FP8 requires a whole
 number of 128-element K blocks. MX/NV paths take K-contiguous operands and K
