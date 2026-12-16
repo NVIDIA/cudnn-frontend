@@ -2136,8 +2136,8 @@ def test_fp8_kv_descales_phases_plans_and_rebind(kv_dtype):
 @pytest.mark.skipif(256 not in FP8_KV_DIMS, reason="the class takes FP8 K/V at D256 on SM100 / SM103 / SM107")
 @pytest.mark.parametrize("dtype, kv_dtype", [(torch.bfloat16, torch.float8_e4m3fn), (torch.float16, torch.float8_e5m2)], ids=["bf16-e4m3", "fp16-e5m2"])
 def test_fp8_kv_d256_phases_plans_and_descales(dtype, kv_dtype):
-    """FP8 K/V at D256 (the lookahead placement, and the swap-AB placement for decode: fused, one chunk per CTA and the
-    persistent walk): every phase stores the reference layout's rows and stays within tolerance of FP64, and the rows are
+    """FP8 K/V at D256 (the lookahead placement, and on SM100 / SM103 the swap-AB placement for decode: fused, one chunk per
+    CTA and the persistent walk): every phase stores the reference layout's rows and stays within tolerance of FP64, and the rows are
     those of half K/V holding the widened values (the widening is exact); every offered plan, a repeat and every plan with
     descales store the descaled reference rows."""
     d = 256
@@ -2164,11 +2164,14 @@ def test_fp8_kv_d256_phases_plans_and_descales(dtype, kv_dtype):
     ):
         for plan in run.plans:
             _assert_rows_equal(scaled, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
-    # The decode step leads with the swap-AB placement's FP8 forms: fused, one chunk per CTA, and the persistent walk.
-    splits = {
-        run.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) for p in run.plans if run.g.get_plan_name_at_index(p).startswith(SWAP)
-    }
-    assert run.g.get_plan_name_at_index(run.plans[0]).startswith(SWAP) and {0, 1, 2} <= splits, splits
+    # On SM100 / SM103 the decode step leads with the swap-AB placement's FP8 forms: fused, one chunk per CTA, and the
+    # persistent walk. SM107 serves FP8 K/V at D256 on the lookahead placement only.
+    swap = [p for p in run.plans if run.g.get_plan_name_at_index(p).startswith(SWAP)]
+    if _SM == 107:
+        assert not swap, [run.g.get_plan_name_at_index(p) for p in run.plans]
+    else:
+        splits = {run.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) for p in swap}
+        assert swap and swap[0] == run.plans[0] and {0, 1, 2} <= splits, splits
 
 
 @pytest.mark.L0

@@ -2274,6 +2274,7 @@ def test_bi_swap_fp8_d256_admission_ignores_the_cga_spelling(row, device_cc, adm
     from cudnn.sdpa.fwd import engines
 
     monkeypatch.setattr(ga, "_device_cc", lambda: device_cc)
+    monkeypatch.setattr(ga, "_device_sm_count", lambda: B200_SMS)
     spec = next(s for s in engines.ENGINE_SPECS if s.name == row)
     forms = {"fused": {}, "split": dict(split_kv=2, kv_chunk_split=1), "walk": dict(split_kv=2, kv_chunk_split=2)}
     for dtype, expected in ((getattr(cudnn.data_type, kv), admits), (cudnn.data_type.BFLOAT16, True)):
