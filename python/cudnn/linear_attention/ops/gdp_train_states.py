@@ -49,13 +49,20 @@ def refuse_train_states_flags(train_states, operands) -> None:
     if torch.is_grad_enabled():
         if train_states.requires_grad:
             raise NotImplementedError(f"{NAME}: train_states is written in place and cannot require grad")
-        for t in operands:
-            if t is not None and t.requires_grad:
-                name = OPERAND_NAMES[[id(x) for x in operands].index(id(t))]
-                raise NotImplementedError(
-                    f"{NAME}: a call with train_states is forward only ({name} requires grad): call it under torch.no_grad() or detach the "
-                    f"operand, and run the backward on the saved states"
-                )
+        grad = None
+        try:
+            for t in operands:
+                if t is not None and t.requires_grad:
+                    grad = t
+                    break
+        except AttributeError:  # a non-tensor operand: the op's own checks refuse it
+            pass
+        if grad is not None:
+            name = OPERAND_NAMES[[id(x) for x in operands].index(id(grad))]
+            raise NotImplementedError(
+                f"{NAME}: a call with train_states is forward only ({name} requires grad): call it under torch.no_grad() or detach the "
+                f"operand, and run the backward on the saved states"
+            )
 
 
 def check_train_states(train_states, q, heads_out: int, num_sequences: int, num_householder: int, written, read) -> None:
