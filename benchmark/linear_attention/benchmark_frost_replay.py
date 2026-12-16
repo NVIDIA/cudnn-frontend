@@ -10,6 +10,7 @@ import hashlib
 import importlib.metadata
 import json
 import math
+import socket
 import statistics
 
 import torch
@@ -440,10 +441,11 @@ def main():
         "torch": torch.__version__,
         "cuda": torch.version.cuda,
         "cutlass_dsl": importlib.metadata.version("nvidia-cutlass-dsl"),
+        "host": socket.gethostname(),
         "gpu": device.name,
-        "gpu_uuid": str(device.uuid) if hasattr(device, "uuid") else None,
         "compute_capability": [device.major, device.minor],
         "sm_count": device.multi_processor_count,
+        "device_memory_bytes": device.total_memory,
     }
     print(json.dumps(metadata, sort_keys=True), flush=True)
     for case in cases:
