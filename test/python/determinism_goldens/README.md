@@ -400,6 +400,28 @@ of zero-filled, the page-16 case stores different O bytes at (request 0, token 5
 
 Not covered: per-(token, KV head) scales at D256, ragged K/V (declined for NVFP4 at every head dim), SM90 D256.
 
+### SM100 / SM103 batch-invariant D256 chunk split on the lookahead pair (2026-12-16 PT)
+
+Engine 20574 offers `KV_CHUNK_SPLIT=1` under dense or padded Q: one absolute 512-key chunk per CTA pair, stored
+unnormalized (O in FP32, the scaled maximum and the row sum in two Stats planes, the init state for an empty chunk) for
+the class's ordered fixup, the same fixup 20573's splits use. `sdpa/frost/test_sdpa_fwd_bi.py` runs
+`test_d256_lookahead_split_matches_the_fused_rows` (half, FP8 and NVFP4 K/V: decode and multi-token decode offer a
+lookahead split plan, and every plan stores the dense prefill's bytes) and `test_nvfp4_kv_scale_slabs_under_warm_stress`
+(a fixed NVFP4 plan refilling its packed and scale slabs 1587 times per launch against the same plan over half K/V
+holding the dequantized values: 0 wrong of 3000 warm and 3000 poisoned launches, cluster-2 control 200 of 200). The
+D256 low-bit tests that iterate every plan (`test_nvfp4_kv_phases_agree[256]`, `test_fp8_kv_d256_phases_plans_and_descales`,
+`test_low_bit_kv_skips_pages_before_the_window[nvfp4-256-*]`) cover the split plans as well.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| SM100 (148 SMs) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py -k "nvfp4_kv_scale_slabs or d256_lookahead_split or every_plan_matches or split_fixup or fp8_kv_raw_slots"` | 15 passed |
+| SM100 (148 SMs) | same | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py -k "256 and (nvfp4 or fp8 or lookahead or e4m3 or low_bit or token_head)"` | 11 passed, 1 skipped |
+| B200 (SM100, 148 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py sdpa/frost/test_sdpa_graph_analyzer.py` | pending |
+| B300 (SM103, 148 SMs) | same | same | pending |
+
+Not covered: the split under THD Q (declined: THD runs the fused fold), SM107 (its class has no D256 placement),
+per-(token, KV head) scales at D256.
+
 ### SM100 / SM103 FP8 K/V at D256: two raw slabs, the strided widening and a second widening warp (2026-12-14 PT)
 
 Engine 20574 widens each raw FP8 half tile with the strided converter, split between the load warp and the store warp,
