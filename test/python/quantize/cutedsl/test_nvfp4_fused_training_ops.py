@@ -330,6 +330,22 @@ def test_nvfp4_fused_ops_explicit_stream_cuda_graph_and_zero_sync():
     torch.cuda.synchronize()
     assert compiled_cache.stats()["memo_hits"] >= hits_before + 4
 
+    # Varied runtime shapes (M, K) must reuse the exact same compiled artifacts (0 new misses)
+    misses_before = compiled_cache.stats()["misses"]
+    hits_v_before = compiled_cache.stats()["memo_hits"]
+    x_v = torch.randn(144, 192, device="cuda", dtype=torch.bfloat16)
+    w_rms_v = torch.ones(192, device="cuda", dtype=torch.bfloat16)
+    gu_v = torch.randn(144, 384, device="cuda", dtype=torch.bfloat16)
+    da_v = torch.randn(144, 192, device="cuda", dtype=torch.bfloat16)
+    w_v = torch.randn(144, 192, device="cuda", dtype=torch.float32)
+    cudnn.ops.rmsnorm_rht_nvfp4_quantize_forward(x_v, w_rms_v)
+    cudnn.ops.swiglu_nvfp4_quantize_forward(gu_v, clamp_limit=None)
+    cudnn.ops.swiglu_nvfp4_quantize_backward(gu_v, da_v, clamp_limit=None)
+    cudnn.ops.nvfp4_adamw_step_forward(w_v, torch.zeros_like(w_v, dtype=torch.bfloat16), torch.zeros_like(w_v), torch.zeros_like(w_v), enc)
+    torch.cuda.synchronize()
+    assert compiled_cache.stats()["misses"] == misses_before
+    assert compiled_cache.stats()["memo_hits"] >= hits_v_before + 4
+
     # CUDA Graph capture & two consecutive replays with device step tensor must match two eager steps
     w_g = torch.full((k, k), 10.0, device="cuda", dtype=torch.float32)
     g_g = torch.ones((k, k), device="cuda", dtype=torch.float32)
@@ -451,6 +467,18 @@ def test_fused_ops_tuple_unpacking_stream0_and_version_bump(monkeypatch):
     assert len(r_out) == 6
     assert tuple(r_out.keys()) == ("packed_tensor", "scale_tensor", "encode_scale", "decode_scale", "rstd", "residual_output")
     assert len(tuple(r_out)) == 6
+    rd_out = cudnn.ops.rmsnorm_rht_nvfp4_quantize_forward(x, w_rms, return_colwise=True, return_rstd=True, residual=res_in)
+    assert tuple(rd_out.keys()) == (
+        "packed_tensor",
+        "scale_tensor",
+        "encode_scale",
+        "decode_scale",
+        "colwise_packed_tensor",
+        "colwise_scale_tensor",
+        "rstd",
+        "residual_output",
+    )
+    assert len(tuple(rd_out)) == 8
 
     s_out = cudnn.ops.swiglu_nvfp4_quantize_forward(gu, return_colwise=True)
     assert len(s_out) == 6 and len(tuple(s_out)) == 6
@@ -659,3 +687,122 @@ def test_nvfp4_fused_ops_sm107_and_dsl_decline(monkeypatch):
             fused_api_mod.nvfp4_adamw_step_forward(w32, w32.clone(), w32.clone(), w32.clone(), enc, step=True)
         with pytest.raises(ValueError, match="step"):
             fused_api_mod.nvfp4_adamw_step_forward(w32, w32.clone(), w32.clone(), w32.clone(), enc, step=float("nan"))
+
+
+def test_nvfp4_fused_ops_large_encode_scale_split_and_rng_offset_control():
+    """Fused AdamW (W/W^T), RMSNorm (1D/dual), and SwiGLU (fwd/bwd) match standalone split-scale packing at encode_scale=2^127, and changed rng_offset alters SR draws."""
+    _require_sm100()
+    dev = torch.device("cuda")
+    m, k = 128, 128
+    enc = torch.tensor([2.0**127], dtype=torch.float32, device=dev)
+
+    # 1. AdamW W and W^T at W = 2^-126, encode_scale = 2^127 (lr=wd=0 => unchanged weight, must match standalone bitwise: 0x77, not clipped 0x66)
+    w = torch.full((m, k), 2.0**-126, dtype=torch.float32, device=dev)
+    g = torch.zeros_like(w)
+    m1 = torch.zeros_like(w)
+    v1 = torch.zeros_like(w)
+    a_out = cudnn.ops.nvfp4_adamw_step_forward(
+        w,
+        g,
+        m1,
+        v1,
+        enc,
+        lr=0.0,
+        weight_decay=0.0,
+        return_transpose=True,
+        swizzle_scales=False,
+        swizzle_transpose_scales=False,
+        collect_amax=False,
+    )
+    sa_out = cudnn.ops.nvfp4_weight_2d_quantize_forward(
+        w,
+        encode_scale=enc,
+        return_transpose=True,
+        swizzle_scales=False,
+        swizzle_transpose_scales=False,
+    )
+    assert torch.equal(a_out["packed_tensor"].view(torch.uint8), sa_out["packed_tensor"].view(torch.uint8))
+    assert torch.equal(a_out["scale_tensor"].view(torch.uint8), sa_out["scale_tensor"].view(torch.uint8))
+    assert torch.equal(a_out["transposed_packed_tensor"].view(torch.uint8), sa_out["transposed_packed_tensor"].view(torch.uint8))
+    assert torch.equal(a_out["transposed_scale_tensor"].view(torch.uint8), sa_out["transposed_scale_tensor"].view(torch.uint8))
+    assert torch.all(a_out["packed_tensor"].view(torch.uint8) == 0x77)
+    assert torch.all(a_out["transposed_packed_tensor"].view(torch.uint8) == 0x77)
+
+    # 2. RMSNorm (1D and dual row+col) at output = 2^-126 (x=1, eps=0 => rstd=1, weight=2^-126), encode_scale = 2^127
+    x_rms = torch.ones((m, k), dtype=torch.float32, device=dev)
+    w_rms = torch.full((k,), 2.0**-126, dtype=torch.float32, device=dev)
+    r1_out = cudnn.ops.rmsnorm_rht_nvfp4_quantize_forward(
+        x_rms, w_rms, encode_scale=enc, eps=0.0, rht=False, stochastic_rounding=False, return_colwise=False, swizzle_scales=False
+    )
+    rd_out = cudnn.ops.rmsnorm_rht_nvfp4_quantize_forward(
+        x_rms, w_rms, encode_scale=enc, eps=0.0, rht=False, stochastic_rounding=False, return_colwise=True, swizzle_scales=False
+    )
+    sr_out = cudnn.ops.nvfp4_training_quantize_forward(w, encode_scale=enc, rht=False, stochastic_rounding=False, return_colwise=True, swizzle_scales=False)
+    assert torch.equal(r1_out["packed_tensor"].view(torch.uint8), sr_out["packed_tensor"].view(torch.uint8))
+    assert torch.equal(r1_out["scale_tensor"].view(torch.uint8), sr_out["scale_tensor"].view(torch.uint8))
+    assert torch.equal(rd_out["packed_tensor"].view(torch.uint8), sr_out["packed_tensor"].view(torch.uint8))
+    assert torch.equal(rd_out["colwise_packed_tensor"].view(torch.uint8), sr_out["colwise_packed_tensor"].view(torch.uint8))
+
+    # 3. SwiGLU forward and backward at tiny outputs (~2^-126) with encode_scale = 2^127
+    # SwiGLU(g=1, u=2^-125) = silu(1) * 2^-125; compare fused SwiGLU fwd/bwd directly against standalone quantize of FP32 reference.
+    gu = torch.empty((m, 2 * k), dtype=torch.float32, device=dev)
+    gu[:, :k] = 1.0
+    gu[:, k:] = 2.0**-125
+    sf_out = cudnn.ops.swiglu_nvfp4_quantize_forward(gu, encode_scale=enc, rht=False, return_colwise=True, swizzle_scales=False)
+    ref_act = F.silu(gu[:, :k]) * gu[:, k:]
+    ref_sf = cudnn.ops.nvfp4_training_quantize_forward(
+        ref_act, encode_scale=enc, rht=False, stochastic_rounding=False, return_colwise=True, swizzle_scales=False
+    )
+    assert torch.equal(sf_out["packed_tensor"].view(torch.uint8), ref_sf["packed_tensor"].view(torch.uint8))
+    assert torch.equal(sf_out["colwise_packed_tensor"].view(torch.uint8), ref_sf["colwise_packed_tensor"].view(torch.uint8))
+
+    da = torch.full((m, k), 2.0**-125, dtype=torch.float32, device=dev)
+    gu_b = torch.ones((m, 2 * k), dtype=torch.float32, device=dev)
+    sb_out = cudnn.ops.swiglu_nvfp4_quantize_backward(
+        gu_b, da, encode_scale=enc, stochastic_rounding=False, rht=False, return_colwise=True, swizzle_scales=False
+    )
+    g_var = gu_b[:, :k].detach().requires_grad_(True)
+    u_var = gu_b[:, k:].detach().requires_grad_(True)
+    dg_ref, du_ref = torch.autograd.grad((F.silu(g_var) * u_var * da).sum(), (g_var, u_var))
+    dgu_ref = torch.cat([dg_ref, du_ref], dim=-1).contiguous()
+    ref_sb = cudnn.ops.nvfp4_training_quantize_forward(
+        dgu_ref, encode_scale=enc, rht=False, stochastic_rounding=False, return_colwise=True, swizzle_scales=False
+    )
+    assert torch.equal(sb_out["packed_tensor"].view(torch.uint8), ref_sb["packed_tensor"].view(torch.uint8))
+    assert torch.equal(sb_out["colwise_packed_tensor"].view(torch.uint8), ref_sb["colwise_packed_tensor"].view(torch.uint8))
+
+    # 4. Changed-offset control: distinct rng_offset changes packed SR bytes, while CUDA Graph replay keeps captured offset
+    torch.manual_seed(99)
+    x_sr = torch.randn((128, 128), dtype=torch.bfloat16, device=dev) * 0.5
+    w_sr = torch.ones((128,), dtype=torch.bfloat16, device=dev)
+    enc_sr = torch.tensor([10.0], dtype=torch.float32, device=dev)
+    o0 = cudnn.ops.rmsnorm_rht_nvfp4_quantize_forward(
+        x_sr, w_sr, encode_scale=enc_sr, rht=False, stochastic_rounding=True, return_colwise=True, rng_seed=17, rng_offset=0
+    )
+    o4 = cudnn.ops.rmsnorm_rht_nvfp4_quantize_forward(
+        x_sr, w_sr, encode_scale=enc_sr, rht=False, stochastic_rounding=True, return_colwise=True, rng_seed=17, rng_offset=4
+    )
+    assert not torch.equal(o0["packed_tensor"].view(torch.uint8), o4["packed_tensor"].view(torch.uint8))
+    assert not torch.equal(o0["colwise_packed_tensor"].view(torch.uint8), o4["colwise_packed_tensor"].view(torch.uint8))
+    # Graph replay reproduces captured rng_offset=0 identically even after poisoning outputs
+    g_sr = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(g_sr):
+            g_out = cudnn.ops.rmsnorm_rht_nvfp4_quantize_forward(
+                x_sr,
+                w_sr,
+                encode_scale=enc_sr,
+                rht=False,
+                stochastic_rounding=True,
+                return_colwise=True,
+                rng_seed=17,
+                rng_offset=0,
+            )
+        g_out["packed_tensor"].view(torch.uint8).fill_(0)
+        g_out["colwise_packed_tensor"].view(torch.uint8).fill_(0)
+        g_sr.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(g_out["packed_tensor"].view(torch.uint8), o0["packed_tensor"].view(torch.uint8))
+        assert torch.equal(g_out["colwise_packed_tensor"].view(torch.uint8), o0["colwise_packed_tensor"].view(torch.uint8))
+    finally:
+        g_sr.reset()

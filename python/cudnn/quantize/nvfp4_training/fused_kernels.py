@@ -18,7 +18,7 @@ from cutlass.cutlass_dsl import Float32, Int32, Int64, Uint32
 from cudnn._cutlass_compat import SmemAllocator
 from cudnn.frost.compiled_cache import compile_cached
 
-from .kernels import _compute_scale_and_inv, _cutlass_in_dtype, _flat_fake
+from .kernels import _compute_scale_and_inv_split, _cutlass_in_dtype, _flat_fake, _prescale_16, _split_encode
 from .primitives import (
     atomic_max_u32_addr,
     pack_e2m1_16_rn,
@@ -82,6 +82,7 @@ class _RmsNormRhtNvfp4QuantKernel:
         k_groups = Int64(k_cols) >> Int64(4)
         k_gp64 = Int64(k_groups_pad)
         encode = encode_scale[0]
+        pre_scale, eff_enc = _split_encode(encode)
         inv_k = Float32(1.0) / k_cols.to(Float32)
         cache_in_smem = k_cols <= Int32(self.SMEM_CAP)
 
@@ -116,7 +117,9 @@ class _RmsNormRhtNvfp4QuantKernel:
                 sm_sum[warp] = sq
             cute.arch.sync_threads()
             if warp == 0:
-                v = sm_sum[lane] if lane < self.WARPS else Float32(0.0)
+                v = Float32(0.0)
+                if lane < self.WARPS:
+                    v = sm_sum[lane]
                 total_sq = cute.arch.warp_reduction_sum(v)
                 if lane == 0:
                     rstd_val = cute.math.rsqrt(total_sq * inv_k + eps)
@@ -146,7 +149,8 @@ class _RmsNormRhtNvfp4QuantKernel:
                     rht16_inplace(vals, self.rht_sign_mask)
 
                 amax = cute.math.abs(vals.load()).reduce(cute.ReductionOp.MAX, Float32(0.0), 0)
-                scale_e4m3, inv = _compute_scale_and_inv(amax, encode)
+                scale_e4m3, inv = _compute_scale_and_inv_split(amax, encode, eff_enc)
+                qvals = _prescale_16(vals, pre_scale)
                 gid = row * k_groups + g
                 if cutlass.const_expr(self.sr):
                     r0, r1, r2, r3 = philox4x32_7(
@@ -157,9 +161,9 @@ class _RmsNormRhtNvfp4QuantKernel:
                         rng_seed,
                         0x5A5AA5A5,
                     )
-                    word = pack_e2m1_16_sr(vals, inv, r0, r1, r2, r3)
+                    word = pack_e2m1_16_sr(qvals, inv, r0, r1, r2, r3)
                 else:
-                    word = pack_e2m1_16_rn(vals, inv)
+                    word = pack_e2m1_16_rn(qvals, inv)
                 packed[gid] = word
                 if cutlass.const_expr(self.swizzle_scales):
                     s_idx = scale_index_f8_128x4(row, g, k_gp64)
@@ -278,7 +282,9 @@ class _RmsNormDualNvfp4QuantKernel:
                 sm_sum[warp] = sq
             cute.arch.sync_threads()
             if warp == 0:
-                v = sm_sum[lane] if lane < self.WARPS else Float32(0.0)
+                v = Float32(0.0)
+                if lane < self.WARPS:
+                    v = sm_sum[lane]
                 total_sq = cute.arch.warp_reduction_sum(v)
                 if lane == 0:
                     rstd_out[row] = cute.math.rsqrt(total_sq * inv_k + eps)
@@ -311,6 +317,7 @@ class _RmsNormDualNvfp4QuantKernel:
         k_groups = Int64(k_cols) >> Int64(4)
         m_groups = (Int64(m_rows) + Int64(15)) >> Int64(4)
         encode = encode_scale[0]
+        pre_scale, eff_enc = _split_encode(encode)
 
         sm = SmemAllocator().allocate_tensor(Float32, cute.make_layout(64 * 72), byte_alignment=16)
 
@@ -337,7 +344,8 @@ class _RmsNormDualNvfp4QuantKernel:
             if cutlass.const_expr(self.rht_row):
                 rht16_inplace(vals, self.rht_sign_mask)
             amax_r = cute.math.abs(vals.load()).reduce(cute.ReductionOp.MAX, Float32(0.0), 0)
-            scale_r, inv_r = _compute_scale_and_inv(amax_r, encode)
+            scale_r, inv_r = _compute_scale_and_inv_split(amax_r, encode, eff_enc)
+            qvals_r = _prescale_16(vals, pre_scale)
             gid = row * k_groups + g
             if cutlass.const_expr(self.sr):
                 r0_rng, r1_rng, r2_rng, r3_rng = philox4x32_7(
@@ -348,9 +356,9 @@ class _RmsNormDualNvfp4QuantKernel:
                     rng_seed,
                     0x5A5AA5A5,
                 )
-                word_r = pack_e2m1_16_sr(vals, inv_r, r0_rng, r1_rng, r2_rng, r3_rng)
+                word_r = pack_e2m1_16_sr(qvals_r, inv_r, r0_rng, r1_rng, r2_rng, r3_rng)
             else:
-                word_r = pack_e2m1_16_rn(vals, inv_r)
+                word_r = pack_e2m1_16_rn(qvals_r, inv_r)
             row_packed[gid] = word_r
             if cutlass.const_expr(self.swizzle_scales):
                 sr_idx = scale_index_f8_128x4(row, g, Int64(k_groups_pad))
@@ -371,7 +379,8 @@ class _RmsNormDualNvfp4QuantKernel:
             if cutlass.const_expr(self.rht_col):
                 rht16_inplace(cvals, self.rht_sign_mask)
             amax_c = cute.math.abs(cvals.load()).reduce(cute.ReductionOp.MAX, Float32(0.0), 0)
-            scale_c, inv_c = _compute_scale_and_inv(amax_c, encode)
+            scale_c, inv_c = _compute_scale_and_inv_split(amax_c, encode, eff_enc)
+            qvals_c = _prescale_16(cvals, pre_scale)
             out_c_idx = col * m_groups + grp_m
             if cutlass.const_expr(self.sr):
                 r0_rng, r1_rng, r2_rng, r3_rng = philox4x32_7(
@@ -382,9 +391,9 @@ class _RmsNormDualNvfp4QuantKernel:
                     rng_seed,
                     0x2468ACE0,
                 )
-                word_c = pack_e2m1_16_sr(cvals, inv_c, r0_rng, r1_rng, r2_rng, r3_rng)
+                word_c = pack_e2m1_16_sr(qvals_c, inv_c, r0_rng, r1_rng, r2_rng, r3_rng)
             else:
-                word_c = pack_e2m1_16_rn(cvals, inv_c)
+                word_c = pack_e2m1_16_rn(qvals_c, inv_c)
             col_packed[out_c_idx] = word_c
             if cutlass.const_expr(self.swizzle_scales):
                 sc_idx = scale_index_f8_128x4(col, grp_m, Int64(m_groups_pad))
@@ -504,6 +513,7 @@ class _FusedAdamWNvfp4Weight2DKernel:
         sm_inv = alloc.allocate_tensor(Float32, cute.make_layout(16), byte_alignment=16)
 
         encode = encode_scale[0]
+        pre_scale, eff_enc = _split_encode(encode)
         eff_step_size = step_factors[0] if cutlass.const_expr(self.has_step_factors) else step_size
         eff_bc2_inv = step_factors[1] if cutlass.const_expr(self.has_step_factors) else bc2_inv
         k_groups = Int64(k_cols) >> Int64(4)
@@ -553,7 +563,7 @@ class _FusedAdamWNvfp4Weight2DKernel:
             block_amax = sm_amax[tid]
             for r_idx in cutlass.range_constexpr(1, 16):
                 block_amax = cute.math.max(block_amax, sm_amax[r_idx * 17 + tid])
-            s2d, inv2d = _compute_scale_and_inv(block_amax, encode)
+            s2d, inv2d = _compute_scale_and_inv_split(block_amax, encode, eff_enc)
             sm_scale[tid] = s2d
             sm_inv[tid] = inv2d
             if cutlass.const_expr(self.collect_amax):
@@ -577,7 +587,7 @@ class _FusedAdamWNvfp4Weight2DKernel:
             inv_2d = sm_inv[blk_id]
             vals = cute.make_rmem_tensor((16,), Float32)
             cute.autovec_copy(cute.make_tensor((sm.iterator + local_r * 72 + local_g * 16).align(16), cute.make_layout(16)), vals)
-            word_w = pack_e2m1_16_rn(vals, inv_2d)
+            word_w = pack_e2m1_16_rn(_prescale_16(vals, pre_scale), inv_2d)
             if cutlass.const_expr(self.gate_up_interleave):
                 half_n = Int64(n_rows) >> Int64(1)
                 g_or_u = row // half_n
@@ -606,7 +616,7 @@ class _FusedAdamWNvfp4Weight2DKernel:
                 r0_sm = local_rg * 16
                 for j in cutlass.range_constexpr(16):
                     cvals[j] = sm[(r0_sm + j) * 72 + local_c]
-                word_wt = pack_e2m1_16_rn(cvals, inv_t)
+                word_wt = pack_e2m1_16_rn(_prescale_16(cvals, pre_scale), inv_t)
                 out_wt_idx = (ex * Int64(k_cols) + col) * n_groups + grp_n
                 wt_packed[out_wt_idx] = word_wt
                 if cutlass.const_expr(self.swizzle_wt_scales):
@@ -728,6 +738,7 @@ class _SwiGLUNvfp4QuantKernel:
         i_groups = Int64(inner) >> Int64(4)
         m_groups = (Int64(m_rows) + Int64(15)) >> Int64(4)
         encode = encode_scale[0]
+        pre_scale, eff_enc = _split_encode(encode)
 
         alloc = SmemAllocator()
         sm = alloc.allocate_tensor(Float32, cute.make_layout(16 * 132), byte_alignment=16) if cutlass.const_expr(self.return_colwise) else None
@@ -757,9 +768,9 @@ class _SwiGLUNvfp4QuantKernel:
             if cutlass.const_expr(self.rht_row):
                 rht16_inplace(av, self.rht_sign_mask)
             amax_r = cute.math.abs(av.load()).reduce(cute.ReductionOp.MAX, Float32(0.0), 0)
-            scale_r, inv_r = _compute_scale_and_inv(amax_r, encode)
+            scale_r, inv_r = _compute_scale_and_inv_split(amax_r, encode, eff_enc)
             out_idx = row * i_groups + grp_i
-            row_packed[out_idx] = pack_e2m1_16_rn(av, inv_r)
+            row_packed[out_idx] = pack_e2m1_16_rn(_prescale_16(av, pre_scale), inv_r)
             if cutlass.const_expr(self.swizzle_scales):
                 sr_idx = scale_index_f8_128x4(row, grp_i, Int64(i_groups_pad))
             else:
@@ -776,9 +787,9 @@ class _SwiGLUNvfp4QuantKernel:
                 if cutlass.const_expr(self.rht_col):
                     rht16_inplace(cvals, self.rht_sign_mask)
                 amax_c = cute.math.abs(cvals.load()).reduce(cute.ReductionOp.MAX, Float32(0.0), 0)
-                scale_c, inv_c = _compute_scale_and_inv(amax_c, encode)
+                scale_c, inv_c = _compute_scale_and_inv_split(amax_c, encode, eff_enc)
                 out_c = col * m_groups + mb
-                col_packed[out_c] = pack_e2m1_16_rn(cvals, inv_c)
+                col_packed[out_c] = pack_e2m1_16_rn(_prescale_16(cvals, pre_scale), inv_c)
                 if cutlass.const_expr(self.swizzle_scales):
                     sc_idx = scale_index_f8_128x4(col, mb, Int64(m_groups_pad))
                 else:
@@ -863,6 +874,7 @@ class _SwiGLUBwdNvfp4QuantKernel:
         dgu_groups = i_groups << Int64(1)
         m_groups = (Int64(m_rows) + Int64(15)) >> Int64(4)
         encode = encode_scale[0]
+        pre_scale, eff_enc = _split_encode(encode)
 
         alloc = SmemAllocator()
         sm_dg = alloc.allocate_tensor(Float32, cute.make_layout(16 * 132), byte_alignment=16) if cutlass.const_expr(self.return_colwise) else None
@@ -905,7 +917,8 @@ class _SwiGLUBwdNvfp4QuantKernel:
                 rht16_inplace(dgv, self.rht_sign_mask)
                 rht16_inplace(duv, self.rht_sign_mask)
             amax_g = cute.math.abs(dgv.load()).reduce(cute.ReductionOp.MAX, Float32(0.0), 0)
-            scale_g, inv_g = _compute_scale_and_inv(amax_g, encode)
+            scale_g, inv_g = _compute_scale_and_inv_split(amax_g, encode, eff_enc)
+            qdg = _prescale_16(dgv, pre_scale)
             idx_g = row * dgu_groups + grp_i
             if cutlass.const_expr(self.sr):
                 r0, r1, r2, r3 = philox4x32_7(
@@ -916,9 +929,9 @@ class _SwiGLUBwdNvfp4QuantKernel:
                     rng_seed,
                     0x13579BDF,
                 )
-                word_g = pack_e2m1_16_sr(dgv, inv_g, r0, r1, r2, r3)
+                word_g = pack_e2m1_16_sr(qdg, inv_g, r0, r1, r2, r3)
             else:
-                word_g = pack_e2m1_16_rn(dgv, inv_g)
+                word_g = pack_e2m1_16_rn(qdg, inv_g)
             row_packed[idx_g] = word_g
             if cutlass.const_expr(self.swizzle_scales):
                 sg_idx = scale_index_f8_128x4(row, grp_i, Int64(dgu_groups_pad))
@@ -927,7 +940,8 @@ class _SwiGLUBwdNvfp4QuantKernel:
             row_scales[sg_idx] = scale_g
 
             amax_u = cute.math.abs(duv.load()).reduce(cute.ReductionOp.MAX, Float32(0.0), 0)
-            scale_u, inv_u = _compute_scale_and_inv(amax_u, encode)
+            scale_u, inv_u = _compute_scale_and_inv_split(amax_u, encode, eff_enc)
+            qdu = _prescale_16(duv, pre_scale)
             grp_u = i_groups + grp_i
             idx_u = row * dgu_groups + grp_u
             if cutlass.const_expr(self.sr):
@@ -939,9 +953,9 @@ class _SwiGLUBwdNvfp4QuantKernel:
                     rng_seed,
                     0x13579BDF,
                 )
-                word_u = pack_e2m1_16_sr(duv, inv_u, r0, r1, r2, r3)
+                word_u = pack_e2m1_16_sr(qdu, inv_u, r0, r1, r2, r3)
             else:
-                word_u = pack_e2m1_16_rn(duv, inv_u)
+                word_u = pack_e2m1_16_rn(qdu, inv_u)
             row_packed[idx_u] = word_u
             if cutlass.const_expr(self.swizzle_scales):
                 su_idx = scale_index_f8_128x4(row, grp_u, Int64(dgu_groups_pad))
@@ -962,7 +976,8 @@ class _SwiGLUBwdNvfp4QuantKernel:
                     rht16_inplace(cg, self.rht_sign_mask)
                     rht16_inplace(cu, self.rht_sign_mask)
                 amax_cg = cute.math.abs(cg.load()).reduce(cute.ReductionOp.MAX, Float32(0.0), 0)
-                scale_cg, inv_cg = _compute_scale_and_inv(amax_cg, encode)
+                scale_cg, inv_cg = _compute_scale_and_inv_split(amax_cg, encode, eff_enc)
+                qcg = _prescale_16(cg, pre_scale)
                 out_cg = col * m_groups + mb
                 if cutlass.const_expr(self.sr):
                     r0, r1, r2, r3 = philox4x32_7(
@@ -973,9 +988,9 @@ class _SwiGLUBwdNvfp4QuantKernel:
                         rng_seed,
                         0x2468ACE0,
                     )
-                    word_cg = pack_e2m1_16_sr(cg, inv_cg, r0, r1, r2, r3)
+                    word_cg = pack_e2m1_16_sr(qcg, inv_cg, r0, r1, r2, r3)
                 else:
-                    word_cg = pack_e2m1_16_rn(cg, inv_cg)
+                    word_cg = pack_e2m1_16_rn(qcg, inv_cg)
                 col_packed[out_cg] = word_cg
                 if cutlass.const_expr(self.swizzle_scales):
                     scg_idx = scale_index_f8_128x4(col, mb, Int64(m_groups_pad))
@@ -985,7 +1000,8 @@ class _SwiGLUBwdNvfp4QuantKernel:
 
                 col_u = Int64(inner) + col
                 amax_cu = cute.math.abs(cu.load()).reduce(cute.ReductionOp.MAX, Float32(0.0), 0)
-                scale_cu, inv_cu = _compute_scale_and_inv(amax_cu, encode)
+                scale_cu, inv_cu = _compute_scale_and_inv_split(amax_cu, encode, eff_enc)
+                qcu = _prescale_16(cu, pre_scale)
                 out_cu = col_u * m_groups + mb
                 if cutlass.const_expr(self.sr):
                     r0, r1, r2, r3 = philox4x32_7(
@@ -996,9 +1012,9 @@ class _SwiGLUBwdNvfp4QuantKernel:
                         rng_seed,
                         0x2468ACE0,
                     )
-                    word_cu = pack_e2m1_16_sr(cu, inv_cu, r0, r1, r2, r3)
+                    word_cu = pack_e2m1_16_sr(qcu, inv_cu, r0, r1, r2, r3)
                 else:
-                    word_cu = pack_e2m1_16_rn(cu, inv_cu)
+                    word_cu = pack_e2m1_16_rn(qcu, inv_cu)
                 col_packed[out_cu] = word_cu
                 if cutlass.const_expr(self.swizzle_scales):
                     scu_idx = scale_index_f8_128x4(col_u, mb, Int64(m_groups_pad))
@@ -1081,7 +1097,7 @@ def compile_rmsnorm_rht_nvfp4(
     spec = _SPEC_CACHE.get(spec_key)
     if spec is None:
         cache_key = (
-            f"rmsnorm_rht_v2_{_dtype_tag(torch_dtype)}_r{int(rht)}_m{sign_key:x}_sr{int(stochastic_rounding)}"
+            f"rmsnorm_rht_v3_{_dtype_tag(torch_dtype)}_r{int(rht)}_m{sign_key:x}_sr{int(stochastic_rounding)}"
             f"_sw{int(swizzle_scales)}_res{int(has_residual)}_rstd{int(return_rstd)}_env{int(use_env_stream)}_a{arch}"
         )
         in_dtype = _cutlass_in_dtype(torch_dtype)
@@ -1093,7 +1109,7 @@ def compile_rmsnorm_rht_nvfp4(
         op = _RmsNormRhtNvfp4QuantKernel(
             in_dtype=in_dtype,
             rht=rht,
-            rht_sign_mask=rht_sign_mask,
+            rht_sign_mask=sign_key,
             stochastic_rounding=stochastic_rounding,
             swizzle_scales=swizzle_scales,
             has_residual=has_residual,
@@ -1140,7 +1156,7 @@ def compile_rmsnorm_dual_nvfp4(
     spec = _SPEC_CACHE.get(spec_key)
     if spec is None:
         cache_key = (
-            f"rmsnorm_dual_v2_{_dtype_tag(torch_dtype)}_rr{int(rht_row)}_rc{int(rht_col)}_m{sign_key:x}"
+            f"rmsnorm_dual_v3_{_dtype_tag(torch_dtype)}_rr{int(rht_row)}_rc{int(rht_col)}_m{sign_key:x}"
             f"_sr{int(stochastic_rounding)}_sw{int(swizzle_scales)}_res{int(has_residual)}_env{int(use_env_stream)}_a{arch}"
         )
         in_dtype = _cutlass_in_dtype(torch_dtype)
@@ -1155,7 +1171,7 @@ def compile_rmsnorm_dual_nvfp4(
             in_dtype=in_dtype,
             rht_row=rht_row,
             rht_col=rht_col,
-            rht_sign_mask=rht_sign_mask,
+            rht_sign_mask=sign_key,
             stochastic_rounding=stochastic_rounding,
             swizzle_scales=swizzle_scales,
             has_residual=has_residual,
@@ -1217,7 +1233,7 @@ def compile_fused_adamw_weight_2d(
     spec = _SPEC_CACHE.get(spec_key)
     if spec is None:
         cache_key = (
-            f"adamw_w2d_v2_{_dtype_tag(grad_torch_dtype)}_tr{int(return_transpose)}_sww{int(swizzle_w_scales)}"
+            f"adamw_w2d_v3_{_dtype_tag(grad_torch_dtype)}_tr{int(return_transpose)}_sww{int(swizzle_w_scales)}"
             f"_swwt{int(eff_swz_wt)}_gui{int(gate_up_interleave)}_am{int(collect_amax)}"
             f"_sf{int(has_step_factors)}_env{int(use_env_stream)}_a{arch}"
         )
@@ -1292,7 +1308,7 @@ def compile_swiglu_nvfp4(
     spec = _SPEC_CACHE.get(spec_key)
     if spec is None:
         cache_key = (
-            f"swiglu_fwd_v2_{_dtype_tag(torch_dtype)}_cl{int(has_clamp)}_rr{int(rht_row)}_rc{int(eff_rht_col)}"
+            f"swiglu_fwd_v3_{_dtype_tag(torch_dtype)}_cl{int(has_clamp)}_rr{int(rht_row)}_rc{int(eff_rht_col)}"
             f"_m{sign_key:x}_col{int(return_colwise)}_sw{int(swizzle_scales)}_env{int(use_env_stream)}_a{arch}"
         )
         in_dtype = _cutlass_in_dtype(torch_dtype)
@@ -1363,7 +1379,7 @@ def compile_swiglu_bwd_nvfp4(
     spec = _SPEC_CACHE.get(spec_key)
     if spec is None:
         cache_key = (
-            f"swiglu_bwd_v2_{_dtype_tag(torch_dtype)}_cl{int(has_clamp)}_sr{int(stochastic_rounding)}"
+            f"swiglu_bwd_v3_{_dtype_tag(torch_dtype)}_cl{int(has_clamp)}_sr{int(stochastic_rounding)}"
             f"_rr{int(rht_row)}_rc{int(eff_rht_col)}_m{sign_key:x}_col{int(return_colwise)}_sw{int(swizzle_scales)}"
             f"_env{int(use_env_stream)}_a{arch}"
         )

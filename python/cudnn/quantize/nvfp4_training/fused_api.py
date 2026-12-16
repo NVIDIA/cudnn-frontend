@@ -124,6 +124,8 @@ def _validate_out_packed(buf, *, name: str, expected_shape: tuple[int, ...], dev
         raise ValueError(f"{name} must have shape {expected_shape}; got {tuple(buf.shape)}")
     if not buf.is_contiguous():
         raise ValueError(f"{name} must be C-contiguous")
+    if buf.is_neg():
+        raise ValueError(f"{name} must not be a lazy-negative view")
     if buf.data_ptr() % 8 != 0:
         raise ValueError(f"{name} pointer must be 8-byte aligned; got 0x{buf.data_ptr():x}")
     return buf.view(torch.int64).view(-1)
@@ -410,10 +412,10 @@ def rmsnorm_rht_nvfp4_quantize_forward(
     out_fields = {
         "packed_tensor": _view_packed_from_i64(packed_i64, (m, k // 2)),
         "scale_tensor": scale_flat.view(sf_shape),
-        "colwise_packed_tensor": _view_packed_from_i64(col_i64, (k, m_groups * 8)),
-        "colwise_scale_tensor": col_sf_flat.view(csf_shape),
         "encode_scale": enc,
         "decode_scale": dec,
+        "colwise_packed_tensor": _view_packed_from_i64(col_i64, (k, m_groups * 8)),
+        "colwise_scale_tensor": col_sf_flat.view(csf_shape),
     }
     if return_rstd:
         out_fields["rstd"] = rstd_out
