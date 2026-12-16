@@ -18,6 +18,7 @@ python samples/models/run.py --sequences 4 --layers 4
 python samples/models/run.py --no-capture                              # the same stack, every block launched from Python
 python samples/models/run.py --stack fe-entries                        # a functional-validation stack: no package beyond cuDNN Frontend and PyTorch
 python samples/models/run.py --stack reference                         # every block on the reference: RAN, never PASS
+python samples/models/run.py --prompt-route prompt-pass                 # the prompt in prompt passes (reference chains today), held against decode steps
 
 # A checkpoint is your own download: the sample fetches nothing. 22 GB of disk; a GPU of compute capability 10.x with
 # about 28 GiB free on 10.0, 10.3 and 10.7 ("A checkpoint from local disk" has the details).
@@ -44,7 +45,7 @@ under a heading of their own, and the memory a checkpoint run asks for per stack
 | `--prompt TEXT` | `Why is the sky blue?` with `--model` | one user message, rendered by the checkpoint's chat template; repeat the flag for several prompts, run one after the other in one process |
 | `--messages FILE` | -- | a chat request as JSON, from a file or, with `-`, from standard input (once per run): a list of messages; an object with `messages` and optionally `tools` (JSON tool schemas) and `chat_template_kwargs` (options the checkpoint's template understands); or the whole request body a chat client sends, every field of which is answered ("A request body and its options" below). Repeatable |
 | `--max-tokens N` | `256` | with `--model`: the limit of new tokens of a request that names none of its own: stop after N new tokens unless an end token comes first. `--max-new-tokens N` is the same flag. The limit a request body names rules over it, and a run says so. Without `--model` the flag is an error: the seeded run decodes `--force-tokens` |
-| `--max-model-len N` | `2051` | the positions a prompt and its new tokens share. A limit of new tokens somebody asked for that does not fit beside the prompt, or a prompt that leaves no room, is an `ERROR` before anything is planned or loaded; the default limit of 256 is cut to the room that is left, and the run says so. The default is the context length the runs of this area were made at. A prompt of 8,192 tokens -- as many as one prompt pass has rows ("The parts of a prompt"; the program feeds them through decode steps today) -- runs from `--max-model-len 8193` on, one position for every new token behind the prompt: `8195` (8,192 + 3) leaves three, so the default limit is cut to 3 and `--perf` fits with `--perf-steps 2` and a warm-up no longer; `8449` holds the 256 timed steps `--perf` decodes by default behind the first new token. The flag bounds a request; the state of a run is sized for the run itself |
+| `--max-model-len N` | `2051` | the positions a prompt and its new tokens share. A limit of new tokens somebody asked for that does not fit beside the prompt, or a prompt that leaves no room, is an `ERROR` before anything is planned or loaded; the default limit of 256 is cut to the room that is left, and the run says so. The default is the context length the runs of this area were made at. A prompt of 8,192 tokens -- as many as one prompt pass has rows ("The parts of a prompt"; the program feeds them through decode steps by default and in prompt passes with `--prompt-route prompt-pass`) -- runs from `--max-model-len 8193` on, one position for every new token behind the prompt: `8195` (8,192 + 3) leaves three, so the default limit is cut to 3 and `--perf` fits with `--perf-steps 2` and a warm-up no longer; `8449` holds the 256 timed steps `--perf` decodes by default behind the first new token. The flag bounds a request; the state of a run is sized for the run itself |
 | `--temperature 0` | -- | accepted at 0 and nothing else: token choice is greedy |
 | `--force-tokens N` | `32` without `--model`, off with it | decode exactly N tokens per sequence, ignoring the end token; not together with `--max-tokens`; it rules over the limit a request body names, and a run says so |
 | `--text-out FILE` | -- | with `--model`: the generated text of sequence 0 goes to FILE instead of standard output; the file then holds what standard output would have held: one text per prompt, in order, each ending in a line break. An empty name (`--text-out "$OUT"` with the variable unset) is an `ERROR` before anything is planned, as it is for `--dump-tokens` and `--dump-census` |
@@ -225,7 +226,15 @@ anything is loaded:
 
 ```text
 [00] greedy decoding: the token of the largest logit at every step; the checkpoint's own generation settings (do_sample true, temperature 1.0, top_k 20, top_p 0.95 in generation_config.json) are not applied
-[00] first token: a prompt goes through the decode step, one step per prompt token (no stack of this sample has a prefill kernel): 58 decode steps before the first new token of the default prompt, as long as 58 new tokens take. No text is written until then; the first token line of the report has the time
+[00] first token: a prompt goes through the decode step, one step per prompt token (--prompt-route decode-step, the default: no prefill kernel on this route): 58 decode steps before the first new token of the default prompt, as long as 58 new tokens take. No text is written until then; the first token line of the report has the time
+```
+
+With `--prompt-route prompt-pass` the second line names the parts of every prompt -- per sequence count, where the counts
+of a run feed other parts -- and what serves the blocks of a pass, read from the plan of the pass ("The prompt pass"
+below):
+
+```text
+[00] first token: a prompt goes through prompt passes (--prompt-route prompt-pass), a part of two tokens or more as one pass: 58 tokens of the default prompt as 58 tokens; every block of a pass is a reference chain: no prefill kernel. No text is written until then; the first token line of the report has the time
 ```
 
 The first states the decoding rule beside what the checkpoint's `generation_config.json` names, so a run
@@ -2394,8 +2403,23 @@ not run on is uncovered, not passing.
 A session can feed its prompt in **prompt passes** instead of one decode step per token: `Session(..., prefill="prompt-pass")`
 of the helper layer. A pass extends every sequence by a chunk of `C` tokens at once, at `sequences x C` rows, from the
 position the state stands at; what it leaves is what `C` decode steps over the same tokens leave, so `Session.step` goes on
-behind it unchanged. The program has no flag for the route yet: `run.py` feeds every prompt through decode steps, and a
-run says so on its `first token` line.
+behind it unchanged. The program takes the route by a flag, `--prompt-route prompt-pass`; its default, `decode-step`,
+feeds every prompt through decode steps, and a run says which on its `first token` line.
+
+```
+python samples/models/run.py --prompt-route prompt-pass
+python samples/models/run.py --model /data/Qwen3.8-27B-NVFP4 --prompt-route prompt-pass --prompt "Why is the sky blue?"
+```
+
+The default does not change by itself: a run never picks a route by the length of its prompt or by what is installed.
+Every block of a pass is a reference chain today, so the route is there to be checked, not to be fast: it states no
+speed, and a run on it keeps a bf16 copy of every weight a pass multiplies on ("What the route costs" below).
+
+On a provider stack the two routes need not write the same text. A pass leaves behind the prompt the bytes of decode
+steps of the reference stack; the decode steps of a provider stack leave what its kernels round, inside their bands.
+Measured on a GPU of compute capability 10.0 with the 27B checkpoint, the default prompt and the stack `native`: the
+first 13 generated tokens are the same by both routes and the 14th differs. On the stack `reference` the two routes
+give the same tokens.
 
 **The parts of a prompt.** A `prefill` call is cut into parts (`loop.prompt_chunks`). A full chunk is whole pages of the
 attention cache (64 positions) at 8,192 rows a pass at most (`configs.PASS_ROWS`): `64 * floor(8192 / (64 * sequences))`
@@ -2473,7 +2497,38 @@ prompt the same way in front of its window; the kernels of the prompt's passes a
 beside its kernel verdict. Both sides of these checks ran the same passes, so they do **not** hold a pass against decode
 steps -- a pass that is wrong is wrong alike on both -- and a line under `tokens` says so.
 
-`tie_out.prompt_checks(session, decode, prompts)` is the comparison that does: it holds a session of the route against
+**The pass check of a run.** A run of the program on the route therefore makes one check more, behind its other checks
+and on every stack -- `--stack reference`, whose plain run checks nothing else, included: `tie_out.pass_checks(session,
+prompts, max_tokens)` builds a session of the stack `reference` on route `decode-step` on the run's load, feeds both the
+prompt from a fresh state and prints the comparison below under one line that says what was held. Its outcome is
+counted into the run's last line: a pass that leaves one item wrong fails the line of that item and the run ends in
+`[00] FAIL`, exit code 1. What it holds:
+
+| run | held | why |
+|---|---|---|
+| the seeded run | the whole prompt | 26 tokens, one pass |
+| a checkpoint | the first 64 prompt tokens, fed as a prompt of their own; the whole prompt where it is shorter | the comparison costs a decode step of the reference stack per held token and sequence; the first line names both counts (`the first 64 of 1,300 prompt tokens`) |
+| any run with `--pass-check-tokens N` | the first N prompt tokens (from 2), fed as a prompt of their own; with `all`, or where the prompt is shorter, the whole prompt | the count is the caller's: the run of record of a long prompt is held whole once, at that cost |
+| a stack whose decode step has a block on a kernel (by its plan, not by its name), held tokens whose last part is one token | the held tokens without the last | that part is a decode step on kernels, behind which no byte is gated; the passes are held byte for byte and the first line says so. Of the run's checks the `tokens` line alone holds that step -- it is fed in front of the steps whose blocks are judged: inside the band the family declares for its logits, and on finite values where it declares none (a checkpoint) |
+| a prompt of one token | nothing: `REPORTED` | it has no pass |
+
+What it does not hold, and who does. Without `--pass-check-tokens all`, the passes behind the first 64 tokens of a
+checkpoint's prompt, and so the hand-over from one pass of such a prompt to the next: the host tests and the GPU cells
+hold whole prompts of several passes, a host test pins this limit, and the same test holds that the flag lifts it. A
+mix-up between the sequences of a checkpoint run: every sequence of such a run carries the same prompt, so rows of
+another sequence are the same bytes (the prompts of the seeded run differ, and the host tests feed a prompt per
+sequence). The second session's state and its record (two bytes per logit of every held token and sequence) are not
+in the memory sentence.
+
+```
+[00] pass check: the prompt's passes against decode steps of the reference stack, a decode step per held prompt token (the whole prompt of 26 tokens)
+pass check (the whole prompt of 26 tokens; the passes of stack native against decode steps of the reference stack)
+prompt passes against decode steps (4 sequences, a prompt of 26 tokens fed as 26 tokens; 2 layers)
+  parts             the parts are those of the route's rule for 1 call, from host integers    PASS
+  ...
+```
+
+`tie_out.prompt_checks(session, decode, prompts)` is the comparison itself: it holds a session of the route against
 a session that feeds decode steps, on one load, one line per item of the table above:
 
 ```
@@ -2505,6 +2560,14 @@ line is `REPORTED` there with its largest distance and the reason, never `PASS`,
 value that is not finite on either side fails it. The session on route `decode-step` keeps a row of every step of
 the prompt; one whose record is shorter (`record_steps`) is refused by name, and so is one built with draft tokens
 (the rows of its prompt are in another record than the one read here) -- both in front of the first reset.
+
+Equal bytes are not enough for a `PASS`. On every stack a byte line fails, by its own name, where a tensor it
+compares is missing on one side (a pass that kept no chosen ids fails `first new token`, it does not stop the
+comparison), has another shape, or holds a value that is not finite on either side: the same NaN in the pass's
+tensor and in the decode steps' is equal bytes and fails. The floating-point tensors that gate reads are the states
+(`recurrent state`), the taps (`history`), the keys and values in bf16 and the stored tensors of a cache that are
+floating point (`attention cache`), the final-norm rows (`last rows`) and the logits behind every part (`first new
+token`); ids and stored integers are compared by their bytes alone.
 
 **A pass of more than 1,024 rows.** The decode steps of its tokens are what a pass is held to up to 1,024 rows: the
 cells of `prompt_checks` feed passes of that size at most (`pass_rows=1024`). At 8,192 rows of the published layers the
@@ -2541,12 +2604,24 @@ rows of a pass leave a page each for (128 at 8,192 rows, 16 in a session built w
 a `pass_rows` that is no whole number from one page to 8,192 rows, or one on route `decode-step`;
 a session with draft tokens (the drafter's cache of a prompt is filled behind every decode step of it); a session of
 several tokens per sequence; a pass of fewer than two tokens, of more than 8,192 rows, or behind a verify step; a
-prompt behind the first step; a token stream of such a run and the performance mode on such a session
-(`tie_out.Stream.of`, `perf.run`: its record starts behind the prompt).
+prompt behind the first step; a token stream of such a run (`tie_out.Stream.of`: its record starts behind the
+prompt); a pass check of a session on route `decode-step`. The program prints the session's refusal as `[00] ERROR
+--prompt-route prompt-pass: ...` before anything is planned, and refuses the flag beside draft tokens as a usage error.
 
-**What is not here.** A kernel under any block of a pass. A flag of the program for the route, a time to first token
-of record, the performance mode on the route. The block check of a pass and the kernel check of its launches: both
-come with the first kernel row. A pass in a recorded sequence. The route with draft tokens.
+**The performance mode on the route** (`--perf --prompt-route prompt-pass`). Every request feeds its prompt in passes,
+so the time to first token is the route's; the definition of the statistic is the one of every run. The judged
+positions are timed positions (the first 16, a page boundary, the last two), the pass check runs behind the checks of
+the checked request, and the report names the route, the tokens of the prompt, how many passes fed them, the parts and
+what serves a pass (`route prompt-pass: 1 pass, 26 tokens; ...`; the file: `protocol.prompt.passes`, `decode_steps`,
+`pass_blocks`) -- words read from the plan of the pass, so they change with the table: block by block, what a kernel
+serves, what a library call over a copy of the weights and what a reference chain. While a block of a pass is on a
+fallback row -- a reference chain, a library call over a copy -- the run is of class `orientation` (`blocks of a prompt
+pass on fallback rows`) and its line ends in `not a time to first token of record`: one kernel row beside chains
+does not make that time a figure of record.
+
+**What is not here.** A kernel under any block of a pass, and so a time to first token of record. The block check of a
+pass and the kernel check of its launches: both come with the first kernel row. A pass in a recorded sequence. The
+route with draft tokens. A default that follows the prompt's length.
 
 ## Who serves each block (stack `fe-cublas`)
 

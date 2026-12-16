@@ -125,7 +125,8 @@ def _verdict(stack: str, passed: bool, judged: int, unobserved: str = "") -> str
     judged block on its reference row, compared the reference with itself: it reports ``RAN``.  So does a run that was
     asked to check its kernels and could not observe them (``unobserved``: why): its other checks held, the one it was
     asked for did not run.  A failed check is ``FAIL`` whatever else is true, on the reference stack too: a plain run
-    checks nothing there, and a run with draft tokens compares itself with decode steps on every stack."""
+    checks nothing there but the passes of a prompt fed on route ``prompt-pass``, which it holds against decode steps
+    on every stack, and a run with draft tokens compares itself with decode steps on every stack."""
     if not passed:
         return "FAIL"
     if stack == "reference":
