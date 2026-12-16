@@ -5576,6 +5576,59 @@ def test_gdp_train_states_declines_by_name(backend):
     assert_bitwise("what lies behind the buffer after the call", store[behind + 4 :], held[behind + 4 :])
 
 
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_train_states_version_moves_only_for_a_call_that_wrote(backend):
+    """The buffer's version counter moves for a call that wrote it (eager, replayed, through the custom op).  A call the
+    checks decline in front of the launch wrote nothing and moves no version, of the buffer or of an operand, so a graph
+    that saved the buffer's rows stays valid."""
+    from cudnn import cpp_launcher
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class Through(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            return func(*args, **(kwargs or {}))
+
+    case, longer = step_case(seq_lens=[130, 70]), step_case(seq_lens=[400])
+    operands = op_args(case)
+    states = train_buffer(case, spare=0)
+    weight = torch.ones((), device="cuda", requires_grad=True)
+    loss = (states * weight).sum()
+    watched = (states, *(t for t in operands if isinstance(t, torch.Tensor)))
+    pool = torch.zeros(2, case.HO, case.V, case.K, device="cuda")
+    declined = (
+        ("rows for a longer call", lambda: train_fwd(longer, states)),
+        ("too few rows", lambda: train_fwd(case, states[:-1])),
+        ("a slot call", lambda: train_fwd(case, states, initial_state=pool, state_indices=torch.tensor([0, 1], device="cuda"))),
+        ("the default engine", lambda: train_fwd(case, states, call_invariant=False)),
+    )
+    for through in (False, True):
+        for name, call in declined:
+            versions = [t._version for t in watched]
+            with pytest.raises(ValueError, match="train_states"):
+                if through:
+                    with Through():
+                        call()
+                else:
+                    call()
+            assert [t._version for t in watched] == versions, f"a declined call ({name}, custom op {through}) moved a version"
+    loss.backward()
+    assert bool(torch.isfinite(weight.grad))
+    for through in (False, True):
+        for _ in range(2 * cpp_launcher.HOT_CALLS + 2 if not through else 1):
+            versions = [t._version for t in watched]
+            if through:
+                with Through():
+                    train_fwd(case, states)
+            else:
+                train_fwd(case, states)
+            assert states._version > versions[0], f"a call that wrote did not move the buffer's version (custom op {through})"
+            assert [t._version for t in watched[1:]] == versions[1:], "a call moved an operand's version"
+    loss = (states * weight).sum()
+    train_fwd(case, states)
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        loss.backward()
+
+
 def token_major_views(case, pad=24):
     """The case's expanded k / v / beta as the per-token column slices of a joint projection buffer: ``[T, pad | n*HV*V |
     n*HK*K | H*K | pad]`` viewed ``[T, n, HV, V]`` / ``[T, n, HK, K]`` with the joint token stride, beta from a ``[T, pad |

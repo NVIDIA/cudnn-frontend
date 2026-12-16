@@ -11,6 +11,7 @@ real tokens.  A thin adapter over cached single-node ``GDP`` / ``GDP_BWD`` pygra
 """
 
 import math
+import threading
 from typing import Dict, Optional, Tuple
 
 import torch
@@ -34,7 +35,7 @@ from .common import (
     torch_dtype_to_cudnn,
 )
 from .gdp_open_chunk import check_open_chunk, device_positions, open_chunk_size
-from .gdp_train_states import check_train_states, refuse_train_states_flags, train_state_rows, train_state_slots
+from .gdp_train_states import OPERAND_NAMES, check_train_states, refuse_train_states_flags, train_state_rows, train_state_slots
 
 # ---------------------------------------------------------------------------
 # Module-level state
@@ -465,6 +466,8 @@ def run_gdp_fwd(
     device, overlapping no operand: the caller checks that).  ``train_states`` is the caller's fp32 state series of a
     stateless ``call_invariant`` call (:func:`gated_delta_product`), written by the forward's launch.
     """
+    if train_states is not None:
+        _train_phase.at = "checks"
     total, H, K = q.shape
     n = int(num_householder)
     if n < 1:
@@ -722,8 +725,20 @@ def run_gdp_fwd(
     workspace, handle = make_execution_resources(graph, device)
     context = check_context("gated_delta_product", context, graph, device) if has_context else None
     context_out = torch.empty(graph.get_context_size() if output_context else 0, dtype=torch.uint8, device=device)
+    if train_states is not None:
+        _train_phase.at = "launch"
     execute_graph(graph, variant_pack, workspace, handle, context_out if context_out.numel() else context)
     return o, final_state, state_checkpoints, composed, context_out
+
+
+_train_phase = threading.local()  # .at: "checks" while a train_states call runs its checks, "launch" from its launch on
+
+
+def train_states_call_failed(train_states) -> None:
+    """After a :func:`run_gdp_fwd` call with ``train_states`` raised: a failure behind the checks moves the buffer's
+    version, a call the checks declined wrote nothing and moves none."""
+    if getattr(_train_phase, "at", None) != "checks" and not train_states.is_inference():
+        torch.autograd.graph.increment_version(train_states)
 
 
 @torch.library.custom_op("cudnn::gated_delta_product_fwd", mutates_args=())
@@ -886,29 +901,34 @@ def gdp_fwd_train_states(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """The stateless ``call_invariant`` forward that also writes ``train_states`` (:func:`gated_delta_product`).  Forward
     only: a mutating op registers no autograd formula.  Returns ``(o, final_state)``."""
-    return run_gdp_fwd(
-        q=q,
-        k=k,
-        v=v,
-        g=g,
-        beta=beta,
-        cu_seqlens=cu_seqlens,
-        num_householder=num_householder,
-        scale=scale,
-        output_final_state=output_final_state,
-        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
-        batch_invariant=batch_invariant,
-        use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
-        allow_neg_eigval=allow_neg_eigval,
-        safe_gate=safe_gate,
-        gate_domain=gate_domain,
-        a_log=a_log,
-        dt_bias=dt_bias,
-        plan_name=plan_name,
-        qk_l2norm_eps=qk_l2norm_eps,
-        call_invariant=call_invariant,
-        train_states=train_states,
-    )[:2]
+    _train_phase.at = None
+    try:
+        return run_gdp_fwd(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            cu_seqlens=cu_seqlens,
+            num_householder=num_householder,
+            scale=scale,
+            output_final_state=output_final_state,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            batch_invariant=batch_invariant,
+            use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
+            allow_neg_eigval=allow_neg_eigval,
+            safe_gate=safe_gate,
+            gate_domain=gate_domain,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            plan_name=plan_name,
+            qk_l2norm_eps=qk_l2norm_eps,
+            call_invariant=call_invariant,
+            train_states=train_states,
+        )[:2]
+    except BaseException:
+        train_states_call_failed(train_states)
+        raise
 
 
 @gdp_fwd_train_states.register_fake
@@ -1997,15 +2017,21 @@ def gated_delta_product(
             call_invariant=True,
         )
         if eager_dispatch((*tensors, train_states)):
+            _train_phase.at = None
             try:
                 o, final_state = run_gdp_fwd(
                     q=q, k=k, v=v, g=g, beta=beta, cu_seqlens=cu_seqlens, num_householder=int(num_householder), scale=float(scale),
                     train_states=train_states, **options,
                 )[:2]  # fmt: skip
-            finally:  # a graph that saved the buffer's earlier rows sees the write
-                if not train_states.is_inference():
-                    torch.autograd.graph.increment_version(train_states)
+            except BaseException:
+                train_states_call_failed(train_states)
+                raise
+            if not train_states.is_inference():  # a graph that saved the buffer's earlier rows sees the write
+                torch.autograd.graph.increment_version(train_states)
             return o, final_state
+        plain = all(type(t) in (torch.Tensor, torch.nn.Parameter) for t in (*tensors, train_states) if t is not None)
+        if plain and v.dim() >= 2 and cu_seqlens.dim() == 1:  # torch moves a mutated argument's version in front of the op's body
+            check_train_states(train_states, q, max(q.shape[1], v.shape[-2]), cu_seqlens.shape[0] - 1, num_householder, (), tuple(zip(OPERAND_NAMES, tensors)))
         return torch.ops.cudnn.gated_delta_product_fwd_train_states(q, k, v, g, beta, cu_seqlens, int(num_householder), float(scale), train_states, **options)
     if state_indices is not None and initial_state is None:
         raise ValueError("gated_delta_product: state_indices selects rows of the initial_state pool, so initial_state is required")
