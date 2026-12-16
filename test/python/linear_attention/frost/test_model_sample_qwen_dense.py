@@ -2674,7 +2674,7 @@ def _block_lines(out, sequences, prompts, stack, kernels=True):
         first = [line for line in lines if line.startswith("kernels of a prompt fed in passes (")]
         assert first == [
             f"kernels of a prompt fed in passes ({sequences} sequence{'s' if sequences > 1 else ''}, a prompt of {sum(prompts[0])} tokens fed as "
-            f"{sum(prompts[0])} tokens; stack {stack})"
+            f"{sum(prompts[0]):,} tokens; stack {stack})"  # the one pass as a run prints a part (``loop.parts_text``)
         ], first
         parts = [line for line in lines if line.startswith("  part 0  positions 0 to ")]
         assert len(parts) == 1 and parts[0].endswith("    PASS") and "cudnn.GatedAttentionBlockFwd 8 x 1 call" in parts[0], parts
