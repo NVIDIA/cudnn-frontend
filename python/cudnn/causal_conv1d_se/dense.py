@@ -255,6 +255,36 @@ def backward_rows(channel_last):
     return 32 if channel_last else 4
 
 
+def _ncw_backward_grid(batch, channels, tokens, dtype, width, silu, capability):
+    """Grid of ``launch_bwd`` for NCW storage ``[B, D, T]``.
+
+    Mirrors ``_ncw_warps``, ``_ncw_batch_group`` and the NCW branch of ``launch_bwd`` in
+    backward_kernel.py, which read the same choices from the DSL target; keep them in step.
+    """
+    sm86 = capability == (8, 6)
+    short = tokens <= 256
+    half = dtype in (torch.float16, torch.bfloat16)
+    rows = 16 if sm86 and tokens >= 1024 else backward_rows(False)
+    if capability in ((10, 0), (10, 3)) and half and width == 32 and short:
+        warps = 1
+    else:
+        warps = 1 if (width >= 64 and short) or (sm86 and half and tokens % 8 != 0) else 4
+    group = 1
+    if capability[0] == 8 and dtype == torch.float32 and short:
+        if capability[1] == 9:
+            group = 32 if silu else 16
+        elif capability[1] == 6 and silu:
+            group = 8
+        if batch % group:
+            group = 1
+    token_tiles, channel_tiles = -(-tokens // (256 * rows)), -(-channels // warps)
+    if group > 1:
+        return token_tiles * group, channel_tiles, batch // group
+    if sm86 and short and not (silu and dtype == torch.float32) and batch <= 65535:
+        return token_tiles, channel_tiles, batch
+    return token_tiles * channel_tiles * batch, 1, 1
+
+
 def _width(weight, channel_last):
     return weight.shape[0] if channel_last else weight.shape[1]
 
@@ -319,7 +349,7 @@ def _general_autograd(ctx, dy):
 _general_forward.register_autograd(_general_autograd, setup_context=_general_setup_context)
 
 
-def _general_check(x, weight, bias, batch, channels, tokens, width, channel_last):
+def _general_check(x, weight, bias, batch, channels, tokens, width, channel_last, silu):
     if not x.is_cuda or x.dtype not in _DTYPES:
         raise NotImplementedError(f"{_WHAT} requires FP16, BF16, FP32, or FP64 CUDA activations")
     if weight.dtype != x.dtype or (bias is not None and bias.dtype != x.dtype):
@@ -337,6 +367,10 @@ def _general_check(x, weight, bias, batch, channels, tokens, width, channel_last
         legal = batch <= 65535 and (tokens + tile - 1) // tile <= 65535 and channels <= 2**31 - 1024
     else:
         legal = ((tokens + 255) // 256) * ((channels + 3) // 4) * batch <= 2**31 - 1
+        if legal and torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in (x, weight, bias)):
+            # The backward folds the same extents with its own rows and warps, into one to three grid dimensions.
+            grid = _ncw_backward_grid(batch, channels, tokens, x.dtype, width, silu, torch.cuda.get_device_capability(x.device))
+            legal = grid[0] <= 2**31 - 1 and grid[1] <= 65535 and grid[2] <= 65535
     if not legal:
         raise NotImplementedError(f"{_WHAT} exceeds its CUDA grid limits for this shape")
 
@@ -357,7 +391,7 @@ def _general_dense(x, weight, bias, activation):
     silu = activation == "silu"
     x_btd = x.transpose(1, 2)
     channel_last = x_btd.is_contiguous()
-    _general_check(x, weight, bias, *x.shape, weight.shape[1], channel_last)
+    _general_check(x, weight, bias, *x.shape, weight.shape[1], channel_last, silu)
     bias = _bias(bias, x.shape[1], x)
     if channel_last:
         # The channel-last kernels consume contiguous [W, D] filters.
