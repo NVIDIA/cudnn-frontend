@@ -173,7 +173,7 @@ def _verdicts(checks):
 # ---------------------------------------------------------------------- the row
 def test_the_row_of_the_operation_and_where_it_serves():
     """The first row of a pass's linear-attention block is the operation's: compute capability 10.x, the three provider
-    stacks, a pass of two tokens per sequence or more at up to 1,024 rows, the published head counts, the default form
+    stacks, a pass of two tokens per sequence or more at up to ``PASS_ROWS`` rows, the published head counts, the default form
     -- no field -- and the band ``gdn_prompt_op``.  Everywhere else the chain below it serves: another GPU class, the
     reference stack, another head count; and an override of the block puts a pass back on the chain where the row
     would serve.  The key is in the closed list with its factory and its entry text; it is no row of a step."""
@@ -186,7 +186,9 @@ def test_the_row_of_the_operation_and_where_it_serves():
     row, chain = rows
     assert (row.key, chain.key) == (KEY, CHAIN) and chain.band == "same" and chain.stacks == configs.EVERY
     assert row.classes == ("cc10.x",) and row.stacks == configs.PROVIDER_STACKS and "reference" not in row.stacks
-    assert (row.sequences, row.tokens, row.rows) == ((1, None), (2, None), (2, 1024)) and row.serves == "2 to 1,024 rows, two tokens per sequence or more"
+    # the row's ceiling is the configuration's, never a number of the row
+    assert (row.sequences, row.tokens, row.rows) == ((1, None), (2, None), (2, configs.PASS_ROWS))
+    assert row.serves == f"2 to {configs.PASS_ROWS:,} rows, two tokens per sequence or more"
     assert row.form == () and row.sites == () and row.batch_invariant == (), "the default form: no field, and no class on which it is batch-invariant"
     assert row.widths == (("la_key_heads", 16), ("la_value_heads", 48), ("la_head_dim", 128))
     assert row.band == "gdn_prompt_op" and row.band in tie_out.BANDS and row.fallback == "" and row.measured == () and row.ci is True
@@ -207,7 +209,8 @@ def test_the_row_of_the_operation_and_where_it_serves():
         return blocks.select_row(BLOCK, rows, DeviceFacts(cc), sequences, tokens, stack, key, model).key
 
     for stack in configs.PROVIDER_STACKS:
-        for cc, sequences, tokens in (((10, 0), 1, 1024), ((10, 0), 16, 64), ((10, 3), 4, 256), ((10, 7), 1, 2), ((10, 0), 3, 7)):
+        full = published.chunk  # the tokens per sequence of the longest pass, by the configuration
+        for cc, sequences, tokens in (((10, 0), 1, full(1)), ((10, 0), 16, full(16)), ((10, 3), 4, full(4)), ((10, 7), 1, 2), ((10, 0), 3, 7)):
             assert selected(cc, sequences, tokens, stack) == KEY, (stack, cc, sequences, tokens)
         for cc in ((8, 0), (9, 0), (12, 0), (12, 1)):
             assert selected(cc, 4, 256, stack) == CHAIN, "another GPU class: the chain"

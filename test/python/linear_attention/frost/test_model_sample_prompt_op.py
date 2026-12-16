@@ -11,9 +11,10 @@ Every cell is a small program in a fresh interpreter (the helper of ``test_model
 weights:
 
 * **a pass, at one sequence and at four** -- prompts at the edges of what a pass is: two tokens per sequence, the smallest
-  pass; 64 and 65 tokens, a whole number of the operation's chunks and one token past it; the longest pass, 1,024
-  rows; a prompt in two calls, the second pass from the state the first left; and one token, which is no pass (a
-  decode step: the row is not called).  Each prompt goes through ``tie_out.prompt_checks`` against decode steps of
+  pass; 64 and 65 tokens, a whole number of the operation's chunks and one token past it; the longest pass, which
+  the run reads from the sample's configuration (``PASS_ROWS`` rows: no number of this module); a prompt in two calls,
+  the second pass from the state the first left; and one token, which is no pass (a decode step: the row is not
+  called).  Each prompt goes through ``tie_out.prompt_checks`` against decode steps of
   the reference stack on the same load: the seven lines of the held pass byte for byte -- every other call of the
   pass computes what a pass of reference chains computes --, the operation at every layer and part inside the band
   of its row against the chain (``blocks of a pass``), the pass as the run makes it against the decode steps
@@ -48,6 +49,7 @@ BLOCK = "linear_attention.prompt"
 KEY = "fe.gated_delta_net+torch_ref.gdn_chains"
 ENTRY = "cudnn.linear_attention.gated_delta_net"
 BYTE_LINES = ("recurrent state", "history", "attention cache", "last rows", "first new token")
+LONGEST = "longest"  # in a case: the tokens per sequence of the longest pass at the run's sequences, by the sample's configuration
 LAYERS = 4  # the last four layers of the published order: three linear-attention layers and one attention layer
 RECURRENT = 3  # ... the linear-attention layers among them: the calls of the operation in a pass
 
@@ -81,6 +83,10 @@ def say(text):
 
 model = QwenDense.reduced(layers=LAYERS)
 text = model_samples.TextIO.synthetic(model.geometry.vocab)
+# the longest pass at this many sequences is the configuration's (PASS_ROWS and the page of the attention cache)
+full = model.pass_model().chunk(SEQUENCES)
+CASES = [[full if tokens == {longest!r} else tokens for tokens in calls] for calls in CASES]
+say(f"[op] the longest pass: {{full}} tokens per sequence, {{full * SEQUENCES:,}} rows")
 longest = max(sum(calls) for calls in CASES)
 generator = torch.Generator().manual_seed(0)
 drawn = [torch.randint(0, model.geometry.vocab, (longest,), generator=generator, dtype=torch.int32) for _ in range(SEQUENCES)]
@@ -126,7 +132,16 @@ def _passes(sequences, cases, layers=LAYERS):
     (``PASS_PROGRAM``): the run's lines."""
     _needs_the_row()
     key = f"model sample qwen_dense prompt pass on the operation, {sequences} sequence{'s' if sequences > 1 else ''}, stack fe-entries"
-    return area._program(PASS_PROGRAM, "[op]", key, "run of prompt passes on the operation", sequences=sequences, cases=cases, layers=layers, block=BLOCK)
+    return area._program(
+        PASS_PROGRAM, "[op]", key, "run of prompt passes on the operation", sequences=sequences, cases=cases, layers=layers, block=BLOCK, longest=LONGEST
+    )
+
+
+def _resolved(out, cases):
+    """``cases`` with the longest pass as the run read it from the sample's configuration (its ``[op] the longest pass`` line)."""
+    found = re.search(r"^\[op\] the longest pass: (\d+) tokens per sequence, ", out, re.MULTILINE)
+    assert found, "the run prints the longest pass of its configuration"
+    return [[int(found.group(1)) if tokens == LONGEST else tokens for tokens in calls] for calls in cases]
 
 
 def _case(out, sequences, calls):
@@ -192,10 +207,11 @@ def _one_token_is_a_decode_step(out, sequences):
 
 
 def test_a_prompt_pass_of_one_sequence_runs_its_recurrence_on_the_operation():
-    """One sequence: prompts of 2, 64, 65 and 1,024 tokens -- each one pass, the last the longest a pass is -- and of one
-    token, a decode step.  Three linear-attention layers: three calls of the operation a pass."""
-    cases = [[2], [64], [65], [1024], [1]]
+    """One sequence: prompts of 2, 64 and 65 tokens and of the longest pass the configuration admits -- each one pass --
+    and of one token, a decode step.  Three linear-attention layers: three calls of the operation a pass."""
+    cases = [[2], [64], [65], [LONGEST], [1]]
     out = _passes(1, cases)
+    cases = _resolved(out, cases)
     assert f"the row of {BLOCK}: {KEY}, band gdn_prompt_op, form ()" in out, "the default form: the row carries no field of the operation"
     print(out)  # the run's lines, for a reader of the captured output (-rP)
     kept = [_a_pass_holds(out, 1, calls, f"{calls[0]:,} tokens") for calls in cases[:-1]]
@@ -204,12 +220,13 @@ def test_a_prompt_pass_of_one_sequence_runs_its_recurrence_on_the_operation():
 
 
 def test_a_prompt_pass_of_four_sequences_runs_its_recurrence_on_the_operation():
-    """Four sequences: prompts of 2, 64, 65 and 256 tokens -- each one pass, the last of 1,024 rows -- and a prompt in two
-    calls of 64 tokens: two passes, the second from the state and the history the first left in the slots."""
-    cases = [[2], [64], [65], [256], [64, 64]]
+    """Four sequences: prompts of 2, 64 and 65 tokens and of the longest pass at four sequences -- each one pass -- and a
+    prompt in two calls of 64 tokens: two passes, the second from the state and the history the first left in the slots."""
+    cases = [[2], [64], [65], [LONGEST], [64, 64]]
     out = _passes(4, cases)
+    cases = _resolved(out, cases)
     print(out)  # the run's lines, for a reader of the captured output (-rP)
-    kept = [_a_pass_holds(out, 4, calls, f"{calls[0]} tokens") for calls in cases[:-1]]
+    kept = [_a_pass_holds(out, 4, calls, f"{calls[0]:,} tokens") for calls in cases[:-1]]
     kept.append(_a_pass_holds(out, 4, [64, 64], "2 x 64 tokens"))
     frost_routing.measured("model sample qwen_dense prompt pass on the operation, 4 sequences: the passes", "; ".join(kept))
 

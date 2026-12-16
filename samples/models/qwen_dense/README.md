@@ -2145,9 +2145,9 @@ gated_delta_net(q, k, v, g, beta, cu_seqlens, initial_state=<the layer's pool>, 
 * **The operands.** Queries and keys `[rows, 16, 128]`, values `[rows, 48, 128]`, the alpha logits as `g` and the beta
   logits as `beta` `[rows, 48]`, all bf16, the rows sequence by sequence under `cu_seqlens`. Queries and keys are
   normalised and the gates formed in the kernel; the decay comes from the layer's `A_log` and `dt_bias`.
-* **A part is a call.** A prompt of up to 1,024 rows is one call a layer. A longer prompt is fed in the parts of the
-  route, and each part is a call of its own on the pool the part before left: the operation then plans each part's
-  shape, not the whole prompt's.
+* **A part is a call.** A prompt that is one pass is one call a layer; the row's ceiling is the rows of a pass
+  (`PASS_ROWS`), never a number of its own. A longer prompt is fed in the parts of the route, and each part is a call
+  of its own on the pool the part before left: the operation then plans each part's shape, not the whole prompt's.
 
 Around the call the block runs the reference chain's own functions, token by token as the chain does. What serves each
 call of the layer in a pass:
@@ -2271,7 +2271,7 @@ prompt behind the first step; a token stream of such a run and the performance m
 (`tie_out.Stream.of`, `perf.run`: its record starts behind the prompt).
 
 **What is not here.** A kernel under any block of a pass but the recurrence of a linear-attention layer; that row on
-another GPU class than compute capability 10.x, and a run of it on 10.3 or 10.7. A prompt longer than 1,024 rows in one
+another GPU class than compute capability 10.x, and a run of it on 10.3 or 10.7. A prompt longer than one pass in one
 call of the operation. A flag of the program for the route, a time to first token of record, the performance mode on
 the route, and any time of the operation in a pass: the row was run for what it computes. A pass in a recorded
 sequence. The route with draft tokens.
