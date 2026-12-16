@@ -18,6 +18,7 @@ from ..d256_f16_contract import LOOKAHEAD, D256Geometry
 
 NAME = "sdpa_fwd_sm100_bi_lookahead"
 QUERY_TILE = 128
+GRID_YZ_MAX = 65535
 
 
 def split_domain(facts) -> bool:
@@ -73,6 +74,14 @@ def mismatch(facts, knobs):
                 return "KV_CHUNK_SPLIT needs at least two absolute 512-key chunks"
             if knobs.kv_chunk_split == 2 and not walk_domain(facts, knobs.pack_gqa):
                 return "KV_CHUNK_SPLIT=2 walks consecutive chunks per CTA pair where the one-chunk split overfills a wave of pairs, on a known SM count"
+            from cudnn.frost.tile_dsl.constants import SCHED_NATURAL
+
+            # SCHED_POLICY=NATURAL launches batch x split CTAs on gridDim.z (the LPT policies a flat grid). The generic
+            # launch-grid check reads knobs.split_kv, which lower() fills in only later.
+            walk = walk_chunks(facts, knobs.pack_gqa) if knobs.kv_chunk_split == 2 else 1
+            grid_z = facts.b * -(-chunk_count(facts) // walk)
+            if knobs.sched_policy in (None, SCHED_NATURAL) and grid_z > GRID_YZ_MAX:
+                return f"KV_CHUNK_SPLIT under SCHED_POLICY=NATURAL launches batch x splits={grid_z} on gridDim.z, past the CUDA limit of {GRID_YZ_MAX}"
             if not split_domain(facts):
                 return "KV_CHUNK_SPLIT serves dense or padded queries"
             if knobs.split_kv not in (None, chunk_count(facts)):
