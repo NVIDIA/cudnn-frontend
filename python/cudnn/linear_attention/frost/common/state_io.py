@@ -34,7 +34,8 @@ STATE_XFER_COLS = {4: 16, 2: 16, 1: 32}  # columns of one row per exchange, by e
 
 
 @cute.jit
-def tmem_row_matches(expected, state_address, width: cutlass.Constexpr[int], wait_for_load: cutlass.Constexpr[bool] = False):
+def tmem_row_matches(expected, state_address, width: cutlass.Constexpr[int], wait_for_load: cutlass.Constexpr[bool] = False,
+                     piece_stride: cutlass.Constexpr[int] = 1):
     """Check all FP32 words of the warp's disjoint tensor-memory rows."""
     mismatch = cutlass.Int32(0)
     for start in cutlass.range_constexpr(0, width, 32):
@@ -42,7 +43,7 @@ def tmem_row_matches(expected, state_address, width: cutlass.Constexpr[int], wai
         if cutlass.const_expr(wait_for_load):
             nvvm.tcgen05_wait("load")
         for group in cutlass.range_constexpr(8):
-            words = ld_global_v4(expected + (start + group * 4) * 4, cutlass.Int32)
+            words = ld_global_v4(expected + (start + group * 4) * 4 * piece_stride, cutlass.Int32)
             for col in cutlass.range_constexpr(4):
                 mismatch = mismatch | (state[group * 4 + col].bitcast(cutlass.Int32) ^ words[col])
     return nvvm.vote_sync(0xFFFFFFFF, mismatch == 0, "all")

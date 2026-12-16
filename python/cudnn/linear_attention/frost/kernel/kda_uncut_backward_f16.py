@@ -1459,6 +1459,8 @@ SUMMARY_TAIL_BUFFERS = (
 )
 
 uncut_summary_backward_cache = {}
+SUMMARY_BWD_PROLOGUE_ONLY = 1
+SUMMARY_BWD_RECURRENCE_ONLY = 2
 
 
 @cute.jit
@@ -1493,6 +1495,8 @@ def uncut_summary_backward_host(
     transition_words: Optional[cute.Tensor],
     stream: cuda.CUstream,
     item_limit_word: Optional[cute.Tensor] = None,
+    proof_phase: cutlass.Int32 = cutlass.Int32(0),
+    proof_offsets: Optional[cute.Tensor] = None,
     tail_unit_chunks: cutlass.Constexpr[int] = 0,
     tail_chain_rows: cutlass.Constexpr[int] = 0,
     tail_transition_cfg: cutlass.Constexpr = None,
@@ -1522,42 +1526,63 @@ def uncut_summary_backward_host(
     """One compiled launch of the backward summary node without a chain of its own."""
     gate_sms = num_sms if cutlass.const_expr(item_limit_word is not None) else 0
     heads_out = cutlass.Int32(gate.shape[1])
-    kda_bprop_summary_f16.prologue(
-        io_dtype,
-        b_t,
-        True,
-        q,
-        k,
-        gate,
-        do,
-        cu_seqlens,
-        work_count,
-        work_items,
-        scheduler_all,
-        workspace,
-        stream,
-        item_limit_word,
-        gate_sms,
-    )
-    kda_bprop_summary_f16.host(
-        bprop_summary_cfg,
-        heads_out // cutlass.Int32(q.shape[1]),
-        heads_out // cutlass.Int32(k.shape[1]),
-        a_log,
-        dt_bias,
-        beta,
-        cu_seqlens,
-        dstate0,
-        dstate_in,
-        None,
-        work_items,
-        work_count,
-        scheduler,
-        workspace,
-        dstate_scratch,
-        scale,
-        stream,
-    )
+    run_prologue = cutlass.Boolean(True)
+    run_recurrence = cutlass.Boolean(True)
+    if cutlass.const_expr(bprop_summary_cfg.proof_one_wave):
+        run_prologue = proof_phase != cutlass.Int32(SUMMARY_BWD_RECURRENCE_ONLY)
+        run_recurrence = proof_phase != cutlass.Int32(SUMMARY_BWD_PROLOGUE_ONLY)
+    if run_prologue:
+        proof_state = None
+        if cutlass.const_expr(bprop_summary_cfg.proof_chunk):
+            proof_state = dstate_scratch
+        if cutlass.const_expr(bprop_summary_cfg.joined_proof_chunks):
+            proof_state = dstate0
+        kda_bprop_summary_f16.prologue(
+            io_dtype,
+            b_t,
+            True,
+            q,
+            k,
+            gate,
+            do,
+            cu_seqlens,
+            work_count,
+            work_items,
+            scheduler_all,
+            workspace,
+            stream,
+            item_limit_word,
+            gate_sms,
+            num_ctas=num_sms if cutlass.const_expr(bprop_summary_cfg.proof_one_wave) else 0,
+            skip_empty_prefix=bprop_summary_cfg.skip_empty_prefix,
+            proof_state=proof_state,
+            proof_signal_slot=bprop_summary_cfg.proof_signal_slot,
+            end_pad=bprop_summary_cfg.joined_proof_chunks * b_t,
+            screen_proof_gates=bprop_summary_cfg.screen_proof_gates,
+            finite_scan_blocks=bprop_summary_cfg.finite_scan_blocks,
+            proof_offsets=proof_offsets,
+            proof_context=bprop_summary_cfg.proof_context_chunks * b_t,
+        )
+    if run_recurrence:
+        kda_bprop_summary_f16.host(
+            bprop_summary_cfg,
+            heads_out // cutlass.Int32(q.shape[1]),
+            heads_out // cutlass.Int32(k.shape[1]),
+            a_log,
+            dt_bias,
+            beta,
+            cu_seqlens,
+            dstate0,
+            dstate_in,
+            None,
+            work_items,
+            work_count,
+            scheduler,
+            workspace,
+            dstate_scratch,
+            scale,
+            stream,
+        )
     if cutlass.const_expr(transition_m is not None):
         kda_recompute_f16.prologue(
             io_dtype,
@@ -1717,10 +1742,97 @@ def build_uncut_summary_backward(
     tail_scalars=(),
     tail_buffers=(),
     compile_host=None,
+    publish_reverse_certificate=False,
+    skip_empty_prefix=False,
+    split_dstate_input=False,
+    beta_loader=False,
+    carry_transfer_width=64,
+    prefetch_decay=False,
+    late_stage_credit=False,
+    proof_chunk=0,
+    proof_signal_slot=0,
+    proof_one_wave=False,
+    publish_resident_certificate=False,
+    proposal_chunks=0,
+    retain_resident_inputs=False,
+    contiguous_du=False,
+    contiguous_dy=False,
+    carry_read_ahead=False,
+    joined_proof_chunks=0,
+    q_state_before_a=False,
+    proof_offsets=None,
+    proof_context_chunks=0,
+    screen_proof_gates=False,
+    finite_scan_blocks=0,
 ):
     """Compile (cached per static config) the uncut backward summary launch over the buffers of one plan."""
     DK, DV = q.shape[2], do.shape[2]
     HO = gate.shape[1]
+    if publish_reverse_certificate and (
+        tail is not None
+        or transition_m is not None
+        or transition is not None
+        or dstate_in is None
+        or tuple(dstate0.shape) != tuple(dstate_in.shape)
+        or dstate0.shape[0] < 2
+        or DK != 128
+        or DV != 128
+        or get_dtype(dstate0.dtype) != cutlass.Float32
+        or get_dtype(dstate_in.dtype) != cutlass.Float32
+        or tuple(dstate_in.stride()[-2:]) != (DK, 1)
+    ):
+        raise ValueError("Reverse certificate requires matched FP32 piece states and a contiguous seed for every 128-wide piece")
+    if skip_empty_prefix and (dstate_in is None or cu_seqlens.shape[0] != 2 or tail is not None or transition_m is not None or transition is not None):
+        raise ValueError("Skipping an empty ordered prefix requires one internal seeded continuation without a transition")
+    proof_one_wave = proof_one_wave or bool(proof_chunk) or publish_resident_certificate
+    if proposal_chunks and (
+        proposal_chunks < 1 or not proof_one_wave or dstate_in is not None or proof_chunk or publish_reverse_certificate
+    ):
+        raise ValueError("Shortened guesses belong to the seedless proposal sweep")
+    if proof_one_wave and (
+        tail is not None or transition_m is not None or transition is not None
+        or item_limit_word is not None or work_items.shape[0] > num_sm or work_items.shape[0] != (cu_seqlens.shape[0] - 1) * HO
+    ):
+        raise ValueError("The reverse proof requires an ordinary work table that fits in one wave")
+    if proof_chunk and (
+        proof_chunk < 2 or proof_chunk % 2 != 0 or proof_chunk >= q.shape[0] // b_t or publish_reverse_certificate
+        or dstate_in is not None or cu_seqlens.shape[0] != 2 or DK != 128 or DV != 128
+        or tuple(dstate_scratch.shape[1:]) != (HO, DV, DK) or not 1 <= proof_signal_slot < dstate_scratch.shape[0]
+        or tuple(dstate0.stride()[-2:]) != (DK, 1) or get_dtype(dstate0.dtype) != cutlass.Float32
+    ):
+        raise ValueError("Reverse proof retirement needs a single seedless 128-wide state and a matching proof workspace")
+    if publish_resident_certificate and (
+        not publish_reverse_certificate or not 2 <= dstate0.shape[0] <= 9
+        or cu_seqlens.shape[0] != dstate0.shape[0] + 1
+        or proof_signal_slot != dstate0.shape[0] or tuple(dstate_scratch.shape) != (proof_signal_slot + 1, HO, DV, DK)
+    ):
+        raise ValueError("The verifier needs a complete proof workspace with one additional verdict slot")
+    if (proof_chunk or publish_resident_certificate) and (
+        tuple(dstate_scratch.stride()[-2:]) != (DK, 1) or get_dtype(dstate_scratch.dtype) != cutlass.Float32
+    ):
+        raise ValueError("Reverse proof uses contiguous FP32 state rows")
+    if joined_proof_chunks and (
+        joined_proof_chunks < 1 or not proof_one_wave or proof_chunk or proposal_chunks or publish_reverse_certificate
+        or dstate_in is not None or DK != 128 or DV != 128
+        or not 2 <= proof_signal_slot <= 8 or proof_signal_slot != cu_seqlens.shape[0] - 1
+        or tuple(dstate0.shape) != (proof_signal_slot + 1, HO, DV, DK)
+        or tuple(dstate_scratch.shape) != (proof_signal_slot, HO, DV, DK)
+        or any(tuple(view.stride()[-2:]) != (DK, 1) or get_dtype(view.dtype) != cutlass.Float32 for view in (dstate0, dstate_scratch))
+    ):
+        raise ValueError("The joined proof needs a seedless one-wave table, FP32 snapshots and an extra verdict slot")
+    if screen_proof_gates and (not joined_proof_chunks or not safe_gate or not log_gate):
+        raise ValueError("Gate screening applies to the joined proof's bounded log gates")
+    if finite_scan_blocks and (
+        not joined_proof_chunks or finite_scan_blocks not in (32, 64, 96, 128) or dtype_name(do.dtype) != "bfloat16"
+        or tuple(do.stride()) != (HO * DV, DV, 1)
+    ):
+        raise ValueError("The finite scan uses the joined proof's contiguous BF16 dO image")
+    if proof_offsets is not None and (
+        not proof_chunk or not 0 < proof_context_chunks < q.shape[0] // (2 * b_t)
+        or q.shape[0] % b_t or tuple(proof_offsets.shape) != (proof_signal_slot + 1,)
+        or dtype_name(proof_offsets.dtype) != dtype_name(cu_seqlens.dtype)
+    ):
+        raise ValueError("The resident reverse proof needs a matching internal offset table and context length")
     if not safe_gate:
         a_log = None
         dt_bias = None
@@ -1750,6 +1862,28 @@ def build_uncut_summary_backward(
         bool(allow_neg_eigval),
         item_limit_word is not None,
         (int(tail.unit_chunks), int(tail_chain_rows)) if tail is not None else None,
+        bool(publish_reverse_certificate),
+        bool(skip_empty_prefix),
+        bool(split_dstate_input),
+        bool(beta_loader),
+        int(carry_transfer_width) if split_dstate_input or carry_read_ahead else 32,
+        bool(prefetch_decay),
+        bool(late_stage_credit),
+        int(proof_chunk),
+        int(proof_signal_slot),
+        bool(proof_one_wave),
+        bool(publish_resident_certificate),
+        int(proposal_chunks),
+        bool(retain_resident_inputs),
+        bool(contiguous_du),
+        bool(contiguous_dy),
+        bool(carry_read_ahead),
+        int(joined_proof_chunks),
+        bool(q_state_before_a),
+        proof_offsets is not None,
+        int(proof_context_chunks),
+        bool(screen_proof_gates),
+        int(finite_scan_blocks),
     )
     key = (*disk_key, int(device))
     if compile_host is not None or key not in uncut_summary_backward_cache:
@@ -1766,6 +1900,39 @@ def build_uncut_summary_backward(
         bprop_summary_cfg = kda_bprop_summary_f16.build_cfg(
             io_dtype, gate_dtype, use_dstate_in=dstate_in is not None, dstate_table=dstate_in is not None, d_v=DV, **flags
         )
+        bprop_summary_cfg.publish_reverse_certificate = publish_reverse_certificate
+        bprop_summary_cfg.skip_empty_prefix = skip_empty_prefix
+        if proof_one_wave and bprop_summary_cfg.steep_mode != kda_bprop_summary_f16.STEEP_OFF:
+            raise ValueError("The reverse proof uses a fixed work table with no steep-gate relaunch")
+        bprop_summary_cfg.proof_chunk = proof_chunk
+        bprop_summary_cfg.proof_signal_slot = proof_signal_slot
+        bprop_summary_cfg.proof_one_wave = proof_one_wave
+        bprop_summary_cfg.publish_resident_certificate = publish_resident_certificate
+        bprop_summary_cfg.proposal_chunks = proposal_chunks
+        bprop_summary_cfg.retain_resident_inputs = retain_resident_inputs
+        if (contiguous_du or contiguous_dy) and (DV != 128 or bprop_summary_cfg.steep_mode != kda_bprop_summary_f16.STEEP_OFF):
+            raise ValueError("Contiguous dU transfer requires the ordinary 128-value state layout")
+        bprop_summary_cfg.contiguous_du = contiguous_du
+        bprop_summary_cfg.contiguous_dy = contiguous_dy
+        if carry_read_ahead and bprop_summary_cfg.steep_mode != kda_bprop_summary_f16.STEEP_OFF:
+            raise ValueError("KDA carry read-ahead requires ordinary gate arithmetic")
+        bprop_summary_cfg.carry_read_ahead = carry_read_ahead
+        bprop_summary_cfg.joined_proof_chunks = joined_proof_chunks
+        bprop_summary_cfg.q_state_before_a = q_state_before_a
+        bprop_summary_cfg.proof_context_chunks = proof_context_chunks
+        bprop_summary_cfg.screen_proof_gates = screen_proof_gates
+        bprop_summary_cfg.finite_scan_blocks = finite_scan_blocks
+        if split_dstate_input and (DK != 128 or DV != 128 or bprop_summary_cfg.steep_mode != kda_bprop_summary_f16.STEEP_OFF):
+            raise ValueError("The split reverse carry requires a 128-wide ordinary state")
+        if (split_dstate_input or carry_read_ahead) and carry_transfer_width not in (32, 64):
+            raise ValueError("The split reverse carry requires a 32- or 64-column tensor-memory transfer")
+        bprop_summary_cfg.split_dstate_input = split_dstate_input
+        bprop_summary_cfg.carry_transfer_width = int(carry_transfer_width) if split_dstate_input or carry_read_ahead else 32
+        bprop_summary_cfg.beta_loader = beta_loader
+        bprop_summary_cfg.prefetch_decay = prefetch_decay
+        if late_stage_credit and bprop_summary_cfg.steep_mode != kda_bprop_summary_f16.STEEP_OFF:
+            raise ValueError("Moving the decay-stage write credit requires ordinary gate operands")
+        bprop_summary_cfg.late_stage_credit = late_stage_credit
         transition_cfg = kda_recompute_f16.build_cfg(
             io_dtype,
             cutlass.Float32,
@@ -1854,9 +2021,11 @@ def build_uncut_summary_backward(
             *transition_placeholders,
             cuda.CUstream(int(stream)),
             from_dlpack(item_limit_word, assumed_align=16).mark_layout_dynamic() if item_limit_word is not None else None,
+            cutlass.Int32(0),
+            from_dlpack(proof_offsets, assumed_align=4).mark_layout_dynamic() if proof_offsets is not None else None,
             *tail_constexprs,
             *tail_placeholders,
-            cache_key=repr((__name__, "summary", disk_key)),
+            cache_key=repr((__name__, "summary_proof_phases", disk_key)),
             symbol="frost_la_kda_uncut_summary_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
@@ -1894,6 +2063,8 @@ def run_uncut_summary_backward(
     item_limit_word=None,
     tail_scalars=(),
     tail_buffers=(),
+    proof_phase=0,
+    proof_offsets=None,
 ) -> None:
     """Replay the uncut backward summary: one crossing into the DSL."""
     cpp_launcher.launch(
@@ -1922,9 +2093,18 @@ def run_uncut_summary_backward(
         transition_words,
         cuda.CUstream(int(stream)),
         item_limit_word,
+        proof_phase,
+        proof_offsets,
         *tail_scalars,
         *tail_buffers,
     )
+
+
+def prepare_dense_uncut_summary_backward(scratch, buffers, reference, *, stream, **compile_args):
+    """Prepare the captured dense KDA reverse summary for an implicit token extent."""
+    from .kda_certified_reverse_f16 import PreparedCertifiedReverse
+
+    return PreparedCertifiedReverse.prepare(scratch, buffers, reference, stream=stream, **compile_args)
 
 
 frost_kda_regenerate_prologue.set_name_prefix("cudnn", remove_cutlass_symbol=False)

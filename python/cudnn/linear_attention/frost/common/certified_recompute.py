@@ -62,16 +62,16 @@ class PreparedRecurrenceCapture:
         self.launch(self.reference, **buffers, stream=stream)
 
     def _capture(self, scratch, buffers, stream):
-        propose, verify, resident = self.scratch_layout.stages(scratch, self.device, buffers)
-        bound = partial(self.launch, self.stages[2], **resident)
+        *proof_stages, resident = self.scratch_layout.stages(scratch, self.device, buffers)
+        bound = partial(self.launch, self.stages[-1], **resident)
         stream = cuda.CUstream(stream)
         bound(stream=stream, proof_phase=self.prologue_phase)
         _checked_cuda(cuda.cuEventRecord, self.fork, stream)
         _checked_cuda(cuda.cuStreamWaitEvent, self.side, self.fork, 0)
         resident_stream, proof_stream = (self.side, stream) if self.resident_on_side else (stream, self.side)
         bound(stream=resident_stream, proof_phase=self.recurrence_phase)
-        self.launch(self.stages[0], **propose, stream=proof_stream)
-        self.launch(self.stages[1], **verify, stream=proof_stream)
+        for compiled, arguments in zip(self.stages[:-1], proof_stages, strict=True):
+            self.launch(compiled, **arguments, stream=proof_stream)
         _checked_cuda(cuda.cuEventRecord, self.join, self.side)
         _checked_cuda(cuda.cuStreamWaitEvent, stream, self.join, 0)
 

@@ -20,6 +20,70 @@ class TestKDA(LinearAttentionDeterminism):
     variant = "kda"
 
     @pytest.mark.L0
+    @pytest.mark.parametrize("offset_dtype", (torch.int32, torch.int64), ids=("int32-offsets", "int64-offsets"))
+    def test_dense_reverse_summary_replays_live_bounds(self, offset_dtype):
+        from cudnn.frost.device import current_device, multiprocessor_count
+        from cudnn.linear_attention.frost.common.host import tensormap_workspace_bytes
+        from cudnn.linear_attention.frost.common.split_k import WORK_ITEM_FIELDS
+        from cudnn.linear_attention.frost.kernel import kda_bprop_summary_f16, kda_uncut_backward_f16 as summary
+        from cudnn.linear_attention.frost.kernel.kda_certified_reverse_f16 import CertifiedReverseWorkspace
+
+        device = current_device()
+        sms = multiprocessor_count(device)
+        if torch.cuda.get_device_capability(device) != (10, 0) or sms < 144:
+            pytest.skip("the certified KDA reverse summary requires a 144-item wave on SM100")
+
+        tokens, heads, width = 4096, 24, 128
+        opts = {"device": torch.device("cuda", device)}
+        rng = torch.Generator(device=opts["device"]).manual_seed(2946)
+        q, k, do, gate = [torch.randn((tokens, heads, width), dtype=torch.bfloat16, generator=rng, **opts) for _ in range(4)]
+        beta = torch.randn((tokens, heads), dtype=torch.bfloat16, generator=rng, **opts)
+        offsets = torch.tensor((0, tokens), dtype=offset_dtype, **opts)
+        state_shape = (1, heads, width, width)
+        expected, actual = [torch.empty(state_shape, dtype=torch.float32, **opts) for _ in range(2)]
+        scheduler = torch.empty(2, dtype=torch.int32, **opts)
+        buffers = dict(
+            q=q, k=k, do=do, gate=gate, beta=beta, cu_seqlens=offsets, dstate0=expected, dstate_in=None, a_log=None, dt_bias=None,
+            work_items=torch.empty((heads, WORK_ITEM_FIELDS), dtype=torch.int32, **opts),
+            work_count=torch.empty(1, dtype=torch.int32, **opts), scheduler=scheduler, scheduler_all=scheduler,
+            workspace=torch.empty(tensormap_workspace_bytes(kda_bprop_summary_f16, 1) // 8, dtype=torch.int64, **opts),
+            dstate_scratch=torch.empty(state_shape, dtype=torch.float32, **opts),
+            transition=None, transition_m=None, transition_words=None, scheduler_transition=None,
+        )
+        scratch = torch.empty(CertifiedReverseWorkspace(summary.dtype_name(offset_dtype)).size, dtype=torch.uint8, **opts)
+        stream = torch.cuda.Stream(device=device)
+        stream.wait_stream(torch.cuda.current_stream(device))
+        options = dict(
+            scale=width**-0.5, device=device, num_sm=sms, b_t=16, log_gate=True, safe_gate=True, gate_lower_bound=-5.0,
+            use_qk_l2norm=True, use_beta_sigmoid=True, allow_neg_eigval=False, transition_rows=1, stream=stream.cuda_stream,
+        )
+        with torch.cuda.stream(stream):
+            reference = summary.build_uncut_summary_backward(**buffers, **options)
+            candidate = dict(buffers, dstate0=actual)
+            prepared = summary.prepare_dense_uncut_summary_backward(scratch, candidate, reference, **options)
+            assert prepared is not None
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                prepared.run(scratch, candidate, stream=stream.cuda_stream)
+            try:
+                for raw_gate, begin, last, outlier in (
+                    (1.0, 0, tokens, 0.125), (-12.0, 0, tokens, 0.125), (1.0, 17, tokens - 1, 0.125),
+                    (1.0, 0, tokens, float("inf")), (1.0, 0, tokens, float("nan")), (1.0, 0, tokens, 0.125),
+                ):
+                    gate.fill_(raw_gate)
+                    offsets[0], offsets[1] = begin, last
+                    do[1979, 7, 63] = outlier
+                    summary.run_uncut_summary_backward(reference, **buffers, stream=stream.cuda_stream, scale=options["scale"])
+                    for _ in range(2):
+                        scratch.fill_(0x5A)
+                        actual.fill_(2.0)
+                        graph.replay()
+                        assert_bitwise({"state": actual}, {"state": expected}, f"KDA reverse summary with gate {raw_gate} and offsets {begin, last}")
+            finally:
+                stream.synchronize()
+                graph.reset()
+
+    @pytest.mark.L0
     def test_dense_recompute_with_rebound_values(self):
         from cudnn.frost.device import current_device, multiprocessor_count
         from cudnn.linear_attention.frost.common.host import tensormap_workspace_bytes

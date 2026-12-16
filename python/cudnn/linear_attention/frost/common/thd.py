@@ -57,6 +57,7 @@ def emit_seq_descs(
     seq_plan=None,
     plan_field: cutlass.Constexpr[int] = 0,
     plan_box: cutlass.Constexpr[int] = 0,
+    end_pad: cutlass.Constexpr[int] = 0,
 ) -> None:
     """Per-BATCH TMA-descriptor array for a VARLEN (THD) tensor whose base
     descriptor carries the head axis as a real dimension (``(d, head,
@@ -76,7 +77,8 @@ def emit_seq_descs(
     with GLOBAL_DIM capped to ``seq_plan[b, SEQ_PLAN_QO_TOKENS]`` and the box of
     ``plan_box`` tokens shortened by ``seq_plan[b, SEQ_PLAN_SKIP]``: the box then
     holds the block's tokens from that one on, which the kernel loads and stores
-    behind the skipped rows of its tile."""
+    behind the skipped rows of its tile. ``end_pad`` includes verified right
+    context in the sequence extent when the consumer's work table covers it."""
     desc_base = desc_words.iterator.raw_ptr()
     src_words = Pointer(base_desc.get_ptr(), dtype=cutlass.Int64)
     cu = cutlass.make_array_view(cu_seqlens)
@@ -87,6 +89,8 @@ def emit_seq_descs(
     for b in cutlass.range(first, n_batch, lanes, unroll=1):
         cu_b = cutlass.Int32(cu[b])
         s_b = cutlass.Int32(cu[b + cutlass.Int32(1)]) - cu_b
+        if cutlass.const_expr(end_pad):
+            s_b += cutlass.Int32(end_pad)
         if cutlass.const_expr(expand_num > 1):
             cu_b = cu_b * cutlass.Int32(expand_num)
             s_b = s_b * cutlass.Int32(expand_num)
