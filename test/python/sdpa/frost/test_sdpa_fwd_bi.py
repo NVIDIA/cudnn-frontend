@@ -781,6 +781,42 @@ def test_decode_bits_do_not_depend_on_the_table_capacity():
     assert split_seen or not HAS_SPLIT
 
 
+@pytest.mark.L1
+@pytest.mark.parametrize("chunks", [34, 64, 100, 129])
+@pytest.mark.parametrize("d", [64, 128])
+def test_long_kv_decode_fixup_every_plan(d, chunks):
+    """The ordered fixup over more than 32 chunks, with a short request's dead trailing slots in the same batch: every plan
+    keeps the fused rows, within the usual tolerance of FP64. A batch padded with short requests until its fixup grid spans
+    several waves (the block fold, where the narrow batch runs the warp fold) stores the same rows in every split plan."""
+    if not HAS_SPLIT:
+        pytest.skip("no split placement on this arch")
+    dtype = torch.bfloat16
+    lengths = (chunks * 512 - 5, (chunks // 2) * 512 + 1, 517)
+    reqs = _problem(dtype, d, lengths=lengths)
+    decode = [(r, n - 1, n) for r, n in enumerate(lengths)]
+    base = _dense(reqs, decode, d, dtype, page=64)
+    reference = base.launch()
+    g = H_Q // H_KV
+    for r, p, _ in decode:
+        q, k, v = reqs[r]
+        s = torch.einsum("hd,khd->hk", q[p].double(), k.double().repeat_interleave(g, 1)) / math.sqrt(_dims(d)[0])
+        o = torch.einsum("hk,khd->hd", torch.softmax(s, -1), v.double().repeat_interleave(g, 1))
+        assert (reference[(r, p)][0].double() - o).abs().max().item() < 2e-2, (r, p)
+    widest = 0
+    for plan in base.plans:
+        widest = max(widest, base.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.SPLIT_KV, 1))
+        _assert_rows_equal(reference, base.launch(plan), f"plan {base.g.get_plan_name_at_index(plan)}")
+    assert widest >= chunks, widest
+    extra = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count // H_Q + 1
+    wide_reqs = reqs + _problem(dtype, d, lengths=(517,) * extra, seed=99)
+    wide = _dense(wide_reqs, [(r, q.shape[0] - 1, q.shape[0]) for r, (q, _, _) in enumerate(wide_reqs)], d, dtype, page=64)
+    splits = [plan for plan in wide.plans if wide.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.SPLIT_KV, 1) >= chunks]
+    assert splits, [wide.g.get_plan_name_at_index(plan) for plan in wide.plans]
+    for plan in splits:
+        rows = {key: row for key, row in wide.launch(plan).items() if key in reference}
+        _assert_rows_equal(reference, rows, f"wide batch, plan {wide.g.get_plan_name_at_index(plan)}")
+
+
 @pytest.mark.L0
 @pytest.mark.parametrize("page", [1, 2, 4])
 @pytest.mark.parametrize("d", [64, 128, 256, 512])

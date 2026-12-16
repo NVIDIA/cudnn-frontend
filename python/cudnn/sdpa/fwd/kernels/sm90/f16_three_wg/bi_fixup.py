@@ -27,10 +27,8 @@ from typing import Optional, Tuple
 import cuda.bindings.driver as _cuda_driver
 import cutlass
 import cutlass.cute as cute
-from cutlass.cute.arch.nvvm_wrappers import inline_ptx
 from cutlass.experimental import primitives as nvvm
 
-from cudnn._device import device_info
 from cudnn.frost.compiled_cache import compile_cached as _compile_cached, template_key as _template_key
 from cudnn.frost.device import current_device, multiprocessor_count
 from cudnn.frost.tile_dsl import fp_rn
@@ -43,67 +41,123 @@ from cudnn.sdpa.fwd.kernels.sm90 import bi_class
 FROST_SOURCE_DIGEST = hashlib.sha256(Path(__file__).read_bytes() + Path(bi_class.__file__).read_bytes()).hexdigest()[:16]
 
 THREADS = 128
-# The ascending fold's shared-memory stage: one segment's O partials (THREADS // cols slots x THREADS * cols columns, FP32).
-STAGE_ELEMS = THREADS * THREADS
 # Partial slots loaded together before they are folded in order (the SM100 class's ascending form loads more).
 GROUP = 8
 # The unstaged ascending fold's O prefetch depth (its factors come from a parallel pass, see _fold_ascending).
 GROUP_ASCENDING = 32
+# The split count up to which the segmented warp fold beats the block fold on a one-wave grid.
+WARP_SEGMENT_SPLITS = 4096
 _ELEM = {"f16": cutlass.Float16, "bf16": cutlass.BFloat16}
 
 
 @cute.jit
-def _fold_ascending_warp(o_partial, ml_partial, acc, n_splits, cols: cutlass.Constexpr[int], token, head, batch, tid, d_v, b_count, planes):
-    """:func:`_fold_ascending` for ``n_splits <= 32``: each warp scans the slots in its lanes and passes the factors by
-    shuffle, with no block barrier or shared memory. The operations are the segment's, so the bits are the same."""
+def _load_warp_segment(o_slots, ml_slots, dst, base, n_splits, cols: cutlass.Constexpr[int], lane, tid, d_v):
+    """This thread's O columns of slots ``[base, base + 32)`` below ``n_splits``."""
+    rem = n_splits - base
+    seg = cute.make_tensor(o_slots.iterator + cute.crd2idx((base, tid), o_slots.layout), o_slots.layout)
+    for kk in cutlass.range_constexpr(32):
+        if kk < rem:
+            for i in cutlass.range_constexpr(cols):
+                if tid + i * THREADS < d_v:
+                    dst[kk * cols + i] = seg[kk, i * THREADS]
+
+
+@cute.jit
+def _fold_ascending_warp(
+    o_partial,
+    ml_partial,
+    acc,
+    n_splits,
+    cols: cutlass.Constexpr[int],
+    token,
+    head,
+    batch,
+    tid,
+    d_v,
+    b_count,
+    planes,
+    one_segment: cutlass.Constexpr[bool] = False,
+):
+    """:func:`_fold_ascending` in segments of 32 slots, one per lane: each warp scans the segment and passes the factors by
+    shuffle, with no block barrier or shared memory. The operations are the segment fold's, so the bits are the same.
+
+    A segment's O partials load with its ``(ms, L)``, not after them: every slot below ``n_splits`` lies inside the slab,
+    and the chain reads O only through the segment's last live slot. The shuffles all issue before the chain, so the
+    chain is the two rounded operations per slot and column."""
     neg_inf, zero = cutlass.Float32(-cutlass.Float32.inf), cutlass.Float32(0.0)
     lane = tid % 32
+    o_slots = cute.make_tensor(
+        o_partial.iterator + cute.crd2idx((batch, token, head, 0), o_partial.layout),
+        cute.make_layout((n_splits, d_v), stride=(cutlass.Int64(b_count) * o_partial.stride[0], 1)),
+    )
+    ml_slots = cute.make_tensor(
+        ml_partial.iterator + cute.crd2idx((batch, head, token), ml_partial.layout),
+        cute.make_layout((2, n_splits), stride=(cutlass.Int64(planes) * ml_partial.stride[0], cutlass.Int64(b_count) * ml_partial.stride[0])),
+    )
     loaded_o = cutlass.Array(cutlass.Float32, 32 * cols, alignment=4)
-    m_k, l_k = neg_inf, zero
+    next_o = cutlass.Array(cutlass.Float32, 32 * cols, alignment=4)
+    f1 = cutlass.Array(cutlass.Float32, 32, alignment=4)
+    f2 = cutlass.Array(cutlass.Float32, 32, alignment=4)
+    lk = cutlass.Array(cutlass.Float32, 32, alignment=4)
+    # Each warp's (a1, a2, l) per slot: one store per lane, then a broadcast read per slot in place of three shuffles.
+    s_f = cutlass.Array(cutlass.Float32, THREADS * 4, alignment=16, space=cutlass.AddressSpace.smem)
+    row = (tid // 32) * 128
+    big_m, big_l = neg_inf, zero
+    next_m, next_l = neg_inf, zero
+    _load_warp_segment(o_slots, ml_slots, next_o, cutlass.Int32(0), n_splits, cols, lane, tid, d_v)
     if lane < n_splits:
-        plane = batch + lane * b_count
-        m_k, l_k = ml_partial[plane, head, token], ml_partial[plane + planes, head, token]
-    # As in _fold_ascending, O folds only through the last live slot (L > 0); a later slot's O may never have been stored.
-    count = cutlass.Int32(0)
-    if l_k != zero:
-        count = lane + 1
-    for off in cutlass.range_constexpr(5):
-        count = cute.math.max(
-            count, cutlass.Int32(nvvm.shfl_sync(thread_mask=0xFFFFFFFF, val=count, offset=16 >> off, mask_and_clamp=0x1F, kind=nvvm.Shfl.BFLY))
-        )
-    for kk in cutlass.range_constexpr(32):
-        if kk < count:
-            plane = batch + kk * b_count
+        next_m, next_l = ml_slots[0, lane], ml_slots[1, lane]
+    # One segment (n_splits <= 32) compiles without the next segment's loads and the copies they need.
+    n_seg = 1 if cutlass.const_expr(one_segment) else (n_splits + 31) // 32
+    for seg in cutlass.range(n_seg, unroll=1):
+        base = seg * 32
+        m_k, l_k = next_m, next_l
+        for j in cutlass.range_constexpr(32 * cols):
+            loaded_o[j] = next_o[j]
+        if cutlass.const_expr(not one_segment):
+            # The next segment's partials load under this segment's scan and chain.
+            next_m, next_l = neg_inf, zero
+            if base + 32 + lane < n_splits:
+                next_m, next_l = ml_slots[0, base + 32 + lane], ml_slots[1, base + 32 + lane]
+            _load_warp_segment(o_slots, ml_slots, next_o, base + 32, n_splits, cols, lane, tid, d_v)
+        # The segment folds only through its last live slot (L > 0); a later slot's O may never have been stored.
+        count = cutlass.Int32(0)
+        if l_k != zero:
+            count = lane + 1
+        for off in cutlass.range_constexpr(5):
+            count = cute.math.max(
+                count, cutlass.Int32(nvvm.shfl_sync(thread_mask=0xFFFFFFFF, val=count, offset=16 >> off, mask_and_clamp=0x1F, kind=nvvm.Shfl.BFLY))
+            )
+        # Inclusive prefix max over the segment, then the carried max.
+        x = m_k
+        for off in cutlass.range_constexpr(5):
+            y = cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, x, 1 << off, 0, kind=nvvm.Shfl.UP))
+            if lane >= (1 << off):
+                x = cute.arch.fmax(x, y)
+        top = cute.arch.fmax(big_m, x)
+        prev = cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, top, 1, 0, kind=nvvm.Shfl.UP))
+        if lane == 0:
+            prev = big_m
+        a1, a2 = zero, zero
+        if prev != neg_inf:
+            a1 = fp_rn.ex2(fp_rn.add(prev, -top))
+        if m_k != neg_inf:
+            a2 = fp_rn.ex2(fp_rn.add(m_k, -top))
+        cute.arch.sync_warp()
+        s_f[row + lane * 4], s_f[row + lane * 4 + 1], s_f[row + lane * 4 + 2] = a1, a2, l_k
+        cute.arch.sync_warp()
+        for kk in cutlass.range_constexpr(32):
+            f1[kk], f2[kk], lk[kk] = s_f[row + kk * 4], s_f[row + kk * 4 + 1], s_f[row + kk * 4 + 2]
+        last_top = cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, top, count - 1, 0x1F, kind=nvvm.Shfl.IDX))
+        # A slot past the last live one has a1 = 1 (0 before any live slot) and a2 = l = 0: it merges as an identity that can
+        # only flip a zero's sign, which the final "+ 0" erases. Its O may never have been stored, so it enters as 0.
+        for kk in cutlass.range_constexpr(32):
+            big_l = fp_rn.fma(lk[kk], f2[kk], fp_rn.mul(big_l, f1[kk]))
             for i in cutlass.range_constexpr(cols):
-                d = tid + i * THREADS
-                if d < d_v:
-                    loaded_o[kk * cols + i] = o_partial[plane, token, head, d]
-    top = m_k
-    for off in cutlass.range_constexpr(5):
-        y = cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, top, 1 << off, 0, kind=nvvm.Shfl.UP))
-        if lane >= (1 << off):
-            top = cute.arch.fmax(top, y)
-    prev = cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, top, 1, 0, kind=nvvm.Shfl.UP))
-    if lane == 0:
-        prev = neg_inf
-    a1, a2 = zero, zero
-    if prev != neg_inf:
-        a1 = fp_rn.ex2(fp_rn.add(prev, -top))
-    if m_k != neg_inf:
-        a2 = fp_rn.ex2(fp_rn.add(m_k, -top))
-    big_l = zero
-    for kk in cutlass.range_constexpr(32):
-        if kk < n_splits:
-            f1 = cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, a1, kk, 0x1F, kind=nvvm.Shfl.IDX))
-            f2 = cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, a2, kk, 0x1F, kind=nvvm.Shfl.IDX))
-            lk = cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, l_k, kk, 0x1F, kind=nvvm.Shfl.IDX))
-            big_l = fp_rn.fma(lk, f2, fp_rn.mul(big_l, f1))
-            if kk < count:
-                for i in cutlass.range_constexpr(cols):
-                    d = tid + i * THREADS
-                    if d < d_v:
-                        acc[i] = fp_rn.fma(loaded_o[kk * cols + i], f2, fp_rn.mul(acc[i], f1))
-    big_m = cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, top, n_splits - 1, 0x1F, kind=nvvm.Shfl.IDX))
+                o_k = cutlass.select_(kk < count, loaded_o[kk * cols + i], zero)
+                acc[i] = fp_rn.fma(o_k, f2[kk], fp_rn.mul(acc[i], f1[kk]))
+        if count > 0:
+            big_m = last_top
     return big_m, big_l
 
 
@@ -193,126 +247,6 @@ def _fold_ascending(o_partial, ml_partial, acc, n_splits, cols: cutlass.Constexp
     return big_m, big_l
 
 
-@cute.jit
-def _cp_async_f32(smem_dst, gmem_addr):
-    """One FP32 global -> shared copy (cp.async, 4 bytes: any FP32 address)."""
-    inline_ptx("cp.async.ca.shared.global [$0], [$1], 4;", write_only_types=[], read_only_args=[smem_dst.data_ptr().toint(), gmem_addr])
-
-
-@cute.jit
-def _stage_segment(o_partial, o_buf, buf_off, base, n_splits, cols: cutlass.Constexpr[int], token, head, batch, tid, d_v, b_count):
-    """Start copying this thread's O columns of slots ``[base, base + THREADS // cols)`` into its private cells of ``o_buf`` (one commit group)."""
-    for kk in cutlass.range(THREADS // cols, unroll=8):
-        k = base + kk
-        if k < n_splits:
-            plane = batch + k * b_count
-            for i in cutlass.range_constexpr(cols):
-                d = tid + i * THREADS
-                if d < d_v:
-                    src = (o_partial.iterator + cute.crd2idx((plane, token, head, d), o_partial.layout)).toint()
-                    _cp_async_f32(o_buf.subview(buf_off + kk * (THREADS * cols) + i * THREADS + tid), src)
-    cute.arch.cp_async_commit_group()
-
-
-@cute.jit
-def _fold_ascending_staged(
-    o_partial, ml_partial, acc, n_splits, cols: cutlass.Constexpr[int], token, head, batch, tid, d_v, b_count, planes, staged_buffers: cutlass.Constexpr[int]
-):
-    """:func:`_fold_ascending` in segments of ``THREADS // cols`` slots, same bits.
-
-    A segment's O partials are copied (cp.async) into shared memory while its factors are scanned, every slot at once, so
-    the sequential chain reads shared memory; each thread copies and reads only its own columns, so the copies need no
-    barrier. With ``staged_buffers == 2`` the next segment's copies run under this segment's fold."""
-    neg_inf, zero = cutlass.Float32(-cutlass.Float32.inf), cutlass.Float32(0.0)
-    s_l = cutlass.Array(cutlass.Float32, THREADS, alignment=16, space=cutlass.AddressSpace.smem)
-    s_top = cutlass.Array(cutlass.Float32, THREADS, alignment=16, space=cutlass.AddressSpace.smem)
-    s_a1 = cutlass.Array(cutlass.Float32, THREADS, alignment=16, space=cutlass.AddressSpace.smem)
-    s_a2 = cutlass.Array(cutlass.Float32, THREADS, alignment=16, space=cutlass.AddressSpace.smem)
-    s_warp = cutlass.Array(cutlass.Float32, THREADS // 32, alignment=16, space=cutlass.AddressSpace.smem)
-    n_buf = cutlass.const_expr(staged_buffers)
-    seg = cutlass.const_expr(THREADS // cols)
-    seg_elems = cutlass.const_expr(STAGE_ELEMS)
-    o_buf = cutlass.Array(cutlass.Float32, n_buf * seg_elems, alignment=16, space=cutlass.AddressSpace.smem)
-    lane, warp = tid % 32, tid // 32
-    big_m, big_l = neg_inf, zero
-    # Each segment folds only through its last live slot (L > 0): an empty slot after it merges as an exact identity (a1 = 1,
-    # a2 = 0), and a split sized by a graph's capacity carries whole segments of them.
-    s_last = cutlass.Array(cutlass.Int32, THREADS // 32, alignment=16, space=cutlass.AddressSpace.smem)
-    n_seg = (n_splits + seg - 1) // seg
-    _stage_segment(o_partial, o_buf, cutlass.Int32(0), cutlass.Int32(0), n_splits, cols, token, head, batch, tid, d_v, b_count)
-    m_k, l_k = neg_inf, zero
-    if (tid < seg) & (tid < n_splits):
-        plane = batch + tid * b_count
-        m_k, l_k = ml_partial[plane, head, token], ml_partial[plane + planes, head, token]
-    for s_i in cutlass.range(n_seg, unroll=1):
-        base = s_i * seg
-        last = cutlass.Int32(-1)
-        if l_k != zero:
-            last = tid
-        for off in cutlass.range_constexpr(5):
-            last = cute.math.max(
-                last, cutlass.Int32(nvvm.shfl_sync(thread_mask=0xFFFFFFFF, val=last, offset=16 >> off, mask_and_clamp=0x1F, kind=nvvm.Shfl.BFLY))
-            )
-        # Inclusive prefix max over the segment (warp scan, then the earlier warps' totals), then the carried max.
-        x = m_k
-        for off in cutlass.range_constexpr(5):
-            y = cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, x, 1 << off, 0, kind=nvvm.Shfl.UP))
-            if lane >= (1 << off):
-                x = cute.arch.fmax(x, y)
-        if lane == 31:
-            s_warp[warp] = x
-            s_last[warp] = last
-        cute.arch.barrier()
-        for w in cutlass.range_constexpr(THREADS // 32):
-            if w < warp:
-                x = cute.arch.fmax(x, s_warp[w])
-        top = cute.arch.fmax(big_m, x)
-        s_top[tid] = top
-        cute.arch.barrier()
-        prev = big_m
-        if tid > 0:
-            prev = s_top[tid - 1]
-        a1, a2 = zero, zero
-        if prev != neg_inf:
-            a1 = fp_rn.ex2(fp_rn.add(prev, -top))
-        if m_k != neg_inf:
-            a2 = fp_rn.ex2(fp_rn.add(m_k, -top))
-        s_a1[tid], s_a2[tid], s_l[tid] = a1, a2, l_k
-        cute.arch.barrier()
-        count = cutlass.Int32(0)
-        for w in cutlass.range_constexpr(THREADS // 32):
-            count = cute.math.max(count, s_last[w] + 1)
-        buf_off = cutlass.Int32(0)
-        if cutlass.const_expr(n_buf == 2):
-            buf_off = (s_i % 2) * cutlass.Int32(seg_elems)
-            if s_i + 1 < n_seg:
-                _stage_segment(o_partial, o_buf, cutlass.Int32(seg_elems) - buf_off, base + seg, n_splits, cols, token, head, batch, tid, d_v, b_count)
-                cute.arch.cp_async_wait_group(1)
-            else:
-                cute.arch.cp_async_wait_group(0)
-        else:
-            cute.arch.cp_async_wait_group(0)
-        # The next segment's factors' inputs, loaded under this segment's fold.
-        m_k, l_k = neg_inf, zero
-        if (tid < seg) & (base + seg + tid < n_splits):
-            plane = batch + (base + seg + tid) * b_count
-            m_k, l_k = ml_partial[plane, head, token], ml_partial[plane + planes, head, token]
-        for idx in cutlass.range(count, unroll=4):
-            f1, f2 = s_a1[idx], s_a2[idx]
-            big_l = fp_rn.fma(s_l[idx], f2, fp_rn.mul(big_l, f1))
-            for i in cutlass.range_constexpr(cols):
-                d = tid + i * THREADS
-                if d < d_v:
-                    acc[i] = fp_rn.fma(o_buf[buf_off + idx * (THREADS * cols) + i * THREADS + tid], f2, fp_rn.mul(acc[i], f1))
-        if cutlass.const_expr(n_buf == 1):
-            if s_i + 1 < n_seg:
-                _stage_segment(o_partial, o_buf, cutlass.Int32(0), base + seg, n_splits, cols, token, head, batch, tid, d_v, b_count)
-        if count > 0:
-            big_m = s_top[count - 1]
-        cute.arch.barrier()
-    return big_m, big_l
-
-
 @cute.kernel
 def _fixup_kernel(
     o_partial: cute.Tensor,
@@ -327,7 +261,7 @@ def _fixup_kernel(
     ascending: cutlass.Constexpr[bool] = False,
     o_scale: Optional[cutlass.Float32] = None,
     use_pdl: cutlass.Constexpr[bool] = False,
-    staged_buffers: cutlass.Constexpr[int] = 0,
+    warp_segments: cutlass.Constexpr[bool] = False,
 ):
     if cutlass.const_expr(use_pdl):
         # Every read of the split's partials is below this wait; the release lets the next grid on the stream start early.
@@ -344,10 +278,14 @@ def _fixup_kernel(
         acc[i] = zero
     if cutlass.const_expr(ascending):
         if n_splits <= 32:
-            big_m, big_l = _fold_ascending_warp(o_partial, ml_partial, acc, n_splits, cols, token, head, batch, tid, d_v, b_count, planes)
+            big_m, big_l = _fold_ascending_warp(o_partial, ml_partial, acc, n_splits, cols, token, head, batch, tid, d_v, b_count, planes, True)
         else:
-            if cutlass.const_expr(staged_buffers > 0):
-                big_m, big_l = _fold_ascending_staged(o_partial, ml_partial, acc, n_splits, cols, token, head, batch, tid, d_v, b_count, planes, staged_buffers)
+            if cutlass.const_expr(warp_segments):
+                # The block fold compiled beside the segmented warp fold, not left out, keeps the latter fast.
+                if n_splits <= WARP_SEGMENT_SPLITS:
+                    big_m, big_l = _fold_ascending_warp(o_partial, ml_partial, acc, n_splits, cols, token, head, batch, tid, d_v, b_count, planes)
+                else:
+                    big_m, big_l = _fold_ascending(o_partial, ml_partial, acc, n_splits, cols, token, head, batch, tid, d_v, b_count, planes)
             else:
                 big_m, big_l = _fold_ascending(o_partial, ml_partial, acc, n_splits, cols, token, head, batch, tid, d_v, b_count, planes)
     else:
@@ -425,11 +363,11 @@ def _host_ptr(
     stream: _cuda_driver.CUstream = None,
     o_scale: Optional[cutlass.Float32] = None,
     use_pdl: cutlass.Constexpr[bool] = False,
-    staged_buffers: cutlass.Constexpr[int] = 0,
+    warp_segments: cutlass.Constexpr[bool] = False,
 ) -> None:
     o_partial, ml_partial, o_out, lse_out = _operands(o_partial_ptr, ml_partial_ptr, o_out_ptr, lse_out_ptr, problem_size, n_splits, o_strides, lse_strides)
     B, H, SQ, _ = problem_size
-    _fixup_kernel(o_partial, ml_partial, o_out, lse_out, None, None, n_splits, cols, stats_log2, ascending, o_scale, use_pdl, staged_buffers).launch(
+    _fixup_kernel(o_partial, ml_partial, o_out, lse_out, None, None, n_splits, cols, stats_log2, ascending, o_scale, use_pdl, warp_segments).launch(
         grid=(SQ, H, B), block=(THREADS, 1, 1), stream=stream, use_pdl=use_pdl
     )
 
@@ -451,12 +389,12 @@ def _host_ptr_sink(
     stream: _cuda_driver.CUstream = None,
     o_scale: Optional[cutlass.Float32] = None,
     use_pdl: cutlass.Constexpr[bool] = False,
-    staged_buffers: cutlass.Constexpr[int] = 0,
+    warp_segments: cutlass.Constexpr[bool] = False,
 ) -> None:
     o_partial, ml_partial, o_out, lse_out = _operands(o_partial_ptr, ml_partial_ptr, o_out_ptr, lse_out_ptr, problem_size, n_splits, o_strides, lse_strides)
     B, H, SQ, _ = problem_size
     sinks = cute.make_tensor(sinks_ptr, cute.make_layout((H,), stride=(1,)))
-    _fixup_kernel(o_partial, ml_partial, o_out, lse_out, sinks, None, n_splits, cols, stats_log2, ascending, o_scale, use_pdl, staged_buffers).launch(
+    _fixup_kernel(o_partial, ml_partial, o_out, lse_out, sinks, None, n_splits, cols, stats_log2, ascending, o_scale, use_pdl, warp_segments).launch(
         grid=(SQ, H, B), block=(THREADS, 1, 1), stream=stream, use_pdl=use_pdl
     )
 
@@ -479,13 +417,13 @@ def _host_ptr_sink_q_lens(
     stream: _cuda_driver.CUstream = None,
     o_scale: Optional[cutlass.Float32] = None,
     use_pdl: cutlass.Constexpr[bool] = False,
-    staged_buffers: cutlass.Constexpr[int] = 0,
+    warp_segments: cutlass.Constexpr[bool] = False,
 ) -> None:
     o_partial, ml_partial, o_out, lse_out = _operands(o_partial_ptr, ml_partial_ptr, o_out_ptr, lse_out_ptr, problem_size, n_splits, o_strides, lse_strides)
     B, H, SQ, _ = problem_size
     sinks = cute.make_tensor(sinks_ptr, cute.make_layout((H,), stride=(1,)))
     q_lens = cute.make_tensor(q_lens_ptr, cute.make_layout((B,), stride=(1,)))
-    _fixup_kernel(o_partial, ml_partial, o_out, lse_out, sinks, q_lens, n_splits, cols, stats_log2, ascending, o_scale, use_pdl, staged_buffers).launch(
+    _fixup_kernel(o_partial, ml_partial, o_out, lse_out, sinks, q_lens, n_splits, cols, stats_log2, ascending, o_scale, use_pdl, warp_segments).launch(
         grid=(SQ, H, B), block=(THREADS, 1, 1), stream=stream, use_pdl=use_pdl
     )
 
@@ -663,21 +601,18 @@ def compile_ptr(
     the FP32 V descale O is multiplied by before its rounding. ``use_pdl`` launches the pass as a programmatic dependent of
     the split kernel in front of it: it waits before its first read and releases the next grid at once. ``fixup_ctas`` (the
     plan's ``B * H * S_q``) and ``max_splits`` (its split capacity), 0 when unknown, are performance hints: an ascending
-    fold whose grid fits one wave and whose splits pass the warp fold's 32 stages its O partials in shared memory (same bits).
+    fold whose grid fits one wave and whose splits pass 32 keeps the warp fold, in segments of 32 slots (same bits).
     """
     if dtype_o not in _ELEM:
         raise ValueError(f"the batch-invariant fixup stores f16 or bf16 O; got {dtype_o!r}")
     if has_q_lens and not has_sink:
         raise ValueError("has_q_lens is a sink specialization")
-    # A stage holds the SM (and keeps a programmatic dependent from starting beside the split kernel), so only a one-wave grid
-    # that can reach the segmented fold takes it; two when the per-block opt-in holds them.
+    # Every warp of the segmented warp fold scans the whole segment: that wins on a latency-bound one-wave grid, while a grid of
+    # several waves keeps the block fold, which splits the scan across the block.
     device = current_device()
-    info = device_info(device)
-    staged_buffers = 0
     # The SMs the plan may use (a green-context partition's), not the physical count.
-    if ascending and max_splits > 32 and 0 < fixup_ctas <= multiprocessor_count(device):
-        staged_buffers = 2 if info.shared_memory_per_block_optin >= 2 * STAGE_ELEMS * 4 + 4096 else 1
-    key_args = {k: v for k, v in locals().items() if k not in ("fixup_ctas", "max_splits", "info", "device")}
+    warp_segments = ascending and max_splits > 32 and 0 < fixup_ctas <= multiprocessor_count(device)
+    key_args = {k: v for k, v in locals().items() if k not in ("fixup_ctas", "max_splits", "device")}
     _cache_key = _template_key(globals(), key_args, "compile_ptr")
     gmem = cute.AddressSpace.gmem
 
@@ -710,7 +645,7 @@ def compile_ptr(
         stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
         o_scale=cutlass.Float32(1.0) if has_o_scale else None,
         use_pdl=bool(use_pdl),
-        staged_buffers=staged_buffers,
+        warp_segments=bool(warp_segments),
         options="--enable-tvm-ffi",
         cache_key=_cache_key,
         symbol="frost_sdpa_fwd_bi_fixup_ptr",
