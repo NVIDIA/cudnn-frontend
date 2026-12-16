@@ -818,6 +818,33 @@ def test_long_kv_decode_fixup_every_plan(d, chunks):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("lengths", [(1536, 517), (34 * 512 + 3, 517)], ids=["one_segment", "segments"])
+def test_split_fixup_from_a_fresh_workspace(lengths):
+    """Run under Compute Sanitizer initcheck with PYTORCH_NO_CUDA_MEMORY_CACHING=1: numerics alone cannot see the read.
+
+    A short request's trailing chunk slots are never stored by the split, so in a fresh workspace their O partials stay
+    uninitialized; the ordered fixup must read O only through each segment's last live slot. Every split plan stores the
+    fused plan's rows from a workspace that was never filled, within and past 32 chunks."""
+    if not HAS_SPLIT:
+        pytest.skip("no split placement on this arch")
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d, lengths=lengths)
+    run = _dense(reqs, [(r, n - 1, n) for r, n in enumerate(lengths)], d, dtype, page=64)
+    reference = run.launch()
+    splits = [plan for plan in run.plans if run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.SPLIT_KV, 1) > 1]
+    assert splits, [run.g.get_plan_name_at_index(plan) for plan in run.plans]
+    for plan in splits:
+        run.g.select_plan(plan)
+        run.g.build_plans()
+        workspace = torch.empty(max(run.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+        run.out["o"].fill_(float("nan"))
+        run.out["stats"].fill_(float("nan"))
+        run.g.execute(run.vp, workspace)
+        torch.cuda.synchronize()
+        _assert_rows_equal(reference, run.rows(), f"plan {run.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("page", [1, 2, 4])
 @pytest.mark.parametrize("d", [64, 128, 256, 512])
 @pytest.mark.skipif(_SM not in (90, 100, 103), reason="small pages are served on SM90 and the SM100 / SM103 swap-AB placement")

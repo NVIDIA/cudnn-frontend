@@ -51,15 +51,29 @@ _ELEM = {"f16": cutlass.Float16, "bf16": cutlass.BFloat16}
 
 
 @cute.jit
-def _load_warp_segment(o_slots, ml_slots, dst, base, n_splits, cols: cutlass.Constexpr[int], lane, tid, d_v):
-    """This thread's O columns of slots ``[base, base + 32)`` below ``n_splits``."""
-    rem = n_splits - base
+def _live_count(l_k):
+    """The segment's slots through its last live one (L > 0), from each lane's own slot."""
+    return cutlass.Int32(32) - cutlass.Int32(cute.arch.clz(cute.arch.vote_ballot_sync(l_k != cutlass.Float32(0.0))))
+
+
+@cute.jit
+def _load_warp_segment(o_slots, dst, base, live, cols: cutlass.Constexpr[int], tid, d_v, clamp: cutlass.Constexpr[bool]):
+    """This thread's O columns of slots ``[base, base + live)``: a slot past the segment's last live one may never have been
+    stored. With ``clamp`` the slots past it reload the last live one, unconditionally, and the chain drops them."""
     seg = cute.make_tensor(o_slots.iterator + cute.crd2idx((base, tid), o_slots.layout), o_slots.layout)
-    for kk in cutlass.range_constexpr(32):
-        if kk < rem:
-            for i in cutlass.range_constexpr(cols):
-                if tid + i * THREADS < d_v:
-                    dst[kk * cols + i] = seg[kk, i * THREADS]
+    if cutlass.const_expr(clamp):
+        if live > 0:
+            for kk in cutlass.range_constexpr(32):
+                k = cute.math.min(cutlass.Int32(kk), live - 1)
+                for i in cutlass.range_constexpr(cols):
+                    if tid + i * THREADS < d_v:
+                        dst[kk * cols + i] = seg[k, i * THREADS]
+    else:
+        for kk in cutlass.range_constexpr(32):
+            if kk < live:
+                for i in cutlass.range_constexpr(cols):
+                    if tid + i * THREADS < d_v:
+                        dst[kk * cols + i] = seg[kk, i * THREADS]
 
 
 @cute.jit
@@ -81,9 +95,9 @@ def _fold_ascending_warp(
     """:func:`_fold_ascending` in segments of 32 slots, one per lane: each warp scans the segment and passes the factors by
     shuffle, with no block barrier or shared memory. The operations are the segment fold's, so the bits are the same.
 
-    A segment's O partials load with its ``(ms, L)``, not after them: every slot below ``n_splits`` lies inside the slab,
-    and the chain reads O only through the segment's last live slot. The shuffles all issue before the chain, so the
-    chain is the two rounded operations per slot and column."""
+    A segment's ``(ms, L)`` load one segment ahead of its O, so its O loads, which stop at its last live slot, issue under
+    the previous segment's chain. The shuffles all issue before the chain, so the chain is the two rounded operations per
+    slot and column."""
     neg_inf, zero = cutlass.Float32(-cutlass.Float32.inf), cutlass.Float32(0.0)
     lane = tid % 32
     o_slots = cute.make_tensor(
@@ -104,30 +118,29 @@ def _fold_ascending_warp(
     row = (tid // 32) * 128
     big_m, big_l = neg_inf, zero
     next_m, next_l = neg_inf, zero
-    _load_warp_segment(o_slots, ml_slots, next_o, cutlass.Int32(0), n_splits, cols, lane, tid, d_v)
     if lane < n_splits:
         next_m, next_l = ml_slots[0, lane], ml_slots[1, lane]
+    next_count = _live_count(next_l)
+    _load_warp_segment(o_slots, next_o, cutlass.Int32(0), next_count, cols, tid, d_v, not one_segment)
+    after_m, after_l = neg_inf, zero
+    if cutlass.const_expr(not one_segment):
+        if 32 + lane < n_splits:
+            after_m, after_l = ml_slots[0, 32 + lane], ml_slots[1, 32 + lane]
     # One segment (n_splits <= 32) compiles without the next segment's loads and the copies they need.
     n_seg = 1 if cutlass.const_expr(one_segment) else (n_splits + 31) // 32
     for seg in cutlass.range(n_seg, unroll=1):
         base = seg * 32
-        m_k, l_k = next_m, next_l
+        m_k, l_k, count = next_m, next_l, next_count
         for j in cutlass.range_constexpr(32 * cols):
             loaded_o[j] = next_o[j]
         if cutlass.const_expr(not one_segment):
-            # The next segment's partials load under this segment's scan and chain.
-            next_m, next_l = neg_inf, zero
-            if base + 32 + lane < n_splits:
-                next_m, next_l = ml_slots[0, base + 32 + lane], ml_slots[1, base + 32 + lane]
-            _load_warp_segment(o_slots, ml_slots, next_o, base + 32, n_splits, cols, lane, tid, d_v)
-        # The segment folds only through its last live slot (L > 0); a later slot's O may never have been stored.
-        count = cutlass.Int32(0)
-        if l_k != zero:
-            count = lane + 1
-        for off in cutlass.range_constexpr(5):
-            count = cute.math.max(
-                count, cutlass.Int32(nvvm.shfl_sync(thread_mask=0xFFFFFFFF, val=count, offset=16 >> off, mask_and_clamp=0x1F, kind=nvvm.Shfl.BFLY))
-            )
+            # The next segment's O and the one after's (ms, L) load under this segment's scan and chain.
+            next_m, next_l = after_m, after_l
+            next_count = _live_count(next_l)
+            _load_warp_segment(o_slots, next_o, base + 32, next_count, cols, tid, d_v, True)
+            after_m, after_l = neg_inf, zero
+            if base + 64 + lane < n_splits:
+                after_m, after_l = ml_slots[0, base + 64 + lane], ml_slots[1, base + 64 + lane]
         # Inclusive prefix max over the segment, then the carried max.
         x = m_k
         for off in cutlass.range_constexpr(5):
