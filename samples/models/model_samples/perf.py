@@ -356,7 +356,7 @@ class Request:
         return (self.t_first - self.t_request) * 1e3
 
     def ids_digest(self) -> str:
-        return hashlib.sha256(b"".join(int(token).to_bytes(4, "little") for read in self.ids for token in read)).hexdigest()
+        return hashlib.sha256(id_bytes(token for read in self.ids for token in read)).hexdigest()
 
 
 def nearest_rank(samples: Sequence[float], percent: float) -> float:
@@ -632,6 +632,15 @@ def _packed(label: str, parts: Sequence[str], column: int = 22, joint: str = " |
     return [line for index, row in enumerate(rows) for line in _wrapped("" if index else label, row, column)]
 
 
+#: the two line builders of a screen under their public names: a second mode's screen is built of the same lines
+wrapped, packed = _wrapped, _packed
+
+
+def id_bytes(ids) -> bytes:
+    """The bytes a digest of token ids is formed over: four per id, little-endian, in order."""
+    return b"".join(int(token).to_bytes(4, "little") for token in ids)
+
+
 def _checks_lines(checks: dict) -> List[str]:
     """The two ``checks`` lines: three statements, each with its verdict, none folded into another."""
     lines = _wrapped("checks", f"blocks against the reference at positions {checks['positions_text']}: {checks['blocks']}", 12)
@@ -704,7 +713,7 @@ def screen(data: dict, unwritten: str = "") -> List[str]:
         route += "; not a time to first token of record)" if pass_fallbacks(blocks) else ")"  # while a block of a pass is on a fallback row
     lines += _wrapped("time to first token", f"{prefix}{stats['time_to_first_token']['value']:.1f}  ms for a {prompt}-token prompt {route}")
     lines += _step_lines(stats, traced, prefix)
-    lines += ["with draft tokens     not run by this script (plain decode)"]
+    lines += ["with draft tokens     not timed by a plain run: --perf with --draft-tokens N times it, in a run of its own"]
     peak = "peak reserved not observed" if memory["peak_reserved_gib"] is None else f"peak reserved {memory['peak_reserved_gib']:.1f} GiB"
     held = [f"weights {memory['weights_gib']:.1f} GiB", f"state and cache {memory['state_gib']:.2f} GiB", f"{peak}  (GiB = 2^30 bytes)"]
     lines += _packed("memory", held)

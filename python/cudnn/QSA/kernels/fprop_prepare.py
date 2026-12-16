@@ -65,7 +65,7 @@ def frost_qsa_scan_kv(k: cute.Tensor, v: cute.Tensor, partials: cute.Tensor):
         partials[block] = acc
 
 
-frost_qsa_scan_kv.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qsa_scan_kv.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -111,7 +111,7 @@ def frost_qsa_tile_bounds(lo: cute.Tensor, hi: cute.Tensor, partials: cute.Tenso
     cute.arch.griddepcontrol_launch_dependents()
 
 
-frost_qsa_tile_bounds.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qsa_tile_bounds.set_name_prefix("cudnn")
 
 
 MAX_SORT = 4096
@@ -145,7 +145,7 @@ def frost_qsa_schedule(modes: cute.Tensor, ranges: cute.Tensor, order: cute.Tens
     cute.arch.griddepcontrol_launch_dependents()
 
 
-frost_qsa_schedule.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qsa_schedule.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -199,7 +199,7 @@ def frost_qsa_pack_bits(
             _metadata._compact_row(sel, lo, hi, first, last, ids, counts, row, lane)
 
 
-frost_qsa_pack_bits.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qsa_pack_bits.set_name_prefix("cudnn")
 
 
 @cute.jit

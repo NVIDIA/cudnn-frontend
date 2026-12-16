@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Every block of a model in plain PyTorch: the reference of the tie-out, and the provider of the blocks that have no kernel yet
--- among them every block of a drafter's pass.
+-- among them every block of a drafter's pass that no kernel row serves.
 
 The functions keep the quantisation rules and every intermediate cast of the kernels on the stored formats (a norm output,
 a SiLU, a gate, the conv taps and the core output of the linear-attention step are each rounded to bf16 where those round them), and they
@@ -25,6 +25,7 @@ from ..state import RecurrentSlots, TokenSlots
 from ..weights import (
     BLOCK,
     E4M3_MAX,
+    PER_ROW_FLOOR,
     BlockScaledTensor,
     Dequantized,
     ScaledTensor,
@@ -343,6 +344,64 @@ def gate_quotient_bracket(o: torch.Tensor, gate: torch.Tensor, acc):
     return bf16_bracket(o.to(acc) / (1.0 + exponential))
 
 
+#: the margin of ``cudnn.AttentionGateRowQuantDecode``'s contract, in fp32 units of the gated value: beyond ``FACTOR x (|gate| +
+#: BASE)`` units from the midpoint of the two bf16 values around it the kernel rounds to the nearest one
+#: (``docs/operations/attention/gate_row_quant_decode.md``: the documented bounds of its two approximate instructions).  From
+#: ``GATE_ROW_SUBNORMAL`` down the gate's sigmoid is an fp32 subnormal and the margin grows by ``|attn| x 2**-148``; from
+#: ``GATE_ROW_ZERO`` down the kernel's exponential overflows and the gated value is exactly the zero of ``attn``'s sign.  Not
+#: tolerances of this sample: they move only with that page
+GATE_ROW_MARGIN_FACTOR = 2.0
+GATE_ROW_MARGIN_BASE = 5.0
+GATE_ROW_SUBNORMAL = -87.0
+GATE_ROW_ZERO = -89.0
+GATE_ROW_SUBNORMAL_TERM = 2.0**-148
+
+
+def gate_product_bracket(o: torch.Tensor, gate: torch.Tensor):
+    """The gated attention output formed as the PRODUCT ``o * sigmoid(gate)`` in fp64 on the bf16 operands, with its bf16
+    bracket (:func:`bf16_bracket`) and the margin of the contract of a kernel that forms the sigmoid through two approximate
+    instructions and rounds the product ONCE to bf16 (``cudnn.AttentionGateRowQuantDecode``): ``(nearest, other, margin,
+    limit)``.  ``limit`` is, per element, the distance from the midpoint (in fp32 units of the gated value) beyond which
+    that kernel writes the nearest value.  Where the contract says the kernel's value is exactly a signed zero (a gate at or
+    below ``GATE_ROW_ZERO``) the gated value here is that zero, whatever fp64 could still represent."""
+    a, g = o.double(), gate.double()
+    t = a * torch.sigmoid(g)
+    zero = g <= GATE_ROW_ZERO
+    t = torch.where(zero, torch.copysign(torch.zeros_like(t), a), t)
+    nearest, other, margin = bf16_bracket(t)
+    limit = GATE_ROW_MARGIN_FACTOR * (g.abs() + GATE_ROW_MARGIN_BASE)
+    exponent = torch.frexp(t.abs()).exponent.clamp(min=-125)
+    unit = torch.pow(torch.tensor(2.0, dtype=torch.float64, device=t.device), (exponent - 24).double())  # one fp32 unit of the gated value
+    limit = torch.where((g < GATE_ROW_SUBNORMAL) & ~zero, limit + a.abs() * GATE_ROW_SUBNORMAL_TERM / unit, limit)
+    return nearest, other, margin, limit
+
+
+def fp8_row_scale(largest: torch.Tensor) -> torch.Tensor:
+    """The scale of the 8-bit quantisation with one scale per row (``weights.quantize_fp8_per_row``) for rows whose largest
+    magnitudes are ``largest``: ``max(largest / 448, 1 / (448 * 512))``, the division and the floor formed in fp32."""
+    one = torch.tensor(1.0, dtype=torch.float32, device=largest.device)
+    top = torch.tensor(E4M3_MAX, dtype=torch.float32, device=largest.device)
+    return torch.maximum(largest.float() / top, one / (top * PER_ROW_FLOOR))
+
+
+def fp8_row_codes(values: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """The codes of that quantisation for the bf16 rows ``values`` ``[rows, width]`` under GIVEN row scales ``[rows]`` (a
+    kernel's own, which may be those of another row maximum than these values have): ``e4m3(value * (1 / scale))``, the
+    reciprocal formed in fp32 and the product an fp32 multiplication."""
+    one = torch.tensor(1.0, dtype=torch.float32, device=values.device)
+    return _e4m3(values.to(BF16).float() * (one / scale.float()).reshape(-1, 1))
+
+
+def with_row_scales(out):
+    """A block's result as a check compares it where its quantised operand has one scale per row: the scales stand behind
+    the codes (the operand's own tensors are its codes alone, which is what a block hands a kernel), then whatever else the
+    block returned.  Any other result as it is."""
+    first, rest = (out[0], tuple(out[1:])) if isinstance(out, tuple) else (out, ())
+    if isinstance(first, ScaledTensor) and isinstance(first.scale, torch.Tensor):
+        return (first.codes, first.scale, *rest)
+    return out
+
+
 #: an NVFP4 kernel scales a block by its largest magnitude times this constant: fp32(1 / 6), by its bits
 FP4_SIXTH_BITS = 0x3E2AAAAB
 #: the relative bound of the encode scale of ``cudnn.AddNormQuantDecode``'s NVFP4 codes, which goes through two approximate
@@ -589,7 +648,11 @@ class TokenChoice(_Reference):
 
 class ListedTokenChoice(_Reference):
     """The token choice of a head cut to listed rows, with the lookup of the chosen row's token id: a block of a drafter's
-    pass, which a kernel is to serve -- a reference chain, not the sample's host path."""
+    pass.  Two launches of PyTorch's on the device -- the reduction over a row, then the read of the chosen column's id --
+    on the operands they are handed, with nothing formed on the host: a recorded launch sequence holds them.  It is the
+    twin of the entry that serves a list of its width, and the block itself for a list of any other size."""
+
+    captures = True  # the reduction and the indexed read, on the device
 
     def __call__(self, logits, ids):
         return listed_argmax(logits, ids)
@@ -648,6 +711,11 @@ class QuantizeBracket(_Reference):
 
 
 class SiluMul(_Reference):
+    """``SiLU(gate) * up`` of a drafter's pass: PyTorch's elementwise launches on the two halves of the row it is handed,
+    with the chain's two bf16 roundings and nothing formed on the host: a recorded launch sequence holds them."""
+
+    captures = True  # elementwise launches on the device, at addresses that do not move from step to step
+
     def __call__(self, gate_up):
         return silu_mul(gate_up)
 
@@ -688,9 +756,40 @@ class AddNormQuantizeBracket(_Reference):
             scales = nvfp4_block_scales(nearest.float().abs().unflatten(-1, (-1, BLOCK)).amax(-1), quant.scale)
             low, _ = nvfp4_code_bracket(nearest, scales, quant.scale)
             q, names = BlockScaledTensor(low[..., 0::2] | (low[..., 1::2] << 4), scales, float(quant.scale)), ["codes", "scales"]
+        elif form.get("QUANT") == "e4m3_row":  # one scale per row, formed from the row: the row scales stand behind the codes
+            q, names = quantize_fp8_per_row(nearest), ["codes", "scales"]
         normed = nearest if form.get("BF16_OUT") else None
         self.outputs = (*names, *(["normed"] if normed is not None else []), "residual")
         return q, normed, new_residual
+
+    def compared(self, out):
+        return with_row_scales(out)
+
+
+class PreFcNormQuantizeBracket(_Reference):
+    """The two norms in front of a drafter's first multiply and the quantisation of the pair, at the rounding points of a
+    kernel that normalises each half in fp32, rounds it ONCE to bf16 and forms ONE scale per row over both halves from those
+    bf16 values (``cudnn.NormPairQuantDecode``).  The reference chain (``pre_fc_norm_quantize``) is the same function with
+    each rounding taken from the run's accumulation; the kernel's fp32 value may fall on the other side of a bf16 midpoint.
+    This block is the twin of that entry's adapter, not a row of any table: it writes the codes and the row scales of the
+    NEAREST bf16 values and keeps of the last call what the band of the entry is judged with (``tie_out``:
+    ``norm_row_fp8``): ``bracket`` = the nearest bf16 value, the other one around the normalised value and that value's
+    distance from their midpoint, the embedding half first; ``outputs`` names what it compares."""
+
+    entry = "torch_ref.pre_fc_norm_quantize at the kernel's rounding points"
+    per_row = (0, 1)
+    bracket = None
+    outputs: tuple = ("codes", "scales")
+
+    def __call__(self, embedding, hidden, weight_embedding, weight_hidden, quant):
+        if quant is None or quant.fmt != FP8_ROW:
+            raise ValueError("the twin of the norm pair quantises both halves of a row at one scale formed from the row")
+        halves = [norm_bracket(rows, None, weight, self.eps)[1:] for rows, weight in ((embedding, weight_embedding), (hidden, weight_hidden))]
+        self.bracket = tuple(torch.cat(parts, dim=-1) for parts in zip(*halves))
+        return quantize_fp8_per_row(self.bracket[0])
+
+    def compared(self, out):
+        return with_row_scales(out)
 
 
 class Linear(_Reference):
@@ -839,6 +938,33 @@ class GateQuantizeQuotient(_Reference):
         nearest, other, margin = gate_quotient_bracket(o, gate, self.acc)
         self.bracket = (quantize_fp8(other, quant.scale).codes, margin)
         return quantize_fp8(nearest, quant.scale)
+
+
+class GateRowQuantizeBracket(_Reference):
+    """The gate + quantise per row at the rounding points of a kernel that forms the gated value ``attn * sigmoid(gate)`` in
+    fp32 through two approximate instructions, rounds it ONCE to bf16 and forms the row's scale and codes from those bf16
+    values (``cudnn.AttentionGateRowQuantDecode``).  The reference chain (``gate_row_quantize``) is the same function with
+    an fp32 sigmoid of the host.  This block is the twin of that entry's adapter, not a row of any table: it writes the
+    codes and the row scales of the NEAREST bf16 values of the fp64 product and keeps of the last call what the band of
+    the entry is judged with (``tie_out``: ``gate_row_fp8``): ``bracket`` (the nearest bf16 value, the other one, the
+    distance from their midpoint), ``limit`` (per element, the distance beyond which the entry's contract names the
+    nearest value) and ``outputs``."""
+
+    entry = "torch_ref.gate_row_quantize at the kernel's rounding points"
+    per_row = (0, 1)
+    bracket = None
+    limit = None
+    outputs: tuple = ("codes", "scales")
+
+    def __call__(self, o, gate, quant):
+        if quant is None or quant.fmt != FP8_ROW:
+            raise ValueError("the twin of the gate with a scale per row quantises each row at a scale formed from the row")
+        nearest, other, margin, limit = gate_product_bracket(o, gate)
+        self.bracket, self.limit = (nearest, other, margin), limit
+        return quantize_fp8_per_row(nearest)
+
+    def compared(self, out):
+        return with_row_scales(out)
 
 
 class GdnDecodeStep(_Reference):

@@ -470,7 +470,7 @@ def frost_qsa_fprop_n64_sm107(
         )
 
 
-frost_qsa_fprop_n64_sm107.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qsa_fprop_n64_sm107.set_name_prefix("cudnn")
 
 
 @cute.jit

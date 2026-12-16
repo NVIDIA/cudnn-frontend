@@ -37,6 +37,7 @@ GIB = 1 << 30
 LA, FA = "linear_attention", "full_attention"
 PAGE = 64  # positions of a page of the attention cache: a chunk of a pass is whole pages
 ROUTE = "prompt-pass"
+GATED_ROWS = 1024  # the rows of a pass in the cells that pin how sixteen sequences are cut: one page of 64 tokens each
 REFERENCE = ["--stack", "reference"]
 ROUTED = ["--prompt-route", ROUTE]
 #: the lines of the comparison of the two routes, in the order a run prints them
@@ -363,7 +364,7 @@ def test_the_pass_check_of_a_provider_stack_gates_every_byte_line(monkeypatch):
     from model_samples import blocks, tie_out
     from model_samples.qwen_dense import QwenDense
 
-    native = _routed(16, 70, stack="fe-cublas", kernels=True)
+    native = _routed(16, 70, stack="fe-cublas", kernels=True, pass_rows=GATED_ROWS)
     assert len(native.step_kernels()) == 6 and native.pass_blocks()["kernels"] == native.pass_blocks()["copies"] == []
     prompts = _prompts(16, 65)
     checks = tie_out.pass_checks(native, prompts)
@@ -391,7 +392,8 @@ def test_the_pass_check_of_a_provider_stack_gates_every_byte_line(monkeypatch):
     monkeypatch.setattr(QwenDense, "prompt_pass", prompt_pass)
     assert not wrong.ok and [name for name, verdict in _verdicts(wrong.lines).items() if verdict == "FAIL"] == ["last rows"], wrong.text()
 
-    for session in (_routed(16, 70), _routed(16, 70, stack="fe-cublas", overrides=blocks.parse_overrides(list(REFERENCE_ROWS)))):
+    reference_rows = blocks.parse_overrides(list(REFERENCE_ROWS))
+    for session in (_routed(16, 70, pass_rows=GATED_ROWS), _routed(16, 70, stack="fe-cublas", overrides=reference_rows, pass_rows=GATED_ROWS)):
         assert session.step_kernels() == []
         whole = tie_out.pass_checks(session, prompts)
         assert whole.ok and whole.judged == 7 and _verdicts(whole.lines) == dict.fromkeys(LINES, "PASS"), whole.text()
@@ -404,11 +406,11 @@ def test_the_bound_of_the_pass_check_is_a_stated_limit(monkeypatch):
     """What a bounded pass check does not see, pinned as that.  Sixteen sequences of 130 tokens are two passes of 64 tokens
     and one of two; a pass that is wrong from the second part on -- here: the final-norm rows of another token --
     leaves the first 64 tokens as they should be.  Held on its first 64 tokens the check passes, and its first line
-    says that it held 64 of 130; held whole it fails the line of the item."""
+    says that it held 64 of 130; held whole it fails the line of the item.  (Passes of ``GATED_ROWS`` rows.)"""
     from model_samples import tie_out
     from model_samples.qwen_dense import QwenDense
 
-    session = _routed(16, 140)
+    session = _routed(16, 140, pass_rows=GATED_ROWS)
     prompts = _prompts(16, 130)
     prompt_pass = QwenDense.prompt_pass
 

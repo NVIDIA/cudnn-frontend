@@ -46,6 +46,24 @@ def test_kernel_rule_applies_only_under_its_roots():
 
 
 @pytest.mark.parametrize(
+    "src, reported",
+    [
+        ('k.set_name_prefix("cudnn", remove_cutlass_symbol=True)\n', True),
+        ('k.set_name_prefix("cudnn", remove_cutlass_symbol=(True))\n', True),
+        ('k.set_name_prefix("cudnn", remove_cutlass_symbol=flag)\n', True),
+        ('k.set_name_prefix("cudnn", **{"remove_cutlass_symbol": True})\n', True),
+        ('k.set_name_prefix("cudnn", remove_cutlass_symbol=False)\n', False),
+        ('k.set_name_prefix("cudnn")  # never pass remove_cutlass_symbol=True\n', False),
+        ('"""Do not pass remove_cutlass_symbol=True."""\n', False),
+    ],
+)
+def test_cutlass_symbol_removal_is_read_from_the_call(src, reported):
+    errors = lint.check_file("python/cudnn/x.py", src)
+    assert bool(errors) == reported
+    assert all("remove_cutlass_symbol" in e for e in errors)
+
+
+@pytest.mark.parametrize(
     "call",
     [
         "torch.cuda.get_device_properties(0)",

@@ -132,19 +132,29 @@ every step is the drafter's passes, one verify step of the drafted tokens behind
 read, after which the loop of this program (``_speculate``) counts the drafted tokens the model would have chosen itself
 and keeps them.  Every token after the first is a greedy token of a verify step; the drafter decides how many tokens a
 step keeps, never which.  What serves a block of the drafter is a row of the drafter's own table, printed with the
-plans: on the stacks ``native`` and ``fe-entries`` four blocks of a draft pass -- the attention preparation, the
-per-row 8-bit quantise, the final norm and the head's 4-bit quantise -- are kernels of cuDNN Frontend where the device
-has their rows, and every other block, and every block on the other stacks, is a reference chain (the embedding lookup
-is PyTorch's gather).  The run's checks judge the blocks on kernels against the reference on a line of their own, and
-its last line before the verdict names them.  While blocks of the drafter are reference chains such a run states no
-speed and prints no rate, and the performance mode, ``--no-capture`` and ``--dump-census`` are refused beside it.
+plans: on the stacks ``native`` and ``fe-entries`` blocks of a draft pass are kernels of cuDNN Frontend where the
+device has their rows -- on compute capability 10.x the attention preparation, the per-row 8-bit quantise, the final
+norm and the head's 4-bit quantise, and on compute capability 10.0 also the pair of norms in front of the first
+multiply, the five multiplies, the two norm + quantise calls and the gate --, and so is the token choice of a draft
+vocabulary of 65,536 ids; on ``native`` the attention core and the head are calls of the library that stack calls.
+The embedding lookup, SiLU x up and the token choice of a list of another size are PyTorch's own launches in every
+stack; every other block is a reference chain, and on the other stacks so is every block but the lookup, SiLU x up
+and the token choice, which are PyTorch's own launches there too.  The run's checks judge the blocks
+on kernels against the reference on a line of their own, and its last line before the verdict names them.  An
+ordinary run with draft tokens prints no rate, and ``--dump-census`` is refused beside it; ``--no-capture`` is
+accepted, and launches every step from Python.  ``--perf`` beside it is the performance mode at that count of draft
+tokens (``model_samples/perf_draft.py``): the decode rate of the loop, in a report that says every step is launched
+from Python -- the mode records no step -- and calls no figure a controlled one.
 
 The stack of the model's blocks is ``native`` unless ``--stack`` names another, as in a plain run: the verify step and
 the prompt's decode steps on kernels of cuDNN Frontend and of FlashInfer.  A package that stack calls that is not
 installed stops the run before anything is loaded (``[02] ERROR``, one line that names the package, exit code 1); the
-other stacks are for functional validation and are taken by ``--stack`` alone.  A step of speculative decoding is not
-recorded as a launch sequence: blocks of the drafter's passes are reference chains, which a recorded sequence cannot
-hold, so every step of such a run is launched from Python, and a run says so in one line.
+other stacks are for functional validation and are taken by ``--stack`` alone.  On ``native`` such a run records two
+launch sequences and replays them: its verify step, once per step, and the decode step of its prompt, once per prompt
+token.  The drafter's passes are not recorded: they are launched from Python in front of every replay, and a run says
+so in one line with their count.
+On the other stacks, with ``--no-capture``, in the performance mode and at more than 5 draft tokens every step is
+launched from Python.
 
 Without a checkpoint it is the reduced seeded model with its seeded drafter.  Seeded weights draft nothing a model
 accepts, so the run schedules: a plain session decodes the token stream first, and the drafted tokens of every step are
@@ -152,8 +162,8 @@ replaced by that stream's tokens for 0, 1, .., N positions in turn and by anothe
 runs every pass; the kept count is the comparison's, never the schedule's).  The run is held against decode steps of the
 same tokens line by line -- the tokens and the greedy rule, the kept state, the position, the prompt byte for byte, the
 rows behind a rejected draft, the drafter's cache and proposals, every count kept -- and then by the checks of every run
-(replay, every provider block of the model, the kernels of the traced steps).  It prints ``[02] PASS``, or ``[02] SKIP
-<requirement>`` with exit code 0 before the first load.
+(replay, every provider block of the model and of the drafter's passes, the kernels of the traced steps).  It prints
+``[02] PASS``, or ``[02] SKIP <requirement>`` with exit code 0 before the first load.
 
 With ``--model DIR`` the session with the drafter alone produces the text, to standard output as it is generated; the
 plain session is fed the prompt and the kept tokens of the first steps afterwards, for the comparison.  The drafter needs
@@ -760,9 +770,12 @@ def _plain_run(args) -> int:
     return 0 if passed else 1
 
 
-def _speculate(session, text, rule, prompt, sampling, forced=None, sink=None):
+def _speculate(session, text, rule, prompt, sampling, forced=None, sink=None, traced=True, later=None):
     """One prompt through the loop of speculative decoding, the traced pass and the report.  Returns ``(the new tokens, the
     count every step kept, the count every step was scheduled to keep -- None on the drafter's own proposals)``.
+    ``traced=False`` is the checked request of the performance mode: no profiler pass comes before that mode's last timed
+    request, so the traced pass and the report are the mode's own, behind its timed requests.  ``later``, of that request:
+    a list that takes the text of a checkpoint in the place of the sink -- the mode writes it once, behind its report.
 
     The loop: ``prefill`` (decode steps, the drafter's passes over the prompt) and the read of the first new token; then per
     step ``speculate`` -- the drafter's passes and one verify step, nothing read --, the ONE host read of the pair,
@@ -780,9 +793,11 @@ def _speculate(session, text, rule, prompt, sampling, forced=None, sink=None):
     drafted = session.draft_tokens
     new_tokens = f"{rule.limit} new tokens" if rule.force_tokens is not None else f"up to {rule.limit} new tokens"
     where = sink.announced() if language else "the report and the text follow, the text is not streamed"
+    if not traced:  # the checked request of the performance mode: its report is the mode's, behind the timed requests
+        where = "the checks follow, then the performance mode; the text is not streamed"
     _say(
         f"{DRAFT_TAG} decoding: {int(prompt.numel())} prompt tokens through the decode step, each but the first behind one pass of the drafter, then "
-        f"{new_tokens} in steps of {drafted} draft passes and one verify step, and a traced pass; {where}",
+        f"{new_tokens} in steps of {drafted} draft passes and one verify step{', and a traced pass' if traced else ''}; {where}",
         flush=True,
     )
     tokens = session.read(session.prefill([prompt]))  # the first new token: the greedy token of the prompt's last decode step
@@ -808,40 +823,52 @@ def _speculate(session, text, rule, prompt, sampling, forced=None, sink=None):
         kept = sampling.accepted(window, greedy)  # the drafted tokens the model would have chosen itself: host arithmetic
         session.accept(kept)  # the state stands at the last kept token; nothing is launched or copied
         tokens = greedy[: kept + 1]
+    session.read_tail()  # of a request whose verify steps were replays: what their own last launches left, read before anything replays again
     rest = "" if not language else stream.close()  # what a text that stopped inside a character still owes
     if streamed:
         sink.write(rest + "\n")
     kept_counts = list(session.record.accepted_all)
     session.report().text_path["text_out"] = text_seconds / max(len(produced), 1)
-    session.trace(DRAFT_TRACED_STEPS)  # the first steps again, under the profiler, behind the prompt replayed untraced
-    _say(session.report().text())
+    if traced:
+        session.trace(DRAFT_TRACED_STEPS)  # the first steps again, under the profiler, behind the prompt replayed untraced
+        _say(session.report().text())
     if not language:
         _say(f"text out              {len(produced)} tokens in {len(kept_counts)} steps (seeded weights: not language): {pieces[:48]!r}")
     else:
         ended = "ended at the end token" if rule.ends(produced[-1]) else f"stopped after {len(produced)} tokens"
-        _say(f"text out              {len(produced)} tokens in {len(kept_counts)} steps, {ended}: {sink.reported(pieces + rest)}", flush=True)
-        if not streamed:
+        where = sink.reported(pieces + rest) if later is None else f"goes to {sink.name} after the performance report"
+        _say(f"text out              {len(produced)} tokens in {len(kept_counts)} steps, {ended}: {where}", flush=True)
+        if later is not None:  # the checked request of the performance mode: nothing is written before its checks and its report
+            later.append(pieces + rest)
+        elif not streamed:
             sink.write(pieces + rest + "\n")
     return produced, kept_counts, (scheduled if forced is not None else None)
 
 
-def _check(session, plain, tie_out, produced, scheduled, stream, prompt_tokens, real):
+def _check(session, plain, tie_out, produced, scheduled, stream, prompt_tokens, real, deferred=False):
     """The checks of one prompt: the run against decode steps of the same tokens (``tie_out.speculative_checks``), the ids
     of both arms where a plain run made a stream, and the checks of every run (``tie_out.run_checks``).  Returns ``(held,
-    provider blocks judged)``."""
+    provider blocks judged, the blocks of the drafter's plan a call of which was judged against its reference chain)``.
+    ``deferred``: the kernel check is the caller's, behind a traced request it makes later (the performance mode)."""
     steps = f"the first {DRAFT_TRACED_STEPS} steps" if real else "every step"
     own = f"the first {DRAFT_CHECKED_PROMPT_STEPS} prompt steps and the first {DRAFT_CHECKED_STEPS} steps" if real else "every step"
-    also = "; the kernels of the traced steps against the plan" if session.check_kernels else ""
+    also = "; the kernels of the traced steps against the plan" if session.check_kernels and not deferred else ""
+    # the drafter's blocks on a provider are judged too, under a line of their own: said where its plan has one
+    drafters = " and of the drafter's passes" if any(row.band != "same" for row in session.draft_plan.rows.values()) else ""
     _say(
         f"{DRAFT_TAG} checks on {steps}: the run against decode steps of the same tokens (tokens, kept state, position, prompt, recorded, bytes, "
         f"rejected rows, the drafter's cache and proposals); then on {own} against the {session.reference_precision}-accumulated reference "
-        f"(replay with the drafter's proposals, every provider block of the model, the tokens){also}",
+        f"(replay with the drafter's proposals, every provider block of the model{drafters}, the tokens){also}",
         flush=True,
     )
+    replayed = tie_out.recorded_speculative(session) if session.mixed else None  # read here: the comparison below resets the session
     if session.record.count:
         against = tie_out.speculative_checks(session, plain, scheduled)
         _say(against.text())
         held = against.ok
+        if replayed is not None:  # what no recomputation from Python sees of a replayed verify step
+            _say("\n".join(replayed[1]))
+            held = held and replayed[0]
     else:  # the first new token ended the request: a line that compares nothing is not printed as a pass
         _say("speculative against decode: no step ran behind the prompt (its first new token ended the request): nothing to compare    REPORTED")
         held = True
@@ -860,34 +887,79 @@ def _check(session, plain, tie_out, produced, scheduled, stream, prompt_tokens, 
         max_steps=DRAFT_CHECKED_STEPS if real else None,
         second_reference=real,
         max_prompt_steps=DRAFT_CHECKED_PROMPT_STEPS if real else None,
+        **({"kernels": tie_out.DEFERRED} if deferred else {}),
     )
     _say(checks.text())
-    return held and same and checks.ok, checks.judged
+    return held and same and checks.ok, checks.judged, checks.drafter_judged
 
 
 #: how the first line of a run with draft tokens ends: on a stack the family checks, where the plan decides the drafter's rows
-#: from its table, and on every other stack, where each of them is a reference chain
+#: from its table, and on every other stack, where each of them is a reference chain but the three that are PyTorch's own launches
 DRAFTER_BY_TABLE = "the drafter runs on the rows of its own table"
 DRAFTER_ON_CHAINS = "the drafter runs on reference blocks"
 #: why a block of the drafter is on its chain: the rows of the drafter's table that serve this run -- its stack, its GPU class,
-#: its widths -- name no kernel for the block.  It says nothing about which kernels exist
+#: its widths, its row counts -- name no kernel for the block.  It says nothing about which kernels exist
 NO_KERNEL_ROW = "the drafter's table names no kernel for them in this run"
 
 
-def _drafter_line(session) -> str:
+def _drafter_line(session, judged=(), called=()) -> str:
     """The line a run with draft tokens ends its report with, every block of a draft pass counted once: the blocks a
-    provider's kernel served -- they are judged against the reference on the checks' line of the drafter's passes --, the
-    blocks on reference chains, and what is a call of PyTorch's own (the embedding lookup); or, where the plan put every
-    block on its chain, that nothing of the drafter was compared."""
-    served, plan = session.draft_plan.provider_parts(), session.draft_plan
+    provider's kernel served, the blocks on reference chains, and the blocks that are launches of PyTorch's own with
+    nothing formed on the host, which a recorded step can hold (the embedding lookup, SiLU x up, the token choice over a
+    list no entry serves); or, where the plan put every block on its chain, that nothing of the drafter was compared.
+
+    ``called``: the blocks of the drafter's plan that a pass of the run called (``Session.draft_called``).  "Ran" is said
+    of those alone -- it is read from the calls, never from the plan.  A request that ends at its first new token runs
+    the head of no pass, and behind a prompt of one token no pass at all: the blocks no pass called are named as that,
+    and where none was called the line says what the plan selected and that none of it ran.
+
+    ``judged``: the blocks of the drafter's plan a call of which the run's checks held against the reference, on their
+    line of the drafter's passes (``Checks.drafter_judged``; of a run of several prompts, by the checks of any of them,
+    as ``called`` is over its prompts).  "Judged" is said of those alone -- it is read from the checks, never from the
+    plan -- and a block on a kernel of which they judged no call is named as that.
+
+    A block is on its chain for one of two reasons, and each is said of the blocks it is true of: the rows of the
+    drafter's table that serve this run name no kernel for it (``NO_KERNEL_ROW``), or the table has a kernel row for it
+    and the run selected the chain with ``--provider``.  Where no block the line counts is on a chain it says so in
+    the place of the count."""
+    plan, table = session.draft_plan, session.drafter.provider_table
+    parts = plan.parts()
+    ran = [part for part in parts if part[1] in called]
+    idle = [label for label, name, _, _, _ in parts if name not in called]
+    of = ran or parts  # what the line counts: the blocks a pass called, or -- where no pass ran -- the blocks of the plan
+    on = [(label, name) for label, name, _, row, block in of if not row.fallback and block.provider != "PyTorch"]
+    served = [label for label, _ in on]
+    chains = [label for label, _, _, row, _ in of if row.fallback]
+    chosen = [label for label, name, _, row, _ in of if row.fallback and name in plan.overridden and any(not other.fallback for other in table[name])]
+    unrowed = NO_KERNEL_ROW if not chosen else NO_KERNEL_ROW.replace("for them", "for the others")
+    own = [label for label, _, _, row, _ in of if not row.fallback and label not in served]
+    if not ran:  # the request ended before any pass: what the plan selected, and no word that says it ran
+        why = f"{', '.join(chosen)} selected there with --provider" if chosen else ""
+        why += ("; " if why else "") + unrowed if len(chosen) < len(chains) else ""
+        kernels = f"provider kernels for {len(served)} of its {len(parts)} blocks ({', '.join(served)})" if served else "no provider kernel"
+        on_chains = f"reference chains for {len(chains)} ({why})" if chains else "a reference chain for none"
+        return (
+            f"the drafter made no pass in this run and none of its blocks was called: its plan selected {kernels}, "
+            f"{on_chains} and PyTorch's own launches for {len(own)} ({', '.join(own)})"
+        )
+    # a run that ended before a whole pass -- the passes over a prompt have no head -- called some blocks of the plan and not the others
+    uncalled = f"; no pass of this run called the other {len(idle)} block{'s' if len(idle) > 1 else ''} of its plan ({', '.join(idle)})" if idle else ""
     if not served:
-        return f"the drafter ran on reference blocks: none of its blocks was compared with a provider ({NO_KERNEL_ROW})"
-    chains = [label for label, _, _, row, _ in plan.parts() if row.fallback]
-    own = [label for label, _, _, row, _ in plan.parts() if not row.fallback and label not in served]
+        why = f"this run selected the reference block of {', '.join(chosen)} with --provider" if chosen else ""
+        why += ("; " if why else "") + unrowed if len(chosen) < len(chains) else ""
+        return f"the drafter ran on reference blocks: none of its blocks was compared with a provider ({why}){uncalled}"
+    why = f"{', '.join(chosen)} selected there with --provider" if chosen else ""
+    why += ("; " if why else "") + unrowed if len(chosen) < len(chains) else ""
+    compared, missed = [label for label, name in on if name in judged], [label for label, name in on if name not in judged]
+    held = "judged against the reference on the line of the drafter's passes"
+    if not compared:
+        held = "no call of them was judged against the reference by the checks above"
+    elif missed:
+        held = f"{', '.join(compared)} {held}, no call of {', '.join(missed)} judged there"
+    on_chains = f"{len(chains)} on reference chains ({why})" if chains else "none on a reference chain"
     return (
-        f"the drafter ran {len(served)} of its {len(plan.parts())} blocks on provider kernels ({', '.join(served)}: judged against the reference on "
-        f"the line of the drafter's passes), {len(chains)} on reference chains ({NO_KERNEL_ROW}) and {len(own)} on PyTorch's own call "
-        f"({', '.join(own)})"
+        f"the drafter ran {len(served)} of its {len(parts)} blocks on provider kernels ({', '.join(served)}: {held}), "
+        f"{on_chains} and {len(own)} on PyTorch's own launches, which a recorded step can hold ({', '.join(own)}){uncalled}"
     )
 
 
@@ -917,6 +989,18 @@ def _draft_run(args) -> int:
         for flag, path in (("--dump-tokens", args.dump_tokens), ("--text-out", args.text_out)):
             if path is not None:
                 _writable(flag, path)
+        perf_draft = report = None
+        if args.perf:  # the report file's name is fixed now: one that exists is never written over, and that is known before the load
+            perf_draft = importlib.import_module("model_samples.perf_draft")  # the mode's module: an ordinary run does not import it
+            report = perf_draft.default_report_name() if args.perf_report is None else args.perf_report
+            _writable("--perf-report", report)
+            if os.path.exists(report):
+                raise ValueError(f"--perf-report {os.path.basename(os.path.normpath(report))}: the file exists, and a report file is never written over")
+            for flag, path in (("--dump-tokens", args.dump_tokens), ("--text-out", args.text_out)):
+                if path is not None and os.path.realpath(path) == os.path.realpath(report):  # written behind the report, over it
+                    raise ValueError(
+                        f"--perf-report and {flag} name one file, {os.path.basename(os.path.normpath(report))}: a report file is never written over"
+                    )
         if real and args.text_out is None and sys.stdout is None:  # closed before the process started (>&-): known now, said now
             raise ValueError("standard output is closed and the generated text has nowhere to go; redirect it, or name a file with --text-out")
         if args.speculative_config is not None:  # a client's object: the one that is read, key by key
@@ -930,12 +1014,14 @@ def _draft_run(args) -> int:
             config = {**json.loads(serving_options.SPECULATIVE_DEFAULT), "num_speculative_tokens": args.draft_tokens}
             drafted, config_line = serving_options.parse_speculative_config(json.dumps(config), f"--draft-tokens {args.draft_tokens}")
         every = 2 + drafted * (drafted + 1) // 2  # the new tokens a schedule needs to keep every count once
-        if not real and not args.forced:
+        if not real and not args.forced and not args.perf:  # the performance mode's count is the one that was typed: it is never raised
             args.force_tokens = max(args.force_tokens, every)
         if not real and args.force_tokens < every:
+            typed = f"--perf-steps {args.perf_steps}" if args.perf else f"--force-tokens {args.force_tokens}"
+            least = f": --perf-steps {every - 1} or more, the count behind a request's first new token" if args.perf else ""
             raise ValueError(
-                f"--force-tokens {args.force_tokens}: the seeded run schedules its steps to keep 0 to {drafted} drafted tokens in turn and needs "
-                f"{every} new tokens to keep every count once"
+                f"{typed}: the seeded run schedules its steps to keep 0 to {drafted} drafted tokens in turn and needs "
+                f"{every} new tokens to keep every count once{least}"
             )
         if real:  # the text side and the description of the checkpoint and of its drafter: config and shard headers, no weights
             describing = time.perf_counter()
@@ -1023,9 +1109,15 @@ def _draft_run(args) -> int:
         check_kernels=args.check_kernels,
     )
     # the plain session loads: it is handed the checkpoint.  It makes the token stream of a seeded run and is what every run is compared with
-    plain = Session(model, text, checkpoint=checkpoint, record_steps=1 if real else None, **common)
+    # ... on the model's rows alone: a --provider that names a block of the drafter selects a row of the drafter's plan, which the
+    # session with the drafter resolves; a name neither table holds is that session's to refuse, with the blocks of both tables
+    of_model = {block: key for block, key in overrides.items() if block in model.provider_table}
+    plain = Session(model, text, checkpoint=checkpoint, record_steps=1 if real else None, **{**common, "overrides": of_model})
     recorded = max(DRAFT_CHECKED_PROMPT_STEPS, DRAFT_TRACED_STEPS) if real else None
-    session = Session(model, text, share=plain, draft_tokens=drafted, drafter=drafter, record_steps=recorded, **common)
+    # the sample's stack records the verify step and the prompt's decode step of the session with the drafter; its passes are launched from Python.
+    # The performance mode with draft tokens records no step: every step of it is launched from Python, which is what its report says
+    capture = args.stack == SAMPLE_STACK and not args.no_capture and not args.perf
+    session = Session(model, text, share=plain, draft_tokens=drafted, drafter=drafter, record_steps=recorded, capture=capture, **common)
     if args.stack != "reference":  # said before a phase that prints nothing, outside its timed interval
         _say(
             f"{DRAFT_TAG} planning: on a GPU an entry of this stack builds its kernel for each kind of step now, before anything is loaded "
@@ -1058,8 +1150,17 @@ def _draft_run(args) -> int:
         _say(f"{DRAFT_TAG} ERROR {error}")
         return 1
     _say(f"{DRAFT_TAG} {environment.header()}")
-    _say(f"{DRAFT_TAG} clock not locked: timings are for orientation only | reference precision {args.reference_precision}")
+    clock = "clock not locked: timings are for orientation only"
+    if args.perf_clock_lock is not None:  # a declaration of the performance mode: its report holds it against the clock it observes
+        clock = f"clock lock declared: {args.perf_clock_lock} MHz, set outside this sample, which sets no clock"
+    _say(f"{DRAFT_TAG} {clock} | reference precision {args.reference_precision}")
     _say(f"{DRAFT_TAG} {serving_options.speculative_line([(request.shown, int(ids.numel())) for request, (ids, _, _) in zip(requests, sets)], drafted)}")
+    protocol = observer = None
+    if args.perf:  # before the load: what the mode will run, a rule and counts; the GPU and the host before the load -- nothing is set
+        protocol = perf_draft.Protocol(args.perf_warmup, args.perf_steps, args.perf_requests)
+        _say(f"{DRAFT_TAG} {perf_draft.line(protocol, drafted, int(sets[0][0].numel()))}")
+        observer = perf_draft.Observer(device, args.perf_clock_lock)
+        observer.read("before the load")
     _say()
     _say("\n".join(tables))
     if session.check_kernels:  # the kernel table of the verify plan, first part: from the plan alone, before the load
@@ -1068,17 +1169,23 @@ def _draft_run(args) -> int:
     session.load()  # the drafter is loaded here, with the model's embedding table
     _say(f"{DRAFT_TAG} {plain.stages.line()}")
     _say(f"{DRAFT_TAG} the session with the drafter: {session.stages.line()}")
-    _say(f"{DRAFT_TAG} {_draft_launch_line(session, args.stack)}")
+    _say(f"{DRAFT_TAG} {_draft_launch_line(session, args.stack, args.no_capture, mode=args.perf)}")
     if session.check_kernels:  # second part: what the entries, now built, state about their launches
         _say(census.stated(session.plan))
 
     passed, judged, digest, dumped, unobserved = True, 0, hashlib.sha256(), [], ""
-    sink = serving_options.TextSink(args.text_out, streamed=not args.no_stream)
+    # the drafter's blocks a call of which the checks of a prompt judged against their reference chains: what the last line says was
+    # judged.  Over the prompts of the run, as the blocks its passes called are (``Session.draft_called``): a block that a pass of one
+    # prompt ran and that prompt's checks did not judge fails the run there, by a line of those checks
+    compared = ()
+    sink = serving_options.TextSink(args.text_out, streamed=not args.no_stream and not args.perf)  # the mode writes the text once, behind its report
     vocab = model.geometry.vocab
+    outcome = None  # of the performance mode
     for index, (prompt, seconds, rule) in enumerate(sets):
         if index:  # a session keeps nothing between two prompts
             _say()
             session.reset(fresh=True)
+            session.record_step()  # of a session that replays: the fresh state's steps, recorded in front of the request
         if real:
             _say(f"prompt {index + 1} of {len(sets)}        {int(prompt.numel())} tokens")
         stream, forced = None, None
@@ -1092,11 +1199,37 @@ def _draft_run(args) -> int:
             forced = torch.tensor(table, dtype=torch.int32, device=session.device)  # every scheduled window of the run: one copy, before the first step
         session.new_report()
         session.report().text_path.update(seconds)
-        produced, kept, scheduled = _speculate(session, text, rule, prompt, sampling, forced, sink)
-        ok, blocks_judged = _check(session, plain, tie_out, produced, scheduled, stream, int(prompt.numel()), real)
+        owed = [] if args.perf else None  # the text of the mode's checked request: written behind the mode's report
+        produced, kept, scheduled = _speculate(session, text, rule, prompt, sampling, forced, sink, traced=not args.perf, later=owed)
+        ok, blocks_judged, of_drafter = _check(session, plain, tie_out, produced, scheduled, stream, int(prompt.numel()), real, deferred=args.perf)
+        if args.perf:  # the mode behind its checked request: the warm-up and the timed requests, the traced request, the kernel check, the report
+            outcome = perf_draft.run(
+                session,
+                prompt,
+                (produced, kept),
+                protocol,
+                sampling.accepted,
+                _say,
+                name=name if real else f"{model.name}, reduced model",
+                facts=facts,
+                environment=environment,
+                report=report,
+                held=ok,
+                judged=blocks_judged,
+                forced=forced,
+                traced_steps=DRAFT_TRACED_STEPS,
+                tag=DRAFT_TAG,
+                real=real,
+                source=requests[0].shown,
+                observer=observer,
+                sink=sink,
+                text=owed[0] if owed else None,
+            )
+            ok = outcome.passed
         passed, judged = passed and ok, judged + blocks_judged
+        compared = tuple(dict.fromkeys((*compared, *of_drafter)))
         if session.check_kernels:
-            unobserved = unobserved or session.traced.unobserved
+            unobserved = unobserved or (outcome.unobserved if args.perf else session.traced.unobserved)
         digest.update(b"".join(int(i).to_bytes(4, "little") for i in produced))
         dumped.append({"sequences": 1, "prompt": index, "prompt_ids": [[int(i) for i in prompt]], "ids": [produced], "kept": kept})
     if checkpoint is not None:
@@ -1110,6 +1243,16 @@ def _draft_run(args) -> int:
         f"{DRAFT_TAG} GPU memory: PyTorch peak {peak:.2f} GiB allocated, {reserved:.2f} GiB reserved; in use on the device grew by {grown:.2f} GiB "
         "since the plan (PyTorch's pool, CUDA libraries and kernel reservations of this process; other processes' changes included)"
     )
+    if session.pool_bytes:  # what the recordings took, by the kind of step, beside what the plan counted for them: each sequence a pool of its own
+        pools = session.pool_of  # the largest of each kind: a recording is released with its state, its figure stays
+        both = "prompt" in pools  # the prompt's decode step was recorded too
+        took = f"{pools.get('verify', 0) / mib:,.0f} MiB for the verify step"
+        if both:
+            took += f" and {pools['prompt'] / mib:,.0f} MiB for the prompt's decode step"
+        _say(
+            f"{DRAFT_TAG} recorded {'steps, memory in pools of their own' if both else 'step, memory in a pool of its own'}: {took} "
+            f"(PyTorch's reservation behind a recording less in front of it; the plan counted {session._recorded_bytes() / mib:,.0f} MiB)"
+        )
     allowance = getattr(model, "first_launch_reserve", {}).get(f"cc{facts.cc[0]}.x", 0)
     for kind, plan in (("the plain decode step", plain.plan), ("the verify step", session.plan), ("the prompt's decode step", session.prefill_plan)):
         for name, block in plan.items():
@@ -1119,6 +1262,8 @@ def _draft_run(args) -> int:
                 allowed = f"the plan allowed {allowance / mib:,.0f} MiB on this class" if allowance else "the plan allows none on this class"
                 _say(f"{DRAFT_TAG} first launch of {name} ({kind}), device memory outside PyTorch's pool: {forms} (measured in this process; {allowed})")
     unwritten = []  # what a flag asked for and is not there
+    if outcome is not None and outcome.unwritten:  # the report file of the performance mode
+        unwritten.append(outcome.unwritten)
     if sink.error:  # the reader of standard output went away, or the file of --text-out stopped taking text
         unwritten.append(f"the generated text could not be written to {sink.name}: {sink.error}")
     if args.dump_tokens is not None:
@@ -1129,7 +1274,7 @@ def _draft_run(args) -> int:
             _say(f"{DRAFT_TAG} token ids and kept counts of {len(dumped)} prompt(s) written to {os.path.basename(args.dump_tokens)}")
     weights = "checkpoint weights, greedy decoding" if real else "seeded weights: the output is not language"
     _say(f"{DRAFT_TAG} {weights}; ids hash {digest.hexdigest()[:12]}")
-    _say(f"{DRAFT_TAG} {_drafter_line(session)}")
+    _say(f"{DRAFT_TAG} {_drafter_line(session, compared, tuple(session.draft_called))}")
     verdict = _verdict(args.stack, passed, judged, unobserved)
     if unwritten:  # the run is done and its verdict stands, but what was asked for is not there
         _say(f"{DRAFT_TAG} ERROR {'; '.join(unwritten)} (the run itself: {verdict})")
