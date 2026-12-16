@@ -4,6 +4,63 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### dSink of the FROST backward (2026-12-15 PT)
+
+`sdpa/frost/test_sdpa_bwd_dsink_repeat.py::test_frost_dsink_repeats_and_matches_fp64` (L0, 4 cells) builds a
+deterministic sink backward, BF16, causal, 8/2 heads, D128 and D256, dense BSHD (3 x 320 tokens) or packed THD (300, 1,
+129 tokens at element ragged offsets with 7 rows of 1e4 between sequences, token-major Stats). O and Stats come from an
+FP64 reference, so the test needs no forward engine. For every FROST plan: dSink within a relative 1e-2 of FP64 and
+`assert_replays` (four launches, NaN-filled outputs, a 0xFF workspace) bitwise equal to the first launch on dQ / dK / dV
+/ dSink. The sink cells of the pairing test below also check that a sink graph keeps every FROST engine its no-sink twin
+is offered.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| A100 (SM80) | cuDNN 9.30.0.26, CuTe DSL 4.8.0, torch 2.14.1+cu130 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_bwd_dsink_repeat.py` + the SM80 sink tests (`-k "sink or dsink"`) | 16 passed (dense and THD) |
+| L40S (SM89) | same | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_bwd_dsink_repeat.py sdpa/frost/test_sdpa_bwd_sm89.py` | 288 passed (dense and THD) |
+| H100 (SM90) | same | `pytest -m L0 sdpa/frost/test_sdpa_bwd_dsink_repeat.py sdpa/frost/test_sdpa_bi_fwd_det_bwd.py sdpa/frost/test_sdpa_bwd_sm90.py` | 161 passed, 14 skipped (THD: `sdpa_bwd_sm90` serves dense only), 12 xfailed (backend dSink) |
+| B200 (SM100, 1000 W) | cuDNN 9.30.0.26 and 9.24.0.43, same | `pytest -m L0 sdpa/frost/test_sdpa_bwd_dsink_repeat.py sdpa/frost/test_sdpa_bi_fwd_det_bwd.py sdpa/frost/test_sdpa_bwd_d256_sm100.py sdpa/frost/test_sdpa_bwd_d128_sm100.py sdpa/frost/test_sdpa_bwd_explicit_engines.py sdpa/frost/test_sdpa_bwd_dsl_sm107.py` | 613 passed, 262 skipped, 12 xfailed (9.30); 611 passed, 270 skipped, 6 xfailed (9.24); dSink cells pass dense and THD. One failure on each, the stale `test_dense_graph_declines[Sink]`, fixed in this PR and passing on H100 |
+| B300 (SM103, 1100 W) | same | same | same counts as B200 |
+| GR100 (SM107, 212 SMs) | cuDNN 9.27.0, FlashInfer Rubin image | `pytest -m L0 sdpa/frost/test_sdpa_bwd_dsink_repeat.py sdpa/frost/test_sdpa_bi_fwd_det_bwd.py sdpa/frost/test_sdpa_bwd_dsl_sm107.py sdpa/frost/test_sdpa_bwd_d128_sm100.py` | dense dSink cells and the FROST pairing sink cells (D64 / D128) pass; THD skipped (no deterministic FROST THD row at D128 / D256); 8 xfailed (backend engines 17 / 7 dSink) |
+
+Not covered: goldens, SM120 (its rows keep their own fixed-order dSink), FP8 rows (they decline sinks), SM107 D192/V128
+(20610 serves sinks through the pass, dense and deterministic packed THD, with no replay case), and dSink batch
+invariance (not promised).
+
+### Batch-invariant forward paired with the deterministic backward (2026-12-15 PT)
+
+`sdpa/frost/test_sdpa_bi_fwd_det_bwd.py::test_bi_forward_feeds_deterministic_backward` (L0, 24 cells) builds
+`pygraph.sdpa` with the `BATCH_INVARIANT` note and feeds its O and FP32 Stats to `pygraph.sdpa_backward` with
+`use_deterministic_algorithm=True`. Cells: dense BSHD (3 x 640 tokens) and packed THD (700, 257, 1, 130 tokens, element
+ragged offsets, token-major Stats), causal, 8/2 heads, FP16 and BF16, D64 / D128 / D256, with and without a sink. For
+every plan the backward offers:
+
+- an FP64 autograd reference per sequence (error over the batch-wide gradient scale; dSink over its own scale);
+- `assert_replays` (four launches under side-stream work, NaN-filled outputs, a 0xFF workspace) on dQ / dK / dV, equal
+  to the first launch;
+- inputs (Q, K, V, dO, O, Stats) unchanged;
+- batch isolation: sequence 1's forward O / Stats and dQ / dK / dV bytes are unchanged when every other sequence's
+  Q / K / V / dO is redrawn.
+
+With a sink, a backend plan whose dSink moves between launches (within a relative 1e-5) makes the cell xfail; a FROST
+plan doing so fails. Packed THD with a sink skips below cuDNN 9.26, where no plan exists.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| H200 (SM90, 700 W) | cuDNN 9.30.0.26, CuTe DSL 4.8.0, torch 2.14.1+cu130, FE develop `2d08de8353` + this test | `pytest -m L0 -rxs sdpa/frost/test_sdpa_bi_fwd_det_bwd.py` | 12 passed, 12 xfailed (dSink on engines 6 / 7) |
+| H200 | cuDNN 9.24.0.43, same | same | 12 passed, 6 xfailed, 6 skipped (THD + sink) |
+| B200 (SM100, 1000 W) | cuDNN 9.30.0.26, same | same | 12 passed, 12 xfailed (dSink on engines 5 / 7) |
+| B200 | cuDNN 9.24.0.43, same | same | 12 passed, 6 xfailed, 6 skipped (THD + sink) |
+| B300 (SM103, 1100 W) | cuDNN 9.30.0.26, same | same | 12 passed, 12 xfailed (dSink on engines 5 / 7) |
+| DRIVE P2021 (SM100, 68 SMs) | cuDNN 9.30.0.26, same | same | 12 passed, 12 xfailed |
+
+Plans exercised: SM90 `sdpa_bwd_sm90` (dense, no sink) and backend engines 6 and 7; SM100 / SM103
+`sdpa_bwd_sm100_d128_pair` (dense D64 / D128, no sink), `sdpa_bwd_sm100_d256` (dense and THD at all three widths, no
+sink) and backend engines 5 and 7.
+
+Not covered: SM107 (no Rubin host was free; the CI lane runs it), goldens, general batch invariance of the backward
+(not promised), empty sequences, paged K/V, windows and FP8.
+
 ### SM100/SM103 D128 MXFP8 backward, runtime attn_scale (2026-12-15 PT)
 
 `sdpa_bwd_sm100_d128_mxfp8` (20637) now takes a pass-by-value FP32 `attn_scale` as a launch argument of its prep, dK/dV

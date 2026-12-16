@@ -52,6 +52,28 @@ port against the workspace, and a gradient against the other gradients, by the s
 launch-time checks cover its first element only. Detectors: `test_sdpa_bwd_thd_capacity.py` and
 `test_bucketed_gradients_are_checked_pairwise_on_every_row` in `test_sdpa_native_bwd_binding.py`.
 
+## Attention sinks in the backward
+
+A backward row with `Capabilities.dsink_pass` serves `sink_token` and `dSink_token` with its unchanged chain: Stats from
+a sink forward already include the sink, so its dQ / dK / dV are those of the sink graph. The lowering builds the row
+without the sink ports and appends fixed-order launches on the same stream ([pass](../../bwd/dsink_pass.py),
+[kernels](../../bwd/kernels/dsink_pass.py)): per-warp FP32 partials of `exp(sink - Stats) * rowsum(dO * O)` over
+64-token chunks (dense: `B * S_q` tokens; THD: the packed live tokens, after a one-warp prefix scan of the Q lengths),
+then one warp per head folds them in index order. dSink therefore repeats bitwise on every launch; it sums over every
+sequence, so it is not batch-isolated. The pass reads O and dO once more and adds `16 * H_q * ceil(T / 64)` bytes
+(plus `4 * (B + 1)` under THD) after the row's workspace, `T` being `B * S_q` or the declared Q token total. Dense ports
+use their declared strides; THD ports are addressed at their bound ragged offsets, so gaps between sequences are not
+read.
+
+Rows: SM90 **20634**, SM100/SM103 **20607** and **20629**, SM107 **20629**, **20632**, **20633** and **20610** on every
+sink graph (`dsink_pass="always"`); SM80 and SM89 (all bodies) under `use_deterministic_algorithm` only
+(`"deterministic"`): without it their chain keeps its own dSink, one atomic per batch and head. The SM120 rows compute
+dSink in their own fixed-order chain. Detectors:
+[test_sdpa_bwd_dsink_repeat.py](../../../../../test/python/sdpa/frost/test_sdpa_bwd_dsink_repeat.py) (every FROST
+deterministic sink plan: FP64 dSink and bitwise replay, THD with gaps) and the sink cells of
+[test_sdpa_bi_fwd_det_bwd.py](../../../../../test/python/sdpa/frost/test_sdpa_bi_fwd_det_bwd.py) (a sink graph keeps
+every FROST engine its no-sink twin is offered).
+
 ## Compile target on a host with different GPUs
 
 The CuTe DSL builds a kernel for CUDA device 0 unless `CUTE_DSL_ARCH` names

@@ -163,16 +163,20 @@ def _same_geometry(actual, expected):
     return tuple((n, st) for n, st in zip(*actual) if n != 1) == tuple((n, st) for n, st in zip(*expected) if n != 1)
 
 
-def bind(spec, facts, workspace_ptr, stream_int, *, scale=None, geometry=None, raw_storage=False):
+def bind(spec, facts, workspace_ptr, stream_int, *, scale=None, geometry=None, raw_storage=False, workspace_guard=None):
     """Validate every operand before launching any stage, including bias initialization."""
     if spec.native_binding:
+        assert workspace_guard is None, "workspace_guard is a Python-binder option"
         pack = _native_pack_from_facts(facts, spec.native_roles)
         return list(spec.native.bind(pack, spec.native_indices, workspace_ptr, stream_int, (), scale, raw_storage, geometry))
-    return _bind_python(spec, facts, workspace_ptr, stream_int, scale=scale, geometry=geometry, raw_storage=raw_storage)
+    return _bind_python(spec, facts, workspace_ptr, stream_int, scale=scale, geometry=geometry, raw_storage=raw_storage, workspace_guard=workspace_guard)
 
 
-def _bind_python(spec, facts, workspace_ptr, stream_int, *, scale=None, geometry=None, raw_storage=False):
-    """Python-owned quantized backward contracts (also the differential test reference)."""
+def _bind_python(spec, facts, workspace_ptr, stream_int, *, scale=None, geometry=None, raw_storage=False, workspace_guard=None):
+    """Python-owned quantized backward contracts (also the differential test reference).
+
+    ``workspace_guard``: ``(ptr, bytes)`` that no operand may overlap, when the launch is one stage of a larger workspace."""
+    guard_ptr, guard_bytes = workspace_guard or (workspace_ptr, spec.workspace_bytes)
     if spec.workspace_bytes > 0 and (not workspace_ptr or workspace_ptr % 16):
         raise ValueError(f"{spec.name} needs an aligned caller workspace")
     frame = []
@@ -241,7 +245,7 @@ def _bind_python(spec, facts, workspace_ptr, stream_int, *, scale=None, geometry
             else:
                 live = op.span
             extent = live * op.itemsize
-        if spec.workspace_bytes > 0 and workspace_ptr < f.ptr + extent and f.ptr < workspace_ptr + spec.workspace_bytes:
+        if guard_bytes > 0 and guard_ptr < f.ptr + extent and f.ptr < guard_ptr + guard_bytes:
             raise ValueError(f"{spec.name}: caller workspace overlaps {name}")
         if name in ("dq", "dk", "dv"):
             gradients.append((name, (f.ptr, extent, op)))
@@ -340,6 +344,16 @@ class PreparedBwdLaunch:
             else:
                 self.spec.fn(*self._native.bind(pack.native, self._native_indices, workspace_ptr, stream_int, tuple(pack.overridden), scale))
             return
+        self.spec.fn(*self._python_frame(pack, workspace_ptr, stream_int, scale))
+
+    def bind(self, pack, workspace_ptr, stream_int, workspace_guard=None):
+        """The validated launch frame without launching (Python-bound specs without a runtime scale)."""
+        assert self._native is None and self._scale_uid is None
+        if self._indices is None:
+            self._indices = [pack.index_of(uid) for uid in self._uids]
+        return self._python_frame(pack, workspace_ptr, stream_int, None, workspace_guard)
+
+    def _python_frame(self, pack, workspace_ptr, stream_int, scale, workspace_guard=None):
         facts = dict(zip(self._roles, facts_of_roles(pack, self._indices)))
         # Graph bindings are raw storage under the declared layout, including
         # strided producer views. Explicit overrides are different: they change
@@ -348,4 +362,4 @@ class PreparedBwdLaunch:
         if pack.overridden:
             overridden = {role for role, index in zip(self._roles, self._indices) if index in pack.overridden}
             geometry = tuple(g if role in overridden else None for role, g in zip(self.spec.roles, self._geometry))
-        execute(self.spec, facts, workspace_ptr, stream_int, scale=scale, geometry=geometry, raw_storage=True)
+        return bind(self.spec, facts, workspace_ptr, stream_int, scale=scale, geometry=geometry, raw_storage=True, workspace_guard=workspace_guard)
