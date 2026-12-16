@@ -643,6 +643,8 @@ def test_the_rows_of_the_verify_entry_and_what_every_other_block_does_at_its_row
     plan, _ = _plan(1, 6, cc=(12, 0), sms=170)
     assert plan.rows["linear_attention.step"].key == "fe.gdn_verify_fused" and plan.rows["attention.gate_quantize"].fallback == "reference chain"
     plan, _ = _plan(1, 6, cc=(10, 3), sms=152)
+    assert plan.rows["linear_attention.step"].key == "fe.gdn_verify_fused" and plan.rows["projection.fp8.in"].key == "fe.fp8_projection_decode"
+    plan, _ = _plan(1, 6, cc=(10, 1), sms=148)  # a 10.x class the in-projection's row does not name: 10.1 stands for one
     assert plan.rows["linear_attention.step"].key == "fe.gdn_verify_fused" and plan.rows["projection.fp8.in"].fallback == "bf16 copy of 8-bit weights"
     with pytest.raises(NotImplementedError, match="cudnn.GdnVerifyFused serves compute capability 10.x or 12.x; this device is 8.0"):
         _plan(1, 6, cc=(8, 0), sms=108)
@@ -1045,8 +1047,17 @@ def test_the_memory_and_the_plans_of_a_state_of_several_tokens(monkeypatch):
     # the out-projection of a verify step: two lines of the plan's table
     full_plan, _ = _plan(1, 6, model=QwenDense())
     assert len([line for line in full_plan.table().splitlines() if line.startswith("  projection.fp8.out")]) == 2
-    # the by-provider line of a verify plan on compute capability 10.0 and on another 10.x class
-    for cc, sms, tokens, frontend in (((10, 0), 148, 6, 7), ((10, 0), 148, 1, 7), ((10, 3), 152, 6, 7), ((10, 3), 152, 1, 6), ((10, 7), 212, 6, 7)):
+    # the by-provider line of a verify plan on the classes the in-projection's row names and on a 10.x class it does not name (10.1 stands for one)
+    stated = (
+        ((10, 0), 148, 6, 7),
+        ((10, 0), 148, 1, 7),
+        ((10, 3), 152, 6, 7),
+        ((10, 3), 152, 1, 7),
+        ((10, 7), 212, 6, 7),
+        ((10, 1), 148, 6, 6),
+        ((10, 1), 148, 1, 6),
+    )
+    for cc, sms, tokens, frontend in stated:
         line = _plan(1, tokens, "fe-entries", cc=cc, sms=sms, model=QwenDense())[0].by_provider()
         assert line == f"by provider: cuDNN FE {frontend} | fallbacks 4 (cuBLAS over copies 3, PyTorch chains 1) | PyTorch 2", (cc, tokens)
         assert " | FlashInfer 4 | " in _plan(1, tokens, cc=cc, sms=sms, model=QwenDense())[0].by_provider(), "native: the library's four rows beside them"
@@ -1235,12 +1246,15 @@ def test_the_rows_of_the_out_projection_of_a_verify_step():
         FA_OUT: f"{FA_OUT} 1 FlashInfer flashinfer.gemm.bmm_fp8 any row count, weight 5120 x 6144 none; unverified in CI",
     }
     assert plan.by_provider() == "by provider: cuDNN FE 7 | FlashInfer 4 | PyTorch 2 | unverified in CI: 4"
-    other_class = "by provider: cuDNN FE {} | FlashInfer 4 | fallbacks 1 (cuBLAS over copies 1) | PyTorch 2 | unverified in CI: 4"
-    assert _plan(1, 6, cc=(10, 3), sms=152)[0].by_provider() == other_class.format(7)
-    assert _plan(1, 1, cc=(10, 3), sms=152)[0].by_provider() == other_class.format(6)
+    # compute capability 10.3 and 10.7, which the in-projection's row names too: the line of 10.0 at either step shape
+    for cc, sms in (((10, 3), 152), ((10, 7), 212)):
+        assert _plan(1, 6, cc=cc, sms=sms)[0].by_provider() == _plan(1, 1, cc=cc, sms=sms)[0].by_provider() == plan.by_provider(), cc
+    # a 10.x class no row of the projection entry names (10.1 stands for one): the in-projection on its multiply over a copy at either step shape
+    other_class = "by provider: cuDNN FE 6 | FlashInfer 4 | fallbacks 1 (cuBLAS over copies 1) | PyTorch 2 | unverified in CI: 4"
+    assert _plan(1, 6, cc=(10, 1), sms=148)[0].by_provider() == _plan(1, 1, cc=(10, 1), sms=148)[0].by_provider() == other_class
     entries = "by provider: cuDNN FE {} | fallbacks 4 (cuBLAS over copies 3, PyTorch chains 1) | PyTorch 2"
     assert _plan(1, 6, "fe-entries")[0].by_provider() == _plan(1, 6, "fe-entries", cc=(10, 3), sms=152)[0].by_provider() == entries.format(7)
-    assert _plan(1, 1, "fe-entries", cc=(10, 3), sms=152)[0].by_provider() == entries.format(
+    assert _plan(1, 1, "fe-entries", cc=(10, 1), sms=148)[0].by_provider() == entries.format(
         6
     ), "the cuDNN Frontend rows alone: the entry of the head's quantise among them"
     full = _plan(1, 6, model=QwenDense())[0]
