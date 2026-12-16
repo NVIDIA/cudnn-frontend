@@ -49,6 +49,30 @@ def walk_domain(facts, pack_gqa) -> bool:
     return split_domain(facts) and 1 < walk_chunks(facts, pack_gqa) < chunk_count(facts)
 
 
+def launch_grid_mismatch(facts, knobs):
+    """Why this placement's launch puts more than GRID_YZ_MAX on gridDim.y or .z, else ``None``. THD launches a flat
+    persistent grid. Under SCHED_POLICY=NATURAL dense or padded Q launches heads on y and batch x the CTA pairs of one row
+    on z: 1 fused, the absolute chunk count under KV_CHUNK_SPLIT=1, ceil(chunks / walk) under KV_CHUNK_SPLIT=2 (the LPT
+    policies launch a flat grid). The split's fixup launches heads on y and batch on z under every policy."""
+    from cudnn.frost.tile_dsl.constants import SCHED_NATURAL
+
+    if facts.thd:
+        return None
+    mode = knobs.kv_chunk_split if knobs is not None else 0
+    walk = walk_chunks(facts, knobs.pack_gqa) if mode == 2 else 1
+    if walk < 1:
+        return None  # an unknown SM count: mismatch() declines the walk
+    pairs = -(-chunk_count(facts) // walk) if mode else 1
+    if mode and max(facts.h_q, facts.b) > GRID_YZ_MAX:
+        return f"the KV_CHUNK_SPLIT fixup launches heads={facts.h_q} and batch={facts.b} on gridDim.y/z, past the CUDA limit of {GRID_YZ_MAX}"
+    if (knobs is None or knobs.sched_policy in (None, SCHED_NATURAL)) and max(facts.h_q, facts.b * pairs) > GRID_YZ_MAX:
+        return (
+            f"SCHED_POLICY=NATURAL launches heads={facts.h_q} and batch x CTA pairs per row={facts.b * pairs} on gridDim.y/z, "
+            f"past the CUDA limit of {GRID_YZ_MAX}; the LPT policies launch a flat grid"
+        )
+    return None
+
+
 def mismatch(facts, knobs):
     if not facts.batch_invariant:
         return "serves only graphs that request the BATCH_INVARIANT numerical note"
@@ -74,14 +98,6 @@ def mismatch(facts, knobs):
                 return "KV_CHUNK_SPLIT needs at least two absolute 512-key chunks"
             if knobs.kv_chunk_split == 2 and not walk_domain(facts, knobs.pack_gqa):
                 return "KV_CHUNK_SPLIT=2 walks consecutive chunks per CTA pair where the one-chunk split overfills a wave of pairs, on a known SM count"
-            from cudnn.frost.tile_dsl.constants import SCHED_NATURAL
-
-            # SCHED_POLICY=NATURAL launches batch x split CTAs on gridDim.z (the LPT policies a flat grid). The generic
-            # launch-grid check reads knobs.split_kv, which lower() fills in only later.
-            walk = walk_chunks(facts, knobs.pack_gqa) if knobs.kv_chunk_split == 2 else 1
-            grid_z = facts.b * -(-chunk_count(facts) // walk)
-            if knobs.sched_policy in (None, SCHED_NATURAL) and grid_z > GRID_YZ_MAX:
-                return f"KV_CHUNK_SPLIT under SCHED_POLICY=NATURAL launches batch x splits={grid_z} on gridDim.z, past the CUDA limit of {GRID_YZ_MAX}"
             if not split_domain(facts):
                 return "KV_CHUNK_SPLIT serves dense or padded queries"
             if knobs.split_kv not in (None, chunk_count(facts)):
