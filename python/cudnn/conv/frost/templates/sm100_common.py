@@ -4,7 +4,7 @@
 """Shared SM100 convolution MMA, swizzle, operand layout, and epilogue datapath helpers."""
 
 from dataclasses import dataclass, replace
-from typing import Literal, Type
+from typing import Type
 
 import cutlass
 import cutlass.experimental.cuda as cuda
@@ -47,15 +47,9 @@ _NON_EPI_REG_COUNT = 64
 _EPI_REG_COUNT = 232
 
 # Epilogue staging constants
-_STMATRIX_ROW_LANES = 16
-_STMATRIX_CHANNEL_HALVES = 2
-_STMATRIX_WORDS = 4
-_STMATRIX_ALIGN_BYTES = 32
-_SWIZZLE_32B_MASK = 128
-_SWIZZLE_32B_SHIFT = 3
-_LDTM_CONTIGUOUS_CHANNELS = 32
-_STORE_SWIZZLED_ALIGN_BYTES = 64
 _WIDE_SUBTILE_N = 64
+_HALF_ROW_LANES = 16
+_CHANNEL_HALVES = 2
 
 
 def _mma_kind_for_dtype(ab_dtype: Type[Numeric]) -> "prims.Tcgen05MMAKind":
@@ -120,39 +114,34 @@ def _to_tensor_map_swizzle(swizzle: "cutlass.Swizzle") -> "cuda.TensorMapSwizzle
 class _EpiDatapath:
     """Single source of truth for the epilogue (TMEM->RMEM->SMEM) datapath.
 
-    One place resolves the ``(m_per_cta, use_2cta, c_dtype.width)`` config into
-    the concrete LDTM shape, store kind, subtile width, and epilogue-warp split.
-    The four decision sites (device SMEM sizing, device epilogue, host attribute
-    setup, host C-descriptor) all read this descriptor instead of recomputing the
-    same predicate chain, so a stale copy can no longer silently transpose or
-    drop the C store.
+    Resolves ``(m_per_cta, cta_tile_n, use_2cta_instrs, c_dtype)`` into the
+    concrete LDTM shape, subtile width, and epilogue-warp split; every path
+    writes SMEM via ``store_swizzled``. The four decision sites (device SMEM
+    sizing, device epilogue, host attribute setup, host C-descriptor) all read
+    this descriptor instead of recomputing the same predicate chain, so a stale
+    copy can no longer silently transpose or drop the C store.
 
-    store_kind selects the SMEM store path:
-      - "stmatrix"  : M==64, 1cta, width>=16  -> stmatrix (16x256b/16x128b LDTM)
-      - "fp8_simt"  : M==64, 1cta, width==8   -> SIMT store_swizzled (16x32bx2)
-      - "swizzled"  : everything else (cfgA M==128, cfgC M==64+2cta) -> 32x32b
+      - cfgB (M==64, 1cta)       : 16x32bx2 (half-row split), warp (4, 1)
+      - cfgC (M==64, 2cta)       : 32x32b, warp (2, 2)
+      - cfgA (M==128, 1cta/2cta) : 32x32b, warp (4, 1)
     """
 
-    store_kind: Literal["stmatrix", "fp8_simt", "swizzled"]
     subtile_n: int
     c_tile_rows: int
     ldtm_shape: str
     ldtm_repx: int
-    ldtm_offset: int
+    ldtm_offset: int | None
     warp_m_count: int
     warp_n_count: int
 
     @property
-    def use_stmatrix(self) -> bool:
-        return self.store_kind == "stmatrix"
-
-    @property
-    def use_fp8_simt(self) -> bool:
-        return self.store_kind == "fp8_simt"
+    def use_half_row_split(self) -> bool:
+        return self.ldtm_offset is not None
 
 
 def _select_epi_datapath(
     m_per_cta: int,
+    cta_tile_n: int,
     use_2cta_instrs: bool,
     c_dtype: Type[Numeric],
     *,
@@ -164,37 +153,24 @@ def _select_epi_datapath(
     field it needs. ``num_epi_warps`` is the structural epilogue-warp count (the
     kernel uses warps 0-3).
     """
-    is_cfgB = m_per_cta == 64 and not use_2cta_instrs
-    if is_cfgB and c_dtype.width >= 16:
+    if m_per_cta == 64 and not use_2cta_instrs:
+        subtile_n = 64 if c_dtype.width <= 16 and cta_tile_n % 64 == 0 else 32
         return _EpiDatapath(
-            store_kind="stmatrix",
-            subtile_n=(128 // c_dtype.width) * 2,
-            c_tile_rows=m_per_cta,
-            ldtm_shape="16x256b" if c_dtype.width == 16 else "16x128b",
-            ldtm_repx=2,
-            ldtm_offset=0,
-            warp_m_count=num_epi_warps,
-            warp_n_count=1,
-        )
-    if is_cfgB and c_dtype.width == 8:
-        return _EpiDatapath(
-            store_kind="fp8_simt",
-            subtile_n=64,
+            subtile_n=subtile_n,
             c_tile_rows=m_per_cta,
             ldtm_shape="16x32bx2",
-            ldtm_repx=32,
-            ldtm_offset=32,
+            ldtm_repx=subtile_n // 2,
+            ldtm_offset=subtile_n // 2,
             warp_m_count=num_epi_warps,
             warp_n_count=1,
         )
     is_cfgC = m_per_cta == 64 and use_2cta_instrs
     return _EpiDatapath(
-        store_kind="swizzled",
         subtile_n=32,
         c_tile_rows=32 * num_epi_warps,
         ldtm_shape="32x32b",
         ldtm_repx=32,
-        ldtm_offset=0,
+        ldtm_offset=None,
         warp_m_count=2 if is_cfgC else num_epi_warps,
         warp_n_count=2 if is_cfgC else 1,
     )
@@ -286,8 +262,8 @@ class MNMajorOperandLayout:
 
 def _select_wide_epi_datapath(config: ConvTileConfig, output_dtype: Type[Numeric]) -> _EpiDatapath:
     """Upgrade the swizzled epilogue to 64-column subtiles when dtype and TILE_N allow."""
-    epi_datapath = _select_epi_datapath(config.cta_tile_m, config.use_2cta_instrs, output_dtype)
-    if epi_datapath.store_kind == "swizzled" and output_dtype.width <= 16 and config.cta_tile_n % (epi_datapath.warp_n_count * _WIDE_SUBTILE_N) == 0:
+    epi_datapath = _select_epi_datapath(config.cta_tile_m, config.cta_tile_n, config.use_2cta_instrs, output_dtype)
+    if not epi_datapath.use_half_row_split and output_dtype.width <= 16 and config.cta_tile_n % (epi_datapath.warp_n_count * _WIDE_SUBTILE_N) == 0:
         return replace(epi_datapath, subtile_n=_WIDE_SUBTILE_N, ldtm_repx=_WIDE_SUBTILE_N)
     return epi_datapath
 

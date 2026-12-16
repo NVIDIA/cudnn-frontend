@@ -452,7 +452,7 @@ def test_frost_dgrad_all_dtypes(monkeypatch, dtype, output_dtype, minimal):
     torch.testing.assert_close(dx.float(), reference(dy, w, dx.shape, padding=(1, 1, 1), output_dtype=output_dtype).float(), atol=0, rtol=0)
 
 
-# All geometric knob combinations, including dtype-dependent epilogue refusals.
+# All geometric knob combinations, including epilogue band-width refusals.
 CONFIGS = [(m, n, red, group) for m in (64, 128) for n in range(32, 257, 32) for red in (64, 128) for group in (1, 2)]
 
 
@@ -465,7 +465,7 @@ def test_frost_dgrad_configuration_sweep(monkeypatch, config, dtype):
     k = cudnn.knob_type
     knobs = {k.TILE_M: m, k.TILE_N: n, k.TILEK: red, k.CTA_GROUP: group}
     # Explicit independent legality oracle for the implemented TMEM/store paths.
-    legal = not (m == 64 and ((group == 2 and n % 64) or (group == 1 and dtype in DTYPES[3:] and n % 64)))
+    legal = not (m == 64 and group == 2 and n % 64)
     if not legal:
         with pytest.raises(ValueError, match="epilogue datapath"):
             prepare(monkeypatch, (1, 80, 1, 3, 37), (144, 80, 1, 1, 1), dtype=dtype, output_dtype=dtype, knobs=knobs)
@@ -700,9 +700,9 @@ def test_frost_dgrad_backward_epilogues(monkeypatch, epilogue):
         (128, 128, 1, torch.bfloat16),  # swizzled 32x32b (subtile_n=64)
         (128, 96, 1, torch.float32),  # swizzled 32x32b (subtile_n=32)
         (64, 128, 2, torch.bfloat16),  # cfgC (2, 2) warp split
-        (64, 64, 1, torch.bfloat16),  # stmatrix 16x256b
-        (64, 64, 1, torch.float32),  # stmatrix 16x128b
-        (64, 64, 1, torch.float8_e4m3fn),  # fp8_simt 16x32bx2
+        (64, 64, 1, torch.bfloat16),  # cfgB 16x32bx2 (subtile_n=64)
+        (64, 64, 1, torch.float32),  # cfgB 16x32bx2 (subtile_n=32)
+        (64, 64, 1, torch.float8_e4m3fn),  # cfgB 16x32bx2 (subtile_n=64)
     ],
 )
 @pytest.mark.parametrize("aux_dtype", DTYPES, ids=lambda dt: "aux-" + str(dt).removeprefix("torch."))

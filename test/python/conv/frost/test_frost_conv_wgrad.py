@@ -543,7 +543,7 @@ def test_frost_wgrad_all_dtypes(monkeypatch, dtype, output_dtype, minimal):
     torch.testing.assert_close(dw.float(), reference(x, dy, dw.shape, output_dtype=output_dtype).float(), atol=0, rtol=0)
 
 
-# All geometric knob combinations, including dtype-dependent epilogue refusals.
+# All geometric knob combinations, including epilogue band-width refusals.
 CONFIGS = [(m, n, red, group) for m in (64, 128) for n in range(32, 257, 32) for red in (64, 128, 256) for group in (1, 2)]
 
 
@@ -557,7 +557,7 @@ def test_frost_wgrad_configuration_sweep(monkeypatch, config, dtype, output_dtyp
     k = cudnn.knob_type
     knobs = {k.TILE_M: m, k.TILE_N: n, k.TILEK: red, k.CTA_GROUP: group}
     # Explicit independent legality oracle for the implemented TMEM/store paths.
-    legal = not (m == 64 and ((group == 2 and n % 64) or (group == 1 and output_dtype in DTYPES[3:] and n % 64)))
+    legal = not (m == 64 and group == 2 and n % 64)
     if not legal:
         with pytest.raises(ValueError, match="epilogue datapath"):
             prepare(monkeypatch, (1, 80, 1, 3, 37), (144, 80, 1, 1, 1), dtype=dtype, output_dtype=output_dtype, knobs=knobs)
@@ -684,6 +684,12 @@ def test_frost_wgrad_operand_descriptor_swizzles():
     assert _select_wgrad_epi_datapath(ConvTileConfig(128, 256, 128, 2), cutlass.BFloat16).subtile_n == 64
     assert _select_wgrad_epi_datapath(ConvTileConfig(128, 256, 128, 2), cutlass.Float32).subtile_n == 32
     assert _select_wgrad_epi_datapath(ConvTileConfig(128, 96, 128, 1), cutlass.BFloat16).subtile_n == 32
+    cfgb_bf16 = _select_wgrad_epi_datapath(ConvTileConfig(64, 256, 128, 1), cutlass.BFloat16)
+    assert (cfgb_bf16.subtile_n, cfgb_bf16.ldtm_shape, cfgb_bf16.ldtm_repx, cfgb_bf16.ldtm_offset) == (64, "16x32bx2", 32, 32)
+    cfgb_fp32 = _select_wgrad_epi_datapath(ConvTileConfig(64, 256, 128, 1), cutlass.Float32)
+    assert (cfgb_fp32.subtile_n, cfgb_fp32.ldtm_shape, cfgb_fp32.ldtm_repx, cfgb_fp32.ldtm_offset) == (32, "16x32bx2", 16, 16)
+    cfgb_fp8_n32 = _select_wgrad_epi_datapath(ConvTileConfig(64, 32, 128, 1), cutlass.Float8E4M3FN)
+    assert (cfgb_fp8_n32.subtile_n, cfgb_fp8_n32.ldtm_shape, cfgb_fp8_n32.ldtm_repx, cfgb_fp8_n32.ldtm_offset) == (32, "16x32bx2", 16, 16)
     smem_cap = 227 * 1024
     assert _WgradKernel(ConvTileConfig(128, 128, 128, 1), cutlass.BFloat16, cutlass.BFloat16, "identity", (), smem_cap).ab_stages == 6
     assert _WgradKernel(ConvTileConfig(128, 256, 128, 2), cutlass.BFloat16, cutlass.BFloat16, "identity", (), smem_cap).ab_stages == 6

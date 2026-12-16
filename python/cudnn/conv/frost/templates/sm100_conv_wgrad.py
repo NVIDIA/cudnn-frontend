@@ -64,7 +64,6 @@ from typing import Any, Callable, Type
 from cuda.bindings import driver as cuda_driver
 import cutlass
 from cutlass import Numeric, utils
-from cutlass._mlir.dialects import llvm
 import cutlass.cute as cute
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 from cutlass.experimental import primitives as prims
@@ -78,12 +77,12 @@ from .epilogue import get_epilogue_op
 from .sm100_common import (
     DEFAULT_CONFIG,
     MNMajorOperandLayout,
+    _BITS_PER_BYTE,
     _ALLOCATOR_WARP_ID,
     _EPI_REG_COUNT,
     _EPI_SYNC_BAR_ID,
     _EPI_THREADS,
     _EpiDatapath,
-    _LDTM_CONTIGUOUS_CHANNELS,
     _MAX_AB_STAGES,
     _MAX_SWIZZLE_BYTES,
     _MBAR_WAIT_TIMEOUT,
@@ -96,13 +95,6 @@ from .sm100_common import (
     _NUM_WARPS,
     _SMEM_ALIGNMENT,
     _SMEM_DESC_UNIT_BYTES,
-    _STMATRIX_ALIGN_BYTES,
-    _STMATRIX_CHANNEL_HALVES,
-    _STMATRIX_ROW_LANES,
-    _STMATRIX_WORDS,
-    _STORE_SWIZZLED_ALIGN_BYTES,
-    _SWIZZLE_32B_MASK,
-    _SWIZZLE_32B_SHIFT,
     _TENSOR_ALIGN_BITS,
     _TENSOR_ALIGN_BYTES,
     _TMEM_ALLOC_BAR_ID,
@@ -110,6 +102,8 @@ from .sm100_common import (
     _TMEM_COLS,
     _TMA_WARP_ID,
     _WARP_SIZE,
+    _HALF_ROW_LANES,
+    _CHANNEL_HALVES,
     _c_smem_swizzle,
     _check_tile_config,
     _mma_kind_for_dtype,
@@ -401,18 +395,19 @@ def _kernel(
         warp_m_idx = warp_idx % epi_datapath.warp_m_count
         warp_n_idx = warp_idx // epi_datapath.warp_m_count
         warp_rows = cta_tile_m // epi_datapath.warp_m_count
-        vec_size = _TENSOR_ALIGN_BITS // c_dtype.width  # one 128-bit store per lane step
-        # Thread -> staging placement for the 16-row fragment datapaths: thread
-        # (warp w, low lane L = thread_idx % 16, half H = (thread_idx // 16) % 2) owns staging
-        # row (w * 16 + L) at channel half H. Deriving it from thread_idx keeps the
-        # byte layout identical for every C dtype because the step scales with
-        # subtile_n. The general (32x32b) paths place row thread_idx instead.
-        if cutlass.const_expr(epi_datapath.use_stmatrix or epi_datapath.use_fp8_simt):
+        # Thread -> staging placement:
+        #   - 16x32bx2 (M==64, 1cta): thread (warp w, low lane L = thread_idx % 16,
+        #     half H = (thread_idx // 16) % 2) owns staging row (w * 16 + L) at
+        #     channel half H (offset H * ldtm_offset).
+        #   - 32x32b (M==128 or 2cta): thread thread_idx owns staging row thread_idx.
+        if cutlass.const_expr(epi_datapath.use_half_row_split):
             smem_thread_offset = (
-                (thread_idx % _STMATRIX_ROW_LANES) * epi_datapath.subtile_n
-                + ((thread_idx // _STMATRIX_ROW_LANES) % _STMATRIX_CHANNEL_HALVES) * (epi_datapath.subtile_n // _STMATRIX_CHANNEL_HALVES)
-                + (thread_idx // _WARP_SIZE) * _STMATRIX_ROW_LANES * epi_datapath.subtile_n
+                (thread_idx % _HALF_ROW_LANES) * epi_datapath.subtile_n
+                + ((thread_idx // _HALF_ROW_LANES) % _CHANNEL_HALVES) * epi_datapath.ldtm_offset
+                + (thread_idx // _WARP_SIZE) * _HALF_ROW_LANES * epi_datapath.subtile_n
             )
+        else:
+            smem_thread_offset = thread_idx * epi_datapath.subtile_n
         if warp_idx == _ALLOCATOR_WARP_ID:
             # tcgen05_alloc is warp-collective and not elect-safe: it must stay
             # outside elect_sync and outside any rank-divergent branch.
@@ -446,12 +441,12 @@ def _kernel(
                     (tmem_raw_addr & 0xFFFF) + acc_stage_idx * cta_tile_n + subtile_idx * epi_datapath.subtile_n,
                     cutlass.Float32,
                 )
-                # 16x32bx2 (fp8) is the only shape that takes a column offset.
+                # offset= is mandatory for 16x32bx2 and None for 32x32b.
                 acc_regs = prims.tcgen05_ld(
                     epi_datapath.ldtm_shape,
                     subtile_tmem_ptr,
                     num=epi_datapath.ldtm_repx,
-                    offset=epi_datapath.ldtm_offset if cutlass.const_expr(epi_datapath.use_fp8_simt) else None,
+                    offset=epi_datapath.ldtm_offset,
                 )
                 # Release the accumulator slot immediately after every register
                 # loaded from it has been read (Rule 11), before SMEM staging and
@@ -467,32 +462,14 @@ def _kernel(
                 prims.cp_async_bulk_wait_group(_NUM_C_STAGES - 1, read=True)
                 cute.arch.sync_warp()
                 # This fragment's staging slot: two of them, swapped per subtile.
+                # Every datapath writes its contiguous per-lane vector with the
+                # same swizzle the host dW descriptor uses.
                 smem_c_stage = smem_c.subview(c_stage_idx * c_stage_elements)
-                if cutlass.const_expr(epi_datapath.use_stmatrix):
-                    # LDTM delivers two interleaved rows per thread, which is the
-                    # 8x8 fragment layout stmatrix consumes: one call writes 16 B
-                    # (4 i32) per thread. store_swizzled cannot express that
-                    # fragment shape, so the SW32 destination address is
-                    # XOR-permuted here (bit 4 ^= bit 7) instead.
-                    packed = cutlass.Array(c_dtype, vec_size, alignment=_STMATRIX_ALIGN_BYTES)
-                    packed[0:vec_size] = epi_regs[0:vec_size].to(c_dtype)
-                    addr = cutlass.Int64(llvm.ptrtoint(cutlass.Int64.mlir_type, smem_c_stage.subview(smem_thread_offset).data_ptr()))
-                    addr = addr ^ ((addr & cutlass.Int64(_SWIZZLE_32B_MASK)) >> cutlass.Int64(_SWIZZLE_32B_SHIFT))
-                    ptr = llvm.inttoptr(llvm.PointerType.get(cutlass.AddressSpace.smem), addr.ir_value())
-                    words = cutlass.Array(packed.ir_value(), dtype=cutlass.Int32, shape=(_STMATRIX_WORDS,), addrspace=packed.space)[0:_STMATRIX_WORDS]
-                    prims.stmatrix(ptr, [words[0], words[1], words[2], words[3]], prims.MMALayout.ROW, shape="m8n8")
-                else:
-                    # 32x32b: thread thread_idx holds subtile_n contiguous channels
-                    # of one staging row. Cast, then write in 128-bit swizzled chunks
-                    # with the same swizzle the host dW descriptor uses.
-                    base_offset = smem_thread_offset if cutlass.const_expr(epi_datapath.use_fp8_simt) else thread_idx * epi_datapath.subtile_n
-                    epilogue_lane_columns = _LDTM_CONTIGUOUS_CHANNELS if cutlass.const_expr(epi_datapath.use_fp8_simt) else epi_datapath.subtile_n
-                    for vec_idx in cutlass.range_constexpr(epilogue_lane_columns // vec_size):
-                        smem_c_stage.subview(base_offset + vec_idx * vec_size).data_ptr().store_swizzled(
-                            epi_regs[vec_idx * vec_size : vec_idx * vec_size + vec_size].to(c_dtype),
-                            alignment=_STORE_SWIZZLED_ALIGN_BYTES,
-                            swizzle=_c_smem_swizzle(c_dtype, epi_datapath.subtile_n),
-                        )
+                smem_c_stage.subview(smem_thread_offset).data_ptr().store_swizzled(
+                    epi_regs.to(c_dtype),
+                    alignment=epi_datapath.ldtm_repx * (c_dtype.width // _BITS_PER_BYTE),
+                    swizzle=_c_smem_swizzle(c_dtype, epi_datapath.subtile_n),
+                )
                 # Make this warp's generic-proxy stores visible to its async proxy (TMA).
                 cute.arch.sync_warp()
                 cute.arch.fence_view_async_shared()
