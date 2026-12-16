@@ -23,6 +23,11 @@ weights:
   the decode steps (``hand-over``: the ids behind every part equal; the distance of the recurrent states printed,
   never gated), and one traced pass whose every linear-attention call launched kernels of the operation's engine
   (``kernels, a pass``: named and counted, never pinned).
+* **the longest pass against smaller passes, at L1** -- one sequence of as many tokens as the configuration admits in one pass (8,192) against
+  the same prompt in passes of 1,024 rows of a second session of the stack (``tie_out.pass_size_checks``): both
+  sides held, so the seven lines byte for byte; the operation at every layer of the one pass and of the eight inside
+  the band of its row (``blocks of a pass``, a line per side); the one pass as the run makes it against the smaller
+  passes (``hand-over``); and that pass traced on its own (``kernels, a pass``).
 * **the hand-over** -- a pass, decode steps behind it under the run's own checks, and the same pass on a state of several
   tokens per sequence with decode steps and ONE verify step behind it: the fused decode step and the fused verify
   step read the state the operation wrote.  Their ids and logits are held to the reference route's -- decode steps
@@ -53,6 +58,7 @@ KEY = "fe.gated_delta_net+torch_ref.gdn_chains"
 ENTRY = "cudnn.linear_attention.gated_delta_net"
 BYTE_LINES = ("recurrent state", "history", "attention cache", "last rows", "first new token")
 LONGEST = "longest"  # in a case: the tokens per sequence of the longest pass at the run's sequences, by the sample's configuration
+SMALLER = 1024  # the rows of the smaller passes the longest pass is held to
 LAYERS = 4  # the last four layers of the published order: three linear-attention layers and one attention layer
 RECURRENT = 3  # ... the linear-attention layers among them: the calls of the operation in a pass
 
@@ -132,6 +138,66 @@ for calls in CASES:
     say(f"[op] case end ({{time.perf_counter() - began:.0f}} s, not a time of the pass)")
     passed = passed and against.ok
     unobserved = unobserved or against.unobserved
+if passed and unobserved:
+    say(f"[op] RAN fe-entries stack (kernels not observed: {{unobserved}})")
+else:
+    say("[op] PASS" if passed else "[op] FAIL")
+raise SystemExit(0 if passed else 1)
+"""
+
+
+SIZES_PROGRAM = """
+import faulthandler, sys, time
+faulthandler.dump_traceback_later({deadline}, exit=True)
+sys.path.insert(0, {package_root!r})
+import cudnn
+assert cudnn.__file__ == {cudnn_file!r}, f'the child imported another cudnn: {{cudnn.__file__}}'
+import torch
+sys.path.insert(0, {models!r})
+import model_samples
+from model_samples import census, tie_out
+from model_samples.qwen_dense import QwenDense
+
+SEQUENCES, SMALLER_ROWS, LAYERS, BLOCK = {sequences}, {smaller_rows}, {layers}, {block!r}
+
+
+def say(text):
+    print(text, file=sys.stderr, flush=True)
+
+
+model = QwenDense.reduced(layers=LAYERS)
+text = model_samples.TextIO.synthetic(model.geometry.vocab)
+# the longest pass at this many sequences is the configuration's (PASS_ROWS and the page of the attention cache)
+full = model.pass_model().chunk(SEQUENCES)
+say(f"[op] the longest pass: {{full}} tokens per sequence, {{full * SEQUENCES:,}} rows")
+generator = torch.Generator().manual_seed(0)
+prompts = [torch.randint(0, model.geometry.vocab, (full,), generator=generator, dtype=torch.int32) for _ in range(SEQUENCES)]
+common = dict(sequences=SEQUENCES, device="cuda:0", capacity=full + 2, prefill="prompt-pass", stack="fe-entries")
+# two sessions of the route on the stack of cuDNN Frontend's entries, on one load: passes of the family's size, and of SMALLER_ROWS rows
+session = model_samples.Session(model, text, **common)
+smaller = model_samples.Session(model, text, share=session, pass_rows=SMALLER_ROWS, **common)
+try:
+    say(session.plan_table([smaller]))
+    of_pass = session.pass_plan(session.pass_chunk)
+    say(census.table(of_pass))
+except NotImplementedError as error:
+    say(f"[op] SKIP {{error}}")
+    raise SystemExit(0)
+{row_or_skip}
+say(f"[op] {{model_samples.check_environment().header()}}")
+session.load()
+smaller.load()
+began = time.perf_counter()
+sizes = tie_out.pass_size_checks(session, smaller, prompts)
+say(f"[op] sizes {{SEQUENCES}} x {{full}} tokens: {{sizes.judged}} lines gated by their bytes or integers")
+say(sizes.text())
+say(f"[op] sizes end ({{time.perf_counter() - began:.0f}} s, not a time of the pass)")
+# the pass as the run makes it, once more, and that pass traced on its own: every call of the operation launched kernels of its engine
+session.prefill(prompts)
+status, unobserved, kernel_lines = tie_out.pass_kernel_check(session)
+for line in kernel_lines:
+    say(line)
+passed = sizes.ok and status != census.FAIL
 if passed and unobserved:
     say(f"[op] RAN fe-entries stack (kernels not observed: {{unobserved}})")
 else:
@@ -262,6 +328,66 @@ def test_a_prompt_pass_of_four_sequences_runs_its_recurrence_on_the_operation():
     cases = [[65], [64, 64]]
     out = _passes(4, cases)
     frost_routing.measured("model sample qwen_dense prompt pass on the operation, 4 sequences: the passes", _kept(out, 4, cases))
+
+
+@pytest.mark.L1
+def test_the_longest_prompt_pass_on_the_operation_is_held_to_passes_of_1024_rows():
+    """One sequence of as many tokens as one pass admits -- 8,192, read from the sample's configuration -- on the operation,
+    against the same prompt in eight passes of 1,024 rows of a second session of the stack on the same load
+    (``tie_out.pass_size_checks``).  Both sides are fed under the hook with the chain's result going on: the seven
+    lines are gated byte for byte, and the operation is judged inside the band of its row at every layer of the one
+    pass and of the eight -- three calls and twenty-four.  ``hand-over`` is the one pass as the run makes it against
+    the smaller passes: the ids behind the prompt equal, the logits in the family's band, no cache row written behind
+    the prompt.  The pass is then traced on its own: every call of the operation launched kernels of its engine.
+    The cell of one sequence at L0 holds the same pass to the decode steps of its tokens; this one holds it to
+    passes of another size, three linear-attention layers deep."""
+    key = "model sample qwen_dense prompt pass on the operation, the longest pass against smaller passes, 1 sequence, stack fe-entries"
+    fields = dict(sequences=1, smaller_rows=SMALLER, layers=LAYERS, block=BLOCK, row_or_skip=_row_or_skip("[op]"))
+    out = area._program(SIZES_PROGRAM, "[op]", key, "run of the longest prompt pass on the operation against smaller passes", **fields)
+    lines = out.splitlines()
+    found = re.search(r"^\[op\] the longest pass: (\d+) tokens per sequence, ", out, re.MULTILINE)
+    assert found, "the run prints the longest pass of its configuration"
+    full = int(found.group(1))
+    count = full // SMALLER
+    assert full % SMALLER == 0 and count > 1, "the longest pass is several passes of the smaller session"
+    assert f"[op] sizes 1 x {full} tokens: 7 lines gated by their bytes or integers" in lines, "both sides held: every line gated"
+    start = lines.index(
+        f"prompt passes against smaller prompt passes (1 sequence, a prompt of {full} tokens fed as {full:,} tokens against {count} x {SMALLER:,} tokens; {LAYERS} layers)"
+    )
+    end = next(i for i in range(start, len(lines)) if lines[i].startswith("[op] sizes end "))
+    body = lines[start + 1 : end]
+    named = {line[2:20].strip(): line for line in body if line.startswith("  ") and not line.startswith("    ")}
+    for name in ("parts", "position", *BYTE_LINES):
+        assert named[name].endswith("    PASS"), named[name]
+    assert all("byte-identical    PASS" in named[name] for name in BYTE_LINES), "the held passes of both sizes are passes of reference chains"
+    of_sides = [line for line in body if line.startswith("  blocks of a pass  ")]
+    assert [line.split(" inside their bands ")[0] for line in of_sides] == [
+        f"  blocks of a pass  1 of 1 kernel row of the passes of up to {full:,} tokens per sequence",
+        f"  blocks of a pass  1 of 1 kernel row of the passes of up to {SMALLER:,} tokens per sequence",
+    ], of_sides
+    assert all(line.endswith("    PASS") for line in of_sides), of_sides
+    judged = [line for line in body if line.split()[:1] == [BLOCK] and "[band: " in line]
+    assert len(judged) == 2 and all(line.endswith("[band: gdn_prompt_op]  PASS") for line in judged), judged
+    assert [int(line.split()[1]) for line in judged] == [RECURRENT, RECURRENT * count], "one call of the operation a linear-attention layer and pass"
+    ratios = [[float(value) for value in re.findall(r"rms ratio ([0-9.e+-]+)", line)] for line in judged]
+    assert all(len(pair) == 2 and all(0.0 <= ratio < 2e-2 for ratio in pair) for pair in ratios), f"inside the operation's band at both sizes: {judged}"
+    assert all("; every other slot untouched; conv history equal; " in line for line in judged), judged
+    assert all("; the codes behind the gated norm the chain's of the block's own rows, byte for byte; " in line for line in judged), judged
+    handed = named["hand-over"]
+    assert handed.endswith("; attention caches: every row behind the prompt byte-identical to the smaller passes'    PASS"), handed
+    assert "against the smaller passes as they are held above: the ids behind 1 of 1 part ends both sides share equal; " in handed, handed
+    kernels = [line for line in lines if line.startswith("  kernels, a pass   ")]
+    assert len(kernels) == 1 and kernels[0].endswith(("    PASS", "    NOT OBSERVED")), kernels
+    assert "the records show " not in kernels[0], f"the records of the traced pass were not cut into its calls: {kernels[0]}"
+    if kernels[0].endswith("    PASS"):
+        assert f"; {RECURRENT} of {RECURRENT} calls of an operation with an engine of its own launched its kernels (1 x {full} tokens)" in kernels[0], kernels[
+            0
+        ]
+    frost_routing.measured(
+        "model sample qwen_dense prompt pass on the operation, 1 sequence: the longest pass against smaller passes",
+        f"{full:,} tokens against {count} x {SMALLER:,}: rms ratios {ratios[0][0]:.2e} (rows), {ratios[0][1]:.2e} (state) in the one pass, {ratios[1][0]:.2e} "
+        f"(rows), {ratios[1][1]:.2e} (state) in the smaller ones; hand-over {handed.rsplit('    ', 1)[-1]}; kernels of a pass {kernels[0].rsplit('    ', 1)[-1]}",
+    )
 
 
 @pytest.mark.L1

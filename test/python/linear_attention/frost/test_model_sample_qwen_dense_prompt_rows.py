@@ -14,8 +14,11 @@ weights, two layers:
   the one pass is held to them.  The measured peak of the pass is inside the allowance the memory sentence counts for
   it, and what is refused beyond 8,192 rows is refused on the device as on the host.
 * **the sample's stack** -- the same prompt as one pass, twelve decode steps on the kernels of the stack behind it under
-  the run's own checks, and the pass against the eight smaller ones: every block of a pass is a reference chain on
-  this stack too, so all seven lines are gated byte for byte.
+  the run's own checks, and the pass against the eight smaller ones.  Where every block of a pass is a reference
+  chain on this stack too, all seven lines are gated byte for byte.  Where the recurrence of a linear-attention layer
+  runs on cuDNN Frontend's operation (the kernel row of a pass, on compute capability 10.0) they are too: both sides
+  are fed with the chain's result going on, the row is judged in its band at every call of both sizes, and the one
+  pass as the run makes it is held to the smaller ones on the line ``hand-over``.
 * **against decode steps** (``L1``) -- the pass of 8,192 rows held directly to 8,192 decode steps of the reference stack
   on the same load, the form the smaller passes are held in; and four sequences of 2,048 tokens against eight passes
   of 256.
@@ -43,6 +46,7 @@ from linear_attention.frost import test_model_sample_qwen_dense as area  # noqa:
 pytestmark = [pytest.mark.gpu_exclusive, pytest.mark.xdist_group(name="gpu_exclusive")]
 
 LINES = ("parts", "position", "recurrent state", "history", "attention cache", "last rows", "first new token")
+KERNEL_ROW = "fe.gated_delta_net+torch_ref.gdn_chains"  # the provider key of the kernel row of a pass, as the run's table of a pass prints it
 BYTE_LINES = LINES[2:]
 
 ROWS_PROGRAM = """
@@ -135,7 +139,8 @@ else:
     say(own.text())
     passed = own.ok and passed
     unobserved = own.unobserved
-# the pass against smaller passes, both fed from a fresh state: every block of a pass is a reference chain, so every line is gated
+# the pass against smaller passes, both fed from a fresh state: both sides go on with reference chains (a kernel row of a pass is judged
+# on lines of its own), so every line is gated
 sizes = tie_out.pass_size_checks(session, smaller, prompts)
 say(sizes.text())
 passed = passed and sizes.ok and sizes.judged == 7
@@ -269,8 +274,10 @@ def test_decode_steps_behind_a_pass_of_8192_rows_on_the_native_stack_pass_the_ch
     positions.  The run's own checks hold the steps: the replayed steps launched again from Python behind the prompt
     fed again by its route, every provider block of the steps against the reference stack, the tokens, the kernels of
     the traced steps; the report names the route and the one part.  The pass itself is held byte for byte against
-    the same prompt in eight passes of 1,024 rows of a second session of this stack: every block of a pass is a
-    reference chain here too and no part is a decode step, so all seven lines are gated."""
+    the same prompt in eight passes of 1,024 rows of a second session of this stack: no part is a decode step and both
+    sides go on with reference chains, so all seven lines are gated.  Where the recurrence of the pass runs on cuDNN
+    Frontend's operation -- the run's own table of a pass names the row -- the comparison judges it in its band at
+    every call of both sizes and holds the one pass as the run makes it to the smaller ones (``hand-over``)."""
     area._needs_the_library()
     out = _largest_pass("native", 1, 8192)
     lines = out.splitlines()
@@ -286,6 +293,15 @@ def test_decode_steps_behind_a_pass_of_8192_rows_on_the_native_stack_pass_the_ch
     assert sum(line.startswith("  tokens  ") and line.endswith("    PASS") for line in lines) == 1
     header = "prompt passes against smaller prompt passes (1 sequence, a prompt of 8192 tokens fed as 8,192 tokens against 8 x 1,024 tokens; 2 layers)"
     compared = _held_byte_for_byte(out, "prompt passes against smaller prompt passes (", header)
+    # the kernel row of a pass, where the run's table of a pass names it: judged at both sizes, and the pass as the run makes it handed over
+    of_sides = [line for line in lines if line.startswith("  blocks of a pass  ")]
+    handed = [line for line in lines if line.startswith("  hand-over  ")]
+    if any(KERNEL_ROW in line for line in lines):
+        assert len(of_sides) == 2 and all(line.endswith("    PASS") for line in of_sides), of_sides
+        assert " of up to 8,192 tokens per sequence inside their bands " in of_sides[0] and " of up to 1,024 tokens per sequence inside " in of_sides[1]
+        assert len(handed) == 1 and handed[0].endswith("    PASS") and "the ids behind 1 of 1 part ends both sides share equal; " in handed[0], handed
+    else:
+        assert of_sides == [] and handed == [], "a pass of reference chains alone has no kernel row to judge"
     _refusals(out)
     observed = [line for line in lines if line.startswith("  kernels  ")]
     frost_routing.measured(

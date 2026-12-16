@@ -191,6 +191,24 @@ def _pair(sequences, capacity, stack="fe-cublas", kernels=False, **more):
     return decode, passes
 
 
+def _two_sizes(sequences, capacity, rows, smaller_rows):
+    """Three sessions of the tiny model on one load, on the CPU: one feeds its prompt through decode steps of the reference
+    stack, two in prompt passes whose linear-attention layers run on the row of the operation, built for passes of
+    ``rows`` and of ``smaller_rows`` rows at most.  -> ``(decode, larger, smaller)``, loaded; to be used inside
+    ``_the_operation_is``, whose stand-in the row calls."""
+    from model_samples import Session, TextIO
+
+    model = _tiny_model()
+    text = TextIO.synthetic(model.geometry.vocab)
+    common = dict(sequences=sequences, stack="reference", device="cpu", capacity=capacity)
+    decode = Session(model, text, **common)
+    routed = [Session(model, text, share=decode, prefill=ROUTE, overrides={BLOCK: KEY}, pass_rows=size, **common) for size in (rows, smaller_rows)]
+    decode.plan_table(routed)
+    for session in (decode, *routed):
+        session.load()
+    return (decode, *routed)
+
+
 def _prompts(sequences, tokens, seed=1, vocab=272):
     generator = torch.Generator().manual_seed(seed)
     return [torch.randint(0, vocab, (tokens,), generator=generator) for _ in range(sequences)]
@@ -728,6 +746,98 @@ def test_the_hand_over_line_is_the_pass_as_the_run_makes_it():
     assert (verdicts["blocks of a pass"], verdicts["hand-over"]) == ("FAIL", "FAIL"), handed
 
 
+def test_a_pass_with_the_row_is_held_at_two_sizes():
+    """``tie_out.pass_size_checks`` on two sessions whose passes run the row, built for passes of 256 and of 64 rows: the form
+    in which the largest pass is held.  Both sides are fed under the hook with the chain's results going on, so the
+    seven lines are of held passes and stay gated byte for byte, and the row is called, and judged, at every layer
+    of every pass of both sizes: ``blocks of a pass`` has a line per side with the block's line under it, and
+    the band's text once.  ``hand-over`` is the larger pass once more as the run feeds it, against the smaller
+    passes as they are held.  A row that is wrong above 64 rows a call -- in the larger pass alone -- fails the
+    larger side's block line and no byte line; a row that is wrong only when the run feeds the prompt fails
+    ``hand-over`` alone."""
+    from model_samples import tie_out
+
+    def sides(checks):
+        return [line for line in checks.lines if line.startswith("  blocks of a pass  ")], [line for line in checks.lines if line.startswith(f"    {BLOCK} ")]
+
+    calls, prompts = [], _prompts(1, 200)
+    with _the_operation_is(_recurrence(calls)):
+        _, larger, smaller = _two_sizes(1, 210, 256, 64)
+        checks = tie_out.pass_size_checks(larger, smaller, prompts)
+        assert checks.lines[0].endswith("fed as 200 tokens against 3 x 64 + 8 tokens; 3 layers)"), checks.lines[0]
+        assert len(calls) == 2 + 4 * 2 + 2, "one call a layer and pass: the held pass of 200 tokens, four held smaller passes, the pass as the run makes it"
+        verdicts = _verdicts(checks)
+        assert checks.ok and checks.judged == 7 and set(verdicts.values()) == {"PASS"}, checks.text()
+        assert list(verdicts) == ["parts", "position", *BYTE_LINES, "blocks of a pass", "hand-over"]
+        assert all("byte-identical    PASS" in _line(checks, name) for name in BYTE_LINES), checks.text()
+        of_sides, judged = sides(checks)
+        assert [line.split(" inside their bands ")[0] for line in of_sides] == [
+            "  blocks of a pass  1 of 1 kernel row of the passes of up to 256 tokens per sequence",
+            "  blocks of a pass  1 of 1 kernel row of the passes of up to 64 tokens per sequence",
+        ], checks.text()
+        assert all(line.endswith("every call from the chain's own state (the lines above are of those held passes)    PASS") for line in of_sides)
+        assert [line.split()[1:3] for line in judged] == [["2", "calls"], ["8", "calls"]] and all(
+            line.endswith("[band: gdn_prompt_op]  PASS") for line in judged
+        )
+        assert checks.lines.count(f"    band gdn_prompt_op: {tie_out.BANDS['gdn_prompt_op']}") == 1
+        handed = _line(checks, "hand-over")
+        assert "against the smaller passes as they are held above: the ids behind 1 of 1 part ends both sides share equal; " in handed, handed
+        assert handed.endswith("; attention caches: every row behind the prompt byte-identical to the smaller passes'    PASS"), handed
+        assert (larger.state.position, smaller.state.position, larger.pass_tap, smaller.pass_tap) == (0, 0, None, None), "both reset, the hooks taken off"
+
+    # wrong above 64 rows a call: the larger pass alone, in the held feed and in the run's
+    def above_a_page(rows, pool, slots):
+        return rows * 1.05 if rows.shape[0] > 64 else rows
+
+    with _the_operation_is(_recurrence(spoil=above_a_page)):
+        _, larger, smaller = _two_sizes(1, 210, 256, 64)
+        wrong = tie_out.pass_size_checks(larger, smaller, prompts)
+        verdicts = _verdicts(wrong)
+        assert not wrong.ok and wrong.judged == 7 and [verdicts[name] for name in ("parts", "position", *BYTE_LINES)] == ["PASS"] * 7, wrong.text()
+        of_sides, judged = sides(wrong)
+        assert [line.rsplit("    ", 1)[-1] for line in of_sides] == ["FAIL", "PASS"], wrong.text()
+        assert judged[0].endswith("[band: gdn_prompt_op]  FAIL") and judged[1].endswith("[band: gdn_prompt_op]  PASS"), wrong.text()
+
+    # exact in every held pass -- two calls of the larger side, eight of the smaller -- and wrong when the run feeds the prompt
+    seen = []
+
+    def as_the_run_feeds_it(rows, pool, slots):
+        seen.append(rows.shape[0])
+        if len(seen) <= 2 + 4 * 2:
+            return rows
+        rows = rows.clone()
+        rows[-1] = -4.0 * rows[-1]
+        return rows
+
+    with _the_operation_is(_recurrence(spoil=as_the_run_feeds_it)):
+        _, larger, smaller = _two_sizes(1, 210, 256, 64)
+        wrong = tie_out.pass_size_checks(larger, smaller, prompts)
+        verdicts = _verdicts(wrong)
+        assert not wrong.ok and [name for name, verdict in verdicts.items() if verdict == "FAIL"] == ["hand-over"], wrong.text()
+        assert [line.rsplit("    ", 1)[-1] for line in sides(wrong)[0]] == ["PASS", "PASS"], wrong.text()
+
+
+def test_the_pass_check_of_a_run_holds_the_row():
+    """``tie_out.pass_checks``, the check a run on the route makes for its own verdict, on a session whose passes run the row:
+    under its first line the seven lines of a held pass, all gated, then ``blocks of a pass`` and ``hand-over``.  A
+    row that writes the null slot of the pool fails the block's line and the check, which is the run's verdict."""
+    from model_samples import tie_out
+
+    with _the_operation_is(_recurrence()):
+        _, passes = _pair(2, 80)
+        checks = tie_out.pass_checks(passes, _prompts(2, 70))
+        assert checks.lines[0] == "pass check (the whole prompt of 70 tokens; the passes of stack fe-cublas against decode steps of the reference stack)"
+        verdicts = _verdicts(checks)
+        assert checks.ok and checks.judged == 7 and set(verdicts.values()) == {"PASS"}, checks.text()
+        assert list(verdicts) == ["parts", "position", *BYTE_LINES, "blocks of a pass", "hand-over"]
+    with _the_operation_is(_recurrence(spoil=DEFECTS["a write to the null slot"][0])):
+        _, passes = _pair(2, 80)
+        wrong = tie_out.pass_checks(passes, _prompts(2, 70))
+        verdicts = _verdicts(wrong)
+        assert not wrong.ok and verdicts["blocks of a pass"] == "FAIL" and [verdicts[name] for name in BYTE_LINES] == ["PASS"] * 5, wrong.text()
+        assert any(line.startswith(f"    {BLOCK} ") and "every other slot WRITTEN" in line for line in wrong.lines), wrong.text()
+
+
 def test_a_row_written_behind_the_prompt_when_the_run_feeds_it_fails_the_hand_over_line(monkeypatch):
     """The hand-over line holds the attention caches behind the prompt too.  The held pass and the feed of the hand-over line
     are two feeds of one prompt, and the seven lines read the first alone.  A pass that writes a key and a value row
@@ -945,8 +1055,9 @@ def test_the_kernel_check_traces_one_pass_with_a_host_read_behind_every_call(mon
     every block call ended by the check's own host read -- as many reads as a pass has calls, so the records can be
     cut into them --, and the session is left reset with its hook taken off.  Without records nothing was observed,
     and the line says why; a prompt whose first part is a decode step has no pass to trace.  ``prompt_checks`` makes
-    the check when asked and hands on what was observed; a failure fails it.  (A stand-in for the profiler runs
-    the pass and writes the records.)"""
+    the check when asked and hands on what was observed; a failure fails it.  Of a part with more rows x layers than
+    ``TRACED_PASS_ROW_LAYERS`` the first tokens are traced, and the line names both counts.  (A stand-in for the
+    profiler runs the pass and writes the records.)"""
     from model_samples import census, tie_out
 
     with _the_operation_is(_recurrence()):
@@ -998,6 +1109,18 @@ def test_the_kernel_check_traces_one_pass_with_a_host_read_behind_every_call(mon
         failed = tie_out.prompt_checks(passes, decode, prompts, kernels=True)
         assert not failed.ok and failed.kernels == census.FAIL and _verdicts(failed)["kernels, a pass"] == "FAIL", failed.text()
         assert sum(line.startswith("    kernels of a pass: ") and "no kernel of cudnn.linear_attention.gated_delta_net" in line for line in failed.lines) == 2
+        # a part too long to trace: its first tokens, as a pass of their own from position 0, and the line names both counts
+        layers = len(passes.model.geometry.layer_kinds)
+        monkeypatch.setattr(tie_out, "trace_steps", profiler(lambda sites: _records(census, sites)))
+        monkeypatch.setattr(tie_out, "TRACED_PASS_ROW_LAYERS", 16 * layers * 8)
+        passes.prefill(prompts)
+        status, why, lines = tie_out.pass_kernel_check(passes)
+        assert (status, why) == (census.PASS, ""), lines
+        assert lines[0].endswith(f" (16 x 8 tokens, the first of the 64 of the part: a traced pass has {16 * layers * 8:,} rows x layers at most)    PASS")
+        assert seen == {"position": 8, "parts": [(0, 8)]}, "the first eight tokens, one pass from position 0"
+        monkeypatch.setattr(tie_out, "TRACED_PASS_ROW_LAYERS", 16 * layers * 64)  # a part of the bound's own size is traced whole
+        passes.prefill(prompts)
+        assert tie_out.pass_kernel_check(passes)[2][0].endswith(" (16 x 64 tokens)    PASS")
 
 
 # ---------------------------------------------------------------------- overrides, and the chain as four functions
