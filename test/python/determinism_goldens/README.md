@@ -8559,6 +8559,27 @@ Known gaps, stated rather than tolerated:
 - These layouts have no golden records; their bits depend on the plan, and
   for D576 on the SM count.
 
+#### D576 index reuse on SM103 (2026-12-16)
+
+SM103 (80 visible SMs), driver 615.71.10, CUDA 13.4, cuDNN 9.26,
+PyTorch 2.14.0a0, CuTe DSL 4.8.0 (CUDA 13.4), Compute Sanitizer 2026.3.
+Run from `test/python` with `CUDNN_TEST_NO_ISOLATION=1` and
+`CUBLAS_WORKSPACE_CONFIG=:4096:8`.
+
+```sh
+suite=deepseek_sparse_attention/cutedsl/test_DSA_sparse_attention_backward.py
+compute-sanitizer --tool racecheck --error-exitcode 89 python -m pytest -o addopts= -q "$suite::test_DSA_sparse_attention_backward_sm100_h96_native_boundaries"
+python -m pytest -q "$suite::test_DSA_sparse_attention_backward_sm100_h96_index_refill"
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest -q -m L0 deepseek_sparse_attention/cutedsl/test_DSA_determinism.py -k h128-d576
+```
+
+Racecheck passed all three H96 cases with zero hazards. The unsplit H96
+stress passed one case with an exact reference for dQ, dKV and dSink,
+3,000 warm launches and 3,000 launches after overwriting shared memory.
+The two-CTA control failed 200/200 times. The input makes atomic additions
+exact, so this does not establish general replay for ordinary dKV.
+The H128 D576 L0 subset passed 12 cases. SM100 was unavailable for this run.
+
 ### SM90 DSA conflict-rank backward: H20 and H200 validation, 2026-11-17
 
 The SM90 default deterministic backward now uses four-plane conflict-rank

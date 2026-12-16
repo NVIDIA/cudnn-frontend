@@ -1106,6 +1106,9 @@ for replay, batch-invariance, and stress-test results.
   rows by ranges of the batch's KV extent, which also changes dQ. SM107 plans
   keep the shard and relay layouts: `'records'` runs as `'shards'` and
   `'chain'` is rejected.
+  For H96 and H128 D576 on SM100/SM103, use `deterministic=True` for
+  repeatable gradients. The default backward path uses unordered atomic
+  additions for dKV.
   SM100-family D512 and D576 plans can also write FP32 dKV.
   The output dtype preserves the selected accumulation order.
 - QSA backward (`qsa_backward`, `qsa_indexed_backward`): set

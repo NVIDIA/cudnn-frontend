@@ -227,6 +227,8 @@ torch 2.14 changed `clamp`'s backward exactly on the limit. State the kernel's c
 
 ### Sanitizer diagnostic controls
 
+For SM100/SM103 D576 backward, run `test_DSA_sparse_attention_backward_sm100_h96_native_boundaries` with `-m "L0 or L1"` under Racecheck. Include the unsplit case to cover index slot reuse during KV loads as well as the split path's prefetch reads.
+
 Keep `--dump-kernel-launches` out of the pass/fail sanitizer run: some builds count dump records in `ERROR SUMMARY`. Verify with a valid-memory control and a known-bad canary. Run racecheck for scratch reuse (sparse metadata, cross-warp reductions, paged rings, V-scale tails).
 
 A read past a caller tensor's end usually lands in a neighbouring allocation and faults only intermittently under CI's memory churn. For a regression test that faults on every run without the sanitizer, place the operand with `frost_test_utils.tensor_ending_at_unmapped_page` (`test_dense_tail_tile_reads_stats_in_bounds`). Run the sanitizer with `--report-api-errors no`, or cuda-python's `cuGetProcAddress` probes use up `--print-limit` before the kernel errors print.
