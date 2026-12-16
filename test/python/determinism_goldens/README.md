@@ -388,6 +388,34 @@ both widening warps, is read before the next arrive, branch or fence, and fenced
 
 Not covered: SM103 (unverified), and the CUDA 12 DSL itself (the through-FP16 lowering ran on the CUDA 13.4 compiler).
 
+### SM100 / SM103 FP8 K/V on the D256 swap-AB decode placement (2026-12-15 PT)
+
+Engine 20573 takes E4M3 / E5M2 K/V with per-tensor `descale_k` / `descale_v` at D256 over pages of at least 8 keys. The
+TMA warp loads each raw tile as two 64-key halves into five 16 KiB raw slots; four converter warps widen K halves into
+TMEM, where the S MMA reads its A operand, and V halves into a two-stage ring of V tiles, and hand each slot back through
+its own barrier after an async-proxy fence. `test_fp8_kv_d256_phases_plans_and_descales` checks that the decode phase
+leads with a swap-AB plan and offers the fused plan, `KV_CHUNK_SPLIT=1` and the persistent walk, and compares every plan's
+FP8 rows with the half rows over the widened K/V byte for byte. `test_swap_ab_sixteen_live_rows[256-16-e4m3_kv]` covers
+units of 9 to 16 live rows, and `test_every_advertised_decode_plan_builds[256-e4m3]` every advertised plan.
+`test_fp8_kv_swap_raw_slots_under_warm_stress` refills the raw slots on the fused plan (296 CTAs, 2 per SM) and on the
+persistent walk (592 CTAs, 4 per SM), 7104 half-slot refills per launch, against the half rows over the widened K/V as an
+independent reference: 0 wrong of 3000 warm and 3000 poisoned launches on each, control 200 of 200.
+`test_fp8_kv_swap_declines_key_mask_and_gathered_pages` checks that a `key_mask` and pages of 2 keys raise. Every plan of
+a paged decode stores the half rows' bytes at pages of 16, 64 and 128 keys. compute-sanitizer racecheck and synccheck
+report no hazard or error over every plan of one-token and four-token paged decode graphs with descales and partial pages. The 69
+half swap-AB renderings (FP16 and BF16) compile to develop's cubins on sm_100a and sm_103a. In the SASS of the 24 FP8
+renderings per dtype and arch, and of the 24 BF16 ones widened through FP16, every raw-slot load is read before the next
+arrive, branch or fence, and fenced before the slot's release; removing the fences is reported for all 32 raw-slot loads,
+and moving the V release above its widening for its 16, in each of 6 renderings.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B200 (SM100, 148 SMs) | cuDNN 9.28.1, Torch 2.13.0+cu130, CuTe DSL 4.8.1 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py` | 210 passed, 30 skipped, 10 failed (develop fails the same 10 on this machine: THD `key_mask`, ragged per-key scales, the PDL launch check) |
+| B200 (SM100, 148 SMs) | same | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_decode_d256_sm100.py sdpa/frost/test_sdpa_fwd_decode_d256_sm107.py sdpa/frost/test_sdpa_fwd_decode_cluster_reduce.py sdpa/frost/test_sdpa_fwd_pointer_abi.py sdpa/frost/test_sdpa_native_dense_binding.py sdpa/frost/test_sdpa_fwd_mixed_kv_sm100.py sdpa/frost/test_split_kv_heuristic.py sdpa/frost/test_sdpa_graph_analyzer.py` | 1988 passed, 151 skipped |
+| B200 (SM100, 148 SMs) | same, BF16 widened through FP16 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py -k "fp8_kv_d256 or fp8_kv_swap or sixteen_live_rows or every_advertised_decode_plan_builds"` | 30 passed, 1 skipped |
+
+Not covered: SM103 hardware (sm_103a compile and SASS checks only), and the CUDA 12 DSL itself.
+
 ### SM90 batch-invariant forward with FP8 K/V (2026-12-08 PT)
 
 `sdpa/frost/test_sdpa_fwd_bi.py` runs its FP8 K/V cells on engine 20571's 64 x 64 three-warpgroup placement: E4M3 and

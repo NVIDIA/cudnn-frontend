@@ -3107,7 +3107,8 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             and (facts.d_qk, facts.d_v) == (256, 256)
             and (
                 facts.has_epilogue_gate
-                or (knobs is not None and knobs.cga not in (None, 2))
+                # The batch-invariant swap-AB decode placement widens FP8 K/V in its converter warps, one CTA per unit.
+                or (knobs is not None and knobs.cga not in (None, 2) and capabilities.implementation != _sm100_bi_swap_owner.NAME)
                 # The batch-invariant lookahead placement takes THD and packed queries over FP8 K/V.
                 or (not capabilities.batch_invariant and (facts.thd or (knobs is not None and knobs.pack_gqa)))
             )
@@ -4106,6 +4107,10 @@ def _sm100_d256_specs():
         key_mask=True,
         # The gather stage (kernels/_load_stage.py) loads pages smaller than one TMA box.
         small_pages=frozenset({1, 2, 4}),
+        # FP8 K/V at D256 widened exactly by the converter warps, with per-tensor descales (descale_v multiplies O before its
+        # rounding); _sm100_bi_swap_owner.mismatch declines the gathered pages and key_mask.
+        mixed_fp8_kv_d_shapes=frozenset({(256, 256)}),
+        kv_descales=frozenset({"tensor"}),
     )
     # The class's D256 prefill placement: the lookahead pair over dense, THD or paged layouts, fused only;
     # _sm100_bi_lookahead_owner.mismatch holds the rest.
