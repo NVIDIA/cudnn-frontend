@@ -333,6 +333,12 @@ use the usual `rmsnorm_backward` graph with the saved `INV_VARIANCE` and does no
 spread over a thread-block cluster of up to 16 CTAs, and a wide row of a short launch may be too; the cluster size is
 chosen like the rest of the placement and does not change the bits.
 
+`cudnn.norm.batch_invariant.class_for(hidden, in_dtype, residual=False, quant=None, fp32_sum=False, zero_centered="")`
+names the class of a row without building a graph; the name fixes every bit of the row's output for given values.
+`class_for(4096, "bf16").name` is `rmsnorm.bi.v1[bf16,H=4096,V=8,L=128]`. A quantized output takes
+`quant=QuantEpilogue(recipe, fmt, factor_op, leaf_dtype)`, for example `QuantEpilogue("tensor", "e4m3", "mul_rcp",
+"fp32")` for the [FP8 graph](#rmsnorm--fp8-quantization) below.
+
 The engine accepts FP32, FP16 or BF16 input, scale and Y; the quantizing graphs below also write FP8 and FP4 outputs.
 A row of more than 65536 elements takes at least one CTA per 65536 elements, rounded up to a power of two, and a
 cluster has at most 16 CTAs, or as many as the device co-schedules if fewer; a row that needs a larger cluster than
