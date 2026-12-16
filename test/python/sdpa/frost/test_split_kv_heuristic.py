@@ -596,16 +596,17 @@ def test_bi_sm107_cluster_fold_leads_within_its_grid_budget(d, batch, s_kv):
 def test_bi_sm100_cluster_fold_leads_within_its_cluster_bound(d, batch, s_kv, sms):
     """On SM100 the swap-AB split folded in its cluster comes before the two-launch form only over at most
     BI_FOLD_CLUSTER_BOUND units for its part and chunk count; past it, or on a part without a row, the two-launch form
-    comes first and the fold stays offered behind it."""
+    comes first and the fold stays offered behind it, for the first packing offered."""
     from cudnn.sdpa.fwd.heuristics import BI_FOLD_CLUSTER_BOUND
 
     h_kv = 8 if d == 128 else 2
     plans = _bi_plans(b=batch, h_q=4 * h_kv, h_kv=h_kv, s_kv=s_kv, d_qk=d, d_v=d, page_size=64, device_cc=(10, 0), device_sm_count=sms)
     split = [k for name, k in plans if name == "sdpa_fwd_sm100_bi_swap" and k.kv_chunk_split == 1]
-    if not split:
-        pytest.skip("no swap-AB split offered")
+    assert split, plans
+    folds = [bool(k.cluster_reduce) for k in split if k.pack_gqa == split[0].pack_gqa]
     units, chunks = batch * h_kv, s_kv // 512
-    assert bool(split[0].cluster_reduce) is (units <= BI_FOLD_CLUSTER_BOUND.get((sms, chunks), 0)), split[:2]
+    leads = units <= BI_FOLD_CLUSTER_BOUND.get((sms, chunks), 0)
+    assert folds == [leads, not leads], split
 
 
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 7)])
