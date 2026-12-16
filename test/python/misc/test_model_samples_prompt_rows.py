@@ -119,8 +119,10 @@ def test_the_rows_of_a_pass_and_the_parts_of_a_long_prompt():
     assert (configs.PASS_ROWS, configs.ATTENTION_PAGE, passes.max_rows, passes.page) == (ROWS, PAGE, ROWS, PAGE)
     assert [passes.chunk(n) for n in (1, 2, 3, 4, 8, 16, 127, 128, 129)] == [8192, 4096, 2688, 2048, 1024, 512, 64, 64, 0]
     assert all(n * passes.chunk(n) <= ROWS and passes.chunk(n) % PAGE == 0 for n in range(1, 200))
-    row = configs.PROMPT_PROVIDERS["linear_attention.prompt"][0]
+    row = configs.PROMPT_PROVIDERS["linear_attention.prompt"][-1]  # the chain: the last row of its block
     assert (row.key, row.rows, row.serves) == ("torch_ref.gdn_prompt", (1, ROWS), "up to 8,192 rows")
+    above = configs.PROMPT_PROVIDERS["linear_attention.prompt"][0]  # ... and the kernel row above it takes the same number
+    assert (above.key, above.rows) == ("fe.gated_delta_net+torch_ref.gdn_chains", (2, ROWS)) and above.serves.startswith("2 to 8,192 rows")
 
     # the parts of a long prompt: full chunks from a page border on, then what is left
     assert loop.prompt_chunks(0, 8192, 8192, PAGE) == [(0, 8192)]

@@ -325,11 +325,12 @@ def test_a_pass_is_one_call_of_the_operation_in_its_default_form():
 
 
 def test_a_prompt_in_several_parts_calls_the_operation_once_a_part_and_layer():
-    """Sixteen sequences of 130 tokens: two passes of 64 tokens and one of two, the smallest a pass has.  Every part is one
-    call a layer, on the pool the part before left; what stands behind the prompt is what decode steps leave."""
+    """Sixteen sequences of 130 tokens in a session built for passes of 1,024 rows at most: two passes of 64 tokens and one
+    of two, the smallest a pass has.  Every part is one call a layer, on the pool the part before left; what stands
+    behind the prompt is what decode steps leave."""
     calls = []
     with _the_operation_is(_recurrence(calls)):
-        decode, passes = _pair(16, 140)
+        decode, passes = _pair(16, 140, pass_rows=1024)
         prompts = _prompts(16, 130, seed=4)
         mine, theirs = passes.prefill(prompts), decode.prefill(prompts)
     assert [call["cu_seqlens"][1].item() for call in calls] == [64, 64, 64, 64, 2, 2]
@@ -863,7 +864,7 @@ def test_the_kernel_check_traces_one_pass_with_a_host_read_behind_every_call(mon
     from model_samples import census, tie_out
 
     with _the_operation_is(_recurrence()):
-        decode, passes = _pair(16, 140)
+        decode, passes = _pair(16, 140, pass_rows=1024)  # passes of 64 tokens per sequence, then one of two
         prompts = _prompts(16, 130, seed=2)
         sites = census.expected(passes.pass_plans[64], passes.pass_model)
         marks, seen = [], {}
