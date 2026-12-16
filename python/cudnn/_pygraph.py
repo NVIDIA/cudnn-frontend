@@ -192,6 +192,19 @@ def _producer_device(data, ptr: int) -> Tuple[int, int]:
     return _UNKNOWN_DEVICE
 
 
+def _shortcut_device(data, ptr: int) -> Tuple[int, int]:
+    """The device of a buffer whose geometry a shortcut read without its DLPack capsule: :func:`_producer_device`, else
+    the device its capsule records, else ``(-1, -1)``."""
+    device = _producer_device(data, ptr)
+    if device == _UNKNOWN_DEVICE and callable(getattr(data, "__dlpack__", None)):
+        from .frost.buffers import _dlpack_geometry
+
+        geometry = _dlpack_geometry(data)
+        if geometry is not None:
+            device = (geometry.device_type, geometry.device_id)
+    return device
+
+
 def _producer_itemsize(data, declared_data_type) -> int:
     """Bytes per element of the caller's buffer as the caller types it; the declaration's slot width when the producer does not say."""
     es = getattr(data, "element_size", None)
@@ -2873,6 +2886,8 @@ class pygraph:
                 from_graph.append(i)
             ptr, tensor, (dev_type, dev_id) = self._describe(data, order[i])
             span = _observed_span(data)
+            if span is None and type(data) is not int and 0 in tuple(tensor.dim):
+                span = 0  # the producer's own geometry (its DLPack capsule) holds no element
             if span is not None:
                 span *= _producer_itemsize(data, tensor.data_type)
             native.set_operand(
@@ -3078,7 +3093,7 @@ class pygraph:
         # torch: pointer from data_ptr(), strides from stride() in ELEMENTS
         if dim is not None and hasattr(data, "data_ptr") and callable(getattr(data, "stride", None)):
             ptr = data.data_ptr()
-            return ptr, describing_tensor(uid, tuple(dim), tuple(data.stride()), _buffer_dtype_to_cudnn(data.dtype)), _producer_device(data, ptr)
+            return ptr, describing_tensor(uid, tuple(dim), tuple(data.stride()), _buffer_dtype_to_cudnn(data.dtype)), _shortcut_device(data, ptr)
 
         # cupy / numba: pointer from .data.ptr, strides from .strides in BYTES
         ptr = getattr(getattr(data, "data", None), "ptr", None)
@@ -3086,7 +3101,7 @@ class pygraph:
             itemsize = data.dtype.itemsize
             strides = getattr(data, "strides", None)
             stride = tuple(s // itemsize for s in strides) if strides else _row_major_stride(dim)
-            return int(ptr), describing_tensor(uid, tuple(dim), stride, _buffer_dtype_to_cudnn(data.dtype)), _producer_device(data, int(ptr))
+            return int(ptr), describing_tensor(uid, tuple(dim), stride, _buffer_dtype_to_cudnn(data.dtype)), _shortcut_device(data, int(ptr))
 
         # jax and bare DLPack producers: one capsule read, which is also the
         # only reader that gets cupy's byte strides right without knowing it is

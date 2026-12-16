@@ -3,11 +3,13 @@
 
 """Engine selection under the BATCH_INVARIANT numerical note."""
 
+import contextlib
 import os
 import subprocess
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 
@@ -183,7 +185,8 @@ def _zero_centered_graph(x, w, *, residual=None, add_dtype=cudnn.data_type.FLOAT
 def test_a_zero_centered_offset_must_be_1(bi_device, one, swap):
     """A 1 declared as a ``COMPILE_TIME_CONST`` or a ``RUNTIME_PARAM``, or bound at execute, in either operand order,
     computes the class over ``1 + w``. An offset an execute may set is read at every execute, bound by tensor, by UID
-    or in order: another value, another dtype, or an empty buffer, raises."""
+    or in order: another value, another dtype, or an empty buffer (null or not, its emptiness known by its own geometry
+    or by its DLPack capsule alone), raises."""
     from determinism_utils import assert_bitwise
 
     x = adversarial(8, 1024, torch.bfloat16, 7, bi_device)
@@ -200,6 +203,8 @@ def test_a_zero_centered_offset_must_be_1(bi_device, one, swap):
         (torch.full((1, 1), 2.0), "offset of 1"),
         (torch.ones((1, 1), dtype=torch.float64), "host FP32 scalar"),
         (torch.empty((1, 0)), "host FP32 scalar"),
+        (torch.ones(1, 4)[:, 1:1], "host FP32 scalar"),
+        (_HostCapsuleOnly(np.ones((1, 4), np.float32)[:, 1:1]), "host FP32 scalar"),
     )
     for value, error in rejected:
         with pytest.raises(ValueError, match=error):
@@ -222,6 +227,12 @@ class _ArrayInterfaceOnly:
         self.storage = tensor
 
 
+def _export(tensor, stream):
+    """``tensor``'s DLPack capsule, exported on its own device: torch exports a CUDA tensor only from its device."""
+    with torch.cuda.device(tensor.device) if tensor.is_cuda else contextlib.nullcontext():
+        return tensor.__dlpack__(stream=stream)
+
+
 class _CapsuleOnly:
     """A buffer described by its ``__dlpack__`` capsule alone: no ``device``, ``__dlpack_device__`` or array interface."""
 
@@ -229,15 +240,56 @@ class _CapsuleOnly:
         self.storage = tensor
 
     def __dlpack__(self, stream=None):
-        return self.storage.__dlpack__(stream=stream)
+        return _export(self.storage, stream)
 
 
-@pytest.mark.parametrize("producer", [_ArrayInterfaceOnly, _CapsuleOnly], ids=["array-interface", "dlpack-capsule"])
+class _HostCapsuleOnly:
+    """A host buffer described by its ``__dlpack__`` capsule alone, over a NumPy array, whose empty views keep a
+    non-null pointer."""
+
+    def __init__(self, array):
+        self.storage = array
+
+    def __dlpack__(self, stream=None):
+        return self.storage.__dlpack__()  # a host capsule takes no stream
+
+
+class _OpaqueTensorLike:
+    """A buffer with torch-style metadata (``shape``, ``dtype``, ``data_ptr()``, ``stride()``) and no device or protocol."""
+
+    def __init__(self, tensor):
+        self.storage = tensor
+        self.shape = tensor.shape
+        self.dtype = tensor.dtype
+
+    def data_ptr(self):
+        return self.storage.data_ptr()
+
+    def stride(self):
+        return self.storage.stride()
+
+
+class _TensorLike(_OpaqueTensorLike):
+    """:class:`_OpaqueTensorLike` with a ``__dlpack__`` capsule, the only place it names its device."""
+
+    def __dlpack__(self, stream=None):
+        return _export(self.storage, stream)
+
+
+def _bare_address(tensor):
+    return tensor.data_ptr()
+
+
+PRODUCERS = [_ArrayInterfaceOnly, _CapsuleOnly, _TensorLike, _OpaqueTensorLike, _bare_address]
+PRODUCER_IDS = ["array-interface", "dlpack-capsule", "tensor-like", "opaque-tensor-like", "bare-address"]
+
+
+@pytest.mark.parametrize("producer", PRODUCERS, ids=PRODUCER_IDS)
 @pytest.mark.parametrize("what", ["offset", "epsilon"])
-def test_cuda_storage_known_by_one_protocol_alone_keeps_its_device(bi_device, monkeypatch, producer, what):
-    """A buffer that only a ``__cuda_array_interface__`` or only a DLPack capsule describes is CUDA storage on the
-    device that holds it: as X it computes the class, and as a host scalar (the offset, epsilon) it is rejected without
-    being read on the host."""
+def test_a_buffer_without_device_metadata_is_read_on_the_host_only_from_host_memory(bi_device, monkeypatch, producer, what):
+    """A buffer that names its device by one protocol alone, by none, or a bare address: as X on the device it computes
+    the class; as a host scalar (the offset, epsilon) over CUDA storage it is rejected without being read on the host,
+    and over host memory it is read."""
     import ctypes
     import types
 
@@ -263,6 +315,27 @@ def test_cuda_storage_known_by_one_protocol_alone_keeps_its_device(bi_device, mo
     scalar = {"offset": offset, "epsilon": et}[what]
     with pytest.raises(ValueError, match="host FP32 scalar"):
         graph.execute({**pack, scalar: producer(device_scalar)})
+    if producer is _ArrayInterfaceOnly:
+        return  # host memory has no array interface
+    host_scalar = pack[scalar].clone()
+    pack[y].zero_()
+    graph.execute({**pack, scalar: producer(host_scalar)})
+    assert_bitwise({"y": pack[y]}, {"y": exact(x, zero_centered_weight(w, "fp32"))[0]}, "a host scalar without device metadata")
+
+
+@pytest.mark.parametrize("producer", [_ArrayInterfaceOnly, _CapsuleOnly, _TensorLike], ids=PRODUCER_IDS[:3])
+def test_a_buffer_on_another_gpu_named_by_one_protocol_alone_is_rejected(bi_device, producer):
+    """X on another GPU than the plan's, its device named by its array interface or its DLPack capsule alone, is
+    rejected for the device it is on."""
+    if torch.cuda.device_count() < 2:
+        pytest.skip("needs two GPUs")
+    other = torch.device("cuda", (bi_device.index + 1) % torch.cuda.device_count())
+    x = adversarial(8, 1024, torch.float16, 7, bi_device)
+    w = centered_weight(1024, torch.float16, 8, bi_device)
+    graph, (xt, _, _, _, pack) = _zero_centered_graph(x, w, one="host")
+    graph.build([cudnn.heur_mode.A])
+    with pytest.raises(ValueError, match=f"must be on CUDA device {bi_device.index}"):
+        graph.execute({**pack, xt: producer(x.to(other))})
 
 
 @pytest.mark.parametrize("case", ["fp64-sum", "fp16-offset", "offset-of-2", "offset-added-twice"])
@@ -431,8 +504,6 @@ def test_blocks_of_128_stay_in_one_warp():
     """Every placement of the 1x128 FP8 classes holds each block's granules at one slot of consecutive lanes, aligned to
     the block, of one warp of one CTA: the kernel takes a block's maximum as a butterfly over ``128 / V`` lanes, which
     reads another block's lanes otherwise. Rows of fewer than 32 lanes share warps (host only)."""
-    import numpy as np
-
     from cudnn.norm.batch_invariant import class_for
     from cudnn.norm.batch_invariant._knobs import knob_space
     from cudnn.norm.batch_invariant._spec import QuantEpilogue

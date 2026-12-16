@@ -345,13 +345,19 @@ def kernel_occupancy(binary: bytes, device: int, block_threads: int, dynamic_sha
 
 
 def pointer_device(ptr: int) -> int:
-    """The ordinal of the device whose memory ``ptr`` addresses, by the driver's pointer attribute; -1 when the driver
-    does not know the pointer (null, or host memory it did not allocate)."""
-    drv = _driver()
-    if drv is None or not ptr:
+    """The ordinal of the GPU whose device or managed memory ``ptr`` addresses; -1 for host memory, pinned or pageable,
+    and for a null pointer. Asks the CUDA runtime's pointer attributes: older driver bindings report ordinal 0 for every
+    pointer. Raises ``RuntimeError`` when the runtime cannot classify ``ptr``."""
+    if not ptr:
         return -1
-    err, ordinal = drv.cuPointerGetAttribute(drv.CUpointer_attribute.CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, ptr)
-    return int(ordinal) if int(err) == 0 else -1
+    from cuda.bindings import runtime as cudart
+
+    err, attrs = cudart.cudaPointerGetAttributes(ptr)
+    if err != cudart.cudaError_t.cudaSuccess:
+        raise RuntimeError(f"cudnn: the CUDA runtime cannot classify pointer {ptr:#x}: {err}")
+    if attrs.type in (cudart.cudaMemoryType.cudaMemoryTypeDevice, cudart.cudaMemoryType.cudaMemoryTypeManaged):
+        return int(attrs.device)
+    return -1
 
 
 @functools.lru_cache(maxsize=None)

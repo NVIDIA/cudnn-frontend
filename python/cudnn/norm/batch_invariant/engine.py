@@ -58,6 +58,7 @@ from math import prod
 from typing import Dict, Optional
 
 from cudnn import behavior_note, data_type, numerical_note, scalar_type, tensor_reordering
+from cudnn._device import pointer_device
 from cudnn.datatypes import _dlpack_code_bits
 from cudnn.engines.base import BaseEngine, CompiledPlan, require_stream
 from cudnn.frost import device as devices
@@ -809,6 +810,10 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
         kind, _ = pack.observed_device(index)
         wrong_dtype = index not in pack.graph_described and pack.native.dtype(index) != self._dtypes[tensor.uid]
         if not ptr or kind not in (-1, 1) or 0 <= pack.observed_bytes(index) < 4 or wrong_dtype:
+            raise ValueError(f"{NAME}: {what} must be a host FP32 scalar")
+        # A binding that names no device (a bare address, or a buffer without device metadata) is read only if the
+        # runtime places it in host memory: a host read of device memory ends the process.
+        if kind == -1 and pointer_device(ptr) >= 0:
             raise ValueError(f"{NAME}: {what} must be a host FP32 scalar")
         return ctypes.c_float.from_address(ptr).value
 
