@@ -1266,7 +1266,8 @@ query rows, and engine 20574 (`sdpa_fwd_sm100_bi_lookahead`) for D256 graphs the
 (`sdpa_fwd_sm107_bi_quad`), the same class and placements on the same kernels, on SM107. A row's O and Stats keep their bytes across the dense padded, THD ragged, dense-Q paged and THD-Q paged layouts, full
 prefill, chunked prefill, decode and multi-token decode of the same token, permuted, isolated and duplicated batches,
 every plan the note offers (PackGQA, scheduler order, the fused fold or the `KV_CHUNK_SPLIT` split placement with its
-ordered fixup), any SM count the planner reads, repeated launches and CUDA Graph replay, for FP16 and BF16 at D64 and
+ordered fixup; on the swap-AB placement over 2 to 8 chunks and pages of at least 8 keys, also the split folded inside
+one cluster launch, `CLUSTER_K_REDUCE=1`, on SM100 and SM107, declined on SM103), any SM count the planner reads, repeated launches and CUDA Graph replay, for FP16 and BF16 at D64 and
 D128 and D256 (512-key chunks), with request lengths that cross the chunks, sinks and a left window;
 D64 and D256 paged decode rows also keep their bytes across every plan, batch order, sub-batches and duplicates. Paged decode and multi-token decode over pages of 1, 2 and 4 keys, on SM100 / SM103 and SM107, store the bytes page 16 stores, at D64, D128 and D256, under every plan and CUDA Graph replay; so do D128 verify-width steps (up to 64 tokens) and chunked prefill. Units of 9 to 16 live rows (multi-token decode unpacked, or packed GQA groups) run the swap-AB placement's 16-column tile and store the bytes every other plan stores, at pages 16 and 1. Unused paged-pool rows hold
 NaN in these checks. A B200 (cc 10.0), a B300 (cc 10.3) and a Rubin part (cc 10.7) store the same bytes. Outputs stay within the usual
