@@ -1,6 +1,11 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+-- SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Adapted from FlashInfer's flashinfer/batch_invariant/lean/BIKernels/QuantExport.lean (e9d1911de3dc).
 import BIKernels.Canon
 import BIKernels.Export
-/-! Canonical S-expressions, textually identical to `term.sexpr` on the Python side (`quantization/qterm.py`, `sampling/sterm.py`; `sortPair` is the GEMM export's).
+/-! Canonical S-expressions, textually identical to `term.sexpr` on the Python side (`python/cudnn/quantize/batch_invariant/qterm.py`, `python/cudnn/sampling/batch_invariant/sterm.py`; `sortPair` is `Export.lean`'s).
 Commutative nodes (add, mul, fma's first two operands, the commutative max) print their operands sorted. -/
 namespace BIK
 

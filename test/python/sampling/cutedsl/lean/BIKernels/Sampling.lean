@@ -1,11 +1,16 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+-- SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Adapted from FlashInfer's flashinfer/batch_invariant/lean/BIKernels/Sampling.lean (e9d1911de3dc).
 import BIKernels.Canon
 import BIKernels.Semantics
 import BIKernels.Support
 /-!
 # `lse.row` on the engine: the end-to-end statement
 
-Instantiates the engine theorems for the sampling class behind `softmax(batch_invariant=True)` and `log_probs`
-(`sampling/spec.py`, `sampling/schedule.py`):
+Instantiates the engine theorems for the sampling class behind `softmax_forward(batch_invariant=True)` and
+`log_probs_forward` (`spec.py`, `schedule.py` of `python/cudnn/sampling/batch_invariant/`):
 
 * the two row reductions -- the maximum (`fmaxc`) and the sum of exponentials (`add`) -- have digits `[kb, 5]`
   (block bits, then the 32 lanes) with the 8-element slot fold folded into the leaf; the sum's leaves are the chains
@@ -21,7 +26,7 @@ Instantiates the engine theorems for the sampling class behind `softmax(batch_in
   `identity_note`s claim (`fmaxc(v, -inf) = v` on non-NaN `v`; the weight of a `-inf` logit is an additive identity
   on the non-negative partial sums).
 
-`sampling/lean_cases.py` couples the printed terms to the Python spec's S-expressions (`SamplingCases.lean`,
+`sampling_lean_cases.py` couples the printed terms to the Python spec's S-expressions (`SamplingCases.lean`,
 `lake exe samplingconformance`).
 -/
 namespace BIK
@@ -204,7 +209,7 @@ def specLogp (fmt : String) (N kb : Nat) (row : Nat → Term) (T : Option Term) 
 def specLse (fmt : String) (N kb : Nat) (row : Nat → Term) (T : Option Term) : Option Term :=
   (specOutputs fmt N kb row T).map (fun o => o.lse)
 /-- The 16-bit log-softmax output member: the log-softmax element converted once to the input format, a function of
-`logprobs` (`LSESpec.outputs(row)["logprobs_cvt"]`; `Mode.logprobs_cvt`, `log_softmax(..., out_dtype=)`). -/
+`logprobs` (`LSESpec.outputs(row)["logprobs_cvt"]`; `Mode.logprobs_cvt`, `log_softmax_forward(..., out_dtype=)`). -/
 def specLogpCvt (fmt : String) (N kb : Nat) (row : Nat → Term) (T : Option Term) (i : Nat) : Option Term :=
   (specLogp fmt N kb row T i).map (Term.cvt fmt)
 
