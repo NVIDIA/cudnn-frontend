@@ -1978,8 +1978,10 @@ def gated_delta_product(
             )
         if checkpoint_every_n_tokens or output_context or context is not None or preceding_state_update is not None or preceding_transition is not None:
             raise ValueError("gated_delta_product: train_states cannot combine with checkpoint_every_n_tokens, a context or context-parallel summaries")
+        if positions is not None or checkpoint_dtype is not None or checkpoint_after_block:
+            raise ValueError("gated_delta_product: train_states cannot combine with positions, checkpoint_dtype or checkpoint_after_block")
         tensors = (q, k, v, g, beta, cu_seqlens, a_log, dt_bias)
-        refuse_train_states_flags(train_states, zip(("q", "k", "v", "g", "beta", "cu_seqlens", "a_log", "dt_bias"), tensors))
+        refuse_train_states_flags(train_states, tensors)
         options = dict(
             output_final_state=bool(output_final_state),
             use_qk_l2norm_in_kernel=bool(use_qk_l2norm_in_kernel),

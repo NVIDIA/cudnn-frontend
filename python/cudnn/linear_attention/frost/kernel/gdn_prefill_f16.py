@@ -2378,12 +2378,13 @@ def compute1_warp_group(
     mLevelOrder=None,
     mSeqPlan=None,
     mTrainStates=None,
+    mTrainBase=None,
 ):
     """Compute warp-group 1 role (warps 4-7): persistent scheduler loop
     running the per-chunk state-update and output epilogues.  In a level plan that orders its cut tiles the group adds
     to the level word of an item that hands its state over, behind the final-state store, and takes that item's next
     ticket behind the add (a level plan).  ``mTrainStates``: the fp32 series ``(V, K, head, row)`` that takes the state
-    each block of ``expand_num`` chunks starts from, a sequence's rows behind those of the sequences in front of it."""
+    each block of ``expand_num`` chunks starts from, a sequence's rows from row ``mTrainBase[sequence]`` on (the prologue's table)."""
     nvvm.setmaxregister(cfg.num_regs_compute_group_1, nvvm.SetMaxRegisterAction.INCREASE)
 
     v_index = PipelineState.start(phase=0)
@@ -2525,12 +2526,7 @@ def compute1_warp_group(
                 boundary_chunk = (batch_seqlen // cutlass.Int32(cfg.b_t * cfg.expand_num)) * cutlass.Int32(cfg.expand_num)
         if cutlass.const_expr(mTrainStates is not None):
             train_rows = cutlass.Int32(mTrainStates.shape[3])
-            train_row = cutlass.Int32(0)
-            train_seq = cutlass.Int32(0)
-            while train_seq < batch_idx:
-                train_len = cutlass.Int32(cu_seqlens[train_seq + cutlass.Int32(1)]) - cutlass.Int32(cu_seqlens[train_seq])
-                train_row = train_row + (train_len + cutlass.Int32(cfg.b_t - 1)) // cutlass.Int32(cfg.b_t)
-                train_seq = train_seq + cutlass.Int32(1)
+            train_row = cutlass.Int32(mTrainBase[batch_idx])
             # a row outside the buffer (offsets that do not partition the tokens) is not written
             if n_local > 0 and compute_start == 0 and state_row_valid and train_row >= 0 and train_row < train_rows:
                 gTrain = mTrainStates[None, None, head_o, train_row]
@@ -3442,6 +3438,7 @@ def frost_gdn_prefill_prologue(
     level_group: cutlass.Constexpr[int] = 1,
     mPoolRows: Optional[cute.Tensor] = None,
     mSeqPlan: Optional[cute.Tensor] = None,
+    mTrainBase: Optional[cute.Tensor] = None,
 ) -> None:
     """Two-CTA prologue: block 0 LPT-orders the work-item table and zeroes the
     scheduler rings via :func:`order_body` (with ``level_blocks`` > 0 it writes the
@@ -3454,13 +3451,22 @@ def frost_gdn_prefill_prologue(
     parts of the levelled table and the item count via
     :func:`level_closing_body`.  ``mPoolRows``: the state pool's row per
     sequence, where the state lives in a pool.  ``mSeqPlan``: the sequence plan
-    (``common/thd.py``) of an uncut table, whose rows and final-state stores it places."""
+    (``common/thd.py``) of an uncut table, whose rows and final-state stores it places.  ``mTrainBase``: int32 ``[N]``,
+    written by one thread of block 1 with each sequence's first row of a block-start state series (one row per ``b_t``
+    tokens of the sequences in front of it)."""
     if cutlass.const_expr(USE_PDL):
         wait_on_dependent_grids()
     tidx, _, _ = cute.arch.thread_idx()
     tidx = cutlass.Int32(tidx)
     widx = tidx // cutlass.Int32(32)
     bidx = cutlass.Int32(cute.arch.block_idx()[0])
+    if cutlass.const_expr(mTrainBase is not None):
+        if bidx == cutlass.Int32(1) and tidx == cutlass.Int32(ORDER_THREADS - 1):
+            train_run = cutlass.Int32(0)
+            for train_seq in cutlass.range(0, n_batch, 1, unroll=1):
+                mTrainBase[train_seq] = train_run
+                train_len = cutlass.Int32(cu_seqlens[train_seq + cutlass.Int32(1)]) - cutlass.Int32(cu_seqlens[train_seq])
+                train_run = train_run + (train_len + cutlass.Int32(b_t - 1)) // cutlass.Int32(b_t)
     if bidx == cutlass.Int32(0):
         sKey = cutlass.Array(cutlass.Int32, ORDER_CAPACITY, space=cutlass.AddressSpace.smem, alignment=16)
         sIdx = cutlass.Array(cutlass.Int32, ORDER_CAPACITY, space=cutlass.AddressSpace.smem, alignment=16)
@@ -3618,6 +3624,7 @@ def prologue(
     level_group: cutlass.Constexpr[int] = 1,
     level_pool_rows: Optional[cute.Tensor] = None,
     seq_plan: Optional[cute.Tensor] = None,
+    train_base: Optional[cute.Tensor] = None,
 ):
     """One-launch prologue: LPT-order the work items (``level_blocks`` > 0: the
     levelled table for that many main-kernel CTAs in groups of ``level_group``
@@ -3746,6 +3753,7 @@ def prologue(
         level_group,
         level_pool_rows,
         seq_plan,
+        train_base,
     ).launch(grid=(3 if cutlass.const_expr(level_blocks > 0) else 2, 1, 1), block=(ORDER_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL)
 
 
@@ -3777,6 +3785,7 @@ def host(
     level_order: Optional[cute.Tensor] = None,
     seq_plan: Optional[cute.Tensor] = None,
     train_states: Optional[cute.Tensor] = None,
+    train_base: Optional[cute.Tensor] = None,
 ):
     batch_size = cu_seqlens.shape[0] - 1
     heads_out = cutlass.Int32(gate.shape[1])
@@ -3903,6 +3912,7 @@ def host(
         level_order if cutlass.const_expr(cfg.level_plan and cfg.level_wait != 0) else None,
         seq_plan,
         train_states,
+        train_base,
     ).launch(
         grid=grid_shape,
         block=(cfg.threads_per_cta, 1, 1),
@@ -3948,6 +3958,7 @@ def frost_gdn_prefill(
     mLevelOrder: Optional[cute.Tensor] = None,
     mSeqPlan: Optional[cute.Tensor] = None,
     mTrainStates: Optional[cute.Tensor] = None,
+    mTrainBase: Optional[cute.Tensor] = None,
 ):
     """Main GDN chunked kernel: warp-specialized persistent tile loop.  ``mSeqPlan``: the sequence plan
     (``common/thd.py``); a sequence's first ``SEQ_PLAN_SKIP`` tokens load no q row (their rows of the tile keep what
@@ -4280,6 +4291,7 @@ def frost_gdn_prefill(
             mLevelOrder=mLevelOrder,
             mSeqPlan=mSeqPlan,
             mTrainStates=mTrainStates,
+            mTrainBase=mTrainBase,
         )
 
     elif warp_idx == cfg.load_gate_warp_id:

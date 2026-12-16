@@ -5391,7 +5391,7 @@ def test_gdp_train_states_do_not_depend_on_the_packing(backend):
     bounds, n = case.cu.tolist(), case.n
     spans = [(bounds[i], bounds[i + 1]) for i in order]
     operands = [torch.cat([t[a * r : b * r] for a, b in spans]) for t, r in ((q, 1), (k, n), (v, n), (g, 1), (beta, n))]
-    cu = torch.tensor([0] + [b - a for a, b in spans], dtype=torch.int32, device="cuda").cumsum(0, dtype=torch.int32)
+    cu = torch.tensor([0] + [b - a for a, b in spans], dtype=torch.int64, device="cuda").cumsum(0)
     again = states.clone()  # held the first call's rows
     with torch.no_grad():
         op("gdp")(*operands, cu, n, batch_invariant=True, call_invariant=True, train_states=again)
@@ -5423,6 +5423,8 @@ def test_gdp_train_states_seed_the_default_backward(backend):
     for name, got, again, ref in zip(leaves, seeded, recomputed, want):
         assert_rms_close(f"d{name} from the saved states", got, ref.reshape(got.shape).float(), BWD_TOL[case.dtype])
         assert_rms_close(f"d{name} vs the recomputed series", got, again.float(), BWD_TOL[case.dtype])
+    shifted = torch.ops.cudnn.gated_delta_product_bwd(*args, state_checkpoints=states.roll(1, 0), checkpoint_every_n_tokens=64 * case.n, **kw)
+    assert rms_ratio(shifted[0].float().reshape(want[0].shape), want[0]) > BWD_TOL[case.dtype], "the backward did not read the seed rows"
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
@@ -5431,19 +5433,20 @@ def test_gdp_train_states_replay_and_graph_capture(backend):
     rows of the operands they read: the buffer is an operand of the launch, written on the device with no host read."""
     from cudnn import cpp_launcher
 
-    cases = [step_case(seq_lens=[130, 70], seed=SEED + i) for i in range(3)]
+    cases = [step_case(seq_lens=lengths, seed=SEED + i) for i, lengths in enumerate(([130, 70], [70, 130], [199, 1]))]
     want = []
     for case in cases:
         states = train_buffer(case)
         want.append((train_fwd(case, states)[0], states))
     held = op_args(cases[0])
+    held[5] = held[5].clone()
     states = train_buffer(cases[0])
 
     def launch():
         return op("gdp")(*held, batch_invariant=True, call_invariant=True, train_states=states)[0]
 
     def load(case):
-        for dst, src in zip(held[:5], thd_tensors(case)):
+        for dst, src in zip(held[:6], thd_tensors(case) + [case.cu]):
             dst.copy_(src)
 
     with torch.no_grad():
@@ -5526,6 +5529,11 @@ def test_gdp_train_states_declines_by_name(backend):
             call(states, **options)
     with pytest.raises(ValueError, match="train_states cannot combine with checkpoint_every_n_tokens"):
         call(states, checkpoint_every_n_tokens=192)
+    for options in (dict(positions=[0, 0]), dict(checkpoint_dtype=torch.float32), dict(checkpoint_after_block=True)):
+        with pytest.raises(ValueError, match="train_states cannot combine with positions, checkpoint_dtype or checkpoint_after_block"):
+            call(states, **options)
+    with pytest.raises(NotImplementedError, match="train_states is written as stored bytes"):
+        call(torch._neg_view(states))
     with pytest.raises(TypeError, match="train_states must be a torch.Tensor"):
         call([0.0])
     with pytest.raises(TypeError, match="train_states must be torch.float32"):

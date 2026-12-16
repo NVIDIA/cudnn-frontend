@@ -329,6 +329,8 @@ class CompiledGdn:
         self.train_states = "train_states" in node.inputs
         if self.train_states and not (self.call_invariant and not self.open_chunk and "initial_state" not in node.inputs):
             raise ValueError(f"{self.plan_name}: train_states is written by a call_invariant forward from the zero state, without slots")
+        if self.train_states and tuple(int(d) for d in node.inputs["train_states"].dim[1:]) != (HO, V, K):
+            raise ValueError(f"{self.plan_name}: train_states must be [rows, {HO}, {V}, {K}], got {list(node.inputs['train_states'].dim)}")
         self.heads_k, self.heads_v = HK, int(v.dim[-2])
         # tokens a forward of an open_chunk plan may hold: each sequence's open block and the call's own tokens
         factor_tokens = self.q_rows + 64 * B if self.open_chunk else self.q_rows
@@ -602,6 +604,8 @@ class CompiledGdn:
             self.step_call = self.step_served and tokens == B
             self.step_launch = None
             self.fill_launch = None
+        if self.train_states:
+            regions.append(("train_base", layout.add(B * 4), "int32", (B,)))
         if self.use_qk_l2norm and not self.output_normalized_rows:
             regions.append(("q_n", layout.add(self.q_rows * HQ * K * 2), self.io_name, (self.q_rows, HQ, K)))
             if not self.has_k_normalized:
@@ -838,6 +842,7 @@ class CompiledGdn:
             buffers["factor_buffers"] = (region["tinv"], region["tinv_tensormaps"], region["tinv_rows"], region["tinv_row_count"])
         if self.train_states:
             buffers["train_states"] = views[self.index_train_states]
+            buffers["train_base"] = region["train_base"]
         # A cut tile's second item starts from the row its first item stored: the plan is levelled only while ONE buffer
         # is bound as the seed and as the final state.  Two buffers run the uncut build over the same regions.
         level_plan = self.level_plan and data_ptr(state0) == data_ptr(final_state)

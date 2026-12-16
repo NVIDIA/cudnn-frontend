@@ -36,9 +36,12 @@ def train_state_rows(seq_lens: Sequence[int]) -> List[List[int]]:
     return rows
 
 
+OPERAND_NAMES = ("q", "k", "v", "g", "beta", "cu_seqlens", "a_log", "dt_bias")
+
+
 def refuse_train_states_flags(train_states, operands) -> None:
-    """The checks a launcher signature does not hold: ``TypeError`` for a non-tensor, ``NotImplementedError`` for grad
-    or the lazy negative bit."""
+    """The checks a launcher signature does not hold, over the call's tensors in ``OPERAND_NAMES`` order: ``TypeError``
+    for a non-tensor, ``NotImplementedError`` for grad or the lazy negative bit."""
     if not isinstance(train_states, torch.Tensor):
         raise TypeError(f"{NAME}: train_states must be a torch.Tensor, got {type(train_states).__name__}")
     if train_states.is_neg():
@@ -46,8 +49,9 @@ def refuse_train_states_flags(train_states, operands) -> None:
     if torch.is_grad_enabled():
         if train_states.requires_grad:
             raise NotImplementedError(f"{NAME}: train_states is written in place and cannot require grad")
-        for name, t in operands:
-            if isinstance(t, torch.Tensor) and t.requires_grad:
+        for t in operands:
+            if t is not None and t.requires_grad:
+                name = OPERAND_NAMES[[id(x) for x in operands].index(id(t))]
                 raise NotImplementedError(
                     f"{NAME}: a call with train_states is forward only ({name} requires grad): call it under torch.no_grad() or detach the "
                     f"operand, and run the backward on the saved states"
