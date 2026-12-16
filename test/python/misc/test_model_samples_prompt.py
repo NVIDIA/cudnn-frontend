@@ -13,7 +13,7 @@ on the state, byte for byte, what its tokens leave as decode steps.
 * the two blocks a pass has and a step has not are decode steps token by token;
 * a prompt fed in passes against the same prompt fed through decode steps: the recurrent states, the history, the
   attention caches, the position, the final-norm rows, the first new token and the decode steps behind it, for prompts
-  around a page of the attention cache, at the largest pass, in several parts and in two ``prefill`` calls, on a
+  around a page of the attention cache, at a pass of 1,024 rows, in several parts and in two ``prefill`` calls, on a
   plain and on a paged cache;
 * the lines of that comparison (``tie_out.prompt_checks``), and a wrong loop for each: it fails its own line and no
   other;
@@ -455,7 +455,7 @@ CELLS = [
     (3, 65, False, [(0, 65)]),  # one token behind a page border
     (16, 128, True, [(0, 64), (64, 64)]),  # several passes
     (16, 65, True, [(0, 64), (64, 1)]),  # a pass and a decode step
-    (1, 1025, True, [(0, 1024), (1024, 1)]),  # the largest pass
+    (1, 1025, True, [(0, 1024), (1024, 1)]),  # a pass of 1,024 rows, the most these cells feed
 ]
 MORE_CELLS = [
     # the other lengths around a page, on the other layout, and three passes
@@ -481,7 +481,7 @@ def _cell_id(value):
 def test_a_prompt_pass_leaves_what_decode_steps_leave(sequences, tokens, paged, parts):
     """A prompt fed in prompt passes against the same prompt fed through decode steps, two sessions of the reference stack on
     one load, one cell per path: the smallest pass, a prompt of one page and of one token more, at 16 sequences two
-    passes of one page and a pass and a decode step, and 1,025 tokens at one sequence -- the largest pass and a part
+    passes of one page and a pass and a decode step, and 1,025 tokens at one sequence -- a pass of 1,024 rows and a part
     of one token.  Behind the prompt both stand on the same bytes: the first new ids and their logits, the position,
     the final-norm row and the kept ids of every sequence, every recurrent state with its three history taps and
     every cached key and value -- on a plain cache and on a paged one --; and three decode steps behind it choose the
@@ -1128,7 +1128,8 @@ def test_the_table_and_the_memory_arithmetic_of_a_session_with_a_pass(monkeypatc
     assert down > gate_up and full.pass_bytes(4, 256) == full.pass_bytes(1, 1024) == int(1.1 * (down + 20 * rows * g.hidden + 5 * rows * g.mlp))
     assert 1.1 * (1 << 30) < full.pass_bytes(1, 1024) < 1.3 * (1 << 30), "about 1.2 GiB for a pass of 1,024 rows on reference chains"
     assert full.pass_bytes(1, 2) < full.pass_bytes(1, 64) < full.pass_bytes(16, 64) and full.pass_bytes(1, 2) > 8 * g.hidden * g.mlp
-    assert decode._pass_bytes() == 0 and passes._pass_bytes() == passes.model.prompt_record_bytes(2, 2) + passes.model.pass_bytes(2, 512)
+    # a session of 200 positions feeds passes of 200 tokens per sequence at most, whatever a full chunk is: that pass is what it counts
+    assert decode._pass_bytes() == 0 and passes._pass_bytes() == passes.model.prompt_record_bytes(2, 2) + passes.model.pass_bytes(2, 200)
 
     # through the sentence, on stated facts of a GPU: a run on the route against the same run on decode steps
     monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))

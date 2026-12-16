@@ -1214,8 +1214,11 @@ def run_checks(
     prompt_logits = session.prompt_record.logits[:recorded].clone() if with_prompt else None
     prompt_ids = session.prompt_record.outputs[:recorded].clone() if with_prompt else None
     kind = {"draft_tokens": session.draft_tokens} if drafted else {"tokens": session.tokens}  # the reference runs the same kinds of step
-    if routed:  # ... and feeds the prompt by the run's route, in passes of the run's size
-        kind["prefill"], kind["pass_rows"] = session.prefill_route, session.pass_model.max_rows
+    if routed:
+        # ... on the run's route, built for the run's rows of a pass.  The replays feed the run's RECORDED parts whatever that
+        # number is; it makes the reference session the run's size -- its chunk, the rows of its prompt record and the
+        # working memory of a pass -- so the checks of a run built for smaller passes never plan a larger one
+        kind["prefill"], kind["pass_rows"] = session.prefill_route, session.pass_rows
     facts = session.plan.facts
     # the weights this run keeps on their stored format alone: the reference's copies are made from their stored bytes, so
     # those must be the bytes of the load -- now, after the run's own steps, and again after the last reference pass
@@ -1422,6 +1425,73 @@ def _parts_of(calls: Sequence[int], chunk: int, page: int) -> List[tuple]:
     return parts
 
 
+def _held(pairs, what: str, on_kernels: str) -> Tuple[bool, str]:
+    """One line of a comparison of two feeds of a prompt, over ``pairs`` of (one side's tensor, the other side's, where):
+    ``(ok, text with its verdict)``.  ``on_kernels`` names what of the two feeds ran on kernels.  Where it names nothing
+    both ran reference chains alone and the line is gated byte for byte.  Where it names something no band is declared
+    for the distance: the line is gated on shapes and on finite values alone and REPORTED with its largest distance
+    and that reason -- it never prints PASS, equal bytes included."""
+
+    def first(named) -> str:
+        return f" at {named[0]}" if named[0] else ""
+
+    misshapen = [where for a, b, where in pairs if a.shape != b.shape]
+    wrong = [where for a, b, where in pairs if not bytes_equal(a, b)]
+    if not on_kernels or misshapen:
+        return (False, f"{what} differ{first(misshapen or wrong)}    FAIL") if wrong else (True, f"{what} byte-identical    PASS")
+    astray = [where for a, b, where in pairs if not all(bool(torch.isfinite(t).all()) for t in (a, b) if t.is_floating_point())]
+    if astray:
+        return False, f"{what} hold a value that is not finite{first(astray)}    FAIL"
+    if not wrong:
+        return True, f"{what} byte-identical (not gated: {on_kernels})    REPORTED"
+    far = [float((a.double() - b.double()).abs().max()) for a, b, _ in pairs if a.is_floating_point() and a.numel()]
+    distance = f"largest distance {max(far):.3g}; " if far else ""
+    return True, f"{what} differ{first(wrong)} ({distance}{on_kernels})    REPORTED"
+
+
+def _left_lines(session: Session, state, other, on_kernels: str) -> Tuple[bool, List[str]]:
+    """What a prompt leaves on the state of ``session`` against what the same prompt, fed another way, leaves on ``other``: the
+    lines **recurrent state**, **history**, **attention cache** and **last rows** of a comparison of two feeds, each
+    judged by ``_held``.  -> ``(all four hold, the four lines)``."""
+    kinds = session.model.geometry.layer_kinds
+    recurrent = [i for i, kind in enumerate(kinds) if kind == "linear_attention"]
+    caches = [i for i in range(len(kinds)) if i not in recurrent]
+    at = other.position  # what the other side holds: the rows the comparison reads on both sides
+    slots = state.slot_ids.long()
+    pairs = [(state.layers[i].state[slots], other.layers[i].state[slots], f"layer {i}") for i in recurrent]
+    pairs += [(state.layers[i].state, other.layers[i].state, f"layer {i} (a slot of no sequence)") for i in recurrent if state.tokens == other.tokens]
+    state_ok, text = _held(
+        pairs, f"the states of {len(recurrent)} linear-attention layer{'s' if len(recurrent) != 1 else ''}, the null slot included,", on_kernels
+    )
+    lines = [f"  recurrent state   {text}"]
+    pairs = [(state.layers[i].conv_storage[1:, :3], other.layers[i].conv_storage[1:, :3], f"layer {i}") for i in recurrent]
+    history_ok, text = _held(pairs, "the three history taps of every sequence", on_kernels)
+    lines.append(f"  history           {text}")
+    pairs = [
+        (half(state.layers[i]), half(other.layers[i]), f"layer {i}")
+        for i in caches
+        for half in (lambda c: c.keys(at, torch.bfloat16), lambda c: c.values(at, torch.bfloat16))
+    ]
+    pairs += [
+        (a, b, f"layer {i} (a row behind the prompt)")
+        for i in caches
+        if type(state.layers[i]) is type(other.layers[i])
+        for a, b in zip(state.layers[i].tensors(), other.layers[i].tensors())
+    ]
+    cache_ok, text = _held(
+        pairs, f"the rows of positions 0 to {at - 1} of {len(caches)} attention layer{'s' if len(caches) != 1 else ''}, and every row behind them,", on_kernels
+    )
+    lines.append(f"  attention cache   {text}")
+    shaped = all(side.hidden is not None and tuple(side.hidden.shape[:1]) == (session.sequences,) for side in (state, other))
+    hidden_ok, text = _held(
+        [(state.hidden, other.hidden, "")] if shaped else [(torch.zeros(1), torch.zeros(2), "its rows: one per sequence")],
+        "the final-norm row of every sequence",
+        on_kernels,
+    )
+    lines.append(f"  last rows         {text}")
+    return state_ok and history_ok and cache_ok and hidden_ok, lines
+
+
 def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Tensor]) -> Checks:
     """A prompt fed in prompt passes against the same prompt fed through decode steps: ``session`` on route ``prompt-pass``,
     ``decode`` on route ``decode-step``, for the same sequences on one load (``share=``), both loaded.  Both are fed
@@ -1480,34 +1550,9 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
         on_kernels = "the decode steps run on kernels"
     elif session.stack != REFERENCE and any(size == 1 for _, size in parts):
         on_kernels = "a part of one token is a decode step on kernels"
-    bytewise = not on_kernels
-    kinds = session.model.geometry.layer_kinds
-    recurrent = [i for i, kind in enumerate(kinds) if kind == "linear_attention"]
-    caches = [i for i in range(len(kinds)) if i not in recurrent]
-
-    def judged(pairs, what: str) -> Tuple[bool, str]:
-        """One line over ``pairs`` of (the pass's tensor, the decode steps' tensor, where): ``(ok, text with its verdict)``."""
-
-        def first(named) -> str:
-            return f" at {named[0]}" if named[0] else ""
-
-        misshapen = [where for a, b, where in pairs if a.shape != b.shape]
-        wrong = [where for a, b, where in pairs if not bytes_equal(a, b)]
-        if bytewise or misshapen:
-            return (False, f"{what} differ{first(misshapen or wrong)}    FAIL") if wrong else (True, f"{what} byte-identical    PASS")
-        # one side ran on kernels and no band is declared for this distance: the line gates finite values alone
-        astray = [where for a, b, where in pairs if not all(bool(torch.isfinite(t).all()) for t in (a, b) if t.is_floating_point())]
-        if astray:
-            return False, f"{what} hold a value that is not finite{first(astray)}    FAIL"
-        if not wrong:
-            return True, f"{what} byte-identical (not gated: {on_kernels})    REPORTED"
-        far = [float((a.double() - b.double()).abs().max()) for a, b, _ in pairs if a.is_floating_point() and a.numel()]
-        distance = f"largest distance {max(far):.3g}; " if far else ""
-        return True, f"{what} differ{first(wrong)} ({distance}{on_kernels})    REPORTED"
-
     lines = [
         f"prompt passes against decode steps ({session.sequences} sequence{'s' if session.sequences > 1 else ''}, a prompt of {tokens} tokens fed as "
-        f"{parts_text(parts)}; {len(kinds)} layers)"
+        f"{parts_text(parts)}; {len(session.model.geometry.layer_kinds)} layers)"
     ]
     wanted = _parts_of([int(call[0].numel()) for call in calls], session.pass_chunk, session.pass_model.page)
     parts_ok = parts == wanted and list(record.calls) == [int(call[0].numel()) for call in calls]
@@ -1518,36 +1563,8 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     lines.append(
         f"  position          the pass's state stands at {state.position}, the decode steps' at {other.position}, behind {tokens} tokens    {_verdict(position_ok)}"
     )
-    at = other.position  # what the decode steps hold: the rows the comparison reads on both sides
-    slots = state.slot_ids.long()
-    pairs = [(state.layers[i].state[slots], other.layers[i].state[slots], f"layer {i}") for i in recurrent]
-    pairs += [(state.layers[i].state, other.layers[i].state, f"layer {i} (a slot of no sequence)") for i in recurrent if state.tokens == other.tokens]
-    state_ok, text = judged(pairs, f"the states of {len(recurrent)} linear-attention layer{'s' if len(recurrent) != 1 else ''}, the null slot included,")
-    lines.append(f"  recurrent state   {text}")
-    pairs = [(state.layers[i].conv_storage[1:, :3], other.layers[i].conv_storage[1:, :3], f"layer {i}") for i in recurrent]
-    history_ok, text = judged(pairs, "the three history taps of every sequence")
-    lines.append(f"  history           {text}")
-    pairs = [
-        (half(state.layers[i]), half(other.layers[i]), f"layer {i}")
-        for i in caches
-        for half in (lambda c: c.keys(at, torch.bfloat16), lambda c: c.values(at, torch.bfloat16))
-    ]
-    pairs += [
-        (a, b, f"layer {i} (a row behind the prompt)")
-        for i in caches
-        if type(state.layers[i]) is type(other.layers[i])
-        for a, b in zip(state.layers[i].tensors(), other.layers[i].tensors())
-    ]
-    cache_ok, text = judged(
-        pairs, f"the rows of positions 0 to {at - 1} of {len(caches)} attention layer{'s' if len(caches) != 1 else ''}, and every row behind them,"
-    )
-    lines.append(f"  attention cache   {text}")
-    shaped = state.hidden is not None and tuple(state.hidden.shape[:1]) == (session.sequences,)
-    hidden_ok, text = judged(
-        [(state.hidden, other.hidden, "")] if shaped else [(torch.zeros(1), torch.zeros(2), "its rows: one per sequence")],
-        "the final-norm row of every sequence",
-    )
-    lines.append(f"  last rows         {text}")
+    left_ok, left = _left_lines(session, state, other, on_kernels)
+    lines += left
     # the row of every part against the decode steps' record at the part's last position: a pass in front of the last part is held too
     pairs = [(mine, theirs, "the ids prefill returned"), (state.greedy, other.greedy, "the ids the state keeps")]
     for index, (position, size) in enumerate(parts):
@@ -1555,16 +1572,17 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
         pairs.append((record.inputs[index], decode.record.inputs[last], f"the ids of the last token of {where}"))
         pairs.append((record.outputs[index], decode.record.outputs[last], f"the ids behind {where}"))
         pairs.append((record.logits[index], decode.record.logits[last], f"the logits behind {where}"))
-    token_ok, text = judged(
+    token_ok, text = _held(
         pairs,
         f"the ids behind the prompt and the row of each of its {len(parts)} part{'s' if len(parts) != 1 else ''} (the ids of its last token, the ids "
         "behind it, their logits)",
+        on_kernels,
     )
     lines.append(f"  first new token   {text}")
-    gated = 2 + (5 if bytewise else 0)  # the integer lines, and where both sides ran reference chains alone the byte lines
+    gated = 2 + (0 if on_kernels else 5)  # the integer lines, and where both sides ran reference chains alone the byte lines
     session.reset(fresh=True)
     decode.reset(fresh=True)
-    return Checks(lines, parts_ok and position_ok and state_ok and history_ok and cache_ok and hidden_ok and token_ok, gated)
+    return Checks(lines, parts_ok and position_ok and left_ok and token_ok, gated)
 
 
 @dataclass
@@ -2121,28 +2139,32 @@ def speculative_checks(session: Session, decode: Session, scheduled: Optional[Se
 def pass_size_checks(session: Session, smaller: Session, prompts: Sequence[torch.Tensor]) -> Checks:
     """A prompt fed in prompt passes of one size against the same prompt fed in smaller passes: ``session`` and ``smaller``
     both on route ``prompt-pass``, for the same sequences on one load (``share=``), both loaded, ``smaller`` built for
-    fewer rows a pass (``Session(pass_rows=)``).  It is the form in which a pass is held where decode steps of its
-    tokens cost too much -- a pass of 8,192 rows of the published layers: ``prompt_checks`` holds a pass of up to
-    1,024 rows to the bytes of its decode steps, and this comparison holds a larger pass to passes of that size.
-    What it sees is everything that depends on the SIZE of a pass: a row-wise chain whose rows depend on the row
-    count, a buffer or an index that ends below the pass, the hand-over between two passes, the row of a part, the
-    head on the last row.  What it cannot see is an error both sizes share; ``prompt_checks`` at the smaller size
-    is what holds that.
+    fewer rows a pass (``Session(pass_rows=)``).  It is the form in which a pass is held where the decode steps of its
+    tokens cost too much -- the largest pass of the published layers: ``prompt_checks`` holds a pass of a size whose
+    decode steps are affordable to the bytes of those steps, and this comparison holds a larger pass to passes of
+    that size.  What it sees is everything that depends on the SIZE of a pass: a row-wise chain whose rows depend on
+    the row count, a buffer or an index that ends below the pass, the hand-over between two passes, the row of a
+    part, the head on the last row.  What it cannot see is an error both sizes share; ``prompt_checks`` at the
+    smaller size is what holds that.
 
     Both are fed ``prompts`` from a fresh state, as ``prompt_checks`` feeds them -- one list of one prompt per
     sequence, or several such lists -- and what the larger passes leave is held to what the smaller ones leave, on
     the lines of ``prompt_checks``: **parts** (each side's are those of the route's rule for its own chunk, written
     out a second time), **position**, **recurrent state**, **history**, **attention cache**, **last rows** and
     **first new token** -- the ids ``prefill`` returned, the ids the state keeps, and the row of every part of
-    ``session`` whose last position is the last position of a part of ``smaller`` too (the last part always is):
-    the ids of its last token, the ids behind it and their logits.
+    ``session`` whose last position is the last position of a part of ``smaller`` too: the ids of its last token, the
+    ids behind it and their logits.  The last part of either side ends with the prompt; where the two records do
+    not say so, the row behind the prompt is not among the rows compared and the line fails by that name.
+
+    A prompt the rule cuts into the same parts for both sessions -- one no longer than a pass of ``smaller`` -- would
+    hold a pass to itself: it is refused by name, in front of the first call.
 
     The integer lines (parts, position) are gated on every stack.  The others are byte for byte, and gated, where
     both sides ran reference chains alone: every block of every pass plan of both sessions is a reference chain or
     plain PyTorch -- read from the rows of the plans -- and no part of one token ran as a decode step on kernels.
     Where a block of a pass runs on a kernel, or such a decode step does, no band is declared here for the distance
     between two pass sizes: a byte line is then REPORTED with its largest distance and the reason, gated on finite
-    values and on shapes alone, and never prints PASS -- the slice that moves a block of a pass onto a kernel states
+    values and on shapes alone, and never prints PASS -- a change that moves a block of a pass onto a kernel states
     its bar on that block's own line.  ``Checks.judged`` is the number of lines that were gated.  Both sessions are
     left reset."""
     if session.prefill_route != PROMPT_PASS or smaller.prefill_route != PROMPT_PASS:
@@ -2155,6 +2177,14 @@ def pass_size_checks(session: Session, smaller: Session, prompts: Sequence[torch
             f"pass and the second up to {smaller.pass_chunk:,} (build the second with a smaller pass_rows=)"
         )
     calls = [list(prompts)] if isinstance(prompts[0], torch.Tensor) else [list(call) for call in prompts]
+    asked = [int(call[0].numel()) for call in calls]
+    # the parts of either side by the route's rule, written out a second time: what each must feed, and what the two must not share
+    wanted, other_wanted = (_parts_of(asked, side.pass_chunk, side.pass_model.page) for side in (session, smaller))
+    if wanted == other_wanted:
+        raise ValueError(
+            f"pass_size_checks holds the passes of a session to SMALLER passes: a prompt of {sum(asked)} tokens per sequence is fed as "
+            f"{parts_text(wanted)} by both sessions, so a pass would be held to itself (feed a longer prompt, or build the second with a smaller pass_rows=)"
+        )
     session.reset(fresh=True)
     smaller.reset(fresh=True)
     for call in calls:
@@ -2174,40 +2204,12 @@ def pass_size_checks(session: Session, smaller: Session, prompts: Sequence[torch
                     return f"{label} of a pass runs on {row.key}"
         return ""
 
-    on_kernels = on_kernels_of(session, parts) or on_kernels_of(smaller, other_parts)
-    bytewise = not on_kernels
-    kinds = session.model.geometry.layer_kinds
-    recurrent = [i for i, kind in enumerate(kinds) if kind == "linear_attention"]
-    caches = [i for i in range(len(kinds)) if i not in recurrent]
-
-    def judged(pairs, what: str) -> Tuple[bool, str]:
-        """One line over ``pairs`` of (the larger passes' tensor, the smaller passes' tensor, where): ``(ok, text with its verdict)``."""
-
-        def first(named) -> str:
-            return f" at {named[0]}" if named[0] else ""
-
-        misshapen = [where for a, b, where in pairs if a.shape != b.shape]
-        wrong = [where for a, b, where in pairs if not bytes_equal(a, b)]
-        if bytewise or misshapen:
-            return (False, f"{what} differ{first(misshapen or wrong)}    FAIL") if wrong else (True, f"{what} byte-identical    PASS")
-        astray = [where for a, b, where in pairs if not all(bool(torch.isfinite(t).all()) for t in (a, b) if t.is_floating_point())]
-        if astray:
-            return False, f"{what} hold a value that is not finite{first(astray)}    FAIL"
-        if not wrong:
-            return True, f"{what} byte-identical (not gated: {on_kernels})    REPORTED"
-        far = [float((a.double() - b.double()).abs().max()) for a, b, _ in pairs if a.is_floating_point() and a.numel()]
-        distance = f"largest distance {max(far):.3g}; " if far else ""
-        return True, f"{what} differ{first(wrong)} ({distance}{on_kernels})    REPORTED"
-
+    on_kernels = on_kernels_of(session, parts) or on_kernels_of(smaller, other_parts)  # the byte lines are then reported, not gated
     lines = [
         f"prompt passes against smaller prompt passes ({session.sequences} sequence{'s' if session.sequences > 1 else ''}, a prompt of {tokens} tokens "
-        f"fed as {parts_text(parts)} against {parts_text(other_parts)}; {len(kinds)} layers)"
+        f"fed as {parts_text(parts)} against {parts_text(other_parts)}; {len(session.model.geometry.layer_kinds)} layers)"
     ]
-    asked = [int(call[0].numel()) for call in calls]
-    parts_ok = all(
-        fed == _parts_of(asked, side.pass_chunk, side.pass_model.page) and list(kept.calls) == asked
-        for side, fed, kept in ((session, parts, record), (smaller, other_parts, other_record))
-    )
+    parts_ok = all(fed == rule and list(kept.calls) == asked for fed, rule, kept in ((parts, wanted, record), (other_parts, other_wanted, other_record)))
     lines.append(
         f"  parts             the parts of both sides are those of the route's rule for {len(calls)} call{'s' if len(calls) > 1 else ''}, at up to "
         f"{session.pass_chunk:,} and up to {smaller.pass_chunk:,} tokens per sequence a pass, from host integers    {_verdict(parts_ok)}"
@@ -2217,37 +2219,9 @@ def pass_size_checks(session: Session, smaller: Session, prompts: Sequence[torch
         f"  position          the larger passes' state stands at {state.position}, the smaller passes' at {other.position}, behind {tokens} tokens    "
         f"{_verdict(position_ok)}"
     )
-    at = other.position
-    slots = state.slot_ids.long()
-    pairs = [(state.layers[i].state[slots], other.layers[i].state[slots], f"layer {i}") for i in recurrent]
-    pairs += [(state.layers[i].state, other.layers[i].state, f"layer {i} (a slot of no sequence)") for i in recurrent if state.tokens == other.tokens]
-    state_ok, text = judged(pairs, f"the states of {len(recurrent)} linear-attention layer{'s' if len(recurrent) != 1 else ''}, the null slot included,")
-    lines.append(f"  recurrent state   {text}")
-    pairs = [(state.layers[i].conv_storage[1:, :3], other.layers[i].conv_storage[1:, :3], f"layer {i}") for i in recurrent]
-    history_ok, text = judged(pairs, "the three history taps of every sequence")
-    lines.append(f"  history           {text}")
-    pairs = [
-        (half(state.layers[i]), half(other.layers[i]), f"layer {i}")
-        for i in caches
-        for half in (lambda c: c.keys(at, torch.bfloat16), lambda c: c.values(at, torch.bfloat16))
-    ]
-    pairs += [
-        (a, b, f"layer {i} (a row behind the prompt)")
-        for i in caches
-        if type(state.layers[i]) is type(other.layers[i])
-        for a, b in zip(state.layers[i].tensors(), other.layers[i].tensors())
-    ]
-    cache_ok, text = judged(
-        pairs, f"the rows of positions 0 to {at - 1} of {len(caches)} attention layer{'s' if len(caches) != 1 else ''}, and every row behind them,"
-    )
-    lines.append(f"  attention cache   {text}")
-    shaped = all(side.hidden is not None and tuple(side.hidden.shape[:1]) == (session.sequences,) for side in (state, other))
-    hidden_ok, text = judged(
-        [(state.hidden, other.hidden, "")] if shaped else [(torch.zeros(1), torch.zeros(2), "its rows: one per sequence")],
-        "the final-norm row of every sequence",
-    )
-    lines.append(f"  last rows         {text}")
-    # the row of every part of the larger passes that ends where a part of the smaller ones ends: the last part's always does
+    left_ok, left = _left_lines(session, state, other, on_kernels)
+    lines += left
+    # the row of every part of the larger passes that ends where a part of the smaller ones ends: the last part's does, behind the prompt
     pairs = [(mine, theirs, "the ids prefill returned"), (state.greedy, other.greedy, "the ids the state keeps")]
     ends = {position + size: index for index, (position, size) in enumerate(other_parts)}
     shared = [(index, ends[position + size], position + size) for index, (position, size) in enumerate(parts) if position + size in ends]
@@ -2256,15 +2230,20 @@ def pass_size_checks(session: Session, smaller: Session, prompts: Sequence[torch
         pairs.append((record.inputs[index], other_record.inputs[other_index], f"the ids of the last token of {where}"))
         pairs.append((record.outputs[index], other_record.outputs[other_index], f"the ids behind {where}"))
         pairs.append((record.logits[index], other_record.logits[other_index], f"the logits behind {where}"))
-    if not shared or shared[-1][2] != tokens:  # both sides end with the prompt: a record without that row compares nothing
-        pairs.append((torch.zeros(1), torch.zeros(2), "the row of the last part"))
-    token_ok, text = judged(
+    token_ok, text = _held(
         pairs,
         f"the ids behind the prompt and the row of every part end both sides share, {len(shared)} of {len(parts)} (the ids of its last token, the ids "
         "behind it, their logits)",
+        on_kernels,
     )
+    if not shared or shared[-1][2] != tokens:  # the two records do not both end with the prompt: its row is not among the rows compared
+        fed_to = [fed[-1][0] + fed[-1][1] if fed else 0 for fed in (parts, other_parts)]
+        token_ok, text = False, (
+            f"the row behind the prompt is not a row of both sides: the parts of the larger passes end behind {fed_to[0]} tokens, those of the smaller "
+            f"ones behind {fed_to[1]}, the prompt has {tokens}    FAIL"
+        )
     lines.append(f"  first new token   {text}")
-    gated = 2 + (5 if bytewise else 0)  # the integer lines, and where both sides ran reference chains alone the byte lines
+    gated = 2 + (0 if on_kernels else 5)  # the integer lines, and where both sides ran reference chains alone the byte lines
     session.reset(fresh=True)
     smaller.reset(fresh=True)
-    return Checks(lines, parts_ok and position_ok and state_ok and history_ok and cache_ok and hidden_ok and token_ok, gated)
+    return Checks(lines, parts_ok and position_ok and left_ok and token_ok, gated)

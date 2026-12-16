@@ -254,18 +254,18 @@ class PromptPass:
     max_rows = configs.PASS_ROWS  # of a pass, sequences x tokens per sequence: the family's, or the smaller number a view was made with
     page = configs.ATTENTION_PAGE  # the positions a chunk border is a multiple of
 
-    def __init__(self, model: "QwenDense", rows: Optional[int] = None):
-        """``rows``: the rows of a pass at most for the session this view is made for -- a whole number from one page of
-        the attention cache to the family's ``configs.PASS_ROWS``, which it is where ``rows`` is left out.  A smaller
-        number gives smaller chunks by the same rule; any other is a ``ValueError``."""
+    def __init__(self, model: "QwenDense", pass_rows: Optional[int] = None):
+        """``pass_rows``: the rows of a pass at most for the session this view is made for -- a whole number from one page
+        of the attention cache to the family's ``configs.PASS_ROWS``, which it is where the word is left out.  A
+        smaller number gives smaller chunks by the same rule; any other is a ``ValueError``."""
         self.model, self.geometry, self.name = model, model.geometry, model.name
-        if rows is not None:
-            if isinstance(rows, bool) or not isinstance(rows, int) or not self.page <= rows <= configs.PASS_ROWS:
+        if pass_rows is not None:
+            if isinstance(pass_rows, bool) or not isinstance(pass_rows, int) or not self.page <= pass_rows <= configs.PASS_ROWS:
                 raise ValueError(
                     f"a prompt pass has {configs.PASS_ROWS:,} rows at most and one page of {self.page} positions at least: pass_rows is a whole number "
-                    f"from {self.page} to {configs.PASS_ROWS:,}; got {rows!r}"
+                    f"from {self.page} to {configs.PASS_ROWS:,}; got {pass_rows!r}"
                 )
-            self.max_rows = rows
+            self.max_rows = pass_rows
 
     @property
     def norm_eps(self) -> float:
@@ -477,10 +477,10 @@ class QwenDense:
     def calls_text(self) -> Dict[str, str]:
         return {block: " / ".join(str(c) for c in count) for block, count in self.calls().items()}
 
-    def pass_model(self, rows: Optional[int] = None) -> PromptPass:
+    def pass_model(self, pass_rows: Optional[int] = None) -> PromptPass:
         """The prompt pass of this model as a plan resolves it: its table, calls, call sites and rows (:class:`PromptPass`);
-        ``rows``: the rows of a pass at most where a session feeds in smaller passes than the family's."""
-        return PromptPass(self, rows)
+        ``pass_rows``: the rows of a pass at most where a session feeds in smaller passes than the family's."""
+        return PromptPass(self, pass_rows)
 
     def prompt_record_bytes(self, sequences: int, rows: int) -> int:
         """What the record of a prompt that is fed in passes holds for ``rows`` parts, in bytes: per part and sequence the

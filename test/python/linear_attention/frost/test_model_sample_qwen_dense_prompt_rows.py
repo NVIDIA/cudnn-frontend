@@ -48,7 +48,7 @@ from model_samples.blocks import DeviceFacts, plan
 from model_samples.qwen_dense import QwenDense, configs
 from model_samples.state import DecodeState
 
-STACK, SEQUENCES, TOKENS, STEPS, SMALLER, DIRECT = {stack!r}, {sequences}, {tokens}, {steps}, {smaller}, {direct}
+STACK, SEQUENCES, TOKENS, STEPS, SMALLER_ROWS, DIRECT = {stack!r}, {sequences}, {tokens}, {steps}, {smaller_rows}, {direct}
 
 
 def say(text):
@@ -74,11 +74,11 @@ generator = torch.Generator().manual_seed(0)
 prompts = [torch.randint(0, model.geometry.vocab, (TOKENS,), generator=generator, dtype=torch.int32) for _ in range(SEQUENCES)]
 common = dict(sequences=SEQUENCES, stack=STACK, device="cuda:0", capacity=TOKENS + STEPS + 2)
 # the session of the route at the family's rows -- on the sample's stack it records its step, as a default run does --, one that
-# feeds the same prompt in passes of SMALLER rows at most and, where the pass is held to them directly, one that feeds decode steps
+# feeds the same prompt in passes of SMALLER_ROWS rows at most and, where the pass is held to them directly, one that feeds decode steps
 session = model_samples.Session(model, text, prefill="prompt-pass", capture=STACK != "reference", **common)
-lesser = model_samples.Session(model, text, share=session, prefill="prompt-pass", pass_rows=SMALLER, **common)
+smaller = model_samples.Session(model, text, share=session, prefill="prompt-pass", pass_rows=SMALLER_ROWS, **common)
 decode = model_samples.Session(model, text, share=session, **common) if DIRECT else None
-others = [lesser] if decode is None else [lesser, decode]
+others = [smaller] if decode is None else [smaller, decode]
 try:
     say(session.plan_table(others))
     if session.check_kernels:
@@ -125,7 +125,7 @@ else:
     passed = own.ok and passed
     unobserved = own.unobserved
 # the pass against smaller passes, both fed from a fresh state: every block of a pass is a reference chain, so every line is gated
-sizes = tie_out.pass_size_checks(session, lesser, prompts)
+sizes = tie_out.pass_size_checks(session, smaller, prompts)
 say(sizes.text())
 passed = passed and sizes.ok and sizes.judged == 7
 if decode is not None:
@@ -174,13 +174,13 @@ raise SystemExit(0 if passed else 1)
 """
 
 
-def _largest_pass(stack, sequences, tokens, steps=12, smaller=1024, direct=False):
-    """A session that feeds its prompt as one pass of 8,192 rows and one that feeds it in passes of ``smaller`` rows, on one
+def _largest_pass(stack, sequences, tokens, steps=12, smaller_rows=1024, direct=False):
+    """A session that feeds its prompt as one pass of 8,192 rows and one that feeds it in passes of ``smaller_rows`` rows, on one
     load, in a fresh interpreter (``ROWS_PROGRAM``): the run's lines.  ``direct``: a third session feeds decode steps,
     and the pass is held to them as well."""
     key = f"model sample qwen_dense prompt pass of 8,192 rows, {sequences} x {tokens} tokens, stack {stack}{', against decode steps' if direct else ''}"
     unobserved = f"RAN {stack} stack (kernels not observed: "
-    fields = dict(stack=stack, sequences=sequences, tokens=tokens, steps=steps, smaller=smaller, direct=direct)
+    fields = dict(stack=stack, sequences=sequences, tokens=tokens, steps=steps, smaller_rows=smaller_rows, direct=direct)
     out = area._program(ROWS_PROGRAM, "[rows]", key, "run with a prompt pass of 8,192 rows", unobserved, **fields)
     print(out)  # the run's lines, in the test's captured output
     return out
