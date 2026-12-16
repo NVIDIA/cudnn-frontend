@@ -989,9 +989,10 @@ def test_big_vocabulary(sampling_device):
 @pytest.mark.L0
 def test_temperature_forms(sampling_device):
     """``None``, a scalar, a per-row tensor of f16 / bf16 / f32 / f64 (f64 rounded to f32, declared); the invalid forms,
-    among them a scalar that rounds in FP32 to infinity, zero or a subnormal (its scale ``LOG2E / T`` is 0 or infinite:
-    NaN rows in some configurations and not in others), and a value that is not a real number (a string, a bool) or an
-    integer beyond the float range: each a ``ValueError``, like every input error."""
+    among them a scalar that rounds in FP32 to infinity or zero (its scale ``LOG2E / T`` is 0 or infinite: NaN rows in
+    some configurations and not in others) or to a subnormal (refused also where its scale is finite, as at 1e-38),
+    each refused before any copy, and a value that is not a real number (a string, a bool) or an integer beyond the
+    float range: each a ``ValueError``, like every input error."""
     x = logits(6, 2048, torch.bfloat16)
     assert same(softmax_batch_invariant(x), softmax_batch_invariant(x, 1.0))
     assert same(softmax_batch_invariant(x), softmax_batch_invariant(x, torch.ones(6, device="cuda")))
@@ -1004,7 +1005,7 @@ def test_temperature_forms(sampling_device):
     with pytest.raises(ValueError):
         softmax_batch_invariant(x, 0.0)
     xs = x[:, ::2]  # rows with a stride along the vocabulary: copied before the launch
-    for T in (1e100, 1e-50, 1e-40):
+    for T in (1e100, 1e-50, 1e-40, 1e-38):
         allocations = torch.cuda.memory_stats()["allocation.all.allocated"]
         with pytest.raises(ValueError, match="FP32"):
             softmax(xs, T)

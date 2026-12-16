@@ -89,8 +89,9 @@ def _scalar_f32(T: float) -> float:
 
 def _temperature(temperature, M: int, lead: Tuple[int, ...], device) -> Tuple[Optional[torch.Tensor], float]:
     """``(per-row f32 tensor | None, host scale c)``. A scalar is rounded to binary32 and ``c = div(LOG2E, T)`` is formed
-    on the host with the device's ``div.rn``; a scalar that rounds to zero, a subnormal or infinity is refused (its ``c``
-    is infinite or zero, and ``0 * inf`` makes NaN rows in some configurations only). A tensor of shape ``(M,)`` or
+    on the host with the device's ``div.rn``; a scalar that rounds to zero or infinity is refused (its ``c`` is infinite
+    or zero, and ``0 * inf`` makes NaN rows in some configurations only), and so is one that rounds to a subnormal,
+    whose ``c`` is infinite below about 4.24e-39 and finite above it (1.23e38 to 3.40e38). A tensor of shape ``(M,)`` or
     ``lead`` (the logits' leading dimensions) is widened / rounded (RNE) to f32 and the kernel forms ``c`` per row. The
     tensor's values are not validated (a device check would need a synchronisation and break CUDA-graph capture): each,
     as f32, must be a positive normal finite number with a positive finite ``c``; a ``0`` gives ``c = inf`` and a NaN
@@ -520,8 +521,8 @@ def softmax_forward(
             cannot be viewed as ``(rows, N)`` with a unit stride, and rows whose base address or row stride is not a
             multiple of the kernel's vector bytes, are copied first; pass a contiguous tensor (or a row view with a 16-byte
             aligned row stride) to avoid the copy.
-        temperature: ``None``, a positive scalar that rounds to a normal finite FP32 number (zero, a subnormal or
-            infinity would make the scale ``LOG2E / T`` infinite or zero), or a per-row tensor (f16 / bf16 / f32 / f64,
+        temperature: ``None``, a positive real number that rounds to a normal finite FP32 number (zero and infinity
+            make the scale ``LOG2E / T`` infinite or zero), or a per-row tensor (f16 / bf16 / f32 / f64,
             shape ``logits.shape[:-1]``, ``(rows,)``, 0-d or one element) whose values, rounded to FP32 (FP64 included),
             must be positive normal finite numbers with a positive finite scale (they are not checked on the device, which
             would need a host synchronization: ``0`` gives a NaN row). A tensor that is not fp32, contiguous, ``(rows,)``
