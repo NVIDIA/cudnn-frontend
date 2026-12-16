@@ -833,6 +833,24 @@ def test_decode_prefill_backstop_rejects_decode_record():
     # The 32-column tile is a valid record (compiled, template-tested), only unrouted.
     wide, _ = make_cfg_d256_decode(TemplateParams(decode_q_tile=32, seq_kv_lens_present=True))
     assert (wide.N_Q, wide.SOFTMAX_WARPS, wide.TOTAL_WARPS, wide.P_SWZ_BYTES) == (32, 8, 10, 64)
+    # FP8 K/V storage: the batch-invariant D256 converter form only. Any other record carrying it would compile the half
+    # ring over FP8 bytes.
+    from cudnn.sdpa.fwd.config_fp8_decode_common import TemplateParamsDecode
+
+    bi = dict(decode_q_tile=16, seq_kv_lens_present=True, batch_invariant=1, paged_kv=True, page_size=64, decode_head_dim=256, decode_live_columns=8)
+    for bad in (
+        dict(decode_q_tile=16, seq_kv_lens_present=True, dtype_kv=0),
+        dict(bi, decode_head_dim=128, dtype_kv=0),
+        dict(bi, page_size=4, dtype_kv=0),
+        dict(bi, key_mask=1, dtype_kv=1),
+        dict(bi, dtype_kv=0, kv_scale_th=1),
+        dict(bi, dtype_kv=4),
+        dict(bi, o_scale=1),
+    ):
+        with pytest.raises(ValueError, match="FP8 K/V"):
+            make_cfg_d256_decode(TemplateParamsDecode(**bad))
+    fp8, _ = make_cfg_d256_decode(TemplateParamsDecode(**bi, dtype_kv=1, o_scale=1))
+    assert (fp8.DTYPE_KV, fp8.CONVERT_WARPS, fp8.RAW_STAGES, fp8.STAGES_KV, fp8.TOTAL_WARPS, fp8.O_SCALE) == (1, 4, 5, 2, 10, 1)
 
 
 @pytest.mark.L0
