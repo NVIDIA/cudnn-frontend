@@ -141,6 +141,8 @@ from .kernels.sm100.d256_f16_swap_ab import batch_invariant as _sm100_bi_swap_ow
 from .kernels.sm100.d256_f16_lookahead import batch_invariant as _sm100_bi_lookahead_owner
 from .kernels.sm107.shared_f16_single_q import batch_invariant as _sm107_bi_owner
 from .kernels.sm107.shared_d256_f16_lookahead import batch_invariant as _sm107_bi_lookahead_owner
+from .kernels.sm107.shared_f16_single_q import batch_invariant_quad as _sm107_bi_quad_owner
+from .kernels.sm107.shared_f16_swap_ab import batch_invariant as _sm107_bi_swap_owner
 from .kernels.sm120.f16_general import batch_invariant as _sm120_bi_owner
 from .kernels.sm100.d128_f16_multi_q import contract as _small_half_multi_q
 from .kernels.sm100.d128_f16_multi_q import batch_invariant as _sm100_bi_multi_q_owner
@@ -2194,7 +2196,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         return "KV_CHUNK_SPLIT (an absolute KV chunk split) is a placement of the batch-invariant rows; this engine has no such form"
     if knobs is not None and knobs.kv_chunk_split and knobs.split_kv is None:
         # The launch checks below must see the split count lower() launches: the graph's absolute chunk count.
-        for owner in (_sm90_bi_owner, _sm100_bi_owner, _sm100_bi_swap_owner, _sm107_bi_owner):
+        for owner in (_sm90_bi_owner, _sm100_bi_owner, _sm100_bi_swap_owner, _sm107_bi_owner, _sm107_bi_swap_owner):
             if capabilities.implementation == owner.NAME and owner.split_domain(facts):
                 knobs = replace(knobs, split_kv=owner.chunk_count(facts))
     if knobs is not None and knobs.cluster_reduce and True not in capabilities.cluster_reduces:
@@ -2922,6 +2924,8 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         _sm100_bi_multi_q_owner,
         _sm107_bi_owner,
         _sm107_bi_lookahead_owner,
+        _sm107_bi_quad_owner,
+        _sm107_bi_swap_owner,
         _sm120_bi_owner,
     ):
         if capabilities.implementation == owner.NAME:
@@ -4536,6 +4540,29 @@ def _sm107_bi_lookahead_spec():
         bi,
         partial(_sm107_bi_lookahead_owner.lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs),
         packed_hn_stats_override=lookahead_host.PACKED_HN_STATS_OVERRIDE,
+    )
+
+
+def _sm107_bi_decode_specs():
+    """The Rubin class's decode placements: SM100's swap-AB and quadrant placements on the same bodies, with SM100's
+    admission; the owners' mismatch holds the rest."""
+    from .kernels.sm100.d128_f16_single_q import host as single_q_host
+
+    rubin = dict(sm_lo=107, sm_hi=107, sm_extra=frozenset(), bi_classes=frozenset({"decode_optimized"}))
+    sm100_swap = next(spec.capabilities for spec in _sm100_d256_specs() if spec.name == _sm100_bi_swap_owner.NAME)
+    sm100_quad = next(spec.capabilities for spec in _sm100_d192_half_specs() if spec.name == _sm100_bi_quad_owner.NAME)
+    return (
+        EngineSpec(
+            _sm107_bi_swap_owner.NAME,
+            replace(sm100_swap, implementation=_sm107_bi_swap_owner.NAME, **rubin),
+            partial(_sm107_bi_swap_owner.lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs),
+        ),
+        EngineSpec(
+            _sm107_bi_quad_owner.NAME,
+            replace(sm100_quad, implementation=_sm107_bi_quad_owner.NAME, **rubin),
+            partial(_sm107_bi_quad_owner.lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs),
+            packed_hn_stats_override=single_q_host.PACKED_HN_STATS_OVERRIDE,
+        ),
     )
 
 
@@ -7163,6 +7190,7 @@ ENGINE_SPECS = (
     *_sm107_half_specs(),
     _sm107_bi_spec(),
     _sm107_bi_lookahead_spec(),
+    *_sm107_bi_decode_specs(),
     *_sm107_wide_half_specs(),
     _sm107_mxfp8_spec(),
     *_sm107_mxfp8_owner_specs(),

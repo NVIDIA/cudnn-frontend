@@ -40,7 +40,9 @@ HAS_SPLIT = _SM in (90, 100, 103, 107)
 # the swap-AB placement's own width.
 DECODE_PLAN_DIMS = {100: (64, 256), 103: (64, 256)}.get(_SM, ())
 # The SM100 / SM103 class's quadrant placement (D64 decode-shaped units of at most 32 live rows).
-QUAD = "sdpa_fwd_sm100_bi_quad"
+# The class's decode placements on the SM100 / SM103 and SM107 rows.
+QUAD = f"{BI}_quad"
+SWAP = f"{BI}_swap"
 # Its D128 prefill placement on the 2-Q body.
 MULTI_Q = "sdpa_fwd_sm100_bi_multi_q"
 # Head dims whose class takes FP8 K/V (widened exactly into the half KV ring; the caller folds the scales).
@@ -790,8 +792,6 @@ def test_small_pages_keep_the_page16_rows(d, page):
     SM103 at D64 and D128 also verify-width steps and chunked prefill (the single-Q body's TMA-LDG warp gather)."""
     if d == 512 and _SM != 90:
         pytest.skip("D512 is in the SM90 class only")
-    if d == 256 and _SM == 107:
-        pytest.skip("D256 small pages are the SM100 / SM103 swap-AB placement")
     dtype = torch.bfloat16
     reqs = _problem(dtype, d, lengths=_lengths_for(d))
     n = reqs[0][0].shape[0]
@@ -826,7 +826,7 @@ def test_small_pages_keep_the_page16_rows(d, page):
 def test_small_pages_keep_a_4gib_page_pitch():
     """A padded pool whose page pitch is 4 GiB (2**31 BF16 elements) stores the compact pool's bytes under every plan,
     including the single-Q body's warp gather: the page offset must not wrap at 32 bits onto the NaN page 0."""
-    if _SM not in (100, 103):
+    if _SM not in (100, 103, 107):
         pytest.skip("small pages are an SM100 / SM103 swap-AB placement")
     pitch = 2**31
     if torch.cuda.mem_get_info()[0] < 2 * 2 * pitch + 2**30:
@@ -887,8 +887,8 @@ def test_small_pages_skip_pages_before_the_window_sweep(d, page):
 def test_swap_ab_sixteen_live_rows(d, page):
     """Units of 9 to 16 live query rows (multi-token decode unpacked, and packed GQA groups) run the swap-AB placement's
     16-column tile and store the bytes every other plan stores for the same rows at page 16, also under CUDA graph replay."""
-    if _SM not in (100, 103):
-        pytest.skip("the swap-AB decode placement is SM100 / SM103")
+    if _SM not in (100, 103, 107):
+        pytest.skip("the swap-AB decode placement is SM100 / SM103 / SM107")
     dtype = torch.bfloat16
     reqs = _problem(dtype, d, lengths=_lengths_for(d))
     n = reqs[0][0].shape[0]
@@ -907,7 +907,7 @@ def test_swap_ab_sixteen_live_rows(d, page):
             assert run.plans, f"{phase}: no plan at page {page}"
             for plan in run.plans:
                 name = run.g.get_plan_name_at_index(plan)
-                swap_seen |= name.startswith("sdpa_fwd_sm100_bi_swap")
+                swap_seen |= name.startswith(SWAP)
                 _assert_rows_equal(reference, run.launch(plan), f"{phase}, page {page}, plan {name}")
         assert swap_seen, f"{phase}: the swap-AB placement is not offered at page {page}"
         run = runs[-1]
@@ -929,15 +929,15 @@ def test_swap_ab_odd_group_offers_only_buildable_plans(window, monkeypatch):
     """GQA 6/2 (a group of 3, no factor in common with the 128-row tile), D128, S_q 3 at page 1: every offered plan builds
     and stores the dense rows' bytes. A windowed launch below one wave compiles the D128 envelope's divisor PackGQA form,
     which cannot pack this group, so the class must not offer a packed swap-AB plan there."""
-    if _SM not in (100, 103):
-        pytest.skip("the swap-AB decode placement is SM100 / SM103")
+    if _SM not in (100, 103, 107):
+        pytest.skip("the swap-AB decode placement is SM100 / SM103 / SM107")
     monkeypatch.setitem(globals(), "H_Q", 6)
     dtype, d = torch.bfloat16, 128
     reqs = _problem(dtype, d, lengths=(533,))
     segments = [(0, 530, 533)]
     reference = _dense(reqs, segments, d, dtype, window=window).launch()
     run = _dense(reqs, segments, d, dtype, window=window, page=1)
-    assert any(run.g.get_plan_name_at_index(plan).startswith("sdpa_fwd_sm100_bi_swap") for plan in run.plans)
+    assert any(run.g.get_plan_name_at_index(plan).startswith(SWAP) for plan in run.plans)
     for plan in run.plans:
         _assert_rows_equal(reference, run.launch(plan), f"plan {run.g.get_plan_name_at_index(plan)}")
 
@@ -1009,7 +1009,7 @@ def test_sm90_page_gather_under_warm_stress(d):
 def test_d64_quadrant_placement_stores_the_single_q_rows(page):
     """The quadrant placement stores the single-Q placement's rows bit for bit -- one- and four-token steps, fused and
     split, packed or not -- and a packed unit past 32 live rows is not offered it, nor led by its unpacked form."""
-    if _SM not in (100, 103):
+    if _SM not in (100, 103, 107):
         pytest.skip("the quadrant placement is the SM100 / SM103 class's")
     dtype, d = torch.bfloat16, 64
     reqs = _problem(dtype, d)
@@ -1355,7 +1355,7 @@ def test_note_declines_what_the_class_does_not_serve(case):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(_SM not in (100, 103), reason="the SM100 class's split launch")
+@pytest.mark.skipif(_SM not in (100, 103, 107), reason="the SM100 class's split launch, also behind the SM107 class")
 @pytest.mark.parametrize("batch", [1000, 1024])
 def test_explicit_chunk_split_respects_the_launch_grid(batch):
     """KV_CHUNK_SPLIT=1 alone (no SPLIT_KV) is checked at the chunk count it launches: a natural-order paged decode over
@@ -1399,7 +1399,7 @@ def test_explicit_chunk_split_respects_the_launch_grid(batch):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(_SM not in (100, 103), reason="the swap-AB decode placement is SM100 / SM103")
+@pytest.mark.skipif(_SM not in (100, 103, 107), reason="the swap-AB decode placement is SM100 / SM103 / SM107")
 @pytest.mark.parametrize("d", [64, 128, 256])
 @pytest.mark.parametrize("h_q, s_q", [(6, 2), (6, 1), (10, 1), (12, 1)], ids=["g3_s2", "g3_s1", "g5_s1", "g6_s1"])
 def test_every_advertised_decode_plan_builds(d, h_q, s_q):
@@ -2160,7 +2160,7 @@ def test_key_mask_rows_keep_their_bits(d):
         for plan in run.plans:
             names.add(run.g.get_plan_name_at_index(plan).split("[")[0])
             _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
-    assert ({BI, BI + "_swap"} | ({QUAD} if d == 64 else set()) if _SM != 107 else {BI}) <= names, names
+    assert {BI, SWAP} | ({QUAD} if d == 64 else set()) <= names, names
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
         base.launch()
@@ -2188,8 +2188,6 @@ def test_key_mask_with_a_sink_over_padded_queries(d):
     """key_mask, a finite sink and padded query lengths on paged multi-token decode: every plan, the split ones whose
     combine folds the sink and keeps the padded rows dead included, matches FP64; the keyless row stores O = +0 and the
     sink logit as Stats."""
-    if d == 256 and _SM == 107:
-        pytest.skip("D256 key_mask is the SM100 / SM103 swap-AB placement")
     dtype = torch.bfloat16
     reqs = _problem(dtype, d, _lengths_for(d))
     n0, n1 = _lengths_for(d)[:2]
@@ -2221,8 +2219,6 @@ def test_key_mask_with_a_sliding_window(d):
     a window and a sink stores, under every plan and phase (decode and verify rows of mixed lengths, pages wholly before
     the window filled with NaN), the dense prefill's rows, within the usual tolerance of FP64 over mask AND window. D256
     serves key_mask on the swap-AB placement only (decode and verify rows)."""
-    if d == 256 and _SM == 107:
-        pytest.skip("D256 key_mask is the SM100 / SM103 swap-AB placement")
     dtype, window = torch.bfloat16, 200
     lengths = _lengths_for(d)
     reqs = _problem(dtype, d, lengths)
@@ -3147,7 +3143,7 @@ def one_split_swap_plan(g, bi=True):
     g.create_execution_plans([cudnn.heur_mode.A])
     g.check_support()
     names = [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
-    plan = next(i for i, name in enumerate(names) if name.startswith("sdpa_fwd_sm100_bi_swap") and "KV_CHUNK_SPLIT=1" in name)
+    plan = next(i for i, name in enumerate(names) if name.startswith(t.SWAP) and "KV_CHUNK_SPLIT=1" in name)
     g.select_plan(plan)
     g.build_plans()
     return [plan]
@@ -3168,8 +3164,8 @@ torch.cuda.synchronize()
 def test_swap_ab_decode_launches_with_pdl(tmp_path, monkeypatch, opt_out):
     """The public swap-AB decode placement (page 16, and page 1 through its gather stage) launches its attention and ordered
     fixup with PDL, every PDL kernel waiting before its global reads; ``CUDNN_FRONTEND_DISABLE_PDL`` launches them plain."""
-    if _SM not in (100, 103):
-        pytest.skip("the swap-AB decode placement is SM100 / SM103")
+    if _SM not in (100, 103, 107):
+        pytest.skip("the swap-AB decode placement is SM100 / SM103 / SM107")
     import pathlib
     import re
 
@@ -3245,12 +3241,13 @@ torch.cuda.synchronize()
 
 @pytest.mark.L0
 @pytest.mark.parametrize("opt_out", [False, True], ids=["pdl", "opt-out"])
-@pytest.mark.parametrize("engine, d", [("sdpa_fwd_sm100_bi", 128), ("sdpa_fwd_sm100_bi_quad", 64)], ids=["single-q", "quad"])
+@pytest.mark.parametrize("engine, d", [("single-q", 128), ("quad", 64)], ids=["single-q", "quad"])
 def test_single_q_decode_launches_with_pdl(tmp_path, monkeypatch, engine, d, opt_out):
     """The single-Q and quad BI decode placements launch every kernel with PDL, each waiting before its global reads;
     ``CUDNN_FRONTEND_DISABLE_PDL`` launches them plain."""
-    if _SM not in (100, 103):
-        pytest.skip("the single-Q / quad BI placements are SM100 / SM103")
+    if _SM not in (100, 103, 107) or (_SM == 107 and engine == "single-q"):
+        pytest.skip("the single-Q BI placement launches with PDL on SM100 / SM103, the quad placement also on SM107")
+    engine = BI if engine == "single-q" else QUAD
     import pathlib
     import re
 
