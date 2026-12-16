@@ -569,6 +569,12 @@ sf_buf = torch.empty(hidden // 128, (rows + 3) // 4 * 4, dtype=torch.float32, de
 g.execute({x: x_buf, residual: r_buf, stored: r_buf, w: w_buf, eps: eps_cpu, y: y_buf, q: q_buf, sf: sf_buf}, workspace)
 ```
 
+A [Lean model](https://github.com/NVIDIA/cudnn-frontend/blob/develop/test/python/norm/batch_invariant/lean/) proves
+that every placement the kernel admits for a class (cluster size, threads per row, lanes per thread, rows per CTA)
+folds the class's sum of squares in the class order and computes the same block amaxes of a block-scaled output. A
+generated set of classes and placements is checked against the model, and a test keeps that set equal to what the
+Python class and knob space emit. The model proves invariance only, not that the result is correct.
+
 See the [determinism support matrix](https://docs.nvidia.com/cudnn/operations/determinism) and the
 [batch-invariant tests](https://github.com/NVIDIA/cudnn-frontend/blob/develop/test/python/norm/batch_invariant/README.md) for executable graphs.
 

@@ -111,6 +111,9 @@ NVJET = "nvjet_sm100_tst_64x8_64x16_2x1_v_bz_splitK_TNT"
 SPLIT_K = "void cublasLt::splitKreduce_kernel<32, 16, int, float, __nv_bfloat16, float, __nv_bfloat16, false, float, __nv_bfloat16, __nv_bfloat16, true>(...)"
 GEMV = "std::enable_if<!(false), void>::type internal::gemvx::kernel<int, int, double, double, double, double, false, true, cublasGemvParamsEx<int, ...> >(...)"
 GEMM_FP64 = "void cutlass::Kernel2<cutlass_80_tensorop_d884gemm_32x64_16x4_nn_align1>(cutlass_80_tensorop_d884gemm_32x64_16x4_nn_align1::Params)"
+#: cuBLAS's double-precision multiply as a run on compute capability 12.1 reported it (the head of its name): the kernel the
+#: fp64 multiply of a reference chain launched at six rows there, and the one name of these that holds nothing of the library's
+DGEMM_LARGE_K = "void dgemm_largek<true, false, 6, 3, 4, 5, 2, 66>(double*, double const*, double const*, int, ...)"
 HOST_READ = "Memcpy DtoH (Device -> Pageable)"
 COPY_IN = "Memcpy HtoD (Pageable -> Device)"
 # the kernels of FlashInfer's multiplies on the stored formats, as runs on compute capability 10.0 with 148 SMs reported them: the
@@ -279,12 +282,15 @@ def test_canonical_ids_of_the_kernel_families_a_sample_launches():
         SPLIT_K,
         GEMV,
         GEMM_FP64,
+        DGEMM_LARGE_K,
         "nvjet_sm120_tst_128x8_64x12_4x1_v_bz_TNT",
         "void gemmk1_kernel<float, 256, 5, false, cublasGemmk1Params<float> >(...)",
         "ampere_sgemm_64x64_nn",
     ):
         assert kernel(name) == "cublas", name
     assert kernel("some_other_library_kernel<float>") == "", "a kernel no pattern names has no id: the check names it"
+    for name in ("void some_dgemm_largek<true, false>(double*)", "void dgemm_largekernel<true, false>(double*)"):
+        assert kernel(name) == "", "a name that only resembles the library's double-precision multiply is not it"
     # the library's multiplies on the stored formats: the two classes of the 4-bit one and no other kernel of that library;
     # for the 8-bit one a cuBLASLt kernel of 8-bit operands, or the library's own CUTLASS multiply -- the SM100 mainloop on
     # E4M3 operands, as its mangled name carries them -- and no other CUTLASS multiply
@@ -315,6 +321,7 @@ def test_canonical_ids_of_the_kernel_families_a_sample_launches():
         "swiglu_fp4",
         "attention_prepare",
         "row_quantize_fp4",
+        "row_quantize_fp8",
         "embedding_gather",
         "fi_mm_fp4",
         "cublaslt_fp8_gemm",
@@ -325,8 +332,11 @@ def test_canonical_ids_of_the_kernel_families_a_sample_launches():
     assert kernel(FI_SPLIT_K) == kernel(FI_PERSISTENT) == "fi_mm_fp4" and kernel(NVJET_FP8) == kernel(FI_CUTLASS_FP8) == "cublaslt_fp8_gemm"
     assert kernel("nvjet_sm103_qqtst_64x8_64x16_2x1_v_bz_splitK_TNT") == "cublaslt_fp8_gemm" and kernel(NVJET) == "cublas", "8-bit operands alone"
     assert named.index("cublaslt_fp8_gemm") < named.index("cublas") and census.FAMILY_OF["cublaslt_fp8_gemm"] == "cublas"
-    for kernel_id in ("gdn_decode_fused", "gdn_verify_fused", "gate_quant", "add_norm_quant", "fp8_projection", "swiglu_fp4", "row_quantize_fp4"):
+    ours = ("gdn_decode_fused", "gdn_verify_fused", "gate_quant", "add_norm_quant", "fp8_projection", "swiglu_fp4", "row_quantize_fp4", "row_quantize_fp8")
+    for kernel_id in ours:
         assert named.index(kernel_id) < named.index("cudnn_fe"), f"{kernel_id}: in front of the catch-all"
+    # the two row quantisers are two kernels: the per-row 8-bit one, by the head of its symbol, is never the 4-bit one's member
+    assert kernel("cudnn_kernel_cutlass_frost_row_quantize_fp8_CfgWIDTH17408_PDLFalse_0") == "row_quantize_fp8"
     with pytest.raises(ValueError, match="an exact kernel states its launches per call"):
         census.Kernel("k", "PyTorch", "exact")
     with pytest.raises(ValueError, match="only an exact kernel states"):
@@ -4114,7 +4124,7 @@ def test_the_first_use_of_an_entry_is_part_of_the_plan(monkeypatch):
         planned()
     assert str(skipped.value) == layer, "the entry's own words"
     monkeypatch.setattr(importlib.util, "find_spec", found)
-    planned(cc=(10, 3))  # on another class the row is not the entry's: nothing of it is built, and nothing declines
+    planned(cc=(10, 1))  # on a class the row does not name (10.1 stands for one) the row is not the entry's: nothing of it is built, and nothing declines
     projection_decline[0] = ""
 
     # (1) compute capability 10.7 with the CUDA 12 flavour of the CuTe DSL: the gate entry's own sentence, as a SKIP of the plan
@@ -4620,8 +4630,8 @@ def test_the_call_sites_of_a_decode_step_and_the_forms_a_row_names_for_them(monk
         ("PDL", True),
         ("PDL_RELEASE", True),
     ), "the kernel is stated whole: nothing of it is the entry's pick"
-    assert row.classes == ("cc10.0",) and row.rows == (1, 32) and row.sequences == (1, 32) and row.band == "bf16_rounding"
-    assert set(row.stacks) == {"native", "fe-entries"} and row.batch_invariant == ("cc10.0",) and not row.fallback and row.ci
+    assert row.classes == ("cc10.0", "cc10.3", "cc10.7") and row.rows == (1, 32) and row.sequences == (1, 32) and row.band == "bf16_rounding"
+    assert set(row.stacks) == {"native", "fe-entries"} and row.batch_invariant == ("cc10.0", "cc10.3", "cc10.7") and not row.fallback and row.ci
     assert row.site_form("full_attention.qkv") == (*row.form, ("OUT_FEATURES", 14336), ("IN_FEATURES", 5120))
     assert (
         configs.PROVIDERS["projection.fp8.in"][1].key == "cublas.bf16_dequantized"
@@ -5641,7 +5651,7 @@ def test_the_loader_keeps_each_weight_in_the_forms_the_plans_read(monkeypatch):
         full.memory_bytes(1, 90),
         full.memory_bytes(1, 90, ("projection.fp8.in",)),
         full.memory_bytes(1, 90, ("projection.fp8.in",), ("projection.fp8.in",)),
-        full.memory_bytes(1, 90, KEPT, KEPT),  # what the plan of the stack ``native`` keeps on compute capability 10.0
+        full.memory_bytes(1, 90, KEPT, KEPT),  # what the plan of the stack ``native`` keeps on compute capability 10.0, 10.3 and 10.7
         full.memory_bytes(1, 90, ("mlp.gate_up",), ("mlp.gate_up",)),  # ... and on the other 10.x classes
     ]
     assert (
@@ -5669,7 +5679,7 @@ def test_the_loader_keeps_each_weight_in_the_forms_the_plans_read(monkeypatch):
     native = full.bytes_per_step(1, 58, stored=KEPT)
     assert native["stored"] == read["stored"] + fused and copied["copies"] - native["copies"] == read["stored"] + 2 * 64 * 34816 * 5120 - fused
     # the stack native with its library rows keeps the weight of every multiply on its stored codes on compute capability 10.0,
-    # and all but the in-projections on the other 10.x classes: what its plan asks for, what it holds, what a step reads
+    # 10.3 and 10.7, and all but the in-projections on the other 10.x classes: what its plan asks for, what it holds, what a step reads
     others = FIVE[1:]
     # ... with the one workspace the library's attention is handed
     asked = [full.memory_bytes(1, 90, kept, kept) + flashinfer_calls.WORKSPACE_BYTES for kept in (FIVE, others)]
@@ -6345,31 +6355,51 @@ def test_every_multiply_on_its_stored_format_through_a_session(monkeypatch):
 
 
 def test_the_projection_row_on_other_classes_and_row_counts():
-    """The row of the FP8 projection entry serves compute capability 10.0 and up to 32 rows.  On every other class, and
-    above 32 rows, the block stays on its multiply over a copy and the plan prints the fallback reason; the entry is not
-    selected onto a class or a row count its row does not claim; a block selected back onto the copy is on its fallback
-    row; and a row that names another form of the entry is served in that form."""
+    """The row of the FP8 projection entry serves the classes its form has run on -- compute capability 10.0, 10.3 and
+    10.7 -- and up to 32 rows.  On every other class, and above 32 rows, the block stays on its multiply over a copy and the plan
+    prints the fallback reason; the entry is not selected onto a class or a row count its row does not claim; a block
+    selected back onto the copy is on its fallback row; and a row that names another form of the entry is served in that
+    form."""
     from dataclasses import replace
 
     from model_samples import census
     from model_samples.blocks import DeviceFacts, plan
     from model_samples.qwen_dense import QwenDense, configs
 
-    for cc, sms in (((10, 3), 152), ((10, 7), 212), ((12, 0), 170)):
-        planned, model = _stack_plan(2, cc=cc, sms=sms)
-        assert planned.rows["projection.fp8.in"].key == "cublas.bf16_dequantized", cc
-        line = next(line for line in planned.table().splitlines() if line.split()[0] == "projection.fp8.in")
-        assert line.endswith("fallback: bf16 copy of 8-bit weights") and "torch.matmul over a bf16 copy" in line, line
-        with pytest.raises(NotImplementedError, match=rf"^cudnn.Fp8ProjectionDecode serves compute capability 10.0; this device is {cc[0]}.{cc[1]}$"):
-            _stack_plan(2, cc=cc, sms=sms, overrides={"projection.fp8.in": "fe.fp8_projection_decode"})
-    for sequences, key in ((32, "fe.fp8_projection_decode"), (33, "cublas.bf16_dequantized")):
-        planned, model = _stack_plan(2, sequences=sequences)
-        assert planned.rows["projection.fp8.in"].key == key, sequences
-    with pytest.raises(
-        NotImplementedError,
-        match=r"^cudnn.Fp8ProjectionDecode serves rows 1-32, weights 16384 x 5120 and 14336 x 5120; this run has 33 sequences x 1 tokens per sequence$",
-    ):
-        _stack_plan(2, sequences=33, overrides={"projection.fp8.in": "fe.fp8_projection_decode"})
+    # a class the row does not name -- a 10.x class its form has not run on (no such part is known today: 10.1 stands for one, and the
+    # plan answers for it all the same) and 12.x: the copy, and no --provider puts the entry there
+    for cc, sms in (((10, 1), 148), ((12, 0), 170)):
+        for stack in ("native", "fe-entries"):
+            planned, model = _stack_plan(2, stack, cc=cc, sms=sms)
+            assert planned.rows["projection.fp8.in"].key == "cublas.bf16_dequantized", (cc, stack)
+            line = next(line for line in planned.table().splitlines() if line.split()[0] == "projection.fp8.in")
+            assert line.endswith("fallback: bf16 copy of 8-bit weights") and "torch.matmul over a bf16 copy" in line, line
+            with pytest.raises(
+                NotImplementedError, match=rf"^cudnn.Fp8ProjectionDecode serves compute capability 10.0 or 10.3 or 10.7; this device is {cc[0]}.{cc[1]}$"
+            ):
+                _stack_plan(2, stack, cc=cc, sms=sms, overrides={"projection.fp8.in": "fe.fp8_projection_decode"})
+    # the classes the row names -- compute capability 10.0, 10.3 and 10.7: the entry up to 32 rows and the copy from 33, which no --provider changes
+    for cc, sms in (((10, 0), 148), ((10, 3), 152), ((10, 7), 212)):
+        for stack in ("native", "fe-entries"):
+            for sequences, key in ((1, "fe.fp8_projection_decode"), (32, "fe.fp8_projection_decode"), (33, "cublas.bf16_dequantized")):
+                planned, model = _stack_plan(2, stack, cc=cc, sms=sms, sequences=sequences)
+                assert planned.rows["projection.fp8.in"].key == key, (cc, stack, sequences)
+                assert bool(planned.rows["projection.fp8.in"].fallback) == (sequences == 33), (cc, stack, sequences)
+            line = next(line for line in _stack_plan(2, stack, cc=cc, sms=sms)[0].table().splitlines() if line.split()[0] == "projection.fp8.in")
+            assert "cudnn.Fp8ProjectionDecode" in line and "fallback" not in line, line
+            with pytest.raises(
+                NotImplementedError,
+                match=r"^cudnn.Fp8ProjectionDecode serves rows 1-32, weights 16384 x 5120 and 14336 x 5120; this run has 33 sequences x 1 tokens per sequence$",
+            ):
+                _stack_plan(2, stack, cc=cc, sms=sms, sequences=33, overrides={"projection.fp8.in": "fe.fp8_projection_decode"})
+        # with the block on its entry no block of the stack native is on a fallback row, and the step can be recorded
+        assert (
+            _stack_plan(2, cc=cc, sms=sms)[0].recordable() == ""
+            and "projection.fp8.in is on a fallback row" in _stack_plan(2, cc=cc, sms=sms, sequences=33)[0].recordable()
+        )
+    assert (
+        "projection.fp8.in is on a fallback row" in _stack_plan(2, cc=(10, 1), sms=148)[0].recordable()
+    ), "a class the row does not name: launched from Python"
     # on the class and at 1 row: the entry's row; selected back onto the copy with --provider: the fallback row with its reason, two exact launches fewer
     planned, model = _stack_plan(2)
     assert planned.rows["projection.fp8.in"].key == "fe.fp8_projection_decode" and not planned.rows["projection.fp8.in"].fallback
@@ -7091,12 +7121,16 @@ def test_the_gate_up_rows_on_other_classes_row_counts_and_widths():
         33,
         64,
     ), "--provider: the row of the run's rows"
-    # the other 10.x classes: the rows are the entry's; the in-projection, whose row serves compute capability 10.0 alone, is on its
-    # multiply over a copy there, and the plan counts it so
+    # the other 10.x classes: the rows are the entry's.  On compute capability 10.3 and 10.7, which the in-projection's row names too, the
+    # step is the one of 10.0; on a 10.x class it does not name (10.1 stands for one) the in-projection is on its multiply over a copy
+    # and the plan counts it so
     for cc, sms in (((10, 3), 152), ((10, 7), 212)):
         planned, model = _stack_plan(64, cc=cc, sms=sms)
-        assert planned.rows["mlp.gate_up"].key == "fe.swiglu_fp4_decode" and planned.rows["projection.fp8.in"].key == "cublas.bf16_dequantized", cc
-        assert census.table(planned).splitlines()[-1].startswith("  per step: 420 launches on 11 exact rows"), "the 484 less the 64 in-projections"
+        assert planned.rows["mlp.gate_up"].key == "fe.swiglu_fp4_decode" and planned.rows["projection.fp8.in"].key == "fe.fp8_projection_decode", cc
+        assert census.table(planned).splitlines()[-1].startswith("  per step: 484 launches on 12 exact rows"), "the step of compute capability 10.0"
+    planned, model = _stack_plan(64, cc=(10, 1), sms=148)
+    assert planned.rows["mlp.gate_up"].key == "fe.swiglu_fp4_decode" and planned.rows["projection.fp8.in"].key == "cublas.bf16_dequantized"
+    assert census.table(planned).splitlines()[-1].startswith("  per step: 420 launches on 11 exact rows"), "the 484 less the 64 in-projections"
     # compute capability 12.x: the multiply over a copy, with its reason; --provider cannot put the entry there
     planned, model = _stack_plan(2, cc=(12, 0), sms=170)
     assert planned.rows["mlp.gate_up"].key == fallback
@@ -7701,7 +7735,13 @@ def test_the_speculative_sample_on_native_to_its_last_line(monkeypatch, capsys):
     assert "  acceptance        4 of 4 steps kept the count they were scheduled to keep; every count from 0 to 3 was kept at least once    PASS" in lines
     blocks_lines = [line for line in lines if line.startswith("  blocks  ")]
     assert len(blocks_lines) == 2 and all(line.endswith("    PASS") for line in blocks_lines), "the stand-ins of both kinds of step against the reference"
-    assert lines[-2] == "[02] the drafter ran on reference blocks: none of its blocks was compared with a provider (no provider serves them yet)"
+    assert lines[-2] == (
+        "[02] the drafter ran on reference blocks: none of its blocks was compared with a provider "
+        "(the drafter's table names no kernel for them in this run)"
+    )
+    # said before the plan, on a checked stack: the drafter's table decides -- and in this geometry no entry's row of it serves, so the
+    # blocks line of the drafter's passes is not printed and the last sentence is the chains'
+    assert lines[0].endswith(" | the drafter runs on the rows of its own table") and not any("the drafter's passes: " in line for line in blocks_lines)
     assert not any(line.startswith("kernels, planned") and "1 sequence, cc" in line for line in lines), "the kernel table is the verify plan's alone"
 
     # one launch more in front of the in-projection of the verify step, between two exact rows: the kernel check fails the run
@@ -9475,7 +9515,7 @@ def test_the_source_hash_covers_what_the_hashed_files_import():
         return closed
 
     listed = fe.SOURCE_FILES
-    assert len(listed) == len(set(listed)) == 46 and all((package / name).is_file() for name in listed), "every file once, and a file of the package"
+    assert len(listed) == len(set(listed)) == 49 and all((package / name).is_file() for name in listed), "every file once, and a file of the package"
     assert fixed_point(listed) == set(listed), f"imported by a hashed file and not hashed: {sorted(fixed_point(listed) - set(listed))}"
     # the rule finds a module that is left out, at the first level and behind it, and a package's own file
     for name in ("frost/capture.py", "_torch_stream.py", "frost/tile_dsl/swizzle.py", "frost/buffers.py", "frost/__init__.py", "_cutlass_helpers/__init__.py"):
