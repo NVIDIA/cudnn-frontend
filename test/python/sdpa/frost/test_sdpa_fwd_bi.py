@@ -2336,6 +2336,19 @@ def test_key_set_with_a_window_under_a_wide_band(d, mask):
 
 @pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103), reason="key_mask is served by the SM100 / SM103 class")
+def test_band_bound_past_the_mask_arithmetic_is_declined():
+    """A right bound at 2**30 or a left bound past it is refused at admission, naming the parameter."""
+    reqs = _problem(torch.bfloat16, 128)
+    for band, name in (
+        (dict(window=200, right_bound=1 << 30), "diagonal_band_right_bound"),
+        (dict(window=(1 << 30) + 1, right_bound=0), "diagonal_band_left_bound"),
+    ):
+        with pytest.raises(cudnn.cudnnGraphNotSupportedError, match=name):
+            _dense(reqs, _full(reqs), 128, torch.bfloat16, key_mask=_causal_tree_key_mask, **band)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="key_mask is served by the SM100 / SM103 class")
 @pytest.mark.parametrize("d", [128, 64])
 def test_key_mask_thd_rows_keep_the_dense_rows(d):
     """Tree-shaped key masks over THD (ragged) queries, the mask in its padded (B, 1, S_q, W) form: each row stores the

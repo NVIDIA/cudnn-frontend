@@ -119,6 +119,18 @@ REASON_LEFT = {mode: feature_reason(label) for mode, label in LABEL_LEFT.items()
 REASON_LEFT_WINDOW = REASON_LEFT[LEFT_WINDOW]
 REASON_ANCHOR_WITHOUT_DIAGONAL = "bottom-right alignment requires a causal upper bound (plain or right-widened)"
 
+# The kernels add every band bound to Int32 token coordinates; a bound at or past this limit can wrap.
+BOUND_LIMIT = 1 << 30
+
+
+def bound_limit_reason(band: "BandFacts") -> Optional[str]:
+    """The decline for a band bound the kernels' Int32 band arithmetic cannot hold, or None."""
+    if band.right_bound is not None and band.right_bound >= BOUND_LIMIT:
+        return f"diagonal_band_right_bound ({band.right_bound}) must be < 2**30"
+    if band.left_window is not None and band.left_window >= BOUND_LIMIT:
+        return f"diagonal_band_left_bound ({band.left_window + 1}) must be <= 2**30"
+    return None
+
 
 def window_right_reason(window_right) -> str:
     """The decline sentence for a left window paired with a right mode the row does not pair it with."""

@@ -707,6 +707,24 @@ def test_negative_right_bound_is_still_refused_by_the_forward_probe():
             assert reason == (None if caps.right_band_widening else band.feature_reason(band.LABEL_RIGHT_FINITE)), spec.name
 
 
+def test_forward_probe_declines_band_bounds_past_the_mask_arithmetic():
+    # The kernels add band bounds to Int32 token coordinates; the probe refuses a bound that could wrap rather than
+    # letting the trace raise at plan build. The largest legal bounds stay admitted.
+    for kind, spec in _rows():
+        if kind != "fwd":
+            continue
+        caps = spec.capabilities
+        if caps.right_band_widening:
+            assert _probe(kind)(caps, legal_facts(kind, caps, s_kv=128, **band_right(band.BOUND_LIMIT - 1))) is None, spec.name
+            reason = _probe(kind)(caps, legal_facts(kind, caps, s_kv=128, **band_right(band.BOUND_LIMIT)))
+            assert reason is not None and "diagonal_band_right_bound" in reason, (spec.name, reason)
+        if declares(caps, right=band.RIGHT_CAUSAL, left_window=True):
+            sample = legal_facts(kind, caps, s_kv=128, **band_window(band.BOUND_LIMIT - 1, causal=True))
+            assert probe_matches(kind, caps, sample, None), (spec.name, _probe(kind)(caps, sample))
+            reason = _probe(kind)(caps, legal_facts(kind, caps, s_kv=128, **band_window(band.BOUND_LIMIT, causal=True)))
+            assert reason is not None and "diagonal_band_left_bound" in reason, (spec.name, reason)
+
+
 # ---------------------------------------------------------------------------
 # 5. left bound: default / length 1 / small / larger than the sequence
 # ---------------------------------------------------------------------------

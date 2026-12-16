@@ -559,7 +559,7 @@ length: row $(b, s)$ is request $b$'s query token $s$, and the rows past a reque
 A key set that reaches keys after its query (no causal edge) together with a sliding window is the band with
 `diagonal_alignment=BOTTOM_RIGHT`, the window as `diagonal_band_left_bound` and a `diagonal_band_right_bound` past every key:
 the bottom-right anchor puts the window at each query's own position, a bottom-right anchor needs a right bound, and one past
-every key masks nothing.
+every key masks nothing. A band bound past $2^{30}$ (a right bound at it) is declined: the kernels add bounds to 32-bit token coordinates.
 
 #### Score side outputs (`score_max`, `score_sum_exp`)
 

@@ -9,6 +9,8 @@ import cutlass.cute as cute
 from cutlass._mlir.dialects import arith
 from cutlass.cute.arch.nvvm_wrappers import inline_ptx
 
+from cudnn.sdpa.band import BOUND_LIMIT
+
 from .constants import MASK_CAUSAL, MASK_NONE, MASK_PADDED, MASK_SWA  # noqa: F401
 
 _NEG_INF_BITS = -3.4028235e38
@@ -67,7 +69,7 @@ MASK_WORD_COLS = 32  # columns per keep-word = bits per register
 # window bound below this limit cannot wrap it; a bound at or past it can, and a wrapped `lo` makes
 # the op mask EVERYTHING where the per-cell formula masks nothing.  Enforced at trace time on the
 # Python-int bounds (no instruction); pinned by `test_bits_form_domain_guard`.
-MASK_BOUND_LIMIT = 1 << 30
+MASK_BOUND_LIMIT = BOUND_LIMIT
 
 
 def keep_below_word(hi_rel, s: int):
