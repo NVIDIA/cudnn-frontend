@@ -237,6 +237,10 @@ below):
 [00] first token: a prompt goes through prompt passes (--prompt-route prompt-pass), a part of two tokens or more as one pass: 58 tokens of the default prompt as 58 tokens; every block of a pass is a reference chain: no prefill kernel. No text is written until then; the first token line of the report has the time
 ```
 
+Where a kernel row serves a block of a pass -- the attention layer on compute capability 10.0, at one and at four
+sequences -- the same words name it instead: `of a pass a kernel serves attention.prompt; a reference chain serves
+add_norm_quantize, projection.fp8.in, linear_attention.prompt, ...`.
+
 The first states the decoding rule beside what the checkpoint's `generation_config.json` names, so a run
 never differs from those settings silently. The second states what a prompt costs here: no stack of
 this sample prefills a prompt with a kernel of its own, so a prompt of N tokens is N decode steps and takes as long as
@@ -2596,6 +2600,29 @@ prompt passes against decode steps (4 sequences, a prompt of 26 tokens fed as 26
   parts             the parts are those of the route's rule for 1 call, from host integers    PASS
   ...
 ```
+
+Where a row of the gated attention block serves the attention layer of a pass -- compute capability 10.0, the stacks
+`native` and `fe-entries`, one and four sequences -- the run puts that layer on the block: the table of the pass names
+it, with `by provider: cuDNN FE 1 | fallbacks 7 (PyTorch chains 7) | PyTorch 2` under it, and the pass check holds the
+pass on the lines of a pass on a kernel (below: "Where a block of a pass runs on a kernel"). The integer lines, `next
+token` and `block of a pass` gate; the byte lines print `REPORTED` and still fail on the bytes no kernel reaches. The
+seeded run of the program on a GPU of that class, one sequence:
+
+```
+prompt passes against decode steps (1 sequence, a prompt of 26 tokens fed as 26 tokens; 2 layers)
+  parts             the parts are those of the route's rule for 1 call, from host integers    PASS
+  position          the pass's state stands at 26, the decode steps' at 26, behind 26 tokens    PASS
+  recurrent state   the states of 1 linear-attention layer, the null slot included, byte-identical (not gated: a pass runs on a kernel)    REPORTED
+  history           the three history taps of every sequence byte-identical (not gated: a pass runs on a kernel)    REPORTED
+  attention cache   the rows of positions 0 to 25 of 1 attention layer, and every row behind them, differ at layer 1 (largest distance 0.0312; a pass runs on a kernel)    REPORTED
+  last rows         the final-norm row of every sequence differ (largest distance 0.0508; a pass runs on a kernel)    REPORTED
+  first new token   ... differ at the logits behind part 0 (positions 0 to 25) (largest distance 0.227; a pass runs on a kernel)    REPORTED
+  next token        the ids behind the prompt and behind each of its 1 part are those of the decode steps    PASS
+  block of a pass   attention.prompt on cudnn.GatedAttentionBlockFwd, 1 call: branch cosine >= 0.999886, gated output cosine >= 0.999990; ...    PASS
+```
+
+The run ends in `[00] PASS`. A pass of that run that hands over no recurrent state ends it in `[00] FAIL` on the line
+`recurrent state`, as on reference chains: the layer in front of the block is held byte for byte.
 
 `tie_out.prompt_checks(session, decode, prompts)` is the comparison itself: it holds a session of the route against
 a session that feeds decode steps, on one load, one line per item of the table above:

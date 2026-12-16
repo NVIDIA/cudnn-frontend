@@ -452,7 +452,10 @@ Its words about a prefill kernel are read from the plan of the pass: block by bl
 library call over a copy of the weights and what a reference chain. While a block of a pass is on a fallback row -- a
 reference chain, a library call over a copy -- the line keeps `not a time to first token of record` and the run's class
 is `orientation` with the reason `blocks of a prompt pass on fallback rows`: one kernel row beside chains does not
-make that time a figure of record.
+make that time a figure of record. Where the attention layer of a pass is on the gated attention block (compute
+capability 10.0, one and four sequences) the line reads `...; of a pass a kernel serves attention.prompt; a reference
+chain serves add_norm_quantize, projection.fp8.in, linear_attention.prompt, ...; not a time to first token of record)`,
+and the file's `pass_blocks.kernels` is `["attention.prompt"]`.
 
 ### With draft tokens
 
