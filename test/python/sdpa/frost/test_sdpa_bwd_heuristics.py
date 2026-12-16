@@ -347,6 +347,23 @@ def test_trail_only_rows_rank_behind_the_backend(monkeypatch):
     assert [tag(p) for p in heuristics.propose("A", _facts(), _OFFERED)] == ["frost"]
 
 
+def test_sm90_square_study_lifts_squares_of_its_own_request_mode(monkeypatch):
+    """A ``sm90_bwd_`` entry answers the square graphs of its class: a non-square graph keyed the same keeps trailing (the study
+    timed squares only), and a deterministic graph keys its own ``prefill_det`` class."""
+    from cudnn.sdpa import placement_table as pt
+    from cudnn.sdpa.bwd import heuristics
+
+    spec = {s.name: s for s in bwd_engines.ENGINE_SPECS}["sdpa_bwd_sm90"]
+    square = _facts(dtype=cudnn.data_type.BFLOAT16, device_cc=(9, 0), causal=False, s_q=4096, s_kv=4096)
+    key = pt.class_key("sdpa_bwd_sm90", square)
+    monkeypatch.setattr(pt, "TABLE", {key: pt.Entry("always", None, "sm90_bwd_property")})
+    assert heuristics._lifted(spec, square)
+    chunk = dataclasses.replace(square, s_q=2048)
+    assert pt.class_key("sdpa_bwd_sm90", chunk) == key and not heuristics._lifted(spec, chunk)
+    det = dataclasses.replace(square, deterministic=True)
+    assert pt.class_key("sdpa_bwd_sm90", det)[4] == "prefill_det" and not heuristics._lifted(spec, det)
+
+
 @pytest.mark.parametrize("row,cc", [("sdpa_bwd_sm120", (12, 1)), ("sdpa_bwd_sm80", (8, 0)), ("sdpa_fwd_prefill_sm120", (12, 0))])
 def test_short_square_class_does_not_reclassify_other_measured_rows(row, cc):
     from cudnn.sdpa import placement_table as pt

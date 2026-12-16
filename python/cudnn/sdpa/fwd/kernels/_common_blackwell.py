@@ -1052,6 +1052,7 @@ def make_sdpa_helpers(
     lpt_q_tiles: int = 0,
     kv_shared_cluster: bool = False,
     bounded_thd_decode: bool = False,
+    live_first_decode: bool = False,
 ) -> SdpaHelpers:
     """Decode / bounds / THD closures for a flavor.
 
@@ -1060,6 +1061,9 @@ def make_sdpa_helpers(
     admit direct indexing, including unequal lengths in the same tile bucket.
     Callers opt in after qualifying their geometry; other flavors keep the
     original decoder. Neither path reads sequence lengths on the host.
+
+    ``live_first_decode`` checks the first remapped row before the binary search: a class graph declares rows that stay
+    empty, and the length-ranked remap puts a lone live row first, so its units decode with one load.
 
     ``kv_shared_cluster`` (default False = every existing kernel's trace, byte for byte): the
     CLUSTER-UNION geometry of the d512 2x2-datapath kernel, whose CGA_M CTAs each own their
@@ -1302,6 +1306,9 @@ def make_sdpa_helpers(
             prefix0 = THD_WORK_PREFIX_OFF(n_batch)
             if u < cutlass.Int32(meta[prefix0 + n_batch]):
                 lo, hi = cutlass.Int32(0), n_batch
+                if cutlass.const_expr(live_first_decode):
+                    if u < cutlass.Int32(meta[prefix0 + 1]):
+                        hi = cutlass.Int32(0)
                 while lo < hi:
                     mid = (lo + hi) >> 1
                     if cutlass.Int32(meta[prefix0 + mid + 1]) <= u:

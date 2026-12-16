@@ -30,6 +30,7 @@ from .helpers import (
     note_frost_routing,
 )
 from .random_config import mhas_random_fraction, packed_token_capacity
+from .mhas_fuzz import execute_forward, with_rebind
 from .fp16 import _apply_plan_pin, _first_visible_keys, kv_packed
 
 # fmt: off
@@ -840,6 +841,7 @@ def create_paged_container_and_block_table(tensor, block_size, seq_lens=None, fi
 
     return (container, block_table)
 
+@with_rebind
 def exec_sdpa_fp8(cfg, request, cudnn_handle):
     """Build, run and validate one fp8 SDPA forward (and backward when cfg.is_train) against fp8_ref."""
     if request.config.option.dryrun:
@@ -1170,7 +1172,7 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
         times_ms = time_execution(graph_fwd.execute, variant_pack, workspace, cudnn_handle)
         print(f"@@@@ FP8 Fwd graph_fwd.execute avg_time_ms={times_ms.mean().item():.3f}")
         profile_execution(graph_fwd.execute, variant_pack, workspace, cudnn_handle)
-    graph_fwd.execute(variant_pack, workspace, handle=cudnn_handle)
+    execute_forward(graph_fwd, variant_pack, workspace, cudnn_handle)
     torch.cuda.synchronize()
     if not perf and generate_stats and origins:
         stats_ref_physical = convert_uniform_to_packed(stats_ref, seq_len_q_ref, max_t_q, origins=origins.get("stats"))

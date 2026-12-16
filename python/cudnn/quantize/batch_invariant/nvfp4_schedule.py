@@ -30,6 +30,7 @@ SF_COL_TILE = 4
 MAX_BLOCKS_PER_THREAD = 32  # bound on the unrolled per-thread block loop (code size), a validity rule
 MAX_FRAG_BYTES = 256  # a thread's whole row span (its blocks' halves) is one register fragment: <= 64 registers
 REREAD_MIN_FRAG_BYTES = 128  # per-token "reread" staging is enumerated only where the fragment is this large
+MAX_TILE_GRID_Y = 65535  # CUDA's 2-D grid.y limit for the 128-row tile placement (ceil(padded_M / 128) <= 65535)
 
 
 def pow2ceil(n: int) -> int:
@@ -324,6 +325,13 @@ def all_valid_configs(K: int, elem_bytes: int = 2, per_token: bool = False, max_
     return out
 
 
+def valid_configs_4over6(K: int, elem_bytes: int = 2, per_token: bool = False, max_threads: int = 512) -> List[QuantConfig]:
+    """The 4over6 classes' configuration space: the configs of :func:`all_valid_configs` that hold a whole block in one
+    thread (``elems_per_thread == 16``) -- the block's error sum is a register-level fold digit. The closed-form
+    dispatcher's picks are all members (it picks ``V = 16`` at every tier)."""
+    return [c for c in all_valid_configs(K, elem_bytes, per_token, max_threads) if c.elems_per_thread == BLOCK]
+
+
 # -- the closed-form dispatcher (2026-10-30; fitted and graded against the CUPTI regret sweeps of both parts, Rubin NVL8 (SM107)
 # and B200 (SM100), by bench/bench_quant_regret.py + bench/grade_quant_dispatch.py; the measured table it replaces lived here). One function of (M, K, elem bytes, per_token, sm_count); the SM count enters only through CTA counts.
 #   Tile tier (per-tensor class only): the 128-row tile placement (16 warps streaming the tile's rows, scales staged in smem)
@@ -384,8 +392,8 @@ def closed_form_config(
     """The closed form (the constants above); every pick is a member of ``all_valid_configs``; more SMs never pick fewer
     CTAs. The tile tier writes the 128x4 layout: the other layouts take the row tier."""
     Kbp = padded_blocks(K)
-    if not per_token and layout == "128x4":
-        row_tiles = -(-M // SF_ROW_TILE)
+    row_tiles = -(-M // SF_ROW_TILE)
+    if not per_token and layout == "128x4" and row_tiles <= MAX_TILE_GRID_Y:
         for bpt in (2, 1):
             cfg = QuantConfig(LANES, SF_ROW_TILE, 16, mode="tile", tile_warps=TILE_WARPS, tile_bpt=bpt)
             if not cfg.is_valid(K, elem_bytes) or num_blocks(K) % cfg.tile_blocks:
@@ -415,6 +423,43 @@ def closed_form_config(
     raise ValueError(f"no valid config for K={K}")
 
 
+# A 4over6 block is compute-bound (two candidate quantizations, two 16-step error chains, 16 div.rn), so one block per lane
+# with as many lanes as the row has blocks (up to 512 for both classes) leads every doubling, and the 128-row tile placement
+# with one block per lane leads the row kernel only at large problems (M * K >= 2^26).
+TILE46_MIN_ELEMS = 1 << 26
+
+
+@functools.lru_cache(maxsize=65536)
+def closed_form_config_4over6(
+    K: int,
+    M: int,
+    elem_bytes: int = 2,
+    per_token: bool = False,
+    sm_count: int = DEFAULT_SM_COUNT,
+    layout: str = "128x4",
+) -> QuantConfig:
+    """The 4over6 classes' closed form; every pick is a member of ``valid_configs_4over6``; more SMs never pick fewer
+    CTAs. The tile tier writes the 128x4 layout: the other layouts take the row tier."""
+    Kbp = padded_blocks(K)
+    row_tiles = -(-M // SF_ROW_TILE)
+    if not per_token and layout == "128x4" and M * K >= TILE46_MIN_ELEMS and row_tiles <= MAX_TILE_GRID_Y:
+        cfg = QuantConfig(LANES, SF_ROW_TILE, 16, mode="tile", tile_warps=TILE_WARPS, tile_bpt=1)
+        if (
+            cfg.is_valid(K, elem_bytes)
+            and num_blocks(K) % cfg.tile_blocks == 0
+            and row_tiles * (num_blocks(K) // cfg.tile_blocks) >= TILE_MIN_CTAS_PER_SM * sm_count
+        ):
+            return cfg
+    cfg = _row_cfg(K, elem_bytes, 16, max(1, Kbp // ROW_LANES_MAX), lanes_max=ROW_LANES_MAX)
+    if cfg is not None:
+        return cfg
+    for bpt in (2, 4, 8, 16, 32):
+        cfg = _row_cfg(K, elem_bytes, 16, bpt)
+        if cfg is not None:
+            return cfg
+    raise ValueError(f"no valid 4over6 config for K={K}")
+
+
 def default_config(
     K: int,
     M: int,
@@ -422,8 +467,12 @@ def default_config(
     per_token: bool = False,
     sm_count=None,
     layout: str = "128x4",
+    recipe=None,
 ) -> QuantConfig:
     """The dispatcher: the closed form above (no table, no autotuning), for the device's SM count (the caller passes it;
-    ``None`` = DEFAULT_SM_COUNT) and the scale-factor layout. It may depend on anything: every config it can return
-    computes the canonical dataflow, so the choice never changes bits (R3 over ``all_valid_configs``)."""
+    ``None`` = DEFAULT_SM_COUNT) and the scale-factor layout; ``recipe`` (a ``nvfp4_spec.Recipe``, not None): the 4over6
+    classes' closed form. It may depend on anything: every config it can return computes the canonical dataflow, so the
+    choice never changes bits (R3 over ``all_valid_configs`` / ``valid_configs_4over6``)."""
+    if recipe is not None:
+        return closed_form_config_4over6(K, M, elem_bytes, per_token, sm_count or DEFAULT_SM_COUNT, layout)
     return closed_form_config(K, M, elem_bytes, per_token, sm_count or DEFAULT_SM_COUNT, layout)

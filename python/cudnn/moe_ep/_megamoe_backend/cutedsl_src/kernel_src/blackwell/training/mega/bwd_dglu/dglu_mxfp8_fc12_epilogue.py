@@ -95,7 +95,9 @@ class DgluMxfp8Epilogue:
         combine_hidden: Optional[int] = None,
         act_func: str = "swiglu",
         gate_up_clamp: Optional[float] = None,
+        gate_up_interleaved: bool = True,
     ) -> None:
+        self._gate_up_interleaved = gate_up_interleaved
         # The memory/communication options share Rubin's epilogue ABI; the
         # overlapped SM100 accumulator geometry remains architecture-specific.
         for name, value, choices in (
@@ -515,10 +517,24 @@ class DgluMxfp8Epilogue:
             _epilog_sync.arrive_and_wait()
 
             # Compute GMEM tile pointers for this subtile.
-            gate_col_idx = (
-                work_tile_info.tile_n_idx * cutlass.Int32(n_col_strips_per_tile)
-                + subtile_idx * cutlass.Int32(2)
-            )
+            store_valid_tokens = valid_tokens
+            if cutlass.const_expr(self._gate_up_interleaved):
+                gate_col_idx = (
+                    work_tile_info.tile_n_idx * cutlass.Int32(n_col_strips_per_tile)
+                    + subtile_idx * cutlass.Int32(2)
+                )
+                up_col_idx = gate_col_idx + cutlass.Int32(1)
+            else:
+                # Strip s of tile t is gate strip t*8+s and the up strip half the width later.
+                half_col_strips = real_fc1_output.shape[1] // cutlass.Int32(2 * EpilogueTileN)
+                gate_col_idx = (
+                    work_tile_info.tile_n_idx * cutlass.Int32(self._cta_tile_n // EpilogueTileN)
+                    + subtile_idx
+                )
+                up_col_idx = gate_col_idx + half_col_strips
+                # A strip past the gate half belongs to no column: it must not land in the up half.
+                if gate_col_idx >= half_col_strips:
+                    store_valid_tokens = cutlass.Int32(0)
             g_gate = cute.local_tile(
                 real_fc1_output,
                 (self._cta_tile_m, EpilogueTileN, 1),
@@ -527,7 +543,7 @@ class DgluMxfp8Epilogue:
             g_up = cute.local_tile(
                 real_fc1_output,
                 (self._cta_tile_m, EpilogueTileN, 1),
-                (base_token_tile, gate_col_idx + cutlass.Int32(1), cutlass.Int32(0)),
+                (base_token_tile, up_col_idx, cutlass.Int32(0)),
             )[(None, None, 0)]
             g_col_gate = None
             g_col_up = None
@@ -540,7 +556,7 @@ class DgluMxfp8Epilogue:
                 g_col_up = cute.local_tile(
                     real_fc1_col_output,
                     (self._cta_tile_m, EpilogueTileN, 1),
-                    (base_token_tile, gate_col_idx + cutlass.Int32(1), cutlass.Int32(0)),
+                    (base_token_tile, up_col_idx, cutlass.Int32(0)),
                 )[(None, None, 0)]
             g_recompute = None
             if cutlass.const_expr(self._dfc2_recompute):
@@ -571,7 +587,7 @@ class DgluMxfp8Epilogue:
                     g_col_up,
                     tma_atom_fc1_recompute,
                     g_recompute,
-                    valid_tokens,
+                    store_valid_tokens,
                     d_pipeline,
                     d_slot,
                 )
@@ -869,15 +885,31 @@ class DgluMxfp8Epilogue:
             region_col = (
                 work_tile_info.tile_n_idx * cutlass.Int32(self._cta_tile_n * 2)
             )
+            # Non-interleaved: the first half of the regions is gate, the second half is up.
+            half_regions = n_regions // 2
+            half_inter = valid_inter // cutlass.Int32(2)
+            if cutlass.const_expr(not self._gate_up_interleaved):
+                region_col = work_tile_info.tile_n_idx * cutlass.Int32(self._cta_tile_n)
             for r in cutlass.range_constexpr(n_regions):
+                if cutlass.const_expr(not self._gate_up_interleaved and r == half_regions):
+                    region_col = region_col - cutlass.Int32(self._cta_tile_n) + half_inter
                 sf_base = cute.local_tile(
                     real_fc1_output_sf, (1, 1, 1),
                     (token_idx, region_col, cutlass.Int32(0)),
                 )
                 r_sf4_f32 = cute.make_rmem_tensor(cute.make_layout(4).shape, self.acc_dtype)
+                region_limit = valid_inter
                 for idx in cutlass.range_constexpr(4):
-                    r_sf4_f32[idx] = rmem_sf_f32[r * 4 + idx]
-                if region_col < valid_inter:
+                    if cutlass.const_expr(self._gate_up_interleaved):
+                        r_sf4_f32[idx] = rmem_sf_f32[r * 4 + idx]
+                    else:
+                        # rmem_sf holds (gate, up) per subtile; pick this half's four subtiles.
+                        r_sf4_f32[idx] = rmem_sf_f32[
+                            2 * ((r % half_regions) * 4 + idx) + r // half_regions
+                        ]
+                if cutlass.const_expr(not self._gate_up_interleaved):
+                    region_limit = half_inter * cutlass.Int32(1 + r // half_regions)
+                if region_col < region_limit:
                     sf_ptr = cute.make_ptr(
                         self.sf_dtype,
                         sf_base.iterator.toint(),
@@ -981,7 +1013,17 @@ class DgluMxfp8Epilogue:
             + subtile_idx * cutlass.Int32(2 * EN)
             + warp_lane_idx
         )
-        if gate_col < valid_inter:
+        gate_limit = valid_inter
+        up_col_offset = cutlass.Int32(EN)
+        if cutlass.const_expr(not self._gate_up_interleaved):
+            gate_limit = valid_inter // cutlass.Int32(2)
+            up_col_offset = gate_limit
+            gate_col = (
+                work_tile_info.tile_n_idx * cutlass.Int32(self._cta_tile_n)
+                + subtile_idx * cutlass.Int32(EN)
+                + warp_lane_idx
+            )
+        if gate_col < gate_limit:
             self._stg_col_sf_atom_value(
                 real_fc1_col_output_sf,
                 row_block,
@@ -989,7 +1031,10 @@ class DgluMxfp8Epilogue:
                 hidden_atoms,
                 qg_col,
             )
-        up_col = gate_col + cutlass.Int32(EN)
+        up_col = gate_col + up_col_offset
+        if cutlass.const_expr(not self._gate_up_interleaved):
+            if gate_col >= gate_limit:
+                up_col = valid_inter
         if up_col < valid_inter:
             self._stg_col_sf_atom_value(
                 real_fc1_col_output_sf,

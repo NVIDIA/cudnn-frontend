@@ -166,9 +166,10 @@ class DgluCall:
     use_pdl: bool = False
     launch_pdl_dependents_at_entry: bool = False
     compact_sfa_sf_warp: bool = False
+    producer_is_pdl_primary: bool = False
 
 
-_DGLU_STREAMING_OPTION_NAMES = ("streaming_signal_capacity", "use_pdl", "launch_pdl_dependents_at_entry", "compact_sfa_sf_warp")
+_DGLU_STREAMING_OPTION_NAMES = ("streaming_signal_capacity", "use_pdl", "launch_pdl_dependents_at_entry", "compact_sfa_sf_warp", "producer_is_pdl_primary")
 
 
 def _dglu_streaming_options(values) -> dict:
@@ -274,6 +275,7 @@ class GroupedGemmDgluSm100(APIBase):
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
         compact_sfa_sf_warp: bool = False,
+        producer_is_pdl_primary: bool = False,
     ) -> None:
         super().__init__()
         validate_glu_layout(glu_layout)
@@ -353,6 +355,8 @@ class GroupedGemmDgluSm100(APIBase):
                     geglu_alpha=kwargs["geglu_alpha"],
                     glu_clamp_max=kwargs["glu_clamp_max"],
                     glu_clamp_min=kwargs["glu_clamp_min"],
+                    situ_beta1=kwargs["situ_beta1"],
+                    situ_beta2=kwargs["situ_beta2"],
                     round_dgrad_to_input_dtype=kwargs["round_dgrad_to_input_dtype"],
                     sample_activation=kwargs["sample_activation"],
                     glu_layout=kwargs["glu_layout"],
@@ -361,6 +365,7 @@ class GroupedGemmDgluSm100(APIBase):
                     use_pdl=kwargs["use_pdl"],
                     launch_pdl_dependents_at_entry=kwargs["launch_pdl_dependents_at_entry"],
                     arch=self._ARCH,
+                    producer_is_pdl_primary=kwargs["producer_is_pdl_primary"],
                 )
             elif self._ARCH == "sm90":
                 raise NotImplementedError("The SM90 grouped GEMM dGLU supports BF16 operands only (no scale factors)")
@@ -612,7 +617,7 @@ def _grouped_gemm_dglu_block_scaled_call(call: DgluCall, memo_key: Optional[tupl
             specialization; non-default dSiTU-GLU uses scalar FP32.
         m_aligned: M alignment (must be 256)
         discrete_col_sfd: Generate discrete col-major scale factor tensor
-        act_func: Activation function ("dswiglu", "dgeglu", or block-scaled "dsituglu")
+        act_func: Activation function ("dswiglu", "dgeglu", or "dsituglu"; dSiTU-GLU requires SM100/SM103)
         linear_offset: Linear offset matching the forward GeGLU activation, i.e.
             the same value used by ``grouped_gemm_glu_wrapper_sm100`` so the
             backward gradients are mathematically consistent. Affects
@@ -1239,8 +1244,6 @@ def _normalize_dglu_call(
 
     if call.cd_major != "n":
         raise ValueError(f"cd_major must be 'n', got {call.cd_major}")
-    if call.act_func not in ("dswiglu", "dgeglu"):
-        raise ValueError(f"BF16 act_func must be 'dswiglu' or 'dgeglu'; dsituglu is block-scaled only, got {call.act_func}")
     if call.d_dtype not in (cutlass.BFloat16, cutlass.Float16, cutlass.Float32):
         raise ValueError(f"d_dtype must be BF16, FP16, or FP32, got {call.d_dtype}")
     if call.m_aligned != 256:
@@ -1273,6 +1276,11 @@ def _normalize_dglu_call(
         raise RuntimeError("CUDA is not available")
     major, minor = get_compute_capability()
     capability = major * 10 + minor
+    if call.act_func == "dsituglu":
+        if detect_framework(call.a_tensor) != "torch":
+            raise NotImplementedError("BF16 dsituglu requires torch tensors")
+        if (major, minor) not in ((10, 0), (10, 3)):
+            raise NotImplementedError(f"BF16 dsituglu requires SM100/SM103, found SM{capability}")
     if call.arch == "sm90":
         if backend is not GroupedGemmBackend.BF16:
             raise NotImplementedError("The SM90 grouped GEMM dGLU supports BF16 operands only (no scale factors)")
@@ -1351,6 +1359,10 @@ def _dglu_bf16_workspace(api, framework, streaming_signal_workspace, device, lau
 
 
 def _grouped_gemm_dglu_bf16_call(call: DgluCall, memo_key: Optional[tuple] = None) -> TupleDict:
+    if call.deterministic and call.activation_tensor is not None:
+        # execute() sees the scratch slots, but the reduction writes the caller's dprob.
+        GroupedGemmDgluBf16API._validate_activation_aliases(call.activation_tensor, {"dprob_tensor": call.dprob_tensor})
+
     framework = detect_framework(call.a_tensor)
     valid_m = get_shape(call.a_tensor)[0]
     n_weight = b_nkl(call.b_tensor, call.b_major)[0] if call.b_tensor is not None else call.n
@@ -1372,6 +1384,7 @@ def _grouped_gemm_dglu_bf16_call(call: DgluCall, memo_key: Optional[tuple] = Non
         call.geglu_alpha,
         call.glu_clamp_max,
         call.glu_clamp_min,
+        (float(call.situ_beta1), float(call.situ_beta2)) if call.act_func == "dsituglu" else None,
         call.round_dgrad_to_input_dtype,
         _dglu_tensor_signature(call.activation_tensor, dynamic_m=True),
         _dglu_tensor_signature(call.a_tensor, dynamic_m=True),
@@ -1442,6 +1455,8 @@ def _grouped_gemm_dglu_bf16_call(call: DgluCall, memo_key: Optional[tuple] = Non
             geglu_alpha=call.geglu_alpha,
             glu_clamp_max=call.glu_clamp_max,
             glu_clamp_min=call.glu_clamp_min,
+            situ_beta1=call.situ_beta1,
+            situ_beta2=call.situ_beta2,
             round_dgrad_to_input_dtype=call.round_dgrad_to_input_dtype,
             sample_activation=call.activation_tensor,
             glu_layout=call.glu_layout,
@@ -1542,7 +1557,40 @@ def _grouped_gemm_dglu_wrapper(
     use_pdl: bool = False,
     launch_pdl_dependents_at_entry: bool = False,
     compact_sfa_sf_warp: bool = False,
+    producer_is_pdl_primary: bool = False,
 ) -> TupleDict:
+    """Dispatch grouped GEMM dGLU once from an immutable normalized call.
+
+    ``deterministic=True`` makes ``dprob`` bit-identical run to run (SM100 or SM107 block-scaled, or BF16
+    kernel, torch, no dbias). See docs/operations/gemm_fusions/grouped_gemm_dglu.md.
+    ``glu_layout="gate_then_up"`` consumes canonical C and returns canonical
+    gate/up halves in D, dbias and both D scale buffers. It is independent of
+    the natural-rank tensor convention advertised by ``supports_canonical_layouts``.
+    On SM100/SM103, both branch orders support ``dswiglu``, ``dgeglu`` (including
+    clamped SwiGLU), and Torch ``dsituglu`` (with compile-time ``situ_beta1``
+    and ``situ_beta2``); on SM107, ``gate_then_up`` currently supports ``dswiglu`` only.
+    ``generate_h=True`` (block-scaled MXFP8 dSwiGLU, SM100/103/107) also returns ``h_tensor`` and
+    ``sfh_col_tensor``, the forward activation h column-quantized for the FC2 weight gradient.
+    ``generate_d_col=False`` (block-scaled MXFP8 D) skips the column-quantized D: ``d_col_tensor`` and
+    ``sfd_col_tensor`` are None and the other outputs are unchanged.
+
+    Streaming input (SM100 BF16 or block-scaled, SM107 block-scaled; dense weights, use_dynamic_sched=True; see
+    docs/operations/moe/streaming_signal_contract.md, section 4c): ``streaming_signal_capacity``
+    lets a concurrent backward dispatch release dY (``a_tensor``) and its scales one 256-row M
+    tile at a time through ``signal[]`` in ``streaming_signal_workspace``, a caller-owned CUDA
+    uint8 buffer of ``streaming_signal_workspace_offsets(streaming_signal_capacity=,
+    num_experts=)["total_bytes"]`` bytes that the caller resets before every call
+    (``reset_streaming_signal_workspace``); the wrapper never allocates or resets it.
+    ``use_pdl`` launches the GEMM as the programmatic dependent of the kernel before it: the
+    wrapper then enqueues nothing ahead of it (no amax), so it rejects ``generate_dbias`` and
+    ``deterministic=True`` with a ``dprob_tensor`` (dprob is accumulated atomically into the
+    caller's zeroed buffer). ``launch_pdl_dependents_at_entry`` lets the GEMM's own dependent
+    launch at entry; ``producer_is_pdl_primary`` (with ``streaming_signal_capacity`` and ``launch_pdl_dependents_at_entry``) keeps that release at
+    entry. Without it the signal GEMM releases after each CTA's last claim: a kernel that lets its dependents launch must
+    not then wait on a grid that may still need SMs. Set it only when the producer is this GEMM's programmatic primary
+    on the same stream (every producer CTA is resident or done before the GEMM launches). ``compact_sfa_sf_warp`` (MXFP8) takes ``sfa_tensor`` as compact E8M0
+    rows [M, K / 32]. The defaults leave the call and its compiled kernel unchanged.
+    """
     check_streaming_signal_workspace(streaming_signal_workspace, None if streaming_signal_capacity is None else 0, a_tensor, "streaming_signal_capacity")
     check_streaming_signal_capacity(streaming_signal_capacity, a_tensor)
     streaming_options = streaming_kernel_options(
@@ -1550,6 +1598,7 @@ def _grouped_gemm_dglu_wrapper(
         use_pdl=use_pdl,
         launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
         compact_sfa_sf_warp=compact_sfa_sf_warp,
+        producer_is_pdl_primary=producer_is_pdl_primary,
     )
     if detect_framework(a_tensor) == "jax":
         reject_streaming_options(streaming_options, "with JAX arrays")
@@ -1679,6 +1728,7 @@ def _grouped_gemm_dglu_wrapper(
         bool(launch_pdl_dependents_at_entry),
         bool(compact_sfa_sf_warp),
         streaming_signal_workspace is not None,
+        bool(producer_is_pdl_primary),
         os.getenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "0"),
         os.getenv("CUDNN_FE_GROUPED_GEMM_DYNAMIC_MNKL", "1") != "0",
         deterministic,
@@ -1775,6 +1825,7 @@ def _grouped_gemm_dglu_wrapper(
         use_pdl=use_pdl,
         launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
         compact_sfa_sf_warp=compact_sfa_sf_warp,
+        producer_is_pdl_primary=producer_is_pdl_primary,
     )
     if memo is not None:
         return dglu_block_scaled_run(*memo, call)
@@ -1961,6 +2012,7 @@ def grouped_gemm_dglu_backward(
     use_pdl: bool = False,
     launch_pdl_dependents_at_entry: bool = False,
     compact_sfa_sf_warp: bool = False,
+    producer_is_pdl_primary: bool = False,
 ) -> TupleDict:
     """Grouped GEMM dGLU backward: the public entry, selected by the operands' GPU.
 

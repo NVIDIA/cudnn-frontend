@@ -13,7 +13,7 @@ from cudnn.graph_types import NodeType
 from cudnn.frost import buffers
 from cudnn.frost.workspace import Workspace, WorkspaceLayout, carve_plan
 from ..graph_analyzer import analyze, to_buffer_dtype
-from .engine import check_layouts_compact, cutile_la_gate, expect_table
+from .engine import check_layouts_compact, cutile_la_gate, expect_table, require_tileiras
 
 if TYPE_CHECKING:
     from cudnn._pygraph import pygraph
@@ -221,4 +221,5 @@ class GdnCuTileEngine(BaseEngine):
             raise NotImplementedError(f"GdnCuTileEngine: head dim K > 128 is validated on SM100 only (NVIDIA/cudnn-frontend#2777), got {facts.d_qk}")
 
     def build_plan(self, graph, plan, ctx=None) -> CompiledPlan:
+        require_tileiras("GdnCuTileEngine")  # a replayed (engine_id, knobs) record reaches here without check_support
         return GdnCuTilePlan(graph)

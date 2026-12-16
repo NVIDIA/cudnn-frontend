@@ -468,7 +468,7 @@ class MoEGroupedGemmBf16KernelSm90:
         sched_counter = cute.make_tensor(self._get_sched_counter_ptr(workspace_ptr), cute.make_layout(1))
         sched_counter[0] = cutlass.Int32(0)
 
-    helper_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    helper_kernel.set_name_prefix("cudnn")
 
     # ------------------------------------------------------------------
     # __call__
@@ -1345,4 +1345,4 @@ class MoEGroupedGemmBf16KernelSm90:
             cute.arch.cluster_arrive()
             cute.arch.cluster_wait()
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")

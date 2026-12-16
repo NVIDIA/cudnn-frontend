@@ -46,7 +46,7 @@
 persistent block-scaled tcgen05 GEMM whose token rows sit on the narrow N tile.  Config and ledgers in ``swiglu_fp4_decode_config.py``,
 the host entry in ``swiglu_decode/swiglu_fp4_decode.py``.
 
-OPERATION (``T`` token rows 1 .. 64, ``K`` = HIDDEN, ``I`` = INTERMEDIATE; fp32 accumulation in tensor memory)::
+OPERATION (``T`` token rows, ``K`` = HIDDEN, ``I`` = INTERMEDIATE; fp32 accumulation in tensor memory)::
 
     gate[t, c] = bf16(alpha * sum_k activation[t, k] * weight[row_gate(c), k])       up[t, c] likewise with row_up(c)
     v[t, c]    = bf16(silu(gate[t, c]) * up[t, c])            silu(x) = x / (1 + 2^(x * fp32(-log2 e)))
@@ -57,7 +57,7 @@ OPERATION (``T`` token rows 1 .. 64, ``K`` = HIDDEN, ``I`` = INTERMEDIATE; fp32 
 ``128 j .. 128 j + 63`` are gate channels ``64 j .. 64 j + 63``, rows ``128 j + 64 .. 128 j + 127`` the up channels of the same 64.
 ``activation`` ``[T, K]`` in the same format.  ``alpha`` and ``gs`` (the output's global scale) one fp32 each.  ``out`` ``[T, I / 2]``
 bytes (low nibble = even channel), ``out_scale`` one E4M3 byte per (row, 16-channel block) in the 128 x 4 scale-atom order.
-Kernel coordinates: M = the 2 I weight rows (128 per CTA tile), N = the token rows (one tile of 8 / 16 / 32 / 64 per call),
+Kernel coordinates: M = the 2 I weight rows (128 per CTA tile), N = the token rows (tiles of 8 / 16 / 32 / 64),
 K in stages of 512 elements (8 MMA instructions of 64).  The product itself is never stored: C is a null-pointer tensor that carries
 the shape and the bf16 staging dtype.
 
@@ -68,6 +68,15 @@ propagates) and one masked exchange between the two lanes that own a block; (6) 
 ``tile_dsl.pointwise.nvfp4_block_scale_global`` (the 1/6 as bits, an E4M3 rounding saturating at 448, a zero rule, two approximate
 reciprocals); (7) E2M1 round-to-nearest-even saturating at 6.  No fused multiply-add.  A row's bytes depend on that row's operands
 only: the token tile, the row's position and every ``Cfg`` field leave them unchanged.
+
+TOKEN TILES.  A work tile is (weight tile, token tile): the scheduler deals ``weight tiles x token tiles`` of them to the persistent
+CTAs, and the loader, the MMA warp and the epilogue take the token-tile index from the work tile's coordinate (the activation box,
+the scale-atom band ``token rows // 128`` and the half of it the tile's 64 rows sit in, the output rows ``64 j ..`` with the
+run-time bound ``row < rows``).  The host entry hands ONE token tile up to 64 rows and, above, ``ceil(T / 64)`` tiles of the
+64-token form ONLY: the activation scales of a token tile enter tensor memory shifted by the tile's position in its band -- two
+columns per 64 tokens, one per 32 -- and the tensor-core instruction faults on an odd shift, so a narrower tile has no second tile.
+Work tiles share nothing but the CTA's rings, which every work tile hands over in the order the tables below state: a token grid is
+more work tiles per CTA of the SAME kinds a call of one token tile already walks (weight tile after weight tile).
 
 PIPELINE, 192 threads = 6 warps (cluster 1 x 1, one CTA per SM by shared memory):
 
@@ -131,7 +140,8 @@ block scales, the output's global scale); (2) the loader issues the first weight
 and barrier names; the cuDNN symbol prefix with the form at the head of the symbol; (4) the epilogue is written on
 ``cudnn.frost.tile_dsl`` (``silu_ex2_div_approx``, ``nvfp4_block_scale_global``, ``fp32_to_e2m1x2``, ``st_global``,
 ``sf_atom_offset``); (5) C is bound to a null pointer in the host function: no buffer is allocated for a product that is never
-stored; (6) every operand extent is a run-time value, so one compiled form serves every row count its token tile holds, launched on
+stored; (6) every operand extent is a run-time value, so one compiled form serves every row count its token tile holds (and the
+64-token form every larger served row count, as a grid of token tiles), launched on
 an explicit stream; (7) the base class's launch and copy-partition helpers are methods of this class; (8) the stage rule's capacity
 is a constant checked against the DSL, and the traced layout is checked against the config's mirror; (9) DSL names that moved
 between releases are bound through ``cudnn._cutlass_compat``; (10) the five named barriers of the warp-role branches are the
@@ -254,7 +264,7 @@ def swiglu_quant_epilogue(shared, out, out_scale, global_scale, tid, buffer, cha
 
 class SwigluFp4DecodeKernel:
     """The kernel object of one form (``Cfg``): the persistent block-scaled tcgen05 GEMM with the tokens on the N tile and the SwiGLU +
-    block-quantising epilogue.  ``__call__`` is the host launch (called from :func:`launch`), ``frost_swiglu_fp4_decode`` the device
+    block-quantising epilogue.  ``__call__`` is the host launch (called from :func:`launch`), ``frost_swiglu_fp4_dec`` the device
     kernel.  ``str(kernel)`` is the form's compact text followed by the class name: the DSL writes it into the kernel symbol right
     behind the kernel's name, so the symbol's head names the form."""
 
@@ -937,7 +947,7 @@ class SwigluFp4DecodeKernel:
         self.shared_storage = SharedStorage
 
         # Launch the kernel synchronously
-        self.frost_swiglu_fp4_decode(
+        self.frost_swiglu_fp4_dec(
             tiled_mma,
             tiled_mma_sfb,
             tma_atom_a,
@@ -976,7 +986,7 @@ class SwigluFp4DecodeKernel:
 
     # GPU device kernel
     @cute.kernel
-    def frost_swiglu_fp4_decode(
+    def frost_swiglu_fp4_dec(
         self,
         tiled_mma: cute.TiledMma,
         tiled_mma_sfb: cute.TiledMma,
@@ -1462,7 +1472,8 @@ class SwigluFp4DecodeKernel:
                     # by one column per 32 tokens and start the S2T copy's smem
                     # source at the remaining token row (16 B per row of the
                     # 32x4 SF block) so the sub-tile's first token lands in lane 0.
-                    # The host entry runs ONE token tile per call, so the column shift
+                    # The host entry runs ONE token tile per call at these tiles (a grid
+                    # of token tiles is the 64-wide tile only), so the column shift
                     # below is always 0 here: an odd column shift makes tcgen05.mma
                     # fault (misaligned address), the 64-wide tile above shifts by
                     # two columns.
@@ -1739,7 +1750,7 @@ class SwigluFp4DecodeKernel:
                 cute.arch.dealloc_tmem(acc_tmem_ptr, self.num_tmem_alloc_cols, is_two_cta=use_2cta_instrs)
         griddepcontrol_launch_dependents()
 
-    frost_swiglu_fp4_decode.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    frost_swiglu_fp4_dec.set_name_prefix("cudnn")
 
     @staticmethod
     def _compute_grid(

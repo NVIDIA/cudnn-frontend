@@ -1335,17 +1335,16 @@ def qk_norm_rope_tma_mx_body(
 
 # The MX token-tile arm's RESIDENCY per SM at 128 threads -- the persistent grid's cap, derived from the two facts that bind it and
 # MEASURED (Rubin cc 10.7, 212 SMs, locked clocks, CUPTI device time, the 397B geometry at S = 8K, every cap bitwise the cap-8
-# bytes): registers REG 90 (norm) / 72 (RoPE-only) on the fused prologue, 96 / 80 standalone (sm_107a cubins; allocation rounds to
-# 8) give 65536 / (128 x 96) = 5 and 65536 / (128 x 72..80) = 6..7 CTAs; the static SMEM (the 2-stage 32-token input ring 32 KiB +
-# sRedCol 4 KiB + the fused prologue's 1 KiB SF tile + barriers, plus the per-CTA reserve) fits 6 -- the RoPE-only arm's cap sweep
-# peaks at 6, the norm arm's at 5 -- so the residency is min(registers, SMEM) = 5 (norm) / 6 (RoPE-only).  A cap above the residency
-# runs a grid-stride TAIL (the amax job's SMs x 8 launched 1.6 waves: -8 % on the norm arm, -12 % on the RoPE-only arm vs the right
-# cap at S = 8K); a cap below it idles SMs.  A kernel edit that moves REG across an allocation boundary or the SMEM footprint past
+# bytes): with "cutlass" kept in the kernel symbol (Rule 6) the fused prologue's sm_107a cubin holds REG 96 on both arms (allocation
+# rounds to 8), so 65536 / (128 x 96) = 5 CTAs; the static SMEM (the 2-stage 32-token input ring 32 KiB + sRedCol 4 KiB + the fused
+# prologue's 1 KiB SF tile + barriers, plus the per-CTA reserve) fits 6, so the residency is min(registers, SMEM) = 5 on both arms.
+# A cap above the residency runs a grid-stride TAIL (the amax job's SMs x 8 launched 1.6 waves: -8 % on the norm arm, -12 % on the
+# RoPE-only arm vs the right cap at S = 8K); a cap below it idles SMs.  A kernel edit that moves REG across an allocation boundary or the SMEM footprint past
 # 228 KiB / 6 must re-derive these -- the sm_107a trace-compile pin reads REG off the cubin and checks the register cap against this
 # table (test_mxfp8_bwd_fused.py), the cap sweep is the runtime detector.
 MX_REBUILD_THREADS = 128
 MX_REBUILD_SMEM_CTAS_PER_SM = 6  # the SMEM-bound residency of the MX arm (measured: the RoPE-only cap sweep peaks at 6)
-MX_REBUILD_CTAS_PER_SM = {True: 5, False: 6}  # apply_norm -> min(register cap, SMEM cap)
+MX_REBUILD_CTAS_PER_SM = {True: 5, False: 5}  # apply_norm -> min(register cap, SMEM cap)
 
 
 def register_cap_ctas_per_sm(regs: int, threads: int = MX_REBUILD_THREADS, regs_per_sm: int = 65536, alloc_granule: int = 8) -> int:
@@ -2265,4 +2264,4 @@ def run_qk_norm_rope_tma(
     )
 
 
-frost_qk_norm_rope_tma.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qk_norm_rope_tma.set_name_prefix("cudnn")

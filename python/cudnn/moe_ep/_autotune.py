@@ -27,6 +27,7 @@ def normalize_candidates(
     warmup_iters: int,
     timed_iters: int,
     max_candidates: int,
+    key: Callable[[MoeEpTuningConfig], MoeEpTuningConfig] | None = None,
 ) -> tuple[MoeEpTuningConfig, ...]:
     """Validate, de-duplicate, and prepend the current configuration."""
 
@@ -42,13 +43,15 @@ def normalize_candidates(
         raise ValueError("candidates must not be empty")
 
     ordered: list[MoeEpTuningConfig] = [baseline]
-    seen = {baseline}
+    candidate_key = key or (lambda tuning: tuning)
+    seen = {candidate_key(baseline)}
     for index, candidate in enumerate(candidates):
         if not isinstance(candidate, MoeEpTuningConfig):
             raise TypeError("candidates must contain only MoeEpTuningConfig values; " f"candidates[{index}] is {type(candidate).__name__}")
-        if candidate not in seen:
+        effective = candidate_key(candidate)
+        if effective not in seen:
             ordered.append(candidate)
-            seen.add(candidate)
+            seen.add(effective)
 
     if len(ordered) > max_candidates:
         raise ValueError(f"autotune has {len(ordered)} unique candidates including the baseline, " f"exceeding max_candidates={max_candidates}")

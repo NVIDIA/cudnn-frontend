@@ -182,7 +182,7 @@ CENSUS = {
     "tmem_alloc_cta2": r"tcgen05\.alloc\.cta_group::2",  # the 512-column alloc (the s_tail TMEM map of every part)
     "tmem_alloc_exclusive_cta2": r"tcgen05\.alloc\.exclusive\.cta_group::2",  # the 576-column carve of cc 10.7 under tmem_map dq_576 (`is_exclusive`)
     "local_mem": r"\.local",
-    "entry": r"\.entry\s+cudnn_kernel_bprop_d128_accum_grouped_2cta_kernel",  # an earlier pair body's entry: absent from this chain
+    "entry": r"\.entry\s+cudnn_kernel_cutlass_bprop_d128_accum_grouped_2cta_kernel",  # an earlier pair body's entry: absent from this chain
     "nanosleep": r"nanosleep\.u32",  # the test-only DEBUG_*_DELAY_US levers: absent from the default rendering
     "mbarrier_arrive": r"mbarrier\.arrive",  # every arrive site of the body's header section 5 (a DIAGNOSTIC probe never moves one)
     "try_wait": r"mbarrier\.try_wait",  # the wait sites
@@ -227,7 +227,7 @@ def render_2cta_kernels(tmp_path, form_kw, census, arch="sm_100a", *, config=Non
         text = f.read()
     kernels = ptx_kernel_md5s(text)
     if entry is not None:
-        _, body = ptx_entry(text, "cudnn_kernel_" + entry)
+        _, body = ptx_entry(text, "cudnn_kernel_cutlass_" + entry)
         counts = {key: len(re.findall(pattern, body)) for key, pattern in census.items()}
         regs = [(action, int(value)) for action, value in re.findall(r"setmaxnreg\.(inc|dec)\.sync\.aligned\.u32\s+(\d+)", body)]
     return md5, counts, regs, kernels
