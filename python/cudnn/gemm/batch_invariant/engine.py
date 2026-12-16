@@ -279,12 +279,15 @@ class BatchInvariantGemmEngine(BaseEngine):
             raise NotImplementedError(reason)
         if cc == (9, 0):
             if isinstance(op, ScaledMatmul):
-                raise NotImplementedError("batch_invariant_gemm on SM90 supports BF16 matmul only")
-            if op.in_fmt != "bf16":
+                if op.kind != "per_tensor_fp8":
+                    raise NotImplementedError("batch_invariant_gemm on SM90 supports BF16 and per-tensor scaled FP8 matmul; block-scaled formats need SM100+")
+                if op.b_major != "k":
+                    raise NotImplementedError("batch_invariant_gemm FP8 on SM90 requires a K-major (N, K) weight")
+            elif op.in_fmt != "bf16":
                 raise NotImplementedError("batch_invariant_gemm on SM90 supports BF16 matmul only; an FP32 weight (TF32) needs SM100+")
             from ._sm90.schedule import sm90_schedule
 
-            sm90_schedule(op.m, op.n, op.k, device)
+            sm90_schedule(op.m, op.n, op.k, device, op.in_fmt)
         elif isinstance(op, ScaledMatmul):
             from ._quantized.config import schedule_for as scaled_schedule
 

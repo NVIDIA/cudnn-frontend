@@ -96,6 +96,7 @@ class SdpaBwdDsl(APIBase):
         max_total_seq_len_kv: Optional[int] = None,
         thd_stats_token_major: bool = False,
         thd_stats_head_stride: Optional[int] = None,
+        runtime_scale: bool = False,
     ) -> None:
         super().__init__()
         self._warn_experimental_api()
@@ -121,6 +122,8 @@ class SdpaBwdDsl(APIBase):
         self.window_size_right = None if window_size_right is None else int(window_size_right)
         self.deterministic = bool(deterministic)
         self.scale_softmax = scale_softmax
+        # The graph binds attn_scale as a tensor: its value, sign included, arrives only at execute.
+        self.runtime_scale = bool(runtime_scale)
         self.tile_m = None if tile_m is None else int(tile_m)
         self.tile_n = None if tile_n is None else int(tile_n)
         self.seq_kv_lens_present = bool(seq_kv_lens_present)
@@ -495,7 +498,9 @@ class SdpaBwdDslSm120(SdpaBwdDsl):
             bias_is_fp32=self.bias_desc is not None and self.bias_desc.dtype == torch.float32,
             dbias_is_fp32=self.dbias_desc is not None and self.dbias_desc.dtype == torch.float32,
             use_pdl=graph_pdl_default(),
+            signed_scale=self.runtime_scale or self.scale_softmax <= 0,
         )
+        self._signed_scale = params.signed_scale
         self._k_mod = _load_sm120_kernel_module(params)
         self._compiled_kernel = self._k_mod.compile(
             compute_capability=self.compute_capability,
@@ -588,6 +593,9 @@ class SdpaBwdDslSm120(SdpaBwdDsl):
 
         if self._compiled_kernel is None:
             raise RuntimeError("SdpaBwdDslSm120 kernel is not compiled")
+        # The positive-scale kernel multiplies after the mask: a scale <= 0 would turn a masked -inf into +inf or NaN.
+        if scale_softmax is not None and scale_softmax <= 0 and not self._signed_scale:
+            raise ValueError(f"scale_softmax = {scale_softmax}: this plan was compiled for a positive scale_softmax; compile it with the scale it runs")
 
         from cudnn.sdpa.fwd.prepared import facts_of_tensor
         from .prepared import ROLES, execute

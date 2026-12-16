@@ -40,6 +40,22 @@ The routed MoE kernels in `python/cudnn/moe/batch_invariant/` and the Lean model
 `test/python/moe/cutedsl/lean/` adapt FlashInfer’s Apache-2.0 batch-invariant expert FFNs.
 Entry 12 in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) identifies the sources.
 
+The batch-invariant recurrent KDA kernels and pool orchestration in
+`python/cudnn/linear_attention/batch_invariant/kda/`, the Lean model and case
+generator in `test/python/linear_attention/batch_invariant/`, and the test suite
+in `test/python/linear_attention/batch_invariant/test_batch_invariant_recurrent_kda.py`
+adapt FlashInfer's `kda.bf16.c16` implementation; `prefill_bt16.py` retains the
+BSD-3-Clause notice of FlashInfer's `kda_chunked_bt16.py` and applies Apache-2.0
+to local changes. Entry 12 in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)
+identifies the sources.
+
+The batch-invariant Gated Delta Net (`gdn.bf16.c64`) implementation in `python/cudnn/linear_attention/batch_invariant/gdn/`
+and its Lean model and tests in `test/python/linear_attention/batch_invariant/gdn/` adapt FlashInfer's Apache-2.0
+batch-invariant GDN step kernel, Q/K L2 normalization and pool/stateless orchestration, together with FlashInfer's
+BSD-3-Clause Blackwell/SM107 chunked GDN prefill kernel and tile scheduler (`SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause`
+on `prefill_bt64.py` and `prefill_tile_scheduler.py`). Entry 12 in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)
+identifies the sources.
+
 ## Apache-2.0 modifications to existing licensed code
 
 The OSS warning cleanup licenses its NVIDIA modifications under Apache-2.0,
@@ -60,6 +76,11 @@ The decode-row block-scaled SwiGLU kernel in `python/cudnn/gemm/frost/swiglu_dec
 likewise retains BSD-3-Clause for the upstream code and applies Apache-2.0 to local changes.
 The SM90 wgmma body of the batch-invariant GEMM, `python/cudnn/gemm/batch_invariant/_sm90/dense_gemm.py`,
 likewise retains BSD-3-Clause for the upstream code and applies Apache-2.0 to local changes.
+The BT=16 chunked prefill kernel of the batch-invariant recurrent KDA class,
+`python/cudnn/linear_attention/batch_invariant/kda/prefill_bt16.py`, likewise retains
+BSD-3-Clause for the upstream code and applies Apache-2.0 to local changes.
+The chunk-64 GDN prefill kernel and tile scheduler in `python/cudnn/linear_attention/batch_invariant/gdn/prefill_bt64.py`
+and `prefill_tile_scheduler.py` likewise retain BSD-3-Clause for the upstream code and apply Apache-2.0 to local changes.
 
 An Apache-2.0 modification does not assert that upstream authors relicensed
 their contributions. Files whose complete NVIDIA ownership is established can
