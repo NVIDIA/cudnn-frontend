@@ -102,7 +102,11 @@ further rendering per entry serves all of these row counts. Its output-row and `
 launch, so above 32 rows the row count is not a compile key: `compile(33)` covers every one of them, and an entry holds
 at most 33 renderings. The token grid takes the class's form of 32 rows as written -- the same weight tile and ring
 depth; a pick that lowers the ring to fit one wave does not apply -- and always releases the tensor memory late,
-because such a grid takes more than one wave. It is a functional form: nothing above 32 rows was measured with this
+because a token grid can take more than one wave. By the slot count (SMs times CTAs per SM -- a model, not a placement
+measurement) every token grid does on 148, 152 and 212 SMs, with one exception: `ProjectionGeometry(4608, 8192)` at
+split 2 with 33 .. 64 rows launches `(72, 4, 1)`, 288 thread blocks at two per SM, which still fit one wave on all
+three. That grid releases late as well: the late release is one conservative order for every token grid, not a measured
+choice. It is a functional form: nothing above 32 rows was measured with this
 entry and no performance claim is made for it. 8,192 rows is the largest row count the tests run, not a limit of the
 kernel; a larger one is declined by name.
 
@@ -257,8 +261,15 @@ the same bytes.
   (the remote stores of a slice sum, the output store) before its columns are released -- the order the tensor-memory
   paragraph of Rule 11 in `python/cudnn/AGENTS.md` asks for. The two orders were not timed against each other at these
   classes; the tests compare their bytes at every row count.
-- A given `form=` is taken as given at every per-tensor class: `ProjectionForm(MMA_M=128, STAGES=8)` releases early, and
-  `ProjectionForm(MMA_M=128, STAGES=8, HOLD_TMEM=True)` is the rendering the pick of a split-1 class compiles.
+- A given `form=` is taken as given at every per-tensor class in a call of one token tile (1 .. 32 rows):
+  `ProjectionForm(MMA_M=128, STAGES=8)` releases early, and `ProjectionForm(MMA_M=128, STAGES=8, HOLD_TMEM=True)` is the
+  rendering the pick of a split-1 class compiles. `HOLD_TMEM` has to be a `bool`: any other value (a string, `None`, an
+  integer) is declined at construction, a `ValueError`, whatever row counts the entry is then called with.
+- More than 32 rows release late in every class: the token grid takes the weight tile and the ring depth of the pick or
+  of a given `form=`, and replaces a `HOLD_TMEM` of either value by the late release. A token grid can take more than
+  one wave, and the same order is kept for the one grid that the slot count still places in one wave (see "More than
+  32 rows run a grid of token tiles" above): a conservative policy, not a measured choice -- the early release is not
+  a rendering of the token grid.
 - The per-channel-row form ships the late release ONLY. Its epilogue reads the two scale vectors between the accumulator
   read and the output store, and the early order was not validated with it: a `form=` whose `HOLD_TMEM` is off (the
   default of `ProjectionForm`) is declined there by name, a `ValueError` at construction. A caller's own form in that
@@ -290,8 +301,8 @@ The entry states what a row count launches without launching it: three read-only
 | fact | answer |
 | --- | --- |
 | `kernel_symbols_for(rows)` | the symbol of the kernel compiled for `rows`, as a one-element tuple; empty until that row count is compiled |
-| `form_for(rows)` | the form as plain data: every field of the rendering `cfg_for` returns under its own name -- `GEOM` (a nested `dict`), `SPLIT_K`, `ROWS`, the resolved performance form (`MMA_M`, `STAGES`, `TOKEN_TILE`, `TMEM_COLS`, `PREWAIT_WEIGHTS`, `HOLD_TMEM`), the launch knobs `PDL` / `PDL_RELEASE`, the part's readings and `SCALE_FORM`. A fresh `dict` on every call |
-| `launch_shape_for(rows)` | `(grid, block, shared_memory)`: grid `(OUT_FEATURES / MMA_M, split_k, 1)`, block `(256, 1, 1)` and the shared memory the launch reserves per thread block (the "shared memory per CTA" column of the pick tables above) -- `((72, 4, 1), (256, 1, 1), 107904)` for one row of `ProjectionGeometry(4608, 8192)` at split 4 under the pick above. A profiler's kernel record of the launch reads the same three values |
+| `form_for(rows)` | the form as plain data: every field of the rendering `cfg_for` returns under its own name -- `GEOM` (a nested `dict`), `SPLIT_K`, `ROWS` (the row count of a rendering of one token tile; `0` in the token-grid rendering, whose row count is a launch argument), the resolved performance form (`MMA_M`, `STAGES`, `TOKEN_TILE`, `TMEM_COLS`, `PREWAIT_WEIGHTS`, `HOLD_TMEM`), the launch knobs `PDL` / `PDL_RELEASE`, the part's readings and `SCALE_FORM`. A fresh `dict` on every call |
+| `launch_shape_for(rows)` | `(grid, block, shared_memory)`: grid `(OUT_FEATURES / MMA_M, split_k x ceil(rows / token tile), 1)` -- `split_k` along y in a call of one token tile (1 .. 32 rows), `split_k x ceil(rows / 32)` in a token grid (33 .. 8,192 rows) -- block `(256, 1, 1)` and the shared memory the launch reserves per thread block (the "shared memory per CTA" column of the pick tables above; in a token grid that of the form of 32 rows). For `ProjectionGeometry(4608, 8192)` at split 4 under the pick above: `((72, 4, 1), (256, 1, 1), 107904)` for one row, `((72, 4, 1), (256, 1, 1), 110976)` for 32 rows, `((72, 8, 1), (256, 1, 1), 110976)` for 33 .. 64 rows, `((72, 12, 1), (256, 1, 1), 110976)` for 65 .. 96 rows and `((72, 1024, 1), (256, 1, 1), 110976)` for 8,161 .. 8,192 rows. A profiler's kernel record of the launch reads the same three values |
 
 At `ProjectionGeometry(4608, 8192)` and `ProjectionGeometry(8192, 2048)` the symbol names the weight's shape and
 nothing of the split, the form or the row count: every rendering of one geometry shares it. Compare the form, not the
