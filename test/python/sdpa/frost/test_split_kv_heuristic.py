@@ -589,6 +589,25 @@ def test_bi_sm107_cluster_fold_leads_within_its_grid_budget(d, batch, s_kv):
         assert not first.cluster_reduce, plans[:2]
 
 
+@pytest.mark.parametrize("d", [64, 128, 256])
+@pytest.mark.parametrize("batch", [1, 2, 8, 16])
+@pytest.mark.parametrize("s_kv", [1024, 2048, 4096])
+@pytest.mark.parametrize("sms", [148, 152])
+def test_bi_sm100_cluster_fold_leads_within_its_cluster_bound(d, batch, s_kv, sms):
+    """On SM100 the swap-AB split folded in its cluster comes before the two-launch form only over at most
+    BI_FOLD_CLUSTER_BOUND units for its part and chunk count; past it, or on a part without a row, the two-launch form
+    comes first and the fold stays offered behind it."""
+    from cudnn.sdpa.fwd.heuristics import BI_FOLD_CLUSTER_BOUND
+
+    h_kv = 8 if d == 128 else 2
+    plans = _bi_plans(b=batch, h_q=4 * h_kv, h_kv=h_kv, s_kv=s_kv, d_qk=d, d_v=d, page_size=64, device_cc=(10, 0), device_sm_count=sms)
+    split = [k for name, k in plans if name == "sdpa_fwd_sm100_bi_swap" and k.kv_chunk_split == 1]
+    if not split:
+        pytest.skip("no swap-AB split offered")
+    units, chunks = batch * h_kv, s_kv // 512
+    assert bool(split[0].cluster_reduce) is (units <= BI_FOLD_CLUSTER_BOUND.get((sms, chunks), 0)), split[:2]
+
+
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 7)])
 def test_bi_swap_persistent_walk_stays_in_32_bit_indexes(device_cc):
     """The persistent walk's dead-slot loop multiplies head groups x dead chunks x box rows in Int32: at 1024 query heads
