@@ -1749,9 +1749,11 @@ def backend_scale_refusal(graph, bound: dict, error: BaseException) -> Optional[
 def _host_fp32_value(buf) -> Optional[float]:
     """The value of a binding known to be one host FP32 element (a Python float or a one-element CPU float32 tensor);
     None for anything else, a bare address included: it may name device memory."""
+    from cudnn.datatypes import _is_torch_tensor
+
     if type(buf) is float:
         return buf
-    if getattr(getattr(buf, "device", None), "type", None) == "cpu" and str(getattr(buf, "dtype", "")) == "torch.float32" and buf.numel() == 1:
+    if _is_torch_tensor(buf) and buf.device.type == "cpu" and str(buf.dtype) == "torch.float32" and buf.numel() == 1:
         return float(buf.reshape(-1)[0])
     return None
 

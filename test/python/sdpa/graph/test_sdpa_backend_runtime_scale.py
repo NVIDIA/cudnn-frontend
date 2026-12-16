@@ -11,6 +11,7 @@ import torch
 import cudnn
 import cudnn.sdpa.graph_analyzer as ga
 from cudnn.engines.engine_ids import is_python_engine
+from sdpa.fp16 import SCALE_FOLDING_NAN_ENGINES, SCALE_FOLDING_NAN_FIXED_IN
 
 B, H, S, D = 1, 2, 128, 64
 # The text plans.h gives a backend execute refusing the scale.
@@ -93,6 +94,15 @@ def test_backend_execute_rejecting_the_runtime_scale_is_the_frost_refusal(monkey
             _run(g, pack, scale, value, index)
     assert ctypes.c_float.from_address(host.data_ptr()).value == -0.125
 
+    class TorchLike:
+        # A host buffer that looks like a CPU float32 tensor but is not one.
+        shape, dtype, device = host.shape, host.dtype, host.device
+
+        def data_ptr(self):
+            return host.data_ptr()
+
+    assert ga._host_fp32_value(TorchLike()) is None
+
 
 @pytest.mark.L0
 @pytest.mark.parametrize(
@@ -138,8 +148,10 @@ def test_every_backend_plan_serves_or_refuses_a_nonpositive_runtime_scale(value)
         torch.cuda.synchronize()
         err = (o.float() - ref).abs().max().item()
         if not (torch.isfinite(o).all() and err <= 0.02 * ref.abs().max().item() + 2e-3):
-            wrong.append((index, err))
-    # TEMPORARY: every 9.30.0 build reports one version, and the earlier ones still compute NaN for this scale.
-    if wrong and not refused:
-        pytest.xfail(f"this backend predates the refusal: plans {wrong} mis-serve attn_scale = {value}")
-    assert not wrong, f"plans mis-serve attn_scale = {value}: {wrong}"
+            wrong.append((index, g.get_engine_and_knobs_at_index(index)[0], torch.isnan(o).any().item(), err))
+    # TEMPORARY: every 9.30.0 build reports one version, and the earlier ones still compute NaN for this scale on the
+    # scale-folding engines. Anything else that mis-serves fails.
+    old_nan = [w for w in wrong if w[1] in SCALE_FOLDING_NAN_ENGINES and w[2]]
+    if wrong and not refused and old_nan == wrong and cudnn.backend_version() < SCALE_FOLDING_NAN_FIXED_IN:
+        pytest.xfail(f"this backend predates the refusal: plans {wrong} return NaN for attn_scale = {value}")
+    assert not wrong, f"plans mis-serve attn_scale = {value} (index, engine, NaN, max error): {wrong}"
