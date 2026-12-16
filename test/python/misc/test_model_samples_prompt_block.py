@@ -999,6 +999,125 @@ def test_a_checked_pass_holds_every_byte_of_the_rows_its_block_wrote_and_keeps_t
 
 
 # ---------------------------------------------------------------------- what the adapter hands the block
+@contextlib.contextmanager
+def _routed_sizes(model, capacity, rows, smaller_rows, spoil=None, served=True):
+    """Inside: two sessions of the route on one load, one sequence, the reference stack on the CPU: the first feeds passes of
+    ``rows`` rows at most, the second of ``smaller_rows``.  The attention layer of every pass of both is served by the
+    stand-in of the block, as in ``_routed_pair``; with ``served=False`` by its reference chain.  -> ``(larger,
+    smaller)``, loaded."""
+    import dataclasses
+
+    from model_samples import Session, TextIO
+    from model_samples.qwen_dense import configs
+
+    table, kept = configs.PROMPT_PROVIDERS, configs.PROMPT_PROVIDERS["attention.prompt"]
+    text = TextIO.synthetic(model.geometry.vocab)
+    common = dict(sequences=1, stack="reference", device="cpu", capacity=capacity, prefill=ROUTE)
+    if served:
+        table["attention.prompt"] = [dataclasses.replace(kept[-1], band=BAND)]
+    try:
+        with _served_by(**({"torch_ref__attention_prompt": _a_kernel_of_the_layer(model, spoil)} if served else {})):
+            larger = Session(model, text, pass_rows=rows, **common)
+            smaller = Session(model, text, share=larger, pass_rows=smaller_rows, **common)
+            larger.plan_table([smaller])
+            larger.load()
+            smaller.load()
+            yield larger, smaller
+    finally:
+        table["attention.prompt"] = kept
+
+
+def test_a_pass_on_a_kernel_is_held_to_smaller_passes_by_its_ids_and_by_the_line_of_its_block(monkeypatch):
+    """The comparison of two pass sizes (``tie_out.pass_size_checks``) with the attention layer of every pass on a kernel,
+    on both sides.  No band is declared for the distance between two pass sizes, so the byte lines are reported; a
+    block of a pass states its bar on a line of its own, and the comparison gates those lines: the ids ``prefill``
+    returned, the ids the state keeps and the ids at every part end both sides share are those of the smaller
+    passes, and every call of the block of either side is inside the band of its row against its twin.  A block
+    outside its band fails the comparison by the line of its side; ids that are not the smaller passes' fail it by
+    theirs; a byte of a row the larger pass wrote, moved behind the pass, fails the line of the attention cache.
+    Without such a block the comparison has neither line and gates its seven."""
+    from model_samples import tie_out
+    from model_samples.qwen_dense import QwenDense
+
+    model = _tiny_model()
+    prompts = _prompts(1, 200)  # one pass of 200 tokens against three passes of a page and one of 8 tokens
+    byte_lines = ("recurrent state", "history", "attention cache", "last rows", "first new token")
+    prompt_pass = QwenDense.prompt_pass
+
+    def compared(spoil=None, behind=None, served=True):
+        """The lines of the comparison, by name; ``behind(state, out)`` runs behind the larger pass and returns what the pass returns."""
+
+        def changed(self, call, weights, state, ids, tokens):
+            out = prompt_pass(self, call, weights, state, ids, tokens)
+            return behind(state, out) if behind is not None and tokens == 200 else out
+
+        with _routed_sizes(model, 210, 256, 64, spoil, served) as (larger, smaller):
+            monkeypatch.setattr(QwenDense, "prompt_pass", changed)
+            checks = tie_out.pass_size_checks(larger, smaller, prompts)
+            monkeypatch.setattr(QwenDense, "prompt_pass", prompt_pass)
+            assert larger.pass_tap is None and smaller.pass_tap is None, "the taps are the comparison's alone"
+            assert (larger.state.position, smaller.state.position) == (0, 0), "both left reset"
+        named = [(line[2:20].strip(), line) for line in checks.lines[1:] if not line.startswith("    ")]
+        return (
+            checks,
+            [name for name, _ in named],
+            {name: line for name, line in named if name != "block of a pass"},
+            [line for name, line in named if name == "block of a pass"],
+        )
+
+    checks, names, lines, blocks = compared()
+    assert checks.lines[0] == (
+        "prompt passes against smaller prompt passes (1 sequence, a prompt of 200 tokens fed as 200 tokens against 3 x 64 + 8 tokens; 3 layers)"
+    )
+    assert names == ["parts", "position", *byte_lines, "next token", "block of a pass", "block of a pass"], names
+    assert checks.ok and checks.judged == 5, "the parts, the position, the ids and the block of either side"
+    for name in byte_lines:
+        assert lines[name].endswith("byte-identical (not gated: a pass runs on a kernel)    REPORTED"), lines[name]
+    ids = "  next token        the ids behind the prompt and behind every part end both sides share, 1 of 1, {}    {}"
+    assert lines["next token"] == ids.format("are those of the smaller passes", "PASS")
+    on = "  block of a pass   attention.prompt on torch_ref.attention_prompt, "
+    assert blocks[0].startswith(on + "1 call of the larger passes: branch cosine >= 1.000000, gated output cosine >= 1.000000; ")
+    assert blocks[1].startswith(on + "4 calls of the smaller passes: branch cosine >= 1.000000, gated output cosine >= 1.000000; ")
+    assert all(line.endswith("    PASS") and "the rest of the pool untouched" in line for line in blocks)
+    assert checks.lines[-1] == f"    band: {tie_out.BANDS[BAND]}" and sum(line == checks.lines[-1] for line in checks.lines) == 2
+
+    # the block of the larger pass outside its band (its branch turned around): its line fails, the smaller passes' line holds
+    checks, _, lines, blocks = compared(spoil=lambda branch: -branch if branch.shape[0] == 200 else branch)
+    assert not checks.ok and blocks[0].endswith("    FAIL") and "branch cosine >= -1.000000" in blocks[0] and blocks[1].endswith("    PASS"), checks.text()
+    # ... and of a smaller pass
+    checks, _, lines, blocks = compared(spoil=lambda branch: -branch if branch.shape[0] == 8 else branch)
+    assert (
+        not checks.ok and blocks[0].endswith("    PASS") and blocks[1].endswith("    FAIL") and " 4 calls of the smaller passes: " in blocks[1]
+    ), checks.text()
+
+    # ids that are not the smaller passes': the line of the ids fails, both blocks hold
+    checks, _, lines, blocks = compared(behind=lambda state, out: (out[0] + 1, out[1]))
+    assert not checks.ok and lines["next token"] == ids.format("differ at the ids prefill returned", "FAIL"), checks.text()
+    assert all(line.endswith("    PASS") for line in blocks)
+
+    # a byte of a row the larger pass wrote, moved behind the pass -- a zero byte, which the reported line would read as a distance
+    def a_zero_byte(state, out):
+        page = state.layers[1].tensors()[0][0].view(torch.uint8)  # the first page: positions 0 to 63, every one a row of the prompt
+        head, row, byte = (int(n) for n in (page == 0).nonzero()[0])
+        page[head, row, byte] = 1
+        return out
+
+    checks, _, lines, blocks = compared(behind=a_zero_byte)
+    moved = (
+        "  attention cache   the rows of positions 0 to 199 of 1 attention layer, and every row behind them, differ at layer 1 "
+        "(a row a pass wrote, no longer as its block left it)    FAIL"
+    )
+    assert not checks.ok and lines["attention cache"] == moved, lines["attention cache"]
+    assert all(line.endswith("    PASS") for line in blocks) and lines["next token"].endswith(
+        "    PASS"
+    ), "each call was inside its band; the byte moved behind it"
+
+    # without such a block: the seven lines, every one gated byte for byte
+    checks, names, lines, blocks = compared(served=False)
+    assert checks.ok and checks.judged == 7 and names == ["parts", "position", *byte_lines] and not blocks, checks.text()
+    assert all(lines[name].endswith("byte-identical    PASS") for name in byte_lines)
+
+
 class _RecordedBlock:
     """A stand-in for ``cudnn.GatedAttentionBlockFwd`` that launches nothing.  It keeps how it was declared and how often it
     was compiled and, of every call, copies of the operands and tables it was handed, the address and shape of the two
@@ -1227,26 +1346,31 @@ def test_the_declaration_a_plan_makes_is_the_one_the_first_pass_calls(monkeypatc
     compiled -- one declaration, compiled once, never a second one inside the first pass.  The launch of the load
     stays inside the scratch pool and its page table, and is left out where the full chunk is longer than the pages
     a sequence owns: no pass calls that declaration, and its slots and lengths would lie past the pool."""
+    from model_samples.qwen_dense import configs
+
     model, seen = _tiny_model(), []
     g, page = model.geometry, 64
-    # sixteen sequences: a full chunk of one page.  100 positions are two pages; a maximum length of 400 is seven
-    with _adapter_pair(monkeypatch, model, 16, 100, seen, max_model_len=400) as (decode, passes, declarations):
+    many = configs.PASS_ROWS // page  # the most sequences a pass serves: a full chunk of one page
+    # 100 positions are two pages; a maximum length of 400 is seven
+    with _adapter_pair(monkeypatch, model, many, 100, seen, max_model_len=400) as (decode, passes, declarations):
         assert (passes.pass_chunk, passes.capacity, passes.max_model_len, passes.state.pages) == (64, 100, 400, 2)
         assert len(declarations) == 1
         (made,) = declarations.values()
         declared, scratch = made.block.declared, made.block.calls
         assert made.block.compiled == 1 and len(scratch) == 1, "declared and compiled by the plan, launched once by the load"
-        assert tuple(declared["sample_k_cache"].shape) == (16 * 2, g.attn_kv_heads, page, g.attn_head_dim) and tuple(declared["sample_block_table"].shape) == (
-            16,
+        assert tuple(declared["sample_k_cache"].shape) == (many * 2, g.attn_kv_heads, page, g.attn_head_dim) and tuple(
+            declared["sample_block_table"].shape
+        ) == (
+            many,
             8,
         )
-        assert int(scratch[0].tables["slot_mapping"].max()) < 16 * 2 * page and int(scratch[0].tables["kv_lens"].max()) <= 2 * page
-        assert int(scratch[0].tables["block_table"].max()) < 16 * 2 and not seen
-        passes.prefill(_prompts(16, 64))
+        assert int(scratch[0].tables["slot_mapping"].max()) < many * 2 * page and int(scratch[0].tables["kv_lens"].max()) <= 2 * page
+        assert int(scratch[0].tables["block_table"].max()) < many * 2 and not seen
+        passes.prefill(_prompts(many, 64))
         assert (
             len(seen) == 1 and seen[0].declared is made.block and len(declarations) == 1 and made.block.compiled == 1
         ), "the first pass calls the plan's declaration"
-        pool, blocks = passes.state.layers[1].pool, passes.state.table.first_token().blocks[:16]
+        pool, blocks = passes.state.layers[1].pool, passes.state.table.first_token().blocks[:many]
         assert tuple(pool.shape[:3]) == tuple(declared["sample_k_cache"].shape[:3]) and tuple(blocks.shape) == tuple(declared["sample_block_table"].shape)
     # a full chunk longer than the pages a sequence owns (one sequence: the rows of a pass): declared and compiled, never launched
     seen = []

@@ -1821,6 +1821,27 @@ def _left_lines(session: Session, state, other, on_kernels: str, tap=None) -> Tu
     return state_ok and history_ok and cache_ok and hidden_ok, lines
 
 
+def _ids_line(pairs, what: str, theirs: str) -> Tuple[bool, str]:
+    """The line **next token** of a comparison in which a pass ran a block on a kernel: the integer tensors among ``pairs``
+    -- the ids -- are, byte for byte, those of the other feed (``theirs``), whatever that feed ran on."""
+    differing = [where for a, b, where in pairs if not a.is_floating_point() and not bytes_equal(a, b)]
+    said = f"differ at {differing[0]}" if differing else f"are those of {theirs}"
+    return not differing, f"  next token        {what} {said}    {_verdict(not differing)}"
+
+
+def _pass_block_lines(tap: PassTap, whose: str = "") -> Tuple[bool, int, List[str]]:
+    """The lines **block of a pass** of a checked prompt: one per block of a pass that a kernel served, every call of it
+    against its twin by the band of its row, and the band under it.  ``whose`` names the passes where a comparison
+    holds those of two sessions.  -> ``(every block inside its band, the lines that gate, the lines)``."""
+    ok, lines = True, []
+    for name, stats in tap.stats.items():
+        calls = f"{stats.calls} call{'s' if stats.calls != 1 else ''}{whose}"
+        lines.append(f"  block of a pass   {name} on {tap.blocks[name].entry}, {calls}: {stats.line()}    {_verdict(stats.ok)}")
+        lines.append(f"    band: {BANDS[stats.band]}")
+        ok = ok and stats.ok
+    return ok, len(tap.stats), lines
+
+
 def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Tensor]) -> Checks:
     """A prompt fed in prompt passes against the same prompt fed through decode steps: ``session`` on route ``prompt-pass``,
     ``decode`` on route ``decode-step``, for the same sequences on one load (``share=``), both loaded.  Both are fed
@@ -1946,19 +1967,13 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     if tap.stats:
         # a pass ran on a kernel.  The ids are a gate of their own then, whatever the decode steps run on: the tokens behind
         # the prompt and behind every part of it are those the decode steps chose.  And every such block is held to its band
-        chosen = [(a, b, where) for a, b, where in pairs if not a.is_floating_point()]
-        differing = [where for a, b, where in chosen if not bytes_equal(a, b)]
-        ids_ok = not differing
-        said = f"differ at {differing[0]}" if differing else "are those of the decode steps"
-        lines.append(
-            f"  next token        the ids behind the prompt and behind each of its {len(parts)} part{'s' if len(parts) != 1 else ''} {said}    {_verdict(ids_ok)}"
+        ids_ok, text = _ids_line(
+            pairs, f"the ids behind the prompt and behind each of its {len(parts)} part{'s' if len(parts) != 1 else ''}", "the decode steps"
         )
-        blocks_ok, gated = ids_ok, gated + 1
-        for name, stats in tap.stats.items():
-            entry = tap.blocks[name].entry
-            lines.append(f"  block of a pass   {name} on {entry}, {stats.calls} call{'s' if stats.calls != 1 else ''}: {stats.line()}    {_verdict(stats.ok)}")
-            lines.append(f"    band: {BANDS[stats.band]}")
-            blocks_ok, gated = blocks_ok and stats.ok, gated + 1
+        lines.append(text)
+        inside, count, block_lines = _pass_block_lines(tap)
+        lines += block_lines
+        blocks_ok, gated = ids_ok and inside, gated + 1 + count
     session.reset(fresh=True)
     decode.reset(fresh=True)
     return Checks(lines, parts_ok and position_ok and left_ok and token_ok and blocks_ok, gated)
@@ -2702,9 +2717,14 @@ def pass_size_checks(session: Session, smaller: Session, prompts: Sequence[torch
     is read from the plan of that step and not from the name of a stack (``Session.step_kernels``).
     Where a block of a pass runs on a kernel, or such a decode step does, no band is declared here for the distance
     between two pass sizes: a byte line is then REPORTED with its largest distance and the reason, gated on finite
-    values and on shapes alone, and never prints PASS -- a change that moves a block of a pass onto a kernel states
-    its bar on that block's own line.  ``Checks.judged`` is the number of lines that were gated.  Both sessions are
-    left reset."""
+    values and on shapes alone, and never prints PASS.  A block of a pass that a kernel serves states its bar on a
+    line of its own instead, as in ``prompt_checks``: the passes of both sessions run under a tap (``PassTap``), and
+    where one of them judged a block the comparison gates **next token** -- the ids ``prefill`` returned, the ids the
+    state keeps, and the ids at every part end both sides share are those of the smaller passes -- and one line
+    **block of a pass** per such block and side: every call of it against its twin, from the same state, by the band
+    of its row.  The **attention cache** line then still fails on the bytes of the larger passes' own cache that no
+    rounding moves (a row behind the prompt, a row a judged call wrote).  ``Checks.judged`` is the number of lines
+    that were gated.  Both sessions are left reset."""
     if session.prefill_route != PROMPT_PASS or smaller.prefill_route != PROMPT_PASS:
         raise ValueError(f"pass_size_checks compares two sessions on route {PROMPT_PASS}")
     if smaller.sequences != session.sequences or smaller.weights is not session.weights or smaller.weights is None:
@@ -2725,9 +2745,15 @@ def pass_size_checks(session: Session, smaller: Session, prompts: Sequence[torch
         )
     session.reset(fresh=True)
     smaller.reset(fresh=True)
-    for call in calls:
-        mine = session.prefill(call)
-        theirs = smaller.prefill(call)
+    # a block of a pass that a kernel serves is held to its twin, call by call, on either side
+    tap, other_tap = (PassTap(side.on_demand) for side in (session, smaller))
+    session.pass_tap, smaller.pass_tap = tap, other_tap
+    try:
+        for call in calls:
+            mine = session.prefill(call)
+            theirs = smaller.prefill(call)
+    finally:
+        session.pass_tap = smaller.pass_tap = None
     record, state, parts = session.prompt_record, session.state, list(session.prompt_record.parts)
     other_record, other, other_parts = smaller.prompt_record, smaller.state, list(smaller.prompt_record.parts)
     tokens = int(record.prompt.shape[1])
@@ -2743,6 +2769,8 @@ def pass_size_checks(session: Session, smaller: Session, prompts: Sequence[torch
         return ""
 
     on_kernels = on_kernels_of(session, parts) or on_kernels_of(smaller, other_parts)  # the byte lines are then reported, not gated
+    if not on_kernels and (tap.stats or other_tap.stats):  # a block that names a twin under a reference row's key
+        on_kernels = "a pass runs on a kernel"
     lines = [
         f"prompt passes against smaller prompt passes ({session.sequences} sequence{'s' if session.sequences > 1 else ''}, a prompt of {tokens} tokens "
         f"fed as {parts_text(parts)} against {parts_text(other_parts)}; {len(session.model.geometry.layer_kinds)} layers)"
@@ -2757,7 +2785,7 @@ def pass_size_checks(session: Session, smaller: Session, prompts: Sequence[torch
         f"  position          the larger passes' state stands at {state.position}, the smaller passes' at {other.position}, behind {tokens} tokens    "
         f"{_verdict(position_ok)}"
     )
-    left_ok, left = _left_lines(session, state, other, on_kernels)
+    left_ok, left = _left_lines(session, state, other, on_kernels, tap)
     lines += left
     # the row of every part of the larger passes that ends where a part of the smaller ones ends: the last part's does, behind the prompt
     pairs = [(mine, theirs, "the ids prefill returned"), (state.greedy, other.greedy, "the ids the state keeps")]
@@ -2782,6 +2810,18 @@ def pass_size_checks(session: Session, smaller: Session, prompts: Sequence[torch
         )
     lines.append(f"  first new token   {text}")
     gated = 2 + (0 if on_kernels else 5)  # the integer lines, and where both sides ran reference chains alone the byte lines
+    blocks_ok = True
+    if tap.stats or other_tap.stats:
+        # a pass ran a block on a kernel: the ids are a gate of their own, and every such block of either side is held to its band
+        blocks_ok, text = _ids_line(
+            pairs, f"the ids behind the prompt and behind every part end both sides share, {len(shared)} of {len(parts)},", "the smaller passes"
+        )
+        lines.append(text)
+        gated += 1
+        for side, whose in ((tap, " of the larger passes"), (other_tap, " of the smaller passes")):
+            inside, count, block_lines = _pass_block_lines(side, whose)
+            lines += block_lines
+            blocks_ok, gated = blocks_ok and inside, gated + count
     session.reset(fresh=True)
     smaller.reset(fresh=True)
-    return Checks(lines, parts_ok and position_ok and left_ok and token_ok, gated)
+    return Checks(lines, parts_ok and position_ok and left_ok and token_ok and blocks_ok, gated)

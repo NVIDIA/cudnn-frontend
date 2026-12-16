@@ -359,7 +359,8 @@ does not hold is printed as not known and ignored, so a new name for one of them
       share above 1,024 rows -- and the comparison of two sizes at four sequences; on a GPU the comparison of two
       sizes at one sequence. A block of a pass on a kernel turns the byte lines of both forms to `REPORTED` until
       its band is on its own line and the ids behind the prompt are gated on a line apart from their logits --
-      never a wider tolerance.
+      never a wider tolerance. The rows of the gated attention block do so in both forms: `next token`, and
+      `block of a pass` for the passes of either size.
     - Detector: `test/python/misc/test_model_samples_prompt.py` holds a pass against decode steps byte for byte on
       the reference stack -- around a page border, at a pass of 1,024 rows, in several parts and in two calls, on both
       cache layouts -- and one wrong loop per line of `tie_out.prompt_checks`; the GPU test holds the same lines on

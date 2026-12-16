@@ -2453,17 +2453,17 @@ check holds that distance to a band at the state: the comparison below reports i
 cannot gate.
 
 **The attention layer on the gated attention block.** On compute capability 10.0, on the stacks `native` and
-`fe-entries`, a pass of one sequence (2 tokens to the rows a pass admits: `PASS_ROWS`, 1,024 today) or of four (2
-tokens to a quarter of those rows each: 256 today) runs every attention layer on `cudnn.GatedAttentionBlockFwd` in its
+`fe-entries`, a pass of one sequence (2 tokens to the rows a pass admits: `PASS_ROWS`, 8,192 today) or of four (2
+tokens to a quarter of those rows each: 2,048 today) runs every attention layer on `cudnn.GatedAttentionBlockFwd` in its
 EXTEND form with 8-bit projections and bf16 attention (provider key `fe.gated_attention_block_extend`): ONE call per
 attention layer over the whole chunk, from the 8-bit operand of the in-projection to the layer's branch. The table of
 such a pass names the block in the layer's row
-(`attention.prompt ... cuDNN FE  cudnn.GatedAttentionBlockFwd  1 sequence x 2-1,024 tokens, ... pages of 64`) and
+(`attention.prompt ... cuDNN FE  cudnn.GatedAttentionBlockFwd  1 sequence x 2-8,192 tokens, ... pages of 64`) and
 counts it under `cuDNN FE`; the table `kernels, planned` prints the row's form behind the entry
 (`cudnn.GatedAttentionBlockFwd [thd True, cu_seqlens True, kv_source paged, paged_kv_page_size 64, quant bf16_attention]`).
 The rows' upper ends are read from `PASS_ROWS`, not written beside it: whoever changes the
 rows of a pass changes what these rows claim, and runs the block's cells -- which take their longest prompt from the
-same name -- at the new length first. Every other shape, stack and class keeps the reference chain: the other sequence
+same name -- at the new length first. At 8,192 tokens the one call of a layer covers 128 pages of the cache. Every other shape, stack and class keeps the reference chain: the other sequence
 counts, the stacks `fe-cublas` and `reference`, and every class the block's calls of this sample have not run on.
 
 | stage of the call | what it reads and writes |
@@ -2635,6 +2635,20 @@ their stacks: with a block of a pass on a kernel (the rows of their pass plans),
 step on kernels (`Session.step_kernels`), a byte line is `REPORTED` with the reason, never `PASS`. A prompt the rule
 cuts into the same parts for both sessions -- one no longer than a pass of the smaller session -- would hold a pass to
 itself: the comparison refuses it by name, in front of the first call.
+
+Where the attention layer of a pass runs on the gated attention block, the passes of both sizes do, and this form
+gates the lines the block states its bar on, as the comparison with decode steps does. `next token` holds the ids
+`prefill` returned, the ids the state keeps and the ids at every part end both sides share to the smaller passes'.
+`block of a pass` is printed once per side: every call of the block against the layer's reference chain on the
+operands and the state of the same call, by the band of its row -- one call over 128 pages for the pass of 8,192
+tokens, eight calls for the passes of 1,024. The `attention cache` line still fails on the bytes of the larger
+passes' own cache that no rounding moves. Seven lines gate where every block is a reference chain, five here:
+
+```
+  next token        the ids behind the prompt and behind every part end both sides share, 1 of 1, are those of the smaller passes    PASS
+  block of a pass   attention.prompt on cudnn.GatedAttentionBlockFwd, 1 call of the larger passes: branch cosine >= ...    PASS
+  block of a pass   attention.prompt on cudnn.GatedAttentionBlockFwd, 8 calls of the smaller passes: branch cosine >= ...    PASS
+```
 
 **What is refused**, each by a `ValueError` that names it, in front of the first block call: more sequences than the
 rows of a pass leave a page each for (128 at 8,192 rows, 16 in a session built with `pass_rows=1024`);
