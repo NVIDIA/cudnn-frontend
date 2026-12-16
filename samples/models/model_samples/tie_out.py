@@ -745,10 +745,13 @@ class BlockTap:
 class PassTap(BlockTap):
     """The hook of a checked prompt pass: a block of the pass that names a twin -- one a kernel serves -- runs, then its twin
     from the same state, and the block's results are restored before they are returned; a block that is the reference
-    chain itself runs as it is.  No batch invariance is asked of a block of a pass.  ``stats`` is keyed by the block."""
+    chain itself runs as it is.  No batch invariance is asked of a block of a pass.  ``stats`` is keyed by the block.
+    ``wrote`` keeps, per judged call, the layer, the state the call updates, and copies of what the call found there and
+    of what it left: the comparison holds the end of the prompt to them (``prompt_checks``)."""
 
     def __init__(self, on_demand=None):
         super().__init__(None, None, on_demand)
+        self.wrote: List[tuple] = []
 
     def __call__(self, name, layer, block, operands, plan=None):
         self.calls += 1
@@ -769,6 +772,7 @@ class PassTap(BlockTap):
         ref_out = ref(*(operands if self.on_demand is None else self.on_demand.operands(operands)))
         self._judge(stats, compared, _tensors(ref.compared(ref_out)), after, self._save(holders), layer, ref)
         self._load(holders, after)
+        self.wrote.append((layer, holders, before, after))
         return out
 
 
@@ -1624,7 +1628,7 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     their stacks (``Session.step_kernels``): it is so where no block of the decode step of ``decode`` is on a
     kernel, and ``session`` either fed its prompt in passes alone or has no block of its own decode step on a kernel
     -- a provider stack whose overrides put every block on its reference row is gated like the reference stack.
-    A pass is held to the bytes of decode steps whatever serves its blocks.  Where the decode steps of ``decode``, or
+    A pass of reference chains alone is held to the bytes of decode steps on every stack.  Where the decode steps of ``decode``, or
     a part of one token of ``session``, run on kernels, the two runs differ by what those
     kernels round otherwise, and no band is declared for that distance: such a line is REPORTED with its largest
     distance and the reason, gated on finite values alone -- a value that is not finite on either side, or a tensor
@@ -1635,7 +1639,10 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     is no longer the decode steps' chains, and the byte lines are reported for that reason.  Two kinds of line are
     gated in their place: **next token** -- the ids behind the prompt and behind every part are those the decode steps
     chose, whatever ``decode`` runs on -- and one line per such block, **block of a pass**: every call of it against its
-    twin, from the same state, by the band of its row (``PassTap``).
+    twin, from the same state, by the band of its row (``PassTap``).  The **attention cache** line is reported there too
+    and still fails on the bytes of the pass's own cache that no rounding moves: a row behind the prompt that is not
+    the zeros of the reset state, wherever it lies, and a byte that a judged call wrote and the cache no longer
+    holds at the end of the prompt.  A row that a part of one token wrote is held by neither.
 
     ``decode`` keeps a row of every step of the prompt (``record_steps``): one whose record is shorter than the prompt
     is refused, since the logits behind a part would then be compared with nothing.  ``decode`` is a plain session, one
@@ -1686,8 +1693,9 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     recurrent = [i for i, kind in enumerate(kinds) if kind == "linear_attention"]
     caches = [i for i in range(len(kinds)) if i not in recurrent]
 
-    def judged(pairs, what: str) -> Tuple[bool, str]:
-        """One line over ``pairs`` of (the pass's tensor, the decode steps' tensor, where): ``(ok, text with its verdict)``."""
+    def judged(pairs, what: str, held=()) -> Tuple[bool, str]:
+        """One line over ``pairs`` of (the pass's tensor, the decode steps' tensor, where): ``(ok, text with its verdict)``.
+        ``held``: pairs of bytes that no kernel's rounding moves, gated where the line is reported."""
 
         def first(named) -> str:
             return f" at {named[0]}" if named[0] else ""
@@ -1696,10 +1704,13 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
         wrong = [where for a, b, where in pairs if not bytes_equal(a, b)]
         if bytewise or misshapen:
             return (False, f"{what} differ{first(misshapen or wrong)}    FAIL") if wrong else (True, f"{what} byte-identical    PASS")
-        # one side ran on kernels and no band is declared for this distance: the line gates finite values alone
+        # one side ran on kernels and no band is declared for this distance: the line gates finite values, and the bytes that are held
         astray = [where for a, b, where in pairs if not all(bool(torch.isfinite(t).all()) for t in (a, b) if t.is_floating_point())]
         if astray:
             return False, f"{what} hold a value that is not finite{first(astray)}    FAIL"
+        moved = [where for a, b, where in held if not bytes_equal(a, b)]
+        if moved:
+            return False, f"{what} differ{first(moved)}    FAIL"
         if not wrong:
             return True, f"{what} byte-identical (not gated: {on_kernels})    REPORTED"
         far = [float((a.double() - b.double()).abs().max()) for a, b, _ in pairs if a.is_floating_point() and a.numel()]
@@ -1743,8 +1754,23 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
         for half in halves:
             past = half(cache, _positions_held(cache))[:, :, both:].clone()
             pairs.append((past, torch.zeros_like(past), f"layer {i} (a row behind the prompt, past the end of the other cache)"))
+    # a pass ran a block on a kernel: the line is reported, and two kinds of byte of the pass's own cache are still gated, which no
+    # rounding moves -- a row behind the prompt is the zeros of the reset state, and what a judged call wrote is what the cache holds
+    held = []
+    if tap.stats:
+        for i in caches:
+            for half in halves:
+                behind = half(state.layers[i], _positions_held(state.layers[i]))[:, :, at:].clone()
+                held.append((behind, torch.zeros_like(behind), f"layer {i} (a row behind the prompt)"))
+        for layer, holders, before, after in tap.wrote:
+            for holder, found, left in zip(holders, before, after):
+                if not hasattr(holder, "keys"):  # the attention cache of the layer: a position is written once
+                    continue
+                for now, was, then in ((t.contiguous().view(torch.uint8) for t in three) for three in zip(_tensors(holder), found, left)):
+                    written = was != then  # the bytes the call changed
+                    held.append((now[written], then[written], f"layer {layer} (a row a pass wrote, no longer as its block left it)"))
     cache_ok, text = judged(
-        pairs, f"the rows of positions 0 to {at - 1} of {len(caches)} attention layer{'s' if len(caches) != 1 else ''}, and every row behind them,"
+        pairs, f"the rows of positions 0 to {at - 1} of {len(caches)} attention layer{'s' if len(caches) != 1 else ''}, and every row behind them,", held
     )
     lines.append(f"  attention cache   {text}")
     shaped = state.hidden is not None and tuple(state.hidden.shape[:1]) == (session.sequences,)

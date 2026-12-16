@@ -24,7 +24,8 @@ The row of the block and what holds its call:
 * a call is held to its band -- one planted defect per gated item, the printed items never gated;
 * a checked pass of a session whose block a kernel serves is held to its twin on the operands and the state of the
   call, and the ids behind the prompt to the decode steps' (a stand-in kernel: the chain with one rounding moved);
-  ids that differ fail the comparison, and the pass goes on with the block's cache, never the twin's;
+  ids that differ fail the comparison, and the pass goes on with the block's cache, never the twin's; a row the pass
+  writes behind the prompt, or over a row its block wrote, fails the line of the attention cache, which is reported;
 * what the adapter hands the block, on a block that records its calls: the form of the row, and per call the
   operands, the rows of the state's tables and the scales of the layer it is called for, at two attention layers;
   the declaration a plan makes is the one the first pass calls, in the layout of the session's state;
@@ -854,6 +855,74 @@ def test_a_checked_pass_holds_a_block_that_a_kernel_serves_to_its_twin(monkeypat
     checks = tie_out.prompt_checks(passes, decode, calls)
     assert checks.ok and checks.judged == 7 and not any("next token" in line or "block of a pass" in line for line in checks.lines)
     assert all(line.endswith("    PASS") for line in checks.lines[1:])
+
+
+def test_a_checked_pass_on_a_kernel_still_holds_the_bytes_of_its_cache_that_no_rounding_moves(monkeypatch):
+    """Where a pass ran a block on a kernel the byte lines are reported, and the line of the attention cache still fails on
+    the bytes of the pass's own cache that no rounding moves.  A pass that writes a row behind the prompt -- inside the
+    other cache's capacity, at its end, past it, in the last row of the last page -- fails the line by that row, as it
+    does between two runs of reference chains.  A pass that leaves, at a position of the prompt, another row than its
+    block wrote there fails it by that one: behind the last pass, and in a prompt of three passes behind the second, at
+    a row of the first.  The block's own line holds in every case -- each call was inside its band, the row was
+    written behind it -- and the ids are the decode steps'.  Without such a row the line is reported, never ``PASS``."""
+    from model_samples import tie_out
+    from model_samples.qwen_dense import QwenDense
+
+    model = _tiny_model()
+    g = model.geometry
+    prompts = _prompts(2, 70)
+    prompt_pass = QwenDense.prompt_pass
+    behind_the_prompt = (
+        "  attention cache   the rows of positions 0 to 69 of 1 attention layer, and every row behind them, differ at layer 1 (a row behind the prompt)    FAIL"
+    )
+    of_the_prompt = (
+        "  attention cache   the rows of positions 0 to 69 of 1 attention layer, and every row behind them, differ at layer 1 "
+        "(a row a pass wrote, no longer as its block left it)    FAIL"
+    )
+
+    def checked(calls, position, behind_pass=None):
+        """The comparison of ``calls`` with a pass that writes a row at ``position`` behind itself (``behind_pass``: only
+        behind the pass of that number) -> its lines by name, and whether it held."""
+        passes_run = []
+
+        def writes_a_row(self, call, weights, state, ids, tokens):
+            out = prompt_pass(self, call, weights, state, ids, tokens)
+            passes_run.append(tokens)
+            if position is not None and behind_pass in (None, len(passes_run)):
+                row = torch.full((2, g.attn_kv_heads, g.attn_head_dim), 0.5, dtype=torch.bfloat16)
+                state.layers[1].write(position, row, row)
+            return out
+
+        with _routed_pair(model, 2, 80) as (decode, passes):
+            monkeypatch.setattr(QwenDense, "prompt_pass", writes_a_row)
+            checks = tie_out.prompt_checks(passes, decode, calls)
+            monkeypatch.setattr(QwenDense, "prompt_pass", prompt_pass)
+            held = (type(passes.state.layers[1]).__name__, type(decode.state.layers[1]).__name__)
+        assert held == ("PagedKvCache", "KvCache"), "the pass's cache is a pool of two pages of 64, the decode steps' a plain one of 80 positions"
+        return {line[2:20].strip(): line for line in checks.lines[1:] if not line.startswith("    ")}, checks
+
+    lines, checks = checked(prompts, None)
+    assert checks.ok and checks.judged == 4
+    assert lines["attention cache"].endswith("byte-identical (not gated: a pass runs on a kernel)    REPORTED")
+    for position in (70, 79, 80, 127):
+        lines, checks = checked(prompts, position)
+        assert not checks.ok and lines["attention cache"] == behind_the_prompt, (position, lines["attention cache"])
+        assert lines["block of a pass"].endswith("    PASS") and lines["next token"].endswith("    PASS"), position
+        assert "the rest of the pool untouched" in lines["block of a pass"], "the row was written behind the block's call"
+    # a row of the prompt: the last one, behind the one pass
+    lines, checks = checked(prompts, 69)
+    assert not checks.ok and lines["attention cache"] == of_the_prompt, lines["attention cache"]
+    assert lines["block of a pass"].endswith("    PASS") and lines["next token"].endswith("    PASS")
+    # a prompt in two calls, three passes (40, 24 and 6 tokens): a row of the first pass, written behind the second
+    calls = [[p[:40] for p in prompts], [p[40:] for p in prompts]]
+    lines, checks = checked(calls, None)
+    assert checks.ok and lines["attention cache"].endswith("    REPORTED") and " 3 calls: " in lines["block of a pass"]
+    lines, checks = checked(calls, 10, behind_pass=2)
+    assert not checks.ok and lines["attention cache"] == of_the_prompt, lines["attention cache"]
+    assert lines["block of a pass"].endswith("    PASS") and " 3 calls: " in lines["block of a pass"]
+    # and a row behind the prompt that the first pass wrote: the passes behind it leave it, and the line fails by it
+    lines, checks = checked(calls, 100, behind_pass=1)
+    assert not checks.ok and lines["attention cache"] == behind_the_prompt, lines["attention cache"]
 
 
 # ---------------------------------------------------------------------- what the adapter hands the block

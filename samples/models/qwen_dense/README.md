@@ -2328,6 +2328,11 @@ the same call (`tie_out.PassTap`), and prints the band under it:
     band: against the reference chain of the layer, per call: the branch and the gated attention output of every sequence at a cosine above 0.999; ...
 ```
 
+The `attention cache` line is `REPORTED` there like the other byte lines, and still fails on the bytes of the pass's own
+cache that no rounding moves: a row behind the prompt that is not the zeros of the reset state -- up to the last row of
+the last page --, and a byte that a call of the block wrote and that the cache no longer holds at the end of the
+prompt. A row that a part of one token wrote is held by neither.
+
 `tie_out.pass_kernel_check(session, prompts)` is the kernel check of a pass: it feeds the prompt once more with the
 profiler on, launched from Python, and holds the kernels of every part to the plan of that part in wiring order -- of
 a pass the plan of its chunk size, of a part of one token the step's. The exact launches of a kernel row are held by
