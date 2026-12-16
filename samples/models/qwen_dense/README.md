@@ -307,12 +307,13 @@ of a step are the ids as the token choice left them, in a tensor of the sequence
 Whether a step can be recorded is the plan's data, decided before anything is loaded: every block of the plan says
 whether a recorded sequence can hold its calls -- an adapter to an entry or to a library call, the lookup and the
 token choice can; a reference chain and a multiply over a copy cannot, because they form a table or a scalar on the
-host per call or shape their launches by the position -- and only the plain decode step is recorded: one token per
-sequence, no draft tokens, no drafter. A run prints exactly one line behind each load: `step recorded: ...`, with what
-the recorded sequence holds, or `launched from Python: ...` with the reason -- a functional-validation stack,
-`--no-capture`, a block of the plan on a fallback row, a step of speculative decoding, or a recording this
-installation declined (the session is then left as it was, PyTorch's current stream put back, and the run goes on
-from Python). The count of the first line is the CUDA runtime's where the installation states what the sequence
+host per call or shape their launches by the position. Two kinds of step are recorded: the plain decode step -- one
+token per sequence, no draft tokens --, which this section describes, and the verify step of a run with draft tokens
+with the decode step of its prompt ("The recorded verify step", below); the passes of a drafter are not. A run prints
+exactly one line behind each load: `step recorded: ...`, with what the recorded sequence holds, or `launched from
+Python: ...` with the reason -- a functional-validation stack, `--no-capture`, a block of the plan on a fallback row,
+a verify step whose kept count is its caller's, or a recording this installation declined (the session is then left
+as it was, PyTorch's current stream put back, and the run goes on from Python). The count of the first line is the CUDA runtime's where the installation states what the sequence
 holds, and is then held against the plan kernel by kernel; elsewhere it is the plan's count, and worded so.
 
 A replayed step is held to the same step launched from Python. The record of a run holds the ids the loop handed to
@@ -335,10 +336,72 @@ block of 2 MiB, and for the logits of a step a block of 20 MiB from 1 MiB on): 2
 model and 22 MiB at 4 and at 8, 2 MiB at 1, 4 and 8 sequences of the two-layer model -- what PyTorch's reservation
 grew by in runs at each of those counts on compute capability 10.0 (2026-11-24). It is an allowance from those runs:
 at more sequences the activations of a step are not counted, and a run prints what its recordings took beside what
-its plan counted (`recorded step, memory in a pool of its own`).
+its plan counted (`recorded step, memory in a pool of its own`). For the two recordings of a run with draft tokens
+the sentence counts this arithmetic twice -- at the rows of the verify step, sequences x tokens, and at the
+sequences of the prompt's step: 22 MiB + 2 MiB at one sequence and six tokens of the published model and
+2 MiB + 2 MiB for the two-layer model, which is what the two recordings of such a run took on compute capability
+10.0 (2026-12-16). The run prints what each recording took beside the count (`recorded steps, memory in pools of
+their own`).
 
 No CI lane of this repository runs a recorded step: the stack calls a library that the runners do not have. The cells
 of the GPU test that hold it run where the library is installed.
+
+### The recorded verify step
+
+A run with draft tokens on the stack `native` records two launch sequences on the state of its session with the
+drafter, behind the warm-up: the verify step, replayed once per step of speculative decoding, and the decode step of
+its prompt on token 0 of that state, replayed once per prompt token. The passes of the drafter are NOT recorded: they
+are launched from Python, block call by block call, in front of every replay -- `k` passes of 18 block calls in front
+of a verify step, one pass of 15 in front of every prompt token but the first. The run says all of it in the one line
+behind its load (`verify step recorded: ...; prompt step recorded: ...; launched from Python: the drafter's passes --
+...`), the `steps` line of its report names the replay and the block calls beside it, and no rate is printed.
+`--no-capture` launches every block of every step from Python: the same kernels and the same tokens.
+
+A step launched from Python selects three things by a host integer: the row of the kept-count table the fused
+linear-attention step reads, the rows of the position tables, and the greedy token the next window starts with. A
+recorded launch keeps addresses, so the recorded verify step reads each of them at a fixed address and writes it
+itself, behind its token choice, in this order:
+
+1. the pair the host reads -- the window as the lookup read it and the greedy id after each of its tokens -- by two
+   copies, in front of everything that writes the window;
+2. the kept count by the greedy rule, formed from the window and the chosen ids on the device
+   (`sampling.kept_on_device`: the count `sampling.accepted` returns from the host read);
+3. the kept-count row the next step's fused step reads (`TokenSlots.kept1`), the row of the kept token among the step's
+   rows (`DecodeState.kept_index`), and the window's token 0: the greedy id of that row;
+4. the position rows of the verify step, moved on by the kept tokens, the first included (`Cursor.advance(by=)`).
+
+The host still makes ONE read per step: the pair (`Session.read` of the tensor `Session.speculate` returned), on which
+it forms the same count and says it (`Session.accept`). Behind a replay that is the host's record of what the device
+did: a count that is not the rule's on the pair the session read, or a pair the session was not handed to read, is a
+`ValueError`. The drafted tokens -- the drafter's proposals, or the forced ones -- are copied into the window behind
+its token 0 in front of every replay.
+
+What a step launched from Python has for free is code in front of every replay: the capacity test, the state the
+sequence was recorded on, and ONE writer outside a recording (`Session._hand_over`) that holds each of those buffers
+to the host's account of the run and writes it where the two differ -- behind the prompt, behind steps launched from
+Python (a tap of the checks, a traced step), behind a reset in place, behind a restored snapshot. It never writes
+what the last replay's own launches left right, and its writes are counted (`Session.handed`): a writer that wrote in
+front of every replay would repair a wrong tail step by step and hide it. A step launched from Python reads none of
+these buffers and runs none of these launches: it is the reference of every check.
+
+A replayed verify step is held to the same step launched from Python as the decode step is: the record of the run
+holds the window as it was fed (copied in front of the replay), the chosen ids and the logits the replay left, and
+the drafter's proposals, and the checks launch every recorded step again from Python and hold all of it byte for
+byte. Three lines hold what that recomputation cannot see (`recorded step`, under the comparison with decode steps):
+the pair as the host read it against the record; the step's own last launches, read behind the request against
+arithmetic from host integers; and what the writer outside the recordings wrote -- in front of the first step, and
+nothing behind it. Each recorded sequence is held against its plan as the decode step's is: the plan's launches
+kernel by kernel, the fill of the fused step's reader tickets (sized by the sequences of the step, stated by the
+adapter), and PyTorch's own launches counted together: the lookup, the stated copies and updates behind the token
+choice, and at least one launch left for the token choice, whose launches no row states. A launch too few is refused
+where the step is recorded; a launch too many of PyTorch's own passes that count as a larger token choice, and the
+GPU test holds the token choice of both recorded sequences to its two launches.
+
+What is not recorded, and says so: more than 5 draft tokens (the recorded verify step serves 1 to 5); a session
+that verifies its caller's drafted tokens without a drafter, and a verify step that is handed its count
+(`Session.verify`): the count is its caller's; the functional-validation stacks; a GPU class on which a block of the
+verify plan or of the prompt's plan is on a fallback row. The traced pass of a run with draft tokens launches its
+steps from Python: the replays themselves are not traced.
 
 ## The stack `native`: every block on a kernel
 
@@ -1698,8 +1761,10 @@ row; and how many drafted tokens the run kept of it, one host integer. The first
 writes the drafter's cache at their positions; the row of the last kept token goes to the head; every later pass runs
 at one row on the drafter's own row and proposal. The window is the greedy token the run kept last and the proposals,
 one concatenation; then one verify step; then the pair `[sequences, 2, tokens]` -- the window, and the greedy token
-after each of its tokens -- which the caller reads. `speculate` compares nothing: the count is the caller's, from
-that read (`sampling.accepted`, `accept`). The first step of a run has no verify step in front of it, so its first
+after each of its tokens -- which the caller reads. A step launched from Python compares nothing: the count is the
+caller's, from that read (`sampling.accepted`, `accept`). A replayed verify step forms the same count on the device
+and moves on by it ("The recorded verify step"); the caller still reads the pair and says the count, which is then
+held to the rule on that pair. The first step of a run has no verify step in front of it, so its first
 pass runs at one row per sequence, over the last prompt position; from the second step on it runs at `S x T` rows.
 A step that keeps fewer tokens than were drafted leaves the drafter's own rows in its cache behind the last kept
 position; the first pass of the next step writes those positions again, from the model's rows, before a row reads
@@ -1856,8 +1921,9 @@ kernel check and the coverage line of such a session are about its verify
 steps: the decode steps of its prompt are replayed in front of the traced window and their kernels are not observed,
 which the run says beside its kernel verdict; what they launch was compared with a plain session's step in the runs
 above, by the driver of those runs. In `fe-entries`, the attention core, the attention
-layers' out-projection and the MLP's down multiply, which `native` runs on the library's kernels. A recorded verify
-step: only the plain decode step is recorded and replayed. A verify step of more than eight tokens per sequence, of more than 16 sequences, or of more than 4 at six tokens
+layers' out-projection and the MLP's down multiply, which `native` runs on the library's kernels. Recorded passes
+of the drafter: the verify step and the prompt's decode step are recorded and replayed, the drafter's passes are
+launched from Python. A verify step of more than eight tokens per sequence, of more than 16 sequences, or of more than 4 at six tokens
 and more: declined by name. The verify step
 has run on compute capability 10.0 only; every other class is uncovered, not passing -- the rows of the
 out-projection on compute capability 10.3 and 10.7 among them.
@@ -1935,7 +2001,8 @@ is an `ERROR` before the plan; left to its default, the count follows the schedu
 | `--stack`, `--provider BLOCK=KEY`, `--check-kernels` | as in a plain run | the stack and the rows of the MODEL's blocks, in both kinds of its steps: a row selected with `--provider` must serve the verify step and the decode step, or the plan declines by that row's sentence. The row of a block of the drafter follows the stack and the GPU, as its own table has them (four blocks have a kernel row on `native` and `fe-entries`); naming one in `--provider` is a usage error |
 | `--dump-tokens FILE` | -- | the file of a plain run with `"sample": "qwen_dense/02_speculative_decode"`, the drafted tokens of a step (`draft_tokens`) and, per prompt, `kept`: the drafted tokens every step kept |
 | `--model`, `--prompt`, `--messages`, `--max-tokens`, `--max-model-len`, `--temperature`, `--text-out`, `--no-stream`, `--layers`, `--reference-precision` | as in a plain run | the flag table at the top of this page; a request body is answered field by field ("A request body and its options"); under `--max-model-len` the limit of new tokens is held together with the rows the last verify step writes behind the last new token (one fewer than the drafted tokens), so the limit that fits is that many smaller than in a plain run |
-| `--dump-census FILE`, `--no-capture`, `--perf` and the flags of the performance mode | -- | not with draft tokens: each is a usage error. A plain run writes the launch records of a decode step, records its step and times it |
+| `--no-capture` | recorded on `native` | launch every block of every step from Python: the verify step and the prompt's decode step too. The same kernels and the same tokens |
+| `--dump-census FILE`, `--perf` and the flags of the performance mode | -- | not with draft tokens: each is a usage error. A plain run writes the launch records of a decode step and times its step |
 
 A usage error is printed on every host, before anything is imported, with exit code 2. An `ERROR` line of the run -- two
 counts, a `--sequences` other than 1 -- is printed by the run, which starts with its imports and the check that a CUDA
@@ -2066,7 +2133,12 @@ same 230 tokens in 85 steps: 2.74 kept tokens a step; 20, 24, 20, 8, 5 and 8 ste
 41 of 65, 21 of 41, 13 of 21 and 8 of 13. The two runs differ in that one row of the drafter's table; what in it moves
 the drafter's proposals was not separated by a run. The verify step decides the tokens, so the text is the same, and
 one prompt says nothing about which row set keeps more: a kept-token figure is a figure of the drafter's row set as
-well as of the model's.
+well as of the model's. That run launched every step from Python. With the verify step and the prompt's decode step
+recorded (the same day, versions, checkpoint and command; compute capability 10.0, 152 SMs; a functional run:
+correctness only) the run ended in `[02] PASS` with the same 230 tokens in 83 steps, the same kept counts and the
+same ids hash, and so did the same command with `--no-capture`, token for token and count for count. The recorded
+verify sequence held 502 launches and the prompt's 492; of the 575 block calls of a step, the 90 of the drafter's
+five passes stayed launched from Python.
 
 The runs before it had every block of the drafter on its reference chain. Those with the model's attention preparation
 on its entry, on `native` and on `fe-entries` (2026-11-20; the same checkpoint, command, prompt and list as the two runs
@@ -2110,7 +2182,7 @@ steps' on the same tokens, the first that differs kept token 17. The kernel chec
 sentence asked for about 32.2 GiB.
 
 **What is not here.** The whole drafter on kernels: eight of its thirteen blocks are reference chains. More than one request: `--sequences` is
-accepted at 1. A rate. A count or a position per sequence. A recorded step: every step of a run with draft tokens is launched from Python, and a run says so in one line. `--dump-census`. A text equal to a plain
+accepted at 1. A rate. A count or a position per sequence. A recorded pass of the drafter: its passes are launched from Python in front of the recorded verify step, and a run says so in one line, with their count. `--dump-census`. A text equal to a plain
 run's on a checkpoint. Any GPU class but compute capability 10.0: a run with draft tokens has been made there only, and a class it has
 not run on is uncovered, not passing.
 

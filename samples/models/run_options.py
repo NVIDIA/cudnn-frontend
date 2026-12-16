@@ -36,8 +36,9 @@ capability 10.0 and about 32 GiB on the other 10.x classes: a weight its kernels
 without a bf16 copy.  The functional-validation stacks, by --stack alone: fe-entries, about 37 GiB on compute capability
 10.0, about 41 GiB on the other 10.x classes, about 57 GiB elsewhere; fe-cublas, which holds a bf16 copy of every
 weight, about 57 GiB.
-With draft tokens (--draft-tokens N, or --speculative-config JSON for a client's object): one request, and every step is
-launched from Python.  With --model it needs a draft vocabulary (--draft-vocab FILE):
+With draft tokens (--draft-tokens N, or --speculative-config JSON for a client's object): one request; its verify step is
+recorded and replayed, the drafter's passes are launched from Python.  With --model it needs a draft vocabulary
+(--draft-vocab FILE):
     python samples/models/run.py --model DIR --draft-tokens 5 --draft-vocab FILE --prompt TEXT
 With the 27B checkpoint, a list of 65,536 ids and the default context length a run asks for about 61 GiB of free GPU
 memory on the stack fe-cublas (about 64 GiB on compute capability 12.x), on the stack fe-entries for about 44 GiB on
@@ -138,13 +139,14 @@ def _arguments(argv):
         "GPU, nothing checked.  Never chosen by what is installed.  With draft tokens it is the stack of the MODEL's blocks, in the verify "
         "step and in the prompt's decode steps, and it selects the rows of the drafter's own table: on native and fe-entries a block of a "
         "draft pass that has a kernel of cuDNN Frontend runs on it where the GPU has its row, every other block of the drafter is a "
-        "reference chain, and the printed table says which.  Every step of a run with draft tokens is launched from Python",
+        "reference chain, and the printed table says which.  On native a run with draft tokens records its verify step and the decode step "
+        "of its prompt and replays them; the drafter's passes are launched from Python, and the run says so with their count",
     )
     parser.add_argument(
         "--no-capture",
         action="store_true",
         help="launch every block of every step from Python instead of recording the step once and replaying it: the same kernels and the "
-        "same tokens; not with draft tokens",
+        "same tokens; with draft tokens the verify step and the prompt's decode step too",
     )
     parser.add_argument(
         "--provider",
@@ -181,7 +183,8 @@ def _arguments(argv):
         default=None,
         metavar="N",
         help="draft N tokens a step, a whole number from 1 (5 in the commands of the README), and keep those the model would have chosen "
-        "itself: speculative decoding for one request, every step launched from Python.  With --model the checkpoint's drafter, which needs "
+        "itself: speculative decoding for one request.  On the stack native the verify step and the prompt's decode step are recorded and "
+        "replayed, and the drafter's passes are launched from Python.  With --model the checkpoint's drafter, which needs "
         "--draft-vocab; without it the reduced seeded model with a seeded drafter, self-checking.  Beside --speculative-config the client's "
         "object is the one that is read, and the two must name one count",
     )
@@ -256,19 +259,18 @@ def _arguments(argv):
 
 def _draft_arguments(parser, args) -> None:
     """The flags of a plain run that a run with draft tokens does not serve, and its own against the rest: every refusal
-    is a usage error that names the kind of run, before anything is read or loaded.  Nothing of such a run is recorded,
-    so the flags about a recorded step and its launch records have nothing to act on there."""
+    is a usage error that names the kind of run, before anything is read or loaded.  Such a run records its verify step
+    and its prompt's decode step (``--no-capture`` launches them from Python); the performance mode and the written
+    launch records are a plain run's."""
     if args.draft_tokens is not None and args.draft_tokens < 1:
         parser.error("--draft-tokens takes a whole number from 1: the number of tokens a step drafts")
     timed = (["--perf"] if args.perf else []) + [flag for flag in PERF_COUNTS if getattr(args, flag[2:].replace("-", "_")) is not None]
     timed += [flag for flag in ("--perf-report", "--perf-clock-lock") if getattr(args, flag[2:].replace("-", "_")) is not None]
     if timed:
         parser.error(
-            f"{', '.join(timed)}: not with draft tokens; the performance mode times the recorded step of a plain run, and a step with draft "
-            "tokens is not recorded"
+            f"{', '.join(timed)}: not with draft tokens; the performance mode times the recorded step of a plain run, and of a step with draft "
+            "tokens the drafter's passes are launched from Python"
         )
-    if args.no_capture:
-        parser.error("--no-capture: not with draft tokens; every step of such a run is launched from Python, and the run says so")
     if args.dump_census is not None:
         parser.error("--dump-census: not with draft tokens; a plain run writes the launch records of a decode step")
     if any(pair.startswith("draft.") for pair in args.provider):

@@ -3669,6 +3669,37 @@ def test_the_fused_steps_adapter_states_the_fill_of_its_reader_tickets():
     assert BlockBase.recording_only(None, 1) == () and plan.at("token_choice", "")[1].recording_only(4) == ()
 
 
+def test_the_fused_verify_steps_adapter_states_the_fill_of_its_reader_tickets():
+    """``GdnVerifyFusedBlock.recording_only``: what a recording of a verify step holds for the fused step beside its launch
+    per call, read from the entry the adapter built.  The entry sizes its reader tickets by its requests -- the
+    sequences of the step, not its rows --, so the statement of a step of several tokens per sequence is the one fill
+    of its sequences x the geometry's stride; the calls of a step share it.  An entry without such tickets states
+    nothing."""
+    from types import SimpleNamespace
+
+    from model_samples import census
+    from model_samples.blocks import DeviceFacts, plan as resolve
+    from model_samples.providers import fe
+    from model_samples.qwen_dense import QwenDense
+
+    model = QwenDense.reduced(4)  # three layers of linear attention
+    facts = DeviceFacts((10, 0), "stated device", 148, 180 * GIB, 80 * GIB)
+    plan = resolve(model.provider_table, model.regimes, facts, 1, 4, "native", None, model=model, options={"device": "cpu", "max_model_len": DEFAULT_LENGTH})
+    block = plan.at("linear_attention.step", "")[1]
+    assert isinstance(block, fe.GdnVerifyFusedBlock)
+    entry = block._build("cpu")
+    what = "the fill of the reader tickets of cudnn.GdnVerifyFused"
+    fill = census.RecordingOnly(what, fe.TICKET_FILL, ("cudnn.GdnVerifyFused", id(entry.reader_tickets), 512), 1)
+    assert block.recording_only(4) == (fill,), "one sequence of four tokens: one request"
+    assert block.recording_only(12)[0].scratch[2] == 3 * 512, "twelve rows of three sequences"
+    sites = census.expected(plan, model)
+    stated = [index for index, site in enumerate(sites) if site.recording]
+    assert [sites[index].name for index in stated] == [f"linear_attention.step (layer {layer})" for layer in range(3)]
+    assert census.recording_only(sites) == [(stated[0], fill)], "the calls of a step share the one fill"
+    older = SimpleNamespace(_build=lambda device: SimpleNamespace(geometry=entry.geometry), options={}, entry="cudnn.GdnVerifyFused", _step_of=block._step_of)
+    assert type(block).recording_only(older, 4) == ()
+
+
 def test_what_only_a_recording_holds_is_held_at_its_place_under_the_kernel_check():
     """``census.recorded_step`` with the sites of the step.  A launch that a row states only a recording holds -- the fill of
     the fused step's reader tickets -- is part of the sequence a replayed step is held to: a kernel of the stated name,

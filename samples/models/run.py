@@ -123,14 +123,17 @@ per-row 8-bit quantise, the final norm and the head's 4-bit quantise -- are kern
 has their rows, and every other block, and every block on the other stacks, is a reference chain (the embedding lookup
 is PyTorch's gather).  The run's checks judge the blocks on kernels against the reference on a line of their own, and
 its last line before the verdict names them.  While blocks of the drafter are reference chains such a run states no
-speed and prints no rate, and the performance mode, ``--no-capture`` and ``--dump-census`` are refused beside it.
+speed and prints no rate, and the performance mode and ``--dump-census`` are refused beside it; ``--no-capture`` is
+accepted, and launches every step from Python.
 
 The stack of the model's blocks is ``native`` unless ``--stack`` names another, as in a plain run: the verify step and
 the prompt's decode steps on kernels of cuDNN Frontend and of FlashInfer.  A package that stack calls that is not
 installed stops the run before anything is loaded (``[02] ERROR``, one line that names the package, exit code 1); the
-other stacks are for functional validation and are taken by ``--stack`` alone.  A step of speculative decoding is not
-recorded as a launch sequence: blocks of the drafter's passes are reference chains, which a recorded sequence cannot
-hold, so every step of such a run is launched from Python, and a run says so in one line.
+other stacks are for functional validation and are taken by ``--stack`` alone.  On ``native`` such a run records two
+launch sequences and replays them: its verify step, once per step, and the decode step of its prompt, once per prompt
+token.  The drafter's passes are not recorded -- blocks of them are reference chains, which a recorded sequence cannot
+hold -- so they are launched from Python in front of every replay, and a run says so in one line with their count.
+On the other stacks, with ``--no-capture`` and at more than 5 draft tokens every step is launched from Python.
 
 Without a checkpoint it is the reduced seeded model with its seeded drafter.  Seeded weights draft nothing a model
 accepts, so the run schedules: a plain session decodes the token stream first, and the drafted tokens of every step are
@@ -734,6 +737,7 @@ def _speculate(session, text, rule, prompt, sampling, forced=None, sink=None):
         kept = sampling.accepted(window, greedy)  # the drafted tokens the model would have chosen itself: host arithmetic
         session.accept(kept)  # the state stands at the last kept token; nothing is launched or copied
         tokens = greedy[: kept + 1]
+    session.read_tail()  # of a request whose verify steps were replays: what their own last launches left, read before anything replays again
     rest = "" if not language else stream.close()  # what a text that stopped inside a character still owes
     if streamed:
         sink.write(rest + "\n")
@@ -764,10 +768,14 @@ def _check(session, plain, tie_out, produced, scheduled, stream, prompt_tokens, 
         f"(replay with the drafter's proposals, every provider block of the model, the tokens){also}",
         flush=True,
     )
+    replayed = tie_out.recorded_speculative(session) if session.mixed else None  # read here: the comparison below resets the session
     if session.record.count:
         against = tie_out.speculative_checks(session, plain, scheduled)
         _say(against.text())
         held = against.ok
+        if replayed is not None:  # what no recomputation from Python sees of a replayed verify step
+            _say("\n".join(replayed[1]))
+            held = held and replayed[0]
     else:  # the first new token ended the request: a line that compares nothing is not printed as a pass
         _say("speculative against decode: no step ran behind the prompt (its first new token ended the request): nothing to compare    REPORTED")
         held = True
@@ -951,7 +959,9 @@ def _draft_run(args) -> int:
     # the plain session loads: it is handed the checkpoint.  It makes the token stream of a seeded run and is what every run is compared with
     plain = Session(model, text, checkpoint=checkpoint, record_steps=1 if real else None, **common)
     recorded = max(DRAFT_CHECKED_PROMPT_STEPS, DRAFT_TRACED_STEPS) if real else None
-    session = Session(model, text, share=plain, draft_tokens=drafted, drafter=drafter, record_steps=recorded, **common)
+    # the sample's stack records the verify step and the prompt's decode step of the session with the drafter; its passes are launched from Python
+    capture = args.stack == SAMPLE_STACK and not args.no_capture
+    session = Session(model, text, share=plain, draft_tokens=drafted, drafter=drafter, record_steps=recorded, capture=capture, **common)
     if args.stack != "reference":  # said before a phase that prints nothing, outside its timed interval
         _say(
             f"{DRAFT_TAG} planning: on a GPU an entry of this stack builds its kernel for each kind of step now, before anything is loaded "
@@ -994,7 +1004,7 @@ def _draft_run(args) -> int:
     session.load()  # the drafter is loaded here, with the model's embedding table
     _say(f"{DRAFT_TAG} {plain.stages.line()}")
     _say(f"{DRAFT_TAG} the session with the drafter: {session.stages.line()}")
-    _say(f"{DRAFT_TAG} {_draft_launch_line(session, args.stack)}")
+    _say(f"{DRAFT_TAG} {_draft_launch_line(session, args.stack, args.no_capture)}")
     if session.check_kernels:  # second part: what the entries, now built, state about their launches
         _say(census.stated(session.plan))
 
@@ -1005,6 +1015,7 @@ def _draft_run(args) -> int:
         if index:  # a session keeps nothing between two prompts
             _say()
             session.reset(fresh=True)
+            session.record_step()  # of a session that replays: the fresh state's steps, recorded in front of the request
         if real:
             _say(f"prompt {index + 1} of {len(sets)}        {int(prompt.numel())} tokens")
         stream, forced = None, None
@@ -1036,6 +1047,16 @@ def _draft_run(args) -> int:
         f"{DRAFT_TAG} GPU memory: PyTorch peak {peak:.2f} GiB allocated, {reserved:.2f} GiB reserved; in use on the device grew by {grown:.2f} GiB "
         "since the plan (PyTorch's pool, CUDA libraries and kernel reservations of this process; other processes' changes included)"
     )
+    if session.pool_bytes:  # what the recordings took, by the kind of step, beside what the plan counted for them: each sequence a pool of its own
+        pools = session.pool_of  # the largest of each kind: a recording is released with its state, its figure stays
+        both = "prompt" in pools  # the prompt's decode step was recorded too
+        took = f"{pools.get('verify', 0) / mib:,.0f} MiB for the verify step"
+        if both:
+            took += f" and {pools['prompt'] / mib:,.0f} MiB for the prompt's decode step"
+        _say(
+            f"{DRAFT_TAG} recorded {'steps, memory in pools of their own' if both else 'step, memory in a pool of its own'}: {took} "
+            f"(PyTorch's reservation behind a recording less in front of it; the plan counted {session._recorded_bytes() / mib:,.0f} MiB)"
+        )
     allowance = getattr(model, "first_launch_reserve", {}).get(f"cc{facts.cc[0]}.x", 0)
     for kind, plan in (("the plain decode step", plain.plan), ("the verify step", session.plan), ("the prompt's decode step", session.prefill_plan)):
         for name, block in plan.items():
