@@ -1893,7 +1893,7 @@ def test_a_session_loads_the_drafter_of_the_checkpoint_its_weights_were_read_fro
 
 def test_the_drafters_pass_its_counts_its_rows_and_its_memory():
     """The draft pass from the code: the calls of a pass and its call sites; the last row of every block serves every stack
-    -- a reference chain, or PyTorch's own launches for the lookup, SiLU x up and the token choice --; five blocks have an
+    -- a reference chain, or PyTorch's own launches for the lookup, SiLU x up and the token choice --; nine blocks have an
     entry of the package in front of it and two a library call of ``native``, each of those the row of the model's
     block; the drafter knows no session; the constants of the row quantiser; and what a load and its cache hold at the
     published widths, with the head's layout where a provider multiplies on it."""
@@ -1913,17 +1913,26 @@ def test_the_drafters_pass_its_counts_its_rows_and_its_memory():
     assert all(len(rows) <= 2 for rows in configs.DRAFTER_PROVIDERS.values())
     front = {block: rows[0] for block, rows in configs.DRAFTER_PROVIDERS.items() if len(rows) == 2}
     assert not any(row.fallback for row in front.values())
-    # five blocks an entry of the package, on the checked stacks and its GPU classes, at the published width
+    # nine blocks an entry of the package, on the checked stacks and its GPU classes, at the published width
     entries = {block: row for block, row in front.items() if row.key.startswith("fe.")}
     attention = (("attn_heads", 24), ("attn_kv_heads", 4), ("attn_head_dim", 256), ("rotary_dim", 64), ("rotary_section", (11, 11, 10)))
+    scaled = (("hidden", 5120), ("mlp", 17408), ("attn_heads", 24), ("attn_head_dim", 256), ("attn_kv_heads", 4))  # the widths of the row-scaled entries' rows
     assert {block: (row.key, row.band, row.widths) for block, row in entries.items()} == {
+        "draft.pre_fc_norm": ("fe.norm_pair_quant_decode", "norm_row_fp8", scaled),
+        "draft.projection": ("fe.fp8_projection_decode", "bf16_rounding_row", scaled),
+        "draft.norm_quantize": ("fe.add_norm_quant_decode", "norm_row_fp8", scaled),
+        "draft.gate_quantize": ("fe.attention_gate_row_quant_decode", "gate_row_fp8", scaled),
         "draft.attention.prepare": ("fe.attention_prepare_decode", "attention_prepare", attention),
         "draft.activation_quantize": ("fe.row_quantize_fp8_decode", "bitwise", (("mlp", 17408),)),
         "draft.final_norm": ("fe.add_norm_quant_decode", "add_norm_quant", (("hidden", 5120),)),
         "draft.head.quantize": ("fe.row_quantize_fp4_decode", "row_quantize_fp4", (("hidden", 5120),)),
         "draft.token_choice": ("fe.row_argmax_decode", "bitwise", (("listed_ids", 65536),)),
     }
-    assert all((row.stacks, row.classes, row.rows, row.fallback) == (configs.CHECKED_STACKS, ("cc10.x",), (1, 1024), "") for row in entries.values())
+    assert all(row.stacks == configs.CHECKED_STACKS and not row.fallback for row in entries.values())
+    # the four entries that take or form one scale per row: compute capability 10.0, the class they were run on, and the rows each serves
+    scaled_rows = {"draft.pre_fc_norm": (1, 1024), "draft.projection": (1, 32), "draft.norm_quantize": (1, 1024), "draft.gate_quantize": (1, 160)}
+    assert all((entries[block].classes, entries[block].rows) == (("cc10.0",), rows) for block, rows in scaled_rows.items())
+    assert all((row.classes, row.rows) == (("cc10.x",), (1, 1024)) for block, row in entries.items() if block not in scaled_rows)
     # ... and two a library call on ``native``, each the row of the model's block: its key, its form, its band, its widths
     library = {block: row for block, row in front.items() if row.key.startswith("flashinfer.")}
     assert set(front) == set(entries) | set(library) and set(library) == {"draft.attention.core", "draft.head"}

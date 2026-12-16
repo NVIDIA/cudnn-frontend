@@ -36,8 +36,9 @@ capability 10.0, 10.3 and 10.7: a weight its kernels multiply is kept on its sto
 functional-validation stacks, by --stack alone: fe-entries, about 37 GiB on compute capability 10.0, 10.3 and 10.7 and
 about 60 GiB on compute capability 12.x; fe-cublas, which holds a bf16 copy of every weight, about 57 GiB (about 60 GiB
 on compute capability 12.x).
-With draft tokens (--draft-tokens N, or --speculative-config JSON for a client's object): one request, and every step is
-launched from Python.  With --model it needs a draft vocabulary (--draft-vocab FILE):
+With draft tokens (--draft-tokens N, or --speculative-config JSON for a client's object): one request; its verify step is
+recorded and replayed, the drafter's passes are launched from Python.  With --model it needs a draft vocabulary
+(--draft-vocab FILE):
     python samples/models/run.py --model DIR --draft-tokens 5 --draft-vocab FILE --prompt TEXT
 With the 27B checkpoint, a list of 65,536 ids and the default context length a run asks for about 61 GiB of free GPU
 memory on the stack fe-cublas (about 64 GiB on compute capability 12.x), on the stack fe-entries for about 44 GiB on
@@ -138,15 +139,17 @@ def _arguments(argv):
         "rows; fe-cublas, cuDNN Frontend's fused step + cuBLAS over bf16 copies + PyTorch; reference, every block in PyTorch, on any CUDA "
         "GPU, nothing checked.  Never chosen by what is installed.  With draft tokens it is the stack of the MODEL's blocks, in the verify "
         "step and in the prompt's decode steps, and it selects the rows of the drafter's own table: on native and fe-entries a block of a "
-        "draft pass that has a kernel of cuDNN Frontend runs on it where the GPU has its row, on native its attention core and its head are "
-        "calls of FlashInfer as well, a block the table names no kernel for is a reference chain or PyTorch's own launches, and the printed "
-        "table says which.  Every step of a run with draft tokens is launched from Python",
+        "draft pass that has a kernel of cuDNN Frontend runs on it where the GPU has its row and the row serves the row counts of the run, "
+        "on native its attention core and its head are calls of FlashInfer as well, a block the table names no kernel for is a reference "
+        "chain or PyTorch's own launches, and the printed table says which.  On native a run with draft tokens records "
+        "its verify step and the decode step of its prompt and replays them; the drafter's passes are launched from Python, and the run says "
+        "so with their count",
     )
     parser.add_argument(
         "--no-capture",
         action="store_true",
         help="launch every block of every step from Python instead of recording the step once and replaying it: the same kernels and the "
-        "same tokens; not with draft tokens",
+        "same tokens; with draft tokens the verify step and the prompt's decode step too",
     )
     parser.add_argument(
         "--provider",
@@ -154,8 +157,7 @@ def _arguments(argv):
         default=[],
         metavar="BLOCK=KEY",
         help="select one declared provider row of a block (an unknown block or key prints the declared ones); with draft tokens a row of a "
-        "block of the model, in both kinds of its steps: the row of a block of the drafter follows the stack, the GPU and, for its token "
-        "choice, the size of the draft vocabulary",
+        "block of the model, in both kinds of its steps, or of a block of the drafter (draft.<block>), in its passes",
     )
     parser.add_argument("--reference-precision", default="fp64", choices=("fp64", "ieee-fp32"), help="accumulation of the reference blocks (default fp64)")
     parser.add_argument(
@@ -184,7 +186,8 @@ def _arguments(argv):
         default=None,
         metavar="N",
         help="draft N tokens a step, a whole number from 1 (5 in the commands of the README), and keep those the model would have chosen "
-        "itself: speculative decoding for one request, every step launched from Python.  With --model the checkpoint's drafter, which needs "
+        "itself: speculative decoding for one request.  On the stack native the verify step and the prompt's decode step are recorded and "
+        "replayed, and the drafter's passes are launched from Python.  With --model the checkpoint's drafter, which needs "
         "--draft-vocab; without it the reduced seeded model with a seeded drafter, self-checking.  Beside --speculative-config the client's "
         "object is the one that is read, and the two must name one count",
     )
@@ -259,10 +262,11 @@ def _arguments(argv):
 
 def _draft_arguments(parser, args) -> None:
     """The flags of a plain run that a run with draft tokens does not serve, and its own against the rest: every refusal
-    is a usage error that names the kind of run, before anything is read or loaded.  Nothing of such a run is recorded,
-    so the flags about a recorded step and its launch records have nothing to act on there.  With ``--perf`` the run is
-    the performance mode at its count of draft tokens: it produces the mode's own fixed count (the first new token and
-    ``--perf-steps`` new tokens behind it) and checks its kernels."""
+    is a usage error that names the kind of run, before anything is read or loaded.  Such a run records its verify step
+    and its prompt's decode step (``--no-capture`` launches them from Python); the written launch records are a plain
+    run's.  With ``--perf`` the run is the performance mode at its count of draft tokens: it produces the mode's own
+    fixed count (the first new token and ``--perf-steps`` new tokens behind it), checks its kernels and launches every
+    step from Python."""
     if args.draft_tokens is not None and args.draft_tokens < 1:
         parser.error("--draft-tokens takes a whole number from 1: the number of tokens a step drafts")
     counts = {flag: getattr(args, flag[2:].replace("-", "_")) for flag in PERF_COUNTS}
@@ -290,12 +294,8 @@ def _draft_arguments(parser, args) -> None:
             parser.error("--perf-clock-lock takes the declared SM clock in MHz, a positive integer")
         args.force_tokens = args.perf_steps + 1  # a request: the first new token and that many new tokens behind it
         args.check_kernels = True  # the kernels of the traced steps are one of the statements of the report's checks
-    if args.no_capture:
-        parser.error("--no-capture: not with draft tokens; every step of such a run is launched from Python, and the run says so")
     if args.dump_census is not None:
         parser.error("--dump-census: not with draft tokens; a plain run writes the launch records of a decode step")
-    if any(pair.startswith("draft.") for pair in args.provider):
-        parser.error("--provider selects a row of a block of the model; the row of a block of the drafter follows the stack and the GPU, as its table has them")
     if args.check_kernels and args.stack == "reference":
         parser.error("--check-kernels is for a provider stack; --stack reference checks no kernel")
     if args.model is None and args.draft_vocab is not None:

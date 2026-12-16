@@ -316,7 +316,9 @@ def test_canonical_ids_of_the_kernel_families_a_sample_launches():
         "gdn_decode_fused",
         "gdn_verify_fused",
         "gate_quant",
+        "gate_row_quant",
         "add_norm_quant",
+        "norm_pair_quant",
         "fp8_projection",
         "swiglu_fp4",
         "attention_prepare",
@@ -3673,6 +3675,37 @@ def test_the_fused_steps_adapter_states_the_fill_of_its_reader_tickets():
     assert BlockBase.recording_only(None, 1) == () and plan.at("token_choice", "")[1].recording_only(4) == ()
 
 
+def test_the_fused_verify_steps_adapter_states_the_fill_of_its_reader_tickets():
+    """``GdnVerifyFusedBlock.recording_only``: what a recording of a verify step holds for the fused step beside its launch
+    per call, read from the entry the adapter built.  The entry sizes its reader tickets by its requests -- the
+    sequences of the step, not its rows --, so the statement of a step of several tokens per sequence is the one fill
+    of its sequences x the geometry's stride; the calls of a step share it.  An entry without such tickets states
+    nothing."""
+    from types import SimpleNamespace
+
+    from model_samples import census
+    from model_samples.blocks import DeviceFacts, plan as resolve
+    from model_samples.providers import fe
+    from model_samples.qwen_dense import QwenDense
+
+    model = QwenDense.reduced(4)  # three layers of linear attention
+    facts = DeviceFacts((10, 0), "stated device", 148, 180 * GIB, 80 * GIB)
+    plan = resolve(model.provider_table, model.regimes, facts, 1, 4, "native", None, model=model, options={"device": "cpu", "max_model_len": DEFAULT_LENGTH})
+    block = plan.at("linear_attention.step", "")[1]
+    assert isinstance(block, fe.GdnVerifyFusedBlock)
+    entry = block._build("cpu")
+    what = "the fill of the reader tickets of cudnn.GdnVerifyFused"
+    fill = census.RecordingOnly(what, fe.TICKET_FILL, ("cudnn.GdnVerifyFused", id(entry.reader_tickets), 512), 1)
+    assert block.recording_only(4) == (fill,), "one sequence of four tokens: one request"
+    assert block.recording_only(12)[0].scratch[2] == 3 * 512, "twelve rows of three sequences"
+    sites = census.expected(plan, model)
+    stated = [index for index, site in enumerate(sites) if site.recording]
+    assert [sites[index].name for index in stated] == [f"linear_attention.step (layer {layer})" for layer in range(3)]
+    assert census.recording_only(sites) == [(stated[0], fill)], "the calls of a step share the one fill"
+    older = SimpleNamespace(_build=lambda device: SimpleNamespace(geometry=entry.geometry), options={}, entry="cudnn.GdnVerifyFused", _step_of=block._step_of)
+    assert type(block).recording_only(older, 4) == ()
+
+
 def test_what_only_a_recording_holds_is_held_at_its_place_under_the_kernel_check():
     """``census.recorded_step`` with the sites of the step.  A launch that a row states only a recording holds -- the fill of
     the fused step's reader tickets -- is part of the sequence a replayed step is held to: a kernel of the stated name,
@@ -4875,7 +4908,9 @@ def test_the_norm_entrys_adapter_over_a_stand_in_entry(monkeypatch):
         with pytest.raises(ValueError) as wrong:
             block(*arguments)
         assert str(wrong.value) == f"provider row fe.add_norm_quant_decode: {sentence}", sentence
-    with pytest.raises(ValueError, match="cudnn.AddNormQuantDecode writes static 8-bit or 4-bit codes; this block is asked for 'int8'"):
+    with pytest.raises(
+        ValueError, match=r"cudnn.AddNormQuantDecode writes 8-bit codes \(a static scale, or one per row\) or 4-bit codes; this block is asked for 'int8'"
+    ):
         block(x, residual, weight, Quant("int8", 1.0), "mlp")
     with pytest.raises(ValueError, match=r"^provider row fe.add_norm_quant_decode: no form for the call site 'mlp.gate'"):
         block(x, residual, weight, four, "mlp.gate")
@@ -5504,8 +5539,13 @@ def test_the_projection_entrys_adapter_over_a_stand_in_entry(monkeypatch):
             assert form["ROWS"] == rows and form["TOKEN_TILE"] == (8 if rows <= 8 else 16 if rows <= 16 else 32), "the token tile follows the rows"
         assert tuple(real.launch_facts(1, site).shape) == PROJECTION_SHAPE[dict(fields)["OUT_FEATURES"]], site
         assert real.launch_facts(1, site).symbols == (), "nothing is compiled on the host"
-        with pytest.raises(NotImplementedError, match=r"serves at most 32 rows per call"):
-            entry.form_for(33)
+        # past the row's range the entry runs its token-grid rendering (not specialised on a row count), which this row does not
+        # claim; past the entry's own ceiling it declines by name
+        grid_form = entry.form_for(33)
+        assert grid_form["ROWS"] == 0 and grid_form["TOKEN_TILE"] == 32 and grid_form["HOLD_TMEM"] is True
+        assert entry.form_for(8192) == grid_form, "one rendering for every row count above one token tile"
+        with pytest.raises(NotImplementedError, match=r"serves at most 8192 rows per call"):
+            entry.form_for(8193)
     other = replace(row, form=tuple(("SPLIT_K", 4) if name == "SPLIT_K" else (name, value) for name, value in row.form))
     with pytest.raises(ValueError) as declined:
         fe.Fp8ProjectionDecodeBlock(other, model, facts, {"device": "cpu"})._build("cpu", "linear_attention.qkvz")
@@ -6772,8 +6812,11 @@ def test_the_gate_up_entrys_adapter_over_a_stand_in_entry(monkeypatch):
             assert all(form[name] == value for name, value in at.form), (at.rows, count)
             assert tuple(real.launch_facts(count).shape) == (SWIGLU_SHAPE if count <= 32 else ((1, 1, 148), (192, 1, 1), 230400)), count
         assert real.launch_facts(at.rows[0]).symbols == (), "nothing is compiled on the host"
-        with pytest.raises(NotImplementedError, match=r"serves at most 64 rows per call"):
-            entry.form_for(65)
+        # past one token tile every instance runs a grid of 64-token tiles, which no row of the table claims; past the entry's own
+        # ceiling it declines by name
+        assert entry.form_for(65)["TOKEN_TILE"] == 64 and entry.form_for(8192) == entry.form_for(65)
+        with pytest.raises(NotImplementedError, match=r"serves at most 8192 rows per call"):
+            entry.form_for(8193)
     first = fe.SwigluFp4DecodeBlock(rows[0], model, facts, options)._build("cpu")
     assert first.form_for(8)["TOKEN_TILE"] == 8 and first.form_for(9)["TOKEN_TILE"] == 16, "the first row's instance past its row's range: another kernel"
     narrow = QwenDense(replace(model.geometry, hidden=4096), ("another hidden width",))
@@ -9618,7 +9661,7 @@ def test_the_source_hash_covers_what_the_hashed_files_import():
         return closed
 
     listed = fe.SOURCE_FILES
-    assert len(listed) == len(set(listed)) == 52 and all((package / name).is_file() for name in listed), "every file once, and a file of the package"
+    assert len(listed) == len(set(listed)) == 58 and all((package / name).is_file() for name in listed), "every file once, and a file of the package"
     assert fixed_point(listed) == set(listed), f"imported by a hashed file and not hashed: {sorted(fixed_point(listed) - set(listed))}"
     # the rule finds a module that is left out, at the first level and behind it, and a package's own file
     for name in ("frost/capture.py", "_torch_stream.py", "frost/tile_dsl/swizzle.py", "frost/buffers.py", "frost/__init__.py", "_cutlass_helpers/__init__.py"):

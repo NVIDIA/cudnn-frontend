@@ -83,6 +83,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import census, observe, tie_out
+from .loop import PROMPT_PASS
 from .timing import now, step_facts
 
 SCHEMA = "model-sample-performance/6"
@@ -892,9 +893,18 @@ def run(
     ``name`` is the model as the screen names it; ``facts`` the device's; ``environment`` the versions the run stated;
     ``sink`` takes the text of sequence 0 once, behind the report; ``report`` is the report file; ``verdict(passed,
     judged, unobserved)`` is the run's last line without its tag; ``source`` says where the prompt came from;
-    ``observer`` is the observation of the GPU the caller began before the load (``None``: it begins here)."""
+    ``observer`` is the observation of the GPU the caller began before the load (``None``: it begins here).
+
+    A session that feeds its prompt in prompt passes is refused, a ``ValueError`` in front of the first request: its
+    record starts behind its prompt, and the judged positions, the banner and the report of this mode are those of
+    a prompt that goes through the decode step."""
     import torch
 
+    if session.prefill_route == PROMPT_PASS:
+        raise ValueError(
+            f"the performance mode times a prompt that goes through the decode step; this session feeds its prompt on route {PROMPT_PASS}: "
+            "build it on route decode-step"
+        )
     model, device, stages = session.model, session.device, session.stages
     cuda = device.type == "cuda"
     watch = observe.Observer(device) if observer is None else observer

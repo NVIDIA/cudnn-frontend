@@ -464,10 +464,6 @@ def test_the_flags_of_the_mode_with_draft_tokens(monkeypatch, capsys):
         (["--draft-tokens", "5", "--perf", "--perf-requests", "0"], "--perf-warmup and --perf-requests take positive integers, --perf-steps an integer from 2"),
         (["--draft-tokens", "5", "--perf", "--perf-clock-lock", "0"], "--perf-clock-lock takes the declared SM clock in MHz, a positive integer"),
         (
-            ["--draft-tokens", "5", "--perf", "--no-capture"],
-            "--no-capture: not with draft tokens; every step of such a run is launched from Python, and the run says so",
-        ),
-        (
             ["--draft-tokens", "5", "--perf", "--dump-census", "c.json"],
             "--dump-census: not with draft tokens; a plain run writes the launch records of a decode step",
         ),

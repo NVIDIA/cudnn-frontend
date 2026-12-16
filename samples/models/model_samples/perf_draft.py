@@ -32,7 +32,7 @@ timed requests.  It is the rate of ONE count of draft tokens under the mode's ow
 verification, the prompt of the run.  A run of the reduced seeded model prints no rate: its acceptance is scheduled,
 not measured.
 
-**What a run may call itself.**  Every step of a run with draft tokens is launched from Python: the drafter's passes and
+**What a run may call itself.**  Every step of the mode with draft tokens is launched from Python -- it records none: the drafter's passes and
 the verify step are not one recorded launch sequence, so the time between two host reads holds the interpreter's path
 between the launches.  The mode says so on its screen and in its file, and its record class is ``orientation`` with
 that reason until such a step is recorded and replayed; the other conditions are those of the plain mode

@@ -223,7 +223,9 @@ FAMILIES: Tuple[Tuple[str, "re.Pattern"], ...] = (
     ("gdn_decode_fused", re.compile(r"^cudnn_kernel_cutlass_frost_gdn_decode_fused_")),
     ("gdn_verify_fused", re.compile(r"^cudnn_kernel_cutlass_frost_gdn_verify_fused_")),
     ("gate_quant", re.compile(r"^cudnn_kernel_cutlass_frost_attention_gate_quant_")),
+    ("gate_row_quant", re.compile(r"^cudnn_kernel_cutlass_frost_attention_gate_row_quant_")),
     ("add_norm_quant", re.compile(r"^cudnn_kernel_cutlass_frost_add_rms_norm_quant_")),
+    ("norm_pair_quant", re.compile(r"^cudnn_kernel_cutlass_frost_norm_pair_quant_")),
     ("fp8_projection", re.compile(r"^cudnn_kernel_cutlass_frost_fp8_projection_decode_")),
     ("swiglu_fp4", re.compile(r"^cudnn_kernel_cutlass_frost_swiglu_fp4_dec_")),
     ("attention_prepare", re.compile(r"^cudnn_kernel_cutlass_frost_attn_prep_")),
@@ -1060,6 +1062,8 @@ class Traced:
         row names) -- and the kernels a library chose inside the fallback rows (printed, not gated)."""
         lines = []
         calls = Counter((site.block, site.site) for site in self.sites)
+        # a call that may have another row count than the plan's (the first pass of a drafter): what the entry states there
+        wide = {(site.block, site.site): site.at_rows for site in self.sites if site.at_rows}
         for site in {(site.block, site.site): site for site in self.sites}.values():
             for kernel in site.kernels:
                 if kernel.relation != "exact":
@@ -1068,8 +1072,13 @@ class Traced:
                 count = f"{total} launch{'es' if total != 1 else ''} per step ({made} call{'s' if made != 1 else ''} x {kernel.launches} per call)"
                 if site.facts is not None:
                     symbols = ", ".join(site.facts.symbols) or "none compiled"
+                    other = "".join(
+                        f"; in a call of {rows} rows {shape_text(facts.shape)} and the kernel {', '.join(facts.symbols) or 'none compiled'}"
+                        for rows, facts in wide.get((site.block, site.site), ())
+                    )
                     lines.append(
-                        f"{site.row}: {site.entry}{form_text(site.form)}, {count}; the entry states {shape_text(site.facts.shape)} and the kernel {symbols}"
+                        f"{site.row}: {site.entry}{form_text(site.form)}, {count}; the entry states {shape_text(site.facts.shape)} "
+                        f"and the kernel {symbols}{other}"
                     )
                 elif kernel.shape == "entry":
                     lines.append(f"{site.row}: {site.entry}{form_text(site.form)}, {count}; the entry states no launch for this run")

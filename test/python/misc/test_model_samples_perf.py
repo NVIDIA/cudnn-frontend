@@ -585,6 +585,33 @@ def _line(lines, start):
     return next(line for line in lines if line.startswith(start))
 
 
+def test_a_session_that_feeds_its_prompt_in_passes_is_refused(monkeypatch, tmp_path):
+    """The mode reads the record of a request from its first token and prints that the prompt goes through the decode step.
+    The record of a session on route ``prompt-pass`` starts behind its prompt: the mode refuses it by the route's
+    name, in front of the first request -- no step runs, nothing is said, no file is written."""
+    from model_samples import perf
+
+    events, said = [], []
+    session, text = _session(monkeypatch, events)
+    monkeypatch.setattr(session, "prefill_route", "prompt-pass")
+    with pytest.raises(ValueError, match="prompt-pass"):
+        perf.run(
+            session,
+            text,
+            lambda: [text.encode("ab0xy")],
+            perf.Protocol(2, 6, 2),
+            lambda *lines_said, flush=False: said.extend(lines_said),
+            name="tiny model, reduced model",
+            facts=None,
+            environment=None,
+            sink=_Sink(),
+            report=str(tmp_path / "report.json"),
+            verdict=lambda passed, judged, unobserved: "PASS" if passed else "FAIL",
+            real=False,
+        )
+    assert events == [] and said == [] and not (tmp_path / "report.json").exists()
+
+
 def test_no_profiler_before_the_last_timed_request(monkeypatch, tmp_path):
     """The first profiler pass of the process starts behind the last stamp of the last timed request -- behind the traced
     request's own prompt and first read -- and PyTorch's profiler is constructed by nothing but that door."""
