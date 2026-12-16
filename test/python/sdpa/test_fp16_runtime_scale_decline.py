@@ -38,7 +38,7 @@ def test_other_attn_scale_errors_are_failures(cfg, error):
 
 def _raised_from(cause):
     try:
-        raise REFUSAL from cause
+        raise ValueError(str(REFUSAL)) from cause
     except ValueError as e:
         return e
 
