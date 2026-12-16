@@ -1431,8 +1431,8 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     # None / zero slots untouched), so a plan that requests them keeps ``native`` None and ``bind_dense`` fills the
     # pointer / stride slots per call.
     if s.has_score_max or s.has_score_sum_exp or s.has_bias or s.has_kv_mask or s.has_key_mask:
-        if s.claim_counter or s.bi_om_bytes:
-            raise NotImplementedError(f"{km.__name__}: a work-item claim counter or merged-O scratch binds through the native dense binder only")
+        if s.claim_counter:
+            raise NotImplementedError(f"{km.__name__}: a work-item claim counter binds through the native dense binder only")
         s.native = None
         return s
     from cudnn import _pybind_module
@@ -1848,10 +1848,27 @@ def _dense_lse(spec: DenseLaunchSpec, lse: Optional[BufferFacts], b: int, s_q: i
     return None, (0, 0, 0)
 
 
-def bind_dense(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]], stream, stream_int: int) -> List[Any]:
+def _bind_bi_om(spec: DenseLaunchSpec, frame: List[Any], facts: Dict[str, Optional[BufferFacts]], workspace_ptr: int, stream_int: int) -> None:
+    """The merged-O scratch of a slotted batch-invariant placement, bound as the native dense binder binds it: the caller
+    workspace's leading ``bi_om_bytes`` in ``o_partial_ptr``, its slot locks zeroed on the launch stream before the launch."""
+    if not workspace_ptr or workspace_ptr % _ALIGN_TMA:
+        raise ValueError(
+            f"cudnn.sdpa: this plan's merged-O scratch lives in the caller workspace; pass a non-null 16-byte aligned workspace of {spec.bi_om_bytes} bytes"
+        )
+    end = workspace_ptr + spec.bi_om_bytes
+    for name, f in facts.items():
+        width = _buffers.DTYPE_ITEMSIZE.get(f.dtype) if f is not None else None
+        if width and f.span > 0 and workspace_ptr < f.ptr + f.span * width and f.ptr < end:
+            raise ValueError(f"cudnn.sdpa: the merged-O scratch overlaps {name}")
+    frame[spec.index["o_partial_ptr"]] = workspace_ptr
+    _buffers.fill_word_async(workspace_ptr, spec.bi_om_lock_words, 0, stream_int)
+
+
+def bind_dense(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]], stream, stream_int: int, workspace_ptr: int = 0) -> List[Any]:
     """This call's argument frame for a dense launch from the operands' facts (roles ``q k v o`` and,
     as compiled, ``lse sinks seq_kv seq_q gate`` and the paged ``block_table block_table_v``). Under a
-    split the ``o`` / ``lse`` roles are the split-major partial slabs (batch extent split * B)."""
+    split the ``o`` / ``lse`` roles are the split-major partial slabs (batch extent split * B). ``workspace_ptr``
+    (appended) holds a slotted batch-invariant placement's merged-O scratch (``spec.bi_om_bytes``)."""
     ix = spec.index
     if getattr(spec, "claim_counter", False):
         raise ValueError("cudnn.sdpa: a work-item claim-counter plan binds the caller workspace through the native dense binder")
@@ -1990,6 +2007,8 @@ def bind_dense(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]], s
         frame[ix["key_mask_ptr"]], frame[ix["key_mask_strides"]] = _key_mask_role(spec, facts, b, s_q, s_kv)
     elif facts.get("key_mask") is not None:
         raise ValueError("cudnn.sdpa: this specialization was compiled without a key_mask; construct the API with sample_key_mask")
+    if getattr(spec, "bi_om_bytes", 0):
+        _bind_bi_om(spec, frame, facts, workspace_ptr, stream_int)
     frame[ix["stream"]] = stream
     return frame
 
@@ -2236,7 +2255,7 @@ class PreparedDenseLaunch:
             if not self.spec.fused_split:
                 self.spec.combine.fn(*combine_args)
         else:
-            self.spec.fn(*_with_scale(self.spec, bind_dense(self.spec, facts, stream, stream_int), scale, natural))
+            self.spec.fn(*_with_scale(self.spec, bind_dense(self.spec, facts, stream, stream_int, workspace_ptr), scale, natural))
 
 
 def _with_scale(spec, frame, scale, natural):
