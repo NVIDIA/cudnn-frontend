@@ -31,9 +31,6 @@ BATCH_INVARIANT plans or declined. ``SdpaOverrides.varlen_rejection_reasons`` an
 the override serves by. Torch's public varlen selector does not consult it yet: its built-in cuDNN rules reject every
 ``num_splits``, so such a call reaches the provider only through a selector that asks it.
 
-A dense query, key or value whose strides overlap (an ``.expand()`` view) is copied to a contiguous tensor first: a
-graph tensor declares a non-overlapping layout.
-
 An attn_bias runs on the Python API as well: a mask that is one value per key
 goes in as the per-key ``kv_mask``, any other as the additive bias, in the
 (B, 1|H, S_q, S_kv) broadcast form torch's own cuDNN path declares.
@@ -99,14 +96,6 @@ def _worker(name: str, config: tuple, call):
         raise
 
 
-def _non_overlapping(operand: torch.Tensor) -> torch.Tensor:
-    """The operand itself, or a contiguous copy when its strides overlap (an ``.expand()`` view): a graph tensor is a
-    non-overlapping layout."""
-    if any(extent > 1 and stride == 0 for extent, stride in zip(operand.shape, operand.stride())):
-        return operand.contiguous()
-    return operand
-
-
 def _fwd(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -120,7 +109,6 @@ def _fwd(
     scale: Optional[float] = None,
 ):
     attn_scale = scale if scale is not None else 1.0 / math.sqrt(query.size(-1))
-    query, key, value = _non_overlapping(query), _non_overlapping(key), _non_overlapping(value)
     served = None
     if dropout_p == 0.0 and not return_debug_mask:
         # Below-autograd call: runs the raw CUDA impl (graph-cached cuDNN execute).
@@ -223,7 +211,6 @@ def _bwd(
     # training step.
     served = None
     deterministic = torch.are_deterministic_algorithms_enabled()
-    query, key, value = _non_overlapping(query), _non_overlapping(key), _non_overlapping(value)
     if dropout_p == 0.0 and cum_seq_q is None:
         attn_scale = scale if scale is not None else query.shape[-1] ** -0.5
         # aten hands us logsumexp as (B, H, S) fp32 — exactly the layout the dense

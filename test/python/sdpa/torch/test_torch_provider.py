@@ -535,34 +535,6 @@ def test_d256_direct_aten_op():
 
 
 @pytest.mark.L0
-def test_key_value_expand_views_run_on_the_python_api():
-    """K / V handed in as ``.expand()`` views over the heads have overlapping strides, which no graph tensor
-    declares. The provider copies them: both passes run on the python API at a head dim above the backend's plans, and
-    the gradients reach the one stored head."""
-    capability = torch.cuda.get_device_capability()
-    if capability[0] not in (8, 9, 10, 12) or not cudnn.frost.cutedsl_runtime_available(capability):
-        pytest.skip("needs the FROST engines of cc 8.x, 9.0, 10.x or 12.x")
-    gen = torch.Generator(device="cuda").manual_seed(0)
-    B, H, S, D = 2, 4, 384, 320
-    q = torch.randn(B, H, S, D, dtype=torch.bfloat16, device="cuda", generator=gen, requires_grad=True)
-    k0 = torch.randn(B, 1, S, D, dtype=torch.bfloat16, device="cuda", generator=gen, requires_grad=True)
-    v0 = torch.randn(B, 1, S, D, dtype=torch.bfloat16, device="cuda", generator=gen, requires_grad=True)
-    k, v = k0.expand(B, H, S, D), v0.expand(B, H, S, D)
-    before = dict(provider.calls)
-    o = torch.ops.aten._scaled_dot_product_cudnn_attention(q, k, v, None, True, 0.0, True)[0]
-    grad_o = torch.randn(o.shape, dtype=o.dtype, device="cuda", generator=gen)
-    o.backward(grad_o)
-    moved = {name: provider.calls[name] - before[name] for name in ("fwd", "bwd", "fwd_cpp", "bwd_cpp")}
-    assert moved == {"fwd": 1, "bwd": 1, "fwd_cpp": 0, "bwd_cpp": 0}, moved
-    o_ref, q_ref, k_ref, v_ref = math_ref(q, k, v, True, None)
-    o_ref.backward(grad_o.float())
-    pairs = {"o": (o, o_ref), "dq": (q.grad, q_ref.grad), "dk": (k0.grad, k_ref.grad.sum(1, keepdim=True)), "dv": (v0.grad, v_ref.grad.sum(1, keepdim=True))}
-    for name, (got, want) in pairs.items():
-        worst = (got.float() - want.detach()).abs().max().item() / max(want.detach().abs().max().item(), 1.0)
-        assert worst < 0.05, f"{name}: error {worst:.4f} of max(|reference|, 1) against the fp32 math reference"
-
-
-@pytest.mark.L0
 def test_varlen_attn_out_writes_into_out(monkeypatch):
     """`_varlen_attn_out` declares the caller's `out` as O: the op writes it in place (no O copy afterwards)."""
     from cudnn.torch import sdpa_provider as sp
