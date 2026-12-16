@@ -76,7 +76,7 @@ def _sf_dims(b, h, s, d):
     return row, col
 
 
-def _build_graph(b, hq, hkv, s, scale=None, stride_fn=_bhsd_stride, declare_amax=False, sq=None, stats_stride=None, **sdpa_kwargs):
+def _build_graph(b, hq, hkv, s, scale=None, stride_fn=_bhsd_stride, declare_amax=False, sq=None, stats_stride=None, runtime_scale=False, **sdpa_kwargs):
     sq = s if sq is None else sq
     fp8 = cudnn.data_type.FP8_E4M3
     g = cudnn.pygraph(io_data_type=fp8, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
@@ -98,7 +98,10 @@ def _build_graph(b, hq, hkv, s, scale=None, stride_fn=_bhsd_stride, declare_amax
             data_type=cudnn.data_type.FP8_E8M0,
             reordering_type=cudnn.tensor_reordering.F8_128x4,
         )
-    if scale is not None:
+    if runtime_scale:  # TE's form: a pass-by-value FP32 (1, 1, 1, 1) tensor, bound at every execute
+        t["attn_scale"] = g.tensor(name="attn_scale", dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
+        sdpa_kwargs["attn_scale"] = t["attn_scale"]
+    elif scale is not None:
         sdpa_kwargs["attn_scale"] = scale
     outs = g.sdpa_mxfp8_backward(
         name="bwd",
@@ -164,7 +167,7 @@ def _inputs(b, hq, hkv, s, seed=0, scale=None, causal=False):
     )  # fmt: skip
 
 
-def _execute(g, t, outs, inp, b, hq, hkv, s, amax=False):
+def _execute(g, t, outs, inp, b, hq, hkv, s, amax=False, extra=None):
     dev = "cuda"
     dq_t, dk_t, dv_t, *amax_t = outs
     ws = torch.empty(max(g.get_workspace_size(), 1), device=dev, dtype=torch.uint8)
@@ -200,6 +203,7 @@ def _execute(g, t, outs, inp, b, hq, hkv, s, amax=False):
         if name in wanted:
             amaxes[name] = torch.full((1, 1, 1, 1), -1.0, device=dev)
             pack[a_t] = amaxes[name]
+    pack.update(extra or {})
     g.execute(pack, ws)
     torch.cuda.synchronize()
     return (dq, dk, dv), amaxes, pack, ws
@@ -283,6 +287,48 @@ def test_batch():
 @pytest.mark.L0
 def test_attn_scale():
     _run(hq=4, hkv=2, s=256, scale=0.5)
+
+
+def _built_row_plan(g):
+    g.create_execution_plans([cudnn.heur_mode.A])
+    idx = _plan_index(g)
+    assert idx is not None, f"{_ENGINE} not offered; plans = {_plan_names(g)}"
+    g.select_plan(idx)
+    g.check_support()
+    g.build_plans()
+    return g
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("causal", [False, True], ids=["dense", "causal"])
+def test_runtime_attn_scale_matches_the_constant_plan(causal):
+    """A pass-by-value FP32 attn_scale, changed between executes of one plan, writes the bytes (gradients and amax) the
+    plan built for that scale as a constant writes, and the same bytes again when the scale returns; a value outside
+    (0, 2^12] is refused by name."""
+    b, hq, hkv, s = 1, 8, 2, 1000  # a tail build
+    kw = dict(use_causal_mask=True) if causal else {}
+    g, t, outs = _build_graph(b, hq, hkv, s, runtime_scale=True, declare_amax=True, **kw)
+    _built_row_plan(g)
+    seen = {}
+    for scale in (1.0 / math.sqrt(_D), 0.5, 2.0**-6, 1.0 / math.sqrt(_D)):
+        inp = _inputs(b, hq, hkv, s, seed=3, scale=scale, causal=causal)
+        bound = torch.full((1, 1, 1, 1), scale, dtype=torch.float32)
+        got, amaxes, _, _ = _execute(g, t, outs, inp, b, hq, hkv, s, amax=True, extra={t["attn_scale"]: bound})
+        out_bytes = [_bits(x).clone() for x in got] + [_bits(amaxes[name]).clone() for name in ("dQ", "dK", "dV")]
+        if scale in seen:
+            assert all(torch.equal(x, y) for x, y in zip(out_bytes, seen[scale])), f"scale {scale}: a repeat changed the bytes"
+            continue
+        seen[scale] = out_bytes
+        gc, tc, oc = _build_graph(b, hq, hkv, s, scale=scale, declare_amax=True, **kw)
+        want, want_amaxes, _, _ = _execute(_built_row_plan(gc), tc, oc, inp, b, hq, hkv, s, amax=True)
+        for name, x, w in zip(("dQ", "dK", "dV"), got, want):
+            assert torch.equal(_bits(x), _bits(w)), f"scale {scale}: {name} bytes differ from the constant plan's"
+        for name in ("dQ", "dK", "dV"):
+            assert torch.equal(_bits(amaxes[name]), _bits(want_amaxes[name])), f"scale {scale}: amax_{name} differs"
+    for scale in (0.0, -0.125, 2.0**13, float("inf")):
+        bound = torch.full((1, 1, 1, 1), scale, dtype=torch.float32)
+        with pytest.raises(ValueError, match="attn_scale"):
+            _execute(g, t, outs, inp, b, hq, hkv, s, amax=True, extra={t["attn_scale"]: bound})
 
 
 @pytest.mark.L0

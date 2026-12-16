@@ -619,6 +619,24 @@ class Quantize(_Reference):
         return quantize(rows, quant)
 
 
+class QuantizePerRow(_Reference):
+    """The 8-bit quantisation of bf16 rows each under a scale formed from the row -- the reference chain's own
+    (``weights.quantize_fp8_per_row``) -- as the twin of an adapter whose entry does those three fp32 operations
+    (``cudnn.RowQuantizeFp8Decode``).  Not a row of any table.  It differs from the chain in one thing: the comparison is
+    handed the scales beside the codes, so the band of that adapter -- bytes -- holds both halves of what the consumer
+    reads."""
+
+    entry = "torch_ref.quantize, its codes and its scales"
+
+    def __call__(self, rows, quant):
+        if quant is None or quant.fmt != FP8_ROW:
+            raise ValueError("this twin quantises rows each under a scale formed from the row; it is asked for another operand")
+        return quantize(rows, quant)
+
+    def compared(self, out):
+        return out.codes, out.scale
+
+
 class QuantizeBracket(_Reference):
     """The 4-bit quantisation of bf16 rows at the rounding points of a kernel that scales a block by ``fp32(1 / 6)`` of its
     largest magnitude under the global scale and encodes through two approximate reciprocals
