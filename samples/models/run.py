@@ -28,7 +28,7 @@ template turn ``--prompt`` or ``--messages`` into token ids, the model decodes g
 from Python from the first prompt position through the first eight steps that feed on their own token and across the
 first page boundary of the attention cache, and the blocks are judged on the first 16 steps.  That needs the packages
 of ``samples/models/requirements.txt``, the checkpoint on local disk (your own download) and a GPU with room for the
-weights as the stack holds them: about 28 GiB free for the 27B checkpoint on compute capability 10.0.
+weights as the stack holds them: about 28 GiB free for the 27B checkpoint on compute capability 10.0, 10.3 and 10.7.
 
 A request and its options: ``--messages`` takes the request body a chat client sends, from a file or from standard input
 (``-``).  Every field of it is answered -- read, printed, accepted at the value at which it changes nothing, or refused by

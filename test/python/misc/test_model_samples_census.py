@@ -4126,7 +4126,7 @@ def test_the_first_use_of_an_entry_is_part_of_the_plan(monkeypatch):
         planned()
     assert str(skipped.value) == layer, "the entry's own words"
     monkeypatch.setattr(importlib.util, "find_spec", found)
-    planned(cc=(10, 3))  # on another class the row is not the entry's: nothing of it is built, and nothing declines
+    planned(cc=(10, 1))  # on a class the row does not name (10.1 stands for one) the row is not the entry's: nothing of it is built, and nothing declines
     projection_decline[0] = ""
 
     # (1) compute capability 10.7 with the CUDA 12 flavour of the CuTe DSL: the gate entry's own sentence, as a SKIP of the plan
@@ -4632,8 +4632,8 @@ def test_the_call_sites_of_a_decode_step_and_the_forms_a_row_names_for_them(monk
         ("PDL", True),
         ("PDL_RELEASE", True),
     ), "the kernel is stated whole: nothing of it is the entry's pick"
-    assert row.classes == ("cc10.0",) and row.rows == (1, 32) and row.sequences == (1, 32) and row.band == "bf16_rounding"
-    assert set(row.stacks) == {"native", "fe-entries"} and row.batch_invariant == ("cc10.0",) and not row.fallback and row.ci
+    assert row.classes == ("cc10.0", "cc10.3", "cc10.7") and row.rows == (1, 32) and row.sequences == (1, 32) and row.band == "bf16_rounding"
+    assert set(row.stacks) == {"native", "fe-entries"} and row.batch_invariant == ("cc10.0", "cc10.3", "cc10.7") and not row.fallback and row.ci
     assert row.site_form("full_attention.qkv") == (*row.form, ("OUT_FEATURES", 14336), ("IN_FEATURES", 5120))
     assert (
         configs.PROVIDERS["projection.fp8.in"][1].key == "cublas.bf16_dequantized"
@@ -5655,7 +5655,7 @@ def test_the_loader_keeps_each_weight_in_the_forms_the_plans_read(monkeypatch):
         full.memory_bytes(1, 90),
         full.memory_bytes(1, 90, ("projection.fp8.in",)),
         full.memory_bytes(1, 90, ("projection.fp8.in",), ("projection.fp8.in",)),
-        full.memory_bytes(1, 90, KEPT, KEPT),  # what the plan of the stack ``native`` keeps on compute capability 10.0
+        full.memory_bytes(1, 90, KEPT, KEPT),  # what the plan of the stack ``native`` keeps on compute capability 10.0, 10.3 and 10.7
         full.memory_bytes(1, 90, ("mlp.gate_up",), ("mlp.gate_up",)),  # ... and on the other 10.x classes
     ]
     assert (
@@ -5683,7 +5683,7 @@ def test_the_loader_keeps_each_weight_in_the_forms_the_plans_read(monkeypatch):
     native = full.bytes_per_step(1, 58, stored=KEPT)
     assert native["stored"] == read["stored"] + fused and copied["copies"] - native["copies"] == read["stored"] + 2 * 64 * 34816 * 5120 - fused
     # the stack native with its library rows keeps the weight of every multiply on its stored codes on compute capability 10.0,
-    # and all but the in-projections on the other 10.x classes: what its plan asks for, what it holds, what a step reads
+    # 10.3 and 10.7, and all but the in-projections on the other 10.x classes: what its plan asks for, what it holds, what a step reads
     others = FIVE[1:]
     # ... with the one workspace the library's attention is handed
     asked = [full.memory_bytes(1, 90, kept, kept) + flashinfer_calls.WORKSPACE_BYTES for kept in (FIVE, others)]
@@ -6359,31 +6359,51 @@ def test_every_multiply_on_its_stored_format_through_a_session(monkeypatch):
 
 
 def test_the_projection_row_on_other_classes_and_row_counts():
-    """The row of the FP8 projection entry serves compute capability 10.0 and up to 32 rows.  On every other class, and
-    above 32 rows, the block stays on its multiply over a copy and the plan prints the fallback reason; the entry is not
-    selected onto a class or a row count its row does not claim; a block selected back onto the copy is on its fallback
-    row; and a row that names another form of the entry is served in that form."""
+    """The row of the FP8 projection entry serves the classes its form has run on -- compute capability 10.0, 10.3 and
+    10.7 -- and up to 32 rows.  On every other class, and above 32 rows, the block stays on its multiply over a copy and the plan
+    prints the fallback reason; the entry is not selected onto a class or a row count its row does not claim; a block
+    selected back onto the copy is on its fallback row; and a row that names another form of the entry is served in that
+    form."""
     from dataclasses import replace
 
     from model_samples import census
     from model_samples.blocks import DeviceFacts, plan
     from model_samples.qwen_dense import QwenDense, configs
 
-    for cc, sms in (((10, 3), 152), ((10, 7), 212), ((12, 0), 170)):
-        planned, model = _stack_plan(2, cc=cc, sms=sms)
-        assert planned.rows["projection.fp8.in"].key == "cublas.bf16_dequantized", cc
-        line = next(line for line in planned.table().splitlines() if line.split()[0] == "projection.fp8.in")
-        assert line.endswith("fallback: bf16 copy of 8-bit weights") and "torch.matmul over a bf16 copy" in line, line
-        with pytest.raises(NotImplementedError, match=rf"^cudnn.Fp8ProjectionDecode serves compute capability 10.0; this device is {cc[0]}.{cc[1]}$"):
-            _stack_plan(2, cc=cc, sms=sms, overrides={"projection.fp8.in": "fe.fp8_projection_decode"})
-    for sequences, key in ((32, "fe.fp8_projection_decode"), (33, "cublas.bf16_dequantized")):
-        planned, model = _stack_plan(2, sequences=sequences)
-        assert planned.rows["projection.fp8.in"].key == key, sequences
-    with pytest.raises(
-        NotImplementedError,
-        match=r"^cudnn.Fp8ProjectionDecode serves rows 1-32, weights 16384 x 5120 and 14336 x 5120; this run has 33 sequences x 1 tokens per sequence$",
-    ):
-        _stack_plan(2, sequences=33, overrides={"projection.fp8.in": "fe.fp8_projection_decode"})
+    # a class the row does not name -- a 10.x class its form has not run on (no such part is known today: 10.1 stands for one, and the
+    # plan answers for it all the same) and 12.x: the copy, and no --provider puts the entry there
+    for cc, sms in (((10, 1), 148), ((12, 0), 170)):
+        for stack in ("native", "fe-entries"):
+            planned, model = _stack_plan(2, stack, cc=cc, sms=sms)
+            assert planned.rows["projection.fp8.in"].key == "cublas.bf16_dequantized", (cc, stack)
+            line = next(line for line in planned.table().splitlines() if line.split()[0] == "projection.fp8.in")
+            assert line.endswith("fallback: bf16 copy of 8-bit weights") and "torch.matmul over a bf16 copy" in line, line
+            with pytest.raises(
+                NotImplementedError, match=rf"^cudnn.Fp8ProjectionDecode serves compute capability 10.0 or 10.3 or 10.7; this device is {cc[0]}.{cc[1]}$"
+            ):
+                _stack_plan(2, stack, cc=cc, sms=sms, overrides={"projection.fp8.in": "fe.fp8_projection_decode"})
+    # the classes the row names -- compute capability 10.0, 10.3 and 10.7: the entry up to 32 rows and the copy from 33, which no --provider changes
+    for cc, sms in (((10, 0), 148), ((10, 3), 152), ((10, 7), 212)):
+        for stack in ("native", "fe-entries"):
+            for sequences, key in ((1, "fe.fp8_projection_decode"), (32, "fe.fp8_projection_decode"), (33, "cublas.bf16_dequantized")):
+                planned, model = _stack_plan(2, stack, cc=cc, sms=sms, sequences=sequences)
+                assert planned.rows["projection.fp8.in"].key == key, (cc, stack, sequences)
+                assert bool(planned.rows["projection.fp8.in"].fallback) == (sequences == 33), (cc, stack, sequences)
+            line = next(line for line in _stack_plan(2, stack, cc=cc, sms=sms)[0].table().splitlines() if line.split()[0] == "projection.fp8.in")
+            assert "cudnn.Fp8ProjectionDecode" in line and "fallback" not in line, line
+            with pytest.raises(
+                NotImplementedError,
+                match=r"^cudnn.Fp8ProjectionDecode serves rows 1-32, weights 16384 x 5120 and 14336 x 5120; this run has 33 sequences x 1 tokens per sequence$",
+            ):
+                _stack_plan(2, stack, cc=cc, sms=sms, sequences=33, overrides={"projection.fp8.in": "fe.fp8_projection_decode"})
+        # with the block on its entry no block of the stack native is on a fallback row, and the step can be recorded
+        assert (
+            _stack_plan(2, cc=cc, sms=sms)[0].recordable() == ""
+            and "projection.fp8.in is on a fallback row" in _stack_plan(2, cc=cc, sms=sms, sequences=33)[0].recordable()
+        )
+    assert (
+        "projection.fp8.in is on a fallback row" in _stack_plan(2, cc=(10, 1), sms=148)[0].recordable()
+    ), "a class the row does not name: launched from Python"
     # on the class and at 1 row: the entry's row; selected back onto the copy with --provider: the fallback row with its reason, two exact launches fewer
     planned, model = _stack_plan(2)
     assert planned.rows["projection.fp8.in"].key == "fe.fp8_projection_decode" and not planned.rows["projection.fp8.in"].fallback
@@ -7105,12 +7125,16 @@ def test_the_gate_up_rows_on_other_classes_row_counts_and_widths():
         33,
         64,
     ), "--provider: the row of the run's rows"
-    # the other 10.x classes: the rows are the entry's; the in-projection, whose row serves compute capability 10.0 alone, is on its
-    # multiply over a copy there, and the plan counts it so
+    # the other 10.x classes: the rows are the entry's.  On compute capability 10.3 and 10.7, which the in-projection's row names too, the
+    # step is the one of 10.0; on a 10.x class it does not name (10.1 stands for one) the in-projection is on its multiply over a copy
+    # and the plan counts it so
     for cc, sms in (((10, 3), 152), ((10, 7), 212)):
         planned, model = _stack_plan(64, cc=cc, sms=sms)
-        assert planned.rows["mlp.gate_up"].key == "fe.swiglu_fp4_decode" and planned.rows["projection.fp8.in"].key == "cublas.bf16_dequantized", cc
-        assert census.table(planned).splitlines()[-1].startswith("  per step: 420 launches on 11 exact rows"), "the 484 less the 64 in-projections"
+        assert planned.rows["mlp.gate_up"].key == "fe.swiglu_fp4_decode" and planned.rows["projection.fp8.in"].key == "fe.fp8_projection_decode", cc
+        assert census.table(planned).splitlines()[-1].startswith("  per step: 484 launches on 12 exact rows"), "the step of compute capability 10.0"
+    planned, model = _stack_plan(64, cc=(10, 1), sms=148)
+    assert planned.rows["mlp.gate_up"].key == "fe.swiglu_fp4_decode" and planned.rows["projection.fp8.in"].key == "cublas.bf16_dequantized"
+    assert census.table(planned).splitlines()[-1].startswith("  per step: 420 launches on 11 exact rows"), "the 484 less the 64 in-projections"
     # compute capability 12.x: the multiply over a copy, with its reason; --provider cannot put the entry there
     planned, model = _stack_plan(2, cc=(12, 0), sms=170)
     assert planned.rows["mlp.gate_up"].key == fallback
