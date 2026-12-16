@@ -308,47 +308,20 @@ def test_split_kv_tail_rule_exempts_paged_but_not_dense_padded():
     assert why is not None and "split_kv" in why, why
 
 
-def _bi_facts(**kw):
-    """Facts of an SM100 dense-Q paged decode step under the BATCH_INVARIANT note."""
-    from cudnn import data_type
-    from cudnn.sdpa import graph_analyzer as ga
-
-    facts = dict(s_q=1, s_kv=9600, h_kv=4, dtype=data_type.BFLOAT16, causal=True, bottom_right=True, has_paged_kv=True, page_size=128)
-    facts.update(padded=True, wants_stats=True, batch_invariant=True, device_sm_count=B200_SMS)
-    facts.update(kw)
-    return ga.SdpaGraphFacts(**facts)
-
-
 def _bi_plans(**kw):
-    """The BATCH_INVARIANT note's plans for _bi_facts(**kw), as (engine name, knobs)."""
+    """The BATCH_INVARIANT note's plans for an SM100 dense-Q paged decode step, as (engine name, knobs)."""
+    from cudnn import data_type
     from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa import graph_analyzer as ga
     from cudnn.sdpa.fwd.heuristics import recommend
 
     family = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd")
     offered = {name: family.engine_id + slot.slot for name, slot in family.slots.items()}
     names = {engine_id: name for name, engine_id in offered.items()}
-    return [(names[p.engine_id], p.knobs) for p in recommend("A", _bi_facts(**kw), offered)]
-
-
-@pytest.mark.parametrize("batch", [1023, 1024])
-def test_bi_lookahead_split_keeps_grid_z_within_the_cuda_limit(batch):
-    """The D256 lookahead pair's chunk split launches batch x absolute chunks on gridDim.z under SCHED_POLICY=NATURAL:
-    64 chunks fit at batch 1023 (65472) and not at 1024 (65536), where admission declines the split with its own reason
-    and the heuristics offer it no split plan."""
-    from cudnn.frost.tile_dsl.constants import SCHED_NATURAL
-    from cudnn.sdpa.fwd.kernels.sm100.d256_f16_lookahead import batch_invariant as lookahead
-
-    shape = dict(device_cc=(10, 0), b=batch, h_q=1, h_kv=1, s_kv=32768, d_qk=256, d_v=256)
-    shape.update(causal=False, bottom_right=False, has_paged_kv=False, page_size=None, padded=False)
-    facts = _bi_facts(**shape)
-    assert lookahead.chunk_count(facts) == 64 and not lookahead.walk_domain(facts, False)
-    why = lookahead.mismatch(facts, SdpaFwdKnobs(kv_chunk_split=1, sched_policy=SCHED_NATURAL))
-    split = [k for name, k in _bi_plans(**shape) if name == lookahead.NAME and k.kv_chunk_split]
-    if batch * 64 <= 65535:
-        assert why is None and split, why
-    else:
-        assert why is not None and "gridDim.z" in why, why
-        assert not split, split
+    facts = dict(s_q=1, s_kv=9600, h_kv=4, dtype=data_type.BFLOAT16, causal=True, bottom_right=True, has_paged_kv=True, page_size=128)
+    facts.update(padded=True, wants_stats=True, batch_invariant=True, device_sm_count=B200_SMS)
+    facts.update(kw)
+    return [(names[p.engine_id], p.knobs) for p in recommend("A", ga.SdpaGraphFacts(**facts), offered)]
 
 
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])

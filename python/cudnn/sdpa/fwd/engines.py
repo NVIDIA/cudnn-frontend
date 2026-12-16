@@ -1666,6 +1666,9 @@ def launch_grid_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts",
     GQA launches fewer head rows; ``h_q`` bounds them from above because the
     packing factor is per kernel flavor.
     """
+    if capabilities.implementation == _sm100_bi_lookahead_owner.NAME:
+        # Its walk launches fewer CTA pairs per row than split_kv partials.
+        return _sm100_bi_lookahead_owner.launch_grid_mismatch(facts, knobs)
     batch, heads = facts.b * (knobs.split_kv or 1), facts.h_q
     if max(batch, heads) <= _GRID_YZ_MAX:
         return None
