@@ -3256,8 +3256,9 @@ GEMV = "std::enable_if<!(false), void>::type internal::gemvx::kernel<int, int, d
 def test_a_drafter_on_chains_alone_owns_what_cublas_launches_for_a_reference_multiply(cc):
     """The route a run with draft tokens takes on a GPU class that no entry row of the drafter's table claims -- compute
     capability 12.x --, on a checked stack.  The drafter's table names no kernel for its blocks there: every block of a
-    pass but the lookup is its reference chain, the kernel check holds the five lookups one by one, and everything else
-    a pass launches belongs to the families its chains declare, ``pytorch`` and ``cublas``.
+    pass but the lookup is its reference chain or -- SiLU x up and the token choice over the listed rows -- PyTorch's
+    own launches, the kernel check holds the five lookups one by one, and everything else a pass launches belongs to
+    the families those rows declare, ``pytorch`` and ``cublas``.
 
     Which kernel a reference multiply launches is cuBLAS's choice by shape, row count and GPU.  Behind a verify step
     the body of the first pass multiplies at that step's six rows, and on compute capability 12.1 cuBLAS launched
@@ -3277,7 +3278,11 @@ def test_a_drafter_on_chains_alone_owns_what_cublas_launches_for_a_reference_mul
     assert one.provider_parts() == first.provider_parts() == [], "no entry row of the drafter's table claims this class"
     assert [row.key for row in one.rows.values()] == [row.key for row in first.rows.values()], "one row for a block at both row counts"
     chains = tuple(dict.fromkeys(block for block, _ in drafter.wiring() if block != "draft.embedding"))
-    assert len(chains) == 12 and all(one.rows[block].fallback for block in chains) and not one.rows["draft.embedding"].fallback
+    # ten of the twelve are reference chains; the other two are PyTorch's own launches and name no fallback.  The kernel
+    # check holds all twelve by family, so the rows between two lookups are these twelve, and they are called chains below
+    own = [block for block in chains if not one.rows[block].fallback]
+    assert len(chains) == 12 and own == ["draft.silu_mul", "draft.token_choice"] and not one.rows["draft.embedding"].fallback
+    assert {kernel.relation for site in census.expected(one, drafter) for kernel in site.kernels if site.block in own} == {"fallback"}
     passes = census.passes(one, drafter, 5, first=first)
     assert len(passes) == 90 and not any(site.at_rows or site.facts for site in passes), "no entry states a launch for a call of these passes"
     exact = [(site.block, site.layer) for site in passes for kernel in site.kernels if kernel.relation == "exact"]

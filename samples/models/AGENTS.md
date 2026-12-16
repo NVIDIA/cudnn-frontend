@@ -547,6 +547,8 @@ preparation, the per-row 8-bit quantise, the final norm, the head's 4-bit quanti
   class its table has no kernel row for, on constructed records. A device of another class remains the only proof of
   what a library launches there. Detector:
   `test_a_drafter_on_chains_alone_owns_what_cublas_launches_for_a_reference_multiply` (`test_model_samples_verify.py`).
+  Chains there are the rows that name no kernel: ten reference chains, and SiLU x up and the token choice over the
+  listed rows, which are PyTorch's own launches; the check holds all twelve by family.
 
 ## What moving the drafter's attention core, head and token choice onto kernels taught
 
