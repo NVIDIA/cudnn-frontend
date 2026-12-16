@@ -704,6 +704,19 @@ class GdnVerifyFusedBlock(EntryBlock):
         reserve = getattr(self.model, "first_launch_reserve", {})
         return int(reserve.get(f"cc{self.facts.cc[0]}.x", 0))
 
+    def recording_only(self, rows: int, site: str = "") -> tuple:
+        """What a recording of a verify step holds for this entry beside its one launch per call: the initialisation of its
+        reader tickets, as for the decode entry (``GdnDecodeFusedBlock.recording_only``).  The entry sizes them by its
+        requests -- the sequences of the step, not its rows -- so a recording holds one fill of ``sequences *
+        TICKET_STRIDE`` int32, issued where the entry instance binds the tickets for its first launch of the recording
+        and shared by the calls of the step.  An entry without ``reader_tickets`` keeps none and states nothing."""
+        entry = self._build(self.options.get("device", "cuda"))
+        tickets = getattr(entry, "reader_tickets", None)
+        if tickets is None:
+            return ()
+        size = self._step_of(rows)[0] * entry.geometry.TICKET_STRIDE
+        return (RecordingOnly(f"the fill of the reader tickets of {self.entry}", TICKET_FILL, (self.entry, id(tickets), size), launches=1),)
+
     def _build(self, device, site: str = ""):  # one form per row: the call site is not read
         import torch
 

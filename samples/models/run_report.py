@@ -88,15 +88,33 @@ def _launch_line(session, args) -> str:
     return f"launched from Python: {session.python_reason}"
 
 
-def _draft_launch_line(session, stack: str) -> str:
-    """The one line a run with draft tokens prints behind its load: its steps are launched from Python, and why -- the
-    stack is one for functional validation, or the session's own reason (a step of speculative decoding is not recorded)."""
+def _draft_launch_line(session, stack: str, no_capture: bool = False) -> str:
+    """The one line a run with draft tokens prints behind its load.  Where the session recorded its verify step: what
+    that sequence holds, what the recorded step of its prompt holds -- or why the prompt's steps are launched from
+    Python --, and what of every step is launched from Python all the same, with its count of block calls: the
+    drafter's passes.  Else that its steps are launched from Python, and why: the stack is one for functional
+    validation, the flag, or the session's own reason."""
+    if session.recorded is not None:
+        drafter, passes = session.drafter, session.draft_tokens
+        prompt = (
+            session.recorded_prompt.text()
+            if session.recorded_prompt is not None
+            else f"the prompt's decode steps are launched from Python: {session.prompt_reason}"
+        )
+        calls = drafter.calls_per_pass()
+        return (
+            f"{session.recorded.text()}; {prompt}; launched from Python: the drafter's passes -- {passes} of {calls} block calls each in front "
+            f"of every verify step ({passes * calls} block calls a step) and one of {drafter.body_calls()} in front of every prompt token but the first "
+            "(--no-capture launches every block of every step from Python)"
+        )
     if stack in VALIDATION_STACKS:
         return (
             f"launched from Python: {stack} is a functional-validation stack, taken by --stack alone -- what the checks compare against, "
             f"no step recorded, no speed stated; the sample's stack is {SAMPLE_STACK}"
         )
-    return f"launched from Python: {session.recordable()}"
+    if no_capture:
+        return "launched from Python: --no-capture"
+    return f"launched from Python: {session.python_reason or session.recordable()}"
 
 
 def _verdict(stack: str, passed: bool, judged: int, unobserved: str = "") -> str:

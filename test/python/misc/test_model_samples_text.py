@@ -2157,7 +2157,10 @@ def test_the_flags_of_a_run_with_draft_tokens_say_what_they_apply_to(tmp_path, m
 
 #: a client's object that drafts three tokens a step: another count than the 5 of ``_draft``
 THREE = '{"method": "mtp", "num_speculative_tokens": 3, "use_local_argmax_reduction": true}'
-NOT_TIMED = "not with draft tokens; the performance mode times the recorded step of a plain run, and a step with draft tokens is not recorded"
+NOT_TIMED = (
+    "not with draft tokens; the performance mode times the recorded step of a plain run, and of a step with draft tokens the drafter's passes "
+    "are launched from Python"
+)
 NEEDS_DRAFT_TOKENS = "--draft-vocab needs --draft-tokens N or --speculative-config JSON: a plain run has no drafter"
 FROM_ONE = "--draft-tokens takes a whole number from 1: the number of tokens a step drafts"
 
@@ -2204,11 +2207,6 @@ def test_the_flags_say_which_kind_of_run_it_is(monkeypatch, capsys):
             ["--speculative-config", THREE, "--dump-census", "census.json"],
             "--dump-census: not with draft tokens; a plain run writes the launch records of a decode step",
         ),
-        (["--draft-tokens", "5", "--no-capture"], "--no-capture: not with draft tokens; every step of such a run is launched from Python, and the run says so"),
-        (
-            ["--speculative-config", THREE, "--no-capture"],
-            "--no-capture: not with draft tokens; every step of such a run is launched from Python, and the run says so",
-        ),
         (["--draft-tokens", "5", "--perf"], f"--perf: {NOT_TIMED}"),
         (["--speculative-config", THREE, "--perf"], f"--perf: {NOT_TIMED}"),
         (["--draft-tokens", "5", "--perf-steps", "8"], f"--perf-steps: {NOT_TIMED}"),  # without --perf: the sentence of this kind of run
@@ -2223,8 +2221,6 @@ def test_the_flags_say_which_kind_of_run_it_is(monkeypatch, capsys):
         "draft-vocab-and-model-alone",
         "dump-census",
         "dump-census-beside-an-object",
-        "no-capture",
-        "no-capture-beside-an-object",
         "perf",
         "perf-beside-an-object",
         "perf-steps-without-perf",
@@ -2236,9 +2232,9 @@ def test_the_flags_say_which_kind_of_run_it_is(monkeypatch, capsys):
     ],
 )
 def test_a_flag_of_one_kind_of_run_beside_the_other_is_a_usage_error_by_its_sentence(arguments, sentence, monkeypatch, capsys):
-    """What the two kinds of run refuse of each other: a draft vocabulary without draft tokens; the launch records, a
-    run that is not recorded and the performance mode -- ``--perf`` and every flag of it, named as they were given -- with
-    draft tokens; and a count of draft tokens below 1.  Each is the usage error, exit code 2, under the program's name,
+    """What the two kinds of run refuse of each other: a draft vocabulary without draft tokens; the launch records and
+    the performance mode -- ``--perf`` and every flag of it, named as they were given -- with draft tokens; and a count
+    of draft tokens below 1.  Each is the usage error, exit code 2, under the program's name,
     before anything is imported: the sentence is the last thing standard error holds, behind the usage block."""
     sample = _sample_script(monkeypatch)
     monkeypatch.setattr(sys, "argv", ["run.py"])  # the program's name in a usage error is its file's
@@ -2250,7 +2246,6 @@ def test_a_flag_of_one_kind_of_run_beside_the_other_is_a_usage_error_by_its_sent
 
 
 CENSUS_NOT_HERE = "--dump-census: not with draft tokens; a plain run writes the launch records of a decode step"
-NOT_RECORDED = "--no-capture: not with draft tokens; every step of such a run is launched from Python, and the run says so"
 NO_KERNEL = "--check-kernels is for a provider stack; --stack reference checks no kernel"
 SEEDED_LIST = "--draft-vocab needs --model: the seeded run draws its draft vocabulary from the seed"
 
@@ -2258,12 +2253,12 @@ SEEDED_LIST = "--draft-vocab needs --model: the seeded run draws its draft vocab
 @pytest.mark.parametrize(
     "arguments, sentence",
     [
-        # a run with draft tokens: its count, the performance mode, a step that is not recorded, the launch records, the kernel check
+        # a run with draft tokens: its count, the performance mode (also beside --no-capture), the launch records, the kernel check
         # on the reference stack (a row of the drafter in --provider is no refusal: the next one speaks), a draft vocabulary without a
         # checkpoint -- then what both kinds refuse
         (["--draft-tokens", "0", "--perf"], FROM_ONE),
         (["--draft-tokens", "5", "--perf", "--no-capture"], f"--perf: {NOT_TIMED}"),
-        (["--draft-tokens", "5", "--no-capture", "--dump-census", "census.json"], NOT_RECORDED),
+        (["--draft-tokens", "5", "--no-capture", "--dump-census", "census.json"], CENSUS_NOT_HERE),  # --no-capture is such a run's own flag
         (["--draft-tokens", "5", "--dump-census", "census.json", "--provider", "draft.head=torch_ref.linear"], CENSUS_NOT_HERE),
         (["--draft-tokens", "5", "--provider", "draft.head=torch_ref.linear", "--check-kernels", "--stack", "reference"], NO_KERNEL),
         (["--draft-tokens", "5", "--check-kernels", "--stack", "reference", "--draft-vocab", "ids.json"], NO_KERNEL),
@@ -2288,7 +2283,7 @@ SEEDED_LIST = "--draft-vocab needs --model: the seeded run draws its draft vocab
     ids=[
         "count-before-perf",
         "perf-before-no-capture",
-        "no-capture-before-dump-census",
+        "dump-census-beside-no-capture",
         "dump-census-before-a-drafter-row",
         "a-drafter-row-before-check-kernels",
         "check-kernels-before-draft-vocab",
@@ -2413,7 +2408,8 @@ def test_a_run_on_a_host_without_a_cuda_gpu_is_the_one_skip_line_of_its_kind(mon
     ):
         code = sample.main(arguments)
         assert (code, *capsys.readouterr()) == (0, "", f"{tag} SKIP needs a CUDA GPU\n"), arguments
-    _is_the_usage_error(sample, monkeypatch, capsys, ["--draft-tokens", "5", "--no-capture"], NOT_RECORDED)
+    # --no-capture with draft tokens is a run, the one whose every step is launched from Python: here it skips as the others do
+    assert (sample.main(["--draft-tokens", "5", "--no-capture"]), *capsys.readouterr()) == (0, "", "[02] SKIP needs a CUDA GPU\n")
 
 
 def _step_counts_of_a_run(monkeypatch, sample):
@@ -2499,7 +2495,8 @@ def test_each_kind_of_run_records_traces_and_checks_the_steps_of_its_own_counts(
 def test_a_plain_run_asks_for_a_recorded_step_on_its_own_stack_unless_the_flag_says_no(monkeypatch, capsys):
     """A plain run asks its sessions to record their step (``Session(capture=True)``) on the sample's own stack, by name
     or by default, and nowhere else: ``--no-capture`` and every functional-validation stack ask for none.  A run with
-    draft tokens records no step, and its sessions are not asked."""
+    draft tokens asks the same of its session with the drafter -- whose verify step and prompt's decode step are then
+    recorded -- and never of the plain session that makes its token stream."""
     sample = _sample_on_the_cpu(monkeypatch, loads=False)
     model_samples = importlib.import_module("model_samples")
 
@@ -2522,17 +2519,26 @@ def test_a_plain_run_asks_for_a_recorded_step_on_its_own_stack_unless_the_flag_s
         with pytest.raises(Built) as built:
             sample.main(arguments)
         assert built.value.args[0]["capture"] is asked, arguments
-    for arguments in (_draft(), _draft(["--stack", "reference"])):
+    built_with = []
+
+    def sessions(model, text, **options):
+        built_with.append(options)
+        if len(built_with) == 2:  # the plain session, then the session with the drafter: the run ends there
+            raise Built(options)
+
+    monkeypatch.setattr(model_samples, "Session", sessions)
+    for arguments, asked in ((_draft(), True), (_draft(["--no-capture"]), False), (_draft(["--stack", "reference"]), False)):
+        built_with.clear()
         with pytest.raises(Built) as built:
             sample.main(arguments)
-        assert "capture" not in built.value.args[0], arguments
+        assert "capture" not in built_with[0] and built.value.args[0]["capture"] is asked and "drafter" in built.value.args[0], arguments
     capsys.readouterr()
 
 
 def test_the_lines_behind_the_load_and_of_the_first_launches_are_those_of_the_kind_of_run(monkeypatch, capsys):
     """Two places where the kinds of run print different sentences, on the seeded tiny model on the CPU.  Behind the load a
     run says once why its steps are launched from Python: on the reference stack a plain run names the reference blocks
-    in that line, a run with draft tokens does not -- nothing of it is recorded on any stack.  At the end a run prints
+    in that line, a run with draft tokens does not (its verify step is recorded on the stack ``native`` alone).  At the end a run prints
     what the first launch of a block took outside PyTorch's pool, where a block measured it: a plain run for the blocks
     of its plan; a run with draft tokens for its three plans of the model, each line naming the kind of step."""
     from model_samples import providers
@@ -2666,7 +2672,9 @@ def test_one_help_text_holds_both_kinds_of_run_and_names_no_other_program(monkey
         "--speculative-config JSON",
         "--draft-vocab FILE",
         "read only beside one of the two flags above",
-        "With draft tokens (--draft-tokens N, or --speculative-config JSON for a client's object): one request, and every step is launched from Python.",
+        "With draft tokens (--draft-tokens N, or --speculative-config JSON for a client's object): one request; its verify step is recorded and "
+        "replayed, the drafter's passes are launched from Python.",
+        "with draft tokens the verify step and the prompt's decode step too",
         "python samples/models/run.py --model DIR --draft-tokens 5 --draft-vocab FILE --prompt TEXT",
         "Only compute capability 10.0 has run with draft tokens: the figures of the other classes are the plan's, and no run was made there.",
         "a run with draft tokens: --draft-tokens or --speculative-config makes the run one; no other flag does",
@@ -2674,7 +2682,7 @@ def test_one_help_text_holds_both_kinds_of_run_and_names_no_other_program(monkey
         "samples/models/qwen_dense/README.md",
     ):
         assert part in shown, part
-    assert shown.count("; not with draft tokens") == 3, "--no-capture, --dump-census and --perf"
+    assert shown.count("; not with draft tokens") == 2, "--dump-census and --perf"
     assert sorted(set(re.findall(r"[\w/.-]+\.py\b", out))) == [
         "run.py",
         "samples/models/run.py",

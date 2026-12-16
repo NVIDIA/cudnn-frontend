@@ -256,7 +256,7 @@ import torch
 from . import census
 from .blocks import GIB, call_site, scoped
 from .loop import PROMPT_PASS, REFERENCE, Session, parts_text
-from .sampling import margin
+from .sampling import accepted, margin
 from .weights import OnDemand
 
 LOGITS_FACTOR = 2.0
@@ -1997,6 +1997,95 @@ def forced_drafts(following: Sequence[int], length: int, k: int, vocab: int, var
         wrong = (int(following[length]) + 1) % vocab  # another token than the one the plain run produced there
         drafts += [wrong, *((wrong + 1 + variant + index) % vocab for index in range(k - length - 1))]
     return drafts
+
+
+def recorded_speculative(session: Session) -> Tuple[bool, List[str]]:
+    """The lines of a request whose verify steps were replays of the recorded verify step (``Session.mixed``), for what no
+    recomputation from Python sees -- ``(held, lines)``, read behind the request and before the session is reset:
+
+    * **recorded step** -- the pair the host read of every step, which the sequence's own two copies wrote, against the
+      record of the same step: the window as it was fed -- copied in front of the replay -- and the ids the replay
+      chose.  (That record is what the comparisons with steps launched from Python hold, logits included.)
+    * under it the step's own last launches, read behind the request (``Session.read_tail``): the window's token 0, the
+      kept-count row, the kept rows, the position rows -- each against arithmetic from host integers.  Behind a last
+      step launched from Python those buffers hold what the last replay left: the line is then REPORTED;
+    * what the one writer outside a recording wrote (``Session.handed``): in front of the first step of the request
+      and of its prompt, and nothing behind -- a writer that wrote in front of every replay would repair a wrong tail;
+    * and the window's token 0 at EVERY step, which the tail reads behind the last one alone: by the pairs the host
+      read, token 0 of a window is the greedy id of the row the step in front kept by the greedy rule (of the prompt's
+      last step, for the first window, where the prompt's record holds it).  Integers of reads the run made already:
+      gated on every model, also where the family declares no logits band."""
+    record, pairs = session.record, session.pairs_read
+    held = min(record.count, record.inputs.shape[0], len(pairs))
+    windows, chosen = record.inputs[:held].tolist(), record.outputs[:held].tolist()
+
+    def rows(pair, which):
+        return [token for sequence in pair for token in sequence[which]]
+
+    wrong = [step for step in range(held) if rows(pairs[step], 0) != windows[step] or rows(pairs[step], 1) != chosen[step]]
+    pair_ok = len(pairs) == record.count and not wrong
+    steps = "every step" if held == record.count else f"the first {held} steps"
+    first = f" (first at step {wrong[0]})" if wrong else ("" if pair_ok else f" (the session read {len(pairs)} pairs)")
+    lines = [
+        f"  recorded step     the {record.count} verify steps were replays of the recorded verify step, behind passes of the drafter launched from "
+        f"Python: the pair the host read of {steps} is the window the step was fed and the ids it chose    {_verdict(pair_ok)}{first}"
+    ]
+    parts = session.tail_parts
+    if session.tail is None or parts is None:
+        tail_ok, text = False, "the step's own last launches were not read behind the request (Session.read_tail)"
+    else:
+        tail_ok, off = all(parts.values()), [name for name, ok in parts.items() if not ok]
+        text = f"behind the request the window's token 0, the kept-count row, the kept rows and the position rows stood at position {session.tail[2]}"
+        if off:
+            text = f"behind the request, at position {session.tail[2]}, these did NOT hold what the request left: {', '.join(off)}"
+        elif session.tail[0] is None:  # nothing of the verify step was judged: its buffers hold what the last replay left
+            text = (
+                f"the last step of the request was launched from Python: the window's token 0, the kept-count row, the kept rows and the position "
+                f"rows hold what the last replay left and are not judged behind it (position {session.tail[2]})"
+            )
+    reported = session.tail is not None and parts is not None and tail_ok and session.tail[0] is None
+    lines.append(f"                    {text}    {'REPORTED' if reported else _verdict(tail_ok)}")
+    late = [f"{what} in front of {kind} step {step}" for kind, step, what in session.handed if step > 0]
+    wrote = ", ".join(f"{what} ({kind} step {step})" for kind, step, what in session.handed) or "nothing"
+    text = f"in front of the replays the session wrote {wrote}" + (
+        f"; behind the first step: {', '.join(late)}" if late else ", and nothing behind the first step"
+    )
+    lines.append(f"                    {text}    {_verdict(not late)}")
+    # the window's token 0 of every step, by the pairs the host read: the greedy id of the row the step in front kept
+    fed = session.prompt_record
+    prompted = fed is not None and 0 < fed.count <= fed.outputs.shape[0]  # the prompt's record holds the prompt's last step
+    front = fed.outputs[fed.count - 1].tolist() if prompted else None  # the ids that step chose
+    strays = []
+    for step, pair in enumerate(pairs):
+        if step:
+            before = pairs[step - 1]
+            count = accepted([sequence[0] for sequence in before], [sequence[1] for sequence in before])
+            front = [sequence[1][count] for sequence in before]
+        if front is not None and [sequence[0][0] for sequence in pair] != front:
+            strays.append(step)
+    whole = len(pairs) == record.count  # the pairs are those of consecutive steps
+    if whole:
+        windows = "every window" if prompted else "every window behind the first"
+        text = f"by the pairs the host read, token 0 of {windows} is the greedy id of the row the step in front kept" + (
+            " (of the prompt's last step, for the first window)" if prompted else ""
+        )
+    else:
+        text = f"token 0 of the windows is not judged: the session read {len(pairs)} pairs of {record.count} verify steps"
+    token_ok = whole and not strays
+    lines.append(f"                    {text}    {_verdict(token_ok)}{f' (first at step {strays[0]})' if whole and strays else ''}")
+    return pair_ok and tail_ok and not late and token_ok, lines
+
+
+def kept_schedule(k: int, steps: int, seed: int = 0) -> List[int]:
+    """How many drafted tokens each of ``steps`` verify steps is drafted to keep (:func:`forced_drafts`), at ``k`` draft
+    tokens a step, for a test that holds a recorded verify step to the step launched from Python: ``0 0 k k 0 k`` --
+    none behind none, all behind all, none behind all and all behind none --, then every count ``0 .. k``, then counts
+    drawn from ``seed``.  A schedule that cycles through the counts, as the forced run of the program does, holds one
+    of those four orders at most."""
+    head = [0, 0, k, k, 0, k, *range(k + 1)]
+    more = max(steps - len(head), 0)
+    drawn = torch.randint(0, k + 1, (more,), generator=torch.Generator().manual_seed(seed)).tolist()
+    return (head + drawn)[:steps]
 
 
 def speculative_checks(session: Session, decode: Session, scheduled: Optional[Sequence[int]] = None) -> Checks:

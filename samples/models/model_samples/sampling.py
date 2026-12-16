@@ -59,3 +59,22 @@ def accepted(windows: Sequence, greedy: Sequence) -> int:
             kept += 1
         counts.append(kept)
     return min(counts)
+
+
+def kept_constants(tokens: int, device) -> tuple:
+    """What :func:`kept_on_device` reads beside a step's ids, for steps of ``tokens`` tokens per sequence: ``(index, limit)``
+    -- ``[tokens - 1]`` int64, the count a sequence keeps where its drafted token ``t + 1`` is the first that differs, and
+    the 0-dim int64 ``tokens - 1``, the count where none does.  Made once with a state, outside every recording: a
+    recorded step then forms its count from tensors alone."""
+    return torch.arange(tokens - 1, dtype=torch.int64, device=device), torch.full((), tokens - 1, dtype=torch.int64, device=device)
+
+
+def kept_on_device(window: torch.Tensor, greedy: torch.Tensor, sequences: int, constants: tuple) -> torch.Tensor:
+    """The count :func:`accepted` returns from a host read, formed on the device without one -> a 0-dim int64 tensor.
+    ``window`` and ``greedy`` are the rows of one verify step, ``[sequences x tokens]`` int32 each, sequence by sequence;
+    ``constants`` is :func:`kept_constants` of the step's tokens.  The same rule: a sequence keeps its leading drafted
+    tokens with ``window[t + 1] == greedy[t]``, the step the smallest count of its sequences.  Four launches, no host
+    integer: what a recorded verify step moves its own position rows by."""
+    index, limit = constants
+    match = window.view(sequences, -1)[:, 1:] == greedy.view(sequences, -1)[:, :-1]
+    return torch.where(match, limit, index).amin(dim=1).amin()

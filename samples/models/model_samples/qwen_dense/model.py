@@ -713,7 +713,12 @@ class QwenDense:
         and by 22 MiB at 4 and at 8 sequences of the published model, and by 2 MiB at 1, 4 and 8 sequences of the
         two-layer model with its reduced vocabulary -- this arithmetic at each of the six.  Its reach ends there: at
         more sequences the activations of a step pass 1 MiB as well and are not counted, and a run prints what its
-        recordings took beside what its plan counted."""
+        recordings took beside what its plan counted.
+
+        A session with a drafter records two steps and counts each by this arithmetic: its verify step at the rows of
+        that step, ``sequences`` x tokens, and its prompt's decode step at its sequences.  At one sequence and six
+        tokens that is 22 MiB + 2 MiB for the published model and 2 MiB + 2 MiB for the two-layer model, and what the
+        two recordings of such a run took on compute capability 10.0; a run prints what each took beside the count."""
         mib = 1 << 20
         logits = 2 * self.geometry.vocab * sequences
         large = 0 if logits < mib else max(20 * mib, -(-logits // (2 * mib)) * 2 * mib)
