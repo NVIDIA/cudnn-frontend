@@ -6706,7 +6706,8 @@ the programmatic-stream-serialization attribute is not covered here.  The graph-
 place) is in `test_gate_quant_decode.py`.  The input and output hashes of the two records are equal between the cc 10.3 and the cc 10.7
 set: an observation on these two runtimes, not a contract across architectures.
 
-GPU coverage: cc 10.3 and cc 10.7 (replay, batch invariance and goldens); cc 10.0 has not been run on a device (unverified); cc 9.0 and
+GPU coverage: cc 10.3 and cc 10.7 (replay, batch invariance and goldens); cc 10.0 has no golden set (unverified; its first device
+runs are in the row-ceiling record at the end of this section); cc 9.0 and
 cc 12.x are declined by type.  Every run below is an in-process pytest run (`CUDNN_TEST_NO_ISOLATION=1`), one fresh process per command
 with empty CuTe DSL and driver compile caches, from `test/python` of a clean tree at the commit that carries the goldens.
 
@@ -6770,6 +6771,29 @@ commit with the three commands above, in the runtimes above:
 - Cold compile on an x86 host at that commit (a cc 8.0 device: every device case skips), CuTe DSL 4.8.0 and 4.8.1: 65 passed with CUDA
   13.4, 64 passed and the `sm_107a` rendering case skipped with CUDA 12.9, under either version; the three rendering cases and the
   launch-argument case are among them.
+
+Row-ceiling change, run record (2026-12-16 UTC).  A later commit raises the served row ceiling from 160 to 8192 (the rows of one prompt
+of 8192 tokens, a row per token).  It changes the host limit, the length of the entry's per-row-count launch table and the height of the
+entry-owned output buffer; the kernel source and its pinned renderings are unchanged, and both golden sets are unchanged (their cases
+are calls of 3 and 19 rows).  The suite gains `test_row_ceiling_replays_and_holds_its_rows` (2 cases; 37 in all): ONE call of 8192 and
+of 8191 rows, three executions under side-stream contention, then the first row, the last row and the rows on both sides of every
+1024-row boundary alone and each run of 160 rows as a call of its own against the same rows inside the one call.
+`test_gate_quant_decode.py` gains its row-ceiling cells (183 cases in all): the 8192-row and the 8191-row call against the reference,
+slab by slab of 1024 rows, and against the same operands 160 rows per call, and the largest served slab (8192 rows of the widest row)
+against 160 rows per call.  Every run below is one in-process pytest session from `test/python` of a clean tree at that commit on one
+visible device, the goldens strict and the test memory gate armed (`CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens"
+CUDNN_TEST_SHARED_GPU=1`), with cuDNN 92700 and nvidia-cutlass-dsl 4.8.0; these are correctness runs, and no timing was taken.
+- cc 10.7 (a VR200-class part, 212 SMs; aarch64 host, Python 3.12, torch 2.14.0+cu130) and cc 10.0 (a GB200, 152 SMs; the same
+  software), `pytest attention_gate/frost -m L0 -q -ra` on each: the suite 35 passed and its two golden cases not compared;
+  `test_gate_quant_decode.py` 182 passed, 1 skipped (the two-device case).
+- cc 10.3 (a GB300, 152 SMs; the same software), both modules whole: the suite 35 passed and its two golden cases not
+  compared; `test_gate_quant_decode.py` 182 passed, 1 skipped (the two-device case).
+- cc 10.0 (148 SMs; x86 host, Python 3.10, torch 2.13.0+cu130): the suite 35 passed and its two golden cases not compared (no set was
+  ever recorded on cc 10.0); the four row-ceiling cells of `test_gate_quant_decode.py` -> 4 passed.
+A golden case "not compared" stops at "no golden for ..." under the strict variable: no set of this suite is committed for the runtime
+key of that part -- a coverage gap, not a pass and not a byte difference.  The two committed sets are of an earlier runtime of their
+parts (cuDNN 92400), so no golden was compared in this record: the calls above 160 rows are held to the reference, to their own replays
+and to the row alone.  cc 10.0 stays unverified on the status page.
 
 ### Attention gate + row quantize decode step: replay, batch invariance, locality and goldens
 
@@ -7115,8 +7139,9 @@ without a residual), recorded later on the same runtime into the same directory 
 
 GPU coverage: cc 10.0 (replay, batch invariance and goldens) for the eight forms of this suite, the two row forms among them.  Every
 record below but the last predates the row form, and its counts are those of the tree it was taken on (61 cases in this suite); the
-last record is the row form's and holds the counts of its tree (80 cases; the six row-ceiling cases are later).  cc 10.3 and cc 10.7 have not been run on a device for
-any form: the entry admits compute capability 10.x and the status page reads "SM103: Unverified" and, for SM107, "Unverified"; a run
+last record is the row form's and holds the counts of its tree (80 cases; the six row-ceiling cases are later).  cc 10.3 and cc 10.7 have no golden set for
+any form (their first device runs are in the row-ceiling record at the end of this section):
+the entry admits compute capability 10.x and the status page reads "SM103: Unverified" and, for SM107, "Unverified"; a run
 there skips the eight golden cases (no set for its runtime) -- a coverage gap, not a pass.  cc 9.0 and cc 12.x are declined by type.
 Every run below
 is one pytest run per command on one visible device, from `test/python`; `<suite>` =
@@ -7226,6 +7251,28 @@ Not run for the row form: a cc 10.3 or cc 10.7 device (the rendering case compil
 release of a row form: `test_release_overlaps_a_dependent_without_changing_bytes` runs the static form.  On an x86 host with a cc 8.0
 device (every device case skips), `<module>` and `<suite>` at that tree: 141 passed, 208 skipped (140 and 208 in one run, the
 module's binding case in a run of its own).
+
+Row-ceiling change, run record (2026-12-16 UTC).  A later commit raises the served row ceiling from 1024 to 8192 (the rows of one prompt
+of 8192 tokens, a row per token).  It changes the host limit only: the kernel source and its pinned renderings are unchanged, and the
+eight golden files are unchanged (their cases are calls of 2, 3 and 130 rows).  `<suite>` gains
+`test_row_ceiling_replays_and_holds_its_rows` (6 cases; 86 in all): ONE call of 8192 and of 8191 rows of three forms, three executions
+under side-stream contention, then the first row, the last row and the rows on both sides of every 1024-row boundary alone and each run
+of 1024 rows as a call of its own against the same rows inside the one call.  `<module>` gains
+`test_matches_the_reference_at_the_row_ceiling` (21 cases, one per form; 316 in all): the 8192-row call held to the references slab by
+slab of 1024 rows and compared byte for byte with the entry called 1024 rows at a time, the 8191-row call compared with it on its rows.
+Every run below is one in-process pytest session from `test/python` of a clean tree at that commit on one visible device, the goldens
+strict and the test memory gate armed (`CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" CUDNN_TEST_SHARED_GPU=1`), with cuDNN 92700
+and nvidia-cutlass-dsl 4.8.0; these are correctness runs, and no timing was taken.
+- cc 10.0, the part and runtime of the committed set (148 SMs; x86 host, Python 3.10, torch 2.13.0+cu130): `<suite>` -> 86 passed, 0
+  skipped against the unchanged eight files; the 21 row-ceiling cases of `<module>` and its typed-decline case -> 22 passed.
+- cc 10.0 (a GB200, 152 SMs; aarch64 host, Python 3.12, torch 2.14.0+cu130) and cc 10.7 (a VR200-class part, 212 SMs; the same
+  software), `pytest norm/frost -m L0 -q -ra` on each: `<suite>` 78 passed and its eight golden cases not compared; `<module>` 315
+  passed, 1 skipped (the two-device case).
+- cc 10.3 (a GB300, 152 SMs; the same software), the same command, ended by its time window in the directory's other suite after both
+  modules of this step: `<suite>` 78 passed and its eight golden cases not compared; `<module>` 315 passed, 1 skipped (the two-device
+  case).
+A golden case "not compared" stops at "no golden for ..." under the strict variable: no set of this suite is committed for the runtime
+key of that part -- a coverage gap, not a pass and not a byte difference.  cc 10.3 and cc 10.7 stay unverified on the status page.
 
 ### Norm pair + quantize decode step: replay, batch invariance, locality and goldens
 
@@ -7388,7 +7435,8 @@ for every arm.  The prepared values follow the part's approximate division and r
 this runtime, not a claim across GPU architectures.  A new set is owed with a stated reason when the sum tree or the rounding chain
 changes.
 
-GPU coverage: cc 10.0 (replay, batch invariance and goldens).  cc 10.3 and cc 10.7 have not been run on a device: the entry admits
+GPU coverage: cc 10.0 (replay, batch invariance and goldens).  cc 10.3 and cc 10.7 have no golden set
+(their first device runs are in the row-ceiling record at the end of this section): the entry admits
 compute capability 10.x and the status page reads "SM103: Unverified" and, for SM107, "Unverified"; a run there skips the four golden
 cases (no set for its runtime) -- a coverage gap, not a pass.  cc 9.0 and cc 12.x are declined by type.  Every run below is one
 pytest run per command on one visible device, from `test/python`; `<suite>` =
@@ -7440,6 +7488,26 @@ forms x two page sizes x two position dtypes x two slot dtypes x three launch ar
 `sm_107a` with the CUDA 13.4 compiler and for `sm_100a` and `sm_103a` with the CUDA 12.9 compiler: 240 renderings, 48 distinct
 images per target and flavour.  The PTX text of the two flavours is identical apart from its `.version` line in 48 of 48 forms for
 `sm_100a` and in 48 of 48 for `sm_103a`.
+
+Token-ceiling change, run record (2026-12-16 UTC).  A later commit raises the served token ceiling from 1024 to 8192 (one prompt of 8192
+tokens).  It changes the host limit only: the kernel source and its pinned renderings are unchanged, and the four golden files are
+unchanged (their cases are calls of 9 tokens).  `<suite>` gains `test_token_ceiling_replays_and_holds_its_tokens` (2 cases; 41 in all):
+ONE call of 8192 and of 8191 tokens, three executions under side-stream contention, then the first token, the last token and the tokens
+on both sides of every 1024-token boundary alone and each run of 1024 tokens as a call of its own against the same tokens inside the one
+call.  `<module>` gains `test_matches_the_twin_at_the_token_ceiling` (4 cases; 166 in all): the positions of one sequence with a
+distinct slot per token, the whole call against the PyTorch twin and against the same operands 1024 tokens per call into one fresh
+cache.  Every run below is one in-process pytest session from `test/python` of a clean tree at that commit on one visible device, the
+goldens strict and the test memory gate armed (`CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" CUDNN_TEST_SHARED_GPU=1`), with
+cuDNN 92700 and nvidia-cutlass-dsl 4.8.0; these are correctness runs, and no timing was taken.
+- cc 10.0, the part and runtime of the committed set (148 SMs; x86 host, Python 3.10, torch 2.13.0+cu130): `<suite>` -> 41 passed, 0
+  skipped against the unchanged four files; the four token-ceiling cases of `<module>` and its typed-decline case -> 5 passed.
+- cc 10.0 (a GB200, 152 SMs; aarch64 host, Python 3.12, torch 2.14.0+cu130) and cc 10.7 (a VR200-class part, 212 SMs; the same
+  software), `pytest attention_prepare/frost -m L0 -q -ra` on each: `<suite>` 37 passed and its four golden cases not compared;
+  `<module>` 165 passed, 1 skipped (the two-device case).
+- cc 10.3 (a GB300, 152 SMs; the same software), both modules whole: `<suite>` 37 passed and its four golden cases not
+  compared; `<module>` 165 passed, 1 skipped (the two-device case).
+A golden case "not compared" stops at "no golden for ..." under the strict variable: no set of this suite is committed for the runtime
+key of that part -- a coverage gap, not a pass and not a byte difference.  cc 10.3 and cc 10.7 stay unverified on the status page.
 
 ### SwiGLU FP4 gate / up product for decode rows: replay and batch invariance at every row count, goldens per token tile
 
@@ -7589,7 +7657,8 @@ before it wrote the operand, `test_wait_holds_every_read_behind_a_predecessor_th
 arm.  The codes follow the part's approximate reciprocal: the hashes are a record of this runtime, not a claim across GPU
 architectures.  A new set is owed with a stated reason when the rounding chain or the scale layout changes.
 
-GPU coverage: cc 10.0 (replay, batch invariance and goldens).  cc 10.3 and cc 10.7 have not been run on a device: the entry admits
+GPU coverage: cc 10.0 (replay, batch invariance and goldens).  cc 10.3 and cc 10.7 have no golden set
+(their first device runs are in the row-ceiling record at the end of this section): the entry admits
 compute capability 10.x and the status page reads "SM103: Unverified" and, for SM107, "Unverified"; a run there skips the four golden
 cases (no set for its runtime) -- a coverage gap, not a pass.  cc 9.0 and cc 12.x are declined by type.  Every run below is one
 pytest run per command on one visible device, from `test/python`; `<suite>` = `row_quantize/frost/test_row_quantize_fp4_decode_determinism.py`,
@@ -7694,6 +7763,27 @@ bytes differing), and on a recycled block a pending write of the block's previou
 4.8.1 with CUDA 12.9 ran the functional command again -> 146 passed, 3 skipped (the two `sm_107a` cases, each with the entry's own
 decline; the two-device case); the other two compilers of the records above were not run again (the kernel is unchanged).  The host
 command above: 259 passed, 246 skipped.
+
+Row-ceiling change, run record (2026-12-16 UTC).  A later commit raises the served row ceiling from 1024 to 8192 (the rows of one prompt
+of 8192 tokens, a row per token).  It changes the host limit only: the kernel source and its pinned renderings are unchanged, and the
+four golden files are unchanged (their cases are calls of 1, 8, 130 and 854 rows).  `test_the_row_ceiling_call` of `<suite>` runs 8191
+and 8192 rows beside the 1024-row call (3 cases; 22 in all): eight executions under side-stream contention, the rows on both sides of
+every scheduling-wave edge alone, and each run of 1024 rows as a call of its own, against the same rows inside the one call.  The
+8192-row call crosses nine wave edges on a 148-SM part, eight on 152 SMs and six on 212 SMs.  `<module>` gains
+`test_matches_the_reference_at_the_row_ceiling` (2 cases; 146 in all): the call held to the reference slab by slab of 1024 rows and
+compared byte for byte with the same operands 1024 rows per call.  Every run below is one in-process pytest session from `test/python`
+of a clean tree at that commit on one visible device, the goldens strict and the test memory gate armed
+(`CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" CUDNN_TEST_SHARED_GPU=1`), with cuDNN 92700 and nvidia-cutlass-dsl 4.8.0; these
+are correctness runs, and no timing was taken.
+- cc 10.0, the part and runtime of the committed set (148 SMs; x86 host, Python 3.10, torch 2.13.0+cu130): `<suite>` -> 22 passed, 0
+  skipped against the unchanged four files; the two row-ceiling cases of `<module>` and its typed-decline case -> 3 passed.
+- cc 10.0 (a GB200, 152 SMs; aarch64 host, Python 3.12, torch 2.14.0+cu130) and cc 10.7 (a VR200-class part, 212 SMs; the same
+  software), `pytest row_quantize/frost -m L0 -q -ra` on each: `<suite>` 18 passed and its four golden cases not compared; `<module>`
+  145 passed, 1 skipped (the two-device case).
+- cc 10.3 (a GB300, 152 SMs; the same software), both modules whole: `<suite>` 18 passed and its four golden cases not
+  compared; `<module>` 145 passed, 1 skipped (the two-device case).
+A golden case "not compared" stops at "no golden for ..." under the strict variable: no set of this suite is committed for the runtime
+key of that part -- a coverage gap, not a pass and not a byte difference.  cc 10.3 and cc 10.7 stay unverified on the status page.
 
 ### FP8 row quantization decode step: replay, batch invariance, locality and goldens
 

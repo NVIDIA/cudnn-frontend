@@ -767,12 +767,16 @@ for replay, batch-invariance, and stress-test results.
 - Attention gate + quantize decode step (`AttentionGateQuantDecode`): no
   determinism switch and no numerics knob. The kernel has no reduction, so a
   row's bytes are a function of its own operand values and of the scale: a
-  row alone equals the same row inside a call of up to 160 rows, at any
+  row alone equals the same row inside a call of up to 8192 rows, at any
   position and among any neighbours. Both knobs (`THREADS`, `PDL_RELEASE`)
   and the thread-count pick write the default's bytes; the release is
   checked with no dependent grid on the stream. SM103 is verified on cc 10.3
   (a GB300, 152 SMs) and SM107 on cc 10.7 (a VR200-class part, 212 SMs),
-  each with its own committed goldens; cc 10.0 has not been run, so SM100 is
+  each with its own committed goldens (calls of 3 and 19 rows). The calls
+  above 160 rows are covered by the suite's row-ceiling cells, which ran on
+  cc 10.0, cc 10.3 and cc 10.7 under runtimes that have no committed set:
+  their bytes are held to the reference, to their replays and to the row
+  alone, not to a golden. cc 10.0 has no golden set, so SM100 is
   unverified (the entry admits compute capability 10.x, and the kernel's
   rendering is pinned for the `sm_100a`, `sm_103a` and `sm_107a` targets).
   SM90 and SM120 are declined by type. The bytes follow the
@@ -857,7 +861,7 @@ for replay, batch-invariance, and stress-test results.
   a thread's eight elements, a butterfly over a warp's lanes, a butterfly
   over the warps) -- never of the row count, of the part or of a knob -- and
   nothing of another row enters a row's thread block. A row alone writes the
-  bytes it writes inside a call of up to 1024 rows, at any position and among
+  bytes it writes inside a call of up to 8192 rows, at any position and among
   any neighbours: the residual update, the bf16 output, the codes and the
   row's NVFP4 block scales (a block scale's position in the 128 x 4 scale
   layout follows the row index; its value does not). The per-row FP8 form
@@ -869,7 +873,8 @@ for replay, batch-invariance, and stress-test results.
   with the committed goldens of that one runtime, under both compiler
   flavours of CuTe DSL 4.8.0; the per-row FP8 forms ran there with the
   others, and two of the eight goldens are theirs. cc 10.3 and cc 10.7 have
-  not been run for any form, the per-row FP8 forms included, so
+  no golden set for any form (the suite ran there without the golden
+  comparison, the per-row FP8 forms included), so
   SM103 and SM107 are unverified: the entry admits compute capability 10.x,
   the kernel's rendering is pinned for the `sm_100a`, `sm_103a` and
   `sm_107a` targets, and cc 10.7 needs the DSL's CUDA 13 compiler flavour.
@@ -934,7 +939,7 @@ for replay, batch-invariance, and stress-test results.
   offsets 16, 8, 4, 2, 1, a butterfly over the four warp sums) -- never of
   the token count, of the part or of a knob -- and nothing of another token
   or head enters a head row's thread block. A token alone writes the bytes it
-  writes inside a call of up to 1024 tokens, at any place and among any
+  writes inside a call of up to 8192 tokens, at any place and among any
   neighbours: its `q_out` and `gate_out` rows and the K and V pool rows of its
   slot. Which pool rows a call writes follows the slot vector (a negative
   slot, a slot at or past the pools' capacity and a token past the vector's
@@ -945,7 +950,8 @@ for replay, batch-invariance, and stress-test results.
   a call that breaks it has two thread blocks writing one pool row, and the
   status does not cover it. SM100 is verified on cc 10.0 (148 SMs) with the
   committed goldens of that one runtime, under both compiler flavours of
-  CuTe DSL 4.8.0. cc 10.3 and cc 10.7 have not been run, so SM103 and SM107
+  CuTe DSL 4.8.0. cc 10.3 and cc 10.7 have no golden set (the suite ran
+  there without the golden comparison), so SM103 and SM107
   are unverified: the entry admits compute capability 10.x, the kernel's
   rendering is pinned for the `sm_100a`, `sm_103a` and `sm_107a` targets,
   and cc 10.7 needs the DSL's CUDA 13 compiler flavour. SM90 and SM120 are
@@ -958,7 +964,7 @@ for replay, batch-invariance, and stress-test results.
   bytes and its one scale byte -- are a function of its sixteen values and of
   the global scale: one thread owns the whole block, and the kernel has no
   reduction across threads, no barrier and no shared memory. A row alone
-  writes the bytes it writes inside a call of up to 1024 rows, at any position
+  writes the bytes it writes inside a call of up to 8192 rows, at any position
   and among any neighbours: its codes and its block scales (a block scale's
   position in the 128 x 4 scale layout follows the row index; its value does
   not). The launch knobs (`pdl`, `pdl_release`) and the owner of an output
@@ -966,12 +972,14 @@ for replay, batch-invariance, and stress-test results.
   committed goldens of that one runtime, recorded under CuTe DSL 4.8.0 and
   checked under both of its compiler flavours; the suites also ran under both
   compiler flavours of CuTe DSL 4.8.1 with the same bytes. cc 10.3 and cc 10.7
-  have not been run, so SM103 and SM107 are unverified: the entry admits
+  have no golden set (the suite ran there without the golden comparison), so
+  SM103 and SM107 are unverified: the entry admits
   compute capability 10.x, the kernel's rendering is pinned for the
   `sm_100a`, `sm_103a` and `sm_107a` targets, and cc 10.7 needs the DSL's CUDA
   13 compiler flavour. SM90 and SM120 are declined by type. The 1024-row call
-  crosses a scheduling wave on a part of at most 170 SMs and no served call
-  does on a 212-SM part; the kernel holds no state between thread blocks. The
+  crosses a scheduling wave on a part of at most 170 SMs and the 8192-row
+  call crosses six to nine on every served part; the kernel holds no state
+  between thread blocks. The
   codes follow the part's approximate reciprocal: the status holds on a fixed
   runtime, equal bytes across GPU architectures are not claimed (a code at an
   exact rounding tie under a block scale that is not a power of two follows
