@@ -7,9 +7,9 @@ ceil(a / b) for Int32 inputs of either sign, up to INT32_MAX, where ``a + b - 1`
 import pytest
 import torch
 
-from frost_test_utils import _dsl_installed, requires_dsl
+from frost_test_utils import _dsl_installed, requires_dsl, requires_sm80
 
-pytestmark = [pytest.mark.L0, requires_dsl]
+pytestmark = [pytest.mark.L0, requires_dsl, requires_sm80]
 
 _INT32_MAX = 2**31 - 1
 _INPUTS = [-(2**31) + 4096, -257, -256, -129, -1, 0, 1, 127, 128, 129, 255, 256, 9000] + [_INT32_MAX - k for k in range(0, 300, 7)]

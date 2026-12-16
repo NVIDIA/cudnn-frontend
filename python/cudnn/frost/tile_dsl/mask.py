@@ -285,7 +285,7 @@ class KvLoopBounds(NamedTuple):
 def _div_up(a, b: int):
     """ceil(a / b) for a of either sign and a positive Python-int b.
 
-    Never forms ``a + b - 1``, which leaves Int32 for ``a`` near INT32_MAX. A power-of-two ``b`` (every tile and page size)
+    Never forms ``a + b - 1``, which leaves Int32 for ``a`` near INT32_MAX. A power-of-two ``b`` (the tile sizes, most page sizes)
     takes shifts and a mask; otherwise floor ``//`` only, since DSL Int32 ``%`` truncates toward zero, unlike ``//``."""
     if b & (b - 1) == 0:
         k = b.bit_length() - 1
