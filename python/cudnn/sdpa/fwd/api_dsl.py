@@ -4336,7 +4336,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         tile = 0 if (self._fp8 or self._low_bit_kv or self._device_cc == (10, 7)) else self._decode_q_tile()
         from cudnn.sdpa.fwd.kernels.sm100.d256_f16_contract import SWAP_AB
 
-        if self.batch_invariant and getattr(selected, "bi", False) and getattr(selected, "implementation", None) == SWAP_AB:
+        if getattr(selected, "bi", False) and getattr(selected, "implementation", None) == SWAP_AB and self.batch_invariant:
             from cudnn.sdpa.fwd.config_swap_ab import BI_GATHER_PAGES
             from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab.contract import bi_cluster_fold_decline
 
