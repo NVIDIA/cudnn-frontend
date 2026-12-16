@@ -1,0 +1,105 @@
+{
+  "inputs": {
+    "logits": {
+      "dtype": "torch.bfloat16",
+      "sha256": "b98875b616b392e318efe23c612a4f23904f31f5b7d8d3992f32d4425f18c9b5",
+      "shape": [
+        5,
+        300
+      ]
+    },
+    "temperature": {
+      "dtype": "torch.float32",
+      "sha256": "14dac697de04814a36170c420a486f3dd5920c3f93400cdf8f205aad0af5309d",
+      "shape": [
+        5
+      ]
+    },
+    "token_ids": {
+      "dtype": "torch.int64",
+      "sha256": "8133e1c64eff5a5acbec3ddd9d974afeb3120f73c23230de96defbdb34c083ce",
+      "shape": [
+        5
+      ]
+    },
+    "token_ids_k": {
+      "dtype": "torch.int64",
+      "sha256": "901706c57dea9238df3e68100f50f36edfb61f6e5cef755e69f590d99f024a67",
+      "shape": [
+        5,
+        3
+      ]
+    }
+  },
+  "outputs": {
+    "log_softmax": {
+      "dtype": "torch.float32",
+      "sha256": "62abf2af80ccb4094c8537c605a4eddf278feec32a611b32119132ecf77d568d",
+      "shape": [
+        5,
+        300
+      ]
+    },
+    "log_softmax_16": {
+      "dtype": "torch.bfloat16",
+      "sha256": "c9ed8f5bbb5ca9788aafd7a33ed3ffd3611436a169980b6aa66adfa15b1e90bd",
+      "shape": [
+        5,
+        300
+      ]
+    },
+    "lse": {
+      "dtype": "torch.float32",
+      "sha256": "5e3adc8ae955e0d6382003b05aee05a68ec5f95a6760028638f214c9a3335528",
+      "shape": [
+        5
+      ]
+    },
+    "probs": {
+      "dtype": "torch.bfloat16",
+      "sha256": "d95188623a846daaf85fe663597db6e282d2b4a0962f942a6596105afa07eddb",
+      "shape": [
+        5,
+        300
+      ]
+    },
+    "probs_f32": {
+      "dtype": "torch.float32",
+      "sha256": "23c88d63348ff9ffc788cb2f6f6200c7db6a8a9c2c1b34ef93fa13aebd4ffd24",
+      "shape": [
+        5,
+        300
+      ]
+    },
+    "token_log_probs": {
+      "dtype": "torch.float32",
+      "sha256": "7c5683d51af64e4c274e903b1e900d64d794fea04f574079dc491bc010fd6325",
+      "shape": [
+        5
+      ]
+    },
+    "token_log_probs_k": {
+      "dtype": "torch.float32",
+      "sha256": "d11b17bcc63da0e11f976529cd6f5147508a374055d7a9de5613f40c366c67fa",
+      "shape": [
+        5,
+        3
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.2",
+    "cuda_driver": 13040,
+    "cudnn": 92600,
+    "cutlass": "4.8.1",
+    "gpu": "NVIDIA B200",
+    "sm": [
+      10,
+      0
+    ],
+    "sm_count": 148,
+    "torch": "2.15.0+cu132",
+    "tvm_ffi": "0.1.16"
+  },
+  "schema": 1
+}

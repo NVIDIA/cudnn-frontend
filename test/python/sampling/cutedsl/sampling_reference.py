@@ -1,15 +1,20 @@
-# Copyright (c) 2026 by FlashInfer team.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Adapted from FlashInfer's flashinfer/batch_invariant/sampling/reference.py (e9d1911de3dc).
+
 """Exact CPU models of ``lse.row``.
 
 ``lse_reference(x, temperature, token_ids, rows)``: per row, the maximum and the sum through the canonical trees, the
-chains through :mod:`flashinfer.batch_invariant.fp_interface.exact` for the per-row scalars and torch float32 CPU ops
+chains through :mod:`cudnn.quantize.batch_invariant.fp_interface.exact` for the per-row scalars and torch float32 CPU ops
 for the per-element values (each a single IEEE rounding: ``torch.add / mul`` and the RNE ``.to(dtype)``), and the two
 opaque primitives (``ex2.approx.ftz``, ``lg2.approx.ftz``) evaluated on the device with the kernels' own instructions
-(``mufu_device.py``). The dataflow is fully declared, so this is exact, and it is cross-checked against the
+(``sampling_mufu_device.py``). The dataflow is fully declared, so this is exact, and it is cross-checked against the
 all-symbolic evaluation (:func:`exact_rows`) in the GPU suite.
 
-Outside every kernel cache closure (no kernel module imports it).
+A test-side model: no kernel module imports it. ``sampling_mufu_device`` imports the CuTe DSL at module scope, so it is
+imported on the first device evaluation (after the suites' device and DSL gates), never when this module is imported.
 """
 
 from __future__ import annotations
@@ -18,13 +23,26 @@ from typing import Dict, List, Optional, Sequence
 
 import torch
 
-from ..fp_interface import exact as fp32
-from . import sterm as term
-from .mufu_device import ex2_device, lg2_device
-from .schedule import BLOCK, LANES, V, padded_blocks
-from .spec import LN2_F32, LOG2E_F32, LSESpec, scale_value
+from cudnn.quantize.batch_invariant.fp_interface import exact as fp32
+from cudnn.sampling.batch_invariant import sterm as term
+from cudnn.sampling.batch_invariant.schedule import BLOCK, LANES, V, padded_blocks
+from cudnn.sampling.batch_invariant.spec import LN2_F32, LOG2E_F32, LSESpec, scale_value
 
 _FMT = {torch.bfloat16: "bf16", torch.float16: "f16", torch.float32: "f32"}
+
+
+def ex2_device(z: torch.Tensor) -> torch.Tensor:
+    """``ex2.approx.ftz.f32`` of every element of a tensor, on the device (returned on the CPU as fp32)."""
+    from sampling_mufu_device import ex2_device as table
+
+    return table(z)
+
+
+def lg2_device(s: torch.Tensor) -> torch.Tensor:
+    """``lg2.approx.ftz.f32`` of every element of a tensor, on the device (returned on the CPU as fp32)."""
+    from sampling_mufu_device import lg2_device as table
+
+    return table(s)
 
 
 # ---------------------------------------------------------------------------------------------------------- the trees
