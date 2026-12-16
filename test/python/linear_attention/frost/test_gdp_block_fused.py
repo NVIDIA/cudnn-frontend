@@ -296,12 +296,12 @@ def test_a_saved_record_is_declined_by_field(case):
     saved = saved_record(heads, tokens)
     if case == "gate overlaps A_log":
         pool = torch.empty(tokens * heads + heads)
-        saved.gate = pool[: tokens * heads].view(tokens, heads)
+        saved = entry.dataclasses.replace(saved, gate=pool[: tokens * heads].view(tokens, heads))
         positional["A_log"] = pool[tokens * heads - 2 : tokens * heads - 2 + heads].copy_(positional["A_log"])
     elif case == "k overlaps v":
         pool = torch.empty(saved.k.numel() + saved.v.numel(), dtype=torch.bfloat16)
-        saved.k = pool[: saved.k.numel()].view(saved.k.shape)
-        saved.v = pool[saved.k.numel() - 64 * heads : saved.k.numel() - 64 * heads + saved.v.numel()].view(saved.v.shape)
+        k = pool[: saved.k.numel()].view(saved.k.shape)
+        saved = entry.dataclasses.replace(saved, k=k, v=pool[k.numel() - 64 * heads : k.numel() - 64 * heads + saved.v.numel()].view(saved.v.shape))
     else:
         saved = change(saved, positional, keyword)
     block = entry.GdpBlockFused("cpu", heads)
@@ -442,6 +442,7 @@ def test_a_stateless_call_writes_its_intermediate_rows_into_the_saved_record(hea
     want = model.stateless(x, lens)
     assert bool(torch.isfinite(want.float()).all())
     kept = None
+    known = set(getattr(entry.stateless_call, "recordings", ()))
     for call in range(24):
         saved = saved_record(heads, tokens, device, fill=7) if call % 2 == 0 else saved
         versions = [getattr(saved, name)._version for name in entry.SAVED_NAMES]
@@ -458,7 +459,8 @@ def test_a_stateless_call_writes_its_intermediate_rows_into_the_saved_record(hea
     from cudnn import cpp_launcher
 
     if cpp_launcher.ENABLED and not cpp_launcher.VERIFY:
-        assert any(type(state) is not int for state in entry.stateless_call.recordings.values())  # later calls were replayed
+        added = [state for key, state in entry.stateless_call.recordings.items() if key not in known]
+        assert added and all(type(state) is not int for state in added)  # the signature with a record was recorded: later calls replayed it
     live = [n for n in lens if n]
     cu_live = torch.tensor([sum(live[:i]) for i in range(len(live) + 1)], dtype=torch.int32, device=device)
     core = gated_delta_product(*kept[:5], cu_live, N, scale=K**-0.5, batch_invariant=True, call_invariant=True, gate_domain="linear")
@@ -470,12 +472,29 @@ def test_a_stateless_call_writes_its_intermediate_rows_into_the_saved_record(hea
     # with grad: the same bytes in out and in the record, and the backward runs
     leaves = [x.clone().requires_grad_()] + [w.clone().requires_grad_() for w in model.weights]
     saved = saved_record(heads, tokens, device, fill=7)
+    versions = [getattr(saved, name)._version for name in entry.SAVED_NAMES]
     out = model.block(leaves[0], cu, *leaves[1:], saved=saved)
     assert out.grad_fn is not None and bits_equal(out.detach(), want)
+    assert all(getattr(saved, name)._version > was for name, was in zip(entry.SAVED_NAMES, versions))
     for name, was in zip(entry.SAVED_NAMES, kept):
         assert bits_equal(getattr(saved, name), was) and not getattr(saved, name).requires_grad, name
     out.float().sum().backward()
     assert all(leaf.grad is not None and bool(torch.isfinite(leaf.grad.float()).all()) for leaf in leaves)
+    # without grad a field that requires grad is written like any other; an inference-tensor record has no version to move
+    with torch.no_grad():
+        leaf = entry.dataclasses.replace(saved_record(heads, tokens, device, fill=7), core=torch.zeros_like(kept[5]).requires_grad_())
+        assert bits_equal(model.block(x, cu, *model.weights, saved=leaf), want) and bits_equal(leaf.core, kept[5])
+    with torch.inference_mode():
+        frozen = saved_record(heads, tokens, device, fill=7)
+        assert bits_equal(model.block(x, cu, *model.weights, saved=frozen), want)
+    assert all(bits_equal(getattr(frozen, name), was) for name, was in zip(entry.SAVED_NAMES, kept))
+
+
+def test_a_stateless_call_declines_an_out_that_is_no_tensor_by_name():
+    device = served_device()
+    model = Model(6, 1, device)
+    with pytest.raises(TypeError, match="out must be a torch.Tensor"), torch.no_grad():
+        model.block(model.rows(5, 1), torch.tensor([0, 5], dtype=torch.int32, device=device), *model.weights, out=[[0.0]])
 
 
 def test_a_replayed_stateless_call_declines_a_saved_record_it_cannot_write():

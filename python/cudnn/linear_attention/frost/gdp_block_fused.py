@@ -250,7 +250,7 @@ SLOT_NAMES = ("state", "open_chunk", "conv_state", "state_indices", "positions")
 SAVED_NAMES = ("q", "k", "v", "gate", "beta", "core")
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(frozen=True)
 class GdpBlockSaved:
     """The intermediate rows a stateless call writes into caller-owned buffers (``saved=``), for a backward the caller
     runs.  Append-only.  ``T`` tokens, ``H`` heads; each buffer is contiguous, 16-byte aligned and overlaps nothing.
@@ -289,16 +289,14 @@ def saved_shapes(heads: int, tokens: int) -> dict:
 def check_saved(heads, saved, operands, out, device) -> tuple:
     """The checks of a ``saved`` record, run before every launch that writes it; returns its buffers in field order.
     ``TypeError`` for the record, a non-tensor or a dtype, ``ValueError`` for a device, shape, stride, alignment or an
-    overlap, ``NotImplementedError`` for a buffer that requires grad or carries the lazy negative bit."""
+    overlap, ``NotImplementedError`` for a buffer that requires grad while grad is enabled or carries the lazy negative bit."""
     import torch
 
     from cudnn._buffer_utils import check_buffers_disjoint
 
     if not isinstance(saved, GdpBlockSaved):
         raise TypeError(f"{NAME}: saved must be a GdpBlockSaved, got {type(saved).__name__}")
-    x = operands[0]
-    if not isinstance(x, torch.Tensor) or x.dim() != 2:
-        raise ValueError(f"{NAME}: x must be [tokens, {row_channels(heads)}]")
+    x = operands[0]  # check_binding ran in front
     fields = [(f"saved.{name}", getattr(saved, name)) for name in SAVED_NAMES]
     want = saved_shapes(heads, int(x.shape[0]))
     for (name, t), (shape, dtype) in zip(fields, want.values()):
@@ -565,8 +563,10 @@ class GdpBlockFused:
         return check_saved(self.heads, saved, operands[:6], operands[11], self.device)
 
     def _bump_rows(self, rows) -> None:
+        import torch
+
         for t in rows:
-            if not t.is_inference():
+            if isinstance(t, torch.Tensor) and not t.is_inference():
                 self._bump(t)
 
     def compile(
