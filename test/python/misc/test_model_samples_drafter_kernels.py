@@ -1373,9 +1373,11 @@ def test_the_kernel_check_of_a_pass_whose_first_pass_has_more_rows(monkeypatch):
 
 
 # ------------------------------------------------------------------------------------------------- the session's plans
-def _on_stated_facts(monkeypatch, asked=None):
+def _on_stated_facts(monkeypatch, asked=None, total_bytes=1 << 36):
     """``Session._resolve`` answers for a drafter on the stated facts of the class the kernel rows serve -- a host has no such
-    device -- and for the model as it does.  ``asked`` gathers ``(tokens, overrides, stack)`` of every plan of a drafter."""
+    device -- and for the model as it does.  ``asked`` gathers ``(tokens, overrides, stack)`` of every plan of a drafter.
+    The facts state a device with memory, as a real one has: an adapter then asks its entry for the launch of the plan's
+    rows (the claim of its row), which facts without memory never reach."""
     from model_samples import Session, blocks
 
     own_resolve = Session._resolve
@@ -1385,7 +1387,7 @@ def _on_stated_facts(monkeypatch, asked=None):
             return own_resolve(self, tokens, model, overrides, stack, **more)
         if asked is not None:
             asked.append((tokens, dict(overrides), stack))
-        facts = blocks.DeviceFacts((10, 0), "stated device", 148)
+        facts = blocks.DeviceFacts((10, 0), "stated device", 148, total_bytes, total_bytes)
         options = {"device": "cpu", **more}
         return blocks.plan(model.provider_table, model.regimes, facts, self.sequences, tokens, stack or self.stack, overrides, model=model, options=options)
 
@@ -1399,7 +1401,11 @@ def test_the_plans_of_a_sessions_drafter_serve_every_pass_with_one_row_per_block
     selected row; on the reference stack every block is.  The plan's table says which row counts its rows serve.  An
     override of the session that names a block of the drafter selects that block's row in both plans of the drafter --
     the chain in place of the kernel row -- and in no other plan: not in the model's, not in the reference of a run's
-    checks."""
+    checks.
+
+    The facts state a device with memory, so every kernel row is held to its entry at the rows of the plan that selected
+    it: an entry is asked for the launch of one row by the plan of one row and for the rows of a verify step by the
+    plan of those rows, and it is never asked about rows its row does not serve -- the chain is selected first."""
     from model_samples import Session, TextIO, loop
     from model_samples.qwen_dense import QwenDense, QwenDenseDrafter
 
@@ -1410,10 +1416,22 @@ def test_the_plans_of_a_sessions_drafter_serve_every_pass_with_one_row_per_block
     text = TextIO.synthetic(model.geometry.vocab)
     asked = []
     _on_stated_facts(monkeypatch, asked)
+    claimed = {}  # stand-in entry -> the row counts its launch was asked for: the claims of the kernel rows
+
+    def recorded(own):
+        def launch_shape_for(self, rows):
+            claimed.setdefault(type(self), []).append(rows)
+            return own(self, rows)
+
+        return launch_shape_for
+
+    for entry in (_Multiply, _Gate):
+        monkeypatch.setattr(entry, "launch_shape_for", recorded(entry.launch_shape_for))
 
     def resolved(draft_tokens, stack="native", **more):
         session = Session(model, text, draft_tokens=draft_tokens, drafter=drafter, stack=stack, device="cpu", **more)
         del asked[:]
+        claimed.clear()
         session.resolve()
         one, first = session.draft_plan, session.draft_first_plan
         assert [row.key for row in one.rows.values()] == [row.key for row in first.rows.values()], "one row per block, whatever the pass"
@@ -1424,15 +1442,23 @@ def test_the_plans_of_a_sessions_drafter_serve_every_pass_with_one_row_per_block
     assert served == set(ON_KERNELS) and plan.overridden == ()
     assert asked == [(1, {}, None), (4, {}, None)], "one row per sequence, then the rows of a verify step"
     assert sum(block.provider == "cuDNN FE" for block in plan.values()) == 8, "with the four blocks whose rows serve every GPU of the class"
+    assert claimed == {
+        _Multiply: [1] * 5 + [4] * 5,
+        _Gate: [1, 4],
+    }, "the claim of a kernel row: each plan asks at its own rows, the multiply at its five call sites"
     _, plan, served = resolved(31)
     assert served == set(ON_KERNELS), "32 rows: the multiply's last"
+    assert set(claimed[_Multiply]) == {1, 32} and claimed[_Gate] == [1, 32]
     _, plan, served = resolved(32)
     assert served == set(ON_KERNELS) - {"draft.projection"} and plan.rows["draft.projection"].key == "torch_ref.linear"
     assert asked[-1] == (1, {"draft.projection": "torch_ref.linear"}, None), "one row for every pass: the chain, selected by its key"
     assert plan.overridden == (), "the stack's own choice at these rows, not a row --provider selected"
+    assert set(claimed[_Multiply]) == {1}, "the multiply's entry is asked about one row and never about the 33 its row does not serve"
+    assert claimed[_Gate] == [1, 33, 1], "the gate's row serves both counts: asked by each plan, and by the plan of one row again"
     _, plan, served = resolved(160)
     assert served == {"draft.pre_fc_norm", "draft.norm_quantize"} and plan.rows["draft.gate_quantize"].key == "torch_ref.gate_row_quantize"
     assert sum(block.provider == "cuDNN FE" for block in plan.values()) == 6
+    assert set(claimed[_Multiply]) == set(claimed[_Gate]) == {1}, "neither entry is asked about the 161 rows of the first pass"
     session, _, _ = resolved(3)
     del asked[:]
     reference = session.draft_reference_plan()
