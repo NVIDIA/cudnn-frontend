@@ -1484,6 +1484,30 @@ def test_split_fixup_across_fold_segments(d, chunks):
 
 
 @pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103, 107), reason="the SM100 class's ascending fixup, also behind the SM107 class")
+@pytest.mark.parametrize("chunks, overflow", [(65, 1), (97, 33)], ids=["first-buffer", "second-buffer"])
+def test_split_fixup_never_folds_a_stale_overflowed_partial(chunks, overflow):
+    """The ordered fixup's two register buffers alternate 32-chunk segments, so a last segment of one chunk (65 or 97
+    chunks) reuses registers that still hold an earlier segment's partials. With Q = K = 0 and V = 2^126 in column 0 of
+    chunk ``overflow``, that chunk's partial O overflows to +inf: every split plan stores the fused plan's bytes (+inf in
+    column 0), not the NaN of inf * 0 from a stale slot past the last live one."""
+    dtype, d = torch.bfloat16, 64
+    n = chunks * 512
+    q = torch.zeros(n, H_Q, d, dtype=dtype, device="cuda")
+    k = torch.zeros(n, H_KV, d, dtype=dtype, device="cuda")
+    v = torch.zeros(n, H_KV, d, dtype=dtype, device="cuda")
+    v[overflow * 512 : (overflow + 1) * 512, :, 0] = 2.0**126
+    run = _dense([(q, k, v)], [(0, n - 1, n)], d, dtype, page=64)
+    split = [p for p in run.plans if run.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) > 0]
+    fused = [p for p in run.plans if p not in split]
+    assert split and fused, run.plans
+    reference = run.launch(fused[0])
+    assert torch.isinf(reference[(0, n - 1)][0].float()[..., 0]).all(), "the fused plan's column 0 overflows to +inf"
+    for plan in split:
+        _assert_rows_equal(reference, run.launch(plan), f"plan {run.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
 @pytest.mark.skipif(_SM != 90, reason="the whole-group pack belongs to the SM90 three-WG body")
 @pytest.mark.parametrize("h_q", [10, 12], ids=["g5", "g6"])
 def test_whole_group_pack_matches_the_fused_rows(h_q, monkeypatch):

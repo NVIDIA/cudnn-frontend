@@ -83,10 +83,14 @@ def _live_count(l_k, lane):
 @cute.jit
 def _load_segment(loaded_o, slot_addr, o_step, count, cols: cutlass.Constexpr[int], last_col_live):
     """This thread's O columns (THREADS apart) of the segment's first ``count`` slots, slot 0 at byte address
-    ``slot_addr``. Every column but the thread's last is inside ``d_v`` by the column count's definition."""
+    ``slot_addr``. Each group :func:`_fold_segment` runs is set to +0 first, so a slot past ``count`` does not keep an
+    earlier segment's partial: an overflowed one (+-inf) would turn that slot's identity merge into NaN. Every column but
+    the thread's last is inside ``d_v`` by the column count's definition."""
     group_step = cutlass.Int64(FOLD_GROUP) * o_step
     for g in cutlass.range_constexpr(32 // FOLD_GROUP):
         if g * FOLD_GROUP < count:
+            for j in cutlass.range_constexpr(g * FOLD_GROUP * cols, (g + 1) * FOLD_GROUP * cols):
+                loaded_o[j] = cutlass.Float32(0.0)
             addr = slot_addr
             for kk in cutlass.range_constexpr(g * FOLD_GROUP, (g + 1) * FOLD_GROUP):
                 if kk < count:
@@ -121,7 +125,7 @@ def _fold_segment(loaded_o, acc, m_k, l_k, count, big_m, big_l, lane, cols: cutl
         if m_k != neg_inf:
             a2 = fp_rn.ex2(fp_rn.add(m_k, -top))
         # Groups of FOLD_GROUP slots run straight through, so the factor shuffles can issue ahead of the chains; a slot past
-        # ``count`` in the last group merges as the identity on a finite stale (or initial zero) O value.
+        # ``count`` in the last group merges as an exact identity (a1 = 1, a2 = 0) on the +0 _load_segment left in it.
         for g in cutlass.range_constexpr(32 // FOLD_GROUP):
             if g * FOLD_GROUP < count:
                 for kk in cutlass.range_constexpr(g * FOLD_GROUP, (g + 1) * FOLD_GROUP):
@@ -152,8 +156,6 @@ def _fold_ascending_lanes(o_partial, ml_partial, acc, n_splits, cols: cutlass.Co
     lane = tid % 32
     buf_a = cutlass.Array(cutlass.Float32, 32 * cols, alignment=4)
     buf_b = cutlass.Array(cutlass.Float32, 32 * cols, alignment=4)
-    for i in cutlass.range_constexpr(32 * cols):
-        buf_a[i], buf_b[i] = zero, zero
     # Slot k's (m, l) at ml0 + k * ml_step and + l_off (elements); its O column tid + i * THREADS at byte address
     # o_addr + k * o_step + 4 * i * THREADS.
     ml0 = cute.crd2idx((batch, head, token), ml_partial.layout)
