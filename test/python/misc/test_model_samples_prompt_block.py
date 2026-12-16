@@ -999,6 +999,105 @@ def test_a_checked_pass_holds_every_byte_of_the_rows_its_block_wrote_and_keeps_t
 
 
 # ---------------------------------------------------------------------- what the adapter hands the block
+def test_a_pass_on_a_kernel_still_hands_over_what_the_layers_in_front_of_its_block_keep(monkeypatch):
+    """Where a pass ran a block on a kernel the lines of the recurrent state and of the history are reported, and they still
+    fail on what the linear-attention layers in front of the first such block hand over: no kernel reached those
+    layers, so their states and their taps are the decode steps', byte for byte.  A pass that leaves the states as they
+    were in front of it -- every layer's, or the first layer's alone -- fails ``recurrent state`` at layer 0; a tap of
+    that layer that is not the decode steps' fails ``history`` there; the block's line and the ids hold in each case.
+    Behind the block no band is declared: the same defects in the layer behind it are printed with their distance and
+    fail nothing -- what this comparison does not hold, pinned here.  A pass that keeps no chosen ids fails ``first new
+    token`` and ``next token`` by the name of what is missing, and stops nothing.  No layer counts as in front where a
+    decode step of the comparison ran on a kernel, or where a block of a pass is off its chain and was not judged."""
+    from model_samples import tie_out
+    from model_samples.qwen_dense import QwenDense
+
+    model = _tiny_model()  # a linear-attention layer, the attention layer, a linear-attention layer
+    prompts = _prompts(2, 70)
+    prompt_pass = QwenDense.prompt_pass
+
+    def checked(defect):
+        """The comparison with ``defect(state, the states in front of the pass)`` applied behind every pass -> its lines by name, and the checks."""
+
+        def wrong(self, call, weights, state, ids, tokens):
+            before = [layer.state.clone() if hasattr(layer, "conv_storage") else None for layer in state.layers]
+            out = prompt_pass(self, call, weights, state, ids, tokens)
+            defect(state, before)
+            return out
+
+        with _routed_pair(model, 2, 80) as (decode, passes):
+            monkeypatch.setattr(QwenDense, "prompt_pass", wrong)
+            checks = tie_out.prompt_checks(passes, decode, prompts)
+            monkeypatch.setattr(QwenDense, "prompt_pass", prompt_pass)
+        return {line[2:20].strip(): line for line in checks.lines[1:] if not line.startswith("    ")}, checks
+
+    def no_state(layers):
+        def defect(state, before):
+            for layer in layers:
+                state.layers[layer].state.copy_(before[layer])
+
+        return defect
+
+    def a_tap(layer):
+        def defect(state, before):
+            state.layers[layer].conv_storage[1, 0, 0] = 0.5
+
+        return defect
+
+    def no_ids(state, before):
+        state.greedy = None
+
+    reported = "byte-identical (not gated: a pass runs on a kernel)    REPORTED"
+    lines, checks = checked(lambda state, before: None)
+    assert checks.ok and checks.judged == 4 and lines["recurrent state"].endswith(reported) and lines["history"].endswith(reported), checks.text()
+    # the states: every layer's, and the first layer's alone -- the layer in front of the block fails the line
+    at_layer_0 = "  recurrent state   the states of 2 linear-attention layers, the null slot included, differ at layer 0    FAIL"
+    for layers in ((0, 2), (0,)):
+        lines, checks = checked(no_state(layers))
+        assert not checks.ok and lines["recurrent state"] == at_layer_0, checks.text()
+        assert lines["history"].endswith(reported) and lines["next token"].endswith("    PASS") and lines["block of a pass"].endswith("    PASS"), checks.text()
+    lines, checks = checked(a_tap(0))
+    assert not checks.ok and lines["history"] == "  history           the three history taps of every sequence differ at layer 0    FAIL", checks.text()
+    assert lines["recurrent state"].endswith(reported) and lines["block of a pass"].endswith("    PASS"), checks.text()
+    # behind the block: printed with the distance, never gated -- no band is declared for what a kernel's rounding leaves there
+    lines, checks = checked(no_state((2,)))
+    printed = lines["recurrent state"]
+    assert checks.ok and checks.judged == 4, checks.text()
+    assert printed.startswith(
+        "  recurrent state   the states of 2 linear-attention layers, the null slot included, differ at layer 2 (largest distance "
+    ), printed
+    assert printed.endswith("; a pass runs on a kernel)    REPORTED"), printed
+    lines, checks = checked(a_tap(2))
+    assert checks.ok and lines["history"].startswith("  history           the three history taps of every sequence differ at layer 2 (largest distance ")
+    assert lines["history"].endswith("; a pass runs on a kernel)    REPORTED"), lines["history"]
+    # ids one side does not hold: both lines that read them fail by that name, and the comparison goes to its end
+    lines, checks = checked(no_ids)
+    assert not checks.ok and lines["first new token"].endswith(" differ at the ids the state keeps    FAIL"), checks.text()
+    assert lines["next token"] == "  next token        the ids behind the prompt and behind each of its 1 part differ at the ids the state keeps    FAIL"
+    assert lines["block of a pass"].endswith("    PASS") and [name for name, line in lines.items() if line.endswith("    FAIL")] == [
+        "first new token",
+        "next token",
+    ]
+
+    # which layers count as in front, from stand-ins: the first judged layer, and none where something else ran on a kernel
+    def side(step_kernels=(), **rows):
+        plan = SimpleNamespace(rows={name: SimpleNamespace(key=key) for name, key in rows.items()})
+        return SimpleNamespace(step_kernels=lambda: list(step_kernels), pass_plans={64: plan})
+
+    tap = SimpleNamespace(layers={3, 7}, stats={"attention.prompt": None})
+    on_the_block = dict(**{"attention.prompt": "fe.gated_attention_block_extend", "linear_attention.prompt": "torch_ref.linear_attention_prompt"})
+    whole, with_a_step = [(0, 64)], [(0, 64), (64, 1)]
+    assert tie_out._in_front([tap], [(side(**on_the_block), whole)]) == 3
+    assert tie_out._in_front([tap, SimpleNamespace(layers={1}, stats={})], [(side(**on_the_block), whole)]) == 1, "the first judged layer of either side"
+    assert tie_out._in_front([SimpleNamespace(layers=set(), stats={})], [(side(**on_the_block), whole)]) == 0, "no call was judged"
+    assert tie_out._in_front([tap], [(side(**on_the_block), whole)], [side(step_kernels=["attention"])]) == 0, "the decode steps ran on kernels"
+    assert tie_out._in_front([tap], [(side(**on_the_block), whole)], [side()]) == 3
+    assert tie_out._in_front([tap], [(side(step_kernels=["attention"], **on_the_block), with_a_step)]) == 0, "a part of one token on kernels"
+    assert tie_out._in_front([tap], [(side(step_kernels=["attention"], **on_the_block), whole)]) == 3, "no part of one token: no decode step ran"
+    unjudged = dict(on_the_block, **{"linear_attention.prompt": "fe.another_kernel"})
+    assert tie_out._in_front([tap], [(side(**unjudged), whole)]) == 0, "a block of a pass off its chain that no tap judged"
+
+
 @contextlib.contextmanager
 def _routed_sizes(model, capacity, rows, smaller_rows, spoil=None, served=True):
     """Inside: two sessions of the route on one load, one sequence, the reference stack on the CPU: the first feeds passes of

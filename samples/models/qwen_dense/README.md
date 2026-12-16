@@ -2658,6 +2658,13 @@ the prompt: also a byte the block left as it found it. For that the comparison k
 judged call -- the prompt's rows once per attention layer, 4,096 bytes a position at the published widths, 32 MiB a
 layer at 8,192 tokens -- and no copy of the cache. A row that a part of one token wrote is held by neither.
 
+The `recurrent state` and `history` lines are `REPORTED` there too, and still fail on what the linear-attention layers
+in front of the first such block hand over. No kernel reached those layers, so their states and their history taps are
+the decode steps', byte for byte, where no decode step of the comparison ran on a kernel: a pass that hands over no
+state fails `recurrent state` at the first layer, on a kernel row as on chains. Behind that block the two lines hold
+shapes and finite values alone -- no band is declared for the distance a kernel's rounding leaves in the layers behind
+it. In the published order three linear-attention layers stand in front of the first attention layer and 45 behind it.
+
 `tie_out.pass_kernel_check(session, prompts)` is the kernel check of a pass: it feeds the prompt once more with the
 profiler on, launched from Python, and holds the kernels of every part to the plan of that part in wiring order -- of
 a pass the plan of its chunk size, of a part of one token the step's. The exact launches of a kernel row are held by

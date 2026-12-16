@@ -951,6 +951,9 @@ A prompt pass feeds a chunk of every sequence at once and is held to the decode 
   the route on a provider stack until its kernel rows land, and the memory sentence counts it.
 - A kernel under a pass ends the byte gate at the state. Judge the call itself against its twin, and gate the ids
   the run goes on with.
+- A kernel under one block of a pass turned every byte line to `REPORTED`, and with them the hand-over of the layers
+  no kernel had reached: a pass that handed over no state passed. Keep the byte gate on what stands in front of the
+  first kernel of a pass, and say what stays printed behind it.
 - Hold a block that writes the cache it reads to what its own attention read, bitwise, and the rest of the pool to
   untouched; print the distance to the chain's rows.
 - A kernel check that finds exact launches by family holds a pass only where no chain launches that family. Say

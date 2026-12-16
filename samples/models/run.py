@@ -325,8 +325,9 @@ def _decode(session, text, rule, prompts, tie_out, check, checked_steps, sink=No
     A session on route ``prompt-pass`` feeds the prompt in prompt passes, and its checks feed both of their sides by that
     route.  Such a run makes one check more, behind them and on every stack -- the reference stack, whose plain run
     checks nothing else, included: the pass check (``tie_out.pass_checks``), its passes against decode steps of the
-    reference stack on the whole prompt or on its first ``pass_tokens`` tokens.  Its outcome is part of ``passed``;
-    it judges no provider block -- every block of a pass is a reference chain -- and adds none to the count.
+    reference stack on the whole prompt or on its first ``pass_tokens`` tokens.  Its outcome is part of ``passed``.
+    It adds no provider block to the count: a block of a pass that a kernel serves is judged on a line of the pass
+    check itself (``block of a pass``), every other block of a pass is a reference chain.
 
     Two lines say what comes next before the phases that print nothing for a while (the prompt and the decode loop; the
     checks).  They are printed outside every timed interval, and flushed, so a run through a pipe shows them too."""

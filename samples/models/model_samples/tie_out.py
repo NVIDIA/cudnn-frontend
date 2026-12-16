@@ -786,11 +786,13 @@ class PassTap(BlockTap):
     ``wrote`` keeps, per judged call that writes a pool of pages, the layer, the cache, and ONE copy of the rows the
     call's positions name, as the call left them: the comparison holds the end of the prompt to them, every byte
     (``_left_lines``).  The whole-cache copies a call is judged with are dropped when it returns: a checked prompt keeps
-    its own rows once per attention layer, whatever the capacity of the session."""
+    its own rows once per attention layer, whatever the capacity of the session.  ``layers``: the layers of the judged
+    calls -- what stands in front of the first of them, no kernel of a pass reached (``_in_front``)."""
 
     def __init__(self, on_demand=None):
         super().__init__(None, None, on_demand)
         self.wrote: List[tuple] = []
+        self.layers: set = set()
 
     def __call__(self, name, layer, block, operands, plan=None):
         self.calls += 1
@@ -802,6 +804,7 @@ class PassTap(BlockTap):
         stats = self.stats.setdefault(name, BlockStats(row.band))
         self.rows[name], self.blocks[name] = row, block
         stats.calls += 1
+        self.layers.add(layer)
         holders = self._state(block, operands)
         before = self._save(holders)
         out = block(*operands)
@@ -1762,28 +1765,60 @@ def _held(pairs, what: str, on_kernels: str, held=()) -> Tuple[bool, str]:
     return True, f"{what} differ{first(wrong)} ({distance}{on_kernels})    REPORTED"
 
 
-def _left_lines(session: Session, state, other, on_kernels: str, tap=None) -> Tuple[bool, List[str]]:
+def _in_front(taps, feeds, steps=()) -> int:
+    """How many layers stand in front of the first layer a kernel served in a checked pass, where nothing else of the comparison
+    ran on a kernel; 0 otherwise.  Those layers were fed by reference chains alone on both sides, whatever came behind
+    them: what the linear-attention layers among them hand over is the other side's, byte for byte.  ``taps``: the hooks
+    of the checked passes; ``feeds``: per side on the route its session and the parts it was fed; ``steps``: the
+    sessions that fed decode steps alone.  0 where no tap judged a call, where a decode step of the comparison ran on
+    kernels (a session of ``steps``, a part of one token), and where a block of a pass is off its reference chain
+    and no tap judged it."""
+    layers = [layer for tap in taps for layer in tap.layers]
+    judged = {name for tap in taps for name in tap.stats}
+    if not layers or any(side.step_kernels() for side in steps):
+        return 0
+    for side, parts in feeds:
+        if any(size == 1 for _, size in parts) and side.step_kernels():
+            return 0
+        for plan in side.pass_plans.values():
+            if any(name not in judged and not row.key.startswith(("torch_ref.", "torch.")) for name, row in plan.rows.items()):
+                return 0
+    return min(layers)
+
+
+def _left_lines(session: Session, state, other, on_kernels: str, tap=None, front: int = 0) -> Tuple[bool, List[str]]:
     """What a prompt leaves on the state of ``session`` against what the same prompt, fed another way, leaves on ``other``: the
     lines **recurrent state**, **history**, **attention cache** and **last rows** of a comparison of two feeds, each
     judged by ``_held``.  The attention cache is held on every row, those behind the prompt included: with caches of
     one layout every byte of them; with a paged cache against a plain one every position both hold, position by
     position, and what one holds past the other's end against the zeros of its own reset state (``prompt_checks``
     states the lines).  ``tap``: the hook of a checked pass of ``session``; where it judged a block on a kernel, the
-    cache line still gates the bytes of the pass's own cache that no rounding moves.  -> ``(all four hold, the four
-    lines)``."""
+    cache line still gates the bytes of the pass's own cache that no rounding moves.  ``front``: the layers in front of
+    the first one a kernel served in a pass (``_in_front``); the states and the history taps of the linear-attention
+    layers among them are gated byte for byte where their lines are reported: a pass that hands over nothing there
+    fails **recurrent state** on every stack.  -> ``(all four hold, the four lines)``."""
     kinds = session.model.geometry.layer_kinds
     recurrent = [i for i, kind in enumerate(kinds) if kind == "linear_attention"]
     caches = [i for i in range(len(kinds)) if i not in recurrent]
     at = other.position  # what the other side holds: the rows the comparison reads on both sides
     slots = state.slot_ids.long()
-    pairs = [(state.layers[i].state[slots], other.layers[i].state[slots], f"layer {i}") for i in recurrent]
-    pairs += [(state.layers[i].state, other.layers[i].state, f"layer {i} (a slot of no sequence)") for i in recurrent if state.tokens == other.tokens]
+
+    def states(layers) -> list:
+        pairs = [(state.layers[i].state[slots], other.layers[i].state[slots], f"layer {i}") for i in layers]
+        return pairs + [(state.layers[i].state, other.layers[i].state, f"layer {i} (a slot of no sequence)") for i in layers if state.tokens == other.tokens]
+
+    def history(layers) -> list:
+        return [(state.layers[i].conv_storage[1:, :3], other.layers[i].conv_storage[1:, :3], f"layer {i}") for i in layers]
+
+    in_front = [i for i in recurrent if i < front]  # no kernel of a pass reached them: what they hand over is the other side's, byte for byte
     state_ok, text = _held(
-        pairs, f"the states of {len(recurrent)} linear-attention layer{'s' if len(recurrent) != 1 else ''}, the null slot included,", on_kernels
+        states(recurrent),
+        f"the states of {len(recurrent)} linear-attention layer{'s' if len(recurrent) != 1 else ''}, the null slot included,",
+        on_kernels,
+        states(in_front),
     )
     lines = [f"  recurrent state   {text}"]
-    pairs = [(state.layers[i].conv_storage[1:, :3], other.layers[i].conv_storage[1:, :3], f"layer {i}") for i in recurrent]
-    history_ok, text = _held(pairs, "the three history taps of every sequence", on_kernels)
+    history_ok, text = _held(history(recurrent), "the three history taps of every sequence", on_kernels, history(in_front))
     lines.append(f"  history           {text}")
     # caches of two layouts (a paged one against a plain one) have no bytes to compare whole: every position both hold is read position
     # by position, and what one of them holds past the other's end is held to the zeros of its own reset state
@@ -1831,8 +1866,9 @@ def _left_lines(session: Session, state, other, on_kernels: str, tap=None) -> Tu
 
 def _ids_line(pairs, what: str, theirs: str) -> Tuple[bool, str]:
     """The line **next token** of a comparison in which a pass ran a block on a kernel: the integer tensors among ``pairs``
-    -- the ids -- are, byte for byte, those of the other feed (``theirs``), whatever that feed ran on."""
-    differing = [where for a, b, where in pairs if not a.is_floating_point() and not bytes_equal(a, b)]
+    -- the ids -- are, byte for byte, those of the other feed (``theirs``), whatever that feed ran on.  A tensor one side
+    does not hold (a pass that kept no chosen ids) fails the line by its name, as it fails its byte line."""
+    differing = [where for a, b, where in pairs if a is None or b is None or (not a.is_floating_point() and not bytes_equal(a, b))]
     said = f"differ at {differing[0]}" if differing else f"are those of {theirs}"
     return not differing, f"  next token        {what} {said}    {_verdict(not differing)}"
 
@@ -1896,6 +1932,11 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     and still fails on the bytes of the pass's own cache that no rounding moves: a row behind the prompt that is not
     the zeros of the reset state, wherever it lies, and a row of a judged call's positions that is not, byte for
     byte, what the call left there, at the end of the prompt.  A row that a part of one token wrote is held by neither.
+    The **recurrent state** and **history** lines are reported there as well, and still fail on what the
+    linear-attention layers in front of the first such block hand over: no kernel reached those layers, so their
+    states and taps are the decode steps', byte for byte, where no decode step of the comparison ran on a kernel
+    (``_in_front``).  Behind that block the two lines hold shapes and finite values alone: no band is declared for
+    the distance a kernel's rounding leaves in the layers behind it.
 
     On every stack, and in front of every PASS, a line fails by its own name where a tensor it compares is not there on
     one side (a pass that kept none: it counts as a tensor of another shape), is of another shape, or holds a value
@@ -1961,7 +2002,7 @@ def prompt_checks(session: Session, decode: Session, prompts: Sequence[torch.Ten
     lines.append(
         f"  position          the pass's state stands at {state.position}, the decode steps' at {other.position}, behind {tokens} tokens    {_verdict(position_ok)}"
     )
-    left_ok, left = _left_lines(session, state, other, on_kernels, tap)
+    left_ok, left = _left_lines(session, state, other, on_kernels, tap, _in_front([tap], [(session, parts)], [decode]))
     lines += left
     # the row of every part against the decode steps' record at the part's last position: a pass in front of the last part is held too
     pairs = [(mine, theirs, "the ids prefill returned"), (state.greedy, other.greedy, "the ids the state keeps")]
@@ -2798,8 +2839,9 @@ def pass_size_checks(session: Session, smaller: Session, prompts: Sequence[torch
     state keeps, and the ids at every part end both sides share are those of the smaller passes -- and one line
     **block of a pass** per such block and side: every call of it against its twin, from the same state, by the band
     of its row.  The **attention cache** line then still fails on the bytes of the larger passes' own cache that no
-    rounding moves (a row behind the prompt, a row a judged call wrote).  ``Checks.judged`` is the number of lines
-    that were gated.  Both sessions are left reset."""
+    rounding moves (a row behind the prompt, a row a judged call wrote), and **recurrent state** and **history** on
+    what the linear-attention layers in front of the first such block hand over (``_in_front``).  ``Checks.judged``
+    is the number of lines that were gated.  Both sessions are left reset."""
     if session.prefill_route != PROMPT_PASS or smaller.prefill_route != PROMPT_PASS:
         raise ValueError(f"pass_size_checks compares two sessions on route {PROMPT_PASS}")
     if smaller.sequences != session.sequences or smaller.weights is not session.weights or smaller.weights is None:
@@ -2860,7 +2902,7 @@ def pass_size_checks(session: Session, smaller: Session, prompts: Sequence[torch
         f"  position          the larger passes' state stands at {state.position}, the smaller passes' at {other.position}, behind {tokens} tokens    "
         f"{_verdict(position_ok)}"
     )
-    left_ok, left = _left_lines(session, state, other, on_kernels, tap)
+    left_ok, left = _left_lines(session, state, other, on_kernels, tap, _in_front([tap, other_tap], [(session, parts), (smaller, other_parts)]))
     lines += left
     # the row of every part of the larger passes that ends where a part of the smaller ones ends: the last part's does, behind the prompt
     pairs = [(mine, theirs, "the ids prefill returned"), (state.greedy, other.greedy, "the ids the state keeps")]
