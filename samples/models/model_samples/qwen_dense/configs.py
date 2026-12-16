@@ -227,8 +227,8 @@ def _verify_out_rows(stack):
             serves=f"rows {first}-{last} of 2-{max(end for group, _, end, *_ in VERIFY_OUT_ROWS if group == classes)} of a step of several tokens per sequence, "
             "the linear-attention layers' weight 5120 x 6144",
             band="bf16_rounding",
-            # the class this geometry of the entry has run on (its determinism row: verified on compute capability 10.0,
-            # admitted and unverified on the other 10.x classes)
+            # the class the entry's determinism row verifies this geometry on (compute capability 10.0; admitted and
+            # unverified on the other 10.x classes, where the verify cells of the tests run it and the gate is not set)
             batch_invariant=tuple(c for c in classes if c == "cc10.0"),
             # the kernel of this call, stated whole and never left to the entry's pick: the K slices and the ring
             # depth of the row range, the weight tile of 64 rows, the token tile of the range, the weight stream issued
@@ -310,14 +310,16 @@ PROVIDERS = {
     ],
     "projection.fp8.in": [
         ProviderRow(
-            ("cc10.0",),  # the row's limit, kept as it is until the row is run on another class; elsewhere the block is on its multiply over a copy
+            # the classes this form has run on: the row names a class once its form has run there at both weight shapes and
+            # every row count; on a class it has not run on the block is on its multiply over a copy
+            ("cc10.0", "cc10.3", "cc10.7"),
             (1, 32),
             (1, None),
             "fe.fp8_projection_decode",
             CHECKED_STACKS,
             serves="rows 1-32, weights 16384 x 5120 and 14336 x 5120",
             band="bf16_rounding",
-            batch_invariant=("cc10.0",),
+            batch_invariant=("cc10.0", "cc10.3", "cc10.7"),
             # the kernel, stated whole and never left to the entry's pick: one K slice per weight tile of 128 rows, a
             # ring of 8 stages, the weight stream issued ahead of the wait; launched as a dependent of its predecessor (it
             # waits for the norm's kernel right before it reads the 8-bit operand) and releasing its successor after its last
@@ -377,7 +379,7 @@ PROVIDERS = {
             serves="rows 1-65,535",
             measured=("cc 10.0, 1 row",),
             band="gdn_step",
-            batch_invariant=("cc10.0",),  # the class this form has run on; the row above lists what its form has
+            batch_invariant=("cc10.0",),  # the class this form is gated on (it has run on 10.3 and 10.7 too: printed); the row above lists its form's
             # the form of these stacks: the entry's own pick per rows, launched as a dependent of its predecessor (it waits
             # for it only before it reads the in-projection's rows) and releasing its successor at entry.  The launch before
             # it must not write this layer's state: in this stack that launch is the in-projection's
