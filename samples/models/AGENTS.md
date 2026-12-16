@@ -734,3 +734,29 @@ A prompt pass feeds a chunk of every sequence at once and is held to the decode 
   gate / up that has the larger result. The GPU test holds the measured peak of the largest pass against it.
 - A pass on reference chains makes the load keep a bf16 copy of every weight it multiplies on. That is the price of
   the route on a provider stack until its kernel rows land, and the memory sentence counts it.
+
+## What the operation's row of a prompt pass taught
+
+The recurrence of a linear-attention layer of a pass runs on cuDNN Frontend's public operation (rule 22).
+
+- A public operation is called as its page writes it, and looked up where its page says it lives. `cudnn.<subpackage>`
+  is no attribute of `cudnn` until the subpackage is imported: an adapter that looked the operation up by attribute
+  read "not installed" on an installation that has it. Its typed decline is not always a `NotImplementedError`
+  either -- the graph's own "not supported" is a class of its own --, so the adapter names the classes it turns
+  into a SKIP or a named error, and a host test raises each of them.
+- A row that calls an operation is tested on the host over a stand-in that computes the reference's own arithmetic on
+  the operands the adapter hands over. The pass must then leave the chain's bytes, so the layout of every operand,
+  the slots and the hand-over are held byte for byte without a GPU, and a list of defects -- one wrong operand
+  each -- shows that each gated thing of the band can fail. The operation's own arithmetic is the GPU cells' part.
+- One pass cannot be both the run's pass and a pass that keeps its byte gates. The checks feed it twice: held, with the
+  chain's result going on behind every call of the row, for the byte lines and the row's band; and as the run
+  feeds it, for the hand-over line.
+- A pass has no host read, so its launch records have no step borders. The kernel check ends every block call with a
+  read of its own, of a size no block reads, and says so where the trace carries no sizes. What a pass launches
+  outside its block calls is part of the trace too: at several sequences the copy of the last rows into the state
+  is a kernel behind the last call, and a check that expected nothing there observed nothing. Trace a pass at one
+  sequence AND at several before a count of its records is believed.
+- A table function that picks "the row of a decode step" by a token count of one hides a row that serves two tokens or
+  more: the function is handed the tokens it is asked about.
+- A GPU cell keeps its child's lines for a failure message; printed to the test's captured output they are also there
+  for a reader of a passing run (`-rP`), which is where the distances and the kernels of record come from.

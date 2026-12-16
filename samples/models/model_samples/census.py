@@ -381,9 +381,10 @@ def split_steps(records: Sequence[Launch]) -> Tuple[List[List[Launch]], List[Lau
 def split_calls(records: Sequence[Launch], mark: int = CALL_MARK_BYTES) -> Tuple[List[List[Launch]], List[Launch], bool]:
     """``(calls, rest, sized)`` of the records of a traced prompt pass, whose every block call is ended by a host read of
     ``mark`` bytes (the check's own, behind the block): the records of each call in order, the read excluded; the
-    records behind the last such read; and whether the host reads of the trace carry their size.  Where they do, a
-    host read of another size is a record of the call it stands in -- a block that reads the device shows there --
-    and where none does, every host read ends a call."""
+    records behind the last such read -- what the pass itself launches behind its last block call --; and whether
+    the host reads of the trace carry their size.  Where they do, a host read of another size is a record of the
+    call it stands in -- a block that reads the device shows there -- and where none does, every host read ends a
+    call.  What the pass launches between two block calls stands in front of the later call's records."""
     reads = [record for record in records if record.name.startswith(HOST_READ)]
     sized = bool(reads) and all(record.bytes is not None for record in reads)
     calls, current = [], []
@@ -409,7 +410,10 @@ class TracedPass:
       no decode entry names;
     * a block with an ``engine`` entry launched at least one kernel of that family.  Which kernels and how many is the
       operation's plan for the call and is printed, never gated;
-    * a kernel of cuDNN Frontend in a call whose block declares none fails by the call's name.
+    * a kernel of cuDNN Frontend in a call whose block declares none fails by the call's name;
+    * what the pass itself launches behind its last block call (``tail``: the copy of the last row of every sequence
+      into the state's buffer, a kernel of PyTorch's where the rows are not one block of memory) is PyTorch's own:
+      a kernel there that no pattern names, or one of another family, fails.
 
     The launch shape of no kernel is compared: no row of a pass states one.  Where the records cannot be had, or the
     host reads do not cut them into the calls of the wiring, nothing was observed and the check says why."""
@@ -417,6 +421,7 @@ class TracedPass:
     sites: List[Site]
     calls: List[List[Launch]] = field(default_factory=list)
     missing: str = ""  # why there are no records, or why they are not the calls of the pass
+    tail: List[Launch] = field(default_factory=list)  # the records behind the last ended call: the pass's own
 
     @classmethod
     def of(cls, sites: Sequence[Site], records: Sequence[Launch], missing: str = "") -> "TracedPass":
@@ -424,10 +429,10 @@ class TracedPass:
         if not records:
             return cls(sites, [], missing or "the profiler recorded no kernel activity on this GPU")
         calls, rest, sized = split_calls(records)
-        if len(calls) != len(sites) or any(record.kind != COPY for record in rest):
+        if len(calls) != len(sites):
             how = "" if sized else " (the records carry no copy sizes: every host read was taken as the end of a call)"
             return cls(sites, [], f"the records show {len(calls)} ended block calls for the {len(sites)} calls of a pass{how}")
-        return cls(sites, calls)
+        return cls(sites, calls, tail=list(rest))
 
     def launched(self, index: int) -> Counter:
         """Of call ``index``: the names of the cuDNN Frontend kernels it launched, with their counts."""
@@ -462,6 +467,14 @@ class TracedPass:
             for kernel_id in engine:
                 if not found[kernel_id]:
                     wrong.append(f"{site.name}: no kernel of {site.entry} was launched ({kernel_id}: none among {sum(found.values())} launches)")
+        for record in self.tail:  # behind the last block call the pass writes its last rows into the state: PyTorch's own, by name
+            if record.kind == COPY or COPY_NODE.match(record.name):
+                continue
+            kernel_id = canonical(record)
+            if not kernel_id:
+                wrong.append(f"behind the last block call: launched a kernel that no pattern names: {_short(record.name)}")
+            elif kernel_id != "pytorch" and FAMILY_OF.get(kernel_id) != "pytorch":
+                wrong.append(f"behind the last block call: launched {kernel_id} ({_short(record.name)}), which is no block's and not PyTorch's")
         return (FAIL if wrong else PASS), wrong
 
     def summary(self) -> str:
@@ -474,6 +487,9 @@ class TracedPass:
         if engines:
             served = sum(bool(self.launched(index)) for index in engines)
             text += f"; {served} of {len(engines)} calls of an operation with an engine of its own launched its kernels"
+        behind = sum(record.kind != COPY and not COPY_NODE.match(record.name) for record in self.tail)
+        if behind:
+            text += f"; {behind} launch{'es' if behind != 1 else ''} of the pass's own behind its last call, held to PyTorch's families"
         return text
 
     def details(self) -> List[str]:

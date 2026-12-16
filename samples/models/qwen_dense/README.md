@@ -2256,8 +2256,10 @@ pass of chains computes -- so the byte lines keep their gate. Three things follo
   one kernel of the operation's engine (`cudnn_kernel_cutlass_frost_gdn_...`, the id `gdn_forward`), and a kernel of
   that engine in any other call fails by the call's name. Which kernels the engine launches for a call, and how
   many, is its plan for the call's shape: they are printed with their counts and never gated, so a later default of
-  the operation does not fail the check. Where the records cannot be had or cut, nothing was observed, and the line
-  says why.
+  the operation does not fail the check. What the pass itself launches behind its last block call -- the copy of
+  the last row of every sequence into the state, a kernel of PyTorch's at several sequences -- is held to PyTorch's
+  families and counted on the first line. Where the records cannot be had or cut, nothing was observed, and the
+  line says why.
 
 One sequence alone against the same sequence among several is not run for a pass: the row names no GPU class on
 which the operation in its default form is batch-invariant.

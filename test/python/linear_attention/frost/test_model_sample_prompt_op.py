@@ -27,7 +27,10 @@ weights:
   route with the pass on reference chains is printed beside it for scale.
 
 The cells run where the row serves: compute capability 10.x with the CuTe DSL the operation's engine needs.  Elsewhere
-they skip by name -- uncovered there, not passing."""
+they skip by name -- uncovered there, not passing.  Every cell prints its run's lines to the test's captured output
+(``-rP`` shows them for a passing cell): the distances, the counts of equal ids and the kernels of a run are read
+there.  Where the profiler gives no records the kernel check of a pass says so and the cell holds the rest; records
+that could not be cut into the calls of a pass fail the cell -- that is the check's own defect, not the profiler's."""
 
 import re
 
@@ -168,6 +171,7 @@ def _a_pass_holds(out, sequences, calls, parts, layers=LAYERS, recurrent=RECURRE
     # one traced pass: every call of the operation launched kernels of its engine
     kernels = [line for line in body if line.startswith("  kernels, a pass   ")]
     assert len(kernels) == 1 and kernels[0].endswith(("    PASS", "    NOT OBSERVED")), kernels
+    assert "the records show " not in kernels[0], f"the records of the traced pass were not cut into its calls: {kernels[0]}"
     if kernels[0].endswith("    PASS"):
         assert f"; {recurrent} of {recurrent} calls of an operation with an engine of its own launched its kernels" in kernels[0], kernels[0]
         launched = [line for line in body if line.startswith(f"    {BLOCK} (layer") and f": {ENTRY} launched " in line]
@@ -193,7 +197,8 @@ def test_a_prompt_pass_of_one_sequence_runs_its_recurrence_on_the_operation():
     cases = [[2], [64], [65], [1024], [1]]
     out = _passes(1, cases)
     assert f"the row of {BLOCK}: {KEY}, band gdn_prompt_op, form ()" in out, "the default form: the row carries no field of the operation"
-    kept = [_a_pass_holds(out, 1, calls, f"{calls[0]} tokens") for calls in cases[:-1]]
+    print(out)  # the run's lines, for a reader of the captured output (-rP)
+    kept = [_a_pass_holds(out, 1, calls, f"{calls[0]:,} tokens") for calls in cases[:-1]]
     _one_token_is_a_decode_step(out, 1)
     frost_routing.measured("model sample qwen_dense prompt pass on the operation, 1 sequence: the passes", "; ".join(kept))
 
@@ -203,6 +208,7 @@ def test_a_prompt_pass_of_four_sequences_runs_its_recurrence_on_the_operation():
     calls of 64 tokens: two passes, the second from the state and the history the first left in the slots."""
     cases = [[2], [64], [65], [256], [64, 64]]
     out = _passes(4, cases)
+    print(out)  # the run's lines, for a reader of the captured output (-rP)
     kept = [_a_pass_holds(out, 4, calls, f"{calls[0]} tokens") for calls in cases[:-1]]
     kept.append(_a_pass_holds(out, 4, [64, 64], "2 x 64 tokens"))
     frost_routing.measured("model sample qwen_dense prompt pass on the operation, 4 sequences: the passes", "; ".join(kept))
@@ -337,6 +343,7 @@ def test_the_decode_and_the_verify_step_behind_a_pass_read_the_state_the_operati
     key = "model sample qwen_dense prompt pass on the operation: decode steps and a verify step behind it, stack fe-entries"
     fields = dict(sequences=sequences, tokens=tokens, run=run, steps=steps, window=window, layers=LAYERS)
     out = area._program(HAND_OVER_PROGRAM, "[hand-over]", key, "run of a pass, decode steps and a verify step", **fields)
+    print(out)  # the run's lines, for a reader of the captured output (-rP)
     lines = out.splitlines()
     # the run's own checks: the steps behind the pass, the row judged in the pass fed again, the pass traced on its own
     assert f"checks (1 sequence, {run} steps: {run} decode; behind a prompt of {tokens} tokens fed as {tokens} tokens)" in lines
@@ -351,6 +358,7 @@ def test_the_decode_and_the_verify_step_behind_a_pass_read_the_state_the_operati
     assert f"    the prompt's passes: {tokens} tokens fed as {tokens} tokens in front of the traced window, their kernels not observed" in lines
     kernels = [line for line in lines if line.startswith("  kernels, a pass   ")]
     assert len(kernels) == 1 and kernels[0].endswith(("    PASS", "    NOT OBSERVED")), kernels
+    assert "the records show " not in kernels[0], f"the records of the traced pass were not cut into its calls: {kernels[0]}"
     if kernels[0].endswith("    PASS"):
         assert f"; {RECURRENT} of {RECURRENT} calls of an operation with an engine of its own launched its kernels" in kernels[0], kernels[0]
     # the hand-over: the fused decode step and the fused verify step on what the operation wrote

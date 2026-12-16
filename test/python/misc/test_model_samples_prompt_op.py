@@ -599,7 +599,10 @@ def test_the_kernel_check_of_a_traced_pass_on_written_out_records():
     fails by the call's name: a call of the operation without a kernel of its engine; a kernel of the engine in a
     call of a chain; a kernel no pattern names.  A host read of the operation's own stays in its call where the
     records carry sizes; where they do not, every read ends a call, the calls are no longer those of the pass, and
-    nothing was observed -- said, not passed."""
+    nothing was observed -- said, not passed.  What the pass itself launches behind its last block call -- the copy
+    of the last row of every sequence into the state, a kernel of PyTorch's at several sequences -- is held to
+    PyTorch's families and counted on the first line: a kernel of cuDNN Frontend there, or one no pattern names,
+    fails."""
     from model_samples import census, tie_out
 
     with _the_operation_is(_recurrence()):
@@ -661,6 +664,23 @@ def test_the_kernel_check_of_a_traced_pass_on_written_out_records():
         "sizes: every host read was taken as the end of a call)"
     )
     assert census.TracedPass.of(sites, [], "the profiler failed").summary() == "of a prompt pass not observed: the profiler failed"
+
+    # behind the last block call: the pass's own copy of the last rows
+    def behind(*names, kind="kernel"):
+        records = _records(census, sites)
+        at = records[-1].end
+        return census.TracedPass.of(sites, records + [census.Launch(name, kind, at + 1.0 + i, at + 1.5 + i) for i, name in enumerate(names)])
+
+    own = behind(CHAIN_KERNEL)
+    assert own.judge() == (census.PASS, []) and len(own.tail) == 1
+    assert own.summary() == traced.summary() + "; 1 launch of the pass's own behind its last call, held to PyTorch's families"
+    assert own.details() == traced.details()
+    copied = behind("Memcpy DtoD (Device -> Device)", kind=census.COPY)
+    assert copied.judge() == (census.PASS, []) and copied.summary() == traced.summary(), "a copy is no launch"
+    status, sentences = behind(CHAIN_KERNEL, ENGINE).judge()
+    assert status == census.FAIL and sentences == [f"behind the last block call: launched gdn_forward ({ENGINE!r}), which is no block's and not PyTorch's"]
+    status, sentences = behind("a_kernel_of_no_family").judge()
+    assert status == census.FAIL and sentences == ["behind the last block call: launched a kernel that no pattern names: 'a_kernel_of_no_family'"]
     assert census.TracedPass.of(sites, []).missing == "the profiler recorded no kernel activity on this GPU"
     # the table of a plan says how the row's kernels are checked
     assert "by name, at least one a call: the operation's own plan, printed" in census.table(plan)
