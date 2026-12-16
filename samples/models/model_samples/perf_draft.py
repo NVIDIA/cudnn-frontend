@@ -75,7 +75,11 @@ DEFINITIONS = {
         "timed requests",
     ),
     "step": ("ms", "the time between the host reads of two consecutive steps of a timed request: the draft passes, one verify step, one host read"),
-    "tokens_per_step": ("tokens", "the new tokens a step of a timed request yields: the drafted tokens it kept and one more"),
+    "tokens_per_step": (
+        "tokens",
+        "the new tokens of a timed request behind its first, divided by its steps: a step yields the drafted tokens it kept and one more, and what "
+        "the last step yields behind the request's count is not emitted",
+    ),
     "kept_per_step": ("tokens", "the drafted tokens a step of a timed request kept, of the run's count of draft tokens"),
     "time_to_first_token": (
         "ms",

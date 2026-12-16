@@ -2108,20 +2108,27 @@ and the kernel check passed over 10 traced steps, with 17 of the 20 block calls 
 5.7 GiB. Without FlashInfer installed the same command ended in `[02] SKIP flashinfer.gemm.bmm_fp8 needs
 flashinfer-python 0.7.2.post1, which is not installed: ...` before anything was loaded, exit code 0.
 
-**The last run of this recipe with a checkpoint** is the one with four blocks of the drafter on kernels, on `native`
-(2026-12-15; cuDNN Frontend 1.36.0, CuTe DSL 4.8.0, PyTorch 2.14.0, FlashInfer 0.7.2.post1; the same checkpoint,
-command, prompt and list as the runs below; compute capability 10.0, 148 SMs; a shared GPU: correctness only). It
-ended in `[02] PASS` at the end token: 230 new tokens in 83 steps, 2.81 kept tokens a step; 24, 17, 18, 9, 5 and 10
-steps kept one to six tokens; the first drafted token was accepted in 59 of 83 steps, the second in 42 of those 59,
-the third in 24 of 42, the fourth in 15 of 24, the fifth in 10 of 15; ids hash `e40d030b6c26`. `position`, `prompt`,
-`recorded`, `rejected rows`, `drafter cache` and `draft proposals` passed on the first 16 steps, the four blocks of
-the drafter's passes were inside their bands, and the kernel check passed over 16 traced steps. With three of the four
-on kernels and the drafter's attention preparation on its reference chain, the same command on the same day wrote the
-same 230 tokens in 85 steps: 2.74 kept tokens a step; 20, 24, 20, 8, 5 and 8 steps kept one to six tokens; 65 of 85,
-41 of 65, 21 of 41, 13 of 21 and 8 of 13. The two runs differ in that one row of the drafter's table; what in it moves
-the drafter's proposals was not separated by a run. The verify step decides the tokens, so the text is the same, and
-one prompt says nothing about which row set keeps more: a kept-token figure is a figure of the drafter's row set as
-well as of the model's.
+**The last run of this recipe with a checkpoint** is the one with seven blocks of the drafter on kernels, on `native`:
+the four of the run before it, the attention core and the head on the library's kernels, and the token choice of the
+65,536-id list on `cudnn.RowArgmaxDecode` (2026-12-16; cuDNN Frontend 1.36.0, CuTe DSL 4.8.0, PyTorch 2.14.0,
+FlashInfer 0.7.2.post1; the same checkpoint, command, prompt and list as the runs below; compute capability 10.0,
+148 SMs; a shared GPU: correctness only). It ended in `[02] PASS` at the end token: 230 new tokens in 82 steps, 2.84
+kept tokens a step; 20, 20, 19, 8, 6 and 9 steps kept one to six tokens; the first drafted token was accepted in 62 of
+82 steps, the second in 42 of those 62, the third in 23 of 42, the fourth in 15 of 23, the fifth in 9 of 15; ids hash
+`e40d030b6c26`. `position`, `prompt`, `recorded`, `rejected rows`, `drafter cache` and `draft proposals` passed on the
+first 16 steps and the seven blocks of the drafter's passes were inside their bands: the attention core at 0.624 of
+its bound at the largest, the head within one bf16 unit, the 160 bytes of the token choice's ids those of the
+reference. The kernel check passed over 16 traced steps, 524 launches of a step on exact rows, the token choice's five
+among them. The same run on a GB200 (compute capability 10.0, 152 SMs) printed the same counts and the same ids hash.
+
+The run before it had four blocks of the drafter on kernels (2026-12-15, the same command and class): the same 230
+tokens in 83 steps, 2.81 kept tokens a step; 24, 17, 18, 9, 5 and 10 steps kept one to six tokens; 59 of 83, 42 of 59,
+24 of 42, 15 of 24 and 10 of 15. With three of the four on kernels and the drafter's attention preparation on its
+reference chain, the same command on that day wrote the same 230 tokens in 85 steps: 2.74 kept tokens a step; 20, 24,
+20, 8, 5 and 8 steps kept one to six tokens; 65 of 85, 41 of 65, 21 of 41, 13 of 21 and 8 of 13. Each of these runs
+differs from the one before it in rows of the drafter's table; what in them moves the drafter's proposals was not
+separated by a run. The verify step decides the tokens, so the text is the same, and one prompt says nothing about
+which row set keeps more: a kept-token figure is a figure of the drafter's row set as well as of the model's.
 
 The runs before it had every block of the drafter on its reference chain. Those with the model's attention preparation
 on its entry, on `native` and on `fe-entries` (2026-11-20; the same checkpoint, command, prompt and list as the two runs

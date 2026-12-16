@@ -445,7 +445,8 @@ and are usage errors by their own sentences; a flag of the mode without `--perf`
 read of the first new token to the host read of its last step; the run's rate is formed from the median of that time
 per token over the timed requests. It is never formed from a step: a step yields between one new token and one more
 than the count of draft tokens, and the screen prints the step-to-step interval and the new tokens per step beside
-the rate. The time to first token is from the request handed to the session to the first new token on the host --
+the rate. A request ends at its count of new tokens: what its last step yields behind that count is not emitted and
+not counted, so the new tokens per step of a short request are fewer than the kept tokens and one. The time to first token is from the request handed to the session to the first new token on the host --
 the prompt's decode steps, each but the first behind one pass of the drafter.
 
 **What a run calls itself.** Every step of a run with draft tokens is launched from Python: the drafter's passes and
