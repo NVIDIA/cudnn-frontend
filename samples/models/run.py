@@ -800,7 +800,7 @@ def _check(session, plain, tie_out, produced, scheduled, stream, prompt_tokens, 
 DRAFTER_BY_TABLE = "the drafter runs on the rows of its own table"
 DRAFTER_ON_CHAINS = "the drafter runs on reference blocks"
 #: why a block of the drafter is on its chain: the rows of the drafter's table that serve this run -- its stack, its GPU class,
-#: its widths -- name no kernel for the block.  It says nothing about which kernels exist
+#: its widths, its row counts -- name no kernel for the block.  It says nothing about which kernels exist
 NO_KERNEL_ROW = "the drafter's table names no kernel for them in this run"
 
 

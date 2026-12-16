@@ -1284,9 +1284,10 @@ that take or form one scale per row:
 
 These four rows name compute capability 10.0 alone, the class they have been run on; on compute capability 10.3 and
 10.7 those blocks are their chains, and on 12.x every block of a pass is. No row of these four launches inside a
-dependent-launch chain (`PDL False`). The attention core, SiLU x up, the output head and the token choice have no
-kernel row: they are reference chains on every stack and every GPU class, and the embedding lookup is PyTorch's
-gather.
+dependent-launch chain (`PDL False`); the one launch of a pass that waits for one of theirs is the final norm's, a
+dependent launch (`PDL True`) behind the down multiply, and it waits for the end of that ordinary launch. The
+attention core, SiLU x up, the output head and the token choice have no kernel row: they are reference chains on
+every stack and every GPU class, and the embedding lookup is PyTorch's gather.
 
 A session resolves the table twice -- at one row per sequence and at the rows of a verify step, where the body of the
 first pass behind such a step runs -- and holds the two answers to one another: one row serves a block at both row
@@ -1441,15 +1442,13 @@ nearest values' scale and the codes that are the other value's, and fails on a s
 a code of neither value and on the other value's code beyond the margin. The residual stream the norm leaves is
 compared byte for byte.
 
-One row serves a block in every pass. A session resolves the drafter's table at one row per sequence and at the rows
-of the first pass behind a verify step (S x T): an entry claims, builds and compiles at both counts.
-Where that pass has more rows than a kernel row serves, the block is on its chain in every pass of that session --
-the multiply from 33 rows (T above 32), the gate from 161 -- so that a block has one row whatever the pass; the plan
-table shows it. The checks of a run with a kernel row in the drafter's plan judge the drafter's blocks under a line
-of their own ("the drafter's passes:"), teacher-forced like the model's, against the drafter's plan on the stack
-`reference`; the kernel check holds every call of every pass to the entry's own launch facts at the rows of that
-call (the first pass of a traced step has the step's rows, behind the prompt one per sequence; a row-wise kernel's
-grid is its row count and the multiply is another kernel per count).
+One row serves a block in every pass: the paragraph "A session resolves the table twice", under the second table
+above, says how the two row counts are held to one another and from which row count a block is on its chain, and
+the plan table shows it. The checks of a run with a kernel row in the drafter's plan judge the drafter's blocks
+under a line of their own ("the drafter's passes:"), teacher-forced like the model's, against the drafter's plan on
+the stack `reference`; the kernel check holds every call of every pass to the entry's own launch facts at the rows
+of that call (the first pass of a traced step has the step's rows, behind the prompt one per sequence; a row-wise
+kernel's grid is its row count and the multiply is another kernel per count).
 
 The drafter keeps the bf16 copies of its five weights on these rows too: the chains of the other stacks and the
 reference of the checks multiply on them. And `--stack native` or `fe-entries` on another GPU class than compute

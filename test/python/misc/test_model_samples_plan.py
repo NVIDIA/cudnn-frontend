@@ -161,7 +161,7 @@ def test_the_drafters_plan_its_table_and_its_keys():
         assert [kernel.serves_class(cc) for cc in ((8, 0), (10, 0), (10, 3), (12, 1))] == [False, True, False, False], "the class the row was run on"
         assert kernel.serves_run(1, 1) and kernel.serves_run(1, served[1]) and not kernel.serves_run(1, served[1] + 1), "the rows its entry serves"
         assert dict(kernel.form)["PDL"] is False and dict(kernel.form)["PDL_RELEASE"] is False, "an ordinary launch"
-    # the row in front of it, for the four blocks that have one: an entry of the package on the two checked stacks, on its GPU classes, at
+    # the row in front of it, for the four blocks of ``entries``: an entry of the package on the two checked stacks, on its GPU classes, at
     # 1 to 1,024 rows and the published width, in a form the kernel check holds it to
     for block, key in entries.items():
         row = table[block][0]
