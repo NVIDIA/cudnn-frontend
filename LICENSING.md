@@ -57,6 +57,12 @@ BSD-3-Clause Blackwell/SM107 chunked GDN prefill kernel and tile scheduler (`SPD
 on `prefill_bt64.py` and `prefill_tile_scheduler.py`). Entry 12 in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)
 identifies the sources.
 
+The batch-invariant softmax, log-softmax and token log-probability operators (the row class `lse.row`) in
+`python/cudnn/sampling/batch_invariant/`, and their exact CPU models, Lean model, case generator and tests in
+`test/python/sampling/cutedsl/`, adapt FlashInfer's Apache-2.0 batch-invariant sampling package
+(`flashinfer/batch_invariant/sampling/`) with its Lean model and tests. They retain the upstream Apache-2.0 license and
+attribution; entry 12 in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) identifies the sources.
+
 ## Apache-2.0 modifications to existing licensed code
 
 The OSS warning cleanup licenses its NVIDIA modifications under Apache-2.0,
