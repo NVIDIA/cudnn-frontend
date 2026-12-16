@@ -285,15 +285,12 @@ class KvLoopBounds(NamedTuple):
 
 
 def _div_up(a, b: int):
-    """ceil(a / b) for a of either sign and a positive Python-int b.
+    """ceil(a / b) for ``a`` above INT32_MIN and a positive Python-int b, as ``-floor(-a / b)``.
 
-    Never forms ``a + b - 1``, which leaves Int32 for ``a`` near INT32_MAX. A power-of-two ``b`` (the tile sizes, most page sizes)
-    takes shifts and a mask; otherwise floor ``//`` only, since DSL Int32 ``%`` truncates toward zero, unlike ``//``."""
-    if b & (b - 1) == 0:
-        k = b.bit_length() - 1
-        return (a >> k) + (((a & (b - 1)) + (b - 1)) >> k)
-    q = a // b
-    return q + (a - q * b + (b - 1)) // b
+    Never forms ``a + b - 1``, which leaves Int32 for ``a`` near INT32_MAX; DSL Int32 ``//`` floors (its ``%`` does not).
+    One floor division, a shift for a power-of-two ``b``, and no extra live value: a wider form costs the d256 forward
+    a stack frame."""
+    return -((-a) // cutlass.Int32(b))
 
 
 def _floor_divmod(a, b: int):
