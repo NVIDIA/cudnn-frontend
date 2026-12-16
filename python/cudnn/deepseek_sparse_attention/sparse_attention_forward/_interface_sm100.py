@@ -125,6 +125,10 @@ def _compile_kernel(
     device: torch.device,
 ):
     """Compile both variants through their shared flat-tensor call contract."""
+    # PyTorch allows any outer stride for a single query. CuTe needs a
+    # compact stride order at compile time, even when that stride is unused.
+    if out.shape[0] == 1:
+        out = out.as_strided(out.shape, _contiguous_strides(out.shape))
     return cute.compile(
         kernel_obj,
         to_cute_tensor(q, divisibility=q.shape[-1]),

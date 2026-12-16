@@ -293,6 +293,7 @@ A read past a caller tensor's end usually lands in a neighbouring allocation and
 - When retiring a fake-tensor builder, move negative guards to `cute.runtime.make_fake_tensor` / `make_fake_compact_tensor`; patching a deleted helper with `raising=False` proves nothing.
 - After a kernel consolidation, trace each public wrapper to the kernel it compiles and run regressions through the public wrapper.
 - Keep earlier PTX probe arguments live when parameter positions matter. Measure launch counts with a launch-counter test.
+- Exercise caller-provided contiguous outputs with a zero stride on a singleton axis both before and after compiling with a regular output. A warm cache can hide CuTe stride-order failures (`test_DSA_sparse_attention_forward_singleton_output`).
 - Unchanged device-function ASTs do not imply unchanged code; a unit-stride fast path also exercises nonunit strides (`test_d256_paged_host_rebinds_table_column_stride`).
 - Compiled DSL call arity excludes `cutlass.Constexpr` parameters and the stream keyword (`test_every_combine_call_site_matches_the_compiled_arity`).
 - A standalone FROST adapter compiles at plan time: every driver calls `compile()` before `execute()`. Detector: an `.execute(` without a preceding `.compile(` in the same driver (`sdpa/frost/test_sdpa_fwd_sparse_sm107.py`, `sdpa/frost/sparse_item_sequences.py`).

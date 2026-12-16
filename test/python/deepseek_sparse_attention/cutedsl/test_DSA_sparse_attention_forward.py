@@ -237,6 +237,34 @@ def test_DSA_sparse_attention_forward_empty_wrapper_and_support_contract():
         DSA.SparseAttentionForward(bad_q, bad_kv, topk_idxs).check_support()
 
 
+@pytest.mark.L1
+@pytest.mark.parametrize("heads", [64, 96, 128])
+def test_DSA_sparse_attention_forward_singleton_output(heads, monkeypatch):
+    """A contiguous one-query output may have a zero outer stride even on the first launch."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("SM100-family GPU required")
+    from cudnn import DSA
+    from cudnn.deepseek_sparse_attention.sparse_attention_forward import _interface_sm100
+
+    q = torch.zeros((1, heads, 576), device="cuda", dtype=torch.bfloat16)
+    kv = torch.ones((512, 576), device=q.device, dtype=q.dtype)
+    indices = torch.arange(512, device=q.device, dtype=torch.int32).unsqueeze(0)
+    plan = DSA.SparseAttentionForward(q, kv, indices)
+    assert plan.check_support()
+    plan.compile()
+
+    singleton = torch.empty_strided((1, heads, 512), (0, 512, 1), device=q.device, dtype=q.dtype)
+    compact = torch.empty(singleton.shape, device=q.device, dtype=q.dtype)
+    for outputs in ((singleton, compact), (compact, singleton)):
+        monkeypatch.setattr(_interface_sm100, "_compile_cache", {})
+        for out in outputs:
+            out.fill_(float("nan"))
+            result = plan.execute(q, kv, indices, out=out)
+            assert result[0] is out
+            assert torch.all(out == 1)
+        assert len(_interface_sm100._compile_cache) == 1
+
+
 @pytest.mark.L0
 @pytest.mark.parametrize("total_s_q,total_s_kv,logical_topk", [(0, 3, 5), (2, 3, 0), (2, 0, 5)])
 def test_DSA_sparse_attention_forward_zero_size_paths(total_s_q, total_s_kv, logical_topk):
