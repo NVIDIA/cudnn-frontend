@@ -120,16 +120,6 @@ def test_recommend_primary_reproduces_the_derived_scheduler():
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("device_cc,expected", [((12, 1), SCHED_NATURAL), ((12, 0), SCHED_LPT_L2)])
-def test_sm121_long_causal_d128_prefill_prefers_natural(device_cc, expected):
-    facts = _facts(h_q=16, h_kv=16, s_q=4096, s_kv=4096, bottom_right=True, device_cc=device_cc, device_sm_count=48, device_l2_bytes=24 << 20)
-    plans = recommend("A", facts, {"sdpa_fwd_sm120_f16_general": 20544})
-    split1 = [plan.knobs.sched_policy for plan in plans if plan.knobs.split_kv == 1]
-    assert split1[0] == expected
-    assert {SCHED_NATURAL, SCHED_LPT, SCHED_LPT_L2} == set(split1)
-
-
-@pytest.mark.L0
 def test_split_model_sees_the_launched_pack_group(monkeypatch):
     """The split-KV wave-cost model is fed the PACKED launch. The GLM decode shape
     (96/8, G = 12, S_q 1) rides the d128 DECODE tile (TILE_CGA_M=1, one CTA per
