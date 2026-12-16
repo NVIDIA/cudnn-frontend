@@ -16,6 +16,8 @@ from .prepared import BwdLaunchSpec, Operand, PreparedBwdLaunch
 ROLES = ("o", "do", "stats", "sink", "dsink", "seq_q", "ragged_o", "ragged_do", "ragged_stats")
 # The partials grid is (chunks, H_q): H_q rides grid.y.
 MAX_HEADS = 65535
+# Tokens per partials CTA; the kernel's token cursors are int32, through the last chunk's end.
+CHUNK_TOKENS = 64
 ATTRIBUTES = ("o", "do", "stats", "sink_token", "dsink", "seq_len_q", "ragged_o", "ragged_do", "ragged_stats")
 _WORKSPACE_ALIGNMENT = 256
 
@@ -26,6 +28,12 @@ def _span(shape, strides):
 
 def _dtype_name(torch_dtype) -> str:
     return str(torch_dtype).split(".")[-1]
+
+
+def _tokens(facts) -> int:
+    b, s = int(facts.b), int(facts.s_q)
+    total = int(facts.max_total_seq_len_q or 0) if facts.thd else 0
+    return min(b * s, total) if total else b * s
 
 
 def uses_pass(capabilities, facts) -> bool:
@@ -42,6 +50,9 @@ def port_mismatch(facts):
     h = int(facts.h_q)
     if h > MAX_HEADS:
         return f"the dSink pass serves H_q <= {MAX_HEADS}; got {h}"
+    tokens = _tokens(facts)
+    if -(-tokens // CHUNK_TOKENS) * CHUNK_TOKENS > 2**31 - 1:
+        return f"the dSink pass serves fewer than 2**31 query tokens; got {tokens}"
     if facts.has_sink and h > 1 and int(facts.sink_t.get_stride()[1]) < 0:
         return "sink_token needs a non-negative head stride"
     if not facts.has_dsink:
@@ -61,10 +72,13 @@ class SinkGradLaunch:
 
     ordered_lane = False
 
-    def __init__(self, main, sink_pass, offset):
+    def __init__(self, main, sink_pass, offset, gradients):
         self.main = main
         self.sink_pass = sink_pass
         self.offset = offset
+        # (name, uid, declared bytes, itemsize) of dQ / dK / dV, which the main chain writes before the pass reads its scratch.
+        self._gradients = gradients
+        self._gradient_indices = None
 
     @property
     def spec(self):
@@ -79,8 +93,23 @@ class SinkGradLaunch:
         # main chain writes any gradient, and no pass operand may sit in the main chain's scratch.
         whole = (workspace_ptr, self.offset + self.sink_pass.spec.workspace_bytes)
         frame = self.sink_pass.bind(pack, workspace_ptr + self.offset, stream_int, workspace_guard=whole)
+        self._check_gradients(pack, workspace_ptr + self.offset)
         self.main.execute(pack, workspace_ptr, stream, stream_int)
         self.sink_pass.spec.fn(*frame)
+
+    def _check_gradients(self, pack, scratch_ptr):
+        """The main chain guards its own carve; this guards the pass's scratch against dQ / dK / dV."""
+        from cudnn.sdpa.fwd.prepared import facts_of_roles
+
+        scratch_bytes = self.sink_pass.spec.workspace_bytes
+        if scratch_bytes <= 0:
+            return
+        if self._gradient_indices is None:
+            self._gradient_indices = [pack.index_of(uid) for _, uid, _, _ in self._gradients]
+        for (name, _, declared, itemsize), f in zip(self._gradients, facts_of_roles(pack, self._gradient_indices)):
+            extent = min(declared, f.span * itemsize) if f.span >= 0 else declared
+            if f.ptr < scratch_ptr + scratch_bytes and scratch_ptr < f.ptr + extent:
+                raise ValueError(f"sdpa_bwd_dsink_pass: caller workspace overlaps {name}")
 
 
 def build_launch(facts, ports, stats_geom, ragged, main, main_workspace_bytes, device_index):
@@ -94,7 +123,7 @@ def build_launch(facts, ports, stats_geom, ragged, main, main_workspace_bytes, d
     b, h, s = int(facts.b), int(facts.h_q), int(facts.s_q)
     thd = bool(facts.thd)
     io = ga.to_torch_dtype(facts.dtype)
-    tokens = min(b * s, int(facts.max_total_seq_len_q)) if thd and facts.max_total_seq_len_q else b * s
+    tokens = _tokens(facts)
 
     def port(name, dim, stride, dtype, itemsize, ragged_key):
         """``(operand, (span, stride_b, stride_h, stride_s, multiplier))`` of one row-addressed port."""
@@ -160,4 +189,8 @@ def build_launch(facts, ports, stats_geom, ragged, main, main_workspace_bytes, d
         ragged_stats=ragged["stats"][0] if ragged_ops[2] is not None else None,
     )
     offset = -(-int(main_workspace_bytes) // _WORKSPACE_ALIGNMENT) * _WORKSPACE_ALIGNMENT
-    return SinkGradLaunch(main, PreparedBwdLaunch(spec, binding), offset), offset + workspace
+    gradients = []
+    for name, t in (("dq", facts.dq_t), ("dk", facts.dk_t), ("dv", facts.dv_t)):
+        if t is not None:
+            gradients.append((name, t.get_uid(), _span(t.get_dim(), t.get_stride()) * io.itemsize, io.itemsize))
+    return SinkGradLaunch(main, PreparedBwdLaunch(spec, binding), offset, tuple(gradients)), offset + workspace

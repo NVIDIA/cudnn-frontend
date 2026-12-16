@@ -5,7 +5,8 @@
 O and Stats come from an FP64 reference, so no forward engine is involved and every arch with a FROST sink row runs.
 Dense BSHD and packed THD whose sequences sit at ragged offsets with gaps between them; the gaps hold finite garbage
 that would show in dSink if read. dSink sums over every sequence, so it is not batch-isolated; dQ / dK / dV isolation
-is ``test_sdpa_bi_fwd_det_bwd.py``'s.
+is ``test_sdpa_bi_fwd_det_bwd.py``'s. A cell no FROST row serves is named by ``_gap`` and skips with that reason; any
+other decline, or a graph with no FROST plan, fails.
 """
 
 import math
@@ -26,6 +27,45 @@ THD_LENS = (300, 1, 129)
 GAP = 7
 GARBAGE = 1.0e4
 IO = cudnn.data_type.BFLOAT16
+
+
+def _gap(kind, d):
+    """Why no deterministic FROST sink backward serves this cell on this arch, or None when one must."""
+    if _SM == 86 and d == 256:
+        return "SM86: sdpa_bwd_sm80_f16_two_subgroup stops at D128 on SM86"
+    if kind == "thd" and _SM == 90:
+        return "packed THD on SM90: sdpa_bwd_sm90 serves dense graphs only"
+    if kind == "thd" and _SM == 107:
+        return "packed THD on SM107: the deterministic FROST rows at D128 / D256 serve dense graphs only"
+    if kind == "thd" and _SM // 10 == 12:
+        return "packed THD on SM12x: no deterministic backward plan from the backend or the SM120 rows (GitHub #3659)"
+    return None
+
+
+def _frost_plans(case):
+    """The graph and the FROST plans that build for it; skips a ``_gap`` cell, fails any other cell without one."""
+    gap = _gap(case.kind, case.d)
+    try:
+        g, p, vp = case.graph()
+    except cudnn.cudnnGraphNotSupportedError:
+        if gap:
+            pytest.skip(gap)
+        raise
+    plans = []
+    for i in range(len(g.plans)):
+        if not is_python_engine(g.plans[i].engine_id):
+            continue
+        try:
+            g.select_plan(i)
+            g.check_support()
+            g.build_plans()
+        except cudnn.cudnnGraphNotSupportedError:
+            continue
+        plans.append(i)
+    if not plans and gap:
+        pytest.skip(gap)
+    assert plans, f"SM{_SM} {case.kind} D{case.d}: no FROST deterministic sink backward plan"
+    return g, p, vp, plans
 
 
 def _io(dtype):
@@ -135,23 +175,7 @@ class _Case:
 @pytest.mark.parametrize("kind", ["dense", "thd"])
 def test_frost_dsink_repeats_and_matches_fp64(kind, d):
     case = _Case(kind, d, torch.bfloat16)
-    try:
-        g, p, vp = case.graph()
-    except cudnn.cudnnGraphNotSupportedError:
-        pytest.skip(f"no deterministic sink backward plan on SM{_SM} for {kind} D{d}" + (" (GitHub #3659)" if kind == "thd" and _SM // 10 == 12 else ""))
-    plans = []
-    for i in range(len(g.plans)):
-        if not is_python_engine(g.plans[i].engine_id):
-            continue
-        try:
-            g.select_plan(i)
-            g.check_support()
-            g.build_plans()
-        except cudnn.cudnnGraphNotSupportedError:
-            continue
-        plans.append(i)
-    if not plans:
-        pytest.skip(f"no FROST deterministic sink backward plan on SM{_SM} for {kind} D{d}")
+    g, p, vp, plans = _frost_plans(case)
     scale = case.dsink.abs().max().item()
     for i in plans:
         name = g.get_plan_name_at_index(i)
@@ -228,42 +252,42 @@ def test_pass_rows_decline_heads_past_grid_y(monkeypatch):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("bad", ["short_dsink", "sink_in_workspace"])
+def test_pass_declines_tokens_past_int32():
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.bwd.dsink_pass import port_mismatch
+
+    assert port_mismatch(ga.analyze(_admission_graph(s=2**30 - 32, d=64))) is None
+    assert "2**31" in port_mismatch(ga.analyze(_admission_graph(s=2**30, d=64)))
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("bad", ["short_dsink", "sink_in_workspace", "dq_in_pass_scratch"])
 def test_composite_refuses_bad_sink_binding_before_writing(bad):
-    """The pass's binding is checked against the whole caller workspace before the row's chain writes a gradient."""
+    """The pass's binding is checked against the whole caller workspace, and dQ / dK / dV against the pass's scratch,
+    before the row's chain writes a gradient."""
     case = _Case("dense", 128, torch.bfloat16)
-    try:
-        g, p, vp = case.graph()
-    except cudnn.cudnnGraphNotSupportedError:
-        pytest.skip(f"no deterministic sink backward plan on SM{_SM}")
-    frost = [i for i in range(len(g.plans)) if is_python_engine(g.plans[i].engine_id)]
-    plans = []
-    for i in frost:
-        try:
-            g.select_plan(i)
-            g.check_support()
-            g.build_plans()
-            plans.append(i)
-        except cudnn.cudnnGraphNotSupportedError:
-            continue
-    if not plans:
-        pytest.skip(f"no FROST deterministic sink backward plan on SM{_SM}")
+    g, p, vp, plans = _frost_plans(case)
     for i in plans:
         g.select_plan(i)
         g.build_plans()
-        ws = torch.zeros(max(g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+        size = g.get_workspace_size()
+        dq_bytes = case.rows * H_Q * case.d * case.dtype.itemsize
+        ws = torch.zeros(size + dq_bytes, dtype=torch.uint8, device="cuda")
         canary = {n: torch.full((case.rows, h, case.d), 7.0, dtype=case.dtype, device="cuda") for n, h in (("dq", H_Q), ("dk", H_KV), ("dv", H_KV))}
+        if bad == "dq_in_pass_scratch":
+            # The pass's scratch is the workspace's tail; dQ starts in its last 64 bytes, past the row's own carve.
+            canary["dq"] = ws[size - 64 : size - 64 + dq_bytes].view(case.dtype).view(case.rows, H_Q, case.d).fill_(7.0)
         sink = case.sink.view(1, H_Q, 1, 1)
         dsink = torch.full((1, H_Q, 1, 1), 7.0, device="cuda")
         if bad == "short_dsink":
             dsink = torch.full((H_Q // 2,), 7.0, device="cuda")
-        else:
+        elif bad == "sink_in_workspace":
             sink = ws[: 4 * H_Q].view(torch.float32).view(1, H_Q, 1, 1)
             sink.copy_(case.sink.view(1, H_Q, 1, 1))
         pack = dict(vp)
         pack.update({p[n]: case.t[n] for n, _ in case._ports()})
         pack.update({p["stats"]: case.stats, p["sink"]: sink, p["dsink"]: dsink, **{p[n]: t for n, t in canary.items()}})
-        with pytest.raises(ValueError, match="dsink|sink"):
+        with pytest.raises(ValueError, match="dsink|sink|dq"):
             g.execute(pack, ws)
         torch.cuda.synchronize()
         for n, t in canary.items():
