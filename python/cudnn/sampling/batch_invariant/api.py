@@ -15,11 +15,11 @@ The public functions (``cudnn.ops``) serve ``batch_invariant=True`` only:
 * :func:`log_probs_forward`: the natural log-probability of one or ``K`` token ids per row in fp32, and with
   ``return_lse`` the row's log-sum-exp (the same launch).
 
-Each takes the temperature as ``None``, a positive finite scalar (validated on the host) or a per-row tensor of f16 /
-bf16 / f32 / f64 of shape ``logits.shape[:-1]`` or ``(rows,)`` (its values are not validated on the device -- a check
-would need a synchronisation and would break CUDA-graph capture -- so they must be positive and finite: a ``0`` yields a
-NaN row). Every unsupported input raises (:class:`BatchInvariantUnsupportedError` for an input outside the class);
-nothing falls back.
+Each takes the temperature as ``None``, a positive scalar that rounds to a normal finite FP32 number (validated on the
+host) or a per-row tensor of f16 / bf16 / f32 / f64 of shape ``logits.shape[:-1]`` or ``(rows,)`` (its values are not
+validated on the device -- a check would need a synchronisation and would break CUDA-graph capture -- so each, as FP32,
+must be a positive normal finite number: a ``0`` yields a NaN row). Every unsupported input raises
+(:class:`BatchInvariantUnsupportedError` for an input outside the class); nothing falls back.
 
 :func:`lse_row` is the generic entry the tests drive (``mode=`` for every output of the class, ``config=`` to force a
 member of the enumerated space, ``sm_count=`` to ask the dispatcher for another part's pick);
@@ -39,6 +39,7 @@ import torch
 from cudnn._tupledict import TupleDict
 from cudnn.frost.pdl import graph_pdl_default
 from cudnn.quantize.batch_invariant.api import _device_support_pdl
+from cudnn.quantize.batch_invariant.fp_interface import exact as fp32
 
 from ._support import BatchInvariantUnsupportedError, check_device, check_no_overlap, out_buffer, unsupported
 from .schedule import (
@@ -78,12 +79,20 @@ def _rows(t: torch.Tensor, N: int, name: str) -> torch.Tensor:
     return t2
 
 
+@functools.lru_cache(maxsize=4096)
+def _scalar_f32(T: float) -> float:
+    """``T`` rounded to binary32 (RNE), memoised like ``spec.scale_value``: the exact rounding takes tens of microseconds."""
+    return fp32.to_f32(T)
+
+
 def _temperature(temperature, M: int, lead: Tuple[int, ...], device) -> Tuple[Optional[torch.Tensor], float]:
     """``(per-row f32 tensor | None, host scale c)``. A scalar is rounded to binary32 and ``c = div(LOG2E, T)`` is formed
-    on the host with the device's ``div.rn``; a tensor of shape ``(M,)`` or ``lead`` (the logits' leading dimensions) is
-    widened / rounded (RNE) to f32 and the kernel forms ``c`` per row. The tensor's values are not validated (a device
-    check would need a synchronisation and break CUDA-graph capture): they must be positive and finite; a ``0`` gives
-    ``c = inf`` and a NaN row, a negative or non-finite value an undefined row."""
+    on the host with the device's ``div.rn``; a scalar that rounds to zero, a subnormal or infinity is refused (its ``c``
+    is infinite or zero, and ``0 * inf`` makes NaN rows in some configurations only). A tensor of shape ``(M,)`` or
+    ``lead`` (the logits' leading dimensions) is widened / rounded (RNE) to f32 and the kernel forms ``c`` per row. The
+    tensor's values are not validated (a device check would need a synchronisation and break CUDA-graph capture): each,
+    as f32, must be a positive normal finite number with a positive finite ``c``; a ``0`` gives ``c = inf`` and a NaN
+    row, a negative, subnormal or non-finite value an undefined row."""
     if temperature is None:
         return None, scale_value(None)
     if isinstance(temperature, torch.Tensor):
@@ -113,7 +122,13 @@ def _temperature(temperature, M: int, lead: Tuple[int, ...], device) -> Tuple[Op
     T = float(temperature)
     if not (T > 0.0) or not math.isfinite(T):
         raise ValueError(f"temperature must be a positive finite number; got {temperature!r}")
-    return None, scale_value(T)
+    T32, c = _scalar_f32(T), scale_value(T)
+    if not (2.0**-126 <= T32 < math.inf and 0.0 < c < math.inf):
+        raise ValueError(
+            f"temperature {temperature!r} rounds to {T32!r} in FP32 (scale LOG2E / T = {c!r}): a temperature must round to a "
+            "positive normal finite FP32 number, not zero, a subnormal or infinity, whose scale is positive and finite"
+        )
+    return None, c
 
 
 def check_input(
@@ -490,11 +505,13 @@ def softmax_forward(
             cannot be viewed as ``(rows, N)`` with a unit stride, and rows whose base address or row stride is not a
             multiple of the kernel's vector bytes, are copied first; pass a contiguous tensor (or a row view with a 16-byte
             aligned row stride) to avoid the copy.
-        temperature: ``None``, a positive finite scalar, or a per-row tensor (f16 / bf16 / f32 / f64, shape
-            ``logits.shape[:-1]``, ``(rows,)``, 0-d or one element) whose values must be positive and finite (they are not
-            checked: ``0`` gives a NaN row). A tensor that is not fp32, contiguous, ``(rows,)`` and on the logits' device
-            is converted first; pass that form to avoid the copy (a CPU tensor is copied to the device and cannot be
-            captured in a CUDA graph).
+        temperature: ``None``, a positive scalar that rounds to a normal finite FP32 number (zero, a subnormal or
+            infinity would make the scale ``LOG2E / T`` infinite or zero), or a per-row tensor (f16 / bf16 / f32 / f64,
+            shape ``logits.shape[:-1]``, ``(rows,)``, 0-d or one element) whose values, rounded to FP32 (FP64 included),
+            must be positive normal finite numbers with a positive finite scale (they are not checked on the device, which
+            would need a host synchronization: ``0`` gives a NaN row). A tensor that is not fp32, contiguous, ``(rows,)``
+            and on the logits' device is converted first; pass that form to avoid the copy (a CPU tensor is copied to the
+            device and cannot be captured in a CUDA graph).
         batch_invariant: must be ``True``; any other value raises.
         out_dtype: ``None`` or ``logits.dtype`` for probabilities in the input dtype; ``torch.float32`` for the
             probabilities before the output conversion (for 16-bit logits these equal the softmax of ``logits.float()``).
@@ -513,8 +530,8 @@ def softmax_forward(
             ``ValueError``.
         ValueError: an ``out`` buffer of another device, dtype or shape, non-contiguous, under-aligned, requiring grad,
             an inference tensor outside ``torch.inference_mode()``, a negative view, or overlapping an input as passed,
-            the temperature tensor included (other than ``out`` being ``logits`` itself); a scalar temperature that is
-            not a positive finite number; a temperature tensor of another shape.
+            the temperature tensor included (other than ``out`` being ``logits`` itself); a scalar temperature that does
+            not round to a positive normal finite FP32 number; a temperature tensor of another shape.
         NotImplementedError: a GPU other than SM100, SM103 or SM107, or one the CuTe DSL does not build for in this
             process (a host whose CUDA device 0 has another architecture, unless ``CUTE_DSL_ARCH`` names the GPU's
             target, for example ``sm_100a``).

@@ -988,7 +988,9 @@ def test_big_vocabulary(sampling_device):
 
 @pytest.mark.L0
 def test_temperature_forms(sampling_device):
-    """``None``, a scalar, a per-row tensor of f16 / bf16 / f32 / f64 (f64 rounded to f32, declared); the invalid forms."""
+    """``None``, a scalar, a per-row tensor of f16 / bf16 / f32 / f64 (f64 rounded to f32, declared); the invalid forms,
+    among them a scalar that rounds in FP32 to infinity, zero or a subnormal (its scale ``LOG2E / T`` is 0 or infinite:
+    NaN rows in some configurations and not in others)."""
     x = logits(6, 2048, torch.bfloat16)
     assert same(softmax_batch_invariant(x), softmax_batch_invariant(x, 1.0))
     assert same(softmax_batch_invariant(x), softmax_batch_invariant(x, torch.ones(6, device="cuda")))
@@ -1000,6 +1002,9 @@ def test_temperature_forms(sampling_device):
     assert same(softmax_batch_invariant(x, 0.5), R.lse_reference(x, 0.5)["probs"])
     with pytest.raises(ValueError):
         softmax_batch_invariant(x, 0.0)
+    for T in (1e100, 1e-50, 1e-40):
+        with pytest.raises(ValueError, match="FP32"):
+            softmax(x, T)
     with pytest.raises(ValueError):
         softmax_batch_invariant(x, torch.ones(5, device="cuda"))
     with pytest.raises(ValueError):
