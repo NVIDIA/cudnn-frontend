@@ -1490,7 +1490,8 @@ def test_split_fixup_on_both_sides_of_the_warp_fold(d, chunks):
 @pytest.mark.parametrize("kv", ["bf16", "e4m3", "nvfp4"])
 def test_d256_lookahead_split_matches_the_fused_rows(kv):
     """D256 decode and multi-token decode on the lookahead pair offer its chunk split (one absolute chunk per CTA pair,
-    then the ordered fixup) for half, FP8 and NVFP4 K / V, and every plan stores the dense prefill's rows."""
+    then the ordered fixup) for half, FP8 and NVFP4 K / V, the decode batch also its walk (consecutive chunks per CTA pair,
+    each stored raw, chunks a row never reaches at the init state), and every plan stores the dense prefill's rows."""
     d, dtype = 256, torch.bfloat16
     if kv == "nvfp4":
         reqs = _nvfp4_problem(d, lengths=LENGTHS_D256)
@@ -1511,12 +1512,12 @@ def test_d256_lookahead_split_matches_the_fused_rows(kv):
         ("multi-token decode", [(0, n - 4, n), (1, 2096, 2100)]),
     ):
         run = make(segments, page=64)
-        split = [
-            p
+        modes = {
+            run.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0)
             for p in run.plans
-            if run.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1 and run.g.get_plan_name_at_index(p).startswith(LOOKAHEAD)
-        ]
-        assert split, (label, [run.g.get_plan_name_at_index(p) for p in run.plans])
+            if run.g.get_plan_name_at_index(p).startswith(LOOKAHEAD)
+        }
+        assert ({1, 2} if label == "decode" else {1}) <= modes, (label, [run.g.get_plan_name_at_index(p) for p in run.plans])
         for plan in run.plans:
             _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
 

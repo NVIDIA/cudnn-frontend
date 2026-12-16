@@ -341,6 +341,13 @@ BI_LOCK_WORDS = bi_lock_words(CFG.BI_OM_SLOTS) if BI else 0
 # (sm90/f16_three_wg/bi_fixup.py) -- O unnormalized, M * c and L in the two Stats planes -- with no merged-O slot.
 BI_SPLIT = BI and SPLIT_KV > 1
 BI_FOLD = BI and not BI_SPLIT
+# A walking split: each CTA pair takes BI_WALK consecutive absolute chunks (split j: chunks [BI_WALK * j, BI_WALK * j +
+# BI_WALK)); the correction warps store each finished chunk raw at its own partial, and the init state for a chunk of the
+# walk the tile never reaches. The grid's split extent is BI_WALK_CTAS; the partials stay SPLIT_KV.
+BI_WALK = int(CFG.BI_WALK_CHUNKS)
+BI_WALK_CTAS = -(-SPLIT_KV // BI_WALK)
+if BI_WALK != 1 and not (BI_SPLIT and SPLIT_KV > BI_WALK > 1):
+    raise ValueError("d256 batch-invariant: BI_WALK_CHUNKS walks the chunk split (1 < BI_WALK_CHUNKS < SPLIT_KV)")
 if BI and (CFG.CTA_MMA != 2 or CFG.HALF_FUSED_CORR_SPLIT_P or EPILOGUE_GATE or (BI_SPLIT and CFG.THD_VARLEN)):
     raise ValueError("d256 batch-invariant: the unfused cga2 fold, fused or split over dense Q; no gate")
 if LOW_BIT_KV and not BI:
@@ -2823,6 +2830,21 @@ def _bi_merge_om(bi_om, o_base, big_m, big_l, chunk_m, chunk_l, bi_any, prefetch
 
 
 @cute.jit
+def _bi_walk_store(o_partial_f32, lse_tensor, tmem_base, chunk, m, l, dead, live, batch_idx, n_batch, q_row_global, row_head_idx):
+    """A walking split's raw chunk state at partial ``chunk``: O unnormalized from TMEM, ``M * c`` and L in the two Stats
+    planes; a ``dead`` row stores the init state (0, -inf, 0)."""
+    part = _partial_batch(batch_idx, chunk, n_batch)
+    _store_fp32_partial_tile(o_partial_f32, tmem_base, LAYOUT.O_OFF, cutlass.Float32(1.0), dead, live, part, q_row_global, row_head_idx, CFG.TILE_O, 16)
+    if cutlass.const_expr(lse_tensor is not None):
+        if live:
+            lse_arr = cutlass.make_array_view(lse_tensor)
+            lse_arr[part, row_head_idx, q_row_global] = cutlass.Float32(arith.select(dead.ir_value(), cutlass.Float32(float("-inf")).ir_value(), m.ir_value()))
+            lse_arr[part + n_batch * cutlass.Int32(SPLIT_KV), row_head_idx, q_row_global] = cutlass.Float32(
+                arith.select(dead.ir_value(), cutlass.Float32(0.0).ir_value(), l.ir_value())
+            )
+
+
+@cute.jit
 def _bi_final_chunk(o_chunk, prev, a1, a2, inv, o_scale=None):
     """The epilogue's last merge of 16 columns (``prev``: their four merged-O float4s), then ``O * inv + 0``, or under
     O_SCALE ``(O * inv) * o_scale + 0`` (the single-Q body's order)."""
@@ -2988,6 +3010,9 @@ def _correction_warp_group(
                 bi_m = cutlass.Float32(float("-inf"))
                 bi_l = cutlass.Float32(0.0)
                 bi_any = cutlass.Boolean(False)
+            if cutlass.const_expr(BI_WALK > 1):
+                walk_q_row = q_super_idx * cutlass.Int32(CFG.TILES_Q * TOKENS_PER_TILE) + (tid_in_wg // cutlass.Int32(HEADS_PER_TILE))
+                walk_head = head_idx * cutlass.Int32(HEADS_PER_TILE) + (tid_in_wg % cutlass.Int32(HEADS_PER_TILE))
             if bounds.right > bounds.left:
                 lo_parity_rt = bounds.left & cutlass.Int32(1)
                 bars.mb_bmm2_ready[lo_parity_rt * cutlass.Int32(CFG.N_BMM2_CHUNKS)].arrive(leader_cta_id=leader_cta_id, cta_group=CFG.CTA_MMA)
@@ -3038,10 +3063,33 @@ def _correction_warp_group(
                 bmm2_done_phase_pair = bmm2_done_phase_pair ^ (cutlass.Int32(1) << parity_prev_rt)
 
                 if cutlass.const_expr(BI_FOLD):
-                    # (A split's unit is one chunk: no chunk starts inside its walk.)
+                    # (A one-chunk split has no chunk start inside its walk.)
                     if bi_chunk_first:
                         bi_m, bi_l = _bi_merge_om(bi_om, tmem_base_iter + cutlass.Int32(LAYOUT.O_OFF), bi_m, bi_l, stats_vec[2], stats_vec[1], bi_any, bi_pre)
                         bi_any = cutlass.Boolean(True)
+                if cutlass.const_expr(BI_WALK > 1):
+                    # The finished chunk's raw state, read from TMEM before the next chunk's first PV overwrites O.
+                    if bi_chunk_first:
+                        walk_dead = stats_vec[1] <= cutlass.Float32(0.0)
+                        if cutlass.const_expr(CFG.SEQ_Q_LENS_PRESENT):
+                            _sq_walk = cute.make_tensor(
+                                cute.make_ptr(cutlass.Int32, seq_q_lens_addr, cute.AddressSpace.gmem, assumed_align=4), cute.make_layout(1 << 24)
+                            )
+                            walk_dead = walk_dead | (walk_q_row >= cutlass.Int32(_sq_walk[batch_idx]))
+                        _bi_walk_store(
+                            o_partial_f32,
+                            lse_tensor,
+                            tmem_base_iter,
+                            kv_loop // cutlass.Int32(BI_CT) - cutlass.Int32(1),
+                            stats_vec[2],
+                            stats_vec[1],
+                            walk_dead,
+                            walk_q_row < seqlen_q,
+                            batch_idx,
+                            n_batch,
+                            walk_q_row,
+                            walk_head,
+                        )
 
                 if ~all_alpha_one:
                     for chunk_idx in cutlass.range_constexpr(N_CHUNKS_O):
@@ -3097,6 +3145,16 @@ def _correction_warp_group(
         q_row_global = q_super_idx * cutlass.Int32(CFG.TILES_Q * TOKENS_PER_TILE) + (tid_in_wg // cutlass.Int32(HEADS_PER_TILE))
         row_head_idx = head_idx * cutlass.Int32(HEADS_PER_TILE) + (tid_in_wg % cutlass.Int32(HEADS_PER_TILE))
         # Under a KV split the fold moves to the combine pass (split_combine), which adds the sink column exactly once; the partials stay sink-free.
+        # The partial of the tile's last chunk (a walk's last reached chunk; its first when it reaches none).
+        bi_part = split_idx
+        if cutlass.const_expr(BI_WALK > 1):
+            bi_part = cutlass.Int32(
+                arith.select(
+                    (bounds.right > bounds.left).ir_value(),
+                    ((bounds.right - cutlass.Int32(1)) // cutlass.Int32(BI_CT)).ir_value(),
+                    (split_idx * cutlass.Int32(BI_WALK)).ir_value(),
+                )
+            )
         if cutlass.const_expr(BI_SPLIT):
             # The chunk's raw state for the ordered fixup: O unnormalized (inv 1), then (M * c, L) in the two Stats planes.
             # An empty chunk or a trimmed row stores the init state (0, -inf, 0); the fixup adds the sink.
@@ -3189,7 +3247,7 @@ def _correction_warp_group(
                 # This chunk's LSE goes to its own split-major slot, matching where
                 # TMA-STG put the chunk's O.  The pair (O_s, lse_s) is everything
                 # the combine needs.
-                lse_batch = _partial_batch(batch_idx, split_idx, n_batch)
+                lse_batch = _partial_batch(batch_idx, bi_part, n_batch)
                 lse_arr[lse_batch, row_head_idx, q_row_global] = lse_val
                 if cutlass.const_expr(BI_SPLIT):
                     # L in the plane B * SPLIT_KV past M * c's.
@@ -3214,7 +3272,7 @@ def _correction_warp_group(
             # staging and no TMA.  The staged path's barrier traffic still has
             # to happen: it consumes mb_o_empty once and publishes every
             # mb_o_full chunk, and the store warp waits on all of them.
-            partial_batch = _partial_batch(batch_idx, split_idx, n_batch)
+            partial_batch = _partial_batch(batch_idx, bi_part, n_batch)
             partial_row = q_row_global
             partial_live = q_row_global < seqlen_q
             if cutlass.const_expr(CFG.THD_VARLEN):
@@ -3237,6 +3295,29 @@ def _correction_warp_group(
                 CFG.TILE_O,
                 O_CHUNK,
             )
+            if cutlass.const_expr(BI_WALK > 1):
+                # The walk's chunks the tile never reached (before its first or after its last) hold the init state.
+                walk_first = split_idx * cutlass.Int32(BI_WALK)
+                reached_lo = cutlass.Int32(
+                    arith.select((bounds.right > bounds.left).ir_value(), (bounds.left // cutlass.Int32(BI_CT)).ir_value(), bi_part.ir_value())
+                )
+                walk_end = cute.math.min(walk_first + cutlass.Int32(BI_WALK), cutlass.Int32(SPLIT_KV))
+                for walk_c in cutlass.range(walk_first, walk_end, 1, unroll=1):
+                    if (walk_c < reached_lo) | (walk_c > bi_part):
+                        _bi_walk_store(
+                            o_partial_f32,
+                            lse_tensor,
+                            tmem_base_epi,
+                            walk_c,
+                            cutlass.Float32(0.0),
+                            cutlass.Float32(0.0),
+                            cutlass.Boolean(True),
+                            partial_live,
+                            batch_idx,
+                            n_batch,
+                            q_row_global,
+                            row_head_idx,
+                        )
             bars.mb_o_empty.wait(epilogue_state)
             for _chunk in cutlass.range_constexpr(N_O_CHUNKS):
                 nvvm.fence_proxy("async.shared", space="cta")
@@ -3616,9 +3697,9 @@ def _host_chain(
         # already recovers the batch coord on both the blockIdx and the
         # scheduler-handout paths, so the split travels with it for free.
         grid_shape = (
-            (grid_q_supers, (QH // HEADS_PER_TILE), B * SPLIT_KV)
+            (grid_q_supers, (QH // HEADS_PER_TILE), B * BI_WALK_CTAS)
             if cutlass.const_expr(CFG.SCHEDULER_POLICY == SCHED_NATURAL)
-            else (grid_q_supers * (QH // HEADS_PER_TILE) * B * SPLIT_KV, 1, 1)
+            else (grid_q_supers * (QH // HEADS_PER_TILE) * B * BI_WALK_CTAS, 1, 1)
         )
     _kernel(
         tma_q_desc,

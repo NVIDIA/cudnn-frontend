@@ -7,7 +7,8 @@ The class of ``d128_f16_single_q/batch_invariant.py`` at D256: the same per-row 
 decode placement (``d256_f16_swap_ab/batch_invariant.py``) bit for bit -- a ``cta_group::2`` MMA rounds every row as the
 ``cta_group::1`` and role-swapped forms do. Absolute chunks fold from the init state and merge, in order, into a per-SM
 merged-O slot in the caller workspace (the pair's TMEM holds only O_c). Dense, THD or paged layouts. Dense or padded queries
-may also split KV by absolute chunk (``KV_CHUNK_SPLIT``): one chunk per CTA pair, stored raw, then the ordered fixup.
+may also split KV by absolute chunk (``KV_CHUNK_SPLIT``): one chunk per CTA pair (1), or a walk of consecutive chunks per
+CTA pair sized to fit one wave of pairs (2), each chunk stored raw, then the ordered fixup.
 """
 
 from dataclasses import dataclass, replace
@@ -26,6 +27,25 @@ def split_domain(facts) -> bool:
 
 def chunk_count(facts) -> int:
     return _class.chunk_count(facts)
+
+
+def walk_chunks(facts, pack_gqa) -> int:
+    """Chunks per CTA pair of the walking split (KV_CHUNK_SPLIT=2): the fewest that fit every unit's walks in one wave of
+    CTA pairs (half the SMs). 1 when the one-chunk split already fits, 0 on an unknown SM count."""
+    from math import gcd
+
+    if not facts.device_sm_count:
+        return 0
+    g = facts.h_q // facts.h_kv
+    pack_g = gcd(g, QUERY_TILE) if pack_gqa else 1
+    units = facts.b * (facts.h_q // pack_g) * -(-facts.s_q * pack_g // (2 * QUERY_TILE))
+    walks_per_unit = max(1, (facts.device_sm_count // 2) // units)
+    return -(-chunk_count(facts) // walks_per_unit)
+
+
+def walk_domain(facts, pack_gqa) -> bool:
+    """Whether the walk differs from both the one-chunk split and the fused fold: 1 < chunks per pair < chunks."""
+    return split_domain(facts) and 1 < walk_chunks(facts, pack_gqa) < chunk_count(facts)
 
 
 def mismatch(facts, knobs):
@@ -48,14 +68,14 @@ def mismatch(facts, knobs):
         if knobs.cga not in (None, 2) or knobs.cluster_reduce:
             return "the batch-invariant lookahead placement runs the CTA pair"
         if knobs.kv_chunk_split:
-            if knobs.kv_chunk_split != 1:
-                return "the batch-invariant lookahead placement splits one absolute chunk per CTA pair (KV_CHUNK_SPLIT=1)"
+            if knobs.kv_chunk_split == 2 and not walk_domain(facts, knobs.pack_gqa):
+                return "KV_CHUNK_SPLIT=2 walks consecutive chunks per CTA pair where the one-chunk split overfills a wave of pairs, on a known SM count"
             if not split_domain(facts):
                 return "KV_CHUNK_SPLIT serves dense or padded queries"
             if knobs.split_kv not in (None, chunk_count(facts)):
                 return "KV_CHUNK_SPLIT runs one CTA pair per absolute 512-key chunk; SPLIT_KV is that count, never tuned"
         elif (knobs.split_kv or 1) != 1:
-            return "the batch-invariant class splits KV only by absolute chunk (KV_CHUNK_SPLIT=1)"
+            return "the batch-invariant class splits KV only by absolute chunk (KV_CHUNK_SPLIT)"
     return None
 
 
@@ -65,9 +85,10 @@ class Geometry(D256Geometry):
     # every resident CTA (one per SM) can claim one.
     bi: bool = True
     om_slots: int = 0
+    walk_chunks: int = 1
 
     def configure_params(self, params):
-        return replace(super().configure_params(params), batch_invariant=1, bi_om_slots=self.om_slots)
+        return replace(super().configure_params(params), batch_invariant=1, bi_om_slots=self.om_slots, bi_walk_chunks=self.walk_chunks)
 
 
 def lower(spec, facts, knobs, *, lower_impl, knob_type):
@@ -78,5 +99,6 @@ def lower(spec, facts, knobs, *, lower_impl, knob_type):
     split = bool(knobs.kv_chunk_split)
     knobs = replace(knobs, split_kv=chunk_count(facts) if split else 1)
     # The split merges in the fixup, so it binds no merged-O slots.
-    geometry = Geometry(LOOKAHEAD, QUERY_TILE, om_slots=0 if split else device_info(current_device()).sm_count)
+    walk = walk_chunks(facts, knobs.pack_gqa) if knobs.kv_chunk_split == 2 else 1
+    geometry = Geometry(LOOKAHEAD, QUERY_TILE, om_slots=0 if split else device_info(current_device()).sm_count, walk_chunks=walk)
     return lower_impl(spec, facts, geometry.canonical_knobs(knobs), selected_kernel=geometry)

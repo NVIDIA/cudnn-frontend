@@ -5197,6 +5197,10 @@ def _recommend_batch_invariant(kind, facts, offered):
             reachable = _sm100_bi_swap.reachable_chunks(facts)
             persist_leads = not splits[0] and units <= BI_PERSIST_LEAD_UNITS_PER_SM * sms and reachable >= BI_PERSIST_LEAD_MIN_CHUNKS
             modes = [2] + modes if persist_leads else [m for mode in modes for m in ((1, 2) if mode == 1 else (mode,))]
+        # The lookahead pair's walk (2) exists only where the one-chunk split overfills a wave of pairs; it fits the same
+        # partials into one wave, so it goes ahead of the one-chunk split wherever that is offered.
+        if 1 in modes and spec.name == _sm100_bi_lookahead.NAME and any(_sm100_bi_lookahead.walk_domain(facts, p) for p in packs):
+            modes = [m for mode in modes for m in ((2, 1) if mode == 1 else (mode,))]
         # The SM100 D128 single-Q body leads a query shorter than its tile unpacked when the unpacked grid (one unit per
         # query head) still fits the SMs: packing then only removes CTAs.
         if owner is _sm100_bi and packs == [True, False] and facts.s_q < tile_m and facts.d_qk == facts.d_v == 128:
