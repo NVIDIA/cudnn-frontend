@@ -2125,8 +2125,10 @@ tokens to a quarter of those rows each: 256 today) runs every attention layer on
 EXTEND form with 8-bit projections and bf16 attention (provider key `fe.gated_attention_block_extend`): ONE call per
 attention layer over the whole chunk, from the 8-bit operand of the in-projection to the layer's branch. The table of
 such a pass names the block in the layer's row
-(`attention.prompt ... cuDNN FE  cudnn.GatedAttentionBlockFwd [thd True, ...]  1 sequence x 2-1,024 tokens, ... pages of 64`) and
-counts it under `cuDNN FE`. The rows' upper ends are read from `PASS_ROWS`, not written beside it: whoever changes the
+(`attention.prompt ... cuDNN FE  cudnn.GatedAttentionBlockFwd  1 sequence x 2-1,024 tokens, ... pages of 64`) and
+counts it under `cuDNN FE`; the table `kernels, planned` prints the row's form behind the entry
+(`cudnn.GatedAttentionBlockFwd [thd True, cu_seqlens True, kv_source paged, paged_kv_page_size 64, quant bf16_attention]`).
+The rows' upper ends are read from `PASS_ROWS`, not written beside it: whoever changes the
 rows of a pass changes what these rows claim, and runs the block's cells -- which take their longest prompt from the
 same name -- at the new length first. Every other shape, stack and class keeps the reference chain: the other sequence
 counts, the stacks `fe-cublas` and `reference`, and every class the block's calls of this sample have not run on.
