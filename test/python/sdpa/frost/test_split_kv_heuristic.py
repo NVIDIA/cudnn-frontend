@@ -543,6 +543,34 @@ def test_bi_d128_unsplit_partial_wave_leads_by_cache_length(device_cc, s_kv):
     assert full[0][0] == "sdpa_fwd_sm100_bi_swap", full[:2]
 
 
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 7)])
+@pytest.mark.parametrize("d", [64, 128, 256])
+def test_bi_swap_split_checks_batch_and_chunks_on_their_own_axes(device_cc, d):
+    """The swap-AB split launches batch on gridDim.y and its chunks on gridDim.z: 1024 x 65 chunks is offered, while a
+    65536-chunk split is not (65535 chunks still is)."""
+    from dataclasses import replace
+
+    from cudnn import data_type
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    swap = "sdpa_fwd_sm100_bi_swap" if device_cc != (10, 7) else "sdpa_fwd_sm107_bi_swap"
+    caps = next(s.capabilities for s in ENGINE_SPECS if s.name == swap)
+
+    def split_plans(**kw):
+        plans = _bi_plans(d_qk=d, d_v=d, device_cc=device_cc, page_size=64, **kw)
+        return [k for name, k in plans if name.endswith("_bi_swap") and k.kv_chunk_split == 1]
+
+    wide = split_plans(b=4, h_q=8, h_kv=2, s_kv=65 * 512)
+    assert wide, d
+    facts = dict(s_q=1, s_kv=65 * 512, b=1024, h_q=8, h_kv=2, d_qk=d, d_v=d, dtype=data_type.BFLOAT16, causal=True, bottom_right=True)
+    facts.update(has_paged_kv=True, page_size=64, padded=True, wants_stats=True, batch_invariant=True, device_sm_count=B200_SMS, device_cc=device_cc)
+    assert mismatch(caps, ga.SdpaGraphFacts(**facts), replace(wide[0], split_kv=65)) is None
+    over = split_plans(b=1, h_q=1, h_kv=1, s_kv=65536 * 512)
+    assert all(k.split_kv <= 65535 for k in over), [k.split_kv for k in over]
+    assert any(k.split_kv == 65535 for k in split_plans(b=1, h_q=1, h_kv=1, s_kv=65535 * 512))
+
+
 @pytest.mark.parametrize("group", [4, 6, 8])
 @pytest.mark.parametrize("batch", [1, 4, 16, 100])
 def test_bi_swap_split_leads_by_its_own_unit_count(group, batch):
