@@ -7211,17 +7211,22 @@ asserting, how many elements differ between split 4 and split 2 -- two byte clas
 Golden sets, one file per byte class and token tile, each recorded after the replay, batch-invariance and reference cases passed:
 9 files of the first three classes, recorded on cc 10.3 into the directory of the runtime that already holds the shared-expert decode
 pair's cc 10.3 set (`6451c9d94a2d4210/`), and 21 files of all seven classes, recorded on cc 10.0 on 2026-11-13 into a new runtime
-directory (`c84dd9abaee769b4/`).  A new set is owed with a stated reason when the split, the K tile (128 elements, four K-32
-tensor-core instructions) or the cast changes.  The cc 10.3 runtime of `6451c9d94a2d4210/` therefore has no file for the 12
+directory (`c84dd9abaee769b4/`).  Since 2026-12-15 a third set holds 6 files of the two classes of `ProjectionGeometry(16384, 5120)`
+and `ProjectionGeometry(14336, 5120)`, recorded on cc 10.7 into a new runtime directory (`1876a517df93de39/`), and a fourth set
+the same 6 files recorded on cc 10.3 into a new runtime directory (`19e34709b634fbf0/`; the two records at the end of this
+section).  A new set is owed with a stated reason when the split, the K tile (128 elements, four K-32 tensor-core instructions)
+or the cast changes.  The cc 10.3 runtime of `6451c9d94a2d4210/` therefore has no file for the 12
 `test_golden` cases of the four classes added on 2026-11-13 (4 classes x rows 3 / 12 / 20): there they skip by default and fail under
 `CUDNN_DETERMINISM_GOLDENS` -- the strict check fails a missing file -- until a set of those classes is recorded on that runtime.  On
 a tree that carries the four classes, the strict command of the cc 10.3 record below reports those 12 cases as failed: missing files,
 not changed bytes.  The 9 cases of the first three classes compare against their unchanged files.
 
 GPU coverage.  The first three classes: cc 10.3 (replay, batch invariance, goldens), cc 10.7 (replay and batch invariance; no golden
-set is committed for a cc 10.7 runtime, so the golden comparison is not covered there) and, since 2026-11-13, cc 10.0 (replay, batch
-invariance, goldens).  The four classes added on 2026-11-13: cc 10.0 only (replay, batch invariance, goldens); they were not run on
-cc 10.3 or cc 10.7, where the entry admits them and the status page reads Unverified.  Until 2026-11-13 cc 10.0 had not been run and
+set of these three classes is committed for a cc 10.7 runtime, so their golden comparison is not covered there) and, since 2026-11-13, cc 10.0 (replay, batch
+invariance, goldens).  The four classes added on 2026-11-13: cc 10.0 (replay, batch invariance, goldens) and, for the two
+classes of `ProjectionGeometry(16384, 5120)` and `ProjectionGeometry(14336, 5120)`, since 2026-12-15 cc 10.3 and cc 10.7 (replay,
+batch invariance, goldens).  The cells of the two classes of `ProjectionGeometry(5120, 6144)` were run on neither cc 10.3 nor
+cc 10.7: there the entry admits them and the status page reads Unverified.  Until 2026-11-13 cc 10.0 had not been run and
 the status page read "SM100: Unverified".  Every run of the 2026-11-11 records is one in-process pytest run per command (`-n 0`, or an
 environment without pytest-xdist), one visible device, with `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1`,
 `CUDNN_FRONTEND_DISABLE_COMPILED_CACHE=1` and `CUBLAS_WORKSPACE_CONFIG=:4096:8`, from `test/python` of a clean tree: the two runs
@@ -7364,6 +7369,41 @@ about the DSL's compiler flavor, not about a CUDA 12 deployment): the same three
 skipped; 176 passed.  At all twelve classes the kernels compiled by the CUDA 12.9 flavor write the bytes of the goldens recorded
 under the CUDA 13.4 flavor.  Not run with the per-channel-row form: cc 10.3 and cc 10.7; a part with two CUDA devices (the module's
 two-device case skips on one device); a DSL version other than 4.8.0; an aarch64 host.
+
+cc 10.7 record of the two classes of `ProjectionGeometry(16384, 5120)` and `ProjectionGeometry(14336, 5120)` at `split_k` 1, the
+per-tensor form (2026-12-15 UTC): a VR200-class part (cc 10.7, 212 SMs, one visible device; aarch64 host, Python 3.12) with torch
+2.14.0+cu130, CUDA 13.0, driver API 13050, cuDNN 92700, nvidia-cutlass-dsl 4.8.0 compiling with CUDA 13.4, tvm-ffi 0.1.14.post0 -- the
+`runtime` block of the files in `1876a517df93de39/`.  Functional runs, nothing timed; one in-process pytest run per command, with
+`CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1`, `CUDNN_FRONTEND_DISABLE_COMPILED_CACHE=1` and `CUDNN_TEST_SHARED_GPU=1`, from `test/python`;
+`<two>` = `-k "(n16384k5120s1 or n14336k5120s1) and not chanrow"`.  On the tree before the 6 files: `pytest <module> <two>` -> 124
+passed, 0 skipped; `CUDNN_DETERMINISM_RECORD=<new directory> pytest <suite> <two>` -> 150 passed, 0 skipped (`test_replay` 64,
+`test_replay_on_a_fresh_entry_and_fresh_operands` 6, `test_batch_invariance` 62,
+`test_inserting_or_removing_a_row_keeps_the_other_rows_bytes` 6, `test_duplicated_row_and_redrawn_neighbours` 2,
+`test_pick_is_byte_neutral` 2, `test_inputs_are_not_modified` 2 and the 6 `test_golden` cases, which recorded after their three
+executions and the reference).  The 6 records were inspected and copied: the runtime block is the part's; shapes and dtypes; the
+operand hashes equal those of the cc 10.0 files of `c84dd9abaee769b4/` in 6 of 6 files (a CPU generator), and so do the result
+hashes -- at these two classes the kernel writes on cc 10.7 the bytes it writes on cc 10.0, at all three token tiles.  On the tree that
+carries the 6 files: `CUDNN_DETERMINISM_GOLDENS=$PWD/determinism_goldens pytest <suite> <two>` -> 150 passed, 0 skipped (the 6
+`test_golden` cases compare).  Not run on cc 10.7: the per-channel-row classes of these geometries, `ProjectionGeometry(5120, 6144)`,
+the DSL's CUDA 12.9 compiler flavor (declined on this class by name).
+
+cc 10.3 record of the same two classes at `split_k` 1, the per-tensor form (2026-12-15 UTC): a GB300 (cc 10.3, 152 SMs, one visible
+device; aarch64 host, Python 3.12) with torch 2.14.0+cu130, CUDA 13.0, driver API 13030, cuDNN 92700, nvidia-cutlass-dsl 4.8.0
+compiling with CUDA 13.4, tvm-ffi 0.1.14.post0 -- the `runtime` block of the files in `19e34709b634fbf0/`, a runtime other than the
+one of `6451c9d94a2d4210/`.  Functional runs, nothing timed; one in-process pytest run per command, with
+`CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1`, `CUDNN_FRONTEND_DISABLE_COMPILED_CACHE=1` and `CUDNN_TEST_SHARED_GPU=1`, from `test/python`;
+`<two>` as in the cc 10.7 record.  On the tree before the 6 files: `pytest <module> <two>` -> 124 passed, 0 skipped;
+`CUDNN_DETERMINISM_RECORD=<new directory> pytest <suite> <two>` -> 150 passed, 0 skipped (`test_replay` 64,
+`test_replay_on_a_fresh_entry_and_fresh_operands` 6, `test_batch_invariance` 62,
+`test_inserting_or_removing_a_row_keeps_the_other_rows_bytes` 6, `test_duplicated_row_and_redrawn_neighbours` 2,
+`test_pick_is_byte_neutral` 2, `test_inputs_are_not_modified` 2 and the 6 `test_golden` cases, which recorded after their three
+executions and the reference).  The 6 records were inspected and copied: the runtime block is the part's; shapes and dtypes; the
+operand hashes and the result hashes equal those of the cc 10.0 files of `c84dd9abaee769b4/` and of the cc 10.7 files of
+`1876a517df93de39/` in 6 of 6 files -- at these two classes the kernel writes the same bytes on the three classes, at all three
+token tiles.  On the tree that carries the 6 files: `CUDNN_DETERMINISM_GOLDENS=$PWD/determinism_goldens pytest <suite> <two>` -> 150
+passed, 0 skipped (the 6 `test_golden` cases compare).  Not run on cc 10.3 on this runtime: the first three classes (their cc 10.3
+set is the one of `6451c9d94a2d4210/`), the per-channel-row classes of these geometries, `ProjectionGeometry(5120, 6144)`, the
+DSL's CUDA 12.9 compiler flavor.
 
 ### Add + RMSNorm + quantize decode step: replay, batch invariance and goldens per numerical path and residual mode
 
