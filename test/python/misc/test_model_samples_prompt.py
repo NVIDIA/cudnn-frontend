@@ -920,7 +920,7 @@ def test_a_pass_of_another_stack_is_held_to_the_bytes_of_decode_steps_of_the_ref
     from model_samples.qwen_dense import QwenDense
 
     decode, passes = _pair(2, 140, stack="fe-cublas", kernels="passes")
-    assert passes.step_kernels() and decode.step_kernels() == []
+    assert passes.step_kernels() and not passes.pass_blocks()["kernels"] and decode.step_kernels() == []
     byte_lines = ["recurrent state", "history", "attention cache", "last rows", "first new token"]
     prompts = _prompts(2, 128, seed=5)
     checks = tie_out.prompt_checks(passes, decode, prompts)

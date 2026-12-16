@@ -27,8 +27,19 @@ end token is ignored).  A run of the mode (``run``) is one process and makes, in
 ``t_first`` when the ids of the first new token are on the host; per forced step ``t_launch`` just before its first
 launch call and ``t_token`` when its ids are on the host.  Between two host reads are the step's launch calls, its
 kernels, the one host read and keeping the ids in a list; inside the time to first token are render, tokenize, the copy
-of the ids, the prompt's decode steps and the first host read.  Everything else of a run is outside every statistic.
+of the ids, the prompt on the run's route and the first host read.  Everything else of a run is outside every statistic.
 ``DEFINITIONS`` holds the one definition of every statistic; the file carries each beside its number.
+
+**The prompt's route** is the session's (``Session(prefill=...)``): one decode step per prompt token, or prompt passes.
+The definition of the time to first token is one for both; what is under it is the route, and the file and the screen
+name it (``protocol.prompt``: the route, the tokens, how many passes and decode steps fed them, the parts, the blocks of
+a pass by what serves them -- a kernel, a library call over a copy of the weights, a reference chain; read from the
+plan of the pass, so what a run says of a prefill kernel is what its plan holds).  On route ``prompt-pass`` the record of the
+session holds the steps behind the prompt: the judged positions are then the first timed positions, a page boundary
+and the last two, the positions of the prompt are the passes', and the run holds those against decode steps of the
+reference stack behind its checks (``tie_out.pass_checks``; a line that fails ends the run as a failed check does).
+While a block of a pass is on a fallback row -- a reference chain, a library call over a copy -- such a run is of class
+``orientation`` (``PASS_FALLBACK_ROWS``) and its time to first token says that it is no figure of record.
 
 **The GPU side** comes from the launch records of the traced request and never from a timed one.  GPU busy of a step is
 the union of the intervals of its kernel and copy records (``timing.step_facts``).  What a timed step leaves beside GPU
@@ -83,10 +94,10 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import census, observe, tie_out
-from .loop import PROMPT_PASS
+from .loop import PROMPT_PASS, fed_counts, fed_text, parts_text, pass_blocks_text, pass_fallbacks
 from .timing import now, step_facts
 
-SCHEMA = "model-sample-performance/6"
+SCHEMA = "model-sample-performance/7"
 REPLAYED_TRACED = 16  # the steps of the second traced request of a run whose steps are replays
 WIDTH = 110  # of the screen: no line is wider
 ORIENTATION, CONTROLLED = "orientation", "controlled"
@@ -136,8 +147,10 @@ DEFINITIONS: Dict[str, Tuple[str, str]] = {
         "ms",
         (
             "Per timed request: from the request being handed to the text path to the first new token's ids on the host -- render, tokenize, the copy of the "
-            "ids, the prompt's decode steps (one per prompt token: this sample has no prefill kernel) and the host read. Of a run: the median over its timed "
-            "requests. The load is outside it."
+            "ids, the prompt on the run's route (decode-step: one decode step per prompt token; prompt-pass: prompt passes, a part of one token as a decode "
+            "step) and the host read. Every timed request feeds its whole prompt on a state zeroed in front of it: nothing of an earlier request's prompt "
+            "is kept (no prefix cache). Of a run: the median over its timed requests. The load is outside it. The file names the route, the tokens of the "
+            "prompt, the passes and decode steps that fed them, the parts and the blocks of a pass by what serves them (protocol.prompt)."
         ),
     ),
     "step": (
@@ -263,30 +276,41 @@ class Protocol:
         and a traced request of every timed step, and the warm-up request, each behind the prompt's own steps -- and,
         for a run whose steps are replays of a recorded step (``replayed``), the second traced request of
         ``REPLAYED_TRACED`` replayed steps behind its prompt.  The reference's own passes of the checks are not steps
-        of the stack and are not counted."""
+        of the stack and are not counted.  ``prompt_tokens``: the decode steps a prompt is -- its tokens on route
+        ``decode-step``, its parts of one token on route ``prompt-pass``."""
         again = prompt_tokens + min(REPLAYED_TRACED, self.steps) if replayed else 0
         return (3 + self.requests) * (prompt_tokens + self.steps) + prompt_tokens + self.warmup + again
 
-    def line(self, prompt_tokens: int, replayed: bool = False) -> str:
+    def line(self, prompt_tokens: int, replayed: bool = False, parts: Sequence[tuple] = ()) -> str:
         """What a run of the mode will do, said before the load: a rule and counts, never a time.  ``replayed``: the run
-        records its decode step and replays it."""
+        records its decode step and replays it.  ``parts``: of a run on route ``prompt-pass`` the parts its prompt is
+        fed in (``loop.prompt_chunks``); a part of two tokens or more is a pass, no decode step of the stack."""
         each = f"{self.requests} timed request{'s' if self.requests != 1 else ''} of {self.steps} decode steps each"
         again = f" and, replayed under the profiler, one of {min(REPLAYED_TRACED, self.steps)}" if replayed else ""
+        steps = sum(tokens == 1 for _, tokens in parts) if parts else prompt_tokens
+        prompt = f"a prompt of {prompt_tokens} tokens is {prompt_tokens} decode steps in front of each"
+        if parts:
+            prompt = f"a prompt of {prompt_tokens} tokens is fed as {parts_text(parts)} in front of each (route {PROMPT_PASS}: a pass is no decode step)"
         return (
-            f"performance mode: at most {self.decode_steps(prompt_tokens, replayed):,} decode steps of this stack in all: one checked request and its "
+            f"performance mode: at most {self.decode_steps(steps, replayed):,} decode steps of this stack in all: one checked request and its "
             f"replay by the checks, one warm-up request of {self.warmup} decode steps behind its first new token, {each}, one traced request of up to "
-            f"{self.steps}{again}; a prompt of {prompt_tokens} tokens is {prompt_tokens} decode steps in front of each; the reference's own passes are "
-            "not counted"
+            f"{self.steps}{again}; {prompt}; the reference's own passes are not counted"
         )
 
 
-def judged_positions(prompt_tokens: int, steps: int, page: Optional[int] = None, first: int = 16) -> List[Tuple[int, str]]:
+def judged_positions(prompt_tokens: int, steps: int, page: Optional[int] = None, first: int = 16, routed: bool = False) -> List[Tuple[int, str]]:
     """``(position, why)`` of every position at which the checked request's blocks are held against the reference: the
     first ``first`` positions of the request; the two positions on either side of the first page boundary of the attention
     cache that has both inside the timed steps (``page`` positions a page; ``None``: the family names no page); and the
-    last two timed positions.  The timed steps are the positions ``prompt_tokens`` to ``prompt_tokens + steps - 1``."""
+    last two timed positions.  The timed steps are the positions ``prompt_tokens`` to ``prompt_tokens + steps - 1``.
+
+    ``routed``: a request whose prompt is fed in prompt passes.  No position of its prompt is a decode step of the
+    request, so the first ``first`` positions are those of its timed steps; what the passes leave is held by the
+    pass check of the run (``tie_out.pass_checks``), not here."""
     last = prompt_tokens + steps - 1
     why = {position: f"one of the first {first} positions of the request" for position in range(min(first, last + 1))}
+    if routed:
+        why = {position: f"one of the first {first} timed positions" for position in range(prompt_tokens, min(prompt_tokens + first, last + 1))}
     boundary = None if not page else next((b for b in range(page, last + 1, page) if b > prompt_tokens), None)
     if boundary is not None:
         for position in (boundary - 1, boundary):
@@ -508,13 +532,16 @@ def record_class(
     checks: str,
     others: str = "other processes not observed",
     clocks: Sequence[str] = ("clocks not observed",),
+    passes: str = "",
 ) -> Tuple[str, List[str]]:
     """``(class, reasons)`` of a run, the reasons in the order of the conditions.  A run is ``controlled`` only when every
     condition was observed by the run itself; each argument is a condition, or the reason it is not met (``""``: met):
     ``reduced`` -- no checkpoint; ``fallback_rows`` -- a block of the plan is on a fallback row; ``captured`` -- the launch
     sequence is captured, not launched from Python; ``checks`` -- why the three statements of the ``checks`` lines do not
     all hold; ``others`` -- why the run cannot say it had the GPU alone; ``clocks`` -- every reason for which its clocks
-    are not a controlled run's (one reason, or several)."""
+    are not a controlled run's (one reason, or several); ``passes`` -- of a run whose prompt is fed in prompt passes,
+    why its time to first token is no figure of record (``PASS_FALLBACK_ROWS``: a block of a pass is on a fallback
+    row)."""
     reasons = [
         "reduced model" if reduced else "",
         "fallback rows present" if fallback_rows else "",
@@ -522,9 +549,25 @@ def record_class(
         checks,
         others,
         *([clocks] if isinstance(clocks, str) else clocks),
+        passes,
     ]
     reasons = [reason for reason in reasons if reason]
     return (ORIENTATION if reasons else CONTROLLED), reasons
+
+
+#: the reason of class ``orientation`` of a run on route ``prompt-pass`` while a block of a pass is on a fallback row of the plan of
+#: the pass -- a reference chain, a library call over a copy of the weights (``loop.pass_fallbacks``): every block, until the first kernel row
+PASS_FALLBACK_ROWS = "blocks of a prompt pass on fallback rows"
+
+
+def passes_reason(blocks) -> str:
+    """The ``passes`` condition of ``record_class`` for a run whose pass has ``blocks`` (``Session.pass_blocks``; ``None`` on route
+    ``decode-step``): ``PASS_FALLBACK_ROWS`` while one of them is on a fallback row, ``""`` once a kernel row serves every block."""
+    return PASS_FALLBACK_ROWS if pass_fallbacks(blocks) else ""
+
+
+#: the verdict of the pass check of a run whose prompt has no pass: the check judged nothing, and says so in place of a PASS
+NO_PASS = "REPORTED (a prompt of one token is a decode step: no pass to hold)"
 
 
 def state_digest(state) -> str:
@@ -604,6 +647,8 @@ def _checks_lines(checks: dict) -> List[str]:
     if checks.get("recorded_step"):  # of a run whose steps are replays: the checked request, launched again from Python
         held = f"the replayed steps are the same steps launched from Python, ids and logits, all {checks['recomputed_steps']}"
         lines += _wrapped("", f"{held}, and leave the same state: {checks['recorded_step']}", 12)
+    if checks.get("passes"):  # of a run on route prompt-pass: its pass check
+        lines += _wrapped("", f"the prompt's passes against decode steps of the reference stack: {checks['passes']['verdict']}", 12)
     second = f"timed requests give the checked request's tokens and state: {checks['timed_requests']}"
     third = f"kernels, traced steps: {checks['kernels']}"
     if 12 + len(second) + 3 + len(third) <= WIDTH:
@@ -660,7 +705,12 @@ def screen(data: dict, unwritten: str = "") -> List[str]:
     interval = stats["token_to_token_interval"]
     lines += [" " * 22 + f"token-to-token interval: {prefix}median {interval['median']:.3f}, p90 {interval['p90']:.3f}, p99 {interval['p99']:.3f} ms"]
     prompt = protocol["prompt"]["tokens"]
-    route = f"({prompt} decode steps: this sample has no prefill kernel)"
+    route = f"({prompt} decode steps: route decode-step, no prefill kernel)"
+    if protocol["prompt"].get("route") == PROMPT_PASS:  # the route, how many passes, the parts, and what the plan of a pass says serves its blocks
+        blocks, parts = protocol["prompt"]["pass_blocks"], protocol["prompt"]["parts"]
+        fed = fed_text(protocol["prompt"]["passes"], protocol["prompt"]["decode_steps"])
+        route = f"(route {PROMPT_PASS}: {fed if fed == parts else f'{fed}, {parts}'}; {pass_blocks_text(blocks)}"
+        route += "; not a time to first token of record)" if pass_fallbacks(blocks) else ")"  # while a block of a pass is on a fallback row
     lines += _wrapped("time to first token", f"{prefix}{stats['time_to_first_token']['value']:.1f}  ms for a {prompt}-token prompt {route}")
     lines += _step_lines(stats, traced, prefix)
     lines += ["with draft tokens     not timed by a plain run: --perf with --draft-tokens N times it, in a run of its own"]
@@ -887,6 +937,7 @@ def run(
     source: str = "",
     text_path: Optional[dict] = None,
     observer: Optional[observe.Observer] = None,
+    pass_tokens: Optional[int] = None,
 ) -> Outcome:
     """One run of the mode on a loaded session (the module docstring has the phases).  ``tokenize()`` is the text path of
     the request -- render and tokenize -- and returns one prompt per sequence; ``say`` prints a line of the run;
@@ -895,16 +946,17 @@ def run(
     judged, unobserved)`` is the run's last line without its tag; ``source`` says where the prompt came from;
     ``observer`` is the observation of the GPU the caller began before the load (``None``: it begins here).
 
-    A session that feeds its prompt in prompt passes is refused, a ``ValueError`` in front of the first request: its
-    record starts behind its prompt, and the judged positions, the banner and the report of this mode are those of
-    a prompt that goes through the decode step."""
+    A session that feeds its prompt in prompt passes (route ``prompt-pass``) runs the same requests: every request feeds
+    its prompt by the route, so the time to first token is the route's.  Its record holds the steps behind the
+    prompt: the judged positions are timed positions (``judged_positions(routed=True)``), and behind the checks the
+    run holds its passes against decode steps of the reference stack (``tie_out.pass_checks``, on the whole prompt
+    or on its first ``pass_tokens`` tokens) -- a line of that check that fails ends the run as a failed check does:
+    nothing is timed, no file.  The file and the screen name the route, the parts and the blocks of a pass by what
+    serves them (``Session.pass_blocks``); while one is on a fallback row -- a reference chain, a library call over a
+    copy -- the run's class is ``orientation`` (``PASS_FALLBACK_ROWS``)."""
     import torch
 
-    if session.prefill_route == PROMPT_PASS:
-        raise ValueError(
-            f"the performance mode times a prompt that goes through the decode step; this session feeds its prompt on route {PROMPT_PASS}: "
-            "build it on route decode-step"
-        )
+    routed = session.prefill_route == PROMPT_PASS
     model, device, stages = session.model, session.device, session.stages
     cuda = device.type == "cuda"
     watch = observe.Observer(device) if observer is None else observer
@@ -946,15 +998,24 @@ def run(
     # phase 3: the checked request, launched from Python with the recorder on, and the reference checks on it
     prompts = tokenize()  # for the counts, the prompt's hash and the text: every request renders and tokenizes for itself
     prompt_tokens = int(prompts[0].numel())
-    positions = judged_positions(prompt_tokens, protocol.steps, getattr(model, "attention_page", None))
-    judged = [position for position, _ in positions]
-    listed = tie_out.positions_text(judged)
-    if session.record.inputs.shape[0] < prompt_tokens + protocol.steps:  # the checks replay the request and judge its last positions
-        raise ValueError(f"the checked request is {prompt_tokens + protocol.steps} steps and the session records {session.record.inputs.shape[0]}")
+    positions = judged_positions(prompt_tokens, protocol.steps, getattr(model, "attention_page", None), routed=routed)
+    # the record of a session on route prompt-pass holds the steps behind its prompt: a judged position is the step that many behind it
+    behind = prompt_tokens if routed else 0
+    parts = session.prompt_parts(prompt_tokens)  # none on route decode-step
+    judged = [position - behind for position, _ in positions]
+    listed = tie_out.positions_text([position for position, _ in positions])
+    recorded = prompt_tokens - behind + protocol.steps
+    if session.record.inputs.shape[0] < recorded:  # the checks replay the request and judge its last positions
+        raise ValueError(f"the checked request is {recorded} steps and the session records {session.record.inputs.shape[0]}")
     first_check = "replay" if session.python_reason else "every replayed step launched again from Python"
+    through, pass_check = "through the decode step", ""
+    if routed:
+        through = f"in prompt passes ({parts_text(parts)})"
+        pass_check = "; then the pass check: the prompt's passes against decode steps of the reference stack"
     say(
-        f"{tag} performance mode: the checked request ({prompt_tokens} prompt tokens through the decode step, the first new token, {protocol.steps} forced "
-        f"steps), then the checks against the {session.reference_precision}-accumulated reference: {first_check}, the blocks at positions {listed}, the tokens",
+        f"{tag} performance mode: the checked request ({prompt_tokens} prompt tokens {through}, the first new token, {protocol.steps} forced "
+        f"steps), then the checks against the {session.reference_precision}-accumulated reference: {first_check}, the blocks at positions {listed}, the "
+        f"tokens{pass_check}",
         flush=True,
     )
     with stages.stage("the checked request"):
@@ -979,7 +1040,17 @@ def run(
         if not same_state:
             say("  recorded step     the state behind the steps launched again from Python is not the state the replayed request left    FAIL")
         return Outcome(False, before.judged, "", produced, peaks=peaks)
-    listed = tie_out.positions_text(before.positions)  # from here on: the positions the checks judged, as the checks hand them back
+    judged_at = [step + behind for step in before.positions]  # the positions the checks judged, as the checks hand them back
+    listed = tie_out.positions_text(judged_at)  # from here on: those
+    passes = None  # of a run on route prompt-pass: its passes against decode steps of the reference stack
+    if routed:
+        with stages.stage("the pass check"):
+            passes = tie_out.pass_checks(session, prompts, max_tokens=pass_tokens)
+        peaks = peaks_now()
+        if not passes.ok:  # as a check that fails: its lines, and nothing is timed; no file
+            say("\n".join([*before.lines, *passes.lines]))
+            return Outcome(False, before.judged, "", produced, peaks=peaks)
+    pass_blocks = session.pass_blocks()  # the blocks of a pass by what serves them, from the plan of the pass; None on route decode-step
 
     # phases 5 to 7: settle, the warm-up request, the timed requests -- nothing but the step inside, and no profiler pass so far
     say(
@@ -1044,7 +1115,7 @@ def run(
         if changed and held == PASS:
             held, missing = f"FAIL (stored weights: {', '.join(changed)})", "a stored weight no longer holds the bytes of its load"
         status, unobserved, kernel_lines = tie_out.kernel_check(session)
-    say("\n".join([*before.lines, *kernel_lines]))
+    say("\n".join([*before.lines, *kernel_lines, *(passes.lines if passes is not None else [])]))
     covered = len(session.traced.steps or []) if status != NOT_OBSERVED else 0  # the traced positions: the first so many timed steps
     # GPU busy, idle, kernels and copies of every traced step: the union of the intervals of the step's own launch records
     observed = (session.traced.steps or [])[:covered]
@@ -1061,7 +1132,7 @@ def run(
     rate_missing = f"not printed: {missing}" if held != PASS else (f"not printed: {NOT_THE_PLAN}" if status == FAIL else "")
     rate_missing = rate_missing or ("not printed for a reduced model" if reduced else "")
     alone, steady = observe.others_reason(watched), observe.clock_reasons(watched)
-    kind, reasons = record_class(reduced, kernels["fallback_rows"], replayed, failed, alone, steady)
+    kind, reasons = record_class(reduced, kernels["fallback_rows"], replayed, failed, alone, steady, passes_reason(pass_blocks))
     weights = model.copy_bytes(session.uncopied_weights()) + model.stored_bytes(session.stored_weights())
     raw = []
     for made in requests:
@@ -1153,15 +1224,26 @@ def run(
                 "sampler": watch.in_a_request(),
             },
             "restart": "every request starts from the state zeroed in place at position 0, the device synchronised behind the zeroing",
-            "prompt": {"tokens": prompt_tokens, "sha256": prompt_hash, "source": source},
+            "prompt": {
+                "tokens": prompt_tokens,
+                "sha256": prompt_hash,
+                "source": source,
+                "route": session.prefill_route,
+                "passes": fed_counts(parts)[0] if routed else 0,  # the prompt passes that feed the prompt of a request: none on route decode-step
+                "decode_steps": fed_counts(parts)[1] if routed else prompt_tokens,  # and the decode steps: every token on route decode-step
+                "parts": parts_text(parts) if routed else None,  # of a prompt fed in prompt passes: a part of two tokens or more is one pass
+                "pass_blocks": pass_blocks,  # of a prompt fed in prompt passes: the blocks of a pass by what serves them (kernels, copies, chains)
+            },
             "first_timed_position": prompt_tokens,
             "last_timed_position": prompt_tokens + protocol.steps - 1,
         },
         "checks": {
-            "judged_positions": [{"position": position, "why": why} for position, why in positions if position in before.positions],
+            "judged_positions": [{"position": position, "why": why} for position, why in positions if position in judged_at],
             "positions_text": listed,
             "before": list(before.lines),
             "after": {"kernels": [line.strip() for line in kernel_lines], "stored_weights_changed": changed},
+            # of a run on route prompt-pass: its pass check and how many of its lines judged something -- none where the prompt is one token
+            "passes": None if passes is None else {"verdict": PASS if passes.judged else NO_PASS, "judged": passes.judged, "lines": list(passes.lines)},
             "blocks": PASS if before.judged else "REPORTED (no provider block to judge)",
             "recorded_step": before.recorded or None,  # of a run whose steps are replays: the checked request launched again from Python
             "recomputed_steps": before.recomputed or None,
