@@ -175,13 +175,123 @@ def _in_projection_class() -> bool:
     return tuple(torch.cuda.get_device_capability()) in IN_PROJECTION_CLASSES
 
 
+#: the line of a plain run that states its check between one sequence alone and the sequence among 4, up to the gates it names
+AMONG_FOUR = "  batch invariance  one sequence alone vs among 4 (step t: sequence t mod 4): "
+#: the blocks a default run of the two-layer model judges in that check, on every class: the total its line counts
+BLOCKS_AMONG_FOUR = 13
+
+
+def _among_four(out: str):
+    """The line of a run that states its check between one sequence alone and the sequence among 4, read as that line and
+    never as a word anywhere in the run's output: ``(the gates it names, the blocks it counts, its verdict)``.  The gates
+    are the line's own (``<block> equal (gated)``, or the one sentence ``no block is gated on <class>``); the count stands
+    with or without the blocks that differ behind it.  None where the run did not print exactly one such line."""
+    import re
+
+    lines = [line[len(AMONG_FOUR) :] for line in out.splitlines() if line.startswith(AMONG_FOUR)]
+    form = re.fullmatch(r"(.+); \d+ of (\d+) blocks equal(?:; differs: .+)?    (PASS|FAIL|REPORTED)", lines[0]) if len(lines) == 1 else None
+    return (form[1].split("; "), int(form[2]), form[3]) if form else None
+
+
 def _judged_among_four(out: str, block: str) -> bool:
-    """Whether the run judged ``block`` between one sequence alone and the sequence among 4: by the gate of its own row, as the
-    printed fact of a class on which no row gates (``REPORTED``), or -- on a class where the in-projection's row gates and this
-    block's row does not -- in the line of that gate, which counts the blocks that were equal."""
-    if f"{block} equal (gated)" in out or "REPORTED" in out:
-        return True
-    return _in_projection_class() and "projection.fp8.in equal (gated)" in out and " blocks equal    PASS" in out
+    """Whether the run judged ``block`` between one sequence alone and the sequence among 4, read from the run's line of
+    that check as the class of this device has it.
+    A named gate, on compute capability 10.0, where the block's own row gates: the line names ``block`` equal.  Nothing
+    else of the line stands in for the name -- a run that stops gating the block still counts it among the blocks that
+    were equal.
+    A reported block, on every other class, where the block's row gates nothing: the line counts every block of the run
+    (``BLOCKS_AMONG_FOUR``), ``block`` among them, equal or named behind ``differs:`` -- a printed fact, which fails
+    nothing.  What holds the line there is the gate of the class: on a class of the in-projection's row the line names
+    that block equal and ends in ``PASS``; on a class on which no row gates it says so and ends in ``REPORTED``."""
+    line = _among_four(out)
+    if line is None:
+        return False
+    gates, total, verdict = line
+    if tuple(torch.cuda.get_device_capability()) == (10, 0):
+        return f"{block} equal (gated)" in gates
+    if total != BLOCKS_AMONG_FOUR:
+        return False
+    if _in_projection_class():
+        return "projection.fp8.in equal (gated)" in gates and verdict == "PASS"
+    return gates[0].startswith("no block is gated on ") and verdict == "REPORTED"
+
+
+def _a_run_with(among_four: str, *others: str) -> str:
+    """The lines of a run around its line among 4, as a cell is handed them: ``among_four`` is what stands behind
+    ``AMONG_FOUR``, ``others`` are further lines of the run."""
+    return "\n".join(["  batch invariance  not applicable at 1 sequence", *others, AMONG_FOUR + among_four, "[00] PASS"]) + "\n"
+
+
+#: a line of another check of a run, which ends in ``REPORTED``: it is not the line among 4
+ANOTHER_CHECK = "  tokens            a line of another check of the run    REPORTED"
+
+
+@pytest.mark.L0
+def test_a_gate_that_a_run_stops_naming_is_not_judged_on_compute_capability_10_0(monkeypatch):
+    """The named gates, without a GPU: the helper is called on lines in the form the sample prints, with the class of the
+    device stated.  On compute capability 10.0 each of the five blocks the ``fe-entries`` cell holds is judged by the gate
+    of its own row, by name.  A run that stops gating one of them still counts 13 of 13 blocks equal behind the gates it
+    has left and ends in ``PASS``: that count stands in for no name, and neither does a gate quoted on another line of the
+    run or the ``REPORTED`` of another check."""
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (10, 0))
+    gates = [
+        "add_norm_quantize",
+        "projection.fp8.in",
+        "linear_attention.step",
+        "mlp.gate_up",
+        "attention.prepare",
+        "attention.gate_quantize",
+        "output_head.quantize",
+    ]
+    held = [name for name in gates if name not in ("projection.fp8.in", "linear_attention.step")]  # the five blocks of the cell
+
+    def line(*dropped):
+        return "; ".join(f"{name} equal (gated)" for name in gates if name not in dropped) + "; 13 of 13 blocks equal    PASS"
+
+    assert all(_judged_among_four(_a_run_with(line()), block) for block in held), "a run that names every gate"
+    for dropped in held:
+        out = _a_run_with(line(dropped))
+        assert [block for block in held if not _judged_among_four(out, block)] == [dropped], f"the gate of {dropped} alone is missing"
+        quoted = f"    a note of the run that quotes '{dropped} equal (gated)'"
+        assert not _judged_among_four(_a_run_with(line(dropped), ANOTHER_CHECK, quoted), dropped), "a gate is read from the line among 4 alone"
+    differs = "mlp.gate_up DIFFERS (gated); projection.fp8.in equal (gated); 12 of 13 blocks equal; differs: mlp.gate_up (2 of 8 calls)    FAIL"
+    assert not _judged_among_four(_a_run_with(differs), "mlp.gate_up"), "a gate that differs"
+    assert not _judged_among_four("  batch invariance  not applicable at 1 sequence\n[00] PASS\n", "mlp.gate_up"), "a run without a line among 4"
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "cc, gate, verdict",
+    [
+        ((10, 3), "projection.fp8.in equal (gated)", "PASS"),
+        ((10, 7), "projection.fp8.in equal (gated)", "PASS"),
+        ((10, 1), "no block is gated on cc 10.1", "REPORTED"),
+    ],
+    ids=["cc10.3", "cc10.7", "no-row-gates"],
+)
+def test_a_block_whose_row_gates_nothing_on_a_class_may_differ_among_four_there(cc, gate, verdict, monkeypatch):
+    """The reported blocks, without a GPU.  On compute capability 10.3 and 10.7 the rows of the five blocks gate nothing
+    and the in-projection's row does: the line among 4 names that one gate, counts the 13 blocks of the run and ends in
+    ``PASS`` -- also where a block whose row gates nothing differs, which the line names behind ``differs:`` and which
+    fails nothing.  On a class on which no row gates the line says so and ends in ``REPORTED``.  What is not judged: a
+    line that counts fewer blocks than the run has, one that lacks the gate of the class or its verdict, and a run whose
+    only ``REPORTED`` is another check's."""
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: cc)
+    for count in (
+        "13 of 13 blocks equal",
+        "12 of 13 blocks equal; differs: mlp.gate_up (2 of 8 calls)",
+        "11 of 13 blocks equal; differs: mlp.gate_up (2 of 8 calls), attention.prepare (1 of 4 calls)",
+    ):
+        assert _judged_among_four(_a_run_with(f"{gate}; {count}    {verdict}"), "mlp.gate_up"), count
+    not_judged = [f"{gate}; 12 of 12 blocks equal    {verdict}"]  # a block of the run was not judged among 4
+    if verdict == "PASS":  # the gate of the class differs, or the run stopped naming it
+        not_judged.append("projection.fp8.in DIFFERS (gated); 12 of 13 blocks equal; differs: projection.fp8.in (1 of 8 calls)    FAIL")
+        not_judged.append(f"no block is gated on cc {cc[0]}.{cc[1]}; 13 of 13 blocks equal    REPORTED")
+    else:  # a gate, on a class this module knows no gate of
+        not_judged.append("projection.fp8.in equal (gated); 13 of 13 blocks equal    PASS")
+    for among_four in not_judged:
+        assert not _judged_among_four(_a_run_with(among_four, ANOTHER_CHECK), "mlp.gate_up"), among_four
+    assert not _judged_among_four("  batch invariance  not applicable at 1 sequence\n" + ANOTHER_CHECK + "\n[00] PASS\n", "mlp.gate_up"), "no line among 4"
 
 
 CHILD_SECONDS = 3600  # the fresh interpreter's deadline: imports, the compiles of both sequence counts and the run, far above what they take
