@@ -91,21 +91,63 @@ def _a_block_asks_for_a_page(page=PAGE, key="torch_ref.attention_prepare"):
         providers.factories = registry
 
 
-def _pair(sequences, capacity, paged=False, model=None, decode_keeps=None, **more):
+def _on_provider_rows(session):
+    """The decode step of ``session`` -- not yet planned -- on provider rows: a plan of the model's table for a stated device
+    whose providers are stand-ins that run the reference's own arithmetic under another type.  Its plan names kernels and
+    a library over copies, with their bands; its bytes are the reference chain's on any host."""
+    from model_samples import blocks
+    from model_samples.providers import factories, torch_ref
+
+    class Step(torch_ref.GdnDecodeStep):
+        pass
+
+    class Multiply(torch_ref.Linear):
+        def __call__(self, qx, weight, site=""):  # the in-projection is handed its call site; a multiply over a copy ignores it
+            return super().__call__(qx, weight)
+
+    class GateUp(torch_ref.GateUp):
+        pass
+
+    stand_ins = {"fe.gdn_decode_fused": Step, "cublas.bf16_dequantized": Multiply, "cublas.bf16_dequantized+torch_ref.silu_mul_quantize": GateUp}
+    model = session.model
+    facts = blocks.DeviceFacts((10, 0), "stated device", 148, 0, 0)
+    options = {"reference_precision": session.reference_precision, "device": "cpu"}
+    session.plan = blocks.plan(
+        model.provider_table, model.regimes, facts, session.sequences, model=model, options=options, factories=dict(factories(), **stand_ins)
+    )
+
+
+#: overrides that put every block of a decode step of a provider stack on its reference row
+REFERENCE_ROWS = (
+    "projection.fp8.in=torch_ref.linear",
+    "linear_attention.step=torch_ref.gdn_decode_step",
+    "projection.fp8.out=torch_ref.linear",
+    "mlp.gate_up=torch_ref.linear+torch_ref.silu_mul_quantize",
+    "mlp.down=torch_ref.linear",
+    "output_head=torch_ref.linear",
+)
+
+
+def _pair(sequences, capacity, paged=False, model=None, decode_keeps=None, decode_more=None, kernels=None, **more):
     """Two sessions of the tiny model on one load, the reference stack on the CPU: one feeds its prompt through decode
     steps, the other in prompt passes.  ``paged``: the attention cache of the second is paged, with its tables (the
-    preparation of its decode step asks for pages); the first one's stays plain.  ``decode_keeps``: the steps the
-    first one records (default: every step).  -> ``(decode, passes)``, loaded."""
+    preparation of its decode step asks for pages); the first one's stays plain -- with ``"decode"`` the first one's
+    is paged and the second one's stays plain.  ``decode_keeps``: the steps the first one records (default: every
+    step).  ``decode_more`` / ``more``: further arguments of the first / the second (another stack, overrides, another
+    capacity).  ``kernels``: ``"decode"`` or ``"passes"``, the session whose decode step is put on provider rows
+    (``_on_provider_rows``).  -> ``(decode, passes)``, loaded."""
     from model_samples import Session, TextIO
 
     model = _tiny_model() if model is None else model
     text = TextIO.synthetic(model.geometry.vocab)
     common = dict(sequences=sequences, stack="reference", device="cpu", capacity=capacity)
-    decode = Session(model, text, record_steps=decode_keeps, **common)
-    passes = Session(model, text, share=decode, prefill=ROUTE, **common, **more)
+    decode = Session(model, text, record_steps=decode_keeps, **{**common, **(decode_more or {})})
+    passes = Session(model, text, share=decode, prefill=ROUTE, **{**common, **more})
+    if kernels is not None:
+        _on_provider_rows({"decode": decode, "passes": passes}[kernels])
     if paged:
         with _a_block_asks_for_a_page():
-            passes.resolve()
+            (decode if paged == "decode" else passes).resolve()
     decode.plan_table([passes])
     decode.load()
     passes.load()
@@ -613,6 +655,86 @@ def test_the_lines_of_the_cross_route_check():
     assert routed.state.position == brief.state.position == 0, "refused in front of the first call"
 
 
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "paged, decode_more, held",
+    [(True, None, (2 * PAGE, 80)), ("decode", None, (80, 2 * PAGE)), (True, {"capacity": 200}, (2 * PAGE, 200))],
+    ids=["pass-paged", "decode-paged", "plain-longer"],
+)
+def test_a_row_written_behind_the_prompt_fails_the_cache_line_between_caches_of_two_layouts(monkeypatch, paged, decode_more, held):
+    """A paged cache against a plain one has no bytes to compare whole, and the line still says "every row behind them".  So
+    every position both caches hold is read position by position, and what one of them holds past the end of the other
+    -- the rest of a paged cache's last page, or of a plain cache that is the longer one -- is held to the zeros of a
+    reset state.  A row written behind the prompt fails the attention-cache line, and no other, wherever it lands: at
+    the first position behind the prompt, at the last one both hold, and at the first and the last of what one cache
+    alone holds.  That is so with the cache of the passes paged, with the cache of the decode steps paged, and with a
+    plain cache that holds more positions than the paged one (``held``: the positions the two hold).  A write at the
+    prompt's last position fails the line as a row of the prompt."""
+    from model_samples import tie_out
+    from model_samples.qwen_dense import QwenDense
+
+    decode, passes = _pair(3, 80, paged=paged, decode_more=decode_more)
+    prompts = _prompts(3, 70)
+    assert tie_out.prompt_checks(passes, decode, prompts).ok
+    mine, theirs = passes.state.layers[1], decode.state.layers[1]
+    positions = tuple(cache.pages * cache.page if hasattr(cache, "pool") else cache.k.shape[2] for cache in (mine, theirs))
+    assert type(mine) is not type(theirs) and positions == held, "a paged cache and a plain one"
+    both, longest = min(held), max(held)
+    prompt_pass = QwenDense.prompt_pass
+
+    def writes_at(position):
+        def wrong(self, call, weights, state, ids, tokens):
+            out = prompt_pass(self, call, weights, state, ids, tokens)
+            row = torch.full((3, 2, 8), 0.5, dtype=torch.bfloat16)  # one key row and one value row of every sequence
+            # into the cache that holds the position: that of the passes, and behind its end that of the decode steps, reset by then
+            (state if position < held[0] else decode.state).layers[1].write(position, row, row)
+            return out
+
+        return wrong
+
+    behind, past = "layer 1 (a row behind the prompt)", "layer 1 (a row behind the prompt, past the end of the other cache)"
+    for position, where in ((69, "layer 1"), (70, behind), (both - 1, behind), (both, past), (longest - 1, past)):
+        monkeypatch.setattr(QwenDense, "prompt_pass", writes_at(position))
+        made = tie_out.prompt_checks(passes, decode, prompts)
+        monkeypatch.setattr(QwenDense, "prompt_pass", prompt_pass)
+        assert not made.ok and [name for name, verdict in _verdicts(made).items() if verdict == "FAIL"] == ["attention cache"], (position, made.text())
+        assert _line(made, "attention cache").endswith(f"and every row behind them, differ at {where}    FAIL"), (position, made.text())
+    assert tie_out.prompt_checks(passes, decode, prompts).ok
+
+
+@pytest.mark.L0
+def test_a_decode_session_built_with_draft_tokens_is_refused_in_front_of_the_first_reset():
+    """The comparison reads the record a plain decode session keeps of its steps.  A session built with draft tokens feeds its
+    prompt through decode steps too, and keeps their rows in another record: held against it, the first new token
+    would fail on rows that were never written.  It is refused by name, in front of the first reset -- both sessions
+    stand where they stood.  A session of several tokens a step that has no draft tokens (``tokens=``) feeds no prompt
+    at all: it is refused there too, and the message names what it was built with, not draft tokens."""
+    from model_samples import Session, TextIO, tie_out
+
+    model = _tiny_model()
+    text = TextIO.synthetic(model.geometry.vocab)
+    common = dict(sequences=1, stack="reference", device="cpu", capacity=16)
+    drafted = Session(model, text, draft_tokens=1, **common)
+    passes = Session(model, text, share=drafted, prefill=ROUTE, **common)
+    drafted.plan_table([passes])
+    drafted.load()
+    passes.load()
+    prompts = _prompts(1, 5)
+    passes.prefill(prompts)
+    with pytest.raises(ValueError, match=r"built with draft tokens \(draft_tokens=1, 2 tokens per sequence a step\)"):
+        tie_out.prompt_checks(passes, drafted, prompts)
+    assert (passes.state.position, drafted.state.position) == (5, 0), "refused in front of the first reset"
+    several = Session(model, text, tokens=3, **common)
+    routed = Session(model, text, share=several, prefill=ROUTE, **common)
+    several.plan_table([routed])
+    several.load()
+    routed.load()
+    routed.prefill(prompts)
+    with pytest.raises(ValueError, match=r"built with tokens=3 \(3 tokens per sequence a step\): it feeds no prompt through decode steps") as refused:
+        tie_out.prompt_checks(routed, several, prompts)
+    assert "draft" not in str(refused.value) and (routed.state.position, several.state.position) == (5, 0), "refused in front of the first reset"
+
+
 # ---------------------------------------------------------------------- wrong loops
 def _not_handed_over(state, before):
     for layer, kept in zip(state.layers, before):
@@ -708,16 +830,16 @@ def test_the_byte_lines_are_reported_and_hold_finite_values_where_the_decode_ste
     """Where the two sessions are not both on the reference stack no band is declared for the distance between a pass and
     decode steps on kernels: a byte line is ``REPORTED`` there with its largest distance, never ``PASS`` -- equal bytes
     included -- and it holds finite values alone.  A value that is not finite fails its line: in the recurrent state,
-    in the cache rows, in the final-norm rows, and in a tensor behind one whose distance is finite.  (Two sessions of
-    the reference stack stand in for a provider stack: the name the comparison holds for the reference stack is
-    changed for the call.)"""
+    in the cache rows, in the final-norm rows, and in a tensor behind one whose distance is finite.  (The decode steps
+    are on provider rows served by stand-ins that run the reference's own arithmetic: the plan names kernels, the
+    bytes are equal on any host.)"""
     from model_samples import tie_out
     from model_samples.qwen_dense import QwenDense
 
-    decode, passes = _pair(2, 80)
+    decode, passes = _pair(2, 80, decode_more={"stack": "fe-cublas"}, kernels="decode")
     prompts = _prompts(2, 70)
     byte_lines = ["recurrent state", "history", "attention cache", "last rows", "first new token"]
-    monkeypatch.setattr(tie_out, "REFERENCE", "a stack whose decode steps run on kernels")
+    assert decode.step_kernels() == ["projection.fp8.in", "linear_attention.step", "projection.fp8.out", "mlp.gate_up", "mlp.down", "output_head"]
     checks = tie_out.prompt_checks(passes, decode, prompts)
     verdicts = _verdicts(checks)
     assert checks.ok and checks.judged == 2 and (verdicts["parts"], verdicts["position"]) == ("PASS", "PASS"), checks.text()
@@ -774,13 +896,13 @@ def test_a_pass_of_another_stack_is_held_to_the_bytes_of_decode_steps_of_the_ref
     the prompt of the session of the route goes through passes alone, the byte lines are gated whatever stack that
     session is of: all seven lines are judged, and a pass that leaves a row a little off fails its line instead of
     being reported.  A part of one token is a decode step of the session's own stack: with one, the byte lines are
-    reported again, and the reason is on the line.  (A session of the reference stack stands in for one of a
-    provider stack: the name of its stack is changed behind the load.)"""
+    reported again, and the reason is on the line.  (The decode step of that session is on provider rows served by
+    stand-ins that run the reference's own arithmetic; its passes are the reference chains they are on every stack.)"""
     from model_samples import tie_out
     from model_samples.qwen_dense import QwenDense
 
-    decode, passes = _pair(2, 140)
-    monkeypatch.setattr(passes, "stack", "native")
+    decode, passes = _pair(2, 140, stack="fe-cublas", kernels="passes")
+    assert passes.step_kernels() and decode.step_kernels() == []
     byte_lines = ["recurrent state", "history", "attention cache", "last rows", "first new token"]
     prompts = _prompts(2, 128, seed=5)
     checks = tie_out.prompt_checks(passes, decode, prompts)
@@ -809,6 +931,64 @@ def test_a_pass_of_another_stack_is_held_to_the_bytes_of_decode_steps_of_the_ref
     assert mixed.lines[0].endswith("a prompt of 128 tokens fed as 127 tokens + 1 decode step; 3 layers)"), mixed.lines[0]
     assert [verdicts[name] for name in byte_lines] == ["REPORTED"] * 5
     assert all("byte-identical (not gated: a part of one token is a decode step on kernels)" in _line(mixed, name) for name in byte_lines)
+
+
+@pytest.mark.L0
+def test_the_byte_gate_is_read_from_the_plans_and_not_from_the_names_of_the_stacks(monkeypatch):
+    """What gates the byte lines is what ran by the plans of the two sessions (``Session.step_kernels``), never the name of a
+    stack.  A provider stack whose overrides put every block of its decode step on the reference row runs reference
+    chains alone: its lines are gated -- as the decode steps of the comparison, and as a part of one token of the
+    session of the route -- and a wrong pass fails its line there instead of being reported.  The other way round, a
+    session named for the reference stack whose decode step is on provider rows is not gated byte for byte: its
+    lines are ``REPORTED``, never ``PASS``."""
+    from model_samples import blocks, tie_out
+    from model_samples.qwen_dense import QwenDense
+
+    rows = blocks.parse_overrides(list(REFERENCE_ROWS))
+    byte_lines = ["recurrent state", "history", "attention cache", "last rows", "first new token"]
+    prompts = _prompts(2, 128, seed=5)
+    prompt_pass = QwenDense.prompt_pass
+
+    def planted(spoil, passes, decode, fed):
+        def wrong(self, call, weights, state, ids, tokens):
+            out = prompt_pass(self, call, weights, state, ids, tokens)
+            spoil(state)
+            return out
+
+        monkeypatch.setattr(QwenDense, "prompt_pass", wrong)
+        made = tie_out.prompt_checks(passes, decode, fed)
+        monkeypatch.setattr(QwenDense, "prompt_pass", prompt_pass)
+        return made
+
+    # the decode steps of a provider stack, every block on its reference row
+    decode, passes = _pair(2, 140, decode_more={"stack": "fe-cublas", "overrides": rows})
+    assert decode.stack == "fe-cublas" and decode.step_kernels() == []
+    checks = tie_out.prompt_checks(passes, decode, prompts)
+    assert checks.ok and checks.judged == 7 and set(_verdicts(checks).values()) == {"PASS"}, checks.text()
+    wrong = planted(lambda state: state.pass_hidden.add_(0.25), passes, decode, prompts)
+    assert not wrong.ok and [name for name, verdict in _verdicts(wrong).items() if verdict == "FAIL"] == ["last rows"], wrong.text()
+
+    # a part of one token of a provider stack whose decode step is on its reference rows: gated too
+    decode, passes = _pair(2, 140, stack="fe-cublas", overrides=rows)
+    assert passes.stack == "fe-cublas" and passes.step_kernels() == []
+    calls = [[prompt[:127] for prompt in prompts], [prompt[127:] for prompt in prompts]]
+    mixed = tie_out.prompt_checks(passes, decode, calls)
+    assert mixed.ok and mixed.judged == 7 and set(_verdicts(mixed).values()) == {"PASS"}, mixed.text()
+    assert mixed.lines[0].endswith("a prompt of 128 tokens fed as 127 tokens + 1 decode step; 3 layers)"), mixed.lines[0]
+
+    def a_state_a_little_off(state):
+        state.layers[0].state[1, 0, 0, 0] += 0.5
+
+    wrong = planted(a_state_a_little_off, passes, decode, calls)
+    assert not wrong.ok and _verdicts(wrong)["recurrent state"] == "FAIL", wrong.text()
+
+    # a session named for the reference stack whose decode step is on provider rows: reported, not gated
+    decode, passes = _pair(2, 140, kernels="decode")
+    assert decode.stack == "reference" and len(decode.step_kernels()) == 6
+    named = tie_out.prompt_checks(passes, decode, prompts)
+    verdicts = _verdicts(named)
+    assert named.ok and named.judged == 2 and [verdicts[name] for name in byte_lines] == ["REPORTED"] * 5, named.text()
+    assert all("byte-identical (not gated: the decode steps run on kernels)" in _line(named, name) for name in byte_lines)
 
 
 @pytest.mark.L0

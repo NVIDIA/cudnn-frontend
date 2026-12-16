@@ -167,6 +167,13 @@ def parts_text(parts: Sequence[tuple]) -> str:
     return " + ".join(text + ([f"{steps} decode step{'s' if steps > 1 else ''}"] if steps else []))
 
 
+def off_reference(plan) -> List[str]:
+    """The parts of ``plan`` that are not the reference chain itself, as its table labels them: a row whose band against the
+    reference block is not ``same`` -- a kernel, or a library call over a copy of the weights on a fallback row of its
+    stack.  A comparison that gates bytes reads this off the plan that ran."""
+    return [label for label, _, _, row, _ in plan.parts() if row.band != "same"]
+
+
 class LaunchGraph:
     """The launches of one pass of a step's Python, recorded on PyTorch's capture stream (``torch.cuda.graph``) and issued
     again as one launch (``replay``).  ``record(body)`` runs ``body`` once with the capture stream current: every launch
@@ -641,6 +648,16 @@ class Session:
             plan = self.pass_plans[tokens] = self._resolve(tokens, self.pass_model, {})
             plan.first_use()
         return plan
+
+    def step_kernels(self) -> List[str]:
+        """The blocks of the decode step that feeds a prompt token of this session -- every prompt token on route
+        ``decode-step``, a part of one token on route ``prompt-pass`` -- that are not the reference chain itself, as
+        the table of the step labels them (``off_reference``): a kernel, or a library call over a copy of the weights,
+        whose kernels round at other points than the chain.  Empty where the step runs reference chains alone,
+        whatever the stack is called and whatever was overridden: a comparison that gates bytes asks here what
+        ran, and not the name of the stack."""
+        self.resolve()
+        return off_reference(self.plan if self.prefill_plan is None else self.prefill_plan)
 
     def prompt_record_rows(self) -> int:
         """The rows of the record of a prompt that is fed in passes: the parts a prompt of the run's maximum length has in one
