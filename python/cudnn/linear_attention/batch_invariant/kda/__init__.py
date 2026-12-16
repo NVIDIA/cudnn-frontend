@@ -14,11 +14,11 @@ neither PyTorch nor the CuTe DSL.
 from importlib import import_module
 
 _EXPORT_MODULES = {
-    "batch_invariant_recurrent_kda_forward": ".api",
-    "batch_invariant_recurrent_kda_extend_forward": ".api",
-    "batch_invariant_recurrent_kda_verify_forward": ".api",
-    "accept_batch_invariant_recurrent_kda_tokens": ".api",
-    "reset_batch_invariant_recurrent_kda_state": ".api",
+    "kimi_delta_attention_forward": ".api",
+    "kimi_delta_attention_extend_forward": ".api",
+    "kimi_delta_attention_verify_forward": ".api",
+    "kimi_delta_attention_accept_tokens": ".api",
+    "kimi_delta_attention_reset_state": ".api",
 }
 
 __all__ = list(_EXPORT_MODULES)

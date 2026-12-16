@@ -1629,6 +1629,7 @@ def lower_dsl_bwd_mxfp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested:
         # declines THD at eligibility, the SM107 one serves it).
         **_thd_ctor_facts(facts, stats_geom),
         **({"amax_requested": tuple(name for name, tensor in amaxes.items() if tensor is not None)} if spec.capabilities.amax_dgrad else {}),
+        **({"runtime_scale": facts.dynamic_scale} if api_type == _SM100_D128_MXFP8 else {}),
         **({"thd_ragged_offsets": {port: (dtype, mult) for port, (_, dtype, mult) in ragged.items()}} if ragged else {}),
     )
     api.check_support()  # raises ValueError / NotImplementedError if unsupported
@@ -1684,9 +1685,10 @@ def _sm100_d128_mxfp8_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) 
         return f"the sm100 d128 MXFP8 backward serves (D_QK, D_V) = (128, 128); graph has ({facts.d_qk}, {facts.d_v})"
     if facts.s_q != facts.s_kv:
         return f"the sm100 d128 MXFP8 backward serves S_q == S_kv only; graph has S_q={facts.s_q}, S_kv={facts.s_kv}"
-    if facts.scale is None:
+    if facts.scale is None and not facts.dynamic_scale:
         return "the sm100 d128 MXFP8 backward needs a plan-time attn_scale; the graph's scale is not modeled"
-    if not (math.isfinite(facts.scale) and 0 < facts.scale <= MAX_SCALE):
+    # A runtime scale is range-checked at every launch (the adapter's ValueError names attn_scale).
+    if facts.scale is not None and not (math.isfinite(facts.scale) and 0 < facts.scale <= MAX_SCALE):
         return f"the sm100 d128 MXFP8 backward serves a finite attn_scale in (0, 2^12]; graph has {facts.scale!r}"
     if padded_rows(facts.b, facts.h_q, facts.s_q) > MAX_ROWS:
         return "the sm100 d128 MXFP8 backward indexes rows in int32: B * H_q * S (S rounded up to 256) must stay below 2^31"
@@ -1723,7 +1725,6 @@ def _sm100_d128_mxfp8_spec() -> EngineSpec:
             bottom_right=True,  # S_q == S_kv only (declaration check): the bottom-right diagonal is the top-left one
             deterministic=True,
             decode=False,
-            dynamic_scale=False,  # attn_scale is folded into the compiled kernel constants (geometry.py)
             layouts=frozenset({"dense_flex"}),
             declaration_check=_sm100_d128_mxfp8_declaration_mismatch,
             band=band.BandSupport.from_legacy_flags(causal=True, bottom_right=True),
@@ -2106,7 +2107,7 @@ def _sm107_fp8_spec() -> EngineSpec:
             sm_hi=_RUBIN[1],
             d=frozenset({128, 192, 256}),
             dqk_ge_dv=True,
-            declaration_check=_native_d256_launch_mismatch,
+            declaration_check=_sm107_fp8_declaration_mismatch,
             d_envelope=False,
             dtypes=frozenset({cudnn.data_type.FP8_E4M3}),
             is_fp8=True,
@@ -2285,6 +2286,14 @@ def _sm107_half_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
 
 def _native_d256_launch_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
     return _native_d256_head_mismatch(facts, version) or _sm107_chunk_launch_mismatch(facts, version)
+
+
+def _sm107_fp8_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
+    # The THD chain launches through the origin wrapper with the positive-scale validator (prepared_sm107.compile_plan_fp8_thd),
+    # so a scale <= 0 is declined here (and a runtime one refused before launch) rather than failing at execute.
+    if facts.thd and facts.scale is not None and not facts.scale > 0:
+        return "the sm107 FP8 THD backward needs a positive attn_scale"
+    return _native_d256_launch_mismatch(facts, version)
 
 
 def _native_d256_head_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:

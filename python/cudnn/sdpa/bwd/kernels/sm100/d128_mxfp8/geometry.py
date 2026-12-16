@@ -172,6 +172,9 @@ class Geometry:
     neg_log2_scale: float  # float32 value of -log2(attn_scale)
     amax: bool
     causal: bool
+    # The attn_scale constants (c1, c2, ndelta_scale, neg_log2_scale) are launch arguments (``scale_args``) and the two
+    # scale fields above are placeholders, so one build serves every scale.
+    runtime_scale: bool = False
 
     @property
     def nhq(self) -> int:
@@ -255,9 +258,17 @@ class Geometry:
         return self.nb
 
 
-def geometry(seq: int, b: int, h_q: int, h_kv: int, scale: float, amax: bool, causal: bool) -> Geometry:
+def geometry(seq: int, b: int, h_q: int, h_kv: int, scale: float, amax: bool, causal: bool, runtime_scale: bool = False) -> Geometry:
+    if runtime_scale:
+        scale = 1.0
     s32 = f32(scale)
-    return Geometry(int(seq), int(b), int(h_q), int(h_kv), s32, f32(-math.log2(float(scale))), bool(amax), bool(causal))
+    return Geometry(int(seq), int(b), int(h_q), int(h_kv), s32, f32(-math.log2(float(scale))), bool(amax), bool(causal), bool(runtime_scale))
+
+
+def scale_args(scale: float) -> Tuple[float, float, float, float]:
+    """(c1, c2, ndelta_scale, neg_log2_scale) of attn_scale: the float32 values a constant-scale build compiles in."""
+    g = geometry(1, 1, 1, 1, scale, False, False)
+    return g.c1, g.c2, g.ndelta_scale, g.neg_log2_scale
 
 
 def workspace_bytes(g: Geometry) -> int:
