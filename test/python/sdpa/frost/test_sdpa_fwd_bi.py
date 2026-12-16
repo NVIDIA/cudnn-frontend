@@ -1554,6 +1554,18 @@ def test_whole_group_pack_matches_the_fused_rows(h_q, monkeypatch):
     assert packed >= 2, packed
 
 
+def _d256_stress_shape(run, reqs):
+    """For plan 0 of a D256 paged prefill on the lookahead pair: ``(thread blocks, slab refills per launch)``."""
+    # 256-row tiles of packed rows (token x packed head; PackGQA packs the whole group here) over 128-key tiles, a grid
+    # of (row tiles x 2 CTAs, heads / packed, batch). Row tile t reads the K/V tiles up to its last token's; each read
+    # refills a K slab and a V slab per CTA.
+    packed = H_Q // H_KV if run.g.get_engine_and_knobs_at_index(0)[1].get(cudnn.knob_type.PACK_GQA, 0) else 1
+    rows = max(r[0].shape[0] for r in reqs) * packed
+    thread_blocks = -(-rows // 256) * 2 * (H_Q // packed) * len(reqs)
+    refills = sum(min(-(-((256 * t + 255) // packed + 1) // 128), -(-q.shape[0] // 128)) for q, *_ in reqs for t in range(-(-q.shape[0] * packed // 256)))
+    return thread_blocks, refills
+
+
 def _d256_stress_plan(run, reqs, half_reqs, dtype):
     """For plan 0, already built, of a D256 paged prefill on the lookahead pair: ``(thread blocks, slab refills per launch, reference)``,
     the reference being the bytes the same plan stores over the half K/V ``half_reqs`` behind the stress helper's
@@ -1561,13 +1573,7 @@ def _d256_stress_plan(run, reqs, half_reqs, dtype):
     import warm_stress
 
     d = 256
-    # 256-row tiles of packed rows (token x packed head; PackGQA packs the whole group here) over 128-key tiles, a grid
-    # of (row tiles x 2 CTAs, heads / packed, batch). Row tile t reads the K/V tiles up to its last token's; each read
-    # refills a K slab and a V slab per CTA.
-    packed = H_Q // H_KV if run.g.get_engine_and_knobs_at_index(0)[1].get(cudnn.knob_type.PACK_GQA, 0) else 1
-    rows = max(q.shape[0] for q, _, _ in reqs) * packed
-    thread_blocks = -(-rows // 256) * 2 * (H_Q // packed) * len(reqs)
-    refills = sum(min(-(-((256 * t + 255) // packed + 1) // 128), -(-q.shape[0] // 128)) for q, _, _ in reqs for t in range(-(-q.shape[0] * packed // 256)))
+    thread_blocks, refills = _d256_stress_shape(run, reqs)
     half = _dense(half_reqs, _full(reqs), d, dtype, page=64)
     name = run.g.get_plan_name_at_index(0)
     half.g.select_plan(next(i for i in half.plans if half.g.get_plan_name_at_index(i) == name))
@@ -1617,6 +1623,35 @@ def test_fp8_kv_raw_slots_under_warm_stress(d):
         **extra,
     )
     warm_stress.assert_warm_stress(case, validation=validation)
+
+
+@pytest.mark.L0
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
+def test_fp8_kv_token_head_scale_ring_under_warm_stress():
+    """Per-(token, KV head) FP8 scales at D256: the load warp stages each tile's K and V scales into a three-slot ring
+    that the softmax releases after its last read (AGENTS.md Rule 11). A paged prefill that refills the ring many times
+    per CTA, with scales that differ key by key, stores the same O and Stats bytes across warm launches and launches
+    behind a shared-memory poison; the control runs in clusters of two."""
+    import warm_stress
+
+    d, dtype = 256, torch.bfloat16
+    if d not in TH_KV_DIMS:
+        pytest.skip("the class takes per-key scales at D256 on SM100 / SM103")
+    reqs = _th_problem(d, lengths=_lengths_for(d))
+    run = _dense(reqs, _full(reqs), d, dtype, page=64)
+    run.g.select_plan(0)
+    run.g.build_plans()
+    run.ws = torch.empty(max(run.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    thread_blocks, refills = _d256_stress_shape(run, reqs)
+    case = warm_stress.StressCase(
+        name="BI FP8 K/V per-key scale ring (D256 paged prefill, page 64)",
+        launch=lambda: run.g.execute(run.vp, run.ws),
+        outputs={"o": run.out["o"], "stats": run.out["stats"]},
+        thread_blocks=thread_blocks,
+        refills_per_launch=refills,
+    )
+    warm_stress.assert_warm_stress(case, validation=warm_stress.stress_validation(cluster=2))
 
 
 @pytest.mark.L0
