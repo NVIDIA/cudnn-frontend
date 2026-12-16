@@ -527,7 +527,7 @@ significant bits, so the widening into the 16-bit MMA is exact.
 Per-(token, KV head) scales follow FlashInfer's `e4m3kv_th` term. The score of key k is multiplied by its K scale
 before the mask and the maximum. Its probability is multiplied by its V scale before the cast to the PV operand. The
 row sum uses the unscaled probabilities. Block scales and per-key scales serve dense K / V under dense or padded Q, and
-paged K / V under dense, padded or THD Q. On SM90, SM100 and SM103, per-key scales also serve ragged (non-paged THD) K / V under
+paged K / V under dense, padded or THD Q. On SM90, SM100, SM103 and (batch-invariant class) SM107, per-key scales also serve ragged (non-paged THD) K / V under
 THD Q: each scale tensor carries its K / V tensor's ragged offset tensor (the same tensor, addressing the same token rows),
 so a sequence's scales start at its K / V token origin. The K / V buffers must bind at their declared token stride. Block
 scales over ragged K / V are refused.
@@ -536,9 +536,10 @@ scales over ragged K / V are refused.
 there is no separate scaling pass. Descales need a static `attn_scale` (not a tensor, not `attn_scale_prefolded`) and are
 forward only. Every rule in the table is checked in one place, at `validate()`, and a violation is refused with an error
 that names the operand. The cuDNN backend does not take descales on this path. Today the FROST SM100 / SM103 single-Q
-row and the batch-invariant class (engine 20572; at D256 engine 20574, FP8 K/V with per-tensor descales only) serve
-them; see the
-[SM100 support page](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/sm100.md).
+row and the batch-invariant class (engine 20572; at D256 engine 20574, FP8 K/V with per-tensor descales only; on SM107
+engines 20577 and 20584 with the same limits) serve them; see the
+[SM100 support page](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/sm100.md) and the
+[SM107 support page](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/sm107.md).
 
 #### Per-row key mask (`key_mask`, batch-invariant class only)
 
@@ -552,7 +553,8 @@ of key ranges. A query with no visible key follows the empty-row convention (`O 
 The mask never narrows the KV walk: a row walks the tiles its causal and padding bounds give it, so a mask equal to the
 causal pattern stores the causal graph's bits. The cuDNN backend has no field for `key_mask`; the SM100 / SM103
 batch-invariant class (numerical note `BATCH_INVARIANT`, engines 20572, 20573 and 20578) serves it over dense or padded queries,
-engine 20572 at D64 / D128 also over THD (ragged) queries, and any other graph that binds it is unsupported rather than
+engine 20572 at D64 / D128 also over THD (ragged) queries; on SM107 engine 20577 serves it at D64 / D128 over dense, padded or
+THD queries, and any other graph that binds it is unsupported rather than
 silently unmasked. Under THD queries the mask keeps its padded $(B, 1, S_q, W)$ form, with $S_q$ the declared maximum query
 length: row $(b, s)$ is request $b$'s query token $s$, and the rows past a request's length are never read.
 

@@ -5109,6 +5109,7 @@ def _recommend_batch_invariant(kind, facts, offered):
     from .kernels.sm100.d256_f16_lookahead import batch_invariant as _sm100_bi_lookahead
     from .kernels.sm100.d128_f16_multi_q import batch_invariant as _sm100_bi_multi_q
     from .kernels.sm107.shared_f16_single_q import batch_invariant as _sm107_bi
+    from .kernels.sm107.shared_d256_f16_lookahead import batch_invariant as _sm107_bi_lookahead
     from .kernels.sm120.f16_general import batch_invariant as _sm120_bi
 
     # Per class owner: (tile rows, tile keys, the split placement's domain).
@@ -5120,6 +5121,7 @@ def _recommend_batch_invariant(kind, facts, offered):
         _sm100_bi_lookahead.NAME: (_sm100_bi_lookahead, _sm100_bi_lookahead.QUERY_TILE, 128, _sm100_bi_lookahead.split_domain),
         _sm100_bi_multi_q.NAME: (_sm100_bi_multi_q, _sm100_bi_multi_q.QUERY_TILE, 128, _sm100_bi_multi_q.split_domain),
         _sm107_bi.NAME: (_sm107_bi, 128, 128, _sm107_bi.split_domain),
+        _sm107_bi_lookahead.NAME: (_sm107_bi_lookahead, _sm107_bi_lookahead.QUERY_TILE, 128, _sm107_bi_lookahead.split_domain),
         _sm120_bi.NAME: (_sm120_bi, 128, _sm120_bi.TILE_KEYS, _sm120_bi.split_domain),
     }
     decode_2q = bi_2q_decode_leads(facts)
@@ -5217,7 +5219,7 @@ def _recommend_batch_invariant(kind, facts, offered):
             # The query tile does not reach the SM120 class's bits; it leads with the general prefill row's choice.
             tile_ms = [64, 128] if _sm120_prefers_tile_m_64(facts) else [128, 64]
         # The 2-Q placement leads with the CTA pair, as its non-BI body does at D128.
-        cgas = [2, 1] if spec.name == _sm100_bi_multi_q.NAME else [2] if spec.name == _sm100_bi_lookahead.NAME else [1]
+        cgas = [2, 1] if spec.name == _sm100_bi_multi_q.NAME else [2] if spec.name in (_sm100_bi_lookahead.NAME, _sm107_bi_lookahead.NAME) else [1]
         for mode in modes:
             for pack in packs:
                 for sched in scheds:

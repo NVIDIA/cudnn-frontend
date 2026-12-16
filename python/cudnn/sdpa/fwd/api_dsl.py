@@ -2783,13 +2783,14 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 self._value_error_if(self.split_kv != chunks, f"SM100 batch-invariant split_kv must be the chunk count ceil(S_kv / {chunk_keys}) = {chunks}")
         if self.key_mask_desc is not None:
             from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q import batch_invariant as _sm100_bi
+            from cudnn.sdpa.fwd.kernels.sm107.shared_f16_single_q import batch_invariant as _sm107_bi
 
             selected = getattr(self, "_selected_kernel", None)
             self._not_implemented_error_if(
                 not self.batch_invariant
                 or selected is None
-                or not (selected.implementation == _sm100_bi.NAME or (getattr(selected, "bi", False) and not self.thd)),
-                "key_mask is served by the SM100 batch-invariant single-Q body, and by the swap-AB body over dense or padded queries",
+                or not (selected.implementation in (_sm100_bi.NAME, _sm107_bi.NAME) or (getattr(selected, "bi", False) and not self.thd)),
+                "key_mask is served by the SM100 / SM107 batch-invariant single-Q body, and by the swap-AB body over dense or padded queries",
             )
             self._check_dtype(self.key_mask_desc, [torch.int32], name="key_mask")
             _md, _ms = tuple(int(x) for x in self.key_mask_desc.shape), tuple(int(x) for x in self.key_mask_desc.stride)
@@ -2980,8 +2981,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             )
             ragged_th = getattr(_pybind_module._SdpaThdBinder, "supports_ragged_kv_scale_th", False)
             self._not_implemented_error_if(
-                major != 10 or self._device_cc == (10, 7) or (not self.paged and ((self.thd and not ragged_th) or (self.cu_seq_kv_lens and not self.thd))),
-                "per-key K / V scales serve SM100/SM103 dense K/V with dense Q, paged K/V, or ragged K/V with ragged Q",
+                major != 10
+                or (self._device_cc == (10, 7) and not self.batch_invariant)
+                or (not self.paged and ((self.thd and not ragged_th) or (self.cu_seq_kv_lens and not self.thd))),
+                "per-key K / V scales serve SM100/SM103 (SM107 in the batch-invariant class) dense K/V with dense Q, paged K/V, or ragged K/V with ragged Q",
             )
         if self._nvfp4_kv:
             from cudnn import _pybind_module
@@ -2992,8 +2995,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             )
             nvfp4_flavors = ((64, 64), (128, 128)) if self.batch_invariant else ((128, 128),)
             self._not_implemented_error_if(
-                major != 10 or self._device_cc == (10, 7) or (int(d_qk), int(d_v)) not in nvfp4_flavors,
-                "half-Q/NVFP4-KV requires SM100/SM103 D128 (D64 too in the batch-invariant class)",
+                major != 10 or (self._device_cc == (10, 7) and not self.batch_invariant) or (int(d_qk), int(d_v)) not in nvfp4_flavors,
+                "half-Q/NVFP4-KV requires SM100/SM103 D128, or D64 / D128 in the SM100 / SM107 batch-invariant class",
             )
             self._not_implemented_error_if(
                 (self.thd or self.cu_seq_kv_lens) and not self.paged,
@@ -3235,6 +3238,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             self._not_implemented_error_if(
                 self._device_cc == (10, 7)
                 and not self._fp8
+                and not self.batch_invariant  # the class runs the SM100 bodies, which pack
                 and not self.paged
                 and not self.packed_thd_split
                 and not self._rubin_shared_thd_pack_leg()
@@ -3324,6 +3328,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             self._not_implemented_error_if(
                 self._device_cc == (10, 7)
                 and not self._fp8
+                and not self.batch_invariant  # the class's D256 placement is the SM100 lookahead body, which packs
                 and self.flavor == (256, 256)
                 and not self._decode_q_tile_for(int(s_qo), int(h_qo), int(h_kv))
                 and not self._rubin_paged_thd_pack_leg()
@@ -3858,8 +3863,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             # folds the sink per Q row, so a decode-shaped half d256 graph is served paged on
             # cc 10.7 whatever its THD-ness or sink -- the same exception engines.mismatch makes
             # (d256_decode_tile_selected); the paged PREFILL pipeline keeps its THD-only scope.
+            # The batch-invariant class runs the SM100 bodies, which page dense queries too.
             self._not_implemented_error_if(
                 self._device_cc == (10, 7)
+                and not self.batch_invariant
                 and ((self._fp8 and self._pertensor) or (not self._fp8 and not self.thd) or self.flavor not in ((128, 128), (256, 256)))
                 and not self._decode_q_tile_for(int(s_qo), int(h_qo), int(h_kv))
                 and not self._rubin_native_d192_multi_q_leg()
