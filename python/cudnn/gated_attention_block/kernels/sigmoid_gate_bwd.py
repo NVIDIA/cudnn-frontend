@@ -1006,4 +1006,4 @@ def moved_bytes(t: int, h: int, d: int, *, elem_bytes: int = 2, has_og: bool, ha
     return 5 * t * h * d * elem_bytes + (t * h * d * og_bytes if has_og else 0) + (4 * t * h if has_delta else 0)
 
 
-frost_sigmoid_gate_bwd.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_sigmoid_gate_bwd.set_name_prefix("cudnn")

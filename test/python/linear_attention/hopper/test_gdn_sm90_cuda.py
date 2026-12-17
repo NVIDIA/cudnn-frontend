@@ -29,6 +29,8 @@ here is what that fixture does not reach:
 """
 
 import importlib.util
+import re
+from math import prod
 
 import pytest
 import torch
@@ -439,6 +441,144 @@ def test_declined_graph_falls_through(launches):
     torch.cuda.synchronize()
     assert torch.isfinite(out.float()).all()
     assert launches == [], "the 128-only kernels served a 64-dim graph"
+
+
+def make_grouped_case(lengths, qk_heads, v_heads, gate="init"):
+    """``make_case`` at ``v_heads`` with q/k cut to ``qk_heads``; also the q/k expanded back to one per value head."""
+    (q, k, v, g, beta), cu, d_out = make_case(lengths, v_heads, gate)
+    group = v_heads // qk_heads
+    q, k = q[:, ::group].contiguous(), k[:, ::group].contiguous()
+    expanded = (q.repeat_interleave(group, dim=1), k.repeat_interleave(group, dim=1), v, g, beta)
+    return (q, k, v, g, beta), expanded, cu, d_out
+
+
+@requires_hopper
+@pytest.mark.parametrize(
+    "lengths, qk_heads, v_heads", [([130, 1, 63, 64, 65], 2, 4), ([257], 2, 6), ([64] * 8, 4, 12)], ids=["ragged_x2", "one_seq_x3", "packed_x3"]
+)
+@pytest.mark.L0
+def test_grouped_value_heads_forward(launches, lengths, qk_heads, v_heads):
+    """Grouped value heads run the forward by default, match the fp64 recurrence, and equal the run on q/k expanded per value head."""
+    tensors, expanded, cu, d_out = make_grouped_case(lengths, qk_heads, v_heads)
+    out, _ = run_engine(tensors, cu, plan=None)
+    torch.cuda.synchronize()
+    assert launches == [("fwd", True)], f"expected the scalar-gate sm90 forward, got {launches}"
+    ref = run_reference(tensors, cu, d_out)
+    err = rms_ratio(out, ref[0])
+    assert err <= FWD_TOL, f"o rms_ratio {err:.3e} > {FWD_TOL}"
+    assert torch.equal(out, run_engine(expanded, cu)[0]), "grouped value heads differ from the same q/k expanded per value head"
+
+
+@requires_hopper
+@pytest.mark.L0
+def test_grouped_value_heads_carried_state_bytes():
+    """With a nonzero carried state and an empty sequence, O and final_state are byte-equal to the expanded q/k call."""
+    tensors, expanded, cu, _ = make_grouped_case([200, 0, 77], 2, 6)
+    gen = torch.Generator(device="cuda").manual_seed(3)
+    seed = 0.1 * torch.randn(cu.numel() - 1, 6, DIM, DIM, generator=gen, device="cuda", dtype=torch.float32)
+    grouped, repeated = (gated_delta_net(*ts, cu, initial_state=seed.clone(), output_final_state=True, plan_name=ENGINE) for ts in (tensors, expanded))
+    torch.cuda.synchronize()
+    for name, mine, theirs in zip(("o", "final_state"), grouped, repeated):
+        assert torch.equal(_raw(mine), _raw(theirs)), f"{name}: grouped value heads differ from the same q/k expanded per value head"
+
+
+def _engine_id():
+    from cudnn.engines.manifest import MANIFEST
+
+    (family,) = [f for f in MANIFEST if f.name == "gdn"]
+    return family.engine_id + family.slots[ENGINE].slot
+
+
+def _pinned_graph(backward, declared, explicit=False):
+    """A graph-API GDN graph at the ``declared`` port dims, built with this engine pinned: from the ranked plans, or
+    (``explicit``) from a plan created by engine id and built by index. Returns the offered plan names when the ranked
+    plans hold some but not this engine, else None."""
+    bf16, fp32 = cudnn.data_type.BFLOAT16, cudnn.data_type.FLOAT
+    kinds = {"q": bf16, "k": bf16, "v": bf16, "dO": bf16, "g": fp32, "beta": fp32, "initial_state": fp32, "cu_seqlens": cudnn.data_type.INT32}
+    graph = cudnn.pygraph()
+    outputs = ("O", "final_state")
+    ports = {name: graph.tensor(dims, data_type=kinds[name], name=name) for name, dims in declared.items() if name not in outputs}
+    if backward:
+        graph.gdn_bwd(**ports, scale=1.0, name="gdn_bwd")
+    else:
+        o_port, fs_port = graph.gdn(**ports, scale=1.0, output_final_state="final_state" in declared, name="gdn")[:2]
+        for name, port, dtype in (("O", o_port, bf16), ("final_state", fs_port, fp32)):
+            if name == "final_state" and name not in declared:
+                continue
+            port.set_output(True).set_data_type(dtype)
+            if name in declared:
+                dims = declared[name]
+                port.set_dim(dims).set_stride([prod(dims[i + 1 :]) for i in range(len(dims))])
+    graph.validate()
+    graph.build_operation_graph()
+    if explicit:
+        graph.create_execution_plan(_engine_id(), {})
+        graph.build_plan_at_index(0)
+        return None
+    graph.create_execution_plans([cudnn.heur_mode.A])
+    names = [graph.get_plan_name_at_index(i) for i in range(len(graph.plans))]
+    if ENGINE not in names:
+        return names
+    graph.select_plan(names.index(ENGINE))
+    graph.check_support()
+    graph.build_plans()
+    return None
+
+
+def _ports(t, n, qk_heads, v_heads, **changes):
+    dims = {
+        "q": [t, qk_heads, DIM],
+        "k": [t, qk_heads, DIM],
+        "v": [t, v_heads, DIM],
+        "g": [t, v_heads],
+        "beta": [t, v_heads],
+        "cu_seqlens": [n + 1],
+        "initial_state": [n, v_heads, DIM, DIM],
+    }
+    dims.update(changes)
+    return dims
+
+
+@requires_hopper
+@pytest.mark.parametrize(
+    "backward, reason, declared",
+    [
+        pytest.param(False, "'O' must be declared", _ports(192, 2, 2, 4, O=[192, 2, DIM]), id="fwd_O_at_qk_heads"),
+        pytest.param(False, "'initial_state' must be declared", _ports(192, 2, 2, 4, initial_state=[2, 2, DIM, DIM]), id="fwd_state_at_qk_heads"),
+        pytest.param(False, "'final_state' must be declared", _ports(192, 2, 2, 4, final_state=[2, 2, DIM, DIM]), id="fwd_final_state_at_qk_heads"),
+        pytest.param(True, "backward kernels need equal", _ports(192, 2, 2, 4, dO=[192, 4, DIM]), id="bwd_grouped"),
+        pytest.param(True, "'dO' must be declared", _ports(192, 2, 2, 2, dO=[192, 4, DIM]), id="bwd_grouped_dO_only"),
+    ],
+)
+@pytest.mark.parametrize("explicit", [False, True], ids=["ranked", "by_engine_id"])
+@pytest.mark.L0
+def test_a_port_declared_off_the_kernel_geometry_is_declined_at_build(backward, reason, declared, explicit):
+    """Every port the kernels index is checked against the q / v geometry when the plan is built, not at execute,
+    including for a plan created by engine id and built by index, which skips the ranked path's admission."""
+    if backward:
+        declared = {**declared, "dO": declared.get("dO", [192, 2, DIM])}
+    if explicit:  # a plan built by index raises the engine's own decline
+        with pytest.raises(NotImplementedError, match=f"GdnHopperCudaEngine: .*{reason}"):
+            _pinned_graph(backward, declared, explicit)
+    else:  # another provider (cuTile) may serve the graph; this engine must not be among the plans
+        try:
+            offered = _pinned_graph(backward, declared)
+        except cudnn.cudnnGraphNotSupportedError as exc:
+            assert re.search(f"GdnHopperCudaEngine: .*{reason}", str(exc)), str(exc)
+        else:
+            assert offered is not None, f"{ENGINE} built a graph off its kernel geometry"
+    assert None is _pinned_graph(backward, explicit=explicit, declared=_ports(192, 2, 2, 2 if backward else 4, **({"dO": [192, 2, DIM]} if backward else {})))
+
+
+@requires_hopper
+@pytest.mark.L0
+def test_grouped_value_heads_backward_is_declined(launches):
+    """The backward kernels need equal head counts: a grouped gradient must not reach them."""
+    tensors, _, cu, d_out = make_grouped_case([512], 2, 4)
+    refused = r"gdn_hopper_cuda: .*backward kernels need equal|no gdn_hopper_cuda plan for this graph \(offered: \['gdn_cutile'\]\)"
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match=refused):
+        run_engine(tensors, cu, d_out)
+    assert ("bwd", True) not in launches, "the equal-head backward kernels were launched on grouped value heads"
 
 
 @requires_hopper

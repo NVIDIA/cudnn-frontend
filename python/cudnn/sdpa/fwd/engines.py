@@ -140,6 +140,7 @@ from .kernels.sm100.d128_f16_single_q import batch_invariant_quad as _sm100_bi_q
 from .kernels.sm100.d256_f16_swap_ab import batch_invariant as _sm100_bi_swap_owner
 from .kernels.sm100.d256_f16_lookahead import batch_invariant as _sm100_bi_lookahead_owner
 from .kernels.sm107.shared_f16_single_q import batch_invariant as _sm107_bi_owner
+from .kernels.sm107.shared_d256_f16_lookahead import batch_invariant as _sm107_bi_lookahead_owner
 from .kernels.sm120.f16_general import batch_invariant as _sm120_bi_owner
 from .kernels.sm100.d128_f16_multi_q import contract as _small_half_multi_q
 from .kernels.sm100.d128_f16_multi_q import batch_invariant as _sm100_bi_multi_q_owner
@@ -1450,6 +1451,13 @@ def pack_gqa_requires_divisible(capabilities: Capabilities, facts: "ga.SdpaGraph
         # The three-WG body (the SM90 policy row and the batch-invariant class pack only through it) packs a whole
         # non-dividing group on its measured MTP band, gcd(G, 64) elsewhere.
         return not sm90_packs_whole_group(facts)
+    if (
+        capabilities.implementation in ("", _small_half_multi_q.NAME)
+        and 100 <= capabilities.sm_lo
+        and capabilities.sm_hi < 107
+        and _sm100_multi_q_packs_whole(facts, knobs)
+    ):
+        return False
     if capabilities.implementation:
         return capabilities.pack_gqa_requires_divisible
     if capabilities.sm_lo != 107:
@@ -1480,6 +1488,19 @@ def pack_gqa_requires_divisible(capabilities: Capabilities, facts: "ga.SdpaGraph
     except ValueError:
         return True
     return getattr(geometry, "pack_gqa_requires_divisible", True)
+
+
+def _sm100_multi_q_packs_whole(facts, knobs: Optional[SdpaFwdKnobs]) -> bool:
+    """The SM100 / SM103 half D128 multi-Q body packs this graph's group whole (``d128_f16_multi_q.contract.packs_whole_group``)."""
+    return (
+        facts.h_kv > 0
+        and facts.h_q % facts.h_kv == 0
+        and not (facts.is_fp8 or facts.is_mxfp8)
+        and 64 < max(facts.d_qk, facts.d_v) <= 128
+        and _small_half_multi_q.packs_whole_group(
+            facts.h_q // facts.h_kv, thd=bool(facts.thd), paged=bool(facts.has_paged_kv), split_kv=(knobs.split_kv if knobs is not None else None) or 1
+        )
+    )
 
 
 def _single_q_packs_whole(facts) -> bool:
@@ -2193,7 +2214,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         return "KV_CHUNK_SPLIT (an absolute KV chunk split) is a placement of the batch-invariant rows; this engine has no such form"
     if knobs is not None and knobs.kv_chunk_split and knobs.split_kv is None:
         # The launch checks below must see the split count lower() launches: the graph's absolute chunk count.
-        for owner in (_sm90_bi_owner, _sm100_bi_owner, _sm100_bi_swap_owner):
+        for owner in (_sm90_bi_owner, _sm100_bi_owner, _sm100_bi_swap_owner, _sm107_bi_owner):
             if capabilities.implementation == owner.NAME and owner.split_domain(facts):
                 knobs = replace(knobs, split_kv=owner.chunk_count(facts))
     if knobs is not None and knobs.cluster_reduce and True not in capabilities.cluster_reduces:
@@ -2466,6 +2487,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         decode_tile = d256_decode_tile_selected(capabilities, facts, _decode_tile_pack_g(facts, knobs), _decode_tile_split_kv(knobs))
         if (
             capabilities.sm_lo == 107
+            and capabilities.implementation != _sm107_bi_lookahead_owner.NAME  # the SM100 lookahead body packs D256
             and not (facts.is_fp8 or facts.is_mxfp8)
             and knobs.pack_gqa
             and not facts.has_paged_kv
@@ -2747,6 +2769,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             # declined here would leave the engine offering NOTHING whenever its base leg splits.
             if (
                 capabilities.sm_lo == 107
+                and capabilities.implementation != _sm107_bi_lookahead_owner.NAME  # the SM100 lookahead body packs D256
                 and not (facts.is_fp8 or facts.is_mxfp8)
                 and _selected_d_shape(capabilities, facts) == (256, 256)
                 and not decode_tile
@@ -2773,6 +2796,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         if knobs.pack_gqa:
             if (
                 capabilities.sm_lo == 107
+                and capabilities.implementation != _sm107_bi_lookahead_owner.NAME  # the SM100 lookahead body packs D256
                 and not (capabilities.is_fp8 or capabilities.is_mxfp8)
                 and _selected_d_shape(capabilities, facts) == (256, 256)
                 and not supports_paged_d256_pack_gqa(
@@ -2868,7 +2892,10 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             # rows + 4 zero tail rows), so the prefill tiles' divisibility rule does not apply to a Rubin
             # graph that lowers onto it (api_dsl.check_support exempts the same graphs).  The SM100 line
             # keeps the rule as is: its partial PackGQA already admits such groups on the prefill tile.
-            _decode_packs_whole_group = capabilities.sm_lo == 107 and decode_tile and facts.h_kv > 0 and facts.h_q % facts.h_kv == 0
+            # The SM107 batch-invariant rows run the SM100 bodies, so they keep the SM100 rule.
+            _decode_packs_whole_group = (
+                capabilities.sm_lo == 107 and not capabilities.batch_invariant and decode_tile and facts.h_kv > 0 and facts.h_q % facts.h_kv == 0
+            )
             # SM80 maps each MMA row to (query, subhead), so a group may
             # straddle tile boundaries without padding or a divisibility rule.
             _sm80_packs_across_tiles = capabilities.sm_lo == 80 and facts.h_kv > 0 and facts.h_q > 0 and facts.h_q % facts.h_kv == 0
@@ -2917,6 +2944,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         _sm100_bi_lookahead_owner,
         _sm100_bi_multi_q_owner,
         _sm107_bi_owner,
+        _sm107_bi_lookahead_owner,
         _sm120_bi_owner,
     ):
         if capabilities.implementation == owner.NAME:
@@ -3078,16 +3106,16 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
                     return "per-(token, KV head) descale_k / descale_v over ragged K / V require the matching native cuDNN Frontend extension"
             if facts.shape_overrides:
                 return "per-(token, KV head) descale_k / descale_v bind at the graph's declared geometry (no shape / stride overrides)"
-            if facts.device_cc not in ((9, 0), (10, 0), (10, 3)):
-                return "per-(token, KV head) descale_k / descale_v are served on SM90 / SM100 / SM103"
+            if facts.device_cc not in ((9, 0), (10, 0), (10, 3)) and not (facts.device_cc == (10, 7) and capabilities.batch_invariant):
+                return "per-(token, KV head) descale_k / descale_v are served on SM90 / SM100 / SM103, and on SM107 in the batch-invariant class"
             if not getattr(cudnn._pybind_module._SdpaDenseBinder, "supports_kv_scale_th", False):
                 return "per-(token, KV head) descale_k / descale_v require the matching native cuDNN Frontend extension"
             reason = _prepared_decline_reason(capabilities, facts, (knobs.split_kv or 1) if knobs is not None else 1)
             if reason is not None:
                 return f"per-(token, KV head) descale_k / descale_v require native prepared bindings: {reason}"
     if _nvfp4_kv(capabilities, facts):
-        if facts.device_cc not in ((9, 0), (10, 0), (10, 3)):
-            return "half-Q/NVFP4-KV is served on SM90 / SM100 / SM103"
+        if facts.device_cc not in ((9, 0), (10, 0), (10, 3)) and not (facts.device_cc == (10, 7) and capabilities.batch_invariant):
+            return "half-Q/NVFP4-KV is served on SM90 / SM100 / SM103, and on SM107 in the batch-invariant class"
         if not getattr(cudnn._pybind_module._SdpaDenseBinder, "supports_nvfp4_kv", False):
             return "half-Q/NVFP4-KV requires the matching native cuDNN Frontend extension"
         reason = _prepared_decline_reason(capabilities, facts, (knobs.split_kv or 1) if knobs is not None else 1)
@@ -3382,6 +3410,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             capabilities.sm_lo == 107
             and not capabilities.is_mxfp8
             and not capabilities.is_fp8
+            and not capabilities.batch_invariant  # the class runs the SM100 bodies, which page dense queries too
             and not facts.thd
             and not native_small_half_dense_paged_leg(capabilities, facts, knobs)
             and not (_mixed_fp8_kv(capabilities, facts) and (facts.d_qk, facts.d_v) == (256, 256))
@@ -3504,6 +3533,9 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
 
     if band_facts.right_mode == band.RIGHT_FINITE and band_facts.right_bound is not None and band_facts.right_bound < 0:
         return f"negative diagonal_band_right_bound ({band_facts.right_bound}) is not supported"
+    reason = band.bound_limit_reason(band_facts)
+    if reason is not None:
+        return reason
 
     if facts.has_cu_seq_len:
         if not capabilities.cu_seq_len:
@@ -4465,10 +4497,12 @@ def _sm107_bi_spec():
         implementation=_sm107_bi_owner.NAME,
         d_shapes=bi_shapes,
         d_pad_multiple=0,  # exact D64 and D128, no envelope
-        # The SM100 body's FP8 K/V path, widened exactly into the half KV ring, with per-tensor descales. NVFP4 and
-        # per-(token, KV head) scales stay SM100 / SM103: their native binders and adapter checks are not open on SM107.
+        # The SM100 body's low-bit K/V paths, widened exactly into the half KV ring: FP8 with per-tensor or
+        # per-(token, KV head) descales, and NVFP4 with its block scales.
         mixed_fp8_kv_d_shapes=bi_shapes,
-        kv_descales=frozenset({"tensor"}),
+        nvfp4_kv_d_shapes=bi_shapes,
+        kv_descales=frozenset({"tensor", "token_head"}),
+        ragged_kv_descales=frozenset({"token_head"}),
         # The shared body's bias / KV-mask arms are excluded by its own owner, keyed on its name; the class has neither.
         bias=False,
         kv_mask=False,
@@ -4481,12 +4515,59 @@ def _sm107_bi_spec():
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
         dynamic_scale=False,  # batch-invariant rows keep a build-time attn_scale
+        key_mask=True,
+        key_mask_thd=True,
+        # The TMA-LDG warp gathers pages below one TMA box with cp.async (D64 / D128, FP16 / BF16 K/V).
+        small_pages=frozenset({1, 2, 4}),
     )
     return EngineSpec(
         _sm107_bi_owner.NAME,
         bi,
         partial(_sm107_bi_owner.lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs),
         packed_hn_stats_override=shared_single_q_host.PACKED_HN_STATS_OVERRIDE,
+    )
+
+
+def _sm107_bi_lookahead_spec():
+    """The Rubin class's D256 placement: SM100's lookahead placement on the shared lookahead body, over dense, THD or paged
+    layouts, fused only; _sm107_bi_lookahead_owner.mismatch holds the rest."""
+    from .kernels.sm100.d256_f16_lookahead import host as lookahead_host
+
+    shared = next(spec.capabilities for spec in _sm107_half_specs() if spec.name == _sm107_shared_half.LOOKAHEAD)
+    sm100 = next(spec.capabilities for spec in _sm100_d256_specs() if spec.name == _sm100_bi_lookahead_owner.NAME)
+    bi = replace(
+        shared,
+        implementation=_sm107_bi_lookahead_owner.NAME,
+        d_shapes=sm100.d_shapes,
+        d_pad_multiple=0,  # exact D256, no envelope
+        paged_d_shapes=sm100.paged_d_shapes,
+        pack_gqa_d_shapes=sm100.pack_gqa_d_shapes,
+        pack_gqa_partial_d_shapes=sm100.pack_gqa_partial_d_shapes,
+        thd_pack_gqa_d_shapes=sm100.thd_pack_gqa_d_shapes,
+        attn_scale_prefolded_d_shapes=sm100.attn_scale_prefolded_d_shapes,  # the SM100 body does not wire a pre-folded scale
+        split_kv_supported=False,
+        split_d_shapes=frozenset(),
+        cgas=sm100.cgas,
+        tile_ms=sm100.tile_ms,
+        epilogue_gate=False,
+        epilogue_gate_d_shapes=None,
+        zero_scale=False,  # the class needs a positive scale
+        bias=False,  # the class's fold carries neither the bias nor the per-key kv_mask
+        kv_mask=False,
+        score_max=False,
+        score_sum_exp=False,
+        batch_invariant=True,
+        dynamic_scale=False,  # batch-invariant rows keep a build-time attn_scale
+        mixed_fp8_kv_d_shapes=sm100.mixed_fp8_kv_d_shapes,
+        kv_descales=sm100.kv_descales,
+        key_mask=sm100.key_mask,
+        key_mask_thd=sm100.key_mask_thd,
+    )
+    return EngineSpec(
+        _sm107_bi_lookahead_owner.NAME,
+        bi,
+        partial(_sm107_bi_lookahead_owner.lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs),
+        packed_hn_stats_override=lookahead_host.PACKED_HN_STATS_OVERRIDE,
     )
 
 
@@ -4973,7 +5054,7 @@ def _sm100_small_fp8_specs():
         thd_d_shapes=frozenset(),
         cgas=frozenset({1}),
         cgas_by_d_shape=(),
-        tile_ms=frozenset({16}),
+        tile_ms=frozenset({16, 32}),
         sched_policies=frozenset({SCHED_NATURAL}),
         out_dtypes=frozenset({cudnn.data_type.HALF, cudnn.data_type.BFLOAT16, cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2}),
         o_block_scales=frozenset({0}),
@@ -7116,6 +7197,7 @@ ENGINE_SPECS = (
     _sm107_spec(),
     *_sm107_half_specs(),
     _sm107_bi_spec(),
+    _sm107_bi_lookahead_spec(),
     *_sm107_wide_half_specs(),
     _sm107_mxfp8_spec(),
     *_sm107_mxfp8_owner_specs(),

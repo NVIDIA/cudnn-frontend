@@ -24,6 +24,16 @@ from .engine import FrostLaPlan, LevelFacts, context_gate, frost_la_gate, level_
 TMA_PORTS = frozenset({"q", "k", "v", "O", "dO", "dQ", "dK", "dV", "state_checkpoints", "initial_state", "final_state"})
 
 
+def dense_rows(t) -> bool:
+    """Whether the rows of a sub-token operand (``[tokens, n, heads, dim]`` or ``[tokens * n, heads, dim]``) lie back to back."""
+    strides, expect = tuple(int(stride) for stride in t.stride()), 1
+    for extent, stride in zip(reversed(t.shape), reversed(strides)):
+        if int(extent) > 1 and stride != expect:
+            return False
+        expect *= int(extent)
+    return True
+
+
 def build_gdn(graph):
     """Import the kernel module (pulls in the Cutlass primitives) and wrap the
     single node; cute.compile is cached inside the kernel per static config and
@@ -131,7 +141,7 @@ class CompiledGdn:
     each owning half of d_v) or ``chain`` (per-piece H and M from the fused summary, an fp32 state chain seeding every piece,
     the prefill over the pieces as independent sequences).  The chunk factor T comes from the T pass in chain
     plans and in ``call_invariant`` plans, which stay uncut at every batch.  A ``call_invariant`` GDP node with the
-    ``open_chunk`` and ``positions`` operands runs as up to three such forwards between the two kernels of
+    ``open_chunk`` and ``positions`` operands runs as one such forward (two where the call's k or v rows are spaced apart) between the two kernels of
     ``kernel/gdp_open_chunk_f16.py``, every one placed by a sequence plan those kernels write on the device.
     A GDN plan that overwrites its initial state, without a context port and without ``batch_invariant``, carries the
     length-rule chain group only where ``chain_group_pays``, and keeps a chain, whole-batch or tail, only where ``chain_pays``
@@ -317,8 +327,8 @@ class CompiledGdn:
         self.tinv_pass = self.chain or self.call_invariant
         self.open_chunk = "open_chunk" in node.inputs
         self.heads_k, self.heads_v = HK, int(v.dim[-2])
-        # tokens a forward of an open_chunk plan may hold: each sequence's open block, or the call's own tokens
-        factor_tokens = max(self.q_rows, 64 * B) if self.open_chunk else self.q_rows
+        # tokens a forward of an open_chunk plan may hold: each sequence's open block and the call's own tokens
+        factor_tokens = self.q_rows + 64 * B if self.open_chunk else self.q_rows
         self.output_context = bool(node.params.get("output_context", False))
         has_preceding = "preceding_state_update" in node.inputs or "composed_initial_state" in node.inputs
         if self.output_context:
@@ -395,7 +405,8 @@ class CompiledGdn:
             if not self.output_piece_states:
                 regions.append(("state_x", layout.add(self.num_pieces * HO * V * K * 4), "float32", (self.num_pieces, HO, V, K)))
         else:
-            self.tensormap_words = tensormap_workspace_bytes(kernel_module, B, self.num_householder) // 8
+            # a sequence plan's forward keeps a second set of maps behind the first (the rows behind a sequence's first block)
+            self.tensormap_words = (2 if self.open_chunk else 1) * (tensormap_workspace_bytes(kernel_module, B, self.num_householder) // 8)
             regions.append(("tensormaps", layout.add(self.tensormap_words * 8), "int64", (self.tensormap_words,)))
             # the levelled table: a level word per CTA behind the two ticket words
             scheduler_words = level_scheduler_words(self.num_sm) if self.level_plan else 2
@@ -516,7 +527,7 @@ class CompiledGdn:
             rows = tinv_module.tinv_rows(factor_tokens, self.num_pieces, self.expand_num, self.b_t)
             if not self.output_chunk_factors:
                 regions.append(("tinv", layout.add(rows * HO * self.b_t * self.b_t * 2), self.io_name, (rows, HO, self.b_t, self.b_t)))
-            tinv_words = tensormap_workspace_bytes(tinv_module, self.num_pieces, self.num_householder) // 8
+            tinv_words = (2 if self.open_chunk else 1) * (tensormap_workspace_bytes(tinv_module, self.num_pieces, self.num_householder) // 8)
             regions.append(("tinv_tensormaps", layout.add(tinv_words * 8, align=128), "int64", (tinv_words,)))
             regions.append(("tinv_rows", layout.add(rows * 16), "int32", (rows, 4)))
             regions.append(("tinv_row_count", layout.add(4), "int32", (1,)))
@@ -525,15 +536,19 @@ class CompiledGdn:
             from .common.thd import SEQ_PLAN_FIELDS
             from .kernel.gdp_open_chunk_f16 import MAX_SEQS, PHASES
 
+            if self.b_t != BLOCK_TOKENS:  # the forward stores a sequence's state at its last block of b_t tokens
+                raise ValueError(f"{self.plan_name}: open_chunk blocks are {BLOCK_TOKENS} tokens, the forward's chunks {self.b_t} rows")
             if not self.call_invariant or self.use_qk_l2norm or B > MAX_SEQS or B < 1:
                 raise ValueError(
                     f"{self.plan_name}: open_chunk runs call_invariant forwards of 1 to {MAX_SEQS} sequences on rows normalized by the caller, "
                     f"got call_invariant={self.call_invariant}, use_qk_l2norm={self.use_qk_l2norm}, {B} sequences"
                 )
             self.gate_name, self.beta_name = ({"FLOAT": "float32", "HALF": "float16"}.get(t.get_data_type().name, "bfloat16") for t in (g, node.inputs["beta"]))
-            # the slot forward always runs; a second token can leave a tail behind a closed block, a 64th a whole block
+            # the slot forward always runs; a second token can leave tokens behind the open block
             tokens = self.q_rows
-            self.phase_tokens = (BLOCK_TOKENS * B, tokens if tokens >= BLOCK_TOKENS else 0, min(tokens, (BLOCK_TOKENS - 1) * B) if tokens >= 2 else 0)
+            self.phase_tokens = (BLOCK_TOKENS * B, tokens if tokens >= 2 else 0)
+            # both phases as one sequence of one forward, where the call's k and v rows lie as the slot's do
+            single_tokens = BLOCK_TOKENS * B + tokens
             off_cu = layout.add(PHASES * (B + 1) * 4)
             off_plan = layout.add(PHASES * B * SEQ_PLAN_FIELDS * 8, align=16)
             off_enable = layout.add(PHASES * 16, align=16)
@@ -544,7 +559,7 @@ class CompiledGdn:
                 ("oc_good", layout.add(B * 4), "int32", (B,)),
                 ("oc_enable", off_enable, "int32", (PHASES, 4)),
             ]
-            for phase, (name, held) in enumerate(zip(("slot", "whole", "tail"), self.phase_tokens)):
+            for phase, (name, held) in enumerate(zip(("slot", "rest"), self.phase_tokens)):
                 # each phase's rows of the three tables above, as the forward's own operands
                 regions += [
                     (f"oc_cu_{name}", off_cu + phase * (B + 1) * 4, "int32", (B + 1,)),
@@ -555,6 +570,11 @@ class CompiledGdn:
                     gate_bytes, beta_bytes = (4 if dtype == "float32" else 2 for dtype in (self.gate_name, self.beta_name))
                     regions.append((f"oc_gate_{name}", layout.add(held * HO * gate_bytes), self.gate_name, (held, HO)))
                     regions.append((f"oc_beta_{name}", layout.add(held * self.expand_num * HO * beta_bytes), self.beta_name, (held * self.expand_num, HO)))
+            gate_bytes, beta_bytes = (4 if dtype == "float32" else 2 for dtype in (self.gate_name, self.beta_name))
+            regions.append(("oc_gate_single", layout.add(single_tokens * HO * gate_bytes), self.gate_name, (single_tokens, HO)))
+            regions.append(
+                ("oc_beta_single", layout.add(single_tokens * self.expand_num * HO * beta_bytes), self.beta_name, (single_tokens * self.expand_num, HO))
+            )
             tables = slot_tables(HK, int(v.dim[-2]), HO)
             block_rows = BLOCK_TOKENS * self.expand_num
             self.slot_bytes = tables.size
@@ -572,7 +592,7 @@ class CompiledGdn:
                     (tables.v, self.io_name, (BLOCK_TOKENS, self.expand_num, int(v.dim[-2]), V) if len(v.dim) == 4 else (block_rows, int(v.dim[-2]), V)),
                 ],
             )
-            self.open_launch = None
+            self.open_launch = {}
             self.phase_launches = {}
             # the one-token step and the fill behind a longer call: bf16 rows, plain gates, one head count
             self.step_served = self.io_name == "bfloat16" and not self.safe_gate and not self.use_beta_sigmoid and HK == HO == HQ == int(v.dim[-2])
@@ -903,6 +923,8 @@ class CompiledGdn:
                     self.step_launch = step_kernels.build_step(step, fill=False, **build)
                 step_kernels.run_step(self.step_launch, step, fill=False, **step_launch)
                 return
+        # the slot's k / v rows are dense and token-major: a call whose rows lie the same way runs one forward
+        single = all(dense_rows(rows) for rows in (k, v))
         buffers = dict(
             positions=positions,
             cu_seqlens=cu,
@@ -921,17 +943,15 @@ class CompiledGdn:
             rows=region["oc_rows"],
             good=region["oc_good"],
             enable=region["oc_enable"],
-            gate_slot=region["oc_gate_slot"],
-            beta_slot=region["oc_beta_slot"],
-            gate_whole=region.get("oc_gate_whole"),
-            beta_whole=region.get("oc_beta_whole"),
-            gate_tail=region.get("oc_gate_tail"),
-            beta_tail=region.get("oc_beta_tail"),
+            gate_slot=region["oc_gate_single" if single else "oc_gate_slot"],
+            beta_slot=region["oc_beta_single" if single else "oc_beta_slot"],
+            gate_rest=None if single else region.get("oc_gate_rest"),
+            beta_rest=None if single else region.get("oc_beta_rest"),
             o=o,
         )
-        if self.open_launch is None:
-            self.open_launch = slot_kernels.build_open_chunk(buffers, device=self.device, stream=stream)
-        enter, leave = self.open_launch
+        if self.open_launch.get(single) is None:
+            self.open_launch[single] = slot_kernels.build_open_chunk(buffers, single=single, device=self.device, stream=stream)
+        enter, leave = self.open_launch[single]
         launch = dict(
             row_bytes=int(open_chunk.stride()[0]),
             n_pool=int(open_chunk.shape[0]),
@@ -942,15 +962,16 @@ class CompiledGdn:
             stream=stream,
         )
         slot_kernels.run_enter(enter, buffers, **launch)
-        for phase, (name, rows) in enumerate((("slot", (slot["rows_k"], slot["rows_v"])), ("whole", (k, v)), ("tail", (k, v)))):
-            if not self.phase_tokens[phase]:
+        phases = (("slot", "single", (k, v)),) if single else (("slot", "slot", (slot["rows_k"], slot["rows_v"])), ("rest", "rest", (k, v)))
+        for name, gates, rows in phases:
+            if not single and not self.phase_tokens[("slot", "rest").index(name)]:
                 continue
             forward = dict(
                 q=q,
                 k=rows[0],
                 v=rows[1],
-                gate=region[f"oc_gate_{name}"],
-                beta=region[f"oc_beta_{name}"],
+                gate=region[f"oc_gate_{gates}"],
+                beta=region[f"oc_beta_{gates}"],
                 a_log=a_log if self.safe_gate else None,
                 dt_bias=dt_bias if self.safe_gate else None,
                 o=o,
@@ -971,9 +992,9 @@ class CompiledGdn:
                 factor_buffers=(region["tinv"], region["tinv_tensormaps"], region["tinv_rows"], region["tinv_row_count"]),
                 seq_plan=region[f"oc_plan_{name}"],
             )
-            compiled = self.phase_launches.get(name)
+            compiled = self.phase_launches.get(gates)
             if compiled is None:
-                compiled = self.phase_launches[name] = self.build_warmup_forward(
+                compiled = self.phase_launches[gates] = self.build_warmup_forward(
                     **forward,
                     split=False,
                     n_tiles=self.n_tiles,
