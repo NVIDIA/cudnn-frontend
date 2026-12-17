@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import re
 import threading
 from collections import OrderedDict
 from contextvars import ContextVar
@@ -160,6 +161,7 @@ def _bwd_primitive(grad_out: Tensor, x: Tensor, weight: Tensor, bias: Tensor, ac
     if bias.shape[0] != dim:
         raise ValueError(f"Bias mismatch: x has dim={dim} but bias has shape {bias.shape} " f"(expected bias.shape[0]={dim})")
 
+    public_x = x
     x = x.contiguous()
     weight = weight.contiguous()
     bias = bias.contiguous()
@@ -194,12 +196,17 @@ def _bwd_primitive(grad_out: Tensor, x: Tensor, weight: Tensor, bias: Tensor, ac
             _dtype_to_int(grad_dtype),
             _activation_to_int(activation),
         )
-    return [dx, dweight.to(x.dtype), dbias.to(x.dtype)]
+    return [_match_causal_conv1d_output_layout(dx, public_x), dweight.to(x.dtype), dbias.to(x.dtype)]
 
 
 @torch.library.register_fake("cudnn::causal_conv1d_bwd_primitive")
 def _bwd_fake(grad_out: Tensor, x: Tensor, weight: Tensor, bias: Tensor, activation: str) -> List[Tensor]:
-    return [torch.empty_like(x), torch.empty_like(weight), torch.empty_like(bias)]
+    # dx keeps x's dense layout; dweight and dbias are always contiguous.
+    return [
+        torch.empty_like(x),
+        torch.empty(weight.shape, dtype=weight.dtype, device=weight.device),
+        torch.empty(bias.shape, dtype=bias.dtype, device=bias.device),
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -510,14 +517,41 @@ def _can_route_causal_conv1d_bulk(
         return False
 
     try:
-        from cudnn._causal_conv1d_arch import is_functional_arch
+        from cudnn._causal_conv1d_arch import cutedsl_target_requirement_error, is_functional_arch
         from cudnn.frost.buffers import cutedsl_state, cutedsl_too_old
 
         installed, version = cutedsl_state()
         capability = torch.cuda.get_device_capability(x.device)
+        if not (installed and not cutedsl_too_old(version) and is_functional_arch(capability)):
+            return False
+        # A target the installed DSL cannot compile for stays off the route instead of failing inside kernel compilation.
+        return cutedsl_target_requirement_error(capability) is None
     except (AttributeError, ImportError, OSError, RuntimeError):
         return False
-    return installed and not cutedsl_too_old(version) and is_functional_arch(capability)
+
+
+_BACKEND_STATUS_TEXT = re.compile(r"^(cudnn\w+) failed with status (\d+)$")
+# The cuDNN backend's NOT_SUPPORTED status family: the loaded library does not serve the call on this device.
+_BACKEND_NOT_SUPPORTED_STATUS = range(3000, 4000)
+
+
+def _causal_conv1d_backend_decline(error: RuntimeError, device: torch.device) -> Optional[NotImplementedError]:
+    """Return the typed decline for a backend status of the NOT_SUPPORTED family, or None.
+
+    The binding reports ``<backend call> failed with status <code>``. A code in
+    3000 .. 3999 says the loaded cuDNN library does not serve this call on this
+    device (a target it was not built for, a sublibrary that is not installed):
+    a decline of the call, not a failure of it. Every other error is left as is.
+    """
+
+    match = _BACKEND_STATUS_TEXT.match(str(error))
+    if match is None or int(match.group(2)) not in _BACKEND_NOT_SUPPORTED_STATUS:
+        return None
+    major, minor = torch.cuda.get_device_capability(device)
+    return NotImplementedError(
+        f"the loaded cuDNN library does not support this causal_conv1d call on compute capability {major}.{minor} "
+        f"({match.group(1)} returned the not-supported status {match.group(2)})"
+    )
 
 
 def _normalize_causal_conv1d_activation(activation: Optional[str]) -> str:
@@ -820,7 +854,13 @@ def causal_conv1d(
         raise NotImplementedError("BF16 activation with FP32 weight requires the native channel-last " "width-four SiLU route")
     if bias is None:
         bias = torch.zeros(weight.shape[0], device=x.device, dtype=x.dtype)
-    output = torch.ops.cudnn.causal_conv1d_fwd_primitive(x, weight, bias, normalized_activation)
+    try:
+        output = torch.ops.cudnn.causal_conv1d_fwd_primitive(x, weight, bias, normalized_activation)
+    except RuntimeError as error:
+        decline = _causal_conv1d_backend_decline(error, x.device)
+        if decline is None:
+            raise
+        raise decline from error
     _record_causal_conv1d_route("generic-cudnn")
     return output
 

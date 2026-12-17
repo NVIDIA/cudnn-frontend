@@ -638,9 +638,10 @@ class MmFp4HeadBlock(MmFp4Block):
     block in front of it hands over.  What differs from the down multiply is the weight's shape."""
 
     def _shape(self) -> tuple:
-        """``(out features, in features)`` of the weight this block multiplies: the output head's."""
+        """``(out features, in features)`` of the weight this block multiplies: the output head's -- for a model whose head
+        is cut to listed rows (a drafter: ``listed_ids``), those rows."""
         g = self.model.geometry
-        return g.vocab, g.hidden
+        return getattr(self.model, "listed_ids", g.vocab), g.hidden
 
 
 class BmmFp8Block(LibraryBlock):

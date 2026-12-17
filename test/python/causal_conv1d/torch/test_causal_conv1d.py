@@ -348,14 +348,20 @@ def test_causal_conv1d_runs_on_a_thread_with_no_cuda_context(variant):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("layout", ["nhw", "nwh"])
+@pytest.mark.parametrize("layout", ["nhw", "nhw-channel-last", "nwh"])
 def test_causal_conv1d_compiled_autograd(layout):
-    symbols = ("causal_conv1d_forward", "causal_conv1d_backward") if layout == "nhw" else ("causal_conv1d_nwh_forward", "causal_conv1d_nwh_backward")
-    _require_variant(symbols, torch.bfloat16, 92200 if layout == "nhw" else 92400)
+    is_nhw = layout.startswith("nhw")
+    symbols = ("causal_conv1d_forward", "causal_conv1d_backward") if is_nhw else ("causal_conv1d_nwh_forward", "causal_conv1d_nwh_backward")
+    _require_variant(symbols, torch.bfloat16, 92200 if is_nhw else 92400)
     torch.manual_seed(42)
     batch, dim, seq_len, kernel_size = 1, 16, 64, 4
-    if layout == "nhw":
+    if is_nhw:
         x_data = _make_tensor((batch, dim, seq_len), torch.bfloat16, scale=0.1)
+        if layout == "nhw-channel-last":
+            # Compiled autograd checks dx against the fake kernel's x-like strides.
+            # Width three keeps eager on the same backend primitive as the compiled graph.
+            x_data = x_data.transpose(1, 2).contiguous().transpose(1, 2)
+            kernel_size = 3
         weight_data = _make_tensor((dim, kernel_size), torch.bfloat16, scale=0.5)
         op = cudnn.ops.causal_conv1d
     else:
@@ -376,3 +382,4 @@ def test_causal_conv1d_compiled_autograd(layout):
     compiled = torch.compile(train_step)(x_data, weight_data, bias_data, grad_out)
     for eager_grad, compiled_grad in zip(eager, compiled):
         torch.testing.assert_close(compiled_grad, eager_grad, atol=0, rtol=0)
+    assert compiled[0].stride() == x_data.stride()

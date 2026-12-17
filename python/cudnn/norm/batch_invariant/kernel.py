@@ -26,7 +26,8 @@ loads the thread's scale words before its walk and its row groups share their
 widened values, unless the launch holds every row group at once (``one_wave``):
 then each CTA takes one row group, loads the words after its rows' loads are
 issued and widens each where the store pass uses it, so that no wait for them
-precedes the reduction. The FP8
+precedes the reduction. A zero-centered class scales by each widened value plus 1,
+rounded to its dtype (:func:`_scale_values`). The FP8
 (or NVFP4 global) scale is loaded once, where nothing before the reduction waits
 for it (see :func:`_walk_row_groups` and :func:`_walk_step`).
 
@@ -164,6 +165,8 @@ class KernelConfig:
     sf_linear: bool = False
     #: The launch holds every row group at once (``Knobs.one_wave``): each CTA takes one row group at most.
     one_wave: bool = False
+    #: The dtype tag a zero-centered scale ``1 + w`` is rounded to (``_spec``), or empty for a scale of ``w``.
+    zero_centered: str = ""
 
     @property
     def block(self) -> int:
@@ -312,6 +315,7 @@ def make_config(
         copy_dtype=copy_dtype,
         sf_linear=sf_linear,
         one_wave=knobs.one_wave,
+        zero_centered=cls.zero_centered,
     )
 
 
@@ -1206,23 +1210,46 @@ def _walk_step(cfg: cutlass.Constexpr, walk, out, gi, it, held):
 
 
 @cute.jit
+def _scale_values(cfg: cutlass.Constexpr, ws):
+    """The scales of the one or two elements whose weights, widened to FP32, are ``ws``: the weights, or for a
+    zero-centered class ``rd(add.rn(w, 1))`` (``_spec``). A pair takes one ``add.rn.f32x2`` and, for a 16-bit ``rd``,
+    one ``cvt.rn.{bf16,f16}x2.f32``, the bits of the scalar operations."""
+    if cutlass.const_expr(not cfg.zero_centered):
+        return ws
+    one = Float32(1.0)
+    if cutlass.const_expr(len(ws) == 1):
+        g = cute.math.add(ws[0], one, rounding=RN)
+        if cutlass.const_expr(cfg.zero_centered != "fp32"):
+            g = g.to(_ELEMENT[cfg.zero_centered]).to(Float32)
+        return (g,)
+    g = cute.arch.add_packed_f32x2(ws, (one, one), rnd="rn", ftz=False)
+    if cutlass.const_expr(cfg.zero_centered != "fp32"):
+        et: cutlass.Constexpr = _ELEMENT[cfg.zero_centered]
+        g = f16x2_to_f32(fp32_to_fp16(g[0], g[1], dtype=et), dtype=et)
+    return g
+
+
+@cute.jit
 def _y_values(cfg: cutlass.Constexpr, xs, ww, slot: cutlass.Constexpr, wslot: cutlass.Constexpr, rstd):
     """``y = out(mul.rn(mul.rn(x, rstd), w))`` for the granule held at ``xs[slot:]`` with its scale words at
-    ``ww[wslot:]``: the granule's values of Y, in Y's dtype."""
+    ``ww[wslot:]`` (``w`` the zero-centered scale of :func:`_scale_values` when the class has one): the granule's values
+    of Y, in Y's dtype."""
     V: cutlass.Constexpr = cfg.vector
     out_et: cutlass.Constexpr = _ELEMENT[cfg.out_dtype]
     WPG: cutlass.Constexpr = V * ELEMENT_BYTES[cfg.w_dtype] // cfg.w_word
     ws = cutlass.Vector.from_elements(tuple(ww[wslot + q] for q in range(WPG)), _WORD[cfg.w_word]).bitcast(_ELEMENT[cfg.w_dtype])
     ys = []
     if cutlass.const_expr(V == 1):
-        ys.append(cute.math.mul(cute.math.mul(xs[slot], rstd, rounding=RN), ws[0].to(Float32), rounding=RN).to(out_et))
+        w = _scale_values(cfg, (ws[0].to(Float32),))[0]
+        ys.append(cute.math.mul(cute.math.mul(xs[slot], rstd, rounding=RN), w, rounding=RN).to(out_et))
     else:
         # Element pairs share one mul.rn.f32x2, which rounds each half as mul.rn does, and a 16-bit Y one
         # cvt.rn.{bf16,f16}x2.f32, the bits of two scalar cvt.rn, where scalar conversions issue one per value on a
         # slower pipe.
         for e in cutlass.range_constexpr(0, V, 2):
             scaled = cute.arch.mul_packed_f32x2((xs[slot + e], xs[slot + e + 1]), (rstd, rstd), rnd="rn", ftz=False)
-            y = cute.arch.mul_packed_f32x2(scaled, (ws[e].to(Float32), ws[e + 1].to(Float32)), rnd="rn", ftz=False)
+            w = _scale_values(cfg, (ws[e].to(Float32), ws[e + 1].to(Float32)))
+            y = cute.arch.mul_packed_f32x2(scaled, w, rnd="rn", ftz=False)
             if cutlass.const_expr(cfg.out_dtype in ("bf16", "fp16")):
                 pair = cutlass.Vector.from_elements((fp32_to_fp16(y[0], y[1], dtype=out_et),), Int32).bitcast(out_et)
                 ys.append(pair[0])
@@ -1949,11 +1976,12 @@ def build(
     fp32_sum: bool = False,
     copy_dtype: str = "",
     sf_linear: bool = False,
+    zero_centered: str = "",
 ):
     """The schedule and compiled launch for ``rows`` rows of ``hidden`` elements, ``heads`` rows per token, each the sum of
     a row of X and a row of the residual with ``residual`` (kept in FP32 with ``fp32_sum``), and with ``quant`` a quantized
     output (Y too with ``store_y``, in ``copy_dtype`` when set; the scale bytes of a block-scaled one in ``sf_layout``,
-    and with ``sf_linear`` also linear)."""
-    schedule = select_schedule(rows, hidden, in_dtype, device, knobs, residual, quant, fp32_sum)
+    and with ``sf_linear`` also linear), scaled by ``1 + w`` rounded to ``zero_centered`` when it is set."""
+    schedule = select_schedule(rows, hidden, in_dtype, device, knobs, residual, quant, fp32_sum, zero_centered=zero_centered)
     cfg = make_config(schedule.cls, schedule.knobs, w_dtype, out_dtype, with_rstd, heads, store_y, sf_layout, copy_dtype=copy_dtype, sf_linear=sf_linear)
     return schedule, compile_config(cfg, device)

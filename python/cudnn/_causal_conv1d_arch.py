@@ -3,6 +3,8 @@
 
 """Internal functional and schedule policy for the causal-convolution family."""
 
+from typing import Optional
+
 FUNCTIONAL_COMPUTE_CAPABILITIES = frozenset(
     {
         (8, 0),
@@ -12,6 +14,7 @@ FUNCTIONAL_COMPUTE_CAPABILITIES = frozenset(
         (9, 0),
         (10, 0),
         (10, 3),
+        (10, 7),
         (11, 0),
         (12, 0),
         (12, 1),
@@ -21,6 +24,7 @@ F32X2_COMPUTE_CAPABILITIES = frozenset(
     {
         (10, 0),
         (10, 3),
+        (10, 7),
         (11, 0),
         (12, 0),
         (12, 1),
@@ -35,6 +39,31 @@ SUPPORTED_CAUSAL_CONV1D_UPDATE_COMPUTE_CAPABILITIES = FUNCTIONAL_COMPUTE_CAPABIL
 
 def is_functional_arch(compute_capability: tuple[int, int]) -> bool:
     return compute_capability in FUNCTIONAL_COMPUTE_CAPABILITIES
+
+
+def cutedsl_target_requirement_error(compute_capability: tuple[int, int]) -> Optional[str]:
+    """Return why the installed CuTe DSL cannot compile these kernels for the target, or None.
+
+    Compute capability 10.7 compiles for its own target: the DSL build must
+    name that target and its bound compiler must assemble it. A DSL at the
+    version floor can lack either, and the failure would otherwise surface
+    inside kernel compilation. Every other admitted target keeps its existing
+    requirements, and nothing is imported for it.
+
+    Reading the target imports the DSL. A DSL that cannot be imported compiles
+    no target, so that is a reason as well: callers decline or fall back on it
+    exactly as for a DSL without the target, instead of receiving the
+    ``ImportError``.
+    """
+
+    if tuple(compute_capability) != (10, 7):
+        return None
+    from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_compiler_requirement_error
+
+    try:
+        return cutedsl_arch_requirement_error(tuple(compute_capability)) or cutedsl_compiler_requirement_error(tuple(compute_capability))
+    except ImportError as error:
+        return f"SM107 requires an importable CuTe DSL to compile for its target; the import failed: {error}"
 
 
 def uses_vec8_schedule(compute_capability: tuple[int, int], n_channels: int) -> bool:

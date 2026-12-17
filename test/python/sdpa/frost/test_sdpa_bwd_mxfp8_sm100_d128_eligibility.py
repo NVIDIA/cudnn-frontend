@@ -73,6 +73,7 @@ def _decline_reason(b=1, hq=8, hkv=2, s=1024, scale=1 / math.sqrt(128), **kw):
         dict(declare_amax=("dQ",)),
         dict(use_deterministic_algorithm=True),
         dict(scale=2.0**12),
+        dict(scale=2.0**-64),
         dict(runtime_scale=True),
         dict(runtime_scale=True, use_causal_mask=True, declare_amax=True),
     ],
@@ -91,6 +92,7 @@ def _decline_reason(b=1, hq=8, hkv=2, s=1024, scale=1 / math.sqrt(128), **kw):
         "amax-dq",
         "deterministic",
         "scale-max",
+        "scale-min",
         "runtime-scale",
         "runtime-scale-causal-amax",
     ],
@@ -108,12 +110,25 @@ def test_admits(kw):
         dict(use_causal_mask=True, left_bound=64),
         dict(right_bound=16),
         dict(scale=2.0**12 * 2),
+        dict(scale=2.0**-65),
         dict(scale=0.0),
         dict(scale=-0.125),
         dict(scale=float("inf")),
         dict(b=8, hq=128, hkv=8, s=2**21),  # B * H_q * S = 2^31 rows: past the kernels' int32 row index
     ],
-    ids=["bshd", "sq-ne-skv", "bottom-right-sq-ne-skv", "window", "band", "scale-too-big", "scale-zero", "scale-negative", "scale-inf", "int32-rows"],
+    ids=[
+        "bshd",
+        "sq-ne-skv",
+        "bottom-right-sq-ne-skv",
+        "window",
+        "band",
+        "scale-too-big",
+        "scale-too-small",
+        "scale-zero",
+        "scale-negative",
+        "scale-inf",
+        "int32-rows",
+    ],
 )
 def test_declines(kw):
     assert _decline_reason(**kw) is not None
