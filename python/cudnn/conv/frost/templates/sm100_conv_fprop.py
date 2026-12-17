@@ -412,6 +412,16 @@ def _kernel(
             # Advance to next persistent work-tile (static schedule).
             tile_sched.advance_to_next_work()
             work_tile = tile_sched.get_current_work()
+        # The group leader's MMA warp multicasts every stage release into both
+        # CTAs, so stay resident until each stage's final release has landed.
+        if cutlass.const_expr(use_2cta_instrs):
+            for _ in cutlass.range_constexpr(num_ab_stage):
+                while not prims.mbarrier_try_wait_parity(ab_empty_mbar_ptr.subview(ab_stage_idx), ab_empty_phase_bit, time_limit=10000000):
+                    pass
+                ab_stage_idx += 1
+                if ab_stage_idx == num_ab_stage:
+                    ab_stage_idx = 0
+                    ab_empty_phase_bit = ab_empty_phase_bit ^ 1
 
     # ---- MMA consumer warp ----
     elif warp_idx == mma_warp_id:
