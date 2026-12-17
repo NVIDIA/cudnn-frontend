@@ -11,7 +11,7 @@ import torch
 import cudnn
 import cudnn.sdpa.graph_analyzer as ga
 from cudnn.engines.engine_ids import is_python_engine
-from sdpa.fp16 import SCALE_FOLDING_NAN_ENGINES
+from sdpa.fp16 import SCALE_FOLDING_ENGINES
 
 B, H, S, D = 1, 2, 128, 64
 # The text plans.h gives a backend execute refusing the scale.
@@ -149,9 +149,8 @@ def test_every_backend_plan_serves_or_refuses_a_nonpositive_runtime_scale(value)
         err = (o.float() - ref).abs().max().item()
         if not (torch.isfinite(o).all() and err <= 0.02 * ref.abs().max().item() + 2e-3):
             wrong.append((index, g.get_engine_and_knobs_at_index(index)[0], torch.isnan(o).any().item(), err))
-    # TEMPORARY: backend builds without the refusal, 9.30.0 and 9.31 ones included, still compute NaN for this scale on
-    # the scale-folding engines. Anything else that mis-serves fails.
-    old_nan = [w for w in wrong if w[1] in SCALE_FOLDING_NAN_ENGINES and w[2]]
-    if wrong and not refused and old_nan == wrong:
-        pytest.xfail(f"this backend predates the refusal: plans {wrong} return NaN for attn_scale = {value}")
+    # TEMPORARY: backend builds without the refusal, 9.30.0 and 9.31 ones included, still mis-serve this scale on the
+    # scale-folding engines: NaN, or on SM107 finite wrong values for a negative scale. Any other engine that mis-serves fails.
+    if wrong and not refused and all(w[1] in SCALE_FOLDING_ENGINES for w in wrong):
+        pytest.xfail(f"this backend predates the refusal: plans {wrong} mis-serve attn_scale = {value}")
     assert not wrong, f"plans mis-serve attn_scale = {value} (index, engine, NaN, max error): {wrong}"

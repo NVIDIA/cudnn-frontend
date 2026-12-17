@@ -1710,7 +1710,7 @@ def positive_scale_refusal(scale: float, why: str) -> ValueError:
 
 
 # The first backend version whose scale-folding engines reject attn_scale <= 0 or non-finite: NOT_SUPPORTED at build for
-# a constant scale, a refusal at execute for a runtime one; older backends return NaN. Every 9.30.0 build reports this
+# a constant scale, a refusal at execute for a runtime one; older backends return NaN or wrong values. Every 9.30.0 build reports this
 # version, the earlier ones without the refusal, so the gate admits them and the exact refusal text below decides.
 BACKEND_REJECTS_NONPOSITIVE_SCALE: Optional[int] = 93000
 

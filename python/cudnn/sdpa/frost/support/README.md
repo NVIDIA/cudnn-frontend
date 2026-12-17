@@ -59,7 +59,7 @@ page states which rows serve a runtime value <= 0, and execute refuses it on the
 `attn_scale`. Backend plans follow the same contract. From cuDNN 9.30.0, the engines that fold the scale into the softmax
 decline a constant scale <= 0 at build, and FROST serves it; they reject a runtime one at execute ("SDPA requires a finite,
 positive attention scale"), and the frontend raises the same `ValueError` from exactly that rejection. Earlier backends,
-including early 9.30.0 builds, compute NaN. The SM80 forward backend engines 1 and 8 serve any sign. Detector:
+including early 9.30.0 builds, compute NaN or wrong values. The SM80 forward backend engines 1 and 8 serve any sign. Detector:
 `test_sdpa_backend_runtime_scale.py`.
 
 ## Compile target on a host with different GPUs

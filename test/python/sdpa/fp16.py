@@ -1483,8 +1483,8 @@ def _nonpositive_scale(cfg):
 
 _SM10X = ((10, 0), (10, 3))
 
-# TEMPORARY: the backend engines that compute NaN for attn_scale <= 0 on backends without the refusal.
-SCALE_FOLDING_NAN_ENGINES = (5, 7, 9, 10, 17, 18)
+# TEMPORARY: the backend engines that return NaN or wrong values for attn_scale <= 0 on backends without the refusal.
+SCALE_FOLDING_ENGINES = (5, 7, 9, 10, 17, 18)
 
 def _paged_window_nan(cfg, cc):
     """A served case of test_sdpa_paged_window_recycled_pages_*: the batch-invariant class is served on SM90, and on
@@ -1505,7 +1505,7 @@ KNOWN_ISSUES = [
         r"mismatches",
         lambda cfg, cc: (cc in _SM10X or cc == (10, 7)) and _paged_window_nan(cfg, cc) and cfg.paged_nan_tail_rows and not cfg.batch_invariant,
     ),
-    # cuDNN backend: runtime-compiled engines return NaN for attn_scale <= 0 (eng8 is correct). No backend
+    # cuDNN backend: runtime-compiled engines return NaN or wrong values for attn_scale <= 0 (eng8 is correct). No backend
     # engine serves the d512 backward these graphs use, so that cell never reaches it. Fixed backends refuse the scale
     # at execute instead, and no version tells them apart (9.30.0 and 9.31 builds exist both ways): TEMPORARY, accept
     # either outcome until every tested backend carries the refusal, then drop these entries.
