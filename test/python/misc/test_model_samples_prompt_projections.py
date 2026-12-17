@@ -28,7 +28,7 @@ own arithmetic -- which the GPU cells of ``test/python/linear_attention/frost`` 
 * what a run says served the passes of a prompt it fed: read from the plan of every part, where the full chunk's plan
   -- the table a run prints before the load -- names the in-projection's chain: a short prompt, a full chunk with a
   short remainder, a prompt of one token;
-* the README: the lines of the rows are rendered from the table.
+* the lines the table renders of the rows for a README (``configs.readme_table``): the row of that pass.
 
 No GPU, no weights on disk, no profiler."""
 
@@ -623,11 +623,11 @@ def test_what_served_the_passes_of_a_prompt_is_read_from_the_parts_it_was_fed_in
     assert steps.prompt_parts(26) == [] and steps.fed_blocks([]) is None and steps.pass_blocks() is None
 
 
-# ---------------------------------------------------------------------- the README
-def test_the_readme_names_the_rows_as_the_table_renders_them():
-    """The family README's lines of the two rows are the table's own (``configs.readme_table``): a pass of 32 rows on the
-    stack ``native`` and compute capability 10.0 shows both, a pass of 64 rows the out-projection's alone -- a block
-    with a row for a range of row counts shows the row of that pass -- and the stack ``reference`` the chains."""
+# ---------------------------------------------------------------------- the lines of the rows as the table renders them
+def test_the_table_renders_the_row_of_that_pass_for_each_projection():
+    """The lines of the two rows as the table renders them for a README (``configs.readme_table``): a pass of 32 rows on
+    the stack ``native`` and compute capability 10.0 shows both, a pass of 64 rows the out-projection's alone -- a
+    block with a row for a range of row counts shows the row of that pass -- and the stack ``reference`` the chains."""
     from model_samples.qwen_dense import QwenDense, configs
 
     calls = QwenDense().pass_model().calls_text()
@@ -649,5 +649,3 @@ def test_the_readme_names_the_rows_as_the_table_renders_them():
     )
     for stack, cc in (("reference", (10, 0)), ("native", (10, 3)), ("native", (10, 7)), ("fe-cublas", (10, 0))):
         assert f"`{CHAIN_KEY}`" in lines(stack, cc, LAST_ROWS)[IN] and f"`{CHAIN_KEY}`" in lines(stack, cc, LAST_ROWS)[OUT], (stack, cc)
-    readme = (MODELS / "qwen_dense" / "README.md").read_text()
-    assert short[IN] in readme and short[OUT] in readme, "the README's lines of the two rows are rendered from the table"

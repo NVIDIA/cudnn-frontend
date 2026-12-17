@@ -2478,9 +2478,9 @@ for byte, what its tokens leave as decode steps. On a provider stack the decode 
 kernels, as they did: a pass and those steps differ by what the kernels round otherwise. No check holds that
 distance to a band: the comparison below reports its largest value on every line it cannot gate.
 
-**The recurrence of a linear-attention layer on cuDNN Frontend's operation.** One block of a pass has a kernel row
-above its chain. On compute capability 10.0, in the stacks `fe-cublas`, `native` and `fe-entries`, at the published
-head counts (16 key heads, 48 value heads of width 128), the table of a pass has this line instead:
+**The recurrence of a linear-attention layer on cuDNN Frontend's operation.** The block of a linear-attention layer
+has a kernel row above its chain. On compute capability 10.0, in the stacks `fe-cublas`, `native` and `fe-entries`,
+at the published head counts (16 key heads, 48 value heads of width 128), the table of a pass has this line instead:
 
 | block | calls per pass (64 layers) | provider key | entry [form] |
 |---|---|---|---|
@@ -2864,11 +2864,14 @@ block of a pass is on a fallback row -- a reference chain, a library call over a
 `orientation` (`blocks of a prompt pass on fallback rows`) and its line ends in `not a time to first token of
 record`: kernel rows beside chains do not make that time a figure of record.
 
-**What is not here.** A kernel under any block of a pass but the recurrence of a linear-attention layer, and so a time
-to first token of record; that row on another GPU class than compute capability 10.0 -- 10.3 and 10.7 wait for a run
-of the row there. A prompt longer than one pass in one call of the operation. Any time of the operation in a pass: the
-row was run for what it computes. A pass in a recorded sequence. The route with draft tokens. A default that follows
-the prompt's length.
+**What is not here.** A kernel under every block of a pass, and so a time to first token of record. The kernel rows
+of a pass are those of a linear-attention layer: its recurrence; its conv and its gated norm on their entries, by an
+override of the block; its out-projection on the stack `native`; its in-projection in a pass of up to 32 rows. The
+add + RMSNorm + quantise, both halves of the MLP, the block of an attention layer, the output head, the gate values
+of a linear-attention layer and its in-projection in a pass of more than 32 rows are reference chains. Those rows on
+another GPU class than compute capability 10.0 -- 10.3 and 10.7 wait for a run of each row there. A prompt longer
+than one pass in one call of the operation. Any time of a kernel row in a pass: the rows were run for what they
+compute. A pass in a recorded sequence. The route with draft tokens. A default that follows the prompt's length.
 
 ## Who serves each block (stack `fe-cublas`)
 
