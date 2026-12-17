@@ -2584,7 +2584,9 @@ it has the two lines of cuDNN Frontend's entries, and the two multiplies stay on
 * **The bands** are the decode step's: `swiglu_fp4`, `bf16_rounding`, `row_quantize_fp4`. Beside its band, every bf16
   output of a call of such a row is held, row by row, to its twin's at a cosine above 0.999; the largest distance of
   an element is printed against 0.02 and gates nothing. A held pass goes on with the chain's own result behind such a
-  call, so its byte lines stay gated.
+  call, so its byte lines stay gated. The `blocks of a pass` line of a run counts these rows beside the recurrence's
+  -- `4 of 4 kernel rows` for one sequence of 1,024 tokens in `native`, `5 of 5` at 64 tokens or fewer --, with a line
+  per block under it, and `kernels, a pass` holds every call to the row of its block.
 * **Where these rows do not serve**: the stacks `fe-cublas` and `reference`, and every other GPU class -- compute
   capability 10.3 and 10.7 have not run them. The table of a pass has the chains' lines there.
 
