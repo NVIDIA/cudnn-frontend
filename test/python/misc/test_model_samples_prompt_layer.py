@@ -194,15 +194,15 @@ def _the_entries_are(conv=None, operation=None, norm=None, gates=None):
         providers.factories = registry
 
 
-def _pair(sequences, capacity, key=KEY):
+def _pair(sequences, capacity, key=KEY, precision="fp64"):
     """Two sessions of the tiny model on one load, on the CPU: one feeds its prompt through decode steps of the reference
-    stack, the other in prompt passes whose linear-attention layers run on the row ``key``.  -> ``(decode, passes)``,
-    loaded; to be used inside ``_the_entries_are``."""
+    stack, the other in prompt passes whose linear-attention layers run on the row ``key``.  ``precision`` is the
+    accumulation of their reference blocks.  -> ``(decode, passes)``, loaded; to be used inside ``_the_entries_are``."""
     from model_samples import Session, TextIO
 
     model = _tiny_model()
     text = TextIO.synthetic(model.geometry.vocab)
-    common = dict(sequences=sequences, stack="reference", device="cpu", capacity=capacity)
+    common = dict(sequences=sequences, stack="reference", device="cpu", capacity=capacity, reference_precision=precision)
     decode = Session(model, text, **common)
     passes = Session(model, text, share=decode, prefill="prompt-pass", overrides={BLOCK: key}, **common)
     decode.plan_table([passes])
@@ -252,7 +252,7 @@ def test_the_row_of_the_entries_and_where_it_serves():
     assert KEY in providers.KEYS and providers.factories()[KEY] is fe.GdnPromptEntriesBlock
     assert providers.ENTRY_NAMES[KEY] == (
         "cudnn.ops.causal_conv1d, cudnn.linear_attention.gated_delta_net and cudnn.GatedNormQuantPrefill, one call each for the pass, with "
-        "torch_ref.gdn_gates, one call for the pass as well, in front of the recurrence"
+        "torch_ref.gdn_gates in front of the recurrence (one call for the pass as well under fp64 accumulation)"
     )
     assert not any(r.key == KEY for step_rows in configs.PROVIDERS.values() for r in step_rows), "no row of a step"
     block = fe.GdnPromptEntriesBlock
@@ -358,6 +358,48 @@ def test_a_pass_makes_the_gate_values_of_a_layer_in_one_call(monkeypatch):
     for (hidden, out), fed in zip(made, operations):
         assert hidden.shape == (140, g.hidden) and out.shape == (140, 2 * heads), "every row of the pass, sequence by sequence"
         assert _same(fed["beta"], out[:, :heads].to(torch.bfloat16)) and _same(fed["g"], out[:, heads:].to(torch.bfloat16))
+
+
+def test_under_fp32_accumulation_a_pass_keeps_the_chains_calls_of_the_gate_function(monkeypatch):
+    """One call over the rows of a pass gives the chain's bytes where the sums are fp64.  In fp32 the multiply sums a row's
+    products to another bf16 value at another row count for a few values in ten thousand, so a run that accumulates in
+    fp32 keeps the chain's calls: the same pass of 70 tokens for two sequences calls the function once a token and
+    layer, one row a sequence, and hands the recurrence those values in the pass's row order.  The checks of such a
+    pass say on the line of the gate values how the values were made, and hold them byte for byte all the same."""
+    from model_samples import tie_out
+    from model_samples.providers import torch_ref
+
+    if hasattr(torch.backends.cuda.matmul, "fp32_precision"):  # a session of this precision sets it for the process: put back behind the test
+        monkeypatch.setattr(torch.backends.cuda.matmul, "fp32_precision", torch.backends.cuda.matmul.fp32_precision)
+    real, made, operations = torch_ref.gdn_gates, [], []
+
+    def counted(hidden, p, acc):
+        out = real(hidden, p, acc)
+        made.append((hidden, out, acc))
+        return out
+
+    with _the_entries_are(operation=_recurrence(operations, acc=torch.float32)):
+        decode, passes = _pair(2, 80, precision="ieee-fp32")
+        made.clear(), operations.clear()  # the plan's first use is a call of the block on scratch operands: not of the pass
+        with monkeypatch.context() as patched:
+            patched.setattr(torch_ref, "gdn_gates", counted)
+            passes.prefill(_prompts(2, 70))
+        calls, fed = list(made), list(operations)
+        passes.reset(fresh=True)
+        checks = tie_out.prompt_checks(passes, decode, _prompts(2, 70))
+    g = passes.model.geometry
+    heads = g.la_value_heads
+    assert len(calls) == 2 * 70, f"the chain's calls: one a token and linear-attention layer, not one a layer: {len(calls)} calls"
+    assert all(hidden.shape == (2, g.hidden) and out.shape == (2, 2 * heads) and acc == torch.float32 for hidden, out, acc in calls)
+    assert len(fed) == 2
+    for layer, operands in enumerate(fed):
+        of_layer = torch.stack([out for _, out, _ in calls[70 * layer : 70 * (layer + 1)]], dim=1).flatten(0, 1).to(torch.bfloat16)
+        assert _same(operands["beta"], of_layer[:, :heads]) and _same(operands["g"], of_layer[:, heads:]), "sequence by sequence, in the pass's row order"
+    assert _gate_line(checks) == (
+        f"  gate values       {BLOCK}: the beta / alpha logits of 2 calls, each call's from the chain's function token by token as well (under this "
+        "accumulation ONE call over the rows of a pass gives other bytes), against that function token by token at the decode step's shapes "
+        "(ieee-fp32-accumulated): 1,120 values compared byte for byte, 0 differ    PASS"
+    )
 
 
 def _gate_line(checks):

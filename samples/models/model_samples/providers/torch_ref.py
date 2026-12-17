@@ -564,7 +564,8 @@ def gdn_gates(hidden, p, acc) -> torch.Tensor:
     over that row alone.  The chain of a decode step hands it one row a sequence; a caller that hands it every row of a
     pass at once relies on the multiply summing a row's products to the same bf16 value at both row counts, which the
     function does not state -- such a caller is held to the chain's values byte for byte (``tie_out``: the line
-    ``gate values``)."""
+    ``gate values``).  With ``acc`` fp64 the two sums are far closer than a bf16 step; with ``acc`` fp32 a few values
+    in ten thousand differ, so a caller keeps the chain's calls there."""
     return (hidden.to(acc) @ p.ba_weight.to(acc).T).to(BF16).to(acc)
 
 

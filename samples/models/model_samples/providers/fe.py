@@ -190,7 +190,10 @@ projection has no entry and stays the chain's function (``torch_ref.gdn_gates``)
 pass where the chain calls it once a token: the function is row-wise and keeps no state, so the adapter hands it the
 rows of the pass as they stand.  That a row's value is the same bf16 value at both row counts is the multiply's
 doing and no statement of the function, so a checked pass holds the values of that one call to the chain's, byte for
-byte, on a line of its own (``tie_out``: ``gate values``).  The conv sums its
+byte, on a line of its own (``tie_out``: ``gate values``).  It holds where the run accumulates in fp64, the default:
+there the two sums of a row are far closer than a bf16 step.  Under fp32 accumulation (``reference_precision``
+``ieee-fp32``) they are not -- a few values in ten thousand come out on the other side of a rounding -- so there the
+adapter keeps the chain's calls, one a token.  The conv sums its
 four products in fp32 without a rounding in between, where the chain rounds every product to bf16, and the norm
 normalises in fp32 and rounds once: the adapter names its twin, the chain of a pass that also keeps each part at the
 entry's rounding points and the gate values token by token (``torch_ref.GdnPromptEntries``; band ``gdn_prompt_entries``).
@@ -946,7 +949,8 @@ class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
     every sequence in and out), the recurrence (``cudnn.linear_attention.gated_delta_net``, in place on the layer's state
     pool, as the block above calls it) and the gated RMSNorm with the static 8-bit quantisation
     (``cudnn.GatedNormQuantPrefill``).  The beta / alpha projection has no entry: the chain's function, ONE call a layer
-    for every row of the pass as well (``_gate_values``)."""
+    for every row of the pass as well where the run accumulates in fp64 (``_gate_values``), and the chain's calls
+    token by token where it accumulates in fp32 (``_gate_values_by_token``)."""
 
     #: the conv's kernels are the operation's route for the call and the recurrence's its engine's plan; the norm's entry is
     #: one launch a call; around them the chains' families (the beta / alpha projection, the copies and gathers of this adapter)
@@ -1040,6 +1044,18 @@ class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
 
         return gdn_gates(hidden, p, self.acc).to(torch.bfloat16)
 
+    def _gate_values_by_token(self, hidden, p, sequences: int, tokens: int):
+        """The same logits as the chain makes them -> ``[rows, 2 V]`` bf16: the chain's function once a token, one row a
+        sequence, stacked in the pass's row order.  The way of a run that accumulates in fp32: there the multiply does
+        not sum a row's products to the same bf16 value at both row counts, and one call over the rows of the pass
+        gives other bytes than the chain's calls."""
+        import torch
+
+        from .torch_ref import gdn_gates
+
+        hs = hidden.unflatten(0, (sequences, tokens))
+        return torch.stack([gdn_gates(hs[:, t], p, self.acc).to(torch.bfloat16) for t in range(tokens)], dim=1).flatten(0, 1)
+
     def compared(self, out):
         """What the block check compares with the twin: the rows the operation returned and the codes of the call, as the
         block above hands them, then the conv's rows and the gated norm's rows -- each as its entry wrote it -- and the
@@ -1063,8 +1079,12 @@ class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
         try:
             self._asked = "cudnn.ops.causal_conv1d"
             self.conv = c = self._conv_rows(x, slot_ids, p, slots, sequences, tokens)
-            # the beta / alpha projection has no entry: the chain's function, one call for the rows of the pass
-            self.gate_values = ba = self._gate_values(hidden, p)
+            # the beta / alpha projection has no entry: the chain's function -- one call for the rows of the pass where the
+            # run accumulates in fp64, the chain's calls token by token where it accumulates in fp32
+            if self.acc == torch.float64:
+                self.gate_values = ba = self._gate_values(hidden, p)
+            else:
+                self.gate_values = ba = self._gate_values_by_token(hidden, p, sequences, tokens)
             q = c[:, :K0].unflatten(1, (p.key_heads, p.head_dim)).contiguous()
             k = c[:, K0:V0].unflatten(1, (p.key_heads, p.head_dim)).contiguous()
             v = c[:, V0:].unflatten(1, (p.value_heads, p.head_dim)).contiguous()

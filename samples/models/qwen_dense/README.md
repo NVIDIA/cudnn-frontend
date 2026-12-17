@@ -2562,7 +2562,7 @@ pass, three of them on entries of cuDNN Frontend:
 | call of a linear-attention layer | served by | how it is called |
 |---|---|---|
 | causal conv + SiLU, with its history | `cudnn.ops.causal_conv1d`, one call a layer and pass | `causal_conv1d(x, weight, None, "silu", initial_states=<the history of the sequences' slots>, return_final_states=True)`: `x` is `[sequences, channels, tokens]` over one contiguous copy of the pass's conv rows, the history `[sequences, channels, 3]`; what the operation returns as the history behind the call is written back into the slots |
-| beta / alpha projection (the gate values) | reference code (`torch_ref.gdn_gates`), one call a layer and pass | no entry of cuDNN Frontend serves it apart from the fused step: it stays the chain's function, handed every row of the pass at once where the chain hands it one row a sequence, once a token. The function is row-wise and keeps no state; a checked pass holds its values to the chain's byte for byte (the line `gate values`, below) |
+| beta / alpha projection (the gate values) | reference code (`torch_ref.gdn_gates`), one call a layer and pass | no entry of cuDNN Frontend serves it apart from the fused step: it stays the chain's function, handed every row of the pass at once where the chain hands it one row a sequence, once a token. The function is row-wise and keeps no state; a checked pass holds its values to the chain's byte for byte (the line `gate values`, below). With `--reference-precision ieee-fp32` the row keeps the chain's calls, one a token |
 | recurrence | `cudnn.linear_attention.gated_delta_net`, one call a layer and pass | as on the row above |
 | gated RMSNorm + 8-bit quantise | `cudnn.GatedNormQuantPrefill(device, 48, eps, bf16=True, quant="e4m3_static")`, one call a layer and pass | `entry(o, z, norm_weight, out_scale, codes, out)`: `o` the rows the recurrence returned, `z` the gate rows as the in-projection left them, the norm weight as stored, the scale as one fp32 element; `codes` and the bf16 rows `out` are buffers of the call |
 
@@ -2591,6 +2591,10 @@ which the twin keeps of the same call. A line of its own, `gate values`, compare
 prints the count compared and the count that differ; it passes at zero differing values and on finite values alone.
 No band stands behind it. A plain pass makes the one call and no other. The line is the only one that sees a single
 value on the other side of a rounding: the recurrence such a value feeds stays far inside the operation's band.
+The one call is the row's way where the run accumulates in fp64, the default: the two sums of a row are then far
+closer than a bf16 step, and no value was seen to differ. Under fp32 accumulation (`--reference-precision ieee-fp32`)
+a few values in ten thousand come out on the other side of a rounding, so there the row keeps the chain's calls, one
+a token, at the chain's cost; the line then compares those calls with the twin's and says so.
 
 Printed beside them and gated nowhere: the rms ratios against the chain's OWN rows and state, the conv's distance
 included; the shares of code bytes equal to the chain's; the largest ratio of one (sequence, value head) and of one

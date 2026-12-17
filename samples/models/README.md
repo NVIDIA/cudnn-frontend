@@ -203,7 +203,7 @@ An override of that block (`--provider linear_attention.prompt=fe.gated_delta_ne
 selects a second row of it, on which the causal conv and the gated RMSNorm with its 8-bit quantisation are one call
 each of `cudnn.ops.causal_conv1d` and `cudnn.GatedNormQuantPrefill` as well; the beta / alpha projection has no entry
 and stays the chain's function, called once a layer for the rows of the pass and held byte for byte, in a checked
-pass, to the chain's calls token by token.
+pass, to the chain's calls token by token (with `--reference-precision ieee-fp32` it stays those calls).
 The program takes the route by
 `--prompt-route prompt-pass` (default `decode-step`): the checks of a run feed both of their sides by the run's route, so
 such a run makes one check more, the pass check (`tie_out.pass_checks`), and counts it into its last line on every

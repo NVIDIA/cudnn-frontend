@@ -305,7 +305,9 @@ values of the one call, element for element, with the values the twin's chain ma
 on a line of its own, ``gate values``: the count compared and the count that differ, gated at zero and on finite
 values.  It is a line of bytes -- no band stands behind it and none was moved for it -- and it is the only thing that
 sees a single value on the other side of a rounding: the recurrence such a value feeds stays far inside the
-operation's band.  A plain pass makes the one call alone.
+operation's band.  A plain pass makes the one call alone.  The one call is the adapter's way where the run
+accumulates in fp64; under fp32 accumulation one call gives other bytes than the chain's calls, so there the adapter
+keeps the chain's calls and the line says so.
 """
 
 from __future__ import annotations
@@ -2128,7 +2130,8 @@ def _gate_value_lines(stats: Dict[str, BlockStats], precision: str, what: str = 
     a layer in ONE call of the chain's function (``stats``: the judged rows of a :class:`PassTap`): the values of every
     judged call against the values the twin's chain made token by token in the same call, element for element --
     the count compared and the count that differ.  Gated at zero differing values and on finite values; no band
-    stands behind it.  ``what`` names the feed where a comparison prints several.  -> ``(held, the lines)``: no line
+    stands behind it.  ``precision`` is the run's: under fp32 accumulation such a row keeps the chain's calls, and
+    the line says so.  ``what`` names the feed where a comparison prints several.  -> ``(held, the lines)``: no line
     where no row of the feed makes its gate values so."""
     held, lines = True, []
     for name, each in stats.items():
@@ -2136,9 +2139,12 @@ def _gate_value_lines(stats: Dict[str, BlockStats], precision: str, what: str = 
             continue
         ok = each.gate_values_differ == 0 and each.gate_values_finite
         held = held and ok
+        made = "from ONE call of the chain's function over the rows of its pass"
+        if precision != "fp64":  # the adapter's own rule: one call gives the chain's bytes where the sums are fp64
+            made = "from the chain's function token by token as well (under this accumulation ONE call over the rows of a pass gives other bytes)"
         lines.append(
-            f"  gate values       {what}{name}: the beta / alpha logits of {each.calls} call{'s' if each.calls != 1 else ''}, each call's from ONE call "
-            f"of the chain's function over the rows of its pass, against that function token by token at the decode step's shapes "
+            f"  gate values       {what}{name}: the beta / alpha logits of {each.calls} call{'s' if each.calls != 1 else ''}, each call's {made}, "
+            f"against that function token by token at the decode step's shapes "
             f"({precision}-accumulated): {each.gate_values:,} values compared byte for byte, {each.gate_values_differ:,} differ"
             + ("" if each.gate_values_finite else "; NON-FINITE VALUES")
             + f"    {_verdict(ok)}"
