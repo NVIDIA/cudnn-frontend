@@ -662,6 +662,7 @@ class Session:
         self.pass_rows = passes.max_rows if passes is not None else 0  # of a pass of this session at most: the family's, or what it was built with
         self.pass_chunk = passes.chunk(self.sequences) if passes is not None else 0  # the tokens per sequence of a full chunk
         self.pass_plans: dict = {}  # tokens per sequence of a chunk -> the plan of a pass of that size, for every size met
+        self._reference_passes: dict = {}  # ... -> the plan of such a pass on the reference stack, for the sizes a check asked for
         self.tokens = tokens  # per sequence, of a step of this session's plan
         self.draft_tokens = draft_tokens  # of a session that feeds its prompt through decode steps and verifies behind it; else None
         self.drafter = drafter  # what drafts those tokens; None: the caller does
@@ -695,8 +696,6 @@ class Session:
         self.record: Optional[Record] = None
         self.prompt_record: Optional[Record] = None  # the prompt's decode steps of a session built with draft_tokens=
         self.tap = None  # tie_out's hook: tap(block name, layer, block, operands) -> the block's result
-        self.pass_tap = None  # tie_out's hook for the calls of a prompt pass: pass_tap(block name, layer, block, operands, plan)
-        self.traced_prompt = None  # of ``trace_prompt``: (the parts, the sites of each part's plan, the launch records, why there are none)
         self._followers: tuple = ()  # the sessions that will run on this one's weights, as ``plan_table`` was told
         self._report = self._new_report()
         self._calls = 0
@@ -724,6 +723,9 @@ class Session:
         self.pool_bytes: List[int] = []  # of every recording of this session: what PyTorch reserved for the sequence's own pool
         self.pool_of: Dict[str, int] = {}  # ... and the largest of them by the kind of step recorded: it outlives the recording
         self._running: Optional[blocks.Plan] = None  # the plan of the step that is running, and its rows
+        #: the hook of a checked prompt pass: ``pass_tap(name, layer, block, operands)`` then makes every block call of a pass
+        #: and returns what the pass goes on with (``tie_out.PassTap``).  None: the block is called as it is
+        self.pass_tap = None
         self._rows = self.sequences * self.tokens
         self._open = False  # a verify step has run and has not been told how many of its tokens are kept
 
@@ -745,7 +747,7 @@ class Session:
                 self.draft_plan = self._one_row(self.draft_plan, self.draft_first_plan, own)
                 self._one_table(self.draft_plan, self.draft_first_plan)
         if self.pass_model is not None and self.pass_chunk not in self.pass_plans:  # the full chunk's: printed, and a decline of it comes here
-            self.pass_plans[self.pass_chunk] = self._resolve(self.pass_chunk, self.pass_model, {})
+            self.pass_plans[self.pass_chunk] = self._resolve(self.pass_chunk, self.pass_model, self._overrides(of_pass=True))
         return self.plan
 
     def _one_row(self, one: blocks.Plan, first: blocks.Plan, own: dict) -> blocks.Plan:
@@ -762,18 +764,27 @@ class Session:
         plan.overridden = tuple(own)
         return plan
 
-    def _overrides(self, drafter: bool) -> dict:
-        """The session's overrides that name a block of its drafter's table (``drafter``), or all the others: the first select
-        rows of the drafter's plan, the others rows of the model's plans, where a name no table holds is refused.  A
-        session with a drafter refuses such a name here, with the blocks of both tables: the model's plan would answer a
-        misspelt block of the drafter with the model's blocks alone."""
+    def _overrides(self, drafter: bool = False, of_pass: bool = False) -> dict:
+        """The session's overrides that name a block of its drafter's table (``drafter``), those that name a block only a
+        prompt pass has (``of_pass``), or all the others: the first select rows of the drafter's plan, the second rows
+        of the plans of this session's passes, the others rows of the plans of its steps, where a name no table holds
+        is refused.  A block that a pass has and a step has not (a layer's whole recurrence, a layer's whole
+        attention) is a block of the pass's table alone, so an override that names one selects its row in the passes
+        and is no override of the steps; every other override selects no row of a pass.  A session without passes
+        has no such block: there the name is unknown.  A session with a drafter refuses a name no table holds here,
+        with the blocks of both tables: the model's plan would answer a misspelt block of the drafter with the
+        model's blocks alone."""
         table = self.drafter.provider_table if self.drafter is not None else {}
+        own = set() if self.pass_model is None else {block for block in self.pass_model.provider_table if block not in self.model.provider_table}
         unknown = next((block for block in self.overrides if table and block not in table and block not in self.model.provider_table), None)
         if unknown is not None:
             raise ValueError(
                 f"--provider {unknown}=...: no such block; blocks: {', '.join(self.model.provider_table)}; blocks of the drafter: {', '.join(table)}"
             )
-        return {block: key for block, key in self.overrides.items() if (block in table) == drafter}
+        if drafter or of_pass:
+            named = table if drafter else own
+            return {block: key for block, key in self.overrides.items() if block in named}
+        return {block: key for block, key in self.overrides.items() if block not in table and block not in own}
 
     @staticmethod
     def _one_table(one: blocks.Plan, first: blocks.Plan) -> None:
@@ -803,13 +814,14 @@ class Session:
         """The plan of a prompt pass of ``tokens`` tokens per sequence: one per chunk size this session has met.  The full
         chunk's is resolved with the session's own plan (``resolve``), so its table is printed and its declines come
         before the load; another size -- the last part of a prompt, the first part of a prompt fed in several calls
-        -- is resolved at its first pass, where its blocks make their first use.  Every block of a pass is a
-        reference chain, which compiles nothing.  The overrides of the session are the model's and select no row of
-        a pass."""
+        -- is resolved at its first pass, where its blocks make their first use: a reference chain compiles nothing
+        there, a block on an operation of cuDNN Frontend plans its call for that chunk size.  An override of the
+        session that names a block only a pass has selects its row here (``_overrides``); every other override is the
+        step's and selects no row of a pass."""
         plan = self.pass_plans.get(tokens)
         if plan is None:
             self.resolve()
-            plan = self.pass_plans[tokens] = self._resolve(tokens, self.pass_model, {})
+            plan = self.pass_plans[tokens] = self._resolve(tokens, self.pass_model, self._overrides(of_pass=True))
             plan.first_use()
         return plan
 
@@ -850,6 +862,14 @@ class Session:
         self.resolve()
         return off_reference(self.plan if self.prefill_plan is None else self.prefill_plan)
 
+    def reference_pass_plan(self, tokens: int) -> blocks.Plan:
+        """The plan of a prompt pass of ``tokens`` tokens per sequence on the reference stack, with no override: every block
+        its reference chain.  What a kernel row of this session's own passes is judged against (``tie_out.PassTap``);
+        built once per chunk size, and it compiles nothing."""
+        if tokens not in self._reference_passes:
+            self._reference_passes[tokens] = self._resolve(tokens, self.pass_model, {}, stack=REFERENCE)
+        return self._reference_passes[tokens]
+
     def prompt_record_rows(self) -> int:
         """The rows of the record of a prompt that is fed in passes: the parts a prompt of the run's maximum length has in one
         ``prefill`` call, and one more for a prompt fed in two calls (a later call that needs more is given them in
@@ -881,8 +901,8 @@ class Session:
         return self.model.pass_bytes(self.sequences, min(self.pass_chunk, self.capacity))
 
     def _resolve(self, tokens: int, model=None, overrides: Optional[dict] = None, stack: Optional[str] = None, **more) -> blocks.Plan:
-        """A plan of ``model`` (default: the session's model, with the session's overrides) at ``tokens`` tokens per sequence,
-        on ``stack`` (default: the session's)."""
+        """A plan of ``model`` (default: the session's model, with the session's overrides of its steps) at ``tokens`` tokens
+        per sequence, on ``stack`` (default: the session's own)."""
         model = self.model if model is None else model
         options = {
             "reference_precision": self.reference_precision,
@@ -1836,16 +1856,16 @@ class Session:
 
     # ------------------------------------------------------------------ a prompt fed in passes
     def _pass_call(self, name: str, layer: int, *operands):
-        """One block call of a prompt pass, served by the plan of the pass that is running.  Not handed to ``tap``, the tap of
-        a run's checks, which is built on the plans of its steps; a comparison of the route with decode steps hands it
-        to ``pass_tap``, which holds a block that a kernel serves to its twin.  No call of a pass is logged: a traced
-        pass feeds its prompt in front of its window."""
+        """One block call of a prompt pass, served by the plan of the pass that is running.  Not handed to ``tap``: the tap
+        of a run's checks is built on the plans of its steps.  A checked pass has a hook of its own (``pass_tap``),
+        which makes the call and returns what the pass goes on with.  No call of a pass is logged: a traced pass
+        feeds its prompt in front of its window."""
         self._calls += 1
         block = self._running[name]
         if self.on_demand is not None:  # the reference of a run's checks: a bf16 copy for this call where the load kept none
             operands = self.on_demand.operands(operands)
-        if self.pass_tap is not None:  # a pass that is held to its blocks' twins (``tie_out.prompt_checks``)
-            return self.pass_tap(name, layer, block, operands, self._running)
+        if self.pass_tap is not None:
+            return self.pass_tap(name, layer, block, operands)
         return block(*operands)
 
     def _pass(self, ids: torch.Tensor, tokens: int) -> torch.Tensor:
@@ -2287,42 +2307,6 @@ class Session:
             self.traced = census.Traced.of(sites, call_log, launches, count, self._report.trace_missing, self.sequences * self.tokens, **more)
             if tail:  # what the recorded step launches behind its blocks: the copy of the chosen ids, the position updates
                 self.traced.own_tail = (1, live.cursor.launches())
-
-    def trace_prompt(self, prompts: List[torch.Tensor]) -> None:
-        """The traced prompt of a session on route ``prompt-pass``: ``prompts`` fed from a zero state under the profiler, in the
-        parts the route feeds them in, every part launched from Python and ended by the host read of the ids behind it
-        -- so the launch records of a part are its own.  It keeps ``self.traced_prompt`` for the kernel check of a
-        prompt's passes (``tie_out.pass_kernel_check``): the parts, per part the sites of the plan that serves it (a
-        pass's own plan for its chunk size; the step's for a part of one token) with what the entries state about
-        their launches, read before the first traced part; the launch records of the prompt; and why there are none
-        where kernel activity records cannot be had.  The plans of the parts are resolved, and their kernels built, in
-        front of the profiler.  Nothing of a run is kept: the session is left reset, at a zero state."""
-        if self.pass_model is None:
-            raise ValueError(f"a traced prompt is fed in prompt passes; this session's prompt goes through route {self.prefill_route}")
-        if self.on_demand is not None:  # the reference of a run's checks: its calls carry the copies it makes, which no pass of a run does
-            raise ValueError(
-                "a session that makes bf16 copies of its weights per call (on_demand) is the reference of a run's checks; its prompt is not traced"
-            )
-        if len(prompts) != self.sequences or len({int(p.numel()) for p in prompts}) != 1 or not int(prompts[0].numel()):
-            raise ValueError(f"a traced prompt is one prompt per sequence of this session ({self.sequences}), all of one non-zero length")
-        self.reset(fresh=True)
-        ids = torch.stack([p.to(torch.int32) for p in prompts]).to(self.device)
-        parts = prompt_chunks(0, int(ids.shape[1]), self.pass_chunk, self.pass_model.page)
-        sites = [
-            census.expected(self.pass_plan(size), self.pass_model, self.sequences * size) if size > 1 else census.expected(self.plan, self.model)
-            for _, size in parts
-        ]
-        launches: list = []
-
-        def part(i: int) -> None:
-            position, size = parts[i]
-            self._feed_parts(ids[:, position : position + size], [parts[i]], python=True).tolist()
-
-        try:
-            _, missing = trace_steps(part, len(parts), self.device, records=launches)
-        finally:
-            self.reset(fresh=True)
-        self.traced_prompt = (parts, sites, launches, missing)
 
     def trace_request(self, step, steps: int) -> None:
         """The traced steps of a request that is running (the performance mode's traced request): ``step(i)`` for ``i`` in

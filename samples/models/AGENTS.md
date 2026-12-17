@@ -105,6 +105,11 @@ does not hold is printed as not known and ignored, so a new name for one of them
    - Every band asks for finite values and is judged element by element (`(distance <= limit).all()`; a running `max`
      passes NaN). A share over a run is also held per unit of failure of the kernel (fused step: one value head of one
      sequence), padding (the null slot) excluded from the denominator.
+   - The named exception to both points above is a public operation of cuDNN Frontend whose own tests hold it to an
+     averaged ratio (the rms of the difference over the rms of the reference, over a call): its row is held to that
+     ratio per call under the tests' own number (`gdn_prompt_op`, `tie_out.GDN_OP_BAND`). Its line holds byte for
+     byte everything the ratio says nothing about, prints the largest ratio of one unit of failure beside it, not
+     gated, and the family README says beside the row that the ratio is an average.
    - Declare a band before the run, never from the run's own measurement; the family declares its logits band
      (`logits_band_units` in `configs.py`). Where no band passes two correct stacks and fails a wrong one, declare `None`:
      the line prints `REPORTED`, gated on finite values only. A line that cannot fail on a finite value never prints `PASS`.
@@ -183,7 +188,10 @@ does not hold is printed as not known and ignored, so a new name for one of them
     - Every adapter declares its census entries (`kernels`, `model_samples/census.py`): the kernels one call launches, as
       `exact` (name, order, count, launch shape where the entry states one) or as families of a `fallback` row or the
       `host` path. A new adapter comes with its entries; an operator whose kernel no pattern of `census.FAMILIES` names
-      adds the pattern in the same change (an unnamed kernel fails the check by name).
+      adds the pattern in the same change (an unnamed kernel fails the check by name). An operation whose engine plans
+      its own launches for the shape of a call is declared `engine`: its call is held to at least one kernel of the
+      engine's family and to no kernel of another block, and what it launched is printed with its counts, never gated
+      -- a count or a name pinned per shape would fail the next default of that operation.
     - A provider row names its entry's form (`form`); the adapter passes exactly those fields; `--check-kernels` compares
       them with the entry's answer on the objects. An entry row that states its launch must name at least one field.
     - The call log is an observation: after each call the adapter reports which instance it called and what that instance
@@ -201,7 +209,7 @@ does not hold is printed as not known and ignored, so a new name for one of them
     block, each block inside its band against the reference, the launches of a step against the plan and, in the
     performance mode, its rate. No line of a run, no test and no text of this area compares a sample with another stack
     or states what is held of one. Detector: `git grep -niE 'target[ _](kernel|census|stack)|kernel[ ]identity|claim[e]d|byte-equal[ ]results|declared[ ]stand-in|census[ ]records|served[ ]rate|serving[ ](engine|benchmark)' -- samples/models
-    'test/python/misc/test_model_samples_*.py' test/python/linear_attention/frost/test_model_sample_qwen_dense.py` finds
+    'test/python/misc/test_model_samples_*.py' 'test/python/linear_attention/frost/test_model_sample_*.py'` finds
     nothing (a blank of the pattern is in brackets, so the pattern is no line it finds).
     - What is gated is the sample's own: every block against the reference, the plan, the launches of the traced steps
       against the plan, an entry's kernel by name, order, count and the launch shape the entry itself states, the form a
@@ -335,14 +343,25 @@ does not hold is printed as not known and ignored, so a new name for one of them
       resolved with the session's, printed under the step's table and counted in the memory sentence. A block of a
       pass that no kernel serves is a reference chain and its row says `fallback: reference chain`: a kernel row
       comes with its band, its twin and its line in the checks, never as a silent replacement.
-    - A kernel row of a pass claims what its calls have been held at -- the stacks, the class, the sequence counts
-      and the tokens per sequence -- and the reference chain stays behind it as the block's last row; a shape or a
-      class it has not run on stays on the chain. Judge its call against its twin on the operands and the state of
-      the same call (`tie_out.PassTap`, the line `block of a pass`), the ids behind the prompt against the decode
-      steps' (`next token`), and its launches against the plan of the pass (`tie_out.pass_kernel_check`). Hold what
-      no band holds -- the operands the adapter hands the entry, layer by layer -- byte for byte on an entry that
-      records its calls. Detector: `test/python/misc/test_model_samples_prompt_block.py`; the GPU cells skip, by a
-      gate read from the table, where no row of the block serves the device.
+    - A kernel row of a pass stands above the block's chain, which stays the block's last row. Claim what its calls
+      have been held at -- the stacks, the GPU classes, the head counts, the sequence counts and the tokens per
+      sequence -- no more: a shape or a class it has not run on stays on the chain. Call a public entry of cuDNN
+      Frontend in its default form and import no engine, planner or kernel module; a row names a field of the entry
+      only for another form (`PLAN` -> the operation's `plan_name`). An override that names a block only a pass has
+      selects its row in the passes.
+    - Check a pass with a kernel row twice (`tie_out.PassTap`): held, the chain's result going on behind every call
+      of the row, for the byte lines and the row's band; and as the run feeds it (`hand-over`). Trace one pass call
+      by call (`pass_kernel_check`): a row lists every family its adapter launches, and the exact kernels of a call
+      stand in the row's order with nothing between them. The band is the one the entry's own tests hold it to, by
+      name (rule 8), never a distance this sample measured; what the block makes of the entry's result is held byte
+      for byte.
+    - A row whose band is one of `tie_out.EXACT_IDS_BANDS` (the gated attention block) also holds the ids of the
+      pass as the run feeds it to the other side's, byte for byte (`next token`), and its held feed holds, on the
+      line `attention cache`, the cache rows a judged call wrote as the pass went on with them and every row behind
+      the prompt as the zeros of the reset state. Hold what no band holds -- the operands the adapter hands the
+      entry, layer by layer -- byte for byte on an entry that records its calls. Detector:
+      `test/python/misc/test_model_samples_prompt_block.py`; the GPU cells skip, by a gate read from the table,
+      where no row of the block serves the device.
     - The parts of a prompt are a rule (`loop.prompt_chunks`): whole pages of the attention cache, at most 8,192 rows
       a pass (`configs.PASS_ROWS`, the one number; fewer for a session built with `pass_rows`), a part of one token a
       decode step. What the rule does not serve is refused by name where the session is built, never fed by another
@@ -366,10 +385,13 @@ does not hold is printed as not known and ignored, so a new name for one of them
       the rows of a pass, or adds a buffer or an index sized by them, keeps both forms at level L0: on the host the
       one direct cell of the largest pass against its decode steps -- the only cell that sees an error both sizes
       share above 1,024 rows -- and the comparison of two sizes at four sequences; on a GPU the comparison of two
-      sizes at one sequence. A block of a pass on a kernel turns the byte lines of both forms to `REPORTED` until
-      its band is on its own line and the ids behind the prompt are gated on a line apart from their logits --
-      never a wider tolerance. The rows of the gated attention block do so in both forms: `next token`, and
-      `block of a pass` for the passes of either size.
+      sizes at one sequence. A block of a pass on a kernel row with a band of its own is fed under the hook in both
+      forms (`tie_out.PassTap`, the chain's result going on): the row is judged in its band on a line of its own
+      at every call, the byte lines stay gated, and the pass as the run makes it is held on the line `hand-over`
+      -- the row behind the prompt by the rule of a run's token line, the cache rows behind the prompt byte for
+      byte -- and, with a row of the gated attention block, by its ids on the line `next token`, gated apart from
+      their logits. A block of a pass on a kernel whose row claims the chain's bytes turns the byte lines of the
+      comparison of two sizes to `REPORTED` -- never a wider tolerance.
     - The route of a run is its flag's (`--prompt-route`, default `decode-step`): a run never picks one by the
       length of its prompt or by what is installed, and the default changes only with a timed comparison of
       record. What a run says of a prefill kernel -- before the load, on the first-token line of the performance
@@ -389,8 +411,12 @@ does not hold is printed as not known and ignored, so a new name for one of them
       route. `test/python/misc/test_model_samples_prompt_rows.py` holds the largest pass -- against its decode
       steps, against eight passes of 1,024 rows, a defect above a size per line, and every refusal beyond 8,192
       rows --, and its GPU test (`test_model_sample_qwen_dense_prompt_rows.py`) the same pass on the device.
-      `test/python/misc/test_model_samples_prompt_block.py` holds the kernel row of the attention layer:
-      its rows, its twin, one planted defect per gated item of its band and per rule of the kernel check; the
+      The kernel rows: `test/python/misc/test_model_samples_prompt_op.py` runs
+      the adapter over a stand-in for the operation -- the reference recurrence on the operands it is handed, so the
+      pass must leave the chain's bytes -- with one defect per gated thing of the band and per sentence of the
+      kernel check; `test/python/linear_attention/frost/test_model_sample_prompt_op.py` runs the operation itself.
+      `test/python/misc/test_model_samples_prompt_block.py` holds the kernel row of the attention layer: its rows,
+      its twin, one planted defect per gated item of its band and per rule of the kernel check; the
       attention-block cells of the GPU test hold the block itself, on the device.
 
 ## Checks, tests and kernels: lessons
@@ -971,6 +997,30 @@ A prompt pass feeds a chunk of every sequence at once and is held to the decode 
   a cost bound gets a flag that lifts it (`--pass-check-tokens`), so that a run of record can be held whole.
 - "This sample has no prefill kernel" was a constant in three files. A sentence about what the code does not have is
   formed from the plan, so that the first kernel row of a pass changes it without an edit.
+
+## What the operation's row of a prompt pass taught
+
+The recurrence of a linear-attention layer of a pass runs on cuDNN Frontend's public operation (rule 22).
+
+- Look a public operation up where its page says it lives: `cudnn.<subpackage>` is no attribute of `cudnn` until the
+  subpackage is imported. Name the classes of its typed declines -- the graph's own "not supported" is none of
+  `NotImplementedError` -- and raise each of them in a host test.
+- Test a row that calls an operation on the host over a stand-in that computes the reference's arithmetic on the
+  operands the adapter hands over: the pass must then leave the chain's bytes, and a list of defects, one each,
+  shows that every gated thing can fail. The operation's own arithmetic is the GPU cells' part.
+- A band on what a kernel returns does not hold what its block returns. Where the block runs a chain behind the
+  kernel, hold the block's output byte for byte to that chain on the kernel's own result, and plant a defect behind
+  the kernel as well as in it.
+- An averaged ratio hides one unit of failure: print the largest ratio of one unit beside it, with its place, and say
+  that it gates nothing.
+- One pass cannot be both the run's pass and a pass that keeps its byte gates: feed it held, and as the run feeds it.
+- A pass has no host read, so the kernel check ends every block call with a read of its own, of a size no block
+  reads. Trace a pass at one sequence and at several before a count of its records is believed: what a pass
+  launches behind its last block call is part of the trace.
+- Hand a table function the tokens it is asked about: "the row of a decode step" by a token count of one hides a row
+  that serves two tokens or more.
+- What a passing GPU cell must show in a job log goes to the routing record (`frost_routing.measured`), not to its
+  captured output.
 
 ## What recording the verify step taught
 

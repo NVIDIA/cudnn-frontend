@@ -18,7 +18,7 @@ python samples/models/run.py --sequences 4 --layers 4
 python samples/models/run.py --no-capture                              # the same stack, every block launched from Python
 python samples/models/run.py --stack fe-entries                        # a functional-validation stack: no package beyond cuDNN Frontend and PyTorch
 python samples/models/run.py --stack reference                         # every block on the reference: RAN, never PASS
-python samples/models/run.py --prompt-route prompt-pass                 # the prompt in prompt passes (reference chains today), held against decode steps
+python samples/models/run.py --prompt-route prompt-pass                 # the prompt in prompt passes (reference chains and one kernel row today), held against decode steps
 
 # A checkpoint is your own download: the sample fetches nothing. 22 GB of disk; a GPU of compute capability 10.x with
 # about 28 GiB free on 10.0, 10.3 and 10.7 ("A checkpoint from local disk" has the details).
@@ -231,7 +231,9 @@ anything is loaded:
 
 With `--prompt-route prompt-pass` the second line names the parts of every prompt -- per sequence count, where the counts
 of a run feed other parts -- and what serves the blocks of a pass, read from the plan of the pass ("The prompt pass"
-below):
+below). This is the line of a pass on reference chains alone; where a kernel row serves a block of the pass it names,
+block by block, what a kernel serves and what a reference chain (`of a pass a kernel serves ...; a reference chain
+serves ...`):
 
 ```text
 [00] first token: a prompt goes through prompt passes (--prompt-route prompt-pass), a part of two tokens or more as one pass: 58 tokens of the default prompt as 58 tokens; every block of a pass is a reference chain: no prefill kernel. No text is written until then; the first token line of the report has the time
@@ -2416,14 +2418,14 @@ python samples/models/run.py --model /data/Qwen3.8-27B-NVFP4 --prompt-route prom
 ```
 
 The default does not change by itself: a run never picks a route by the length of its prompt or by what is installed.
-The attention layer of a pass is one kernel call where a row of the gated attention block serves it ("The attention
-layer on the gated attention block" below); every other block of a pass is a reference chain today, so the route is
-there to be checked, not to be fast: it states no speed, and a run on it keeps a bf16 copy of every weight a pass
-multiplies on ("What the route costs" below).
+Two blocks of a pass have a kernel row on compute capability 10.0 -- the recurrence of a linear-attention layer on
+cuDNN Frontend's operation and the attention layer on the gated attention block, both below -- and every other block
+of a pass is a reference chain today, so the route is there to be checked, not to be fast: it states no speed, and a
+run on it keeps a bf16 copy of every weight a pass multiplies on ("What the route costs" below).
 
 On a provider stack the two routes need not write the same text. A pass of reference chains leaves behind the prompt
-the bytes of decode steps of the reference stack, and one whose attention layers run on the block what the block
-rounds, inside its band; the decode steps of a provider stack leave what its kernels round, inside their bands.
+the bytes of decode steps of the reference stack, and one with a kernel row what that row's kernels round, inside
+the band of the row; the decode steps of a provider stack leave what its kernels round, inside their bands.
 Measured on a GPU of compute capability 10.0 with the 27B checkpoint, the default prompt and the stack `native`: the
 first 13 generated tokens are the same by both routes and the 14th differs. On the stack `reference` the two routes
 give the same tokens.
@@ -2458,9 +2460,10 @@ tokens (the flag table at the top of this page).
 table of the step with the line `the prompt of this session goes through prompt passes of up to ... tokens per sequence`.
 Its row-wise blocks are the step's blocks at the rows of the pass; a linear-attention layer is one block for its `C`
 steps and an attention layer one block from its 8-bit operand to its branch; the head runs on the last row of every
-sequence alone. The published 64 layers are 421 block calls a pass where a decode step is 485. The last row of every
-block of a pass is a reference chain, in every stack, and its row says so; **one block has a kernel row in front of
-it: the attention layer, on compute capability 10.0** (below). The table of a pass no kernel row serves:
+sequence alone. The published 64 layers are 421 block calls a pass where a decode step is 485. **Every block of a pass
+has a reference chain in every stack**, and its row says so; two blocks have a kernel row above it on compute
+capability 10.0 (below). This is the table of a pass on the stack `reference`, and of every stack on a GPU class
+without a kernel row of a pass:
 
 | block | calls per pass (64 layers) | provider key | entry [form] |
 |---|---|---|---|
@@ -2479,18 +2482,94 @@ it: the attention layer, on compute capability 10.0** (below). The table of a pa
 The two blocks a pass has and a step has not run the step's reference chains token by token at the step's own shapes;
 the row-wise chains give a row the bytes it has in a call of its own. So on the stack `reference` a pass leaves, byte
 for byte, what its tokens leave as decode steps. On a provider stack the decode steps behind a pass run on the stack's
-kernels, as they did, and the pass itself on these chains: the two differ by what the kernels round otherwise. No
-check holds that distance to a band at the state: the comparison below reports its largest value on every line it
-cannot gate.
+kernels, as they did: a pass and those steps differ by what the kernels round otherwise. No check holds that
+distance to a band: the comparison below reports its largest value on every line it cannot gate.
 
-**The attention layer on the gated attention block.** On compute capability 10.0, on the stacks `native` and
+
+**The recurrence of a linear-attention layer on cuDNN Frontend's operation.** Two blocks of a pass have a kernel row
+above their chain; this is the first. On compute capability 10.0, in the stacks `fe-cublas`, `native` and `fe-entries`, at the published
+head counts (16 key heads, 48 value heads of width 128), the table of a pass has this line instead:
+
+| block | calls per pass (64 layers) | provider key | entry [form] |
+|---|---|---|---|
+| linear-attention layer over the tokens of a pass | 48 | `fe.gated_delta_net+torch_ref.gdn_chains` | cudnn.linear_attention.gated_delta_net between torch_ref.gdn_conv, torch_ref.gdn_gates and torch_ref.gdn_norm_quantize |
+
+The recurrence of the layer over the whole pass -- every token of every sequence -- is ONE call of the public operation
+`cudnn.linear_attention.gated_delta_net`:
+
+```
+gated_delta_net(q, k, v, g, beta, cu_seqlens, initial_state=<the layer's pool>, state_indices=<the slots of the sequences>,
+                output_final_state=True, use_qk_l2norm_in_kernel=True, use_beta_sigmoid_in_kernel=True, safe_gate=True,
+                a_log=<A_log>, dt_bias=<dt_bias>)
+```
+
+* **The default form.** The row names no field: no `plan_name` and no `batch_invariant` is passed, so the engine and its
+  plan for the call's shape are the operation's own choice, and a later default of the operation reaches the sample
+  with no change here. The one field a row may name is `PLAN`, which the adapter passes as the operation's
+  `plan_name`: a plan of the operation that its own ranking does not put first is then one value in one row. No
+  declared row names it. A plan the installation does not offer is a `SKIP` in the operation's words where the
+  operation takes the same operands in its default form; any other decline is an `ERROR`. The sample imports no
+  engine, planner or kernel module of the operation.
+* **The state.** The pool is the decode step's: fp32 `[slots, 48, 128, 128]`, slot 0 the null row, sequence `i` at slot
+  `i + 1`. The operation reads it at the slots of the sequences and writes it back there, in place, so the state
+  behind a pass is the state the fused decode step and the verify step read next.
+* **The operands.** Queries and keys `[rows, 16, 128]`, values `[rows, 48, 128]`, the alpha logits as `g` and the beta
+  logits as `beta` `[rows, 48]`, all bf16, the rows sequence by sequence under `cu_seqlens`. Queries and keys are
+  normalised and the gates formed in the kernel; the decay comes from the layer's `A_log` and `dt_bias`.
+* **A part is a call.** A prompt that is one pass is one call a layer; the row's ceiling is the rows of a pass
+  (`PASS_ROWS`), never a number of its own. A longer prompt is fed in the parts of the route, and each part is a call
+  of its own on the pool the part before left: the operation then plans each part's shape, not the whole prompt's.
+
+Around the call the block runs the reference chain's own functions, token by token as the chain does. What serves each
+call of the layer in a pass:
+
+| call of a linear-attention layer | served by | why |
+|---|---|---|
+| recurrence | `cudnn.linear_attention.gated_delta_net`, one call a layer and pass | the public operation takes the rows of a pass and the pool as they are |
+| causal conv + SiLU, with its history | reference chain (`torch_ref.gdn_conv`), token by token | cuDNN Frontend's causal-conv operation takes contiguous, aligned rows and a history buffer of its own, where the layer hands a view of the in-projection's rows and keeps three taps a slot; its rounding points against the chain's are not stated, so it would need a twin and a band |
+| beta / alpha projection | reference chain (`torch_ref.gdn_gates`) | no entry of cuDNN Frontend serves it apart from the fused step |
+| gated RMSNorm + 8-bit quantise | reference chain (`torch_ref.gdn_norm_quantize`) | `cudnn.GatedNormQuantPrefill` serves the step at 1 to 16,384 rows a call; no row of a pass names it yet: a row of it needs a twin and a band of its own |
+| 8-bit in-projection, out-projection (blocks of their own) | reference chain (`torch_ref.linear`) | `cudnn.Fp8ProjectionDecode` serves 1 to 8,192 rows a call; no row of a pass names it yet, and the rows of the sample that do are the decode step's |
+
+So one row of the table stands for an operation between chains, and its key says so: `torch_ref.gdn_chains` in the
+key stands for the three functions of the chain in the table above and is no function of `torch_ref` itself.
+`--provider`-style overrides reach the row: a session built with
+`overrides={"linear_attention.prompt": "torch_ref.gdn_prompt"}` runs its passes on the chain alone; an override that
+names a block only a pass has selects its row in the passes and is no override of the steps. On another GPU class, on
+the stack `reference` and for a checkpoint with other head counts the chain serves, as the table above says. The row
+names the class it has run on, compute capability 10.0: 10.3 and 10.7 are in the operation's own range, and the row
+is widened when it has run there. The adapter reads no stack -- the three provider stacks select the same row and
+make the same call --; the GPU cells of the row run the stack `fe-entries`, which needs no library beside cuDNN
+Frontend, and the launch list of a pass was read there.
+
+**The band of the row** (`gdn_prompt_op`) is the one the operation's own tests hold it to: its bf16 output and its
+final state under an rms ratio of 2e-2 against an fp64 recurrence (`test/python/linear_attention/test_la.py`). Here the
+twin is the reference chain run token by token from the same state, and in every call the line holds: the rows in
+front of the gated norm and the state in the slots of the call's sequences, each under that ratio; every value finite;
+every other slot of the pool, the null slot included, and the conv history byte for byte; and the 8-bit codes the block
+returns byte for byte those the chain's own gated norm and quantisation make of the block's own rows -- that part of
+the block is the chain, so what the block returns is held, not only what the operation returns. The share of bytes
+equal to the chain's own codes is printed, not gated: the two stand on rows that differ inside the band. The operation
+accumulates the state over the tokens of a call in its own order and precision where the chain rounds it to fp32 token
+by token, so no bracket of two values holds the distance; an error in the layout of an operand moves the ratio to
+order one.
+
+**The ratio is an average over a call**, the form of the operation's own tests, and this is the one band of the sample
+that is not judged element by element. One value head of one sequence, or one row among many, can be wrong under it:
+the more rows a call has, the more. The line therefore prints beside it the largest ratio of one (sequence, value head)
+of a call -- for its rows and for its state -- and of one single row, each with its layer and place. They are printed
+and gate nothing: no band is declared for a cell.
+
+**The attention layer on the gated attention block.** The second kernel row of a pass. On compute capability 10.0, on
+the stacks `native` and
 `fe-entries`, a pass of one sequence (2 tokens to the rows a pass admits: `PASS_ROWS`, 8,192 today) or of four (2
 tokens to a quarter of those rows each: 2,048 today) runs every attention layer on `cudnn.GatedAttentionBlockFwd` in its
 EXTEND form with 8-bit projections and bf16 attention (provider key `fe.gated_attention_block_extend`): ONE call per
 attention layer over the whole chunk, from the 8-bit operand of the in-projection to the layer's branch. The table of
 such a pass names the block in the layer's row
 (`attention.prompt ... cuDNN FE  cudnn.GatedAttentionBlockFwd  1 sequence x 2-8,192 tokens, ... pages of 64`) and
-counts it under `cuDNN FE`; the table `kernels, planned` prints the row's form behind the entry
+counts it under `cuDNN FE`, beside the recurrence's row
+(`by provider: cuDNN FE + PyTorch 1 | cuDNN FE 1 | fallbacks 6 (PyTorch chains 6) | PyTorch 2`); the table `kernels, planned` prints the row's form behind the entry
 (`cudnn.GatedAttentionBlockFwd [thd True, cu_seqlens True, kv_source paged, paged_kv_page_size 64, quant bf16_attention]`).
 The rows' upper ends are read from `PASS_ROWS`, not written beside it: whoever changes the
 rows of a pass changes what these rows claim, and runs the block's cells -- which take their longest prompt from the
@@ -2506,7 +2585,10 @@ counts, the stacks `fe-cublas` and `reference`, and every class the block's call
 | gate, 8-bit cast, out-projection | the gate on bf16 rows, the cast at the layer's static scale, the out-projection on its stored codes |
 
 A call is eight launches, in that order -- the multiply, the norm and rotation, the cache write, the attention's setup,
-the attention, the gate, the cast and the multiply again -- with nothing launched between them. The block is called in
+the attention, the gate, the cast and the multiply again -- with nothing launched between them. In front of the first
+the adapter prepares the call with launches of PyTorch's own -- a layer's norm weights and the cos / sin rows of the
+table once each, at several sequences the rows of the state's tables -- and the row declares that family beside its
+eight kernels, so the kernel check of a pass counts them to the call. The block is called in
 the form its row names (`thd True, cu_seqlens True, kv_source paged, paged_kv_page_size 64, quant bf16_attention`: the
 adapter passes exactly these) and declared for the exact shape of a call (`sequences x tokens` rows, no pad row) on
 the session's own pool and page table, once per shape. The full chunk's declaration is made and compiled while the run
@@ -2581,9 +2663,13 @@ first step.
 from Python -- in its own replay and in the reference stack's, whose session is built on the same route -- and holds the
 row of every part with the steps: the first new token is part of `replay` (of a replayed run: the steps behind the prompt
 are launched again from Python behind it, and the `recorded step` line names their positions). The traced pass feeds the
-prompt the same way in front of its window; the kernels of the prompt's passes are not observed, and the run says so
-beside its kernel verdict. Both sides of these checks ran the same passes, so they do **not** hold a pass against decode
-steps -- a pass that is wrong is wrong alike on both -- and a line under `tokens` says so.
+prompt the same way in front of its window; the kernels of the prompt's passes are not in that window, and the run
+says so beside its kernel verdict. Both sides of these checks ran the same passes, so they do **not** hold a pass against
+decode steps -- a pass that is wrong is wrong alike on both -- and a line under `tokens` says so. Where a kernel row
+serves a block of the passes, the passes fed again run under a hook (`tie_out.PassTap`): every call of that block is
+judged in the band of its row against its twin, from the state the pass left, on `blocks` lines of their own (`the
+prompt's passes:`), and with the kernel check one pass is traced on its own behind the steps' check (`kernels, a pass`,
+below).
 
 **The pass check of a run.** A run of the program on the route therefore makes one check more, behind its other checks
 and on every stack -- `--stack reference`, whose plain run checks nothing else, included: `tie_out.pass_checks(session,
@@ -2616,28 +2702,14 @@ prompt passes against decode steps (4 sequences, a prompt of 26 tokens fed as 26
   ...
 ```
 
-Where a row of the gated attention block serves the attention layer of a pass -- compute capability 10.0, the stacks
-`native` and `fe-entries`, one and four sequences -- the run puts that layer on the block: the table of the pass names
-it, with `by provider: cuDNN FE 1 | fallbacks 7 (PyTorch chains 7) | PyTorch 2` under it, and the pass check holds the
-pass on the lines of a pass on a kernel (below: "Where a block of a pass runs on a kernel"). The integer lines, `next
-token` and `block of a pass` gate; the byte lines print `REPORTED` and still fail on the bytes no kernel reaches. The
-seeded run of the program on a GPU of that class, one sequence:
-
-```
-prompt passes against decode steps (1 sequence, a prompt of 26 tokens fed as 26 tokens; 2 layers)
-  parts             the parts are those of the route's rule for 1 call, from host integers    PASS
-  position          the pass's state stands at 26, the decode steps' at 26, behind 26 tokens    PASS
-  recurrent state   the states of 1 linear-attention layer, the null slot included, byte-identical (not gated: a pass runs on a kernel)    REPORTED
-  history           the three history taps of every sequence byte-identical (not gated: a pass runs on a kernel)    REPORTED
-  attention cache   the rows of positions 0 to 25 of 1 attention layer, and every row behind them, differ at layer 1 (largest distance 0.0312; a pass runs on a kernel)    REPORTED
-  last rows         the final-norm row of every sequence differ (largest distance 0.0508; a pass runs on a kernel)    REPORTED
-  first new token   ... differ at the logits behind part 0 (positions 0 to 25) (largest distance 0.227; a pass runs on a kernel)    REPORTED
-  next token        the ids behind the prompt and behind each of its 1 part are those of the decode steps    PASS
-  block of a pass   attention.prompt on cudnn.GatedAttentionBlockFwd, 1 call: branch cosine >= 0.999886, gated output cosine >= 0.999990, key row cosine >= ..., value row cosine >= ...; ...    PASS
-```
-
-The run ends in `[00] PASS`. A pass of that run that hands over no recurrent state ends it in `[00] FAIL` on the line
-`recurrent state`, as on reference chains: the layer in front of the block is held byte for byte.
+Where a kernel row serves a block of the run's passes -- on compute capability 10.0 the recurrence of a
+linear-attention layer in the provider stacks and, in the stacks `native` and `fe-entries` at one sequence and at
+four, the attention layer on the gated attention block -- the table of the pass names it, with `by provider: cuDNN FE
++ PyTorch 1 | cuDNN FE 1 | fallbacks 6 (PyTorch chains 6) | PyTorch 2` under it where both rows serve and `by
+provider: cuDNN FE + PyTorch 1 | fallbacks 7 (PyTorch chains 7) | PyTorch 2` with the recurrence's alone, and the pass
+check prints the lines of "A pass with a kernel row" below: the seven lines of a held pass, then `blocks of a pass`,
+`hand-over` and, with the block, `next token`. A line of them that fails is the run's `FAIL` too: a pass of such a
+run that hands over no recurrent state ends it in `[00] FAIL` on the line `recurrent state`, as on reference chains.
 
 `tie_out.prompt_checks(session, decode, prompts)` is the comparison itself: it holds a session of the route against
 a session that feeds decode steps, on one load, one line per item of the table above:
@@ -2663,12 +2735,11 @@ position, and the rest of the paged cache's last page against the zeros of a res
 is read from the plans the two sessions resolved, never from the names of their stacks (`Session.step_kernels`: the
 blocks of a decode step whose row is not the reference chain itself): no block of the decode step of the session on
 route `decode-step` on a kernel, and the session of the route either the same or with a prompt that goes through
-passes of reference chains alone. A provider stack whose `--provider` overrides put every block on its reference row is
-gated like the stack `reference`. Where every block of a pass is a reference chain -- every shape no kernel row serves --
-a pass of the stack `native` is held to the bytes of decode steps of the stack `reference`; the GPU test does that for
-a pass of 1,024 rows. Where decode steps run on kernels -- those of the session on route
-`decode-step`, or a part of one token of the session of the route -- or a block of a pass does, no band is declared
-for the distance at the state: a byte
+passes alone. A provider stack whose `--provider` overrides put every block on its reference row is gated like the
+stack `reference`. A pass that is held here computes on every stack what a pass of reference chains computes (a kernel
+row is judged beside it, below), so a pass of the stack `native` is held
+to the bytes of decode steps of the stack `reference`; the GPU test does that for a pass of 1,024 rows. Where decode steps run on kernels -- those of the session on route
+`decode-step`, or a part of one token of the session of the route -- no band is declared for the distance: a byte
 line is `REPORTED` there with its largest distance and the reason, never `PASS`, and holds finite values alone -- a
 value that is not finite on either side fails it. The session on route `decode-step` keeps a row of every step of
 the prompt; one whose record is shorter (`record_steps`) is refused by name, and so is one built with draft tokens
@@ -2682,43 +2753,80 @@ tensor and in the decode steps' is equal bytes and fails. The floating-point ten
 floating point (`attention cache`), the final-norm rows (`last rows`) and the logits behind every part (`first new
 token`); ids and stored integers are compared by their bytes alone.
 
-Where a block of a pass runs on a kernel, the comparison gates two lines more. `next token` holds the ids behind the
-prompt and behind each of its parts to the decode steps' -- the tokens the run goes on with. `block of a pass` holds
-every call of that block to its band against its twin, the layer's reference chain on the operands and the state of
-the same call (`tie_out.PassTap`), and prints under it the smallest cosine of one row of a call, with its place, and
-the band:
+**A pass with a kernel row.** Where a kernel row serves a block of a pass -- the recurrence on the operation, the
+attention layer on the gated attention block -- the seven lines above are of a HELD pass: the prompt is fed under
+the hook with the chain's result going on behind every call of a kernel row. The row is still
+called at every layer and judged there, from the chain's own state, and every other call of the pass computes what a
+pass of chains computes -- so the byte lines keep their gate. Three things follow them, four with the block. With
+the recurrence's row alone:
 
 ```
-  next token        the ids behind the prompt and behind each of its 1 part are those of the decode steps    PASS
-  block of a pass   attention.prompt on cudnn.GatedAttentionBlockFwd, 1 call: branch cosine >= 0.999875, gated output cosine >= 0.999989, key row cosine >= ..., value row cosine >= ...; 399,339 gated elements below magnitude 2, 0 of them beyond 0.02, largest distance 0.015625; ...    PASS
-    rows: the smallest cosine of one row against the chain's row: gated output ... at layer 1, sequence 0, position ...; branch ... at layer 1, sequence 0, position ... (printed, not gated)
-    band: against the reference chain of the layer, per call: the branch and the gated attention output of every sequence at a cosine above 0.999; ...
+  blocks of a pass  1 of 1 kernel row of the passes inside their bands against the fp64-accumulated reference chain, every call from the chain's own state (the lines above are of that held pass)    PASS
+    linear_attention.prompt   <calls> calls  rows in front of the gated norm: rms ratio ... at the worst call; state in the slots of the sequences: rms ratio ... at the worst call; every other slot untouched; conv history equal; the codes behind the gated norm the chain's of the block's own rows, byte for byte; ...% of 8-bit bytes equal to the chain's own codes (printed, not gated); the largest ratio of one (sequence, value head): rows ... (layer <layer>, sequence <s>, value head <h>), state ... (layer <layer>, sequence <s>, value head <h>); of one row: ... (layer <layer>, row <row>) (printed, not gated)  [band: gdn_prompt_op]  PASS
+    band gdn_prompt_op: ...
+  hand-over         the same prompt as the run feeds it, the kernel rows' own results going on, against the decode steps: the ids behind <n> of <n> parts equal; ...; recurrent states: rms ratio ... at the worst layer (<layer>), printed and not gated: no band is declared for it (the state a kernel row leaves is judged in the band of its block, above); attention caches: every row behind the prompt byte-identical to the decode steps'    PASS
+  kernels, a pass   of a prompt pass: <calls> block calls with <launches> launches, each call's held to the row of its block by name; <n> of <n> calls of an operation with an engine of its own launched its kernels (<sequences> x <tokens> tokens)    PASS
+    linear_attention.prompt (layers ...): cudnn.linear_attention.gated_delta_net launched <count> kernels of cuDNN Frontend a call (printed, not gated)
 ```
 
-The `attention cache` line is `REPORTED` there like the other byte lines, and still fails on the bytes of the pass's own
-cache that no rounding moves: a row behind the prompt that is not the zeros of the reset state -- up to the last row of
-the last page --, and a row of a call's positions that is not, byte for byte, what the block left there, at the end of
-the prompt: also a byte the block left as it found it. For that the comparison keeps one copy of the rows of every
-judged call -- the prompt's rows once per attention layer, 4,096 bytes a position at the published widths, 32 MiB a
-layer at 8,192 tokens -- and no copy of the cache. A row that a part of one token wrote is held by neither.
+With both kernel rows the first line counts `2 of 2 kernel rows`, the attention layer's line stands under the
+recurrence's with the smallest cosine of one row of a call under it, each band prints its text once, and the ids of
+the feed of `hand-over` have a line of their own:
 
-The `recurrent state` and `history` lines are `REPORTED` there too, and still fail on what the linear-attention layers
-in front of the first such block hand over. No kernel reached those layers, so their states and their history taps are
-the decode steps', byte for byte, where no decode step of the comparison ran on a kernel: a pass that hands over no
-state fails `recurrent state` at the first layer, on a kernel row as on chains. Behind that block the two lines hold
-shapes and finite values alone -- no band is declared for the distance a kernel's rounding leaves in the layers behind
-it. In the published order three linear-attention layers stand in front of the first attention layer and 45 behind it.
+```
+    attention.prompt          <calls> calls  branch cosine >= ..., gated output cosine >= ..., key row cosine >= ..., value row cosine >= ...; <n> gated elements below magnitude 2, <n> of them beyond 0.02, largest distance ...; ...  [band: attention_block_extend]  PASS
+      rows: the smallest cosine of one row against the chain's row: gated output ... at layer <layer>, sequence <s>, position <p>; branch ... at layer <layer>, sequence <s>, position <p> (printed, not gated)
+    band attention_block_extend: ...
+  next token        the ids behind the prompt and behind each of its <n> parts are those of the decode steps    PASS
+  kernels, a pass   of a prompt pass: <calls> block calls with <launches> launches, each call's held to the row of its block by name; the exact kernels of <n> calls of several held in the order of their row, with nothing between them; <n> of <n> calls of an operation with an engine of its own launched its kernels (<sequences> x <tokens> tokens)    PASS
+```
 
-`tie_out.pass_kernel_check(session, prompts)` is the kernel check of a pass: it feeds the prompt once more with the
-profiler on, launched from Python, and holds the kernels of every part to the plan of that part in wiring order -- of
-a pass the plan of its chunk size, of a part of one token the step's. The exact launches of a kernel row are held by
-name, count and place, the eight of the block per attention layer with nothing between them; every other kernel must be
-of a family a row at its place declares. One line per part, `NOT OBSERVED` where the profiler recorded no kernel.
-It holds a pass of one sequence. At several sequences the chain of the linear-attention layer reads its history and its
-state by slot, token by token, with gather kernels of the family the embedding's exact row names; the comparison
-counts each as a launch of the embedding and fails the part by that sentence. The GPU cells of four sequences
-therefore hold the block's own launches alone -- eight a call, in order, no kernel between them -- and the whole
-attribution of such a pass is uncovered.
+* `blocks of a pass`: the band of every kernel row, as above, with the block's line and the band's text as a run prints
+  them; under the line of an attention layer on the gated attention block, the smallest cosine of one row of a call
+  against the chain's row, with its place -- printed, never gated.
+* `hand-over`: the same prompt once more, fed as the run feeds it -- the operation's own result going on, layer after
+  layer -- against the decode steps: the row of every part by the rule of a run's `tokens` line (the logits inside the
+  family's band, the ids equal wherever the reference's margin decides them; reported where the family declares no
+  band), with the count of parts whose ids are equal. It is another feed of the prompt and no finer band: what it
+  adds to the block's line is the pass as the run makes it, with what the layers add up to. The distance of the
+  recurrent states behind the prompt -- the operation's against the decode steps' -- is printed and never gated: no
+  band is declared for it, and the state the row leaves in a call is judged in the band of its block. The rows
+  behind the prompt of every attention cache are gated byte for byte against the decode steps': this feed leaves
+  them untouched too, whatever serves its blocks, and a write there fails the line by the layer's name.
+* `next token`, where the attention layer of the pass is on the gated attention block: of the same feed as
+  `hand-over`, the ids `prefill` returned, the ids the state keeps and the ids of the last token of every part and
+  behind it are those of the decode steps, byte for byte -- whatever the decode steps run on, and whether or not the
+  family declares a band for its logits. It is one more gated line: eight where seven gate.
+* `kernels, a pass` (`tie_out.pass_kernel_check`; `prompt_checks(..., kernels=True)`, and a run's own checks where they
+  check kernels): one pass, the first part of the prompt, is fed once more under the profiler with a host read of
+  the check's own behind every block call, so that its launch records can be cut into the calls of the wiring. Every
+  kernel must be one a pattern names and one of its call's block; every call of the operation must launch at least
+  one kernel of the operation's engine (`cudnn_kernel_cutlass_frost_gdn_...`, the id `gdn_forward`), and a kernel of
+  that engine in any other call fails by the call's name. The exact kernels of a call -- the eight of the gated
+  attention block -- are held by name, by count and in the order of the row, and nothing may stand between the
+  first of them and the last: no other kernel and no copy; what the adapter launches in front of them is of the
+  family its row declares. Which kernels the engine launches for a call, and how
+  many, is its plan for the call's shape: they are printed with their counts and never gated, so a later default of
+  the operation does not fail the check. What the pass itself launches behind its last block call -- the copy of
+  the last row of every sequence into the state, a kernel of PyTorch's at several sequences -- is held to PyTorch's
+  families and counted on the first line. Where the records cannot be had or cut, nothing was observed, and the
+  line says why; a run of the program whose other checks hold then ends in
+  `[00] RAN <stack> stack (kernels not observed: <reason>)`, never in `PASS`, also where its traced steps hold.
+  The traced pass has 32,768 rows x layers at most (`tie_out.TRACED_PASS_ROW_LAYERS`): the chains of
+  a pass launch token by token and the profiler keeps a record of every launch. Of a longer part the first tokens
+  are traced, as a pass of their own from position 0, and the line names both counts (`1 x 512 tokens, the first of
+  the 8,192 of the part: ...` at the published 64 layers); the wiring the check holds is the same at every size.
+
+Where the held feed judged an attention layer in one call, the `attention cache` line also holds two kinds of byte of
+the held pass's own cache, on every stack and where the line is `REPORTED` too (decode steps on kernels): a row
+behind the prompt that is not the zeros of the reset state -- up to the last row of the last page --, and a row of
+a judged call's positions that is not, byte for byte, what the pass went on with there, at the end of the prompt.
+For that the comparison keeps one copy of the rows of every judged call -- the prompt's rows once per attention
+layer, 4,096 bytes a position at the published widths, 32 MiB a layer at 8,192 tokens -- and no copy of the cache. A
+row that a part of one token wrote is held by neither.
+
+One sequence alone against the same sequence among several is not run for a pass: no kernel row of a pass names a GPU
+class on which it is batch-invariant.
 
 **A pass of more than 1,024 rows.** The decode steps of its tokens are what a pass is held to up to 1,024 rows: the
 cells of `prompt_checks` feed passes of that size at most (`pass_rows=1024`). At 8,192 rows of the published layers the
@@ -2745,23 +2853,43 @@ steps directly where they are affordable -- in the host tests at a tiny geometry
 layers of the published widths (level L1) -- and not at the published 64 layers. `attention cache` holds every row
 behind the prompt here too, between a paged and a plain cache as in the comparison above. The byte lines are gated
 where both sides ran reference chains alone, read from the plans of the two sessions and never from the names of
-their stacks: with a block of a pass on a kernel (the rows of their pass plans), or a part of one token as a decode
-step on kernels (`Session.step_kernels`), a byte line is `REPORTED` with the reason, never `PASS`. A prompt the rule
-cuts into the same parts for both sessions -- one no longer than a pass of the smaller session -- would hold a pass to
-itself: the comparison refuses it by name, in front of the first call.
+their stacks: with a part of one token as a decode step on kernels (`Session.step_kernels`), or a block of a pass on
+a kernel whose row claims the chain's bytes (the rows of their pass plans), a byte line is `REPORTED` with the
+reason, never `PASS`. A prompt the rule cuts into the same parts for both sessions -- one no longer than a pass of the
+smaller session -- would hold a pass to itself: the comparison refuses it by name, in front of the first call.
 
-Where the attention layer of a pass runs on the gated attention block, the passes of both sizes do, and this form
-gates the lines the block states its bar on, as the comparison with decode steps does. `next token` holds the ids
-`prefill` returned, the ids the state keeps and the ids at every part end both sides share to the smaller passes'.
-`block of a pass` is printed once per side: every call of the block against the layer's reference chain on the
-operands and the state of the same call, by the band of its row -- one call over 128 pages for the pass of 8,192
-tokens, eight calls for the passes of 1,024. The `attention cache` line still fails on the bytes of the larger
-passes' own cache that no rounding moves. Seven lines gate where every block is a reference chain, five here:
+A kernel row with a band of its own -- the recurrence on the operation, the attention layer on the gated attention
+block -- is held in this form as in the first: both
+sides are fed under the hook with the chain's result going on, so the seven lines are of held passes and keep their
+gate, and the row is called, and judged in its band, at every layer of every pass of both sizes. Behind the seven
+lines `blocks of a pass` has a line per side, with the block's line under it and the band's text once, and
+`hand-over` feeds the larger pass once more as the run feeds it, against the smaller passes as they are held: the row
+of every part end both sides share by the rule of a run's `tokens` line (the row behind the prompt is one of them),
+finite recurrent states, and the rows behind the prompt of every attention cache byte for byte; the distance of the
+recurrent states is printed and never gated.
 
 ```
+  blocks of a pass  1 of 1 kernel row of the passes of up to 8,192 tokens per sequence inside their bands against the fp64-accumulated reference chain, every call from the chain's own state (the lines above are of those held passes)    PASS
+    linear_attention.prompt   <calls> calls  ...  [band: gdn_prompt_op]  PASS
+  blocks of a pass  1 of 1 kernel row of the passes of up to 1,024 tokens per sequence inside their bands against the fp64-accumulated reference chain, every call from the chain's own state (the lines above are of those held passes)    PASS
+    linear_attention.prompt   <calls> calls  ...  [band: gdn_prompt_op]  PASS
+    band gdn_prompt_op: ...
+  hand-over         the same prompt as the run feeds it, the kernel rows' own results going on, against the smaller passes as they are held above: the ids behind 1 of 1 part ends both sides share equal; ...; attention caches: every row behind the prompt byte-identical to the smaller passes'    PASS
+```
+
+Where the attention layer of a pass runs on the gated attention block, the passes of both sizes do: the block's line
+stands under each side's `blocks of a pass`, which then counts two kernel rows -- every call of the block against the
+layer's reference chain on the operands and the state of the same call, by the band of its row: one call over 128
+pages for the pass of 8,192 tokens, eight calls for the passes of 1,024 -- and behind `hand-over` the line `next
+token` holds, of the larger pass as the run makes it, the ids `prefill` returned, the ids the state keeps and the ids
+at every part end both sides share to the smaller passes'. The `attention cache` line also holds the bytes of the
+larger passes' own cache that no rounding moves, as in the first form. Seven lines gate where no row of the block
+serves, eight here:
+
+```
+    attention.prompt             1 calls  branch cosine >= ...  [band: attention_block_extend]  PASS
+    attention.prompt             8 calls  branch cosine >= ...  [band: attention_block_extend]  PASS
   next token        the ids behind the prompt and behind every part end both sides share, 1 of 1, are those of the smaller passes    PASS
-  block of a pass   attention.prompt on cudnn.GatedAttentionBlockFwd, 1 call of the larger passes: branch cosine >= ...    PASS
-  block of a pass   attention.prompt on cudnn.GatedAttentionBlockFwd, 8 calls of the smaller passes: branch cosine >= ...    PASS
 ```
 
 **What is refused**, each by a `ValueError` that names it, in front of the first block call: more sequences than the
@@ -2784,13 +2912,14 @@ fallback row -- a reference chain, a library call over a copy -- the run is of c
 pass on fallback rows`) and its line ends in `not a time to first token of record`: one kernel row beside chains
 does not make that time a figure of record.
 
-**What is not here.** A kernel under any block of a pass but its attention layer, and under that layer on any class
-but compute capability 10.0, on any sequence count but one and four, or on the stack `fe-cublas`: each is a reference
-chain, and a class the block has not run on is uncovered, not passing. So a time to first token of record. The kernel
-check of a pass inside a run: a run holds the block of a pass on a line of its pass check, and the launches of a pass
-are held by a call of its own (`tie_out.pass_kernel_check`). The working memory of the block in the memory sentence,
-and a load that drops the bf16 copies of the two projections the block multiplies on. A pass in a recorded sequence.
-The route with draft tokens. A default that follows the prompt's length.
+**What is not here.** A kernel under any block of a pass but the recurrence of a linear-attention layer and the
+attention layer, and so a time to first token of record; those rows on another GPU class than compute capability 10.0
+-- for the recurrence 10.3 and 10.7 wait for a run of the row there, and a class the block has not run on is
+uncovered, not passing --; the attention layer's on any sequence count but one and four, or on the stack `fe-cublas`:
+each is a reference chain. A prompt longer than one pass in one call of the operation. Any time of the operation or
+of the block in a pass: the rows were run for what they compute. The working memory of the block in the memory
+sentence, and a load that drops the bf16 copies of the two projections the block multiplies on. A pass in a recorded
+sequence. The route with draft tokens. A default that follows the prompt's length.
 
 ## Who serves each block (stack `fe-cublas`)
 

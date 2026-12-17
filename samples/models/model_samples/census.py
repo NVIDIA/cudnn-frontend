@@ -102,7 +102,7 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 from typing import Dict, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
-RELATIONS = ("exact", "fallback", "host")
+RELATIONS = ("exact", "fallback", "host", "engine")
 #: where the expected launch shape of an exact kernel comes from: the entry's own launch facts, or nowhere (the name alone)
 SHAPE_SOURCES = ("", "entry")
 PASS, FAIL, NOT_OBSERVED = "PASS", "FAIL", "NOT OBSERVED"
@@ -114,7 +114,10 @@ class Kernel:
 
     id: str  # a canonical kernel id ("gdn_decode_fused") or, for a fallback or host entry, the id of a family ("pytorch")
     origin: str  # who compiled it, in the words of the provider column: "cuDNN FE" | "cuBLAS" | "PyTorch"
-    relation: str = "fallback"  # one of RELATIONS
+    #: one of RELATIONS.  ``engine``: the kernels of an operation whose engine plans its own launches for the shape of a call
+    #: (the id names their family): which of them a call launches, and how many, is the operation's answer and never a
+    #: fact of the row -- a call is held to at least one launch of the family, and their names and count are printed
+    relation: str = "fallback"
     launches: Optional[int] = None  # per call of the block; None where the number is not a fact of the row (a chain of operators)
     shape: str = ""  # one of SHAPE_SOURCES
     #: an exact kernel of a library whose id stands for the kernels a call can launch, of which the library launches the one
@@ -222,6 +225,9 @@ class Site:
 FAMILIES: Tuple[Tuple[str, "re.Pattern"], ...] = (
     ("gdn_decode_fused", re.compile(r"^cudnn_kernel_cutlass_frost_gdn_decode_fused_")),
     ("gdn_verify_fused", re.compile(r"^cudnn_kernel_cutlass_frost_gdn_verify_fused_")),
+    # the kernels of cuDNN Frontend's gated delta-rule forward over a whole call (the public operation's engine): every other
+    # kernel of that family.  Which of them a call launches is the engine's plan for the call's shape
+    ("gdn_forward", re.compile(r"^cudnn_kernel_cutlass_frost_gdn_")),
     ("gate_quant", re.compile(r"^cudnn_kernel_cutlass_frost_attention_gate_quant_")),
     ("gate_row_quant", re.compile(r"^cudnn_kernel_cutlass_frost_attention_gate_row_quant_")),
     ("add_norm_quant", re.compile(r"^cudnn_kernel_cutlass_frost_add_rms_norm_quant_")),
@@ -278,11 +284,17 @@ FAMILIES: Tuple[Tuple[str, "re.Pattern"], ...] = (
 #: which is another kernel of PyTorch); where it has none, the kernel counts as its family's
 FAMILY_OF = {"embedding_gather": "pytorch", "cublaslt_fp8_gemm": "cublas"}
 FAMILY_IDS = ("cublas", "pytorch")
+#: the ids a call of an operation with an engine of its own may launch beside PyTorch's: the family of that engine's
+#: kernels and the kernels of cuDNN Frontend that no entry names (what the engine launches around them)
+ENGINE_IDS = ("gdn_forward", "cudnn_fe")
 COPY = "copy"
 #: a copy is a record of the profiler's copy or fill categories -- or, for the copy node of a replayed launch graph that was
 #: captured before the process's first profiler pass, a kernel record of this name
 COPY_NODE = re.compile(r"^memcpy\d+_post$")
 HOST_READ = "Memcpy DtoH"
+#: the bytes of the host read that ends a block call of a traced prompt pass (:func:`split_calls`): a size no read of a
+#: block's own has -- an index, a length or a value is a multiple of four bytes, a flag one byte
+CALL_MARK_BYTES = 7
 
 
 def copy_name(name: str) -> bool:
@@ -391,6 +403,168 @@ def split_steps(records: Sequence[Launch]) -> Tuple[List[List[Launch]], List[Lau
             steps.append(current)
             current = []
     return steps, current
+
+
+def split_calls(records: Sequence[Launch], mark: int = CALL_MARK_BYTES) -> Tuple[List[List[Launch]], List[Launch], bool]:
+    """``(calls, rest, sized)`` of the records of a traced prompt pass, whose every block call is ended by a host read of
+    ``mark`` bytes (the check's own, behind the block): the records of each call in order, the read excluded; the
+    records behind the last such read -- what the pass itself launches behind its last block call --; and whether
+    the host reads of the trace carry their size.  Where they do, a host read of another size is a record of the
+    call it stands in -- a block that reads the device shows there -- and where none does, every host read ends a
+    call.  What the pass launches between two block calls stands in front of the later call's records."""
+    reads = [record for record in records if record.name.startswith(HOST_READ)]
+    sized = bool(reads) and all(record.bytes is not None for record in reads)
+    calls, current = [], []
+    for record in records:
+        if record.name.startswith(HOST_READ) and (not sized or record.bytes == mark):
+            calls.append(current)
+            current = []
+        else:
+            current.append(record)
+    return calls, current, sized
+
+
+@dataclass
+class TracedPass:
+    """One traced prompt pass against the plan of the pass, call by call: the kernel check of a pass.
+
+    A pass is one launch sequence without a host read, so the traced pass ends every block call with a read of its own
+    (:func:`split_calls`) and each call's records are held to the census entries of ITS block, by its place in the
+    wiring (``sites``: :func:`expected` on the pass's plan):
+
+    * every kernel is one a pattern names, and belongs to the call: an ``exact`` kernel of the block in its count, a
+      family the block declares, or -- in a call of a block with an ``engine`` entry -- a kernel of cuDNN Frontend that
+      no decode entry names;
+    * the ``exact`` kernels of a call are launched in the order of the block's row, each as often as the row says (a
+      kernel the row names twice is counted over both), and nothing stands between the first of them and the last:
+      no other kernel and no copy.  What a call launches in front of the first and behind the last is of a family
+      its row declares beside them, as in every other call;
+    * a block with an ``engine`` entry launched at least one kernel of that family.  Which kernels and how many is the
+      operation's plan for the call and is printed, never gated;
+    * a kernel of cuDNN Frontend in a call whose block declares none fails by the call's name;
+    * what the pass itself launches behind its last block call (``tail``: the copy of the last row of every sequence
+      into the state's buffer, a kernel of PyTorch's where the rows are not one block of memory) is PyTorch's own:
+      a kernel there that no pattern names, or one of another family, fails.
+
+    The launch shape of no kernel is compared: no row of a pass states one.  Where the records cannot be had, or the
+    host reads do not cut them into the calls of the wiring, nothing was observed and the check says why."""
+
+    sites: List[Site]
+    calls: List[List[Launch]] = field(default_factory=list)
+    missing: str = ""  # why there are no records, or why they are not the calls of the pass
+    tail: List[Launch] = field(default_factory=list)  # the records behind the last ended call: the pass's own
+
+    @classmethod
+    def of(cls, sites: Sequence[Site], records: Sequence[Launch], missing: str = "") -> "TracedPass":
+        sites = list(sites)
+        if not records:
+            return cls(sites, [], missing or "the profiler recorded no kernel activity on this GPU")
+        calls, rest, sized = split_calls(records)
+        if len(calls) != len(sites):
+            how = "" if sized else " (the records carry no copy sizes: every host read was taken as the end of a call)"
+            return cls(sites, [], f"the records show {len(calls)} ended block calls for the {len(sites)} calls of a pass{how}")
+        return cls(sites, calls, tail=list(rest))
+
+    def launched(self, index: int) -> Counter:
+        """Of call ``index``: the names of the cuDNN Frontend kernels it launched, with their counts -- the engine's own and
+        what the engine launches around them: what the lines of :meth:`details` print."""
+        return Counter(record.name for record in self.calls[index] if record.kind != COPY and canonical(record) in ENGINE_IDS)
+
+    def engine_launches(self, index: int) -> int:
+        """Of call ``index``: its launches of the kernels of its block's ``engine`` entries -- what the verdict asks at least
+        one of (:meth:`judge`), so the first line counts a call by them and not by any kernel of cuDNN Frontend."""
+        engine = {kernel.id for kernel in self.sites[index].kernels if kernel.relation == "engine"}
+        return sum(record.kind != COPY and canonical(record) in engine for record in self.calls[index])
+
+    def judge(self) -> Tuple[str, List[str]]:
+        """``(PASS | FAIL | NOT OBSERVED, sentences)``: one sentence per call that does not hold, by its name."""
+        wrong = [f"{site.name}: {site.wrong}" for site in self.sites if site.wrong]
+        if not self.calls:
+            return (FAIL if wrong else NOT_OBSERVED), wrong
+        for index, site in enumerate(self.sites):
+            planned = [kernel.id for kernel in site.kernels if kernel.relation == "exact" for _ in range(kernel.launches)]  # in the row's order
+            exact = Counter(planned)  # a kernel the row names twice: its launches over both
+            engine = {kernel.id for kernel in site.kernels if kernel.relation == "engine"}
+            families = {kernel.id for kernel in site.kernels if kernel.relation in ("fallback", "host")}
+            found: Counter = Counter()
+            ids = [canonical(record) for record in self.calls[index]]
+            for record, kernel_id in zip(self.calls[index], ids):
+                if kernel_id == COPY:
+                    continue
+                found[kernel_id] += 1
+                if not kernel_id:
+                    wrong.append(f"{site.name}: launched a kernel that no pattern names: {_short(record.name)}")
+                elif kernel_id in exact or kernel_id in engine or (engine and kernel_id in ENGINE_IDS):
+                    continue
+                elif kernel_id in families or FAMILY_OF.get(kernel_id) in families:
+                    continue
+                else:
+                    wrong.append(f"{site.name}: launched {kernel_id} ({_short(record.name)}), which the row of its block does not declare")
+            for kernel_id, launches in exact.items():
+                if found[kernel_id] != launches:
+                    wrong.append(f"{site.name}: {found[kernel_id]} launches of {kernel_id} where a call makes {launches}")
+            at = [position for position, kernel_id in enumerate(ids) if kernel_id in exact]
+            if planned and Counter(ids[position] for position in at) == exact:  # the counts hold: the order, and what stands between
+                first = next((n for n, position in enumerate(at) if ids[position] != planned[n]), None)
+                if first is not None:
+                    wrong.append(
+                        f"{site.name}: the exact launches of the call are not in the order of its row: launch {first + 1} of {len(planned)} is "
+                        f"{ids[at[first]]} ({_short(self.calls[index][at[first]].name)}), the row has {planned[first]} there"
+                    )
+                for position in range(at[0] + 1, at[-1]):
+                    if ids[position] not in exact:
+                        record = self.calls[index][position]
+                        what = "a copy" if ids[position] == COPY else f"a launch of {ids[position] or 'a kernel that no pattern names'}"
+                        wrong.append(f"{site.name}: {what} ({_short(record.name)}) between the exact launches of the call: nothing may stand between them")
+            for kernel_id in engine:
+                if not found[kernel_id]:
+                    wrong.append(f"{site.name}: no kernel of {site.entry} was launched ({kernel_id}: none among {sum(found.values())} launches)")
+        for record in self.tail:  # behind the last block call the pass writes its last rows into the state: PyTorch's own, by name
+            if record.kind == COPY or COPY_NODE.match(record.name):
+                continue
+            kernel_id = canonical(record)
+            if not kernel_id:
+                wrong.append(f"behind the last block call: launched a kernel that no pattern names: {_short(record.name)}")
+            elif kernel_id != "pytorch" and FAMILY_OF.get(kernel_id) != "pytorch":
+                wrong.append(f"behind the last block call: launched {kernel_id} ({_short(record.name)}), which is no block's and not PyTorch's")
+        return (FAIL if wrong else PASS), wrong
+
+    def summary(self) -> str:
+        """The first line of the check: what was traced and held."""
+        if not self.calls:
+            return f"of a prompt pass not observed: {self.missing}"
+        engines = [index for index, site in enumerate(self.sites) if any(kernel.relation == "engine" for kernel in site.kernels)]
+        launches = sum(sum(record.kind != COPY for record in call) for call in self.calls)
+        text = f"of a prompt pass: {len(self.calls)} block calls with {launches} launches, each call's held to the row of its block by name"
+        several = sum(sum(kernel.launches for kernel in site.kernels if kernel.relation == "exact") > 1 for site in self.sites)
+        if several:  # a call of several exact kernels: their order, and that nothing stands between them
+            text += f"; the exact kernels of {several} call{'s' if several != 1 else ''} of several held in the order of their row, with nothing between them"
+        if engines:
+            served = sum(bool(self.engine_launches(index)) for index in engines)
+            text += f"; {served} of {len(engines)} calls of an operation with an engine of its own launched its kernels"
+        behind = sum(record.kind != COPY and not COPY_NODE.match(record.name) for record in self.tail)
+        if behind:
+            text += f"; {behind} launch{'es' if behind != 1 else ''} of the pass's own behind its last call, held to PyTorch's families"
+        return text
+
+    def details(self) -> List[str]:
+        """What the operations with an engine of their own launched, per block: printed, never gated.  The calls of a block
+        that launched the same kernels the same number of times share a line."""
+        lines = []
+        by_block: Dict[str, Dict[tuple, List[int]]] = {}
+        for index, site in enumerate(self.sites):
+            if self.calls and any(kernel.relation == "engine" for kernel in site.kernels):
+                by_block.setdefault(site.block, {}).setdefault(tuple(sorted(self.launched(index).items())), []).append(site.layer)
+        for block, forms in by_block.items():
+            entry = next(site.entry for site in self.sites if site.block == block)
+            for names, layers in forms.items():
+                where = f"layer{'s' if len(layers) != 1 else ''} {', '.join(str(layer) for layer in layers[:8])}{', ...' if len(layers) > 8 else ''}"
+                total = sum(count for _, count in names)
+                lines.append(
+                    f"{block} ({where}): {entry.split(' ')[0]} launched {total} kernel{'s' if total != 1 else ''} of cuDNN Frontend a call (printed, not gated)"
+                )
+                lines += [f"  {count} x {_short(name)}" for name, count in names]
+        return lines
 
 
 # ---------------------------------------------------------------------------------------------------------- the plan's side
@@ -1204,6 +1378,8 @@ def table(plan) -> str:
             checked = "name and launch shape, as the entry states them" if any(kernel.shape == "entry" for kernel in kernels) else "name"
         elif any(kernel.relation == "host" for kernel in kernels):
             checked = "host path, not compared"
+        elif any(kernel.relation == "engine" for kernel in kernels):
+            checked = "by name, at least one a call: the operation's own plan, printed"
         elif kernels:
             chains += _total(calls)
             checked = "by family" + (f"; fallback: {row.fallback}" if row.fallback else "")

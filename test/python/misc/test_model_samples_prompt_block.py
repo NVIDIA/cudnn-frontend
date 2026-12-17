@@ -19,20 +19,24 @@ multiply on it as it is kept:
 The row of the block and what holds its call:
 
 * the attention layer of a pass has the block's rows for the stacks, the class, the sequence counts and the tokens the
-  block has run at, and the reference chain behind them; the adapter states its eight launches and its entry;
+  block has run at, and the reference chain behind them; the adapter states its eight launches, the family of what
+  it prepares for a call, and its entry;
 * the block's twin is the layer's reference chain kept stage by stage: its branch and its cache rows are the chain's;
 * a call is held to its band -- one planted defect per gated item, the printed items never gated; the smallest
   cosine of one row of a call is printed with its layer, sequence and position, and names a zeroed row;
-* a checked pass of a session whose block a kernel serves is held to its twin on the operands and the state of the
-  call, and the ids behind the prompt to the decode steps' (a stand-in kernel: the chain with one rounding moved);
-  ids that differ fail the comparison, and the pass goes on with the block's cache, never the twin's; a row the pass
-  writes behind the prompt, or over a row its block wrote, fails the line of the attention cache, which is reported;
-  a key or value row the block made wrongly, wrote and read fails the block's line by its cosine against the chain's;
+* a checked pass of a session whose block a kernel serves (a stand-in kernel: the chain with one rounding moved) is a
+  held pass: the block is judged against its twin on the operands and the state of the call, the twin's results go
+  on, and the byte lines of the comparison stay gated; the same prompt as the run feeds it is handed over, and its
+  ids behind the prompt are held to the decode steps' byte for byte (``next token``): ids that differ fail the
+  comparison; a row the held pass keeps behind the prompt, or a row a judged call wrote that is no longer as the
+  pass went on with it, fails the line of the attention cache -- where that line is reported too; a key or value
+  row the block made wrongly, wrote and read fails the block's line by its cosine against the chain's;
 * what the adapter hands the block, on a block that records its calls: the form of the row, and per call the
   operands, the rows of the state's tables and the scales of the layer it is called for, at two attention layers;
   the declaration a plan makes is the one the first pass calls, in the layout of the session's state;
-* the kernels of a pass are held to its plan, the block's eight per attention layer by name, count and place, on
-  constructed launch records with one planted defect per rule.
+* the kernels of a traced pass are held call by call to the rows of its plan, the block's eight per attention layer
+  by name, count, order and place -- nothing between them -- beside the operation that serves the linear-attention
+  layers, on constructed launch records with one planted defect per rule.
 
 No GPU, no weights on disk, no profiler."""
 
@@ -347,6 +351,23 @@ def _fed(session, prompts, steps=3):
     return SimpleNamespace(ids=chosen, logits=[logits.clone() for logits in session.record.logits[: session.record.count]], standing=session.state.standing())
 
 
+def _named(checks):
+    """The lines of a comparison by their names, in their order: every line that does not stand under another."""
+    return {line[2:20].strip(): line for line in checks.lines[1:] if not line.startswith("    ")}
+
+
+def _block_rows(checks):
+    """The lines of the attention layer's kernel row under the lines **blocks of a pass** of a comparison, in their order."""
+    return [line for line in checks.lines if line.startswith("    attention.prompt ")]
+
+
+def _on_kernels(decode):
+    """``decode`` says that a block of its decode step is on a kernel (``Session.step_kernels``), as a provider stack does:
+    the byte lines of a comparison with it are then reported, never gated."""
+    decode.step_kernels = lambda: ["attention.core"]
+    return decode
+
+
 def test_a_block_of_a_whole_layer_asks_for_the_stored_weights_it_is_handed():
     """A block whose call takes the weights of a whole layer names the stored weights it multiplies on, by call site, each
     with its layout (``Block.stored_operands``).  The load of the run then keeps those weights on their stored format
@@ -433,6 +454,8 @@ def test_two_row_orders_of_one_weight_are_a_wrong_table():
 # ---------------------------------------------------------------------- the block's rows and its adapter, on stated facts
 BLOCK_KEY, CHAIN_KEY, BLOCK_ENTRY = "fe.gated_attention_block_extend", "torch_ref.attention_prompt", "cudnn.GatedAttentionBlockFwd"
 BAND = "attention_block_extend"
+#: how the line of the attention layer's kernel row ends under the line ``blocks of a pass`` of a comparison
+HELD, OUTSIDE = f"  [band: {BAND}]  PASS", f"  [band: {BAND}]  FAIL"
 
 
 def test_the_attention_layer_of_a_pass_has_the_blocks_rows_where_the_block_has_run():
@@ -506,11 +529,15 @@ def test_the_attention_layer_of_a_pass_has_the_blocks_rows_where_the_block_has_r
         "attention_block_gate",
         "attention_block_quantize_fp8",
     ]
-    assert [k.id for k in block.kernels] == [*launched, "attention_block_fp8_matmul"], "in launch order: the multiply's kernel first and last"
-    assert all(k.launches == 1 for k in block.kernels)
-    assert all((k.origin, k.relation, k.shape) == ("cuDNN FE", "exact", "") for k in block.kernels), "held by name: the block states no launch shape"
+    exact = [k for k in block.kernels if k.relation == "exact"]
+    assert [k.id for k in exact] == [*launched, "attention_block_fp8_matmul"], "in launch order: the multiply's kernel first and last"
+    assert all(k.launches == 1 for k in exact)
+    assert all((k.origin, k.relation, k.shape) == ("cuDNN FE", "exact", "") for k in exact), "held by name: the block states no launch shape"
     ids = [family for family, _ in census.FAMILIES]
-    assert all(ids.index(k.id) < ids.index("cudnn_fe") for k in block.kernels), "in front of the pattern of a kernel that no entry names"
+    assert all(ids.index(k.id) < ids.index("cudnn_fe") for k in exact), "in front of the pattern of a kernel that no entry names"
+    # ... and beside the eight what the adapter itself launches for a call, in front of them: PyTorch's own, as a family
+    assert block.kernels[:8] == tuple(exact) and block.kernels[8:] == providers.PYTORCH_CHAIN
+    assert [(k.id, k.origin, k.relation, k.launches) for k in providers.PYTORCH_CHAIN] == [("pytorch", "PyTorch", "fallback", None)]
     assert block.launch_facts(longest[1]) is None and block.serving() == (BLOCK_ENTRY, ())
     block.first_use(4, longest[4])
     assert not fe._BLOCKS, "a plan on stated facts declares nothing"
@@ -734,7 +761,8 @@ def test_the_smallest_cosine_of_one_row_of_a_call_is_printed_with_its_row():
     the cosine of its sequence above the bar and the call inside its band.  The band prints, under the block's line,
     the smallest cosine of ONE row of a call against the chain's row, of the gated output and of the branch, each with
     its layer, sequence and position: the zeroed row is named there, at cosine 0.  The line gates nothing -- no bar is
-    declared for one row -- and a comparison prints it between the block's line and the band."""
+    declared for one row -- and a comparison prints it between the block's line and the band; what such a row costs
+    the first new token is held on the line of the hand-over, by the family's logits band."""
     from model_samples import tie_out
     from model_samples.weights import quantize_fp8
 
@@ -792,12 +820,20 @@ def test_the_smallest_cosine_of_one_row_of_a_call_is_printed_with_its_row():
 
     with _routed_pair(model, 1, 410, last_row_zeroed) as (decode, passes):
         checks = tie_out.prompt_checks(passes, decode, _prompts(1, 400))
-    at = next(index for index, line in enumerate(checks.lines) if line.startswith("  block of a pass   "))
+    at = next(index for index, line in enumerate(checks.lines) if line.startswith("    attention.prompt "))
     block, printed, band = checks.lines[at : at + 3]
-    assert band == f"    band: {tie_out.BANDS[BAND]}" and band == checks.lines[-1]
-    assert printed.startswith("    rows: the smallest cosine of one row against the chain's row: gated output 1.000000 at layer 1, sequence 0, position ")
+    assert band == f"    band {BAND}: {tie_out.BANDS[BAND]}" and checks.lines.count(band) == 1
+    assert printed.startswith("      rows: the smallest cosine of one row against the chain's row: gated output 1.000000 at layer 1, sequence 0, position ")
     assert printed.endswith("; branch 0.000000 at layer 1, sequence 0, position 399 (printed, not gated)"), printed
-    assert block.endswith("    PASS") and checks.ok, "printed, not gated: the cosine of the sequence's 400 rows is above the bar"
+    assert block.endswith(HELD), "printed, not gated: the cosine of the sequence's 400 rows is above the bar"
+    # ... and what that row costs the first new token is held where the run's own feed is: its logits leave the family's band
+    lines = _named(checks)
+    assert not checks.ok and [name for name, line in lines.items() if line.endswith("    FAIL")] == ["hand-over"], checks.text()
+    distance = re.search(
+        r"; largest logit distance \S+ = ([0-9.]+) bf16 units of the largest logit  \[band: 4 units = 0\.125, declared\]; ", lines["hand-over"]
+    )
+    assert distance and float(distance.group(1)) > 4, lines["hand-over"]
+    assert lines["next token"].endswith("    PASS") and lines["first new token"].endswith("byte-identical    PASS"), "the ids hold, and the held pass"
     assert float(re.search(r"branch cosine >= ([0-9.]+), ", block).group(1)) < 0.99999, "and it is not the cosine of an untouched branch"
 
 
@@ -870,63 +906,64 @@ def _routed_pair(model, sequences, capacity, spoil=None, marked=None, wrote=None
 
 
 def test_a_checked_pass_holds_a_block_that_a_kernel_serves_to_its_twin(monkeypatch):
-    """A comparison of the two routes hands every call of a pass to a tap of its own (``Session.pass_tap``).  A block that
-    is the reference chain runs as it is; a block that names a twin runs, then its twin from the same state, and is
-    judged by the band of its row, call by call -- the block's results are what the pass goes on with: the cache its
-    next call finds is the one it left, bit for bit, never the twin's.  The byte lines are then reported, because a
-    pass ran on a kernel, and two kinds of line gate in their place: the ids behind the prompt and behind every part
-    against the decode steps', and one line per such block.  A block outside its band fails the comparison by its
-    own line, ids that are not the decode steps' fail it by theirs; a comparison without such a block has neither
-    line."""
+    """A comparison of the two routes hands every call of a pass to a hook of its own (``Session.pass_tap``).  A block that
+    is the reference chain runs as it is; a block on a kernel row runs, then its twin from the same state, and is
+    judged by the band of its row, call by call -- and the held pass goes on with the TWIN's results, so the seven
+    lines of the comparison keep their gate, byte for byte.  Three kinds of line follow: the kernel rows of the
+    passes inside their bands, with a line per block; the same prompt fed as the run feeds it, the block's own
+    results going on -- the cache its next call finds is then the one it left, bit for bit, never the twin's; and
+    the ids of that feed against the decode steps', exactly.  A block outside its band fails the comparison by its
+    own line, ids that are not the decode steps' fail it by theirs; a comparison without such a block has none of
+    the three."""
     from model_samples import tie_out
     from model_samples.qwen_dense import QwenDense
 
     model = _tiny_model()
     prompts = _prompts(2, 70)
+    byte_lines = ("recurrent state", "history", "attention cache", "last rows", "first new token")
     # a prompt in two calls: parts of 40, 24 and 6 tokens per sequence -> three passes, one call of the block each (one attention layer)
     calls = [[p[:40] for p in prompts], [p[40:] for p in prompts]]
     with _routed_pair(model, 2, 80) as (decode, passes):
         assert passes.pass_tap is None
         checks = tie_out.prompt_checks(passes, decode, calls)
-        assert passes.pass_tap is None, "the tap is the comparison's alone"
-        # the pass went on with the block's own results: the run behind it is the decode steps' run
+        assert passes.pass_tap is None, "the hook is the comparison's alone"
+        # a run goes on with the block's own results: the run behind it is the decode steps' run
         assert _fed(passes, prompts).ids == _fed(decode, prompts).ids
-    lines = {line[2:20].strip(): line for line in checks.lines[1:] if not line.startswith("    ")}
-    assert checks.ok and list(lines) == [
-        "parts",
-        "position",
-        "recurrent state",
-        "history",
-        "attention cache",
-        "last rows",
-        "first new token",
-        "next token",
-        "block of a pass",
-    ]
+    lines = _named(checks)
+    assert checks.ok and list(lines) == ["parts", "position", *byte_lines, "blocks of a pass", "hand-over", "next token"]
     assert checks.lines[0] == "prompt passes against decode steps (2 sequences, a prompt of 70 tokens fed as 40 + 24 + 6 tokens; 3 layers)"
-    for name in ("recurrent state", "history", "attention cache", "last rows", "first new token"):
-        assert lines[name].endswith("byte-identical (not gated: a pass runs on a kernel)    REPORTED"), lines[name]
-    assert lines["next token"] == "  next token        the ids behind the prompt and behind each of its 3 parts are those of the decode steps    PASS"
-    block = lines["block of a pass"]
-    assert block.startswith(
-        "  block of a pass   attention.prompt on torch_ref.attention_prompt, 3 calls: branch cosine >= 1.000000, gated output cosine >= 1.000000, "
-        "key row cosine >= 1.000000, value row cosine >= 1.000000; "
+    for name in byte_lines:  # the held pass went on with the chain's results: gated, byte for byte
+        assert lines[name].endswith("byte-identical    PASS"), lines[name]
+    assert lines["blocks of a pass"] == (
+        "  blocks of a pass  1 of 1 kernel row of the passes inside their bands against the fp64-accumulated reference chain, every call from the "
+        "chain's own state (the lines above are of that held pass)    PASS"
     )
+    assert lines["hand-over"].startswith(
+        "  hand-over         the same prompt as the run feeds it, the kernel rows' own results going on, against the decode steps: the ids behind "
+        "3 of 3 parts equal; "
+    )
+    assert lines["next token"] == "  next token        the ids behind the prompt and behind each of its 3 parts are those of the decode steps    PASS"
+    (block,) = _block_rows(checks)
+    cosines = "branch cosine >= 1.000000, gated output cosine >= 1.000000, key row cosine >= 1.000000, value row cosine >= 1.000000; "
+    assert re.match(r"    attention\.prompt +3 calls  " + re.escape(cosines), block), block
     assert " gated elements below magnitude 2, 0 of them beyond 0.02, largest distance 0.000000; " in block
     same_bytes = "against the chain 0.000% of the key elements (at most 0.00 bf16 units away), 0.000% of the value elements (at most 0.00) and 0.000% of the 8-bit codes another byte"
-    assert same_bytes in block and block.endswith("    PASS")
-    assert checks.lines[-1] == f"    band: {tie_out.BANDS[BAND]}" and checks.judged == 4, "the parts, the position, the ids and the block"
-    rows = r"    rows: the smallest cosine of one row against the chain's row: gated output 1\.000000 at layer 1, sequence [01], position \d+; "
-    assert re.fullmatch(rows + r"branch 1\.000000 at layer 1, sequence [01], position \d+ \(printed, not gated\)", checks.lines[-2]), checks.lines[-2]
+    assert same_bytes in block and block.endswith(HELD)
+    assert checks.lines.count(f"    band {BAND}: {tie_out.BANDS[BAND]}") == 1 and checks.judged == 8, "the seven lines of the held pass and the ids"
+    rows = r"      rows: the smallest cosine of one row against the chain's row: gated output 1\.000000 at layer 1, sequence [01], position \d+; "
+    under = checks.lines[checks.lines.index(block) + 1]
+    assert re.fullmatch(rows + r"branch 1\.000000 at layer 1, sequence [01], position \d+ \(printed, not gated\)", under), under
 
-    # a block outside its band: its line fails, and with it the comparison
+    # a block outside its band: its line fails, and with it the comparison -- the held pass went on with the chain's, its lines hold
     def turned(branch):
         return -branch
 
     with _routed_pair(model, 2, 80, turned) as (decode, passes):
         checks = tie_out.prompt_checks(passes, decode, calls)
-    lines = {line[2:20].strip(): line for line in checks.lines[1:] if not line.startswith("    ")}
-    assert not checks.ok and lines["block of a pass"].endswith("    FAIL") and "branch cosine >= -1.000000" in lines["block of a pass"]
+    lines, (block,) = _named(checks), _block_rows(checks)
+    assert not checks.ok and block.endswith(OUTSIDE) and "branch cosine >= -1.000000" in block
+    assert lines["blocks of a pass"].endswith("    FAIL") and lines["blocks of a pass"].startswith("  blocks of a pass  0 of 1 kernel row of the passes ")
+    assert all(lines[name].endswith("byte-identical    PASS") for name in byte_lines), checks.text()
 
     # ids that are not the decode steps': the line of the ids fails, and with it the comparison -- the block's line holds
     prompt_pass = QwenDense.prompt_pass
@@ -939,41 +976,54 @@ def test_a_checked_pass_holds_a_block_that_a_kernel_serves_to_its_twin(monkeypat
         monkeypatch.setattr(QwenDense, "prompt_pass", other_ids)
         checks = tie_out.prompt_checks(passes, decode, calls)
         monkeypatch.setattr(QwenDense, "prompt_pass", prompt_pass)
-    lines = {line[2:20].strip(): line for line in checks.lines[1:] if not line.startswith("    ")}
+    lines, (block,) = _named(checks), _block_rows(checks)
     differ = "  next token        the ids behind the prompt and behind each of its 3 parts differ at the ids prefill returned    FAIL"
-    assert not checks.ok and lines["next token"] == differ and lines["block of a pass"].endswith("    PASS"), checks.text()
+    assert not checks.ok and lines["next token"] == differ and block.endswith(HELD), checks.text()
+    assert lines["first new token"].endswith(" differ at the ids prefill returned    FAIL"), "the held pass returned them too: its own line fails as well"
 
-    # the pass goes on with the BLOCK's cache: a block whose rows are not the chain's, bit for bit, finds at its next call
-    # the pool it left -- the twin ran from the same state in between, and what the twin wrote is gone
+    # the held pass goes on with the TWIN's cache, the run's feed with the BLOCK's: a block whose rows are not the chain's, bit for
+    # bit, finds at its next call of the held pass the chain's rows -- what it wrote is gone -- and at its next call of the feed the
+    # run makes the pool it left
     marked = []
     with _routed_pair(model, 2, 80, marked=marked) as (decode, passes):
         checks = tie_out.prompt_checks(passes, decode, calls)
-    lines = {line[2:20].strip(): line for line in checks.lines[1:] if not line.startswith("    ")}
-    assert (
-        lines["block of a pass"].endswith("    PASS")
-        and "the pool rows of a call those its attention read; the rest of the pool untouched; " in lines["block of a pass"]
-    )
-    assert " of the value elements (at most 1.00) and " in lines["block of a pass"], "the block's rows are one bf16 place off the chain's"
-    assert ", key row cosine >= 1.000000, value row cosine >= 1.000000; " in lines["block of a pass"], "and inside the cosine of a row: its own bytes pass"
-    assert [position for position, _, _ in marked] == [0, 40, 64], "one checked feed of the prompt: three calls of the block"
+    (block,) = _block_rows(checks)
+    assert block.endswith(HELD) and "the pool rows of a call those its attention read; the rest of the pool untouched; " in block
+    assert " of the value elements (at most 1.00) and " in block, "the block's rows are one bf16 place off the chain's"
+    assert ", key row cosine >= 1.000000, value row cosine >= 1.000000; " in block, "and inside the cosine of a row: its own bytes pass"
+    assert [position for position, _, _ in marked] == [
+        0,
+        40,
+        64,
+        0,
+        40,
+        64,
+    ], "two feeds of the prompt, three calls of the block each: the held pass, then the run's"
     assert all(not _same(found, left) for _, found, left in marked)
-    assert all(_same(found, left) for (_, _, left), (_, found, _) in zip(marked, marked[1:])), "each call finds the pool the call before it left"
+    held, run = marked[:3], marked[3:]
+    for (_, _, left), (_, found, _) in zip(held, held[1:]):  # the one element the stand-in moved is the chain's again: the twin's rows stand
+        assert int((_bits(found) != _bits(left)).sum()) == 1, "the held pass goes on with what the chain wrote"
+    assert all(_same(found, left) for (_, _, left), (_, found, _) in zip(run, run[1:])), "each call of the run's feed finds the pool the call before it left"
+    assert not run[0][1].any(), "the run's feed starts from a fresh state"
 
     # without such a block: the lines of the comparison as they were, every one gated on the reference stack
     decode, passes = _pair(model, 2, 80)
     checks = tie_out.prompt_checks(passes, decode, calls)
-    assert checks.ok and checks.judged == 7 and not any("next token" in line or "block of a pass" in line for line in checks.lines)
+    assert checks.ok and checks.judged == 7 and list(_named(checks)) == ["parts", "position", *byte_lines], checks.text()
     assert all(line.endswith("    PASS") for line in checks.lines[1:])
 
 
 def test_a_checked_pass_on_a_kernel_still_holds_the_bytes_of_its_cache_that_no_rounding_moves(monkeypatch):
-    """Where a pass ran a block on a kernel the byte lines are reported, and the line of the attention cache still fails on
-    the bytes of the pass's own cache that no rounding moves.  A pass that writes a row behind the prompt -- inside the
-    other cache's capacity, at its end, past it, in the last row of the last page -- fails the line by that row, as it
-    does between two runs of reference chains.  A pass that leaves, at a position of the prompt, another row than its
-    block wrote there fails it by that one: behind the last pass, and in a prompt of three passes behind the second, at
-    a row of the first.  The block's own line holds in every case -- each call was inside its band, the row was
-    written behind it -- and the ids are the decode steps'.  Without such a row the line is reported, never ``PASS``."""
+    """The held pass of a comparison goes on with the chain's results, so against decode steps on reference chains the line
+    of the attention cache is gated byte for byte: a pass that writes a row behind the prompt -- inside the other
+    cache's capacity, at its end, past it, in the last row of the last page -- fails it by that row, and one that
+    leaves another row at a position of the prompt fails it there.  Against decode steps on kernels the line is
+    reported -- no band is declared for that distance -- and it still fails on the bytes of the pass's own cache
+    that no rounding moves: a row behind the prompt is the zeros of the reset state, wherever it lies, and a row of
+    a judged call's positions is what the pass went on with there -- behind the last pass, and in a prompt of three
+    passes behind the second, at a row of the first.  The block's own line holds in every case -- each call was
+    inside its band, the row was written behind it -- and the ids are the decode steps'.  Without such a row the
+    line passes on reference decode steps and is reported, never ``PASS``, on kernels."""
     from model_samples import tie_out
     from model_samples.qwen_dense import QwenDense
 
@@ -981,17 +1031,16 @@ def test_a_checked_pass_on_a_kernel_still_holds_the_bytes_of_its_cache_that_no_r
     g = model.geometry
     prompts = _prompts(2, 70)
     prompt_pass = QwenDense.prompt_pass
-    behind_the_prompt = (
-        "  attention cache   the rows of positions 0 to 69 of 1 attention layer, and every row behind them, differ at layer 1 (a row behind the prompt)    FAIL"
-    )
-    of_the_prompt = (
-        "  attention cache   the rows of positions 0 to 69 of 1 attention layer, and every row behind them, differ at layer 1 "
-        "(a row a pass wrote, no longer as its block left it)    FAIL"
-    )
+    cache = "  attention cache   the rows of positions 0 to 69 of 1 attention layer, and every row behind them, "
+    behind_the_prompt = cache + "differ at layer 1 (a row behind the prompt)    FAIL"
+    past_the_other = cache + "differ at layer 1 (a row behind the prompt, past the end of the other cache)    FAIL"
+    of_the_prompt = cache + "differ at layer 1    FAIL"
+    as_it_went_on = cache + "differ at layer 1 (a row a pass wrote, no longer as its call left it)    FAIL"
 
-    def checked(calls, position, behind_pass=None):
+    def checked(calls, position, behind_pass=None, kernels=False):
         """The comparison of ``calls`` with a pass that writes a row at ``position`` behind itself (``behind_pass``: only
-        behind the pass of that number) -> its lines by name, and whether it held."""
+        behind the pass of that number, counted over the two feeds of the comparison; ``kernels``: against decode
+        steps that say they run on kernels) -> its lines by name, the block's line, and the checks."""
         passes_run = []
 
         def writes_a_row(self, call, weights, state, ids, tokens):
@@ -1003,43 +1052,56 @@ def test_a_checked_pass_on_a_kernel_still_holds_the_bytes_of_its_cache_that_no_r
             return out
 
         with _routed_pair(model, 2, 80) as (decode, passes):
+            if kernels:
+                _on_kernels(decode)
             monkeypatch.setattr(QwenDense, "prompt_pass", writes_a_row)
             checks = tie_out.prompt_checks(passes, decode, calls)
             monkeypatch.setattr(QwenDense, "prompt_pass", prompt_pass)
             held = (type(passes.state.layers[1]).__name__, type(decode.state.layers[1]).__name__)
         assert held == ("PagedKvCache", "KvCache"), "the pass's cache is a pool of two pages of 64, the decode steps' a plain one of 80 positions"
-        return {line[2:20].strip(): line for line in checks.lines[1:] if not line.startswith("    ")}, checks
+        (block,) = _block_rows(checks)
+        return _named(checks), block, checks
 
-    lines, checks = checked(prompts, None)
-    assert checks.ok and checks.judged == 4
-    assert lines["attention cache"].endswith("byte-identical (not gated: a pass runs on a kernel)    REPORTED")
-    for position in (70, 79, 80, 127):
-        lines, checks = checked(prompts, position)
-        assert not checks.ok and lines["attention cache"] == behind_the_prompt, (position, lines["attention cache"])
-        assert lines["block of a pass"].endswith("    PASS") and lines["next token"].endswith("    PASS"), position
-        assert "the rest of the pool untouched" in lines["block of a pass"], "the row was written behind the block's call"
+    lines, block, checks = checked(prompts, None)
+    assert checks.ok and checks.judged == 8 and lines["attention cache"] == cache + "byte-identical    PASS"
+    lines, block, checks = checked(prompts, None, kernels=True)
+    assert checks.ok and checks.judged == 3, "the parts, the position and the ids: no byte line is gated against decode steps on kernels"
+    assert lines["attention cache"] == cache + "byte-identical (not gated: the decode steps run on kernels)    REPORTED"
+    # a row behind the prompt: against reference decode steps by the byte the two caches differ in, against kernels by the zeros of the reset state
+    for position, on_chains in ((70, behind_the_prompt), (79, behind_the_prompt), (80, past_the_other), (127, past_the_other)):
+        for kernels, wanted in ((False, on_chains), (True, behind_the_prompt)):
+            lines, block, checks = checked(prompts, position, kernels=kernels)
+            assert not checks.ok and lines["attention cache"] == wanted, (position, kernels, lines["attention cache"])
+            assert block.endswith(HELD) and lines["next token"].endswith("    PASS"), (position, kernels)
+            assert "the rest of the pool untouched" in block, "the row was written behind the block's call"
+            assert " attention caches: WRITTEN behind the prompt at layer 1 (a row behind the prompt" in lines["hand-over"], "the run's own feed wrote it too"
     # a row of the prompt: the last one, behind the one pass
-    lines, checks = checked(prompts, 69)
-    assert not checks.ok and lines["attention cache"] == of_the_prompt, lines["attention cache"]
-    assert lines["block of a pass"].endswith("    PASS") and lines["next token"].endswith("    PASS")
+    for kernels, wanted in ((False, of_the_prompt), (True, as_it_went_on)):
+        lines, block, checks = checked(prompts, 69, kernels=kernels)
+        assert not checks.ok and lines["attention cache"] == wanted, (kernels, lines["attention cache"])
+        assert block.endswith(HELD) and lines["next token"].endswith("    PASS")
     # a prompt in two calls, three passes (40, 24 and 6 tokens): a row of the first pass, written behind the second
     calls = [[p[:40] for p in prompts], [p[40:] for p in prompts]]
-    lines, checks = checked(calls, None)
-    assert checks.ok and lines["attention cache"].endswith("    REPORTED") and " 3 calls: " in lines["block of a pass"]
-    lines, checks = checked(calls, 10, behind_pass=2)
-    assert not checks.ok and lines["attention cache"] == of_the_prompt, lines["attention cache"]
-    assert lines["block of a pass"].endswith("    PASS") and " 3 calls: " in lines["block of a pass"]
+    lines, block, checks = checked(calls, None, kernels=True)
+    assert checks.ok and lines["attention cache"].endswith("    REPORTED") and " 3 calls  " in block
+    for kernels, wanted in ((False, of_the_prompt), (True, as_it_went_on)):
+        lines, block, checks = checked(calls, 10, behind_pass=2, kernels=kernels)
+        assert not checks.ok and lines["attention cache"] == wanted, (kernels, lines["attention cache"])
+        assert block.endswith(HELD) and " 3 calls  " in block
     # and a row behind the prompt that the first pass wrote: the passes behind it leave it, and the line fails by it
-    lines, checks = checked(calls, 100, behind_pass=1)
-    assert not checks.ok and lines["attention cache"] == behind_the_prompt, lines["attention cache"]
+    for kernels, wanted in ((False, past_the_other), (True, behind_the_prompt)):
+        lines, block, checks = checked(calls, 100, behind_pass=1, kernels=kernels)
+        assert not checks.ok and lines["attention cache"] == wanted, (kernels, lines["attention cache"])
 
 
 def test_a_checked_pass_holds_every_byte_of_the_rows_its_block_wrote_and_keeps_them_once(monkeypatch):
     """The rows a judged call wrote are held byte for byte at the end of the prompt, also where the call left a byte as it
-    found it: a block writes zero bytes over the zeros of the reset state, and such a byte, moved behind the pass,
-    fails the line of the attention cache like every other byte of the row.  What the tap keeps for that is one copy
-    of the rows of each call's positions -- the prompt's rows once per attention layer, formed by index from host
-    integers -- and no copy of the pool: a checked prompt costs its own rows, whatever the session's capacity."""
+    found it: a call writes zero bytes over the zeros of the reset state, and such a byte, moved behind the pass,
+    fails the line of the attention cache like every other byte of the row -- against reference decode steps by the
+    line's own bytes, against decode steps on kernels, where the line is reported, by the rows the hook kept.  What
+    the hook keeps for that is one copy of the rows of each call's positions -- the prompt's rows once per attention
+    layer, formed by index from host integers -- and no copy of the pool: a checked prompt costs its own rows,
+    whatever the session's capacity."""
     from model_samples import tie_out
     from model_samples.qwen_dense import QwenDense
 
@@ -1056,32 +1118,34 @@ def test_a_checked_pass_holds_every_byte_of_the_rows_its_block_wrote_and_keeps_t
             taps.append(self)
 
     monkeypatch.setattr(tie_out, "PassTap", Kept)
-    of_the_prompt = (
-        "  attention cache   the rows of positions 0 to 69 of 1 attention layer, and every row behind them, differ at layer 1 "
-        "(a row a pass wrote, no longer as its block left it)    FAIL"
-    )
+    cache = "  attention cache   the rows of positions 0 to 69 of 1 attention layer, and every row behind them, "
 
-    def checked(move):
-        """The comparison of ``calls`` with a pass that, behind its last part, moves one byte of the pool (``move(pool)``)."""
+    def checked(move, kernels=False):
+        """The comparison of ``calls`` with a held pass that, behind its last part, moves one byte of the pool (``move(pool)``);
+        ``kernels``: against decode steps that say they run on kernels."""
         seen = []
 
         def moves_a_byte(self, call, weights, state, ids, tokens):
             out = prompt_pass(self, call, weights, state, ids, tokens)
             seen.append(tokens)
-            if move is not None and len(seen) == 3:
+            if move is not None and len(seen) == 3:  # the third pass of the comparison's first feed: the held one
                 move(state.layers[1].tensors()[0])
             return out
 
         with _routed_pair(model, 2, 200) as (decode, passes):
+            if kernels:
+                _on_kernels(decode)
             monkeypatch.setattr(QwenDense, "prompt_pass", moves_a_byte)
             checks = tie_out.prompt_checks(passes, decode, calls)
             monkeypatch.setattr(QwenDense, "prompt_pass", prompt_pass)
             pool = tuple(passes.state.layers[1].tensors()[0].shape)
-        return {line[2:20].strip(): line for line in checks.lines[1:] if not line.startswith("    ")}, checks, pool
+        (block,) = _block_rows(checks)
+        return _named(checks), block, checks, pool
 
-    # nothing moved: the line is reported, and the tap kept the rows of the three calls once -- 2 x (40 + 24 + 6) rows of the pool
-    lines, checks, pool = checked(None)
-    assert checks.ok and lines["attention cache"].endswith("byte-identical (not gated: a pass runs on a kernel)    REPORTED")
+    # nothing moved: the line holds, and the hook kept the rows of the three calls once -- 2 x (40 + 24 + 6) rows of the pool
+    lines, _, checks, pool = checked(None)
+    assert checks.ok and lines["attention cache"] == cache + "byte-identical    PASS"
+    assert len(taps) == 1 and taps[-1].forced == "reference", "one hook a comparison: the held pass's"
     row = (g.attn_kv_heads, 2 * g.attn_head_dim)
     kept = [(layer, number, tuple(index.shape), tuple(rows.shape)) for layer, _, number, index, rows in taps[-1].wrote]
     assert kept == [(1, 0, (2 * tokens, 2), (2 * tokens, *row)) for tokens in (40, 24, 6)], kept
@@ -1089,8 +1153,10 @@ def test_a_checked_pass_holds_every_byte_of_the_rows_its_block_wrote_and_keeps_t
     held = sum(rows.numel() for *_, rows in taps[-1].wrote)
     assert held == 2 * 70 * row[0] * row[1] and 3 * held < pool[0] * pool[1] * pool[2] * pool[3], "the prompt's rows once, far less than the pool"
     assert all(isinstance(t, torch.Tensor) and t.numel() <= held for entry in taps[-1].wrote for t in entry[3:]), "no copy of the pool is kept"
+    lines, _, checks, _ = checked(None, kernels=True)
+    assert checks.ok and lines["attention cache"] == cache + "byte-identical (not gated: the decode steps run on kernels)    REPORTED"
 
-    # a byte the block wrote with the value it found: a zero byte of a row of the prompt (the pool starts as zeros)
+    # a byte the call wrote with the value it found: a zero byte of a row of the prompt (the pool starts as zeros)
     found = []
 
     def a_zero_byte(pool):
@@ -1101,10 +1167,20 @@ def test_a_checked_pass_holds_every_byte_of_the_rows_its_block_wrote_and_keeps_t
             head, row, byte = (int(n) for n in zeros[0])
             page[head, row, byte] = 1
 
-    lines, checks, _ = checked(a_zero_byte)
-    assert found and found[0] > 0, "the block left at least one byte of those rows as the reset state had it"
-    assert not checks.ok and lines["attention cache"] == of_the_prompt, lines["attention cache"]
-    assert lines["block of a pass"].endswith("    PASS") and lines["next token"].endswith("    PASS"), "each call was inside its band; the byte moved behind it"
+    for kernels, wanted in ((False, "differ at layer 1    FAIL"), (True, "differ at layer 1 (a row a pass wrote, no longer as its call left it)    FAIL")):
+        lines, block, checks, _ = checked(a_zero_byte, kernels)
+        assert found and found[-1] > 0, "the call left at least one byte of those rows as the reset state had it"
+        assert not checks.ok and lines["attention cache"] == cache + wanted, (kernels, lines["attention cache"])
+        assert block.endswith(HELD) and lines["next token"].endswith("    PASS"), "each call was inside its band; the byte moved behind it"
+    # a pass that goes on with the block's own results is judged call by call and keeps no rows: no line of such a feed reads them
+    with _routed_pair(model, 2, 200) as (decode, passes):
+        tap = tie_out.PassTap(passes, passes.reference_pass_plan, "provider")
+        passes.pass_tap = tap
+        try:
+            passes.prefill(prompts)
+        finally:
+            passes.pass_tap = None
+    assert (tap.stats["attention.prompt"].calls, tap.stats["attention.prompt"].ok, tap.wrote) == (1, True, [])
 
 
 def _a_key_row_of_zeros(pool, at, width):
@@ -1132,14 +1208,14 @@ def _key_rows_one_position_on(pool, at, width):  # an index that is off by one: 
 )
 def test_a_checked_pass_holds_the_cache_rows_its_block_wrote_to_the_chains_rows(wrote, which):
     """A row of the cache that the block made wrongly, wrote AND read.  The pool then holds what the block's attention
-    read, bit for bit, so the bitwise hold of the block's line says nothing about it, and the line of the attention
-    cache is reported where a pass runs on a kernel -- while every decode step behind the pass reads that row.  The
-    block's line therefore holds every key row and every value row a call wrote -- one position of one key / value
-    head -- to the chain's row at the cosine bar of the band.  A key row of zeros, a value row of zeros under one
-    head, and the key rows of a call each at its neighbour's position fail the comparison by the block's line alone,
-    and the line says which of the two cosines; the ids and the other lines stand as they stood.  Rows that are the
-    block's own bytes and inside that bar pass: the stand-in one bf16 place off the chain's, in the test of the twin
-    above."""
+    read, bit for bit, so the bitwise hold of the block's line says nothing about it, and the held pass goes on with
+    the chain's rows, so the line of the attention cache does not see it either -- while every decode step behind a
+    run's pass reads that row.  The block's line therefore holds every key row and every value row a call wrote --
+    one position of one key / value head -- to the chain's row at the cosine bar of the band.  A key row of zeros,
+    a value row of zeros under one head, and the key rows of a call each at its neighbour's position fail the
+    comparison by the block's line alone, and the line says which of the two cosines; the ids and the other lines
+    stand as they stood.  Rows that are the block's own bytes and inside that bar pass: the stand-in one bf16 place
+    off the chain's, in the test of the twin above."""
     from model_samples import tie_out
 
     model = _tiny_model()
@@ -1148,19 +1224,19 @@ def test_a_checked_pass_holds_the_cache_rows_its_block_wrote_to_the_chains_rows(
     def checked(wrote):
         with _routed_pair(model, 2, 80, wrote=wrote) as (decode, passes):
             checks = tie_out.prompt_checks(passes, decode, prompts)
-        return {line[2:20].strip(): line for line in checks.lines[1:] if not line.startswith("    ")}, checks
+        (block,) = _block_rows(checks)
+        return _named(checks), block, checks
 
-    lines, checks = checked(None)
-    assert checks.ok and checks.judged == 4 and lines["block of a pass"].endswith("    PASS"), checks.text()
-    clean = lines["block of a pass"]
-    lines, checks = checked(wrote)
-    block = lines["block of a pass"]
-    assert not checks.ok and block.endswith("    FAIL"), checks.text()
-    assert [name for name, line in lines.items() if line.endswith("    FAIL")] == ["block of a pass"], checks.text()
-    on = "  block of a pass   attention.prompt on torch_ref.attention_prompt, 1 call: branch cosine >= 1.000000, gated output cosine >= 1.000000"
-    assert clean.startswith(on + ", key row cosine >= 1.000000, value row cosine >= 1.000000; ") and block.startswith(on + which), block
+    lines, clean, checks = checked(None)
+    assert checks.ok and checks.judged == 8 and clean.endswith(HELD), checks.text()
+    lines, block, checks = checked(wrote)
+    assert not checks.ok and block.endswith(OUTSIDE), checks.text()
+    assert [name for name, line in lines.items() if line.endswith("    FAIL")] == ["blocks of a pass"], checks.text()
+    on = "branch cosine >= 1.000000, gated output cosine >= 1.000000"
+    head = r"    attention\.prompt +1 calls  " + re.escape(on)
+    assert re.match(head + re.escape(", key row cosine >= 1.000000, value row cosine >= 1.000000; "), clean) and re.match(head + re.escape(which), block), block
     assert "the pool rows of a call those its attention read; the rest of the pool untouched; " in block, "the pool holds what the attention read"
-    assert lines["attention cache"].endswith("; a pass runs on a kernel)    REPORTED") and " differ at layer 1 (largest distance " in lines["attention cache"]
+    assert lines["attention cache"].endswith("byte-identical    PASS"), "the held pass went on with the chain's rows"
     assert lines["next token"].endswith("    PASS"), "the stand-in's outputs are the chain's: no id moves"
 
 
@@ -1176,17 +1252,20 @@ def test_the_comparison_of_two_pass_sizes_holds_the_cache_rows_of_a_side_to_the_
 
     with _routed_sizes(_tiny_model(), 210, 256, 64, wrote=of_the_larger_pass) as (larger, smaller):
         checks = tie_out.pass_size_checks(larger, smaller, _prompts(1, 200))
-    blocks = [line for line in checks.lines[1:] if line.startswith("  block of a pass   ")]
-    assert not checks.ok and len(blocks) == 2 and blocks[0].endswith("    FAIL") and blocks[1].endswith("    PASS"), checks.text()
-    assert " 1 call of the larger passes: " in blocks[0] and ", key row cosine >= 0.000000, value row cosine >= 1.000000; " in blocks[0]
-    assert " 4 calls of the smaller passes: " in blocks[1] and ", key row cosine >= 1.000000, value row cosine >= 1.000000; " in blocks[1]
+    sides = [line for line in checks.lines[1:] if line.startswith("  blocks of a pass  ")]
+    blocks = _block_rows(checks)
+    assert not checks.ok and len(blocks) == len(sides) == 2 and blocks[0].endswith(OUTSIDE) and blocks[1].endswith(HELD), checks.text()
+    assert sides[0].endswith("    FAIL") and " of the passes of up to 256 tokens per sequence inside their bands " in sides[0]
+    assert sides[1].endswith("    PASS") and " of the passes of up to 64 tokens per sequence inside their bands " in sides[1]
+    assert " 1 calls  " in blocks[0] and ", key row cosine >= 0.000000, value row cosine >= 1.000000; " in blocks[0]
+    assert " 4 calls  " in blocks[1] and ", key row cosine >= 1.000000, value row cosine >= 1.000000; " in blocks[1]
 
 
 @pytest.mark.parametrize(
     "stage, which",
     [
-        (0, ": branch cosine >= nan, gated output cosine >= 1.000000, key row cosine >= 1.000000, value row cosine >= 1.000000; "),
-        (1, ": branch cosine >= 1.000000, gated output cosine >= nan, key row cosine >= 1.000000, value row cosine >= 1.000000; "),
+        (0, "  branch cosine >= nan, gated output cosine >= 1.000000, key row cosine >= 1.000000, value row cosine >= 1.000000; "),
+        (1, "  branch cosine >= 1.000000, gated output cosine >= nan, key row cosine >= 1.000000, value row cosine >= 1.000000; "),
     ],
     ids=["the chain's branch", "the chain's gated output"],
 )
@@ -1212,32 +1291,31 @@ def test_a_checked_pass_fails_a_block_whose_chain_holds_a_value_that_is_not_a_nu
     def checked():
         with _routed_pair(model, 2, 80) as (decode, passes):
             checks = tie_out.prompt_checks(passes, decode, prompts)
-        return {line[2:20].strip(): line for line in checks.lines[1:] if not line.startswith("    ")}, checks
+        (block,) = _block_rows(checks)
+        return _named(checks), block, checks
 
-    lines, checks = checked()
-    assert checks.ok and lines["block of a pass"].endswith("    PASS"), checks.text()
+    lines, block, checks = checked()
+    assert checks.ok and block.endswith(HELD), checks.text()
     monkeypatch.setattr(torch_ref.AttentionPromptStages, "compared", with_a_nan)
-    lines, checks = checked()
-    block = lines["block of a pass"]
-    assert not checks.ok and block.endswith("    FAIL"), checks.text()
-    assert [name for name, line in lines.items() if line.endswith("    FAIL")] == ["block of a pass"], checks.text()
+    lines, block, checks = checked()
+    assert not checks.ok and block.endswith(OUTSIDE), checks.text()
+    assert [name for name, line in lines.items() if line.endswith("    FAIL")] == ["blocks of a pass"], checks.text()
     assert which in block and "NON-FINITE VALUES" not in block, block
-    rows = next(line for line in checks.lines if line.startswith("    rows: "))
+    rows = next(line for line in checks.lines if line.startswith("      rows: "))
     assert f"{('branch', 'gated output')[stage]} nan at layer 1, sequence 1, position 69" in rows, rows
     assert lines["next token"].endswith("    PASS"), "the stand-in's outputs are the chain's: no id moves"
 
 
 # ---------------------------------------------------------------------- what the adapter hands the block
 def test_a_pass_on_a_kernel_still_hands_over_what_the_layers_in_front_of_its_block_keep(monkeypatch):
-    """Where a pass ran a block on a kernel the lines of the recurrent state and of the history are reported, and they still
-    fail on what the linear-attention layers in front of the first such block hand over: no kernel reached those
-    layers, so their states and their taps are the decode steps', byte for byte.  A pass that leaves the states as they
-    were in front of it -- every layer's, or the first layer's alone -- fails ``recurrent state`` at layer 0; a tap of
-    that layer that is not the decode steps' fails ``history`` there; the block's line and the ids hold in each case.
-    Behind the block no band is declared: the same defects in the layer behind it are printed with their distance and
-    fail nothing -- what this comparison does not hold, pinned here.  A pass that keeps no chosen ids fails ``first new
-    token`` and ``next token`` by the name of what is missing, and stops nothing.  No layer counts as in front where a
-    decode step of the comparison ran on a kernel, or where a block of a pass is off its chain and was not judged."""
+    """The held pass of a comparison goes on with the chain's results, so the lines of the recurrent state and of the
+    history are gated byte for byte in EVERY layer -- in front of the first block a kernel serves and behind it.  A
+    pass that leaves the states as they were in front of it -- every layer's, the first layer's alone, or the last
+    layer's alone -- fails ``recurrent state`` at the first such layer; a tap that is not the decode steps' fails
+    ``history`` at its layer; the block's line and the ids hold in each case.  A pass that keeps no chosen ids fails
+    ``first new token`` and ``next token`` by the name of what is missing, and stops nothing.  Against decode steps
+    on kernels no band is declared for the distance of a state: the same defects are printed with their distance
+    and fail nothing -- what this comparison does not hold there, pinned here."""
     from model_samples import tie_out
     from model_samples.qwen_dense import QwenDense
 
@@ -1245,8 +1323,9 @@ def test_a_pass_on_a_kernel_still_hands_over_what_the_layers_in_front_of_its_blo
     prompts = _prompts(2, 70)
     prompt_pass = QwenDense.prompt_pass
 
-    def checked(defect):
-        """The comparison with ``defect(state, the states in front of the pass)`` applied behind every pass -> its lines by name, and the checks."""
+    def checked(defect, kernels=False):
+        """The comparison with ``defect(state, the states in front of the pass)`` applied behind every pass (``kernels``: against
+        decode steps that say they run on kernels) -> its lines by name, the block's line, and the checks."""
 
         def wrong(self, call, weights, state, ids, tokens):
             before = [layer.state.clone() if hasattr(layer, "conv_storage") else None for layer in state.layers]
@@ -1255,10 +1334,13 @@ def test_a_pass_on_a_kernel_still_hands_over_what_the_layers_in_front_of_its_blo
             return out
 
         with _routed_pair(model, 2, 80) as (decode, passes):
+            if kernels:
+                _on_kernels(decode)
             monkeypatch.setattr(QwenDense, "prompt_pass", wrong)
             checks = tie_out.prompt_checks(passes, decode, prompts)
             monkeypatch.setattr(QwenDense, "prompt_pass", prompt_pass)
-        return {line[2:20].strip(): line for line in checks.lines[1:] if not line.startswith("    ")}, checks
+        (block,) = _block_rows(checks)
+        return _named(checks), block, checks
 
     def no_state(layers):
         def defect(state, before):
@@ -1276,55 +1358,45 @@ def test_a_pass_on_a_kernel_still_hands_over_what_the_layers_in_front_of_its_blo
     def no_ids(state, before):
         state.greedy = None
 
-    reported = "byte-identical (not gated: a pass runs on a kernel)    REPORTED"
-    lines, checks = checked(lambda state, before: None)
-    assert checks.ok and checks.judged == 4 and lines["recurrent state"].endswith(reported) and lines["history"].endswith(reported), checks.text()
-    # the states: every layer's, and the first layer's alone -- the layer in front of the block fails the line
-    at_layer_0 = "  recurrent state   the states of 2 linear-attention layers, the null slot included, differ at layer 0    FAIL"
-    for layers in ((0, 2), (0,)):
-        lines, checks = checked(no_state(layers))
-        assert not checks.ok and lines["recurrent state"] == at_layer_0, checks.text()
-        assert lines["history"].endswith(reported) and lines["next token"].endswith("    PASS") and lines["block of a pass"].endswith("    PASS"), checks.text()
-    lines, checks = checked(a_tap(0))
-    assert not checks.ok and lines["history"] == "  history           the three history taps of every sequence differ at layer 0    FAIL", checks.text()
-    assert lines["recurrent state"].endswith(reported) and lines["block of a pass"].endswith("    PASS"), checks.text()
-    # behind the block: printed with the distance, never gated -- no band is declared for what a kernel's rounding leaves there
-    lines, checks = checked(no_state((2,)))
-    printed = lines["recurrent state"]
-    assert checks.ok and checks.judged == 4, checks.text()
-    assert printed.startswith(
-        "  recurrent state   the states of 2 linear-attention layers, the null slot included, differ at layer 2 (largest distance "
-    ), printed
-    assert printed.endswith("; a pass runs on a kernel)    REPORTED"), printed
-    lines, checks = checked(a_tap(2))
-    assert checks.ok and lines["history"].startswith("  history           the three history taps of every sequence differ at layer 2 (largest distance ")
-    assert lines["history"].endswith("; a pass runs on a kernel)    REPORTED"), lines["history"]
+    held = "byte-identical    PASS"
+    lines, block, checks = checked(lambda state, before: None)
+    assert checks.ok and checks.judged == 8 and lines["recurrent state"].endswith(held) and lines["history"].endswith(held), checks.text()
+    # the states: every layer's, the first layer's alone, and the layer's behind the block -- the first such layer fails the line
+    states = "  recurrent state   the states of 2 linear-attention layers, the null slot included, differ at layer {}    FAIL"
+    for layers in ((0, 2), (0,), (2,)):
+        lines, block, checks = checked(no_state(layers))
+        assert not checks.ok and lines["recurrent state"] == states.format(layers[0]), checks.text()
+        assert lines["history"].endswith(held) and lines["next token"].endswith("    PASS") and block.endswith(HELD), checks.text()
+    for layer in (0, 2):
+        lines, block, checks = checked(a_tap(layer))
+        assert (
+            not checks.ok and lines["history"] == f"  history           the three history taps of every sequence differ at layer {layer}    FAIL"
+        ), checks.text()
+        assert lines["recurrent state"].endswith(held) and block.endswith(HELD), checks.text()
     # ids one side does not hold: both lines that read them fail by that name, and the comparison goes to its end
-    lines, checks = checked(no_ids)
+    lines, block, checks = checked(no_ids)
     assert not checks.ok and lines["first new token"].endswith(" differ at the ids the state keeps    FAIL"), checks.text()
     assert lines["next token"] == "  next token        the ids behind the prompt and behind each of its 1 part differ at the ids the state keeps    FAIL"
-    assert lines["block of a pass"].endswith("    PASS") and [name for name, line in lines.items() if line.endswith("    FAIL")] == [
-        "first new token",
-        "next token",
-    ]
+    assert block.endswith(HELD) and [name for name, line in lines.items() if line.endswith("    FAIL")] == ["first new token", "next token"]
 
-    # which layers count as in front, from stand-ins: the first judged layer, and none where something else ran on a kernel
-    def side(step_kernels=(), **rows):
-        plan = SimpleNamespace(rows={name: SimpleNamespace(key=key) for name, key in rows.items()})
-        return SimpleNamespace(step_kernels=lambda: list(step_kernels), pass_plans={64: plan})
-
-    tap = SimpleNamespace(layers={3, 7}, stats={"attention.prompt": None})
-    on_the_block = dict(**{"attention.prompt": "fe.gated_attention_block_extend", "linear_attention.prompt": "torch_ref.linear_attention_prompt"})
-    whole, with_a_step = [(0, 64)], [(0, 64), (64, 1)]
-    assert tie_out._in_front([tap], [(side(**on_the_block), whole)]) == 3
-    assert tie_out._in_front([tap, SimpleNamespace(layers={1}, stats={})], [(side(**on_the_block), whole)]) == 1, "the first judged layer of either side"
-    assert tie_out._in_front([SimpleNamespace(layers=set(), stats={})], [(side(**on_the_block), whole)]) == 0, "no call was judged"
-    assert tie_out._in_front([tap], [(side(**on_the_block), whole)], [side(step_kernels=["attention"])]) == 0, "the decode steps ran on kernels"
-    assert tie_out._in_front([tap], [(side(**on_the_block), whole)], [side()]) == 3
-    assert tie_out._in_front([tap], [(side(step_kernels=["attention"], **on_the_block), with_a_step)]) == 0, "a part of one token on kernels"
-    assert tie_out._in_front([tap], [(side(step_kernels=["attention"], **on_the_block), whole)]) == 3, "no part of one token: no decode step ran"
-    unjudged = dict(on_the_block, **{"linear_attention.prompt": "fe.another_kernel"})
-    assert tie_out._in_front([tap], [(side(**unjudged), whole)]) == 0, "a block of a pass off its chain that no tap judged"
+    # against decode steps on kernels: printed with the distance, never gated -- no band is declared for what a kernel's rounding leaves there
+    reported = "byte-identical (not gated: the decode steps run on kernels)    REPORTED"
+    lines, block, checks = checked(lambda state, before: None, kernels=True)
+    assert checks.ok and checks.judged == 3 and lines["recurrent state"].endswith(reported) and lines["history"].endswith(reported), checks.text()
+    for layer in (0, 2):
+        lines, block, checks = checked(no_state((layer,)), kernels=True)
+        printed = lines["recurrent state"]
+        assert checks.ok and checks.judged == 3, checks.text()
+        assert printed.startswith(
+            f"  recurrent state   the states of 2 linear-attention layers, the null slot included, differ at layer {layer} (largest distance "
+        ), printed
+        assert printed.endswith("; the decode steps run on kernels)    REPORTED"), printed
+        lines, block, checks = checked(a_tap(layer), kernels=True)
+        assert checks.ok and lines["history"].startswith(
+            f"  history           the three history taps of every sequence differ at layer {layer} (largest distance "
+        )
+        assert lines["history"].endswith("; the decode steps run on kernels)    REPORTED"), lines["history"]
+    assert not hasattr(tie_out, "_in_front"), "no layer is counted as in front of a block: a held pass is gated in every layer"
 
 
 @contextlib.contextmanager
@@ -1357,13 +1429,13 @@ def _routed_sizes(model, capacity, rows, smaller_rows, spoil=None, served=True, 
 
 def test_a_pass_on_a_kernel_is_held_to_smaller_passes_by_its_ids_and_by_the_line_of_its_block(monkeypatch):
     """The comparison of two pass sizes (``tie_out.pass_size_checks``) with the attention layer of every pass on a kernel,
-    on both sides.  No band is declared for the distance between two pass sizes, so the byte lines are reported; a
-    block of a pass states its bar on a line of its own, and the comparison gates those lines: the ids ``prefill``
-    returned, the ids the state keeps and the ids at every part end both sides share are those of the smaller
-    passes, and every call of the block of either side is inside the band of its row against its twin.  A block
+    on both sides.  Both sides are held passes -- the chain's results go on -- so the seven lines keep their gate,
+    byte for byte; a block of a pass states its bar on a line of its own, per side, and the comparison gates those
+    lines; the larger passes are then fed once more as a run feeds them, and the ids ``prefill`` returned, the ids
+    the state keeps and the ids at every part end both sides share are those of the smaller passes.  A block
     outside its band fails the comparison by the line of its side; ids that are not the smaller passes' fail it by
     theirs; a byte of a row the larger pass wrote, moved behind the pass, fails the line of the attention cache.
-    Without such a block the comparison has neither line and gates its seven."""
+    Without such a block the comparison has none of those lines and gates its seven."""
     from model_samples import tie_out
     from model_samples.qwen_dense import QwenDense
 
@@ -1372,74 +1444,75 @@ def test_a_pass_on_a_kernel_is_held_to_smaller_passes_by_its_ids_and_by_the_line
     byte_lines = ("recurrent state", "history", "attention cache", "last rows", "first new token")
     prompt_pass = QwenDense.prompt_pass
 
-    def compared(spoil=None, behind=None, served=True):
-        """The lines of the comparison, by name; ``behind(state, out)`` runs behind the larger pass and returns what the pass returns."""
+    def compared(spoil=None, behind=None, served=True, feed=None):
+        """The names of the comparison's lines, its lines by name, the lines of the block (the larger passes', the smaller
+        ones'); ``behind(state, out)`` runs behind the larger pass and returns what the pass returns -- in both feeds
+        of the larger passes, or in the one of that number alone (``feed``: 1 the held pass, 2 the run's own)."""
+        larger_passes = []
 
         def changed(self, call, weights, state, ids, tokens):
             out = prompt_pass(self, call, weights, state, ids, tokens)
-            return behind(state, out) if behind is not None and tokens == 200 else out
+            if tokens != 200:
+                return out
+            larger_passes.append(tokens)
+            return behind(state, out) if behind is not None and feed in (None, len(larger_passes)) else out
 
         with _routed_sizes(model, 210, 256, 64, spoil, served) as (larger, smaller):
             monkeypatch.setattr(QwenDense, "prompt_pass", changed)
             checks = tie_out.pass_size_checks(larger, smaller, prompts)
             monkeypatch.setattr(QwenDense, "prompt_pass", prompt_pass)
-            assert larger.pass_tap is None and smaller.pass_tap is None, "the taps are the comparison's alone"
+            assert larger.pass_tap is None and smaller.pass_tap is None, "the hooks are the comparison's alone"
             assert (larger.state.position, smaller.state.position) == (0, 0), "both left reset"
         named = [(line[2:20].strip(), line) for line in checks.lines[1:] if not line.startswith("    ")]
-        return (
-            checks,
-            [name for name, _ in named],
-            {name: line for name, line in named if name != "block of a pass"},
-            [line for name, line in named if name == "block of a pass"],
-        )
+        return checks, [name for name, _ in named], dict(named), _block_rows(checks)
 
     checks, names, lines, blocks = compared()
     assert checks.lines[0] == (
         "prompt passes against smaller prompt passes (1 sequence, a prompt of 200 tokens fed as 200 tokens against 3 x 64 + 8 tokens; 3 layers)"
     )
-    assert names == ["parts", "position", *byte_lines, "next token", "block of a pass", "block of a pass"], names
-    assert checks.ok and checks.judged == 5, "the parts, the position, the ids and the block of either side"
+    assert names == ["parts", "position", *byte_lines, "blocks of a pass", "blocks of a pass", "hand-over", "next token"], names
+    assert checks.ok and checks.judged == 8, "the seven lines of the held passes and the ids"
     for name in byte_lines:
-        assert lines[name].endswith("byte-identical (not gated: a pass runs on a kernel)    REPORTED"), lines[name]
+        assert lines[name].endswith("byte-identical    PASS"), lines[name]
     ids = "  next token        the ids behind the prompt and behind every part end both sides share, 1 of 1, {}    {}"
     assert lines["next token"] == ids.format("are those of the smaller passes", "PASS")
-    on = "  block of a pass   attention.prompt on torch_ref.attention_prompt, "
     cosines = "branch cosine >= 1.000000, gated output cosine >= 1.000000, key row cosine >= 1.000000, value row cosine >= 1.000000; "
-    assert blocks[0].startswith(on + "1 call of the larger passes: " + cosines)
-    assert blocks[1].startswith(on + "4 calls of the smaller passes: " + cosines)
-    assert all(line.endswith("    PASS") and "the rest of the pool untouched" in line for line in blocks)
-    assert checks.lines[-1] == f"    band: {tie_out.BANDS[BAND]}" and sum(line == checks.lines[-1] for line in checks.lines) == 2
+    assert re.match(r"    attention\.prompt +1 calls  " + re.escape(cosines), blocks[0]), blocks[0]
+    assert re.match(r"    attention\.prompt +4 calls  " + re.escape(cosines), blocks[1]), blocks[1]
+    assert all(line.endswith(HELD) and "the rest of the pool untouched" in line for line in blocks)
+    sides = [line for line in checks.lines if line.startswith("  blocks of a pass  ")]
+    assert " of the passes of up to 256 tokens per sequence inside their bands " in sides[0] and " of up to 64 tokens per sequence inside " in sides[1]
+    assert all("(the lines above are of those held passes)    PASS" in line for line in sides)
+    assert checks.lines.count(f"    band {BAND}: {tie_out.BANDS[BAND]}") == 1, "the band's text once, behind the lines of both sides"
 
     # the block of the larger pass outside its band (its branch turned around): its line fails, the smaller passes' line holds
     checks, _, lines, blocks = compared(spoil=lambda branch: -branch if branch.shape[0] == 200 else branch)
-    assert not checks.ok and blocks[0].endswith("    FAIL") and "branch cosine >= -1.000000" in blocks[0] and blocks[1].endswith("    PASS"), checks.text()
+    assert not checks.ok and blocks[0].endswith(OUTSIDE) and "branch cosine >= -1.000000" in blocks[0] and blocks[1].endswith(HELD), checks.text()
+    assert all(lines[name].endswith("byte-identical    PASS") for name in byte_lines), "the held passes went on with the chain's results"
     # ... and of a smaller pass
     checks, _, lines, blocks = compared(spoil=lambda branch: -branch if branch.shape[0] == 8 else branch)
-    assert (
-        not checks.ok and blocks[0].endswith("    PASS") and blocks[1].endswith("    FAIL") and " 4 calls of the smaller passes: " in blocks[1]
-    ), checks.text()
+    assert not checks.ok and blocks[0].endswith(HELD) and blocks[1].endswith(OUTSIDE) and " 4 calls  " in blocks[1], checks.text()
 
-    # ids that are not the smaller passes': the line of the ids fails, both blocks hold
-    checks, _, lines, blocks = compared(behind=lambda state, out: (out[0] + 1, out[1]))
+    # ids that are not the smaller passes', of the larger passes as a run feeds them: the line of the ids fails, both blocks hold
+    checks, _, lines, blocks = compared(behind=lambda state, out: (out[0] + 1, out[1]), feed=2)
     assert not checks.ok and lines["next token"] == ids.format("differ at the ids prefill returned", "FAIL"), checks.text()
-    assert all(line.endswith("    PASS") for line in blocks)
+    assert all(line.endswith(HELD) for line in blocks) and lines["first new token"].endswith("byte-identical    PASS")
+    # ... and of the held pass too: its own line fails by them, and nothing is handed over against rows that are not the prompt's
+    checks, names, lines, blocks = compared(behind=lambda state, out: (out[0] + 1, out[1]))
+    assert not checks.ok and lines["first new token"].endswith(" differ at the ids prefill returned    FAIL"), checks.text()
+    assert lines["hand-over"].startswith("  hand-over         not fed: the line `first new token` above failed") and "next token" not in names
 
-    # a byte of a row the larger pass wrote, moved behind the pass -- a zero byte, which the reported line would read as a distance
+    # a byte of a row the larger held pass wrote, moved behind the pass -- a zero byte
     def a_zero_byte(state, out):
         page = state.layers[1].tensors()[0][0].view(torch.uint8)  # the first page: positions 0 to 63, every one a row of the prompt
         head, row, byte = (int(n) for n in (page == 0).nonzero()[0])
         page[head, row, byte] = 1
         return out
 
-    checks, _, lines, blocks = compared(behind=a_zero_byte)
-    moved = (
-        "  attention cache   the rows of positions 0 to 199 of 1 attention layer, and every row behind them, differ at layer 1 "
-        "(a row a pass wrote, no longer as its block left it)    FAIL"
-    )
+    checks, _, lines, blocks = compared(behind=a_zero_byte, feed=1)
+    moved = "  attention cache   the rows of positions 0 to 199 of 1 attention layer, and every row behind them, differ at layer 1    FAIL"
     assert not checks.ok and lines["attention cache"] == moved, lines["attention cache"]
-    assert all(line.endswith("    PASS") for line in blocks) and lines["next token"].endswith(
-        "    PASS"
-    ), "each call was inside its band; the byte moved behind it"
+    assert all(line.endswith(HELD) for line in blocks) and lines["next token"].endswith("    PASS"), "each call was inside its band; the byte moved behind it"
 
     # without such a block: the seven lines, every one gated byte for byte
     checks, names, lines, blocks = compared(served=False)
@@ -1725,6 +1798,7 @@ CHAIN_KERNEL = (
 )
 GATHER_KERNEL = "void at::native::(anonymous namespace)::indexSelectLargeIndex<float, int, unsigned int, 2, 2, -2, true>"  # a constructed name of the family
 HOST_READ = "Memcpy DtoH (Device -> Pageable)"
+ENGINE_KERNEL = "cudnn_kernel_cutlass_frost_gdn_prefill_bf16_h16x48_d128"  # a kernel of the engine of the operation that serves the recurrence of a pass
 
 
 #: the kernels of the block that the block's own modules define: the family the census gives the stage, the module under
@@ -1769,37 +1843,49 @@ def test_the_census_names_the_blocks_own_kernels_as_their_modules_name_them():
 
 
 def _traced(sites, change=None):
-    """The launch records of one part whose plan has ``sites``, as a trace holds them: per call the exact kernels of its
-    block in their order -- the block's eight under their own names -- or a kernel of the chain's family, and the
-    host read behind the part.  ``change(names)`` edits the kernel names before the records are made."""
+    """The launch records of one traced pass over ``sites``, as a trace holds them: per call the kernels of its block -- the
+    lookup's gather; the block's eight under their own names, in their order, behind a kernel of PyTorch's (what the
+    adapter prepares for a call); a kernel of the operation's engine between two of its chains'; a kernel of every
+    family a chain declares -- and behind every call the host read of the check.  ``change(calls)`` edits the names
+    of the calls before the records are made: a list of names per call, a name that starts with ``Mem`` a copy."""
+    from model_samples import census
     from model_samples.census import Launch
 
-    names = []
+    calls = []
     for site in sites:
-        block = iter(BLOCK_LAUNCHES)
-        for kernel in site.kernels:
-            if kernel.relation != "exact":
-                names.append(CHAIN_KERNEL)
-            elif kernel.id == "embedding_gather":
-                names.append(GATHER_KERNEL)
-            else:
-                names += [next(block) for _ in range(kernel.launches)]
+        exact = [kernel for kernel in site.kernels if kernel.relation == "exact"]
+        if site.block == "embedding":
+            calls.append([GATHER_KERNEL])
+        elif exact:
+            calls.append([CHAIN_KERNEL, *BLOCK_LAUNCHES])
+        elif any(kernel.relation == "engine" for kernel in site.kernels):
+            calls.append([CHAIN_KERNEL, ENGINE_KERNEL, CHAIN_KERNEL])
+        else:
+            calls.append([CHAIN_KERNEL for _ in site.kernels])
     if change is not None:
-        change(names)
-    records = [Launch(name, "kernel", float(at), float(at) + 0.5) for at, name in enumerate(names)]
-    return [*records, Launch(HOST_READ, "copy", float(len(names)), float(len(names)) + 0.5, bytes=4)]
+        change(calls)
+    records, at = [], 0.0
+    for names in calls:
+        for name in names:
+            records.append(Launch(name, "copy" if name.startswith("Mem") else "kernel", at, at + 0.5, bytes=64 if name.startswith("Mem") else None))
+            at += 1.0
+        records.append(Launch(HOST_READ, "copy", at, at + 0.5, bytes=census.CALL_MARK_BYTES))
+        at += 1.0
+    return records
 
 
 def test_the_kernels_of_a_pass_are_held_to_its_plan_with_the_blocks_eight_per_attention_layer():
-    """The kernel check of a prompt's passes holds the launch records of every part to the plan that serves it.  With the
-    attention layers on the block, a pass over the published layers has 16 calls of it: eight launches each, under
-    the block's own names, in the block's order, with nothing between them; the lookup's gather; and the kernels of
-    the chains around them.  The names of a trace on compute capability 10.0 are the block's census entries.  A call
-    with a kernel missing, with a launch between two of its eight, with its kernels in another order, a kernel
-    no pattern names, or one of its eight under a symbol of the package that no family of the block holds, fails
-    the part by its own sentence.  Without kernel activity records the check is NOT
-    OBSERVED, never a pass; a session whose prompt goes through decode steps has no traced prompt."""
-    from model_samples import Session, TextIO, census, tie_out
+    """The kernel check of a prompt pass holds the launch records of every block call to the row of its block
+    (``census.TracedPass``).  On compute capability 10.0 a pass over the published layers has both kernel rows: 16
+    calls of the block -- eight launches each, under the block's own names, in the block's order, with nothing
+    between them, behind what the adapter prepares for the call -- and 48 calls of the operation that serves the
+    recurrence, each with a kernel of its engine; the lookup's gather; and the kernels of the chains around them.
+    The names of a trace on that class are the block's census entries.  A call of the block with a kernel missing,
+    with a launch or a copy between two of its eight, with its kernels in another order, with the multiply launched
+    once, a kernel no pattern names, one of its eight under a symbol of the package that no family of the block
+    holds, or a kernel of another library, fails by its own sentence -- and so does a kernel of either row in a
+    call of the other.  Without kernel activity records the check is NOT OBSERVED, never a pass."""
+    from model_samples import Session, census, tie_out
     from model_samples.blocks import DeviceFacts, plan
     from model_samples.qwen_dense import QwenDense, configs
 
@@ -1814,74 +1900,103 @@ def test_the_kernels_of_a_pass_are_held_to_its_plan_with_the_blocks_eight_per_at
         "attention_block_quantize_fp8",
     ]
     assert ids == [*wanted, "attention_block_fp8_matmul"], "every launch of a call is a census entry of the block, by the head of its name"
+    assert census.canonical(census.Launch(ENGINE_KERNEL, "kernel", 0.0, 0.5)) == "gdn_forward"
 
     model = QwenDense()
     passes = model.pass_model()
     resolved = plan(configs.PROMPT_PROVIDERS, passes.regimes, DeviceFacts((10, 0)), 1, 65, "native", model=passes, source=passes.table_source)
     sites = census.expected(resolved, passes, 65)
     on_block = [site for site in sites if site.block == "attention.prompt"]
+    on_op = [site for site in sites if site.block == "linear_attention.prompt"]
     assert len(sites) == 421 and len(on_block) == 16 and all(site.entry == BLOCK_ENTRY and site.facts is None and not site.wrong for site in on_block)
+    assert len(on_op) == 48 and all([kernel.relation for kernel in site.kernels] == ["engine", "fallback", "fallback"] for site in on_op)
+    assert all([kernel.relation for kernel in site.kernels] == ["exact"] * 8 + ["fallback"] for site in on_block)
 
-    def checked(change=None, missing=""):
-        session = SimpleNamespace(sequences=1, stack="native", traced_prompt=None)
-        session.trace_prompt = lambda prompts: setattr(session, "traced_prompt", ([(0, 65)], [sites], [] if missing else _traced(sites, change), missing))
-        return tie_out.pass_kernel_check(session, [torch.zeros(65, dtype=torch.int32)])
+    def checked(change=None):
+        traced = census.TracedPass.of(sites, _traced(sites, change))
+        return traced, *traced.judge()
 
-    held = checked()
-    assert held.ok and held.kernels == "PASS" and held.judged == 1
-    assert held.lines[0] == "kernels of a prompt fed in passes (1 sequence, a prompt of 65 tokens fed as 65 tokens; stack native)"
-    # here every chain launches one kernel per family it declares: 404 chains, 273 of them with a multiply (two families)
-    assert sum(len(site.kernels) for site in sites if site.block not in ("attention.prompt", "embedding")) == 404 + 273
-    assert held.lines[1] == (
-        "  part 0  positions 0 to 64, a pass of 65 tokens per sequence: 806 kernels, 129 of them the exact launches of its plan, "
-        "in wiring order (torch.index_select 1 x 1 call; cudnn.GatedAttentionBlockFwd 8 x 16 calls); every other one of a family a row at its place declares    PASS"
+    held, status, sentences = checked()
+    assert (status, sentences) == (census.PASS, []), sentences
+    # here every chain launches one kernel per family it declares: 356 chains, 225 of them with a multiply (two families)
+    chains = [site for site in sites if site.block not in ("attention.prompt", "linear_attention.prompt", "embedding")]
+    assert (len(chains), sum(len(site.kernels) for site in chains)) == (356, 356 + 225)
+    launches = 1 + 16 * 9 + 48 * 3 + 356 + 225
+    assert launches == 870 and held.summary() == (
+        f"of a prompt pass: 421 block calls with {launches} launches, each call's held to the row of its block by name; the exact kernels of 16 calls "
+        "of several held in the order of their row, with nothing between them; 48 of 48 calls of an operation with an engine of its own launched its "
+        "kernels"
     )
-    first = next(at for at, name in enumerate(_traced(sites)) if name.name == BLOCK_LAUNCHES[0])
+    first = next(index for index, site in enumerate(sites) if site.block == "attention.prompt")
+    op = next(index for index, site in enumerate(sites) if site.block == "linear_attention.prompt")
+    assert (sites[first].name, sites[op].name) == ("attention.prompt (layer 3)", "linear_attention.prompt (layer 0)")
+    at = 1  # where the eight of a call of the block start: behind the one kernel its adapter launched for it
 
-    def missing_one(names):  # the first call's attention is not launched
-        del names[first + 4]
+    def missing_one(calls):  # the first call's attention is not launched
+        del calls[first][at + 4]
 
-    def one_between(names):  # a kernel of a chain between the cache write and the attention's setup of the first call
-        names.insert(first + 3, CHAIN_KERNEL)
+    def one_between(calls):  # a kernel of PyTorch's between the cache write and the attention's setup of the first call
+        calls[first].insert(at + 3, CHAIN_KERNEL)
 
-    def swapped(names):  # the gate in front of the attention
-        names[first + 4], names[first + 5] = names[first + 5], names[first + 4]
+    def a_copy_between(calls):  # ... and a copy there
+        calls[first].insert(at + 3, "Memcpy DtoD (Device -> Device)")
 
-    def unnamed(names):
-        names.insert(first, "cudnn_kernel_frost_some_other_stage_0")
+    def swapped(calls):  # the gate in front of the attention
+        calls[first][at + 4], calls[first][at + 5] = calls[first][at + 5], calls[first][at + 4]
 
-    def renamed(names):  # the first call's cache write under another symbol of the package
-        names[first + 2] = "cudnn_kernel_cutlass_frost_some_other_stage_0"
+    def one_multiply(calls):  # the out-projection is not launched: the multiply's kernel once where the row names it twice
+        del calls[first][at + 7]
 
-    for change, sentence in (
-        (missing_one, "attention_block_attention"),
-        (one_between, "inside the launches of attention.prompt (layer 3)"),
-        (swapped, "the exact launches are not in the wiring order"),
-        (unnamed, "launched 'cudnn_kernel_frost_some_other_stage_0' between embedding and attention.prompt (layer 3); no block of the plan launches it"),
-        (renamed, "attention.prompt (layer 3) did not launch attention_block_cache_write"),
+    def unnamed(calls):
+        calls[first].insert(0, "cudnn_kernel_frost_some_other_stage_0")
+
+    def renamed(calls):  # the first call's cache write under another symbol of the package
+        calls[first][at + 2] = "cudnn_kernel_cutlass_frost_some_other_stage_0"
+
+    def a_multiply_of_a_library(calls):  # in front of the eight: the row declares PyTorch's own there, and nothing else
+        calls[first].insert(0, "void cublasGemmKernel<float>(int)")
+
+    def of_the_engine(calls):  # a kernel of the operation's engine in a call of the block
+        calls[first].insert(0, ENGINE_KERNEL)
+
+    def of_the_block(calls):  # ... and a kernel of the block in a call of the operation
+        calls[op].append(BLOCK_LAUNCHES[0])
+
+    block, recurrence = sites[first].name, sites[op].name
+    between = "between the exact launches of the call: nothing may stand between them"
+    for change, wanted_sentences in (
+        (missing_one, [f"{block}: 0 launches of attention_block_attention where a call makes 1"]),
+        (one_between, [f"{block}: a launch of pytorch ('{CHAIN_KERNEL[:48]}"]),
+        (a_copy_between, [f"{block}: a copy ('Memcpy DtoD (Device -> Device)') {between}"]),
+        (swapped, [f"{block}: the exact launches of the call are not in the order of its row: launch 5 of 8 is attention_block_gate "]),
+        (one_multiply, [f"{block}: 1 launches of attention_block_fp8_matmul where a call makes 2"]),
+        (unnamed, [f"{block}: launched a kernel that no pattern names: 'cudnn_kernel_frost_some_other_stage_0'"]),
+        (
+            renamed,
+            [
+                f"{block}: launched cudnn_fe ('cudnn_kernel_cutlass_frost_some_other_stage_0'), which the row of its block does not declare",
+                f"{block}: 0 launches of attention_block_cache_write where a call makes 1",
+            ],
+        ),
+        (a_multiply_of_a_library, [f"{block}: launched cublas ('void cublasGemmKernel<float>(int)'), which the row of its block does not declare"]),
+        (of_the_engine, [f"{block}: launched gdn_forward ({ENGINE_KERNEL!r}), which the row of its block does not declare"]),
+        (of_the_block, [f"{recurrence}: launched attention_block_fp8_matmul ("]),
     ):
-        failed = checked(change)
-        assert not failed.ok and failed.kernels == "FAIL" and failed.lines[1].endswith("    FAIL"), change.__name__
-        assert any(sentence in line for line in failed.lines[2:]), (change.__name__, failed.lines[2:])
-        assert not any(line.startswith("    step ") for line in failed.lines[2:]), "a part is no step: the sentence stands under its part"
-    unobserved = checked(missing="this PyTorch build records no kernel activity")
-    assert unobserved.ok and unobserved.kernels == "NOT OBSERVED" and unobserved.judged == 0
-    assert unobserved.lines[1] == "  kernels  not observed: this PyTorch build records no kernel activity    NOT OBSERVED"
+        _, status, sentences = checked(change)
+        assert status == census.FAIL and len(sentences) == len(wanted_sentences), (change.__name__, sentences)
+        assert all(sentence.startswith(wanted) for sentence, wanted in zip(sentences, wanted_sentences)), (change.__name__, sentences)
+        assert sentences[0].endswith(between) or change not in (one_between, a_copy_between), sentences
+    unobserved = census.TracedPass.of(sites, [], "this PyTorch build records no kernel activity")
+    assert unobserved.judge() == (census.NOT_OBSERVED, [])
+    assert unobserved.summary() == "of a prompt pass not observed: this PyTorch build records no kernel activity"
 
-    # on a session: the route's own prompt, from a zero state; the CPU has no kernel activity records
+    # on a session: the first pass of the route's own prompt, traced from a zero state; the CPU has no kernel activity records
     tiny = _tiny_model()
     decode, routed = _pair(tiny, 2, 80)
     prompts = _prompts(2, 70)
     routed.prefill(prompts)
-    checks = tie_out.pass_kernel_check(routed, prompts)
-    assert (
-        checks.kernels == "NOT OBSERVED"
-        and checks.lines[0] == "kernels of a prompt fed in passes (2 sequences, a prompt of 70 tokens fed as 70 tokens; stack reference)"
-    )
-    parts, planned, launches, why = routed.traced_prompt
-    assert parts == [(0, 70)] and len(planned) == 1 and len(planned[0]) == len(routed.pass_model.wiring()) and launches == [] and why
-    assert routed.state.position == 0 and routed.prompt_record.prompt is None, "the session is left reset"
-    with pytest.raises(ValueError, match=r"^a traced prompt is fed in prompt passes; this session's prompt goes through route decode-step$"):
-        decode.trace_prompt(prompts)
-    with pytest.raises(ValueError, match=r"^a traced prompt is one prompt per sequence of this session \(2\), all of one non-zero length$"):
-        routed.trace_prompt(prompts[:1])
+    status, why, lines = tie_out.pass_kernel_check(routed)
+    assert status == census.NOT_OBSERVED and why and len(lines) == 1
+    assert lines[0] == f"  kernels, a pass   of a prompt pass not observed: {why} (2 x 70 tokens)    NOT OBSERVED"
+    assert routed.state.position == 0 and routed.prompt_record.prompt is None and routed.pass_tap is None, "the session is left reset"
+    assert not hasattr(Session, "trace_prompt"), "one traced pass a check: the whole prompt is not traced"

@@ -58,11 +58,15 @@ the blocks); a kernel row names the form of its entry at each of them (``DRAFT_P
 A prompt pass has a table of its own as well, ``PROMPT_PROVIDERS``: one row per block of the pass (``wiring.prompt_pass``),
 in every stack.  A pass feeds a chunk of a prompt, ``C`` tokens per sequence at once, at up to ``PASS_ROWS`` rows; its
 row-wise blocks are the step's blocks at those rows, a linear-attention layer is one block for its ``C`` steps and an
-attention layer one block from its 8-bit operand to its branch.  The attention layer runs on
+attention layer one block from its 8-bit operand to its branch.  Every block of it has a reference chain in every
+stack, and the table says so on that row; the decode steps behind a pass run on the rows of ``PROVIDERS``.  Two blocks
+have rows above their chain.  The recurrence of a linear-attention layer over a whole pass is one call of cuDNN
+Frontend's public gated delta-rule operation in its default form (``fe.gated_delta_net+torch_ref.gdn_chains``) where
+the row was run, between the chain's own conv, beta / alpha projection and gated norm; an override of the block
+(``linear_attention.prompt=torch_ref.gdn_prompt``) puts the pass back on the chain.  The attention layer runs on
 ``cudnn.GatedAttentionBlockFwd`` where that block has run at the model's widths (``_block_row``: compute capability
-10.0, the stacks ``native`` and ``fe-entries``, one sequence and four); every other block of a pass, and the attention
-layer everywhere else, is a reference chain, and the table says so on its row.  The decode steps behind a pass run on
-the rows of ``PROVIDERS``.
+10.0, the stacks ``native`` and ``fe-entries``, one sequence and four); an override of the block
+(``attention.prompt=torch_ref.attention_prompt``) puts the layer back on its chain.
 """
 
 from __future__ import annotations
@@ -900,15 +904,34 @@ def _block_row(sequences: int, tokens: int) -> ProviderRow:
     )
 
 
-#: the blocks of one prompt pass, in the order a pass over the published layers first calls them.  The last row of every
-#: block serves every stack and every GPU class: a reference chain, named as one in the table a run prints.  The two
-#: blocks a pass has and a step has not run the step's chains token by token at the step's own shapes, so what a pass
-#: leaves on the reference stack is what its tokens leave as decode steps, byte for byte
+#: the blocks of one prompt pass, in the order a pass over the published layers first calls them.  Every block has a row that serves every stack and every
+#: GPU class: a reference chain, named as one in the table a run prints.  The two blocks a pass has and a step has not
+#: run the step's chains token by token at the step's own shapes, so what a pass leaves on the reference stack is what
+#: its tokens leave as decode steps, byte for byte.  A row above a chain is a kernel row: it comes with its band, its
+#: twin and its lines in the checks of a pass (``tie_out.prompt_checks``)
 PROMPT_PROVIDERS = {
     "embedding": [ProviderRow(*ANY, "torch.index_select", EVERY, serves="any")],
     "add_norm_quantize": [_pass_row("torch_ref.add_norm_quantize")],
     "projection.fp8.in": [_pass_row("torch_ref.linear")],
-    "linear_attention.prompt": [_pass_row("torch_ref.gdn_prompt", "reference chain, the decode step's token by token")],
+    "linear_attention.prompt": [
+        # the recurrence of a whole pass in ONE call of cuDNN Frontend's public gated delta-rule operation, in its default
+        # form: the row names no field, so the operation's own ranking serves the call and a later default of it reaches
+        # the sample with no change here (``PLAN`` is the one field a row may name: the operation's ``plan_name``).  The
+        # conv, the beta / alpha projection and the gated norm + quantise around the call are the reference chain's.
+        # The head counts are the published model's; elsewhere the chain below serves
+        ProviderRow(
+            ("cc10.0",),  # the class the row has run on: kept as it is until the row is run on another class (the operation's own range is wider)
+            (1, None),
+            (2, None),
+            "fe.gated_delta_net+torch_ref.gdn_chains",
+            PROVIDER_STACKS,
+            serves=f"2 to {PASS_ROWS:,} rows, two tokens per sequence or more",
+            band="gdn_prompt_op",
+            rows=(2, PASS_ROWS),
+            widths=(("la_key_heads", 16), ("la_value_heads", 48), ("la_head_dim", 128)),
+        ),
+        _pass_row("torch_ref.gdn_prompt", "reference chain, the decode step's token by token"),
+    ],
     "projection.fp8.out": [_pass_row("torch_ref.linear")],
     "mlp.gate_up": [_pass_row("torch_ref.linear+torch_ref.silu_mul_quantize")],
     "mlp.down": [_pass_row("torch_ref.linear")],
@@ -1013,18 +1036,19 @@ LOGITS_BAND_UNITS = 4.0
 CHECKPOINT_LOGITS_BAND_UNITS = None
 
 
-def readme_table(calls: dict, stack: str = "fe-cublas", cc=(10, 0), table=None, titles=None, per: str = "step (64 layers)") -> str:
+def readme_table(calls: dict, stack: str = "fe-cublas", cc=(10, 0), table=None, titles=None, per: str = "step (64 layers)", tokens: int = 1) -> str:
     """The block table of the family README (markdown) for ``stack`` on compute capability ``cc``, with ``calls`` per step of
     the full model: per block the first row of the stack that serves the class in a step of one token per sequence -- the
     decode step -- with the form its entry is called in.  ``table`` and ``titles`` name another provider table of the
     family and its block titles (the drafter's: ``DRAFTER_PROVIDERS``, ``DRAFTER_BLOCK_TITLES``), and ``per`` what its
-    calls are counted over (``"pass"``)."""
+    calls are counted over (``"pass"``).  ``tokens``: the tokens per sequence of the call the table is of, where it is
+    not a decode step -- a prompt pass of that many (a row is of the table where its tokens range holds them)."""
     from ..providers import ENTRY_NAMES
 
     table, titles = PROVIDERS if table is None else table, BLOCK_TITLES if titles is None else titles
     lines = [f"| block | calls per {per} | provider key | entry [form] |", "|---|---|---|---|"]
     for block, rows in table.items():
-        row = next(r for r in rows if stack in r.stacks and r.serves_class(cc) and r.tokens[0] <= 1)
+        row = next(r for r in rows if stack in r.stacks and r.serves_class(cc) and r.tokens[0] <= tokens and (r.tokens[1] is None or tokens <= r.tokens[1]))
         forms = f" + one of {len(row.served)} forms, by call site" if row.sites else ""
         entry = ENTRY_NAMES[row.key] + form_text(row.form) + forms + (f", fallback: {row.fallback}" if row.fallback else "")
         lines.append(f"| {titles[block]} | {calls[block]} | `{row.key}` | {entry} |")

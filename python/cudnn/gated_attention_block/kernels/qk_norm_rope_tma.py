@@ -2126,7 +2126,7 @@ def run_qk_norm_rope_tma(
             if ten.device != q.device:
                 raise ValueError(f"{name} must be on {q.device} with q, got {ten.device}")
         n_blk, n_sft, n_tiles_mx = mx_tile_counts(batch, seq_len, r.h_q, r.h_kv)
-        # the persistent cap is the MX arm's RESIDENCY (5 / 6 CTAs per SM: norm / RoPE-only), never the bf16 tile's 8: a cap above
+        # the persistent cap is the MX arm's RESIDENCY (``mx_rebuild_ctas_per_sm``), never the bf16 tile's 8: a cap above
         # it runs a grid-stride tail (mx_rebuild_ctas_per_sm); r.ctas_per_sm still bounds it from above
         n_ctas = min(n_tiles_mx, multiprocessor_count(current_device()) * min(r.ctas_per_sm, mx_rebuild_ctas_per_sm(r.apply_norm)))
         q4, k4 = _bshd_view(q, batch, seq_len), _bshd_view(k, batch, seq_len)
