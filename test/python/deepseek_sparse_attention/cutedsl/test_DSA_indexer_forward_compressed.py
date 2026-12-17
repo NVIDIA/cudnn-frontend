@@ -278,6 +278,66 @@ def test_DSA_compressed_indexer_forward_thd_small_head_group_tails(precision):
 
 
 @pytest.mark.L0
+@torch_fork_set_rng(seed=53)
+@pytest.mark.parametrize("precision", ["bf16", "mxfp8"])
+def test_DSA_compressed_indexer_forward_thd_new_packing_reuses_kernels(precision, monkeypatch):
+    """Document packing changes the number of sequences and max_seqlen every step at a fixed token count; a new packing
+    reuses the compiled kernels and still selects the reference top-k."""
+    _require_sm100_indexer(precision)
+    DSA = pytest.importorskip("cudnn.deepseek_sparse_attention", reason="Environment not supported: cudnn[cutedsl] not installed").DSA
+    import cutlass.cute as cute
+
+    device = torch.device("cuda")
+    ratio, top_k, h_q, d = 4, 32, 4, 128
+    sm_scale = d**-0.5
+
+    def run(lengths, seed):
+        cu = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], dtype=torch.int32, device=device)
+        total = int(cu[-1])
+        q, q_deq, q_scale_logical = make_random_indexer_input(precision, (total, h_q, d), device=device, seed=seed)
+        k, k_deq, k_scale_logical = make_random_indexer_input(precision, (total, 1, d), device=device, seed=seed + 1)
+        w = torch.ones(total, h_q, dtype=torch.bfloat16, device=device)
+        scales = {}
+        if precision != "bf16":
+            q_scale, k_scale, cu_q_scale, cu_k_scale = pack_mxfp8_scales_thd(q_scale_logical, k_scale_logical, cu, cu, h_q)
+            scales = dict(precision=precision, q_scale=q_scale, k_scale=k_scale, cu_seqlens_q_scale_padded=cu_q_scale, cu_seqlens_k_scale_padded=cu_k_scale)
+        result = DSA.indexer_forward_top_k_wrapper(
+            q,
+            k,
+            w,
+            top_k=top_k,
+            ratio=ratio,
+            sm_scale=sm_scale,
+            cu_seqlens_q=cu,
+            cu_seqlens_k=cu,
+            max_seqlen_q=max(lengths),
+            max_seqlen_k=max(lengths),
+            topk_indices_global=False,
+            return_softmax=False,
+            deterministic=True,
+            **scales,
+        )
+        torch.cuda.synchronize()
+        return cu.tolist(), q_deq, k_deq, w, result
+
+    run([256, 384, 384], seed=101)  # warm both stages for this token count
+    compiles = []
+    real_compile = cute.compile
+    monkeypatch.setattr(cute, "compile", lambda *a, **kw: compiles.append(1) or real_compile(*a, **kw))
+    lengths = [640, 384]
+    cu, q_deq, k_deq, w, result = run(lengths, seed=103)
+    assert not compiles, f"a new packing recompiled {len(compiles)} kernel(s)"
+
+    tol = 1e-4 if precision == "bf16" else 1e-3
+    for batch in range(len(lengths)):
+        t0, t1 = cu[batch : batch + 2]
+        dense_ref = (
+            ref_indexer_forward(q_deq[t0:t1].unsqueeze(0), k_deq[t0:t1].unsqueeze(0), w[t0:t1].unsqueeze(0), ratio, compute_dtype=torch.float64) * sm_scale
+        )
+        _assert_topk_sets_match(dense_ref.squeeze(0), result["indices"][t0:t1], top_k, tie_tol=tol, logits=result["logits"][t0:t1])
+
+
+@pytest.mark.L0
 @torch_fork_set_rng(seed=47)
 @pytest.mark.parametrize("layout", ["bshd", "thd"])
 def test_DSA_compressed_indexer_forward_q_tail_past_the_last_complete_block(layout):

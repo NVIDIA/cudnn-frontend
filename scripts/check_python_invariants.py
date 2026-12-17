@@ -10,6 +10,8 @@ python files). Exit status 1 when any file violates a rule:
 * kernel-name-prefix (python/cudnn/AGENTS.md Rule 6): under ``KERNEL_PREFIX_ROOTS``,
   every ``@cute.kernel`` / ``@cute.experimental.kernel`` definition is followed
   immediately by ``<name>.set_name_prefix("cudnn", ...)``.
+* cutlass-symbol (Rule 6): no call in python/cudnn passes ``remove_cutlass_symbol``
+  other than a literal False; ptxas generates different code once "cutlass" leaves the symbol.
 * device-0: no ``get_device_properties(0)`` / ``get_device_capability(0)`` in
   python/cudnn; the graph API builds for the device in scope. A line that must
   name device 0 carries ``# allow-device-0`` with the reason next to it.
@@ -71,6 +73,8 @@ KERNEL_PREFIX_ROOTS = (
     "python/cudnn/attention_prepare/",
     "python/cudnn/conv/",
     "python/cudnn/gemm/",
+    "python/cudnn/moe/batch_invariant/",
+    "python/cudnn/linear_attention/batch_invariant/",
     "python/cudnn/norm/",
     "python/cudnn/sdpa/",
     "python/cudnn/engram/",
@@ -81,6 +85,7 @@ KERNEL_PREFIX_ROOTS = (
     "python/cudnn/linear_attention/frost/common/state_snapshot.py",
     "python/cudnn/linear_attention/frost/common/head_wave.py",
 )
+
 
 DEVICE0_ROOT = "python/cudnn/"
 DEVICE0_PRAGMA = "# allow-device-0"
@@ -159,6 +164,23 @@ def _is_cudnn_name_prefix(statement, kernel_name: str) -> bool:
     if _dotted_name(call.func) != f"{kernel_name}.set_name_prefix":
         return False
     return len(call.args) == 1 and isinstance(call.args[0], ast.Constant) and call.args[0].value == "cudnn"
+
+
+def cutlass_symbol_removals(tree: ast.AST) -> list:
+    """Lines of calls passing ``remove_cutlass_symbol`` as anything but a literal False, by keyword or ``**{...}``."""
+    lines = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        for kw in node.keywords:
+            if kw.arg == "remove_cutlass_symbol":
+                values = [kw.value]
+            elif kw.arg is None and isinstance(kw.value, ast.Dict):
+                values = [v for k, v in zip(kw.value.keys, kw.value.values) if isinstance(k, ast.Constant) and k.value == "remove_cutlass_symbol"]
+            else:
+                continue
+            lines += [v.lineno for v in values if not (isinstance(v, ast.Constant) and v.value is False)]
+    return sorted(lines)
 
 
 def missing_name_prefixes(tree: ast.AST, scope: tuple = ()) -> list:
@@ -290,7 +312,7 @@ def check_file(path: str, text: str) -> list:
         tree = ast.parse(text, filename=rel)
     except SyntaxError as exc:
         return [f"{rel}:{exc.lineno}: cannot parse: {exc.msg}"]
-    errors = []
+    errors = [f'{rel}:{line}: keep "cutlass" in the kernel symbol: drop remove_cutlass_symbol=True (Rule 6)' for line in cutlass_symbol_removals(tree)]
     if in_prefix_root:
         for offender in missing_name_prefixes(tree):
             line, name = offender.split(":", 1)
@@ -595,6 +617,33 @@ def gemm_template_errors(root: Path) -> list:
     return errors + moe_swap_ab_errors(texts)
 
 
+def lean_shortcut_errors(root: Path) -> list:
+    lean_dirs = sorted(root.glob("test/python/**/lean"))
+    errors = []
+    for lean_dir in lean_dirs:
+        axioms_path = lean_dir / "Axioms.lean"
+        allow_native_decide = set()
+        if axioms_path.exists():
+            axioms_text = axioms_path.read_text(encoding="utf-8")
+            # `Axioms.lean` explicitly enumerates any named theorems allowed to use `native_decide` (`BIK.<name>`).
+            allow_native_decide = set(re.findall(r"``(?:[A-Za-z0-9_]+\.)*([A-Za-z0-9_]+)", axioms_text))
+        for path in sorted(p for p in lean_dir.rglob("*.lean") if ".lake" not in p.parts):
+            if path.name == "Axioms.lean":
+                continue
+            text = path.read_text(encoding="utf-8")
+            text = re.sub(r"/-.*?-/", " ", text, flags=re.DOTALL)
+            text = re.sub(r"--[^\n]*", " ", text)
+            for m in re.finditer(r"\b(sorry|admit)\b", text):
+                errors.append(f"{path.as_posix()}: forbidden Lean proof shortcut {m.group(1)!r}")
+            for m in re.finditer(r"\bnative_decide\b", text):
+                prefix = text[: m.start()]
+                theorems = re.findall(r"\btheorem\s+([A-Za-z0-9_']+)", prefix)
+                thm = theorems[-1] if theorems else None
+                if thm not in allow_native_decide:
+                    errors.append(f"{path.as_posix()}: forbidden Lean proof shortcut 'native_decide' (theorem {thm!r} not allowlisted in Axioms.lean)")
+    return errors
+
+
 def main(argv: list) -> int:
     errors = []
     for path in argv:
@@ -602,6 +651,8 @@ def main(argv: list) -> int:
             errors.extend(check_file(path, Path(path).read_text(encoding="utf-8")))
     if any(Path(p).as_posix().removeprefix("./").startswith(GEMM_ROOT) for p in argv):
         errors.extend(gemm_template_errors(Path(".")))
+    if any("batch_invariant" in Path(p).as_posix() for p in argv):
+        errors.extend(lean_shortcut_errors(Path(".")))
     for error in errors:
         print(error)
     return 1 if errors else 0

@@ -1146,6 +1146,7 @@ def kernel(cfg: cutlass.Constexpr, x: cute.Tensor, ...):
 | `"sum"` | the thread's partial sum | required, one of `SUM_ORDERS` | the row total | `warps` |
 | `"max"` | the thread's maximum (usually of magnitudes) | `None` | the row maximum | `warps` |
 | `"max_index"` | `(best value, its index)`, with `index_limit=` | `None` | the maximum and the lowest index that holds it | `2 * warps` |
+| `"sum_pair"` | `(first partial sum, second partial sum)` | `"ascending"` | the two row totals, each with the bits `"sum"` returns for its value | `2 * warps` |
 
 Contract:
 
@@ -1161,6 +1162,26 @@ Contract:
   added). It serves a kernel whose bytes follow a reference that reduces in
   that order, and exists for a power-of-two warp count only: any other count
   is refused at trace time.
+- **Two sums at one point are one call.** `kind="sum_pair"` reduces two
+  partial sums per thread behind ONE barrier: lane 0 of each warp stores both
+  warp sums (words `warp` and `warps + warp`), every thread issues the
+  barrier once, and both second levels run behind it. Each total is the
+  `"ascending"` tree of its own value -- the same additions in the same
+  pairing as a `"sum"` call, so the bytes do not move. It is built for
+  `"ascending"`; `"descending"` is refused at trace time. Two separate
+  `"sum"` calls on values that do not depend on each other are not
+  equivalent in the compiled kernel: nothing in front of the second call's
+  barrier reads the first call's slot loads, so the compiler may place that
+  read behind it (seen in the disassembly of the norm pair kernel on every
+  target, with the read in front of the barrier in the PTX). A slot load
+  left unread across a barrier is the shape `tile_dsl.consume` exists to
+  rule out for refilled stages; the pair form removes the site.
+- **A reduction that follows another consumes it.** Where a kernel issues a
+  second `block_reduce` (a row maximum behind a row sum), the value lane 0
+  stores for the second call must depend on the first call's result -- a
+  maximum of values normalized by the row sum does. That store sits in front
+  of the second barrier, and it is what keeps the read of the first call's
+  loads in front of it.
 - **An entry names its order.** A kernel that documents a byte contract states
   the order in its module text and at the call; moving a landed kernel to the
   other order is a numerical change with new goldens, never a refactor.
@@ -1196,16 +1217,20 @@ Contract:
   maximum; `index_limit` is a Python int above every index.
 - **Refusals are trace-time `ValueError`s** raised in plain Python before any
   operation is emitted: an unknown kind or order, an order given to a
-  maximum, a warp count outside 1 .. 32, a missing `index_limit`.
+  maximum, a warp count outside 1 .. 32, a missing `index_limit`, a pair of
+  sums in another order than `"ascending"` or with a value that is not a pair.
 - **Check a new call site** by its rendering (the shuffle offsets in program
   order, one barrier, one slot store and load per reduction:
   `test_rendering_of_every_primitive` in
   `test/python/sdpa/frost/test_tile_dsl_rowwise.py` is the pattern) and by a
   bitwise reference of the tree it asked for
   (`test_block_sum_is_the_documented_tree`: three row classes that tell the
-  two levels of the tree apart). A kernel that adopts the primitive without a
-  numerical change renders every form for every target before and after, with
-  one explicit `PYTHONHASHSEED`, and compares the cubin md5.
+  two levels of the tree apart; `test_block_sum_pair_is_two_block_sums` for
+  the pair), and, where the kernel holds more than one thread-block barrier,
+  by its disassembly: every slot load is read in front of the next barrier.
+  A kernel that adopts the primitive without a numerical change renders every
+  form for every target before and after, with one explicit `PYTHONHASHSEED`,
+  and compares the cubin md5.
 
 The module also holds the row helpers of an eight-element-per-thread kernel,
 each a composition of `tile_dsl.pointwise` and `tile_dsl.tma` helpers with the
@@ -1221,6 +1246,16 @@ fp32(1 / (448 * 512)))` and `inv = div.rn(1, scale)`: the per-row FP8 scale
 and its reciprocal, two IEEE divisions). The FP8 row quantization decode
 kernel (`row_quantize/frost/kernel/row_quantize_fp8_decode_f16.py`) is these
 helpers around one `block_reduce(..., kind="max", order=None)`.
+A reduction that closes inside a warp uses
+`lane_group_sum_ascending(value, lanes)`: the sum over each aligned group of
+`lanes` consecutive lanes (a power of two in 2 .. 32), in every lane of the
+group, by butterflies with the offsets 1, 2, 4, ... -- the balanced tree in
+lane order, the first level of `block_reduce(..., order="ascending")` cut
+at the group; no slot array and no barrier. The pairing is part of the
+bytes (`tile_dsl.pointwise.lane_group_sum` pairs in the opposite order). The
+gated RMSNorm + quantize prefill kernel
+(`norm/frost/kernel/gated_norm_quant_prefill_f16.py`) sums each head of 128
+with it: sixteen lanes of eight elements.
 One helper serves a sixteen-element-per-thread kernel:
 `row_store16_e2m1(addr, values, encode)` (the E2M1 codes of
 `values[j] * encode` as one 64-bit store, the code of `values[j]` in nibble
@@ -1354,9 +1389,12 @@ block scale in the 128 x 4 layout of a padded `rows x columns` scale matrix is
     allocation's, with that stream held behind pending work
     (`test/python/init_order_schedules.py`). On the helper today:
     `AddNormQuantDecode`, `AttentionPrepareDecode`, `AttentionGateQuantDecode`,
+    `AttentionGateRowQuantDecode`,
+    `NormPairQuantDecode`,
     `RowArgmaxDecode`, `RowQuantizeFp8Decode`; `SharedExpertDecode`,
     `RowQuantizeFp4Decode` (they allocate: record and order);
-    `Fp8ProjectionDecode`, `SwigluFp4Decode` (they own nothing: order).
+    `Fp8ProjectionDecode`, `SwigluFp4Decode`,
+    `GatedNormQuantPrefill` (they own nothing: order).
     Not yet, to follow in a separate change: `GdnDecodeFused`, `GdnVerifyFused`
     (they allocate: record and order). Until then the caller orders (allocates
     on the stream its calls run on, or orders that stream behind the allocating

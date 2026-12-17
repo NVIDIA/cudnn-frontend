@@ -1048,7 +1048,7 @@ def qsa_bwd_sparse_query_kernel(
         prims.tcgen05_dealloc(prims.make_tmem_ptr(tmem_raw, F32), TM_COLS, group="cta_1")
 
 
-qsa_bwd_sparse_query_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+qsa_bwd_sparse_query_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -1615,7 +1615,7 @@ def qsa_bwd_sparse_key_kernel(
         prims.tcgen05_dealloc(prims.make_tmem_ptr(tmem_raw, F32), 128, group="cta_1")
 
 
-qsa_bwd_sparse_key_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+qsa_bwd_sparse_key_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -1765,7 +1765,7 @@ def qsa_bwd_prep_kernel(
         (p_dense_sync + it * 4).store(zi, alignment=16)
 
 
-qsa_bwd_prep_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+qsa_bwd_prep_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -2041,7 +2041,7 @@ def qsa_bwd_seq_scan_kernel(
         acc = acc + _sparse_queries((p_cu + d).load(), (p_cu + d + 1).load(), Q0)
 
 
-qsa_bwd_seq_scan_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+qsa_bwd_seq_scan_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -2109,7 +2109,7 @@ def qsa_bwd_seq_fill_kernel(
             (g_first_group.iterator.raw_ptr() + t // DP_TT).store(I32(2**31 - 1))
 
 
-qsa_bwd_seq_fill_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+qsa_bwd_seq_fill_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -2161,7 +2161,7 @@ def qsa_bwd_window_kernel(
         window_count[0] = count
 
 
-qsa_bwd_window_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+qsa_bwd_window_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -2293,7 +2293,7 @@ def qsa_bwd_partition_kernel(
                 (p_sparse_pass_offsets + (j * POS + pp + 1)).store(off)
 
 
-qsa_bwd_partition_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+qsa_bwd_partition_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -2530,7 +2530,7 @@ def qsa_bwd_index_scan_kernel(
                 (p_count + 1).store(second)
 
 
-qsa_bwd_index_scan_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+qsa_bwd_index_scan_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -2601,7 +2601,7 @@ def qsa_bwd_index_fill_kernel(
             (p_slot_queries + pos).store(qi)
 
 
-qsa_bwd_index_fill_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+qsa_bwd_index_fill_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -2728,7 +2728,7 @@ def qsa_bwd_bitmap_kernel(
                     (p_dq_acc + (qi * HQD + v * 8)).store(nanv, alignment=16)
 
 
-qsa_bwd_bitmap_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+qsa_bwd_bitmap_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -2801,7 +2801,7 @@ def qsa_bwd_finalize_kernel(
         (p_dq + it * 8).store((p_dq_acc + it * 8).load(count=8, alignment=16).to(g_dq.element_type), alignment=16)
 
 
-qsa_bwd_finalize_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+qsa_bwd_finalize_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -3840,7 +3840,7 @@ def qsa_bwd_dense_pair_kernel(
                 prims.griddepcontrol("wait")
 
 
-qsa_bwd_dense_pair_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+qsa_bwd_dense_pair_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

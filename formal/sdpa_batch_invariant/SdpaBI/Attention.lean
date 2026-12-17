@@ -14,6 +14,8 @@ differs in the walk order, the lazy max in scaled units and the exp2 columns, se
 (`online_softmax_bi`, `bi_merge_state`, `bi_normalize`). The model is per logical row: the row's identity (its query token
 and head, hence its own K and V) is the leaf index of every score and value term, so the theorems quantify over every row.
 A causal row at position `p` sees the keys `[lo, p + 1)` (`lo` from the optional window); a non-causal row sees `[0, kvLen)`.
+Under the SM100 class's per-row `key_mask` a key of that range is visible only if the row's keep bit is set; the tiles and
+chunks the row walks stay those of the range, so they never depend on the mask's bits.
 
 Per row and output column `d`, with `c = scale * log2(e)` and `nc = -c`:
 
@@ -99,12 +101,13 @@ structure Params where
   lazy : Bool
   e2e : Bool
   th : Bool
+  keep : Option Nat
 
 def loOf (p : Nat) (win : Int) : Nat := if win < 0 then 0 else ((p : Int) - win).toNat
 def loMode (causal : Bool) (p : Nat) (win : Int) : Nat := if causal then loOf p win else 0
 def LMode (causal : Bool) (p kvLen : Nat) : Nat := if causal then p + 1 else kvLen
 
-/-- What the dataflow reads of a row: the class data, its visible range `[lo, L)` and its identity. -/
+/-- What the dataflow reads of a row: the class data, its range `[lo, L)`, its keep bits and its identity. -/
 structure Core where
   tbits : Nat
   cpt : Nat
@@ -117,16 +120,22 @@ structure Core where
   lazy : Bool
   e2e : Bool
   th : Bool
+  keep : Option Nat
 
 def Params.lo (P : Params) : Nat := loMode P.causal P.p P.win
 def Params.L (P : Params) : Nat := LMode P.causal P.p P.kvLen
-def Params.core (P : Params) : Core := ⟨P.tbits, P.cpt, P.sumOrder, P.lo, P.L, P.row, P.d, P.asc, P.lazy, P.e2e, P.th⟩
+def Params.core (P : Params) : Core := ⟨P.tbits, P.cpt, P.sumOrder, P.lo, P.L, P.row, P.d, P.asc, P.lazy, P.e2e, P.th, P.keep⟩
 
 def Core.T (G : Core) : Nat := 2 ^ G.tbits
 
 /-! The geometry over the raw fields it reads, so the row id and the output column visibly do not enter. -/
 
 def visibleR (lo L k : Nat) : Bool := decide (lo ≤ k ∧ k < L)
+
+/-- The row's `key_mask` keep bit of key `k` (bit `k` of the row's words); `none`: no `key_mask`, every key kept. -/
+def keepR : Option Nat → Nat → Bool
+  | none, _ => true
+  | some w, k => w.testBit k
 
 def tilePresentR (tbits lo L t : Nat) : Bool := (List.range (2 ^ tbits)).any (fun i => visibleR lo L (t * 2 ^ tbits + i))
 
@@ -138,7 +147,8 @@ def tilesOfChunkR (tbits cpt lo L j : Nat) : List Nat :=
 def presentChunksR (tbits cpt lo L : Nat) : List Nat :=
   (List.range (if cpt = 0 then 1 else (nTilesR tbits L + cpt - 1) / cpt)).filter (fun j => !(tilesOfChunkR tbits cpt lo L j).isEmpty)
 
-def Core.visible (G : Core) (k : Nat) : Bool := visibleR G.lo G.L k
+/-- A key is visible if it is in the row's range and kept; the walk (`tilesOfChunk`, `presentChunks`) reads the range only. -/
+def Core.visible (G : Core) (k : Nat) : Bool := visibleR G.lo G.L k && keepR G.keep k
 def Core.tilesOfChunk (G : Core) (j : Nat) : List Nat := tilesOfChunkR G.tbits G.cpt G.lo G.L j
 def Core.presentChunks (G : Core) : List Nat := presentChunksR G.tbits G.cpt G.lo G.L
 
@@ -290,6 +300,43 @@ theorem tiles_absolute (P Q : Params) (j : Nat) (hp : P.p = Q.p) (hw : P.win = Q
     P.tilesOfChunk j = Q.tilesOfChunk j := by
   simp only [Params.tilesOfChunk, Params.core, Params.lo, Params.L, Core.tilesOfChunk, hp, hw, hT, hC, hm, hk]
 
+/-- **The walk ignores `key_mask`**: a row's present chunks and the tiles of each are those of its range, whatever its keep
+bits; the bits reach only the visibility of each key inside the walked tiles. -/
+theorem walk_ignores_keep (P : Params) (keep : Option Nat) :
+    { P with keep := keep }.presentChunks = P.presentChunks ∧
+      ∀ j, { P with keep := keep }.tilesOfChunk j = P.tilesOfChunk j :=
+  ⟨rfl, fun _ => rfl⟩
+
+/-- Without `key_mask` the visible keys are the range. -/
+theorem visible_no_keep (G : Core) (h : G.keep = none) (k : Nat) : G.visible k = visibleR G.lo G.L k := by
+  simp [Core.visible, h, keepR]
+
+/-- **A `key_mask` that keeps the row's whole range is no mask**: the fused state, and so output, Stats and the sink
+terms, equal the unmasked row's. -/
+theorem fused_keep_all (G : Core) (w : Nat) (h : ∀ k, visibleR G.lo G.L k = true → w.testBit k = true) :
+    fused { G with keep := some w } = fused { G with keep := none } := by
+  have hv : Core.visible { G with keep := some w } = Core.visible { G with keep := none } := by
+    funext k
+    cases hr : visibleR G.lo G.L k
+    · simp [Core.visible, hr]
+    · simp [Core.visible, keepR, hr, h k hr]
+  have hs : tileStep { G with keep := some w } = tileStep { G with keep := none } := by
+    funext st t
+    unfold tileStep Core.scoreOf Core.operands
+    rw [hv]
+    rfl
+  unfold fused chunkState
+  rw [hs]
+  rfl
+
+theorem keep_all_terms (P : Params) (w : Nat) (h : ∀ k, visibleR P.lo P.L k = true → w.testBit k = true) :
+    output { P with keep := some w } = output { P with keep := none } ∧
+      lse2 { P with keep := some w } = lse2 { P with keep := none } ∧
+      outputSink { P with keep := some w } = outputSink { P with keep := none } ∧
+      lse2Sink { P with keep := some w } = lse2Sink { P with keep := none } := by
+  have hf : fused { P with keep := some w }.core = fused { P with keep := none }.core := fused_keep_all P.core w h
+  simp only [output, lse2, outputSink, lse2Sink, hf, and_self]
+
 /-! ## The split placement: one chunk per CTA, an index-addressed workspace, the ordered fixup -/
 
 /-- Slot `j` of the workspace holds chunk `j`'s state, whatever CTA `σ` computed it on. -/
@@ -319,12 +366,14 @@ theorem mergeScaled_not_assoc :
 
 /-! ## The launch model -/
 
-/-- A row of a launch: the token's absolute position, its request's key count, its head and its row id. -/
+/-- A row of a launch: the token's absolute position, its request's key count, its head, its row id and its `key_mask`
+keep bits (`none` without `key_mask`). -/
 structure Row where
   p : Nat
   kvLen : Nat
   h : Nat
   row : Nat
+  keep : Option Nat := none
   deriving DecidableEq, Repr
 
 /-- The class data of a launch: tile bits, tiles per chunk, the row-sum order, the window, the mask mode, the walk
@@ -341,7 +390,7 @@ structure Class where
   th : Bool
 
 def Class.params (K : Class) (d : Nat) (r : Row) : Params :=
-  ⟨K.tbits, K.cpt, K.sumOrder, r.p, K.win, r.row, d, K.causal, r.kvLen, K.asc, K.lazy, K.e2e, K.th⟩
+  ⟨K.tbits, K.cpt, K.sumOrder, r.p, K.win, r.row, d, K.causal, r.kvLen, K.asc, K.lazy, K.e2e, K.th, r.keep⟩
 
 def rowOutput (K : Class) (d : Nat) (r : Row) : ATerm := output (K.params d r)
 def rowLse (K : Class) (r : Row) : ATerm := lse2 (K.params 0 r)
@@ -350,33 +399,33 @@ def rowLseSink (K : Class) (r : Row) : ATerm := lse2Sink (K.params 0 r)
 
 /-- Row `i` of a segment whose query tokens end at key `kv_len` (bottom-right causal): position `kv_len - q_len + i`.
 A full prefill, a chunked prefill and a multi-token decode step are all segments. -/
-def segmentRow (kv_len q_len i h row : Nat) : Row := ⟨kv_len - q_len + i, kv_len, h, row⟩
+def segmentRow (kv_len q_len i h row : Nat) (keep : Option Nat := none) : Row := ⟨kv_len - q_len + i, kv_len, h, row, keep⟩
 
 /-- A decode step for a request with `kv_len` keys: the token at position `kv_len - 1`. -/
-def decodeRow (kv_len h row : Nat) : Row := ⟨kv_len - 1, kv_len, h, row⟩
+def decodeRow (kv_len h row : Nat) (keep : Option Nat := none) : Row := ⟨kv_len - 1, kv_len, h, row, keep⟩
 
 /-- **Prefill == decode, causal class.** Row `i` of any segment and the decode step at the same position have the same
 term, so a full prefill, a chunked prefill, a multi-token decode and a decode step agree; dense, ragged and paged K/V hand
 the kernel the same keys at the same positions, so they are the same rows of this model. -/
-theorem prefill_decode_agree (K : Class) (hc : K.causal = true) (d kv_len q_len i h row : Nat) :
-    rowOutput K d (segmentRow kv_len q_len i h row) = rowOutput K d (decodeRow (kv_len - q_len + i + 1) h row) := by
+theorem prefill_decode_agree (K : Class) (hc : K.causal = true) (d kv_len q_len i h row : Nat) (keep : Option Nat) :
+    rowOutput K d (segmentRow kv_len q_len i h row keep) = rowOutput K d (decodeRow (kv_len - q_len + i + 1) h row keep) := by
   simp [rowOutput, Class.params, segmentRow, decodeRow, output, Params.core, Params.L, Params.lo, LMode, loMode, hc]
 
-theorem lse_prefill_decode_agree (K : Class) (hc : K.causal = true) (kv_len q_len i h row : Nat) :
-    rowLse K (segmentRow kv_len q_len i h row) = rowLse K (decodeRow (kv_len - q_len + i + 1) h row) := by
+theorem lse_prefill_decode_agree (K : Class) (hc : K.causal = true) (kv_len q_len i h row : Nat) (keep : Option Nat) :
+    rowLse K (segmentRow kv_len q_len i h row keep) = rowLse K (decodeRow (kv_len - q_len + i + 1) h row keep) := by
   simp [rowLse, Class.params, segmentRow, decodeRow, lse2, Params.core, Params.L, Params.lo, LMode, loMode, hc]
 
-theorem sink_prefill_decode_agree (K : Class) (hc : K.causal = true) (d kv_len q_len i h row : Nat) :
-    rowOutputSink K d (segmentRow kv_len q_len i h row) = rowOutputSink K d (decodeRow (kv_len - q_len + i + 1) h row) ∧
-    rowLseSink K (segmentRow kv_len q_len i h row) = rowLseSink K (decodeRow (kv_len - q_len + i + 1) h row) := by
+theorem sink_prefill_decode_agree (K : Class) (hc : K.causal = true) (d kv_len q_len i h row : Nat) (keep : Option Nat) :
+    rowOutputSink K d (segmentRow kv_len q_len i h row keep) = rowOutputSink K d (decodeRow (kv_len - q_len + i + 1) h row keep) ∧
+    rowLseSink K (segmentRow kv_len q_len i h row keep) = rowLseSink K (decodeRow (kv_len - q_len + i + 1) h row keep) := by
   constructor <;>
     simp [rowOutputSink, rowLseSink, Class.params, segmentRow, decodeRow, outputSink, lse2Sink, Params.core, Params.L,
       Params.lo, LMode, loMode, hc]
 
 /-- **Prefill == multi-token decode, non-causal class**: every token of a request has its request's term, whichever
 segment it sits in. -/
-theorem prefill_decode_agree_noncausal (K : Class) (hc : K.causal = false) (d kv_len q_len q_len' i j h row : Nat) :
-    rowOutput K d (segmentRow kv_len q_len i h row) = rowOutput K d (segmentRow kv_len q_len' j h row) := by
+theorem prefill_decode_agree_noncausal (K : Class) (hc : K.causal = false) (d kv_len q_len q_len' i j h row : Nat)
+    (keep : Option Nat) : rowOutput K d (segmentRow kv_len q_len i h row keep) = rowOutput K d (segmentRow kv_len q_len' j h row keep) := by
   simp [rowOutput, Class.params, segmentRow, output, Params.core, Params.L, Params.lo, LMode, loMode, hc]
 
 /-- The launch applies the per-row term to every row; there is no batch parameter inside. -/

@@ -531,6 +531,7 @@ for key, pat in {
 """
 
 
+@pytest.mark.host_only(80)
 @requires_dsl
 @pytest.mark.parametrize("arch", ["sm_100a", "sm_107a"])
 @pytest.mark.parametrize("form", ["auto", "off", "walk"])

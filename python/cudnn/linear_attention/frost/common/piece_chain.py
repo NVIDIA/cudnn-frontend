@@ -54,8 +54,9 @@ from cudnn.frost.tile_dsl.tma import (
     st_shared_v2,
     st_shared_v4,
 )
+from cudnn.frost.pdl import graph_pdl_default
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 
 CHAIN_MIN_PIECES = 3
 CHAIN_MIN_PIECES_REVERSE = 2

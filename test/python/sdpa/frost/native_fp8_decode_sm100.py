@@ -34,11 +34,26 @@ def _observe_loader(monkeypatch):
     return loaded
 
 
-def _assert_decode(mod, *, envelope=False):
+def _assert_decode(mod, *, envelope=False, cols=8, n_q=16):
     expected = "sm100/d128_fp8_swap_ab/kernel.py" if envelope else "sm100/d128_fp8_swap_ab/kernel.py"
     assert mod.__file__.endswith(expected)
     assert mod.FROST_SOURCE_DIGEST
-    assert (mod.TILE_K, mod.TILE_O, mod.N_Q, mod.COLS, mod.STAGES) == (128, 128, 16, 8, 5)
+    assert (mod.TILE_K, mod.TILE_O, mod.N_Q, mod.COLS, mod.STAGES) == (128, 128, n_q, cols, 5)
+
+
+def _d64_auto_tile(sq, group):
+    """(MMA columns, live columns per sixteen-column group) of the automatic paged D64 swap-AB route, or None for multi-Q:
+    up to 32 packed rows of a group dividing sixteen on cc 10.0, up to 8 elsewhere."""
+    rows = sq * group
+    if torch.cuda.get_device_capability() == (10, 0) and 8 % group == 0 and rows <= 32:
+        return (32, 16) if rows > 16 else (16, 16) if rows > 8 else (16, 8)
+    return (16, 8) if rows <= 8 else None
+
+
+def _live_columns(sq, group, d):
+    """Sixteen live columns for nine to sixteen packed D128 rows on cc 10.0 (a group dividing sixteen), eight otherwise."""
+    sixteen = d == 128 and 8 < sq * group <= 16 and 16 % group == 0 and torch.cuda.get_device_capability() == (10, 0)
+    return 16 if sixteen else 8
 
 
 @pytest.mark.parametrize(
@@ -59,6 +74,11 @@ def _assert_decode(mod, *, envelope=False):
         ("e4m3", torch.float8_e4m3fn, 3, 8, 1, True, True, 64),
         ("e5m2", torch.bfloat16, 4, 8, 4, True, False, 64),
         ("e4m3", torch.float16, 9, 2, 1, False, True, 64),
+        ("e4m3", torch.float8_e4m3fn, 2, 8, 1, True, True, 128),
+        ("e5m2", torch.bfloat16, 2, 8, 4, True, False, 128),
+        ("e4m3", torch.bfloat16, 4, 4, 4, True, True, 128),
+        ("e4m3", torch.float16, 3, 4, 1, False, False, 128),
+        ("e5m2", torch.float8_e5m2, 1, 16, 4, True, True, 128),
     ],
 )
 def test_native_fp8_decode_graph(in_key, out_dtype, sq, group, split, stats, hnd, d, monkeypatch):
@@ -92,7 +112,7 @@ def test_native_fp8_decode_graph(in_key, out_dtype, sq, group, split, stats, hnd
     prepared = graph._compiled_plans[graph._plan_index]._prepared
     assert prepared is not None
     mod = loaded[-1]
-    _assert_decode(mod)
+    _assert_decode(mod, cols=_live_columns(sq, group, d))
     row["geometry"] = dict(m=mod.TILE_N, n=mod.N_Q, threads=mod.CFG.THREADS_PER_CTA, tmem_cols=mod.TMEM_COLS)
     row["workspace_bytes"] = ws.numel()
     row["engine"], knobs = graph.get_engine_and_knobs_at_index(graph._plan_index)
@@ -243,14 +263,19 @@ def test_native_fp8_decode_features(feature, monkeypatch):
         explicit_swap_ab=1 if d <= 64 else None,
         **kwargs,
     )
-    _assert_decode(loaded[-1], envelope=d != dv or d not in (64, 128))
+    n_q, cols = (_d64_auto_tile(sq, group) or (16, 8)) if feature.startswith("d64_mtp") else (16, 8)
+    _assert_decode(loaded[-1], envelope=d != dv or d not in (64, 128), n_q=n_q, cols=cols)
 
 
 @pytest.mark.parametrize("split", [1, 4])
-@pytest.mark.parametrize("sq,group", [(1, 8), (2, 4)])
+@pytest.mark.parametrize("sq,group", [(1, 8), (2, 4), (2, 8), (3, 4), (4, 8)])
 def test_d64_paged_decode_takes_swap_ab_with_sink_and_window(sq, group, split, monkeypatch):
-    """Paged D64 decode with every live row in one eight-column unit takes the swap-AB tile without a swap-AB request,
-    on cc 10.0 and cc 10.3, with a sink and a window together (the split walks the window-clipped range)."""
+    """Paged D64 decode with every live row in one swap-AB unit takes the swap-AB tile without a swap-AB request, with a sink
+    and a window together (the split walks the window-clipped range): up to 8 packed rows on cc 10.0 and cc 10.3, up to 32
+    on cc 10.0 (sixteen live columns per group, two groups past 16 rows)."""
+    tile = _d64_auto_tile(sq, group)
+    if tile is None:
+        pytest.skip("more than eight packed rows run multi-Q on this part")
     loaded = _observe_loader(monkeypatch)
     paged._run_graph_fp8(
         3,
@@ -272,14 +297,40 @@ def test_d64_paged_decode_takes_swap_ab_with_sink_and_window(sq, group, split, m
         explicit_split=split,
         explicit_cga=1,
     )
-    _assert_decode(loaded[-1])
+    _assert_decode(loaded[-1], n_q=tile[0], cols=tile[1])
 
 
-@pytest.mark.parametrize("sq,group,cga,d", [(1, 16, 1, 128), (9, 1, 1, 128), (1, 8, 2, 128), (5, 8, 1, 64), (33, 1, 1, 64), (1, 16, 1, 64)])
+@pytest.mark.parametrize("sq,group,cga,d", [(1, 32, 1, 128), (17, 1, 1, 128), (3, 8, 1, 128), (1, 8, 2, 128), (5, 8, 1, 64), (33, 1, 1, 64), (1, 16, 1, 64)])
 def test_native_fp8_decode_route_boundaries(sq, group, cga, d, monkeypatch):
     loaded = _observe_loader(monkeypatch)
     paged._run_graph_fp8(2, 2 * group, 2, d, 16, 9, [129, 77], True, s_q=sq, explicit_pack=True, explicit_split=1, explicit_cga=cga)
     assert loaded[-1].__file__.endswith(("sm100/d128_fp8_multi_q/kernel.py", "sm100/d128_fp8_dual_kv/kernel.py"))
+
+
+@pytest.mark.parametrize("page", [16, 32, 64, 128, 256])
+@pytest.mark.parametrize("split", [1, 4])
+def test_native_fp8_decode_page_chunks(page, split, monkeypatch):
+    """The TMA warp reads paged block-table entries one warp-wide chunk ahead of the loads: caches spanning several
+    chunks (and a partial last one), split ranges starting mid-chunk and a V table distinct from K's."""
+    loaded = _observe_loader(monkeypatch)
+    lens = [9000, 4100, 129, 1]
+    torch.manual_seed(31)
+    paged._run_graph_fp8(
+        4,
+        16,
+        2,
+        128,
+        page,
+        -(-max(lens) // page) + 1,
+        lens,
+        True,
+        out_dt=torch.bfloat16,
+        explicit_split=split,
+        explicit_pack=True,
+        explicit_cga=1,
+        v_table_layout="strided",
+    )
+    _assert_decode(loaded[-1])
 
 
 @pytest.mark.parametrize("swap_ab", [None, 0, 1])
@@ -305,16 +356,32 @@ def test_d64_swap_ab_public_choice(swap_ab, monkeypatch):
         return_case=True,
         override=True,
     )
-    expected = "d128_fp8_swap_ab/kernel.py" if swap_ab == 1 else "d128_fp8_multi_q/kernel.py"
+    # Four tokens of G8: an explicit request pins TILE_M 16, so four one-token units of eight live columns; the automatic cc 10.0
+    # route runs one 32-column unit (two sixteen-column groups).
+    tile = 16 if swap_ab == 1 else (_d64_auto_tile(4, 8) or (128,))[0] if swap_ab is None else 128
+    expected = "d128_fp8_multi_q/kernel.py" if tile == 128 else "d128_fp8_swap_ab/kernel.py"
     assert loaded[-1].__file__.endswith("sm100/" + expected)
     engine_id, public = graph.get_engine_and_knobs_at_index(graph._plan_index)
-    assert engine_id == (20529 if swap_ab == 1 else 20527)
+    assert engine_id == (20527 if tile == 128 else 20529)
     assert cudnn.knob_type.SWAP_AB not in public
-    assert public[cudnn.knob_type.TILE_M] == (16 if swap_ab == 1 else 128)
+    assert public[cudnn.knob_type.TILE_M] == tile
     assert SdpaFwdKnobs.from_public(public).to_public() == public
 
 
-@pytest.mark.parametrize("sq,group,d", [(5, 8, 64), (33, 1, 64), (1, 16, 64), (2, 8, 128)])
+def test_d128_sixteen_live_swap_ab_choice(monkeypatch):
+    import cudnn
+
+    loaded = _observe_loader(monkeypatch)
+    graph, _, _, _, _ = paged._run_graph_fp8(
+        2, 16, 2, 128, 16, 9, [129, 77], True, s_q=2, explicit_pack=True, explicit_split=1, explicit_cga=1, explicit_swap_ab=1, return_case=True, override=True
+    )
+    assert loaded[-1].__file__.endswith("sm100/d128_fp8_swap_ab/kernel.py")
+    assert loaded[-1].COLS == _live_columns(2, 8, 128) == 16
+    engine_id, public = graph.get_engine_and_knobs_at_index(graph._plan_index)
+    assert (engine_id, public[cudnn.knob_type.TILE_M]) == (20529, 16)
+
+
+@pytest.mark.parametrize("sq,group,d", [(5, 8, 64), (33, 1, 64), (1, 16, 64), (3, 8, 128)])
 def test_d64_swap_ab_declines_unsupported(sq, group, d):
     with pytest.raises(NotImplementedError, match="swap-AB"):
         paged._run_graph_fp8(
@@ -573,6 +640,7 @@ def check_architecture_route(monkeypatch):
     assert loaded[-1].__file__.endswith("sm100/" + expected)
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize("dtype_qkv,dtype_o,split", [(0, 0, 1), (1, 2, 4), (0, 3, 4), (1, 0, 1)])
 def test_native_fp8_decode_score_release(tmp_path, dtype_qkv, dtype_o, split):
     """The production score-credit address must depend on all eight TMEM words."""
