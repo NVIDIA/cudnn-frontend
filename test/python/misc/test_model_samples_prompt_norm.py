@@ -390,6 +390,8 @@ def test_a_held_pass_goes_on_with_the_chain_where_the_twin_returns_other_bytes()
         plan = passes.pass_plans[passes.pass_chunk]
         block, chain = plan[BLOCK], passes.reference_pass_plan(plan.tokens)[BLOCK]
         assert type(chain) is torch_ref.AddNormQuantize and type(block.twin(chain)) is torch_ref.AddNormQuantizeBracket
+        # which twin's result a held pass goes on with: the recurrence's returns the chain's bytes and says so, this one does not
+        assert torch_ref.GdnPromptRecurrence.returns_chain is True and not hasattr(torch_ref.AddNormQuantizeBracket, "returns_chain")
         generator = torch.Generator().manual_seed(3)
         branch = torch.randn((140, 64), generator=generator).to(torch.bfloat16)
         stream = torch.randn((140, 64), generator=generator).to(torch.bfloat16)
