@@ -10,6 +10,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_message.hpp>
 
+#include <cuda_runtime_api.h>
 #include <cudnn_frontend.h>
 
 TEST_CASE("Validate conv node", "[graph][conv][validate]") {
@@ -400,6 +401,97 @@ TEST_CASE("SDPA THD backward dSink with a padded Stats declines at validate on a
             } else {
                 REQUIRE(status.get_message().find(id) == std::string::npos);
             }
+        }
+    }
+}
+
+TEST_CASE("SDPA FP8 backward declines a custom dropout mask with bottom-right causal masking",
+          "[graph][sdpa][fp8][validate]") {
+    namespace fe         = cudnn_frontend;
+    int64_t const b      = 1;
+    int64_t const h      = 2;
+    int64_t const s      = 256;
+    int64_t const d      = 128;
+    auto const fp32      = fe::DataType_t::FLOAT;
+    std::string const id = "Bottom right causal mask is only supported with is_bias=False";
+
+    int device = 0;
+    REQUIRE(cudaGetDevice(&device) == cudaSuccess);
+    cudaDeviceProp prop{};
+    REQUIRE(cudaGetDeviceProperties(&prop, device) == cudaSuccess);
+    auto const version = fe::detail::get_backend_version();
+    if (prop.major < 10 || version < 90700 || version == 91000) {
+        SKIP("bottom-right causal FP8 backward needs Blackwell or newer and cuDNN 9.7+ other than 9.10.0");
+    }
+    // On compute capability 10.x this D128 graph is routed to the deterministic algorithm, which needs cuDNN 9.19;
+    // the masked case declines at the bottom-right check before that floor.
+    bool const control_builds = prop.major != 10 || version >= 91900;
+
+    for (bool const with_mask : {false, true}) {
+        CAPTURE(with_mask);
+        fe::graph::Graph graph;
+        graph.set_io_data_type(fe::DataType_t::FP8_E4M3).set_intermediate_data_type(fp32).set_compute_data_type(fp32);
+        auto bhsd = [&](std::string const& name) {
+            return graph.tensor(fe::graph::Tensor_attributes()
+                                    .set_name(name)
+                                    .set_dim({b, h, s, d})
+                                    .set_stride({s * h * d, d, h * d, 1}));
+        };
+        auto scalar = [&](std::string const& name) {
+            return graph.tensor(fe::graph::Tensor_attributes()
+                                    .set_name(name)
+                                    .set_dim({1, 1, 1, 1})
+                                    .set_stride({1, 1, 1, 1})
+                                    .set_data_type(fp32));
+        };
+        auto stats = graph.tensor(fe::graph::Tensor_attributes()
+                                      .set_name("Stats")
+                                      .set_dim({b, h, s, 1})
+                                      .set_stride({h * s, s, 1, 1})
+                                      .set_data_type(fp32));
+        auto options =
+            fe::graph::SDPA_fp8_backward_attributes().set_causal_mask_bottom_right(true).set_attn_scale(0.125f);
+        if (with_mask) {
+            auto mask = graph.tensor(fe::graph::Tensor_attributes()
+                                         .set_name("dropout_mask")
+                                         .set_dim({b, h, s, s})
+                                         .set_stride({h * s * s, s * s, s, 1})
+                                         .set_data_type(fp32));
+            options.set_dropout(mask, scalar("dropout_scale"), scalar("dropout_scale_inv"));
+        }
+        auto outputs = graph.sdpa_fp8_backward(bhsd("Q"),
+                                               bhsd("K"),
+                                               bhsd("V"),
+                                               bhsd("O"),
+                                               bhsd("dO"),
+                                               stats,
+                                               scalar("descale_q"),
+                                               scalar("descale_k"),
+                                               scalar("descale_v"),
+                                               scalar("descale_o"),
+                                               scalar("descale_dO"),
+                                               scalar("descale_s"),
+                                               scalar("descale_dP"),
+                                               scalar("scale_s"),
+                                               scalar("scale_dQ"),
+                                               scalar("scale_dK"),
+                                               scalar("scale_dV"),
+                                               scalar("scale_dP"),
+                                               options);
+        for (int i = 0; i < 3; ++i) {
+            outputs[i]->set_output(true).set_dim({b, h, s, d}).set_stride({s * h * d, d, h * d, 1});
+        }
+        for (int i = 3; i < 7; ++i) {
+            outputs[i]->set_output(true).set_dim({1, 1, 1, 1}).set_stride({1, 1, 1, 1}).set_data_type(fp32);
+        }
+
+        auto status = graph.validate();
+        INFO(status.get_message());
+        if (with_mask) {
+            REQUIRE(status.get_code() == fe::error_code_t::GRAPH_NOT_SUPPORTED);
+            REQUIRE(status.get_message().find(id) != std::string::npos);
+        } else if (control_builds) {
+            REQUIRE(status.is_good());
         }
     }
 }

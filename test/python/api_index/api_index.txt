@@ -42,6 +42,7 @@ cudnn.GatedAttentionBlockFwd
 cudnn.GatedNormQuantPrefill
 cudnn.GdnDecodeFused
 cudnn.GdnVerifyFused
+cudnn.GdpBlockFused
 cudnn.GemmAmaxSm100
 cudnn.GemmDsreluSm100
 cudnn.GemmProjRopeMxfp8Bf16InSm100
