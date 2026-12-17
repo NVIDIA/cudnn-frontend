@@ -543,9 +543,11 @@ def test_the_decode_and_the_verify_step_behind_a_pass_read_the_state_the_operati
     assert sum(line.startswith("  replay  ") and line.endswith("    PASS") for line in lines) == 1
     assert sum(line.startswith("  tokens  ") and line.endswith("    PASS") for line in lines) == 1
     blocks = [line for line in lines if line.startswith("  blocks            the prompt's passes: ")]
-    assert len(blocks) == 1 and blocks[0].endswith(
-        "1 of 1 provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS"
-    ), blocks
+    # the count is the table's of the run: the row of the operation, and every other kernel row the run's stack has for a block of a pass
+    inside = re.search(
+        r": (\d+) of (\d+) provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS$", "\n".join(blocks)
+    )
+    assert len(blocks) == 1 and inside and int(inside.group(1)) == int(inside.group(2)) >= 1, blocks
     judged = [line for line in lines if line.split()[:1] == [BLOCK] and "[band: gdn_prompt_op]" in line]
     assert len(judged) == 1 and judged[0].endswith("[band: gdn_prompt_op]  PASS") and int(judged[0].split()[1]) == RECURRENT, judged
     assert "; the codes behind the gated norm the chain's of the block's own rows, byte for byte; " in judged[0], judged[0]
