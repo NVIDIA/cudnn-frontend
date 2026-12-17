@@ -960,13 +960,20 @@ class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
         Kernel("gated_norm_quant_prefill", "cuDNN FE", "exact", 1),
         *PYTORCH_CHAIN_WITH_MULTIPLY,
     )
-    conv = None  # of the last call: the conv's rows ``[rows, channels]`` bf16, as the entry returned them
-    normed = None  # of the last call: the gated norm's rows ``[rows, V * D]`` bf16, as the entry wrote them
-    gate_values = None  # of the last call: the beta / alpha logits ``[rows, 2 V]`` bf16, as the one call of the chain's function made them
+    #: set around a call a check of the pass compares (``tie_out.PassTap``); every other call keeps none of the three below,
+    #: so a plan a session caches for a pass size holds no tensor of the pass it last ran
+    comparing = False
+    conv = None  # of a compared call: the conv's rows ``[rows, channels]`` bf16, as the entry returned them
+    normed = None  # of a compared call: the gated norm's rows ``[rows, V * D]`` bf16, as the entry wrote them
+    gate_values = None  # of a compared call: the beta / alpha logits ``[rows, 2 V]`` bf16, as the one call of the chain's function made them
     _asked = "cudnn.linear_attention.gated_delta_net"  # the entry the last call reached last: whose answer a decline is
 
     def _declining(self) -> str:
         return self._asked
+
+    def release(self) -> None:
+        """Drops what a compared call kept: behind the comparison the block holds none of the pass's tensors."""
+        self.conv = self.normed = self.gate_values = None
 
     def _causal_conv(self):
         """The public conv, or ``None`` where the installed package has none that takes and returns a history."""
@@ -1059,7 +1066,8 @@ class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
     def compared(self, out):
         """What the block check compares with the twin: the rows the operation returned and the codes of the call, as the
         block above hands them, then the conv's rows and the gated norm's rows -- each as its entry wrote it -- and the
-        gate values the one call of the chain's function made."""
+        gate values the one call of the chain's function made.  The last three are those of a call made while
+        ``comparing`` was set; of any other call they are ``None``."""
         return (self.rows, out.codes, self.conv, self.normed, self.gate_values)
 
     def twin(self, reference):
@@ -1078,13 +1086,13 @@ class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
         declines = self._declines()
         try:
             self._asked = "cudnn.ops.causal_conv1d"
-            self.conv = c = self._conv_rows(x, slot_ids, p, slots, sequences, tokens)
+            c = self._conv_rows(x, slot_ids, p, slots, sequences, tokens)
             # the beta / alpha projection has no entry: the chain's function -- one call for the rows of the pass where the
             # run accumulates in fp64, the chain's calls token by token where it accumulates in fp32
             if self.acc == torch.float64:
-                self.gate_values = ba = self._gate_values(hidden, p)
+                ba = self._gate_values(hidden, p)
             else:
-                self.gate_values = ba = self._gate_values_by_token(hidden, p, sequences, tokens)
+                ba = self._gate_values_by_token(hidden, p, sequences, tokens)
             q = c[:, :K0].unflatten(1, (p.key_heads, p.head_dim)).contiguous()
             k = c[:, K0:V0].unflatten(1, (p.key_heads, p.head_dim)).contiguous()
             v = c[:, V0:].unflatten(1, (p.value_heads, p.head_dim)).contiguous()
@@ -1093,9 +1101,11 @@ class GdnPromptEntriesBlock(GatedDeltaNetPromptBlock):
             self._asked = "cudnn.linear_attention.gated_delta_net"
             self.rows = self._recurrence(q, k, v, g, beta, cu_seqlens, slots.state, slot_ids, p.a_log, p.dt_bias)
             self._asked = "cudnn.GatedNormQuantPrefill"
-            self.normed, codes = self._gated_norm(self.rows, z, p)
+            normed, codes = self._gated_norm(self.rows, z, p)
         except declines as error:
             raise RuntimeError(f"{self._asked} declined the operands of this pass: {error}") from error
+        if self.comparing:  # the twin of this call reads the conv's rows, the comparison all three
+            self.conv, self.normed, self.gate_values = c, normed, ba
         return ScaledTensor(codes, p.out_scale_value)
 
 

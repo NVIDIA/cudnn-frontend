@@ -312,6 +312,7 @@ keeps the chain's calls and the line says so.
 
 from __future__ import annotations
 
+import contextlib
 import math
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -1119,6 +1120,12 @@ class PassTap:
         row = plan.rows[name]
         if row.band == "same":  # the plan serves this block with its chain
             return block(*operands)
+        with _comparing(block):
+            return self._compared(name, layer, block, operands, plan, row)
+
+    def _compared(self, name, layer, block, operands, plan, row):
+        """One call of a kernel row and of its twin from the same state, judged in the band of the row -> what the pass
+        goes on with (``forced``)."""
         chain = self.reference(plan.tokens)[name]
         ref = block.twin(chain)
         stats = self.stats.setdefault(name, BlockStats(row.band))
@@ -1145,6 +1152,23 @@ class PassTap:
             return chain(*handed)
         BlockTap._load(holders, after)
         return out
+
+
+@contextlib.contextmanager
+def _comparing(block):
+    """Around a call a check compares: a block that keeps tensors of a call for the comparison alone (``comparing`` /
+    ``release``: ``fe.GdnPromptEntriesBlock``) keeps them inside and holds none behind it, whether the call and the
+    comparison ended or raised.  Any other block is called as it is."""
+    release = getattr(block, "release", None)
+    if release is None:
+        yield
+        return
+    block.comparing = True
+    try:
+        yield
+    finally:
+        block.comparing = False
+        release()
 
 
 def _judge_rows(stats: BlockStats, out, ref) -> None:

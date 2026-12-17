@@ -339,6 +339,92 @@ def test_a_pass_is_one_call_of_each_entry_a_layer():
     assert [row.key for row in configs.PROMPT_PROVIDERS[BLOCK]] == [KEY, RECURRENCE, CHAIN], "the table is as it was"
 
 
+# ---------------------------------------------------------------------- what a call keeps
+KEPT = ("conv", "normed", "gate_values")  # what the block hands the check of a pass beside its rows and codes: tensors of the rows of a pass
+
+
+def _kept(session, sizes=None):
+    """``(tokens per sequence, name)`` of every tensor of ``KEPT`` that the block of a plan of ``session`` holds: the plans
+    of the pass sizes it has met (``sizes``: of those alone)."""
+    plans = session.pass_plans if sizes is None else {tokens: session.pass_plans[tokens] for tokens in sizes}
+    return sorted((tokens, name) for tokens, plan in plans.items() for name in KEPT if getattr(plan[BLOCK], name) is not None)
+
+
+def test_a_plain_pass_keeps_none_of_what_the_check_of_a_pass_compares():
+    """A session keeps the plan of every pass size it has met, with its blocks, across resets, and the block of the row
+    hands the check of a pass three tensors of the rows of a call -- the conv's rows, the gated norm's rows, the gate
+    values.  A pass that no check compares keeps none of them: prompts of 3, 5 and 7 tokens for two sequences, a reset
+    behind each, leave three plans of the row whose blocks hold no tensor of a call -- of the pass, or of the call on
+    scratch operands that a plan's first use makes."""
+    sizes = (3, 5, 7)
+    with _the_entries_are():
+        decode, passes = _pair(2, 80)
+        for tokens in sizes:
+            passes.prefill(_prompts(2, tokens))
+            passes.reset()
+        assert all(passes.pass_plans[tokens].rows[BLOCK].key == KEY for tokens in sizes)
+        assert len({id(passes.pass_plans[tokens][BLOCK]) for tokens in sizes}) == 3, "a block of its own a plan"
+        assert _kept(passes, sizes) == [], "a plain pass keeps tensors of its rows for a comparison that nothing makes"
+
+
+def test_a_checked_pass_is_handed_every_part_and_keeps_none_behind_the_comparison(monkeypatch):
+    """The check of a pass has the block keep the three for the call it judges: every comparison is handed the rows, the
+    codes, the conv's rows, the gated norm's rows and the gate values, and the lines of the block and of the gate
+    values pass with their counts.  Behind the comparison the blocks hold none -- also where an entry declined the
+    call the check was judging, or the comparison itself raised --, and a plain pass behind the check keeps none."""
+    from model_samples import tie_out
+
+    handed = []
+    with _the_entries_are() as entries:
+        real = entries.compared
+
+        def recorded(self, out):
+            parts = real(self, out)
+            handed.append(tuple(part is not None for part in parts))
+            return parts
+
+        monkeypatch.setattr(entries, "compared", recorded)
+        decode, passes = _pair(2, 80)
+        checks = tie_out.prompt_checks(passes, decode, _prompts(2, 7))
+        verdicts = _verdicts(checks)
+        assert verdicts["blocks of a pass"] == verdicts["gate values"] == "PASS" and "112 values compared byte for byte, 0 differ" in _gate_line(checks)
+        assert handed and set(handed) == {(True,) * 5}, f"every part of the row, in every comparison: {handed}"
+        assert _kept(passes) == [], "behind the comparison the block has released what it compared"
+        passes.reset()
+        passes.prefill(_prompts(2, 5))
+        assert _kept(passes) == [], "a plain pass behind a checked one"
+
+    declines = []
+
+    def norm(eps):
+        entry = _norm()(eps)
+
+        def declining(*operands):
+            if declines:
+                raise NotImplementedError("no route for these operands")
+            return entry(*operands)
+
+        return declining
+
+    with _the_entries_are(norm=norm):  # the last entry of a call: the conv's rows and the gate values are made by then
+        decode, passes = _pair(2, 80)
+        passes.pass_plan(7)  # the plan's first use, a call on scratch operands, in front of the decline
+        declines.append(True)
+        with pytest.raises(RuntimeError, match=r"^cudnn\.GatedNormQuantPrefill declined the operands of this pass: no route for these operands$"):
+            tie_out.prompt_checks(passes, decode, _prompts(2, 7))
+        assert _kept(passes) == [], "a call that an entry declined under the check leaves nothing either"
+
+    def raising(*operands, **named):
+        raise ArithmeticError("planted: the comparison of the call does not end")
+
+    with _the_entries_are():  # the block's call has ended and kept the three when the comparison raises
+        decode, passes = _pair(2, 80)
+        monkeypatch.setattr(tie_out.BlockTap, "_judge", staticmethod(raising))
+        with pytest.raises(ArithmeticError, match="^planted: the comparison of the call does not end$"):
+            tie_out.prompt_checks(passes, decode, _prompts(2, 7))
+        assert _kept(passes) == [], "a comparison that raised leaves nothing either"
+
+
 # ---------------------------------------------------------------------- the gate values
 def test_a_pass_makes_the_gate_values_of_a_layer_in_one_call(monkeypatch):
     """A plain pass of 70 tokens for two sequences -- no check beside it -- calls the reference function of the beta /
