@@ -27,6 +27,7 @@ No GPU, no weights on disk, no profiler."""
 
 import contextlib
 import dataclasses
+import math
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -204,11 +205,15 @@ def _two_sizes(sequences, capacity, rows, smaller_rows):
     text = TextIO.synthetic(model.geometry.vocab)
     common = dict(sequences=sequences, stack="reference", device="cpu", capacity=capacity)
     decode = Session(model, text, **common)
-    routed = [Session(model, text, share=decode, prefill=ROUTE, overrides={BLOCK: KEY}, pass_rows=size, **common) for size in (rows, smaller_rows)]
-    decode.plan_table(routed)
-    for session in (decode, *routed):
+
+    def routed(size):
+        return Session(model, text, share=decode, prefill=ROUTE, overrides={BLOCK: KEY}, pass_rows=size, **common)
+
+    larger, smaller = routed(rows), routed(smaller_rows)
+    decode.plan_table([larger, smaller])
+    for session in (decode, larger, smaller):
         session.load()
-    return (decode, *routed)
+    return decode, larger, smaller
 
 
 def _prompts(sequences, tokens, seed=1, vocab=272):
@@ -554,7 +559,7 @@ def test_the_band_holds_a_distance_inside_it_and_judges_against_the_chains_slots
     assert not stats.ok and "conv history DIFFERS" in stats.line()
     stats = tie_out.BlockStats("gdn_prompt_op")
     tie_out.BlockTap._judge(stats, (rows, codes), (rows, codes), [(pool * float("nan"), conv)], [(pool, conv)], 0, twin)
-    assert not stats.ok and not stats.finite and stats.state_rms != stats.state_rms
+    assert not stats.ok and not stats.finite and math.isnan(stats.state_rms)
 
 
 # ---------------------------------------------------------------------- the checks of a pass
