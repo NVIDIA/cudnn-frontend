@@ -23,6 +23,7 @@ Inputs are drawn on the CPU (``torch.Generator``) and moved to the device, so ev
 replay / packing / golden / CUDA-graph / FlashInfer-parity suite is ``test_batch_invariant_sampling_determinism.py``.
 """
 
+import inspect
 import os
 import subprocess
 import sys
@@ -1200,6 +1201,37 @@ def test_default_path_does_not_enter_the_class(sampling_device, monkeypatch):
     ):
         with pytest.raises(AssertionError, match="was entered"):
             fn()
+
+
+@pytest.mark.L0
+def test_ops_carry_the_api_marker_and_range_each_launch(sampling_device, monkeypatch):
+    """The three ops are marked experimental (``cudnn._api``); with NVTX ranges on, a call is one API range around one
+    kernel range, ``cudnn.kernel.<op>_fwd``."""
+    from cudnn import _api
+
+    names = ("softmax_forward", "log_softmax_forward", "log_probs_forward")
+    for name in names:
+        assert _api.api_info(getattr(cudnn.ops, name)) == _api.ApiInfo("cudnn.ops." + name, "experimental")
+    events = []
+    monkeypatch.setattr(_api, "enabled", True)
+    monkeypatch.setattr(_api, "push", lambda name: events.append(("push", name)))
+    monkeypatch.setattr(_api, "pop", lambda: events.append(("pop",)))
+    # marked at import with the ranges off, so returned unwrapped: mark them again with the ranges on
+    softmax_op, log_softmax_op, log_probs_op = (_api.cudnn_api(stability="experimental")(inspect.unwrap(getattr(cudnn.ops, n))) for n in names)
+    x = logits(4, 1000, torch.bfloat16)
+    softmax_op(x, batch_invariant=True)
+    log_softmax_op(x, batch_invariant=True)
+    log_probs_op(x, ids_for(x), batch_invariant=True)
+    pushed = [event[1] for event in events if event[0] == "push"]
+    assert pushed == [
+        "cudnn.ops.softmax_forward",
+        "cudnn.kernel.softmax_fwd",
+        "cudnn.ops.log_softmax_forward",
+        "cudnn.kernel.log_softmax_fwd",
+        "cudnn.ops.log_probs_forward",
+        "cudnn.kernel.log_probs_fwd",
+    ]
+    assert len(events) == 2 * len(pushed)
 
 
 @pytest.mark.L0

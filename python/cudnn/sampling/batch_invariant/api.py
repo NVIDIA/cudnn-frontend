@@ -37,6 +37,7 @@ from typing import Dict, Optional, Tuple, Union
 
 import torch
 
+from cudnn._api import cudnn_api, kernel_range
 from cudnn._tupledict import TupleDict
 from cudnn.frost.pdl import graph_pdl_default
 from cudnn.quantize.batch_invariant.api import _device_support_pdl
@@ -188,6 +189,15 @@ def _aligned_rows(x2: torch.Tensor, align: int) -> torch.Tensor:
     return x2
 
 
+def _kernel_label(mode: Mode) -> str:
+    """The launch's NVTX label (``cudnn.kernel.<label>``): the op whose output ``mode`` writes, as ``<op>_fwd``."""
+    if mode.logp:
+        return "log_probs_fwd"
+    if mode.probs:
+        return "softmax_fwd"
+    return "log_softmax_fwd" if mode.logprobs else "logsumexp_fwd"
+
+
 def lse_row(
     mode: Mode,
     logits: torch.Tensor,
@@ -319,19 +329,20 @@ def lse_row(
         k_slots_for(K),
         device=dev,
     )
-    kernel(
-        x2,
-        y,
-        lse_t,
-        tok,
-        logp_t,
-        temp_t,
-        float(c),
-        M,
-        N,
-        K,
-        int(pdl),
-    )
+    with kernel_range(_kernel_label(mode)):
+        kernel(
+            x2,
+            y,
+            lse_t,
+            tok,
+            logp_t,
+            temp_t,
+            float(c),
+            M,
+            N,
+            K,
+            int(pdl),
+        )
     # the kernel wrote the caller's buffers behind autograd's back: mark them mutated in place
     for t in (yb, lb, pb):
         if t is not None and not t.is_inference():
@@ -495,6 +506,7 @@ def _keyword_error(op: str, batch_invariant) -> BatchInvariantUnsupportedError:
     )
 
 
+@cudnn_api(stability="experimental")
 def softmax_forward(
     logits: torch.Tensor,
     temperature: Optional[Union[float, torch.Tensor]] = None,
@@ -560,6 +572,7 @@ def softmax_forward(
     return TupleDict(probs=softmax_batch_invariant(logits, temperature, enable_pdl, out_dtype=out_dtype, out=out))
 
 
+@cudnn_api(stability="experimental")
 def log_softmax_forward(
     logits: torch.Tensor,
     temperature: Optional[Union[float, torch.Tensor]] = None,
@@ -593,6 +606,7 @@ def log_softmax_forward(
     return TupleDict(log_probs=log_softmax_batch_invariant(logits, temperature, enable_pdl, out_dtype=out_dtype, out=out))
 
 
+@cudnn_api(stability="experimental")
 def log_probs_forward(
     logits: torch.Tensor,
     token_ids: torch.Tensor,
