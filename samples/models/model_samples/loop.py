@@ -823,19 +823,56 @@ class Session:
         the full chunk's rows.  A block with a row for a range of row counts can have a row at a part's rows that the
         full chunk has not; where that row multiplies on a stored form the load did not keep (``_unkept``: a step's
         override took the block off the row that reads it, so no plan of the load named the form), the part is served
-        by the row of the full chunk's plan -- the stack's own choice, not a selected one."""
+        by the row of the full chunk's plan -- the stack's own choice, not a selected one.  The table's rows are asked
+        first (``_unkept_rows``), so no adapter is built for a call the part never makes: one that is built is asked
+        for its support, and would answer for the form of a weight the load does not hold."""
         plan = self.pass_plans.get(tokens)
         if plan is None:
             self.resolve()
             own = self._overrides(of_pass=True)
-            plan = self._resolve(tokens, self.pass_model, own)
-            moved = {name: self.pass_plans[self.pass_chunk].rows[name].key for name in self._unkept(plan)}
-            if moved:
+            chunk = self.pass_plans[self.pass_chunk]
+            moved = {name: chunk.rows[name].key for name in self._unkept_rows(tokens, own)}
+            plan = self._resolve(tokens, self.pass_model, {**own, **moved})
+            later = {name: chunk.rows[name].key for name in self._unkept(plan)}  # a call site a row hands on: known from the plan alone
+            if later:
+                moved.update(later)
                 plan = self._resolve(tokens, self.pass_model, {**own, **moved})
+            if moved:
                 plan.overridden = tuple(own)
             self.pass_plans[tokens] = plan
             plan.first_use()
         return plan
+
+    def _unkept_rows(self, tokens: int, own: dict) -> tuple:
+        """The blocks whose row at a pass of ``tokens`` tokens per sequence is another row than the full chunk's and
+        multiplies on the stored format of a weight that this session's load did not keep on it: ``_unkept``, asked of
+        the table's rows and of what their adapters say of themselves (``stored_weights``) before a block of the part
+        is built.  A block that is built is asked for its support (``Block.check_support``); an entry asked there on
+        behalf of a call the part never makes can decline what the load was made with -- a merge rule that keeps one
+        scale per weight row -- although the row of the full chunk's plan serves the part.  None before the load: a
+        plan resolved there is one the load is planned with, and a decline of its entry is the answer.  None for a
+        block an override of the session selects (``own``): that row was asked for.  A row that hands call sites on
+        to the next row is asked for the sites it serves; the others are known from the plan (``_unkept``)."""
+        kept = getattr(self.weights, "stored", None)
+        if kept is None:
+            return ()
+        from . import providers
+
+        chunk, build = self.pass_plans[self.pass_chunk], providers.factories()
+        found = []
+        for name, rows in self.pass_model.provider_table.items():
+            if name in own:
+                continue
+            try:
+                row = blocks.select_row(name, rows, chunk.facts, self.sequences, tokens, chunk.stack, None, self.pass_model)
+            except NotImplementedError:  # no row serves the part: its plan says so, in that row's words
+                continue
+            if row.key == chunk.rows[name].key or not getattr(build[row.key], "stored_weights", False):
+                continue
+            sites = row.served if row.passed else ("",)
+            if any(name not in kept and not (site and blocks.scoped(name, site) in kept) for site in sites):
+                found.append(name)
+        return tuple(found)
 
     def _unkept(self, plan: blocks.Plan) -> tuple:
         """The blocks of ``plan`` whose row multiplies on the stored format of a weight that this session's load did not

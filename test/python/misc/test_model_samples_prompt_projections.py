@@ -23,7 +23,8 @@ own arithmetic -- which the GPU cells of ``test/python/linear_attention/frost`` 
 * the bars of a row-wise block on their own: the cosine of every row, which is gated, what is printed, and what the
   bars leave alone;
 * a part of a prompt behind a step's override of the in-projection: the row of the full chunk's plan, where the load
-  kept no 8-bit codes for the entry;
+  kept no 8-bit codes for the entry -- selected before the entry is asked, so under a merge rule the entry does not
+  take the part still runs, and the entry's decline stays where the entry was asked for;
 * the README: the lines of the rows are rendered from the table.
 
 No GPU, no weights on disk, no profiler."""
@@ -497,6 +498,53 @@ def test_a_part_whose_row_reads_a_form_the_load_did_not_keep_runs_on_the_row_of_
     other = loaded("native", {OUT: CHAIN_KEY})
     assert other.plan.rows[OUT].key == CHAIN_KEY and OUT in other.weights.stored, "the full chunk's plan multiplies on the stored codes"
     assert keys(other.pass_plan(26)) == (ENTRY_KEY, LIBRARY_KEY), "an override of the step's out-projection moves no row of a part"
+
+
+def test_a_part_selects_the_row_of_the_full_chunk_before_an_entry_the_load_holds_no_codes_for_is_asked(monkeypatch):
+    """The merge rule ``own_scale`` keeps one scale per weight row, which ``cudnn.Fp8ProjectionDecode`` does not take: a
+    session with it names another row for the step's in-projection (``projection.fp8.in=cublas.bf16_dequantized``).
+    The full chunk is on the chain by its rows, so the load keeps no 8-bit codes of that weight, and a part of 2 to 32
+    rows runs the row of the full chunk's plan -- selected from the table before the entry is built: built, the entry
+    is asked for its support and declines the merge rule on behalf of a call the part never makes.  The entry's
+    decline stays where the entry is the row that was asked for: a part planned before the load, a load that holds
+    the 8-bit codes, and a step without the override.  Stated device facts, no load."""
+    import types
+
+    from model_samples import Session, TextIO, blocks
+    from model_samples.qwen_dense import QwenDense
+
+    monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
+    monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
+    monkeypatch.setattr(blocks.Plan, "first_use", lambda self: None)
+    full = QwenDense()
+    text = TextIO.synthetic(full.geometry.vocab)
+    other_row = "cublas.bf16_dequantized"
+
+    def planned(merge_rule, overrides):
+        session = Session(full, text, sequences=1, stack="fe-entries", device="cuda:0", capacity=600, prefill=ROUTE, overrides=overrides, merge_rule=merge_rule)
+        session.plan_table()
+        return session
+
+    def loaded(merge_rule, stored=()):
+        session = planned(merge_rule, {IN: other_row})
+        session.weights = types.SimpleNamespace(stored=(*session.stored_weights(), *stored), uncopied=session.uncopied_weights())  # what its load keeps
+        return session
+
+    for merge_rule in ("largest_scale", "own_scale"):
+        session = loaded(merge_rule)
+        assert session.plan.rows[IN].key == other_row and IN not in session.weights.stored, merge_rule
+        assert session.pass_plan(33).rows[IN].key == CHAIN_KEY, f"{merge_rule}: more rows than the row's, the chain by its rows"
+        part = session.pass_plan(26)
+        assert part.rows[IN].key == CHAIN_KEY, f"{merge_rule}: the part runs the in-projection on the row of the full chunk's plan"
+        assert part.overridden == () and session.pass_plans[26] is part, "the stack's own choice, kept as the plan of that part"
+    # where the entry is the row that was asked for, its decline is the answer
+    with pytest.raises(NotImplementedError, match="own_scale"):
+        planned("own_scale", {IN: other_row}).pass_plan(26)  # planned before the load: a plan the load is planned with
+    with pytest.raises(NotImplementedError, match="own_scale"):
+        loaded("own_scale", stored=(IN,)).pass_plan(26)  # a load that holds the 8-bit codes: the part's own row serves
+    with pytest.raises(NotImplementedError, match="own_scale"):
+        planned("own_scale", {})  # the step's own row is the entry
+    assert planned("largest_scale", {IN: other_row}).pass_plan(26).rows[IN].key == ENTRY_KEY, "the entry's own rule: a part planned before the load"
 
 
 # ---------------------------------------------------------------------- the README
