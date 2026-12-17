@@ -1,0 +1,118 @@
+name: ops-api-review
+
+# Codex reviews a pull request's changes to the public cudnn.ops API and posts
+# one advisory comment. Runs as `pull_request_target` so the base branch's
+# workflow and prompt are used. PR code is never checked out or executed: the
+# diff is read as data. The `review` job waits in the `codex-review`
+# environment until a required reviewer approves it; only then is the Codex
+# token released, and that job has no write permission.
+on:
+  pull_request_target:
+    branches:
+      - develop
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - ready_for_review
+    paths:
+      - python/cudnn/ops/**
+      - test/python/api_index/api_index.txt
+
+permissions: {}
+
+concurrency:
+  group: ops-api-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: codex-review
+    permissions:
+      contents: read
+    outputs:
+      review: ${{ steps.codex.outputs.review }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Collect the diff
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "+refs/pull/${PR_NUMBER}/head"
+          git diff "${BASE_SHA}...${HEAD_SHA}" -- python/cudnn/ops test/python/api_index/api_index.txt \
+            > "${RUNNER_TEMP}/full.diff"
+          head -c 400000 "${RUNNER_TEMP}/full.diff" > "${RUNNER_TEMP}/ops-api.diff"
+          test -s "${RUNNER_TEMP}/ops-api.diff"
+
+      - name: Install Codex
+        run: npm install --prefix "${RUNNER_TEMP}/codex" @openai/codex@0.178.0
+
+      - name: Review
+        id: codex
+        env:
+          CODEX_ACCESS_TOKEN: ${{ secrets.CODEX_ACCESS_TOKEN }}
+          CODEX_HOME: ${{ runner.temp }}/codex-home
+          MODEL: ${{ vars.CODEX_REVIEW_MODEL }}
+        run: |
+          set -euo pipefail
+          test -n "${CODEX_ACCESS_TOKEN}"
+          mkdir -p "${CODEX_HOME}"
+          printf '%s\n' '[shell_environment_policy]' 'inherit = "core"' \
+            'exclude = ["*TOKEN*", "*KEY*", "*SECRET*"]' > "${CODEX_HOME}/config.toml"
+          "${RUNNER_TEMP}/codex/node_modules/.bin/codex" exec --sandbox read-only --ephemeral --ignore-rules \
+            --color never ${MODEL:+-m "${MODEL}"} -o "${RUNNER_TEMP}/review.md" \
+            "$(cat .github/codex/ops-api-review.md)" < "${RUNNER_TEMP}/ops-api.diff"
+          test -s "${RUNNER_TEMP}/review.md"
+          if grep -qF -- "${CODEX_ACCESS_TOKEN}" "${RUNNER_TEMP}/review.md"; then
+            echo "::error::The review contains the token."
+            exit 1
+          fi
+          delimiter="review-$(openssl rand -hex 16)"
+          {
+            echo "review<<${delimiter}"
+            head -c 60000 "${RUNNER_TEMP}/review.md"
+            echo
+            echo "${delimiter}"
+          } >> "${GITHUB_OUTPUT}"
+
+  comment:
+    needs: review
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Post the review
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REVIEW: ${{ needs.review.outputs.review }}
+        run: |
+          set -euo pipefail
+          test -n "${REVIEW}"
+          marker='<!-- ops-api-review -->'
+          zwsp=$'\u200b'
+          body="$(printf '%s\n**cudnn.ops API review (Codex)** of `%s`. Advisory: an API owner approves the change.\n\n%s\n' \
+            "${marker}" "${HEAD_SHA:0:12}" "${REVIEW//@/@${zwsp}}")"
+          comment_id="$(gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+            --jq "map(select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"${marker}\")))) | .[0].id // empty" \
+            | head -n 1)"
+          if [ -n "${comment_id}" ]; then
+            gh api -X PATCH "repos/${REPO}/issues/comments/${comment_id}" -f body="${body}" --silent
+          else
+            gh api -X POST "repos/${REPO}/issues/${PR_NUMBER}/comments" -f body="${body}" --silent
+          fi

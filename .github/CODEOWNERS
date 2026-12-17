@@ -1,2 +1,4 @@
 /python/cudnn/ops/ @hwanseoc @Anerudhan
 /.github/CODEOWNERS @hwanseoc @Anerudhan
+/.github/workflows/ops-api-review.yml @hwanseoc @Anerudhan
+/.github/codex/ @hwanseoc @Anerudhan
