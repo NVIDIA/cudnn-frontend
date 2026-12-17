@@ -368,7 +368,7 @@ def test_a_pass_makes_the_gate_values_of_a_layer_in_one_call(monkeypatch):
         assert _same(fed["beta"], out[:, :heads].to(torch.bfloat16)) and _same(fed["g"], out[:, heads:].to(torch.bfloat16))
 
 
-def test_under_fp32_accumulation_a_pass_keeps_the_chains_calls_of_the_gate_function(monkeypatch):
+def test_under_fp32_accumulation_a_pass_keeps_the_chains_calls_of_the_gate_function(monkeypatch, request):
     """One call over the rows of a pass gives the chain's bytes where the sums are fp64.  In fp32 the multiply sums a row's
     products to another bf16 value at another row count for a few values in ten thousand, so a run that accumulates in
     fp32 keeps the chain's calls: the same pass of 70 tokens for two sequences calls the function once a token and
@@ -377,8 +377,11 @@ def test_under_fp32_accumulation_a_pass_keeps_the_chains_calls_of_the_gate_funct
     from model_samples import tie_out
     from model_samples.providers import torch_ref
 
-    if hasattr(torch.backends.cuda.matmul, "fp32_precision"):  # a session of this precision sets it for the process: put back behind the test
-        monkeypatch.setattr(torch.backends.cuda.matmul, "fp32_precision", torch.backends.cuda.matmul.fp32_precision)
+    matmul = torch.backends.cuda.matmul
+    if hasattr(matmul, "fp32_precision"):
+        # a session of this precision sets it for the process: put back behind the test, by assignment.  The backend serves the
+        # name through its accessors and keeps no attribute of that name, so a patch that restores by deleting cannot undo it
+        request.addfinalizer(lambda kept=matmul.fp32_precision: setattr(matmul, "fp32_precision", kept))
     real, made, operations = torch_ref.gdn_gates, [], []
 
     def counted(hidden, p, acc):
