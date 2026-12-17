@@ -228,6 +228,11 @@ FAMILIES: Tuple[Tuple[str, "re.Pattern"], ...] = (
     # the kernels of cuDNN Frontend's gated delta-rule forward over a whole call (the public operation's engine): every other
     # kernel of that family.  Which of them a call launches is the engine's plan for the call's shape
     ("gdn_forward", re.compile(r"^cudnn_kernel_cutlass_frost_gdn_")),
+    # the gated RMSNorm + static 8-bit quantise of the rows of a prompt pass: one launch a call
+    ("gated_norm_quant_prefill", re.compile(r"^cudnn_kernel_cutlass_frost_gated_norm_quant_prefill_")),
+    # the forward kernels of cuDNN Frontend's causal conv over the tokens of a call (the public operation's route): which of
+    # the two a call launches is the operation's choice for the GPU class and the channel count
+    ("causal_conv1d", re.compile(r"causal_conv1d_bulk_(?:vec8_)?fwd_kernel")),
     ("gate_quant", re.compile(r"^cudnn_kernel_cutlass_frost_attention_gate_quant_")),
     ("gate_row_quant", re.compile(r"^cudnn_kernel_cutlass_frost_attention_gate_row_quant_")),
     ("add_norm_quant", re.compile(r"^cudnn_kernel_cutlass_frost_add_rms_norm_quant_")),
@@ -452,7 +457,8 @@ class TracedPass:
     def launched(self, index: int) -> Counter:
         """Of call ``index``: the names of the cuDNN Frontend kernels it launched, with their counts -- the engine's own and
         what the engine launches around them: what the lines of :meth:`details` print."""
-        return Counter(record.name for record in self.calls[index] if record.kind != COPY and canonical(record) in ENGINE_IDS)
+        own = {kernel.id for kernel in self.sites[index].kernels if kernel.relation == "engine"}
+        return Counter(record.name for record in self.calls[index] if record.kind != COPY and (canonical(record) in ENGINE_IDS or canonical(record) in own))
 
     def engine_launches(self, index: int) -> int:
         """Of call ``index``: its launches of the kernels of its block's ``engine`` entries -- what the verdict asks at least
@@ -523,13 +529,13 @@ class TracedPass:
             if self.calls and any(kernel.relation == "engine" for kernel in site.kernels):
                 by_block.setdefault(site.block, {}).setdefault(tuple(sorted(self.launched(index).items())), []).append(site.layer)
         for block, forms in by_block.items():
-            entry = next(site.entry for site in self.sites if site.block == block)
+            first = next(site for site in self.sites if site.block == block)
+            engines = sum(kernel.relation == "engine" for kernel in first.kernels)
+            who = first.entry.split(" ")[0] if engines == 1 else f"its {engines} operations with an engine of their own"
             for names, layers in forms.items():
                 where = f"layer{'s' if len(layers) != 1 else ''} {', '.join(str(layer) for layer in layers[:8])}{', ...' if len(layers) > 8 else ''}"
                 total = sum(count for _, count in names)
-                lines.append(
-                    f"{block} ({where}): {entry.split(' ')[0]} launched {total} kernel{'s' if total != 1 else ''} of cuDNN Frontend a call (printed, not gated)"
-                )
+                lines.append(f"{block} ({where}): {who} launched {total} kernel{'s' if total != 1 else ''} of cuDNN Frontend a call (printed, not gated)")
                 lines += [f"  {count} x {_short(name)}" for name, count in names]
         return lines
 
@@ -1351,6 +1357,8 @@ def table(plan) -> str:
             launches = str(_total(calls) * per_call) if calls else f"{per_call} per call"
             exact, rows = exact + _total(calls) * per_call, rows + 1
             checked = "name and launch shape, as the entry states them" if any(kernel.shape == "entry" for kernel in kernels) else "name"
+            if any(kernel.relation == "engine" for kernel in kernels):  # a row of an entry and of operations with an engine of their own
+                checked += "; its operations by name, at least one a call: their own plans, printed"
         elif any(kernel.relation == "host" for kernel in kernels):
             checked = "host path, not compared"
         elif any(kernel.relation == "engine" for kernel in kernels):

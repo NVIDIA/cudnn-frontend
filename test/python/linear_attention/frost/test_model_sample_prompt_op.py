@@ -152,6 +152,13 @@ for calls in CASES:
     against = tie_out.prompt_checks(session, plain, prompts, kernels=True)
     say(f"[op] case {{SEQUENCES}} x {{' + '.join(str(tokens) for tokens in calls)}} tokens: {{against.judged}} lines gated by their bytes or integers")
     say(against.text())
+    # the kernel rows of the plans of this case's passes, counted from those plans: what its line of the blocks of a pass is held to
+    position, sizes = 0, set()
+    for tokens in calls:
+        sizes.update(size for _, size in loop.prompt_chunks(position, tokens, session.pass_chunk, session.pass_model.page) if size > 1)
+        position += tokens
+    rows = sorted({{name for size in sizes for name, row in session.pass_plan(size).rows.items() if row.band != "same"}})
+    say(f"[op] case rows: the plans of its passes have {{len(rows)}} kernel rows ({{', '.join(rows)}})")
     say(f"[op] case end ({{time.perf_counter() - began:.0f}} s, not a time of the pass)")
     passed = passed and against.ok
     unobserved = unobserved or against.unobserved
@@ -274,14 +281,21 @@ def _a_pass_holds(out, sequences, calls, parts, layers=LAYERS, recurrent=RECURRE
         assert named[name].endswith("    PASS"), named[name]
     assert all("byte-identical    PASS" in named[name] for name in BYTE_LINES), "every other call of the pass computes what a pass of reference chains computes"
     # the operation at every layer and part, against the chain from the chain's own state -- and whatever other kernel rows a pass of
-    # this stack has at these rows (the MLP's and the head's entries), each inside the band of its own row: as many as the plans of the
-    # case's passes have, no fewer
+    # this stack has at these rows (the in-projection's entry where a part is a pass of at most 32 rows, the MLP's and the head's entries),
+    # each inside the band of its own row: as many as the plans of the case's passes have, no fewer -- and no other count
     planned = _planned_rows(out, f"case {sequences} x {' + '.join(str(tokens) for tokens in calls)} tokens")
     of_rows = re.match(
         r"  blocks of a pass  (\d+) of (\d+) kernel rows? of the passes inside their bands against the fp64-accumulated reference chain, ",
         named["blocks of a pass"],
     )
     assert of_rows and int(of_rows.group(1)) == int(of_rows.group(2)) == len(planned), (named["blocks of a pass"], planned)
+    # ... and the count the run printed behind the case, from the same plans
+    counted = re.search(r"^\[op\] case rows: the plans of its passes have (\d+) kernel rows \((.*)\)$", "\n".join(body), re.MULTILINE)
+    assert counted and BLOCK in counted.group(2).split(", "), "the run prints the kernel rows of the plans of the case's passes, the operation's among them"
+    rows = int(counted.group(1))
+    assert named["blocks of a pass"].startswith(
+        f"  blocks of a pass  {rows} of {rows} kernel row{'s' if rows != 1 else ''} of the passes inside their bands against the fp64-accumulated reference chain, "
+    ), named["blocks of a pass"]
     assert named["blocks of a pass"].endswith("    PASS"), named["blocks of a pass"]
     judged = [line for line in body if line.split()[:1] == [BLOCK] and "[band: " in line]
     count = len(parts.split(" + ")) if " x " not in parts else int(parts.split(" x ")[0])

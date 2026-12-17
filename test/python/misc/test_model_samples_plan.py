@@ -241,7 +241,7 @@ def test_the_drafters_plan_its_table_and_its_keys():
     assert {key: providers.ENTRY_NAMES[key] for key in row_scaled} == row_scaled, "the two entries no row of the model calls"
     assert providers.factories()["fe.norm_pair_quant_decode"] is fe.NormPairQuantDecodeBlock
     assert providers.factories()["fe.attention_gate_row_quant_decode"] is fe.AttentionGateRowQuantDecodeBlock
-    assert len(providers.KEYS) == len(set(providers.KEYS)) == len(providers.factories()) == 35 and set(providers.KEYS) == set(providers.factories())
+    assert len(providers.KEYS) == len(set(providers.KEYS)) == len(providers.factories()) == 36 and set(providers.KEYS) == set(providers.factories())
     used_by_the_model = {row.key for rows in configs.PROVIDERS.values() for row in rows}
     assert used_by_the_model & set(new) == {"torch_ref.quantize"}, "one key of the pass is a row of the model too: the reference chain of the head's quantise"
     # ... and four entries of the package are rows of the drafter alone: the 8-bit row quantise under a scale per row, the row argmax, and the two above
@@ -257,7 +257,8 @@ def test_the_drafters_plan_its_table_and_its_keys():
         "torch_ref.gdn_prompt",
         "torch_ref.attention_prompt",
         "fe.gated_delta_net+torch_ref.gdn_chains",
-    }, "the two blocks a pass has and a step has not, and the kernel row of the first"
+        "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates",
+    }, "the two blocks a pass has and a step has not, and the two kernel rows of the first"
     assert not used_by_the_model & set(row_scaled) and set(providers.KEYS) == used_by_the_model | set(new) | only | used_by_a_prompt_pass | set(
         row_scaled
     ), "no key that no table names"
@@ -2643,7 +2644,7 @@ def test_a_plan_says_whether_its_step_can_be_recorded():
 
     yes = {key for key, factory in providers.factories().items() if getattr(factory, "captures", False)}
     between_chains = {key for key in providers.KEYS if key.startswith("fe.") and "+torch_ref." in key}
-    assert between_chains == {"fe.gated_delta_net+torch_ref.gdn_chains"}
+    assert between_chains == {"fe.gated_delta_net+torch_ref.gdn_chains", "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates"}
     own = {"torch.index_select", "torch.argmax", "torch.argmax+lookup", "torch_ref.silu_mul"}  # PyTorch's own launches, nothing formed on the host
     assert yes == {key for key in providers.KEYS if key.startswith(("fe.", "flashinfer."))} - between_chains | own
     assert providers.BlockBase.captures is False and blocks.BySite.captures is False, "an adapter that does not say so cannot be recorded"

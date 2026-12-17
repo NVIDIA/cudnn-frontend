@@ -253,6 +253,10 @@ class PromptPass:
     table_source = "model_samples/qwen_dense/configs.py"
     max_rows = configs.PASS_ROWS  # of a pass, sequences x tokens per sequence: the family's, or the smaller number a view was made with
     page = configs.ATTENTION_PAGE  # the positions a chunk border is a multiple of
+    #: the blocks whose bf16 copies a chain of ANOTHER block of a pass multiplies on: the chain of an attention layer
+    #: (``attention.prompt``) holds both of its projections.  The load of a run with a pass keeps these copies whatever
+    #: serves the projections' own calls (``Session.uncopied_weights``)
+    chain_copies = ("projection.fp8.in", "projection.fp8.out")
 
     def __init__(self, model: "QwenDense", pass_rows: Optional[int] = None):
         """``pass_rows``: the rows of a pass at most for the session this view is made for -- a whole number from one page

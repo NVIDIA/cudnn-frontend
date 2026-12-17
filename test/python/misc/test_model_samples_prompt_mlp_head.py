@@ -281,7 +281,8 @@ def test_the_load_compiles_the_head_of_a_pass_at_one_row_per_sequence(monkeypatc
 def test_stack_native_without_the_library_declines_and_does_not_fall_to_a_chain(monkeypatch):
     """Where the plan of a pass is for a device the library launches on and the package is not installed, the row of the
     library's multiply declines by its name: the plan raises, and no chain serves in its place.  The stack that runs
-    without the package has no such row."""
+    without the package has no such row.  The first row of the library a plan of a pass meets is the out-projection's
+    8-bit multiply, which declines the same way; with that block on its chain the decline is the 4-bit multiply's."""
     from model_samples.blocks import DeviceFacts, plan
     from model_samples.providers import flashinfer_calls
     from model_samples.qwen_dense import QwenDense, configs
@@ -290,8 +291,11 @@ def test_stack_native_without_the_library_declines_and_does_not_fall_to_a_chain(
     facts = DeviceFacts((10, 0), "stated device", 148, 200 << 30, 200 << 30)
     monkeypatch.setattr(flashinfer_calls.LibraryBlock, "first_use_devices", ("cpu",))  # this test's device: nothing is launched
     monkeypatch.setattr(flashinfer_calls, "installed", lambda: None)
+    out_on_chain = {"projection.fp8.out": "torch_ref.linear"}  # the out-projection's row is not this module's
     for sequences, tokens in ((1, 8192), (1, 64), (4, 16)):
         with pytest.raises(NotImplementedError, match=r"flashinfer\.gemm\.mm_fp4 needs .* which is not installed"):
+            plan(configs.PROMPT_PROVIDERS, passes.regimes, facts, sequences, tokens, "native", out_on_chain, model=passes, options={"device": "cpu"})
+        with pytest.raises(NotImplementedError, match=r"flashinfer\.gemm\.bmm_fp8 needs .* which is not installed"):
             plan(configs.PROMPT_PROVIDERS, passes.regimes, facts, sequences, tokens, "native", model=passes, options={"device": "cpu"})
     resolved = plan(configs.PROMPT_PROVIDERS, passes.regimes, facts, 1, 8192, "fe-entries", model=passes, options={"device": "cpu"})
     assert (resolved.rows["mlp.down"].key, resolved.rows["output_head"].key) == (CHAIN["mlp.down"], CHAIN["output_head"])

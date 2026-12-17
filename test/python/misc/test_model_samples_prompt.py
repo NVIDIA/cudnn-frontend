@@ -386,10 +386,12 @@ def test_the_prompt_plan_its_table_and_its_keys():
     facts in every stack and for every GPU class to the same rows but one; every block has a reference chain but the
     lookup and the token choice, named as one on its row, and it is the block's last row; the two provider keys a
     pass added to the closed list; 421 block calls at the published 64 layers, where a decode step has 485; the rows
-    of every call; and the table rendered from the data.  The one row above a chain is the kernel row of the
-    linear-attention block, which serves the provider stacks on compute capability 10.0 (its own tests are
-    ``test_model_samples_prompt_op.py``); everywhere else the plan is the chains' alone.  The model's own table and
-    its calls are as they were."""
+    of every call; and the table rendered from the data.  The rows above a chain are kernel rows, on compute
+    capability 10.0 alone: that of the linear-attention block in the provider stacks (its own tests are
+    ``test_model_samples_prompt_op.py``) and those of the two projections of a linear-attention layer -- the
+    out-projection in the stack ``native``, the in-projection in ``native`` and ``fe-entries`` up to 32 rows (their own
+    tests are ``test_model_samples_prompt_projections.py``); everywhere else the plan is the chains' alone.  The model's
+    own table and its calls are as they were."""
     from model_samples import providers
     from model_samples.blocks import DeviceFacts, plan
     from model_samples.providers import torch_ref
@@ -448,9 +450,13 @@ def test_the_prompt_plan_its_table_and_its_keys():
         "token_choice": "torch.argmax",
     }
     op_key = "fe.gated_delta_net+torch_ref.gdn_chains"  # the kernel row of one block, above its chain
+    entries_key = "fe.gated_delta_net+fe.causal_conv1d+fe.gated_norm_quant_prefill+torch_ref.gdn_gates"  # ... and the row an override reaches
+    in_key, out_key = "fe.fp8_projection_decode", "flashinfer.bmm_fp8"  # ... and the decode step's rows of two more, at the rows of a pass
     # ... and the decode step's kernel rows of the MLP and the head, above theirs (``test_model_samples_prompt_mlp_head.py``)
     above = {
-        "linear_attention.prompt": [op_key],
+        "linear_attention.prompt": [op_key, entries_key],
+        "projection.fp8.in": [in_key],
+        "projection.fp8.out": [out_key],
         "mlp.gate_up": ["fe.swiglu_fp4_decode"] * len(configs.GATE_UP_TILES),
         "mlp.down": ["flashinfer.mm_fp4"],
         "output_head.quantize": ["fe.row_quantize_fp4_decode"],
@@ -461,10 +467,11 @@ def test_the_prompt_plan_its_table_and_its_keys():
         """The blocks of a pass on a kernel row on compute capability 10.0, by the stack and by the rows of the pass."""
         served = {"linear_attention.prompt": op_key}
         if stack in ("native", "fe-entries"):
+            served.update({"projection.fp8.in": in_key} if sequences * tokens <= 32 else {})
             served.update({"mlp.gate_up": "fe.swiglu_fp4_decode"} if sequences * tokens <= configs.GATE_UP_TILES[-1][1] else {})
             served.update({"output_head.quantize": "fe.row_quantize_fp4_decode"} if sequences == 1 else {})
         if stack == "native":
-            served.update({"mlp.down": "flashinfer.mm_fp4", "output_head": "flashinfer.mm_fp4_head"})
+            served.update({"projection.fp8.out": out_key, "mlp.down": "flashinfer.mm_fp4", "output_head": "flashinfer.mm_fp4_head"})
         return served
 
     assert {block: [row.key for row in rows] for block, rows in table.items()} == {block: [*above.get(block, []), key] for block, key in keys.items()}
@@ -532,12 +539,16 @@ def test_the_prompt_plan_its_table_and_its_keys():
     assert rendered.splitlines()[0] == "| block | calls per pass (64 layers) | provider key | entry [form] |" and len(rendered.splitlines()) == 2 + 11
     assert all(rendered == rendered_for(stack, cc) for stack in configs.EVERY for cc in ((10, 0), (12, 0)) if stack == "reference" or cc == (12, 0))
     assert "| linear-attention layer over the tokens of a pass | 48 | `torch_ref.gdn_prompt` | torch_ref.gdn_prompt, fallback: reference chain" in rendered
-    # ... and on compute capability 10.0 the provider stacks' table differs from it in the lines of the kernel rows of the stack
+    # ... and on compute capability 10.0 the provider stacks' table differs from it in the lines of the kernel rows of the stack that
+    # serve a pass of 64 rows: the linear-attention block's, the MLP's and the head's and, on the stack of the library, the
+    # out-projection's (the in-projection's row ends at 32 rows: a pass of 64 shows its chain)
     for stack in configs.PROVIDER_STACKS:
         served = rendered_for(stack, (10, 0)).splitlines()
         differs = [index for index, (mine, theirs) in enumerate(zip(served, rendered.splitlines())) if mine != theirs]
         assert len(served) == 2 + 11 and len(differs) == len(kernel_rows(stack, 1, 64)) and f"| 48 | `{op_key}` | " in served[differs[0]], stack
         assert all(f"| `{key}` | " in "\n".join(served[index] for index in differs) for key in kernel_rows(stack, 1, 64).values()), stack
+        behind = [key for block, key in ((block, kernel_rows(stack, 1, 64).get(block)) for block in table) if key and block != "linear_attention.prompt"]
+        assert [served[index].split("`")[1] for index in differs[1:]] == behind, stack
 
 
 # ---------------------------------------------------------------------- the two blocks of a pass
