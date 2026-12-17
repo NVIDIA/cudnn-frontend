@@ -2785,7 +2785,7 @@ def test_one_help_text_holds_both_kinds_of_run_and_names_no_other_program(monkey
         "--draft-vocab FILE",
         "read only beside one of the two flags above",
         "With draft tokens (--draft-tokens N, or --speculative-config JSON for a client's object): one request; its verify step is recorded and "
-        "replayed, the drafter's passes are launched from Python.",
+        "replayed, and so are the drafter's passes where their blocks can be recorded.",
         "with draft tokens the verify step and the prompt's decode step too",
         "python samples/models/run.py --model DIR --draft-tokens 5 --draft-vocab FILE --prompt TEXT",
         "Only compute capability 10.0 has run with draft tokens: the figures of the other classes are the plan's, and no run was made there.",
