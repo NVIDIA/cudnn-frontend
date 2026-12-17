@@ -279,6 +279,7 @@ def benchmark(a, bounds, xs, dy):
     n = a.tokens // size
     baseline = "develop" if a.reference else ("separate" if a.compare_p2p else "pieces")
     candidate = "auto" if a.reference or a.auto or a.compare_p2p else "boundary"
+    options = {}
     if a.compare_middle or a.tune:
         slab = bounds[-1] // size
         spans_middle = any((stop - 1) // slab - start // slab > 1 for start, stop in zip(bounds, bounds[1:]))
@@ -318,6 +319,7 @@ def benchmark(a, bounds, xs, dy):
             dist.all_gather_object(keys, local)
             aliases[name] = seen.setdefault(tuple(keys), name)
     rows = []
+    local_step = None
     if a.local_control:
         from cudnn.linear_attention import ops
 
@@ -339,6 +341,8 @@ def benchmark(a, bounds, xs, dy):
             plan = plans["boundary" if key == "local" else key]
             for _ in range(3):
                 if key == "local":
+                    if local_step is None:
+                        raise RuntimeError("local_step requested without local_control")
                     local_step()
                 else:
                     step(xs, dy, plan, **gate)
@@ -359,6 +363,8 @@ def benchmark(a, bounds, xs, dy):
                 start.record()
                 with torch.cuda.nvtx.range(key):
                     if key == "local":
+                        if local_step is None:
+                            raise RuntimeError("local_step requested without local_control")
                         local_step()
                         m = 0
                     else:

@@ -614,25 +614,49 @@ def test_auto_distributed_replay(monkeypatch):
                 plan.close()
                 dist.all_reduce(passed, op=dist.ReduceOp.MIN)
                 assert passed.item(), "target document changed across packing, replay or upstream gradient strides"
-        # Exercise CrossingPieceExchange (slab >= 4096 with mixed local + multi-rank crossing doc):
-        # verify accuracy against baseline and reverse-order backward on a separate stream.
-        c_slab = 4096
-        c_bounds = torch.tensor([0, 1024, 2048, c_slab * size - 1024, c_slab * size], dtype=torch.int64)
-        c_xs = tuple(x.repeat(c_slab // len(q), *(1 for _ in x.shape[1:])) for x in (q, k, v, g, beta, dy))
+        # Exercise CrossingPieceExchange (slab >= 4096 with mixed local + multi-rank crossing docs,
+        # multi-piece local reduction/expansion at H=32, zero-row and two-row wire contributors, and
+        # transition release on non-crossing ranks): verify accuracy against baseline and
+        # reverse-order backward on a separate stream.
+        from cudnn.linear_attention._kimi_cp_pieces import CrossingPieceExchange
+
+        c_slab, c_heads = 4096, 32
+        if size == 8:
+            c_bounds = torch.tensor([0, 4096, 8192, 15360, 20480, 30720, 31744, 32768], dtype=torch.int64)
+            c_expected_counts = [0, 0, 1, 2, 1, 1, 1, 1]
+        else:
+            c_bounds = torch.tensor([0, 4096, 11264, 16384], dtype=torch.int64)
+            c_expected_counts = [0, 1, 2, 1]
+        torch.manual_seed(1811 + dist.get_rank())
+        c_q, c_k = (torch.nn.functional.normalize(torch.randn(c_slab, c_heads, 128, device=device), dim=-1).bfloat16() for _ in range(2))
+        c_v, c_dy = torch.randn_like(c_q), torch.randn_like(c_q)
+        c_g, c_beta = -torch.rand_like(c_q, dtype=torch.float32), torch.rand(c_slab, c_heads, device=device)
+        c_xs = (c_q, c_k, c_v, c_g, c_beta, c_dy)
         c_plan = prepare_kda_cp(c_bounds, dist.group.WORLD)
         c_ref_plan = _prepare_kda_cp(c_bounds, dist.group.WORLD, strategy="baseline")
         try:
             with _collective_checks(group):
-                assert c_plan.strategy == "pieces" and c_plan.compact_pieces is not None
+                assert c_plan.strategy == "pieces" and isinstance(c_plan.compact_pieces, CrossingPieceExchange)
+                c_scan, c_crossing_runs, c_frag_pieces = c_plan.compact_pieces._schedule_for_heads(c_heads)
+                assert list(c_scan.counts) == c_expected_counts
+                assert 0 in c_scan.counts and 2 in c_scan.counts
+            c_max_pieces = torch.tensor(max(c_frag_pieces, default=0), dtype=torch.int32, device=device)
+            dist.all_reduce(c_max_pieces, op=dist.ReduceOp.MAX)
+            assert c_max_pieces.item() > 1, "CrossingPieceExchange test did not enter multi-piece fold/expansion"
             c_ref_out, c_ref_saved = kda_cp_forward(*c_xs[:5], safe_gate=False, plan=c_ref_plan)
             c_ref = (c_ref_out, *kda_cp_backward(c_xs[5], c_ref_saved))
             c_isolated = []
-            for c_v, c_dy in ((c_xs[2], c_xs[5]), (-c_xs[2], -c_xs[5])):
-                c_out, c_saved = kda_cp_forward(c_xs[0], c_xs[1], c_v, c_xs[3], c_xs[4], safe_gate=False, plan=c_plan)
+            for c_v_in, c_dy_in in ((c_xs[2], c_xs[5]), (-c_xs[2], -c_xs[5])):
+                c_out, c_saved = kda_cp_forward(c_xs[0], c_xs[1], c_v_in, c_xs[3], c_xs[4], safe_gate=False, plan=c_plan)
+                with _collective_checks(group):
+                    assert (c_saved.piece_transitions is None) == (not c_crossing_runs)
                 c_isolated.append(c_out.clone())
-                c_isolated.extend(grad.clone() for grad in kda_cp_backward(c_dy, c_saved))
+                c_isolated.extend(grad.clone() for grad in kda_cp_backward(c_dy_in, c_saved))
             c_first, c_saved_first = kda_cp_forward(*c_xs[:5], safe_gate=False, plan=c_plan)
             c_second, c_saved_second = kda_cp_forward(c_xs[0], c_xs[1], -c_xs[2], c_xs[3], c_xs[4], safe_gate=False, plan=c_plan)
+            with _collective_checks(group):
+                assert (c_saved_first.piece_transitions is None) == (not c_crossing_runs)
+                assert (c_saved_second.piece_transitions is None) == (not c_crossing_runs)
             c_consumer = torch.cuda.Stream()
             c_consumer.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(c_consumer):
@@ -1084,3 +1108,18 @@ def test_crossing_piece_exchange_schedule():
     assert crossing_runs[0][0] == slice(0, slab)
     assert len(frag_piece_counts) == 2
     assert crossing_runs[0][2] == sum(frag_piece_counts)
+
+    # CP8 mixed layout at H=32 (148 SMs on CPU): zero-row ranks, two-row rank, and 4-piece local splits.
+    bounds_cp8 = [0, 4096, 8192, 15360, 20480, 30720, 31744, 32768]
+    for rank in range(8):
+        ex = CrossingPieceExchange(bounds_cp8, 8, rank, torch.device("cpu"))
+        scan, crossing_runs, frag_piece_counts = ex._schedule_for_heads(32)
+        assert list(scan.counts) == [0, 0, 1, 2, 1, 1, 1, 1]
+        if rank in (0, 1):
+            assert crossing_runs == [] and frag_piece_counts == ()
+        elif rank == 3:
+            assert len(crossing_runs) == 1 and frag_piece_counts == (1, 1)
+        elif rank in (2, 4, 5, 6):
+            assert len(crossing_runs) == 1 and frag_piece_counts == (4,)
+        else:
+            assert len(crossing_runs) == 1 and frag_piece_counts == (1,)

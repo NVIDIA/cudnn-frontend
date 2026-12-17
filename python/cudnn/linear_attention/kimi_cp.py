@@ -435,13 +435,13 @@ def _forward(tensors, plan, scale, cadence, gate):
     if boundary is not None:
         return boundary.forward(tensors, plan, scale, cadence, gate)
     if plan.compact_pieces is not None:
-        return plan.compact_pieces.apply(tensors, plan, scale, cadence, gate=gate)
+        return plan.compact_pieces.forward(tensors, plan, scale, cadence, gate=gate)
     if plan.piece_exchange is not None:
         out, seed, ckpt, transitions = plan.piece_exchange.forward(tensors, plan, scale, cadence, gate)
         return out, Saved(tensors, plan, seed, ckpt, scale, cadence, torch.cuda.current_stream(plan.cu.device), transitions)
     rows, trans, _ = _rank_boundary(plan, tensors, False, scale, cadence, gate)
     if plan.rank_blocks is not None:
-        return plan.rank_blocks.apply(tensors, plan, scale, cadence, rows, trans, gate=gate)
+        return plan.rank_blocks.forward(tensors, plan, scale, cadence, rows, trans, gate=gate)
     out, _, ckpt, seed = ops.kimi_delta_attention(
         *tensors, plan.cu, scale, plan_name="kda_frost", preceding_state_update=rows, preceding_transition=trans, checkpoint_every_n_tokens=cadence, **gate
     )
@@ -504,12 +504,14 @@ def _backward(dO, saved, parameter_grads):
     if boundary is not None:
         return boundary.backward(dO, saved, parameter_grads)
     if plan.compact_pieces is not None:
-        return plan.compact_pieces.apply(saved.inputs, plan, saved.scale, saved.cadence, dO, saved, gate=saved.gate, parameter_grads=parameter_grads)
+        return plan.compact_pieces.backward(saved.inputs, plan, saved.scale, saved.cadence, dO, saved, gate=saved.gate, parameter_grads=parameter_grads)
     if saved.piece_transitions is not None:
         return plan.piece_exchange.backward(dO, saved, parameter_grads)
     rows, trans, ctx = _rank_boundary(plan, saved.inputs, True, saved.scale, saved.cadence, saved.gate, dO)
     if plan.rank_blocks is not None:
-        return plan.rank_blocks.apply(saved.inputs, plan, saved.scale, saved.cadence, rows, trans, dO, saved, gate=saved.gate, parameter_grads=parameter_grads)
+        return plan.rank_blocks.backward(
+            saved.inputs, plan, saved.scale, saved.cadence, rows, trans, dO, saved, gate=saved.gate, parameter_grads=parameter_grads
+        )
     result = torch.ops.cudnn.kimi_delta_attention_bwd(
         dO,
         *saved.inputs,

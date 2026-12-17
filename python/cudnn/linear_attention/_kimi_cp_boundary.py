@@ -156,6 +156,7 @@ class BoundaryExchange:
     def exchange(self, direction, incoming, outgoing, plan):
         """Post ready messages together on a stream ordered after the producer."""
         jobs = []
+        peer = group = stream = None
         if incoming is not None:
             peer, group, stream = self.links[-direction]
             jobs.append(dist.P2POp(dist.irecv, incoming, peer, group))
@@ -164,6 +165,8 @@ class BoundaryExchange:
             peer, group, stream = self.links[direction]
             jobs.append(dist.P2POp(dist.isend, outgoing, peer, group))
             plan.sent_bytes += outgoing.nbytes
+        if not jobs or stream is None:
+            return []
         stream.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(stream):
             if self.batched:
