@@ -75,6 +75,15 @@ class NodeType(Enum):
     MAMBA2_SUMMARY = auto()
     MAMBA2_SUMMARY_BWD = auto()
     CUSTOM_REDUCTION = auto()
+    # Collectives over a torch.distributed process group (cudnn.communication.batch_invariant).
+    ALL_REDUCE = auto()
+    REDUCE_SCATTER = auto()
+    REDUCE = auto()
+    ALL_GATHER = auto()
+    ALL_TO_ALL = auto()
+    BROADCAST = auto()
+    GATHER = auto()
+    SCATTER = auto()
 
 
 @dataclass(eq=False)  # identity-based hash/eq: uid/name are mutable

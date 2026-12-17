@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 from .engine_ids import (
+    COMMUNICATION_ID_BASE,
     FAMILY_BLOCK,
     FROST_GEMM_ID_BASE,
     FROST_NORM_BWD_ID_BASE,
@@ -234,6 +235,14 @@ _ANCHOR_NODE_TO_FAMILY = {
     "MAMBA2_BWD": "mamba2",
     "MAMBA2_SUMMARY": "mamba2",
     "MAMBA2_SUMMARY_BWD": "mamba2",
+    "ALL_REDUCE": "communication",
+    "REDUCE_SCATTER": "communication",
+    "REDUCE": "communication",
+    "ALL_GATHER": "communication",
+    "ALL_TO_ALL": "communication",
+    "BROADCAST": "communication",
+    "GATHER": "communication",
+    "SCATTER": "communication",
 }
 
 # ---------------------------------------------------------------------------
@@ -522,6 +531,15 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         analyzer=("cudnn.norm.graph_analyzer", "analyze"),
         validator=("cudnn._norm_validate", "validate_graph"),
         heuristics=("cudnn.norm.heuristics", "propose"),
+    ),
+    EngineFamily(
+        COMMUNICATION_ID_BASE,
+        "communication",
+        "cudnn.communication.batch_invariant.engine",
+        "CommunicationEngines",
+        # The only server of the collective nodes (the backend has none), so offered unasked; its plans carry the
+        # BATCH_INVARIANT note, which a graph may also request.
+        slots={"batch_invariant_collective": EngineSlot(0)},
     ),
 )
 

@@ -138,6 +138,9 @@ navigation:
           - page: Causal Conv1d Decode Update
             path: ../../operations/causal_conv1d/causal_conv1d_update.md
             slug: causal_conv1d_update
+      - page: Collective Communication
+        path: ../../operations/communication/batch_invariant_collectives.md
+        slug: operations/Communication
       - page: Concatenate
         path: ../../operations/Concatenate.md
         slug: operations/Concatenate

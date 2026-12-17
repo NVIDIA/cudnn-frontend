@@ -8,6 +8,7 @@ Simple, Pythonic design - everything stored directly on the Node.
 
 from typing import TYPE_CHECKING, Dict, List, Optional, Any
 
+from .communication.batch_invariant._spec import KINDS as COLLECTIVES, output_dims as collective_output_dims
 from .graph_types import NodeType, Tensor
 
 if TYPE_CHECKING:
@@ -55,6 +56,18 @@ class Node:
             self._validate_matmul()
         elif self.node_type == NodeType.CONV_FPROP:
             self._validate_conv_fprop()
+        elif self.node_type.name.lower() in COLLECTIVES:
+            self._validate_collective()
+
+    def _validate_collective(self) -> None:
+        """Raise why a collective's output dims could not be inferred (no process group, a ``group`` that is not one of
+        this process, a leading extent the group does not split) before a tensor check reports only "dims not set"."""
+        x, y = self.inputs.get("input"), self.outputs.get("output")
+        if x is None or not x.dim or y is None or y.dim:
+            return
+        from .communication.batch_invariant._transport import membership
+
+        collective_output_dims(self.node_type.name.lower(), x.dim, membership(self.params.get("group"))[1])
 
     def infer_properties(self, context: "GraphContext") -> None:
         """Infer unset tensor properties from context and inputs."""
