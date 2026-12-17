@@ -1205,6 +1205,7 @@ cudnn.moe_ep.BlockScaledTensor.axis
 cudnn.moe_ep.BlockScaledTensor.block_size
 cudnn.moe_ep.BlockScaledTensor.dequantize
 cudnn.moe_ep.BlockScaledTensor.device
+cudnn.moe_ep.BlockScaledTensor.scales_swizzled
 cudnn.moe_ep.BlockScaledTensor.shape
 cudnn.moe_ep.MoeEp
 cudnn.moe_ep.MoeEp.apply_topk_in_fc1

@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import operator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Tuple, Union
 
@@ -90,17 +90,32 @@ def _block_scaled_representation(
     return tuple(data_shape), tuple(scale_shape), data_dtype, scale_dtype
 
 
+def _logical_f8_scales(raw, rows, cols):
+    """Decode one F8_128x4 scale plane per expert, trimming padding."""
+    experts = raw.shape[0]
+    row_tiles, col_tiles = ceil_div(rows, 128), ceil_div(cols, 4)
+    logical = raw.reshape(experts, row_tiles, col_tiles, 32, 4, 4).permute(0, 1, 4, 3, 2, 5)
+    return logical.reshape(experts, row_tiles * 128, col_tiles * 4)[:, :rows, :cols]
+
+
 @dataclass(frozen=True)
 class BlockScaledTensor:
-    """Data-plus-scale result returned for MXFP8 and NVFP4 outputs."""
+    """Data-plus-scale result returned for MXFP8 and NVFP4 outputs.
+
+    Scales use logical order by default. For unpadded NVFP4 backward weights
+    with shape [E, N, K], ``scales_swizzled=True`` identifies F8_128x4 storage.
+    """
 
     data: torch.Tensor
     scale: torch.Tensor
     format: Union[MoeFormat, str]
     logical_shape: Tuple[int, ...]
     axis: int = -1
+    scales_swizzled: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.scales_swizzled, bool):
+            raise TypeError("scales_swizzled must be a bool")
         if not isinstance(self.data, torch.Tensor):
             raise ValueError(f"data must be a torch.Tensor, got {type(self.data).__name__}")
         if not isinstance(self.scale, torch.Tensor):
@@ -127,6 +142,10 @@ class BlockScaledTensor:
             logical_shape.append(dim)
         normalized_shape = tuple(logical_shape)
         axis = _normalize_axis(self.axis, len(normalized_shape))
+        if self.scales_swizzled and (
+            fmt is not MoeFormat.NVFP4 or len(normalized_shape) != 3 or axis != 2 or normalized_shape[1] % 128 or normalized_shape[2] % 64
+        ):
+            raise ValueError("scales_swizzled=True requires unpadded NVFP4 [E, N, K] weights with N % 128 == K % 64 == 0")
         (
             expected_data_shape,
             expected_scale_shape,
@@ -158,10 +177,13 @@ class BlockScaledTensor:
         return 32 if self.format._is_mxfp8 else 16
 
     def dequantize(self, dtype: torch.dtype = torch.float32) -> torch.Tensor:
-        """Decode the logical, unswizzled block-scaled representation."""
+        """Decode the logical values, restoring F8_128x4 scales to row order when needed."""
 
         logical_extent = self.logical_shape[self.axis]
-        scale = self.scale.movedim(self.axis, -1).float()
+        scale = self.scale.movedim(self.axis, -1)
+        if self.scales_swizzled:
+            scale = _logical_f8_scales(scale, scale.shape[1], scale.shape[2])
+        scale = scale.float()
         expanded_scale = scale.repeat_interleave(
             self.block_size,
             dim=-1,
@@ -372,6 +394,8 @@ class MoeEpNvfp4ForwardWeights:
     def __post_init__(self):
         if not isinstance(self.fc1, BlockScaledTensor) or not isinstance(self.fc2, BlockScaledTensor):
             raise TypeError("fc1 and fc2 must be BlockScaledTensor instances")
+        if self.fc1.scales_swizzled or self.fc2.scales_swizzled:
+            raise ValueError("MoeEpNvfp4ForwardWeights requires logical scales")
         if self.fc1.format is not MoeFormat.NVFP4 or self.fc2.format is not MoeFormat.NVFP4:
             raise ValueError("MoeEpNvfp4ForwardWeights requires MoeFormat.NVFP4 matrices")
         if len(self.fc1.shape) != 3 or len(self.fc2.shape) != 3 or self.fc1.axis != 2 or self.fc2.axis != 2:
@@ -411,8 +435,7 @@ class MoeEpNvfp4ForwardWeights:
             if sf.is_neg():
                 raise ValueError("NVFP4 weight scale tensors must not be lazy-negative views")
             raw = sf.view(torch.uint8)[:, :sf_bytes]
-            logical = raw.reshape(experts, row_tiles, col_tiles, 32, 4, 4).permute(0, 1, 4, 3, 2, 5)
-            logical = logical.reshape(experts, row_tiles * 128, col_tiles * 4)[:, :rows, :cols]
+            logical = _logical_f8_scales(raw, rows, cols)
             data = data.view(torch.uint8)
             if gate_up:
 
@@ -454,9 +477,8 @@ class MoeEpNvfp4ForwardWeights:
         ``fused_forward=False``, whose ``W`` and ``W^T`` packs are bitwise
         transpose-consistent. When ``fused_forward=True``, ``bw.scales_swizzled`` is
         ``True`` and ``bw.w1_transpose.scale`` / ``bw.w2_transpose.scale`` are stored
-        directly in Blackwell F8_128x4 swizzled layout (not logical block-scale
-        layout, so ``BlockScaledTensor.dequantize()`` should not be called directly
-        on them).
+        directly in Blackwell F8_128x4 layout. Each transpose records the layout
+        so its ``dequantize()`` can restore logical scale order.
         """
         if (
             not isinstance(w1, torch.Tensor)
@@ -691,8 +713,8 @@ class MoeEpNvfp4BackwardWeights:
 
     When ``scales_swizzled=True`` (produced by ``from_master_2d(..., fused_forward=True)``
     for 128-aligned ``H`` and ``I``), ``w1_transpose.scale`` and ``w2_transpose.scale``
-    hold Blackwell F8_128x4 swizzled bytes for zero-copy dgrad binding rather than logical
-    block-scale layout (so ``BlockScaledTensor.dequantize()`` is not directly applicable).
+    hold Blackwell F8_128x4 bytes for zero-copy dgrad binding. The layout travels
+    with each transpose, including through autograd and standalone dequantization.
     """
 
     w1_transpose: BlockScaledTensor
@@ -719,6 +741,12 @@ class MoeEpNvfp4BackwardWeights:
         s1, s2 = self.w1_transpose.logical_shape, self.w2_transpose.logical_shape
         if len(s1) != 3 or len(s2) != 3 or s1[2] % 2 != 0 or s2 != (s1[0], s1[2] // 2, s1[1]):
             raise ValueError(f"expected transposed backward shapes [E,H,2I] and [E,I,H], got {s1} and {s2}")
+        if self.w1_transpose.scales_swizzled != self.w2_transpose.scales_swizzled or (self.w1_transpose.scales_swizzled and not self.scales_swizzled):
+            raise ValueError("scales_swizzled must agree across the backward weight pack")
+        if self.scales_swizzled and not self.w1_transpose.scales_swizzled:
+            # Existing callers specify layout on the pack. Tag both leaves without mutating the caller's objects.
+            object.__setattr__(self, "w1_transpose", replace(self.w1_transpose, scales_swizzled=True))
+            object.__setattr__(self, "w2_transpose", replace(self.w2_transpose, scales_swizzled=True))
         if self.w1_transpose.scale.is_neg() or self.w2_transpose.scale.is_neg():
             raise ValueError("NVFP4 backward weight scale tensors must not be lazy-negative views")
         for name in ("w1_norm", "w2_norm"):

@@ -583,6 +583,13 @@ class Nvfp4Training:
                 )
         return repack_stream
 
+    def _update_window_predicate(self, width):
+        # Include a partial final group only when it has a live tile. Inline and deferred
+        # WGrad must flush the same tile ranges so that their FP32 reductions round alike.
+        threshold = width - self.group_tiles + 1 if self.bounded_groups else width
+        torch.sub(self.live_tiles, self.run_base, out=self.remaining_tiles)
+        torch.ge(self.remaining_tiles, threshold, out=self.more_tiles)
+
     def _live_windows(
         self,
         banks,
@@ -642,10 +649,7 @@ class Nvfp4Training:
                 with self.conditions.if_true(self._has_tail):
                     self._run_window_wgrad(dw1, dw2, accumulate=accum_init)
         for n in self.window_widths:
-            # Include the final partial group only if it contains a live tile.
-            threshold = n - self.group_tiles + 1 if self.bounded_groups else n
-            torch.sub(self.live_tiles, self.run_base, out=self.remaining_tiles)
-            torch.ge(self.remaining_tiles, threshold, out=self.more_tiles)
+            self._update_window_predicate(n)
             with self.conditions.while_true(self.more_tiles) as update_condition:
                 cur = torch.cuda.current_stream()
                 repack_stream = None
@@ -701,8 +705,7 @@ class Nvfp4Training:
                 if self.windowed_wgrad and run_wgrad:
                     self._run_window_wgrad(dw1, dw2, accumulate=True)
                 self.run_base.add_(n)
-                torch.sub(self.live_tiles, self.run_base, out=self.remaining_tiles)
-                torch.ge(self.remaining_tiles, threshold, out=self.more_tiles)
+                self._update_window_predicate(n)
                 update_condition()
 
     def public_requirements(self):
@@ -1351,10 +1354,9 @@ class Nvfp4Training:
         return tensors
 
     def _run_deferred_wgrad_loop(self, dw1, dw2, *, accumulate: bool):
-        chunk = self.wgrad_slot_tiles
         self.run_base.zero_()
 
-        def run_chunk(accum_flag: bool):
+        def run_chunk(chunk: int, accum_flag: bool):
             self.window_ends_op.run(self.group_ends, self.bounds, 0, chunk, self.slot_base, self.window_ends)
             self.grouped[1].b.bind_bound(self.tile_experts, self.window_ends, tile_base=self.slot_base)
             self.grouped[0].b.bind_bound(self.tile_experts, self.window_ends, tile_base=self.slot_base)
@@ -1365,14 +1367,16 @@ class Nvfp4Training:
                 dw1, None, None, self.tile_experts, self.window_ends, accumulate=accum_flag, skip_a_bind=False, use_bound_a=True, tile_base=self.slot_base
             )
 
-        run_chunk(accumulate)
-        self.run_base.add_(chunk)
-        torch.lt(self.run_base, self.live_tiles, out=self.more_tiles)
-        with self.conditions.while_true(self.more_tiles) as update_condition:
-            run_chunk(True)
-            self.run_base.add_(chunk)
-            torch.lt(self.run_base, self.live_tiles, out=self.more_tiles)
-            update_condition()
+        first = self.window_widths[0]
+        run_chunk(first, accumulate)
+        self.run_base.add_(first)
+        for width in self.window_widths:
+            self._update_window_predicate(width)
+            with self.conditions.while_true(self.more_tiles) as update_condition:
+                run_chunk(width, True)
+                self.run_base.add_(width)
+                self._update_window_predicate(width)
+                update_condition()
 
     @torch.no_grad()
     def wgrad(self, bundle, dw1, dw2, *, accumulate: bool = False):

@@ -1800,7 +1800,9 @@ class MoeEp:
         ``out`` when ``out`` is provided, or ``None`` when ``dw1``/``dw2`` are provided.
         ``accumulate`` (or NVFP4 alias ``accumulate_wgrad``) controls TMA accumulation
         (passing ``accumulate=True`` with ``accumulate_wgrad=False`` raises ``ValueError``;
-        warm up ``accumulate=True`` once before CUDA Graph capture).
+        warm up ``accumulate=True`` once before CUDA Graph capture). With windowed
+        NVFP4 WGrad, deferred reduction follows the inline window and tail groups
+        for the same routing and prepared plan.
         """
 
         with self._lifecycle_lock:

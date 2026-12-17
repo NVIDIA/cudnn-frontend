@@ -1544,20 +1544,24 @@ def test_nvfp4_megamoe_per_window_wgrad_parity_and_capture(recompute_fc1):
             torch.testing.assert_close(g2, dw2_ref, rtol=1e-5, atol=1e-5)
 
 
-def test_nvfp4_megamoe_per_window_wgrad_sr_rht_parity():
+@pytest.mark.parametrize("t,e,k", [(4096, 32, 2), (16384, 128, 1)], ids=["single_group_tail", "multi_group_tail"])
+def test_nvfp4_megamoe_per_window_wgrad_sr_rht_parity(t, e, k):
     """Per-window WGrad with stochastic rounding + RHT matches split training_wgrad under fixed Philox seed."""
     _require_sm100()
     torch.manual_seed(5678)
-    t, e, h, i, k = 4096, 32, 512, 256, 2
+    h, i = 512, 256
     cfg = _make_cfg(t=t, e=e, h=h, i=i, k=k, fused_fwd=True, sr=True, rht_wgrad=True, recompute_fc1=True)
     dev = torch.device("cuda")
     x = torch.randn((t, h), device=dev, dtype=torch.bfloat16) * 0.2
     dy = torch.randn((t, h), device=dev, dtype=torch.bfloat16) * 0.2
     topk_idx = torch.zeros((t, k), device=dev, dtype=torch.int32)
-    topk_idx[:, 0] = 0
-    topk_idx[:, 1] = 1
-    for tok in range(29):
-        topk_idx[tok, 1] = tok + 2
+    if k == 1:
+        # One tile each for experts 0..126. Expert 127 spans the first window and two tail groups.
+        topk_idx[:, 0] = torch.arange(t, device=dev, dtype=torch.int32).clamp_max_(e - 1)
+    else:
+        topk_idx[:, 1] = 1
+        for tok in range(29):
+            topk_idx[tok, 1] = tok + 2
     topk_weights = torch.softmax(torch.randn((t, k), device=dev, dtype=torch.float32), dim=-1)
     w1 = torch.randn((e, 2 * i, h), device=dev, dtype=torch.bfloat16) * 0.05
     w2 = torch.randn((e, h, i), device=dev, dtype=torch.bfloat16) * 0.05
@@ -1573,6 +1577,10 @@ def test_nvfp4_megamoe_per_window_wgrad_sr_rht_parity():
             dprob=torch.empty(reqs["dprob"][0], dtype=reqs["dprob"][2], device=dev),
         )
         op.training_forward(x, topk_idx, topk_weights, weights=fw, out=rec)
+        if k == 1:
+            state = op._training_state
+            tail = int(rec.expert_offsets[-1]) // 256 - state.window
+            assert state.group_tiles < tail <= state.window - state.group_tiles
         dx_split, dp_split, operands = op.training_backward(
             dy, topk_idx, topk_weights, weights=bw, forward_record=rec, out=full_bout, rng_seed=77, rng_offset=13, forward_weights=fw
         )
@@ -1595,10 +1603,38 @@ def test_nvfp4_megamoe_per_window_wgrad_sr_rht_parity():
             rng_offset=13,
             forward_weights=fw,
         )
-        assert torch.equal(dx_inline, dx_split)
-        assert torch.equal(dp_inline, dp_split)
-        torch.testing.assert_close(dw1_inline, dw1_split, rtol=1e-5, atol=1e-5)
-        torch.testing.assert_close(dw2_inline, dw2_split, rtol=1e-5, atol=1e-5)
+        from determinism_utils import assert_bitwise, snapshot
+
+        expected = snapshot(dict(dx=dx_split, dp=dp_split, dw1=dw1_split, dw2=dw2_split))
+        assert_bitwise(dict(dx=dx_inline, dp=dp_inline, dw1=dw1_inline, dw2=dw2_inline), expected)
+
+
+def test_nvfp4_backward_scale_layout_survives_extraction_and_autograd():
+    from cudnn.moe_ep import BlockScaledTensor
+    from cudnn.moe_ep._nvfp4_autograd import _pack_backward_weights, _unpack_backward_weights
+
+    def weight(width):
+        data = torch.full((1, 128, width // 2), 0x22, dtype=torch.uint8)  # two E2M1 ones
+        groups = width // 16
+        rows = torch.arange(128)[:, None]
+        cols = torch.arange(groups)[None, :]
+        logical = (1 + (rows + cols) % 8).float()
+        index = (cols // 4) * 512 + (rows % 32) * 16 + (rows // 32) * 4 + cols % 4
+        scale = torch.empty_like(logical)
+        scale.view(-1)[index] = logical
+        leaf = BlockScaledTensor(data, scale[None].to(torch.float8_e4m3fn), MoeFormat.NVFP4, (1, 128, width))
+        return leaf, logical[None].repeat_interleave(16, dim=-1)
+
+    w1, expected1 = weight(256)
+    w2, expected2 = weight(128)
+    weights = MoeEpNvfp4BackwardWeights(w1, w2, 1.0, 1.0, scales_swizzled=True)
+    saved = []
+    restored = _unpack_backward_weights(_pack_backward_weights(weights, saved), saved)
+    for pack in (weights, restored):
+        assert torch.equal(pack.w1_transpose.dequantize(), expected1)
+        assert torch.equal(pack.w2_transpose.dequantize(), expected2)
+    with pytest.raises(ValueError, match="scales_swizzled"):
+        replace(weights, scales_swizzled=False)
 
 
 def test_nvfp4_megamoe_preswizzled_scales_and_direct_weight_eager_cache():
@@ -1624,36 +1660,35 @@ def test_nvfp4_megamoe_preswizzled_scales_and_direct_weight_eager_cache():
         reqs = op.prepare_training(device="cuda")
         rec = _alloc_bundle(reqs, MoeEpTrainingForwardOutputs, dev)
         bout = _alloc_bundle(reqs, MoeEpTrainingBackwardOutputs, dev)
-        op.training_forward(x, topk_idx, topk_weights, weights=fw_swz, out=rec)
+        from determinism_utils import assert_bitwise, snapshot
 
-        dw1_swz = torch.empty((e, 2 * i, h), dtype=torch.float32, device=dev)
-        dw2_swz = torch.empty((e, h, i), dtype=torch.float32, device=dev)
-        dx_swz, dp_swz, _ = op.training_backward(
-            dy, topk_idx, topk_weights, weights=bw_swz, forward_record=rec, out=bout, dw1=dw1_swz, dw2=dw2_swz, forward_weights=fw_swz
-        )
+        dw1 = torch.empty((e, 2 * i, h), dtype=torch.float32, device=dev)
+        dw2 = torch.empty((e, h, i), dtype=torch.float32, device=dev)
 
-        dw1_lin = torch.empty_like(dw1_swz)
-        dw2_lin = torch.empty_like(dw2_swz)
-        dx_lin, dp_lin, _ = op.training_backward(
-            dy, topk_idx, topk_weights, weights=bw_lin, forward_record=rec, out=bout, dw1=dw1_lin, dw2=dw2_lin, forward_weights=fw_swz
-        )
-        torch.cuda.synchronize()
-        assert torch.equal(dx_swz, dx_lin)
-        assert torch.equal(dp_swz, dp_lin)
-        assert torch.equal(dw1_swz, dw1_lin)
-        assert torch.equal(dw2_swz, dw2_lin)
+        def gradients(fw, bw):
+            op.training_forward(x, topk_idx, topk_weights, weights=fw, out=rec)
+            dx, dp, _ = op.training_backward(dy, topk_idx, topk_weights, weights=bw, forward_record=rec, out=bout, dw1=dw1, dw2=dw2, forward_weights=fw)
+            return dict(dx=dx, dp=dp, dw1=dw1, dw2=dw2)
 
-        # Repeated calls with distinct live weight pointers trigger fallback after >=4 direct-weight evictions without thrashing.
+        # All four buffers are reused. Capture independent references before another invocation.
+        direct = snapshot(gradients(fw_swz, bw_swz))
+        assert_bitwise(gradients(fw_swz, bw_lin), direct)
+        for name in ("w1_transpose", "w2_transpose"):
+            assert torch.equal(getattr(bw_swz, name).dequantize(), getattr(bw_lin, name).dequantize())
+
+        # Keep the allocations live and vary both masters so a stale graph binding changes the result.
         state = op._training_state
-        live_weights = [MoeEpNvfp4ForwardWeights.from_master_2d(w1, w2, fused_forward=True) for _ in range(13)]
-        for fw_i, bw_i in live_weights:
-            dx_i, dp_i, _ = op.training_backward(
-                dy, topk_idx, topk_weights, weights=bw_i, forward_record=rec, out=bout, dw1=dw1_swz, dw2=dw2_swz, forward_weights=fw_i
-            )
-        torch.cuda.synchronize()
+        final_w1, final_w2 = w1.roll(13, 2), w2.roll(13, 1)
+        final_fw, final_bw = MoeEpNvfp4ForwardWeights.from_master_2d(final_w1, final_w2, fused_forward=True)
+        _, final_linear = MoeEpNvfp4ForwardWeights.from_master_2d(final_w1, final_w2, fused_forward=False)
+        expected = snapshot(gradients(final_fw, final_linear))
+        assert not torch.equal(expected["dx"], direct["dx"])
+        assert not torch.equal(expected["dp"], direct["dp"])
+        live_weights = [MoeEpNvfp4ForwardWeights.from_master_2d(w1.roll(j, 2), w2.roll(j, 1), fused_forward=True) for j in range(1, 13)]
+        for fw, bw in live_weights:
+            gradients(fw, bw)
+        assert_bitwise(gradients(final_fw, final_bw), expected)
         assert state._eager_direct_evictions >= 4
-        assert torch.equal(dx_i, dx_lin)
-        assert torch.equal(dp_i, dp_lin)
 
         # Unpadded shapes must reject scales_swizzled=True rather than double-swizzling.
         g_unpad = state.gemms[256, h, 2 * i]

@@ -1038,7 +1038,9 @@ requirements apply.
   `weights` is a `MoeEpNvfp4BackwardWeights` pack containing K-packed transposed
   weights `w1_transpose` `[E_local, H, 2I]` and `w2_transpose` `[E_local, I, H]`
   plus positive FP32 scalar or 1-element CUDA tensor norms `w1_norm` / `w2_norm`
-  (disjoint from writable outputs). Global backward quantization scales are
+  (disjoint from writable outputs). Each transpose carries its scale layout.
+  `BlockScaledTensor.dequantize()` restores F8_128x4 scales to logical order
+  when the fused factory produces a swizzled pack. Global backward quantization scales are
   configured via `dy_norm`, `dgu_norm`, `x_wgrad_norm`, and `a_wgrad_norm`;
   `stochastic_rounding=True` accepts integer `rng_seed` and `rng_offset` in
   `[0, 2**31 - 1]`, and `rht_wgrad=True` applies the 16-point Random Hadamard
@@ -1068,6 +1070,8 @@ requirements apply.
   `accumulate=True` with `accumulate_wgrad=False` raises `ValueError`, and
   accumulation must be warmed up once before CUDA Graph capture). NVFP4-only
   arguments (`dw1`, `dw2`, `accumulate_wgrad`) are rejected on MXFP8 instances.
+  Windowed deferred and inline WGrad use the same FP32 accumulation boundaries,
+  including partial groups at the end of a skewed routing window.
 - **EP1 / EP8 collectives**: EP1 or a single EP8 NVLink domain is supported;
   environment overrides (`CUDNN_NVFP4_FUSED_GATHER_CLUSTERS`,
   `CUDNN_NVFP4_FUSED_COMBINE_DEDUP`, `CUDNN_NVFP4_FUSED_HINT`,

@@ -102,12 +102,12 @@ def _pack_bst(bst: BlockScaledTensor, saved: list[torch.Tensor]):
     saved.append(bst.data)
     scale_idx = len(saved)
     saved.append(bst.scale)
-    return (data_idx, scale_idx, bst.format, bst.logical_shape, bst.axis)
+    return (data_idx, scale_idx, bst.format, bst.logical_shape, bst.axis, bst.scales_swizzled)
 
 
 def _unpack_bst(meta, saved_tensors) -> BlockScaledTensor:
-    data_idx, scale_idx, fmt, logical_shape, axis = meta
-    return BlockScaledTensor(saved_tensors[data_idx], saved_tensors[scale_idx], fmt, logical_shape, axis)
+    data_idx, scale_idx, fmt, logical_shape, axis, scales_swizzled = meta
+    return BlockScaledTensor(saved_tensors[data_idx], saved_tensors[scale_idx], fmt, logical_shape, axis, scales_swizzled=scales_swizzled)
 
 
 def _pack_forward_record(rec: MoeEpTrainingForwardOutputs, saved: list[torch.Tensor]):
