@@ -289,6 +289,29 @@ def test_attn_scale():
     _run(hq=4, hkv=2, s=256, scale=0.5)
 
 
+@pytest.mark.L0
+@pytest.mark.parametrize("s", [256, 2048])
+def test_smallest_attn_scale(s):
+    """At the row's smallest attn_scale (2^-64) the gradients match the reference, through a constant and a runtime plan; the
+    cosine is taken after dividing by the reference maximum, since squares of values this small underflow FP32."""
+    from cudnn.sdpa.bwd.kernels.sm100.d128_mxfp8.geometry import MIN_SCALE
+
+    b, hq, hkv = 1, 4, 2
+    inp = _inputs(b, hq, hkv, s, seed=0, scale=MIN_SCALE, causal=False)
+    ref = _reference(inp, b, hq, hkv, s)
+    g, t, outs = _build_graph(b, hq, hkv, s, scale=MIN_SCALE)
+    constant = _execute(_built_row_plan(g), t, outs, inp, b, hq, hkv, s)[0]
+    g, t, outs = _build_graph(b, hq, hkv, s, runtime_scale=True)
+    bound = torch.full((1, 1, 1, 1), MIN_SCALE, dtype=torch.float32)
+    runtime = _execute(_built_row_plan(g), t, outs, inp, b, hq, hkv, s, extra={t["attn_scale"]: bound})[0]
+    for name, x, y, r in zip(("dQ", "dK", "dV"), constant, runtime, ref):
+        assert torch.equal(_bits(x), _bits(y)), f"{name}: runtime bytes differ from the constant plan's"
+        k = r.double().abs().max()
+        assert k > 0, f"{name}: reference is all zeros"
+        cos = torch.nn.functional.cosine_similarity((x.double() / k).flatten(), (r.double() / k).flatten(), dim=0).item()
+        assert cos > _TOL_COS, f"{name}: cos={cos:.6f}"
+
+
 def _built_row_plan(g):
     g.create_execution_plans([cudnn.heur_mode.A])
     idx = _plan_index(g)
@@ -304,7 +327,7 @@ def _built_row_plan(g):
 def test_runtime_attn_scale_matches_the_constant_plan(causal):
     """A pass-by-value FP32 attn_scale, changed between executes of one plan, writes the bytes (gradients and amax) the
     plan built for that scale as a constant writes, and the same bytes again when the scale returns; a value outside
-    (0, 2^12] is refused by name."""
+    [2^-64, 2^12] is refused by name."""
     b, hq, hkv, s = 1, 8, 2, 1000  # a tail build
     kw = dict(use_causal_mask=True) if causal else {}
     g, t, outs = _build_graph(b, hq, hkv, s, runtime_scale=True, declare_amax=True, **kw)
@@ -325,7 +348,7 @@ def test_runtime_attn_scale_matches_the_constant_plan(causal):
             assert torch.equal(_bits(x), _bits(w)), f"scale {scale}: {name} bytes differ from the constant plan's"
         for name in ("dQ", "dK", "dV"):
             assert torch.equal(_bits(amaxes[name]), _bits(want_amaxes[name])), f"scale {scale}: amax_{name} differs"
-    for scale in (0.0, -0.125, 2.0**13, float("inf")):
+    for scale in (0.0, -0.125, 2.0**-65, 2.0**13, float("inf")):
         bound = torch.full((1, 1, 1, 1), scale, dtype=torch.float32)
         with pytest.raises(ValueError, match="attn_scale"):
             _execute(g, t, outs, inp, b, hq, hkv, s, amax=True, extra={t["attn_scale"]: bound})

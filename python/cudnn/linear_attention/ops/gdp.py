@@ -431,6 +431,7 @@ def run_gdp_fwd(
     call_invariant: bool = False,
     open_chunk: Optional[torch.Tensor] = None,
     positions: Optional[torch.Tensor] = None,
+    output: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Internal GDP forward over a cached single-node GDP pygraph in THD layout.
 
@@ -452,6 +453,8 @@ def run_gdp_fwd(
     ``call_invariant`` selects the ``gdp_step_frost`` forward (:func:`gated_delta_product`); ``open_chunk`` and
     ``positions`` (a CUDA int32 or int64 ``[N]`` tensor) are the slot operands of that forward over the state pool,
     which the engine reads and writes on the device; ``final_state_out`` is then that pool (``initial_state``).
+    ``output`` binds ``o`` to a caller buffer (contiguous, 16-byte aligned ``[tokens, max(H, HV), V]`` in ``q``'s dtype on ``q``'s
+    device, overlapping no operand: the caller checks that).
     """
     total, H, K = q.shape
     n = int(num_householder)
@@ -653,7 +656,15 @@ def run_gdp_fwd(
     graph, t = fprop_cache[cache_key]
 
     HO = max(H, HV)
-    o = torch.empty(total, HO, V, dtype=q.dtype, device=device)
+    if output is None:
+        o = torch.empty(total, HO, V, dtype=q.dtype, device=device)
+    else:
+        o = output
+        if tuple(o.shape) != (total, HO, V) or o.dtype != q.dtype or o.device != q.device or not o.is_contiguous() or o.data_ptr() % 16:
+            raise ValueError(
+                f"gated_delta_product: output must be a contiguous, 16-byte aligned [{total}, {HO}, {V}] {q.dtype} tensor on {q.device}; "
+                f"got {tuple(o.shape)} {o.dtype} on {o.device}, strides {tuple(o.stride())}, data_ptr % 16 = {o.data_ptr() % 16}"
+            )
     variant_pack = {
         t["q"]: q,
         t["k"]: k,
