@@ -41,6 +41,7 @@ softmax issue rate. Unpacked specializations keep the original row mapping.
 """
 
 from cudnn.frost.compiled_cache import compile_cached as _compile_cached, template_key as _template_key
+from cudnn.frost.pdl import graph_pdl_default
 import os
 import sys
 from functools import lru_cache
@@ -139,7 +140,7 @@ SPIN_RING_WAITS: bool = True
 # Overlap THD setup with the main kernel's independent barrier initialization.
 # This internal dependency changes neither admission nor the caller's PDL
 # contract. Dense and other head-size bodies stay unchanged.
-THD_SETUP_PDL: bool = bool(CFG.THD_VARLEN and CFG.TILE_K == 128 and CFG.TILE_O == 128)
+THD_SETUP_PDL: bool = bool(CFG.THD_VARLEN and CFG.TILE_K == 128 and CFG.TILE_O == 128) and graph_pdl_default()
 # exp2 MUFU / FMA split -- the Rubin small-D PROBE (an experiment, never a default on cc 10.7).  ``tile_dsl.pointwise.exp2_emul_pair``
 # evaluates a compile-time subset of every row's exp2 on the FMA pipe (6 packed FP32 / INT instructions per pair, no MUFU.EX2): the
 # sm100 d128 kernels' ``_E2E_*`` block (pattern (16, 4, TILE_N): the LAST 4 of every 16 columns; shipped there on cc 10.0 only), which
@@ -1541,7 +1542,7 @@ def _kernel(
             scheduler_warp_loop(sched, CFG.SCHEDULER_STAGES, is_cga_first_cta, CGA_SIZE)
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 
 # === TMA-LDG warp ===

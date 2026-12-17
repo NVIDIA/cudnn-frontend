@@ -9,7 +9,7 @@ import pytest
 import torch
 
 import cudnn
-from bi_rmsnorm_utils import EPS, adversarial, build, exact, qk_view, weight
+from bi_rmsnorm_utils import EPS, adversarial, build, centered_weight, exact, qk_view, weight, zero_centered_weight
 from determinism_utils import assert_bitwise, assert_replays
 
 pytestmark = pytest.mark.L0
@@ -35,6 +35,13 @@ LAYOUTS = [
     pytest.param(torch.bfloat16, 128, "q", "heads-major", id="bf16-q-8x128-y-heads-major"),
     pytest.param(torch.float16, 64, "q", "packed", id="fp16-q-8x64"),
     pytest.param(torch.float32, 128, "k", "strided", id="fp32-k-2x128-y-strided"),
+]
+
+#: QK-norm views under a zero-centered scale ``1 + w`` rounded in FP32: ``LAYOUTS`` entries and the
+#: dtype tag of the scale.
+ZERO_CENTERED_LAYOUTS = [
+    pytest.param(torch.bfloat16, 128, "q", "packed", "fp32", id="zero-centered-fp32-bf16-q-8x128"),
+    pytest.param(torch.bfloat16, 256, "k", "heads-major", "fp32", id="zero-centered-fp32-bf16-k-2x256-y-heads-major"),
 ]
 
 
@@ -78,16 +85,16 @@ def _rows(outputs):
 
 
 @pytest.mark.parametrize("training", [False, True], ids=["inference", "training"])
-@pytest.mark.parametrize("dtype, hidden, kind, y_kind", LAYOUTS)
-def test_strided_rows_match_the_exact_model_and_packed_rows(bi_device, dtype, hidden, kind, y_kind, training):
+@pytest.mark.parametrize("dtype, hidden, kind, y_kind, zero_centered", [pytest.param(*p.values, "", id=p.id) for p in LAYOUTS] + ZERO_CENTERED_LAYOUTS)
+def test_strided_rows_match_the_exact_model_and_packed_rows(bi_device, dtype, hidden, kind, y_kind, zero_centered, training):
     x = _x(kind, dtype, hidden, 11, bi_device)
-    w = weight(hidden, dtype, 12, bi_device)
-    graph, run = build(x, w, training=training, y_strides=_y_strides(kind, x, y_kind))
+    w = (centered_weight if zero_centered else weight)(hidden, dtype, 12, bi_device)
+    graph, run = build(x, w, training=training, y_strides=_y_strides(kind, x, y_kind), zero_centered=zero_centered)
     assert graph.selected_engine.name == "batch_invariant_rmsnorm"
     got = _rows(assert_replays(run))
-    y, rstd = exact(x.reshape(-1, hidden), w)
+    y, rstd = exact(x.reshape(-1, hidden), zero_centered_weight(w, zero_centered))
     assert_bitwise(got, {"y": y, "rstd": rstd} if training else {"y": y}, "exact model")
-    packed = build(x.reshape(-1, hidden).contiguous(), w, training=training)[1]()
+    packed = build(x.reshape(-1, hidden).contiguous(), w, training=training, zero_centered=zero_centered)[1]()
     assert_bitwise(got, packed, "the same rows packed")
 
 

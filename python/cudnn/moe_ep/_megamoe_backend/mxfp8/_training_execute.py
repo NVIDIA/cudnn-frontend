@@ -34,6 +34,7 @@ from ._backward_compile import (
     compile_backward_or_get,
 )
 from ._compile import compile_or_get
+from ._combine_wgrad_compile import build_combine_wgrad_args, launch_combine_wgrad
 from ._launch import build_runtime_kwargs
 from ._training_resources import (
     Mxfp8TrainingExecutionViews,
@@ -59,6 +60,7 @@ def _activation_views(
     execution: Mxfp8TrainingExecutionViews,
     *,
     backward: bool,
+    dtype: torch.dtype,
     capacity: int,
     hidden: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -66,7 +68,7 @@ def _activation_views(
     return (
         _typed_view(
             workspace.symmetric["activation_data"],
-            torch.float8_e4m3fn,
+            dtype,
             (capacity, hidden),
         ),
         _typed_view(
@@ -107,7 +109,7 @@ def _stage_input(
     scale_in_place = value.scale.data_ptr() == activation_sf.data_ptr()
     if data_in_place != scale_in_place:
         raise ValueError("MXFP8 training input data and scale must either both use the " "instance's symmetric buffers or neither use them")
-    routing_topk_idx.fill_(-1)
+    routing_topk_idx[token_count:].fill_(-1)
     if token_count == 0:
         return
     if not data_in_place:
@@ -152,6 +154,7 @@ def launch_training_forward(
     activation_data, activation_sf = _activation_views(
         execution,
         backward=False,
+        dtype=config.operand_format._mxfp8_dtype,
         capacity=capacity,
         hidden=config.hidden,
     )
@@ -256,11 +259,15 @@ def launch_training_backward(
     valid_route_counts: torch.Tensor | None,
     expert_offsets: torch.Tensor | None,
     out: MoeEpTrainingBackwardOutputs,
-) -> tuple[
-    torch.Tensor,
-    torch.Tensor,
-    MoeEpTrainingWgradOperands,
-]:
+    wgrad_out: MoeEpTrainingWgradOutputs | None = None,
+) -> (
+    tuple[
+        torch.Tensor,
+        torch.Tensor,
+        MoeEpTrainingWgradOperands,
+    ]
+    | tuple[torch.Tensor, torch.Tensor]
+):
     """Launch one stateless backward using explicit caller-owned saved state."""
 
     prepared = state.backward_prepared
@@ -268,10 +275,15 @@ def launch_training_backward(
     capacity = config.max_tokens_per_rank
     scratch = execution.scratch
     token_count = int(grad_output.logical_shape[0] if isinstance(grad_output, BlockScaledTensor) else grad_output.shape[0])
+    if out.grad_activation.data_ptr() != scratch.backward_output.data_ptr():
+        raise ValueError("out.grad_activation must be the instance's symmetric grad_activation buffer from training_symmetric_buffers()")
+    if out.dprob.data_ptr() != scratch.dprob.data_ptr():
+        raise ValueError("out.dprob must be the instance's symmetric dprob buffer from training_symmetric_buffers()")
     _runtime_debug("training-backward.begin", token_count=token_count)
     activation_data, activation_sf = _activation_views(
         execution,
         backward=True,
+        dtype=config.operand_format._mxfp8_dtype,
         capacity=capacity,
         hidden=config.hidden,
     )
@@ -306,11 +318,6 @@ def launch_training_backward(
     fc1_col_output_sf = out.fc1_sfb
     grad_y2 = out.fc2_b
     grad_y2_sf = out.fc2_sfb.view(torch.uint8).reshape(-1)
-    if out.grad_activation.data_ptr() != scratch.backward_output.data_ptr():
-        raise ValueError("out.grad_activation must be the instance's symmetric grad_activation " "buffer from training_symmetric_buffers()")
-    if out.dprob.data_ptr() != scratch.dprob.data_ptr():
-        raise ValueError("out.dprob must be the instance's symmetric dprob buffer from " "training_symmetric_buffers()")
-
     scratch.backward_overflow.zero_()
     scratch.dprob.zero_()
     _runtime_debug("training-backward.reset.end")
@@ -355,6 +362,19 @@ def launch_training_backward(
         execution.backward,
     )
     _runtime_debug("training-backward.compile.end")
+    if wgrad_out is not None:
+        assert state.combine_prepared is not None and state.combine_buffers is not None
+        combine_args = build_combine_wgrad_args(
+            state.combine_prepared,
+            state.combine_buffers,
+            fc1_a,
+            fc1_sfa,
+            expert_offsets,
+            out,
+            wgrad_out,
+            token_count,
+            execution.backward.runtime.current_stream(),
+        )
     _runtime_debug("training-backward.launch.begin")
     compiled.callable(
         **build_backward_runtime_kwargs(
@@ -364,11 +384,16 @@ def launch_training_backward(
         )
     )
     _runtime_debug("training-backward.launch.end")
+    if wgrad_out is not None:
+        launch_combine_wgrad(state.combine_prepared, state.combine_callable, state.combine_buffers, combine_args)
     state.apply_overflow(phase="backward")
 
     grad_activation = out.grad_activation[:token_count]
 
     dprob = out.dprob[:token_count]
+    if wgrad_out is not None:
+        _runtime_debug("training-backward.end")
+        return grad_activation, dprob
 
     operands = assemble_training_wgrad_operands(
         fc1_a=fc1_a,

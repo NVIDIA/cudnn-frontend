@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 import cudnn
 from cudnn import _pybind_module
 
-from ._device import device_info, ensure_current_context, execution_context, execution_context_matches
+from ._device import device_info, ensure_current_context, execution_context, execution_context_matches, pointer_device
 from ._handle import Handle, ThreadHandlePool, to_backend_handle
 from ._torch_stream import caller_stream as _current_stream
 from .datatypes import _buffer_dtype_to_cudnn, _dlpack_code_bits, _dlpack_lanes, _torch_to_cudnn_data_type
@@ -114,7 +114,7 @@ def _destroy_default_handles() -> None:
 atexit.register(_destroy_default_handles)
 
 
-_PYTHON_ONLY_BOOL_ATTRS = frozenset({"attn_scale_prefolded", "adaptive"})
+_PYTHON_ONLY_BOOL_ATTRS = frozenset({"attn_scale_prefolded", "adaptive", "enable_pdl", "batch_invariant"})
 # Integer python-only attributes whose 0 is the default (off): ``causal_exclude_own_block=0`` is plain causal.
 _PYTHON_ONLY_ZERO_OFF_ATTRS = frozenset({"causal_exclude_own_block"})
 
@@ -171,6 +171,51 @@ def _observed_span(data) -> Optional[int]:
     if n == 0:
         return 0
     return 1 + sum((int(size) - 1) * int(stride) for size, stride in zip(shape, strides))
+
+
+_UNKNOWN_DEVICE = (-1, -1)
+
+
+_CUDA_DEVICE_TYPES = ("cuda", 2)  # torch's name, the DLPack kDLCUDA code
+_HOST_DEVICE_TYPES = ("cpu", 1)  # torch's name, the DLPack kDLCPU code
+
+
+def _producer_device(data, ptr: int) -> Tuple[int, int]:
+    """The DLPack ``(device_type, device_id)`` a caller's buffer at ``ptr`` reports, ``(-1, -1)`` when it says nothing:
+    its ``device`` when that names CUDA with an ordinal, or the host, else its ``__dlpack_device__()``. A producer
+    with only a ``__cuda_array_interface__``, or a ``device`` naming CUDA without an ordinal, holds CUDA storage on the
+    device the runtime records for ``ptr``. Only a buffer that names the host is host storage: any other device
+    spelling defers to the protocols."""
+    device = getattr(data, "device", None)
+    kind = getattr(device, "type", None)
+    if kind in _CUDA_DEVICE_TYPES:
+        index = getattr(device, "index", None)
+        if isinstance(index, numbers.Integral) and not isinstance(index, bool):
+            return 2, int(index)
+    elif kind in _HOST_DEVICE_TYPES:
+        return 1, 0
+    dlpack_device = getattr(data, "__dlpack_device__", None)
+    if callable(dlpack_device):
+        device_type, device_id = dlpack_device()
+        return int(device_type), int(device_id)
+    if kind in _CUDA_DEVICE_TYPES:
+        return 2, pointer_device(ptr)
+    if getattr(data, "__cuda_array_interface__", None) is not None:
+        return 2, pointer_device(ptr)
+    return _UNKNOWN_DEVICE
+
+
+def _shortcut_device(data, ptr: int) -> Tuple[int, int]:
+    """The device of a buffer whose geometry a shortcut read without its DLPack capsule: :func:`_producer_device`, else
+    the device its capsule records, else ``(-1, -1)``."""
+    device = _producer_device(data, ptr)
+    if device == _UNKNOWN_DEVICE and callable(getattr(data, "__dlpack__", None)):
+        from .frost.buffers import _dlpack_geometry
+
+        geometry = _dlpack_geometry(data)
+        if geometry is not None:
+            device = (geometry.device_type, geometry.device_id)
+    return device
 
 
 def _producer_itemsize(data, declared_data_type) -> int:
@@ -1047,8 +1092,10 @@ class pygraph:
         usage, and auto-marking it would make its uid required in the variant
         pack.
         """
-        if not self._requires_batch_invariant and any(node.node_type == NodeType.MATMUL and node.params.get("enable_pdl") for node in self._nodes):
-            raise cudnn_graph_not_supported("matmul enable_pdl requires the BATCH_INVARIANT numerical note")
+        if not self._requires_batch_invariant:
+            for node in self._nodes:
+                if node.node_type in (NodeType.MATMUL, NodeType.RMSNORM) and node.params.get("enable_pdl"):
+                    raise cudnn_graph_not_supported(f"{node.node_type.name.lower()} enable_pdl requires the BATCH_INVARIANT numerical note")
         try:
             for node in self._nodes:
                 node.infer_properties(self._context)
@@ -1094,6 +1141,8 @@ class pygraph:
                                     out_t.stride = _row_major_stride(out_t.dim)
                 if node.node_type == NodeType.RMSNORM and not self._frozen:
                     _infer_rmsnorm_strides(node)
+                if node.node_type == NodeType.BLOCK_SCALE_QUANTIZE:
+                    _infer_block_quant_strides(node)
                 node.validate()
         except ValueError:
             # Inference can reject shapes before the family validator runs
@@ -1845,7 +1894,7 @@ class pygraph:
             return ()
         if kind == "behavior":
             return tuple(eng.get_behavior_notes(self, cfg) or ())
-        return tuple(getattr(eng, f"{kind}_notes", ()) or ())
+        return tuple(eng.get_numerical_notes(self, cfg) or ())
 
     def _resolve_stream(self, handle: Any, device: Optional[int] = None) -> int:
         """The stream every engine launches on: a supplied handle's (classic set_stream
@@ -2848,14 +2897,12 @@ class pygraph:
                 continue
             if type(data) is int:
                 from_graph.append(i)
-            ptr, tensor = self._describe(data, order[i])
+            ptr, tensor, (dev_type, dev_id) = self._describe(data, order[i])
             span = _observed_span(data)
+            if span is None and type(data) is not int and 0 in tuple(tensor.dim):
+                span = 0  # the producer's own geometry (its DLPack capsule) holds no element
             if span is not None:
                 span *= _producer_itemsize(data, tensor.data_type)
-            dev = getattr(data, "device", None)
-            dev_type, dev_id = (-1, -1)
-            if dev is not None and getattr(dev, "type", None) is not None:
-                dev_type, dev_id = (2, int(dev.index or 0)) if dev.type == "cuda" else (1, 0)
             native.set_operand(
                 i,
                 ptr,
@@ -2872,7 +2919,7 @@ class pygraph:
     def _workspace_extent_fallback(self, workspace):
         if type(workspace) is int:
             return workspace, None  # A raw address carries no observed capacity.
-        workspace_ptr, workspace_tensor = self._describe(workspace, -1)
+        workspace_ptr, workspace_tensor, _ = self._describe(workspace, -1)
         if not _is_dense(workspace_tensor.dim, workspace_tensor.stride):
             raise ValueError(f"the workspace buffer must be contiguous; got dim {tuple(workspace_tensor.dim)} stride {tuple(workspace_tensor.stride)}")
         return workspace_ptr, _byte_size(workspace_tensor)
@@ -3019,7 +3066,9 @@ class pygraph:
         return layout
 
     def _describe(self, data: Any, uid: int):
-        """``(pointer, Tensor)`` for one caller buffer.
+        """``(pointer, Tensor, device)`` for one caller buffer. ``device`` is the DLPack ``(device_type, device_id)``
+        the buffer reports (:func:`_producer_device`), else the one its DLPack capsule records; ``(-1, -1)`` for a bare
+        address or a buffer that says nothing.
 
         The Tensor carries the buffer's OWN dim/stride/data_type, which need
         not match what the graph declared. ``_normalize`` then re-describes a
@@ -3046,17 +3095,18 @@ class pygraph:
         if type(data) is int:  # bare device address
             declared = self._tensor_by_uid.get(uid)
             if declared is None or not declared.dim:
-                return data, Tensor(uid=uid)
+                return data, Tensor(uid=uid), _UNKNOWN_DEVICE
             # The slot speaks storage slots (fp4: two elements per slot), like
             # every other description in the pack.
             storage = storage_geometry(declared.dim, declared.stride, declared.data_type)
             dim, stride = storage if storage is not None else (tuple(declared.dim), tuple(declared.stride))
-            return data, describing_tensor(uid, tuple(dim), tuple(stride), declared.data_type)
+            return data, describing_tensor(uid, tuple(dim), tuple(stride), declared.data_type), _UNKNOWN_DEVICE
         dim = getattr(data, "shape", None)
 
         # torch: pointer from data_ptr(), strides from stride() in ELEMENTS
         if dim is not None and hasattr(data, "data_ptr") and callable(getattr(data, "stride", None)):
-            return data.data_ptr(), describing_tensor(uid, tuple(dim), tuple(data.stride()), _buffer_dtype_to_cudnn(data.dtype))
+            ptr = data.data_ptr()
+            return ptr, describing_tensor(uid, tuple(dim), tuple(data.stride()), _buffer_dtype_to_cudnn(data.dtype)), _shortcut_device(data, ptr)
 
         # cupy / numba: pointer from .data.ptr, strides from .strides in BYTES
         ptr = getattr(getattr(data, "data", None), "ptr", None)
@@ -3064,7 +3114,7 @@ class pygraph:
             itemsize = data.dtype.itemsize
             strides = getattr(data, "strides", None)
             stride = tuple(s // itemsize for s in strides) if strides else _row_major_stride(dim)
-            return int(ptr), describing_tensor(uid, tuple(dim), stride, _buffer_dtype_to_cudnn(data.dtype))
+            return int(ptr), describing_tensor(uid, tuple(dim), stride, _buffer_dtype_to_cudnn(data.dtype)), _shortcut_device(data, int(ptr))
 
         # jax and bare DLPack producers: one capsule read, which is also the
         # only reader that gets cupy's byte strides right without knowing it is
@@ -3078,10 +3128,16 @@ class pygraph:
 
         geometry = _dlpack_geometry(data)
         if geometry is None:  # neither __dlpack__ nor __cuda_array_interface__
-            return self._device_pointer(data), Tensor(uid=uid, dim=tuple(dim) if dim is not None else [])
-        ptr, dims, strides, name, _device = geometry
+            ptr = self._device_pointer(data)
+            return ptr, Tensor(uid=uid, dim=tuple(dim) if dim is not None else []), _producer_device(data, ptr)
+        ptr, dims, strides = geometry.ptr, geometry.shape, geometry.strides
+        # A producer with only __dlpack__ says where it lives in the capsule this read consumed.
+        device = _producer_device(data, ptr)
+        if device == _UNKNOWN_DEVICE:
+            device = (geometry.device_type, geometry.device_id)
         # data_type is None for a dtype with no cuDNN enum (fp4 and friends)
-        return ptr, describing_tensor(uid, tuple(dims), tuple(strides) if strides else _row_major_stride(dims), _buffer_dtype_to_cudnn(name))
+        tensor = describing_tensor(uid, tuple(dims), tuple(strides) if strides else _row_major_stride(dims), _buffer_dtype_to_cudnn(geometry.dtype))
+        return ptr, tensor, device
 
     @staticmethod
     def _device_pointer(data: Any) -> int:
@@ -3793,6 +3849,33 @@ def _block_quant_scale_dims(node):
     return d
 
 
+def _infer_block_quant_strides(node):
+    # Match BlockScaleQuantizeNode's physical-axis rotation. Logical dimensions
+    # stay unchanged; transpose also rotates non-singleton batch dimensions.
+    x = node.inputs["input"]
+    axis = node.params.get("axis")
+    if axis == -1:
+        axis = len(x.dim) - 1
+    if axis is not None and not 0 <= axis < len(x.dim):
+        return
+    x_stride = x.stride or _row_major_stride(x.dim)
+    order = sorted(range(len(x.dim)), key=lambda i: (x_stride[i], x.dim[i] != 1))
+    transpose = bool(node.params.get("transpose", False))
+    if transpose and axis is not None:
+        pivot = order.index(axis)
+        order = order[pivot:] + order[:pivot]
+    for port, t in node.outputs.items():
+        if t is None or t.stride_assigned or len(t.dim) != len(x.dim):
+            continue
+        if port == "Y" and not transpose:
+            t.stride = list(x_stride)
+            continue
+        stride, size = [0] * len(t.dim), 1
+        for i in order:
+            stride[i], size = size, size * t.dim[i]
+        t.stride = stride
+
+
 def _adaptive_norm_stats(node):
     dims = node.inputs["input"].dim
     scale = node.inputs.get("scale")
@@ -3851,8 +3934,9 @@ _STRUCTURED_OPS = {
     "rmsnorm": dict(
         node_type=NodeType.RMSNORM,
         inputs=("input", "scale", "bias", "epsilon"),
-        attrs=("norm_forward_phase", "adaptive"),
-        python_only_attrs=("adaptive",),
+        # enable_pdl: programmatic dependent launch of the batch-invariant forward (a launch request, same bits).
+        attrs=("norm_forward_phase", "adaptive", "enable_pdl"),
+        python_only_attrs=("adaptive", "enable_pdl"),
         outputs=("Y", "inv_var"),
         maybe={"inv_var": _training_phase},
         infer={"Y": _like("input"), "inv_var": _rmsnorm_stats},
@@ -4155,6 +4239,7 @@ _STRUCTURED_OPS = {
             "output_pre_gate",
             "batch_invariant",
             "overwrite_initial_state",
+            "output_context",
         ),
         outputs=("O", "final_state", "state_checkpoints", "O_pre", "composed_initial_state"),
         maybe={
@@ -4201,6 +4286,8 @@ _STRUCTURED_OPS = {
             "dt_max",
             "batch_invariant",
             "overwrite_initial_state",
+            "input_context",
+            "context_from_forward",
         ),
         outputs=("dQ", "dK", "dV", "dG", "dA", "d_initial_state", "d_dt_bias", "dD", "dZ"),
         maybe={
@@ -4256,6 +4343,8 @@ _STRUCTURED_OPS = {
             "state_indices",
             "preceding_state_update",
             "preceding_transition",
+            "open_chunk",
+            "positions",
         ),
         attrs=(
             "num_householder",
@@ -4273,6 +4362,7 @@ _STRUCTURED_OPS = {
             "input_context",
             "output_context",
             "qk_l2norm_eps",
+            "call_invariant",
         ),
         outputs=("O", "final_state", "state_checkpoints", "composed_initial_state"),
         maybe={
@@ -4322,6 +4412,7 @@ _STRUCTURED_OPS = {
             "input_context",
             "context_from_forward",
             "qk_l2norm_eps",
+            "call_invariant",
         ),
         outputs=("dQ", "dK", "dV", "dG", "dBeta", "d_initial_state", "d_a_log", "d_dt_bias"),
         maybe={
@@ -4806,8 +4897,8 @@ def _install_structured_builders() -> None:
             for ak in attr_kws:
                 v = kwargs.pop(ak, None)
                 if v is not None:
-                    if ak == "adaptive" and not isinstance(v, bool):
-                        raise TypeError(f"{op}(): adaptive must be a bool")
+                    if ak in ("adaptive", "enable_pdl") and not isinstance(v, bool):
+                        raise TypeError(f"{op}(): {ak} must be a bool")
                     node.params[ak] = v
             if kwargs:
                 raise TypeError(f"{op}() got unexpected arguments {sorted(kwargs)}; tensor ports are {input_ports}, attrs are {attr_kws}")
@@ -4954,8 +5045,10 @@ _CAPTURED_OPS = {
         # rather than a tuning knob.  `attn_scale_prefolded` (bool, default False)
         # states that the caller pre-multiplied Q by attn_scale * log2(e): the
         # engine applies no softmax scale (attn_scale must stay unset); False
-        # counts as unset.  Served by the cc 10.7 python engines only.
-        python_only_attrs=("softmax_precision", "attn_scale_prefolded", "block_descale_v_layout"),
+        # counts as unset.  Served by the cc 10.7 python engines only.  `batch_invariant`
+        # (True | "decode_optimized" | "prefill_optimized") picks the batch-invariant
+        # class and requests the BATCH_INVARIANT note; False counts as unset.
+        python_only_attrs=("softmax_precision", "attn_scale_prefolded", "block_descale_v_layout", "batch_invariant"),
         # ``kv_mask``: a per-key mask ``(1|B, 1, 1, S_kv)`` (broadcast over the heads
         # and the query rows) the backend has no field for -- an INPUT python engines
         # fold in-kernel; a graph that binds it is python-engines-only (see
@@ -4970,7 +5063,8 @@ _CAPTURED_OPS = {
         # rounding.  Unset keeps the pre-folded contract (scale folded by the caller).
         # ``key_mask``: int32 keep words ``(B, 1, S_q, W)``, one row per query token, shared by the heads: row ``(b, s)`` sees
         # key ``k`` iff bit ``k % 32`` of word ``k // 32`` is set, ANDed with padding, window and causal; ``W`` covers the KV
-        # walk in whole 128-key tiles.  Python engines only (the SM100 batch-invariant class).
+        # walk in whole 128-key tiles; THD (ragged) queries keep this padded form, S_q their declared maximum.  Python
+        # engines only (the SM100 batch-invariant class).
         # ``block_descale_k`` / ``block_descale_v``: FP4_E2M1 K / V's E4M3 block scales
         # (one per 16 elements along D); ``block_descale_v_layout`` (attr) names the
         # V scales' in-page layout.  Rules: graph_analyzer.validate_low_bit_kv.
@@ -5171,6 +5265,9 @@ def _install_captured_builders() -> None:
                 self._register_tensor(o)
                 rets.append(o)
             self._nodes.append(node)
+            if "batch_invariant" in spec.get("python_only_attrs", ()) and _python_only_attr_is_set("batch_invariant", node.params.get("batch_invariant")):
+                if not self._requires_batch_invariant:
+                    self.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
             return list(rets)  # always full arity; classic returns a LIST
 
         builder.__name__ = op

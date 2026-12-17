@@ -171,22 +171,22 @@ def test_single_q_record_origins_and_retained_capture(monkeypatch, dtype, split)
         _check_retired_record(graph, 20532)
         checked.append(True)
 
-    # Independent physical origins and packed splits retain their exact-width
-    # admission. The padded envelope is covered with compact THD below.
+    # Packed splits retain their exact-width admission; the envelope's origins are covered below.
     run((192, 128), dtype, "head", True, False, split, engine_name="sdpa_fwd_sm100_d128_single_q", cga=1, extra_checks=record_check)
     assert checked
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
 @pytest.mark.parametrize("cga,engine_id,folder", [(1, 20532, "d128_f16_single_q"), (2, 20531, "d192_f16_multi_q")])
-def test_envelope_compact_thd_record_rebind_and_capture(monkeypatch, dtype, cga, engine_id, folder):
+@pytest.mark.parametrize("q_starts,k_starts", [((0, 129), (0, 159)), ((0, 133), (0, 165))], ids=["compact", "gapped"])
+def test_envelope_thd_record_rebind_and_capture(monkeypatch, dtype, cga, engine_id, folder, q_starts, k_starts):
+    """The D176/V112 envelope serves THD offsets bound as separate tensors, compact or with gaps between sequences."""
     from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
 
     seen = _fixed_loader(monkeypatch, folder)
     torch.manual_seed(176112)
     b, h, hk, sq, sk, dq, dv = 2, 4, 2, 129, 192, 176, 112
     q_lengths, k_lengths = (129, 17), (159, 35)
-    q_starts, k_starts = (0, 129), (0, 159)
     values = {
         "q": torch.randn(b * sq, h, dq, device="cuda", dtype=dtype),
         "k": torch.randn(b * sk, hk, dq, device="cuda", dtype=dtype),
@@ -206,7 +206,7 @@ def test_envelope_compact_thd_record_rebind_and_capture(monkeypatch, dtype, cga,
         ("o", h, dv, sq, q_starts, q_lengths),
         ("stats", h, 1, sq, q_starts, q_lengths),
     ):
-        values["ro_" + name] = (torch.tensor((*starts, sum(lengths)), device="cuda", dtype=torch.int64) * heads * width).view(b + 1, 1, 1, 1)
+        values["ro_" + name] = (torch.tensor((*starts, starts[-1] + lengths[-1]), device="cuda", dtype=torch.int64) * heads * width).view(b + 1, 1, 1, 1)
         nodes["ro_" + name] = graph.tensor_like(values["ro_" + name])
         if name in ("q", "k", "v"):
             nodes[name] = graph.tensor(dim=(b, heads, maximum, width), stride=(maximum * heads * width, width, heads * width, 1), data_type=io)

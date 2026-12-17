@@ -27,7 +27,7 @@ def _kernel(outputs, counts):
                     dst[index] = cutlass.Uint32(0)
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

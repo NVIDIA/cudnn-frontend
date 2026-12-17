@@ -4,6 +4,12 @@
 #include <cuda_runtime_api.h>
 #include <cudnn_frontend.h>
 #include <xla/ffi/api/ffi.h>
+#if __has_include(<nvtx3/nvToolsExt.h>)
+#include <nvtx3/nvToolsExt.h>
+#else
+#define nvtxRangePushA(name) 0
+#define nvtxRangePop() 0
+#endif
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -15,6 +21,7 @@ struct Plan {
     int device;
     std::vector<int64_t> uids;
     std::vector<int64_t> bytes;
+    std::string range;
     std::mutex mutex;
     ~Plan() {
         if (handle) cudnnDestroy(handle);
@@ -29,7 +36,12 @@ cudnn_jax_error() {
     return last_error.c_str();
 }
 extern "C" int64_t
-cudnn_jax_prepare(const uint8_t* blob, size_t size, const int64_t* uids, const int64_t* bytes, size_t count) {
+cudnn_jax_prepare(const uint8_t* blob,
+                  size_t size,
+                  const int64_t* uids,
+                  const int64_t* bytes,
+                  size_t count,
+                  const char* range) {
     try {
         auto plan = std::make_unique<Plan>();
         if (cudaGetDevice(&plan->device) != cudaSuccess || cudnnCreate(&plan->handle) != CUDNN_STATUS_SUCCESS)
@@ -38,6 +50,7 @@ cudnn_jax_prepare(const uint8_t* blob, size_t size, const int64_t* uids, const i
         if (status.is_bad()) throw std::runtime_error(status.get_message());
         plan->uids.assign(uids, uids + count);
         plan->bytes.assign(bytes, bytes + count);
+        if (range) plan->range = range;
         std::lock_guard<std::mutex> lock(registry_mutex);
         int64_t id = plans.size() + 1;
         plans.emplace(id, std::move(plan));
@@ -85,7 +98,9 @@ Execute(cudaStream_t stream, ffi::RemainingArgs args, ffi::RemainingRets rets, i
     std::lock_guard<std::mutex> lock(plan->mutex);
     if (cudnnSetStream(plan->handle, stream) != CUDNN_STATUS_SUCCESS)
         return ffi::Error::Internal("cannot set cuDNN stream");
+    if (!plan->range.empty()) nvtxRangePushA(plan->range.c_str());
     auto status = plan->graph.execute(plan->handle, pointers, (*workspace)->untyped_data());
+    if (!plan->range.empty()) nvtxRangePop();
     return status.is_bad() ? ffi::Error::Internal(status.get_message()) : ffi::Error::Success();
 }
 XLA_FFI_DEFINE_HANDLER_SYMBOL(

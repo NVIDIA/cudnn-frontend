@@ -1382,5 +1382,5 @@ def moved_bytes(t: int, h_q: int, h_kv: int, d: int, *, elem_bytes: int = 2, app
     return qk + v
 
 
-frost_qk_norm_rope_bwd.set_name_prefix("cudnn", remove_cutlass_symbol=True)
-frost_dw_norm_reduce.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qk_norm_rope_bwd.set_name_prefix("cudnn")
+frost_dw_norm_reduce.set_name_prefix("cudnn")

@@ -359,6 +359,8 @@ def fp8_engine_names(arch="sm100") -> tuple[str, ...]:
         )
     if arch == "sm120":
         return ("sdpa_fwd_prefill_sm120_fp8", "sdpa_fwd_sm120_d512_fp8_paired", "sdpa_fwd_sm120_fp8_general")
+    if arch == "sm90":
+        return ("sdpa_fwd_sm90_d128_fp8",)
     if arch == "sm107":
         return (
             "sdpa_fwd_prefill_sm107_fp8",
@@ -453,6 +455,16 @@ def check_decode_q_rows(host, sq):
         raise ValueError(f"decode Q rows exceed the compiled {namespace['N_Q']}-row tile")
 
 
+def uncached_compile(monkeypatch):
+    """Compile every template kernel afresh for the rest of the test, with the compiled cache and the in-process memo off:
+    ``mod.compile`` then returns the DSL's in-process callable instead of a reloaded export."""
+    from cudnn.frost import template_loader
+
+    monkeypatch.setenv("CUDNN_FRONTEND_DISABLE_COMPILED_CACHE", "1")
+    monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "0")
+    monkeypatch.setattr(template_loader, "_MODULES", {})
+
+
 def launch_f16(
     fn,
     q,
@@ -473,12 +485,16 @@ def launch_f16(
     block_table_v_tensor=None,
     page_size=0,
     stream=None,
-    host=None,
+    host,
 ):
     """Drive an EXPLICIT_ABI f16 host from BSHD torch tensors: the same operand
     list the old tensor entry took, translated to pointers plus (batch, seq, head) strides.
     Dense (padded) only — THD goes through the adapter. Direct tests must honor the
-    compiled head packing and decode tile; production validates these in the binder."""
+    compiled head packing and decode tile; production validates these in the binder.
+
+    ``host`` is the template module's ``_host``: its signature names the ABI slots this
+    passes. ``fn``'s may not -- with the compiled cache off, ``fn`` is the DSL's in-process
+    callable, whose signature is ``(*args, **kwargs)``."""
     import inspect
 
     import cutlass
@@ -492,12 +508,11 @@ def launch_f16(
 
     paged = block_table_tensor is not None
     b, h, kh, sq, skv, _ = problem_size
-    if host is not None:
-        namespace = inspect.unwrap(host).__globals__
-        cfg = namespace["CFG"]
-        if cfg.PACK_GQA and h != kh * cfg.QH_PER_KH:
-            raise ValueError(f"PACK_GQA requires H_q == H_kv * {cfg.QH_PER_KH}; got H_q={h}, H_kv={kh}")
-        check_decode_q_rows(host, sq)
+    namespace = inspect.unwrap(host).__globals__
+    cfg = namespace["CFG"]
+    if cfg.PACK_GQA and h != kh * cfg.QH_PER_KH:
+        raise ValueError(f"PACK_GQA requires H_q == H_kv * {cfg.QH_PER_KH}; got H_q={h}, H_kv={kh}")
+    check_decode_q_rows(host, sq)
     if paged:
         skv, n_pages = block_table_tensor.shape[1] * page_size, k.shape[0]
         k_st, v_st = (k.stride(0), k.stride(1), k.stride(2)), (v.stride(0), v.stride(1), v.stride(2))
@@ -567,7 +582,7 @@ def launch_f16(
         final_o_strides=(0, 0, 0),
         final_lse_strides=(0, 0, 0),
     )
-    params = set(inspect.signature(host if host is not None else fn).parameters)
+    params = set(inspect.signature(host).parameters)
     fn(**{name: value for name, value in kw.items() if name in params}, stream=stream)
 
 
@@ -648,8 +663,8 @@ print("SASS LINES", len(sass))
 """
 
 
-def kernel_sass(lines, symbol_prefix="cudnn_kernel__kernel"):
-    """Return instructions in one named kernel, excluding setup and reset entries."""
+def kernel_sass(lines, symbol_prefix="cudnn_kernel_cutlass__kernel", *, numbered_renderings=False):
+    """Return one kernel's instructions. For aggregate diagnostics, include its numbered renderings when requested."""
     import re
 
     entries = {}
@@ -661,16 +676,23 @@ def kernel_sass(lines, symbol_prefix="cudnn_kernel__kernel"):
             if current is None:
                 continue
             # Implementation-owned attention kernels add their public name before the kernel symbol.
-            owned = symbol_prefix == "cudnn_kernel__kernel" and re.match(r"cudnn_sdpa_(?:fwd|bwd)_\w+_kernel__kernel(?:_|$)", current)
+            owned = symbol_prefix == "cudnn_kernel_cutlass__kernel" and re.match(r"cudnn_sdpa_(?:fwd|bwd)_\w+_kernel_cutlass__kernel(?:_|$)", current)
             if owned or current == symbol_prefix or current.startswith(symbol_prefix + "_"):
                 if current in entries:
                     raise AssertionError(f"duplicate attention text section {current}")
                 entries[current] = []
         elif current in entries:
             entries[current].append(line)
-    if len(entries) != 1 or not any(re.search(r"/\*\s*[0-9a-fA-F]+\s*\*/", line) and ";" in line for line in next(iter(entries.values()))):
+    if numbered_renderings and len(entries) > 1:
+        stems = {re.sub(r"_\d+$", "", name) for name in entries}
+        if len(stems) != 1 or not all(re.search(r"_\d+$", name) for name in entries):
+            raise AssertionError(f"expected numbered renderings of one attention kernel, found {list(entries)}")
+    elif len(entries) != 1:
         raise AssertionError(f"expected one nonempty attention text section, found {list(entries)}")
-    return next(iter(entries.values()))
+    for name, section in entries.items():
+        if not any(re.search(r"/\*\s*[0-9a-fA-F]+\s*\*/", line) and ";" in line for line in section):
+            raise AssertionError(f"empty attention text section {name}")
+    return [line for section in entries.values() for line in section]
 
 
 def sass_probe_source(body: str, counts: dict = SASS_OPCODE_COUNTS) -> str:
@@ -730,6 +752,44 @@ def assert_no_new_spills(stats: dict, pins: dict, tag: str = "") -> None:
             f"{tag}{key} {stats[key]} > {pins[key]} + {SPILL_TOLERANCE}: new spills -- the pin is the count measured on the branch's own "
             f"toolchain, the tolerance the DSL / ptxas jitter (SPILL_TOLERANCE): {stats}"
         )
+
+
+def cubin_frames(path) -> dict:
+    """``{function: (stack frame bytes, local memory bytes)}`` read from a cubin's ELF, no toolkit binary needed.
+
+    The global ``.nv.info`` section carries EIATTR_FRAME_SIZE (0x11) and EIATTR_MIN_STACK_SIZE (0x12) records, each
+    ``(symbol index, bytes)``; local arrays are the ``.nv.local.<function>`` sections. These are the STACK and LOCAL columns
+    of ``cuobjdump -res-usage``."""
+    import struct
+
+    with open(path, "rb") as f:
+        blob = f.read()
+    shoff = struct.unpack_from("<Q", blob, 0x28)[0]
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", blob, 0x3A)
+    heads = [struct.unpack_from("<IIQQQQIIQQ", blob, shoff + i * shentsize) for i in range(shnum)]
+
+    def cstr(base, off):
+        return blob[base + off : blob.index(b"\0", base + off)].decode()
+
+    secs = {cstr(heads[shstrndx][4], h[0]): h for h in heads}
+    symtab, strtab = secs[".symtab"], secs[".strtab"]
+    names = [cstr(strtab[4], struct.unpack_from("<I", blob, symtab[4] + 24 * k)[0]) for k in range(symtab[5] // 24)]
+    frames = {}
+    info = secs[".nv.info"]
+    data, i = blob[info[4] : info[4] + info[5]], 0
+    while i + 2 <= len(data):
+        fmt, attr = data[i], data[i + 1]
+        i += 2
+        if fmt == 4:  # EIFMT_SVAL: u16 size, then the payload
+            size = struct.unpack_from("<H", data, i)[0]
+            if attr in (0x11, 0x12) and size == 8:
+                sym, value = struct.unpack_from("<II", data, i + 2)
+                frames[names[sym]] = max(frames.get(names[sym], 0), value)
+            i += 2 + size
+        else:  # EIFMT_NVAL / BVAL / HVAL: 0 / 1 / 2 payload bytes
+            i += {1: 0, 2: 1, 3: 2}[fmt]
+    local = {name[len(".nv.local.") :]: h[5] for name, h in secs.items() if name.startswith(".nv.local.")}
+    return {fn: (frames.get(fn, 0), local.get(fn, 0)) for fn in set(frames) | set(local)}
 
 
 class SassProbe(NamedTuple):
@@ -925,11 +985,11 @@ def run_d512_delayed_observer(tmp_path, engine):
 # each kernel's entry region alone; the module preamble (compiler banner, `.version` / `.target`, the dynamic-SMEM declaration) is not a kernel.
 D128_THD_SHARED_KERNELS = ("dkv_reduce_thd_origins_kernel",)  # the dK / dV group fold launched by the one-CTA AND the pair grouped THD chains
 _PTX_ENTRY = re.compile(r"^(?:\.visible )?\.entry (\S+?)\(", re.M)
-_KERNEL_NAME = re.compile(r"^cudnn_kernel_(\w+?_kernel)(?:_|$)")
+_KERNEL_NAME = re.compile(r"^cudnn_kernel_cutlass_(\w+?_kernel)(?:_|$)")
 
 
 def ptx_kernel_name(mangled: str) -> str:
-    """The DSL function's name from a mangled entry symbol: ``cudnn_kernel_<name>_kernel<type mangling>`` -> ``<name>_kernel``."""
+    """The DSL function's name from a mangled entry symbol: ``cudnn_kernel_cutlass_<name>_kernel<type mangling>`` -> ``<name>_kernel``."""
     m = _KERNEL_NAME.match(mangled)
     return m.group(1) if m else mangled
 

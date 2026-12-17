@@ -16,7 +16,6 @@ from .._plan import PreparedResources
 from .._workspace import padded_mxfp8_scale_columns
 from ._config import Mxfp8KernelConfig
 
-_MXFP8_DATA_DTYPE = torch.float8_e4m3fn
 _MXFP8_SCALE_DTYPE = torch.float8_e8m0fnu
 _GATE_UP_INTERLEAVE = 32
 _WORKSPACE_GUARD_BYTE = 0xA5
@@ -36,6 +35,7 @@ def _quantize_plain_mxfp8(
     tensor: torch.Tensor,
     *,
     axis: int = 1,
+    operand_format: MoeFormat = MoeFormat.MXFP8,
 ) -> BlockScaledTensor:
     """Stage a plain floating tensor through the backend's MXFP8 family."""
 
@@ -49,7 +49,8 @@ def _quantize_plain_mxfp8(
             (0, padded_extent - logical_extent),
         )
     blocks = moved.reshape(*moved.shape[:-1], block_count, 32)
-    raw_scale = blocks.abs().amax(dim=-1) / 448.0
+    limit = torch.finfo(operand_format._mxfp8_dtype).max
+    raw_scale = blocks.abs().amax(dim=-1) / limit
     safe_scale = torch.where(raw_scale > 0, raw_scale, 1.0)
     scale_float = torch.where(
         raw_scale > 0,
@@ -63,23 +64,23 @@ def _quantize_plain_mxfp8(
         scale_for_math.reciprocal(),
         0.0,
     )
-    normalized = (blocks * reciprocal.unsqueeze(-1)).clamp(-448.0, 448.0)
-    data = normalized.to(_MXFP8_DATA_DTYPE).reshape(*moved.shape)[..., :logical_extent].movedim(-1, axis).contiguous()
+    normalized = (blocks * reciprocal.unsqueeze(-1)).clamp(-limit, limit)
+    data = normalized.to(operand_format._mxfp8_dtype).reshape(*moved.shape)[..., :logical_extent].movedim(-1, axis).contiguous()
     return BlockScaledTensor(
         data=data,
         scale=scale.movedim(-1, axis).contiguous(),
-        format=MoeFormat.MXFP8,
+        format=operand_format,
         logical_shape=tuple(tensor.shape),
         axis=axis,
     )
 
 
-def _as_mxfp8(tensor: torch.Tensor | BlockScaledTensor) -> BlockScaledTensor:
+def _as_mxfp8(tensor: torch.Tensor | BlockScaledTensor, operand_format: MoeFormat = MoeFormat.MXFP8) -> BlockScaledTensor:
     if isinstance(tensor, BlockScaledTensor):
-        if tensor.format is not MoeFormat.MXFP8:
+        if tensor.format is not operand_format:
             raise NotImplementedError("MXFP8 staging cannot convert " f"{tensor.format.value!r} block-scaled input")
         return tensor
-    return _quantize_plain_mxfp8(tensor)
+    return _quantize_plain_mxfp8(tensor, operand_format=operand_format)
 
 
 def _typed_view(
@@ -234,7 +235,7 @@ def _prepare_fc1(
 
     payload_nkh = _as_bytes(tensor.data).permute(0, 2, 1).contiguous()
     payload_interleaved = payload_nkh if already_interleaved else _interleave_gate_up_rows(payload_nkh, intermediate)
-    payload = payload_interleaved.view(_MXFP8_DATA_DTYPE).permute(0, 2, 1)
+    payload = payload_interleaved.view(tensor.data.dtype).permute(0, 2, 1)
 
     scales_nk = _as_bytes(tensor.scale).permute(0, 2, 1).contiguous()
     scales_interleaved = scales_nk if already_interleaved else _interleave_gate_up_rows(scales_nk, intermediate)
@@ -248,7 +249,7 @@ def _prepare_fc2(
     """Preserve logical bytes while building K-major FC2 tensors."""
 
     payload_nk = _as_bytes(tensor.data).permute(0, 2, 1).contiguous()
-    payload = payload_nk.view(_MXFP8_DATA_DTYPE).permute(0, 2, 1)
+    payload = payload_nk.view(tensor.data.dtype).permute(0, 2, 1)
     scales_nk = _as_bytes(tensor.scale).permute(0, 2, 1).contiguous()
     scale = _stack_blocked_scales(scales_nk)
     return payload, scale
@@ -314,6 +315,7 @@ class Mxfp8InputAdapter:
         self._weights: Mxfp8Weights | None = None
         self._weight_sources: tuple[torch.Tensor, ...] | None = None
         self._weight_refresh_count = 0
+        self._activation_stager = None
         self._initialized_workspace_key: tuple[int, int] | None = None
 
     @property
@@ -349,14 +351,18 @@ class Mxfp8InputAdapter:
         if key is not None and key == self._weight_key and self._weights is not None:
             return self._weights
 
-        fc1_source = _as_mxfp8(request.fc1_weight)
-        fc2_source = _as_mxfp8(request.fc2_weight)
+        fc1_source = _as_mxfp8(request.fc1_weight, config.operand_format)
+        fc2_source = _as_mxfp8(request.fc2_weight, config.operand_format)
         fc1_weight, fc1_weight_sf = _prepare_fc1(
             fc1_source,
             config.intermediate,
             already_interleaved=(self._fc1_weight_layout is MoeEpFc1WeightLayout.GATE_UP_INTERLEAVED_32),
         )
         fc2_weight, fc2_weight_sf = _prepare_fc2(fc2_source)
+        if config.batch_invariant:
+            # The native training packer exposes these same swizzled bytes as E8M0.
+            fc1_weight_sf = fc1_weight_sf.view(_MXFP8_SCALE_DTYPE)
+            fc2_weight_sf = fc2_weight_sf.view(_MXFP8_SCALE_DTYPE)
         weights = Mxfp8Weights(
             fc1_weight=fc1_weight,
             fc1_weight_sf=fc1_weight_sf,
@@ -419,15 +425,11 @@ class Mxfp8InputAdapter:
 
         activation = _typed_view(
             symmetric["activation_data"],
-            _MXFP8_DATA_DTYPE,
+            config.operand_format._mxfp8_dtype,
             (capacity, config.hidden),
         )
-        activation_scale_bytes = capacity * padded_sf_columns * _MXFP8_SCALE_DTYPE.itemsize
-        activation_sf = _typed_view(
-            symmetric["activation_scale"][:activation_scale_bytes],
-            _MXFP8_SCALE_DTYPE,
-            (capacity, padded_sf_columns),
-        )
+        padded_activation_sf = symmetric["activation_scale"].view(_MXFP8_SCALE_DTYPE).view(-1, padded_sf_columns)
+        activation_sf = padded_activation_sf[:capacity]
         topk_weights = _typed_view(
             symmetric["topk_weights"],
             torch.float32,
@@ -458,7 +460,7 @@ class Mxfp8InputAdapter:
                 raise ValueError("enabled column requant requires positive output capacities")
             col_quant_data = _typed_view(
                 local["col_quant_data"],
-                _MXFP8_DATA_DTYPE,
+                config.operand_format._mxfp8_dtype,
                 (col_quant_data_rows, config.hidden),
             )
             col_quant_sf = _typed_view(
@@ -474,13 +476,33 @@ class Mxfp8InputAdapter:
         local_workspace = local["kernel_local_workspace"]
         shared_workspace = symmetric["kernel_shared_workspace"]
 
-        staged_activation = _as_mxfp8(request.activation)
-        _as_bytes(activation[:token_count]).copy_(_as_bytes(staged_activation.data))
-        _as_bytes(activation_sf[:token_count, :hidden_sf_columns]).copy_(_as_bytes(staged_activation.scale))
         _validate_int32_downcast(request.topk_idx)
-        topk_indices.fill_(-1)
         topk_indices[:token_count].copy_(request.topk_idx)
         topk_weights[:token_count].copy_(request.topk_weights)
+        if config.batch_invariant and isinstance(request.activation, torch.Tensor):
+            # Share the exact E8M0 scale conversion, reciprocal and payload rounding
+            # used by training. The inference API also accepts strided floating inputs.
+            if self._activation_stager is None:
+                from ._training_stage import Mxfp8TrainingStager
+
+                self._activation_stager = Mxfp8TrainingStager(config.hidden, config.top_k)
+            source = request.activation
+            if source.dtype not in (torch.bfloat16, torch.float32):
+                source = source.float()
+            self._activation_stager.stage(
+                source.contiguous(),
+                topk_indices[:token_count],
+                topk_weights[:token_count],
+                activation,
+                padded_activation_sf,
+                topk_indices,
+                topk_weights,
+            )
+        else:
+            topk_indices[token_count:].fill_(-1)
+            staged_activation = _as_mxfp8(request.activation, config.operand_format)
+            _as_bytes(activation[:token_count]).copy_(_as_bytes(staged_activation.data))
+            _as_bytes(activation_sf[:token_count, :hidden_sf_columns]).copy_(_as_bytes(staged_activation.scale))
         overflow_flag.zero_()
         workspace_key = (
             local_workspace.data_ptr(),
@@ -532,6 +554,7 @@ class Mxfp8InputAdapter:
         )
 
     def close(self) -> None:
+        self._activation_stager = None
         self._weights = None
         self._weight_key = None
         self._weight_sources = None

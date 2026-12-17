@@ -2025,7 +2025,10 @@ def test_dsl_sm100_pack_gqa_knob_contract():
 @pytest.mark.parametrize("dtype", _DTYPES, ids=_DTYPE_IDS)
 @torch_fork_set_rng(seed=0)
 def test_dsl_sm100_thd(dtype, d):
-    """THD/varlen self-attention, per-sequence causal; two packed sequences of unequal length."""
+    """THD/varlen self-attention, per-sequence causal; two packed sequences of unequal length (tight offsets).
+
+    The public graph declines the legs that never read the bound offsets (a padded layout would be mis-addressed; the audit
+    in test_sdpa_fwd_thd_padded_audit.py owns that contract); this tight layout keeps running their kernel path."""
     _require_dsl()
     import cudnn
 
@@ -3357,16 +3360,19 @@ _COMBO_MASKS = {
 }
 
 
+def _sm100_combo_l0(dtype, heads, sink, layout, mask):
+    # For each masked row, four triples cover every pair of dtype, head grouping and sink.
+    odd_parity = (dtype == torch.bfloat16) ^ (heads == "gqa") ^ sink
+    return mask == "none" or odd_parity == (layout == "dense")
+
+
 def _combo_cases():
     import itertools
 
     cases, ids = [], []
     for flavor, dtype, heads, sink, layout in itertools.product(_FLAVORS, _DTYPES, ["mha", "gqa"], [False, True], ["dense", "thd"]):
         for mask in _COMBO_MASKS[layout]:
-            # For each masked SM100 row, four triples cover every pair of
-            # dtype, head grouping and sink settings. Sweep all eight without a mask.
-            odd_parity = (dtype == torch.bfloat16) ^ (heads == "gqa") ^ sink
-            in_l0 = _SM != 100 or mask == "none" or odd_parity == (layout == "dense")
+            in_l0 = _SM != 100 or _sm100_combo_l0(dtype, heads, sink, layout, mask)
             level = pytest.mark.L0 if in_l0 else pytest.mark.L1
             cases.append(pytest.param(flavor, dtype, heads, sink, layout, mask, marks=level))
             ids.append(
@@ -3596,6 +3602,9 @@ class TestUnifiedSplitSetup:
     test_dense_origins = staticmethod(_checks.test_single_sequence_dense_origins)
     test_mixed_origins = staticmethod(_checks.test_single_sequence_mixed_origins)
     test_batch_bytes = staticmethod(_checks.test_runtime_batch_bytes)
+    test_device_split = staticmethod(_checks.test_runtime_batch_device_split)
+    test_device_split_reservation = staticmethod(_checks.test_device_split_fits_padded_reservation)
+    test_device_split_empty_slots = staticmethod(_checks.test_device_split_empty_slots)
 
 
 @pytest.mark.L0

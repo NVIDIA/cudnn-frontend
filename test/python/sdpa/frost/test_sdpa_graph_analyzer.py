@@ -366,10 +366,13 @@ def test_sm120_override_admits_prepared_and_declines_legacy_routes(monkeypatch, 
     for change in (dict(is_fp8=True), dict(is_mxfp8=True)):
         assert engines._prepared_decline_reason(spec.capabilities, replace(paged, **change), 1) is not None, change
     if d <= 256:
-        # Per-tensor FP8 pools bind on the FP8 row's general tiles, not on a half row.
+        # Per-tensor FP8 pools, under dense or THD queries, bind on the FP8 row's general tiles, not on a half row.
         fp8_caps = next(s.capabilities for s in engines.ENGINE_SPECS if s.name == engines.engine_name(arch="sm120", fp8=True))
+        fp8_thd = replace(paged, is_fp8=True, dtype=cudnn.data_type.FP8_E4M3, thd=True)
         assert engines._prepared_decline_reason(fp8_caps, replace(paged, is_fp8=True, dtype=cudnn.data_type.FP8_E4M3), 1) is None
-        assert engines._prepared_decline_reason(fp8_caps, replace(paged, is_fp8=True, dtype=cudnn.data_type.FP8_E4M3, thd=True), 1) is not None
+        assert engines._prepared_decline_reason(fp8_caps, fp8_thd, 1) is None
+        assert engines._prepared_decline_reason(spec.capabilities, fp8_thd, 1) is not None
+        assert engines._prepared_decline_reason(fp8_caps, replace(paged, thd=True), 1) is not None
     assert engines._prepared_decline_reason(spec.capabilities, replace(facts, is_mxfp8=True), 1) is not None
 
 
@@ -1244,9 +1247,13 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
     sm100_bi = "sdpa_fwd_sm100_bi"
     assert by_name[sm100_bi].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm100_d128_single_q"].pack_gqa_partial_d_shapes
     assert by_name["sdpa_fwd_sm100_bi_lookahead"].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm100_d256_lookahead"].pack_gqa_partial_d_shapes
+    assert by_name["sdpa_fwd_sm100_bi_multi_q"].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm100_d128_multi_q"].pack_gqa_partial_d_shapes
     # The Rubin class runs the shared single-Q body, so it packs as that row does.
     sm107_bi = "sdpa_fwd_sm107_bi"
     assert by_name[sm107_bi].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm107_shared_single_q"].pack_gqa_partial_d_shapes
+    # The SM120 class runs the general body, so it packs as that row does.
+    sm120_bi = "sdpa_fwd_sm120_bi"
+    assert by_name[sm120_bi].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm120_f16_general"].pack_gqa_partial_d_shapes
     native_sm120 = engines.engine_name(arch="sm120")
     assert by_name[native_sm120].pack_gqa_partial_d_shapes == frozenset({(512, 512), (576, 512)})
     assert by_name["sdpa_fwd_sm120_d512_paired"].pack_gqa_partial_d_shapes == frozenset({(512, 512), (576, 512)})
@@ -1275,6 +1282,7 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
             engines.engine_name(),
             "sdpa_fwd_sm100_d256_lookahead",
             "sdpa_fwd_sm100_bi_lookahead",
+            "sdpa_fwd_sm100_bi_multi_q",
             "sdpa_fwd_sm100_d512_2x2",
             native_sm107,
             "sdpa_fwd_sm107_d512_2x2",
@@ -1282,6 +1290,7 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
             sm90_bi,
             sm100_bi,
             sm107_bi,
+            sm120_bi,
             native_sm120,
             "sdpa_fwd_sm120_d512_paired",
             *small_half_owners,
@@ -4084,3 +4093,22 @@ def test_paged_independent_pool_counts_are_capability_gated(monkeypatch):
     assert "equal K/V" in engines.mismatch(caps, replace(facts, device_cc=(10, 0)))
     original.v_t.set_dim((dims[0], dims[1], dims[2] * 2, dims[3]))
     assert ga.analyze(graph).invalid is not None
+
+
+def test_direct_batch_invariant_facts_name_the_decode_class():
+    """Facts built with batch_invariant=True and no class are the decode-optimized class: the BI rows admit and recommend
+    them; the prefill-optimized class is declined by a decode-only row."""
+    from dataclasses import replace
+
+    from cudnn.sdpa.fwd import heuristics
+
+    dt = cudnn.data_type.BFLOAT16
+    facts = ga.SdpaGraphFacts(
+        b=2, h_q=8, h_kv=8, s_q=600, s_kv=600, d_qk=128, d_v=128, dtype=dt, dtype_o=dt, causal=True, bottom_right=True, device_cc=(10, 0), batch_invariant=True
+    )
+    assert facts.bi_class == ga.BI_DECODE_OPTIMIZED
+    spec = next(s for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_sm100_bi")
+    assert engines.mismatch(spec.capabilities, facts) is None
+    assert heuristics.recommend("A", facts, {spec.name: 20572})
+    quad = next(s for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_sm100_bi_quad")
+    assert "batch-invariant class" in engines.mismatch(quad.capabilities, replace(facts, d_qk=64, d_v=64, bi_class=ga.BI_PREFILL_OPTIMIZED))

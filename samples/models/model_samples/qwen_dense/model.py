@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The dense Qwen 3.5-architecture model: geometry, the layer list in order and the block wiring of one decode step.
+"""The dense Qwen 3.5-architecture model: geometry, the layer list in order, the load and the step.  The block calls of a
+step, in order, are ``wiring.py`` beside this file; ``QwenDense.step`` calls them and keeps what is not a block call.
 
 A layer is a linear-attention (gated delta-rule) layer or an attention layer, three of the first to one of the second, each
 followed by an MLP.  One decode step of ``rows`` sequences, block by block (the operands of every block kind):
@@ -50,6 +51,25 @@ global scale) -- in the layout that block's provider reads, where it has one of 
 the weights of the layers of that site's kind (a name ``<block> at <call site>`` beside the block names).  A weight that every plan of the run reads on its stored format gets no copy; the reference blocks of the
 checks then make theirs for one call at a time (``weights.OnDemand``), and the memory sentence counts the largest.
 
+A prompt can also be fed in **prompt passes** (``QwenDense.prompt_pass``; the calls are ``wiring.prompt_pass``): a chunk of
+``C`` tokens of every sequence at once, at ``sequences x C`` rows, sequence by sequence, from the position the state
+stands at.  The row-wise blocks of the table above run on all rows; two blocks stand for what a step does per token:
+
+======================== ================================================= ============================================
+block                    operands                                          result
+======================== ================================================= ============================================
+linear_attention.prompt  x, z, normed hidden, slot ids, params, slots, C   8-bit ``[rows, 6144]``; every sequence's state
+                                                                           and history moved on by ``C`` tokens
+attention.prompt         8-bit operand, in-projection weight, params,      ``[rows, hidden]`` bf16: the layer's branch;
+                         ``Quant``, out-projection weight, cache,          ``C`` positions per sequence inserted in the
+                         position, C                                       cache
+======================== ================================================= ============================================
+
+The head runs on the last row of every sequence alone.  A pass leaves on the state what ``C`` decode steps over the
+same tokens leave -- recurrent states and histories in the slots of the sequences, the cache rows of its positions, the
+position, the final-norm row and the next id of every sequence -- and its blocks are rows of a table of their own
+(``configs.PROMPT_PROVIDERS``; ``QwenDense.pass_model()`` is the pass as a plan resolves it).
+
 ``QwenDense.reduced()`` keeps every layer width of the published model and reduces the depth and the vocabulary; every
 reduction is listed in ``reductions`` and printed by a sample.  ``QwenDense.describe(checkpoint)`` takes the geometry from
 the ``config.json`` of a described checkpoint and binds this family's tensor list to it: the checkpoint's own tensor names
@@ -63,9 +83,10 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from ..blocks import GIB, scoped
-from ..providers import AttentionParams, GdnParams, Quant, split_qkvz
+from ..providers import AttentionParams, GdnParams, Quant
 from ..weights import BLOCK, E2M1_MAX, E4M3_MAX, TensorSpec
-from . import configs
+from . import configs, wiring  # the module of the block calls; the method ``QwenDense.wiring()`` is its order as data
+from .wiring import FIRST, IN_PROJECTION_SITES, OUT_PROJECTION_SITES  # the call sites, under the names they have here
 
 PATTERN = ("linear_attention", "linear_attention", "linear_attention", "full_attention")
 #: seeded weights only.  The projections that write a branch back into the residual stream are drawn at a quarter of the unit
@@ -74,22 +95,13 @@ PATTERN = ("linear_attention", "linear_attention", "linear_attention", "full_att
 #: step.  The output head is a seeded permutation of the embedding table, so the greedy token is decided by a wide margin and
 #: the produced ids are a walk through that permutation: the layers move the logits, not the choice.
 BRANCH_GAIN = 0.25
-#: the call sites of the residual add + RMSNorm + quantise block, by what the normed rows feed: the mixer of a layer (the
-#: layer's kind), its MLP, the output head.  The first call of a step has no residual stream yet: ``FIRST`` behind its site
-NORM_SITES = ("linear_attention", "full_attention", "mlp", "output_head")
-FIRST = ".first"
+#: the call sites of the norm block, by what the normed rows feed: the wiring file's tuple, under the name it has here
+NORM_SITES = wiring.NORM_SITES
 #: the blocks that multiply a weight.  For each the loader keeps what the plans of a run read (``QwenDense.load``): the
 #: bf16 copy, and -- for a provider that multiplies on the stored format (``Block.stored_weights``) -- the merged stored
 #: tensor: 8-bit codes with one scale for the two projections, packed 4-bit codes with block scales and a global scale
 #: for the MLP's two multiplies and the output head (``QwenDense.weight_shapes`` has the format and the shapes)
 STORED_WEIGHTS = ("projection.fp8.in", "projection.fp8.out", "mlp.gate_up", "mlp.down", "output_head")
-#: the call sites of the in-projection, by the layer's kind: what the merged weight holds there (its shape differs).  A
-#: site name belongs to one block: a provider reads the sites of its row out of ``sites()`` by name
-IN_PROJECTION_SITES = {"linear_attention": "linear_attention.qkvz", "full_attention": "full_attention.qkv"}
-#: the call sites of the out-projection, by the layer's kind.  The weight has one shape in both kinds (hidden x the
-#: mixer's output width, which the two kinds share); what differs is the kernel the stack ``native`` launches for it in
-#: a step of several tokens per sequence, so a provider row serves the calls of one kind and hands the other's on
-OUT_PROJECTION_SITES = {"linear_attention": "linear_attention.out", "full_attention": "full_attention.out"}
 #: block -> its call sites by the layer's kind, for the blocks that multiply a weight and are called at a site per kind:
 #: how a weight of one call site is named where a load keeps the forms of a block per site (``<block> at <call site>``)
 WEIGHT_SITES = {"projection.fp8.in": IN_PROJECTION_SITES, "projection.fp8.out": OUT_PROJECTION_SITES}
@@ -198,6 +210,108 @@ class Weights:
     uncopied: Tuple[str, ...] = ()
     alone: Tuple[tuple, ...] = ()
     laid_out: Tuple[str, ...] = ()
+
+
+def _call_sites(kinds: Sequence[str], calls: Sequence[Tuple[str, int]]) -> Tuple[str, ...]:
+    """The call site of every call of a wiring order ``calls`` over layers of ``kinds`` (``QwenDense.sites``)."""
+    sites, seen = [], set()
+    for block, layer in calls:
+        if block == "projection.fp8.in":
+            sites.append(IN_PROJECTION_SITES[kinds[layer]])
+        elif block == "projection.fp8.out":
+            sites.append(OUT_PROJECTION_SITES[kinds[layer]])
+        elif block != "add_norm_quantize":
+            sites.append("")
+        elif layer == len(kinds):
+            sites.append("output_head")
+        elif layer in seen:  # a layer's second call: the norm in front of its MLP
+            sites.append("mlp")
+        else:
+            seen.add(layer)
+            sites.append(kinds[layer] + (FIRST if layer == 0 else ""))
+    return tuple(sites)
+
+
+#: the weight rows a reference multiply holds in its accumulation dtype at a time (``torch_ref.linear``)
+REFERENCE_CHUNK = 8192
+#: the blocks of a prompt pass that run on the last row of every sequence alone: the head
+PASS_HEAD = ("output_head.quantize", "output_head", "token_choice")
+
+
+class PromptPass:
+    """A prompt pass of a model as a plan sees it (``blocks.plan(pass.provider_table, pass.regimes, .., model=pass)``): its
+    own provider table, its block calls in order, their call sites and the rows of each.  A view of the model: the
+    geometry and the norm epsilon are the model's, and nothing is loaded for a pass -- it runs on the model's weights
+    and on the model's state.
+
+    A pass has two row counts where a step has one: ``sequences x C`` for every call of the layers and for the last
+    norm, ``sequences`` for the three calls of the head (``rows``).  A plan of a pass is resolved for ``(sequences,
+    C)``, ``C`` the tokens per sequence of a chunk; ``chunk(sequences)`` is the largest."""
+
+    provider_table = configs.PROMPT_PROVIDERS
+    regimes = configs.REGIMES
+    table_source = "model_samples/qwen_dense/configs.py"
+    max_rows = configs.PASS_ROWS  # of a pass, sequences x tokens per sequence: the family's, or the smaller number a view was made with
+    page = configs.ATTENTION_PAGE  # the positions a chunk border is a multiple of
+
+    def __init__(self, model: "QwenDense", pass_rows: Optional[int] = None):
+        """``pass_rows``: the rows of a pass at most for the session this view is made for -- a whole number from one page
+        of the attention cache to the family's ``configs.PASS_ROWS``, which it is where the word is left out.  A
+        smaller number gives smaller chunks by the same rule; any other is a ``ValueError``."""
+        self.model, self.geometry, self.name = model, model.geometry, model.name
+        if pass_rows is not None:
+            if isinstance(pass_rows, bool) or not isinstance(pass_rows, int) or not self.page <= pass_rows <= configs.PASS_ROWS:
+                raise ValueError(
+                    f"a prompt pass has {configs.PASS_ROWS:,} rows at most and one page of {self.page} positions at least: pass_rows is a whole number "
+                    f"from {self.page} to {configs.PASS_ROWS:,}; got {pass_rows!r}"
+                )
+            self.max_rows = pass_rows
+
+    @property
+    def norm_eps(self) -> float:
+        return self.geometry.norm_eps
+
+    def chunk(self, sequences: int) -> int:
+        """The tokens per sequence of a full chunk at ``sequences`` sequences: whole pages, at ``max_rows`` rows at most; 0
+        where a single page of every sequence is more rows than a pass has."""
+        return self.page * (self.max_rows // (self.page * sequences))
+
+    def calls(self) -> Dict[str, Tuple[int, ...]]:
+        """Calls per pass of every block: one number (the projections are those of the linear-attention layers alone)."""
+        kinds = self.geometry.layer_kinds
+        la, n = kinds.count("linear_attention"), len(kinds)
+        return {
+            "embedding": (1,),
+            "add_norm_quantize": (2 * n + 1,),
+            "projection.fp8.in": (la,),
+            "linear_attention.prompt": (la,),
+            "projection.fp8.out": (la,),
+            "mlp.gate_up": (n,),
+            "mlp.down": (n,),
+            "attention.prompt": (n - la,),
+            "output_head.quantize": (1,),
+            "output_head": (1,),
+            "token_choice": (1,),
+        }
+
+    def calls_per_pass(self) -> int:
+        return sum(sum(c) for c in self.calls().values())
+
+    def calls_text(self) -> Dict[str, str]:
+        return {block: " / ".join(str(c) for c in count) for block, count in self.calls().items()}
+
+    def wiring(self) -> Tuple[Tuple[str, int], ...]:
+        """The block calls of one pass in the order ``wiring.prompt_pass`` makes them, as ``(block, layer)``."""
+        return wiring.pass_calls(self.geometry.layer_kinds)
+
+    def sites(self) -> Tuple[str, ...]:
+        """The call site of every call of ``wiring()``, by the names a step's calls have (``QwenDense.sites``)."""
+        return _call_sites(self.geometry.layer_kinds, self.wiring())
+
+    def rows(self, sequences: int, tokens: int) -> Tuple[int, ...]:
+        """The rows of every call of ``wiring()`` in a pass of ``tokens`` tokens per sequence: ``sequences x tokens``, and
+        ``sequences`` for the calls of the head."""
+        return tuple(sequences if block in PASS_HEAD else sequences * tokens for block, _ in self.wiring())
 
 
 @dataclass
@@ -346,18 +460,8 @@ class QwenDense:
     def wiring(self) -> Tuple[Tuple[str, int], ...]:
         """The block calls of one decode step in the order ``step`` makes them, as ``(block, layer)``: the wiring order the
         kernel check holds a step's launches against.  A block outside the layers has layer -1; the final norm is the call
-        after the last layer."""
-        kinds = self.geometry.layer_kinds
-        calls = [("embedding", -1)]
-        for i, kind in enumerate(kinds):
-            calls += [("add_norm_quantize", i), ("projection.fp8.in", i)]
-            if kind == "linear_attention":
-                calls.append(("linear_attention.step", i))
-            else:
-                calls += [("attention.prepare", i), ("attention.core", i), ("attention.gate_quantize", i)]
-            calls += [("projection.fp8.out", i), ("add_norm_quantize", i), ("mlp.gate_up", i), ("mlp.down", i)]
-        calls += [("add_norm_quantize", len(kinds)), ("output_head.quantize", -1), ("output_head", -1), ("token_choice", -1)]
-        return tuple(calls)
+        after the last layer.  It is the order the wiring file states as data (``wiring.step_calls``)."""
+        return wiring.step_calls(self.geometry.layer_kinds)
 
     def sites(self) -> Tuple[str, ...]:
         """The call site of every call of ``wiring()``, in its order: for the norm block what its normed rows feed (the layer's
@@ -368,26 +472,42 @@ class QwenDense:
         sequence); ``""`` for a block that is called in one form everywhere.  A site name belongs to one block.  ``step``
         hands the same names to the three blocks; a provider row names the form of each, or hands a site on to the next
         row (``ProviderRow.sites``)."""
-        kinds = self.geometry.layer_kinds
-        sites, seen = [], set()
-        for block, layer in self.wiring():
-            if block == "projection.fp8.in":
-                sites.append(IN_PROJECTION_SITES[kinds[layer]])
-            elif block == "projection.fp8.out":
-                sites.append(OUT_PROJECTION_SITES[kinds[layer]])
-            elif block != "add_norm_quantize":
-                sites.append("")
-            elif layer == len(kinds):
-                sites.append("output_head")
-            elif layer in seen:  # a layer's second call: the norm in front of its MLP
-                sites.append("mlp")
-            else:
-                seen.add(layer)
-                sites.append(kinds[layer] + (FIRST if layer == 0 else ""))
-        return tuple(sites)
+        return _call_sites(self.geometry.layer_kinds, self.wiring())
 
     def calls_text(self) -> Dict[str, str]:
         return {block: " / ".join(str(c) for c in count) for block, count in self.calls().items()}
+
+    def pass_model(self, pass_rows: Optional[int] = None) -> PromptPass:
+        """The prompt pass of this model as a plan resolves it: its table, calls, call sites and rows (:class:`PromptPass`);
+        ``pass_rows``: the rows of a pass at most where a session feeds in smaller passes than the family's."""
+        return PromptPass(self, pass_rows)
+
+    def prompt_record_bytes(self, sequences: int, rows: int) -> int:
+        """What the record of a prompt that is fed in passes holds for ``rows`` parts, in bytes: per part and sequence the
+        logits behind the part's last token (bf16) and the id fed there and the id chosen (int32 each)."""
+        return rows * sequences * (2 * self.geometry.vocab + 8)
+
+    def pass_bytes(self, sequences: int, tokens: int) -> int:
+        """What a prompt pass of ``sequences x tokens`` rows on reference chains needs on the device beyond what is held, in
+        bytes: an allowance, with a tenth of headroom, held against a measured pass (the GPU test of a prompt pass).
+        The terms are those of the widest reference multiply (``torch_ref.linear``), which holds a chunk of
+        ``REFERENCE_CHUNK`` weight rows in the accumulation dtype (8 bytes an element) beside its operand, its sums and
+        its result: the MLP's down -- at the published widths its whole weight is one chunk -- or the gate / up,
+        whichever is more.  A multiply is counted at the larger of its two moments: in its loop, one weight chunk and
+        that chunk's product beside the operand and the sums; at its last line, the sums, their scaled copy and the
+        bf16 result beside the operand.  At the published widths the down's weight chunk is the most up to about
+        1,700 rows, the last line of the gate / up above.  Beside the multiply a pass holds its row sets: ten of the
+        hidden width in bf16 (the branch, the residual stream, the normed rows and their codes of the layer and of
+        its MLP) and the MLP's operand as the gate / up left it."""
+        g, rows = self.geometry, sequences * tokens
+        chunk = min(REFERENCE_CHUNK, 2 * g.mlp)  # the gate / up in its loop: the operand in two forms, the sums, a weight chunk and its product
+        gate_up = 8 * chunk * g.hidden + 8 * rows * chunk + 16 * rows * g.mlp + 10 * rows * g.hidden
+        gate_up = max(gate_up, 10 * rows * g.hidden + 36 * rows * g.mlp)  # ... and at its last line: the sums, their scaled copy, the bf16 result
+        chunk = min(REFERENCE_CHUNK, g.hidden)  # the down: the same two moments on the other side of the MLP
+        down = 8 * chunk * g.mlp + 8 * rows * chunk + 8 * rows * g.hidden + 10 * rows * g.mlp
+        down = max(down, 10 * rows * g.mlp + 18 * rows * g.hidden)
+        held = 20 * rows * g.hidden + 5 * rows * g.mlp
+        return int(1.1 * (max(gate_up, down) + held))
 
     # ------------------------------------------------------------------ synthetic weights
     def tensor_specs(self) -> List[TensorSpec]:
@@ -609,7 +729,12 @@ class QwenDense:
         and by 22 MiB at 4 and at 8 sequences of the published model, and by 2 MiB at 1, 4 and 8 sequences of the
         two-layer model with its reduced vocabulary -- this arithmetic at each of the six.  Its reach ends there: at
         more sequences the activations of a step pass 1 MiB as well and are not counted, and a run prints what its
-        recordings took beside what its plan counted."""
+        recordings took beside what its plan counted.
+
+        A session with a drafter records two steps and counts each by this arithmetic: its verify step at the rows of
+        that step, ``sequences`` x tokens, and its prompt's decode step at its sequences.  At one sequence and six
+        tokens that is 22 MiB + 2 MiB for the published model and 2 MiB + 2 MiB for the two-layer model, and what the
+        two recordings of such a run took on compute capability 10.0; a run prints what each took beside the count."""
         mib = 1 << 20
         logits = 2 * self.geometry.vocab * sequences
         large = 0 if logits < mib else max(20 * mib, -(-logits // (2 * mib)) * 2 * mib)
@@ -882,7 +1007,10 @@ class QwenDense:
         ``ValueError``: a state serves its own step and the decode step of its prompt.
 
         The step leaves on the state what a drafter reads of it: ``state.hidden``, the final-norm rows ``[rows, hidden]``
-        bf16 -- the tensor the last norm's call returned, by reference -- and ``state.greedy``, the ids it chose."""
+        bf16 -- the tensor the last norm's call returned, by reference -- and ``state.greedy``, the ids it chose.
+
+        The block calls themselves are ``wiring.step``: this method says which views of the state the step is handed,
+        refuses a count the state does not serve, and keeps the state's books behind the calls."""
         tokens = state.tokens if tokens is None else tokens
         if tokens == state.tokens:
             layers = state.layers
@@ -892,29 +1020,60 @@ class QwenDense:
             raise ValueError(f"a state of {state.tokens} tokens per sequence runs steps of {state.tokens} tokens or of one (its prompt); got tokens={tokens!r}")
         position = state.position
         slots = state.slot_ids if tokens == 1 else state.slots  # the slot of every row, or the table of a step of several tokens
-        branch, residual = call("embedding", -1, ids, weights.embedding), None
-        for i, layer in enumerate(weights.layers):
-            site = layer.kind if residual is not None else layer.kind + FIRST  # the first norm of a step starts the residual stream
-            q, normed, residual = call("add_norm_quantize", i, branch, residual, layer.input_norm, layer.in_quant, site)
-            row = call("projection.fp8.in", i, q, layer.in_proj, IN_PROJECTION_SITES[layer.kind])
-            if layer.kind == "linear_attention":
-                x, z = split_qkvz(row, layer.gdn.qkv_channels, layer.gdn.value_heads, layer.gdn.head_dim)
-                mixed = call("linear_attention.step", i, x, z, normed, slots, layer.gdn, layers[i])
-            else:
-                qh, gate = call("attention.prepare", i, row, layers[i], position, layer.attn)
-                attended = call("attention.core", i, qh, layers[i], position)
-                mixed = call("attention.gate_quantize", i, attended, gate, layer.out_quant)
-            branch = call("projection.fp8.out", i, mixed, layer.out_proj, OUT_PROJECTION_SITES[layer.kind])
-            q, _, residual = call("add_norm_quantize", i, branch, residual, layer.post_norm, layer.mlp_quant, "mlp")
-            branch = call("mlp.down", i, call("mlp.gate_up", i, q, layer.gate_up, layer.down_quant), layer.down)
-        _, normed, _ = call("add_norm_quantize", len(weights.layers), branch, residual, weights.final_norm, None, "output_head")
-        q = call("output_head.quantize", -1, normed, weights.head_quant)
-        logits = call("output_head", -1, q, weights.head)
-        next_ids = call("token_choice", -1, logits)
+        next_ids, logits, normed = wiring.step(call, weights, layers, slots, position, ids)
         # what a drafter reads of this step, by reference: the final-norm rows and, for each of them, the token that follows it
         state.hidden, state.greedy = normed, next_ids
         if tokens == 1:
             state.position = position + 1
         else:
             state.verify_steps += 1  # the kept count moves the position (``state.accept``); a decode step no longer fits this state
+        return next_ids, logits
+
+    # ------------------------------------------------------------------ one prompt pass
+    def prompt_pass(self, call, weights: Weights, state, ids, tokens: int):
+        """One prompt pass: a chunk of ``tokens`` tokens of every sequence at once.  ``ids`` ``[sequences x tokens]`` int32 on
+        the device, sequence by sequence -> ``(next ids [sequences] int32, logits [sequences, vocabulary])`` behind the
+        last token of every sequence.  ``call(block, layer, *operands)`` runs one block of the pass's plan
+        (``prompt()``).
+
+        The chunk stands at the state's position, and the pass leaves the state where ``tokens`` decode steps over the
+        same ids leave it: every linear-attention layer's recurrent state and history in the slot of its sequence, the
+        rows ``position .. position + tokens - 1`` of every attention cache, the position moved on by ``tokens``,
+        ``state.greedy`` = the ids the head chose and ``state.hidden`` = the final-norm row of the last token of every
+        sequence, ``[sequences, hidden]`` bf16 -- one copy into a buffer the state keeps for it
+        (``state.pass_hidden``), so that what a drafter reads behind a pass has one row per sequence, as behind a
+        decode step.  Nothing else of the state is written: a cursor a recorded decode step reads stays where it
+        stood, and its holder sets it at the next replay.
+
+        Refused, each a ``ValueError`` in front of the first call: fewer than two tokens per sequence (a chunk of one
+        token is the decode step); more rows than a pass has (``configs.PASS_ROWS``); ids that are not ``sequences x
+        tokens`` rows; a chunk that ends past the state's capacity; a state that stands behind a verify step
+        (``state.prompt_layers()``).
+
+        The block calls themselves are ``wiring.prompt_pass``."""
+        if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 2:
+            raise ValueError(
+                f"a prompt pass feeds two tokens per sequence or more (a chunk of one token is a decode step: QwenDense.step); got tokens={tokens!r}"
+            )
+        rows = state.sequences * tokens
+        if rows > configs.PASS_ROWS:
+            raise ValueError(
+                f"a prompt pass has {configs.PASS_ROWS:,} rows at most; {state.sequences} sequence{'s' if state.sequences > 1 else ''} x {tokens} tokens "
+                f"per sequence are {rows:,} (feed the prompt in chunks)"
+            )
+        if ids.dim() != 1 or int(ids.shape[0]) != rows:
+            raise ValueError(
+                f"a prompt pass of {state.sequences} sequences x {tokens} tokens per sequence feeds {rows} ids, sequence by sequence; got {tuple(ids.shape)}"
+            )
+        position = state.position
+        if position + tokens > state.capacity:
+            raise ValueError(f"a prompt pass of {tokens} tokens from position {position} ends past the {state.capacity} positions of this state")
+        layers = state.layers if state.tokens == 1 else state.prompt_layers()  # token 0 of a state of several: in front of its first verify step
+        next_ids, logits, normed = wiring.prompt_pass(call, weights, layers, state.slot_ids, position, ids, tokens)
+        # what the next step and a drafter read of this pass: the last row of every sequence, in the state's own buffer
+        if state.pass_hidden is None:
+            state.pass_hidden = normed.new_empty((state.sequences, normed.shape[1]))
+        state.pass_hidden.copy_(normed.unflatten(0, (state.sequences, tokens))[:, -1])
+        state.hidden, state.greedy = state.pass_hidden, next_ids
+        state.position = position + tokens
         return next_ids, logits

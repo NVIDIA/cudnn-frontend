@@ -260,3 +260,34 @@ def test_d128_thd_split_count_is_a_launch_argument(cc, d, one_record):
         assert params.runtime_split == one_record
         records.add(params)
     assert (len(records) == 1) == one_record
+
+
+@pytest.mark.parametrize("cc,paged", [((10, 0), True), ((10, 3), True), ((10, 0), False), ((10, 7), True)])
+def test_d128_thd_device_split_is_its_own_record(cc, paged):
+    """SPLIT_KV_RUNTIME compiles the device-count variant on SM100/SM103 paged D128 THD; a pinned count keeps the launch-count
+    record, so pinned plans compile no device-count code."""
+    f = facts(d_qk=128, d_v=128, h_kv=2, s_q=64, thd=True, has_paged_kv=paged, device_cc=cc)
+    admitted = cc in ((10, 0), (10, 3)) and paged
+    pinned, device = engines.SdpaFwdKnobs(split_kv=4), engines.SdpaFwdKnobs(split_kv=2, split_kv_runtime=True)
+    spec = next(s for s in engines.ENGINE_SPECS if s.name == single.NAME)
+    assert engines._device_split_admits(spec.capabilities, f, device) == admitted
+    base = legacy.TemplateParams(thd_varlen=True, paged_kv=paged, split_kv=2)
+    p_pinned = single.small_geometry(f, pinned).configure_params(base)
+    p_device = single.small_geometry(f, device).configure_params(base)
+    assert not p_pinned.device_split
+    assert p_device.device_split == (cc in ((10, 0), (10, 3)))
+    if p_device.device_split:
+        assert p_device.runtime_split and p_device != p_pinned
+
+
+@pytest.mark.parametrize("side", ["nvfp4", "per_key"])
+def test_d128_thd_side_scales_keep_the_compiled_split_count(side):
+    """NVFP4 and per-key-scale K/V on SM100 paged D128 THD: SPLIT_KV_RUNTIME is outside the device-split domain (declined
+    while ranking) and the contract compiles the split count, so the runtime-count host never sees side-scale pointers."""
+    over = {"kv_block_descale_k_t": object()} if side == "nvfp4" else {"kv_descale_token_head": True}
+    f = facts(d_qk=128, d_v=128, h_kv=2, s_q=64, thd=True, has_paged_kv=True, device_cc=(10, 0), **over)
+    spec = next(s for s in engines.ENGINE_SPECS if s.name == single.NAME)
+    device = engines.SdpaFwdKnobs(split_kv=2, split_kv_runtime=True)
+    assert not engines._device_split_admits(spec.capabilities, f, device)
+    params = single.small_geometry(f, engines.SdpaFwdKnobs(split_kv=4)).configure_params(legacy.TemplateParams(thd_varlen=True, paged_kv=True, split_kv=4))
+    assert not params.runtime_split and params.split_kv == 4

@@ -11,6 +11,7 @@ import cuda.bindings.driver as cuda
 import torch
 from cudnn._torch_stream import contiguous_on_stream, device_context, launch_stream
 from cudnn.api_base import APIBase, TupleDict, WorkspaceCarver, ws_align
+from cudnn.deepseek_sparse_attention.utils.compiler import gpu_arch_flag
 from cudnn.deepseek_sparse_attention.utils.runtime import device_capability
 from cudnn.deepseek_sparse_attention.utils.runtime import (
     torch_stream_context as _torch_stream_context,
@@ -242,6 +243,9 @@ class IndexerTopK(APIBase):
             major < 9,
             f"IndexerTopK requires SM90+ compute capability, found SM{major}",
         )
+        # The SM120 family compiles from its own target table; everything else from the shared one.
+        if (major, minor) not in ((12, 0), (12, 1)):
+            gpu_arch_flag(self.input_desc.device)
         if self.deterministic and (major, minor) in ((12, 0), (12, 1)):
             max_num_cols = _SM120_DETERMINISTIC_MAX_NUM_COLS[self.input_desc.dtype]
             self._runtime_error_if(

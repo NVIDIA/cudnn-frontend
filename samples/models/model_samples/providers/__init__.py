@@ -29,7 +29,10 @@ in that layout, and the adapter takes the pool's two halves and the rows of the 
 says so as well (``attended_tables``): the session then builds its state with the page table and the lengths of the
 run's maximum length -- the constant every block is handed in its options (``max_model_len``) -- and the adapter takes
 its rows of both from the cache (``state.PagedKvCache.attended``).  An adapter whose call a recorded launch sequence
-can hold says so (``captures``): a plan every block of which says it can have its step recorded once and replayed.
+can hold says so (``captures``): a plan every block of which says it can have its step recorded once and replayed.  An
+adapter whose entry issues launches inside a recording that a step launched from Python does not have -- the
+initialisation of scratch the entry keeps per recording -- states them (``recording_only(rows)``,
+:class:`model_samples.census.RecordingOnly`): the recorded step is held to exactly those, by name, count and place.
 """
 
 from __future__ import annotations
@@ -45,10 +48,14 @@ ENTRY_NAMES: Dict[str, str] = {
     "fe.gdn_verify_fused": "cudnn.GdnVerifyFused",
     "fe.attention_prepare_decode": "cudnn.AttentionPrepareDecode",
     "fe.attention_gate_quant_decode": "cudnn.AttentionGateQuantDecode",
+    "fe.attention_gate_row_quant_decode": "cudnn.AttentionGateRowQuantDecode",
     "fe.add_norm_quant_decode": "cudnn.AddNormQuantDecode",
+    "fe.norm_pair_quant_decode": "cudnn.NormPairQuantDecode",
     "fe.fp8_projection_decode": "cudnn.Fp8ProjectionDecode",
     "fe.swiglu_fp4_decode": "cudnn.SwigluFp4Decode",
     "fe.row_quantize_fp4_decode": "cudnn.RowQuantizeFp4Decode",
+    "fe.row_quantize_fp8_decode": "cudnn.RowQuantizeFp8Decode",
+    "fe.row_argmax_decode": "cudnn.RowArgmaxDecode",
     "flashinfer.mm_fp4": "flashinfer.gemm.mm_fp4",
     "flashinfer.mm_fp4_head": "flashinfer.gemm.mm_fp4",
     "flashinfer.bmm_fp8": "flashinfer.gemm.bmm_fp8",
@@ -69,6 +76,8 @@ ENTRY_NAMES: Dict[str, str] = {
     "torch_ref.linear": "torch_ref.linear",
     "torch_ref.linear+torch_ref.silu_mul_quantize": "torch_ref.linear + torch_ref.silu_mul_quantize",
     "torch_ref.gdn_decode_step": "torch_ref.gdn_decode_step",
+    "torch_ref.gdn_prompt": "torch_ref.gdn_prompt",
+    "torch_ref.attention_prompt": "torch_ref.attention_prompt",
 }
 KEYS: Tuple[str, ...] = tuple(ENTRY_NAMES)
 
@@ -232,6 +241,12 @@ class BlockBase:
         called in several forms); ``None``: this block has no entry that states one."""
         return None
 
+    def recording_only(self, rows: int, site: str = "") -> tuple:
+        """The launches a recording of a step at ``rows`` holds for this block that the step launched from Python does not
+        (``census.RecordingOnly``): none.  An adapter whose entry initialises scratch of its own inside a recording
+        states them, with where the entry says so."""
+        return ()
+
 
 def factories() -> Dict[str, Callable]:
     """Provider key -> ``factory(row, model, facts, options) -> Block``.  Imports the provider modules (and with them PyTorch);
@@ -243,10 +258,14 @@ def factories() -> Dict[str, Callable]:
         "fe.gdn_verify_fused": fe.GdnVerifyFusedBlock,
         "fe.attention_prepare_decode": fe.AttentionPrepareDecodeBlock,
         "fe.attention_gate_quant_decode": fe.AttentionGateQuantDecodeBlock,
+        "fe.attention_gate_row_quant_decode": fe.AttentionGateRowQuantDecodeBlock,
         "fe.add_norm_quant_decode": fe.AddNormQuantDecodeBlock,
+        "fe.norm_pair_quant_decode": fe.NormPairQuantDecodeBlock,
         "fe.fp8_projection_decode": fe.Fp8ProjectionDecodeBlock,
         "fe.swiglu_fp4_decode": fe.SwigluFp4DecodeBlock,
         "fe.row_quantize_fp4_decode": fe.RowQuantizeFp4DecodeBlock,
+        "fe.row_quantize_fp8_decode": fe.RowQuantizeFp8DecodeBlock,
+        "fe.row_argmax_decode": fe.RowArgmaxDecodeBlock,
         "flashinfer.mm_fp4": flashinfer_calls.MmFp4Block,
         "flashinfer.mm_fp4_head": flashinfer_calls.MmFp4HeadBlock,
         "flashinfer.bmm_fp8": flashinfer_calls.BmmFp8Block,
@@ -267,6 +286,8 @@ def factories() -> Dict[str, Callable]:
         "torch_ref.linear": torch_ref.Linear,
         "torch_ref.linear+torch_ref.silu_mul_quantize": torch_ref.GateUp,
         "torch_ref.gdn_decode_step": torch_ref.GdnDecodeStep,
+        "torch_ref.gdn_prompt": torch_ref.GdnPrompt,
+        "torch_ref.attention_prompt": torch_ref.AttentionPrompt,
     }
 
 

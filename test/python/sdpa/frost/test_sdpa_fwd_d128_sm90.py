@@ -53,7 +53,7 @@ _L0_STRIDE = frozenset({("t1-tl-mha", 2), ("t1-tl-mha", 3), ("t8-br-gqa", 2), ("
 _L0_CLAIM = frozenset({"t8-br-gqa", "t32-tl-gqa"})
 # pc1-causal and pw-causal-bias carry the claim ring's and the bias slots' release-dependence pins; the wide-head cases are
 # the only register and spill gate of their geometries.
-_L0_SASS = frozenset({"pc1-causal", "pw-causal-bias", "d192-ov", "d256-v1"})
+_L0_SASS = frozenset({"pc1-causal", "pw-causal-bias", "d192-ov", "d256-ov"})
 _L0_WATCHDOG = frozenset({"pa"})
 
 
@@ -261,7 +261,6 @@ def test_multi_q_wide_runs_only_where_its_tile_is_pinned(d):
 def test_multi_q_wide_engine_declines_what_it_does_not_serve(d, extra):
     """The multi-Q engine admits a dense wide graph on its own tile and declines every feature the body does not
     implement, so those graphs keep their previous plan; PackGQA, split-KV and a 128-key tile decline too."""
-    import cudnn
     from cudnn.sdpa.fwd import engines
     from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
@@ -282,8 +281,9 @@ def test_multi_q_wide_engine_declines_what_it_does_not_serve(d, extra):
 @pytest.mark.parametrize("causal", [False, True], ids=["dense", "causal"])
 @torch_fork_set_rng(seed=0)
 def test_multi_q_wide_graph_runs_only_an_explicit_record(d, causal):
-    """Through the public graph API: the ranked plans of an exact wide graph do not include the multi-Q engine (placement
-    does not offer it yet), and an explicit TILE_M=128 / TILE_N=64 record selects it and matches the reference."""
+    """Through the public graph API: outside the D256 lead domain (config_sm90.multi_q_d256_lead) the ranked plans of an
+    exact wide graph do not include the multi-Q engine, and an explicit TILE_M=128 / TILE_N=64 record selects it and
+    matches the reference."""
     from cudnn.engines import manifest
 
     engine_id = next(f for f in manifest.MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()[_D128_OWNER]
@@ -314,8 +314,51 @@ def test_multi_q_wide_graph_runs_only_an_explicit_record(d, causal):
     _check(o, None, q, k, v, scale=d**-0.5, is_causal=causal, bottom_right=causal)
 
 
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (4, 16, 16, 4096, 4096, False),
+        (4, 16, 16, 4096, 4096, True),
+        (2, 32, 4, 8192, 8192, True),
+        (8, 16, 16, 2048, 2048, False),
+        (1, 2, 2, 4096, 4096, False),
+        (4, 16, 16, 2048, 8192, True),
+        (2, 8, 2, 640, 640, True),
+    ],
+    ids=["dense-4k", "causal-4k", "gqa-causal-8k", "dense-2k", "few-tiles", "chunk", "short"],
+)
+def test_multi_q_d256_ranks_first_exactly_in_its_lead_domain(shape):
+    """Placement and the SM90 row's knob sets read one predicate (config_sm90.multi_q_d256_lead): inside it the graph
+    API's first plan is the multi-Q engine on its 128 x 64 tile; outside it the engine is not ranked at all."""
+    from cudnn.engines import manifest
+    from cudnn.sdpa.fwd.config_sm90 import multi_q_d256_lead
+    from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
+
+    b, h_q, h_kv, s_q, s_kv, causal = shape
+    d = 256
+    engine_id = next(f for f in manifest.MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()[_D128_OWNER]
+    q = torch.empty(b, s_q, h_q, d, dtype=torch.bfloat16, device="cuda").transpose(1, 2)
+    kv = torch.empty(b, s_kv, h_kv, d, dtype=torch.bfloat16, device="cuda").transpose(1, 2)
+    g = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    tq, tk, tv = (g.tensor_like(t) for t in (q, kv, kv))
+    to, _ = g.sdpa(name="sdpa", q=tq, k=tk, v=tv, attn_scale=d**-0.5, use_causal_mask=causal, generate_stats=False)
+    to.set_output(True).set_dim(list(q.shape)).set_stride(list(q.stride()))
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A])
+    names = [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
+    facts = SdpaGraphFacts(
+        b=b, h_q=h_q, h_kv=h_kv, s_q=s_q, s_kv=s_kv, d_qk=d, d_v=d, causal=causal, bottom_right=causal, dtype=cudnn.data_type.BFLOAT16, device_cc=(9, 0)
+    )
+    if multi_q_d256_lead(facts):
+        assert g.plans[0].engine_id == engine_id and "TILE_M=128" in names[0] and "TILE_N=64" in names[0], names[:3]
+    else:
+        assert all(p.engine_id != engine_id for p in g.plans), names[:3]
+
+
 # The wide geometries' K/V ring under warm stress (Rule 11's run-time detector): 128 Q tiles over 2048 keys, so each
-# tile walks 32 key tiles through a ring of one (D256) or two (D192) stages and refills it about 30 times per launch.
+# tile walks 32 key tiles through a ring of two stages and refills it 30 times per launch.
 _WIDE_STRESS = (2, 16, 4, 512, 2048)
 
 
@@ -541,7 +584,6 @@ _DECLINED_AT_D128 = [
     pytest.param(lambda m, d: m._combo_dense(d, torch.float16, 8, 8, d**-0.5, _sink(8), "causal"), _d128_declines("attention sinks"), id="sink"),
     pytest.param(lambda m, d: m._combo_dense(d, torch.float16, 8, 8, d**-0.5, None, "swa"), _d128_declines("a sliding window"), id="sliding-window"),
     pytest.param(lambda m, d: m._combo_dense(d, torch.float16, 8, 8, d**-0.5, None, "band"), _d128_declines("a widened right band"), id="right-band"),
-    pytest.param(lambda m, d: m._combo_thd(d, torch.float16, 8, 8, d**-0.5, None, "none"), _d128_declines("THD (ragged) layouts"), id="thd"),
     # A scope decline, not a kernel limit: D128 runs S_q == 1 on the direct route (the b1h2-sq1-skv1 tile case and
     # bottom_right-one_row below); the row keeps the 128 x 128 tile off it because decode is outside the slice #378
     # accepted.
@@ -2020,10 +2062,11 @@ _SASS_CASES = {
     "d192-ov": ("ov", True),
     "d256-v1": ("v1", True),
     "d256-ov": ("ov", True),
+    "d256-pa-dense": ("pa", False),
 }
-# The wide-head geometries (config_sm90.MULTI_Q_GEOMETRY) on the probe's causal body: each shipped record (D192 overlapped,
-# D256 v1) at L0, and D256's overlapped loop. Held to the rules every case is held to; no body counts are pinned.
-_SASS_DIMS = {"d192-ov": (192, 192), "d256-v1": (256, 256), "d256-ov": (256, 256)}
+# The wide-head geometries (config_sm90.MULTI_Q_GEOMETRY) on the probe's causal body: each shipped record (the overlapped
+# loop) at L0, and D256's v1 loop and persistent dense loop (its O stages in Q, which it releases after the O store). Held to the rules every case is held to; no body counts are pinned.
+_SASS_DIMS = {"d192-ov": (192, 192), "d256-v1": (256, 256), "d256-ov": (256, 256), "d256-pa-dense": (256, 256)}
 # The bias records (has_bias, the bias in the probe's bf16): the one-tile kernels and the persistent loop's dense and
 # paired-walk bodies on the probe's shapes, each held to the rules every case is held to and to the bias slots' Rule 11
 # rendering pin (_assert_bias_release_rendering). A bias record keeps the static schedules (no claim counter).

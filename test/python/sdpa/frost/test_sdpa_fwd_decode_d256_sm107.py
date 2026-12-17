@@ -138,12 +138,14 @@ def _code_lines(src):
 
 
 _BI_BRANCH = re.compile(r"^(\s*)(?:el)?if cutlass\.const_expr\((?:BI(?:\)| and )|KEY_MASK\)|GATHER\)|GATHER_FENCE\))")
+# ``not BI or ...`` holds whenever BI is false: its body is the arm both arches compile.
+_NOT_BI_BRANCH = re.compile(r"^(\s*)if cutlass\.const_expr\(not BI or ")
 
 
 def _without_bi_branches(src):
     """The SM100 body with the batch-invariant class's branches taken false: every ``if cutlass.const_expr(BI...)`` body
     (and its ``key_mask`` input's ``KEY_MASK`` branches and its small-page gather stage's ``GATHER`` / ``GATHER_FENCE``
-    branches) dropped and its ``else:`` body kept, dedented. ``BI``, ``KEY_MASK`` and ``GATHER`` are compile-time constants
+    branches) dropped and its ``else:`` body kept, dedented; an ``if cutlass.const_expr(not BI or ...)`` body is kept, dedented. ``BI``, ``KEY_MASK`` and ``GATHER`` are compile-time constants
     that are false whenever the config has no ``BI`` / ``KEY_MASK`` / ``GATHER_WARPS`` field (every SM107 config), so the
     kept text is what both arches compile and stays compared line for line."""
     lines, out, i = src.splitlines(), [], 0
@@ -152,6 +154,16 @@ def _without_bi_branches(src):
         return len(ln) - len(ln.lstrip())
 
     while i < len(lines):
+        m = _NOT_BI_BRANCH.match(lines[i])
+        if m:
+            k = len(m.group(1))
+            while not lines[i].rstrip().endswith(":"):
+                i += 1
+            i += 1
+            while i < len(lines) and (not lines[i].strip() or depth(lines[i]) > k):
+                out.append(lines[i][4:])
+                i += 1
+            continue
         m = _BI_BRANCH.match(lines[i])
         if not m:
             out.append(lines[i])
@@ -260,7 +272,7 @@ def test_sm107_decode_body_matches_the_sm100_body():
                 omitted.update(range(start, node.end_lineno + 1))
             if isinstance(node, ast.FunctionDef) and node.name == "_kernel":
                 for arg in node.args.args:
-                    if arg.arg in ("final_o_tensor", "final_lse_tensor"):
+                    if arg.arg in ("final_o_tensor", "final_lse_tensor", "n_head_groups", "o_scale"):
                         omitted.update(range(arg.lineno, arg.end_lineno + 1))
                 tail = node.body[-1]
                 if isinstance(tail, ast.If) and ast.unparse(tail.test) == "cutlass.const_expr(final_o_tensor is not None)":
@@ -323,6 +335,15 @@ def test_sm107_decode_body_matches_the_sm100_body():
                 '    raise ValueError("swap-AB batch-invariant: the 16-row tile at the D128 envelope or D256")',
             )
         ): "",
+        # The class's split walk (multi-chunk and persistent split CTAs), whose code is its _bi_* functions.
+        "\n".join(
+            (
+                'BI_CPC = int(getattr(CFG, "BI_CPC", 1))',
+                'BI_PERSIST = bool(getattr(CFG, "BI_PERSIST", 0))',
+                "BI_MULTI = BI and SPLIT_KV > 1 and (BI_CPC > 1 or BI_PERSIST)",
+                'BI_PERSIST_CTAS = int(getattr(CFG, "BI_PERSIST_CTAS", 0))',
+            )
+        ): "",
         "\n".join(
             (
                 "    ms_vec = cutlass.Vector.from_elements(tuple(NEG_INF for _ in range(COLS)), cutlass.Float32)",
@@ -367,6 +388,39 @@ def test_sm107_decode_body_matches_the_sm100_body():
             )
         ): "",
         "init_count=1 + GATHER_THREADS,": "init_count=1,",
+        # The batch-invariant class's FP8 K/V converter warps outside its branches.
+        "from cudnn.frost.tile_dsl.mma import mma_ss, mma_ts": "from cudnn.frost.tile_dsl.mma import mma_ss",
+        "from cudnn.frost.tile_dsl.swizzle import swizzle_xor": "",
+        "from cutlass.cute.arch.nvvm_wrappers import inline_ptx": "",
+        "from cutlass.base_dsl.version_info import CUDA_VERSION": "",
+        "\n".join(
+            (
+                'MIXED_FP8_KV = int(getattr(CFG, "DTYPE_KV", -1)) in (0, 1)',
+                "KV_STORAGE_DTYPE = (cutlass.Float8E4M3FN if CFG.DTYPE_KV == 0 else cutlass.Float8E5M2) if MIXED_FP8_KV else STORAGE_DTYPE",
+                'O_SCALE = bool(getattr(CFG, "O_SCALE", 0))',
+                'CONVERT_WARPS = int(getattr(CFG, "CONVERT_WARPS", 0))',
+                "CONVERT_WARP0 = CFG.TMALDG_WARP_ID + 1",
+                'RAW_STAGES = int(getattr(CFG, "RAW_STAGES", 0))',
+                "RAW_STOP = -1",
+                "CVT_VIA_F16 = (CUDA_VERSION.major, CUDA_VERSION.minor) < (13, 2)",
+                "HALF_ROWS = TILE_N // 2",
+                "RAW_HALF_ELEMS = kvBufferElems // 2",
+                "FP8_BOX_ROWS = min(KV_BOX_ROWS, HALF_ROWS)",
+                "K_TMEM_OFF = 128",
+                "if MIXED_FP8_KV:",
+                "    TMEM_COLS = 512",
+                "TMEM_BAR_THREADS = 32 * (SOFTMAX_WARPS + 1) + (32 * CONVERT_WARPS if MIXED_FP8_KV else 0)",
+                "if (MIXED_FP8_KV or O_SCALE) and not (",
+                "    BI and MIXED_FP8_KV and CONVERT_WARPS == 4 and RAW_STAGES == 5 and STAGES == 2 and TILE_K == 256 and not GATHER and not KEY_MASK",
+                "):",
+                '    raise ValueError("swap-AB FP8 K/V (o_scale is its descale_v): the batch-invariant D256 tile with its converter warps, no gather or key mask")',
+            )
+        ): "",
+        # FP8 K/V's converter warps join the TMEM base hand-off.
+        "nvvm.barrier_cta_arrive(_BAR_TMEM, TMEM_BAR_THREADS)": "nvvm.barrier_cta_arrive(_BAR_TMEM, 32 * (SOFTMAX_WARPS + 1))",
+        "nvvm.barrier_cta_sync(barrier_id=_BAR_TMEM, thread_count=TMEM_BAR_THREADS)": "nvvm.barrier_cta_sync(barrier_id=_BAR_TMEM, thread_count=32 * (SOFTMAX_WARPS + 1))",
+        "\n    o_scale=None,": "",
+        '\n            **({"o_scale": o_scale} if O_SCALE else {}),': "",
         "\n".join(
             (
                 "    k_pool: Optional[cute.Tensor] = None,",
@@ -2715,7 +2769,7 @@ _SM107_DECODE_SPILL_PROBE = inspect.getsource(kernel_sass) + textwrap.dedent("""
     if nvd is None:
         print("SKIP no nvdisasm candidate decodes the cubin"); sys.exit(0)
     sass = subprocess.run([nvd, "-c", cubins[-1]], capture_output=True, text=True, check=True).stdout.splitlines()
-    sass = kernel_sass(sass)
+    sass = kernel_sass(sass, numbered_renderings=True)
     print("SASS STL", sum(1 for ln in sass if "STL" in ln))
     print("SASS LDL", sum(1 for ln in sass if "LDL" in ln))
     print("SASS LINES", len(sass))
@@ -2740,7 +2794,7 @@ def _nvdisasm_candidates():
     return [c for c in dict.fromkeys(cands) if os.path.isfile(c) and os.access(c, os.X_OK)]
 
 
-@pytest.mark.host_only(80)
+@pytest.mark.host_only(107)
 @pytest.mark.parametrize(
     ("g", "form"),
     [

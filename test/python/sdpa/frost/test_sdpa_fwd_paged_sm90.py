@@ -141,6 +141,23 @@ def test_paged_admission_and_optional_stats():
     paging._check(bufs, 16)
 
 
+@pytest.mark.parametrize("right", [None, 512, 513])
+def test_whole_group_pack_reads_the_declared_right_bound(right):
+    """A declared right bound keeps the divisor pack in the adapter as it does in the planner, also past Q + KV, where the
+    canonical band drops it."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
+    from cudnn.sdpa.fwd.config_sm90 import packs_whole_group
+
+    b, hq, hk, sq, skv, d = 1, 12, 2, 1, 512, 256
+    q = torch.zeros(b, hq, sq, d, device="cuda", dtype=torch.bfloat16)
+    k = torch.zeros(b, hk, skv, d, device="cuda", dtype=torch.bfloat16)
+    v = torch.zeros_like(k)
+    o = torch.empty_like(q)
+    api = SdpaFwdDslSm90(q, k, v, o, pack_gqa=True, is_causal=right is not None, window_size_right=right)
+    api.check_support()
+    assert api.params.pack_whole == packs_whole_group(hq // hk, sq, d, d, bool(right))
+
+
 @pytest.mark.parametrize("dims", [(8, 8), (8, 512), (512, 8)])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
 def test_standalone_page_head_boundaries(dims, dtype):
@@ -250,11 +267,14 @@ def test_paged_partial_pack_groups(h, kh):
         pytest.param(12, 2, (256, 256), 2, 2, "br_swa", id="g6-d256-q2-window"),
         pytest.param(12, 2, (192, 192), 4, 1, "br_swa", id="g6-d192-q4-window"),
         pytest.param(12, 2, (512, 512), 8, 1, "br", id="g6-d512-q8"),
+        pytest.param(10, 2, (128, 128), 1, 3, "none", id="g5-d128-q1-split3"),
+        pytest.param(12, 2, (256, 256), 1, 2, "br_swa", id="g6-d256-q1-window"),
+        pytest.param(24, 2, (64, 64), 1, 1, "none", id="g12-d64-q1"),
     ],
 )
 def test_paged_whole_group_pack(h, kh, dims, sq, split, mask):
-    """An MTP group that does not divide the 64-row tile packs whole at equal head dims, windowed or not; its dead tail rows write no
-    O or Stats."""
+    """A decode / MTP group that does not divide the 64-row tile packs whole at equal head dims, windowed or not; its dead tail rows
+    write no O or Stats."""
     graph, nodes, bufs, ws, _, _ = paging._case(
         torch.bfloat16,
         kh,

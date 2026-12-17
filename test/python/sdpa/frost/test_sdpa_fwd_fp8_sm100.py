@@ -1289,6 +1289,7 @@ def _run_thd(
     d=128,
     d_qk=None,
     d_v=None,
+    sink_max=False,
 ):
     """THD/varlen: packed [T,H,D] Q/K/V/O + per-operand ragged_offset + per-batch
     lengths (or their cu prefix-sum form).
@@ -1468,7 +1469,7 @@ def _run_thd(
             ref_kw["swa_window"] = swa_window
         if sink is not None:
             ref_kw["sinks"] = sink.flatten()
-        ob, lse_b = _ref(qb, kb, vb, dq, dk, dv, in_key, scale=scale, return_stats=True, **ref_kw)
+        ob, lse_b = _ref(qb, kb, vb, dq, dk, dv, in_key, scale=scale, return_stats=True, sink_max=sink_max, **ref_kw)
         o_ref[cu_q[b] : cu_q[b + 1]] = ob.squeeze(0).permute(1, 0, 2)
         if stats:
             lse_ref[cu_q[b] : cu_q[b + 1]] = lse_b.squeeze(0).T
@@ -1567,7 +1568,11 @@ def test_fp8_d192_d128_wide_swa_boundary_thd():
 @pytest.mark.L0
 @torch_fork_set_rng(seed=0)
 def test_fp8_d192_d128_thd_features():
-    """D192 THD composition: cu lengths, zero KV, sink, Stats, and poisoned tail."""
+    """D192 THD composition: cu lengths, zero KV, sink, Stats, and poisoned tail.
+
+    Every sequence's keys fit one KV tile. The SM100 kernel seeds the row max with the sink, so its reference casts
+    P the same way (``sink_max``); the SM107 kernel folds the sink in after the P cast, which is the default
+    reference. The two round P on different grids, up to one E5M2 step per value."""
     scale = 1.0 / math.sqrt(192)
     sink = torch.randn(1, 8, 1, 1, dtype=torch.float32, device="cuda")
     out, o_ref, a_o, a_o_ref, lse, lse_ref = _run_thd(
@@ -1585,6 +1590,7 @@ def test_fp8_d192_d128_thd_features():
         declare_totals=True,
         d_qk=192,
         d_v=128,
+        sink_max=_D128_ARCH == "sm100",
     )
     _check(out, o_ref, torch.float16, "e5m2", a_o, a_o_ref)
     torch.testing.assert_close(lse, lse_ref, atol=5e-2, rtol=3e-2, equal_nan=False)
@@ -1803,6 +1809,72 @@ def test_fp8_sm100_accepts_reciprocal_s_scales(s_scale):
     torch.manual_seed(2024)
     scaled = _run(2, 8, 8, 256, 256, "e4m3", torch.float16, scale=scale, sdpa_kwargs=dict(use_causal_mask=True), s_scale=s_scale)
     assert torch.equal(unit[0], scaled[0]), "reciprocal S scales must not change O"
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "d,H_q,H_kv,S_q,mask",
+    [
+        pytest.param(128, 32, 8, 1, {}, id="d128-sq1"),
+        pytest.param(128, 32, 8, 4, dict(use_causal_mask_bottom_right=True), id="d128-sq4-causal_br"),
+        pytest.param(64, 32, 8, 1, {}, id="d64-sq1"),
+        pytest.param(256, 32, 8, 1, {}, id="d256-sq1"),
+    ],
+)
+@torch_fork_set_rng(seed=0)
+def test_fp8_decode_s_scales_scale_o_on_every_plan(d, H_q, H_kv, S_q, mask):
+    """Every FROST FP8 plan that builds for a decode graph scales O by
+    scale_s * descale_s (the decode bodies; the prefill bodies are pinned above).
+    A plan may decline the graph, but none may drop the product silently."""
+    import cudnn
+
+    B, S_kv, gain = 4, 704, 2.0
+    q, k, v = ((torch.randn(B, S, H, d, device="cuda") * 0.5).to(torch.float8_e4m3fn).transpose(1, 2) for S, H in ((S_q, H_q), (S_kv, H_kv), (S_kv, H_kv)))
+    out = torch.empty(B, S_q, H_q, d, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+    one = torch.ones(1, 1, 1, 1, device="cuda")
+    g = cudnn.pygraph(io_data_type=cudnn.data_type.FP8_E4M3, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    tq, tk, tv = g.tensor_like(q), g.tensor_like(k), g.tensor_like(v)
+    dq, dk, dv, ds, ss, so = (g.tensor_like(one) for _ in range(6))
+    o, _, _, _ = g.sdpa_fp8(
+        q=tq,
+        k=tk,
+        v=tv,
+        descale_q=dq,
+        descale_k=dk,
+        descale_v=dv,
+        descale_s=ds,
+        scale_s=ss,
+        scale_o=so,
+        attn_scale=d**-0.5,
+        generate_stats=False,
+        **mask,
+    )
+    o.set_output(True).set_dim(list(out.shape)).set_stride(list(out.stride())).set_data_type(cudnn.data_type.BFLOAT16)
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    g.check_support()
+    frost = set(fp8_engine_names(_D128_ARCH))
+    served = []
+    for i in range(g.get_execution_plan_count()):
+        name = g.get_plan_name_at_index(i)
+        if name.split("[")[0] not in frost:
+            continue
+        try:
+            g.build_plan_at_index(i)
+        except (cudnn.cudnnGraphNotSupportedError, NotImplementedError):  # a decline; anything else fails the test
+            continue
+        ws = torch.empty(max(g.get_workspace_size(), 1), device="cuda", dtype=torch.uint8)
+        outs = []
+        for s_scale, s_descale in ((1.0, 1.0), (8.0, gain / 8.0)):
+            vp = {tq: q, tk: k, tv: v, o: out, dq: one, dk: one, dv: one, so: one, ss: one * s_scale, ds: one * s_descale}
+            g.execute(vp, ws)
+            torch.cuda.synchronize()
+            outs.append(out.float().clone())
+        # The kernel keeps its own P-cast bias, so a power-of-two product scales O exactly.
+        torch.testing.assert_close(outs[1], outs[0] * gain, rtol=0, atol=0, msg=lambda m: f"{name}: {m}")
+        served.append(name)
+    assert served, "no FROST FP8 plan served the decode graph"
 
 
 @pytest.mark.L0
@@ -2531,10 +2603,38 @@ class TestNativeFp8Decode:
     test_config = staticmethod(_decode.test_native_fp8_decode_config)
     test_d64_public_choice = staticmethod(_decode.test_d64_swap_ab_public_choice)
     test_d64_knob_declines = staticmethod(_decode.test_d64_swap_ab_declines_unsupported)
+    test_d128_sixteen_live_choice = staticmethod(_decode.test_d128_sixteen_live_swap_ab_choice)
 
     test_optional_outputs = staticmethod(_decode.test_native_fp8_decode_optional_outputs)
     test_direct_partial_log_base = staticmethod(_decode.test_native_fp8_decode_direct_partial_log_base)
     test_score_release = staticmethod(_decode.test_native_fp8_decode_score_release)
+
+
+@pytest.mark.L1
+@pytest.mark.skipif(_SM != 100, reason="native FP8 decode lowering is selected on SM100")
+class TestNativeFp8DecodePageChunks:
+    """Paged D128 swap-AB across page sizes: the block-table chunks the TMA warp reads ahead."""
+
+    from sdpa.frost import native_fp8_decode_sm100 as _decode
+
+    test_page_chunks = staticmethod(_decode.test_native_fp8_decode_page_chunks)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("page", [16, 32, 64, 128, 256])
+def test_paged_box_slot_near_int32_limit(page):
+    """The read-ahead block-table slot stays exact in Int32 for tiles past the last one of a cache close to 2**31 keys."""
+    import numpy as np
+    from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_swap_ab.config import CfgD128Fp8Decode, paged_box_slot
+
+    tile_n = CfgD128Fp8Decode.TILE_N
+    rows = min(page, tile_n)
+    last = (2**31 - 1) // tile_n
+    tiles = np.arange(last - 40, last + 40, dtype=np.int32)
+    for box in range(tile_n // rows):
+        got = paged_box_slot(tiles, np.int32(box), tile_n, page)
+        assert got.dtype == np.int32
+        assert got.tolist() == [(int(t) * tile_n + box * rows) // page for t in tiles]
 
 
 @pytest.mark.L0
@@ -2553,6 +2653,8 @@ class TestNativeFp8DecodeDeterminism:
     test_replay_batch = staticmethod(_decode.test_replay_batch)
     test_golden = staticmethod(_decode.test_golden)
     test_warm_refill = staticmethod(_decode.test_warm_refill)
+    test_sixteen_live_swap_ab_replay_batch = staticmethod(_decode.test_sixteen_live_swap_ab_replay_batch)
+    test_wide_d64_swap_ab_replay_batch = staticmethod(_decode.test_wide_d64_swap_ab_replay_batch)
 
 
 @pytest.mark.L0
@@ -2582,6 +2684,26 @@ class TestDenseFp8SwapAB:
     test_replay_batch = staticmethod(_dense.test_replay_batch)
     test_golden = staticmethod(_dense.test_golden)
     test_warm_refill = staticmethod(_dense.test_warm_refill)
+
+
+@pytest.mark.L0
+@requires_pre_rubin_blackwell
+class TestFp8ClusterReduce:
+    """The FP8 swap-AB split tile's in-launch reduction (CLUSTER_K_REDUCE): one cell of each form, batch invariance and replay."""
+
+    from sdpa.frost import sdpa_decode_cluster_reduce_sm100 as _checks
+
+    test_reduction_smoke = staticmethod(_checks.test_fp8_reduction_smoke)
+    test_batch_invariance_and_replay = staticmethod(_checks.test_fp8_batch_invariance_and_replay)
+
+
+@pytest.mark.L1
+@requires_pre_rubin_blackwell
+class TestFp8ClusterReduceSweep:
+    from sdpa.frost import sdpa_decode_cluster_reduce_sm100 as _checks
+
+    test_reduction_matches_reference_and_two_launch_bytes = staticmethod(_checks.test_fp8_reduction_matches_reference_and_two_launch_bytes)
+    test_byte_identity_element_budget = staticmethod(_checks.test_fp8_byte_identity_element_budget)
 
 
 @pytest.mark.L0

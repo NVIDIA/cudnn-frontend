@@ -376,7 +376,7 @@ class MoEGroupedGemmDgluBf16KernelSm90(StreamingInputSignalMixin):
         sched_counter = cute.make_tensor(self._get_sched_counter_ptr(workspace_ptr), cute.make_layout(1))
         sched_counter[0] = cutlass.Int32(0)
 
-    helper_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    helper_kernel.set_name_prefix("cudnn")
 
     # ------------------------------------------------------------------
     # __call__
@@ -1224,7 +1224,7 @@ class MoEGroupedGemmDgluBf16KernelSm90(StreamingInputSignalMixin):
             cute.arch.cluster_wait()
         self.streaming_input_exit(scheduler)
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     # ------------------------------------------------------------------
     # Internal: the scheduler extension (dense weights)

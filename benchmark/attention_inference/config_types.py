@@ -177,6 +177,10 @@ class BenchmarkResult:
     has_sink: bool = False
     q_min_fill: float = 1.0
     cudnn_total_q: Optional[str] = None  # cudnn paged prefill legs: "exact" / "none" (see cudnn_context_total_q)
+    # cuDNN legs: host costs next to the kernel time (see benchmark_single_attention.py) and the stack that ran the row
+    host_build_ms: Optional[float] = None
+    host_exec_us: Optional[float] = None
+    dsl_version: Optional[str] = None
 
 
 def attn_mask(phase: str, context_causal: bool, q_tokens: int, kv_len: int, sliding_window_size: Optional[int]) -> str:
