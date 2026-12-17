@@ -54,6 +54,8 @@ quantize decode step, also under `cudnn.attention_gate.frost`) and
 `cudnn.norm.frost`) is a direct-call step entry of the same kind.
 `NormPairQuantDecode` (the norm pair + quantize decode step, also under
 `cudnn.norm.frost`) is a direct-call step entry of the same kind.
+`GdpBlockFused` (the fused GDP block, also under `cudnn.linear_attention.frost`)
+is a direct-call entry of the same kind that serves prefill and decode.
 `GatedNormQuantPrefill` (the gated RMSNorm + quantize prefill step, also under
 `cudnn.norm.frost`) is a direct-call step entry of the same kind.
 `SwigluFp4Decode` (the FP4 gate / up product with SwiGLU for decode rows, also
@@ -143,6 +145,7 @@ arbitrary user callbacks.
 | `<op>_summary_forward_jax`, `<op>_summary_backward_jax` of KDA, GDN, GDN-2, GDP and Mamba-2 | fprop (state and state-gradient summaries) | BF16; FP32 states and transitions | Unsupported | SM100: Supported with `batch_invariant=True`; SM103: Unverified | Unverified |
 | `GdnDecodeFused` (fused GDN decode step) | fprop (inference step) | BF16 in; FP8 E4M3 and BF16 out; FP32 state | Unsupported | Supported | Supported |
 | `GdnVerifyFused` (fused GDN MTP-verify step) | fprop (inference step) | BF16 in; FP8 E4M3 and BF16 out; FP32 state | Unsupported | Replay only | Replay only |
+| `GdpBlockFused` (fused GDP block: convolution, gates, the `call_invariant` recurrence on `open_chunk` slots, output norm) | fprop (inference: prefill and decode on slots; the stateless call of whole sequences returns the same bytes, and writes a sequence's `saved` rows the same for any packing) | BF16 in / out; FP32 gate parameters and state | Unsupported | Supported; a sequence cut into calls at any tokens, one token per call included, also returns the one call's bytes | Supported; same statement |
 | `cudnn.ops.causal_conv1d_update`, width four | fprop (inference step) | FP16 inputs, output, and state with FP32 accumulation | Supported (GH200, tested configurations) | Unverified | Unverified |
 | `SharedExpertDecode` (shared-expert decode pair) | fprop (inference step) | BF16 in / out; FP32 accumulate | Unsupported | Supported | Supported |
 | `MoeEp.__call__` and `MoeEp.training_forward`, `batch_invariant=True` | fprop | MXFP8 E4M3 or E5M2 operands, BF16 combine and main output | Unsupported | SM100 supported at EP1, SM103 unverified on the current snapshot | Supported at EP1, EP2 and EP4 for the tested configurations |
@@ -177,8 +180,8 @@ arbitrary user callbacks.
 | `CSA.csa_compressor_backward_wrapper` (`deterministic=True`) | bprop | BF16 dKV/dScore; FP32 dAPE | Unverified | Supported | Unverified |
 | `CSA.csa_compressor_backward_wrapper` (default atomic dAPE) | bprop | BF16 dKV/dScore; FP32 dAPE | Not guaranteed | Not guaranteed | Not guaranteed |
 | `DSA.sparse_attention_backward_wrapper(return_cli_target=True)` teacher output | bprop auxiliary | FP32 target; FP16/BF16 inputs | Unverified (tests added) | Unsupported | Unsupported |
-| `DSA.sparse_attention_forward_wrapper` | fprop | FP16, BF16 | Unverified | Supported | Supported |
-| `DSA.sparse_attention_backward_wrapper` | bprop | FP16 | Unverified | Replay only | Supported |
+| `DSA.sparse_attention_forward_wrapper` H64, H96 and H128 | fprop | FP16, BF16 | Unverified | Supported | Supported |
+| `DSA.sparse_attention_backward_wrapper` | bprop | FP16 | Unverified | Replay only | Supported except H96 D576 (Replay only) |
 | `DSA.sparse_attention_backward_wrapper` | bprop | BF16 | Unverified | Replay only | Replay only |
 | `DSA.indexer_forward_wrapper` | fprop | BF16 Q/K; BF16 or FP32 weights | Unverified | Supported | Supported |
 | `DSA.indexer_forward_wrapper` | fprop | MXFP8 E4M3 Q/K; E8M0 scales; BF16 weights | Unsupported | Supported | Supported |
@@ -679,7 +682,9 @@ for replay, batch-invariance, and stress-test results.
   have not been requalified on SM103 or SM107; earlier architecture coverage
   remains recorded separately in the test report.
 - `gated_delta_net` on SM90: `gdn_hopper_cuda` is the default engine, for BF16
-  Q/K/V with K=V=128 and an FP32 gate, beta and state. It accepts
+  Q/K/V with K=V=128 and an FP32 gate, beta and state; a forward with grouped
+  value heads writes the same bytes as the same call with `q` / `k` repeated per
+  value head. It accepts
   `batch_invariant=True`, and its bytes are the same with or without it: the
   forward runs one unsplit chain per (sequence, head), and the backward's
   per-(sequence, head) arithmetic does not depend on the batch. Other SM90 GDN
@@ -728,6 +733,18 @@ for replay, batch-invariance, and stress-test results.
   reference evidence for all five shards, including `Geometry(2, 8, 4096)`.
   Backward is unsupported for these inference-only entries. That validation
   does not extend coverage to other cc 12.x devices or rerun SM100/103/107.
+- Fused GDP block (`GdpBlockFused`): no determinism switch; the entry has one
+  form, and its `batch_invariant` and `call_invariant` constructor keywords
+  accept `True` only. A token's bytes are those of its sequence run alone in
+  one call from position 0, in a packed call, in a chunked prefill and in
+  one-token decode calls, at every run length of the prep kernel. Verified on
+  cc 10.0, cc 10.3 and cc 10.7 (a 208-SM part) at 6 and 24 heads; SM90 and
+  SM120 are declined by type. The stateless call (no slot operands, whole
+  sequences) returns those bytes as well. Its backward takes its gradients
+  through fp32 torch and the default `gated_delta_product`, which carry no
+  batch-invariance or replay statement; a call on slots has no backward.
+  See the [fused GDP block page](linear_attention/gdp_block_fused.md) and the
+  [qualification record](../../test/python/determinism_goldens/README.md#fused-gdp-block-2026-12-14).
 - Shared-expert decode pair (`SharedExpertDecode`): no determinism switch; the
   accumulation order of every output element is a function of the geometry
   alone (`K_SPLIT` pinned per geometry -- never per part: a GPU too small for
@@ -1126,6 +1143,9 @@ for replay, batch-invariance, and stress-test results.
   rows by ranges of the batch's KV extent, which also changes dQ. SM107 plans
   keep the shard and relay layouts: `'records'` runs as `'shards'` and
   `'chain'` is rejected.
+  For H96 and H128 D576 on SM100/SM103, use `deterministic=True` for
+  repeatable gradients. The default backward path uses unordered atomic
+  additions for dKV.
   SM100-family D512 and D576 plans can also write FP32 dKV.
   The output dtype preserves the selected accumulation order.
 - QSA backward (`qsa_backward`, `qsa_indexed_backward`): set
@@ -1664,7 +1684,7 @@ changes. Measured on B200 (cc 10.0) and B300 (cc 10.3). The four golden cases wr
 bytes on both; other cross-runtime bit identity is unverified. Other GPUs are not served.
 
 A pass-by-value `attn_scale` is a launch argument of all three kernels. One plan
-serves every scale in (0, 2^12], and for each value it writes the bytes the plan
+serves every scale in [2^-64, 2^12], and for each value it writes the bytes the plan
 built with that constant writes, amax included
 ([record](../../test/python/determinism_goldens/README.md#sm100sm103-d128-mxfp8-backward-runtime-attn_scale-2026-12-15-pt)).
 

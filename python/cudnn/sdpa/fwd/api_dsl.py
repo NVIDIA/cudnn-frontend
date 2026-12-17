@@ -27,6 +27,7 @@ from cudnn.api_base import APIBase, TensorDesc, TupleDict, ws_align
 from cudnn._device import ensure_current_context as _ensure_current_context
 from cudnn.frost.buffers import cutedsl_arch_requirement_error
 from cudnn.frost.template_loader import load_template
+from cudnn.sdpa.graph_analyzer import positive_scale_refusal
 from cudnn.frost.tile_dsl.constants import (
     DTYPE_BF16,
     DTYPE_E4M3,
@@ -2072,10 +2073,7 @@ class SdpaFwdDsl(APIBase):
         """An execute-time attn_scale this plan serves, in natural units; ValueError otherwise."""
         scale = float(scale)
         if not self.runtime_scale_sign and not scale > 0:
-            raise ValueError(
-                f"runtime attn_scale = {scale}: this plan needs a positive attn_scale (its kernel compiles the scale's sign); "
-                "bind attn_scale as a constant or choose another plan"
-            )
+            raise positive_scale_refusal(scale, "its kernel compiles the scale's sign")
         return scale
 
     def runtime_scale_arg(self, scale: float) -> float:
