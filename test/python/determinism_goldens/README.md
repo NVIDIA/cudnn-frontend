@@ -651,7 +651,7 @@ units of 9 to 16 live rows, and `test_every_advertised_decode_plan_builds[256-e4
 `test_fp8_kv_swap_raw_slots_under_warm_stress` refills the raw slots on the fused plan (296 CTAs, 2 per SM) and on the
 persistent walk (592 CTAs, 4 per SM), 7104 half-slot refills per launch, against the half rows over the widened K/V as an
 independent reference: 0 wrong of 3000 warm and 3000 poisoned launches on each, control 200 of 200.
-`test_fp8_kv_swap_declines_key_mask_and_gathered_pages` checks that a `key_mask` and pages of 2 keys raise. Every plan of
+`test_fp8_kv_swap_declines_key_mask` checks that a `key_mask` raises (pages below 8 keys: next section). Every plan of
 a paged decode stores the half rows' bytes at pages of 16, 64 and 128 keys. compute-sanitizer racecheck and synccheck
 report no hazard or error over every plan of one-token and four-token paged decode graphs with descales and partial pages. The 69
 half swap-AB renderings (FP16 and BF16) compile to develop's cubins on sm_100a and sm_103a. In the SASS of the 24 FP8
@@ -666,6 +666,26 @@ and moving the V release above its widening for its 16, in each of 6 renderings.
 | B200 (SM100, 148 SMs) | same, BF16 widened through FP16 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py -k "fp8_kv_d256 or fp8_kv_swap or sixteen_live_rows or every_advertised_decode_plan_builds"` | 30 passed, 1 skipped |
 
 Not covered: SM103 hardware (sm_103a compile and SASS checks only), and the CUDA 12 DSL itself.
+
+### SM100 / SM103 FP8 K/V at D256: pages below 8 keys and the 32-row swap-AB tile (2026-12-17 PT)
+
+Engine 20573 now takes per-tensor FP8 K/V at D256 over pages of 1, 2 and 4 keys, where three copy warps fill each raw
+half slot with `cp.async` in place of the TMA load, and packs units of 17 to 32 live rows (four-token steps at a group of
+8) into a 32-row tile: two 16-column softmax groups over one key tile, with four raw slots in place of five.
+`test_fp8_kv_d256_small_pages_keep_the_page16_rows` compares decode and multi-token decode at pages 1, 2 and 4, under
+every plan (fused, `KV_CHUNK_SPLIT=1`, the persistent walk) and CUDA Graph replay, with the page-16 rows byte for byte.
+`test_fp8_kv_d256_packed_mtp_fills_the_32_row_tile` (pages 16 and 2) checks that the 32-row tile is offered fused, split
+and walked, and compares every plan's rows with the dense prefill's. `test_fp8_kv_swap_raw_slots_under_warm_stress` adds
+the 32-row tile (`tile32-mtp`) at pages 64 and 2, fused and walked, against the half rows on the 16-row swap-AB plan of the
+same split. In the SASS of the 32-row renderings (page 2 fused and split, page 16 fused), every raw-slot load is read
+before the slot's release.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B200 (SM100, 148 SMs, 1000 W) | cuDNN 9.24.0, CuTe DSL 4.8.0 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py sdpa/frost/test_split_kv_heuristic.py sdpa/frost/test_sdpa_graph_analyzer.py sdpa/frost/test_sdpa_fwd_decode_d256_sm100.py sdpa/frost/test_sdpa_fwd_decode_cluster_reduce.py sdpa/frost/test_sdpa_fwd_pointer_abi.py sdpa/frost/test_sdpa_native_dense_binding.py sdpa/frost/test_sdpa_fwd_mixed_kv_sm100.py` | 2258 passed, 39 skipped, 1 failed at 26dee64: the D256 decode config backstop still refused FP8 K/V at page 4; with it updated, `test_sdpa_fwd_decode_d256_sm100.py` 149 passed, 2 skipped |
+| B300 (SM103, 148 SMs) | same | same | 2183 passed, 114 skipped, the same 1 failed; with the backstop updated, `test_sdpa_fwd_decode_d256_sm100.py` 74 passed, 77 skipped |
+
+Not covered: SM107 (the FP8 D256 swap-AB rows are SM100 / SM103 placements), and the CUDA 12 DSL itself.
 
 ### SM90 batch-invariant forward with FP8 K/V (2026-12-08 PT)
 
