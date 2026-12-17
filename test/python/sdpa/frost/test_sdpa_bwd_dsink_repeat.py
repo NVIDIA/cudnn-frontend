@@ -339,9 +339,14 @@ def test_dsink_on_a_packed_thd_dk_token_is_refused():
         ragged(t, h * d, s)
         p[name] = t
     p["dsink"].set_output(True)
-    g.validate()
-    g.build_operation_graph()
-    g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    try:
+        g.validate()
+        g.build_operation_graph()
+        g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    except cudnn.cudnnGraphNotSupportedError:
+        if _gap("thd", d):
+            pytest.skip(_gap("thd", d))
+        raise
     pass_rows = {spec.name for spec in ENGINE_SPECS if spec.capabilities.dsink_pass}
     plans = []
     for i in range(len(g.plans)):
