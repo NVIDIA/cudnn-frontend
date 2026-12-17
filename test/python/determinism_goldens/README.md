@@ -4,6 +4,29 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### Batch-invariant collectives (2026-12-16)
+
+`cudnn.ops.<collective>_forward(..., batch_invariant=True)` and the `pygraph` collective nodes for all-reduce, reduce-scatter,
+reduce, all-gather, all-to-all, broadcast, gather and scatter (`python/cudnn/communication/batch_invariant/`,
+forward-only; parent revision `0ae4f62ae`). Suites in `communication/batch_invariant/`: `test_bi_collectives.py`
+compares every collective in both forms, three dtypes and three shapes (vector and scalar fold, 3-d input) byte for
+byte with the CPU reference `collective_reference.py`, including in-place graphs, both pinned all-reduce placements,
+empty inputs, a subgroup whose ranks differ from the global ones, and untouched outputs on ranks without one; it also
+runs warm graph executes under `set_sync_debug_mode("error")` with allocator counts and a changed-input CUDA graph
+replay on one NCCL rank. `test_bi_collectives_determinism.py` replays every collective (`assert_replays`, fresh
+outputs, concurrent work) and checks a row's bytes against batches of one row, a prefix, a strided subset, a
+permutation, duplicates, changed neighbours, both pinned placements, reduce-scatter and reduce, plus a size whose fold
+threads take several vectors or elements. The reference fixes every byte (rank-order FP32 sum, one rounding), so no
+golden is kept. Reversing the fold order, starting it from +0, misplacing the two-shot slice, or adding a host
+synchronization to the execute path each turned the matching cases red.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| NVIDIA Graphics Device (SM100, cc 10.0, 148 SMs, CUDA driver API 13.3) | cuDNN 9.20.0, Torch 2.13.0+cu130, NCCL 2.29.7, `nvidia-cutlass-dsl==4.9.0` (`CUDA_VERSION` 13.4), TVM-FFI 0.1.12 | `python -m pytest communication/batch_invariant -m "L0 or L1" -q -rs` | 25 passed, 3 skipped (NCCL with 2 and 4 ranks needs as many GPUs) |
+
+Not covered at runtime here: NCCL across GPUs (one GPU on the host; gloo ranks share it), SM90, SM103 and SM107, and
+the `nvidia-cutlass-dsl==4.8.0` floor wheel.
+
 ### Fused GDP block (2026-12-14)
 
 `linear_attention/frost/test_gdp_block_fused.py` has 81 cases on `GdpBlockFused` (fprop, BF16 rows, FP32 gate parameters

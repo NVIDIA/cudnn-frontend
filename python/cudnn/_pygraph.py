@@ -36,6 +36,7 @@ from cudnn import _pybind_module
 from ._device import device_info, ensure_current_context, execution_context, execution_context_matches, pointer_device
 from ._handle import Handle, ThreadHandlePool, to_backend_handle
 from ._torch_stream import caller_stream as _current_stream
+from .communication.batch_invariant._spec import KINDS as _COLLECTIVES, ROOTED as _ROOTED_COLLECTIVES, output_dims as _collective_output_dims
 from .datatypes import _buffer_dtype_to_cudnn, _dlpack_code_bits, _dlpack_lanes, _torch_to_cudnn_data_type
 from .engines.base import ExecutionContext, VariantPack
 from .engines.engine_ids import is_python_engine
@@ -3958,6 +3959,37 @@ def _has_scale(node):  # rmsnorm/layernorm backward without a scale have no DSca
     return node.inputs.get("scale") is not None
 
 
+def _collective_dims(kind):
+    """Output dims of a collective node: its input's, with the leading extent split or concatenated over the group.
+    When the group cannot be read, ``Node.validate`` raises the reason."""
+
+    def infer(node):
+        x = node.inputs.get("input")
+        if x is None or not x.dim:
+            return None
+        from .communication.batch_invariant._transport import membership
+
+        return _collective_output_dims(kind, x.dim, membership(node.params.get("group"))[1])
+
+    return infer
+
+
+# Collectives over a torch.distributed process group (``group``: a ProcessGroup, absent for the default one; ``root``:
+# a rank of it). Every rank builds the same graph; cudnn.communication.batch_invariant serves them.
+_COLLECTIVE_OPS = {
+    op: dict(
+        node_type=getattr(NodeType, op.upper()),
+        inputs=("input",),
+        attrs=("group", "root") if op in _ROOTED_COLLECTIVES else ("group",),
+        outputs=("output",),
+        infer={"output": _collective_dims(op)},
+        dtype_like={"output": "input"},
+        python_only=True,
+    )
+    for op in _COLLECTIVES
+}
+
+
 _STRUCTURED_OPS = {
     # ---- norms --------------------------------------------------------------
     "rmsnorm": dict(
@@ -4856,6 +4888,7 @@ _STRUCTURED_OPS = {
         outputs=("OUT_0",),
         infer={"OUT_0": _like("dY")},
     ),
+    **_COLLECTIVE_OPS,
 }
 
 # node_type -> (method name, spec), for the generic lowering branch
