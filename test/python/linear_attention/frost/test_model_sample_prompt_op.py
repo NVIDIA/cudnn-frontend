@@ -39,8 +39,11 @@ GPU class, this stack, one sequence and four: every case of these cells there.  
 and what counts the rows of a pass counts both (``_kernel_rows``, read from the run's own table of a pass): the line
 ``blocks of a pass`` holds two rows, the block's beside the operation's, each judged in its band at every call; the
 ids of the pass as the run makes it are held to the other side's on the line ``next token``, one more gated line;
-and the traced pass holds the block's kernels of a call in the order of its row with nothing between them.  The cells
-of the block itself are in ``test_model_sample_qwen_dense``.
+and the traced pass holds the block's kernels of a call in the order of its row with nothing between them.  One pass of
+these cells is not on the block there: the hand-over's pass on the state of a session of verify steps.  The block
+writes the cache of the session that planned it, through that state's page table; a state of verify steps has none
+(the route is not built for a session with draft tokens), so the attention layer of that pass runs on its reference
+chain.  The cells of the block itself are in ``test_model_sample_qwen_dense``.
 
 The cells run where the row serves: the run reads that from the sample's own table -- the GPU class, the stack and the
 head counts the row claims -- and with the CuTe DSL the operation's engine needs.  Elsewhere they skip by the run's own
@@ -543,11 +546,18 @@ recurrent = [i for i, kind in enumerate(kinds) if kind == "linear_attention"]
 
 def routed(plan, name):
     # the pass of ``plan`` on the state of the verify session -- token 0 of its slots --, then the reference's tokens through the
-    # fused decode step and ONE fused verify step, all on what the pass left
+    # fused decode step and ONE fused verify step, all on what the pass left.  That state is laid out for verify steps and has no
+    # page table.  A block of ``plan`` that reads one -- the gated attention block, where a row of it serves the attention layer --
+    # writes the cache of the session that planned it and is not handed this state: its layer runs on the reference chain here,
+    # and the line says so.  The decode steps behind a pass on that block are those of the run above
+    serving = dict(plan)
+    for block in [block for _, block, _, _, part in plan.parts() if getattr(part, "attended_tables", False)]:
+        serving[block] = chains[block]
+        say(f"[hand-over] on the state of the verify session {{block}} of the pass on {{name}} runs on its reference chain: the state has no page table")
     verify.reset(fresh=True)
     state = verify.state
     ids = torch.stack(prompts).to("cuda:0").reshape(-1)
-    first = tuple(t.clone() for t in model.prompt_pass(lambda block, layer, *operands: plan[block](*operands), verify.weights, state, ids, PASS))
+    first = tuple(t.clone() for t in model.prompt_pass(lambda block, layer, *operands: serving[block](*operands), verify.weights, state, ids, PASS))
     for ids in fed:
         verify.prefill([ids[i : i + 1] for i in range(SEQUENCES)])
     verified = verify.verify(window, accept=TOKENS - 1)
@@ -571,8 +581,9 @@ def routed(plan, name):
     return ok
 
 
+chains = session.reference_pass_plan(PASS)
 passed = routed(session.pass_plan(PASS), "the operation") and passed
-routed(session.reference_pass_plan(PASS), "reference chains (for scale)")
+routed(chains, "reference chains (for scale)")
 if passed and own.unobserved:
     say(f"[hand-over] RAN fe-entries stack (kernels not observed: {{own.unobserved}})")
 else:
@@ -587,7 +598,9 @@ def test_the_decode_and_the_verify_step_behind_a_pass_read_the_state_the_operati
     past the first page of the attention cache.  The run: twelve decode steps behind the pass under the run's own
     checks, which judge the row in the pass they feed again and trace that pass on its own.  The hand-over: the same
     pass on a state of six tokens per sequence, three decode steps and one verify step of six tokens behind it,
-    against the reference route fed the same tokens."""
+    against the reference route fed the same tokens.  Where the gated attention block serves the attention layer of
+    the run's pass, that layer of the hand-over's pass is on its reference chain: the state of a session of verify
+    steps has no page table for the block (the run's line says so, and the line is held)."""
     sequences, tokens, run, steps, window = 1, 65, 12, 3, 6
     key = "model sample qwen_dense prompt pass on the operation: decode steps and a verify step behind it, stack fe-entries"
     fields = dict(sequences=sequences, tokens=tokens, run=run, steps=steps, window=window, layers=LAYERS, row_or_skip=_row_or_skip("[hand-over]"))
@@ -612,7 +625,11 @@ def test_the_decode_and_the_verify_step_behind_a_pass_read_the_state_the_operati
     assert "the records show " not in kernels[0], f"the records of the traced pass were not cut into its calls: {kernels[0]}"
     if kernels[0].endswith("    PASS"):
         _the_traced_pass_holds(kernels[0], rows)
-    # the hand-over: the fused decode step and the fused verify step on what the operation wrote
+    # the hand-over: the fused decode step and the fused verify step on what the operation wrote.  Its pass has the attention layer on
+    # the reference chain where the block serves that layer in the run: said once, for the pass on the operation, and nowhere else
+    moved = [line for line in lines if line.startswith("[hand-over] on the state of the verify session ")]
+    said = f"[hand-over] on the state of the verify session {OTHER} of the pass on the operation runs on its reference chain: the state has no page table"
+    assert moved == ([said] if OTHER in rows else []), moved
     handed = [line for line in lines if line.startswith("[hand-over] ") and " behind a pass on the operation: " in line]
     assert len(handed) == 4, handed
     assert handed[0].startswith("[hand-over] the first new token behind a pass on the operation: ") and handed[0].endswith("    PASS"), handed[0]
