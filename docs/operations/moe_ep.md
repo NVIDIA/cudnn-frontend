@@ -926,8 +926,9 @@ new operator preparation; caller-address changes require recapture.
 - NVIDIA Rubin SM107 GPUs (compute capability 10.7): inference and training,
   including `training_wgrad`, backward standalone combine, and backward rank
   deduplication with `"baseline"` and `"rolling"`.
-- Blackwell SM100 supports ordinary training. Set `batch_invariant=True`
-  for inference on SM100 and for both inference and training on SM103.
+- For MXFP8, Blackwell SM100 supports ordinary training. Set
+  `batch_invariant=True` for MXFP8 inference on SM100 and for both MXFP8
+  inference and training on SM103.
   Both targets use the Blackwell training kernels. Backward requires
   epilogue combine and defaults to no rank deduplication. Enabling rank
   deduplication on Blackwell requires the DS3 preset on SM100 with the
@@ -995,7 +996,11 @@ payload and blocked E8M0 scale layouts. The Rubin `training_wgrad` and
 
 When `MoeEpDataPathConfig(compute_format=MoeFormat.NVFP4, fc1_weight_layout=MoeEpFc1WeightLayout.GATE_THEN_UP, ...)`
 is prepared via `prepare_training(device=...)` on an SM100-family GPU (compute
-capability `10.x`, with CuTe DSL compiler ≥ CUDA 13.4 on SM107):
+capability `10.x`, with CuTe DSL compiler ≥ CUDA 13.4 on SM107), the following
+requirements apply.
+
+- Keep `MoeEpConfig.batch_invariant=False` (the default), including on SM103.
+  NVFP4 training rejects `batch_invariant=True` during setup.
 
 - **Forward paths & geometry**:
   - `nvfp4_fused_forward=True` (recommended): uses the fused TRT-derived Blackwell
