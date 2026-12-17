@@ -111,17 +111,22 @@ def _descales(g, vp, descale):
     return kw
 
 
-def _sdpa(g, q, k, v, ql, kl, d, sink=None, window=None, descales=None, causal=True, bi_class=None, **paging):
-    """``bi_class``: the op's batch-invariant class (sdpa's ``batch_invariant``); None leaves it to the note."""
+def _sdpa(g, q, k, v, ql, kl, d, sink=None, window=None, descales=None, causal=True, bi_class=None, right_bound=None, **paging):
+    """``bi_class``: the op's batch-invariant class (sdpa's ``batch_invariant``); None leaves it to the note. ``right_bound``:
+    the band's right bound on a bottom-right anchor, in place of ``causal``; a bound past every key leaves a non-causal row
+    whose left bound ``window`` is anchored at its own position."""
     if bi_class is not None:
         paging["batch_invariant"] = bi_class
+    if right_bound is None:
+        paging["use_causal_mask_bottom_right"] = causal
+    else:
+        paging.update(diagonal_alignment=cudnn.diagonal_alignment.BOTTOM_RIGHT, diagonal_band_right_bound=right_bound)
     return g.sdpa(
         q=q,
         k=k,
         v=v,
         generate_stats=True,
         attn_scale=1.0 / math.sqrt(_dims(d)[0]),
-        use_causal_mask_bottom_right=causal,
         use_padding_mask=True,
         seq_len_q=ql,
         seq_len_kv=kl,
@@ -376,6 +381,7 @@ def _dense(
     capacity=1,
     causal=True,
     bi_class=None,
+    right_bound=None,
 ):
     """Dense padded queries [B, H_q, S_q, D]; dense padded K/V, or paged K/V. ``key_mask(n, r)``: the request's [n, n]
     visibility matrix, bound as the graph's key_mask."""
@@ -413,7 +419,9 @@ def _dense(
         sink_node = g.tensor_like(sink_t)
         vp[sink_node] = sink_t
     descales = dict(descale_k=kv["ks"], descale_v=kv["vs"]) if "ks" in kv else _descales(g, vp, descale)
-    o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, descales=descales, causal=causal, bi_class=bi_class, **paging)
+    o, st = _sdpa(
+        g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, descales=descales, causal=causal, bi_class=bi_class, right_bound=right_bound, **paging
+    )
     out = {"o": torch.empty(b, H_Q, s_q, dv, dtype=dtype, device="cuda"), "stats": torch.empty(b, H_Q, s_q, 1, dtype=torch.float32, device="cuda")}
     o.set_output(True).set_dim(list(out["o"].shape)).set_stride(list(out["o"].stride()))
     st.set_output(True).set_dim(list(out["stats"].shape)).set_stride(list(out["stats"].stride())).set_data_type(cudnn.data_type.FLOAT)
@@ -2397,6 +2405,96 @@ def test_key_mask_with_a_sliding_window(d):
         run = _dense(reqs, segments, d, dtype, sink=sink, window=window, page=page, nan_before_window=page is not None, key_mask=_tree_key_mask)
         for plan in run.plans:
             _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
+
+
+# A right bound past every key: the window's left edge on a bottom-right anchor, with no causal edge.
+_PAST_EVERY_KEY = 1 << 29
+
+
+def _causal_tree_key_mask(n, r):
+    """The tree key set inside the causal edge: a row's set does not depend on how many keys follow it."""
+    p, k = torch.arange(n, device="cuda")[:, None], torch.arange(n, device="cuda")[None, :]
+    return _tree_key_mask(n, r) & (k <= p)
+
+
+def _image_span_key_mask(n, r):
+    """Causal rows plus a bidirectional span (an image): tokens 100 .. 355 see each other, later keys included."""
+    p, k = torch.arange(n, device="cuda")[:, None], torch.arange(n, device="cuda")[None, :]
+    keep = k <= p
+    keep[100:356, 100:356] = True
+    return keep
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="key_mask is served by the SM100 / SM103 class")
+@pytest.mark.parametrize("d", [128, 64, 256])
+@pytest.mark.parametrize("mask", ["causal_tree", "image_span"])
+def test_key_set_with_a_window_under_a_wide_band(d, mask):
+    """An explicit key set ANDed with a sliding window (FlashInfer's custom mask with ``window_left``), spelled as a
+    non-causal band: a bottom-right anchor, the window as the left bound and a right bound past every key. An all-keys mask
+    stores the unmasked band's bits; every row stores, under every plan and phase whose rows see the same key set (pages
+    wholly before the window filled with NaN, requests reversed), the reference rows' bits, which are within the usual
+    tolerance of FP64 over mask AND window, a sink included. A row's set under the image span reaches keys after it, so its
+    phases keep every request's full key range; the causal tree's sets do not depend on the keys after a row, so it also
+    runs chunked prefill and decode at earlier positions. D256 serves key_mask on the swap-AB placement only (decode and
+    verify rows over pages)."""
+    dtype, window = torch.bfloat16, 200
+    key_mask = {"causal_tree": _causal_tree_key_mask, "image_span": _image_span_key_mask}[mask]
+    lengths = _lengths_for(d)
+    if d == 256 and mask == "image_span":
+        # D256 checks decode and verify rows only: request 1 ends inside the span, so its verify row 354 sees key 355
+        lengths = (lengths[0], 356) + tuple(lengths[2:])
+    reqs = _problem(dtype, d, lengths)
+    n0, n1, n2 = lengths[:3]
+    sink = torch.linspace(-0.75, 0.9375, H_Q, device="cuda")
+    band = dict(window=window, right_bound=_PAST_EVERY_KEY)
+    # every segment ends at its request's length, so each row sees its whole request
+    tails = [(0, n0 - 1, n0), (1, n1 - 1, n1), (2, n2 - 1, n2), (3, 0, 1)]
+    verify = [(0, n0 - 5, n0), (1, n1 - 2, n1), (2, n2 - 6, n2)]
+    earlier = [(0, p, p + 1) for p in (0, 199, 511, 512)] + [(1, 300, 301), (2, 37, 38)] if mask == "causal_tree" else []
+    if d == 256:
+        reference = _dense(reqs, tails + verify + earlier, d, dtype, sink=sink, page=64, key_mask=key_mask, **band).launch()
+    else:
+        for label, segments, page in (("prefill", _full(reqs), None), ("paged decode", tails, 16)):
+            unmasked = _dense(reqs, segments, d, dtype, page=page, **band).launch()
+            run = _dense(reqs, segments, d, dtype, page=page, nan_before_window=page is not None, key_mask=_all_keys_mask, **band)
+            for plan in run.plans:
+                _assert_rows_equal(unmasked, run.launch(plan), f"all-keys mask under the wide band, {label}, plan {run.g.get_plan_name_at_index(plan)}")
+        reference = _dense(reqs, _full(reqs), d, dtype, sink=sink, key_mask=key_mask, **band).launch()
+    if mask == "image_span":
+        # a causal upper bound must fail the reference check: some reference row sees a key after itself
+        assert any(key_mask(lengths[r], r)[row, row + 1 :].any().item() for r, row in reference), "no reference row sees a later key"
+    exact = _reference(reqs, d, sink=sink, window=window, key_mask=key_mask, causal=False)
+    assert _worst((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items()) < 2e-2
+    assert _worst((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items()) < 1e-4
+    phases = {
+        "paged decode, NaN before the window": (tails, 16),
+        "paged decode, reversed": (tails[::-1], 64),
+        "paged verify, NaN before the window": (verify, 16),
+    }
+    if d != 256:
+        phases["prefill over paged K/V, NaN before the window"] = (_full(reqs), 16)
+    if mask == "causal_tree":
+        phases["paged decode at earlier positions"] = (earlier, 16)
+        if d != 256:
+            phases["chunked prefill"] = ([(0, 0, 300), (0, 300, 512), (0, 512, 700), (0, 700, n0)], None)
+    for label, (segments, page) in phases.items():
+        run = _dense(reqs, segments, d, dtype, sink=sink, page=page, nan_before_window=page is not None, key_mask=key_mask, **band)
+        for plan in run.plans:
+            _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="key_mask is served by the SM100 / SM103 class")
+def test_band_bound_past_the_mask_arithmetic_is_declined():
+    """A right bound at 2**30 or a left bound past it is refused at admission, naming the parameter."""
+    reqs = _problem(torch.bfloat16, 128)
+    for band, name in (
+        (dict(window=200, right_bound=1 << 30), "diagonal_band_right_bound"),
+        (dict(window=(1 << 30) + 1, right_bound=0), "diagonal_band_left_bound"),
+    ):
+        with pytest.raises(cudnn.cudnnGraphNotSupportedError, match=name):
+            _dense(reqs, _full(reqs), 128, torch.bfloat16, key_mask=_causal_tree_key_mask, **band)
 
 
 @pytest.mark.L0
