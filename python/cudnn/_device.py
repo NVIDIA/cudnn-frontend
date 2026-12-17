@@ -321,6 +321,45 @@ def execution_partition(stream, device: int) -> ExecutionPartition:
     return whole if count >= whole.sm_count else ExecutionPartition(device, ctx, count)
 
 
+def kernel_occupancy(binary: bytes, device: int, block_threads: int, dynamic_shared_bytes: int) -> int:
+    """CTAs of ``block_threads`` threads and ``dynamic_shared_bytes`` of dynamic shared memory that one SM of ``device``
+    holds at once, by the driver's occupancy query, of the kernels in a device image (cubin): the fewest of any of them.
+    The image is loaded as a library in the device's primary context and unloaded after.
+
+    Raises ``RuntimeError`` when the driver cannot load the image or answer."""
+    drv = _driver()
+    if drv is None:
+        raise RuntimeError("cudnn: no CUDA device is visible")
+    with execution_context(None, int(device)):
+        library = _ck(*drv.cuLibraryLoadData(binary, None, None, 0, None, None, 0))
+        try:
+            kernels = _ck(*drv.cuLibraryEnumerateKernels(_ck(*drv.cuLibraryGetKernelCount(library)), library))
+            ctas = []
+            for kernel in kernels:
+                function = _ck(*drv.cuKernelGetFunction(kernel))
+                _ck(*drv.cuFuncSetAttribute(function, drv.CUfunction_attribute.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, dynamic_shared_bytes))
+                ctas.append(int(_ck(*drv.cuOccupancyMaxActiveBlocksPerMultiprocessor(function, block_threads, dynamic_shared_bytes))))
+            return min(ctas)
+        finally:
+            _ck(*drv.cuLibraryUnload(library))
+
+
+def pointer_device(ptr: int) -> int:
+    """The ordinal of the GPU whose device or managed memory ``ptr`` addresses; -1 for host memory, pinned or pageable,
+    and for a null pointer. Asks the CUDA runtime's pointer attributes: older driver bindings report ordinal 0 for every
+    pointer. Raises ``RuntimeError`` when the runtime cannot classify ``ptr``."""
+    if not ptr:
+        return -1
+    from cuda.bindings import runtime as cudart
+
+    err, attrs = cudart.cudaPointerGetAttributes(ptr)
+    if err != cudart.cudaError_t.cudaSuccess:
+        raise RuntimeError(f"cudnn: the CUDA runtime cannot classify pointer {ptr:#x}: {err}")
+    if attrs.type in (cudart.cudaMemoryType.cudaMemoryTypeDevice, cudart.cudaMemoryType.cudaMemoryTypeManaged):
+        return int(attrs.device)
+    return -1
+
+
 @functools.lru_cache(maxsize=None)
 def device_info(ordinal: int) -> DeviceInfo:
     """The :class:`DeviceInfo` for a CUDA ordinal — one per ordinal, so a GPU's

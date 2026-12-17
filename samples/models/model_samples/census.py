@@ -223,12 +223,15 @@ FAMILIES: Tuple[Tuple[str, "re.Pattern"], ...] = (
     ("gdn_decode_fused", re.compile(r"^cudnn_kernel_cutlass_frost_gdn_decode_fused_")),
     ("gdn_verify_fused", re.compile(r"^cudnn_kernel_cutlass_frost_gdn_verify_fused_")),
     ("gate_quant", re.compile(r"^cudnn_kernel_cutlass_frost_attention_gate_quant_")),
+    ("gate_row_quant", re.compile(r"^cudnn_kernel_cutlass_frost_attention_gate_row_quant_")),
     ("add_norm_quant", re.compile(r"^cudnn_kernel_cutlass_frost_add_rms_norm_quant_")),
+    ("norm_pair_quant", re.compile(r"^cudnn_kernel_cutlass_frost_norm_pair_quant_")),
     ("fp8_projection", re.compile(r"^cudnn_kernel_cutlass_frost_fp8_projection_decode_")),
     ("swiglu_fp4", re.compile(r"^cudnn_kernel_cutlass_frost_swiglu_fp4_dec_")),
     ("attention_prepare", re.compile(r"^cudnn_kernel_cutlass_frost_attn_prep_")),
     ("row_quantize_fp4", re.compile(r"^cudnn_kernel_cutlass_frost_row_quantize_fp4_")),
     ("row_quantize_fp8", re.compile(r"^cudnn_kernel_cutlass_frost_row_quantize_fp8_")),
+    ("row_argmax", re.compile(r"^cudnn_kernel_cutlass_frost_row_argmax_")),
     ("cudnn_fe", re.compile(r"^cudnn_kernel_cutlass_frost_")),  # a kernel of cuDNN Frontend that no entry above names: never a family member
     # FlashInfer's multiplies on the stored formats.  The 4-bit multiply launches one of two kernel classes of one module, and
     # the class is in the name, behind what the pattern holds.  The 8-bit multiply is served by the kernel the library
@@ -523,10 +526,22 @@ def recorded_launches(nodes: Sequence[Tuple[str, str]], sites: Sequence[Site], c
     }, sentences
 
 
+#: what the loop of speculative decoding launches behind the last pass of a step, in front of the verify step: the window --
+#: the passes' proposals side by side, then the token the run kept last in front of them --, concatenations of PyTorch's
+#: own on the device.  They are the loop's host path and no block's.  Where the last call of a pass, its token choice, is a
+#: chain, the row declares PyTorch's kernels in that place itself; where it is an exact kernel, its site of the LAST pass
+#: carries this entry beside it (:func:`passes`): the window is listed there, and behind no earlier pass
+WINDOW = Kernel("pytorch", "PyTorch", "host")
+
+
 def passes(plan, drafter, count: int, first=None) -> List[Site]:
     """The block calls of the ``count`` draft passes of a step of speculative decoding, in the order a step makes them: the
     wiring of one pass (:func:`expected` on the drafter's plan) once per pass, with the pass's number, from 0, in the place
     of the layer.  The sites of such a step are these and then the model's.
+
+    Behind the last pass the loop forms the window of the verify step (:data:`WINDOW`).  Its launches stand between the
+    last call of that pass and the model's lookup, which is an exact kernel; where that last call declares exact kernels
+    alone, no row would declare them, so its site carries the loop's host path -- in the last pass alone.
 
     ``first``: the drafter's plan at the rows of a verify step.  Behind such a step the body of pass 0 -- its first
     ``drafter.body_calls()`` calls -- runs at those rows, and behind the prompt at the rows of ``plan``; every other call of
@@ -535,6 +550,8 @@ def passes(plan, drafter, count: int, first=None) -> List[Site]:
     rows it logged (:func:`compare`).  An entry that states no launch at those rows is a wrong table there (``wrong``)."""
     one = expected(plan, drafter)
     sites = [replace(site, layer=index) for index in range(count) for site in one]
+    if sites and all(kernel.relation == "exact" for kernel in sites[-1].kernels):
+        sites[-1] = replace(sites[-1], kernels=(*sites[-1].kernels, WINDOW))
     if first is None or first is plan or not count:
         return sites
     rows = first.sequences * first.tokens
@@ -1045,6 +1062,8 @@ class Traced:
         row names) -- and the kernels a library chose inside the fallback rows (printed, not gated)."""
         lines = []
         calls = Counter((site.block, site.site) for site in self.sites)
+        # a call that may have another row count than the plan's (the first pass of a drafter): what the entry states there
+        wide = {(site.block, site.site): site.at_rows for site in self.sites if site.at_rows}
         for site in {(site.block, site.site): site for site in self.sites}.values():
             for kernel in site.kernels:
                 if kernel.relation != "exact":
@@ -1053,8 +1072,13 @@ class Traced:
                 count = f"{total} launch{'es' if total != 1 else ''} per step ({made} call{'s' if made != 1 else ''} x {kernel.launches} per call)"
                 if site.facts is not None:
                     symbols = ", ".join(site.facts.symbols) or "none compiled"
+                    other = "".join(
+                        f"; in a call of {rows} rows {shape_text(facts.shape)} and the kernel {', '.join(facts.symbols) or 'none compiled'}"
+                        for rows, facts in wide.get((site.block, site.site), ())
+                    )
                     lines.append(
-                        f"{site.row}: {site.entry}{form_text(site.form)}, {count}; the entry states {shape_text(site.facts.shape)} and the kernel {symbols}"
+                        f"{site.row}: {site.entry}{form_text(site.form)}, {count}; the entry states {shape_text(site.facts.shape)} "
+                        f"and the kernel {symbols}{other}"
                     )
                 elif kernel.shape == "entry":
                     lines.append(f"{site.row}: {site.entry}{form_text(site.form)}, {count}; the entry states no launch for this run")

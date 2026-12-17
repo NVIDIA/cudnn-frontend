@@ -462,7 +462,7 @@ def frost_qsa_fprop_sm90(
         _fprop_body(q, k, v, out, out_fp32, lse, ids, counts, lo, hi, first, last, scale, group_size, rz_arg)
 
 
-frost_qsa_fprop_sm90.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qsa_fprop_sm90.set_name_prefix("cudnn")
 
 
 @cute.jit
