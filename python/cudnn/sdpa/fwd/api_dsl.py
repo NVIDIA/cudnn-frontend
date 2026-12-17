@@ -458,6 +458,7 @@ _SM107_MXFP8_KERNEL_FILES = {
     (256, 256): "sm107/d256_mxfp8_single_q/kernel.py",
     (192, 128): "sm107/d192_mxfp8_multi_q/kernel.py",
     (128, 128): "sm107/d128_mxfp8_multi_q/kernel.py",
+    (64, 64): "sm107/d128_mxfp8_multi_q/kernel.py",
 }
 _SM100_FP8_KERNEL_FILES = {
     (128, 128): "sm100/d128_fp8_multi_q/kernel.py",
@@ -982,7 +983,7 @@ def _sm100_kernel_choice(flavor: tuple[int, int], params: Sm100TemplateParams, f
         files = (_SM107_FP8_KERNEL_FILES if pertensor else _SM107_MXFP8_KERNEL_FILES) if fp8 else _SM107_KERNEL_FILES
         filename = files[flavor]
         tag = f"sdpa_fwd_sm107_{kind}_{tag}"
-        if (not fp8 and flavor in _SM107_F16_SMALL_D_SHAPES) or (fp8 and pertensor and flavor == (64, 64)):
+        if (not fp8 and flavor in _SM107_F16_SMALL_D_SHAPES) or (fp8 and flavor == (64, 64)):
             # The small head-dim tiles are the d128 FILE at d_flavor = 32 / 64: bind the record field to the flavor HERE,
             # so a caller that pairs the (32, 32) key with a default record (the SASS probes, a test's bare
             # TemplateParams()) traces the 32-wide geometry and never the d128 one under a d32 tag.
@@ -3871,8 +3872,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             # checks in sync with config_sm100._PAGED_KV_FLAVORS and each engine's paged_d_shapes.
             # On cc 10.7: half pools serve THD queries
             # (native D128 or the remaining shared SM100 bodies), MXFP8 pools serve dense queries on d128 / d256
-            # (the sm107 siblings' own PAGED_KV loader). Native per-tensor FP8 D64/D128/D256/D512 serve
-            # dense Q over pools; the D192/V128 FP8 flavor retains its paging decline.
+            # (the sm107 siblings' own PAGED_KV loader). Native per-tensor FP8 D64/D128/D192/D256/D512 serve
+            # dense Q over pools; D192/V128 pools run the D128-family body at its D192 flavor.
             # Native half D64/D128 also serves dense Q
             # directly, including split/PackGQA; engines.mismatch shares its admission predicate.
             # The d256 DECODE tile (sm107/d256_f16_swap_ab/kernel.py) walks the block table itself and
@@ -3890,8 +3891,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 and not (self._mixed_fp8_kv and self.flavor == (256, 256))
                 and not self._rubin_native_d512_leg()
                 and not self._rubin_native_d64_pack_leg()
-                and not (self._fp8 and self._pertensor and not self.thd and self.flavor in ((64, 64), (128, 128), (256, 256), (512, 512))),
-                "Rubin paged KV serves half THD queries, native half D64/D128/D192/D512, MXFP8 D128/D256, per-tensor FP8 D64/D128/D256/D512 with dense Q, and decode-shaped half D256",
+                and not (self._fp8 and self._pertensor and not self.thd and self.flavor in ((64, 64), (128, 128), (192, 128), (256, 256), (512, 512))),
+                "Rubin paged KV serves half THD queries, native half D64/D128/D192/D512, MXFP8 D128/D256, per-tensor FP8 D64/D128/D192/D256/D512 with dense Q, and decode-shaped half D256",
             )
             self._not_implemented_error_if(
                 self._fp8 and self.thd and not (self._pertensor and self._device_cc in ((10, 0), (10, 3)) and self.flavor in SM100_PAGED_FP8_THD_SHAPES),

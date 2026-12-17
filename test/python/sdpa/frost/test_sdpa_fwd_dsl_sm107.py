@@ -816,7 +816,7 @@ def test_sm107_quantized_strided_stats_is_ported_for_all_flavors(family, monkeyp
     host_module = _fp8_host if family == "fp8" else _mxfp8_host
     load_kw = _DTYPE_FAMILIES[1 if family == "fp8" else 2][1]
     caps = _caps("sdpa_fwd_prefill_sm107_" + family)
-    flavors = [(64, 64)] + _FLAVORS if family == "fp8" else _FLAVORS
+    flavors = [(64, 64)] + _FLAVORS
     assert caps.stats is True and caps.d_shapes == frozenset(flavors)
     captured = []
     sentinel = object()
@@ -961,7 +961,7 @@ def test_rubin_mxfp8_forward_row_exists():
 
     caps = _caps("sdpa_fwd_prefill_sm107_mxfp8")
     assert caps.is_mxfp8 is True
-    assert caps.d_shapes == frozenset({(128, 128), (192, 128), (256, 256), (512, 512)})
+    assert caps.d_shapes == frozenset({(64, 64), (128, 128), (192, 128), (256, 256), (512, 512)})
     assert (512, 512) in _caps("sdpa_fwd_prefill_sm100_mxfp8").d_shapes
     assert (192, 128) in caps.d_shapes
     # (192, 128) takes NO cgas_by_d_shape entry, so it inherits the row default
@@ -1065,7 +1065,7 @@ def test_rubin_mxfp8_row_serves_paged_pools_on_d128_d256():
     assert half is None, half
     fp8 = _caps("sdpa_fwd_prefill_sm107_fp8")
     assert fp8.paged_kv
-    assert fp8.paged_d_shapes == frozenset({(64, 64), (128, 128), (256, 256), (512, 512)})
+    assert fp8.paged_d_shapes == frozenset({(64, 64), (128, 128), (192, 128), (256, 256), (512, 512)})
 
 
 def test_sm107_quantized_rows_serve_d192_on_their_native_kernels():
@@ -5121,6 +5121,7 @@ def test_softmax_lever_config_backstops_follow_the_flavor_tables():
         ("sm107 d192xd128", c.make_cfg_d192, {}),
         ("sm107 d256", c.make_cfg_d256, dict(cta_mma=2)),
         ("sm107 d512", c.make_cfg_d512, dict(cta_mma=2)),
+        ("sm107 d64 mxfp8", c.make_cfg_d64_mxfp8, {}),
         ("sm107 d128 mxfp8", c.make_cfg_d128_mxfp8, {}),
         ("sm107 d192xd128 mxfp8", c.make_cfg_d192_mxfp8, {}),
         ("sm107 d256 mxfp8", c.make_cfg_d256_mxfp8, dict(cta_mma=1)),

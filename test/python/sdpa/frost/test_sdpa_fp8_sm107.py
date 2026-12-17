@@ -2642,7 +2642,7 @@ class TestNativeD512Fp8Paged:
 
 @requires_rubin
 class TestNativeSmallMidFp8Paged:
-    """The D64/D128 multi-Q and D256 single-Q bodies over page pools, through the shared paged FP8 harness."""
+    """The D64/D128/D192xD128 multi-Q and D256 single-Q bodies over page pools, through the shared paged FP8 harness."""
 
     from test_sdpa_fwd_paged_sm100 import (
         test_paged_graph_fp8_matches_reference as _reference,
@@ -2671,18 +2671,118 @@ class TestNativeSmallMidFp8Paged:
     test_replay_and_batch_invariance = staticmethod(_determinism)
 
     @pytest.mark.L0
-    @pytest.mark.parametrize("d", [128, 256])
+    @pytest.mark.parametrize("d", [128, 192, 256])
     def test_half_softmax(self, d):
         import cudnn
         from test_sdpa_fwd_paged_sm100 import _run_graph_fp8
 
-        _run_graph_fp8(3, 8, 2, d, 16, 5, [65, 0, 33], True, s_q=2, causal="bottom_right", softmax_precision=cudnn.data_type.HALF)
+        d_v = 128 if d == 192 else d
+        _run_graph_fp8(3, 8, 2, d, 16, 5, [65, 0, 33], True, s_q=2, causal="bottom_right", softmax_precision=cudnn.data_type.HALF, d_v=d_v)
 
     @pytest.mark.L0
     def test_d96_envelope(self):
         from test_sdpa_fwd_paged_sm100 import _run_graph_fp8
 
         _run_graph_fp8(2, 8, 2, 96, 16, 4, [50, 33], False, s_q=4)
+
+    @staticmethod
+    def _d192_sinks(h, sink):
+        return torch.linspace(-4.0, 4.0, h, device="cuda", dtype=torch.float32).view(1, h, 1, 1) if sink else None
+
+    @pytest.mark.L0
+    @pytest.mark.parametrize("split", [1, 4])
+    @pytest.mark.parametrize("sink", [False, True], ids=["nosink", "sink"])
+    def test_d192_window_decode(self, split, sink):
+        """D192/V128 pools run the D128-family body at its D192 flavor (cga2): GQA 16:4 windowed decode, split and unsplit."""
+        from test_sdpa_fwd_paged_sm100 import _run_graph_fp8
+
+        _run_graph_fp8(
+            3,
+            16,
+            4,
+            192,
+            64,
+            256,
+            [16000, 300, 9000],
+            True,
+            d_v=128,
+            s_q=1,
+            causal="bottom_right",
+            window_left=128,
+            sinks=self._d192_sinks(16, sink),
+            explicit_split=split,
+            out_dt=torch.bfloat16,
+            stats=True,
+        )
+
+    @pytest.mark.L0
+    def test_d192_default_walk(self):
+        """Unpinned: the D192/V128 FP8 owner is ranked first over pools and serves the graph."""
+        from test_sdpa_fwd_paged_sm100 import _run_graph_fp8
+
+        _run_graph_fp8(
+            8,
+            16,
+            4,
+            192,
+            64,
+            64,
+            [4000, 100, 513, 2048, 1, 0, 3000, 64],
+            True,
+            d_v=128,
+            s_q=1,
+            causal="bottom_right",
+            window_left=128,
+            sinks=self._d192_sinks(16, True),
+            pin=False,
+            stats=False,
+        )
+
+    @pytest.mark.L1
+    @pytest.mark.parametrize("page_size", [16, 32, 64, 128, 256])
+    @pytest.mark.parametrize("hnd", [False, True], ids=["NHD", "HND"])
+    def test_d192_pages(self, page_size, hnd):
+        from test_sdpa_fwd_paged_sm100 import _run_graph_fp8
+
+        _run_graph_fp8(5, 8, 2, 192, page_size, -(-1100 // page_size), [300, 77, 0, 1, 1024], hnd, d_v=128, stats=True)
+
+    @pytest.mark.L1
+    @pytest.mark.parametrize("align", ["top_left", "bottom_right"])
+    @pytest.mark.parametrize("out_dt", [torch.float8_e4m3fn, torch.float16], ids=["e4m3", "f16"])
+    @pytest.mark.parametrize("pack", [False, True], ids=["unpacked", "packed"])
+    def test_d192_causal_mtp(self, align, out_dt, pack):
+        from test_sdpa_fwd_paged_sm100 import _run_graph_fp8
+
+        _run_graph_fp8(6, 16, 2, 192, 32, 128, [0, 1, 17, 130, 1000, 4065], True, d_v=128, s_q=4, causal=align, out_dt=out_dt, explicit_pack=pack, stats=True)
+
+    @pytest.mark.L0
+    def test_d192_replay_and_batch_invariance(self):
+        from test_sdpa_fp8_d512_paged_determinism import _check_replay_and_batch_invariance, _runner
+
+        run, _ = _runner(d=192, d_v=128, page=16, split=2, hnd=True, in_key="e4m3", dtype=torch.bfloat16)
+        _check_replay_and_batch_invariance(run)
+
+    @pytest.mark.L0
+    @pytest.mark.gpu_exclusive
+    @pytest.mark.xdist_group("gpu_exclusive")
+    def test_d192_refilled_ring_warm_stress(self):
+        from test_sdpa_fwd_paged_sm100 import _run_graph_fp8
+        from warm_stress import StressCase, assert_warm_stress
+
+        b = 160
+        g, vp, ws, bufs, _ = _run_graph_fp8(b, 8, 2, 192, 64, 32, [2048] * b, True, d_v=128, s_q=4, explicit_pack=True, explicit_split=1, return_case=True)
+        # Sixteen KV tiles traverse the four-slot ring four times within each work item.
+        assert_warm_stress(
+            StressCase(
+                "SM107 D192/V128 FP8 page pools",
+                lambda: g.execute(vp, ws),
+                {"o": bufs["o"].transpose(1, 2), "stats": bufs["lse"], "amax_o": bufs["amax_o"]},
+                thread_blocks=b * 2 * 2,
+                refills_per_launch=4,
+            ),
+            warm=256,
+            poisoned=256,
+        )
 
 
 # D512 backward is included by this explicitly selected SM107 CI file.
