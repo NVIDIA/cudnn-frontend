@@ -42,11 +42,11 @@ def _gap(kind, d):
     return None
 
 
-def _frost_plans(case):
+def _frost_plans(case, **layout):
     """The graph and the FROST plans that build for it; skips a ``_gap`` cell, fails any other cell without one."""
     gap = _gap(case.kind, case.d)
     try:
-        g, p, vp = case.graph()
+        g, p, vp = case.graph(**layout)
     except cudnn.cudnnGraphNotSupportedError:
         if gap:
             pytest.skip(gap)
@@ -117,7 +117,8 @@ class _Case:
     def _ports():
         return (("q", H_Q), ("k", H_KV), ("v", H_KV), ("o", H_Q), ("do", H_Q))
 
-    def graph(self):
+    def graph(self, dq_pitch=None, dsink_head_stride=1):
+        """``dq_pitch``: dQ's padded row length (elements); ``dsink_head_stride``: dSink's head stride (elements)."""
         g = cudnn.pygraph(io_data_type=_io(self.dtype), intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
         vp, offsets, p = {}, {}, {}
         b, s, d = self.b, self.s, self.d
@@ -138,7 +139,7 @@ class _Case:
         p["stats"] = g.tensor(dim=[b, H_Q, s, 1], stride=stride, data_type=cudnn.data_type.FLOAT)
         ragged(p["stats"], H_Q)
         p["sink"] = g.tensor(dim=[1, H_Q, 1, 1], stride=[H_Q, 1, 1, 1], data_type=cudnn.data_type.FLOAT)
-        p["dsink"] = g.tensor(dim=[1, H_Q, 1, 1], stride=[H_Q, 1, 1, 1], data_type=cudnn.data_type.FLOAT)
+        p["dsink"] = g.tensor(dim=[1, H_Q, 1, 1], stride=[H_Q * dsink_head_stride, dsink_head_stride, 1, 1], data_type=cudnn.data_type.FLOAT)
         kw = dict(use_causal_mask=True, sink_token=p["sink"], dSink_token=p["dsink"], use_deterministic_algorithm=True)
         if self.kind == "thd":
             for name in ("seq_len_q", "seq_len_kv"):
@@ -148,7 +149,8 @@ class _Case:
             kw.update(use_padding_mask=True, max_total_seq_len_q=self.rows, max_total_seq_len_kv=self.rows)
         grads = g.sdpa_backward(q=p["q"], k=p["k"], v=p["v"], o=p["o"], dO=p["do"], stats=p["stats"], attn_scale=self.scale, **kw)
         for name, t, h in zip(("dq", "dk", "dv"), grads, (H_Q, H_KV, H_KV)):
-            t.set_output(True).set_data_type(_io(self.dtype)).set_dim([b, h, s, d]).set_stride([s * h * d, d, h * d, 1])
+            pitch = dq_pitch if name == "dq" and dq_pitch else d
+            t.set_output(True).set_data_type(_io(self.dtype)).set_dim([b, h, s, d]).set_stride([s * h * pitch, pitch, h * pitch, 1])
             ragged(t, h * d)
             p[name] = t
         p["dsink"].set_output(True)
@@ -296,3 +298,37 @@ def test_composite_refuses_bad_sink_binding_before_writing(bad):
         torch.cuda.synchronize()
         for n, t in canary.items():
             assert bool((t == 7.0).all()), f"{g.get_plan_name_at_index(i)}: {n} written before the refusal"
+
+
+@pytest.mark.L0
+def test_dsink_in_the_padding_of_dq_is_served():
+    """dSink's heads in the row padding of a padded dQ share dQ's span but no address (Rule S5): the plan serves it, with
+    the dQ and dSink bytes of separate buffers."""
+    if _SM // 10 == 8:
+        pytest.skip("SM80 / SM89 rows require a contiguous dSink")
+    case = _Case("dense", 128, torch.bfloat16)
+    pitch = case.d + 8
+    stride = pitch * case.dtype.itemsize // 4  # one FP32 per padded dQ row: head h lands in row h's padding
+    g, p, vp, plans = _frost_plans(case, dq_pitch=pitch, dsink_head_stride=stride)
+    for i in plans:
+        g.select_plan(i)
+        g.build_plans()
+        ws = torch.empty(max(g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+
+        def run(shared):
+            store = torch.full((case.rows * H_Q * pitch,), float("nan"), dtype=case.dtype, device="cuda")
+            dq = store.as_strided((case.rows, H_Q, case.d), (H_Q * pitch, pitch, 1))
+            base = store.view(torch.float32)[case.d * case.dtype.itemsize // 4 :] if shared else torch.empty(H_Q * stride, device="cuda")
+            dsink = base.as_strided((1, H_Q, 1, 1), (H_Q * stride, stride, 1, 1))
+            pack = dict(vp)
+            pack.update({p[n]: case.t[n] for n, _ in case._ports()})
+            pack.update({p["stats"]: case.stats, p["sink"]: case.sink.view(1, H_Q, 1, 1), p["dq"]: dq, p["dsink"]: dsink})
+            pack.update({p[n]: torch.empty(case.rows, H_KV, case.d, dtype=case.dtype, device="cuda") for n in ("dk", "dv")})
+            g.execute(pack, ws)
+            torch.cuda.synchronize()
+            return dq.contiguous().view(torch.int16), dsink.reshape(H_Q).contiguous().view(torch.int32)
+
+        alone, shared = run(False), run(True)
+        name = g.get_plan_name_at_index(i)
+        assert torch.equal(alone[0], shared[0]), f"{name}: dQ bytes changed with dSink in its padding"
+        assert torch.equal(alone[1], shared[1]), f"{name}: dSink bytes changed in dQ's padding"
