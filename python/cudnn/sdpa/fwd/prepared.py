@@ -1312,8 +1312,6 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
                 has_o_scale=bool(getattr(api, "o_scale", False)),
                 # The plan's programmatic-dependent-launch form reaches the fixup as it reaches the combine.
                 use_pdl=bool(getattr(api, "use_pdl", False)),
-                fixup_ctas=s.b * s.qh * s.s_q_max,
-                max_splits=s.split,
             )
             s.combine_o_scale = True  # the fixup frame ends with o_scale (None unless compiled in)
             fn = positional_entry(owner)
@@ -2208,7 +2206,8 @@ class PreparedDenseLaunch:
         indices = self._indices
         if indices is None:
             indices = self._prepare_indices(pack.index_of)
-        scale = None if self._runtime_scale is None else self._runtime_scale(read_runtime_scale(pack, self._scale_index))
+        natural = None if self._runtime_scale is None else read_runtime_scale(pack, self._scale_index)
+        scale = None if natural is None else self._runtime_scale(natural)
         if self._combine_gate_index is not None:
             # One native crossing for G's facts, bound to the gated combine for this launch (no sync, no allocation).
             self.spec.combine.gate.bind(facts_of_roles(pack, [self._combine_gate_index])[0])
@@ -2231,20 +2230,25 @@ class PreparedDenseLaunch:
             if bound is None:
                 return  # ragged-Q leg: no addressable token / empty producer -> no launch
             frame, combine_args = bound
-            self.spec.fn(*_with_scale(self.spec, frame, scale))
+            self.spec.fn(*_with_scale(self.spec, frame, scale, natural))
             if not self.spec.fused_split:
                 self.spec.combine.fn(*combine_args)
         else:
-            self.spec.fn(*_with_scale(self.spec, bind_dense(self.spec, facts, stream, stream_int), scale))
+            self.spec.fn(*_with_scale(self.spec, bind_dense(self.spec, facts, stream, stream_int), scale, natural))
 
 
-def _with_scale(spec, frame, scale_log2):
-    """The frame with an execute-time scale (the adapter's runtime_scale_arg units) and its 1 / scale for the bias arms."""
-    if scale_log2 is None:
+def _with_scale(spec, frame, scale, natural):
+    """The frame with an execute-time attn_scale: ``scale`` (the adapter's runtime_scale_arg units) in the log2 slot, or
+    ``natural`` where the host keeps natural units (the SM120 bias host), and 1 / attn_scale for the bias arms, as
+    the constant template computes them."""
+    if scale is None:
         return frame
-    frame[spec.index["scale_softmax_log2"]] = scale_log2
+    if "scale_softmax_log2" in spec.index:
+        frame[spec.index["scale_softmax_log2"]] = scale
+    else:
+        frame[spec.index["scale_softmax"]] = natural
     if "inv_scale_softmax" in spec.index:
-        frame[spec.index["inv_scale_softmax"]] = math.log2(math.e) / scale_log2 if scale_log2 != 0.0 else 1.0
+        frame[spec.index["inv_scale_softmax"]] = 1.0 / natural if natural != 0.0 else 1.0
     return frame
 
 

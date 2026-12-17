@@ -416,8 +416,8 @@ def test_a_bare_address_for_an_fp4_tensor_is_lent_the_storage_geometry():
     g = cudnn.pygraph(io_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     a = g.tensor(name="a", dim=[1, 256, 256], stride=[65536, 256, 1], data_type=cudnn.data_type.FP4_E2M1)
     b = g.tensor(name="b", dim=[1, 256, 512], stride=[131072, 1, 256], data_type=cudnn.data_type.FP4_E2M1)
-    _, ta = g._describe(0x1000, a.get_uid())
-    _, tb = g._describe(0x2000, b.get_uid())
+    _, ta, _ = g._describe(0x1000, a.get_uid())
+    _, tb, _ = g._describe(0x2000, b.get_uid())
     assert (tuple(ta.dim), tuple(ta.stride)) == ((1, 256, 128), (32768, 128, 1))
     assert (tuple(tb.dim), tuple(tb.stride)) == ((1, 128, 512), (65536, 1, 128))
 

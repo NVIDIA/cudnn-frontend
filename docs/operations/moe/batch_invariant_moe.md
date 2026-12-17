@@ -1,12 +1,12 @@
 # Batch-invariant routed MoE forward
 
-These experimental `cudnn.ops` entry points accept PyTorch tensors and execute two expert GEMMs, the activation between them, and the weighted sum over the selected experts. For fixed weights, routing and numerical recipe, a token produces the same output bytes when other tokens are added, removed or reordered. Each forward runs on the current CUDA stream for the input device and returns BF16 output of shape `[T, H]`. Run one eager warmup call outside capture before recording a `torch.cuda.graph` so kernel compilation and device occupancy queries complete ahead of stream capture. The three forward entry points cover inference.
+These experimental `cudnn.ops` entry points accept PyTorch tensors and execute two expert GEMMs, the activation between them, and the weighted sum over the selected experts. For fixed weights, routing and numerical recipe, a token produces the same output bytes when other tokens are added, removed or reordered. Each forward runs on the current CUDA stream for the input device and returns BF16 output of shape `[T, H]`. Run one eager warmup call outside capture before recording a `torch.cuda.graph` so kernel compilation and device occupancy queries complete ahead of stream capture. `cudnn.ops.moe_forward(..., batch_invariant=True)` covers inference; the recipe of the prepared weights selects its path, and `batch_invariant=True` is required on both entry points.
 
-| `cudnn.ops` function | Prepared weight recipe | Activation input |
-| --- | --- | --- |
-| `batch_invariant_moe_bf16_forward` | `bf16` | BF16 rows |
-| `batch_invariant_moe_fp8_per_tensor_forward` | `fp8_per_tensor` | E4M3 rows encoded with the calibrated input multiplier |
-| `batch_invariant_moe_fp4_forward` | `nvfp4`, `mxfp4`, `mxfp4_mxfp8` | BF16 rows or quantized codes and block scales for that recipe |
+| Prepared weight recipe | Activation input |
+| --- | --- |
+| `bf16` | BF16 rows |
+| `fp8_per_tensor` | E4M3 rows encoded with the calibrated input multiplier |
+| `nvfp4`, `mxfp4`, `mxfp4_mxfp8` | BF16 rows or quantized codes and block scales for that recipe |
 
 ## Prepare weights once
 
@@ -19,11 +19,11 @@ import torch
 E, H, I = 4, 128, 256
 fc1 = torch.randn(E, 2 * I, H, device="cuda", dtype=torch.bfloat16)
 fc2 = torch.randn(E, H, I, device="cuda", dtype=torch.bfloat16)
-weights = cudnn.ops.prepare_batch_invariant_moe_weights(fc1, fc2, recipe="bf16")
+weights = cudnn.ops.moe_prepare_weights(fc1, fc2, recipe="bf16", batch_invariant=True)
 
 x = torch.randn(17, H, device="cuda", dtype=torch.bfloat16)
 logits = torch.randn(17, E, device="cuda")
-result = cudnn.ops.batch_invariant_moe_bf16_forward(x, weights, routing_logits=logits, top_k=2)
+result = cudnn.ops.moe_forward(x, weights, routing_logits=logits, top_k=2, batch_invariant=True)
 y = result["output"]
 ```
 
@@ -33,7 +33,7 @@ y = result["output"]
 
 ## Routing and expert shards
 
-All three functions accept either FP32/BF16 `routing_logits[T, E]` and `top_k`, or `topk_ids[T, k]` (int32) and `topk_weights[T, k]` (FP32/BF16). For precomputed routing, `packed=True` rounds slot weights to BF16 before the sum, matching FlashInfer's packed routing convention. Both conventions take separate ID and weight tensors. Slots are reduced in their supplied order.
+Every recipe accepts either FP32/BF16 `routing_logits[T, E]` and `top_k`, or `topk_ids[T, k]` (int32) and `topk_weights[T, k]` (FP32/BF16). For precomputed routing, `packed=True` rounds slot weights to BF16 before the sum, matching FlashInfer's packed routing convention. Both conventions take separate ID and weight tensors. Slots are reduced in their supplied order.
 
 The default logits method is `"softmax_renorm"`. Other methods include `"softmax"`, `"sigmoid"`, `"sigmoid_renorm"`, `"topk"` and `"topk_sigmoid"`. A bias/scaled sigmoid method takes `routing_bias[E]` and/or `routing_scale` as required by its name. For example, `"sigmoid_renorm_bias_scaled_g8x4"` selects four of eight groups, uses bias to select experts and scales the renormalized weights. The router accepts up to 1024 experts and up to 16 selected experts per token.
 

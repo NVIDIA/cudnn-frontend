@@ -1198,8 +1198,11 @@ class SdpaFwdDsl(APIBase):
 
         ``swap_ab`` (APPENDED): explicit per-tensor FP8 implementation for
         SM100 D64 paged or SM100/SM103/SM107 D128 dense decode. 0 = existing
-        prefill, 1 = swap-AB decode with eight live query columns per token
-        unit. Dense D128 requires CGA1 and one unit. None preserves the existing
+        prefill, 1 = swap-AB decode. A token unit has eight live query columns,
+        except paged D64 on cc 10.0 with a group dividing eight: one sixteen-column
+        group, all live, for 9-16 packed rows, and two (a 32-column MMA tile) for
+        17-32 rows unless TILE_M is 16 (``contract.d64_columns``). Dense D128
+        requires CGA1 and one unit. None preserves the existing
         selection. Unsupported requests fail at support checking; the graph
         exposes this performance choice as the existing SWAP_AB knob.
 
@@ -2059,6 +2062,25 @@ class SdpaFwdDsl(APIBase):
         o_part = carver.take(rows * self.s_q_max * self.h_q * self.head_dim_v, o_dtype).view(o_shape)
         lse_part = carver.take(lse_shape[0] * self.h_q * self.s_q_max, torch.float32).view(lse_shape)
         return o_part, lse_part
+
+    @property
+    def runtime_scale_sign(self) -> bool:
+        """Whether this plan takes an execute-time attn_scale of any sign; otherwise a positive one (the kernel compiles the sign)."""
+        return False
+
+    def checked_runtime_scale(self, scale: float) -> float:
+        """An execute-time attn_scale this plan serves, in natural units; ValueError otherwise."""
+        scale = float(scale)
+        if not self.runtime_scale_sign and not scale > 0:
+            raise ValueError(
+                f"runtime attn_scale = {scale}: this plan needs a positive attn_scale (its kernel compiles the scale's sign); "
+                "bind attn_scale as a constant or choose another plan"
+            )
+        return scale
+
+    def runtime_scale_arg(self, scale: float) -> float:
+        """The kernel's ``scale_softmax_log2`` for an execute-time attn_scale (the constant plan's formula)."""
+        return self.checked_runtime_scale(scale) * math.log2(math.e)
 
     @abstractmethod
     def execute(
@@ -2925,9 +2947,11 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 not getattr(binder, "supports_mixed_fp8_kv", False),
                 "mixed half-Q/FP8-KV requires the matching native cuDNN Frontend extension",
             )
+            # The batch-invariant class's swap-AB decode placement widens FP8 K/V in its converter warps: one CTA per unit.
+            bi_swap_decode = self.batch_invariant and getattr(getattr(self, "_selected_kernel", None), "decode_q_tile", 0) > 0
             self._not_implemented_error_if(
                 (int(d_qk), int(d_v)) == (256, 256)
-                and (self.cga != 2 or self.gate_desc is not None or (not self.batch_invariant and (self.thd or self.pack_gqa))),
+                and ((self.cga != 2 and not bi_swap_decode) or self.gate_desc is not None or (not self.batch_invariant and (self.thd or self.pack_gqa))),
                 "native mixed D256 requires two CTAs and no gate, and outside the batch-invariant class dense Q without packing",
             )
             self._not_implemented_error_if(
@@ -4907,9 +4931,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         from .kernels.sm100.d256_f16_swap_ab.contract import d128_live_columns
 
         # D64 uses the same 128-element physical envelope: TMA zero-fills
-        # the extra columns, with no staging copy. Up to four eight-column
-        # token units cover short MTP queries without running both 128-row
-        # prefill sub-tiles. D128 keeps its existing one-unit envelope.
+        # the extra columns, with no staging copy. Short MTP queries run
+        # swap-AB token units (d64_columns) instead of both 128-row prefill
+        # sub-tiles. D128 keeps its existing one-unit envelope.
         explicit_fp8_decode = self.swap_ab == 1 and self._fp8_swap_ab_leg()
         fp8_d64_decode = explicit_fp8_decode and self.flavor == (64, 64)
         if explicit_fp8_decode and (not self.paged or self._device_cc == (10, 7)):
@@ -4946,8 +4970,14 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             and self.score_max_desc is None
             and self.score_sum_exp_desc is None
         ):
-            live = 8 if fp8_d64_decode else d128_live_columns(self.s_q_max, decode_pack, self._device_cc) or 8
-            params = Sm100DecodeTemplateParams(**vars(replace(params, decode_q_tile=16, dual_kv_stream=False)), decode_head_dim=128, decode_live_columns=live)
+            q_tile, live = 16, d128_live_columns(self.s_q_max, decode_pack, self._device_cc) or 8
+            if fp8_d64_decode:
+                from .kernels.sm100.d128_fp8_swap_ab.contract import d64_columns
+
+                q_tile, live = d64_columns(decode_rows, decode_pack, self._device_cc, self.tile_m)
+            params = Sm100DecodeTemplateParams(
+                **vars(replace(params, decode_q_tile=q_tile, dual_kv_stream=False)), decode_head_dim=128, decode_live_columns=live
+            )
         return params
 
     def compile(self) -> None:
@@ -5449,13 +5479,6 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         and the plan was compiled for a positive scale (a negate_scores plan keeps the sign it was compiled for)."""
         return bool(getattr(getattr(self, "_k_mod", None), "RUNTIME_SCALE_SIGN", False)) and not self._score_negated
 
-    def runtime_scale_arg(self, scale: float) -> float:
-        """The kernel's ``scale_softmax_log2`` for an execute-time attn_scale: signed (the kernel negates S in BMM1 for a
-        negative scale; at 0 the kernel zero-fills Q and runs at scale 1, so S = 0 exactly)."""
-        if not self.runtime_scale_sign:
-            raise ValueError("cudnn.sdpa: this plan's kernel takes a static attn_scale only")
-        return float(scale) * math.log2(math.e)
-
     def execute(
         self,
         q_tensor: torch.Tensor,
@@ -5587,6 +5610,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         )
         scale_val = self.scale_softmax if scale_softmax is None else float(scale_softmax)
         if self.runtime_scale_sign:
+            # A signed runtime scale: the kernel negates S in BMM1 for a negative scale; at 0 it zero-fills Q and runs at
+            # scale 1, so S = 0 exactly.
             scale_softmax_log2 = self.runtime_scale_arg(scale_val)
         else:
             self._value_error_if(scale_val == 0, _ZERO_SCALE_UNSUPPORTED)
@@ -9218,6 +9243,10 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
             self._value_error_if(any(n > 1 and a != b for n, a, b in zip(shape, tensor.stride(), strides)), f"{name} strides must match its declaration")
 
     # ------------------------------------------------------------------
+    def runtime_scale_arg(self, scale: float) -> float:
+        """The kernel's natural-unit ``scale_softmax`` for an execute-time attn_scale (the constant plan's value)."""
+        return self.checked_runtime_scale(scale)
+
     def execute(
         self,
         q_tensor: torch.Tensor,

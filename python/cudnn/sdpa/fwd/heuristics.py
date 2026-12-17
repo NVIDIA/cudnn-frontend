@@ -2812,13 +2812,10 @@ def _prefer_thd_pack_gqa(caps: Capabilities, facts) -> bool:
     )
 
 
-SM100_MASK_FREE_THD_PACK_MAX_S_Q = 512
-
-
-def _sm100_short_mask_free_thd_pack(caps: Capabilities, facts) -> bool:
-    """Nonpaged mask-free THD d128 bf16 GQA prefill on the SM100 half row whose longest sequence is at most
-    SM100_MASK_FREE_THD_PACK_MAX_S_Q tokens: packing leads. Longer sequences keep unpacked first (no measured gain), and a graph the
-    native split serves keeps its own order."""
+def _sm100_mask_free_thd_pack(caps: Capabilities, facts) -> bool:
+    """Nonpaged mask-free THD d128 bf16 GQA prefill on the SM100 half row: packing leads at every length (unpacked loses on short
+    multi-sequence batches and only matches it on long ones), so a declared envelope gets the same order as exact lengths. A
+    graph the native split serves keeps its own order."""
     return (
         _sm100_f16(caps, facts)
         and facts.dtype == cudnn.data_type.BFLOAT16
@@ -2829,7 +2826,6 @@ def _sm100_short_mask_free_thd_pack(caps: Capabilities, facts) -> bool:
         and facts.window_left is None
         and not facts.has_epilogue_gate
         and not _thd_decode_leg(caps, facts)
-        and facts.s_q <= SM100_MASK_FREE_THD_PACK_MAX_S_Q
         and nonpaged_thd_split_choice(caps, facts)[0] <= 1
     )
 
@@ -2891,7 +2887,7 @@ def _pack_gqa_points(caps: Capabilities, facts, tile_m: int, cga: Optional[int] 
         # Other envelope widths, exact D256 included, keep their order (unmeasured as a default).
         packed_shape = _selected_d_shape(caps, facts, SdpaFwdKnobs(pack_gqa=True, split_kv=split_kv, cga=cga))
         measured = (facts.d_qk, facts.d_v) in ((192, 192), (512, 512)) and _rubin_paged_thd_pack(facts, packed_shape, split_kv, cga)
-        prefer = _prefer_thd_pack_gqa(caps, facts) or measured or _sm100_short_mask_free_thd_pack(caps, facts)
+        prefer = _prefer_thd_pack_gqa(caps, facts) or measured or _sm100_mask_free_thd_pack(caps, facts)
         return (True, False) if prefer else (False, True)
     tile_q = _pack_gqa_tile_q(caps, facts, tile_m, cga)
     if caps.sm_lo == 90 and caps.sm_hi == 90:
@@ -3312,20 +3308,16 @@ def _sm80_paged_decode_split(caps: Capabilities, facts) -> bool:
 
 def _sm100_fp8_paged_d64_swap_split(caps: Capabilities, facts, pack_g: int, cga: Optional[int]) -> bool:
     """A candidate (packing ``pack_g``, CGA ``cga``) that select_sm100_small_fp8_geometry resolves to the swap-AB tile on the
-    paged FP8 D64 decode route, every live row in one eight-column unit: its split model counts its own light CTAs
+    paged FP8 D64 decode route, every live row in one unit (d64_paged_max_rows): its split model counts its own light CTAs
     (_SM100_FP8_D64_PAGED_SWAP_SPLIT). The split is chosen before the body is resolved, so this asks the selector."""
     if not (
-        caps.is_fp8
-        and caps.sm_lo == 100
-        and facts.is_fp8
-        and facts.has_paged_kv
-        and not facts.thd
-        and (facts.d_qk, facts.d_v) == (64, 64)
-        and facts.h_kv > 0
-        and facts.s_q * (facts.h_q // facts.h_kv) <= 8
+        caps.is_fp8 and caps.sm_lo == 100 and facts.is_fp8 and facts.has_paged_kv and not facts.thd and (facts.d_qk, facts.d_v) == (64, 64) and facts.h_kv > 0
     ):
         return False
-    from .kernels.sm100.d128_fp8_swap_ab.contract import Geometry as SwapAB
+    from .kernels.sm100.d128_fp8_swap_ab.contract import Geometry as SwapAB, d64_paged_max_rows
+
+    if facts.s_q * (facts.h_q // facts.h_kv) > d64_paged_max_rows(facts.device_cc, facts.h_q // facts.h_kv):
+        return False
     from .kernels.sm100.small_fp8_contract import in_domain
 
     return in_domain(facts) and isinstance(select_sm100_small_fp8_geometry(facts, SdpaFwdKnobs(pack_gqa=pack_g > 1, cga=cga)), SwapAB)
@@ -4674,7 +4666,7 @@ def select_sm100_small_fp8_geometry(facts, knobs):
     from .config_sm100 import supports_d64_fp8_swap_ab, supports_dense_fp8_swap_ab
     from .kernels.sm100.d128_fp8_multi_q.contract import Geometry as MultiQ
     from .kernels.sm100.d128_fp8_dual_kv.contract import Geometry as DualKV
-    from .kernels.sm100.d128_fp8_swap_ab.contract import Geometry as SwapAB
+    from .kernels.sm100.d128_fp8_swap_ab.contract import d64_paged_max_rows
     from .kernels.sm100.small_fp8_contract import in_domain
     from .kernels.sm100.fp8_flavor_contract import padded_shape
 
@@ -4707,20 +4699,20 @@ def select_sm100_small_fp8_geometry(facts, knobs):
             and supports_dense_fp8_swap_ab(shape, **geometry, tile_n=knobs.tile_n)
         )
         or (
-            # Paged D64 decode with every live row in one eight-column unit: the 128-row multi-Q tile would carry 8 live rows.
-            # Any scheduler request resolves to swap-AB's own (canonical_knobs). Only the domain of
+            # Paged D64 decode with every live row in one swap-AB unit (d64_paged_max_rows): the 128-row multi-Q tile would
+            # carry at most 32 live rows. Any scheduler request resolves to swap-AB's own (canonical_knobs). Only the domain of
             # _sm100_fp8_paged_d64_swap_split, whose split model this route needs: logical D64, and the candidate's rows
             # are the packed S_q x G (an unpacked GQA candidate would be priced as packed).
             (facts.d_qk, facts.d_v) == (64, 64)
             and knobs.swap_ab is None
-            and 0 < rows == facts.s_q * (facts.h_q // facts.h_kv) <= 8
+            and 0 < rows == facts.s_q * (facts.h_q // facts.h_kv) <= d64_paged_max_rows(facts.device_cc, group)
             and supports_d64_fp8_swap_ab(shape, **geometry)
         )
     )
     if decode_semantics and (explicit_decode or automatic_decode):
-        from .kernels.sm100.d128_fp8_swap_ab.contract import live_columns
+        from .kernels.sm100.d128_fp8_swap_ab.contract import geometry
 
-        return SwapAB(d_flavor=shape[0], live_columns=live_columns(facts, knobs))
+        return geometry(facts, knobs)
     if fp8_dual_kv_stream_routed() and shape == (128, 128) and knobs.cga == 1 and not facts.thd and rows <= FP8_DUAL_KV_STREAM_MAX_ROWS:
         return DualKV()
     return MultiQ(d_flavor=shape[0], cga=cga)
