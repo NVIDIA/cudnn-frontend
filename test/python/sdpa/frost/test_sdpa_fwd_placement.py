@@ -1630,14 +1630,14 @@ def test_sm100_thd_mask_free_gqa_places_by_packability_not_length(cc, bounded):
         return _facts(h_q=h_q, h_kv=8, s_q=s, s_kv=s, b=4, thd=True, causal=False, bottom_right=False, device_cc=cc, shape_overrides=bounded)
 
     for s in (512, 4096, 65536):
-        for h_q in (32, 48, 64):
+        for h_q in (24, 32, 40, 48, 56, 64):
             x = f(h_q, s)
             if heuristics.nonpaged_thd_split_choice(heuristics.sm100_legacy_policy_spec().capabilities, x)[0] > 1:
                 continue
             assert placement_table.class_key(_SM100, x)[8] == "gqa"
             assert placement.place(row, x) == placement.LEAD
             assert heuristics._pack_gqa_points(heuristics.sm100_legacy_policy_spec().capabilities, x, 128)[0] is True
-        unpackable = f(40, s)
+        unpackable = f(8 * 129, s)
         assert placement_table.class_key(_SM100, unpackable)[8] == "gqa_unpacked"
         assert placement.place(row, unpackable) == placement.TRAIL
 

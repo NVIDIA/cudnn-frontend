@@ -3346,6 +3346,17 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
 
             # An explicit per-tensor FP8 swap-AB request packs by that body's rule; a request it cannot serve declines at SWAP_AB below.
             _default_divisible = _SWAP_AB_DIVISIBLE if (self.swap_ab == 1 and self._fp8 and self._pertensor) else True
+            from .kernels.sm100.d128_f16_multi_q.contract import NAME as _MULTI_Q, packs_whole_group as _multi_q_packs_whole
+
+            # The SM100 / SM103 half D128 multi-Q body packs a group with no factor in common with its tile whole on nonpaged THD.
+            _multi_q_whole = (
+                not self._fp8
+                and self._device_cc != (10, 7)
+                and self.flavor == (128, 128)
+                and not self.batch_invariant
+                and getattr(getattr(self, "_selected_kernel", None), "implementation", _MULTI_Q) == _MULTI_Q
+                and _multi_q_packs_whole(int(h_qo) // int(h_kv), thd=self.thd, paged=self.paged, split_kv=self.split_kv or 1)
+            )
             self._value_error_if(
                 not pack_gqa_supported(
                     int(h_qo),
@@ -3354,6 +3365,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                     # The SM100 / SM103 half D128 decode tile (dense, cga1) packs the whole group whatever its divisibility.
                     requires_divisible=getattr(getattr(self, "_selected_kernel", None), "pack_gqa_requires_divisible", _default_divisible)
                     and not (self._device_cc != (10, 7) and not self._fp8 and not self.thd and self.flavor == _SM100_DECODE_FLAVOR and _width == 1)
+                    and not _multi_q_whole
                     or self._decode_tile_pack_g_divisor(_width),
                 )
                 and not (self._device_cc == (10, 7) and self._decode_q_tile_for(int(s_qo), int(h_qo), int(h_kv))),
@@ -5851,9 +5863,18 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         dead-tile tax mirrors the C++ backend's THD grid strategy; callers
         declaring S_q far above their live totals pay it. The over-launch
         test pads this to pin the dead-unit contract."""
-        cga_tile_m = int(self._k_mod.CGA_TILE_M)
         s_q_decl = int(self.q_desc.shape[2])
-        return self.batch_size * ((s_q_decl + cga_tile_m - 1) // cga_tile_m) * self.h_q
+        tokens, heads = self._thd_unit_geometry()
+        return self.batch_size * ((s_q_decl + tokens - 1) // tokens) * heads
+
+    def _thd_unit_geometry(self):
+        """(Q tokens, head units) of one THD work unit: ``(CGA_TILE_M, h_q)``, or, for a body that declares
+        ``THD_UNIT_TOKENS`` (a whole group the tile does not divide, dead tail rows), that token cluster per packed head.
+        The unpacked count does not bound such a pack (G 3 at 505 tokens: 32 units against 24)."""
+        tokens = int(getattr(self._k_mod, "THD_UNIT_TOKENS", 0))
+        if tokens > 0:
+            return tokens, self.h_q // int(self._k_mod.HEADS_PER_TILE)
+        return int(self._k_mod.CGA_TILE_M), self.h_q
 
     def _thd_meta_words(self):
         from cudnn.frost.tile_dsl.thd import THD_WORK_META_WORDS
@@ -6012,6 +6033,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             units=units,
             wave_policy=wave_policy,
             wave_geometry=wave_geometry,
+            unit_geometry=None if self._thd_unit_geometry()[0] == int(self._k_mod.CGA_TILE_M) else self._thd_unit_geometry(),
             cga_tile_m=int(self._k_mod.CGA_TILE_M),
             n_q_lens=b + 1 if self.cu_seq_q_lens else b,
             n_kv_lens=b + 1 if self.cu_seq_kv_lens else b,

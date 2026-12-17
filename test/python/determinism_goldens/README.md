@@ -41,6 +41,24 @@ sink) and backend engines 5 and 7.
 Not covered: goldens, general batch invariance of the backward
 (not promised), empty sequences, paged K/V, windows and FP8.
 
+### SM100 D128 multi-Q THD whole-group pack (2026-12-16 PT)
+
+`sdpa/frost/test_sdpa_fwd_thd_whole_pack_sm100_determinism.py` (L0) covers `sdpa_fwd_sm100_d128_multi_q` with
+`PACK_GQA=1` on a group the 128-row tile does not divide (`128 // G` tokens per row-group, dead tail rows). Forward
+only, through `pygraph.sdpa` with a pinned engine and knob record (`SPLIT_KV=1`), nonpaged THD with O and token-major
+FP32 Stats. Cells: BF16 G 5 natural scheduler, FP16 G 3 LPT, BF16 G 7 LPT. Each cell checks an FP64 reference, a
+capacity-tail sentinel, untouched Q bytes and four replays of the full batch, then compares the raw bytes of the target
+sequence across reordered, inserted, removed and duplicated batches (ragged lengths with empty and one-token sequences,
+partial tiles, a changed neighbour) before the golden step. The replays also submit work on a second stream.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B200 (SM100, 148 SMs, 1000 W) | cuDNN 9.29.0, torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m L0 sdpa/frost/test_sdpa_fwd_thd_whole_pack_sm100_determinism.py "sdpa/frost/test_sdpa_fwd_dsl_sm100.py::test_dsl_sm100_thd_pack_gqa_whole_odd_group"` | 4 passed, 3 skipped (golden step: no golden recorded) |
+| SM100 functional part (68 SMs) | cuDNN 9.29.0, CuTe DSL 4.8.0, Python 3.12 | `pytest -m L0 -n 4` over the SM100 THD / multi-Q suites, this one included | 1862 passed, 139 skipped |
+
+Not covered: goldens (the three cells skip at the golden step), SM103, split, paged and FP8 graphs (they do not take
+this pack), and a measurement that the second-stream work overlaps the replays.
+
 ### Fused GDP block (2026-12-14)
 
 `linear_attention/frost/test_gdp_block_fused.py` has 81 cases on `GdpBlockFused` (fprop, BF16 rows, FP32 gate parameters
