@@ -2570,7 +2570,10 @@ compute capability 10.0, in a pass of up to 32 rows on the stack `native`, the t
 What counts is the rows of a pass, `sequences x C`, not its tokens: 32 tokens of one sequence and 8 tokens of four are
 on the in-projection's row, 33 tokens of one sequence and 9 of four on its chain. So a prompt of one sequence of
 8,192 tokens runs its out-projection on the library and its in-projection on the chain, and a short prompt -- or the
-short last part of a long one -- runs both on their rows. An override of the step's in-projection
+short last part of a long one -- runs both on their rows. The table of a pass a run prints, and what its first-token
+line says of the blocks of a pass, are of the full chunk (`Session.pass_table`, `Session.pass_blocks`): for a part of
+up to 32 rows they name the in-projection's chain where the part runs the entry; the lines under `blocks of a pass`
+name the rows that ran. An override of the step's in-projection
 (`--provider projection.fp8.in=torch_ref.linear`) selects no row of a pass. Where the full chunk is on the chain by
 its rows, no plan the load is planned with then reads the 8-bit codes of that weight and the load keeps none: a part
 of 2 to 32 rows runs its in-projection on the row of the full chunk's plan, the chain, and not on the entry
