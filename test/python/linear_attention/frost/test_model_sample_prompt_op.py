@@ -81,6 +81,20 @@ def _row_or_skip(tag):
     return ROW_OR_SKIP.format(block=BLOCK, key=KEY, tag=tag)
 
 
+#: in a program: the blocks the plans of a prompt's passes serve on a kernel row -- a row with a band of its own against the block's chain --
+#: read from those plans by the route's own rule for the parts of the prompt.  The count a ``blocks of a pass`` line must show
+KERNEL_ROWS = """
+def kernel_rows(of, calls):
+    names, position = set(), 0
+    for tokens in calls:
+        for _, size in loop.prompt_chunks(position, tokens, of.pass_chunk, of.pass_model.page):
+            if size > 1:  # a part of one token is a decode step
+                names.update(name for name, row in of.pass_plan(size).rows.items() if row.band != "same")
+        position += tokens
+    return sorted(names)
+"""
+
+
 PASS_PROGRAM = """
 import faulthandler, sys, time
 faulthandler.dump_traceback_later({deadline}, exit=True)
@@ -90,7 +104,7 @@ assert cudnn.__file__ == {cudnn_file!r}, f'the child imported another cudnn: {{c
 import torch
 sys.path.insert(0, {models!r})
 import model_samples
-from model_samples import census, tie_out
+from model_samples import census, loop, tie_out
 from model_samples.qwen_dense import QwenDense
 
 SEQUENCES, CASES, LAYERS, BLOCK = {sequences}, {cases!r}, {layers}, {block!r}
@@ -99,6 +113,7 @@ SEQUENCES, CASES, LAYERS, BLOCK = {sequences}, {cases!r}, {layers}, {block!r}
 def say(text):
     print(text, file=sys.stderr, flush=True)
 
+{kernel_rows}
 
 model = QwenDense.reduced(layers=LAYERS)
 text = model_samples.TextIO.synthetic(model.geometry.vocab)
@@ -131,6 +146,8 @@ for calls in CASES:
     for tokens in calls:  # a prompt in several calls: one list of one prompt per sequence for each
         prompts.append([one[start : start + tokens] for one in drawn])
         start += tokens
+    planned = kernel_rows(session, calls)  # from the plans of the passes, before the prompt is fed
+    say(f"[op] kernel rows of the plans, case {{SEQUENCES}} x {{' + '.join(str(tokens) for tokens in calls)}} tokens: {{len(planned)}} ({{', '.join(planned)}})")
     began = time.perf_counter()
     against = tie_out.prompt_checks(session, plain, prompts, kernels=True)
     say(f"[op] case {{SEQUENCES}} x {{' + '.join(str(tokens) for tokens in calls)}} tokens: {{against.judged}} lines gated by their bytes or integers")
@@ -155,7 +172,7 @@ assert cudnn.__file__ == {cudnn_file!r}, f'the child imported another cudnn: {{c
 import torch
 sys.path.insert(0, {models!r})
 import model_samples
-from model_samples import census, tie_out
+from model_samples import census, loop, tie_out
 from model_samples.qwen_dense import QwenDense
 
 SEQUENCES, SMALLER_ROWS, LAYERS, BLOCK = {sequences}, {smaller_rows}, {layers}, {block!r}
@@ -164,6 +181,7 @@ SEQUENCES, SMALLER_ROWS, LAYERS, BLOCK = {sequences}, {smaller_rows}, {layers}, 
 def say(text):
     print(text, file=sys.stderr, flush=True)
 
+{kernel_rows}
 
 model = QwenDense.reduced(layers=LAYERS)
 text = model_samples.TextIO.synthetic(model.geometry.vocab)
@@ -187,6 +205,9 @@ except NotImplementedError as error:
 say(f"[op] {{model_samples.check_environment().header()}}")
 session.load()
 smaller.load()
+for side in (session, smaller):  # from the plans of the passes of each side, before the prompt is fed
+    planned = kernel_rows(side, [full])
+    say(f"[op] kernel rows of the plans, passes of up to {{side.pass_chunk:,}} tokens per sequence: {{len(planned)}} ({{', '.join(planned)}})")
 began = time.perf_counter()
 sizes = tie_out.pass_size_checks(session, smaller, prompts)
 say(f"[op] sizes {{SEQUENCES}} x {{full}} tokens: {{sizes.judged}} lines gated by their bytes or integers")
@@ -211,7 +232,7 @@ def _passes(sequences, cases, layers=LAYERS, which=""):
     stack ``fe-entries`` and through decode steps of the reference stack, on one load, in a fresh interpreter
     (``PASS_PROGRAM``): the run's lines.  ``which`` names the run in the routing record beside its sequences."""
     key = f"model sample qwen_dense prompt pass on the operation, {sequences} sequence{'s' if sequences > 1 else ''}{which}, stack fe-entries"
-    fields = dict(sequences=sequences, cases=cases, layers=layers, block=BLOCK, longest=LONGEST, row_or_skip=_row_or_skip("[op]"))
+    fields = dict(sequences=sequences, cases=cases, layers=layers, block=BLOCK, longest=LONGEST, row_or_skip=_row_or_skip("[op]"), kernel_rows=KERNEL_ROWS)
     return area._program(PASS_PROGRAM, "[op]", key, "run of prompt passes on the operation", **fields)
 
 
@@ -232,6 +253,16 @@ def _case(out, sequences, calls):
     return lines[start], body, named
 
 
+def _planned_rows(out, of):
+    """The blocks the plans of a prompt's passes serve on a kernel row, as the run read them from those plans before it fed the
+    prompt (its ``[op] kernel rows of the plans, <of>: N (blocks)`` line): the count a ``blocks of a pass`` line is held to."""
+    found = re.search(rf"^\[op\] kernel rows of the plans, {re.escape(of)}: (\d+) \((.*)\)$", out, re.MULTILINE)
+    assert found, f"the run prints the kernel rows of the plans of its passes ({of})"
+    names = found.group(2).split(", ") if found.group(2) else []
+    assert int(found.group(1)) == len(names) == len(set(names)) and BLOCK in names, found.group(0)
+    return names
+
+
 def _a_pass_holds(out, sequences, calls, parts, layers=LAYERS, recurrent=RECURRENT):
     """What a case whose every part is a pass shows: ``parts`` is the text of its parts; -> what the record keeps of it."""
     header, body, named = _case(out, sequences, calls)
@@ -242,12 +273,14 @@ def _a_pass_holds(out, sequences, calls, parts, layers=LAYERS, recurrent=RECURRE
         assert named[name].endswith("    PASS"), named[name]
     assert all("byte-identical    PASS" in named[name] for name in BYTE_LINES), "every other call of the pass computes what a pass of reference chains computes"
     # the operation at every layer and part, against the chain from the chain's own state -- and whatever other kernel rows a pass of
-    # this stack has at these rows (the MLP's and the head's entries), each inside the band of its own row
+    # this stack has at these rows (the MLP's and the head's entries), each inside the band of its own row: as many as the plans of the
+    # case's passes have, no fewer
+    planned = _planned_rows(out, f"case {sequences} x {' + '.join(str(tokens) for tokens in calls)} tokens")
     of_rows = re.match(
         r"  blocks of a pass  (\d+) of (\d+) kernel rows? of the passes inside their bands against the fp64-accumulated reference chain, ",
         named["blocks of a pass"],
     )
-    assert of_rows and int(of_rows.group(1)) == int(of_rows.group(2)) >= 1, named["blocks of a pass"]
+    assert of_rows and int(of_rows.group(1)) == int(of_rows.group(2)) == len(planned), (named["blocks of a pass"], planned)
     assert named["blocks of a pass"].endswith("    PASS"), named["blocks of a pass"]
     judged = [line for line in body if line.split()[:1] == [BLOCK] and "[band: " in line]
     count = len(parts.split(" + ")) if " x " not in parts else int(parts.split(" x ")[0])
@@ -345,7 +378,7 @@ def test_the_longest_prompt_pass_on_the_operation_is_held_to_passes_of_1024_rows
     The cell of one sequence at L0 holds the same pass to the decode steps of its tokens; this one holds it to
     passes of another size, three linear-attention layers deep."""
     key = "model sample qwen_dense prompt pass on the operation, the longest pass against smaller passes, 1 sequence, stack fe-entries"
-    fields = dict(sequences=1, smaller_rows=SMALLER, layers=LAYERS, block=BLOCK, row_or_skip=_row_or_skip("[op]"))
+    fields = dict(sequences=1, smaller_rows=SMALLER, layers=LAYERS, block=BLOCK, row_or_skip=_row_or_skip("[op]"), kernel_rows=KERNEL_ROWS)
     out = area._program(SIZES_PROGRAM, "[op]", key, "run of the longest prompt pass on the operation against smaller passes", **fields)
     lines = out.splitlines()
     found = re.search(r"^\[op\] the longest pass: (\d+) tokens per sequence, ", out, re.MULTILINE)
@@ -368,10 +401,10 @@ def test_the_longest_prompt_pass_on_the_operation_is_held_to_passes_of_1024_rows
         re.match(r"  blocks of a pass  (\d+) of (\d+) kernel rows? of the passes of up to ([\d,]+) tokens per sequence inside their bands ", line)
         for line in of_sides
     ]
-    assert all(sides) and [(int(side.group(1)) == int(side.group(2)) >= 1, side.group(3)) for side in sides] == [
-        (True, f"{full:,}"),
-        (True, f"{SMALLER:,}"),
-    ], of_sides  # the row of the operation and whatever other kernel rows the passes of this stack have: every one inside its band
+    # the row of the operation and whatever other kernel rows the plans of each side's passes have: every one inside its band
+    planned = [len(_planned_rows(out, f"passes of up to {size:,} tokens per sequence")) for size in (full, SMALLER)]
+    counted = [(int(side.group(1)), int(side.group(2)), side.group(3)) for side in sides if side]
+    assert counted == [(planned[0], planned[0], f"{full:,}"), (planned[1], planned[1], f"{SMALLER:,}")], (of_sides, planned)
     assert all(line.endswith("    PASS") for line in of_sides), of_sides
     judged = [line for line in body if line.split()[:1] == [BLOCK] and "[band: " in line]
     assert len(judged) == 2 and all(line.endswith("[band: gdn_prompt_op]  PASS") for line in judged), judged

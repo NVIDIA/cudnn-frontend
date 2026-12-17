@@ -130,6 +130,8 @@ for tokens in CASES:
     plan = session.pass_plan(tokens)
     rows = "; ".join(f"{{block}} = {{plan.rows[block].key}} [{{plan.rows[block].serves}}] at {{plan.tokens_of(block)}}" for block in BLOCKS)
     say(f"[mlp] rows {{SEQUENCES}} x {{tokens}}: {{rows}}")
+    planned = sorted(name for name, row in plan.rows.items() if row.band != "same")  # a row with a band of its own against the block's chain
+    say(f"[mlp] kernel rows of the plan, {{SEQUENCES}} x {{tokens}}: {{len(planned)}} ({{', '.join(planned)}})")
     began = time.perf_counter()
     against = tie_out.prompt_checks(session, plain, [[one[:tokens] for one in drawn]], kernels=True)
     say(f"[mlp] case {{SEQUENCES}} x {{tokens}} tokens: {{against.judged}} lines gated by their bytes or integers")
@@ -163,6 +165,9 @@ except NotImplementedError as error:
 say(f"[mlp] {{model_samples.check_environment().header()}}")
 rows = "; ".join(f"{{block}} = {{of_pass.rows[block].key}} [{{of_pass.rows[block].serves}}] at {{of_pass.tokens_of(block)}}" for block in BLOCKS)
 say(f"[mlp] rows {{SEQUENCES}} x {{full}}: {{rows}}")
+for side in (session, smaller):  # the full chunk of each side: one pass of the longest, eight of the smaller
+    planned = sorted(name for name, row in side.pass_plan(side.pass_chunk).rows.items() if row.band != "same")
+    say(f"[mlp] kernel rows of the plan, passes of up to {{side.pass_chunk:,}} tokens per sequence: {{len(planned)}} ({{', '.join(planned)}})")
 session.load()
 smaller.load()
 began = time.perf_counter()
@@ -257,6 +262,16 @@ def _rows(out, sequences, tokens):
     return {block: (key, serves, int(at)) for block, key, serves, at in found}
 
 
+def _planned_rows(out, of):
+    """The blocks the plan of a pass serves on a kernel row, as the run read them from that plan before it fed the prompt (its
+    ``[mlp] kernel rows of the plan, <of>: N (blocks)`` line): the count a ``blocks of a pass`` line is held to."""
+    found = re.search(rf"^\[mlp\] kernel rows of the plan, {re.escape(of)}: (\d+) \((.*)\)$", out, re.MULTILINE)
+    assert found, f"the run prints the kernel rows of the plan of its pass ({of})"
+    names = found.group(2).split(", ") if found.group(2) else []
+    assert int(found.group(1)) == len(names) == len(set(names)), found.group(0)
+    return names
+
+
 def _the_rows_hold(out, sequences, tokens, body, calls=1):
     """The rows of a pass of ``sequences`` x ``tokens`` are the table's, and each kernel row among them has its line under
     ``blocks of a pass``: its calls (``calls`` passes), its band, the cosine beside it -- of the rows of a bf16 output, or
@@ -291,8 +306,13 @@ def _a_pass_holds(out, sequences, tokens):
     for name in ("parts", "position", *BYTE_LINES):
         assert named[name].endswith("    PASS"), named[name]
     assert all("byte-identical    PASS" in named[name] for name in BYTE_LINES), "the held pass goes on with the chains' bytes behind every kernel row"
+    # as many kernel rows inside their bands as the plan of the pass has: these blocks' where the table of a pass names them, and the
+    # rows of the other blocks of a pass (the recurrence's)
+    planned, expected = _planned_rows(out, f"{sequences} x {tokens}"), _expected(sequences, tokens)
+    assert {block for block in BLOCKS if block in planned} == {block for block in BLOCKS if expected[block] == KERNEL[block]}, (planned, expected)
     of_rows = re.match(r"  blocks of a pass  (\d+) of (\d+) kernel rows? of the passes inside their bands ", named["blocks of a pass"])
-    assert of_rows and int(of_rows.group(1)) == int(of_rows.group(2)) and named["blocks of a pass"].endswith("    PASS"), named["blocks of a pass"]
+    assert of_rows and int(of_rows.group(1)) == int(of_rows.group(2)) == len(planned), (named["blocks of a pass"], planned)
+    assert named["blocks of a pass"].endswith("    PASS"), named["blocks of a pass"]
     kept = _the_rows_hold(out, sequences, tokens, body)
     assert named["hand-over"].endswith("    PASS"), named["hand-over"]
     kernels = [line for line in body if line.startswith("  kernels, a pass   ")]
@@ -379,6 +399,11 @@ def test_the_longest_prompt_pass_on_the_mlp_and_head_rows_is_held_to_passes_of_1
         assert named[name].endswith("    PASS"), named[name]
     of_sides = [line for line in body if line.startswith("  blocks of a pass  ")]
     assert len(of_sides) == 2 and all(line.endswith("    PASS") for line in of_sides), of_sides
+    sides = [re.match(r"  blocks of a pass  (\d+) of (\d+) kernel rows? of the passes of up to ([\d,]+) tokens per sequence ", line) for line in of_sides]
+    # as many kernel rows inside their bands as the plan of each side's passes has
+    planned = [len(_planned_rows(out, f"passes of up to {size:,} tokens per sequence")) for size in (full, SMALLER)]
+    counted = [(int(side.group(1)), int(side.group(2)), side.group(3)) for side in sides if side]
+    assert counted == [(planned[0], planned[0], f"{full:,}"), (planned[1], planned[1], f"{SMALLER:,}")], (of_sides, planned)
     assert {block: key for block, (key, _, _) in _rows(out, 1, full).items()} == _expected(1, full)
     down = [line for line in body if line.split()[:1] == ["mlp.down"] and "[band: " in line]
     assert [int(line.split()[1]) for line in down] == [LAYERS, LAYERS * count] and all(line.endswith("[band: bf16_rounding]  PASS") for line in down), down
