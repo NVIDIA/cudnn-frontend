@@ -4159,7 +4159,7 @@ def _sm100_d256_specs():
         d_shapes=bi_shapes,
         paged_d_shapes=bi_shapes,
         split_d_shapes=bi_shapes,
-        tile_ms=frozenset({16}),
+        tile_ms=frozenset({16, 32}),  # 32: FP8 K/V at D256 past 16 live rows (the placement picks the width)
         cluster_reduces=frozenset({False}),
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,

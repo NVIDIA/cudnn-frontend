@@ -109,6 +109,8 @@ _BI_GATHER_WARPS = 8
 # FP8 K/V: converter warps and half-tile raw slots; the ring then keeps two V stages, so the raw slots fit the shared memory.
 _BI_FP8_CONVERT_WARPS = 4
 _BI_FP8_RAW_STAGES = 5
+# The 32-column tile (MTP units of 17 to 32 live rows) doubles Q and P^T, so its raw slots drop to four to fit.
+_BI_FP8_RAW_STAGES_N32 = 4
 _BI_FP8_STAGES = 2
 _BI_FP8_COPY_WARPS = 3
 
@@ -162,7 +164,7 @@ def _validate_cfg_d256_decode(cfg: CfgD256Decode, q_tiles: Tuple[int, ...] = _D2
                 getattr(cfg, "BI", 0)
                 and getattr(cfg, "DTYPE_KV", -1) in (DTYPE_E4M3, DTYPE_E5M2)
                 and cfg.CONVERT_WARPS == _BI_FP8_CONVERT_WARPS
-                and cfg.RAW_STAGES == _BI_FP8_RAW_STAGES
+                and cfg.RAW_STAGES == (_BI_FP8_RAW_STAGES if cfg.N_Q == 16 else _BI_FP8_RAW_STAGES_N32)
                 and cfg.STAGES_KV == _BI_FP8_STAGES
                 and cfg.TILE_K == 256
                 and getattr(cfg, "GATHER_WARPS", 0) == 0
@@ -189,8 +191,10 @@ def _bi_fields(params: TemplateParams, head_dim: int) -> dict:
     from cudnn.sdpa.fwd.config_common import rescale_threshold
     from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q.batch_invariant import chunk_tiles
 
-    if head_dim not in (128, 256) or params.decode_q_tile != 16 or not params.paged_kv or getattr(params, "decode_live_columns", 0) not in (8, 16):
-        raise ValueError("swap-AB batch-invariant: the D128 envelope or D256, 16-row tile, 8 or 16 live columns over paged K/V")
+    if head_dim not in (128, 256) or not params.paged_kv or getattr(params, "decode_live_columns", 0) not in (8, 16):
+        raise ValueError("swap-AB batch-invariant: the D128 envelope or D256, 8 or 16 live columns per column group over paged K/V")
+    if params.decode_q_tile != 16 and not (params.decode_q_tile == 32 and head_dim == 256 and fp8 and getattr(params, "decode_live_columns", 0) == 16):
+        raise ValueError("swap-AB batch-invariant: the 16-row tile, or the 32-row tile for FP8 K/V at D256")
     # FP8 K/V's small pages are copied by the TMA warp into the raw slots (kernel RAW_GATHER), not by gather warps.
     gather = _BI_GATHER_WARPS if int(params.page_size) in BI_GATHER_PAGES and not fp8 else 0
     # The persistent walk (KV_CHUNK_SPLIT=2): a split launch, one token unit (decode / MTP), no window, no gather body, no
@@ -207,7 +211,7 @@ def _bi_fields(params: TemplateParams, head_dim: int) -> dict:
             DTYPE_KV=int(params.dtype_kv),
             O_SCALE=int(params.o_scale),
             CONVERT_WARPS=_BI_FP8_CONVERT_WARPS,
-            RAW_STAGES=_BI_FP8_RAW_STAGES,
+            RAW_STAGES=_BI_FP8_RAW_STAGES if params.decode_q_tile == 16 else _BI_FP8_RAW_STAGES_N32,
             STAGES_KV=_BI_FP8_STAGES,
             COPY_WARPS=_BI_FP8_COPY_WARPS if int(params.page_size) in BI_GATHER_PAGES else 0,
         )

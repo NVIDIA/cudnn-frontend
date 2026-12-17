@@ -22,6 +22,9 @@ from ..d256_f16_contract import SWAP_AB, D256Geometry
 NAME = "sdpa_fwd_sm100_bi_swap"
 QUERY_TILE = 16
 LIVE_COLUMNS = 16
+# FP8 K/V at D256 also runs a 32-row tile (two 16-column softmax groups), so a packed MTP unit of 17 to 32 live rows
+# (4 tokens x a group of 8) reads each K/V tile once.
+WIDE_QUERY_TILE = 32
 
 
 def split_domain(facts) -> bool:
@@ -62,6 +65,15 @@ def _live_rows(facts, knobs) -> int:
     return facts.s_q * group
 
 
+def _fp8_d256(facts) -> bool:
+    return facts.d_qk == 256 and facts.kv_dtype in (data_type.FP8_E4M3, data_type.FP8_E5M2)
+
+
+def query_tile(facts, knobs) -> int:
+    """The tile width a unit's live rows need: 16, or 32 for FP8 K/V at D256 past 16 rows."""
+    return WIDE_QUERY_TILE if _fp8_d256(facts) and _live_rows(facts, knobs) > LIVE_COLUMNS else QUERY_TILE
+
+
 def _packs(facts) -> bool:
     """The adapter's PackGQA rule for this placement (``api_dsl`` check_support, 128-row ``tile_m``): the D128 envelope
     packs the whole group, except on a windowed launch below one wave, where it compiles the divisor form
@@ -97,13 +109,13 @@ def placement_mismatch(facts, knobs):
         return "the batch-invariant class requires a positive attn_scale"
     if facts.h_kv <= 0 or facts.h_q % facts.h_kv:
         return "the batch-invariant swap-AB placement needs an integral Q/KV head ratio"
-    if not 0 < _live_rows(facts, knobs) <= LIVE_COLUMNS:
-        return "the batch-invariant swap-AB placement serves at most 16 live query rows per unit"
+    if not 0 < _live_rows(facts, knobs) <= (WIDE_QUERY_TILE if _fp8_d256(facts) else LIVE_COLUMNS):
+        return "the batch-invariant swap-AB placement serves at most 16 live query rows per unit (32 with FP8 K/V at D256)"
     if knobs is not None and knobs.pack_gqa and not _packs(facts):
         return "PackGQA on the batch-invariant swap-AB placement needs a group the adapter packs at this head dim"
     if knobs is not None:
-        if knobs.tile_m not in (None, QUERY_TILE) or knobs.tile_n not in (None, 128):
-            return "the batch-invariant swap-AB placement is the 16-row tile over 128-key tiles"
+        if knobs.tile_m not in (None, query_tile(facts, knobs)) or knobs.tile_n not in (None, 128):
+            return "the batch-invariant swap-AB placement is the 16-row tile (32-row for FP8 K/V at D256 past 16 rows) over 128-key tiles"
         if knobs.cga not in (None, 1) or knobs.sched_policy not in (None, 0) or knobs.cluster_reduce:
             return "the batch-invariant swap-AB placement runs one-CTA units on the direct grid"
         if knobs.kv_chunk_split:
@@ -173,7 +185,7 @@ def lower(spec, facts, knobs, *, lower_impl, knob_type, geometry_type=None):
     persist_ctas = PERSIST_CTAS_PER_SM * facts.device_sm_count if knobs.kv_chunk_split == 2 else 0
     geometry = (geometry_type or Geometry)(
         SWAP_AB,
-        QUERY_TILE,
+        query_tile(facts, knobs),
         head_dim=head_dim,
         live_columns=live_columns,
         early_q=True,

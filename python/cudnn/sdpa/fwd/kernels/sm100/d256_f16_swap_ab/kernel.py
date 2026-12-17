@@ -292,8 +292,8 @@ LN2 = 0.6931471805599453
 # absolute chunks of BI_CT tiles folded from the init state and merged in order into registers (COLS columns per d lane).
 BI = bool(getattr(CFG, "BI", 0))
 BI_CT = int(getattr(CFG, "BI_CHUNK_TILES", 0))
-if BI and (N_Q != 16 or TILE_O not in (128, 256)):
-    raise ValueError("swap-AB batch-invariant: the 16-row tile at the D128 envelope or D256")
+if BI and (TILE_O not in (128, 256) or not (N_Q == 16 or (N_Q == 32 and TILE_O == 256 and int(getattr(CFG, "DTYPE_KV", -1)) in (0, 1)))):
+    raise ValueError("swap-AB batch-invariant: the 16-row tile at the D128 envelope or D256, or the 32-row tile for FP8 K/V at D256")
 # Absolute chunks one split CTA walks (grid z = ceil(SPLIT_KV / BI_CPC)); each chunk still stores its own partial.
 BI_CPC = int(getattr(CFG, "BI_CPC", 1))
 # Persistent split: a fixed grid walks the launch's live (unit, chunk) items in order, each CTA a contiguous share of them,
@@ -341,7 +341,7 @@ if MIXED_FP8_KV:
 # The TMEM base hand-off: the softmax warps, the MMA warp and (FP8 K/V) the converter warps, which store K into TMEM.
 TMEM_BAR_THREADS = 32 * (SOFTMAX_WARPS + 1) + (32 * CONVERT_WARPS if MIXED_FP8_KV else 0)
 if (MIXED_FP8_KV or O_SCALE) and not (
-    BI and MIXED_FP8_KV and CONVERT_WARPS == 4 and RAW_STAGES == 5 and STAGES == 2 and TILE_K == 256 and not GATHER and not KEY_MASK
+    BI and MIXED_FP8_KV and CONVERT_WARPS == 4 and RAW_STAGES == (5 if N_Q == 16 else 4) and STAGES == 2 and TILE_K == 256 and not GATHER and not KEY_MASK
 ):
     raise ValueError("swap-AB FP8 K/V (o_scale is its descale_v): the batch-invariant D256 tile with its converter warps, no gather or key mask")
 
