@@ -54,7 +54,7 @@ from model_samples import census, tie_out
 from model_samples.providers import fe
 from model_samples.qwen_dense import QwenDense
 
-SEQUENCES, CASES, LAYERS, BLOCK, KEY = {sequences}, {cases!r}, {layers}, {block!r}, {key!r}
+SEQUENCES, CASES, LAYERS, BLOCK, KEY = {sequences}, {cases!r}, {layers}, {block!r}, {row!r}
 BYTE_LINES = {byte_lines!r}
 
 
@@ -164,7 +164,7 @@ raise SystemExit(0 if passed else 1)
 
 def _run(program, sequences, cases, which):
     key = f"model sample qwen_dense prompt pass with the conv and the gated norm on entries, {sequences} sequence{'s' if sequences > 1 else ''}, {which}"
-    fields = dict(sequences=sequences, cases=cases, layers=LAYERS, block=BLOCK, key=KEY, byte_lines=BYTE_LINES)
+    fields = dict(sequences=sequences, cases=cases, layers=LAYERS, block=BLOCK, row=KEY, byte_lines=BYTE_LINES)  # "row": "key" is the helper's own name
     return area._program(program, "[layer]", key, "run of prompt passes with the conv and the gated norm on entries", **fields)
 
 
