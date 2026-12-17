@@ -313,10 +313,13 @@ def _record_steps(real: bool, perf: bool, prompt_tokens: int = 0, page=None, rou
 
 def _decode(session, text, rule, prompts, tie_out, check, checked_steps, sink=None, pass_tokens=None):
     """One prompt set: prefill, the decode loop (the one host read of a step is here), the traced pass, the report and the
-    checks.  Returns ``(passed, provider blocks judged, tokens per sequence)``.  Whether the kernels are checked is the
-    session's decision (``session.check_kernels``: the flag, or a stack that always checks its kernels) and is read
-    there, in one place: the traced pass then keeps its launch records and the checks include the kernel check; its
-    outcome stays on the session (``session.traced``).
+    checks.  Returns ``(passed, provider blocks judged, tokens per sequence, why the kernels were not observed)``.
+    Whether the kernels are checked is the session's decision (``session.check_kernels``: the flag, or a stack that
+    always checks its kernels) and is read there, in one place: the traced pass then keeps its launch records and the
+    checks include the kernel check; the outcome of the traced steps stays on the session (``session.traced``).  The
+    last value is the reason the checks give (``Checks.unobserved``; empty where the kernels were observed or not
+    checked): that of the traced steps, or -- where a kernel row serves a block of the prompt's passes -- that of
+    the one pass the checks trace on its own, whose trace no session keeps.
 
     The text of sequence 0 of a checkpoint goes to ``sink`` (``serving_options.TextSink``; default: standard output, as
     it is generated): piece by piece inside the loop, between the host read of a step and the next launch, or once after
@@ -385,7 +388,7 @@ def _decode(session, text, rule, prompts, tie_out, check, checked_steps, sink=No
         _say(f"text out              sequence 0, {len(produced[0])} tokens, {ended}: {sink.reported(pieces[0] + rest)}", flush=True)
         if not streamed:
             sink.write(pieces[0] + rest + "\n")
-    passed, judged = True, 0
+    passed, judged, unobserved = True, 0, ""
     if check:
         steps = "every step" if checked_steps is None else f"the first {checked_steps} steps"
         steps += " behind the prompt" if routed else ""
@@ -398,14 +401,14 @@ def _decode(session, text, rule, prompts, tie_out, check, checked_steps, sink=No
         reach = _reach(fed, session.cache_page(), routed) if session.replays and checked_steps is not None else None
         checks = tie_out.run_checks(session, prompt_tokens=fed, max_steps=checked_steps, second_reference=checked_steps is not None, reach=reach)
         _say(checks.text())
-        passed, judged = checks.ok, checks.judged
+        passed, judged, unobserved = checks.ok, checks.judged, checks.unobserved
     if routed:  # what the checks above cannot see: they feed both of their sides by the route.  On every stack, and counted into the verdict
         _, held = tie_out.pass_held(session, fed, pass_tokens)  # what the check holds, in the words of its own first line
         _say(f"{TAG} pass check: the prompt's passes against decode steps of the reference stack, a decode step per held prompt token ({held})", flush=True)
         passes = tie_out.pass_checks(session, prompts, max_tokens=pass_tokens)
         _say(passes.text())
         passed = passed and passes.ok
-    return passed, judged, produced
+    return passed, judged, produced, unobserved
 
 
 def _plain_run(args) -> int:
@@ -687,7 +690,7 @@ def _plain_run(args) -> int:
                 )
                 ok, blocks_judged, produced = outcome.passed, outcome.judged, outcome.produced
             else:
-                ok, blocks_judged, produced = _decode(
+                ok, blocks_judged, produced, missing = _decode(
                     session,
                     text,
                     rule,
@@ -698,6 +701,7 @@ def _plain_run(args) -> int:
                     sink=text_to,
                     pass_tokens=pass_tokens,
                 )
+                unobserved = unobserved or missing  # of the checks: the traced steps, or the one pass they trace on its own
             passed, judged = passed and ok, judged + blocks_judged
             if session.check_kernels and session.traced is not None:  # None: a run of the performance mode that ended at its first checks
                 unobserved = unobserved or session.traced.unobserved

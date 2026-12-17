@@ -1185,7 +1185,7 @@ def test_the_samples_loop_says_what_comes_next_before_the_phases_that_print_noth
     prompts = [text.encode("ab" + str(s)) for s in range(2)]
     capsys.readouterr()
     forced = StopRule(text.eos_ids, max_new_tokens=256, force_tokens=5)
-    ok, judged, produced = sample._decode(session, text, forced, prompts, tie_out, check=True, checked_steps=None)
+    ok, judged, produced, _ = sample._decode(session, text, forced, prompts, tie_out, check=True, checked_steps=None)
     out = capsys.readouterr().err.splitlines()
     assert ok and judged == 0 and [len(ids) for ids in produced] == [5, 5], "the reference stack: nothing to judge; 5 forced tokens per sequence"
     first = (
@@ -1198,7 +1198,7 @@ def test_the_samples_loop_says_what_comes_next_before_the_phases_that_print_noth
     session.reset(fresh=True)
     session.new_report()
     open_end = StopRule(text.eos_ids, max_new_tokens=4)
-    ok, judged, produced = sample._decode(session, text, open_end, prompts, tie_out, check=False, checked_steps=16)
+    ok, judged, produced, _ = sample._decode(session, text, open_end, prompts, tie_out, check=False, checked_steps=16)
     out = capsys.readouterr().err
     assert ok and judged == 0 and max(len(ids) for ids in produced) == 4
     assert out.startswith("[00] decoding: 3 prompt tokens through the decode step, then up to 4 new tokens and a traced pass; ") and "[00] checks on" not in out
