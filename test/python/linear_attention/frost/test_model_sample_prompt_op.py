@@ -476,6 +476,10 @@ try:
     say(session.plan_table([verify, plain]))
     of_pass = session.pass_plan(PASS)
     say(census.table(of_pass))
+    # the kernel rows of the plan of the pass, and its blocks with an engine of their own: what the lines of the run's checks are held to
+    say(f"[hand-over] the plan of the pass has {{sum(row.band != 'same' for row in of_pass.rows.values())}} kernel rows")
+    engines = sorted(name for name, block in of_pass.items() if any(kernel.relation == "engine" for kernel in block.kernels))
+    say(f"[hand-over] the plan of the pass has {{len(engines)}} blocks with an engine of their own ({{', '.join(engines)}})")
 except NotImplementedError as error:
     say(f"[hand-over] SKIP {{error}}")
     raise SystemExit(0)
@@ -573,9 +577,13 @@ def test_the_decode_and_the_verify_step_behind_a_pass_read_the_state_the_operati
     assert f"checks (1 sequence, {run} steps: {run} decode; behind a prompt of {tokens} tokens fed as {tokens} tokens)" in lines
     assert sum(line.startswith("  replay  ") and line.endswith("    PASS") for line in lines) == 1
     assert sum(line.startswith("  tokens  ") and line.endswith("    PASS") for line in lines) == 1
+    # every kernel row of the plan of the pass -- the operation's and, at these rows, the rows of the two projections --, as the
+    # run counted them from that plan: no other count
+    planned = re.search(r"^\[hand-over\] the plan of the pass has (\d+) kernel rows$", out, re.MULTILINE)
+    assert planned and int(planned.group(1)) >= 1, "the run prints the count of kernel rows of the plan of the pass"
     blocks = [line for line in lines if line.startswith("  blocks            the prompt's passes: ")]
     assert len(blocks) == 1 and blocks[0].endswith(
-        "1 of 1 provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS"
+        f"{planned.group(1)} of {planned.group(1)} provider blocks inside their bands against the fp64-accumulated reference, teacher-forced    PASS"
     ), blocks
     judged = [line for line in lines if line.split()[:1] == [BLOCK] and "[band: gdn_prompt_op]" in line]
     assert len(judged) == 1 and judged[0].endswith("[band: gdn_prompt_op]  PASS") and int(judged[0].split()[1]) == RECURRENT, judged
@@ -585,7 +593,10 @@ def test_the_decode_and_the_verify_step_behind_a_pass_read_the_state_the_operati
     assert len(kernels) == 1 and kernels[0].endswith(("    PASS", "    NOT OBSERVED")), kernels
     assert "the records show " not in kernels[0], f"the records of the traced pass were not cut into its calls: {kernels[0]}"
     if kernels[0].endswith("    PASS"):
-        assert f"; {RECURRENT} of {RECURRENT} calls of an operation with an engine of its own launched its kernels" in kernels[0], kernels[0]
+        engines = re.search(r"^\[hand-over\] the plan of the pass has (\d+) blocks with an engine of their own \((.*)\)$", out, re.MULTILINE)
+        assert engines and BLOCK in engines.group(2).split(", "), "the run prints the blocks of the pass with an engine of their own, the operation among them"
+        counted = RECURRENT * int(engines.group(1))
+        assert f"; {counted} of {counted} calls of an operation with an engine of its own launched its kernels" in kernels[0], kernels[0]
     # the hand-over: the fused decode step and the fused verify step on what the operation wrote
     handed = [line for line in lines if line.startswith("[hand-over] ") and " behind a pass on the operation: " in line]
     assert len(handed) == 4, handed
