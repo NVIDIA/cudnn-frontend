@@ -3640,6 +3640,7 @@ PASS_KERNEL_BLOCK = "linear_attention.prompt"  # the block the kernel row of a p
 PASS_KERNEL_ENTRY = "cudnn.linear_attention.gated_delta_net"  # ... and the entry the run's table of a pass names in the row of that block
 PASS_OUT_BLOCK = "projection.fp8.out"  # a block of a pass that the library serves on the sample's stack: the out-projection of a linear-attention layer
 PASS_OUT_ENTRY = "flashinfer.gemm.bmm_fp8"  # ... and the call the run's table of a pass names in the row of that block
+PASS_IN_BLOCK = "projection.fp8.in"  # the in-projection of a linear-attention layer: on its entry in a pass of up to 32 rows, on its chain in a full pass
 
 
 def _pass_has_the_kernel_row(lines):
@@ -3950,9 +3951,11 @@ def test_the_performance_mode_on_route_prompt_pass_names_the_route_on_its_first_
     data = json.loads(report.read_text())
     prompt = data["protocol"]["prompt"]
     assert (prompt["tokens"], prompt["route"], prompt["parts"]) == (tokens, "prompt-pass", f"{tokens} tokens")
-    blocks = prompt["pass_blocks"]  # the blocks of a pass by what serves them, read from the plan of the pass: none on a copy, and on a kernel ...
-    # ... the recurrence, and on the sample's stack the out-projection beside it, where this GPU has their rows
-    assert blocks["copies"] == [] and blocks["kernels"] in ([], [PASS_KERNEL_BLOCK], [PASS_KERNEL_BLOCK, PASS_OUT_BLOCK]), blocks
+    blocks = prompt["pass_blocks"]  # the blocks of the pass that fed the prompt by what served them, read from the plan of that pass: none on a copy, ...
+    # ... on a kernel the recurrence, and on the sample's stack both projections beside it where this GPU has their rows -- the in-projection too,
+    # on its entry at the 26 rows of this pass: the table of a full pass, printed before the load, names its chain
+    assert blocks["copies"] == [] and blocks["kernels"] in ([], [PASS_KERNEL_BLOCK], [PASS_IN_BLOCK, PASS_KERNEL_BLOCK, PASS_OUT_BLOCK]), blocks
+    assert (PASS_IN_BLOCK in blocks["chains"]) != (PASS_IN_BLOCK in blocks["kernels"]), "one pass fed the prompt: the block stands in one list, as it is"
     served = "every block of a pass is a reference chain: no prefill kernel"
     if blocks["kernels"]:
         served = f"of a pass a kernel serves {', '.join(blocks['kernels'])}; a reference chain serves {', '.join(blocks['chains'])}"

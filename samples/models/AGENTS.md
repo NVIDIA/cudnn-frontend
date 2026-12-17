@@ -375,9 +375,12 @@ does not hold is printed as not known and ignored, so a new name for one of them
       mode (which also counts the passes that fed the prompt), in its report file -- is read from the plan of the
       pass (`Session.pass_blocks`,
       `loop.pass_blocks_text`), never written as a constant: a kernel row of a pass changes those sentences with
-      the table. While a block of a pass is on a fallback row -- a reference chain, a library call over a copy --
-      a time on the route is no figure of record, and the run says so (`perf.PASS_FALLBACK_ROWS`): the first
-      kernel row of a pass does not end that, the last fallback row does.
+      the table. Before the load that plan is the full chunk's, as the printed table of a pass is; what a run says
+      of a prompt it fed and timed is read from the plan of every part (`Session.fed_blocks`), never from the full
+      chunk's: a block with a row for a range of row counts is named on the row its pass ran, and where the passes
+      of one prompt differ, with the passes it is said of. While a block of a pass is on a fallback row -- a
+      reference chain, a library call over a copy -- a time on the route is no figure of record, and the run says
+      so (`perf.PASS_FALLBACK_ROWS`): the first kernel row of a pass does not end that, the last fallback row does.
     - Detector: `test/python/misc/test_model_samples_prompt.py` holds a pass against decode steps byte for byte on
       the reference stack -- around a page border, at a pass of 1,024 rows, in several parts and in two calls, on both
       cache layouts -- and one wrong loop per line of `tie_out.prompt_checks`; the GPU test holds the same lines on

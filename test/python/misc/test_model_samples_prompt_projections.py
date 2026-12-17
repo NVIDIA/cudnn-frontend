@@ -25,6 +25,9 @@ own arithmetic -- which the GPU cells of ``test/python/linear_attention/frost`` 
 * a part of a prompt behind a step's override of the in-projection: the row of the full chunk's plan, where the load
   kept no 8-bit codes for the entry -- selected before the entry is asked, so under a merge rule the entry does not
   take the part still runs, and the entry's decline stays where the entry was asked for;
+* what a run says served the passes of a prompt it fed: read from the plan of every part, where the full chunk's plan
+  -- the table a run prints before the load -- names the in-projection's chain: a short prompt, a full chunk with a
+  short remainder, a prompt of one token;
 * the README: the lines of the rows are rendered from the table.
 
 No GPU, no weights on disk, no profiler."""
@@ -545,6 +548,79 @@ def test_a_part_selects_the_row_of_the_full_chunk_before_an_entry_the_load_holds
     with pytest.raises(NotImplementedError, match="own_scale"):
         planned("own_scale", {})  # the step's own row is the entry
     assert planned("largest_scale", {IN: other_row}).pass_plan(26).rows[IN].key == ENTRY_KEY, "the entry's own rule: a part planned before the load"
+
+
+# ---------------------------------------------------------------------- what served the passes of a prompt
+def test_what_served_the_passes_of_a_prompt_is_read_from_the_parts_it_was_fed_in(monkeypatch):
+    """The in-projection has a row for 2 to 32 rows of a pass and its chain above them.  The full chunk's plan -- the table
+    of a pass a run prints before the load, ``Session.pass_blocks`` -- therefore names the chain, and a prompt of 26
+    tokens of one sequence runs the entry.  What a run says served the passes of a prompt it fed
+    (``Session.fed_blocks``, the list of a performance report and of its first-token line) is read from the plan of
+    every part: a short prompt names the entry; a prompt of a full chunk and a short remainder names the block in both
+    lists, each time with the passes it is said of; a prompt whose passes are all served as the full chunk is, and a
+    prompt of one token -- a decode step, no pass -- have the full chunk's lists; a part behind a step's override is
+    named on the row it ran; a session on route ``decode-step`` has no list.  Rows count, not tokens.  Stated device
+    facts, no load."""
+    import types
+
+    from model_samples import Session, TextIO, blocks, loop
+    from model_samples.qwen_dense import QwenDense
+
+    monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 200 << 30)))
+    monkeypatch.setattr(blocks.Plan, "memory", lambda self, need, *more: "sentence")
+    monkeypatch.setattr(blocks.Plan, "first_use", lambda self: None)
+    full = QwenDense()
+    text = TextIO.synthetic(full.geometry.vocab)
+
+    def loaded(stack, sequences=1, **more):
+        session = Session(full, text, sequences=sequences, stack=stack, device="cuda:0", capacity=600, **{"prefill": ROUTE, **more})
+        session.plan_table()
+        session.weights = types.SimpleNamespace(stored=session.stored_weights(), uncopied=session.uncopied_weights())  # what its load keeps
+        return session
+
+    def fed(session, tokens):
+        """``(the parts of a prompt of ``tokens`` tokens as a run prints them, what served the passes among them)``."""
+        parts = session.prompt_parts(tokens)
+        return loop.parts_text(parts), session.fed_blocks(parts)
+
+    native = loaded("native")
+    nominal = native.pass_blocks()  # of the full chunk: what the table of a pass and the line before the load say
+    assert native.pass_chunk == 8192 and nominal["kernels"] == [RECURRENCE, OUT] and IN in nominal["chains"] and not nominal["copies"]
+    chains = [label for label in nominal["chains"] if label != IN]
+    # a short prompt: its one pass ran the entry, and the list names it -- the full chunk's names the chain of a pass that did not run
+    parts, short = fed(native, 26)
+    assert parts == "26 tokens" and short == {"kernels": [IN, RECURRENCE, OUT], "copies": [], "chains": chains} and short != nominal
+    assert native.pass_plans[26].rows[IN].key == ENTRY_KEY and short == loop.served_by(native.pass_plans[26]), "read from the plan the pass runs on"
+    assert loop.pass_blocks_text(short) == f"of a pass a kernel serves {IN}, {RECURRENCE}, {OUT}; a reference chain serves {', '.join(chains)}"
+    assert loop.pass_fallbacks(short) == chains, "blocks on a fallback row remain: the time of that prompt is no figure of record"
+    # a full chunk and a short remainder: the block is on its chain in one pass and on its entry in the other, and each list says of which
+    parts, both = fed(native, 8192 + 26)
+    assert parts == "8,192 + 26 tokens" and both["kernels"] == [f"{IN} (passes of 26 tokens)", RECURRENCE, OUT] and both["copies"] == []
+    assert both["chains"] == [f"{IN} (passes of 8,192 tokens)" if label == IN else label for label in nominal["chains"]]
+    said = loop.pass_blocks_text(both)
+    assert said.startswith(f"of a pass a kernel serves {IN} (passes of 26 tokens), {RECURRENCE}, {OUT}; a reference chain serves ")
+    assert f", {IN} (passes of 8,192 tokens), " in said and IN in " ".join(loop.pass_fallbacks(both))
+    assert fed(native, 3 * 8192 + 2)[1]["kernels"][0] == f"{IN} (passes of 2 tokens)", "three full chunks and a remainder of two tokens: 3 x 8,192 + 2"
+    # passes that are all served as the full chunk is: its lists, word for word
+    for tokens, parts in ((33, "33 tokens"), (8192, "8,192 tokens"), (8192 + 33, "8,192 + 33 tokens"), (2 * 8192 + 1, "2 x 8,192 tokens + 1 decode step")):
+        assert fed(native, tokens) == (parts, nominal), tokens
+    # a prompt of one token is a decode step: no pass ran, and the lists are those of the pass the route has
+    assert native.prompt_parts(1) == [(0, 1)] and fed(native, 1) == ("1 decode step", nominal)
+    # rows, not tokens: at four sequences a pass of 8 tokens is 32 rows and one of 26 tokens 104
+    four = loaded("native", sequences=4)
+    assert fed(four, 8)[1] == short and fed(four, 26)[1] == four.pass_blocks() == nominal and four.pass_chunk == 2048
+    # the stack of the entries alone: the in-projection beside the recurrence, the out-projection on its chain; a stack without the rows: no change
+    entries = loaded("fe-entries")
+    assert fed(entries, 26)[1]["kernels"] == [IN, RECURRENCE] and OUT in fed(entries, 26)[1]["chains"] and IN in entries.pass_blocks()["chains"]
+    for stack in ("fe-cublas", "reference"):
+        other = loaded(stack)
+        assert fed(other, 26)[1] == fed(other, 8192 + 26)[1] == other.pass_blocks(), stack
+    # behind a step's override the part runs on the row of the full chunk's plan, the chain: named as it ran
+    moved = loaded("native", overrides={IN: CHAIN_KEY})
+    assert fed(moved, 26)[1] == moved.pass_blocks() and moved.pass_plans[26].rows[IN].key == CHAIN_KEY
+    # route decode-step has no pass: no parts, no list
+    steps = loaded("native", prefill="decode-step")
+    assert steps.prompt_parts(26) == [] and steps.fed_blocks([]) is None and steps.pass_blocks() is None
 
 
 # ---------------------------------------------------------------------- the README

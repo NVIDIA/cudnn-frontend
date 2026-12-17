@@ -233,9 +233,26 @@ def served_by(plan) -> Dict[str, List[str]]:
     return found
 
 
+def served_by_passes(plans: Dict[int, "blocks.Plan"]) -> Dict[str, List[str]]:
+    """``served_by`` of the passes of one prompt as one: ``plans`` maps the tokens per sequence of a pass to the plan it
+    ran on.  A part every pass serves alike stands in its list as it is, in table order.  A block with a row for a
+    range of row counts can be on a kernel row in a short pass and on its chain in a full chunk: a part the passes do
+    not serve alike stands in each of its lists with the passes it is said of behind it (``projection.fp8.in (passes
+    of 26 tokens)``), so no list says of one pass what only another ran."""
+    served = {tokens: served_by(plan) for tokens, plan in plans.items()}
+    found: Dict[str, List[str]] = {"kernels": [], "copies": [], "chains": []}
+    for label in dict.fromkeys(label for plan in plans.values() for label, _, _, _, _ in plan.parts()):
+        for kind, labels in found.items():
+            sizes = [f"{tokens:,}" for tokens in plans if label in served[tokens][kind]]
+            if sizes:
+                labels.append(label if len(sizes) == len(plans) else f"{label} (passes of {' and '.join(sizes)} tokens)")
+    return found
+
+
 def pass_blocks_text(blocks: Dict[str, List[str]]) -> str:
     """What serves the blocks of a prompt pass, as a run says it beside a first-token time.  ``blocks``: the blocks of a
-    pass by what serves them (``Session.pass_blocks``).  The sentence follows the plan of the pass and is no
+    pass by what serves them -- of the full chunk before the load (``Session.pass_blocks``), of the passes that fed a
+    prompt behind them (``Session.fed_blocks``).  The sentence follows the plan of the pass and is no
     constant: while every block is a reference chain it says so, and that the route has no prefill kernel; from the
     first row that is not, it names block by block what a kernel serves, what a library call over a copy and what
     a reference chain."""
@@ -898,11 +915,28 @@ class Session:
         """The blocks of this session's prompt pass by what serves them, as the table of the pass labels them (``served_by`` on
         the full chunk's plan): ``kernels``, ``copies`` -- a library call over a copy of the weights -- and ``chains``,
         the reference chains.  ``None`` on route ``decode-step``, which has no pass.  What a run says of a prefill
-        kernel is read here, from the plan (``pass_blocks_text``, ``pass_fallbacks``)."""
+        kernel before the load is read here, from the plan (``pass_blocks_text``, ``pass_fallbacks``).  It is the full
+        chunk's list, as the printed table of a pass is the full chunk's: a part of fewer rows can run another row of
+        a block, and what served the passes of a prompt is ``fed_blocks``."""
         if self.pass_model is None:
             return None
         self.resolve()
         return served_by(self.pass_plans[self.pass_chunk])
+
+    def fed_blocks(self, parts: Sequence[tuple]) -> Optional[Dict[str, List[str]]]:
+        """The blocks of the prompt passes among ``parts`` by what served them, in the lists of ``pass_blocks``.  ``parts``:
+        the parts a prompt was fed in (``prompt_parts``); a part of two tokens or more is one pass, and its blocks are
+        read from the plan of THAT pass (``pass_plan`` of its tokens per sequence), never from the full chunk's --
+        what a run says of a prompt it fed and timed.  Where the passes of the prompt do not serve a block alike, the
+        block stands in each of its lists with its passes behind it (``served_by_passes``).  Parts without a pass -- a
+        prompt of one token is a decode step -- have the full chunk's lists: no pass ran, and the lists say what one
+        would run.  ``None`` on route ``decode-step``."""
+        if self.pass_model is None:
+            return None
+        sizes = dict.fromkeys(tokens for _, tokens in parts if tokens > 1)
+        if not sizes:
+            return self.pass_blocks()
+        return served_by_passes({tokens: self.pass_plan(tokens) for tokens in sizes})
 
     def prompt_parts(self, tokens: int) -> List[tuple]:
         """The parts a prompt of ``tokens`` tokens per sequence is fed in by this session, from position 0 in one ``prefill``

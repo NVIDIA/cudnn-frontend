@@ -2609,10 +2609,14 @@ compute capability 10.0, in a pass of up to 32 rows on the stack `native`, the t
 What counts is the rows of a pass, `sequences x C`, not its tokens: 32 tokens of one sequence and 8 tokens of four are
 on the in-projection's row, 33 tokens of one sequence and 9 of four on its chain. So a prompt of one sequence of
 8,192 tokens runs its out-projection on the library and its in-projection on the chain, and a short prompt -- or the
-short last part of a long one -- runs both on their rows. The table of a pass a run prints, and what its first-token
-line says of the blocks of a pass, are of the full chunk (`Session.pass_table`, `Session.pass_blocks`): for a part of
-up to 32 rows they name the in-projection's chain where the part runs the entry; the lines under `blocks of a pass`
-name the rows that ran. An override of the step's in-projection
+short last part of a long one -- runs both on their rows. The table of a pass a run prints before the load, and what
+its `first token:` line there says of the blocks of a pass, are of the full chunk (`Session.pass_table`,
+`Session.pass_blocks`): for a part of up to 32 rows they name the in-projection's chain where the part runs the
+entry. What ran is named by the lines under `blocks of a pass` and by the performance mode: its report and the line
+of its time to first token are read from the plan of every part the prompt was fed in (`Session.fed_blocks`), so a
+prompt of 26 tokens names the in-projection under its kernels, and a prompt of a full chunk and a short remainder
+names it in both lists, each time with its passes (`projection.fp8.in (passes of 26 tokens)`). An override of the
+step's in-projection
 (`--provider projection.fp8.in=torch_ref.linear`) selects no row of a pass. Where the full chunk is on the chain by
 its rows, no plan the load is planned with then reads the 8-bit codes of that weight and the load keeps none: a part
 of 2 to 32 rows runs its in-projection on the row of the full chunk's plan, the chain, and not on the entry
@@ -2852,12 +2856,13 @@ prompt); a pass check of a session on route `decode-step`. The program prints th
 so the time to first token is the route's; the definition of the statistic is the one of every run. The judged
 positions are timed positions (the first 16, a page boundary, the last two), the pass check runs behind the checks of
 the checked request, and the report names the route, the tokens of the prompt, how many passes fed them, the parts and
-what serves a pass (`route prompt-pass: 1 pass, 26 tokens; ...`; the file: `protocol.prompt.passes`, `decode_steps`,
-`pass_blocks`) -- words read from the plan of the pass, so they change with the table: block by block, what a kernel
-serves, what a library call over a copy of the weights and what a reference chain. While a block of a pass is on a
-fallback row -- a reference chain, a library call over a copy -- the run is of class `orientation` (`blocks of a prompt
-pass on fallback rows`) and its line ends in `not a time to first token of record`: kernel rows beside chains
-do not make that time a figure of record.
+what served those passes (`route prompt-pass: 1 pass, 26 tokens; ...`; the file: `protocol.prompt.passes`,
+`decode_steps`, `pass_blocks`) -- words read from the plan of every part the prompt was fed in
+(`Session.fed_blocks`), not from the full chunk's, so they change with the table and with the rows of a part: block
+by block, what a kernel serves, what a library call over a copy of the weights and what a reference chain. While a
+block of a pass is on a fallback row -- a reference chain, a library call over a copy -- the run is of class
+`orientation` (`blocks of a prompt pass on fallback rows`) and its line ends in `not a time to first token of
+record`: kernel rows beside chains do not make that time a figure of record.
 
 **What is not here.** A kernel under any block of a pass but the recurrence of a linear-attention layer, and so a time
 to first token of record; that row on another GPU class than compute capability 10.0 -- 10.3 and 10.7 wait for a run
