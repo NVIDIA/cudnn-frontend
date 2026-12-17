@@ -1607,8 +1607,7 @@ def _test_grouped_gemm_dglu_discrete_wrapper(
 @with_scheduler_modes
 @pytest.mark.parametrize("b_major", ["k", "n"])
 def test_grouped_gemm_dglu_deterministic_dprob_discrete(b_major, use_dynamic_sched, request):
-    """deterministic=True with discrete weights (MXFP8): bit-exact and reference-correct dprob on
-    SM100, and the explicit rejection on SM107."""
+    """deterministic=True with discrete weights (MXFP8): bit-exact and reference-correct dprob."""
     run = functools.partial(
         _test_grouped_gemm_dglu_discrete_wrapper,
         ab_dtype=torch.float8_e4m3fn,
@@ -1628,10 +1627,6 @@ def test_grouped_gemm_dglu_deterministic_dprob_discrete(b_major, use_dynamic_sch
         b_major=b_major,
         deterministic=True,
     )
-    if torch.cuda.get_device_capability() == (10, 7):
-        with pytest.raises(NotImplementedError, match=_DGLU_DETERMINISTIC_REJECTION):
-            run()
-        return
     run()
 
 
@@ -2742,8 +2737,6 @@ def test_rubin_mxfp8_clamped_dgeglu_wrapper_quantization_cache(discrete, monkeyp
 # ---------------------------------------------------------------------------
 
 _DGLU_FP8_ARGS = (torch.float8_e4m3fn, torch.bfloat16, torch.float8_e4m3fn, 32, torch.float8_e8m0fnu, False, True)
-# SM107 (Rubin) still rejects deterministic dprob; dense and discrete tests expect this message there.
-_DGLU_DETERMINISTIC_REJECTION = "deterministic dprob is implemented only for the SM100 kernel without dbias"
 
 
 def _build_dglu_case(request, ab_dtype, c_dtype, d_dtype, sf_vec_size, sf_dtype, vector_f32, discrete_col_sfd, overrides=None):
@@ -2840,12 +2833,8 @@ def _assert_dprob_deterministic(case, use_dynamic_sched, dprob_tol=1e-4):
 @torch_fork_set_rng(seed=17)
 @pytest.mark.parametrize("use_dynamic_sched", [False, True], ids=["static_sched", "dynamic_sched"])
 def test_grouped_gemm_dglu_deterministic_dprob(request, use_dynamic_sched):
-    """Check deterministic dprob on SM100 and its explicit rejection on SM107."""
+    """Check deterministic dprob on the SM100 and SM107 block-scaled kernels."""
     case = _build_dglu_case(request, *_DGLU_FP8_ARGS)
-    if torch.cuda.get_device_capability() == (10, 7):
-        with pytest.raises(NotImplementedError, match=_DGLU_DETERMINISTIC_REJECTION):
-            _run_dglu_case(case, use_dynamic_sched=use_dynamic_sched, deterministic=True)
-        return
     _assert_dprob_deterministic(case, use_dynamic_sched)
 
     # The default 256x256 tile overlaps the accumulator, so the per-subtile ordering is compiled in.
@@ -2863,8 +2852,6 @@ def test_grouped_gemm_dglu_deterministic_dprob(request, use_dynamic_sched):
 def test_grouped_gemm_dglu_deterministic_dprob_at_scale(request, use_dynamic_sched):
     """DSv3-like shape (n=2048, 8 experts x 1024 tokens), where the default path's dprob
     differs from launch to launch, so the bitwise check above can actually fail."""
-    if torch.cuda.get_device_capability() == (10, 7):
-        pytest.skip("SM107 deterministic dprob is unsupported; the L0 case checks its rejection")
     case = _build_dglu_case(request, *_DGLU_FP8_ARGS, overrides={"n": 2048, "group_m_list": [1024] * 8})
     # dprob sums n terms, so fp32 reordering against the (itself run-to-run varying) default path
     # grows with n: 1e-4 is calibrated at n=512, and here 2-3 elements in 8192 land at ~5e-4.

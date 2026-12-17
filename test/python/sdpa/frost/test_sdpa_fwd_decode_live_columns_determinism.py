@@ -6,6 +6,8 @@ This is forward-only coverage of the standalone API. Graph entry points are
 covered by test_sdpa_fwd_decode_live_columns_sm100; backward uses other kernels.
 """
 
+import math
+
 import pytest
 import torch
 
@@ -15,9 +17,16 @@ from frost_test_utils import requires_dsl, requires_pre_rubin_blackwell
 pytestmark = [pytest.mark.L0, requires_pre_rubin_blackwell, requires_dsl]
 CASES = [(torch.float16, 1, 8, 128, 128, 1), (torch.bfloat16, 1, 8, 128, 128, 4), (torch.float16, 2, 4, 80, 120, 1), (torch.bfloat16, 2, 4, 128, 128, 4)]
 IDS = ["fp16-q1-g8-split1", "bf16-q1-g8-split4", "fp16-q2-g4-d80-v120", "bf16-q2-g4-split4"]
+# Groups that do not divide the 128-row tile, past swap-AB's eight live rows: the single-Q tile packs them whole (dead tail rows).
+WHOLE_CASES = [(torch.bfloat16, 4, 10, 128, 128, 1), (torch.float16, 13, 6, 128, 128, 4), (torch.bfloat16, 8, 3, 128, 128, 1)]
+WHOLE_IDS = ["bf16-q4-g10-split1", "fp16-q13-g6-split4", "bf16-q8-g3-split1"]
+# Windowed: below one wave of (batch, KV head) units the tile compiles its divisor form, from one wave on the whole group;
+# the batch-invariance orders straddle that boundary (1 vs 513 sequences on one KV head).
+BOUNDARY_CASES = [(torch.bfloat16, 4, 10, 128, 128, 1), (torch.float16, 2, 6, 128, 128, 4)]
+BOUNDARY_IDS = ["bf16-q4-g10-split1", "fp16-q2-g6-split4"]
 
 
-def _runner(dtype, sq, h, d, dv, split):
+def _runner(dtype, sq, h, d, dv, split, window=73):
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
 
     rng = torch.Generator().manual_seed(73199)
@@ -62,7 +71,10 @@ def _runner(dtype, sq, h, d, dv, split):
             scores = qq @ kk.t() * d**-0.5
             diagonal = torch.arange(nq)[:, None] + nk - nq
             keys = torch.arange(nk)[None, :]
-            scores.masked_fill_((keys > diagonal) | (keys < diagonal - 73), -torch.inf)
+            masked = keys > diagonal
+            if window is not None:
+                masked |= keys < diagonal - window
+            scores.masked_fill_(masked, -torch.inf)
             all_scores = torch.cat([scores, sink.cpu().double().view(h, 1, 1).expand(h, nq, 1)], -1)
             expected[b, :, :nq] = all_scores.softmax(-1)[..., :nk] @ vv
             lse[b, :, :nq] = all_scores.logsumexp(-1)
@@ -81,7 +93,7 @@ def _runner(dtype, sq, h, d, dv, split):
                 t["lse"],
                 is_causal=True,
                 causal_bottom_right=True,
-                window_size_left=73,
+                window_size_left=window,
                 has_sink=True,
                 seq_q_lens_present=True,
                 seq_kv_lens_present=True,
@@ -95,9 +107,14 @@ def _runner(dtype, sq, h, d, dv, split):
             )
             api.check_support()
             api.compile()
-            assert api._k_mod.__file__.endswith("sm100/d256_f16_swap_ab/kernel.py")
-            assert api._k_mod.CFG.TILE_K == api._k_mod.CFG.TILE_O == 128
-            assert api._k_mod.N_Q == 16 and api._k_mod.COLS == 8
+            if sq * h > 8:
+                assert api._k_mod.__file__.endswith("sm100/d128_f16_single_q/kernel.py")
+                whole = window is None or b >= torch.cuda.get_device_properties(0).multi_processor_count
+                assert api._k_mod.HEADS_PER_TILE == (h if whole else math.gcd(h, 128)), (b, api._k_mod.HEADS_PER_TILE)
+            else:
+                assert api._k_mod.__file__.endswith("sm100/d256_f16_swap_ab/kernel.py")
+                assert api._k_mod.CFG.TILE_K == api._k_mod.CFG.TILE_O == 128
+                assert api._k_mod.N_Q == 16 and api._k_mod.COLS == 8
             plans[b] = api
         api = plans[b]
         ws = torch.empty(max(api.scratch_workspace_bytes(), 1), dtype=torch.uint8, device="cuda")
@@ -163,6 +180,28 @@ def test_live_columns_replay_batch(dtype, sq, h, d, dv, split):
             if sequence == 0:
                 assert_bitwise({name: actual[name][row : row + 1] for name in target}, target, f"batch row {row}")
     run([0, 1, 2, 3, 4], capture=True)
+
+
+def _replay_batch(run):
+    target = assert_replays(lambda: run([0]), repeats=4)
+    for order in ([1, 0, 2], [2, 1, 0], [0, 1, 0, 2, 3], [4, 0, 3], [1] * 256 + [0] + [2] * 256):
+        actual = snapshot(run(order))
+        for row, sequence in enumerate(order):
+            if sequence == 0:
+                assert_bitwise({name: actual[name][row : row + 1] for name in target}, target, f"batch row {row}")
+    run([0, 1, 2, 3, 4], capture=True)
+
+
+@pytest.mark.parametrize("dtype,sq,h,d,dv,split", WHOLE_CASES, ids=WHOLE_IDS)
+def test_whole_group_replay_batch(dtype, sq, h, d, dv, split):
+    run, _, _, _ = _runner(dtype, sq, h, d, dv, split, window=None)
+    _replay_batch(run)
+
+
+@pytest.mark.parametrize("dtype,sq,h,d,dv,split", BOUNDARY_CASES, ids=BOUNDARY_IDS)
+def test_window_one_wave_boundary_replay_batch(dtype, sq, h, d, dv, split):
+    run, _, _, _ = _runner(dtype, sq, h, d, dv, split)
+    _replay_batch(run)
 
 
 @pytest.mark.parametrize("dtype,sq,h,d,dv,split", CASES, ids=IDS)

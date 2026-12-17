@@ -234,6 +234,7 @@ from cudnn.frost.tile_dsl.thd import (
     emit_clamped_desc,
     emit_seq_descs,
     thd_decode_unit_prefix,
+    thd_port_origin,
     write_thd_work_prefix,
 )
 from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_store_commit, tma_store_tile, tma_store_wait, tma_tensormap_acquire
@@ -286,11 +287,13 @@ SPIN_RING_WAITS: bool = False
 # overshoot into the next sequence's rows is dropped by hardware).  Written by this module's own setup
 # kernel (box, swizzle and dim ORDER are this body's: (d, head, seq, batch) puts the sequence axis at ord 2),
 # launched by ``_host`` ahead of the main kernel on the same stream.
+# Physical origins (bound ragged offsets): slots 0-4 become extent-1 fallbacks for empty / dead units, each input
+# port gets one map per sequence at its own origin (slot 5 + port * B + b), and dV moves to slot 5 * (B + 1) + b.
 _THD = bool(CFG.THD_VARLEN)
 THD_Q_SLOT, THD_DO_SLOT, THD_DODV_SLOT, THD_K_SLOT, THD_V_SLOT = 0, 1, 2, 3, 4
 THD_DV_SLOT_BASE = 5  # dV descriptor of sequence b at slot THD_DV_SLOT_BASE + b
 THD_INPUT_SLOTS = 5
-THD_MAP_SLOTS = lambda b: THD_INPUT_SLOTS + b  # noqa: E731
+THD_MAP_SLOTS = lambda b, origins=False: THD_INPUT_SLOTS + (6 if origins else 1) * b  # noqa: E731
 _THD_SEQ_ORD = 2  # (d, head, seq, batch): the sequence axis of every packed descriptor
 _THD_MAP_WORDS = TENSOR_MAP_QWORDS * 2  # int32 words per 128-B tensor map
 
@@ -417,7 +420,36 @@ def _thd_map_ptr(meta_t, n_batch, slot):
     return (meta_t.iterator.raw_ptr() + _thd_maps_off_words(n_batch) + slot * cutlass.Int32(_THD_MAP_WORDS)).tospace(cutlass.AddressSpace.generic)
 
 
-def _seq_ctx(meta_t, batch_idx, n_batch, seqlen_q_real, seqlen_kv_real):
+def _input_map_slot(slot: int, batch_idx, n_batch, physical_origins: bool):
+    """Map slot of input port ``slot`` for the tile's sequence: the port's per-sequence map under physical origins (the
+    extent-1 fallback for a dead unit), the shared clamped map otherwise."""
+    if cutlass.const_expr(physical_origins):
+        per_seq = cutlass.Int32(THD_INPUT_SLOTS) + cutlass.Int32(slot) * n_batch + batch_idx
+        return cutlass.Int32(arith.select((batch_idx < n_batch).ir_value(), per_seq.ir_value(), cutlass.Int32(slot).ir_value()))
+    return cutlass.Int32(slot)
+
+
+def _load_src(desc, meta_t, n_batch, slot: int, batch_idx, physical_origins: bool, *coords):
+    """TMA source of an input load: the THD runtime map of port ``slot`` (acquired by the caller), the kernel-parameter
+    descriptor on the dense path."""
+    if cutlass.const_expr(_THD):
+        return tma_slice_runtime_desc(_thd_map_ptr(meta_t, n_batch, _input_map_slot(slot, batch_idx, n_batch, physical_origins)), *coords)
+    return GmemTileTma(desc)(*coords)
+
+
+def _stats_origin(thd_origins, row: cutlass.Constexpr, batch_idx, n_batch):
+    """The Stats port's token origin for ``batch_idx`` (clamped: a dead unit decodes past the batch); 0 when unused.
+    Int32 like the packed row: the Stats rows are the Stats tensor's Int32 row extent."""
+    if cutlass.const_expr(thd_origins is not None and row >= 0):
+        return cutlass.Int32(thd_port_origin(thd_origins, row, cute.math.min(batch_idx, n_batch - cutlass.Int32(1)), cutlass.Int32(0)))
+    return cutlass.Int32(0)
+
+
+def _dv_slot_base(n_batch, physical_origins: bool):
+    return cutlass.Int32(THD_INPUT_SLOTS) * (n_batch + cutlass.Int32(1)) if cutlass.const_expr(physical_origins) else cutlass.Int32(THD_DV_SLOT_BASE)
+
+
+def _seq_ctx(meta_t, batch_idx, n_batch, seqlen_q_real, seqlen_kv_real, physical_origins: cutlass.Constexpr = False):
     """``(q_tok, kv_tok, ws_row, s_q, s_kv, q_load, kv_load)`` of the tile's sequence -- THD reads them from the metadata
     buffer, dense returns ``(0, 0, 0, SQ_REAL, SKV_REAL, 0, 0)`` and every use folds.  The per-sequence values ride WITH
     the tile decode (every warp refreshes them from the same ``(batch_idx)`` the decode returned), so a stale sequence
@@ -450,6 +482,15 @@ def _seq_ctx(meta_t, batch_idx, n_batch, seqlen_q_real, seqlen_kv_real):
         has_q = s_q > cutlass.Int32(0)
         q_load = cute.arch.make_warp_uniform(cutlass.Int32(arith.select(has_q.ir_value(), q_tok.ir_value(), q_cap.ir_value())))
         kv_load = cute.arch.make_warp_uniform(cutlass.Int32(arith.select(has_q.ir_value(), kv_tok.ir_value(), kv_cap.ir_value())))
+        if cutlass.const_expr(physical_origins):
+            # Per-sequence maps start at the port's own origin, so a live load is sequence-relative; empty / dead work
+            # addresses past the map's extent (at least one row: an empty map keeps extent 1) and reads zeros.
+            q_load = cute.arch.make_warp_uniform(
+                cutlass.Int32(arith.select(has_q.ir_value(), cutlass.Int32(0).ir_value(), cute.math.max(s_q, cutlass.Int32(1)).ir_value()))
+            )
+            kv_load = cute.arch.make_warp_uniform(
+                cutlass.Int32(arith.select((has_q & (s_kv > 0)).ir_value(), cutlass.Int32(0).ir_value(), cute.math.max(s_kv, cutlass.Int32(1)).ir_value()))
+            )
         return q_tok, kv_tok, ws_row, s_q, s_kv, q_load, kv_load
     return cutlass.Int32(0), cutlass.Int32(0), cutlass.Int32(0), seqlen_q_real, seqlen_kv_real, cutlass.Int32(0), cutlass.Int32(0)
 
@@ -743,6 +784,8 @@ def _kernel(
     attn_scale_log2e: cutlass.Float32,
     head_base: cutlass.Int32,
     batch_base: cutlass.Int32,
+    thd_origins,  # THD physical origins: Int64 [9, B] (``prepared_sm107.THD_ORIGIN_PORTS`` rows) or None
+    thd_origin_rows: cutlass.Constexpr,
 ) -> None:
     warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
 
@@ -1025,6 +1068,7 @@ def _kernel(
             is_leader=is_leader,
             cta_in_pair=cta_in_pair,
             tma_mcast_mask=tma_mcast_mask,
+            physical_origins=thd_origins is not None,
         )
 
     elif warp_idx == cutlass.Int32(CFG.TMASTG_WARP_ID):
@@ -1047,6 +1091,7 @@ def _kernel(
             head_base=head_base,
             batch_base=batch_base,
             cta_in_pair=cta_in_pair,
+            physical_origins=thd_origins is not None,
         )
 
     else:  # warp_idx == CFG.SCHED_WARP_ID
@@ -1067,6 +1112,8 @@ def _kernel(
             n_qh_grid=n_qh_grid,
             head_base=head_base,
             batch_base=batch_base,
+            thd_origins=thd_origins,
+            stats_origin_row=thd_origin_rows[8],
         )
 
 
@@ -1104,6 +1151,7 @@ def _tmaldg_warp(
     is_leader,
     cta_in_pair,
     tma_mcast_mask,
+    physical_origins: cutlass.Constexpr = False,
 ) -> None:
     """TMA-LDG warp (both CTAs).  Per kv block: K, V once (M-split kv, full d).  Per q tile:
     Q (N-split on q), dO dP view (same split), dO dV view (N-split on d_v, full q rows, BT).
@@ -1117,31 +1165,13 @@ def _tmaldg_warp(
     ``_seq_ctx``), through
     the setup launch's packed-total-CLAMPED runtime descriptors (acquired ONCE per slot here;
     the launch writes them once and never rewrites them, so the per-call fence
-    ``tma_load_tile`` would emit is hot-path cost).
+    ``tma_load_tile`` would emit is hot-path cost).  Under physical origins the maps are per sequence, so a work item
+    acquires its sequence's five when the sequence differs from the previous item's.
     """
-    if cutlass.const_expr(_THD):
-        _q_rt = _thd_map_ptr(seq_kv_lens_tensor, n_batch, cutlass.Int32(THD_Q_SLOT))
-        _do_rt = _thd_map_ptr(seq_kv_lens_tensor, n_batch, cutlass.Int32(THD_DO_SLOT))
-        _dodv_rt = _thd_map_ptr(seq_kv_lens_tensor, n_batch, cutlass.Int32(THD_DODV_SLOT))
-        _k_rt = _thd_map_ptr(seq_kv_lens_tensor, n_batch, cutlass.Int32(THD_K_SLOT))
-        _v_rt = _thd_map_ptr(seq_kv_lens_tensor, n_batch, cutlass.Int32(THD_V_SLOT))
-        tma_tensormap_acquire(_q_rt)
-        tma_tensormap_acquire(_do_rt)
-        tma_tensormap_acquire(_dodv_rt)
-        tma_tensormap_acquire(_k_rt)
-        tma_tensormap_acquire(_v_rt)
-        # Same closure shape as GmemTileTma, so the load sites stay branch-free.
-        tma_q = lambda *coords: tma_slice_runtime_desc(_q_rt, *coords)  # noqa: E731
-        tma_do = lambda *coords: tma_slice_runtime_desc(_do_rt, *coords)  # noqa: E731
-        tma_do_dv = lambda *coords: tma_slice_runtime_desc(_dodv_rt, *coords)  # noqa: E731
-        tma_k = lambda *coords: tma_slice_runtime_desc(_k_rt, *coords)  # noqa: E731
-        tma_v = lambda *coords: tma_slice_runtime_desc(_v_rt, *coords)  # noqa: E731
-    else:
-        tma_q = GmemTileTma(tma_q_desc)
-        tma_k = GmemTileTma(tma_k_desc)
-        tma_do = GmemTileTma(tma_do_desc)
-        tma_do_dv = GmemTileTma(tma_do_dv_desc)
-        tma_v = GmemTileTma(tma_v_desc)
+    if cutlass.const_expr(_THD and not physical_origins):
+        for _slot in cutlass.range_constexpr(THD_INPUT_SLOTS):
+            tma_tensormap_acquire(_thd_map_ptr(seq_kv_lens_tensor, n_batch, cutlass.Int32(_slot)))
+    meta = seq_kv_lens_tensor
 
     kv_super_idx, head_idx, batch_idx = _boot_tile(sched, seq_kv_lens_tensor, n_batch, n_qh_grid)
     # Full-tensor coordinates: the grid's (head, batch) are chunk-local.
@@ -1149,7 +1179,7 @@ def _tmaldg_warp(
     kv_head_idx = cute.arch.make_warp_uniform(full_head // qh_per_kh)
     full_batch = cute.arch.make_warp_uniform(batch_idx + batch_base)
     # The sequence's packed offsets and lengths ride WITH the decode (THD; folds dense).
-    ctx = _seq_ctx(seq_kv_lens_tensor, batch_idx, n_batch, seqlen_q_real, seqlen_kv_real)
+    ctx = _seq_ctx(seq_kv_lens_tensor, batch_idx, n_batch, seqlen_q_real, seqlen_kv_real, physical_origins)
     q_seq_off, kv_seq_off, tma_batch = _thd_tma_offsets(ctx, full_batch)
 
     # dO_dv per-CTA inner (d_v) offset; its q axis is FULL (no per-CTA q offset).
@@ -1170,6 +1200,7 @@ def _tmaldg_warp(
     dv_stg_empty_state = PipelineState.start(phase=1)
     # K-split alias seam: a real producer (the leader's UTCCP commit of THIS block), not pre-armed.
     utccp_done_state = PipelineState.start(phase=0)
+    acquired_batch = cutlass.Int32(-1)
 
     while is_valid_tile > cutlass.Int32(0):
         read_tile_id_arrive(sched.mb_read_tile_id.subview(sched_state.idx), CGA_SIZE)
@@ -1177,6 +1208,11 @@ def _tmaldg_warp(
         kv_block_base = kv_super_idx * cutlass.Int32(_KV_BLOCK_ROWS)
         eff_seqlen_q, eff_seqlen_kv = _eff_lengths(seq_kv_lens_tensor, batch_idx, batch_base, seqlen_q_real, seqlen_kv_real, ctx)
         q_lo, q_hi = _q_loop_bounds(kv_block_base, seqlen_q, eff_seqlen_q, eff_seqlen_kv)
+        if cutlass.const_expr(_THD and physical_origins):
+            if batch_idx != acquired_batch:
+                for _slot in cutlass.range_constexpr(THD_INPUT_SLOTS):
+                    tma_tensormap_acquire(_thd_map_ptr(meta, n_batch, _input_map_slot(_slot, batch_idx, n_batch, True)))
+                acquired_batch = batch_idx
 
         # ---- K + V, once per kv block ----
         bars.mb_dv_stg_empty.wait(dv_stg_empty_state.phase, spin=SPIN_RING_WAITS)
@@ -1185,7 +1221,18 @@ def _tmaldg_warp(
         bars.mb_k_full[k_empty_state.idx].arrive(n_bytes=kTmaTransactionBytes, pred=is_leader & nvvm.elect_sync())
         tma_load_tile(
             sK[k_empty_state.idx],
-            tma_k(cutlass.Int32(0), kv_head_idx, kv_block_base + K_ROW_OFFSET_PEER + kv_seq_off, tma_batch),
+            _load_src(
+                tma_k_desc,
+                meta,
+                n_batch,
+                THD_K_SLOT,
+                batch_idx,
+                physical_origins,
+                cutlass.Int32(0),
+                kv_head_idx,
+                kv_block_base + K_ROW_OFFSET_PEER + kv_seq_off,
+                tma_batch,
+            ),
             bars.mb_k_full[k_empty_state.idx].smem_ptr,
             cta_group=CFG.CTA_MMA,
             mcast_mask=tma_mcast_mask,
@@ -1197,7 +1244,18 @@ def _tmaldg_warp(
         bars.mb_v_full[v_empty_state.idx].arrive(n_bytes=vTmaTransactionBytes, pred=is_leader & nvvm.elect_sync())
         tma_load_tile(
             sV[v_empty_state.idx],
-            tma_v(cutlass.Int32(0), kv_head_idx, kv_block_base + K_ROW_OFFSET_PEER + kv_seq_off, tma_batch),
+            _load_src(
+                tma_v_desc,
+                meta,
+                n_batch,
+                THD_V_SLOT,
+                batch_idx,
+                physical_origins,
+                cutlass.Int32(0),
+                kv_head_idx,
+                kv_block_base + K_ROW_OFFSET_PEER + kv_seq_off,
+                tma_batch,
+            ),
             bars.mb_v_full[v_empty_state.idx].smem_ptr,
             cta_group=CFG.CTA_MMA,
             mcast_mask=tma_mcast_mask,
@@ -1220,7 +1278,18 @@ def _tmaldg_warp(
             bars.mb_q_full[q_empty_state.idx].arrive(n_bytes=qTmaTransactionBytes, pred=is_leader & nvvm.elect_sync())
             tma_load_tile(
                 sQ[q_empty_state.idx],
-                tma_q(cutlass.Int32(0), full_head, q_row_base + Q_ROW_OFFSET_PEER + q_seq_off, tma_batch),
+                _load_src(
+                    tma_q_desc,
+                    meta,
+                    n_batch,
+                    THD_Q_SLOT,
+                    batch_idx,
+                    physical_origins,
+                    cutlass.Int32(0),
+                    full_head,
+                    q_row_base + Q_ROW_OFFSET_PEER + q_seq_off,
+                    tma_batch,
+                ),
                 bars.mb_q_full[q_empty_state.idx].smem_ptr,
                 cta_group=CFG.CTA_MMA,
                 mcast_mask=tma_mcast_mask,
@@ -1232,7 +1301,18 @@ def _tmaldg_warp(
             bars.mb_do_full[do_empty_state.idx].arrive(n_bytes=dOTmaTransactionBytes, pred=is_leader & nvvm.elect_sync())
             tma_load_tile(
                 sdO[do_empty_state.idx],
-                tma_do(cutlass.Int32(0), full_head, q_row_base + Q_ROW_OFFSET_PEER + q_seq_off, tma_batch),
+                _load_src(
+                    tma_do_desc,
+                    meta,
+                    n_batch,
+                    THD_DO_SLOT,
+                    batch_idx,
+                    physical_origins,
+                    cutlass.Int32(0),
+                    full_head,
+                    q_row_base + Q_ROW_OFFSET_PEER + q_seq_off,
+                    tma_batch,
+                ),
                 bars.mb_do_full[do_empty_state.idx].smem_ptr,
                 cta_group=CFG.CTA_MMA,
                 mcast_mask=tma_mcast_mask,
@@ -1244,7 +1324,9 @@ def _tmaldg_warp(
             bars.mb_dodv_full[dodv_empty_state.idx].arrive(n_bytes=dOdvTmaTransactionBytes, pred=is_leader & nvvm.elect_sync())
             tma_load_tile(
                 sdO_dv[dodv_empty_state.idx],
-                tma_do_dv(DO_DV_OFFSET_PEER, full_head, q_row_base + q_seq_off, tma_batch),
+                _load_src(
+                    tma_do_dv_desc, meta, n_batch, THD_DODV_SLOT, batch_idx, physical_origins, DO_DV_OFFSET_PEER, full_head, q_row_base + q_seq_off, tma_batch
+                ),
                 bars.mb_dodv_full[dodv_empty_state.idx].smem_ptr,
                 cta_group=CFG.CTA_MMA,
                 mcast_mask=tma_mcast_mask,
@@ -1261,7 +1343,7 @@ def _tmaldg_warp(
         full_head = cute.arch.make_warp_uniform(head_idx + head_base)
         kv_head_idx = cute.arch.make_warp_uniform(full_head // qh_per_kh)
         full_batch = cute.arch.make_warp_uniform(batch_idx + batch_base)
-        ctx = _seq_ctx(seq_kv_lens_tensor, batch_idx, n_batch, seqlen_q_real, seqlen_kv_real)
+        ctx = _seq_ctx(seq_kv_lens_tensor, batch_idx, n_batch, seqlen_q_real, seqlen_kv_real, physical_origins)
         q_seq_off, kv_seq_off, tma_batch = _thd_tma_offsets(ctx, full_batch)
         sched_state = advance(sched_state, CFG.SCHEDULER_STAGES)
 
@@ -1714,6 +1796,7 @@ def _tmastg_warp(
     head_base,
     batch_base,
     cta_in_pair,
+    physical_origins: cutlass.Constexpr = False,
 ) -> None:
     """TMA-store warp (both CTAs): per q tile the dS slot -> workspace [B_chunk, H_chunk, S_kv, S_q]
     (wait mb_ds_smem_full -> store -> commit / wait -> arrive mb_ds_smem_empty); per kv block dV ->
@@ -1733,10 +1816,11 @@ def _tmastg_warp(
     """
     tma_dv = GmemTileTma(tma_dv_desc)
     tma_ds = GmemTileTma(tma_ds_desc)
+    dv_slot_base = _dv_slot_base(n_batch, physical_origins)
     if cutlass.const_expr(_THD):
         # Acquire EVERY dV slot once (the fence's size operand is one descriptor: acquiring the base orders slot 0 alone).
         for _s in cutlass.range(0, n_batch, 1, unroll=1):
-            tma_tensormap_acquire(_thd_map_ptr(seq_kv_lens_tensor, n_batch, cutlass.Int32(THD_DV_SLOT_BASE) + _s))
+            tma_tensormap_acquire(_thd_map_ptr(seq_kv_lens_tensor, n_batch, dv_slot_base + _s))
 
     kv_super_idx, head_idx, batch_idx = _boot_tile(sched, seq_kv_lens_tensor, n_batch, n_qh_grid)
     full_batch = cute.arch.make_warp_uniform(batch_idx + batch_base)
@@ -1779,7 +1863,7 @@ def _tmastg_warp(
                 tma_store_tile(
                     sdV[0],
                     tma_slice_runtime_desc(
-                        _thd_map_ptr(seq_kv_lens_tensor, n_batch, cutlass.Int32(THD_DV_SLOT_BASE) + batch_idx),
+                        _thd_map_ptr(seq_kv_lens_tensor, n_batch, dv_slot_base + batch_idx),
                         cutlass.Int32(0),
                         head_idx + head_base,
                         kv_block_base + KV_ROW_OFFSET_PEER,
@@ -1822,6 +1906,8 @@ def _scheduler_stats_warp(
     n_qh_grid,
     head_base,
     batch_base,
+    thd_origins=None,
+    stats_origin_row: cutlass.Constexpr = -1,
 ) -> None:
     """Persistent tile scheduler (CLC try_cancel protocol) FUSED with the lse / do_dot prefetch.
 
@@ -1848,7 +1934,8 @@ def _scheduler_stats_warp(
     CTA's ``tile_id_smem`` slot by DSMEM stores that complete each target's own mbarrier's 16
     transaction bytes -- the two waits and the payload decode are the SAME sites as the CLC arm,
     so every ring count and ``_RING_WAIT_SITES`` stay as they are.  No CLC try_cancel under THD:
-    the grid is occupancy-sized and the work list is a device value.
+    the grid is occupancy-sized and the work list is a device value.  Under physical origins the
+    Stats row is the Stats port's own origin plus ``q_col``; delta stays at the packed row.
     """
     lse_arr = cutlass.make_array_view(lse_tensor)
     dot_arr = cutlass.make_array_view(do_dot_tensor)
@@ -1858,6 +1945,7 @@ def _scheduler_stats_warp(
 
     cur_kv_super, cur_head, cur_batch = _boot_tile(sched, seq_kv_lens_tensor, n_batch, n_qh_grid)
     ctx = _seq_ctx(seq_kv_lens_tensor, cur_batch, n_batch, seqlen_q_real, seqlen_kv_real)
+    stats_base = _stats_origin(thd_origins, stats_origin_row, cur_batch, n_batch)
     if cutlass.const_expr(_THD):
         _ctr_ptr = Pointer(seq_kv_lens_tensor.iterator.raw_ptr(), dtype=cutlass.Int32) + (cutlass.Int32(4) * n_batch + cutlass.Int32(3))
         _live_off = cutlass.Int32(4) * n_batch + cutlass.Int32(2)
@@ -1888,10 +1976,14 @@ def _scheduler_stats_warp(
                     col_abs = q_col_base + col
                     valid = col_abs < eff_seqlen_q
                     row_pk = cutlass.Int32(arith.select(valid.ir_value(), (ctx[0] + col_abs).ir_value(), cutlass.Int32(0).ir_value()))
-                    if cutlass.const_expr(len(lse_tensor.shape) == 2):
-                        lse_v = lse_arr[row_pk, cur_full_head]
+                    if cutlass.const_expr(thd_origins is not None and stats_origin_row >= 0):
+                        lse_row = cutlass.Int32(arith.select(valid.ir_value(), (stats_base + col_abs).ir_value(), cutlass.Int32(0).ir_value()))
                     else:
-                        lse_v = lse_arr[cutlass.Int32(0), cur_full_head, row_pk]
+                        lse_row = row_pk
+                    if cutlass.const_expr(len(lse_tensor.shape) == 2):
+                        lse_v = lse_arr[lse_row, cur_full_head]
+                    else:
+                        lse_v = lse_arr[cutlass.Int32(0), cur_full_head, lse_row]
                     dot_v = dot_arr[cutlass.Int32(0), cur_full_head, row_pk]
                     lse_s = cutlass.Float32(arith.select(valid.ir_value(), (lse_v * log2e).ir_value(), cutlass.Float32(float("inf")).ir_value()))
                     dot_s = cutlass.Float32(arith.select(valid.ir_value(), (dot_v * attn_scale).ir_value(), cutlass.Float32(0.0).ir_value()))
@@ -1958,6 +2050,7 @@ def _scheduler_stats_warp(
         is_valid = cute.arch.make_warp_uniform(nxt_v)
         cur_kv_super, cur_head, cur_batch = _decode_tile_words(sched, nxt_t0, nxt_t1, seq_kv_lens_tensor, n_batch, n_qh_grid)
         ctx = _seq_ctx(seq_kv_lens_tensor, cur_batch, n_batch, seqlen_q_real, seqlen_kv_real)
+        stats_base = _stats_origin(thd_origins, stats_origin_row, cur_batch, n_batch)
         state = advance(state, CFG.SCHEDULER_STAGES)
 
 
@@ -1968,6 +2061,9 @@ def _scheduler_stats_warp(
 
 def _tma_swz(byte_w: int):
     return tmap.TensorMapSwizzle.s128b if byte_w == 128 else tmap.TensorMapSwizzle.s64b if byte_w == 64 else tmap.TensorMapSwizzle.s32b
+
+
+assert THD_SETUP_THREADS // 32 > THD_INPUT_SLOTS + 1, "the physical-origin setup gives each map array its own warp"
 
 
 @cute.kernel
@@ -1985,6 +2081,9 @@ def _thd_setup_kernel(
     n_qh: cutlass.Int32,  # the LAUNCH's head count (QH_CHUNK): the unit total is per launch
     n_clusters: cutlass.Int32,
     dv_row_stride: cutlass.Int64,  # dV's token stride in ELEMENTS
+    input_tensors,  # (q, do, do, k, v): the packed tensors the per-sequence input maps are based on (physical origins)
+    thd_origins,
+    thd_origin_rows: cutlass.Constexpr,
 ) -> None:
     """This kernel's OWN THD descriptors and per-launch scheduler words, from the metadata the chain's setup launch wrote.
 
@@ -1998,6 +2097,9 @@ def _thd_setup_kernel(
     * the whole block: ``live`` = the unit total of THIS launch (``ceil(s_kv[b] / 256) * n_qh`` summed) and the claim counter
       reset to the cluster count.  Per LAUNCH, not per execute: a head-chunked THD chain would otherwise claim past its
       live total on the second chunk and hand out dead units on the first.
+    Under physical origins (``thd_origins``) the five shared maps become extent-1 fallbacks for empty / dead units, every
+    input port gets one clipped map per sequence based at that port's own origin, and the dV maps move past them and
+    take dV's origin.  The compact prefixes still give every sequence's length.
     The kernel boundary orders all of it before the main launch reads it.
     """
     tidx, _, _ = cute.arch.thread_idx()
@@ -2005,29 +2107,59 @@ def _thd_setup_kernel(
     warp = cutlass.Int32(tidx) // cutlass.Int32(32)
     meta = cutlass.make_array_view(meta_t)
     cu_k0 = cutlass.Int32(2) * n_batch + cutlass.Int32(1)
+    physical = thd_origins is not None
     if nvvm.elect_sync():
         if warp == cutlass.Int32(0):
             t_q = cute.math.max(cutlass.Int32(meta[cutlass.Int32(2) * n_batch]), cutlass.Int32(1))  # cu_q[B]
             t_kv = cute.math.max(cutlass.Int32(meta[cutlass.Int32(3) * n_batch + cutlass.Int32(1)]), cutlass.Int32(1))  # cu_k[B]
+            if cutlass.const_expr(physical):
+                t_q = cutlass.Int32(1)
+                t_kv = cutlass.Int32(1)
             emit_clamped_desc(tma_q_desc, maps_t, cutlass.Int32(THD_Q_SLOT), t_q, seq_ord=_THD_SEQ_ORD)
             emit_clamped_desc(tma_do_desc, maps_t, cutlass.Int32(THD_DO_SLOT), t_q, seq_ord=_THD_SEQ_ORD)
             emit_clamped_desc(tma_do_dv_desc, maps_t, cutlass.Int32(THD_DODV_SLOT), t_q, seq_ord=_THD_SEQ_ORD)
             emit_clamped_desc(tma_k_desc, maps_t, cutlass.Int32(THD_K_SLOT), t_kv, seq_ord=_THD_SEQ_ORD)
             emit_clamped_desc(tma_v_desc, maps_t, cutlass.Int32(THD_V_SLOT), t_kv, seq_ord=_THD_SEQ_ORD)
-        emit_seq_descs(
-            tma_dv_desc,
-            maps_t,
-            meta,
-            cu_k0,
-            dv_tensor,
-            n_batch,
-            dv_row_stride,
-            seq_ord=_THD_SEQ_ORD,
-            slot_base=THD_DV_SLOT_BASE,
-            first_batch=warp,
-            batch_step=cutlass.Int32(nthreads) // 32,
-        )
+        if cutlass.const_expr(not physical):
+            emit_seq_descs(
+                tma_dv_desc,
+                maps_t,
+                meta,
+                cu_k0,
+                dv_tensor,
+                n_batch,
+                dv_row_stride,
+                seq_ord=_THD_SEQ_ORD,
+                slot_base=_dv_slot_base(n_batch, physical),
+                first_batch=warp,
+                batch_step=cutlass.Int32(nthreads) // 32,
+            )
         nvvm.fence_proxy_release(nvvm.MemScope.GPU, from_proxy=nvvm.Proxy.GENERIC, to_proxy=nvvm.Proxy.TENSORMAP)
+    if cutlass.const_expr(physical):
+        # One warp per map array (warp 0 keeps the fallbacks) and every lane a writer: these maps are on the
+        # critical path of each execute.
+        lane = cutlass.Int32(tidx) & cutlass.Int32(31)
+        descs = (tma_q_desc, tma_do_desc, tma_do_dv_desc, tma_k_desc, tma_v_desc, tma_dv_desc)
+        tensors = (*input_tensors, dv_tensor)
+        rows = (thd_origin_rows[0], thd_origin_rows[4], thd_origin_rows[4], thd_origin_rows[1], thd_origin_rows[2], thd_origin_rows[7])
+        for arr in cutlass.range_constexpr(THD_INPUT_SLOTS + 1):
+            if warp == cutlass.Int32(arr + 1):
+                emit_seq_descs(
+                    descs[arr],
+                    maps_t,
+                    meta,
+                    n_batch if cutlass.const_expr(arr < 3) else cu_k0,
+                    tensors[arr],
+                    n_batch,
+                    dv_row_stride if cutlass.const_expr(arr == THD_INPUT_SLOTS) else cutlass.Int64(tensors[arr].stride[1]),
+                    seq_ord=_THD_SEQ_ORD,
+                    slot_base=_dv_slot_base(n_batch, physical) if cutlass.const_expr(arr == THD_INPUT_SLOTS) else THD_INPUT_SLOTS + arr * n_batch,
+                    first_batch=lane,
+                    batch_step=32,
+                    origins=thd_origins,
+                    origin_row=rows[arr],
+                )
+                nvvm.fence_proxy_release(nvvm.MemScope.GPU, from_proxy=nvvm.Proxy.GENERIC, to_proxy=nvvm.Proxy.TENSORMAP)
     cute.arch.barrier()
     write_thd_work_prefix(
         meta, n_batch, n_qh, cutlass.Int32(_KV_BLOCK_ROWS), n_clusters, cutlass.Int32(tidx), 1, cu0=cu_k0, prefix0=THD_BWD_WORK_PREFIX_OFF(n_batch)
@@ -2038,7 +2170,7 @@ _thd_setup_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 
 
 @cute.jit
-def _host(
+def _host_chain(
     q_tensor: cute.Tensor,  # [B, S_q, H_q, d]          THD: packed [1, T_q, H_q, d]
     do_tensor: cute.Tensor,  # [B, S_q, H_q, d_v]       THD: packed [1, T_q, H_q, d_v]
     k_tensor: cute.Tensor,  # [B, S_kv, H_kv, d]        THD: packed [1, T_kv, H_kv, d]
@@ -2053,6 +2185,8 @@ def _host(
     head_base: cutlass.Int32,
     batch_base: cutlass.Int32,
     stream: _cuda_driver.CUstream = None,
+    thd_origins=None,  # THD physical origins: Int64 [9, B] in ``prepared_sm107.THD_ORIGIN_PORTS`` row order
+    thd_origin_rows: cutlass.Constexpr = (-1,) * 9,
 ) -> None:
     B, QH, KH, SQ, SKV, QH_CHUNK, B_CHUNK, SQ_REAL, SKV_REAL = problem_size[:9]
     # THD: the persistent grid's cluster count (an UPPER bound on the live units; dead initial units are legal).  Plain
@@ -2109,7 +2243,7 @@ def _host(
         _maps_off_bytes = THD_BWD_MAPS_OFF(B) * 4
         _maps = cute.make_tensor(
             cute.make_ptr(cutlass.Int64, seq_kv_lens_tensor.iterator.toint() + cutlass.Int64(_maps_off_bytes), cute.AddressSpace.gmem, assumed_align=128),
-            cute.make_layout(((THD_INPUT_SLOTS + B) * TENSOR_MAP_QWORDS,), stride=(1,)),
+            cute.make_layout((THD_MAP_SLOTS(B, thd_origins is not None) * TENSOR_MAP_QWORDS,), stride=(1,)),
         )
         # Ahead of the main launch, on the same stream: kernel-boundary ordering makes the descriptors and the per-launch
         # live / ctr visible to it.
@@ -2127,6 +2261,9 @@ def _host(
             cutlass.Int32(QH_CHUNK),
             cutlass.Int32(N_THD_UNITS),
             cutlass.Int64(dv_tensor.stride[1]),
+            (q_tensor, do_tensor, do_tensor, k_tensor, v_tensor),
+            thd_origins,
+            thd_origin_rows,
         ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
     elif cutlass.const_expr(CFG.SCHEDULER_POLICY == SCHED_NATURAL):
         grid_shape = (kv_blocks * CFG.CGA_M, QH_CHUNK, B_CHUNK)
@@ -2158,12 +2295,53 @@ def _host(
         attn_scale_log2e,
         head_base,
         batch_base,
+        thd_origins,
+        thd_origin_rows,
     ).launch(
         grid=grid_shape,
         block=[CFG.THREADS_PER_CTA, 1, 1],
         cluster=(CFG.CGA_M, CFG.CGA_N, 1),
         stream=stream,
     )
+
+
+@cute.jit
+def _host(
+    q_tensor: cute.Tensor,
+    do_tensor: cute.Tensor,
+    k_tensor: cute.Tensor,
+    v_tensor: cute.Tensor,
+    dv_tensor: cute.Tensor,
+    ds_tensor: cute.Tensor,
+    lse_tensor: cute.Tensor,
+    do_dot_tensor: cute.Tensor,
+    seq_kv_lens_tensor: cute.Tensor,
+    problem_size: tuple,
+    attn_scale: cutlass.Float32,
+    head_base: cutlass.Int32,
+    batch_base: cutlass.Int32,
+    stream: _cuda_driver.CUstream = None,
+) -> None:
+    """The exported frame without THD origins (``_host_chain``'s documented ABI)."""
+    _host_chain(
+        q_tensor,
+        do_tensor,
+        k_tensor,
+        v_tensor,
+        dv_tensor,
+        ds_tensor,
+        lse_tensor,
+        do_dot_tensor,
+        seq_kv_lens_tensor,
+        problem_size,
+        attn_scale,
+        head_base,
+        batch_base,
+        stream,
+    )
+
+
+_host_origins = _host_chain
 
 
 @lru_cache(maxsize=None)
@@ -2180,6 +2358,7 @@ def compile(  # noqa: A001
     thd_units: int = 0,
     sq_env: int = 0,
     lse_token_major: bool = False,
+    origin_rows: tuple | None = None,
 ) -> Callable:
     """Compile the main kernel with ALL extents concrete (pins the TMA strides); see '## Launch ABI'.
 
@@ -2192,9 +2371,12 @@ def compile(  # noqa: A001
     itself): ``b`` is the SEQUENCE count, ``sq`` / ``skv`` the packed token CAPACITIES (any
     positive value, no tile rule), ``sq_env`` (default ``sq``) the q envelope the workspace
     columns are padded from, ``thd_units`` (default: the unit upper bound) the persistent grid's
-    cluster count, ``lse_token_major`` the Stats packing (rank 2 ``(T, H)`` vs rank 3 ``(1, H, T)``).
+    cluster count, ``lse_token_major`` the Stats packing (rank 2 ``(T, H)`` vs rank 3 ``(1, H, T)``),
+    ``origin_rows`` (THD only) the nine per-port origin rows of a physical-origins plan (``-1``: the port has none).
     """
     _cache_key = _template_key(globals(), locals(), "compile")
+    if origin_rows is not None and (not _THD or len(origin_rows) != 9):
+        raise ValueError("physical origins require a THD rendering and nine per-port row declarations")
     if qh_chunk == 0:
         qh_chunk = qh
     if b_chunk == 0:
@@ -2241,7 +2423,7 @@ def compile(  # noqa: A001
             fake_lse = cute.runtime.make_fake_compact_tensor(cutlass.Float32, (1, qh, sq), stride_order=(2, 1, 0), assumed_align=16)
         fake_do_dot = cute.runtime.make_fake_compact_tensor(cutlass.Float32, (1, qh, -(-sq // 128) * 128), stride_order=(2, 1, 0), assumed_align=16)
         fake_seq_kv_lens = cute.runtime.make_fake_compact_tensor(
-            cutlass.Int32, (THD_BWD_MAPS_META_WORDS(b, THD_MAP_SLOTS(b)),), stride_order=(0,), assumed_align=128
+            cutlass.Int32, (THD_BWD_MAPS_META_WORDS(b, THD_MAP_SLOTS(b, origin_rows is not None)),), stride_order=(0,), assumed_align=128
         )
         problem = (b, qh, kh, sq_pad, ws_rows, qh_chunk, 1, sq_env, skv, thd_units)
     else:
@@ -2256,8 +2438,14 @@ def compile(  # noqa: A001
         fake_do_dot = cute.runtime.make_fake_compact_tensor(cutlass.Float32, (b, qh, sq), stride_order=(2, 1, 0), assumed_align=16)
         fake_seq_kv_lens = cute.runtime.make_fake_compact_tensor(cutlass.Int32, (b,), stride_order=(0,), assumed_align=16)
         problem = (b, qh, kh, sq, skv, qh_chunk, b_chunk, sq_real, skv_real)
+    origin_args = {}
+    if origin_rows is not None:
+        origin_args = dict(
+            thd_origins=cute.runtime.make_fake_compact_tensor(cutlass.Int64, (9, b), stride_order=(1, 0), assumed_align=16),
+            thd_origin_rows=tuple(origin_rows),
+        )
     return _compile_cached(
-        _host,
+        _host_origins if origin_rows is not None else _host,
         fake_q,
         fake_do,
         fake_k,
@@ -2272,6 +2460,7 @@ def compile(  # noqa: A001
         cutlass.Int32(0),  # head_base
         cutlass.Int32(0),  # batch_base
         stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
+        **origin_args,
         options="--enable-tvm-ffi",
         cache_key=_cache_key,
         symbol="frost_sdpa_bwd_d256_f16",

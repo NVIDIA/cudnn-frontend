@@ -215,6 +215,7 @@ _CASES = [
     pytest.param(dict(lengths=True, padded=True, skv=1025, split=1), id="e4-bf16-empty-q-kv-strides"),
     pytest.param(dict(stats=False, amax=False, split=1), id="e4-bf16-unsplit-no-stats-amax"),
     pytest.param(dict(stats=True, amax=False, split=3), id="e4-bf16-split3-no-amax"),
+    pytest.param(dict(sq=2, group=3, split=3), id="e4-bf16-q2-g3-whole-group"),
 ]
 
 
@@ -461,7 +462,8 @@ def test_domain(cc):
         assert engines.effective_swap_abs(caps, replace(facts, **change), knobs) == frozenset(), change
     for change in (dict(cga=2), dict(cga=None), dict(tile_n=64)):
         assert engines.effective_swap_abs(caps, facts, replace(knobs, **change)) == frozenset(), change
-    assert actual_mismatch(replace(facts, h_q=6), knobs) is not None, "G3 remains outside common packing contract"
+    whole_group = actual_mismatch(replace(facts, h_q=6), knobs)
+    assert whole_group is None, whole_group  # G3 packs whole: three live columns of eight
     assert actual_mismatch(replace(facts, padded=True), knobs) is not None, "D128 padded splits retain their common decline"
 
 

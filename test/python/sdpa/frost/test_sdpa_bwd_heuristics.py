@@ -5,6 +5,7 @@
 row lists exactly one entry, and the entry spells the tiles the lowering would
 pick when handed no knobs -- so a recorded (engine_id, knobs) pins the kernel."""
 
+import dataclasses
 import pytest
 
 import cudnn
@@ -356,3 +357,44 @@ def test_sm120_short_square_split_preserves_other_phases(sq, sk, phase):
     from cudnn.sdpa import placement_table as pt
 
     assert pt.class_key("sdpa_bwd_sm120", _facts(s_q=sq, s_kv=sk))[4] == phase
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("d, cc", [(128, (10, 0)), (128, (10, 3)), (128, (10, 7)), (256, (10, 0))])
+def test_thd_lead_boxes_on_capacity_shaped_declarations(monkeypatch, d, cc):
+    """A THD graph whose S_q spans the whole declared token total over a bucketed batch (TransformerEngine's backward:
+    B = 32, S_q = token capacity) trails the backend in the d256 lead box and leads in the d128 box (the d128 grids follow
+    the packed totals). The same tokens declared with S_q the longest sequence lead in both, however wide the batch, and so
+    does a single sequence spanning the total. Through propose(), the plan list a framework gets: for d256 the backend comes
+    first from the box's minimum batch on, with the FROST plans still offered behind it, and FROST leads one sequence below
+    it; for d128 FROST leads at B = 32."""
+    from cudnn.engines.heuristics import is_backend_block, is_last_resort
+    from cudnn.sdpa.bwd import heuristics
+    from cudnn.sdpa.bwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == ("sdpa_bwd_sm100_d128" if d == 128 else "sdpa_bwd_sm100_d256"))
+    defers = d == 256
+    cap = 8192
+
+    def leads(b, s_q, total):
+        f = _facts(device_cc=cc, d_qk=d, d_v=d, dtype=cudnn.data_type.BFLOAT16, h_q=16, h_kv=4, b=b, s_q=s_q, s_kv=s_q, thd=True, padded=True)
+        return heuristics._leads(spec, dataclasses.replace(f, max_total_seq_len_q=total, max_total_seq_len_kv=total))
+
+    assert leads(32, cap, cap) != defers  # TransformerEngine's declaration
+    assert leads(8, 1024, 7 * 1024) and leads(48, 1024, 7 * 1024)  # S_q = the longest sequence
+    assert leads(1, cap, cap)  # one sequence spanning the total
+
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+
+    def order(b):
+        f = _facts(device_cc=cc, d_qk=d, d_v=d, dtype=cudnn.data_type.BFLOAT16, h_q=16, h_kv=4, b=b, s_q=cap, s_kv=cap, thd=True, padded=True)
+        f = dataclasses.replace(f, max_total_seq_len_q=cap, max_total_seq_len_kv=cap)
+        return ["backend" if is_backend_block(p) else "last_resort" if is_last_resort(p) else "frost" for p in heuristics.propose("A", f, _OFFERED)]
+
+    if not defers:
+        assert order(32)[0] == "frost", order(32)
+        return
+    k = heuristics.SM100_D256_CAPACITY_MIN_B
+    at_k, below = order(k), order(k - 1)
+    assert at_k[0] == "backend" and "frost" in at_k, at_k
+    assert below[0] == "frost", below

@@ -67,6 +67,16 @@ class CfgD256Decode:
     THREADS_PER_CTA: int = 6 * 32
 
 
+@dataclass(frozen=True)
+class CfgD256DecodeBI(CfgD256Decode):
+    """The SM100 batch-invariant class's decode placement (TemplateParams.batch_invariant): the absolute chunk in tiles
+    and the class's rescale threshold. A subclass, so the records that extend CfgD256Decode keep their own fields."""
+
+    BI: int = 1
+    BI_CHUNK_TILES: int = 0
+    BI_THRESHOLD: float = 0.0
+
+
 def _validate_cfg_d256_decode(cfg: CfgD256Decode, q_tiles: Tuple[int, ...] = _D256_DECODE_Q_TILES) -> None:
     """``q_tiles`` (appended): the tile widths the CALLING arch line compiles -- the Blackwell set by default; the
     cc 10.7 factory passes its own (config_sm107._D256_DECODE_Q_TILES_SM107, which adds the 64-column tile the 320 KiB
@@ -100,6 +110,17 @@ def _validate_cfg_d256_decode(cfg: CfgD256Decode, q_tiles: Tuple[int, ...] = _D2
     for ok, msg in checks:
         if not ok:
             raise ValueError(msg)
+
+
+def _bi_fields(params: TemplateParams, head_dim: int) -> dict:
+    if not params.batch_invariant:
+        return {}
+    from cudnn.sdpa.fwd.config_common import rescale_threshold
+    from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q.batch_invariant import chunk_tiles
+
+    if head_dim not in (128, 256) or params.decode_q_tile != 16 or not params.paged_kv or getattr(params, "decode_live_columns", 0) != 8:
+        raise ValueError("swap-AB batch-invariant: the D128 envelope or D256, 16-row tile, eight live columns over paged K/V")
+    return dict(BI_CHUNK_TILES=chunk_tiles(head_dim), BI_THRESHOLD=rescale_threshold(params.dtype_qkv))
 
 
 def make_cfg_d256_decode(params: TemplateParams, q_tiles: Tuple[int, ...] = _D256_DECODE_Q_TILES) -> Tuple[CfgD256Decode, TmaIters]:
@@ -146,7 +167,8 @@ def make_cfg_d256_decode(params: TemplateParams, q_tiles: Tuple[int, ...] = _D25
     decode_head_dim = getattr(params, "decode_head_dim", 256)
     if decode_head_dim not in (128, 256):
         raise ValueError("swap-AB decode: head-dimension envelope must be 128 or 256")
-    cfg = CfgD256Decode(
+    bi = _bi_fields(params, decode_head_dim)
+    cfg = (CfgD256DecodeBI if bi else CfgD256Decode)(
         TILE_K=decode_head_dim,
         TILE_O=decode_head_dim,
         N_Q=int(params.decode_q_tile),
@@ -173,6 +195,7 @@ def make_cfg_d256_decode(params: TemplateParams, q_tiles: Tuple[int, ...] = _D25
         QH_PER_KH=int(params.qh_per_kh),
         PAGED_KV=int(params.paged_kv),
         PAGE_SIZE=int(params.page_size),
+        **bi,
     )
     _validate_cfg_d256_decode(cfg, q_tiles)
     return cfg, _tma_iters(cfg)

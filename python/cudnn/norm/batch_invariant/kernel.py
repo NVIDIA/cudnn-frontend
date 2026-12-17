@@ -30,6 +30,7 @@ its granules (the engine checks both), so each granule is one aligned access.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Optional
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -73,6 +74,8 @@ class KernelConfig:
     stages: int
     x_regs: bool
     cluster: int
+    #: Rows per token: row ``r`` lies at ``(r // heads) * token stride + (r % heads) * head stride``.
+    heads: int = 1
 
     @property
     def cta_threads(self) -> int:
@@ -119,7 +122,7 @@ class KernelConfig:
         return min(4, self.vector * ELEMENT_BYTES[self.w_dtype])
 
 
-def make_config(cls: RmsNormClass, knobs: Knobs, w_dtype: str, out_dtype: str, with_rstd: bool) -> KernelConfig:
+def make_config(cls: RmsNormClass, knobs: Knobs, w_dtype: str, out_dtype: str, with_rstd: bool, heads: int = 1) -> KernelConfig:
     return KernelConfig(
         hidden=cls.hidden,
         vector=cls.vector,
@@ -138,7 +141,21 @@ def make_config(cls: RmsNormClass, knobs: Knobs, w_dtype: str, out_dtype: str, w
         stages=knobs.stages,
         x_regs=knobs.x_regs,
         cluster=knobs.cluster,
+        heads=heads,
     )
+
+
+@cute.jit
+def _row_offset(cfg: cutlass.Constexpr, row, token_stride, head_stride):
+    """Element offset of row ``row``: ``row * token_stride``, or with ``heads`` rows per token
+    ``(row // heads) * token_stride + (row % heads) * head_stride``."""
+    offset = Int64(row) * token_stride
+    if cutlass.const_expr(cfg.heads > 1):
+        # Rows are never negative, and unsigned division by the constant head count skips the sign corrections of
+        # signed division; the kernel issues near its instruction limit on short rows.
+        r = cutlass.Uint32(row)
+        offset = Int64(r // cfg.heads) * token_stride + Int64(r % cfg.heads) * head_stride
+    return offset
 
 
 @cute.jit
@@ -174,7 +191,7 @@ def _load_words(ptr, offset, count: cutlass.Constexpr, out, out_base: cutlass.Co
 
 
 @cute.jit
-def _stage_rows(cfg: cutlass.Constexpr, xbuf, buf, x_ptr, x_stride, gi, rows, r_in, t, lo):
+def _stage_rows(cfg: cutlass.Constexpr, xbuf, buf, x_ptr, x_stride, x_head_stride, gi, rows, r_in, t, lo):
     """Start copying the granules this thread owns of row group ``gi`` into buffer ``buf``, as one commit group.
 
     Every thread commits a group, possibly empty, so ``cp.async.wait_group`` counts alike in all threads.
@@ -187,7 +204,7 @@ def _stage_rows(cfg: cutlass.Constexpr, xbuf, buf, x_ptr, x_stride, gi, rows, r_
     # cp.async.cg copies 16 bytes only; smaller granules go through L1.
     modifier: cutlass.Constexpr = "cg" if cfg.x_align == VECTOR_BYTES else "ca"
     if gi * R < rows:
-        x_base = Int64(cutlass.min(gi * R + r_in, rows - 1)) * x_stride
+        x_base = _row_offset(cfg, cutlass.min(gi * R + r_in, rows - 1), x_stride, x_head_stride)
         s_base = (buf * R + r_in) * cfg.staged_elements
         for i in cutlass.range_constexpr(cfg.lanes_per_thread):
             for j in cutlass.range_constexpr(cfg.granules_per_lane):
@@ -251,7 +268,9 @@ def _wait_cluster(mbar, phase):
 
 
 @cute.jit
-def _row_group(cfg: cutlass.Constexpr, x_src, x_base, row, rows, rbuf, t, lane, r_in, xs, acc, ww, red, y_ptr, y_stride, rstd_out, eps, lo, mb, phase):
+def _row_group(
+    cfg: cutlass.Constexpr, x_src, x_base, row, rows, rbuf, t, lane, r_in, xs, acc, ww, red, y_ptr, y_stride, y_head_stride, rstd_out, eps, lo, mb, phase
+):
     """Reduce and store the row group whose rows this thread's row is read from ``x_src + x_base``; ``rbuf`` picks
     the group-sum buffer, whose mbarrier completes ``phase`` in a cluster."""
     T: cutlass.Constexpr = cfg.threads_per_row
@@ -330,7 +349,7 @@ def _row_group(cfg: cutlass.Constexpr, x_src, x_base, row, rows, rbuf, t, lane, 
                         rstd_out[row] = rstd
                 else:
                     rstd_out[row] = rstd
-        y_base = Int64(row) * y_stride
+        y_base = _row_offset(cfg, row, y_stride, y_head_stride)
         for i in cutlass.range_constexpr(K):
             for j in cutlass.range_constexpr(J):
                 lg = t + (i * T + j * CL)
@@ -363,6 +382,8 @@ def _rmsnorm_kernel(
     y_ld: Int64,
     eps: Float32,
     grid: Int32,
+    x_hs: Int64,
+    y_hs: Int64,
 ):
     T: cutlass.Constexpr = cfg.threads_per_row
     K: cutlass.Constexpr = cfg.lanes_per_thread
@@ -436,8 +457,15 @@ def _rmsnorm_kernel(
             _load_words(w_words, Int64(g * WPG), WPG, ww, (i * J + j) * WPG)
     x_stride = cute.assume(x_ld, divby=V)
     y_stride = cute.assume(y_ld, divby=V)
+    x_head_stride = x_hs
+    y_head_stride = y_hs
+    if cutlass.const_expr(cfg.heads > 1):
+        x_head_stride = cute.assume(x_hs, divby=V)
+        y_head_stride = cute.assume(y_hs, divby=V)
 
-    _walk_row_groups(cfg, x_ptr, x_stride, xbuf, gi, grid, rows, t, lane, r_in, xs, acc, ww, red, y_ptr, y_stride, rstd_out, eps, lo, mb)
+    _walk_row_groups(
+        cfg, x_ptr, x_stride, x_head_stride, xbuf, gi, grid, rows, t, lane, r_in, xs, acc, ww, red, y_ptr, y_stride, y_head_stride, rstd_out, eps, lo, mb
+    )
     if cutlass.const_expr(C > 1):
         # No CTA exits while a peer's push into it may still be in flight.
         cute.arch.cluster_arrive_relaxed(aligned=True)
@@ -448,28 +476,51 @@ _rmsnorm_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 
 
 @cute.jit
-def _walk_row_groups(cfg: cutlass.Constexpr, x_ptr, x_stride, xbuf, gi, grid, rows, t, lane, r_in, xs, acc, ww, red, y_ptr, y_stride, rstd_out, eps, lo, mb):
+def _walk_row_groups(
+    cfg: cutlass.Constexpr,
+    x_ptr,
+    x_stride,
+    x_head_stride,
+    xbuf,
+    gi,
+    grid,
+    rows,
+    t,
+    lane,
+    r_in,
+    xs,
+    acc,
+    ww,
+    red,
+    y_ptr,
+    y_stride,
+    y_head_stride,
+    rstd_out,
+    eps,
+    lo,
+    mb,
+):
     """The CTA's (or cluster's) row groups ``gi, gi + grid, ...``, each staged ``stages - 1`` groups ahead."""
     R: cutlass.Constexpr = cfg.rows_per_cta
     STG: cutlass.Constexpr = cfg.stages
     it = Int32(0)  # row groups this CTA has finished
     if cutlass.const_expr(STG > 0):
         for s in cutlass.range_constexpr(STG - 1):
-            _stage_rows(cfg, xbuf, Int32(s), x_ptr, x_stride, gi + s * grid, rows, r_in, t, lo)
+            _stage_rows(cfg, xbuf, Int32(s), x_ptr, x_stride, x_head_stride, gi + s * grid, rows, r_in, t, lo)
     while gi * R < rows:
         row = gi * R + r_in
-        x_base = Int64(cutlass.min(row, rows - 1)) * x_stride
+        x_base = _row_offset(cfg, cutlass.min(row, rows - 1), x_stride, x_head_stride)
         x_src = x_ptr
         if cutlass.const_expr(STG > 0):
             # The buffer refilled here was read by this thread one iteration ago.
-            _stage_rows(cfg, xbuf, (it + (STG - 1)) % STG, x_ptr, x_stride, gi + (STG - 1) * grid, rows, r_in, t, lo)
+            _stage_rows(cfg, xbuf, (it + (STG - 1)) % STG, x_ptr, x_stride, x_head_stride, gi + (STG - 1) * grid, rows, r_in, t, lo)
             cute.arch.cp_async_wait_group(STG - 1)  # this thread's copies of the current row group have landed
             x_src = xbuf.iterator
             x_base = ((it % STG) * R + r_in) * cfg.staged_elements
         phase = 0
         if cutlass.const_expr(cfg.cluster > 1):
             phase = (it // 2) % 2  # each buffer's mbarrier completes every second row group
-        _row_group(cfg, x_src, x_base, row, rows, it % 2, t, lane, r_in, xs, acc, ww, red, y_ptr, y_stride, rstd_out, eps, lo, mb, phase)
+        _row_group(cfg, x_src, x_base, row, rows, it % 2, t, lane, r_in, xs, acc, ww, red, y_ptr, y_stride, y_head_stride, rstd_out, eps, lo, mb, phase)
         gi = gi + grid
         it = it + 1
 
@@ -514,9 +565,11 @@ def _launch(
     y_ld: Int64,
     eps: Float32,
     grid: Int32,
+    x_hs: Int64,
+    y_hs: Int64,
     stream: cuda.CUstream,
 ):
-    kernel = _rmsnorm_kernel(cfg, x_addr, w_addr, y_addr, rstd_addr, rows, x_ld, y_ld, eps, grid)
+    kernel = _rmsnorm_kernel(cfg, x_addr, w_addr, y_addr, rstd_addr, rows, x_ld, y_ld, eps, grid, x_hs, y_hs)
     if cutlass.const_expr(cfg.cluster > 1):
         # ``grid`` counts clusters.
         kernel.launch(grid=(grid * cfg.cluster, 1, 1), block=(cfg.cta_threads, 1, 1), cluster=(cfg.cluster, 1, 1), stream=stream)
@@ -526,13 +579,35 @@ def _launch(
 
 @dataclass(frozen=True)
 class Compiled:
-    """A compiled launch of one class, placement and dtype combination; rows, strides and grid are runtime."""
+    """A compiled launch of one class, placement and dtype combination; rows, strides and grid are runtime.
+
+    ``x_ld`` and ``y_ld`` are the token strides and ``x_hs`` and ``y_hs`` the head strides of a config with several rows
+    per token; with one row per token the head strides are unused.
+    """
 
     launch: object
     config: KernelConfig
 
-    def execute(self, x: int, w: int, y: int, rstd: int, rows: int, x_ld: int, y_ld: int, eps: float, grid: int, stream) -> None:
-        self.launch(x, w, y, rstd or 0, rows, x_ld, y_ld, eps, grid, cuda.CUstream(stream))
+    def execute(
+        self,
+        x: int,
+        w: int,
+        y: int,
+        rstd: int,
+        rows: int,
+        x_ld: int,
+        y_ld: int,
+        eps: float,
+        grid: int,
+        stream,
+        x_hs: Optional[int] = None,
+        y_hs: Optional[int] = None,
+    ) -> None:
+        """Launch on ``rows`` rows at token strides ``x_ld`` / ``y_ld``; a kernel compiled for several heads per token
+        also takes their head strides ``x_hs`` / ``y_hs``."""
+        if self.config.heads > 1 and (x_hs is None or y_hs is None):
+            raise ValueError(f"batch_invariant_rmsnorm: a kernel compiled for {self.config.heads} heads per token needs the head strides of X and Y")
+        self.launch(x, w, y, rstd or 0, rows, x_ld, y_ld, eps, grid, x_hs or 0, y_hs or 0, cuda.CUstream(stream))
 
 
 def compile_config(cfg: KernelConfig, device: int) -> Compiled:
@@ -546,6 +621,8 @@ def compile_config(cfg: KernelConfig, device: int) -> Compiled:
             Int64(cfg.hidden),
             Float32(0.0),
             Int32(1),
+            Int64(cfg.hidden),
+            Int64(cfg.hidden),
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
             cache_key=f"batch_invariant_rmsnorm_v1_{cfg}",
             symbol="batch_invariant_rmsnorm",
@@ -554,8 +631,8 @@ def compile_config(cfg: KernelConfig, device: int) -> Compiled:
     return Compiled(launch, cfg)
 
 
-def build(rows: int, hidden: int, in_dtype: str, w_dtype: str, out_dtype: str, with_rstd: bool, device: int, knobs: Knobs | None = None):
-    """The schedule and compiled launch for ``rows`` rows of ``hidden`` elements."""
+def build(rows: int, hidden: int, in_dtype: str, w_dtype: str, out_dtype: str, with_rstd: bool, device: int, knobs: Knobs | None = None, heads: int = 1):
+    """The schedule and compiled launch for ``rows`` rows of ``hidden`` elements, ``heads`` rows per token."""
     schedule = select_schedule(rows, hidden, in_dtype, device, knobs)
-    cfg = make_config(schedule.cls, schedule.knobs, w_dtype, out_dtype, with_rstd)
+    cfg = make_config(schedule.cls, schedule.knobs, w_dtype, out_dtype, with_rstd, heads)
     return schedule, compile_config(cfg, device)

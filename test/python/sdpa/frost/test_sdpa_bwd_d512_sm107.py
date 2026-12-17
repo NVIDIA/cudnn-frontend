@@ -33,7 +33,15 @@ import pytest
 import torch
 
 import cudnn
-from frost_test_utils import _SM, arch_known_to_the_dsl, assert_no_new_spills, process_watchdog, requires_dsl, requires_rubin, select_engine
+from frost_test_utils import (
+    arch_known_to_the_dsl,
+    assert_no_new_spills,
+    process_watchdog,
+    requires_dsl,
+    requires_rubin,
+    select_engine,
+    tensor_ending_at_unmapped_page,
+)
 from test_sdpa_bwd_dsl_sm100 import _STAGE2_PTX_PROBE, _stage2_sass_probe
 from test_sdpa_bwd_dsl_sm107 import (
     _TOL,
@@ -131,7 +139,7 @@ def test_capabilities_match_what_is_implemented():
     assert c.dtypes == frozenset({cudnn.data_type.HALF, cudnn.data_type.BFLOAT16})
     assert not c.is_fp8 and not c.is_mxfp8 and c.out_dtypes == frozenset()
     assert c.causal and c.bottom_right and c.swa and c.gqa and c.right_band_widening
-    assert not c.thd and not c.thd_declared_totals and not c.cu_seq_len, "THD starts declined: the packed path has not run on cc 10.7"
+    assert c.thd and c.thd_declared_totals and c.thd_ragged_offsets and not c.cu_seq_len, "THD: packed and padded (bound offsets), declared totals"
     assert not c.bias and not c.dbias and not c.decode
     assert c.layouts == frozenset({"bshd"}), "dense_flex staging is the SM100 row's claim, unvalidated on cc 10.7"
     assert not c.tile_ms and not c.tile_ns, "fixed geometry: no tile axis, the heuristics list {} as the complete record"
@@ -291,10 +299,9 @@ def test_reject_sink(monkeypatch):
     assert _decline_reason(monkeypatch, sink=True) is not None
 
 
-def test_reject_thd(monkeypatch):
-    """THD is the SM100 row's claim; this row starts without it (flip with a board-run accept + the tracker line)."""
-    reason = _decline_reason(monkeypatch, thd=True)
-    assert reason is not None and "THD" in reason, reason
+def test_accept_thd(monkeypatch):
+    """THD with bound ragged offsets and declared totals (the SM100 chain's packed path; numerics in test_sdpa_bwd_thd_sm100.py)."""
+    assert _decline_reason(monkeypatch, thd=True) is None
 
 
 def test_reject_decode_shaped(monkeypatch):
@@ -600,6 +607,7 @@ def _run(b=2, hq=2, hkv=None, sq=512, skv=512, d=_D, dt=torch.bfloat16, keep=Non
     # For the launch-count pins: one more execute of the SAME plan over the same pack; ``outputs`` are the live dQ / dK / dV.
     run.execute = lambda: g.execute(pack, ws)
     run.outputs = (dq, dk, dv)
+    run.pack, run.stats = pack, t["stats"]
     return run
 
 
@@ -613,6 +621,21 @@ def watchdog(request):
 @pytest.mark.parametrize("dt", _DTYPES, ids=_DTYPE_IDS)
 def test_dense(dt, watchdog):
     _run(dt=dt).check()
+
+
+@requires_rubin
+@pytest.mark.parametrize("dt", _DTYPES, ids=_DTYPE_IDS)
+def test_dense_tail_tile_reads_stats_in_bounds(dt, watchdog):
+    """S_q = 129 leaves a partial last Q tile; Stats ends at an unmapped page, so any read past its last row faults."""
+    run = _run(dt=dt, sq=129, skv=143)
+    run.check()
+    with tensor_ending_at_unmapped_page(run.pack[run.stats]) as stats:
+        run.pack[run.stats] = stats
+        for x in run.outputs:
+            x.fill_(float("nan"))
+        run.execute()
+    for got, want in zip(run.outputs, run.outs[0]):
+        assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
 
 
 @requires_rubin

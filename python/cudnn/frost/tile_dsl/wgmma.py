@@ -53,10 +53,10 @@ def _field(name, byte_offset):
 
 @dsl_user_op
 def wgmma_m64nNk16_f32(c, a, b_desc, ab_dtype, *, transpose_a=False, transpose_b=False, accumulate=True, loc=None, ip=None) -> cutlass.Vector:
-    """Dispatch one ``m64n{64|128|256}k16`` WGMMA and return its FP32 C vector.
+    """Dispatch one ``m64nNk16`` WGMMA and return its FP32 C vector.
 
     SS A is a SMEM descriptor/value; RS A is a four-word ``Vector``.
-    Both forms accept 32, 64 or 128 C slots (n64, n128 or n256).
+    Both forms accept 32, 64, 96 or 128 C slots (n64, n128, n192 or n256); the SS form also 16 and 48 (n32, n96).
     B is always a SMEM descriptor/value; ``transpose_b`` selects its major
     layout, ``transpose_a`` that of a SMEM A operand. The caller owns the surrounding fence/commit/wait and operand
     lifetime.
@@ -64,8 +64,8 @@ def wgmma_m64nNk16_f32(c, a, b_desc, ab_dtype, *, transpose_a=False, transpose_b
     if cutlass.const_expr(ab_dtype != cutlass.Float16 and ab_dtype != cutlass.BFloat16):
         raise TypeError(f"A/B dtype must be Float16 or BFloat16, got {ab_dtype}")
     register_a = isinstance(a, cutlass.Vector)
-    if cutlass.const_expr(c.shape[0] not in (32, 64, 128)):
-        raise ValueError(f"wgmma_m64nNk16_f32: C must hold 32, 64 or 128 slots, got {c.shape[0]}")
+    if cutlass.const_expr(c.shape[0] not in (16, 32, 48, 64, 96, 128) or (c.shape[0] in (16, 48) and register_a)):
+        raise ValueError(f"wgmma_m64nNk16_f32: C must hold 32, 64, 96 or 128 slots (16 and 48 for SS only), got {c.shape[0]}")
     if cutlass.const_expr(register_a):
         if cutlass.const_expr(a.shape != (4,)):
             raise ValueError(f"wgmma_m64nNk16_f32: RS A must be four packed words, got shape {a.shape}")
@@ -122,8 +122,8 @@ def _rs_asm(n, kind, accumulate_bit, transpose_bit):
     words ``$n..$(n+3)`` and the B descriptor ``$(n+4)``. ``kind`` is formatted
     into the shape suffix exactly as given.
     """
-    if n not in (64, 128, 256):
-        raise ValueError(f"_rs_asm: the RS form serves n64, n128 or n256, got n{n}")
+    if n not in (64, 128, 192, 256):
+        raise ValueError(f"_rs_asm: the RS form serves n64, n128, n192 or n256, got n{n}")
     slots = n // 2
     a_words = ",".join(f"${n + i}" for i in range(4))
     registers = "{" + ",".join(f"${i}" for i in range(slots)) + "}, {" + a_words + "}, " + f"${n + 4}"

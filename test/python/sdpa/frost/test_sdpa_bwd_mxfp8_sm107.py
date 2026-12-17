@@ -3122,7 +3122,7 @@ def test_mxfp8_gqa_dk_partials_are_fp32_on_the_block_scale_chain_and_dv_bf16(mon
     assert dk_m.dtype_out == -1 and matmul_out_dtype(dk_m) == DTYPE_BF16, "MHA: the caller's bf16 dK, the same rendering as before"
     # the host: the dtype of the R_MX_DK_PART view is DERIVED from (policy, group) on both arms, and no compile entry grew a flag
     code = _code_only(open(ph.__file__, encoding="utf-8").read())
-    for name in ("host_mxfp8", "host_mxfp8_thd"):
+    for name in ("host_mxfp8", "_host_mxfp8_thd_chain"):
         body = _def_body(code, name)
         assert (
             "dk_part_dtype = cutlass.Float32 if (p_b and group > 1) else half" in body
@@ -3136,6 +3136,7 @@ def test_mxfp8_gqa_dk_partials_are_fp32_on_the_block_scale_chain_and_dv_bf16(mon
     ]  # fmt: skip
     assert list(inspect.signature(ph.compile_host_mxfp8_thd).parameters) == [
         "main", "mm_dk", "mm_dq", "config", "geometry", "regions", "sm", "cache_key", "stage_sf_pads", "ds_sf_policy", "external_delta",
+        "origin_specs", "origin_dtypes",
     ]  # fmt: skip
 
 

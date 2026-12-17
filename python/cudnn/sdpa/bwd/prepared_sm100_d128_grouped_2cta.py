@@ -357,7 +357,7 @@ def check_support(api):
         # the kernel writes every record at exit, so no zeroing; the caller's workspace grows by the region only under the lever; the record's
         # size follows the stats form (96 words under ldg, 88 under tma_ring: the re-based bar block's spare).
         offset = dbg_clk_region_offset(thd_workspace_offsets(b, h, api._thd_t_q, api._thd_t_kv, ring)[-2])
-        n_rec = dbg_clk_records(b, h, sk)
+        n_rec = dbg_clk_records(b, h, api._thd_t_kv)
         api._dbg_clk_region = (offset, n_rec)
         api._grouped_workspace_bytes = max(api._grouped_workspace_bytes, offset + n_rec * debug_clk_record(api).BYTES + WORKSPACE_SLACK)
     api._implementation = IMPLEMENTATIONS[layout_form(api)]

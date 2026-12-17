@@ -13,6 +13,7 @@ from gemm.cutedsl.test_grouped_gemm_glu_branch_layout import (
     canonicalize_c,
     snapshot_inputs,
     select_experts,
+    decode_scales,
 )
 from gemm.cutedsl.test_grouped_gemm_glu_hadamard_quant import (
     _rht_ref,
@@ -23,9 +24,12 @@ from gemm.cutedsl.test_grouped_gemm_glu_hadamard_quant import (
 
 
 @pytest.fixture(autouse=True)
-def require_blackwell():
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("Canonical RHT quant requires SM100/103")
+def require_canonical_glu_device(request):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("Canonical RHT quant requires SM100/103/107")
+    params = getattr(getattr(request.node, "callspec", None), "params", {})
+    if torch.cuda.get_device_capability() == (10, 7) and params.get("tile_m") == 128:
+        pytest.skip("Canonical RHT quant on SM107 requires the 256-row two-CTA tile")
 
 
 def sf_view(sf):
@@ -60,6 +64,7 @@ def kwargs_for(problem, mode, discrete=False, layout="gate_then_up", tile_m=None
         rht_norm_const=norm_const,
         glu_layout=layout,
         use_dynamic_sched=True,
+        sf_fp8_dtype_override=options.get("sf_fp8_dtype_override"),
     )
     if tile_m is not None:
         kwargs.update(mma_tiler_mn=(tile_m, 256), cluster_shape_mn=(2, 1) if tile_m == 256 else (1, 1))
@@ -92,8 +97,8 @@ def check_reference(problem, out, mode, norm_const=16.0, stagewise_bf16_rht=Fals
     options, b, sb, sa, counts = problem
     f = b.shape[1] // 2
     k = options["a_tensor"].shape[1] * 2
-    a_deq = unpack_fp4(options["a_tensor"]) * sa[0].float().repeat_interleave(16, dim=1)[:, :k]
-    b_deq = unpack_fp4(b) * sb.float().repeat_interleave(16, dim=2)[:, :, :k]
+    a_deq = unpack_fp4(options["a_tensor"]) * decode_scales(sa[0], options).repeat_interleave(16, dim=1)[:, :k]
+    b_deq = unpack_fp4(b) * decode_scales(sb, options).repeat_interleave(16, dim=2)[:, :, :k]
     ref_d = torch.empty((a_deq.shape[0], f), device=b.device)
     start = 0
     for expert, count in enumerate(counts):
@@ -109,7 +114,7 @@ def check_reference(problem, out, mode, norm_const=16.0, stagewise_bf16_rht=Fals
         torch.testing.assert_close(out["d_tensor"][:, :, 0].float(), ref_d, atol=0.005, rtol=0.015)
         assert out["sfd_tensor"] is None
     else:
-        _check_nvfp4_output(unpack_fp4(out["d_tensor"][:, :, 0]), out["sfd_tensor"], ref_d, norm_const, "D")
+        _check_nvfp4_output(unpack_fp4(out["d_tensor"][:, :, 0]), decode_scales(out["sfd_tensor"], options), ref_d, norm_const, "D")
     if mode == "none":
         assert all(out[name] is None for name in ("rht_rowwise_tensor", "sfrht_rowwise_tensor", "rht_colwise_tensor", "sfrht_colwise_tensor"))
         return
@@ -123,18 +128,21 @@ def check_reference(problem, out, mode, norm_const=16.0, stagewise_bf16_rht=Fals
         torch.testing.assert_close(out["rht_rowwise_tensor"][:, :, 0].float(), rht.float(), atol=0.01, rtol=0.03)
         assert out["sfrht_rowwise_tensor"] is None
     elif mode == "row_fp4":
-        _check_nvfp4_output(unpack_fp4(out["rht_rowwise_tensor"][:, :, 0]), out["sfrht_rowwise_tensor"], rht.float(), norm_const, "RHT rowwise")
+        _check_nvfp4_output(
+            unpack_fp4(out["rht_rowwise_tensor"][:, :, 0]), decode_scales(out["sfrht_rowwise_tensor"], options), rht.float(), norm_const, "RHT rowwise"
+        )
     else:
-        _check_colwise_rht({"aligned_group_m_list": counts}, out, rht.cpu(), norm_const, None)
+        _check_colwise_rht({"aligned_group_m_list": counts}, out, rht.cpu(), norm_const, options.get("sf_fp8_dtype_override"))
 
 
 @pytest.mark.parametrize("mode", ["row_bf16", "row_fp4", "col_fp4"])
 @pytest.mark.parametrize("discrete", [False, True], ids=["dense", "discrete"])
 @pytest.mark.parametrize("f", [128, 1024])
+@pytest.mark.parametrize("precision", ["nvfp4", "nvfp4_ue5m3"])
 @pytest.mark.parametrize("tile_m", [None, 128], ids=["default-2cta", "explicit-1cta"])
 @pytest.mark.L0
-def test_canonical_rht_quant_reference_legacy_replay(mode, discrete, f, tile_m):
-    problem = make_problem(f=f, precision="nvfp4")
+def test_canonical_rht_quant_reference_legacy_replay(mode, discrete, f, tile_m, precision):
+    problem = make_problem(f=f, precision=precision)
     original = snapshot_inputs(problem)
     old = run(problem, mode, discrete, "interleaved_32")
     old["c_tensor"] = canonicalize_c(old["c_tensor"][:, :, 0]).unsqueeze(-1)
@@ -148,20 +156,21 @@ def test_canonical_rht_quant_reference_legacy_replay(mode, discrete, f, tile_m):
     for _ in range(3):
         with torch.cuda.stream(noise_stream):
             noise.mul_(1.001).add_(0.001)
-        fresh = make_problem(f=f, precision="nvfp4")
+        fresh = make_problem(f=f, precision=precision)
         assert_bitwise(live_bits(run(fresh, mode, discrete, tile_m=tile_m)), expected, "fresh allocation / noise replay")
     torch.cuda.current_stream().wait_stream(noise_stream)
     assert_bitwise(snapshot_inputs(problem), original, "inputs preserved")
 
 
 @pytest.mark.parametrize("mode", ["row_bf16", "row_fp4", "col_fp4"])
+@pytest.mark.parametrize("precision", ["nvfp4", "nvfp4_ue5m3"])
 @pytest.mark.parametrize("discrete", [False, True], ids=["dense", "discrete"])
 @pytest.mark.parametrize("tile_m", [None, 128], ids=["default-2cta", "explicit-1cta"])
 @pytest.mark.L0
-def test_canonical_rht_quant_graph_changed_weights_scales(mode, discrete, tile_m):
+def test_canonical_rht_quant_graph_changed_weights_scales(mode, discrete, tile_m, precision):
     from cudnn import grouped_gemm_glu_hadamard_quant_wrapper_sm100 as call
 
-    problem = make_problem(f=128, precision="nvfp4")
+    problem = make_problem(f=128, precision=precision)
     kwargs, owners = kwargs_for(problem, mode, discrete, tile_m=tile_m)
     call(**kwargs)
     torch.cuda.synchronize()
@@ -196,11 +205,12 @@ def expert_outputs(out, start, count, f):
 
 
 @pytest.mark.parametrize("mode", ["row_bf16", "row_fp4", "col_fp4"])
+@pytest.mark.parametrize("precision", ["nvfp4", "nvfp4_ue5m3"])
 @pytest.mark.parametrize("discrete", [False, True], ids=["dense", "discrete"])
 @pytest.mark.parametrize("tile_m", [None, 128], ids=["default-2cta", "explicit-1cta"])
 @pytest.mark.L0
-def test_canonical_rht_quant_batch_invariance(mode, discrete, tile_m):
-    problem = make_problem(f=128, counts=(256, 0, 512, 256), precision="nvfp4")
+def test_canonical_rht_quant_batch_invariance(mode, discrete, tile_m, precision):
+    problem = make_problem(f=128, counts=(256, 0, 512, 256), precision=precision)
     target = select_experts(problem, (0,))
     expected = expert_outputs(run(target, mode, discrete, tile_m=tile_m), 0, 256, 128)
     for selected in ((0, 1, 2, 3), (3, 0, 1, 2), (0, 0, 2), (0, 3)):
@@ -217,7 +227,7 @@ def test_canonical_rht_quant_batch_invariance(mode, discrete, tile_m):
     assert_bitwise(expert_outputs(run(changed, mode, discrete, tile_m=tile_m), 0, 256, 128), expected, "changed neighbors")
 
 
-@pytest.mark.parametrize("option", ["layout", "tile", "branch", "activation"])
+@pytest.mark.parametrize("option", ["layout", "tile", "cluster", "branch", "activation"])
 @pytest.mark.L0
 def test_canonical_rht_quant_rejects_unsupported(option):
     from cudnn import grouped_gemm_glu_hadamard_quant_wrapper_sm100 as call
@@ -227,6 +237,8 @@ def test_canonical_rht_quant_rejects_unsupported(option):
         kwargs["glu_layout"] = "invalid"
     elif option == "tile":
         kwargs["mma_tiler_mn"], kwargs["cluster_shape_mn"] = (128, 128), (1, 1)
+    elif option == "cluster":
+        kwargs["cluster_shape_mn"] = (4, 1)
     elif option == "branch":
         kwargs["b_tensor"] = kwargs["b_tensor"][:128]
     else:
@@ -332,7 +344,8 @@ def test_canonical_rht_quant_k_tail(f, k, counts, discrete, mode):
     actual = run(problem, mode, discrete)
     check_reference(problem, actual, mode)
     assert_bitwise(live_bits(actual), live_bits(expected), "partial K tile")
-    assert_bitwise(live_bits(run(problem, mode, discrete, tile_m=128)), live_bits(actual), "one/two CTA partial K tile")
+    if torch.cuda.get_device_capability() in ((10, 0), (10, 3)):
+        assert_bitwise(live_bits(run(problem, mode, discrete, tile_m=128)), live_bits(actual), "one/two CTA partial K tile")
     assert_bitwise(snapshot_inputs(problem), original, "tail inputs preserved")
 
 
@@ -364,8 +377,9 @@ def test_canonical_rht_quant_sfb_warm_stress(monkeypatch, mode, discrete):
     legacy = run(problem, mode, discrete, "interleaved_32", norm_const=1.0)
     legacy["c_tensor"] = canonicalize_c(legacy["c_tensor"][:, :, 0]).unsqueeze(-1)
     assert_bitwise(live_bits(actual), live_bits(legacy), "warm-shape legacy32")
-    single_cta = run(problem, mode, discrete, tile_m=128, norm_const=1.0)
-    assert_bitwise(live_bits(actual), live_bits(single_cta), "warm-shape one/two CTA")
+    if torch.cuda.get_device_capability() in ((10, 0), (10, 3)):
+        single_cta = run(problem, mode, discrete, tile_m=128, norm_const=1.0)
+        assert_bitwise(live_bits(actual), live_bits(single_cta), "warm-shape one/two CTA")
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     try:

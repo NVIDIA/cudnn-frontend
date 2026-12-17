@@ -86,6 +86,40 @@ def test_public_record_rebuild_rebind_and_retained_capture(monkeypatch, dtype, o
     shared._check(buffers, thd=thd, sq=sq, skv=512)
 
 
+@pytest.mark.parametrize(
+    "variant,heads,sq,cga,split",
+    [("multi_q", (20, 2), 17, 2, 1), ("multi_q", (5, 1), 3, 1, 4), ("dual_kv", (12, 2), 1, 1, 4), ("swap_ab", (6, 2), 1, 1, 1)],
+)
+def test_dense_whole_group_fixed_record(monkeypatch, variant, heads, sq, cga, split):
+    """Groups that do not divide the query tile pack whole on the dense graph: dead tail rows write no O, Stats or amax."""
+    from cudnn.sdpa.fwd import heuristics
+    from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
+
+    record = (
+        OWNERS[variant],
+        SdpaFwdKnobs(tile_m=16 if variant == "swap_ab" else 128, tile_n=128, cga=cga, sched_policy=0, pack_gqa=True, split_kv=split).to_public(),
+    )
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("fixed record reentered body-selection policy")
+
+    monkeypatch.setattr(heuristics, "recommend", forbidden)
+    graph, vp, workspace, buffers, _ = shared._case(d=128, sq=sq, skv=512, heads=heads, split_kv=split, record=record)
+    assert graph.get_engine_and_knobs_at_index(graph._plan_index) == record
+    assert graph.selected_engine.name == "sdpa_fwd_sm100_d128_fp8_" + variant
+    graph.execute(vp, workspace)
+    shared._check(buffers, thd=False, sq=sq, skv=512)
+    expected = {name: buffers[name].clone() for name in ("o", "lse", "amax_o")}
+    with shared._cuda_graph() as capture:
+        with torch.cuda.graph(capture):
+            graph.execute(vp, workspace)
+        for name in expected:
+            buffers[name].fill_(float("nan"))
+        capture.replay()
+        for name, output in expected.items():
+            assert torch.equal(buffers[name].view(torch.uint8), output.view(torch.uint8)), name
+
+
 @pytest.mark.parametrize("d,sq,group", [(48, 3, 8), (64, 3, 8), (64, 4, 8), (112, 1, 8), (128, 1, 8)])
 @pytest.mark.parametrize("split", [1, 4])
 def test_paged_swap_ab_fixed_record_and_live_columns(monkeypatch, d, sq, group, split):

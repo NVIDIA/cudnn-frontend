@@ -120,7 +120,11 @@ class _BatchInvariantGemmPlan(CompiledPlan):
             layout = _geometry(shape, strides)
             nbytes = storage_slot_bytes(dtype) * (1 + sum((size - 1) * step for size, step in layout))
             reordered = tensor.get_reordering_type() == tensor_reordering.F8_128x4
-            return tensor.uid, nbytes, layout, _dlpack_code_bits(dtype), 4 if dtype == data_type.FLOAT else 16, reordered
+            alignment = 4 if dtype == data_type.FLOAT else 16
+            if self.scaled and tensor is op.b and op.kind == "mxfp8_mxfp4" and devices.compute_capability(device) != (10, 7):
+                # The SM100/SM103 TMA unpacking format requires a 32-byte weight base.
+                alignment = 32
+            return tensor.uid, nbytes, layout, _dlpack_code_bits(dtype), alignment, reordered
 
         self.scaled = isinstance(op, ScaledMatmul)
         extra = (op.sa, op.sb, op.alpha) if self.scaled else (op.bias,)

@@ -176,7 +176,7 @@ def destroy_handle(handle):
 
 from .datatypes import _library_type, _is_torch_tensor
 
-__version__ = "1.34.0"
+__version__ = "1.35.0"
 # Keep in sync with the JAX dependency minimum in pyproject.toml.
 CUTEDSL_MIN_JAX_VERSION = (0, 9, 1)
 CUTEDSL_MIN_JAX_VERSION_STR = ".".join(map(str, CUTEDSL_MIN_JAX_VERSION))
@@ -659,6 +659,8 @@ _LAZY_OPTIONAL_IMPORTS = {
         ".gemm.cutedsl.grouped",
         "grouped_gemm_wrapper_sm100",
     ),
+    "GroupedGemmSm90": (".gemm.cutedsl.grouped", "GroupedGemmSm90"),
+    "grouped_gemm_wrapper_sm90": (".gemm.cutedsl.grouped", "grouped_gemm_wrapper_sm90"),
     "grouped_gemm_jax_sm100": (".gemm.cutedsl.grouped", "grouped_gemm_jax_sm100"),
     "grouped_gemm_glu_jax_sm100": (
         ".gemm.cutedsl.grouped",

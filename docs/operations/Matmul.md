@@ -99,7 +99,10 @@ All these paths require N divisible by 8. Per-tensor FP8 requires K divisible
 by 16 (and N divisible by 16 for row-major B). Groupwise FP8 requires a whole
 number of 128-element K blocks. MX/NV paths take K-contiguous operands and K
 divisible by 32. Mixed MXFP8 × MXFP4 additionally requires K divisible by
-128 on SM100/103. To request programmatic dependent launch for that mixed
+128 on SM100/103 and a 32-byte-aligned weight pointer because TMA unpacks
+the FP4 weights. On SM107 the packed weight pointer needs 16-byte alignment.
+Weight views must retain this alignment; execution rejects misaligned pointers
+before launching a kernel. To request programmatic dependent launch for that mixed
 projection, pass `enable_pdl=True` to `g.matmul`.
 
 For example, given descriptors for MXFP4 A, B and their two scale buffers,

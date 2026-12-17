@@ -57,6 +57,7 @@ from test_sdpa_bwd_thd_sm107 import (
 from test_sdpa_bwd_thd_sm107 import test_stage3_thd_band_arithmetic as _band_arithmetic  # the tk-parametrized body, called with the fp8 K tile
 
 from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_E4M3, DTYPE_FP32
+from thd_padded_test_utils import padded
 
 pytestmark = [pytest.mark.L0, requires_dsl]
 
@@ -1130,11 +1131,12 @@ def test_prepared_thd_fp8_artifact_reloads_in_fresh_process(tmp_path):
 # --------------------------------------------------------------------------- the graph path: ragged fp8 tensors -> lower_dsl_bwd_fp8 -> packed views
 
 
-def _build_thd_fp8_graph(case, *, stats_layout="head_major", declare_totals=True, envelope_q=None, request_amax=_AMAX, **sdpa_kwargs):
+def _build_thd_fp8_graph(case, *, stats_layout="head_major", declare_totals=True, envelope_q=None, request_amax=_AMAX, origins=None, **sdpa_kwargs):
     """A ragged ``sdpa_fp8_backward`` graph over ``case``'s packed buffers: everything declared as the ENVELOPE (B, H, S_max, D)
     plus a per-tensor ragged offset -- how cuDNN spells a packed tensor -- the twelve scalars as (1, 1, 1, 1) fp32 tensors, the
     requested amax ports real.  ``declare_totals`` passes ``max_total_seq_len_q/kv`` (the python-native graph captures the kwarg;
-    the C++ replay needs the node attribute -- ``_binding_declares_totals``)."""
+    the C++ replay needs the node attribute -- ``_binding_declares_totals``).  ``origins`` maps a port name to its own row offsets
+    (default: ``case.cu_q`` / ``case.cu_k`` by side; Stats stays at ``case.cu_q``)."""
     b, h, hkv, d, dev = case.b, case.h, case.hkv, case.d, case.q.device
     grad = _CUDNN_GRAD[case.grad_dtype]
     s_max_q, s_max_kv = envelope_q or max(max(case.lens_q), 1), max(max(case.lens_kv), 1)
@@ -1144,10 +1146,12 @@ def _build_thd_fp8_graph(case, *, stats_layout="head_major", declare_totals=True
     st_o = [s_max_q * h * dv, dv, h * dv, 1]
     st_v = [s_max_kv * hkv * dv, dv, hkv * dv, 1]
     g = cudnn.pygraph(io_data_type=_FP8, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
-    ro_q_t = (torch.tensor(case.cu_q, dtype=torch.int64, device=dev) * (h * d)).view(b + 1, 1, 1, 1)
-    ro_k_t = (torch.tensor(case.cu_k, dtype=torch.int64, device=dev) * (hkv * d)).view(b + 1, 1, 1, 1)
-    ro_o_t = (torch.tensor(case.cu_q, dtype=torch.int64, device=dev) * (h * dv)).view(b + 1, 1, 1, 1)
-    ro_v_t = (torch.tensor(case.cu_k, dtype=torch.int64, device=dev) * (hkv * dv)).view(b + 1, 1, 1, 1)
+    origins = origins or {}
+
+    def _ro(port, row_elems):
+        cu = origins.get(port, case.cu_k if port in ("k", "v", "dK", "dV") else case.cu_q)
+        return (torch.tensor(cu, dtype=torch.int64, device=dev) * row_elems).view(b + 1, 1, 1, 1)
+
     vp, t = {}, {}
 
     def _ragged(name, s_max, stride, nh, ro_t, width):
@@ -1157,11 +1161,11 @@ def _build_thd_fp8_graph(case, *, stats_layout="head_major", declare_totals=True
         vp[ro] = ro_t
         return x
 
-    t["q"] = _ragged("q", s_max_q, st_q, h, ro_q_t, d)
+    t["q"] = _ragged("q", s_max_q, st_q, h, _ro("q", h * d), d)
     for n in ("o", "dO"):
-        t[n] = _ragged(n, s_max_q, st_o, h, ro_o_t, dv)
-    t["k"] = _ragged("k", s_max_kv, st_kv, hkv, ro_k_t, d)
-    t["v"] = _ragged("v", s_max_kv, st_v, hkv, ro_v_t, dv)
+        t[n] = _ragged(n, s_max_q, st_o, h, _ro(n, h * dv), dv)
+    t["k"] = _ragged("k", s_max_kv, st_kv, hkv, _ro("k", hkv * d), d)
+    t["v"] = _ragged("v", s_max_kv, st_v, hkv, _ro("v", hkv * dv), dv)
     t_cap = max(64, -(-case.cap_q // 64) * 64)
     if stats_layout == "head_major":
         stats_stride = [h * t_cap, t_cap, 1, 1]
@@ -1191,9 +1195,9 @@ def _build_thd_fp8_graph(case, *, stats_layout="head_major", declare_totals=True
     outs = g.sdpa_fp8_backward(**{k: t[k] for k in ("q", "k", "v", "o", "dO", *_SCALARS)}, stats=st, **kw)
     t.update(zip(("dQ", "dK", "dV") + _AMAX, outs))
     for name, s_max, stride, nh, ro_t, width in (
-        ("dQ", s_max_q, st_q, h, ro_q_t, d),
-        ("dK", s_max_kv, st_kv, hkv, ro_k_t, d),
-        ("dV", s_max_kv, st_v, hkv, ro_v_t, dv),
+        ("dQ", s_max_q, st_q, h, _ro("dQ", h * d), d),
+        ("dK", s_max_kv, st_kv, hkv, _ro("dK", hkv * d), d),
+        ("dV", s_max_kv, st_v, hkv, _ro("dV", hkv * dv), dv),
     ):
         t[name].set_output(True).set_data_type(grad).set_dim([b, nh, s_max, width]).set_stride(stride)
         ro = g.tensor(name=f"{name}_ro", dim=[b + 1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT64)
@@ -1272,8 +1276,9 @@ def _run_fp8_graph(
 
 
 @requires_rubin
-def test_graph_thd_fp8_self_attention(ds_knob):
-    """The whole point of the graph tier: a ragged fp8 graph reaches the kernels through the engine."""
+def test_graph_thd_fp8_self_attention():
+    """The whole point of the graph tier: a ragged fp8 graph reaches the kernels through the engine.  A THD graph always binds
+    ragged offsets, which the bf16-dS twin declines, so the graph tier runs the shipped e4m3 chain only."""
     _run_fp8_graph((300, 128, 200), (300, 128, 200))
 
 
@@ -1538,14 +1543,14 @@ def test_fp8_thd_stage3_host_threads_the_epilogue_operands():
     from cudnn.sdpa.bwd.kernels.sm107 import prepared_host
 
     src = Path(prepared_host.__file__).read_text(encoding="utf-8")
-    assert "def host_fp8_thd(" in src, "the fp8 row's THD host is a sibling artifact (host_fp8_thd), like host_f16_thd"
-    body = src[src.index("def host_fp8_thd(") :]
+    assert "def _host_fp8_thd_chain(" in src, "the fp8 row's THD host is a sibling artifact (host_fp8_thd), like host_f16_thd"
+    body = src[src.index("def _host_fp8_thd_chain(") :]
     body = body[: body.index("\ndef ", 1)]
     assert "_stage3_thd(" in body and "dk_epi" in body and "dq_epi" in body, "host_fp8_thd must pass dk_epi / dq_epi into the THD stage-3 call"
     assert "fold_quant_host(" in body and "THD_CU_K_TOTAL_OFF" in body, "the fold + quantize pass is bounded at the live kv total on device"
     # The live token limit remains the last positional operand; the appended
     # D_b keyword gives dK its independent width without changing that slot.
-    host_node = next(n for n in ast.parse(src).body if isinstance(n, ast.FunctionDef) and n.name == "host_fp8_thd")
+    host_node = next(n for n in ast.parse(src).body if isinstance(n, ast.FunctionDef) and n.name == "_host_fp8_thd_chain")
     pair_calls = [n for n in ast.walk(host_node) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "fold_quant_pair_host"]
     assert pair_calls, "under GQA the THD host folds dV + dK in ONE launch, bounded at the live kv total"
     assert all(isinstance(c.args[-1], ast.Name) and c.args[-1].id == "live_kv" for c in pair_calls)
@@ -1682,7 +1687,7 @@ def test_native_d192_thd_fp8_rebind_lengths_and_replay(ds_knob, causal, monkeypa
 @requires_rubin
 @pytest.mark.parametrize("grad_dtype", [_T_E4M3, torch.bfloat16, torch.float16], ids=["e4m3", "bf16", "fp16"])
 @pytest.mark.parametrize("stats_layout", ["head_major", "token_major"])
-def test_native_d192_thd_fp8_graph_rebind_and_replay(ds_knob, grad_dtype, stats_layout, cudnn_handle):
+def test_native_d192_thd_fp8_graph_rebind_and_replay(grad_dtype, stats_layout, cudnn_handle):
     from test_sdpa_bwd_fp8_sm107 import _check_fp8_graph_rebind_and_zero_do
 
     run = _run_fp8_graph(
@@ -1701,3 +1706,147 @@ def test_native_d192_thd_fp8_graph_rebind_and_replay(ds_knob, grad_dtype, stats_
     )
     live = {"dQ": (slice(None), slice(0, run.case.t_q)), "dK": (slice(None), slice(0, run.case.t_kv)), "dV": (slice(None), slice(0, run.case.t_kv))}
     _check_fp8_graph_rebind_and_zero_do(run.graph, run.pack, run.workspace, run.ports, cudnn_handle, live)
+
+
+# --------------------------------------------------------------------------- padded THD: every port at its bound ragged offsets
+
+
+def _exec_fp8_graph(case, *, stats_layout="token_major", out_fill=float("nan"), graph=None, **kw):
+    """Build (or reuse ``graph`` = ``(g, vp, t)``) the ragged fp8 graph over ``case`` with the engine pinned, prefill the outputs with
+    ``out_fill`` and run once; returns ``(dq, dk, dv, amax, graph)``."""
+    if not _binding_declares_totals():
+        pytest.skip("the native sdpa_fp8_backward binding does not declare max_total_seq_len_q/kv yet (SDPA_fp8_backward_attributes)")
+    if graph is None:
+        g, vp, t = _build_thd_fp8_graph(case, stats_layout=stats_layout, **kw)
+        g.validate()
+        g.build_operation_graph()
+        g.create_execution_plans([cudnn.heur_mode.A])
+        assert (
+            _plan_index(g, _ENGINE) is not None
+        ), f"{_ENGINE} not offered; plans = {[g.get_plan_name_at_index(i) for i in range(g.get_execution_plan_count())]}"
+        select_engine(g, _ENGINE)
+        g.check_support()
+        g.build_plans()
+    else:
+        g, vp, t = graph
+    dev = case.q.device
+    dq = torch.full((1, case.cap_q, case.h, case.d), out_fill, device=dev, dtype=case.grad_dtype)
+    dk = torch.full((1, case.cap_kv, case.hkv, case.d), out_fill, device=dev, dtype=case.grad_dtype)
+    dv = torch.full((1, case.cap_kv, case.hkv, case.d_v), out_fill, device=dev, dtype=case.grad_dtype)
+    amax_t = {name: torch.full((1, 1, 1, 1), float("nan"), device=dev, dtype=torch.float32) for name in _AMAX}
+    vp.update({t["dQ"]: dq, t["dK"]: dk, t["dV"]: dv})
+    vp.update({t[name]: amax_t[name] for name in _AMAX})
+    ws = torch.full((max(g.get_workspace_size(), 1),), 0xFF, device=dev, dtype=torch.uint8)
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    return dq, dk, dv, {name[len("amax_") :]: a.item() for name, a in amax_t.items()}, (g, vp, t)
+
+
+def _assert_same_sequences_and_untouched_gaps(packed_case, pad_case, packed_out, pad_out, out_origins=None):
+    """Each sequence's dQ / dK / dV bytes at its padded origin equal the packed run's, every gap row keeps the NaN prefill, and the
+    amax values match: the origins move addresses, never the arithmetic, the work split or the live region the amax folds.
+    ``out_origins`` gives an output its own offsets (default: the padded case's side offsets)."""
+    o = out_origins or {}
+    for k, (name, cu_p, cu_x, lens) in enumerate(
+        (
+            ("dQ", packed_case.cu_q, o.get("dQ", pad_case.cu_q), packed_case.lens_q),
+            ("dK", packed_case.cu_k, o.get("dK", pad_case.cu_k), packed_case.lens_kv),
+            ("dV", packed_case.cu_k, o.get("dV", pad_case.cu_k), packed_case.lens_kv),
+        )
+    ):
+        a, x = packed_out[k], pad_out[k]
+        covered = torch.zeros(x.shape[1], dtype=torch.bool, device=x.device)
+        for i, n in enumerate(lens):
+            got = x[0, cu_x[i] : cu_x[i] + n].contiguous().view(torch.uint8)
+            want = a[0, cu_p[i] : cu_p[i] + n].contiguous().view(torch.uint8)
+            assert torch.equal(got, want), f"{name} sequence {i}: bytes at the padded origin differ from the packed run"
+            covered[cu_x[i] : cu_x[i] + n] = True
+        gaps = x[0, ~covered]
+        assert bool(torch.isnan(gaps.float()).all()), f"{name}: a gap row between sequences was written"
+    assert packed_out[3] == pad_out[3], f"amax differs: packed {packed_out[3]} vs padded {pad_out[3]}"
+
+
+@requires_rubin
+@pytest.mark.parametrize("fill", [float("nan"), 448.0], ids=["nan", "large"])
+@pytest.mark.parametrize("h, hkv", [(2, 2), (4, 2)], ids=["mha", "gqa"])
+@pytest.mark.parametrize("causal", [False, True], ids=["unmasked", "causal"])
+def test_graph_thd_fp8_padded_origins(fill, h, hkv, causal):
+    """Padded THD (gaps between sequences in every port, poisoned with ``fill``): the row reads and writes each port at its bound
+    ragged offsets.  The packed run is checked against the fp8 oracle; the padded run must reproduce it byte for byte."""
+    lens = (300, 128, 200)
+    case = _thd_fp8_case(lens, lens, h, hkv, causal=causal)
+    kw = dict(use_causal_mask=True) if causal else {}
+    packed_out = _exec_fp8_graph(case, **kw)
+    _check_fp8(case, *packed_out[:3], packed_out[3])
+    pad_case = padded(case, [5, 0, 9], fill)
+    _assert_same_sequences_and_untouched_gaps(case, pad_case, packed_out, _exec_fp8_graph(pad_case, **kw))
+
+
+@requires_rubin
+def test_graph_thd_fp8_origins_rebind():
+    """New offsets on a built plan (same capacities, gaps moved) take effect on the next execute."""
+    lens = (300, 128, 200)
+    case = _thd_fp8_case(lens, lens, 4, 2, causal=True)
+    packed_out = _exec_fp8_graph(case, use_causal_mask=True)
+    first = padded(case, [5, 0, 9], float("nan"))
+    out_first = _exec_fp8_graph(first, use_causal_mask=True)
+    _assert_same_sequences_and_untouched_gaps(case, first, packed_out, out_first)
+    second = padded(case, [0, 14, 0], float("nan"))
+    _, vp_second, _ = _build_thd_fp8_graph(second, stats_layout="token_major", use_causal_mask=True)
+    g, vp, t = out_first[4]
+    by_name = {key.get_name(): value for key, value in vp_second.items()}
+    for key in list(vp):
+        if key.get_name() in by_name:
+            vp[key] = by_name[key.get_name()]
+    _assert_same_sequences_and_untouched_gaps(case, second, packed_out, _exec_fp8_graph(second, graph=(g, vp, t)))
+
+
+def _relaid(case, port_gaps, fill):
+    """``case`` with each named port moved to its own layout (``gaps[i]`` filler rows after sequence i, same total capacity);
+    returns the case and the per-port origins for ``_build_thd_fp8_graph``."""
+    attr = {"q": "q", "k": "k", "v": "v", "o": "o", "dO": "do"}
+    moved, origins = {}, {}
+    for port, gaps in port_gaps.items():
+        lens, cu_now = (case.lens_kv, case.cu_k) if port in ("k", "v", "dK", "dV") else (case.lens_q, case.cu_q)
+        cu = [0]
+        for n, g in zip(lens, gaps):
+            cu.append(cu[-1] + n + g)
+        assert cu[-1] == cu_now[-1], f"{port}: a layout of one side keeps that side's capacity"
+        origins[port] = cu
+        if port in attr:
+            x = getattr(case, attr[port])
+            out = torch.full_like(x, fill)
+            for i, n in enumerate(lens):
+                out[:, cu[i] : cu[i] + n].copy_(x[:, cu_now[i] : cu_now[i] + n])
+            moved[attr[port]] = out
+    return type(case)(**{**vars(case), **moved}), origins
+
+
+@requires_rubin
+@pytest.mark.parametrize("causal", [False, True], ids=["unmasked", "causal"])
+def test_graph_thd_fp8_independent_port_origins(causal):
+    """GQA with an empty middle sequence (a repeated prefix), every port at its own gap pattern: dK and dV differ from each other
+    and from K / V, so a swapped or shared origin row in the stage-4 GQA fold, or any port read at another port's offsets, fails."""
+    lens = (300, 0, 200)
+    case = _thd_fp8_case(lens, lens, 4, 2, causal=causal)
+    kw = dict(use_causal_mask=True) if causal else {}
+    packed_out = _exec_fp8_graph(case, **kw)
+    _check_fp8(case, *packed_out[:3], packed_out[3])
+    base = padded(case, [5, 0, 9], float("nan"))
+    port_gaps = {"o": [0, 14, 0], "dO": [14, 0, 0], "v": [0, 0, 14], "dQ": [7, 7, 0], "dK": [0, 3, 11], "dV": [11, 0, 3]}
+    pad_case, origins = _relaid(base, port_gaps, float("nan"))
+    pad_out = _exec_fp8_graph(pad_case, origins=origins, **kw)
+    _assert_same_sequences_and_untouched_gaps(case, base, packed_out, pad_out, out_origins=origins)
+
+
+@requires_sm80
+def test_thd_fp8_bf16_ds_twin_declines_ragged_offsets(monkeypatch):
+    """The bf16-dS twin stages compact upcasts of Q / K, so it cannot read bound offsets: it declines them instead."""
+    from cudnn.sdpa.bwd import api_dsl_sm107 as sm107
+
+    monkeypatch.setattr(sm107, "FP8_DS_DTYPE", DTYPE_BF16)
+    case = _thd_fp8_case((64, 32), (64, 32), 2, oracle=False, quantize_ds=False)
+    api = _build_direct_api(case)
+    api._thd_ro_spec = {"q": (torch.int64, 1)}
+    with pytest.raises(ValueError, match="independent THD origins"):
+        api.check_support()

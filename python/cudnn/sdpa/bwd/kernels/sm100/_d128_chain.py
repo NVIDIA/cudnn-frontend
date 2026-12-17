@@ -28,8 +28,10 @@ def dot_do_o_kernel(
     lanes_per_row: cutlass.Constexpr[int] = LANES_PER_ROW,
     rows_per_cta: cutlass.Constexpr[int] = ROWS_PER_CTA,
     turns: Optional[cute.Tensor] = None,
+    dq_lane_elems: cutlass.Constexpr[int] = ELEMENTS_PER_LANE,
 ):
-    """``rows_per_cta`` rows per CTA, FP32 FTZ pair reduction, and dQ initialization when a dQ scratch is given."""
+    """``rows_per_cta`` rows per CTA, FP32 FTZ pair reduction, and dQ initialization when a dQ scratch is given
+    (``dq_lane_elems`` columns per lane, so a dQ wider than O is cleared whole)."""
     block, batch, head = cute.arch.block_idx()
     tid, _, _ = cute.arch.thread_idx()
     row = cutlass.Int64(block) * rows_per_cta + cutlass.Int64(tid // lanes_per_row)
@@ -52,11 +54,11 @@ def dot_do_o_kernel(
             cutlass.Int64(batch) * cutlass.Int64(dq_accum.stride[0])
             + row * cutlass.Int64(dq_accum.stride[1])
             + cutlass.Int64(head) * cutlass.Int64(dq_accum.stride[2])
-            + column
+            + cutlass.Int64(tid % lanes_per_row) * dq_lane_elems
         )
         zero4 = cutlass.Vector.from_elements((cutlass.Float32(0.0), cutlass.Float32(0.0), cutlass.Float32(0.0), cutlass.Float32(0.0)), cutlass.Float32)
-        (dq_accum.iterator.raw_ptr() + dq_offset).store(zero4, alignment=16)
-        (dq_accum.iterator.raw_ptr() + dq_offset + 4).store(zero4, alignment=16)
+        for z in cutlass.range_constexpr(dq_lane_elems // 4):
+            (dq_accum.iterator.raw_ptr() + dq_offset + 4 * z).store(zero4, alignment=16)
     if cutlass.const_expr(turns is not None):
         if tid % lanes_per_row == 0 and row % 64 == 0:
             turn_base = cutlass.Int64(batch) * cutlass.Int64(turns.stride[0]) + cutlass.Int64(head) * cutlass.Int64(turns.stride[1])
@@ -99,7 +101,7 @@ def delta_zero_turns_host(o: cute.Tensor, do: cute.Tensor, delta: cute.Tensor, d
     """One dense launch over dQ's rounded rows that also resets the per-query-tile turn counters and the key-tile tickets."""
     lanes = o.shape[3] // ELEMENTS_PER_LANE
     rows = THREADS // lanes
-    dot_do_o_kernel(o, do, delta, dq_accum, cutlass.Float32(1.0), lanes, rows, turns).launch(
+    dot_do_o_kernel(o, do, delta, dq_accum, cutlass.Float32(1.0), lanes, rows, turns, dq_accum.shape[3] // lanes).launch(
         grid=(dq_accum.shape[1] // rows, o.shape[0], o.shape[2]), block=(THREADS, 1, 1), stream=stream
     )
 
@@ -139,18 +141,19 @@ def cast_dq_d128_kernel(
         + cutlass.Int64(head) * cutlass.Int64(dq_out.stride[2])
         + column
     )
-    lo = (dq_accum.iterator.raw_ptr() + src_offset).load(count=4, alignment=16)
-    hi = (dq_accum.iterator.raw_ptr() + src_offset + 4).load(count=4, alignment=16)
-    packed = cutlass.Vector.from_elements(
-        (
-            fp32_to_fp16(lo[0], lo[1], dtype=io_dtype),
-            fp32_to_fp16(lo[2], lo[3], dtype=io_dtype),
-            fp32_to_fp16(hi[0], hi[1], dtype=io_dtype),
-            fp32_to_fp16(hi[2], hi[3], dtype=io_dtype),
-        ),
-        cutlass.Int32,
-    )
+    # The grid rounds rows up (D 192: five 24-lane rows per block), and the scratch holds only real rows: guard the loads too.
     if row < cutlass.Int64(dq_out.shape[1]):
+        lo = (dq_accum.iterator.raw_ptr() + src_offset).load(count=4, alignment=16)
+        hi = (dq_accum.iterator.raw_ptr() + src_offset + 4).load(count=4, alignment=16)
+        packed = cutlass.Vector.from_elements(
+            (
+                fp32_to_fp16(lo[0], lo[1], dtype=io_dtype),
+                fp32_to_fp16(lo[2], lo[3], dtype=io_dtype),
+                fp32_to_fp16(hi[0], hi[1], dtype=io_dtype),
+                fp32_to_fp16(hi[2], hi[3], dtype=io_dtype),
+            ),
+            cutlass.Int32,
+        )
         Pointer(cutlass.make_array_view(dq_out).data_ptr() + dst_offset, dtype=cutlass.Int32).store(packed, alignment=16)
 
 
@@ -171,32 +174,36 @@ def fold_dkv_d128_kernel(
     tid, _, _ = cute.arch.thread_idx()
     row = cutlass.Int64(block) * rows_per_cta + cutlass.Int64(tid // lanes_per_row)
     column = cutlass.Int64(tid % lanes_per_row) * ELEMENTS_PER_LANE
-    acc = [cutlass.Float32(0.0) for _ in range(ELEMENTS_PER_LANE)]
-    for s in cutlass.range_constexpr(splits):
-        src_offset = (
-            (cutlass.Int64(batch) * splits + s) * cutlass.Int64(part.stride[0])
-            + row * cutlass.Int64(part.stride[1])
-            + cutlass.Int64(head) * cutlass.Int64(part.stride[2])
+    # Rows past the output (the rounded-up grid) read no partial plane.
+    if row < cutlass.Int64(out.shape[1]):
+        acc = [cutlass.Float32(0.0) for _ in range(ELEMENTS_PER_LANE)]
+        for s in cutlass.range_constexpr(splits):
+            src_offset = (
+                (cutlass.Int64(batch) * splits + s) * cutlass.Int64(part.stride[0])
+                + row * cutlass.Int64(part.stride[1])
+                + cutlass.Int64(head) * cutlass.Int64(part.stride[2])
+                + column
+            )
+            lo = (part.iterator.raw_ptr() + src_offset).load(count=4, alignment=16)
+            hi = (part.iterator.raw_ptr() + src_offset + 4).load(count=4, alignment=16)
+            for j in cutlass.range_constexpr(4):
+                acc[j] = cute.math.add(acc[j], lo[j], rounding=RN, ftz=True)
+                acc[4 + j] = cute.math.add(acc[4 + j], hi[j], rounding=RN, ftz=True)
+        packed = cutlass.Vector.from_elements(
+            (
+                fp32_to_fp16(acc[0], acc[1], dtype=io_dtype),
+                fp32_to_fp16(acc[2], acc[3], dtype=io_dtype),
+                fp32_to_fp16(acc[4], acc[5], dtype=io_dtype),
+                fp32_to_fp16(acc[6], acc[7], dtype=io_dtype),
+            ),
+            cutlass.Int32,
+        )
+        dst_offset = (
+            cutlass.Int64(batch) * cutlass.Int64(out.stride[0])
+            + row * cutlass.Int64(out.stride[1])
+            + cutlass.Int64(head) * cutlass.Int64(out.stride[2])
             + column
         )
-        lo = (part.iterator.raw_ptr() + src_offset).load(count=4, alignment=16)
-        hi = (part.iterator.raw_ptr() + src_offset + 4).load(count=4, alignment=16)
-        for j in cutlass.range_constexpr(4):
-            acc[j] = cute.math.add(acc[j], lo[j], rounding=RN, ftz=True)
-            acc[4 + j] = cute.math.add(acc[4 + j], hi[j], rounding=RN, ftz=True)
-    packed = cutlass.Vector.from_elements(
-        (
-            fp32_to_fp16(acc[0], acc[1], dtype=io_dtype),
-            fp32_to_fp16(acc[2], acc[3], dtype=io_dtype),
-            fp32_to_fp16(acc[4], acc[5], dtype=io_dtype),
-            fp32_to_fp16(acc[6], acc[7], dtype=io_dtype),
-        ),
-        cutlass.Int32,
-    )
-    dst_offset = (
-        cutlass.Int64(batch) * cutlass.Int64(out.stride[0]) + row * cutlass.Int64(out.stride[1]) + cutlass.Int64(head) * cutlass.Int64(out.stride[2]) + column
-    )
-    if row < cutlass.Int64(out.shape[1]):
         Pointer(cutlass.make_array_view(out).data_ptr() + dst_offset, dtype=cutlass.Int32).store(packed, alignment=16)
 
 
@@ -218,6 +225,7 @@ def cast_dq_host(dq_accum: cute.Tensor, dq_out: cute.Tensor, io_dtype: cutlass.C
     """One native vector cast launch; output rows must be 16-byte aligned."""
     lanes = dq_out.shape[3] // ELEMENTS_PER_LANE
     rows = THREADS // lanes
+    # a row width that does not divide THREADS (D 192: 24 lanes) launches only whole rows
     cast_dq_d128_kernel(dq_accum, dq_out, io_dtype, lanes, rows).launch(
-        grid=((dq_out.shape[1] + rows - 1) // rows, dq_out.shape[0], dq_out.shape[2]), block=(THREADS, 1, 1), stream=stream
+        grid=((dq_out.shape[1] + rows - 1) // rows, dq_out.shape[0], dq_out.shape[2]), block=(rows * lanes, 1, 1), stream=stream
     )

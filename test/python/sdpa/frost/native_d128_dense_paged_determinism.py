@@ -204,6 +204,19 @@ def test_whole_group_replay_batch_and_golden(dtype_name, kv_name, cga, split, ti
     test_replay_batch_and_golden(dtype_name, kv_name, cga, split, tile_n, num_q_heads=num_q_heads)
 
 
+@pytest.mark.parametrize("dtype_name,num_q_heads", [("bfloat16", 20), ("float16", 12)], ids=["bf16-g10", "f16-g6"])
+def test_d192_whole_group_replay_batch(dtype_name, num_q_heads):
+    """The D192/V128 owner packs a whole group that does not divide its tile: replay, batch order and retained capture by raw bytes."""
+    run, _ = _runner(dtype_name, dtype_name, 2, 1, 128, head_dim=192, value_dim=128, num_q_heads=num_q_heads)
+    target = assert_replays(lambda: run([0]), repeats=4)
+    for order in ([1, 0, 2], [2, 1, 0], [0, 1, 0, 2, 3], [4, 0, 3], [1] * 64 + [0] + [2] * 64):
+        actual = snapshot(run(order))
+        for row, sequence in enumerate(order):
+            if sequence == 0:
+                assert_bitwise({n: actual[n][row : row + 1] for n in target}, target, f"batch row {row}")
+    run([0, 1, 2, 3, 4], capture=True)
+
+
 @pytest.mark.parametrize(
     "dtype_name,kv_name,split,head_dim",
     [("bfloat16", "bfloat16", 4, 128), ("float16", "float8_e4m3fn", 2, 128), ("float16", "float16", 1, 64)],

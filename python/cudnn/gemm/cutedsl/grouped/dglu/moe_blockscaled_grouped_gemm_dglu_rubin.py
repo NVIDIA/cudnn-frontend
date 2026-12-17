@@ -39,6 +39,7 @@ from cutlass._mlir.dialects import math, llvm
 from cutlass._mlir.dialects import vector, arith
 
 from ..canonical import kernel_facing_b, kernel_facing_mx, kernel_facing_prob
+from ..glu_layout import interleaved_glu_view, validate_glu_layout
 from ..moe_persistent_scheduler import (
     MoEPersistentTileScheduler,
     MoESchedulerParams,
@@ -143,6 +144,8 @@ class BlockScaledMoEGroupedGemmDgluKernel:
           of expert[i] in the padded A tensor.
         - Expert i processes A[padded_offsets[i-1]:padded_offsets[i], :] (with padded_offsets[-1]=0)
 
+    :param deterministic: Write ``dprob`` into one slot per N-tile, ``(valid_m, n_slots, 1)``, for
+        the caller to reduce in a fixed order; see docs/operations/gemm_fusions/grouped_gemm_dglu.md.
     """
 
     # Fixed pad size for user-side padding (decoupled from kernel tile size)
@@ -243,6 +246,8 @@ class BlockScaledMoEGroupedGemmDgluKernel:
         act_func: str = "dswiglu",
         sf_fp8_dtype_override: Optional[Literal["e5m3"]] = None,
         use_single_group_runtime_offsets: bool = False,
+        deterministic: bool = False,
+        glu_layout: str = "interleaved_32",
     ):
         """Initializes the configuration for a Blackwell blockscaled grouped GEMM dGLU kernel.
 
@@ -309,10 +314,14 @@ class BlockScaledMoEGroupedGemmDgluKernel:
         if not isinstance(weight_mode, MoEWeightMode):
             raise TypeError(f"weight_mode must be a MoEWeightMode, got {type(weight_mode)}")
 
+        self.glu_layout = validate_glu_layout(glu_layout)
+        if self.glu_layout == "gate_then_up" and (mma_tiler_mn[1] != 256 or enable_breuse):
+            raise ValueError("Rubin gate_then_up requires tile N=256 and no B-reuse")
         self.sf_vec_size = sf_vec_size
         self.sf_dtype_override: Optional[Type[cutlass.Numeric]] = cutlass.FloatNV8E5M3FNU if sf_fp8_dtype_override == "e5m3" else None
         self.expert_cnt = expert_cnt
         self.use_single_group_runtime_offsets = use_single_group_runtime_offsets
+        self.deterministic = deterministic
         self.acc_dtype: Type[cutlass.Numeric] = acc_dtype
         self.use_2cta_instrs = use_2cta_instrs
         self.cluster_shape_mn = cluster_shape_mn
@@ -596,6 +605,9 @@ class BlockScaledMoEGroupedGemmDgluKernel:
 
         # Overlap and double buffer accumulator when num_acc_stage == 1. (Reserved for N=192 / NVFP4)
         self.overlapping_accum = self.num_acc_stage == 1 and self.mma_tiler[1] == 256 and not self.enable_breuse
+        # overlapping_accum reverses the subtile loop on alternate tiles, so only then does a
+        # running dprob sum see a varying order.
+        self.dprob_slot_parking = self.deterministic and self.overlapping_accum
 
         # Use ptx fp8 fp32 convert
         self.use_fp8_ptx_cvt = True
@@ -1023,6 +1035,13 @@ class BlockScaledMoEGroupedGemmDgluKernel:
         sfa_copy_size = cute.size_in_bytes(self.sf_dtype, sfa_smem_layout)
         sfb_copy_size = cute.size_in_bytes(self.sf_dtype, sfb_smem_layout)
         self.num_tma_load_bytes = (a_copy_size + b_copy_size + sfa_copy_size + sfb_copy_size) * atom_thr_size
+
+        # Map saved pre-activations and gradients, not the FC2 GEMM weight.
+        if cutlass.const_expr(self.glu_layout == "gate_then_up"):
+            c = interleaved_glu_view(c, axis=1)
+            d = interleaved_glu_view(d, axis=1)
+            if cutlass.const_expr(d_col is not None):
+                d_col = interleaved_glu_view(d_col, axis=1)
 
         # Setup TMA store for C
         c_smem_layout = cute.slice_(self.c_smem_layout_staged, (None, None, 0))
@@ -1687,6 +1706,11 @@ class BlockScaledMoEGroupedGemmDgluKernel:
         return tCgSFDCol_mnl
 
     @cute.jit
+    def canonical_glu_column(self, column, two_n):
+        """Map an internal interleave32 column to its persistent gate/up half."""
+        return (column // 64) * 32 + column % 32 + ((column // 32) % 2) * (two_n // 2)
+
+    @cute.jit
     def dbias_reduction(
         self,
         d1_vec,
@@ -1737,6 +1761,8 @@ class BlockScaledMoEGroupedGemmDgluKernel:
                 sum_b = sum_b + rDst_b[i]
 
         n_offset = (n_base_d1 + 2 * lane_idx) if lane_idx < 16 else (n_base_d2 + 2 * (lane_idx - 16))
+        if cutlass.const_expr(self.glu_layout == "gate_then_up"):
+            n_offset = self.canonical_glu_column(n_offset, dbias_n_total)
 
         if cutlass.const_expr(self.dbias_cross_warp_reduce):
             reduce_base = sDbias.iterator
@@ -3082,6 +3108,16 @@ class BlockScaledMoEGroupedGemmDgluKernel:
                         tCrSFDCol = cute.make_rmem_tensor(tCrSFDRow.layout, tCrSFDRow.element_type)
                         tCrSFDCol_pvscale = cute.make_rmem_tensor_like(tCrSFDRow_pvscale.layout, cutlass.Float32)
                         tCgSFDCol_mn = tCgSFDCol_mnl[(None, None, None, None, None, 0)]
+                        if cutlass.const_expr(self.glu_layout == "gate_then_up" and self.use_discrete_col_sfd):
+                            # Discrete column scales use expert-local M atom capacity.
+                            # The extension provides the plane pointer; quantization
+                            # indexes the transposed scale atom layout within it.
+                            canonical_sfd_col_layout = cute.tile_to_shape(
+                                blockscaled_utils.BlockScaledBasicChunk(self.sf_vec_size, OperandMajorMode.MN).layout,
+                                (cute.size(real_sfd_col, mode=[0]), cute.size(real_sfd_col, mode=[1]), real_sfd_col.shape[2]),
+                                (1, 2, 3),
+                            )
+                            real_sfd_col = cute.make_tensor(real_sfd_col.iterator, canonical_sfd_col_layout)
 
                 if cutlass.const_expr(self.generate_amax):
                     thread_tile_amax = cutlass.Float32(0.0)
@@ -3137,6 +3173,12 @@ class BlockScaledMoEGroupedGemmDgluKernel:
                     use_2cta_instrs,
                 )
                 subtile_cnt = cute.size(tTR_tAcc.shape, mode=[3])
+                # Deterministic dprob: park each subtile's partial in its own slot and sum in
+                # canonical order after the loop (see dprob_slot_parking).
+                if cutlass.const_expr(self.dprob_slot_parking and self.generate_dprob):
+                    dProbParts = cute.make_rmem_tensor(cute.make_layout((subtile_cnt,)), cutlass.Float32)
+                    for part_idx in cutlass.range_constexpr(subtile_cnt):
+                        dProbParts[part_idx] = cutlass.Float32(0.0)
                 for subtile_idx in cutlass.range(0, subtile_cnt, 1, unroll=1):
                     real_subtile_idx = subtile_idx
                     if cutlass.const_expr(self.overlapping_accum):
@@ -3241,6 +3283,8 @@ class BlockScaledMoEGroupedGemmDgluKernel:
                                 dProbVal_bk += subtile_dprob
                             else:
                                 dProbVal_br += subtile_dprob
+                        elif cutlass.const_expr(self.dprob_slot_parking):
+                            dProbParts[real_subtile_idx] = subtile_dprob
                         else:
                             dProbVal += subtile_dprob
 
@@ -3355,11 +3399,25 @@ class BlockScaledMoEGroupedGemmDgluKernel:
                                 self.cvt_f32x4_to_f8x4(tCrSFDRow_pvscale, tCrSFDRow)
                                 if cutlass.const_expr(self.generate_sfd_col):
                                     self.cvt_f32x4_to_f8x4(tCrSFDCol_pvscale, tCrSFDCol)
-                            if sfd_row_idx_mn[1] * 32 * regPerSubtile < cute.size(cute.shape(mSFDRow_mnl.layout, mode=[1])):
-                                cute.autovec_copy(tCrSFDRow, tCgSFDRow)
-                            if cutlass.const_expr(self.generate_sfd_col):
-                                if sfd_col_idx_mn[1] * 32 * regPerSubtile < cute.size(cute.shape(mSFDCol_mnl.layout, mode=[1])):
-                                    cute.autovec_copy(tCrSFDCol, tCgSFDCol)
+                            if cutlass.const_expr(self.glu_layout == "gate_then_up"):
+                                # Each thread owns one row scale and one column
+                                # scale per 32-column branch tile. Scatter only
+                                # these scale bytes to canonical atoms; payloads
+                                # use TMA above. No global scale repack is needed.
+                                two_n = cute.size(mSFDRow_mnl, mode=[1])
+                                for scale_slot in cutlass.range_constexpr(4):
+                                    paired_n = sfd_row_idx_mn[1] * 128 + scale_slot * 32
+                                    canonical_n = self.canonical_glu_column(paired_n, two_n)
+                                    if paired_n < two_n:
+                                        real_sfd_row[(mPosition, canonical_n, 0)] = tCrSFDRow[scale_slot]
+                                        if cutlass.const_expr(self.generate_sfd_col):
+                                            real_sfd_col[(mPosition - tidx % 32, canonical_n + tidx % 32, 0)] = tCrSFDCol[scale_slot]
+                            else:
+                                if sfd_row_idx_mn[1] * 32 * regPerSubtile < cute.size(cute.shape(mSFDRow_mnl.layout, mode=[1])):
+                                    cute.autovec_copy(tCrSFDRow, tCgSFDRow)
+                                if cutlass.const_expr(self.generate_sfd_col):
+                                    if sfd_col_idx_mn[1] * 32 * regPerSubtile < cute.size(cute.shape(mSFDCol_mnl.layout, mode=[1])):
+                                        cute.autovec_copy(tCrSFDCol, tCgSFDCol)
                     else:
                         #
                         # Convert to D type
@@ -3500,18 +3558,27 @@ class BlockScaledMoEGroupedGemmDgluKernel:
 
                 if cutlass.const_expr(self.generate_dprob):
                     real_dprob, _ = epi_ext.get_gmem_tensor("dprob", dprob, padded_offsets, epi_work_tile_info)
+                    if cutlass.const_expr(self.dprob_slot_parking):
+                        dProbVal = cutlass.Float32(0.0)
+                        for part_idx in cutlass.range_constexpr(subtile_cnt):
+                            dProbVal = dProbVal + dProbParts[part_idx]
+                    if cutlass.const_expr(self.deterministic):
+                        # One writer per (token, tile_n) slot; the atomic is uncontended, kept for one store path.
+                        dprob_slot_n = epi_work_tile_info.tile_n_idx
+                    else:
+                        dprob_slot_n = None
                     if cutlass.const_expr(self.enable_breuse):
                         _ = atomic_add_float32(
-                            ptr=real_dprob[(mPosition_bk, None, None)].iterator.llvm_ptr,
+                            ptr=real_dprob[(mPosition_bk, dprob_slot_n, None)].iterator.llvm_ptr,
                             value=dProbVal_bk,
                         )
                         _ = atomic_add_float32(
-                            ptr=real_dprob[(mPosition_br, None, None)].iterator.llvm_ptr,
+                            ptr=real_dprob[(mPosition_br, dprob_slot_n, None)].iterator.llvm_ptr,
                             value=dProbVal_br,
                         )
                     else:
                         _ = atomic_add_float32(
-                            ptr=real_dprob[(mPosition, None, None)].iterator.llvm_ptr,
+                            ptr=real_dprob[(mPosition, dprob_slot_n, None)].iterator.llvm_ptr,
                             value=dProbVal,
                         )
 

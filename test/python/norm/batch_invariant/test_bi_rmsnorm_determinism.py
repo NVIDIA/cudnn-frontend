@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from bi_rmsnorm_utils import CLUSTER_CLASSES, EPS, adversarial, assert_placements, build, cluster_placements, exact, weight
+from bi_rmsnorm_utils import CLUSTER_CLASSES, EPS, adversarial, assert_placements, build, cluster_placements, exact, row_group_placements, weight
 from determinism_utils import assert_bitwise, assert_golden, assert_replays
 
 pytestmark = pytest.mark.L0
@@ -94,6 +94,16 @@ def test_every_placement_computes_the_class(bi_device, hidden):
 def test_cluster_placements_compute_the_class(bi_device, hidden, dtype):
     """Placements of every cluster size the device launches, for classes beyond one CTA and the widest one-CTA class."""
     assert_placements(bi_device, ROWS, hidden, dtype, cluster_placements)
+
+
+@pytest.mark.parametrize(
+    "hidden, heads, choose_placements",
+    [pytest.param(128, 8, row_group_placements, id="bf16-8x128-row-groups"), pytest.param(65536, 2, cluster_placements, id="bf16-2x65536-clusters")],
+)
+def test_placements_with_token_and_head_strides(bi_device, hidden, heads, choose_placements):
+    """Rows ``heads`` per token of a fused projection, addressed through a token stride and a head stride, under CTAs
+    that hold rows of several tokens and heads, staged and direct loads, and every cluster size."""
+    assert_placements(bi_device, 17 * heads, hidden, torch.bfloat16, choose_placements, heads=heads)
 
 
 @pytest.mark.gpu_exclusive

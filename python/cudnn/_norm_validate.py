@@ -11,7 +11,8 @@ qualify:
 - extended affine graphs (adaptive scales, or a scale of ``1 + gamma``), whose fusion the backend can reject while
   finalizing its operation graph; ``cudnn.norm.affine.validate_graph`` validates them;
 - RMSNorm forward graphs that request the ``BATCH_INVARIANT`` numerical note, which only python engines serve, over
-  rows the backend may not lay out, such as rows sliced from wider rows.
+  rows the backend may not lay out, such as rows sliced from wider rows or the per-head rows of a fused QKV
+  projection.
 
 Every other norm graph keeps the classic validation, in which ``validate()`` raises the backend's rejection.
 """

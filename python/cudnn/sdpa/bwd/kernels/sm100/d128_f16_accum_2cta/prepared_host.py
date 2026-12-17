@@ -7,6 +7,7 @@ import cutlass
 import cutlass.cute as cute
 from cuda.bindings import driver
 from cudnn.frost.compiled_cache import compile_cached
+from cudnn.frost.tile_dsl.thd import THD_WORK_META_WORDS
 from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.geometry import diag_2cta_code, resolve_diag_2cta
 from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.config import CFG as STAIL_CFG
 from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.config import (
@@ -130,7 +131,7 @@ def host_grouped_2cta(
         delta = _scratch(payload, delta_off, cutlass.Float32, (1, heads, rounded), (heads * rounded, rounded, 1))
     dk_part = _scratch(payload, dk_off, q.element_type, (1, rounded_k, heads, 128), (rounded_k * heads * 128, heads * 128, 128, 1))
     dv_part = _scratch(payload, dv_off, q.element_type, (1, rounded_k, heads, 128), (rounded_k * heads * 128, heads * 128, 128, 1))
-    meta = _scratch(payload, meta_off, cutlass.Int32, (4 * batch + 4,), (1,))
+    meta = _scratch(payload, meta_off, cutlass.Int32, (THD_WORK_META_WORDS(batch),), (1,))
     origins = _scratch(payload, origins_off, cutlass.Int64, (len(ORIGIN_PORTS), batch), (batch, 1))
     maps = _scratch(payload, maps_off, cutlass.Int64, (GROUPED_2CTA_MAPS_PER_SEQUENCE * batch * 16,), (1,))
     if cutlass.const_expr(dkv_fp32):
@@ -154,9 +155,9 @@ def host_grouped_2cta(
     ro = tuple(cute.make_tensor(ptr, cute.make_layout((batch + 1,), stride=(1,))) if cutlass.const_expr(ptr is not None) else None for ptr in ro_ptrs)
     if cutlass.const_expr(debug_clk):
         # STAMPS (the s_tail body's header section 11): the Int32 record dump past the chain's regions -- one record per CTA of the MAIN grid
-        # (config dbg_clk_records: ceil(max_skv / THD_UNIT_ROWS) pairs x CGA_M x heads x batch), at the same offset the adapter advertised
+        # (config dbg_clk_records: ceil(t_kv / THD_UNIT_ROWS) + batch - 1 pair units x CGA_M x heads), at the same offset the adapter advertised
         # (config dbg_clk_region_offset of the regions' end); the kernel writes every record at exit, so the region needs no zeroing.
-        n_pairs = cute.math.max((cutlass.Int32(max_skv) + STAIL_CFG.THD_UNIT_ROWS - 1) // STAIL_CFG.THD_UNIT_ROWS, cutlass.Int32(1))
+        n_pairs = (cutlass.Int32(t_kv) + STAIL_CFG.THD_UNIT_ROWS - 1) // STAIL_CFG.THD_UNIT_ROWS + cutlass.Int32(batch - 1)
         # the record by (form, map): 96 (ldg) / 88 (tma_ring) words on the s_tail map, 104 / 96 under dq_576 (the shorter bar block's spare), config = truth
         dbg_words = dbg_clk_for_stats_form(
             "tma_ring" if cutlass.const_expr(tma_ring) else "ldg",
@@ -164,7 +165,7 @@ def host_grouped_2cta(
             "dq_576" if cutlass.const_expr(dq576) else "s_tail",
             _SMEM_MAP_NAMES[smem_code],  # the STAMPS record per SMEM map (sm100_oversized = the sm100 records)
         ).WORDS
-        n_words = n_pairs * (STAIL_CFG.CGA_M * heads * batch * dbg_words)
+        n_words = n_pairs * (STAIL_CFG.CGA_M * heads * dbg_words)
         dbg_clk = _scratch(payload, dbg_clk_region_offset(regions_end), cutlass.Int32, (n_words,), (1,))
     else:
         dbg_clk = None
@@ -193,6 +194,8 @@ def host_grouped_2cta(
         batch,
         cutlass.Int32(max_sq),
         cutlass.Int32(max_skv),
+        cutlass.Int32(t_q),
+        cutlass.Int32(t_kv),
         scale,
         causal,
         diag_code,

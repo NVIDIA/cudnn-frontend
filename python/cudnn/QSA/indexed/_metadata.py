@@ -18,10 +18,13 @@ FROST_SOURCE_DIGEST = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 @cute.kernel
 def frost_qsa_indexed_metadata(indices, ids, counts, lo, hi, first, last, TABLE: cutlass.Constexpr[int]):
     # one CTA per query: its distinct causal group starts, deduplicated through a shared-memory hash table, written
-    # in column order as the query's block ids, which the insertion race must not reorder
+    # in column order as the query's block ids, which the insertion race must not reorder. The queries are the last
+    # rows of the keys: query row sits at key position row + offset, and first / last span every key token.
     tid = Int32(cute.arch.thread_idx()[0])
     row = Int32(cute.arch.block_idx()[0])
     total = Int32(indices.shape[0])
+    keys_total = Int32(first.shape[0])
+    position = row + (keys_total - total)
     capacity = Int32(indices.shape[1] // 4)
     smem = SmemAllocator()
     keys = smem.allocate_tensor(Int32, cute.make_layout(TABLE), byte_alignment=128)
@@ -33,8 +36,10 @@ def frost_qsa_indexed_metadata(indices, ids, counts, lo, hi, first, last, TABLE:
     if tid < 9:
         prefix[tid] = Int32(0)
     if tid == 0:
-        lo[row], hi[row], first[row] = Int32(0), row, row
-        last[row] = cute.math.min(row + 3, total - 1)
+        lo[row], hi[row] = Int32(0), position
+    for token in cutlass.range(row + tid * total, keys_total, 256 * total, unroll=1):
+        first[token] = token
+        last[token] = cute.math.min(token + 3, keys_total - 1)
     cute.arch.sync_threads()
     lane, warp = tid % 32, tid // 32
     lower = (Uint32(1) << Uint32(lane)) - Uint32(1)
@@ -45,7 +50,7 @@ def frost_qsa_indexed_metadata(indices, ids, counts, lo, hi, first, last, TABLE:
         inserted = Int32(0)
         if block < capacity:
             start = indices[Int64(row), Int64(block) * 4]
-            if start >= 0 and start <= row:
+            if start >= 0 and start <= position:
                 # Mix higher bits too: starts in one packed sequence share their low two bits.
                 hashed = Uint32(start) * Uint32(2654435761)
                 slot = Int32((hashed ^ (hashed >> 16)) & Uint32(TABLE - 1))
@@ -94,6 +99,7 @@ def compile_metadata(arch, capacity):
     def fake(shape):
         return make_fake_compact_tensor(Int32, shape, stride_order=tuple(reversed(range(len(shape)))), assumed_align=4)
 
+    keys = cute.sym_int64()
     table = max(256, 1 << (2 * capacity - 1).bit_length())
     return compile_cached(
         _host,
@@ -102,8 +108,8 @@ def compile_metadata(arch, capacity):
         fake((total,)),
         fake((total,)),
         fake((total,)),
-        fake((total,)),
-        fake((total,)),
+        fake((keys,)),
+        fake((keys,)),
         make_fake_stream(use_tvm_ffi_env_stream=False),
         table,
         options=f"--enable-tvm-ffi --gpu-arch=sm_{arch}a",

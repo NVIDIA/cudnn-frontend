@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: MIT
-"""One pointer entry for the Hopper dense d64 / d128 backward chain: delta with the scratch reset, the key-owner kernel, the dQ cast."""
+"""One pointer entry for the Hopper dense d64 / d128 / d192x128 backward chain: delta with the scratch reset, the key-owner
+kernel, the dQ cast."""
 
 import threading
 from pathlib import Path
@@ -14,8 +15,8 @@ from cudnn.frost.template_loader import load_template
 from cudnn.sdpa.bwd.d128_contract import ABI_VERSION
 from cudnn.sdpa.bwd.kernels.sm100._d128_chain import cast_dq_host, delta_zero_turns_host
 
-_TEMPLATE = globals().get("FROST_TEMPLATE_PARAMS", (128, 1))
-HEAD_DIM, RATIO = int(_TEMPLATE[0]), int(_TEMPLATE[1])
+# (D, ratio) for a square head, (D_QK, D_V, ratio) for the 192 x 128 pair, as the kernel template takes them.
+_TEMPLATE = tuple(int(p) for p in globals().get("FROST_TEMPLATE_PARAMS", (128, 1)))
 _BIND_LOCK = threading.Lock()
 bprop_host = None
 
@@ -25,7 +26,7 @@ def _bind():
     global bprop_host
     with _BIND_LOCK:
         if bprop_host is None:
-            module = load_template(str(Path(__file__).with_name("bprop_f16.py")), (HEAD_DIM, RATIO), tag=f"sdpa_bwd_sm90_d{HEAD_DIM}_g{RATIO}")
+            module = load_template(str(Path(__file__).with_name("bprop_f16.py")), _TEMPLATE, tag=_tag(_TEMPLATE))
             bprop_host = module.bprop_host
 
 
@@ -77,11 +78,20 @@ def host(
     cast_dq_host(dq_accum, dq, q.element_type, stream)
 
 
+def _template(head_dim, head_dim_v, ratio):
+    return (head_dim, ratio) if head_dim == head_dim_v else (head_dim, head_dim_v, ratio)
+
+
+def _tag(template):
+    dims = f"d{template[0]}" if len(template) == 2 else f"d{template[0]}x{template[1]}"
+    return f"sdpa_bwd_sm90_{dims}_g{template[-1]}"
+
+
 def compile_host(geometry, regions, dtype, diagonal_offset, ratio=1):
     """Compile from declarations only; addresses and scale remain runtime slots."""
-    head_dim = geometry[0][0][3]
-    if (head_dim, int(ratio)) != (HEAD_DIM, RATIO):
-        module = load_template(__file__, (head_dim, int(ratio)), tag=f"sdpa_bwd_sm90_d{head_dim}_g{int(ratio)}_host")
+    template = _template(geometry[0][0][3], geometry[2][0][3], int(ratio))
+    if template != _TEMPLATE:
+        module = load_template(__file__, template, tag=_tag(template) + "_host")
         return module.compile_host(geometry, regions, dtype, diagonal_offset, ratio)
     _bind()
     types = [dtype] * 5 + [cutlass.Float32] + [dtype] * 3
@@ -96,6 +106,6 @@ def compile_host(geometry, regions, dtype, diagonal_offset, ratio=1):
         diagonal_offset,
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
         options="--enable-tvm-ffi --gpu-arch sm_90a",
-        cache_key=repr(("sdpa_bwd_sm90_relay", ABI_VERSION, geometry, regions, str(dtype), diagonal_offset, HEAD_DIM, RATIO)),
+        cache_key=repr(("sdpa_bwd_sm90_relay", ABI_VERSION, geometry, regions, str(dtype), diagonal_offset) + _TEMPLATE),
         symbol="frost_sdpa_bwd_sm90_prepared",
     )

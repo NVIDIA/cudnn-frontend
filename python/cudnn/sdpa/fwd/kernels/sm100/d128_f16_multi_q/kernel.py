@@ -215,6 +215,10 @@ from cudnn.sdpa.fwd.kernels._mixed_kv import convert_fp8_smem_tile
 
 
 from cudnn.sdpa.fwd.kernels._common_blackwell import (
+    runtime_scale_log2_magnitude,
+    runtime_scale_magnitude,
+    runtime_scale_q_col,
+    runtime_scale_negate_bit,
     sdpa_operand_tensors,
     sdpa_score_tensor,
     Bars,
@@ -715,6 +719,10 @@ if CFG.N_BMM2_CHUNKS not in (1, 2):
 # === Kernel ===
 
 
+# The kernel derives the sign of a runtime attn_scale itself (runtime_scale_negate_bit).
+RUNTIME_SCALE_SIGN = True
+
+
 @cute.kernel
 def _kernel(
     tma_q_desc: cutlass.GridConstant[tmap.TensorMap],
@@ -967,6 +975,9 @@ def _kernel(
     tma_mcast_mask = (cutlass.Int16(1) << cta_in_pair) if cutlass.const_expr(CFG.CTA_MMA == 2) else cutlass.Int16(0)
     is_leader = cta_in_pair == cutlass.Int32(0)
 
+    # A runtime attn_scale may be negative: BMM1 negates S for it (the MMA role) and every per-score constant runs at
+    # |scale|; each role derives its part (runtime_scale_magnitude).
+
     # === Per-warp role dispatch ===
     # Service roles form one warpgroup and must release at one common
     # instruction before branching into MMA, load, store and scheduler.
@@ -975,11 +986,14 @@ def _kernel(
 
     if warp_idx >= CFG.SOFTMAX_WG0_BASE and warp_idx < CFG.SOFTMAX_WG0_BASE + CFG.SOFTMAX_WG_WARPS:
         nvvm.setmaxregister(CFG.SOFTMAX_REGS, nvvm.SetMaxRegisterAction.INCREASE)
+        inv_scale_role = inv_scale_softmax
+        if cutlass.const_expr(inv_scale_softmax is not None):
+            inv_scale_role = runtime_scale_magnitude(inv_scale_softmax)
         _softmax_warp_group(
             sub_tile_id=0,
             seqlen_q=seqlen_q,
             seqlen_kv=seqlen_kv,
-            scale_log2=scale_softmax_log2,
+            scale_log2=runtime_scale_log2_magnitude(scale_softmax_log2),
             tmem_ptr_i32=tmem_ptr_i32,
             sQ=sQ,
             bars=bars,
@@ -995,16 +1009,19 @@ def _kernel(
             track_true_max=_score_stats,
             sBias=sBias,
             kv_mask_tensor=kv_mask_tensor,
-            inv_scale=inv_scale_softmax,
+            inv_scale=inv_scale_role,
         )
 
     elif warp_idx >= CFG.SOFTMAX_WG1_BASE and warp_idx < CFG.SOFTMAX_WG1_BASE + CFG.SOFTMAX_WG_WARPS:
         nvvm.setmaxregister(CFG.SOFTMAX_REGS, nvvm.SetMaxRegisterAction.INCREASE)
+        inv_scale_role = inv_scale_softmax
+        if cutlass.const_expr(inv_scale_softmax is not None):
+            inv_scale_role = runtime_scale_magnitude(inv_scale_softmax)
         _softmax_warp_group(
             sub_tile_id=1,
             seqlen_q=seqlen_q,
             seqlen_kv=seqlen_kv,
-            scale_log2=scale_softmax_log2,
+            scale_log2=runtime_scale_log2_magnitude(scale_softmax_log2),
             tmem_ptr_i32=tmem_ptr_i32,
             sQ=sQ,
             bars=bars,
@@ -1020,7 +1037,7 @@ def _kernel(
             track_true_max=_score_stats,
             sBias=sBias,
             kv_mask_tensor=kv_mask_tensor,
-            inv_scale=inv_scale_softmax,
+            inv_scale=inv_scale_role,
         )
 
     elif warp_idx >= CFG.CORR_WARP_BASE and warp_idx < CFG.CORR_WARP_BASE + CFG.CORRECTION_WARPS:
@@ -1071,6 +1088,7 @@ def _kernel(
                     mcast_mask=mcast_mask,
                     cta_in_pair=cta_in_pair,
                     qh_per_kh=qh_per_kh,
+                    qk_negate_bit=runtime_scale_negate_bit(scale_softmax_log2),
                 )
             else:
                 _mma_warp_quiet(tmem_ptr_i32, bars)
@@ -1092,6 +1110,7 @@ def _kernel(
                 mcast_mask=mcast_mask,
                 cta_in_pair=cta_in_pair,
                 qh_per_kh=qh_per_kh,
+                qk_negate_bit=runtime_scale_negate_bit(scale_softmax_log2),
             )
 
     elif warp_idx == CFG.TMALDG_WARP_ID:
@@ -1103,6 +1122,7 @@ def _kernel(
         _tmaldg_warp_group(
             thd_origins=thd_origins,
             tma_q_desc=tma_q_desc,
+            q_col=runtime_scale_q_col(scale_softmax_log2),
             tma_k_desc=tma_k_desc,
             tma_v_desc=tma_v_desc,
             sQ=sQ,
@@ -1335,6 +1355,7 @@ def _tmaldg_warp_group(
     tma_q_desc,
     tma_k_desc,
     tma_v_desc,
+    q_col,
     sQ,
     sK,
     sV,
@@ -1532,7 +1553,7 @@ def _tmaldg_warp_group(
             tma_load_tile(
                 sQ[0],
                 tma_q(
-                    cutlass.Int32(0),
+                    q_col,
                     q_head_idx,
                     q_row_base + cutlass.Int32(0 * TOKENS_PER_TILE) + q_seq_off,
                     tma_batch,
@@ -1618,7 +1639,7 @@ def _tmaldg_warp_group(
             tma_load_tile(
                 sQ[1],
                 tma_q(
-                    cutlass.Int32(0),
+                    q_col,
                     q_head_idx,
                     q_row_base + cutlass.Int32(1 * TOKENS_PER_TILE) + q_seq_off,
                     tma_batch,
@@ -2091,6 +2112,7 @@ def _mma_warp_group(
     mcast_mask,
     cta_in_pair,
     qh_per_kh,
+    qk_negate_bit=None,
 ):
     """Unified MMA warp — cga1 / cga2-leader x MASK_NONE / PADDED / CAUSAL / SWA,
     spill-free in CFG.OTHER_REGS (40).  Non-leader under cga2 uses _mma_warp_quiet.
@@ -2111,6 +2133,8 @@ def _mma_warp_group(
         m_dim=CFG.TILE_M * CFG.CTA_MMA,
         a_negate=int(PARAMS.negate_scores),
     )
+    if cutlass.const_expr(qk_negate_bit is not None):
+        idesc_qk = idesc_qk ^ qk_negate_bit
     idesc_pv = prims.Tcgen05InstrDesc.build(
         c_dtype=cutlass.Float32,
         a_dtype=STORAGE_DTYPE,

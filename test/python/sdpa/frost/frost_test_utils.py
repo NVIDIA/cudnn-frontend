@@ -137,6 +137,51 @@ def process_watchdog(seconds: float, what: str):
         timer.cancel()
 
 
+@contextlib.contextmanager
+def tensor_ending_at_unmapped_page(like):
+    """A copy of the contiguous CUDA tensor ``like`` whose last byte is the last mapped byte of its reservation.
+
+    The next granule is reserved but never mapped, so a kernel that reads past the tensor's end faults on every run,
+    where an ordinary allocation usually hides the read inside a neighbouring block.
+    """
+    import torch
+    from cuda.bindings import driver as cu
+
+    def ok(result):
+        err, *value = result if isinstance(result, tuple) else (result,)
+        assert err == cu.CUresult.CUDA_SUCCESS, err
+        return value[0] if value else None
+
+    assert like.is_cuda and like.is_contiguous()
+    prop = cu.CUmemAllocationProp()
+    prop.type = cu.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
+    prop.location.type = cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+    prop.location.id = like.device.index
+    gran = ok(cu.cuMemGetAllocationGranularity(prop, cu.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM))
+    nbytes = like.numel() * like.element_size()
+    size = -(-nbytes // gran) * gran
+    handle = ok(cu.cuMemCreate(size, prop, 0))
+    base = ok(cu.cuMemAddressReserve(size + gran, 0, 0, 0))
+    try:
+        ok(cu.cuMemMap(base, size, 0, handle, 0))
+        access = cu.CUmemAccessDesc()
+        access.location = prop.location
+        access.flags = cu.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+        ok(cu.cuMemSetAccess(base, size, [access], 1))
+
+        class _View:
+            __cuda_array_interface__ = dict(shape=(nbytes,), typestr="|u1", data=(int(base) + size - nbytes, False), version=3, strides=None)
+
+        tail = torch.as_tensor(_View(), device=like.device).view(like.dtype).view(like.shape)
+        tail.copy_(like)
+        yield tail
+        torch.cuda.synchronize(like.device)
+    finally:
+        cu.cuMemUnmap(base, size)
+        cu.cuMemAddressFree(base, size + gran)
+        cu.cuMemRelease(handle)
+
+
 def _dsl_installed() -> bool:
     """For the few call sites that gate inside a test body rather than on it."""
     return _DSL_OK
@@ -872,3 +917,15 @@ def ptx_kernel_md5s(text: str) -> dict:
         assert not variants or (name in D128_THD_SHARED_KERNELS and len(variants) == 1), f"unexpected multiple entries named {name} in one module"
         variants.append((symbol, text[m.start() : end]))
     return {name: hashlib.md5("".join(region for _, region in sorted(variants)).encode()).hexdigest() for name, variants in regions.items()}
+
+
+@pytest.fixture
+def packed_offsets_rows(monkeypatch):
+    """Let the prefix-only THD backward rows (``thd`` without ``thd_ragged_offsets``) be offered THD graphs.
+
+    In production those rows decline THD graphs: they address sequences at the length prefixes, so a padded layout would be
+    mis-addressed. A suite that drives their lowering with PACKED offsets (offsets == prefix(lengths)) turns the gate off here.
+    """
+    from cudnn.sdpa.bwd import engines
+
+    monkeypatch.setattr(engines, "_thd_offsets_mismatch", lambda capabilities, facts: None)

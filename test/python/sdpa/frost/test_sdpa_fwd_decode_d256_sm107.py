@@ -135,6 +135,38 @@ def _code_lines(src):
     return "\n".join(ln for ln in src.splitlines() if not ln.lstrip().startswith("#"))
 
 
+_BI_BRANCH = re.compile(r"^(\s*)if cutlass\.const_expr\(BI(?:\)| and )")
+
+
+def _without_bi_branches(src):
+    """The SM100 body with the batch-invariant class's branches taken false: every ``if cutlass.const_expr(BI...)`` body
+    dropped and its ``else:`` body kept, dedented. ``BI`` is a compile-time constant that is false whenever the config has
+    no ``BI`` field (every SM107 config), so the kept text is what both arches compile and stays compared line for line."""
+    lines, out, i = src.splitlines(), [], 0
+
+    def depth(ln):
+        return len(ln) - len(ln.lstrip())
+
+    while i < len(lines):
+        m = _BI_BRANCH.match(lines[i])
+        if not m:
+            out.append(lines[i])
+            i += 1
+            continue
+        k = len(m.group(1))
+        while not lines[i].rstrip().endswith(":"):
+            i += 1
+        i += 1
+        while i < len(lines) and (not lines[i].strip() or depth(lines[i]) > k):
+            i += 1
+        if i < len(lines) and depth(lines[i]) == k and lines[i].strip() == "else:":
+            i += 1
+            while i < len(lines) and (not lines[i].strip() or depth(lines[i]) > k):
+                out.append(lines[i][4:])
+                i += 1
+    return "\n".join(out) + "\n"
+
+
 def _wait_sites(code):
     """Every mbarrier wait call site of the kernel source: (target, balanced argument text)."""
     out = []
@@ -201,7 +233,8 @@ def test_sm107_decode_body_matches_the_sm100_body():
     ``desc_version=DESC_VERSION`` keyword on every SmemTile, the ``spin=SPIN_RING_WAITS``
     keyword on the ring waits, the SM100-only live-column specialization, the SM100-only
     hooks of its in-launch reduction (the fold's import, the ``reduce_follows`` flag with
-    the epilogue's per-thread load guard, the knob marker), and the header prose. The
+    the epilogue's per-thread load guard, the knob marker), the SM100 batch-invariant class (its
+    ``const_expr(BI)`` branches taken false, its ``_bi_*`` functions, and its pinned hooks), and the header prose. The
     optional cluster reducer and
     its host/compiler bindings are separate implementations, exercised by the cluster
     binding/GPU suites. A change to the shared partial producer still fails here."""
@@ -215,7 +248,7 @@ def test_sm107_decode_body_matches_the_sm100_body():
         lines = src.splitlines(keepends=True)
         omitted = set()
         for node in ast.parse(src).body:
-            if isinstance(node, ast.FunctionDef) and node.name in ("_host", "compile", "cluster_combine_supported"):
+            if isinstance(node, ast.FunctionDef) and (node.name in ("_host", "compile", "cluster_combine_supported") or node.name.startswith("_bi_")):
                 start = min([node.lineno] + [d.lineno for d in node.decorator_list])
                 omitted.update(range(start, node.end_lineno + 1))
             if isinstance(node, ast.FunctionDef) and node.name == "_kernel":
@@ -230,7 +263,7 @@ def test_sm107_decode_body_matches_the_sm100_body():
         end = src.index('"""', src.index('"""') + 3) + 3
         return [ln for ln in _code_lines(src[end:]).splitlines() if ln.strip()]
 
-    a, b = _body(sm100), _body(sm107)
+    a, b = _body(_without_bi_branches(sm100)), _body(sm107)
     sm100_name_import = "from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab.contract import TEMPLATE_NAME as TEMPLATE_NAME"
     assert a.count(sm100_name_import) == 1
     from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab.contract import TEMPLATE_NAME
@@ -270,6 +303,36 @@ def test_sm107_decode_body_matches_the_sm100_body():
         ): "                if n_tiles > cutlass.Int32(0):",
         "            reduce_follows=final_o_tensor is not None,": "",
         "CLUSTER_COMBINE_BY_KNOB = True": "",
+        # The batch-invariant class's hooks outside its branches (taken false above) and its _bi_* functions: imports,
+        # the BI constants, its register state, the raw-score reduction, the second row-sum parity slot.
+        "from cudnn.frost.tile_dsl import fp_rn": "",
+        "from cudnn.frost.tile_dsl.tma import st_shared_v4": "",
+        "from cudnn.sdpa.fwd.kernels.sm100 import bi_arith": "",
+        "\n".join(
+            (
+                'BI = bool(getattr(CFG, "BI", 0))',
+                'BI_CT = int(getattr(CFG, "BI_CHUNK_TILES", 0))',
+                "if BI and (COLS != 8 or N_Q != 16 or TILE_O not in (128, 256)):",
+                '    raise ValueError("swap-AB batch-invariant: the eight-column, 16-row tile at the D128 envelope or D256")',
+            )
+        ): "",
+        "\n".join(
+            (
+                "    ms_vec = cutlass.Vector.from_elements(tuple(NEG_INF for _ in range(COLS)), cutlass.Float32)",
+                "    bm_vec = cutlass.Vector.from_elements(tuple(NEG_INF for _ in range(COLS)), cutlass.Float32)",
+                "    bl_vec = cutlass.Vector.from_elements(tuple(ZERO for _ in range(COLS)), cutlass.Float32)",
+                "    bi_om = None",
+            )
+        ): "",
+        "v = cutlass.Float32(s_raw[j]) if cutlass.const_expr(BI) else cutlass.Float32(s_raw[j]) * scale_log2": "v = cutlass.Float32(s_raw[j]) * scale_log2",
+        "\n".join(
+            (
+                "        bi_restart = cutlass.Boolean(False)",
+                "        bi_chunk_m = m_vec",
+                "        bi_chunk_l = l_vec",
+            )
+        ): "",
+        "RED_WORDS * (2 if BI else 1)": "RED_WORDS",
     }
     a_src = "\n".join(a)
     for specialized, shared in sm100_only.items():
@@ -369,7 +432,7 @@ def test_sm107_decode_ring_waits_take_the_module_spin_constant():
 
 def test_sm107_decode_config_twin_backstops():
     """config_sm107.make_cfg_d256_decode: the SM100 record's predicates plus the Rubin ones --
-    the gate / pre-folded scale / other-template records are refused by name, the Rubin prefill
+    the gate / pre-folded scale / other-template / SM100 batch-invariant records are refused by name, the Rubin prefill
     factory refuses a decode record (the loader routes on it first), and both tile widths build."""
     from cudnn.sdpa.fwd.config_sm100 import TemplateParams
     from cudnn.sdpa.fwd.config_sm107 import d256_decode_desc_version, make_cfg_d256, make_cfg_d256_decode
@@ -380,6 +443,7 @@ def test_sm107_decode_config_twin_backstops():
         (dict(softmax_scale_prefolded=True), "softmax_scale_prefolded is not wired on the decode tile"),
         (dict(mma_2x2=True), "select other templates"),
         (dict(decode_tile=True), "select other templates"),
+        (dict(batch_invariant=1, paged_kv=True, page_size=64), "no BI arithmetic"),
         (dict(thd_varlen=True), "THD"),
         (dict(pack_gqa=True, qh_per_kh=32), "fit the Q tile"),
         (dict(paged_kv=True, page_size=48), "page_size must be a positive multiple of 8"),

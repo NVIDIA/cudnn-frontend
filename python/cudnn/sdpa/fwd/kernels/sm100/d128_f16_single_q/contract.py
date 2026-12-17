@@ -28,6 +28,11 @@ class Geometry:
     head_dim: int = 192
     early_q: bool = False
 
+    @property
+    def pack_gqa_requires_divisible(self):
+        # The D128 flavor packs the whole group when it fits the Q tile; the rows past (128 // G) * G stay dead.
+        return self.d_flavor != 128
+
     def canonical_knobs(self, knobs):
         return replace(
             knobs,

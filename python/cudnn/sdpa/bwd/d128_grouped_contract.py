@@ -7,7 +7,7 @@ import re
 from .d128_contract import WORKSPACE_ALIGNMENT, WORKSPACE_SLACK, workspace_layout as dense_mha_workspace_layout
 from .d128_thd_contract import workspace_layout as thd_mha_workspace_layout, workspace_offsets as thd_mha_workspace_offsets
 
-ABI_VERSION = 1
+ABI_VERSION = 2
 DENSE = "accumulation_grouped_dense"
 THD = "accumulation_grouped_thd"
 PARTIAL_ITEMSIZE = 2  # BF16 for BF16 IO, FP16 for FP16 IO; final group accumulation is FP32.
@@ -101,6 +101,8 @@ def validate_thd_bounds(batch, heads, kv_heads, sq, skv, tq, tkv, tq_phys, tkv_p
         raise ValueError("THD declared packed capacities must be positive integers")
     if max(tq, tkv) > 2**31 - 1:
         raise ValueError("compact packed capacity exceeds the Int32 prefix ABI")
+    if ((tkv + 127) // 128 + batch) * heads > 2**31 - 1:
+        raise ValueError("launch units exceed the grid or Int32 work-id range")
     if max(tq_phys, tkv_phys) > 2**32 - 1:
         raise ValueError("physical token capacity exceeds the tensor-map dimension range")
     if max(tq_phys * heads, tkv_phys * kv_heads) * 128 * 2 >= 2**40:

@@ -27,6 +27,20 @@ def test_origins_rebind_and_capture(dim, dtype_name, pool_layout, stats_layout, 
     _check_origins(dim, dtype_name, pool_layout, stats_layout, 1, splits, pack_gqa, page_size=page, kv_bound=1024, allow_sm90=True)
 
 
+@pytest.mark.parametrize(
+    "dim,heads,q_bound,splits,pack_gqa",
+    [
+        pytest.param(128, 16, 1, 8, True, marks=pytest.mark.L0, id="d128_g4_decode_split8_packed"),
+        pytest.param(128, 4, 4, 4, False, marks=pytest.mark.L1, id="d128_mha_mtp_split4"),
+        pytest.param(128, 12, 4, 4, False, marks=pytest.mark.L1, id="d128_g3_mtp_split4_unpacked"),
+        pytest.param(64, 16, 16, 4, True, marks=pytest.mark.L1, id="d64_g4_mtp_split4_packed"),
+    ],
+)
+def test_origins_decode_splits(dim, heads, q_bound, splits, pack_gqa):
+    """The decode / MTP splits the SM90 default now proposes (any group, packed or not, D64 on its N64 tile)."""
+    _check_origins(dim, "bfloat16", "hnd", "token", 1, splits, pack_gqa, kv_bound=1024, q_bound=q_bound, heads_override=heads, allow_sm90=True)
+
+
 @pytest.mark.L1
 @pytest.mark.parametrize("splits,sink", [(1, 2.0), (4, -3.0)])
 def test_origins_window_and_sink(splits, sink):

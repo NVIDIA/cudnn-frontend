@@ -5,6 +5,11 @@ SM100+ APIs for grouped MoE weight gradients. The same public surface dispatches
 BF16 inputs to the BF16 kernel and preserves the legacy FP4/FP8 block-scaled
 backend.
 
+`cudnn.ops.grouped_gemm_wgrad_backward` is the public entry, used in the
+examples below. On an SM100-family GPU (tcgen05) it runs
+`grouped_gemm_wgrad_wrapper_sm100`, the existing SM100-only name with the same
+arguments and outputs; other GPUs raise `RuntimeError`.
+
 The CuTe DSL dependencies both APIs need ship with the package:
 
 ```bash
@@ -134,7 +139,7 @@ workspace = torch.empty(
     dtype=torch.uint8,
     device=a_tensor.device,
 )
-result = cudnn.grouped_gemm_wgrad_wrapper_sm100(
+result = cudnn.ops.grouped_gemm_wgrad_backward(
     a_tensor=a_tensor,
     b_tensor=b_tensor,
     sfa_tensor=sfa_tensor,
@@ -158,7 +163,7 @@ Dense BF16 output:
 import cudnn
 import torch
 
-result = cudnn.grouped_gemm_wgrad_wrapper_sm100(
+result = cudnn.ops.grouped_gemm_wgrad_backward(
     a_tensor=a_tensor,
     b_tensor=b_tensor,
     sfa_tensor=None,
@@ -186,7 +191,7 @@ wgrad_ptrs = torch.tensor(
     device="cuda",
 )
 
-result = cudnn.grouped_gemm_wgrad_wrapper_sm100(
+result = cudnn.ops.grouped_gemm_wgrad_backward(
     a_tensor=a_tensor,
     b_tensor=b_tensor,
     sfa_tensor=None,
@@ -239,7 +244,7 @@ For a discrete class instance, replace `sample_wgrad` with
 #### Wrapper
 
 ```python
-result = cudnn.grouped_gemm_wgrad_wrapper_sm100(
+result = cudnn.ops.grouped_gemm_wgrad_backward(
     a_tensor=a_tensor,
     b_tensor=b_tensor,
     sfa_tensor=sfa_tensor,
@@ -282,7 +287,7 @@ op.execute(
 By default the SM100 wgrad kernels (BF16, and block-scaled on SM100 and SM107)
 launch a grid of every output tile and rebalance uneven expert token counts with
 cluster launch control (CLC). `atomic_counter_claim=True` (a keyword of
-`grouped_gemm_wgrad_wrapper_sm100` and of
+`cudnn.ops.grouped_gemm_wgrad_backward`, the wrapper and
 `GroupedGemmWgradSm100`) launches persistent clusters instead, which claim output
 tiles from a 4-byte int32 counter in the kernel workspace; a helper kernel resets
 it on the launch stream before every launch. Each output tile is still computed
@@ -358,6 +363,40 @@ producers: the producers of A and B, then the first launch
 (`pdl_mode="trigger_then_wait_at_exit"`). The wrapper and the class API size
 the grid from the device; the kernel classes take `max_active_clusters` per
 launch.
+
+`MoEGroupedGemmWgradBF16Kernel` also takes `pdl_mode`. The default,
+`"wait_at_start"`, is the `use_pdl` wait above. `"trigger_then_wait_at_exit"`
+(with `use_pdl`, without `launch_pdl_dependents_at_entry`) lets the kernel's own
+dependent launch at entry and moves the wait to the kernel's end, so the GEMM
+runs beside the grid before it. That grid must write no input of the GEMM other
+than the rows a `streaming_signal` covers. The call must launch no helper kernel:
+Tensor2D input, dense output, and with `atomic_counter_claim` a caller's
+`scheduler_counter`; otherwise the kernel raises `ValueError`. With a caller's
+`scheduler_counter`, Tensor2D input and dense output, the BF16 call launches no
+helper kernel in any mode.
+
+### Streaming readiness signal (BF16)
+
+`streaming_signal_rows=R` (a keyword of `cudnn.ops.grouped_gemm_wgrad_backward`,
+the wrapper, `GroupedGemmWgradSm100` and the BF16 kernel; 0 by default, which generates the
+same code as without it; else a multiple of the K tile, 64 rows for 16-bit
+inputs) makes the BF16 kernel wait for a producer of the token
+rows, such as an expert-parallel dispatch, instead of for the producer's grid to
+end. The call then takes `streaming_signal`, a contiguous int32 vector of at
+least `ceil(tokens_sum / R)` entries:
+
+- Entry `i` covers token rows `[i * R, (i + 1) * R)` of A and B. The producer
+  writes those rows, then stores a value `>= 0` with a gpu-scope release. The
+  caller resets every entry to -1 before the producer starts.
+- Before its first load of a tile, the TMA warp acquires every entry covering
+  the tile's expert rows, so a tile starts once its expert's rows are in memory.
+- The producer must be able to run while the GEMM waits: give the GEMM fewer
+  clusters than the device holds (`atomic_counter_claim`), or launch it as the
+  producer's programmatic dependent with `pdl_mode="trigger_then_wait_at_exit"`.
+- The wait does not change the result: the output is the same bytes as without
+  the signal. It is available on the SM100-class BF16 kernel (SM100, SM103,
+  SM107) only; `cudnn.gemm.cutedsl.grouped.BF16_WGRAD_STREAMING_SIGNAL` reports
+  it. The block-scaled backend raises `ValueError`.
 
 The BF16 kernel uses dynamic persistent scheduling. The token dimension is
 compiled dynamically, and the wrapper cache abstracts the token-sized axes of A

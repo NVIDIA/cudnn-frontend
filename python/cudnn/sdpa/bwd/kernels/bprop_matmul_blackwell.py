@@ -2410,36 +2410,38 @@ def _thd_patch_descs_kernel(
       ``max_total_seq_len`` cannot do this job: it is a maximum, while the row
       that must read zero is ``cu_*[B]``, which changes every step.
 
-    Elected warp leaders build disjoint descriptors; each writer publishes to the TMA proxy and
-    the kernel boundary orders them before the GEMM reads them.
+    Elected warp leaders build disjoint descriptors (under origins, every lane of the C and B warps); each writer publishes
+    to the TMA proxy and the kernel boundary orders them before the GEMM reads them.
     """
     tidx, _, _ = cute.arch.thread_idx()
     nthreads, _, _ = cute.arch.block_dim()
     warp = cutlass.Int32(tidx) // cutlass.Int32(32)
-    if nvvm.elect_sync():
-        meta = cutlass.make_array_view(meta_t)
-        cu_q0 = n_batch
-        cu_k0 = cutlass.Int32(2) * n_batch + cutlass.Int32(1)
-        # C rows are the side the reduction does not run over, B's tokens the side it does (`_THD_K_IS_KV`): on the q-major
-        # workspace dV/dK write kv rows and read q tokens and dQ is the mirror; the kv-major workspace flips the pairing.
-        c_cu0 = cu_q0 if cutlass.const_expr(_THD_K_IS_KV) else cu_k0
-        b_cu0 = cu_k0 if cutlass.const_expr(_THD_K_IS_KV) else cu_q0
-        emit_seq_descs(
-            base_c_desc,
-            desc_words,
-            meta,
-            c_cu0,
-            c_tensor,
-            n_batch,
-            c_row_stride,
-            seq_ord=_THD_MM_SEQ_ORD,
-            origins=thd_origins,
-            origin_row=thd_origin_rows[1],
-            first_batch=warp,
-            batch_step=cutlass.Int32(nthreads) // 32,
-        )
-        b_total = cutlass.Int32(meta[b_cu0 + n_batch])
-        if cutlass.const_expr(thd_origins is not None):
+    meta = cutlass.make_array_view(meta_t)
+    cu_q0 = n_batch
+    cu_k0 = cutlass.Int32(2) * n_batch + cutlass.Int32(1)
+    # C rows are the side the reduction does not run over, B's tokens the side it does (`_THD_K_IS_KV`): on the q-major
+    # workspace dV/dK write kv rows and read q tokens and dQ is the mirror; the kv-major workspace flips the pairing.
+    c_cu0 = cu_q0 if cutlass.const_expr(_THD_K_IS_KV) else cu_k0
+    b_cu0 = cu_k0 if cutlass.const_expr(_THD_K_IS_KV) else cu_q0
+    if cutlass.const_expr(thd_origins is not None):
+        # Per-sequence C and B arrays: one warp each, every lane a writer (the launch is on the execute's critical path).
+        lane = cutlass.Int32(tidx) & cutlass.Int32(31)
+        if warp == cutlass.Int32(0):
+            emit_seq_descs(
+                base_c_desc,
+                desc_words,
+                meta,
+                c_cu0,
+                c_tensor,
+                n_batch,
+                c_row_stride,
+                seq_ord=_THD_MM_SEQ_ORD,
+                origins=thd_origins,
+                origin_row=thd_origin_rows[1],
+                first_batch=lane,
+                batch_step=32,
+            )
+        if warp == cutlass.Int32(1):
             emit_seq_descs(
                 base_b_desc,
                 desc_words,
@@ -2450,12 +2452,27 @@ def _thd_patch_descs_kernel(
                 cutlass.Int64(b_tensor.stride[1]),
                 seq_ord=_THD_MM_SEQ_ORD,
                 slot_base=n_batch,
-                first_batch=warp,
-                batch_step=cutlass.Int32(nthreads) // 32,
+                first_batch=lane,
+                batch_step=32,
                 origins=thd_origins,
                 origin_row=thd_origin_rows[0],
             )
-        elif warp == cutlass.Int32(0):
+        nvvm.fence_proxy_release(nvvm.MemScope.GPU, from_proxy=nvvm.Proxy.GENERIC, to_proxy=nvvm.Proxy.TENSORMAP)
+    elif nvvm.elect_sync():
+        emit_seq_descs(
+            base_c_desc,
+            desc_words,
+            meta,
+            c_cu0,
+            c_tensor,
+            n_batch,
+            c_row_stride,
+            seq_ord=_THD_MM_SEQ_ORD,
+            first_batch=warp,
+            batch_step=cutlass.Int32(nthreads) // 32,
+        )
+        b_total = cutlass.Int32(meta[b_cu0 + n_batch])
+        if warp == cutlass.Int32(0):
             emit_clamped_desc(base_b_desc, desc_words, n_batch, b_total, seq_ord=_THD_MM_SEQ_ORD)
         nvvm.fence_proxy_release(
             nvvm.MemScope.GPU,

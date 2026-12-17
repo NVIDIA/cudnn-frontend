@@ -227,10 +227,14 @@ def build_thd_bwd_setup_kernel(
                     cutlass.make_array_view(sf_meta_t), cutlass.make_array_view(kv_lens_t), n_batch, THD_SF_CU_K_OFF(n_batch), (lens_form & 2) != 0, lane
                 )
     if cutlass.const_expr(org_t is not None):
+        # One warp per port (warps 0-2 start with the prefixes), lanes over the batch: the ports run concurrently.
+        port_warp = cutlass.Int32(tidx) // cutlass.Int32(32)
+        port_lane = cutlass.Int32(tidx) % cutlass.Int32(32)
         for port in cutlass.range_constexpr(len(origin_specs)):
             if cutlass.const_expr(origin_specs[port] is not None):
                 row, mult, stride = origin_specs[port]
-                write_thd_port_origins(org_t, origin_offsets[port], row, mult, stride, n_batch, cutlass.Int32(tidx), cutlass.Int32(nthreads))
+                if port_warp == cutlass.Int32((port + 3) % (THD_SETUP_THREADS // 32)):
+                    write_thd_port_origins(org_t, origin_offsets[port], row, mult, stride, n_batch, port_lane, cutlass.Int32(32))
     # Outside the elect: every thread helps rank the batches.  The barrier makes
     # the cu_seqlens_q written above visible to the whole block first.  Stage 2's
     # decode walks this permutation, so skipping it leaves the region

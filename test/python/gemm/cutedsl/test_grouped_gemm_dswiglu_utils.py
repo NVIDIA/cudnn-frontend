@@ -516,6 +516,10 @@ def run_grouped_gemm_dswiglu_ref(
         start = 0
         for i, group_m in enumerate(aligned_group_m_list):
             end = start + group_m
+            if group_m == 0:
+                # No kernel tile contributes to an empty expert's reduction.
+                ref_amax[i].fill_(float("-inf"))
+                continue
             ref_amax[i, 0] = torch.tensor(compute_reference_amax(dswiglu[start:end, :, 0].clone()))
             ref_amax[i, 1] = torch.tensor(compute_reference_amax(ab[start:end, :, 0].clone()))
             start = end
