@@ -2416,11 +2416,14 @@ python samples/models/run.py --model /data/Qwen3.8-27B-NVFP4 --prompt-route prom
 ```
 
 The default does not change by itself: a run never picks a route by the length of its prompt or by what is installed.
-Every block of a pass is a reference chain today, so the route is there to be checked, not to be fast: it states no
-speed, and a run on it keeps a bf16 copy of every weight a pass multiplies on ("What the route costs" below).
+The attention layer of a pass is one kernel call where a row of the gated attention block serves it ("The attention
+layer on the gated attention block" below); every other block of a pass is a reference chain today, so the route is
+there to be checked, not to be fast: it states no speed, and a run on it keeps a bf16 copy of every weight a pass
+multiplies on ("What the route costs" below).
 
-On a provider stack the two routes need not write the same text. A pass leaves behind the prompt the bytes of decode
-steps of the reference stack; the decode steps of a provider stack leave what its kernels round, inside their bands.
+On a provider stack the two routes need not write the same text. A pass of reference chains leaves behind the prompt
+the bytes of decode steps of the reference stack, and one whose attention layers run on the block what the block
+rounds, inside its band; the decode steps of a provider stack leave what its kernels round, inside their bands.
 Measured on a GPU of compute capability 10.0 with the 27B checkpoint, the default prompt and the stack `native`: the
 first 13 generated tokens are the same by both routes and the 14th differs. On the stack `reference` the two routes
 give the same tokens.

@@ -75,12 +75,15 @@ are: the same kernels, the same tokens, a host round trip per block.
 
 ``--prompt-route prompt-pass`` feeds a prompt in prompt passes instead of one decode step per prompt token; the default,
 ``decode-step``, is the run as it always was.  The parts, the limits and the memory of the route are the family's
-(``qwen_dense/README.md``, "The prompt pass").  Every block of a pass is a reference chain in every stack: the route
-states no speed, and on a provider stack the tokens of a run on it can differ from the default route's.  The checks
-of a run feed both of their sides by the run's route, so a run on this one makes one check more, the pass check
-(``tie_out.pass_checks``): its passes against decode steps of the reference stack, line by line and byte for byte,
-on the whole prompt of the seeded run and on the first 64 prompt tokens of a checkpoint (``--pass-check-tokens N``
-or ``all`` holds another count: the check costs a decode step of the reference stack per held token and sequence).
+(``qwen_dense/README.md``, "The prompt pass").  The attention layer of a pass is one kernel call where a row of the
+family's table serves it, and every other block of a pass is a reference chain; the table a run prints says which.
+The route states no speed, and on a provider stack the tokens of a run on it can differ from the default route's.
+The checks of a run feed both of their sides by the run's route, so a run on this one makes one check more, the pass
+check (``tie_out.pass_checks``): its passes against decode steps of the reference stack, line by line -- byte for
+byte where every block of the pass is a reference chain; where a kernel serves a block, by the ids behind the
+prompt, the block's band and the bytes no kernel reaches --, on the whole prompt of the seeded run and on the first
+64 prompt tokens of a checkpoint (``--pass-check-tokens N`` or ``all`` holds another count: the check costs a decode
+step of the reference stack per held token and sequence).
 A line of it that fails is the run's ``[00] FAIL``, on the reference stack too.  ``--perf`` on the route times the
 same requests: the time to first token is the route's, and the report names the route, the parts and what serves
 a pass.  Not with draft tokens.

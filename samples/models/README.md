@@ -14,8 +14,9 @@ out on a checkpoint from local disk, with the checkpoint's own tokenizer and cha
 chat client sends, and the generated text goes to standard output while every line of the run goes to standard error.
 By default a prompt goes through the decode step, one step per prompt token (`--prompt-route decode-step`), so a
 prompt of N tokens takes as long as N new tokens before the first new token appears. `--prompt-route prompt-pass` feeds
-it in prompt passes instead, a chunk of every sequence at once; no kernel serves a block of a pass yet -- each is a
-reference chain in every stack -- so that route states no speed, and its run holds its passes against decode steps of
+it in prompt passes instead, a chunk of every sequence at once; a kernel serves the attention layer of a pass where a
+row of the family's table has it and every other block of a pass is a reference chain, so that route states no speed,
+and its run holds its passes against decode steps of
 the reference stack in its own last line; on a provider stack its text can differ from the default route's (the family
 README, "The prompt pass", has the measured case). (On the default route, in the runs of 2026-11-17 with a
 checkpoint, on compute capability 10.0: 4.3 s for a prompt of 29 tokens on the stack `fe-cublas`, 7.8 s for the 58

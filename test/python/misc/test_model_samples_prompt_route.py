@@ -241,7 +241,8 @@ def test_the_flag_names_two_routes_and_the_default_feeds_decode_steps(monkeypatc
     assert stop.value.code == 0 and "--prompt-route{decode-step,prompt-pass}" in text
     for sentence in (
         "decode-step (default): one decode step per prompt token.",
-        "prompt-pass: prompt passes over chunks of every sequence, each block of a pass a reference chain in every stack: the route states no speed",
+        "prompt-pass: prompt passes over chunks of every sequence, the attention layer of a pass one kernel call where a row of the printed table "
+        "serves it and every other block of a pass a reference chain: the route states no speed",
         "its tokens can differ from the default route's on a provider stack",
         "the run holds its passes against decode steps of the reference stack in its last line (--pass-check-tokens)",
         'see "The prompt pass" in samples/models/qwen_dense/README.md; not with draft tokens',
