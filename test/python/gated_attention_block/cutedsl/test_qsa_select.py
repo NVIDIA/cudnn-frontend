@@ -45,6 +45,11 @@ _CUTEDSL_REQUIREMENT = cutedsl_requirement_error("qsa_select_forward")  # None a
 needs_dsl_floor = pytest.mark.skipif(_CUTEDSL_REQUIREMENT is not None, reason=str(_CUTEDSL_REQUIREMENT))
 
 
+def _e4m3_tol():
+    # Hopper native FP8 WGMMA uses reduced internal accumulation precision (higher than fp16, lower than fp32).
+    return 5e-3 if _cc() == (9, 0) else 1e-4
+
+
 def _cu(lengths, device):
     return torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], dtype=torch.int32, device=device)
 
@@ -586,7 +591,7 @@ def test_qsa_select_sm90_kbar_off_a_16_byte_boundary_matches_reference(dtype, sh
     unaligned = qsa_select_forward(qi, shifted, cu, top_k=64)
     torch.cuda.synchronize()
     ref = _qsa_reference(qi, kbar, cu, None, QSA_BLOCK_SIZE, _D**-0.5)
-    _assert_selection(aligned["block_ids"], aligned["scores"], ref, 64, tie_tol=1e-4)
+    _assert_selection(aligned["block_ids"], aligned["scores"], ref, 64, tie_tol=_e4m3_tol() if dtype == _E4M3 else 1e-4)
     _assert_selection(unaligned["block_ids"], unaligned["scores"], ref, 64, tie_tol=1e-4)
 
 
@@ -811,7 +816,7 @@ def test_qsa_select_e4m3_cache_takes_a_precomputed_scale_prefix():
     assert torch.equal(torch.sort(given["block_ids"], dim=-1).values, torch.sort(per_call["block_ids"], dim=-1).values)
     assert torch.equal(torch.sort(given["scores"], dim=-1).values, torch.sort(per_call["scores"], dim=-1).values)
     ref = _qsa_reference(q8, k8, cu, q_pos0, QSA_BLOCK_SIZE, _D**-0.5)
-    _assert_selection(given["block_ids"], given["scores"], ref, QSA_TOP_K)
+    _assert_selection(given["block_ids"], given["scores"], ref, QSA_TOP_K, tie_tol=_e4m3_tol())
 
 
 @needs_dsl_floor
@@ -836,11 +841,11 @@ def test_qsa_select_e4m3_cache_matches_the_fp64_reference_on_the_e4m3_values(n_b
     torch.cuda.synchronize()
 
     ref = _qsa_reference(q8, k8, cu, q_pos0, QSA_BLOCK_SIZE, _D**-0.5)
-    _assert_selection(fp8["block_ids"], fp8["scores"], ref, QSA_TOP_K)
+    tol = _e4m3_tol()
+    _assert_selection(fp8["block_ids"], fp8["scores"], ref, QSA_TOP_K, tie_tol=tol)
     _assert_selection(upcast["block_ids"], upcast["scores"], ref, QSA_TOP_K)
     visible = torch.isfinite(ref).sum(dim=-1)
     assert torch.equal((fp8["block_ids"] >= 0).sum(dim=-1), visible.clamp(max=QSA_TOP_K))
-    # the two kernels agree up to ties: an id in exactly one of the two sets lies within 1e-4 of the row's k-th reference score
     m8, m16 = _membership(fp8["block_ids"], n_blocks), _membership(upcast["block_ids"], n_blocks)
     differs = m8 ^ m16
     if bool(differs.any()):
@@ -848,7 +853,7 @@ def test_qsa_select_e4m3_cache_matches_the_fp64_reference_on_the_e4m3_values(n_b
         topk = torch.topk(ref, k_eff, dim=-1).values
         kth = torch.where(torch.isfinite(topk), topk, torch.full_like(topk, float("inf"))).min(dim=-1).values
         assert bool(
-            ((ref - kth[:, None]).abs()[differs] <= 1e-4).all()
+            ((ref - kth[:, None]).abs()[differs] <= tol).all()
         ), f"{int(differs.sum())} ids differ between the e4m3 and the upcast-bf16 kernels beyond a tie"
 
 
@@ -870,7 +875,7 @@ def test_qsa_select_e4m3_cache_thd_tails_and_chunked_prefill():
     torch.cuda.synchronize()
 
     ref = _qsa_reference(q8, k8, cu, q_pos0, QSA_BLOCK_SIZE, _D**-0.5)
-    _assert_selection(result["block_ids"], result["scores"], ref, QSA_TOP_K)
+    _assert_selection(result["block_ids"], result["scores"], ref, QSA_TOP_K, tie_tol=_e4m3_tol())
     ids = result["block_ids"]
     assert bool((ids[:3] == -1).all())
     assert torch.equal(ids[3:5, 0], torch.zeros(2, dtype=torch.int32, device=device)) and bool((ids[3:5, 1:] == -1).all())
@@ -909,7 +914,7 @@ def test_qsa_select_e4m3_cache_flips_only_at_the_rank_boundary_against_the_bf16_
     ref16 = _qsa_reference(qi, kbar, cu, None, QSA_BLOCK_SIZE, _D**-0.5)
     ref8 = _qsa_reference(q8, k8, cu, None, QSA_BLOCK_SIZE, _D**-0.5)
     _assert_selection(bf16["block_ids"], bf16["scores"], ref16, QSA_TOP_K)
-    _assert_selection(fp8["block_ids"], fp8["scores"], ref8, QSA_TOP_K)
+    _assert_selection(fp8["block_ids"], fp8["scores"], ref8, QSA_TOP_K, tie_tol=_e4m3_tol())
     sparse = torch.isfinite(ref16).sum(dim=-1) > QSA_TOP_K
     assert int(sparse.sum()) == s_q - (QSA_BLOCK_SIZE * QSA_TOP_K + QSA_BLOCK_SIZE - 1)
     m16, m8 = _membership(bf16["block_ids"], n_blocks)[sparse], _membership(fp8["block_ids"], n_blocks)[sparse]

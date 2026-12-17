@@ -25,7 +25,7 @@ from cudnn.frost.tile_dsl.mma import mma_m16n8k16_f32, mma_m16n8k32_f32
 from cudnn.frost.tile_dsl.pointwise import opaque_f32_zero
 from cudnn.frost.tile_dsl.swizzle import swizzle_xor_128b
 from cudnn.frost.tile_dsl.tma import TMA_L2_EVICT_LAST, opaque_i64
-from cudnn.frost.tile_dsl.wgmma import wgmma_m64nNk16_f32, wgmma_smem_desc
+from cudnn.frost.tile_dsl.wgmma import wgmma_m64nNk16_f32, wgmma_m64nNk32_f8_f32, wgmma_smem_desc
 
 from . import _sm90_ops
 from ._sm90_ops import _cp_async_16_l2_256b, _select_f32, _select_i32
@@ -382,66 +382,6 @@ def _reduce_store_wgmma(
         prims.barrier_cta_sync(bar_id, thread_count=_WG_THREADS)
 
 
-@cute.jit
-def _widen_e4m3x8_gmem_to_f16_smem(gmem_src, smem_dst, live_i32: I32):
-    """Load 8 E4M3 elements (8 B) from global memory (zero-filled if live==0) and store 8 exact FP16 elements (16 B) to SMEM."""
-    prims.inline_ptx(
-        "{ .reg .b32 x0, x1, y0, y1, y2, y3; .reg .b16 p0, p1, p2, p3; .reg .pred live;"
-        " setp.ne.u32 live, $2, 0; mov.b32 x0, 0; mov.b32 x1, 0;"
-        " @live ld.global.nc.v2.b32 {x0, x1}, [$0];"
-        " mov.b32 {p0, p1}, x0; mov.b32 {p2, p3}, x1;"
-        " cvt.rn.f16x2.e4m3x2 y0, p0; cvt.rn.f16x2.e4m3x2 y1, p1;"
-        " cvt.rn.f16x2.e4m3x2 y2, p2; cvt.rn.f16x2.e4m3x2 y3, p3;"
-        " st.shared.v4.b32 [$1], {y0, y1, y2, y3}; }",
-        read_only_args=[gmem_src.toint(), smem_dst.toint(), live_i32],
-    )
-
-
-@cute.jit
-def _widen_chunk_16b_to_f16(raw_base, dst_base, row: I32, ch16: I32):
-    src_col_b = (ch16 ^ (row & 7)) << 4
-    src_ptr = raw_base + (row * 128 + src_col_b)
-    # ch16 in 0..3 -> slab 0 (dst chunks 2*ch16, 2*ch16+1); ch16 in 4..7 -> slab 1.
-    slab = ch16 >> 2
-    c_lo = ((ch16 & 3) << 1) ^ (row & 7)
-    c_hi = (((ch16 & 3) << 1) | 1) ^ (row & 7)
-    dst_row = dst_base + (slab * (_TILE_K * 64) + row * 64)
-    dst_lo = dst_row + c_lo * 8
-    dst_hi = dst_row + c_hi * 8
-    prims.inline_ptx(
-        "{ .reg .b32 x0, x1, x2, x3, y0, y1, y2, y3; .reg .b16 p0, p1, p2, p3;"
-        " ld.shared.v4.b32 {x0, x1, x2, x3}, [$0];"
-        " mov.b32 {p0, p1}, x0; mov.b32 {p2, p3}, x1;"
-        " cvt.rn.f16x2.e4m3x2 y0, p0; cvt.rn.f16x2.e4m3x2 y1, p1;"
-        " cvt.rn.f16x2.e4m3x2 y2, p2; cvt.rn.f16x2.e4m3x2 y3, p3;"
-        " st.shared.v4.b32 [$1], {y0, y1, y2, y3};"
-        " mov.b32 {p0, p1}, x2; mov.b32 {p2, p3}, x3;"
-        " cvt.rn.f16x2.e4m3x2 y0, p0; cvt.rn.f16x2.e4m3x2 y1, p1;"
-        " cvt.rn.f16x2.e4m3x2 y2, p2; cvt.rn.f16x2.e4m3x2 y3, p3;"
-        " st.shared.v4.b32 [$2], {y0, y1, y2, y3}; }",
-        read_only_args=[src_ptr.toint(), dst_lo.toint(), dst_hi.toint()],
-    )
-
-
-@cute.jit
-def _widen_e4m3_raw_smem_to_f16_sw128(raw_k_smem, f16_k_smem, wid: I32, lane: I32):
-    """Widen a 128x128 E4M3 SW128 SMEM tile into two 128x64 FP16 SW128 slabs using 3 warps (wid in 0, 1, 2)."""
-    # Rolled 10-iteration loop + partial tail keeps WG0 within its register budget without spilling,
-    # and XORing row bit 0 with ch16>>2 removes 2-way STS.128 bank conflicts across the two slabs.
-    w_tid = wid * 32 + lane
-    raw_base = raw_k_smem.data_ptr()
-    dst_base = f16_k_smem.data_ptr()
-    ch16 = w_tid & 7
-    row_xor = ch16 >> 2
-    row_base = w_tid >> 3
-    for it in cutlass.range(10, unroll=1):
-        row = (row_base + it * 12) ^ row_xor
-        _widen_chunk_16b_to_f16(raw_base, dst_base, row, ch16)
-    if w_tid < 64:
-        row = (row_base + 120) ^ row_xor
-        _widen_chunk_16b_to_f16(raw_base, dst_base, row, ch16)
-
-
 @cute.kernel
 def frost_qsa_select_score_wgmma_sm90(
     q,
@@ -462,32 +402,28 @@ def frost_qsa_select_score_wgmma_sm90(
     k_desc_ptr = k_desc.get_ptr()
     dtype = q.element_type
     fp8 = cutlass.const_expr(dtype == cutlass.Float8E4M3FN)
-    # Hopper FP8 WGMMA uses ~14-bit internal accumulation; widen E4M3 inputs to exact FP16 in SMEM
-    # so every dtype runs FP32-accumulated m64n128k16 WGMMA with full precision.
-    mma_dtype = cutlass.Float16 if fp8 else dtype
-    slabs = 2
-    slab_cols = 64
+    elem_bytes = cutlass.const_expr(1 if fp8 else 2)
+    slabs = cutlass.const_expr(1 if fp8 else 2)
+    slab_cols = cutlass.const_expr(128 if fp8 else 64)
+    elems_per_16b = cutlass.const_expr(16 // elem_bytes)
     tile_q = cutlass.const_expr(NUM_CWG * _WG_Q)
     threads = cutlass.const_expr((NUM_CWG + 1) * _WG_THREADS)
     tokens_per_cta = cutlass.const_expr(tile_q // HEADS)
     c_slots = cutlass.const_expr(_TILE_K // 2)
-    k_steps = 8
+    k_steps = cutlass.const_expr(4 if fp8 else 8)
     has_w = cutlass.const_expr(w is not None)
     needs_red = cutlass.const_expr(HEADS >= 32)
-    raw_stages = 2 if fp8 else 0
 
-    q_bytes = tile_q * _D * 2
-    k_stage_bytes = _TILE_K * _D * 2
-    raw_stage_bytes = _TILE_K * _D if fp8 else 0
+    q_bytes = tile_q * _D * elem_bytes
+    k_stage_bytes = _TILE_K * _D * elem_bytes
     w_bytes = tile_q * 4 if has_w else 0
     red_per_wg = 4 * _TILE_K * 4 if needs_red else 0
     off_q = 0
     off_k = off_q + q_bytes
-    off_raw = off_k + K_STG * k_stage_bytes
-    off_w = off_raw + raw_stages * raw_stage_bytes
+    off_w = off_k + K_STG * k_stage_bytes
     off_red = (off_w + w_bytes + 15) // 16 * 16
     off_bars = (off_red + NUM_CWG * red_per_wg + 15) // 16 * 16
-    n_bars = 2 * K_STG + (2 * raw_stages if fp8 else 0)
+    n_bars = 2 * K_STG
     smem_bytes = (off_bars + 8 * n_bars + 1023) // 1024 * 1024
 
     tid = I32(cute.arch.thread_idx()[0])
@@ -502,8 +438,8 @@ def frost_qsa_select_score_wgmma_sm90(
     k_full = MBarrier(
         _view(cta_smem, off_bars, I64, K_STG, alignment=8),
         stages=K_STG,
-        init_count=96 if fp8 else 1,
-        producer=Producer.THREAD if fp8 else Producer.TMA_LOAD,
+        init_count=1,
+        producer=Producer.TMA_LOAD,
         try_wait=True,
     )
     k_empty = MBarrier(
@@ -513,21 +449,6 @@ def frost_qsa_select_score_wgmma_sm90(
         producer=Producer.THREAD,
         try_wait=True,
     )
-    if cutlass.const_expr(fp8):
-        raw_full = MBarrier(
-            _view(cta_smem, off_bars + 16 * K_STG, I64, raw_stages, alignment=8),
-            stages=raw_stages,
-            init_count=1,
-            producer=Producer.TMA_LOAD,
-            try_wait=True,
-        )
-        raw_empty = MBarrier(
-            _view(cta_smem, off_bars + 16 * K_STG + 8 * raw_stages, I64, raw_stages, alignment=8),
-            stages=raw_stages,
-            init_count=96,
-            producer=Producer.THREAD,
-            try_wait=True,
-        )
 
     # Launch the latest (heaviest) token tiles first to avoid tail imbalance.
     start_i64 = I64(grid_x - 1 - I32(tile_x)) * I64(tokens_per_cta)
@@ -548,51 +469,13 @@ def frost_qsa_select_score_wgmma_sm90(
             for st in cutlass.range_constexpr(K_STG):
                 k_full[st].init()
                 k_empty[st].init()
-            if cutlass.const_expr(fp8):
-                for st in cutlass.range_constexpr(raw_stages):
-                    raw_full[st].init()
-                    raw_empty[st].init()
         prims.fence_mbarrier_init()
 
-        q_smem = _view(cta_smem, off_q, mma_dtype, tile_q * _D, alignment=1024)
+        q_smem = _view(cta_smem, off_q, dtype, tile_q * _D, alignment=1024)
         q_ptr = q.iterator.raw_ptr()
         q_s0, q_s1 = q.stride[0], q.stride[1]
 
-        if cutlass.const_expr(fp8):
-            if cutlass.const_expr(Q_ALIGN16):
-                # 16 chunks of 8 E4M3 elems per row -> widen 8 E4M3 (8B) to 8 FP16 (16B) directly into SW128 slabs.
-                total_chunks = cutlass.const_expr(tile_q * 16)
-                for it in cutlass.range_constexpr((total_chunks + threads - 1) // threads):
-                    c_idx = it * threads + tid
-                    if c_idx < total_chunks:
-                        r = c_idx >> 4
-                        ch = c_idx & 15
-                        local_row = start_i64 + I64(r // HEADS)
-                        head = r % HEADS
-                        live = local_row < seq_len_i64
-                        safe_tok = _select_i32(live, I32(I64(first) + local_row), first)
-                        src_off = I64(safe_tok) * q_s0 + I64(head) * q_s1 + ch * 8
-                        slab = ch >> 3
-                        swz_col = swizzle_xor_128b(r, (ch & 7) * 8, elem_bytes=2)
-                        dst_off = slab * (tile_q * 64) + r * 64 + swz_col
-                        _widen_e4m3x8_gmem_to_f16_smem(q_ptr + src_off, q_smem.data_ptr() + dst_off, _select_i32(live, 1, 0))
-            else:
-                total_elems = cutlass.const_expr(tile_q * _D)
-                for it in cutlass.range_constexpr((total_elems + threads - 1) // threads):
-                    idx = it * threads + tid
-                    if idx < total_elems:
-                        r = idx // _D
-                        d = idx - r * _D
-                        local_row = start_i64 + I64(r // HEADS)
-                        head = r % HEADS
-                        val = mma_dtype(0)
-                        if local_row < seq_len_i64:
-                            val = (q_ptr + ((I64(first) + local_row) * q_s0 + I64(head) * q_s1 + d)).load().to(mma_dtype)
-                        slab = d // 64
-                        in_slab = d - slab * 64
-                        swz_col = swizzle_xor_128b(r, in_slab, elem_bytes=2)
-                        q_smem[slab * (tile_q * 64) + r * 64 + swz_col] = val
-        elif cutlass.const_expr(Q_ALIGN16):
+        if cutlass.const_expr(Q_ALIGN16):
             total_chunks = cutlass.const_expr(tile_q * slabs * 8)
             for it in cutlass.range_constexpr((total_chunks + threads - 1) // threads):
                 c_idx = it * threads + tid
@@ -606,8 +489,8 @@ def frost_qsa_select_score_wgmma_sm90(
                     live = local_row < seq_len_i64
                     safe_tok = _select_i32(live, I32(I64(first) + local_row), first)
                     copy_bytes = _select_i32(live, 16, 0)
-                    src_off = I64(safe_tok) * q_s0 + I64(head) * q_s1 + slab * slab_cols + ch * 8
-                    swz_col = swizzle_xor_128b(r, ch * 8, elem_bytes=2)
+                    src_off = I64(safe_tok) * q_s0 + I64(head) * q_s1 + slab * slab_cols + ch * elems_per_16b
+                    swz_col = swizzle_xor_128b(r, ch * elems_per_16b, elem_bytes=elem_bytes)
                     _cp_async_16_l2_256b(q_smem.subview(slab * (tile_q * slab_cols) + r * slab_cols + swz_col), q_ptr + src_off, copy_bytes)
             prims.cp_async_commit_group()
             prims.cp_async_wait_group(0)
@@ -620,12 +503,12 @@ def frost_qsa_select_score_wgmma_sm90(
                     d = idx - r * _D
                     local_row = start_i64 + I64(r // HEADS)
                     head = r % HEADS
-                    val = mma_dtype(0)
+                    val = dtype(0)
                     if local_row < seq_len_i64:
                         val = (q_ptr + ((I64(first) + local_row) * q_s0 + I64(head) * q_s1 + d)).load()
                     slab = d // slab_cols
                     in_slab = d - slab * slab_cols
-                    swz_col = swizzle_xor_128b(r, in_slab, elem_bytes=2)
+                    swz_col = swizzle_xor_128b(r, in_slab, elem_bytes=elem_bytes)
                     q_smem[slab * (tile_q * slab_cols) + r * slab_cols + swz_col] = val
 
         if cutlass.const_expr(has_w):
@@ -644,45 +527,9 @@ def frost_qsa_select_score_wgmma_sm90(
         n_k_tiles = (max_visible + _TILE_K - 1) // _TILE_K
 
         if wg == 0:
-            # 3 CWGs: 32 + 3*160 = 512 regs/warpgroup-slot (65536 == SM register file).
-            prims.setmaxregister(32 if NUM_CWG == 3 else 40, prims.SetMaxRegisterAction.DECREASE)
-            if cutlass.const_expr(fp8):
-                if lwarp == 0:
-                    raw_state = PipelineState.start(phase=1)
-                    hint = opaque_i64(TMA_L2_EVICT_LAST)
-                    for kt in cutlass.range(n_k_tiles, unroll=1):
-                        k_row0 = kt * _TILE_K
-                        rst = raw_state.idx
-                        raw_empty[rst].wait(raw_state.phase)
-                        if prims.elect_sync():
-                            prims.mbarrier_arrive_expect_tx(raw_full[rst].smem_ptr, raw_stage_bytes)
-                            raw_stage = _view(cta_smem, off_raw + rst * raw_stage_bytes, dtype, _TILE_K * _D, alignment=1024)
-                            prims.cp_async_bulk_tensor_shared_cta_global(
-                                raw_stage,
-                                k_desc_ptr,
-                                (I32(0), k_row0, batch),
-                                raw_full[rst].smem_ptr,
-                                l2_cache_hint=hint,
-                            )
-                        raw_state = advance(raw_state, raw_stages)
-                else:
-                    wid = lwarp - 1
-                    raw_state = PipelineState.start(phase=0)
-                    k_state = PipelineState.start(phase=1)
-                    for _kt in cutlass.range(n_k_tiles, unroll=1):
-                        rst = raw_state.idx
-                        st = k_state.idx
-                        raw_full[rst].wait(raw_state.phase)
-                        k_empty[st].wait(k_state.phase)
-                        raw_stage = _view(cta_smem, off_raw + rst * raw_stage_bytes, dtype, _TILE_K * _D, alignment=1024)
-                        k_stage = _view(cta_smem, off_k + st * k_stage_bytes, mma_dtype, _TILE_K * _D, alignment=1024)
-                        _widen_e4m3_raw_smem_to_f16_sw128(raw_stage, k_stage, wid, lane)
-                        prims.fence_proxy(prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta)
-                        raw_empty[rst].arrive()
-                        k_full[st].arrive()
-                        raw_state = advance(raw_state, raw_stages)
-                        k_state = advance(k_state, K_STG)
-            elif ltid < 32:
+            # 3 CWGs: 24 + 3*160 = 504 regs/warpgroup-slot (64512 <= 65536).
+            prims.setmaxregister(24 if NUM_CWG == 3 else 40, prims.SetMaxRegisterAction.DECREASE)
+            if ltid < 32:
                 k_state = PipelineState.start(phase=1)
                 hint = opaque_i64(TMA_L2_EVICT_LAST)
                 for kt in cutlass.range(n_k_tiles, unroll=1):
@@ -691,7 +538,7 @@ def frost_qsa_select_score_wgmma_sm90(
                     k_empty[st].wait(k_state.phase)
                     if prims.elect_sync():
                         prims.mbarrier_arrive_expect_tx(k_full[st].smem_ptr, k_stage_bytes)
-                        k_stage = _view(cta_smem, off_k + st * k_stage_bytes, mma_dtype, _TILE_K * _D, alignment=1024)
+                        k_stage = _view(cta_smem, off_k + st * k_stage_bytes, dtype, _TILE_K * _D, alignment=1024)
                         for s in cutlass.range_constexpr(slabs):
                             prims.cp_async_bulk_tensor_shared_cta_global(
                                 k_stage.subview(s * _TILE_K * slab_cols),
@@ -752,14 +599,17 @@ def frost_qsa_select_score_wgmma_sm90(
             for kt in cutlass.range(n_k_tiles, unroll=1):
                 st = k_state.idx
                 k_full[st].wait(k_state.phase)
-                k_stage = _view(cta_smem, off_k + st * k_stage_bytes, mma_dtype, _TILE_K * _D, alignment=1024)
+                k_stage = _view(cta_smem, off_k + st * k_stage_bytes, dtype, _TILE_K * _D, alignment=1024)
                 k_smem_desc = wgmma_smem_desc(k_stage, leading_byte_offset=16, stride_byte_offset=1024)
                 c = zeros_c
                 prims.wgmma_fence_aligned()
                 for kk in cutlass.range_constexpr(k_steps):
-                    q_off = (kk // 4) * (tile_q * 8) + (kk % 4) * 2
-                    k_off = (kk // 4) * (_TILE_K * 8) + (kk % 4) * 2
-                    c = wgmma_m64nNk16_f32(c, q_desc_base + q_off, k_smem_desc + k_off, mma_dtype, accumulate=kk != 0)
+                    if cutlass.const_expr(fp8):
+                        c = wgmma_m64nNk32_f8_f32(c, q_desc_base + kk * 2, k_smem_desc + kk * 2, dtype, dtype, accumulate=kk != 0)
+                    else:
+                        q_off = (kk // 4) * (tile_q * 8) + (kk % 4) * 2
+                        k_off = (kk // 4) * (_TILE_K * 8) + (kk % 4) * 2
+                        c = wgmma_m64nNk16_f32(c, q_desc_base + q_off, k_smem_desc + k_off, dtype, accumulate=kk != 0)
                 prims.wgmma_commit_group_sync_aligned()
                 prims.wgmma_wait_group_sync_aligned(0)
                 k_empty[st].arrive()
@@ -924,8 +774,8 @@ def compile_score(heads, dtype, weight_dtype, has_pos, k_vec=False):
 def compile_score_wgmma(heads, dtype, weight_dtype, has_pos, q_align16=True):
     fp8 = dtype == cutlass.Float8E4M3FN
     num_cwg = 3
-    # 3 CWGs: Q (FP16/BF16) = 48 KB; K stage = 32 KB; FP8 adds 2x16 KB raw ring (total 176 KB at 3 stages).
-    k_stg = 3 if fp8 else 4
+    # 3 CWGs: BF16/FP16 uses 48 KB Q + 4x32 KB K (176 KB); FP8 uses 24 KB Q + 6x16 KB K (120 KB).
+    k_stg = 6 if fp8 else 4
     total, batch, blocks, prefixes = (cute.sym_int64() for _ in range(4))
     q = make_fake_tensor(
         dtype,
