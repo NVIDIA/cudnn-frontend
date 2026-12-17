@@ -791,6 +791,69 @@ def test_decode_bits_do_not_depend_on_the_table_capacity():
 
 
 @pytest.mark.L1
+@pytest.mark.parametrize("chunks", [34, 64, 100, 129])
+@pytest.mark.parametrize("d", [64, 128])
+def test_long_kv_decode_fixup_every_plan(d, chunks):
+    """The ordered fixup over more than 32 chunks, with a short request's dead trailing slots in the same batch: every plan
+    keeps the fused rows, within the usual tolerance of FP64. A batch padded with short requests until its fixup grid spans
+    several waves stores the same rows in every split plan."""
+    if not HAS_SPLIT:
+        pytest.skip("no split placement on this arch")
+    dtype = torch.bfloat16
+    lengths = (chunks * 512 - 5, (chunks // 2) * 512 + 1, 517)
+    reqs = _problem(dtype, d, lengths=lengths)
+    decode = [(r, n - 1, n) for r, n in enumerate(lengths)]
+    base = _dense(reqs, decode, d, dtype, page=64)
+    reference = base.launch()
+    g = H_Q // H_KV
+    for r, p, _ in decode:
+        q, k, v = reqs[r]
+        s = torch.einsum("hd,khd->hk", q[p].double(), k.double().repeat_interleave(g, 1)) / math.sqrt(_dims(d)[0])
+        o = torch.einsum("hk,khd->hd", torch.softmax(s, -1), v.double().repeat_interleave(g, 1))
+        assert (reference[(r, p)][0].double() - o).abs().max().item() < 2e-2, (r, p)
+    widest = 0
+    for plan in base.plans:
+        widest = max(widest, base.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.SPLIT_KV, 1))
+        _assert_rows_equal(reference, base.launch(plan), f"plan {base.g.get_plan_name_at_index(plan)}")
+    assert widest >= chunks, widest
+    extra = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count // H_Q + 1
+    wide_reqs = reqs + _problem(dtype, d, lengths=(517,) * extra, seed=99)
+    wide = _dense(wide_reqs, [(r, q.shape[0] - 1, q.shape[0]) for r, (q, _, _) in enumerate(wide_reqs)], d, dtype, page=64)
+    splits = [plan for plan in wide.plans if wide.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.SPLIT_KV, 1) >= chunks]
+    assert splits, [wide.g.get_plan_name_at_index(plan) for plan in wide.plans]
+    for plan in splits:
+        rows = {key: row for key, row in wide.launch(plan).items() if key in reference}
+        _assert_rows_equal(reference, rows, f"wide batch, plan {wide.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("lengths", [(1536, 517), (34 * 512 + 3, 517)], ids=["one_segment", "segments"])
+def test_split_fixup_from_a_fresh_workspace(lengths):
+    """Run under Compute Sanitizer initcheck with PYTORCH_NO_CUDA_MEMORY_CACHING=1: numerics alone cannot see the read.
+
+    A short request's trailing chunk slots are never stored by the split, so in a fresh workspace their O partials stay
+    uninitialized; the ordered fixup must read O only through each segment's last live slot. Every split plan stores the
+    fused plan's rows from a workspace that was never filled, within and past 32 chunks."""
+    if not HAS_SPLIT:
+        pytest.skip("no split placement on this arch")
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d, lengths=lengths)
+    run = _dense(reqs, [(r, n - 1, n) for r, n in enumerate(lengths)], d, dtype, page=64)
+    reference = run.launch()
+    splits = [plan for plan in run.plans if run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.SPLIT_KV, 1) > 1]
+    assert splits, [run.g.get_plan_name_at_index(plan) for plan in run.plans]
+    for plan in splits:
+        run.g.select_plan(plan)
+        run.g.build_plans()
+        workspace = torch.empty(max(run.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+        run.out["o"].fill_(float("nan"))
+        run.out["stats"].fill_(float("nan"))
+        run.g.execute(run.vp, workspace)
+        torch.cuda.synchronize()
+        _assert_rows_equal(reference, run.rows(), f"plan {run.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L1
 @pytest.mark.parametrize("page", [8, 32, 64, 256])
 def test_swap_ab_last_tile_dead_rows_every_plan(page):
     """The swap-AB placement zeroes the last 128-key tile's dead V rows only through the partial page's end (later pages
@@ -1520,7 +1583,8 @@ def test_split_fixup_across_fold_segments(d, chunks):
     dtype = torch.bfloat16
     reqs = _problem(dtype, d, lengths=(chunks * 512,))
     run = _dense(reqs, [(0, chunks * 512 - 1, chunks * 512)], d, dtype, page=64)
-    split = [p for p in run.plans if run.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1]
+    # A persistent-walk plan runs the same fixup, so only an unsplit plan is an independent reference.
+    split = [p for p in run.plans if run.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) > 0]
     fused = [p for p in run.plans if p not in split]
     assert split and fused, run.plans
     reference = run.launch(fused[0])
@@ -3413,10 +3477,13 @@ def test_fixup_pdl_waits_behind_an_early_releasing_split(ascending):
 @pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103, 107), reason="the SM100 class's ascending fixup, also behind the SM107 class")
 @pytest.mark.parametrize("d, n", [(256, 16), (256, 97), (64, 40)])
-def test_fixup_never_reads_a_dead_slot_after_the_last_live_one(d, n):
+@pytest.mark.parametrize("hinted", [False, True], ids=["unhinted", "hinted"])
+def test_fixup_never_reads_a_dead_slot_after_the_last_live_one(d, n, hinted):
     """The ascending fixup folds each row through its last live slot (L > 0); a later slot's O may never have been stored.
     Rows with empty slots inside their live chunks (stored zero O), dead slots after them and no live slot at all, over one to
-    four 32-slot segments, store the same O and Stats bytes whether those dead slots hold NaN or zeros, and finite O."""
+    four 32-slot segments, store the same O and Stats bytes whether those dead slots hold NaN or zeros, and finite O. With the
+    plan's split capacity as a hint, a fixup that never passes 32 slots folds one segment per warp; otherwise, and without
+    the hint, one slot per lane."""
     from cudnn.frost.compiled_cache import positional_entry
     from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg import bi_fixup
 
@@ -3433,7 +3500,8 @@ def test_fixup_never_reads_a_dead_slot_after_the_last_live_one(d, n):
                 o_part[k, 0, h] = 0.0
                 after[k, 0, h] = k >= live
     ml = torch.cat([ms.reshape(-1), ell.reshape(-1)]).cuda()
-    fn = positional_entry(bi_fixup.compile_ptr(dtype_o="bf16", d_v=d, has_lse=True, ascending=True))
+    hints = dict(max_splits=n) if hinted else {}
+    fn = positional_entry(bi_fixup.compile_ptr(dtype_o="bf16", d_v=d, has_lse=True, ascending=True, **hints))
     outs = []
     for dead in (0.0, float("nan")):
         slab = o_part.masked_fill(after, dead).cuda()
