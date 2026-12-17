@@ -249,7 +249,7 @@ def lse_row(
     if config.vec_elems > max_vec_elems(N, elem_bytes):
         raise ValueError("config vector width exceeds the row alignment")
     check_launch_grid(config, M, N)  # before any copy or allocation
-    K = 1
+    K, multi = 1, False
     if mode.logp:  # the token ids' checks, before any copy or allocation
         if token_ids is None:
             raise ValueError("token_ids are required for the log-probability output")

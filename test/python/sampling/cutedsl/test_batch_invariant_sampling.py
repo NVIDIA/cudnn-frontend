@@ -1116,8 +1116,8 @@ def test_determinism_graph_replay_and_pdl(sampling_device):
     g = torch.cuda.CUDAGraph()
     try:
         with torch.cuda.stream(s):
-            p = softmax_batch_invariant(x, temps)
-            lp, lse = log_probs_batch_invariant(x, ids, temps, return_lse=True)
+            softmax_batch_invariant(x, temps)  # warm up (compile) outside the capture
+            log_probs_batch_invariant(x, ids, temps, return_lse=True)
             torch.cuda.current_stream().synchronize()
             with torch.cuda.graph(g, stream=s):
                 p = softmax_batch_invariant(x, temps)

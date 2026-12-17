@@ -322,10 +322,7 @@ def _flashinfer():
     sampling = getattr(flashinfer, "sampling", None)
     if sampling is None or "batch_invariant" not in inspect.signature(sampling.softmax).parameters:
         pytest.skip("the installed FlashInfer lacks softmax(batch_invariant=True)")
-    try:
-        fbi = importlib.import_module("flashinfer.batch_invariant")
-    except ImportError as exc:
-        pytest.skip(f"the installed FlashInfer lacks flashinfer.batch_invariant: {exc}")
+    fbi = pytest.importorskip("flashinfer.batch_invariant")
     return flashinfer, fbi
 
 
