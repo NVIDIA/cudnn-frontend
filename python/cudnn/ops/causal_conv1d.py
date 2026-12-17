@@ -838,7 +838,12 @@ def _try_causal_conv1d_se_dense(x: Tensor, weight: Tensor, bias: Optional[Tensor
         return None
     # Checked here because under torch.compile the kernel's own device check runs only at execution.
     qualified = dense.DENSE_CAPABILITIES if dense._tuned(x, weight, bias, activation) else QUALIFIED_CAPABILITIES
-    if torch.cuda.get_device_capability(x.device) not in qualified:
+    capability = torch.cuda.get_device_capability(x.device)
+    if capability not in qualified:
+        return None
+    from cudnn._causal_conv1d_arch import cutedsl_target_requirement_error
+
+    if cutedsl_target_requirement_error(capability) is not None:
         return None
     # SE's adapters do not check operand shapes; a malformed bias must not reach the kernels.
     _validate_causal_conv1d_sequence_contract(x, weight, bias, None, None, None, False, None)

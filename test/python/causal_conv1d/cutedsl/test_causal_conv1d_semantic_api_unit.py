@@ -710,6 +710,24 @@ def test_sm107_without_a_dsl_for_its_target_leaves_the_native_route(monkeypatch)
     assert module._get_causal_conv1d_last_route() is None
 
 
+@pytest.mark.parametrize("target_error", [None, "an older compiler"])
+def test_dense_se_on_sm107_asks_the_dsl_target_before_it_runs(monkeypatch, target_error):
+    """Under torch.compile the kernel's own target check runs only at execution, so the route asks first."""
+
+    module = _ops_module()
+    x, weight = _native_layout_operands()
+    _device_with_dsl(monkeypatch, module, (10, 7), target_error)
+    from cudnn.causal_conv1d_se import dense
+
+    ran = []
+    monkeypatch.setattr(dense, "_tuned", lambda *args: True)
+    monkeypatch.setattr(dense, "dense_causal_conv1d", lambda *args: ran.append(args) or torch.empty_like(x))
+
+    result = module._try_causal_conv1d_se_dense(x, weight, None, "silu")
+    assert (result is None) == (target_error is not None)
+    assert len(ran) == (target_error is None)
+
+
 def test_mixed_fp32_weight_declines_explicitly_when_native_layout_is_unavailable(
     monkeypatch,
 ):
