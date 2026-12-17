@@ -2550,9 +2550,10 @@ def test_without_a_profiler_the_run_is_reported_and_never_a_pass(monkeypatch, ca
     session.reset(fresh=True)
     session.new_report()
     capsys.readouterr()
-    ok, judged, _ = sample._decode(session, text, StopRule(text.eos_ids, force_tokens=4), prompts, tie_out, check=True, checked_steps=None)
+    ok, judged, _, missing = sample._decode(session, text, StopRule(text.eos_ids, force_tokens=4), prompts, tie_out, check=True, checked_steps=None)
     out = capsys.readouterr().err
     assert ok and judged == 6 and session.traced.status == census.NOT_OBSERVED and session.traced.unobserved == "needs a recorded step on a CUDA device"
+    assert missing == session.traced.unobserved, "the function hands back the reason of its checks, for the run's last line"
     assert "the tokens); the kernels of the traced steps against the plan" in out, "the line before the checks says that the kernels are checked too"
     assert "  kernels           not observed: needs a recorded step on a CUDA device    NOT OBSERVED" in out
     # whether the kernels are checked is the session's decision, read in one place: a session that does not check them prints no line
@@ -2560,8 +2561,8 @@ def test_without_a_profiler_the_run_is_reported_and_never_a_pass(monkeypatch, ca
     session.reset(fresh=True)
     session.new_report()
     capsys.readouterr()
-    ok, judged, _ = sample._decode(session, text, StopRule(text.eos_ids, force_tokens=4), prompts, tie_out, check=True, checked_steps=None)
-    assert ok and "  kernels  " not in capsys.readouterr().err, "without the flag the run prints no kernel line"
+    ok, judged, _, missing = sample._decode(session, text, StopRule(text.eos_ids, force_tokens=4), prompts, tie_out, check=True, checked_steps=None)
+    assert ok and not missing and "  kernels  " not in capsys.readouterr().err, "without the flag the run prints no kernel line and hands back no reason"
 
 
 def test_the_traced_pass_hands_over_its_launch_records(monkeypatch, tmp_path):

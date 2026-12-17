@@ -241,7 +241,7 @@ def test_the_drafters_plan_its_table_and_its_keys():
     assert {key: providers.ENTRY_NAMES[key] for key in row_scaled} == row_scaled, "the two entries no row of the model calls"
     assert providers.factories()["fe.norm_pair_quant_decode"] is fe.NormPairQuantDecodeBlock
     assert providers.factories()["fe.attention_gate_row_quant_decode"] is fe.AttentionGateRowQuantDecodeBlock
-    assert len(providers.KEYS) == len(set(providers.KEYS)) == len(providers.factories()) == 34 and set(providers.KEYS) == set(providers.factories())
+    assert len(providers.KEYS) == len(set(providers.KEYS)) == len(providers.factories()) == 35 and set(providers.KEYS) == set(providers.factories())
     used_by_the_model = {row.key for rows in configs.PROVIDERS.values() for row in rows}
     assert used_by_the_model & set(new) == {"torch_ref.quantize"}, "one key of the pass is a row of the model too: the reference chain of the head's quantise"
     # ... and four entries of the package are rows of the drafter alone: the 8-bit row quantise under a scale per row, the row argmax, and the two above
@@ -253,7 +253,11 @@ def test_the_drafters_plan_its_table_and_its_keys():
     )
     assert set(library.values()) <= used_by_the_model, "the library's two calls are rows of the model as well"
     used_by_a_prompt_pass = {row.key for rows in configs.PROMPT_PROVIDERS.values() for row in rows}
-    assert used_by_a_prompt_pass - used_by_the_model == {"torch_ref.gdn_prompt", "torch_ref.attention_prompt"}, "the two blocks a pass has and a step has not"
+    assert used_by_a_prompt_pass - used_by_the_model == {
+        "torch_ref.gdn_prompt",
+        "torch_ref.attention_prompt",
+        "fe.gated_delta_net+torch_ref.gdn_chains",
+    }, "the two blocks a pass has and a step has not, and the kernel row of the first"
     assert not used_by_the_model & set(row_scaled) and set(providers.KEYS) == used_by_the_model | set(new) | only | used_by_a_prompt_pass | set(
         row_scaled
     ), "no key that no table names"
@@ -1181,7 +1185,7 @@ def test_the_samples_loop_says_what_comes_next_before_the_phases_that_print_noth
     prompts = [text.encode("ab" + str(s)) for s in range(2)]
     capsys.readouterr()
     forced = StopRule(text.eos_ids, max_new_tokens=256, force_tokens=5)
-    ok, judged, produced = sample._decode(session, text, forced, prompts, tie_out, check=True, checked_steps=None)
+    ok, judged, produced, _ = sample._decode(session, text, forced, prompts, tie_out, check=True, checked_steps=None)
     out = capsys.readouterr().err.splitlines()
     assert ok and judged == 0 and [len(ids) for ids in produced] == [5, 5], "the reference stack: nothing to judge; 5 forced tokens per sequence"
     first = (
@@ -1194,7 +1198,7 @@ def test_the_samples_loop_says_what_comes_next_before_the_phases_that_print_noth
     session.reset(fresh=True)
     session.new_report()
     open_end = StopRule(text.eos_ids, max_new_tokens=4)
-    ok, judged, produced = sample._decode(session, text, open_end, prompts, tie_out, check=False, checked_steps=16)
+    ok, judged, produced, _ = sample._decode(session, text, open_end, prompts, tie_out, check=False, checked_steps=16)
     out = capsys.readouterr().err
     assert ok and judged == 0 and max(len(ids) for ids in produced) == 4
     assert out.startswith("[00] decoding: 3 prompt tokens through the decode step, then up to 4 new tokens and a traced pass; ") and "[00] checks on" not in out
@@ -2629,7 +2633,8 @@ def test_a_plan_says_whether_its_step_can_be_recorded():
     adapters' own data (``Block.captures``) and before anything is built.  The adapters that say yes are the closed
     list's adapters to an entry and to a library call, the lookup, the token choice -- the model's and the one over a
     drafter's listed rows -- and a drafter's SiLU x up: launches of PyTorch's own with nothing formed on the host; every
-    reference chain and every multiply over a copy says no.  On compute capability 10.0 the stack ``native`` has no block that says no, at
+    reference chain and every multiply over a copy says no, and so does the adapter of a prompt pass that runs an
+    operation between reference chains (a pass is not recorded).  On compute capability 10.0 the stack ``native`` has no block that says no, at
     two layers and at the published depth; every other stack names its first block that cannot, with the reason of
     its row; and ``native`` itself names one where a block of it falls to a fallback row (a row count past its rows,
     a class its library rows do not serve).  A block whose calls several rows serve answers part by part."""
@@ -2637,8 +2642,10 @@ def test_a_plan_says_whether_its_step_can_be_recorded():
     from model_samples.qwen_dense import QwenDense
 
     yes = {key for key, factory in providers.factories().items() if getattr(factory, "captures", False)}
+    between_chains = {key for key in providers.KEYS if key.startswith("fe.") and "+torch_ref." in key}
+    assert between_chains == {"fe.gated_delta_net+torch_ref.gdn_chains"}
     own = {"torch.index_select", "torch.argmax", "torch.argmax+lookup", "torch_ref.silu_mul"}  # PyTorch's own launches, nothing formed on the host
-    assert yes == {key for key in providers.KEYS if key.startswith(("fe.", "flashinfer."))} | own
+    assert yes == {key for key in providers.KEYS if key.startswith(("fe.", "flashinfer."))} - between_chains | own
     assert providers.BlockBase.captures is False and blocks.BySite.captures is False, "an adapter that does not say so cannot be recorded"
     cannot = "which a recorded launch sequence cannot hold"
     for layers in (2, 64):
