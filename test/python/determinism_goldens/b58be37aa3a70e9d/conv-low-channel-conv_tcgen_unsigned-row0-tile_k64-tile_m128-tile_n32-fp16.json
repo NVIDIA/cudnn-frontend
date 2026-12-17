@@ -1,0 +1,61 @@
+{
+  "inputs": {
+    "bias": {
+      "dtype": "torch.float16",
+      "sha256": "ca3a9799d4ab717a4a9b237edc8de92c2eb1c6a60a5e2241126bec6e8124058e",
+      "shape": [
+        1,
+        16,
+        1,
+        1
+      ]
+    },
+    "w": {
+      "dtype": "torch.float16",
+      "sha256": "41fe8cb17c0cdf9f8d2ca6e77fd2f326833ff4508d1af4c634c864b5b4959973",
+      "shape": [
+        16,
+        4,
+        3,
+        3
+      ]
+    },
+    "x": {
+      "dtype": "torch.float16",
+      "sha256": "9aee4bcedf7335bec6aba2d00578ce1d356eb811d957dd6e0c33ddffcd83ea48",
+      "shape": [
+        2,
+        4,
+        33,
+        35
+      ]
+    }
+  },
+  "outputs": {
+    "y": {
+      "dtype": "torch.float16",
+      "sha256": "d3bec6a60aa9161853447cc241f646b1e14e98f157853d3c0d1ef35bc2445283",
+      "shape": [
+        2,
+        16,
+        33,
+        35
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.0",
+    "cuda_driver": 13050,
+    "cudnn": 92900,
+    "cutlass": "4.8.0",
+    "gpu": "NVIDIA B200",
+    "sm": [
+      10,
+      0
+    ],
+    "sm_count": 148,
+    "torch": "2.14.1+cu130",
+    "tvm_ffi": "0.1.15.post2"
+  },
+  "schema": 1
+}
