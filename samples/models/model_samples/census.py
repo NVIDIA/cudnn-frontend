@@ -722,6 +722,20 @@ def passes(plan, drafter, count: int, first=None) -> List[Site]:
     return sites
 
 
+def recorded_passes(plan, drafter, count: int, first=None) -> List[Site]:
+    """The block calls of the ``count`` draft passes of a step as the RECORDED sequence of those passes holds them
+    (``loop.RecordedDraft``): :func:`passes`, with the body of pass 0 as the plan at the rows of a verify step declares
+    it (``first``: the passes of a step behind a verify step; ``None``: those of the first step behind a prompt, whose
+    every call runs at the rows of ``plan``).  A recorded sequence holds the launches of ONE row count per call, where
+    :func:`passes` keeps the facts of both for a traced call: what the sequence holds is counted against these sites
+    (:func:`recorded_launches`)."""
+    sites = passes(plan, drafter, count)
+    if first is None or first is plan or not count:
+        return sites
+    wide = [replace(site, layer=0) for site in expected(first, drafter)[: drafter.body_calls()]]
+    return [*wide, *sites[len(wide) :]]
+
+
 def form_text(form: Sequence[Tuple[str, object]]) -> str:
     """A form as the table prints it: `` [PDL False, PDL_RELEASE False]``, or nothing for an empty form."""
     return " [" + ", ".join(f"{name} {value}" for name, value in form) + "]" if form else ""
