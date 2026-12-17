@@ -1247,6 +1247,8 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
     sm100_bi = "sdpa_fwd_sm100_bi"
     assert by_name[sm100_bi].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm100_d128_single_q"].pack_gqa_partial_d_shapes
     assert by_name["sdpa_fwd_sm100_bi_lookahead"].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm100_d256_lookahead"].pack_gqa_partial_d_shapes
+    # The Rubin class's D256 placement runs the same lookahead body.
+    assert by_name["sdpa_fwd_sm107_bi_lookahead"].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm100_bi_lookahead"].pack_gqa_partial_d_shapes
     assert by_name["sdpa_fwd_sm100_bi_multi_q"].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm100_d128_multi_q"].pack_gqa_partial_d_shapes
     # The Rubin class runs the shared single-Q body, so it packs as that row does.
     sm107_bi = "sdpa_fwd_sm107_bi"
@@ -1271,7 +1273,7 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
     sm107_half_owners = tuple(s.name for s in engines.ENGINE_SPECS if s.capabilities.implementation in engines._SM107_HALF_IMPLEMENTATIONS)
     for name in sm107_half_owners:
         assert by_name[name].pack_gqa_partial_d_shapes == by_name[native_sm107].pack_gqa_partial_d_shapes
-    no_partial_owners = ("sdpa_fwd_sm100_d192_multi_q", "sdpa_fwd_sm100_bi_quad")
+    no_partial_owners = ("sdpa_fwd_sm100_d192_multi_q", "sdpa_fwd_sm100_bi_quad", "sdpa_fwd_sm107_bi_quad")
     for name in no_partial_owners:
         assert by_name[name].pack_gqa_partial_d_shapes == frozenset()
     others = {
@@ -1283,6 +1285,8 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
             "sdpa_fwd_sm100_d256_lookahead",
             "sdpa_fwd_sm100_bi_lookahead",
             "sdpa_fwd_sm100_bi_multi_q",
+            "sdpa_fwd_sm107_bi_lookahead",
+            "sdpa_fwd_sm107_bi_swap",
             "sdpa_fwd_sm100_d512_2x2",
             native_sm107,
             "sdpa_fwd_sm107_d512_2x2",
@@ -1997,7 +2001,7 @@ def test_packed_thd_split_adapter_declines_nonpaged_pack_gqa(monkeypatch, dtype,
         ({"device_cc": (10, 7), "attn_scale_prefolded": True}, {}),
         ({"d_qk": 64, "d_v": 64}, {"tile_n": 64}),
         ({"d_qk": 256, "d_v": 256}, {}),
-        ({"h_q": 24}, {}),
+        ({"h_q": 8 * 129}, {}),
         ({"dtype": cudnn.data_type.FP8_E4M3}, {}),
         ({}, {"cga": 1}),
         ({}, {"split_kv": 2}),

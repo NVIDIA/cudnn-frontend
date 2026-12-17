@@ -189,12 +189,18 @@ def _widened_decode(candidates, m, n, chunks, sm_count):
     return next(c for c in pool if (c.k_block or 32) == kb)
 
 
-def _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity, widen_a=False):
+def candidates_for(m, n, k, b_major, fmt, chunks, sm_count, widen_a=False):
+    """The records the kernel admits for the shape; the cost model picks among them."""
     candidates = [knobs for knobs in knob_product(cta_chunks=chunks > 1, in_fmt=fmt) if can_implement(knobs, m, n, k, b_major, chunks, fmt)]
     if fmt == "tf32":
         candidates = [c for c in candidates if widen_ok(c, k, b_major, chunks)] if widen_a else [c for c in candidates if not c.k_block]
         if widen_a:
             candidates = [c for c in candidates if c.cluster_k <= TF32_DECODE_MAX_CLUSTER_K or _ctas(m, n, c) <= sm_count // 2] or candidates
+    return candidates
+
+
+def _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity, widen_a=False):
+    candidates = candidates_for(m, n, k, b_major, fmt, chunks, sm_count, widen_a)
     if not candidates:
         raise NotImplementedError(f"no batch_invariant_gemm placement for {(m, n, k)} in {fmt}, layout {b_major}, chunks {chunks}")
     if widen_a and m <= TF32_WIDEN_KERNEL_DECODE_M:

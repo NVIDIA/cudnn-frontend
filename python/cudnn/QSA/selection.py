@@ -26,23 +26,23 @@ Contract (prefill, THD-packed queries):
   token ``t`` of sequence ``s`` (``cu_seqlens_q[s] <= t < cu_seqlens_q[s + 1]``) sits at position
   ``pos_t = q_pos0[s] + (t - cu_seqlens_q[s])`` (``q_pos0 = None`` = every sequence starts at 0).
 * ``kbar``: ``[B, n_blocks_max, head_dim]`` bf16, the compressed keys of every sequence, one row per
-  complete block, padded to the longest sequence. A token reads rows ``[0, floor((pos_t + 1) / block_size))``
-  of its sequence; the caller guarantees those rows are complete blocks (``n_blocks_s >=
-  floor((q_pos0[s] + S_q[s]) / block_size)``) -- rows past them are never read.
+  complete block, padded to the longest sequence. A token selects from rows
+  ``[0, floor((pos_t + 1) / block_size))`` of its sequence; the caller guarantees those rows are complete
+  blocks (``n_blocks_s >= floor((q_pos0[s] + S_q[s]) / block_size)``). Rows past them do not affect the
+  output (they may hold arbitrary values such as NaN), though tiled TMA loads may touch padded rows within
+  ``kbar``, so the full buffer must remain readable and free of concurrent writes until selection completes.
 * ``block_ids``: ``[T, top_k]`` int32, LOCAL block ids of the token's sequence, ``-1`` padded where a token
   sees fewer than ``top_k`` blocks (the first ``block_size * top_k + block_size - 1`` tokens of a sequence
   select every visible block -- the identity region), unsorted. ``scores`` are the selected logits
   (``-inf`` on the padding). With ``deterministic=True`` (the default) a tie at the k-th boundary keeps the
-  smaller block id, so the selected SET is reproducible across runs; the slot order within a row is not.
+  smaller block id, so the selected SET is reproducible across runs; the slot order within a row is not. On
+  SM90, changes in batch composition can select a different scorer and affect scores near the cutoff.
 * **The fp8 indexer cache**: ``qi`` and ``kbar`` may both be ``float8_e4m3fn`` -- plain e4m3 of the RMSNormed values,
-  no scales (both are O(1) after their norms; the choice of the reference serving stacks). The scorer then runs
-  the DSA MXFP8 arm with all-ones E8M0 scale blobs, which is exactly ``sum_h relu(e4m3(q_h) . e4m3(kbar_b))`` in
-  fp32 -- the bf16 kernel on the upcast values gives the same scores -- so the selection differs from the bf16
-  one only where the e4m3 rounding of the inputs moves a score across the k-th boundary. That is a NUMERICS
-  choice the caller makes by the dtype, not a knob: measured on the oracle's indexer activations (random weights,
-  one dense sequence), the e4m3 selection agrees with the bf16 one on 99.0 % of the selected blocks at
-  S = 4096, 97.4 % at 32768 and 96.5 % at 131072 (sparse rows; every flipped block within the row's own e4m3 score
-  noise of the k-th score), against 99.8 % for bf16 vs fp32. A mixed pair (one bf16, one e4m3) is refused.
+  no scales (both are O(1) after their norms; the choice of the reference serving stacks). On SM100+ the scorer runs
+  the DSA MXFP8 arm with all-ones E8M0 scale blobs (``sum_h relu(e4m3(q_h) . e4m3(kbar_b))`` in fp32), while on SM90
+  the WGMMA path uses native FP8 WGMMA with reduced internal accumulation precision. Input rounding and accumulation
+  precision can affect scores and change the selected blocks near the k-th boundary, even compared with the same values
+  upcast to bf16. A mixed pair (one bf16, one e4m3) is refused.
 
 **Streams (Rule 5).** Every torch operation of a call runs on the LAUNCH stream (``stream``, else torch's current stream), resolved
 first: the cached constants' creation (the constant head weights, the packed-K row offsets, the e4m3 arm's unit scale blobs), the
@@ -571,10 +571,12 @@ def qsa_select_decode_forward(
 
     * ``qi``: ``[B, rows_per_seq, n_heads, head_dim]`` bf16 (or fp16 on SM90), the indexer queries of this step's tokens, row ``j`` of
       sequence ``b`` at position ``pos0[b] + j`` with ``pos0 = kv_lens - rows_per_seq``; ``n_heads`` in
-      (4, 8, 16, 32, 64), ``head_dim == 128``. ``float8_e4m3fn`` together with an e4m3 ``kbar`` = the fp8 indexer
-      cache arm (the module docstring): the dense MXFP8 scorer at its 128-row tile with all-ones scales.
+      (4, 8, 16, 32, 64), ``head_dim == 128``. ``float8_e4m3fn`` together with an e4m3 ``kbar`` selects the fp8 indexer
+      cache arm (see the module docstring).
     * ``kbar``: ``[B, n_blocks_max, head_dim]`` bf16 (or fp16 on SM90, or e4m3 with an e4m3 ``qi``), contiguous, the compressed keys of
-      every sequence (one row per complete block; rows at or past a row's visible count are never read);
+      every sequence (one row per complete block; rows at or past a row's visible count do not affect the output,
+      though tiled TMA loads may touch padded rows within ``kbar``, so the full buffer must remain readable and
+      free of concurrent writes until selection completes);
       ``n_blocks_max`` a multiple of 8 (the fp32 score rows are vector-read; size the compressed-key cache to a
       multiple-of-8 row capacity).
     * ``kv_lens``: ``[B]`` int32 CUDA, the logical KV length per sequence INCLUDING the new tokens (the serving

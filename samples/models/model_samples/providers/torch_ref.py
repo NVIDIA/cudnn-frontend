@@ -15,6 +15,7 @@ A block that runs here is not fast and is not meant to be: one launch per PyTorc
 from __future__ import annotations
 
 import struct
+from typing import Optional
 
 import torch
 import torch.nn.functional as F
@@ -521,13 +522,11 @@ def gate_up_bound(qx, weight: Dequantized, rows_per_chunk: int = 4096):
     return value, error, gate, up
 
 
-def gdn_decode_step(x, z, hidden, slot_ids, p, slots, eps: float, acc) -> ScaledTensor:
-    """One decode step of a gated delta-rule linear-attention layer, for ``rows`` sequences whose slots are ``slot_ids``:
-    the beta / alpha projection of the normed hidden state, the causal conv over the slot's history with SiLU, the scaled query
-    and key, the state update ``S <- S * decay + ((v - S k) * beta) k^T``, the gated RMSNorm of ``S q`` and the static 8-bit
-    quantisation.  Updates the slot's state and conv history in place and returns the 8-bit output ``[rows, V * D]``."""
-    rows, D, NV, NK = x.shape[0], p.head_dim, p.value_heads, p.key_heads
-    K0, V0 = NK * D, 2 * NK * D
+def gdn_conv(x, slot_ids, p, slots, acc) -> torch.Tensor:
+    """The causal conv of one token of a gated delta-rule linear-attention layer, for ``rows`` sequences whose slots are
+    ``slot_ids``: every tap's product rounded to bf16, their sum over the slot's history and the token's own row, SiLU,
+    one more rounding.  Moves the history of every slot on by the token, in place, and returns ``[rows, channels]`` in
+    ``acc``, every value a bf16 value."""
     idx = slot_ids.long()
     taps = slots.conv[idx].float()
     cw = p.conv_weight.float()
@@ -537,7 +536,41 @@ def gdn_decode_step(x, z, hidden, slot_ids, p, slots, eps: float, acc) -> Scaled
     for tap in range(history.shape[1] - 1):
         history[idx, tap] = history[idx, tap + 1]
     history[idx, -1] = x
-    ba = (hidden.to(acc) @ p.ba_weight.to(acc).T).to(BF16).to(acc)
+    return c
+
+
+def gdn_conv_rows(x, history, p, tokens: int, acc, tap_rounding: bool = False) -> torch.Tensor:
+    """The causal conv of every token of a pass at once: ``x`` ``[rows, channels]`` bf16, sequence by sequence, and
+    ``history`` ``[sequences, channels, taps]``, the columns in front of the pass -> ``[rows, channels]`` bf16.  Every
+    tap's product of two bf16 values is exact in ``acc``; they are summed there without a rounding, then SiLU and ONE
+    rounding to bf16: the rounding points of a kernel that sums the products in fp32 and rounds once
+    (``cudnn.ops.causal_conv1d``), where the chain rounds every product to bf16 first (:func:`gdn_conv`).
+    ``tap_rounding`` adds that rounding of every product: the chain's own values, for a line that prints how many of
+    a kernel's bytes are the chain's.  Reads the history and moves nothing."""
+    line = torch.cat((history, x.unflatten(0, (-1, tokens)).transpose(1, 2)), dim=2)  # [sequences, channels, taps + tokens]
+    cw = p.conv_weight.to(acc)
+    total = None
+    for tap in range(cw.shape[1]):  # token t reads the columns t .. t + taps of the line: its history, then its own row
+        product = line[:, :, tap : tap + tokens].to(acc) * cw[:, tap, None]
+        if tap_rounding:
+            product = product.to(BF16).to(acc)
+        total = product if total is None else total.add_(product)
+    return F.silu(total).to(BF16).transpose(1, 2).flatten(0, 1)
+
+
+def gdn_gates(hidden, p, acc) -> torch.Tensor:
+    """The beta / alpha projection of the normed hidden rows: ``[rows, 2 V]`` in ``acc``, the beta logits first, every value
+    rounded to bf16."""
+    return (hidden.to(acc) @ p.ba_weight.to(acc).T).to(BF16).to(acc)
+
+
+def gdn_recurrence(c, ba, slot_ids, p, slots, acc) -> torch.Tensor:
+    """The delta rule of one token on the conv's rows ``c`` (:func:`gdn_conv`) and the gate logits ``ba`` (:func:`gdn_gates`):
+    the scaled query and key, the decay and the write gate of every value head, the state update ``S <- S * decay +
+    ((v - S k) * beta) k^T`` in the slots ``slot_ids``, in place, and the rows ``S q`` ``[rows, V, D]`` rounded to bf16."""
+    rows, D, NV, NK = c.shape[0], p.head_dim, p.value_heads, p.key_heads
+    K0, V0 = NK * D, 2 * NK * D
+    idx = slot_ids.long()
     av = ba[:, NV:] + p.dt_bias.to(acc)
     soft = torch.where(av <= 20, torch.log1p(torch.exp(av.clamp(max=20))), av)
     decay = torch.exp(-torch.exp(p.a_log.to(acc)) * soft)
@@ -549,12 +582,34 @@ def gdn_decode_step(x, z, hidden, slot_ids, p, slots, eps: float, acc) -> Scaled
     inner = (v - torch.einsum("bhij,bhj->bhi", S, k)) * beta[:, :, None]
     S = S + inner[:, :, :, None] * k[:, :, None, :]
     slots.state[idx] = S.float()
-    o = torch.einsum("bhij,bhj->bhi", S, q).float().to(BF16).to(acc)
+    return torch.einsum("bhij,bhj->bhi", S, q).float().to(BF16)
+
+
+def gdn_norm_quantize(o, z, p, eps: float, acc) -> ScaledTensor:
+    """The gated RMSNorm of the recurrence's rows ``o`` ``[rows, V, D]`` bf16 over their last axis, times the norm weight and
+    ``SiLU(z)``, rounded to bf16, and its static 8-bit quantisation: ``[rows, V * D]`` codes.  Row by row: a row has the
+    bytes it has in a call of its own."""
+    o = o.to(acc)
     inv = torch.rsqrt(o.square().mean(-1, keepdim=True) + eps)
     gate = z.to(acc)
     out = (((o * inv) * p.norm_weight.to(acc)) * (gate / (1 + torch.exp(-gate)))).to(BF16)
     codes = _e4m3(out.float() / p.out_scale.float())
-    return ScaledTensor(codes.reshape(rows, NV * D), p.out_scale_value)
+    return ScaledTensor(codes.reshape(o.shape[0], p.value_heads * p.head_dim), p.out_scale_value)
+
+
+def gdn_decode_step(x, z, hidden, slot_ids, p, slots, eps: float, acc, rows: Optional[list] = None) -> ScaledTensor:
+    """One decode step of a gated delta-rule linear-attention layer, for ``rows`` sequences whose slots are ``slot_ids``:
+    the causal conv over the slot's history with SiLU (:func:`gdn_conv`), the beta / alpha projection of the normed hidden
+    state (:func:`gdn_gates`), the scaled query and key and the state update ``S <- S * decay + ((v - S k) * beta) k^T``
+    (:func:`gdn_recurrence`), the gated RMSNorm of ``S q`` and the static 8-bit quantisation (:func:`gdn_norm_quantize`).
+    Updates the slot's state and conv history in place and returns the 8-bit output ``[rows, V * D]``.  ``rows``, a
+    list, is handed the rows ``S q`` in front of the gated norm, ``[rows, V, D]`` bf16: what a kernel of the recurrence
+    alone returns."""
+    c = gdn_conv(x, slot_ids, p, slots, acc)
+    o = gdn_recurrence(c, gdn_gates(hidden, p, acc), slot_ids, p, slots, acc)
+    if rows is not None:
+        rows.append(o)
+    return gdn_norm_quantize(o, z, p, eps, acc)
 
 
 def gdn_verify_step(x, z, hidden, table: TokenSlots, p, slots, eps: float, acc, anchor=None) -> ScaledTensor:
@@ -590,14 +645,15 @@ def gdn_verify_step(x, z, hidden, table: TokenSlots, p, slots, eps: float, acc, 
     return ScaledTensor(torch.stack(codes, dim=1).flatten(0, 1), p.out_scale_value)
 
 
-def gdn_prompt(x, z, hidden, slot_ids, p, slots, tokens: int, eps: float, acc) -> ScaledTensor:
+def gdn_prompt(x, z, hidden, slot_ids, p, slots, tokens: int, eps: float, acc, rows: Optional[list] = None) -> ScaledTensor:
     """The linear-attention layer of a prompt pass: ``tokens`` decode steps (:func:`gdn_decode_step`) per sequence in one
     call, on rows that are sequence by sequence.  Token ``t`` of every sequence is one decode step at the decode step's
     own shapes -- one row per sequence, the slots ``slot_ids`` -- on the pool itself, so the state and the history of
     every sequence move on in its slot, token by token, and stand behind the call where ``tokens`` decode steps over the
-    same rows leave them.  Returns the 8-bit output ``[rows, V * D]`` in the pass's row order."""
-    xs, zs, hs = (rows.unflatten(0, (-1, tokens)) for rows in (x, z, hidden))
-    codes = [gdn_decode_step(xs[:, t], zs[:, t], hs[:, t], slot_ids, p, slots, eps, acc).codes for t in range(tokens)]
+    same rows leave them.  Returns the 8-bit output ``[rows, V * D]`` in the pass's row order.  ``rows``, a list, is
+    handed the rows in front of the gated norm of every token in turn (``gdn_decode_step(rows=)``)."""
+    xs, zs, hs = (each.unflatten(0, (-1, tokens)) for each in (x, z, hidden))
+    codes = [gdn_decode_step(xs[:, t], zs[:, t], hs[:, t], slot_ids, p, slots, eps, acc, rows).codes for t in range(tokens)]
     return ScaledTensor(torch.stack(codes, dim=1).flatten(0, 1), p.out_scale_value)
 
 
@@ -997,6 +1053,102 @@ class GdnPrompt(_Reference):
 
     def __call__(self, x, z, hidden, slot_ids, params, slots, tokens):
         return gdn_prompt(x, z, hidden, slot_ids, params, slots, tokens, self.eps, self.acc)
+
+
+class GdnPromptRecurrence(_Reference):
+    """The linear-attention layer of a prompt pass as the reference chain itself, which also keeps what a kernel of the
+    recurrence alone returns: the twin of an adapter that runs the recurrence of a whole pass in one call of such a
+    kernel between the chain's own conv, beta / alpha projection and gated norm (``cudnn.linear_attention.gated_delta_net``).
+    That kernel accumulates the state of every token in its own precision and order where the chain rounds it to fp32
+    token by token, so no bracket of two values holds its distance; the band its own tests hold it to is an rms ratio
+    against the recurrence in the run's accumulation precision.  This block is not a row of any table.  It returns the
+    bytes of the reference chain (``gdn_prompt``) and keeps of the last call ``rows``: the rows ``S q`` of every token
+    in front of the gated norm, ``[rows, V, D]`` bf16 in the pass's row order -- what the band of such a kernel is
+    judged with (``tie_out``: ``gdn_prompt_op``) --, ``slot_ids``, the slots of the pool the call addressed, and the
+    gate rows and the parameters the chain behind the recurrence read (``codes_of``)."""
+
+    entry = "torch_ref.gdn_prompt with its rows in front of the gated norm"
+    kernels = PYTORCH_CHAIN_WITH_MULTIPLY
+    per_row = (0, 1, 2)
+    state_args = (5,)
+    rows = None
+    slot_ids = None
+    gate = None  # of the last call: the gate rows ``z`` and the layer's parameters, as the chain behind the recurrence read them
+    params = None
+
+    def __call__(self, x, z, hidden, slot_ids, params, slots, tokens):
+        kept: list = []
+        out = gdn_prompt(x, z, hidden, slot_ids, params, slots, tokens, self.eps, self.acc, kept)
+        self.rows, self.slot_ids = torch.stack(kept, dim=1).flatten(0, 1), slot_ids
+        self.gate, self.params = z, params
+        return out
+
+    def compared(self, out):
+        return (self.rows, out.codes)
+
+    def codes_of(self, rows) -> torch.Tensor:
+        """The 8-bit codes the chain behind the recurrence makes of ``rows`` -- ``[rows, V, D]``, the rows another
+        recurrence returned for the tokens of the last call -- with that call's gate rows and parameters: the chain's
+        own gated norm and quantisation (:func:`gdn_norm_quantize`), which is row-wise.  What a block that runs that
+        chain behind a kernel of the recurrence must return, byte for byte."""
+        return gdn_norm_quantize(rows, self.gate, self.params, self.eps, self.acc).codes
+
+
+class GdnPromptEntries(GdnPromptRecurrence):
+    """The twin of an adapter that runs three parts of the linear-attention layer of a prompt pass on entries of cuDNN
+    Frontend, one call each for the whole pass: the causal conv (``cudnn.ops.causal_conv1d``), the recurrence
+    (``cudnn.linear_attention.gated_delta_net``) and the gated norm + quantise (``cudnn.GatedNormQuantPrefill``).  It
+    returns the bytes of the reference chain and leaves the chain's state and history, as the twin above, and keeps
+    of the last call what each part is judged with (``tie_out``: ``gdn_prompt_entries``), every part from the operands
+    its entry was handed:
+
+    * ``conv_rows`` -- the conv of the pass at the conv entry's rounding points (:func:`gdn_conv_rows`), and
+      ``chain_conv``, the chain's own conv rows (a printed share);
+    * ``forced_rows`` / ``forced_state`` -- the chain's recurrence, token by token from the state the call started
+      from, on the conv rows the BLOCK made in the same call (``block.conv``): the rows in front of the gated norm and
+      the state of the call's sequences.  The band of the recurrence is that operation's own, on its own operands;
+    * ``normed_of(rows)`` -- the chain's gated norm of handed rows before the quantisation, bf16.
+
+    ``block`` is the adapter this twin was made for; without one the conv rows fed are this twin's own."""
+
+    entry = "torch_ref.gdn_prompt with every part at its entry's rounding points"
+    conv_rows = None
+    chain_conv = None
+    forced_rows = None
+    forced_state = None
+
+    def __init__(self, row, model, facts, options, block=None):
+        super().__init__(row, model, facts, options)
+        self.block = block
+
+    def __call__(self, x, z, hidden, slot_ids, params, slots, tokens):
+        idx = slot_ids.long()
+        history = slots.conv[idx]  # advanced indexing: a copy, taken before the chain moves the history on
+        self.conv_rows = gdn_conv_rows(x, history, params, tokens, self.acc)
+        self.chain_conv = gdn_conv_rows(x, history, params, tokens, self.acc, tap_rounding=True)
+        fed = getattr(self.block, "conv", None)
+        self.forced_rows, self.forced_state = self._recurrence(self.conv_rows if fed is None else fed, hidden, idx, params, slots, tokens)
+        return super().__call__(x, z, hidden, slot_ids, params, slots, tokens)
+
+    def _recurrence(self, c, hidden, idx, p, slots, tokens: int):
+        """The chain's recurrence on the conv rows ``c`` ``[rows, channels]``, token by token at the decode step's shapes
+        from the state the slots ``idx`` hold, on a pool of its own -> ``(rows [rows, V, D] bf16, state [sequences, V, D,
+        D])``.  The pool of the call is read and left as it is."""
+        sequences = int(idx.shape[0])
+        work = RecurrentSlots(torch.cat((torch.zeros_like(slots.state[:1]), slots.state[idx])), torch.zeros_like(slots.conv_storage[:1]))
+        ids = torch.arange(1, sequences + 1, dtype=torch.int32, device=c.device)
+        cs, hs = c.unflatten(0, (sequences, tokens)), hidden.unflatten(0, (sequences, tokens))
+        rows = [gdn_recurrence(cs[:, t].to(self.acc), gdn_gates(hs[:, t], p, self.acc), ids, p, work, self.acc) for t in range(tokens)]
+        return torch.stack(rows, dim=1).flatten(0, 1), work.state[1:]
+
+    def normed_of(self, rows) -> torch.Tensor:
+        """The chain's gated norm of ``rows`` ``[rows, V, D]`` with the last call's gate rows and parameters, rounded to
+        bf16 and not yet quantised: ``[rows, V * D]`` (the first half of :func:`gdn_norm_quantize`)."""
+        p = self.params
+        o = rows.to(self.acc)
+        inv = torch.rsqrt(o.square().mean(-1, keepdim=True) + self.eps)
+        gate = self.gate.to(self.acc).reshape(o.shape)
+        return (((o * inv) * p.norm_weight.to(self.acc)) * (gate / (1 + torch.exp(-gate)))).to(BF16).flatten(1)
 
 
 class AttentionPrompt(_Reference):
