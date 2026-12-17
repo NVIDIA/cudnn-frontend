@@ -301,15 +301,101 @@ def test_composite_refuses_bad_sink_binding_before_writing(bad):
 
 
 @pytest.mark.L0
+def test_dsink_on_a_packed_thd_dk_token_is_refused():
+    """THD packs dK's tokens at its ragged offsets, so a padded batch stride is no gap when S_kv = 1: a dSink on dK's second
+    packed token overlaps it. Checked against the addresses dK's kernel writes, not its declared batch stride."""
+    from cudnn.sdpa.bwd.engines import ENGINE_SPECS
+
+    b, sq, d = 2, 64, 128
+    g = cudnn.pygraph(io_data_type=IO, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    vp, p = {}, {}
+
+    def ragged(t, per_token, s):
+        ro = torch.arange(b + 1, dtype=torch.int64, device="cuda").view(-1, 1, 1, 1) * (s * per_token)
+        offsets = g.tensor_like(ro)
+        vp[offsets] = ro
+        t.set_ragged_offset(offsets)
+
+    def port(name, h, s, pitch=None):
+        p[name] = g.tensor(dim=[b, h, s, d], stride=[pitch or s * h * d, d, h * d, 1], data_type=IO)
+        ragged(p[name], h * d, s)
+
+    for name, h, s in (("q", H_Q, sq), ("k", H_KV, 1), ("v", H_KV, 1), ("o", H_Q, sq), ("do", H_Q, sq)):
+        port(name, h, s)
+    p["stats"] = g.tensor(dim=[b, H_Q, sq, 1], stride=[sq * H_Q, 1, H_Q, 1], data_type=cudnn.data_type.FLOAT)
+    ragged(p["stats"], H_Q, sq)
+    p["sink"] = g.tensor(dim=[1, H_Q, 1, 1], stride=[H_Q, 1, 1, 1], data_type=cudnn.data_type.FLOAT)
+    p["dsink"] = g.tensor(dim=[1, H_Q, 1, 1], stride=[H_Q, 1, 1, 1], data_type=cudnn.data_type.FLOAT)
+    kw = dict(sink_token=p["sink"], dSink_token=p["dsink"], use_deterministic_algorithm=True, use_padding_mask=True)
+    for name, s in (("seq_len_q", sq), ("seq_len_kv", 1)):
+        lens = torch.full((b, 1, 1, 1), s, dtype=torch.int32, device="cuda")
+        kw[name] = g.tensor_like(lens)
+        vp[kw[name]] = lens
+    kw.update(max_total_seq_len_q=b * sq, max_total_seq_len_kv=b)
+    grads = g.sdpa_backward(q=p["q"], k=p["k"], v=p["v"], o=p["o"], dO=p["do"], stats=p["stats"], attn_scale=d**-0.5, **kw)
+    for name, t, h, s in zip(("dq", "dk", "dv"), grads, (H_Q, H_KV, H_KV), (sq, 1, 1)):
+        # dK / dV declare a padded batch stride, which packed THD does not use.
+        t.set_output(True).set_data_type(IO).set_dim([b, h, s, d]).set_stride([s * h * d if name == "dq" else 2 * h * d, d, h * d, 1])
+        ragged(t, h * d, s)
+        p[name] = t
+    p["dsink"].set_output(True)
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    pass_rows = {spec.name for spec in ENGINE_SPECS if spec.capabilities.dsink_pass}
+    plans = []
+    for i in range(len(g.plans)):
+        if not is_python_engine(g.plans[i].engine_id) or g.get_plan_name_at_index(i).split("[")[0] not in pass_rows:
+            continue
+        try:
+            g.select_plan(i)
+            g.check_support()
+            g.build_plans()
+        except cudnn.cudnnGraphNotSupportedError:
+            continue
+        plans.append(i)
+    if not plans and _gap("thd", d):
+        pytest.skip(_gap("thd", d))
+    assert plans, f"SM{_SM}: no shared-pass FROST plan serves packed THD with S_kv = 1"
+    for i in plans:
+        g.select_plan(i)
+        g.build_plans()
+        ws = torch.zeros(max(g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+        t = {
+            n: torch.zeros(b * s, h, d, dtype=torch.bfloat16, device="cuda")
+            for n, h, s in (("q", H_Q, sq), ("k", H_KV, 1), ("v", H_KV, 1), ("o", H_Q, sq), ("do", H_Q, sq))
+        }
+        canary = {n: torch.full((b * s, h, d), 7.0, dtype=torch.bfloat16, device="cuda") for n, h, s in (("dq", H_Q, sq), ("dk", H_KV, 1), ("dv", H_KV, 1))}
+        dsink = canary["dk"][1].view(-1).view(torch.float32)[:H_Q].view(1, H_Q, 1, 1)
+        pack = dict(vp)
+        pack.update({p[n]: x for n, x in t.items()})
+        pack.update({p["stats"]: torch.zeros(b * sq, H_Q, device="cuda"), p["sink"]: torch.zeros(1, H_Q, 1, 1, device="cuda"), p["dsink"]: dsink})
+        pack.update({p[n]: x for n, x in canary.items()})
+        with pytest.raises(ValueError, match="dsink overlaps dk"):
+            g.execute(pack, ws)
+        torch.cuda.synchronize()
+        for n, x in canary.items():
+            assert bool((x == 7.0).all()), f"{g.get_plan_name_at_index(i)}: {n} written before the refusal"
+
+
+@pytest.mark.L0
 def test_dsink_in_the_padding_of_dq_is_served():
-    """dSink's heads in the row padding of a padded dQ share dQ's span but no address (Rule S5): the plan serves it, with
-    the dQ and dSink bytes of separate buffers."""
+    """dSink's heads in the row padding of a padded dQ share dQ's span but no address (Rule S5): every shared-pass row that
+    takes this layout serves it, with the dQ and dSink bytes of separate buffers."""
+    from cudnn.sdpa.bwd.engines import ENGINE_SPECS
+
     if _SM // 10 == 8:
         pytest.skip("SM80 / SM89 rows require a contiguous dSink")
-    case = _Case("dense", 128, torch.bfloat16)
+    if _SM // 10 == 12:
+        pytest.skip("SM12x rows compute dSink in their own chain, which takes a contiguous dSink (GitHub #3725)")
+    # SM107's D128 pair takes compact BSHD gradients only; its D256 rows take a padded dQ.
+    case = _Case("dense", 256 if _SM == 107 else 128, torch.bfloat16)
     pitch = case.d + 8
     stride = pitch * case.dtype.itemsize // 4  # one FP32 per padded dQ row: head h lands in row h's padding
     g, p, vp, plans = _frost_plans(case, dq_pitch=pitch, dsink_head_stride=stride)
+    pass_rows = {spec.name for spec in ENGINE_SPECS if spec.capabilities.dsink_pass}
+    plans = [i for i in plans if g.get_plan_name_at_index(i).split("[")[0] in pass_rows]
+    assert plans, f"SM{_SM} D{case.d}: no shared-pass FROST plan serves a padded dQ with a strided dSink"
     for i in plans:
         g.select_plan(i)
         g.build_plans()
