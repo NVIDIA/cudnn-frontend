@@ -14,6 +14,8 @@ and its doubled form, the linear gate domain).  The safe gate, the beta sigmoid 
 of the kernel (the q / k normalisation is a kernel of its own): the byte tests run twelve sets of them, and the two forms
 of the call the order's speed was measured on, at 1,024 and 8,192 tokens."""
 
+import inspect
+
 import pytest
 import torch
 
@@ -135,6 +137,7 @@ def test_kernel_refuses_the_order_without_a_state_stage_per_chunk():
     carried_past.output_first = True
     with pytest.raises(ValueError, match="output_first.*use_initial_state=False"):
         gdn_prefill_f16.require_state_stage_per_chunk(carried_past)
+    assert "require_state_stage_per_chunk(cfg)" in inspect.getsource(gdn_prefill_f16.compute1_warp_group)
 
 
 PLANS = [
