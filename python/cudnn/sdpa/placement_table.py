@@ -2459,7 +2459,7 @@ TABLE: Dict[Tuple, Entry] = {
     # the same plan classes refit on sm120_dense_q_plan_20261215's train cells and both its holdouts plus 19 f16 twins (f16 runs the bf16
     # plans), with D128 keyed from 256 query rows. Pre-registered seeded holdout (seed 1217, 112 cells whose verdict changes, up to 8 per
     # dtype and class), scored once on 9.24 and 9.30. These classes passed both, bf16 and f16 (changed cells geomean 0.69-0.99, worst
-    # 1.080). D128 MHA plans failed (bf16 m128 geomean 1.012 on 9.30, m64 worst 1.21) and keep the hand rule, as does D128 `gqa_m64`.
+    # 1.080); bf16 D64 `gqa_m128` / `gqa_m128p` keep sm120_dense_q_plan_20261215's verdict. D128 MHA plans failed (bf16 m128 geomean 1.012 on 9.30, m64 worst 1.21) and keep the hand rule, as does D128 `gqa_m64`.
     ("sdpa_fwd_prefill_sm120", (12, 0), "bf16", (128, 128), "prefill", "paged", "causal_br", False, "gqa_m128", False): Entry(
         "le", 10.5, "sm120_dense_q_plan_v2_20261217", "q"
     ),
