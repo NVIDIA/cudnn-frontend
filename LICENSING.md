@@ -24,8 +24,9 @@ retain the upstream Apache-2.0 license and attribution. Entry 12 in
 
 The MXFP8, MXFP4 and NVFP4 quantizers in `python/cudnn/quantize/batch_invariant/` adapt FlashInfer's
 batch-invariant quantizers, the reduction engine and the floating-point interface they share. The Lean model of the
-quantizers in `test/python/quantize/batch_invariant/lean/` and its case generator adapt FlashInfer's as well, and so does
-the axiom checker (`Axioms.lean`) of the RMSNorm model in `test/python/norm/batch_invariant/lean/`. They retain the
+quantizers in `test/python/quantize/batch_invariant/lean/` and its case generator adapt FlashInfer's as well, and so do
+the axiom checkers (`Axioms.lean`) of the GEMM and RMSNorm models in `test/python/gemm/batch_invariant/lean/` and
+`test/python/norm/batch_invariant/lean/`. They retain the
 upstream Apache-2.0 license and attribution; entry 12 identifies the sources.
 
 The fused NVFP4 quantize-dequantize kernels in `python/cudnn/quantize/nvfp4_qdq/cutedsl/kernels.py` adapt vectorized load,

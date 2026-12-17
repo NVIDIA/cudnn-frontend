@@ -405,6 +405,7 @@ _OPTIONAL_DEPENDENCY_INSTALL_HINTS = {
     "gated_attention_block": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
     "GdnDecodeFused": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
     "GdnVerifyFused": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
+    "GdpBlockFused": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
     "SharedExpertDecode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
     "AttentionGateQuantDecode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
     "AttentionGateRowQuantDecode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
@@ -431,6 +432,8 @@ _LAZY_OPTIONAL_IMPORTS = {
     # the explicit import of `cudnn.linear_attention.frost.flashinfer_gdn_backend`, never reached from here
     "GdnDecodeFused": (".linear_attention.frost.gdn_decode_fused", "GdnDecodeFused"),
     "GdnVerifyFused": (".linear_attention.frost.gdn_verify_fused", "GdnVerifyFused"),
+    # the fused GDP block (convolution, gates, the call-invariant recurrence, norm): one direct-call entry for prefill and decode
+    "GdpBlockFused": (".linear_attention.frost.gdp_block_fused", "GdpBlockFused"),
     # the shared-expert decode kernel pair (bf16 shared expert next to a routed MoE, SM100-class parts): a direct-call entry like the GDN
     # steps (also `cudnn.moe.frost.SharedExpertDecode`)
     "SharedExpertDecode": (".moe.frost.shared_expert_decode", "SharedExpertDecode"),

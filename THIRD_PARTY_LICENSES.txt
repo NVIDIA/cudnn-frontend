@@ -291,7 +291,7 @@ FlashMLA head64 and small-top-k head128 Prefill kernels, pinned to commit
 b7643bd54521f563b839b98289b5cd048c062ba2:
 
 - python/cudnn/deepseek_sparse_attention/sparse_attention_forward/dsa_fwd_sm100_head64.py
-- python/cudnn/deepseek_sparse_attention/sparse_attention_forward/dsa_fwd_sm100_head128_small_topk.py
+- python/cudnn/deepseek_sparse_attention/sparse_attention_forward/dsa_fwd_sm100_head128.py
 
 The SM90 sparse-prefill CuTe DSL kernel is adapted primarily from FlashMLA's
 Hopper sparse-prefill implementation, pinned to commit

@@ -167,7 +167,8 @@ def _arguments(argv):
         default=PROMPT_ROUTES[0],
         choices=PROMPT_ROUTES,
         help="how a prompt reaches its first new token.  decode-step (default): one decode step per prompt token.  prompt-pass: prompt passes over "
-        "chunks of every sequence, each block of a pass a reference chain in every stack: the route states no speed, its tokens can differ from the "
+        "chunks of every sequence, each block of a pass a reference chain but the recurrence of a linear-attention layer, which cuDNN Frontend's "
+        "operation serves on compute capability 10.0 in the provider stacks: the route states no speed, its tokens can differ from the "
         "default route's on a provider stack, and the run holds its passes against decode steps of the reference stack in its last line "
         '(--pass-check-tokens); see "The prompt pass" in samples/models/qwen_dense/README.md; not with draft tokens',
     )

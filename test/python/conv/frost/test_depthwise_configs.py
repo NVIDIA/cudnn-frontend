@@ -3,7 +3,8 @@
 
 import pytest
 import cudnn
-from depthwise_test_utils import assignments, facts_for
+from conv_family_test_utils import assert_config_roundtrip
+from depthwise_test_utils import FAMILY, assignments, facts_for
 
 pytestmark = pytest.mark.L0
 
@@ -12,9 +13,7 @@ pytestmark = pytest.mark.L0
 def test_explicit_config_roundtrip(knobs):
     from cudnn.conv.frost.depthwise_configs import SELECTOR
 
-    config = SELECTOR.schema.from_knobs(knobs)
-    assert SELECTOR.schema.to_knobs(config) == knobs
-    assert SELECTOR.schema.from_knobs({int(k): v for k, v in knobs.items()}) == config
+    config = assert_config_roundtrip(FAMILY.schema, knobs)
     SELECTOR.validate(facts_for(), config)
 
 

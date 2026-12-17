@@ -89,6 +89,11 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
                 descale_q->get_reordering_type() == TensorReordering_t::F8_128x4);
     }
 
+    bool
+    is_fp8_dropout_sdpa() const override final {
+        return !is_mxfp8_scaling() && attributes.dropout_probability.has_value();
+    }
+
     error_t
     pre_validate_node() const override final {
         CUDNN_FE_LOG_LABEL_ENDL("INFO: Validating SDPAFP8BackwardNode " << attributes.name);
@@ -305,7 +310,7 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
             error_code_t::GRAPH_NOT_SUPPORTED,
             "Bottom right causal mask does not support s_q > s_kv. Please virtually slice the Q tensor and pass it as s_q == s_kv");
 
-        RETURN_CUDNN_FRONTEND_ERROR_IF(attributes.has_causal_mask_bottom_right() && (is_bias || is_dropout),
+        RETURN_CUDNN_FRONTEND_ERROR_IF(attributes.has_causal_mask_bottom_right() && (is_bias || is_dropout || is_dropout_custom),
             error_code_t::GRAPH_NOT_SUPPORTED,
             "Bottom right causal mask is only supported with is_bias=False, is_dropout=False.");
 
@@ -358,6 +363,20 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
 
             is_deterministic_algorithm_supported_on_blackwell = true;
         }
+
+        // No backend returns correct dQ and dK for a generated keep mask. A probability of 0 is exact.
+        RETURN_CUDNN_FRONTEND_ERROR_IF(
+            is_dropout && attributes.dropout_probability.value() != 0.0f,
+            error_code_t::GRAPH_NOT_SUPPORTED,
+            "sdpa fp8 backward with a dropout probability is not supported: dQ and dK would be wrong. Pass a custom "
+            "dropout mask (SM100/SM103/SM107), or use FP16/BF16 SDPA backward for dropout.");
+        // The SM90 FP8 backward kernels mishandle dropout, so a custom mask is admitted only where the backend
+        // computes it correctly. MXFP8 shares this graph but is not yet checked against a masked reference.
+        RETURN_CUDNN_FRONTEND_ERROR_IF(
+            is_dropout_custom && (is_mxfp8_scaling() || (sm_version != 100 && sm_version != 103 && sm_version != 107)),
+            error_code_t::GRAPH_NOT_SUPPORTED,
+            "sdpa fp8 backward with a custom dropout mask is supported only for per-tensor FP8 on SM100, SM103 and "
+            "SM107. Use FP16/BF16 SDPA backward for dropout.");
 
         // if output data type is half or bfloat16 for any of dq, dk, dv, and version is below 9.13 or is not blackwell, return NOT_SUPPORTED
         RETURN_CUDNN_FRONTEND_ERROR_IF(
@@ -714,6 +733,10 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
         // if dropout_mask is used, then the user passes scale and scale_inverse
         bool is_dropout_prob = (attributes.dropout_probability.has_value());
         bool is_dropout_mask = (attributes.inputs[input_names::Dropout_mask] != nullptr);
+        // dS = P * (dropout_scale * mask * dP - D). With a generated mask the backend scales the row sum D by the
+        // RNG keep probability itself, so that form keeps Dropout_scale_inv on D and Dropout_scale after the SUB.
+        // With a custom mask there is no RNG node and D must stay unscaled: the scale goes on dP instead.
+        bool const scale_on_dP = is_dropout_mask && !is_dropout_prob;
         if (is_dropout_prob) {
             float dropout_scale_value     = 1.0f / (1.0f - attributes.dropout_probability.value());
             float dropout_scale_inv_value = (1.0f - attributes.dropout_probability.value());
@@ -797,7 +820,7 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
         // can correctly distinguish between the dSink chain (MUL→REDUCE) and the softmax path (MUL→SUB).
         // Without this, the fallback at lines 3786-3796 incorrectly identifies dSink MUL as the softmax path.
         bool const has_sink_token = (sink_token_it != attributes.inputs.end() && sink_token_it->second != nullptr);
-        if (attributes.inputs[input_names::Dropout_scale_inv]) {
+        if (attributes.inputs[input_names::Dropout_scale_inv] && !scale_on_dP) {
             last_output = pointwise(last_output,
                                     attributes.inputs[input_names::Dropout_scale_inv],
                                     Pointwise_attributes().set_name("scale_dropout_inv").set_mode(PointwiseMode_t::MUL));
@@ -1036,6 +1059,17 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
             last_output = pointwise(last_output, attributes.inputs.at(input_names::Descale_V), mul_attributes);
         }
 
+        if (is_dropout_prob || is_dropout_mask) {
+            last_output = pointwise(last_output,
+                                    rng_output,
+                                    Pointwise_attributes().set_name("mul_dP_dropout_mask").set_mode(PointwiseMode_t::MUL));
+        }
+        if (scale_on_dP) {
+            last_output = pointwise(last_output,
+                                    attributes.inputs[input_names::Dropout_scale],
+                                    Pointwise_attributes().set_name("mul_dP_dropout_scale").set_mode(PointwiseMode_t::MUL));
+        }
+
         // dP = last_output - softmax_sum
         auto dP = pointwise(last_output,
                             softmax_sum,
@@ -1046,7 +1080,7 @@ class SDPAFP8BackwardNode : public NodeCRTP<SDPAFP8BackwardNode> {
         dP = pointwise(dP, exp_S, mul_attributes);
 
         // (optional) dP = dP * dropout_scale
-        if (attributes.inputs[input_names::Dropout_scale]) {
+        if (attributes.inputs[input_names::Dropout_scale] && !scale_on_dP) {
             dP =
                 pointwise(dP,
                           attributes.inputs[input_names::Dropout_scale],

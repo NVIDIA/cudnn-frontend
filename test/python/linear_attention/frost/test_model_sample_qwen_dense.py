@@ -425,8 +425,9 @@ def _run(sample, capsys, arguments, stack="fe-cublas", by_provider=FE_CUBLAS, un
     assert "distribution" in versions and "source hash" in versions, "the environment check ran and its line was printed"
     assert by_provider in out
     first = "recorded step" if "[00] step recorded: " in out else "replay"  # of a replayed run: the replayed steps launched again from Python
-    for check in (first, "blocks", "tokens"):
-        assert out.count(f"  {check} ") == 2 and f"  {check} " in out, f"the {check} check ran at both sequence counts"
+    for check in (first, "blocks", "tokens"):  # by its label: a pass with a kernel row has lines of its own (``the prompt's passes``, ``blocks of a pass``)
+        ran = [line for line in out.splitlines() if line.startswith(f"  {check:<18}") and not line.startswith(f"  {check:<18}the prompt's passes: ")]
+        assert len(ran) == 2, f"the {check} check ran at both sequence counts"
     in_projection_gate = stack != "fe-cublas" and _in_projection_class()  # the row of the FP8 projection entry gates its block on the classes it names
     if in_projection_gate:
         assert "projection.fp8.in equal (gated)" in out, "one sequence alone gives the in-projection the bytes it has among 4: a gate on this class"
@@ -3635,6 +3636,19 @@ def test_decode_steps_behind_a_prompt_pass_on_the_native_stack_pass_the_checks_o
 ROUTED = ["--prompt-route", "prompt-pass"]  # what makes a run feed its prompt in prompt passes; the default feeds decode steps
 SEEDED_PROMPT = 26  # the tokens of the seeded prompt: one pass at every sequence count the route serves
 PASS_LINES = ("parts", "position", "recurrent state", "history", "attention cache", "last rows", "first new token")
+PASS_KERNEL_BLOCK = "linear_attention.prompt"  # the block the kernel row of a pass serves: the recurrence of a linear-attention layer
+PASS_KERNEL_ENTRY = "cudnn.linear_attention.gated_delta_net"  # ... and the entry the run's table of a pass names in the row of that block
+
+
+def _pass_has_the_kernel_row(lines):
+    """Whether a run's table of a pass names the kernel row: the row of the block ``linear_attention.prompt`` whose entry is
+    the operation.  The GPU class and the stack decide it; a test reads it from the run's own lines.  The table prints
+    the entry of a row, never its provider key, so the entry is what is looked for, at the head of a column."""
+    for line in lines:
+        columns = re.split(r"\s{2,}", line.strip())
+        if columns[0] == PASS_KERNEL_BLOCK and any(column.startswith(PASS_KERNEL_ENTRY) for column in columns[1:]):
+            return True
+    return False
 
 
 def _routed_run(arguments, stack, key=None):
@@ -3670,9 +3684,11 @@ def _pass_limits():
 
 def _routed_asserts(lines, counts, stack, layers=2):
     """What every sequence count of a seeded run on route ``prompt-pass`` prints: the route and the parts in front of the
-    prompt, the table of a pass with every block of it on a reference chain, the route on the first-token line of the
-    report, the checks behind the prompt with what they do not hold, and the pass check -- the whole prompt against
-    decode steps of the reference stack, every line gated and held.  Returns the lines of the pass check per count."""
+    prompt, the table of a pass with every block of it on a reference chain -- but the recurrence of a linear-attention
+    layer where the table names its kernel row --, the route on the first-token line of the report, the checks behind
+    the prompt with what they do not hold, and the pass check -- the whole prompt against decode steps of the
+    reference stack, every line gated and held; with the kernel row the pass is a held pass, and ``blocks of a pass``
+    and ``hand-over`` follow the seven lines.  Returns the lines of the pass check per count."""
     tokens, held = SEEDED_PROMPT, []
     rows, page = _pass_limits()
     decoding = [line for line in lines if line.startswith("[00] decoding: ")]
@@ -3684,8 +3700,13 @@ def _routed_asserts(lines, counts, stack, layers=2):
     assert len(first) == len(counts) and all(
         f"prefill route: prompt pass, {tokens} tokens as {tokens} tokens; not a time to first token of record" in line for line in first
     ), first
-    chains = sum(line.strip() == "by provider: fallbacks 8 (PyTorch chains 8) | PyTorch 2" for line in lines)
-    assert chains >= len(counts), "under the table of a pass, at every count: each of its blocks is a reference chain or a plain PyTorch call"
+    with_row = _pass_has_the_kernel_row(lines)  # read from the run's own table of a pass: the GPU class and the stack decide
+    assert not (with_row and stack == "reference"), "the reference stack has no kernel row"
+    by_provider = "cuDNN FE + PyTorch 1 | fallbacks 7 (PyTorch chains 7) | PyTorch 2" if with_row else "fallbacks 8 (PyTorch chains 8) | PyTorch 2"
+    chains = sum(line.strip() == f"by provider: {by_provider}" for line in lines)
+    assert chains >= len(counts), "under the table of a pass, at every count: each block a reference chain or a plain PyTorch call, but the kernel row"
+    again = [line for line in lines if line.startswith("  blocks            the prompt's passes: ")]  # the row in the passes the run's checks feed again
+    assert len(again) == (len(counts) if with_row else 0) and all(line.endswith("    PASS") for line in again), again
     said = [line for line in lines if line.startswith("[00] pass check: ")]
     assert said == [
         f"[00] pass check: the prompt's passes against decode steps of the reference stack, a decode step per held prompt token (the whole prompt of {tokens} tokens)"
@@ -3702,6 +3723,12 @@ def _routed_asserts(lines, counts, stack, layers=2):
         compared = {line[2:20].strip(): line for line in lines[start + 1 : start + 8]}
         assert tuple(compared) == PASS_LINES and all(line.endswith("    PASS") for line in compared.values()), lines[start : start + 8]
         assert all("byte-identical    PASS" in compared[name] for name in PASS_LINES[2:]), "every byte line is gated: none is reported"
+        end = next((index for index in range(start + 8, len(lines)) if not lines[index].startswith("  ")), len(lines))
+        of_row = [line for line in lines[start + 8 : end] if line.startswith(("  blocks of a pass  ", "  hand-over  "))]
+        if with_row:  # the kernel row: judged in the band of its block in the held pass, and the pass as the run makes it handed over
+            assert [line[2:20].strip() for line in of_row] == ["blocks of a pass", "hand-over"] and all(line.endswith("    PASS") for line in of_row), of_row
+        else:
+            assert of_row == [], "a pass of reference chains alone has no kernel row to judge"
         held.append(compared)
     if stack != "reference":  # the checks of the run's steps: behind the prompt, fed again by the route -- and they say what they do not hold
         checks = [line for line in lines if line.startswith("checks (")]
@@ -3711,14 +3738,54 @@ def _routed_asserts(lines, counts, stack, layers=2):
 
 
 @pytest.mark.L0
+def test_the_kernel_row_of_a_pass_is_read_from_the_table_a_plan_prints():
+    """The cells of the route read from a run's own table of a pass whether the recurrence of a pass is on its kernel row, and
+    ask the run's lines for what follows from it.  Without a GPU, on the tables a plan of a pass prints for stated
+    devices: the row is found on compute capability 10.0 on a provider stack, with the count of providers the cells
+    expect under it; it is not found on another class or on the reference stack, where the chain serves.  The table
+    prints the entry of a row and never its provider key: a reader that looks for the key finds the row nowhere, and
+    the cells then ask a run with the row for the lines of a pass of reference chains.  A line that only quotes the
+    entry, and the row of another block, are no row of the recurrence."""
+    paths = list(sys.path)
+    sys.path.insert(0, str(MODELS))
+    try:
+        from model_samples import blocks
+        from model_samples.qwen_dense import QwenDense, configs
+
+        view = QwenDense.reduced().pass_model()
+
+        def table(cc, stack):
+            facts = blocks.DeviceFacts(cc, "stated device", 152, 2**36, 2**36)
+            return blocks.plan(configs.PROMPT_PROVIDERS, view.regimes, facts, 1, SEEDED_PROMPT, stack, model=view).table().splitlines()
+
+        with_row = table((10, 0), "native")
+        chains = [table((10, 3), "native"), table((12, 0), "native"), table((10, 0), "reference")]
+    finally:
+        sys.path[:] = paths
+        for name in [n for n in sys.modules if n == "model_samples" or n.startswith("model_samples.")]:
+            del sys.modules[name]
+    assert _pass_has_the_kernel_row(with_row), with_row
+    assert "  by provider: cuDNN FE + PyTorch 1 | fallbacks 7 (PyTorch chains 7) | PyTorch 2" in with_row, with_row
+    for lines in chains:
+        assert not _pass_has_the_kernel_row(lines) and any(line.startswith(f"  {PASS_KERNEL_BLOCK} ") for line in lines), lines
+    quoting = (
+        f"  hand-over         the results of {PASS_KERNEL_ENTRY} going on    PASS",
+        f"  attention.prompt  1  PyTorch  {PASS_KERNEL_ENTRY}  any  none",
+        f"  {PASS_KERNEL_BLOCK}  1  PyTorch  torch_ref.gdn_prompt  any  fallback: {PASS_KERNEL_ENTRY} serves another class",
+    )
+    assert not any(_pass_has_the_kernel_row([line]) for line in quoting), quoting
+
+
+@pytest.mark.L0
 def test_a_run_on_route_prompt_pass_holds_its_passes_against_decode_steps_in_its_own_verdict(capsys):
     """``--prompt-route prompt-pass`` on the sample's stack, in a fresh interpreter, at 1 and at 4 sequences: the seeded prompt
-    goes through one prompt pass on reference chains and the decode steps behind it are the stack's own -- recorded and
+    goes through one prompt pass -- on reference chains, but for the kernel row of its recurrence where this GPU has
+    it -- and the decode steps behind it are the stack's own -- recorded and
     replayed where the step is recorded.  The run passes its checks behind the prompt and its kernel check, and its
     last line also stands on the pass check: the whole prompt against decode steps of the reference stack on the same
     load, the parts, the position, the recurrent states, the history, the attention cache, the last rows and the
     first new token, every byte line gated, at both counts.  The table of a pass is printed for both counts and says
-    of every block that it is a reference chain."""
+    of every block what serves it."""
     _needs_the_library()
     all_kernels = _in_projection_class()  # compute capability 10.0, 10.3 and 10.7: the in-projection on its entry, and with it every row of the stack
     out = _run(None, capsys, ROUTED, "native", NATIVE_ALL_KERNELS if all_kernels else NATIVE, unobserved=True)
@@ -3790,8 +3857,12 @@ def test_a_pass_that_hands_over_no_recurrent_state_fails_the_verdict_of_a_run_on
     assert len(failed) == 1 and failed[0].startswith(
         "  recurrent state   the states of 1 linear-attention layer, the null slot included, differ at layer 0"
     ), failed
-    own = [line for line in lines if line.startswith(("  recorded step ", "  replay ", "  blocks ", "  tokens "))]
-    assert len(own) == 3 and all(line.endswith(("    PASS", "    REPORTED")) for line in own), "the checks of the run's steps hold: they feed the same passes"
+    own = [line for line in lines if line.startswith(("  recorded step  ", "  replay  ", "  blocks  ", "  tokens  "))]
+    again = [
+        line for line in own if line.startswith("  blocks            the prompt's passes: ")
+    ]  # a pass with a kernel row: its calls, in the passes fed again
+    assert len(own) - len(again) == 3 and len(again) <= 1, own
+    assert all(line.endswith(("    PASS", "    REPORTED")) for line in own), "the checks of the run's steps hold: they feed the same passes"
     assert sum(line.startswith("    the prompt's passes: fed again by the route ") for line in lines) == 1, "and they say what they do not hold"
 
 
@@ -3839,18 +3910,21 @@ def test_the_performance_mode_on_route_prompt_pass_names_the_route_on_its_first_
     assert all(line.endswith("    PASS") for line in lines[start + 1 : start + 8]), lines[start : start + 8]
     screen = lines[lines.index("cuDNN Frontend model sample: decode performance report") :]
     at = next(index for index, line in enumerate(screen) if line.startswith("time to first token   "))
-    said = " ".join(line.strip() for line in screen[at : at + 3])  # the line and what is wrapped under it
-    assert said.startswith("time to first token   reduced model: ") and said.endswith(
-        f" ms for a {tokens}-token prompt (route prompt-pass: 1 pass, {tokens} tokens; every block of a pass is a reference chain: no prefill kernel; "
-        "not a time to first token of record)"
-    ), said
-    assert "            the prompt's passes against decode steps of the reference stack: PASS" in screen
+    under = next(index for index in range(at + 1, len(screen) + 1) if index == len(screen) or not screen[index].startswith(" " * 22))
+    said = " ".join(line.strip() for line in screen[at:under])  # the line and what is wrapped under it
     data = json.loads(report.read_text())
     prompt = data["protocol"]["prompt"]
     assert (prompt["tokens"], prompt["route"], prompt["parts"]) == (tokens, "prompt-pass", f"{tokens} tokens")
-    blocks = prompt["pass_blocks"]
-    assert blocks["kernels"] == blocks["copies"] == [], "the blocks of a pass by what serves them: none on a kernel, none on a copy"
-    assert {"linear_attention.prompt", "attention.prompt"} <= set(blocks["chains"]), "the two blocks a pass adds are among its reference chains"
+    blocks = prompt["pass_blocks"]  # the blocks of a pass by what serves them, read from the plan of the pass: none on a copy, and on a kernel ...
+    assert blocks["copies"] == [] and blocks["kernels"] in ([], [PASS_KERNEL_BLOCK]), blocks  # ... the recurrence alone, where this GPU has its row
+    served = "every block of a pass is a reference chain: no prefill kernel"
+    if blocks["kernels"]:
+        served = f"of a pass a kernel serves {PASS_KERNEL_BLOCK}; a reference chain serves {', '.join(blocks['chains'])}"
+    assert said.startswith("time to first token   reduced model: ") and said.endswith(
+        f" ms for a {tokens}-token prompt (route prompt-pass: 1 pass, {tokens} tokens; {served}; not a time to first token of record)"
+    ), said
+    assert "            the prompt's passes against decode steps of the reference stack: PASS" in screen
+    assert "attention.prompt" in blocks["chains"] and (PASS_KERNEL_BLOCK in blocks["chains"]) != bool(blocks["kernels"]), "the two blocks a pass adds"
     assert (prompt["passes"], prompt["decode_steps"]) == (1, 0), "one pass fed the prompt: what a row of a chart reads"
     assert data["record"]["class"] == "orientation" and "blocks of a prompt pass on fallback rows" in data["record"]["reasons"]
     assert data["record"]["performance_claim_eligible"] is False and (data["checks"]["passes"]["verdict"], data["checks"]["passes"]["judged"]) == ("PASS", 7)
