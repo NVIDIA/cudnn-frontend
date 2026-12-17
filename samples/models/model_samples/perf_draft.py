@@ -32,11 +32,17 @@ timed requests.  It is the rate of ONE count of draft tokens under the mode's ow
 verification, the prompt of the run.  A run of the reduced seeded model prints no rate: its acceptance is scheduled,
 not measured.
 
-**What a run may call itself.**  Every step of the mode with draft tokens is launched from Python -- it records none: the drafter's passes and
-the verify step are not one recorded launch sequence, so the time between two host reads holds the interpreter's path
-between the launches.  The mode says so on its screen and in its file, and its record class is ``orientation`` with
-that reason until such a step is recorded and replayed; the other conditions are those of the plain mode
-(``perf.record_class``).  A report holds no speed-up, no baseline, no plain rate and no figure of another GPU class.
+**What a run may call itself.**  The mode states what it observed, by a count: the block calls the session launched
+from Python between the host read of a timed request's first new token and its last host read
+(``Session.python_calls``).  Where the session records its verify step and its drafter's passes, a step is two replays
+and that count is 0; the launch path is then ``captured``, and the record class is ``controlled`` where every other
+condition holds too -- the timed requests verify the drafter's own proposals, the one writer outside the recordings
+wrote in front of the first two steps of a request and nowhere else, and the conditions of the plain mode
+(``perf.record_class``).  Any block call of a step launched from Python -- the drafter's passes on a plan that cannot
+be recorded, every step of a session that records none -- leaves the time between two host reads with the
+interpreter's path between those launches: the mode says so on its screen and in its file, with the count, and its
+record class is ``orientation`` with that reason.  A report holds no speed-up, no baseline, no plain rate and no
+figure of another GPU class.
 With a checkpoint it says that the tokens of its run are not compared with a plain run's: the verify step and the
 decode step may launch other kernels for a block, so on a checkpoint the two runs' tokens may differ, and the rate
 is the rate of this run's tokens.
@@ -62,6 +68,19 @@ FROM_PYTHON = (
     "every step is launched from Python -- the drafter's passes and the verify step are not one recorded launch sequence -- so the time "
     "between two host reads holds the interpreter's path between the launches: no figure of this report is a controlled figure"
 )
+#: ... where the verify step is replayed and block calls of the steps are launched from Python all the same: the drafter's passes
+PARTLY = (
+    "{calls} block calls of the steps of the timed requests were launched from Python ({why}); the verify step is one replay.  The time "
+    "between two host reads holds the interpreter's path between those launches: no figure of this report is a controlled figure"
+)
+#: ... and where no block call of a step was: every step of the timed requests was two replays
+CAPTURED = (
+    "every step of the timed requests is two replays -- the drafter's passes and the verify step, one recorded launch sequence each -- and "
+    "no block call of a step was launched from Python: the time between two host reads holds two launches and one host read"
+)
+#: reasons of class ``orientation`` that are this mode's own: the timed requests verified scheduled tokens; the writer wrote late
+FORCED = "scheduled tokens verified in the place of the drafter's proposals"
+LATE = "the writer outside the recordings wrote behind the second step of a timed request ({count} writes)"
 NOT_COMPUTED = "the timed requests did not compute the checked request's tokens"
 NOT_THE_PLAN = "the kernels of the traced steps are not the plan's"
 SCHEDULED = "not printed for a reduced model: its acceptance is scheduled, not measured"
@@ -97,13 +116,24 @@ DEFINITIONS = {
 }
 
 
-def line(protocol: perf.Protocol, drafted: int, prompt_tokens: int) -> str:
-    """What a run of the mode will do, said before the load: a rule and counts, never a time."""
+#: what a step of the mode will be, by what the session decided before its load (``line``)
+STEPS = {
+    None: "every step is launched from Python",
+    False: "a step is the drafter's passes launched from Python and one replay of the verify step, where this installation records it",
+    True: "a step is two replays, of the drafter's passes and of the verify step, where this installation records them",
+}
+
+
+def line(protocol: perf.Protocol, drafted: int, prompt_tokens: int, recorded: Optional[bool] = None) -> str:
+    """What a run of the mode will do, said before the load: a rule and counts, never a time.  ``recorded``: what the
+    session decided before its load -- ``None``: it records no step (another stack, ``--no-capture``, a plan a recorded
+    sequence cannot hold); ``False``: its verify step, and not its drafter's passes; ``True``: both.  What the session
+    then recorded is said behind the load, and what the timed requests launched from Python in the report."""
     each = f"{protocol.requests} timed request{'s' if protocol.requests != 1 else ''} of {protocol.steps + 1} new tokens each"
     return (
         f"performance mode with {drafted} draft token{'s' if drafted != 1 else ''}: one checked request and its checks, one warm-up request of up to "
         f"{protocol.warmup + 1} new tokens, {each}, one traced request and the kernel check on its first steps; a prompt of {prompt_tokens} tokens is "
-        f"{prompt_tokens} decode steps in front of each, every one but the first behind one pass of the drafter; every step is launched from Python"
+        f"{prompt_tokens} decode steps in front of each, every one but the first behind one pass of the drafter; " + STEPS[recorded]
     )
 
 
@@ -118,6 +148,10 @@ class Request:
     t_token: List[float] = field(default_factory=list)
     ids: List[int] = field(default_factory=list)
     kept: List[int] = field(default_factory=list)
+    #: the block calls the session launched from Python between the host read of the first new token and the last host read
+    from_python: int = 0
+    #: the writes of the one writer outside the recordings behind the second step of the request
+    late: int = 0
 
     def steps_ms(self) -> List[float]:
         """The time between the host reads of two consecutive steps, one per step."""
@@ -145,6 +179,7 @@ def request(session, prompt, limit: int, accepted: Callable, forced=None, kind: 
     made.t_request = clock()
     made.ids += session.read(session.prefill([prompt]))[:1]
     made.t_first = clock()
+    python = session.python_calls  # one host integer, read here and behind the last step: nothing is counted inside the loop
     while len(made.ids) < limit:
         force = None if forced is None else forced[len(made.ids) - 1, len(made.kept) % (drafted + 1)].view(1, drafted)
         made.t_launch.append(clock())
@@ -154,7 +189,30 @@ def request(session, prompt, limit: int, accepted: Callable, forced=None, kind: 
         made.t_token.append(clock())
         made.kept.append(int(kept))
         made.ids += greedy[: kept + 1][: limit - len(made.ids)]  # the tokens behind the mode's count are not emitted
+    made.from_python = session.python_calls - python
+    made.late = sum(1 for _, step, _ in session.handed if step > 1)
     return made
+
+
+def launch_path(session, timed: Sequence[Request], forced: bool) -> Tuple[str, str, List[str]]:
+    """``(path, note, reasons)`` of a run, from what its timed requests observed.  ``path`` is ``"captured"`` where no block
+    call of a step of a timed request was launched from Python -- every step was two replays -- and ``"python"``
+    otherwise; ``note`` is the sentence of the screen and the file; ``reasons`` are this mode's own reasons of class
+    ``orientation``, none where the path is captured, the timed requests verified the drafter's own proposals
+    (``forced``: they did not) and the writer outside the recordings wrote in front of the first two steps alone."""
+    calls, late = sum(made.from_python for made in timed), sum(made.late for made in timed)
+    if session.recorded is None:  # no step is recorded: the whole step is launched from Python
+        return "python", FROM_PYTHON, ["launched from Python"]
+    reasons = [FORCED] if forced else []
+    reasons += [LATE.format(count=late)] if late else []
+    if calls or not timed:
+        why = session.draft_reason or "a check asked for Python between the blocks of a step"
+        return (
+            "python",
+            PARTLY.format(calls=f"{calls:,}", why=why),
+            [f"launched from Python: {calls:,} block calls of the steps of the timed requests", *reasons],
+        )
+    return "captured", CAPTURED, reasons
 
 
 def _entry(key: str, **values) -> dict:
@@ -195,8 +253,11 @@ def screen(data: dict, unwritten: str = "") -> List[str]:
     drafted = protocol["draft_tokens"]
     prefix = "reduced model: " if model["reduced"] else ""
     lines = [f"cuDNN Frontend model sample: decode performance report with {drafted} draft token{'s' if drafted != 1 else ''}"]
-    first, *more = record["reasons"]
-    lines += packed("record class", [f"{record['class']}, not a number of record: {first}", *more], joint="; ", hang=";")
+    if record["class"] == perf.CONTROLLED:
+        lines += ["record class          controlled run in one process; a number of record is the median of 3 such runs"]
+    else:
+        first, *more = record["reasons"]
+        lines += packed("record class", [f"{record['class']}, not a number of record: {first}", *more], joint="; ", hang=";")
     lines += wrapped("launch path", protocol["launch_path_note"])
     lines += ["scope       the loop of speculative decoding of one process: no request queue, no scheduler, no network"]
     lines += packed("model", [f"{model['name']}, {model['layers']} layers", "1 sequence", model["decoding"]], 12)
@@ -205,7 +266,9 @@ def screen(data: dict, unwritten: str = "") -> List[str]:
     lines += packed("GPU", [f"{gpu['name']}, compute capability {gpu['compute_capability']}, {gpu['sm_count']} SMs", seen], 12)
     lines += packed("", [f"clocks observed: {observe.clocks_text(data['observation'])}", observe.host_text(data["observation"])], 12)
     timed = f"timed {protocol['new_tokens']} new tokens x {protocol['timed_requests']} requests, end token ignored"
-    lines += packed("protocol", [f"warm-up {protocol['warmup_new_tokens']} new tokens", timed, "launched from Python, not captured"], 12)
+    captured = protocol["launch_path"] == "captured"
+    path = "both parts of a step replayed, no block call from Python" if captured else "launched from Python, not captured"
+    lines += packed("protocol", [f"warm-up {protocol['warmup_new_tokens']} new tokens", timed, path], 12)
     checks = data["checks"]
     lines += wrapped("checks", f"the checked request, against decode steps of the same tokens and against the reference: {checks['checked_request']}", 12)
     second = f"timed requests give the checked request's tokens and kept counts: {checks['timed_requests']}"
@@ -213,10 +276,11 @@ def screen(data: dict, unwritten: str = "") -> List[str]:
     rate, tpot = stats["decode_rate"], stats["time_per_output_token"]
     if rate["value"] is None:
         lines += wrapped("decode rate", rate["reason"])
-    else:  # every rate of this mode is an orientation figure: its steps are launched from Python
+    else:  # an orientation figure wherever a condition of a controlled run was not observed: a block call of a step from Python, first
         requests = f"{tpot['n']} request{'s' if tpot['n'] != 1 else ''} within {tpot['spread_percent']:.1f} %"
         value = f"{rate['value']:.1f}  tokens/s with {drafted} draft token{'s' if drafted != 1 else ''}"
-        lines += packed("decode rate (orientation)", [value, f"({tpot['value']:.3f} ms per token; {requests})"], 28, "   ")
+        label = "decode rate (orientation)" if record["class"] == perf.ORIENTATION else "decode rate"
+        lines += packed(label, [value, f"({tpot['value']:.3f} ms per token; {requests})"], 28, "   ")
     step, yielded, kept = stats["step"], stats["tokens_per_step"], stats["kept_per_step"]
     lines += [" " * 22 + f"step-to-step interval: {prefix}median {step['median']:.3f}, p90 {step['p90']:.3f}, p99 {step['p99']:.3f} ms"]
     how = "scheduled" if model["reduced"] else "measured"
@@ -339,7 +403,11 @@ def run(
     rate_missing = rate_missing or ("" if held else "not printed: a check of the checked request did not hold") or (SCHEDULED if reduced else "")
     plans = [session.plan, session.prefill_plan, session.draft_plan, session.draft_first_plan]
     fallback = any(row.fallback for plan in plans if plan is not None for _, _, _, row, _ in plan.parts())
-    kind, reasons = perf.record_class(reduced, fallback, False, failed, observe.others_reason(watched), observe.clock_reasons(watched))
+    path, note, own = launch_path(session, timed, forced is not None)
+    kind, reasons = perf.record_class(reduced, fallback, not own, failed, observe.others_reason(watched), observe.clock_reasons(watched))
+    if own:  # in the place of the plain mode's one reason: what this run launched from Python, with its count, and the mode's own conditions
+        at = reasons.index("launched from Python")
+        reasons[at : at + 1] = own
     env = environment
     frontend = {"version": env.cudnn_version, "distribution": env.distribution_version, "editable": env.editable, "source_hash": env.source_hash}
     gpu = {"name": facts.name, "compute_capability": f"{facts.cc[0]}.{facts.cc[1]}", "sm_count": facts.sm_count, "memory_gib": facts.total_bytes / perf.GIB}
@@ -353,6 +421,8 @@ def run(
         "kind": "run",
         "written_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "report_file": os.path.basename(os.path.normpath(report)),
+        # the class is what this run observed of itself; the role and the claim are not this run's to change: a number of record is
+        # the median of several controlled runs, read by whoever reports it
         "record": {"class": kind, "reasons": reasons, "timing_role": perf.ORIENTATION, "performance_claim_eligible": False},
         "model": {
             "name": name,
@@ -381,8 +451,9 @@ def run(
             "new_tokens": limit,
             "timed_requests": protocol.requests,
             "traced_steps": len(session.traced.steps or []) if session.traced is not None else 0,
-            "launch_path": "python",
-            "launch_path_note": FROM_PYTHON,
+            "launch_path": path,
+            "launch_path_note": note,
+            "from_python": {"block_calls": [made.from_python for made in timed], "late_writes": [made.late for made in timed]},
             "acceptance": "scheduled" if forced is not None else "measured",
             "clock": CLOCK,
             "in_a_request": watch.in_a_request(),
