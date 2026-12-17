@@ -265,16 +265,21 @@ def _host_parameter_order(host) -> Tuple[str, ...]:
     return tuple(n for n, p in inspect.signature(host).parameters.items() if "Constexpr" not in str(p.annotation))
 
 
+def _has_score_max_host(km) -> bool:
+    # SM90 binds bias and score_max through the same entry. Other bias hosts (SM120) lack the maximum slot.
+    return hasattr(km, "_host_bias") and "score_max_ptr" in _host_parameter_order(km._host_bias)
+
+
 def _positional_order(api) -> Tuple[Any, Any, List[str]]:
     """``(raw positional entry, compiled artifact, host slot order)`` of the adapter's compiled kernel;
     NotImplementedError when the artifact has no positional entry or the host is not the expected shape."""
     km = api._k_mod
     compiled = api._compiled_kernel
     host = km._host_prepared if (getattr(api, "_prepared_fp8", False) or getattr(api, "_prepared_mxfp8", False)) else km._host
-    if getattr(api, "bias_desc", None) is not None and hasattr(km, "_host_bias"):
+    if (getattr(api, "bias_desc", None) is not None and hasattr(km, "_host_bias")) or (
+        getattr(api, "score_max_desc", None) is not None and _has_score_max_host(km)
+    ):
         host = km._host_bias
-    if getattr(api, "score_max_desc", None) is not None and hasattr(km, "_host_score_max"):
-        host = km._host_score_max
     if getattr(api, "packed_thd_split", False):
         host = km._host_thd_split
     raw = positional_entry(compiled)
@@ -1115,7 +1120,7 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
 
     # The SM90 host can bind its FP32 maximum through the ordered native frame. Keep the Python binder for
     # older extensions and the bias, sum-exp and kv-mask hosts.
-    native_max = s.has_score_max and hasattr(km, "_host_score_max") and getattr(_pybind_module._SdpaDenseBinder, "supports_score_max", False)
+    native_max = s.has_score_max and _has_score_max_host(km) and getattr(_pybind_module._SdpaDenseBinder, "supports_score_max", False)
     if (s.has_score_max and not native_max) or s.has_score_sum_exp or s.has_bias or s.has_kv_mask:
         if s.claim_counter:
             raise NotImplementedError(f"{km.__name__}: a work-item claim counter binds through the native dense binder only")

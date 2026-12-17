@@ -105,9 +105,6 @@ from cudnn.sdpa.fwd.kernels.sm90._common_hopper import (
 from cudnn.sdpa.fwd.kernels.sm90 import bi_class
 from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg import contract as _template_contract
 
-# Both dense side operands use the same prepared host entry.
-_host_score_max = _host_bias
-
 # Public metadata consumed by the shared loader after dynamic module loading.
 TEMPLATE_NAME = _template_contract.TEMPLATE_NAME
 from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg.config import TemplateParams, from_shared, validate_params

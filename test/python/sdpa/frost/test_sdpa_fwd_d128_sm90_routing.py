@@ -674,11 +674,11 @@ def test_d128_template_fits_the_shared_sm90_prepared_host():
         functions = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
         return assigned(method(tree, "__init__"), "self").union(*(assigned(f, "kernel") for f in functions))
 
-    # Both templates take an additive bias, so both import the bias host and append the bias operand to __call__.
+    # Both templates take an additive bias, so both import the bias host and append bias and score_max to __call__.
     assert {("host", "_host"), ("host_bias", "_host_bias")} <= set(host_imports(d512)), host_imports(d512)
     assert host_imports(d128) == host_imports(d512), (host_imports(d128), host_imports(d512))
     assert exports(d512) and exports(d128) == exports(d512), (exports(d128), exports(d512))
-    assert call_args(d128) == call_args(d512) and call_args(d512)[-1] == "bias", (call_args(d128), call_args(d512))
+    assert call_args(d128) == call_args(d512) and call_args(d512)[-2:] == ["bias", "score_max"], (call_args(d128), call_args(d512))
     head, extra = compile_args(d128)[: len(compile_args(d512))], compile_args(d128)[len(compile_args(d512)) :]
     assert head == compile_args(d512) and set(extra) <= {"persistent_ctas"}, (compile_args(d128), compile_args(d512))
     reads = {n.attr for n in ast.walk(host) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "kernel"}

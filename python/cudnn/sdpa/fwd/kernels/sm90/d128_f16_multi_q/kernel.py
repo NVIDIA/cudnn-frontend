@@ -142,7 +142,6 @@ from cudnn.sdpa.fwd.kernels.sm90.d128_f16_multi_q.config import TemplateParams, 
 # direct import uses the dense FP16 defaults.
 PARAMS: TemplateParams = from_shared(globals().get("FROST_TEMPLATE_PARAMS", TemplateParams()))
 validate_params(PARAMS, flavor=D128_FLAVOR)
-_host_score_max = _host_bias
 
 # As the D512 template. The first two are read only by the THD launch spec, which never
 # reaches this template.
