@@ -4,6 +4,29 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### dSink of the FROST backward (2026-12-15 PT)
+
+`sdpa/frost/test_sdpa_bwd_dsink_repeat.py::test_frost_dsink_repeats_and_matches_fp64` (L0, 4 cells) builds a
+deterministic sink backward, BF16, causal, 8/2 heads, D128 and D256, dense BSHD (3 x 320 tokens) or packed THD (300, 1,
+129 tokens at element ragged offsets with 7 rows of 1e4 between sequences, token-major Stats). O and Stats come from an
+FP64 reference, so the test needs no forward engine. For every FROST plan: dSink within a relative 1e-2 of FP64 and
+`assert_replays` (four launches, NaN-filled outputs, a 0xFF workspace) bitwise equal to the first launch on dQ / dK / dV
+/ dSink. The sink cells of the pairing test below also check that a sink graph keeps every FROST engine its no-sink twin
+is offered.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| A100 (SM80) | cuDNN 9.30.0.26, CuTe DSL 4.8.0, torch 2.14.1+cu130 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_bwd_dsink_repeat.py` + the SM80 sink tests (`-k "sink or dsink"`) | 16 passed (dense and THD) |
+| L40S (SM89) | same | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_bwd_dsink_repeat.py sdpa/frost/test_sdpa_bwd_sm89.py` | 288 passed (dense and THD) |
+| H100 (SM90) | same | `pytest -m L0 sdpa/frost/test_sdpa_bwd_dsink_repeat.py sdpa/frost/test_sdpa_bi_fwd_det_bwd.py sdpa/frost/test_sdpa_bwd_sm90.py` | 161 passed, 14 skipped (THD: `sdpa_bwd_sm90` serves dense only), 12 xfailed (backend dSink) |
+| B200 (SM100, 1000 W) | cuDNN 9.30.0.26 and 9.24.0.43, same | `pytest -m L0 sdpa/frost/test_sdpa_bwd_dsink_repeat.py sdpa/frost/test_sdpa_bi_fwd_det_bwd.py sdpa/frost/test_sdpa_bwd_d256_sm100.py sdpa/frost/test_sdpa_bwd_d128_sm100.py sdpa/frost/test_sdpa_bwd_explicit_engines.py sdpa/frost/test_sdpa_bwd_dsl_sm107.py` | 613 passed, 262 skipped, 12 xfailed (9.30); 611 passed, 270 skipped, 6 xfailed (9.24); dSink cells pass dense and THD. One failure on each, the stale `test_dense_graph_declines[Sink]`, fixed in this PR and passing on H100 |
+| B300 (SM103, 1100 W) | same | same | same counts as B200 |
+| GR100 (SM107, 212 SMs) | cuDNN 9.27.0, FlashInfer Rubin image | `pytest -m L0 sdpa/frost/test_sdpa_bwd_dsink_repeat.py sdpa/frost/test_sdpa_bi_fwd_det_bwd.py sdpa/frost/test_sdpa_bwd_dsl_sm107.py sdpa/frost/test_sdpa_bwd_d128_sm100.py` | dense dSink cells and the FROST pairing sink cells (D64 / D128) pass; THD skipped (no deterministic FROST THD row at D128 / D256); 8 xfailed (backend engines 17 / 7 dSink) |
+
+Not covered: goldens, SM120 (its rows keep their own fixed-order dSink), FP8 rows (they decline sinks), SM107 D192/V128
+(20610 serves sinks through the pass, dense and deterministic packed THD, with no replay case), and dSink batch
+invariance (not promised).
+
 ### Batch-invariant forward paired with the deterministic backward (2026-12-15 PT)
 
 `sdpa/frost/test_sdpa_bi_fwd_det_bwd.py::test_bi_forward_feeds_deterministic_backward` (L0, 24 cells) builds
@@ -986,6 +1009,11 @@ CPU-seeded probe over 16 configurations (`key_mask` dense / paged / THD, pages 1
 paged, per-key E4M3 / E5M2 scales, D256 dense / THD / paged decode / E4M3 K/V with descales, two controls) stored one
 O + Stats byte hash per configuration across every offered plan, and each hash equals the SM100 one (DRIVE P2021,
 cc 10.0, 68 SMs).
+
+With the SM100 swap-AB and quad decode placements on engines 20585 (`sdpa_fwd_sm107_bi_swap`) and 20586
+(`sdpa_fwd_sm107_bi_quad`), the SM107 chunk-split crossover, and the D64 / D256 all-plan decode tests enabled on SM107,
+the same command passed on the same Rubin configuration on 2026-12-15: **188 passed, 60 skipped**. The 16-configuration
+probe again stored one hash per configuration across every offered plan, equal to the SM100 hash in all 16.
 
 The D256 chunk moved from 2048 to 512 keys (the D64 / D128 chunk), which changes D256 rows' bits once. With it, the BI
 suite with `test_sdpa_fwd_decode_d256_sm100.py` and `test_sdpa_fwd_decode_live_columns_sm100.py` passed on a B300 SXM6

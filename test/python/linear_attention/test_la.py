@@ -647,12 +647,22 @@ def test_cutile_declines_without_tileiras(variant, monkeypatch):
 
     monkeypatch.setattr(compile_module, "_find_compiler_bin", tileiras_missing)
     cutile = Backend("cutile").plan(variant)
+    ops_module = {"gdn": gdn, "kda": kda}[variant]
+    pinned_graphs = []  # a refused pin is not cached, so the graph is taken where the pin is tried
+    real_select_plan = ops_module.select_plan
+
+    def spy_select_plan(graph, plan_name):
+        pinned_graphs.append(graph)
+        return real_select_plan(graph, plan_name)
+
+    monkeypatch.setattr(ops_module, "select_plan", spy_select_plan)
     clear_caches()
     try:
         case = make_case(variant, torch.bfloat16, T=4 * CHUNK[variant])
         with pytest.raises(cudnn.cudnnGraphNotSupportedError):
             pinned_op(Backend("cutile"), variant)(*op_args(case))
-        ((graph, _),) = {"gdn": gdn, "kda": kda}[variant].fprop_cache.values()
+        (graph,) = pinned_graphs
+        assert not ops_module.fprop_cache, "a refused pin left its graph in the cache"
         offered = [graph.get_plan_name_at_index(i) for i in range(len(graph.plans))]
         assert not any(name.startswith(cutile) for name in offered), offered
 
