@@ -6,6 +6,7 @@
 #pragma once
 
 #include <algorithm>
+#include <tuple>
 #include <atomic>
 #include <cstdlib>
 #include <mutex>
@@ -2940,6 +2941,44 @@ class Graph : public ICudnn, public INode {
         plans.set_decline_streamk_decode(decode && context.get_override_shape_enabled());
     }
 
+    // The first node preference (INode::override_heuristics_query) and its rank; engine ID -1 when there is none.
+    std::tuple<int64_t, std::unordered_map<KnobType_t, int64_t>, INode::PreferredConfigRank>
+    preferred_config_() const {
+        for (auto const &sub_node : sub_nodes) {
+            auto preferred = sub_node->override_heuristics_query();
+            if (preferred.first != -1) {
+                return {preferred.first, std::move(preferred.second), sub_node->preferred_config_rank()};
+            }
+        }
+        return {-1, {}, INode::PreferredConfigRank::AHEAD};
+    }
+
+    // An explicitly created config (a saved or replayed engine ID and knobs) passes the admission the heuristics
+    // query applies: where a node admits ONLY its preferred config, the engine ID and every knob of that config must
+    // match. A record without one of those knobs would let the backend choose it, so it is refused too.
+    error_t
+    check_explicit_config_admitted_(int64_t const engine_id,
+                                    std::unordered_map<KnobType_t, int64_t> const &user_knobs) const {
+        auto const preferred = preferred_config_();
+        if (std::get<0>(preferred) == -1 || std::get<2>(preferred) != INode::PreferredConfigRank::ONLY) {
+            return {error_code_t::OK, ""};
+        }
+        auto const &preferred_knobs = std::get<1>(preferred);
+        bool const admitted         = engine_id == std::get<0>(preferred) &&
+                              std::all_of(preferred_knobs.begin(), preferred_knobs.end(), [&](auto const &knob) {
+                                  auto const it = user_knobs.find(knob.first);
+                                  return it != user_knobs.end() && it->second == knob.second;
+                              });
+        RETURN_CUDNN_FRONTEND_ERROR_IF(!admitted,
+                                       error_code_t::GRAPH_NOT_SUPPORTED,
+                                       "Engine ID " + std::to_string(engine_id) +
+                                           " with these knobs is not admissible for this graph: the only admissible "
+                                           "config is engine ID " +
+                                           std::to_string(std::get<0>(preferred)) +
+                                           " with all of its knobs, as the heuristics query lists it.");
+        return {error_code_t::OK, ""};
+    }
+
     // On SM90 no backend plan computes per-tensor FP8 SDPA with dropout correctly, and none raises: the forward faults
     // (TILE_N 3 writes shared memory out of bounds) or returns O without the dropout mask (TILE_N 2), and the backward
     // returns wrong dQ / dK / dV. A dropout node at probability 0 still lowers the RNG and is wrong in the backward
@@ -4370,21 +4409,17 @@ Graph::create_execution_plans(std::vector<HeurMode_t> const &mode) {
     // slower on cc 10.7, or nothing for D192 / D256). A preference that the backend cannot create is skipped with a
     // WARN (cuDNN 9.24.0.43 declines engine 17 on cc 10.7), unless it is the ONLY admissible config; one that is
     // created but fails later leaves the heuristics' configs beside it for build_plans.
-    using PreferredConfigRank = INode::PreferredConfigRank;
-    std::pair<int64_t, std::unordered_map<KnobType_t, int64_t>> preferred{-1, {}};
-    PreferredConfigRank preferred_rank = PreferredConfigRank::AHEAD;
-    for (auto &sub_node : sub_nodes) {
-        if (preferred = sub_node->override_heuristics_query(); preferred.first != -1) {
-            preferred_rank = sub_node->preferred_config_rank();
-            break;
-        }
-    }
-    bool preferred_enqueued      = false;
-    auto const enqueue_preferred = [&]() -> error_t {
+    using PreferredConfigRank   = INode::PreferredConfigRank;
+    auto const preferred_config = preferred_config_();
+    std::pair<int64_t, std::unordered_map<KnobType_t, int64_t>> const preferred{std::get<0>(preferred_config),
+                                                                                std::get<1>(preferred_config)};
+    PreferredConfigRank const preferred_rank = std::get<2>(preferred_config);
+    bool preferred_enqueued                  = false;
+    auto const enqueue_preferred             = [&]() -> error_t {
         auto const &[engine_id, user_knobs] = preferred;
-        char const *const where = preferred_rank == PreferredConfigRank::AHEAD    ? " ahead of the heuristics query"
-                                  : preferred_rank == PreferredConfigRank::BEHIND ? " behind the heuristics query"
-                                                                                  : " as the only admissible config";
+        char const *const where = preferred_rank == PreferredConfigRank::AHEAD ? " ahead of the heuristics query"
+                                              : preferred_rank == PreferredConfigRank::BEHIND ? " behind the heuristics query"
+                                                                                              : " as the only admissible config";
 #ifndef CUDNN_FRONTEND_SKIP_JSON_LIB
         CUDNN_FE_LOG_LABEL_ENDL("INFO: Preferring engine ID " << engine_id << " with user knobs "
                                                               << nlohmann::json(user_knobs).dump() << where);
@@ -4509,6 +4544,7 @@ Graph::create_execution_plan(int64_t const engine_id, std::unordered_map<KnobTyp
     CUDNN_FE_LOG_BANNER("  CREATE EXECUTION PLAN  for engine id " << engine_id << "  ");
     CHECK_CUDNN_FRONTEND_ERROR(check_sm90_fp8_dropout_());
     CHECK_CUDNN_FRONTEND_ERROR(check_backend_supports_disable_cooperative_());
+    CHECK_CUDNN_FRONTEND_ERROR(check_explicit_config_admitted_(engine_id, user_knobs));
     detail::backend_descriptor engine(CUDNN_BACKEND_ENGINE_DESCRIPTOR);
     RETURN_CUDNN_FRONTEND_ERROR_IF(engine.get_status() != CUDNN_STATUS_SUCCESS,
                                    error_code_t::CUDNN_BACKEND_API_FAILED,

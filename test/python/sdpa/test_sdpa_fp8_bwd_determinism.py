@@ -38,8 +38,9 @@ def _strides(dim):
     return tuple(stride)
 
 
-def _graph(mode, b, deterministic):
-    """The backward graph at batch b. Returns (graph, handle, ports, dims): name -> graph tensor and its dims."""
+def _graph(mode, b, deterministic, plan=True):
+    """The backward graph at batch b, with its heuristics plan list when plan is set. Returns (graph, handle, ports,
+    dims): name -> graph tensor and its dims."""
     handle = cudnn.create_handle()
     cudnn.set_stream(handle=handle, stream=torch.cuda.current_stream().cuda_stream)
     g = cudnn.pygraph(handle=handle, io_data_type=DT.FP8_E4M3, intermediate_data_type=DT.FLOAT, compute_data_type=DT.FLOAT)
@@ -81,18 +82,24 @@ def _graph(mode, b, deterministic):
         ports[f"amax{i}"] = t
     g.validate()
     g.build_operation_graph()
-    g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    if plan:
+        g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
     return g, handle, ports, dims
 
 
-def _backend_plans(g):
-    """(index, knobs) of every backend plan in the graph's list."""
+def _backend_configs(g):
+    """(index, engine_id, knobs) of every backend plan in the graph's list."""
     found = []
     for i in range(g.get_execution_plan_count()):
         engine_id, knobs = g.get_engine_and_knobs_at_index(i)
         if int(engine_id) < FIRST_FRONTEND_ENGINE:
-            found.append((i, dict(knobs)))
+            found.append((i, int(engine_id), dict(knobs)))
     return found
+
+
+def _backend_plans(g):
+    """(index, knobs) of every backend plan in the graph's list."""
+    return [(i, knobs) for i, _, knobs in _backend_configs(g)]
 
 
 def _is_deterministic_config(knobs):
@@ -117,6 +124,31 @@ def test_unset_request_keeps_every_deterministic_candidate(mode):
     requested = [knobs for _, knobs in _backend_plans(_graph(mode, 1, deterministic=True)[0])]
     assert any(_is_deterministic_config(knobs) for knobs in unset), f"the deterministic config was dropped: {unset}"
     assert all(knobs in unset for knobs in requested), f"{requested} missing from the unset list {unset}"
+
+
+@pytest.mark.L0
+@blackwell_only
+@pytest.mark.parametrize("mode", ["fp8", "mxfp8"])
+def test_replayed_config_meets_the_deterministic_request(mode):
+    """A saved (engine_id, knobs) tuple replayed with create_execution_plan meets the admission of the heuristics query:
+    a deterministic request takes the deterministic config and refuses any other, including a record that leaves
+    STAGES for the backend to choose."""
+    configs = [(engine_id, knobs) for _, engine_id, knobs in _backend_configs(_graph(mode, 1, deterministic=False)[0])]
+    deterministic = next(c for c in configs if _is_deterministic_config(c[1]))
+    partial = (deterministic[0], {k: v for k, v in deterministic[1].items() if k != cudnn.knob_type.STAGES})
+    refused = [partial] + [c for c in configs if not _is_deterministic_config(c[1])]
+    if mode == "fp8":
+        assert len(refused) > 1, f"no config beside the deterministic one for the unset request: {configs}"
+
+    g = _graph(mode, 1, deterministic=True, plan=False)[0]
+    g.create_execution_plan(*deterministic)
+    assert [knobs for _, knobs in _backend_plans(g)] == [deterministic[1]]
+    for engine_id, knobs in refused:
+        g = _graph(mode, 1, deterministic=True, plan=False)[0]
+        with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="not admissible"):
+            g.create_execution_plan(engine_id, knobs)
+    for engine_id, knobs in refused[1:]:
+        _graph(mode, 1, deterministic=False, plan=False)[0].create_execution_plan(engine_id, knobs)
 
 
 def _inputs(b, seed):
