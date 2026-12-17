@@ -835,17 +835,19 @@ capture uses caller-owned outputs and workspace, and replay requires the same
 declared tensor shapes and storage addresses while their contents may change.
 
 `SparseAttentionBackward.scratch_workspace_bytes()` reports the full scratch
-requirement on every backend: the SM100 FP32 statistics and dKV-accumulator
-planes, and on SM90 the FP32 dPsum and log2-scaled LSE vectors plus the dKV
-accumulator. The ordinary SM90 dKV term is
-`align128(round64(total_S_kv) * round32(D) * 4)` bytes; deterministic SM90 uses
-the selected relay term above. Both add
-`2 * align128(round64(total_S_q) * H * 4)` bytes of statistics. Pass a contiguous CUDA
+requirement on every backend. SM90 needs
+`2 * align128(round64(total_S_q) * H * 4)` bytes for FP32 dPsum and log2-scaled
+LSE. Ordinary SM90 plans that accumulate directly into the caller's FP32 dKV
+need only those statistics. Other ordinary SM90 plans add
+`align128(round64(total_S_kv) * round32(D) * 4)` bytes for dKV. Deterministic
+SM90 plans add the selected relay term above and reserve
+`align128(total_S_q * topk_max * 4)` bytes for sorted row indices. Pass a contiguous CUDA
 `uint8` tensor of at least this size to `execute(..., workspace=workspace)` and
-reuse it across calls; the launch sequence re-initializes the accumulators on
-every execution (in-kernel on SM100, and with one stream-ordered memset for the
-SM90 dKV accumulator and for `d_sink` on the routes that accumulate it
-atomically). `execute(q, kv, out, dout, lse, attn_sink, topk_idxs, dq, dkv,
+reuse it across calls. Each launch initializes the accumulators in-kernel
+on SM100. On SM90, sorted `records` plans clear the plane tails and initialize
+rows as described above. Other SM90 plans clear the full dKV accumulator on
+the launch stream. Routes that accumulate `d_sink` atomically also clear it.
+`execute(q, kv, out, dout, lse, attn_sink, topk_idxs, dq, dkv,
 ..., d_sink=...)` requires caller-provided `dq`, `dkv`, and the keyword-only
 `d_sink` on every backend and never allocates or copies during execution.
 Every SM100 plan compiles its selected ordinary, deterministic, two-CTA, or
@@ -873,13 +875,24 @@ result = DSA.sparse_attention_backward_wrapper(
 dq, dkv, d_sink = result["dq"], result["dkv"], result["d_sink"]
 ```
 
-For D512 and D576 inputs on SM100-family GPUs, pass
+For D512 and D576 inputs on SM90 and SM100-family GPUs, pass
 `dkv=torch.empty_like(kv, dtype=torch.float32)` to write the accumulated
 gradient directly in FP32 across the supported head counts and Top-K widths.
 Omitting `dkv` returns the KV dtype (BF16 for BF16 inputs). For prepared execution,
 pass the FP32 buffer as `sample_dkv` at construction and bind an FP32 output
-with the same shape as KV on each execution. The dedicated H96/H128 D576
-two-CTA plans require 16-byte-aligned dKV buffers for both output dtypes.
+with the same shape as KV on each execution.
+
+On SM90, sparse ordinary plans clear the FP32 output on the launch stream and
+accumulate into it in logical column order. This skips the final writeback
+kernel. The plan chooses this path from the query and KV lengths, head count
+and declared Top-K width. A contiguous output slice at a scalar offset uses
+scalar atomics when its address is not 16-byte aligned. Other ordinary plans
+and both deterministic modes (`records` and `shards`) restore column order
+during final writeback. All paths preserve FP32 without rounding through the
+input dtype. Warm each SM90 plan once before CUDA Graph capture.
+
+The dedicated SM100-family H96/H128 D576 two-CTA plans require
+16-byte-aligned dKV buffers for both output dtypes.
 
 ### 3. Indexer Forward (score-only)
 
